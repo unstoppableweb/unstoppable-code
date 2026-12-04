@@ -1,7 +1,7 @@
 // ---------------------------------------------------------------------------
 // The Archived and deleted page over the web core (CAN-6109).
 //
-// With `canopy-web-core-client` on, the page lists retained items through
+// With the web core client on, the page lists retained items through
 // `core.archive.container.list` and changes them through the container
 // operations instead of its `/api/cloud` routes. An item's ids come from the
 // summary's `scope`; the `archiveId` stays opaque. A refusal is the

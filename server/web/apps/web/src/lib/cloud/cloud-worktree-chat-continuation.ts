@@ -15,7 +15,6 @@
 // retention purge. Runtime context does not carry over.
 
 import { getAgenticCoreConfig } from '@/lib/agentic-core/config';
-import { CLOUD_TURN_BOUND_SESSION_HEADER } from '@/lib/backend-api/request-headers';
 import {
   CORE_CONTRACT_VIOLATION,
   CoreApiError,
@@ -25,7 +24,6 @@ import { getCapabilityBundleByDigest } from '@/lib/capabilities/capability-bundl
 import { isCoreThinkingLevel } from '@/lib/cloud/thinking';
 import { loggerFor } from '@/lib/logger';
 import { prisma } from '@/lib/prisma';
-import { z } from 'zod';
 import type { Prisma } from '../../../generated/client';
 import { assertCloudFunding, modelFundingNeed } from './cloud-funding-policy';
 import { definitivelyRejectedProvisioning } from './cloud-core-session-start';
@@ -254,27 +252,6 @@ export async function currentChatForTurn(
 ): Promise<OwnedChat | null> {
   if (!chatSessionIsStale(chat)) return chat;
   return getOwnedChatForExecution(chat.userId, chat.chatId, 'wake');
-}
-
-/**
- * The header a v2 page sends with a turn to name the session its binding is
- * on (FS-I1). Optional: a request without it is answered as before.
- */
-export { CLOUD_TURN_BOUND_SESSION_HEADER };
-
-const boundSessionIdSchema = z.string().min(1).max(256);
-
-/**
- * The bound session a turn request names, validated: undefined when the
- * header is absent, null when it is malformed (the route answers 400).
- */
-export function readTurnBoundSessionId(
-  headers: Headers,
-): string | undefined | null {
-  const value = headers.get(CLOUD_TURN_BOUND_SESSION_HEADER);
-  if (value === null) return undefined;
-  const parsed = boundSessionIdSchema.safeParse(value);
-  return parsed.success ? parsed.data : null;
 }
 
 /** The session a chat moved from and to, as a turn's answer declares it. */

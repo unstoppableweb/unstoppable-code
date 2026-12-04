@@ -37,6 +37,8 @@ export interface CloudMcpCatalog {
   getConnectionReadStarted?: () => number;
   /** Guests have no account to hold connections. */
   canConnect: boolean;
+  /** Re-reads catalog availability for a recommendation that disagrees. */
+  refreshCuratedServers?: () => Promise<CuratedMcpServerEntry[] | null>;
   /** Re-reads the account's connections after a change from any surface. */
   refreshConnections: () => Promise<void>;
   retry: () => void;
@@ -76,14 +78,17 @@ export function useCloudMcpCatalog({
       rowsRead === undefined
         ? NO_CONNECTIONS
         : accountMcpConnectionsOf(rowsRead.status, rowsRead.body);
-    return { servers, rows };
+    return {
+      servers,
+      rows,
+      complete: rowsRead?.status === 200 && rows !== null,
+    };
   });
-  const [phase, setPhase] = useState<CloudMcpPhase>(
-    initial === null
-      ? 'loading'
-      : initial.servers === null || initial.rows === null
-        ? 'error'
-        : 'ready',
+  const [catalogPhase, setCatalogPhase] = useState<CloudMcpPhase>(
+    initial === null ? 'loading' : initial.servers === null ? 'error' : 'ready',
+  );
+  const [accountPhase, setAccountPhase] = useState<CloudMcpPhase>(
+    initial === null ? 'loading' : initial.rows === null ? 'error' : 'ready',
   );
   const [curatedServers, setCuratedServers] = useState(
     initial?.servers ?? NO_SERVERS,
@@ -99,11 +104,12 @@ export function useCloudMcpCatalog({
   }>(() => ({
     owner,
     rows: initial?.rows ?? NO_CONNECTIONS,
-    completeRead: null,
+    completeRead: initial?.complete ? 0 : null,
   }));
   const [attempt, setAttempt] = useState(0);
   const [readScope, setReadScope] = useState(scopeKey);
   const ownerRef = useRef<typeof owner | null>(owner);
+  const catalogReads = useRef(0);
   const connectionsRead = useRef(0);
   const getConnectionReadStarted = useCallback(
     () => connectionsRead.current,
@@ -124,6 +130,7 @@ export function useCloudMcpCatalog({
     // The first screen already answered the mount-time read.
     if (initial !== null && scope !== null) return undefined;
     const controller = new AbortController();
+    const catalogRead = ++catalogReads.current;
     const read = ++connectionsRead.current;
     // A first request the first screen's reads, still on their way, answer.
     void Promise.all([
@@ -139,7 +146,10 @@ export function useCloudMcpCatalog({
           }),
     ]).then(([servers, { rows, complete }]) => {
       if (controller.signal.aborted || ownerRef.current !== owner) return;
-      if (servers !== null) setCuratedServers(servers);
+      if (catalogRead === catalogReads.current) {
+        if (servers !== null) setCuratedServers(servers);
+        setCatalogPhase(servers === null ? 'error' : 'ready');
+      }
       // A refresh that started after this read owns the connection list.
       if (
         read === connectionsRead.current &&
@@ -152,7 +162,7 @@ export function useCloudMcpCatalog({
         });
       }
       setReadScope(scopeKey);
-      setPhase(servers === null || rows === null ? 'error' : 'ready');
+      setAccountPhase(rows === null ? 'error' : 'ready');
     });
     return () => controller.abort();
     // `initial` is fixed for the hook's lifetime.
@@ -172,11 +182,35 @@ export function useCloudMcpCatalog({
     }
   }, [enabled, guest, owner]);
 
+  const refreshCuratedServers = useCallback(async (): Promise<
+    CuratedMcpServerEntry[] | null
+  > => {
+    if (ownerRef.current !== owner) return null;
+    const catalogRead = ++catalogReads.current;
+    const servers = await fetchCloudCuratedMcpServers();
+    if (ownerRef.current !== owner || catalogRead !== catalogReads.current)
+      return null;
+    if (servers !== null) {
+      setCuratedServers(servers);
+      setCatalogPhase('ready');
+    } else {
+      setCatalogPhase((current) => (current === 'loading' ? 'error' : current));
+    }
+    return servers;
+  }, [owner]);
+
   const retry = useCallback((): void => {
-    setPhase('loading');
+    setCatalogPhase('loading');
+    setAccountPhase('loading');
     setAttempt((value) => value + 1);
   }, []);
 
+  const phase: CloudMcpPhase =
+    catalogPhase === 'loading' || accountPhase === 'loading'
+      ? 'loading'
+      : catalogPhase === 'error' || accountPhase === 'error'
+        ? 'error'
+        : 'ready';
   return useMemo(
     () =>
       enabled
@@ -189,6 +223,7 @@ export function useCloudMcpCatalog({
               accountRead.owner === owner ? accountRead.completeRead : null,
             getConnectionReadStarted,
             canConnect: !guest,
+            refreshCuratedServers,
             refreshConnections,
             retry,
           }
@@ -203,6 +238,7 @@ export function useCloudMcpCatalog({
       enabled,
       guest,
       phase,
+      refreshCuratedServers,
       refreshConnections,
       retry,
     ],

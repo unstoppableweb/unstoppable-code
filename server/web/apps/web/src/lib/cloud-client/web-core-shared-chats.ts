@@ -1,7 +1,7 @@
 // ---------------------------------------------------------------------------
 // The shared cloud chat lists over the web core (CAN-6046).
 //
-// With `canopy-web-core-client` on, /chat reads the chats shared with and by
+// With the web core client on, /chat reads the chats shared with and by
 // the caller through `core.sharing.chats.*` instead of the shared-container
 // routes and their per-chat session, member and recipient lookups. Like the
 // other cloud-client stores, it calls the connection itself.

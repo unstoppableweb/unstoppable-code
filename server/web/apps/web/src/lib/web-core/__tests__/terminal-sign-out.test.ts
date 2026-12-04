@@ -380,6 +380,7 @@ import {
   serveWebCoreMessage,
   type WebCoreSession,
 } from '../connections';
+import { consumeTerminalMintRateLimit } from '@/lib/cloud/terminal-mint-rate-limit';
 import { sweepWebCore } from '../sweep';
 import {
   SANDBOX_TERMINALS,
@@ -432,12 +433,31 @@ let prepareGate: Promise<void> | null = null;
 const refusals = new Map<string, CloudSessionResult<never>>();
 let created = 0;
 
+/** Each `run` mode and Core create option the handlers asked for (CAN-6924). */
+const modes: string[] = [];
+const createOptions: unknown[] = [];
+
 const core = {
+  keepaliveSessionTerminal: async () => ({
+    sandboxId: 'sandbox-1',
+    sandboxKey: 'sandbox-key',
+    sandboxStatus: 'RUNNING',
+    running: true,
+    honoured: true,
+    extended: true,
+    expiresAt: '2026-12-01T18:00:00.000Z',
+    sessionCapAt: null,
+    activityWindowMs: 60_000,
+    // A field Core may add, which the keepalive's closed result leaves out.
+    lastSeenAt: '2026-12-01T17:00:00.000Z',
+  }),
   createSessionTerminal: async (
     _accountId: string,
     session: string,
     params: { requestId: string; cols: number; rows: number },
+    options: unknown,
   ) => {
+    createOptions.push(options);
     await createGate;
     const replayed = requested.get(params.requestId);
     if (replayed !== undefined) return shells.get(replayed);
@@ -485,6 +505,7 @@ beforeEach(() => {
   jest
     .spyOn(SANDBOX_TERMINALS, 'run')
     .mockImplementation(async (_userId, chatId, _mode, run) => {
+      modes.push(_mode);
       if (stalled.has(chatId)) return new Promise(() => {});
       await prepareGate;
       const during = _mode === 'mutate' ? duringKill.get(chatId) : undefined;
@@ -543,9 +564,16 @@ beforeEach(() => {
   killFailure = false;
   refusals.clear();
   created = 0;
+  modes.length = 0;
+  createOptions.length = 0;
 });
 
-function create(session: WebCoreSession, chatId: string, key = chatId) {
+function create(
+  session: WebCoreSession,
+  chatId: string,
+  key = chatId,
+  wake?: true,
+) {
   return WEB_CORE_TERMINAL_HANDLERS.create(SANDBOX_TERMINALS, session, {
     scope: { chatId },
     cwdRootId: 'root-1',
@@ -553,8 +581,19 @@ function create(session: WebCoreSession, chatId: string, key = chatId) {
     kind: 'interactive',
     cols: 80,
     rows: 24,
+    ...(wake ? { wake } : {}),
     _meta: { idempotencyKey: key },
   } as Parameters<typeof WEB_CORE_TERMINAL_HANDLERS.create>[2]);
+}
+
+/** A browser session whose request carries the same-origin wake proof. */
+function waking(sessionId: number): WebCoreSession {
+  return {
+    ...browser(sessionId),
+    request: new Request('https://canopy.example.com/api/cloud/core', {
+      headers: { 'x-canopy-wake': '1' },
+    }),
+  };
 }
 
 function release(session: WebCoreSession, reason: string) {
@@ -983,5 +1022,161 @@ describe('web core terminals end with the session that started them (CAN-6195)',
       'revoked',
     ]);
     expect(mockDb.terminals).toEqual([]);
+  });
+});
+
+describe('web core terminal keepalive and waking create (CAN-6924)', () => {
+  const keepalive = (chatId: string) =>
+    WEB_CORE_TERMINAL_HANDLERS.keepalive(SANDBOX_TERMINALS, browser(7), {
+      scope: { chatId },
+      idleMs: 1_000,
+    });
+
+  it("keeps the sandbox up under the chat's claim, answering the REST keepalive's fields", async () => {
+    await expect(keepalive('chat-a')).resolves.toEqual({
+      sandboxId: 'sandbox-1',
+      sandboxKey: 'sandbox-key',
+      sandboxStatus: 'RUNNING',
+      running: true,
+      honoured: true,
+      extended: true,
+      expiresAt: '2026-12-01T18:00:00.000Z',
+      sessionCapAt: null,
+      activityWindowMs: 60_000,
+    });
+    expect(modes).toEqual(['mutate']);
+    refusals.set('chat-b', {
+      ok: false,
+      status: 409,
+      body: { error: { code: 'SANDBOX_NOT_READY', message: 'Not ready.' } },
+    });
+    await expect(keepalive('chat-b')).rejects.toMatchObject({
+      payload: {
+        kind: 'failed_precondition',
+        details: { reason: 'sandbox_sleeping' },
+      },
+    });
+  });
+
+  it('wakes only with the wake proof, past the spend gate, and asks Core to wake', async () => {
+    await expect(
+      create(browser(7), 'chat-a', 'key-1', true),
+    ).rejects.toMatchObject({
+      payload: {
+        kind: 'permission_denied',
+        details: { reason: 'wake_proof_required' },
+      },
+    });
+    expect(modes).toEqual([]);
+    await create(waking(7), 'chat-a', 'key-2', true);
+    await create(browser(7), 'chat-b', 'key-3');
+    expect(modes).toEqual(['wake', 'mutate']);
+    expect(createOptions).toEqual([
+      { key: 'sandbox-key', wake: true },
+      { key: 'sandbox-key', wake: false },
+    ]);
+    // The spend gate's 402, as the terminal mint answers it.
+    refusals.set('chat-c', {
+      ok: false,
+      status: 402,
+      body: {
+        error: { code: 'INSUFFICIENT_CREDITS', message: 'Add credits.' },
+      },
+    });
+    await expect(
+      create(waking(7), 'chat-c', 'key-4', true),
+    ).rejects.toMatchObject({
+      payload: {
+        kind: 'failed_precondition',
+        code: 'worker.terminal.invalidState',
+        message: 'Add credits.',
+        details: {
+          reason: 'insufficient_credits',
+          cloudCode: 'INSUFFICIENT_CREDITS',
+        },
+      },
+    });
+  });
+
+  it("starts a waking create that names no root in the chat's first root, once the session is prepared to wake", async () => {
+    const terminal = await WEB_CORE_TERMINAL_HANDLERS.create(
+      SANDBOX_TERMINALS,
+      waking(7),
+      {
+        scope: { chatId: 'chat-a' },
+        cwdRelativePath: '',
+        kind: 'interactive',
+        cols: 80,
+        rows: 24,
+        wake: true,
+        _meta: { idempotencyKey: 'key-1' },
+      },
+    );
+    expect(terminal.cwdRootId).toBe('root-1');
+    expect(modes).toEqual(['wake']);
+    expect(createOptions).toEqual([{ key: 'sandbox-key', wake: true }]);
+  });
+
+  it('refuses a rate-limited create as rate limited, not as unavailable', async () => {
+    refusals.set('chat-a', {
+      ok: false,
+      status: 429,
+      body: { error: { code: 'RATE_LIMITED', message: 'Slow down.' } },
+    });
+    await expect(create(browser(7), 'chat-a')).rejects.toMatchObject({
+      payload: {
+        kind: 'resource_exhausted',
+        details: { reason: 'rate_limited' },
+      },
+    });
+  });
+
+  it('keeps the not-awake code, so a failed sandbox is not read as asleep', async () => {
+    refusals.set('chat-a', {
+      ok: false,
+      status: 409,
+      body: {
+        error: {
+          code: 'SANDBOX_MATERIALIZATION_FAILED',
+          message: 'The sandbox failed.',
+        },
+      },
+    });
+    await expect(create(browser(7), 'chat-a')).rejects.toMatchObject({
+      payload: {
+        kind: 'failed_precondition',
+        details: {
+          reason: 'sandbox_sleeping',
+          wakeAllowed: false,
+          cloudCode: 'SANDBOX_MATERIALIZATION_FAILED',
+        },
+      },
+    });
+  });
+
+  it("holds a waking create to the terminal mint's per-user rate limit, replaying a committed one", async () => {
+    const committed = await create(waking(7), 'chat-a', 'key-4w', true);
+    modes.length = 0;
+    // The REST mint's own bucket, emptied as a burst of mints would.
+    while (!consumeTerminalMintRateLimit(USER.id).limited);
+    // A same-key retry of the committed create replays its terminal.
+    await expect(create(waking(7), 'chat-a', 'key-4w', true)).resolves.toEqual(
+      committed,
+    );
+    await expect(
+      create(waking(7), 'chat-a', 'key-5', true),
+    ).rejects.toMatchObject({
+      payload: {
+        kind: 'resource_exhausted',
+        details: {
+          reason: 'rate_limited',
+          retryAfterSeconds: expect.any(Number),
+        },
+      },
+    });
+    // Refused before the chat is resolved; a create that does not wake runs.
+    expect(modes).toEqual([]);
+    await create(browser(7), 'chat-a', 'key-6');
+    expect(modes).toEqual(['mutate']);
   });
 });

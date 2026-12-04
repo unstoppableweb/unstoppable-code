@@ -1,5 +1,6 @@
 'use client';
 
+import { ACCOUNT_MCP_CONNECTIONS_CHANGED_EVENT } from '@/lib/remote-control/cloud-mcp-service';
 import { isDesktopCatalogEntryId } from '@/lib/mcp-connections/desktop-server-key';
 import {
   useCallback,
@@ -61,6 +62,7 @@ import {
   holdMcpSignInWaits,
   ignoreMcpSignInFailure,
   isOwnMcpSignInCompletion,
+  noteOwnMcpConnected,
   startMcpSignInAttempt,
   subscribeMcpConnectionCompletions,
   type AccountMcpStartRequests,
@@ -548,6 +550,12 @@ export interface AccountMcpConnectionStart {
   readonly setEndpoint: (key: string, url: string) => void;
   readonly cancelAuthorization: (key: string) => void;
   /**
+   * Stop waiting on the row's start, for a host that closed the surface it
+   * started from: a late reply never navigates, and a sign-in page already
+   * handed to its tab stays open.
+   */
+  readonly detach: (key: string) => void;
+  /**
    * Stop waiting on the sign-in `attemptId` started, whose tab reported a
    * failure (REG-3030); a row waiting on another sign-in keeps waiting.
    */
@@ -965,8 +973,16 @@ export function useAccountMcpConnectionStart(
       // This tab's id for a sign-in the start may hand to an authorization
       // page, so only this tab acts on how it ends (REG-3030). An access
       // token connects without one.
+      // When this start began: an immediate connect counts for a Connect
+      // only if it started after it.
+      const startedAt = Date.now();
       const attemptId =
-        bearerToken === undefined ? startMcpSignInAttempt() : undefined;
+        bearerToken === undefined
+          ? startMcpSignInAttempt({
+              serverKey: target.serverKey,
+              configId: target.configId,
+            })
+          : undefined;
       updateRow(key, {
         busy: true,
         error: null,
@@ -1189,6 +1205,17 @@ export function useAccountMcpConnectionStart(
           const configId = result.connection?.configId;
           if (typeof serverKey === 'string' && typeof configId === 'string')
             outcome = { kind: 'connected', server: { serverKey, configId } };
+          // Connected with no sign-in page: this tab's own sign-in, of the
+          // account the broker named or the one it was started for.
+          noteOwnMcpConnected(
+            typeof serverKey === 'string' ? serverKey : target.serverKey,
+            typeof configId === 'string' ? configId : target.configId,
+            startedAt,
+          );
+          // No completion page will say so: tell the cue readers now.
+          window.dispatchEvent(
+            new Event(ACCOUNT_MCP_CONNECTIONS_CHANGED_EVENT),
+          );
         }
       } catch (error) {
         tab?.close();
@@ -1310,6 +1337,19 @@ export function useAccountMcpConnectionStart(
     },
     [updateRow],
   );
+  // Stops waiting on a start nobody is looking at any more: a late reply
+  // neither navigates nor opens its sign-in page, while a page already handed
+  // to its tab stays open for the person to finish.
+  const detach = useCallback(
+    (key: string): void => {
+      const attempt = attempts.current.get(key);
+      if (attempt === undefined) return;
+      attempt.cancel('detach');
+      attempts.current.delete(key);
+      updateRow(key, { busy: false, authorizationUrl: null });
+    },
+    [updateRow],
+  );
   const endAttempt = useCallback(
     (attemptId: string): void =>
       setRows((current) => {
@@ -1369,11 +1409,13 @@ export function useAccountMcpConnectionStart(
       setOAuthClient,
       setEndpoint,
       cancelAuthorization,
+      detach,
       endAttempt,
       reset,
     }),
     [
       cancelAuthorization,
+      detach,
       endAttempt,
       reset,
       setBearerToken,

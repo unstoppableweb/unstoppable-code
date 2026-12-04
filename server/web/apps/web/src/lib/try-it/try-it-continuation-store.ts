@@ -154,6 +154,17 @@ export function updateTryItContinuation(
   return next;
 }
 
+/** Marks a run that threw before settling as send-failed; a completed handoff stays. */
+export function markTryItSendFailed(chatExternalId: string): void {
+  const record = readTryItContinuation(chatExternalId);
+  if (record)
+    updateTryItContinuation(chatExternalId, record.requestId, (current) =>
+      current.status === 'completed'
+        ? current
+        : { ...current, status: 'failed', failure: 'send-failed' },
+    );
+}
+
 /** Retires the record for `requestId`; a replaced record is left alone. */
 export function clearTryItContinuation(
   chatExternalId: string,

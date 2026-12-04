@@ -318,6 +318,9 @@ const EventCallbackSchema = z.object({
     bot_id: z.unknown().optional(),
     edited: z.unknown().optional(),
     subtype: z.unknown().optional(),
+    // Only counted: the dispatch worker tells the Orchestrator a file came
+    // with the message, and it opens the file through the thread read.
+    files: z.unknown().optional(),
     tokens: z.unknown().optional(),
     // `message` (CAN-7832): `channel`, `group`, `im` or `mpim`.
     channel_type: z.unknown().optional(),
@@ -739,6 +742,11 @@ function optionalSlackId(value: unknown): string | null {
   return typeof value === 'string' && isSlackId(value) ? value : null;
 }
 
+/** How many files Slack listed on the message; 0 when it sent no list. */
+function fileCountOf(event: SlackInnerEvent): number {
+  return Array.isArray(event.files) ? event.files.length : 0;
+}
+
 /**
  * The bot, edit and subtype checks a mention and a follow-up share, without
  * the bot user id; `null` to keep the message.
@@ -1077,6 +1085,7 @@ async function receiveFollowUp(
       messageTs: message.ts,
       threadTs: message.threadTs,
       ...encrypted,
+      fileCount: fileCountOf(envelope.event),
       createdAt: deps.now(),
     });
   } catch (error) {
@@ -1138,6 +1147,7 @@ async function receiveDirectMessage(
       messageTs: message.ts,
       threadTs: message.threadTs,
       ...encrypted,
+      fileCount: fileCountOf(envelope.event),
       createdAt: deps.now(),
     });
   } catch (error) {
@@ -1259,6 +1269,7 @@ async function receiveMention(
       messageTs: ts,
       threadTs: threadTs ?? ts,
       ...encrypted,
+      fileCount: fileCountOf(event),
       createdAt: deps.now(),
     });
   } catch (error) {

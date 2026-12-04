@@ -1,7 +1,7 @@
 // ---------------------------------------------------------------------------
 // Cloud chat attachments and workspace files over the web core (CAN-6108).
 //
-// With `canopy-web-core-client` on, the browser uploads and deletes them
+// With the web core client on, the browser uploads and deletes them
 // through `worker.artifact.*` on its connection instead of their `/api/cloud`
 // routes: it hashes the file, opens the upload, writes it in chunks, then
 // commits. Downloads and previews take each artifact's content route from

@@ -1,9 +1,19 @@
-import { CoreArtifactListResultSchema } from '@canopy/protocol/canopy-core';
+import {
+  CORE_ARTIFACT_LIST_ORIGIN_REVISION,
+  CoreArtifactListResultSchema,
+} from '@canopy/protocol/canopy-core';
 import type { CoreDeliverableRef } from '@/lib/agentic-core/types';
 import { isUuid } from '@/lib/uuid';
 import { fetchBackendUrl } from '@/lib/backend-api/base';
-import type { WebCoreConnection } from '@/lib/web-core-client/web-core-connection';
-import { aborted, routeStatus } from './web-core-artifacts';
+import {
+  webCoreUnlessRefused,
+  type WebCoreConnection,
+} from '@/lib/web-core-client/web-core-connection';
+import {
+  aborted,
+  openArtifactDownloadOverWebCore,
+  routeStatus,
+} from './web-core-artifacts';
 
 export const DELIVERABLES_DIRECTORY = 'deliverables';
 const LOCATOR_PREFIX = `${DELIVERABLES_DIRECTORY}/.by-id/`;
@@ -21,6 +31,34 @@ export interface DeliverableLocator {
   readonly chatId: string;
   readonly deliverableId: string;
   readonly filename: string;
+}
+
+/**
+ * A saved file's content route: the one `worker.artifact.download.open`
+ * answers with a connection (CAN-6924), else built here. The bytes stay on it.
+ */
+export function cloudDeliverableContentPath(
+  chatId: string,
+  deliverableId: string,
+  webCore: WebCoreConnection | null,
+  signal?: AbortSignal,
+): Promise<string> {
+  const route = `/cloud/chats/${encodeURIComponent(chatId)}/deliverables/${encodeURIComponent(deliverableId)}/content`;
+  // A connection refused for good builds the route, as before it.
+  const served = webCoreUnlessRefused(webCore);
+  if (served === null) return Promise.resolve(route);
+  return openArtifactDownloadOverWebCore(
+    served,
+    `deliverable:${deliverableId}`,
+    { chatId },
+    (status) => new Error(`Saved file request failed (${status}).`),
+    signal,
+  ).catch((error: unknown) => {
+    if (signal?.aborted) throw error;
+    // A failed lookup (connecting, dropped) is no answer about the file: the
+    // route still serves it, so a saved copy never falls through to a wake.
+    return route;
+  });
 }
 
 export function buildDeliverableLocator(locator: DeliverableLocator): string {
@@ -60,7 +98,7 @@ export interface FetchChatDeliverableFilesOptions {
   /** Reject incomplete pagination instead of returning accumulated rows. */
   readonly strict?: boolean;
   readonly signal?: AbortSignal;
-  /** With canopy-web-core-client on: list through `core.artifact.list` (CAN-6093). */
+  /** With the web core client on: list through `core.artifact.list` (CAN-6093). */
   readonly webCore?: WebCoreConnection | null;
 }
 
@@ -69,10 +107,12 @@ export async function fetchChatDeliverableFiles(
   {
     strict = false,
     signal: callerSignal,
-    webCore = null,
+    webCore: connection = null,
   }: FetchChatDeliverableFilesOptions = {},
 ): Promise<readonly CloudDeliverableFile[]> {
   callerSignal?.throwIfAborted();
+  // A connection refused for good lists over the route, as before it.
+  const webCore = webCoreUnlessRefused(connection);
   const controller = strict || callerSignal ? new AbortController() : undefined;
   const forwardAbort = () => controller?.abort(callerSignal?.reason);
   callerSignal?.addEventListener('abort', forwardAbort, { once: true });
@@ -169,6 +209,12 @@ async function readWebCorePage(
     // so its largest page keeps that to 4 reads at the 2000-file bound;
     // upgrade when Core pages artifacts itself (artifacts.ts).
     limit: 500,
+    // Revision 3 pages after the last row listed, so a file deleted between
+    // pages shifts none; revision 1's offsets would skip one.
+    ...((connection.schemaRevision?.('core.artifact.list') ?? 1) >=
+    CORE_ARTIFACT_LIST_ORIGIN_REVISION
+      ? { revision: CORE_ARTIFACT_LIST_ORIGIN_REVISION }
+      : {}),
   });
   const reply = await (signal === undefined
     ? request

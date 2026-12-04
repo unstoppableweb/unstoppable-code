@@ -126,6 +126,11 @@ export interface ActivityCardViewProps {
   readonly onRunAction?: (key: string) => void;
   /** More opened, so the host can load the bodies its actions live in. */
   readonly onMoreOpen?: () => void;
+  /**
+   * What the card says when no section has content, for a scope that shows
+   * only some sections. Absent, it says nothing has happened here yet.
+   */
+  readonly emptyTitle?: string;
 }
 
 const NO_KEYS: ReadonlySet<string> = new Set();
@@ -439,6 +444,7 @@ export function ActivityCardView({
   onHiddenChange,
   onRunAction,
   onMoreOpen,
+  emptyTitle = 'Nothing has happened here yet.',
 }: ActivityCardViewProps): JSX.Element {
   const sensors = useSensors(
     useSensor(PointerSensor, {
@@ -525,7 +531,7 @@ export function ActivityCardView({
               title={
                 hiddenRows.some((row) => row.group !== 'add')
                   ? 'Every section with content is hidden.'
-                  : 'Nothing has happened here yet.'
+                  : emptyTitle
               }
             />
           </div>

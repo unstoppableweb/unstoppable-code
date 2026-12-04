@@ -68,6 +68,15 @@ export const QUEUE_COMMAND_UNCONFIRMED_NOTICE =
 /** A queued message's edit whose answer never came (CAN-7196). */
 export const QUEUE_EDIT_UNCONFIRMED_NOTICE =
   'Your edit may have saved. The queue now shows the current text.';
+/**
+ * A queued message's Cancel or Run now whose answer never came, on a chat
+ * whose queue can't be read again (one message too large; CAN-6924).
+ */
+export const QUEUE_COMMAND_UNREADABLE_NOTICE =
+  "Couldn't confirm that, and the queue can't be shown here.";
+/** The same for an edit that may have saved (CAN-6924). */
+export const QUEUE_EDIT_UNREADABLE_NOTICE =
+  "Your edit may have saved, but the queue can't be shown here.";
 
 /**
  * A queued message's Cancel or Run now that may have landed, while its queue

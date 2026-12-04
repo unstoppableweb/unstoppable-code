@@ -15,6 +15,19 @@
 // ---------------------------------------------------------------------------
 
 import {
+  RECOMMENDED_CONNECTOR_CANDIDATES_PAGE_LIMIT,
+  type CatalogRecommendedConnectorCandidatesParams,
+  type CatalogRecommendedConnectorCandidatesResult,
+  CapabilitySetupRecommendedConnectorRefSchema,
+  CAPABILITY_SETUP_RECOMMENDED_CONNECTOR_LOGO_URL_MAX_LENGTH,
+  CAPABILITY_SETUP_RECOMMENDED_CONNECTOR_NAME_MAX_LENGTH,
+  StoredOrganizationRecommendedConnectorsSchema,
+  StoredProjectRecommendedConnectorSetupSchema,
+  uniqueRecommendedConnectorRefs,
+  resolveProjectRecommendedConnectorSet,
+  type CapabilitySetupRecommendedConnectorRef,
+  type CapabilitySetupRecommendedConnectorItem,
+  type StoredProjectRecommendedConnectorSetup,
   CAPABILITY_SETUP_DESCRIPTION_MAX_LENGTH,
   CAPABILITY_SETUP_ITEM_LIMIT,
   CAPABILITY_SETUP_NAME_MAX_LENGTH,
@@ -48,6 +61,8 @@ export interface OrganizationItemRecord {
   readonly description: string | null;
   /** The internal id of the owning organization, or null when not one. */
   readonly ownerOrganizationId: number | null;
+  /** Who shared this item with the organization (display name in this org), or null. */
+  readonly sharedByName?: string | null;
 }
 
 /** An organization connection (`McpConnection`) as the store finds it. */
@@ -61,6 +76,8 @@ export interface ConnectorRecord {
   readonly status: CapabilitySetupConnectorItem['status'];
   /** The internal id of the owning organization, or null for a person's. */
   readonly ownerOrganizationId: number | null;
+  /** Who signed this connection in (display name in this org), or null. */
+  readonly connectedByName?: string | null;
 }
 
 export interface CapabilitySetupOrganization {
@@ -80,7 +97,36 @@ export type CompareAndSetResult =
   | { readonly ok: true; readonly revision: number }
   | { readonly ok: false };
 
+export interface RecommendedCatalogServer {
+  readonly key: string;
+  readonly name: string;
+  readonly logoUrl: string | null;
+  readonly desktopOnly: boolean;
+  readonly available: boolean;
+}
+
+export interface RecommendedConnectorCandidatesStore extends Pick<
+  CapabilitySetupStore,
+  'organization' | 'role' | 'projectAccess'
+> {
+  listCatalogServers(brandId: string): Promise<RecommendedCatalogServer[]>;
+}
+
+export class RecommendedConnectorCandidatesError extends Error {
+  constructor(
+    readonly code: 'notEditor' | 'invalidCursor',
+    message: string,
+  ) {
+    super(message);
+    this.name = 'RecommendedConnectorCandidatesError';
+  }
+}
+
 export interface CapabilitySetupStore {
+  catalogServers(
+    brandId: string,
+    keys: readonly string[],
+  ): Promise<RecommendedCatalogServer[]>;
   /**
    * Runs `read` on one database snapshot, for reads that must agree: a
    * project's setup and the organization's defaults, which the connector
@@ -101,6 +147,7 @@ export interface CapabilitySetupStore {
   readDefaults(organizationId: number): Promise<{
     readonly items: unknown;
     readonly connectorItems: unknown;
+    readonly recommendedConnectorItems: unknown;
     readonly revision: number;
   }>;
   writeDefaults(
@@ -108,17 +155,21 @@ export interface CapabilitySetupStore {
     defaults: {
       readonly items: readonly CapabilitySetupItemRef[];
       readonly connectorItems: readonly CapabilitySetupConnectorRef[];
+      readonly recommendedConnectorItems: readonly CapabilitySetupRecommendedConnectorRef[];
     },
     expectedRevision: number,
     userId: number,
   ): Promise<CompareAndSetResult>;
-  readProjectSetup(
-    trackedWorkspaceId: number,
-  ): Promise<{ readonly setup: unknown; readonly revision: number }>;
+  readProjectSetup(trackedWorkspaceId: number): Promise<{
+    readonly setup: unknown;
+    readonly recommendedConnectorSetup: unknown;
+    readonly revision: number;
+  }>;
   writeProjectSetup(
     trackedWorkspaceId: number,
     setup: StoredProjectCapabilitySetup,
     expectedRevision: number,
+    recommendedConnectorSetup: StoredProjectRecommendedConnectorSetup,
   ): Promise<CompareAndSetResult>;
   /** The records `refs` name, whoever owns them; absent ids are left out. */
   items(
@@ -198,11 +249,16 @@ function marketplacePluginName(
   return ref.ref.type === 'skill' ? ref.ref.skill_name : ref.ref.plugin_name;
 }
 
-/** Each ref as a reader sees it, with its record's name and availability. */
+/**
+ * Each ref as a reader sees it, with its record's name and availability.
+ * Mutation outcomes pass `includeAttribution: false` so persisted idempotency
+ * records never retain a user's display name after account deletion.
+ */
 async function describe(
   store: CapabilitySetupStore,
   organizationId: number,
   refs: readonly CapabilitySetupItemRef[],
+  includeAttribution = true,
 ): Promise<CapabilitySetupItem[]> {
   const records = new Map(
     (await store.items(refs.filter(isOrganizationItem))).map((record) => [
@@ -219,6 +275,7 @@ async function describe(
           CAPABILITY_SETUP_NAME_MAX_LENGTH,
         ),
         description: null,
+        ...(includeAttribution ? { sharedBy: null } : {}),
         available: true,
       };
     const record = records.get(recordKey(ref));
@@ -226,8 +283,14 @@ async function describe(
     // ref: its current name and description are no longer this
     // organization's to show.
     if (record?.ownerOrganizationId !== organizationId)
-      return { ref, name: ref.id, description: null, available: false };
-    return { ...shown(record), ref, available: true };
+      return {
+        ref,
+        name: ref.id,
+        description: null,
+        ...(includeAttribution ? { sharedBy: null } : {}),
+        available: false,
+      };
+    return { ...shown(record, includeAttribution), ref, available: true };
   });
 }
 
@@ -235,7 +298,7 @@ async function describe(
  * Clips `text` to `max` UTF-16 code units, the length the protocol schema
  * checks, never splitting a surrogate pair.
  */
-function clip(text: string, max: number): string {
+export function clip(text: string, max: number): string {
   if (text.length <= max) return text;
   let out = '';
   for (const point of text) {
@@ -245,10 +308,21 @@ function clip(text: string, max: number): string {
   return out;
 }
 
-/** A record's name and description within the protocol's limits. */
-function shown(record: OrganizationItemRecord): {
+function namedPerson(name: string | null | undefined): { name: string } | null {
+  const trimmed = name?.trim() ?? '';
+  return trimmed === ''
+    ? null
+    : { name: clip(trimmed, CAPABILITY_SETUP_NAME_MAX_LENGTH) };
+}
+
+/** A record's name, description and optional sharer within the protocol's limits. */
+function shown(
+  record: OrganizationItemRecord,
+  includeAttribution = true,
+): {
   name: string;
   description: string | null;
+  sharedBy?: { name: string } | null;
 } {
   return {
     name: clip(record.name, CAPABILITY_SETUP_NAME_MAX_LENGTH),
@@ -256,6 +330,9 @@ function shown(record: OrganizationItemRecord): {
       record.description === null
         ? null
         : clip(record.description, CAPABILITY_SETUP_DESCRIPTION_MAX_LENGTH),
+    ...(includeAttribution
+      ? { sharedBy: namedPerson(record.sharedByName) }
+      : {}),
   };
 }
 
@@ -294,6 +371,7 @@ async function describeConnectors(
   store: CapabilitySetupStore,
   organizationId: number,
   refs: readonly CapabilitySetupConnectorRef[],
+  includeAttribution = true,
 ): Promise<CapabilitySetupConnectorItem[]> {
   if (refs.length === 0) return [];
   const records = new Map(
@@ -313,18 +391,27 @@ async function describeConnectors(
         serverKey: '',
         identityKind: 'user',
         status: 'disconnected',
+        ...(includeAttribution ? { connectedBy: null } : {}),
         available: false,
       };
-    return { ...connectorShown(record), ref, available: true };
+    return {
+      ...connectorShown(record, includeAttribution),
+      ref,
+      available: true,
+    };
   });
 }
 
-function connectorShown(record: ConnectorRecord): {
+function connectorShown(
+  record: ConnectorRecord,
+  includeAttribution = true,
+): {
   name: string;
   serverKey: string;
   configId: string;
   identityKind: ConnectorRecord['identityKind'];
   status: ConnectorRecord['status'];
+  connectedBy?: { name: string } | null;
 } {
   return {
     name: clip(record.name, CAPABILITY_SETUP_NAME_MAX_LENGTH),
@@ -332,14 +419,18 @@ function connectorShown(record: ConnectorRecord): {
     configId: clip(record.configId, CAPABILITY_SETUP_NAME_MAX_LENGTH),
     identityKind: record.identityKind,
     status: record.status,
+    ...(includeAttribution
+      ? { connectedBy: namedPerson(record.connectedByName) }
+      : {}),
   };
 }
 
 function connectorCandidates(
   records: readonly ConnectorRecord[],
+  includeAttribution = true,
 ): CapabilitySetupConnectorItem[] {
   return records.slice(0, CAPABILITY_SETUP_ITEM_LIMIT * 4).map((record) => ({
-    ...connectorShown(record),
+    ...connectorShown(record, includeAttribution),
     ref: { kind: 'connector', id: record.id },
     available: true,
   }));
@@ -384,10 +475,10 @@ const conflict = (what: string) =>
   );
 
 async function organizationForMember(
-  store: CapabilitySetupStore,
+  store: Pick<CapabilitySetupStore, 'organization' | 'role'>,
   userId: number,
   organizationExternalId: string,
-) {
+): Promise<{ organization: CapabilitySetupOrganization; canEdit: boolean }> {
   const organization = await store.organization(organizationExternalId);
   const role = organization ? await store.role(organization.id, userId) : null;
   if (!organization || role === null) throw notFound('organization');
@@ -450,6 +541,7 @@ export async function getOrganizationCapabilityDefaults(
   store: CapabilitySetupStore,
   userId: number,
   organizationExternalId: string,
+  brandId: string,
 ): Promise<CatalogOrganizationDefaultsGetResult> {
   const { organization, canEdit } = await organizationForMember(
     store,
@@ -473,6 +565,13 @@ export async function getOrganizationCapabilityDefaults(
       }),
     ),
     canEdit,
+    recommendedConnectors: {
+      items: await describeRecommendations(
+        store,
+        brandId,
+        storedRecommendations(stored.recommendedConnectorItems),
+      ),
+    },
     connectors: {
       items: await describeConnectors(
         store,
@@ -493,7 +592,9 @@ export async function updateOrganizationCapabilityDefaults(
     readonly items: readonly CapabilitySetupItemRef[];
     /** Absent leaves the default connections unchanged. */
     readonly connectors?: readonly CapabilitySetupConnectorRef[];
+    readonly recommendedConnectors?: readonly CapabilitySetupRecommendedConnectorRef[];
   },
+  brandId: string,
 ) {
   const { organization, canEdit } = await organizationForMember(
     store,
@@ -522,9 +623,25 @@ export async function updateOrganizationCapabilityDefaults(
     connectorItems = uniqueConnectorRefs(input.connectors);
     await assertOwnedConnectors(store, organization.id, connectorItems);
   }
+  const previous = await store.readDefaults(organization.id);
+  if (previous.revision !== input.expectedRevision)
+    throw conflict('organization defaults');
+  const currentRecommendations = storedRecommendations(
+    previous.recommendedConnectorItems,
+  );
+  const recommendedConnectorItems =
+    input.recommendedConnectors === undefined
+      ? currentRecommendations
+      : uniqueRecommendedConnectorRefs(input.recommendedConnectors);
+  await assertNewRecommendations(
+    store,
+    brandId,
+    recommendedConnectorItems,
+    currentRecommendations,
+  );
   const written = await store.writeDefaults(
     organization.id,
-    { items, connectorItems },
+    { items, connectorItems, recommendedConnectorItems },
     input.expectedRevision,
     userId,
   );
@@ -536,15 +653,27 @@ export async function updateOrganizationCapabilityDefaults(
   return {
     organizationId: organization.externalId,
     revision: written.revision,
-    items: await describe(store, organization.id, items),
+    recommendedConnectors: {
+      items: await describeRecommendations(
+        store,
+        brandId,
+        recommendedConnectorItems,
+      ),
+    },
+    items: await describe(store, organization.id, items, false),
     connectors: {
-      items: await describeConnectors(store, organization.id, connectorItems),
+      items: await describeConnectors(
+        store,
+        organization.id,
+        connectorItems,
+        false,
+      ),
     },
   };
 }
 
 async function projectForReader(
-  store: CapabilitySetupStore,
+  store: Pick<CapabilitySetupStore, 'projectAccess'>,
   userId: number,
   projectExternalId: string,
 ): Promise<CapabilitySetupProjectAccess> {
@@ -575,6 +704,8 @@ async function projectSetupResult(
   store: CapabilitySetupStore,
   access: CapabilitySetupProjectAccess,
   userId: number,
+  brandId: string,
+  includeAttribution: boolean,
 ): Promise<CatalogProjectSetupGetResult> {
   const both = (reader: CapabilitySetupStore) =>
     Promise.all([
@@ -593,10 +724,12 @@ async function projectSetupResult(
   });
   const described = new Map(
     (
-      await describe(store, access.organization.id, [
-        ...organizationDefaults,
-        ...setup.added,
-      ])
+      await describe(
+        store,
+        access.organization.id,
+        [...organizationDefaults, ...setup.added],
+        includeAttribution,
+      )
     ).map((item) => [capabilitySetupItemKey(item.ref), item]),
   );
   const view = (ref: CapabilitySetupItemRef): CapabilitySetupItem =>
@@ -604,6 +737,7 @@ async function projectSetupResult(
       ref,
       name: isOrganizationItem(ref) ? ref.id : marketplacePluginName(ref),
       description: null,
+      ...(includeAttribution ? { sharedBy: null } : {}),
       available: false,
     };
   const [canManage, canUse] = await Promise.all([
@@ -617,6 +751,7 @@ async function projectSetupResult(
       canManage,
       storedConnectorDefaults(defaults.connectorItems),
       setup.connectors,
+      includeAttribution,
     )),
     canUse,
   };
@@ -635,6 +770,13 @@ async function projectSetupResult(
     })),
     canEdit: access.canEdit,
     connectors,
+    recommendedConnectors: await projectRecommendations(
+      store,
+      brandId,
+      access.canEdit,
+      storedRecommendations(defaults.recommendedConnectorItems),
+      storedRecommendationSetup(stored.recommendedConnectorSetup),
+    ),
   };
 }
 
@@ -645,14 +787,17 @@ async function projectConnectorSetup(
   canEdit: boolean,
   organizationDefaults: readonly CapabilitySetupConnectorRef[],
   setup: StoredProjectConnectorSetup | undefined,
+  includeAttribution: boolean,
 ): Promise<CatalogProjectConnectorSetup> {
   const organizationId = access.organization.id;
   const added = setup?.added ?? [];
   const [described, owned] = await Promise.all([
-    describeConnectors(store, organizationId, [
-      ...organizationDefaults,
-      ...added,
-    ]),
+    describeConnectors(
+      store,
+      organizationId,
+      [...organizationDefaults, ...added],
+      includeAttribution,
+    ),
     canEdit ? store.ownedConnections(organizationId) : Promise.resolve([]),
   ]);
   const byId = new Map(described.map((item) => [item.ref.id, item]));
@@ -663,6 +808,7 @@ async function projectConnectorSetup(
       serverKey: '',
       identityKind: 'user' as const,
       status: 'disconnected' as const,
+      ...(includeAttribution ? { connectedBy: null } : {}),
       available: false,
     };
   return {
@@ -673,7 +819,7 @@ async function projectConnectorSetup(
     effective: resolveProjectConnectorSet({ organizationDefaults, setup }).map(
       ({ ref, source, limit }) => ({ item: view(ref), source, limit }),
     ),
-    candidates: connectorCandidates(owned),
+    candidates: connectorCandidates(owned, includeAttribution),
     canEdit,
   };
 }
@@ -682,11 +828,14 @@ export async function getProjectCapabilitySetup(
   store: CapabilitySetupStore,
   userId: number,
   projectExternalId: string,
+  brandId: string,
 ): Promise<CatalogProjectSetupGetResult> {
   return projectSetupResult(
     store,
     await projectForReader(store, userId, projectExternalId),
     userId,
+    brandId,
+    true,
   );
 }
 
@@ -701,7 +850,9 @@ export async function updateProjectCapabilitySetup(
     readonly dismissedRecommendations: readonly string[];
     /** Absent leaves the project's connections unchanged. */
     readonly connectors?: StoredProjectConnectorSetup;
+    readonly recommendedConnectors?: StoredProjectRecommendedConnectorSetup;
   },
+  brandId: string,
 ): Promise<CatalogProjectSetupGetResult> {
   const access = await projectForReader(store, userId, input.projectId);
   if (!access.canEdit)
@@ -724,13 +875,37 @@ export async function updateProjectCapabilitySetup(
     dismissedRecommendations: [...new Set(input.dismissedRecommendations)],
     ...(connectors === undefined ? {} : { connectors }),
   };
+  const previous = await store.readProjectSetup(access.trackedWorkspaceId);
+  if (previous.revision !== input.expectedRevision)
+    throw conflict('project setup');
+  const currentRecommendations = storedRecommendationSetup(
+    previous.recommendedConnectorSetup,
+  );
+  const recommendedConnectors =
+    input.recommendedConnectors === undefined
+      ? currentRecommendations
+      : {
+          added: uniqueRecommendedConnectorRefs(
+            input.recommendedConnectors.added,
+          ),
+          removed: uniqueRecommendedConnectorRefs(
+            input.recommendedConnectors.removed,
+          ),
+        };
+  await assertNewRecommendations(
+    store,
+    brandId,
+    recommendedConnectors.added,
+    currentRecommendations.added,
+  );
   const written = await store.writeProjectSetup(
     access.trackedWorkspaceId,
     setup,
     input.expectedRevision,
+    recommendedConnectors,
   );
   if (!written.ok) throw conflict('project setup');
-  return projectSetupResult(store, access, userId);
+  return projectSetupResult(store, access, userId, brandId, false);
 }
 
 /**
@@ -784,4 +959,201 @@ async function projectConnectorsToWrite(
     limits[id] = [...new Set(tools)];
   }
   return { added, removed, limits };
+}
+
+/** Separate storage preserves the strict capabilitySetup JSON for old servers. */
+export function storedRecommendations(
+  value: unknown,
+): CapabilitySetupRecommendedConnectorRef[] {
+  const parsed = StoredOrganizationRecommendedConnectorsSchema.safeParse(value);
+  return parsed.success ? uniqueRecommendedConnectorRefs(parsed.data) : [];
+}
+
+export function storedRecommendationSetup(
+  value: unknown,
+): StoredProjectRecommendedConnectorSetup {
+  const parsed = StoredProjectRecommendedConnectorSetupSchema.safeParse(value);
+  return parsed.success
+    ? {
+        added: uniqueRecommendedConnectorRefs(parsed.data.added),
+        removed: uniqueRecommendedConnectorRefs(parsed.data.removed),
+      }
+    : { added: [], removed: [] };
+}
+
+export function recommendationItem(
+  ref: CapabilitySetupRecommendedConnectorRef,
+  record?: RecommendedCatalogServer,
+): CapabilitySetupRecommendedConnectorItem {
+  const logoUrl = record?.logoUrl ?? null;
+  return {
+    ref,
+    name: clip(
+      record?.name ?? ref.serverKey,
+      CAPABILITY_SETUP_RECOMMENDED_CONNECTOR_NAME_MAX_LENGTH,
+    ),
+    // A catalog URL longer than the wire allows (512 UTF-16 code units), or
+    // one JSON would escape, is left out rather than failing the result.
+    logoUrl:
+      logoUrl !== null &&
+      logoUrl.length <=
+        CAPABILITY_SETUP_RECOMMENDED_CONNECTOR_LOGO_URL_MAX_LENGTH &&
+      JSON.stringify(logoUrl).length === logoUrl.length + 2
+        ? logoUrl
+        : null,
+    desktopOnly: record?.desktopOnly ?? false,
+    available: record?.available ?? false,
+  };
+}
+
+export async function listRecommendedConnectorCandidates(
+  store: RecommendedConnectorCandidatesStore,
+  userId: number,
+  brandId: string,
+  params: CatalogRecommendedConnectorCandidatesParams,
+): Promise<CatalogRecommendedConnectorCandidatesResult> {
+  const { scope, cursor } = params;
+  const access =
+    scope.kind === 'organization'
+      ? await organizationForMember(store, userId, scope.organizationId)
+      : await projectForReader(store, userId, scope.projectId);
+  if (!access.canEdit)
+    throw new RecommendedConnectorCandidatesError(
+      'notEditor',
+      'Only setup editors can list recommended connector candidates.',
+    );
+
+  const offset = cursor === undefined ? 0 : Number(cursor);
+  if (
+    (cursor !== undefined && !/^(0|[1-9][0-9]*)$/.test(cursor)) ||
+    !Number.isSafeInteger(offset)
+  )
+    throw new RecommendedConnectorCandidatesError(
+      'invalidCursor',
+      'Invalid recommended connector candidates cursor.',
+    );
+
+  const query = params.query?.toLowerCase() ?? '';
+  const limit = Math.min(
+    params.limit ?? 20,
+    RECOMMENDED_CONNECTOR_CANDIDATES_PAGE_LIMIT,
+  );
+  const eligible = (await store.listCatalogServers(brandId))
+    .filter(
+      (record) =>
+        record.available &&
+        !record.desktopOnly &&
+        (record.name.toLowerCase().includes(query) ||
+          record.key.toLowerCase().includes(query)) &&
+        CapabilitySetupRecommendedConnectorRefSchema.safeParse({
+          kind: 'recommendedConnector',
+          serverKey: record.key,
+        }).success,
+    )
+    .sort(
+      (a, b) =>
+        a.name.localeCompare(b.name, 'en') ||
+        (a.key < b.key ? -1 : a.key > b.key ? 1 : 0),
+    );
+  const end = offset + limit;
+  return {
+    items: eligible
+      .slice(offset, end)
+      .map((record) =>
+        recommendationItem(
+          { kind: 'recommendedConnector', serverKey: record.key },
+          record,
+        ),
+      ),
+    nextCursor: end < eligible.length ? String(end) : null,
+  };
+}
+
+async function describeRecommendations(
+  store: CapabilitySetupStore,
+  brandId: string,
+  refs: readonly CapabilitySetupRecommendedConnectorRef[],
+) {
+  const records = new Map(
+    (refs.length
+      ? await store.catalogServers(
+          brandId,
+          refs.map((ref) => ref.serverKey),
+        )
+      : []
+    ).map((record) => [record.key, record]),
+  );
+  return refs.map((ref) => recommendationItem(ref, records.get(ref.serverKey)));
+}
+
+/** Retired refs and removal tombstones are intentionally never revalidated. */
+async function assertNewRecommendations(
+  store: CapabilitySetupStore,
+  brandId: string,
+  refs: readonly CapabilitySetupRecommendedConnectorRef[],
+  current: readonly CapabilitySetupRecommendedConnectorRef[],
+) {
+  const existing = new Set(current.map((ref) => ref.serverKey));
+  const added = refs.filter((ref) => !existing.has(ref.serverKey));
+  if (added.length === 0) return;
+  const valid = new Set(
+    (
+      await store.catalogServers(
+        brandId,
+        added.map((ref) => ref.serverKey),
+      )
+    )
+      .filter((record) => record.available)
+      .map((record) => record.key),
+  );
+  if (added.some((ref) => !valid.has(ref.serverKey)))
+    throw new CapabilitySetupError(
+      'invalidItem',
+      'The recommended connector is not available for hosted sign-in.',
+    );
+}
+
+async function projectRecommendations(
+  store: CapabilitySetupStore,
+  brandId: string,
+  canEdit: boolean,
+  organizationDefaults: CapabilitySetupRecommendedConnectorRef[],
+  setup: StoredProjectRecommendedConnectorSetup,
+) {
+  const items = await describeRecommendations(store, brandId, [
+    ...organizationDefaults,
+    ...setup.added,
+  ]);
+  const byKey = new Map(items.map((item) => [item.ref.serverKey, item]));
+  const view = (ref: CapabilitySetupRecommendedConnectorRef) =>
+    byKey.get(ref.serverKey) ?? recommendationItem(ref);
+  return {
+    organizationDefaults: organizationDefaults.map(view),
+    added: setup.added.map(view),
+    removed: setup.removed,
+    effective: resolveProjectRecommendedConnectorSet({
+      organizationDefaults,
+      setup,
+    }).map(({ ref, source }) => ({ ref, source })),
+    canEdit,
+  };
+}
+
+/**
+ * What a keyed setup write's idempotency digest covers. A write that carries
+ * recommended connectors is validated and described against the request's
+ * brand catalog, so its brand is part of the request and a retry under
+ * another brand is a different one. Every other write keeps the plain params,
+ * as before recommendations existed, so a save committed by an older server
+ * still replays on a newer one. `brandId` sits beside the params at the top
+ * level, where the idempotency helper strips `_meta`, so trace and deadline
+ * metadata never enter the digest and both transports agree.
+ */
+export function capabilitySetupDigestInput(
+  params: Readonly<Record<string, unknown>>,
+  brandId: string,
+): Readonly<Record<string, unknown>> {
+  return params.recommendedConnectors === undefined
+    ? params
+    : { ...params, brandId };
 }

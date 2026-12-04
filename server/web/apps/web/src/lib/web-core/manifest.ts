@@ -1,6 +1,8 @@
+import { WEB_CORE_RECOMMENDED_CONNECTORS_HANDLERS } from '@/lib/web-core/catalogs/recommended-connectors';
 import { WEB_CORE_CHAT_HISTORY_OPERATIONS } from './chat-history';
 import { WEB_CORE_MEMORY_WRITE_OPERATIONS } from './memory-writes';
 import { WEB_CORE_MEMORY_READ_OPERATIONS } from './memory-reads';
+import { CORE_WORKSPACE_PLUGINS_UPDATE_ADD_MCP_ACCOUNT_REVISION } from '@canopy/protocol/canopy-core';
 import {
   MEMORY_READ_SCHEMA_REVISION,
   MEMORY_CHAT_READ_SCHEMA_REVISION,
@@ -27,6 +29,7 @@ import {
   CORE_APPROVAL_REQUEST_LIST_DEFERRED_REVISION,
   CORE_ARCHIVE_CONTAINER_LIST_SCHEMA_REVISION,
   CORE_ARTIFACT_LIST_ORIGIN_REVISION,
+  CORE_CATALOG_MARKETPLACE_SYNC_SCHEMA_REVISION,
   CORE_CATALOG_SNAPSHOT_GET_CAPABILITY_CATALOG_REVISION,
   CORE_CHAT_CREATE_SCHEMA_REVISION,
   CORE_CHAT_EVENTS_CHAT_SCOPE_REVISION,
@@ -50,6 +53,7 @@ import {
   SHARED_ARTIFACT_GRANTS,
   SHARED_WITH_ME_TASK_REVISION,
   SHARING_READ_GRANT,
+  VOICE_TURN_GRANT,
   WORKER_GIT_COMMIT_SCHEMA_REVISION,
   WORKER_GIT_DIFF_SCHEMA_REVISION,
 } from '@canopy/protocol/canopy-core';
@@ -93,6 +97,7 @@ import { WEB_CORE_PULL_REQUEST_REVIEW_OPERATIONS } from '@/lib/web-core/pull-req
 import { WEB_CORE_ORGANIZATION_TRANSCRIPT_OPERATIONS } from '@/lib/web-core/organization-transcripts';
 import { WEB_CORE_SHARING_OPERATIONS } from '@/lib/web-core/sharing';
 import { WEB_CORE_SHARED_ARTIFACT_OPERATIONS } from '@/lib/web-core/shared-artifacts';
+import { WEB_CORE_VOICE_TURN_OPERATIONS } from '@/lib/web-core/voice-turn-credentials';
 import { WEB_CORE_OPERATION_OPERATIONS } from '@/lib/web-core/operation-get';
 import { WEB_CORE_PULL_REQUEST_OPERATIONS } from '@/lib/web-core/pull-requests';
 import type { WebCoreDomainOperation } from '@/lib/web-core/operations';
@@ -111,6 +116,7 @@ import { WEB_CORE_WORKSPACE_REORDER_OPERATIONS } from '@/lib/web-core/workspace-
 import { WEB_CORE_WORKSPACE_OPERATIONS } from '@/lib/web-core/workspaces';
 import { WEB_CORE_WORKTREE_RECOVERY_OPERATIONS } from '@/lib/web-core/worktree-recovery';
 import { WEB_CORE_CATALOG_WRITE_HANDLERS } from '@/lib/web-core/catalogs/selection-update';
+import { WEB_CORE_CATALOG_MARKETPLACE_HANDLERS } from '@/lib/web-core/catalogs/marketplaces';
 import { WEB_CORE_CAPABILITY_SETUP_HANDLERS } from '@/lib/web-core/catalogs/capability-setup';
 import {
   WEB_CORE_ORGANIZATION_CONNECTION_HANDLERS,
@@ -186,9 +192,11 @@ export const WEB_CORE_HANDLERS: Readonly<
   ...WEB_CORE_ARTIFACT_OPERATIONS,
   ...WEB_CORE_ARTIFACT_UPLOAD_OPERATIONS,
   ...WEB_CORE_CATALOG_WRITE_HANDLERS,
+  ...WEB_CORE_CATALOG_MARKETPLACE_HANDLERS,
   // Organization defaults and project setups (CAN-6236); signed-in users,
   // each call rechecking membership and project access (capability-setup.ts).
   ...WEB_CORE_CAPABILITY_SETUP_HANDLERS,
+  ...WEB_CORE_RECOMMENDED_CONNECTORS_HANDLERS,
   // Shared connection claims (CAN-6243); signed-in desktop keys only, each
   // call rechecking the person's project grant (shared-connections.ts).
   ...WEB_CORE_SHARED_CONNECTION_HANDLERS,
@@ -226,6 +234,9 @@ export const WEB_CORE_HANDLERS: Readonly<
   // Browser and desktop-key sessions behind `canopy-shared-artifacts`
   // through each operation's `available`; every call reauthorizes (CAN-8016).
   ...WEB_CORE_SHARED_ARTIFACT_OPERATIONS,
+  // Desktop keys only, behind `canopy-shared-phone-voice-calls` and the TURN
+  // host and secret through `available` (voice-turn-credentials.ts).
+  ...WEB_CORE_VOICE_TURN_OPERATIONS,
 };
 
 // Read per call, so a test can register fixture operations.
@@ -297,6 +308,10 @@ export function webCoreGrants(
                 SHARED_ARTIFACT_GRANTS.moderate,
               ]
             : []),
+          // Phone call TURN credentials: a desktop key only, the one caller
+          // (desktop main), never a browser or agent session
+          // (voice-turn-credentials.ts).
+          ...(auth?.kind === 'desktop-key' ? [VOICE_TURN_GRANT] : []),
           ...(auth?.kind === 'agent-chat'
             ? ['core.memory.read', 'core.memory.write']
             : []),
@@ -402,6 +417,9 @@ export async function webCoreUnavailableOperations(
  * (protocol rule 5). A client asks for one only when it is advertised.
  */
 export const WEB_CORE_SCHEMA_REVISIONS: Readonly<Record<string, number>> = {
+  // The guarded account add for cloud workspaces (CAN-8460 Use here).
+  'core.workspace.plugins.update':
+    CORE_WORKSPACE_PLUGINS_UPDATE_ADD_MCP_ACCOUNT_REVISION,
   'core.memory.search': MEMORY_READ_SCHEMA_REVISION,
   'core.memory.chats.search': MEMORY_CHAT_READ_SCHEMA_REVISION,
   'core.memory.chats.excerpt': MEMORY_CHAT_READ_SCHEMA_REVISION,
@@ -420,6 +438,9 @@ export const WEB_CORE_SCHEMA_REVISIONS: Readonly<Record<string, number>> = {
   // capability catalog (CAN-6924).
   'core.catalog.snapshot.get':
     CORE_CATALOG_SNAPSHOT_GET_CAPABILITY_CATALOG_REVISION,
+  // Each synced plugin's security audit (CAN-6924).
+  'core.catalog.marketplace.sync':
+    CORE_CATALOG_MARKETPLACE_SYNC_SCHEMA_REVISION,
   // The created chat and its sidebar groups, as the REST create answers
   // them, from the REST create's fields (CAN-6924).
   'core.chat.create': CORE_CHAT_CREATE_SCHEMA_REVISION,

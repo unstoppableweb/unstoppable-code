@@ -6,7 +6,6 @@ import {
   useEffect,
   useLayoutEffect,
   useMemo,
-  useRef,
   useState,
   useSyncExternalStore,
   type JSX,
@@ -15,15 +14,8 @@ import {
 import { chatTabLabel } from '@canopy/protocol';
 import { usePathname, useRouter, useSearchParams } from 'next/navigation';
 import { useGuestGate } from '@/components/guest-gate';
-import {
-  chatRoutePath,
-  isChatRoutePathname,
-  parseChatRoutePathname,
-} from '@/lib/chat-route';
-import {
-  cloudChatLocalId,
-  cloudExternalIdOf,
-} from '@/lib/cloud-client/cloud-snapshot';
+import { isChatRoutePathname, parseChatRoutePathname } from '@/lib/chat-route';
+import { cloudChatLocalId } from '@/lib/cloud-client/cloud-snapshot';
 import {
   SidebarGuestProjectsCard,
   sidebarContextSwitcherAvailable,
@@ -54,7 +46,14 @@ import {
   mergeChatShellStates,
   type RemoteControlLeg,
 } from '@/components/chat/chat-shell-state';
-import type { RemoteControlSessionShellState } from '@/components/remote-control/remote-control-types';
+import {
+  emptyRemoteControlShellState,
+  type RemoteControlSessionShellState,
+} from '@/components/remote-control/remote-control-types';
+import {
+  DEFAULT_COWORK_WORKSPACE_ID,
+  DEFAULT_COWORK_WORKSPACE_NAME,
+} from '@canopy/protocol/ui-labels';
 import {
   readPersistedRemoteControlTarget,
   writePersistedRemoteControlTarget,
@@ -89,10 +88,6 @@ import { Button } from '@canopy/ui-shared/components';
 import { DirectRemoteControlProvider } from '@/components/chat/direct-remote-control-provider';
 import { navigateToChatRoute } from './chat-shell-navigation';
 import { guestSignInHref } from './guest-sign-in';
-import {
-  guestTaskChatLocalId,
-  projectGuestSidebarState,
-} from './guest-sidebar-snapshot';
 import {
   SidebarNavigateHrefContext,
   SidebarStoreContext,
@@ -210,7 +205,24 @@ const GUEST_POLICY: SidebarValueInput['policy'] = {
 };
 
 const NO_ACTIVITY_SOURCES: readonly ContextActivitySource[] = [];
-const CLOUD_ACTIVITY_SOURCES: readonly ContextActivitySource[] = ['cloud'];
+
+/** A guest's rail lists no chats: only the synthetic Chats catch-all. */
+const GUEST_SNAPSHOT: RemoteControlSessionShellState = {
+  ...emptyRemoteControlShellState('active'),
+  workspaces: [
+    {
+      localId: DEFAULT_COWORK_WORKSPACE_ID,
+      name: DEFAULT_COWORK_WORKSPACE_NAME,
+      type: 'cowork',
+      layout: 'flat',
+      itemSortMode: 'last-updated',
+      order: 0,
+    },
+  ],
+};
+
+/** No chat row or search result exists for a guest to open. */
+function ignore(): void {}
 
 /**
  * The one line under a guest's empty Chats header (CAN-2989). The header and
@@ -228,11 +240,9 @@ export const GUEST_CHATS_EMPTY_LABEL = 'Your chats show up here';
  * would list, and a Sign in footer, through the same single `AppSidebar`
  * mount.
  *
- * `chatsEnabled` is the one data leg it owns: the resolved `canopy-cloud-agents`
- * flag for an anonymous session, and `false` for a visitor with no session at
- * all. When on, the guest's own cloud task chats are polled and listed under
- * Chats; when off, no cloud request is issued and nothing cached is shown.
- * Nothing here polls a browser session or starts onboarding in either form:
+ * It reads no data: the cloud routes answer a guest as no session
+ * (CAN-6924), so the Chats section lists no chats.
+ * Nothing here polls a browser session or starts onboarding:
  * `NO_REMOTE_CONTROL_SESSION` stands in for the session so no descendant falls back to
  * discovering one.
  */
@@ -243,10 +253,8 @@ const GUEST_ACCOUNT_KEY = 'guest';
 
 export function GuestSidebarProvider({
   children,
-  chatsEnabled,
 }: {
   readonly children: ReactNode;
-  readonly chatsEnabled: boolean;
 }): JSX.Element {
   const pathname = usePathname();
   const router = useRouter();
@@ -256,77 +264,6 @@ export function GuestSidebarProvider({
   );
   const { closeDrawer } = store;
 
-  const routeLocation = parseChatRoutePathname(pathname);
-  const routeChatId =
-    chatsEnabled && routeLocation?.kind === 'chat'
-      ? routeLocation.chatId
-      : null;
-  const [refreshKey, setRefreshKey] = useState<string | null>(null);
-  const cloud = useCloudSidebarState(chatsEnabled ? 'active' : 'off', {
-    refreshKey,
-  });
-  // The hook clears its state in an effect, one render after the leg turns
-  // off; gating here keeps that render from painting the rows it still holds.
-  const cloudState = chatsEnabled ? cloud.state : null;
-  const snapshot = useMemo(
-    () => projectGuestSidebarState(cloudState),
-    [cloudState],
-  );
-  const selectedChatId = guestTaskChatLocalId(cloudState, routeChatId);
-  const selection = useMemo(
-    (): SidebarSelection =>
-      selectedChatId === null
-        ? null
-        : { kind: 'standalone-chat', standaloneChatId: selectedChatId },
-    [selectedChatId],
-  );
-
-  // A chat the guest just created has a URL before the next poll lists it.
-  // Arriving on a chat the rail does not list asks for one read now. Latched
-  // per arrival: the rows changing, a rerender, or that read failing cannot
-  // ask again, and ordinary polling covers anything still missing. Mounting
-  // on a chat URL asks for nothing, since the first read is already underway.
-  const handledRouteChatId = useRef(routeChatId);
-  const refreshCount = useRef(0);
-  useEffect(() => {
-    if (handledRouteChatId.current === routeChatId) return;
-    handledRouteChatId.current = routeChatId;
-    if (routeChatId === null) return;
-    if (guestTaskChatLocalId(cloudState, routeChatId) !== null) return;
-    refreshCount.current += 1;
-    // External sync: the key restarts the cloud read chain.
-    setRefreshKey(`unlisted-chat:${refreshCount.current}`);
-  }, [routeChatId, cloudState]);
-
-  const openChat = useCallback(
-    (chatLocalId: string): void => {
-      // A row the snapshot no longer carries has nowhere to go.
-      if (
-        !snapshot.standaloneChats.some((chat) => chat.localId === chatLocalId)
-      )
-        return;
-      closeDrawer();
-      navigateToChatRoute(
-        router,
-        chatRoutePath(cloudExternalIdOf(chatLocalId)),
-      );
-    },
-    [closeDrawer, router, snapshot],
-  );
-  // Only chat rows navigate. The Chats header emits a workspace selection,
-  // which has no destination for a guest; its "+" is wired separately below.
-  const handleSelect = useCallback(
-    (next: SidebarSelection): void => {
-      if (next?.kind === 'standalone-chat') openChat(next.standaloneChatId);
-    },
-    [openChat],
-  );
-  const handleSearchSelect = useCallback(
-    (result: SidebarChatSearchResult): void => {
-      if (result.kind === 'standalone-chat') openChat(result.chatId);
-    },
-    [openChat],
-  );
   const handleCreateTask = useCallback((): void => {
     closeDrawer();
     navigateToChatRoute(router, CHAT_PAGE);
@@ -336,27 +273,18 @@ export function GuestSidebarProvider({
   // flag is on: Personal alone, with no account actions (decision
   // 2026-11-25, as on desktop signed out).
   const { switcherEnabled } = useWorkspaceContextOrganizations();
-  const cloudUsable = chatsEnabled && cloud.state !== null && !cloud.degraded;
-  // Whether the guest's chat list is known: no list exists with chats off,
-  // otherwise once a cloud read has succeeded. Not while the first read is
-  // pending or has failed.
-  const chatListKnown = !chatsEnabled || cloud.state !== null;
   const value = useMemo(
     (): SidebarValueInput => ({
-      snapshot,
-      activitySources: cloudUsable
-        ? CLOUD_ACTIVITY_SOURCES
-        : NO_ACTIVITY_SOURCES,
-      // The synthetic Chats workspace and its create action are usable before
-      // the first cloud read; rows appear when that read finishes.
+      snapshot: GUEST_SNAPSHOT,
+      activitySources: NO_ACTIVITY_SOURCES,
       contentState: 'ready',
-      selection,
+      selection: null,
       policy: GUEST_POLICY,
       chatSearchHydrating: false,
       worktreeChats: [],
-      onChatSearchSelect: handleSearchSelect,
+      onChatSearchSelect: ignore,
       surfaceProps: {
-        onSelect: handleSelect,
+        onSelect: ignore,
         onCreateTask: handleCreateTask,
         // The Chats header's "+" starts a chat exactly as New task does (same
         // function: drawer close, history entry in the shell, router off it,
@@ -364,11 +292,7 @@ export function GuestSidebarProvider({
         // on screen while the guest has no chats yet: `SidebarSurface` keeps
         // an empty Chats header whenever its "+" can start a chat.
         onCreateChatsSectionChat: handleCreateTask,
-        // Held back until the list is known: a returning guest's chats may be
-        // about to list, and the line would say they have none.
-        chatsSectionEmptyLabel: chatListKnown
-          ? GUEST_CHATS_EMPTY_LABEL
-          : undefined,
+        chatsSectionEmptyLabel: GUEST_CHATS_EMPTY_LABEL,
         navItemActions: sidebarNavItemActions({ closeDrawer }),
         headerSlot: brand ? <SidebarBrandRow brand={brand} /> : undefined,
         contextRowSlot: sidebarContextSwitcherAvailable({
@@ -393,18 +317,7 @@ export function GuestSidebarProvider({
         ),
       },
     }),
-    [
-      brand,
-      chatListKnown,
-      closeDrawer,
-      cloudUsable,
-      handleCreateTask,
-      handleSearchSelect,
-      handleSelect,
-      selection,
-      snapshot,
-      switcherEnabled,
-    ],
+    [brand, closeDrawer, handleCreateTask, switcherEnabled],
   );
   const chrome = useMemo(
     (): SidebarChrome => ({

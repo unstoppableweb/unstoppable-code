@@ -68,6 +68,7 @@ export {
   type CloudChatThread,
   type CloudChatThreadTarget,
   type ProjectCloudChatMessages,
+  projectCloudChatTranscript,
 } from './cloud-chat-thread';
 export {
   cloudCapabilityRows,

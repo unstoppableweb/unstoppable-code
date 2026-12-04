@@ -28,6 +28,13 @@ export const REMOTE_METHODS = {
    * error, which the controller treats as "not supported".
    */
   fileRead: 'file.read',
+  /**
+   * Controller → host, desktop sessions that negotiated web preview: serve
+   * one of the host's HTML files, with its folder, to this controller's
+   * preview tabs (CAN-8743). Hosts released before it answer with an
+   * unknown-method error, and the controller copies the file as before.
+   */
+  previewHtmlFile: 'preview.html-file',
   /** Host → controller: show a picker for a handler's file dialog. */
   dialogOpen: 'dialog.open',
   /**
@@ -130,7 +137,15 @@ export const REMOTE_EVENTS = {
  * Version 1 is every release before this check. After a bump, run
  * `pnpm run remote-control:contract:write`; see docs/remote-control-protocol.md.
  */
-export const REMOTE_PROTOCOL_VERSION = 30;
+export const REMOTE_PROTOCOL_VERSION = 31;
+
+/**
+ * The first protocol a host takes a delivery row's `editToken` at (CAN-8815).
+ * Its validators accept exact field sets, so an older host refuses a command
+ * that carries one: a browser sends it only to a host at this version or
+ * later. A desktop controller goes by the `deliveryEditTokens` capability.
+ */
+export const DELIVERY_EDIT_TOKEN_PROTOCOL_VERSION = 31;
 
 /**
  * The first protocol a desktop controller reads `refusedSend` at: a send the
@@ -488,6 +503,29 @@ export const FileReadResultSchema = z.object({
 });
 export type FileReadResult = z.infer<typeof FileReadResultSchema>;
 
+/** The HTML file a remote window opens; it must name its project. */
+export const PreviewHtmlFileParamsSchema = z.strictObject({
+  absolutePath: z.string().min(1).max(4096),
+  projectId: z.string().min(1).max(256),
+  worktreeId: z.string().min(1).max(256),
+});
+export type PreviewHtmlFileParams = z.infer<typeof PreviewHtmlFileParamsSchema>;
+
+/**
+ * Where the host serves it: a name and port on its loopback, which only this
+ * controller's preview tunnel may dial, and the page's token-prefixed path.
+ */
+export const PreviewHtmlFileResultSchema = z.strictObject({
+  /** `h-<hex>.localhost`: the page's own origin, which preview dials as loopback. */
+  host: z.string().regex(/^h-[0-9a-f]{32}\.localhost$/),
+  port: z.number().int().min(1).max(65535),
+  path: z
+    .string()
+    .regex(/^\/[\w-]{43}\/[^/]/)
+    .max(2048),
+});
+export type PreviewHtmlFileResult = z.infer<typeof PreviewHtmlFileResultSchema>;
+
 /**
  * The core operations a host serves over any session, before the protocol
  * check, and their versions. A paired computer on another protocol can still
@@ -503,6 +541,24 @@ export const REMOTE_CORE_OPERATIONS = {
   'core.update.apply.cancel': 1,
 } as const;
 export type RemoteCoreOperation = keyof typeof REMOTE_CORE_OPERATIONS;
+
+/**
+ * The core operations a host serves a browser controller (CAN-8398 1a): the
+ * file tree reads, as its `remote-device:<id>` principal with exactly
+ * `worker.filesystem.read`. Unlike `REMOTE_CORE_OPERATIONS` they all meet the
+ * per-call gate.
+ */
+export const REMOTE_BROWSER_CORE_OPERATIONS = {
+  'worker.filesystem.roots.list': 1,
+  'worker.filesystem.directory.list': 1,
+} as const;
+
+/**
+ * The longest a host runs a forwarded gated call: its deadline is the
+ * controller's expiry or this, whichever comes first, so a far-off expiry
+ * never holds a call longer. The daemon files route's own default.
+ */
+export const REMOTE_CORE_DEFAULT_DEADLINE_MS = 30_000;
 
 export const HelloResultSchema = z.object({
   name: z.string(),
@@ -521,6 +577,7 @@ export const HelloResultSchema = z.object({
       hostedDelegation: z.boolean(),
       /** The host serves `pair.revoke`. Absent means unsupported. */
       pairRevoke: z.boolean().optional(),
+      archiveScheduleImpact: z.boolean().optional(),
       /**
        * The host serves `secret-request.settle` to this controller. Absent
        * means unsupported.
@@ -587,7 +644,7 @@ const CoreOperationRefSchema = z.object({
 /**
  * When the controller stops waiting for a call, as an absolute time on the
  * host's session clock (CAN-4182). Required on every call or stream beyond
- * `REMOTE_CORE_OPERATIONS`, which keep the host's default deadline.
+ * `REMOTE_CORE_OPERATIONS`, which run with no forwarded deadline.
  */
 export const CoreCallExpirySchema = z.object({
   at: z.number().finite().nonnegative(),

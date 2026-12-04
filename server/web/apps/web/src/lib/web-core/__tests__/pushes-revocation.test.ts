@@ -1,10 +1,12 @@
 /** The connection's session, as the database holds it; null once deleted. */
 let mockSession: { expiresAt: Date } | null = null;
+/** The connection's queued pushes, as the database holds them. */
+let mockPushes: { sequence: number; message: unknown }[] = [];
 jest.mock('@/lib/prisma', () => ({
   prisma: {
     webCoreConnectionPush: {
       deleteMany: async () => ({ count: 0 }),
-      findMany: async () => [],
+      findMany: async () => mockPushes,
     },
     webCoreConnection: {
       // Deleting the session row cascades its connections away.
@@ -14,12 +16,19 @@ jest.mock('@/lib/prisma', () => ({
     },
   },
 }));
-jest.mock('@/lib/realtime/pg-listener', () => ({
-  WEB_CORE_PUSH_CHANNEL: 'web_core_pushes',
-  ensureRealtimeListener: async () => undefined,
-  registerRealtimeShutdownHook: () => () => undefined,
-  setWebCorePushHandler: () => undefined,
-}));
+jest.mock('@/lib/realtime/pg-listener', () => {
+  // The pod's wake for a connection's new push, as the listener calls it.
+  const wakes: ((connectionId: string) => void)[] = [];
+  return {
+    WEB_CORE_PUSH_CHANNEL: 'web_core_pushes',
+    ensureRealtimeListener: async () => undefined,
+    registerRealtimeShutdownHook: () => () => undefined,
+    setWebCorePushHandler: (wake: (connectionId: string) => void) => {
+      wakes.push(wake);
+    },
+    wakes,
+  };
+});
 /** The signal each push stream gives its subscriptions' pump. */
 const mockPumpSignals: AbortSignal[] = [];
 jest.mock('@/lib/web-core/streams', () => ({
@@ -44,6 +53,7 @@ beforeEach(() => {
   jest.useFakeTimers();
   mockPumpSignals.length = 0;
   mockSession = { expiresAt: new Date(Date.now() + 3_600_000) };
+  mockPushes = [];
 });
 
 afterEach(() => {
@@ -71,6 +81,44 @@ describe('web core push stream revocation (CAN-4185)', () => {
     // The user signs out: the session row and its connection are deleted.
     mockSession = null;
     await jest.advanceTimersByTimeAsync(KEEPALIVE_MS);
+    expect(ended).toBe(true);
+    await drained;
+  });
+
+  it("never sends an owner's push queued before their session expired, and ends the stream (CAN-7895)", async () => {
+    const response = await openWebCorePushStream(
+      { id: 7, externalId: 'connection-7', lastSentPushSequence: 0 },
+      0,
+      new AbortController().signal,
+      webCoreTestSession(1),
+    );
+    const reader = response.body?.getReader();
+    if (reader === undefined) throw new Error('The push stream has no body.');
+    const decoder = new TextDecoder();
+    let text = '';
+    let ended = false;
+    const drained = (async () => {
+      for (
+        let read = await reader.read();
+        !read.done;
+        read = await reader.read()
+      )
+        text += decoder.decode(read.value);
+      ended = true;
+    })();
+    // The opening flush finds nothing; a chat change is queued while the
+    // session stands, then the session expires before the wake. Expiry deletes
+    // no rows, so the queued push is still there (a deleted session would
+    // cascade it away with the connection).
+    await jest.advanceTimersByTimeAsync(0);
+    mockPushes = [{ sequence: 1, message: { jsonrpc: '2.0', method: 'x' } }];
+    mockSession = { expiresAt: new Date(Date.now() - 1) };
+    const { wakes } = jest.requireMock<{
+      wakes: ((connectionId: string) => void)[];
+    }>('@/lib/realtime/pg-listener');
+    for (const wake of wakes) wake('connection-7');
+    await jest.advanceTimersByTimeAsync(0);
+    expect(text).not.toContain('id: 1');
     expect(ended).toBe(true);
     await drained;
   });

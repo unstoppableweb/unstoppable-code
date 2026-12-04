@@ -218,7 +218,13 @@ export const WEB_DIRECT_REMOTE_OPERATIONS: {
     'onboardingTips.changed',
     'worktree.activityChanged',
   ],
-  members: ['bots', 'harnessSetup', 'sharedMultiRepo', 'transcripts'],
+  members: [
+    'archiveScheduleImpact',
+    'bots',
+    'harnessSetup',
+    'sharedMultiRepo',
+    'transcripts',
+  ],
 };
 
 /** The channels a browser controller may use, as a set. */
@@ -426,6 +432,16 @@ export interface DirectRemoteChildInput {
    * custom Bot (`features.botsArchive`, CAN-8299), read at call time.
    */
   readonly botsArchiveSupport?: () => 'supported' | 'unsupported' | 'unknown';
+  /**
+   * Whether the computer's open session reads the schedules a chat archive
+   * would break (`features.archiveScheduleImpact`), read at call time.
+   */
+  readonly archiveScheduleImpactSupported?: () => boolean;
+  /**
+   * Whether the computer's open session checks a delivery row editor's
+   * session token (protocol 31, CAN-8815), read at call time.
+   */
+  readonly deliveryEditTokensSupported?: () => boolean;
   /** The computer's link status for the composite's liveness gate. */
   readonly subscribeConnectionStatus: (
     handler: (event: ConnectionStatusEvent) => void,
@@ -441,7 +457,7 @@ export interface DirectRemoteChildInput {
 export function createDirectRemoteChild(
   input: DirectRemoteChildInput,
 ): CanopyClient {
-  return createIpcCanopyClient(input.transport, {
+  const client = createIpcCanopyClient(input.transport, {
     capabilities: directRemoteCapabilities(),
     authorizedChannels: BROWSER_CONTROLLER_CHANNEL_SET,
     appAdvisorTransport: input.appAdvisorTransport,
@@ -459,5 +475,14 @@ export function createDirectRemoteChild(
         window.open(url, '_blank', 'noopener');
       }),
     subscribeConnectionStatus: input.subscribeConnectionStatus,
+    ...(input.deliveryEditTokensSupported === undefined
+      ? {}
+      : { deliveryEditTokensSupported: input.deliveryEditTokensSupported }),
+    ...(input.archiveScheduleImpactSupported === undefined
+      ? {}
+      : {
+          archiveScheduleImpactSupported: input.archiveScheduleImpactSupported,
+        }),
   });
+  return client;
 }

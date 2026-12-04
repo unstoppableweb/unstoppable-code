@@ -7,19 +7,28 @@ import {
 } from '@/lib/cloud-client/conversation-v2-account-lifecycle';
 import {
   createWebCoreConnection,
+  WEB_CORE_KEEP_OPEN_CAP_MS,
   type WebCoreConnection,
 } from '@/lib/web-core-client/web-core-connection';
 
 /**
  * Closes the connection one microtask later, after the cleanups and
  * revocations that run in the same tick: the cloud terminals send their kills
- * on it (CAN-6094), and their hook's cleanup runs after this one's.
+ * on it (CAN-6094), and their hook's cleanup runs after this one's. A write
+ * kept open lands first, for at most `capMs`; a sign-out never waits.
  */
 export function closeWebCoreConnectionLater(
-  connection: Pick<WebCoreConnection, 'close'>,
+  connection: Pick<WebCoreConnection, 'close' | 'released'>,
   reason?: 'sign_out',
+  capMs = WEB_CORE_KEEP_OPEN_CAP_MS,
 ): Promise<void> {
-  return Promise.resolve().then(() => connection.close(reason));
+  return Promise.resolve().then(() => {
+    const kept =
+      reason === 'sign_out' ? null : (connection.released?.(capMs) ?? null);
+    return kept
+      ? kept.then(() => connection.close(reason))
+      : connection.close(reason);
+  });
 }
 
 /** Signs the connection out after the account's other bindings started revoking. */
@@ -33,7 +42,7 @@ export function webCoreSignOutBinding(
 
 /**
  * One web core connection per signed-in account and auth generation
- * (CAN-6091), or null while `canopy-web-core-client` is off. A new account,
+ * (CAN-6091), or null while the web core client is off. A new account,
  * a new auth generation, or a sign-out in any tab closes the previous one.
  */
 export function useWebCoreConnection({

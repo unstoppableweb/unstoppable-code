@@ -224,21 +224,32 @@ function isWakeableSleep(error: unknown): boolean {
  * now rather than from the last render. That typed state is the message;
  * anything else is an unknown failure.
  */
-function failureCopy(identity: RecoveryIdentity): string | null {
+function failureCopy(
+  identity: RecoveryIdentity,
+  error?: unknown,
+): string | null {
   const state = identity.control?.sandboxState(
     identity.worktreeId,
     identity.terminalId,
   );
   if (state && state.kind !== 'ready') return null;
+  // Another shell opened, so the chat reads ready, but this one was refused
+  // for a reason the user can act on (CAN-6924).
+  if (error instanceof CloudTerminalUnavailableError) {
+    if (error.kind === 'insufficient-balance') return error.message;
+    if (error.kind === 'rate-limited') return COPY.rateLimited;
+  }
   return identity.terminalId === undefined
     ? COPY.startFailed
     : COPY.restartFailed;
 }
 
-async function wakeProject(operation: RecoveryOperation): Promise<void> {
+async function wakeProject(
+  operation: RecoveryOperation,
+): Promise<(() => void) | undefined> {
   const { control, worktreeId, terminalId } = operation.identity;
   if (!control) throw new Error('This project cannot be woken here');
-  await control.wake(worktreeId, terminalId);
+  return control.wake(worktreeId, terminalId);
 }
 
 /** Looks the surface's action up now: the surface re-registers as it changes. */
@@ -271,11 +282,16 @@ async function runOperation(
   const wakeFirst =
     path === 'wake' || (known?.kind === 'sleeping' && known.wakeAllowed);
   showBusy(wakeFirst ? 'waking' : 'restarting');
+  // A wake no new shell took is dropped, for the chat it woke (CAN-6924).
+  let abandonWake: (() => void) | undefined;
+  const wakeThenStart = async (): Promise<void> => {
+    abandonWake = await wakeProject(operation);
+    if (!isCurrent(book, operation)) return;
+    await startOrRestart(book, operation);
+  };
   try {
     if (wakeFirst) {
-      await wakeProject(operation);
-      if (!isCurrent(book, operation)) return;
-      await startOrRestart(book, operation);
+      await wakeThenStart();
       return;
     }
     try {
@@ -285,13 +301,11 @@ async function runOperation(
       // Discovered asleep: wake once and retry once. A second sleep, a 402,
       // 429, expiry or denied access ends the operation with its state.
       showBusy('waking');
-      await wakeProject(operation);
-      if (!isCurrent(book, operation)) return;
-      await startOrRestart(book, operation);
+      await wakeThenStart();
     }
     // Resolving is not recovery: the view shows the notice again unless the
     // panel's bound session is live now.
-  } catch {
+  } catch (error: unknown) {
     // An obsolete operation (closed or replaced panel, changed terminal or
     // account, or a client change that rejected it) stays silent.
     if (isCurrent(book, operation))
@@ -299,9 +313,10 @@ async function runOperation(
         identity,
         operation: null,
         busy: null,
-        error: failureCopy(identity),
+        error: failureCopy(identity, error),
       });
   } finally {
+    abandonWake?.();
     if (book.operation === operation) book.operation = null;
     if (book.mounted)
       setStatus((previous) =>

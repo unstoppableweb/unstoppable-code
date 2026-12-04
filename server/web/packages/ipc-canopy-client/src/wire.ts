@@ -160,6 +160,10 @@ export interface WireUpdateTrackedPlanRequest {
   projectId: string;
   worktreeId: string;
   planId: string;
+  /** What the write was read against; a plan that moved on refuses it. */
+  expectedRevision?: number;
+  expectedSource?: WireTrackedPlanSource;
+  expectedReviewStatus?: WireTrackedPlanReviewStatus;
   content?: string;
   title?: string;
   source?: WireTrackedPlanSource;

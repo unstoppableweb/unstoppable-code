@@ -92,15 +92,23 @@ function keyedWrite<Result extends ZodType>(
   session: WebCoreSession,
   operation: { readonly name: string; readonly result: Result },
   key: string,
-  params: unknown,
+  params: Readonly<Record<string, unknown>>,
   write: (
     store: CapabilitySetupStore,
     setup: Setup,
   ) => Promise<z.output<Result>>,
 ): Promise<z.output<Result>> {
   return withStore((_store, setup) =>
-    setup.withTransactionalIdempotency(session, operation, key, params, (tx) =>
-      write(storeOverride ?? setup.createPrismaCapabilitySetupStore(tx), setup),
+    setup.withTransactionalIdempotency(
+      session,
+      operation,
+      key,
+      setup.capabilitySetupDigestInput(params, session.brandId),
+      (tx) =>
+        write(
+          storeOverride ?? setup.createPrismaCapabilitySetupStore(tx),
+          setup,
+        ),
     ),
   );
 }
@@ -131,6 +139,7 @@ export const WEB_CORE_CAPABILITY_SETUP_HANDLERS: Readonly<
           store,
           userId(session),
           params.organizationId,
+          session.brandId,
         ),
       ),
     signedIn,
@@ -152,6 +161,7 @@ export const WEB_CORE_CAPABILITY_SETUP_HANDLERS: Readonly<
             store,
             userId(session),
             params,
+            session.brandId,
           ),
       ),
     signedIn,
@@ -161,7 +171,12 @@ export const WEB_CORE_CAPABILITY_SETUP_HANDLERS: Readonly<
     CORE_CATALOG_CAPABILITY_SETUP_QUERY_DEFINITIONS[PROJECT_SETUP_GET],
     ({ session, params }) =>
       withStore((store, { getProjectCapabilitySetup }) =>
-        getProjectCapabilitySetup(store, userId(session), params.projectId),
+        getProjectCapabilitySetup(
+          store,
+          userId(session),
+          params.projectId,
+          session.brandId,
+        ),
       ),
     signedIn,
   ),
@@ -178,7 +193,12 @@ export const WEB_CORE_CAPABILITY_SETUP_HANDLERS: Readonly<
         params._meta.idempotencyKey,
         params,
         (store, setup) =>
-          setup.updateProjectCapabilitySetup(store, userId(session), params),
+          setup.updateProjectCapabilitySetup(
+            store,
+            userId(session),
+            params,
+            session.brandId,
+          ),
       ),
     signedIn,
   ),

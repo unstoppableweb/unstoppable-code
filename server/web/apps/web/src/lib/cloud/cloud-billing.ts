@@ -49,9 +49,6 @@ const logger = loggerFor('cloud-billing');
 /** Ledger `reason` stamped on every cloud-chat USAGE row. */
 const CLOUD_CHAT_USAGE_REASON = 'cloud_chat_usage';
 
-/** SSE event name core emits when a turn's message is finalized (and priced). */
-const FINISH_EVENT = 'message.finish';
-
 const DEFAULT_SWEEP_BATCH_SIZE = 50;
 const MAX_SWEEP_BATCH_SIZE = 500;
 
@@ -60,14 +57,6 @@ const EMPTY_SYNC_RESULT: ChatUsageSyncResult = {
   replayedMessages: 0,
   usageSettledChats: 0,
 };
-
-/**
- * Longest partial SSE line the tee will buffer while looking for a frame
- * boundary. `data:` payloads can be arbitrarily large, and the tee only ever
- * cares about a short `event:` line, so the carry is capped rather than allowed
- * to grow with the stream.
- */
-const MAX_TEE_CARRY_CHARS = 4096;
 
 /** Thrown by the spend gate when the wallet has nothing left to spend (→ HTTP 402). */
 export type CloudBillingErrorCode =
@@ -212,7 +201,7 @@ function replayCoversMessageWatermark(
 }
 
 // Not guarded "only if greater": concurrent
-// syncs (SSE tee + cron overlap) can transiently regress the persisted
+// syncs (turn-end sync + cron overlap) can transiently regress the persisted
 // cursor, and that's deliberately tolerated. The invariant is one-directional
 // (never advances past an unbilled priced message) and replayed debits are
 // idempotent on usageRequestId, so a regressed cursor just causes a harmless
@@ -359,8 +348,8 @@ export async function syncChatUsage(
   // to bill and nothing to ask Core about: the id interpolates into
   // `/agent-sessions//messages`, an invalid request that can only ever fail and
   // then warn about a session that was never created. The sweep filters these
-  // out at the query, so this is the second line — no other caller (the SSE
-  // finish tee) can reintroduce the malformed request.
+  // out at the query, so this is the second line — no other caller (the
+  // turn-end effects) can reintroduce the malformed request.
   if (!chat.coreAgentSessionId) return EMPTY_SYNC_RESULT;
 
   const { userId, coreContextAccountId } = chat.workspace.account;
@@ -771,96 +760,4 @@ export async function runCloudUsageSweep(
     usageSettledChats,
     hasMore: rows.length > batchSize,
   };
-}
-
-/** A rate-limited trigger with both a leading and a trailing edge. */
-export interface TrailingDebounce {
-  /** Request a run: immediate if the window is clear, otherwise deferred. */
-  readonly trigger: () => void;
-  /** Run any deferred call NOW and stop the timer (stream close / abort). */
-  readonly flush: () => void;
-}
-
-/**
- * Rate-limit `run` to once per `intervalMs`, keeping the LAST call of a burst.
- *
- * Leading-edge-only debouncing silently drops that last call, which for usage
- * sync means the second of two turns finishing inside the same second is never
- * billed by the stream at all. The trailing timer is what makes the tee
- * self-sufficient rather than dependent on a sweep to clean up after it.
- *
- * `run` must not reject — callers own their error handling.
- */
-export function createTrailingDebounce(
-  run: () => void,
-  intervalMs: number,
-): TrailingDebounce {
-  let lastRunAtMs = Number.NEGATIVE_INFINITY;
-  let timer: ReturnType<typeof setTimeout> | null = null;
-
-  const fire = (): void => {
-    lastRunAtMs = Date.now();
-    run();
-  };
-
-  return {
-    trigger(): void {
-      if (timer !== null) return; // already queued for the window boundary
-      const waitMs = lastRunAtMs + intervalMs - Date.now();
-      if (waitMs <= 0) {
-        fire();
-        return;
-      }
-      timer = setTimeout(() => {
-        timer = null;
-        fire();
-      }, waitMs);
-    },
-    flush(): void {
-      if (timer === null) return;
-      clearTimeout(timer);
-      timer = null;
-      fire();
-    },
-  };
-}
-
-/**
- * Pass-through transform over an SSE body that reports each `event: message.finish`
- * frame it sees. Chunks are enqueued BEFORE they are inspected and are never
- * rewritten, so the proxied stream stays byte-identical; detection is line-wise
- * over a bounded carry buffer so a frame split across chunk boundaries still
- * matches.
- *
- * `onFinish` is called synchronously inside `transform` — keep it non-blocking
- * (the SSE route fires a debounced, unawaited sync).
- */
-export function createFinishFrameTee(
-  onFinish: () => void,
-): TransformStream<Uint8Array, Uint8Array> {
-  const decoder = new TextDecoder();
-  const finishLine = new RegExp(`^event:\\s*${FINISH_EVENT}\\s*$`);
-  let carry = '';
-
-  const scan = (line: string): void => {
-    if (finishLine.test(line)) onFinish();
-  };
-
-  return new TransformStream<Uint8Array, Uint8Array>({
-    transform(chunk, controller) {
-      controller.enqueue(chunk);
-      carry += decoder.decode(chunk, { stream: true });
-      const lines = carry.split('\n');
-      carry = lines.pop() ?? '';
-      for (const line of lines) scan(line);
-      if (carry.length > MAX_TEE_CARRY_CHARS) {
-        // A single line longer than any `event:` line can be — keep only the
-        // tail so an unterminated `data:` blob cannot grow without bound.
-        carry = carry.slice(-MAX_TEE_CARRY_CHARS);
-      }
-    },
-    flush() {
-      if (carry.length > 0) scan(carry);
-    },
-  });
 }

@@ -40,6 +40,8 @@ export const WorkerGitTurnRefPersistParamsSchema = z.strictObject({
   projectId: z.string(),
   worktreeId: z.string(),
   treeSha: z.string(),
+  /** Start trees of the captured turns this tree ends: a pair ref each (CAN-8806). */
+  pairStartTrees: z.array(z.string()).optional(),
 });
 export type WorkerGitTurnRefPersistParams = z.output<
   typeof WorkerGitTurnRefPersistParamsSchema

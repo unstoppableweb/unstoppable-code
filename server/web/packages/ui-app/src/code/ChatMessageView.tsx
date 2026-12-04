@@ -667,6 +667,23 @@ function ChatMessageViewImpl({
     return null;
   }
 
+  // A saved voice mode turn (CAN-8468) lays itself out, as desktop's
+  // single-block system rows do: the person's bubble spans the column and the
+  // reply's glyph lines up with the prose, so it skips the prose inset.
+  if (
+    !message.text &&
+    hasParts &&
+    normalizedParts.every((part) => part.kind === 'voice_turn')
+  ) {
+    return (
+      <>
+        {normalizedParts.map((part, i) => (
+          <ChatPartView key={i} part={part} messageId={message.messageId} />
+        ))}
+      </>
+    );
+  }
+
   return (
     <>
       <div

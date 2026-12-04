@@ -5,6 +5,36 @@ export class CloudNotFoundError extends Error {
     this.name = 'CloudNotFoundError';
   }
 }
+/**
+ * A guarded account add (CAN-8460) named an account connection that isn't the
+ * caller's own connection of that server.
+ */
+export class CloudMcpAccountRefError extends Error {
+  constructor() {
+    super('Not one of your accounts of this connector.');
+    this.name = 'CloudMcpAccountRefError';
+  }
+}
+/**
+ * A guarded account add (CAN-8460) named the caller's own account of the
+ * server, but it is turned off or needs signing in again.
+ */
+export class CloudMcpAccountUnusableError extends Error {
+  constructor() {
+    super('This account needs attention first: sign in or turn it on.');
+    this.name = 'CloudMcpAccountUnusableError';
+  }
+}
+/**
+ * A guarded account add (CAN-8460) would leave a cloud workspace's default
+ * plugins past the limits they read back within, so nothing was written.
+ */
+export class CloudWorkspaceDefaultsLimitError extends Error {
+  constructor() {
+    super("This project's default plugins are full. Remove one and try again.");
+    this.name = 'CloudWorkspaceDefaultsLimitError';
+  }
+}
 /** A lifecycle transition lost a race or requires restoring the parent first. */
 export class CloudLifecycleConflictError extends Error {
   readonly status = 409;

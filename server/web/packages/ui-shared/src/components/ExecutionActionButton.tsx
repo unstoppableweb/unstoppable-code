@@ -55,6 +55,19 @@ export interface ExecutionActionButtonProps extends Pick<
   labelClassName?: string;
   /** Draws the label in the shimmer that marks work in progress. */
   shimmer?: boolean;
+  /**
+   * The work this action started is running: `Button`'s busy layers keep the
+   * resting width, show `loadingLabel` (the verb in progress) with a spinner,
+   * and hold focus through `aria-disabled` and `aria-busy`. Labelled only.
+   */
+  loading?: boolean;
+  loadingLabel?: ReactNode;
+  /**
+   * Busy, the spinner alone takes the label's place and `loadingLabel` is
+   * read to assistive technology only, so the button keeps its resting width
+   * and its label's left edge (a run card's packed actions).
+   */
+  loadingSpinnerOnly?: boolean;
   /** Hover/focus help shown in the shared rich tooltip (never a native title). */
   title?: string;
   /**
@@ -65,6 +78,11 @@ export interface ExecutionActionButtonProps extends Pick<
    * action swallows that shortcut.
    */
   stopKeyDownPropagation?: boolean;
+  /**
+   * Icon-only: `contained` (the default) keeps the 28px target, for an action
+   * packed beside others; `expanded` grows it to 44px on a touch screen.
+   */
+  touchArea?: 'contained' | 'expanded';
   /** The rendered button, so a host can return focus to it. */
   buttonRef?: Ref<HTMLButtonElement>;
 }
@@ -109,8 +127,12 @@ export function ExecutionActionButton({
   className = '',
   labelClassName = '',
   shimmer = false,
+  loading,
+  loadingLabel,
+  loadingSpinnerOnly,
   title,
   stopKeyDownPropagation = true,
+  touchArea = 'contained',
   buttonRef,
 }: ExecutionActionButtonProps): JSX.Element {
   const collapses = iconOnlyWhenNarrow && variant === 'primary';
@@ -152,10 +174,11 @@ export function ExecutionActionButton({
           // labelled capsule. The content morphs between the two (icon out,
           // label in) and the button follows its width.
           contentWidth
+          touchArea="contained"
           aria-label={ariaLabel}
           // Never a window drag handle: the top bar is a drag region and the
           // class is inert everywhere else, including the web.
-          className={`electron-no-drag pointer-coarse:before:hidden ${className}`}
+          className={`electron-no-drag ${className}`}
         >
           <span className="canopy-morph-pad" data-morph-at="topbar-640">
             <MorphLabel at="topbar-640" show="narrow">
@@ -170,10 +193,8 @@ export function ExecutionActionButton({
           size="sm"
           iconOnly
           aria-label={ariaLabel}
-          // An icon action sits 8px from its neighbours in a run row, so it
-          // keeps its own 28px target rather than growing over them on a
-          // coarse pointer. Switches to Button's `touchArea` (#7528).
-          className={`electron-no-drag pointer-coarse:before:hidden ${className}`}
+          touchArea={touchArea}
+          className={`electron-no-drag ${className}`}
         >
           {icon}
         </Button>
@@ -181,7 +202,17 @@ export function ExecutionActionButton({
         <Button
           {...shared}
           size="compact"
-          aria-label={ariaLabel}
+          leadingIcon={icon !== undefined}
+          loading={loading}
+          loadingLabel={loadingLabel}
+          loadingSpinnerOnly={loadingSpinnerOnly}
+          // `aria-label` overrides the busy layer's text, so busy names the
+          // verb in progress itself; otherwise a spinner-only button stays mute.
+          aria-label={
+            loading === true && typeof loadingLabel === 'string'
+              ? loadingLabel
+              : ariaLabel
+          }
           className={`electron-no-drag ${className}`}
         >
           {icon}

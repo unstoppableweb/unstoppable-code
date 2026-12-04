@@ -46,6 +46,7 @@ import type { SettingsLogger } from '../../settings/host/settings-host';
 import {
   PROJECT_SETUP_SOURCE_LABEL,
   projectSetupSectionKinds,
+  projectSetupCurrentWrite,
   projectSetupCandidates,
   projectSetupRows,
   withDefaultSwitched,
@@ -67,6 +68,7 @@ import {
   ProjectConnectorsSection,
   projectConnectorLimitKey,
 } from './ProjectConnectorsSection';
+import { projectRecommendationsWith } from './recommended-connectors-model';
 import { ProjectLocalSections } from './ProjectLocalSections';
 import type { ProjectLocalSetupPort } from './project-local-setup';
 
@@ -384,14 +386,45 @@ export function ProjectSetupPanel({
         />
       ))}
       {/* Absent from a server from before shared connections. */}
-      {state.connectors !== undefined && (
+      {(state.connectors !== undefined ||
+        state.recommendedConnectors !== undefined) && (
         <ProjectConnectorsSection
           client={client}
           organizationId={state.organizationId}
           projectId={projectId}
-          connectors={state.connectors}
+          connectors={
+            state.connectors ?? {
+              organizationDefaults: [],
+              added: [],
+              removed: [],
+              limits: {},
+              effective: [],
+              candidates: [],
+              canEdit: false,
+            }
+          }
           setupCanEdit={state.canEdit}
-          disabled={!editable || !state.connectors.canEdit}
+          disabled={stale || pending !== null}
+          recommendedConnectors={state.recommendedConnectors}
+          onRecommendationChange={(ref, on, source) =>
+            void save(
+              `recommended:${ref.serverKey}`,
+              (current) => ({
+                ...projectSetupCurrentWrite(current),
+                ...(current.recommendedConnectors === undefined
+                  ? {}
+                  : {
+                      recommendedConnectors: projectRecommendationsWith(
+                        current.recommendedConnectors,
+                        ref,
+                        on,
+                        source,
+                      ),
+                    }),
+              }),
+              (current) => current.recommendedConnectors?.canEdit === true,
+            )
+          }
           pendingKey={pending}
           saveError={saveError}
           logger={logger}

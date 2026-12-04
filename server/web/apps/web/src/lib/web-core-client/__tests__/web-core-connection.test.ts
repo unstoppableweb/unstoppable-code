@@ -1,6 +1,8 @@
 import type { CoreCoworkStream } from '@canopy/app-state/core-cowork';
 import { CANOPY_CONNECTION_DEFAULTS } from '@canopy/core-client';
 import {
+  CORE_CATALOG_MARKETPLACE_INSTRUCTION_DEFINITIONS,
+  CORE_CATALOG_MARKETPLACE_QUERY_DEFINITIONS,
   CORE_CHAT_LIVE_STREAM_DEFINITIONS,
   CORE_QUERY_DEFINITIONS,
   CORE_SHARING_QUERIES,
@@ -15,6 +17,7 @@ import {
 import { FakeLeaseCore } from '../../../../../../packages/core-client/src/__tests__/fixtures/lease-core';
 import { createHttpTestServer } from '../../../../../../packages/core-transport/src/__tests__/fixtures/http-pair';
 import { createCloudCanopyClient } from '@/lib/canopy-client/cloud-canopy-client';
+import { createAccountCanopyClient } from '@/lib/canopy-client/account-canopy-client';
 import { createWorkspacesCanopyClient } from '@/lib/canopy-client/workspaces-canopy-client';
 import {
   buildCloudShellState,
@@ -22,10 +25,13 @@ import {
   cloudWorktreeLocalId,
 } from '@/lib/cloud-client/cloud-snapshot';
 import { readWorkspaceListingOverWebCore } from '@/lib/cloud-client/web-core-workspace-listing';
+import { closeWebCoreConnectionLater } from '@/components/chat/use-web-core-connection';
 import {
   createWebCoreConnection,
+  createWebCoreRecommendedConnectorsClient,
   webCoreOnlineOrEnded,
   webCoreRefused,
+  webCoreServesRecommendedConnectors,
   webCoreUnlessRefused,
   type WebCoreConnection,
   type WebCoreConnectionSnapshot,
@@ -37,14 +43,25 @@ import {
 // does. The fixtures stand in for the routes and their store.
 
 const AUTHORITY = 'web-core-authority-from-handshake';
+const LIST = 'core.catalog.recommendedConnectors.list';
+const DISMISS = 'core.catalog.recommendedConnectors.dismiss';
+
+interface RecommendationFixture {
+  readonly operations: readonly string[];
+  readonly reads: Record<string, unknown>[];
+  readonly writes: Record<string, unknown>[];
+  readonly holdList?: boolean;
+}
 
 interface Harness {
   readonly core: FakeLeaseCore;
   readonly http: ReturnType<typeof createHttpTestServer>;
   /** While true, every request fails as a dropped network does. */
   down: boolean;
-  /** Settles a held `core.test.echo` reply. */
+  /** Settles a held `core.test.echo` reply, and a marketplace add. */
   readonly release: () => void;
+  /** Resolves once the core received a marketplace add. */
+  readonly addReached: Promise<void>;
   /** Every `core.events.ack` the core received. */
   readonly acks: Record<string, unknown>[];
   /** How many of the next acks fail as a transient outage. */
@@ -62,6 +79,7 @@ function harness(
     readonly opens: Record<string, unknown>[];
     readonly schemaRevisions?: Record<string, number>;
   },
+  recommendations?: RecommendationFixture,
 ): Harness {
   const core = new FakeLeaseCore();
   // The protocol floor, so a few renewals fit in one test.
@@ -69,6 +87,10 @@ function harness(
   let release = (): void => {};
   const held = new Promise<void>((resolve) => {
     release = resolve;
+  });
+  let reachAdd = (): void => {};
+  const addReached = new Promise<void>((resolve) => {
+    reachAdd = resolve;
   });
   const http = createHttpTestServer((server) => {
     const refusal = h.refuse;
@@ -85,6 +107,20 @@ function harness(
           if (params.text === 'held') await held;
           return { text: String(params.text), length: 1 };
         },
+        ...(recommendations === undefined
+          ? {}
+          : {
+              [LIST]: async (params: Record<string, unknown>) => {
+                recommendations.reads.push(params);
+                if (recommendations.holdList) await held;
+                return { items: [] };
+              },
+              [DISMISS]: (params: Record<string, unknown>) => {
+                recommendations.writes.push(params);
+                const { scope, serverKey, dismissed } = params;
+                return { scope, serverKey, dismissed };
+              },
+            }),
         'core.events.ack': (params) => {
           h.acks.push(params);
           if (h.failAcks > 0) {
@@ -118,6 +154,56 @@ function harness(
                 live.opens.push(params);
                 return { chats: [], nextCursor: null };
               },
+              'core.catalog.marketplace.sync': (
+                params: Record<string, unknown>,
+              ) => {
+                live.opens.push(params);
+                return { status: 'failed', syncError: 'x', syncGeneration: 1 };
+              },
+              'core.catalog.marketplace.list': () => ({ marketplaces: [] }),
+              // Registers a staged marketplace once released.
+              'core.catalog.marketplace.add': async (
+                params: Record<string, unknown>,
+              ) => {
+                live.opens.push(params);
+                reachAdd();
+                await held;
+                return {
+                  created: true,
+                  marketplace: {
+                    marketplaceId: 'm-1',
+                    displayName: 'Acme plugins',
+                    owner: { type: 'user', id: 'u-7', name: null },
+                    source: {
+                      type: 'github',
+                      owner: 'acme',
+                      repo: 'plugins',
+                      ref: 'main',
+                      skill: null,
+                    },
+                    pinnedRevision: null,
+                    syncStatus: 'pending',
+                    lastSyncAt: null,
+                    lastSyncError: null,
+                    plugins: [],
+                    actions: { update: true, remove: true },
+                  },
+                  sync: {
+                    status: 'preview',
+                    applied: false,
+                    revision: 'a'.repeat(40),
+                    diff: { added: [], removed: [], changed: [] },
+                    plugins: [],
+                    syncGeneration: 4,
+                  },
+                };
+              },
+              'core.catalog.marketplace.delete': (
+                params: Record<string, unknown>,
+              ) => {
+                live.opens.push(params);
+                return { marketplaceId: params.marketplaceId, deleted: true };
+              },
             }),
       },
       initialize: {
@@ -128,11 +214,16 @@ function harness(
             'core.client.lease.release',
             'core.test.echo',
             'core.events.ack',
+            ...(recommendations?.operations ?? []),
             ...(live === undefined
               ? []
               : [
                   'core.chat.snapshot.get',
                   'core.sharing.chats.sharedWithMe.list',
+                  'core.catalog.marketplace.sync',
+                  'core.catalog.marketplace.list',
+                  'core.catalog.marketplace.add',
+                  'core.catalog.marketplace.delete',
                 ]),
           ],
           events: [],
@@ -165,6 +256,7 @@ function harness(
     http,
     down: false,
     release: () => release(),
+    addReached,
     acks: [],
     failAcks: 0,
     refuse: null,
@@ -175,27 +267,36 @@ function harness(
           h.down
             ? Promise.reject(new TypeError('Failed to fetch'))
             : http.fetch(`/api${path}`, init),
-        definitions:
-          live === undefined
-            ? CANONICAL_DEFINITIONS
-            : {
-                ...CANONICAL_DEFINITIONS,
-                queries: {
-                  ...CANONICAL_DEFINITIONS.queries,
-                  'core.chat.snapshot.get':
-                    CORE_QUERY_DEFINITIONS['core.chat.snapshot.get'],
-                  'core.sharing.chats.sharedWithMe.list':
-                    CORE_SHARING_QUERIES[
-                      'core.sharing.chats.sharedWithMe.list'
-                    ],
-                },
-                streams: {
-                  ...CANONICAL_DEFINITIONS.streams,
-                  ...CORE_CHAT_LIVE_STREAM_DEFINITIONS,
-                  'core.chat.events':
-                    CORE_STREAM_DEFINITIONS['core.chat.events'],
-                },
-              },
+        ...(recommendations === undefined
+          ? {
+              definitions:
+                live === undefined
+                  ? CANONICAL_DEFINITIONS
+                  : {
+                      ...CANONICAL_DEFINITIONS,
+                      queries: {
+                        ...CANONICAL_DEFINITIONS.queries,
+                        'core.chat.snapshot.get':
+                          CORE_QUERY_DEFINITIONS['core.chat.snapshot.get'],
+                        'core.sharing.chats.sharedWithMe.list':
+                          CORE_SHARING_QUERIES[
+                            'core.sharing.chats.sharedWithMe.list'
+                          ],
+                        ...CORE_CATALOG_MARKETPLACE_QUERY_DEFINITIONS,
+                      },
+                      instructions: {
+                        ...CANONICAL_DEFINITIONS.instructions,
+                        ...CORE_CATALOG_MARKETPLACE_INSTRUCTION_DEFINITIONS,
+                      },
+                      streams: {
+                        ...CANONICAL_DEFINITIONS.streams,
+                        ...CORE_CHAT_LIVE_STREAM_DEFINITIONS,
+                        'core.chat.events':
+                          CORE_STREAM_DEFINITIONS['core.chat.events'],
+                      },
+                    },
+            }
+          : {}),
       });
       owners.push(owner);
       return owner;
@@ -235,6 +336,110 @@ afterEach(async () => {
 });
 
 describe('browser web core connection (CAN-6091)', () => {
+  it('serves the signed-in account recommendation read and keyed dismissal over the browser web core', async () => {
+    const fixture: RecommendationFixture = {
+      operations: [LIST, DISMISS],
+      reads: [],
+      writes: [],
+    };
+    const owner = harness(undefined, fixture).open();
+    await until(owner, (snapshot) => snapshot.state === 'online');
+    expect(webCoreServesRecommendedConnectors(owner)).toBe(true);
+    const recommendedConnectors = createWebCoreRecommendedConnectorsClient(
+      owner,
+      () => true,
+    );
+    const account = createAccountCanopyClient({ recommendedConnectors });
+    expect(account.capabilities.recommendedConnectors).toBe(true);
+    const port = account.recommendedConnectors;
+    if (port === undefined) throw new Error('No account recommendation port.');
+    await expect(port.list({ projectId: 'project-1' })).resolves.toEqual({
+      items: [],
+    });
+    expect(fixture.reads).toEqual([{ projectId: 'project-1' }]);
+    const intent = {
+      scope: { kind: 'project' as const, projectId: 'project-1' },
+      serverKey: 'linear',
+      dismissed: true,
+    };
+    await expect(
+      port.dismiss({ ...intent, idempotencyKey: 'not-now-1' }),
+    ).resolves.toEqual(intent);
+    expect(fixture.writes).toEqual([
+      { ...intent, _meta: { idempotencyKey: 'not-now-1' } },
+    ]);
+  });
+
+  it('discards recommendation replies from an earlier auth generation of the same account', async () => {
+    const oldFixture: RecommendationFixture = {
+      operations: [LIST, DISMISS],
+      reads: [],
+      writes: [],
+      holdList: true,
+    };
+    const h = harness(undefined, oldFixture);
+    const old = h.open();
+    await until(old, (snapshot) => snapshot.state === 'online');
+    let authGeneration = 'first-session';
+    const previous = createWebCoreRecommendedConnectorsClient(
+      old,
+      () => authGeneration === 'first-session',
+    );
+    const result = expect(previous.list()).rejects.toMatchObject({
+      payload: { kind: 'cancelled' },
+    });
+    await waitFor(() => oldFixture.reads.length === 1);
+    authGeneration = 'renewed-session';
+    h.release();
+    await result;
+    await expect(previous.list()).rejects.toMatchObject({
+      payload: { kind: 'cancelled' },
+    });
+    expect(oldFixture.reads).toHaveLength(1);
+    await old.close();
+    const current = h.open();
+    await until(current, (snapshot) => snapshot.state === 'online');
+    const next = createWebCoreRecommendedConnectorsClient(
+      current,
+      () => authGeneration === 'renewed-session',
+    );
+    await expect(next.list()).resolves.toEqual({ items: [] });
+  });
+
+  it('keeps recommendations unavailable offline or when the manifest lacks dismissal', async () => {
+    const fixture: RecommendationFixture = {
+      operations: [LIST],
+      reads: [],
+      writes: [],
+    };
+    const h = harness(undefined, fixture);
+    const owner = h.open();
+    await until(owner, (snapshot) => snapshot.state === 'online');
+    expect(webCoreServesRecommendedConnectors(owner)).toBe(false);
+    expect(
+      createAccountCanopyClient({}).capabilities.recommendedConnectors,
+    ).toBe(false);
+    const port = createWebCoreRecommendedConnectorsClient(owner, () => true);
+    await expect(
+      port.dismiss({
+        scope: { kind: 'organization', organizationId: 'org-1' },
+        serverKey: 'linear',
+        dismissed: true,
+        idempotencyKey: 'not-now-1',
+      }),
+    ).rejects.toMatchObject({ payload: { kind: 'capability_unavailable' } });
+    expect(fixture.writes).toEqual([]);
+
+    h.down = true;
+    h.http.end('c-1');
+    await until(owner, (snapshot) => snapshot.state === 'offline');
+    expect(webCoreServesRecommendedConnectors(owner)).toBe(false);
+    await expect(port.list()).rejects.toMatchObject({
+      payload: { kind: 'unavailable' },
+    });
+    expect(fixture.reads).toEqual([]);
+  });
+
   it('connects under the handshake authority and keeps its lease renewed', async () => {
     const h = harness();
     const owner = h.open();
@@ -457,6 +662,87 @@ describe('browser web core connection (CAN-6091)', () => {
       { organizationId: '00000000-0000-4000-8000-0000000000e1', revision: 2 },
     ]);
     await stream.close();
+  });
+
+  it("lets /chat's add in flight land when the page unmounts, and its staged cleanup go out (CAN-6924)", async () => {
+    const opens: Record<string, unknown>[] = [];
+    const h = harness({
+      opens,
+      schemaRevisions: { 'core.catalog.marketplace.sync': 2 },
+    });
+    const owner = h.open();
+    await until(owner, (s) => s.state === 'online');
+    const context = { isCurrent: () => true, canCleanup: () => true };
+    const sources = createCloudCanopyClient({
+      shellState: buildCloudShellState([], [], {}),
+      marketplaceSourcesSupported: true,
+      marketplaceSourceAddContext: context,
+      webCoreEnabled: true,
+      webCore: () => owner,
+    }).marketplaceSources;
+    if (!sources?.createAddSession) throw new Error('no marketplace add');
+    const add = sources.createAddSession(context);
+    const running = add.submit('acme/plugins@main');
+    await h.addReached;
+    // Leaving /chat closes its dialog, then its connection.
+    await add.cancel();
+    const closing = closeWebCoreConnectionLater(owner);
+    h.release();
+    await running;
+    await closing;
+    expect(opens).toContainEqual({
+      marketplaceId: 'm-1',
+      staged: true,
+      expectedSyncGeneration: 4,
+    });
+    expect(owner.getSnapshot().state).toBe('closed');
+  });
+
+  it("closes once the cap passes, though a held write never settles, and a sign-out or a close with nothing held doesn't wait (CAN-6924)", async () => {
+    const never = (): Promise<never> => new Promise<never>(() => undefined);
+    const capped = harness().open();
+    await until(capped, (s) => s.state === 'online');
+    void capped.keepOpen?.(never);
+    await closeWebCoreConnectionLater(capped, undefined, 50);
+    expect(capped.getSnapshot().state).toBe('closed');
+    // A sign-out closes at once, held or not (the cap here is 30 s).
+    const signedOut = harness().open();
+    await until(signedOut, (s) => s.state === 'online');
+    void signedOut.keepOpen?.(never);
+    await closeWebCoreConnectionLater(signedOut, 'sign_out');
+    expect(signedOut.getSnapshot().state).toBe('closed');
+    // Nothing held: closed one microtask later, as before.
+    const idle = harness().open();
+    await until(idle, (s) => s.state === 'online');
+    void closeWebCoreConnectionLater(idle);
+    await Promise.resolve();
+    expect(idle.getSnapshot().state).toBe('closed');
+    expect(typeof capped.keepOpen).toBe('function');
+  });
+
+  it("asks for marketplace sync revision 2, each plugin's audit, only when the web core advertises it (CAN-6924)", async () => {
+    // An older web core's strict params would refuse an unadvertised revision.
+    const params = {
+      marketplaceId: '00000000-0000-4000-8000-0000000000d1',
+      mode: 'preview',
+      expectedRevision: null,
+    };
+    for (const [schemaRevisions, expected] of [
+      [undefined, params],
+      [{ 'core.catalog.marketplace.sync': 1 }, params],
+      [{ 'core.catalog.marketplace.sync': 2 }, { ...params, revision: 2 }],
+    ] as const) {
+      const opens: Record<string, unknown>[] = [];
+      const owner = harness({
+        opens,
+        ...(schemaRevisions === undefined ? {} : { schemaRevisions }),
+      }).open();
+      await until(owner, (s) => s.state === 'online');
+      expect(
+        await owner.invoker.request('core.catalog.marketplace.sync', params),
+      ).toMatchObject({ ok: true });
+      expect(opens).toEqual([expected]);
+    }
   });
 
   it("asks for snapshot revision 2, the chat's Core session, only when the web core advertises it (CAN-6509)", async () => {

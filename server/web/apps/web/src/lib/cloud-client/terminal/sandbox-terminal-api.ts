@@ -6,6 +6,7 @@ import {
   type CloudSessionTerminalKeepaliveRequest,
   type CloudSessionTerminalKeepaliveResult,
 } from '@canopy/protocol/cloud-session';
+import type { DurableTerminalConnection } from '@canopy/app-state/core-cowork';
 import { fetchBackendUrl } from '@/lib/backend-api/base';
 
 export class CloudTerminalRequestError extends Error {
@@ -104,6 +105,68 @@ async function readResponse(response: Response): Promise<unknown> {
     seconds !== undefined && Number.isFinite(seconds) ? seconds : undefined,
   );
 }
+const KEEPALIVE_STATUS: Readonly<Record<string, number>> = {
+  not_found: 404,
+  permission_denied: 403,
+  unauthenticated: 401,
+};
+
+/**
+ * `worker.terminal.keepalive` on the web core (CAN-6924), answered and
+ * refused as the REST keepalive is, so the keepalive driver reads both alike.
+ */
+export async function keepaliveOverWebCore(
+  connection: DurableTerminalConnection,
+  chatId: string,
+  body: CloudSessionTerminalKeepaliveRequest,
+): Promise<CloudSessionTerminalKeepaliveResult> {
+  // Captured first: a reply after the connection ended says nothing.
+  const { signal } = connection;
+  const reply = await connection.invoker.request('worker.terminal.keepalive', {
+    scope: { chatId },
+    idleMs: body.idleMs,
+  });
+  // Any reply after the connection ended is retried, never read as the
+  // sandbox's or the chat's state.
+  if (signal.aborted)
+    throw new Error('The web core connection ended before the keepalive.');
+  if (reply.ok) {
+    const result = readCloudTerminalKeepaliveResult(reply.value);
+    if (result === null)
+      throw new CloudTerminalRequestError(
+        502,
+        'Invalid terminal keepalive response',
+      );
+    return result;
+  }
+  const { kind, message, details } = reply.error;
+  const detail = (key: string): unknown =>
+    typeof details === 'object' && details !== null
+      ? Reflect.get(details, key)
+      : undefined;
+  if (
+    kind === 'failed_precondition' &&
+    detail('reason') === 'sandbox_sleeping'
+  ) {
+    const code = detail('cloudCode');
+    throw new CloudTerminalRequestError(
+      409,
+      message,
+      typeof code === 'string' ? code : 'SANDBOX_NOT_READY',
+      details,
+    );
+  }
+  // A lost connection's POST is an uncoded not_found: only the handler's own
+  // refusal means the chat or terminal is gone.
+  const status =
+    kind === 'not_found' && reply.error.code !== 'worker.terminal.notFound'
+      ? undefined
+      : KEEPALIVE_STATUS[kind];
+  throw status === undefined
+    ? new Error(message)
+    : new CloudTerminalRequestError(status, message);
+}
+
 export function createCloudTerminalApi(
   deps: { fetch?: typeof fetchBackendUrl } = {},
 ): CloudTerminalApi {

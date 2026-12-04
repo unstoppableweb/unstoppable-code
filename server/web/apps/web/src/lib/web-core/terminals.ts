@@ -8,8 +8,11 @@
 // its current Core session owns the terminals, so another chat's, worktree's
 // or account's terminal is `not_found`. Create, kill and release run under
 // the worktree's execution claim, as the terminal mint does; get and list
-// are reads. Nothing here wakes the sandbox: a sleeping one is
-// `failed_precondition` with `details.reason: 'sandbox_sleeping'`. A shell
+// are reads. Only a create with `wake: true` and the same-origin wake proof
+// wakes the sandbox, after the spend gate, as the terminal mint does
+// (CAN-6924); otherwise a sleeping one is `failed_precondition` with
+// `details.reason: 'sandbox_sleeping'`. `worker.terminal.keepalive` keeps the
+// sandbox up while its terminals are in use, as the REST keepalive does. A shell
 // starts with Core's `bash -l` in the session checkout: other shells, cwds,
 // kinds, profiles and initial commands are `capability_unavailable`. That
 // checkout is the first root of the chat's file catalog (`files.ts`): a
@@ -30,12 +33,15 @@ import 'server-only';
 import { createHash } from 'node:crypto';
 import {
   WORKER_TERMINAL_INSTRUCTION_DEFINITIONS,
+  WORKER_TERMINAL_KEEPALIVE_INSTRUCTION_DEFINITIONS,
   WORKER_TERMINAL_QUERY_DEFINITIONS,
   type CanopyWorkspaceScope,
   type WorkerTerminal,
   type WorkerTerminalCreateParams,
   type WorkerTerminalCreateResult,
   type WorkerTerminalGetParams,
+  type WorkerTerminalKeepaliveParams,
+  type WorkerTerminalKeepaliveResult,
   type WorkerTerminalKillParams,
   type WorkerTerminalListParams,
   type WorkerTerminalListResult,
@@ -53,15 +59,18 @@ import type {
   CloudSessionResult,
 } from '@/lib/cloud/cloud-session-sandbox-access';
 import type { CoreSessionTerminal } from '@/lib/cloud/core-wire';
+import { consumeTerminalMintRateLimit } from '@/lib/cloud/terminal-mint-rate-limit';
 import { createConcurrencyGate } from '@/lib/concurrency';
 import { loggerFor } from '@/lib/logger';
 import type { WebCoreSession } from '@/lib/web-core/connections';
 import { readChatFileRoots } from '@/lib/web-core/files';
+import { requireWakeProof } from '@/lib/web-core/wake-proof';
 import {
   defineWebCoreOperation,
   refuse,
   sandboxSleeping,
   unservedScope,
+  wakeUnfunded,
   type WebCoreDomainOperation,
   type WebCoreError,
 } from '@/lib/web-core/operations';
@@ -77,6 +86,7 @@ export type WebCoreTerminalCore = Pick<
   | 'listSessionTerminals'
   | 'killSessionTerminal'
   | 'attachSessionTerminal'
+  | 'keepaliveSessionTerminal'
 >;
 
 /** The chat's Core session and sandbox key, which every Core call takes. */
@@ -90,13 +100,14 @@ export interface WebCoreTerminalTarget {
 
 export interface WebCoreSandboxTerminals {
   /**
-   * Resolves the caller's chat (for mutation when `mutate`, then under the
-   * worktree's execution claim) and runs `call` against Core.
+   * Resolves the caller's chat (for mutation when `mutate`, to wake past the
+   * spend gate when `wake`, then under the worktree's execution claim) and
+   * runs `call` against Core.
    */
   run<T>(
     userId: number,
     chatId: string,
-    mode: 'read' | 'mutate',
+    mode: 'read' | 'mutate' | 'wake',
     call: (
       core: WebCoreTerminalCore,
       target: WebCoreTerminalTarget,
@@ -137,7 +148,20 @@ export function failed(
       NAMESPACE,
       code === 'SANDBOX_STOPPING' ||
         (code === 'SANDBOX_NOT_READY' && wakeAllowedFromDetails(details)),
+      { cloudCode: code },
     );
+  // REST's 402: the spend gate refused a wake.
+  if (failure.status === 402)
+    throw wakeUnfunded(NAMESPACE, {
+      ...(code === undefined ? {} : { code }),
+      message: typeof error === 'string' ? error : error.message,
+    });
+  // REST's 429, typed so the client shows it as rate limited.
+  if (failure.status === 429)
+    throw refuse('resource_exhausted', 'Too many terminal requests.', {
+      details: { reason: 'rate_limited' },
+      retry: { kind: retry },
+    });
   if (code === 'SANDBOX_TERMINAL_LIMIT')
     throw refuse(
       'resource_exhausted',
@@ -161,7 +185,7 @@ export function failed(
       details: { reason: 'sandbox_changed' },
       retry: { kind: 'after_refresh', resource: NAMESPACE },
     });
-  if (failure.status >= 500 || failure.status === 429)
+  if (failure.status >= 500)
     throw refuse('unavailable', 'The chat sandbox is unavailable.', {
       retry: { kind: retry },
     });
@@ -215,7 +239,7 @@ export async function call<T>(
   terminals: WebCoreSandboxTerminals,
   session: WebCoreSession,
   chatId: string,
-  mode: 'read' | 'mutate',
+  mode: 'read' | 'mutate' | 'wake',
   run: (core: WebCoreTerminalCore, target: WebCoreTerminalTarget) => Promise<T>,
   retry: 'same_request' | 'same_idempotency_key' | 'never' = 'same_request',
 ): Promise<T> {
@@ -237,6 +261,9 @@ async function create(
   params: WorkerTerminalCreateParams,
 ): Promise<WorkerTerminalCreateResult> {
   const chatId = scopedChat(session, params.scope);
+  const wake = params.wake === true;
+  // Before anything is resolved, as the terminal mint checks it first.
+  if (wake) requireWakeProof(session);
   if (params.cwdRelativePath !== '') throw unsupported('cwdRelativePath');
   if (params.shell != null) throw unsupported('shell');
   if (params.args !== undefined) throw unsupported('args');
@@ -285,6 +312,19 @@ async function create(
           'The request deadline passed before the terminal started.',
           { retry: { kind: 'same_idempotency_key' } },
         );
+      // A wake spends sandbox resources: the terminal mint's per-user limit,
+      // taken only by a call still in time. Inside the replay guard, so a
+      // same-key retry replays its terminal; a refusal stores nothing, so the
+      // key can try again.
+      const limit = wake ? consumeTerminalMintRateLimit(session.user.id) : null;
+      if (limit?.limited)
+        throw refuse('resource_exhausted', 'Too many terminal requests.', {
+          details: {
+            reason: 'rate_limited',
+            retryAfterSeconds: limit.retryAfterSeconds,
+          },
+          retry: { kind: 'same_idempotency_key' },
+        });
       // By the database's clock, as a sign-out is stamped (`record`), and
       // before session preparation, which can wait on a waking sandbox.
       const startedAt =
@@ -295,11 +335,14 @@ async function create(
         terminals,
         session,
         chatId,
-        'mutate',
+        wake ? 'wake' : 'mutate',
         async (core, target) => {
           // Core picks the directory: only the root it starts in is served.
+          // A waking create may leave it to us, as the chat's place is known
+          // only once the session is prepared to wake (CAN-6924).
           const cwdRootId = await target.cwdRootId();
-          if (params.cwdRootId !== cwdRootId) throw notFound();
+          if (params.cwdRootId !== undefined && params.cwdRootId !== cwdRootId)
+            throw notFound();
           const created = await core.createSessionTerminal(
             target.accountId,
             target.coreAgentSessionId,
@@ -309,7 +352,7 @@ async function create(
               rows: params.rows,
               ...(Object.keys(env).length === 0 ? {} : { env }),
             },
-            { key: target.key, wake: false },
+            { key: target.key, wake },
           );
           if (session.auth.kind === 'browser' && startedAt !== null)
             await record(
@@ -821,7 +864,43 @@ async function release(
 }
 
 /** The handlers by operation, for tests; the dispatcher uses the map below. */
-export const WEB_CORE_TERMINAL_HANDLERS = { create, get, list, kill, release };
+/** The REST keepalive's call, typed: it never wakes the sandbox. */
+async function keepalive(
+  terminals: WebCoreSandboxTerminals,
+  session: WebCoreSession,
+  params: WorkerTerminalKeepaliveParams,
+): Promise<WorkerTerminalKeepaliveResult> {
+  const chatId = scopedChat(session, params.scope);
+  const result = await call(terminals, session, chatId, 'mutate', (core, t) =>
+    core.keepaliveSessionTerminal(
+      t.accountId,
+      t.coreAgentSessionId,
+      { idleMs: params.idleMs },
+      { key: t.key },
+    ),
+  );
+  return {
+    sandboxId: result.sandboxId,
+    sandboxKey: result.sandboxKey,
+    sandboxStatus: result.sandboxStatus,
+    running: result.running,
+    honoured: result.honoured,
+    extended: result.extended,
+    ...(result.reason === undefined ? {} : { reason: result.reason }),
+    expiresAt: result.expiresAt,
+    sessionCapAt: result.sessionCapAt,
+    activityWindowMs: result.activityWindowMs,
+  };
+}
+
+export const WEB_CORE_TERMINAL_HANDLERS = {
+  create,
+  get,
+  list,
+  kill,
+  release,
+  keepalive,
+};
 
 /** The Core-backed calls; exported for its wiring test. */
 export const SANDBOX_TERMINALS: WebCoreSandboxTerminals = {
@@ -855,6 +934,10 @@ export const SANDBOX_TERMINALS: WebCoreSandboxTerminals = {
       }
       const key = access.sessionFileKey(undefined, owned.sandboxBinding);
       if (!key.ok) return access.failure(key.status, key.error);
+      if (mode === 'wake') {
+        const refused = await access.wakeSpendabilityFailure(userId, owned);
+        if (refused !== null) return refused;
+      }
       const target = {
         accountId: owned.accountId,
         coreAgentSessionId: owned.coreAgentSessionId,
@@ -948,5 +1031,12 @@ export const WEB_CORE_TERMINAL_OPERATIONS: Readonly<
     'worker.terminal.release',
     INSTRUCTIONS['worker.terminal.release'],
     bind(release),
+  ),
+  'worker.terminal.keepalive': defineWebCoreOperation(
+    'worker.terminal.keepalive',
+    WORKER_TERMINAL_KEEPALIVE_INSTRUCTION_DEFINITIONS[
+      'worker.terminal.keepalive'
+    ],
+    bind(keepalive),
   ),
 };

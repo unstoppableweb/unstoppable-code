@@ -38,6 +38,7 @@ import {
 import {
   CloudTerminalRequestError,
   createCloudTerminalApi,
+  keepaliveOverWebCore,
   type CloudTerminalApi,
 } from './sandbox-terminal-api';
 import { createSandboxTerminalCredentialCache } from './sandbox-terminal-credentials';
@@ -73,7 +74,12 @@ export type CloudTerminalSandboxState =
   | { readonly kind: 'unavailable'; readonly reason: 'no-chat' };
 /** The client facade accepts worktree ids; the runtime implementation accepts chat ids. */
 export interface CloudTerminalControl {
-  wake(id: string, terminalId?: string): Promise<void>;
+  /**
+   * Resolves with the wake's abandon when a later shell carries it (a durable
+   * wake, CAN-6924): run it once the recovery ends. It drops the wake of the
+   * chat it woke unless a new shell took it, offering Retry, not `waking`.
+   */
+  wake(id: string, terminalId?: string): Promise<(() => void) | undefined>;
   sandboxState(id: string, terminalId?: string): CloudTerminalSandboxState;
   subscribeSandboxState(
     id: string,
@@ -128,6 +134,10 @@ interface PtyConnection {
   readonly activity: ShellActivity;
   /** Settles the caller awaiting this socket's open. Idempotent. */
   settleOpen(error?: Error): void;
+  /** The chat's wake this new shell carries, until it opens (CAN-6924). */
+  wake?: { taken: boolean };
+  /** The chat's wake generation when this shell was created or woke it (CAN-6924). */
+  wakeGeneration: number;
 }
 interface OpenTerminal {
   record: Omit<CloudTerminalRecord, 'scrollbackLines'>;
@@ -248,6 +258,9 @@ export function createCloudTerminalRuntime(deps: {
   const purgedProjects = new Set<string>();
   const restoring = new Map<string, Promise<TerminalSession>>();
   const waking = new Map<string, Promise<void>>();
+  // Each chat's latest durable wake, until the shell that carries it opens or
+  // ends; `taken` once a new shell carries it.
+  const wakes = new Map<string, { taken: boolean }>();
   const states = new Map<string, CloudTerminalSandboxState>();
   const stateListeners = new Map<string | undefined, Set<() => void>>();
   const listeners: {
@@ -428,6 +441,8 @@ export function createCloudTerminalRuntime(deps: {
       chats.get(entry.record.chatId)?.credentials.invalidate();
     const connection = entry.connection;
     entry.connection = undefined;
+    // Its shell never opened: the wake it carried ends with it.
+    if (connection?.wake) wakeFailed(entry.record.chatId, connection.wake);
     connection?.pty.dispose();
     connection?.settleOpen(reason);
     void persist(entry);
@@ -442,11 +457,21 @@ export function createCloudTerminalRuntime(deps: {
       occurredAt: new Date(now()).toISOString(),
     });
   };
+  // The keepalive goes over the web core while its connection is up (CAN-6924).
+  const keepaliveApi: CloudTerminalApi = {
+    ...api,
+    keepalive(chatId, body, signal) {
+      const connection = deps.durableTerminals?.();
+      return connection && !connection.signal.aborted
+        ? keepaliveOverWebCore(connection, chatId, body)
+        : api.keepalive(chatId, body, signal);
+    },
+  };
   const makeChat = (chatId: string) => {
     const credentials = createSandboxTerminalCredentialCache({ chatId, api });
     const keepalive = createSandboxTerminalKeepaliveDriver({
       chatId,
-      api,
+      api: keepaliveApi,
       now,
       setTimeout: schedule,
       clearTimeout: cancel,
@@ -468,8 +493,15 @@ export function createCloudTerminalRuntime(deps: {
             event.kind === 'asleep'
               ? { kind: 'sleeping', wakeAllowed: true }
               : { kind: 'unreachable' };
+          // A create holding the wake settles itself, by opening or by
+          // finish(): an asleep answer read during the wake must not end it.
+          // Lost access ends it too, so its late open publishes nothing.
+          const denied = event.kind === 'access-denied';
           for (const entry of records.values())
-            if (entry.record.chatId === chatId)
+            if (
+              entry.record.chatId === chatId &&
+              (denied || !entry.connection?.wake)
+            )
               finish(
                 entry,
                 null,
@@ -478,15 +510,21 @@ export function createCloudTerminalRuntime(deps: {
                   : TERMINAL_CONNECTION_LOST_SIGNAL,
                 new CloudTerminalUnavailableError(state),
               );
-          publish(chatId, state);
-        } else
+          // A wake out settles the state itself, by its shell's open or
+          // failure: a poll answered meanwhile, asleep, ready or failed, may
+          // predate it (CAN-6924). Lost access ends the wake too, taken or not.
+          if (denied) wakes.delete(chatId);
+          if (!wakes.has(chatId)) publish(chatId, state);
+        } else if (!wakes.has(chatId))
           publish(
             chatId,
             event.kind === 'result' ? READY : { kind: 'unreachable' },
           );
       },
     });
-    return { credentials, keepalive };
+    // Bumped by each durable wake, and never cleared when one opens: a shell
+    // created before the latest wake leaves the chat's state to it.
+    return { credentials, keepalive, wakeGeneration: 0 };
   };
   const chats = new Map<string, ReturnType<typeof makeChat>>();
   const chatFor = (id: string): ReturnType<typeof makeChat> => {
@@ -561,6 +599,26 @@ export function createCloudTerminalRuntime(deps: {
     if (minted.chat.credentials.peek() !== minted.credential)
       throw new CloudTerminalUnavailableError({ kind: 'unreachable' });
   };
+  /**
+   * A durable shell needs no mint: the web core starts it, and a sleeping
+   * sandbox, refusal or wake comes back on its create (CAN-6924). Only the
+   * socket mints.
+   */
+  const mintUnlessDurable = async (
+    chatId: string,
+  ): Promise<{
+    readonly chat: ReturnType<typeof makeChat>;
+    readonly fresh: boolean;
+    readonly credential?: CloudSessionTerminalCredential;
+  }> => {
+    if (deps.durableTerminals) {
+      checkActive();
+      return { chat: chatFor(chatId), fresh: true };
+    }
+    const minted = await acquire(chatId);
+    checkCredential(minted);
+    return minted;
+  };
   const hydrate = (worktreeId: string): Promise<void> => {
     let pending = loaded.get(worktreeId);
     if (!pending) {
@@ -623,6 +681,16 @@ export function createCloudTerminalRuntime(deps: {
    * reattaches to a durable terminal a previous page left running, without
    * a mint; one that cannot be reached ends as the reload left it.
    */
+  /**
+   * A durable wake that ended with no shell open: offer Retry, not `waking`.
+   * Only the chat's latest wake settles its state, so a newer one stands.
+   */
+  const wakeFailed = (chatId: string, wake: { taken: boolean }): void => {
+    if (wakes.get(chatId) !== wake) return;
+    wakes.delete(chatId);
+    if (states.get(chatId)?.kind === 'waking')
+      publish(chatId, { kind: 'unreachable' });
+  };
   const openPty = (
     entry: OpenTerminal,
     minted: {
@@ -656,6 +724,25 @@ export function createCloudTerminalRuntime(deps: {
         if (openedPrefix) append(entry, openedPrefix);
         // Saves a durable shell's id as soon as it has one.
         schedulePersist(entry);
+        // A durable shell has no mint: its opening says the sandbox is up.
+        if (!minted.credential) {
+          const { wake } = connection;
+          connection.wake = undefined;
+          if (wake && wakes.get(entry.record.chatId) === wake)
+            wakes.delete(entry.record.chatId);
+          // The sandbox is up: a shell created before this open no longer
+          // settles the chat's state if it is refused late.
+          if (wake) connection.wakeGeneration = ++minted.chat.wakeGeneration;
+          // Polled only once awake: a poll during the wake reads it asleep.
+          if (wake)
+            entry.unregisterKeepalive = minted.chat.keepalive.register(
+              session.id,
+            );
+          publish(entry.record.chatId, READY);
+          // Just woken, as a mint wakes: polling restarts even if a stale
+          // asleep answer stopped it meanwhile.
+          if (minted.fresh || wake) minted.chat.keepalive.afterMint();
+        }
         if (entry.pendingInput) {
           pty.write(entry.pendingInput);
           entry.pendingInput = undefined;
@@ -684,20 +771,50 @@ export function createCloudTerminalRuntime(deps: {
       },
       onClose(reason: DurablePtyCloseReason): void {
         if (!isCurrent(entry, connection)) return;
+        // A newer wake of the chat, still out or already open, owns its
+        // state: this shell's refusal ends only this shell (CAN-6924).
+        const own = connection.wake;
+        const latest = (): boolean => {
+          const pending = wakes.get(entry.record.chatId);
+          return (
+            minted.chat.wakeGeneration === connection.wakeGeneration &&
+            (pending === undefined || pending === own)
+          );
+        };
         // The sandbox slept before the shell started: say so, as a probe
         // finding it asleep does, never as a lost connection (CAN-6690).
         if (reason.kind === 'sandbox-asleep') {
-          const state: CloudTerminalSandboxState = {
-            kind: 'sleeping',
-            wakeAllowed: reason.wakeAllowed,
-          };
+          const { wakeAllowed, cloudCode } = reason;
+          // As the mint reads it: a failed or missing sandbox is not asleep.
+          const status = isCloudSandboxNotAwakeCode(cloudCode)
+            ? sandboxStatusOf({ code: cloudCode, wakeAllowed }, false)
+            : null;
+          const state: CloudTerminalSandboxState =
+            status === null || status.kind === 'sleeping'
+              ? { kind: 'sleeping', wakeAllowed }
+              : status;
           finish(
             entry,
             null,
             TERMINAL_SANDBOX_ASLEEP_SIGNAL,
             new CloudTerminalUnavailableError(state),
           );
-          publish(entry.record.chatId, state);
+          if (latest()) publish(entry.record.chatId, state);
+          return;
+        }
+        // Refused for a reason the user can act on, as the mint reports it.
+        if (reason.kind === 'refused') {
+          const state: CloudTerminalSandboxState =
+            reason.reason === 'insufficient_credits'
+              ? { kind: 'insufficient-balance', message: reason.message }
+              : {
+                  kind: 'rate-limited',
+                  ...(reason.retryAfterSeconds === undefined
+                    ? {}
+                    : { retryAfterSeconds: reason.retryAfterSeconds }),
+                };
+          finish(entry, null, null, new CloudTerminalUnavailableError(state));
+          if (latest()) publish(entry.record.chatId, state);
           return;
         }
         const lost = reason.kind === 'connection-lost';
@@ -721,13 +838,17 @@ export function createCloudTerminalRuntime(deps: {
       },
     };
     const durable = deps.durableTerminals;
+    // A wake asked for this chat goes with its next new shell.
+    const latest = resume ? undefined : wakes.get(entry.record.chatId);
+    const wake = latest?.taken === false ? latest : undefined;
+    if (wake) wake.taken = true;
     let pty: SandboxPtyClient | DurablePtyClient;
     if (durable)
       pty = new DurablePtyClient({
         client: durable,
         chatId: entry.record.chatId,
         ...(dimensions ? { dimensions } : {}),
-        ...(resume ? { resume } : {}),
+        ...(resume ? { resume } : { wake: wake !== undefined }),
         env: SHELL_INTEGRATION_ENV,
         setTimeout: schedule,
         clearTimeout: cancel,
@@ -756,11 +877,15 @@ export function createCloudTerminalRuntime(deps: {
         interruptedAt: null,
       },
       settleOpen: (error) => settle(error),
+      ...(wake ? { wake } : {}),
+      wakeGeneration: minted.chat.wakeGeneration,
     };
     entry.connection = connection;
-    entry.unregisterKeepalive = minted.chat.keepalive.register(session.id);
+    // A waking create registers once it opens (onOpen).
+    if (!wake)
+      entry.unregisterKeepalive = minted.chat.keepalive.register(session.id);
     pty.connect();
-    if (minted.fresh) minted.chat.keepalive.afterMint();
+    if (minted.fresh && minted.credential) minted.chat.keepalive.afterMint();
     void persist(entry);
     return { connection, opened };
   };
@@ -802,6 +927,7 @@ export function createCloudTerminalRuntime(deps: {
       chat.keepalive.dispose();
     }
     chats.clear();
+    wakes.clear();
     doc?.defaultView?.removeEventListener('beforeunload', flush);
     doc?.defaultView?.removeEventListener('pagehide', flush);
     doc?.removeEventListener('visibilitychange', visibilityChanged);
@@ -820,8 +946,7 @@ export function createCloudTerminalRuntime(deps: {
       )
         chatFor(args.chatId).credentials.invalidate();
       chatFor(args.chatId).keepalive.invalidateProbe();
-      const minted = await acquire(args.chatId);
-      checkCredential(minted);
+      const minted = await mintUnlessDurable(args.chatId);
       checkActive(args.worktreeId, epoch, args.projectId, projectEpoch);
       // A successful explicit spawn authorizes a restored scope to save again.
       purgedWorktrees.delete(args.worktreeId);
@@ -832,7 +957,7 @@ export function createCloudTerminalRuntime(deps: {
         worktreeId: args.worktreeId,
         shell: SANDBOX_PTY_DEFAULT_COMMAND,
         shellBasename: 'bash',
-        cwd: minted.credential.cwd,
+        cwd: minted.credential?.cwd ?? '',
         createdAt: now(),
         kind: 'shell',
       };
@@ -957,7 +1082,7 @@ export function createCloudTerminalRuntime(deps: {
             ? args.fallbackChatId
             : entry.record.chatId;
         chatFor(chatId).keepalive.invalidateProbe();
-        const minted = await acquire(chatId);
+        const minted = await mintUnlessDurable(chatId);
         const checkLifetime = (): void => {
           checkActive(
             entry.record.worktreeId,
@@ -968,12 +1093,11 @@ export function createCloudTerminalRuntime(deps: {
           if (records.get(args.terminalId) !== entry)
             throw new Error('Terminal was closed');
         };
-        checkCredential(minted);
         checkLifetime();
         entry.record.chatId = chatId;
         entry.record.session = {
           ...entry.record.session,
-          cwd: minted.credential.cwd,
+          cwd: minted.credential?.cwd ?? '',
         };
         // The reset and marker are written when the new socket opens, so a
         // restart that never connects adds no phantom marker to the history.
@@ -1080,12 +1204,26 @@ export function createCloudTerminalRuntime(deps: {
         listeners[name].delete(listener);
       };
     },
-    wake(chatId: string): Promise<void> {
+    wake(chatId: string): Promise<(() => void) | undefined> {
       // Panels of one chat share its credential. A second wake while one is
       // in flight joins it: starting another would invalidate the credential
       // the first is minting, failing both panels' restarts.
       const pending = waking.get(chatId);
-      if (pending) return pending;
+      if (pending) return pending.then(() => undefined);
+      // No mint: the next durable shell of the chat wakes it (CAN-6924).
+      if (deps.durableTerminals) {
+        checkActive();
+        const chat = chatFor(chatId);
+        chat.keepalive.invalidateProbe();
+        chat.wakeGeneration += 1;
+        const wake = { taken: false };
+        wakes.set(chatId, wake);
+        publish(chatId, { kind: 'waking' });
+        // A shell that took the wake settles it when it opens or ends.
+        return Promise.resolve(() => {
+          if (!wake.taken) wakeFailed(chatId, wake);
+        });
+      }
       const task = (async (): Promise<void> => {
         checkActive();
         // An explicit wake cannot reuse a credential for a sandbox that has
@@ -1103,7 +1241,7 @@ export function createCloudTerminalRuntime(deps: {
           if (waking.get(chatId) === task) waking.delete(chatId);
         })
         .catch(() => {});
-      return task;
+      return task.then(() => undefined);
     },
     sandboxState(chatId: string): CloudTerminalSandboxState {
       return states.get(chatId) ?? READY;
@@ -1182,6 +1320,7 @@ export function createCloudTerminalRuntime(deps: {
           chat.keepalive.dispose();
           chats.delete(chatId);
           states.delete(chatId);
+          wakes.delete(chatId);
         }
       purgeTerminalWorktrees(worktreeIds);
       // The terminal store only evicts activity for sessions in its buckets.

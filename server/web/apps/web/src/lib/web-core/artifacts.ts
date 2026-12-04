@@ -43,9 +43,16 @@ export interface WebCoreChatArtifacts {
   readonly deliverables: readonly CoreDeliverableRef[];
 }
 
+type Kinds = ListParams['kinds'];
+
 /** The owners' inventories; null when the owner is not the caller's. */
 export interface WebCoreArtifactSources {
-  chat(userId: number, chatId: string): Promise<WebCoreChatArtifacts | null>;
+  /** With `kinds`, only those kinds are read; the others list empty. */
+  chat(
+    userId: number,
+    chatId: string,
+    kinds?: Kinds,
+  ): Promise<WebCoreChatArtifacts | null>;
   workspace(
     userId: number,
     workspaceId: string,
@@ -87,18 +94,20 @@ async function artifactsOf(
   revision = 1,
   /** Whether a workspace read advances adoption: a listing's first page. */
   adopt = true,
+  /** The kinds a listing asks for; none reads every kind. */
+  kinds: Kinds = [],
 ): Promise<{ artifacts: CoreArtifact[]; reconcile?: Reconcile }> {
   if (owner.revision !== undefined) throw unsupported('owner.revision');
   if (owner.digest !== undefined) throw unsupported('owner.digest');
   const base = { owner, availability: 'available', transfer: null } as const;
   if (owner.kind === 'chat') {
-    const chat = await sources.chat(session.user.id, owner.id);
+    const chat = await sources.chat(session.user.id, owner.id, kinds);
     if (chat === null) throw notFound();
     const artifacts: CoreArtifact[] = [
       ...chat.attachments.map((row) => {
-        // Core sends it from agentic-core #457 on; never invent one.
-        if (row.createdAt === undefined)
-          throw refuse('internal', 'Core attachment lacks createdAt.');
+        // Core sends it from agentic-core #457 on; never invent one. Only a
+        // Core behind that lacks it, so the call is worth retrying.
+        if (row.createdAt === undefined) throw sourceUnavailable();
         return {
           ...base,
           artifactId: `att:${owner.id}:${row.id}`,
@@ -249,6 +258,7 @@ async function list(
     params.revision,
     // Only the first page adopts older files, a pass of up to 15 seconds.
     params.cursor === null,
+    params.kinds,
   );
   const matching = artifacts
     .filter(
@@ -310,7 +320,10 @@ function sourceFailure(error: unknown): WebCoreError {
 }
 
 export const ARTIFACT_SOURCES: WebCoreArtifactSources = {
-  async chat(userId, chatId) {
+  async chat(userId, chatId, kinds = []) {
+    // A kind not asked for isn't read, so its failure can't fail the list.
+    const reads = (kind: Kinds[number]) =>
+      kinds.length === 0 || kinds.includes(kind);
     const [{ getOwnedChat }, { CoreApiError, getCoreFacade }] =
       await Promise.all([
         import('@/lib/cloud/cloud-service'),
@@ -320,13 +333,15 @@ export const ARTIFACT_SOURCES: WebCoreArtifactSources = {
     try {
       const chat = await getOwnedChat(userId, chatId);
       if (chat === null) return null;
-      const attachments = await core.listSessionAttachmentRows(
-        chat.accountId,
-        chat.coreAgentSessionId,
-      );
+      const attachments = reads('attachment')
+        ? await core.listSessionAttachmentRows(
+            chat.accountId,
+            chat.coreAgentSessionId,
+          )
+        : [];
       const deliverables: CoreDeliverableRef[] = [];
       let cursor: string | undefined;
-      for (let page = 0; ; page += 1) {
+      for (let page = 0; reads('file'); page += 1) {
         // The REST inventory's bound (cloud-workspace-files.ts).
         if (page === 20)
           throw refuse('resource_exhausted', 'Too many deliverables to list.');

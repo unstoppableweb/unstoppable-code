@@ -17,6 +17,7 @@ import {
   sharedResourceAuthErrorResponse,
   type SharedResourceOwnerData,
   type SharedResourceOwnerRecord,
+  sharedByUserIdForCreate,
   type SharedResourceOwnerType,
   type SharedResourceShareScope,
 } from '@/lib/shared-resources/shared-resource-auth';
@@ -663,6 +664,10 @@ async function canonicalizeCollectionDocument(args: {
           contentHash: parsedSkill.contentHash,
           userInvocable: parsedSkill.userInvocable,
           createdByUserId: args.user.id,
+          sharedByUserId: sharedByUserIdForCreate(
+            args.ownerRecord,
+            args.user.id,
+          ),
           ownerType: args.ownerRecord.ownerType ?? 'USER',
           ownerUserId: args.ownerRecord.ownerUserId ?? null,
           ownerOrganizationTeamId:

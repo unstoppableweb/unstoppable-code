@@ -76,7 +76,7 @@ export interface CloudAddRepositoryDialogProps {
    */
   readonly onWorktreeRead?: (worktree: CloudWorktreeSummaryDto) => void;
   readonly onClose: () => void;
-  /** With canopy-web-core-client on, the combine goes over it (CAN-6093). */
+  /** With the web core client on, the combine goes over it (CAN-6093). */
   readonly webCore?: WebCoreConnection | null;
 }
 

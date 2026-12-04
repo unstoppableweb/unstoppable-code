@@ -27,9 +27,22 @@
  * here shares a connection with the wrong project or silently unshares it.
  */
 jest.mock('server-only', () => ({}));
+let mockAccountConnectionsEnabled = true;
+jest.mock('@/lib/feature-flags/mcp-account-connections', () => ({
+  isMcpAccountConnectionsEnabledFor: async () => mockAccountConnectionsEnabled,
+}));
+jest.mock('@/lib/feature-flags/context', () => ({
+  buildBrowserUserFeatureFlagContext: async () => ({
+    kind: 'user',
+    key: 'member',
+  }),
+}));
 jest.mock('@/lib/prisma', () => ({ prisma: {} }));
+let mockCandidatesStore: RecommendedConnectorCandidatesStore;
 jest.mock('@/lib/capability-setup/prisma-store', () => ({
-  prismaCapabilitySetupStore: {},
+  get prismaCapabilitySetupStore() {
+    return mockCandidatesStore;
+  },
   createPrismaCapabilitySetupStore: () => ({}),
 }));
 jest.mock('@/lib/web-core/idempotency', () => {
@@ -96,8 +109,27 @@ import { readOrganizationCapabilityLayer } from '../organization-layer';
 import type {
   CapabilitySetupStore,
   ConnectorRecord,
+  RecommendedCatalogServer,
+  RecommendedConnectorCandidatesStore,
   OrganizationItemRecord,
 } from '../service';
+import { capabilitySetupDigestInput } from '../service';
+import { isBoundedCanopyJsonValue } from '@canopy/protocol/canopy-core';
+import {
+  CatalogRecommendedConnectorsListResultSchema,
+  CatalogRecommendedConnectorCandidatesResultSchema,
+  type RecommendedConnectorScope,
+} from '@canopy/protocol/canopy-core';
+import type { McpConnectionStatusRow } from '@/lib/mcp-connections/service';
+import {
+  recommendationsLeaving,
+  type RecommendedConnectorsStore,
+  type RecommendationDismissal,
+} from '../recommended-connectors';
+import {
+  WEB_CORE_RECOMMENDED_CONNECTORS_HANDLERS,
+  setRecommendedConnectorsStoreForTests,
+} from '@/lib/web-core/catalogs/recommended-connectors';
 
 const ORG = { id: 1, externalId: '00000000-0000-4000-8000-0000000000aa' };
 const OTHER_ORG_ID = 2;
@@ -140,6 +172,7 @@ const connectorRecords: ConnectorRecord[] = [
     identityKind: 'bot',
     status: 'connected',
     ownerOrganizationId: ORG.id,
+    connectedByName: 'Dana Chen',
   },
   {
     id: LINEAR.id,
@@ -149,6 +182,7 @@ const connectorRecords: ConnectorRecord[] = [
     identityKind: 'user',
     status: 'needsSignIn',
     ownerOrganizationId: ORG.id,
+    connectedByName: null,
   },
   {
     id: OTHER_ORG_SLACK.id,
@@ -170,21 +204,92 @@ const connectorRecords: ConnectorRecord[] = [
   },
 ];
 
+let catalog: Array<RecommendedCatalogServer & { brandId: string }> = [];
 function memoryStore(): CapabilitySetupStore {
+  catalog = [
+    {
+      key: 'slack',
+      name: 'Slack',
+      logoUrl: 'https://x.test/slack.png',
+      desktopOnly: false,
+      available: true,
+      brandId: 'test-brand',
+    },
+    {
+      key: 'linear',
+      name: 'Linear',
+      logoUrl: null,
+      desktopOnly: false,
+      available: true,
+      brandId: 'test-brand',
+    },
+    {
+      key: 'inactive',
+      name: 'Inactive',
+      logoUrl: null,
+      desktopOnly: false,
+      available: false,
+      brandId: 'test-brand',
+    },
+    {
+      key: 'other-brand',
+      name: 'Other brand',
+      logoUrl: null,
+      desktopOnly: false,
+      available: true,
+      brandId: 'other-brand',
+    },
+    {
+      key: 'desktop',
+      name: 'Desktop',
+      logoUrl: null,
+      desktopOnly: true,
+      available: false,
+      brandId: 'test-brand',
+    },
+    {
+      key: 'provider',
+      name: 'Provider',
+      logoUrl: null,
+      desktopOnly: true,
+      available: false,
+      brandId: 'test-brand',
+    },
+    {
+      // A URL the catalog accepts but longer than 512 UTF-16 code units.
+      key: 'long-logo',
+      name: 'Long logo',
+      logoUrl: `https://x.test/${'\u{1F600}'.repeat(300)}.png`,
+      desktopOnly: false,
+      available: true,
+      brandId: 'test-brand',
+    },
+  ];
   let defaults = {
     items: [] as unknown,
     connectorItems: [] as unknown,
+    recommendedConnectorItems: [] as unknown,
     revision: 0,
   };
-  const setups = new Map<number, { setup: unknown; revision: number }>();
+  const setups = new Map<
+    number,
+    { setup: unknown; recommendedConnectorSetup: unknown; revision: number }
+  >();
   records = [
     {
       ...REVIEW,
       name: 'Review',
       description: 'Reviews',
       ownerOrganizationId: ORG.id,
+      sharedByName: 'Dana Chen',
     },
-    { ...STYLE, name: 'Style', description: null, ownerOrganizationId: ORG.id },
+    {
+      ...STYLE,
+      name: 'Style',
+      description: null,
+      ownerOrganizationId: ORG.id,
+      sharedByName: 'Alex Rivera',
+    },
     {
       ...FOREIGN,
       name: 'Foreign',
@@ -193,6 +298,13 @@ function memoryStore(): CapabilitySetupStore {
     },
   ];
   return {
+    catalogServers: async (brandId, keys) =>
+      catalog
+        .filter((record) => keys.includes(record.key))
+        .map((record) => ({
+          ...record,
+          available: record.available && record.brandId === brandId,
+        })),
     organization: async (externalId) =>
       externalId === ORG.externalId ? ORG : null,
     role: async (_org, userId) =>
@@ -220,21 +332,32 @@ function memoryStore(): CapabilitySetupStore {
       defaults = {
         items: JSON.parse(JSON.stringify(written.items)),
         connectorItems: JSON.parse(JSON.stringify(written.connectorItems)),
+        recommendedConnectorItems: written.recommendedConnectorItems,
         revision: expected + 1,
       };
       return { ok: true, revision: defaults.revision };
     },
     readProjectSetup: async (id) =>
-      setups.get(id) ?? { setup: null, revision: 0 },
+      setups.get(id) ?? {
+        setup: null,
+        recommendedConnectorSetup: { added: [], removed: [] },
+        revision: 0,
+      },
     writeProjectSetup: async (
       id,
       setup: StoredProjectCapabilitySetup,
       expected,
+      recommendedConnectorSetup,
     ) => {
-      const current = setups.get(id) ?? { setup: null, revision: 0 };
+      const current = setups.get(id) ?? {
+        setup: null,
+        recommendedConnectorSetup: { added: [], removed: [] },
+        revision: 0,
+      };
       if (current.revision !== expected) return { ok: false };
       setups.set(id, {
         setup: JSON.parse(JSON.stringify(setup)),
+        recommendedConnectorSetup,
         revision: expected + 1,
       });
       return { ok: true, revision: expected + 1 };
@@ -259,6 +382,7 @@ function memoryStore(): CapabilitySetupStore {
 
 function session(userId: number): WebCoreSession {
   return {
+    brandId: 'test-brand',
     principalId: `user:${userId}`,
     user: { id: userId, isAnonymous: false },
   } as unknown as WebCoreSession;
@@ -318,6 +442,624 @@ beforeEach(() => {
 });
 afterAll(() => setCapabilitySetupStoreForTests(null));
 
+describe('member recommended connectors (CAN-8460)', () => {
+  const ref = (serverKey: string) => ({
+    kind: 'recommendedConnector' as const,
+    serverKey,
+  });
+  let dismissals: Array<RecommendationDismissal & { userId: number }>;
+  let accounts: McpConnectionStatusRow[];
+  let memberStore: RecommendedConnectorsStore;
+  let previousSharedConnectionUsers: number[];
+  let locks: number[];
+  const organizationScope: RecommendedConnectorScope = {
+    kind: 'organization',
+    organizationId: ORG.externalId,
+  };
+  const projectScope: RecommendedConnectorScope = {
+    kind: 'project',
+    projectId: PROJECT,
+  };
+
+  async function memberCall(
+    name:
+      | 'core.catalog.recommendedConnectors.list'
+      | 'core.catalog.recommendedConnectors.dismiss',
+    params: unknown,
+    userId = MEMBER,
+  ): Promise<unknown> {
+    const operation = WEB_CORE_RECOMMENDED_CONNECTORS_HANDLERS[name];
+    if (!operation) throw new Error(`no handler for ${name}`);
+    return operation.handle({ session: session(userId), params });
+  }
+  async function list(
+    params: { organizationId?: string; projectId?: string } = {},
+    userId = MEMBER,
+  ) {
+    return CatalogRecommendedConnectorsListResultSchema.parse(
+      await memberCall(
+        'core.catalog.recommendedConnectors.list',
+        params,
+        userId,
+      ),
+    );
+  }
+  const dismiss = (
+    scope: RecommendedConnectorScope,
+    serverKey: string,
+    dismissed = true,
+    key = `member-${JSON.stringify(scope)}-${serverKey}-${dismissed}`,
+    userId = MEMBER,
+  ) =>
+    memberCall(
+      'core.catalog.recommendedConnectors.dismiss',
+      { scope, serverKey, dismissed, _meta: meta(key) },
+      userId,
+    );
+
+  beforeEach(() => {
+    dismissals = [];
+    accounts = [];
+    locks = [];
+    previousSharedConnectionUsers = [...sharedConnectionUsers];
+    sharedConnectionUsers.add(MEMBER);
+    memberStore = {
+      setup: store,
+      organizations: async (userId) =>
+        userId === STRANGER ? [] : [{ ...ORG, name: 'Acme' }],
+      projects: async (userId, organizationIds, projectExternalId) =>
+        organizationIds.includes(ORG.id) &&
+        sharedConnectionUsers.has(userId) &&
+        (projectExternalId === undefined || projectExternalId === PROJECT)
+          ? [
+              {
+                trackedWorkspaceId: 100,
+                externalId: PROJECT,
+                name: 'Project',
+                organizationId: ORG.id,
+              },
+            ]
+          : [],
+      lockScope: async (organizationId) => {
+        locks.push(organizationId);
+      },
+      accounts: async () => accounts,
+      accountEligible: async (brand, requestBrand) =>
+        brand !== null && brand === requestBrand,
+      dismissals: async (userId) =>
+        dismissals.filter((row) => row.userId === userId),
+      setDismissal: async (userId, scope) => {
+        if (
+          !dismissals.some(
+            (row) =>
+              row.userId === userId &&
+              row.organizationId === scope.organizationId &&
+              row.scopeKey === scope.scopeKey &&
+              row.serverKey === scope.serverKey,
+          )
+        )
+          dismissals.push({ ...scope, userId });
+      },
+      clearDismissal: async (userId, scope, serverKey) => {
+        const scopeKey =
+          scope.kind === 'organization'
+            ? 'organization'
+            : `project:${scope.projectId}`;
+        dismissals = dismissals.filter(
+          (row) =>
+            !(
+              row.userId === userId &&
+              row.scopeKey === scopeKey &&
+              row.serverKey === serverKey &&
+              (scope.kind !== 'organization' ||
+                scope.organizationId === ORG.externalId)
+            ),
+        );
+      },
+    };
+    setRecommendedConnectorsStoreForTests(memberStore);
+  });
+  afterEach(() => {
+    setRecommendedConnectorsStoreForTests(null);
+    sharedConnectionUsers.clear();
+    for (const userId of previousSharedConnectionUsers)
+      sharedConnectionUsers.add(userId);
+  });
+
+  async function seed(
+    org = ['slack'],
+    added = ['linear'],
+    removed: string[] = [],
+  ): Promise<void> {
+    await store.writeDefaults(
+      ORG.id,
+      {
+        items: [],
+        connectorItems: [],
+        recommendedConnectorItems: org.map(ref),
+      },
+      0,
+      ADMIN,
+    );
+    await store.writeProjectSetup(
+      100,
+      { version: 1, added: [], removed: [], dismissedRecommendations: [] },
+      0,
+      { added: added.map(ref), removed: removed.map(ref) },
+    );
+  }
+
+  it('reports organization and project scopes and every account state with brand refusal precedence', async () => {
+    await seed();
+    const account = (
+      id: string,
+      status: McpConnectionStatusRow['status'],
+      enabled = true,
+      brandExternalId: string | null = 'test-brand',
+    ): McpConnectionStatusRow => ({
+      id,
+      kind: 'CURATED',
+      serverKey: 'slack',
+      configId: id,
+      status,
+      enabled,
+      brandExternalId,
+      label: null,
+      displayName: 'Account',
+      isDefault: id === 'a',
+    });
+    accounts = [
+      account('a', 'CONNECTED'),
+      account('b', 'REAUTH_REQUIRED'),
+      account('c', 'PENDING'),
+      account('d', 'DISCONNECTED'),
+      account('e', 'CONNECTED', false, null),
+      account('f', 'CONNECTED', true, 'delisted-brand'),
+      account('g', 'REAUTH_REQUIRED', true, null),
+    ];
+    const result = await list();
+    expect(result.items.map((item) => [item.serverKey, item.scopes])).toEqual([
+      [
+        'linear',
+        [
+          {
+            kind: 'project',
+            projectId: PROJECT,
+            projectName: 'Project',
+            organizationId: ORG.externalId,
+            dismissed: false,
+          },
+        ],
+      ],
+      [
+        'slack',
+        [
+          {
+            kind: 'organization',
+            organizationId: ORG.externalId,
+            organizationName: 'Acme',
+            dismissed: false,
+          },
+        ],
+      ],
+    ]);
+    expect(
+      result.items[1]?.accounts.map((row) => [
+        row.connectionId,
+        row.state,
+        row.label,
+      ]),
+    ).toEqual([
+      ['a', 'connected', 'Account'],
+      ['b', 'needsSignIn', 'Account'],
+      ['c', 'needsSignIn', 'Account'],
+      ['d', 'needsSignIn', 'Account'],
+      ['e', 'disabled', 'Account'],
+      ['f', 'unavailable', 'Account'],
+      ['g', 'unavailable', 'Account'],
+    ]);
+    expect(result.items[1]?.hasUsableAccount).toBe(true);
+    expect(result.items[0]?.hasUsableAccount).toBe(false);
+    accounts = accounts.filter((row) => row.id !== 'a');
+    expect((await list()).items[1]?.hasUsableAccount).toBe(false);
+  });
+
+  it('keeps listed desktop-only recommendations actionable without a usable hosted account', async () => {
+    await seed(['desktop', 'inactive', 'other-brand'], []);
+    accounts = [
+      {
+        id: 'old-desktop-account',
+        kind: 'CURATED',
+        serverKey: 'desktop',
+        configId: 'default',
+        status: 'CONNECTED',
+        enabled: true,
+        brandExternalId: 'test-brand',
+        isDefault: true,
+        displayName: 'Old desktop account',
+        label: null,
+      },
+    ];
+
+    const result = await list();
+    expect(result.items).toEqual([
+      expect.objectContaining({
+        serverKey: 'desktop',
+        desktopOnly: true,
+        hasUsableAccount: false,
+        accounts: [expect.objectContaining({ state: 'unavailable' })],
+        scopes: [
+          expect.objectContaining({ kind: 'organization', dismissed: false }),
+        ],
+      }),
+    ]);
+
+    await dismiss(organizationScope, 'desktop');
+    expect((await list()).items[0]?.scopes[0]?.dismissed).toBe(true);
+  });
+
+  it('stores one dismissal per caller and scope, replays a key, and clears unknown scopes', async () => {
+    await seed(['slack'], ['slack']);
+    await dismiss(organizationScope, 'slack');
+    await dismiss(organizationScope, 'slack');
+    await dismiss(organizationScope, 'slack', true, 'member-another-key');
+    expect(dismissals).toHaveLength(1);
+    expect(
+      (await list()).items[0]?.scopes.map((scope) => scope.dismissed),
+    ).toEqual([true, false]);
+    await dismiss(projectScope, 'slack');
+    expect(dismissals).toHaveLength(2);
+    expect((await list({}, ADMIN)).items[0]?.scopes[0]?.dismissed).toBe(false);
+    await dismiss(organizationScope, 'slack', false);
+    expect(dismissals).toHaveLength(1);
+    await expect(
+      dismiss(
+        { kind: 'project', projectId: 'unknown' },
+        'slack',
+        false,
+        'clear-unknown',
+      ),
+    ).resolves.toMatchObject({ dismissed: false });
+    await expect(
+      dismiss(
+        { kind: 'organization', organizationId: 'unknown' },
+        'slack',
+        false,
+        'clear-unknown-org',
+      ),
+    ).resolves.toMatchObject({ dismissed: false });
+    await expect(
+      memberCall('core.catalog.recommendedConnectors.dismiss', {
+        scope: organizationScope,
+        serverKey: 'slack',
+        dismissed: true,
+        userId: ADMIN,
+        _meta: meta('other-person'),
+      }),
+    ).rejects.toBeDefined();
+  });
+
+  it('omits inaccessible projects, retired keys and other organizations, and suppresses only the project that shares a server', async () => {
+    await seed(['slack', 'retired'], ['linear']);
+    sharedConnectionUsers.delete(MEMBER);
+    expect((await list()).items.map((item) => item.serverKey)).toEqual([
+      'slack',
+    ]);
+    expect((await list({ projectId: PROJECT })).items).toEqual([]);
+    sharedConnectionUsers.add(MEMBER);
+    await store.writeProjectSetup(
+      100,
+      {
+        version: 1,
+        added: [],
+        removed: [],
+        dismissedRecommendations: [],
+        connectors: { added: [LINEAR], removed: [], limits: {} },
+      },
+      1,
+      { added: [ref('linear')], removed: [] },
+    );
+    expect((await list()).items.map((item) => item.serverKey)).toEqual([
+      'slack',
+    ]);
+    expect((await list({ organizationId: 'another-org' })).items).toEqual([]);
+    expect((await list({}, STRANGER)).items).toEqual([]);
+  });
+
+  it('filters inherited recommendations switched off or shared by the selected project', async () => {
+    await seed(['slack', 'linear'], [], ['slack']);
+    expect((await list()).items.map((item) => item.serverKey)).toEqual([
+      'linear',
+      'slack',
+    ]);
+    expect(
+      (await list({ projectId: PROJECT })).items.map((item) => item.serverKey),
+    ).toEqual(['linear']);
+    await store.writeProjectSetup(
+      100,
+      {
+        version: 1,
+        added: [],
+        removed: [],
+        dismissedRecommendations: [],
+        connectors: { added: [LINEAR], removed: [], limits: {} },
+      },
+      1,
+      { added: [], removed: [ref('slack')] },
+    );
+    expect((await list({ projectId: PROJECT })).items).toEqual([]);
+    expect((await list()).items).toHaveLength(2);
+  });
+
+  it('refuses inaccessible scopes and recommendations not in force but allows inherited project dismissals', async () => {
+    await seed();
+    await expect(
+      dismiss(organizationScope, 'linear', true, 'not-in-force'),
+    ).rejects.toMatchObject({
+      payload: {
+        kind: 'invalid_argument',
+        code: 'core.catalog.recommendedConnectors.notInForce',
+      },
+    });
+    await expect(
+      dismiss(projectScope, 'slack', true, 'inherited'),
+    ).resolves.toMatchObject({ dismissed: true });
+    expect(locks).toEqual([ORG.id, ORG.id]);
+    const slackScopes = async (
+      params: { projectId?: string } = {},
+    ): Promise<unknown> =>
+      (await list(params)).items.find((item) => item.serverKey === 'slack')
+        ?.scopes;
+    // Read back on that project's read; the organization-wide one is untouched.
+    expect(await slackScopes({ projectId: PROJECT })).toMatchObject([
+      { kind: 'organization', dismissed: true },
+    ]);
+    expect(await slackScopes()).toMatchObject([
+      { kind: 'organization', dismissed: false },
+    ]);
+    await store.writeProjectSetup(
+      100,
+      { version: 1, added: [], removed: [], dismissedRecommendations: [] },
+      1,
+      { added: [ref('linear')], removed: [ref('slack')] },
+    );
+    await expect(
+      dismiss(projectScope, 'slack', true, 'switched-off'),
+    ).rejects.toMatchObject({
+      payload: { code: 'core.catalog.recommendedConnectors.notInForce' },
+    });
+    sharedConnectionUsers.delete(MEMBER);
+    await expect(
+      dismiss(projectScope, 'linear', true, 'no-project-access'),
+    ).rejects.toMatchObject({
+      payload: {
+        kind: 'not_found',
+        code: 'core.catalog.recommendedConnectors.notFound',
+      },
+    });
+    await expect(
+      dismiss(organizationScope, 'slack', true, 'no-membership', STRANGER),
+    ).rejects.toMatchObject({ payload: { kind: 'not_found' } });
+  });
+
+  it('lists usable accounts first so the cap never hides them', async () => {
+    await seed(['slack'], []);
+    accounts = Array.from(
+      { length: 70 },
+      (_, index): McpConnectionStatusRow => ({
+        id: `acct-${String(index).padStart(2, '0')}`,
+        kind: 'CURATED',
+        serverKey: 'slack',
+        configId: `config-${index}`,
+        status: index === 69 ? 'CONNECTED' : 'REAUTH_REQUIRED',
+        enabled: true,
+        brandExternalId: 'test-brand',
+        label: null,
+        displayName: 'Account',
+        isDefault: false,
+      }),
+    );
+    const [item] = (await list()).items;
+    expect(item?.accounts).toHaveLength(64);
+    expect(item?.accounts[0]).toMatchObject({
+      connectionId: 'acct-69',
+      state: 'connected',
+    });
+    expect(item?.hasUsableAccount).toBe(true);
+  });
+
+  it('follows the account connections rollout', async () => {
+    const operation =
+      WEB_CORE_RECOMMENDED_CONNECTORS_HANDLERS[
+        'core.catalog.recommendedConnectors.list'
+      ];
+    expect(await operation?.available?.(session(MEMBER))).toBe(true);
+    mockAccountConnectionsEnabled = false;
+    try {
+      expect(await operation?.available?.(session(MEMBER))).toBe(false);
+    } finally {
+      mockAccountConnectionsEnabled = true;
+    }
+  });
+
+  it('decides which dismissals a setup write clears', () => {
+    const defaults = (before: string[], after: string[]) => ({
+      before: before.map(ref),
+      after: after.map(ref),
+    });
+    const project = (before: unknown, after: unknown) => ({
+      externalId: PROJECT,
+      before,
+      after,
+    });
+    const none = { added: [], removed: [] };
+    // Leaving the organization clears it there and in projects inheriting it.
+    expect(
+      recommendationsLeaving(defaults(['slack', 'jira'], ['jira']), [
+        project(none, none),
+      ]),
+    ).toEqual([
+      { scopeKey: 'organization', serverKeys: ['slack'] },
+      { scopeKey: `project:${PROJECT}`, serverKeys: ['slack'] },
+    ]);
+    // A project that still adds it keeps its own Not now.
+    const adds = { added: [ref('slack')], removed: [] };
+    expect(
+      recommendationsLeaving(defaults(['slack'], []), [project(adds, adds)]),
+    ).toEqual([{ scopeKey: 'organization', serverKeys: ['slack'] }]);
+    // Switching off an inherited one, or dropping an addition, clears only
+    // that project.
+    expect(
+      recommendationsLeaving(defaults(['slack'], ['slack']), [
+        project(
+          { added: [ref('linear')], removed: [] },
+          { added: [], removed: [ref('slack')] },
+        ),
+      ]),
+    ).toEqual([
+      { scopeKey: `project:${PROJECT}`, serverKeys: ['slack', 'linear'] },
+    ]);
+    expect(
+      recommendationsLeaving(defaults([], ['slack']), [project(none, none)]),
+    ).toEqual([]);
+  });
+
+  it('runs the cleanup and dismissal writes in the Prisma store under the organization lock', async () => {
+    const {
+      createPrismaCapabilitySetupStore,
+      createPrismaRecommendedConnectorsStore,
+    } = jest.requireActual<typeof import('../prisma-store')>('../prisma-store');
+    const calls: unknown[] = [];
+    let stored: { defaults: unknown; project: unknown } = {
+      defaults: [ref('slack')],
+      project: { added: [ref('linear')], removed: [] },
+    };
+    const tx = {
+      $executeRaw: async (
+        strings: TemplateStringsArray,
+        ...values: unknown[]
+      ) => {
+        calls.push([
+          'lock',
+          strings.join('?').includes('_shared') ? 'shared' : 'exclusive',
+          values[1],
+        ]);
+        return 1;
+      },
+      organizationCapabilityDefaults: {
+        findUnique: async () => ({
+          recommendedConnectorItems: stored.defaults,
+        }),
+        updateMany: async (args: {
+          data: { recommendedConnectorItems: unknown };
+        }) => {
+          stored = { ...stored, defaults: args.data.recommendedConnectorItems };
+          return { count: 1 };
+        },
+      },
+      trackedWorkspace: {
+        findUnique: async () => ({
+          externalId: PROJECT,
+          ownerOrganizationId: ORG.id,
+          recommendedConnectorSetup: stored.project,
+        }),
+        findMany: async () => [
+          { externalId: PROJECT, recommendedConnectorSetup: stored.project },
+        ],
+        updateMany: async (args: {
+          data: { recommendedConnectorSetup: unknown };
+        }) => {
+          stored = { ...stored, project: args.data.recommendedConnectorSetup };
+          return { count: 1 };
+        },
+      },
+      recommendedConnectorDismissal: {
+        deleteMany: async (args: unknown) => {
+          calls.push(['delete', args]);
+          return { count: 0 };
+        },
+        createMany: async (args: unknown) => {
+          calls.push(['create', args]);
+          return { count: 1 };
+        },
+      },
+    };
+    // A transaction double: only the delegates these writes use.
+    const db = tx as unknown as Parameters<
+      typeof createPrismaCapabilitySetupStore
+    >[0];
+    const setupStore = createPrismaCapabilitySetupStore(db);
+    await setupStore.writeDefaults(
+      ORG.id,
+      { items: [], connectorItems: [], recommendedConnectorItems: [] },
+      1,
+      ADMIN,
+    );
+    expect(calls).toEqual([
+      ['lock', 'exclusive', ORG.id],
+      [
+        'delete',
+        {
+          where: {
+            organizationId: ORG.id,
+            scopeKey: 'organization',
+            serverKey: { in: ['slack'] },
+          },
+        },
+      ],
+      [
+        'delete',
+        {
+          where: {
+            organizationId: ORG.id,
+            scopeKey: `project:${PROJECT}`,
+            serverKey: { in: ['slack'] },
+          },
+        },
+      ],
+    ]);
+    calls.length = 0;
+    await setupStore.writeProjectSetup(
+      100,
+      { version: 1, added: [], removed: [], dismissedRecommendations: [] },
+      1,
+      { added: [], removed: [] },
+    );
+    expect(calls).toEqual([
+      ['lock', 'exclusive', ORG.id],
+      [
+        'delete',
+        {
+          where: {
+            organizationId: ORG.id,
+            scopeKey: `project:${PROJECT}`,
+            serverKey: { in: ['linear'] },
+          },
+        },
+      ],
+    ]);
+    calls.length = 0;
+    const memberStore = createPrismaRecommendedConnectorsStore(db);
+    await memberStore.lockScope(ORG.id);
+    const scope = {
+      organizationId: ORG.id,
+      scopeKey: 'organization',
+      serverKey: 'slack',
+    };
+    await memberStore.setDismissal(MEMBER, scope, null);
+    expect(calls).toEqual([
+      ['lock', 'shared', ORG.id],
+      [
+        'create',
+        {
+          data: [{ userId: MEMBER, ...scope, trackedWorkspaceId: null }],
+          skipDuplicates: true,
+        },
+      ],
+    ]);
+  });
+});
+
 describe('organization defaults (CAN-6237)', () => {
   it('members read, admins write, others are not told it exists', async () => {
     const read = await defaultsGet(MEMBER, {
@@ -352,6 +1094,9 @@ describe('organization defaults (CAN-6237)', () => {
     expect(written.items).toEqual([
       expect.objectContaining({ ref: REVIEW, name: 'Review', available: true }),
     ]);
+    // Mutation outcomes omit user attribution so idempotency replays never
+    // retain a name after account deletion.
+    expect('sharedBy' in written.items[0]!).toBe(false);
   });
 
   it('refuses a stale revision, replays a key, and refuses foreign items', async () => {
@@ -410,6 +1155,7 @@ describe('organization connections in the store (CAN-6246, CAN-6248)', () => {
         available: true,
       }),
     ]);
+    expect('connectedBy' in written.connectors!.items[0]!).toBe(false);
     // A writer from before connectors (no `connectors`) leaves them alone.
     await defaultsUpdate(ADMIN, {
       organizationId: ORG.externalId,
@@ -418,8 +1164,23 @@ describe('organization connections in the store (CAN-6246, CAN-6248)', () => {
       _meta: meta('conn-defaults-2'),
     });
     const read = await defaultsGet(MEMBER, { organizationId: ORG.externalId });
-    expect(read.items.map((item) => item.ref)).toEqual([REVIEW, STYLE]);
-    expect(read.connectors?.items.map((item) => item.ref)).toEqual([SLACK]);
+    expect(read.items).toEqual([
+      expect.objectContaining({
+        ref: REVIEW,
+        sharedBy: { name: 'Dana Chen' },
+      }),
+      expect.objectContaining({
+        ref: STYLE,
+        sharedBy: { name: 'Alex Rivera' },
+      }),
+    ]);
+    expect(read.connectors?.items).toEqual([
+      expect.objectContaining({
+        ref: SLACK,
+        identityKind: 'bot',
+        connectedBy: { name: 'Dana Chen' },
+      }),
+    ]);
   });
 
   it('refuses another organization’s or a person’s connection', async () => {
@@ -779,6 +1540,7 @@ describe('what readers are shown (review)', () => {
       ref: STYLE,
       name: STYLE.id,
       description: null,
+      sharedBy: null,
       available: false,
     });
   });
@@ -992,5 +1754,420 @@ describe("cloud chats in an organization's workspace (CAN-6237, web)", () => {
         overrides,
       ).skillRefs,
     ).toEqual([organizationRef(REVIEW), personalRef(OWN)]);
+  });
+});
+
+describe('personal-account recommendations', () => {
+  const ref = (serverKey: string) => ({
+    kind: 'recommendedConnector' as const,
+    serverKey,
+  });
+  const orgWrite = (
+    recommendedConnectors: unknown,
+    expectedRevision = 0,
+    key = 'recommend-org',
+  ) => ({
+    organizationId: ORG.externalId,
+    expectedRevision,
+    items: [],
+    recommendedConnectors,
+    _meta: meta(key),
+  });
+  const projectWrite = (
+    recommendedConnectors: unknown,
+    expectedRevision = 0,
+    key = 'recommend-project',
+  ) => ({
+    projectId: PROJECT,
+    expectedRevision,
+    added: [],
+    removed: [],
+    dismissedRecommendations: [],
+    recommendedConnectors,
+    _meta: meta(key),
+  });
+
+  it('resolves organization defaults, project additions and switched-off defaults without granting connections', async () => {
+    const org = await defaultsUpdate(
+      ADMIN,
+      orgWrite([ref('slack'), ref('slack'), ref('linear')]),
+    );
+    expect(
+      org.recommendedConnectors?.items.map((item) => item.ref.serverKey),
+    ).toEqual(['slack', 'linear']);
+    // A project creator can recommend even though they cannot bind shared credentials.
+    const project = await setupUpdate(
+      CREATOR,
+      projectWrite({
+        added: [ref('linear'), ref('linear')],
+        removed: [ref('slack')],
+      }),
+    );
+    expect(
+      project.recommendedConnectors?.effective.map(({ ref, source }) => [
+        ref.serverKey,
+        source,
+      ]),
+    ).toEqual([['linear', 'project']]);
+    expect(project.recommendedConnectors?.canEdit).toBe(true);
+    expect(project.connectors?.canEdit).toBe(false);
+    expect(project.connectors?.effective).toEqual([]);
+    const inherited = await setupGet(ADMIN, { projectId: OTHER_PROJECT });
+    expect(
+      inherited.recommendedConnectors?.effective.map((item) => item.source),
+    ).toEqual(['organization', 'organization']);
+    const kept = await setupUpdate(
+      CREATOR,
+      projectWrite(undefined, 1, 'recommend-project-keep'),
+    );
+    expect(kept.recommendedConnectors).toEqual(project.recommendedConnectors);
+    const keptOrg = await defaultsUpdate(
+      ADMIN,
+      orgWrite(undefined, 1, 'recommend-org-keep'),
+    );
+    expect(keptOrg.recommendedConnectors).toEqual(org.recommendedConnectors);
+  });
+
+  it.each(['unknown', 'inactive', 'other-brand', 'desktop', 'provider'])(
+    'refuses a newly added %s key in either list',
+    async (key) => {
+      expect(
+        await refusal(
+          'core.catalog.organizationDefaults.update',
+          ADMIN,
+          orgWrite([ref(key)], 0, 'reject-org-' + key),
+        ),
+      ).toMatchObject({ kind: 'invalid_argument' });
+      expect(
+        await refusal(
+          'core.catalog.projectSetup.update',
+          CREATOR,
+          projectWrite(
+            { added: [ref(key)], removed: [] },
+            0,
+            'reject-project-' + key,
+          ),
+        ),
+      ).toMatchObject({ kind: 'invalid_argument' });
+    },
+  );
+
+  it('keeps retired refs readable and removable, and never validates removal tombstones', async () => {
+    await defaultsUpdate(ADMIN, orgWrite([ref('slack')], 0, 'retired-org'));
+    await setupUpdate(
+      CREATOR,
+      projectWrite(
+        { added: [ref('linear')], removed: [] },
+        0,
+        'retired-project',
+      ),
+    );
+    catalog = [];
+    const read = await setupGet(ADMIN, { projectId: PROJECT });
+    expect(read.recommendedConnectors?.organizationDefaults[0]).toMatchObject({
+      name: 'slack',
+      available: false,
+    });
+    expect(read.recommendedConnectors?.added[0]).toMatchObject({
+      name: 'linear',
+      available: false,
+    });
+    // An unchanged stored addition need not pass current catalog validation.
+    await setupUpdate(
+      CREATOR,
+      projectWrite(
+        {
+          added: [ref('linear')],
+          removed: [ref('slack'), ref('never-listed')],
+        },
+        1,
+        'retired-keep',
+      ),
+    );
+    const cleared = await setupUpdate(
+      CREATOR,
+      projectWrite({ added: [], removed: [ref('slack')] }, 2, 'retired-clear'),
+    );
+    expect(cleared.recommendedConnectors?.effective).toEqual([]);
+    await defaultsUpdate(
+      ADMIN,
+      orgWrite([ref('slack')], 1, 'retired-org-keep'),
+    );
+    const org = await defaultsUpdate(
+      ADMIN,
+      orgWrite([], 2, 'retired-org-clear'),
+    );
+    expect(org.recommendedConnectors?.items).toEqual([]);
+  });
+
+  it('refuses a key with a control character as an invalid argument, not a failed write', async () => {
+    expect(
+      await refusal(
+        'core.catalog.projectSetup.update',
+        ADMIN,
+        projectWrite(
+          { added: [], removed: [ref('bad\u0000key')] },
+          0,
+          'nul-key',
+        ),
+      ),
+    ).toMatchObject({ kind: 'invalid_argument' });
+  });
+
+  it('refuses more recommendations than a list holds', async () => {
+    const keys = Array.from({ length: 11 }, (_, index) => `server-${index}`);
+    for (const key of keys)
+      catalog.push({
+        key,
+        name: key,
+        logoUrl: null,
+        desktopOnly: false,
+        available: true,
+        brandId: 'test-brand',
+      });
+    expect(
+      await refusal(
+        'core.catalog.organizationDefaults.update',
+        ADMIN,
+        orgWrite(keys.map(ref), 0, 'too-many'),
+      ),
+    ).toMatchObject({ kind: 'invalid_argument' });
+  });
+
+  it('keeps a project block at its largest within what older readers accept', async () => {
+    // Ten organization defaults and ten project additions, each with the
+    // longest catalog name and logo URL: the block older readers take as
+    // bounded JSON must still fit.
+    const key = (prefix: string, index: number) =>
+      `${prefix}-${index}`.padEnd(64, 'k');
+    const longest = (serverKey: string) => ({
+      key: serverKey,
+      name: 'N'.repeat(96),
+      logoUrl: `https://x.test/${'l'.repeat(490)}`,
+      desktopOnly: false,
+      available: true,
+      brandId: 'test-brand',
+    });
+    const org = Array.from({ length: 10 }, (_, index) => key('org', index));
+    const own = Array.from({ length: 10 }, (_, index) => key('own', index));
+    catalog.push(...org.map(longest), ...own.map(longest));
+    await defaultsUpdate(ADMIN, orgWrite(org.map(ref), 0, 'largest-org'));
+    const project = await setupUpdate(
+      ADMIN,
+      projectWrite({ added: own.map(ref), removed: [] }, 0, 'largest-project'),
+    );
+    expect(project.recommendedConnectors?.effective).toHaveLength(20);
+    expect(isBoundedCanopyJsonValue(project.recommendedConnectors)).toBe(true);
+  });
+
+  it('leaves out a logo URL longer than the wire allows instead of failing the result', async () => {
+    const org = await defaultsUpdate(
+      ADMIN,
+      orgWrite([ref('long-logo')], 0, 'recommend-long-logo'),
+    );
+    expect(org.recommendedConnectors?.items).toEqual([
+      expect.objectContaining({
+        ref: ref('long-logo'),
+        logoUrl: null,
+        available: true,
+      }),
+    ]);
+  });
+
+  it('lists no candidates and limits changes by the setup permission, not shared-credential permissions', async () => {
+    // Candidates are not part of these results, so a large catalog never
+    // pushes them past an older reader's limits.
+    const admin = await defaultsGet(ADMIN, { organizationId: ORG.externalId });
+    expect(admin.recommendedConnectors).not.toHaveProperty('candidates');
+    expect(
+      (await setupGet(MEMBER, { projectId: PROJECT })).recommendedConnectors,
+    ).not.toHaveProperty('candidates');
+    expect(
+      await refusal(
+        'core.catalog.organizationDefaults.update',
+        MEMBER,
+        orgWrite([ref('slack')], 0, 'member-recommend'),
+      ),
+    ).toMatchObject({ kind: 'permission_denied' });
+    expect(
+      await refusal(
+        'core.catalog.projectSetup.update',
+        MEMBER,
+        projectWrite(
+          { added: [ref('slack')], removed: [] },
+          0,
+          'member-project-recommend',
+        ),
+      ),
+    ).toMatchObject({ kind: 'permission_denied' });
+  });
+});
+
+test('a setup write digests its brand only when it carries recommendations', () => {
+  const legacy = { organizationId: 'org', expectedRevision: 1, items: [] };
+  expect(capabilitySetupDigestInput(legacy, 'brand-a')).toBe(legacy);
+  const meta = { idempotencyKey: 'k', traceparent: 't1' };
+  const withRecommendations = {
+    organizationId: 'org',
+    expectedRevision: 1,
+    items: [],
+    recommendedConnectors: [
+      { kind: 'recommendedConnector' as const, serverKey: 'linear' },
+    ],
+    _meta: meta,
+  };
+  const digest = capabilitySetupDigestInput(withRecommendations, 'brand-a');
+  expect(digest).toEqual({ ...withRecommendations, brandId: 'brand-a' });
+  // `_meta` stays at the top level, where the idempotency helper strips it.
+  expect(digest._meta).toBe(meta);
+  expect(
+    capabilitySetupDigestInput(withRecommendations, 'brand-b'),
+  ).not.toEqual(digest);
+});
+
+describe('recommended connector candidates', () => {
+  const organization = {
+    kind: 'organization',
+    organizationId: ORG.externalId,
+  };
+  const project = { kind: 'project', projectId: PROJECT };
+  const operation =
+    WEB_CORE_RECOMMENDED_CONNECTORS_HANDLERS[
+      'core.catalog.recommendedConnectors.candidates'
+    ];
+
+  function candidates(userId: number, params: unknown): Promise<unknown> {
+    if (!operation) throw new Error('Missing candidates handler');
+    return operation.handle({ session: session(userId), params });
+  }
+
+  beforeEach(() => {
+    mockCandidatesStore = {
+      ...memoryStore(),
+      listCatalogServers: async (brandId) =>
+        catalog.filter((record) => record.brandId === brandId),
+    };
+  });
+
+  test('requires the editor of the requested scope and hides inaccessible scopes', async () => {
+    for (const scope of [organization, project]) {
+      await expect(candidates(ADMIN, { scope })).resolves.toMatchObject({
+        items: expect.any(Array),
+      });
+      await expect(candidates(MEMBER, { scope })).rejects.toMatchObject({
+        payload: {
+          kind: 'permission_denied',
+          code: 'core.catalog.recommendedConnectors.notEditor',
+        },
+      });
+      await expect(candidates(STRANGER, { scope })).rejects.toMatchObject({
+        payload: {
+          kind: 'not_found',
+          code: 'core.catalog.recommendedConnectors.notFound',
+        },
+      });
+    }
+    await expect(
+      candidates(CREATOR, { scope: project }),
+    ).resolves.toMatchObject({
+      items: expect.any(Array),
+    });
+    await expect(
+      candidates(CREATOR, { scope: organization }),
+    ).rejects.toMatchObject({
+      payload: { kind: 'permission_denied' },
+    });
+    await expect(
+      candidates(ADMIN, {
+        scope: { ...project, projectId: 'missing-project' },
+      }),
+    ).rejects.toMatchObject({ payload: { kind: 'not_found' } });
+  });
+
+  test('searches and pages only hosted catalog candidates listed for the request brand', async () => {
+    catalog.push({
+      key: 'a-linear',
+      name: 'Linear',
+      logoUrl: 'https://x.test/"logo"',
+      available: true,
+      desktopOnly: false,
+      brandId: 'test-brand',
+    });
+    const read = async (params: object) =>
+      CatalogRecommendedConnectorCandidatesResultSchema.parse(
+        await candidates(ADMIN, { scope: organization, ...params }),
+      );
+    const all = await read({});
+    expect(all.items.map(({ ref }) => ref.serverKey)).toEqual([
+      'a-linear',
+      'linear',
+      'long-logo',
+      'slack',
+    ]);
+    expect(
+      all.items.every(
+        ({ available, desktopOnly }) => available && !desktopOnly,
+      ),
+    ).toBe(true);
+    expect(
+      all.items.find(({ ref }) => ref.serverKey === 'long-logo')?.logoUrl,
+    ).toBeNull();
+
+    const first = await read({ query: 'LiNeAr', limit: 1 });
+    expect(first.items).toMatchObject([
+      { ref: { serverKey: 'a-linear' }, logoUrl: null },
+    ]);
+    expect(first.nextCursor).toEqual(expect.any(String));
+    const last = await read({
+      query: 'LiNeAr',
+      limit: 1,
+      cursor: first.nextCursor,
+    });
+    expect(last.items).toMatchObject([{ ref: { serverKey: 'linear' } }]);
+    expect(last.nextCursor).toBeNull();
+    const byKey = await read({ query: 'A-LINEAR' });
+    expect(byKey.items).toMatchObject([{ ref: { serverKey: 'a-linear' } }]);
+    await expect(read({ cursor: 'invalid' })).rejects.toMatchObject({
+      payload: { kind: 'invalid_argument' },
+    });
+  });
+
+  test('defaults to twenty candidates, caps pages at fifty and clips display names', async () => {
+    catalog.push(
+      ...Array.from({ length: 51 }, (_, index) => ({
+        key: `page-${index}`,
+        name: 'N'.repeat(120),
+        logoUrl: null,
+        available: true,
+        desktopOnly: false,
+        brandId: 'test-brand',
+      })),
+    );
+    const scope = organization;
+    const defaultPage = CatalogRecommendedConnectorCandidatesResultSchema.parse(
+      await candidates(ADMIN, { scope, query: 'page-' }),
+    );
+    expect(defaultPage.items).toHaveLength(20);
+    expect(defaultPage.items[0]?.name).toBe('N'.repeat(96));
+    const maxPage = CatalogRecommendedConnectorCandidatesResultSchema.parse(
+      await candidates(ADMIN, { scope, query: 'page-', limit: 50 }),
+    );
+    expect(maxPage.items).toHaveLength(50);
+    expect(maxPage.nextCursor).toEqual(expect.any(String));
+    await expect(candidates(ADMIN, { scope, limit: 51 })).rejects.toMatchObject(
+      {
+        payload: { kind: 'invalid_argument' },
+      },
+    );
+  });
+
+  test('advertises candidates only when account connections are available', async () => {
+    expect(await operation?.available?.(session(ADMIN))).toBe(true);
+    mockAccountConnectionsEnabled = false;
+    try {
+      expect(await operation?.available?.(session(ADMIN))).toBe(false);
+    } finally {
+      mockAccountConnectionsEnabled = true;
+    }
   });
 });

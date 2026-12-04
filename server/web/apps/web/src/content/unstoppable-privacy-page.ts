@@ -46,7 +46,7 @@ export const UNSTOPPABLE_PRIVACY_PAGE: ProductPageDefinition = {
     {
       question: 'Can I turn off usage analytics and error reports?',
       answer:
-        'Yes. In the desktop app, Settings → Privacy → Usage data has a switch for usage analytics, session recordings, error reports, the active use count, personalized feature rollouts, and the skill safety check. The mobile app has Crash reports and Usage analytics switches under Settings → App. An organization can turn these off for its members in the desktop app while they work in that organization.',
+        'Yes. The desktop app’s settings have switches for usage analytics, session recordings, error reports, the active use count, personalized feature rollouts, and the skill safety check. The mobile app’s settings have switches for crash reports and usage analytics. An organization can turn off the desktop switches, except the skill safety check, for its members while they work in that organization.',
     },
     {
       question: 'Can my organization require activity sharing?',

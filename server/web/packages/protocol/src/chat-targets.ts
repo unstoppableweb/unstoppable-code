@@ -82,6 +82,29 @@ export function isBotProjectId(projectId: string): boolean {
   );
 }
 
+/**
+ * Project IDs of the app's own scopes, which no saved project may take: a
+ * paired computer's preview tabs, app sign-in views, and the shared-container
+ * viewer. The scopes' definitions use these values.
+ */
+export const APP_SCOPE_PROJECT_IDS = {
+  remotePreview: 'remote-preview',
+  appOAuth: 'app-oauth',
+  sharedContainerViewer: 'shared-container-viewer',
+} as const;
+
+const APP_SCOPE_PROJECT_ID_SET: ReadonlySet<string> = new Set(
+  Object.values(APP_SCOPE_PROJECT_IDS),
+);
+
+/**
+ * Whether project ID allocation must skip `projectId`: a Bot's project ID
+ * ({@link isBotProjectId}) or one of {@link APP_SCOPE_PROJECT_IDS}.
+ */
+export function isReservedProjectId(projectId: string): boolean {
+  return isBotProjectId(projectId) || APP_SCOPE_PROJECT_ID_SET.has(projectId);
+}
+
 /** Whether `value` is a well-formed {@link BotId}. */
 export function isBotId(value: string): value is BotId {
   return value === APP_ADVISOR_BOT_ID || hasBotSuffix(value, BOT_ID_PREFIX);

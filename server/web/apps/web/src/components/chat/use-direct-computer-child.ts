@@ -177,6 +177,17 @@ export function useDirectComputerChild({
           .getState()
           ?.computers.find((listed) => listed.deviceId === deviceId)
           ?.botsArchive ?? 'unknown',
+      archiveScheduleImpactSupported: () =>
+        client
+          .getState()
+          ?.computers.find((listed) => listed.deviceId === deviceId)
+          ?.archiveScheduleImpact === true,
+      // ...and whether it checks a delivery editor's session (CAN-8815).
+      deliveryEditTokensSupported: () =>
+        client
+          .getState()
+          ?.computers.find((listed) => listed.deviceId === deviceId)
+          ?.deliveryEditTokens === true,
       subscribeConnectionStatus: (handler) => feed.subscribe(handler),
     });
   }, [client, deviceId, feed, childModule]);

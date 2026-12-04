@@ -255,6 +255,8 @@ export interface ComposerRecoveryStore<TEditorValue, TReservedInputs> {
   isCurrentSubmission(key: string, generation: number): boolean;
   /** Closing a target also retires its dispatch identity. */
   forget(key: string): void;
+  /** Every key with an entry or a current submission. */
+  keys(): string[];
   /**
    * Record a dispatched submission for `key`, superseding any earlier one.
    * Returns the generation that scopes every later transition.
@@ -342,6 +344,9 @@ export function createComposerRecoveryStore<
       currentSubmissions.delete(key);
       if (entries.delete(key)) notify();
     },
+    keys: (): string[] => [
+      ...new Set([...entries.keys(), ...currentSubmissions.keys()]),
+    ],
     record(key, submission, suppliedGeneration): number {
       const generation = suppliedGeneration ?? beginSubmission(key);
       const current = currentSubmissions.get(key);

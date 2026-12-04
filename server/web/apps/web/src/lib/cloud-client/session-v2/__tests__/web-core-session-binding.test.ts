@@ -4,14 +4,29 @@ import type {
   ConversationV2CacheRecord,
   ConversationV2Persistence,
 } from '@/lib/cloud-client/persistence/conversation-v2-persistence';
-import { createConversationHostBindingResource } from '@/lib/cloud-client/session-v2/host-binding';
-import type { ConversationQueueRoute } from '@/lib/cloud-client/session-v2/store';
+import {
+  AWAIT_SESSION_MS,
+  CONVERSATION_OFFLINE,
+  CONVERSATION_UNSCOPED,
+  createConversationHostBindingResource,
+} from '@/lib/cloud-client/session-v2/host-binding';
+import { conversationHistoryNotice } from '@/components/chat/conversation-history-notice';
+import type { WebCoreConnectionSnapshot } from '@/lib/web-core-client/web-core-connection';
+import {
+  CONVERSATION_NOT_LOADED,
+  ConversationCommandRecoveredError,
+  type ConversationQueueRoute,
+} from '@/lib/cloud-client/session-v2/store';
 import {
   createConversationV2QueueCommands,
   executionStateOfView,
   queueCommandStateOf,
 } from '@/components/chat/conversation-v2-host-commands';
 import { CloudRequestError } from '@/components/chat/cloud-request-error';
+import { reportQueueCommandFailure } from '@/components/chat/queue-read-notice';
+import { QUEUE_COMMAND_UNREADABLE_NOTICE } from '@/lib/cloud-client/session-v2/send-failure-notices';
+import { createConversationHostClientBridge } from '@canopy/app-state/conversation';
+import { v2Message } from '@/lib/cloud-client/transport/fixtures/conversation-v2';
 import {
   awaitListedRevision,
   settleListingWaiters,
@@ -20,21 +35,15 @@ import {
 import {
   ConversationTransportError,
   type ConversationBinding,
-  type ConversationStreamSink,
 } from '@/lib/cloud-client/transport/conversation-v2-transport-contract';
-import {
-  createConversationV2Transport,
-  type ConversationV2Transport,
-} from '@/lib/cloud-client/transport/conversation-v2-transport';
 
-// CAN-6509 S5b2: with canopy-web-core-client on, an open cloud chat's store
-// binds the Core session its web core thread names, with no REST discovery
-// and no REST stream: it still reads core snapshots, and a runtime change
-// the thread reports re-reads one, as the stream would have updated it.
-// Sends, the outbox and queue commands are unchanged, and REST POSTs still
-// pass the transport's binding fence. CAN-7248: a chat bound over REST while
-// its thread is to come never opens the REST stream, however long the
-// thread's read takes or fails; the thread takes it over once it names it.
+// CAN-6509 S5b2: an open cloud chat's store binds the Core session its web
+// core thread names, with no discovery and no stream: it reads its snapshot
+// over the web core, and a runtime change the thread reports re-reads one.
+// Sends, the outbox and queue commands go over the web core. CAN-7248,
+// CAN-6924: a chat bound from the listing while its thread is to come opens
+// no stream, however long the thread's read takes or fails; the thread
+// takes it over once it names a session.
 
 const CHAT = 'chat-1';
 const IDENTITY: ConversationHostIdentity = {
@@ -87,7 +96,7 @@ function memoryPersistence(
   };
 }
 
-/** The chat as Core answers it: REST discovery's session and the snapshot's state. */
+/** The chat as Core answers it: its session and the snapshot's state. */
 interface CoreChat {
   sessionId: string;
   sessionStatus: string;
@@ -96,10 +105,12 @@ interface CoreChat {
   capabilities: Record<string, unknown>;
   /** The next read answers only once this settles, with the state it was asked in. */
   gate: Promise<void> | null;
-  /** The next read fails. */
+  /** The next read fails, as one on a dropped connection does. */
   failNext: boolean;
-  /** The next read fails with this error. */
-  failWith: Error | null;
+  /** The next read is refused for good: one message is too large. */
+  tooLarge: boolean;
+  /** The rows the read reports; none unless set. */
+  messages?: readonly unknown[];
   /** Paused wake turns and background work, when the read reports them. */
   wakeParked?: unknown;
   backgroundWork?: unknown;
@@ -116,7 +127,7 @@ const snapshotOf = (
   stateVersion: String(stateVersion),
   streamResume: 'resume-1',
   eventAfter: '0',
-  messages: [],
+  messages: core.messages ?? [],
   turns: core.turns,
   pendingTurnCount: 0,
   hasMoreHistory: false,
@@ -145,6 +156,36 @@ interface HarnessOptions {
   readonly recipient?: boolean;
   /** The page's answer: does its refreshed listing still share the chat? */
   readonly recheckShare?: () => Promise<boolean>;
+  /** A chat created in this tab: no listing names its session yet. */
+  readonly unlisted?: boolean;
+  /** The page's connection, when the binding is told it. */
+  readonly connection?: ReturnType<typeof fakeConnection>;
+  /** A recipient's chat the web core does not scope yet: no thread session. */
+  readonly sessionless?: boolean;
+}
+
+/** The page's connection, by its state alone. */
+function fakeConnection(initial: WebCoreConnectionSnapshot['state']) {
+  let snapshot: WebCoreConnectionSnapshot = {
+    state: initial,
+    authorityId: null,
+    generation: 0,
+    error: null,
+  };
+  const listeners = new Set<() => void>();
+  return {
+    getSnapshot: () => snapshot,
+    subscribe: (listener: () => void) => {
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    },
+    set(state: WebCoreConnectionSnapshot['state']) {
+      snapshot = { ...snapshot, state };
+      for (const listener of [...listeners]) listener();
+    },
+  };
 }
 
 function harness(options: HarnessOptions = {}) {
@@ -157,13 +198,14 @@ function harness(options: HarnessOptions = {}) {
     capabilities: {},
     gate: null,
     failNext: false,
-    failWith: null,
+    tooLarge: false,
   };
-  let generation = 0;
   /** Each read is a later state, as Core's is once anything changed. */
   let stateVersion = 0;
   let sessionListener: ((session: CloudChatSession | null) => void) | null =
     null;
+  /** The session the thread last named. */
+  let named: CloudChatSession | null | undefined;
   let notFoundListener: ((scope: string, thread: object) => void) | null = null;
   /** The chat's current web core thread, as the registry holds it. */
   let thread: object = {};
@@ -173,81 +215,20 @@ function harness(options: HarnessOptions = {}) {
   );
   const pendingSends: (() => void)[] = [];
   const sends: string[] = [];
+  /** The session each send went out on. */
+  const sendSessions: string[] = [];
+  /** The session the thread's next re-read names, once a continuation ran. */
+  let renamed: CloudChatSession | null = null;
   const sendInputs: { readonly deliveryRetry?: boolean }[] = [];
   /** The web core's answers to the next sends, before any is accepted. */
   const refusals: Error[] = [];
-  const restCommands: unknown[] = [];
-  const bind = (sessionId: string): ConversationBinding => ({
-    chatId: CHAT,
-    sessionId,
-    protocolVersion: 2,
-    adapter: 'conversation-v2',
-    bindingGeneration: ++generation,
-  });
-  const transport = {
-    discover: async (
-      _chatId: string,
-      beforeBind?: (metadata: {
-        sessionId: string;
-        protocolVersion: 2;
-      }) => Promise<void>,
-    ) => {
-      calls.push(`discover ${core.sessionId}`);
-      const { sessionId } = core;
-      await beforeBind?.({ sessionId, protocolVersion: 2 });
-      return bind(sessionId);
-    },
-    adopt: (_chatId: string, metadata: { sessionId: string }) => {
-      calls.push(`adopt ${metadata.sessionId}`);
-      return bind(metadata.sessionId);
-    },
-    snapshot: async (_chatId: string, binding: ConversationBinding) => {
-      calls.push('snapshot');
-      const value = snapshotOf(binding.sessionId, core, ++stateVersion);
-      const { gate, failNext, failWith } = core;
-      core.gate = null;
-      core.failNext = false;
-      core.failWith = null;
-      if (failWith !== null) throw failWith;
-      if (failNext) throw new Error('Snapshot read failed');
-      if (gate !== null) await gate;
-      return { binding, value };
-    },
-    attach: (
-      _chatId: string,
-      _binding: ConversationBinding,
-      _resume: string,
-      sink: ConversationStreamSink,
-    ) => {
-      calls.push('attach');
-      sink.onOpenChange?.(true);
-      return () => {
-        calls.push('attach closed');
-      };
-    },
-    send: async () => {
-      calls.push('rest send');
-      throw new Error('REST send is not expected');
-    },
-    command: async (
-      _chatId: string,
-      binding: ConversationBinding,
-      turnId: string,
-      operation: string,
-      input: { readonly interruptTurnId?: string },
-    ) => {
-      restCommands.push({
-        turnId,
-        operation,
-        interruptTurnId: input.interruptTurnId,
-      });
-      return { binding, value: {} };
-    },
-    invalidate: () => undefined,
-  };
+  const routeCommands: unknown[] = [];
+  /** The web core's answers to the next queue commands. */
+  const commandRefusals: Error[] = [];
   const queueRoute: ConversationQueueRoute = {
     send: ({ binding, input }) => {
       sends.push(input.clientRequestId);
+      sendSessions.push(binding.sessionId);
       sendInputs.push(input);
       const refusal = refusals.shift();
       if (refusal !== undefined) return Promise.reject(refusal);
@@ -257,33 +238,58 @@ function harness(options: HarnessOptions = {}) {
         );
       });
     },
-    command: () => null,
-    editHold: () => null,
-    releaseHold: () => null,
+    command: async ({ turnId, operation, input }) => {
+      const refusal = commandRefusals.shift();
+      if (refusal !== undefined) throw refusal;
+      routeCommands.push({
+        turnId,
+        operation,
+        interruptTurnId: input.interruptTurnId,
+      });
+    },
+    editHold: () => Promise.reject(new Error('No hold here')),
+    releaseHold: () => Promise.resolve(),
+  };
+  const nameSession = (session: CloudChatSession | null): void => {
+    named = session;
+    sessionListener?.(session);
   };
   const continued: string[] = [];
-  const resource = createConversationHostBindingResource({
+  const create = (
+    input: Parameters<typeof createConversationHostBindingResource>[0],
+  ) =>
+    createConversationHostBindingResource(
+      options.sessionless === true
+        ? { ...input, webCoreSession: undefined }
+        : input,
+    );
+  const resource = create({
     identity: IDENTITY,
     persistence: memoryPersistence(options.activation, options.hydration),
     legacyAdapter: () => {
       throw new Error('No v1 chat here');
     },
-    // The fake implements what an open, a send and a move use.
-    // eslint-disable-next-line @typescript-eslint/no-unsafe-type-assertion
-    createTransport: () => transport as unknown as ConversationV2Transport,
     queueRoute,
+    // The chat's session as the listing names it, until its thread does.
+    listedSession: () => {
+      if (options.unlisted === true) return undefined;
+      calls.push(`listed ${core.sessionId}`);
+      return { sessionId: core.sessionId, protocolVersion: 2 };
+    },
     ...(options.recipient === true ? { notFoundMeansRevoked: true } : {}),
     ...(options.recheckShare === undefined
       ? {}
       : { recheckShare: options.recheckShare }),
     // As the page does: Core continues the chat on a new session, then the
-    // binding rediscovers it.
+    // binding follows the thread's re-read there.
     continueSession: async (sourceSessionId) => {
       continued.push(sourceSessionId);
       if (options.continueSession !== undefined)
         return options.continueSession(sourceSessionId);
       core.sessionId = `continued-${sourceSessionId}`;
       core.sessionStatus = 'OPEN';
+      // The thread still names the old session until its re-read runs.
+      if (named != null) renamed = { ...named, sessionId: core.sessionId };
       await resource.rediscover();
     },
     webCoreSession: {
@@ -294,6 +300,33 @@ function harness(options: HarnessOptions = {}) {
         };
       },
       refresh: () => undefined,
+      ...(options.connection === undefined
+        ? {}
+        : { connection: () => options.connection ?? null }),
+      // The thread's snapshot reads: the conversation comes paged.
+      conversation: {
+        hold: () => () => undefined,
+        latest: () => null,
+        // The re-read names the session a continuation moved the chat to.
+        reread: async () => {
+          const next = renamed;
+          renamed = null;
+          if (next !== null) nameSession(next);
+          return null;
+        },
+        page: async () => {
+          calls.push('snapshot');
+          const value = snapshotOf(core.sessionId, core, ++stateVersion);
+          const { gate, failNext, tooLarge } = core;
+          core.gate = null;
+          core.failNext = false;
+          core.tooLarge = false;
+          if (tooLarge) return { tooLarge: true };
+          if (failNext) return null;
+          if (gate !== null) await gate;
+          return { page: value };
+        },
+      },
       current: () => thread,
       rebind,
       revoke,
@@ -309,9 +342,11 @@ function harness(options: HarnessOptions = {}) {
   return {
     resource,
     core,
-    restCommands,
+    routeCommands,
+    commandRefusals,
     calls,
     sends,
+    sendSessions,
     sendInputs,
     refusals,
     continued,
@@ -322,9 +357,7 @@ function harness(options: HarnessOptions = {}) {
           })
         | null,
     ) =>
-      sessionListener?.(
-        session === null ? null : { activeTurnId: null, ...session },
-      ),
+      nameSession(session === null ? null : { activeTurnId: null, ...session }),
     accept: () => pendingSends.shift()?.(),
     /** The thread (the current one unless named), under `scope`, is refused as not found. */
     lose: (scope = 'ws-1/task-1', refused: object = thread) =>
@@ -370,44 +403,6 @@ const RUNNING = {
 };
 
 describe("an open cloud chat's store bound from its web core thread (CAN-6509)", () => {
-  it.each([false, true])(
-    "adopts the thread's session and keeps retry metadata out of the REST body: %s",
-    async (deliveryRetry) => {
-      let posted: RequestInit | undefined;
-      const fetch = jest.fn(
-        async (_url: RequestInfo | URL, init?: RequestInit) => {
-          posted = init;
-          return new Response('{}', { status: 500 });
-        },
-      );
-      const transport = createConversationV2Transport({ fetch });
-      const binding = transport.adopt(CHAT, {
-        sessionId: 'session-1',
-        protocolVersion: 2,
-      });
-      expect(binding).toEqual({
-        chatId: CHAT,
-        sessionId: 'session-1',
-        protocolVersion: 2,
-        adapter: 'conversation-v2',
-        bindingGeneration: 1,
-      });
-      const sent = transport.send(CHAT, binding, {
-        clientRequestId: 'request-1',
-        content: 'Hello',
-        deliveryRetry,
-      });
-      await expect(sent).rejects.toMatchObject({ status: 500 });
-      expect(fetch).toHaveBeenCalledTimes(1);
-      expect(
-        new Headers(posted?.headers).get('X-Cloud-Turn-Delivery-Attempt'),
-      ).toBe(deliveryRetry ? 'retry' : 'initial');
-      expect(posted?.body).toBe(
-        JSON.stringify({ clientRequestId: 'request-1', content: 'Hello' }),
-      );
-    },
-  );
-
   it("revokes a shared chat's recipient whose thread the web core no longer finds, and nobody else's (CAN-6924)", async () => {
     for (const recipient of [true, false]) {
       const h = harness({ recipient });
@@ -424,7 +419,7 @@ describe("an open cloud chat's store bound from its web core thread (CAN-6509)",
       if (recipient) {
         await h.resource.open();
         expect(h.resource.getSnapshot().hostStatus).toBe('revoked');
-        expect(h.calls).toEqual(['adopt session-1', 'snapshot']);
+        expect(h.calls).toEqual(['snapshot']);
       }
     }
   });
@@ -596,12 +591,12 @@ describe("an open cloud chat's store bound from its web core thread (CAN-6509)",
     expect(h.resource.getSnapshot().hostStatus).toBe('ready');
   });
 
-  it('binds from the named session with no REST discovery or stream, reads its snapshot, and sends over the web core', async () => {
+  it('binds from the named session with no discovery or stream, reads its snapshot, and sends over the web core', async () => {
     const h = harness();
     h.name({ sessionId: 'session-1', runtimeStatus: 'idle' });
     await h.resource.open();
     await flush();
-    expect(h.calls).toEqual(['adopt session-1', 'snapshot']);
+    expect(h.calls).toEqual(['snapshot']);
     const view = h.resource.getSnapshot();
     expect(view.binding?.coreSessionId).toBe('session-1');
     expect(view.attachment).toBe('attached');
@@ -616,7 +611,7 @@ describe("an open cloud chat's store bound from its web core thread (CAN-6509)",
     // Accepted sends retire once the thread's transcript holds them (S3).
     h.resource.observeTranscriptMessageIds?.(new Set(['message-1']));
     expect(deliveries(h)).toEqual([]);
-    expect(h.calls).toEqual(['adopt session-1', 'snapshot']);
+    expect(h.calls).toEqual(['snapshot']);
   });
 
   it('keeps a send made during a worktree rebuild queued and resends it under its key, with no failure (REG-3119)', async () => {
@@ -679,6 +674,8 @@ describe("an open cloud chat's store bound from its web core thread (CAN-6509)",
             );
           h.core.sessionId = `continued-${sourceSessionId}`;
           h.core.sessionStatus = 'OPEN';
+          // The thread's re-read names the session the chat moved to.
+          h.name({ sessionId: h.core.sessionId, runtimeStatus: 'idle' });
           await h.resource.rediscover();
         },
       });
@@ -724,29 +721,24 @@ describe("an open cloud chat's store bound from its web core thread (CAN-6509)",
     }
   });
 
-  it('opens no REST stream for a chat bound over REST at load once its thread names the session', async () => {
+  it('moves a chat bound from the listing at load once its thread names the session, opening no stream', async () => {
     const h = harness();
     await h.resource.open();
     await flush();
-    // REST discovered and read it; the stream waits for the thread.
-    expect(h.calls).toEqual(['discover session-1', 'snapshot']);
+    // Bound from the listing and read; the thread takes it once it names it.
+    expect(h.calls).toEqual(['listed session-1', 'snapshot']);
     h.name({ sessionId: 'session-1', runtimeStatus: 'idle' });
     await flush();
-    expect(h.calls).toEqual([
-      'discover session-1',
-      'snapshot',
-      'adopt session-1',
-      'snapshot',
-    ]);
+    expect(h.calls).toEqual(['listed session-1', 'snapshot', 'snapshot']);
     expect(h.resource.getSnapshot().attachment).toBe('attached');
   });
 
-  it('opens no REST stream while the thread names no session or is slow to read, and moves once it names the session', async () => {
+  it('opens no stream while the thread names no session or is slow to read, and moves once it names the session', async () => {
     const named = harness();
     named.name(null);
     await named.resource.open();
     await flush();
-    expect(named.calls).toEqual(['discover session-1', 'snapshot']);
+    expect(named.calls).toEqual(['listed session-1', 'snapshot']);
     jest.useFakeTimers();
     try {
       const h = harness();
@@ -755,22 +747,17 @@ describe("an open cloud chat's store bound from its web core thread (CAN-6509)",
       await opened;
       // A healthy thread that answers only after 5 s (CAN-7248).
       await jest.advanceTimersByTimeAsync(5_000);
-      expect(h.calls).toEqual(['discover session-1', 'snapshot']);
+      expect(h.calls).toEqual(['listed session-1', 'snapshot']);
       h.name({ sessionId: 'session-1', runtimeStatus: 'idle' });
       await jest.advanceTimersByTimeAsync(10);
-      expect(h.calls).toEqual([
-        'discover session-1',
-        'snapshot',
-        'adopt session-1',
-        'snapshot',
-      ]);
+      expect(h.calls).toEqual(['listed session-1', 'snapshot', 'snapshot']);
       expect(h.resource.getSnapshot().attachment).toBe('attached');
     } finally {
       jest.useRealTimers();
     }
   });
 
-  it('keeps the REST stream closed across its outbox read when the thread names none', async () => {
+  it('stays detached across its outbox read when the thread names none', async () => {
     let hydrated = (): void => undefined;
     const gate = new Promise<void>((resolve) => {
       hydrated = resolve;
@@ -783,16 +770,16 @@ describe("an open cloud chat's store bound from its web core thread (CAN-6509)",
     await flush();
     // The snapshot read is out alongside the outbox read (CAN-6863), and
     // nothing attaches before the outbox is read, or after.
-    expect(h.calls).toEqual(['discover session-1', 'snapshot']);
+    expect(h.calls).toEqual(['listed session-1', 'snapshot']);
     expect(h.resource.getSnapshot().attachment).not.toBe('attached');
     hydrated();
     await opened;
     await flush();
-    expect(h.calls).toEqual(['discover session-1', 'snapshot']);
+    expect(h.calls).toEqual(['listed session-1', 'snapshot']);
     expect(h.resource.getSnapshot().attachment).not.toBe('attached');
   });
 
-  it('re-reads the snapshot when the thread reports a runtime change, as the REST stream would have updated it', async () => {
+  it('re-reads the snapshot when the thread reports a runtime change', async () => {
     const h = harness();
     h.name({ sessionId: 'session-1', runtimeStatus: 'idle' });
     await h.resource.open();
@@ -805,7 +792,7 @@ describe("an open cloud chat's store bound from its web core thread (CAN-6509)",
       activeTurnId: 'turn-9',
     });
     await flush();
-    expect(h.calls).toEqual(['adopt session-1', 'snapshot', 'snapshot']);
+    expect(h.calls).toEqual(['snapshot', 'snapshot']);
     expect(h.resource.getSnapshot().activeExecution?.turnId).toBe('turn-9');
     // The same session and runtime again reads nothing more.
     h.name({
@@ -814,7 +801,7 @@ describe("an open cloud chat's store bound from its web core thread (CAN-6509)",
       activeTurnId: 'turn-9',
     });
     await flush();
-    expect(h.calls).toEqual(['adopt session-1', 'snapshot', 'snapshot']);
+    expect(h.calls).toEqual(['snapshot', 'snapshot']);
   });
 
   it("re-reads the snapshot when the thread's agent tasks change, as background work can end with the runtime unchanged", async () => {
@@ -824,7 +811,7 @@ describe("an open cloud chat's store bound from its web core thread (CAN-6509)",
     await flush();
     h.resource.readWebCoreSnapshot?.();
     await flush();
-    expect(h.calls).toEqual(['adopt session-1', 'snapshot', 'snapshot']);
+    expect(h.calls).toEqual(['snapshot', 'snapshot']);
   });
 
   // The thread hands over each batch's agent work; the store reads only for
@@ -850,11 +837,11 @@ describe("an open cloud chat's store bound from its web core thread (CAN-6509)",
       for (let batch = 0; batch < 5; batch += 1)
         h.resource.readWebCoreSnapshot?.(none);
       await flush();
-      expect(h.calls).toEqual(['adopt session-1', 'snapshot']);
+      expect(h.calls).toEqual(['snapshot']);
       h.core.wakeParked = parked;
       h.resource.readWebCoreSnapshot?.({ ...none, wakeParked: parked });
       await flush();
-      expect(h.calls).toEqual(['adopt session-1', 'snapshot', 'snapshot']);
+      expect(h.calls).toEqual(['snapshot', 'snapshot']);
       expect(h.resource.getSnapshot().wakeParked).toEqual(parked);
     });
 
@@ -873,7 +860,7 @@ describe("an open cloud chat's store bound from its web core thread (CAN-6509)",
       await opening;
       await new Promise((resolve) => setTimeout(resolve, 300)); // a backoff
       await flush();
-      expect(h.calls).toEqual(['adopt session-1', 'snapshot']);
+      expect(h.calls).toEqual(['snapshot']);
       expect(h.resource.getSnapshot().wakeParked).toEqual(parked);
     });
 
@@ -901,7 +888,7 @@ describe("an open cloud chat's store bound from its web core thread (CAN-6509)",
           backgroundWork: unreadable,
         });
       await flush();
-      expect(h.calls).toEqual(['adopt session-1', 'snapshot']);
+      expect(h.calls).toEqual(['snapshot']);
     });
 
     it('ends unpaused when a resume it already shows arrives while a read that will answer parked is out', async () => {
@@ -919,12 +906,7 @@ describe("an open cloud chat's store bound from its web core thread (CAN-6509)",
       await new Promise((resolve) => setTimeout(resolve, 300)); // its backoff
       await flush();
       expect(h.resource.getSnapshot().wakeParked).toBeNull();
-      expect(h.calls).toEqual([
-        'adopt session-1',
-        'snapshot',
-        'snapshot',
-        'snapshot',
-      ]);
+      expect(h.calls).toEqual(['snapshot', 'snapshot', 'snapshot']);
     });
 
     it('reads once for a batch whose runtime change starts a read before its agent work is handed over', async () => {
@@ -940,7 +922,7 @@ describe("an open cloud chat's store bound from its web core thread (CAN-6509)",
       h.resource.readWebCoreSnapshot?.({ ...none, wakeParked: parked });
       await new Promise((resolve) => setTimeout(resolve, 300));
       await flush();
-      expect(h.calls).toEqual(['adopt session-1', 'snapshot', 'snapshot']);
+      expect(h.calls).toEqual(['snapshot', 'snapshot']);
       expect(h.resource.getSnapshot().wakeParked).toEqual(parked);
     });
   });
@@ -970,12 +952,7 @@ describe("an open cloud chat's store bound from its web core thread (CAN-6509)",
     answer();
     await new Promise((resolve) => setTimeout(resolve, 300)); // its backoff
     await flush();
-    expect(h.calls).toEqual([
-      'adopt session-1',
-      'snapshot',
-      'snapshot',
-      'snapshot',
-    ]);
+    expect(h.calls).toEqual(['snapshot', 'snapshot', 'snapshot']);
     expect(h.resource.getSnapshot().running).toBe(false);
     expect(h.resource.getSnapshot().activeExecution).toBeNull();
   });
@@ -1000,30 +977,23 @@ describe("an open cloud chat's store bound from its web core thread (CAN-6509)",
     expect(h.resource.getSnapshot().running).toBe(true); // the read failed
     await new Promise((resolve) => setTimeout(resolve, 400));
     await flush();
-    expect(h.calls).toEqual([
-      'adopt session-1',
-      'snapshot',
-      'snapshot',
-      'snapshot',
-    ]);
+    expect(h.calls).toEqual(['snapshot', 'snapshot', 'snapshot']);
     expect(h.resource.getSnapshot().running).toBe(false);
   });
 
-  it('stops re-reading after a re-read that cannot be retried', async () => {
+  it('stops re-reading after a re-read that cannot be retried: one message too large (CAN-6924)', async () => {
     const h = harness();
     h.name({ sessionId: 'session-1', runtimeStatus: 'idle' });
     await h.resource.open();
     await flush();
-    h.core.failWith = new ConversationTransportError('Forbidden', {
-      status: 403,
-    });
+    h.core.tooLarge = true;
     h.name({ sessionId: 'session-1', runtimeStatus: 'streaming' });
     await new Promise((resolve) => setTimeout(resolve, 600));
     await flush();
-    expect(h.calls).toEqual(['adopt session-1', 'snapshot', 'snapshot']);
+    expect(h.calls).toEqual(['snapshot', 'snapshot']);
   });
 
-  it('continues a failed session over REST once, follows the chat to its new session, and sends there', async () => {
+  it("continues a failed session once, follows the chat to the session the thread's re-read names, and sends there (CAN-6924)", async () => {
     const h = harness();
     h.core.sessionStatus = 'FAILED';
     h.name({ sessionId: 'session-1', runtimeStatus: 'failed' });
@@ -1031,43 +1001,32 @@ describe("an open cloud chat's store bound from its web core thread (CAN-6509)",
     await flush();
     const requestId = h.resource.send({ content: 'Hello again' });
     await flush();
-    // The thread still names the ended session: REST says where the chat
-    // is, and the rebound binding opens no REST stream either (CAN-7248).
+    // The thread's re-read names where the chat is now (CAN-6924).
     expect(h.continued).toEqual(['session-1']);
-    expect(h.calls).toEqual([
-      'adopt session-1',
-      'snapshot',
-      'discover continued-session-1',
-      'snapshot',
-    ]);
+    // No discovery: the binding adopts the session the thread now names.
+    expect(h.calls).toEqual(['snapshot', 'snapshot']);
     expect(h.resource.getSnapshot().binding?.coreSessionId).toBe(
       'continued-session-1',
     );
     expect(h.sends).toEqual([requestId]);
+    // Queued on the ended session, it goes out on the one the re-read named.
+    expect(h.sendSessions).toEqual(['continued-session-1']);
     h.accept();
     await flush();
-    // The thread catches up and the chat moves onto it, with nothing re-sent.
+    // The thread names it again: nothing moves, and nothing is re-sent.
     h.name({ sessionId: 'continued-session-1', runtimeStatus: 'idle' });
     await flush();
-    expect(h.calls).toContain('adopt continued-session-1');
+    expect(h.resource.getSnapshot().attachment).toBe('attached');
+    expect(h.resource.getSnapshot().binding?.coreSessionId).toBe(
+      'continued-session-1',
+    );
     expect(h.continued).toEqual(['session-1']);
     expect(h.sends).toEqual([requestId]);
     // The new binding's snapshot is later than the accepted state: retired.
     expect(deliveries(h)).toEqual([]);
   });
 
-  it('stays bound over REST, with no stream, while the thread still names an older session than the chat', async () => {
-    const h = harness();
-    h.core.sessionId = 'session-2';
-    await h.resource.open();
-    await flush();
-    h.name({ sessionId: 'session-1', runtimeStatus: 'idle' });
-    await flush();
-    expect(h.calls).toEqual(['discover session-2', 'snapshot']);
-    expect(h.resource.getSnapshot().binding?.coreSessionId).toBe('session-2');
-  });
-
-  it('keeps a chat on REST while its continuation runs, so it continues once', async () => {
+  it('keeps a chat on its listed session while its continuation runs, so it continues once', async () => {
     let continuing = true;
     const h = harness({
       continueSession: () =>
@@ -1076,7 +1035,7 @@ describe("an open cloud chat's store bound from its web core thread (CAN-6509)",
         }),
     });
     h.core.sessionStatus = 'FAILED';
-    h.name(null); // At load the thread names none: bound over REST, no stream.
+    h.name(null); // At load the thread names none: bound from the listing.
     await h.resource.open();
     await flush();
     h.resource.send({ content: 'Hello again' });
@@ -1086,27 +1045,28 @@ describe("an open cloud chat's store bound from its web core thread (CAN-6509)",
     h.name({ sessionId: 'session-1', runtimeStatus: 'failed' });
     await flush();
     continuing = false;
-    expect(h.calls).toEqual(['discover session-1', 'snapshot']);
+    expect(h.calls).toEqual(['listed session-1', 'snapshot']);
     expect(h.continued).toEqual(['session-1']);
   });
 
-  it('keeps a chat on REST while a queued prompt is being edited, posting nothing until the edit ends', async () => {
+  it('keeps a chat on its listed session while a queued prompt is being edited, posting nothing until the edit ends', async () => {
     const h = harness();
-    h.name(null); // At load the thread names none: bound over REST, no stream.
+    h.name(null); // At load the thread names none: bound from the listing.
     await h.resource.open();
     await flush();
     const requestId = h.resource.send({ content: 'Draft' });
     h.resource.setDeliveryEditLock(requestId, true);
     h.name({ sessionId: 'session-1', runtimeStatus: 'idle' });
     await flush();
-    expect(h.calls).toEqual(['discover session-1', 'snapshot']);
+    expect(h.calls).toEqual(['listed session-1', 'snapshot']);
     expect(h.sends).toEqual([]);
     h.resource.setDeliveryEditLock(requestId, false);
     await flush();
     expect(h.sends).toEqual([requestId]);
     h.accept();
     await flush();
-    expect(h.calls).toContain('adopt session-1');
+    expect(h.resource.getSnapshot().attachment).toBe('attached');
+    expect(h.resource.getSnapshot().binding?.coreSessionId).toBe('session-1');
     expect(h.sends).toEqual([requestId]);
   });
 
@@ -1124,7 +1084,7 @@ describe("an open cloud chat's store bound from its web core thread (CAN-6509)",
             });
       },
     });
-    h.name(null); // At load the thread names none: bound over REST, no stream.
+    h.name(null); // At load the thread names none: bound from the listing.
     await h.resource.open();
     await flush();
     h.name({ sessionId: 'session-1', runtimeStatus: 'idle' });
@@ -1135,12 +1095,13 @@ describe("an open cloud chat's store bound from its web core thread (CAN-6509)",
     expect(h.sends).toEqual([requestId]);
     activated();
     await flush();
-    expect(h.calls).toEqual(['discover session-1', 'snapshot']);
+    expect(h.calls).toEqual(['listed session-1', 'snapshot']);
     h.accept();
     await flush();
     // Idle again, the move completes: the send was not repeated, and the new
     // binding's later snapshot retires it rather than leaving it uncertain.
-    expect(h.calls).toContain('adopt session-1');
+    expect(h.resource.getSnapshot().attachment).toBe('attached');
+    expect(h.resource.getSnapshot().binding?.coreSessionId).toBe('session-1');
     expect(h.sends).toEqual([requestId]);
     expect(deliveries(h)).toEqual([]);
   });
@@ -1188,7 +1149,7 @@ describe("an open cloud chat's store bound from its web core thread (CAN-6509)",
     it("interrupts the running execution by Core's source key", async () => {
       const h = await running();
       await expect(sendNow(h)).resolves.toEqual({ kind: 'submitted' });
-      expect(h.restCommands).toEqual([
+      expect(h.routeCommands).toEqual([
         { turnId: 'turn-q', operation: 'promote', interruptTurnId: 'source-9' },
       ]);
     });
@@ -1201,13 +1162,13 @@ describe("an open cloud chat's store bound from its web core thread (CAN-6509)",
       await flush();
       expect(h.resource.getSnapshot().activeExecution).toBeNull();
       await expect(sendNow(h)).resolves.toEqual({ kind: 'submitted' });
-      expect(h.restCommands).toEqual([
+      expect(h.routeCommands).toEqual([
         { turnId: 'turn-q', operation: 'promote', interruptTurnId: undefined },
       ]);
     });
   });
 
-  it('reads an adopted chat from a fresh snapshot, not the turns cached over REST, and keeps its edit-hold support', async () => {
+  it('reads an adopted chat from a fresh snapshot, not the turns its listed binding read, and keeps its edit-hold support', async () => {
     const h = harness();
     h.core.turns = [RUNNING.turn];
     h.core.capabilities = { queuedEditHold: true };
@@ -1218,35 +1179,31 @@ describe("an open cloud chat's store bound from its web core thread (CAN-6509)",
     h.core.turns = [];
     h.name({ sessionId: 'session-1', runtimeStatus: 'idle' });
     await flush();
-    expect(h.calls).toContain('adopt session-1');
+    expect(h.resource.getSnapshot().attachment).toBe('attached');
+    expect(h.resource.getSnapshot().binding?.coreSessionId).toBe('session-1');
     const view = h.resource.getSnapshot();
     expect(view.activeExecution).toBeNull();
     expect(view.running).toBe(false);
     expect(view.queuedEditHoldSupported).toBe(true);
   });
 
-  it('moves a REST-bound chat once its thread names a session, only after a send in flight lands, delivering it once', async () => {
+  it('moves a chat bound from the listing once its thread names a session, only after a send in flight lands, delivering it once', async () => {
     const h = harness();
-    h.name(null); // At load the thread names none: bound over REST, no stream.
+    h.name(null); // At load the thread names none: bound from the listing.
     await h.resource.open();
     await flush();
-    expect(h.calls).toEqual(['discover session-1', 'snapshot']);
+    expect(h.calls).toEqual(['listed session-1', 'snapshot']);
     const requestId = h.resource.send({ content: 'Hello' });
     await flush();
     expect(h.sends).toEqual([requestId]);
     // The thread names the session while the send is still posting: the
-    // REST store keeps the chat until it lands.
+    // listed binding keeps the chat until it lands.
     h.name({ sessionId: 'session-1', runtimeStatus: 'streaming' });
     await flush();
-    expect(h.calls).toEqual(['discover session-1', 'snapshot']);
+    expect(h.calls).toEqual(['listed session-1', 'snapshot']);
     h.accept();
     await flush();
-    expect(h.calls).toEqual([
-      'discover session-1',
-      'snapshot',
-      'adopt session-1',
-      'snapshot',
-    ]);
+    expect(h.calls).toEqual(['listed session-1', 'snapshot', 'snapshot']);
     expect(h.sends).toEqual([requestId]);
     // Delivered once and settled: the new binding's snapshot is later than
     // its accepted state, so it is retired, not left uncertain.
@@ -1261,22 +1218,262 @@ describe("an open cloud chat's store bound from its web core thread (CAN-6509)",
     await flush();
     h.name({ sessionId: 'session-2', runtimeStatus: 'idle' });
     await flush();
-    expect(h.calls).toEqual([
-      'adopt session-1',
-      'snapshot',
-      'adopt session-2',
-      'snapshot',
-    ]);
+    expect(h.calls).toEqual(['snapshot', 'snapshot']);
     expect(h.resource.getSnapshot().binding?.coreSessionId).toBe('session-2');
     // A thread that closes leaves the binding detached, not rediscovered.
     h.name(null);
     await flush();
     expect(h.resource.getSnapshot().attachment).toBe('detached');
-    expect(h.calls).toEqual([
-      'adopt session-1',
-      'snapshot',
-      'adopt session-2',
-      'snapshot',
-    ]);
+    expect(h.calls).toEqual(['snapshot', 'snapshot']);
+  });
+  it('binds a chat created in this tab, which no listing names, within one snapshot read once its thread names the session (CAN-6924)', async () => {
+    const h = harness({ unlisted: true });
+    await h.resource.open();
+    await flush();
+    expect(h.resource.getSnapshot().hostStatus).toBe('discovering');
+    expect(h.calls).toEqual([]);
+    h.name({ sessionId: 'session-1', runtimeStatus: 'idle' });
+    await flush();
+    expect(h.calls).toEqual(['snapshot']);
+    expect(h.resource.getSnapshot().hostStatus).toBe('ready');
+  });
+
+  it('sends the first message of a chat created in an already-loaded project over the web core at once, with no wait (CAN-6924)', async () => {
+    jest.useFakeTimers();
+    try {
+      const h = harness({
+        unlisted: true,
+        connection: fakeConnection('online'),
+      });
+      const opened = h.resource.open();
+      // The create's answer names the chat v2: its thread binds and names it.
+      h.name({ sessionId: 'session-1', runtimeStatus: 'idle' });
+      await jest.advanceTimersByTimeAsync(10);
+      await opened;
+      const requestId = h.resource.send({ content: 'First message' });
+      await jest.advanceTimersByTimeAsync(10);
+      expect(h.sends).toEqual([requestId]);
+      expect(h.sendSessions).toEqual(['session-1']);
+      h.accept();
+      await jest.advanceTimersByTimeAsync(10);
+      expect(h.resource.getSnapshot().snapshotError).toBeNull();
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it('fails an open whose thread names no session in time, offline only when the connection is not online, and still binds once it does (CAN-6924)', async () => {
+    for (const state of ['online', 'offline'] as const) {
+      jest.useFakeTimers();
+      try {
+        const h = harness({
+          unlisted: true,
+          connection: fakeConnection(state),
+        });
+        await h.resource.open();
+        await jest.advanceTimersByTimeAsync(AWAIT_SESSION_MS - 1);
+        expect(h.resource.getSnapshot().snapshotError).toBeNull();
+        await jest.advanceTimersByTimeAsync(1);
+        expect(h.resource.getSnapshot().snapshotError).toEqual({
+          message:
+            state === 'online' ? CONVERSATION_NOT_LOADED : CONVERSATION_OFFLINE,
+          retryable: true,
+        });
+        h.name({ sessionId: 'session-1', runtimeStatus: 'idle' });
+        await jest.advanceTimersByTimeAsync(10);
+        expect(h.resource.getSnapshot().hostStatus).toBe('ready');
+        expect(h.resource.getSnapshot().snapshotError).toBeNull();
+        // A binding that goes, or found its session, leaves no wait behind.
+        h.resource.dispose();
+        expect(jest.getTimerCount()).toBe(0);
+      } finally {
+        jest.useRealTimers();
+      }
+    }
+  });
+
+  it("shows a recipient's chat the web core does not scope yet as not loaded, never offline, and its Try again reloads the listing without rechecking the share (CAN-6924)", async () => {
+    const recheckShare = jest.fn(async () => true);
+    const h = harness({ recipient: true, sessionless: true, recheckShare });
+    await h.resource.open();
+    await flush();
+    const failure = h.resource.getSnapshot().snapshotError;
+    expect(failure).toEqual({
+      message: CONVERSATION_UNSCOPED,
+      retryable: true,
+    });
+    // The notice's Try again is the plain listing reload, which never revokes.
+    expect(
+      conversationHistoryNotice({
+        loadError: failure?.message,
+        olderError: null,
+        authoritative: undefined,
+      }),
+    ).toEqual({ message: null, retry: 'reload' });
+    expect(recheckShare).not.toHaveBeenCalled();
+  });
+
+  it('shows no error while the connection first connects, and reads once it is online (CAN-6924)', async () => {
+    jest.useFakeTimers();
+    try {
+      const connection = fakeConnection('connecting');
+      const h = harness({ connection });
+      const opened = h.resource.open();
+      await jest.advanceTimersByTimeAsync(5_000);
+      expect(h.calls).toEqual(['listed session-1']);
+      expect(h.resource.getSnapshot().snapshotError).toBeNull();
+      connection.set('online');
+      await jest.advanceTimersByTimeAsync(10);
+      await opened;
+      expect(h.calls).toEqual(['listed session-1', 'snapshot']);
+      expect(h.resource.getSnapshot().hostStatus).toBe('ready');
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it('reads a failed snapshot again at once on Try again, over the web core (CAN-6924)', async () => {
+    jest.useFakeTimers();
+    try {
+      // Online, as a page read is only sent then: the first one fails.
+      const h = harness({ connection: fakeConnection('online') });
+      h.core.failNext = true;
+      const opened = h.resource.open();
+      await jest.advanceTimersByTimeAsync(10);
+      await opened;
+      expect(h.resource.getSnapshot().snapshotError).toEqual({
+        message: CONVERSATION_NOT_LOADED,
+        retryable: true,
+      });
+      h.resource.retrySnapshot?.();
+      await jest.advanceTimersByTimeAsync(1);
+      expect(h.calls).toEqual(['listed session-1', 'snapshot', 'snapshot']);
+      expect(h.resource.getSnapshot().hostStatus).toBe('ready');
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+  it('reads at once on Try again while a failed recovery read waits out its backoff (CAN-6924)', async () => {
+    jest.useFakeTimers();
+    try {
+      const h = harness();
+      h.name({ sessionId: 'session-1', runtimeStatus: 'idle' });
+      const opened = h.resource.open();
+      await jest.advanceTimersByTimeAsync(10);
+      await opened;
+      // A queue command finds the queue moved: the store recovers, and that
+      // read fails, so the next one waits on its backoff.
+      h.commandRefusals.push(
+        new ConversationCommandRecoveredError('TURN_NOT_QUEUED', '5'),
+      );
+      h.core.failNext = true;
+      await h.resource
+        .command('turn-q', 'cancel', {
+          commandId: 'command-1',
+          expectedStateVersion: '5',
+        })
+        .catch(() => undefined);
+      await jest.advanceTimersByTimeAsync(1);
+      expect(h.resource.getSnapshot().snapshotError?.retryable).toBe(true);
+      const reads = h.calls.filter((call) => call === 'snapshot').length;
+      h.resource.retrySnapshot?.();
+      await jest.advanceTimersByTimeAsync(1);
+      expect(h.calls.filter((call) => call === 'snapshot')).toHaveLength(
+        reads + 1,
+      );
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+  it("ends a lost queue command's re-read when the conversation is too large to read, with no repeated reads (CAN-6924)", async () => {
+    jest.useFakeTimers();
+    try {
+      const h = harness();
+      h.name({ sessionId: 'session-1', runtimeStatus: 'idle' });
+      const opened = h.resource.open();
+      await jest.advanceTimersByTimeAsync(10);
+      await opened;
+      // The command's answer is lost, and its queue re-read is refused for
+      // good: one message is over the page ceiling.
+      h.commandRefusals.push(
+        new ConversationTransportError('The answer was lost.', {
+          uncertain: true,
+          retryable: true,
+        }),
+      );
+      h.core.tooLarge = true;
+      const reads = h.calls.filter((call) => call === 'snapshot').length;
+      const error: unknown = await h.resource
+        .command('turn-q', 'cancel', {
+          commandId: 'command-1',
+          expectedStateVersion: '1',
+        })
+        .catch((caught: unknown) => caught);
+      let shown: boolean | undefined;
+      if (error instanceof ConversationTransportError)
+        void error.queueRead?.shown.then((installed) => {
+          shown = installed;
+        });
+      // The composer's line, as the page keeps it.
+      let line: string | null = null;
+      reportQueueCommandFailure(error, 'cancel', (next) => {
+        line = typeof next === 'function' ? next(line) : next;
+      });
+      await jest.advanceTimersByTimeAsync(30_000);
+      // Let go, still unconfirmed, after the one refused read, and never
+      // said to show the queue: no read of it is in.
+      expect(error).toBeInstanceOf(ConversationTransportError);
+      expect(shown).toBe(false);
+      expect(line).toBe(QUEUE_COMMAND_UNREADABLE_NOTICE);
+      expect(h.calls.filter((call) => call === 'snapshot')).toHaveLength(
+        reads + 1,
+      );
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+  it('passes a mid-turn rediscover through to the client bridge with no transcript replace, and the running turn neither ends nor starts again (CAN-6924)', async () => {
+    const h = harness();
+    h.core.turns = [RUNNING.turn];
+    h.core.activeExecution = RUNNING.execution;
+    h.core.messages = [
+      {
+        ...v2Message,
+        id: 'message-9',
+        clientRequestId: 'request-9',
+        turnId: 'turn-9',
+        content: 'Keep going.',
+        artifacts: [],
+      },
+    ];
+    h.name({
+      sessionId: 'session-1',
+      runtimeStatus: 'streaming',
+      activeTurnId: 'turn-9',
+    });
+    // The page's bridge, fed every view the binding publishes.
+    const calls: string[] = [];
+    const bridge = createConversationHostClientBridge(
+      {
+        emitChatMessage: () => calls.push('emit'),
+        startTurn: () => calls.push('start'),
+        settleTurn: () => calls.push('settle'),
+        resetStream: () => calls.push('reset'),
+      },
+      { onTranscriptReplaced: () => calls.push('replace') },
+    );
+    const stop = h.resource.subscribe(() =>
+      bridge.apply(h.resource.getSnapshot()),
+    );
+    await h.resource.open();
+    await flush();
+    expect(calls).toEqual(['emit', 'start']);
+    calls.length = 0;
+    // The chat rebinds where it is while its turn runs.
+    await h.resource.rediscover();
+    await flush();
+    expect(h.calls).toEqual(['snapshot', 'snapshot']);
+    expect(calls).toEqual([]);
+    stop();
   });
 });

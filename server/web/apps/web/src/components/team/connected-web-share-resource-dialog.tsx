@@ -23,12 +23,20 @@ export function ConnectedWebShareResourceDialog({
   readonly personalOrganizationId: string;
   readonly computerProjects?: ComputerProjectSource | null;
 }): JSX.Element {
-  const port = useBrowserUpgradePort(accountKey, computerProjects);
+  const port = useBrowserUpgradePort(
+    accountKey,
+    computerProjects,
+    personalOrganizationId,
+  );
   const router = useRouter();
   const { selectOrganizationWhenListed } = useWorkspaceContextOrganizations();
   const sharePort = useMemo(
     () => ({
       ...port,
+      // The port binds a restored run later (CAN-6590); read it when used.
+      get canBringProjects(): boolean {
+        return port.canBringProjects;
+      },
       promote: async (
         ...args: Parameters<typeof port.promote>
       ): ReturnType<typeof port.promote> => {

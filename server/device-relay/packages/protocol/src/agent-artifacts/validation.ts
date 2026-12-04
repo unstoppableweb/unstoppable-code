@@ -448,6 +448,28 @@ export function normalizeAgentArtifactNavigationRequest(
           }
         : null;
     }
+    case 'worktree_chat': {
+      const projectId = navigationString(
+        value.projectId,
+        AGENT_ARTIFACT_TEXT_LIMITS.identity,
+      );
+      const worktreeId = navigationString(
+        value.worktreeId,
+        AGENT_ARTIFACT_TEXT_LIMITS.identity,
+      );
+      const chatId = optionalNavigationString(
+        value.chatId,
+        AGENT_ARTIFACT_TEXT_LIMITS.identity,
+      );
+      return projectId && worktreeId && chatId !== null
+        ? {
+            kind: 'worktree_chat',
+            projectId,
+            worktreeId,
+            ...(chatId ? { chatId } : {}),
+          }
+        : null;
+    }
     case 'installed_skill': {
       const sourceId = navigationString(
         value.sourceId,

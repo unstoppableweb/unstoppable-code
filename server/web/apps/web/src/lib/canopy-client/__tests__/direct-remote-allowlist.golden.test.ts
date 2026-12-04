@@ -428,7 +428,10 @@ function recordingTransport(recorder: Recorder): RemoteIpcTransport {
   };
 }
 
-function directComposite(recorder: Recorder) {
+function directComposite(
+  recorder: Recorder,
+  deliveryEditTokensSupported?: () => boolean,
+) {
   const transport = recordingTransport(recorder);
   const child = createDirectRemoteChild({
     transport,
@@ -443,6 +446,9 @@ function directComposite(recorder: Recorder) {
     // CAN-8299: ...and Bot archive, so Archive, Unarchive and the running
     // archive reach their channels.
     botsArchiveSupport: () => 'supported',
+    // ...and the schedule impact read a chat close checks first.
+    archiveScheduleImpactSupported: () => true,
+    ...(deliveryEditTokensSupported ? { deliveryEditTokensSupported } : {}),
     subscribeConnectionStatus: (handler) => {
       handler({ status: 'active', occurredAt: NOW });
       return (): void => undefined;
@@ -1266,6 +1272,23 @@ async function runEverything(): Promise<Recorder> {
   await bots.archive({ botId: CUSTOM_BOT_ID });
   await bots.archiveProgress({ botId: CUSTOM_BOT_ID });
   await bots.unarchive({ botId: CUSTOM_BOT_ID });
+  // The schedules a chat close would break, read through the composite as
+  // the panel grid does before it closes a chat.
+  recorder.current = 'archiveScheduleImpact';
+  const archiveImpact = composite.archiveScheduleImpact;
+  if (!archiveImpact?.supports('demo-project'))
+    throw new Error('missing archiveScheduleImpact');
+  await archiveImpact
+    .list({
+      projectId: 'demo-project',
+      worktreeId: 'demo-main',
+      chatIds: ['chat-1'],
+    })
+    .catch(() => undefined);
+  // ...and as a bulk removal does, for a whole task.
+  await archiveImpact
+    .list({ projectId: 'demo-project', worktreeId: 'demo-main' })
+    .catch(() => undefined);
   // Gap 1 of CAN-6718: every harness setup call and push, through the
   // composite. Replies are not the shapes the readers take, so the calls
   // reject after the transport; only the channel and arguments matter here.
@@ -2158,6 +2181,20 @@ describe('browser controller allowlist (golden)', () => {
         payload: { scope: 'overview' },
       }),
     ).toBeNull();
+  });
+
+  // CAN-8814: a computer whose open session checks a delivery editor's
+  // session says so in its projects' capabilities, read at call time.
+  it("reports a paired computer's delivery edit sessions in its projects' capabilities while its session checks them", () => {
+    let checks = false;
+    const { composite } = directComposite(newRecorder('bus'), () => checks);
+    expect(composite.capabilitiesFor('single').chatDeliveryEditTokens).not.toBe(
+      true,
+    );
+    checks = true;
+    expect(composite.capabilitiesFor('single').chatDeliveryEditTokens).toBe(
+      true,
+    );
   });
 
   // CAN-5386: the composer reads the cloud slash inventory only where the

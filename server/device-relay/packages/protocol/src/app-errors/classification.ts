@@ -114,6 +114,7 @@ const classificationCodes: Record<AppErrorCode, true> = {
   'external.sign_in_timed_out': true,
   'external.browser_unavailable': true,
   'external.sign_in_launch_failed': true,
+  'external.github_token_locked': true,
 };
 
 function usableClassification(value: unknown): value is ErrorClassification {

@@ -185,7 +185,7 @@ export const WORKFLOW_RUN_ACTION_LABELS: Readonly<
   'open-workflow': 'Open workflow',
   'go-to-chat': 'Go to chat',
   inspect: 'Inspect',
-  hide: 'Hide',
+  hide: 'Dismiss',
 };
 
 const PRIMARY_RUN_ACTIONS: readonly WorkflowRunAction[] = [

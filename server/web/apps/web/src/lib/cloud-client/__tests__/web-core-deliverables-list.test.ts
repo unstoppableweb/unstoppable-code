@@ -32,19 +32,35 @@ jest.mock('@/lib/agentic-core/core-facade', () => ({
   CoreApiError: jest.requireActual('@/lib/agentic-core/core-facade')
     .CoreApiError,
   getCoreFacade: () => ({
-    // An attachment beside the deliverables, which the listing leaves out.
-    listSessionAttachmentRows: async () => [
+    // The REST attachment list's row, with the content source only it sends.
+    listSessionAttachments: async () => [
       {
-        id: '99999999-9999-4999-8999-999999999999',
+        attachmentId: '99999999-9999-4999-8999-999999999999',
         filename: 'brief.pdf',
         mediaType: 'application/pdf',
         size: 10,
         contentSha256: 'a'.repeat(64),
         storageKind: 'blob',
-        contentPath: '/attachments/brief',
-        createdAt: '2026-11-10T00:00:00.000Z',
+        source: 'https://core.test/attachments/brief',
       },
     ],
+    // An attachment beside the deliverables, which the listing leaves out.
+    listSessionAttachmentRows: async () => {
+      mockAttachments.onRead?.();
+      return [
+        {
+          id: '99999999-9999-4999-8999-999999999999',
+          filename: 'brief.pdf',
+          mediaType: 'application/pdf',
+          size: 10,
+          contentSha256: 'a'.repeat(64),
+          storageKind: 'blob',
+          contentPath: '/attachments/brief',
+          createdAt: '2026-11-10T00:00:00.000Z',
+        },
+        ...mockAttachments.more,
+      ];
+    },
     // Core's pages, by its own cursor.
     listSessionDeliverables: async (
       _account: string,
@@ -52,6 +68,8 @@ jest.mock('@/lib/agentic-core/core-facade', () => ({
       { limit = 100, cursor }: { limit?: number; cursor?: string },
     ) => {
       mockCoreReads.push(cursor);
+      if (mockDeliverablesDown.down)
+        throw new Error('Core deliverables unavailable');
       const start = cursor === undefined ? 0 : Number(cursor);
       const end = start + limit;
       return {
@@ -89,6 +107,7 @@ const routeCalls: string[] = [];
 jest.mock('@/lib/backend-api/base', () => ({
   fetchBackendUrl: (path: string): Promise<Response> => {
     routeCalls.push(path);
+    if (path.endsWith('/attachments')) return callAttachmentsRoute(path);
     return path.startsWith('/cloud/workspaces/')
       ? callWorkspaceFilesRoute(path)
       : callDeliverablesRoute(path);
@@ -99,6 +118,7 @@ import { CanonicalCoreError } from '../../../../../../packages/core-client/src/_
 import { FakeLeaseCore } from '../../../../../../packages/core-client/src/__tests__/fixtures/lease-core';
 import { createHttpTestServer } from '../../../../../../packages/core-transport/src/__tests__/fixtures/http-pair';
 import type { RemoteControlChatSummaryEntity } from '@/components/remote-control/remote-control-types';
+import { GET as attachmentsRoute } from '@/app/api/cloud/chats/[chatId]/attachments/route';
 import { GET as deliverablesRoute } from '@/app/api/cloud/chats/[chatId]/deliverables/route';
 import { GET as workspaceFilesRoute } from '@/app/api/cloud/workspaces/[workspaceId]/files/route';
 import { WEB_CORE_ARTIFACT_HANDLERS } from '@/lib/web-core/artifacts';
@@ -131,11 +151,19 @@ import {
 } from '../deliverables-fallback';
 import { resolveSavedDeliverableMetadata } from '../saved-deliverable-preview';
 import { cloudChatLocalId } from '../cloud-snapshot';
+import { listCloudAttachmentRows } from '../cloud-attachments';
 import { CloudFileMentionSearch } from '@/components/remote-control/chat/use-cloud-file-mention-search';
 
 const mockChat = '11111111-1111-4111-8111-111111111111';
 /** Core's deliverable page reads, by cursor. */
 const mockCoreReads: (string | undefined)[] = [];
+/** More attachments, and a hook run on each read to change them between pages. */
+const mockAttachments: {
+  more: Record<string, unknown>[];
+  onRead: (() => void) | null;
+} = { more: [], onRead: null };
+/** Whether Core's deliverable list fails, when a case sets it. */
+const mockDeliverablesDown = { down: false };
 const OTHER_CHAT = '22222222-2222-4222-8222-222222222222';
 const mockWorkspace = '77777777-7777-4777-8777-777777777777';
 const mockLiveSession = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa1';
@@ -211,6 +239,17 @@ function callWorkspaceFilesRoute(path: string): Promise<Response> {
   });
 }
 
+function callAttachmentsRoute(path: string): Promise<Response> {
+  const url = new URL(`https://canopy.test/api${path}`);
+  const match = /^\/api\/cloud\/chats\/([^/]+)\/attachments$/.exec(
+    url.pathname,
+  );
+  if (!match) throw new Error(`No route for ${path}`);
+  return attachmentsRoute(new Request(url), {
+    params: Promise.resolve({ chatId: decodeURIComponent(match[1] ?? '') }),
+  });
+}
+
 function callDeliverablesRoute(path: string): Promise<Response> {
   const url = new URL(`https://canopy.test/api${path}`);
   const match = /^\/api\/cloud\/chats\/([^/]+)\/deliverables$/.exec(
@@ -223,6 +262,8 @@ function callDeliverablesRoute(path: string): Promise<Response> {
 }
 
 const session = webCoreTestSession(7);
+/** Runs before each web core list call, by its count, when a case sets it. */
+const mockBeforeList: { run: ((call: number) => void) | null } = { run: null };
 const owners: WebCoreConnection[] = [];
 const listCalls: Record<string, unknown>[] = [];
 
@@ -234,6 +275,7 @@ async function open(): Promise<WebCoreConnection> {
       handlers: {
         'core.artifact.list': async (params: Record<string, unknown>) => {
           listCalls.push(params);
+          mockBeforeList.run?.(listCalls.length);
           try {
             return await WEB_CORE_ARTIFACT_HANDLERS.list(
               (await import('@/lib/web-core/artifacts')).ARTIFACT_SOURCES,
@@ -307,6 +349,7 @@ beforeEach(() => {
   routeCalls.length = 0;
   listCalls.length = 0;
   mockCoreReads.length = 0;
+  mockDeliverablesDown.down = false;
 });
 afterEach(() => {
   for (const owner of owners.splice(0)) owner.close();
@@ -334,16 +377,40 @@ it('lists what the route lists, with no route called', async () => {
     states: [],
     cursor: null,
     limit: 500,
+    revision: CORE_ARTIFACT_LIST_ORIGIN_REVISION,
   });
   // The operation's largest page, so the web core, which reads the chat's
   // whole inventory for each page, reads it at most 4 times (2000 files).
   expect(listCalls.map((call) => call.cursor)).toEqual([
     null,
-    '500',
+    expect.any(String),
     null,
-    '500',
+    expect.any(String),
   ]);
   expect(mockCoreReads).toHaveLength(2 * 2 * 6);
+});
+
+it('lists every saved file once when one is deleted between pages', async () => {
+  const deleted = mockDeliverables.length - 1;
+  const removed = mockDeliverables[deleted];
+  // The newest, which the first page lists, is deleted before the second.
+  mockBeforeList.run = (call) => {
+    if (call === 2) mockDeliverables.splice(deleted, 1);
+  };
+  try {
+    const listed = await fetchChatDeliverableFiles(mockChat, {
+      strict: true,
+      webCore: await open(),
+    });
+    expect(listCalls).toHaveLength(2);
+    const ids = listed.map((file) => file.deliverableId);
+    expect(ids).toHaveLength(600);
+    expect(new Set(ids).size).toBe(600);
+  } finally {
+    mockBeforeList.run = null;
+    if (removed !== undefined && mockDeliverables.length < 600)
+      mockDeliverables.push(removed);
+  }
 });
 
 it('lists nothing for a chat the caller cannot see, as the route does', async () => {
@@ -678,11 +745,137 @@ describe('core.artifact.list revisions 2 and 3 (CAN-7008, CAN-6924)', () => {
     }
   });
 
+  it('refuses an attachment Core sent without createdAt as unavailable, to retry', async () => {
+    const skewed: WebCoreArtifactSources = {
+      ...sources,
+      chat: async (userId, chatId) => {
+        const chat = await sources.chat(userId, chatId);
+        return chat === null
+          ? null
+          : {
+              ...chat,
+              attachments: chat.attachments.map(
+                ({ createdAt: _createdAt, ...row }) => row,
+              ),
+            };
+      },
+    };
+    await expect(
+      WEB_CORE_ARTIFACT_HANDLERS.list(
+        skewed,
+        session,
+        CoreArtifactListParamsSchema.parse({
+          owner: { kind: 'chat', id: mockChat },
+          kinds: ['attachment'],
+          states: [],
+          cursor: null,
+          limit: 100,
+        }),
+      ),
+    ).rejects.toMatchObject({
+      payload: { kind: 'unavailable', retry: { kind: 'same_request' } },
+    });
+  });
+
   it("leaves a chat's attachment rows unchanged at revision 3, with no adoption state", async () => {
     const chat = { kind: 'chat' as const, id: mockChat };
     expect(JSON.stringify(await listOf(chat, 3))).toBe(
       JSON.stringify(await listOf(chat)),
     );
+  });
+});
+
+describe("a chat's attachments section over the web core (CAN-6924)", () => {
+  it('lists what the attachments GET lists, with no route called', async () => {
+    const route = await listCloudAttachmentRows({ chatId: mockChat });
+    expect(routeCalls).toEqual([`/cloud/chats/${mockChat}/attachments`]);
+    routeCalls.length = 0;
+    const webCore = await open();
+    const listed = await listCloudAttachmentRows({ chatId: mockChat, webCore });
+    expect(routeCalls).toEqual([]);
+    expect(listCalls).toEqual([
+      expect.objectContaining({
+        owner: { kind: 'chat', id: mockChat },
+        kinds: ['attachment'],
+      }),
+    ]);
+    const shown = route.map(({ attachmentId, filename, mediaType, size }) => ({
+      attachmentId,
+      filename,
+      mediaType,
+      size,
+    }));
+    expect(shown).toHaveLength(1);
+    expect(listed).toEqual(shown);
+  });
+
+  it('lists over the route on a connection refused for good', async () => {
+    const refused: WebCoreConnection = {
+      getSnapshot: () => ({
+        state: 'offline',
+        authorityId: null,
+        generation: 0,
+        error: {
+          kind: 'unavailable',
+          message: 'The web core is not configured.',
+          retry: { kind: 'never' },
+        },
+      }),
+      subscribe: () => () => undefined,
+      signal: AbortSignal.abort(),
+      close: () => Promise.resolve(),
+      invoker: {
+        request: () => Promise.reject(new Error('refused for good')),
+        openStream: () => Promise.reject(new Error('refused for good')),
+      },
+    };
+    const listed = await listCloudAttachmentRows({
+      chatId: mockChat,
+      webCore: refused,
+    });
+    expect(listed.map(({ filename }) => filename)).toEqual(['brief.pdf']);
+    expect(routeCalls).toEqual([`/cloud/chats/${mockChat}/attachments`]);
+    expect(listCalls).toEqual([]);
+  });
+
+  it('lists every attachment once when one is deleted between pages', async () => {
+    // 500 newer than brief.pdf: two pages, brief.pdf alone on the second.
+    mockAttachments.more = Array.from({ length: 500 }, (_, index) => ({
+      id: `00000000-0000-4000-8000-${String(index).padStart(12, '0')}`,
+      filename: `photo-${index}.png`,
+      mediaType: 'image/png',
+      size: 1,
+      contentSha256: 'c'.repeat(64),
+      storageKind: 'blob',
+      contentPath: `/attachments/${index}`,
+      createdAt: new Date(Date.UTC(2026, 10, 11, 0, index)).toISOString(),
+    }));
+    let reads = 0;
+    mockAttachments.onRead = () => {
+      reads += 1;
+      // One the first page listed is deleted before the second is read.
+      if (reads === 2) mockAttachments.more.pop();
+    };
+    try {
+      const listed = await listCloudAttachmentRows({
+        chatId: mockChat,
+        webCore: await open(),
+      });
+      expect(reads).toBe(2);
+      expect(listed).toHaveLength(501);
+      expect(listed.map(({ filename }) => filename)).toContain('brief.pdf');
+    } finally {
+      mockAttachments.more = [];
+      mockAttachments.onRead = null;
+    }
+  });
+
+  it("lists the attachments while Core's deliverable list fails, never reading it", async () => {
+    mockDeliverablesDown.down = true;
+    const webCore = await open();
+    const listed = await listCloudAttachmentRows({ chatId: mockChat, webCore });
+    expect(listed.map(({ filename }) => filename)).toEqual(['brief.pdf']);
+    expect(mockCoreReads).toEqual([]);
   });
 });
 

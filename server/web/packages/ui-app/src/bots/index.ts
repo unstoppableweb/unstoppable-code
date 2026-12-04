@@ -14,11 +14,6 @@ export {
   type BotsSidebarSectionProps,
 } from './BotsSidebarSection';
 export {
-  BOTS_PINNED_ROWS_CAP,
-  BotsPinnedRows,
-  type BotsPinnedRowsProps,
-} from './BotsPinnedRows';
-export {
   BotsListPage,
   type BotsListPageProps,
   type BotsListProject,
@@ -38,6 +33,10 @@ export {
   type NewBotDialogProps,
   type NewBotProject,
 } from './NewBotDialog';
+export {
+  BotOpeningRegion,
+  type BotOpeningRegionProps,
+} from './BotOpeningRegion';
 export {
   BotWorkspaceUnavailable,
   type BotWorkspaceUnavailableProps,
@@ -62,3 +61,11 @@ export {
   BotWorkspaceFrame,
   type BotWorkspaceFrameProps,
 } from './BotWorkspaceFrame';
+export {
+  BotsProjectGlyph,
+  type BotsProjectGlyphProps,
+} from './BotsProjectGlyph';
+export {
+  BotsProjectUnpinMenuItems,
+  type BotsProjectUnpinMenuItemsProps,
+} from './BotsProjectMenuItems';

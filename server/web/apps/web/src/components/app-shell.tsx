@@ -21,6 +21,7 @@ import { usePathname, useRouter } from 'next/navigation';
 import dynamic from 'next/dynamic';
 import type { WebBrandRuntime } from '@canopy/protocol/brand';
 import { CanopyClientBoundary } from '@/components/canopy-client-boundary';
+import type { RecommendedConnectorsSession } from '@/components/use-account-recommended-connectors';
 import { MobileAppInterstitial } from '@/components/mobile-app-interstitial';
 import { WebStandingConditions } from '@/components/standing-conditions/web-standing-conditions';
 import {
@@ -104,6 +105,7 @@ export interface AppShellProps {
   externalAgentsEnabled?: boolean;
   /** Server-resolved: hosted agents can pair computers directly (CAN-5985). */
   externalAgentComputersEnabled?: boolean;
+  recommendedConnectorsSession?: RecommendedConnectorsSession;
   /**
    * Resolved `canopy-ledger-enabled`: whether the rail serves the Feed row.
    * The Feed page and its read routes check the same flag themselves.
@@ -198,6 +200,7 @@ function AppFrame({
   externalAgentsEnabled = false,
   externalAgentComputersEnabled = false,
   reviewApprovalsUserId,
+  recommendedConnectorsSession,
   children,
 }: {
   footer?: ReactNode;
@@ -205,6 +208,7 @@ function AppFrame({
   externalAgentComputersEnabled?: boolean;
   /** The signed-in session user; unset for guests (CAN-7162). */
   reviewApprovalsUserId?: string;
+  recommendedConnectorsSession?: RecommendedConnectorsSession;
   children: ReactNode;
 }): JSX.Element {
   // Scope body portals without a document-wide :has() lookup on each update.
@@ -235,6 +239,9 @@ function AppFrame({
           {...(reviewApprovalsUserId === undefined
             ? {}
             : { reviewApprovalsUserId })}
+          {...(recommendedConnectorsSession === undefined
+            ? {}
+            : { recommendedConnectorsSession })}
         >
           {children}
         </CanopyClientBoundary>
@@ -267,9 +274,7 @@ export function VisitorShell({
       <AppFrame>
         {/* No session, so no cloud chats to read yet (CAN-2989). */}
         <LayoutTierProvider tier={layoutTier}>
-          <GuestSidebarProvider chatsEnabled={false}>
-            {children}
-          </GuestSidebarProvider>
+          <GuestSidebarProvider>{children}</GuestSidebarProvider>
         </LayoutTierProvider>
       </AppFrame>
     </GuestGateProvider>
@@ -302,6 +307,7 @@ export function AppShell({
   directRemoteControlAccountKey,
   externalAgentsEnabled = false,
   externalAgentComputersEnabled = false,
+  recommendedConnectorsSession,
   ledgerFeedEnabled = false,
   workflowsPageEnabled = false,
   botsLabsEnabled = false,
@@ -406,14 +412,12 @@ export function AppShell({
     </SidebarDataProvider>
   );
   // Guests share the navigation-only rail without starting account data hooks.
-  // Their one data leg is their own cloud task chats, behind the cloud flag.
+  // No cloud leg: the cloud routes answer a guest as no session (CAN-6924),
+  // so polling them only made refused requests every few seconds.
   // Keyed by identity so one guest's rows can never outlive a session change.
   // They get no first-screen reads: those are read for an account only.
   const content = isGuest ? (
-    <GuestSidebarProvider
-      key={user.accountKey ?? user.email}
-      chatsEnabled={cloudEnabled}
-    >
+    <GuestSidebarProvider key={user.accountKey ?? user.email}>
       {children}
     </GuestSidebarProvider>
   ) : (
@@ -437,6 +441,9 @@ export function AppShell({
       {...(isGuest || !user.accountKey
         ? {}
         : { reviewApprovalsUserId: user.accountKey })}
+      {...(isGuest || recommendedConnectorsSession === undefined
+        ? {}
+        : { recommendedConnectorsSession })}
       externalAgentsEnabled={externalAgentsEnabledForShell}
       externalAgentComputersEnabled={
         externalAgentsEnabledForShell && externalAgentComputersEnabled

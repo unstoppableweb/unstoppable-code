@@ -80,6 +80,7 @@ export function deriveChatWorkflowCapabilities(input: {
     openCodePlans ||
     antigravityPlans;
   const host = capabilities.chatWorkflows;
+  const openCodeApproval = openCodePlans && host?.atomicPlanApproval === true;
   const independentFork =
     native &&
     sessionTarget &&
@@ -96,12 +97,12 @@ export function deriveChatWorkflowCapabilities(input: {
     planImplementation:
       native &&
       host?.planReview === true &&
-      (existingWorkflows || openCodePlans || antigravityPlans),
+      (existingWorkflows || openCodeApproval || antigravityPlans),
     planPipeline:
       native &&
       host?.planReview === true &&
       capabilities.pipelines === 'execute' &&
-      (existingWorkflows || openCodePlans || antigravityPlans),
+      (existingWorkflows || openCodeApproval || antigravityPlans),
     deferredCapabilities:
       native && host?.deferredCapabilities === true && existingWorkflows,
     independentFork,

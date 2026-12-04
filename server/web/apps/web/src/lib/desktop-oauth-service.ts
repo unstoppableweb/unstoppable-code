@@ -573,16 +573,3 @@ export async function exchangeDesktopOAuthCode(
       : {}),
   };
 }
-
-export async function revokeCurrentOAuthDesktopApiKey(input: {
-  apiKeyId: number;
-  userId: number;
-}): Promise<void> {
-  await prisma.userApiKey.deleteMany({
-    where: {
-      id: input.apiKeyId,
-      userId: input.userId,
-      source: 'OAUTH_DESKTOP',
-    },
-  });
-}

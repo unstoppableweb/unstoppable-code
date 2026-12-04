@@ -7,7 +7,7 @@
 // diff viewer render. Every incomplete answer becomes explicit metadata, never
 // an empty list or a zero count presented as complete.
 //
-// With `canopy-web-core-client` on and `worker.git.diff.get` revision 2
+// With the web core client on and `worker.git.diff.get` revision 2
 // advertised, the same reads are that query on the web core connection
 // (CAN-6093), one call per repository a pull request refresh listed, mapped
 // back to the routes' bodies.

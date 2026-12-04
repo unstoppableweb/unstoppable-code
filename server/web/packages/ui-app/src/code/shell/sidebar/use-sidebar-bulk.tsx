@@ -8,7 +8,14 @@ import {
   useState,
   type ReactNode,
 } from 'react';
+import type { CanopyClient } from '@canopy/app-core';
+import { useOptionalCanopyClient } from '@canopy/app-state';
+import type {
+  ArchiveScheduleImpact,
+  ArchiveScheduleTarget,
+} from '@canopy/protocol/automations';
 import {
+  ArchiveScheduleWarning,
   SidebarBatchCleanupFailureNotice,
   SidebarBatchRemovalNotice,
   type SidebarBatchRemovalDialogExcludedRow,
@@ -100,6 +107,11 @@ export interface SidebarBulkBinding<
     readonly retentionDetail: string;
     readonly warning?: string;
   };
+  /**
+   * The task whose chats a removal archives, for the schedule warning;
+   * absent for kinds whose removal archives no chat.
+   */
+  archiveScheduleTargetFor?(target: T): ArchiveScheduleTarget | undefined;
   /** The confirm row's local-work badge; absent for kinds without local work. */
   localWorkFor?(target: T): SidebarBatchRemovalDialogLocalWork | undefined;
   /**
@@ -365,6 +377,20 @@ interface BulkDialogState {
   readonly retiredBatchId?: string;
 }
 
+/** The tasks a confirm's rows archive chats from, where the read serves them. */
+function archiveScheduleScopes(
+  dialog: BulkDialogState,
+  binding: SidebarBulkBinding | undefined,
+  reader: NonNullable<CanopyClient['archiveScheduleImpact']>,
+): ArchiveScheduleTarget[] {
+  return dialog.included.flatMap((target) => {
+    const scope = binding?.archiveScheduleTargetFor?.(target);
+    return scope !== undefined && reader.supports(scope.projectId)
+      ? [scope]
+      : [];
+  });
+}
+
 function bindingCovering(
   bindings: readonly SidebarBulkBinding[],
   kind: SidebarRowKind | undefined,
@@ -390,6 +416,11 @@ export function useSidebarBulk(input: {
   /** The latest reported rows, with their current open row. */
   readonly readLiveRows?: () => SidebarSelectionRows;
   readonly bindings: readonly SidebarBulkBinding[];
+  /**
+   * The schedule read a bulk removal checks first, when the rail's own
+   * client isn't the one that owns the rows (web: the paired computer).
+   */
+  readonly archiveScheduleImpact?: CanopyClient['archiveScheduleImpact'];
 }): SidebarBulk {
   const { rows, reporterFor, bindings, readLiveRows } = input;
   const bindingsRef = useRef(bindings);
@@ -688,9 +719,80 @@ export function useSidebarBulk(input: {
     openBatchFor(bindingCovering(bindingsRef.current, kind), keys, mode);
   };
 
+  // The schedules a confirmed removal would break, read when the confirm
+  // opens. Confirm stays disabled until the read settles; a failed read
+  // never blocks the removal.
+  const clientImpact = useOptionalCanopyClient()?.archiveScheduleImpact;
+  const archiveImpact = input.archiveScheduleImpact ?? clientImpact;
+  // Keyed by the confirm and the read that served it: a read that goes away
+  // (the paired computer disconnects) or changes leaves no pending check
+  // holding Confirm.
+  const [scheduleCheck, setScheduleCheck] = useState<{
+    readonly dialog: BulkDialogState;
+    readonly reader: NonNullable<CanopyClient['archiveScheduleImpact']>;
+    readonly schedules: readonly ArchiveScheduleImpact[] | null;
+  } | null>(null);
+  useEffect(() => {
+    if (dialog === null || dialog.phase !== 'confirm' || !archiveImpact) return;
+    const scopes = archiveScheduleScopes(
+      dialog,
+      bindingCovering(bindingsRef.current, dialog.bindingKind),
+      archiveImpact,
+    );
+    if (scopes.length === 0) return;
+    let current = true;
+    setScheduleCheck({ dialog, reader: archiveImpact, schedules: null });
+    // A failed task's read is left out; the others still warn.
+    void Promise.allSettled(
+      scopes.map((scope) => archiveImpact.list(scope)),
+    ).then((results) => {
+      const byId = new Map(
+        results
+          .flatMap((result) =>
+            result.status === 'fulfilled' ? result.value : [],
+          )
+          .map((schedule) => [schedule.scheduleId, schedule]),
+      );
+      if (current)
+        setScheduleCheck({
+          dialog,
+          reader: archiveImpact,
+          schedules: [...byId.values()],
+        });
+    });
+    return (): void => {
+      current = false;
+    };
+  }, [dialog, archiveImpact]);
+  const dialogScheduleCheck =
+    scheduleCheck !== null &&
+    scheduleCheck.dialog === dialog &&
+    scheduleCheck.reader === archiveImpact
+      ? scheduleCheck
+      : null;
+  // Pending from the confirm's first render, before the read's effect runs,
+  // so Confirm is never briefly enabled.
+  const needsScheduleCheck = useMemo(
+    (): boolean =>
+      dialog !== null &&
+      dialog.phase === 'confirm' &&
+      archiveImpact !== undefined &&
+      archiveScheduleScopes(
+        dialog,
+        bindingCovering(bindings, dialog.bindingKind),
+        archiveImpact,
+      ).length > 0,
+    [dialog, archiveImpact, bindings],
+  );
+  const schedulesPending =
+    needsScheduleCheck &&
+    (dialogScheduleCheck === null || dialogScheduleCheck.schedules === null);
+  const affectedSchedules = dialogScheduleCheck?.schedules ?? [];
+
   const batchSeqRef = useRef(0);
   const confirm = (deleteBranch?: boolean): void => {
     if (dialog === null || dialog.phase !== 'confirm') return;
+    if (schedulesPending) return;
     // Like `openBatch`: the ending drain would drop it as not started.
     if (batch.stopRequested) return;
     const binding = dialogBindingFor(dialog);
@@ -969,6 +1071,25 @@ export function useSidebarBulk(input: {
                 retentionDetail: '',
               })
             : { retentionSummary: '', retentionDetail: '' })}
+          {...(dialog.phase === 'confirm' && affectedSchedules.length > 0
+            ? {
+                scheduleWarning: (
+                  <ArchiveScheduleWarning
+                    schedules={affectedSchedules}
+                    scope="selection"
+                    action={dialog.mode}
+                    onOpenWorkflow={
+                      archiveImpact?.openWorkflow &&
+                      ((schedule): void => {
+                        setDialog(null);
+                        archiveImpact.openWorkflow?.(schedule);
+                      })
+                    }
+                  />
+                ),
+              }
+            : {})}
+          confirmPending={dialog.phase === 'confirm' && schedulesPending}
           branchChoice={dialogBinding?.branchChoice === true}
           unitLabel={dialog.unit}
           testId={dialogBinding?.dialogTestId}

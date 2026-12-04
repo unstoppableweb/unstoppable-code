@@ -4,8 +4,7 @@ export type ConversationV2Effect =
   | { readonly type: 'snapshot' }
   | { readonly type: 'recover'; readonly generation: number }
   | { readonly type: 'continue'; readonly sourceSessionId: string }
-  | { readonly type: 'post'; readonly clientRequestId: string }
-  | { readonly type: 'attach'; readonly streamResume: string };
+  | { readonly type: 'post'; readonly clientRequestId: string };
 
 /** Local content edits apply only before a delivery was ever posted. */
 export function isEditableDelivery(entry: DeliveryOutboxEntry): boolean {
@@ -61,9 +60,6 @@ export function deriveConversationV2Effects(
     if (state.snapshotError === null) {
       effects.push({ type: 'recover', generation: state.recovery.generation });
     }
-  } else if (state.attachment === 'detached') {
-    const streamResume = state.lastStreamToken ?? state.streamResume;
-    if (streamResume !== null) effects.push({ type: 'attach', streamResume });
   }
   const posting = state.outbox.some((entry) => entry.status === 'posting');
   const queued = state.outbox.find((entry) => entry.status !== 'accepted');

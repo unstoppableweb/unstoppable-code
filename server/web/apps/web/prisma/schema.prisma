@@ -300,47 +300,48 @@ enum DigestVariant {
 }
 
 model User {
-  cloudChatHistoryMatches       CloudChatHistoryMatch[]
-  cloudDelegationTreeBudgets    CloudDelegationTreeBudget[]
-  cloudDelegationTreeMembers    CloudDelegationTreeMember[]
-  cloudEnvironments             CloudEnvironment[]
-  cloudIntegrationCredentials   CloudIntegrationCredential[]
-  cloudProviderKeys             CloudProviderKey[]
-  cloudProviderKeySaveRateLimit CloudProviderKeySaveRateLimit?
-  cloudOwnKeyComputeUsages      CloudOwnKeyComputeUsage[]
-  feedbackReportSubmissions     FeedbackReportSubmission[]
-  cloudRunModelChoices          CloudRunModelChoice[]
-  credentialSignupCompletion    CredentialSignupCompletion?
-  credentialGuestMerges         CredentialGuestMerge[]
-  experimentChoices             UserExperimentChoice[]
-  adminAuditEvents              AdminAuditEvent[]              @relation("AdminAuditActor")
-  organizationPromotions        OrganizationPromotion[]
-  personalOrganization          Organization?                  @relation("PersonalOrganizationOwner")
-  notificationSpaces            NotificationSpace[]
-  notificationRecipientHandoffs NotificationRecipientHandoff[]
-  personalCatalogState          PersonalCatalogState?
-  id                            Int                            @id @default(autoincrement())
-  externalId                    String                         @unique @default(uuid()) @map("external_id") @db.Uuid
-  name                          String                         @db.VarChar(256)
-  email                         String                         @unique @db.VarChar(256)
+  recommendedConnectorDismissals RecommendedConnectorDismissal[]
+  cloudChatHistoryMatches        CloudChatHistoryMatch[]
+  cloudDelegationTreeBudgets     CloudDelegationTreeBudget[]
+  cloudDelegationTreeMembers     CloudDelegationTreeMember[]
+  cloudEnvironments              CloudEnvironment[]
+  cloudIntegrationCredentials    CloudIntegrationCredential[]
+  cloudProviderKeys              CloudProviderKey[]
+  cloudProviderKeySaveRateLimit  CloudProviderKeySaveRateLimit?
+  cloudOwnKeyComputeUsages       CloudOwnKeyComputeUsage[]
+  feedbackReportSubmissions      FeedbackReportSubmission[]
+  cloudRunModelChoices           CloudRunModelChoice[]
+  credentialSignupCompletion     CredentialSignupCompletion?
+  credentialGuestMerges          CredentialGuestMerge[]
+  experimentChoices              UserExperimentChoice[]
+  adminAuditEvents               AdminAuditEvent[]               @relation("AdminAuditActor")
+  organizationPromotions         OrganizationPromotion[]
+  personalOrganization           Organization?                   @relation("PersonalOrganizationOwner")
+  notificationSpaces             NotificationSpace[]
+  notificationRecipientHandoffs  NotificationRecipientHandoff[]
+  personalCatalogState           PersonalCatalogState?
+  id                             Int                             @id @default(autoincrement())
+  externalId                     String                          @unique @default(uuid()) @map("external_id") @db.Uuid
+  name                           String                          @db.VarChar(256)
+  email                          String                          @unique @db.VarChar(256)
   /// Canonical mailbox identity (`canonicalizeEmail` in `src/lib/email-canonical.ts`)
   /// used only for identity lookup and auth throttle keys. Derived by the
   /// `users_canonical_email_biu` trigger; never written by application code.
   /// Nullable until the manual backfill and a later `NOT NULL` migration.
-  canonicalEmail                String?                        @map("canonical_email") @db.VarChar(256)
-  emailVerified                 Boolean                        @default(false) @map("email_verified")
-  image                         String?
-  role                          UserRole                       @default(DEVELOPER)
-  status                        UserStatus                     @default(PENDING)
-  twoFactorEnabled              Boolean                        @default(false) @map("two_factor_enabled")
-  isAnonymous                   Boolean                        @default(false) @map("is_anonymous")
-  isServiceAccount              Boolean                        @default(false) @map("is_service_account")
-  pushEnabled                   Boolean                        @default(true) @map("push_enabled")
-  inviteLimit                   Int                            @default(50) @map("invite_limit")
-  organizationLimit             Int                            @default(5) @map("organization_limit")
-  trialEndsAt                   DateTime?                      @map("trial_ends_at")
-  createdAt                     DateTime                       @default(now()) @map("created_at")
-  updatedAt                     DateTime                       @default(now()) @updatedAt @map("updated_at")
+  canonicalEmail                 String?                         @map("canonical_email") @db.VarChar(256)
+  emailVerified                  Boolean                         @default(false) @map("email_verified")
+  image                          String?
+  role                           UserRole                        @default(DEVELOPER)
+  status                         UserStatus                      @default(PENDING)
+  twoFactorEnabled               Boolean                         @default(false) @map("two_factor_enabled")
+  isAnonymous                    Boolean                         @default(false) @map("is_anonymous")
+  isServiceAccount               Boolean                         @default(false) @map("is_service_account")
+  pushEnabled                    Boolean                         @default(true) @map("push_enabled")
+  inviteLimit                    Int                             @default(50) @map("invite_limit")
+  organizationLimit              Int                             @default(5) @map("organization_limit")
+  trialEndsAt                    DateTime?                       @map("trial_ends_at")
+  createdAt                      DateTime                        @default(now()) @map("created_at")
+  updatedAt                      DateTime                        @default(now()) @updatedAt @map("updated_at")
 
   // EXPAND-PHASE DRIFT, INTENTIONAL — READ BEFORE RUNNING `prisma migrate dev`.
   //
@@ -380,6 +381,8 @@ model User {
   hostedRemoteSessionLeases         HostedRemoteSessionLease[]
   agentRemoteIdentities             AgentRemoteIdentity[]
   deviceRelayInstalls               DeviceRelayInstall[]
+  deviceRelayRevocations            DeviceRelayRevocation[]
+  deviceRelayRevocationRequests     DeviceRelayRevocationRequest[]
   oauthAuthorizationCodes           OAuthAuthorizationCode[]
   agentPendingActionDecisions       AgentPendingAction[]                        @relation("AgentPendingActionDecidingUser")
   agentNoticeDeliveries             AgentConnectionOrganizationNoticeDelivery[]
@@ -392,11 +395,13 @@ model User {
   userTwoFactors                    UserTwoFactor[]
   pipelines                         Pipeline[]                                  @relation("PipelineCreatedByUser")
   ownedPipelines                    Pipeline[]                                  @relation("PipelineOwnerUser")
+  sharedPipelines                   Pipeline[]                                  @relation("PipelineSharedByUser")
   organizationUsers                 OrganizationUser[]
   organizationTeamUsers             OrganizationTeamUser[]
   pipelineRevisions                 PipelineRevision[]                          @relation("PipelineRevisionSavedByUser")
   customSkills                      CustomSkill[]                               @relation("CustomSkillCreatedByUser")
   ownedCustomSkills                 CustomSkill[]                               @relation("CustomSkillOwnerUser")
+  sharedCustomSkills                CustomSkill[]                               @relation("CustomSkillSharedByUser")
   pluginMarketplaces                PluginMarketplace[]                         @relation("PluginMarketplaceCreatedByUser")
   ownedPluginMarketplaces           PluginMarketplace[]                         @relation("PluginMarketplaceOwnerUser")
   customSkillRevisions              CustomSkillRevision[]                       @relation("CustomSkillRevisionSavedByUser")
@@ -404,6 +409,7 @@ model User {
   pipelinePublicShares              PipelinePublicShare[]                       @relation("PipelinePublicSharePublishedByUser")
   sharedPlugins                     SharedPlugin[]                              @relation("SharedPluginCreatedByUser")
   ownedSharedPlugins                SharedPlugin[]                              @relation("SharedPluginOwnerUser")
+  sharedPluginsBySharer             SharedPlugin[]                              @relation("SharedPluginSharedByUser")
   sharedPluginPublicShares          SharedPluginPublicShare[]                   @relation("SharedPluginPublicSharePublishedByUser")
   skillCollectionPublicShares       SkillCollectionPublicShare[]                @relation("SkillCollectionPublicSharePublishedByUser")
   customAgentPublicShares           CustomAgentPublicShare[]                    @relation("CustomAgentPublicSharePublishedByUser")
@@ -423,6 +429,7 @@ model User {
   profilePublishedArtifacts         ProfilePublishedArtifact[]                  @relation("ProfilePublishedArtifactUser")
   customAgents                      CustomAgent[]                               @relation("CustomAgentCreatedByUser")
   ownedCustomAgents                 CustomAgent[]                               @relation("CustomAgentOwnerUser")
+  sharedCustomAgents                CustomAgent[]                               @relation("CustomAgentSharedByUser")
   customAgentRevisions              CustomAgentRevision[]                       @relation("CustomAgentRevisionSavedByUser")
   automations                       Automation[]                                @relation("AutomationCreatedByUser")
   ownedAutomations                  Automation[]                                @relation("AutomationOwnerUser")
@@ -928,6 +935,24 @@ model DesktopInstallClaim {
   @@map("desktop_install_claims")
 }
 
+// New desktop installs per UTC `day` (CAN-8393): the number of
+// DesktopInstallClaim rows created that day. Totals only, with no device
+// identifier, so this table is published to Datastream while
+// `desktop_install_claims`, which holds stable device ids, stays unpublished.
+// Written only by the `desktop-install-daily-counts` job
+// (src/lib/install-counts/), which never writes the current, incomplete day.
+// Days before 2026-08-05 come from the claims table's backfill of the guest
+// devices that still existed then, so they miss guests merged away earlier.
+model DesktopInstallDailyCount {
+  id        Int      @id @default(autoincrement())
+  day       DateTime @unique @db.Date
+  installs  Int
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @default(now()) @updatedAt @map("updated_at")
+
+  @@map("desktop_install_daily_counts")
+}
+
 // CAN-2830: durable per-device store for the desktop's synced capability
 // inventory (marketplaces, skills, MCP servers, collections, per-worktree
 // pipelines). One row per (user, device, kind, scopeKey); `payload` is the
@@ -1078,6 +1103,7 @@ model PushNotificationLog {
 }
 
 model Organization {
+  recommendedConnectorDismissals             RecommendedConnectorDismissal[]
   ownerDepartureNotices                      SharedContainerOwnerDepartureNotice[]
   cloudEnvironments                          CloudEnvironment[]
   automaticPersonalProjectConversionExcluded Boolean                               @default(false) @map("automatic_personal_project_conversion_excluded")
@@ -1301,15 +1327,18 @@ model OrganizationCapabilityDefaults {
   organizationId Int          @unique @map("organization_id")
   organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
 
-  items           Json @default("[]")
+  items                     Json @default("[]")
   /// The organization's default connections (CAN-6246):
   /// `CapabilitySetupConnectorRef[]`, kept apart from `items` so a reader or
   /// writer from before connectors never sees or drops them. Written under
   /// the same `revision`.
-  connectorItems  Json @default("[]") @map("connector_items")
-  revision        Int  @default(0)
+  connectorItems            Json @default("[]") @map("connector_items")
+  /// Catalog recommendations grant nothing; separate JSON protects old readers.
+  /// Written under the same revision.
+  recommendedConnectorItems Json @default("[]") @map("recommended_connector_items")
+  revision                  Int  @default(0)
   /// Who last changed the list; kept when that account is deleted.
-  updatedByUserId Int? @map("updated_by_user_id")
+  updatedByUserId           Int? @map("updated_by_user_id")
 
   @@map("organization_capability_defaults")
 }
@@ -2318,6 +2347,13 @@ model Pipeline {
   ownerOrganizationTeam OrganizationTeam? @relation("PipelineOwnerOrganizationTeam", fields: [ownerOrganizationTeamId], references: [id], onDelete: Cascade)
   ownerOrganization     Organization?     @relation("PipelineOwnerOrganization", fields: [ownerOrganizationId], references: [id], onDelete: Cascade)
 
+  /// The member who shared this workflow into its current team or organization
+  /// audience, updated atomically with ownership changes and cleared when
+  /// returned to personal ownership. Null on rows shared before this column
+  /// existed or once that user is deleted.
+  sharedByUserId Int?  @map("shared_by_user_id")
+  sharedByUser   User? @relation("PipelineSharedByUser", fields: [sharedByUserId], references: [id], onDelete: SetNull)
+
   savedFromPipelineId    Int?       @map("saved_from_pipeline_id")
   savedFromPipeline      Pipeline?  @relation("PipelineSavedCopies", fields: [savedFromPipelineId], references: [id], onDelete: SetNull)
   savedCopies            Pipeline[] @relation("PipelineSavedCopies")
@@ -2334,6 +2370,7 @@ model Pipeline {
 
   @@unique([ownerUserId, savedFromPipelineId, savedFromContentHash, savedFromPackageDigest], map: "pipelines_saved_copy_identity_key")
   @@index([createdByUserId])
+  @@index([sharedByUserId])
   @@index([savedFromPipelineId])
   @@index([ownerType, ownerUserId])
   @@index([ownerType, ownerOrganizationTeamId])
@@ -2392,10 +2429,18 @@ model SharedPlugin {
   ownerOrganizationTeam OrganizationTeam? @relation("SharedPluginOwnerOrganizationTeam", fields: [ownerOrganizationTeamId], references: [id], onDelete: Cascade)
   ownerOrganization     Organization?     @relation("SharedPluginOwnerOrganization", fields: [ownerOrganizationId], references: [id], onDelete: Cascade)
 
+  /// The member who shared this plugin into its current team or organization
+  /// audience, updated atomically with ownership changes and cleared when
+  /// returned to personal ownership. Null on rows shared before this column
+  /// existed or once that user is deleted.
+  sharedByUserId Int?  @map("shared_by_user_id")
+  sharedByUser   User? @relation("SharedPluginSharedByUser", fields: [sharedByUserId], references: [id], onDelete: SetNull)
+
   publicShare SharedPluginPublicShare?
   shareEvents ShareEvent[]             @relation("ShareEventPlugin")
 
   @@unique([createdByUserId, refKey])
+  @@index([sharedByUserId])
   @@index([ownerType, ownerUserId])
   @@index([ownerType, ownerOrganizationTeamId])
   @@index([ownerType, ownerOrganizationId])
@@ -2507,6 +2552,13 @@ model CustomSkill {
   ownerOrganizationTeam OrganizationTeam? @relation("CustomSkillOwnerOrganizationTeam", fields: [ownerOrganizationTeamId], references: [id], onDelete: Cascade)
   ownerOrganization     Organization?     @relation("CustomSkillOwnerOrganization", fields: [ownerOrganizationId], references: [id], onDelete: Cascade)
 
+  /// The member who shared this skill into its current team or organization
+  /// audience, updated atomically with ownership changes and cleared when
+  /// returned to personal ownership. Null on rows shared before this column
+  /// existed or once that user is deleted.
+  sharedByUserId Int?  @map("shared_by_user_id")
+  sharedByUser   User? @relation("CustomSkillSharedByUser", fields: [sharedByUserId], references: [id], onDelete: SetNull)
+
   savedFromSkillId     Int?          @map("saved_from_skill_id")
   savedFromSkill       CustomSkill?  @relation("CustomSkillSavedCopies", fields: [savedFromSkillId], references: [id], onDelete: SetNull)
   savedCopies          CustomSkill[] @relation("CustomSkillSavedCopies")
@@ -2525,6 +2577,7 @@ model CustomSkill {
   // duplicate save of the same pinned version by the same user collides.
   @@unique([ownerUserId, savedFromSkillId, savedFromContentHash], map: "custom_skills_saved_copy_identity_key")
   @@index([createdByUserId, updatedAt])
+  @@index([sharedByUserId])
   @@index([savedFromSkillId])
   @@index([ownerType, ownerUserId, updatedAt])
   @@index([ownerType, ownerOrganizationTeamId, updatedAt])
@@ -2960,6 +3013,13 @@ model CustomAgent {
   ownerOrganizationTeam OrganizationTeam? @relation("CustomAgentOwnerOrganizationTeam", fields: [ownerOrganizationTeamId], references: [id], onDelete: Cascade)
   ownerOrganization     Organization?     @relation("CustomAgentOwnerOrganization", fields: [ownerOrganizationId], references: [id], onDelete: Cascade)
 
+  /// The member who shared this model preset into its current team or
+  /// organization audience, updated atomically with ownership changes and
+  /// cleared when returned to personal ownership. Null on rows shared before
+  /// this column existed or once that user is deleted.
+  sharedByUserId Int?  @map("shared_by_user_id")
+  sharedByUser   User? @relation("CustomAgentSharedByUser", fields: [sharedByUserId], references: [id], onDelete: SetNull)
+
   revisions   CustomAgentRevision[]
   publicShare CustomAgentPublicShare?
   packageLink CustomAgentPackageLink?
@@ -2967,6 +3027,7 @@ model CustomAgent {
   sharedItemUpdateSubscriptions SharedItemUpdateSubscription[]
 
   @@index([createdByUserId, updatedAt])
+  @@index([sharedByUserId])
   @@index([ownerType, ownerUserId, updatedAt])
   @@index([ownerType, ownerOrganizationTeamId, updatedAt])
   @@index([ownerType, ownerOrganizationId, updatedAt])
@@ -8388,10 +8449,11 @@ enum TrackedWorkspaceLifecycleEventType {
 /// registration. Definition writes use `revision` for compare-and-set; access
 /// and policy changes advance their own versions.
 model TrackedWorkspace {
-  memberCreationKey     String? @map("member_creation_key") @db.VarChar(128)
-  memberCreationPayload String? @map("member_creation_payload")
-  id                    Int     @id @default(autoincrement())
-  externalId            String  @unique @default(uuid()) @map("external_id") @db.Uuid
+  recommendedConnectorDismissals RecommendedConnectorDismissal[]
+  memberCreationKey              String?                         @map("member_creation_key") @db.VarChar(128)
+  memberCreationPayload          String?                         @map("member_creation_payload")
+  id                             Int                             @id @default(autoincrement())
+  externalId                     String                          @unique @default(uuid()) @map("external_id") @db.Uuid
 
   telemetryBindings TelemetryWorkspaceTrackedBinding[]
   activityTransfers ActivityOwnershipTransfer[]
@@ -8444,6 +8506,9 @@ model TrackedWorkspace {
   /// the organization's defaults. Written only through
   /// `core.catalog.projectSetup.update`, under its own revision.
   capabilitySetup              Json?                           @map("capability_setup")
+  /// Personal-account recommendations grant nothing; separate JSON protects old
+  /// readers. Written under capabilitySetupRevision.
+  recommendedConnectorSetup    Json                            @default("{\"added\":[],\"removed\":[]}") @map("recommended_connector_setup")
   capabilitySetupRevision      Int                             @default(0) @map("capability_setup_revision")
   /// Chats pinned to this project for its shared connections (CAN-6243).
   sharedConnectionChatClaims   SharedConnectionChatClaim[]
@@ -11167,6 +11232,39 @@ model DeviceRelayInstall {
   @@map("device_relay_installs")
 }
 
+/// A device's revoked relay tokens (CAN-7468): every token for this account
+/// and device minted at or before `revokedAt` is refused, and its open relay
+/// connections are closed. One row per device; a new revocation moves
+/// `revokedAt` forward. Listed to the relay until 24 h after `revokedAt`.
+model DeviceRelayRevocation {
+  id        Int      @id @default(autoincrement())
+  userId    Int      @map("user_id")
+  deviceId  String   @map("device_id") @db.VarChar(22)
+  revokedAt DateTime @map("revoked_at")
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @default(now()) @updatedAt @map("updated_at")
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, deviceId], map: "device_relay_revocations_user_device_uq")
+  @@index([revokedAt], map: "device_relay_revocations_revoked_idx")
+  @@map("device_relay_revocations")
+}
+
+/// Idempotency keys of device relay revocation requests (CAN-7468), kept
+/// 24 h so a retried request is a no-op. Never evicted early.
+model DeviceRelayRevocationRequest {
+  id             Int      @id @default(autoincrement())
+  userId         Int      @map("user_id")
+  idempotencyKey String   @map("idempotency_key") @db.Uuid
+  createdAt      DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt      DateTime @default(now()) @updatedAt @map("updated_at")
+  user           User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, idempotencyKey], map: "device_relay_revocation_requests_user_key_uq")
+  @@index([createdAt], map: "device_relay_revocation_requests_created_idx")
+  @@map("device_relay_revocation_requests")
+}
+
 /// Opaque external IDs for a desktop's host-local entities; local IDs never leave the server.
 model AgentRemoteEntityIdentity {
   id                    Int                   @id @default(autoincrement())
@@ -13083,6 +13181,9 @@ model SlackEvent {
   // Null for an empty message or once cleared; cleared with keyVersion.
   textEnc               String?               @map("text_enc") @db.Text
   keyVersion            String?               @map("key_version") @db.VarChar(16)
+  // How many files Slack listed on the message (`event.files`); 0 for none
+  // or for rows recorded before it was kept. Never the files themselves.
+  fileCount             Int                   @default(0) @map("file_count")
   publishedAt           DateTime?             @map("published_at")
   // Sweeper attempts only; informational, the 1-hour abandon is the bound.
   publishAttempts       Int                   @default(0) @map("publish_attempts")
@@ -13762,4 +13863,23 @@ model SharedArtifactViewer {
 
   @@unique([artifactId, viewerKey])
   @@map("shared_artifact_viewers")
+}
+
+model RecommendedConnectorDismissal {
+  id                 Int               @id @default(autoincrement())
+  userId             Int               @map("user_id")
+  organizationId     Int               @map("organization_id")
+  scopeKey           String            @map("scope_key") @db.VarChar(160)
+  trackedWorkspaceId Int?              @map("tracked_workspace_id")
+  serverKey          String            @map("server_key") @db.VarChar(256)
+  createdAt          DateTime          @default(now()) @map("created_at")
+  updatedAt          DateTime          @default(now()) @updatedAt @map("updated_at")
+  user               User              @relation(fields: [userId], references: [id], onDelete: Cascade)
+  organization       Organization      @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  trackedWorkspace   TrackedWorkspace? @relation(fields: [trackedWorkspaceId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, organizationId, scopeKey, serverKey], map: "recommended_connector_dismissals_member_scope_server_key")
+  @@index([organizationId, scopeKey, serverKey], map: "recommended_connector_dismissals_scope_idx")
+  @@index([trackedWorkspaceId])
+  @@map("recommended_connector_dismissals")
 }

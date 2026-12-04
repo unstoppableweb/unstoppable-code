@@ -3,6 +3,7 @@
 import { memo, useEffect, useMemo, type JSX, type ReactNode } from 'react';
 import {
   computeRemoteControlTurnOutcomes,
+  countRemoteControlRecoveredFailures,
   getRemoteControlTurnOutcomeSteps,
 } from '@canopy/app-state';
 import type { AgentArtifactReceiptV1 } from '@canopy/protocol/agent-artifacts';
@@ -425,6 +426,25 @@ function TurnGroupViewImpl({
       outcomeEvidence,
     ],
   );
+  // How many of the errors a later call of the same kind recovered.
+  const recoveredFailed = useMemo(
+    () =>
+      outcomes.failed === 0
+        ? 0
+        : countRemoteControlRecoveredFailures(
+            lookup(turnGroup.intermediateMessageIds, messagesById),
+            assistantMessages,
+            outcomeEvidence,
+            isToolDenial,
+          ),
+    [
+      outcomes.failed,
+      turnGroup.intermediateMessageIds,
+      messagesById,
+      assistantMessages,
+      outcomeEvidence,
+    ],
+  );
   // The blocked, errored and interrupted steps behind `outcomes`, for the
   // outcome tooltip; most turns have none, so nothing is collected for them.
   const outcomeSteps = useMemo(
@@ -738,6 +758,7 @@ function TurnGroupViewImpl({
                 appIcon={appIcon}
                 completionStatus={outcome}
                 outcomes={outcomes}
+                recoveredFailed={recoveredFailed}
                 outcomeSteps={outcomeSteps}
                 onJumpToOutcome={onJumpToOutcome}
                 {...(timer.elapsedMs === undefined

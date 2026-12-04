@@ -10,7 +10,6 @@ import {
 } from '@/lib/first-screen/first-screen-read.server';
 import { getCloudDebugClientInfo } from '@/lib/cloud/cloud-debug-client-info';
 import { isRemoteControlAvailable } from '@/lib/feature-flags/remote-control-availability';
-import { isWebCoreClientEnabledForBrowserUser } from '@/lib/feature-flags/web-core-client';
 import { isAgentSecretRequestsEnabledFor } from '@/lib/feature-flags/agent-secret-requests';
 import { isSharedArtifactsEnabledFor } from '@/lib/feature-flags/shared-artifacts';
 import { WebSharedArtifactsHostProvider } from '@/components/settings-host/WebSharedArtifactsHostProvider';
@@ -226,7 +225,6 @@ export async function renderSignedInChatPage({
     billing,
     chatDetail,
     remoteControlRoutes,
-    webCoreClientEnabled,
     agentSecretRequestsEnabled,
     connectProviders,
     providerKeysEnabled,
@@ -246,10 +244,6 @@ export async function renderSignedInChatPage({
     accountUser === null
       ? Promise.resolve({ direct: false })
       : Promise.resolve({ direct: isRemoteControlAvailable() }),
-    // The browser's web core connection (CAN-6091): signed-in users only.
-    accountUser === null
-      ? Promise.resolve(false)
-      : isWebCoreClientEnabledForBrowserUser(session.user),
     // Agent secret requests (agent-secret-requests U5): signed-in users only.
     accountUser === null
       ? Promise.resolve(false)
@@ -268,11 +262,14 @@ export async function renderSignedInChatPage({
       ? Promise.resolve(false)
       : isSharedArtifactsEnabledFor(accountUser),
   ]);
-  // Cloud terminals on the web core (CAN-6094), no longer behind a rollout
-  // flag (CAN-6924): only over the connection, and attach items reach it only
-  // on the push stream, as the web core offers `worker.terminal.attach`.
-  const cloudDurableTerminalsEnabled =
-    webCoreClientEnabled && isRealtimeStreamEnabled();
+  // The browser's web core connection (CAN-6091), no longer behind a rollout
+  // flag (CAN-6924): signed-in users only, and only with the realtime push
+  // stream, which carries its replies.
+  const webCoreClientEnabled =
+    accountUser !== null && isRealtimeStreamEnabled();
+  // Cloud terminals on the web core (CAN-6094): only over the connection,
+  // whose push stream carries `worker.terminal.attach`'s items.
+  const cloudDurableTerminalsEnabled = webCoreClientEnabled;
   const cloudGitEnabled = cloudAgentsEnabled && isCloudGitEnabled();
   // The deployment readiness switch for new worktrees (REG-3022) reaches the
   // browser only as this boolean, resolved from the server's environment for

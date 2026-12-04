@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { Parser } from 'tar';
+import { list } from 'tar';
 import type { GitHubMarketplaceSourceSpec } from './source-spec';
 import { isSafeMarketplacePath } from './marketplace-manifest';
 import {
@@ -287,84 +287,58 @@ function gitBlobSha(content: Buffer): string {
     .digest('hex');
 }
 
-export function extractGitHubArchive(
+export async function extractGitHubArchive(
   archive: Buffer,
   entriesByPath: ReadonlyMap<string, GitHubTreeEntry>,
   maxExtractedBytes = GITHUB_ARCHIVE_MAX_EXTRACTED_BYTES,
 ): Promise<ReadonlyMap<string, Buffer>> {
-  return new Promise((resolve, reject) => {
-    const files = new Map<string, Buffer>();
-    let extractedBytes = 0;
-    const parser = new Parser({
-      strict: true,
-      noResume: true,
-      onReadEntry(entry) {
-        if (!Number.isSafeInteger(entry.size) || entry.size < 0) {
-          parser.abort(
-            new Error('GitHub repository archive contains invalid entry size'),
-          );
-          return;
-        }
-        extractedBytes += entry.size;
-        if (extractedBytes > maxExtractedBytes) {
-          parser.abort(
-            new Error('GitHub repository archive exceeds extracted size limit'),
-          );
-          return;
-        }
-        if (entry.type !== 'File' && entry.type !== 'OldFile') {
-          entry.resume();
-          return;
-        }
-        let path: string | null;
-        try {
-          path = archiveRelativePath(entry.path);
-        } catch (error) {
-          parser.abort(
-            error instanceof Error ? error : new Error(String(error)),
-          );
-          return;
-        }
-        const expected = path === null ? undefined : entriesByPath.get(path);
-        if (path === null || !isImportableRegularFile(expected)) {
-          entry.resume();
-          return;
-        }
-        if (
-          entry.size > CORE_CAPABILITY_BLOB_MAX_BYTES ||
-          (expected.size !== undefined &&
-            expected.size > CORE_CAPABILITY_BLOB_MAX_BYTES)
-        ) {
-          // Such a file can never pass subtree preflight. Do not retain an
-          // unrelated oversized repository file merely because the archive
-          // contains it; a selected subtree still receives the precise cap
-          // error from inspectGitHubSubtree before readFile is called.
-          entry.resume();
-          return;
-        }
-        const chunks: Buffer[] = [];
-        entry.on('data', (chunk: Buffer) => {
-          chunks.push(chunk);
-        });
-        entry.on('end', () => {
-          const content = Buffer.concat(chunks);
-          if (gitBlobSha(content) !== expected.sha.toLowerCase()) {
-            parser.abort(
-              new Error(
-                `GitHub repository archive file "${path}" hash mismatch`,
-              ),
-            );
-            return;
-          }
-          files.set(path, content);
-        });
-        entry.resume();
-      },
-    });
-    parser.once('error', reject);
-    parser.once('end', () => resolve(files));
-    parser.end(archive);
+  const files = new Map<string, Buffer>();
+  let extractedBytes = 0;
+  await list({
+    input: archive,
+    strict: true,
+    async onEntry(entry): Promise<void> {
+      if (!Number.isSafeInteger(entry.size) || entry.size < 0) {
+        throw new Error(
+          'GitHub repository archive contains invalid entry size',
+        );
+      }
+      extractedBytes += entry.size;
+      if (extractedBytes > maxExtractedBytes) {
+        throw new Error(
+          'GitHub repository archive exceeds extracted size limit',
+        );
+      }
+      if (entry.type !== 'File' && entry.type !== 'OldFile') return;
+      const path = archiveRelativePath(entry.path);
+      const expected = path === null ? undefined : entriesByPath.get(path);
+      if (path === null || !isImportableRegularFile(expected)) return;
+      if (
+        entry.size > CORE_CAPABILITY_BLOB_MAX_BYTES ||
+        (expected.size !== undefined &&
+          expected.size > CORE_CAPABILITY_BLOB_MAX_BYTES)
+      ) {
+        // Such a file can never pass subtree preflight. Do not retain an
+        // unrelated oversized repository file merely because the archive
+        // contains it; a selected subtree still receives the precise cap
+        // error from inspectGitHubSubtree before readFile is called.
+        return;
+      }
+      const bytes = await entry.bytes();
+      const content = Buffer.from(
+        bytes.buffer,
+        bytes.byteOffset,
+        bytes.byteLength,
+      );
+      if (gitBlobSha(content) !== expected.sha.toLowerCase()) {
+        throw new Error(
+          `GitHub repository archive file "${path}" hash mismatch`,
+        );
+      }
+      files.set(path, content);
+    },
   });
+  return files;
 }
 
 /** Resolve an unauthenticated public GitHub source to one immutable commit. */

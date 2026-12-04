@@ -28,15 +28,33 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
+/**
+ * How long one shared read may take, body included. A stalled request is
+ * aborted, so it leaves the shared slot and the next read starts afresh
+ * instead of joining it.
+ */
+const SHARED_READ_DEADLINE_MS = 30_000;
+
 async function readJson(path: string): Promise<SharedJsonRead> {
-  const response = await fetchBackendUrl(path, { cache: 'no-store' });
-  let body: unknown = null;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), SHARED_READ_DEADLINE_MS);
   try {
-    body = await response.json();
-  } catch {
-    body = null;
+    const response = await fetchBackendUrl(path, {
+      cache: 'no-store',
+      signal: controller.signal,
+    });
+    let body: unknown = null;
+    try {
+      body = await response.json();
+    } catch (error) {
+      // A body cut off by the deadline is a failed read, not an empty one.
+      if (controller.signal.aborted) throw error;
+      body = null;
+    }
+    return { ok: response.ok, status: response.status, body };
+  } finally {
+    clearTimeout(timer);
   }
-  return { ok: response.ok, status: response.status, body };
 }
 
 function sharedRead(
@@ -93,7 +111,7 @@ async function readOverWebCore(
  * `GET /cloud/workspaces/:id/settings`, shared with concurrent readers, or
  * the server's first-screen read of it when the caller has one. With a web
  * core connection that advertises `core.workspace.get` revision 2
- * (canopy-web-core-client, CAN-6093), the same body from its `cloudSettings`.
+ * (CAN-6093), the same body from its `cloudSettings`.
  */
 export function readCloudWorkspaceSettings(
   workspaceExternalId: string,

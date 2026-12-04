@@ -3,6 +3,7 @@ import { act, StrictMode } from 'react';
 import { createRoot } from 'react-dom/client';
 import type { ConversationV2Persistence } from '@/lib/cloud-client/persistence/conversation-v2-persistence';
 import type { createConversationHostBindingResource as CreateResource } from '@/lib/cloud-client/session-v2/host-binding';
+import type { ConversationQueueRoute } from '@/lib/cloud-client/session-v2/store';
 
 // CAN-6863: the page's chat bindings share one conversation cache. A binding
 // takes its lease in a commit-phase effect, never during render, so Strict
@@ -159,6 +160,14 @@ const identity = (chat: string) => ({
   sharedRecipient: false,
 });
 
+/** Never called here: these bindings send nothing. */
+const QUEUE_ROUTE: ConversationQueueRoute = {
+  send: () => Promise.reject(new Error('No send here')),
+  command: () => Promise.reject(new Error('No command here')),
+  editHold: () => Promise.reject(new Error('No hold here')),
+  releaseHold: () => Promise.resolve(),
+};
+
 const flush = async (): Promise<void> => {
   for (let turn = 0; turn < 5; turn += 1)
     await new Promise((resolve) => setTimeout(resolve, 0));
@@ -180,6 +189,7 @@ describe("the page's conversation cache lease (CAN-6863)", () => {
         <StrictMode>
           <CloudConversationBindings
             bindings={[identity('chat-1'), identity('chat-2')]}
+            queueRoute={QUEUE_ROUTE}
             client={null}
             userMessageIdFor={noop}
             onSnapshot={noop}
@@ -221,6 +231,7 @@ describe("the page's conversation cache lease (CAN-6863)", () => {
             <CloudConversationBindings
               bindings={[{ ...identity('chat-1'), sharedRecipient: true }]}
               bindFromWebCoreThreads
+              queueRoute={QUEUE_ROUTE}
               client={null}
               userMessageIdFor={noop}
               onSnapshot={noop}

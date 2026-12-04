@@ -57,8 +57,8 @@ export interface BotSettingsDialogProps {
   /** The host's plugin picker for this Bot, under the identity fields. */
   readonly plugins?: ReactNode;
   /**
-   * The host's "Don't ask again" choice for agents' pin and sidebar
-   * proposals (CAN-8702), in Advanced before Delete. Absent where the host
+   * The host's "Don't ask again" choices for agents' proposals, per kind
+   * (CAN-8702, CAN-8925), in Advanced before Delete. Absent where the host
    * can't answer proposals.
    */
   readonly proposalAutoApply?: ReactNode;

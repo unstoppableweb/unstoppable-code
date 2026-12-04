@@ -4,15 +4,23 @@ import {
   cloudAttachmentFilenameByteLength,
   isCloudAttachmentMediaType,
 } from '@canopy/protocol/cloud-attachments';
+import {
+  CORE_ARTIFACT_LIST_ORIGIN_REVISION,
+  CoreArtifactListResultSchema,
+} from '@canopy/protocol/canopy-core';
 import type { RemoteControlChatCloudAttachmentRef } from '@canopy/protocol/remote-control/shell';
 import { saveResponseAsDownload } from '@/lib/cloud/download-sandbox-file';
 import { isUuid } from '@/lib/uuid';
 import { backendApiUrl, fetchBackendUrl } from '@/lib/backend-api/base';
 import { safeFetch } from '@/lib/remote-control/safe-fetch';
-import type { WebCoreConnection } from '@/lib/web-core-client/web-core-connection';
+import {
+  webCoreUnlessRefused,
+  type WebCoreConnection,
+} from '@/lib/web-core-client/web-core-connection';
 import {
   deleteArtifactOverWebCore,
   openArtifactDownloadOverWebCore,
+  requestArtifactOverWebCore,
   uploadArtifactOverWebCore,
 } from './web-core-artifacts';
 
@@ -210,6 +218,82 @@ export async function listCloudAttachments(args: {
     rows.push(row);
   }
   return rows;
+}
+
+/** The fields the Attachments section, its count and its preview read. */
+export type CloudAttachmentListRow = Pick<
+  RemoteControlChatCloudAttachmentRef,
+  'attachmentId' | 'filename' | 'mediaType' | 'size'
+>;
+
+/**
+ * The chat's attachments for the Attachments section and its count: over
+ * `core.artifact.list` (the chat as owner, kind attachment) when `webCore` is
+ * given (CAN-6924), else the route. Whole-list strict, as the route is. A
+ * mention's send ref needs the content source only the route sends, so it
+ * keeps `listCloudAttachments`.
+ */
+export async function listCloudAttachmentRows(args: {
+  chatId: string;
+  signal?: AbortSignal;
+  webCore?: WebCoreConnection | null;
+}): Promise<readonly CloudAttachmentListRow[]> {
+  // A connection refused for good lists over the route, as before it.
+  const webCore = webCoreUnlessRefused(args.webCore ?? null);
+  if (webCore === null) return listCloudAttachments(args);
+  const prefix = `att:${args.chatId}:`;
+  const invalid = () =>
+    new CloudAttachmentRequestError(
+      502,
+      'Attachment list returned an invalid response',
+    );
+  // Revision 3 pages after the last row listed, so an attachment deleted
+  // between pages shifts none; revision 1's offsets would skip one.
+  const keyed =
+    (webCore.schemaRevision?.('core.artifact.list') ?? 1) >=
+    CORE_ARTIFACT_LIST_ORIGIN_REVISION
+      ? { revision: CORE_ARTIFACT_LIST_ORIGIN_REVISION }
+      : {};
+  const rows: CloudAttachmentListRow[] = [];
+  let cursor: string | null = null;
+  // The route lists a chat's attachments whole; 20 pages of 500 is the bound.
+  for (let page = 0; page < 20; page += 1) {
+    const listed = CoreArtifactListResultSchema.safeParse(
+      await requestArtifactOverWebCore(
+        webCore,
+        'core.artifact.list',
+        {
+          owner: { kind: 'chat', id: args.chatId },
+          kinds: ['attachment'],
+          states: [],
+          cursor,
+          limit: 500,
+          ...keyed,
+        },
+        attachmentFailure,
+        args.signal,
+      ),
+    );
+    if (!listed.success) throw invalid();
+    for (const artifact of listed.data.artifacts) {
+      const attachmentId = artifact.artifactId.slice(prefix.length);
+      if (
+        !artifact.artifactId.startsWith(prefix) ||
+        !isUuid(attachmentId) ||
+        !isCloudAttachmentMediaType(artifact.mediaType)
+      )
+        throw invalid();
+      rows.push({
+        attachmentId,
+        filename: artifact.name,
+        mediaType: artifact.mediaType,
+        size: artifact.sizeBytes,
+      });
+    }
+    if (listed.data.nextCursor === null) return rows;
+    cursor = listed.data.nextCursor;
+  }
+  throw invalid();
 }
 
 /**

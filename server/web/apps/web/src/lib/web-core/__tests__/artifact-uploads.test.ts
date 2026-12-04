@@ -825,7 +825,7 @@ describe('artifact uploads and deletes on the web core (CAN-6108)', () => {
     expect(await commit(uploadId)).toMatchObject({ ok: true });
   });
 
-  it("opens a download as the content route of the caller's own attachment or workspace file, without Agentic Core", async () => {
+  it("opens a download as the content route of the caller's own attachment, saved file or workspace file, without Agentic Core", async () => {
     const download = (params: Record<string, unknown>, userId = 1) =>
       call('worker.artifact.download.open', params, userId);
     const attachment = {
@@ -880,8 +880,20 @@ describe('artifact uploads and deletes on the web core (CAN-6108)', () => {
       expect(refused).toMatchObject({ ok: false });
       expect(await download(params)).toEqual(refused);
     }
+    // A chat's saved file opens its content route too (CAN-6924).
+    const deliverable = {
+      artifactId: `deliverable:${DELIVERABLE}`,
+      scope: { chatId: CHAT },
+    };
+    expect(await download(deliverable)).toEqual({
+      ok: true,
+      result: {
+        contentPath: `/cloud/chats/${CHAT}/deliverables/${DELIVERABLE}/content`,
+      },
+    });
+    expect(await download(deliverable, 2)).toMatchObject(notFound);
     expect(
-      await download({ ...attachment, artifactId: `deliverable:${FILE}` }),
+      await download({ ...attachment, artifactId: `nope:${FILE}` }),
     ).toMatchObject({ ok: false, error: { kind: 'invalid_argument' } });
     // A kind that is off.
     mockGates.workspaceFiles = false;
@@ -1090,14 +1102,7 @@ describe('artifact uploads and deletes on the web core (CAN-6108)', () => {
         artifactId: 'deliverable:00000000-0000-4000-8000-0000000000d2',
       }),
     ).toMatchObject(notFound);
-    // A deliverable is read only: it opens no browser route and is never
-    // uploaded or deleted here.
-    expect(
-      await call('worker.artifact.download.open', {
-        artifactId: `deliverable:${DELIVERABLE}`,
-        scope: { chatId: CHAT },
-      }),
-    ).toMatchObject({ ok: false, error: { kind: 'invalid_argument' } });
+    // A deliverable is read only: it is never uploaded or deleted here.
     expect(
       await call('worker.artifact.delete', {
         artifactId: `deliverable:${DELIVERABLE}`,

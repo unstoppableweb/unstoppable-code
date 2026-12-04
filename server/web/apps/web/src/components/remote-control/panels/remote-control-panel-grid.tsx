@@ -97,6 +97,10 @@ import {
   isCloudLocalId,
 } from '../../../lib/canopy-client/workspaces-canopy-client';
 import { createCloudTerminalPanel } from './terminal-panel-creation';
+import {
+  useArchiveScheduleCheck,
+  type ArchiveScheduleCheckTarget,
+} from '../use-archive-schedule-check';
 import { useTerminalRename } from '@canopy/ui-app/terminal-core';
 import { requestSelectedTerminalPanelFocus } from './terminal-panel-activation';
 import { remoteControlChatIdFromInstance } from './chat-panel-binding';
@@ -358,6 +362,7 @@ function makeChatReadStateServices(
 function makeCloseServices(
   readContext: () => RemoteControlPanelRegistryContext,
   noteChatClosing: (chatId: string) => () => void,
+  checkArchive: (chatIds: string[], archive: () => void) => void,
 ): {
   canCloseTab: (tab: PanelTabModel) => boolean;
   closeGroup: (layoutKey: string, groupId: string) => void;
@@ -403,6 +408,7 @@ function makeCloseServices(
     layoutKey: string,
     groupId: string,
     panelId: string,
+    confirmed = false,
   ): void => {
     const chatId = boundChatId(layoutKey, panelId);
     if (chatId === undefined) {
@@ -416,6 +422,10 @@ function makeCloseServices(
     }
     const context = readContext();
     if (context.commandsDisabled || closeRefused(chatId)) return;
+    if (!confirmed) {
+      checkArchive([chatId], () => closeOne(layoutKey, groupId, panelId, true));
+      return;
+    }
     // Told apart from a chat list that merely empties: only this close may
     // swap a worktree's last tab for its unbound pane (`useRemoteControlChatPanels`).
     const cancelClosing = noteChatClosing(chatId);
@@ -430,6 +440,46 @@ function makeCloseServices(
       .then((result) => {
         if (result.error !== undefined) cancelClosing();
       }, cancelClosing);
+  };
+
+  /**
+   * Closes `panelIds` after one schedule check covering their closable chats.
+   * Nothing closes until the check settles, so Cancel keeps every pane. Only
+   * the chats the check covered close as confirmed; a chat that was busy then
+   * goes through `closeOne`'s own guard and check.
+   */
+  const closeChecked = (
+    layoutKey: string,
+    groupId: string,
+    panelIds: readonly string[],
+    afterClose?: () => void,
+  ): void => {
+    const unbound = panelIds.filter(
+      (panelId) => boundChatId(layoutKey, panelId) === undefined,
+    );
+    const checked = new Map<string, string>();
+    for (const panelId of panelIds) {
+      const chatId = boundChatId(layoutKey, panelId);
+      if (chatId !== undefined && !closeRefused(chatId))
+        checked.set(panelId, chatId);
+    }
+    checkArchive([...checked.values()], () => {
+      for (const panelId of panelIds) {
+        if (unbound.includes(panelId)) continue;
+        const chatId = boundChatId(layoutKey, panelId);
+        // Confirmed only for the chat the check covered on this pane.
+        closeOne(
+          layoutKey,
+          groupId,
+          panelId,
+          chatId !== undefined && checked.get(panelId) === chatId,
+        );
+      }
+      if (unbound.length > 0) {
+        usePanelLayoutStore.getState().closeTabs(layoutKey, groupId, unbound);
+      }
+      afterClose?.();
+    });
   };
 
   return {
@@ -447,40 +497,25 @@ function makeCloseServices(
       const view = getPanelLayoutViewModel(layoutKey);
       const group = view?.groups.find((g) => g.groupId === groupId);
       const tabs = group?.tabs ?? [];
-      const bound = tabs.filter(
-        (t) => remoteControlChatIdFromInstance(t.instance) !== undefined,
-      );
-      const unbound = tabs.filter(
-        (t) => remoteControlChatIdFromInstance(t.instance) === undefined,
-      );
       // Bound panes go through the chat-close command; UNBOUND panes (file,
       // activity) still have to be removed, or a MIXED group left them open
       // after the user closed it.
-      for (const tab of bound) closeOne(layoutKey, groupId, tab.panelId);
-      if (unbound.length > 0) {
-        usePanelLayoutStore.getState().closeTabs(
-          layoutKey,
-          groupId,
-          unbound.map((t) => t.panelId),
-        );
-      }
-      if (tabs.length === 0) {
-        usePanelLayoutStore.getState().closeGroup(layoutKey, groupId);
-      }
+      closeChecked(
+        layoutKey,
+        groupId,
+        tabs.map((t) => t.panelId),
+        () => {
+          if (tabs.length === 0) {
+            usePanelLayoutStore.getState().closeGroup(layoutKey, groupId);
+          }
+        },
+      );
     },
     closeTab: closeOne,
     closeTabs: (layoutKey, groupId, panelIds): void => {
       // Unbound panes still close as a batch; bound ones each go through the
       // chat-close command so none of them skips the guards above.
-      const unbound = panelIds.filter(
-        (panelId) => boundChatId(layoutKey, panelId) === undefined,
-      );
-      for (const panelId of panelIds) {
-        if (!unbound.includes(panelId)) closeOne(layoutKey, groupId, panelId);
-      }
-      if (unbound.length > 0) {
-        usePanelLayoutStore.getState().closeTabs(layoutKey, groupId, unbound);
-      }
+      closeChecked(layoutKey, groupId, panelIds);
     },
   };
 }
@@ -873,11 +908,28 @@ export function RemoteControlPanelGrid({
   // handing the ref OBJECT to a factory during render is what the compiler
   // rejects, while reading `.current` inside a callback body (which only runs
   // after commit) is the sanctioned pattern.
+  const readArchiveTarget = useCallback((): ArchiveScheduleCheckTarget => {
+    const current = contextRefCurrent();
+    return {
+      sessionId: current.sessionId,
+      workspaceLocalId: current.target.workspaceLocalId,
+      worktreeLocalId: current.target.worktreeLocalId,
+    };
+  }, [contextRefCurrent]);
+  const archiveCheck = useArchiveScheduleCheck(
+    readArchiveTarget,
+    JSON.stringify([
+      context.sessionId,
+      context.target.workspaceLocalId,
+      context.target.worktreeLocalId,
+    ]),
+  );
+  const checkArchive = archiveCheck.checkArchive;
   const closeServices = useMemo(
     () =>
       // eslint-disable-next-line react-hooks/refs -- the ref read happens inside the service callbacks, after commit
-      makeCloseServices(contextRefCurrent, noteChatClosing),
-    [contextRefCurrent, noteChatClosing],
+      makeCloseServices(contextRefCurrent, noteChatClosing, checkArchive),
+    [checkArchive, contextRefCurrent, noteChatClosing],
   );
   const chatReadStateServices = useMemo(
     () =>
@@ -1051,6 +1103,7 @@ export function RemoteControlPanelGrid({
         services={services}
       />
       {terminalRename.dialog}
+      {archiveCheck.dialog}
     </div>
   );
 }

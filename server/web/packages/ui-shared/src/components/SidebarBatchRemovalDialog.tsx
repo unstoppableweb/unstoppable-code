@@ -87,6 +87,10 @@ export interface SidebarBatchRemovalDialogProps {
    * wording for what the removal does with saved changes.
    */
   readonly warning?: string;
+  /** Schedules the removal would break, shown above the rows. */
+  readonly scheduleWarning?: ReactNode;
+  /** Keeps Confirm disabled while the host still reads those schedules. */
+  readonly confirmPending?: boolean;
   /**
    * One keep-local-branch switch, applied to every included row. Without
    * it the confirm offers one `Archive N <unit>` / `Delete N <unit>`.
@@ -448,6 +452,7 @@ interface ConfirmSummaryProps {
   readonly mode: SidebarBatchRemovalDialogMode;
   readonly nothingRemovable: boolean;
   readonly warning?: string;
+  readonly scheduleWarning?: ReactNode;
   readonly retentionSummary: string;
   readonly retentionDetail: string;
   readonly unitLabel: SidebarBatchUnitLabel;
@@ -459,6 +464,7 @@ function ConfirmSummary({
   mode,
   nothingRemovable,
   warning,
+  scheduleWarning,
   retentionSummary,
   retentionDetail,
   unitLabel,
@@ -478,6 +484,7 @@ function ConfirmSummary({
               {warning}
             </p>
           )}
+          {scheduleWarning}
           <p className="fg-secondary" data-testid={`${testId}-summary`}>
             {retentionSummary}
             <span className="inline-flex pl-1 align-middle">
@@ -550,6 +557,7 @@ function ExcludedRows({
 interface ConfirmActionsProps {
   readonly mode: SidebarBatchRemovalDialogMode;
   readonly count: number;
+  readonly pending?: boolean;
   readonly unitLabel: SidebarBatchUnitLabel;
   readonly cancelRef: RefObject<HTMLButtonElement | null>;
   readonly testId: string;
@@ -561,6 +569,7 @@ interface ConfirmActionsProps {
 function ConfirmActions({
   mode,
   count,
+  pending = false,
   unitLabel,
   cancelRef,
   testId,
@@ -584,7 +593,7 @@ function ConfirmActions({
         variant={mode === 'delete' ? 'destructive' : 'primary'}
         size="lg"
         className="ml-auto"
-        disabled={nothingRemovable}
+        disabled={nothingRemovable || pending}
         onClick={(): void => onConfirm()}
         data-testid={`${testId}-confirm`}
       >
@@ -610,6 +619,8 @@ export function SidebarBatchRemovalDialog({
   retentionSummary,
   retentionDetail,
   warning,
+  scheduleWarning,
+  confirmPending = false,
   branchChoice,
   unitLabel,
   testId = 'worktree-batch-removal-dialog',
@@ -682,6 +693,7 @@ export function SidebarBatchRemovalDialog({
               mode={mode}
               nothingRemovable={nothingRemovable}
               warning={warning}
+              scheduleWarning={scheduleWarning}
               retentionSummary={retentionSummary}
               retentionDetail={retentionDetail}
               unitLabel={unitLabel}
@@ -762,6 +774,7 @@ export function SidebarBatchRemovalDialog({
               <ConfirmActions
                 mode={mode}
                 count={count}
+                pending={confirmPending}
                 unitLabel={unitLabel}
                 cancelRef={cancelRef}
                 testId={testId}

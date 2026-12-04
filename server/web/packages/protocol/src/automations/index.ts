@@ -1,3 +1,4 @@
+import { z } from 'zod';
 import { MARKETPLACE_PUBLIC_SHARE_PREFIXES } from '../marketplace';
 import type { ResourceOwner } from '../resource-owner';
 import type { PublicShareVersion } from '../sharing';
@@ -2247,4 +2248,102 @@ export function sharedChatDocumentHasWorkflowForm(
     document.action.type !== 'worktree_pipeline' &&
     sharedChatWorkflowFormRefusal(document) === null
   );
+}
+
+export interface ArchiveScheduleTarget {
+  projectId: string;
+  worktreeId: string;
+  /** Omit to check every chat in the task. */
+  chatIds?: string[];
+}
+
+export interface ArchiveScheduleImpact {
+  scheduleId: string;
+  scheduleName: string;
+  workflowName: string;
+  /** A user workflow page, when the schedule belongs on that page. */
+  userWorkflowId?: string;
+  /**
+   * `message`: a scheduled message sent from or into the chat, which has no
+   * workflow to duplicate. `destination`: a workflow schedule set to run in
+   * the task being removed. Absent: a workflow schedule the chat authors.
+   */
+  kind?: 'workflow' | 'message' | 'destination';
+  /**
+   * The workflow the schedule's workflow calls whose author the run takes,
+   * when the dependency comes from it rather than the schedule's own
+   * workflow. Duplicating this one is the way out.
+   */
+  calledWorkflow?: { id: string; name: string };
+  /**
+   * The serialized context the schedule runs in (`personal`, `org:<id>`),
+   * which its workflow page opens in. Absent from older computers.
+   */
+  executionContext?: string;
+}
+
+/** A paired computer's archive-impact reply, checked before it is used. */
+export const ArchiveScheduleImpactListSchema = z.array(
+  z.object({
+    scheduleId: z.string(),
+    scheduleName: z.string(),
+    workflowName: z.string(),
+    userWorkflowId: z.string().optional(),
+    kind: z.enum(['workflow', 'message', 'destination']).optional(),
+    calledWorkflow: z.object({ id: z.string(), name: z.string() }).optional(),
+    executionContext: z.string().optional(),
+  }),
+);
+
+/** The most chats one archive-impact read takes. */
+export const ARCHIVE_SCHEDULE_IMPACT_MAX_CHAT_IDS = 500;
+
+/**
+ * Reads `target` through `list` in requests of at most
+ * {@link ARCHIVE_SCHEDULE_IMPACT_MAX_CHAT_IDS} chats, so closing a larger
+ * batch still checks every chat, and merges the schedules by id.
+ */
+export async function listArchiveScheduleImpactInBatches(
+  list: (target: ArchiveScheduleTarget) => Promise<ArchiveScheduleImpact[]>,
+  target: ArchiveScheduleTarget,
+): Promise<ArchiveScheduleImpact[]> {
+  const { chatIds } = target;
+  if (
+    chatIds === undefined ||
+    chatIds.length <= ARCHIVE_SCHEDULE_IMPACT_MAX_CHAT_IDS
+  )
+    return list(target);
+  const batches: string[][] = [];
+  for (
+    let start = 0;
+    start < chatIds.length;
+    start += ARCHIVE_SCHEDULE_IMPACT_MAX_CHAT_IDS
+  )
+    batches.push(
+      chatIds.slice(start, start + ARCHIVE_SCHEDULE_IMPACT_MAX_CHAT_IDS),
+    );
+  // A failed batch is left out, as one read's failure always is; the
+  // others still warn. Only when every batch fails does the read fail.
+  const results = await Promise.allSettled(
+    batches.map((batch) => list({ ...target, chatIds: batch })),
+  );
+  const found: ArchiveScheduleImpact[][] = [];
+  let failure: unknown;
+  let failed = false;
+  for (const result of results) {
+    if (result.status === 'fulfilled') found.push(result.value);
+    else if (!failed) {
+      failed = true;
+      failure = result.reason;
+    }
+  }
+  if (found.length === 0 && failed)
+    throw failure instanceof Error
+      ? failure
+      : new Error('Could not read the affected schedules.');
+  return [
+    ...new Map(
+      found.flat().map((schedule) => [schedule.scheduleId, schedule]),
+    ).values(),
+  ];
 }

@@ -38,7 +38,7 @@ Under `selfhost` the boot check also fails when `BETTER_AUTH_URL` is not an abso
 | `CANOPY_DB_POOL_MAX`                        | Optional  |                |             | Maximum database pool connections.                                                                    |
 | `CANOPY_DB_QUERY_CONCURRENCY`               | Optional  |                |             | Maximum concurrent database queries per fan-out.                                                      |
 | `CANOPY_REALTIME_MAX_SUBSCRIBERS_PER_SCOPE` | Optional  |                |             | Maximum realtime subscribers per scope.                                                               |
-| `CANOPY_REALTIME_STREAM_ENABLED`            | Optional  |                |             | Enables realtime event streams over PostgreSQL LISTEN.                                                |
+| `CANOPY_REALTIME_STREAM_ENABLED`            | Optional  | `true`         |             | Enables realtime event streams over PostgreSQL LISTEN. Off, web /chat has no cloud chats.             |
 | `CANOPY_SECRET_FILES_DIR`                   | Optional  | `/run/secrets` |             | Directory the Docker entrypoint loads secret files from.                                              |
 | `CANOPY_TRUSTED_PROXY_HOPS`                 | Optional  |                |             | Number of trusted reverse proxies in front of the app, for client IP resolution.                      |
 | `DATABASE_HOST`                             | Optional  |                |             | Database host, used to assemble `DATABASE_URL`.                                                       |
@@ -195,15 +195,18 @@ Under `selfhost` the boot check also fails when `BETTER_AUTH_URL` is not an abso
 
 ### Device and pipeline relays
 
-| Setting                          | Self-host | Default | Secret file | Description                                                                                               |
-| -------------------------------- | --------- | ------- | ----------- | --------------------------------------------------------------------------------------------------------- |
-| `DEVICE_RELAY_TOKEN_SECRET`      | Optional  |         | Yes         | HMAC secret shared with the device relay.                                                                 |
-| `DEVICE_RELAY_URL`               | Optional  |         |             | Device relay URL. Remote Control, and so `/chat` without cloud, needs it and `DEVICE_RELAY_TOKEN_SECRET`. |
-| `PIPELINE_RELAY_TOKEN_SECRET`    | Optional  |         | Yes         | HMAC secret shared with the pipeline relay.                                                               |
-| `PIPELINE_RELAY_URL`             | Optional  |         |             | Pipeline relay URL for cloud runs.                                                                        |
-| `PIPELINE_RUNNER_LAYER_DIGEST`   | Optional  |         |             | Cloud runner layer digest.                                                                                |
-| `PIPELINE_RUNNER_LAYER_URL`      | Optional  |         |             | Cloud runner layer download URL.                                                                          |
-| `PIPELINE_RUNNER_SESSION_SECRET` | Optional  |         | Yes         | Cloud runner session secret.                                                                              |
+| Setting                           | Self-host | Default | Secret file | Description                                                                                                                                                |
+| --------------------------------- | --------- | ------- | ----------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `DEVICE_RELAY_REVOCATIONS_SECRET` | Optional  |         | Yes         | Bearer secret the device relay presents to pull the revoked-token list. Unset, the pull route refuses and the relay keeps checking tokens only at connect. |
+| `DEVICE_RELAY_TOKEN_SECRET`       | Optional  |         | Yes         | HMAC secret shared with the device relay.                                                                                                                  |
+| `DEVICE_RELAY_URL`                | Optional  |         |             | Device relay URL. Remote Control, and so `/chat` without cloud, needs it and `DEVICE_RELAY_TOKEN_SECRET`.                                                  |
+| `PIPELINE_RELAY_TOKEN_SECRET`     | Optional  |         | Yes         | HMAC secret shared with the pipeline relay.                                                                                                                |
+| `PIPELINE_RELAY_URL`              | Optional  |         |             | Pipeline relay URL for cloud runs.                                                                                                                         |
+| `PIPELINE_RUNNER_LAYER_DIGEST`    | Optional  |         |             | Cloud runner layer digest.                                                                                                                                 |
+| `PIPELINE_RUNNER_LAYER_URL`       | Optional  |         |             | Cloud runner layer download URL.                                                                                                                           |
+| `PIPELINE_RUNNER_SESSION_SECRET`  | Optional  |         | Yes         | Cloud runner session secret.                                                                                                                               |
+| `VOICE_TURN_HOST`                 | Optional  |         |             | TURN server hostname for phone voice calls, without scheme or port. Phone call TURN credentials need it and `VOICE_TURN_SECRET`.                           |
+| `VOICE_TURN_SECRET`               | Optional  |         | Yes         | Shared secret of the TURN server (coturn `static-auth-secret`), at least 32 characters.                                                                    |
 
 ### Mobile push
 
@@ -338,7 +341,6 @@ Under `selfhost` the boot check also fails when `BETTER_AUTH_URL` is not an abso
 | `CLOUD_RUN_SUPERVISOR_POLL_MS`                | Optional  |         |             | Cloud run supervisor poll interval.          |
 | `CLOUD_RUN_SUPERVISOR_SHUTDOWN_CLEANUP_MS`    | Optional  |         |             | Cloud run supervisor shutdown cleanup.       |
 | `CLOUD_RUN_SUPERVISOR_SHUTDOWN_DRAIN_MS`      | Optional  |         |             | Cloud run supervisor shutdown drain.         |
-| `CLOUD_STREAM_MAX_LIFETIME_MS`                | Optional  |         |             | Maximum cloud event stream lifetime.         |
 | `CLOUD_WORKTREE_COMBINE_ENABLED`              | Optional  |         |             | Allows combining cloud worktrees.            |
 | `CLOUD_WORKTREE_CREATION_ENABLED`             | Optional  |         |             | Allows cloud worktree creation.              |
 | `ROUTING_BACKTEST_WORKER_POLL_MS`             | Optional  |         |             | Routing backtest worker poll interval.       |

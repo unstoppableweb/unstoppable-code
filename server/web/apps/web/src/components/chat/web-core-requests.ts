@@ -1,7 +1,7 @@
 // ---------------------------------------------------------------------------
 // Cloud actions over the web core connection (CAN-6093).
 //
-// With `canopy-web-core-client` on, the chat client sends an action the web
+// With the web core client on, the chat client sends an action the web
 // core serves with the same contract through the connection's invoker
 // instead of its `/api/cloud` route. Offline, the call fails `unavailable`;
 // there is no route fallback. A refusal becomes the `CloudRequestError` the

@@ -39,9 +39,7 @@ import {
   ConversationTransportError,
   conversationRequestBound,
   type ConversationBinding,
-  type ConversationTransportSendInput,
 } from '@/lib/cloud-client/transport/conversation-v2-transport-contract';
-import { type ConversationV2Transport } from '@/lib/cloud-client/transport/conversation-v2-transport';
 import {
   createConversationV2FailureTracker,
   deliveryFailureNotice,
@@ -84,7 +82,12 @@ import {
   withdrawFirstMessageOverWebCore,
   WorkspaceSettingsSaveError,
 } from '../web-core-requests';
-import { webCoreQueueRoute } from '../web-core-queue-route';
+import {
+  RECIPIENT_QUEUE_REFUSAL,
+  webCoreQueueRoute,
+} from '../web-core-queue-route';
+import { webCoreCommandScope } from '../web-core-cloud-chat-thread';
+import type { RemoteControlSessionShellState } from '@/components/remote-control/remote-control-types';
 import { QUEUED_EDIT_HOLD_REJECTIONS } from '@/lib/cloud/queued-edit-hold-rejections';
 import {
   createConversationV2QueueCommands,
@@ -94,10 +97,7 @@ import {
 import { answerOfMeter, createAnswerRecorder } from '../answer-recorder';
 import { createTurnEndGate } from '../turn-end-gate';
 import type { WebCoreQueue } from '@/lib/cloud-client/conversation-host-binding';
-import {
-  parseConversationAcceptedTurn,
-  type ConversationCommandInput,
-} from '@/lib/cloud/conversation-v2-wire';
+import type { ConversationCommandInput } from '@/lib/cloud/conversation-v2-wire';
 import {
   initialConversationV2State,
   reduceConversationV2,
@@ -229,6 +229,8 @@ let advertiseSendRevision = true;
 let sendRevision = 2;
 /** core.chat.queue.entry.force's advertised revision: 2 adds Send now's options. */
 let forceRevision: number | null = null;
+/** The `core.chat.events` revision advertised; 6 names recipients' chats (CAN-6924). */
+let eventsRevision: number | null = null;
 /** A send's receipt fields beyond the command's own (CAN-6092). */
 let sendAnswer: Record<string, unknown> = {};
 /** The sends the core accepted, so a resend under its key replays. */
@@ -240,6 +242,11 @@ let advertiseArchiveListRevision = false;
 
 const calls: { method: string; params: Record<string, unknown> }[] = [];
 let refusal: CanopyErrorPayload | null = null;
+/**
+ * The task scope the core takes a send under, refusing any other as its
+ * chat-scope check does (CAN-6924); null takes any.
+ */
+let currentScope: { workspaceId: string; worktreeId: string } | null = null;
 /**
  * A cloud run start the test web core refuses for its models first, so the
  * Run dialog reads the model preflight next (CAN-7470).
@@ -399,6 +406,21 @@ function open({ down = false } = {}): WebCoreConnection {
           })(params),
         // A cloud chat's sends (CAN-6092).
         'core.chat.message.send': (params: Record<string, unknown>) => {
+          const scope: unknown = params.scope;
+          if (
+            currentScope !== null &&
+            (typeof scope !== 'object' ||
+              scope === null ||
+              Reflect.get(scope, 'workspaceId') !== currentScope.workspaceId ||
+              Reflect.get(scope, 'worktreeId') !== currentScope.worktreeId)
+          ) {
+            calls.push({ method: 'core.chat.message.send', params });
+            throw new CanonicalCoreError({
+              kind: 'not_found',
+              message: 'The chat was not found.',
+              retry: { kind: 'never' },
+            });
+          }
           const replayed = sent.has(params.commandId);
           sent.add(params.commandId);
           return handler('core.chat.message.send', {
@@ -531,6 +553,9 @@ function open({ down = false } = {}): WebCoreConnection {
             ...(forceRevision === null
               ? {}
               : { 'core.chat.queue.entry.force': forceRevision }),
+            ...(eventsRevision === null
+              ? {}
+              : { 'core.chat.events': eventsRevision }),
             ...(advertiseArchiveListRevision
               ? { 'core.archive.container.list': 2 }
               : {}),
@@ -594,6 +619,7 @@ const reorder = (owner: WebCoreConnection): Promise<unknown> =>
 
 beforeEach(() => {
   calls.length = 0;
+  currentScope = null;
   posts.length = 0;
   reads.length = 0;
   routeSends.length = 0;
@@ -621,6 +647,7 @@ beforeEach(() => {
   advertiseSendRevision = true;
   sendRevision = 2;
   forceRevision = null;
+  eventsRevision = null;
   sendAnswer = {};
   listedContainers = [CONTAINER];
   advertiseArchiveListRevision = false;
@@ -2369,13 +2396,20 @@ describe("a cloud chat's queued messages over the web core (CAN-6092)", () => {
     ]);
   });
 
-  it('leaves REST a Send now with options below revision 2, a non-text edit, and a chat off the web core', async () => {
+  it('refuses here a Send now with options below revision 2, a non-text edit, and a chat off the web core, calling no route (CAN-6924)', async () => {
     const owner = open();
     await reach(owner, 'online');
-    expect(command(owner, 'promote', { interruptTurnId: 'run-1' })).toBeNull();
-    expect(command(owner, 'promote', { runOnKeptSettings: true })).toBeNull();
-    expect(command(owner, 'edit', { content: { text: 'x' } })).toBeNull();
-    expect(
+    for (const refused of [
+      command(owner, 'promote', { interruptTurnId: 'run-1' }),
+      command(owner, 'promote', { runOnKeptSettings: true }),
+      command(owner, 'edit', { content: { text: 'x' } }),
+    ])
+      await expect(refused).rejects.toMatchObject({
+        message: GENERIC_FAILURE_MESSAGE,
+        retryable: false,
+        uncertain: false,
+      });
+    await expect(
       webCoreQueueRoute(() => null).command({
         ...request,
         operation: 'cancel',
@@ -2385,8 +2419,51 @@ describe("a cloud chat's queued messages over the web core (CAN-6092)", () => {
           entryRevision: 2,
         },
       }),
-    ).toBeNull();
+    ).rejects.toMatchObject({ status: 503, uncertain: false });
     expect(calls).toEqual([]);
+    expect(routeSends).toEqual([]);
+  });
+
+  it("refuses a shared chat recipient's queue commands and edit holds here: they are the owner's alone (CAN-6924)", async () => {
+    const owner = open();
+    await reach(owner, 'online');
+    const recipient = webCoreQueueRoute(() => ({
+      connection: owner,
+      workspaceId: PROJECT,
+      worktreeId: TASK,
+      chatId: CHAT,
+      recipient: true,
+    }));
+    const ownersAlone = {
+      message: RECIPIENT_QUEUE_REFUSAL,
+      retryable: false,
+      uncertain: false,
+    };
+    for (const operation of ['cancel', 'promote', 'edit'] as const)
+      await expect(
+        recipient.command({
+          ...request,
+          operation,
+          input: {
+            commandId: 'command-1',
+            expectedStateVersion: '12',
+            entryRevision: 2,
+            content: 'new text',
+          },
+        }),
+      ).rejects.toMatchObject(ownersAlone);
+    await expect(
+      recipient.editHold({
+        ...request,
+        stateVersion: '12',
+        input: { operation: 'acquire', clientKey: 'key-1' },
+      }),
+    ).rejects.toMatchObject(ownersAlone);
+    await expect(
+      recipient.releaseHold({ ...request, holdId: HOLD }),
+    ).resolves.toBeUndefined();
+    expect(calls).toEqual([]);
+    expect(routeSends).toEqual([]);
   });
 
   it("reads an uncoded queue refusal with REST's generic copy, keeping a coded one's text (CAN-6924)", async () => {
@@ -2655,11 +2732,14 @@ describe("a cloud chat's queued messages over the web core (CAN-6092)", () => {
     expect(order.indexOf('core.chat.queue.entry.update answered')).not.toBe(-1);
   });
 
-  it('leaves a release to REST while the connection is offline, sending nothing (CAN-6924)', async () => {
+  it("drops a release while the connection is offline, sending nothing: Core's hold expiry ends it (CAN-6924)", async () => {
     const owner = open({ down: true });
     await reach(owner, 'offline');
-    expect(route(owner).releaseHold({ ...request, holdId: HOLD })).toBeNull();
+    await expect(
+      route(owner).releaseHold({ ...request, holdId: HOLD, keepalive: true }),
+    ).resolves.toBeUndefined();
     expect(calls).toEqual([]);
+    expect(routeSends).toEqual([]);
   });
 
   it('waits at most a second for a release before the close ends the lease (CAN-6924)', async () => {
@@ -3139,7 +3219,7 @@ describe("a cloud chat's sends over the web core (CAN-6092)", () => {
     },
   );
 
-  it("leaves REST the Retry of a send whose answer was lost, so REST's recovery replays it", async () => {
+  it('refuses here the Retry of a send whose answer was lost when the connection lacks revision 4 (CAN-6924)', async () => {
     sendAnswer = accepted;
     const owner = open();
     await reach(owner, 'online');
@@ -3169,11 +3249,14 @@ describe("a cloud chat's sends over the web core (CAN-6092)", () => {
     });
     const entry = retried.outbox[0]!;
     expect(entry.input).toMatchObject({ retryUncertain: true });
-    expect(route(owner).send({ binding, input: entry.input })).toBeNull();
+    await expect(
+      route(owner).send({ binding, input: entry.input }),
+    ).rejects.toMatchObject({ retryable: false, uncertain: false });
     expect(calls).toHaveLength(1);
+    expect(routeSends).toEqual([]);
   });
 
-  it("reads a cut-off answer as uncertain, as REST's send reads a 5xx, so its Retry goes to REST's recovery", async () => {
+  it("reads a cut-off answer as uncertain, as REST's send read a 5xx, so its Retry checks first", async () => {
     const owner = open();
     await reach(owner, 'online');
     refusal = {
@@ -3187,7 +3270,7 @@ describe("a cloud chat's sends over the web core (CAN-6092)", () => {
     });
   });
 
-  it('reads a send the connection closed under as uncertain, so its Retry goes to REST', async () => {
+  it('reads a send the connection closed under as uncertain, so its Retry checks first', async () => {
     answerAfterMs = 200;
     const owner = open();
     await reach(owner, 'online');
@@ -3197,41 +3280,9 @@ describe("a cloud chat's sends over the web core (CAN-6092)", () => {
     expect(await pending).toMatchObject({ status: 499, uncertain: true });
   });
 
-  /** REST's accepted turn for a replayed send. */
-  const receiptFor = (bound: ConversationBinding, clientRequestId: string) => ({
-    binding: bound,
-    value: parseConversationAcceptedTurn({
-      protocolVersion: 2,
-      sessionId: bound.sessionId,
-      acceptedStateVersion: '6',
-      replayed: true,
-      turn: {
-        turnId: TURN,
-        queueOrder: '1',
-        clientRequestId,
-        userMessageId: 'message-1',
-        inferenceRunId: null,
-        assistantMessageId: null,
-        status: 'QUEUED',
-      },
-      message: {
-        id: 'message-1',
-        seq: 1,
-        role: 'USER',
-        content: 'Plan the release',
-        clientRequestId,
-        createdAt: '2026-11-17T20:00:00.000Z',
-        updatedAt: '2026-11-17T20:00:00.000Z',
-        turnId: TURN,
-      },
-    }),
-  });
   /** A cached chat's store, its sends over the web core route of `owner`. */
   const storeOn = (
     owner: WebCoreConnection,
-    restSend: ConversationV2Transport['send'] = async () => {
-      throw new Error('REST send is not expected');
-    },
     commandDeadlineMs?: () => number,
     /** Holds each queue read until it resolves, as a slow read would. */
     readGate?: () => Promise<void>,
@@ -3256,36 +3307,31 @@ describe("a cloud chat's sends over the web core (CAN-6092)", () => {
       },
       close: () => undefined,
     };
-    const transport = {
-      snapshot: async (_chatId: string, bound: ConversationBinding) => {
-        reads.count += 1;
-        await readGate?.();
-        return {
-          binding: bound,
-          value: {
-            protocolVersion: 2,
-            sessionId: 'session-1',
-            stateVersion: '5',
-            sessionStatus: 'OPEN',
-            messages: [],
-            turns: [],
-            pendingTurnCount: 0,
-            hasMoreHistory: false,
-            historyCursor: null,
-            eventAfter: '0',
-            streamResume: 'resume-1',
-          },
-        };
-      },
-      attach: () => () => undefined,
-      invalidate: () => undefined,
-      send: restSend,
+    // The thread's snapshot read, as the binding reads it (CAN-6863).
+    const readSnapshot = async (bound: ConversationBinding) => {
+      reads.count += 1;
+      await readGate?.();
+      return {
+        binding: bound,
+        value: {
+          protocolVersion: 2 as const,
+          sessionId: 'session-1',
+          stateVersion: '5',
+          sessionStatus: 'OPEN' as const,
+          messages: [],
+          turns: [],
+          pendingTurnCount: 0,
+          hasMoreHistory: false,
+          historyCursor: null,
+          eventAfter: '0',
+          streamResume: 'resume-1',
+        },
+      };
     };
     const store = createConversationV2Store({
       binding,
-      // The fake implements what a load and a send use.
-      // eslint-disable-next-line @typescript-eslint/no-unsafe-type-assertion
-      transport: transport as unknown as ConversationV2Transport,
+      readSnapshot,
+      readOlder: () => Promise.reject(new Error('No older page here')),
       persistence: persisted ?? persistence,
       accountKey: 'account-1',
       authGeneration: 'generation-1',
@@ -3301,102 +3347,79 @@ describe("a cloud chat's sends over the web core (CAN-6092)", () => {
   const webCoreSends = () =>
     calls.filter(({ method }) => method === 'core.chat.message.send');
 
-  it.each([false, true])(
-    'sends a posting row as retry when a sibling retries during its durable write, REST: %s',
-    async (rest) => {
-      sendAnswer = accepted;
-      advertiseSendRevision = !rest;
-      const owner = open();
-      await reach(owner, 'online');
-      const invoke = jest.spyOn(owner.invoker, 'request');
-      const indexedDB = sharedIndexedDB();
-      const persisted = createConversationV2Persistence({ indexedDB });
-      const sibling = createConversationV2Persistence({ indexedDB });
-      let raced = false;
-      const persistence: ConversationV2Persistence = {
-        get: (...args) => persisted.get(...args),
-        activateAccountGeneration: (...args) =>
-          persisted.activateAccountGeneration(...args),
-        uncached: (...args) => persisted.uncached(...args),
-        revokeAccount: (...args) => persisted.revokeAccount(...args),
-        close: () => persisted.close(),
-        put: async (record) => {
-          const posting = record.state.outbox.find(
-            (entry) => entry.status === 'posting',
-          );
-          if (posting !== undefined && !raced) {
-            raced = true;
-            await sibling.put({
-              ...record,
-              updatedAtMs: record.updatedAtMs + 1,
-              state: reduceConversationV2(
-                {
-                  ...record.state,
-                  outbox: [{ ...posting, status: 'failed', attempts: 0 }],
-                },
-                {
-                  type: 'delivery.retry',
-                  clientRequestId: posting.clientRequestId,
-                },
-              ),
-            });
-          }
-          return persisted.put(record);
-        },
-      };
-      const restInputs: ConversationTransportSendInput[] = [];
-      const { store } = storeOn(
-        owner,
-        async (_chatId, bound, sent) => {
-          restInputs.push(sent);
-          return receiptFor(bound, sent.clientRequestId);
-        },
-        undefined,
-        undefined,
-        persistence,
-      );
-      try {
-        await store.start();
-        const key = store.send({ content: 'Plan the release' });
-        await settled(() =>
-          ['accepted', 'failed'].includes(
-            store.getSnapshot().outbox[0]?.status ?? '',
-          ),
+  it('sends a posting row as retry when a sibling retries during its durable write', async () => {
+    sendAnswer = accepted;
+    const owner = open();
+    await reach(owner, 'online');
+    const invoke = jest.spyOn(owner.invoker, 'request');
+    const indexedDB = sharedIndexedDB();
+    const persisted = createConversationV2Persistence({ indexedDB });
+    const sibling = createConversationV2Persistence({ indexedDB });
+    let raced = false;
+    const persistence: ConversationV2Persistence = {
+      get: (...args) => persisted.get(...args),
+      activateAccountGeneration: (...args) =>
+        persisted.activateAccountGeneration(...args),
+      uncached: (...args) => persisted.uncached(...args),
+      revokeAccount: (...args) => persisted.revokeAccount(...args),
+      close: () => persisted.close(),
+      put: async (record) => {
+        const posting = record.state.outbox.find(
+          (entry) => entry.status === 'posting',
         );
-        expect(raced).toBe(true);
-        expect(store.getSnapshot().outbox[0]?.status).toBe('accepted');
-        if (rest) {
-          expect(restInputs).toEqual([
-            expect.objectContaining({
-              clientRequestId: key,
-              deliveryRetry: true,
-            }),
-          ]);
-          expect(webCoreSends()).toHaveLength(0);
-        } else {
-          expect(webCoreSends()).toHaveLength(1);
-          expect(invoke).toHaveBeenLastCalledWith(
-            'core.chat.message.send',
-            expect.anything(),
-            {
-              headers: expect.objectContaining({
-                'X-Cloud-Turn-Delivery-Attempt': 'retry',
-              }),
-            },
-          );
-          expect(restInputs).toEqual([]);
+        if (posting !== undefined && !raced) {
+          raced = true;
+          await sibling.put({
+            ...record,
+            updatedAtMs: record.updatedAtMs + 1,
+            state: reduceConversationV2(
+              {
+                ...record.state,
+                outbox: [{ ...posting, status: 'failed', attempts: 0 }],
+              },
+              {
+                type: 'delivery.retry',
+                clientRequestId: posting.clientRequestId,
+              },
+            ),
+          });
         }
-      } finally {
-        store.dispose();
-        persisted.close();
-        sibling.close();
-      }
-    },
-  );
+        return persisted.put(record);
+      },
+    };
+    const { store } = storeOn(owner, undefined, undefined, persistence);
+    try {
+      await store.start();
+      const key = store.send({ content: 'Plan the release' });
+      await settled(() =>
+        ['accepted', 'failed'].includes(
+          store.getSnapshot().outbox[0]?.status ?? '',
+        ),
+      );
+      expect(raced).toBe(true);
+      expect(store.getSnapshot().outbox[0]?.status).toBe('accepted');
+      expect(webCoreSends()).toHaveLength(1);
+      expect(webCoreSends()[0]?.params).toMatchObject({ commandId: key });
+      expect(invoke).toHaveBeenLastCalledWith(
+        'core.chat.message.send',
+        expect.anything(),
+        {
+          headers: expect.objectContaining({
+            'X-Cloud-Turn-Delivery-Attempt': 'retry',
+          }),
+        },
+      );
+      expect(routeSends).toEqual([]);
+    } finally {
+      store.dispose();
+      persisted.close();
+      sibling.close();
+    }
+  });
 
   // SWAN Q1 (CAN-7196): a send whose answer never came may have been posted.
   // The composer says so, nothing sends it again on its own, and its Try again
-  // replays it under the same request id through REST's recovery.
+  // replays it under the same request id, looked up first (CAN-6924).
   it.each([
     [
       'its connection dropped',
@@ -3417,14 +3440,12 @@ describe("a cloud chat's sends over the web core (CAN-6092)", () => {
   ] as const)(
     'says a send may have sent when %s, and its Try again replays it once (CAN-7196)',
     async (_case, lost) => {
+      sendRevision = 4;
+      sendAnswer = accepted;
       const owner = open();
       await reach(owner, 'online');
       refusal = lost;
-      const restSends: ConversationTransportSendInput[] = [];
-      const { store } = storeOn(owner, async (_chatId, bound, sent) => {
-        restSends.push(sent);
-        return receiptFor(bound, sent.clientRequestId);
-      });
+      const { store } = storeOn(owner);
       await store.start();
       const key = store.send({ content: 'Plan the release' });
       await settled(
@@ -3439,14 +3460,19 @@ describe("a cloud chat's sends over the web core (CAN-6092)", () => {
       expect(notice).not.toMatch(/fail|wasn't sent|idempotency/i);
       await new Promise((resolve) => setTimeout(resolve, 300));
       expect(webCoreSends()).toHaveLength(1);
-      expect(restSends).toEqual([]);
       refusal = null;
       store.retry(key);
-      await settled(() => store.getSnapshot().outbox.length === 0);
-      expect(restSends).toEqual([
-        expect.objectContaining({ clientRequestId: key, retryUncertain: true }),
-      ]);
-      expect(webCoreSends()).toHaveLength(1);
+      await settled(() =>
+        ['accepted', undefined].includes(store.getSnapshot().outbox[0]?.status),
+      );
+      const sends = webCoreSends().map(({ params }) => params);
+      expect(sends).toHaveLength(2);
+      expect(sends[1]).toMatchObject({
+        commandId: key,
+        retryUncertain: true,
+        revision: 4,
+      });
+      expect(routeSends).toEqual([]);
       store.dispose();
     },
   );
@@ -3919,7 +3945,7 @@ describe("a cloud chat's sends over the web core (CAN-6092)", () => {
         release = resolve;
       });
       let gated = false;
-      const { store, reads } = storeOn(owner, undefined, undefined, () =>
+      const { store, reads } = storeOn(owner, undefined, () =>
         gated ? held : Promise.resolve(),
       );
       await store.start();
@@ -3968,7 +3994,7 @@ describe("a cloud chat's sends over the web core (CAN-6092)", () => {
     const owner = open();
     await reach(owner, 'online');
     const reading = { fail: false };
-    const { store, reads } = storeOn(owner, undefined, undefined, () =>
+    const { store, reads } = storeOn(owner, undefined, () =>
       reading.fail
         ? Promise.reject(
             new ConversationTransportError('The read failed.', {
@@ -4189,8 +4215,8 @@ describe("a cloud chat's sends over the web core (CAN-6092)", () => {
   };
   const unshownQueueRead = () => {
     let show: () => void = () => undefined;
-    const shown = new Promise<void>((resolve) => {
-      show = resolve;
+    const shown = new Promise<boolean>((resolve) => {
+      show = () => resolve(true);
     });
     return { queueRead: { shown }, show };
   };
@@ -4329,7 +4355,7 @@ describe("a cloud chat's sends over the web core (CAN-6092)", () => {
     async (operation, method) => {
       const owner = open();
       await reach(owner, 'online');
-      const { store, reads } = storeOn(owner, undefined, () => 50);
+      const { store, reads } = storeOn(owner, () => 50);
       await store.start();
       const before = reads.count;
       answerAfterMs = 1_000;
@@ -4513,19 +4539,171 @@ describe("a cloud chat's sends over the web core (CAN-6092)", () => {
     });
   });
 
-  it('leaves REST a send the web core cannot carry, and every send while the flag is off', async () => {
+  it("sends a shared chat recipient's message over the web core in their owner's task scope, as REST's turn would (CAN-6924)", async () => {
+    sendAnswer = accepted;
     const owner = open();
     await reach(owner, 'online');
-    expect(send(owner, { content: [{ type: 'text', text: 'x' }] })).toBeNull();
-    // A thinking reset needs revision 4; this connection advertises 2.
-    expect(send(owner, { thinkingEffort: null })).toBeNull();
-    expect(send(owner, { cloudAttachments: [{ path: 'no id' }] })).toBeNull();
-    expect(
-      route(owner).send({ binding: { ...binding, protocolVersion: 1 }, input }),
-    ).toBeNull();
-    // Flag off or a shared chat: no web core target.
-    expect(webCoreQueueRoute(() => null).send({ binding, input })).toBeNull();
+    const sent = await webCoreQueueRoute(() => ({
+      connection: owner,
+      workspaceId: PROJECT,
+      worktreeId: TASK,
+      chatId: CHAT,
+      recipient: true,
+    })).send({ binding, input });
+    expect(sent?.value).toMatchObject({ replayed: false });
+    expect(webCoreSends().map(({ params }) => params)).toEqual([
+      expect.objectContaining({
+        scope: { workspaceId: PROJECT, worktreeId: TASK },
+        chatId: CHAT,
+      }),
+    ]);
+  });
+
+  it("refuses a shared chat recipient's send made offline after a revision 6 decision, posting it neither to the core nor over REST (CAN-6924)", async () => {
+    const owner = open();
+    await reach(owner, 'online');
+    let state: 'online' | 'offline' = 'online';
+    // The real connection behind one that drops; offline it has no manifest.
+    const flaky: WebCoreConnection = {
+      getSnapshot: () => ({ ...owner.getSnapshot(), state }),
+      subscribe: owner.subscribe,
+      signal: owner.signal,
+      close: () => Promise.resolve(),
+      schemaRevision: (method) =>
+        state !== 'online'
+          ? 1
+          : method === 'core.chat.events'
+            ? 6
+            : (owner.schemaRevision?.(method) ?? 1),
+      invoker: owner.invoker,
+    };
+    const shell = {
+      chatSummaries: [],
+      workspaces: [],
+      worktrees: [],
+    } as unknown as RemoteControlSessionShellState;
+    const shared = {
+      'cloud:chat-1': { workspaceId: PROJECT, worktreeId: TASK },
+    };
+    const route = webCoreQueueRoute(() => {
+      const scope = webCoreCommandScope(shell, shared, flaky, 'cloud:chat-1');
+      return scope === null
+        ? null
+        : { connection: flaky, ...scope, chatId: CHAT };
+    });
+    // Decided online at revision 6, as the page's reads decide it.
+    expect(webCoreCommandScope(shell, shared, flaky, 'cloud:chat-1')).not.toBe(
+      null,
+    );
+    state = 'offline';
+    await expect(route.send({ binding, input })).rejects.toMatchObject({
+      message: "Cloud chats are offline. Your message wasn't sent.",
+      status: 503,
+    });
     expect(calls).toEqual([]);
+  });
+
+  it.each([
+    [
+      'moved',
+      {
+        workspaceId: PROJECT,
+        worktreeId: '88888888-8888-4888-8888-888888888888',
+      },
+      2,
+    ],
+    ['no longer shared', null, 1],
+    [
+      'still listed under the same task',
+      { workspaceId: PROJECT, worktreeId: TASK },
+      1,
+    ],
+  ] as const)(
+    "rechecks a shared chat recipient's send its stale scope refused, and resends it once under the same key only when the chat %s (CAN-6924)",
+    async (_case, refreshed, attempts) => {
+      sendAnswer = accepted;
+      // The chat moved: the core takes the refreshed scope, or the old one
+      // when the refresh found nothing new to take.
+      currentScope =
+        attempts === 2 && refreshed !== null
+          ? refreshed
+          : { workspaceId: PROJECT, worktreeId: 'unlisted' };
+      const owner = open();
+      await reach(owner, 'online');
+      const recheckShare = jest.fn(async () => refreshed);
+      const sending = webCoreQueueRoute(
+        () => ({
+          connection: owner,
+          workspaceId: PROJECT,
+          worktreeId: TASK,
+          chatId: CHAT,
+          recipient: true,
+        }),
+        recheckShare,
+      ).send({ binding, input });
+      if (attempts === 2)
+        await expect(sending).resolves.toMatchObject({
+          value: { replayed: false },
+        });
+      else await expect(sending).rejects.toMatchObject({ status: 404 });
+      expect(recheckShare).toHaveBeenCalledTimes(1);
+      const sends = webCoreSends().map(({ params }) => params);
+      expect(sends).toHaveLength(attempts);
+      expect(sends.map((params) => params.scope)).toEqual(
+        [{ workspaceId: PROJECT, worktreeId: TASK }, refreshed].slice(
+          0,
+          attempts,
+        ),
+      );
+      // The resend is the same command under the same key.
+      expect(new Set(sends.map((params) => params.commandId)).size).toBe(1);
+      expect(
+        new Set(sends.map((params) => JSON.stringify(params._meta))).size,
+      ).toBe(1);
+    },
+  );
+
+  it("never rechecks an owner's send its scope refused", async () => {
+    currentScope = { workspaceId: PROJECT, worktreeId: 'unlisted' };
+    const owner = open();
+    await reach(owner, 'online');
+    const recheckShare = jest.fn(async () => null);
+    await expect(
+      webCoreQueueRoute(
+        () => ({
+          connection: owner,
+          workspaceId: PROJECT,
+          worktreeId: TASK,
+          chatId: CHAT,
+        }),
+        recheckShare,
+      ).send({ binding, input }),
+    ).rejects.toMatchObject({ status: 404 });
+    expect(recheckShare).not.toHaveBeenCalled();
+    expect(webCoreSends()).toHaveLength(1);
+  });
+
+  it('refuses here a send the web core cannot carry, and one with no web core target, posting nothing (CAN-6924)', async () => {
+    const owner = open();
+    await reach(owner, 'online');
+    for (const refused of [
+      send(owner, { content: [{ type: 'text', text: 'x' }] }),
+      // A thinking reset needs revision 4; this connection advertises 2.
+      send(owner, { thinkingEffort: null }),
+      send(owner, { cloudAttachments: [{ path: 'no id' }] }),
+      route(owner).send({ binding: { ...binding, protocolVersion: 1 }, input }),
+    ])
+      await expect(refused).rejects.toMatchObject({
+        message: GENERIC_FAILURE_MESSAGE,
+        retryable: false,
+        uncertain: false,
+      });
+    // No connection: refused as offline.
+    await expect(
+      webCoreQueueRoute(() => null).send({ binding, input }),
+    ).rejects.toMatchObject({ status: 503, uncertain: false });
+    expect(calls).toEqual([]);
+    expect(routeSends).toEqual([]);
   });
 
   it('refuses a send while offline, posting it neither to the core nor over REST (CAN-7248)', async () => {
@@ -4575,12 +4753,44 @@ describe("a cloud chat's sends over the web core (CAN-6092)", () => {
     expect(calls[2]!.params).not.toHaveProperty('retryUncertain');
   });
 
-  it('leaves REST every send while the connection does not advertise revision 2', async () => {
+  it('refuses here every send while the connection does not advertise revision 2 (CAN-6924)', async () => {
     advertiseSendRevision = false;
     const owner = open();
     await reach(owner, 'online');
-    expect(send(owner)).toBeNull();
+    await expect(send(owner)).rejects.toMatchObject({ retryable: false });
     expect(calls).toEqual([]);
+    expect(routeSends).toEqual([]);
+  });
+
+  it("holds a shared chat recipient's send until the connection first says it serves their chat, then sends it over the web core (CAN-6924)", async () => {
+    eventsRevision = 6;
+    sendAnswer = accepted;
+    const owner = open();
+    expect(owner.getSnapshot().state).toBe('connecting');
+    const shell = {
+      chatSummaries: [],
+      workspaces: [],
+      worktrees: [],
+    } as unknown as RemoteControlSessionShellState;
+    const shared = {
+      'cloud:chat-1': { workspaceId: PROJECT, worktreeId: TASK },
+    };
+    // As the page's target: none until the connection names recipients' chats.
+    const sent = webCoreQueueRoute(
+      () => {
+        const scope = webCoreCommandScope(shell, shared, owner, 'cloud:chat-1');
+        return scope === null
+          ? null
+          : { connection: owner, ...scope, chatId: CHAT };
+      },
+      undefined,
+      () => owner,
+    ).send({ binding, input });
+    await expect(sent).resolves.toMatchObject({ value: { replayed: false } });
+    expect(webCoreSends().map(({ params }) => params.scope)).toEqual([
+      { workspaceId: PROJECT, worktreeId: TASK },
+    ]);
+    expect(routeSends).toEqual([]);
   });
 });
 

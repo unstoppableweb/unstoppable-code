@@ -1,7 +1,7 @@
 // ---------------------------------------------------------------------------
 // The cloud listing over the web core (CAN-6092, CAN-6093).
 //
-// With `canopy-web-core-client` on, /chat reads its projects, chats and
+// With the web core client on, /chat reads its projects, chats and
 // worktrees through `core.workspace.list` and `core.worktree.list` instead of
 // `GET /api/cloud/workspaces`. Both listings come from the route's own reader
 // (CAN-6111), so this only puts each field back under the route's name; the

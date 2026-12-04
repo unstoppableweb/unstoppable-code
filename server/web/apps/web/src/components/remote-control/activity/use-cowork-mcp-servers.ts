@@ -1,5 +1,6 @@
 'use client';
 
+import { ACCOUNT_MCP_CONNECTIONS_CHANGED_EVENT } from '@/lib/remote-control/cloud-mcp-service';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   resolveSelectedMcpServers,
@@ -766,6 +767,10 @@ export function useCoworkMcpServers({
             fail(DISCONNECT_FAILED);
             return;
           }
+          // What it changes (the recommendation cues, CAN-8460) reads again.
+          window.dispatchEvent(
+            new Event(ACCOUNT_MCP_CONNECTIONS_CHANGED_EVENT),
+          );
           // Load failures are hidden while rows exist, so a refresh that
           // does not land after a successful delete must say so on the row
           // rather than leave the stale Connected row enabled.

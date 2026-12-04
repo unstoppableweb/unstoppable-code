@@ -15,6 +15,8 @@ import {
   SharedResourceAuthError,
   sharedResourceRefusalBody,
   type SharedResourceRefusalBody,
+  sharedByUserIdForCreate,
+  sharedByUserIdUpdate,
   type SharedResourceOwnerData,
   type SharedResourceShareScope,
 } from '@/lib/shared-resources/shared-resource-auth';
@@ -401,6 +403,7 @@ export async function createSharedPlugin(
       db.sharedPlugin.create({
         data: {
           createdByUserId: user.id,
+          sharedByUserId: sharedByUserIdForCreate(ownerData, user.id),
           ...ownerData,
           refKey: parsed.refKey,
           marketplaceOrigin: parsed.marketplaceOrigin,
@@ -553,10 +556,10 @@ export async function updateSharedPlugin(
       throw new SharedPluginServiceError(403, 'You cannot modify this plugin');
     const parsed = parseBody(bodyText);
     const ownerData = options.expectedOwner
-      ? {}
+      ? undefined
       : await resolvePluginOwner(user, parsed);
     if (
-      'ownerType' in ownerData &&
+      ownerData !== undefined &&
       ownerData.ownerType !== 'USER' &&
       row.publicShare
     ) {
@@ -568,7 +571,8 @@ export async function updateSharedPlugin(
     const updated = await tx.sharedPlugin.update({
       where: { id: row.id },
       data: {
-        ...ownerData,
+        ...(ownerData ?? {}),
+        ...sharedByUserIdUpdate(row, ownerData, user.id),
         ref: pluginRefJson(parsed.ref),
         refKey: parsed.refKey,
         marketplaceOrigin: parsed.marketplaceOrigin,

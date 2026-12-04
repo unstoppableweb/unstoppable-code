@@ -26,6 +26,12 @@
 // `follow_up`. A mention whose whole text is "stop" closes the sender's
 // follow-up window in that thread and gets a 👍, with no send.
 //
+// Context notes: only the text reaches the Orchestrator, so a mention made
+// as a reply inside a thread is sent with the thread-reply note, and a message
+// Slack listed files on with the attachment note (`context-copy.ts`), after
+// any follow-up or DM note. A message with files and no text is sent, not
+// greeted.
+//
 // Direct messages (CAN-8124): a DM is handled like a mention, with no
 // eligibility check and no stop command ("stop" is ordinary text). It is sent
 // with the DM note (`direct-message-copy.ts`) and records `source`
@@ -65,6 +71,7 @@ import type {
   SlackSessionRefusal,
 } from '@/lib/mcp-server/remotes/direct/slack-orchestrator';
 import type { SlackBotToken } from './bot-token';
+import { withSlackContextNotes } from './context-copy';
 import {
   desktopRefusedStatusText,
   gaveUpStatusText,
@@ -1133,17 +1140,27 @@ async function runClaimed(run: DispatchRun): Promise<WorkEnd> {
   const prepared = prepareSlackMentionText(raw, botToken.botUserId);
   if (prepared === '') {
     // The endpoint drops an empty follow-up; never greet one.
-    return run.kind === 'follow_up'
-      ? complete('follow_up_ineligible')
-      : run.postGreeting();
+    if (run.kind === 'follow_up') return complete('follow_up_ineligible');
+    // A file with no text is the request itself. Retention clears the text
+    // but keeps the count; such a row is stale long before then, so only a
+    // started send reaches here, and the computer dedupes that resend by its
+    // message ID.
+    if (row.fileCount === 0) return run.postGreeting();
   }
+  const body = withSlackContextNotes(prepared, {
+    // A DM's earlier messages are already in its tab, and a follow-up only
+    // continues a conversation the tab holds.
+    threadReply: run.kind === 'mention' && row.threadTs !== row.messageTs,
+    fileCount: row.fileCount,
+  });
   const text =
     run.kind === 'follow_up'
-      ? slackFollowUpText(prepared)
+      ? slackFollowUpText(body)
       : run.kind === 'direct_message'
-        ? slackDirectMessageText(prepared)
-        : prepared;
+        ? slackDirectMessageText(body)
+        : body;
   // Only a DM's root names its session; Slack ignores a later title anyway.
+  // A file-only DM has no text to title it, so Slack's default stays.
   const statusTitle =
     run.kind === 'direct_message' && row.threadTs === row.messageTs
       ? slackSessionTitle(prepared)

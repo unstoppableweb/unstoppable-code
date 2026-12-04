@@ -10,6 +10,10 @@ import {
 } from '@/lib/canopy-api-auth';
 import { readDeviceRelayConfig } from '@/lib/device-relay/config';
 import { rememberRelayInstall } from '@/lib/device-relay/install-binding';
+import {
+  readDatabaseTimeMs,
+  readDesktopMintTimeMs,
+} from '@/lib/device-relay/revocations';
 import { mintDeviceRelayToken } from '@/lib/device-relay/token';
 import { checkRemoteControlAdmissionEntitlement } from '@/lib/remote-control-entitlement';
 import { getCurrentSessionUser } from '@/lib/session-user';
@@ -66,6 +70,7 @@ export const POST = v1Route(
     // Only a desktop request records its install ID; browser and mobile
     // requests ignore the field.
     let desktopUserId: number | null = null;
+    let desktopApiKeyId: number | null = null;
     if (kind === 'desktop') {
       const result = await getCurrentCanopyApiUser(request);
       if (!result.ok)
@@ -78,6 +83,7 @@ export const POST = v1Route(
         );
       userId = result.user.externalId;
       desktopUserId = result.user.id;
+      desktopApiKeyId = result.user.apiKeyId;
     } else {
       if (kind === 'browser' && !isRemoteControlRequestOriginTrusted(request))
         return errorResponse(
@@ -139,7 +145,28 @@ export const POST = v1Route(
         'device_relay_not_configured',
         'Device relay is not configured.',
       );
-    const minted = mintDeviceRelayToken({ userId, ...tokenRequest, config });
+    // The database clock, the one revocations are stamped with (CAN-7468),
+    // so the relay compares a token's mint time with a revocation on one clock.
+    // A desktop key's time is read after rechecking the key, ordered against
+    // its revoke, so a key revoked with its device can't mint past the cutoff.
+    const now =
+      desktopUserId !== null && desktopApiKeyId !== null
+        ? await readDesktopMintTimeMs(desktopUserId, desktopApiKeyId)
+        : await readDatabaseTimeMs();
+    if (now === null)
+      return errorResponse(401, 'unauthorized', 'This key was revoked.');
+    if (now === 'busy')
+      return errorResponse(
+        503,
+        'busy',
+        'Too many relay token requests for this account. Try again shortly.',
+      );
+    const minted = mintDeviceRelayToken({
+      userId,
+      ...tokenRequest,
+      config,
+      now,
+    });
     // CAN-7214: join this install to its relay device for catalog presence.
     // Awaited so the mapping exists before the desktop connects; it never
     // throws, so it cannot fail the mint (losing presence beats losing the

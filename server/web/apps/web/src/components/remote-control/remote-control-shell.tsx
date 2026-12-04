@@ -189,7 +189,7 @@ import {
 } from '@canopy/app-state/bots';
 import {
   BotsListPage,
-  BotsPinnedRows,
+  BotsProjectGlyph,
   BotsSidebarSection,
   BotWorkspaceUnavailable,
   ReadOnlyBotSettingsDialog,
@@ -5805,6 +5805,7 @@ function RemoteControlShellContent({
           onArchiveWorktree: handleArchiveWorktree,
           onArchiveStandaloneChat: archiveStandaloneChat,
           onRemoveWorktreeInBatch: removeWorktreeInBatch,
+          archiveScheduleImpact: canopyClient.archiveScheduleImpact,
           onDeleteWorkspace: remoteControlClient
             ? handleDeleteWorkspace
             : undefined,
@@ -6219,16 +6220,20 @@ function RemoteControlShellContent({
       ...(botsSectionVisible
         ? {
             beforeProjectsSlot: botsSidebarSection,
-            // Bots pinned to a paired computer's project, under its header
-            // (BOTS-08), as on desktop.
-            renderWorkspaceLeadingRows: (workspaceLocalId: string) =>
-              isCloudLocalId(workspaceLocalId) ? null : (
-                <BotsPinnedRows
+            // The first Bot pinned to a paired computer's project replaces
+            // its icon (CAN-8938), as on desktop. Remote Control carries no
+            // Bots write, so the project menu offers no Unpin here.
+            renderWorkspaceIcon: (
+              workspaceLocalId: string,
+              fallback: ReactNode,
+            ) =>
+              isCloudLocalId(workspaceLocalId) ? (
+                fallback
+              ) : (
+                <BotsProjectGlyph
                   snapshot={botsSnapshot}
                   projectId={workspaceLocalId}
-                  selectedBotId={shownBotVisible ? shownBot.botId : null}
-                  onOpenBot={handleOpenBot}
-                  touch={isMobile}
+                  fallback={fallback}
                 />
               ),
           }

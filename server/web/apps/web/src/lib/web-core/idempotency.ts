@@ -85,6 +85,9 @@ export async function withTransactionalIdempotency<Result extends ZodType>(
   params: unknown,
   run: (tx: Prisma.TransactionClient) => Promise<z.output<Result>>,
   claimTtlMs = CLAIM_TTL_MS,
+  // Runs once a new claim is taken, before the transaction opens: a replay
+  // returns the saved outcome without it. Throwing releases the claim.
+  beforeTransaction?: () => Promise<void>,
 ): Promise<z.output<Result>> {
   return claimed(
     session,
@@ -93,6 +96,7 @@ export async function withTransactionalIdempotency<Result extends ZodType>(
     params,
     async (claimId) => {
       try {
+        await beforeTransaction?.();
         return await prisma.$transaction(
           async (tx) => {
             const outcome = await run(tx);

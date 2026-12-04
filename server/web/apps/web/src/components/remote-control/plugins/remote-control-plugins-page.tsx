@@ -70,6 +70,7 @@ import {
 } from '@canopy/protocol/remote-control/shell';
 import type { PipelineApiItem, PipelineInfo } from '@canopy/protocol/pipelines';
 import { CURATED_PLUGIN_MARKETPLACE_ID } from '@canopy/protocol/plugins';
+import { curatedMcpDesktopOnly } from '@canopy/protocol/mcp-catalog';
 
 import {
   customizeDiscoveryTabs,
@@ -110,6 +111,7 @@ import {
   type UnifiedMcpStatusInput,
   type UnifiedPluginEntry,
   type CustomizeMcpRowActions,
+  type McpNeedsYouHost,
   type UnifiedPipelineInput,
 } from '@canopy/ui-app/capability';
 import { WORKFLOW_RUN_UNAVAILABLE_HERE } from '@canopy/ui-app/workflows';
@@ -170,9 +172,12 @@ import {
   mcpConnectFailure,
   useMcpCallbackFailure,
   useMcpCatalogRefresh,
+  useAccountMcpConnectionStart,
+  type AccountMcpConnectionTarget,
 } from '@/components/remote-control/chat/AccountMcpConnection';
 import { createAccountMcpStartRequests } from '@/lib/remote-control/mcp-sign-in-page-state';
 import { useMcpSavedAdd } from './use-remote-control-mcp-account-actions';
+import { useMcpNeedsYouHost } from './use-mcp-needs-you-host';
 import {
   useCloudMcpCatalog,
   type CloudMcpCatalog,
@@ -181,6 +186,7 @@ import {
   opensMcpConnectionPanel,
   RemoteControlMcpConnectionPanel,
   resolveRemoteControlMcpPanelServer,
+  connectionTargetOf,
 } from './remote-control-mcp-connection-panel';
 import {
   MarketplaceHeader,
@@ -968,6 +974,14 @@ export function UnifiedMarketplace({
     | (Pick<UnifiedPluginEntry, 'id' | 'ref' | 'name'> & { serverKey?: string })
     | null
   >(null);
+  const detailSelectionGeneration = useRef(0);
+  const selectMcpPanelEntry = useCallback(
+    (entry: typeof mcpPanelEntry): void => {
+      detailSelectionGeneration.current += 1;
+      setMcpPanelEntry(entry);
+    },
+    [],
+  );
   const navigationParams = useSearchParams();
   const navigationQuery = navigationParams?.toString() ?? '';
   const [navigationHydrated, setNavigationHydrated] = useState(false);
@@ -988,6 +1002,9 @@ export function UnifiedMarketplace({
   );
   const targetQueryKey = JSON.stringify(targetRequest);
   const requestKey = `${navigationScope}/${targetQueryKey}`;
+  useLayoutEffect(() => {
+    detailSelectionGeneration.current += 1;
+  }, [requestKey]);
   const [mcpNavigationState, setMcpNavigationState] = useState<{
     scope: string | null;
     target: string;
@@ -1778,6 +1795,196 @@ export function UnifiedMarketplace({
   const serverMatchedIds = useMemo(() => [...serverRowIds], [serverRowIds]);
   const guestGate = useGuestGate();
   const hasCloudMcp = cloudMcp !== null;
+  const needsYouSignInTargets = useMemo(
+    (): readonly AccountMcpConnectionTarget[] =>
+      (cloudMcp?.connections ?? []).map(
+        (connection): AccountMcpConnectionTarget =>
+          connectionTargetOf(
+            `mcp-local:${connection.serverKey}/${connection.configId}`,
+            curatedMcpServers.find(
+              (server): boolean => server.key === connection.serverKey,
+            ) ?? null,
+            connection,
+            connection.status === 'CONNECTED'
+              ? 'connected'
+              : connection.status === 'REAUTH_REQUIRED'
+                ? 'reauth_required'
+                : 'not_connected',
+          ),
+      ),
+    [cloudMcp?.connections, curatedMcpServers],
+  );
+  const needsYouSignIn = useAccountMcpConnectionStart(
+    needsYouSignInTargets,
+    refreshAccountConnections,
+    { cancelOnUnmount: true, startRequests: mcpStartRequests },
+  );
+  const [needsYouSignInAccount, setNeedsYouSignInAccount] = useState<{
+    scope: string;
+    connectionId: string;
+    /** The panel entry Sign in opened, and the start it owns. */
+    entryId: string;
+    targetKey: string;
+  } | null>(null);
+  const previousSignInScope = useRef({
+    scope: mcpScope,
+    targets: needsYouSignInTargets,
+  });
+  const {
+    cancelAuthorization: cancelNeedsYouSignIn,
+    detach: detachNeedsYouSignIn,
+    reset: resetNeedsYouSignIn,
+  } = needsYouSignIn;
+  // Only the panel Sign in opened, still showing that account, shares its
+  // start. Once no panel does (closed, moved to another entry, or a refresh
+  // removed the account), stop waiting on it: a late reply must not take
+  // the person into a sign-in they can no longer see.
+  const handsNeedsYouSignIn =
+    needsYouSignInAccount !== null &&
+    needsYouSignInAccount.scope === mcpScope &&
+    needsYouSignInAccount.entryId === mcpPanelEntry?.id &&
+    mcpPanelServer !== null &&
+    needsYouSignInAccount.connectionId === mcpPanelServer.connection?.id &&
+    cloudMcp !== null &&
+    !targetIsOpen;
+  const handedNeedsYouSignIn = useRef(handsNeedsYouSignIn);
+  useLayoutEffect((): void => {
+    const handed = handedNeedsYouSignIn.current;
+    handedNeedsYouSignIn.current = handsNeedsYouSignIn;
+    if (handed && !handsNeedsYouSignIn && needsYouSignInAccount !== null) {
+      detachNeedsYouSignIn(needsYouSignInAccount.targetKey);
+      // A token or client secret typed there and never submitted goes with
+      // the panel: the next Sign in must not send it.
+      resetNeedsYouSignIn(needsYouSignInAccount.targetKey);
+    }
+  }, [
+    handsNeedsYouSignIn,
+    needsYouSignInAccount,
+    detachNeedsYouSignIn,
+    resetNeedsYouSignIn,
+  ]);
+  useLayoutEffect((): void => {
+    const previous = previousSignInScope.current;
+    if (previous.scope !== mcpScope) {
+      for (const target of previous.targets) {
+        cancelNeedsYouSignIn(target.key);
+        resetNeedsYouSignIn(target.key);
+      }
+    }
+    previousSignInScope.current = {
+      scope: mcpScope,
+      targets: needsYouSignInTargets,
+    };
+  }, [
+    mcpScope,
+    needsYouSignInTargets,
+    cancelNeedsYouSignIn,
+    resetNeedsYouSignIn,
+  ]);
+  const openNeedsYouConnect = useCallback<McpNeedsYouHost['openConnect']>(
+    async (serverKey, desktopOnly): Promise<boolean | undefined> => {
+      if (!cloudMcp?.canConnect || cloudMcp.phase !== 'ready') return false;
+      let curated = curatedMcpServers.find(
+        (server): boolean => server.key === serverKey,
+      );
+      if (desktopOnly && (!curated || !curatedMcpDesktopOnly(curated))) {
+        const generation = detailSelectionGeneration.current;
+        const refreshed = await cloudMcp.refreshCuratedServers?.();
+        if (
+          !desktopOnly.isCurrent() ||
+          detailSelectionGeneration.current !== generation
+        )
+          return;
+        curated = refreshed?.find(
+          (server): boolean =>
+            server.key === serverKey && curatedMcpDesktopOnly(server),
+        );
+      }
+      // The list's own id for this connector, so the panel resolves the
+      // catalog entry with its integration and versions.
+      const id = unifiedEntryIdForRef({ type: 'curated-mcp', key: serverKey });
+      if (!curated || id === null) return false;
+      selectMcpPanelEntry({
+        id,
+        ref: { type: 'curated-mcp', key: serverKey },
+        name: curated.name,
+        serverKey,
+      });
+      return true;
+    },
+    [cloudMcp, curatedMcpServers, selectMcpPanelEntry],
+  );
+  const openNeedsYouAccount = useCallback(
+    (serverKey: string, connectionId: string): void => {
+      const connection = cloudMcp?.connections.find(
+        (row): boolean =>
+          row.id === connectionId && row.serverKey === serverKey,
+      );
+      if (!connection) return;
+      selectMcpPanelEntry({
+        id: `mcp-local:${serverKey}/${connection.configId}`,
+        ref: {
+          type: 'local-mcp',
+          serverId: serverKey,
+          configId: connection.configId,
+        },
+        name: connection.displayName,
+        serverKey,
+      });
+    },
+    [cloudMcp, selectMcpPanelEntry],
+  );
+  const mcpNeedsYou = useMcpNeedsYouHost({
+    catalog: cloudMcp,
+    deviceRows: desktopMcpRows,
+    openConnect: openNeedsYouConnect,
+    openAccount: openNeedsYouAccount,
+    signIn: (connectionId): void => {
+      const connection = cloudMcp?.connections.find(
+        (row): boolean => row.id === connectionId,
+      );
+      if (
+        !cloudMcp?.canConnect ||
+        cloudMcp.phase !== 'ready' ||
+        !connection ||
+        connection.enabled === false ||
+        connection.status !== 'REAUTH_REQUIRED'
+      )
+        return;
+      const curated = curatedMcpServers.find(
+        (server): boolean => server.key === connection.serverKey,
+      );
+      if (
+        connection.kind === 'CURATED' &&
+        (!curated || curatedMcpDesktopOnly(curated))
+      )
+        return;
+      const target = needsYouSignInTargets.find(
+        (candidate): boolean =>
+          candidate.serverKey === connection.serverKey &&
+          candidate.configId === connection.configId,
+      );
+      if (!target) return;
+      setNeedsYouSignInAccount({
+        scope: mcpScope,
+        connectionId,
+        entryId: `mcp-local:${connection.serverKey}/${connection.configId}`,
+        targetKey: target.key,
+      });
+      const signInState = needsYouSignIn.stateFor(target);
+      if (
+        signInState.canStart &&
+        !signInState.needsToken &&
+        !signInState.needsClient &&
+        !signInState.needsEndpoint &&
+        target.authMode !== 'BEARER' &&
+        target.connectionRequiresAuth !== false &&
+        !curated?.requiredConfigFields?.length
+      )
+        void needsYouSignIn.start(target);
+      openNeedsYouAccount(connection.serverKey, connectionId);
+    },
+  });
   const openEntry = useCallback(
     (entry: UnifiedPluginEntry) => {
       if (hasCloudMcp && opensMcpConnectionPanel(entry, mcpRows)) {
@@ -1789,9 +1996,10 @@ export function UnifiedMarketplace({
               ? findAccountMcpRow(mcpRows, ref.serverId, ref.configId)
                   ?.accountConnection?.serverKey
               : undefined;
-        setMcpPanelEntry({ id: entry.id, ref, name: entry.name, serverKey });
+        selectMcpPanelEntry({ id: entry.id, ref, name: entry.name, serverKey });
         return;
       }
+      detailSelectionGeneration.current += 1;
       // A curated template opens in its preview, as on desktop; reading its
       // content needs an account.
       if (entry.ref.type === 'curated-pipeline') {
@@ -1820,6 +2028,7 @@ export function UnifiedMarketplace({
       hasCloudMcp,
       mcpRows,
       router,
+      selectMcpPanelEntry,
       setConnectorPanelName,
       setCuratedPreviewKey,
       setCuratedPreviewMounted,
@@ -2376,6 +2585,7 @@ export function UnifiedMarketplace({
               )}
               <div className="pt-4" data-testid="plugins-results-scroll">
                 <CustomizeTabSections
+                  mcpNeedsYou={!guest && hasCloudMcp ? mcpNeedsYou : undefined}
                   brandName={brand.displayName}
                   ownershipAvailable={viewerId !== null}
                   renderSharedActions={renderSharedActions}
@@ -2560,10 +2770,11 @@ export function UnifiedMarketplace({
           }
           startRequests={mcpStartRequests}
           server={mcpPanelServer}
+          signIn={handsNeedsYouSignIn ? needsYouSignIn : undefined}
           desktopName={inventory?.device?.clientName ?? null}
           canConnect={cloudMcp.canConnect}
           onRefresh={cloudMcp.refreshConnections}
-          onClose={(): void => setMcpPanelEntry(null)}
+          onClose={(): void => selectMcpPanelEntry(null)}
           workspaces={mcpWorkspaces}
           versions={
             discoveryEnabled && selectedMcpEntry ? (

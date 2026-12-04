@@ -23,7 +23,11 @@ const log = loggerFor('capability-setup/routes');
 
 export const NO_STORE = { 'cache-control': 'private, no-store' };
 
-function errorBody(status: number, error: string, code?: string): Response {
+export function errorBody(
+  status: number,
+  error: string,
+  code?: string,
+): Response {
   return Response.json(code === undefined ? { error } : { error, code }, {
     status,
     headers: NO_STORE,

@@ -218,6 +218,12 @@ export interface LlmProviderUsageLimitBannerState {
    * copy and to schedule auto-revert of session-scoped AI Credits routing.
    */
   resetsAt?: number;
+  /**
+   * The user turn whose run hit this limit: main's identity for the
+   * interruption (CAN-8555). Main stamps it when it commits the provider
+   * event; notices saved before that have none.
+   */
+  interruptedTurnId?: string;
 }
 
 /** Persisted per-tab metadata for a marked AI Credits billing-source failure. */

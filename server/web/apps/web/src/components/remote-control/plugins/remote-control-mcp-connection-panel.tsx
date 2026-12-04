@@ -9,6 +9,7 @@ import {
 import { Fact, FactList } from '@canopy/ui-shared/components';
 
 import {
+  useEffect,
   useMemo,
   useState,
   useSyncExternalStore,
@@ -250,7 +251,7 @@ function hasLiveConnection(
   return connection !== null && connection.status !== 'DISCONNECTED';
 }
 
-function connectionTargetOf(
+export function connectionTargetOf(
   key: string,
   curated: CuratedMcpServerEntry | null,
   connection: AccountMcpConnection | null,
@@ -530,6 +531,7 @@ const noPendingAdd = (): boolean => false;
 
 interface RemoteControlMcpConnectionPanelProps {
   versions?: ReactNode;
+  signIn?: AccountMcpConnectionStart;
   startRequests?: AccountMcpStartRequests;
   shareAction?: MarketplaceShareAction;
   server: RemoteControlMcpPanelServer;
@@ -574,6 +576,11 @@ export function RemoteControlMcpConnectionPanel(
       key={`${server.key}:${selectedId ?? 'primary'}`}
       {...props}
       server={server}
+      signIn={
+        server.connection?.id === props.server.connection?.id
+          ? props.signIn
+          : undefined
+      }
       onSelectAccount={setSelectedId}
     />
   );
@@ -589,6 +596,7 @@ function RemoteControlMcpConnectionDetail({
   workspaces = [],
   versions,
   startRequests,
+  signIn,
   onSelectAccount,
 }: RemoteControlMcpConnectionPanelProps & {
   /** Shows another of the person's accounts in this panel. */
@@ -611,11 +619,19 @@ function RemoteControlMcpConnectionDetail({
     [target],
   );
   const disconnecting = useMcpPanelDisconnect(connection?.id, onRefresh);
-  const start = useAccountMcpConnectionStart(targets, onRefresh, {
+  const ownedStart = useAccountMcpConnectionStart(targets, onRefresh, {
     onAttemptStarted: disconnecting.clearError,
     cancelOnUnmount: startRequests !== undefined,
     startRequests,
   });
+  const start = signIn ?? ownedStart;
+  const resetInjectedSignIn = signIn?.reset;
+  useEffect(
+    () => (): void => {
+      resetInjectedSignIn?.(target.key);
+    },
+    [resetInjectedSignIn, target.key],
+  );
   const signsIn =
     canConnect && state !== 'desktop_only' && state !== 'connected';
   const rowState = start.stateFor(target);

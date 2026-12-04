@@ -751,7 +751,7 @@ async function openDownload(
   session: WebCoreSession,
   params: WorkerArtifactDownloadOpenParams,
 ) {
-  const { kind, itemId } = parseArtifactId(params.artifactId);
+  const { kind, itemId } = parseDownloadId(params.artifactId);
   const ownerId = scopedOwner(session, kind, params.scope);
   // The ids become route segments: only UUIDs reach them.
   if (
@@ -765,9 +765,9 @@ async function openDownload(
   // shortcut: returns the cookie-authenticated content route, so only a browser with the web session can fetch it; other clients read bytes with worker.artifact.download.read, or mint a signed URL if streaming them matters
   return {
     contentPath:
-      kind === 'attachment'
-        ? `/cloud/chats/${encodeURIComponent(ownerId)}/attachments/${itemId}/content`
-        : `/cloud/workspaces/${encodeURIComponent(ownerId)}/files/${itemId}/content`,
+      kind === 'workspace-file'
+        ? `/cloud/workspaces/${encodeURIComponent(ownerId)}/files/${itemId}/content`
+        : `/cloud/chats/${encodeURIComponent(ownerId)}/${kind === 'attachment' ? 'attachments' : 'deliverables'}/${itemId}/content`,
   };
 }
 

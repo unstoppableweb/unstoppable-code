@@ -185,6 +185,7 @@ export {
   parseChatWatcherFiredInfo,
   parseChatAgentSentInfo,
   parseSteeringCapabilities,
+  isDeliveryEditToken,
 } from './input-delivery';
 import {
   parseChatWatcherFiredInfo,
@@ -2230,6 +2231,11 @@ export interface RemoteControlChatInputDeliveryPayload extends RemoteControlChat
   rowRevision: number;
   action: ChatInputDeliveryAction;
   text?: string;
+  /**
+   * The edit session this browser's Edit opened (CAN-8815), sent only to a
+   * host at `DELIVERY_EDIT_TOKEN_PROTOCOL_VERSION` (31) or later.
+   */
+  editToken?: string;
 }
 
 export interface RemoteControlChatQueueEditPayload extends RemoteControlChatQueueEntryPayload {
@@ -8059,6 +8065,42 @@ export interface RemoteControlChatModsSkippedData {
 }
 
 /**
+ * Payload data carried inside a {@link RemoteControlChatPart} with
+ * `kind: 'voice_turn'`: one side of a saved voice mode turn (CAN-8468), what
+ * the person said or the voice agent's spoken reply. Mirrors the desktop
+ * transcript's `voice_turn` block, which rides a `system` message.
+ */
+export interface RemoteControlChatVoiceTurnData {
+  /** `user`: what the person said. `agent`: the voice agent's reply. */
+  speaker: 'user' | 'agent';
+  text: string;
+  /** Epoch ms when the turn was saved. */
+  occurredAt: number;
+}
+
+/** A `voice_turn` part's data, or undefined when it is malformed. */
+export function readRemoteControlChatVoiceTurn(
+  data: unknown,
+): RemoteControlChatVoiceTurnData | undefined {
+  if (typeof data !== 'object' || data === null) return undefined;
+  const speaker = 'speaker' in data ? data.speaker : undefined;
+  const text = 'text' in data ? data.text : undefined;
+  const occurredAt = 'occurredAt' in data ? data.occurredAt : undefined;
+  if (
+    (speaker !== 'user' && speaker !== 'agent') ||
+    typeof text !== 'string' ||
+    text.trim().length === 0
+  ) {
+    return undefined;
+  }
+  return {
+    speaker,
+    text,
+    occurredAt: typeof occurredAt === 'number' ? occurredAt : 0,
+  };
+}
+
+/**
  * Auto-routing attribution carried on a `turn_timer` part's `data`, alongside
  * its timing fields: the model Auto picked for that turn. Producers stamp it
  * only on routed turns, so renderers show the "Picked by model routing" chip the
@@ -8133,7 +8175,8 @@ export interface RemoteControlChatPart {
     | 'prompt_source'
     | 'compaction'
     | 'account_switch'
-    | 'mods_skipped';
+    | 'mods_skipped'
+    | 'voice_turn';
   /** Free-form per-part data; shape depends on `kind`. */
   data?: unknown;
   /**
@@ -8237,6 +8280,79 @@ export function readTurnOutcomeCounts(
     interrupted: 'interrupted' in value ? value.interrupted : 0,
   };
   return isTurnOutcomeCounts(normalized) ? normalized : undefined;
+}
+
+/**
+ * What a counted step does, for matching an errored step with a later
+ * retry: the tool, plus the action type for an app action call
+ * (`{ action: { type } }`), so a failed `bots.propose` is matched only by
+ * another `bots.propose`.
+ */
+export function turnStepKind(toolName: string, input: unknown): string {
+  let parsed = input;
+  if (typeof input === 'string') {
+    try {
+      parsed = JSON.parse(input);
+    } catch {
+      return toolName;
+    }
+  }
+  const action =
+    typeof parsed === 'object' && parsed !== null && 'action' in parsed
+      ? parsed.action
+      : undefined;
+  const type =
+    typeof action === 'object' && action !== null && 'type' in action
+      ? action.type
+      : undefined;
+  return typeof type === 'string' ? `${toolName}\u0000${type}` : toolName;
+}
+
+/** One counted step, in transcript order, for {@link countRecoveredTurnFailures}. */
+export interface TurnRecoveryStep {
+  kind: string;
+  outcome: keyof TurnOutcomeCounts | undefined;
+  /** Whether a result arrived; with no outcome, the step succeeded. */
+  answered: boolean;
+}
+
+/**
+ * How many errored steps the agent recovered from: an errored step is
+ * recovered when a later step of the same kind in the turn succeeded. A
+ * later error, block or interruption is not a success.
+ */
+export function countRecoveredTurnFailures(
+  steps: Iterable<TurnRecoveryStep>,
+): number {
+  const pending = new Map<string, number>();
+  let recovered = 0;
+  for (const step of steps) {
+    if (step.outcome === 'failed') {
+      pending.set(step.kind, (pending.get(step.kind) ?? 0) + 1);
+    } else if (step.outcome === undefined && step.answered) {
+      recovered += pending.get(step.kind) ?? 0;
+      pending.delete(step.kind);
+    }
+  }
+  return recovered;
+}
+
+/**
+ * A stored or received recovered-error count, kept only when it is a
+ * positive safe integer no larger than the turn's errors. Older summaries
+ * have none and show the plain error count.
+ */
+export function readRecoveredTurnFailures(
+  value: unknown,
+  outcomes: TurnOutcomeCounts | undefined,
+): number | undefined {
+  return typeof value === 'number' &&
+    Number.isSafeInteger(value) &&
+    value > 0 &&
+    outcomes !== undefined &&
+    value <= outcomes.failed
+    ? value
+    : undefined;
 }
 
 /**

@@ -1,3 +1,4 @@
+import type { Prisma } from '../../../generated/client';
 import { prisma } from '@/lib/prisma';
 
 /**
@@ -39,6 +40,7 @@ async function resolveOrgProfileOverridesCore<K extends number | string>(
     user: { id: { in: number[] } } | { externalId: { in: string[] } };
   },
   keyOf: (row: { userId: number; user: { externalId: string } }) => K,
+  db: Prisma.TransactionClient = prisma,
 ): Promise<Map<K, EffectiveProfile>> {
   const result = new Map<K, EffectiveProfile>();
   const uniqueIds = [...new Set(userIds)];
@@ -46,7 +48,7 @@ async function resolveOrgProfileOverridesCore<K extends number | string>(
     return result;
   }
 
-  const memberships = await prisma.organizationUser.findMany({
+  const memberships = await db.organizationUser.findMany({
     where: memberWhere(uniqueIds),
     select: {
       userId: true,
@@ -74,6 +76,7 @@ async function resolveOrgProfileOverridesCore<K extends number | string>(
 export async function resolveOrgProfileOverrides(
   organizationId: number,
   userInternalIds: readonly number[],
+  db: Prisma.TransactionClient = prisma,
 ): Promise<Map<number, EffectiveProfile>> {
   // `resolveOrgProfileOverridesCore` already de-dupes the id list, so this
   // wrapper passes `userInternalIds` through directly without a second `Set`.
@@ -85,6 +88,7 @@ export async function resolveOrgProfileOverrides(
       user: { id: { in: uniqueIds } },
     }),
     (row) => row.userId,
+    db,
   );
 }
 
@@ -148,6 +152,7 @@ export async function applyOrgNameOverridesByOwningOrg<T>(
   getOwningOrgId: (record: T) => number | null,
   getUserId: (record: T) => number,
   setName: (record: T, name: string) => void,
+  db: Prisma.TransactionClient = prisma,
 ): Promise<void> {
   const userIdsByOrg = new Map<number, number[]>();
   for (const record of records) {
@@ -171,7 +176,7 @@ export async function applyOrgNameOverridesByOwningOrg<T>(
     [...userIdsByOrg.entries()].map(async ([orgId, userIds]) => {
       overridesByOrg.set(
         orgId,
-        await resolveOrgProfileOverrides(orgId, userIds),
+        await resolveOrgProfileOverrides(orgId, userIds, db),
       );
     }),
   );

@@ -1,12 +1,13 @@
 // ---------------------------------------------------------------------------
 // Cloud chat transcripts over the web core (CAN-4157): `core.chat.transcript.page`.
 //
-// The primary transcript, read from the cloud v2 snapshot, the same read
-// `GET /api/cloud/chats/[chatId]/conversation` serves. The catalog pages the
-// primary transcript by position, and a cloud chat counts positions in Core's
-// rows (REG-3112): `before` and `totalMessages` count Core's root rows by seq
-// from the oldest, its queued and running turns' rows included, not the
-// messages a page shows, so positions only append and each page is one
+// The primary transcript, read from the cloud v2 snapshot: the read the removed
+// `GET /api/cloud/chats/[chatId]/conversation` served, now served only here.
+// The catalog pages the primary transcript by position, and a cloud chat
+// counts positions in Core's rows (REG-3112): `before` and `totalMessages`
+// count Core's root rows by seq from the oldest, its queued and running
+// turns' rows included, not the messages a page shows, so positions only
+// append and each page is one
 // snapshot read of its window. A delegation target reads the delegate's
 // own chat (CAN-6492): the parent's owner pages it by an opaque cursor, the
 // whole child chat rather than one run of it. The turn view and archives are

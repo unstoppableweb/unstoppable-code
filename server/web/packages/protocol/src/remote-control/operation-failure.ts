@@ -15,6 +15,14 @@ export const RemoteOperationFailureSchema = z.object({
   }),
 });
 
+/**
+ * The refresh resource a controlling desktop names for after_refresh advice
+ * from a paired computer (CAN-8569 part 3b-1). The session never carries the
+ * host's own resource, so a refresh means rereading what this window shows
+ * from that computer. Advice from this computer keeps its own resource.
+ */
+export const PAIRED_SESSION_REFRESH_RESOURCE = 'remote-control.paired-session';
+
 export type RemoteOperationFailure = z.output<
   typeof RemoteOperationFailureSchema
 >;

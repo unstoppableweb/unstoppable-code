@@ -24,7 +24,7 @@ export interface CloudWorkspaceInvocableInventory {
  * in `data` marks rows that must be enabled before insertion, and promoted
  * rows have no section.
  *
- * With a web core connection (canopy-web-core-client, CAN-6093) it reads
+ * With a web core connection (CAN-6093) it reads
  * `core.catalog.invocables.list`, which answers the route's body.
  */
 export async function fetchCloudInvocables(

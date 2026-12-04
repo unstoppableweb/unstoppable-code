@@ -152,10 +152,8 @@ export function cloudAgentSentForDisplay(
  * `cloud:<uuid>`, because those ids must satisfy the desktop's `[a-z0-9-]`
  * rule. Every id this module emits is `cloud:`-prefixed, so a bare id used
  * verbatim addresses a chat no summary carries: the tab's optimistic echo lands
- * in a bucket no tab renders, and `attachStream` opens a SECOND EventSource on
- * the same Core session (the client keys streams by local chat id, so the two
- * cannot collapse). Everything crossing this boundary from the shell goes
- * through here.
+ * in a bucket no tab renders. Everything crossing this boundary from the shell
+ * goes through here.
  */
 export function toCloudChatLocalId(chatId: string): string {
   return chatId.startsWith(CLOUD_ID_PREFIX) ? chatId : cloudChatLocalId(chatId);

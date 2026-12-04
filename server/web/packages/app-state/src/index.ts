@@ -22,6 +22,7 @@ export * from './chat/chat-repair';
 export {
   computeIncrementalTurnGroups,
   computeRemoteControlTurnOutcomes,
+  countRemoteControlRecoveredFailures,
   createEmptyTurnGroupCache,
   getRemoteControlTurnOutcomeSteps,
   hasLiveTurnTimer,

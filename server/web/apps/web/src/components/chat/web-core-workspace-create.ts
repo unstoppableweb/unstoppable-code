@@ -1,7 +1,7 @@
 // ---------------------------------------------------------------------------
 // Project create over the web core (CAN-6093).
 //
-// With `canopy-web-core-client` on and a connection that advertises
+// With the web core client on and a connection that advertises
 // `core.workspace.create` revision 2, the Cowork, template and repository
 // creates go as `core.workspace.create` under the caller's project id claim
 // (REST's `externalId`), so a retry under any key answers the same project.

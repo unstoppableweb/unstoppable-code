@@ -14,7 +14,7 @@ import {
   hidesCloudSidebarLeg,
 } from '../use-cloud-workspaces';
 
-// A web core reconnect's reload (CAN-6278), with canopy-web-core-client on:
+// A web core reconnect's reload (CAN-6278), with the web core client on:
 // it re-reads the listing and the open chats, and holds every other chat on
 // its last transcript, not authoritative, until it is opened. Any other
 // reload folded into it reads every chat, as before. Every read discovers the
@@ -26,8 +26,6 @@ const messagesOf = new Map<string, CoreMessage[]>();
 const pendingReads = new Map<string, Promise<Response>>();
 /** The protocol REST discovery answers for a chat; v1 when unset. */
 const discoveredProtocolOf = new Map<string, 1 | 2>();
-/** A chat whose bootstrap reports a turn streaming on another client. */
-const activeStreamOf = new Map<string, string>();
 jest.mock('@/lib/backend-api/base', () => ({
   fetchBackendUrl: (path: string): Promise<Response> => {
     reads.push(path);
@@ -47,12 +45,8 @@ jest.mock('@/lib/backend-api/base', () => ({
     const chatId = /\/cloud\/chats\/([^/]+)\/messages$/.exec(path)?.[1] ?? '';
     const pending = pendingReads.get(chatId);
     if (pending !== undefined) return pending;
-    const after = activeStreamOf.get(chatId);
     return Promise.resolve(
-      Response.json({
-        messages: messagesOf.get(chatId) ?? [],
-        ...(after === undefined ? {} : { activeStream: { after } }),
-      }),
+      Response.json({ messages: messagesOf.get(chatId) ?? [] }),
     );
   },
 }));
@@ -107,12 +101,12 @@ const shell = {
   realtimeStream: false,
 };
 
-/** The last full bootstrap: every chat read, one with a live stream. */
+/** The last full bootstrap: every chat read. */
 async function fullBootstrap(): Promise<
   Awaited<ReturnType<typeof fetchBootstrapTranscripts>>
 > {
   for (const id of ['open', 'held', 'other']) discoveredProtocolOf.set(id, 2);
-  const data = await fetchBootstrapTranscripts(
+  return fetchBootstrapTranscripts(
     shell,
     null,
     new AbortController().signal,
@@ -120,10 +114,6 @@ async function fullBootstrap(): Promise<
     shell.workspaces,
     { selectedChatId: 'open' },
   );
-  return {
-    ...data,
-    activeStreamsByChat: { held: 'cursor-before-the-outage' },
-  };
 }
 
 beforeEach(() => {
@@ -131,14 +121,12 @@ beforeEach(() => {
   messagesOf.clear();
   pendingReads.clear();
   discoveredProtocolOf.clear();
-  activeStreamOf.clear();
 });
 
 describe("the chat list names each chat's protocol (CAN-6744)", () => {
   /** A full bootstrap of `chats`, recording each protocol it reports. */
   async function bootstrapOf(
     chats: readonly CloudChatSummary[],
-    refusedListedV2: readonly string[] = [],
     trustListedProtocol = true,
   ) {
     const reported: [string, 1 | 2][] = [];
@@ -152,7 +140,6 @@ describe("the chat list names each chat's protocol (CAN-6744)", () => {
       {
         selectedChatId: chats[0]?.externalId,
         trustListedProtocol,
-        refusedListedV2: new Set(refusedListedV2),
         onProtocolDiscovered: (chatId, version) =>
           reported.push([chatId, version]),
       },
@@ -167,7 +154,6 @@ describe("the chat list names each chat's protocol (CAN-6744)", () => {
         { ...chat('v2'), protocolVersion: 2 },
         { ...chat('v1'), protocolVersion: 1 },
       ],
-      [],
       false,
     );
     expect(reads.filter((path) => path.endsWith('/discovery')).sort()).toEqual([
@@ -175,18 +161,6 @@ describe("the chat list names each chat's protocol (CAN-6744)", () => {
       '/cloud/chats/v2/conversation/discovery',
     ]);
     expect(data.v2ChatsByExternalId).toEqual({ v2: true });
-  });
-
-  it('discovers a chat whose listed v2 Core refused, and reads no v1 transcript', async () => {
-    messagesOf.set('refused', [message('refused-1', 'kept on v1')]);
-    const { data, reported } = await bootstrapOf(
-      [{ ...chat('refused'), protocolVersion: 2 }],
-      ['refused'],
-    );
-    expect(reads).toEqual(['/cloud/chats/refused/conversation/discovery']);
-    expect(data.v2ChatsByExternalId).toEqual({});
-    expect(data.messagesByChat.refused).toEqual([]);
-    expect(reported).toEqual([['refused', 1]]);
   });
 
   it('takes each chat protocol from the list, with no discovery read', async () => {
@@ -219,8 +193,6 @@ describe('v1 chats are read-only on the web (CAN-7747)', () => {
   async function bootstrapOf() {
     const reported: [string, 1 | 2][] = [];
     messagesOf.set('legacy', [message('legacy-1', 'an older turn')]);
-    // A v1 turn another client started before this page loaded.
-    activeStreamOf.set('legacy', 'cursor-elsewhere');
     const listed = {
       ...shell,
       workspaces: [{ ...workspace, chats: [chat('legacy')] }],
@@ -246,10 +218,6 @@ describe('v1 chats are read-only on the web (CAN-7747)', () => {
     expect(reads).toEqual(['/cloud/chats/legacy/conversation/discovery']);
     expect(data.messagesByChat.legacy).toEqual([]);
     expect(data.v2ChatsByExternalId).toEqual({});
-    // Read-only: no stream is resumed, so none is marked live to block
-    // archive or delete with nothing to clear it.
-    expect(data.activeStreamsByChat).toEqual({});
-    expect(data.unknownStreamLivenessByChat).toEqual({});
   });
 });
 
@@ -279,13 +247,8 @@ describe('web core reconnect reload (CAN-6278)', () => {
       other: true,
     });
     expect(data.unreadByChat).toEqual({ held: true, other: true });
-    // Held, not authoritative: no stream to resume, liveness unknown.
+    // Held, not authoritative.
     expect(data.degradedBootstrapByChat).toEqual({ held: true, other: true });
-    expect(data.unknownStreamLivenessByChat).toEqual({
-      held: true,
-      other: true,
-    });
-    expect(data.activeStreamsByChat).toEqual({});
   });
 
   // Messages sent while offline reach an opened held chat through its own
@@ -324,7 +287,6 @@ describe('web core reconnect reload (CAN-6278)', () => {
     expect(settled.held?.v2ChatsByExternalId.held).toBe(true);
     expect(settled.held?.degradedBootstrapByChat.held).toBeUndefined();
     expect(settled.held?.unreadByChat.held).toBeUndefined();
-    expect(settled.held?.unknownStreamLivenessByChat.held).toBeUndefined();
   });
 
   it('keeps a held chat held while its read is in flight, and after it fails', async () => {
@@ -363,7 +325,6 @@ describe('web core reconnect reload (CAN-6278)', () => {
     await new Promise((resolve) => setTimeout(resolve, 0));
     // A sibling settles while the held chat's read is still in flight.
     expect(settled.other?.degradedBootstrapByChat.held).toBe(true);
-    expect(settled.other?.unknownStreamLivenessByChat.held).toBe(true);
     expect(settled.other?.unreadByChat.held).toBe(true);
     failRead(new Error('offline again'));
     await new Promise((resolve) => setTimeout(resolve, 0));
@@ -374,7 +335,6 @@ describe('web core reconnect reload (CAN-6278)', () => {
       '/cloud/chats/held/conversation/discovery',
     ]);
     expect(settled.held?.degradedBootstrapByChat.held).toBe(true);
-    expect(settled.held?.unknownStreamLivenessByChat.held).toBe(true);
     expect(settled.held?.unreadByChat.held).toBe(true);
     await done;
   });

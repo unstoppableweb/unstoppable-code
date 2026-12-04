@@ -15,6 +15,7 @@ import {
   RemoteTransportDisconnectedError,
   SecretRequestSettleResultSchema,
   type BrowserRemoteIpcTransport,
+  type RemoteOperationFailure,
   type RemoteSurface,
   type SecretRequestSettleParams,
   type SecretRequestSettleResult,
@@ -47,10 +48,13 @@ export {
 
 export class DirectControlError extends Error {
   readonly code: string | undefined;
+  /** The host's curated advice, read by `readRemoteOperationFailure`. */
+  readonly operationFailure: RemoteOperationFailure | undefined;
   constructor(error: DirectError) {
     super(error.message);
     this.name = error.name;
     this.code = error.code;
+    this.operationFailure = error.operationFailure;
   }
 }
 

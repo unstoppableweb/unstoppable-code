@@ -260,9 +260,19 @@ const logger = loggerFor('cloud-service');
 import {
   CloudNotFoundError,
   CloudLifecycleConflictError,
+  CloudMcpAccountRefError,
+  CloudMcpAccountUnusableError,
   CloudWorkspaceDefaultsConflictError,
+  CloudWorkspaceDefaultsLimitError,
   WORKSPACE_DEFAULTS_CONFLICT_CODES,
 } from './cloud-errors';
+import { lockPersonalConnection } from '@/lib/mcp-connections/connection-lock';
+import { connectionBrandListsServer } from '@/lib/capabilities/connection-brand-eligibility';
+import { missingCloudUsableCuratedMcpKeys } from '@/lib/curated-mcp/catalog-service';
+import {
+  decideWorkspaceMcpAccountAdd,
+  type WorkspaceMcpAccountAddSkip,
+} from './workspace-mcp-account-add';
 import {
   CloudGuestModelSelectionError,
   CloudModelLockedError,
@@ -1071,6 +1081,11 @@ export interface CloudWorkspaceSettings {
    * `expectedDefaultPluginSelectionsRevision` so a concurrent change is
    * refused instead of overwritten.
    */
+  /**
+   * Stored defaults this read couldn't parse, served as null above: they may
+   * hold choices, so a guarded add (CAN-8460) leaves the project alone.
+   */
+  readonly defaultPluginSelectionsUnreadable?: true;
   readonly defaultPluginSelectionsRevision: number;
   readonly starterPrompts?: readonly WorkspaceTemplateStarterPrompt[] | null;
   readonly startPage?: ProjectStartPage | null;
@@ -9690,6 +9705,10 @@ function toWorkspaceSettings(
       workspace.externalId,
       workspace.defaultPluginSelections,
     ),
+    ...(workspace.defaultPluginSelections !== null &&
+    !parsePluginSelectionsInput(workspace.defaultPluginSelections).ok
+      ? { defaultPluginSelectionsUnreadable: true as const }
+      : {}),
     defaultPluginSelectionsRevision:
       workspace.defaultPluginSelectionsRevision ?? 0,
     starterPrompts: storedStarterPrompts(
@@ -10709,6 +10728,165 @@ export async function pruneWorkspaceDefaultPluginSelections(
     }
     throw error;
   }
+}
+
+export type { WorkspaceMcpAccountAddSkip } from './workspace-mcp-account-add';
+
+/**
+ * Whether a curated connection of the caller's is usable under the request's
+ * brand, as chats load it (REG-3042): the request's brand must list the
+ * server for cloud use, and the brand it was made under must still list it.
+ * Other connections, and none, pass here; the guarded add
+ * checks ownership and state under its locks. Runs on the root client before
+ * that transaction, since a catalog cache miss reads the database too.
+ */
+export async function mcpAccountBrandUsable(
+  userId: number,
+  ref: { readonly serverId: string; readonly configId: string },
+  brandExternalId: string,
+): Promise<boolean> {
+  const connection = await prisma.mcpConnection.findUnique({
+    where: {
+      userId_serverKey_configId: {
+        userId,
+        serverKey: ref.serverId,
+        configId: ref.configId,
+      },
+    },
+    select: { kind: true, brand: { select: { key: true } } },
+  });
+  if (connection === null || connection.kind !== 'CURATED') return true;
+  // Cloud chats leave out a curated server the request's brand no longer
+  // lists, or lists for desktop only, whichever brand made the connection.
+  if (
+    (
+      await missingCloudUsableCuratedMcpKeys(brandExternalId, [ref.serverId])
+    ).has(ref.serverId)
+  )
+    return false;
+  return connectionBrandListsServer(
+    connection.brand?.key ?? null,
+    brandExternalId,
+    ref.serverId,
+  );
+}
+
+/**
+ * Turn on one of the person's own accounts of a connector in a cloud
+ * workspace's default plugins, only where none of their accounts of it is
+ * chosen yet (CAN-8460, Use here), inside the caller's transaction so a keyed
+ * caller commits the write and its receipt together. The account is checked
+ * under its connection lock, which its removal takes before pruning its refs,
+ * and then the owner, the stored defaults and the guard under the workspace
+ * lock, in removal's order. A skip writes nothing: the defaults and their
+ * revision stay as they are. Refuses `CloudNotFoundError` for a workspace
+ * that isn't the caller's, `CloudMcpAccountRefError` when `ref` isn't one of
+ * the caller's own connections of the server, and
+ * `CloudWorkspaceDefaultsLimitError` when the defaults would no longer read
+ * back (their refs are at the limit).
+ */
+export async function addWorkspaceMcpAccount(
+  tx: Prisma.TransactionClient,
+  userId: number,
+  workspaceExternalId: string,
+  input: {
+    readonly ref: { readonly serverId: string; readonly configId: string };
+    readonly replaceConfigIds: readonly string[];
+    readonly onlyIfNoneSelected: boolean;
+    /** The organization the caller read the recommendation for. */
+    readonly expectedOrganizationId?: string;
+  },
+): Promise<{
+  readonly written: boolean;
+  readonly skipped?: WorkspaceMcpAccountAddSkip;
+}> {
+  await lockPersonalConnection(tx, {
+    userId,
+    serverKey: input.ref.serverId,
+    configId: input.ref.configId,
+  });
+  // The row lock too: a disconnect updates the row without the advisory
+  // lock, so it lands before this read or waits for this transaction.
+  await tx.$queryRaw`SELECT id FROM mcp_connections WHERE user_id = ${userId} AND server_key = ${input.ref.serverId} AND config_id = ${input.ref.configId} FOR UPDATE`;
+  const connection = await tx.mcpConnection.findUnique({
+    where: {
+      userId_serverKey_configId: {
+        userId,
+        serverKey: input.ref.serverId,
+        configId: input.ref.configId,
+      },
+    },
+    select: { ownerType: true, enabled: true, status: true },
+  });
+  // Only the caller's own account of the server: Use here never picks
+  // someone else's account or an organization's connection.
+  if (connection === null || connection.ownerType !== 'USER')
+    throw new CloudMcpAccountRefError();
+  // Turned off or signed out since the page read it: chats would skip it,
+  // so the member fixes the account first and nothing is written.
+  if (!connection.enabled || connection.status !== 'CONNECTED')
+    throw new CloudMcpAccountUnusableError();
+  // Read through the transaction, never the root client, which may need the
+  // connection this transaction holds.
+  const workspace = isUuid(workspaceExternalId)
+    ? await tx.cloudWorkspace.findUnique({
+        where: { externalId: workspaceExternalId },
+        select: { id: true },
+      })
+    : null;
+  if (workspace === null) throw new CloudNotFoundError('workspace not found');
+  await lockCloudWorkspace(tx, workspace.id);
+  const current = await tx.cloudWorkspace.findUnique({
+    where: { id: workspace.id },
+    select: {
+      externalId: true,
+      archivedAt: true,
+      purgedAt: true,
+      defaultPluginSelections: true,
+      account: { select: { userId: true } },
+      ownerOrganization: { select: { externalId: true } },
+    },
+  });
+  if (
+    current === null ||
+    current.archivedAt !== null ||
+    current.purgedAt !== null ||
+    current.account.userId !== userId
+  )
+    throw new CloudNotFoundError('workspace not found');
+  // A member removed from the owner organization no longer acts for it, even
+  // before the workspace is archived: the organization isn't theirs to serve.
+  if (
+    current.ownerOrganization !== null &&
+    (await liveOrganizationMembershipId(tx, userId, {
+      externalId: current.ownerOrganization.externalId,
+    })) === null
+  )
+    return { written: false, skipped: 'ownerChanged' };
+  const decision = decideWorkspaceMcpAccountAdd(
+    {
+      previous: storedPluginSelections(
+        current.externalId,
+        current.defaultPluginSelections,
+      ),
+      storedValuePresent: current.defaultPluginSelections !== null,
+      ownerOrganizationId: current.ownerOrganization?.externalId ?? null,
+    },
+    input,
+  );
+  if (decision.kind === 'skip')
+    return { written: false, skipped: decision.skipped };
+  if (decision.kind === 'unchanged') return { written: false };
+  const { next } = decision;
+  // What is stored must read back: past the parser's limits the whole set
+  // would become unreadable, so refuse instead of writing it.
+  if (!parsePluginSelectionsInput(toStorablePluginSelections(next)).ok)
+    throw new CloudWorkspaceDefaultsLimitError();
+  await writeWorkspacePluginDefaults(tx, workspace.id, {
+    combineBarrier: true,
+    next: () => next,
+  });
+  return { written: true };
 }
 
 /** An `mcpServerRefs` entry. */

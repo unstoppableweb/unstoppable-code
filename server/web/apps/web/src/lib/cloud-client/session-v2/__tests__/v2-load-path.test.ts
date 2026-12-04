@@ -11,33 +11,36 @@ import {
   reduceConversationV2,
 } from '@/lib/cloud-client/session-v2/reducer';
 import {
+  CONVERSATION_NOT_LOADED,
   createConversationV2Store,
+  type ConversationQueueRoute,
   type ConversationV2WebCoreSession,
 } from '@/lib/cloud-client/session-v2/store';
 import {
+  CONVERSATION_OFFLINE,
+  CONVERSATION_TOO_LARGE,
   createConversationHostBindingResource,
   type WebCoreBindingConversation,
+  type WebCoreConversationPage,
 } from '@/lib/cloud-client/session-v2/host-binding';
 import type { ConversationHostAdapter } from '@/lib/cloud-client/conversation-host-binding';
+import { conversationHistoryNotice } from '@/components/chat/conversation-history-notice';
 import {
   CONVERSATION_DELIVERY_UNSAVED,
   holdsConversationBinding,
 } from '@/lib/cloud-client/session-v2/send-failure-notices';
-import {
-  parseConversationHistoryPage,
-  parseConversationSnapshot,
-} from '@/lib/cloud/conversation-v2-wire';
+import { parseConversationSnapshot } from '@/lib/cloud/conversation-v2-wire';
 import {
   ConversationTransportError,
   type ConversationBinding,
 } from '@/lib/cloud-client/transport/conversation-v2-transport-contract';
-import { type ConversationV2Transport } from '@/lib/cloud-client/transport/conversation-v2-transport';
 
 // CAN-6863: an open v2 chat's first load. The snapshot read leaves while the
 // cache read is still out, and the cache is applied before the answer, so a
 // cache read that lands late never replaces the network state. One page
 // shares one persistence: an account generation activates once, and a
-// generation revoked after that is still refused.
+// generation revoked after that is still refused. CAN-6924: every read is
+// the thread's or a page over the web core, and none goes over REST.
 
 const ACCOUNT = 'account-1';
 const GENERATION = 'generation-1';
@@ -59,6 +62,44 @@ function leased(indexedDB: IDBFactory): ConversationV2Persistence {
   ).lease();
   lease.acquire();
   return lease;
+}
+
+/** A page the web core refuses as over its ceiling (CAN-6924). */
+const TOO_LARGE = Symbol('too large');
+/** A page whose read throws an untyped error before it answers (CAN-6924). */
+const UNTYPED = Symbol('untyped');
+
+/** The REST conversation reads and stream the web no longer has (CAN-6924). */
+const REST_CONVERSATION =
+  /\/api\/cloud\/chats\/[^/]+\/(conversation|events\/stream)/;
+
+/**
+ * Every URL the page asks the network for, at the fetch and EventSource
+ * boundary: a v2 chat's reads go over the web core alone (CAN-6924).
+ */
+function watchNetwork(): { readonly urls: string[]; restore(): void } {
+  const urls: string[] = [];
+  const saved = {
+    fetch: globalThis.fetch,
+    EventSource: globalThis.EventSource,
+  };
+  globalThis.fetch = jest.fn((input: RequestInfo | URL) => {
+    urls.push(input instanceof Request ? input.url : String(input));
+    return Promise.reject(new TypeError('No network here'));
+  });
+  globalThis.EventSource = class {
+    constructor(url: string | URL) {
+      urls.push(String(url));
+    }
+    close(): void {}
+  } as unknown as typeof EventSource;
+  return {
+    urls,
+    restore: () => {
+      globalThis.fetch = saved.fetch;
+      globalThis.EventSource = saved.EventSource;
+    },
+  };
 }
 
 const flush = async (): Promise<void> => {
@@ -132,6 +173,16 @@ function cachedRecord(): ConversationV2CacheRecord {
   };
 }
 
+/** Sends nothing: these chats only load. */
+const NO_SENDS: ConversationQueueRoute = {
+  send: () => new Promise(() => undefined),
+  command: () => Promise.reject(new Error('No command here')),
+  editHold: () => Promise.reject(new Error('No hold here')),
+  releaseHold: () => Promise.resolve(),
+};
+const noOlder = (): Promise<never> =>
+  Promise.reject(new Error('No older page here'));
+
 function harness(
   cacheRead: Promise<ConversationV2CacheRecord | null>,
   webCore?: { readonly session: ConversationV2WebCoreSession | null },
@@ -156,26 +207,21 @@ function harness(
     revokeAccount: async () => undefined,
     close: () => undefined,
   };
-  const transport = {
-    snapshot: async (_chatId: string, bound: ConversationBinding) => {
+  const store = createConversationV2Store({
+    binding,
+    readSnapshot: async (bound) => {
       calls.push('snapshot read');
       await answer.promise;
       calls.push('snapshot answered');
       return {
         binding: bound,
-        value: snapshot('5', [
-          message('message-network', 2, 'from the network'),
-        ]),
+        value: parseConversationSnapshot(
+          snapshot('5', [message('message-network', 2, 'from the network')]),
+        ),
       };
     },
-    attach: () => () => undefined,
-    invalidate: () => undefined,
-  };
-  const store = createConversationV2Store({
-    binding,
-    // The fake implements what a first load uses.
-    // eslint-disable-next-line @typescript-eslint/no-unsafe-type-assertion
-    transport: transport as unknown as ConversationV2Transport,
+    readOlder: noOlder,
+    queueRoute: NO_SENDS,
     persistence,
     accountKey: ACCOUNT,
     authGeneration: GENERATION,
@@ -267,7 +313,7 @@ describe("an open v2 chat's first load (CAN-6863)", () => {
     store.dispose();
   });
 
-  it("re-reads through the thread's reader after a web core change, not the transport (CAN-6863)", async () => {
+  it("re-reads through the thread's reader after a web core change (CAN-6863)", async () => {
     const reads: string[] = [];
     const persistence: ConversationV2Persistence = {
       get: async () => null,
@@ -277,19 +323,10 @@ describe("an open v2 chat's first load (CAN-6863)", () => {
       revokeAccount: async () => undefined,
       close: () => undefined,
     };
-    const transport = {
-      snapshot: async () => {
-        reads.push('transport');
-        throw new Error('A snapshot read went to the transport');
-      },
-      attach: () => () => undefined,
-      invalidate: () => undefined,
-    };
     const store = createConversationV2Store({
       binding,
-      // The fake implements what a load and a re-read use.
-      // eslint-disable-next-line @typescript-eslint/no-unsafe-type-assertion
-      transport: transport as unknown as ConversationV2Transport,
+      readOlder: noOlder,
+      queueRoute: NO_SENDS,
       readSnapshot: async (bound) => {
         reads.push('thread');
         return {
@@ -343,7 +380,11 @@ describe("a first open's account activation (CAN-6863)", () => {
   interface ThreadReads {
     readonly latest?: WebCoreBindingConversation | null;
     readonly reread?: WebCoreBindingConversation | null;
-    /** Pages over the web core (CAN-6924), by cursor ('' for the snapshot). */
+    /**
+     * Pages over the web core (CAN-6924), by cursor ('' for the snapshot);
+     * `TOO_LARGE` for one over the page's ceiling, `UNTYPED` for a read that
+     * throws an untyped error.
+     */
     readonly pages?: Readonly<Record<string, unknown>>;
     /** The thread names the chat's session: the chat adopts it, and reads again when told. */
     readonly named?: boolean;
@@ -367,7 +408,6 @@ describe("a first open's account activation (CAN-6863)", () => {
     const activation = deferred<void>();
     let fail: Error | null = null;
     let activated = false;
-    let generation = 0;
     const persistence: ConversationV2Persistence = {
       // After a generation change the cache still names the previous
       // generation active, and refuses this one until it activates.
@@ -390,96 +430,76 @@ describe("a first open's account activation (CAN-6863)", () => {
       revokeAccount: async () => undefined,
       close: () => undefined,
     };
-    const bind = (): ConversationBinding => ({
-      ...binding,
-      bindingGeneration: ++generation,
-    });
     const named: { name?: (session: { sessionId: string }) => void } = {};
-    const transport = {
-      adopt: () => {
-        calls.push('adopt');
-        return bind();
-      },
-      discover: async (
-        _chatId: string,
-        beforeBind?: (metadata: {
-          sessionId: string;
-          protocolVersion: 2;
-        }) => Promise<void>,
-      ) => {
-        calls.push('discover');
-        await beforeBind?.({ sessionId: SESSION, protocolVersion: 2 });
-        return bind();
-      },
-      snapshot: async (_chatId: string, bound: ConversationBinding) => {
-        calls.push('snapshot read');
-        return {
-          binding: bound,
-          value: snapshot('5', [
-            message('message-network', 2, 'from the network'),
-          ]),
-        };
-      },
-      attach: () => () => undefined,
-      invalidate: () => undefined,
-      send: () => {
-        calls.push('send');
-        // Never answered: the test only needs the send to leave.
-        return new Promise<never>(() => undefined);
-      },
-    };
     const resource = createConversationHostBindingResource({
       identity: IDENTITY,
       persistence: cache ?? persistence,
       legacyAdapter: () => {
         throw new Error('No v1 chat here');
       },
-      // The fake implements what a first open uses.
-      // eslint-disable-next-line @typescript-eslint/no-unsafe-type-assertion
-      createTransport: () => transport as unknown as ConversationV2Transport,
-      ...(thread === undefined
-        ? {}
-        : {
-            // A thread that names no session yet: the chat binds over REST
-            // discovery, and reads its snapshot through the thread.
-            webCoreSession: {
-              observe: (listener) => {
-                named.name = (session) =>
-                  listener({
-                    ...session,
-                    runtimeStatus: 'idle',
-                    activeTurnId: null,
-                  });
-                return () => undefined;
-              },
-              refresh: () => undefined,
-              conversation: {
-                hold: () => {
-                  holds += 1;
-                  return () => {
-                    holds -= 1;
-                  };
-                },
-                latest: () => {
-                  calls.push('thread latest');
-                  return thread.latest ?? null;
-                },
-                reread: async () => {
-                  calls.push('thread reread');
-                  return thread.reread ?? null;
-                },
-                ...(thread.pages === undefined
-                  ? {}
-                  : {
-                      page: async (cursor?: string) => {
-                        calls.push(`web core page ${cursor ?? ''}`.trim());
-                        return thread.pages?.[cursor ?? ''] ?? null;
-                      },
-                    }),
-              },
-            },
-          }),
+      queueRoute: {
+        ...NO_SENDS,
+        send: () => {
+          calls.push('send');
+          // Never answered: the test only needs the send to leave.
+          return new Promise<never>(() => undefined);
+        },
+      },
+      // Until its thread names a session, the chat binds the listed one.
+      listedSession: () => ({ sessionId: SESSION, protocolVersion: 2 }),
+      webCoreSession: {
+        observe: (listener) => {
+          named.name = (session) =>
+            listener({
+              ...session,
+              runtimeStatus: 'idle',
+              activeTurnId: null,
+            });
+          return () => undefined;
+        },
+        refresh: () => undefined,
+        conversation: {
+          hold: () => {
+            holds += 1;
+            return () => {
+              holds -= 1;
+            };
+          },
+          latest: () => {
+            if (thread === undefined) return null;
+            calls.push('thread latest');
+            return thread.latest ?? null;
+          },
+          reread: async () => {
+            if (thread === undefined) return null;
+            calls.push('thread reread');
+            return thread.reread ?? null;
+          },
+          page: (cursor?: string) => {
+            if (thread?.pages?.[cursor ?? ''] === UNTYPED)
+              throw new TypeError('raw invoker failure');
+            return readPage(cursor);
+          },
+        },
+      },
     });
+    async function readPage(cursor?: string): Promise<WebCoreConversationPage> {
+      // With no thread conversation scripted, the chat's newest page
+      // is the network's.
+      if (thread === undefined) {
+        calls.push('snapshot read');
+        return {
+          page: snapshot('5', [
+            message('message-network', 2, 'from the network'),
+          ]),
+        };
+      }
+      if (thread.pages === undefined) return null;
+      calls.push(`web core page ${cursor ?? ''}`.trim());
+      const page = thread.pages[cursor ?? ''];
+      if (page === TOO_LARGE) return { tooLarge: true };
+      return page === undefined ? null : { page };
+    }
     if (thread?.named === true) named.name?.({ sessionId: SESSION });
     const heldBeforeOpen = holds;
     const open = resource.open().catch((error: unknown) => error);
@@ -500,7 +520,7 @@ describe("a first open's account activation (CAN-6863)", () => {
   it('sends the first snapshot read while the account generation activates', async () => {
     const h = opened();
     await flush();
-    expect(h.calls).toEqual(['discover', 'activate', 'snapshot read']);
+    expect(h.calls).toEqual(['activate', 'snapshot read']);
     // Read, but nothing shown before the activation succeeds.
     expect(h.resource.getSnapshot().stateVersion).toBeNull();
     h.succeed();
@@ -662,19 +682,43 @@ describe("a first open's account activation (CAN-6863)", () => {
     h.resource.dispose();
   });
 
-  it('reads over REST when the thread gives none: an older server, one too large, or a failed read', async () => {
+  it('shows the chat offline when neither the thread nor a page gives it, with no REST read (CAN-6924)', async () => {
+    const network = watchNetwork();
     const h = opened(null, { thread: { latest: null, reread: null } });
     await flush();
     h.succeed();
     await h.open;
     await flush();
+    network.restore();
     expect(h.calls).toContain('thread reread');
-    expect(h.calls).toContain('snapshot read');
-    expect(h.resource.getSnapshot().stateVersion).toBe('5');
+    expect(network.urls.filter((url) => REST_CONVERSATION.test(url))).toEqual(
+      [],
+    );
+    const view = h.resource.getSnapshot();
+    expect(view.stateVersion).toBeNull();
+    expect(view.snapshotError).toEqual({
+      message: CONVERSATION_OFFLINE,
+      retryable: true,
+    });
     h.resource.dispose();
+    // An untyped failure shows the generic copy, never its own text.
+    const untyped = opened(null, {
+      thread: { latest: null, reread: null, pages: { '': UNTYPED } },
+    });
+    await flush();
+    untyped.succeed();
+    await untyped.open;
+    await flush();
+    const failed = untyped.resource.getSnapshot().snapshotError;
+    untyped.resource.dispose();
+    expect(failed).toEqual({
+      message: CONVERSATION_NOT_LOADED,
+      retryable: true,
+    });
   });
 
   it("opens a chat too large for the thread's snapshot paged over the web core, with no REST read, and loads older pages there too (CAN-6924)", async () => {
+    const network = watchNetwork();
     const h = opened(null, {
       thread: {
         latest: null,
@@ -709,10 +753,85 @@ describe("a first open's account activation (CAN-6863)", () => {
     await h.resource.loadOlder();
     await flush();
     expect(h.calls).toContain('web core page older-1');
-    expect(h.calls).not.toContain('snapshot read');
+    network.restore();
+    expect(network.urls.filter((url) => REST_CONVERSATION.test(url))).toEqual(
+      [],
+    );
     expect(JSON.stringify(h.resource.getSnapshot().transcript)).toContain(
       'an older page',
     );
+    h.resource.dispose();
+  });
+
+  it("shows an older page's failure in the chat's history notice, and Try again reads that same page into the chat (CAN-6924)", async () => {
+    const pages: Record<string, unknown> = {
+      '': {
+        ...snapshot('9', [message('message-paged', 4, 'the newest page')]),
+        hasMoreHistory: true,
+        historyCursor: 'older-1',
+      },
+    };
+    const h = opened(null, { thread: { latest: null, reread: null, pages } });
+    await flush();
+    h.succeed();
+    await h.open;
+    await flush();
+    const notice = () => {
+      const view = h.resource.getSnapshot();
+      return conversationHistoryNotice({
+        loadError: view.snapshotError?.message,
+        olderError: view.olderPageError,
+        authoritative: undefined,
+      });
+    };
+    // Scrolled back while the page is offline: the read fails, the chat
+    // stays as it was, and the notice offers Try again.
+    await h.resource.loadOlder();
+    await flush();
+    expect(h.resource.getSnapshot().snapshotError).toBeNull();
+    expect(JSON.stringify(h.resource.getSnapshot().transcript)).toContain(
+      'the newest page',
+    );
+    expect(notice()).toEqual({ message: CONVERSATION_OFFLINE, retry: 'older' });
+    // An untyped failure is generic, never its own text: the notice shows
+    // its title and Try again alone.
+    pages['older-1'] = UNTYPED;
+    await h.resource.loadOlder();
+    await flush();
+    expect(h.resource.getSnapshot().olderPageError?.message).toBe(
+      CONVERSATION_NOT_LOADED,
+    );
+    expect(notice()).toEqual({ message: null, retry: 'older' });
+    // Try again reads that same cursor: its rows land, the notice clears.
+    pages['older-1'] = {
+      '@type': 'agent_conversation_history_page',
+      protocolVersion: 2,
+      sessionId: SESSION,
+      snapshotStateVersion: '9',
+      messageWatermark: '1',
+      eventAfter: '0',
+      messages: [message('message-older', 1, 'an older page')],
+      turns: [],
+      hasMoreHistory: false,
+      historyCursor: null,
+    };
+    await h.resource.loadOlder();
+    await flush();
+    expect(
+      h.calls.filter((call) => call.startsWith('web core page older')),
+    ).toEqual(['web core page older-1', 'web core page older-1']);
+    expect(JSON.stringify(h.resource.getSnapshot().transcript)).toContain(
+      'an older page',
+    );
+    expect(notice()).toBeNull();
+    // The snapshot's failure, when both are there, is the one shown.
+    expect(
+      conversationHistoryNotice({
+        loadError: CONVERSATION_TOO_LARGE,
+        olderError: { message: CONVERSATION_OFFLINE, retryable: true },
+        authoritative: undefined,
+      }),
+    ).toEqual({ message: CONVERSATION_TOO_LARGE, retry: null });
     h.resource.dispose();
   });
 
@@ -1129,33 +1248,44 @@ describe("a first open's account activation (CAN-6863)", () => {
     held.close();
   });
 
-  it('reads a page over REST when the web core gives none: one message over its ceiling, or an older server (CAN-6924)', async () => {
+  it('says a chat whose one message is over the page ceiling is too large to show, and reads it nowhere else (CAN-6924)', async () => {
+    const network = watchNetwork();
     const h = opened(null, {
-      thread: { latest: null, reread: null, pages: {} },
+      thread: { latest: null, reread: null, pages: { '': TOO_LARGE } },
     });
     await flush();
     h.succeed();
     await h.open;
     await flush();
+    network.restore();
     expect(h.calls).toContain('web core page');
-    expect(h.calls).toContain('snapshot read');
-    expect(h.resource.getSnapshot().stateVersion).toBe('5');
+    expect(network.urls.filter((url) => REST_CONVERSATION.test(url))).toEqual(
+      [],
+    );
+    const view = h.resource.getSnapshot();
+    expect(view.stateVersion).toBeNull();
+    expect(view.snapshotError).toEqual({
+      message: CONVERSATION_TOO_LARGE,
+      retryable: false,
+    });
     h.resource.dispose();
   });
 
-  it("reads over REST when the thread's conversation is another session's", async () => {
+  it("pages the chat's own session when the thread's conversation is another session's, with no REST read (CAN-6924)", async () => {
     const h = opened(null, {
       thread: {
         latest: threadConversation('session-other', '7'),
         reread: threadConversation('session-other', '7'),
+        pages: { '': snapshot('9', []) },
       },
     });
     await flush();
     h.succeed();
     await h.open;
     await flush();
-    expect(h.calls).toContain('snapshot read');
-    expect(h.resource.getSnapshot().stateVersion).toBe('5');
+    expect(h.calls).toContain('web core page');
+    expect(h.calls).not.toContain('snapshot read');
+    expect(h.resource.getSnapshot().stateVersion).toBe('9');
     h.resource.dispose();
   });
 
@@ -1368,27 +1498,19 @@ describe('one persistence per page (CAN-6863)', () => {
 // open of a chat it names v2 sends no REST discovery read. The first snapshot
 // read confirms it against Core: a protocol mismatch there falls back to REST
 // discovery.
-describe('a first open of a chat the list names v2 (CAN-6744)', () => {
+describe('a first open of a chat the list names (CAN-6744)', () => {
   function listed(
     listedSession: string | undefined,
-    {
-      mismatch = false,
-      discovered = 2,
-      unavailableFirst = false,
-      listedVersion = 2,
-    }: {
-      readonly mismatch?: boolean;
-      readonly discovered?: 1 | 2;
-      /** The first read fails with a retryable 503. */
-      readonly unavailableFirst?: boolean;
-      /** The protocol the listing names for `listedSession`. */
-      readonly listedVersion?: 1 | 2;
-    } = {},
+    { listedVersion = 2 }: { readonly listedVersion?: 1 | 2 } = {},
   ) {
     const calls: string[] = [];
-    let generation = 0;
-    let refuseFirstRead = mismatch;
-    let failFirstRead = unavailableFirst;
+    let sessionListener:
+      | ((session: {
+          sessionId: string;
+          runtimeStatus: string;
+          activeTurnId: null;
+        }) => void)
+      | undefined;
     const persistence: ConversationV2Persistence = {
       get: async () => null,
       put: async (record) => record,
@@ -1398,83 +1520,6 @@ describe('a first open of a chat the list names v2 (CAN-6744)', () => {
       uncached: () => false,
       revokeAccount: async () => undefined,
       close: () => undefined,
-    };
-    const bind = (sessionId: string): ConversationBinding => ({
-      ...binding,
-      sessionId,
-      bindingGeneration: ++generation,
-    });
-    const transport = {
-      adopt: (
-        _chatId: string,
-        metadata: { sessionId: string; protocolVersion: 2 },
-      ) => {
-        calls.push(`adopt ${metadata.sessionId}`);
-        return bind(metadata.sessionId);
-      },
-      bind: (
-        _chatId: string,
-        metadata: { sessionId: string; protocolVersion: 1 | 2 },
-      ): ConversationBinding => {
-        calls.push(`bind v${metadata.protocolVersion} ${metadata.sessionId}`);
-        return metadata.protocolVersion === 2
-          ? bind(metadata.sessionId)
-          : {
-              ...bind(metadata.sessionId),
-              protocolVersion: 1,
-              adapter: 'legacy',
-            };
-      },
-      discover: async (
-        _chatId: string,
-        beforeBind?: (metadata: {
-          sessionId: string;
-          protocolVersion: 2;
-        }) => Promise<void>,
-      ) => {
-        calls.push('discover');
-        if (discovered === 1) {
-          return {
-            ...bind(SESSION),
-            protocolVersion: 1,
-            adapter: 'legacy',
-          } satisfies ConversationBinding;
-        }
-        await beforeBind?.({ sessionId: SESSION, protocolVersion: 2 });
-        return bind(SESSION);
-      },
-      snapshot: async (_chatId: string, bound: ConversationBinding) => {
-        calls.push('snapshot read');
-        if (failFirstRead) {
-          failFirstRead = false;
-          throw new ConversationTransportError('Service unavailable', {
-            status: 503,
-            retryable: true,
-          });
-        }
-        if (refuseFirstRead) {
-          refuseFirstRead = false;
-          throw new ConversationTransportError(
-            'Conversation protocol v2 is not active for this session',
-            { status: 409, code: 'AGENT_CONVERSATION_PROTOCOL_MISMATCH' },
-          );
-        }
-        // The chat is on SESSION now: a read bound to another session answers
-        // for SESSION, which the transport refuses as stale.
-        if (bound.sessionId !== SESSION)
-          throw new ConversationTransportError(
-            'Conversation response does not match its binding',
-            { stale: true },
-          );
-        return {
-          binding: bound,
-          value: snapshot('5', [
-            message('message-network', 2, 'from the network'),
-          ]),
-        };
-      },
-      attach: () => () => undefined,
-      invalidate: () => undefined,
     };
     const resource = createConversationHostBindingResource({
       identity: {
@@ -1489,7 +1534,7 @@ describe('a first open of a chat the list names v2 (CAN-6744)', () => {
       // A v1 chat's adapter only reports itself ready; the page renders its
       // transcript from the bootstrap read.
       legacyAdapter: (context) => {
-        calls.push('v1 adapter');
+        calls.push(`v1 adapter ${context.binding.sessionId}`);
         // The fake implements what binding a v1 chat uses.
         // eslint-disable-next-line @typescript-eslint/no-unsafe-type-assertion
         return {
@@ -1513,123 +1558,93 @@ describe('a first open of a chat the list names v2 (CAN-6744)', () => {
           dispose: () => undefined,
         } as unknown as ConversationHostAdapter;
       },
+      queueRoute: NO_SENDS,
       listedSession: () =>
         listedSession === undefined
           ? undefined
           : { sessionId: listedSession, protocolVersion: listedVersion },
-      onListedV2Refused: () => calls.push('listed v2 refused'),
-      // The fake implements what a first open uses.
-      // eslint-disable-next-line @typescript-eslint/no-unsafe-type-assertion
-      createTransport: () => transport as unknown as ConversationV2Transport,
+      webCoreSession: {
+        observe: (listener) => {
+          sessionListener = listener;
+          return () => undefined;
+        },
+        refresh: () => undefined,
+        conversation: {
+          hold: () => () => undefined,
+          latest: () => null,
+          reread: async () => null,
+          // The chat is on SESSION now: its page is SESSION's.
+          page: async () => {
+            calls.push('snapshot read');
+            return {
+              page: snapshot('5', [
+                message('message-network', 2, 'from the network'),
+              ]),
+            };
+          },
+        },
+      },
     });
     const emptyView = resource.getSnapshot();
-    return { resource, calls, open: resource.open().catch((error) => error) };
+    return {
+      resource,
+      calls,
+      open: resource.open().catch((error) => error),
+      name: (sessionId: string) =>
+        sessionListener?.({
+          sessionId,
+          runtimeStatus: 'idle',
+          activeTurnId: null,
+        }),
+    };
   }
 
   it('binds the session the list names, with no discovery read', async () => {
     const h = listed(SESSION);
     await h.open;
     await flush();
-    expect(h.calls).toEqual(['activate', `adopt ${SESSION}`, 'snapshot read']);
+    expect(h.calls).toEqual(['activate', 'snapshot read']);
     const view = h.resource.getSnapshot();
     expect(view.hostStatus).toBe('ready');
+    expect(view.binding?.coreSessionId).toBe(SESSION);
     expect(view.stateVersion).toBe('5');
     h.resource.dispose();
   });
 
-  it('discovers over REST when the first read finds the session is not v2 (409)', async () => {
-    const h = listed(SESSION, { mismatch: true });
-    await h.open;
-    await flush();
-    expect(h.calls.slice(0, 3)).toEqual([
-      'activate',
-      `adopt ${SESSION}`,
-      'snapshot read',
-    ]);
-    expect(h.calls).toContain('discover');
-    // Discovery's answer is the binding now, and it reads again.
-    expect(h.calls.indexOf('discover')).toBeGreaterThan(2);
-    const view = h.resource.getSnapshot();
-    expect(view.hostStatus).toBe('ready');
-    expect(view.stateVersion).toBe('5');
-    h.resource.dispose();
-  });
-
-  it('discovers over REST when the listed session was replaced before the chat opened', async () => {
+  it("moves to the session the chat's thread names when the list named an earlier one, with no discovery read (CAN-6924)", async () => {
     // Continued in another tab after the list loaded: the list still names
-    // the earlier session.
+    // the earlier session, and the thread's read names the chat's.
     const h = listed('session-before-continue');
     await h.open;
     await flush();
-    expect(h.calls.slice(0, 3)).toEqual([
-      'activate',
-      'adopt session-before-continue',
-      'snapshot read',
-    ]);
-    expect(h.calls.indexOf('discover')).toBeGreaterThan(2);
+    h.name(SESSION);
+    await flush();
     const view = h.resource.getSnapshot();
     expect(view.hostStatus).toBe('ready');
     expect(view.binding?.coreSessionId).toBe(SESSION);
     expect(view.stateVersion).toBe('5');
     h.resource.dispose();
-  });
-
-  it('discovers once when a retry, not the first read, finds the listed session was replaced', async () => {
-    const h = listed('session-before-continue', { unavailableFirst: true });
-    await h.open;
-    // Past the store's first snapshot retry backoff (250 ms).
-    await new Promise((resolve) => setTimeout(resolve, 400));
-    await flush();
-    expect(h.calls.filter((call) => call === 'discover')).toHaveLength(1);
-    const view = h.resource.getSnapshot();
-    expect(view.hostStatus).toBe('ready');
-    expect(view.binding?.coreSessionId).toBe(SESSION);
-    expect(view.stateVersion).toBe('5');
-    h.resource.dispose();
-  });
-
-  it('tells the page when Core finds a chat the list names v2 is v1, so it loads its v1 transcript', async () => {
-    const h = listed(SESSION, { mismatch: true, discovered: 1 });
-    await h.open;
-    await flush();
-    const discover = h.calls.indexOf('discover');
-    expect(discover).toBeGreaterThan(2);
-    expect(h.calls.slice(discover)).toEqual([
-      'discover',
-      'v1 adapter',
-      'listed v2 refused',
-    ]);
-    expect(h.resource.getSnapshot().binding?.protocolVersion).toBe(1);
-    h.resource.dispose();
-  });
-
-  it('tells the page nothing when rediscovery finds the chat is v2 after all', async () => {
-    for (const h of [
-      listed(SESSION, { mismatch: true }),
-      listed('session-before-continue'),
-    ]) {
-      await h.open;
-      await flush();
-      expect(h.calls).toContain('discover');
-      expect(h.calls).not.toContain('listed v2 refused');
-      h.resource.dispose();
-    }
   });
 
   it('binds a session the list names v1 as v1, with no discovery read', async () => {
     const h = listed('session-v1', { listedVersion: 1 });
     await h.open;
     await flush();
-    expect(h.calls).toEqual(['bind v1 session-v1', 'v1 adapter']);
+    expect(h.calls).toEqual(['v1 adapter session-v1']);
     expect(h.resource.getSnapshot().binding?.protocolVersion).toBe(1);
     h.resource.dispose();
   });
 
-  it('discovers as before when the list names no v2 session', async () => {
+  it('waits for the thread when the list names no session, then binds the one it names, with no discovery read (CAN-6924)', async () => {
     const h = listed(undefined);
     await h.open;
     await flush();
-    expect(h.calls).toEqual(['discover', 'activate', 'snapshot read']);
+    expect(h.calls).toEqual([]);
+    expect(h.resource.getSnapshot().hostStatus).toBe('discovering');
+    h.name(SESSION);
+    await flush();
+    expect(h.calls).toEqual(['activate', 'snapshot read']);
+    expect(h.resource.getSnapshot().binding?.coreSessionId).toBe(SESSION);
     h.resource.dispose();
   });
 });
@@ -1655,29 +1670,21 @@ describe("a queued edit hold's acquire after unanswered attempts (CAN-7196)", ()
       revokeAccount: async () => undefined,
       close: () => undefined,
     };
-    const transport = {
-      snapshot: async (_chatId: string, bound: ConversationBinding) => ({
-        binding: bound,
-        value: {
-          ...snapshot('5', []),
-          capabilities: { queuedEditHold: true },
-        },
-      }),
-      attach: () => () => undefined,
-      invalidate: () => undefined,
-    };
     const store = createConversationV2Store({
       binding,
-      // The fake implements what a load uses; holds go through the route.
-      // eslint-disable-next-line @typescript-eslint/no-unsafe-type-assertion
-      transport: transport as unknown as ConversationV2Transport,
+      readSnapshot: async (bound) => ({
+        binding: bound,
+        value: parseConversationSnapshot({
+          ...snapshot('5', []),
+          capabilities: { queuedEditHold: true },
+        }),
+      }),
+      readOlder: noOlder,
       persistence,
       accountKey: ACCOUNT,
       authGeneration: GENERATION,
       queueRoute: {
-        send: () => null,
-        command: () => null,
-        releaseHold: () => Promise.resolve(),
+        ...NO_SENDS,
         editHold: async ({ input }) => {
           if (input.operation !== 'acquire') throw new Error('acquire only');
           keys.push(input.clientKey);

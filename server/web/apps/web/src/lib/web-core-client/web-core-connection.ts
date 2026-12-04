@@ -19,6 +19,7 @@
 // on it (CAN-6341).
 // ---------------------------------------------------------------------------
 
+import type { RecommendedConnectorsClient } from '@canopy/app-core/client';
 import {
   CoreCoworkRequestError,
   type CanopyCoreRelayLikeReply,
@@ -53,12 +54,15 @@ import {
   CORE_CHAT_EVENTS_SCHEMA_REVISION,
   CORE_CHAT_LIVE_EVENTS_SCHEMA_REVISION,
   CORE_ARCHIVE_CONTAINER_LIST_SCHEMA_REVISION,
+  CORE_CATALOG_MARKETPLACE_SYNC_SCHEMA_REVISION,
   CORE_CHAT_SNAPSHOT_GET_CONVERSATION_REVISION,
   CORE_CHAT_SNAPSHOT_GET_SCHEMA_REVISION,
   CORE_CHAT_TRANSCRIPT_PAGE_SCHEMA_REVISION,
   CORE_CHAT_LIVE_STREAM_DEFINITIONS,
   CORE_CHAT_QUESTION_INSTRUCTION_DEFINITIONS,
   CORE_CHAT_SECRET_INSTRUCTION_DEFINITIONS,
+  CORE_CATALOG_MARKETPLACE_INSTRUCTION_DEFINITIONS,
+  CORE_CATALOG_MARKETPLACE_QUERY_DEFINITIONS,
   CORE_CHAT_CONVERSATION_PAGE_QUERY_DEFINITIONS,
   CORE_CHAT_SECRET_QUERY_DEFINITIONS,
   CORE_CHAT_TURN_AUTHOR_QUERY_DEFINITIONS,
@@ -66,6 +70,10 @@ import {
   CORE_CHAT_TASK_STREAM_DEFINITIONS,
   CORE_CATALOG_INVOCABLE_QUERY_DEFINITIONS,
   CORE_CATALOG_QUERY_DEFINITIONS,
+  CORE_CATALOG_RECOMMENDED_CONNECTORS_INSTRUCTION_DEFINITIONS,
+  CORE_CATALOG_RECOMMENDED_CONNECTORS_QUERY_DEFINITIONS,
+  CatalogRecommendedConnectorsDismissResultSchema,
+  CatalogRecommendedConnectorsListResultSchema,
   CORE_CLOUD_RECOVERY_INSTRUCTION_DEFINITIONS,
   CORE_INSTRUCTION_DEFINITIONS,
   CORE_MANAGED_DELEGATION_INSTRUCTION_DEFINITIONS,
@@ -87,6 +95,7 @@ import {
   CORE_WORKSPACE_TEMPLATE_SHARE_INSTRUCTION_DEFINITIONS,
   CORE_WORKSPACE_TEMPLATE_SHARE_QUERY_DEFINITIONS,
   CORE_GUARDED_SETTINGS_INSTRUCTION_DEFINITIONS,
+  CORE_WORKSPACE_PLUGINS_UPDATE_ADD_MCP_ACCOUNT_REVISION,
   CORE_WORKSPACE_INSTRUCTIONS_INSTRUCTIONS,
   WORKER_ARTIFACT_INSTRUCTION_DEFINITIONS,
   WORKER_ARTIFACT_QUERY_DEFINITIONS,
@@ -108,6 +117,7 @@ import {
   WORKER_PIPELINE_STREAM_DEFINITIONS,
   WORKER_SCRIPT_INSTRUCTION_DEFINITIONS,
   WORKER_TERMINAL_INSTRUCTION_DEFINITIONS,
+  WORKER_TERMINAL_KEEPALIVE_INSTRUCTION_DEFINITIONS,
   WORKER_TERMINAL_STREAM_DEFINITIONS,
   type CanopyErrorPayload,
   type CanopyInstructionDefinitionMap,
@@ -131,6 +141,10 @@ export interface WebCoreClientDefinitions {
 /** What `invoker` may call: the features that moved onto the web core. */
 export const WEB_CORE_CLIENT_DEFINITIONS: WebCoreClientDefinitions = {
   queries: {
+    'core.catalog.recommendedConnectors.list':
+      CORE_CATALOG_RECOMMENDED_CONNECTORS_QUERY_DEFINITIONS[
+        'core.catalog.recommendedConnectors.list'
+      ],
     // A cloud chat's Secrets chip (agent secret requests).
     ...CORE_CHAT_SECRET_QUERY_DEFINITIONS,
     ...CORE_CHAT_TURN_AUTHOR_QUERY_DEFINITIONS,
@@ -138,6 +152,8 @@ export const WEB_CORE_CLIENT_DEFINITIONS: WebCoreClientDefinitions = {
     'core.chat.snapshot.get': CORE_QUERY_DEFINITIONS['core.chat.snapshot.get'],
     // A v2 chat's conversation and older history, paged (CAN-6924).
     ...CORE_CHAT_CONVERSATION_PAGE_QUERY_DEFINITIONS,
+    // The cloud marketplace sources (CAN-6924).
+    ...CORE_CATALOG_MARKETPLACE_QUERY_DEFINITIONS,
     'core.chat.transcript.page':
       CORE_QUERY_DEFINITIONS['core.chat.transcript.page'],
     // Background cowork chats' rail state, and the cloud listing (CAN-6092).
@@ -226,7 +242,10 @@ export const WEB_CORE_CLIENT_DEFINITIONS: WebCoreClientDefinitions = {
       CORE_MANAGED_DELEGATION_QUERY_DEFINITIONS['core.managedDelegation.get'],
   },
   instructions: {
+    ...CORE_CATALOG_RECOMMENDED_CONNECTORS_INSTRUCTION_DEFINITIONS,
     ...WORKER_TERMINAL_INSTRUCTION_DEFINITIONS,
+    // A cloud terminal's keepalive (CAN-6924).
+    ...WORKER_TERMINAL_KEEPALIVE_INSTRUCTION_DEFINITIONS,
     // The project settings dialog's Share tab (CAN-6924).
     ...CORE_WORKSPACE_TEMPLATE_SHARE_INSTRUCTION_DEFINITIONS,
     // Task stops, Keep running and wake resume (CAN-6107).
@@ -246,6 +265,8 @@ export const WEB_CORE_CLIENT_DEFINITIONS: WebCoreClientDefinitions = {
     ...CORE_CHAT_QUESTION_INSTRUCTION_DEFINITIONS,
     // A cloud agent's secret requests and the Secrets chip's Revoke.
     ...CORE_CHAT_SECRET_INSTRUCTION_DEFINITIONS,
+    // The cloud marketplace sources' Update and Remove (CAN-6924).
+    ...CORE_CATALOG_MARKETPLACE_INSTRUCTION_DEFINITIONS,
     // A cloud chat's sends, over revision 2 (CAN-6092).
     'core.chat.message.send':
       CORE_INSTRUCTION_DEFINITIONS['core.chat.message.send'],
@@ -461,6 +482,14 @@ export interface WebCoreConnection {
    */
   schemaRevision?(method: string): number;
   /**
+   * Keeps this connection past its page's close until `write` settles, so a
+   * write in flight (a marketplace add) gets its reply (CAN-6924). Optional:
+   * a fake without it keeps nothing open.
+   */
+  keepOpen?<T>(write: () => Promise<T>): Promise<T>;
+  /** Null when nothing is kept open; else settles once nothing is, or after `capMs`. */
+  released?(capMs: number): Promise<void> | null;
+  /**
    * Whether the live connection's manifest lists `method` as an operation or
    * a stream; false offline. Optional, so a fake without it serves nothing.
    */
@@ -553,6 +582,20 @@ export function webCoreSettled({
   );
 }
 
+/** Settles once `connection` is past its first connect: online, offline or closed. */
+export function webCoreConnectSettled(
+  connection: Pick<WebCoreConnection, 'getSnapshot' | 'subscribe'>,
+): Promise<void> {
+  return new Promise((resolve) => {
+    if (connection.getSnapshot().state !== 'connecting') return resolve();
+    const stop = connection.subscribe(() => {
+      if (connection.getSnapshot().state === 'connecting') return;
+      stop();
+      resolve();
+    });
+  });
+}
+
 /**
  * Settles once `connection` is online or will never be again: closed, or
  * offline after a failure it does not retry. A caller with a route to fall
@@ -585,6 +628,9 @@ const hasOwn = (map: object, key: string): boolean =>
  * Changed files what their routes answer (CAN-6093).
  */
 const READ_REVISIONS: Readonly<Record<string, number>> = {
+  // Each synced plugin's security audit, which the add dialog shows (CAN-6924).
+  'core.catalog.marketplace.sync':
+    CORE_CATALOG_MARKETPLACE_SYNC_SCHEMA_REVISION,
   // An untitled task's empty name, labelled as the sidebar does (CAN-6792).
   'core.archive.container.list': CORE_ARCHIVE_CONTAINER_LIST_SCHEMA_REVISION,
   // Each answer's meter and the chat's latest compaction (CAN-6509), and
@@ -675,8 +721,111 @@ const unavailableMethod = (method: string): CanopyErrorPayload => ({
   retry: NEVER,
 });
 
+const RECOMMENDATIONS_LIST = 'core.catalog.recommendedConnectors.list';
+const RECOMMENDATIONS_DISMISS = 'core.catalog.recommendedConnectors.dismiss';
+const PLUGINS_UPDATE = 'core.workspace.plugins.update';
+
+export function webCoreServesRecommendedConnectors(
+  connection: WebCoreConnection,
+): boolean {
+  return (
+    connection.getSnapshot().state === 'online' &&
+    connection.serves?.(RECOMMENDATIONS_LIST) === true &&
+    connection.serves?.(RECOMMENDATIONS_DISMISS) === true
+  );
+}
+
+export function createWebCoreRecommendedConnectorsClient(
+  connection: WebCoreConnection,
+  isCurrent: () => boolean,
+): RecommendedConnectorsClient {
+  const { generation } = connection.getSnapshot();
+  const servesUseHere =
+    (connection.schemaRevision?.(PLUGINS_UPDATE) ?? 1) >=
+    CORE_WORKSPACE_PLUGINS_UPDATE_ADD_MCP_ACCOUNT_REVISION;
+  const request = async (
+    method: string,
+    params: Record<string, unknown>,
+  ): Promise<unknown> => {
+    if (!isCurrent()) throw new CanopyClientError(CLOSED);
+    const snapshot = connection.getSnapshot();
+    if (snapshot.state !== 'online')
+      throw new CanopyClientError(snapshot.error ?? OFFLINE);
+    if (snapshot.generation !== generation) throw new CanopyClientError(CLOSED);
+    if (connection.serves?.(method) !== true)
+      throw new CanopyClientError(unavailableMethod(method));
+    const { signal } = connection;
+    const reply = await connection.invoker.request(method, params, { signal });
+    if (!isCurrent()) throw new CanopyClientError(CLOSED);
+    if (signal.aborted)
+      throw new CanopyClientError(connection.getSnapshot().error ?? DROPPED);
+    if (!reply.ok) throw new CanopyClientError(reply.error);
+    return reply.value;
+  };
+  return {
+    list: async (
+      filter = {},
+    ): ReturnType<RecommendedConnectorsClient['list']> =>
+      CatalogRecommendedConnectorsListResultSchema.parse(
+        await request(RECOMMENDATIONS_LIST, filter),
+      ),
+    dismiss: async ({
+      idempotencyKey,
+      ...params
+    }): ReturnType<RecommendedConnectorsClient['dismiss']> =>
+      CatalogRecommendedConnectorsDismissResultSchema.parse(
+        await request(RECOMMENDATIONS_DISMISS, {
+          ...params,
+          _meta: { idempotencyKey },
+        }),
+      ),
+    ...(servesUseHere
+      ? {
+          // Use here for a cloud workspace (CAN-8460): the guarded account add,
+          // checked and written under the workspace lock by the web core. Offered
+          // only where the core advertises it; an older core refuses the add.
+          useHere: async ({
+            projectId,
+            ref,
+            replaceConfigIds,
+            expectedOwner,
+          }) => {
+            const result = CORE_GUARDED_SETTINGS_INSTRUCTION_DEFINITIONS[
+              'core.workspace.plugins.update'
+            ].result.parse(
+              await request(PLUGINS_UPDATE, {
+                workspaceId: projectId,
+                change: {
+                  kind: 'addMcpAccount',
+                  ref,
+                  replaceConfigIds,
+                  onlyIfNoneSelected: true,
+                  expectedOwner,
+                },
+                _meta: { idempotencyKey: crypto.randomUUID() },
+              }),
+            );
+            return {
+              outcome:
+                result.skipped === 'ownerChanged'
+                  ? 'excluded'
+                  : result.skipped === 'unresolvedSelection'
+                    ? 'unresolved'
+                    : result.skipped === 'alreadySelected'
+                      ? 'skipped'
+                      : result.written
+                        ? 'added'
+                        : 'unchanged',
+            };
+          },
+        }
+      : {}),
+  };
+}
 /** How long a close lets the writes already sent land (CAN-6924). */
 export const WEB_CORE_CLOSE_WRITE_WAIT_MS = 1_000;
+/** How long a page's close waits for writes kept open: a first sync takes seconds. */
+export const WEB_CORE_KEEP_OPEN_CAP_MS = 30_000;
 
 function pause(ms: number, signal: AbortSignal): Promise<void> {
   if (signal.aborted) return Promise.resolve();
@@ -781,6 +930,32 @@ class WebCoreConnectionOwner implements WebCoreConnection {
       this.lifetime.abort();
     })();
     return this.closing;
+  }
+
+  private kept = 0;
+  private readonly onReleased = new Set<() => void>();
+
+  readonly keepOpen = async <T>(write: () => Promise<T>): Promise<T> => {
+    this.kept += 1;
+    try {
+      return await write();
+    } finally {
+      this.kept -= 1;
+      if (this.kept === 0) for (const done of [...this.onReleased]) done();
+    }
+  };
+
+  released(capMs: number): Promise<void> | null {
+    if (this.kept === 0) return null;
+    return new Promise((resolve) => {
+      const done = (): void => {
+        clearTimeout(timer);
+        this.onReleased.delete(done);
+        resolve();
+      };
+      const timer = setTimeout(done, capMs);
+      this.onReleased.add(done);
+    });
   }
 
   private write<T>(call: Promise<T>): Promise<T> {

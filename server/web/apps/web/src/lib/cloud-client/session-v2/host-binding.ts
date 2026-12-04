@@ -17,12 +17,9 @@ import {
 import {
   ConversationTransportError,
   type ConversationBinding,
+  type ConversationRead,
   type ConversationStreamFrame,
 } from '../transport/conversation-v2-transport-contract';
-import {
-  createConversationV2Transport,
-  type ConversationV2Transport,
-} from '../transport/conversation-v2-transport';
 import {
   parseConversationHistoryPage,
   parseConversationSnapshot,
@@ -34,17 +31,21 @@ import {
   trackConversationDiscovery,
 } from '../conversation-discovery-record';
 import {
+  CONVERSATION_NOT_LOADED,
   createConversationV2Store,
   type ConversationQueueRoute,
 } from './store';
 import { projectConversationV2Presentation } from './presentation';
+import {
+  webCoreConnectSettled,
+  type WebCoreConnection,
+} from '@/lib/web-core-client/web-core-connection';
 
 export interface ConversationHostBindingResourceOptions {
   readonly identity: ConversationHostIdentity;
   readonly persistence: ConversationV2Persistence;
   readonly legacyAdapter: ConversationHostAdapterFactory;
   readonly conversationV2Adapter?: ConversationHostAdapterFactory;
-  readonly createTransport?: () => ConversationV2Transport;
   readonly userMessageIdFor?: (clientRequestId: string) => string | undefined;
   readonly onTurnAccepted?: (receipt: ConversationSendReceipt) => void;
   readonly notFoundMeansRevoked?: boolean;
@@ -54,45 +55,31 @@ export interface ConversationHostBindingResourceOptions {
    * thread reopens under its new scope instead (CAN-6924).
    */
   readonly recheckShare?: () => Promise<boolean>;
-  /** Queued-turn commands over the web core (CAN-6092, flag on). */
-  readonly queueRoute?: ConversationQueueRoute;
+  /** Sends, queued-turn commands and holds over the web core (CAN-6092). */
+  readonly queueRoute: ConversationQueueRoute;
   readonly continueSession?: (
     sourceSessionId: string,
     beforeBindingReplace: () => Promise<void>,
   ) => Promise<void>;
   /**
-   * Fetch priority for the first discovery only. A page that mounts one
-   * binding per listed chat marks the chats nobody is looking at `low`, so
-   * their discoveries queue behind the first screen's own requests.
-   * Rediscoveries (Continue, recovery) always use the default priority.
-   */
-  readonly initialDiscoveryPriority?: RequestPriority;
-  /**
-   * A background chat bound only to learn its protocol (CAN-6092, flag on):
-   * a v2 answer ends the open there, with no adapter and no snapshot fetch,
-   * and `onDiscoveredV2` reports it so the host unbinds the chat. Read when
-   * discovery answers, so the host can change it without a new resource.
+   * A background chat bound only to learn its protocol (CAN-6092): a v2
+   * session ends the open there, with no adapter and no snapshot read, and
+   * `onDiscoveredV2` reports it so the host unbinds the chat. Read when the
+   * session is known, so the host can change it without a new resource.
    */
   readonly discoveryOnlyIfV2?: () => boolean;
   readonly onDiscoveredV2?: () => void;
   /**
    * The session and protocol the cloud listing names for this chat
-   * (CAN-6744). A first open binds it with no REST discovery read. A v2
-   * session's snapshot reads confirm it: the first that refuses it
-   * rediscovers. A v1 session is trusted as listed.
+   * (CAN-6744): an open binds it until the chat's thread names one. With
+   * neither, the binding waits for the thread (CAN-6924).
    */
   readonly listedSession?: () =>
     | { readonly sessionId: string; readonly protocolVersion: 1 | 2 }
     | undefined;
   /**
-   * The listed v2 session was refused and REST discovery found the chat is
-   * v1: the page reads its v1 transcript, which it skipped for a v2 chat.
-   */
-  readonly onListedV2Refused?: () => void;
-  /**
-   * The chat's web core thread (CAN-6509, flag on). Once it names the chat's
-   * session the binding is that session, with no REST discovery, snapshot or
-   * stream; until then the chat binds over REST as before, and moves once
+   * The chat's web core thread (CAN-6509). Once it names the chat's session
+   * the binding is that session; a binding from the listing moves there once
    * nothing is in flight. `refresh` re-reads the thread.
    */
   readonly webCoreSession?: {
@@ -100,6 +87,15 @@ export interface ConversationHostBindingResourceOptions {
       listener: (session: WebCoreBindingSession | null) => void,
     ) => () => void;
     readonly refresh: () => void;
+    /**
+     * The page's connection (CAN-6924): a read waits out its first connect,
+     * so a page load shows loading, and a failed one says offline only when
+     * it is not online.
+     */
+    readonly connection?: () => Pick<
+      WebCoreConnection,
+      'getSnapshot' | 'subscribe'
+    > | null;
     /**
      * The thread, by its scope, was refused as not found (CAN-6924); `thread`
      * is its opaque identity.
@@ -120,7 +116,7 @@ export interface ConversationHostBindingResourceOptions {
     /**
      * The chat's v2 conversation through its web core thread (CAN-6863): the
      * thread's own snapshot reads carry it while held, so the store reads it
-     * there, and over REST only when the thread gives none.
+     * there, and paged over the web core when the thread gives none.
      */
     readonly conversation?: {
       /** Asks the thread's reads for the conversation; returns the release. */
@@ -131,13 +127,38 @@ export interface ConversationHostBindingResourceOptions {
       readonly reread: () => Promise<WebCoreBindingConversation | null>;
       /**
        * A page of it over the web core (CAN-6924): the snapshot without a
-       * cursor, an older page with one, as REST answers them; null when the
-       * connection gives none, so that page is read over REST.
+       * cursor, an older page with one; `tooLarge` when one message is over
+       * the page's ceiling; null when the connection gives none.
        */
-      readonly page?: (cursor?: string) => Promise<unknown>;
+      readonly page?: (cursor?: string) => Promise<WebCoreConversationPage>;
     };
   };
 }
+
+/** A conversation page over the web core, as the binding reads it (CAN-6924). */
+export type WebCoreConversationPage =
+  | { readonly page: unknown }
+  | { readonly tooLarge: true }
+  | null;
+
+/**
+ * The chat's conversation could not be read over the web core: its
+ * connection is offline or the read failed. The store reads it again on its
+ * backoff, so it loads once the connection is back (CAN-6924).
+ */
+export const CONVERSATION_OFFLINE =
+  "Cloud chats are offline. This chat loads when they're back.";
+/** One message is over the web core page's ceiling (CAN-6924). */
+export const CONVERSATION_TOO_LARGE =
+  'A message in this chat is too large to show here.';
+/**
+ * A recipient's chat the web core does not scope yet, so it has no thread
+ * session to read (CAN-6924): not offline. The listing's reload brings its
+ * scope, and the chat binds onto its thread.
+ */
+export const CONVERSATION_UNSCOPED = "This chat's messages aren't here yet.";
+/** How long an open waits for the chat's thread to name its session (CAN-6924). */
+export const AWAIT_SESSION_MS = 10_000;
 
 /** A conversation the web core thread read (CAN-6863). */
 export interface WebCoreBindingConversation {
@@ -151,17 +172,6 @@ export interface WebCoreBindingSession {
   readonly runtimeStatus: string;
   readonly activeTurnId: string | null;
 }
-
-/**
- * A first read that shows the listed session is not the chat's v2 session:
- * Core says it is not v2, or the answer is for another session (the chat
- * moved on after the listing was read).
- */
-const refusesListedSession = (error: unknown): boolean =>
-  error instanceof ConversationTransportError &&
-  (error.stale ||
-    error.code === 'AGENT_CONVERSATION_PROTOCOL_MISMATCH' ||
-    error.coreError?.code === 'AGENT_CONVERSATION_PROTOCOL_MISMATCH');
 
 function resolvedBinding(
   identity: ConversationHostIdentity,
@@ -223,19 +233,12 @@ function withHostStatus(
 
 function defaultConversationV2Adapter(
   options: ConversationHostBindingResourceOptions,
-  transport: ConversationV2Transport,
-  readSnapshot: (
-    binding: ConversationBinding,
-  ) => ReturnType<ConversationV2Transport['snapshot']>,
-  readOlder: (
-    binding: ConversationBinding,
-    cursor: string,
-  ) => ReturnType<ConversationV2Transport['snapshot']>,
+  readSnapshot: (binding: ConversationBinding) => ConversationRead,
+  readOlder: (binding: ConversationBinding, cursor: string) => ConversationRead,
 ): ConversationHostAdapterFactory {
   return (context) => {
     const store = createConversationV2Store({
       binding: context.binding,
-      transport,
       readSnapshot,
       readOlder,
       persistence: options.persistence,
@@ -244,7 +247,6 @@ function defaultConversationV2Adapter(
       authGeneration: context.identity.authGeneration,
       notFoundMeansRevoked: options.notFoundMeansRevoked,
       quarantinedLegacyDeliveries: context.quarantinedLegacyDeliveries,
-      onStreamFrame: context.observeSideEffect,
       onTurnAccepted: options.onTurnAccepted,
       queueRoute: options.queueRoute,
       continueSession: options.continueSession,
@@ -252,9 +254,6 @@ function defaultConversationV2Adapter(
       ...(context.webCoreSession === undefined
         ? {}
         : { webCore: { session: context.webCoreSession } }),
-      ...(context.holdStreamAttach === undefined
-        ? {}
-        : { holdAttach: context.holdStreamAttach }),
       ...(context.firstSnapshot === undefined
         ? {}
         : { firstSnapshot: context.firstSnapshot }),
@@ -262,12 +261,14 @@ function defaultConversationV2Adapter(
     return {
       protocolVersion: 2,
       start: () => store.start(),
-      getSnapshot: () =>
-        projectConversationV2Presentation(store.getSnapshot(), {
+      getSnapshot: () => ({
+        ...projectConversationV2Presentation(store.getSnapshot(), {
           identity: context.identity,
           draft: store.getDraft(),
           userMessageIdFor: options.userMessageIdFor,
         }),
+        olderPageError: store.getOlderPageError(),
+      }),
       subscribe: store.subscribe,
       setDraft: (text) => store.setDraft(text),
       getDraft: () => store.getDraft(),
@@ -291,11 +292,13 @@ function defaultConversationV2Adapter(
         store.command(turnId, operation, input),
       createEditHold: (turnId, onLost) => store.createEditHold(turnId, onLost),
       loadOlder: () => store.loadOlder(),
+      dismissOlderPageError: () => store.dismissOlderPageError(),
       applyAgentTasks: (tasks) => store.applyAgentTasks(tasks),
       observeTranscriptMessageIds: (messageIds) =>
         store.observeTranscriptMessageIds(messageIds),
       observeWebCoreSession: (session) => store.observeWebCoreSession(session),
       readWebCoreSnapshot: (work) => store.readWebCoreChange(work),
+      retrySnapshot: () => store.retrySnapshot(),
       readyForHandover: () => store.readyForHandover(),
       whenReadyForHandover: () => store.whenReadyForHandover(),
     };
@@ -318,8 +321,14 @@ export function createConversationHostBindingResource(
   let handoverWaiting: ConversationHostAdapter | undefined;
   let operation = 0;
   let disposed = false;
-  let establishedV2 = false;
-  let initialDiscoveryPriority = options.initialDiscoveryPriority;
+  /** An open is waiting for the chat's thread to name its session (CAN-6924). */
+  let awaitingSession = false;
+  let awaitTimer: ReturnType<typeof setTimeout> | null = null;
+  const stopAwaiting = (): void => {
+    awaitingSession = false;
+    if (awaitTimer !== null) clearTimeout(awaitTimer);
+    awaitTimer = null;
+  };
   const revokedGenerations = new Set<string>();
   let snapshot = emptyView(draft);
   let current:
@@ -328,7 +337,7 @@ export function createConversationHostBindingResource(
         readonly binding: ConversationBinding;
         readonly identity: ConversationHostIdentity;
         readonly operation: number;
-        /** Bound from the web core thread's session, not REST discovery. */
+        /** Bound from the web core thread's session, not the listing. */
         readonly adopted: boolean;
         readonly unsubscribe: () => void;
         readonly disposeAdapter: () => void;
@@ -338,54 +347,22 @@ export function createConversationHostBindingResource(
   const sideEffectListeners = new Set<
     (effect: ConversationHostSideEffect) => void
   >();
-  const restTransport = (
-    options.createTransport ?? createConversationV2Transport
-  )();
-  /**
-   * A first open bound to the session the listing named (CAN-6744), until a
-   * snapshot read confirms it. Every read until then is watched, the store's
-   * retries too: the first that refuses the session rediscovers, once.
-   */
-  let unconfirmedListed: {
-    readonly generation: number;
-    readonly attempt: number;
-  } | null = null;
-  /** A read of `binding`'s session succeeded: the listed session stands. */
-  const confirmListed = (binding: ConversationBinding): void => {
-    const listed = unconfirmedListed;
-    if (listed === null || listed.generation !== binding.bindingGeneration)
-      return;
-    unconfirmedListed = null;
-    if (!disposed && listed.attempt === operation) establishedV2 = true;
-  };
-  const transport: ConversationV2Transport = {
-    ...restTransport,
-    snapshot: (...args: Parameters<ConversationV2Transport['snapshot']>) => {
-      const read = restTransport.snapshot(...args);
-      const listed = unconfirmedListed;
-      if (listed === null || listed.generation !== args[1].bindingGeneration)
-        return read;
-      return read.then(
-        (result) => {
-          confirmListed(args[1]);
-          return result;
-        },
-        (error: unknown) => {
-          if (unconfirmedListed === listed && refusesListedSession(error)) {
-            unconfirmedListed = null;
-            if (!disposed && listed.attempt === operation)
-              void rediscover()
-                .then(() => {
-                  if (!disposed && current?.binding.protocolVersion === 1)
-                    options.onListedV2Refused?.();
-                })
-                .catch(() => undefined);
-          }
-          throw error;
-        },
-      );
-    },
-  };
+  /** Each binding's generation fences what an earlier one answers. */
+  let generation = 0;
+  const bind = (
+    chatId: string,
+    sessionId: string,
+    protocolVersion: 1 | 2,
+  ): ConversationBinding => ({
+    chatId,
+    sessionId,
+    protocolVersion,
+    adapter:
+      protocolVersion === 2
+        ? ('conversation-v2' as const)
+        : ('legacy' as const),
+    bindingGeneration: ++generation,
+  });
   const conversationSource = options.webCoreSession?.conversation;
   /**
    * The thread's conversation hold, taken once the binding first opens (after
@@ -394,71 +371,87 @@ export function createConversationHostBindingResource(
    */
   let releaseConversation: (() => void) | undefined;
   /**
-   * A page of this binding's session over the web core (CAN-6924), or null
-   * when the connection gives none or names another session: the snapshot
-   * without a cursor, an older history page with one.
+   * A page of this binding's session over the web core (CAN-6924): the
+   * snapshot without a cursor, an older history page with one. With none, a
+   * typed failure the store reads again on its backoff; one message too large
+   * for a page is refused for good.
    */
+  const connection = (): Pick<
+    WebCoreConnection,
+    'getSnapshot' | 'subscribe'
+  > | null => options.webCoreSession?.connection?.() ?? null;
+  /** Waits out the connection's first connect (CAN-6924). */
+  const connected = async (): Promise<void> => {
+    const live = connection();
+    if (live !== null) await webCoreConnectSettled(live);
+  };
+  /**
+   * Why nothing was read: unscoped with no thread session, else offline
+   * unless the connection is online.
+   */
+  const unreadMessage = (): string =>
+    conversationSource === undefined
+      ? CONVERSATION_UNSCOPED
+      : connection()?.getSnapshot().state === 'online'
+        ? CONVERSATION_NOT_LOADED
+        : CONVERSATION_OFFLINE;
   const readPage = async (
     binding: ConversationBinding,
     cursor?: string,
-  ): Promise<Awaited<
-    ReturnType<ConversationV2Transport['snapshot']>
-  > | null> => {
-    const page = await conversationSource?.page?.(cursor).catch(() => null);
-    if (page === undefined || page === null) return null;
-    try {
-      const value =
-        cursor === undefined
-          ? parseConversationSnapshot(page)
-          : parseConversationHistoryPage(page);
-      return value.sessionId === binding.sessionId ? { binding, value } : null;
-    } catch {
-      return null;
+  ): ConversationRead => {
+    await connected();
+    const answer =
+      (await conversationSource?.page?.(cursor).catch(() => null)) ?? null;
+    if (answer !== null && 'tooLarge' in answer)
+      throw new ConversationTransportError(CONVERSATION_TOO_LARGE, {
+        code: 'core.chat.conversation.page.tooLarge',
+      });
+    if (answer !== null) {
+      try {
+        const value =
+          cursor === undefined
+            ? parseConversationSnapshot(answer.page)
+            : parseConversationHistoryPage(answer.page);
+        if (value.sessionId === binding.sessionId) return { binding, value };
+      } catch {
+        // Unreadable: read again, as for none.
+      }
     }
+    throw new ConversationTransportError(unreadMessage(), {
+      retryable: true,
+    });
   };
   /**
    * One snapshot read: the web core thread's conversation for this binding's
    * session when it has one (the last, while fresh, unless `again`), else
-   * REST (CAN-6863). A thread that names another session, carries none (an
-   * older server, or one too large), or fails to read it falls back.
+   * paged over the web core (CAN-6863, CAN-6924): a thread that names another
+   * session, or carries none (one too large for its snapshot), pages it.
    */
   const readSnapshot = async (
     binding: ConversationBinding,
     again: boolean,
-  ): ReturnType<ConversationV2Transport['snapshot']> => {
-    if (conversationSource !== undefined) {
-      const read =
-        (again ? null : conversationSource.latest()) ??
-        (await conversationSource.reread());
-      if (read !== null && read.sessionId === binding.sessionId) {
-        try {
-          const value = parseConversationSnapshot(read.value);
-          // The web core served this session as v2: a listed one stands.
-          confirmListed(binding);
-          return { binding, value };
-        } catch {
-          // Unreadable: REST answers instead.
-        }
-      }
-      // None from the thread (one too large for its snapshot): paged over
-      // the web core, before REST (CAN-6924).
-      const paged = await readPage(binding);
-      if (paged !== null) {
-        confirmListed(binding);
-        return paged;
+  ): ConversationRead => {
+    await connected();
+    const read =
+      conversationSource === undefined
+        ? null
+        : ((again ? null : conversationSource.latest()) ??
+          (await conversationSource.reread()));
+    if (read !== null && read.sessionId === binding.sessionId) {
+      try {
+        return { binding, value: parseConversationSnapshot(read.value) };
+      } catch {
+        // Unreadable: paged below.
       }
     }
-    return transport.snapshot(binding.chatId, binding);
+    return readPage(binding);
   };
   const v2Factory =
     options.conversationV2Adapter ??
     defaultConversationV2Adapter(
       options,
-      transport,
       (binding) => readSnapshot(binding, true),
-      async (binding, cursor) =>
-        (await readPage(binding, cursor)) ??
-        transport.snapshot(binding.chatId, binding, cursor),
+      (binding, cursor) => readPage(binding, cursor),
     );
 
   const publish = (next: ConversationPresentationView): void => {
@@ -489,17 +482,14 @@ export function createConversationHostBindingResource(
     if (next.hostStatus !== 'revoked') return;
     revokedGenerations.add(generationKey(adapterIdentity));
     if (current?.adapter === adapter) detachCurrent();
-    transport.invalidate();
   };
 
   const generationKey = (value: ConversationHostIdentity): string =>
     JSON.stringify([value.accountKey, value.authGeneration]);
 
   /**
-   * A v2 chat to move onto the session its thread names: a REST binding once
-   * the thread names the same session REST found (a thread still naming an
-   * older one waits for its re-read), an adopted one once the thread names
-   * another.
+   * A v2 chat to move onto the session its thread names: one bound from the
+   * listing once the thread names any, an adopted one once it names another.
    */
   const wantsHandover = (
     active: typeof current,
@@ -507,7 +497,7 @@ export function createConversationHostBindingResource(
     !disposed &&
     webCoreSession != null &&
     active?.binding.protocolVersion === 2 &&
-    (active.binding.sessionId === webCoreSession.sessionId) !== active.adopted;
+    (!active.adopted || active.binding.sessionId !== webCoreSession.sessionId);
 
   /** Hands an adopted adapter its session's runtime; another session moves the chat instead. */
   const forwardWebCoreSession = (active: typeof current): void => {
@@ -542,6 +532,11 @@ export function createConversationHostBindingResource(
   ): void => {
     webCoreSession = session;
     if (disposed) return;
+    // An open waiting for the thread binds the session it now names.
+    if (awaitingSession && current === undefined && session !== null) {
+      void open().catch(() => undefined);
+      return;
+    }
     forwardWebCoreSession(current);
     scheduleHandover();
   };
@@ -563,7 +558,6 @@ export function createConversationHostBindingResource(
     operation += 1;
     revokedGenerations.add(generationKey(identity));
     detachCurrent();
-    transport.invalidate();
     publish(emptyView(draft, 'revoked'));
     // Its thread goes too, once, or its feed would run on for a chat it lost.
     if (!shareRevoked) {
@@ -602,10 +596,13 @@ export function createConversationHostBindingResource(
       : undefined;
 
   /**
-   * Binds the chat: to the session its thread names, or, `fromRest` or with
-   * none named, to the session REST discovery reads.
+   * Binds the chat: to the session its thread names, else to the one the
+   * listing names; with neither, it waits for the thread (CAN-6924).
    */
-  const openBinding = async (fromRest: boolean): Promise<void> => {
+  const openBinding = async (
+    /** A rediscover moves now: it never waits for the adapter to idle. */
+    rebind = false,
+  ): Promise<void> => {
     if (disposed) return;
     stopObservingNotFound ??= observeNotFound();
     releaseConversation ??= conversationSource?.hold();
@@ -613,12 +610,11 @@ export function createConversationHostBindingResource(
     if (revokedGenerations.has(generationKey(attemptIdentity))) {
       operation += 1;
       detachCurrent();
-      transport.invalidate();
       publish(emptyView(draft, 'revoked'));
       return;
     }
     const attempt = ++operation;
-    unconfirmedListed = null;
+    stopAwaiting();
     const previous = current;
     const preservePrevious =
       previous?.identity.accountKey === attemptIdentity.accountKey;
@@ -641,8 +637,6 @@ export function createConversationHostBindingResource(
     if (!keepPreviousUntilDiscovery) detachCurrent();
     let activationRevoked = false;
     let accountActivation: Promise<void> | undefined;
-    const priority = initialDiscoveryPriority;
-    initialDiscoveryPriority = undefined;
     // Shares this answer with the page's transcript fan-out, which would
     // otherwise discover the same chat again (see the record module).
     const settleDiscoveryRecord = trackConversationDiscovery(
@@ -653,24 +647,11 @@ export function createConversationHostBindingResource(
       attemptIdentity.externalChatId,
     );
     try {
-      // Validate before the transport rebinds: a kept previous adapter stays
-      // live (not stale) when validation fails.
-      let binding: Awaited<ReturnType<typeof transport.discover>>;
+      let binding: ConversationBinding;
       const adoptedSession =
-        fromRest || options.webCoreSession === undefined
-          ? null
-          : (webCoreSession ?? null);
-      // Only a first open takes the listing's answer: for v2, the first
-      // snapshot read it sends here is what confirms it.
+        options.webCoreSession === undefined ? null : (webCoreSession ?? null);
       const listed =
-        adoptedSession !== null ||
-        fromRest ||
-        previous !== undefined ||
-        options.conversationV2Adapter !== undefined
-          ? undefined
-          : options.listedSession?.();
-      const listedSessionId =
-        listed?.protocolVersion === 2 ? listed.sessionId : undefined;
+        adoptedSession === null ? options.listedSession?.() : undefined;
       if (adoptedSession !== null) {
         settleDiscoveryRecord({
           sessionId: adoptedSession.sessionId,
@@ -690,6 +671,7 @@ export function createConversationHostBindingResource(
         // A send or edit may have started on the kept adapter meanwhile:
         // keep it, and move once it is done.
         if (
+          !rebind &&
           keepPreviousUntilDiscovery &&
           previous !== undefined &&
           current === previous &&
@@ -699,93 +681,60 @@ export function createConversationHostBindingResource(
           scheduleHandover();
           return;
         }
-        binding = transport.adopt(attemptIdentity.externalChatId, {
-          sessionId: adoptedSession.sessionId,
-          protocolVersion: 2,
-        });
-      } else if (listedSessionId !== undefined) {
-        settleDiscoveryRecord({
-          sessionId: listedSessionId,
-          protocolVersion: 2,
-        });
-        // As a discovered first open: bind while the activation runs.
-        const activation = options.persistence
-          .activateAccountGeneration(
-            attemptIdentity.accountKey,
-            attemptIdentity.authGeneration,
-          )
-          .catch((error: unknown) => {
-            activationRevoked =
-              error instanceof ConversationV2GenerationRevokedError;
-            throw error;
-          });
-        activation.catch(() => undefined);
-        accountActivation = activation;
-        binding = transport.adopt(attemptIdentity.externalChatId, {
-          sessionId: listedSessionId,
-          protocolVersion: 2,
-        });
-        // Its reads confirm it, or the first that refuses it rediscovers.
-        unconfirmedListed = {
-          generation: binding.bindingGeneration,
-          attempt,
-        };
-      } else if (listed?.protocolVersion === 1) {
-        // A v1 chat as listed: the legacy host serves it, with no discovery.
-        settleDiscoveryRecord({
-          sessionId: listed.sessionId,
-          protocolVersion: 1,
-        });
-        binding = transport.bind(attemptIdentity.externalChatId, {
-          sessionId: listed.sessionId,
-          protocolVersion: 1,
-          adapter: 'legacy',
-        });
-      } else {
-        try {
-          binding = await transport.discover(
-            attemptIdentity.externalChatId,
-            async (metadata) => {
-              settleDiscoveryRecord({
-                sessionId: metadata.sessionId,
-                protocolVersion: metadata.protocolVersion,
-              });
-              if (disposed || attempt !== operation) {
-                throw new Error('Conversation discovery was superseded');
-              }
-              if (establishedV2 && metadata.protocolVersion === 1) {
-                throw new Error(
-                  'Cannot downgrade an established conversation v2 binding',
-                );
-              }
-              if (metadata.protocolVersion !== 2) return;
-              const activation = options.persistence
-                .activateAccountGeneration(
-                  attemptIdentity.accountKey,
-                  attemptIdentity.authGeneration,
-                )
-                .catch((error: unknown) => {
-                  activationRevoked =
-                    error instanceof ConversationV2GenerationRevokedError;
-                  throw error;
-                });
-              // A first open has no live binding to keep, so it binds while
-              // the activation runs (below). A rebind activates first, so a
-              // refusal leaves the current binding and its streams live.
-              if (previous === undefined) {
-                activation.catch(() => undefined);
-                accountActivation = activation;
-                return;
-              }
-              await activation;
-            },
-            priority === undefined ? undefined : { priority },
-          );
-        } finally {
-          // A request that failed before validation never settled the shared
-          // record; release the readers waiting on it (the first settle wins).
-          settleDiscoveryRecord(null);
+        binding = bind(
+          attemptIdentity.externalChatId,
+          adoptedSession.sessionId,
+          2,
+        );
+      } else if (listed !== undefined) {
+        settleDiscoveryRecord(listed);
+        if (listed.protocolVersion === 2) {
+          const activation = options.persistence
+            .activateAccountGeneration(
+              attemptIdentity.accountKey,
+              attemptIdentity.authGeneration,
+            )
+            .catch((error: unknown) => {
+              activationRevoked =
+                error instanceof ConversationV2GenerationRevokedError;
+              throw error;
+            });
+          // A first open has no live binding to keep, so it binds while the
+          // activation runs (below). A rebind activates first, so a refusal
+          // leaves the current binding live.
+          if (previous === undefined) {
+            activation.catch(() => undefined);
+            accountActivation = activation;
+          } else {
+            await activation;
+          }
         }
+        binding = bind(
+          attemptIdentity.externalChatId,
+          listed.sessionId,
+          listed.protocolVersion,
+        );
+      } else {
+        settleDiscoveryRecord(null);
+        // Neither names a session yet: the thread's read does (CAN-6924).
+        if (options.webCoreSession === undefined)
+          throw new ConversationTransportError(CONVERSATION_UNSCOPED, {
+            retryable: true,
+          });
+        awaitingSession = true;
+        // Unbound past the wait: a typed failure, read again once the
+        // thread names a session (CAN-6924).
+        awaitTimer = setTimeout(() => {
+          awaitTimer = null;
+          void connected().then(() => {
+            if (disposed || !awaitingSession || attempt !== operation) return;
+            publish({
+              ...emptyView(draft, 'discovering'),
+              snapshotError: { message: unreadMessage(), retryable: true },
+            });
+          });
+        }, AWAIT_SESSION_MS);
+        return;
       }
       if (disposed || attempt !== operation) return;
       if (keepPreviousUntilDiscovery && current === previous) detachCurrent();
@@ -822,9 +771,6 @@ export function createConversationHostBindingResource(
         binding.protocolVersion === 2
           ? readSnapshot(binding, false)
           : undefined);
-      // A listed session is established once a read confirms it.
-      if (binding.protocolVersion === 2 && listedSessionId === undefined)
-        establishedV2 = true;
       const quarantined =
         preservePrevious &&
         previous.adapter.protocolVersion === 1 &&
@@ -865,12 +811,6 @@ export function createConversationHostBindingResource(
         },
         ...(adoptedSession === null ? {} : { webCoreSession: adoptedSession }),
         ...(firstRead === undefined ? {} : { firstSnapshot: firstRead }),
-        // Bound over REST with a thread to come (CAN-7248): the REST stream
-        // never opens; the thread takes the chat over once it names this
-        // session, however long its read takes or fails, as on desktop.
-        ...(adoptedSession === null && options.webCoreSession !== undefined
-          ? { holdStreamAttach: true }
-          : {}),
       };
       const factory =
         binding.protocolVersion === 2 ? v2Factory : options.legacyAdapter;
@@ -919,7 +859,6 @@ export function createConversationHostBindingResource(
         revokedGenerations.add(generationKey(attemptIdentity));
         if (!disposed && attempt === operation) {
           detachCurrent();
-          transport.invalidate();
           publish(emptyView(draft, 'revoked'));
         }
         return;
@@ -940,14 +879,14 @@ export function createConversationHostBindingResource(
     }
   };
 
-  const open = (): Promise<void> => openBinding(false);
+  const open = (): Promise<void> => openBinding();
   /**
-   * Reads where the chat is now: after a continuation the thread may still
-   * name the ended session, so REST answers, and the thread re-reads to
-   * catch up.
+   * Binds where the chat is now: after a continuation the thread's re-read
+   * names the session the chat moved to (CAN-6924).
    */
-  const rediscover = (): Promise<void> => {
-    options.webCoreSession?.refresh();
+  const rediscover = async (): Promise<void> => {
+    if (conversationSource === undefined) options.webCoreSession?.refresh();
+    else await conversationSource.reread();
     return openBinding(true);
   };
 
@@ -965,7 +904,6 @@ export function createConversationHostBindingResource(
       if (nextIdentity.accountKey !== identity.accountKey) {
         draft = '';
         draftRevision = 0;
-        establishedV2 = false;
       }
       identity = nextIdentity;
       await open();
@@ -973,15 +911,15 @@ export function createConversationHostBindingResource(
     close(): void {
       if (disposed) return;
       operation += 1;
+      stopAwaiting();
       detachCurrent();
-      transport.invalidate();
       publish(emptyView(draft));
     },
     dispose(): void {
       if (disposed) return;
       operation += 1;
+      stopAwaiting();
       detachCurrent();
-      transport.invalidate();
       disposed = true;
       stopObservingSession?.();
       stopObservingNotFound?.();
@@ -1000,7 +938,6 @@ export function createConversationHostBindingResource(
       const adapter = active?.adapter;
       active?.unsubscribe();
       current = undefined;
-      transport.invalidate();
       try {
         if (adapter !== undefined) {
           try {
@@ -1083,6 +1020,15 @@ export function createConversationHostBindingResource(
     readWebCoreSnapshot(work): void {
       if (current?.adopted === true)
         current.adapter.readWebCoreSnapshot?.(work);
+    },
+    dismissOlderPageError(): void {
+      current?.adapter.dismissOlderPageError?.();
+    },
+    retrySnapshot(): void {
+      // Unbound, the thread's re-read names the session to bind.
+      if (current === undefined && awaitingSession)
+        options.webCoreSession?.refresh();
+      current?.adapter.retrySnapshot?.();
     },
     observeTranscriptMessageIds(messageIds): void {
       observedMessageIds = messageIds;

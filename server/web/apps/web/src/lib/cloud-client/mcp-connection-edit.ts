@@ -3,6 +3,7 @@
  * (REG-3015) through the cloud session routes. Both need a cloud that
  * advertises `ACCOUNT_MCP_CONNECTION_EDIT_CAPABILITY`.
  */
+import { ACCOUNT_MCP_CONNECTIONS_CHANGED_EVENT } from '@/lib/remote-control/cloud-mcp-service';
 import type {
   AccountMcpConnection,
   UpdateAccountMcpConnectionRequest,
@@ -89,9 +90,12 @@ export async function updateAccountMcpConnection(
       typeof body === 'object' && body !== null
         ? Reflect.get(body, 'connection')
         : undefined;
-    return isConnection(connection)
-      ? { ok: true, connection }
-      : { ok: false, code: 'invalid_response' };
+    if (!isConnection(connection))
+      return { ok: false, code: 'invalid_response' };
+    // An edit can make the account usable: the recommendation cues
+    // (CAN-8460) read again.
+    window.dispatchEvent(new Event(ACCOUNT_MCP_CONNECTIONS_CHANGED_EVENT));
+    return { ok: true, connection };
   }
   const header = stringField(body, 'header');
   return {
@@ -116,6 +120,9 @@ export async function removeAccountMcpConnection(
       `/cloud/mcp-connections/${encodeURIComponent(connectionId)}?remove=1`,
       { method: 'DELETE' },
     );
+    // What it changes (the recommendation cues, CAN-8460) reads again.
+    if (response.ok)
+      window.dispatchEvent(new Event(ACCOUNT_MCP_CONNECTIONS_CHANGED_EVENT));
     return response.ok;
   } catch {
     return false;

@@ -8,6 +8,7 @@ import type { RemoteControlChatTabPluginSelections } from '@canopy/protocol/remo
 import { isCapabilityUnavailable } from '@canopy/protocol/capability-bundle';
 import type { RemoteControlSessionShellState } from '@/components/remote-control/remote-control-types';
 import { fetchBackendUrl } from '@/lib/backend-api/base';
+import type { WebCoreConnection } from '@/lib/web-core-client/web-core-connection';
 import { parsePluginSelectionsInput } from '@/lib/capabilities/cloud-chat-capabilities';
 import { fetchCloudCapabilityCatalog } from '@/lib/cloud-client/cloud-capability-catalog';
 import { cloudExternalIdOf } from '@/lib/cloud-client/cloud-snapshot';
@@ -19,6 +20,7 @@ import {
 import { CHAT_SHELL_SESSION_ID } from '@/components/chat/chat-session-key';
 import {
   consumeTryItAuthIntent,
+  markTryItSendFailed,
   ownsStagedTryItDraft,
   peekTryItAuthIntent,
   readTryItContinuation,
@@ -41,6 +43,69 @@ export interface WebTryItRunnerPorts {
     payload: unknown;
   }) => Promise<{ error?: unknown }>;
   navigate: (href: string) => void;
+  /** A page of the chat's conversation over the web core (CAN-6924). */
+  readConversationPage: (
+    chatId: string,
+    cursor?: string,
+  ) => Promise<TryItConversationPage>;
+}
+
+/**
+ * The REST conversation body for one page, or why there is none: a v1 chat,
+ * a chat this account may not read (`gone`), a failed read, or a read that
+ * cannot start yet (the connection or the chat's scope is not there).
+ */
+export type TryItConversationPage =
+  | { readonly page: unknown }
+  | { readonly refused: 'v1' | 'gone' | 'unknown' | 'not-ready' };
+
+/**
+ * `readConversationPage` over the page's web core connection, at the chat's
+ * scope. Waits (`not-ready`) while either is not there yet, including before
+ * the connection exists. A chat the account's loaded shell lacks (`absent`)
+ * is `gone`, as the route's 404 was.
+ */
+export async function readTryItConversationPage(
+  connection: WebCoreConnection | null,
+  scope:
+    | { readonly workspaceId: string; readonly worktreeId: string }
+    | 'absent'
+    | null,
+  chatId: string,
+  cursor?: string,
+): Promise<TryItConversationPage> {
+  if (
+    connection === null ||
+    scope === null ||
+    connection.getSnapshot().state !== 'online'
+  )
+    return { refused: 'not-ready' };
+  if (scope === 'absent') return { refused: 'gone' };
+  const reply = await connection.invoker.request(
+    'core.chat.conversation.page',
+    {
+      scope: { workspaceId: scope.workspaceId, worktreeId: scope.worktreeId },
+      chatId,
+      ...(cursor === undefined ? {} : { cursor }),
+    },
+  );
+  if (reply.ok)
+    return isRecord(reply.value) && 'page' in reply.value
+      ? { page: reply.value.page }
+      : { refused: 'unknown' };
+  const { kind, details } = reply.error;
+  if (
+    kind === 'failed_precondition' &&
+    isRecord(details) &&
+    details.reason === 'conversation_v1'
+  )
+    return { refused: 'v1' };
+  // The connection dropped or timed out: wait for the next one, as offline.
+  if (kind === 'unavailable') return { refused: 'not-ready' };
+  return {
+    refused:
+      kind === 'not_found' || kind === 'permission_denied' ? 'gone' : 'unknown',
+  };
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -223,32 +288,24 @@ async function reconcile(
   record: WebTryItContinuation,
   accountKey: string,
   current: () => boolean,
-): Promise<boolean | 'unknown' | 'v1'> {
+  readPage: WebTryItRunnerPorts['readConversationPage'],
+): Promise<boolean | 'unknown' | 'v1' | 'not-ready' | 'gone'> {
   const chatId = record.destinationChatId ?? record.sourceChatId;
   let cursor: string | undefined;
   const visited = new Set<string>();
   do {
-    const query = new URLSearchParams({
-      limit: '100',
-      ...(cursor ? { cursor } : {}),
-    });
-    const response = await fetchBackendUrl(
-      `/cloud/chats/${encodeURIComponent(chatId)}/conversation?${query}`,
-      { cache: 'no-store' },
-    );
+    const read = await readPage(chatId, cursor);
     if (!current()) return 'unknown';
-    if (!response.ok) {
+    if ('refused' in read) {
       // A v1 destination can't take the turn and its transcript isn't read on
       // the web (CAN-6924): the caller stops before staging anything.
-      if (
-        cursor === undefined &&
-        response.status === 409 &&
-        (await isLegacyProtocolMismatch(response))
-      )
-        return 'v1';
-      return [403, 404, 410].includes(response.status) ? false : 'unknown';
+      if (read.refused === 'v1')
+        return cursor === undefined ? read.refused : 'unknown';
+      // Not readable yet, on any page: the caller waits to run again.
+      if (read.refused === 'not-ready') return 'not-ready';
+      return read.refused;
     }
-    const body: unknown = await response.json();
+    const body = read.page;
     if (
       cursor === undefined &&
       (!isRecord(body) || !isRecord(body.actor) || body.actor.isOwner !== true)
@@ -312,21 +369,9 @@ function settleReceipt(
   return true;
 }
 
-async function isLegacyProtocolMismatch(response: Response): Promise<boolean> {
-  try {
-    const body: unknown = await response.json();
-    return (
-      isRecord(body) &&
-      body.code === 'AGENT_CONVERSATION_PROTOCOL_MISMATCH' &&
-      isRecord(body.metadata) &&
-      body.metadata.protocolVersion === 1
-    );
-  } catch {
-    return false;
-  }
-}
-
 const running = new Map<string, Promise<void>>();
+/** The one pending follow-up per chat, with the latest trigger's ports. */
+const followUps = new Map<string, WebTryItRunnerPorts>();
 
 /**
  * Whether this page is unloading. A reload or navigation cancels the page's
@@ -364,7 +409,21 @@ export function runWebTryItContinuation(
 ): Promise<void> {
   bindPageLifecycle();
   const active = running.get(sourceChatId);
-  if (active) return active;
+  if (active) {
+    // A trigger during a run gets one fresh run after it (its ports read the
+    // live account, record and scope); later triggers collapse into it.
+    if (!followUps.has(sourceChatId))
+      void active
+        .catch(() => undefined)
+        .then(() => {
+          const next = followUps.get(sourceChatId);
+          followUps.delete(sourceChatId);
+          return next && runWebTryItContinuation(sourceChatId, next);
+        })
+        .catch(() => markTryItSendFailed(sourceChatId));
+    followUps.set(sourceChatId, ports);
+    return active;
+  }
   const work = async (): Promise<void> => {
     if (!navigator.locks) {
       const saved = readTryItContinuation(sourceChatId);
@@ -452,8 +511,14 @@ async function run(
   if (!record) return;
   const expectedRecord = JSON.stringify(record);
   try {
-    const receipt = await reconcile(record, accountKey, current);
-    if (receipt === true || !current()) return;
+    const receipt = await reconcile(
+      record,
+      accountKey,
+      current,
+      ports.readConversationPage,
+    );
+    // Not readable yet: the hook runs it again as the page settles.
+    if (receipt === true || receipt === 'not-ready' || !current()) return;
     if (receipt === 'v1') {
       await fail('handoff-blocked');
       return;
@@ -472,12 +537,17 @@ async function run(
       await fail('handoff-blocked');
       return;
     }
+    // The conversation was never read: a fresh run reads it once the chat's
+    // scope is there, so nothing stages from this one.
+    if (receipt === 'gone') return;
     const body: unknown = await response.json();
     const summary = ports
       .current()
       .shell?.chatSummaries.find(
         (chat) => cloudExternalIdOf(chat.chatId) === destination,
       );
+    // Wait for shell hydration; retry is keyed by shell readiness in the hook.
+    if (!summary?.workspaceLocalId || !summary.worktreeLocalId) return;
     const chat = isRecord(body) ? body.chat : null;
     // The owned-chat GET is lightweight. Its successful ownership check lets
     // us use the same account's hydrated workspace selections, which it omits.
@@ -496,8 +566,6 @@ async function run(
       await fail('capability-unavailable');
       return;
     }
-    // Wait for shell hydration; retry is keyed by shell readiness in the hook.
-    if (!summary?.workspaceLocalId || !summary.worktreeLocalId) return;
     const selections = await resolveSelections(
       record,
       fields.selections,

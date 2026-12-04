@@ -1,25 +1,26 @@
 // ---------------------------------------------------------------------------
 // A cloud chat's queued messages over the web core (CAN-6092).
 //
-// With `canopy-web-core-client` on, the REST binding's sends go over
-// `core.chat.message.send` revision 2, whose receipt carries what REST's
-// accepted turn does; its Cancel, Edit and Send now on a queued message call
-// `core.chat.queue.entry.*` with the entry's revision (CAN-5841) instead of
-// the conversation routes; and the editor's hold acquires, renews and
-// releases as an update `lock`, timed by Core's clock from the receipt. The
-// binding keeps its outbox, queue state and retry rules; only the request
-// changes. Revision 4 of the send carries a thinking reset and the Retry of
-// a send whose answer was lost, and revision 2 of the force a Send now that
-// stops the running turn or runs on kept settings (CAN-6924). These stay on
-// REST: a send or edit the web core cannot carry (non-text content, or a
-// connection without those revisions). Reorder is local: it moves only sends
-// Core has not accepted, and neither REST nor the web core reorders a queue.
-// A hold released as the page hides goes as a keepalive request, which
-// outlives the page; one released as the binding tears down is an ordinary
-// request, which the connection's close lets land; while the connection is
-// not online the release goes over REST (CAN-6924). While the connection is
-// offline a send is refused, not posted over REST, and one made during its
-// first connect waits for it to settle (CAN-7248).
+// A v2 binding's sends go over `core.chat.message.send` revision 2, whose
+// receipt carries what REST's accepted turn did; its Cancel, Edit and Send
+// now on a queued message call `core.chat.queue.entry.*` with the entry's
+// revision (CAN-5841); and the editor's hold acquires, renews and releases as
+// an update `lock`, timed by Core's clock from the receipt. The binding keeps
+// its outbox, queue state and retry rules; only the request changes.
+// Revision 4 of the send carries a thinking reset and the Retry of a send
+// whose answer was lost, and revision 2 of the force a Send now that stops the
+// running turn or runs on kept settings (CAN-6924). Nothing here falls back
+// to REST (CAN-6924 R2): what the web core cannot carry (non-text content, a
+// connection without those revisions, a chat off it) is refused here, and a
+// recipient's queue commands and holds, the owner's alone, are refused here
+// too. Reorder is local: it moves only sends Core has not accepted. A hold
+// released as the page hides goes as a keepalive request, which outlives the
+// page; one released as the binding tears down is an ordinary request, which
+// the connection's close lets land; while the connection is not online the
+// release is dropped, and Core's hold expiry ends it. While the connection is
+// offline a send is refused, and one made during its first connect waits for
+// it to settle (CAN-7248), a recipient's too while the connection has not yet
+// said whether it serves their chat.
 // ---------------------------------------------------------------------------
 
 import { secretRequestCapabilityHeaders } from '@/lib/cloud-client/agent-secret-requests';
@@ -48,7 +49,10 @@ import {
   parseConversationSendReceipt,
   type ConversationCoreError,
 } from '@/lib/cloud/conversation-v2-wire';
-import type { WebCoreConnection } from '@/lib/web-core-client/web-core-connection';
+import {
+  webCoreConnectSettled,
+  type WebCoreConnection,
+} from '@/lib/web-core-client/web-core-connection';
 import {
   noteWebCoreCloudChatAutoRouting,
   refreshWebCoreCloudChatQueue,
@@ -58,6 +62,11 @@ import { STATUS_BY_KIND, type WebCoreChatTarget } from './web-core-requests';
 /** A chat on the live web core connection. */
 export interface WebCoreQueueTarget extends WebCoreChatTarget {
   readonly connection: WebCoreConnection;
+  /**
+   * A shared chat's recipient (CAN-6924): their sends go over the web core,
+   * while queue commands and edit holds, the owner's alone, are refused.
+   */
+  readonly recipient?: true;
 }
 
 const METHOD = {
@@ -156,22 +165,35 @@ function transportError(
 export const WEB_CORE_OFFLINE_SEND =
   "Cloud chats are offline. Your message wasn't sent.";
 
-/** Settles once the connection's first connect does: online, offline or closed. */
-const connectSettled = (connection: WebCoreConnection): Promise<void> =>
-  new Promise((resolve) => {
-    const stop = connection.subscribe(() => {
-      if (connection.getSnapshot().state === 'connecting') return;
-      stop();
-      resolve();
-    });
-  });
+/** A queued message's command or hold on a shared chat: its owner's alone (CAN-6924). */
+export const RECIPIENT_QUEUE_REFUSAL =
+  "Only this chat's owner can change its queued messages.";
+
+/** A refusal made here, before anything is sent: nothing may have landed. */
+const refusedHere = (message: string, status = 400) =>
+  new ConversationTransportError(message, { status, retryable: false });
+
+const offline = () => refusedHere(WEB_CORE_OFFLINE_SEND, 503);
 
 /**
- * The queue route for the binding of `chatId` (the chat's external id), or
- * REST while `target` answers null: the flag is off or the chat is shared.
+ * The queue route for the binding of `chatId` (the chat's external id);
+ * `target` answers null while the chat is off the web core.
  */
 export function webCoreQueueRoute(
   target: (chatId: string) => WebCoreQueueTarget | null,
+  /**
+   * A shared chat's scope once its recipient's listing is refetched, or null
+   * when it no longer shares the chat (CAN-6924): the binding's own recheck.
+   */
+  recheckShare?: (chatId: string) => Promise<{
+    readonly workspaceId: string;
+    readonly worktreeId: string;
+  } | null>,
+  /**
+   * The page's connection: a send with no target yet waits for its first
+   * connect, as a recipient's does until it names their chat (CAN-6924).
+   */
+  connection?: () => WebCoreConnection | null,
 ): ConversationQueueRoute {
   // Queue commands whose answer never came, by key: Save again goes under
   // the same key, so a refusal of that retry proves nothing (CAN-7196).
@@ -192,21 +214,17 @@ export function webCoreQueueRoute(
     send({ binding, input }) {
       const to = target(binding.chatId);
       const { content, thinkingEffort, cloudAttachments } = input;
-      if (to === null || binding.protocolVersion !== 2) return null;
-      // Offline, as on desktop, the send is refused rather than posted over
-      // REST (CAN-7248); its failed row keeps the prompt and its Retry.
-      const { state } = to.connection.getSnapshot();
-      if (state === 'connecting')
-        return connectSettled(to.connection).then(() =>
+      // Offline, as on desktop, the send is refused (CAN-7248); its failed
+      // row keeps the prompt and its Retry.
+      const connecting = to?.connection ?? connection?.() ?? null;
+      if (connecting?.getSnapshot().state === 'connecting')
+        return webCoreConnectSettled(connecting).then(() =>
           route.send({ binding, input }),
         );
+      if (to === null) return Promise.reject(offline());
+      const { state } = to.connection.getSnapshot();
       if (state === 'offline' || state === 'closed')
-        return Promise.reject(
-          new ConversationTransportError(WEB_CORE_OFFLINE_SEND, {
-            status: 503,
-            retryable: false,
-          }),
-        );
+        return Promise.reject(offline());
       const advertised =
         to.connection.schemaRevision?.('core.chat.message.send') ?? 1;
       // Revision 4 carries the Retry of a send whose answer was lost (looked
@@ -215,6 +233,7 @@ export function webCoreQueueRoute(
       const needsRevision4 =
         input.retryUncertain === true || thinkingEffort === null;
       if (
+        binding.protocolVersion !== 2 ||
         advertised < CORE_CHAT_MESSAGE_SEND_SCHEMA_REVISION ||
         (needsRevision4 &&
           advertised < CORE_CHAT_MESSAGE_SEND_THINKING_RESET_REVISION) ||
@@ -223,7 +242,7 @@ export function webCoreQueueRoute(
           thinkingEffort !== null &&
           typeof thinkingEffort !== 'string')
       )
-        return null;
+        return Promise.reject(refusedHere(GENERIC_FAILURE_MESSAGE));
       const key = input.clientRequestId;
       const modelConfig = {
         ...(thinkingEffort === undefined
@@ -260,21 +279,52 @@ export function webCoreQueueRoute(
           ? CORE_CHAT_MESSAGE_SEND_THINKING_RESET_REVISION
           : CORE_CHAT_MESSAGE_SEND_SCHEMA_REVISION,
       });
-      // Anything the web core's send cannot carry keeps REST's.
-      if (!params.success) return null;
+      // Anything the web core's send cannot carry is refused.
+      if (!params.success)
+        return Promise.reject(refusedHere(GENERIC_FAILURE_MESSAGE));
       return (async () => {
-        const reply = await to.connection.invoker.request(
-          'core.chat.message.send',
-          params.data,
-          // This browser can answer the agent's secret requests.
-          {
-            headers: {
-              ...secretRequestCapabilityHeaders(),
-              [CLOUD_TURN_DELIVERY_ATTEMPT_HEADER]:
-                input.deliveryRetry === true ? 'retry' : 'initial',
+        const deliver = (scope: {
+          readonly workspaceId: string;
+          readonly worktreeId: string;
+        }) =>
+          to.connection.invoker.request(
+            'core.chat.message.send',
+            {
+              ...params.data,
+              scope: {
+                workspaceId: scope.workspaceId,
+                worktreeId: scope.worktreeId,
+              },
             },
-          },
-        );
+            // This browser can answer the agent's secret requests.
+            {
+              headers: {
+                ...secretRequestCapabilityHeaders(),
+                [CLOUD_TURN_DELIVERY_ATTEMPT_HEADER]:
+                  input.deliveryRetry === true ? 'retry' : 'initial',
+              },
+            },
+          );
+        let reply = await deliver(to);
+        // A recipient's chat whose task moved (its owner closed the root) is
+        // refused by its old scope before anything runs, until the listing
+        // names the new one (CAN-6924). Still shared under another scope, it
+        // goes once more under the same key; otherwise the refusal stands.
+        if (
+          !reply.ok &&
+          to.recipient === true &&
+          reply.error.kind === 'not_found' &&
+          reply.error.code === undefined &&
+          recheckShare !== undefined
+        ) {
+          const moved = await recheckShare(binding.chatId);
+          if (
+            moved !== null &&
+            (moved.workspaceId !== to.workspaceId ||
+              moved.worktreeId !== to.worktreeId)
+          )
+            reply = await deliver(moved);
+        }
         if (!reply.ok) throw transportError(reply.error, undefined, true);
         const receipt = SendReceipt.safeParse(reply.value).data;
         if (
@@ -322,20 +372,21 @@ export function webCoreQueueRoute(
     },
 
     command({ binding, turnId, operation, input }) {
-      if (operation === 'edit' && typeof input.content !== 'string')
-        return null;
       const to = target(binding.chatId);
-      if (to === null) return null;
+      if (to === null) return Promise.reject(offline());
+      if (to.recipient === true)
+        return Promise.reject(refusedHere(RECIPIENT_QUEUE_REFUSAL, 403));
       // Send now that stops the running turn or runs on kept settings needs
-      // the force's revision 2 (CAN-6924); an older web core keeps REST's.
+      // the force's revision 2 (CAN-6924).
       const sendNow =
         input.interruptTurnId !== undefined || input.runOnKeptSettings === true;
       if (
-        sendNow &&
-        (to.connection.schemaRevision?.('core.chat.queue.entry.force') ?? 1) <
-          CORE_CHAT_QUEUE_ENTRY_FORCE_SEND_NOW_REVISION
+        (operation === 'edit' && typeof input.content !== 'string') ||
+        (sendNow &&
+          (to.connection.schemaRevision?.('core.chat.queue.entry.force') ?? 1) <
+            CORE_CHAT_QUEUE_ENTRY_FORCE_SEND_NOW_REVISION)
       )
-        return null;
+        return Promise.reject(refusedHere(GENERIC_FAILURE_MESSAGE));
       // The revision is fixed on the command with its id, so a retry under
       // the same key sends the same params (an edit that applied but lost
       // its answer replays rather than reading as key reuse).
@@ -420,7 +471,9 @@ export function webCoreQueueRoute(
 
     editHold({ binding, turnId, stateVersion, input }) {
       const to = target(binding.chatId);
-      if (to === null) return null;
+      if (to === null) return Promise.reject(offline());
+      if (to.recipient === true)
+        return Promise.reject(refusedHere(RECIPIENT_QUEUE_REFUSAL, 403));
       const holdError = (
         code: HoldCode | undefined,
         payload: CanopyErrorPayload,
@@ -497,10 +550,13 @@ export function webCoreQueueRoute(
 
     releaseHold({ binding, turnId, holdId, keepalive }) {
       const to = target(binding.chatId);
-      // Unless online nothing is sent, so the store's REST release runs
-      // instead; it never follows a release that may have landed.
-      if (to === null || to.connection.getSnapshot().state !== 'online')
-        return null;
+      // Unless online nothing is sent: Core's hold expiry ends it (CAN-6924).
+      if (
+        to === null ||
+        to.recipient === true ||
+        to.connection.getSnapshot().state !== 'online'
+      )
+        return Promise.resolve();
       const key = crypto.randomUUID();
       return (async () => {
         const reply = await to.connection.invoker.request(

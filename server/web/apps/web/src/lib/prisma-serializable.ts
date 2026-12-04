@@ -45,6 +45,15 @@ function adapterCode(adapterError: unknown): unknown {
   return adapterError.cause.originalCode ?? adapterError.cause.code;
 }
 
+/**
+ * Detect Prisma's interactive transaction errors (P2028): the transaction
+ * couldn't start in time, waiting for a pooled connection, or expired.
+ * Either way it rolled back.
+ */
+export function isTransactionTimeout(error: unknown): boolean {
+  return errorCode(error) === 'P2028';
+}
+
 /** Detect a NOWAIT row lock that another transaction holds (55P03 only). */
 export function isLockNotAvailable(error: unknown): boolean {
   if (!isRecord(error)) return false;

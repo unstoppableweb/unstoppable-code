@@ -7,9 +7,18 @@ import type {
   MarketplaceSourcesClient,
   MarketplaceSourcesSnapshot,
 } from '@canopy/app-core/client';
-import { createHttpMarketplaceSourceAddSession } from './marketplace-source-add-session';
+import {
+  createHttpMarketplaceSourceAddSession,
+  routeRowOf,
+  syncRefusedUnsent,
+  unserved,
+} from './marketplace-source-add-session';
 import { createMarketplaceSourceOperations } from '@canopy/app-core/client';
 import { fetchBackendUrl } from '@/lib/backend-api/base';
+import {
+  webCoreUnlessRefused,
+  type WebCoreConnection,
+} from '@/lib/web-core-client/web-core-connection';
 import { verifiedOfficialMarketplaceProvider } from '@canopy/ui-shared/lib/unified-plugin-entry';
 
 const LIST_PATH = '/cloud/plugin-marketplaces';
@@ -23,6 +32,8 @@ export const MARKETPLACE_SOURCE_REVISION_CHANGED_TEXT =
 export const MARKETPLACE_SOURCE_UPDATE_DECLINED_TEXT =
   'Update cancelled. Nothing changed.';
 const SYNC_ERROR_FALLBACK_TEXT = 'The last sync failed.';
+const MARKETPLACE_SOURCE_ACCOUNT_CHANGED_TEXT =
+  'You switched accounts. Nothing more was changed.';
 
 /** A previewed update the user must accept before it is confirmed. */
 export interface MarketplaceSourceUpdateReview {
@@ -68,6 +79,17 @@ export interface HttpMarketplaceSourcesClientOptions {
   readonly now?: () => Date;
   readonly isCurrent?: () => boolean;
   readonly canCleanup?: () => boolean;
+  /**
+   * The page's web core connection (CAN-6924): list, Update and Remove go
+   * over `core.catalog.marketplace.*` while it serves them, else the routes.
+   * A page whose connection is still opening hands back a promise of it.
+   */
+  readonly webCore?: () =>
+    | WebCoreConnection
+    | null
+    | Promise<WebCoreConnection | null>;
+  /** Keeps that connection open for an Add session's steps. */
+  readonly hold?: <T>(write: () => Promise<T>) => Promise<T>;
 }
 
 type JsonRecord = Readonly<Record<string, unknown>>;
@@ -114,6 +136,18 @@ function failure(
     return new Error(MARKETPLACE_SOURCE_FORBIDDEN_TEXT);
   }
   return new Error(errorText(body, fallback));
+}
+
+/** A web core refusal as the route's status would read (404, 403, other). */
+function webCoreFailure(
+  error: { readonly kind: string; readonly message: string },
+  fallback: string,
+): Error {
+  if (error.kind === 'not_found')
+    return new Error(MARKETPLACE_SOURCE_UNAVAILABLE_TEXT);
+  if (error.kind === 'permission_denied')
+    return new Error(MARKETPLACE_SOURCE_FORBIDDEN_TEXT);
+  return new Error(error.message || fallback);
 }
 
 function sourceRoute(sourceId: string, suffix = ''): string {
@@ -276,6 +310,19 @@ function toSyncEnvelope(body: unknown): SyncEnvelope | null {
   };
 }
 
+/** A sync's envelope, or the error its caller shows. */
+function envelopeOf(body: unknown): SyncEnvelope {
+  const envelope = toSyncEnvelope(body);
+  if (envelope?.status === 'revision-mismatch') {
+    // One attempt only: a retry starts again from a fresh preview.
+    throw new Error(MARKETPLACE_SOURCE_REVISION_CHANGED_TEXT);
+  }
+  if (envelope === null) {
+    throw new Error('The marketplace returned an unexpected update result.');
+  }
+  return envelope;
+}
+
 /**
  * Cloud source management over the existing same-origin marketplace routes.
  * Refresh re-reads inventory and never syncs GitHub; Update is an explicit
@@ -288,7 +335,48 @@ export function createHttpMarketplaceSourcesClient(
   const operations = createMarketplaceSourceOperations();
   const now = options.now ?? ((): Date => new Date());
 
-  const list = async (): Promise<MarketplaceSourcesSnapshot> => {
+  // Once the account changes, nothing more is sent for the old one and its
+  // replies are dropped: an Update's apply would go out as the new account.
+  const stillCurrent = (): void => {
+    if (options.isCurrent?.() === false)
+      throw new Error(MARKETPLACE_SOURCE_ACCOUNT_CHANGED_TEXT);
+  };
+
+  // Refused for good, the routes stand in (CAN-6859).
+  const webCore = async (): Promise<WebCoreConnection | null> => {
+    const connection = (await options.webCore?.()) ?? null;
+    // A page waiting for its connection may get the next account's.
+    stillCurrent();
+    return webCoreUnlessRefused(connection);
+  };
+  const forCurrentAccount =
+    <A extends unknown[], R>(run: (...args: A) => Promise<R>) =>
+    async (...args: A): Promise<R> => {
+      stillCurrent();
+      const result = await run(...args);
+      stillCurrent();
+      return result;
+    };
+
+  const listRows = forCurrentAccount(async (): Promise<unknown[]> => {
+    const connection = await webCore();
+    if (connection !== null) {
+      const reply = await connection.invoker.request(
+        'core.catalog.marketplace.list',
+        {},
+      );
+      if (!reply.ok && !unserved(reply))
+        throw webCoreFailure(reply.error, 'Marketplaces could not be loaded.');
+      if (reply.ok) {
+        if (!isRecord(reply.value) || !Array.isArray(reply.value.marketplaces))
+          throw new Error(
+            'The marketplace inventory returned an unexpected result.',
+          );
+        return reply.value.marketplaces.map(routeRowOf);
+      }
+    }
+    // A switch while the web core held the call answers it unserved.
+    stillCurrent();
     const response = await request(LIST_PATH, { cache: 'no-store' });
     const body = await readJson(response);
     if (!response.ok) {
@@ -298,7 +386,11 @@ export function createHttpMarketplaceSourcesClient(
       throw new Error(
         'The marketplace inventory returned an unexpected result.',
       );
-    const rows = body.marketplaces;
+    return body.marketplaces;
+  });
+
+  const list = async (): Promise<MarketplaceSourcesSnapshot> => {
+    const rows = await listRows();
     return {
       sources: rows
         .map(toCloudMarketplaceSource)
@@ -315,36 +407,103 @@ export function createHttpMarketplaceSourcesClient(
     return source;
   };
 
-  const sync = async (
-    sourceId: string,
-    payload: object,
-  ): Promise<SyncEnvelope> => {
-    const response = await request(sourceRoute(sourceId, '/sync'), {
-      method: 'POST',
-      cache: 'no-store',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify(payload),
-    });
-    const body = await readJson(response);
-    const envelope = toSyncEnvelope(body);
-    if (envelope?.status === 'revision-mismatch') {
-      // One attempt only: a retry starts again from a fresh preview.
-      throw new Error(MARKETPLACE_SOURCE_REVISION_CHANGED_TEXT);
-    }
-    if (!response.ok) {
-      throw failure(response, body, 'The marketplace could not be updated.');
-    }
-    if (envelope === null) {
-      throw new Error('The marketplace returned an unexpected update result.');
-    }
-    return envelope;
-  };
+  const sync = forCurrentAccount(
+    async (
+      sourceId: string,
+      payload: { readonly confirm?: true; readonly expectedRevision?: string },
+    ): Promise<SyncEnvelope> => {
+      const connection = await webCore();
+      if (connection !== null) {
+        const reply = await connection.invoker.request(
+          'core.catalog.marketplace.sync',
+          {
+            marketplaceId: sourceId,
+            mode: payload.confirm ? 'apply' : 'preview',
+            expectedRevision: payload.expectedRevision ?? null,
+          },
+        );
+        if (!reply.ok && !unserved(reply) && !syncRefusedUnsent(reply))
+          throw webCoreFailure(
+            reply.error,
+            'The marketplace could not be updated.',
+          );
+        if (reply.ok) {
+          if (isRecord(reply.value) && reply.value.status === 'failed')
+            throw new Error(
+              stringField(reply.value, 'syncError') ?? SYNC_ERROR_FALLBACK_TEXT,
+            );
+          return envelopeOf({ sync: reply.value });
+        }
+      }
+      // A switch while the web core held the call answers it unserved.
+      stillCurrent();
+      const response = await request(sourceRoute(sourceId, '/sync'), {
+        method: 'POST',
+        cache: 'no-store',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      const body = await readJson(response);
+      if (
+        toSyncEnvelope(body)?.status !== 'revision-mismatch' &&
+        !response.ok
+      ) {
+        throw failure(response, body, 'The marketplace could not be updated.');
+      }
+      return envelopeOf(body);
+    },
+  );
+
+  /** True once it is gone (the route's 404 included), false if it stayed. */
+  const deleteSource = forCurrentAccount(
+    async (sourceId: string): Promise<boolean> => {
+      const connection = await webCore();
+      if (connection !== null) {
+        const reply = await connection.invoker.request(
+          'core.catalog.marketplace.delete',
+          {
+            marketplaceId: sourceId,
+            staged: false,
+            expectedSyncGeneration: null,
+          },
+        );
+        if (reply.ok)
+          return isRecord(reply.value) && reply.value.deleted === true;
+        // The route's 404: already gone. Another not_found, such as the
+        // connection's own, says nothing about the marketplace.
+        if (reply.error.code === 'core.catalog.marketplaceNotFound')
+          return true;
+        if (!unserved(reply))
+          throw webCoreFailure(
+            reply.error,
+            'The marketplace could not be removed.',
+          );
+      }
+      // A switch while the web core held the call answers it unserved.
+      stillCurrent();
+      const response = await request(sourceRoute(sourceId), {
+        method: 'DELETE',
+        cache: 'no-store',
+      });
+      const body = await readJson(response);
+      if (response.status === 404) return true;
+      if (!response.ok) {
+        throw failure(response, body, 'The marketplace could not be removed.');
+      }
+      return isRecord(body) && body.deleted === true;
+    },
+  );
 
   return {
     operations,
     createAddSession: (context) =>
       createHttpMarketplaceSourceAddSession({
         request,
+        // Never throws on an account switch: the session checks its own
+        // isCurrent and canCleanup once the connection settles.
+        webCore: async () =>
+          webCoreUnlessRefused((await options.webCore?.()) ?? null),
+        ...(options.hold === undefined ? {} : { hold: options.hold }),
         operations,
         isCurrent: () =>
           options.isCurrent?.() !== false && context?.isCurrent() !== false,
@@ -396,16 +555,7 @@ export function createHttpMarketplaceSourcesClient(
     },
 
     async remove(sourceId): Promise<MarketplaceSourceRemoveResult> {
-      const response = await request(sourceRoute(sourceId), {
-        method: 'DELETE',
-        cache: 'no-store',
-      });
-      const body = await readJson(response);
-      if (response.status === 404) return { removed: true };
-      if (!response.ok) {
-        throw failure(response, body, 'The marketplace could not be removed.');
-      }
-      if (isRecord(body) && body.deleted === true) return { removed: true };
+      if ((await deleteSource(sourceId)) === true) return { removed: true };
       // Nothing was deleted: report the authoritative state, not a guess.
       const survivor = (await list()).sources.find(
         (entry) => entry.id === sourceId,

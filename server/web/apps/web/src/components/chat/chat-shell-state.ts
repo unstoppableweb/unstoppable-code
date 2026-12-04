@@ -41,7 +41,6 @@ export function projectCloudWorktreeStreaming(
   state: RemoteControlSessionShellState,
   bootstrapActiveChatIds: readonly string[] = [],
   liveMessages: readonly RemoteControlChatEventPayload[] = [],
-  compactingChatIds: readonly string[] = [],
   continuingChatIds: readonly string[] = [],
   /** Live background tasks per cloud chat (CAN-4050), from the task store. */
   backgroundTaskCounts: ReadonlyMap<string, number> = NO_BACKGROUND_TASKS,
@@ -88,26 +87,13 @@ export function projectCloudWorktreeStreaming(
     }
   }
 
-  // `continuing` is checked first: it is the phase BEFORE the replacement
-  // session exists, so a chat cannot be compacting at the same time.
-  //
-  // Both id sets are keyed on the external id. The two producers happen to
-  // agree on the local form today, but the continuation tracks whichever id
-  // its caller sent, so normalizing one and not the other would leave an
-  // asymmetry invisible at the call site and a silent mismatch the first time
-  // either producer changed namespace form.
-  const compacting = new Set(compactingChatIds.map(cloudExternalIdOf));
+  // Keyed on the external id: the continuation tracks whichever id its
+  // caller sent.
   const continuing = new Set(continuingChatIds.map(cloudExternalIdOf));
   const streamingStatusOf = (
     chatId: string,
-  ): RemoteControlChatStreamingStatus | undefined => {
-    const externalId = cloudExternalIdOf(chatId);
-    return continuing.has(externalId)
-      ? 'continuing'
-      : compacting.has(externalId)
-        ? 'compacting'
-        : undefined;
-  };
+  ): RemoteControlChatStreamingStatus | undefined =>
+    continuing.has(cloudExternalIdOf(chatId)) ? 'continuing' : undefined;
   return {
     ...state,
     worktrees: state.worktrees.map((worktree) => {
@@ -119,9 +105,7 @@ export function projectCloudWorktreeStreaming(
         ...(backgroundTasks === undefined ? {} : { backgroundTasks }),
       };
     }),
-    ...(compacting.size === 0 &&
-    continuing.size === 0 &&
-    backgroundTaskCounts.size === 0
+    ...(continuing.size === 0 && backgroundTaskCounts.size === 0
       ? {}
       : {
           chatSummaries: state.chatSummaries.map((summary) => {

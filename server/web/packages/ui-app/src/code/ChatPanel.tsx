@@ -188,6 +188,12 @@ export interface ChatPanelProps {
   /** Whether queue mutation controls are available for this viewer. */
   readonly queueActionsEnabled?: boolean;
   /**
+   * Set when another computer may open a delivery row for editing: such a row
+   * takes neither focus nor a draft here until Edit is pressed here
+   * (CAN-8779).
+   */
+  readonly requireLocalEdit?: boolean;
+  /**
    * Set when this viewer controls the computer the chat runs on: a row that
    * computer holds after a restart can only be sent there (CAN-7947).
    */
@@ -333,6 +339,7 @@ export function ChatPanel({
   onStop,
   onCancelQueuedMessage,
   queueActionsEnabled = true,
+  requireLocalEdit = false,
   queuedHeldOn,
   queuesSendsBehindPendingMessages = false,
   providerType,
@@ -1084,6 +1091,10 @@ export function ChatPanel({
           <InputDeliveryList
             onError={setQueueEditNotice}
             rows={thread?.inputDelivery ?? []}
+            requireLocalEdit={requireLocalEdit}
+            // A host that checks the editor's session (CAN-8815): drafts
+            // save within this surface's own, never into a reopened one.
+            editTokens={targetCapabilities.chatDeliveryEditTokens === true}
             onFocusedRowRemoved={() => {
               composerContainer.current
                 ?.querySelector<HTMLElement>(
@@ -1098,6 +1109,9 @@ export function ChatPanel({
                 rowRevision: row.revision,
                 action,
                 ...(text !== undefined ? { text } : {}),
+                ...(row.editToken !== undefined
+                  ? { editToken: row.editToken }
+                  : {}),
               })
             }
           />

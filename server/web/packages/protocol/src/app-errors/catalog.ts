@@ -376,6 +376,18 @@ export const APP_ERROR_CATALOG = {
     },
     summary: 'Sign-in program failed to launch',
   },
+  // CAN-4731: the daemon's push refuses while the vault holding the saved
+  // GitHub token is locked, rather than push under another identity.
+  'external.github_token_locked': {
+    kind: 'external',
+    recovery: 'fix_first',
+    copy: {
+      title: "Couldn't read your saved GitHub token.",
+      description:
+        "Your system's credential store is locked. Unlock it, then push again.",
+    },
+    summary: 'Saved GitHub token locked',
+  },
 } as const satisfies Record<string, AppErrorDefinition>;
 
 for (const definition of Object.values(APP_ERROR_CATALOG)) {

@@ -29,6 +29,7 @@ import {
 } from '@canopy/protocol/device-relay';
 import {
   AppAdvisorWindowParamsSchema,
+  DELIVERY_EDIT_TOKEN_PROTOCOL_VERSION,
   REMOTE_METHODS,
   REMOTE_TRANSPORT_DISCONNECTED_CODE,
   RemoteTransportDisconnectedError,
@@ -173,6 +174,7 @@ const TOKEN_FAILURES: Record<
     code: 'entitlement_unavailable',
     retryable: true,
   },
+  busy: { code: 'protocol', retryable: true },
 };
 
 function isTokenErrorCode(value: unknown): value is DeviceRelayTokenErrorCode {
@@ -286,7 +288,6 @@ function truncate(value: string, max: number): string {
   return value.length > max ? value.slice(0, max) : value;
 }
 
-/** A structured-clone-safe, schema-sized error for a tab. */
 /** A secret answer that came from a tab without a private handoff. */
 class SecretSettleRefusedError extends Error {
   readonly code = DIRECT_SECRET_SETTLE_OTHER_TAB_CODE;
@@ -296,7 +297,8 @@ class SecretSettleRefusedError extends Error {
   }
 }
 
-function toDirectError(error: unknown): DirectError {
+/** A structured-clone-safe, schema-sized error for a tab. */
+export function toDirectError(error: unknown): DirectError {
   const shape = (
     name: string,
     message: string,
@@ -329,7 +331,12 @@ function toDirectError(error: unknown): DirectError {
         : 'unknown',
     );
   if (error instanceof RpcRemoteError)
-    return shape(error.name, error.message, error.code);
+    return {
+      ...shape(error.name, error.message, error.code),
+      ...(error.operationFailure
+        ? { operationFailure: error.operationFailure }
+        : {}),
+    };
   if (error instanceof Error) return shape(error.name, error.message);
   return shape('Error', DIRECT_FAILURE_MESSAGES.protocol);
 }
@@ -590,6 +597,20 @@ export function createDirectOwnerHost(
       : 'unsupported';
   }
 
+  /** Whether the open session's host checks an editor's token (CAN-8815). */
+  function deliveryEditTokenSupport(
+    account: AccountContext,
+    deviceId: string,
+  ): boolean {
+    const connection = account.computers.get(deviceId)?.connection;
+    const version = connection?.hostInfo?.version?.protocolVersion;
+    return (
+      connection?.status === 'connected' &&
+      version !== undefined &&
+      version >= DELIVERY_EDIT_TOKEN_PROTOCOL_VERSION
+    );
+  }
+
   function computersOf(account: AccountContext): DirectComputer[] {
     const listed = new Map<string, DirectComputer>();
     const ownId = account.identity?.deviceId;
@@ -610,6 +631,10 @@ export function createDirectOwnerHost(
       secretRequests: secretRequestSupport(account, deviceId),
       bots: botSupport(account, deviceId),
       botsArchive: botArchiveSupport(account, deviceId),
+      archiveScheduleImpact:
+        account.computers.get(deviceId)?.connection?.hostInfo?.features
+          ?.archiveScheduleImpact === true,
+      deliveryEditTokens: deliveryEditTokenSupport(account, deviceId),
     });
     for (const peer of peers) {
       if (peer.deviceId === ownId) continue;

@@ -152,6 +152,9 @@ export const COMPOSER_NOTICE_ORDER = [
   waits('suggestion', 'organization-items-left-out'),
   waits('suggestion', 'connectors-left-out'),
   waits('suggestion', 'mods-skipped'),
+  // An organization recommends tools the member hasn't turned on in this
+  // project (CAN-8460). Below the notices about this chat's own state.
+  waits('suggestion', 'recommended-connectors-hint'),
   // Web cloud chat: who shared it, or with how many. Standing context with no
   // close, so it ranks lowest and never hides a notice that asks for action.
   waits('suggestion', 'chat-shared-context'),

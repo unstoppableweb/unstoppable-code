@@ -314,6 +314,12 @@ export interface WorkEntryRowProps {
    */
   archiveAction?: WorkEntryRowCompactAction;
   /**
+   * Compact rows only: with no `onArchive`, show ••• in the empty Archive
+   * slot on a mouse too, not only on touch, so a row whose menu holds its
+   * other actions (a Bot row) shows its menu button on hover.
+   */
+  menuButtonOnHover?: boolean;
+  /**
    * The rows of the entry's menu, shown in the shared menu surface under the
    * ••• button or at a right-click. Supplying this (or `renderMenu`) shows
    * the ••• button and enables the context menu.
@@ -421,6 +427,7 @@ function WorkEntryRowImpl({
   archiveDisabledReason,
   archiveAction,
   renderMenuItems,
+  menuButtonOnHover = false,
   renderMenu,
   menuLabel,
   renderUnreadPreview,
@@ -650,6 +657,7 @@ function WorkEntryRowImpl({
     ? compactTitleReserveClassName(
         actionCount,
         coarseActionCount,
+        hasTrailingStatus,
         hasMetadataBadge,
       )
     : titleReserveClassName(actionCount, hasTrailingStatus, hasMetadataBadge);
@@ -886,6 +894,7 @@ function WorkEntryRowImpl({
           openSettingsLabel={openSettingsLabel}
           archiveDisabledReason={archiveDisabledReason}
           archiveAction={archiveAction}
+          menuButtonOnHover={menuButtonOnHover}
           menuButtonRef={hasMenu ? menuButtonRef : undefined}
           menuOpen={menuOpen}
           onToggleMenu={toggleMenuFromButton}
@@ -974,13 +983,17 @@ function titleReserveClassName(
 /**
  * The compact title reserve: the two 28px hover buttons, side by side, and
  * their 2px inset (58px) on hover, or three with the Settings cog (86px),
- * and the touch-only ••• on a coarse pointer.
+ * and the touch-only ••• on a coarse pointer. As on regular rows, the title
+ * carries it only while no status renders; otherwise the status slot's
+ * padding does, and a second reserve here would clip the title (CAN-8922).
  */
 function compactTitleReserveClassName(
   actionCount: number,
   coarseActionCount: number,
+  hasTrailingStatus: boolean,
   hasMetadataBadge: boolean,
 ): string {
+  if (hasTrailingStatus) return '';
   const hover =
     actionCount === 3
       ? 'group-hover/sidebar-item:pr-21.5 group-focus-within/sidebar-item:pr-21.5'
@@ -1321,6 +1334,8 @@ interface WorkEntryRowCompactActionsProps {
   openSettingsLabel?: string;
   archiveDisabledReason?: string;
   archiveAction?: WorkEntryRowCompactAction;
+  /** Show ••• in the empty Archive slot on a mouse too. */
+  menuButtonOnHover?: boolean;
   /** The ••• button's ref; omitted when the row has no menu. */
   menuButtonRef?: RefObject<HTMLButtonElement | null>;
   menuOpen: boolean;
@@ -1345,6 +1360,7 @@ function WorkEntryRowCompactActions({
   openSettingsLabel = 'Settings',
   archiveDisabledReason,
   archiveAction = ARCHIVE_ACTION,
+  menuButtonOnHover = false,
   menuButtonRef,
   menuOpen,
   onToggleMenu,
@@ -1353,6 +1369,8 @@ function WorkEntryRowCompactActions({
   const slot = (
     <span aria-hidden="true" className="w-7 shrink-0 pointer-coarse:hidden" />
   );
+  const menuInArchiveSlot =
+    menuButtonOnHover && onArchive === undefined && menuButtonRef !== undefined;
   return (
     <span
       className={`pointer-events-none absolute inset-y-0 flex items-center ${
@@ -1411,13 +1429,17 @@ function WorkEntryRowCompactActions({
           tooltipLabel={archiveDisabledReason ?? archiveAction.label}
           data-testid={testIdFor(archiveAction.testIdSuffix)}
         />
-      ) : (
+      ) : menuInArchiveSlot ? null : (
         slot
       )}
       {/* RailIconButton sits in a tooltip wrapper, so the wrapper is what
-          leaves fine pointers, and no empty item stays in the cluster. */}
+          leaves fine pointers, and no empty item stays in the cluster. With
+          menuButtonOnHover and no Archive, ••• takes the Archive slot for
+          every pointer instead, so one button carries the menu's anchor. */}
       {menuButtonRef && (
-        <span className="flex pointer-fine:hidden">
+        <span
+          className={menuInArchiveSlot ? 'flex' : 'flex pointer-fine:hidden'}
+        >
           <RailIconButton
             ref={menuButtonRef}
             icon={MoreHorizontalIcon}
@@ -1428,6 +1450,9 @@ function WorkEntryRowCompactActions({
             aria-label="More actions"
             aria-haspopup="menu"
             aria-expanded={menuOpen}
+            {...(menuInArchiveSlot
+              ? { tone: 'neutral' as const, tooltipLabel: 'More actions' }
+              : {})}
             data-testid={testIdFor('-menu')}
           />
         </span>

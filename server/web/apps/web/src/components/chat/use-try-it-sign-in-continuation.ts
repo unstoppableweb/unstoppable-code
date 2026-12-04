@@ -35,7 +35,10 @@ import {
   peekGuestDraft,
   subscribeGuestDraft,
 } from '@/lib/guest-draft-store';
-import { cloudExternalIdOf } from '@/lib/cloud-client/cloud-snapshot';
+import {
+  cloudChatLocalId,
+  cloudExternalIdOf,
+} from '@/lib/cloud-client/cloud-snapshot';
 import {
   markTryItLaunchContinued,
   readTryItLaunch,
@@ -51,13 +54,19 @@ import {
   updateTryItContinuation,
   withoutTryItFailure,
   markTryItAuthDeparture,
+  markTryItSendFailed,
   ownsStagedTryItDraft,
   writeTryItContinuation,
   type WebTryItContinuation,
 } from '@/lib/try-it/try-it-continuation-store';
 import { navigateToHref } from '@/lib/browser-navigation';
-import type { WebTryItRunnerPorts } from '@/lib/try-it/try-it-continuation-runner';
+import type {
+  readTryItConversationPage as ReadTryItConversationPage,
+  WebTryItRunnerPorts,
+} from '@/lib/try-it/try-it-continuation-runner';
+import type { WebCoreConnection } from '@/lib/web-core-client/web-core-connection';
 import { CHAT_SHELL_SESSION_ID } from './chat-session-key';
+import { webCoreChatScope } from './web-core-cloud-chat-thread';
 
 /**
  * Guest Try it sign-in continuation on `/chat` (CAN-4396). Mounted once by
@@ -347,6 +356,35 @@ export interface UseTryItSignInContinuationInput {
   sharedChatIds: ReadonlySet<string>;
   transcriptPendingChatIds: readonly string[];
   sendCommand: WebTryItRunnerPorts['sendCommand'];
+  /** The page's web core connection, which reads the conversation (CAN-6924). */
+  webCore: WebCoreConnection | null;
+}
+
+/** The runner's ports over the hook's latest input. */
+function runnerPorts(
+  latest: { readonly current: UseTryItSignInContinuationInput },
+  mounted: { readonly current: boolean },
+  readPage: typeof ReadTryItConversationPage,
+): WebTryItRunnerPorts {
+  return {
+    current: () => ({
+      ...latest.current,
+      signedIn: mounted.current && latest.current.account === 'signed-in',
+    }),
+    sendCommand: (request) => latest.current.sendCommand(request),
+    navigate: navigateToHref,
+    readConversationPage: (chatId, cursor) => {
+      const { webCore, shell } = latest.current;
+      return readPage(
+        webCore,
+        shell === null
+          ? null
+          : (webCoreChatScope(shell, cloudChatLocalId(chatId)) ?? 'absent'),
+        chatId,
+        cursor,
+      );
+    },
+  };
 }
 
 export interface TryItSignInContinuation {
@@ -396,6 +434,12 @@ function serverDraftSnapshot(): null {
   return null;
 }
 
+function serverOffline(): null {
+  return null;
+}
+
+function noop(): void {}
+
 export function useTryItSignInContinuation(
   input: UseTryItSignInContinuationInput,
 ): TryItSignInContinuation {
@@ -405,6 +449,7 @@ export function useTryItSignInContinuation(
     shell,
     sharedChatIds,
     transcriptPendingChatIds,
+    webCore,
   } = input;
   const [activeAuthChat, setActiveAuthChat] = useState<string | null>(null);
   // Keyed by account and request, so an account change never carries a
@@ -665,37 +710,38 @@ export function useTryItSignInContinuation(
 
   const run = useCallback((chatExternalId: string): void => {
     void import('@/lib/try-it/try-it-continuation-runner')
-      .then(({ runWebTryItContinuation }) =>
-        runWebTryItContinuation(chatExternalId, {
-          current: () => ({
-            ...latest.current,
-            signedIn: mounted.current && latest.current.account === 'signed-in',
-          }),
-          sendCommand: (request) => latest.current.sendCommand(request),
-          navigate: navigateToHref,
-        }),
+      .then(({ runWebTryItContinuation, readTryItConversationPage }) =>
+        runWebTryItContinuation(
+          chatExternalId,
+          runnerPorts(latest, mounted, readTryItConversationPage),
+        ),
       )
-      .catch(() => {
-        const record = readTryItContinuation(chatExternalId);
-        if (record)
-          updateTryItContinuation(
-            chatExternalId,
-            record.requestId,
-            (current) =>
-              current.status === 'completed'
-                ? current
-                : { ...current, status: 'failed', failure: 'send-failed' },
-          );
-      });
+      .catch(() => markTryItSendFailed(chatExternalId));
   }, []);
   const attempted = useRef(new Set<string>());
+  // A run that found no online connection runs again on the next connection,
+  // keyed by its generation so a drop and reconnect is a new key.
+  const webCoreLive = useSyncExternalStore(
+    useCallback(
+      (listener: () => void) => webCore?.subscribe(listener) ?? noop,
+      [webCore],
+    ),
+    () => {
+      const snapshot = webCore?.getSnapshot();
+      return snapshot?.state === 'online' ? snapshot.generation : null;
+    },
+    serverOffline,
+  );
+  // null while the shell loads, so loading to an empty chat list reruns too.
   const shellReadiness =
-    shell?.chatSummaries
-      .map(
-        (summary) =>
-          `${summary.chatId}/${summary.workspaceLocalId}/${summary.worktreeLocalId}`,
-      )
-      .join('|') ?? '';
+    shell === null
+      ? null
+      : shell.chatSummaries
+          .map(
+            (summary) =>
+              `${summary.chatId}/${summary.workspaceLocalId}/${summary.worktreeLocalId}`,
+          )
+          .join('|');
   useEffect(() => {
     if (account !== 'signed-in' || !accountKey) return;
     // Settled records never run, so they never need the runner chunk.
@@ -706,7 +752,7 @@ export function useTryItSignInContinuation(
     if (candidates.length === 0) return;
     let cancelled = false;
     const process = async (): Promise<void> => {
-      const { runWebTryItContinuation } =
+      const { runWebTryItContinuation, readTryItConversationPage } =
         await import('@/lib/try-it/try-it-continuation-runner');
       for (const record of candidates) {
         if (cancelled) continue;
@@ -719,24 +765,21 @@ export function useTryItSignInContinuation(
           accountKey,
           record.requestId,
           shellReadiness,
+          webCoreLive,
         ]);
         if (!eligible || attempted.current.has(key)) continue;
         attempted.current.add(key);
-        await runWebTryItContinuation(record.sourceChatId, {
-          current: () => ({
-            ...latest.current,
-            signedIn: mounted.current && latest.current.account === 'signed-in',
-          }),
-          sendCommand: (request) => latest.current.sendCommand(request),
-          navigate: navigateToHref,
-        });
+        await runWebTryItContinuation(
+          record.sourceChatId,
+          runnerPorts(latest, mounted, readTryItConversationPage),
+        );
       }
     };
     void process().catch(() => {});
     return () => {
       cancelled = true;
     };
-  }, [account, accountKey, records, shellReadiness, run]);
+  }, [account, accountKey, records, shellReadiness, webCoreLive, run]);
 
   const retryContinuation = useCallback(
     (chatId: string): void => {

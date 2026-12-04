@@ -63,6 +63,8 @@ import { LIVE_OWNER_ORGANIZATION_FILTER } from '@/lib/shared-resources/owner-org
 import {
   existingSharedResourceOwnerOrg,
   PUBLISHER_ROLE_REFUSAL,
+  sharedByUserIdForCreate,
+  sharedByUserIdUpdate,
   sharedResourceRefusalBody,
   type SharedResourceRefusalBody,
 } from '@/lib/shared-resources/shared-resource-auth';
@@ -1560,6 +1562,7 @@ export async function createPipeline(
         triggerTypes: parsedPipeline.triggerTypes.map(toPrismaTriggerType),
         ...pipelineDerivedFieldsForSave(parsedPipeline),
         createdByUserId: user.id,
+        sharedByUserId: sharedByUserIdForCreate(ownerData, user.id),
         ...ownerData,
       },
       include: PIPELINE_INCLUDE,
@@ -1746,6 +1749,7 @@ export async function updatePipeline(
         // these were stored.
         ...pipelineDerivedFieldsForSave(parsedPipeline),
         ...(ownerData ?? {}),
+        ...sharedByUserIdUpdate(pipeline, ownerData, user.id),
       },
     });
     if (written.count === 0) {

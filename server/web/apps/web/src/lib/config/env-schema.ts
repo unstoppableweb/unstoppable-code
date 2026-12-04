@@ -174,7 +174,8 @@ export const ENV_SETTINGS = {
   ),
   CANOPY_REALTIME_STREAM_ENABLED: flagSetting(
     'core',
-    'Enables realtime event streams over PostgreSQL LISTEN.',
+    'Enables realtime event streams over PostgreSQL LISTEN. Off, web /chat has no cloud chats.',
+    { default: 'true' },
   ),
   CANOPY_REALTIME_MAX_SUBSCRIBERS_PER_SCOPE: intSetting(
     'core',
@@ -715,6 +716,11 @@ export const ENV_SETTINGS = {
     'HMAC secret shared with the device relay.',
     { secretFile: true },
   ),
+  DEVICE_RELAY_REVOCATIONS_SECRET: secret(
+    'relays',
+    'Bearer secret the device relay presents to pull the revoked-token list. Unset, the pull route refuses and the relay keeps checking tokens only at connect.',
+    { secretFile: true },
+  ),
   PIPELINE_RELAY_URL: setting('relays', 'Pipeline relay URL for cloud runs.'),
   PIPELINE_RELAY_TOKEN_SECRET: secret(
     'relays',
@@ -735,6 +741,15 @@ export const ENV_SETTINGS = {
     'Cloud runner layer download URL.',
   ),
   PIPELINE_RUNNER_LAYER_DIGEST: setting('relays', 'Cloud runner layer digest.'),
+  VOICE_TURN_HOST: setting(
+    'relays',
+    'TURN server hostname for phone voice calls, without scheme or port. Phone call TURN credentials need it and `VOICE_TURN_SECRET`.',
+  ),
+  VOICE_TURN_SECRET: secret(
+    'relays',
+    'Shared secret of the TURN server (coturn `static-auth-secret`), at least 32 characters.',
+    { secretFile: true },
+  ),
 
   // Mobile push ------------------------------------------------------------
   FCM_SERVICE_ACCOUNT_JSON: secret(
@@ -1274,10 +1289,6 @@ export const ENV_SETTINGS = {
   CLOUD_RUN_SUPERVISOR_SHUTDOWN_CLEANUP_MS: intSetting(
     'cloud',
     'Cloud run supervisor shutdown cleanup.',
-  ),
-  CLOUD_STREAM_MAX_LIFETIME_MS: intSetting(
-    'cloud',
-    'Maximum cloud event stream lifetime.',
   ),
   CLOUD_OWN_KEY_COMPUTE_USD_PER_MONTH: numSetting(
     'cloud',

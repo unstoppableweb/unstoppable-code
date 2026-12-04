@@ -6,6 +6,7 @@ import {
   type CapabilitySetupItemRef,
   type CatalogProjectSetupGetResult,
   type StoredProjectConnectorSetup,
+  type StoredProjectRecommendedConnectorSetup,
 } from '@canopy/protocol/canopy-core';
 
 /**
@@ -71,6 +72,7 @@ export type ProjectSetupState = Pick<
   | 'dismissedRecommendations'
   | 'canEdit'
   | 'connectors'
+  | 'recommendedConnectors'
 >;
 
 /** The project's own part of its setup, as a save sends it. */
@@ -83,6 +85,7 @@ export interface ProjectSetupWrite {
    * the stored connections stay as they are.
    */
   readonly connectors?: StoredProjectConnectorSetup;
+  readonly recommendedConnectors?: StoredProjectRecommendedConnectorSetup;
 }
 
 /** The section a ref belongs to, or null for a kind the panel does not list. */

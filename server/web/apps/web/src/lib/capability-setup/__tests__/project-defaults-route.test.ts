@@ -9,6 +9,23 @@
  * the codes the shared page reloads on.
  */
 jest.mock('server-only', () => ({}));
+let mockAccountConnectionsEnabled = true;
+jest.mock('@/lib/feature-flags/mcp-account-connections', () => ({
+  isMcpAccountConnectionsEnabledFor: async () => mockAccountConnectionsEnabled,
+}));
+jest.mock('@/lib/feature-flags/context', () => ({
+  buildBrowserUserFeatureFlagContext: async () => ({
+    kind: 'user',
+    key: 'member',
+  }),
+}));
+let mockBrandResolved = true;
+jest.mock('@/lib/brand', () => ({
+  requireBrandForRequest: async () =>
+    mockBrandResolved
+      ? { id: 'test-brand' }
+      : Response.json({ error: 'Unknown brand' }, { status: 404 }),
+}));
 jest.mock('@/lib/prisma', () => ({ prisma: {} }));
 const mockStore: { current: unknown } = { current: null };
 jest.mock('@/lib/capability-setup/prisma-store', () => ({
@@ -60,7 +77,12 @@ jest.mock('@/lib/web-core/idempotency', () => {
   };
 });
 
-import type { CapabilitySetupStore, OrganizationItemRecord } from '../service';
+import type {
+  CapabilitySetupStore,
+  OrganizationItemRecord,
+  RecommendedConnectorCandidatesStore,
+} from '../service';
+import { handleRecommendedConnectorCandidates } from '../recommended-connector-candidates-route';
 import { handleProjectDefaults } from '../project-defaults-route';
 
 const ORG = { id: 1, externalId: '00000000-0000-4000-8000-0000000000aa' };
@@ -73,9 +95,19 @@ const FOREIGN = {
   id: '00000000-0000-4000-8000-00000000c003',
 };
 
-function memoryStore(): CapabilitySetupStore {
-  let defaults: { items: unknown; connectorItems: unknown; revision: number } =
-    { items: [], connectorItems: [], revision: 0 };
+function memoryStore(): CapabilitySetupStore &
+  RecommendedConnectorCandidatesStore {
+  let defaults: {
+    items: unknown;
+    connectorItems: unknown;
+    recommendedConnectorItems: unknown;
+    revision: number;
+  } = {
+    items: [],
+    connectorItems: [],
+    recommendedConnectorItems: [],
+    revision: 0,
+  };
   const records: OrganizationItemRecord[] = [
     {
       ...REVIEW,
@@ -86,6 +118,28 @@ function memoryStore(): CapabilitySetupStore {
     { ...FOREIGN, name: 'Foreign', description: null, ownerOrganizationId: 2 },
   ];
   return {
+    listCatalogServers: async (brandId) =>
+      brandId === 'test-brand'
+        ? ['linear-a', 'linear-b', 'slack'].map((key) => ({
+            key,
+            name: key,
+            logoUrl: null,
+            desktopOnly: false,
+            available: true,
+          }))
+        : [],
+    catalogServers: async (brandId, keys) =>
+      brandId === 'test-brand'
+        ? keys
+            .filter((key) => key === 'slack' || key === 'linear')
+            .map((key) => ({
+              key,
+              name: key,
+              logoUrl: null,
+              desktopOnly: false,
+              available: true,
+            }))
+        : [],
     organization: async (externalId) =>
       externalId === ORG.externalId ? ORG : null,
     role: async (_organizationId, userId) =>
@@ -97,11 +151,16 @@ function memoryStore(): CapabilitySetupStore {
       defaults = {
         items: JSON.parse(JSON.stringify(written.items)),
         connectorItems: JSON.parse(JSON.stringify(written.connectorItems)),
+        recommendedConnectorItems: written.recommendedConnectorItems,
         revision: expected + 1,
       };
       return { ok: true, revision: defaults.revision };
     },
-    readProjectSetup: async () => ({ setup: null, revision: 0 }),
+    readProjectSetup: async () => ({
+      setup: null,
+      recommendedConnectorSetup: { added: [], removed: [] },
+      revision: 0,
+    }),
     writeProjectSetup: async () => ({ ok: false }),
     items: async (refs) =>
       records.filter((record) =>
@@ -136,6 +195,8 @@ const put = (body: unknown) =>
   );
 
 beforeEach(() => {
+  mockBrandResolved = true;
+  mockAccountConnectionsEnabled = true;
   mockStore.current = memoryStore();
   mockKeys.length = 0;
 });
@@ -182,6 +243,8 @@ test('an admin saves under the web core keyed write; a stale revision is 409 rev
     principal: 'user:ext-10',
     name: 'core.catalog.organizationDefaults.update',
     key: 'k1',
+    // A save without recommendations keeps the plain params as its digest,
+    // so a key committed before them still replays.
     params: {
       organizationId: ORG.externalId,
       expectedRevision: 0,
@@ -223,4 +286,103 @@ test('an unknown organization is 404', async () => {
     '00000000-0000-4000-8000-0000000000ff',
   );
   expect(response.status).toBe(404);
+});
+
+test('an unresolved request brand refuses reads and writes', async () => {
+  mockUser.current = as(10);
+  mockBrandResolved = false;
+  expect((await get()).status).toBe(404);
+  expect((await put({})).status).toBe(404);
+});
+
+test('recommended connectors round-trip, survive old writers, and reject unknown additions', async () => {
+  mockUser.current = as(10);
+  const ref = { kind: 'recommendedConnector', serverKey: 'slack' };
+  const saved = await put({
+    expectedRevision: 0,
+    items: [],
+    recommendedConnectors: [ref, ref],
+    idempotencyKey: 'route-recommend-org',
+  });
+  expect(saved.status).toBe(200);
+  expect(await saved.json()).toMatchObject({
+    recommendedConnectors: { items: [{ ref, available: true }] },
+  });
+  const read = await get();
+  expect(await read.json()).toMatchObject({
+    recommendedConnectors: { items: [{ ref }] },
+  });
+  const kept = await put({
+    expectedRevision: 1,
+    items: [],
+    idempotencyKey: 'route-keep-org',
+  });
+  expect(await kept.json()).toMatchObject({
+    recommendedConnectors: { items: [{ ref }] },
+  });
+  const invalid = await put({
+    expectedRevision: 2,
+    items: [],
+    recommendedConnectors: [
+      { kind: 'recommendedConnector', serverKey: 'missing' },
+    ],
+    idempotencyKey: 'route-invalid-org',
+  });
+  expect(invalid.status).toBe(400);
+  expect(await invalid.json()).toMatchObject({ code: 'invalid_item' });
+});
+
+const getCandidates = (query = '') =>
+  handleRecommendedConnectorCandidates(
+    new Request(`https://x.test/api${query}`),
+    { kind: 'organization', organizationId: ORG.externalId },
+  );
+
+test('candidate GET parses search, cursor and limit and rejects invalid queries', async () => {
+  mockUser.current = as(10);
+  const first = await getCandidates('?query=LiNeAr&limit=1');
+  expect(first.status).toBe(200);
+  const page = await first.json();
+  expect(page).toMatchObject({
+    items: [{ ref: { serverKey: 'linear-a' } }],
+    nextCursor: expect.any(String),
+  });
+
+  const last = await getCandidates(
+    `?query=LiNeAr&limit=1&cursor=${encodeURIComponent(page.nextCursor)}`,
+  );
+  expect(last.status).toBe(200);
+  expect(await last.json()).toMatchObject({
+    items: [{ ref: { serverKey: 'linear-b' } }],
+    nextCursor: null,
+  });
+  expect((await getCandidates('?limit=51')).status).toBe(400);
+  expect((await getCandidates('?cursor=bad-offset')).status).toBe(400);
+});
+
+test('candidate GET refuses signed-out users and unresolved brands', async () => {
+  mockUser.current = null;
+  expect((await getCandidates()).status).toBe(401);
+  mockUser.current = as(10);
+  mockBrandResolved = false;
+  const unknownBrand = await getCandidates();
+  expect(unknownBrand.status).toBe(404);
+  expect(await unknownBrand.json()).toEqual({ error: 'Unknown brand' });
+});
+
+test('candidate GET hides inaccessible scopes and refuses non-editors', async () => {
+  mockUser.current = as(12);
+  expect((await getCandidates()).status).toBe(404);
+  mockUser.current = as(11);
+  const nonEditor = await getCandidates();
+  expect(nonEditor.status).toBe(403);
+  expect(await nonEditor.json()).toEqual({ error: expect.any(String) });
+});
+
+test('candidate GET returns 404 when account connections are disabled', async () => {
+  mockUser.current = as(10);
+  mockAccountConnectionsEnabled = false;
+  const unavailable = await getCandidates();
+  expect(unavailable.status).toBe(404);
+  expect(await unavailable.json()).toEqual({ error: 'Not found' });
 });

@@ -12,6 +12,8 @@ import {
   existingSharedResourceOwnerOrg,
   resolveSharedResourceOwnerForCreate,
   SharedResourceAuthError,
+  sharedByUserIdForCreate,
+  sharedByUserIdUpdate,
   sharedResourceAuthErrorResponse,
   type SharedResourceShareScope,
 } from '@/lib/shared-resources/shared-resource-auth';
@@ -960,6 +962,7 @@ export async function createSharedSkill(
         contentHash: parsedSkill.contentHash,
         userInvocable: parsedSkill.userInvocable,
         createdByUserId: user.id,
+        sharedByUserId: sharedByUserIdForCreate(ownerData, user.id),
         ...ownerData,
       },
       include: CUSTOM_SKILL_INCLUDE,
@@ -1225,6 +1228,7 @@ export async function updateSharedSkill(
             }
           : {}),
         ...(ownerData ?? {}),
+        ...sharedByUserIdUpdate(skill, ownerData, user.id),
       },
     });
     if (written.count === 0) {

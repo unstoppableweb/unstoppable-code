@@ -3,8 +3,7 @@
 // for the chat family (the account families are in account-events.ts), `core.events.ack` and `core.events.unsubscribe`.
 //
 // A subscription names one chat and replays Core's own per-session event
-// stream, the one `/api/cloud/chats/[chatId]/events/stream` proxies: each
-// durable `conversation.changed` frame becomes one item whose cursor sequence
+// stream: each durable `conversation.changed` frame becomes one item whose cursor sequence
 // is Core's global event sequence, so a resume is Core's `after=<sequence>`
 // and no second cursor store exists. Live deltas and composite stream
 // positions are not items. A cursorless open starts with one resync item this

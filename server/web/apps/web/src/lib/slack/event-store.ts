@@ -45,6 +45,8 @@ export interface SlackEventRecord extends SlackEventKey {
   readonly threadTs: string;
   readonly textEnc: string | null;
   readonly keyVersion: string | null;
+  /** How many files Slack listed on the message; 0 for none. */
+  readonly fileCount: number;
   readonly createdAt: Date;
 }
 
@@ -66,6 +68,8 @@ export interface SlackDispatchEventRow extends SlackEventKey {
   readonly threadTs: string;
   readonly textEnc: string | null;
   readonly keyVersion: string | null;
+  /** How many files Slack listed on the message; 0 for none. */
+  readonly fileCount: number;
   readonly abandonedAt: Date | null;
   readonly dispatchAttempts: number;
   readonly dispatchSendStartedAt: Date | null;
@@ -247,6 +251,7 @@ export const PRISMA_SLACK_DISPATCH_EVENT_STORE: SlackDispatchEventStore = {
         threadTs: true,
         textEnc: true,
         keyVersion: true,
+        fileCount: true,
         abandonedAt: true,
         dispatchAttempts: true,
         dispatchSendStartedAt: true,

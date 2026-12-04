@@ -10,6 +10,10 @@ import {
 } from '@canopy/ui-shared/components';
 import { carriedComposerDrafts } from '@/lib/remote-control/composer-draft-cache';
 import { RemoteControlFailureRecoveryPanel } from './chat/remote-control-failure-recovery';
+import {
+  useArchiveScheduleCheck,
+  type ArchiveScheduleCheckTarget,
+} from './use-archive-schedule-check';
 import { RemoteControlCommandFailure } from '@/lib/remote-control/command-completion';
 
 import {
@@ -146,7 +150,6 @@ import {
   ScrollToBottomButton,
   TurnWorkHeader,
   isStartingTurnOutput,
-  InputDeliveryList,
   QueuedMessageBubble,
   CenteredLoadingSpinner,
   DelayedLoadingPlaceholder,
@@ -227,6 +230,7 @@ import { useRemoteControlAskUserQuestionInteraction } from './use-remote-control
 import { useRemoteControlComposerQuestion } from './use-remote-control-composer-question';
 import { useRemoteControlModelAccessRecoveryInteraction } from './use-remote-control-model-access-recovery';
 import { creditNoticeVisibility } from '@canopy/ui-shared/lib';
+import { RemoteControlDeliveryList } from './remote-control-delivery-list';
 import type { RemoteControlPanelProps } from './remote-control-panel-stub';
 import type { RemoteControlSidebarTarget } from './remote-control-target-types';
 import type {
@@ -1243,12 +1247,46 @@ function RemoteControlWorktreeChatView({
   // declined-close cannot be triggered here; the bounded timeout above is the
   // backstop for any other decline (no removal delta) so a tab can never stay
   // hidden indefinitely.
+  // The paired computer's schedules the closed chat runs, checked first, as
+  // in the panel grid.
+  const archiveTargetRef = useRef<ArchiveScheduleCheckTarget>({
+    sessionId,
+    workspaceLocalId,
+    worktreeLocalId,
+  });
+  useEffect(() => {
+    archiveTargetRef.current = { sessionId, workspaceLocalId, worktreeLocalId };
+  }, [sessionId, workspaceLocalId, worktreeLocalId]);
+  const readArchiveTarget = useCallback(
+    (): ArchiveScheduleCheckTarget => archiveTargetRef.current,
+    [],
+  );
+  const archiveCheck = useArchiveScheduleCheck(
+    readArchiveTarget,
+    JSON.stringify([sessionId, workspaceLocalId, worktreeLocalId]),
+  );
+  // A close confirmed after the read picks its neighbor from the tabs and
+  // selection as they are then, not as they were at the click.
+  const closeSelectionRef = useRef({ tabSummaries, selectedChatId });
+  useEffect(() => {
+    closeSelectionRef.current = { tabSummaries, selectedChatId };
+  }, [tabSummaries, selectedChatId]);
   const handleCloseChat = (chatId: string): void => {
-    const visible = tabSummaries;
+    archiveCheck.checkArchive([chatId], () => closeChatNow(chatId));
+  };
+  const closeChatNow = (chatId: string): void => {
+    const { tabSummaries: visible, selectedChatId: selected } =
+      closeSelectionRef.current;
     const index = visible.findIndex((summary) => summary.chatId === chatId);
     const neighbor =
       index === -1 ? null : (visible[index - 1] ?? visible[index + 1] ?? null);
     const nextChatId = neighbor?.chatId ?? null;
+    // Seen at once by a close confirmed in the same warning: it picks its
+    // neighbor from the tabs left, and from the selection this one made.
+    closeSelectionRef.current = {
+      tabSummaries: visible.filter((summary) => summary.chatId !== chatId),
+      selectedChatId: selected === chatId ? nextChatId : selected,
+    };
     removePendingNewChatPredecessor(chatId, nextChatId ?? undefined);
     setPendingNewChats((current) =>
       current.filter(
@@ -1257,7 +1295,7 @@ function RemoteControlWorktreeChatView({
           pending.worktreeLocalId !== worktreeLocalId,
       ),
     );
-    if (selectedChatId === chatId) {
+    if (selected === chatId) {
       const pending = pendingFirstSendsRef.current.get(
         provisionalWorktreeChatId(worktreeLocalId),
       );
@@ -3389,6 +3427,7 @@ function RemoteControlWorktreeChatView({
           </PipelineRunReceiptHostProvider>
         </div>
       </Surface>
+      {archiveCheck.dialog}
     </RemoteControlTranscriptReadProviders>
   );
 }
@@ -4179,9 +4218,10 @@ function RemoteControlStandaloneChatView({
                       purchase={REMOTE_CONTROL_QUEUED_CREDITS_PURCHASE}
                     />
                   )}
-                <InputDeliveryList
+                <RemoteControlDeliveryList
                   onError={setQueueError}
                   rows={standaloneChat?.inputDelivery ?? []}
+                  target={queueTarget}
                   onFocusedRowRemoved={() => {
                     composerContainer.current
                       ?.querySelector<HTMLElement>(
@@ -4189,19 +4229,7 @@ function RemoteControlStandaloneChatView({
                       )
                       ?.focus();
                   }}
-                  onAction={async (row, action, text): Promise<void> => {
-                    if (!queueTarget) return;
-                    await sendQueueCommand({
-                      type: 'portal.chat.input_delivery',
-                      payload: {
-                        ...queueTarget,
-                        rowId: row.id,
-                        rowRevision: row.revision,
-                        action,
-                        ...(text !== undefined ? { text } : {}),
-                      },
-                    });
-                  }}
+                  send={sendQueueCommand}
                 />
                 <UnsavedMessageEdits
                   drafts={unsavedQueueEdits}

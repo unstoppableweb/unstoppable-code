@@ -8,6 +8,8 @@ import {
   type WebCoreConnection,
 } from '@/lib/web-core-client/web-core-connection';
 import { createCloudInteractionStore } from '../cloud-interaction-store';
+import { webCoreCommandScope } from '@/components/chat/web-core-cloud-chat-thread';
+import type { RemoteControlSessionShellState } from '@/components/remote-control/remote-control-types';
 
 // A cloud chat's questions and tool approvals with canopy-web-core-client on
 // (CAN-6092): the real browser connection against a test web core reads and
@@ -113,6 +115,15 @@ function open(): WebCoreConnection {
           'core.approval.request.respond',
           () => ({ ...REQUEST, presentation: undefined, state: 'denied' }),
         ),
+        'core.chat.secretRequest.submit': handler(
+          'core.chat.secretRequest.submit',
+          () => ({
+            chatId: CHAT,
+            interactionId: 'secret-1',
+            status: 'submitted',
+            secrets: [{ name: 'API_KEY', state: 'provided' }],
+          }),
+        ),
         'core.chat.question.respond': handler(
           'core.chat.question.respond',
           () => ({
@@ -137,6 +148,7 @@ function open(): WebCoreConnection {
             'core.chat.snapshot.get',
             'core.approval.request.respond',
             'core.chat.question.respond',
+            'core.chat.secretRequest.submit',
           ],
           events: [],
           streams: [],
@@ -412,5 +424,122 @@ describe('cloud chat questions and approvals over the web core (CAN-6092)', () =
     };
     await store.respond(CHAT, 'question-1', { kind: 'dismiss' });
     expect(store.get(CHAT)?.sends['question-1']?.state).toBe('rejected');
+  });
+
+  it("retries a shared chat recipient's decision made offline under its key over the web core once it reconnects, never the route (CAN-6924)", async () => {
+    let state: 'online' | 'offline' = 'online';
+    const live = open();
+    await online(live);
+    // The real connection behind one that drops. Offline it has no client,
+    // as the real one: no manifest, and every call fails unavailable unsent.
+    const flaky: WebCoreConnection = {
+      getSnapshot: () => ({ ...live.getSnapshot(), state }),
+      subscribe: live.subscribe,
+      signal: live.signal,
+      close: () => Promise.resolve(),
+      schemaRevision: (method) =>
+        state !== 'online'
+          ? 1
+          : method === 'core.chat.events'
+            ? 6
+            : (live.schemaRevision?.(method) ?? 1),
+      invoker: {
+        ...live.invoker,
+        request: (method, params, options) =>
+          state === 'online'
+            ? live.invoker.request(method, params, options)
+            : Promise.resolve({
+                ok: false,
+                error: {
+                  kind: 'unavailable',
+                  message: 'The cloud core is offline.',
+                  retry: { kind: 'same_idempotency_key' },
+                },
+              }),
+      },
+    };
+    const shell = {
+      chatSummaries: [],
+      workspaces: [],
+      worktrees: [],
+    } as unknown as RemoteControlSessionShellState;
+    const shared = { [CHAT]: { workspaceId: PROJECT, worktreeId: TASK } };
+    const store = createCloudInteractionStore(async (path, init) => {
+      routes.push(`${init?.method ?? 'GET'} ${path}`);
+      return Response.json(ROUTE_LIST);
+    });
+    store.connectWebCore(
+      () => flaky,
+      (chatId) => {
+        const scope = webCoreCommandScope(shell, shared, flaky, chatId);
+        return scope === null ? null : { ...scope, chatId };
+      },
+    );
+    // Read online, at revision 6: the recipient's chat is the web core's.
+    await store.refresh(CHAT);
+    state = 'offline';
+    const deny = { kind: 'approval', approved: false } as const;
+    await store.respond(CHAT, 'approval-1', deny);
+    // Sent nowhere: not to the core, not over the route.
+    expect(sent('core.approval.request.respond')).toEqual([]);
+    expect(routes).toEqual([]);
+    const failed = store.get(CHAT)?.sends['approval-1'];
+    expect(failed?.state).toBe('failed');
+    state = 'online';
+    await store.respond(CHAT, 'approval-1', deny);
+    expect(sent('core.approval.request.respond')).toEqual([
+      expect.objectContaining({ _meta: { idempotencyKey: failed?.key } }),
+    ]);
+    expect(store.get(CHAT)?.sends['approval-1']).toBeUndefined();
+    expect(routes).toEqual([]);
+  });
+
+  it("submits a shared chat recipient's secrets over the web core under their chat, never the route (CAN-6924)", async () => {
+    const live = open();
+    await online(live);
+    // Online at revision 6: the web core names a recipient's chat.
+    const serving: WebCoreConnection = {
+      ...live,
+      getSnapshot: () => live.getSnapshot(),
+      subscribe: live.subscribe,
+      signal: live.signal,
+      invoker: live.invoker,
+      schemaRevision: (method) =>
+        method === 'core.chat.events'
+          ? 6
+          : (live.schemaRevision?.(method) ?? 1),
+    };
+    const shell = {
+      chatSummaries: [],
+      workspaces: [],
+      worktrees: [],
+    } as unknown as RemoteControlSessionShellState;
+    const shared = { [CHAT]: { workspaceId: PROJECT, worktreeId: TASK } };
+    const store = createCloudInteractionStore(async (path, init) => {
+      routes.push(`${init?.method ?? 'GET'} ${path}`);
+      return Response.json(ROUTE_LIST);
+    });
+    store.connectWebCore(
+      () => serving,
+      (chatId) => {
+        const scope = webCoreCommandScope(shell, shared, serving, chatId);
+        return scope === null ? null : { ...scope, chatId };
+      },
+    );
+    await store.submitSecrets(CHAT, 'secret-1', {
+      action: 'provide',
+      values: { API_KEY: 'value' },
+    });
+    expect(sent('core.chat.secretRequest.submit')).toEqual([
+      {
+        chatId: CHAT,
+        interactionId: 'secret-1',
+        submissionId: expect.any(String),
+        action: 'provide',
+        values: { API_KEY: 'value' },
+      },
+    ]);
+    expect(routes).toEqual([]);
+    expect(store.get(CHAT)?.secretSends['secret-1']).toBeUndefined();
   });
 });

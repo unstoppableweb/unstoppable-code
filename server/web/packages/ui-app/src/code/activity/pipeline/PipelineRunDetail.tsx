@@ -180,8 +180,8 @@ export function PipelineRunDetail({
       <div className="flex flex-wrap items-center gap-1.5">
         {showCancel && (
           <ExecutionActionButton
-            label={cancelling ? 'Cancelling…' : 'Cancel'}
-            ariaLabel="Cancel run"
+            label={cancelling ? 'Stopping…' : 'Stop'}
+            ariaLabel="Stop workflow run"
             variant="destructive-chip"
             disabled={mutationPending || cancelling}
             // Every action inside the overlay must let Escape reach the

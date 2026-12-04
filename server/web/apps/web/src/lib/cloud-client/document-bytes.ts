@@ -3,6 +3,7 @@ import {
   reportCloudWorkspaceFileUnavailable,
 } from './cloud-workspace-files';
 import {
+  cloudDeliverableContentPath,
   DELIVERABLES_DIRECTORY,
   parseDeliverableLocator,
   type CloudDeliverableFile,
@@ -106,7 +107,7 @@ export interface ResolveCloudDocumentOptions {
   readonly savedCopyChats?: readonly DeliverableTreeChat[];
   /** Called once when the returned bytes are the durable copy, not the working file. */
   readonly onSavedCopy?: () => void;
-  /** With canopy-web-core-client on, the saved copies are listed over it (CAN-6093). */
+  /** With the web core client on, the saved copies are listed over it (CAN-6093). */
   readonly webCore?: WebCoreConnection | null;
 }
 
@@ -206,7 +207,12 @@ export async function resolveCloudDocumentBytes(
     }
     try {
       response = await fetchBackendUrl(
-        `/cloud/chats/${encodeURIComponent(savedLocator.chatId)}/deliverables/${encodeURIComponent(savedLocator.deliverableId)}/content`,
+        await cloudDeliverableContentPath(
+          savedLocator.chatId,
+          savedLocator.deliverableId,
+          options?.webCore ?? null,
+          signal,
+        ),
         { method: 'GET', signal },
       );
       if (signal.aborted) throw abortError();
@@ -274,7 +280,12 @@ export async function resolveCloudDocumentBytes(
       if (saved !== null) {
         try {
           const savedResponse = await fetchBackendUrl(
-            `/cloud/chats/${encodeURIComponent(saved.chatId)}/deliverables/${encodeURIComponent(saved.deliverableId)}/content`,
+            await cloudDeliverableContentPath(
+              saved.chatId,
+              saved.deliverableId,
+              options?.webCore ?? null,
+              signal,
+            ),
             { method: 'GET', signal },
           );
           if (signal.aborted) throw abortError();

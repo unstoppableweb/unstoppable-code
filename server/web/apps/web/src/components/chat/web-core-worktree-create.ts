@@ -2,7 +2,7 @@
 // A repository project's New task worktree create over the web core
 // (CAN-6093).
 //
-// With `canopy-web-core-client` on, the create the page sends to
+// With the web core client on, the create the page sends to
 // `POST /api/cloud/workspaces/<id>/worktrees` goes as `core.worktree.create`,
 // with the same worktree and first-chat claims, defaults and first message,
 // and is answered as that route answers: the worktree read back over

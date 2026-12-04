@@ -646,17 +646,18 @@ export function createConversationV2QueueCommands({
   // goes again (CAN-7196).
   const unsettled = new Map<
     string,
-    { readonly settled: Promise<void>; queueRead?: QueueRead }
+    { readonly settled: Promise<unknown>; queueRead?: QueueRead }
   >();
   const holdUntil = (
     key: string,
-    settled: Promise<void>,
+    settled: Promise<unknown>,
     queueRead?: QueueRead,
   ): { queueRead?: QueueRead } => {
-    const entry: { readonly settled: Promise<void>; queueRead?: QueueRead } = {
-      settled,
-      ...(queueRead === undefined ? {} : { queueRead }),
-    };
+    const entry: { readonly settled: Promise<unknown>; queueRead?: QueueRead } =
+      {
+        settled,
+        ...(queueRead === undefined ? {} : { queueRead }),
+      };
     unsettled.set(key, entry);
     void settled.then(() => {
       if (unsettled.get(key) === entry) unsettled.delete(key);

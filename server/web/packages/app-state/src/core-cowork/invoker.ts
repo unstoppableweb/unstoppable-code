@@ -6,9 +6,15 @@ import type { CanopyErrorPayload } from '@canopy/protocol/canopy-core';
  * names a transport, so the browser can adopt it unchanged (CAN-4095).
  */
 export interface CoreCoworkInvoker {
+  /**
+   * `headers` go on this call's own request where the binding has one (the
+   * browser's web core: a waking call's same-origin wake proof); the desktop
+   * relay has none and ignores them.
+   */
   request(
     method: string,
     params: Record<string, unknown>,
+    options?: { readonly headers?: Readonly<Record<string, string>> },
   ): Promise<CanopyCoreRelayLikeReply>;
   /** Rejects with {@link CoreCoworkRequestError} when the core refuses the open. */
   openStream(

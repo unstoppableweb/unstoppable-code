@@ -23,6 +23,9 @@ export async function main(
     tokenSecret: config.tokenSecret,
     memoryBudgetBytes: config.memoryBudgetBytes,
     maxConnectionAgeMs: config.maxConnectionAgeMs,
+    ...(config.revocations === undefined
+      ? {}
+      : { revocations: config.revocations }),
     logger,
   });
   const stop = (): void => {

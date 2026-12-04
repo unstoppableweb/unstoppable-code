@@ -3,7 +3,7 @@
  * Secrets chip (agent secret requests): `GET /api/cloud/chats/:chatId/secrets`
  * and `DELETE .../secrets/:name`, as `core.chat.secret.list` and
  * `core.chat.secret.revoke` answer over the web core. Names and dates only.
- * With the page's web core connection (canopy-web-core-client), the chip
+ * With the page's web core connection (the web core client), the chip
  * calls those operations instead, each refusal read as the route's status.
  */
 import { fetchBackendUrl } from '@/lib/backend-api/base';

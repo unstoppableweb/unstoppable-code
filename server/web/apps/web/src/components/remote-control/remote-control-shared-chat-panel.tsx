@@ -108,6 +108,7 @@ import {
 } from '@canopy/ui-app';
 import { composerQuestionStates } from '@/components/chat/use-cloud-composer-question';
 import { useWebCoreCloudChatThread } from '@/components/chat/web-core-cloud-chat-thread';
+import { CLOUD_CHAT_HISTORY_FIRST_CURSOR } from '@/lib/web-core-client/cloud-chat-threads';
 import {
   type ThinkingLevel,
   type ThinkingSetting,
@@ -222,7 +223,6 @@ import {
 } from '@canopy/ui-rich/editor';
 import { CHAT_SHELL_SESSION_ID } from '@/components/chat/chat-session-key';
 
-import { CloudTurnPaintObserver } from '@/components/chat/cloud-turn-paint-observer';
 import type { McpSignInOnAdd } from './mcp-sign-in-on-add';
 import { useSubagentChatActions } from '@canopy/ui-app/subagents';
 import { usePipelineRunReceiptHost } from '@canopy/ui-app/agent-activity';
@@ -1779,12 +1779,17 @@ export function RemoteControlSharedChatPanel({
     transcriptEpoch: number;
     cursor: string | null;
     loading: boolean;
-  }>({ chatId, transcriptEpoch, cursor: '50', loading: false });
+  }>({
+    chatId,
+    transcriptEpoch,
+    cursor: CLOUD_CHAT_HISTORY_FIRST_CURSOR,
+    loading: false,
+  });
   useEffect(() => {
     historyPage.current = {
       chatId,
       transcriptEpoch,
-      cursor: '50',
+      cursor: CLOUD_CHAT_HISTORY_FIRST_CURSOR,
       loading: false,
     };
   }, [chatId, transcriptEpoch]);
@@ -2135,9 +2140,6 @@ export function RemoteControlSharedChatPanel({
         <ChatMessageAttachmentInteractionProvider value={attachmentInteraction}>
           <TranscriptFileLinkInteractionProvider value={fileLinkInteraction}>
             <TurnWorkingStatusProvider value={workingStatusLabel}>
-              {isCloudLocalId(workspaceLocalId ?? '') ? (
-                <CloudTurnPaintObserver chatId={chatId} />
-              ) : null}
               <WebTranscriptHostProviders
                 visualHost={visualHost}
                 managedDelegations={cloudDelegations.live}
@@ -2188,6 +2190,7 @@ export function RemoteControlSharedChatPanel({
                       queueActionsEnabled={
                         ownerControlsEnabled && promptingEnabled
                       }
+                      requireLocalEdit
                       queuesSendsBehindPendingMessages={isCloudLocalId(
                         workspaceLocalId ?? '',
                       )}

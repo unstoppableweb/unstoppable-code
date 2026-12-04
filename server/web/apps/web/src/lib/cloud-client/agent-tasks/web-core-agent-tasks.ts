@@ -2,7 +2,7 @@
 // A cloud chat's agent tasks, background work and wakes over the web core
 // (CAN-6107).
 //
-// With `canopy-web-core-client` on, the browser reads and commands them
+// With the web core client on, the browser reads and commands them
 // through `core.chat.agentTask.*`, `agentWork.get`, `backgroundWork.extend`
 // and `wake.resume` on its connection instead of their `/api/cloud` routes.
 // Each call answers its route's body: a read's `capability_unavailable` is

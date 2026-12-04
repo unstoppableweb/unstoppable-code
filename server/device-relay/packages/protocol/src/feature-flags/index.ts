@@ -248,20 +248,23 @@ export const CLIENT_FEATURE_FLAGS = {
   },
   canopyDesktopLabsOrchestratorPage: {
     key: 'canopy-desktop-labs-orchestrator-page',
-    // Off until opted in: the Orchestrator opens as a page in the main window.
-    launchDarklyDisabledDefaultValue: 'offered',
-    launchDarklyEnabledUnavailableValue: 'offered',
-    localOnlyDefaultValue: 'offered',
+    // On unless switched off (CAN-8876): the Orchestrator opens as a page in
+    // the main window. `on` keeps a stored explicit off; only an unset choice
+    // takes the default.
+    launchDarklyDisabledDefaultValue: 'on',
+    launchDarklyEnabledUnavailableValue: 'on',
+    localOnlyDefaultValue: 'on',
     ownership: 'core',
     description: 'Availability of the Orchestrator page Labs experiment.',
   },
   canopyDesktopLabsBots: {
     key: 'canopy-desktop-labs-bots',
-    // Offered without LaunchDarkly, so development builds and tests list the
-    // Labs row (off until switched on), as canopySharedArtifacts does; hidden
-    // when LaunchDarkly is configured but unavailable, and in local-only
-    // builds, until LaunchDarkly serves it (BOTS-28).
-    launchDarklyDisabledDefaultValue: 'offered',
+    // On without LaunchDarkly (CAN-8876), so development builds and tests
+    // list the Labs row switched on unless someone switched it off; a stored
+    // explicit off stays off. Hidden when LaunchDarkly is configured but
+    // unavailable, and in local-only builds, until LaunchDarkly serves it
+    // (BOTS-28); that remote rollout is unchanged.
+    launchDarklyDisabledDefaultValue: 'on',
     launchDarklyEnabledUnavailableValue: 'hidden',
     localOnlyDefaultValue: 'hidden',
     ownership: 'core',
@@ -883,15 +886,16 @@ export const CLIENT_FEATURE_FLAGS = {
   },
   canopyWebCoreClient: {
     key: 'canopy-web-core-client',
-    // On for every user in LaunchDarkly, as checked on 2026-11-26 (CAN-6924),
-    // so web /chat stays on the web core when LaunchDarkly is off or unreachable.
+    // Retired (CAN-6924): nothing reads it. Registered only so older
+    // remote-control controllers accept the snapshot; remove it with the next
+    // REMOTE_PROTOCOL_VERSION bump.
     launchDarklyDisabledDefaultValue: true,
     launchDarklyEnabledUnavailableValue: true,
     // Hosted (web core): off in a local-only build.
     localOnlyDefaultValue: false,
     ownership: 'both',
     description:
-      'Web /chat opens and holds a shared-protocol connection to the web core (CAN-6091), which serves its cloud chats, projects and terminals.',
+      'Obsolete web core client rollout flag; nothing reads it since CAN-6924. Retained only for wire compatibility.',
   },
   canopyDesktopExternalAgentsMenu: {
     key: 'canopy-desktop-external-agents-menu',
@@ -933,7 +937,7 @@ export const CLIENT_FEATURE_FLAGS = {
   },
   // Voice features on desktop (CAN-8466): read aloud and the Voice settings
   // tab now, voice mode next (CAN-8468). On without LaunchDarkly, off when it
-  // is configured but unavailable. Phone calls keep their own gate (CAN-8312).
+  // is configured but unavailable. Phone calls also need canopy-shared-phone-voice-calls.
   canopyVoiceFeatures: {
     key: 'canopy-voice-features',
     launchDarklyDisabledDefaultValue: true,
@@ -947,6 +951,23 @@ export const CLIENT_FEATURE_FLAGS = {
     ownership: 'both',
     description:
       'Voice features on desktop: read aloud, the Voice settings tab and the speech model downloads they use (CAN-8466).',
+  },
+  // Phone voice calls (CAN-8781): a paired phone talks with this computer's
+  // voice agent. Calls also need the voice flag and stay off on Linux until
+  // voice mode runs there (CAN-8627). On without LaunchDarkly, off when it is
+  // configured but unavailable, matching the voice flag.
+  canopySharedPhoneVoiceCalls: {
+    key: 'canopy-shared-phone-voice-calls',
+    launchDarklyDisabledDefaultValue: true,
+    launchDarklyEnabledUnavailableValue: false,
+    // Hosted: a call reaches the computer through the device relay and gets
+    // its TURN credentials from our web server.
+    localOnlyDefaultValue: false,
+    // Desktop main serves calls on it and the web core issues TURN
+    // credentials on it; phones learn of calls from `features.voiceCall`.
+    ownership: 'core',
+    description:
+      'Phone voice calls: a paired phone talks with the voice agent on this computer (CAN-8781). Also needs canopy-voice-features.',
   },
   canopySharedArtifacts: {
     key: 'canopy-shared-artifacts',
@@ -1117,6 +1138,7 @@ export type ClientFeatureFlagValues = {
   [CLIENT_FEATURE_FLAGS.canopySharedAgentSecretRequests.key]: boolean;
   [CLIENT_FEATURE_FLAGS.canopySharedArtifacts.key]: boolean;
   [CLIENT_FEATURE_FLAGS.canopyVoiceFeatures.key]: boolean;
+  [CLIENT_FEATURE_FLAGS.canopySharedPhoneVoiceCalls.key]: boolean;
 };
 
 /**
@@ -1392,6 +1414,9 @@ export const CLIENT_FEATURE_FLAG_LAUNCHDARKLY_DISABLED_DEFAULTS: ClientFeatureFl
         .launchDarklyDisabledDefaultValue,
     [CLIENT_FEATURE_FLAGS.canopyVoiceFeatures.key]:
       CLIENT_FEATURE_FLAGS.canopyVoiceFeatures.launchDarklyDisabledDefaultValue,
+    [CLIENT_FEATURE_FLAGS.canopySharedPhoneVoiceCalls.key]:
+      CLIENT_FEATURE_FLAGS.canopySharedPhoneVoiceCalls
+        .launchDarklyDisabledDefaultValue,
   };
 
 /**
@@ -1655,6 +1680,9 @@ export const CLIENT_FEATURE_FLAG_LAUNCHDARKLY_ENABLED_UNAVAILABLE_DEFAULTS: Clie
     [CLIENT_FEATURE_FLAGS.canopyVoiceFeatures.key]:
       CLIENT_FEATURE_FLAGS.canopyVoiceFeatures
         .launchDarklyEnabledUnavailableValue,
+    [CLIENT_FEATURE_FLAGS.canopySharedPhoneVoiceCalls.key]:
+      CLIENT_FEATURE_FLAGS.canopySharedPhoneVoiceCalls
+        .launchDarklyEnabledUnavailableValue,
   };
 
 /**
@@ -1868,6 +1896,8 @@ export const CLIENT_FEATURE_FLAG_LOCAL_ONLY_DEFAULTS: ClientFeatureFlagValues =
       CLIENT_FEATURE_FLAGS.canopySharedArtifacts.localOnlyDefaultValue,
     [CLIENT_FEATURE_FLAGS.canopyVoiceFeatures.key]:
       CLIENT_FEATURE_FLAGS.canopyVoiceFeatures.localOnlyDefaultValue,
+    [CLIENT_FEATURE_FLAGS.canopySharedPhoneVoiceCalls.key]:
+      CLIENT_FEATURE_FLAGS.canopySharedPhoneVoiceCalls.localOnlyDefaultValue,
   };
 
 /** A fresh copy of {@link CLIENT_FEATURE_FLAG_LOCAL_ONLY_DEFAULTS}. */

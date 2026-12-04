@@ -24,9 +24,66 @@ export type McpConnectionCompletionListener = (
 const completionListeners = new Set<McpConnectionCompletionListener>();
 let completionChannel: BroadcastChannel | null = null;
 
+// Accounts this tab's own sign-in connected, by server and configuration,
+// with when (CAN-8460 phase 04d): Needs you finishes a Connect's setup only
+// for one of these.
+const ownConnectedAt = new Map<string, number>();
+// The account each sign-in this tab started is for, by attempt id.
+const attemptTargets = new Map<
+  string,
+  {
+    readonly serverKey: string;
+    readonly configId: string;
+    /** When the attempt started: only one started after a Connect counts. */
+    readonly startedAt: number;
+  }
+>();
+
+function accountKey(serverKey: string, configId: string): string {
+  return JSON.stringify([serverKey, configId]);
+}
+
+/**
+ * Records that this tab's own sign-in, started at `startedAt`, connected this
+ * account.
+ */
+export function noteOwnMcpConnected(
+  serverKey: string,
+  configId: string,
+  startedAt: number = Date.now(),
+): void {
+  ownConnectedAt.set(accountKey(serverKey, configId), startedAt);
+}
+
+/**
+ * Whether a sign-in this tab started at or after `since` connected this
+ * account: one started earlier (a popup opened before Connect) never counts.
+ */
+export function ownMcpConnectedSince(
+  account: { readonly serverKey: string; readonly configId: string },
+  since: number,
+): boolean {
+  const at = ownConnectedAt.get(
+    accountKey(account.serverKey, account.configId),
+  );
+  return at !== undefined && at >= since;
+}
+
 function onCompletionMessage(event: MessageEvent): void {
   const completion = parseMcpConnectionCompletion(event.data);
   if (completion === null) return;
+  // Only an attempt id this tab minted is this tab's own sign-in, and it
+  // names the account it was started for. Kept apart from the started set,
+  // which a duplicate callback's failure may clear while the first exchange
+  // still succeeds.
+  if (
+    completion.outcome === 'connected' &&
+    completion.attemptId !== undefined
+  ) {
+    const target = attemptTargets.get(completion.attemptId);
+    if (target !== undefined && target.serverKey === completion.server)
+      noteOwnMcpConnected(target.serverKey, target.configId, target.startedAt);
+  }
   // Every listener gets the same object, so one that several subscriptions
   // share can tell a message it has already handled.
   for (const listener of [...completionListeners]) listener(completion);
@@ -67,9 +124,14 @@ const waitingAttempts = new Map<string, number>();
  * A fresh, opaque id for one sign-in this tab starts, sent with the
  * connection start and remembered as this tab's own.
  */
-export function startMcpSignInAttempt(): string {
+export function startMcpSignInAttempt(target?: {
+  readonly serverKey: string;
+  readonly configId: string;
+}): string {
   const attemptId = crypto.randomUUID();
   startedAttempts.add(attemptId);
+  if (target !== undefined)
+    attemptTargets.set(attemptId, { ...target, startedAt: Date.now() });
   return attemptId;
 }
 

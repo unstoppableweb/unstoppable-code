@@ -82,6 +82,8 @@ import {
   CostIndexRefreshParamsSchema,
   CostScopeGetResultSchema,
   CostScopeRequestSchema,
+  WORKER_TERMINAL_INSTRUCTION_DEFINITIONS,
+  WORKER_TERMINAL_RECORD_LIFECYCLE_INSTRUCTION_DEFINITIONS,
 } from '..';
 import {
   CORE_INSTRUCTION_DEFINITIONS,
@@ -175,6 +177,7 @@ type _QueryNamesAreExact = Expect<
     | 'core.chat.content.read'
     | 'core.chat.transcript.blocks.page'
     | 'core.chat.visual.read'
+    | 'core.chat.attachmentPreview.read'
     | 'core.chat.transfer.list'
     | 'core.chat.send.receipt'
     | 'core.workspace.instructions.get'
@@ -280,6 +283,7 @@ type _CoreNamesAreExact = Expect<
     | 'core.chat.content.read'
     | 'core.chat.transcript.blocks.page'
     | 'core.chat.visual.read'
+    | 'core.chat.attachmentPreview.read'
     | 'core.chat.transfer.list'
     | 'core.ledger.entries.search'
     | 'core.ledger.entry.get'
@@ -381,6 +385,7 @@ const typedHandlers: Pick<
   | 'core.chat.content.read'
   | 'core.chat.transcript.blocks.page'
   | 'core.chat.visual.read'
+  | 'core.chat.attachmentPreview.read'
   | 'core.chat.transfer.list'
 > = {
   'core.chat.snapshot.get': (params) => ({
@@ -417,6 +422,11 @@ const typedHandlers: Pick<
     length: 0,
     byteLength: 0,
     sha256: '0'.repeat(64),
+  }),
+  'core.chat.attachmentPreview.read': () => ({
+    mediaType: 'image/png',
+    data: 'iVBORw0KGgo=',
+    byteLength: 8,
   }),
   'worker.filesystem.roots.list': (params, context) =>
     Promise.resolve({
@@ -1512,6 +1522,7 @@ describe('universal Canopy query registry', () => {
       'core.chat.content.read',
       'core.chat.transcript.blocks.page',
       'core.chat.visual.read',
+      'core.chat.attachmentPreview.read',
       'core.chat.transfer.list',
       'core.workspace.list',
       'core.workspace.get',
@@ -1636,6 +1647,7 @@ describe('universal Canopy query registry', () => {
       'core.chat.content.read',
       'core.chat.transcript.blocks.page',
       'core.chat.visual.read',
+      'core.chat.attachmentPreview.read',
     ] as const) {
       expect(CORE_QUERY_DEFINITIONS[name]).toMatchObject({
         kind: 'query',
@@ -2434,6 +2446,7 @@ describe('common request and error contracts', () => {
       'core.bots.get',
       'core.bots.list',
       'core.bots.monitors.list',
+      'core.chat.attachmentPreview.read',
       'core.chat.content.read',
       'core.chat.directory.list',
       'core.chat.list',
@@ -2538,6 +2551,9 @@ describe('common request and error contracts', () => {
       'core.pipeline.definition.duplicate',
       // CAN-5076: curated imports and share installs.
       'core.pipeline.definition.import',
+      // CAN-7524: a user definition's share link.
+      'core.pipeline.definition.remote.clear',
+      'core.pipeline.definition.remote.set',
       'core.pipeline.definition.setEnabled',
       'core.pipeline.definition.upsert',
       'core.pullRequest.create',
@@ -3154,6 +3170,137 @@ describe('Linear integration protocol (CAN-4178)', () => {
       { valid: true, errorKind: 'unauthorized' },
     ])
       expect(definition.result.safeParse(result).success).toBe(false);
+  });
+
+  it('validates Cloud and gateway keys with their own bounds and verdict fields (CAN-8608)', () => {
+    const definition =
+      CANOPY_INSTRUCTION_DEFINITIONS['core.integration.credential.validate'];
+    for (const params of [
+      // Without a secret the host probes the stored key.
+      { credentialKind: 'canopyCloud.apiKey' },
+      { credentialKind: 'canopyCloud.apiKey', secret: 'x' },
+      { credentialKind: 'canopyCloud.apiKey', secret: 'x'.repeat(16384) },
+      {
+        credentialKind: 'modelGateway.apiKey',
+        organizationId: 'o',
+        baseUrl: 'https://gateway.example.test',
+        secret: 'x'.repeat(16384),
+      },
+      // The gateway answers these itself, after its policy check.
+      {
+        credentialKind: 'modelGateway.apiKey',
+        organizationId: 'o'.repeat(512),
+        baseUrl: 'x'.repeat(2048),
+        secret: '',
+      },
+      {
+        credentialKind: 'modelGateway.apiKey',
+        organizationId: 'o',
+        baseUrl: 'http://gateway.example.test',
+        secret: '   ',
+      },
+    ])
+      expect(definition.params.safeParse(params).success).toBe(true);
+    for (const params of [
+      { credentialKind: 'canopyCloud.apiKey', secret: '' },
+      { credentialKind: 'canopyCloud.apiKey', secret: 'x'.repeat(16385) },
+      { credentialKind: 'canopyCloud.apiKey', secret: 42 },
+      { credentialKind: 'canopyCloud.apiKey', organizationId: 'o' },
+      {
+        credentialKind: 'modelGateway.apiKey',
+        baseUrl: 'https://gateway.example.test',
+        secret: 'x',
+      },
+      {
+        credentialKind: 'modelGateway.apiKey',
+        organizationId: '',
+        baseUrl: 'https://gateway.example.test',
+        secret: 'x',
+      },
+      {
+        credentialKind: 'modelGateway.apiKey',
+        organizationId: 'o'.repeat(513),
+        baseUrl: 'https://gateway.example.test',
+        secret: 'x',
+      },
+      {
+        credentialKind: 'modelGateway.apiKey',
+        organizationId: 'o',
+        baseUrl: 'x'.repeat(2049),
+        secret: 'x',
+      },
+      {
+        credentialKind: 'modelGateway.apiKey',
+        organizationId: 'o',
+        baseUrl: 'https://gateway.example.test',
+        secret: 'x'.repeat(16385),
+      },
+      {
+        credentialKind: 'modelGateway.apiKey',
+        organizationId: 'o',
+        baseUrl: 'https://gateway.example.test',
+      },
+      {
+        credentialKind: 'modelGateway.apiKey',
+        organizationId: 'o',
+        baseUrl: 'https://gateway.example.test',
+        secret: 7,
+      },
+      { credentialKind: 'github.pat', secret: 'x' },
+    ])
+      expect(definition.params.safeParse(params).success).toBe(false);
+    for (const result of [
+      { valid: true, missingCapabilities: ['teams-v1'] },
+      {
+        valid: true,
+        missingCapabilities: [
+          'pipelines-crud-v1',
+          'account-v1',
+          'organizations-v1',
+          'teams-v1',
+        ],
+      },
+    ])
+      expect(definition.result.safeParse(result).success).toBe(true);
+    for (const result of [
+      { valid: true, missingCapabilities: [] },
+      { valid: true, missingCapabilities: ['unknown-v1'] },
+      {
+        valid: true,
+        missingCapabilities: [
+          'teams-v1',
+          'teams-v1',
+          'teams-v1',
+          'teams-v1',
+          'teams-v1',
+        ],
+      },
+      { valid: false, errorKind: 'invalid', missingCapabilities: ['teams-v1'] },
+      { valid: true, account: { id: 'a' } },
+      { valid: true, organizations: [] },
+    ])
+      expect(definition.result.safeParse(result).success).toBe(false);
+    for (const [code, kind] of [
+      ['core.integration.credential.storageUnavailable', 'unavailable'],
+      ['core.integration.credential.outsideAccountPolicy', 'permission_denied'],
+      ['core.integration.credential.providerUnreachable', 'unavailable'],
+    ])
+      expect(
+        definition.error.safeParse({
+          kind,
+          code,
+          message: 'redacted',
+          retry: { kind: 'never' },
+        }).success,
+      ).toBe(true);
+    expect(
+      definition.error.safeParse({
+        kind: 'permission_denied',
+        code: 'core.integration.credential.accountChanged',
+        message: 'redacted',
+        retry: { kind: 'never' },
+      }).success,
+    ).toBe(false);
   });
 });
 
@@ -4391,5 +4538,41 @@ describe('Work Entry and sidebar-group writes, spec-first (CAN-4727 L7a)', () =>
         definition.error,
       ])
         expect(refinedNodes(schema)).toEqual([]);
+  });
+});
+
+describe('worker.terminal.create names its root unless it wakes (CAN-6924)', () => {
+  const create = {
+    scope: { chatId: 'chat-1' },
+    cwdRelativePath: '',
+    cols: 80,
+    rows: 24,
+    kind: 'interactive',
+    _meta: { idempotencyKey: 'key-1' },
+  };
+
+  it('takes a waking create without a root, and refuses any other, under both revisions', () => {
+    for (const [schema, revisions] of [
+      [
+        WORKER_TERMINAL_INSTRUCTION_DEFINITIONS['worker.terminal.create']
+          .params,
+        [{}],
+      ],
+      [
+        WORKER_TERMINAL_RECORD_LIFECYCLE_INSTRUCTION_DEFINITIONS[
+          'worker.terminal.create'
+        ].params,
+        [{}, { revision: 2 }],
+      ],
+    ] as const)
+      for (const revision of revisions) {
+        const parses = (params: object): boolean =>
+          schema.safeParse({ ...create, ...revision, ...params }).success;
+        expect(parses({ wake: true })).toBe(true);
+        expect(parses({})).toBe(false);
+        expect(parses({ wake: false })).toBe(false);
+        expect(parses({ cwdRootId: 'root-1' })).toBe(true);
+        expect(parses({ cwdRootId: 'root-1', wake: true })).toBe(true);
+      }
   });
 });

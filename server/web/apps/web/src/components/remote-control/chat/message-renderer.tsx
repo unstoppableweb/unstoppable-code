@@ -186,6 +186,18 @@ export function ChatMessageRenderer({
       />
     );
   }
+  const parts = Array.isArray(message.parts) ? message.parts : [];
+  // A saved voice mode turn (CAN-8468) lays itself out, as in the shared
+  // ChatMessageView: the person's bubble spans the column.
+  if (
+    !message.content &&
+    parts.length > 0 &&
+    parts.every((part) => isRecord(part) && part.kind === 'voice_turn')
+  ) {
+    return parts.map((part, i) => (
+      <PartRenderer key={i} part={part} live={false} />
+    ));
+  }
   return (
     <AssistantMessage
       message={message}
@@ -1079,6 +1091,11 @@ function PartRenderer({
 
   if (kind === 'account_switch') {
     return <DeferredAccountProxySwitchPart data={obj.data} />;
+  }
+
+  if (kind === 'voice_turn') {
+    // A saved voice mode turn (CAN-8468), drawn by the shared part view.
+    return <ChatPartView part={{ kind: 'voice_turn', data: obj.data }} />;
   }
 
   if (kind === 'mods_skipped') {

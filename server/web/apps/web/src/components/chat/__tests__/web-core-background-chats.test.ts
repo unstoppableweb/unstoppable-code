@@ -390,12 +390,10 @@ describe('web core background chats wiring (CAN-6092)', () => {
     expect(snapshot.activeTaskChatIds).toEqual(['cloud:repo-a']);
     const set = bound(snapshot, ['cloud:wt:repo-1']);
     expect(set.has('cloud:repo-a')).toBe(false);
-    expect(
-      webCoreStreamingChatIds(set, snapshot.activeTaskChatIds, [
-        'cloud:repo-a',
-      ]),
-    ).toContain('cloud:repo-a');
-    // Idle: its stale bootstrap mark has no binding to settle it.
+    expect(webCoreStreamingChatIds(set, snapshot.activeTaskChatIds)).toContain(
+      'cloud:repo-a',
+    );
+    // Idle: nothing marks it.
     state = 'idle';
     own.setConnection(gitCore, 2);
     await jest.advanceTimersByTimeAsync(0);
@@ -404,7 +402,6 @@ describe('web core background chats wiring (CAN-6092)', () => {
       webCoreStreamingChatIds(
         bound(snapshot, ['cloud:wt:repo-1']),
         snapshot.activeTaskChatIds,
-        ['cloud:repo-a'],
       ),
     ).toEqual([]);
     stopOwn();
@@ -440,7 +437,7 @@ describe('web core background chats wiring (CAN-6092)', () => {
     ]);
   });
 
-  it('marks a working task even when its root chat is bound, and never trusts an unbound bootstrap mark', () => {
+  it('marks a working task even when its root chat is bound', () => {
     store.setState({
       tasksByProject: {
         'web-core:ws-1': [
@@ -452,28 +449,16 @@ describe('web core background chats wiring (CAN-6092)', () => {
     });
     const state = wiring.getSnapshot();
     // chat-0 is open and bound but idle; another chat of its task runs, so
-    // only the task can say so. chat-4's bootstrap mark has no binding to
-    // settle it.
+    // only the task can say so.
     expect(
-      webCoreStreamingChatIds(bound(state), state.activeTaskChatIds, [
-        'cloud:chat-4',
-        'cloud:chat-5',
-      ]).sort(),
+      webCoreStreamingChatIds(bound(state), state.activeTaskChatIds).sort(),
     ).toEqual(['cloud:chat-0', 'cloud:chat-2']);
-    // Flag off: every bootstrap mark stands.
-    expect(webCoreStreamingChatIds(null, [], ['cloud:chat-4'])).toEqual([
-      'cloud:chat-4',
-    ]);
   });
 
   it('marks a chat working while its web core thread runs a turn, with no REST stream (CAN-6509)', () => {
     // A repository chat has no cowork task; its open pane's thread says so.
-    expect(
-      webCoreStreamingChatIds(new Set(), [], [], ['cloud:repo-a']),
-    ).toEqual(['cloud:repo-a']);
-    // Flag off no thread binds; the marks stand as before.
-    expect(webCoreStreamingChatIds(null, [], ['cloud:chat-4'], [])).toEqual([
-      'cloud:chat-4',
+    expect(webCoreStreamingChatIds(new Set(), [], ['cloud:repo-a'])).toEqual([
+      'cloud:repo-a',
     ]);
   });
 

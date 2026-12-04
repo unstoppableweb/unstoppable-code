@@ -1,6 +1,10 @@
 import { createChatStore, type ChatStoreState } from '@canopy/app-state';
+import type { RemoteControlChatMessage } from '@canopy/protocol/remote-control/shell';
 import type { RemoteControlSessionShellState } from '@/components/remote-control/remote-control-types';
-import { webCoreChatScope } from '@/components/chat/web-core-cloud-chat-thread';
+import {
+  webCoreChatScope,
+  webCoreCommandScope,
+} from '@/components/chat/web-core-cloud-chat-thread';
 import type {
   CanopyCoreRelayLikeReply,
   CoreCoworkStream,
@@ -20,8 +24,13 @@ import {
   rebindWebCoreCloudChatThread,
   revokeWebCoreCloudChatThread,
   projectWebCoreCloudChatMessages,
+  CLOUD_CHAT_HISTORY_FIRST_CURSOR,
+  readUnboundCloudChatHistory,
+  readWebCoreCloudChatConversationPage,
+  readWebCoreCloudChatHistory,
   releaseUnscopedWebCoreCloudChatThreads,
   retainWebCoreCloudChatThread,
+  setWebCoreCloudChatScopes,
   stopWebCoreCloudChatThread,
   subscribeWebCoreCloudChatThreads,
   WEB_CORE_CLOUD_CHAT_THREAD_LIMIT,
@@ -30,6 +39,11 @@ import type {
   WebCoreConnection,
   WebCoreConnectionSnapshot,
 } from '../web-core-connection';
+import {
+  WEB_CORE_TRANSCRIPT_HANDLERS,
+  type HistoryWindow,
+  type TranscriptHistory,
+} from '@/lib/web-core/transcript';
 
 // CAN-6092: an open cloud chat reads its transcript through the web core
 // connection into the page's chat store, re-reads on every new connection
@@ -54,13 +68,26 @@ function quietStream(): CoreCoworkStream {
   return { next: () => ended, close: () => Promise.resolve(end()) };
 }
 
+/** The transcript page a fake connection serves unless a case gives one. */
+const PAGE_MESSAGES: readonly unknown[] = [
+  {
+    id: 'm1',
+    role: 'assistant',
+    timestamp: 1_000,
+    blocks: [{ type: 'text', text: 'From the web core' }],
+  },
+];
+
 function fakeConnection({
   activeTurnId,
   cancel = ok({ state: 'running' }),
+  messages = PAGE_MESSAGES,
 }: {
   /** The running turn the snapshot reports, if any. */
   readonly activeTurnId?: string;
   readonly cancel?: CanopyCoreRelayLikeReply;
+  /** The transcript page's raw messages. */
+  readonly messages?: readonly unknown[];
 } = {}): WebCoreConnection & {
   readonly methods: string[];
   readonly calls: { method: string; params: unknown }[];
@@ -115,15 +142,8 @@ function fakeConnection({
           );
         return Promise.resolve(
           ok({
-            messages: [
-              {
-                id: 'm1',
-                role: 'assistant',
-                timestamp: 1_000,
-                blocks: [{ type: 'text', text: 'From the web core' }],
-              },
-            ],
-            totalMessages: 1,
+            messages,
+            totalMessages: messages.length,
             transcriptRevision: 1,
           }),
         );
@@ -315,6 +335,68 @@ describe('cloud chats read through the web core (CAN-6092)', () => {
     expect(webCoreChatScope(shell(true), 'cloud:chat-1')).toBeNull();
   });
 
+  it("sends and answers for a shared chat's recipient in its owner's task scope, once the web core names chats (CAN-6924)", () => {
+    const shell = {
+      chatSummaries: [
+        {
+          chatId: 'cloud:chat-1',
+          workspaceLocalId: 'cloud:ws:shared',
+          worktreeLocalId: 'cloud:task:chat-1',
+        },
+      ],
+      workspaces: [{ localId: 'cloud:ws:shared', sharedFrom: true }],
+      worktrees: [],
+    } as unknown as RemoteControlSessionShellState;
+    const shared = {
+      'cloud:chat-1': { workspaceId: 'ws-1', worktreeId: 'task-1' },
+    };
+    const serving = (revision: number) =>
+      Object.assign(fakeConnection(), { schemaRevision: () => revision });
+    expect(
+      webCoreCommandScope(shell, shared, serving(6), 'cloud:chat-1'),
+    ).toEqual({ workspaceId: 'ws-1', worktreeId: 'task-1', recipient: true });
+    // A server below revision 6 keeps the recipient on REST, as its reads.
+    expect(
+      webCoreCommandScope(shell, shared, serving(5), 'cloud:chat-1'),
+    ).toBeNull();
+    expect(
+      webCoreCommandScope(shell, {}, serving(6), 'cloud:chat-1'),
+    ).toBeNull();
+  });
+
+  it("keeps a recipient's commands on the web core while it reconnects, until an online generation below revision 6 (CAN-6924)", () => {
+    const shell = {
+      chatSummaries: [],
+      workspaces: [],
+      worktrees: [],
+    } as unknown as RemoteControlSessionShellState;
+    const shared = {
+      'cloud:chat-1': { workspaceId: 'ws-1', worktreeId: 'task-1' },
+    };
+    let snapshot = { ...fakeConnection().getSnapshot(), state: 'connecting' };
+    let revision = 1;
+    const connection = Object.assign(fakeConnection(), {
+      getSnapshot: () => snapshot,
+      // An offline connection has no manifest: it reads revision 1.
+      schemaRevision: () => (snapshot.state === 'online' ? revision : 1),
+    });
+    const scope = () =>
+      webCoreCommandScope(shell, shared, connection, 'cloud:chat-1');
+    // Undecided until its first online generation: REST, as before.
+    expect(scope()).toBeNull();
+    revision = 6;
+    snapshot = { ...snapshot, state: 'online' };
+    expect(scope()).toMatchObject({ recipient: true });
+    snapshot = { ...snapshot, state: 'offline' };
+    expect(scope()).toMatchObject({ recipient: true });
+    // A reconnect to a server below revision 6 moves it to REST, and keeps it.
+    revision = 5;
+    snapshot = { ...snapshot, state: 'online', generation: 2 };
+    expect(scope()).toBeNull();
+    snapshot = { ...snapshot, state: 'offline' };
+    expect(scope()).toBeNull();
+  });
+
   it("never shows a subagent's rows as main-agent replies", () => {
     const projected = projectWebCoreCloudChatMessages({
       chatKey: 'cloud:chat-1',
@@ -405,6 +487,241 @@ describe('cloud chats read through the web core (CAN-6092)', () => {
     releaseFirst();
     expect(peekWebCoreCloudChatThread(at(0), store)).toBeNull();
     releaseSecond();
+  });
+});
+
+describe('an older page of a chat with no thread yet (CAN-6924)', () => {
+  it('reads it over the web core, and a conversation v1 chat as none', async () => {
+    const connection = fakeConnection();
+    const local = { ...target, key: 'local-chat-1' };
+    await expect(
+      readWebCoreCloudChatHistory(connection, local, 40),
+    ).resolves.toEqual({
+      messages: [
+        expect.objectContaining({
+          messageId: 'm1',
+          chatId: 'local-chat-1',
+          text: 'From the web core',
+        }),
+      ],
+      before: null,
+    });
+    expect(connection.calls).toEqual([
+      {
+        method: 'core.chat.transcript.page',
+        params: {
+          scope: {
+            workspaceId: 'ws-1',
+            worktreeId: 'chat-1',
+            chatId: 'chat-1',
+          },
+          before: 40,
+        },
+      },
+    ]);
+    const v1 = fakeConnection();
+    const refused: CanopyCoreRelayLikeReply = {
+      ok: false,
+      error: {
+        kind: 'capability_unavailable',
+        message: 'Conversation v1 chats have no paged transcript here.',
+        details: { reason: 'conversation_v1' },
+        retry: { kind: 'never' },
+      },
+    };
+    const refusing = {
+      ...v1,
+      invoker: { ...v1.invoker, request: () => Promise.resolve(refused) },
+    };
+    await expect(
+      readWebCoreCloudChatHistory(refusing, local, undefined),
+    ).resolves.toBe('v1');
+  });
+});
+
+describe("an unbound chat's older page projects as its bound thread does (CAN-6924)", () => {
+  /** A reply of three steps (text, a tool call, text) and a saved file. */
+  const reply = {
+    id: 'm2',
+    role: 'assistant',
+    timestamp: 2_000,
+    blocks: [
+      { type: 'text', text: 'Reading it.' },
+      { type: 'tool_use', id: 'tool-1', name: 'Read', input: { path: 'a.md' } },
+      { type: 'text', text: 'Saved the report.' },
+    ],
+    parts: [
+      {
+        kind: 'attachment',
+        data: {
+          deliverable: { deliverableId: 'd-1', filename: 'report.md' },
+          filename: 'report.md',
+        },
+      },
+    ],
+  };
+  const messages = [
+    {
+      id: 'm1',
+      role: 'user',
+      timestamp: 1_000,
+      blocks: [{ type: 'text', text: 'Write the report' }],
+    },
+    reply,
+  ];
+  /** What only a bound thread holds: its store order and row revisions. */
+  const unordered = (rows: readonly RemoteControlChatMessage[]) =>
+    rows.map(({ presentationOrder: _order, updatedAtMs: _at, ...row }) => row);
+
+  it('gives the same messages as the bound thread for the same page', async () => {
+    const connection = fakeConnection({ messages });
+    const { store, hydrate } = fakeStore();
+    retainWebCoreCloudChatThread(connection, 1, target, store, false);
+    await flush();
+    const bound = hydrate.mock.calls.find(
+      ([, , options]) => options?.replaceMessages === true,
+    )?.[1];
+    const unbound = await readWebCoreCloudChatHistory(
+      fakeConnection({ messages }),
+      target,
+      undefined,
+    );
+    if (unbound === 'v1') throw new Error('not a v1 chat');
+    expect(unbound.messages.length).toBeGreaterThan(2);
+    expect(unordered(unbound.messages)).toEqual(unordered(bound));
+  });
+
+  it("keeps an older reply's step ids and its saved file's card on its last step", async () => {
+    const unbound = await readWebCoreCloudChatHistory(
+      fakeConnection({ messages }),
+      target,
+      undefined,
+    );
+    if (unbound === 'v1') throw new Error('not a v1 chat');
+    const replies = unbound.messages.filter(
+      (message) => message.role === 'assistant',
+    );
+    expect(replies.map((message) => message.messageId)).toEqual([
+      'm2',
+      'm2:step-1',
+      'm2:step-2',
+    ]);
+    expect(replies.at(-1)?.parts).toContainEqual(reply.parts[0]);
+  });
+});
+
+describe("an unbound chat's older pages keep the backend their cursor came from (CAN-6924)", () => {
+  const COUNT = 160;
+  const rows: TranscriptHistory['messages'] = Array.from(
+    { length: COUNT },
+    (_, index) => ({
+      id: `row-${index + 1}`,
+      role: index % 2 === 0 ? 'USER' : 'ASSISTANT',
+      content: `row ${index + 1}`,
+      contentBlocks: [{ type: 'text', text: `row ${index + 1}` }],
+      createdAt: new Date(1_000 + index).toISOString(),
+      seq: index + 1,
+      turnId: `turn-${index + 1}`,
+    }),
+  );
+  const turns = rows.map((row) => ({
+    turnId: row.turnId as string,
+    status: 'COMPLETED',
+    queueOrder: String(row.seq).padStart(4, '0'),
+  }));
+
+  /** The real web core page handler over a 160-row Core transcript. */
+  function servingConnection(): ReturnType<typeof fakeConnection> {
+    const connection = fakeConnection();
+    const window = ({ offset, limit }: HistoryWindow) =>
+      offset === undefined
+        ? rows.slice(-limit)
+        : rows.slice(offset, offset + limit);
+    return {
+      ...connection,
+      invoker: {
+        ...connection.invoker,
+        request: async (method, params) => {
+          connection.calls.push({ method, params });
+          return ok(
+            await WEB_CORE_TRANSCRIPT_HANDLERS.page(
+              {
+                open: async (_session, _scope, _target, asked) => ({
+                  snapshot: {
+                    messages: window(asked ?? { limit: COUNT }),
+                    hasMoreHistory: false,
+                    historyCursor: null,
+                    historyCount: COUNT,
+                    turns,
+                  },
+                  revision: 1,
+                  older: () => Promise.reject(new Error('no older page')),
+                }),
+              },
+              { user: { id: 1 }, brandId: 'canopy' } as never,
+              params as never,
+            ),
+          );
+        },
+      },
+    };
+  }
+  const texts = (page: unknown) =>
+    (page as { messages: { text: string }[] }).messages.map(({ text }) => text);
+  const rowTexts = (from: number, to: number) =>
+    Array.from({ length: to - from + 1 }, (_, index) => `row ${from + index}`);
+
+  it("reads past the panel's newest rows on its first cursor, then pages on over the web core", async () => {
+    const connection = servingConnection();
+    // The panel's real first cursor: the page snapshot shows the newest rows.
+    const first = await readUnboundCloudChatHistory(
+      connection,
+      target,
+      CLOUD_CHAT_HISTORY_FIRST_CURSOR,
+    );
+    expect(texts(first)).toEqual(rowTexts(61, 160));
+    expect(first).toMatchObject({ nextCursor: 'core:60' });
+    // The first read omits `before`; the second continues from it.
+    expect(
+      connection.calls.map(
+        ({ params }) => (params as { before?: number }).before,
+      ),
+    ).toEqual([undefined, 110]);
+    const second = await readUnboundCloudChatHistory(
+      connection,
+      target,
+      'core:60',
+    );
+    // The web core leaves no tail shorter than a page: the rest comes too.
+    expect(texts(second)).toEqual(rowTexts(1, 60));
+    expect(second).toMatchObject({ nextCursor: null });
+  });
+
+  it('keeps a REST cursor on REST, and fails a web core cursor while it is offline', async () => {
+    const connection = servingConnection();
+    await expect(
+      readUnboundCloudChatHistory(connection, target, '100'),
+    ).resolves.toBeUndefined();
+    connection.set({ state: 'offline' });
+    // REST can't read Core's position: the pane keeps its cursor to retry.
+    await expect(
+      readUnboundCloudChatHistory(connection, target, 'core:60'),
+    ).rejects.toThrow('Could not load older messages');
+    await expect(
+      readUnboundCloudChatHistory(null, null, 'core:60'),
+    ).rejects.toThrow('Could not load older messages');
+    // Offline, the panel's first cursor and a recovery read go to REST.
+    await expect(
+      readUnboundCloudChatHistory(
+        connection,
+        target,
+        CLOUD_CHAT_HISTORY_FIRST_CURSOR,
+      ),
+    ).resolves.toBeUndefined();
+    await expect(
+      readUnboundCloudChatHistory(connection, target, null),
+    ).resolves.toBeUndefined();
+    expect(connection.calls).toEqual([]);
   });
 });
 
@@ -1267,5 +1584,51 @@ describe("an open cloud chat's Core session from its web core thread (CAN-6509)"
     release();
     expect(peekWebCoreCloudChatThread(target, store)).toBeNull();
     stop();
+  });
+});
+
+describe("a chat's conversation page before its thread binds (CAN-6924)", () => {
+  it('reads it by the chat scope over the connection while online, and reads nothing offline', async () => {
+    for (const state of ['online', 'offline'] as const) {
+      const base = fakeConnection();
+      base.set({ state });
+      const connection: WebCoreConnection = {
+        ...base,
+        serves: (method) => method === 'core.chat.conversation.page',
+        invoker: {
+          ...base.invoker,
+          request: async (method, params) => {
+            base.calls.push({ method, params });
+            return ok({ page: { sessionId: 'session-1' } });
+          },
+        },
+      };
+      // The page's scopes, as useWebCoreCloudChats sets them.
+      setWebCoreCloudChatScopes({
+        connection,
+        scopeFor: (chatKey) =>
+          chatKey === 'cloud:chat-1'
+            ? { workspaceId: 'ws-1', worktreeId: 'task-1' }
+            : null,
+      });
+      const answer = await readWebCoreCloudChatConversationPage('cloud:chat-1');
+      setWebCoreCloudChatScopes(null);
+      expect(answer).toEqual(
+        state === 'online' ? { page: { sessionId: 'session-1' } } : null,
+      );
+      expect(base.calls).toEqual(
+        state === 'online'
+          ? [
+              {
+                method: 'core.chat.conversation.page',
+                params: {
+                  scope: { workspaceId: 'ws-1', worktreeId: 'task-1' },
+                  chatId: 'chat-1',
+                },
+              },
+            ]
+          : [],
+      );
+    }
   });
 });

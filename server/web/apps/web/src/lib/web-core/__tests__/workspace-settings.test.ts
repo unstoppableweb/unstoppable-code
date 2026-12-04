@@ -17,7 +17,12 @@ import {
 } from '@canopy/protocol/canopy-core';
 import { WEB_CORE_SCHEMA_REVISIONS } from '@/lib/web-core/manifest';
 import { CoreApiError } from '@/lib/agentic-core/core-facade';
-import { CloudWorkspaceDefaultsConflictError } from '@/lib/cloud/cloud-errors';
+import {
+  CloudMcpAccountRefError,
+  CloudMcpAccountUnusableError,
+  CloudWorkspaceDefaultsConflictError,
+  CloudWorkspaceDefaultsLimitError,
+} from '@/lib/cloud/cloud-errors';
 import { cloudWorktreeCombining } from '@/lib/cloud/cloud-worktree-errors';
 import { CloudInvalidModelError } from '@/lib/cloud/cloud-service';
 import { CloudModelLockedError } from '@/lib/cloud/model-library-error';
@@ -527,6 +532,168 @@ describe('core.workspace.plugins.update saves the REST default plugins (CAN-6114
       details: { cloudCode: 'workspace_defaults_changed' },
       retry: { kind: 'after_refresh' },
     });
+  });
+
+  it('serves the guarded account add (CAN-8460 Use here) under a transactional key, never through a REST save', async () => {
+    const { deps, writes, withIdempotency } = setup(async () => ({}));
+    // The write and its receipt commit in one transaction.
+    const tx = { transaction: 'add-account' };
+    // Keyed as the store keys it: a repeated key replays its outcome and
+    // never runs the write again.
+    const outcomes = new Map<unknown, unknown>();
+    const withTransactionalIdempotency = jest.fn(
+      async (
+        _session: unknown,
+        operation: { readonly result: { parse: (value: unknown) => unknown } },
+        key: unknown,
+        _params: unknown,
+        run: (client: typeof tx) => Promise<unknown>,
+        _claimTtlMs?: number,
+        beforeTransaction?: () => Promise<void>,
+      ) => {
+        if (outcomes.has(key)) return outcomes.get(key);
+        await beforeTransaction?.();
+        const outcome = operation.result.parse(await run(tx));
+        outcomes.set(key, outcome);
+        return outcome;
+      },
+    );
+    const addMcpAccount = jest
+      .fn<
+        ReturnType<WebCoreWorkspaceCommandDeps['addMcpAccount']>,
+        Parameters<WebCoreWorkspaceCommandDeps['addMcpAccount']>
+      >()
+      .mockResolvedValueOnce({ written: true })
+      .mockResolvedValueOnce({ written: false, skipped: 'alreadySelected' })
+      .mockResolvedValueOnce({ written: false, skipped: 'ownerChanged' })
+      .mockRejectedValueOnce(new CloudMcpAccountRefError())
+      .mockRejectedValueOnce(new CloudWorkspaceDefaultsLimitError())
+      .mockRejectedValueOnce(new CloudMcpAccountUnusableError());
+    // A curated account its brand no longer lists is refused for a new key,
+    // before the transaction opens.
+    const mcpAccountBrandUsable = jest
+      .fn<Promise<boolean>, [number, unknown, string]>()
+      .mockResolvedValue(true);
+    // Before account connections reach the caller, a new add is refused.
+    const accountConnectionsAvailable = jest
+      .fn<Promise<boolean>, [unknown]>()
+      .mockResolvedValue(true);
+    const served = {
+      ...deps,
+      addMcpAccount,
+      withTransactionalIdempotency,
+      mcpAccountBrandUsable,
+      accountConnectionsAvailable,
+    } as unknown as WebCoreWorkspaceCommandDeps;
+    const add = (
+      key: string,
+      expectedOwner?: { organizationId: string; projectId?: string },
+    ) =>
+      updateWebCorePlugins(
+        SESSION,
+        {
+          workspaceId: PROJECT,
+          change: {
+            kind: 'addMcpAccount',
+            ref: { serverId: 'tracker', configId: 'work' },
+            replaceConfigIds: ['home'],
+            onlyIfNoneSelected: true,
+            ...(expectedOwner === undefined ? {} : { expectedOwner }),
+          },
+          _meta: meta(key),
+        },
+        served,
+      );
+    await expect(add('add', { organizationId: 'org-1' })).resolves.toEqual({
+      workspaceId: PROJECT,
+      written: true,
+    });
+    expect(addMcpAccount).toHaveBeenLastCalledWith(
+      tx,
+      SESSION.user.id,
+      PROJECT,
+      {
+        ref: { serverId: 'tracker', configId: 'work' },
+        replaceConfigIds: ['home'],
+        onlyIfNoneSelected: true,
+        expectedOrganizationId: 'org-1',
+      },
+    );
+    // The same key again replays the first outcome without a second write.
+    await expect(add('add', { organizationId: 'org-1' })).resolves.toEqual({
+      workspaceId: PROJECT,
+      written: true,
+    });
+    expect(addMcpAccount).toHaveBeenCalledTimes(1);
+    await expect(add('chosen')).resolves.toEqual({
+      workspaceId: PROJECT,
+      written: false,
+      skipped: 'alreadySelected',
+    });
+    await expect(add('moved', { organizationId: 'org-1' })).resolves.toEqual({
+      workspaceId: PROJECT,
+      written: false,
+      skipped: 'ownerChanged',
+    });
+    // Someone else's account, or an organization's connection, is refused.
+    await expect(refusal(add('foreign'), PLUGINS_ERROR)).resolves.toMatchObject(
+      { kind: 'failed_precondition' },
+    );
+    // Defaults the add would leave past their read limits are refused.
+    await expect(refusal(add('full'), PLUGINS_ERROR)).resolves.toMatchObject({
+      kind: 'failed_precondition',
+      details: { reason: 'defaults_limit' },
+    });
+    // An account turned off or signed out since is refused before any write.
+    await expect(
+      refusal(add('needs-attention'), PLUGINS_ERROR),
+    ).resolves.toMatchObject({
+      kind: 'failed_precondition',
+      details: { reason: 'account_needs_attention' },
+    });
+    mcpAccountBrandUsable.mockResolvedValueOnce(false);
+    await expect(
+      refusal(add('retired-brand'), PLUGINS_ERROR),
+    ).resolves.toMatchObject({
+      kind: 'failed_precondition',
+      details: { reason: 'account_needs_attention' },
+    });
+    expect(mcpAccountBrandUsable).toHaveBeenLastCalledWith(
+      SESSION.user.id,
+      { serverId: 'tracker', configId: 'work' },
+      SESSION.brandId,
+    );
+    // A retry after a lost reply replays its outcome even when the brand
+    // changed since: eligibility is checked for a new key only.
+    const checks = mcpAccountBrandUsable.mock.calls.length;
+    mcpAccountBrandUsable.mockResolvedValueOnce(false);
+    await expect(add('add', { organizationId: 'org-1' })).resolves.toEqual({
+      workspaceId: PROJECT,
+      written: true,
+    });
+    expect(mcpAccountBrandUsable).toHaveBeenCalledTimes(checks);
+    mcpAccountBrandUsable.mockReset().mockResolvedValue(true);
+    accountConnectionsAvailable.mockResolvedValueOnce(false);
+    await expect(
+      refusal(add('not-rolled-out'), PLUGINS_ERROR),
+    ).resolves.toMatchObject({
+      kind: 'failed_precondition',
+      details: { reason: 'account_connections_unavailable' },
+    });
+    expect(mcpAccountBrandUsable).not.toHaveBeenCalled();
+    expect(withTransactionalIdempotency).toHaveBeenCalledTimes(10);
+    expect(withIdempotency).not.toHaveBeenCalled();
+    // A cloud workspace isn't a tracked organization project: an expected
+    // project is refused before any key or write.
+    await expect(
+      refusal(
+        add('project', { organizationId: 'org-1', projectId: 'p-1' }),
+        PLUGINS_ERROR,
+      ),
+    ).resolves.toMatchObject({ kind: 'capability_unavailable' });
+    expect(withTransactionalIdempotency).toHaveBeenCalledTimes(10);
+    expect(addMcpAccount).toHaveBeenCalledTimes(6);
+    expect(writes()).toEqual([]);
   });
 
   it('refuses the recommended selections and REST-invalid selections before any key', async () => {

@@ -24,9 +24,11 @@ import {
   type JSX,
   type RefObject,
 } from 'react';
-import type { RemoteControlChatCloudAttachmentRef } from '@canopy/protocol/remote-control/shell';
 import { fileRenderKindForMediaType } from '@canopy/ui-app';
-import { WebCoreCloudChatsContext } from '@/components/chat/web-core-cloud-chat-thread';
+import {
+  useWebCoreReadKey,
+  WebCoreCloudChatsContext,
+} from '@/components/chat/web-core-cloud-chat-thread';
 import {
   AttachmentsSectionBody,
   attachmentsSectionTestIds,
@@ -44,7 +46,8 @@ import {
   deleteCloudAttachment,
   downloadCloudAttachment,
   getCloudAttachmentMutationRevision,
-  listCloudAttachments,
+  listCloudAttachmentRows,
+  type CloudAttachmentListRow,
   subscribeCloudAttachmentMutations,
   uploadCloudAttachment,
 } from '@/lib/cloud-client/cloud-attachments';
@@ -60,7 +63,7 @@ type AttachmentsPhase =
   | { readonly kind: 'loading' }
   | {
       readonly kind: 'ready';
-      readonly rows: readonly RemoteControlChatCloudAttachmentRef[];
+      readonly rows: readonly CloudAttachmentListRow[];
     }
   | { readonly kind: 'error' };
 
@@ -84,7 +87,7 @@ export interface RemoteControlCloudAttachmentsSectionProps {
    */
   readonly uploadTriggerRef?: RefObject<(() => void) | null>;
   /** Opens a supported document attachment in the host file viewer. */
-  readonly onOpenPreview?: (row: RemoteControlChatCloudAttachmentRef) => void;
+  readonly onOpenPreview?: (row: CloudAttachmentListRow) => void;
 }
 
 export function RemoteControlCloudAttachmentsSection({
@@ -94,6 +97,9 @@ export function RemoteControlCloudAttachmentsSection({
 }: RemoteControlCloudAttachmentsSectionProps): JSX.Element {
   // Uploads and deletes go over the web core when it is connected (CAN-6108).
   const webCore = useContext(WebCoreCloudChatsContext)?.connection ?? null;
+  // A list a dropped connection failed reads again once it's back, or over
+  // the route once the connection is refused for good.
+  const webCoreReadKey = useWebCoreReadKey(webCore);
   const externalChatId =
     chatId !== undefined && isCloudLocalId(chatId)
       ? cloudExternalIdOf(chatId)
@@ -153,9 +159,10 @@ export function RemoteControlCloudAttachmentsSection({
     const controller = new AbortController();
     // External sync (attachment list fetch); the setState is its whole point.
     setPhase({ kind: 'loading' });
-    void listCloudAttachments({
+    void listCloudAttachmentRows({
       chatId: externalChatId,
       signal: controller.signal,
+      webCore,
     }).then(
       (rows) => {
         // A chat switch aborts the request, so a late resolution from the
@@ -183,6 +190,8 @@ export function RemoteControlCloudAttachmentsSection({
     attempt,
     isGuest,
     guestGate.accountKey,
+    webCore,
+    webCoreReadKey,
   ]);
 
   const source = useMemo((): AttachmentsSource => {

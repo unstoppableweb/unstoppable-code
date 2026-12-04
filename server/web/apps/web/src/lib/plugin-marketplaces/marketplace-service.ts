@@ -127,6 +127,12 @@ export class PluginMarketplaceServiceError extends Error {
     // into the error body so clients can keep their cleanup ownership token
     // current even when a sync fails without a result envelope.
     public readonly syncGeneration?: number,
+    // A registration whose first sync failed after its claim: whether it
+    // created the row, and the row unless the cleanup below removed it.
+    public readonly registration?: {
+      readonly created: boolean;
+      readonly marketplace: PluginMarketplaceView | null;
+    },
   ) {
     super(message);
     this.name = 'PluginMarketplaceServiceError';
@@ -438,9 +444,10 @@ export async function addPluginMarketplace(
     // concurrent adopter is actively syncing can be lost to this cleanup.
     // Best effort — if the delete itself fails the row is still inert and
     // user-deletable.
+    let removed = false;
     if (createdRow && claimedGeneration !== null) {
       try {
-        await deletePluginMarketplaceInDb(rowId, {
+        removed = await deletePluginMarketplaceInDb(rowId, {
           onlyIfStaged: true,
           expectedSyncGeneration: claimedGeneration,
         });
@@ -448,10 +455,22 @@ export async function addPluginMarketplace(
         // Surface the original sync failure below.
       }
     }
-    throw new PluginMarketplaceServiceError(
-      422,
-      `Marketplace registration failed: ${error instanceof Error ? error.message : String(error)}`,
-    );
+    const message = `Marketplace registration failed: ${error instanceof Error ? error.message : String(error)}`;
+    if (claimedGeneration === null)
+      throw new PluginMarketplaceServiceError(422, message);
+    // After its claim the caller learns the generation, its cleanup token,
+    // and the row still there (CAN-6924). A row that cannot be read is not
+    // gone: that read's own failure is thrown, so the caller reconciles.
+    const remaining = removed
+      ? null
+      : await prisma.pluginMarketplace.findUnique({
+          where: { externalId },
+          select: MARKETPLACE_VIEW_SELECT,
+        });
+    throw new PluginMarketplaceServiceError(422, message, claimedGeneration, {
+      created: createdRow,
+      marketplace: remaining === null ? null : view(remaining, user),
+    });
   }
   const created = await prisma.pluginMarketplace.findUnique({
     where: { externalId },
@@ -554,7 +573,7 @@ export async function syncUserOwnedPluginMarketplace(
 export async function deleteOwnedPluginMarketplace(
   user: CurrentCanopyApiUser,
   externalId: string,
-  options: { onlyIfStaged?: boolean } = {},
+  options: { onlyIfStaged?: boolean; expectedSyncGeneration?: number } = {},
 ): Promise<boolean> {
   const row = await mutableMarketplace(user, externalId);
   return deletePluginMarketplaceInDb(row.id, options);

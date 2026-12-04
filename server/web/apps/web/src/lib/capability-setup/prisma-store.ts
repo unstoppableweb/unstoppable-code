@@ -1,15 +1,32 @@
 import 'server-only';
-import { isOrganizationShareableMcpServer } from '@canopy/protocol/mcp-catalog';
+import {
+  curatedMcpDesktopOnly,
+  isOrganizationShareableMcpServer,
+} from '@canopy/protocol/mcp-catalog';
+import {
+  getBrandCuratedMcpConnectionFieldsByKey,
+  listBrandCuratedMcpConnectionFields,
+} from '@/lib/curated-mcp/catalog-service';
 import { canUseProjectSharedConnections } from '@/lib/shared-connections/use-policy';
 import { prisma } from '@/lib/prisma';
+import { applyOrgNameOverridesByOwningOrg } from '@/lib/teams/profile-overrides';
 import { resolveTrackedWorkspaceAccess } from '@/lib/tracked-workspaces/tracked-workspace-authorizer';
 import { isUuid } from '@/lib/uuid';
+import { visibleMembershipWhere } from '@/lib/teams/personal-organization';
 import { Prisma } from '../../../generated/client';
+import { listConnectionStatuses } from '@/lib/mcp-connections/service';
+import { connectionBrandListsServer } from '@/lib/capabilities/connection-brand-eligibility';
+import {
+  recommendationsLeaving,
+  type RecommendationsLeavingScope,
+  type RecommendedConnectorsStore,
+} from './recommended-connectors';
 import type {
   CapabilitySetupStore,
   ConnectorRecord,
   OrganizationItemKind,
   OrganizationItemRecord,
+  RecommendedConnectorCandidatesStore,
 } from './service';
 
 // The hosted store behind the capability setup service (CAN-6236). Every
@@ -18,6 +35,165 @@ import type {
 // project manifest's `revision`.
 
 const OWNED_ITEMS_LIMIT = 500;
+
+async function deleteDismissalsLeaving(
+  db: Prisma.TransactionClient,
+  organizationId: number,
+  scopes: readonly RecommendationsLeavingScope[],
+): Promise<void> {
+  for (const { scopeKey, serverKeys } of scopes)
+    await db.recommendedConnectorDismissal.deleteMany({
+      where: { organizationId, scopeKey, serverKey: { in: [...serverKeys] } },
+    });
+}
+
+async function cleanOrganizationDismissals(
+  db: Prisma.TransactionClient,
+  organizationId: number,
+  before: unknown,
+  after: unknown,
+): Promise<void> {
+  const defaults = { before, after };
+  // Projects inherit only what leaves the organization's own list.
+  if (recommendationsLeaving(defaults, []).length === 0) return;
+  const projects = await db.trackedWorkspace.findMany({
+    where: { ownerOrganizationId: organizationId },
+    select: { externalId: true, recommendedConnectorSetup: true },
+  });
+  await deleteDismissalsLeaving(
+    db,
+    organizationId,
+    recommendationsLeaving(
+      defaults,
+      projects.map((project) => ({
+        externalId: project.externalId,
+        before: project.recommendedConnectorSetup,
+        after: project.recommendedConnectorSetup,
+      })),
+    ),
+  );
+}
+
+/** Advisory lock namespace for an organization's recommended connectors. */
+const RECOMMENDATION_LOCK_NAMESPACE = 1380142404;
+
+/**
+ * Serializes, per organization, the setup writes that change recommendations
+ * (exclusive) against each other and against dismissals (shared), so each
+ * cleanup reads the other scope's committed state and no dismissal lands
+ * after the cleanup that should have removed it. Held until the transaction
+ * ends.
+ */
+async function lockOrganizationRecommendations(
+  db: Prisma.TransactionClient,
+  organizationId: number,
+  mode: 'exclusive' | 'shared',
+): Promise<void> {
+  if (mode === 'exclusive')
+    await db.$executeRaw`SELECT pg_advisory_xact_lock(${RECOMMENDATION_LOCK_NAMESPACE}::int, ${organizationId}::int)`;
+  else
+    await db.$executeRaw`SELECT pg_advisory_xact_lock_shared(${RECOMMENDATION_LOCK_NAMESPACE}::int, ${organizationId}::int)`;
+}
+
+/** Concurrent project access checks per member read. */
+const PROJECT_ACCESS_CONCURRENCY = 8;
+
+export function createPrismaRecommendedConnectorsStore(
+  db: Prisma.TransactionClient,
+): RecommendedConnectorsStore {
+  return {
+    setup: createPrismaCapabilitySetupStore(db),
+    async organizations(userId) {
+      const rows = await db.organizationUser.findMany({
+        where: visibleMembershipWhere(userId),
+        select: {
+          organization: { select: { id: true, externalId: true, name: true } },
+        },
+      });
+      return rows.map((row) => row.organization);
+    },
+    async projects(userId, organizationIds, projectExternalId) {
+      if (projectExternalId !== undefined && !isUuid(projectExternalId))
+        return [];
+      const rows = await db.trackedWorkspace.findMany({
+        where: {
+          ownerType: 'ORGANIZATION',
+          ownerOrganizationId: { in: [...organizationIds] },
+          state: 'ACTIVE',
+          ...(projectExternalId === undefined
+            ? {}
+            : { externalId: projectExternalId }),
+        },
+        select: { externalId: true },
+      });
+      const decisions: Awaited<
+        ReturnType<typeof canUseProjectSharedConnections>
+      >[] = [];
+      for (
+        let start = 0;
+        start < rows.length;
+        start += PROJECT_ACCESS_CONCURRENCY
+      )
+        decisions.push(
+          ...(await Promise.all(
+            rows
+              .slice(start, start + PROJECT_ACCESS_CONCURRENCY)
+              .map((row) =>
+                canUseProjectSharedConnections(userId, row.externalId, db),
+              ),
+          )),
+        );
+      return decisions.flatMap((decision) =>
+        decision.ok
+          ? [
+              {
+                trackedWorkspaceId: decision.project.trackedWorkspaceId,
+                externalId: decision.project.externalId,
+                name: decision.project.name,
+                organizationId: decision.project.organizationId,
+              },
+            ]
+          : [],
+      );
+    },
+    lockScope: (organizationId) =>
+      lockOrganizationRecommendations(db, organizationId, 'shared'),
+    accounts: listConnectionStatuses,
+    accountEligible: connectionBrandListsServer,
+    async dismissals(userId) {
+      return db.recommendedConnectorDismissal.findMany({
+        where: { userId },
+        select: { organizationId: true, scopeKey: true, serverKey: true },
+      });
+    },
+    async setDismissal(userId, scope, trackedWorkspaceId) {
+      // ON CONFLICT DO NOTHING: a concurrent Not now for the same row wins.
+      await db.recommendedConnectorDismissal.createMany({
+        data: [{ userId, ...scope, trackedWorkspaceId }],
+        skipDuplicates: true,
+      });
+    },
+    async clearDismissal(userId, scope, serverKey) {
+      if (scope.kind === 'project') {
+        await db.recommendedConnectorDismissal.deleteMany({
+          where: { userId, scopeKey: `project:${scope.projectId}`, serverKey },
+        });
+      } else if (isUuid(scope.organizationId)) {
+        await db.recommendedConnectorDismissal.deleteMany({
+          where: {
+            userId,
+            organization: { externalId: scope.organizationId },
+            scopeKey: 'organization',
+            serverKey,
+          },
+        });
+      }
+    },
+  };
+}
+
+export const prismaRecommendedConnectorsStore =
+  createPrismaRecommendedConnectorsStore(prisma);
 
 function idsOf(
   refs: readonly { kind: OrganizationItemKind; id: string }[],
@@ -38,8 +214,44 @@ function idsOf(
  */
 export function createPrismaCapabilitySetupStore(
   db: Prisma.TransactionClient,
-): CapabilitySetupStore {
+): CapabilitySetupStore & RecommendedConnectorCandidatesStore {
   return {
+    async listCatalogServers(brandId) {
+      const rows = await listBrandCuratedMcpConnectionFields(brandId, db);
+      return rows.map((row) => {
+        const desktopOnly = curatedMcpDesktopOnly(row);
+        return {
+          key: row.key,
+          name: row.name,
+          logoUrl: row.logoUrl,
+          desktopOnly,
+          available: !desktopOnly,
+        };
+      });
+    },
+    async catalogServers(brandId, keys) {
+      if (keys.length === 0) return [];
+      const [rows, listed] = await Promise.all([
+        db.curatedMcpServer.findMany({
+          where: { key: { in: [...keys] } },
+          select: { key: true, name: true, logoUrl: true },
+        }),
+        // Brand standing and connection fields in one statement, so one
+        // catalog state decides eligibility.
+        getBrandCuratedMcpConnectionFieldsByKey(brandId, keys, db),
+      ]);
+      return rows.map((row) => {
+        const entry = listed.get(row.key);
+        // The broker's hosted-path rule: desktop-only covers provider-only
+        // servers too (`curatedMcpDesktopOnly`).
+        const desktopOnly = entry !== undefined && curatedMcpDesktopOnly(entry);
+        return {
+          ...row,
+          desktopOnly,
+          available: entry !== undefined && !desktopOnly,
+        };
+      });
+    },
     // On the root client, one RepeatableRead transaction; a caller that
     // already holds a transaction reads in it.
     snapshot: (read) =>
@@ -104,23 +316,57 @@ export function createPrismaCapabilitySetupStore(
     async readDefaults(organizationId) {
       const row = await db.organizationCapabilityDefaults.findUnique({
         where: { organizationId },
-        select: { items: true, connectorItems: true, revision: true },
+        select: {
+          items: true,
+          connectorItems: true,
+          recommendedConnectorItems: true,
+          revision: true,
+        },
       });
-      return row ?? { items: [], connectorItems: [], revision: 0 };
+      return (
+        row ?? {
+          items: [],
+          connectorItems: [],
+          recommendedConnectorItems: [],
+          revision: 0,
+        }
+      );
     },
 
     async writeDefaults(organizationId, defaults, expectedRevision, userId) {
+      if (db === prisma)
+        return prisma.$transaction((tx) =>
+          createPrismaCapabilitySetupStore(tx).writeDefaults(
+            organizationId,
+            defaults,
+            expectedRevision,
+            userId,
+          ),
+        );
+      await lockOrganizationRecommendations(db, organizationId, 'exclusive');
+      const previous = await db.organizationCapabilityDefaults.findUnique({
+        where: { organizationId },
+        select: { recommendedConnectorItems: true },
+      });
       const data = {
         items: [...defaults.items],
         connectorItems: [...defaults.connectorItems],
+        recommendedConnectorItems: [...defaults.recommendedConnectorItems],
         updatedByUserId: userId,
       };
       const updated = await db.organizationCapabilityDefaults.updateMany({
         where: { organizationId, revision: expectedRevision },
         data: { ...data, revision: { increment: 1 } },
       });
-      if (updated.count === 1)
+      if (updated.count === 1) {
+        await cleanOrganizationDismissals(
+          db,
+          organizationId,
+          previous?.recommendedConnectorItems,
+          defaults.recommendedConnectorItems,
+        );
         return { ok: true, revision: expectedRevision + 1 };
+      }
       if (expectedRevision !== 0) return { ok: false };
       // No row yet: the first write creates it at revision 1. A concurrent
       // first write loses on the unique organization id.
@@ -142,15 +388,56 @@ export function createPrismaCapabilitySetupStore(
     async readProjectSetup(trackedWorkspaceId) {
       const row = await db.trackedWorkspace.findUnique({
         where: { id: trackedWorkspaceId },
-        select: { capabilitySetup: true, capabilitySetupRevision: true },
+        select: {
+          capabilitySetup: true,
+          recommendedConnectorSetup: true,
+          capabilitySetupRevision: true,
+        },
       });
       return {
         setup: row?.capabilitySetup ?? null,
+        recommendedConnectorSetup: row?.recommendedConnectorSetup ?? {
+          added: [],
+          removed: [],
+        },
         revision: row?.capabilitySetupRevision ?? 0,
       };
     },
 
-    async writeProjectSetup(trackedWorkspaceId, setup, expectedRevision) {
+    async writeProjectSetup(
+      trackedWorkspaceId,
+      setup,
+      expectedRevision,
+      recommendedConnectorSetup,
+    ) {
+      if (db === prisma)
+        return prisma.$transaction((tx) =>
+          createPrismaCapabilitySetupStore(tx).writeProjectSetup(
+            trackedWorkspaceId,
+            setup,
+            expectedRevision,
+            recommendedConnectorSetup,
+          ),
+        );
+      const owner = await db.trackedWorkspace.findUnique({
+        where: { id: trackedWorkspaceId },
+        select: { ownerOrganizationId: true },
+      });
+      const ownerOrganizationId = owner?.ownerOrganizationId ?? null;
+      if (ownerOrganizationId !== null)
+        await lockOrganizationRecommendations(
+          db,
+          ownerOrganizationId,
+          'exclusive',
+        );
+      const previous = await db.trackedWorkspace.findUnique({
+        where: { id: trackedWorkspaceId },
+        select: {
+          externalId: true,
+          ownerOrganizationId: true,
+          recommendedConnectorSetup: true,
+        },
+      });
       const updated = await db.trackedWorkspace.updateMany({
         where: {
           id: trackedWorkspaceId,
@@ -158,9 +445,37 @@ export function createPrismaCapabilitySetupStore(
         },
         data: {
           capabilitySetup: setup,
+          recommendedConnectorSetup,
           capabilitySetupRevision: { increment: 1 },
         },
       });
+      if (
+        updated.count === 1 &&
+        previous?.ownerOrganizationId !== null &&
+        previous?.ownerOrganizationId !== undefined
+      ) {
+        const defaults = await db.organizationCapabilityDefaults.findUnique({
+          where: { organizationId: previous.ownerOrganizationId },
+          select: { recommendedConnectorItems: true },
+        });
+        await deleteDismissalsLeaving(
+          db,
+          previous.ownerOrganizationId,
+          recommendationsLeaving(
+            {
+              before: defaults?.recommendedConnectorItems,
+              after: defaults?.recommendedConnectorItems,
+            },
+            [
+              {
+                externalId: previous.externalId,
+                before: previous.recommendedConnectorSetup,
+                after: recommendedConnectorSetup,
+              },
+            ],
+          ),
+        );
+      }
       return updated.count === 1
         ? { ok: true, revision: expectedRevision + 1 }
         : { ok: false };
@@ -172,6 +487,8 @@ export function createPrismaCapabilitySetupStore(
         name: true,
         ownerType: true,
         ownerOrganizationId: true,
+        sharedByUserId: true,
+        sharedByUser: { select: { name: true } },
       } as const;
       const [skills, plugins, agents, pipelines] = await Promise.all([
         db.customSkill.findMany({
@@ -191,7 +508,7 @@ export function createPrismaCapabilitySetupStore(
           select: { ...select, description: true },
         }),
       ]);
-      return records({ skills, plugins, agents, pipelines });
+      return records(db, { skills, plugins, agents, pipelines });
     },
 
     async ownedItems(organizationId) {
@@ -204,6 +521,8 @@ export function createPrismaCapabilitySetupStore(
         name: true,
         ownerType: true,
         ownerOrganizationId: true,
+        sharedByUserId: true,
+        sharedByUser: { select: { name: true } },
       } as const;
       const page = {
         orderBy: { name: 'asc' as const },
@@ -227,7 +546,7 @@ export function createPrismaCapabilitySetupStore(
           ...page,
         }),
       ]);
-      return records({ skills, plugins, agents, pipelines });
+      return records(db, { skills, plugins, agents, pipelines });
     },
 
     async connections(ids) {
@@ -237,13 +556,14 @@ export function createPrismaCapabilitySetupStore(
         where: { externalId: { in: externalIds } },
         select: CONNECTOR_SELECT,
       });
-      return rows
-        .filter(
+      return connectorRecords(
+        db,
+        rows.filter(
           (row) =>
             row.ownerType !== 'ORGANIZATION' ||
             isOrganizationShareableMcpServer(row.serverKey),
-        )
-        .map(connectorRecord);
+        ),
+      );
     },
 
     async ownedConnections(organizationId) {
@@ -256,9 +576,10 @@ export function createPrismaCapabilitySetupStore(
         orderBy: [{ displayName: 'asc' }, { createdAt: 'asc' }],
         take: OWNED_ITEMS_LIMIT,
       });
-      return rows
-        .filter((row) => isOrganizationShareableMcpServer(row.serverKey))
-        .map(connectorRecord);
+      return connectorRecords(
+        db,
+        rows.filter((row) => isOrganizationShareableMcpServer(row.serverKey)),
+      );
     },
 
     async canUseSharedConnections(userId, projectExternalId) {
@@ -279,6 +600,9 @@ const CONNECTOR_SELECT = {
   label: true,
   identityKind: true,
   status: true,
+  connectedAt: true,
+  connectedByUserId: true,
+  connectedByUser: { select: { name: true } },
 } as const;
 
 type ConnectorRow = Prisma.McpConnectionGetPayload<{
@@ -296,20 +620,53 @@ const CONNECTOR_STATUS: Record<
 };
 
 /** A personal connection reads as no organization's. */
-function connectorRecord(row: ConnectorRow): ConnectorRecord {
-  return {
-    id: row.externalId,
-    name: row.label ?? row.displayName,
+async function connectorRecords(
+  db: Prisma.TransactionClient,
+  rows: readonly ConnectorRow[],
+): Promise<ConnectorRecord[]> {
+  const mapped = rows.map((row) => {
+    // `connectedByUserId` is stamped when OAuth starts; only credit the person
+    // once a sign-in has actually succeeded (`connectedAt !== null`).
+    const hasConnected = row.connectedAt !== null;
+    return {
+      id: row.externalId,
+      name: row.label ?? row.displayName,
+      serverKey: row.serverKey,
+      configId: row.configId,
+      identityKind:
+        row.identityKind === 'BOT' ? ('bot' as const) : ('user' as const),
+      status: CONNECTOR_STATUS[row.status],
+      ownerOrganizationId:
+        row.ownerType === 'ORGANIZATION' ? row.ownerOrganizationId : null,
+      connectedByUserId: hasConnected ? row.connectedByUserId : null,
+      connectedByName: hasConnected
+        ? (row.connectedByUser?.name ?? null)
+        : null,
+    };
+  });
+  await applyOrgNameOverridesByOwningOrg(
+    mapped,
+    (row) => (row.connectedByUserId !== null ? row.ownerOrganizationId : null),
+    (row) => row.connectedByUserId ?? -1,
+    (row, name) => {
+      row.connectedByName = name;
+    },
+    db,
+  );
+  return mapped.map((row) => ({
+    id: row.id,
+    name: row.name,
     serverKey: row.serverKey,
     configId: row.configId,
-    identityKind: row.identityKind === 'BOT' ? 'bot' : 'user',
-    status: CONNECTOR_STATUS[row.status],
-    ownerOrganizationId:
-      row.ownerType === 'ORGANIZATION' ? row.ownerOrganizationId : null,
-  };
+    identityKind: row.identityKind,
+    status: row.status,
+    ownerOrganizationId: row.ownerOrganizationId,
+    connectedByName: row.connectedByName,
+  }));
 }
 
-export const prismaCapabilitySetupStore: CapabilitySetupStore =
+export const prismaCapabilitySetupStore: CapabilitySetupStore &
+  RecommendedConnectorCandidatesStore =
   createPrismaCapabilitySetupStore(prisma);
 
 interface Row {
@@ -318,29 +675,54 @@ interface Row {
   readonly ownerType: string;
   readonly ownerOrganizationId: number | null;
   readonly description?: string | null;
+  readonly sharedByUserId: number | null;
+  readonly sharedByUser: { readonly name: string } | null;
 }
 
-function records(rows: {
-  readonly skills: readonly Row[];
-  readonly plugins: readonly Row[];
-  readonly agents: readonly Row[];
-  readonly pipelines: readonly Row[];
-}): OrganizationItemRecord[] {
-  const of = (
-    kind: OrganizationItemKind,
-    row: Row,
-  ): OrganizationItemRecord => ({
-    kind,
-    id: row.externalId,
-    name: row.name,
-    description: row.description ? row.description : null,
-    ownerOrganizationId:
-      row.ownerType === 'ORGANIZATION' ? row.ownerOrganizationId : null,
-  });
-  return [
+async function records(
+  db: Prisma.TransactionClient,
+  rows: {
+    readonly skills: readonly Row[];
+    readonly plugins: readonly Row[];
+    readonly agents: readonly Row[];
+    readonly pipelines: readonly Row[];
+  },
+): Promise<OrganizationItemRecord[]> {
+  const of = (kind: OrganizationItemKind, row: Row) => {
+    const ownerOrganizationId =
+      row.ownerType === 'ORGANIZATION' ? row.ownerOrganizationId : null;
+    return {
+      kind,
+      id: row.externalId,
+      name: row.name,
+      description: row.description ? row.description : null,
+      ownerOrganizationId,
+      sharedByUserId: ownerOrganizationId !== null ? row.sharedByUserId : null,
+      sharedByName:
+        ownerOrganizationId !== null ? (row.sharedByUser?.name ?? null) : null,
+    };
+  };
+  const mapped = [
     ...rows.skills.map((row) => of('skill', row)),
     ...rows.plugins.map((row) => of('plugin', row)),
     ...rows.agents.map((row) => of('agent', row)),
     ...rows.pipelines.map((row) => of('pipeline', row)),
   ];
+  await applyOrgNameOverridesByOwningOrg(
+    mapped,
+    (row) => (row.sharedByUserId !== null ? row.ownerOrganizationId : null),
+    (row) => row.sharedByUserId ?? -1,
+    (row, name) => {
+      row.sharedByName = name;
+    },
+    db,
+  );
+  return mapped.map((row) => ({
+    kind: row.kind,
+    id: row.id,
+    name: row.name,
+    description: row.description,
+    ownerOrganizationId: row.ownerOrganizationId,
+    sharedByName: row.sharedByName,
+  }));
 }

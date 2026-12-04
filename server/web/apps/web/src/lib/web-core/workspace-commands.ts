@@ -48,7 +48,10 @@ import {
 } from '@canopy/protocol/canopy-core';
 import {
   CloudLifecycleConflictError,
+  CloudMcpAccountRefError,
+  CloudMcpAccountUnusableError,
   CloudNotFoundError,
+  CloudWorkspaceDefaultsLimitError,
   CloudWorkspaceDefaultsConflictError,
   WORKSPACE_DEFAULTS_CONFLICT_CODES,
 } from '@/lib/cloud/cloud-errors';
@@ -66,7 +69,11 @@ import type {
 } from '@/lib/cloud/cloud-worktrees';
 import { parseWorkspaceSettingsPatch } from '@/lib/cloud/workspace-settings-input';
 import type { WebCoreSession } from '@/lib/web-core/connections';
-import type { withIdempotency } from '@/lib/web-core/idempotency';
+import type {
+  withIdempotency,
+  withTransactionalIdempotency,
+} from '@/lib/web-core/idempotency';
+import type { Prisma } from '../../../generated/client';
 import {
   defineWebCoreOperation,
   refuse,
@@ -157,10 +164,75 @@ export interface WebCoreWorkspaceCommandDeps {
   ) => Promise<unknown>;
   /** PR 0b's keyed replay store (CAN-4161). */
   readonly withIdempotency: typeof withIdempotency;
+  /** PR 0b's keyed replay store, committing the effect with its receipt. */
+  readonly withTransactionalIdempotency: typeof withTransactionalIdempotency;
+  /** Whether account connections have rolled out to the caller. */
+  readonly accountConnectionsAvailable: (
+    session: WebCoreSession,
+  ) => Promise<boolean>;
+  /** Whether a curated account is usable under the request's brand. */
+  readonly mcpAccountBrandUsable: (
+    userId: number,
+    ref: { readonly serverId: string; readonly configId: string },
+    brandExternalId: string,
+  ) => Promise<boolean>;
+  /** The guarded account add (CAN-8460 Use here) under the workspace lock. */
+  readonly addMcpAccount: (
+    tx: Prisma.TransactionClient,
+    userId: number,
+    workspaceId: string,
+    input: {
+      readonly ref: { readonly serverId: string; readonly configId: string };
+      readonly replaceConfigIds: readonly string[];
+      readonly onlyIfNoneSelected: boolean;
+      readonly expectedOrganizationId?: string;
+    },
+  ) => Promise<{
+    readonly written: boolean;
+    readonly skipped?:
+      | 'alreadySelected'
+      | 'ownerChanged'
+      | 'unresolvedSelection';
+  }>;
 }
 
 export const DEFAULT_DEPS: WebCoreWorkspaceCommandDeps = {
   // Loaded lazily: the cloud services bring the persistence layer.
+  withTransactionalIdempotency: async (
+    session,
+    operation,
+    key,
+    params,
+    run,
+    claimTtlMs,
+    beforeTransaction,
+  ) =>
+    (await import('@/lib/web-core/idempotency')).withTransactionalIdempotency(
+      session,
+      operation,
+      key,
+      params,
+      run,
+      claimTtlMs,
+      beforeTransaction,
+    ),
+  accountConnectionsAvailable: async (session) =>
+    (
+      await import('@/lib/web-core/catalogs/recommended-connectors')
+    ).accountConnectionsAvailable(session),
+  mcpAccountBrandUsable: async (userId, ref, brandExternalId) =>
+    (await import('@/lib/cloud/cloud-service')).mcpAccountBrandUsable(
+      userId,
+      ref,
+      brandExternalId,
+    ),
+  addMcpAccount: async (tx, userId, workspaceId, input) =>
+    (await import('@/lib/cloud/cloud-service')).addWorkspaceMcpAccount(
+      tx,
+      userId,
+      workspaceId,
+      input,
+    ),
   updateWorkspace: async (
     user,
     workspaceId,
@@ -739,14 +811,128 @@ function pluginsRefusal(error: WebCoreError): WebCoreError {
   return new WebCoreError(payload);
 }
 
+/**
+ * The guarded account add (CAN-8460 Use here) for a cloud workspace: keyed,
+ * with the owner, the guard and the write under the workspace lock. A cloud
+ * workspace belongs to an organization without being one of its tracked
+ * projects, so an expected project is not served here.
+ */
+async function addWebCoreMcpAccount(
+  session: WebCoreSession,
+  params: CoreWorkspacePluginsUpdateParams,
+  change: Extract<
+    CoreWorkspacePluginsUpdateParams['change'],
+    { kind: 'addMcpAccount' }
+  >,
+  deps: WebCoreWorkspaceCommandDeps,
+): Promise<CoreWorkspacePluginsUpdateResult> {
+  if (params.expectedRevision !== undefined)
+    throw notServed(['expectedRevision']);
+  if (change.expectedOwner?.projectId !== undefined)
+    throw notServed(['expectedOwner.projectId']);
+  if (session.user.isAnonymous)
+    throw refuse('unauthenticated', 'Sign in to turn on your account here.');
+  // The write and its receipt commit in one transaction: a retry after a
+  // lost reply replays the outcome, never the write.
+  return deps.withTransactionalIdempotency(
+    session,
+    {
+      name: 'core.workspace.plugins.update',
+      result:
+        CORE_GUARDED_SETTINGS_INSTRUCTION_DEFINITIONS[
+          'core.workspace.plugins.update'
+        ].result,
+    },
+    params._meta.idempotencyKey,
+    params,
+    async (tx) => {
+      let outcome: Awaited<
+        ReturnType<WebCoreWorkspaceCommandDeps['addMcpAccount']>
+      >;
+      try {
+        outcome = await deps.addMcpAccount(
+          tx,
+          session.user.id,
+          params.workspaceId,
+          {
+            ref: change.ref,
+            replaceConfigIds: change.replaceConfigIds,
+            onlyIfNoneSelected: change.onlyIfNoneSelected,
+            ...(change.expectedOwner === undefined
+              ? {}
+              : {
+                  expectedOrganizationId: change.expectedOwner.organizationId,
+                }),
+          },
+        );
+      } catch (error) {
+        if (error instanceof CloudMcpAccountRefError)
+          throw refuse('failed_precondition', error.message, {
+            details: { reason: 'not_your_account' },
+          });
+        if (error instanceof CloudMcpAccountUnusableError)
+          throw refuse('failed_precondition', error.message, {
+            details: { reason: 'account_needs_attention' },
+          });
+        if (error instanceof CloudWorkspaceDefaultsLimitError)
+          throw refuse('failed_precondition', error.message, {
+            details: { reason: 'defaults_limit' },
+          });
+        // A chat kept changing while the write pinned its selection: nothing
+        // changed, and a retry clears it.
+        if (error instanceof CloudWorkspaceDefaultsConflictError)
+          throw refuse('conflict', error.message, {
+            details: { reason: 'cloud_refused', cloudCode: error.code },
+            retry: { kind: 'after_refresh', resource: 'core.workspace' },
+          });
+        throw pluginsRefusal(cloudRefusal('core.workspace', error));
+      }
+      return {
+        workspaceId: params.workspaceId,
+        written: outcome.written,
+        ...(outcome.skipped === undefined ? {} : { skipped: outcome.skipped }),
+      };
+    },
+    undefined,
+    // Checked for a new claim only, so a retry after a lost reply replays its
+    // outcome even if the catalog changed since. Checked before the
+    // transaction: a catalog cache miss reads the database, which must not
+    // wait on the connection the transaction holds.
+    async () => {
+      // Cloud chats load no account connection before its rollout reaches
+      // the caller, so the add would save one they skip.
+      if (!(await deps.accountConnectionsAvailable(session)))
+        throw refuse(
+          'failed_precondition',
+          'Your own accounts aren’t available here yet.',
+          { details: { reason: 'account_connections_unavailable' } },
+        );
+      if (
+        !(await deps.mcpAccountBrandUsable(
+          session.user.id,
+          change.ref,
+          session.brandId,
+        ))
+      )
+        throw refuse(
+          'failed_precondition',
+          'This account needs attention first: sign in or turn it on.',
+          { details: { reason: 'account_needs_attention' } },
+        );
+    },
+  );
+}
+
 export async function updateWebCorePlugins(
   session: WebCoreSession,
   params: CoreWorkspacePluginsUpdateParams,
   deps: WebCoreWorkspaceCommandDeps = DEFAULT_DEPS,
 ): Promise<CoreWorkspacePluginsUpdateResult> {
   const { change } = params;
+  if (change.kind === 'addMcpAccount')
+    return addWebCoreMcpAccount(session, params, change, deps);
   // REST saves only the defaults; the recommended picks are no REST save.
-  if (change.kind !== 'setDefaults') throw unsupported(['selectRecommended']);
+  if (change.kind !== 'setDefaults') throw unsupported([change.kind]);
   // REST guards a defaults save by the defaults' own revision only: its
   // service refuses a project revision beside one.
   if (params.expectedRevision !== undefined)

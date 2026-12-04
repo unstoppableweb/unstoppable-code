@@ -265,7 +265,8 @@ export type WorkerTerminal = z.output<typeof WorkerTerminalSchema>;
 
 export const WorkerTerminalCreateParamsSchema = z.strictObject({
   scope: CanopyWorkspaceScopeSchema,
-  cwdRootId: ID,
+  /** Optional only when `wake` is true: see {@link namesRootUnlessWaking}. */
+  cwdRootId: ID.optional(),
   cwdRelativePath: z.string(),
   shell: z.string().nullable().optional(),
   args: z.array(z.string()).optional(),
@@ -276,6 +277,8 @@ export const WorkerTerminalCreateParamsSchema = z.strictObject({
   _meta: CanopyRequestMetadataSchema.extend({ idempotencyKey: ID }),
   profileId: PROFILE_ID.optional(),
   initialCommand: INITIAL_COMMAND.optional(),
+  /** Wakes a sleeping cloud sandbox (CAN-6924); a local terminal is always awake. */
+  wake: z.boolean().optional(),
   /** Revision 2 (CAN-7051): the record's attribution; ignored without it. */
   revision: REVISION,
   client: WorkerTerminalRecordClientSchema.optional(),
@@ -285,6 +288,31 @@ export const WorkerTerminalCreateParamsSchema = z.strictObject({
 export type WorkerTerminalCreateParams = z.output<
   typeof WorkerTerminalCreateParamsSchema
 >;
+
+/**
+ * A create names its root unless it wakes (CAN-6924): the web core starts a
+ * waking shell in the chat's first root once the wake has placed the chat,
+ * and the daemon refuses a create without a root.
+ */
+function namesRootUnlessWaking(params: {
+  readonly cwdRootId?: string;
+  readonly wake?: boolean;
+}): boolean {
+  return params.wake === true || params.cwdRootId !== undefined;
+}
+
+const ROOT_UNLESS_WAKING = {
+  path: ['cwdRootId'],
+  message: 'A create names its root unless it wakes',
+};
+
+// Zod refinements do not emit JSON Schema; publish the same wire rule.
+const ROOT_UNLESS_WAKING_SCHEMA = {
+  if: {
+    not: { properties: { wake: { const: true } }, required: ['wake'] },
+  },
+  then: { required: ['cwdRootId'] },
+};
 
 export const WorkerTerminalCreateResultSchema = z
   .object({
@@ -616,7 +644,9 @@ export const WORKER_TERMINAL_INSTRUCTION_DEFINITIONS =
         revision: true,
         client: true,
         session: true,
-      }),
+      })
+        .refine(namesRootUnlessWaking, ROOT_UNLESS_WAKING)
+        .meta(ROOT_UNLESS_WAKING_SCHEMA),
       result: WorkerTerminalCreateResultSchema,
       error: WorkerTerminalCreateErrorSchema,
       idempotency: 'keyed',
@@ -702,7 +732,9 @@ export const WORKER_TERMINAL_RECORD_LIFECYCLE_INSTRUCTION_DEFINITIONS =
       params: z.union([
         WORKER_TERMINAL_INSTRUCTION_DEFINITIONS['worker.terminal.create']
           .params,
-        WorkerTerminalCreateParamsSchema.required({ revision: true }),
+        WorkerTerminalCreateParamsSchema.required({ revision: true })
+          .refine(namesRootUnlessWaking, ROOT_UNLESS_WAKING)
+          .meta(ROOT_UNLESS_WAKING_SCHEMA),
       ]),
       result: WorkerTerminalCreateResultSchema,
       error: WorkerTerminalCreateErrorSchema,
@@ -1399,5 +1431,58 @@ export const WORKER_TERMINAL_EVENTS_STREAM_DEFINITIONS =
       item: WorkerTerminalEventsItemSchema,
       end: WorkerTerminalEventsEndSchema,
       error: WorkerTerminalEventsErrorSchema,
+    }),
+  });
+
+// ---------------------------------------------------------------------------
+
+export const WorkerTerminalKeepaliveParamsSchema = z.strictObject({
+  scope: CanopyWorkspaceScopeSchema,
+  /** How long the page has been idle; at most a day, as the REST route takes. */
+  idleMs: z.number().int().min(0).max(86_400_000),
+  _meta: CanopyQueryRequestMetadataSchema.optional(),
+});
+
+export type WorkerTerminalKeepaliveParams = z.output<
+  typeof WorkerTerminalKeepaliveParamsSchema
+>;
+
+/** Core's keepalive answer, as `POST …/terminal/keepalive` returns it. */
+export const WorkerTerminalKeepaliveResultSchema = z.strictObject({
+  sandboxId: z.string(),
+  sandboxKey: z.string(),
+  sandboxStatus: z.string(),
+  running: z.boolean(),
+  honoured: z.boolean(),
+  extended: z.boolean(),
+  reason: z
+    .enum([
+      'CLIENT_IDLE',
+      'SANDBOX_NOT_RUNNING',
+      'SESSION_CAP_REACHED',
+      'SESSION_ANCHOR_MISSING',
+    ])
+    .optional(),
+  expiresAt: z.string().nullable(),
+  sessionCapAt: z.string().nullable(),
+  activityWindowMs: z.number().finite(),
+});
+
+export type WorkerTerminalKeepaliveResult = z.output<
+  typeof WorkerTerminalKeepaliveResultSchema
+>;
+
+// Served by the web core only (CAN-6924): it keeps a cloud chat's sandbox up
+// while its terminals are in use. The daemon and the desktop dispatcher do
+// not register it, so they answer `capability_unavailable`.
+export const WORKER_TERMINAL_KEEPALIVE_INSTRUCTION_DEFINITIONS =
+  defineCanopyInstructionRegistry('worker', {
+    'worker.terminal.keepalive': defineCanopyInstruction({
+      ...BASE,
+      params: WorkerTerminalKeepaliveParamsSchema,
+      result: WorkerTerminalKeepaliveResultSchema,
+      error: WorkerTerminalErrorSchema,
+      idempotency: 'inherent',
+      requiredGrants: [WORKER_TERMINAL_GRANTS.write],
     }),
   });

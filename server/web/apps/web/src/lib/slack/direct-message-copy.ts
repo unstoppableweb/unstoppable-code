@@ -13,7 +13,7 @@ import { SLACK_AGENT_SESSION_TITLE_MAX } from './web-api';
 
 /** The note that starts every direct message's text. */
 export const SLACK_DIRECT_MESSAGE_NOTE =
-  '[Slack direct message: they wrote to you in a direct message, not in a channel thread, so ignore any guidance that says they mentioned you in a thread, that teammates can read your reply, or that your reply already mentions them. Only they and you are in this conversation, but Slack stores it. Still never post secrets, or file contents they did not ask for, and never carry what they say here into a channel thread. The earlier messages in this thread are usually already in this tab; use slack_thread.read only to read a file they attached. Always answer, and never reply with ' +
+  '[Slack direct message: they wrote to you in a direct message, not in a channel thread, so ignore any guidance that says they mentioned you in a thread, that teammates can read your reply, or that your reply already mentions them. Only they and you are in this conversation, but Slack stores it. Still never post secrets, or file contents they did not ask for, and never carry what they say here into a channel thread. The earlier messages in this thread are usually already in this tab; use slack_thread.read only to read a file they attached, which a [Slack attachment: …] note tells you about. Always answer, and never reply with ' +
   SLACK_NO_REPLY_MARKER +
   '.]';
 

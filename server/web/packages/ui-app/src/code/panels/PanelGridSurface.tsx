@@ -180,6 +180,8 @@ export interface PanelGridSurfaceServices {
   onExportSession?: (chatTabId: string, ownerDocument?: Document) => void;
   /** Opens the host's chat rename dialog; omitted where rename is unsupported. */
   onRenameChat?: (chatTabId: string, ownerDocument?: Document) => void;
+  /** Whether a chat tab offers Rename; omitted, every chat tab does. */
+  canRenameChat?: (chatTabId: string) => boolean;
   /** Opens the host's terminal rename dialog; omitted where unsupported. */
   onRenameTerminal?: (terminalId: string, ownerDocument?: Document) => void;
   /** Chat read state for the tab menu; see `PanelTabContextMenu`. */
@@ -349,6 +351,7 @@ export function PanelGridSurface({
     canShareSession,
     onExportSession,
     onRenameChat,
+    canRenameChat,
     onRenameTerminal,
     getTabArchiveAction,
     getChatReadState,
@@ -924,6 +927,7 @@ export function PanelGridSurface({
           canShareSession={canShareSession}
           onExportSession={onExportSession}
           onRenameChat={onRenameChat}
+          canRenameChat={canRenameChat}
           onRenameTerminal={onRenameTerminal}
           getArchiveAction={getTabArchiveAction}
           getChatReadState={getChatReadState}

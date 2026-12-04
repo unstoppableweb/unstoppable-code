@@ -16,6 +16,11 @@ import { useTopUpFeePercent } from './top-up-fee-provider';
 import { useBrand } from './brand-provider';
 import { WebAppErrorBoundary } from './web-app-error-boundary';
 import { useGuestGate } from './guest-gate';
+import {
+  useAccountRecommendedConnectors,
+  type RecommendedConnectorsSession,
+} from './use-account-recommended-connectors';
+import { useAccountMarketplaceSourcesWebCore } from './use-account-marketplace-sources-web-core';
 
 /**
  * Client boundary that injects the account-only web `CanopyClient` into the
@@ -31,16 +36,25 @@ export function CanopyClientBoundary({
   externalAgentsEnabled = false,
   externalAgentComputersEnabled = false,
   reviewApprovalsUserId,
+  recommendedConnectorsSession,
 }: {
   children: ReactNode;
   externalAgentsEnabled?: boolean;
   externalAgentComputersEnabled?: boolean;
   /** The signed-in session user; unset for guests (CAN-7162). */
   reviewApprovalsUserId?: string;
+  recommendedConnectorsSession?: RecommendedConnectorsSession;
 }): JSX.Element {
   const brand = useBrand();
   const account = useWorkspaceContextOrganizations();
   const { isGuest } = useGuestGate();
+  const session =
+    isGuest || account.accountId === null
+      ? undefined
+      : recommendedConnectorsSession;
+  const recommendedConnectors = useAccountRecommendedConnectors(session);
+  const marketplaceSourcesWebCore =
+    useAccountMarketplaceSourcesWebCore(session);
   const billingFeePercent = useTopUpFeePercent();
   const currentAccount = useRef(account.accountId);
   useLayoutEffect(() => {
@@ -62,6 +76,9 @@ export function CanopyClientBoundary({
         ...(reviewApprovalsUserId === undefined || isGuest
           ? {}
           : { reviewApprovalsUserId }),
+        ...(recommendedConnectors === undefined
+          ? {}
+          : { recommendedConnectors }),
         personalOrganizationUpgradeSupported: eligible,
         organizationInvitesSupported: eligible,
         feedbackReportsSupported: account.accountId !== null && !isGuest,
@@ -73,6 +90,7 @@ export function CanopyClientBoundary({
             account.accountId !== null &&
             currentAccount.current === account.accountId,
         },
+        webCore: marketplaceSourcesWebCore,
       }),
     [
       account.accountId,
@@ -81,6 +99,8 @@ export function CanopyClientBoundary({
       externalAgentComputersEnabled,
       externalAgentsEnabled,
       isGuest,
+      marketplaceSourcesWebCore,
+      recommendedConnectors,
       reviewApprovalsUserId,
     ],
   );

@@ -2,9 +2,14 @@ const MOCK_CHAT = '00000000-0000-4000-8000-0000000000c1';
 const mockCapabilities: { current: ('VIEW' | 'PROMPT')[] } = {
   current: ['VIEW', 'PROMPT'],
 };
+/** False for a shared chat's recipient (CAN-6924). */
+const mockOwner = { current: true };
 jest.mock('@/lib/cloud/cloud-chat-access', () => ({
   resolveCloudChatAccess: async () => ({
-    actor: { isOwner: true, capabilities: mockCapabilities.current },
+    actor: {
+      isOwner: mockOwner.current,
+      capabilities: mockCapabilities.current,
+    },
     chat: {
       chatId: MOCK_CHAT,
       workspaceId: '00000000-0000-4000-8000-0000000000a1',
@@ -38,6 +43,16 @@ jest.mock('@/lib/prisma', () => ({
       }),
     },
   },
+}));
+// A decision's keyed replay is the idempotency golden's; here it just runs.
+jest.mock('@/lib/web-core/idempotency', () => ({
+  withIdempotency: (
+    _session: unknown,
+    _operation: unknown,
+    _key: unknown,
+    _params: unknown,
+    run: () => Promise<unknown>,
+  ) => run(),
 }));
 jest.mock('@/lib/realtime/route-support', () => ({
   isRealtimeStreamEnabled: () => true,
@@ -112,6 +127,7 @@ function list(revision: 2 | 3 | null) {
 beforeEach(() => {
   jest.clearAllMocks();
   mockCapabilities.current = ['VIEW', 'PROMPT'];
+  mockOwner.current = true;
   mockInteractions.mockResolvedValue(INTERACTIONS);
   mockRespond.mockResolvedValue(undefined);
 });
@@ -303,6 +319,59 @@ describe('questions over the web core need no question text, and guests stay on 
     expect(webCorePrincipalId({ externalId: 'u-1', isAnonymous: false })).toBe(
       'user:u-1',
     );
+  });
+});
+
+describe("a shared chat's recipient reads and answers interactions as the routes let them (CAN-6924)", () => {
+  it('lists, answers a question and decides an approval for a recipient whose share grants PROMPT, and lists only for VIEW', async () => {
+    mockOwner.current = false;
+    await expect(list(2)).resolves.toMatchObject({
+      ok: true,
+      result: { viewer: { canAnswerQuestions: true, canApprove: true } },
+    });
+    mockInteractions.mockResolvedValue(QUESTIONS);
+    await expect(
+      answer('harness-q', { db: { selectedOptions: ['Postgres'] } }),
+    ).resolves.toMatchObject({ ok: true });
+    mockInteractions.mockResolvedValue(INTERACTIONS);
+    const decide =
+      WEB_CORE_INTERACTION_OPERATIONS['core.approval.request.respond'];
+    if (!decide) throw new Error('core.approval.request.respond is not served');
+    const decision = (idempotencyKey: string) =>
+      outcome(
+        decide.handle({
+          session,
+          params: {
+            requestId: `${MOCK_CHAT}/approval-1`,
+            policyRevision: 0,
+            decision: 'allow',
+            stopTurn: false,
+            message: null,
+            createRule: null,
+            _meta: { idempotencyKey },
+          },
+        }),
+      );
+    await expect(decision('decide-1')).resolves.toMatchObject({ ok: true });
+    expect(mockRespond).toHaveBeenCalledTimes(2);
+
+    // VIEW is refused as not found, with the question and the approval both
+    // pending, so only the missing PROMPT refuses them.
+    mockCapabilities.current = ['VIEW'];
+    await expect(list(2)).resolves.toMatchObject({
+      ok: true,
+      result: { viewer: { canAnswerQuestions: false, canApprove: false } },
+    });
+    mockInteractions.mockResolvedValue(QUESTIONS);
+    await expect(
+      answer('harness-q', { db: { selectedOptions: ['Postgres'] } }),
+    ).resolves.toMatchObject({ ok: false, error: { kind: 'not_found' } });
+    mockInteractions.mockResolvedValue(INTERACTIONS);
+    await expect(decision('decide-2')).resolves.toMatchObject({
+      ok: false,
+      error: { kind: 'not_found' },
+    });
+    expect(mockRespond).toHaveBeenCalledTimes(2);
   });
 });
 

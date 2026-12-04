@@ -8,11 +8,11 @@ import { loadOwnedConversationSnapshot } from '@/lib/cloud/cloud-conversation-se
 import { isUuid } from '@/lib/uuid';
 
 /**
- * A v2 chat's conversation snapshot as `GET /api/cloud/chats/:chatId/conversation`
- * answers its first page, and as the web core's revision 3
- * `core.chat.snapshot.get` carries it (CAN-6863). One assembly, so both reads
- * have the same page size and fields. `snapshot` is the Core snapshot the body
- * spreads, for a caller that reads more from the same load.
+ * A v2 chat's conversation snapshot as the web core's revision 3
+ * `core.chat.snapshot.get` carries it (CAN-6863): the first page the removed
+ * `GET /api/cloud/chats/:chatId/conversation` answered, now served only here.
+ * `snapshot` is the Core snapshot the body spreads, for a caller that reads
+ * more from the same load.
  */
 export async function loadConversationSnapshotBody(
   access: CloudChatAccess,

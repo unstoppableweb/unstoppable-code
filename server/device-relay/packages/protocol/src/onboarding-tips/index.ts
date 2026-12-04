@@ -26,6 +26,11 @@ export const ONBOARDING_TIP_IDS = [
   // Not a slot tip: the three-step tip on the first artifact Share button a
   // person sees (CAN-8230). It keeps its "shown once" record here.
   'share-artifact',
+  // Not a slot tip: the recommended tools composer hint's Don't show again
+  // (CAN-8460). Its suggestion category isn't stored, so older hosts that
+  // reject unknown suggestion dismissals never see it; tip readers drop ids
+  // they don't know.
+  'recommended-connectors-hint',
 ] as const;
 
 export type OnboardingTipId = (typeof ONBOARDING_TIP_IDS)[number];

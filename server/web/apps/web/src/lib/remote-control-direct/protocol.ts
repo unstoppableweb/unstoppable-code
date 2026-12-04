@@ -9,6 +9,7 @@ import { z } from 'zod';
 import {
   PluginInstallRefreshTokenSchema,
   REMOTE_SURFACES,
+  RemoteOperationFailureSchema,
   SecretRequestSettleParamsSchema,
 } from '@canopy/protocol/remote-control';
 
@@ -84,6 +85,12 @@ export const DirectComputerSchema = z.object({
    * or from an owner that predates it.
    */
   botsArchive: z.enum(['supported', 'unsupported', 'unknown']).optional(),
+  archiveScheduleImpact: z.boolean().optional(),
+  /**
+   * Whether the open session's host checks a delivery row editor's session
+   * token (protocol 31, CAN-8815); false or absent keeps today's editor.
+   */
+  deliveryEditTokens: z.boolean().optional(),
 });
 export type DirectComputer = z.infer<typeof DirectComputerSchema>;
 
@@ -108,6 +115,8 @@ export const DirectErrorSchema = z.object({
   code: z.string().max(120).optional(),
   /** `unknown`: the host may have run it; never retried automatically. */
   outcome: z.enum(['unknown', 'not_run']).optional(),
+  /** The host's curated advice (status and retry only), as the peer sent it. */
+  operationFailure: RemoteOperationFailureSchema.optional(),
 });
 export type DirectError = z.infer<typeof DirectErrorSchema>;
 

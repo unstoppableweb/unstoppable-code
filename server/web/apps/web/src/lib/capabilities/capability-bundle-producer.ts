@@ -1,3 +1,4 @@
+import { connectionBrandListsServer } from './connection-brand-eligibility';
 import { isMcpAccountConnectionsEnabled } from '@/lib/feature-flags/mcp-account-connections';
 import { isDesktopServerKey } from '@/lib/mcp-connections/desktop-server-key';
 import {
@@ -85,10 +86,7 @@ import {
   curatedPluginCatalogWhere,
   curatedSkillCatalogWhere,
 } from '@/lib/curated-plugins/catalog-visibility';
-import {
-  listActiveCuratedServers,
-  missingCloudUsableCuratedMcpKeys,
-} from '@/lib/curated-mcp/catalog-service';
+import { listActiveCuratedServers } from '@/lib/curated-mcp/catalog-service';
 import { isCuratedPluginCatalogEnabled } from '@/lib/feature-flags/curated-plugins';
 import { isCloudPluginMarketplacesEnabled } from '@/lib/feature-flags/plugin-marketplaces';
 import { cloudWorkspaceMarketplaceVisibilityWhere } from '@/lib/plugin-marketplaces/marketplace-service';
@@ -2042,11 +2040,7 @@ async function connectionBrandLists(
   const brand =
     (await state.storedConnections()).find((row) => row.id === connectionId)
       ?.brandExternalId ?? null;
-  if (brand === null) return false;
-  if (brand === state.brandExternalId) return true;
-  return !(await missingCloudUsableCuratedMcpKeys(brand, [serverKey])).has(
-    serverKey,
-  );
+  return connectionBrandListsServer(brand, state.brandExternalId, serverKey);
 }
 
 type SkippedMcpServerVia = CapabilityBundleSkippedMcpServer['via'];

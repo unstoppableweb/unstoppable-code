@@ -148,9 +148,16 @@ function overshootBytesPerConnection(
   return limits.maxFrameBytes + PER_MESSAGE_OVERHEAD_BYTES;
 }
 
-/** The most memory the relay's buffers can hold under these limits. */
-export function worstCaseMemoryBytes(limits: DeviceRelayLimits): number {
+/**
+ * The most memory the relay's buffers can hold under these limits, plus
+ * `reservedBytes` held beside them (the revoked-token list).
+ */
+export function worstCaseMemoryBytes(
+  limits: DeviceRelayLimits,
+  reservedBytes = 0,
+): number {
   return (
+    reservedBytes +
     limits.maxQueuedBytes +
     limits.maxConnections *
       (receiveBytesPerConnection(limits) + overshootBytesPerConnection(limits))
@@ -165,12 +172,13 @@ export function worstCaseMemoryBytes(limits: DeviceRelayLimits): number {
 export function resolveDeviceRelayLimits(
   memoryBudgetBytes: number,
   overrides: Partial<DeviceRelayLimits> = {},
+  reservedBytes = 0,
 ): DeviceRelayLimits {
   const limits = {
-    ...deriveDeviceRelayLimits(memoryBudgetBytes),
+    ...deriveDeviceRelayLimits(memoryBudgetBytes - reservedBytes),
     ...overrides,
   };
-  const worstCase = worstCaseMemoryBytes(limits);
+  const worstCase = worstCaseMemoryBytes(limits, reservedBytes);
   if (worstCase > memoryBudgetBytes) {
     throw new RangeError(
       `Device relay limits need up to ${worstCase} bytes, more than the ${memoryBudgetBytes}-byte budget.`,

@@ -159,12 +159,12 @@ export function TermsContent({
     <article className="mx-auto flex w-full max-w-3xl flex-col gap-10 px-4 py-16 sm:px-6 lg:px-8">
       <Stack gap="section">
         <Stack gap="item">
-          <h1 className="text-3xl font-semibold sm:text-4xl">
+          <h1 className="text-3xl font-semibold text-balance sm:text-4xl">
             Terms of Service
           </h1>
           <p className="text-s fg-secondary">Effective date: October 6, 2026</p>
         </Stack>
-        <p className="text-m fg-secondary">
+        <p className="text-m text-pretty fg-secondary">
           Please read these Terms carefully. They govern your use of the Service
           provided by {LEGAL_ENTITY}.
         </p>
@@ -172,10 +172,15 @@ export function TermsContent({
       <div className="flex flex-col gap-8">
         {sections.map(({ heading, body }) => (
           <Stack as="section" gap="item" key={heading}>
-            <h2 className="text-lg font-semibold fg-primary">{heading}</h2>
+            <h2 className="text-lg font-semibold text-pretty fg-primary">
+              {heading}
+            </h2>
             <div className="flex flex-col gap-3">
               {body.map((paragraph, index) => (
-                <p key={index} className="text-s leading-relaxed fg-secondary">
+                <p
+                  key={index}
+                  className="text-s leading-relaxed text-pretty fg-secondary"
+                >
                   {paragraph}
                 </p>
               ))}

@@ -22,6 +22,10 @@
  * most once per event and never suppressed; a mention or DM gets the
  * "thinking" status on its first handoff (titled only at a DM's root) and 👀
  * only when that call fails, a follow-up keeps 👀, and a resend sets neither.
+ * Context notes: a mention that replies inside a thread is sent with the
+ * thread-reply note, a message with files with the attachment note after any
+ * follow-up or DM note, and a message with files and no text is sent instead
+ * of greeted; a root mention without files is sent as it is.
  *
  * What it does not prove: the Prisma adapters' SQL (claim against the
  * database clock, guarded mapping insert, notice reservation); the memory
@@ -67,6 +71,10 @@ import {
   slackUserMessageId,
 } from '@/lib/slack/dispatch-ids';
 import type { SlackDispatchJob } from '@/lib/slack/dispatch-publisher';
+import {
+  SLACK_THREAD_REPLY_NOTE,
+  slackAttachmentNote,
+} from '@/lib/slack/context-copy';
 import {
   SLACK_FOLLOW_UP_NOTE,
   slackFollowUpText,
@@ -198,6 +206,7 @@ function rowFixture(overrides: Partial<Row> = {}): Row {
     threadTs: MESSAGE_TS,
     textEnc: `enc:<@${BOT}> ${TEXT}`,
     keyVersion: 'v1',
+    fileCount: 0,
     abandonedAt: null,
     dispatchAttempts: 0,
     dispatchSendStartedAt: null,
@@ -1655,7 +1664,10 @@ describe('thread follow-ups', () => {
     rows = [stopMention('stop it')];
     await deliver();
     expect(stopWrites).toEqual([]);
-    expect(sends.map((send) => send.text)).toEqual(['stop it']);
+    // A reply inside the thread, so it carries the thread-reply note.
+    expect(sends.map((send) => send.text)).toEqual([
+      `${SLACK_THREAD_REPLY_NOTE}\n\nstop it`,
+    ]);
   });
 
   it('a redelivered stop is quiet on already_reacted; a failed stop write retries before the 👍', async () => {
@@ -1969,6 +1981,91 @@ describe('direct messages (CAN-8124)', () => {
     expect(inThread()[0]?.args.threadTs).toBe(MESSAGE_TS);
     expect(outcomeOf()).toBe('greeting');
     expect(sends).toEqual([]);
+  });
+});
+
+describe('context notes', () => {
+  const deliverRow = (row: Row): Promise<'ack' | 'nack'> =>
+    handleSlackDispatchJob(
+      { ...jobFor(row), eventType: row.eventType },
+      { deliveryAttempt: 1, signal: new AbortController().signal },
+      deps(),
+    );
+
+  it('a root mention without files is sent as it is', async () => {
+    expect(await deliver()).toBe('ack');
+    expect(sends.map((send) => send.text)).toEqual([TEXT]);
+  });
+
+  it('a mention inside a thread gets the thread-reply note; with files, the attachment note too', async () => {
+    rows = [rowFixture({ threadTs: THREAD_TS })];
+    expect(await deliver()).toBe('ack');
+    rows = [
+      rowFixture({
+        eventId: 'Ev0000000002',
+        threadTs: THREAD_TS,
+        fileCount: 2,
+      }),
+    ];
+    expect(await deliver()).toBe('ack');
+    expect(SLACK_THREAD_REPLY_NOTE).toContain('slack_thread.read');
+    expect(slackAttachmentNote(2, true)).toContain('slack_thread.open_file');
+    expect(sends.map((send) => send.text)).toEqual([
+      `${SLACK_THREAD_REPLY_NOTE}\n\n${TEXT}`,
+      `${SLACK_THREAD_REPLY_NOTE}\n\n${slackAttachmentNote(2, true)}\n\n${TEXT}`,
+    ]);
+  });
+
+  it('a follow-up or a DM with a file keeps its own note first and gets no thread-reply note', async () => {
+    const followUp = rowFixture({
+      eventType: 'message',
+      messageTs: '1732450100.000200',
+      threadTs: THREAD_TS,
+      textEnc: `enc:${TEXT}`,
+      fileCount: 1,
+    });
+    const dm = rowFixture({
+      eventId: 'Ev0000000002',
+      eventType: 'direct_message',
+      channelId: DM_CHANNEL,
+      messageTs: '1732450100.000200',
+      threadTs: THREAD_TS,
+      textEnc: `enc:${TEXT}`,
+      fileCount: 1,
+    });
+    rows = [followUp, dm];
+    expect(await deliverRow(followUp)).toBe('ack');
+    expect(await deliverRow(dm)).toBe('ack');
+    const withFile = `${slackAttachmentNote(1, true)}\n\n${TEXT}`;
+    expect(sends.map((send) => send.text)).toEqual([
+      slackFollowUpText(withFile),
+      slackDirectMessageText(withFile),
+    ]);
+  });
+
+  it('a bare mention or a DM with only a file is sent, not greeted', async () => {
+    const mention = rowFixture({ textEnc: `enc:<@${BOT}>`, fileCount: 1 });
+    const dm = rowFixture({
+      eventId: 'Ev0000000002',
+      eventType: 'direct_message',
+      channelId: DM_CHANNEL,
+      textEnc: null,
+      keyVersion: null,
+      fileCount: 1,
+    });
+    rows = [mention, dm];
+    expect(await deliverRow(mention)).toBe('ack');
+    expect(await deliverRow(dm)).toBe('ack');
+    expect(rows.map((row) => outcomeOf(row))).toEqual([
+      'dispatched',
+      'dispatched',
+    ]);
+    expect(slackAttachmentNote(1, false)).toContain('They sent no text');
+    expect(sends.map((send) => send.text)).toEqual([
+      slackAttachmentNote(1, false),
+      slackDirectMessageText(slackAttachmentNote(1, false)),
+    ]);
+    expect(inThread()).toEqual([]);
   });
 });
 

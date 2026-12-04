@@ -1,8 +1,12 @@
 'use client';
 
 import { useRef, useState, type JSX } from 'react';
-import type { BotsWriteFailureReason } from '@canopy/app-core';
-import { canArchiveBot, type BotsSidebarActions } from '@canopy/app-state/bots';
+import type { BotsSnapshot, BotsWriteFailureReason } from '@canopy/app-core';
+import {
+  botsPinnedToProject,
+  canArchiveBot,
+  type BotsSidebarActions,
+} from '@canopy/app-state/bots';
 import type { BotRecord } from '@canopy/protocol/canopy-core/core';
 import {
   ActionMenuItems,
@@ -170,6 +174,41 @@ export function botRowMenuItems({
         ]
       : []),
   ];
+}
+
+export interface BotsProjectUnpinMenuInput {
+  readonly snapshot: BotsSnapshot;
+  readonly projectId: string;
+  readonly actions: BotsSidebarActions;
+}
+
+/**
+ * A project's own menu rows for the Bots pinned to it (CAN-8938): "Unpin
+ * <name> Bot" for each, in pin order, as their own group. Each removes only
+ * that Bot's pin to this project and keeps its other pins. Empty when no Bot
+ * is pinned here. Rows are disabled while their Bot has a write in flight or
+ * the host offers no placement writes.
+ */
+export function botsProjectUnpinMenuItems({
+  snapshot,
+  projectId,
+  actions,
+}: BotsProjectUnpinMenuInput): ActionMenuItem<`unpin-bot-${string}`>[] {
+  return botsPinnedToProject(snapshot, projectId).map((bot, index) => {
+    const pending = actions.pendingBotIds.has(bot.botId);
+    return {
+      key: `unpin-bot-${bot.botId}`,
+      label: BOTS_COPY.unpinBotFromProject(bot.name),
+      // A Bot's name is the person's own text.
+      userAuthoredLabel: true,
+      icon: <PinIcon />,
+      separatorBefore: index === 0,
+      disabled: pending || !actions.writable,
+      tooltip: pending ? BOTS_COPY.writePending : undefined,
+      testId: `workspace-unpin-bot-${bot.botId}-menu-item`,
+      onSelect: (): void => actions.unpinFromProject(bot, projectId),
+    };
+  });
 }
 
 /**

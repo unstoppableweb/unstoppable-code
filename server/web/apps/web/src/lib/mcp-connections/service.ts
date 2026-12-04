@@ -62,6 +62,7 @@ import {
   type McpConnectionAuthMode,
   type McpOAuthClientRegistration,
 } from '../../../generated/client';
+import { personalConnectionLockKey } from './connection-lock';
 import { prisma } from '@/lib/prisma';
 import {
   CLOUD_SELECTIONS_TRANSACTION_OPTIONS,
@@ -1165,7 +1166,7 @@ export async function lockOrganizationConnection(
 
 /** The advisory lock key serializing every write to one connection scope. */
 function connectionLockKey(scope: ConnectionScope): string {
-  return `mcp-connection:${JSON.stringify([scope.userId, scope.serverKey, scope.configId])}`;
+  return personalConnectionLockKey(scope);
 }
 
 /**

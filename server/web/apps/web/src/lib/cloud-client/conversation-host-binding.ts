@@ -20,9 +20,9 @@ import type {
 } from '@/lib/cloud/conversation-v2-wire';
 import {
   type ConversationBinding,
+  type ConversationRead,
   type ConversationStreamFrame,
 } from './transport/conversation-v2-transport-contract';
-import { type ConversationV2Transport } from './transport/conversation-v2-transport';
 import type {
   ConversationV2Recovery,
   ConversationV2SnapshotError,
@@ -119,6 +119,8 @@ export interface ConversationPresentationView extends ConversationPresentation {
   readonly quarantinedLegacyDeliveries: readonly QuarantinedLegacyDelivery[];
   readonly recovery: ConversationV2Recovery | null;
   readonly snapshotError: ConversationV2SnapshotError | null;
+  /** Why the last older page failed to read, apart from the snapshot's (CAN-6924). */
+  readonly olderPageError?: ConversationV2SnapshotError | null;
   readonly persistenceError: string | null;
   readonly attachment: 'detached' | 'attaching' | 'attached';
   readonly hasMoreHistory: boolean;
@@ -175,6 +177,10 @@ export interface ConversationHostAdapter extends ConversationBindingCommands {
   /** The web core thread's session for an adapter bound from it (CAN-6509). */
   observeWebCoreSession?(session: WebCoreSessionFacts | null): void;
   readWebCoreSnapshot?(work?: CloudChatAgentWork): void;
+  /** Reads a failed snapshot again now: the history notice's Try again (CAN-6924). */
+  retrySnapshot?(): void;
+  /** Clears an older page's failure: its notice was dismissed (CAN-6924). */
+  dismissOlderPageError?(): void;
   /** Whether rebinding now strands no delivery or edit; v1 adapters never hand over. */
   readyForHandover?(): boolean;
   whenReadyForHandover?(): Promise<void>;
@@ -202,15 +208,13 @@ export interface ConversationHostAdapterContext {
   readonly observeSideEffect: (frame: ConversationStreamFrame) => void;
   /**
    * The adapter's binding is behind the chat: the server accepted a turn on
-   * the chat's new current session. The resource rediscovers the chat.
+   * the chat's new current session. The resource follows the chat's thread.
    */
   readonly onSessionRebound?: () => void;
   /** Set when the binding is the session the chat's web core thread named (CAN-6509). */
   readonly webCoreSession?: WebCoreSessionFacts;
-  /** Never opens the REST stream: the web core thread takes the chat (CAN-6509, CAN-7248). */
-  readonly holdStreamAttach?: true;
   /** A first open's first snapshot, read while its account activated (CAN-6863). */
-  readonly firstSnapshot?: ReturnType<ConversationV2Transport['snapshot']>;
+  readonly firstSnapshot?: ConversationRead;
 }
 
 export type ConversationHostAdapterFactory = (
@@ -241,4 +245,8 @@ export interface ConversationHostBindingResource
    * agent work, read only when the view does not show it (CAN-6746).
    */
   readWebCoreSnapshot?(work?: CloudChatAgentWork): void;
+  /** Reads a failed snapshot again now: the history notice's Try again (CAN-6924). */
+  retrySnapshot?(): void;
+  /** Clears an older page's failure: its notice was dismissed (CAN-6924). */
+  dismissOlderPageError?(): void;
 }

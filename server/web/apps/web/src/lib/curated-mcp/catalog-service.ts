@@ -230,6 +230,9 @@ function curatedMcpServerAnyBrandWhere(): Prisma.CuratedMcpServerWhereInput {
   };
 }
 
+/** The catalog table a read needs, on the root client or a transaction. */
+type CatalogReadClient = Pick<Prisma.TransactionClient, 'curatedMcpServer'>;
+
 export async function listActiveCuratedServers(
   brandExternalId: string,
   options: { popularOnly?: boolean } = {},
@@ -297,6 +300,58 @@ export async function getCuratedMcpConnectionFieldsByKey(
 ): Promise<Map<string, CuratedMcpConnectionFields>> {
   const rows = await prisma.curatedMcpServer.findMany({
     where: { key: { in: [...keys] } },
+    select: CONNECTION_FIELDS_SELECT,
+  });
+  return new Map(
+    rows.map((row): [string, CuratedMcpConnectionFields] => [
+      row.key,
+      connectionFields(row),
+    ]),
+  );
+}
+
+/** Display and eligibility fields for the servers one brand lists. */
+export async function listBrandCuratedMcpConnectionFields(
+  brandExternalId: string,
+  client: CatalogReadClient = prisma,
+): Promise<
+  Array<
+    CuratedMcpConnectionFields & {
+      key: string;
+      name: string;
+      logoUrl: string | null;
+    }
+  >
+> {
+  const rows = await client.curatedMcpServer.findMany({
+    where: curatedMcpServerBrandWhere(brandExternalId),
+    select: { ...CONNECTION_FIELDS_SELECT, name: true, logoUrl: true },
+  });
+  return rows.map(({ key, name, logoUrl, ...row }) => ({
+    key,
+    name,
+    logoUrl,
+    ...connectionFields(row),
+  }));
+}
+
+/**
+ * The connection-relevant fields of each of `keys` that `brandExternalId`'s
+ * catalog lists ({@link curatedMcpServerBrandWhere}), read in one statement
+ * so a server's brand standing and its connection fields come from the same
+ * catalog state. A key the brand doesn't list is absent. `client` lets a
+ * caller inside a transaction read on that transaction's connection.
+ */
+export async function getBrandCuratedMcpConnectionFieldsByKey(
+  brandExternalId: string,
+  keys: readonly string[],
+  client: CatalogReadClient = prisma,
+): Promise<Map<string, CuratedMcpConnectionFields>> {
+  const rows = await client.curatedMcpServer.findMany({
+    where: {
+      ...curatedMcpServerBrandWhere(brandExternalId),
+      key: { in: [...keys] },
+    },
     select: CONNECTION_FIELDS_SELECT,
   });
   return new Map(

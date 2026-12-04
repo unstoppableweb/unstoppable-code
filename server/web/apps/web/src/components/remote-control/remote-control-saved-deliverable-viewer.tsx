@@ -10,7 +10,10 @@ import {
   type ReactNode,
 } from 'react';
 import { useCanopyClient } from '@canopy/app-state';
-import { WebCoreCloudChatsContext } from '@/components/chat/web-core-cloud-chat-thread';
+import {
+  useWebCoreReadKey,
+  WebCoreCloudChatsContext,
+} from '@/components/chat/web-core-cloud-chat-thread';
 import {
   FindableFileViewer,
   fileRenderKindForMediaType,
@@ -66,10 +69,12 @@ export function RemoteControlSavedDeliverableViewer({
     file?: CloudDeliverableFile;
     error?: true;
   } | null>(null);
+  // A new connection or a refusal reads again, so a preview whose metadata or
+  // bytes failed while it was down recovers.
+  const webCoreReadKey = useWebCoreReadKey(webCore);
   useEffect(() => {
     const controller = new AbortController();
     let active = true;
-    // The connection when the read starts: its arrival never reruns the read.
     void resolveSavedDeliverableMetadata(
       client,
       request,
@@ -89,13 +94,14 @@ export function RemoteControlSavedDeliverableViewer({
     };
     // The immutable selection key owns this request, independent of tree refreshes.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [client, key]);
+  }, [client, key, webCoreReadKey]);
   const file = state?.key === key ? state.file : undefined;
   const mediaType = file?.mediaType.split(';')[0].trim().toLowerCase() ?? '';
+  // Each metadata read answers a new file, so the bytes follow its re-read.
   const resolveBytes = useCallback(
     (input: RemoteControlFileReadPayload, signal: AbortSignal) =>
-      resolveCloudDocumentBytes(input, signal, file),
-    [file],
+      resolveCloudDocumentBytes(input, signal, file, { webCore }),
+    [file, webCore],
   );
   const renderImage = useCallback(
     ({ bytes, displayName, onRenderFailure }: FileRichDocumentSlot) => (

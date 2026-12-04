@@ -18,6 +18,7 @@ import { isDigestsEnabled } from '@/lib/feature-flags/digests';
 import { isSharedArtifactsEnabledFor } from '@/lib/feature-flags/shared-artifacts';
 import { isWebWorkflowsEnabledForBrowserUser } from '@/lib/feature-flags/web-workflows';
 import { isCloudAgentsEnabledForBrowserUser } from '@/lib/feature-flags/cloud';
+import { isRealtimeStreamEnabled } from '@/lib/realtime/route-support';
 import { isMcpAccountConnectionsEnabledForBrowserUser } from '@/lib/feature-flags/mcp-account-connections';
 import { gateProtectedRoute } from '@/lib/account/protected-route-gate';
 import { resolveBillingChrome } from '@/lib/billing/billing-chrome';
@@ -246,6 +247,13 @@ export default async function ProtectedLayout({
         ];
 
   if (user.status === 'ACTIVE') {
+    const recommendedConnectorsSession =
+      !user.isAnonymous && cloudEnabled && isRealtimeStreamEnabled()
+        ? {
+            accountKey: user.accountKey,
+            authGeneration: user.authGeneration,
+          }
+        : undefined;
     const modelLibraryPurchaseGate =
       await isModelLibraryRequiresPurchaseForBrowserUser(user);
     const personalModelLibrary = await createModelLibraryAccessResolver(
@@ -302,6 +310,9 @@ export default async function ProtectedLayout({
                 isGuest={user.isAnonymous}
                 brand={brand}
                 cloudEnabled={cloudEnabled}
+                {...(recommendedConnectorsSession === undefined
+                  ? {}
+                  : { recommendedConnectorsSession })}
                 canopyOrgProjectsEnabled={workspaceContextOrganizations.enabled}
                 organizations={
                   workspaceContextOrganizations.organizations ?? []

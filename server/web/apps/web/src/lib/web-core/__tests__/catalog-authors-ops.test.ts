@@ -260,6 +260,10 @@ afterEach(async () => {
   await Promise.all(owners.splice(0).map((owner) => owner.close()));
 });
 
+it('advertises core.catalog.marketplace.sync revision 2, its plugin audits (CAN-6924)', () => {
+  expect(WEB_CORE_SCHEMA_REVISIONS['core.catalog.marketplace.sync']).toBe(2);
+});
+
 describe('core.catalog.snapshot.get revision 7 (CAN-6924)', () => {
   it('is what the web core advertises', () => {
     expect(WEB_CORE_SCHEMA_REVISIONS['core.catalog.snapshot.get']).toBe(

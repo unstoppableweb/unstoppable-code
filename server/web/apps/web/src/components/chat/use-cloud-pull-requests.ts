@@ -89,7 +89,7 @@ export interface UseCloudPullRequestsOptions {
    */
   readonly isMultiRepoWorktree?: (worktreeLocalId: string) => boolean;
   /**
-   * The web core connection, null while `canopy-web-core-client` is off: with
+   * The web core connection, null while the web core client is off: with
    * one, a refresh is `core.pullRequest.refresh` (CAN-6093), for the project
    * the shell state places the worktree in, and Create PR and Merge are
    * `core.pullRequest.create` and `merge` on the ids it listed; Push and

@@ -239,27 +239,45 @@ describe('flag evaluation without LaunchDarkly', () => {
     ).resolves.toBe(false);
   });
 
-  // CAN-6924: on by default, but the connection's replies need the realtime
-  // push stream, which self-host and local dev leave off.
-  it('opens the web core client by default only while the realtime streams are on', async () => {
-    const user = { externalId: 'u-1', email: 'u-1@example.com' };
-    const enabledWith = async (realtime: string): Promise<boolean> => {
+  // CAN-6924: no flag gates the web core client now, but the connection's
+  // replies need the realtime push stream, which self-host and local dev
+  // leave off. With the cloud surface configured and the cloud flags on, the
+  // realtime switch alone decides the Workflows page, which needs that
+  // connection.
+  it.each([
+    ['false', false],
+    ['true', true],
+  ])(
+    'serves the Workflows page only with the realtime streams on (%s)',
+    async (realtime, served) => {
+      const user = { externalId: 'u-1', email: 'u-1@example.com' };
+      const path = flagsFile(
+        'workflows.json',
+        JSON.stringify({
+          'canopy-cloud-agents': true,
+          'canopy-cloud-pipelines': true,
+        }),
+      );
       load({
         CANOPY_WEB_PROFILE: 'selfhost',
+        CANOPY_FLAGS_FILE: path,
         CANOPY_REALTIME_STREAM_ENABLED: realtime,
+        AGENTIC_CORE_BASE_URL: 'https://core.example.com',
+        AGENTIC_CORE_AUTH_TOKEN: 'test-core-token',
+        AGENTIC_CORE_CLOUD_AGENT_ID: 'test-agent',
       });
-      let client:
-        | typeof import('../../feature-flags/web-core-client')
+      let workflows:
+        | typeof import('../../feature-flags/web-workflows')
         | undefined;
       jest.isolateModules(() => {
-        client = jest.requireActual('../../feature-flags/web-core-client');
+        workflows = jest.requireActual('../../feature-flags/web-workflows');
       });
-      if (!client) throw new Error('web core client flag did not load');
-      return client.isWebCoreClientEnabledForBrowserUser(user);
-    };
-    await expect(enabledWith('false')).resolves.toBe(false);
-    await expect(enabledWith('true')).resolves.toBe(true);
-  });
+      if (!workflows) throw new Error('web workflows gate did not load');
+      await expect(
+        workflows.isWebWorkflowsEnabledForBrowserUser(user),
+      ).resolves.toBe(served);
+    },
+  );
 
   it('lets the flags file override the self-host defaults, and work under hosted', async () => {
     const path = flagsFile(

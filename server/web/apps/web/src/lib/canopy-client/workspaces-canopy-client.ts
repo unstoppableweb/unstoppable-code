@@ -92,7 +92,7 @@ type Route = 'cloud' | 'remote';
 
 /**
  * The legacy cloud child's authority, a placeholder that serves the cloud
- * route only with `canopy-web-core-client` off (CAN-6096 removes it with that
+ * route only with the web core client off (CAN-6096 removes it with that
  * child), or before the web core connection first comes online. Online, the
  * child serves under the connection's handshake id instead (CAN-6092).
  */
@@ -136,7 +136,6 @@ export type CloudChildClient = CanopyClient & {
     scope: NonNullable<CommandMap['terminal.kill']['args']['scope']>,
   ): boolean;
   readonly cloudTerminal?: CloudTerminalControl | null;
-  exportStreamCursors(): ReadonlyMap<string, string | undefined>;
 };
 
 /** Which authority an availability report is about. */
@@ -171,8 +170,6 @@ export interface WorkspacesCanopyClient extends CanopyClient {
   setWebCore(connection: WebCoreConnection | null): void;
   /** The web core connection through the registry; null unless it is online. */
   webCoreConnection(): WebCoreConnection | null;
-  /** POC cursor-carryover parity for page rebuilds. */
-  exportStreamCursors(): ReadonlyMap<string, string | undefined>;
   /** Tear down both children (page unmount). */
   dispose(): void;
 }
@@ -476,6 +473,34 @@ function emptySnapshot(): SessionViewModel {
 }
 
 class WorkspacesCanopyClientImpl implements WorkspacesCanopyClient {
+  get archiveScheduleImpact(): CanopyClient['archiveScheduleImpact'] {
+    const impact =
+      this.remoteConnectionStatus === 'active' && this.isRemoteCommandEligible()
+        ? this.remote?.archiveScheduleImpact
+        : undefined;
+    if (!impact) return undefined;
+    // Only the paired computer's projects: a cloud task has no local
+    // schedules. Cached per child, so callers can depend on its identity.
+    if (this.archiveScheduleImpactView?.source !== impact) {
+      this.archiveScheduleImpactView = {
+        source: impact,
+        view: {
+          ...impact,
+          supports: (projectId) =>
+            !isCloudLocalId(projectId) && impact.supports(projectId),
+        },
+      };
+    }
+    return this.archiveScheduleImpactView.view;
+  }
+
+  private archiveScheduleImpactView:
+    | {
+        readonly source: NonNullable<CanopyClient['archiveScheduleImpact']>;
+        readonly view: NonNullable<CanopyClient['archiveScheduleImpact']>;
+      }
+    | undefined;
+
   get autoDeleteAttentionReceipts(): CanopyClient['autoDeleteAttentionReceipts'] {
     return this.remote?.autoDeleteAttentionReceipts;
   }
@@ -2260,10 +2285,6 @@ class WorkspacesCanopyClientImpl implements WorkspacesCanopyClient {
     }
     this.registry.remove(entry.identity.authorityId);
     this.webCoreEntry = null;
-  }
-
-  exportStreamCursors(): ReadonlyMap<string, string | undefined> {
-    return this.cloud?.exportStreamCursors() ?? new Map();
   }
 
   dispose(): void {

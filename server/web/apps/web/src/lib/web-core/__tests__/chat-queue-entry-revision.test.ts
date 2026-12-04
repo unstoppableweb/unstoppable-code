@@ -766,8 +766,8 @@ describe("the opened v2 chat's conversation on the snapshot (CAN-6863)", () => {
         conversation: true,
       }),
     );
-    // The body GET /api/cloud/chats/:chatId/conversation answers: the
-    // snapshot, its tool activity, turn authors, actor and share time.
+    // The body the removed GET /api/cloud/chats/:chatId/conversation answered:
+    // the snapshot, its tool activity, turn authors, actor and share time.
     expect(result.conversation).toEqual(
       JSON.parse(
         JSON.stringify({

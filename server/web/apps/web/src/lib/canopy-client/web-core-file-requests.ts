@@ -1,7 +1,7 @@
 // ---------------------------------------------------------------------------
 // A Cowork chat's Files over the web core connection (CAN-6093).
 //
-// With `canopy-web-core-client` on, the cloud client lists, reads, saves,
+// With the web core client on, the cloud client lists, reads, saves,
 // creates, makes folders, renames and deletes a Cowork chat's files through
 // the connection's invoker instead of `/api/cloud/chats/<id>/files`. A Cowork
 // chat's web core catalog is the one root `workspace`, whose paths are the
@@ -20,6 +20,7 @@ import {
   WorkerFilesystemLinkResolveResultSchema,
   WorkerFilesystemSearchResultSchema,
   type CanopyErrorPayload,
+  type WorkerFilesystemSearchPurpose,
 } from '@canopy/protocol/canopy-core';
 import {
   CLOUD_SESSION_WAKE_HEADER,
@@ -235,11 +236,13 @@ const SEARCH_PAGE_LIMIT = 1_000;
 const SEARCH_READ_LIMIT = 25_000;
 
 /**
- * A mention's `GET files/index?q=` as one root's `worker.filesystem.search`
- * in name mode (CAN-6093 A4): its files' root-relative paths, matched
- * case-insensitively, deeper roots left out by the web core. With `keep`, a
- * caller's filter on a wider query, it pages on until `limit` paths pass,
- * the walk ends, or the old index's 25,000 matches are read.
+ * `GET files/index?q=` as one root's `worker.filesystem.search` in name mode
+ * (CAN-6093 A4): its files' root-relative paths, matched case-insensitively,
+ * deeper roots left out by the web core. It pages on until `limit` paths
+ * pass `keep`, a caller's filter on a wider query, the walk ends, or the old
+ * index's 25,000 matches are read. Quick-open's whole index searches as the
+ * file explorer, which keeps the built-in index globs as the route did
+ * (CAN-6924); a mention's query leaves them out.
  */
 export async function searchCloudFilesOverWebCore(
   connection: WebCoreConnection,
@@ -248,21 +251,31 @@ export async function searchCloudFilesOverWebCore(
   limit: number,
   fileRootId: string = ROOT,
   keep?: (path: string) => boolean,
+  purpose: WorkerFilesystemSearchPurpose = 'mentions',
 ): Promise<{ paths: string[]; truncated: boolean }> {
   const paths: string[] = [];
   let cursor: string | null = null;
   let read = 0;
   for (;;) {
+    const request = fileRequest(connection, 'worker.filesystem.search', {
+      scope: { chatId },
+      fileRootId,
+      query,
+      mode: 'name',
+      purpose,
+      limit: keep === undefined ? limit - paths.length : SEARCH_PAGE_LIMIT,
+      ...(cursor === null ? {} : { cursor }),
+    });
     const page = WorkerFilesystemSearchResultSchema.parse(
-      await fileRequest(connection, 'worker.filesystem.search', {
-        scope: { chatId },
-        fileRootId,
-        query,
-        mode: 'name',
-        purpose: 'mentions',
-        limit: keep === undefined ? limit : SEARCH_PAGE_LIMIT,
-        ...(cursor === null ? {} : { cursor }),
-      }),
+      await (cursor === null
+        ? request
+        : // Only the first page answers for the root: a later page's refusal
+          // (an expired cursor's 404, say) is a failed read, not a file error.
+          request.catch((error: unknown) => {
+            throw new Error('The file search failed after its first page.', {
+              cause: error,
+            });
+          })),
     );
     for (const match of page.matches)
       if (match.kind === 'file' && (keep === undefined || keep(match.path)))
@@ -274,11 +287,7 @@ export async function searchCloudFilesOverWebCore(
         paths: paths.slice(0, limit),
         truncated: paths.length > limit || more,
       };
-    if (
-      keep === undefined ||
-      page.nextCursor === null ||
-      read >= SEARCH_READ_LIMIT
-    )
+    if (page.nextCursor === null || read >= SEARCH_READ_LIMIT)
       return { paths, truncated: more };
     cursor = page.nextCursor;
   }

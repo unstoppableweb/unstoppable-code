@@ -122,6 +122,11 @@ export interface CollapsedTurnSummaryProps {
    */
   outcomes?: TurnOutcomeCounts;
   /**
+   * How many of the errors a later call of the same kind recovered. Omit
+   * when unknown; the header then says the plain error count.
+   */
+  recoveredFailed?: number;
+  /**
    * The blocked, errored and interrupted steps behind `outcomes`, from loaded rows, for
    * the outcome tooltip. Omit when the rows aren't loaded; the tooltip then
    * says the counts only.
@@ -296,9 +301,12 @@ function describeTurnSummaryChip(chip: TurnSummaryChip): string {
 /** The nonzero outcomes in words, blocked first: `1 blocked, 2 errors, 1 interrupted`. */
 function formatTurnOutcomeWords(
   outcomes: TurnOutcomeCounts | undefined,
+  recoveredFailed?: number,
 ): string {
   return turnOutcomeEntries(outcomes)
-    .map((entry) => formatTurnOutcomeLabel(entry.key, entry.count))
+    .map((entry) =>
+      formatTurnOutcomeLabel(entry.key, entry.count, recoveredFailed),
+    )
     .join(', ');
 }
 
@@ -311,18 +319,21 @@ function formatTurnOutcomeWords(
 export function formatTurnSummaryAriaLabel(
   chips: readonly TurnSummaryChip[],
   outcomes?: TurnOutcomeCounts,
+  recoveredFailed?: number,
 ): string {
   const detail = [
     ...chips.map(describeTurnSummaryChip),
-    ...turnOutcomeEntries(outcomes).map((entry) =>
-      formatTurnOutcomeLabel(entry.key, entry.count),
-    ),
-  ].join(', ');
+    formatTurnOutcomeWords(outcomes, recoveredFailed),
+  ]
+    .filter((part) => part !== '')
+    .join(', ');
   return detail === '' ? 'Agent steps' : `Agent steps: ${detail}`;
 }
 
 export interface TurnOutcomeControlProps {
   outcomes?: TurnOutcomeCounts;
+  /** How many of the errors a later call of the same kind recovered. */
+  recoveredFailed?: number;
   /** Start with a `·` separator, for words that follow other words. */
   leadingSeparator?: boolean;
   /** The steps behind the counts, for the tooltip; omit when not loaded. */
@@ -357,6 +368,7 @@ const OUTCOME_TOOLTIP_OPEN_KEYS: readonly string[] = ['ArrowDown'];
  */
 export function TurnOutcomeControl({
   outcomes,
+  recoveredFailed,
   outcomeSteps,
   onJumpToOutcome,
   leadingSeparator = true,
@@ -365,7 +377,7 @@ export function TurnOutcomeControl({
   const shownRef = useRef(false);
   if (!outcomes || !hasTurnOutcomes(outcomes)) return null;
 
-  const words = formatTurnOutcomeWords(outcomes);
+  const words = formatTurnOutcomeWords(outcomes, recoveredFailed);
   const jump = (toolUseId?: string): void => {
     setDismissed(true);
     onJumpToOutcome?.(toolUseId);
@@ -399,7 +411,11 @@ export function TurnOutcomeControl({
     onKeyDown,
   };
   const content = (
-    <TurnOutcomeWords outcomes={outcomes} leadingSeparator={leadingSeparator} />
+    <TurnOutcomeWords
+      outcomes={outcomes}
+      recoveredFailed={recoveredFailed}
+      leadingSeparator={leadingSeparator}
+    />
   );
   const trigger = onJumpToOutcome ? (
     <ControlButton
@@ -599,11 +615,16 @@ export function CollapsedTurnSummary({
   elapsedMs,
   completionStatus = 'complete',
   outcomes,
+  recoveredFailed,
   outcomeSteps,
   onJumpToOutcome,
 }: CollapsedTurnSummaryProps): JSX.Element {
   const chips = buildChips(summary, appIcon);
-  const ariaLabel = formatTurnSummaryAriaLabel(chips, outcomes);
+  const ariaLabel = formatTurnSummaryAriaLabel(
+    chips,
+    outcomes,
+    recoveredFailed,
+  );
 
   // Clean chat look: the finished turn's header, "Worked for 3m 24s", opens
   // the steps; what they did reads as words on hover.
@@ -622,6 +643,7 @@ export function CollapsedTurnSummary({
         hasTurnOutcomes(outcomes) ? (
           <TurnOutcomeControl
             outcomes={outcomes}
+            recoveredFailed={recoveredFailed}
             outcomeSteps={outcomeSteps}
             onJumpToOutcome={onJumpToOutcome}
           />

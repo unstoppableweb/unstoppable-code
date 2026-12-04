@@ -597,3 +597,53 @@ export function sharedResourceVisibilityAtLeastAsBroad(
     collectionOwner.ownerOrganizationId === skillOwner.ownerOrganizationId
   );
 }
+
+/**
+ * Sharer user ID to persist atomically when creating a capability item: the
+ * actor when created in a team or organization audience, null when personal.
+ */
+export function sharedByUserIdForCreate(
+  owner: Pick<SharedResourceOwnerRecord, 'ownerType'>,
+  actorUserId: number,
+): number | null {
+  return owner.ownerType === 'ORGANIZATION' || owner.ownerType === 'TEAM'
+    ? actorUserId
+    : null;
+}
+
+/**
+ * Atomic `sharedByUserId` patch for an update: records the actor whenever
+ * ownership changes into a team or organization audience, clears it on return
+ * to personal ownership, and leaves it untouched when ownership is unchanged.
+ */
+export function sharedByUserIdUpdate(
+  previous: Pick<
+    SharedResourceOwnerRecord,
+    | 'ownerType'
+    | 'ownerUserId'
+    | 'ownerOrganizationTeamId'
+    | 'ownerOrganizationId'
+  >,
+  next:
+    | Pick<
+        SharedResourceOwnerRecord,
+        | 'ownerType'
+        | 'ownerUserId'
+        | 'ownerOrganizationTeamId'
+        | 'ownerOrganizationId'
+      >
+    | undefined,
+  actorUserId: number,
+): { readonly sharedByUserId?: number | null } {
+  if (!next || next.ownerType === undefined || next.ownerType === null)
+    return {};
+  const changed =
+    (previous.ownerType ?? 'USER') !== next.ownerType ||
+    (previous.ownerUserId ?? null) !== (next.ownerUserId ?? null) ||
+    (previous.ownerOrganizationTeamId ?? null) !==
+      (next.ownerOrganizationTeamId ?? null) ||
+    (previous.ownerOrganizationId ?? null) !==
+      (next.ownerOrganizationId ?? null);
+  if (!changed) return {};
+  return { sharedByUserId: sharedByUserIdForCreate(next, actorUserId) };
+}

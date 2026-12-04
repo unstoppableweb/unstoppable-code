@@ -13,6 +13,7 @@ import type {
 import type {
   MarketplaceSourceAddContext,
   MarketplaceSourcesClient,
+  RecommendedConnectorsClient,
 } from '@canopy/app-core/client';
 import { TOP_UP_ERROR } from '@canopy/app-state/billing';
 import { backendApiUrl } from '@/lib/backend-api/base';
@@ -23,6 +24,7 @@ import {
   saveInstallUpdateEmailPreference,
 } from '@/lib/canopy-client/account-notification-preferences';
 import { safeFetch } from '@/lib/remote-control/safe-fetch';
+import type { WebCoreConnection } from '@/lib/web-core-client/web-core-connection';
 import { createHttpExternalAgentsClient } from './external-agents-client';
 import { createHttpMarketplaceSourcesClient } from './marketplace-sources-http';
 import {
@@ -61,8 +63,22 @@ export interface AccountCanopyClientConfig {
   readonly marketplaceSourcesSupported?: boolean;
   /** Trusted host account binding for staged Add cleanup. */
   readonly marketplaceSourceAddContext?: MarketplaceSourceAddContext;
+  /**
+   * The sources pages' web core connection (CAN-6924): list, Update and
+   * Remove go over it while it serves them, else the routes.
+   */
+  readonly webCore?: AccountMarketplaceSourcesWebCore;
+  readonly recommendedConnectors?: RecommendedConnectorsClient;
   /** Replaceable `fetch` for the account routes. */
   readonly fetchImpl?: typeof fetch;
+}
+
+/** The sources pages' web core connection, as the account client reads it. */
+export interface AccountMarketplaceSourcesWebCore {
+  /** Waits for the pages' connection; null takes the routes. */
+  readonly connection: () => Promise<WebCoreConnection | null>;
+  /** Keeps the connection for `write` until it settles, past leaving the pages. */
+  readonly hold: <T>(write: () => Promise<T>) => Promise<T>;
 }
 
 /** Browser billing transport; payment modules load only when an action runs. */
@@ -120,6 +136,26 @@ type AccountCommandHandlers = {
   ) => Promise<CommandMap[K]['result']>;
 };
 
+/** An Update or Remove keeps the pages' connection until it settles (CAN-6924). */
+function accountMarketplaceSources(
+  config: AccountCanopyClientConfig,
+): MarketplaceSourcesClient {
+  const sources = createHttpMarketplaceSourcesClient({
+    isCurrent: () => config.marketplaceSourceAddContext?.isCurrent() !== false,
+    canCleanup: () => config.marketplaceSourceAddContext?.canCleanup() === true,
+    webCore: async () => (await config.webCore?.connection()) ?? null,
+    // An Add's steps keep the pages' connection as an Update or Remove does.
+    ...(config.webCore === undefined ? {} : { hold: config.webCore.hold }),
+  });
+  const webCore = config.webCore;
+  if (webCore === undefined) return sources;
+  return {
+    ...sources,
+    update: (sourceId) => webCore.hold(() => sources.update(sourceId)),
+    remove: (sourceId) => webCore.hold(() => sources.remove(sourceId)),
+  };
+}
+
 function unavailable(name: string): Promise<never> {
   return Promise.reject(
     new Error(`${name} needs a connected computer and is not available here.`),
@@ -139,6 +175,7 @@ class AccountCanopyClient implements CanopyClient {
   readonly externalAgents: ExternalAgentsClient | undefined;
   readonly feedback: CanopyClient['feedback'];
   readonly marketplaceSources: MarketplaceSourcesClient | undefined;
+  readonly recommendedConnectors: RecommendedConnectorsClient | undefined;
 
   private readonly fetchImpl: typeof fetch;
 
@@ -156,14 +193,10 @@ class AccountCanopyClient implements CanopyClient {
         : undefined;
     this.feedback =
       config.feedbackReportsSupported === true ? webFeedbackClient : undefined;
+    this.recommendedConnectors = config.recommendedConnectors;
     this.marketplaceSources =
       config.marketplaceSourcesSupported === true
-        ? createHttpMarketplaceSourcesClient({
-            isCurrent: () =>
-              config.marketplaceSourceAddContext?.isCurrent() !== false,
-            canCleanup: () =>
-              config.marketplaceSourceAddContext?.canCleanup() === true,
-          })
+        ? accountMarketplaceSources(config)
         : undefined;
     this.reviewApprovals =
       config.reviewApprovalsUserId === undefined ||
@@ -180,6 +213,7 @@ class AccountCanopyClient implements CanopyClient {
       ...(this.billing === undefined ? {} : WEB_INLINE_CHECKOUT_CAPABILITIES),
       ...(this.externalAgents === undefined ? {} : { externalAgents: true }),
       ...WEB_CAPABILITIES,
+      recommendedConnectors: this.recommendedConnectors !== undefined,
       ...(this.feedback ? { feedbackReports: true } : {}),
       // CAN-3706: promotion and invitations use the browser session.
       personalOrganizationUpgrade:

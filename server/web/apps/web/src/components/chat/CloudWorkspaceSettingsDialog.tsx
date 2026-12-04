@@ -184,7 +184,7 @@ export interface CloudWorkspaceSettingsDialogProps {
   /** See `CloudWorkspaceRepositoryTabProps.composition`. */
   readonly composition?: CloudWorkspaceRepositoryTabProps['composition'];
   /**
-   * The web core connection, with `canopy-web-core-client` on (CAN-6093):
+   * The web core connection, with the web core client on (CAN-6093):
    * Save sends what it serves over it, and retention over the REST PATCH.
    * Absent or null, Save is the REST PATCH alone.
    */

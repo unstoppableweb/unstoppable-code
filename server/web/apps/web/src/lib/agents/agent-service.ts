@@ -12,6 +12,8 @@ import {
   existingSharedResourceOwnerOrg,
   resolveSharedResourceOwnerForCreate,
   SharedResourceAuthError,
+  sharedByUserIdForCreate,
+  sharedByUserIdUpdate,
   sharedResourceAuthErrorResponse,
   type SharedResourceShareScope,
 } from '@/lib/shared-resources/shared-resource-auth';
@@ -623,6 +625,7 @@ export async function createSharedAgent(
         rawAgent: parsedAgent.agent as unknown as Prisma.InputJsonValue,
         contentHash: parsedAgent.contentHash,
         createdByUserId: user.id,
+        sharedByUserId: sharedByUserIdForCreate(ownerData, user.id),
         ...ownerData,
       },
     });
@@ -795,6 +798,7 @@ export async function updateSharedAgent(
             }
           : {}),
         ...(ownerData ?? {}),
+        ...sharedByUserIdUpdate(agent, ownerData, user.id),
       },
     });
     if (written.count === 0) {

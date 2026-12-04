@@ -11,9 +11,6 @@ import {
 } from './cloud-file-errors';
 export { CloudFileRequestError } from './cloud-file-errors';
 import { agentTaskFoldFromHistory } from '@/lib/cloud/agent-task-fold';
-import { cloudAgentTaskStore } from '@/lib/cloud-client/agent-tasks/cloud-agent-task-store';
-import { hasLiveAgentTask } from '@/lib/cloud-client/agent-tasks/cloud-agent-task-liveness';
-import { cloudAgentTaskReconciler } from '@/lib/cloud-client/agent-tasks/cloud-agent-task-reconciler';
 import { requestCloudAgentTaskStop } from '@/lib/cloud-client/agent-tasks/cloud-agent-task-stop-requests';
 import type {
   CloudTerminalRuntime,
@@ -29,7 +26,6 @@ import {
 } from '@/lib/cloud-client/cloud-snapshot';
 import { viewToRemoteControlChatMessage } from '@/lib/canopy-client/remote-control-chat-validation';
 import type { CloudChatBootstrap } from '@/lib/cloud/cloud-service';
-import { batchChatStoreUpdates } from '@canopy/app-state';
 import {
   FileSaveConflictError,
   providerKeysClientFromSettings,
@@ -67,18 +63,12 @@ import {
 //
 // Serves exactly what the shared `@canopy/app-state` chat store consumes:
 // `session.snapshot` (pre-built cloud shell state), paged `chat.history`,
-// tab settings no-ops, `connection.status` (always active),
-// and `chat.message` events pumped from the per-chat SSE proxy through the
-// pure core-event-mapper. Most unsupported queries/commands reject; the
+// tab settings no-ops, `connection.status` (always active), and
+// `chat.message` events the web core thread's bindings emit through it. Most
+// unsupported queries/commands reject; the
 // managed-delegation lifetime contract is a typed `unsupported` result so
 // consumers can distinguish an unavailable host from an unreadable desktop
 // status.
-//
-// Streaming: one `EventSource` per attached chat, through
-// `openResilientEventStream`. Cookie auth, automatic reconnect with
-// `Last-Event-ID` (which also rides out Kong's ~300 s stream cap), and a
-// reopen from the last event id when the browser gives up on a reconnect;
-// artifact and tool replays are deduped inside the mapper state.
 //
 // Dispatch uses the same exhaustive typed handler registries as the other
 // adapters (no `as` casts).
@@ -149,26 +139,16 @@ import type {
   RemoteControlSessionShellState,
 } from '@/components/remote-control/remote-control-types';
 import {
-  createMapperState,
-  mapCoreFrame,
-  type CloudStreamTarget,
-  type MapperState,
-  type MapCoreFrameResult,
-} from '@/lib/cloud/core-event-mapper';
-import {
-  cloudWireFrameTaskId,
   parseCloudAgentTaskDto,
   parseCloudAgentTaskErrors,
   parseCloudAgentTaskDtoList,
   parseCloudCodexCollabDto,
-  parseWireFrame,
-  type CloudAgentTask,
   type CloudCoreModelRef,
   type CloudCoreUsage,
-  type CloudWireFrame,
 } from '@/lib/cloud/core-wire';
-import { parseCoreSsePayload } from '@/lib/cloud/core-sse-metadata';
+import type { CloudStreamTarget } from '@/lib/cloud/core-event-mapper';
 import {
+  cloudDeliverableContentPath,
   fetchChatDeliverableFiles,
   parseDeliverableLocator,
   type CloudDeliverableFile,
@@ -189,17 +169,9 @@ import type { CloudItemGroupState } from '@/lib/cloud/cloud-item-group-contract'
 import {
   ensureCloudTurnTiming,
   recordCloudTurnPhase,
-  isReplayCursor,
-  recordCloudFirstText,
-  recordCloudTurnDelta,
-  cloudTurnRequestId,
   clearCloudTurnTiming,
 } from '@/lib/cloud-client/cloud-turn-latency';
-import { backendApiUrl, fetchBackendUrl } from '@/lib/backend-api/base';
-import {
-  openResilientEventStream,
-  type ResilientEventStream,
-} from '@/lib/realtime/resilient-event-stream';
+import { fetchBackendUrl } from '@/lib/backend-api/base';
 import { safeFetch } from '@/lib/remote-control/safe-fetch';
 import {
   deleteCloudAttachment,
@@ -365,11 +337,11 @@ export interface CloudCanopyClientOptions {
   /**
    * Cloud shell state (see `buildCloudShellState`). Read on every access, never
    * captured: `use-cloud-workspaces` passes a live view so a chat patched into
-   * the projection on create (REG-2798) routes its stream frames onto the right
-   * worktree without the client — and its open streams — being rebuilt.
+   * the projection on create (REG-2798) routes its events onto the right
+   * worktree without the client being rebuilt.
    */
   readonly shellState: RemoteControlSessionShellState;
-  /** Notify the host that a stream event made a file-root cache stale. */
+  /** Notify the host that a finished turn made a file-root cache stale. */
   readonly onFileSystemChange?: (fileRootLocalId: string) => void;
   /**
    * Archive a cloud workspace (the settings dialog's delete action, which
@@ -381,48 +353,12 @@ export interface CloudCanopyClientOptions {
    * `workspace.delete` keeps rejecting — a client with no host behind it must
    * not claim it can.
    */
-  /**
-   * Report the model a turn actually ran on, taken from core's terminal frame.
-   *
-   * `use-cloud-workspaces` pins the chat's picker to it. The transcript pins a
-   * chat on a full build, but that is only fetched at bootstrap, and a send
-   * that named no model (the agent default) has nothing to pin to either — so
-   * without this a chat created and answered in one sitting stays switchable
-   * for the rest of the session. The terminal frame names the model that
-   * answered, which is the one the runtime is bound to.
-   */
-  readonly onTurnModel?: (chatId: string, modelDefinitionId: string) => void;
-  /**
-   * Report a finished turn's token usage, cost, model snapshot, and wall-clock
-   * duration (REG-2943) so the composer's context meter moves without a
-   * reload. Fires for every accepted terminal frame that carries usage or
-   * cost, whatever the turn's status: a cancelled turn still consumed tokens
-   * and its context size is real.
-   */
-  readonly onTurnUsage?: (chatId: string, usage: CloudTurnUsage) => void;
-  /**
-   * The harness compacted the chat's context and reported the new size, so
-   * the meter can drop immediately instead of waiting for the next answer.
-   */
-  readonly onContextCompacted?: (chatId: string, contextTokens: number) => void;
-  /**
-   * A transient phase of the in-flight turn (`compacting`), or `null` once it
-   * ends. Cleared by the client itself on the next delta and on the finish,
-   * so a status frame can never hold the working indicator past the turn.
-   */
-  readonly onStreamingStatus?: (
-    chatId: string,
-    status: 'compacting' | null,
-  ) => void;
-  /** Notify the host when a live turn completes successfully, even without model metadata. */
-  readonly onWorkspaceFilesChange?: (workspaceLocalId: string) => void;
-  readonly onTurnAnswered?: (chatId: string) => void;
-  /** Notify the host even when a hydrated finish replay emits no chat event. */
+  /** Notify the host when a turn settles. */
   readonly onStreamSettled?: (
     chatId: string,
     status: 'complete' | 'failed',
   ) => void;
-  /** Notify the browser queue host after any terminal stream closes. */
+  /** Notify the browser queue host after any turn settles. */
   readonly onTurnTerminal?: (
     chatId: string,
     status: 'complete' | 'failed',
@@ -534,19 +470,19 @@ export interface CloudCanopyClientOptions {
     worktreeLocalId: string,
   ) => CloudGitWebCoreTarget | null;
   /**
-   * The page's web core connection while `canopy-web-core-client` is on:
+   * The page's web core connection while the web core client is on:
    * task stops (CAN-6107) and a Cowork chat's Files (CAN-6093) go over it.
    * Null keeps the route.
    */
   readonly webCore?: () => WebCoreConnection | null;
   /**
    * The page's connection once it is online or ended, or null with
-   * `canopy-web-core-client` off. A repository worktree's roots wait for it,
+   * the web core client off. A repository worktree's roots wait for it,
    * so a reload doesn't take the one REST root while the handshake is out.
    */
   readonly awaitWebCore?: () => Promise<WebCoreConnection | null>;
   /**
-   * `canopy-web-core-client` is on for this viewer, so the page holds a web
+   * The web core client is on for this viewer, so the page holds a web
    * core connection: a chat's delegates are read, stopped and opened over
    * it (CAN-6303). Known before the connection itself.
    */
@@ -569,35 +505,19 @@ export interface CloudCanopyClient extends CanopyClient {
     args: QueryMap[K]['args'],
     options?: CloudQueryOptions,
   ): Promise<QueryMap[K]['result']>;
-  /**
-   * Open (or keep) the SSE stream for a chat, resuming after `after`.
-   * `resume: true` marks a reconnect/rebuild attach whose history the
-   * bootstrap already hydrated; only those attaches are eligible for the
-   * finish-only replay suppression. Send-path attaches for a new turn must
-   * omit it — a new response legitimately repeating earlier text is not a
-   * replay.
-   */
-  attachStream(
-    chatId: string,
-    after?: string,
-    options?: { readonly resume?: boolean; readonly speculative?: boolean },
-  ): void;
-  /** Close the SSE stream for a chat. */
-  detachStream(chatId: string): void;
   /** Mark the chat's workspace's sandbox file roots stale, as a finished turn does. */
   refreshChatFiles(chatId: string): void;
   /**
-   * Close a replaced Core session's stream and discard its resume cursor.
-   * `keepTurnTiming` keeps the latency timing of the turn being sent: the
-   * send that found its chat on a new session resets the old one's stream,
-   * and the turn it times is the same turn.
+   * Forget a replaced Core session's open turn. `keepTurnTiming` keeps the
+   * latency timing of the turn being sent: the send that found its chat on a
+   * new session resets the old one, and the turn it times is the same turn.
    */
   resetStream(
     chatId: string,
     options?: { readonly keepTurnTiming?: boolean },
   ): void;
-  /** Settle a turn that bootstrap definitively reports as terminal. */
-  /** `turnId`, Core's, reaches `onTurnTerminal` when the stream knew none. */
+  /** Settle a turn the host reports as terminal. */
+  /** `turnId`, Core's, reaches `onTurnTerminal`. */
   settleTerminalStream(
     chatId: string,
     status: 'complete' | 'failed',
@@ -606,7 +526,7 @@ export interface CloudCanopyClient extends CanopyClient {
   /**
    * Dispatch a chat message to subscribers directly. Used by the send path to
    * confirm the optimistic user bubble (Core echoes user messages only in the
-   * POST response, never on the SSE stream).
+   * POST response).
    */
   emitChatMessage(payload: RemoteControlChatEventPayload): void;
   /**
@@ -628,66 +548,17 @@ export interface CloudCanopyClient extends CanopyClient {
     canonicalUserMessageId: string,
     autoRouting: RemoteControlTurnTimerAutoRoutedModel,
   ): void;
-  /** True while a send-opened turn or bootstrap/resume stream is live. */
+  /** True while a send-opened turn is open. */
   isTurnActive(chatId: string): boolean;
-  /**
-   * Per-chat resume cursors of the streams still OPEN. The page carries these
-   * across client rebuilds (chat-list refetch) and re-attaches so an
-   * in-flight turn's finish frame is never lost to the rebuild. A chat whose
-   * turn already finished is absent by design — a rebuild must not resurrect
-   * settled streams; its next send re-opens with core's `streamAfter`.
-   */
-  exportStreamCursors(): ReadonlyMap<string, string | undefined>;
-  /** Close every stream (page unmount). */
+  /** Drop every turn and cache (page unmount). */
   dispose(): void;
 }
-
-interface ChatStream {
-  readonly source: ResilientEventStream;
-  state: MapperState;
-  /** Last SSE id seen — the resume cursor when a rebuilt client re-attaches. */
-  lastEventId?: string;
-  /**
-   * True when this stream resumed hydrated history: the caller declared the
-   * attach a resume, or the cursor came from a prior stream's retained state.
-   * Gates the finish-only replay suppression so a send-path attach can never
-   * have a new turn's finish dropped for repeating earlier text.
-   */
-  readonly resumedFromCursor: boolean;
-  pendingFrames?: MessageEvent<string>[];
-  acceptedAfter?: string;
-  /** A failed turn is settled; only its following error details are awaited. */
-  errorDetailDrain?: ReturnType<typeof setTimeout>;
-  /**
-   * The turn settled but its agent tasks run on (CAN-5279): the stream stays
-   * open for their updates until the last settles or this cap fires.
-   */
-  liveTaskRetention?: ReturnType<typeof setTimeout>;
-  /** Stops feeding reconciled task rows into this stream's fold. */
-  stopReconciling?: () => void;
-  accept(after?: string): void;
-}
-
-/**
- * How long a legacy stream stays open after its turn for tasks that keep
- * running. Past it, reconciliation reads settle what the stream no longer
- * reports, so a task Core never settles cannot hold a connection forever.
- */
-const LIVE_TASK_STREAM_RETENTION_MS = 30 * 60_000;
 
 interface CloudFileRootBinding {
   readonly chatId?: string;
   readonly workspaceLocalId: string;
   /** Repository roots outlive their source chat, but never their worktree. */
   readonly repositoryWorktreeLocalId?: string;
-}
-
-function durableEventIdFromStreamCursor(
-  eventId: string | undefined,
-): string | undefined {
-  if (eventId === undefined || !eventId.startsWith('stream:')) return eventId;
-  const sequence = eventId.slice('stream:'.length).split(':', 1)[0];
-  return sequence || eventId;
 }
 
 type CloudTurnTerminalStatus = 'complete' | 'failed' | 'cancelled';
@@ -720,39 +591,6 @@ type SubscribeHandlers = {
     filter?: SubscriptionFilter,
   ) => Unsubscribe;
 };
-
-/** Core SSE event names the mapper consumes (must be addEventListener'd). */
-const CORE_STREAM_EVENTS = [
-  'message.start',
-  'message.delta',
-  'message.reasoning',
-  'message.finish',
-  'artifact.created',
-  'tool.call',
-  'tool.result',
-  'harness.warning',
-  'harness.event',
-  'task.upsert',
-  'error',
-] as const;
-
-function lifecycleSourceKey(frame: CloudWireFrame): string | undefined {
-  switch (frame.type) {
-    case 'message.start':
-      return frame.role === 'assistant' ? frame.sourceKey : undefined;
-    case 'message.delta':
-    case 'message.reasoning':
-      return frame.sourceKey;
-    case 'tool.call':
-      return frame.call.sourceKey;
-    case 'tool.result':
-      return frame.result.sourceKey;
-    case 'message.finish':
-      return frame.sourceKey;
-    default:
-      return undefined;
-  }
-}
 
 /**
  * The Vercel sandbox default rendered until a root listing reports the
@@ -846,12 +684,10 @@ interface CloudStartTurnOptions {
   readonly hostOwnsTimer?: boolean;
 }
 
-/** A turn opened by the send path, awaiting its stream's terminal frame. */
+/** A turn opened by the send path, awaiting its terminal report. */
 interface OpenTurn {
   readonly userMessageId: string;
-  readonly hadAgentActivity?: boolean;
   readonly startedAtMs: number;
-  readonly turnId?: string;
   readonly canonicalUserMessageId?: string;
   readonly autoRouting?: RemoteControlTurnTimerAutoRoutedModel;
   readonly hostOwnsTimer?: boolean;
@@ -1029,17 +865,8 @@ class CloudCanopyClientImpl implements CloudCanopyClient {
   private readonly chatHandlers = new Set<
     (event: DomainEventMap['chat.message']) => void
   >();
-  private readonly streams = new Map<string, ChatStream>();
   /**
-   * Resume cursors of streams that were closed (terminal frame or explicit
-   * detach), kept so the next attach for that chat resumes where the last one
-   * stopped. Deliberately NOT exported to the rebuild path: re-attaching a
-   * settled chat is what this map exists to avoid.
-   */
-  private readonly retainedCursors = new Map<string, string>();
-  /**
-   * Turns opened by the send path, keyed by local chat id. Kept OUTSIDE the
-   * stream entry so a turn survives the detach/re-attach its own frames trigger.
+   * Turns opened by the send path, keyed by local chat id.
    */
   private readonly openTurns = new Map<string, OpenTurn>();
   /** Each chat's last settled turn, so a late Auto receipt can still land. */
@@ -1056,10 +883,6 @@ class CloudCanopyClientImpl implements CloudCanopyClient {
     string,
     RemoteControlTurnTimerAutoRoutedModel
   >();
-  /** Chats whose in-flight turn last reported a `compacting` status. */
-  private readonly compactingChatIds = new Set<string>();
-  /** Successful live turns not yet represented by a reloaded transcript. */
-  private readonly answeredChatIds = new Set<string>();
   /** Each generated root permanently retains its selected chat and workspace. */
   private readonly fileRootBindings = new Map<string, CloudFileRootBinding>();
   /**
@@ -1108,6 +931,20 @@ class CloudCanopyClientImpl implements CloudCanopyClient {
               options.marketplaceSourceAddContext?.isCurrent() !== false,
             canCleanup: () =>
               options.marketplaceSourceAddContext?.canCleanup() === true,
+            webCore: () =>
+              options.webCoreEnabled === true
+                ? (options.webCore?.() ?? null)
+                : null,
+            // Leaving /chat closes its connection: an Add's step keeps it open.
+            hold: (write) => {
+              const connection =
+                options.webCoreEnabled === true
+                  ? (options.webCore?.() ?? null)
+                  : null;
+              return connection?.keepOpen
+                ? connection.keepOpen(write)
+                : write();
+            },
           })
         : undefined;
     this.transcripts =
@@ -1517,39 +1354,6 @@ class CloudCanopyClientImpl implements CloudCanopyClient {
     };
   }
 
-  /**
-   * A fresh mapper can see only a replayed terminal frame after bootstrap has
-   * already hydrated Core's persisted fallback row. Suppress that projection
-   * only when the hydrated assistant views are PROVABLY the same turn: their
-   * persisted `sourceKey` (Core's per-turn namespace) must equal the finish
-   * frame's, and their joined text must match. A durable content-block row can
-   * hydrate as several adjacent views, so comparing only its final fragment
-   * would miss the replay. Text alone is not identity — a distinct resumed
-   * turn can legitimately repeat earlier text — so a frame without a
-   * sourceKey, or hydrated views persisted without one, is never suppressed
-   * (fail toward emitting; REG-2803 finish-only resume stays visible).
-   */
-  private isHydratedFinishReplay(
-    chatId: string,
-    message: RemoteControlChatMessage,
-    sourceKey: string | undefined,
-  ): boolean {
-    if (sourceKey === undefined) return false;
-    const matching = this.options.shellState.chatMessages.filter(
-      (candidate) =>
-        candidate.localChatId === chatId &&
-        candidate.role === 'assistant' &&
-        candidate.sourceKey === sourceKey,
-    );
-    const contents = matching.map((candidate) => candidate.content);
-    return (
-      matching.length > 0 &&
-      (contents.join('') === message.text ||
-        contents.filter((content) => content.length > 0).join('\n\n') ===
-          message.text)
-    );
-  }
-
   private nextSandboxRootRequestGeneration(worktreeId: string): number {
     const generation =
       (this.sandboxRootRequestSequenceByWorktree.get(worktreeId) ?? 0) + 1;
@@ -1607,7 +1411,6 @@ class CloudCanopyClientImpl implements CloudCanopyClient {
       if (summary.executionHarness !== undefined)
         answeredChatIds.add(cloudExternalIdOf(summary.chatId));
     }
-    for (const chatId of this.answeredChatIds) answeredChatIds.add(chatId);
     const chatIds = this.worktreeChatIds(worktreeId);
     return chatIds.find((id) => answeredChatIds.has(id)) ?? chatIds[0];
   }
@@ -2108,34 +1911,50 @@ class CloudCanopyClientImpl implements CloudCanopyClient {
         throw new Error(`cloud: unknown file root ${args.fileRootLocalId}`);
       const rootId = args.fileRootLocalId;
       const parsed = classifyCloudFileRootId(rootId);
-      // A mention's query searches the root over the web core (A4); quick-open
-      // reads the whole index (no query) and keeps the route.
+      // A mention's query, or quick-open's empty one, searches the root over
+      // the web core (A4).
+      // Only a live connection searches: a connecting, dropped or refused one,
+      // or a read that fails on it, reads the route's index, so a failure is
+      // never cached as the root's index.
+      const fileCore = this.fileWebCore(rootId);
       const searchCore =
-        args.q === undefined || args.q === '' ? null : this.fileWebCore(rootId);
+        fileCore?.getSnapshot().state === 'online' ? fileCore : null;
       if (searchCore !== null && parsed !== null && parsed.chatId !== null) {
         const needle = (args.q ?? '').toLowerCase();
         const limit = Math.max(1, Math.min(args.limit ?? 25_000, 25_000));
         const query = rootSearchQuery(parsed.fileRoot?.mountPath ?? '', needle);
         // A query names workspace paths, as the mention search shows them: a
         // query the mount widened is filtered by the whole one, page by page.
-        const found = await searchCloudFilesOverWebCore(
-          searchCore,
-          parsed.chatId,
-          query,
-          limit,
-          parsed.fileRoot?.fileRootId,
-          query === needle
-            ? undefined
-            : (path) =>
-                cloudSandboxWorkspacePath(rootId, path)
-                  .toLowerCase()
-                  .includes(needle),
-        );
-        return {
-          fileRootLocalId: rootId,
-          paths: found.paths,
-          truncated: found.truncated,
-        };
+        try {
+          const found = await searchCloudFilesOverWebCore(
+            searchCore,
+            parsed.chatId,
+            query,
+            limit,
+            parsed.fileRoot?.fileRootId,
+            query === needle
+              ? undefined
+              : (path) =>
+                  cloudSandboxWorkspacePath(rootId, path)
+                    .toLowerCase()
+                    .includes(needle),
+            needle === '' ? 'file-explorer' : 'mentions',
+          );
+          return {
+            fileRootLocalId: rootId,
+            paths: found.paths,
+            truncated: found.truncated,
+          };
+        } catch (error) {
+          // The web core's answer about the files (missing, asleep, out of
+          // credit) stands; a dropped, cancelled or failed read does not.
+          if (
+            error instanceof CloudFileRequestError &&
+            error.status < 500 &&
+            error.status !== 499
+          )
+            throw error;
+        }
       }
       // One index per sandbox, kept on the workspace's root: a repository
       // root keeps its own files, re-rooted, and not a deeper root's.
@@ -2987,10 +2806,9 @@ class CloudCanopyClientImpl implements CloudCanopyClient {
     if (!this.worktreeChatIds(args.worktreeId).includes(locator.chatId)) {
       throw new Error('cloud: deliverable locator is outside this worktree');
     }
+    const webCore = this.options.webCore?.() ?? null;
     const file = (
-      await fetchChatDeliverableFiles(locator.chatId, {
-        webCore: this.options.webCore?.() ?? null,
-      })
+      await fetchChatDeliverableFiles(locator.chatId, { webCore })
     ).find(
       (entry) =>
         entry.deliverableId === locator.deliverableId &&
@@ -3002,7 +2820,7 @@ class CloudCanopyClientImpl implements CloudCanopyClient {
       worktreeLocalId: args.worktreeId,
       fileRootLocalId: args.fileRootLocalId ?? '',
       path: args.relativePath,
-      content: await readDeliverablePreview(file),
+      content: await readDeliverablePreview(file, webCore),
       language: languageForFilename(file.filename),
       size: file.sizeBytes,
       version: `deliverable:${file.deliverableId}`,
@@ -3085,492 +2903,12 @@ class CloudCanopyClientImpl implements CloudCanopyClient {
     return binding.chatId;
   }
 
-  /** `chatId` is the snapshot's local (`cloud:<external>`) chat id. */
-  attachStream(
-    chatId: string,
-    after?: string,
-    options?: { readonly resume?: boolean; readonly speculative?: boolean },
-  ): void {
-    // Replay-suppression eligibility is ONLY the caller's explicit declaration.
-    // The cursor fallbacks below provide transport continuity, but an ordinary
-    // send whose `streamAfter` was omitted must never be reclassified as a
-    // hydration resume — its finish could repeat earlier text and be a NEW
-    // response, not a replay.
-    const resumedFromCursor = options?.resume === true;
-    if (this.streams.get(chatId)?.errorDetailDrain !== undefined)
-      this.closeStream(chatId);
-    const existing = this.streams.get(chatId);
-    if (existing) {
-      // A refused stream never reopens on its own: the route answered 401,
-      // 403 or 404 (a flag flip that starts 404ing it, an expired session).
-      // Returning early on the dead entry left that chat with no stream for
-      // the life of the client, so replace it.
-      if (existing.source.state !== 'refused') {
-        recordCloudTurnPhase(chatId, 'stream_reused');
-        if (options?.speculative === true) {
-          existing.pendingFrames ??= [];
-        } else if (options?.resume !== true) {
-          existing.accept(after);
-        }
-        return;
-      }
-      existing.source.close();
-      this.streams.delete(chatId);
-      after = after ?? existing.lastEventId;
-    }
-    // The turn's own cursor (core's `streamAfter`) wins; the retained one is
-    // what a stream closed on its terminal frame left behind. Without the
-    // fallback an attach with no cursor replays the session from zero into a
-    // fresh mapper — the same duplicated history the seed below guards against.
-    after = after ?? this.retainedCursors.get(chatId);
-    this.retainedCursors.delete(chatId);
-    ensureCloudTurnTiming(
-      chatId,
-      resumedFromCursor ? 'resume' : 'initial_open',
-    );
-    const requestId = cloudTurnRequestId(chatId);
-    const streamUrl = (position: string | undefined): string => {
-      let query = position ? `?after=${encodeURIComponent(position)}` : '';
-      if (requestId !== undefined) {
-        query += `${query ? '&' : '?'}x-cloud-turn-request-id=${encodeURIComponent(requestId)}`;
-      }
-      return backendApiUrl(
-        `/cloud/chats/${encodeURIComponent(
-          cloudExternalIdOf(chatId),
-        )}/events/stream${query}`,
-      );
-    };
-    // A reopen resumes from the last event id the stream received, as the
-    // browser's own reconnect does; before any id it reopens from `after`.
-    const source = openResilientEventStream({
-      url: streamUrl,
-      ...(after === undefined ? {} : { position: after }),
-      on: Object.fromEntries(
-        CORE_STREAM_EVENTS.map((eventName) => [
-          eventName,
-          (event: unknown): void => {
-            // Core's `event: error` frames arrive as MessageEvents; the
-            // stream's own transport errors arrive as bare Events and are
-            // handled by the resilient stream.
-            if (event instanceof MessageEvent) onFrame(event);
-          },
-        ]),
-      ),
-      onOpen: (reopened) => {
-        if (this.streams.get(chatId)?.source !== source) return;
-        recordCloudTurnPhase(chatId, 'stream_open');
-        // A reopen may have missed task updates while the stream was down.
-        if (reopened) cloudAgentTaskReconciler.request(chatId, 'reconnect');
-      },
-    });
-    recordCloudTurnPhase(chatId, 'stream_constructed');
-    // Seed the cursor with the POST's `after` so a rebuild before the first
-    // SSE frame still resumes from it. Without this the replacement stream
-    // reconnects with no `?after=`, and core replays the session from zero
-    // into a fresh mapper — duplicating history on the cold-start path.
-    const stream: ChatStream = {
-      source,
-      state: createMapperState(),
-      lastEventId: after,
-      resumedFromCursor,
-      pendingFrames: options?.speculative === true ? [] : undefined,
-      accept: (acceptedAfter): void => {
-        const pending = stream.pendingFrames;
-        if (pending === undefined) return;
-        stream.pendingFrames = undefined;
-        stream.acceptedAfter = acceptedAfter;
-        if (acceptedAfter !== undefined) stream.lastEventId = acceptedAfter;
-        for (const event of pending) onFrame(event);
-      },
-    };
-    this.streams.set(chatId, stream);
-    stream.stopReconciling = cloudAgentTaskReconciler.registerSink(
-      chatId,
-      (tasks) => this.applyReconciledTasks(chatId, stream, tasks),
-    );
-
-    const target = this.targetFor(chatId);
-    let messagesToEmit: Map<string, RemoteControlChatEventPayload> | undefined;
-    const flushMessages = (): void => {
-      for (const payload of messagesToEmit?.values() ?? [])
-        this.emitChatMessage(payload);
-      messagesToEmit?.clear();
-    };
-    const processFrame = (event: MessageEvent<string>): void => {
-      if (this.streams.get(chatId) !== stream) return;
-      // Acceptance supplies the replay boundary; mapping an early finish before
-      // it arrives could settle the new turn using the previous turn's replay.
-      if (stream.pendingFrames !== undefined) {
-        stream.pendingFrames.push(event);
-        return;
-      }
-      const proxied = parseCoreSsePayload(event.data);
-      const eventId =
-        proxied.hasOwnEventId === false
-          ? undefined
-          : event.lastEventId || undefined;
-      if (isReplayCursor(stream.acceptedAfter, eventId)) return;
-      let data: unknown;
-      try {
-        data = JSON.parse(proxied.data);
-      } catch {
-        // Left undefined on purpose: the boundary classifies it as
-        // `unparseable`, which the mapper surfaces as a failed turn. Returning
-        // here (the previous behavior) dropped the frame with no trace at all.
-        data = undefined;
-      }
-      // File-change extras are intentionally ignored by the chat frame mapper,
-      // but they still invalidate the shared explorer/mention index.
-      if (
-        event.type === 'harness.event' &&
-        typeof data === 'object' &&
-        data !== null &&
-        'kind' in data &&
-        (data.kind === 'file-change' || data.kind === 'fileChange')
-      ) {
-        this.invalidateSandboxIndexes(target.worktreeLocalId);
-      }
-      const frame = parseWireFrame(event.type, data);
-      // A child (agent task) frame shares the root stream but not the root
-      // turn: it must not name the turn, settle it, or close the stream (a
-      // child's `message.finish` would otherwise end the parent's turn).
-      // Task activity folds into its card without root lifecycle side effects.
-      if (cloudWireFrameTaskId(frame) !== undefined) {
-        const result = mapCoreFrame(stream.state, target, frame, eventId);
-        stream.state = result.state;
-        cloudAgentTaskStore.publishRows(chatId, result.state.agentTasks.tasks);
-        for (const payload of result.events)
-          messagesToEmit?.set(payload.message.messageId, payload);
-        if (
-          event.lastEventId &&
-          !isReplayCursor(stream.acceptedAfter, event.lastEventId)
-        )
-          stream.lastEventId = event.lastEventId;
-        this.releaseSettledTaskStream(chatId, stream);
-        return;
-      }
-      if (
-        stream.liveTaskRetention !== undefined &&
-        event.type === 'message.start'
-      )
-        this.endLiveTaskRetention(stream);
-      const observedSourceKey = lifecycleSourceKey(frame);
-      const currentTurn = this.openTurns.get(chatId);
-      if (
-        frame.type !== 'message.finish' &&
-        observedSourceKey !== undefined &&
-        currentTurn !== undefined &&
-        currentTurn.turnId === undefined
-      ) {
-        this.openTurns.set(chatId, {
-          ...currentTurn,
-          turnId: observedSourceKey,
-        });
-      }
-      if (
-        event.type === 'message.finish' ||
-        event.type === 'error' ||
-        event.type === 'artifact.created'
-      ) {
-        const eventChatId = cloudExternalIdOf(chatId);
-        const eventWorkspaceLocalId =
-          this.options.shellState.chatSummaries.find(
-            (summary) => summary.chatId === chatId,
-          )?.workspaceLocalId ??
-          [...this.fileRootBindings.values()].find(
-            (binding) => binding.chatId === eventChatId,
-          )?.workspaceLocalId;
-        if (
-          eventWorkspaceLocalId !== undefined &&
-          (event.type === 'message.finish' ||
-            (event.type === 'artifact.created' &&
-              typeof data === 'object' &&
-              data !== null &&
-              'kind' in data &&
-              data.kind === 'deliverable'))
-        ) {
-          this.options.onWorkspaceFilesChange?.(eventWorkspaceLocalId);
-        }
-        if (event.type === 'artifact.created') {
-          for (const rootId of this.fileRootBindings.keys()) {
-            const classification = classifyCloudFileRootId(rootId);
-            if (
-              classification?.kind === 'artifacts' &&
-              classification.worktreeLocalId === target.worktreeLocalId
-            )
-              this.options.onFileSystemChange?.(rootId);
-          }
-        } else if (eventWorkspaceLocalId !== undefined) {
-          this.refreshWorkspaceFiles(eventWorkspaceLocalId);
-        }
-      }
-      // EventSource carries the last non-empty id into later id-less blocks.
-      // The proxy metadata preserves whether THIS block had `id:` so an
-      // inherited cursor cannot suppress a genuinely new append-only delta.
-      if (frame.type === 'message.delta') {
-        recordCloudTurnDelta(chatId, frame.textDelta, frame.sourceKey, eventId);
-      }
-      if (
-        frame.type === 'message.finish' &&
-        frame.sourceKey !== undefined &&
-        currentTurn !== undefined &&
-        currentTurn.turnId === undefined
-      ) {
-        this.openTurns.set(chatId, {
-          ...currentTurn,
-          turnId: frame.sourceKey,
-        });
-      }
-      // Text and reasoning deltas have no payload identity. Their own SSE id
-      // keeps a replay from appending either delta twice.
-      // No `pendingError === null` clause: a resumed replay of a FAILED turn
-      // delivers its mid-turn `error` frame before the finish, which sets
-      // `pendingError` without creating an active message or advancing `turn`.
-      // The fresh-mapper proof is `active === null && turn === 0`; identity is
-      // proven by `isHydratedFinishReplay`'s sourceKey+text match.
-      const finishOnlyResume =
-        frame.type === 'message.finish' &&
-        stream.state.active === null &&
-        stream.state.turn === 0 &&
-        stream.resumedFromCursor;
-      const mapperEventId =
-        frame.type === 'harness.warning' || frame.type === 'harness.event'
-          ? durableEventIdFromStreamCursor(eventId)
-          : eventId;
-      const result = mapCoreFrame(stream.state, target, frame, mapperEventId);
-      stream.state = result.state;
-      // Observe accepted work before message batching can replace partial text
-      // with Core's canned failure reply in the same animation frame.
-      const activityTurn = this.openTurns.get(chatId);
-      if (
-        activityTurn?.turnId !== undefined &&
-        activityTurn.hadAgentActivity !== true &&
-        frame.type !== 'message.finish' &&
-        frame.type !== 'error' &&
-        result.events.some(
-          ({ message }) =>
-            message.role === 'assistant' &&
-            message.sourceKey === activityTurn.turnId &&
-            (message.text.trim().length > 0 ||
-              message.parts?.some((part) =>
-                [
-                  'tool_use',
-                  'tool_result',
-                  'thinking',
-                  'image',
-                  'agent',
-                ].includes(part.kind),
-              )),
-        )
-      ) {
-        this.openTurns.set(chatId, { ...activityTurn, hadAgentActivity: true });
-      }
-      cloudAgentTaskStore.publishRows(chatId, result.state.agentTasks.tasks);
-      if (
-        event.lastEventId &&
-        !isReplayCursor(stream.acceptedAfter, event.lastEventId)
-      )
-        stream.lastEventId = event.lastEventId;
-      if (frame.type === 'task.upsert')
-        this.releaseSettledTaskStream(chatId, stream);
-      this.applyStreamingStatus(chatId, frame, result);
-      // A resumed stream replays durable harness events the bootstrap already
-      // hydrated under the same durable id. Re-emitting one would upsert the
-      // hydrated row with a fresh local timestamp and re-sort the notice, so a
-      // replayed notice the projection already holds is dropped here.
-      const hydratedNoticeIds =
-        frame.type === 'harness.event'
-          ? new Set(
-              this.options.shellState.chatMessages
-                .filter((candidate) => candidate.localChatId === chatId)
-                .map((candidate) => candidate.localMessageId),
-            )
-          : undefined;
-      const replayedHydratedNotice =
-        hydratedNoticeIds !== undefined &&
-        result.events.some((payload) =>
-          hydratedNoticeIds.has(payload.message.messageId),
-        );
-      const acceptedCompaction =
-        frame.type === 'harness.event' &&
-        frame.kind === 'compaction' &&
-        !replayedHydratedNotice &&
-        result.events.some((payload) =>
-          payload.message.messageId.includes(':compaction:'),
-        );
-      if (acceptedCompaction && frame.tokensAfter !== undefined) {
-        this.options.onContextCompacted?.(chatId, frame.tokensAfter);
-      }
-      const suppressedHydratedReplay =
-        finishOnlyResume &&
-        result.events.length === 1 &&
-        this.isHydratedFinishReplay(
-          chatId,
-          result.events[0].message,
-          frame.type === 'message.finish' ? frame.sourceKey : undefined,
-        );
-      const events = suppressedHydratedReplay
-        ? []
-        : hydratedNoticeIds === undefined
-          ? result.events
-          : result.events.filter(
-              (payload) => !hydratedNoticeIds.has(payload.message.messageId),
-            );
-      if (!suppressedHydratedReplay) {
-        recordCloudTurnPhase(chatId, 'first_frame_received', { eventId });
-      }
-      for (const payload of events) {
-        if (
-          payload.message.role === 'assistant' &&
-          payload.message.status !== 'failed' &&
-          payload.message.status !== 'cancelled' &&
-          payload.message.text.length > 0
-        ) {
-          recordCloudFirstText(
-            chatId,
-            payload.message.messageId,
-            payload.message.sourceKey,
-            eventId,
-          );
-        }
-        messagesToEmit?.set(payload.message.messageId, payload);
-      }
-      // The turn is over, but core's stream is a keep-alive that would stay
-      // open (and keep doing server-side work) for the life of the client —
-      // one idle connection per chat opened. Let it go; the send path re-opens
-      // it with core's `streamAfter`, falling back to the cursor kept above.
-      //
-      // Safe because one agent-session turn emits exactly one terminal frame.
-      // Should core ever stream several assistant turns per send (subagent or
-      // per-step frames), this has to key on the turn ending, not the frame.
-      if (
-        event.type === 'message.finish' &&
-        result.terminalDisposition !== 'stale'
-      ) {
-        const status: CloudTurnTerminalStatus =
-          frame.type === 'unparseable' ||
-          result.events.some((payload) => payload.message.status === 'failed')
-            ? 'failed'
-            : result.events.some(
-                  (payload) => payload.message.status === 'cancelled',
-                )
-              ? 'cancelled'
-              : 'complete';
-        // Only a turn that actually completed records its answered model.
-        // With `error` now mid-turn, a failed turn's finish still carries the
-        // attempted model; binding it would lock the chat to a harness the
-        // turn never successfully ran on. A suppressed hydrated replay is
-        // excluded too: a rebuilt mapper that resumed past the consumed
-        // `error` frame classifies the replayed finish as `complete`, but the
-        // turn it replays FAILED.
-        if (
-          frame.type === 'message.finish' &&
-          status === 'complete' &&
-          !suppressedHydratedReplay
-        ) {
-          this.answeredChatIds.add(cloudExternalIdOf(chatId));
-          this.options.onTurnAnswered?.(chatId);
-          if (frame.model !== undefined)
-            this.options.onTurnModel?.(chatId, frame.model.id);
-        }
-        // Usage is display metadata, not a harness binding, so unlike the
-        // model above it is reported for every accepted terminal frame.
-        if (
-          frame.type === 'message.finish' &&
-          !suppressedHydratedReplay &&
-          (frame.usage !== undefined || frame.costUsd !== undefined)
-        ) {
-          const openTurn = this.openTurns.get(chatId);
-          const turnUsage: CloudTurnUsage = {
-            ...(frame.sourceKey === undefined || frame.sourceKey === null
-              ? {}
-              : { sourceKey: frame.sourceKey }),
-            ...(frame.usage === undefined ? {} : { usage: frame.usage }),
-            ...(frame.costUsd === undefined ? {} : { costUsd: frame.costUsd }),
-            ...(frame.model === undefined ? {} : { model: frame.model }),
-            ...(openTurn === undefined
-              ? {}
-              : { durationMs: Math.max(0, Date.now() - openTurn.startedAtMs) }),
-          };
-          this.options.onTurnUsage?.(chatId, turnUsage);
-        }
-        // Settle BEFORE the detach: the turn's visible state (working
-        // indicator, Stop button) is lowered by this frame's own events, so it
-        // must not be left to whatever reopens the stream next.
-        flushMessages();
-        const drainErrorDetails =
-          frame.type === 'message.finish' && frame.finishReason === 'error';
-        if (drainErrorDetails) {
-          stream.errorDetailDrain = setTimeout(() => {
-            if (this.streams.get(chatId) === stream) this.closeStream(chatId);
-          }, 5000);
-        }
-        this.settleObservedTerminalStream(chatId, status, drainErrorDetails);
-      } else if (
-        event.type === 'error' &&
-        stream.errorDetailDrain !== undefined
-      ) {
-        flushMessages();
-        this.closeStream(chatId);
-      }
-    };
-
-    const frames: MessageEvent<string>[] = [];
-    let scheduled = false;
-    let scheduleRevision = 0;
-    const drain = (): void => {
-      scheduled = false;
-      scheduleRevision++;
-      const pending = frames.splice(0);
-      messagesToEmit = new Map();
-      try {
-        batchChatStoreUpdates(() => {
-          for (const frame of pending) processFrame(frame);
-          flushMessages();
-        });
-      } finally {
-        messagesToEmit = undefined;
-      }
-    };
-    const onFrame = (event: MessageEvent<string>): void => {
-      if (this.streams.get(chatId) !== stream) return;
-      if (stream.errorDetailDrain !== undefined && event.type !== 'error') {
-        if (event.type === 'message.start') this.closeStream(chatId);
-        return;
-      }
-      if (stream.pendingFrames !== undefined) {
-        stream.pendingFrames.push(event);
-        return;
-      }
-      frames.push(event);
-      if (event.type === 'message.finish' || event.type === 'error') {
-        drain();
-      } else if (!scheduled) {
-        scheduled = true;
-        const revision = ++scheduleRevision;
-        const scheduledDrain = (): void => {
-          if (revision === scheduleRevision) drain();
-        };
-        if (typeof requestAnimationFrame === 'function')
-          requestAnimationFrame(scheduledDrain);
-        else setTimeout(scheduledDrain, 16);
-      }
-    };
-  }
-
-  detachStream(chatId: string): void {
-    this.closeStream(chatId);
-  }
-
   resetStream(
     chatId: string,
     options?: { readonly keepTurnTiming?: boolean },
   ): void {
     this.invalidateSandboxIndexes(this.targetFor(chatId).worktreeLocalId);
-    this.closeStream(chatId);
-    this.retainedCursors.delete(chatId);
     this.openTurns.delete(chatId);
-    this.lowerCompactingStatus(chatId);
     if (options?.keepTurnTiming !== true) clearCloudTurnTiming(chatId);
   }
 
@@ -3579,168 +2917,15 @@ class CloudCanopyClientImpl implements CloudCanopyClient {
     status: 'complete' | 'failed',
     turnId?: string,
   ): void {
-    this.settleObservedTerminalStream(chatId, status, false, turnId);
-  }
-
-  /**
-   * Raise or lower the transient `compacting` status. A status frame sets it;
-   * the next delta or terminal frame the mapper ACCEPTED for the current turn,
-   * or an explicit `null`, lowers it. A frame the mapper rejected as belonging
-   * to an older turn must not touch it, and the host only hears about
-   * transitions so a chatty harness cannot spam it.
-   */
-  private applyStreamingStatus(
-    chatId: string,
-    frame: CloudWireFrame,
-    result: MapCoreFrameResult,
-  ): void {
-    const reported = result.streamingStatus;
-    const isCompacting = this.compactingChatIds.has(chatId);
-    if (reported === 'compacting') {
-      if (isCompacting) return;
-      this.compactingChatIds.add(chatId);
-      this.options.onStreamingStatus?.(chatId, 'compacting');
-      return;
-    }
-    const clears =
-      reported === null ||
-      (frame.type === 'message.delta' && result.events.length > 0) ||
-      (frame.type === 'message.finish' &&
-        result.terminalDisposition !== 'stale') ||
-      frame.type === 'error' ||
-      (frame.type === 'unparseable' && frame.event === 'message.finish');
-    if (!clears || !isCompacting) return;
-    this.lowerCompactingStatus(chatId);
-  }
-
-  /**
-   * Lower `compacting` for a chat if it is raised. Also runs when a stream is
-   * reset or settled without a finish frame, so a stale entry cannot swallow
-   * the next compaction's transition.
-   */
-  private lowerCompactingStatus(chatId: string): void {
-    if (!this.compactingChatIds.delete(chatId)) return;
-    this.options.onStreamingStatus?.(chatId, null);
-  }
-
-  private settleObservedTerminalStream(
-    chatId: string,
-    status: CloudTurnTerminalStatus,
-    drainErrorDetails = false,
-    hostTurnId?: string,
-  ): void {
     this.invalidateSandboxIndexes(this.targetFor(chatId).worktreeLocalId);
-    // A turn settled with no finish frame refreshes Files as the frame does.
     this.refreshChatFiles(chatId);
-    const terminalTurnId = this.openTurns.get(chatId)?.turnId;
-    recordCloudTurnPhase(chatId, 'terminal', { turnId: terminalTurnId });
-    this.lowerCompactingStatus(chatId);
+    recordCloudTurnPhase(chatId, 'terminal');
     this.settleTurn(chatId, status);
-    const hostStatus = status === 'cancelled' ? 'complete' : status;
-    this.options.onStreamSettled?.(chatId, hostStatus);
-    if (!drainErrorDetails && !this.retainForLiveTasks(chatId))
-      this.closeStream(chatId);
-    const reportedTurnId = terminalTurnId ?? hostTurnId;
-    if (reportedTurnId === undefined) {
-      this.options.onTurnTerminal?.(chatId, hostStatus);
+    this.options.onStreamSettled?.(chatId, status);
+    if (turnId === undefined) {
+      this.options.onTurnTerminal?.(chatId, status);
     } else {
-      this.options.onTurnTerminal?.(chatId, hostStatus, reportedTurnId);
-    }
-  }
-
-  /**
-   * Keeps a settled turn's stream open while its agent tasks still run, so
-   * their updates (a stop, a settle) keep arriving (CAN-5279). True when kept.
-   */
-  private retainForLiveTasks(chatId: string): boolean {
-    const stream = this.streams.get(chatId);
-    if (
-      stream === undefined ||
-      !hasLiveAgentTask(stream.state.agentTasks.tasks.values())
-    )
-      return false;
-    this.endLiveTaskRetention(stream);
-    stream.liveTaskRetention = setTimeout(() => {
-      stream.liveTaskRetention = undefined;
-      if (
-        this.streams.get(chatId) === stream &&
-        !this.claimedByNextTurn(chatId)
-      )
-        this.closeStream(chatId);
-    }, LIVE_TASK_STREAM_RETENTION_MS);
-    return true;
-  }
-
-  /**
-   * Folds task rows read from Core's task list into a live stream's fold, as
-   * if their upserts had arrived on it (CAN-5279), so its cards settle too.
-   */
-  private applyReconciledTasks(
-    chatId: string,
-    stream: ChatStream,
-    tasks: readonly CloudAgentTask[],
-  ): void {
-    if (this.streams.get(chatId) !== stream) return;
-    const target = this.targetFor(chatId);
-    const events = new Map<string, RemoteControlChatEventPayload>();
-    for (const task of tasks) {
-      const result = mapCoreFrame(stream.state, target, {
-        type: 'task.upsert',
-        task,
-      });
-      stream.state = result.state;
-      for (const payload of result.events)
-        events.set(payload.message.messageId, payload);
-    }
-    batchChatStoreUpdates(() => {
-      for (const payload of events.values()) this.emitChatMessage(payload);
-    });
-    this.releaseSettledTaskStream(chatId, stream);
-  }
-
-  /** Lets a retained stream go once none of its tasks is live. */
-  private releaseSettledTaskStream(chatId: string, stream: ChatStream): void {
-    if (
-      stream.liveTaskRetention === undefined ||
-      hasLiveAgentTask(stream.state.agentTasks.tasks.values())
-    )
-      return;
-    this.endLiveTaskRetention(stream);
-    if (this.streams.get(chatId) === stream && !this.claimedByNextTurn(chatId))
-      this.closeStream(chatId);
-  }
-
-  /**
-   * A send that reuses a retained stream owns it from its speculative attach:
-   * the stream then carries the new turn, so settling the old turn's tasks
-   * must not close it.
-   */
-  private claimedByNextTurn(chatId: string): boolean {
-    return (
-      this.openTurns.has(chatId) ||
-      this.streams.get(chatId)?.pendingFrames !== undefined
-    );
-  }
-
-  private endLiveTaskRetention(stream: ChatStream): void {
-    if (stream.liveTaskRetention === undefined) return;
-    clearTimeout(stream.liveTaskRetention);
-    stream.liveTaskRetention = undefined;
-  }
-
-  /** Close a chat's stream, keeping its cursor for the next attach. */
-  private closeStream(chatId: string): void {
-    const stream = this.streams.get(chatId);
-    if (!stream) return;
-    this.streams.delete(chatId);
-    this.endLiveTaskRetention(stream);
-    stream.stopReconciling?.();
-    if (stream.errorDetailDrain !== undefined)
-      clearTimeout(stream.errorDetailDrain);
-    stream.pendingFrames = undefined;
-    stream.source.close();
-    if (stream.lastEventId !== undefined) {
-      this.retainedCursors.set(chatId, stream.lastEventId);
+      this.options.onTurnTerminal?.(chatId, status, turnId);
     }
   }
 
@@ -3766,8 +2951,6 @@ class CloudCanopyClientImpl implements CloudCanopyClient {
     options: CloudStartTurnOptions = {},
   ): void {
     ensureCloudTurnTiming(chatId, 'send');
-    const retained = this.streams.get(chatId);
-    if (retained !== undefined) this.endLiveTaskRetention(retained);
     const routingKey = options.canonicalUserMessageId ?? userMessageId;
     const autoRouting =
       options.autoRouting ?? this.pendingAutoRouting.get(routingKey);
@@ -3851,13 +3034,7 @@ class CloudCanopyClientImpl implements CloudCanopyClient {
   }
 
   isTurnActive(chatId: string): boolean {
-    const stream = this.streams.get(chatId);
-    return (
-      this.openTurns.has(chatId) ||
-      (stream?.resumedFromCursor === true &&
-        stream.errorDetailDrain === undefined &&
-        stream.liveTaskRetention === undefined)
-    );
+    return this.openTurns.has(chatId);
   }
 
   /** Close the chat's open turn timer, if the send path opened one. */
@@ -3895,58 +3072,10 @@ class CloudCanopyClientImpl implements CloudCanopyClient {
   }
 
   emitChatMessage(payload: RemoteControlChatEventPayload): void {
-    const message = payload.message;
-    const turn =
-      this.openTurns.get(payload.chatId) ??
-      this.settledTurns.get(payload.chatId)?.turn;
-    if (
-      (message.errorCode === 'no_billing_source' ||
-        message.errorCode === 'HARNESS_GATEWAY_NO_BILLING_SOURCE') &&
-      turn?.turnId !== undefined &&
-      turn.hadAgentActivity !== true &&
-      message.sourceKey === turn.turnId
-    ) {
-      payload = {
-        ...payload,
-        message: {
-          ...message,
-          parts: [
-            ...(message.parts ?? []),
-            {
-              kind: 'text',
-              data: {
-                text: '',
-                composerRefusal: {
-                  code: 'no_billing_source',
-                  userMessageId: turn.userMessageId,
-                },
-                errorText:
-                  message.errorCode === 'HARNESS_GATEWAY_NO_BILLING_SOURCE'
-                    ? message.text
-                    : (message.errorMessage ?? ''),
-              },
-            },
-          ],
-        },
-      };
-    }
     const occurredAt = new Date().toISOString();
     for (const handler of this.chatHandlers) {
       handler({ ...payload, occurredAt });
     }
-  }
-
-  exportStreamCursors(): ReadonlyMap<string, string | undefined> {
-    const cursors = new Map<string, string | undefined>();
-    for (const [chatId, stream] of this.streams) {
-      // A speculative attach is not an accepted live turn for archive rollback
-      // or bootstrap to resume. The send continuation owns its acceptance.
-      if (stream.pendingFrames !== undefined) continue;
-      // Nor is a stream kept open after its turn only for task updates.
-      if (stream.liveTaskRetention !== undefined) continue;
-      cursors.set(chatId, stream.lastEventId);
-    }
-    return cursors;
   }
 
   dispose(): void {
@@ -3954,12 +3083,8 @@ class CloudCanopyClientImpl implements CloudCanopyClient {
     this.sandboxIndexes.clear();
     this.selectedSandboxRoots.clear();
     this.repositoryRootLists.clear();
-    for (const chatId of [...this.streams.keys()]) {
-      this.detachStream(chatId);
-    }
-    // Open turns are NOT settled here: a rebuild re-attaches their streams on
-    // the next client, and a synthetic "completed" for a turn still running
-    // would tell the user it finished.
+    // Open turns are NOT settled here: a synthetic "completed" for a turn
+    // still running would tell the user it finished.
     this.openTurns.clear();
     this.pendingAutoRouting.clear();
     this.settledTurns.clear();
@@ -3971,6 +3096,7 @@ const DELIVERABLE_TEXT_PREVIEW_MAX_BYTES = 1024 * 1024;
 
 async function readDeliverablePreview(
   file: CloudDeliverableFile,
+  webCore: WebCoreConnection | null,
 ): Promise<string> {
   if (
     file.sizeBytes > DELIVERABLE_TEXT_PREVIEW_MAX_BYTES ||
@@ -3979,7 +3105,7 @@ async function readDeliverablePreview(
     return 'Binary deliverable. Use Download to save this file.';
   }
   const response = await fetchBackendUrl(
-    `/cloud/chats/${encodeURIComponent(file.chatId)}/deliverables/${encodeURIComponent(file.deliverableId)}/content`,
+    await cloudDeliverableContentPath(file.chatId, file.deliverableId, webCore),
     { cache: 'no-store' },
   );
   if (!response.ok) throw new Error('cloud: deliverable preview unavailable');

@@ -108,7 +108,7 @@ export interface CloudArchivedPageProps {
     items: readonly { kind: ItemKind; externalId: string }[],
   ) => Promise<void>;
   /**
-   * With `canopy-web-core-client` on, the connection to list and change
+   * With the web core client on, the connection to list and change
    * items over, or null while it connects; omitted, the routes serve them.
    */
   readonly webCore?: WebCoreConnection | null;

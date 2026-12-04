@@ -2,9 +2,10 @@
 import { act } from 'react';
 import { createRoot } from 'react-dom/client';
 import type { createConversationHostBindingResource as CreateResource } from '@/lib/cloud-client/session-v2/host-binding';
+import type { ConversationQueueRoute } from '@/lib/cloud-client/session-v2/store';
 
-// With `canopy-web-core-client` on, a background chat bound only to learn its
-// protocol stops at a v2 discovery answer, with no snapshot fetch (CAN-6092).
+// With the web core client on, a background chat bound only to learn its
+// protocol stops once a v2 session is known, with no snapshot read (CAN-6092).
 // Its binding moves from discovery-only to full in place: rebuilding it would
 // reject the chat's binding waiters, or close a full binding mid-start.
 
@@ -68,6 +69,14 @@ import { WebCoreCloudChatsContext } from '../web-core-cloud-chat-thread';
   globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }
 ).IS_REACT_ACT_ENVIRONMENT = true;
 
+/** Never called here: these bindings send nothing. */
+const QUEUE_ROUTE: ConversationQueueRoute = {
+  send: () => Promise.reject(new Error('No send here')),
+  command: () => Promise.reject(new Error('No command here')),
+  editHold: () => Promise.reject(new Error('No hold here')),
+  releaseHold: () => Promise.resolve(),
+};
+
 const IDENTITY = {
   accountKey: 'acct',
   authGeneration: 'g1',
@@ -95,6 +104,7 @@ describe('discovery-only background bindings (CAN-6092)', () => {
             bindings={[IDENTITY]}
             discoveryOnlyChatIds={new Set(discoveryOnly)}
             onDiscoveredV2={noop}
+            queueRoute={QUEUE_ROUTE}
             client={null}
             userMessageIdFor={noop}
             onSnapshot={noop}
@@ -111,7 +121,7 @@ describe('discovery-only background bindings (CAN-6092)', () => {
 
     await render(['cloud:chat-1']); // a background chat of unknown protocol
     expect(lastOptions?.discoveryOnlyIfV2?.()).toBe(true);
-    lastOptions?.onDiscoveredV2?.(); // discovery answered v2: it stopped
+    lastOptions?.onDiscoveredV2?.(); // its session is v2: it stopped
     await render([]); // opened, or a command awaits its binding
     expect(lastOptions?.discoveryOnlyIfV2?.()).toBe(false);
     expect(opened).toEqual(['cloud:chat-1']); // reopened, now in full
@@ -124,16 +134,13 @@ describe('discovery-only background bindings (CAN-6092)', () => {
     await act(async () => root.unmount());
   });
 
-  // CAN-6744: the listing names each chat's protocol. A background row binds
-  // a listed v1 as listed; a chat open when it binds confirms one by
-  // discovery. A listed v2 always binds as listed, and its reads confirm it.
-  it('passes a listed v1 session only to a background row, and a listed v2 to every chat', async () => {
+  // CAN-6744: the listing names each chat's protocol, and every chat binds
+  // it as listed until its thread names a session: there is no REST
+  // discovery to confirm it (CAN-6924).
+  it('passes the listed session, v1 or v2, to every chat (CAN-6924)', async () => {
     const noop = (): undefined => undefined;
     const continueSession = (): Promise<void> => Promise.resolve();
-    const listedOf = async (
-      protocolVersion: 1 | 2,
-      background: boolean,
-    ): Promise<unknown> => {
+    const listedOf = async (protocolVersion: 1 | 2): Promise<unknown> => {
       const root = createRoot(document.createElement('div'));
       await act(async () => {
         root.render(
@@ -144,7 +151,7 @@ describe('discovery-only background bindings (CAN-6092)', () => {
                 listedSession: { sessionId: 'session-1', protocolVersion },
               },
             ]}
-            backgroundChatIds={new Set(background ? ['cloud:chat-1'] : [])}
+            queueRoute={QUEUE_ROUTE}
             client={null}
             userMessageIdFor={noop}
             onSnapshot={noop}
@@ -162,15 +169,10 @@ describe('discovery-only background bindings (CAN-6092)', () => {
       await act(async () => root.unmount());
       return listed;
     };
-    expect(await listedOf(1, true)).toEqual({
-      sessionId: 'session-1',
-      protocolVersion: 1,
-    });
-    expect(await listedOf(1, false)).toBeUndefined();
-    for (const background of [true, false])
-      expect(await listedOf(2, background)).toEqual({
+    for (const protocolVersion of [1, 2] as const)
+      expect(await listedOf(protocolVersion)).toEqual({
         sessionId: 'session-1',
-        protocolVersion: 2,
+        protocolVersion,
       });
   });
 
@@ -218,6 +220,7 @@ describe('discovery-only background bindings (CAN-6092)', () => {
             <CloudConversationBindings
               bindings={[{ ...IDENTITY, sharedRecipient: shared }]}
               bindFromWebCoreThreads
+              queueRoute={QUEUE_ROUTE}
               client={null}
               userMessageIdFor={noop}
               onSnapshot={noop}
@@ -306,16 +309,8 @@ describe('discovery-only background bindings (CAN-6092)', () => {
         },
         legacyAdapter: adapter('v1'),
         conversationV2Adapter: adapter('v2'),
-        createTransport: () => ({
-          discover: async (
-            _chatId: string,
-            beforeBind?: (metadata: unknown) => Promise<void>,
-          ) => {
-            await beforeBind?.({ sessionId: 'session-1', protocolVersion });
-            return { chatId: 'chat-1', protocolVersion, bindingGeneration: 1 };
-          },
-          invalidate: () => undefined,
-        }),
+        queueRoute: QUEUE_ROUTE,
+        listedSession: () => ({ sessionId: 'session-1', protocolVersion }),
         ...(discoveryOnly === undefined
           ? {}
           : {
@@ -335,7 +330,7 @@ describe('discovery-only background bindings (CAN-6092)', () => {
       const discoveryOnly = { value: true };
       const { resource, started, discoveredV2 } = resourceFor(2, discoveryOnly);
       await resource.open();
-      expect(started).toEqual([]); // no adapter, no snapshot fetch
+      expect(started).toEqual([]); // no adapter, no snapshot read
       expect(discoveredV2).toHaveLength(1);
       expect(resource.getSnapshot().hostStatus).toBe('closed');
       discoveryOnly.value = false;

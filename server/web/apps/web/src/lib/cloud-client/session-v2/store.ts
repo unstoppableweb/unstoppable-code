@@ -20,18 +20,15 @@ import type {
   QueuedTurnEditHoldReceipt,
 } from '@/lib/cloud/conversation-v2-wire';
 import {
-  CONVERSATION_STREAM_CONNECTING,
-  CONVERSATION_STREAM_OPEN,
   ConversationTransportError,
   conversationRequestBound,
   awaitingQueueRead,
   type ConversationBinding,
+  type ConversationRead,
   type ConversationResult,
-  type ConversationStreamFrame,
   type ConversationTransportSendInput,
   type QueueRead,
 } from '../transport/conversation-v2-transport-contract';
-import { type ConversationV2Transport } from '../transport/conversation-v2-transport';
 import {
   CONVERSATION_V2_PERSISTENCE_REVOKED,
   type ConversationV2CacheRecord,
@@ -50,6 +47,7 @@ import {
 } from './reducer';
 import type {
   ConversationV2Event,
+  ConversationV2SnapshotError,
   ConversationV2State,
   QuarantinedLegacyDelivery,
 } from './types';
@@ -58,6 +56,12 @@ type NewConversationSendInput = Omit<
   ConversationSendInput,
   'clientRequestId' | 'retryUncertain' | 'deliveryRetry'
 > & { readonly requestId?: string };
+
+/**
+ * Online, the chat's conversation did not load: a failed read, or a chat
+ * whose thread names no session in time (CAN-6924). Read again on backoff.
+ */
+export const CONVERSATION_NOT_LOADED = "Messages didn't load.";
 
 const PERSIST_COALESCE_MS = 250;
 const PERSIST_RETRY_BASE_MS = 250;
@@ -70,8 +74,6 @@ const PERSIST_RETRY_MAX_MS = 8_000;
 const REBOUND_DURABILITY_WAIT_MS = 5_000;
 const SNAPSHOT_RETRY_BASE_MS = 250;
 const SNAPSHOT_RETRY_MAX_MS = 8_000;
-const ATTACH_RETRY_BASE_MS = 250;
-const ATTACH_RETRY_MAX_MS = 8_000;
 
 export class ConversationCommandRecoveredError extends Error {
   readonly name = 'ConversationCommandRecoveredError';
@@ -96,26 +98,23 @@ export class ConversationCommandRecoveredError extends Error {
 }
 
 /**
- * Another route for sends, queued-turn commands and edit holds: the web core
- * with `canopy-web-core-client` on (CAN-6092). Each method answers null when
- * REST serves the call. A command that finds the queue moved throws
- * `ConversationCommandRecoveredError`; the store then reads the queue again.
+ * The route for sends, queued-turn commands and edit holds: the web core
+ * (CAN-6092), with no REST fallback (CAN-6924). A command that finds the
+ * queue moved throws `ConversationCommandRecoveredError`; the store then
+ * reads the queue again.
  */
 export interface ConversationQueueRoute {
-  /**
-   * A send's answer as the REST send's, rebound when another session took it.
-   * Null, now or once its wait settles (CAN-7248), when REST serves it.
-   */
+  /** A send's answer, rebound when another session took it. */
   send(request: {
     readonly binding: ConversationBinding;
     readonly input: ConversationTransportSendInput;
-  }): Promise<ConversationResult<ConversationSendReceipt> | null> | null;
+  }): Promise<ConversationResult<ConversationSendReceipt>>;
   command(request: {
     readonly binding: ConversationBinding;
     readonly turnId: string;
     readonly operation: 'edit' | 'cancel' | 'promote';
     readonly input: ConversationCommandInput;
-  }): Promise<void> | null;
+  }): Promise<void>;
   editHold(request: {
     readonly binding: ConversationBinding;
     readonly turnId: string;
@@ -124,14 +123,14 @@ export interface ConversationQueueRoute {
       QueuedTurnEditHoldInput,
       { readonly operation: 'release' }
     >;
-  }): Promise<QueuedTurnEditHoldReceipt> | null;
+  }): Promise<QueuedTurnEditHoldReceipt>;
   releaseHold(request: {
     readonly binding: ConversationBinding;
     readonly turnId: string;
     readonly holdId: string;
     /** Released as the page hides: the request must outlive the page. */
     readonly keepalive?: boolean;
-  }): Promise<void> | null;
+  }): Promise<void>;
 }
 
 export interface ConversationV2Store {
@@ -158,6 +157,9 @@ export interface ConversationV2Store {
     input: ConversationCommandInput,
   ): Promise<void>;
   loadOlder(): Promise<void>;
+  /** Why the last older page failed to read; null once one reads (CAN-6924). */
+  getOlderPageError(): ConversationV2SnapshotError | null;
+  dismissOlderPageError(): void;
   /** Folds task rows read from Core's task list (CAN-5279 reconciliation). */
   applyAgentTasks(tasks: readonly CloudAgentTask[]): void;
   /** Retires accepted sends whose message the web core transcript holds (CAN-6509). */
@@ -169,6 +171,8 @@ export interface ConversationV2Store {
    * with `work`, only when the state does not show it (CAN-6746).
    */
   readWebCoreChange(work?: CloudChatAgentWork): void;
+  /** Reads a failed snapshot again now, not on its backoff (CAN-6924). */
+  retrySnapshot(): void;
   /**
    * Whether a rebind now strands nothing: nothing posting or continuing, no
    * edit open, and a durable outbox; `whenReadyForHandover` waits for it.
@@ -196,30 +200,21 @@ export interface ConversationV2WebCoreSession {
 export interface ConversationV2StoreOptions {
   readonly isAccountAuthorized?: () => boolean;
   readonly binding: ConversationBinding;
-  readonly transport: ConversationV2Transport;
-  /**
-   * A snapshot read, where it does not come from the transport: the web core
-   * thread's, falling back to REST (CAN-6863). History pages stay on the
-   * transport.
-   */
-  readonly readSnapshot?: (
-    binding: ConversationBinding,
-  ) => ReturnType<ConversationV2Transport['snapshot']>;
-  /** An older history page, where it does not come from the transport (CAN-6924). */
-  readonly readOlder?: (
+  /** A snapshot read: the web core thread's, or paged over it (CAN-6863, CAN-6924). */
+  readonly readSnapshot: (binding: ConversationBinding) => ConversationRead;
+  /** An older history page over the web core (CAN-6924). */
+  readonly readOlder: (
     binding: ConversationBinding,
     cursor: string,
-  ) => ReturnType<ConversationV2Transport['snapshot']>;
+  ) => ConversationRead;
   readonly persistence: ConversationV2Persistence;
   readonly accountKey: string;
   readonly authGeneration: string;
   /** Only recipient bindings may interpret a snapshot 404 as revoked access. */
   readonly notFoundMeansRevoked?: boolean;
   readonly quarantinedLegacyDeliveries?: readonly QuarantinedLegacyDelivery[];
-  /** Observes the store's existing, binding-fenced stream; it never attaches. */
-  readonly onStreamFrame?: (frame: ConversationStreamFrame) => void;
   readonly onTurnAccepted?: (receipt: ConversationSendReceipt) => void;
-  readonly queueRoute?: ConversationQueueRoute;
+  readonly queueRoute: ConversationQueueRoute;
   /**
    * How long a queued message's command waits before the queue is read
    * again while it is still pending (CAN-7196). Defaults to the request
@@ -240,19 +235,16 @@ export interface ConversationV2StoreOptions {
    */
   readonly onSessionRebound?: () => void;
   /**
-   * Web core mode (CAN-6509, flag on): the binding is a session the chat's
-   * web core thread named. The store reads snapshots as ever but attaches
-   * no stream: the thread's events stand in for it, and a runtime change
-   * they report re-reads the snapshot, which the stream would have updated.
+   * Web core mode (CAN-6509): the binding is a session the chat's web core
+   * thread named. The thread's events stand in for a stream, and a runtime
+   * change they report re-reads the snapshot.
    */
   readonly webCore?: { readonly session: ConversationV2WebCoreSession | null };
-  /** No REST stream attaches: the web core thread takes the chat (CAN-6509, CAN-7248). */
-  readonly holdAttach?: true;
   /**
    * The first snapshot, already read while the account generation activated
    * (CAN-6863). It stands in for the first read and installs like one.
    */
-  readonly firstSnapshot?: ReturnType<ConversationV2Transport['snapshot']>;
+  readonly firstSnapshot?: ConversationRead;
   readonly now?: () => number;
   readonly uuid?: () => string;
   readonly recoveryBufferLimit?: number;
@@ -448,9 +440,9 @@ class ConversationV2StoreImpl implements ConversationV2Store {
   private readonly handoverWaiters = new Set<() => void>();
   private readonly snapshotRequests = new Map<number, Promise<void>>();
   private lastRecoveryGenerationStarted = 0;
+  private olderPageError: ConversationV2SnapshotError | null = null;
   private persistenceRetryAttempts = 0;
   private snapshotRetryAttempts = 0;
-  private attachmentRetryAttempts = 0;
   private postRunning = false;
   private webCoreSession: ConversationV2WebCoreSession | null = null;
   private webCoreStarted = false;
@@ -468,13 +460,11 @@ class ConversationV2StoreImpl implements ConversationV2Store {
   private persistTimer: ReturnType<typeof setTimeout> | null = null;
   private persistenceRetryTimer: ReturnType<typeof setTimeout> | null = null;
   private snapshotRetryTimer: ReturnType<typeof setTimeout> | null = null;
-  private attachmentRetryTimer: ReturnType<typeof setTimeout> | null = null;
   private deliveryRetryTimer: {
     readonly clientRequestId: string;
     readonly nextAttemptAtMs: number;
     readonly handle: ReturnType<typeof setTimeout>;
   } | null = null;
-  private attachmentCleanup: (() => void) | null = null;
   private readonly editHolds = new Set<QueuedEditHoldClient>();
   private editHoldListeners = false;
   private readonly checkEditHolds = (): void => {
@@ -811,6 +801,20 @@ class ConversationV2StoreImpl implements ConversationV2Store {
     if (changed) this.readWebCoreChange();
   }
 
+  /** Reads a failed snapshot again now, not on its backoff (CAN-6924). */
+  retrySnapshot(): void {
+    if (
+      this.disposed ||
+      this.revoked ||
+      this.state.snapshotError?.retryable !== true
+    )
+      return;
+    this.cancelSnapshotRetry();
+    // As the automatic retry does, so a recovery read starts again too.
+    this.lastRecoveryGenerationStarted = 0;
+    this.commit({ type: 'snapshot.retry', binding: this.state.binding });
+  }
+
   readWebCoreChange(work?: CloudChatAgentWork): void {
     if (this.options.webCore === undefined) return;
     if (!this.webCoreStarted) {
@@ -987,22 +991,12 @@ class ConversationV2StoreImpl implements ConversationV2Store {
         | { operation: 'renew'; holdId: string },
     ) => {
       try {
-        const routed = this.options.queueRoute?.editHold({
+        return await this.options.queueRoute.editHold({
           binding,
           turnId,
           stateVersion: this.state.stateVersion,
           input,
         });
-        if (routed) return await routed;
-        const result = await this.options.transport.editHold(
-          binding.chatId,
-          binding,
-          turnId,
-          input,
-        );
-        if (!('holdId' in result.value))
-          throw new Error('Unreadable queued edit hold');
-        return result.value;
       } catch (error) {
         if (
           error instanceof ConversationTransportError &&
@@ -1027,21 +1021,16 @@ class ConversationV2StoreImpl implements ConversationV2Store {
     const client = createQueuedEditHoldClient({
       acquire: () => request({ operation: 'acquire', clientKey }),
       renew: (holdId) => request({ operation: 'renew', holdId }),
-      release: (holdId) =>
-        (this.revoked || this.options.isAccountAuthorized?.() === false
-          ? null
-          : this.options.queueRoute?.releaseHold({
-              binding,
-              turnId,
-              holdId,
-              keepalive: this.keepaliveRelease,
-            })) ??
-        this.options.transport.releaseCapturedEditHold(
+      release: async (holdId) => {
+        if (this.revoked || this.options.isAccountAuthorized?.() === false)
+          return;
+        await this.options.queueRoute.releaseHold({
           binding,
           turnId,
           holdId,
-          () => !this.revoked && this.options.isAccountAuthorized?.() !== false,
-        ),
+          keepalive: this.keepaliveRelease,
+        });
+      },
       onLost: () => {
         if (
           !this.disposed &&
@@ -1105,19 +1094,12 @@ class ConversationV2StoreImpl implements ConversationV2Store {
         conversationRequestBound(operation).timeoutMs,
     );
     try {
-      await (this.options.queueRoute?.command({
+      await this.options.queueRoute.command({
         binding,
         turnId,
         operation,
         input,
-      }) ??
-        this.options.transport.command(
-          binding.chatId,
-          binding,
-          turnId,
-          operation,
-          input,
-        ));
+      });
       clearTimeout(deadline);
     } catch (error) {
       clearTimeout(deadline);
@@ -1173,23 +1155,48 @@ class ConversationV2StoreImpl implements ConversationV2Store {
     ) {
       return;
     }
-    const result = await (this.options.readOlder === undefined
-      ? this.options.transport.snapshot(binding.chatId, binding, cursor)
-      : this.options.readOlder(binding, cursor));
-    if (
-      this.disposed ||
-      this.revoked ||
-      !isSameBinding(binding, this.state.binding) ||
-      this.state.historyCursor !== cursor ||
-      isSnapshot(result.value)
-    ) {
+    const current = (): boolean =>
+      !this.disposed &&
+      !this.revoked &&
+      isSameBinding(binding, this.state.binding) &&
+      this.state.historyCursor === cursor;
+    let result: Awaited<ConversationRead>;
+    try {
+      result = await this.options.readOlder(binding, cursor);
+    } catch (error) {
+      // Kept apart from the snapshot's: the transcript and composer stay as
+      // they are, and reading the same cursor again retries it (CAN-6924).
+      if (current()) {
+        this.olderPageError = {
+          // Only a typed failure's copy is shown; anything else is generic.
+          message:
+            error instanceof ConversationTransportError
+              ? error.message
+              : CONVERSATION_NOT_LOADED,
+          retryable:
+            !(error instanceof ConversationTransportError) || error.retryable,
+        };
+        this.emit();
+      }
       return;
     }
+    if (!current() || isSnapshot(result.value)) return;
+    this.dismissOlderPageError();
     this.commit({
       type: 'history.install',
       binding: result.binding,
       page: result.value,
     });
+  }
+
+  getOlderPageError(): ConversationV2SnapshotError | null {
+    return this.olderPageError;
+  }
+
+  dismissOlderPageError(): void {
+    if (this.olderPageError === null) return;
+    this.olderPageError = null;
+    this.emit();
   }
 
   async replaceBinding(
@@ -1203,16 +1210,13 @@ class ConversationV2StoreImpl implements ConversationV2Store {
     )
       return;
     this.releaseEditHolds();
-    this.detach();
     this.cancelPersistenceRetry();
     this.cancelSnapshotRetry();
-    this.cancelAttachmentRetry();
     this.cancelDeliveryRetry();
     this.preflightClientRequestId = null;
     this.inFlightClientRequestId = null;
     this.lastRecoveryGenerationStarted = 0;
     this.snapshotRetryAttempts = 0;
-    this.attachmentRetryAttempts = 0;
     this.bindingParentEpoch = this.durableBindingEpoch;
     this.bindingEpoch = crypto.randomUUID();
     const next = reduceConversationV2(this.state, {
@@ -1307,9 +1311,7 @@ class ConversationV2StoreImpl implements ConversationV2Store {
     this.releaseEditHolds();
     this.cancelPersistenceRetry();
     this.cancelSnapshotRetry();
-    this.cancelAttachmentRetry();
     this.cancelDeliveryRetry();
-    this.detach();
     this.preflightClientRequestId = null;
     this.inFlightClientRequestId = null;
     this.releaseDurabilityWaiters();
@@ -1323,13 +1325,10 @@ class ConversationV2StoreImpl implements ConversationV2Store {
     this.cancelPersist();
     this.cancelPersistenceRetry();
     this.cancelSnapshotRetry();
-    this.cancelAttachmentRetry();
     this.cancelDeliveryRetry();
     this.preflightClientRequestId = null;
     this.inFlightClientRequestId = null;
     this.releaseDurabilityWaiters();
-    this.detach();
-    this.options.transport.invalidate();
     this.state = {
       ...this.state,
       status: 'revoked',
@@ -1448,13 +1447,6 @@ class ConversationV2StoreImpl implements ConversationV2Store {
       );
     }
     for (const effect of deriveConversationV2Effects(this.state, nowMs)) {
-      // The web core thread's events stand in for the REST stream.
-      if (
-        (this.options.webCore !== undefined ||
-          this.options.holdAttach === true) &&
-        effect.type === 'attach'
-      )
-        continue;
       if (effect.type === 'snapshot') {
         void this.requestSnapshot(this.state.binding);
       } else if (
@@ -1478,10 +1470,6 @@ class ConversationV2StoreImpl implements ConversationV2Store {
         });
         if (this.state === previousState) continue;
         void this.continueSession(binding, effect.sourceSessionId);
-      } else if (effect.type === 'attach') {
-        if (this.attachmentRetryTimer === null) {
-          this.attach(effect.streamResume);
-        }
       }
     }
   }
@@ -1572,8 +1560,10 @@ class ConversationV2StoreImpl implements ConversationV2Store {
       this.revoked ||
       !isSameBinding(binding, this.state.binding);
     let done = false;
-    let markShown: () => void = () => undefined;
-    const shown = new Promise<void>((resolve) => {
+    /** A read refused for good (one message too large): no read will do. */
+    let refused = false;
+    let markShown: (installed: boolean) => void = () => undefined;
+    const shown = new Promise<boolean>((resolve) => {
       markShown = resolve;
     });
     const readOnceNow = async (): Promise<boolean> => {
@@ -1586,14 +1576,15 @@ class ConversationV2StoreImpl implements ConversationV2Store {
           await out;
           continue;
         }
-        const read =
-          this.options.readSnapshot === undefined
-            ? this.options.transport.snapshot(binding.chatId, binding)
-            : this.options.readSnapshot(binding);
+        const read = this.options.readSnapshot(binding);
         await this.requestSnapshot(binding, undefined, read);
         return read.then(
           (result) => isSnapshot(result.value),
-          () => false,
+          (error: unknown) => {
+            refused =
+              error instanceof ConversationTransportError && !error.retryable;
+            return false;
+          },
         );
       }
     };
@@ -1602,9 +1593,11 @@ class ConversationV2StoreImpl implements ConversationV2Store {
       if (done) return Promise.resolve(true);
       running ??= readOnceNow().then((installed) => {
         running = null;
-        if (installed) {
+        // Refused for good, the reads stop and the entry is let go, still
+        // unconfirmed, rather than checked forever.
+        if (installed || refused) {
           done = true;
-          markShown();
+          markShown(installed);
         }
         return installed;
       });
@@ -1632,7 +1625,7 @@ class ConversationV2StoreImpl implements ConversationV2Store {
   private requestSnapshot(
     binding: ConversationBinding,
     installAfter?: Promise<void>,
-    prefetched?: ReturnType<ConversationV2Transport['snapshot']>,
+    prefetched?: ConversationRead,
   ): Promise<void> {
     const key = binding.bindingGeneration;
     const existing = this.snapshotRequests.get(key);
@@ -1701,14 +1694,10 @@ class ConversationV2StoreImpl implements ConversationV2Store {
     binding: ConversationBinding,
     asked: SnapshotRequestState,
     installAfter?: Promise<void>,
-    prefetched?: ReturnType<ConversationV2Transport['snapshot']>,
+    prefetched?: ConversationRead,
   ): Promise<void> {
     try {
-      const answer =
-        prefetched ??
-        (this.options.readSnapshot === undefined
-          ? this.options.transport.snapshot(binding.chatId, binding)
-          : this.options.readSnapshot(binding));
+      const answer = prefetched ?? this.options.readSnapshot(binding);
       if (installAfter !== undefined) {
         // Handled below, after the cache, like an answer.
         answer.catch(() => undefined);
@@ -1775,134 +1764,14 @@ class ConversationV2StoreImpl implements ConversationV2Store {
       this.commit({
         type: 'snapshot.failed',
         binding,
+        // Only a typed failure's copy is shown; anything else is generic.
         message:
-          error instanceof Error
+          error instanceof ConversationTransportError
             ? error.message
-            : 'Conversation snapshot failed',
+            : CONVERSATION_NOT_LOADED,
         retryable,
       });
     }
-  }
-
-  private attach(streamResume: string): void {
-    if (
-      this.attachmentCleanup !== null ||
-      this.state.attachment !== 'detached' ||
-      this.disposed ||
-      this.revoked
-    ) {
-      return;
-    }
-    const binding = this.state.binding;
-    this.commit({ type: 'attachment.attaching', binding });
-    try {
-      this.attachmentCleanup = this.options.transport.attach(
-        binding.chatId,
-        binding,
-        streamResume,
-        {
-          onFrame: (frame) => {
-            if (
-              !this.disposed &&
-              !this.revoked &&
-              isSameBinding(binding, this.state.binding)
-            ) {
-              this.attachmentRetryAttempts = 0;
-              this.commit({ type: 'stream.frame', frame });
-              try {
-                this.options.onStreamFrame?.(frame);
-              } catch {
-                // Host observers cannot disrupt canonical conversation state.
-              }
-            }
-          },
-          onRecoveryRequired: (result) => {
-            if (
-              !this.disposed &&
-              !this.revoked &&
-              isSameBinding(binding, this.state.binding)
-            ) {
-              this.attachmentRetryAttempts = 0;
-              this.commit({
-                type: 'recovery.required',
-                binding: result.binding,
-              });
-            }
-          },
-          onOpenChange: (open) => {
-            if (
-              this.disposed ||
-              this.revoked ||
-              !isSameBinding(binding, this.state.binding)
-            )
-              return;
-            try {
-              this.options.onStreamFrame?.({
-                binding,
-                event: open
-                  ? CONVERSATION_STREAM_OPEN
-                  : CONVERSATION_STREAM_CONNECTING,
-                payload: null,
-              });
-            } catch {
-              // Host observers cannot disrupt canonical conversation state.
-            }
-          },
-          onError: () => {
-            if (
-              this.disposed ||
-              this.revoked ||
-              !isSameBinding(binding, this.state.binding)
-            ) {
-              return;
-            }
-            this.detach();
-            this.emit();
-            this.scheduleAttachmentRecovery(binding);
-          },
-        },
-      );
-      this.commit({ type: 'attachment.attached', binding });
-    } catch {
-      this.detach();
-      this.emit();
-      this.scheduleAttachmentRecovery(binding);
-    }
-  }
-
-  private detach(): void {
-    this.attachmentCleanup?.();
-    this.attachmentCleanup = null;
-    if (this.state.attachment !== 'detached') {
-      this.state = { ...this.state, attachment: 'detached' };
-    }
-  }
-
-  private scheduleAttachmentRecovery(binding: ConversationBinding): void {
-    if (this.attachmentRetryTimer !== null) return;
-    const delayMs = Math.min(
-      ATTACH_RETRY_BASE_MS * 2 ** Math.min(this.attachmentRetryAttempts, 30),
-      ATTACH_RETRY_MAX_MS,
-    );
-    this.attachmentRetryAttempts += 1;
-    this.attachmentRetryTimer = setTimeout(() => {
-      this.attachmentRetryTimer = null;
-      if (
-        this.disposed ||
-        this.revoked ||
-        !isSameBinding(binding, this.state.binding) ||
-        this.state.attachment !== 'detached'
-      ) {
-        return;
-      }
-      this.commit({ type: 'recovery.required', binding });
-    }, delayMs);
-  }
-
-  private cancelAttachmentRetry(): void {
-    if (this.attachmentRetryTimer === null) return;
-    clearTimeout(this.attachmentRetryTimer);
-    this.attachmentRetryTimer = null;
   }
 
   private scheduleSnapshotRetry(binding: ConversationBinding): void {
@@ -2004,12 +1873,7 @@ class ConversationV2StoreImpl implements ConversationV2Store {
         durableInput.deliveryRetry === true
           ? { ...durableInput, deliveryRetry: true }
           : durableInput;
-      const result =
-        (await this.options.queueRoute?.send({
-          binding,
-          input,
-        })) ??
-        (await this.options.transport.send(binding.chatId, binding, input));
+      const result = await this.options.queueRoute.send({ binding, input });
       if (
         this.disposed ||
         this.revoked ||

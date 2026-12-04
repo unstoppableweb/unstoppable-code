@@ -1,9 +1,10 @@
 // ---------------------------------------------------------------------------
-// Background cloud chats with `canopy-web-core-client` on (CAN-6092).
+// Background cloud chats with the web core client on (CAN-6092).
 //
 // A REST conversation binding not bound from its web core thread (CAN-6509)
-// holds an `/events/stream`, so binding every listed chat would hold one per
-// chat and starve the web core's lease requests on the shared connection.
+// once held the legacy event stream (removed in CAN-6924), so binding every
+// listed chat held one per chat and starved the web core's lease requests on
+// the shared connection.
 // With the flag on, only open chats, chats with a live reply, a send or a
 // delivery in flight, and chats not known as v2 keep a binding; a turn Core
 // reports running holds none by itself (CAN-6772). A background chat's rail
@@ -259,18 +260,15 @@ export function parkedWorkReads(input: {
 
 /**
  * The chats the rail marks as working. `bound` null: the flag is off or the
- * listing is not known, so every bootstrap mark stands.
+ * listing is not known, so none is marked here.
  */
 export function webCoreStreamingChatIds(
   bound: ReadonlySet<string> | null,
   activeTaskChatIds: readonly string[],
-  bootstrapActiveChatIds: readonly string[],
   threadRunningChatIds: Iterable<string> = [],
 ): string[] {
-  if (bound === null) return [...bootstrapActiveChatIds];
+  if (bound === null) return [];
   return [
-    // An unbound chat's bootstrap mark never settles: its task does.
-    ...bootstrapActiveChatIds.filter((chatId) => bound.has(chatId)),
     // A task marks its worktree while any of its chats runs, bound or not.
     ...activeTaskChatIds,
     // An open chat's thread says so with no REST stream (CAN-6509).

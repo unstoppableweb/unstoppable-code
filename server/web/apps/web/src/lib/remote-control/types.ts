@@ -611,6 +611,8 @@ export interface RemoteControlChatInputDeliveryPayload extends RemoteControlChat
   rowRevision: number;
   action: import('@canopy/protocol/remote-control/shell').ChatInputDeliveryAction;
   text?: string;
+  /** The editor's session, to a host on protocol 31 or later (CAN-8815). */
+  editToken?: string;
 }
 
 export interface RemoteControlChatQueueEditPayload extends RemoteControlChatQueueEntryPayload {

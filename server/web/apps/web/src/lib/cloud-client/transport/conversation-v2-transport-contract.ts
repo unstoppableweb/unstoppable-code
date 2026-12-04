@@ -1,10 +1,11 @@
-/** The conversation v2 transport's contract: bindings, results, frames, errors. */
+/** The conversation v2 binding's contract: bindings, results, frames, errors. */
 import type {
   ConversationChangedEvent,
   ConversationCoreError,
   ConversationDiscoveryMetadata,
-  ConversationRecoveryRequired,
+  ConversationHistoryPage,
   ConversationSendInput,
+  ConversationSnapshot,
 } from '@/lib/cloud/conversation-v2-wire';
 
 export type ConversationAdapterKind = 'legacy' | 'conversation-v2';
@@ -25,6 +26,11 @@ export interface ConversationResult<T> {
    */
   readonly rebound?: true;
 }
+
+/** A read of the conversation: the snapshot, or an older history page. */
+export type ConversationRead = Promise<
+  ConversationResult<ConversationSnapshot | ConversationHistoryPage>
+>;
 
 export type ConversationTransportSendInput = ConversationSendInput & {
   readonly requestId?: string;
@@ -54,8 +60,11 @@ export const CONVERSATION_STREAM_OPEN = 'stream.open';
 
 /** The queue read a command that may have landed is waiting for (CAN-7196). */
 export interface QueueRead {
-  /** Settles once a read of the queue after the command is in. */
-  readonly shown: Promise<void>;
+  /**
+   * Settles once a read of the queue after the command is in (true), or once
+   * no read can be (false: one message too large; CAN-6924).
+   */
+  readonly shown: Promise<boolean>;
 }
 
 /** `error` as it stands, waiting for `queueRead` (CAN-7196). */
@@ -161,16 +170,6 @@ export function conversationRequestBound(
   return kind === 'cancel' || kind === 'promote'
     ? { timeoutMs: 30_000, timeoutNotice: COMMAND_TIMEOUT_NOTICE }
     : { timeoutMs: 10_000, timeoutNotice: EDIT_TIMEOUT_NOTICE };
-}
-
-export interface ConversationStreamSink {
-  onFrame(frame: ConversationStreamFrame): void;
-  onRecoveryRequired(
-    value: ConversationResult<ConversationRecoveryRequired>,
-  ): void;
-  onError(error: Error): void;
-  /** The browser reconnects a dropped stream itself; this reports it. */
-  onOpenChange?(open: boolean): void;
 }
 
 export function selectConversationAdapter<TLegacy, TV2>(

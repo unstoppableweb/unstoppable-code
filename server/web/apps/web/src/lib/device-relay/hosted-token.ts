@@ -4,6 +4,7 @@ import type { buildApiUserFeatureFlagContext } from '@/lib/feature-flags/context
 import { checkRemoteControlAdmissionEntitlement } from '@/lib/remote-control-entitlement';
 import type { DeviceRelayTokenResponse } from '@canopy/protocol/device-relay';
 import { readDeviceRelayConfig } from './config';
+import { readDatabaseTimeMs } from './revocations';
 import { mintDeviceRelayToken } from './token';
 
 export type HostedRelayTokenResult =
@@ -94,6 +95,8 @@ export async function mintHostedDeviceRelayToken(
       deviceId,
       kind: 'hosted',
       config,
+      // The clock revocations are stamped with (CAN-7468).
+      now: await readDatabaseTimeMs(),
     }),
   };
 }

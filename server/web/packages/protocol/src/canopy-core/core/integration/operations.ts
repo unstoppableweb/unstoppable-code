@@ -336,16 +336,50 @@ export type CoreIntegrationSourceRepositoryStarResult = z.output<
 export type CoreIntegrationSourceRepositoryStarErrorCode =
   (typeof CORE_INTEGRATION_SOURCE_REPOSITORY_STAR_ERROR_CODES)[number];
 
-/** Only the Linear kind is defined; the Cloud and gateway kinds stay proposed. */
-export const CoreIntegrationCredentialValidateParamsSchema = z.strictObject({
-  credentialKind: z.literal('linear.apiToken'),
-  secret: z
-    .string()
-    .min(1)
-    .max(16384)
-    .meta({ writeOnly: true })
-    .describe('Secret input; never echoed, logged or returned.'),
-});
+/** The capabilities a Cloud deployment must advertise for the desktop to use it. */
+export const REQUIRED_CANOPY_CLOUD_CAPABILITIES = [
+  'pipelines-crud-v1',
+  'account-v1',
+  'organizations-v1',
+  'teams-v1',
+] as const;
+
+const CREDENTIAL_SECRET_MAX_LENGTH = 16384;
+
+const CandidateSecretSchema = z
+  .string()
+  .min(1)
+  .max(CREDENTIAL_SECRET_MAX_LENGTH)
+  .meta({ writeOnly: true })
+  .describe('Secret input; never echoed, logged or returned.');
+
+// No minimum and no https pattern: the gateway checks its account policy
+// before it reads either, and answers a blank key or a bad URL as `invalid`.
+const GatewaySecretSchema = z
+  .string()
+  .max(CREDENTIAL_SECRET_MAX_LENGTH)
+  .meta({ writeOnly: true })
+  .describe('Secret input; never echoed, logged or returned.');
+
+export const CoreIntegrationCredentialValidateParamsSchema =
+  z.discriminatedUnion('credentialKind', [
+    z.strictObject({
+      credentialKind: z.literal('linear.apiToken'),
+      secret: CandidateSecretSchema,
+    }),
+    z.strictObject({
+      credentialKind: z.literal('canopyCloud.apiKey'),
+      secret: CandidateSecretSchema.optional().describe(
+        'Candidate key; without it the host probes the stored key.',
+      ),
+    }),
+    z.strictObject({
+      credentialKind: z.literal('modelGateway.apiKey'),
+      organizationId: OpaqueIdSchema,
+      baseUrl: z.string().max(2048),
+      secret: GatewaySecretSchema,
+    }),
+  ]);
 
 export const CORE_INTEGRATION_CREDENTIAL_VALIDATION_ERROR_KINDS = [
   'unauthorized',
@@ -353,12 +387,21 @@ export const CORE_INTEGRATION_CREDENTIAL_VALIDATION_ERROR_KINDS = [
   'invalid',
 ] as const;
 
-/** A failed probe is a result, not an error: `valid` false with its kind. */
+/**
+ * A failed probe is a result, not an error: `valid` false with its kind. Only
+ * the Cloud kind sets `missingCapabilities`, for an authenticated key whose
+ * deployment lacks some of them.
+ */
 export const CoreIntegrationCredentialValidateResultSchema =
   z.discriminatedUnion('valid', [
     z.strictObject({
       valid: z.literal(true),
       displayName: z.string().min(1).max(512).optional(),
+      missingCapabilities: z
+        .array(z.enum(REQUIRED_CANOPY_CLOUD_CAPABILITIES))
+        .min(1)
+        .max(REQUIRED_CANOPY_CLOUD_CAPABILITIES.length)
+        .optional(),
     }),
     z.strictObject({
       valid: z.literal(false),
@@ -368,8 +411,12 @@ export const CoreIntegrationCredentialValidateResultSchema =
 
 export const CORE_INTEGRATION_CREDENTIAL_VALIDATE_ERROR_CODES = [
   'core.integration.credential.providerUnreachable',
+  'core.integration.credential.storageUnavailable',
+  'core.integration.credential.outsideAccountPolicy',
 ] as const;
 
+export type CoreIntegrationCredentialValidateErrorCode =
+  (typeof CORE_INTEGRATION_CREDENTIAL_VALIDATE_ERROR_CODES)[number];
 export type CoreIntegrationCredentialValidateParams = z.output<
   typeof CoreIntegrationCredentialValidateParamsSchema
 >;

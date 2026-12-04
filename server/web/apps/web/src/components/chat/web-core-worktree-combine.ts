@@ -1,7 +1,7 @@
 // ---------------------------------------------------------------------------
 // Add repository's combine over the web core (CAN-6093).
 //
-// With `canopy-web-core-client` on, the dialog's start, read, retry and
+// With the web core client on, the dialog's start, read, retry and
 // cancel go as `core.workspace.composition.combine`, `core.operation.get`,
 // `core.workspace.composition.retry` and `core.operation.cancel` (the writes
 // with the same-origin wake proof), and each answer is rebuilt as the

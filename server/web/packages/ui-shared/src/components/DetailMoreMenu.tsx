@@ -37,6 +37,8 @@ export interface DetailMoreMenuItem {
   readonly reason?: string;
   /** Delete, Remove: last, below a divider, in the destructive tone. */
   readonly destructive?: boolean;
+  /** Starts a new group below a divider (overlays.md: removal rows last). */
+  readonly separatorBefore?: boolean;
 }
 
 /**
@@ -97,6 +99,8 @@ export function DetailMoreMenu({
 }: DetailMoreMenuProps): JSX.Element | null {
   const [open, setOpen] = useState(false);
   const anchorRef = useRef<HTMLSpanElement | null>(null);
+  // Escape refocuses this; the anchor span itself can't take focus.
+  const triggerRef = useRef<HTMLButtonElement | null>(null);
   const menuId = useId();
   if (items.length === 0) return null;
   return (
@@ -104,6 +108,7 @@ export function DetailMoreMenu({
       <span ref={anchorRef} className="inline-flex">
         <Tooltip label="More actions">
           <Button
+            ref={triggerRef}
             variant={variant}
             size={size}
             iconOnly
@@ -123,6 +128,7 @@ export function DetailMoreMenu({
         open={open}
         onOpenChange={setOpen}
         anchorRef={anchorRef}
+        returnFocusRef={triggerRef}
         placement={placement}
         gap={MENU_GAP}
         interaction="menu"
@@ -169,7 +175,10 @@ export function DetailMoreMenuRows({
         const explained = item.disabled === true && item.reason !== undefined;
         return (
           <Fragment key={item.id}>
-            {item.destructive && index > 0 ? <MenuDivider /> : null}
+            {(item.destructive === true || item.separatorBefore === true) &&
+            index > 0 ? (
+              <MenuDivider />
+            ) : null}
             <MenuItem
               tone={item.destructive ? 'destructive' : 'default'}
               disabled={item.disabled}
@@ -320,6 +329,7 @@ export function useContributeDetailMoreItems(
         item.disabled === true ? '1' : '0',
         item.reason ?? '',
         item.destructive === true ? '1' : '0',
+        item.separatorBefore === true ? '1' : '0',
       ].join('\u0000'),
     )
     .join('\u0001');

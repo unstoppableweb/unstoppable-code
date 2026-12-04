@@ -12,18 +12,25 @@
  * under the new chat's title while its list is still loading.
  */
 
-import { useEffect, useSyncExternalStore } from 'react';
+import { useContext, useEffect, useSyncExternalStore } from 'react';
+import {
+  useWebCoreReadKey,
+  WebCoreCloudChatsContext,
+} from '@/components/chat/web-core-cloud-chat-thread';
 import { useGuestGate } from '@/components/guest-gate';
 import { isCloudLocalId } from '@/lib/canopy-client/workspaces-canopy-client';
 import {
   CloudAttachmentRequestError,
-  listCloudAttachments,
+  listCloudAttachmentRows,
 } from '@/lib/cloud-client/cloud-attachments';
 import { cloudExternalIdOf } from '@/lib/cloud-client/cloud-snapshot';
 
 const fileCountByChat = new Map<string, number>();
-/** Chats with a resolve request in flight; see {@link useEnsureCloudAttachmentCount}. */
-const inFlightChats = new Set<string>();
+/**
+ * Chats with a resolve request in flight, by the connection read key it was
+ * sent under; see {@link useEnsureCloudAttachmentCount}.
+ */
+const inFlightChats = new Map<string, number | 'refused' | null>();
 const listeners = new Set<() => void>();
 
 /** Records a chat's resolved attachment count and wakes the header. */
@@ -188,6 +195,10 @@ export function useEnsureCloudAttachmentCount(
   // the guest's list 401s, is classified transient, and the chat never
   // resolves: the rail never collapses and the mobile button never hides.
   const { isGuest } = useGuestGate();
+  const webCore = useContext(WebCoreCloudChatsContext)?.connection ?? null;
+  // A count a dropped connection left unresolved reads again once it's back,
+  // or over the route once the connection is refused for good.
+  const webCoreReadKey = useWebCoreReadKey(webCore);
   useEffect(() => {
     if (!enabled || externalChatId === undefined) return;
     if (fileCountByChat.has(externalChatId)) return;
@@ -196,8 +207,17 @@ export function useEnsureCloudAttachmentCount(
       publishCloudAttachmentFileCount(externalChatId, 0);
       return;
     }
-    if (inFlightChats.has(externalChatId)) return;
-    inFlightChats.add(externalChatId);
+    const readKey = webCoreReadKey;
+    // A read sent under an older key neither blocks this one nor answers.
+    if (
+      inFlightChats.has(externalChatId) &&
+      inFlightChats.get(externalChatId) === readKey
+    )
+      return;
+    inFlightChats.set(externalChatId, readKey);
+    const current = (): boolean =>
+      inFlightChats.has(externalChatId) &&
+      inFlightChats.get(externalChatId) === readKey;
     // Deliberately NOT abortable. The count is keyed by chat in a module-scoped
     // map, so an in-flight answer belongs to the chat rather than to whichever
     // consumer happened to ask — cancelling it on unmount throws away a result
@@ -211,12 +231,14 @@ export function useEnsureCloudAttachmentCount(
     // externalChatId]` were unchanged — so the chat stayed unresolved for the
     // life of the page and the feature silently stopped working. Letting the
     // request settle keeps "in flight" true exactly while a request is running.
-    void listCloudAttachments({ chatId: externalChatId })
+    void listCloudAttachmentRows({ chatId: externalChatId, webCore })
       .then(
         (rows) => {
-          publishCloudAttachmentFileCount(externalChatId, rows.length);
+          if (current())
+            publishCloudAttachmentFileCount(externalChatId, rows.length);
         },
         (error: unknown) => {
+          if (!current()) return;
           if (!isSettledEmptyAttachmentFailure(error)) {
             // A TRANSIENT failure is not an answer. Publishing zero here would
             // mark the chat resolved-and-empty on the strength of a 500 or a
@@ -234,7 +256,7 @@ export function useEnsureCloudAttachmentCount(
         },
       )
       .finally(() => {
-        inFlightChats.delete(externalChatId);
+        if (current()) inFlightChats.delete(externalChatId);
       });
-  }, [enabled, externalChatId, isGuest]);
+  }, [enabled, externalChatId, isGuest, webCore, webCoreReadKey]);
 }

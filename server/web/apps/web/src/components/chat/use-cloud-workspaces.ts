@@ -16,7 +16,7 @@ import type {
   DurableTerminalConnection,
 } from '@canopy/app-state/core-cowork';
 import { answerOfMeter, createAnswerRecorder } from './answer-recorder';
-import { createTurnEndGate } from './turn-end-gate';
+import { createTurnEnd, type TurnEndReactions } from './turn-end-gate';
 import {
   activeBindingChatIds,
   boundCloudChatIds,
@@ -141,12 +141,18 @@ import {
   type CloudChatModelAnswer,
   type WebCoreChatTarget,
 } from './web-core-requests';
-import { webCoreChatScope } from './web-core-cloud-chat-thread';
+import {
+  webCoreChatScope,
+  webCoreCommandScope,
+} from './web-core-cloud-chat-thread';
 import {
   createWorktreeOverWebCore,
   worktreeCreateFitsWebCore,
 } from './web-core-worktree-create';
-import { stopWebCoreCloudChatThread } from '@/lib/web-core-client/cloud-chat-threads';
+import {
+  readUnboundCloudChatHistory,
+  stopWebCoreCloudChatThread,
+} from '@/lib/web-core-client/cloud-chat-threads';
 import {
   createCoworkWorkspaceOverWebCore,
   servesWorkspaceCreate,
@@ -827,8 +833,6 @@ interface BootstrapTranscriptData {
   readonly taskMessagesByChat: Record<string, readonly CoreMessage[]>;
   readonly taskErrorsByChat: Record<string, readonly CloudAgentTaskError[]>;
   readonly terminalSessionsByChat: Readonly<Record<string, TerminalCloudChat>>;
-  readonly activeStreamsByChat: Readonly<Record<string, string | undefined>>;
-  readonly unknownStreamLivenessByChat: Readonly<Record<string, true>>;
   /** Chats whose individual bootstrap request failed, keyed by external id. */
   readonly degradedBootstrapByChat: Readonly<Record<string, true>>;
   /**
@@ -851,8 +855,6 @@ const EMPTY_BOOTSTRAP_TRANSCRIPTS: BootstrapTranscriptData = {
   taskMessagesByChat: {},
   taskErrorsByChat: {},
   terminalSessionsByChat: {},
-  activeStreamsByChat: {},
-  unknownStreamLivenessByChat: {},
   degradedBootstrapByChat: {},
   unreadByChat: {},
 };
@@ -880,7 +882,7 @@ function mergeBootstrapTranscriptProgress(
   };
   const terminalSessionsByChat = { ...previous.terminalSessionsByChat };
   for (const chatExternalId of settledExternalIds) {
-    if (progress.unknownStreamLivenessByChat[chatExternalId] !== true) {
+    if (progress.degradedBootstrapByChat[chatExternalId] !== true) {
       delete terminalSessionsByChat[chatExternalId];
     }
   }
@@ -920,14 +922,6 @@ function mergeBootstrapTranscriptProgress(
       progress.taskMessagesByChat,
     ),
     terminalSessionsByChat,
-    activeStreamsByChat: replaceSettled(
-      previous.activeStreamsByChat,
-      progress.activeStreamsByChat,
-    ),
-    unknownStreamLivenessByChat: replaceSettled(
-      previous.unknownStreamLivenessByChat,
-      progress.unknownStreamLivenessByChat,
-    ),
     degradedBootstrapByChat: replaceSettled(
       previous.degradedBootstrapByChat,
       progress.degradedBootstrapByChat,
@@ -955,11 +949,8 @@ export interface CloudForkTarget {
 }
 
 interface CloudStreamingActivity {
-  readonly bootstrapActiveChatIds: readonly string[];
   readonly optimisticPendingChatIds: readonly string[];
   readonly liveMessages: ReadonlyMap<string, RemoteControlChatEventPayload>;
-  /** Chats whose in-flight turn is compacting context (REG-2943). */
-  readonly compactingChatIds: readonly string[];
 }
 
 interface AnsweredHarnessBinding {
@@ -1060,12 +1051,6 @@ type ArchiveTarget =
 interface RetiredChat {
   readonly chatId: string;
   /**
-   * The open stream's resume-cursor entry, present only when the client held
-   * a stream for the chat. The cursor itself may be `undefined` (stream open,
-   * no SSE id yet) — that entry is kept too, exactly as a rebuild keeps it.
-   */
-  readonly stream?: { readonly cursor: string | undefined };
-  /**
    * A follow-up drain was armed: parked for the next send callback, or about
    * to be decided by an in-flight terminal-status request that the retirement
    * aborted.
@@ -1085,9 +1070,8 @@ interface RetiredChat {
 
 /**
  * Per-chat retirement bookkeeping for a send whose POST is on the wire when
- * an archive retires its chat (CAN-2837). `retireChats` can detach only the
- * streams that are OPEN; a POST already sent cannot be recalled, and its
- * continuation would otherwise open the turn, attach a stream and echo the
+ * an archive retires its chat (CAN-2837). A POST already sent cannot be
+ * recalled, and its continuation would otherwise open the turn and echo the
  * user bubble into a chat that has left the page. The send captures the
  * chat's generation before it waits and compares afterwards: unchanged means
  * no archive touched the chat meanwhile and the fast path stands. `retired`
@@ -1615,9 +1599,9 @@ export interface CloudWorkspaces {
   /**
    * Projected chat ids whose transcript has not landed yet, because the shell
    * now commits on the workspace/model stage of the bootstrap alone. Their
-   * chrome renders in full; their composer renders read-only, since the same
-   * fan-out carries the live-stream cursors the reattach runs off and a
-   * mid-stream chat would otherwise accept a send while reading as idle.
+   * chrome renders in full; their composer renders read-only until the
+   * fan-out settles, so a mid-turn chat cannot accept a send while reading as
+   * idle.
    *
    * A first-run visitor has no chats, so this is empty and nothing is gated —
    * which is the point of publishing early.
@@ -1629,6 +1613,21 @@ export interface CloudWorkspaces {
   readonly snapshotMessagesAuthoritativeByChat: Readonly<
     Record<string, boolean>
   >;
+  /**
+   * Why a v2 chat's conversation could not be read over the web core: its
+   * connection is offline, or one message is too large (CAN-6924).
+   */
+  readonly conversationLoadErrorByChat: Readonly<Record<string, string>>;
+  /** Reads a chat's failed conversation again now: its notice's Try again (CAN-6924). */
+  readonly retryConversation: (chatId: string) => void;
+  /** Why a v2 chat's last older page failed to read, apart from its snapshot (CAN-6924). */
+  readonly olderPageErrorByChat: Readonly<
+    Record<string, { readonly message: string; readonly retryable: boolean }>
+  >;
+  /** Reads the same older page again: its notice's Try again (CAN-6924). */
+  readonly retryOlderPage: (chatId: string) => void;
+  /** Clears a chat's older page failure: its notice was dismissed (CAN-6924). */
+  readonly dismissOlderPageError: (chatId: string) => void;
   /**
    * Chats whose ended session is being replaced. Retained on the public surface
    * with no external reader on purpose: the hook feeds it to its own
@@ -2059,7 +2058,7 @@ export function modelLibraryRecoveryOf(
 
 /**
  * The model catalog for one owner scope, and nothing else. With
- * canopy-web-core-client on, `webCore` waits for the page's connection to be
+ * the web core client on, `webCore` waits for the page's connection to be
  * online (or ended: closed, or refused for good), and a connection serving `core.catalog.snapshot.get` revision 2
  * answers the route's body over it (CAN-6093); otherwise, the route.
  */
@@ -2267,14 +2266,6 @@ function persistedSelectedChatId(
     : undefined;
 }
 
-/** The pending chats other than the one the browser last had selected. */
-function backgroundChatIdsOf(
-  pendingChatIds: readonly string[],
-  selectedChatId: string | undefined = persistedSelectedChatId(),
-): ReadonlySet<string> {
-  return new Set(pendingChatIds.filter((chatId) => chatId !== selectedChatId));
-}
-
 export function bootstrapShellFromFirstScreen(
   peek: (path: string) => FirstScreenRead | undefined,
   trashEnabled: boolean,
@@ -2373,7 +2364,7 @@ export async function fetchBootstrapShell(
         });
   const [listing, retained, catalog, sharedWorkspaces, ownerSharedChatsById] =
     await Promise.all([
-      // With canopy-web-core-client on, the listing comes over the web core
+      // With the web core client on, the listing comes over the web core
       // (CAN-6092, CAN-6093), or its route when the web core refused for
       // good (CAN-6859); the rest of stage one stays on its routes.
       webCore === null
@@ -2915,12 +2906,10 @@ export async function fetchBootstrapTranscripts(
     discoveryScope?: string;
     /**
      * Take each chat's protocol from its summary rather than discovering it
-     * (CAN-6744, with canopy-web-core-client on). Off, every chat is
+     * (CAN-6744, with the web core client on). Off, every chat is
      * discovered, as before.
      */
     trustListedProtocol?: boolean;
-    /** Chats whose listed v2 session Core refused: discovered, not trusted. */
-    refusedListedV2?: ReadonlySet<string>;
     onProtocolDiscovered?: (
       chatExternalId: string,
       protocolVersion: 1 | 2,
@@ -2951,8 +2940,6 @@ export async function fetchBootstrapTranscripts(
   const taskMessagesByChat: Record<string, readonly CoreMessage[]> = {};
   const taskErrorsByChat: Record<string, readonly CloudAgentTaskError[]> = {};
   const terminalSessionsByChat: Record<string, TerminalCloudChat> = {};
-  const activeStreamsByChat: Record<string, string | undefined> = {};
-  const unknownStreamLivenessByChat: Record<string, true> = {};
   const degradedBootstrapByChat: Record<string, true> = {};
   const unreadByChat: Record<string, true> = {};
   const executionHarnessBindingsByChat: Record<string, AnsweredHarnessBinding> =
@@ -2970,8 +2957,6 @@ export async function fetchBootstrapTranscripts(
     taskMessagesByChat: { ...taskMessagesByChat },
     taskErrorsByChat: { ...taskErrorsByChat },
     terminalSessionsByChat: { ...terminalSessionsByChat },
-    activeStreamsByChat: { ...activeStreamsByChat },
-    unknownStreamLivenessByChat: { ...unknownStreamLivenessByChat },
     degradedBootstrapByChat: { ...degradedBootstrapByChat },
     unreadByChat: { ...unreadByChat },
   });
@@ -2994,7 +2979,6 @@ export async function fetchBootstrapTranscripts(
       cached?.taskMessagesByChat[chat.externalId] ?? [];
     taskErrorsByChat[chat.externalId] =
       cached?.taskErrorsByChat[chat.externalId] ?? [];
-    unknownStreamLivenessByChat[chat.externalId] = true;
     degradedBootstrapByChat[chat.externalId] = true;
   };
   // Background chats yield to the first screen: the selected transcript and
@@ -3007,7 +2991,6 @@ export async function fetchBootstrapTranscripts(
     // meanwhile publishes this chat's snapshot too.
     const release = (): void => {
       delete v2ChatsByExternalId[chat.externalId];
-      delete unknownStreamLivenessByChat[chat.externalId];
       delete degradedBootstrapByChat[chat.externalId];
       delete unreadByChat[chat.externalId];
     };
@@ -3017,8 +3000,7 @@ export async function fetchBootstrapTranscripts(
         signal,
         options?.discoveryScope,
         priority,
-        options?.trustListedProtocol === true &&
-          options.refusedListedV2?.has(chat.externalId) !== true,
+        options?.trustListedProtocol === true,
       );
       options?.onProtocolDiscovered?.(chat.externalId, protocolVersion);
       release();
@@ -3405,6 +3387,31 @@ function webCoreChatTarget(
 }
 
 /**
+ * A chat's ids for its sends and answers on the web core: an owned chat's, or
+ * a shared chat recipient's (CAN-6924); null while they stay on REST. Never
+ * for owner-only commands, which take webCoreChatTarget.
+ */
+function webCoreCommandTarget(
+  state: RemoteControlSessionShellState | null,
+  sharedChatScopes: Readonly<
+    Record<
+      string,
+      { readonly workspaceId: string; readonly worktreeId: string }
+    >
+  >,
+  connection: WebCoreConnection | null,
+  chatId: string,
+): (WebCoreChatTarget & { readonly recipient?: true }) | null {
+  const scope =
+    state === null || connection === null
+      ? null
+      : webCoreCommandScope(state, sharedChatScopes, connection, chatId);
+  return scope === null
+    ? null
+    : { ...scope, chatId: cloudExternalIdOf(chatId) };
+}
+
+/**
  * A chat's capability save (REG-2782): over the web core while it serves the
  * chat (CAN-6092), else `PUT /cloud/chats/<id>/capabilities`. Both answer the
  * PUT's fields; null when the web core answer carries none.
@@ -3439,20 +3446,6 @@ async function saveChatCapabilities(
   // As fetchJson reads the PUT's JSON: the same fields, unnarrowed.
   const saved: CloudCapabilitiesResponse = JSON.parse(JSON.stringify(answer));
   return saved;
-}
-
-/**
- * Adopting a created chat's stream step: attaches its event stream, except
- * for a v1 chat, which is read-only on the web (CAN-7747). A same-key retry
- * of a create claimed before then can answer one.
- */
-export function attachAdoptedChatStream(
-  created: unknown,
-  chatId: string,
-  attachStream: (chatId: string) => void,
-): void {
-  if (isRecord(created) && created.protocolVersion === 1) return;
-  attachStream(chatId);
 }
 
 export function readChatSummary(value: unknown): CloudChatSummary | null {
@@ -3865,13 +3858,13 @@ export interface UseCloudWorkspacesInput {
    */
   readonly durableTerminals?: DurableTerminalConnection | null | false;
   /**
-   * The web core connection while `canopy-web-core-client` is on (CAN-6093):
+   * The web core connection while the web core client is on (CAN-6093):
    * the actions it serves with the route's contract go through it, and fail
    * `unavailable` while it is offline. Null keeps every route.
    */
   readonly webCore?: WebCoreConnection | null;
   /**
-   * `canopy-web-core-client` is on for this viewer. Known before `webCore`
+   * The web core client is on for this viewer. Known before `webCore`
    * connects, so the bound chat set is never "every chat" with the flag on.
    */
   readonly webCoreEnabled?: boolean;
@@ -4000,6 +3993,15 @@ export function useCloudWorkspaces({
   const billingFeePercent = useTopUpFeePercent();
   const webCoreRef = useRef(webCore);
   const webCoreEnabledRef = useRef(webCoreEnabled);
+  // Listed shared chats' scopes, for a recipient's sends and answers (CAN-6924).
+  const sharedChatScopesRef = useRef<
+    Readonly<
+      Record<
+        string,
+        { readonly workspaceId: string; readonly worktreeId: string }
+      >
+    >
+  >({});
   // Reads waiting for the connection, which chat-page opens after mount.
   const webCoreWaitersRef = useRef<((connection: WebCoreConnection) => void)[]>(
     [],
@@ -4250,7 +4252,12 @@ export function useCloudWorkspaces({
         (chatId) =>
           boundConversationsRef.current.get(chatId)?.view.binding
             ?.protocolVersion === 2
-            ? webCoreChatTarget(shellStateRef.current, chatId)
+            ? webCoreCommandTarget(
+                shellStateRef.current,
+                sharedChatScopesRef.current,
+                webCoreRef.current,
+                chatId,
+              )
             : null,
       ),
     [],
@@ -4372,23 +4379,14 @@ export function useCloudWorkspaces({
     initial?.shell.workspaces ?? [],
   );
   // Chats (local ids) whose current transcript request has not settled. Their
-  // composer is rendered read-only: stage one also precedes
-  // `activeStreamsByChat` and the stream reattach it drives, so a mid-stream
-  // chat would otherwise read as idle with a live composer during the fan-out.
+  // composer is rendered read-only: a mid-turn chat would otherwise read as
+  // idle with a live composer during the fan-out.
   // Chats the latest bootstrap listed but did not select. Their conversation
   // bindings discover at low priority, behind the first screen's requests.
   // A shell the page hydrated with mounts its bindings on the first render,
   // so they start out knowing the same.
   const routeChatIdRef = useRef(
     routeChatId === undefined ? undefined : cloudChatLocalId(routeChatId),
-  );
-  const [backgroundBindingChatIds, setBackgroundBindingChatIds] = useState<
-    ReadonlySet<string>
-  >(() =>
-    backgroundChatIdsOf(
-      initial?.pendingChatIds ?? [],
-      routeChatIdRef.current ?? persistedSelectedChatId(),
-    ),
   );
   const [transcriptPendingChatIds, setTranscriptPendingChatIds] = useState<
     readonly string[]
@@ -4434,16 +4432,6 @@ export function useCloudWorkspaces({
   // Read by the stream-resume effect without re-running it.
   const protocolVersionByChatRef = useRef(protocolVersionByChat);
   protocolVersionByChatRef.current = protocolVersionByChat;
-  // Chats whose listed v2 session Core refused and REST discovery found v1
-  // (CAN-6744): never v2 again on this page, and the fan-out discovers them.
-  const [refusedListedV2, setRefusedListedV2] = useState<ReadonlySet<string>>(
-    () => new Set(),
-  );
-  // Read by the bootstrap fan-out, whose effect runs after this one.
-  const refusedListedV2Ref = useRef(refusedListedV2);
-  useEffect(() => {
-    refusedListedV2Ref.current = refusedListedV2;
-  }, [refusedListedV2]);
   // Partial transcript publishes intentionally update `bootstrap` per chat.
   // Keep the operation-level rebuild gate held until the whole generation has
   // either completed or failed.
@@ -4464,10 +4452,8 @@ export function useCloudWorkspaces({
     );
   const [streamingActivity, setStreamingActivity] =
     useState<CloudStreamingActivity>({
-      bootstrapActiveChatIds: [],
       optimisticPendingChatIds: [],
       liveMessages: new Map(),
-      compactingChatIds: [],
     });
   /** Chats whose web core thread runs a turn (CAN-6509); none flag off. */
   const [threadRunningChatIds, setThreadRunningChatIds] = useState<
@@ -4496,6 +4482,43 @@ export function useCloudWorkspaces({
   const [discoveringChatIds, setDiscoveringChatIds] = useState<
     ReadonlySet<string>
   >(() => new Set());
+  const [conversationLoadErrorByChat, setConversationLoadErrorByChat] =
+    useState<Readonly<Record<string, string>>>({});
+  const [olderPageErrorByChat, setOlderPageErrorByChat] = useState<
+    Readonly<
+      Record<string, { readonly message: string; readonly retryable: boolean }>
+    >
+  >({});
+  const noteOlderPageError = useCallback(
+    (
+      chatId: string,
+      error: { readonly message: string; readonly retryable: boolean } | null,
+    ): void =>
+      setOlderPageErrorByChat((current) => {
+        const known = current[chatId];
+        if (
+          known?.message === error?.message &&
+          known?.retryable === error?.retryable
+        )
+          return current;
+        const next = { ...current };
+        if (error === null) delete next[chatId];
+        else next[chatId] = error;
+        return next;
+      }),
+    [],
+  );
+  const noteConversationLoadError = useCallback(
+    (chatId: string, message: string | undefined): void =>
+      setConversationLoadErrorByChat((current) => {
+        if (current[chatId] === message) return current;
+        const next = { ...current };
+        if (message === undefined) delete next[chatId];
+        else next[chatId] = message;
+        return next;
+      }),
+    [],
+  );
   const [awaitedChatIds, setAwaitedChatIds] = useState<ReadonlySet<string>>(
     () => new Set(),
   );
@@ -4529,9 +4552,6 @@ export function useCloudWorkspaces({
       streamSettled: true,
     });
     setStreamingActivity((current) => ({
-      bootstrapActiveChatIds: current.bootstrapActiveChatIds.filter(
-        (activeChatId) => activeChatId !== chatId,
-      ),
       optimisticPendingChatIds: current.optimisticPendingChatIds.filter(
         (activeChatId) => activeChatId !== chatId,
       ),
@@ -4540,29 +4560,8 @@ export function useCloudWorkspaces({
           ([, event]) => event.chatId !== chatId,
         ),
       ),
-      compactingChatIds: current.compactingChatIds.filter(
-        (activeChatId) => activeChatId !== chatId,
-      ),
     }));
   }, []);
-  const setChatStreamingStatus = useCallback(
-    (chatId: string, status: 'compacting' | null): void => {
-      setStreamingActivity((current) => {
-        const isCompacting = current.compactingChatIds.includes(chatId);
-        if ((status === 'compacting') === isCompacting) return current;
-        return {
-          ...current,
-          compactingChatIds:
-            status === 'compacting'
-              ? [...current.compactingChatIds, chatId]
-              : current.compactingChatIds.filter(
-                  (activeChatId) => activeChatId !== chatId,
-                ),
-        };
-      });
-    },
-    [],
-  );
   const shellStateRef = useRef<RemoteControlSessionShellState | null>(
     initial?.shellState ?? null,
   );
@@ -4810,12 +4809,6 @@ export function useCloudWorkspaces({
   );
   const pendingQueueDrainsRef = useRef(new Set<string>());
   const terminalStatusRequestsRef = useRef(new Map<string, AbortController>());
-  // Resume cursors carried across a client rebuild; the stream-resume effect
-  // below documents and consumes them. Declared here because a failed archive
-  // also writes to it (`restoreRetiredChats`).
-  const streamCursorsRef = useRef<ReadonlyMap<string, string | undefined>>(
-    new Map(),
-  );
   const agentSessionByChatRef = useRef(new Map<string, string>());
   const unmountedRef = useRef(false);
   // See `ActiveArchive`: pending archives retain recovery state for rollback.
@@ -5167,13 +5160,6 @@ export function useCloudWorkspaces({
   // See `ChatRetirement`. Written by `retireChats` / `restoreRetiredChats` /
   // a confirmed archive, read by the send continuation.
   const retirementByChatRef = useRef(new Map<string, ChatRetirement>());
-  /**
-   * `streamAfter` cursors of sends accepted while their chat was retired: the
-   * turn runs server-side with no stream on it. A refused archive hands them
-   * to the rollback rebuild, which resumes the turn from there even when the
-   * rollback bootstrap cannot read liveness; a confirmed archive drops them.
-   */
-  const retiredSendCursorsRef = useRef(new Map<string, string | undefined>());
   // Chat creates on the wire may still land inside an active archive.
   const pendingChatCreatesRef = useRef(new Set<ChatCreate>());
   const markRetirement = useCallback(
@@ -5571,6 +5557,27 @@ export function useCloudWorkspaces({
   // It is set after the client memo commits, before any Files interaction.
   const clientRef = useRef<CloudCanopyClient | null>(null);
   const boundConversationsRef = useRef(new Map<string, BoundConversation>());
+  const retryConversation = useCallback((chatId: string): void => {
+    boundConversationsRef.current.get(chatId)?.resource.retrySnapshot?.();
+  }, []);
+  const retryOlderPage = useCallback((chatId: string): void => {
+    void boundConversationsRef.current.get(chatId)?.resource.loadOlder();
+  }, []);
+  const dismissOlderPageError = useCallback((chatId: string): void => {
+    boundConversationsRef.current
+      .get(chatId)
+      ?.resource.dismissOlderPageError?.();
+  }, []);
+  // A chat left behind drops its older page failure (CAN-6924).
+  const shownRouteChatId =
+    routeChatId === undefined ? undefined : cloudChatLocalId(routeChatId);
+  useEffect(
+    () => () => {
+      if (shownRouteChatId !== undefined)
+        dismissOlderPageError(shownRouteChatId);
+    },
+    [dismissOlderPageError, shownRouteChatId],
+  );
   const bindingWaitersRef = useRef(
     new Map<string, Set<(binding: BoundConversation | Error) => void>>(),
   );
@@ -6447,21 +6454,49 @@ export function useCloudWorkspaces({
       stopLeaseRefresh,
     ],
   );
-  /** Turn ends the REST stream and the chat's web core thread both report. */
-  const turnEndGate = useMemo(() => createTurnEndGate(), []);
+  /** A recorded answer or a turn end: the Files source reads again. */
+  const handleTurnAnswered = useCallback((): void => {
+    setAnsweredFileSourceRevision((revision) => revision + 1);
+  }, []);
+  const seedTitleUpgrade = useCallback((chatId: string): void => {
+    const title = shellStateRef.current?.chatSummaries.find(
+      (candidate) => candidate.chatId === chatId,
+    )?.title;
+    if (
+      title === undefined ||
+      !unnamedChatsRef.current.has(chatId) ||
+      pendingTitleUpgradesRef.current.has(chatId)
+    )
+      return;
+    unnamedChatsRef.current.delete(chatId);
+    pendingTitleUpgradesRef.current.set(chatId, title);
+  }, []);
+  const turnEnd = useMemo(() => createTurnEnd(), []);
+  const turnEndReactions = useMemo(
+    (): TurnEndReactions => ({
+      seedTitle: seedTitleUpgrade,
+      terminal: runTurnTerminal,
+      refreshFiles: (chatId) => {
+        const workspaceLocalId = shellStateRef.current?.chatSummaries.find(
+          (candidate) => candidate.chatId === chatId,
+        )?.workspaceLocalId;
+        if (workspaceLocalId !== undefined)
+          publishCloudWorkspaceFilesMutation(workspaceLocalId);
+        handleTurnAnswered();
+      },
+    }),
+    [handleTurnAnswered, runTurnTerminal, seedTitleUpgrade],
+  );
   const handleTurnTerminal = useCallback(
     (
       chatId: string,
       _status?: 'complete' | 'failed',
       turnId?: string,
     ): void => {
-      if (turnEndGate.rest(chatId, turnId)) runTurnTerminal(chatId);
+      turnEnd.rest(chatId, turnId, turnEndReactions);
     },
-    [runTurnTerminal, turnEndGate],
+    [turnEnd, turnEndReactions],
   );
-  const handleTurnAnswered = useCallback((): void => {
-    setAnsweredFileSourceRevision((revision) => revision + 1);
-  }, []);
   // Files tab data: live or saved files projected into the shell state's fileRoots
   // + fileTree records (the activity panel reads state, not client queries).
   const [fileRoots, setFileRoots] = useState<RemoteControlFileRootEntity[]>([]);
@@ -6677,7 +6712,7 @@ export function useCloudWorkspaces({
           (debugActivityRevisionsAtStart.get(chatId) ?? 0);
         if (
           observedAfterRequest ||
-          data.unknownStreamLivenessByChat[cloudExternalIdOf(chatId)]
+          data.degradedBootstrapByChat[cloudExternalIdOf(chatId)]
         ) {
           const hydratedActivity = nextDebugActivity.get(chatId);
           nextDebugActivity.set(
@@ -7012,13 +7047,11 @@ export function useCloudWorkspaces({
         followUpQueue(),
         (clientRequestId) => v2UserMessageIdsRef.current.get(clientRequestId),
       );
-      // Stream liveness is keyed by the chats the SNAPSHOT listed, but the
+      // Degraded chats are keyed by the chats the SNAPSHOT listed, but the
       // projection above is what decides which chats exist on this page: an
-      // archive tombstone can have removed some of them (CAN-2837). A stream
-      // for a chat with no row must neither be resumed — the resume effect
-      // reacquires its cross-tab lease and reattaches it — nor count as
-      // sidebar activity, so both maps are narrowed to the projected chats
-      // before anything downstream reads them.
+      // archive tombstone can have removed some of them (CAN-2837). A chat
+      // with no row must not count as sidebar activity, so the map is
+      // narrowed to the projected chats before anything below reads it.
       const projectedChatIds = new Set(
         nextShellState.chatSummaries.map((chat) => chat.chatId),
       );
@@ -7030,13 +7063,10 @@ export function useCloudWorkspaces({
             projectedChatIds.has(cloudChatLocalId(chatExternalId)),
           ),
         );
-      const activeStreamsByChat = onlyProjectedChats(data.activeStreamsByChat);
-      const unknownStreamLivenessByChat = onlyProjectedChats(
-        data.unknownStreamLivenessByChat,
-      );
+      const degradedChats = onlyProjectedChats(data.degradedBootstrapByChat);
       const terminalSessionsByChat = {
         ...Object.fromEntries(
-          Object.keys(unknownStreamLivenessByChat).flatMap((chatExternalId) => {
+          Object.keys(degradedChats).flatMap((chatExternalId) => {
             const previous = terminalSessionsRef.current[chatExternalId];
             return previous === undefined ? [] : [[chatExternalId, previous]];
           }),
@@ -7054,8 +7084,6 @@ export function useCloudWorkspaces({
         ...data,
         workspaces: projectedWorkspaces,
         terminalSessionsByChat,
-        activeStreamsByChat,
-        unknownStreamLivenessByChat,
       };
       const agentSessionsBeforeBootstrap = agentSessionByChatRef.current;
       agentSessionByChatRef.current = new Map(
@@ -7101,36 +7129,18 @@ export function useCloudWorkspaces({
         const activityStartedAfterRequest = (chatId: string): boolean =>
           (streamActivityRevisionByChatRef.current.get(chatId) ?? 0) !==
           (activityRevisionsAtStart.get(chatId) ?? 0);
-        const bootstrapActiveChatIds = new Set(
-          Object.keys(activeStreamsByChat)
-            .map(cloudChatLocalId)
-            .filter((chatId) => !settledAfterRequest(chatId)),
-        );
         const unknownChatIds = new Set(
-          Object.keys(unknownStreamLivenessByChat).map(cloudChatLocalId),
+          Object.keys(degradedChats).map(cloudChatLocalId),
         );
-        for (const chatId of current.bootstrapActiveChatIds) {
-          if (unknownChatIds.has(chatId)) {
-            bootstrapActiveChatIds.add(chatId);
-          }
-        }
         return {
-          bootstrapActiveChatIds: [...bootstrapActiveChatIds],
           optimisticPendingChatIds: current.optimisticPendingChatIds,
           liveMessages: new Map(
             [...current.liveMessages].filter(
               ([, event]) =>
-                bootstrapActiveChatIds.has(event.chatId) ||
                 unknownChatIds.has(event.chatId) ||
                 settledAfterRequest(event.chatId) ||
                 activityStartedAfterRequest(event.chatId),
             ),
-          ),
-          compactingChatIds: current.compactingChatIds.filter(
-            (chatId) =>
-              bootstrapActiveChatIds.has(chatId) ||
-              unknownChatIds.has(chatId) ||
-              activityStartedAfterRequest(chatId),
           ),
         };
       });
@@ -7276,8 +7286,8 @@ export function useCloudWorkspaces({
           ),
         };
         // The chrome commits HERE, once the requests already carry
-        // everything it renders. Transcripts, live-stream cursors and terminal
-        // sessions land in the follow-up commit below.
+        // everything it renders. Transcripts and terminal sessions land in the
+        // follow-up commit below.
         policyFallbackModelRef.current =
           heldCatalogProjection.policyFallbackModelId;
         setTaggedBootstrapShell({ accountKey, shell: projectedShell });
@@ -7370,15 +7380,6 @@ export function useCloudWorkspaces({
           routeChatIdRef.current ??
           persistedSelectedChatId(rowOwnerChatId);
         const activatedChatIds = new Set<string>(earlyActivations);
-        // Batched with the shell commit above, so the bindings that commit
-        // mounts already know which chats nobody is looking at yet.
-        setBackgroundBindingChatIds(
-          new Set(
-            [...backgroundChatIdsOf(pendingChatIds, selectedChatId)].filter(
-              (chatId) => !activatedChatIds.has(chatId),
-            ),
-          ),
-        );
         const bindingsMounted = stageOneLandedLate
           ? new Promise<void>((release) => {
               stageOneCommitWaitersRef.current.push(release);
@@ -7443,9 +7444,6 @@ export function useCloudWorkspaces({
                     setEarlyActivatedChatIds([]);
                   },
                   trustListedProtocol: webCoreEnabledRef.current,
-                  refusedListedV2: new Set(
-                    [...refusedListedV2Ref.current].map(cloudExternalIdOf),
-                  ),
                   ...(accountKey !== undefined && authGeneration !== undefined
                     ? {
                         discoveryScope: conversationDiscoveryScope(
@@ -7588,17 +7586,12 @@ export function useCloudWorkspaces({
       ]),
     [background.shownWorktreeIds, baseShellState?.workspaces],
   );
-  // The chats the listing names v2 (CAN-6744): known with no discovery read,
-  // unless Core refused the listed session and the chat turned out v1.
+  // The chats the listing names v2 (CAN-6744): known with no discovery read.
   // Flag off, nothing is taken from the listing.
   const listedV2 = useMemo(
     () =>
-      webCoreEnabled
-        ? listedV2ChatIds(bootstrapShell?.workspaces ?? []).filter(
-            (chatId) => !refusedListedV2.has(chatId),
-          )
-        : [],
-    [bootstrapShell?.workspaces, refusedListedV2, webCoreEnabled],
+      webCoreEnabled ? listedV2ChatIds(bootstrapShell?.workspaces ?? []) : [],
+    [bootstrapShell?.workspaces, webCoreEnabled],
   );
   // Each listed shared chat's web core scope, when its listing names its
   // owner's project and task (CAN-6924).
@@ -7623,6 +7616,9 @@ export function useCloudWorkspaces({
       ),
     [bootstrapShell?.workspaces],
   );
+  useEffect(() => {
+    sharedChatScopesRef.current = sharedChatScopes;
+  }, [sharedChatScopes]);
   /**
    * The chats that keep a REST conversation binding (CAN-6092), derived in
    * render so no other chat binds before it is known. Null: every chat.
@@ -7649,17 +7645,15 @@ export function useCloudWorkspaces({
           ),
         ),
       ]),
-      v2ChatIds: new Set(
-        [
-          ...Object.entries(protocolVersionByChat).flatMap(
-            ([chatId, version]) => (version === 2 ? [chatId] : []),
-          ),
-          ...Object.keys(bootstrap?.v2ChatsByExternalId ?? {}).map(
-            cloudChatLocalId,
-          ),
-          ...listedV2,
-        ].filter((chatId) => !refusedListedV2.has(chatId)),
-      ),
+      v2ChatIds: new Set([
+        ...Object.entries(protocolVersionByChat).flatMap(([chatId, version]) =>
+          version === 2 ? [chatId] : [],
+        ),
+        ...Object.keys(bootstrap?.v2ChatsByExternalId ?? {}).map(
+          cloudChatLocalId,
+        ),
+        ...listedV2,
+      ]),
     };
     return cloudBindingSets({ ...input, discoveringChatIds });
   }, [
@@ -7673,28 +7667,40 @@ export function useCloudWorkspaces({
     protocolVersionByChat,
     bootstrap?.v2ChatsByExternalId,
     listedV2,
-    refusedListedV2,
     discoveringChatIds,
   ]);
   const boundChatIds = boundSets?.bound ?? null;
   const discoveryOnlyChatIds = boundSets?.discoveryOnly;
   // Queued messages over the web core with the flag on (CAN-6092): read when
   // a command starts, so one route serves every binding.
+  // A recipient's send refused under a stale scope rechecks the share as
+  // their binding does (CAN-6924); set once that recheck exists, below.
+  const recheckSharedScopeRef = useRef<
+    (chatId: string) => Promise<{
+      readonly workspaceId: string;
+      readonly worktreeId: string;
+    } | null>
+  >(async () => null);
   const webCoreQueue = useMemo(
     () =>
-      webCoreQueueRoute((externalChatId) => {
-        const connection = webCoreRef.current;
-        const target =
-          connection === null
+      webCoreQueueRoute(
+        (externalChatId) => {
+          const connection = webCoreRef.current;
+          // A recipient's target sends only: their queue commands are refused.
+          const target = webCoreCommandTarget(
+            shellStateRef.current,
+            sharedChatScopesRef.current,
+            connection,
+            cloudChatLocalId(externalChatId),
+          );
+          return connection === null || target === null
             ? null
-            : webCoreChatTarget(
-                shellStateRef.current,
-                cloudChatLocalId(externalChatId),
-              );
-        return connection === null || target === null
-          ? null
-          : { ...target, connection };
-      }),
+            : { ...target, connection };
+        },
+        (externalChatId) =>
+          recheckSharedScopeRef.current(cloudChatLocalId(externalChatId)),
+        () => webCoreRef.current,
+      ),
     [],
   );
   const recordDiscoveredV2 = useCallback((chatId: string): void => {
@@ -7757,13 +7763,11 @@ export function useCloudWorkspaces({
           ...webCoreStreamingChatIds(
             boundChatIds,
             background.activeTaskChatIds,
-            streamingActivity.bootstrapActiveChatIds,
             threadRunningChatIds,
           ),
           ...streamingActivity.optimisticPendingChatIds,
         ],
         [...streamingActivity.liveMessages.values()],
-        streamingActivity.compactingChatIds,
         continuingChatIds,
         badgeCounts,
       ),
@@ -7824,11 +7828,11 @@ export function useCloudWorkspaces({
   ]);
 
   // Keyed on the BOOTSTRAP generation, not on any projected state: a rebuild
-  // kills every live SSE stream and mints a fresh per-client chat store, so it
+  // mints a fresh per-client chat store, so it
   // must happen only on a genuine refetch — never on a resolved command and
   // never on a create patch. The client is handed a LIVE VIEW of the projection
-  // instead of a snapshot, so a patched-in chat still routes its stream frames
-  // onto the right workspace/worktree.
+  // instead of a snapshot, so a patched-in chat still routes its events onto
+  // the right workspace/worktree.
   /**
    * Bump the bootstrap nonce and hold sends until the rebuild settles.
    *
@@ -7862,44 +7866,54 @@ export function useCloudWorkspaces({
     setReloadNonce(reloadRevisionRef.current);
     return reloadRevisionRef.current;
   }, []);
-  // A chat the listing named v2 is v1 after all (CAN-6744): stop treating it
-  // as v2 and read it again, discovering it, so it is named v1.
-  const recordRefusedListedV2 = useCallback(
-    (chatId: string): void => {
-      setRefusedListedV2((current) =>
-        current.has(chatId) ? current : new Set([...current, chatId]),
-      );
-      setProtocolVersionByChat((current) =>
-        current[chatId] === 1 ? current : { ...current, [chatId]: 1 },
-      );
-      requestReload();
-    },
-    [requestReload],
-  );
   // A recipient's thread was not found (CAN-6924): refetch the listing (data
   // only, no page reload) and answer whether it still shares the chat, as it
   // does when the chat's task moved. Only that refetch's rows answer: one
   // that fails or never lands confirms nothing.
+  // One recheck per chat at a time: a read and a send refused together share
+  // one refetch.
+  const sharedRechecksRef = useRef(new Map<string, Promise<boolean>>());
   const recheckSharedChat = useCallback(
-    async (chatId: string): Promise<boolean> => {
-      const listed = await awaitListedRevision(
-        (waiter) => listingWaitersRef.current.push(waiter),
-        requestReload(),
-        REBUILD_GATE_TIMEOUT_MS,
-      );
-      return (
-        listed &&
-        bootstrapWorkspacesRef.current.some((workspace) =>
-          workspace.chats.some(
-            (chat) =>
-              chat.sharedFrom !== undefined &&
-              cloudChatLocalId(chat.externalId) === chatId,
-          ),
-        )
-      );
+    (chatId: string): Promise<boolean> => {
+      const pending = sharedRechecksRef.current.get(chatId);
+      if (pending !== undefined) return pending;
+      const recheck = (async () => {
+        const listed = await awaitListedRevision(
+          (waiter) => listingWaitersRef.current.push(waiter),
+          requestReload(),
+          REBUILD_GATE_TIMEOUT_MS,
+        );
+        return (
+          listed &&
+          bootstrapWorkspacesRef.current.some((workspace) =>
+            workspace.chats.some(
+              (chat) =>
+                chat.sharedFrom !== undefined &&
+                cloudChatLocalId(chat.externalId) === chatId,
+            ),
+          )
+        );
+      })().finally(() => sharedRechecksRef.current.delete(chatId));
+      sharedRechecksRef.current.set(chatId, recheck);
+      return recheck;
     },
     [requestReload],
   );
+  useEffect(() => {
+    // The refetched rows, read before the page re-renders them.
+    recheckSharedScopeRef.current = async (chatId) => {
+      if (!(await recheckSharedChat(chatId))) return null;
+      const sharedFrom = bootstrapWorkspacesRef.current
+        .flatMap((workspace) => workspace.chats)
+        .find(
+          (chat) => cloudChatLocalId(chat.externalId) === chatId,
+        )?.sharedFrom;
+      return sharedFrom?.workspace === undefined ||
+        sharedFrom.task === undefined
+        ? null
+        : { workspaceId: sharedFrom.workspace.id, worktreeId: sharedFrom.task };
+    };
+  }, [recheckSharedChat]);
 
   const applyCloudGroups = useCallback(
     (workspaceLocalId: string, groups: CloudItemGroupState): void => {
@@ -8152,12 +8166,10 @@ export function useCloudWorkspaces({
   /**
    * Forget what the hook holds for chats that just left the projection: the
    * pending background title refresh (its result has no row to land on), the
-   * open SSE stream (its frames have no row to route onto — the refetch that
-   * used to follow an archive settled it implicitly), the sidebar's streaming
-   * overlay for it, and the cross-tab lease. The lease is normally released by
-   * the turn's terminal frame, but detaching the stream means that frame never
-   * arrives here, so its refresh interval would otherwise keep re-leasing a
-   * chat nobody on this page can see for the life of the page.
+   * sidebar's streaming overlay for it, and the cross-tab lease. The lease is
+   * normally released by the turn's terminal report, but a retired chat's
+   * report never arrives here, so its refresh interval would otherwise keep
+   * re-leasing a chat nobody on this page can see for the life of the page.
    *
    * The follow-up queue is disarmed the same way: the terminal-status request
    * that decides whether the queue may drain is aborted, and a drain parked
@@ -8167,16 +8179,12 @@ export function useCloudWorkspaces({
    */
   const retireChats = useCallback(
     (chatIds: readonly string[]): RetiredChat[] => {
-      const openStreams = clientRef.current?.exportStreamCursors();
       return chatIds.map((chatId) => {
         const drainParked = pendingQueueDrainsRef.current.delete(chatId);
         const statusRequest = terminalStatusRequestsRef.current.get(chatId);
         const expectedTitle = pendingTitleUpgradesRef.current.get(chatId);
         const retired: RetiredChat = {
           chatId,
-          ...(openStreams?.has(chatId)
-            ? { stream: { cursor: openStreams.get(chatId) } }
-            : {}),
           drainArmed: drainParked || statusRequest !== undefined,
           ...(expectedTitle === undefined
             ? {}
@@ -8192,7 +8200,6 @@ export function useCloudWorkspaces({
         cancelTitleRefresh(chatId);
         cancelWorktreeRefresh(chatId);
         unnamedChatsRef.current.delete(chatId);
-        clientRef.current?.detachStream(chatId);
         clearStreamingActivity(chatId);
         stopLeaseRefresh(chatId, true);
         markRetirement(chatId, true);
@@ -8210,13 +8217,11 @@ export function useCloudWorkspaces({
 
   /**
    * Undo `retireChats` for an archive the server refused, then request the
-   * authoritative refetch that brings the rows back. The detached streams'
-   * cursors go back into the carry-over the rollback rebuild resumes from —
-   * the rebuild's own export no longer lists them — and a drain that was
-   * armed is re-parked so the send callback the rebuild installs runs it once
-   * the rows are back. Only a drain that was already armed is re-parked: a
+   * authoritative refetch that brings the rows back. A drain that was armed
+   * is re-parked so the send callback the rebuild installs runs it once the
+   * rows are back. Only a drain that was already armed is re-parked: a
    * follow-up queued behind a turn still running is released by that turn's
-   * terminal frame, which the resumed stream delivers.
+   * terminal report.
    *
    * The pending title upgrade is handed back the same way. A collector that
    * was waiting for its turn to end restarts from that turn's terminal frame;
@@ -8225,27 +8230,11 @@ export function useCloudWorkspaces({
    * and would otherwise take the row's absence for a rename and stop. If the
    * rollback snapshot already carries the generated title, the restarted
    * collector finds the row past its expected title and stops on its own.
-   *
-   * A send whose POST was accepted while the chat was out started a turn
-   * newer than any stream the archive detached, and nothing has attached to
-   * it yet. Its cursor goes into the same carry-over, so the rollback rebuild
-   * resumes that turn too (`retiredSendCursorsRef`).
    */
   const restoreRetiredChats = useCallback(
     (retired: readonly RetiredChat[]): void => {
-      const cursors = new Map(streamCursorsRef.current);
       const collecting: string[] = [];
       for (const chat of retired) {
-        if (chat.stream !== undefined) {
-          cursors.set(chat.chatId, chat.stream.cursor);
-        }
-        if (retiredSendCursorsRef.current.has(chat.chatId)) {
-          cursors.set(
-            chat.chatId,
-            retiredSendCursorsRef.current.get(chat.chatId),
-          );
-          retiredSendCursorsRef.current.delete(chat.chatId);
-        }
         markRetirement(chat.chatId, false);
         if (chat.drainArmed && followUpQueue().hasPending(chat.chatId)) {
           pendingQueueDrainsRef.current.add(chat.chatId);
@@ -8258,7 +8247,6 @@ export function useCloudWorkspaces({
           if (chat.titleUpgrade.collecting) collecting.push(chat.chatId);
         }
       }
-      streamCursorsRef.current = cursors;
       requestReload();
       if (collecting.length === 0) return;
       void awaitRebuild().then(() => {
@@ -8278,14 +8266,13 @@ export function useCloudWorkspaces({
   );
 
   /**
-   * Settle chats whose archive the server confirmed. `retireChats` only
-   * DETACHED their streams — closing the EventSource but keeping each chat's
-   * open turn and resume cursor so a refused archive could pick the turn back
-   * up. Now nothing will: the frame that settles the turn can no longer arrive
+   * Settle chats whose archive the server confirmed. `retireChats` kept each
+   * chat's open turn so a refused archive could pick the turn back up. Now
+   * nothing will: the report that settles the turn can no longer arrive
    * here, and a later bootstrap that lists the chat again (restored elsewhere,
    * once the tombstone has been pruned) would find `isTurnActive` stuck on and
    * queue every new message behind a turn that ended while the chat was
-   * archived. Reset the turn and cursor outright — without a terminal
+   * archived. Reset the turn outright — without a terminal
    * callback, since no turn finished from this page's point of view. A send
    * accepted while the chat was out is forgotten the same way: the chat is
    * gone, so its continuation has nothing to open (a send still out sees the
@@ -8295,7 +8282,6 @@ export function useCloudWorkspaces({
     (retired: readonly RetiredChat[]): void => {
       for (const chat of retired) {
         clientRef.current?.resetStream(chat.chatId);
-        retiredSendCursorsRef.current.delete(chat.chatId);
         markRetirement(chat.chatId, false);
         releaseQueuedCreditHold(chat.chatId);
         if (
@@ -8734,7 +8720,7 @@ export function useCloudWorkspaces({
         const rememberedModelDefinitionId = modelByChatRef.current.get(chatId);
         // A full-page load rebuilds the picker from the durable chat row but
         // intentionally starts the optimistic ref empty. A terminal frame
-        // replayed by the reattached stream must treat that projected model as
+        // replayed after a reload must treat that projected model as
         // the pending next-turn choice, just as an in-process setter would.
         const projectedModelDefinitionId =
           shellStateRef.current?.chatSummaries.find(
@@ -8971,41 +8957,78 @@ export function useCloudWorkspaces({
   );
 
   // REG-2981. `'v1'`: a chat bound or discovered as v1 reads no history on
-  // the web (CAN-6924). `undefined` sends a chat with no binding yet, whose
-  // protocol is unknown, to the REST history read, which serves v2 rows too:
-  // a v2 pane can ask before its binding registers. A bound v2 resource still
+  // the web (CAN-6924). A chat with no binding yet, whose protocol is
+  // unknown, reads its page over the web core (CAN-6924): a v2 pane can ask
+  // before its binding registers. `undefined` sends it to the REST history
+  // read when the web core can't serve it, and a pane keeps the backend
+  // its cursor came from (readUnboundCloudChatHistory). A bound v2 resource still
   // discovering its binding, or replaced mid-load, returns `null`: falling
   // through would parse the opaque v2 cursor as a number.
-  const loadConversationHistory = useCallback(async (chatId: string) => {
-    const bound = boundConversationsRef.current.get(chatId);
-    if (
-      bound?.view.binding?.protocolVersion === 1 ||
-      protocolVersionByChatRef.current[chatId] === 1
-    )
-      return 'v1' as const;
-    if (bound === undefined) return undefined;
-    if (bound.view.binding == null) return null;
-    await bound.resource.loadOlder();
-    const current = boundConversationsRef.current.get(chatId);
-    if (current?.resource !== bound.resource) {
-      return null;
-    }
-    const view = current.resource.getSnapshot();
-    const binding = view.binding;
-    if (binding == null) return null;
-    if (binding.protocolVersion !== 2) return 'v1' as const;
-    return {
-      chatId,
-      scope: 'worktree' as const,
-      workspaceLocalId: binding.workspaceLocalId,
-      worktreeLocalId: binding.worktreeLocalId,
-      segment: 'historical' as const,
-      messages: view.transcript
-        .flatMap((row) => row.projected)
-        .map(viewToRemoteControlChatMessage),
-      nextCursor: view.hasMoreHistory ? view.historyCursor : null,
-    };
-  }, []);
+  const loadConversationHistory = useCallback(
+    async (chatId: string, before: string | null) => {
+      const bound = boundConversationsRef.current.get(chatId);
+      if (
+        bound?.view.binding?.protocolVersion === 1 ||
+        protocolVersionByChatRef.current[chatId] === 1
+      )
+        return 'v1' as const;
+      if (bound === undefined) {
+        const summary = shellStateRef.current?.chatSummaries.find(
+          (each) => each.chatId === chatId,
+        );
+        const ids =
+          summary?.workspaceLocalId === undefined ||
+          summary.worktreeLocalId === undefined
+            ? null
+            : {
+                workspaceLocalId: summary.workspaceLocalId,
+                worktreeLocalId: summary.worktreeLocalId,
+              };
+        const target =
+          ids === null
+            ? null
+            : webCoreChatTarget(shellStateRef.current, chatId);
+        const page = await readUnboundCloudChatHistory(
+          webCoreRef.current,
+          target === null ? null : { key: chatId, ...target },
+          before,
+        );
+        if (page === undefined || page === 'v1') return page;
+        // Unreachable: the web core reads a page only with a target.
+        if (ids === null) throw new Error('Could not load older messages');
+        return {
+          chatId,
+          scope: 'worktree' as const,
+          ...ids,
+          segment: 'historical' as const,
+          messages: page.messages,
+          nextCursor: page.nextCursor,
+        };
+      }
+      if (bound.view.binding == null) return null;
+      await bound.resource.loadOlder();
+      const current = boundConversationsRef.current.get(chatId);
+      if (current?.resource !== bound.resource) {
+        return null;
+      }
+      const view = current.resource.getSnapshot();
+      const binding = view.binding;
+      if (binding == null) return null;
+      if (binding.protocolVersion !== 2) return 'v1' as const;
+      return {
+        chatId,
+        scope: 'worktree' as const,
+        workspaceLocalId: binding.workspaceLocalId,
+        worktreeLocalId: binding.worktreeLocalId,
+        segment: 'historical' as const,
+        messages: view.transcript
+          .flatMap((row) => row.projected)
+          .map(viewToRemoteControlChatMessage),
+        nextCursor: view.hasMoreHistory ? view.historyCursor : null,
+      };
+    },
+    [],
+  );
 
   /**
    * The typed client's `worktree.create` (REG-3022), answered by the same
@@ -9091,12 +9114,6 @@ export function useCloudWorkspaces({
             },
             onChatActivated: (chatId) => activateTranscriptRef.current(chatId),
             loadConversationHistory,
-            onTurnModel: recordAnsweredModel,
-            onTurnUsage: recordTurnUsage,
-            onContextCompacted: recordCompactedContext,
-            onStreamingStatus: setChatStreamingStatus,
-            onTurnAnswered: handleTurnAnswered,
-            onWorkspaceFilesChange: publishCloudWorkspaceFilesMutation,
             onItemGroupsChanged: applyCloudGroups,
             onStreamSettled: clearStreamingActivity,
             onTurnTerminal: handleTurnTerminal,
@@ -9164,12 +9181,7 @@ export function useCloudWorkspaces({
       terminalRuntime,
       awaitWebCore,
       trashEnabled,
-      recordAnsweredModel,
-      recordTurnUsage,
-      recordCompactedContext,
       loadConversationHistory,
-      setChatStreamingStatus,
-      handleTurnAnswered,
       clearStreamingActivity,
       handleTurnTerminal,
       cancelQueuedMessage,
@@ -9217,6 +9229,8 @@ export function useCloudWorkspaces({
         };
       setDeliveringChatIds(mark(delivering));
       setDiscoveringChatIds(mark(discovering));
+      noteConversationLoadError(chatId, view.snapshotError?.message);
+      noteOlderPageError(chatId, view.olderPageError ?? null);
       if (view.binding?.protocolVersion === 2) {
         const activity = {
           running: view.running,
@@ -9252,10 +9266,6 @@ export function useCloudWorkspaces({
         cloudBackgroundWorkStore.publish(chatId, view.backgroundWork, {
           canExtend: view.actor?.capabilities.includes('PROMPT') ?? true,
         });
-        // A v2 chat streams through this binding alone. A new task attaches
-        // the legacy stream before discovery can name its protocol; left open,
-        // that stream projects every live text and tool frame a second time.
-        clientRef.current?.detachStream(chatId);
         setSharedSinceByChat((current) =>
           current[chatId] === view.sharedSince
             ? current
@@ -9344,7 +9354,7 @@ export function useCloudWorkspaces({
         const interrupt = createConversationV2ExecutionInterrupt({
           getState: getExecutionState,
           postInterrupt: (externalChatId, sourceKey) => {
-            // With canopy-web-core-client on, Stop goes over the web core
+            // With the web core client on, Stop goes over the web core
             // (CAN-6092); the source key is its turn id.
             const connection = webCoreRef.current;
             return connection === null
@@ -9559,6 +9569,8 @@ export function useCloudWorkspaces({
     [
       accountKey,
       holdQueuedCredits,
+      noteConversationLoadError,
+      noteOlderPageError,
       streamIdentity,
       patchShellState,
       showCreditRecovery,
@@ -9699,24 +9711,13 @@ export function useCloudWorkspaces({
       }
       v2ProvisionalKeysRef.current.delete(chatId);
       v2SideEffectMapperStatesRef.current.delete(chatId);
+      noteConversationLoadError(chatId, undefined);
+      noteOlderPageError(chatId, null);
     },
-    [],
+    [noteConversationLoadError, noteOlderPageError],
   );
 
   // A chat still unnamed when its answer lands waits for Core's title.
-  const seedTitleUpgrade = useCallback((chatId: string): void => {
-    const title = shellStateRef.current?.chatSummaries.find(
-      (candidate) => candidate.chatId === chatId,
-    )?.title;
-    if (
-      title === undefined ||
-      !unnamedChatsRef.current.has(chatId) ||
-      pendingTitleUpgradesRef.current.has(chatId)
-    )
-      return;
-    unnamedChatsRef.current.delete(chatId);
-    pendingTitleUpgradesRef.current.set(chatId, title);
-  }, []);
   // With the flag on, a turn the chat's web core thread saw end runs what
   // REST's finish and terminal frames run, once per turn (CAN-6509).
   const handleWebCoreTurnSettled = useCallback(
@@ -9725,17 +9726,9 @@ export function useCloudWorkspaces({
       // it is idempotent, and a turn REST still holds may never get the frame.
       clientRef.current?.refreshChatFiles(chatId);
       const restHoldsTurn = clientRef.current?.isTurnActive(chatId) === true;
-      if (!turnEndGate.webCore(chatId, turn.turnId, restHoldsTurn)) return;
-      const workspaceLocalId = shellStateRef.current?.chatSummaries.find(
-        (candidate) => candidate.chatId === chatId,
-      )?.workspaceLocalId;
-      if (workspaceLocalId !== undefined)
-        publishCloudWorkspaceFilesMutation(workspaceLocalId);
-      handleTurnAnswered();
-      seedTitleUpgrade(chatId);
-      runTurnTerminal(chatId);
+      turnEnd.webCore(chatId, turn.turnId, restHoldsTurn, turnEndReactions);
     },
-    [handleTurnAnswered, runTurnTerminal, seedTitleUpgrade, turnEndGate],
+    [turnEnd, turnEndReactions],
   );
   const observeConversationSideEffect = useCallback(
     (chatId: string, effect: ConversationHostSideEffect): void => {
@@ -9876,115 +9869,30 @@ export function useCloudWorkspaces({
           return { ...current, liveMessages };
         }
 
-        const hasBootstrapActivity = current.bootstrapActiveChatIds.includes(
-          event.chatId,
-        );
         const hasOptimisticActivity = current.optimisticPendingChatIds.includes(
           event.chatId,
         );
-        if (
-          !current.liveMessages.has(messageKey) &&
-          !hasBootstrapActivity &&
-          !hasOptimisticActivity
-        ) {
+        if (!current.liveMessages.has(messageKey) && !hasOptimisticActivity) {
           return current;
         }
 
         const liveMessages = new Map(current.liveMessages);
         liveMessages.delete(messageKey);
         return {
-          bootstrapActiveChatIds: hasBootstrapActivity
-            ? current.bootstrapActiveChatIds.filter(
-                (chatId) => chatId !== event.chatId,
-              )
-            : current.bootstrapActiveChatIds,
           optimisticPendingChatIds: hasOptimisticActivity
             ? current.optimisticPendingChatIds.filter(
                 (chatId) => chatId !== event.chatId,
               )
             : current.optimisticPendingChatIds,
           liveMessages,
-          compactingChatIds: current.compactingChatIds.filter(
-            (chatId) => chatId !== event.chatId,
-          ),
         };
       });
     });
   }, [client]);
 
-  // Streams open on the previous client (in-flight turns) must survive a
-  // rebuild: capture each stream's resume cursor on cleanup, re-attach on the
-  // next client so the turn's remaining frames (incl. message.finish) replay.
-  // Entries whose cursor is still `undefined` (stream opened, no SSE id yet)
-  // are kept deliberately — dropping them would lose that turn's frames.
-  // Known limitation: the replacement client gets a FRESH stream mapper and
-  // resumes strictly after the cursor, so deltas the old mapper already
-  // consumed are not replayed — a rebuild mid-response can show only that
-  // response's tail until the next transcript hydration. Carrying mapper state
-  // across clients (or resuming from the turn's `message.start`) is the full
-  // fix for that partial-tail limitation. The cloud client separately suppresses
-  // a finish-only replay when the bootstrap already contains the same newest
-  // assistant text, so a persisted terminal fallback is not duplicated.
-  const activeStreamsByChat = bootstrap?.activeStreamsByChat;
-  const unknownStreamLivenessByChat = bootstrap?.unknownStreamLivenessByChat;
-  useEffect(() => {
-    if (!client || !activeStreamsByChat || !unknownStreamLivenessByChat) return;
-    const previousStreams = new Map(streamCursorsRef.current);
-    for (const [chatId, cursor] of client.exportStreamCursors()) {
-      previousStreams.set(chatId, cursor);
-    }
-    // No bootstrap reports a live stream: a v1 chat is read-only on the web
-    // (CAN-7747) and its history isn't read (CAN-6924). If liveness could not
-    // be read, preserve the previous attachment; only a definitive terminal
-    // answer is authoritative enough to drop it.
-    const resumeStreams = new Map<string, string | undefined>();
-    for (const [chatId, cursor] of previousStreams) {
-      const livenessUnknown =
-        unknownStreamLivenessByChat[cloudExternalIdOf(chatId)] === true;
-      // A chat known to be v1 keeps no stream, whatever attached it.
-      const knownV1 =
-        protocolVersionByChatRef.current[chatId] === 1 ||
-        protocolVersionByChatRef.current[cloudExternalIdOf(chatId)] === 1;
-      if (
-        !knownV1 &&
-        ((cursor !== undefined && resumeStreams.has(chatId)) || livenessUnknown)
-      ) {
-        resumeStreams.set(chatId, cursor);
-      } else if (!resumeStreams.has(chatId)) {
-        const latestMessage = shellStateRef.current?.chatMessages.findLast(
-          (message) =>
-            message.localChatId === chatId &&
-            (message.status === 'complete' || message.status === 'failed'),
-        );
-        client.settleTerminalStream(
-          chatId,
-          latestMessage?.status === 'failed' ? 'failed' : 'complete',
-        );
-      }
-    }
-    for (const [chatId, cursor] of resumeStreams) {
-      queueMicrotask(() => acquireChatLease(chatId));
-      client.attachStream(chatId, cursor, { resume: true });
-    }
-    streamCursorsRef.current = new Map();
-  }, [
-    acquireChatLease,
-    activeStreamsByChat,
-    client,
-    unknownStreamLivenessByChat,
-  ]);
-
   useEffect(() => {
     if (!client) return;
     return () => {
-      // Merged, not replaced: a failed archive puts the cursors of the streams
-      // it detached back here for the rebuild its rollback triggers
-      // (CAN-2837), and this client no longer holds those streams to export.
-      const carried = new Map(streamCursorsRef.current);
-      for (const [chatId, cursor] of client.exportStreamCursors()) {
-        carried.set(chatId, cursor);
-      }
-      streamCursorsRef.current = carried;
       client.dispose();
     };
   }, [client]);
@@ -9993,8 +9901,7 @@ export function useCloudWorkspaces({
   // client a NEW per-client chat store. A turn posted into that window would
   // land its optimistic echo on the client being torn down and vanish from the
   // UI until the next reload (the message itself is persisted; only the live
-  // echo is lost). Sends therefore wait for the rebuild, exactly like stream
-  // cursors wait to be re-attached.
+  // echo is lost). Sends therefore wait for the rebuild.
   const [fileCacheClient, setFileCacheClient] = useState(client);
   if (fileCacheClient !== client) {
     // Client replacement is a new account/provider lifetime. Reset before
@@ -10482,11 +10389,9 @@ export function useCloudWorkspaces({
   }, []);
 
   /**
-   * Project a just-created chat and open its stream, both against the LIVE
-   * client: the task/tab is visible without a refetch, and the first turn's
-   * frames have somewhere to land before the shell has rendered the new tab.
-   * The patch lands on the ref synchronously, so the stream the next line
-   * attaches already routes onto the created worktree.
+   * Project a just-created chat against the LIVE client: the task/tab is
+   * visible without a refetch, and the first turn's events have somewhere to
+   * land before the shell has rendered the new tab.
    *
    * A chat whose `create` overlapped an archive of its task or project is
    * retired into that archive instead, and reported as `'archived'`
@@ -10497,7 +10402,6 @@ export function useCloudWorkspaces({
       workspaceExternalId: string,
       created: unknown,
       create: ChatCreate,
-      attachStream = true,
     ): ChatAdoption => {
       const chat = readChatSummary(created);
       const archive =
@@ -10535,19 +10439,19 @@ export function useCloudWorkspaces({
       );
       if (chat.title === null)
         unnamedChatsRef.current.add(cloudChatLocalId(chat.externalId));
-      const client = clientRef.current;
-      if (attachStream && client)
-        attachAdoptedChatStream(
-          created,
-          cloudChatLocalId(chat.externalId),
-          (chatId) => client.attachStream(chatId),
-        );
       // A v1 answer is read-only (CAN-7747): name it so, and let the page's
-      // own load path read its transcript.
-      if (isRecord(created) && created.protocolVersion === 1) {
+      // own load path read its transcript. A v2 answer gets its web core
+      // thread now, which names the session its binding waits for (CAN-6924).
+      const protocolVersion = isRecord(created)
+        ? created.protocolVersion
+        : undefined;
+      if (protocolVersion === 1 || protocolVersion === 2) {
         const chatId = cloudChatLocalId(chat.externalId);
-        setProtocolVersionByChat((current) => ({ ...current, [chatId]: 1 }));
-        requestReload();
+        setProtocolVersionByChat((current) => ({
+          ...current,
+          [chatId]: protocolVersion,
+        }));
+        if (protocolVersion === 1) requestReload();
       }
       return { kind: 'adopted' };
     },
@@ -10566,14 +10470,8 @@ export function useCloudWorkspaces({
       workspaceExternalId: string,
       created: unknown,
       create: ChatCreate,
-      attachStream = true,
     ): Promise<'adopted' | 'archived'> => {
-      const adoption = adoptCreatedChat(
-        workspaceExternalId,
-        created,
-        create,
-        attachStream,
-      );
+      const adoption = adoptCreatedChat(workspaceExternalId, created, create);
       // Adopted either way: the archive no longer has to hold on for it.
       create.release();
       if (adoption.kind === 'adopted') return 'adopted';
@@ -11484,9 +11382,6 @@ export function useCloudWorkspaces({
         terminalSessionsRef.current = remaining;
         setTerminalSessionsByChat(remaining);
         clientRef.current?.resetStream(chatId);
-        const priorStreamCursors = new Map(streamCursorsRef.current);
-        priorStreamCursors.delete(chatId);
-        streamCursorsRef.current = priorStreamCursors;
         setSendError(null);
         const reloadRevision = reloadRevisionRef.current + 1;
         continuedReloadRevisionByChatRef.current.set(chatId, reloadRevision);
@@ -11625,7 +11520,6 @@ export function useCloudWorkspaces({
               cloudExternalIdOf(workspaceLocalId),
               chat,
               create,
-              false,
             )) === 'archived'
           ) {
             throw new Error(CLOUD_FORK_FAILED_MESSAGE);
@@ -11753,7 +11647,7 @@ export function useCloudWorkspaces({
         try {
           // Sent once. Busy, rate-limited and unconfirmed answers come back to
           // the user; none is retried here.
-          // With canopy-web-core-client on, core.workspace.create under
+          // With the web core client on, core.workspace.create under
           // this claim where the connection serves it (CAN-6093).
           answer = await requestCloudRepositoryCreate(
             request,
@@ -12466,7 +12360,7 @@ export function useCloudWorkspaces({
         const provisioningCaller = firstWorkspaceOnly
           ? 'background'
           : 'foreground';
-        // With canopy-web-core-client on, core.workspace.create under the
+        // With the web core client on, core.workspace.create under the
         // same claim where the connection serves it (CAN-6093). Its answer
         // names no listing row, so the listing is refetched below.
         const webCore = webCoreUnlessRefused(webCoreRef.current);
@@ -12761,7 +12655,7 @@ export function useCloudWorkspaces({
             try {
               const created = await retryWhileProvisioning(
                 () => {
-                  // With canopy-web-core-client on, the same create over the
+                  // With the web core client on, the same create over the
                   // web core, answered as the route answers (CAN-6093); one
                   // its params can't carry keeps the route.
                   const connection = webCoreUnlessRefused(webCoreRef.current);
@@ -14514,14 +14408,13 @@ export function useCloudWorkspaces({
         createdChats: debugCreatedChatsRef.current,
         activityByChat: debugActivityRef.current,
         activeChatIds: new Set([
-          ...streamingActivity.bootstrapActiveChatIds,
           ...streamingActivity.optimisticPendingChatIds,
           ...[...streamingActivity.liveMessages.values()].map(
             (event) => event.chatId,
           ),
         ]),
         unknownChatIds: new Set(
-          Object.keys(bootstrap?.unknownStreamLivenessByChat ?? {})
+          Object.keys(bootstrap?.degradedBootstrapByChat ?? {})
             .map(cloudChatLocalId)
             // A settled stream is newer evidence than bootstrap uncertainty.
             .filter(
@@ -14573,8 +14466,7 @@ export function useCloudWorkspaces({
       (webCoreEnabled ? (bootstrapShell?.workspaces ?? []) : []).flatMap(
         (workspace) =>
           workspace.chats.flatMap((chat) =>
-            chat.protocolVersion !== undefined &&
-            !refusedListedV2.has(cloudChatLocalId(chat.externalId))
+            chat.protocolVersion !== undefined
               ? [
                   [
                     cloudChatLocalId(chat.externalId),
@@ -14619,7 +14511,6 @@ export function useCloudWorkspaces({
     boundChatIds,
     bootstrapShell?.workspaces,
     enabled,
-    refusedListedV2,
     shellState,
     webCoreEnabled,
   ]);
@@ -14654,18 +14545,6 @@ export function useCloudWorkspaces({
       }),
     [chainChatOperation, continueTerminalChatInOperation],
   );
-  // An opened chat's binding is never a background one.
-  const bindingBackgroundChatIds = useMemo(
-    () =>
-      earlyActivatedChatIds.length === 0
-        ? backgroundBindingChatIds
-        : new Set(
-            [...backgroundBindingChatIds].filter(
-              (chatId) => !earlyActivatedChatIds.includes(chatId),
-            ),
-          ),
-    [backgroundBindingChatIds, earlyActivatedChatIds],
-  );
   const bindings =
     conversationBindingDescriptors.length === 0
       ? null
@@ -14673,13 +14552,11 @@ export function useCloudWorkspaces({
 
         createElement(CloudConversationBindings, {
           bindings: conversationBindingDescriptors,
-          backgroundChatIds: bindingBackgroundChatIds,
           queueRoute: webCoreQueue,
           bindFromWebCoreThreads: webCoreEnabled,
           ...(discoveryOnlyChatIds === undefined
             ? {}
             : { discoveryOnlyChatIds, onDiscoveredV2: recordDiscoveredV2 }),
-          onListedV2Refused: recordRefusedListedV2,
           onRecheckShare: recheckSharedChat,
           client,
           userMessageIdFor: userMessageIdForV2,
@@ -14746,7 +14623,7 @@ export function useCloudWorkspaces({
             ),
             ...listedV2,
           ]),
-        ].filter((chatId) => !refusedListedV2.has(chatId))
+        ]
       : [],
     v1ChatIds: enabled
       ? Object.entries(protocolVersionByChat).flatMap(([chatId, version]) =>
@@ -14804,6 +14681,11 @@ export function useCloudWorkspaces({
     snapshotMessagesAuthoritativeByChat: enabled
       ? snapshotMessagesAuthoritativeByChat
       : {},
+    conversationLoadErrorByChat: enabled ? conversationLoadErrorByChat : {},
+    retryConversation,
+    olderPageErrorByChat: enabled ? olderPageErrorByChat : {},
+    retryOlderPage,
+    dismissOlderPageError,
     continueTerminalChat,
     forkTerminalChat,
     sendCommand,

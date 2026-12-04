@@ -4,6 +4,12 @@ import { isAuthorityQualifiedId } from '../authority-qualified-id';
 import { isBotProjectId, STANDALONE_CHAT_PROJECT_ID } from '../chat-targets';
 import { MUTATION_FENCE_RESERVED_WORKSPACE_IDS } from '../canopy-core/core/mutationFence/registry';
 import {
+  PLAN_EXIT_APPROVAL_MESSAGE,
+  PLAN_PROPOSAL_APPROVAL_MESSAGE,
+  TrackedPlanImplementationInputSchema,
+} from '../canopy-core/chat-plan-review';
+import { isRemoteControlPlanReviewSource } from './shell';
+import {
   isHostedAnswers,
   isHostedId,
   isHostedPluginSelections,
@@ -13,6 +19,10 @@ import {
   isSidebarItemGroupId,
   SIDEBAR_ITEM_GROUP_NAME_LIMIT,
 } from '../sidebar/sidebar-item-groups';
+import {
+  isDeliveryEditToken,
+  type ChatInputDeliveryAction,
+} from './shell/input-delivery';
 import {
   DESKTOP_ONE_WINDOW_MIN_PROTOCOL_VERSION,
   DESKTOP_ONE_WINDOW_MODE,
@@ -56,7 +66,8 @@ import {
  * The `sidebar`, `chats`, `composer` and `approvals` capabilities are
  * read-only: what the desktop chat backend (`stores/chat/backend.ts`) and the
  * sidebar read and follow (CAN-7758). So is `pluginCatalog`, whose read names
- * only its project (CAN-8379). The `createChat`, `send`,
+ * only its project (CAN-8379), and `changes`, whose reads name a path and
+ * are held to their fields (CAN-7777). The `createChat`, `send`,
  * `answerApprovals`, `answerQuestions`, `settings`, `readState`, `modes`,
  * `queue` and `planResolution` capabilities change things, and every call in them
  * carries only the fields of its allowlist
@@ -245,6 +256,13 @@ export const ONE_WINDOW_CAPABILITY_CHANNELS = {
    */
   deliveryActions: ['chat:command'],
   /**
+   * A delivery row's edit session (CAN-8815): the same delivery actions
+   * carrying the `editToken` this computer minted at Edit, so that computer
+   * refuses a draft, Save or Close from an editor it has since reopened.
+   * Without it, a controller sends no token and saves only on Save or Close.
+   */
+  deliveryEditTokens: ['chat:command'],
+  /**
    * That computer's plugin, skill, collection and MCP catalog for a paired
    * chat's Plugins picker (CAN-8379), read only, for one project id. The
    * host strips marketplace source URLs, provenance and plugin MCP URLs from
@@ -257,12 +275,30 @@ export const ONE_WINDOW_CAPABILITY_CHANNELS = {
    * Resolve a paired chat's waiting plan (CAN-8569): the resolution patch
    * guarded by the request it reviewed, as the shared `resolvePlanExit`
    * sends it, held to its values. The tracked plan's write and the
-   * implementation send aren't served yet: they land with the source check
-   * under the plan lock (CAN-8678) and the host's terminal rule (CAN-8704).
-   * The host holds the patch to the session's pairing as for any settings
-   * patch. Plan mode stays off (CAN-8360).
+   * implementation send are `planReview`'s. The host holds the patch to the
+   * session's pairing as for any settings patch. Plan mode stays off
+   * (CAN-8360).
    */
   planResolution: ['chat:command'],
+  /**
+   * The rest of a paired plan approval (CAN-8569 part 3a-2), after
+   * `planResolution`'s decision, as the shared `resolvePlanExit` sends it:
+   * the tracked plan's approval write, bound to the revision, source and
+   * pending review it read (CAN-8678), and the implementation send linked
+   * to that revision with the fixed approval text. The host admits the
+   * write only after the chat's own decision for that plan and revision has
+   * committed, and the send only for a plan approved at that revision
+   * (CAN-8704 keeps it out of a terminal-driven chat).
+   */
+  planReview: ['tracked-plans:update', 'chat:command'],
+  /**
+   * The host makes a send while a chat's Codex proposal waits ask for a new
+   * proposal, as that computer's own composer does (CAN-8901). It serves no
+   * new call: a paired window revises with an ordinary send. A paired Codex
+   * plan offers Approve and its revise row only where this is announced, so
+   * a revision can't be answered in prose and leave the old plan approvable.
+   */
+  planRevise: ['chat:command'],
   /**
    * What a task's Activity reads from that computer (CAN-7777): its
    * summary, its tracked plans and its chats' live background tasks, with
@@ -281,6 +317,19 @@ export const ONE_WINDOW_CAPABILITY_CHANNELS = {
     'activity:list-live-bg-tasks',
     'activity:live-bg-tasks-changed',
   ],
+  /**
+   * A task's changed files and their diffs, read only (CAN-7777): what its
+   * Activity's Changed Files and the diff panel show. Each read is held to
+   * its reviewed fields (`oneWindowChangesReadAllowed`): that computer's own
+   * ids, never a synthetic workspace; a relative path with no `..` segment;
+   * a known diff source. The host's own validation still runs, and it
+   * withholds a diff of a file holding agent secret values whole, as for
+   * every reader. Reading the changed files starts that computer's throttled
+   * automatic fetch, as its own window's read does. Reverting a file stays
+   * off (CAN-8580). A turn's snapshot diff joins under its own capability
+   * once the host binds it to a recorded turn.
+   */
+  changes: ['activity:changed-files', 'activity:file-diff'],
 } as const satisfies Readonly<Record<string, readonly string[]>>;
 
 export type OneWindowCapability = keyof typeof ONE_WINDOW_CAPABILITY_CHANNELS;
@@ -370,6 +419,72 @@ function matchesShape(
 /** Whether a settings patch is a plan approval's resolution patch. */
 function isPlanResolutionPatch(patch: unknown): boolean {
   return matchesShape(patch, PLAN_RESOLUTION_PATCH);
+}
+
+const ONE_WINDOW_PLAN_WRITE_CHANNEL = 'tracked-plans:update';
+
+/** A source the shared approval serves; OpenCode approves by its own send. */
+function isApprovablePlanSource(value: unknown): boolean {
+  return isRemoteControlPlanReviewSource(value) && value !== 'opencode';
+}
+
+/**
+ * An ISO time with its offset, as the approval stamps it, within the plan
+ * schema's 64 characters.
+ */
+function isApprovalTime(value: unknown): boolean {
+  return (
+    typeof value === 'string' &&
+    value.length <= 64 &&
+    TrackedPlanImplementationInputSchema.shape.startedAt.safeParse(value)
+      .success
+  );
+}
+
+/**
+ * The tracked plan's approval write `resolvePlanExit` sends under
+ * `planReview`, every key and value: bound to the revision, source and
+ * pending review it read (CAN-8678).
+ */
+const PLAN_APPROVAL_WRITE: Readonly<Record<string, ShapeValue>> = {
+  projectId: isHostedId,
+  worktreeId: isHostedId,
+  planId: isHostedId,
+  chatId: isHostedId,
+  expectedRevision: (value) =>
+    typeof value === 'number' && Number.isSafeInteger(value) && value >= 1,
+  expectedSource: isApprovablePlanSource,
+  expectedReviewStatus: 'pending',
+  initiationSource: 'user',
+  reviewStatus: 'approved',
+  approvedAt: isApprovalTime,
+  dismissedAt: null,
+};
+
+const ONE_WINDOW_PLAN_WRITE_FIELDS: ReadonlySet<string> = new Set(
+  Object.keys(PLAN_APPROVAL_WRITE),
+);
+
+/**
+ * The implementation send `resolvePlanExit` links to the approved revision,
+ * under `planReview`: the fixed approval text, and a link naming the send's
+ * own message.
+ */
+function isPlanImplementationSend(command: Record<string, unknown>): boolean {
+  return matchesShape(command, {
+    type: 'chat.send_message',
+    chatId: isHostedId,
+    userMessageId: isHostedId,
+    text: (value) =>
+      value === PLAN_EXIT_APPROVAL_MESSAGE ||
+      value === PLAN_PROPOSAL_APPROVAL_MESSAGE,
+    trackedPlanImplementation: (value) =>
+      TrackedPlanImplementationInputSchema.safeParse(value).success &&
+      isRecord(value) &&
+      isHostedId(value.planId) &&
+      isApprovalTime(value.startedAt) &&
+      value.userMessageId === command.userMessageId,
+  });
 }
 
 /**
@@ -467,6 +582,7 @@ export const ONE_WINDOW_REQUEST_FIELDS: ReadonlyMap<
       'policyRevision',
     ]),
   ],
+  [ONE_WINDOW_PLAN_WRITE_CHANNEL, ONE_WINDOW_PLAN_WRITE_FIELDS],
 ]);
 
 /** The capability a host must announce for each allowlisted request channel. */
@@ -478,6 +594,7 @@ const ONE_WINDOW_REQUEST_CAPABILITY: Readonly<
   'approval:dismiss': 'answerApprovals',
   'chat:model-change': 'settings',
   'chat:queue-cancel': 'queue',
+  [ONE_WINDOW_PLAN_WRITE_CHANNEL]: 'planReview',
 };
 
 function fieldValueAllowed(kind: OneWindowFieldValue, value: unknown): boolean {
@@ -547,7 +664,17 @@ export const ONE_WINDOW_CHAT_COMMAND_FIELDS: ReadonlyMap<
     'chat.create_tab',
     new Set(['type', 'tabId', 'model', 'planMode', 'pluginSelections']),
   ],
-  ['chat.send_message', new Set(['type', 'chatId', 'userMessageId', 'text'])],
+  // A send's implementation link is `planReview`'s (CAN-8569 part 3a-2).
+  [
+    'chat.send_message',
+    new Set([
+      'type',
+      'chatId',
+      'userMessageId',
+      'text',
+      'trackedPlanImplementation',
+    ]),
+  ],
   [
     'chat.answer_question',
     new Set(['type', 'chatId', 'questionId', 'answers']),
@@ -575,7 +702,15 @@ export const ONE_WINDOW_CHAT_COMMAND_FIELDS: ReadonlyMap<
   // A delivery row, by its id and the revision seen (CAN-8532).
   [
     'chat.input_delivery_action',
-    new Set(['type', 'chatId', 'rowId', 'rowRevision', 'action', 'text']),
+    new Set([
+      'type',
+      'chatId',
+      'rowId',
+      'rowRevision',
+      'action',
+      'text',
+      'editToken',
+    ]),
   ],
 ]);
 
@@ -677,15 +812,19 @@ function onlyFields(
 /** The longest message a one-window send carries, as for a hosted one. */
 const ONE_WINDOW_MAX_TEXT_LENGTH = 200_000;
 
-/** The delivery list's actions another computer may take (CAN-8532). */
-const ONE_WINDOW_DELIVERY_ACTIONS: ReadonlySet<string> = new Set([
-  'resend',
-  'resend-original',
-  'edit',
-  'save-draft',
-  'save',
-  'close-editor',
-]);
+/**
+ * The delivery list's actions another computer may take (CAN-8532); a paired
+ * chat's delivery list offers only these.
+ */
+export const ONE_WINDOW_DELIVERY_ACTIONS: ReadonlySet<ChatInputDeliveryAction> =
+  new Set<ChatInputDeliveryAction>([
+    'resend',
+    'resend-original',
+    'edit',
+    'save-draft',
+    'save',
+    'close-editor',
+  ]);
 
 /** A message's text, as a send carries it: not empty and within the bound. */
 function isOneWindowText(value: unknown): boolean {
@@ -746,6 +885,8 @@ function oneWindowCommandValuesAllowed(
       );
     }
     case 'chat.send_message':
+      if (command.trackedPlanImplementation !== undefined)
+        return isPlanImplementationSend(command);
       return (
         isHostedId(command.chatId) &&
         isHostedId(command.userMessageId) &&
@@ -778,10 +919,14 @@ function oneWindowCommandValuesAllowed(
         isHostedId(command.rowId) &&
         isRevision(command.rowRevision) &&
         Number(command.rowRevision) >= 1 &&
-        ONE_WINDOW_DELIVERY_ACTIONS.has(String(command.action)) &&
+        [...ONE_WINDOW_DELIVERY_ACTIONS].some(
+          (action) => action === command.action,
+        ) &&
         (command.text === undefined ||
           (typeof command.text === 'string' &&
-            command.text.length <= ONE_WINDOW_MAX_TEXT_LENGTH))
+            command.text.length <= ONE_WINDOW_MAX_TEXT_LENGTH)) &&
+        (command.editToken === undefined ||
+          isDeliveryEditToken(command.editToken))
       );
     case 'chat.move_queued_message':
       return (
@@ -841,6 +986,19 @@ function oneWindowChatCommandCapability(
     if (isOneWindowModesPatch(command.patch)) return 'modes';
     if (isPlanResolutionPatch(command.patch)) return 'planResolution';
   }
+  // A delivery action naming its edit session needs that session's
+  // capability (CAN-8815); without the token it's a plain delivery action.
+  if (
+    command.type === 'chat.input_delivery_action' &&
+    command.editToken !== undefined
+  )
+    return 'deliveryEditTokens';
+  // A send linked to a plan's approval is the approval's (CAN-8569).
+  if (
+    command.type === 'chat.send_message' &&
+    command.trackedPlanImplementation !== undefined
+  )
+    return 'planReview';
   return typeof command.type === 'string'
     ? ONE_WINDOW_CHAT_COMMAND_CAPABILITY[command.type]
     : undefined;
@@ -1116,6 +1274,61 @@ function oneWindowOrganizeAllowed(
   }
 }
 
+/** The `changes` reads, each held to its own fields (CAN-7777). */
+export const ONE_WINDOW_CHANGES_CHANNELS: ReadonlySet<string> = new Set(
+  ONE_WINDOW_CAPABILITY_CHANNELS.changes,
+);
+
+const ONE_WINDOW_DIFF_SOURCES: ReadonlySet<unknown> = new Set([
+  'uncommitted',
+  'committed',
+  'combined',
+]);
+
+/** The longest repository-relative path a `changes` read names. */
+const ONE_WINDOW_MAX_PATH_LENGTH = 4096;
+
+/**
+ * A path inside the task's repository: relative, bounded, with no `..`
+ * segment, NUL or drive letter. The host's `validateFilePath` checks it
+ * again.
+ */
+function isRepoRelativePath(value: unknown): boolean {
+  return (
+    typeof value === 'string' &&
+    value.length > 0 &&
+    value.length <= ONE_WINDOW_MAX_PATH_LENGTH &&
+    !value.includes('\0') &&
+    !/^([\\/]|[A-Za-z]:)/.test(value) &&
+    !value.split(/[\\/]+/).includes('..')
+  );
+}
+
+/** One `changes` read with only its reviewed fields and values (CAN-7777). */
+function oneWindowChangesReadAllowed(
+  channel: string,
+  args: readonly unknown[],
+): boolean {
+  const request = args[0];
+  if (args.length !== 1 || !isRecord(request) || !isOwnWorktree(request))
+    return false;
+  const has = (fields: readonly string[]): boolean =>
+    onlyFields(request, new Set(['projectId', 'worktreeId', ...fields]));
+  switch (channel) {
+    case 'activity:changed-files':
+      return has([]);
+    case 'activity:file-diff':
+      return (
+        has(['filePath', 'source', 'repoId']) &&
+        isRepoRelativePath(request.filePath) &&
+        ONE_WINDOW_DIFF_SOURCES.has(request.source) &&
+        isOptional(request.repoId, isOwnId)
+      );
+    default:
+      return false;
+  }
+}
+
 /** The model catalog, read without the options that start discovery. */
 function oneWindowModelRegistryReadAllowed(args: readonly unknown[]): boolean {
   if (args.length === 0) return true;
@@ -1161,6 +1374,13 @@ export function oneWindowInvocationAllowed(
     );
   }
   if (ONE_WINDOW_READ_CHANNELS.has(channel)) return true;
+  // A task's changes name a path, so each read is held to its fields, and
+  // only where the host announced them (CAN-7777).
+  if (ONE_WINDOW_CHANGES_CHANNELS.has(channel))
+    return (
+      (capabilities === undefined || capabilities.has('changes')) &&
+      oneWindowChangesReadAllowed(channel, args)
+    );
   if (channel === ONE_WINDOW_CHAT_COMMAND_CHANNEL)
     return oneWindowChatCommandAllowed(args, capabilities);
   if (ONE_WINDOW_ORGANIZE_CHANNELS.has(channel))
@@ -1189,6 +1409,8 @@ export function oneWindowInvocationAllowed(
     return false;
   if (channel === ONE_WINDOW_APPROVAL_RESPOND_CHANNEL)
     return oneWindowApprovalResponseAllowed(request);
+  if (channel === ONE_WINDOW_PLAN_WRITE_CHANNEL)
+    return matchesShape(request, PLAN_APPROVAL_WRITE);
   const values = ONE_WINDOW_REQUEST_VALUES.get(channel);
   return (
     values !== undefined &&

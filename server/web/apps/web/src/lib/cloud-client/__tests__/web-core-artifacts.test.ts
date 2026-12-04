@@ -26,6 +26,13 @@ import {
   removeCloudWorkspaceFile,
   uploadCloudWorkspaceFile,
 } from '../cloud-workspace-files';
+import {
+  buildDeliverableLocator,
+  cloudDeliverableContentPath,
+  type CloudDeliverableFile,
+} from '../cloud-deliverables';
+import { resolveCloudDocumentBytes } from '../document-bytes';
+import { cloudSandboxFileRootId } from '@canopy/protocol/cloud-session';
 
 // The browser's cloud chat attachment and workspace file uploads and deletes
 // (CAN-6108): with a web core connection (canopy-web-core-client on) they go
@@ -39,6 +46,7 @@ const FILE = '44444444-4444-4444-8444-444444444444';
 const VERSION = '55555555-5555-4555-8555-555555555555';
 const UPLOAD = '66666666-6666-4666-8666-666666666666';
 const OPERATION = '77777777-7777-4777-8777-777777777777';
+const DELIVERABLE = '88888888-8888-4888-8888-888888888888';
 const SOURCE = `https://core.example/attachments/${ATTACHMENT}`;
 
 const routes: { path: string; method: string }[] = [];
@@ -46,6 +54,16 @@ jest.mock('@/lib/backend-api/base', () => ({
   backendApiUrl: (path: string) => `https://example.com/api${path}`,
   fetchBackendUrl: (path: string, init: RequestInit): Promise<Response> => {
     routes.push({ path, method: init.method ?? 'GET' });
+    // A sleeping sandbox: the probe answers not ready, a wake its bytes.
+    if (path.includes('/files/download?'))
+      return Promise.resolve(
+        path.endsWith('wake=true')
+          ? new Response('woken')
+          : Response.json(
+              { error: { code: 'SANDBOX_NOT_READY' } },
+              { status: 409 },
+            ),
+      );
     if (init.method === 'DELETE')
       return Promise.resolve(new Response(null, { status: 204 }));
     return Promise.resolve(
@@ -80,6 +98,7 @@ jest.mock('@/lib/remote-control/safe-fetch', () => ({
 }));
 const saved: string[] = [];
 jest.mock('@/lib/cloud/download-sandbox-file', () => ({
+  ...jest.requireActual('@/lib/cloud/download-sandbox-file'),
   saveResponseAsDownload: async (_response: Response, name: string) => {
     saved.push(name);
   },
@@ -87,6 +106,8 @@ jest.mock('@/lib/cloud/download-sandbox-file', () => ({
 
 const calls: { method: string; params: Record<string, unknown> }[] = [];
 let refusal: CanopyErrorPayload | null = null;
+/** A call of this method fails once, as on a connection that just dropped. */
+let dropped: string | null = null;
 /** While set, every call of `held.method` waits for `held.until`. */
 let held: { method: string; until: Promise<void> } | null = null;
 const owners: WebCoreConnection[] = [];
@@ -142,6 +163,23 @@ const RESULTS: Record<string, (params: Record<string, unknown>) => unknown> = {
   'worker.artifact.download.open': (params) => ({
     contentPath: `/cloud/from-op/${String(params.artifactId)}/content`,
   }),
+  'core.artifact.list': (params) => ({
+    artifacts: [
+      {
+        artifactId: `dlv:${CHAT}:${DELIVERABLE}`,
+        owner: params.owner,
+        kind: 'file',
+        name: 'notes.txt',
+        mediaType: 'text/plain',
+        sizeBytes: 5,
+        sha256: hex('hello'),
+        createdAt: '2026-11-10T00:00:00.000Z',
+        availability: 'available',
+        transfer: null,
+      },
+    ],
+    nextCursor: null,
+  }),
 };
 
 function open(): WebCoreConnection {
@@ -154,6 +192,14 @@ function open(): WebCoreConnection {
           async (params: Record<string, unknown>): Promise<unknown> => {
             calls.push({ method, params });
             if (refusal) throw new CanonicalCoreError(refusal);
+            if (dropped === method) {
+              dropped = null;
+              throw new CanonicalCoreError({
+                kind: 'unavailable',
+                message: 'The connection dropped.',
+                retry: { kind: 'same_request' },
+              });
+            }
             if (held?.method === method) await held.until;
             return result(params);
           },
@@ -214,6 +260,7 @@ beforeEach(() => {
   calls.length = 0;
   routes.length = 0;
   refusal = null;
+  dropped = null;
   held = null;
 });
 
@@ -568,6 +615,102 @@ describe('cloud attachments and workspace files over the web core (CAN-6108)', (
       `https://example.com/api/cloud/workspaces/${WORKSPACE}/files/${FILE}/content?version=${VERSION}`,
     ]);
     expect(calls).toEqual([]);
+  });
+
+  it('reads a saved file at the content route the web core answers, or its own without a connection', async () => {
+    const webCore = await online(open());
+    await expect(
+      cloudDeliverableContentPath(CHAT, DELIVERABLE, webCore),
+    ).resolves.toBe(`/cloud/from-op/deliverable:${DELIVERABLE}/content`);
+    await expect(
+      cloudDeliverableContentPath(CHAT, DELIVERABLE, null),
+    ).resolves.toBe(`/cloud/chats/${CHAT}/deliverables/${DELIVERABLE}/content`);
+    expect(calls).toEqual([
+      {
+        method: 'worker.artifact.download.open',
+        params: {
+          artifactId: `deliverable:${DELIVERABLE}`,
+          scope: { chatId: CHAT },
+        },
+      },
+    ]);
+    expect(routes).toEqual([]);
+  });
+
+  it('previews a saved copy from the content route the web core answers', async () => {
+    const webCore = await online(open());
+    const worktreeId = `cloud:wt:${CHAT}`;
+    const relativePath = buildDeliverableLocator({
+      chatId: CHAT,
+      deliverableId: DELIVERABLE,
+      filename: 'notes.txt',
+    });
+    const savedFile: CloudDeliverableFile = {
+      chatId: CHAT,
+      deliverableId: DELIVERABLE,
+      filename: 'notes.txt',
+      relativePath,
+      mediaType: 'text/plain',
+      sizeBytes: 5,
+      contentSha256: 'a'.repeat(64),
+      createdAt: '2026-11-10T00:00:00.000Z',
+    };
+    const result = await resolveCloudDocumentBytes(
+      {
+        projectId: `cloud:ws:${WORKSPACE}`,
+        worktreeId,
+        fileRootLocalId: cloudSandboxFileRootId(worktreeId, CHAT),
+        relativePath,
+      },
+      new AbortController().signal,
+      savedFile,
+      { webCore },
+    );
+    expect(result.status).toBe('ready');
+    expect(calls).toEqual([
+      {
+        method: 'worker.artifact.download.open',
+        params: {
+          artifactId: `deliverable:${DELIVERABLE}`,
+          scope: { chatId: CHAT },
+        },
+      },
+    ]);
+    expect(routes).toEqual([
+      {
+        path: `/cloud/from-op/deliverable:${DELIVERABLE}/content`,
+        method: 'GET',
+      },
+    ]);
+  });
+
+  it("previews a sleeping sandbox's deliverable from its saved copy's route when the web core can't answer its content route, never waking it", async () => {
+    const webCore = await online(open());
+    dropped = 'worker.artifact.download.open';
+    const worktreeId = `cloud:wt:${CHAT}`;
+    const result = await resolveCloudDocumentBytes(
+      {
+        projectId: `cloud:ws:${WORKSPACE}`,
+        worktreeId,
+        fileRootLocalId: cloudSandboxFileRootId(worktreeId, CHAT),
+        relativePath: 'deliverables/session-1/notes.txt',
+      },
+      new AbortController().signal,
+      undefined,
+      {
+        webCore,
+        savedCopyChats: [{ chatId: CHAT, coreAgentSessionId: 'session-1' }],
+      },
+    );
+    expect(result.status).toBe('ready');
+    expect(calls.map(({ method }) => method)).toEqual([
+      'core.artifact.list',
+      'worker.artifact.download.open',
+    ]);
+    expect(routes.map(({ path }) => path)).toEqual([
+      `/cloud/chats/${CHAT}/files/download?path=deliverables%2Fsession-1%2Fnotes.txt&wake=false`,
+      `/cloud/chats/${CHAT}/deliverables/${DELIVERABLE}/content`,
+    ]);
   });
 
   it('reads a too-large refusal as the route’s 413', async () => {

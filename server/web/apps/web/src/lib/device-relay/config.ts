@@ -48,6 +48,16 @@ function normalizeSecret(raw: string | undefined): string | null {
   return value.length >= DEVICE_RELAY_TOKEN_SECRET_MIN_LENGTH ? value : null;
 }
 
+/**
+ * Bearer secret the relay presents when it pulls the revoked-token list
+ * (CAN-7468); null while unset, which keeps the pull route refusing.
+ */
+export function readDeviceRelayRevocationsSecret(
+  env: RuntimeEnvironment = process.env,
+): string | null {
+  return normalizeSecret(env.DEVICE_RELAY_REVOCATIONS_SECRET);
+}
+
 export function readDeviceRelayConfig(
   env: RuntimeEnvironment = process.env,
 ): DeviceRelayConfig | null {

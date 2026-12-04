@@ -18,6 +18,8 @@ export interface DeviceRelayConfig {
    * undefined when nothing in front of the relay limits connection age.
    */
   maxConnectionAgeMs: number | undefined;
+  /** The revoked-token pull (CAN-7468); undefined when not configured. */
+  revocations: { url: string; secret: string } | undefined;
 }
 
 export class DeviceRelayConfigError extends Error {
@@ -74,6 +76,59 @@ function parseMaxConnectionAge(value: string | undefined): number | undefined {
   return seconds * 1000;
 }
 
+/** 127.0.0.0/8, ::1 or localhost, as `URL` normalizes them. */
+function isLoopbackHost(hostname: string): boolean {
+  return (
+    hostname === 'localhost' ||
+    hostname === '[::1]' ||
+    /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(hostname)
+  );
+}
+
+/** Both revocation settings or neither; a half-set pair is a mistake. */
+function parseRevocations(
+  environment: NodeJS.ProcessEnv,
+): DeviceRelayConfig['revocations'] {
+  const url = environment.DEVICE_RELAY_REVOCATIONS_URL?.trim() ?? '';
+  const secret = environment.DEVICE_RELAY_REVOCATIONS_SECRET?.trim() ?? '';
+  if (url === '' && secret === '') return undefined;
+  if (url === '' || secret === '') {
+    throw new DeviceRelayConfigError(
+      'DEVICE_RELAY_REVOCATIONS_URL and DEVICE_RELAY_REVOCATIONS_SECRET must be set together.',
+    );
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch {
+    throw new DeviceRelayConfigError(
+      'DEVICE_RELAY_REVOCATIONS_URL must be a URL.',
+    );
+  }
+  // The pull carries the bearer secret and decides which sockets close, so
+  // it never crosses a network in plaintext.
+  if (
+    parsed.protocol !== 'https:' &&
+    !(parsed.protocol === 'http:' && isLoopbackHost(parsed.hostname))
+  ) {
+    throw new DeviceRelayConfigError(
+      'DEVICE_RELAY_REVOCATIONS_URL must be an https URL; http is allowed only for a loopback host.',
+    );
+  }
+  // fetch refuses a URL with credentials, so every pull would fail open.
+  if (parsed.username !== '' || parsed.password !== '') {
+    throw new DeviceRelayConfigError(
+      'DEVICE_RELAY_REVOCATIONS_URL must not carry credentials; the secret is set on its own.',
+    );
+  }
+  if (secret.length < MIN_DEVICE_RELAY_TOKEN_SECRET_LENGTH) {
+    throw new DeviceRelayConfigError(
+      `DEVICE_RELAY_REVOCATIONS_SECRET must be at least ${MIN_DEVICE_RELAY_TOKEN_SECRET_LENGTH} characters.`,
+    );
+  }
+  return { url, secret };
+}
+
 export function parseDeviceRelayEnvironment(
   environment: NodeJS.ProcessEnv,
 ): DeviceRelayConfig {
@@ -94,5 +149,6 @@ export function parseDeviceRelayEnvironment(
     maxConnectionAgeMs: parseMaxConnectionAge(
       environment.DEVICE_RELAY_MAX_CONNECTION_AGE_SEC,
     ),
+    revocations: parseRevocations(environment),
   };
 }

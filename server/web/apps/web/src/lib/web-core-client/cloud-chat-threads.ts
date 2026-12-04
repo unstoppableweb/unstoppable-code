@@ -23,6 +23,7 @@ import {
   type CoreCoworkInvoker,
   type CoreCoworkStream,
   type ProjectCloudChatMessages,
+  projectCloudChatTranscript,
 } from '@canopy/app-state/core-cowork';
 import type { ChatStoreState } from '@canopy/app-state';
 import { projectAgentTaskTranscript } from '@canopy/agent-transcript/agent-tasks';
@@ -35,12 +36,14 @@ import {
 import {
   orderedSettingsHeldChanges,
   parseChatWatcherFiredInfo,
+  type RemoteControlChatMessage,
   type RemoteControlTurnTimerAutoRoutedModel,
 } from '@canopy/protocol/remote-control/shell';
 import { parseAgentSentInfo } from '@canopy/protocol/remote-control/shell/external-agent-sender';
 import {
   CORE_CHAT_EVENTS_AGENT_WORK_REVISION,
   CORE_CHAT_EVENTS_CHAT_SCOPE_REVISION,
+  CoreChatTranscriptPageResultSchema,
   type CoreChatQueueEntry,
 } from '@canopy/protocol/canopy-core';
 import type {
@@ -49,6 +52,7 @@ import type {
 } from '@/lib/cloud-client/conversation-host-binding';
 import { withCloudDelegationCard } from '@/lib/cloud/cloud-delegation-parts';
 import type { WebCoreConnection } from './web-core-connection';
+import { cloudExternalIdOf } from '@/lib/cloud-client/cloud-snapshot';
 
 /**
  * Hidden cloud chats kept streaming, so switching back needs no re-read.
@@ -116,6 +120,103 @@ const projectWebCoreCloudChatRows: ProjectCloudChatMessages = ({
       );
     },
   });
+
+/**
+ * An older page of a chat no thread holds yet (CAN-6924), read as
+ * `core.chat.transcript.page` the way a thread reads one: its messages under
+ * `target.key`, and the position before them while older ones are left.
+ * `'v1'`: a conversation v1 chat, which reads no history on the web.
+ */
+export async function readWebCoreCloudChatHistory(
+  connection: WebCoreConnection,
+  target: CloudChatThreadTarget,
+  before: number | undefined,
+): Promise<
+  { messages: RemoteControlChatMessage[]; before: number | null } | 'v1'
+> {
+  const { workspaceId, worktreeId, chatId } = target;
+  const reply = await connection.invoker.request('core.chat.transcript.page', {
+    scope: { workspaceId, worktreeId, chatId },
+    ...(before === undefined ? {} : { before }),
+  });
+  if (!reply.ok) {
+    const { details } = reply.error;
+    if (isRecord(details) && details.reason === 'conversation_v1') return 'v1';
+    throw new Error('Could not load older messages');
+  }
+  const page = CoreChatTranscriptPageResultSchema.safeParse(reply.value);
+  if (!page.success) throw new Error('Invalid cloud chat history');
+  return {
+    // The bound thread's projection, so a reply keeps its step ids and its
+    // artifact cards as the thread shows them.
+    messages: projectCloudChatTranscript({
+      chatKey: target.key,
+      messages: page.data.messages,
+      tasks: [],
+      project: projectWebCoreCloudChatMessages,
+    }).messages,
+    before:
+      page.data.before !== undefined && page.data.before > 0
+        ? page.data.before
+        : null,
+  };
+}
+
+/**
+ * The shared chat panel's first older-page cursor: the page snapshot already
+ * shows the newest rows. REST reads it as an offset; the web core, which
+ * pages by position, reads it as "older than the newest page".
+ */
+export const CLOUD_CHAT_HISTORY_FIRST_CURSOR = '50';
+const CORE_CURSOR = 'core:';
+
+/**
+ * An older page of an unbound chat (CAN-6924). A `core:` cursor stays on the
+ * web core, failing while it can't serve the chat so the pane keeps its
+ * cursor; the panel's first cursor or none picks the web core when it serves
+ * the chat; any other cursor is REST's. `undefined`: read it over REST.
+ */
+export async function readUnboundCloudChatHistory(
+  connection: WebCoreConnection | null,
+  target: CloudChatThreadTarget | null,
+  cursor: string | null,
+): Promise<
+  | { messages: RemoteControlChatMessage[]; nextCursor: string | null }
+  | 'v1'
+  | undefined
+> {
+  const onCore = cursor?.startsWith(CORE_CURSOR) === true;
+  if (!onCore && cursor !== null && cursor !== CLOUD_CHAT_HISTORY_FIRST_CURSOR)
+    return undefined;
+  const served =
+    connection !== null &&
+    target !== null &&
+    connection.getSnapshot().state === 'online';
+  if (!onCore && !served) return undefined;
+  if (!served) throw new Error('Could not load older messages');
+  let before: number | undefined;
+  if (onCore) {
+    before = Number(cursor?.slice(CORE_CURSOR.length));
+    if (!Number.isSafeInteger(before) || before < 1)
+      throw new Error('Invalid history cursor');
+  }
+  let page = await readWebCoreCloudChatHistory(connection, target, before);
+  if (page === 'v1') return 'v1';
+  const messages = page.messages;
+  // The panel shows the newest rows already: its first click reads past them.
+  if (cursor === CLOUD_CHAT_HISTORY_FIRST_CURSOR && page.before !== null) {
+    page = await readWebCoreCloudChatHistory(connection, target, page.before);
+    if (page === 'v1') return 'v1';
+    const shown = new Set(messages.map((message) => message.messageId));
+    messages.unshift(
+      ...page.messages.filter((message) => !shown.has(message.messageId)),
+    );
+  }
+  return {
+    messages,
+    nextCursor: page.before === null ? null : `${CORE_CURSOR}${page.before}`,
+  };
+}
 
 interface ChatStoreHandle {
   getState(): ChatStoreState;
@@ -536,23 +637,51 @@ export function rereadWebCoreCloudChatConversation(
 /**
  * A page of `chatKey`'s v2 conversation over the web core (CAN-6924): the
  * snapshot without a cursor, an older history page with one, each the body
- * REST answers. Null without a thread, on a connection that serves no paging,
- * or when the read fails (a single message too large among them), so the
- * caller reads that page over REST.
+ * REST answers. `tooLarge` when one message is over the page's ceiling; null
+ * without a thread, on a connection that serves no paging, or when the read
+ * fails, and the binding reads it again later.
  */
+/**
+ * The page's chat scopes over its connection (CAN-6924), set as the page's
+ * web core chats change: a chat a page load opens reads its conversation by
+ * its own scope before its thread binds.
+ */
+let pageScopes: {
+  readonly connection: WebCoreConnection;
+  readonly scopeFor: (
+    chatKey: string,
+  ) => Pick<CloudChatThreadTarget, 'workspaceId' | 'worktreeId'> | null;
+} | null = null;
+
+/** Sets the page's chat scopes, or clears them (null). */
+export function setWebCoreCloudChatScopes(next: typeof pageScopes): void {
+  pageScopes = next;
+}
+
 export async function readWebCoreCloudChatConversationPage(
   chatKey: string,
   cursor?: string,
-): Promise<unknown> {
+): Promise<{ readonly page: unknown } | { readonly tooLarge: true } | null> {
   const thread = threads.get(chatKey)?.thread;
-  const connection = boundTo?.connection;
+  const scope = pageScopes?.scopeFor(chatKey) ?? null;
+  const read =
+    thread !== undefined && boundTo !== null
+      ? { connection: boundTo.connection, target: thread.target }
+      : pageScopes !== null && scope !== null
+        ? {
+            connection: pageScopes.connection,
+            target: { ...scope, chatId: cloudExternalIdOf(chatKey) },
+          }
+        : null;
+  const connection = read?.connection;
   if (
-    thread === undefined ||
+    read === null ||
     connection === undefined ||
+    connection.getSnapshot().state !== 'online' ||
     connection.serves?.('core.chat.conversation.page') !== true
   )
     return null;
-  const { workspaceId, worktreeId, chatId } = thread.target;
+  const { workspaceId, worktreeId, chatId } = read.target;
   const reply = await connection.invoker.request(
     'core.chat.conversation.page',
     {
@@ -561,11 +690,14 @@ export async function readWebCoreCloudChatConversationPage(
       ...(cursor === undefined ? {} : { cursor }),
     },
   );
-  return reply.ok &&
-    typeof reply.value === 'object' &&
+  if (!reply.ok)
+    return reply.error.code === 'core.chat.conversation.page.tooLarge'
+      ? { tooLarge: true }
+      : null;
+  return typeof reply.value === 'object' &&
     reply.value !== null &&
     'page' in reply.value
-    ? reply.value.page
+    ? { page: reply.value.page }
     : null;
 }
 

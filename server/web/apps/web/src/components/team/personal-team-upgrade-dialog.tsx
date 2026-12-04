@@ -40,7 +40,11 @@ export function PersonalTeamUpgradeDialog({
   const router = useRouter();
   const { selectOrganizationWhenListed, workspaceContext } =
     useWorkspaceContextOrganizations();
-  const port = useBrowserUpgradePort(accountKey, computerProjects);
+  const port = useBrowserUpgradePort(
+    accountKey,
+    computerProjects,
+    personalOrganizationId,
+  );
   const recovery = useMemo(
     () => createBrowserUpgradeRecovery(accountKey),
     [accountKey],

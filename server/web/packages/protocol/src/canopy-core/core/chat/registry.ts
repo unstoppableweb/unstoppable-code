@@ -73,6 +73,11 @@ import {
   CoreChatVisualReadResultSchema,
 } from './visual';
 import {
+  CoreChatAttachmentPreviewReadErrorSchema,
+  CoreChatAttachmentPreviewReadParamsSchema,
+  CoreChatAttachmentPreviewReadResultSchema,
+} from './attachment-preview';
+import {
   CoreChatSendReceiptParamsSchema,
   CoreChatSendReceiptResultSchema,
   CoreChatSendReceiptErrorSchema,
@@ -291,6 +296,19 @@ export const CORE_CHAT_QUERY_DEFINITIONS = defineCanopyQueryRegistry('core', {
     params: CoreChatVisualReadParamsSchema,
     result: CoreChatVisualReadResultSchema,
     error: CoreChatVisualReadErrorSchema,
+  }),
+  // A paired phone's attachment pictures (PM 262): one file a live chat's
+  // message lists, refused unless the record names it.
+  'core.chat.attachmentPreview.read': defineCanopyQuery({
+    plane: 'core',
+    domain: 'chat',
+    version: 1,
+    placement: 'core-only',
+    idempotency: 'inherent',
+    requiredGrants: ['core.chat.read'],
+    params: CoreChatAttachmentPreviewReadParamsSchema,
+    result: CoreChatAttachmentPreviewReadResultSchema,
+    error: CoreChatAttachmentPreviewReadErrorSchema,
   }),
   'core.chat.transfer.list':
     CORE_CHAT_TRANSFER_QUERY_DEFINITIONS['core.chat.transfer.list'],

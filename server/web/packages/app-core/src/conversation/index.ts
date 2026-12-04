@@ -53,6 +53,8 @@ export interface ConversationPresentation {
   readonly sessionStatus: string;
   readonly transcript: readonly ConversationPresentationRow[];
   readonly activeExecution: ConversationPresentationTurn | null;
+  /** The state the host last read; null before its first read. Optional: a host may not track it. */
+  readonly stateVersion?: string | null;
 }
 
 /** A binding the presentation layer opens, reads and closes. */

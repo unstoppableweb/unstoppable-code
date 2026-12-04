@@ -90,6 +90,17 @@ export const VoiceHandoffAnswerParamsSchema = z.strictObject({
   handoffId: VoiceHandoffIdSchema,
   /** The person's yes (`send`) or no (`decline`) to a proposed handoff. */
   answer: z.enum(['send', 'decline']),
+  /**
+   * What the person said, as recognized, when they answered aloud: saved
+   * in the chat as their voice turn, between the proposal and the voice
+   * agent's answer (CAN-8621). Absent for an answer given without speaking.
+   */
+  spoken: z
+    .strictObject({
+      utteranceId: VoiceUtteranceIdSchema,
+      text: z.string().min(1).max(VOICE_TURN_MAX_CHARS),
+    })
+    .optional(),
 });
 export type VoiceHandoffAnswerParams = z.output<
   typeof VoiceHandoffAnswerParamsSchema

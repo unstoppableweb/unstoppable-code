@@ -23,7 +23,7 @@ import { firstScreenOrFetch } from '@/lib/first-screen/first-screen-response';
 import { withDeadline } from './safe-fetch';
 import type { AccountMcpStartRequests } from './mcp-sign-in-page-state';
 
-const ACCOUNT_MCP_READ_TIMEOUT_MS = 15_000;
+const MCP_READ_TIMEOUT_MS = 15_000;
 
 export interface AccountMcpStartData {
   authorizationUrl?: string;
@@ -74,14 +74,18 @@ export async function fetchCloudCuratedMcpServers(
   options: CloudMcpFetchOptions = {},
 ): Promise<CuratedMcpServerEntry[] | null> {
   try {
-    const response = await firstScreenOrFetch(options.firstScreen, () =>
-      fetchBackendUrl(CURATED_MCP_SERVERS_PATH, {
-        signal: options.signal,
-      }),
-    );
-    return curatedMcpServersOf(
-      response.status,
-      response.ok ? await response.json() : null,
+    return await withDeadline(
+      MCP_READ_TIMEOUT_MS,
+      options.signal,
+      async (signal) => {
+        const response = await firstScreenOrFetch(options.firstScreen, () =>
+          fetchBackendUrl(CURATED_MCP_SERVERS_PATH, { signal }),
+        );
+        return curatedMcpServersOf(
+          response.status,
+          response.ok ? await response.json() : null,
+        );
+      },
     );
   } catch {
     return null;
@@ -141,7 +145,7 @@ export async function fetchAccountMcpConnectionRead(
 ): Promise<{ rows: AccountMcpConnection[] | null; complete: boolean }> {
   try {
     return await withDeadline(
-      ACCOUNT_MCP_READ_TIMEOUT_MS,
+      MCP_READ_TIMEOUT_MS,
       options.signal,
       async (signal) => {
         const response = await firstScreenOrFetch(options.firstScreen, () =>
@@ -178,6 +182,13 @@ export function accountMcpConnectionsOf(
 }
 
 /** Resolves with whether the cloud removed the connection. */
+/**
+ * Dispatched on the window after an account connection is disconnected, so
+ * readers of what it changes (the recommendation cues, CAN-8460) read again.
+ */
+export const ACCOUNT_MCP_CONNECTIONS_CHANGED_EVENT =
+  'canopy:account-mcp-connections-changed';
+
 export async function disconnectAccountMcpConnection(
   connectionId: string,
 ): Promise<boolean> {
@@ -186,6 +197,8 @@ export async function disconnectAccountMcpConnection(
       `/cloud/mcp-connections/${encodeURIComponent(connectionId)}`,
       { method: 'DELETE' },
     );
+    if (response.ok && typeof window !== 'undefined')
+      window.dispatchEvent(new Event(ACCOUNT_MCP_CONNECTIONS_CHANGED_EVENT));
     return response.ok;
   } catch {
     return false;

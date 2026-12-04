@@ -42,6 +42,12 @@ import {
   type ConnectionRateLimiter,
   type DeviceRelayRateLimits,
 } from './rate-limit';
+import {
+  createRevocationList,
+  REVOCATION_LIST_BYTES,
+  type RevocationMatch,
+  type RevocationPullOptions,
+} from './revocations';
 import { deviceIdForPublicKey, verifyDeviceRelayToken } from './token';
 
 export const DEVICE_RELAY_HEALTH_PATH = '/healthz';
@@ -58,6 +64,8 @@ const DEFAULT_MAX_MISSED_PONGS = 2;
 const DEFAULT_STALL_TIMEOUT_MS = 30_000;
 const DEFAULT_SHUTDOWN_GRACE_MS = 5_000;
 const DEFAULT_STATS_INTERVAL_MS = 60_000;
+/** How long a revoked client has to answer the close before it is cut off. */
+const DEFAULT_REVOKED_CLOSE_GRACE_MS = 1_000;
 const EMPTY = Buffer.alloc(0);
 /**
  * What a queued frame costs beyond its payload: the WebSocket header and the
@@ -99,6 +107,8 @@ export interface DeviceRelayServerOptions {
   rateLimits?: Partial<DeviceRelayRateLimits>;
   /** How long `close()` waits for clients to finish the close handshake. */
   shutdownGraceMs?: number;
+  /** How long a revoked client has to answer the close before it is cut off. */
+  revokedCloseGraceMs?: number;
   /** How often the relay logs its connection counts and stats. */
   statsIntervalMs?: number;
   /**
@@ -107,6 +117,11 @@ export interface DeviceRelayServerOptions {
    * it cuts them. The relay does not enforce it.
    */
   maxConnectionAgeMs?: number;
+  /**
+   * Where to pull the revoked-token list (CAN-7468). Unset, the relay checks
+   * tokens only for their signature and expiry, as before.
+   */
+  revocations?: RevocationPullOptions;
 }
 
 export interface DeviceRelayServer {
@@ -141,7 +156,8 @@ type CloseCause =
   | 'hello_timeout'
   | TerminateCause
   | 'shutdown'
-  | 'shutdown_terminated';
+  | 'shutdown_terminated'
+  | 'revoked';
 
 interface RelayConnection {
   readonly socket: WebSocket;
@@ -267,14 +283,22 @@ export async function createDeviceRelayServer(
   const { logger, tokenSecret } = options;
   const now = options.now ?? Date.now;
   const clock = (): number => performance.now();
+  const revocationList =
+    options.revocations === undefined
+      ? null
+      : createRevocationList(options.revocations, logger, now);
+  const memoryBudgetBytes =
+    options.memoryBudgetBytes ?? DEFAULT_DEVICE_RELAY_MEMORY_BUDGET_BYTES;
   const limits = resolveDeviceRelayLimits(
-    options.memoryBudgetBytes ?? DEFAULT_DEVICE_RELAY_MEMORY_BUDGET_BYTES,
+    memoryBudgetBytes,
     {
       ...options.limits,
       ...(options.maxDevicesPerAccount === undefined
         ? {}
         : { maxDevicesPerAccount: options.maxDevicesPerAccount }),
     },
+    // The revoked-token list is held beside the connection buffers.
+    revocationList === null ? 0 : REVOCATION_LIST_BYTES,
   );
   const helloTimeoutMs = options.helloTimeoutMs ?? DEFAULT_HELLO_TIMEOUT_MS;
   const maxMissedPongs = options.maxMissedPongs ?? DEFAULT_MAX_MISSED_PONGS;
@@ -294,6 +318,8 @@ export async function createDeviceRelayServer(
     else accountSockets.set(userId, count);
   };
   const shutdownGraceMs = options.shutdownGraceMs ?? DEFAULT_SHUTDOWN_GRACE_MS;
+  const revokedCloseGraceMs =
+    options.revokedCloseGraceMs ?? DEFAULT_REVOKED_CLOSE_GRACE_MS;
   const rateLimits: DeviceRelayRateLimits = {
     ...DEFAULT_DEVICE_RELAY_RATE_LIMITS,
     ...options.rateLimits,
@@ -1063,6 +1089,11 @@ export async function createDeviceRelayServer(
       return;
     }
     const { claims } = verification;
+    if (revocationList?.isRevoked(claims) === true) {
+      logger.warn('device relay upgrade rejected', { reason: 'revoked' });
+      refuseUpgrade(socket, 401, 'Unauthorized');
+      return;
+    }
     const accountOpen = accountSockets.get(claims.userId) ?? 0;
     if (accountOpen >= maxSocketsPerAccount) {
       logger.warn('device relay refused a connection over the account limit', {
@@ -1129,11 +1160,44 @@ export async function createDeviceRelayServer(
       queuedBytes: totalQueued,
       upgradeRejections: Object.fromEntries(upgradeRejections),
       closesByCause: Object.fromEntries(closesByCause),
+      ...(revocationList === null
+        ? {}
+        : {
+            revocationListAgeMs: revocationList.ageMs(),
+            revocationListEntries: revocationList.size(),
+          }),
     });
     upgradeRejections.clear();
     closesByCause.clear();
   }, options.statsIntervalMs ?? DEFAULT_STATS_INTERVAL_MS);
   connectionCounts.unref();
+
+  /**
+   * Closes every open connection a pulled page revokes. Its peers see it
+   * go offline at once, and a client that never answers the close is cut
+   * off after a short grace, so a revoked device neither appears online nor
+   * holds its slot through the close handshake.
+   */
+  const closeRevoked = (match: RevocationMatch): void => {
+    for (const connection of connections) {
+      if (connection.closing || !match(connection.claims)) continue;
+      unregister(connection, true);
+      fail(
+        connection,
+        'unauthorized',
+        'This credential was revoked.',
+        DEVICE_RELAY_CLOSE_CODES.unauthorized,
+        'revoked',
+      );
+      setTimeout(() => {
+        if (connection.socket.readyState !== WebSocket.CLOSED)
+          connection.socket.terminate();
+      }, revokedCloseGraceMs).unref();
+    }
+  };
+  // Pulled before listening, so a restarted relay refuses a revoked cached
+  // token from its first upgrade; a failed first pull doesn't stop it.
+  await revocationList?.start(closeRevoked);
 
   let port: number;
   try {
@@ -1141,6 +1205,7 @@ export async function createDeviceRelayServer(
   } catch (error) {
     clearInterval(heartbeat);
     clearInterval(connectionCounts);
+    revocationList?.stop();
     webSocketServer.close();
     throw error;
   }
@@ -1150,6 +1215,7 @@ export async function createDeviceRelayServer(
     maxConnections: limits.maxConnections,
     maxQueuedBytes: limits.maxQueuedBytes,
     maxConnectionAgeMs: options.maxConnectionAgeMs,
+    revocations: revocationList !== null,
   });
 
   let closed: Promise<void> | null = null;
@@ -1157,6 +1223,7 @@ export async function createDeviceRelayServer(
     shuttingDown = true;
     clearInterval(heartbeat);
     clearInterval(connectionCounts);
+    revocationList?.stop();
     const open = Array.from(connections);
     const allClosed = Promise.all(
       open.map(

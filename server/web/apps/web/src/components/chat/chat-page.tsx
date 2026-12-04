@@ -115,6 +115,7 @@ import {
   FirstScreenShellStateContext,
   type FirstScreenShellState,
 } from '@/components/remote-control/new-task-first-screen-controls';
+import { conversationHistoryNotice } from './conversation-history-notice';
 import {
   cloudModelCatalogOwnerOf,
   isSameCloudModelCatalogOwner,
@@ -279,6 +280,7 @@ import { useWorkspaceContextOrganizations } from '@/components/WorkspaceContextO
 import { SidebarAccountMenu } from '@/components/chat/SidebarAccountMenu';
 import { WebSidebarContextSwitcher } from '@/components/remote-control/sidebar/WebSidebarContextSwitcher';
 import type { ComputerProjectSource } from '@/components/team/browser-upgrade-port';
+import { useAttachedRemoteClient } from './use-attached-remote-client';
 import {
   Button,
   ComposerNoticeOverlayBoundary,
@@ -491,14 +493,15 @@ export interface ChatPageProps {
    */
   readonly cloudGitEnabled?: boolean;
   /**
-   * `canopy-web-core-client` for this browser user (CAN-6091), resolved on
-   * the server. Default false: no web core connection opens.
+   * The browser's web core connection (CAN-6091): on for a signed-in user
+   * with the realtime push stream, resolved on the server. Default false: no
+   * web core connection opens.
    */
   readonly webCoreClientEnabled?: boolean;
   /**
-   * Cloud terminals through that connection (CAN-6094): on with
-   * `canopy-web-core-client` and the realtime push stream, resolved on the
-   * server. Default false: terminals use the sandbox PTY socket.
+   * Cloud terminals through that connection (CAN-6094): on with the web core
+   * client, resolved on the server. Default false: terminals use the sandbox
+   * PTY socket.
    */
   readonly cloudDurableTerminalsEnabled?: boolean;
   /**
@@ -1036,7 +1039,9 @@ export function ChatPage({
   if (
     historyErrorDismissedFor !== null &&
     cloud.snapshotMessagesAuthoritativeByChat[historyErrorDismissedFor] !==
-      false
+      false &&
+    cloud.conversationLoadErrorByChat[historyErrorDismissedFor] === undefined &&
+    cloud.olderPageErrorByChat[historyErrorDismissedFor] === undefined
   )
     setHistoryErrorDismissedFor(null);
   // Model-library recovery follows the WORK OWNER of the catalog on screen:
@@ -1408,18 +1413,11 @@ export function ChatPage({
     reloadCloud,
   ]);
 
-  useEffect(() => {
-    workspacesClient.setRemoteClient(
-      remote.client && remote.authorityId
-        ? { authorityId: remote.authorityId, client: remote.client }
-        : null,
-    );
-    return () => {
-      // Detach (never dispose): each child is owned by the hook that built it,
-      // and the cloud child's stream cursors must survive this rebuild.
-      workspacesClient.setRemoteClient(null);
-    };
-  }, [workspacesClient, remote.client, remote.authorityId]);
+  const attachedRemote = useAttachedRemoteClient(
+    workspacesClient,
+    remote.client,
+    remote.authorityId,
+  );
 
   // Registered under its handshake authority; the hook owns and closes it.
   useEffect(() => {
@@ -2740,6 +2738,7 @@ export function ChatPage({
     sharedChatIds: tryItSharedChatIds,
     transcriptPendingChatIds: cloud.transcriptPendingChatIds,
     sendCommand: cloud.sendCommand,
+    webCore,
   });
   const { setSetupPhase: setTryItSetupPhase, resumeAfterSetup } = tryItSignIn;
   const tryItSetupPort = useCallback(
@@ -3297,12 +3296,23 @@ export function ChatPage({
   // bring (CAN-7440). Both mounts render outside the composite's provider, so
   // it is passed by prop.
   const directAuthorityId = remote.authorityId;
+  // Live only once this composite routes to this computer and its client.
+  const directLive =
+    !remote.commandsDisabled &&
+    attachedRemote !== null &&
+    attachedRemote.composite === workspacesClient &&
+    attachedRemote.authorityId === directAuthorityId &&
+    attachedRemote.client === remote.client;
   const computerProjects = useMemo(
     (): ComputerProjectSource | null =>
       directAuthorityId
-        ? { client: workspacesClient, computerId: directAuthorityId }
+        ? {
+            client: workspacesClient,
+            computerId: directAuthorityId,
+            live: directLive,
+          }
         : null,
-    [workspacesClient, directAuthorityId],
+    [workspacesClient, directAuthorityId, directLive],
   );
   // The rail's top switcher (CAN-4057). This live surface replaces the
   // baseline rail's, so it mounts its own; only one rail renders at a time.
@@ -3699,10 +3709,25 @@ export function ChatPage({
                                   chatComposerNotice={({
                                     chatId,
                                   }): ReactNode => {
+                                    // A v2 chat's typed read failure shows
+                                    // here too, with its reason (CAN-6924).
+                                    // An older page's shows only without it.
+                                    const historyNotice =
+                                      conversationHistoryNotice({
+                                        loadError:
+                                          cloud.conversationLoadErrorByChat[
+                                            chatId
+                                          ],
+                                        olderError:
+                                          cloud.olderPageErrorByChat[chatId],
+                                        authoritative:
+                                          cloud
+                                            .snapshotMessagesAuthoritativeByChat[
+                                            chatId
+                                          ],
+                                      });
                                     const historyFailed =
-                                      cloud.snapshotMessagesAuthoritativeByChat[
-                                        chatId
-                                      ] === false &&
+                                      historyNotice !== null &&
                                       !cloud.transcriptPendingChatIds.includes(
                                         chatId,
                                       ) &&
@@ -3854,29 +3879,55 @@ export function ChatPage({
                                             }
                                           />
                                         </ComposerNoticeRank>
-                                        {historyFailed ? (
+                                        {historyFailed &&
+                                        historyNotice !== null ? (
                                           <Notice
                                             errorSource="cloud-chat-history-error"
                                             intent="destructive"
                                             composerRank="history-load-error"
                                             title="Couldn't load chat history"
                                             data-testid="cloud-chat-history-error"
-                                            onDismiss={(): void =>
+                                            onDismiss={(): void => {
                                               setHistoryErrorDismissedFor(
                                                 chatId,
-                                              )
-                                            }
+                                              );
+                                              cloud.dismissOlderPageError(
+                                                chatId,
+                                              );
+                                            }}
                                             dismissTestId="cloud-chat-history-dismiss"
                                             actions={
-                                              <NoticeButton
-                                                data-testid="cloud-chat-history-retry"
-                                                onClick={cloud.reload}
-                                              >
-                                                Try again
-                                              </NoticeButton>
+                                              // A failure refused for good has
+                                              // no Try again; a v2 read
+                                              // retries that chat's read, an
+                                              // older page that same page
+                                              // (CAN-6924).
+                                              historyNotice.retry ===
+                                              null ? undefined : (
+                                                <NoticeButton
+                                                  data-testid="cloud-chat-history-retry"
+                                                  onClick={
+                                                    historyNotice.retry ===
+                                                    'reload'
+                                                      ? cloud.reload
+                                                      : historyNotice.retry ===
+                                                          'older'
+                                                        ? (): void =>
+                                                            cloud.retryOlderPage(
+                                                              chatId,
+                                                            )
+                                                        : (): void =>
+                                                            cloud.retryConversation(
+                                                              chatId,
+                                                            )
+                                                  }
+                                                >
+                                                  Try again
+                                                </NoticeButton>
+                                              )
                                             }
                                           >
-                                            {null}
+                                            {historyNotice.message}
                                           </Notice>
                                         ) : null}
                                       </>

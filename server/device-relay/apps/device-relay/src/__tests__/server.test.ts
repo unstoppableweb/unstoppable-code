@@ -1,6 +1,12 @@
 import { Duplex } from 'node:stream';
 import tokenVectors from '../../../../packages/protocol/src/device-relay/fixtures/token-vectors.json';
 import { signDeviceRelayToken, verifyDeviceRelayToken } from '../token';
+import { createServer } from 'node:http';
+import { main } from '../main';
+import {
+  MAX_HELD_REVOCATIONS,
+  REVOCATION_PAGE_MAX_BYTES,
+} from '../revocations';
 import {
   PRESENCE_NOTICE_BYTES,
   resolveDeviceRelayLimits,
@@ -8,6 +14,7 @@ import {
 } from '../limits';
 
 import {
+  DEVICE_RELAY_TOKEN_TTL_MS,
   decodeDeviceRelayDataFrame,
   DEVICE_RELAY_DATA_FRAME_OVERHEAD_BYTES,
   DEVICE_RELAY_SUBPROTOCOL,
@@ -1301,4 +1308,839 @@ it('matches shared web/relay token vectors, including legacy signed bytes', () =
       verifyDeviceRelayToken(vector.token, vector.secret, claims.expiresAt),
     ).toEqual({ ok: false, reason: 'expired' });
   }
+});
+
+// CAN-7468: the relay pulls the web app's revoked-token list and closes the
+// connections it names, with no action from the desktop core.
+describe('device relay revoked tokens', () => {
+  const SECRET = 's'.repeat(40);
+  const URL_ = 'https://web.example.test/api/internal/device-relay/revocations';
+
+  /** A web app whose list the test edits; `failing` makes pulls fail. */
+  function revocationSource(): {
+    revoke(userId: string, deviceId: string, revokedAt?: number): void;
+    /** Replaces what the web app lists, as its newest-first cap would. */
+    replace(
+      entries: { userId: string; deviceId: string; revokedAt: number }[],
+    ): void;
+    failing: boolean;
+    pulls: number;
+    /** Entries per page; every entry on one page by default. */
+    pageSize: number;
+    /** Delay before each answer. */
+    latencyMs: number;
+    /** A cursor whose page always fails. */
+    failingAfter: string | null;
+    /** The `after` cursor of each pull, and when it started. */
+    requests: { after: string | null; at: number }[];
+    fetch: typeof fetch;
+  } {
+    let list: { userId: string; deviceId: string; revokedAt: number }[] = [];
+    const source = {
+      failing: false,
+      pulls: 0,
+      pageSize: 1000,
+      latencyMs: 0,
+      failingAfter: null as string | null,
+      requests: [] as { after: string | null; at: number }[],
+      revoke(userId: string, deviceId: string, revokedAt = Date.now()): void {
+        list.push({ userId, deviceId, revokedAt });
+      },
+      replace(
+        entries: { userId: string; deviceId: string; revokedAt: number }[],
+      ): void {
+        list = [...entries];
+      },
+      fetch: async (
+        input: string | URL | Request,
+        init?: RequestInit,
+      ): Promise<Response> => {
+        source.pulls += 1;
+        const url = new URL(
+          typeof input === 'string'
+            ? input
+            : input instanceof URL
+              ? input.href
+              : input.url,
+        );
+        expect(`${url.origin}${url.pathname}`).toBe(URL_);
+        expect(new Headers(init?.headers).get('authorization')).toBe(
+          `Bearer ${SECRET}`,
+        );
+        const after = url.searchParams.get('after');
+        source.requests.push({ after, at: Date.now() });
+        if (source.latencyMs > 0) {
+          const { signal } = init ?? {};
+          await new Promise<void>((resolve, reject) => {
+            const timer = setTimeout(resolve, source.latencyMs);
+            signal?.addEventListener(
+              'abort',
+              () => {
+                clearTimeout(timer);
+                reject(new Error('aborted'));
+              },
+              { once: true },
+            );
+          });
+        }
+        if (source.failing || after === source.failingAfter)
+          throw new Error('web app unreachable');
+        // An entry's id is its position, from 1.
+        const start = Number(after ?? '0');
+        const revocations = list.slice(start, start + source.pageSize);
+        const end = start + revocations.length;
+        return Response.json({
+          revocations,
+          nextAfter: end < list.length ? end : null,
+        });
+      },
+    };
+    return source;
+  }
+
+  async function startWithRevocations(
+    source: ReturnType<typeof revocationSource>,
+    overrides: Partial<DeviceRelayServerOptions> = {},
+  ): ReturnType<typeof startRelay> {
+    return startRelay({
+      revocations: {
+        url: URL_,
+        secret: SECRET,
+        fetch: source.fetch,
+        intervalMs: 50,
+      },
+      ...overrides,
+    });
+  }
+
+  it('closes a signed-out computer within one interval plus one cycle budget; its controllers see it go offline and stay connected', async () => {
+    const source = revocationSource();
+    // Scaled down from 10 s and 9 s: the bound is interval plus budget.
+    const relay = await startWithRevocations(source, {
+      revocations: {
+        url: URL_,
+        secret: SECRET,
+        fetch: source.fetch,
+        intervalMs: 300,
+        cycleBudgetMs: 300,
+      },
+    });
+    const computer = createTestDevice('Computer');
+    const phone = createTestDevice('Phone');
+    const laptop = createTestDevice('Laptop');
+    const host = await connect(relay.port, 'user-1', computer);
+    const first = await connect(relay.port, 'user-1', phone);
+    const second = await connect(relay.port, 'user-1', laptop);
+    await first.client.next('peer.online');
+
+    // Sign-out revokes the computer's credential, so both legs of its
+    // sessions end: its socket closes and each controller sees it go
+    // offline. A controller's own credential isn't revoked, so its socket
+    // stays up for the account's other hosts.
+    const revokedAt = Date.now();
+    source.revoke('user-1', computer.deviceId);
+    expect((await host.client.closed).code).toBe(
+      DEVICE_RELAY_CLOSE_CODES.unauthorized,
+    );
+    expect(Date.now() - revokedAt).toBeLessThan(600);
+    for (const controller of [first, second]) {
+      expect(await controller.client.next('peer.offline')).toEqual({
+        type: 'peer.offline',
+        deviceId: computer.deviceId,
+      });
+    }
+    await delay(150);
+    expect(first.client.socket.readyState).toBe(WebSocket.OPEN);
+    expect(second.client.socket.readyState).toBe(WebSocket.OPEN);
+  });
+
+  it('closes only the forgotten controller; other controllers on the account stay connected', async () => {
+    const source = revocationSource();
+    const relay = await startWithRevocations(source);
+    const computer = createTestDevice('Computer');
+    const forgotten = createTestDevice('Forgotten');
+    const kept = createTestDevice('Kept');
+    const host = await connect(relay.port, 'user-1', computer);
+    const gone = await connect(relay.port, 'user-1', forgotten);
+    const stays = await connect(relay.port, 'user-1', kept);
+
+    source.revoke('user-1', forgotten.deviceId);
+    expect((await gone.client.closed).code).toBe(
+      DEVICE_RELAY_CLOSE_CODES.unauthorized,
+    );
+    await delay(150);
+    expect(host.client.socket.readyState).toBe(WebSocket.OPEN);
+    expect(stays.client.socket.readyState).toBe(WebSocket.OPEN);
+  });
+
+  it('refuses a revoked but unexpired token and admits one minted after the revocation', async () => {
+    const source = revocationSource();
+    const revokedAt = Date.now();
+    const { deviceId } = createTestDevice();
+    source.revoke('user-1', deviceId, revokedAt);
+    const relay = await startWithRevocations(source);
+    const before = createTestToken('user-1', deviceId, {
+      expiresAt: revokedAt + DEVICE_RELAY_TOKEN_TTL_MS,
+    });
+    const after = createTestToken('user-1', deviceId, {
+      expiresAt: revokedAt + DEVICE_RELAY_TOKEN_TTL_MS + 1,
+    });
+    const otherAccount = createTestToken('user-2', deviceId, {
+      expiresAt: revokedAt + DEVICE_RELAY_TOKEN_TTL_MS,
+    });
+    // The list was pulled before the relay listened, so a restarted relay
+    // refuses a cached revoked token from its first upgrade.
+    expect(await upgradeStatus(relay.port, { token: before })).toBe(401);
+    expect(await upgradeStatus(relay.port, { token: after })).toBe(101);
+    expect(await upgradeStatus(relay.port, { token: otherAccount })).toBe(101);
+  });
+
+  it('keeps a revocation the list later drops until its tokens have expired, then forgets it', async () => {
+    const source = revocationSource();
+    let clock = Date.now();
+    const relay = await startWithRevocations(source, {
+      now: () => clock,
+      statsIntervalMs: 20,
+    });
+    const revokedAt = clock;
+    const { deviceId } = createTestDevice();
+    const cached = createTestToken('user-1', deviceId, {
+      expiresAt: revokedAt + DEVICE_RELAY_TOKEN_TTL_MS,
+    });
+    source.revoke('user-1', deviceId, revokedAt);
+    const pullsAtRevoke = source.pulls;
+    await waitFor(() => source.pulls > pullsAtRevoke + 1);
+
+    // Newer revocations push it off the web's capped, newest-first list.
+    const newer = [1, 2, 3].map((offset) => ({
+      userId: 'user-2',
+      deviceId: createTestDevice().deviceId,
+      revokedAt: revokedAt + offset,
+    }));
+    source.replace(newer);
+    const pullsAtReplace = source.pulls;
+    await waitFor(() => source.pulls > pullsAtReplace + 1);
+    expect(await upgradeStatus(relay.port, { token: cached })).toBe(401);
+
+    // Once every token it revokes has expired, the relay forgets it.
+    const held = (): unknown =>
+      [...relay.logger.entries]
+        .reverse()
+        .find((entry) => entry.message === 'device relay stats')?.meta
+        ?.revocationListEntries;
+    await waitFor(() => held() === newer.length + 1);
+    // A token minted at revokedAt is refused from revokedAt + TTL on.
+    clock = revokedAt + DEVICE_RELAY_TOKEN_TTL_MS;
+    await waitFor(() => held() === newer.length);
+  });
+
+  it('keeps serving when pulls fail, warns once the list is stale, and closes on the next successful pull', async () => {
+    const source = revocationSource();
+    let clock = Date.now();
+    const relay = await startWithRevocations(source, { now: () => clock });
+    const computer = createTestDevice('Computer');
+    const host = await connect(relay.port, 'user-1', computer);
+
+    source.failing = true;
+    // After the host's token was minted (on the wall clock), so it matches.
+    source.revoke('user-1', computer.deviceId, Date.now());
+    const pullsAtFailure = source.pulls;
+    await waitFor(() => source.pulls > pullsAtFailure + 1);
+    expect(host.client.socket.readyState).toBe(WebSocket.OPEN);
+    const watcher = await connect(
+      relay.port,
+      'user-1',
+      createTestDevice('Watcher'),
+    );
+    expect(watcher.ready.peers).toEqual([computer]);
+
+    clock += 31_000;
+    await waitFor(() =>
+      relay.logger.entries.some(
+        (entry) => entry.message === 'device relay revocation list is stale',
+      ),
+    );
+
+    source.failing = false;
+    expect((await host.client.closed).code).toBe(
+      DEVICE_RELAY_CLOSE_CODES.unauthorized,
+    );
+  });
+
+  it('walks every page of the list each cycle', async () => {
+    const source = revocationSource();
+    source.pageSize = 1;
+    const relay = await startWithRevocations(source);
+    const first = createTestDevice('First');
+    const second = createTestDevice('Second');
+    const firstHost = await connect(relay.port, 'user-1', first);
+    const secondHost = await connect(relay.port, 'user-1', second);
+    source.revoke('user-1', first.deviceId);
+    source.revoke('user-1', second.deviceId);
+    for (const host of [firstHost, secondHost]) {
+      const closed = await Promise.race([
+        host.client.closed,
+        delay(2_000).then(() => null),
+      ]);
+      expect(closed?.code).toBe(DEVICE_RELAY_CLOSE_CODES.unauthorized);
+    }
+  });
+
+  it('resumes a cycle cut short from its cursor, and wraps to the first page only at the end', async () => {
+    const source = revocationSource();
+    source.pageSize = 1;
+    for (const name of ['A', 'B', 'C'])
+      source.revoke('user-1', createTestDevice(name).deviceId);
+    const relay = await startWithRevocations(source, {
+      revocations: {
+        url: URL_,
+        secret: SECRET,
+        fetch: source.fetch,
+        intervalMs: 50,
+        cycleBudgetMs: 0,
+      },
+    });
+    await waitFor(() => source.requests.length >= 5);
+    expect(source.requests.slice(0, 5).map((r) => r.after)).toEqual([
+      '0',
+      '1',
+      '2',
+      '0',
+      '1',
+    ]);
+    // A walk past its budget is observable: one warning with the cursor only.
+    const paused = relay.logger.entries.find(
+      (entry) =>
+        entry.message === 'device relay revocation cycle did not finish',
+    );
+    expect(Object.keys(paused?.meta ?? {})).toEqual(['resumesAfter']);
+    expect(typeof paused?.meta?.['resumesAfter']).toBe('number');
+  });
+
+  it("closes a device when its cutoff moves forward on the same row, as the web app's list does", async () => {
+    const source = revocationSource();
+    // One row a page, so a reader that skips ids it has seen would miss it.
+    source.pageSize = 1;
+    const relay = await startWithRevocations(source);
+    const computer = createTestDevice('Computer');
+    const other = createTestDevice('Other').deviceId;
+    const host = await connect(relay.port, 'user-1', computer);
+    // Listed before this token was minted: it stays connected.
+    source.revoke('user-1', computer.deviceId, Date.now() - 60_000);
+    source.revoke('user-1', other, Date.now() - 60_000);
+    const pullsAtListing = source.pulls;
+    await waitFor(() => source.pulls > pullsAtListing + 4);
+    expect(host.client.socket.readyState).toBe(WebSocket.OPEN);
+    // The same row (id 1) moves forward past the token's mint time.
+    source.replace([
+      { userId: 'user-1', deviceId: computer.deviceId, revokedAt: Date.now() },
+      { userId: 'user-1', deviceId: other, revokedAt: Date.now() - 60_000 },
+    ]);
+    expect((await host.client.closed).code).toBe(
+      DEVICE_RELAY_CLOSE_CODES.unauthorized,
+    );
+  });
+
+  it('reads every page before it listens, even past the cycle budget', async () => {
+    const source = revocationSource();
+    source.pageSize = 1;
+    const revokedAt = Date.now();
+    const devices = [0, 1, 2].map(() => createTestDevice().deviceId);
+    for (const deviceId of devices)
+      source.revoke('user-1', deviceId, revokedAt);
+    const relay = await startWithRevocations(source, {
+      revocations: {
+        url: URL_,
+        secret: SECRET,
+        fetch: source.fetch,
+        intervalMs: 60_000,
+        cycleBudgetMs: 0,
+      },
+    });
+    const lastPage = createTestToken('user-1', devices[2] ?? '', {
+      expiresAt: revokedAt + DEVICE_RELAY_TOKEN_TTL_MS,
+    });
+    expect(await upgradeStatus(relay.port, { token: lastPage })).toBe(401);
+  });
+
+  it('reads a slow later page with the full timeout before it listens', async () => {
+    const source = revocationSource();
+    source.pageSize = 1;
+    source.latencyMs = 300;
+    const revokedAt = Date.now();
+    const devices = [0, 1].map(() => createTestDevice().deviceId);
+    for (const deviceId of devices)
+      source.revoke('user-1', deviceId, revokedAt);
+    const relay = await startWithRevocations(source, {
+      revocations: {
+        url: URL_,
+        secret: SECRET,
+        fetch: source.fetch,
+        intervalMs: 60_000,
+        cycleBudgetMs: 350,
+      },
+    });
+    // Page 2 is cut at the budget, then retried first with the full timeout.
+    const secondPage = createTestToken('user-1', devices[1] ?? '', {
+      expiresAt: revokedAt + DEVICE_RELAY_TOKEN_TTL_MS,
+    });
+    expect(await upgradeStatus(relay.port, { token: secondPage })).toBe(401);
+  });
+
+  it('cuts a recurring page off at what is left of its cycle budget, and retries it first', async () => {
+    const source = revocationSource();
+    source.pageSize = 1;
+    source.revoke('user-1', createTestDevice().deviceId);
+    source.revoke('user-1', createTestDevice().deviceId);
+    const relay = await startWithRevocations(source, {
+      revocations: {
+        url: URL_,
+        secret: SECRET,
+        fetch: source.fetch,
+        intervalMs: 400,
+        cycleBudgetMs: 350,
+      },
+    });
+    source.latencyMs = 300;
+    const from = source.requests.length;
+    await waitFor(() => source.requests.length >= from + 3);
+    const [first, second, third] = source.requests.slice(from);
+    // Page 2 starts at 300 ms with 50 ms left; uncut, it would end at 600.
+    expect([first?.after, second?.after, third?.after]).toEqual([
+      '0',
+      '1',
+      '1',
+    ]);
+    expect((third?.at ?? 0) - (first?.at ?? 0)).toBeLessThan(500);
+    // The cut-off page ran out of budget, not a failed pull: it says where
+    // the next cycle resumes.
+    expect(
+      relay.logger.entries.some(
+        (entry) =>
+          entry.message === 'device relay revocation cycle did not finish' &&
+          entry.meta?.['resumesAfter'] === 1,
+      ),
+    ).toBe(true);
+  });
+
+  it('holds back connection memory for the list when it reads one', async () => {
+    const without = await startRelay();
+    const withList = await startWithRevocations(revocationSource());
+    expect(withList.limits.maxConnections).toBeGreaterThan(0);
+    expect(withList.limits.maxConnections).toBeLessThan(
+      without.limits.maxConnections,
+    );
+  });
+
+  it('refuses tokens minted before an entry it evicted over its bound, and admits newer ones', async () => {
+    const source = revocationSource();
+    const now = Date.now();
+    const victim = createTestDevice('Victim').deviceId;
+    // The oldest entry is the one evicted once the list passes its bound.
+    source.revoke('user-victim', victim, now - 1_000);
+    for (let index = 0; index < MAX_HELD_REVOCATIONS; index += 1)
+      source.revoke(`user-${index}`, String(index).padStart(22, '0'), now);
+    const relay = await startWithRevocations(source, {
+      revocations: {
+        url: URL_,
+        secret: SECRET,
+        fetch: source.fetch,
+        intervalMs: 60_000,
+      },
+    });
+    expect(
+      relay.logger.entries.some(
+        (entry) =>
+          entry.message === 'device relay revocation list over its bound',
+      ),
+    ).toBe(true);
+    const unrelated = createTestDevice('Unrelated').deviceId;
+    const mintedAt = (at: number): { expiresAt: number } => ({
+      expiresAt: at + DEVICE_RELAY_TOKEN_TTL_MS,
+    });
+    expect(
+      await upgradeStatus(relay.port, {
+        token: createTestToken('user-victim', victim, mintedAt(now - 1_000)),
+      }),
+    ).toBe(401);
+    // Failing closed costs an unrelated account's older token a re-mint...
+    expect(
+      await upgradeStatus(relay.port, {
+        token: createTestToken('user-other', unrelated, mintedAt(now - 1_000)),
+      }),
+    ).toBe(401);
+    // ...and one minted after the evicted cutoff connects.
+    expect(
+      await upgradeStatus(relay.port, {
+        token: createTestToken('user-other', unrelated, mintedAt(now - 999)),
+      }),
+    ).toBe(101);
+  });
+
+  it('stops pulling when the relay closes, even mid-page', async () => {
+    const source = revocationSource();
+    source.pageSize = 1;
+    for (const name of ['A', 'B', 'C'])
+      source.revoke('user-1', createTestDevice(name).deviceId);
+    const relay = await startWithRevocations(source);
+    source.latencyMs = 200;
+    const from = source.requests.length;
+    await waitFor(() => source.requests.length > from);
+    await relay.close();
+    const atClose = source.requests.length;
+    await delay(500);
+    expect(source.requests.length).toBe(atClose);
+    expect(
+      relay.logger.entries.some(
+        (entry) => entry.message === 'device relay revocation pull failed',
+      ),
+    ).toBe(false);
+  });
+
+  it('fails a pull whose page is over its size limit and keeps what it holds', async () => {
+    const source = revocationSource();
+    let oversized = false;
+    const relay = await startWithRevocations(source, {
+      revocations: {
+        url: URL_,
+        secret: SECRET,
+        intervalMs: 50,
+        fetch: async (input, init) => {
+          const response = await source.fetch(input, init);
+          if (!oversized) return response;
+          // Still valid JSON, only padded past the limit.
+          const page = (await response.text()).replace(
+            '{',
+            `{${' '.repeat(REVOCATION_PAGE_MAX_BYTES)}`,
+          );
+          return new Response(page, {
+            headers: { 'content-type': 'application/json' },
+          });
+        },
+      },
+    });
+    const computer = createTestDevice('Computer');
+    const host = await connect(relay.port, 'user-1', computer);
+    oversized = true;
+    source.revoke('user-1', computer.deviceId);
+    const tooBig = (): number =>
+      relay.logger.entries.filter(
+        (entry) =>
+          entry.message === 'device relay revocation page over its size limit',
+      ).length;
+    await waitFor(() => tooBig() >= 3);
+    // Nothing from the oversized page was applied: the device stays up.
+    expect(host.client.socket.readyState).toBe(WebSocket.OPEN);
+    // The same page within the limit closes the device.
+    oversized = false;
+    expect((await host.client.closed).code).toBe(
+      DEVICE_RELAY_CLOSE_CODES.unauthorized,
+    );
+  });
+
+  it('treats a redirect from the list as a failed pull, without following it', async () => {
+    let moved = 0;
+    const computer = createTestDevice('Computer');
+    const web = createServer((request, response) => {
+      if (request.url?.startsWith('/moved') === true) {
+        moved += 1;
+        response.writeHead(200, { 'content-type': 'application/json' });
+        response.end(
+          JSON.stringify({
+            revocations: [
+              {
+                userId: 'user-1',
+                deviceId: computer.deviceId,
+                revokedAt: Date.now(),
+              },
+            ],
+            nextAfter: null,
+          }),
+        );
+        return;
+      }
+      response.writeHead(302, { location: '/moved?after=0' }).end();
+    });
+    await new Promise<void>((resolve) => web.listen(0, '127.0.0.1', resolve));
+    try {
+      const address = web.address();
+      const port = typeof address === 'object' && address ? address.port : 0;
+      const relay = await startRelay({
+        revocations: {
+          url: `http://127.0.0.1:${port}/revocations`,
+          secret: SECRET,
+          intervalMs: 50,
+        },
+      });
+      const host = await connect(relay.port, 'user-1', computer);
+      await waitFor(
+        () =>
+          relay.logger.entries.filter(
+            (entry) => entry.message === 'device relay revocation pull failed',
+          ).length >= 3,
+      );
+      expect(moved).toBe(0);
+      expect(host.client.socket.readyState).toBe(WebSocket.OPEN);
+    } finally {
+      await new Promise<void>((resolve) => web.close(() => resolve()));
+    }
+  });
+
+  it('re-reads earlier pages while a later page keeps failing, at the pull interval', async () => {
+    const source = revocationSource();
+    source.pageSize = 1;
+    const computer = createTestDevice('Computer');
+    const firstCutoff = Date.now() - 60_000;
+    const other = {
+      userId: 'user-1',
+      deviceId: createTestDevice().deviceId,
+      revokedAt: Date.now(),
+    };
+    source.revoke('user-1', computer.deviceId, firstCutoff);
+    source.revoke(other.userId, other.deviceId, other.revokedAt);
+    source.failingAfter = '1';
+    const relay = await startWithRevocations(source, {
+      revocations: {
+        url: URL_,
+        secret: SECRET,
+        fetch: source.fetch,
+        intervalMs: 100,
+      },
+    });
+    // Minted after the first cutoff; the device is then revoked again in
+    // place, keeping its row id on page 1.
+    const between = createTestToken('user-1', computer.deviceId, {
+      expiresAt: firstCutoff + 1 + DEVICE_RELAY_TOKEN_TTL_MS,
+    });
+    expect(await upgradeStatus(relay.port, { token: between })).toBe(101);
+    source.replace([
+      { userId: 'user-1', deviceId: computer.deviceId, revokedAt: Date.now() },
+      other,
+    ]);
+    const from = source.requests.length;
+    let status = 0;
+    for (let tries = 0; tries < 20 && status !== 401; tries += 1) {
+      await delay(100);
+      status = await upgradeStatus(relay.port, { token: between });
+    }
+    expect(status).toBe(401);
+    await delay(600);
+    // No hot loop: cycles alternate between the first page (then the
+    // failing one) and the failing page retried first, an interval apart,
+    // so page 1 is read every other cycle.
+    const pulls = source.requests.slice(from);
+    const firstPages = pulls.filter((r) => r.after === '0');
+    expect(firstPages.length).toBeGreaterThan(1);
+    for (let i = 1; i < firstPages.length; i += 1)
+      expect(
+        (firstPages[i]?.at ?? 0) - (firstPages[i - 1]?.at ?? 0),
+      ).toBeGreaterThanOrEqual(150);
+    expect(pulls.every((r) => r.after === '0' || r.after === '1')).toBe(true);
+  });
+
+  it('starts cycles on a fixed schedule, so a slow pull does not stretch the interval', async () => {
+    const source = revocationSource();
+    source.latencyMs = 150;
+    await startWithRevocations(source, {
+      revocations: {
+        url: URL_,
+        secret: SECRET,
+        fetch: source.fetch,
+        intervalMs: 400,
+      },
+    });
+    await waitFor(() => source.requests.length >= 4);
+    const starts = source.requests.map((r) => r.at);
+    const gaps = starts
+      .slice(1, 4)
+      .map((at, index) => at - (starts[index] ?? 0));
+    // End to start would be 400 + 150 ms each.
+    expect(Math.max(...gaps)).toBeLessThan(500);
+  });
+
+  it('shows a revoked device offline at once and cuts it off if it never answers the close', async () => {
+    const source = revocationSource();
+    const relay = await startWithRevocations(source, {
+      revokedCloseGraceMs: 300,
+      statsIntervalMs: 20,
+    });
+    const computer = createTestDevice('Computer');
+    const host = await connect(relay.port, 'user-1', computer);
+    const phone = await connect(
+      relay.port,
+      'user-1',
+      createTestDevice('Phone'),
+    );
+    host.client.pauseReading();
+    source.revoke('user-1', computer.deviceId);
+    expect(await phone.client.next('peer.offline')).toEqual({
+      type: 'peer.offline',
+      deviceId: computer.deviceId,
+    });
+    // The paused client can't see the socket end; the relay's count can.
+    await waitFor(
+      () =>
+        [...relay.logger.entries]
+          .reverse()
+          .find((entry) => entry.message === 'device relay stats')?.meta
+          ?.connections === 1,
+      2_000,
+    );
+  });
+
+  it('closes an open socket for a revocation older than a token lifetime, without holding it', async () => {
+    const source = revocationSource();
+    let clock = Date.now();
+    const relay = await startWithRevocations(source, {
+      now: () => clock,
+      statsIntervalMs: 20,
+      // Long enough that no later cycle prunes before the stats sample.
+      revocations: {
+        url: URL_,
+        secret: SECRET,
+        fetch: source.fetch,
+        intervalMs: 400,
+      },
+    });
+    const computer = createTestDevice('Computer');
+    // Minted on the relay's clock, so the cutoff below is after it.
+    const host = await open(relay.port, {
+      token: createTestToken('user-1', computer.deviceId, {
+        expiresAt: clock + DEVICE_RELAY_TOKEN_TTL_MS,
+      }),
+    });
+    host.sendHello(computer);
+    await host.next('ready');
+    const mintedAt = clock;
+    clock += 2 * DEVICE_RELAY_TOKEN_TTL_MS;
+    source.revoke('user-1', computer.deviceId, mintedAt + 1);
+    expect((await host.closed).code).toBe(
+      DEVICE_RELAY_CLOSE_CODES.unauthorized,
+    );
+    // The first stats sample after the close, which follows the page's hold.
+    const closedAt = relay.logger.entries.length;
+    const held = (): unknown =>
+      relay.logger.entries
+        .slice(closedAt)
+        .find((entry) => entry.message === 'device relay stats')?.meta
+        ?.revocationListEntries;
+    await waitFor(() => held() !== undefined);
+    expect(held()).toBe(0);
+  });
+
+  it('starts from the environment: a failed first pull does not stop it, half a configuration does, and none checks tokens as before', async () => {
+    const revoked = createTestDevice('Revoked');
+    let pulls = 0;
+    let answering = false;
+    const web = createServer((request, response) => {
+      pulls += 1;
+      if (!answering || request.headers.authorization !== `Bearer ${SECRET}`) {
+        response.writeHead(503).end();
+        return;
+      }
+      response.writeHead(200, { 'content-type': 'application/json' });
+      response.end(
+        JSON.stringify({
+          revocations: [
+            {
+              userId: 'user-1',
+              deviceId: revoked.deviceId,
+              revokedAt: Date.now(),
+            },
+          ],
+          nextAfter: null,
+        }),
+      );
+    });
+    await new Promise<void>((resolve) => web.listen(0, '127.0.0.1', resolve));
+    const address = web.address();
+    const webUrl = `http://127.0.0.1:${typeof address === 'object' && address ? address.port : 0}/revocations`;
+    const signals = { on: (): undefined => undefined };
+    const base = { DEVICE_RELAY_TOKEN_SECRET: TEST_TOKEN_SECRET, PORT: '0' };
+    try {
+      await expect(
+        main(
+          { ...base, DEVICE_RELAY_REVOCATIONS_URL: webUrl },
+          signals,
+          createMemoryLogger(),
+        ),
+      ).rejects.toThrow(/must be set together/);
+      // The pull carries the bearer, so plaintext http is refused off the
+      // loopback host, without echoing the URL's credentials or query.
+      const refusal = main(
+        {
+          ...base,
+          DEVICE_RELAY_REVOCATIONS_URL:
+            'http://relay:hunter2@web.example.test/revocations?key=leak',
+          DEVICE_RELAY_REVOCATIONS_SECRET: SECRET,
+        },
+        signals,
+        createMemoryLogger(),
+      ).then((server) => {
+        // Accepted by mistake: closed with the others, so the run still ends.
+        servers.push(server);
+        return server;
+      });
+      await expect(refusal).rejects.toThrow(
+        /DEVICE_RELAY_REVOCATIONS_URL must be an https URL/,
+      );
+      await expect(refusal).rejects.not.toThrow(/hunter2|leak|example/);
+      // Credentials in the URL would make every pull fail, so they stop it.
+      const withCredentials = main(
+        {
+          ...base,
+          DEVICE_RELAY_REVOCATIONS_URL:
+            'https://relay:hunter2@web.example.test/revocations?key=leak',
+          DEVICE_RELAY_REVOCATIONS_SECRET: SECRET,
+        },
+        signals,
+        createMemoryLogger(),
+      ).then((server) => {
+        servers.push(server);
+        return server;
+      });
+      await expect(withCredentials).rejects.toThrow(
+        /DEVICE_RELAY_REVOCATIONS_URL must not carry credentials/,
+      );
+      await expect(withCredentials).rejects.not.toThrow(/hunter2|leak|example/);
+
+      const plain = await main(base, signals, createMemoryLogger());
+      servers.push(plain);
+      const token = createTestToken('user-1', revoked.deviceId);
+      expect(await upgradeStatus(plain.port, { token })).toBe(101);
+      expect(pulls).toBe(0);
+
+      // The web app is down at start: the relay starts anyway. Its URL is
+      // plaintext http on the loopback host, which is allowed.
+      const pulling = await main(
+        {
+          ...base,
+          DEVICE_RELAY_REVOCATIONS_URL: webUrl,
+          DEVICE_RELAY_REVOCATIONS_SECRET: SECRET,
+        },
+        signals,
+        createMemoryLogger(),
+      );
+      servers.push(pulling);
+      expect(pulls).toBeGreaterThan(0);
+      expect(
+        await upgradeStatus(pulling.port, {
+          token: createTestToken('user-2', revoked.deviceId),
+        }),
+      ).toBe(101);
+      answering = true;
+      const later = createTestToken('user-1', revoked.deviceId, {
+        expiresAt: Date.now() + DEVICE_RELAY_TOKEN_TTL_MS - 60_000,
+      });
+      await waitFor(() => pulls > 1, 15_000);
+      let refused = false;
+      for (let attempt = 0; attempt < 30 && !refused; attempt += 1) {
+        refused = (await upgradeStatus(pulling.port, { token: later })) === 401;
+        if (!refused) await delay(500);
+      }
+      expect(refused).toBe(true);
+    } finally {
+      await new Promise<void>((resolve) => web.close(() => resolve()));
+    }
+  }, 40_000);
 });

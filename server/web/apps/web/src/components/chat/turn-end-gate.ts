@@ -51,3 +51,48 @@ export function createTurnEndGate(): {
     },
   };
 }
+
+/** What a cloud chat's turn end runs (CAN-6509). */
+export interface TurnEndReactions {
+  /** Names an unnamed new chat's title for its upgrade; idempotent. */
+  readonly seedTitle: (chatId: string) => void;
+  /** The turn-end reactions, the title upgrade's collection among them. */
+  readonly terminal: (chatId: string) => void;
+  /** Refreshes the workspace's files and the answered Files source; idempotent. */
+  readonly refreshFiles: (chatId: string) => void;
+}
+
+/**
+ * A cloud chat's turn-end reactions, run once per Core turn from REST's
+ * settle or the web core thread's report, whichever the gate lets through.
+ * All of them run on either path: the thread's report can come while REST
+ * still holds the turn, or after REST ran it (CAN-6924).
+ */
+export function createTurnEnd(): {
+  rest(
+    chatId: string,
+    turnId: string | undefined,
+    reactions: TurnEndReactions,
+  ): void;
+  webCore(
+    chatId: string,
+    turnId: string,
+    restHoldsTurn: boolean,
+    reactions: TurnEndReactions,
+  ): void;
+} {
+  const gate = createTurnEndGate();
+  const run = (chatId: string, reactions: TurnEndReactions): void => {
+    reactions.refreshFiles(chatId);
+    reactions.seedTitle(chatId);
+    reactions.terminal(chatId);
+  };
+  return {
+    rest(chatId, turnId, reactions) {
+      if (gate.rest(chatId, turnId)) run(chatId, reactions);
+    },
+    webCore(chatId, turnId, restHoldsTurn, reactions) {
+      if (gate.webCore(chatId, turnId, restHoldsTurn)) run(chatId, reactions);
+    },
+  };
+}

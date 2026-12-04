@@ -1,17 +1,19 @@
 // ---------------------------------------------------------------------------
 // A v2 cloud chat's conversation, paged (CAN-6924): `core.chat.conversation.page`.
 //
-// The same bodies `GET /api/cloud/chats/:chatId/conversation` answers: the
-// snapshot without a cursor, an older history page with one. A page over the
+// The bodies the removed `GET /api/cloud/chats/:chatId/conversation` answered,
+// now served only here: the snapshot without a cursor, an older history page
+// with one. A page over the
 // snapshot's 4 MiB cap is read again at half the limit until it fits, so a
 // chat too large for `core.chat.snapshot.get`'s conversation still opens over
 // the connection. A single message over the cap is served alone up to the
-// page ceiling; one over that is refused as tooLarge, and the client reads
-// that page over REST. Tool activity must fit the cap at every limit (only
-// a single message may pass it); it is read once per session and kept across
-// the smaller reads, which can drop an earlier session's. Over the cap on a
-// page of one session's messages, it is refused at once. Owner-scoped as the
-// snapshot is; a chat shared with the caller stays on REST.
+// page ceiling; one over that is refused as tooLarge, which the client shows
+// as such. Tool activity must fit the cap at every limit (only a single
+// message may pass it); it is read once per session and kept across the
+// smaller reads, which can drop an earlier session's. Over the cap on a page
+// of one session's messages, it is refused at once. Scoped as the snapshot
+// is: any viewer of the chat, a shared chat's recipient in its owner's task
+// scope among them.
 // ---------------------------------------------------------------------------
 
 import 'server-only';
@@ -142,7 +144,7 @@ const conversationPage = defineWebCoreOperation(
       if (page !== null) {
         const result = { page, limit };
         // tooLarge covers a page that fits the bytes but not the schema
-        // (nested too deep) too: the client reads it over REST instead.
+        // (nested too deep) too.
         if (
           !CORE_CHAT_CONVERSATION_PAGE_QUERY_DEFINITIONS[
             'core.chat.conversation.page'

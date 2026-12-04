@@ -5,6 +5,7 @@ export {
   createBrowserUpgradeRecovery,
   createPersonalOrganizationUpgradeStore,
   hasPendingProjects,
+  isRestorableUpgradeRecord,
   needsAttention,
   personalOrganizationUpgradePortFromClient,
   type PersonalOrganizationInviteState,

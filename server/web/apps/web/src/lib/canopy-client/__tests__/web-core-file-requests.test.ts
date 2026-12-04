@@ -98,8 +98,14 @@ const ROUTE_ANSWERS: Readonly<Record<string, unknown>> = {
   },
   ops: { path: 'new.ts', kind: 'create', mtimeMs: MTIME },
   // The index and link routes answer workspace paths (A2 translates them).
+  // `find` keeps dependency folders and prunes dot-names (Core's index).
   index: {
-    paths: ['README.md', 'repos/web/src/a.ts', 'repos/web/package.json'],
+    paths: [
+      'README.md',
+      'repos/web/src/a.ts',
+      'repos/web/package.json',
+      'repos/web/node_modules/dep/index.js',
+    ],
     truncated: false,
   },
   resolve: { relativePath: 'repos/web/src/a.ts' },
@@ -287,18 +293,41 @@ let linkResult: unknown = RESULTS['worker.filesystem.link.resolve'];
 const SEARCH_FILES: Readonly<Record<string, readonly string[]>> = {
   workspace: ['notes/a.md'],
   __workspace_root__: ['README.md'],
-  'repo-web': ['src/a.ts', 'package.json'],
+  // Core's walker skips only `.git`; a built-in index glob is the web
+  // core's: `mentions` leaves it out, `file-explorer` walks it last.
+  'repo-web': [
+    'node_modules/dep/index.js',
+    'src/a.ts',
+    'package.json',
+    '.github/ci.yml',
+  ],
 };
 let searchFiles = SEARCH_FILES;
+/** At most this many matches a page, as Core's byte budget ends one early. */
+let searchPageCap = Infinity;
+/** A search's continuation cursor has expired, when a case sets it. */
+const EXPIRED_CURSOR = {
+  kind: 'not_found',
+  message: 'The search cursor expired; search again.',
+  code: 'worker.filesystem.search.cursorExpired',
+  retry: { kind: 'never' },
+} as const;
+let cursorsExpire = false;
 /** One page of the walk: `limit` matches from the offset the cursor names. */
 function searchAnswer(params: Record<string, unknown>): unknown {
   const root = String(params.fileRootId);
   const query = String(params.query).toLowerCase();
-  const found = (searchFiles[root] ?? []).filter((path) =>
-    path.toLowerCase().includes(query),
+  const builtIn = (path: string) => path.split('/').includes('node_modules');
+  const walked = (searchFiles[root] ?? []).filter(
+    (path) => params.purpose === 'file-explorer' || !builtIn(path),
   );
+  const found = [
+    ...walked.filter((path) => !builtIn(path)),
+    ...walked.filter(builtIn),
+  ].filter((path) => path.toLowerCase().includes(query));
   const from = Number(params.cursor ?? 0);
-  const to = from + Number(params.limit ?? found.length);
+  const to =
+    from + Math.min(searchPageCap, Number(params.limit ?? found.length));
   return {
     matches: found.slice(from, to).map((path) => ({
       fileRootId: root,
@@ -325,7 +354,11 @@ function open(): WebCoreConnection {
       const refusal = refusals.get(method);
       if (refusal) throw new CanonicalCoreError(refusal);
       if (method === 'worker.filesystem.link.resolve') return linkResult;
-      if (method === 'worker.filesystem.search') return searchAnswer(params);
+      if (method === 'worker.filesystem.search') {
+        if (cursorsExpire && params.cursor !== undefined)
+          throw new CanonicalCoreError(EXPIRED_CURSOR);
+        return searchAnswer(params);
+      }
       return method === 'worker.filesystem.file.read'
         ? readResult
         : RESULTS[method];
@@ -476,6 +509,8 @@ beforeEach(() => {
   duringRootsList = null;
   linkResult = RESULTS['worker.filesystem.link.resolve'];
   searchFiles = SEARCH_FILES;
+  searchPageCap = Infinity;
+  cursorsExpire = false;
 });
 
 afterEach(async () => {
@@ -1062,6 +1097,96 @@ describe("a Cowork chat's files over the web core (CAN-6093)", () => {
     ]);
   });
 
+  it("reads quick-open's index over the route on a connection refused for good", async () => {
+    // The page's connection, refused by a web core that can't serve it.
+    const refused: WebCoreConnection = {
+      getSnapshot: () => ({
+        state: 'offline',
+        authorityId: null,
+        generation: 0,
+        error: {
+          kind: 'unavailable',
+          message: 'The web core is not configured.',
+          retry: { kind: 'never' },
+        },
+      }),
+      subscribe: () => () => undefined,
+      signal: AbortSignal.abort(),
+      close: () => Promise.resolve(),
+      invoker: {
+        request: () => Promise.reject(new Error('refused for good')),
+        openStream: () => Promise.reject(new Error('refused for good')),
+      },
+    };
+    const { client, rootId } = await files(refused, COWORK_TARGET);
+    routes.length = 0;
+    const index = await client.query('file.index', {
+      ...COWORK_TARGET,
+      fileRootLocalId: rootId,
+    });
+    expect(index.paths).toEqual(
+      (ROUTE_ANSWERS.index as { paths: string[] }).paths,
+    );
+    expect(routes.map(({ path }) => path.split('?')[0])).toEqual([
+      `/cloud/chats/${COWORK_CHAT}/files/index`,
+    ]);
+    expect(calls).toEqual([]);
+  });
+
+  it("reads quick-open's index over the route while the connection comes up, never its failed call", async () => {
+    // The page's connection before it is live: each call fails.
+    const connecting: WebCoreConnection = {
+      getSnapshot: () => ({
+        state: 'connecting',
+        authorityId: null,
+        generation: 0,
+        error: null,
+      }),
+      subscribe: () => () => undefined,
+      signal: new AbortController().signal,
+      close: () => Promise.resolve(),
+      invoker: {
+        request: () => Promise.reject(new Error('The connection dropped.')),
+        openStream: () => Promise.reject(new Error('The connection dropped.')),
+      },
+    };
+    const { client, rootId } = await files(connecting, COWORK_TARGET);
+    routes.length = 0;
+    const index = await client.query('file.index', {
+      ...COWORK_TARGET,
+      fileRootLocalId: rootId,
+    });
+    expect(index.paths).toEqual(
+      (ROUTE_ANSWERS.index as { paths: string[] }).paths,
+    );
+    expect(routes.map(({ path }) => path.split('?')[0])).toEqual([
+      `/cloud/chats/${COWORK_CHAT}/files/index`,
+    ]);
+  });
+
+  it("reads quick-open's index over the route when a live connection's search fails", async () => {
+    const { client, rootId } = await files(await online(), COWORK_TARGET);
+    refuse('worker.filesystem.search', {
+      kind: 'unavailable',
+      message: 'The cloud core connection dropped.',
+      retry: { kind: 'same_request' },
+    });
+    routes.length = 0;
+    const index = await client.query('file.index', {
+      ...COWORK_TARGET,
+      fileRootLocalId: rootId,
+    });
+    expect(index.paths).toEqual(
+      (ROUTE_ANSWERS.index as { paths: string[] }).paths,
+    );
+    expect(calls.map(({ method }) => method)).toEqual([
+      'worker.filesystem.search',
+    ]);
+    expect(routes.map(({ path }) => path.split('?')[0])).toEqual([
+      `/cloud/chats/${COWORK_CHAT}/files/index`,
+    ]);
+  });
+
   it('keeps every chat on the routes without a connection', async () => {
     const { client, rootId } = await files(null, COWORK_TARGET);
     await client.query('file.directory', {
@@ -1417,21 +1542,122 @@ describe("a repository worktree's files over the web core (CAN-6093 A2)", () => 
     expect(routes).toEqual([]);
   });
 
-  it("keeps quick-open's whole index on the index route", async () => {
+  it("reads quick-open's whole index over the web core, as the route lists it", async () => {
     const client = await repositoryClient();
     await client.query('file.roots', REPO_TARGET);
+    // Core's byte budget ends each page early: the index reads them all.
+    searchPageCap = 2;
     const index = await client.query('file.index', {
       ...REPO_TARGET,
       fileRootLocalId: WEB_ROOT,
       limit: 25_000,
     });
-    expect(index.paths).toEqual(['src/a.ts', 'package.json']);
+    expect(index).toEqual({
+      fileRootLocalId: WEB_ROOT,
+      paths: [
+        'src/a.ts',
+        'package.json',
+        '.github/ci.yml',
+        'node_modules/dep/index.js',
+      ],
+      truncated: false,
+    });
+    // No query: an empty name search as the file explorer, page after page.
+    expect(
+      calls
+        .filter(({ method }) => method === 'worker.filesystem.search')
+        .map(({ params }) => params),
+    ).toEqual([
+      {
+        scope: { chatId: REPO_CHAT },
+        fileRootId: 'repo-web',
+        query: '',
+        mode: 'name',
+        purpose: 'file-explorer',
+        limit: 25_000,
+      },
+      {
+        scope: { chatId: REPO_CHAT },
+        fileRootId: 'repo-web',
+        query: '',
+        mode: 'name',
+        purpose: 'file-explorer',
+        limit: 24_998,
+        cursor: '2',
+      },
+    ]);
+    expect(routes).toEqual([]);
+    // The route's index of the same root: the same files, a dependency
+    // folder's included, but no dot-name, which its `find` prunes.
+    const routeClient = createCloudCanopyClient({
+      shellState: SHELL,
+      webCore: () => null,
+    });
+    const [routeRoot] = await routeClient.query('file.roots', REPO_TARGET);
+    const route = await routeClient.query('file.index', {
+      ...REPO_TARGET,
+      fileRootLocalId: routeRoot.fileRootLocalId,
+      limit: 25_000,
+    });
+    expect(
+      new Set(
+        route.paths.flatMap((path) =>
+          path.startsWith('repos/web/')
+            ? [path.slice('repos/web/'.length)]
+            : [],
+        ),
+      ),
+    ).toEqual(new Set(index.paths.filter((path) => path !== '.github/ci.yml')));
+  });
+
+  it("reads quick-open's index over the route when a later page's cursor expires, though a first page's 404 stands", async () => {
+    const client = await repositoryClient();
+    await client.query('file.roots', REPO_TARGET);
+    searchPageCap = 2;
+    cursorsExpire = true;
+    routes.length = 0;
+    const index = await client.query('file.index', {
+      ...REPO_TARGET,
+      fileRootLocalId: WEB_ROOT,
+      limit: 25_000,
+    });
+    // The second page's expired cursor says nothing of the root: the index
+    // reads the route's, which lists this root's files.
+    expect(
+      calls
+        .filter(({ method }) => method === 'worker.filesystem.search')
+        .map(({ params }) => params.cursor),
+    ).toEqual([undefined, '2']);
     expect(routes.map(({ path }) => path.split('?')[0])).toEqual([
       `/cloud/chats/${REPO_CHAT}/files/index`,
     ]);
-    expect(
-      calls.filter(({ method }) => method === 'worker.filesystem.search'),
-    ).toEqual([]);
+    expect(index.paths).toContain('src/a.ts');
+    // The same refusal on the first page answers for the root, and stands.
+    refuse('worker.filesystem.search', EXPIRED_CURSOR);
+    await expect(
+      client.query('file.index', {
+        ...REPO_TARGET,
+        fileRootLocalId: WEB_ROOT,
+        limit: 25_000,
+      }),
+    ).rejects.toMatchObject({ status: 404 });
+  });
+
+  it("stops quick-open's index at the old index's 25,000 paths, marked truncated", async () => {
+    const client = await repositoryClient();
+    await client.query('file.roots', REPO_TARGET);
+    searchFiles = {
+      ...SEARCH_FILES,
+      'repo-web': Array.from({ length: 25_001 }, (_, n) => `src/${n}.ts`),
+    };
+    searchPageCap = 1_000;
+    const index = await client.query('file.index', {
+      ...REPO_TARGET,
+      fileRootLocalId: WEB_ROOT,
+      limit: 25_000,
+    });
+    expect(index.paths).toHaveLength(25_000);
+    expect(index.truncated).toBe(true);
   });
 
   it("downloads a child root's file from its workspace path", async () => {
@@ -1576,7 +1802,7 @@ describe("a repository worktree's files over the web core (CAN-6093 A2)", () => 
       fileRootLocalId: WEB_ROOT,
       q: 'web',
     });
-    expect(all.paths).toEqual(['src/a.ts', 'package.json']);
+    expect(all.paths).toEqual(['src/a.ts', 'package.json', '.github/ci.yml']);
     expect(routes).toEqual([]);
   });
 

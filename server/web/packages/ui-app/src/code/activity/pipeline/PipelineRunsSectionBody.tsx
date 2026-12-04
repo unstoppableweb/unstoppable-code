@@ -1,6 +1,6 @@
 'use client';
 
-import { type JSX, type ReactNode } from 'react';
+import { useEffect, useRef, type JSX, type ReactNode } from 'react';
 import { OverlayScrollArea } from '@canopy/ui-shared';
 import { Disclosure } from '@canopy/ui-shared/components';
 import {
@@ -72,6 +72,36 @@ export function PipelineRunsSectionBody({
   runRowProps,
 }: PipelineRunsSectionBodyProps): JSX.Element | null {
   const frameless = layout === 'frameless';
+  const bodyRef = useRef<HTMLDivElement>(null);
+  const dismissedToggleRef = useRef<HTMLDivElement>(null);
+  // Dismiss and Show run move the card to the other list, unmounting the More
+  // button its menu would hand focus back to. Once the move lands, focus the
+  // card where it now is, or the Dismissed toggle when its group is closed.
+  const pendingFocus = useRef<{ id: string; hidden: boolean } | null>(null);
+  const onToggleHidden = runRowProps.onToggleHidden;
+  const toggleHidden =
+    onToggleHidden === undefined
+      ? undefined
+      : (id: string, hidden: boolean): void => {
+          pendingFocus.current = { id, hidden };
+          onToggleHidden(id, hidden);
+        };
+  useEffect(() => {
+    const pending = pendingFocus.current;
+    if (pending === null) return;
+    const landed = (pending.hidden ? hiddenRoots : visibleRoots).some(
+      (node) => node.summary.id === pending.id,
+    );
+    if (!landed) return;
+    pendingFocus.current = null;
+    const card = bodyRef.current?.querySelector<HTMLElement>(
+      `[data-run-id="${CSS.escape(pending.id)}"]`,
+    );
+    const toggle =
+      dismissedToggleRef.current?.querySelector<HTMLElement>('[aria-expanded]');
+    (card ?? toggle)?.focus();
+  }, [hiddenRoots, visibleRoots]);
+  const rowProps = { ...runRowProps, onToggleHidden: toggleHidden };
   const primaryRowCount =
     queuedExecutions.length +
     failedQueuedExecutions.length +
@@ -85,22 +115,22 @@ export function PipelineRunsSectionBody({
 
   return (
     <div
+      ref={bodyRef}
       className={
         frameless ? 'flex min-h-0 flex-1 flex-col gap-2' : 'flex flex-col gap-2'
       }
     >
       {actionFeedback}
       {primaryRowCount > 0 && (
-        <div
-          data-testid="pipeline-runs-primary-list"
-          className={
-            frameless
-              ? 'min-h-0 flex-1 grid grid-cols-1 content-start gap-2 overflow-y-auto'
-              : 'max-h-76 grid grid-cols-1 content-start gap-2 overflow-y-auto'
-          }
+        <OverlayScrollArea
+          viewportProps={{ 'data-testid': 'pipeline-runs-primary-list' }}
+          viewportClassName="overflow-x-hidden"
+          railClassName="-right-3"
+          contentClassName="min-w-0 flex flex-col gap-2"
+          className={frameless ? 'min-h-0 flex-1' : 'max-h-76'}
         >
           {queuedExecutions.length > 0 && (
-            <div className="flex flex-col gap-1.5">
+            <div className="flex flex-col gap-2">
               {queuedExecutions.map((entry) => (
                 <QueuedHookPipelineCard
                   key={entry.queueId}
@@ -111,7 +141,7 @@ export function PipelineRunsSectionBody({
             </div>
           )}
           {failedQueuedExecutions.length > 0 && (
-            <div className="flex flex-col gap-1.5">
+            <div className="flex flex-col gap-2">
               {failedQueuedExecutions.map((entry) => (
                 <FailedQueuedHookPipelineCard
                   key={entry.queueId}
@@ -122,7 +152,7 @@ export function PipelineRunsSectionBody({
             </div>
           )}
           {pendingExecutions.length > 0 && (
-            <div className="flex flex-col gap-1.5">
+            <div className="flex flex-col gap-2">
               {pendingExecutions.map((entry) => (
                 <PendingExecutionCard
                   key={entry.localId}
@@ -133,7 +163,7 @@ export function PipelineRunsSectionBody({
             </div>
           )}
           {failedPendingExecutions.length > 0 && (
-            <div className="flex flex-col gap-1.5">
+            <div className="flex flex-col gap-2">
               {failedPendingExecutions.map((entry) => (
                 <FailedPendingExecutionCard
                   key={entry.localId}
@@ -148,52 +178,55 @@ export function PipelineRunsSectionBody({
             <PipelineRunTreeRow
               key={node.summary.id}
               node={node}
-              {...runRowProps}
+              {...rowProps}
             />
           ))}
-        </div>
+        </OverlayScrollArea>
       )}
 
       {hiddenRoots.length > 0 && (
         // The chevron leads the toggle at its left edge, so it centers under
-        // the action card's 16px Dispatch glyph above it.
-        <Disclosure
-          label={`Hidden (${hiddenRoots.length})`}
-          open={hiddenExpanded}
-          onOpenChange={onHiddenExpandedChange}
-          dataTestId="pipeline-hidden"
-          {...(frameless ? { className: 'shrink-0' } : {})}
-        >
-          <OverlayScrollArea
-            viewportProps={{
-              'data-testid': 'pipeline-hidden-viewport',
-              onScroll: (event) => {
-                const viewport = event.currentTarget;
-                const maskImage =
-                  viewport.scrollTop > 0
-                    ? 'linear-gradient(to bottom, transparent, black 12px)'
-                    : 'none';
-                if (viewport.style.maskImage !== maskImage)
-                  viewport.style.maskImage = maskImage;
-              },
-            }}
-            viewportClassName="overflow-x-hidden"
-            railClassName="-right-3"
-            contentClassName="min-w-0 flex flex-col gap-1.5"
-            // The frameless cap is `FRAMELESS_HIDDEN_GROUP_MAX_H`, spelled
-            // out so the design-system lint can read it; the section test
-            // pins the literal to the shared constant.
-            className={frameless ? 'max-h-60' : 'max-h-76'}
+        // the action card's 16px Dispatch glyph above it. The wrapper draws no
+        // box; it only lets a dismiss find the toggle to focus.
+        <div ref={dismissedToggleRef} className="contents">
+          <Disclosure
+            label={`Dismissed (${hiddenRoots.length})`}
+            open={hiddenExpanded}
+            onOpenChange={onHiddenExpandedChange}
+            dataTestId="pipeline-hidden"
+            {...(frameless ? { className: 'shrink-0' } : {})}
           >
-            {hiddenRoots.map((node) => (
-              <PipelineRunTreeRow
-                key={node.summary.id}
-                node={node}
-                {...runRowProps}
-              />
-            ))}
-          </OverlayScrollArea>
-        </Disclosure>
+            <OverlayScrollArea
+              viewportProps={{
+                'data-testid': 'pipeline-hidden-viewport',
+                onScroll: (event) => {
+                  const viewport = event.currentTarget;
+                  const maskImage =
+                    viewport.scrollTop > 0
+                      ? 'linear-gradient(to bottom, transparent, black 12px)'
+                      : 'none';
+                  if (viewport.style.maskImage !== maskImage)
+                    viewport.style.maskImage = maskImage;
+                },
+              }}
+              viewportClassName="overflow-x-hidden"
+              railClassName="-right-3"
+              contentClassName="min-w-0 flex flex-col gap-2"
+              // The frameless cap is `FRAMELESS_HIDDEN_GROUP_MAX_H`, spelled
+              // out so the design-system lint can read it; the section test
+              // pins the literal to the shared constant.
+              className={frameless ? 'max-h-60' : 'max-h-76'}
+            >
+              {hiddenRoots.map((node) => (
+                <PipelineRunTreeRow
+                  key={node.summary.id}
+                  node={node}
+                  {...rowProps}
+                />
+              ))}
+            </OverlayScrollArea>
+          </Disclosure>
+        </div>
       )}
     </div>
   );

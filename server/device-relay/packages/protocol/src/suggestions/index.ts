@@ -4,9 +4,29 @@ export const SUGGESTION_IDS = [
   'repeat-task-automation',
   'skill-share',
   'skill-suggestion',
+  // Recommended tools a project's organization asks its members to turn on
+  // (CAN-8460).
+  'recommended-connectors-hint',
   'plan-mode-hint',
 ] as const;
 export type SuggestionId = (typeof SUGGESTION_IDS)[number];
+/**
+ * Categories whose dismissal is stored and sent between hosts. A category
+ * added later arbitrates and follows the master switch only: older readers
+ * reject a dismissal they don't know, so its Don't show again is kept
+ * elsewhere (the recommended tools hint uses an onboarding-tip dismissal).
+ */
+const PERSISTED_SUGGESTION_IDS: ReadonlySet<SuggestionId> = new Set([
+  'os-notification-offer',
+  'repeat-task-automation',
+  'skill-share',
+  'skill-suggestion',
+  'plan-mode-hint',
+]);
+/** Whether `id`'s dismissal may be stored and sent; see above. */
+export function isPersistedSuggestionId(id: SuggestionId): boolean {
+  return PERSISTED_SUGGESTION_IDS.has(id);
+}
 export type SuggestionPlacement = 'corner' | 'composer';
 export const SUGGESTION_PLACEMENTS: Readonly<
   Record<SuggestionId, SuggestionPlacement>
@@ -15,6 +35,7 @@ export const SUGGESTION_PLACEMENTS: Readonly<
   'repeat-task-automation': 'corner',
   'skill-share': 'corner',
   'skill-suggestion': 'composer',
+  'recommended-connectors-hint': 'composer',
   'plan-mode-hint': 'composer',
 };
 export interface SuggestionsState {
@@ -65,6 +86,7 @@ export function normalizeSuggestionsState(
   const dismissed: Partial<Record<SuggestionId, string>> = {};
   if (isRecord(record.dismissed)) {
     for (const id of SUGGESTION_IDS) {
+      if (!isPersistedSuggestionId(id)) continue;
       const at = timestamp(record.dismissed[id]);
       if (at !== undefined) dismissed[id] = at;
     }
@@ -93,7 +115,12 @@ export function parseSuggestionsState(value: unknown): SuggestionsState | null {
   )
     return null;
   for (const [id, at] of Object.entries(value.dismissed)) {
-    if (!isSuggestionId(id) || timestamp(at) === undefined) return null;
+    if (
+      !isSuggestionId(id) ||
+      !isPersistedSuggestionId(id) ||
+      timestamp(at) === undefined
+    )
+      return null;
   }
   if (
     'lastCornerShownAt' in value &&
@@ -109,7 +136,7 @@ export function parseSuggestionsUpdate(
   if (value.action === 'set-enabled' && typeof value.enabled === 'boolean')
     return { action: 'set-enabled', enabled: value.enabled };
   if (!isSuggestionId(value.suggestionId)) return null;
-  if (value.action === 'dismiss')
+  if (value.action === 'dismiss' && isPersistedSuggestionId(value.suggestionId))
     return { action: 'dismiss', suggestionId: value.suggestionId };
   if (
     value.action === 'corner-shown' &&

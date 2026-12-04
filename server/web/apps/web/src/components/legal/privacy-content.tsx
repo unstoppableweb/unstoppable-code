@@ -32,9 +32,10 @@ const SECTIONS: LegalSection[] = [
     heading: '2. Information We Collect',
     body: [
       'Account information: the details you provide when you create an account, such as your name, email address, and authentication identifiers.',
-      'Usage telemetry: information about how you interact with the Service, such as feature usage, session activity, token and spend metrics, performance data, and diagnostics. Depending on your activity-sharing settings, this telemetry may be synced to our agent cloud (see "Activity Sharing and Sync Controls" below). You can turn off usage analytics, session recordings, error reports, and the active use count in the desktop app under Settings → Privacy, and crash reports and usage analytics in the mobile app under Settings → App. An organization can also turn these off for its members in the desktop app while they work in that organization.',
+      'Usage telemetry: information about how you interact with the Service, such as feature usage, session activity, token and spend metrics, performance data, and diagnostics. Depending on your activity-sharing settings, this telemetry may be synced to our agent cloud (see "Activity Sharing and Sync Controls" below). You can turn off usage analytics, session recordings, error reports, and the active use count in the desktop app’s settings, and crash reports and usage analytics in the mobile app’s settings. An organization can also turn off the desktop settings for its members while they work in that organization.',
       'Agent content: the content you create or process through the Service, including source code, agent transcripts, plans, and pipelines. This content may be transmitted to your configured AI providers to deliver the Service and, depending on your activity-sharing settings, synced to our agent cloud, with secrets removed and transcripts and plans encrypted as described below.',
       'Device and log data: technical information such as device type, operating system, application version, IP address, and log events generated when you use the Service.',
+      'Usage counts: to understand how many people use the Service, we count requests the apps already make to our servers, such as update checks and installer downloads, using the IP addresses in our server logs. We also count download clicks, first launches of the mobile app, and new desktop installs as daily totals by platform. We report only totals, which do not identify you, based on our legitimate interest in knowing how many people use the Service.',
     ],
   },
   {
@@ -153,10 +154,14 @@ export function PrivacyContent({
     <article className="mx-auto flex w-full max-w-3xl flex-col gap-10 px-4 py-16 sm:px-6 lg:px-8">
       <Stack gap="section">
         <Stack gap="item">
-          <h1 className="text-3xl font-semibold sm:text-4xl">Privacy Policy</h1>
-          <p className="text-s fg-secondary">Effective date: October 8, 2026</p>
+          <h1 className="text-3xl font-semibold text-balance sm:text-4xl">
+            Privacy Policy
+          </h1>
+          <p className="text-s fg-secondary">
+            Effective date: December 1, 2026
+          </p>
         </Stack>
-        <p className="text-m fg-secondary">
+        <p className="text-m text-pretty fg-secondary">
           This Policy describes how {LEGAL_ENTITY} handles information in
           connection with the Service.
         </p>
@@ -164,10 +169,15 @@ export function PrivacyContent({
       <div className="flex flex-col gap-8">
         {sections.map(({ heading, body }) => (
           <Stack as="section" gap="item" key={heading}>
-            <h2 className="text-lg font-semibold fg-primary">{heading}</h2>
+            <h2 className="text-lg font-semibold text-pretty fg-primary">
+              {heading}
+            </h2>
             <div className="flex flex-col gap-3">
               {body.map((paragraph, index) => (
-                <p key={index} className="text-s leading-relaxed fg-secondary">
+                <p
+                  key={index}
+                  className="text-s leading-relaxed text-pretty fg-secondary"
+                >
                   {typeof paragraph === 'function'
                     ? paragraph(brandDisplayName)
                     : paragraph}

@@ -17,6 +17,8 @@ export interface CloudWorkspaceDefaults {
   readonly defaultPluginSelections: RemoteControlChatTabPluginSelections | null;
   /** Sent back with a defaults write so a concurrent change is refused. */
   readonly defaultPluginSelectionsRevision: number;
+  /** Stored defaults the server couldn't parse, read as null above. */
+  readonly defaultPluginSelectionsUnreadable?: true;
 }
 
 const EMPTY_SELECTIONS: RemoteControlChatTabPluginSelections = {
@@ -42,7 +44,12 @@ export function cloudWorkspaceDefaultsOf(
     defaultPluginSelections,
     defaultPluginSelectionsRevision: revision,
     defaultModelDefinitionId,
+    defaultPluginSelectionsUnreadable,
   } = body.workspace;
+  const unreadable =
+    defaultPluginSelectionsUnreadable === true
+      ? { defaultPluginSelectionsUnreadable: true as const }
+      : {};
   if (
     typeof name !== 'string' ||
     typeof revision !== 'number' ||
@@ -57,6 +64,7 @@ export function cloudWorkspaceDefaultsOf(
       defaultModelDefinitionId,
       defaultPluginSelections: null,
       defaultPluginSelectionsRevision: revision,
+      ...unreadable,
     };
   const parsed = parsePluginSelectionsInput(defaultPluginSelections);
   return parsed.ok

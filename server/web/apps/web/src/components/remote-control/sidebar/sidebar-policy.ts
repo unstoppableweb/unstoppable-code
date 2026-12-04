@@ -48,6 +48,8 @@ export interface SidebarCommandHandlers {
    * supplies this and its Work Entry rows offer no selection.
    */
   readonly onRemoveWorkEntryInBatch?: SidebarSurfaceProps['onRemoveWorkEntryInBatch'];
+  /** The paired computer's schedule read that bulk removal checks first. */
+  readonly archiveScheduleImpact?: SidebarSurfaceProps['archiveScheduleImpact'];
   readonly onDeleteWorkspace?: SidebarSurfaceProps['onDeleteWorkspace'];
   readonly onUpdateWorktree?: SidebarSurfaceProps['onUpdateWorktree'];
   readonly onReorderWorkspaces?: SidebarSurfaceProps['onReorderWorkspaces'];
@@ -201,6 +203,7 @@ const COMMAND_KEYS: Record<keyof SidebarCommandHandlers, true> = {
   onArchiveStandaloneChat: true,
   onRemoveWorktreeInBatch: true,
   onRemoveWorkEntryInBatch: true,
+  archiveScheduleImpact: true,
   onDeleteWorkspace: true,
   onUpdateWorktree: true,
   onReorderWorkspaces: true,

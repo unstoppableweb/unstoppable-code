@@ -27,11 +27,13 @@ import {
   keepWebCoreCloudChatThread,
   pinWebCoreCloudChatThread,
   releaseUnscopedWebCoreCloudChatThreads,
+  setWebCoreCloudChatScopes,
   retainWebCoreCloudChatThread,
   subscribeWebCoreCloudChatThreads,
   webCoreCloudChatThreadsVersion,
 } from '@/lib/web-core-client/cloud-chat-threads';
 import {
+  webCoreRefused,
   webCoreSettled,
   type WebCoreConnection,
 } from '@/lib/web-core-client/web-core-connection';
@@ -59,6 +61,72 @@ export interface WebCoreCloudChats {
 export const WebCoreCloudChatsContext = createContext<WebCoreCloudChats | null>(
   null,
 );
+
+/**
+ * When a read over the connection runs again (CAN-6924): its generation,
+ * which bumps on each new connection, or `'refused'` once it is refused for
+ * good, when the read moves to its route.
+ */
+export function useWebCoreReadKey(
+  connection: WebCoreConnection | null,
+): number | 'refused' | null {
+  return useSyncExternalStore(
+    useCallback(
+      (listener: () => void) => connection?.subscribe(listener) ?? (() => {}),
+      [connection],
+    ),
+    () => {
+      const snapshot = connection?.getSnapshot();
+      if (snapshot === undefined) return null;
+      return webCoreRefused(snapshot) ? 'refused' : snapshot.generation;
+    },
+    () => null,
+  );
+}
+
+/**
+ * A chat's ids for its sends and answers on the web core: an owned chat's
+ * (webCoreChatScope), or a recipient's from the shared listing once the
+ * connection names chats in task scopes (CAN-6924). Marked `recipient`, so
+ * queue commands, the owner's alone, keep REST.
+ */
+export function webCoreCommandScope(
+  state: RemoteControlSessionShellState,
+  sharedChatScopes: Readonly<
+    Record<
+      string,
+      { readonly workspaceId: string; readonly worktreeId: string }
+    >
+  >,
+  connection: WebCoreConnection,
+  chatId: string,
+): WebCoreChatScope | null {
+  const owned = webCoreChatScope(state, chatId);
+  if (owned !== null) return owned;
+  const shared = sharedChatScopes[chatId];
+  return shared === undefined || webCoreNamesRecipientChats(connection) !== true
+    ? null
+    : { ...shared, recipient: true };
+}
+
+const recipientDecisions = new WeakMap<WebCoreConnection, boolean>();
+
+/**
+ * Whether this connection names a recipient's chat in its owner's task scope
+ * (CAN-6924): decided on each online generation and kept while it reconnects,
+ * so a recipient's reads and commands agree; undefined until first online.
+ */
+function webCoreNamesRecipientChats(
+  connection: WebCoreConnection,
+): boolean | undefined {
+  if (connection.getSnapshot().state === 'online')
+    recipientDecisions.set(
+      connection,
+      (connection.schemaRevision?.('core.chat.events') ?? 1) >=
+        CORE_CHAT_EVENTS_CHAT_SCOPE_REVISION,
+    );
+  return recipientDecisions.get(connection);
+}
 
 /** A projected cloud chat's ids on the web core, from the page's shell state. */
 export function webCoreChatScope(
@@ -144,9 +212,7 @@ export function useWebCoreCloudChats(
     setDecision({
       connection,
       generation,
-      narrows:
-        (connection.schemaRevision?.('core.chat.events') ?? 1) >=
-        CORE_CHAT_EVENTS_CHAT_SCOPE_REVISION,
+      narrows: webCoreNamesRecipientChats(connection) === true,
     });
   const decided = decision?.connection === connection ? decision : null;
   const narrows = decided?.narrows === true;
@@ -201,6 +267,11 @@ export function useWebCoreCloudChats(
       releaseUnscopedWebCoreCloudChatThreads(
         (chatId) => chats.scopeFor(chatId)?.recipient === true,
       );
+  }, [chats]);
+  // A chat opened before its thread binds reads its page by these scopes.
+  useLayoutEffect(() => {
+    setWebCoreCloudChatScopes(chats);
+    return () => setWebCoreCloudChatScopes(null);
   }, [chats]);
   return chats;
 }

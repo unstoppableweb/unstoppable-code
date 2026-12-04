@@ -30,6 +30,8 @@
  * `direct_message` under its own root, file-only DMs store no text, group
  * DMs and an `app_mention` in a `D` channel are dropped, and the flag-off
  * drop is silent.
+ * File counts: a mention, follow-up or DM records how many files Slack
+ * listed on it, and 0 when the list is missing or malformed.
  *
  * What it does not prove: the Prisma adapter's `ON CONFLICT` insert and
  * `FOR UPDATE SKIP LOCKED` claim (the generated client is mocked); the memory
@@ -778,6 +780,18 @@ describe('mentions', () => {
     },
   );
 
+  it('records how many files a mention carries, and 0 for a missing or malformed list', async () => {
+    const files = [{ id: 'F0FILE0001' }, { id: 'F0FILE0002' }];
+    await send(slackRequest(mention({ subtype: 'file_share', files })));
+    await send(slackRequest(mention({}, { event_id: 'Ev0PV52K91' })));
+    await send(
+      slackRequest(
+        mention({ files: 'not a list' }, { event_id: 'Ev0PV52K92' }),
+      ),
+    );
+    expect(events.rows.map((row) => row.fileCount)).toEqual([2, 0, 0]);
+  });
+
   it('drops a mention while the flag is off or throws, keyed on the workspace', async () => {
     const asked: string[] = [];
     flagImpl = (teamId) => {
@@ -1061,6 +1075,15 @@ describe('thread follow-ups', () => {
     expect(jobs).toHaveLength(1);
   });
 
+  it('records the file count of a follow-up that shares files', async () => {
+    await send(
+      slackRequest(
+        threadReply({ subtype: 'file_share', files: [{ id: 'F0FILE0001' }] }),
+      ),
+    );
+    expect(events.rows.map((row) => row.fileCount)).toEqual([1]);
+  });
+
   it('drops a follow-up that mentions someone else, or a sender with no live conversation, storing nothing', async () => {
     for (const text of [
       `<@${OTHER_USER}> what do you think?`,
@@ -1314,6 +1337,7 @@ describe('direct messages (CAN-8124)', () => {
     ]);
     expect(events.rows[1]?.textEnc).toBeNull();
     expect(events.rows[1]?.keyVersion).toBeNull();
+    expect(events.rows.map((row) => row.fileCount)).toEqual([0, 1]);
   });
 
   it("after the install read, refuses another bot's authorization at warn and drops the bot's own user", async () => {

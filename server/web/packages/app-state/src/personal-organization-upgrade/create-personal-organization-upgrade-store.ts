@@ -63,6 +63,31 @@ export interface PersonalOrganizationUpgradePort {
     operationId: string,
     acknowledgeTerminal?: true,
   ) => Promise<PersonalProjectOperation | null>;
+  /**
+   * Calls `listener` each time the computer the projects belong to
+   * reconnects, so a run bound to it is read again. Returns an unsubscribe.
+   */
+  readonly onReconnect?: (listener: () => void) => () => void;
+  /**
+   * Whether the computer `desktopSessionId` names is attached and live right
+   * now. Identity (`desktopSessionId`) decides which computer a run belongs
+   * to; this decides whether to read it now or show the offline Retry state.
+   * Hosts that are that computer omit it (always live).
+   */
+  readonly isLive?: () => boolean;
+  /**
+   * Binds the port to the computer a run belongs to and returns that
+   * computer, which replaces `desktopSessionId` from then on (CAN-6590). The
+   * store calls it when a run starts: with `undefined` for a new run, which
+   * takes this dialog's computer, and again from the very record `restore()`
+   * reads, so the port and the restored run never disagree about the
+   * computer. A port with it can bring projects exactly while it is bound to
+   * a computer, whatever `canBringProjects` said when it was copied. Hosts
+   * whose computer is fixed omit it.
+   */
+  readonly bindRun?: (
+    desktopSessionId: string | undefined,
+  ) => string | undefined;
 }
 
 export function personalOrganizationUpgradePortFromClient(
@@ -111,9 +136,32 @@ export interface PersonalOrganizationUpgradeRecord {
   readonly existingOrganizationId?: string;
 }
 
+/**
+ * Whether a saved record belongs to this account's current team setup, so
+ * `restore()` resumes it: a run from this personal organization or the one
+ * its promotion left, or a submission whose promotion reply was lost, which
+ * explicit retry reconciles. The web port binds to a saved run's computer by
+ * the same rule (CAN-6590), so a stale run from an earlier team never pins a
+ * new setup to its computer.
+ */
+export function isRestorableUpgradeRecord(
+  record: PersonalOrganizationUpgradeRecord,
+  accountKey: string,
+  personalOrganizationId: string,
+): boolean {
+  return (
+    record.accountKey === accountKey &&
+    (record.personalOrganizationId === personalOrganizationId ||
+      record.promotion?.promotion.personalOrganizationId ===
+        personalOrganizationId ||
+      (record.promotion === null && record.submittedName !== undefined))
+  );
+}
+
 export interface PersonalOrganizationUpgradeRecovery {
   readonly read: () => PersonalOrganizationUpgradeRecord | null;
-  readonly write: (record: PersonalOrganizationUpgradeRecord | null) => void;
+  /** False when storage rejected the write (for example, quota exceeded). */
+  readonly write: (record: PersonalOrganizationUpgradeRecord | null) => boolean;
 }
 
 const RECOVERY_KEY_PREFIX = 'canopy.personal-organization-upgrade.v1:';
@@ -171,12 +219,14 @@ export function createBrowserUpgradeRecovery(
         return null;
       }
     },
-    write: (record): void => {
+    write: (record): boolean => {
       try {
         if (record === null) storage?.removeItem(key);
         else storage?.setItem(key, JSON.stringify(record));
+        return true;
       } catch {
         // Recovery is a convenience; the operation itself is already durable.
+        return false;
       }
     },
   };
@@ -230,6 +280,36 @@ interface ChecklistReply {
   readonly apply: <T>(write: () => T) => T | undefined;
 }
 
+/** The run that owns the saved recovery record, named by its operation ids. */
+interface RunOwner {
+  readonly promotionOperationId: string;
+  readonly conversionOperationId: string;
+}
+
+interface ConversionTicket {
+  /** False once the checklist, run, computer, record owner or a newer result moved on. */
+  readonly isCurrent: () => boolean;
+  /** Applies and saves a change through `commitRun` while current. */
+  readonly apply: (write: () => void) => void;
+  /**
+   * Applies a durable conversion result (a convert reply, or a status read's
+   * operation or confirmed absence) and makes every read that began earlier
+   * stale. A failure is not a result: it goes through `apply` on a `read`
+   * ticket taken when its request was sent, so it lands only while no result
+   * was recorded since, and it never makes another read stale. Like
+   * `apply`, it lands only through `commitRun`.
+   */
+  readonly record: (write: () => void) => void;
+}
+
+/**
+ * Which computer a run needs (CAN-6590). `none`: the run moves no projects,
+ * so promotion, invites, phase and polling go ahead on any computer or none.
+ * Otherwise the run's own computer decides: `other` never binds, `offline`
+ * shows the offline Retry state, `live` reads and moves.
+ */
+type HostState = 'none' | 'other' | 'offline' | 'live';
+
 export interface PersonalOrganizationUpgradeState {
   readonly phase: PersonalOrganizationUpgradePhase;
   readonly retired: boolean;
@@ -262,6 +342,8 @@ export interface PersonalOrganizationUpgradeState {
   readonly retryProjects: (workspaceIds: readonly string[]) => Promise<void>;
   /** Re-read the durable operation, e.g. after reopening. */
   readonly refreshOperation: () => Promise<void>;
+  /** Read the durable operation again and resume polling (reconnect). */
+  readonly rediscover: () => Promise<void>;
   readonly retryInvite: () => Promise<void>;
   readonly reconcileInvite: () => Promise<void>;
   readonly refreshPromotion: () => Promise<void>;
@@ -385,7 +467,30 @@ export function createPersonalOrganizationUpgradeStore({
   const acknowledgments = new Set<string>();
   let originalPersonalOrganizationId = personalOrganizationId;
   let submittedName: string | undefined;
-  let originalDesktopSessionId = port.desktopSessionId;
+  // The computer the port talks to. A port that binds per run takes this
+  // dialog's computer for a new run, and restore() rebinds it from the
+  // record it restores (CAN-6590); any other port names its own.
+  let boundDesktopSessionId = port.bindRun?.(undefined);
+  const portDesktopSessionId = (): string | undefined =>
+    port.bindRun ? boundDesktopSessionId : port.desktopSessionId;
+  const bringsProjects = (): boolean =>
+    port.bindRun ? boundDesktopSessionId !== undefined : port.canBringProjects;
+  let originalDesktopSessionId = portDesktopSessionId();
+  // A restored draft was already submitted once; its move may have started.
+  let restoredSubmission = false;
+  // The operation shown is only the restored record's guess, not the journal.
+  let placeholderOperation = false;
+  let stopReconnect: (() => void) | undefined;
+  // Bumped when a conversion starts, when a restore rebinds the run, and
+  // whenever a ticket records a durable result (a convert reply or a status
+  // read), so a read that began earlier never replaces the newer result. A
+  // failure never bumps it.
+  let conversionVersion = 0;
+  // Runs (promotion and conversion ids) whose record this store saw saved.
+  const savedRuns = new Set<string>();
+  // The run whose own write storage last rejected, and the run named by the
+  // record that write failed to replace (`null` when there was none).
+  let unsaved: { run: string; over: string | null } | null = null;
   let existingOrganizationId: string | null =
     initialExistingOrganizationId ?? null;
   const contextCurrent = (): boolean => alive && (port.isCurrent?.() ?? true);
@@ -398,14 +503,76 @@ export function createPersonalOrganizationUpgradeStore({
       apply: (write) => (isCurrent() ? write() : undefined),
     };
   };
+  const OFFLINE: PersonalOrganizationUpgradeFailure = {
+    code: 'offline',
+    message: 'Reconnect the original desktop to continue these projects.',
+  };
   const store = create<PersonalOrganizationUpgradeState>((set, get) => {
     const active = (): boolean => !get().retired && contextCurrent();
-    const projectsCurrent = (): boolean =>
-      active() && port.desktopSessionId === originalDesktopSessionId;
+    // The one place a flow asks for the computer. Identity (`desktopSessionId`)
+    // decides which computer a run belongs to; liveness decides whether it
+    // can be read now. Reading and moving need `live`; acknowledging or
+    // replacing a failed move needs only the identity; the rest need neither.
+    const hostState = (selection = get().selection): HostState =>
+      selection.length === 0
+        ? 'none'
+        : portDesktopSessionId() !== originalDesktopSessionId
+          ? 'other'
+          : (port.isLive?.() ?? true)
+            ? 'live'
+            : 'offline';
+    const projectsCurrent = (): boolean => {
+      const host = hostState();
+      return active() && (host === 'live' || host === 'offline');
+    };
+    const projectsLive = (): boolean => active() && hostState() === 'live';
 
-    const persist = (): void => {
+    const runOwner = (): RunOwner => ({
+      promotionOperationId,
+      conversionOperationId,
+    });
+    const names = (
+      saved: PersonalOrganizationUpgradeRecord,
+      owner: RunOwner,
+    ): boolean =>
+      saved.promotionOperationId === owner.promotionOperationId &&
+      saved.conversionOperationId === owner.conversionOperationId;
+    const runKey = (owner: RunOwner): string =>
+      `${owner.promotionOperationId} ${owner.conversionOperationId}`;
+    // Only a record another run wrote is a claim (CAN-6590). True while the
+    // saved record is this run's; while it is still the record this run's
+    // own rejected write failed to replace; or there is none and this run
+    // never had one to lose. A run whose record was seen saved finds it
+    // missing only after another tab took it over and cleared it; storage
+    // that saves nothing never marks a run, so it is no takeover.
+    const ownsRecord = (owner: RunOwner): boolean => {
+      const saved = recovery?.read() ?? null;
+      if (
+        unsaved?.run === runKey(owner) &&
+        unsaved.over === (saved === null ? null : runKey(saved))
+      )
+        return true;
+      return saved === null
+        ? !savedRuns.has(runKey(owner))
+        : names(saved, owner);
+    };
+    // The one read-back after a write. A rejected write keeps this run the
+    // in-memory owner over whatever record it failed to replace.
+    const save = (clear: boolean): void => {
+      const wrote = recovery?.write(clear ? null : recordOf()) ?? true;
+      const saved = recovery?.read() ?? null;
+      unsaved = wrote
+        ? null
+        : {
+            run: runKey(runOwner()),
+            over: saved === null ? null : runKey(saved),
+          };
+      if (saved !== null && names(saved, runOwner()))
+        savedRuns.add(runKey(saved));
+    };
+    const recordOf = (): PersonalOrganizationUpgradeRecord => {
       const state = get();
-      recovery?.write({
+      return {
         accountKey,
         personalOrganizationId: originalPersonalOrganizationId,
         promotionOperationId,
@@ -430,7 +597,64 @@ export function createPersonalOrganizationUpgradeStore({
         invitePending:
           state.invite.status === 'pending' ||
           state.invite.status === 'sending',
-      });
+      };
+    };
+    /**
+     * The one rule for the saved recovery record (CAN-6590): it has one owner
+     * run, named by its promotion and conversion ids. Every write except an
+     * explicit submission (`claimRecord`) comes here with the owner its
+     * request captured, re-reads the record, and applies `change` to the store
+     * and saves it only while the record still names that owner. Once another
+     * tab's run has taken the record over, the result is dropped from both.
+     */
+    const commitRun = (
+      owner: RunOwner,
+      change?: () => void,
+      clear = false,
+    ): boolean => {
+      if (!ownsRecord(owner)) return false;
+      change?.();
+      save(clear);
+      return true;
+    };
+    /** An explicit submission: the one write that may replace another run's record. */
+    const claimRecord = (change?: () => void): RunOwner => {
+      change?.();
+      save(false);
+      return runOwner();
+    };
+    /**
+     * The rule for every conversion reply and every side effect after an
+     * await (CAN-6590): it runs only while the checklist (generation, alive,
+     * account), its operation id, its bound computer and the record's owner
+     * are unchanged and, for a status read, no conversion was written or
+     * applied since it began. The value, `null` and error branches all check
+     * it before touching state, and land through `commitRun`.
+     */
+    const captureTicket = (kind: 'read' | 'write'): ConversionTicket => {
+      const checklist = captureChecklistReply();
+      const owner = runOwner();
+      const host = originalDesktopSessionId;
+      const version = conversionVersion;
+      const unchanged = (): boolean =>
+        checklist.isCurrent() &&
+        owner.conversionOperationId === conversionOperationId &&
+        host === originalDesktopSessionId &&
+        portDesktopSessionId() === host &&
+        (kind === 'write' || version === conversionVersion);
+      return {
+        isCurrent: () => unchanged() && ownsRecord(owner),
+        apply: (write) => {
+          if (unchanged()) commitRun(owner, write);
+        },
+        record: (write) => {
+          if (!unchanged()) return;
+          commitRun(owner, () => {
+            conversionVersion += 1;
+            write();
+          });
+        },
+      };
     };
 
     const teamId = (): string | null =>
@@ -455,7 +679,14 @@ export function createPersonalOrganizationUpgradeStore({
       cancelPoll = null;
     };
 
+    // Callers apply it only through a current ticket's `record`, which saves.
     const applyOperation = (operation: PersonalProjectOperation): void => {
+      placeholderOperation = false;
+      // The desktop only continues a move under its recorded selection.
+      if (restoredSubmission) {
+        restoredSubmission = false;
+        set({ selection: [...operation.selection] });
+      }
       if (operation.terminalReason !== 'invalid-canopy-json') {
         set({ operation, conversionFailure: null });
         return;
@@ -479,7 +710,6 @@ export function createPersonalOrganizationUpgradeStore({
           message: operation.terminalReason,
         },
       });
-      persist();
     };
 
     const pollWhilePending = (): void => {
@@ -491,6 +721,8 @@ export function createPersonalOrganizationUpgradeStore({
         polls >= maxPolls
       )
         return;
+      // Polling also reconciles the invite, which needs no computer; each
+      // tick's status read carries its own ticket.
       const reply = captureChecklistReply();
       cancelPoll = schedule(() => {
         cancelPoll = null;
@@ -505,24 +737,54 @@ export function createPersonalOrganizationUpgradeStore({
       }, pollIntervalMs);
     };
 
+    /**
+     * Before a restored submission moves projects, read what the desktop
+     * recorded under its operation id. `true` means nothing new may start:
+     * the recorded move is shown, or its status is unknown and the next
+     * Submit or Retry reads it again. A reply that lands after the checklist,
+     * its operation, its computer or the restored submission changed starts
+     * nothing.
+     */
+    const adoptRecordedMove = async (): Promise<boolean> => {
+      if (!restoredSubmission || !projectsLive()) return false;
+      const ticket = captureTicket('read');
+      try {
+        const operation = await port.status(conversionOperationId);
+        // Stale, including after a newer read adopted or cleared the move.
+        if (!ticket.isCurrent()) return true;
+        ticket.record(() => {
+          if (operation === null) {
+            restoredSubmission = false;
+            return;
+          }
+          applyOperation(operation);
+          polls = 0;
+          pollWhilePending();
+        });
+        return operation !== null;
+      } catch (error) {
+        ticket.apply(() => set({ conversionFailure: failureOf(error) }));
+      }
+      return true;
+    };
+
     const convert = async (
       workspaceIds: readonly string[],
       retry: boolean,
     ): Promise<void> => {
+      // The journal check comes first, and every check below runs after it.
+      const ticket = captureTicket('write');
+      if ((await adoptRecordedMove()) || !ticket.isCurrent()) return;
       const organizationId = teamId();
       if (organizationId === null || workspaceIds.length === 0) return;
-      if (!projectsCurrent()) {
-        set({
-          conversionFailure: {
-            code: 'offline',
-            message:
-              'Reconnect the original desktop to continue these projects.',
-          },
-        });
+      if (!projectsLive()) {
+        set({ conversionFailure: OFFLINE });
         return;
       }
-      const reply = captureChecklistReply();
       set({ phase: 'converting', conversionFailure: null });
+      conversionVersion += 1;
+      // Its failure, like a read's, yields to any result recorded meanwhile.
+      const sent = captureTicket('read');
       try {
         const operation = await port.convert({
           operationId: conversionOperationId,
@@ -530,17 +792,14 @@ export function createPersonalOrganizationUpgradeStore({
           workspaceIds: [...get().selection],
           ...(retry ? { retryWorkspaceIds: [...workspaceIds] } : {}),
         });
-        reply.apply(() => {
+        ticket.record(() => {
           applyOperation(operation);
           polls = 0;
           pollWhilePending();
         });
       } catch (error) {
-        if (!reply.isCurrent()) return;
-        reply.apply(() => {
-          set({ conversionFailure: failureOf(error) });
-          persist();
-        });
+        if (!sent.isCurrent()) return;
+        sent.apply(() => set({ conversionFailure: failureOf(error) }));
         // The request may have started work; read what is durable.
         await get().refreshOperation();
       }
@@ -554,31 +813,40 @@ export function createPersonalOrganizationUpgradeStore({
         return;
       }
       const reply = captureChecklistReply();
-      set({
-        phase: get().promotion === null ? get().phase : 'inviting',
-        invite: { status: 'sending', result: null, failure: null },
-      });
-      persist();
+      const owner = runOwner();
+      // A run whose record another tab took over sends nothing.
+      if (
+        !commitRun(owner, () =>
+          set({
+            phase: get().promotion === null ? get().phase : 'inviting',
+            invite: { status: 'sending', result: null, failure: null },
+          }),
+        )
+      )
+        return;
       try {
         const result = await port.invite(organizationId, { email });
         reply.apply(() =>
-          set({ invite: { status: 'done', result, failure: null } }),
+          commitRun(owner, () =>
+            set({ invite: { status: 'done', result, failure: null } }),
+          ),
         );
       } catch (error) {
         if (!reply.isCurrent()) return;
         const definite = isDefiniteRefusal(error);
-        reply.apply(() => {
-          set({
-            invite: {
-              status: definite ? 'failed' : 'pending',
-              result: null,
-              failure: failureOf(error),
-            },
-          });
-        });
+        reply.apply(() =>
+          commitRun(owner, () =>
+            set({
+              invite: {
+                status: definite ? 'failed' : 'pending',
+                result: null,
+                failure: failureOf(error),
+              },
+            }),
+          ),
+        );
         if (!definite) await get().reconcileInvite();
       }
-      reply.apply(persist);
     };
 
     const updateAdditional = (
@@ -711,7 +979,7 @@ export function createPersonalOrganizationUpgradeStore({
         set({ withoutProjects: true, selection: [] }),
 
       loadProjects: async (): Promise<void> => {
-        if (!active() || !port.canBringProjects) return;
+        if (!active() || !bringsProjects()) return;
         const reply = captureChecklistReply();
         set((state) => ({
           projects: { ...state.projects, status: 'loading' },
@@ -758,21 +1026,25 @@ export function createPersonalOrganizationUpgradeStore({
         busy = true;
         try {
           let organizationId = teamId();
+          // An explicit submission claims the record, even from another
+          // tab's run; every later write in it checks that claim.
+          let owner: RunOwner;
           if (organizationId === null) {
             submittedName ??= name;
-            set({ phase: 'promoting', promotionFailure: null });
-            persist();
+            owner = claimRecord(() =>
+              set({ phase: 'promoting', promotionFailure: null }),
+            );
             try {
               const promotion = await port.promote({
                 organizationId: originalPersonalOrganizationId,
                 name: submittedName,
                 operationId: promotionOperationId,
               });
-              if (!reply.isCurrent()) return;
-              reply.apply(() => {
-                set({ promotion });
-                persist();
-              });
+              if (
+                !reply.isCurrent() ||
+                !commitRun(owner, () => set({ promotion }))
+              )
+                return;
               organizationId = promotion.promotion.organizationId;
             } catch (error) {
               reply.apply(() =>
@@ -780,18 +1052,17 @@ export function createPersonalOrganizationUpgradeStore({
               );
               return;
             }
-          }
-          if (port.canBringProjects && get().operation === null) {
+          } else owner = claimRecord();
+          if (bringsProjects() && get().operation === null) {
             await convert(get().selection, false);
             if (!reply.isCurrent()) return;
           }
           if (get().invite.status !== 'done') {
             await sendInvite(organizationId);
           }
-          reply.apply(() => {
-            set({ phase: settledPhase() });
-            persist();
-          });
+          reply.apply(() =>
+            commitRun(owner, () => set({ phase: settledPhase() })),
+          );
         } finally {
           busy = false;
         }
@@ -826,6 +1097,7 @@ export function createPersonalOrganizationUpgradeStore({
       retryProjects: async (workspaceIds): Promise<void> => {
         if (!active() || busy || workspaceIds.length === 0) return;
         const reply = captureChecklistReply();
+        let owner = runOwner();
         busy = true;
         try {
           const startFresh =
@@ -833,15 +1105,21 @@ export function createPersonalOrganizationUpgradeStore({
           if (startFresh) {
             if (!projectsCurrent()) return;
             void get().acknowledgeProjectFailure();
-            conversionOperationId = createId();
-            set({ conversionFailure: null });
-            persist();
+            // A new operation id has nothing recorded to adopt.
+            if (
+              !commitRun(owner, () => {
+                conversionOperationId = createId();
+                restoredSubmission = false;
+                set({ conversionFailure: null });
+              })
+            )
+              return;
+            owner = runOwner();
           }
           await convert(workspaceIds, !startFresh);
-          reply.apply(() => {
-            set({ phase: settledPhase() });
-            persist();
-          });
+          reply.apply(() =>
+            commitRun(owner, () => set({ phase: settledPhase() })),
+          );
         } finally {
           busy = false;
         }
@@ -849,48 +1127,88 @@ export function createPersonalOrganizationUpgradeStore({
 
       refreshOperation: async (): Promise<void> => {
         if (
-          !projectsCurrent() ||
-          !port.canBringProjects ||
+          !projectsLive() ||
+          !bringsProjects() ||
           get().conversionFailure?.code === 'invalid-canopy-json' ||
           get().selection.length === 0
         )
           return;
-        const reply = captureChecklistReply();
-        const operationId = conversionOperationId;
+        const ticket = captureTicket('read');
         try {
-          const operation = await port.status(operationId);
+          const operation = await port.status(conversionOperationId);
           if (
-            !projectsCurrent() ||
-            operationId !== conversionOperationId ||
+            !ticket.isCurrent() ||
             get().conversionFailure?.code === 'invalid-canopy-json'
           )
             return;
-          reply.apply(() => {
-            // A failed request plus a confirmed absent journal can be retried.
-            // Legacy records and unknown status remain pending.
-            if (operation === null && get().conversionFailure === null) return;
-            if (operation === null) set({ operation });
-            else applyOperation(operation);
+          // A failed request, or a restored run whose move never reached
+          // the desktop, plus a confirmed absent journal can be retried.
+          if (
+            operation === null &&
+            get().conversionFailure === null &&
+            !placeholderOperation
+          )
+            return;
+          ticket.record(() => {
+            if (operation === null) {
+              placeholderOperation = false;
+              set({
+                operation,
+                conversionFailure: get().conversionFailure ?? {
+                  code: null,
+                  message: 'The desktop has not recorded this project move.',
+                },
+              });
+            } else applyOperation(operation);
             if (!busy) set({ phase: settledPhase() });
-            persist();
           });
         } catch {
-          // Status stays as last known; the dialog offers Check again.
+          // Status stays as last known; the dialog offers Check again. A
+          // restored guess the computer could not confirm is not shown as
+          // pending: it offers the offline Retry, and the computer's return
+          // reads it again. A failure records nothing, so a read that began
+          // alongside this one (a reconnect) still lands, and without a guess
+          // to clear it saves nothing over another tab's newer record.
+          if (!placeholderOperation) return;
+          ticket.apply(() => {
+            placeholderOperation = false;
+            set({ operation: null, conversionFailure: OFFLINE });
+            if (!busy) set({ phase: settledPhase() });
+          });
         }
+      },
+
+      rediscover: async (): Promise<void> => {
+        // A move whose reply and follow-up read were both lost shows no
+        // operation, only its failure; it is still read under its saved id.
+        if (
+          !projectsLive() ||
+          (get().operation === null && get().conversionFailure === null)
+        )
+          return;
+        const ticket = captureTicket('write');
+        await get().refreshOperation();
+        // Restarting the poll changes nothing saved, so it writes nothing
+        // over a record another tab saved for this run meanwhile.
+        if (!ticket.isCurrent()) return;
+        polls = 0;
+        pollWhilePending();
       },
 
       retryInvite: async (): Promise<void> => {
         const organizationId = teamId();
         if (!active() || busy || organizationId === null) return;
         const reply = captureChecklistReply();
+        const owner = runOwner();
         busy = true;
         try {
           await sendInvite(organizationId);
         } finally {
           busy = false;
-          reply.apply(() => set({ phase: settledPhase() }));
+          reply.apply(() =>
+            commitRun(owner, () => set({ phase: settledPhase() })),
+          );
         }
-        reply.apply(persist);
       },
 
       reconcileInvite: async (): Promise<void> => {
@@ -903,17 +1221,19 @@ export function createPersonalOrganizationUpgradeStore({
         )
           return;
         const reply = captureChecklistReply();
+        const owner = runOwner();
         try {
           const result = await port.reconcileInvite(
             organizationId,
             get().inviteEmail.trim(),
           );
-          reply.apply(() => {
-            if (result.status !== 'pending' && result.status !== 'not-found')
-              set({ invite: { status: 'done', result, failure: null } });
-            if (!busy) set({ phase: settledPhase() });
-            persist();
-          });
+          reply.apply(() =>
+            commitRun(owner, () => {
+              if (result.status !== 'pending' && result.status !== 'not-found')
+                set({ invite: { status: 'done', result, failure: null } });
+              if (!busy) set({ phase: settledPhase() });
+            }),
+          );
         } catch (error) {
           if (
             !(error instanceof OrganizationOperationFailure) ||
@@ -923,17 +1243,18 @@ export function createPersonalOrganizationUpgradeStore({
             error.status >= 500
           )
             return;
-          reply.apply(() => {
-            set({
-              invite: {
-                status: 'failed',
-                result: null,
-                failure: failureOf(error),
-              },
-            });
-            if (!busy) set({ phase: settledPhase() });
-            persist();
-          });
+          reply.apply(() =>
+            commitRun(owner, () => {
+              set({
+                invite: {
+                  status: 'failed',
+                  result: null,
+                  failure: failureOf(error),
+                },
+              });
+              if (!busy) set({ phase: settledPhase() });
+            }),
+          );
         }
       },
 
@@ -941,6 +1262,7 @@ export function createPersonalOrganizationUpgradeStore({
         if (!active() || busy || get().promotion === null || !submittedName)
           return;
         const reply = captureChecklistReply();
+        const owner = runOwner();
         busy = true;
         try {
           const promotion = await port.promote({
@@ -948,10 +1270,7 @@ export function createPersonalOrganizationUpgradeStore({
             name: submittedName,
             operationId: promotionOperationId,
           });
-          reply.apply(() => {
-            set({ promotion });
-            persist();
-          });
+          reply.apply(() => commitRun(owner, () => set({ promotion })));
         } catch {
           /* Promotion is committed; retain its follow-up warnings. */
         } finally {
@@ -967,24 +1286,26 @@ export function createPersonalOrganizationUpgradeStore({
           promotion.promotion.organizationId !== organizationId
         )
           return;
-        set({
-          promotion: {
-            ...promotion,
-            contextSwitched: true,
-            warnings: promotion.warnings.filter(
-              (warning) =>
-                warning !== 'context-switch-failed' &&
-                warning !== 'account-refresh-failed',
-            ),
-          },
-        });
-        persist();
+        commitRun(runOwner(), () =>
+          set({
+            promotion: {
+              ...promotion,
+              contextSwitched: true,
+              warnings: promotion.warnings.filter(
+                (warning) =>
+                  warning !== 'context-switch-failed' &&
+                  warning !== 'account-refresh-failed',
+              ),
+            },
+          }),
+        );
       },
 
       inviteExisting: async (organizationId): Promise<void> => {
         if (!active() || busy) return;
         const reply = captureChecklistReply();
         existingOrganizationId = organizationId;
+        claimRecord();
         busy = true;
         try {
           await sendInvite(organizationId);
@@ -1039,29 +1360,42 @@ export function createPersonalOrganizationUpgradeStore({
 
       restore: async (): Promise<void> => {
         const record = recovery?.read() ?? null;
-        // A lost or late reply can leave a submitted record without its
-        // replacement id. Restore it for this account so explicit retry can
-        // reconcile the original promotion receipt and frozen selection.
         if (
           !active() ||
           record === null ||
-          record.accountKey !== accountKey ||
-          (record.personalOrganizationId !== personalOrganizationId &&
-            record.promotion?.promotion.personalOrganizationId !==
-              personalOrganizationId &&
-            !(record.promotion === null && record.submittedName !== undefined))
+          !isRestorableUpgradeRecord(record, accountKey, personalOrganizationId)
         )
           return;
         if (promotionOperationId !== record.promotionOperationId)
           checklistGeneration += 1;
-        const reply = captureChecklistReply();
         promotionOperationId = record.promotionOperationId;
         conversionOperationId = record.conversionOperationId;
+        savedRuns.add(runKey(record));
         originalPersonalOrganizationId = record.personalOrganizationId;
         existingOrganizationId = record.existingOrganizationId ?? null;
         submittedName =
           record.submittedName ?? (record.promotion ? record.name : undefined);
-        originalDesktopSessionId = record.desktopSessionId;
+        // A run with projects belongs to the computer it started on; a run
+        // without any takes this dialog's computer. The port binds from this
+        // same record, so the two never name different computers.
+        const savedComputer =
+          record.selection.length > 0 ? record.desktopSessionId : undefined;
+        if (port.bindRun) boundDesktopSessionId = port.bindRun(savedComputer);
+        originalDesktopSessionId =
+          record.selection.length > 0 ? savedComputer : portDesktopSessionId();
+        restoredSubmission =
+          record.promotion === null && submittedName !== undefined;
+        conversionVersion += 1;
+        // The invite and phase steps below need no computer, so they follow
+        // the checklist alone; each project read carries its own ticket.
+        const reply = captureChecklistReply();
+        const host = hostState(record.selection);
+        // Only its own live computer shows the run as moving; another
+        // computer, or its own while offline, offers Retry until it returns.
+        placeholderOperation =
+          record.conversionFailure?.code !== 'invalid-canopy-json' &&
+          (record.promotion !== null || existingOrganizationId !== null) &&
+          host === 'live';
         loadedOnce = true;
         set({
           name: record.name,
@@ -1070,9 +1404,7 @@ export function createPersonalOrganizationUpgradeStore({
           promotion: record.promotion,
           conversionFailure: record.conversionFailure ?? null,
           projects: { status: 'idle', items: record.projects ?? [] },
-          ...(record.conversionFailure?.code !== 'invalid-canopy-json' &&
-          record.selection.length > 0 &&
-          (record.promotion !== null || existingOrganizationId !== null)
+          ...(placeholderOperation
             ? {
                 operation: {
                   operationId: conversionOperationId,
@@ -1093,7 +1425,7 @@ export function createPersonalOrganizationUpgradeStore({
                   updatedAt: new Date().toISOString(),
                 },
               }
-            : {}),
+            : { operation: null }),
           ...(record.invite !== null
             ? {
                 invite: {
@@ -1121,17 +1453,10 @@ export function createPersonalOrganizationUpgradeStore({
         });
         if (record.promotion !== null || existingOrganizationId !== null) {
           if (
-            !projectsCurrent() &&
-            record.selection.length > 0 &&
+            (host === 'other' || host === 'offline') &&
             record.conversionFailure?.code !== 'invalid-canopy-json'
           )
-            set({
-              conversionFailure: {
-                code: 'offline',
-                message:
-                  'Reconnect the original desktop to continue these projects.',
-              },
-            });
+            set({ conversionFailure: OFFLINE });
           if (record.promotion !== null) await get().refreshOperation();
           if (!reply.isCurrent()) return;
           await get().reconcileInvite();
@@ -1168,16 +1493,21 @@ export function createPersonalOrganizationUpgradeStore({
           checklistGeneration += 1;
           set({ retired: true });
           stopPolling();
-          if (recovery?.read()?.promotionOperationId === promotionOperationId)
-            recovery.write(null);
+          // Clears only this run's record, never a newer one another tab saved.
+          commitRun(runOwner(), undefined, true);
         }
       },
 
       dispose: (): void => {
         alive = false;
         stopPolling();
+        stopReconnect?.();
+        stopReconnect = undefined;
       },
     };
+  });
+  stopReconnect = port.onReconnect?.(() => {
+    void store.getState().rediscover();
   });
   return store;
 }

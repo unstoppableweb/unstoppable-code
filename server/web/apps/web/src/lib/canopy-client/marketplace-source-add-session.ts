@@ -8,11 +8,13 @@ import type {
 import { isGitHubTreeUrl } from '@canopy/ui-shared/lib/github-tree-url';
 import { parseSecurityAudit } from '@canopy/ui-shared/lib/security-audit';
 import { parseGitHubRepo } from '@canopy/plugin-interop/github-repo';
+import { CORE_CATALOG_MARKETPLACE_SYNC_SCHEMA_REVISION } from '@canopy/protocol/canopy-core';
 import {
   parseMarketplaceSourceSpec,
   type GitHubMarketplaceSourceSpec,
 } from '@/lib/plugin-marketplaces/source-spec';
 import { fetchBackendUrl } from '@/lib/backend-api/base';
+import type { WebCoreConnection } from '@/lib/web-core-client/web-core-connection';
 
 export const CLOUD_MARKETPLACE_INVALID_REPO_TEXT =
   'Invalid format. Use a GitHub URL, owner/repo, or a GitHub-backed skills.sh URL.';
@@ -335,6 +337,126 @@ function requestFailure(error: unknown, fallback: string): string {
     : fallback;
 }
 
+/**
+ * A reply the route must answer instead: a web core that does not serve the
+ * operation, as an older pod mid-deploy, says nothing about the marketplace.
+ */
+export const unserved = (reply: {
+  readonly ok: boolean;
+  readonly error?: { readonly kind: string };
+}): boolean => !reply.ok && reply.error?.kind === 'capability_unavailable';
+
+/**
+ * A sync refused before dispatch, as a pod from before sync revision 2
+ * refuses the revision mid-rollout: no sync ran, so the route answers.
+ */
+export const syncRefusedUnsent = (reply: {
+  readonly ok: boolean;
+  readonly error?: { readonly kind: string };
+}): boolean => !reply.ok && reply.error?.kind === 'invalid_argument';
+
+/** A `core.catalog.marketplace.*` row as the route's row, for one projection. */
+export function routeRowOf(row: unknown): unknown {
+  if (!isRecord(row)) return null;
+  const owner = isRecord(row.owner) ? row.owner.type : null;
+  return {
+    ...row,
+    externalId: row.marketplaceId,
+    ownerType: typeof owner === 'string' ? owner.toUpperCase() : null,
+    syncStatus:
+      typeof row.syncStatus === 'string' ? row.syncStatus.toUpperCase() : null,
+  };
+}
+
+type WebCoreReply = Awaited<
+  ReturnType<WebCoreConnection['invoker']['request']>
+>;
+
+/** The route's status for a web core refusal; any other answers as a 5xx. */
+const ROUTE_STATUS: Readonly<Record<string, number>> = {
+  invalid_argument: 400,
+  permission_denied: 403,
+  not_found: 404,
+  conflict: 409,
+  failed_precondition: 422,
+};
+
+/** An operation's reply as the route's response reads, so one parser serves both. */
+function routeResponseOf(
+  reply: WebCoreReply,
+  answer: (value: unknown) => {
+    readonly status: number;
+    readonly body: unknown;
+  },
+): Pick<Response, 'ok' | 'status' | 'json'> {
+  const { status, body } = reply.ok
+    ? answer(reply.value)
+    : {
+        status: ROUTE_STATUS[reply.error.kind] ?? 503,
+        body: { error: reply.error.message },
+      };
+  return { ok: status < 300, status, json: async () => body };
+}
+
+const listAnswer = (value: unknown) => ({
+  status: 200,
+  body: {
+    marketplaces:
+      isRecord(value) && Array.isArray(value.marketplaces)
+        ? value.marketplaces.map(routeRowOf)
+        : null,
+  },
+});
+
+const addAnswer = (value: unknown) => ({
+  status: 201,
+  body: isRecord(value)
+    ? { ...value, marketplace: routeRowOf(value.marketplace) }
+    : null,
+});
+
+/** A failed sync is the route's 422 carrying its generation; a moved revision its 409. */
+const syncAnswer = (value: unknown) =>
+  isRecord(value) && value.status === 'failed'
+    ? {
+        status: 422,
+        body: { error: value.syncError, syncGeneration: value.syncGeneration },
+      }
+    : {
+        status:
+          isRecord(value) && value.status === 'revision-mismatch' ? 409 : 200,
+        body: { sync: value },
+      };
+
+/**
+ * An add whose first sync failed after its claim: its generation, and the row
+ * it left, if any, which a created one cleans up.
+ */
+function failedRegistration(value: unknown): {
+  readonly created: boolean;
+  readonly marketplace: RegisteredMarketplace | null;
+  readonly syncError: string;
+  readonly syncGeneration: number;
+} | null {
+  if (!isRecord(value) || !isRecord(value.sync)) return null;
+  const { status, syncError, syncGeneration } = value.sync;
+  if (
+    status !== 'failed' ||
+    typeof syncError !== 'string' ||
+    typeof syncGeneration !== 'number'
+  )
+    return null;
+  return {
+    created: value.created === true,
+    marketplace:
+      value.marketplace === null
+        ? null
+        : parseRegisteredMarketplace(routeRowOf(value.marketplace)),
+    syncError,
+    syncGeneration,
+  };
+}
+
 export type MarketplaceAddRequest = (
   path: string,
   init?: RequestInit,
@@ -358,6 +480,17 @@ export interface HttpMarketplaceSourceAddOptions {
   /** The host invalidates this binding before replacing the account/client. */
   readonly isCurrent?: () => boolean;
   readonly canCleanup?: () => boolean;
+  /** While it serves `core.catalog.marketplace.*`, each step goes over it. */
+  readonly webCore?: () =>
+    | WebCoreConnection
+    | null
+    | Promise<WebCoreConnection | null>;
+  /**
+   * Keeps that connection open while a step runs: a page-scoped one would
+   * otherwise close under an add or apply in flight, and its reply, the
+   * staged cleanup's token, would be lost.
+   */
+  readonly hold?: <T>(write: () => Promise<T>) => Promise<T>;
 }
 
 /** Existing staged HTTP protocol, isolated from React and presentation. */
@@ -365,6 +498,8 @@ export function createHttpMarketplaceSourceAddSession(
   options: HttpMarketplaceSourceAddOptions = {},
 ): MarketplaceSourceAddSession {
   const request = options.request ?? fetchBackendUrl;
+  const held = <T>(write: () => Promise<T>): Promise<T> =>
+    options.hold ? options.hold(write) : write();
   const registrationScope = options.operations ?? request;
   let leases = registrations.get(registrationScope);
   if (!leases) {
@@ -384,6 +519,12 @@ export function createHttpMarketplaceSourceAddSession(
   let cleanupDisarmed = false;
   let cleanupPromise: Promise<void> | null = null;
   let contextInvalidated = false;
+  // A hidden page (unload or bfcache) may never see its connection settle.
+  let unloading = false;
+  const onPageHide = (): void => {
+    unloading = true;
+    session.dispose();
+  };
   const current = (): boolean => {
     if (disposed || contextInvalidated) return false;
     if (options.isCurrent?.() === false) {
@@ -400,6 +541,36 @@ export function createHttpMarketplaceSourceAddSession(
     if (!current()) return;
     state = Object.freeze(next);
     listeners.forEach((listener) => listener());
+  };
+  /**
+   * The web core's reply, or null when none serves the call and the route
+   * answers. A connection with no live client (its signal aborted) would only
+   * refuse the call unsent, so the route answers then too, as it does a sync
+   * on a web core without revision 2, whose previews carry no audit. `live`
+   * is the step's own check, re-read once the connection settles: a step
+   * that is no longer live sends nothing, and its caller takes no route.
+   */
+  const viaWebCore = async (
+    live: () => boolean,
+    ...[method, params, callOptions]: Parameters<
+      WebCoreConnection['invoker']['request']
+    >
+  ): Promise<WebCoreReply | null> => {
+    // The sources client hands back a promise while its page's connection opens.
+    const connection = (await options.webCore?.()) ?? null;
+    if (!live()) return null;
+    if (connection === null || connection.signal.aborted) return null;
+    if (
+      method === 'core.catalog.marketplace.sync' &&
+      (connection.schemaRevision?.(method) ?? 1) <
+        CORE_CATALOG_MARKETPLACE_SYNC_SCHEMA_REVISION
+    )
+      return null;
+    const reply = await connection.invoker.request(method, params, callOptions);
+    return unserved(reply) ||
+      (method === 'core.catalog.marketplace.sync' && syncRefusedUnsent(reply))
+      ? null
+      : reply;
   };
   const post = (
     path: string,
@@ -444,30 +615,42 @@ export function createHttpMarketplaceSourceAddSession(
       result: { sourceId: registered.externalId, appliedRevision: revision },
     });
   };
-  const cleanup = async (): Promise<void> => {
-    if (
-      !owned ||
-      !registered ||
-      cleanupDisarmed ||
-      (options.canCleanup?.() ?? options.isCurrent?.() ?? false) !== true
-    )
-      return;
+  const cleanable = (): boolean =>
+    (options.canCleanup?.() ?? options.isCurrent?.() ?? false) === true;
+  const cleanupNow = async (): Promise<void> => {
+    if (!owned || !registered || cleanupDisarmed || !cleanable()) return;
     const id = registered.externalId;
     owned = false;
     const release = options.operations?.acquire(id, 'remove');
     if (release === null) return;
     try {
-      await request(stagedDeleteUrl(id, generation), {
-        method: 'DELETE',
-        cache: 'no-store',
-        keepalive: true,
-      });
+      // Unloading, only the guarded keepalive DELETE, started at once.
+      const reply = unloading
+        ? null
+        : await viaWebCore(
+            cleanable,
+            'core.catalog.marketplace.delete',
+            {
+              marketplaceId: id,
+              staged: true,
+              expectedSyncGeneration: generation,
+            },
+            { keepalive: true },
+          );
+      // The account may have moved on while the web core answered.
+      if (reply === null && cleanable())
+        await request(stagedDeleteUrl(id, generation), {
+          method: 'DELETE',
+          cache: 'no-store',
+          keepalive: true,
+        });
     } catch {
       // Staged rows remain inert; cancellation never uses normal removal.
     } finally {
       release?.();
     }
   };
+  const cleanup = (): Promise<void> => held(cleanupNow);
   const identity = (spec: GitHubMarketplaceSourceSpec): string =>
     JSON.stringify([
       `${spec.owner}/${spec.repo}`.toLowerCase(),
@@ -475,9 +658,14 @@ export function createHttpMarketplaceSourceAddSession(
       spec.skill?.toLowerCase() ?? null,
     ]);
   const lookup = async (): Promise<RegisteredMarketplace | null> => {
-    const response = await request('/cloud/plugin-marketplaces', {
-      cache: 'no-store',
-    });
+    const reply = await viaWebCore(
+      current,
+      'core.catalog.marketplace.list',
+      {},
+    );
+    const response = reply
+      ? routeResponseOf(reply, listAnswer)
+      : await request('/cloud/plugin-marketplaces', { cache: 'no-store' });
     const body = await readBody(response);
     if (!response.ok)
       throw new Error(responseError(body, 'Could not read marketplaces.'));
@@ -566,10 +754,19 @@ export function createHttpMarketplaceSourceAddSession(
     }
     publish({ phase: 'previewing', review: review() });
     try {
-      const response = await post(
-        `/cloud/plugin-marketplaces/${encodeURIComponent(registered.externalId)}/sync`,
-        {},
-      );
+      const reply = await viaWebCore(current, 'core.catalog.marketplace.sync', {
+        marketplaceId: registered.externalId,
+        mode: 'preview',
+        expectedRevision: null,
+      });
+      // Closed while the web core answered: no write starts after that.
+      if (reply === null && !current()) return;
+      const response = reply
+        ? routeResponseOf(reply, syncAnswer)
+        : await post(
+            `/cloud/plugin-marketplaces/${encodeURIComponent(registered.externalId)}/sync`,
+            {},
+          );
       const body = await readBody(response);
       const sync = parseSyncEnvelope(body);
       generation =
@@ -633,9 +830,37 @@ export function createHttpMarketplaceSourceAddSession(
           ready();
         } else {
           writing = true;
-          const response = await post('/cloud/plugin-marketplaces', {
-            source: sourceString(spec),
-          });
+          const reply = await viaWebCore(
+            current,
+            'core.catalog.marketplace.add',
+            {
+              source: sourceString(spec),
+            },
+          );
+          if (reply === null && !current()) return;
+          const failed = reply?.ok ? failedRegistration(reply.value) : null;
+          if (failed) {
+            generation = failed.syncGeneration;
+            if (failed.marketplace === null) {
+              // The service removed the row it created: nothing to clean up.
+              publish({ phase: 'input', error: failed.syncError });
+              return;
+            }
+            registered = failed.marketplace;
+            owned = failed.created;
+            preview = null;
+            if (!current()) {
+              await cleanup();
+              return;
+            }
+            ready(failed.syncError);
+            return;
+          }
+          const response = reply
+            ? routeResponseOf(reply, addAnswer)
+            : await post('/cloud/plugin-marketplaces', {
+                source: sourceString(spec),
+              });
           const body = await readBody(response);
           const result = response.ok ? parseRegistrationResult(body) : null;
           if (!result) {
@@ -727,10 +952,23 @@ export function createHttpMarketplaceSourceAddSession(
       cleanupDisarmed = true;
       publish({ phase: 'confirming', review: review() });
       try {
-        const response = await post(
-          `/cloud/plugin-marketplaces/${encodeURIComponent(registered.externalId)}/sync`,
-          { confirm: true, expectedRevision },
+        const reply = await viaWebCore(
+          current,
+          'core.catalog.marketplace.sync',
+          {
+            marketplaceId: registered.externalId,
+            mode: 'apply',
+            expectedRevision,
+          },
         );
+        // Nothing was applied: the finally re-arms the staged cleanup.
+        if (reply === null && !current()) return;
+        const response = reply
+          ? routeResponseOf(reply, syncAnswer)
+          : await post(
+              `/cloud/plugin-marketplaces/${encodeURIComponent(registered.externalId)}/sync`,
+              { confirm: true, expectedRevision },
+            );
         const body = await readBody(response);
         const sync = parseSyncEnvelope(body);
         generation =
@@ -780,12 +1018,18 @@ export function createHttpMarketplaceSourceAddSession(
       state = { phase: 'closed' };
       listeners.clear();
       if (typeof window !== 'undefined')
-        window.removeEventListener('pagehide', session.dispose);
+        window.removeEventListener('pagehide', onPageHide);
       cleanupPromise = cleanup();
     },
   };
   // No request starts here. The host/hook owns the session's lifetime.
   if (typeof window !== 'undefined')
-    window.addEventListener('pagehide', session.dispose);
-  return session;
+    window.addEventListener('pagehide', onPageHide);
+  // Each step holds the connection until its reply, and any cleanup, is handled.
+  return {
+    ...session,
+    submit: (input) => held(() => session.submit(input)),
+    retryPreview: () => held(() => session.retryPreview()),
+    confirm: () => held(() => session.confirm()),
+  };
 }

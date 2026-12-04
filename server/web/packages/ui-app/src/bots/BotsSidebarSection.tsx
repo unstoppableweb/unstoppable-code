@@ -11,6 +11,7 @@ import type { BotRecord } from '@canopy/protocol/canopy-core/core';
 import {
   ActionMenuItems,
   BotGlyph,
+  CometSpinner,
   Notice,
   RailIconButton,
   RailSectionHeader,
@@ -33,6 +34,11 @@ export interface BotRowStatus {
   readonly working?: boolean;
   readonly hasUnread?: boolean;
   readonly hasPendingQuestion?: boolean;
+  /**
+   * The Bot's chat is opening after a click on its row: a spinner stands in
+   * for its glyph until the chat shows (CAN-8917).
+   */
+  readonly opening?: boolean;
 }
 
 /**
@@ -66,11 +72,6 @@ export interface BotsSidebarSectionProps {
   readonly onOpenBotSettings?: (botId: string) => void;
   /** Live status for a Bot row (working, unread, question). */
   readonly statusFor?: (botId: string) => BotRowStatus | undefined;
-  /**
-   * Rows the host lists under one Bot's row while the section is expanded,
-   * such as the default Bot's chats.
-   */
-  readonly renderBotChildren?: (botId: string) => ReactNode;
   /**
    * The person's placement writes (BOTS-08). Omitted or not writable, every
    * row and the header render read-only, without menus.
@@ -161,7 +162,17 @@ export const BotSidebarRow = memo(function BotSidebarRow({
       testId={`${testIdPrefix}${bot.botId}`}
       entryId={bot.botId}
       stickySelection={false}
-      leadingGlyph={<BotGlyph value={bot.glyph} size="xs" emojiTile={false} />}
+      leadingGlyph={
+        status?.opening === true ? (
+          <CometSpinner
+            tone="secondary"
+            ariaLabel={BOTS_COPY.rowOpening}
+            dataTestId={`${testIdPrefix}${bot.botId}-opening`}
+          />
+        ) : (
+          <BotGlyph value={bot.glyph} size="xs" emojiTile={false} />
+        )
+      }
       selected={selected}
       working={status?.working === true}
       hasUnread={!selected && status?.hasUnread === true}
@@ -184,7 +195,11 @@ export const BotSidebarRow = memo(function BotSidebarRow({
         : {})}
       {...(renderMenuItems === undefined
         ? {}
-        : { renderMenuItems, menuLabel: BOTS_COPY.rowMenuLabel })}
+        : {
+            renderMenuItems,
+            menuLabel: BOTS_COPY.rowMenuLabel,
+            menuButtonOnHover: true,
+          })}
     />
   );
 });
@@ -205,7 +220,6 @@ export function BotsSidebarSection({
   onNewBot,
   onOpenBotSettings,
   statusFor,
-  renderBotChildren,
   actions,
   projects = NO_PROJECTS,
   writeFailure = null,
@@ -295,21 +309,20 @@ export function BotsSidebarSection({
       )}
       {!collapsed && (
         <div className="flex flex-col gap-px" data-testid="sidebar-bots-rows">
+          {/* Flat: Bot rows only. A Bot's chats are tabs on its page. */}
           {model.rows.map((bot) => (
-            <div key={bot.botId} className="flex flex-col gap-px">
-              <BotSidebarRow
-                bot={bot}
-                selected={selectedBotId === bot.botId}
-                status={statusFor?.(bot.botId)}
-                onOpenBot={onOpenBot}
-                testIdPrefix="sidebar-bot-"
-                touch={touch}
-                actions={actions}
-                projects={projects}
-                onOpenBotSettings={onOpenBotSettings}
-              />
-              {renderBotChildren?.(bot.botId)}
-            </div>
+            <BotSidebarRow
+              key={bot.botId}
+              bot={bot}
+              selected={selectedBotId === bot.botId}
+              status={statusFor?.(bot.botId)}
+              onOpenBot={onOpenBot}
+              testIdPrefix="sidebar-bot-"
+              touch={touch}
+              actions={actions}
+              projects={projects}
+              onOpenBotSettings={onOpenBotSettings}
+            />
           ))}
         </div>
       )}

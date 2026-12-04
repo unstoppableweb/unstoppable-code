@@ -28,6 +28,7 @@ const PART_KINDS: Readonly<Record<RemoteControlChatPart['kind'], true>> = {
   compaction: true,
   account_switch: true,
   mods_skipped: true,
+  voice_turn: true,
   mcp_activation: true,
 };
 

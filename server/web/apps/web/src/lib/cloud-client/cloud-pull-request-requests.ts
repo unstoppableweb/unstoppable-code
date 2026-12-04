@@ -6,7 +6,7 @@
 // rate limit, its reset; its message is always local copy, never the body's
 // own text.
 //
-// With `canopy-web-core-client` on, the panel's refresh is
+// With the web core client on, the panel's refresh is
 // `core.pullRequest.refresh` on the web core connection instead (CAN-6093),
 // its revision 2 result mapped back to the route's body and its refusal to
 // the route's error; Create PR and Merge are `core.pullRequest.create` and

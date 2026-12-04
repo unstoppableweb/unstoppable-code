@@ -177,6 +177,18 @@ export interface IpcCanopyClientPorts {
    * Anything but `supported`, or an absent port, sends no archive request.
    */
   readonly botsArchiveSupport?: () => 'supported' | 'unsupported' | 'unknown';
+  /**
+   * Whether the computer's open session announced the archive schedule
+   * impact read (`features.archiveScheduleImpact`), read at call time. With
+   * the port, the client serves `archiveScheduleImpact`; without it, the
+   * member stays unset.
+   */
+  readonly archiveScheduleImpactSupported?: () => boolean;
+  /**
+   * Whether the computer's open session checks a delivery row editor's
+   * session token (protocol 31, CAN-8815), read at call time.
+   */
+  readonly deliveryEditTokensSupported?: () => boolean;
   /** Sibling slices served by the host. Absent members stay unset. */
   readonly transcripts?: TranscriptReadClient;
   /**
