@@ -469,7 +469,8 @@ export function AgentModelModal({
             {!inheritsDefaultModel && (
               <div className="flex flex-col gap-1.5">
                 <Surface
-                  variant="inset"
+                  variant="sunken"
+                  corner="8"
                   className="inline-flex self-start"
                   data-testid="agent-model-base-model"
                 >

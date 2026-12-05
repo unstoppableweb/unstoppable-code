@@ -6,8 +6,12 @@
  * old sidecar but before its mutable suffix has been written.
  */
 import { createHash } from 'node:crypto';
-import { readFile } from 'node:fs/promises';
-import { join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
+import {
+  chatIndexRecord,
+  chatScopeSealingForDirectory,
+  readChatScopeRecordText,
+} from '../chat-scope-file-codec';
 import type {
   DeltaJournalCommitRecord,
   DeltaJournalTranscriptEffect,
@@ -128,6 +132,7 @@ export function encodeCheckpointAnchorCapture(
 export async function readCheckpointAnchorCapture(
   workDirectory: string,
   identity: CheckpointAnchorCaptureIdentity,
+  scopeId: string,
 ): Promise<Map<string, ActiveRowAnchor> | undefined> {
   const path = checkpointAnchorCapturePath(
     workDirectory,
@@ -137,7 +142,13 @@ export async function readCheckpointAnchorCapture(
   );
   let contents: string;
   try {
-    contents = await readFile(path, 'utf8');
+    contents = await readChatScopeRecordText(
+      chatIndexRecord(
+        chatScopeSealingForDirectory(dirname(workDirectory), scopeId),
+        basename(path),
+      ),
+      path,
+    );
   } catch (error) {
     if (isErrnoException(error) && error.code === 'ENOENT') return undefined;
     throw error;

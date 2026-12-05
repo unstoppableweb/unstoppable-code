@@ -107,6 +107,16 @@ export interface FilesystemLinkResolveInput {
   readonly href: string;
   readonly base?: FilesystemLinkBase;
   readonly io?: FilesystemLinkIo;
+  /**
+   * Answer a link whose spelling leaves every root (a transcript link's
+   * absolute spelling, or one through `..`; a markdown link's resolved path)
+   * as `outsideRoots` before any filesystem call on it. For remote callers,
+   * whose link text must never make this host touch a path outside its roots
+   * (a network mount, or a link leading back in).
+   */
+  readonly spelledInsideRootsOnly?: boolean;
+  /** The call's signal: once it aborts, no further target is probed. */
+  readonly signal?: AbortSignal;
 }
 
 export interface FilesystemLinkResolved {
@@ -282,6 +292,24 @@ export function decodeTranscriptLink(href: string): TranscriptLinkTarget {
   return { ok: true, absolute, path: normalized.path };
 }
 
+/** A `file:` URL whose path has a `..` segment, decoded (`%2e%2e` counts). */
+function fileUrlClimbs(href: string): boolean {
+  const trimmed = href.trim();
+  if (!/^file:/i.test(trimmed)) return false;
+  // The path starts after the scheme and any `//host`, slash or not.
+  const path = (trimmed.split(/[?#]/, 1)[0] ?? '').replace(
+    /^file:(?:[\\/]{2}[^\\/]*)?/i,
+    '',
+  );
+  return path.split(/[\\/]/).some((segment) => {
+    try {
+      return decodeURIComponent(segment) === '..';
+    } catch {
+      return false;
+    }
+  });
+}
+
 /** A root path with any trailing separators removed, keeping a bare root. */
 function trimTrailingSeparators(pathValue: string): string {
   const trimmed = pathValue.replace(/[\\/]+$/, '');
@@ -384,8 +412,11 @@ interface ExistingPart {
 async function deepestExistingRealpath(
   candidate: string,
   io: FilesystemLinkIo,
+  signal: AbortSignal | undefined,
 ): Promise<ExistingPart | null> {
   const tryRealpath = async (pathValue: string): Promise<string | null> => {
+    // Outside the catch: an ended call stops here, never as a missing path.
+    signal?.throwIfAborted();
     try {
       return await io.realpath(pathValue);
     } catch {
@@ -421,6 +452,7 @@ async function deepestExistingRealpath(
   if (deepest === null) return null;
   const below = ancestors[deepest.index + 1] ?? candidate;
   let brokenSymlink = false;
+  signal?.throwIfAborted();
   try {
     brokenSymlink = (await io.lstat(below)).isSymbolicLink();
   } catch {
@@ -462,11 +494,19 @@ async function resolveMarkdownLink(
   // `.git` is never a link target, by its spelling or its resolved path.
   if (hasGitPathSegment(candidate)) throw filesystemLinkError('outsideRoots');
   const realRoots = await resolvedRoots(roots, io);
+  input.signal?.throwIfAborted();
+  // A `..` can survive URL resolution encoded (`..%2F`) and decode later.
+  if (
+    input.spelledInsideRootsOnly &&
+    (candidate.split(/[\\/]/).includes('..') ||
+      spelledInside(candidate, realRoots, roots) === null)
+  )
+    throw filesystemLinkError('outsideRoots');
   // A missing target is classified by where its deepest existing ancestor
   // really lives, so present and missing targets past a symlink that leaves
   // the roots fail alike. Nothing past that point is inspected until a root
   // owns it, so a `.git` outside the roots is never observable either.
-  const existing = await deepestExistingRealpath(candidate, io);
+  const existing = await deepestExistingRealpath(candidate, io, input.signal);
   // The first root in catalog order that contains the target answers it.
   const owner =
     existing === null
@@ -487,6 +527,7 @@ async function resolveMarkdownLink(
     );
   const targetReal = existing.real;
   let targetStat: Stats;
+  input.signal?.throwIfAborted();
   try {
     targetStat = await io.stat(targetReal);
   } catch {
@@ -514,6 +555,9 @@ async function resolveTranscriptLink(
   io: FilesystemLinkIo,
 ): Promise<FilesystemLinkResolved> {
   if (input.base) throw filesystemLinkError('unsupported');
+  // URL parsing would drop a `file:` URL's `..` before the gate below sees it.
+  if (input.spelledInsideRootsOnly && fileUrlClimbs(input.href))
+    throw filesystemLinkError('outsideRoots');
   const link = decodeTranscriptLink(input.href);
   if (!link.ok) throw filesystemLinkError(link.reason);
   const matches: FilesystemLinkResolved[] = [];
@@ -521,18 +565,26 @@ async function resolveTranscriptLink(
   let notFile = false;
   let checked = false;
   const realRoots = await resolvedRoots(input.roots, io);
+  if (
+    input.spelledInsideRootsOnly &&
+    link.absolute &&
+    (link.path.split(/[\\/]/).includes('..') ||
+      spelledInside(link.path, realRoots, input.roots) === null)
+  )
+    throw filesystemLinkError('outsideRoots');
   const insideAnyRoot = (pathValue: string): boolean =>
     realRoots.some(
       (entry) => entry !== null && isPathInsideRoot(pathValue, entry.real),
     );
   for (const entry of realRoots) {
+    input.signal?.throwIfAborted();
     if (entry === null) continue;
     checked = true;
     const { root, real: rootReal } = entry;
     const candidate = link.absolute
       ? link.path
       : join(root.absolutePath, ...link.path.split('/'));
-    const existing = await deepestExistingRealpath(candidate, io);
+    const existing = await deepestExistingRealpath(candidate, io, input.signal);
     if (existing === null) {
       escaped = true;
       continue;
@@ -556,6 +608,11 @@ async function resolveTranscriptLink(
       escaped = true;
       continue;
     }
+    input.signal?.throwIfAborted();
+    // shortcut: a component swapped for a link between `realpath` and this
+    // `stat` can reveal whether its outside target is a file, a race only a
+    // writer in the root can run; refuse a link here with `lstat` once remote
+    // callers can create links.
     try {
       if (!(await io.stat(targetReal)).isFile()) {
         notFile = true;

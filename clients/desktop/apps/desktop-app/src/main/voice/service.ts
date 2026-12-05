@@ -5,7 +5,6 @@ import {
   type ChildProcessWithoutNullStreams,
 } from 'node:child_process';
 import { existsSync } from 'node:fs';
-import { release } from 'node:os';
 import {
   getBundledDictateBinaryPath,
   getEnhancedEnv,
@@ -14,13 +13,14 @@ import { BRAND } from '@canopy/brand/current';
 import {
   UNSUPPORTED_VOICE_DICTATION_RESPONSE,
   isVoiceDictationPlatform,
-  isVoiceSystemAccessPlatform,
 } from '@canopy/desktop-shared/platform-capabilities';
 import type {
   VoiceEventPayload,
   VoiceIsSupportedResponse,
-  VoiceSpeechRecognitionAccess,
 } from '@canopy/desktop-shared/types';
+import type { AsrModelFiles } from '../voice-call/config';
+import { forkDictationWorker } from '../voice-call/speech-host';
+import { MoonshineDictation } from './moonshine-dictation';
 
 const UNSUPPORTED_VOICE_RESPONSE: VoiceIsSupportedResponse =
   UNSUPPORTED_VOICE_DICTATION_RESPONSE;
@@ -41,13 +41,16 @@ function isJsonObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-function isDictateMacOSVersionSupported(): boolean {
-  // Darwin 25 is macOS 26. Older hosts can fail in dyld before Swift's
-  // availability checks run, including in probe and authorization modes.
-  // Only the macOS helper has a version floor.
-  if (hostPlatformOperatingSystem() !== 'darwin') return true;
-  return Number(release().split('.')[0]) >= 25;
+/**
+ * Dictation on macOS runs voice mode's Moonshine engine in a speech worker
+ * (`MoonshineDictation`); on Linux, the bundled helper process with its
+ * own build of Moonshine. Both load the managed speech model.
+ */
+function usesSpeechWorker(): boolean {
+  return hostPlatformOperatingSystem() === 'darwin';
 }
+
+const MODEL_MISSING_REASON = 'Download the speech model to use dictation.';
 
 /**
  * The Linux helper's `--probe` codes, as Settings and the composer say them.
@@ -56,7 +59,7 @@ function isDictateMacOSVersionSupported(): boolean {
 const LINUX_PROBE_REASONS: Readonly<
   Record<NonNullable<VoiceIsSupportedResponse['code']>, string>
 > = {
-  'model-missing': 'Download the speech model to use dictation.',
+  'model-missing': MODEL_MISSING_REASON,
   'cpu-unsupported':
     "This computer's processor doesn't support dictation. It needs AVX.",
 };
@@ -82,11 +85,16 @@ async function helperArgs(): Promise<string[]> {
     : [];
 }
 
+async function installedAsrModel(): Promise<AsrModelFiles | null> {
+  const source = await import('./speech-model-source');
+  return source.installedAsrModel();
+}
+
 export class VoiceService {
   private activeSession: ActiveSession | null = null;
   private listeners = new Set<VoiceEventListener>();
-  private cachedSupport: VoiceIsSupportedResponse | null = null;
   private supportProbePromise: Promise<VoiceIsSupportedResponse> | null = null;
+  private speechWorker: MoonshineDictation | null = null;
   // Session IDs whose `start()` is awaiting setup but has not yet spawned
   // the child. If `cancel()` arrives for one of these, we mark it as aborted
   // so the eventual resume of `start()` bails before spawning.
@@ -100,90 +108,48 @@ export class VoiceService {
     };
   }
 
+  /**
+   * Whether dictation can start. The answer follows the speech model, which
+   * can be downloaded or removed at any time, so every check looks again.
+   */
   async isSupported(): Promise<VoiceIsSupportedResponse> {
     if (!isVoiceDictationPlatform(hostPlatformOperatingSystem())) {
       return UNSUPPORTED_VOICE_RESPONSE;
     }
-    if (!isDictateMacOSVersionSupported()) {
-      return {
-        supported: false,
-        reason: 'Voice dictation needs macOS 26 or later.',
-      };
-    }
-    if (this.cachedSupport) {
-      return this.cachedSupport;
+    if (usesSpeechWorker()) {
+      return (await installedAsrModel())
+        ? { supported: true }
+        : {
+            supported: false,
+            reason: MODEL_MISSING_REASON,
+            code: 'model-missing',
+          };
     }
     if (this.supportProbePromise) {
       return this.supportProbePromise;
     }
     this.supportProbePromise = this.probe();
     try {
-      const support = await this.supportProbePromise;
-      // On Linux the answer follows the speech model, which can be
-      // downloaded or removed at any time, so every check probes again.
-      if (hostPlatformOperatingSystem() === 'darwin')
-        this.cachedSupport = support;
-      return support;
+      return await this.supportProbePromise;
     } finally {
       this.supportProbePromise = null;
     }
   }
 
-  /** Forget cached probe result so `isSupported` runs the helper again. */
-  resetSupportCache(): void {
-    this.cachedSupport = null;
-  }
-
-  async requestSpeechRecognitionAccess(): Promise<VoiceSpeechRecognitionAccess> {
-    if (!isVoiceDictationPlatform(hostPlatformOperatingSystem())) {
-      return 'unavailable';
-    }
-    if (!isDictateMacOSVersionSupported()) {
-      return 'unavailable';
-    }
-    if (!isVoiceSystemAccessPlatform(hostPlatformOperatingSystem())) {
-      // Linux has no speech-recognition permission to ask for.
-      return 'authorized';
-    }
-    const binary = resolveBinary();
-    if (!binary) {
-      return 'unavailable';
-    }
-    return new Promise((resolvePromise) => {
-      execFile(
-        binary,
-        ['--request-authorization'],
-        {
-          env: getEnhancedEnv({ environment: { runtime: 'canopy' } }),
-          timeout: 30_000,
-          windowsHide: hostPlatformOperatingSystem() === 'win32',
-        },
-        (_error, stdout) => {
-          const line = stdout
-            .split('\n')
-            .map((segment) => segment.trim())
-            .filter(Boolean)
-            .pop();
-          if (!line) {
-            resolvePromise('unknown');
-            return;
-          }
-          try {
-            const parsed: unknown = JSON.parse(line);
-            if (!isJsonObject(parsed)) {
-              resolvePromise('unknown');
-              return;
-            }
-            resolvePromise(readSpeechRecognitionAccess(parsed));
-          } catch {
-            resolvePromise('unknown');
-          }
-        },
-      );
+  private dictation(): MoonshineDictation {
+    this.speechWorker ??= new MoonshineDictation({
+      resolveModel: installedAsrModel,
+      fork: forkDictationWorker,
+      emit: (event): void => this.emit(event),
     });
+    return this.speechWorker;
   }
 
   async start(sessionId: string): Promise<void> {
+    if (usesSpeechWorker()) {
+      await this.dictation().start(sessionId);
+      return;
+    }
     // Self-heal: if a prior session's child exited without the JS side
     // observing a `stopped`/`error` event (e.g. the renderer unmounted
     // mid-start before its cancel path could reach us), the `activeSession`
@@ -212,14 +178,11 @@ export class VoiceService {
     let support: VoiceIsSupportedResponse;
     let args: string[];
     try {
-      // On Linux the model is resolved once, and the probe and the session
-      // use the same arguments, so a model removed in between can't start
-      // the helper without one.
+      // The model is resolved once, and the probe and the session use the
+      // same arguments, so a model removed in between can't start the
+      // helper without one.
       args = await helperArgs();
-      support =
-        hostPlatformOperatingSystem() === 'linux'
-          ? await this.probe(args)
-          : await this.isSupported();
+      support = await this.probe(args);
     } finally {
       this.pendingStartIds.delete(sessionId);
     }
@@ -283,10 +246,8 @@ export class VoiceService {
       this.drainStdout(session);
       if (session.closed) return;
       session.closed = true;
-      // A non-null signal means the OS terminated the child (e.g. SIGABRT
-      // from macOS TCC when the host bundle's Info.plist is missing the
-      // NSSpeechRecognitionUsageDescription key). Surface it as an error so
-      // the UI does not silently revert to idle.
+      // A non-null signal means the OS terminated the child. Surface it as
+      // an error so the UI does not silently revert to idle.
       if (signal) {
         const reason =
           session.stderrBuffer.trim() ||
@@ -313,6 +274,10 @@ export class VoiceService {
   }
 
   pushAudio(sessionId: string, buffer: Buffer): void {
+    if (usesSpeechWorker()) {
+      this.speechWorker?.pushAudio(sessionId, buffer);
+      return;
+    }
     const session = this.activeSession;
     if (!session || session.sessionId !== sessionId) {
       return;
@@ -329,6 +294,10 @@ export class VoiceService {
   }
 
   stop(sessionId: string): void {
+    if (usesSpeechWorker()) {
+      this.speechWorker?.stop(sessionId);
+      return;
+    }
     const session = this.activeSession;
     if (!session || session.sessionId !== sessionId) {
       return;
@@ -347,6 +316,10 @@ export class VoiceService {
   }
 
   cancel(sessionId: string): void {
+    if (usesSpeechWorker()) {
+      this.speechWorker?.cancel(sessionId);
+      return;
+    }
     if (this.pendingStartIds.delete(sessionId)) {
       // `start(sessionId)` is mid-await and has not spawned the child yet.
       // Remove it from the pending set so a subsequent start() can claim the
@@ -363,11 +336,12 @@ export class VoiceService {
   }
 
   /**
-   * Synchronously tear down any active or pending sidecar. Called from the
-   * main-process quit/fatal-exit path to guarantee the Swift helper is not
-   * left running after the app exits.
+   * Synchronously tear down any active or pending take. Called from the
+   * main-process quit/fatal-exit path to guarantee neither the helper nor
+   * the speech worker is left running after the app exits.
    */
   shutdown(): void {
+    this.speechWorker?.shutdown();
     this.pendingStartIds.forEach((pending) => {
       this.abortedStartIds.add(pending);
     });
@@ -435,14 +409,10 @@ export class VoiceService {
     return new Promise((resolvePromise) => {
       const binary = resolveBinary();
       if (!binary) {
+        // Say so instead of naming a file.
         resolvePromise({
           supported: false,
-          // Linux builds stage the helper only once dictation ships there;
-          // say so instead of naming a file.
-          reason:
-            hostPlatformOperatingSystem() === 'linux'
-              ? "Dictation isn't included in this build."
-              : `${BRAND.dictation.binaryName} binary not found`,
+          reason: "Dictation isn't included in this build.",
         });
         return;
       }
@@ -543,23 +513,6 @@ function resolveBinary(): string {
     return '';
   }
   return candidate;
-}
-
-function readSpeechRecognitionAccess(
-  parsed: Record<string, unknown>,
-): VoiceSpeechRecognitionAccess {
-  const value = parsed.speechRecognition;
-  switch (value) {
-    case 'authorized':
-    case 'denied':
-    case 'not-determined':
-    case 'restricted':
-    case 'unknown':
-    case 'unavailable':
-      return value;
-    default:
-      return 'unknown';
-  }
 }
 
 let instance: VoiceService | null = null;

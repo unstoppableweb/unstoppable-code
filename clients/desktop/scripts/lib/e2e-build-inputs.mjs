@@ -26,7 +26,6 @@ export const E2E_BUILD_UNITS = Object.freeze(['main', 'preload', 'renderer']);
 // (apps/desktop-app/src/renderer/src/styles/globals.css) do not include them.
 const NON_DESKTOP_TREES = Object.freeze([
   '.github/',
-  'apps/canopy-dictate/',
   'apps/desktop-app/tests/',
   'apps/email-worker/',
   'apps/mobile/',

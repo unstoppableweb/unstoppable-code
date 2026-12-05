@@ -177,7 +177,13 @@ export function mediaTypeForAttachmentFilename(
   const dot = filename.lastIndexOf('.');
   if (dot <= 0 || dot === filename.length - 1) return null;
   const extension = filename.slice(dot + 1).toLowerCase();
-  return MEDIA_TYPE_BY_EXTENSION[extension] ?? null;
+  // Own entries only: `constructor` or `__proto__` must not name a type.
+  return Object.prototype.hasOwnProperty.call(
+    MEDIA_TYPE_BY_EXTENSION,
+    extension,
+  )
+    ? MEDIA_TYPE_BY_EXTENSION[extension]
+    : null;
 }
 
 export function remoteControlAttachmentMediaTypeForFilename(

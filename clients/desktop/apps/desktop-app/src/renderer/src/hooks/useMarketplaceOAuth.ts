@@ -5,6 +5,7 @@ import type { StartMcpOAuthLoginRequest } from '@canopy/execution-engine/types/m
 export function useMarketplaceOAuth(): {
   start: (request: StartMcpOAuthLoginRequest) => Promise<void>;
   finish: (error?: string) => void;
+  cancel: (error: string) => void;
   pending: boolean;
   waiting: boolean;
   error: string | null;
@@ -18,11 +19,6 @@ export function useMarketplaceOAuth(): {
   const cancelledThrough = useRef(0);
   const busy = useRef(false);
   const flowId = useRef<string | undefined>(undefined);
-  const cancel = useCallback((): void => {
-    const id = flowId.current;
-    flowId.current = undefined;
-    if (id) void window.mcpServers.cancelOAuthLogin(id).catch(() => undefined);
-  }, []);
   const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   useEffect(
     () => (): void => {
@@ -31,18 +27,24 @@ export function useMarketplaceOAuth(): {
     },
     [],
   );
-  const finish = useCallback(
-    (message?: string): void => {
+  const finish = useCallback((message?: string): void => {
+    generation.current += 1;
+    flowId.current = undefined;
+    busy.current = false;
+    clearTimeout(timer.current);
+    setPending(false);
+    setWaiting(false);
+    setError(message ?? null);
+  }, []);
+  const cancel = useCallback(
+    (message: string): void => {
       cancelledThrough.current = generation.current;
-      generation.current += 1;
-      cancel();
-      busy.current = false;
-      clearTimeout(timer.current);
-      setPending(false);
-      setWaiting(false);
-      setError(message ?? null);
+      const id = flowId.current;
+      finish(message);
+      if (id)
+        void window.mcpServers.cancelOAuthLogin(id).catch(() => undefined);
     },
-    [cancel],
+    [finish],
   );
   const start = useCallback(
     async (request: StartMcpOAuthLoginRequest): Promise<void> => {
@@ -64,8 +66,10 @@ export function useMarketplaceOAuth(): {
           finish();
         } else {
           setWaiting(true);
+          // The main-process attempt outlives this wait, so a timeout must
+          // cancel it or a late callback could still save credentials.
           timer.current = setTimeout(
-            () => finish('Sign-in did not finish. Connect again to retry.'),
+            () => cancel('Login did not finish. Connect again to retry.'),
             120_000,
           );
         }
@@ -74,11 +78,12 @@ export function useMarketplaceOAuth(): {
           finish(cause instanceof Error ? cause.message : String(cause));
       }
     },
-    [finish],
+    [cancel, finish],
   );
   return {
     start,
     finish,
+    cancel,
     pending,
     waiting,
     error,

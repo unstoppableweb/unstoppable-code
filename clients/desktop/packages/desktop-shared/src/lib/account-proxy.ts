@@ -740,9 +740,9 @@ export function accountProxyNoUsableAccountsMessage(
   // Here every account is turned off or signed out; when all need a new
   // sign-in, say so, since that is the only fix.
   if (own.every(isAccountProxyAccountSignedOut)) {
-    return `The account proxy's ${label} accounts need a new sign-in. Sign in again in ${ACCOUNT_PROXY_SETTINGS_REFERENCE}, or turn off Use for ${label} there.`;
+    return `The account proxy's ${label} accounts need a new login. Log in again in ${ACCOUNT_PROXY_SETTINGS_REFERENCE}, or turn off Use for ${label} there.`;
   }
-  return `None of the account proxy's ${label} accounts can be used. Turn one on or sign in again in ${ACCOUNT_PROXY_SETTINGS_REFERENCE}, or turn off Use for ${label} there.`;
+  return `None of the account proxy's ${label} accounts can be used. Turn one on or log in again in ${ACCOUNT_PROXY_SETTINGS_REFERENCE}, or turn off Use for ${label} there.`;
 }
 
 /**

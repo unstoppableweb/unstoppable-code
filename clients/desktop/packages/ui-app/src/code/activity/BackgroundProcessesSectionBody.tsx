@@ -94,7 +94,7 @@ export function BackgroundProcessesSectionBody({
       {/* Active processes */}
       {activeProcesses.map((process) => (
         <Surface
-          variant="group"
+          variant="subtle"
           interactive
           padding="compact"
           className="cursor-pointer"
@@ -174,7 +174,7 @@ export function BackgroundProcessesSectionBody({
             <div className="flex flex-col gap-1.5">
               {stoppedProcesses.map((process) => (
                 <Surface
-                  variant="group"
+                  variant="subtle"
                   interactive
                   className="cursor-pointer overflow-hidden"
                   key={process.id}

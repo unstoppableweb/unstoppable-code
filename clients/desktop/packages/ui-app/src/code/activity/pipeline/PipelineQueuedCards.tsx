@@ -101,7 +101,7 @@ export function QueuedHookPipelineCard({
   onCancel,
 }: QueuedHookPipelineCardProps): JSX.Element {
   return (
-    <Surface variant="dashed" size="small">
+    <Surface variant="dashed" corner="8">
       <div className="flex items-center justify-between gap-2 px-2.5 py-1.5">
         <div className="min-w-0 flex-1">
           <div className="flex items-center gap-1.5">
@@ -157,7 +157,7 @@ export function PendingExecutionCard({
   onCancel,
 }: PendingExecutionCardProps): JSX.Element {
   return (
-    <Surface variant="dashed" size="small">
+    <Surface variant="dashed" corner="8">
       <div className="flex items-center justify-between gap-2 px-2.5 py-1.5">
         <div className="min-w-0 flex-1">
           <div className="truncate text-s font-medium fg-primary">

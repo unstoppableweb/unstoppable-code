@@ -1,8 +1,5 @@
 import { existsSync } from 'node:fs';
-import {
-  PIPELINE_EDITOR_PROJECT_ID,
-  PIPELINE_EDITOR_WORKTREE_ID,
-} from '@canopy/desktop-shared/types';
+import { isPipelineEditorChatScope } from '@canopy/desktop-shared/types';
 import { isBotProjectId } from '@canopy/protocol/chat-targets';
 import {
   cancelBuild,
@@ -129,8 +126,7 @@ function isSchedulableWorktree(projectId: string, worktreeId: string): boolean {
   }
   return !(
     isBotProjectId(projectId) ||
-    (projectId === PIPELINE_EDITOR_PROJECT_ID &&
-      worktreeId === PIPELINE_EDITOR_WORKTREE_ID)
+    isPipelineEditorChatScope(projectId, worktreeId)
   );
 }
 

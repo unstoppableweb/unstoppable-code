@@ -83,7 +83,7 @@ function CloudExportRow({
 }: CloudExportRowProps): JSX.Element {
   return (
     <Surface
-      variant="group"
+      variant="subtle"
       padding="tight"
       data-testid={`import-session-cloud-row-${exportItem.id}`}
     >
@@ -164,8 +164,8 @@ function RepoSummaryList({ repos }: RepoSummaryListProps): JSX.Element {
       {repos.map((repo, index) => (
         <Surface
           as="li"
-          variant="group"
-          size="small"
+          variant="subtle"
+          corner="8"
           key={`${repo.remoteUrl ?? repo.name}-${index}`}
         >
           <div className="px-2.5 py-2">
@@ -509,7 +509,7 @@ export function ImportSessionModal({
               className="grid gap-3 md:grid-cols-2"
               data-testid="import-session-bundle-summary"
             >
-              <Surface as="section" variant="group" padding="compact">
+              <Surface as="section" variant="subtle" padding="compact">
                 <div className="flex flex-col gap-2">
                   <Heading level={3} variant="label">
                     Exported session
@@ -536,7 +536,7 @@ export function ImportSessionModal({
                 </div>
               </Surface>
 
-              <Surface as="section" variant="group" padding="compact">
+              <Surface as="section" variant="subtle" padding="compact">
                 <div className="flex flex-col gap-2">
                   <Heading level={3} variant="label">
                     Destination project
@@ -628,7 +628,7 @@ export function ImportSessionModal({
               <Surface
                 as="section"
                 gap="inline"
-                variant="group"
+                variant="subtle"
                 padding="compact"
                 data-testid="import-session-capability-readiness"
               >
@@ -683,7 +683,7 @@ export function ImportSessionModal({
         )}
 
         {phase === 'importing' && (
-          <Surface variant="group" padding="compact">
+          <Surface variant="subtle" padding="compact">
             <div className="flex items-center gap-2 text-xs fg-secondary">
               <LoadingSpinner tone="accent" /> Creating the destination
               worktree, applying changes, and restoring provider context…

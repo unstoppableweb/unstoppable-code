@@ -18,9 +18,8 @@ import {
   targetForDetectedServer,
 } from './detectedMcpServerHelpers';
 
-const DEFAULT_LOGIN_FAILED_MESSAGE = 'OAuth sign-in failed.';
-const OAUTH_LOGIN_TIMEOUT_MESSAGE =
-  'OAuth sign-in timed out before completion.';
+const DEFAULT_LOGIN_FAILED_MESSAGE = 'OAuth login failed.';
+const OAUTH_LOGIN_TIMEOUT_MESSAGE = 'OAuth login timed out before completion.';
 const TARGET_UNAVAILABLE_MESSAGE = 'This MCP server is no longer available';
 const DEFAULT_PROXY_TOGGLE_FAILED_MESSAGE =
   'Could not update MCP proxy setting.';

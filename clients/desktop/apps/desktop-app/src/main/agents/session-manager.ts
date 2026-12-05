@@ -2587,7 +2587,7 @@ export function suppressCodexAuthenticationRecovery(target: {
       },
     )
     .catch((error: unknown) =>
-      logMainProcessWarn('Could not clear sign-in recovery after Stop.', error),
+      logMainProcessWarn('Could not clear login recovery after Stop.', error),
     );
 }
 
@@ -4541,6 +4541,17 @@ export function cancelActiveChatTurn(
  * does. For a tool that must end its own turn, such as an agent secret use
  * the person denied with "Deny and stop". False when no turn is running.
  */
+/** The user message whose turn the chat's provider session is running, if any. */
+export function getProviderTurnUserMessageId(
+  projectId: string,
+  worktreeId: string,
+  chatId: string,
+): string | undefined {
+  const key = sessionKey(projectId, worktreeId, chatId);
+  const entry = sessions.get(key);
+  return entry ? providerTurnUserMessageId(key, entry) : undefined;
+}
+
 export function cancelCurrentChatTurn(
   projectId: string,
   worktreeId: string,

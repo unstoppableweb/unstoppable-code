@@ -3,9 +3,12 @@
  * settings table entries, organization.settings.projectDefaults and .update,
  * reach core.catalog.organizationDefaults.get and
  * core.catalog.organizationDefaults.update on the web core, with the read
- * revision, the whole list and the idempotency key passed through. A web
- * core refusal becomes the settings error the web route answers, so the
- * shared page reloads on a stale revision or an item the organization no
+ * revision, the whole list and the idempotency key passed through. Organization
+ * recommended connector management (organization.settings.recommendedConnectors
+ * and .projects) reaches core.catalog.recommendedConnectors.organization.list
+ * and core.catalog.recommendedConnectors.projects.update through the same
+ * seam. A web core refusal becomes the settings error the web route answers, so
+ * the shared page reloads on a stale revision or an item the organization no
  * longer shares, and a save whose outcome is unknown is uncertain, never
  * replayed. A confirmed save starts a refresh of that organization's shared
  * items on this device without holding up the answer.
@@ -51,12 +54,22 @@ jest.mock('electron', () => ({
 
 const ORG = '11111111-1111-4111-8111-111111111111';
 const SKILL = '22222222-2222-4222-8222-222222222222';
+const PROJECT = '33333333-3333-4333-8333-333333333333';
 
 const UPDATE_INPUT = {
   organizationId: ORG,
   expectedRevision: 2,
   items: [{ kind: 'skill' as const, id: SKILL }],
   idempotencyKey: 'key-1',
+};
+
+const RECOMMENDED_PROJECTS_INPUT = {
+  organizationId: ORG,
+  serverKey: 'linear',
+  everyProject: false,
+  expectedEveryProject: false,
+  changes: [{ projectId: PROJECT, recommend: true, recommending: false }],
+  idempotencyKey: 'rec-key-1',
 };
 
 function webCore(overrides: Partial<OrganizationDefaultsSettingsCalls> = {}): {
@@ -83,6 +96,20 @@ function webCore(overrides: Partial<OrganizationDefaultsSettingsCalls> = {}): {
         revision: input.expectedRevision + 1,
         items: [],
       });
+    },
+    recommendedConnectors: (params) => {
+      calls.push([
+        'core.catalog.recommendedConnectors.organization.list',
+        params,
+      ]);
+      return Promise.resolve({
+        organizationId: params.organizationId,
+        items: [],
+      });
+    },
+    updateRecommendedConnectorProjects: (input) => {
+      calls.push(['core.catalog.recommendedConnectors.projects.update', input]);
+      return Promise.resolve({ item: null });
     },
     ...overrides,
   };
@@ -144,7 +171,89 @@ describe('Project defaults settings entries on desktop', () => {
     expect(mockQuery).toHaveBeenCalledTimes(queryCalls);
   });
 
+  it('forwards organization recommended connectors list and projects update through the production web-core factory', async () => {
+    const listed = {
+      organizationId: ORG,
+      items: [],
+    };
+    const updated = {
+      item: {
+        ref: { kind: 'recommendedConnector', serverKey: 'linear' },
+        serverKey: 'linear',
+        name: 'Linear',
+        logoUrl: null,
+        desktopOnly: false,
+        available: true,
+        organizationDefault: false,
+        projects: [{ id: PROJECT, name: 'Platform' }],
+        excludedProjects: [],
+      },
+    };
+    mockQuery.mockResolvedValueOnce(listed);
+    mockInstruction.mockResolvedValueOnce(updated);
+    const resolve = createSettingsOrchestratedOperations(noPromotion);
+
+    const read = resolve('organization.settings.recommendedConnectors', {
+      organizationId: ORG,
+      serverKey: 'linear',
+      projectsCursor: '2048',
+    });
+    await expect(read?.()).resolves.toEqual(listed);
+    expect(mockQuery).toHaveBeenLastCalledWith(
+      'core.catalog.recommendedConnectors.organization.list',
+      { organizationId: ORG, serverKey: 'linear', projectsCursor: '2048' },
+    );
+
+    const save = resolve(
+      'organization.settings.recommendedConnectors.projects',
+      {
+        ...RECOMMENDED_PROJECTS_INPUT,
+        applyEveryVisibleProject: true,
+        removeEverywhere: true,
+        expectedAffectedProjectsFingerprint: 'fp-affected',
+        expectedVisibleProjectsFingerprint: 'fp-visible',
+      },
+    );
+    await expect(save?.()).resolves.toEqual(updated);
+    expect(mockInstruction).toHaveBeenLastCalledWith(
+      'core.catalog.recommendedConnectors.projects.update',
+      {
+        organizationId: ORG,
+        serverKey: 'linear',
+        everyProject: false,
+        expectedEveryProject: false,
+        changes: RECOMMENDED_PROJECTS_INPUT.changes,
+        applyEveryVisibleProject: true,
+        removeEverywhere: true,
+        expectedAffectedProjectsFingerprint: 'fp-affected',
+        expectedVisibleProjectsFingerprint: 'fp-visible',
+        _meta: { idempotencyKey: 'rec-key-1' },
+      },
+    );
+  });
+
+  it('reports unsupported_server when the web core does not advertise organization recommended connectors', async () => {
+    mockHasOperation.mockReturnValueOnce(false);
+    const resolve = createSettingsOrchestratedOperations(noPromotion);
+    const read = resolve('organization.settings.recommendedConnectors', {
+      organizationId: ORG,
+    });
+    await expect(read?.()).rejects.toMatchObject({
+      code: 'unsupported_server',
+    });
+
+    mockHasOperation.mockReturnValueOnce(false);
+    const save = resolve(
+      'organization.settings.recommendedConnectors.projects',
+      RECOMMENDED_PROJECTS_INPUT,
+    );
+    await expect(save?.()).rejects.toMatchObject({
+      code: 'unsupported_server',
+    });
+  });
+
   it('forwards recommended connectors on the production web-core writer', async () => {
+    mockInstruction.mockReset();
     mockInstruction.mockResolvedValue({
       organizationId: ORG,
       revision: 3,
@@ -203,6 +312,39 @@ describe('Project defaults settings entries on desktop', () => {
         code: 'core.catalog.capabilitySetup.invalidItem',
       },
       { code: 'failed', status: 400, serverCode: 'invalid_item' },
+    ],
+    [
+      {
+        kind: 'failed_precondition',
+        code: 'core.catalog.recommendedConnectors.changed',
+      },
+      {
+        code: 'failed',
+        status: 409,
+        serverCode: 'core.catalog.recommendedConnectors.changed',
+      },
+    ],
+    [
+      {
+        kind: 'failed_precondition',
+        code: 'core.catalog.recommendedConnectors.tooMany',
+      },
+      {
+        code: 'failed',
+        status: 409,
+        serverCode: 'core.catalog.recommendedConnectors.tooMany',
+      },
+    ],
+    [
+      {
+        kind: 'invalid_argument',
+        code: 'core.catalog.recommendedConnectors.invalidServer',
+      },
+      {
+        code: 'failed',
+        status: 400,
+        serverCode: 'core.catalog.recommendedConnectors.invalidServer',
+      },
     ],
     [{ kind: 'permission_denied' }, { code: 'forbidden', status: 403 }],
     [{ kind: 'not_found' }, { code: 'not_found', status: 404 }],
@@ -266,9 +408,24 @@ describe('Project defaults settings entries on desktop', () => {
     await followUp?.();
     expect(refreshed).toEqual([ORG]);
     finish();
+    const recommendedFollowUp = followUps(
+      'organization.settings.recommendedConnectors.projects',
+      RECOMMENDED_PROJECTS_INPUT,
+      'account-1',
+    );
+    await recommendedFollowUp?.();
+    expect(refreshed).toEqual([ORG, ORG]);
+    finish();
     expect(
       followUps(
         'organization.settings.projectDefaults',
+        { organizationId: ORG },
+        'account-1',
+      ),
+    ).toBeNull();
+    expect(
+      followUps(
+        'organization.settings.recommendedConnectors',
         { organizationId: ORG },
         'account-1',
       ),

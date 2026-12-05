@@ -304,8 +304,8 @@ function ItemRow({
 
   return (
     <Surface
-      variant="group"
-      size="small"
+      variant="subtle"
+      corner="8"
       className="group relative"
       data-testid={`${testIdPrefix}-item`}
     >

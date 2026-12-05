@@ -198,7 +198,7 @@ export function RunCommentsModal({
             ))
           )}
 
-          <Surface variant="card" padding="compact">
+          <Surface variant="base" corner="16" padding="compact">
             <PlanCommentComposer
               value={newComment}
               onChange={setNewComment}

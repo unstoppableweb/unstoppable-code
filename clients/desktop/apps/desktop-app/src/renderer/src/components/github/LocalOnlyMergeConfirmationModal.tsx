@@ -43,7 +43,7 @@ export const LocalOnlyMergeConfirmationModal = memo(
             These local-only repos will be merged into their default branch. The
             worktree branch will not be deleted.
           </p>
-          <Surface variant="group" size="small" padding="compact">
+          <Surface variant="subtle" corner="8" padding="compact">
             <ul className="flex flex-col gap-1 font-mono text-xs">
               {candidates.map((repo) => (
                 <li key={repo.repoId} className="truncate fg-primary/80">

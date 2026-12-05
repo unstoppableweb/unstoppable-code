@@ -1278,6 +1278,9 @@ export function WorktreeBranchInfoDialog({
           pipelineId: pipeline.id,
           cwd: pipelineCwd,
           filePath: pipeline.filePath,
+          // Its checkout, so its assistant has the project workflow's own
+          // chats (phase 01g2).
+          worktree: { projectId, worktreeId: worktree.uuid },
         });
       })();
     },
@@ -1382,7 +1385,7 @@ export function WorktreeBranchInfoDialog({
     />
   );
   const branchSetupNotice = branchMutationsDisabled ? (
-    <Surface variant="group" data-testid="branch-setup-pending-notice">
+    <Surface variant="subtle" data-testid="branch-setup-pending-notice">
       <div className="px-3 py-2">
         <p className="text-xs font-medium fg-primary">Setting up worktree</p>
         <p className="mt-0.5 text-xs fg-secondary">

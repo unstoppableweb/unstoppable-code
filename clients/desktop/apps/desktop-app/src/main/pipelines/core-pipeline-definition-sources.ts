@@ -1,3 +1,5 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
+import { randomUUID } from 'node:crypto';
 import { workflowInstallEvent } from './workflow-install-provenance';
 import { lstat, readFile, realpath } from 'node:fs/promises';
 import * as path from 'node:path';
@@ -7,6 +9,7 @@ import {
 } from '../organization-capabilities/pipeline-gate';
 import {
   createPipelineDefinitionService,
+  pipelineDefinitionChecksum,
   PipelineDefinitionSourceError,
   type PipelineDefinitionService,
   type PipelineDefinitionSourceContext,
@@ -41,11 +44,17 @@ import {
 } from '@canopy/desktop-shared/node/pipelines/definition-sources';
 import { backgroundExecutionDeniedMessage } from '@canopy/execution-engine/lib/automation-context-copy';
 import { parsePipelineText } from '@canopy/execution-engine/pipelines/parse-pipeline';
+import { expectedEnablementGenerationFromSnapshot } from '@canopy/core-runtime/node/preferences';
 import { inspectStoredPipelineDocument } from '@canopy/execution-engine/pipelines/store-read';
+import type { StoredPipelineWriteOptions } from '@canopy/execution-engine/pipelines/store';
 import type { PipelineInfo } from '@canopy/execution-engine/types/pipeline';
 import { logMainProcessWarn } from '../lib/main-process-logging';
+import { retireDeletedUserWorkflowChatScopesInBackground } from '../pipeline-editor/workflow-chat-registry';
 import { isPathInside } from '../lib/path-safety';
-import { readPreferencesFile } from '../lib/preferences-store';
+import {
+  readPreferencesEnablementSnapshot,
+  readPreferencesFile,
+} from '../lib/preferences-store';
 import { notifyDesktopInventoryChanged } from '../services/desktop-inventory-sync-signals';
 import { recordSharedItemLocalUninstall } from '../canopy-cloud/shared-item-subscriptions';
 import {
@@ -70,14 +79,20 @@ import {
   beginPipelineInstallIntent,
   isPipelineDefinitionClaimed,
   PipelineInstallCleanupPendingError,
+  sealCommittedImportReceipt,
   whenPipelineDefinitionRecovered,
 } from './pipeline-install-intents';
 import {
   deleteUserPipelineLocalMetadata,
   isPipelineLocalMetadataReadable,
   readPipelineLocalMetadata,
+  recordPrecommitUserPipelineOwnerDurable,
   takeRequiredUserPipelineMarkerWrite,
 } from './pipeline-local-metadata-store';
+import {
+  getPipelineUpsertIntentStore,
+  sha256HexOf,
+} from './pipeline-upsert-intents';
 import {
   copyPackageInstall,
   dropPackageInstallInBackground,
@@ -738,11 +753,13 @@ export async function installSharedPipeline(
   write: PipelineDefinitionInstall,
 ): Promise<PipelineInfo> {
   const id = write.definitionId;
-  // An existing pipeline keeps its owner; a new one takes the selected one.
+  const importBoundary = pipelineImportBoundaryContext.getStore();
+  // An existing pipeline keeps its owner; a new one takes the caller's captured
+  // owner (when supplied before the remote fetch) or the currently selected one.
   const ownerContext =
     write.replaces && isLocalUserPipeline(id)
       ? await getUserPipelineOwner(id)
-      : await selectedOwnerContext();
+      : (importBoundary?.owner ?? (await selectedOwnerContext()));
   const ownerRefusal = await validatePipelineOwnerTargetsOnSave(
     write.pipeline,
     ownerContext,
@@ -760,6 +777,7 @@ export async function installSharedPipeline(
   let savedDefinition = false;
   let savedId = id;
   let undoReceipt: (() => Promise<void>) | undefined;
+  let undoPrecommitOwner: (() => void) | undefined;
   try {
     if (
       write.replaces &&
@@ -774,6 +792,14 @@ export async function installSharedPipeline(
       change: write.replaces ? 'replaced' : 'created',
       contentHash: hashPipelinePackageYaml(write.text),
     });
+    if (!write.replaces) {
+      const precommitOwner = recordPrecommitUserPipelineOwnerDurable(
+        id,
+        ownerContext,
+      );
+      if (!precommitOwner.ok) throw new Error(precommitOwner.message);
+      undoPrecommitOwner = precommitOwner.restore;
+    }
     savedDefinition = write.replaces;
     const result = localPipelines.savePipeline(
       {
@@ -804,6 +830,30 @@ export async function installSharedPipeline(
       await intent.noteInstallRecord(id, null);
       await removePackageInstall(id);
     }
+    const receiptBoundary = importBoundary?.receipt;
+    const commitReceiptCiphertext = receiptBoundary
+      ? await sealCommittedImportReceipt(intent.id, {
+          version: 1,
+          ...(receiptBoundary.draftKey === undefined
+            ? {}
+            : { draftKey: receiptBoundary.draftKey }),
+          callerKey: receiptBoundary.callerKey,
+          createIdempotencyKey: receiptBoundary.createIdempotencyKey,
+          requestFingerprint: receiptBoundary.requestFingerprint,
+          definitionId: result.data.id,
+          revision: result.data.revision,
+          checksum: pipelineDefinitionChecksum(write.text),
+          enabled: !(await readPreferencesFile()).disabledPipelineIds.includes(
+            result.data.id,
+          ),
+          owner: ownerContext,
+          remoteDefinitionId: buildSharedPipelineId(
+            CANOPY_CLOUD_SERVER_ID,
+            detail.id,
+          ),
+          remoteVersion: detail.contentHash ?? null,
+        })
+      : undefined;
     await intent.finish(
       [
         {
@@ -818,7 +868,14 @@ export async function installSharedPipeline(
         contentHash: detail.contentHash,
         localId: id,
       },
+      commitReceiptCiphertext,
+      commitReceiptCiphertext !== undefined
+        ? { deferCommitReceiptFinalization: true }
+        : undefined,
     );
+    if (importBoundary && commitReceiptCiphertext !== undefined) {
+      importBoundary.committedIntentId = intent.id;
+    }
     notifyDesktopInventoryChanged(['pipelines']);
     return result.data;
   } catch (error) {
@@ -843,7 +900,12 @@ export async function installSharedPipeline(
           const removed = localPipelines.deletePipeline(savedId);
           if (!removed.success)
             throw new Error(removed.error ?? 'Failed to roll back workflow');
+          undoPrecommitOwner?.();
+          undoPrecommitOwner = undefined;
         }
+      } else if (undoPrecommitOwner) {
+        undoPrecommitOwner();
+        undoPrecommitOwner = undefined;
       }
       await undoReceipt?.();
     } catch (rollbackError) {
@@ -1093,8 +1155,8 @@ export function applyUserPipelineSaveEffects(editedId: string | null): void {
 
 /**
  * Desktop effects of a deleted user definition: its plugin collection
- * preferences, local owner metadata, subscription ledger entry and package
- * install go with it.
+ * preferences, local owner metadata, subscription ledger entry, package
+ * install and workflow assistant chat scopes go with it.
  */
 export async function applyUserPipelineDeleteEffects(
   definitionId: string,
@@ -1106,6 +1168,7 @@ export async function applyUserPipelineDeleteEffects(
   // after a local edit dropped its package record.
   recordSharedItemLocalUninstall({ kind: 'pipeline', localId: definitionId });
   dropPackageInstallInBackground(definitionId);
+  retireDeletedUserWorkflowChatScopesInBackground(definitionId);
   notifyDesktopInventoryChanged(['pipelines']);
   await deletePipelinePluginCollectionPreferences(
     {
@@ -1344,27 +1407,96 @@ async function packagedCopy(
  * The user store's writer with the desktop effects. The caller records a
  * new definition's owner and agent author, which depend on who wrote it.
  */
+export interface PipelineUpsertBoundaryContext {
+  readonly callerKey: string;
+  readonly idempotencyKey: string;
+  readonly requestFingerprint: string;
+  readonly draftKey?: string;
+  readonly owner?: string;
+  readonly desiredEnabled?: boolean;
+  /** Set to true once `<callerKey>.cwfenc` is durably written for this call. */
+  intentWritten?: boolean;
+}
+
+export interface PipelineImportBoundaryContext {
+  readonly owner?: string;
+  readonly receipt?: {
+    readonly callerKey: string;
+    readonly createIdempotencyKey: string;
+    readonly requestFingerprint: string;
+    readonly draftKey?: string;
+  };
+  /** Set once `installSharedPipeline` defers v7 receipt finalization until normal replay settles. */
+  committedIntentId?: string;
+}
+
+const pipelineUpsertBoundaryContext =
+  new AsyncLocalStorage<PipelineUpsertBoundaryContext>();
+const pipelineImportBoundaryContext =
+  new AsyncLocalStorage<PipelineImportBoundaryContext>();
+
+export function withPipelineUpsertBoundaryContext<T>(
+  context: PipelineUpsertBoundaryContext,
+  run: () => Promise<T>,
+): Promise<T> {
+  return pipelineUpsertBoundaryContext.run(context, run);
+}
+
+export function withPipelineImportBoundaryContext<T>(
+  context: PipelineImportBoundaryContext,
+  run: () => Promise<T>,
+): Promise<T> {
+  return pipelineImportBoundaryContext.run(context, run);
+}
+
 export function desktopPipelineDefinitionWriter(): PipelineDefinitionWritePort {
   const store = createStoredPipelineDefinitionWriter({ owner: storedOwner });
   const stored = createStoredPipelineDefinitionPort({ owner: storedOwner });
   const installWriteRefusal =
     "Couldn't save the workflow while its installation is pending.";
-  const currentWriter = (): PipelineDefinitionWritePort => {
+  const currentWriter = (
+    extra?: Pick<StoredPipelineWriteOptions, 'prepare' | 'commitMarker'>,
+  ): PipelineDefinitionWritePort => {
     const marker = takeRequiredUserPipelineMarkerWrite();
-    return marker
-      ? createStoredPipelineDefinitionWriter({
-          owner: storedOwner,
-          prepare: marker.prepare,
-          finalize: (saved, previousName) =>
-            isPipelineDefinitionClaimed(saved.id)
-              ? {
-                  ok: false,
-                  reason: 'finalization_failed',
-                  message: installWriteRefusal,
-                }
-              : marker.finalize(saved, previousName),
-        })
-      : store;
+    if (!marker && !extra) return store;
+    const extraPrepare = extra?.prepare;
+    const markerPrepare = marker?.prepare;
+    const combinedPrepare: StoredPipelineWriteOptions['prepare'] =
+      extraPrepare || markerPrepare
+        ? (definitionId, context) => {
+            const first = extraPrepare?.(definitionId, context);
+            if (first && !first.ok) return first;
+            const second = markerPrepare?.(definitionId, context);
+            if (second && !second.ok) {
+              first?.value();
+              return second;
+            }
+            return {
+              ok: true,
+              value: (): void => {
+                second?.value();
+                first?.value();
+              },
+            };
+          }
+        : undefined;
+    return createStoredPipelineDefinitionWriter({
+      owner: storedOwner,
+      ...(combinedPrepare ? { prepare: combinedPrepare } : {}),
+      ...(marker
+        ? {
+            finalize: (saved, previousName) =>
+              isPipelineDefinitionClaimed(saved.id)
+                ? {
+                    ok: false,
+                    reason: 'finalization_failed',
+                    message: installWriteRefusal,
+                  }
+                : marker.finalize(saved, previousName),
+          }
+        : {}),
+      ...(extra?.commitMarker ? { commitMarker: extra.commitMarker } : {}),
+    });
   };
   return {
     copy: async (copy, context): Promise<PipelineDefinitionSourceDocument> => {
@@ -1495,9 +1627,147 @@ export function desktopPipelineDefinitionWriter(): PipelineDefinitionWritePort {
             installWriteRefusal,
           );
       }
-      const written = await currentWriter().upsert(write, context);
-      applyUserPipelineSaveEffects(write.definitionId);
-      return written;
+      const boundary = pipelineUpsertBoundaryContext.getStore();
+      if (!boundary) {
+        const written = await currentWriter().upsert(write, context);
+        applyUserPipelineSaveEffects(write.definitionId);
+        return written;
+      }
+      const targetId = write.definitionId ?? write.createId;
+      if (!targetId) {
+        const written = await currentWriter().upsert(write, context);
+        applyUserPipelineSaveEffects(write.definitionId);
+        return written;
+      }
+      const isCreate = write.definitionId === null;
+      const before = isCreate
+        ? ({ kind: 'absent' } as const)
+        : inspectStoredPipelineDocument(targetId);
+      const stagedPreviousBytes =
+        before.kind === 'stored' ? before.rawContent : null;
+      const stagedBaseRevision = isCreate
+        ? null
+        : before.kind === 'stored'
+          ? before.revision
+          : write.expectedRevision;
+      const stagedTargetRevision = isCreate
+        ? 1
+        : stagedBaseRevision !== null
+          ? stagedBaseRevision + 1
+          : null;
+      if (!isCreate && before.kind === 'unreadable') {
+        throw new PipelineDefinitionSourceError(
+          'core.pipeline.sourceUnavailable',
+          before.message,
+        );
+      }
+      const prefsSnapshot = await readPreferencesEnablementSnapshot();
+      const expectedPreferences =
+        expectedEnablementGenerationFromSnapshot(prefsSnapshot);
+      if (expectedPreferences === null) {
+        throw new PipelineDefinitionSourceError(
+          'core.pipeline.sourceUnavailable',
+          'Preferences could not be read to guard this workflow save.',
+        );
+      }
+      const ownerToken =
+        boundary.owner ??
+        (isCreate
+          ? await selectedOwnerContext()
+          : await getUserPipelineOwner(targetId));
+      const commitToken = randomUUID();
+      const contentSha256 = sha256HexOf(write.text);
+      const intentStore = getPipelineUpsertIntentStore();
+      let intentPrepared = false;
+      if (
+        stagedTargetRevision !== null &&
+        (isCreate || before.kind === 'stored')
+      ) {
+        await intentStore.writeIntent({
+          version: 1,
+          callerKey: boundary.callerKey,
+          idempotencyKey: boundary.idempotencyKey,
+          requestFingerprint: boundary.requestFingerprint,
+          kind: isCreate ? 'create' : 'update',
+          definitionId: targetId,
+          ...(boundary.draftKey === undefined
+            ? {}
+            : { draftKey: boundary.draftKey }),
+          owner: ownerToken,
+          baseRevision: stagedBaseRevision,
+          targetRevision: stagedTargetRevision,
+          commitToken,
+          contentSha256,
+          checksum: pipelineDefinitionChecksum(write.text),
+          previousBytes: stagedPreviousBytes,
+          ...(boundary.desiredEnabled === undefined
+            ? {}
+            : { desiredEnabled: boundary.desiredEnabled }),
+          previousEnabled:
+            !prefsSnapshot.disabledPipelineIds.includes(targetId),
+          expectedPreferences,
+          createdAt: new Date().toISOString(),
+        });
+        intentPrepared = true;
+        boundary.intentWritten = true;
+      }
+      let touchedDisk = false;
+      try {
+        const written = await currentWriter({
+          commitMarker: {
+            commitToken,
+            requestFingerprint: boundary.requestFingerprint,
+          },
+          prepare: (preparedId, prepContext) => {
+            if (
+              intentPrepared &&
+              (preparedId !== targetId ||
+                prepContext.targetRevision !== stagedTargetRevision ||
+                prepContext.previousBytes !== stagedPreviousBytes ||
+                prepContext.contentSha256 !== contentSha256)
+            ) {
+              return {
+                ok: false,
+                reason: 'revision_conflict',
+                message: `Workflow changed before save prepared: ${preparedId}`,
+              };
+            }
+            let restorePrecommitOwner: (() => void) | undefined;
+            if (isCreate) {
+              const stamped = recordPrecommitUserPipelineOwnerDurable(
+                preparedId,
+                ownerToken,
+              );
+              if (!stamped.ok) {
+                return {
+                  ok: false,
+                  reason: 'finalization_failed',
+                  message: stamped.message,
+                };
+              }
+              restorePrecommitOwner = stamped.restore;
+            }
+            touchedDisk = true;
+            return {
+              ok: true,
+              value: (): void => {
+                touchedDisk = false;
+                restorePrecommitOwner?.();
+              },
+            };
+          },
+        }).upsert(write, context);
+        applyUserPipelineSaveEffects(write.definitionId);
+        return written;
+      } catch (error) {
+        if (intentPrepared && !touchedDisk) {
+          await intentStore
+            .removeIntent(boundary.callerKey)
+            .catch(() => undefined);
+          boundary.intentWritten = false;
+        }
+        throw error;
+      }
     },
     revision: (definitionId): Promise<number | null> =>
       store.revision(definitionId),

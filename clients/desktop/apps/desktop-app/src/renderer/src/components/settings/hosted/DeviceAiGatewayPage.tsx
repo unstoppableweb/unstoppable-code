@@ -58,7 +58,11 @@ function DeviceAiGatewayEditor({
       <div data-testid="device-ai-gateway-page">
         <AiGatewayEditor
           adapter={adapter}
-          initial={personalGatewayEditorConfig(device.gateway, true)}
+          initial={personalGatewayEditorConfig(
+            device.gateway,
+            true,
+            device.gatewayKind ?? null,
+          )}
         />
       </div>
     </SettingsHostProvider>

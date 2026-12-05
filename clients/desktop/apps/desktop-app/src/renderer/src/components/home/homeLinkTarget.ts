@@ -400,8 +400,12 @@ function classifyGitHubError(error: unknown): HomeLinkResolution {
       { kind: 'retry' },
     ]);
   }
-  // Offline catalog copy says "connection"; that is not a sign-in failure.
-  if (/auth|token|credential|connect(?!ion)|401|sign in/i.test(message)) {
+  // Offline catalog copy says "connection"; that is not a login failure.
+  // "log in" is the copy's wording since 2026-12-02; "sign in" stays for
+  // older hosts and GitHub's own text.
+  if (
+    /auth|token|credential|connect(?!ion)|401|sign in|log in/i.test(message)
+  ) {
     return blocked('Connect GitHub to add this repository as a project.', [
       { kind: 'sign-in-github' },
       { kind: 'retry' },

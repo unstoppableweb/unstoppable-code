@@ -2402,7 +2402,7 @@ function scheduleSignInPoll(pending: PendingSignIn): void {
 async function pollSignIn(pending: PendingSignIn): Promise<void> {
   if (signIn !== pending || pending.phase !== 'waiting') return;
   if (Date.now() - pending.startedAt > SIGN_IN_TIMEOUT_MS) {
-    failSignIn(pending, 'Sign-in timed out. Try again.');
+    failSignIn(pending, 'Login timed out. Try again.');
     await publish();
     return;
   }
@@ -2433,7 +2433,7 @@ async function pollSignIn(pending: PendingSignIn): Promise<void> {
         message:
           typeof body.error === 'string' && body.error.trim()
             ? body.error.trim()
-            : 'Sign-in failed.',
+            : 'Login failed.',
       };
     }
   } catch (error) {
@@ -2627,7 +2627,7 @@ async function openSignInPage(pending: PendingSignIn): Promise<void> {
     pending.remoteReleased = true;
     failSignIn(
       pending,
-      'The computers disconnected before the sign-in finished. Try again.',
+      'The computers disconnected before the login finished. Try again.',
     );
     void publish().catch(() => undefined);
   });
@@ -2685,7 +2685,7 @@ export async function completeRemoteAccountProxySignIn(
     if (sent)
       await recordSignInKeyRejection(sent.connectionId, sent.key, error);
     if (signIn === pending && pending.phase === 'waiting') {
-      failSignIn(pending, 'The proxy did not accept the sign-in. Try again.');
+      failSignIn(pending, 'The proxy did not accept the login. Try again.');
       await publish();
     }
     throw new Error('The proxy did not accept the sign-in.');

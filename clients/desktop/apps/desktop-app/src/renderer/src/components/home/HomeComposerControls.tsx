@@ -50,7 +50,10 @@ import {
   PluginsIcon,
   ScheduleIcon,
 } from '@canopy/ui-shared/icons/AppIcons';
-import { LoadingSpinner } from '@canopy/ui-shared/components';
+import {
+  DictationComposerRow,
+  LoadingSpinner,
+} from '@canopy/ui-shared/components';
 import { createEmptySelections } from '@/lib/pluginSelections';
 import { isCoworkChatTarget } from '@/lib/cowork';
 import { useAutoModelRoutingAvailability } from '@/hooks/useAutoModelRouting';
@@ -87,7 +90,6 @@ import { useComposerShortcutRequests } from '@/hooks/useComposerShortcutRequests
 import type { ComposerShortcutScope } from '@/lib/composerShortcutRequests';
 import { ApprovalModePicker } from '@/components/chat/ApprovalModePicker';
 import { ModelPicker } from '@/components/chat/ModelPicker';
-import { VoiceRecordingRow } from '@/components/chat/VoiceRecordingRow';
 import { useComposerChipsCompact } from '@/components/chat/ComposerLayout';
 import {
   buildPlanModeChip,
@@ -96,13 +98,12 @@ import {
   WorkflowChipDescription,
   ComposerSendButton,
   ThinkingLevelPanelPicker,
+  offersThinkingLevelChoice,
   nextCodexSpeed,
 } from '@canopy/ui-shared';
 import { useHoldToDictate } from '@/hooks/useHoldToDictate';
-import {
-  useSpeechModelPrompt,
-  type UseSpeechModelPromptResult,
-} from '@/hooks/useSpeechModelPrompt';
+import { useSpeechModelPrompt } from '@/hooks/useSpeechModelPrompt';
+import { useDictationKeys } from '@/hooks/useDictationKeys';
 import { DICTATION_SHORTCUT_LABEL } from '@/lib/keyboardShortcuts';
 import { ChatPluginsModal } from '@/components/chat/ChatPluginsModal';
 import { ScheduleMessageModal } from '@/components/chat/ScheduleMessageModal';
@@ -359,18 +360,7 @@ export interface HomeComposerControlsProps {
    * A new one ends any speech model offer the old one started (CAN-7341).
    */
   voiceDestinationKey: string;
-  /**
-   * The speech model download offer (CAN-7341), for the surface to draw in
-   * its notices; null once this composer unmounts.
-   */
-  onSpeechModelPromptChange?: (prompt: HomeSpeechModelPrompt | null) => void;
 }
-
-/** What Home needs to draw the speech model download notice. */
-export type HomeSpeechModelPrompt = Pick<
-  UseSpeechModelPromptResult,
-  'offering' | 'size' | 'download' | 'notNow'
->;
 
 /**
  * Home composer's controls, in the box's bottom row: `+` and, while Plan mode
@@ -404,7 +394,6 @@ export function HomeComposerControls({
   onVoiceRecordingChange,
   onPlanModeHintChange,
   voiceDestinationKey,
-  onSpeechModelPromptChange,
 }: HomeComposerControlsProps): JSX.Element {
   const providerAvailability = useProviderAvailability();
 
@@ -674,6 +663,13 @@ export function HomeComposerControls({
     if (effectiveSpeed === undefined) return;
     setSpeed(nextCodexSpeed(effectiveSpeed, speedControl.states));
   };
+  // A model with a single effort level leaves nothing to pick, but keeps its
+  // speed toggle in the speed-only panel when it runs fast mode.
+  const effortLevelChoice = offersThinkingLevelChoice(supportedThinkingLevels);
+  const speedOnlyEffort =
+    !effortLevelChoice &&
+    supportedThinkingLevels.length === 1 &&
+    effectiveSpeed !== undefined;
   const approvalDefaultForWorkspace = useChatStore((s) =>
     workspaceId ? s.approvalDefaultsCache[workspaceId] : undefined,
   );
@@ -933,36 +929,13 @@ export function HomeComposerControls({
       onEditorExternallyChanged();
     },
   });
-  // Linux with no speech model: the mic offers the download (CAN-7341).
+  // With no speech model, the mic downloads it in the recording row, then
+  // starts the take (CAN-7341).
   const speechModelPrompt = useSpeechModelPrompt({
     voice,
     enabled: voiceSupported && voiceEnabledPref && !disabled,
     resetKey: voiceDestinationKey,
   });
-  const {
-    offering: speechModelOffering,
-    size: speechModelSize,
-    download: downloadSpeechModel,
-    notNow: dismissSpeechModelOffer,
-  } = speechModelPrompt;
-  useEffect(() => {
-    onSpeechModelPromptChange?.({
-      offering: speechModelOffering,
-      size: speechModelSize,
-      download: downloadSpeechModel,
-      notNow: dismissSpeechModelOffer,
-    });
-  }, [
-    onSpeechModelPromptChange,
-    speechModelOffering,
-    speechModelSize,
-    downloadSpeechModel,
-    dismissSpeechModelOffer,
-  ]);
-  useEffect(
-    () => (): void => onSpeechModelPromptChange?.(null),
-    [onSpeechModelPromptChange],
-  );
 
   // Hold ⌃M to dictate (a tap leaves the take running hands-free).
   const holdToDictate = useHoldToDictate(voice, {
@@ -975,7 +948,7 @@ export function HomeComposerControls({
     ...(voiceSupported && voiceEnabledPref ? holdToDictate : {}),
     enabled: shortcutEnabled && !disabled,
   });
-  // Dictation owns the box's bottom row while it runs (see VoiceRecordingRow).
+  // Dictation's controls take the toolbar's place while it runs.
   const voiceRecording =
     voice.state === 'connecting' || voice.state === 'listening';
   // Voice mode on Home (CAN-8468): there is no chat yet, so the first
@@ -1013,21 +986,20 @@ export function HomeComposerControls({
     onVoiceRecordingChange?.(true);
     return (): void => onVoiceRecordingChange?.(false);
   }, [voiceRecording, onVoiceRecordingChange]);
-  // The recording row replaces the microphone that had focus, so Escape
-  // discards the take from anywhere in the window, not only the editor.
-  useEffect(() => {
-    if (!voiceRecording) return undefined;
-    const onKeyDown = (event: globalThis.KeyboardEvent): void => {
-      if (event.key !== 'Escape' || event.defaultPrevented) return;
-      event.preventDefault();
-      void voice.cancel();
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return (): void => window.removeEventListener('keydown', onKeyDown);
-  }, [voiceRecording, voice]);
-  // Send from the recording row: stop the take, and send once its final words
-  // have landed in the draft (the session reports idle after committing them).
+  // The recording row also shows the speech model download a first take
+  // waits for.
+  const dictationRowShown = voiceRecording || speechModelPrompt.downloading;
+  const cancelDictation = useCallback((): void => {
+    if (speechModelPrompt.downloading) speechModelPrompt.cancel();
+    else void voice.cancel();
+  }, [speechModelPrompt.downloading, speechModelPrompt.cancel, voice]);
+  // Enter while dictating: stop the take, and send once its words have
+  // landed in the draft (the session reports idle after committing them).
   const sendAfterVoiceRef = useRef(false);
+  const sendDictation = useCallback((): void => {
+    sendAfterVoiceRef.current = true;
+    void voice.stop({ send: true });
+  }, [voice]);
   useEffect(() => {
     if (!sendAfterVoiceRef.current) return;
     if (voice.state === 'error') {
@@ -1038,6 +1010,14 @@ export function HomeComposerControls({
     sendAfterVoiceRef.current = false;
     onSend();
   }, [voice.state, onSend]);
+  useDictationKeys({
+    editor,
+    active: dictationRowShown,
+    recording: voiceRecording,
+    menuOpen: composerMenu?.open === true,
+    onCancel: cancelDictation,
+    onSend: sendDictation,
+  });
 
   // Plan controls retain their existing toggle behavior.
   const handleTogglePlanMode = useCallback((): void => {
@@ -1173,20 +1153,26 @@ export function HomeComposerControls({
         />
       )}
 
-      {/* Dictation replaces the whole toolbar, as in the chat composer, so
-          the recording row spans the box and its waveform fills the gap. */}
+      {/* Dictation's controls replace the toolbar, as in the chat composer;
+          its words show at the caret in the text above. */}
       {voiceModeActive && voiceMode !== null ? (
         <ComposerVoiceModeRow voiceMode={voiceMode} />
-      ) : voiceRecording ? (
-        <VoiceRecordingRow
+      ) : dictationRowShown ? (
+        <DictationComposerRow
+          phase={
+            speechModelPrompt.downloading
+              ? 'preparing'
+              : voice.finishing
+                ? 'finishing'
+                : voice.state === 'listening'
+                  ? 'listening'
+                  : 'starting'
+          }
+          percent={speechModelPrompt.percent}
           readLevel={voice.readLevel}
-          listeningSince={voice.listeningSince}
-          onCancel={(): void => void voice.cancel()}
-          onStop={(): void => void voice.stop()}
-          onSend={(): void => {
-            sendAfterVoiceRef.current = true;
-            void voice.stop();
-          }}
+          inline={false}
+          onCancel={cancelDictation}
+          onAccept={(): void => void voice.stop()}
         />
       ) : (
         <div
@@ -1344,12 +1330,14 @@ export function HomeComposerControls({
                 </div>
                 {/* Tri-state contract: an explicit empty supported set
                       means the model does not think, so the control is
-                      hidden entirely (matching the web composer). An absent
-                      declaration already resolved to the provider fallback
-                      upstream. */}
-                {supportedThinkingLevels.length > 0 && (
+                      hidden entirely (matching the web composer). A single
+                      level leaves nothing to pick, so only its speed shows,
+                      when it has one. An absent declaration already resolved
+                      to the provider fallback upstream. */}
+                {(effortLevelChoice || speedOnlyEffort) && (
                   <ThinkingLevelPanelPicker
                     testId="home-thinking-level-button"
+                    speedOnly={speedOnlyEffort}
                     // Every level the model declares, None and Low
                     // included.
                     value={effectiveThinkingLevel}

@@ -244,9 +244,11 @@ import type { SharedSkillSummary } from '@canopy/desktop-shared/types/skills';
 import { resolveSharedResourceErrorMessage } from '@/lib/sharedResourceErrors';
 import { installDesktopCustomizeTelemetry } from '@/lib/customizeTelemetry';
 import { useChatStore } from '@/stores/chatStore';
+import { readRemoteControlContext } from '@/stores/remoteControlStore';
 import {
   mcpDeviceConnectTarget,
   mcpDeviceEditTarget,
+  mcpKeyedRowConfigId,
   mcpRowConnectEligibility,
   mcpRowTestEligibility,
   mcpRowConnectIsCurrent,
@@ -256,6 +258,8 @@ import {
 import { useMcpRowReadiness } from './useMcpRowReadiness';
 import { subscribePreferencesUpdated } from '@/lib/preferences-events';
 import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
+import { mcpSignInTargetKey } from '@canopy/app-state/mcp-sign-in';
+import { useCuratedMcpRowSignIn } from './useCuratedMcpRowSignIn';
 
 // Customize analytics (CAN-6806); no visible effect.
 installDesktopCustomizeTelemetry();
@@ -985,6 +989,11 @@ export function PluginsPage({
     listStatus: listMcpStatuses,
     setBannerError: setMcpRowError,
   });
+  const curatedRowSignIn = useCuratedMcpRowSignIn(
+    servers,
+    rowMcp.servers,
+    mcpAuthDefault,
+  );
   const [addSkillsOpen, setAddSkillsOpen] = useState(false);
   const [createSkillOpen, setCreateSkillOpen] = useState(false);
   const [collectionEditor, setCollectionEditor] = useState<{
@@ -3081,6 +3090,18 @@ export function PluginsPage({
           const pending = accountRow && accountPendingOf(accountRow);
           return pending ? { onCancel: pending.cancel } : undefined;
         }
+        const curated =
+          target.configId === undefined
+            ? undefined
+            : curatedRowSignIn.get(
+                mcpSignInTargetKey({
+                  serverId: target.serverId,
+                  configId: target.configId,
+                }),
+              );
+        if (curated && curated.store.getState().phase !== 'idle') {
+          return { onCancel: () => curated.cancel() };
+        }
         if (rowMcp.connectingKey === null) return undefined;
         const active = rowMcp.servers.find(
           (server) =>
@@ -3099,7 +3120,7 @@ export function PluginsPage({
         if (rowMcp.connectingKey !== null)
           return {
             available: false,
-            reason: 'Finish the current sign-in first.',
+            reason: 'Finish the current login first.',
           };
         if (!mcpDeviceConnectTarget(entry, servers, authDefault)) {
           const accountRow = accountRowOf(entry, servers);
@@ -3110,7 +3131,7 @@ export function PluginsPage({
             if (accountPendingOf(accountRow))
               return {
                 available: false,
-                reason: 'Finish the current sign-in first.',
+                reason: 'Finish the current login first.',
               };
             return {
               available: true,
@@ -3127,7 +3148,11 @@ export function PluginsPage({
         }
         // A device server's sign-in decision reads the status and the sign-in
         // state, both resolved under the current default.
-        const gate = mcpRowConnectEligibility(entry, mcpRowConnectReadiness);
+        const gate = mcpRowConnectEligibility(
+          entry,
+          mcpRowConnectReadiness,
+          readRemoteControlContext().mode === 'remote',
+        );
         if (!gate.available) return gate;
         if (gate.target === null)
           return { available: true, run: () => handleAddEntry(entry) };
@@ -3139,6 +3164,42 @@ export function PluginsPage({
           latestMcpRowReadiness,
           target,
         );
+        const keyedConfigId = mcpKeyedRowConfigId(server, target);
+        if (keyedConfigId !== undefined) {
+          const selected = {
+            serverId: target.serverId,
+            configId: keyedConfigId,
+          };
+          const session = curatedRowSignIn.get(mcpSignInTargetKey(selected));
+          if (!session)
+            return { available: false, reason: 'Loading connection settings.' };
+          return {
+            available: true,
+            run: async (onProbeStarted) => {
+              setMcpRowError('');
+              if (!isCurrent()) return 'cancelled';
+              const outcome = await session.run(
+                { kind: 'connect', target: selected },
+                () => {
+                  if (isCurrent()) onProbeStarted();
+                },
+              );
+              if (!isCurrent() || outcome.kind === 'cancelled')
+                return 'cancelled';
+              if (outcome.kind === 'usable') {
+                void refreshMcpStatuses().catch(reportClientAppError);
+                return;
+              }
+              if (outcome.kind === 'uncertain')
+                throw new Error(
+                  'Couldn’t confirm that sign-in started. Connect again to check.',
+                );
+              throw new Error(
+                'Couldn’t connect to this server. Connect again to retry.',
+              );
+            },
+          };
+        }
         return {
           available: true,
           run: (onProbeStarted) =>
@@ -3196,6 +3257,7 @@ export function PluginsPage({
     accountPendingOf,
     accountRequests.detailSignIn,
     connectAccountRow,
+    curatedRowSignIn,
     handleAddEntry,
     handleSelectEntry,
     latestMcpRowReadiness,
@@ -3614,6 +3676,7 @@ export function PluginsPage({
       )}
       marketplaces={marketplaces}
       mcpServers={servers}
+      mcpAuthDefault={mcpAuthDefault}
       accountConnectionsAvailable={accountConnectionsAvailable}
       accountSignIn={accountRequests.detailSignIn}
       sharedCollectionEditAvailable={isFeatureSurfaceAvailable(
@@ -4773,10 +4836,7 @@ export function PluginsPage({
           serverId={null}
           curatedEntries={curatedMcpServers}
           onClose={() => setMcpDialogOpen(false)}
-          onSaved={async () => {
-            setMcpDialogOpen(false);
-            await refreshServers();
-          }}
+          onSaved={() => refreshServers()}
           onCreated={openCreatedCustomItem}
         />
       )}
@@ -4787,10 +4847,7 @@ export function PluginsPage({
           serverId={mcpEditServerId}
           curatedEntries={curatedMcpServers}
           onClose={() => setMcpEditServerId(null)}
-          onSaved={async () => {
-            setMcpEditServerId(null);
-            await refreshServers();
-          }}
+          onSaved={() => refreshServers()}
         />
       )}
       {mcpEditAccount !== null && (
@@ -4800,10 +4857,7 @@ export function PluginsPage({
           accountConnection={mcpEditAccount}
           curatedEntries={curatedMcpServers}
           onClose={() => setMcpEditAccount(null)}
-          onSaved={async () => {
-            setMcpEditAccount(null);
-            await refreshServers();
-          }}
+          onSaved={() => refreshServers()}
         />
       )}
 

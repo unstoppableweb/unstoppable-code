@@ -536,7 +536,7 @@ function SharedContainerForkReview({
           {step !== 'result' && updated !== null && (
             <Surface
               variant="outline"
-              size="small"
+              corner="8"
               data-testid="shared-container-fork-revision-update"
             >
               <div className="flex flex-col items-start gap-2 px-3 py-2">

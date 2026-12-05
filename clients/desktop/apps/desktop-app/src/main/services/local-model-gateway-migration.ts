@@ -27,6 +27,7 @@ import {
   clearLocalModelGateway,
   readLocalModelGateway,
   readLocalModelGatewayKeptAccountChoice,
+  readLocalModelGatewaySnapshot,
   recordLocalModelGatewayConflictNotice,
   recordLocalModelGatewayKeptAccountChoice,
   subscribeLocalModelGatewayChanges,
@@ -137,6 +138,12 @@ async function writeHostedGateway(
   expectedRevision: string,
 ): Promise<{ ok: true } | { ok: false; error: SettingsErrorPayload }> {
   const service = await settingsService();
+  // Sent only when set: a server that predates kinds refuses the field, and
+  // a new URL without one clears the account's. Taken only from the snapshot
+  // that holds this config, so a save in between can't pair them wrongly.
+  const snapshot = await readLocalModelGatewaySnapshot();
+  const kind =
+    snapshot.gateway?.revision === local.revision ? snapshot.gatewayKind : null;
   const response = await service.write({
     accountId: account.accountId,
     operation: 'account.settings.ai-gateway.update',
@@ -145,6 +152,7 @@ async function writeHostedGateway(
       expectedRevision,
       displayName: local.displayName,
       baseUrl: local.baseUrl,
+      ...(kind ? { kind } : {}),
       // Model IDs are kept, so chats that selected one keep it.
       models: local.models,
       enabled: local.enabled,

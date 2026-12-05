@@ -7,6 +7,7 @@ import {
   CODE_REVIEW_CHAT_PROJECT_ID,
   DEFERRED_TOOLS_ENABLE_FAILURE_MESSAGE,
   DEFERRED_TOOLS_RESUME_FAILURE_MESSAGE,
+  isPipelineEditorChatScope,
   PIPELINE_EDITOR_PROJECT_ID,
   PLAN_EXPLORE_CHAT_PROJECT_ID,
   buildDeferredToolsReloadContinuation,
@@ -316,7 +317,11 @@ export function createDesktopDeferredToolReloadHost(
         reload.payload.additions,
         scope,
       );
-      const isCodex = reload.payload.providerType === 'codex';
+      // A workflow chat's Codex threads are ephemeral: its session is rebuilt
+      // with the new tools and replays history, never materialized on disk.
+      const isCodex =
+        reload.payload.providerType === 'codex' &&
+        !isPipelineEditorChatScope(scope.projectId, scope.worktreeId);
       const response = await deps.applyChatPluginSelectionsUpdate({
         ...scope,
         pluginSelections: merged,

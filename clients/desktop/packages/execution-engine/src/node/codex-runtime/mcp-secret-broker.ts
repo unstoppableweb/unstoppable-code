@@ -20,12 +20,14 @@ import { observeMcpStdio } from './mcp-stdio-observer';
 import {
   relayGovernedMcpStdio,
   type CodexStdioMcpToolCallGate,
+  type CodexStdioMcpToolCallTransform,
   type CodexStdioMcpToolListTransform,
 } from './mcp-stdio-gate';
 import { hostOperatingSystem } from '@canopy/core-platform/host-platform';
 
 export type {
   CodexStdioMcpToolCallGate,
+  CodexStdioMcpToolCallTransform,
   CodexStdioMcpToolListTransform,
   McpToolCallRefusal,
 } from './mcp-stdio-gate';
@@ -52,6 +54,7 @@ export interface CodexStdioMcpLaunchRoute {
 export interface CodexStdioMcpRegistrationOptions {
   signal?: AbortSignal;
   toolCallGate?: CodexStdioMcpToolCallGate;
+  toolCallTransform?: CodexStdioMcpToolCallTransform;
   /** Applied only on gated routes; see `relayGovernedMcpStdio`. */
   toolListTransform?: CodexStdioMcpToolListTransform;
   observeConnection?: () => McpAvailabilityObserver;
@@ -63,6 +66,7 @@ interface RouteRecord extends CodexStdioMcpLaunchRequest {
   activeChildren: Map<number, ChildProcessWithoutNullStreams>;
   activeConnections: Set<AbortController>;
   toolCallGate?: CodexStdioMcpToolCallGate;
+  toolCallTransform?: CodexStdioMcpToolCallTransform;
   toolListTransform?: CodexStdioMcpToolListTransform;
   observeConnection?: () => McpAvailabilityObserver;
   revoked: boolean;
@@ -214,6 +218,9 @@ export class CodexMcpSecretBroker {
     options: CodexStdioMcpRegistrationOptions = {},
   ): Promise<CodexStdioMcpLaunchRoute> {
     options.signal?.throwIfAborted();
+    if (options.toolCallTransform && !options.toolCallGate) {
+      throw new Error('MCP tool call translation requires a gated route.');
+    }
     if (this.revokedOwners.has(request.ownerId)) {
       throw new Error(
         `MCP launch route registration for owner ${request.ownerId} was revoked`,
@@ -245,6 +252,7 @@ export class CodexMcpSecretBroker {
       !existing.revoked &&
       existing.digest === digest &&
       existing.toolCallGate === options.toolCallGate &&
+      existing.toolCallTransform === options.toolCallTransform &&
       existing.toolListTransform === options.toolListTransform &&
       existing.observeConnection === options.observeConnection
     ) {
@@ -260,6 +268,7 @@ export class CodexMcpSecretBroker {
       activeChildren: new Map<number, ChildProcessWithoutNullStreams>(),
       activeConnections: new Set<AbortController>(),
       toolCallGate: options.toolCallGate,
+      toolCallTransform: options.toolCallTransform,
       toolListTransform: options.toolListTransform,
       observeConnection: options.observeConnection,
       revoked: false,
@@ -537,6 +546,7 @@ export class CodexMcpSecretBroker {
         upstreamOutput: child.stdout,
         output: response,
         gate: route.toolCallGate,
+        toolCallTransform: route.toolCallTransform,
         toolListTransform: route.toolListTransform,
         observer: route.observeConnection?.(),
         signal: connection.signal,

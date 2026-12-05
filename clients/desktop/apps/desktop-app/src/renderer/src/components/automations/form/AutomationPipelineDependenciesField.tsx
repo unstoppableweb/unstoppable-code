@@ -64,8 +64,8 @@ export function AutomationPipelineDependenciesField({
           {value.map((entry) => (
             <Surface
               as="li"
-              variant="inset"
-              size="small"
+              variant="sunken"
+              corner="8"
               key={`${entry.source}:${entry.pipelineId}`}
               data-testid={`automations-form-pipeline-dependency-${entry.pipelineId}`}
             >

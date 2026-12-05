@@ -112,7 +112,7 @@ export function CopyMcpServerDialog({
           </p>
           {signsInOnCloud && (
             <p>
-              You sign in to it again in your browser. This computer’s sign-in
+              You log in to it again in your browser. This computer’s login
               isn’t copied.
             </p>
           )}

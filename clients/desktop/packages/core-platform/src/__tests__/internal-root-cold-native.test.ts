@@ -1,7 +1,7 @@
 import { promisify } from 'node:util';
 import { execFile, spawn, type ChildProcess } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import v8 from 'node:v8';
@@ -24,7 +24,9 @@ import {
 const helper = resolve(
   __dirname,
   '../../../..',
-  '.cache/bin/win32-x64/canopy-process-identity.exe',
+  process.platform === 'win32' && process.arch === 'arm64'
+    ? '.cache/bin/win32-arm64/canopy-process-identity.exe'
+    : '.cache/bin/win32-x64/canopy-process-identity.exe',
 );
 const boot = '01234567-0123-0123-0123-0123456789ab';
 const stat = (pid: number, start = '9007199254740993'): string =>
@@ -2633,7 +2635,7 @@ if (process.platform === 'linux' || process.platform === 'win32') {
       const second = await diagnosedObserve();
       expect(first.startIdentity).toBe(second.startIdentity);
       expect(first.executable?.toLowerCase()).toBe(
-        process.execPath.toLowerCase(),
+        (await realpath(process.execPath)).toLowerCase(),
       );
       const normal = (value: string): string =>
         value
@@ -2734,6 +2736,366 @@ if (process.platform === 'win32') {
       await rm(directory, { recursive: true, force: true });
     }
   }, 40_000);
+  if (process.arch === 'arm64') {
+    const inspectPe = async (
+      binary: string,
+    ): Promise<{ machine: number; chpePointer: bigint }> => {
+      const chpeRequiredSize = 0xc8 + 8;
+      const minOptionalHeaderSize = 112 + 11 * 8;
+      const bytes = await readFile(binary);
+      if (bytes.length < 64) {
+        throw new Error(`Truncated DOS header in PE fixture ${binary}`);
+      }
+      const peOffset = bytes.readUInt32LE(60);
+      const optOffset = peOffset + 24;
+      if (optOffset > bytes.length) {
+        throw new Error(`Truncated PE/COFF header in ${binary}`);
+      }
+      const peSignature = bytes.readUInt32LE(peOffset);
+      if (peSignature !== 0x00004550) {
+        throw new Error(
+          `Expected PE signature 0x00004550 in ${binary}, got 0x${peSignature.toString(16)}`,
+        );
+      }
+      const machine = bytes.readUInt16LE(peOffset + 4);
+      const numSections = bytes.readUInt16LE(peOffset + 6);
+      const optSize = bytes.readUInt16LE(peOffset + 20);
+      if (
+        optSize < minOptionalHeaderSize ||
+        optOffset + optSize > bytes.length
+      ) {
+        throw new Error(
+          `PE optional header in ${binary} is too small or truncated (SizeOfOptionalHeader=${optSize}, required>=${minOptionalHeaderSize})`,
+        );
+      }
+      const optMagic = bytes.readUInt16LE(optOffset);
+      if (optMagic !== 0x20b) {
+        throw new Error(
+          `Expected PE32+ optional header magic 0x20b in ${binary}, got 0x${optMagic.toString(16)}`,
+        );
+      }
+      const numRvaAndSizes = bytes.readUInt32LE(optOffset + 108);
+      if (numRvaAndSizes <= 10) {
+        throw new Error(
+          `PE fixture ${binary} has no load-config data directory (NumberOfRvaAndSizes=${numRvaAndSizes})`,
+        );
+      }
+      const lcRva = bytes.readUInt32LE(optOffset + 112 + 10 * 8);
+      const lcDirSize = bytes.readUInt32LE(optOffset + 112 + 10 * 8 + 4);
+      if (lcRva === 0 || lcDirSize < chpeRequiredSize) {
+        throw new Error(
+          `PE fixture ${binary} load-config directory is missing or too small for CHPEMetadataPointer (rva=0x${lcRva.toString(16)}, size=${lcDirSize}, required>=${chpeRequiredSize})`,
+        );
+      }
+      const secOffset = optOffset + optSize;
+      if (secOffset + numSections * 40 > bytes.length) {
+        throw new Error(`Truncated PE section table in ${binary}`);
+      }
+      let lcFileOffset = -1;
+      for (let i = 0; i < numSections; i += 1) {
+        const section = secOffset + i * 40;
+        const va = bytes.readUInt32LE(section + 12);
+        const rawSize = bytes.readUInt32LE(section + 16);
+        const rawPtr = bytes.readUInt32LE(section + 20);
+        if (lcRva >= va && lcRva + chpeRequiredSize <= va + rawSize) {
+          lcFileOffset = rawPtr + (lcRva - va);
+          break;
+        }
+      }
+      if (lcFileOffset < 0 || lcFileOffset + chpeRequiredSize > bytes.length) {
+        throw new Error(
+          `PE load-config directory in ${binary} does not fit within section/file bounds`,
+        );
+      }
+      const lcStructSize = bytes.readUInt32LE(lcFileOffset);
+      if (lcStructSize < chpeRequiredSize) {
+        throw new Error(
+          `PE fixture ${binary} IMAGE_LOAD_CONFIG_DIRECTORY64.Size=${lcStructSize} is smaller than required ${chpeRequiredSize} for CHPEMetadataPointer`,
+        );
+      }
+      return {
+        machine,
+        chpePointer: bytes.readBigUInt64LE(lcFileOffset + 0xc8),
+      };
+    };
+
+    const waitForFixtureReady = (
+      child: ChildProcess,
+      targetName: string,
+      timeoutMs: number,
+    ): Promise<void> =>
+      new Promise((resolveReady, rejectReady) => {
+        const stdout = child.stdout;
+        let timer: NodeJS.Timeout | null = null;
+        const cleanup = (): void => {
+          if (timer !== null) {
+            clearTimeout(timer);
+            timer = null;
+          }
+          child.off('error', onError);
+          child.off('exit', onExit);
+          stdout?.off('data', onData);
+        };
+        const onError = (error: Error): void => {
+          cleanup();
+          rejectReady(
+            new Error(
+              `Failed to spawn real ${targetName} child: ${error.message}`,
+            ),
+          );
+        };
+        const onExit = (
+          code: number | null,
+          signal: NodeJS.Signals | null,
+        ): void => {
+          cleanup();
+          rejectReady(
+            new Error(
+              `Real ${targetName} child exited before readiness (code=${String(code)}, signal=${String(signal)})`,
+            ),
+          );
+        };
+        const onData = (): void => {
+          cleanup();
+          resolveReady();
+        };
+        child.once('error', onError);
+        child.once('exit', onExit);
+        if (!stdout) {
+          cleanup();
+          rejectReady(new Error(`Real ${targetName} child has no stdout pipe`));
+          return;
+        }
+        timer = setTimeout(() => {
+          cleanup();
+          rejectReady(
+            new Error(
+              `Timed out after ${timeoutMs} ms waiting for real ${targetName} child readiness`,
+            ),
+          );
+        }, timeoutMs);
+        stdout.once('data', onData);
+      });
+
+    const verifyRealArm64TargetRefusal = async (target: {
+      name: string;
+      fileTag: string;
+      component: string;
+      vsArch: 'x64' | 'arm64';
+      clFlags: string[];
+      linkFlags: string[];
+      expectChpe: boolean;
+    }): Promise<void> => {
+      const programFiles = process.env['ProgramFiles(x86)'];
+      const systemRoot = process.env.SystemRoot;
+      if (!programFiles || !systemRoot) {
+        throw new Error(
+          `Windows C++ build tools environment is required to build real ${target.name} cold-refusal fixture`,
+        );
+      }
+      const vswhere = join(
+        programFiles,
+        'Microsoft Visual Studio/Installer/vswhere.exe',
+      );
+      const directory = await mkdtemp(
+        join(tmpdir(), `cold-arm64-refuse-${target.fileTag}-`),
+      );
+      try {
+        const source = join(directory, 'hold.c');
+        await writeFile(
+          source,
+          [
+            '#include <windows.h>',
+            '#include <stdio.h>',
+            'int main(void) {',
+            '  char b = 0;',
+            '  DWORD n = 0;',
+            '  puts("ready");',
+            '  fflush(stdout);',
+            '  ReadFile(GetStdHandle(STD_INPUT_HANDLE), &b, 1, &n, NULL);',
+            '  return 0;',
+            '}',
+            '',
+          ].join('\n'),
+        );
+        const { stdout: installationOut } = await promisify(execFile)(
+          vswhere,
+          [
+            '-latest',
+            '-products',
+            '*',
+            '-requires',
+            target.component,
+            '-property',
+            'installationPath',
+          ],
+          { windowsHide: true, timeout: 15_000 },
+        );
+        const installation = installationOut.trim();
+        if (
+          !/^[A-Za-z]:\\/.test(installation) ||
+          /["%\r\n&|<>^!]/.test(installation)
+        ) {
+          throw new Error(
+            `Visual Studio component ${target.component} is required to verify real ${target.name} refusal on ARM64`,
+          );
+        }
+        const { stdout: envOut } = await promisify(execFile)(
+          join(systemRoot, 'System32/cmd.exe'),
+          [
+            '/d',
+            '/s',
+            '/c',
+            `"call "${join(installation, 'Common7/Tools/VsDevCmd.bat')}" -no_logo -arch=${target.vsArch} >nul && set"`,
+          ],
+          {
+            windowsVerbatimArguments: true,
+            windowsHide: true,
+            timeout: 30_000,
+            maxBuffer: 2 << 20,
+          },
+        );
+        const env = Object.fromEntries(
+          envOut.split(/\r?\n/).flatMap((line) => {
+            const at = line.indexOf('=');
+            return at > 0 ? [[line.slice(0, at), line.slice(at + 1)]] : [];
+          }),
+        );
+        const binary = join(directory, `hold-${target.fileTag}.exe`);
+        await promisify(execFile)(
+          'cl.exe',
+          [
+            '/nologo',
+            '/O2',
+            '/MT',
+            ...target.clFlags,
+            source,
+            `/Fe:${binary}`,
+            `/Fo:${binary}.obj`,
+            '/link',
+            ...target.linkFlags,
+          ],
+          {
+            cwd: directory,
+            env,
+            windowsHide: true,
+            timeout: 60_000,
+            maxBuffer: 1 << 20,
+          },
+        );
+        const pe = await inspectPe(binary);
+        expect(pe.machine).toBe(0x8664);
+        if (target.expectChpe) {
+          expect(pe.chpePointer).not.toBe(0n);
+        } else {
+          expect(pe.chpePointer).toBe(0n);
+        }
+        const child = spawn(binary, [], {
+          cwd: directory,
+          stdio: ['pipe', 'pipe', 'pipe'],
+          windowsHide: true,
+        });
+        try {
+          await waitForFixtureReady(child, target.name, 5000);
+          if (!child.pid) throw new Error(`No ${target.name} child PID`);
+          let helperError:
+            | (Error & {
+                code?: number | string | null;
+                stdout?: string;
+                stderr?: string;
+              })
+            | undefined;
+          try {
+            await promisify(execFile)(
+              helper,
+              ['--cold-process', String(child.pid)],
+              {
+                env: {},
+                windowsHide: true,
+                timeout: 35_000,
+                maxBuffer: 64 << 20,
+              },
+            );
+          } catch (caught) {
+            helperError = caught as typeof helperError;
+          }
+          expect(helperError).toBeDefined();
+          expect(helperError?.code).toBe(1);
+          expect(helperError?.stdout ?? '').not.toMatch(/^(?:p |complete )/m);
+          expect(helperError?.stderr ?? '').toMatch(
+            new RegExp(
+              `refused pid=${child.pid} stage=ProcessMachineTypeInfo access=0x[0-9a-f]+ win32=50 ntstatus=0x00000000`,
+            ),
+          );
+          await expect(
+            observeWindowsColdProcess(helper, child.pid),
+          ).rejects.toThrow(/ProcessMachineTypeInfo/);
+        } finally {
+          child.stdin?.end();
+          if (child.exitCode === null && child.signalCode === null) {
+            await new Promise<void>((resolveClose) => {
+              const finish = (): void => {
+                clearTimeout(closeTimer);
+                child.off('close', finish);
+                child.off('error', finish);
+                resolveClose();
+              };
+              const closeTimer = setTimeout(() => {
+                child.stdin?.destroy();
+                child.stdout?.destroy();
+                child.stderr?.destroy();
+                child.kill();
+                finish();
+              }, 5_000);
+              child.once('close', finish);
+              child.once('error', finish);
+              child.kill();
+            });
+          }
+          child.stdin?.destroy();
+          child.stdout?.destroy();
+          child.stderr?.destroy();
+        }
+      } finally {
+        await rm(directory, {
+          recursive: true,
+          force: true,
+          maxRetries: 10,
+          retryDelay: 100,
+        });
+      }
+    };
+
+    it(
+      'refuses a real emulated x64 child at ProcessMachineTypeInfo on ARM64',
+      () =>
+        verifyRealArm64TargetRefusal({
+          name: 'x64',
+          fileTag: 'x64',
+          component: 'Microsoft.VisualStudio.Component.VC.Tools.x86.x64',
+          vsArch: 'x64',
+          clFlags: [],
+          linkFlags: ['/MACHINE:X64'],
+          expectChpe: false,
+        }),
+      200_000,
+    );
+
+    it(
+      'refuses a real ARM64EC child at ProcessMachineTypeInfo on ARM64',
+      () =>
+        verifyRealArm64TargetRefusal({
+          name: 'ARM64EC',
+          fileTag: 'arm64ec',
+          component: 'Microsoft.VisualStudio.Component.VC.Tools.ARM64EC',
+          vsArch: 'arm64',
+          clFlags: ['/arm64EC'],
+          linkFlags: ['/MACHINE:ARM64EC'],
+          expectChpe: true,
+        }),
+      200_000,
+    );
+  }
   it('does not replace a missing native helper', async () => {
     await expect(
       observeWindowsColdProcesses(

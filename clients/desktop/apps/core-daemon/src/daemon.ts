@@ -61,6 +61,7 @@ import {
   type CanopyDaemonHeldClaim,
   publishCanopyDaemon,
   readNativeRootIdentity,
+  readRecordedWorktreeIds,
   serveCanopyDaemonControlPlane,
   type CanopyControlConnectionIdentity,
   type CanopyControlStreamSession,
@@ -1193,6 +1194,12 @@ async function startOwnedDaemon(
     const mutationFenceGuard = createMutationFenceGuard({
       registry: mutationFence,
       lookupWorktreeRoot,
+      // CAN-4731: a merge or branch delete is fenced by every worktree.
+      listRecordedWorktrees: async (workspaceId) =>
+        readRecordedWorktreeIds(
+          workspaceId,
+          await resolveScope({ workspaceId }, 'roots'),
+        ),
     });
     const mutationFenceModule = createMutationFenceModule(mutationFence);
     // CAN-8039: window tickets and grants; the guard checks window callers only.

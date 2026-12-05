@@ -33,6 +33,7 @@ import {
 import type { OrganizationDetail } from '@canopy/protocol/settings/organization';
 import type {
   OrganizationConnection,
+  OrganizationRecommendedConnector,
   SharedConnectionCatalogEntry,
   SharedConnectionStartResult,
 } from '@canopy/protocol/canopy-core';
@@ -42,6 +43,8 @@ import {
   type ConnectionProjectsSummary,
 } from './connection-projects-model';
 import { ConnectionUsageCard } from './connection-usage-card';
+import { OrganizationRecommendedConnectorsCard } from './recommended-connectors-card';
+import { matchesRecommendedConnectorSearch } from './recommended-connector-projects-model';
 import {
   matchesCatalogSearch,
   matchesConnectionSearch,
@@ -108,6 +111,9 @@ export function ConnectorsSection({
   const loadFailure = useSettingsLoadFailure(CONNECTORS_ERROR_SCOPE);
   const errorCopy = useSettingsErrorCopy(CONNECTORS_ERROR_SCOPE);
   const [state, setState] = useState<ConnectorsState | null>(null);
+  const [recommendedItems, setRecommendedItems] = useState<
+    readonly OrganizationRecommendedConnector[] | null
+  >(null);
   const [loadError, setLoadError] = useState<SettingsFailure | null>(null);
   const [actionError, setActionError] = useState<SettingsFailure | null>(null);
   const [confirming, setConfirming] = useState<Confirming | null>(null);
@@ -300,7 +306,14 @@ export function ConnectorsSection({
   const catalog = state.catalog.filter((entry) =>
     matchesCatalogSearch(entry, query),
   );
-  const total = state.connections.length + state.catalog.length;
+  const recommendedMatches =
+    recommendedItems?.filter((item) =>
+      matchesRecommendedConnectorSearch(item, query),
+    ) ?? [];
+  const total =
+    state.connections.length +
+    (recommendedItems?.length ?? 0) +
+    state.catalog.length;
 
   return (
     <div className="flex flex-col gap-10" data-testid="organization-connectors">
@@ -373,7 +386,7 @@ export function ConnectorsSection({
               onValueChange={setQuery}
               count={
                 searching
-                  ? `${connections.length + catalog.length} of ${total}`
+                  ? `${connections.length + recommendedMatches.length + catalog.length} of ${total}`
                   : undefined
               }
             />
@@ -382,7 +395,7 @@ export function ConnectorsSection({
         <div className="flex flex-col gap-10">
           <SettingsCard
             title="Shared connections"
-            subtitle="Signed in as the organization. People on its projects use them without the sign-in."
+            subtitle="Signed in as the organization. People on its projects use them without the login."
             testId="organization-connectors-connections"
           >
             {state.connections.length === 0 ? (
@@ -421,9 +434,16 @@ export function ConnectorsSection({
               </ConnectorRowsScroller>
             )}
           </SettingsCard>
+          <OrganizationRecommendedConnectorsCard
+            organizationId={orgId}
+            canEdit
+            query={query}
+            defaultAddMode="chosen"
+            onItemsChange={setRecommendedItems}
+          />
           <SettingsCard
             title="Connect a tool"
-            subtitle="Sign in as the organization, then choose the projects that can use it."
+            subtitle="Log in as the organization, then choose the projects that can use it."
             testId="organization-connectors-catalog"
           >
             {signingIn && signInUrl !== null && (
@@ -560,7 +580,7 @@ function confirmTitle(confirming: Confirming): string {
 function confirmLabel(confirming: Confirming): string {
   switch (confirming.kind) {
     case 'connect':
-      return 'Continue to sign in';
+      return 'Continue to log in';
     case 'disconnect':
       return 'Disconnect';
     case 'remove':
@@ -578,11 +598,11 @@ function ConfirmMessage({
       <div className="flex flex-col gap-2">
         <p>
           The organization will hold this connection. Next, you&apos;ll choose
-          the projects that can use it. Nobody sees its sign-in.
+          the projects that can use it. Nobody sees its login.
         </p>
         {confirming.entry.identityKind === 'user' && (
           <p data-testid="organization-connectors-acts-as-you">
-            You&apos;ll sign in with your own account, so teammates&apos; agents
+            You&apos;ll log in with your own account, so teammates&apos; agents
             will act as you in {confirming.entry.name}.
           </p>
         )}
@@ -704,14 +724,14 @@ function ConnectionRow({
               data-testid={`organization-connector-reconnect-prompt-${testKey}`}
             >
               {summary.kind === 'every' ? (
-                'Its sign-in expired, so it stopped working wherever it’s used.'
+                'Its login expired, so it stopped working wherever it’s used.'
               ) : summary.kind === 'some' ? (
                 <>
-                  Its sign-in expired, so it stopped working in{' '}
+                  Its login expired, so it stopped working in{' '}
                   <MaskedNameList names={summary.projects} />.
                 </>
               ) : (
-                'Its sign-in expired.'
+                'Its login expired.'
               )}
             </span>
           ) : (

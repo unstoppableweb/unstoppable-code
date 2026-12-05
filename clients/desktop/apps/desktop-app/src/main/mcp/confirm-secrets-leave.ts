@@ -83,7 +83,7 @@ export async function confirmSecretsLeave(
         ...(request.tokenEndpointOrigin === undefined
           ? []
           : [
-              `The OAuth client secret goes only to the sign-in token endpoint: ${request.tokenEndpointOrigin}`,
+              `The OAuth client secret goes only to the login token endpoint: ${request.tokenEndpointOrigin}`,
             ]),
       ].join('\n'),
     });

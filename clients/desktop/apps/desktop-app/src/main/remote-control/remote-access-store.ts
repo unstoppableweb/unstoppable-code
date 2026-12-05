@@ -313,13 +313,8 @@ export class RemoteAccessStore {
     return keyPair;
   }
 
-  private async readIdentityFile(): Promise<string | null> {
-    try {
-      return (await readFile(this.options.identityPath, 'utf8')).trim();
-    } catch (error) {
-      if (isMissingFileError(error)) return null;
-      throw new RemoteIdentityUnavailableError();
-    }
+  private readIdentityFile(): Promise<string | null> {
+    return readIdentityFile(this.options.identityPath);
   }
 
   private async createIdentity(): Promise<DeviceKeyPair> {
@@ -329,22 +324,7 @@ export class RemoteAccessStore {
   }
 
   private parseIdentity(text: string): DeviceKeyPair {
-    try {
-      if (text.startsWith(IDENTITY_ENCRYPTED_PREFIX)) {
-        const decrypted = this.options.secretStorage.decrypt(
-          Buffer.from(text.slice(IDENTITY_ENCRYPTED_PREFIX.length), 'base64'),
-        );
-        return importDeviceKeyPair(Buffer.from(decrypted, 'base64'));
-      }
-      if (text.startsWith(IDENTITY_PLAIN_PREFIX)) {
-        return importDeviceKeyPair(
-          Buffer.from(text.slice(IDENTITY_PLAIN_PREFIX.length), 'base64'),
-        );
-      }
-    } catch (error) {
-      throw new RemoteIdentityUnavailableError(error);
-    }
-    throw new RemoteIdentityUnavailableError();
+    return parseIdentity(this.options.secretStorage, text);
   }
 
   private async writeIdentity(keyPair: DeviceKeyPair): Promise<void> {
@@ -369,25 +349,88 @@ export class RemoteAccessStore {
     await this.recordDeviceId(keyPair);
   }
 
-  /**
-   * Rewrites the public record from the key (CAN-8407), never reading what is
-   * there: the rename replaces a pipe, link or stale file. Best effort: the
-   * daemon checks every key it copies against the record, so a missing or
-   * stale one only delays the copy until the next load repairs it.
-   */
-  private async recordDeviceId(keyPair: DeviceKeyPair): Promise<void> {
-    const record = this.options.deviceIdRecord;
-    if (!record?.enabled) return;
-    try {
-      await writeFileAtomically(
-        record.path,
-        formatRemoteControlDeviceIdRecord(keyPair),
-        { mode: 0o600 },
-      );
-    } catch {
-      // Remote Control never depends on the record.
-    }
+  private recordDeviceId(keyPair: DeviceKeyPair): Promise<boolean> {
+    return recordDeviceId(this.options.deviceIdRecord, keyPair);
   }
+}
+
+async function readIdentityFile(identityPath: string): Promise<string | null> {
+  try {
+    return (await readFile(identityPath, 'utf8')).trim();
+  } catch (error) {
+    if (isMissingFileError(error)) return null;
+    throw new RemoteIdentityUnavailableError();
+  }
+}
+
+function parseIdentity(
+  secretStorage: SecretStoragePolicy,
+  text: string,
+): DeviceKeyPair {
+  try {
+    if (text.startsWith(IDENTITY_ENCRYPTED_PREFIX)) {
+      const decrypted = secretStorage.decrypt(
+        Buffer.from(text.slice(IDENTITY_ENCRYPTED_PREFIX.length), 'base64'),
+      );
+      return importDeviceKeyPair(Buffer.from(decrypted, 'base64'));
+    }
+    if (text.startsWith(IDENTITY_PLAIN_PREFIX)) {
+      return importDeviceKeyPair(
+        Buffer.from(text.slice(IDENTITY_PLAIN_PREFIX.length), 'base64'),
+      );
+    }
+  } catch (error) {
+    throw new RemoteIdentityUnavailableError(error);
+  }
+  throw new RemoteIdentityUnavailableError();
+}
+
+/**
+ * Rewrites the public record from the key (CAN-8407), never reading what is
+ * there: the rename replaces a pipe, link or stale file. Best effort: the
+ * daemon checks every key it copies against the record, so a missing or
+ * stale one only delays the copy until the next load repairs it.
+ */
+async function recordDeviceId(
+  record: RemoteAccessStoreOptions['deviceIdRecord'],
+  keyPair: DeviceKeyPair,
+): Promise<boolean> {
+  if (!record?.enabled) return false;
+  try {
+    await writeFileAtomically(
+      record.path,
+      formatRemoteControlDeviceIdRecord(keyPair),
+      { mode: 0o600 },
+    );
+    return true;
+  } catch {
+    // Remote Control never depends on the record.
+    return false;
+  }
+}
+
+/**
+ * CAN-8407: the migration launcher's only source of the saved device key,
+ * minted by trusted composition and passed straight to the launch.
+ */
+export function createMigrationDeviceKeySource(
+  options: Pick<
+    RemoteAccessStoreOptions,
+    'identityPath' | 'secretStorage' | 'deviceIdRecord'
+  >,
+): { read(): Promise<Uint8Array | null> } {
+  return {
+    /** The key file on every read, never a cache; never creates a key. The caller zeroes the bytes. */
+    read: async () => {
+      const text = await readIdentityFile(options.identityPath);
+      if (text === null) return null;
+      const identity = parseIdentity(options.secretStorage, text);
+      // The daemon offers by the record, so a key whose record didn't land stays home.
+      if (!(await recordDeviceId(options.deviceIdRecord, identity)))
+        return null;
+      return exportDeviceKeyPair(identity);
+    },
+  };
 }
 
 export function upsertPairedDevice(

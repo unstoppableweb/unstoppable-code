@@ -110,7 +110,7 @@ export function usageFetchErrorHeadline(
 ): string {
   switch (kind) {
     case 'auth':
-      return `Sign in to ${label} again to see live usage.`;
+      return `Log in to ${label} again to see live usage.`;
     case 'network':
       return `Check your connection, then try reaching ${label} again.`;
     case 'service':

@@ -252,7 +252,7 @@ export function BubbleCopySheet(): JSX.Element {
         </SpecimenCell>
         <SpecimenCell label="Beside a long user bubble">
           <div className="flex w-full items-start gap-2">
-            <Surface variant="group" className="min-w-0 flex-1 flex flex-col">
+            <Surface variant="subtle" className="min-w-0 flex-1 flex flex-col">
               <p className="px-3 py-2 text-s fg-primary min-h-0 flex-1">
                 Please look into why the nightly build fails only on the Windows
                 runner, compare it with the last green run on develop, and
@@ -479,7 +479,7 @@ function MessageRow(): JSX.Element {
     messageId: 'lab-row',
   });
   return (
-    <Surface variant="group" padding="section-compact" className="w-full">
+    <Surface variant="subtle" padding="section-compact" className="w-full">
       <div {...targetProps} className="focus-ring text-s fg-primary">
         Select some of this text and right-click, or focus it and press the Menu
         key. See the{' '}
@@ -647,12 +647,12 @@ export function ClaudeFallbackSheet(): JSX.Element {
   return (
     <SpecimenPanel title="ClaudeAiCreditsFallbackErrorNotice">
       <SpecimenGrid min={360}>
-        <SpecimenCell label="Host can start the sign-in: primary action">
+        <SpecimenCell label="Host can start the login: primary action">
           <div className="w-full">
             <ClaudeAiCreditsFallbackErrorNotice onSignIn={noop} />
           </div>
         </SpecimenCell>
-        <SpecimenCell label="Host cannot (web replay): tells the reader to sign in on their computer">
+        <SpecimenCell label="Host cannot (web replay): tells the reader to log in on their computer">
           <div className="w-full">
             <ClaudeAiCreditsFallbackErrorNotice />
           </div>

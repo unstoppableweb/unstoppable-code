@@ -69,7 +69,7 @@ import {
   rm,
   stat,
 } from 'node:fs/promises';
-import { dirname, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import type { TranscriptDescriptor } from '@canopy/agent-transcript/transcript-storage';
 import type { DelegationChildRow } from '@canopy/agent-transcript';
 import type { PersistedChatMessage } from '@canopy/agent-transcript/types';
@@ -100,6 +100,7 @@ import {
   TranscriptStreamStore,
   isDelegationChildRow,
   prepareRowsWithActiveTail,
+  readCompleteTranscriptRows,
   transcriptFieldPolicy,
   type TranscriptActiveProjection,
   type TranscriptFieldMode,
@@ -115,6 +116,21 @@ import { mapWithConcurrency } from '../../../concurrency';
 import { fsyncDirectory } from '../directory-sync';
 import { isPathInside } from '../../../path-safety';
 import { isErrnoException, isRecord } from '../../../type-guards';
+import {
+  chatIndexRecord,
+  chatDelegationFileRecord,
+  chatManifestRecord,
+  chatScopeSealingForDirectory,
+  encodeChatScopeRecord,
+  decodeChatScopeRecordText,
+  encodeChatScopeRecordText,
+  sealChatJournalFrame,
+  isChatScopeRecordEmpty,
+  readChatScopeRecordText,
+  writeChatScopeRecordValues,
+  type ChatScopeRecord,
+  type ChatScopeSealing,
+} from '../chat-scope-file-codec';
 import {
   assertNoNewerChatStorageManifest,
   ChatDeltaJournalIntegrityError,
@@ -134,6 +150,8 @@ import {
   decodeDeltaJournalRecord,
   decodeDeltaJournalV2Record,
   encodeDeltaJournalFrame,
+  frameDeltaJournalPayload,
+  type AnyDeltaJournalRecord,
   isActiveEffect,
   isDeltaJournalStorageManifest,
   journalFileFor,
@@ -198,6 +216,8 @@ import {
   parseStreamCatalog,
   parseStreamDescriptor,
   applyStreamDescriptorUpdate,
+  encodeStreamMetadata,
+  readStreamMetadata,
   stageStreamMetadata,
   streamCatalogPath,
   streamRegistryPaths,
@@ -693,7 +713,12 @@ function assertUniqueIds(messages: readonly PersistedChatMessage[]): void {
   }
 }
 
+/**
+ * `record` names a scope's whole-file record, which a workflow scope seals.
+ * Without one the file is written as plain JSON.
+ */
 async function writeAtomicJson(
+  record: ChatScopeRecord | undefined,
   path: string,
   value: unknown,
   boundary?: (point: DeltaJournalBoundary) => Promise<void>,
@@ -713,7 +738,9 @@ async function writeAtomicJson(
   let renamed = false;
   try {
     if (boundary) {
-      const bytes = Buffer.from(JSON.stringify(value));
+      const bytes = record
+        ? await encodeChatScopeRecord(record, value)
+        : Buffer.from(JSON.stringify(value));
       const handle = await open(temporary, 'wx', 0o600);
       try {
         await writeAt(handle, bytes, 0);
@@ -725,7 +752,11 @@ async function writeAtomicJson(
       } finally {
         await handle.close();
       }
-    } else
+    } else if (record)
+      await writeChatScopeRecordValues(record, temporary, [value], {
+        pretty: false,
+      });
+    else
       await writeJsonValuesCooperatively(temporary, [value], { pretty: false });
     await rename(temporary, path);
     renamed = true;
@@ -737,6 +768,25 @@ async function writeAtomicJson(
   } finally {
     if (!renamed) await rm(temporary, { force: true });
   }
+}
+
+/**
+ * Frame a journal record as it is stored at `offset`: its JSON, or for a
+ * sealed scope an envelope of it bound to that offset.
+ */
+async function encodeJournalFrame(
+  sealing: ChatScopeSealing,
+  offset: number,
+  record: AnyDeltaJournalRecord,
+): Promise<{ frame: Buffer; digest: string }> {
+  if (!sealing.sealed) return encodeDeltaJournalFrame(record);
+  return frameDeltaJournalPayload(
+    await sealChatJournalFrame(
+      sealing,
+      offset,
+      Buffer.from(JSON.stringify(record), 'utf8'),
+    ),
+  );
 }
 
 /**
@@ -756,13 +806,11 @@ async function writeJournalSegment(
     directory,
     version === 1 ? DELTA_JOURNAL_FILE_NAME : DELTA_JOURNAL_V2_FILE_NAME,
   );
-  const { frame, digest } = encodeDeltaJournalFrame({
-    type: 'segment',
-    v: version,
-    scopeId,
-    baseRevision,
-    prev,
-  });
+  const { frame, digest } = await encodeJournalFrame(
+    chatScopeSealingForDirectory(directory, scopeId),
+    0,
+    { type: 'segment', v: version, scopeId, baseRevision, prev },
+  );
   const temporary = `${path}.${randomUUID()}.tmp`;
   let renamed = false;
   try {
@@ -1731,6 +1779,7 @@ export class ChatDeltaJournalWriter {
 
   private readonly directory: string;
   private readonly scopeId: string;
+  private readonly sealing: ChatScopeSealing;
   private readonly transcriptsRoot: string;
   private readonly journalPath: string;
   private readonly journalVersion: 1 | 2;
@@ -1765,6 +1814,7 @@ export class ChatDeltaJournalWriter {
     this.directory = store.directory;
     this.manifestGenerationAtOpen = manifestGeneration(store.directory);
     this.scopeId = store.descriptor().scopeId;
+    this.sealing = store.sealing;
     this.transcriptsRoot = join(store.directory, 'transcripts');
     this.manifest = manifest;
     this.journalVersion = manifest.version === 4 ? 2 : 1;
@@ -1772,7 +1822,11 @@ export class ChatDeltaJournalWriter {
       store.directory,
       journalFileFor(manifest) ?? DELTA_JOURNAL_FILE_NAME,
     );
-    this.log = options.log ?? new ChatTranscriptLog(this.transcriptsRoot);
+    this.log =
+      options.log ??
+      new ChatTranscriptLog(this.transcriptsRoot, undefined, {
+        sealing: store.sealing,
+      });
     this.registry = new DelegationRegistryStore(this.transcriptsRoot);
     this.registryReader = createDelegationRegistryReader({
       store: this.registry,
@@ -1848,7 +1902,10 @@ export class ChatDeltaJournalWriter {
     options: ChatDeltaJournalWriterOptions = {},
   ): Promise<ChatDeltaJournalWriter> {
     const manifest: unknown = JSON.parse(
-      await readFile(store.manifestPath, 'utf8'),
+      await readChatScopeRecordText(
+        chatManifestRecord(store.sealing),
+        store.manifestPath,
+      ),
     );
     assertNoNewerChatStorageManifest(
       manifest,
@@ -2335,6 +2392,7 @@ export class ChatDeltaJournalWriter {
     }
     let checkpoint = await readCheckpointState(
       this.directory,
+      this.scopeId,
       assertChatStorageIndexes,
     );
     assertJournalCovers(journal, checkpoint);
@@ -2348,6 +2406,7 @@ export class ChatDeltaJournalWriter {
       );
       checkpoint = await readCheckpointState(
         this.directory,
+        this.scopeId,
         assertChatStorageIndexes,
       );
       assertJournalCovers(journal, checkpoint);
@@ -2570,16 +2629,21 @@ export class ChatDeltaJournalWriter {
       if ((await overlay.committedMessageState(message)) === 'different')
         conflicting.push(message);
     if (conflicting.length === 0) return effect;
+    const text = `${JSON.stringify({
+      chatId: effect.chatId,
+      effect: effect.kind,
+      toRevision: record.toRevision,
+      rows: conflicting,
+    })}\n`;
+    const echoRecord = this.echoQuarantineRecord();
     const file = await this.publishQuarantine(
-      Buffer.from(
-        `${JSON.stringify({
-          chatId: effect.chatId,
-          effect: effect.kind,
-          toRevision: record.toRevision,
-          rows: conflicting,
-        })}\n`,
-      ),
+      await encodeChatScopeRecordText(echoRecord, text),
       ECHO_QUARANTINE,
+      // A sealed copy's bytes differ on every write; compare what it holds.
+      this.sealing.sealed
+        ? async (existing): Promise<boolean> =>
+            (await decodeChatScopeRecordText(echoRecord, existing)) === text
+        : undefined,
     );
     this.quarantinedEchoes.push({ file, rowCount: conflicting.length });
     return {
@@ -2588,6 +2652,14 @@ export class ChatDeltaJournalWriter {
         (message) => !conflicting.includes(message),
       ),
     };
+  }
+
+  /**
+   * Echo quarantine copies hold chat rows, so a sealed scope seals them. The
+   * AAD names the family, because a copy's ordinal is chosen as it publishes.
+   */
+  private echoQuarantineRecord(): ChatScopeRecord {
+    return chatIndexRecord(this.sealing, DELTA_JOURNAL_ECHO_QUARANTINE_PREFIX);
   }
 
   /**
@@ -2609,7 +2681,12 @@ export class ChatDeltaJournalWriter {
       if (quarantineOrdinal(name, ECHO_QUARANTINE) === undefined) continue;
       let copy: unknown;
       try {
-        copy = JSON.parse(await readFile(join(this.directory, name), 'utf8'));
+        copy = JSON.parse(
+          await readChatScopeRecordText(
+            this.echoQuarantineRecord(),
+            join(this.directory, name),
+          ),
+        );
       } catch (error) {
         if (isErrnoException(error)) throw error;
         throw new ChatDeltaJournalIntegrityError(
@@ -2694,6 +2771,8 @@ export class ChatDeltaJournalWriter {
   private async publishQuarantine(
     content: Buffer,
     family: QuarantineFamily,
+    /** Whether a published copy holds the same content, when bytes can't tell. */
+    sameContent?: (existing: Buffer) => Promise<boolean>,
   ): Promise<string> {
     let next = 1;
     for (const name of await readdir(this.directory)) {
@@ -2701,8 +2780,12 @@ export class ChatDeltaJournalWriter {
       if (ordinal === undefined) continue;
       next = Math.max(next, ordinal + 1);
       const path = join(this.directory, name);
-      if ((await stat(path)).size !== content.length) continue;
-      if (!content.equals(await readFile(path))) continue;
+      if (sameContent) {
+        if (!(await sameContent(await readFile(path)))) continue;
+      } else {
+        if ((await stat(path)).size !== content.length) continue;
+        if (!content.equals(await readFile(path))) continue;
+      }
       // Windows requires write access to sync a file handle.
       const existing = await open(path, 'r+');
       try {
@@ -2770,7 +2853,7 @@ export class ChatDeltaJournalWriter {
         checkpointAppend && point === 'prepared'
           ? this.boundary('checkpoint-child-append-prepared')
           : Promise.resolve(),
-      { childMode: true, readOnly },
+      { childMode: true, readOnly, sealing: this.log.sealing },
     );
   }
 
@@ -2793,6 +2876,7 @@ export class ChatDeltaJournalWriter {
       target.chatId,
       streamKey,
     ).log;
+    const codec = this.childStore(target, true).rowCodec(streamKey);
     const hash = createHash('sha256');
     let committedRowCount = 0;
     let committedByteLength = 0;
@@ -2817,39 +2901,61 @@ export class ChatDeltaJournalWriter {
       committedByteLength = committed.committedByteLength;
       if (published && published.committedByteLength > committedByteLength)
         throw new ChatDeltaJournalIntegrityError('Child log truncated');
-      const handle = await open(logPath, 'r');
-      try {
-        const chunk = Buffer.alloc(64 * 1024);
-        hashBufferAllocationCount += 1;
-        hashBufferBytesPerAllocation = chunk.length;
-        for (let offset = 0; offset < committedByteLength; ) {
-          // Stop at the published prefix so its digest can be checked.
-          const end =
-            published && offset < published.committedByteLength
-              ? published.committedByteLength
-              : committedByteLength;
-          const { bytesRead } = await handle.read(
-            chunk,
-            0,
-            Math.min(chunk.length, end - offset),
-            offset,
-          );
-          if (bytesRead === 0)
+      if (codec && committedByteLength > 0) {
+        // A sealed log's digest is over its rows' JSON, so each row is opened.
+        for await (const row of readCompleteTranscriptRows(logPath, codec)) {
+          if (row.end > committedByteLength)
             throw new ChatDeltaJournalIntegrityError('Child log truncated');
-          committedBytesRead += bytesRead;
-          hash.update(chunk.subarray(0, bytesRead));
-          offset += bytesRead;
+          committedBytesRead += row.end - row.offset;
+          hash.update(row.bytes);
+          hash.update('\n');
           if (
             published &&
-            offset === published.committedByteLength &&
+            row.end === published.committedByteLength &&
             hash.copy().digest('hex') !== published.committedSha256
           )
             throw new ChatDeltaJournalIntegrityError(
               'Committed child log changed since its checkpoint',
             );
+          if (row.end === committedByteLength) break;
         }
-      } finally {
-        await handle.close();
+        if (committedBytesRead !== committedByteLength)
+          throw new ChatDeltaJournalIntegrityError('Child log truncated');
+      } else if (!codec) {
+        const handle = await open(logPath, 'r');
+        try {
+          const chunk = Buffer.alloc(64 * 1024);
+          hashBufferAllocationCount += 1;
+          hashBufferBytesPerAllocation = chunk.length;
+          for (let offset = 0; offset < committedByteLength; ) {
+            // Stop at the published prefix so its digest can be checked.
+            const end =
+              published && offset < published.committedByteLength
+                ? published.committedByteLength
+                : committedByteLength;
+            const { bytesRead } = await handle.read(
+              chunk,
+              0,
+              Math.min(chunk.length, end - offset),
+              offset,
+            );
+            if (bytesRead === 0)
+              throw new ChatDeltaJournalIntegrityError('Child log truncated');
+            committedBytesRead += bytesRead;
+            hash.update(chunk.subarray(0, bytesRead));
+            offset += bytesRead;
+            if (
+              published &&
+              offset === published.committedByteLength &&
+              hash.copy().digest('hex') !== published.committedSha256
+            )
+              throw new ChatDeltaJournalIntegrityError(
+                'Committed child log changed since its checkpoint',
+              );
+          }
+        } finally {
+          await handle.close();
+        }
       }
     }
     if (
@@ -2869,12 +2975,16 @@ export class ChatDeltaJournalWriter {
       hashBufferAllocationCount,
       hashBufferBytesPerAllocation,
     });
-    // Checkpoint appends write each final row as one JSON line.
+    // Checkpoint appends write each final row as one JSON line, which a
+    // sealed scope stores sealed: its digest still covers the JSON line, and
+    // its stored length follows from the JSON's.
     for (const row of appended) {
       const line = Buffer.from(`${JSON.stringify(row)}\n`, 'utf8');
       hash.update(line);
       committedRowCount += 1;
-      committedByteLength += line.length;
+      committedByteLength += codec
+        ? codec.lineLimit(line.length - 1) + 1
+        : line.length;
     }
     return {
       committedRowCount,
@@ -2932,7 +3042,9 @@ export class ChatDeltaJournalWriter {
       streamKey,
     );
     try {
-      return parseStreamDescriptor(await readFile(paths.descriptor));
+      return parseStreamDescriptor(
+        await readStreamMetadata(this.transcriptsRoot, paths.descriptor),
+      );
     } catch (error) {
       if (!(isErrnoException(error) && error.code === 'ENOENT')) throw error;
       return createEmptyStreamDescriptor(
@@ -3145,7 +3257,7 @@ export class ChatDeltaJournalWriter {
       );
       try {
         const registry = parseStreamRegistry(
-          await readFile(path.registry),
+          await readStreamMetadata(this.transcriptsRoot, path.registry),
           item.target.chatId,
         );
         if (
@@ -3428,6 +3540,28 @@ export class ChatDeltaJournalWriter {
         );
     }
     return true;
+  }
+
+  /**
+   * A sealed scope's frame: the record decoded from its plain JSON, as
+   * recovery decodes it once it opens the frame, and the envelope framed for
+   * writing.
+   */
+  private async encodeSealedRecord(
+    state: WriterState,
+    base: JournalCommit,
+    batchStart: number | undefined,
+  ): Promise<Pick<PreparedRecord, 'encoded' | 'record'>> {
+    const value = batchStart === undefined ? base : { ...base, batchStart };
+    const { record } = this.encodeRecord(state, base, batchStart);
+    return {
+      encoded: await encodeJournalFrame(
+        this.sealing,
+        state.journalBytes,
+        value,
+      ),
+      record,
+    };
   }
 
   /** Frame a record and decode exactly the bytes that will be written. */
@@ -3714,7 +3848,9 @@ export class ChatDeltaJournalWriter {
             descriptorUpdates,
             ...(registryEffects.length === 0 ? {} : { registryEffects }),
           };
-    const { encoded, record } = this.encodeRecord(state, base, batchStart);
+    const { encoded, record } = this.sealing.sealed
+      ? await this.encodeSealedRecord(state, base, batchStart)
+      : this.encodeRecord(state, base, batchStart);
     const indexes = applyRecordMetadata(
       state.indexes,
       record,
@@ -3936,6 +4072,12 @@ export class ChatDeltaJournalWriter {
           created,
           openBatch,
         );
+        // A sealed record can't be framed again below without an await, so
+        // its frame for starting a new batch is ready before then.
+        const sealedUnjoined =
+          this.sealing.sealed && openBatch !== undefined
+            ? await this.encodeSealedRecord(state, prepared.base, undefined)
+            : undefined;
         // Synchronous from here: the checks, the queueing and the new state
         // are one step. A batch that failed meanwhile poisoned the writer.
         if (this.current() !== state)
@@ -3952,7 +4094,8 @@ export class ChatDeltaJournalWriter {
           joined = undefined;
           prepared = {
             ...prepared,
-            ...this.encodeRecord(state, prepared.base, undefined),
+            ...(sealedUnjoined ??
+              this.encodeRecord(state, prepared.base, undefined)),
           };
         }
         const durable = this.groupCommit
@@ -4084,6 +4227,7 @@ export class ChatDeltaJournalWriter {
 
   private async writeMarker(marker: DeltaCheckpointMarker): Promise<void> {
     await writeAtomicJson(
+      chatIndexRecord(this.sealing, DELTA_CHECKPOINT_MARKER_NAME),
       join(this.directory, DELTA_CHECKPOINT_MARKER_NAME),
       marker,
     );
@@ -4109,7 +4253,11 @@ export class ChatDeltaJournalWriter {
       effectIndex,
       effect,
     };
-    const existing = await readCheckpointAnchorCapture(workDirectory, identity);
+    const existing = await readCheckpointAnchorCapture(
+      workDirectory,
+      identity,
+      this.scopeId,
+    );
     if (existing) return existing;
 
     let anchors = new Map<string, ActiveRowAnchor>();
@@ -4121,13 +4269,15 @@ export class ChatDeltaJournalWriter {
     }
     const createdDirectory = await mkdir(workDirectory, { recursive: true });
     if (createdDirectory) await fsyncDirectory(this.directory);
+    const capturePath = checkpointAnchorCapturePath(
+      workDirectory,
+      record,
+      effectIndex,
+      effect.chatId,
+    );
     await writeAtomicJson(
-      checkpointAnchorCapturePath(
-        workDirectory,
-        record,
-        effectIndex,
-        effect.chatId,
-      ),
+      chatIndexRecord(this.sealing, basename(capturePath)),
+      capturePath,
       encodeCheckpointAnchorCapture(identity, anchors),
     );
     return anchors;
@@ -4437,9 +4587,17 @@ export class ChatDeltaJournalWriter {
     }
     const digest = (bytes: Buffer): string =>
       createHash('sha256').update(bytes).digest('hex');
-    const stage = async (path: string, bytes: Buffer): Promise<void> => {
-      await stageStreamMetadata(path, bytes);
+    // The marker pins each staged file by the digest of its stored bytes,
+    // which a sealed scope seals; the catalog pins each registry's own bytes.
+    const stage = async (path: string, bytes: Buffer): Promise<string> => {
+      const stored = await encodeStreamMetadata(
+        this.transcriptsRoot,
+        path,
+        bytes,
+      );
+      await stageStreamMetadata(path, stored);
       await fsyncDirectory(dirname(path));
+      return digest(stored);
     };
     const childDescriptor = async (
       entry: TranscriptStreamRegistration,
@@ -4496,7 +4654,11 @@ export class ChatDeltaJournalWriter {
     const parents: Record<
       string,
       { entryCount: number; registrySha256: string; registryBytes: number }
-    > = { ...parseStreamCatalog(await readFile(catalogPath)).parents };
+    > = {
+      ...parseStreamCatalog(
+        await readStreamMetadata(this.transcriptsRoot, catalogPath),
+      ).parents,
+    };
     const present = chatIds(indexes);
     // A parent removed outside the journal (a compatibility transaction)
     // leaves the catalog like one deleted in these records.
@@ -4533,7 +4695,7 @@ export class ChatDeltaJournalWriter {
       let prior: TranscriptStreamRegistration[] = [];
       try {
         prior = parseStreamRegistry(
-          await readFile(paths.registry),
+          await readStreamMetadata(this.transcriptsRoot, paths.registry),
           parent,
         ).entries;
       } catch (error) {
@@ -4566,7 +4728,10 @@ export class ChatDeltaJournalWriter {
             entry.streamKey,
           );
           const existing = parseStreamDescriptor(
-            await readFile(entryPaths.descriptor),
+            await readStreamMetadata(
+              this.transcriptsRoot,
+              entryPaths.descriptor,
+            ),
           );
           if (
             transcriptTargetKey(existing.target) !==
@@ -4583,8 +4748,10 @@ export class ChatDeltaJournalWriter {
                 : await unchangedDescriptor(entry, existing, entryPaths.log),
             ),
           );
-          await stage(entryPaths.descriptor, bytes);
-          return { path: entryPaths.descriptor, sha256: digest(bytes) };
+          return {
+            path: entryPaths.descriptor,
+            sha256: await stage(entryPaths.descriptor, bytes),
+          };
         },
       )),
     );
@@ -4636,10 +4803,9 @@ export class ChatDeltaJournalWriter {
             ),
           ),
         );
-        await stage(entryPaths.descriptor, descriptor);
         descriptors.push({
           path: entryPaths.descriptor,
-          sha256: digest(descriptor),
+          sha256: await stage(entryPaths.descriptor, descriptor),
         });
         prior.push(entry);
       }
@@ -4653,11 +4819,16 @@ export class ChatDeltaJournalWriter {
         entryCount: prior.length,
       });
     }
-    await eachStreamMetadataFile(registryFiles, ({ path, bytes }) =>
-      stage(path, bytes),
+    const stagedRegistries = await eachStreamMetadataFile(
+      registryFiles,
+      ({ path, bytes }) => stage(path, bytes),
     );
-    for (const { parent, path, bytes, entryCount } of registryFiles) {
-      registries.push({ path, sha256: digest(bytes) });
+    for (let position = 0; position < registryFiles.length; position += 1) {
+      const { parent, path, bytes, entryCount } = registryFiles[position];
+      const sha256 = stagedRegistries[position];
+      if (sha256 === undefined)
+        throw new ChatDeltaJournalIntegrityError('Unstaged stream registry');
+      registries.push({ path, sha256 });
       parents[parent] = {
         entryCount,
         registrySha256: digest(bytes),
@@ -4671,11 +4842,11 @@ export class ChatDeltaJournalWriter {
         parents,
       }),
     );
-    await stage(catalogPath, catalogBytes);
+    const catalogSha256 = await stage(catalogPath, catalogBytes);
     return {
       descriptors,
       registries,
-      catalog: { path: catalogPath, sha256: digest(catalogBytes) },
+      catalog: { path: catalogPath, sha256: catalogSha256 },
       removedParents: Array.from(removedParents),
     };
   }
@@ -4733,7 +4904,8 @@ export class ChatDeltaJournalWriter {
       'recovery-index.json': indexes.recovery,
     };
     for (const name of DELTA_INDEX_FILE_NAMES) {
-      await writeJsonValuesCooperatively(
+      await writeChatScopeRecordValues(
+        chatIndexRecord(this.sealing, name),
         join(this.directory, `${name}${DELTA_CHECKPOINT_STAGED_SUFFIX}`),
         [values[name]],
         { pretty: false },
@@ -5013,12 +5185,23 @@ async function clearCheckpointLeftovers(directory: string): Promise<void> {
   await fsyncDirectory(directory);
 }
 
+/** Whether the version 2 metadata journal holds no pending transaction. */
+function metadataJournalClear(store: ChatStorageV2): Promise<boolean> {
+  return isChatScopeRecordEmpty(
+    chatIndexRecord(store.sealing, 'metadata-journal.jsonl'),
+    join(store.directory, 'metadata-journal.jsonl'),
+  );
+}
+
 export async function promoteToDeltaJournal(
   store: ChatStorageV2,
 ): Promise<void> {
   const { scopeId } = store.descriptor();
   const manifest: unknown = JSON.parse(
-    await readFile(store.manifestPath, 'utf8'),
+    await readChatScopeRecordText(
+      chatManifestRecord(store.sealing),
+      store.manifestPath,
+    ),
   );
   assertNoNewerChatStorageManifest(manifest, scopeId, store.maxManifestVersion);
   if (
@@ -5029,9 +5212,7 @@ export async function promoteToDeltaJournal(
     if (journalFileFor(manifest)) return;
     const checkpointed = parseChatStorageManifest(manifest);
     if (checkpointed.version !== 4) throw new Error('Expected format 4');
-    if (
-      (await stat(join(store.directory, 'metadata-journal.jsonl'))).size !== 0
-    )
+    if (!(await metadataJournalClear(store)))
       throw new Error('Flush the version 2 journal before promotion');
     const indexes = await store.indexes();
     await clearCheckpointLeftovers(store.directory);
@@ -5043,17 +5224,21 @@ export async function promoteToDeltaJournal(
       true,
       2,
     );
-    await writeAtomicJson(store.manifestPath, {
-      ...checkpointed,
-      migrationId: randomUUID(),
-      sourceRevision: indexes.live.revision,
-      journal: DELTA_JOURNAL_V2_FORMAT,
-    });
+    await writeAtomicJson(
+      chatManifestRecord(store.sealing),
+      store.manifestPath,
+      {
+        ...checkpointed,
+        migrationId: randomUUID(),
+        sourceRevision: indexes.live.revision,
+        journal: DELTA_JOURNAL_V2_FORMAT,
+      },
+    );
     return;
   }
   if (!isPromotableManifest(manifest, scopeId))
     throw new Error('Only a cleaned-up version 2 scope can be promoted');
-  if ((await stat(join(store.directory, 'metadata-journal.jsonl'))).size !== 0)
+  if (!(await metadataJournalClear(store)))
     throw new Error('Flush the version 2 journal before promotion');
   const indexes = await store.indexes();
   await clearCheckpointLeftovers(store.directory);
@@ -5073,7 +5258,11 @@ export async function promoteToDeltaJournal(
     journal: DELTA_JOURNAL_FORMAT,
     demotesTo: manifest,
   };
-  await writeAtomicJson(store.manifestPath, promoted);
+  await writeAtomicJson(
+    chatManifestRecord(store.sealing),
+    store.manifestPath,
+    promoted,
+  );
 }
 
 /** Explicit, opt-in format-3 to format-4 authority transition. */
@@ -5084,7 +5273,12 @@ export async function promoteToFormat4Journal(
   if (store.maxManifestVersion !== 4)
     throw new Error('Format 4 promotion requires a ceiling-4 store');
   const scopeId = store.descriptor().scopeId;
-  const raw: unknown = JSON.parse(await readFile(store.manifestPath, 'utf8'));
+  const raw: unknown = JSON.parse(
+    await readChatScopeRecordText(
+      chatManifestRecord(store.sealing),
+      store.manifestPath,
+    ),
+  );
   assertNoNewerChatStorageManifest(raw, scopeId, 4);
   if (isRecord(raw) && raw.version === 4) {
     const current = parseChatStorageManifest(raw);
@@ -5110,6 +5304,7 @@ export async function promoteToFormat4Journal(
   await mkdir(dirname(catalog), { recursive: true });
   await fsyncDirectory(join(store.directory, 'transcripts'));
   await writeAtomicJson(
+    chatDelegationFileRecord(store.sealing, 'delegations/stream-catalog.json'),
     catalog,
     {
       version: 1,
@@ -5140,7 +5335,12 @@ export async function promoteToFormat4Journal(
     cleanupComplete: true,
     journal: DELTA_JOURNAL_V2_FORMAT,
   };
-  await writeAtomicJson(store.manifestPath, next, options.onBoundary);
+  await writeAtomicJson(
+    chatManifestRecord(store.sealing),
+    store.manifestPath,
+    next,
+    options.onBoundary,
+  );
   try {
     await rm(join(store.directory, DELTA_JOURNAL_FILE_NAME), { force: true });
     await fsyncDirectory(store.directory);
@@ -5159,7 +5359,12 @@ export async function transitionFormat4ToCheckpointed(
 ): Promise<boolean> {
   if (store.maxManifestVersion !== 4)
     throw new Error('Format 4 transition requires a ceiling-4 store');
-  const raw: unknown = JSON.parse(await readFile(store.manifestPath, 'utf8'));
+  const raw: unknown = JSON.parse(
+    await readChatScopeRecordText(
+      chatManifestRecord(store.sealing),
+      store.manifestPath,
+    ),
+  );
   assertNoNewerChatStorageManifest(raw, store.descriptor().scopeId, 4);
   const manifest = parseChatStorageManifest(raw);
   if (manifest.version !== 4 || !manifest.journal) return false;
@@ -5185,7 +5390,12 @@ export async function transitionFormat4ToCheckpointed(
     throw new Error('Format 4 transition requires a verified empty journal');
   const { journal: ignored, ...checkpointed } = manifest;
   void ignored;
-  await writeAtomicJson(store.manifestPath, checkpointed, options.onBoundary);
+  await writeAtomicJson(
+    chatManifestRecord(store.sealing),
+    store.manifestPath,
+    checkpointed,
+    options.onBoundary,
+  );
   try {
     await rm(join(store.directory, DELTA_JOURNAL_V2_FILE_NAME), {
       force: true,
@@ -5240,7 +5450,12 @@ export async function removeStrayDeltaJournal(
   const { scopeId } = store.descriptor();
   let manifest: unknown;
   try {
-    manifest = JSON.parse(await readFile(store.manifestPath, 'utf8'));
+    manifest = JSON.parse(
+      await readChatScopeRecordText(
+        chatManifestRecord(store.sealing),
+        store.manifestPath,
+      ),
+    );
   } catch (error) {
     if (isErrnoException(error) && error.code === 'ENOENT') return 'absent';
     throw error;
@@ -5338,7 +5553,10 @@ export async function demoteFromDeltaJournal(
 ): Promise<boolean> {
   const { scopeId } = store.descriptor();
   const manifest: unknown = JSON.parse(
-    await readFile(store.manifestPath, 'utf8'),
+    await readChatScopeRecordText(
+      chatManifestRecord(store.sealing),
+      store.manifestPath,
+    ),
   );
   assertNoNewerChatStorageManifest(manifest, scopeId, store.maxManifestVersion);
   if (
@@ -5366,7 +5584,11 @@ export async function demoteFromDeltaJournal(
     store.directory,
     manifestGeneration(store.directory) + 1,
   );
-  await writeAtomicJson(store.manifestPath, demotedManifest(manifest));
+  await writeAtomicJson(
+    chatManifestRecord(store.sealing),
+    store.manifestPath,
+    demotedManifest(manifest),
+  );
   try {
     await removeStrayDeltaJournal(store);
   } catch {

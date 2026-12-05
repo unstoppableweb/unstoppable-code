@@ -40,7 +40,7 @@ export function RunConfirmationCard({
   }, []);
   return (
     <Surface
-      variant="group"
+      variant="subtle"
       padding="tight"
       gap="inline"
       onKeyDown={(event): void => {

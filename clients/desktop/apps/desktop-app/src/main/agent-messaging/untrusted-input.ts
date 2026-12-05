@@ -9,6 +9,8 @@ const FORBIDDEN_CHAT_INPUT_FIELDS = [
   // names it only from this computer's own pairing record (CAN-7947).
   'remoteInput',
   'remoteSenderLabel',
+  // Main marks a tracked plan's Execute when it admits it (CAN-8826).
+  'queuedPlanImplementation',
   'agentSenderProvenance',
   'agentSendSetup',
   'agentSteeringActor',

@@ -125,7 +125,8 @@ function ReviewSection({ section, children }: ReviewSectionProps): JSX.Element {
       gap="group"
       data-testid={`change-review-section-${section.id}`}
       as="section"
-      variant="inset"
+      variant="sunken"
+      corner="8"
       padding="default"
       className="min-w-0"
     >
@@ -183,7 +184,8 @@ function GitActionsAfter({ ready }: { ready: boolean }): JSX.Element {
 function UserBubblesAfter(): JSX.Element {
   return (
     <Surface
-      variant="inset"
+      variant="sunken"
+      corner="8"
       gap="block"
       padding="default"
       data-testid="change-review-bubble-surface"
@@ -273,7 +275,7 @@ function CardRows({ rows }: { rows: readonly string[] }): JSX.Element {
   return (
     <ul className="flex flex-col gap-1">
       {rows.map((row) => (
-        <Surface as="li" variant="group" size="small" key={row}>
+        <Surface as="li" variant="subtle" corner="8" key={row}>
           <div className="flex items-center min-h-8 px-2.5 text-xs fg-primary">
             <span className="truncate">{row}</span>
           </div>
@@ -364,7 +366,7 @@ function SleepPausedPillAfter(): JSX.Element {
   return (
     <Stack gap="inline">
       <Surface
-        variant="group"
+        variant="subtle"
         className="relative overflow-hidden"
         data-testid="change-review-panel-area"
       >
@@ -489,7 +491,7 @@ function PanelMinWidthAfter(): JSX.Element {
 function PipelineRowChipsAfter(): JSX.Element {
   return (
     <Stack gap="inline">
-      <Surface variant="group" data-testid="change-review-badge-row">
+      <Surface variant="subtle" data-testid="change-review-badge-row">
         <div className="flex flex-wrap items-center gap-2 px-3 py-2.5">
           <Badge {...pipelineRunStatusBadge('running')}>running</Badge>
           <Badge {...pipelineRunStatusBadge('success', { muted: true })}>
@@ -692,7 +694,7 @@ function RichTooltipsAfter(): JSX.Element {
         Hover: tooltips now open instantly; previously native title tooltips
         took about a second.
       </Caption>
-      <Surface variant="group" data-testid="change-review-tooltip-row">
+      <Surface variant="subtle" data-testid="change-review-tooltip-row">
         <div className="flex flex-wrap items-center gap-3 px-3 py-2">
           <ChatComposerToolbarChip
             icon={<PlanModeIcon size={14} />}

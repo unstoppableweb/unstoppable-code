@@ -177,6 +177,10 @@ export const IPC_REMOTE_DISPOSITIONS: RemoteDispositions<typeof IPC_CHANNELS> =
     preferencesAcknowledgeLoadError: 'tunnel',
     preferencesSave: 'tunnel',
     preferencesSetPipelineDisabled: 'tunnel',
+    // A controlling desktop's Turn on for a messaging channel (CAN-9039).
+    // An older host refuses it; the window then falls back to the
+    // read-and-save it used before.
+    preferencesSetMessagingChannelListening: 'tunnel',
     preferencesUpdateSuggestions: 'tunnel',
     preferencesUpdateOnboardingTips: 'tunnel',
     // The controlled computer's Mod admission preferences.
@@ -1411,6 +1415,9 @@ export const IPC_REMOTE_DISPOSITIONS: RemoteDispositions<typeof IPC_CHANNELS> =
     // renderer would edit and save its own.
     pipelineEditorToolRequest: 'blocked',
     pipelineEditorToolResponse: 'blocked',
+    // A workflow chat scope is created in this computer's sealed registry for
+    // the owner selected here; a controller's editor resolves its own.
+    pipelineEditorResolveWorkflowChatScope: 'blocked',
     automationsList: 'tunnel',
     // A paired desktop controller already reads every schedule through
     // `automationsList`; this narrower projection adds nothing it can't see.
@@ -1568,6 +1575,9 @@ export const IPC_REMOTE_DISPOSITIONS: RemoteDispositions<typeof IPC_CHANNELS> =
     // Served by the host session itself to a Slack session (CAN-7604), never
     // through the bridge window; every other controller is refused it.
     appAdvisorSlackTurnStatus: 'tunnel',
+    // Its channel-neutral twin (CAN-9004), the same way, to any messaging
+    // channel's session.
+    appAdvisorMessagingTurnStatus: 'tunnel',
   };
 
 export const PIPELINE_REMOTE_DISPOSITIONS: RemoteDispositions<

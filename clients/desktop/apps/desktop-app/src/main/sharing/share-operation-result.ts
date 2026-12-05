@@ -15,7 +15,7 @@ import { RESOURCE_REFUSAL } from '../lib/resource-context-error';
 const CLOUD_DISPLAY_NAME = `${BRAND.displayName} Cloud`;
 
 const GENERIC_MESSAGE: Record<ShareFailureKind, string> = {
-  authentication: `Sign in to ${CLOUD_DISPLAY_NAME} again to share.`,
+  authentication: `Log in to ${CLOUD_DISPLAY_NAME} again to share.`,
   'organization-plan': 'This organization has no active plan.',
   permission: "You don't have permission to share with this audience.",
   conflict: 'This item changed on the server. Review it and try again.',

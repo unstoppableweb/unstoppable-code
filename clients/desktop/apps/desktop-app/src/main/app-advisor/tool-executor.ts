@@ -71,6 +71,8 @@ import { projectSetupWatchersResultForProvider } from '@canopy/desktop-shared/li
 import { getFeatureFlagService } from '../feature-flags';
 import { isSlackConversationsChat } from '../remote-control/host/hosted-orchestrator-desktop';
 import { slackThreadActionCatalog } from '@canopy/agent-actions/families/slack-thread/catalog';
+import { conversationActionCatalog } from '@canopy/agent-actions/families/conversation/catalog';
+import { conversationReadOfferedIn } from '../agent-actions/desktop-conversation-port';
 import { readWatcherOutputPreview } from './local-watcher-output';
 import { isBotsExperimentEnabled } from '../bots/gate';
 import { runBotChatMemoryTool } from '../bots/memory-tools';
@@ -768,6 +770,8 @@ async function runAppAdvisorTool(
           ...chatHistoryActionCatalog,
           // CAN-7749: flag-gated here, and listed only in a Slack tab below.
           ...slackThreadActionCatalog,
+          // CAN-9004: listed only in another channel's tab with history below.
+          ...conversationActionCatalog,
         ],
       );
       const matched = [...sharedActions.actions, ...existing.actions];
@@ -779,8 +783,19 @@ async function runAppAdvisorTool(
           runtime.watcherDestination.worktreeId,
           runtime.watcherDestination.chatId,
         ).catch(() => false));
+      // CAN-9004: the other channels' conversation read is listed only in a
+      // tab of a channel with earlier messages to read; a failed check hides it.
+      const conversationTab =
+        matched.some((action) => action.type === 'conversation.read') &&
+        (await conversationReadOfferedIn(
+          runtime.watcherDestination.worktreeId,
+          runtime.watcherDestination.chatId,
+        ));
       const actions = matched
         .filter((action) => slackTab || !isSlackThreadActionType(action.type))
+        .filter(
+          (action) => conversationTab || action.type !== 'conversation.read',
+        )
         // CAN-8128, BOTS-21: proposing a Bot and monitoring tasks are
         // offered only while Bots are on.
         .filter(

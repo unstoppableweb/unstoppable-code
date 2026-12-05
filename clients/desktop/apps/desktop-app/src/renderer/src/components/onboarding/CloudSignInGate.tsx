@@ -64,7 +64,12 @@ export function CloudSignInGate({
               </p>
             </div>
           </div>
-          <Surface variant="sign-in-card" className="w-full">
+          <Surface
+            variant="base"
+            corner="20"
+            padding="roomy"
+            className="w-full"
+          >
             <CloudAuthPanel
               layout="splash"
               onConnectSuccess={handleConnectSuccess}

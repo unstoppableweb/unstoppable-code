@@ -270,7 +270,7 @@ function WorkspaceLifecycleInfoModal({
           <Stack gap="item">
             {items.map((item, index) => (
               <Surface
-                variant="group"
+                variant="subtle"
                 padding="compact"
                 key={`${item.entry.script.scriptKey}-${index}`}
               >

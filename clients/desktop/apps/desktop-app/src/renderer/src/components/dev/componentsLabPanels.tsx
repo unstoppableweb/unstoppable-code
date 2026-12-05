@@ -122,7 +122,7 @@ function OnPageFill({
   readonly children: ReactNode;
 }): JSX.Element {
   return (
-    <Surface variant="inset" padding="compact" className="w-full">
+    <Surface variant="sunken" corner="8" padding="compact" className="w-full">
       {children}
     </Surface>
   );
@@ -582,7 +582,7 @@ export function OpenCodeAccountSpecimen(): JSX.Element {
     <div className="flex flex-col gap-6">
       <SpecimenPanel title="Provider accounts">
         <SpecimenGrid min={320}>
-          <SpecimenCell label="Ready: every method, selected, sign in again, no name, no account">
+          <SpecimenCell label="Ready: every method, selected, log in again, no name, no account">
             <div className="w-full">
               <OpenCodeAccountCard
                 snapshot={OPENCODE_READY}
@@ -708,10 +708,10 @@ function PageColumnSample({
   return (
     <Surface variant="dashed" className="w-full overflow-hidden">
       <PageColumn width={width} as={as === 'main' ? 'div' : as}>
-        <Surface as="section" variant="group" size="small" padding="compact">
+        <Surface as="section" variant="subtle" corner="8" padding="compact">
           <span className="text-xs">Section one</span>
         </Surface>
-        <Surface as="section" variant="group" size="small" padding="compact">
+        <Surface as="section" variant="subtle" corner="8" padding="compact">
           <span className="text-xs">Section two, 32px below</span>
         </Surface>
       </PageColumn>
@@ -1144,7 +1144,7 @@ export function PipelineDispatchedTimeSpecimen(): JSX.Element {
           />
         </SpecimenCell>
         <SpecimenCell label="Menu variant, right-aligned after name and status">
-          <Surface variant="group" size="small" className="w-64">
+          <Surface variant="subtle" corner="8" className="w-64">
             <div className="flex items-center px-2 py-1 text-xs">
               <span>Release pipeline</span>
               <PipelineDispatchedTime

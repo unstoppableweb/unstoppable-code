@@ -480,6 +480,8 @@ interface Host {
   /** The Remote Control telemetry events the service recorded. */
   telemetry: RemoteControlTelemetryEvent[];
   mainPush: (channel: string, args: unknown[]) => void;
+  /** Each main-window push subscription's `terminalOutput` (CAN-9033). */
+  mainSubscriptions: boolean[];
   portal: { reads: number };
   readSettings: () => Promise<RemoteControlFile>;
   /** Turns the web preview flag on or off and tells the service. */
@@ -549,6 +551,7 @@ async function createHost(hub: Hub, options: HostOptions = {}): Promise<Host> {
   const mainListeners = new Set<
     (channel: string, args: ReadonlyArray<unknown>) => void
   >();
+  const mainSubscriptions: boolean[] = [];
   const bridge: FakeBridgeLog = {
     invokes: [],
     invokeArgs: [],
@@ -772,6 +775,14 @@ async function createHost(hub: Hub, options: HostOptions = {}): Promise<Host> {
         ),
       turnStatus: (request): Promise<unknown> => {
         hostedChat.slackStatusReads.push(request);
+        // A settled turn carries its tab's watcher facts (slack work
+        // tracking); the session passes the additive field through as is.
+        if (Reflect.get(Object(request), 'userMessageId') === 'slack-message-2')
+          return Promise.resolve({
+            state: 'completed',
+            worktreeId: slackEntry(),
+            watchers: { armedThisTurn: true, pending: false },
+          });
         return Promise.resolve({ state: 'running', worktreeId: slackEntry() });
       },
     },
@@ -845,7 +856,8 @@ async function createHost(hub: Hub, options: HostOptions = {}): Promise<Host> {
       return Promise.resolve();
     },
     mainWindowPushes: {
-      subscribe: (listener): (() => void) => {
+      subscribe: (listener, { terminalOutput }): (() => void) => {
+        mainSubscriptions.push(terminalOutput);
         mainListeners.add(listener);
         return (): void => {
           mainListeners.delete(listener);
@@ -920,6 +932,7 @@ async function createHost(hub: Hub, options: HostOptions = {}): Promise<Host> {
     mainPush: (channel, args): void => {
       for (const listener of Array.from(mainListeners)) listener(channel, args);
     },
+    mainSubscriptions,
     portal,
     webPreviewPath,
     webPreviewStore,
@@ -1645,6 +1658,44 @@ describe('one-window desktop controllers (CAN-7758)', () => {
     return { host, desktop, rpc, answer };
   }
 
+  it('keeps main reading every daemon terminal only for a classic desktop session, the one that gets terminal:output (CAN-9033)', async () => {
+    // A classic desktop session forwards terminal:output; this computer's
+    // daemon terminals must be read for it. Each session's
+    // `this.options.mainWindowPushes.subscribe` call says so.
+    const hub = new Hub();
+    const desktop = addController(hub, 'desktop');
+    const phone = addController(hub, 'mobile');
+    const browser = addController(hub, 'browser');
+    const host = await createHost(hub, {
+      settings: {
+        pairedControllers: [
+          pinned(desktop),
+          pinned(phone, 'mobile'),
+          pinned(browser, 'browser'),
+        ],
+      },
+    });
+    const opened = async (
+      controller: Controller,
+      params: HelloParams,
+    ): Promise<void> => {
+      const before = host.mainSubscriptions.length;
+      const { rpc } = await control(host, controller);
+      await hello(rpc, params);
+      await until(() => host.mainSubscriptions.length > before);
+    };
+    await opened(desktop, { version: VERSION });
+    expect(host.mainSubscriptions).toEqual([true]);
+    // A one-window session, a phone and a browser never get it.
+    await opened(desktop, { version: VERSION, controller: oneWindow });
+    await opened(phone, { version: VERSION });
+    await opened(browser, {
+      version: VERSION,
+      controller: { kind: 'browser', minVersion: 1 },
+    });
+    expect(host.mainSubscriptions).toEqual([true, false, false, false]);
+  });
+
   it('keeps the reviewed list within tunneled channels, with the calls the desktop chat backend needs', () => {
     expect(oneWindow).toEqual({
       kind: 'desktop',
@@ -2015,20 +2066,22 @@ describe('one-window desktop controllers (CAN-7758)', () => {
       expect(type).not.toMatch(/archive|fork|reset|close|restore/);
     }
     // A new chat, a send, a settings patch, a question's answer, read state,
-    // a queued message's steer and move, and a delivery row's action, each
-    // held to the pairing at commit (CAN-7872, CAN-7907, CAN-7868, CAN-7877,
-    // CAN-7865, CAN-7866, CAN-8532 and CAN-8457); a question's dismissal
-    // stays off.
+    // a queued message's steer, move, edit and hold, and a delivery row's
+    // action, each held to the pairing at commit (CAN-7872, CAN-7907,
+    // CAN-7868, CAN-7877, CAN-7865, CAN-7866, CAN-8532, CAN-8457 and
+    // CAN-8586); a question's dismissal stays off.
     expect(ONE_WINDOW_CHAT_COMMANDS).toEqual([
       'chat.answer_question',
       'chat.create_tab',
       'chat.dismiss_attention',
+      'chat.edit_queued_message',
       'chat.input_delivery_action',
       'chat.mark_read',
       'chat.mark_unread',
       'chat.move_queued_message',
       'chat.patch_tab_settings',
       'chat.send_message',
+      'chat.set_queued_message_edit_lock',
       'chat.steer_queued_message',
     ]);
     // Allowed commands carry only their reviewed fields: no auto-archive,
@@ -2666,8 +2719,9 @@ describe('one-window desktop controllers (CAN-7758)', () => {
         ),
       ).toBe(true);
     }
-    // Run now, editing a row and its hold wait for CAN-8586, and a delivery
-    // row's dismissal stays on that computer (CAN-8532).
+    // Run now waits for its own capability; a row's edit and hold go only as
+    // chat commands under `queueEdit` (CAN-8586), and a delivery row's
+    // dismissal stays on that computer (CAN-8532).
     expect(
       await invokeCodeWith(rpc, IPC_CHANNELS.chatQueueForce, [entry]),
     ).toBe('remote_channel_unavailable');
@@ -2788,6 +2842,75 @@ describe('one-window desktop controllers (CAN-7758)', () => {
     ])
       expect(
         oneWindowInvocationAllowed('chat:command', [delivery(fields)], all),
+      ).toBe(false);
+    // A queued row's edit and its hold, under `queueEdit` only (CAN-8586):
+    // text only, at the revision the controller saw.
+    const queueEdit = (command: Record<string, unknown>): unknown[] => [
+      {
+        ...send,
+        command: { chatId: 'chat-1', queuedMessageId: 'entry-1', ...command },
+      },
+    ];
+    const withoutQueueEdit = new Set(
+      ONE_WINDOW_CAPABILITIES.filter((c) => c !== 'queueEdit'),
+    );
+    for (const command of [
+      {
+        type: 'chat.edit_queued_message',
+        text: 'Edited',
+        queuedMessageRevision: 2,
+      },
+      {
+        type: 'chat.set_queued_message_edit_lock',
+        locked: true,
+        acquisitionId: 'edit-1',
+      },
+      { type: 'chat.set_queued_message_edit_lock', locked: false },
+    ]) {
+      expect(
+        oneWindowInvocationAllowed('chat:command', queueEdit(command), all),
+      ).toBe(true);
+      expect(
+        oneWindowInvocationAllowed(
+          'chat:command',
+          queueEdit(command),
+          withoutQueueEdit,
+        ),
+      ).toBe(false);
+    }
+    for (const command of [
+      { type: 'chat.edit_queued_message', text: 'Edited' },
+      {
+        type: 'chat.edit_queued_message',
+        text: 'Edited',
+        queuedMessageRevision: 0,
+      },
+      {
+        type: 'chat.edit_queued_message',
+        text: 'x'.repeat(200_001),
+        queuedMessageRevision: 2,
+      },
+      {
+        type: 'chat.edit_queued_message',
+        text: 'Edited',
+        queuedMessageRevision: 2,
+        attachmentPaths: ['notes.md'],
+      },
+      {
+        type: 'chat.edit_queued_message',
+        text: 'Edited',
+        queuedMessageRevision: 2,
+        fileReferences: [],
+      },
+      { type: 'chat.set_queued_message_edit_lock', locked: 'yes' },
+      {
+        type: 'chat.set_queued_message_edit_lock',
+        locked: true,
+        queuedMessageRevision: 2,
+      },
+    ])
+      expect(
+        oneWindowInvocationAllowed('chat:command', queueEdit(command), all),
       ).toBe(false);
     // Run now and cancel are their queue channels, not chat commands.
     for (const command of [
@@ -8633,6 +8756,9 @@ describe('hosted delegation', () => {
   it("serves a Slack session's Orchestrator send only behind this computer's gate, as the verified Slack sender (CAN-7604)", async () => {
     // Gate off: refused before an entry or a tab exists.
     const off = await delegatedSession({}, 'slack');
+    // A first-party session hears no pushes, so it never subscribes (CAN-8072).
+    await settle(20);
+    expect(off.host.mainSubscriptions).toEqual([]);
     expect(await off.request('chat:command', [slackSend])).toMatchObject({
       outcome: 'rejected',
       reason: HOSTED_SLACK_REQUESTS_OFF_REFUSAL,
@@ -8770,7 +8896,18 @@ describe('hosted delegation', () => {
     expect(
       await slack.request('app-advisor:slack-turn-status', [status]),
     ).toEqual({ state: 'running', worktreeId: 'slack-entry-1' });
-    expect(slack.host.hostedChat.slackStatusReads).toEqual([status]);
+    const settledStatus = { ...status, userMessageId: 'slack-message-2' };
+    expect(
+      await slack.request('app-advisor:slack-turn-status', [settledStatus]),
+    ).toEqual({
+      state: 'completed',
+      worktreeId: 'slack-entry-1',
+      watchers: { armedThisTurn: true, pending: false },
+    });
+    expect(slack.host.hostedChat.slackStatusReads).toEqual([
+      status,
+      settledStatus,
+    ]);
     // The read went to the bridge once; the status never did.
     expect(slack.host.bridge.invokes).toEqual(['chat:get-transcript-page']);
     // The read started the bridge, yet a Slack session hears none of this

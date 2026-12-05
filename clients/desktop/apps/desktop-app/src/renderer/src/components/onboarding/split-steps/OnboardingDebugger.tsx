@@ -39,7 +39,7 @@ export function OnboardingDebugger({
       className="electron-no-drag fixed bottom-3 left-3 z-toast"
       data-testid="onboarding-debugger"
     >
-      <Surface variant="raised" padding="compact">
+      <Surface variant="elevated" corner="16" padding="compact">
         <div className="flex flex-col gap-2">
           <span className="text-xs font-medium fg-tertiary">
             Onboarding debugger

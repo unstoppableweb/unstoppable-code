@@ -3,7 +3,11 @@
  * by its ID alone (the Bot renderer's `select_chat`, a run's Go to chat).
  */
 import type { CoworkWorkEntryResolveChatResponse } from '@canopy/desktop-shared/types';
-import { BOT_PRIMARY_SCOPE_ID } from '@canopy/protocol/chat-targets';
+import {
+  APP_ADVISOR_PROJECT_ID,
+  BOT_PRIMARY_SCOPE_ID,
+} from '@canopy/protocol/chat-targets';
+import { botsExperimentOn } from '../../stores/chat/bot-write-admission';
 import { customBotIdForProject } from './bot-workspace';
 
 /**
@@ -23,10 +27,13 @@ export async function resolveChatOwner(
     projectId,
     chatId,
   });
+  // CAN-9022: while Bots is on, the Orchestrator's Primary scope also holds
+  // the tabs beside its Primary, an automation's own tab among them.
   if (
     owner.entryId !== null ||
     owner.archivedInEntryId !== null ||
-    customBotIdForProject(projectId) === null
+    (customBotIdForProject(projectId) === null &&
+      !(projectId === APP_ADVISOR_PROJECT_ID && botsExperimentOn()))
   )
     return owner;
   const scope = { projectId, worktreeId: BOT_PRIMARY_SCOPE_ID };

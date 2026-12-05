@@ -129,7 +129,7 @@ function StatTile({
   accent: string;
 }): JSX.Element {
   return (
-    <Surface variant="card" gap="item" padding="default">
+    <Surface variant="base" corner="16" gap="item" padding="default">
       <div className="flex items-center justify-between gap-3">
         <div className="text-xs font-medium fg-secondary">{label}</div>
         <ActivitySwatch size="summary" color={accent} />
@@ -353,12 +353,14 @@ export function TodayStatisticsPanel(): JSX.Element {
             observability.
           </p>
         </div>
-        <Surface variant="date-chip">
-          {new Date(todayWindow.start).toLocaleDateString(undefined, {
-            month: 'short',
-            day: 'numeric',
-            year: 'numeric',
-          })}
+        <Surface variant="base" corner="pill">
+          <span className="block px-3 py-1 text-xs fg-secondary">
+            {new Date(todayWindow.start).toLocaleDateString(undefined, {
+              month: 'short',
+              day: 'numeric',
+              year: 'numeric',
+            })}
+          </span>
         </Surface>
       </div>
 
@@ -367,7 +369,7 @@ export function TodayStatisticsPanel(): JSX.Element {
           {error}
         </Notice>
       ) : data === null ? (
-        <Surface variant="card" padding="roomy">
+        <Surface variant="base" corner="16" padding="roomy">
           <DelayedLoadingPlaceholder slowNote="Still loading today…">
             <CenteredLoadingSpinner />
           </DelayedLoadingPlaceholder>
@@ -404,7 +406,7 @@ export function TodayStatisticsPanel(): JSX.Element {
           </div>
 
           <div className="grid gap-4 lg:grid-cols-[280px_minmax(0,1fr)]">
-            <Surface variant="card" gap="group" padding="default">
+            <Surface variant="base" corner="16" gap="group" padding="default">
               <ActivityDonut gradient={gradient}>
                 <div>
                   <div className="text-2xl font-semibold fg-primary">
@@ -431,7 +433,7 @@ export function TodayStatisticsPanel(): JSX.Element {
               </div>
             </Surface>
 
-            <Surface variant="card" gap="group" padding="default">
+            <Surface variant="base" corner="16" gap="group" padding="default">
               <div className="flex flex-wrap items-center justify-between gap-3">
                 <Heading level={3} variant="title">
                   Detail Explorer
@@ -446,7 +448,7 @@ export function TodayStatisticsPanel(): JSX.Element {
               </div>
               <Stack gap="item">
                 {activeRows.length === 0 ? (
-                  <Surface variant="dashed" size="small">
+                  <Surface variant="dashed" corner="8">
                     <div className="px-4 py-8 text-center text-s fg-secondary">
                       Nothing recorded here today.
                     </div>

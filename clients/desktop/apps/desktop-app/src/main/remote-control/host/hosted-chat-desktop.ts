@@ -1,3 +1,4 @@
+import type { MessagingChannelId } from '@canopy/protocol/messaging-channels';
 import type { CanopyCallerDescriptor } from '@canopy/protocol/canopy-core';
 import type { CanopyQueryOptions } from '@canopy/core-runtime';
 import { resolveChatModelChangeHarness } from '@canopy/desktop-shared/lib/chat-model-selection';
@@ -37,7 +38,9 @@ import {
 } from './hosted-chat-dispatch';
 import {
   createHostedOrchestratorDesktop,
+  isConversationsChat,
   isSlackConversationsChat,
+  readConversationTurnStatus,
   readSlackTurnStatus,
   type HostedOrchestratorChatReads,
 } from './hosted-orchestrator-desktop';
@@ -103,6 +106,15 @@ export function createOrchestratorChatReads(
           options,
         );
       return legacyResult;
+    },
+    // Loaded on first use, as the auto-archiver's watcher check is.
+    watcherFacts: async ({ projectId, worktreeId, chatId, from, to }) => {
+      const { getAppAdvisorWatcherService } =
+        await import('../../app-advisor/watchers');
+      return getAppAdvisorWatcherService().chatDestinationFacts(
+        { projectId, worktreeId, chatId },
+        { from, ...(to === undefined ? {} : { to }) },
+      );
     },
   };
 }
@@ -269,25 +281,44 @@ export const dispatchHostedChatCommandOnDesktop = createHostedChatDispatcher({
   },
 });
 
+/** The `{ chatId, userMessageId }` a turn status read names. */
+function turnStatusRequest(request: unknown): {
+  readonly chatId: string;
+  readonly userMessageId: string;
+} {
+  const chatId: unknown = Reflect.get(Object(request), 'chatId');
+  const userMessageId: unknown = Reflect.get(Object(request), 'userMessageId');
+  if (typeof chatId !== 'string' || typeof userMessageId !== 'string')
+    throw new RpcPublicError('The turn status request was not valid.');
+  return { chatId, userMessageId };
+}
+
 /**
  * A Slack session's Orchestrator reads (CAN-7604). The hosted policy already
  * admitted the exact `{ chatId, userMessageId }` status request.
  */
 export const hostedSlackOrchestratorReads = {
   readsChat: isSlackConversationsChat,
-  turnStatus: (request: unknown): Promise<unknown> => {
-    const chatId: unknown = Reflect.get(Object(request), 'chatId');
-    const userMessageId: unknown = Reflect.get(
-      Object(request),
-      'userMessageId',
-    );
-    if (typeof chatId !== 'string' || typeof userMessageId !== 'string')
-      return Promise.reject(
-        new RpcPublicError('The turn status request was not valid.'),
-      );
-    return readSlackTurnStatus(orchestratorChatReads, {
-      chatId,
-      userMessageId,
-    });
-  },
+  turnStatus: async (request: unknown): Promise<unknown> =>
+    readSlackTurnStatus(orchestratorChatReads, turnStatusRequest(request)),
 };
+
+/**
+ * A later messaging channel session's Orchestrator reads (CAN-9004), held to
+ * that channel's own conversations entries and chats.
+ */
+export function hostedMessagingOrchestratorReads(channel: MessagingChannelId): {
+  readsChat(entryId: string, chatId: string): Promise<boolean>;
+  turnStatus(request: unknown): Promise<unknown>;
+} {
+  return {
+    readsChat: (entryId, chatId) =>
+      isConversationsChat(channel, entryId, chatId),
+    turnStatus: async (request) =>
+      readConversationTurnStatus(
+        channel,
+        orchestratorChatReads,
+        turnStatusRequest(request),
+      ),
+  };
+}

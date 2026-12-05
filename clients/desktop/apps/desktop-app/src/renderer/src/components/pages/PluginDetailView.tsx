@@ -470,7 +470,7 @@ export function PluginDetailView({
           onShare: (): void => {
             requestShare(
               {
-                title: 'Sign in to share plugins',
+                title: 'Log in to share plugins',
                 description:
                   'Connect your account to create a public plugin link.',
               },

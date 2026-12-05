@@ -40,6 +40,7 @@ import {
   APP_ADVISOR_PROJECT_ID,
   CODE_REVIEW_CHAT_PROJECT_ID,
   DEFAULT_CHAT_PROJECT_ID,
+  isWorkflowAssistantScopeId,
   PIPELINE_EDITOR_PROJECT_ID,
   PLAN_EXPLORE_CHAT_PROJECT_ID,
   SHARED_CONTAINER_VIEWER_PROJECT_ID,
@@ -50,6 +51,7 @@ import {
   APP_ADVISOR_BOT_ID,
   botIdForProjectId,
   isBotProjectId,
+  WORKFLOW_ASSISTANT_CHAT_ROOT_NAME,
   projectIdForCustomBotId,
   type BotId,
 } from '@canopy/protocol/chat-targets';
@@ -118,6 +120,49 @@ export function getPipelinePackagesDir(): string {
   return join(getDataDir(), 'pipeline-packages', 'v1');
 }
 
+/** Data keys for sealed workflow assistant storage, wrapped by OS secure storage. */
+export function getWorkflowVaultKeysFilePath(): string {
+  return join(getDataDir(), 'workflow-vault-keys-v1.bin');
+}
+
+/** Sealed map from workflows and drafts to their assistant chat scopes. */
+export function getWorkflowChatRegistryFilePath(): string {
+  return join(getDataDir(), 'workflow-chat-registry-v1.cwfenc');
+}
+
+/**
+ * Chat storage root for workflow assistant scopes (`wf-<uuid>`), whose files
+ * are sealed. It holds no other scope, so nothing that walks
+ * `workspaces/` or `app-workspaces/` meets one.
+ */
+export function getWorkflowAssistantChatsDir(): string {
+  return join(getDataDir(), WORKFLOW_ASSISTANT_CHAT_ROOT_NAME);
+}
+
+/**
+ * Sealed attachments of workflow assistant scopes, one folder per scope id,
+ * each file an opaque `<blobId>.cwfblob`.
+ */
+export function getWorkflowAssistantAttachmentsDir(): string {
+  return join(getDataDir(), 'workflow-assistant-attachments-v1');
+}
+
+/**
+ * The provider working folder of one workflow assistant scope (`wf-<uuid>`),
+ * created empty so a workflow turn runs in a folder of its own, never in the
+ * shared editor home.
+ */
+export function getWorkflowAssistantHomeDir(scopeId: string): string {
+  if (!isWorkflowAssistantScopeId(scopeId))
+    throw new Error('Not a workflow assistant scope id.');
+  return join(getWorkflowAssistantHomesDir(), scopeId);
+}
+
+/** The folder of every workflow assistant scope's provider home. */
+export function getWorkflowAssistantHomesDir(): string {
+  return join(getDataDir(), 'workflow-assistant-homes-v1');
+}
+
 /** `<data>/pipeline-data`: per-pipeline state and installed assets. */
 export function getPipelineDataRoot(): string {
   return join(getDataDir(), 'pipeline-data');
@@ -148,6 +193,11 @@ export function getPipelinePackageInstallStorePath(): string {
 /** `<data>/pipeline-install-intents/`, one record per unfinished install. */
 export function getPipelineInstallIntentsDir(): string {
   return join(getDataDir(), 'pipeline-install-intents');
+}
+
+/** `<data>/pipeline-upsert-intents-v1/`, sealed write-boundary upsert intents. */
+export function getPipelineUpsertIntentsDir(): string {
+  return join(getDataDir(), 'pipeline-upsert-intents-v1');
 }
 
 export function getPipelinePackageDismissalStorePath(): string {
@@ -325,8 +375,19 @@ export function getMigrationsFilePath(): string {
   return join(getDataDir(), 'migrations.json');
 }
 
-/** Global, rebuildable chat-title and transcript search index. */
+/**
+ * Rebuildable chat search index that excludes workflow assistant chats.
+ * Older releases write to {@link getLegacyChatSearchIndexPath}.
+ */
 export function getChatSearchIndexPath(): string {
+  return join(getDataDir(), 'derived', 'chat-search-v11.sqlite');
+}
+
+/**
+ * Older builds may have indexed workflow assistant chat text here.
+ * Startup deletes the index and its sidecars.
+ */
+export function getLegacyChatSearchIndexPath(): string {
   return join(getDataDir(), 'derived', 'chat-search.sqlite');
 }
 
@@ -1525,6 +1586,11 @@ export function getPipelineDefinitionReplaysFilePath(): string {
   return join(getDataDir(), 'pipeline-definition-replays.json');
 }
 
+/** Sealed verification sidecar beside `pipeline-definition-replays.json`. */
+export function getPipelineDefinitionReplaySidecarFilePath(): string {
+  return join(getDataDir(), 'pipeline-definition-replay-sidecar-v1.cwfenc');
+}
+
 export function getPipelineExecutionPluginRuntimeDir(
   executionsDir: string,
   executionId: string,
@@ -1878,6 +1944,19 @@ export function getAppAdvisorSlackConversationsFilePath(): string {
   return join(
     getAppManagedChatWorkspaceDir(APP_ADVISOR_PROJECT_ID),
     'slack-conversations.json',
+  );
+}
+
+/**
+ * The Orchestrator's conversations entries for every messaging channel after
+ * Slack (CAN-9039), versioned. A file of its own, so a desktop released
+ * before it, which rewrites `slack-conversations.json` from Slack's fields,
+ * never drops them.
+ */
+export function getAppAdvisorMessagingConversationsFilePath(): string {
+  return join(
+    getAppManagedChatWorkspaceDir(APP_ADVISOR_PROJECT_ID),
+    'messaging-conversations.json',
   );
 }
 
@@ -2349,4 +2428,9 @@ export function getWorkspaceScriptActionsPath(workspaceId: string): string {
 }
 export function getScriptAliasesPath(): string {
   return join(getDataDir(), 'script-aliases.json');
+}
+
+/** Sealed workflow audit sidecars, separate from plaintext observability. */
+export function getWorkflowAuditTranscriptsDir(): string {
+  return join(getWorkflowAssistantChatsDir(), 'audit-transcripts');
 }

@@ -12,7 +12,12 @@
  * listings and their quota per caller; a bounded number of those sessions stay
  * open, and a read whose session closes while opening reads in process. A
  * scope naming main's authority reaches the daemon naming the daemon's; one
- * naming another authority reads in process, where main refuses it.
+ * naming another authority reads in process, where main refuses it. Only
+ * main's own renderer window reads on the daemon, through its IPC caller or
+ * the renderer relay's main window surface: a remote device's bridge, an
+ * agent action, the relay's App Advisor surface, any other client,
+ * interface, principal or authority and a call without a caller read in
+ * process, even holding a daemon cursor (L1 test e).
  */
 import type * as CorePlatform from '@canopy/core-platform';
 
@@ -47,6 +52,9 @@ jest.mock('../w5-flip-gate', () => ({
 
 import { CanopyClientError } from '@canopy/core-client';
 import { canopyPermissionDeniedError } from '@canopy/core-runtime';
+import type { CanopyCallerDescriptor } from '@canopy/protocol/canopy-core';
+import { agentActionCaller } from '../../agent-actions/desktop-environment-port';
+import { remoteBridgeCaller } from '../../canopy-runtime/desktop-ipc-caller';
 import { markUnreachable } from '../../canopy-runtime/electron-daemon-connection';
 import { LOCAL_DESKTOP_AUTHORITY_ID } from '../../canopy-runtime/desktop-runtime-identity';
 import {
@@ -67,12 +75,24 @@ const mockGetInProcess = jest.fn(() => Promise.resolve(LOCAL_ITEM as never));
 
 const CALLER = {
   principalId: 'local-desktop-user',
-  clientInstanceId: 'window-1',
-  authorityId: 'local',
+  clientInstanceId: 'electron-web-contents:1',
+  authorityId: LOCAL_DESKTOP_AUTHORITY_ID,
   interfaceKind: 'desktop' as const,
   grants: ['core.workspace.read' as const],
 };
 const DAEMON_IDENTITY = /^electron-main:workspace-reads:[0-9a-f]{16}$/;
+/** The renderer relay's caller for the main window, as the relay dispatches it. */
+const RELAY_MAIN = {
+  principalId: 'local-desktop-renderer:main',
+  clientInstanceId: 'renderer-relay:00000000-0000-4000-8000-000000000003',
+  authorityId: LOCAL_DESKTOP_AUTHORITY_ID,
+  interfaceKind: 'desktop' as const,
+  grants: ['core.workspace.read' as const],
+};
+const RELAY_APP_ADVISOR = {
+  ...RELAY_MAIN,
+  principalId: 'local-desktop-renderer:app-advisor',
+};
 
 const list = (
   cursor?: string,
@@ -190,6 +210,114 @@ it.each<[string, () => void]>([
     await expect(list()).resolves.toEqual(LOCAL_PAGE);
     await expect(get()).resolves.toEqual(LOCAL_ITEM);
     expect(mockGet).not.toHaveBeenCalled();
+  },
+);
+
+it.each<[string, CanopyCallerDescriptor | undefined]>([
+  [
+    "a remote device's bridge",
+    remoteBridgeCaller({ controllerDeviceId: 'phone-1', bridgeId: 7 }, [
+      'core.workspace.read',
+    ]),
+  ],
+  [
+    'an agent action',
+    agentActionCaller(
+      { scope: { chatId: 'chat-1' } } as Parameters<
+        typeof agentActionCaller
+      >[0],
+      ['core.workspace.read'],
+    ),
+  ],
+  [
+    'a non-window client of the local principal',
+    { ...CALLER, clientInstanceId: 'electron-main:other' },
+  ],
+  ['a window client on another interface', { ...CALLER, interfaceKind: 'mcp' }],
+  ['another principal', { ...CALLER, principalId: 'another-principal' }],
+  [
+    'the local principal on another authority',
+    { ...CALLER, authorityId: 'another-authority' },
+  ],
+  [
+    'a relay surface of no main window',
+    { ...RELAY_MAIN, principalId: 'local-desktop-renderer:other' },
+  ],
+  [
+    "the relay's main surface on a window client id",
+    { ...RELAY_MAIN, clientInstanceId: 'electron-web-contents:3' },
+  ],
+  [
+    'the local principal on a relay client id',
+    { ...CALLER, clientInstanceId: RELAY_MAIN.clientInstanceId },
+  ],
+  ['no caller', undefined],
+])(
+  'serves %s in process for a list, a daemon cursor and a get, never asking the daemon',
+  async (_label, caller) => {
+    const daemon = daemonAnswers();
+    mockGet.mockResolvedValue({ client: daemon.client });
+    await expect(list()).resolves.toEqual(DAEMON_PAGE);
+    mockFilesContext.mockClear();
+    mockGet.mockClear();
+    daemon.query.mockClear();
+
+    await expect(
+      readWorkspaceListInDaemon({}, caller, false, mockList),
+    ).resolves.toEqual(LOCAL_PAGE);
+    await expect(
+      readWorkspaceListInDaemon(
+        { cursor: DAEMON_PAGE.nextCursor },
+        caller,
+        false,
+        mockList,
+      ),
+    ).resolves.toEqual(LOCAL_PAGE);
+    await expect(
+      readWorkspaceGetInDaemon({ workspaceId: 'ws' }, caller, false, () =>
+        mockGetInProcess(),
+      ),
+    ).resolves.toEqual(LOCAL_ITEM);
+    expect(mockFilesContext).not.toHaveBeenCalled();
+    expect(mockGet).not.toHaveBeenCalled();
+    expect(daemon.query).not.toHaveBeenCalled();
+    expect(mockList).toHaveBeenCalledTimes(2);
+    expect(mockGetInProcess).toHaveBeenCalledTimes(1);
+  },
+);
+
+it.each<[string, CanopyCallerDescriptor]>([
+  ["the relay's main window surface", RELAY_MAIN],
+  ["the relay's App Advisor window surface", RELAY_APP_ADVISOR],
+])(
+  'reads %s on the daemon: a list, its daemon cursor and a get',
+  async (_label, caller) => {
+    const daemon = daemonAnswers();
+    mockGet.mockResolvedValue({ client: daemon.client });
+
+    await expect(
+      readWorkspaceListInDaemon({}, caller, false, mockList),
+    ).resolves.toEqual(DAEMON_PAGE);
+    await expect(
+      readWorkspaceListInDaemon(
+        { cursor: DAEMON_PAGE.nextCursor },
+        caller,
+        false,
+        mockList,
+      ),
+    ).resolves.toEqual(DAEMON_PAGE);
+    await expect(
+      readWorkspaceGetInDaemon({ workspaceId: 'ws' }, caller, false, () =>
+        mockGetInProcess(),
+      ),
+    ).resolves.toEqual(DAEMON_ITEM);
+    expect(daemon.query.mock.calls.map(([name]) => name)).toEqual([
+      'core.workspace.list',
+      'core.workspace.list',
+      'core.workspace.get',
+    ]);
+    expect(mockList).not.toHaveBeenCalled();
+    expect(mockGetInProcess).not.toHaveBeenCalled();
   },
 );
 
@@ -340,7 +468,7 @@ describe("each of main's callers reads under its own daemon identity", () => {
   it('gives distinct callers distinct identities, and one caller the same one', async () => {
     const daemon = daemonAnswers();
     mockGet.mockResolvedValue({ client: daemon.client });
-    const other = { ...CALLER, clientInstanceId: 'window-2' };
+    const other = { ...CALLER, clientInstanceId: 'electron-web-contents:2' };
     await list();
     await list(undefined, false, other);
     await get();
@@ -368,7 +496,10 @@ describe("each of main's callers reads under its own daemon identity", () => {
     );
     const results = await Promise.all(
       Array.from({ length: 17 }, (_, index) =>
-        get(false, { ...CALLER, clientInstanceId: `window-${index}` }),
+        get(false, {
+          ...CALLER,
+          clientInstanceId: `electron-web-contents:${index}`,
+        }),
       ),
     );
     expect(results.filter((result) => result === DAEMON_ITEM)).toHaveLength(16);
@@ -383,7 +514,10 @@ describe("each of main's callers reads under its own daemon identity", () => {
     const daemon = daemonAnswers();
     mockGet.mockResolvedValue({ client: daemon.client });
     for (let index = 0; index <= 16; index++)
-      await get(false, { ...CALLER, clientInstanceId: `window-${index}` });
+      await get(false, {
+        ...CALLER,
+        clientInstanceId: `electron-web-contents:${index}`,
+      });
     const owners = mockGet.mock.calls.map(
       ([, signal]) => signal as AbortSignal,
     );
@@ -465,11 +599,11 @@ it('routes only list and get through the wrapped adapter, deciding the projectio
     'core.workspace.list',
   ]);
   await expect(
-    routed['core.workspace.get']({ workspaceId: 'ws' }, undefined),
+    routed['core.workspace.get']({ workspaceId: 'ws' }, { caller: CALLER }),
   ).resolves.toEqual(DAEMON_ITEM);
   legacy = true;
   await expect(
-    routed['core.workspace.get']({ workspaceId: 'ws' }, undefined),
+    routed['core.workspace.get']({ workspaceId: 'ws' }, { caller: CALLER }),
   ).resolves.toEqual(LOCAL_ITEM);
   expect(adapterGet).toHaveBeenCalledTimes(1);
 });

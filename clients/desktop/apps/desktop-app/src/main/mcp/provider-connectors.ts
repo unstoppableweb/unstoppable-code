@@ -133,7 +133,7 @@ export async function listClaudeProviderConnectors(): Promise<ProviderConnectorL
       provider: 'claude',
       connectors: [],
       unavailableReason: 'api-key-precedence',
-      detail: `${apiKeyVar} takes precedence over your claude.ai sign-in, so account connectors are disabled.`,
+      detail: `${apiKeyVar} takes precedence over your claude.ai login, so account connectors are disabled.`,
     };
   }
 

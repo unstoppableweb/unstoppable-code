@@ -10,6 +10,10 @@ import {
 import { trackSlowAction } from '../lib/slow-action-tracker';
 import { runRendererDeliveryBarriers } from '../lib/web-contents-send';
 import { refusePairedComputerIds } from './paired-computer-id-guard';
+import {
+  runWithWorkflowScopeAccess,
+  workflowScopeOfRequest,
+} from '../pipeline-editor/workflow-scope-access';
 
 const SLOW_ACTION_LABELS: Record<string, string> = {
   [IPC_CHANNELS.cursorConnectionConnect]: 'Connecting Cursor',
@@ -73,9 +77,16 @@ export function registerIpcHandler<Args extends unknown[], Result>(
     let settled: Promise<Result>;
     try {
       refusePairedComputerIds(channel, args);
-      settled = Promise.resolve(
-        runWithW5Caller(channel, () => handler(event, ...args)),
-      );
+      // CAN-8244 phase 01f1: a request naming a workflow assistant scope runs
+      // only for the scope's pinned owner.
+      const workflowScope = workflowScopeOfRequest(args[0]);
+      settled = workflowScope
+        ? runWithWorkflowScopeAccess(workflowScope, () =>
+            runWithW5Caller(channel, () => handler(event, ...args)),
+          )
+        : Promise.resolve(
+            runWithW5Caller(channel, () => handler(event, ...args)),
+          );
     } catch (error) {
       settled = Promise.reject(toIpcRejection(channel, error, true));
     }

@@ -122,8 +122,8 @@ function signInsOpen(): (string | null)[] {
 }
 
 const INSTALLS_AND_SIGNS_IN =
-  'Installs the Antigravity CLI · Sign in with your personal Google account';
-const SIGNS_IN = 'Sign in with your personal Google account';
+  'Installs the Antigravity CLI · Log in with your personal Google account';
+const SIGNS_IN = 'Log in with your personal Google account';
 const OWN_COPY: AntigravityRuntimeStatus = {
   supported: true,
   installed: true,

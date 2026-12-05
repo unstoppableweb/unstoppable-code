@@ -121,7 +121,7 @@ export function SettingsGroup({
   readonly disabled?: boolean;
 }): JSX.Element {
   return (
-    <Surface variant="group" className="min-w-0">
+    <Surface variant="subtle" className="min-w-0">
       <div
         aria-disabled={disabled || undefined}
         className={`flex min-w-0 flex-col divide-y px-4 *:py-3 ${disabled ? 'pointer-events-none opacity-50' : ''}`}
@@ -462,7 +462,7 @@ export function ConnectSection({
           description={
             <>
               Run these in your terminal, then run <InlineCode>/mcp</InlineCode>{' '}
-              in Claude Code and choose each server to sign in.
+              in Claude Code and choose each server to log in.
             </>
           }
         >
@@ -478,7 +478,7 @@ export function ConnectSection({
           name="Codex"
           description={
             <>
-              Run these in your terminal. Codex opens the sign-in page for each
+              Run these in your terminal. Codex opens the login page for each
               server; if it doesn’t, run{' '}
               <InlineCode>codex mcp login</InlineCode> with the server name.
             </>
@@ -507,7 +507,11 @@ export function ConnectSection({
             />
           }
         >
-          <Surface variant="inset" className="max-w-full overflow-hidden">
+          <Surface
+            variant="sunken"
+            corner="8"
+            className="max-w-full overflow-hidden"
+          >
             <CodeBlock
               data-testid="external-agents-cursor-snippet"
               variant="document"
@@ -528,7 +532,7 @@ export function ConnectSection({
           description={
             <>
               Add these entries to <InlineCode>opencode.json</InlineCode>, then
-              run each sign-in command in your terminal.
+              run each login command in your terminal.
             </>
           }
         >
@@ -546,7 +550,7 @@ export function ConnectSection({
           testId="external-agents-hermes"
           logo={<HermesLogo aria-hidden />}
           name="Hermes"
-          description="Run these in your terminal. Each adds the server, then opens its sign-in page."
+          description="Run these in your terminal. Each adds the server, then opens its login page."
         >
           <ServerCommands
             agent="hermes"
@@ -558,7 +562,7 @@ export function ConnectSection({
           testId="external-agents-openclaw"
           logo={<OpenClawLogo aria-hidden />}
           name="OpenClaw"
-          description="OpenClaw can’t sign in here yet: it doesn’t publish the client ID document this site requires. These commands add the servers so sign-in works once it does. Stop the OpenClaw Gateway before running them."
+          description="OpenClaw can’t log in here yet: it doesn’t publish the client ID document this site requires. These commands add the servers so login works once it does. Stop the OpenClaw Gateway before running them."
         >
           <ServerCommands
             agent="openclaw"
@@ -642,7 +646,7 @@ export function ConnectSection({
                 addresses.
               </li>
               <li>
-                The agent sends you to this site to sign in and choose what it
+                The agent sends you to this site to log in and choose what it
                 can do.
               </li>
               <li>The agent then appears on this page.</li>
@@ -709,7 +713,12 @@ function CommandBlock({
   return (
     <div className="flex min-w-0 flex-col gap-1" data-testid={testId}>
       {caption ? <span className="text-xs fg-tertiary">{caption}</span> : null}
-      <Surface variant="inset" padding="compact" className="min-w-0">
+      <Surface
+        variant="sunken"
+        corner="8"
+        padding="compact"
+        className="min-w-0"
+      >
         <div className="flex items-start gap-2">
           <CodeBlock
             variant="bare"

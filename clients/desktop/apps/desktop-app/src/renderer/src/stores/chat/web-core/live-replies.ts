@@ -63,6 +63,8 @@ export function applyLiveItem(
     return replies.map((reply) =>
       reply.finished ? reply : { ...reply, finished: true },
     );
+  // The web's mid-turn files refresh (revision 3); the reply does not change.
+  if (item.kind === 'files') return replies;
   const held = replies.find((reply) => reply.turnId === item.turnId);
   // A call comes again with its result; one for a turn not held is dropped.
   if (item.kind === 'tool') {

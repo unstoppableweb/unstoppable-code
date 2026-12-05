@@ -257,10 +257,10 @@ export const NOTICE_GALLERY_SECTIONS: readonly NoticeGallerySection[] = [
         title: 'Session expired, with one more issue',
         note: 'Offers Open settings instead for a manual credential.',
         intent: 'attention',
-        heading: 'Your sign-in has expired.',
-        message: 'Sign in again to continue.',
+        heading: 'Your login has expired.',
+        message: 'Log in again to continue.',
         aside: '1 more issue',
-        actions: [{ label: 'Sign in' }],
+        actions: [{ label: 'Log in' }],
       },
       {
         id: 'standing-runtime-defect',
@@ -597,7 +597,7 @@ export const NOTICE_GALLERY_SECTIONS: readonly NoticeGallerySection[] = [
       {
         id: 'no-billing-source-arrival-notice',
         title: 'No billing source: credits bought, no card',
-        note: 'Only for a chat that has no Using AI Credits card, such as a credits-only model without a provider sign-in.',
+        note: 'Only for a chat that has no Using AI Credits card, such as a credits-only model without a provider login.',
         intent: 'positive',
         heading: '16 AI Credits added.',
         message: 'Send your message now.',
@@ -812,7 +812,7 @@ export const NOTICE_GALLERY_SECTIONS: readonly NoticeGallerySection[] = [
       {
         id: 'routing-status-empty',
         title: 'AI Credits routing: empty wallet',
-        note: 'A known zero (or negative) balance with no org pool: the card never claims the session is paid with AI Credits. Only shows while a provider sign-in still carries the chat; signed out, the No billing source notice owns the slot.',
+        note: 'A known zero (or negative) balance with no org pool: the card never claims the session is paid with AI Credits. Only shows while a provider login still carries the chat; signed out, the No billing source notice owns the slot.',
         intent: 'neutral',
         icon: <CoinsIcon size={16} aria-hidden="true" />,
         heading: 'Using AI Credits',
@@ -1287,13 +1287,13 @@ export const NOTICE_GALLERY_SECTIONS: readonly NoticeGallerySection[] = [
       },
       {
         id: 'cloud-account-recovery',
-        title: 'Account: saved sign-in unreadable',
+        title: 'Account: saved login unreadable',
         note: 'The reset is destructive, so it stays secondary; the confirmation dialog carries the weight.',
         intent: 'attention',
-        heading: "Saved sign-in can't be read",
+        heading: "Saved login can't be read",
         message:
-          'Another copy of the app may have changed it. Reset it to sign in again.',
-        actions: [{ label: 'Reset saved sign-in' }],
+          'Another copy of the app may have changed it. Reset it to log in again.',
+        actions: [{ label: 'Reset saved login' }],
       },
       {
         id: 'split-preflight-blockers',

@@ -13,6 +13,7 @@ import { readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
 import { ipcMain, type IpcMainInvokeEvent } from 'electron';
 import { IPC_CHANNELS } from '@canopy/desktop-shared/types';
+import { z } from 'zod';
 import { CanopyOperationError } from '@canopy/core-runtime';
 import {
   CANOPY_INSTRUCTION_DEFINITIONS,
@@ -38,6 +39,9 @@ import {
   GATEWAY_URL,
   HARNESS_ACCOUNT_ID,
   HOSTED_URL,
+  IBM_BOB_MODEL_INFO_PATH,
+  IBM_BOB_URL,
+  SELF_HOSTED_BOB_URL,
   ORGANIZATION_ID,
   REFUSED_ORGANIZATION_ID,
   installModelGatewayHarness,
@@ -224,6 +228,9 @@ beforeAll(async () => {
   const { registerSettingsHandlers } = await import('../ipc/settings');
   runtime = await openDesktopCredentialRuntime();
   registerSettingsHandlers(runtime.settings);
+  const { registerLocalModelGatewayHandlers } =
+    await import('../ipc/local-model-gateway');
+  registerLocalModelGatewayHandlers();
 });
 
 afterAll(async () => {
@@ -333,6 +340,192 @@ describe('gateway key validation', () => {
       keyRequired,
     ]);
     expect(harness.modelRequests()).toBe(0);
+  });
+});
+
+describe('IBM Bob key validation', () => {
+  it.each<GatewayTarget>(['personal', 'device'])(
+    'lists a %s Bob gateway at /v1/model/info with only x-api-key, and never reads an edge refusal as a bad key',
+    async (target) => {
+      const organizationId = await harness.useTarget(target);
+      const rows: unknown[] = [];
+      for (const answer of ['models', 401, 'edge'] as const) {
+        harness.answerIbmBob(answer);
+        harness.resetRequests();
+        runtime.validations.length = 0;
+        const legacy = await validate({
+          organizationId,
+          baseUrl: IBM_BOB_URL,
+          apiKey: SECRET,
+        });
+        const sent = harness.requests.filter((request) =>
+          request.url.startsWith('https://api.us-east.bob.ibm.com/'),
+        );
+        rows.push({
+          answer,
+          legacy,
+          typed: runtime.validations.map((record) => record.settled),
+          sent: sent.map((request) => ({
+            url: request.url,
+            method: request.method,
+            authorization: request.headers.authorization ?? null,
+            apiKey: request.headers['x-api-key'] ?? null,
+            anthropicVersion: request.headers['anthropic-version'] ?? null,
+          })),
+        });
+      }
+      const request = {
+        url: `https://api.us-east.bob.ibm.com${IBM_BOB_MODEL_INFO_PATH}`,
+        method: 'GET',
+        authorization: null,
+        apiKey: SECRET,
+        anthropicVersion: null,
+      };
+      expect(rows).toEqual([
+        {
+          answer: 'models',
+          legacy: { resolved: { valid: true, error: null } },
+          typed: [{ result: { valid: true } }],
+          sent: [request],
+        },
+        {
+          answer: 401,
+          legacy: {
+            resolved: {
+              valid: false,
+              error: 'The gateway rejected this API key.',
+            },
+          },
+          typed: [{ result: { valid: false, errorKind: 'unauthorized' } }],
+          sent: [request],
+        },
+        {
+          answer: 'edge',
+          legacy: {
+            resolved: {
+              valid: false,
+              error: 'Unable to reach the AI gateway.',
+            },
+          },
+          typed: [{ result: { valid: false, errorKind: 'unreachable' } }],
+          sent: [request],
+        },
+      ]);
+      harness.answerIbmBob('models');
+    },
+  );
+});
+
+describe('self-hosted IBM Bob key save', () => {
+  it.each<GatewayTarget>(['personal', 'device'])(
+    'checks a %s key for a Bob gateway at its own URL at /v1/model/info with only x-api-key',
+    async (target) => {
+      const organizationId = await harness.useTarget(target);
+      harness.answerIbmBob('models');
+      harness.resetRequests();
+      const saved = await ipcSave({
+        organizationId,
+        baseUrl: SELF_HOSTED_BOB_URL,
+        apiKey: SECRET,
+        kind: 'ibm-bob',
+      });
+      const sent = harness.requests.filter((request) =>
+        request.url.startsWith('https://bob.example.test/'),
+      );
+      expect({
+        saved,
+        sent: sent.map((request) => ({
+          url: request.url,
+          authorization: request.headers.authorization ?? null,
+          apiKey: request.headers['x-api-key'] ?? null,
+        })),
+      }).toEqual({
+        saved: { resolved: { valid: true, error: null } },
+        sent: [
+          {
+            url: `${SELF_HOSTED_BOB_URL}/v1/model/info`,
+            authorization: null,
+            apiKey: SECRET,
+          },
+        ],
+      });
+    },
+  );
+});
+
+describe('self-hosted IBM Bob device gateway', () => {
+  it('keeps the Bob kind beside the device config and connects the Bob way', async () => {
+    await harness.useTarget('device');
+    await harness.enableDeviceGatewaySettings();
+    const invoke = (channel: string, ...args: unknown[]): unknown => {
+      const handler = handlers.get(channel);
+      if (!handler) throw new Error(`Missing ${channel} handler`);
+      return handler(event, ...args);
+    };
+    const before = z
+      .object({
+        organizationId: z.string(),
+        gateway: z.object({ revision: z.string() }),
+      })
+      .parse(await invoke(IPC_CHANNELS.localModelGatewayRead));
+    const updated = await invoke(IPC_CHANNELS.localModelGatewayUpdate, {
+      expectedOrganizationId: before.organizationId,
+      expectedRevision: before.gateway.revision,
+      baseUrl: SELF_HOSTED_BOB_URL,
+      kind: 'ibm-bob',
+    });
+    const after = z
+      .object({
+        gateway: z.record(z.string(), z.unknown()),
+        gatewayKind: z.unknown(),
+      })
+      .parse(await invoke(IPC_CHANNELS.localModelGatewayRead));
+    harness.answerIbmBob('models');
+    harness.resetRequests();
+    const connected = z
+      .object({ ok: z.literal(true), value: z.object({ status: z.string() }) })
+      .parse(
+        await invoke(IPC_CHANNELS.localModelGatewayConnect, {
+          expectedOrganizationId: before.organizationId,
+          baseUrl: SELF_HOSTED_BOB_URL,
+          kind: 'ibm-bob',
+          apiKey: SECRET,
+        }),
+      );
+    expect({
+      updated: z.object({ ok: z.boolean() }).parse(updated).ok,
+      kind: after.gatewayKind,
+      // The strict shared config never carries the kind.
+      configHasKind: 'kind' in after.gateway,
+      baseUrl: after.gateway.baseUrl,
+      connected: connected.value.status,
+      sent: harness.requests
+        .filter((request) =>
+          request.url.startsWith('https://bob.example.test/'),
+        )
+        .map((request) => request.url),
+    }).toEqual({
+      updated: true,
+      kind: 'ibm-bob',
+      configHasKind: false,
+      baseUrl: SELF_HOSTED_BOB_URL,
+      connected: 'connected',
+      // The connect's probe, then the key save's own, both the Bob way.
+      sent: [
+        `${SELF_HOSTED_BOB_URL}/v1/model/info`,
+        `${SELF_HOSTED_BOB_URL}/v1/model/info`,
+      ],
+    });
+    // Back to the shared device gateway; the new URL clears the kind.
+    const current = z
+      .object({ gateway: z.object({ revision: z.string() }) })
+      .parse(await invoke(IPC_CHANNELS.localModelGatewayRead));
+    await invoke(IPC_CHANNELS.localModelGatewayUpdate, {
+      expectedOrganizationId: before.organizationId,
+      expectedRevision: current.gateway.revision,
+      baseUrl: GATEWAY_URL,
+    });
+    expect(await localModelGatewayStore.readLocalModelGatewayKind()).toBeNull();
   });
 });
 

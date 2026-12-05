@@ -1,4 +1,5 @@
 import { isWatchDelegatesCompatibilityName } from '@canopy/desktop-shared/node/delegation/watch-delegates-tombstone';
+import { bindInMemoryAttachments } from '../pipeline-editor/workflow-turn-attachments';
 import {
   artifactRepublishRuntimeFields,
   unattendedPluginOptions,
@@ -46,6 +47,7 @@ import type {
 import {
   buildCodexProxyConfigObject,
   buildOrgGatewayCodexBaseUrl,
+  orgGatewayInferenceAdapterOption,
   buildProxyBaseUrl,
   resolveSessionAiCreditsAttribution,
   emitAiCreditsRoutingStatus,
@@ -853,6 +855,7 @@ async function resolveCodexAiCreditsRouting(
           };
         },
         stripCacheControl: entry.promptCachePassthrough === false,
+        ...orgGatewayInferenceAdapterOption(entry),
         onCredentialRejected: (status, credentialVersion) =>
           markOrgGatewayCredentialRejected(
             entry.organizationId ?? '',
@@ -1569,6 +1572,12 @@ export class CodexProvider implements AgentProvider {
     let destroyPromise: Promise<void> | undefined;
     const session: AgentSession = {
       sendMessage(text: string, sendOptions?: AgentSessionSendOptions): void {
+        // Refused before anything is queued: the turn names files it must read.
+        bindInMemoryAttachments(
+          opts.pipelineEditorRuntime?.workflowAttachments,
+          sendOptions?.userMessageId,
+          sendOptions?.inMemoryAttachments,
+        );
         clearIdleTimer();
         messageQueue.push({
           text,
@@ -3362,6 +3371,7 @@ export class CodexProvider implements AgentProvider {
           interfaceTools: opts.interfaceTools ?? [],
           isCodeReview,
           toolSchemaProfile,
+          scope: { projectId: opts.projectId, worktreeId: opts.worktreeId },
         });
         if (managedDelegation)
           dynamicTools.push(...managedDelegation.codexTools);
@@ -3414,6 +3424,7 @@ export class CodexProvider implements AgentProvider {
           chatId: opts.chatId,
           sessionKey: key,
           initialThreadId: getResumeThreadId() ?? initialThreadId,
+          ...(opts.nativeHistory ? { nativeHistory: opts.nativeHistory } : {}),
           ...(retainedExecutionUserMessageId
             ? {
                 initialExecutionUserMessageId: retainedExecutionUserMessageId,

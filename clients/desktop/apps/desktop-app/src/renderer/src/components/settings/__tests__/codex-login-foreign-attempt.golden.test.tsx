@@ -102,7 +102,7 @@ it('ignores another window’s attempt after its own start was refused', async (
   });
   await flush();
   expect(document.body.textContent).toContain(
-    'A Codex sign-in is already running on the computer. Try again when it finishes.',
+    'A Codex login is already running on the computer. Try again when it finishes.',
   );
   act(() => push(foreignWaiting));
   await flush();
@@ -172,7 +172,7 @@ it('opens only an OpenAI sign-in page from the other computer', async () => {
   await flush();
   expect(mockOpenLink).not.toHaveBeenCalled();
   expect(document.body.textContent).toContain(
-    "The other computer sent a sign-in page that isn't OpenAI's, so it wasn't opened.",
+    "The other computer sent a login page that isn't OpenAI's, so it wasn't opened.",
   );
 });
 

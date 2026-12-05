@@ -243,14 +243,14 @@ function ConnectedSetup({
     state.preview === null &&
     !state.busy;
   const errorMessage = preparationFailed
-    ? 'Couldn’t load repositories. Check your sign-in, then use Refresh repositories.'
+    ? 'Couldn’t load repositories. Check your login, then use Refresh repositories.'
     : state.error === 'Enter a project name.' ||
         state.error === 'Use at most 256 characters for the project name.'
       ? state.error
       : state.error || state.recoveryError || catalogError
         ? submitted
           ? 'Couldn’t update project setup. Try again.'
-          : 'Couldn’t load repositories or saved progress. Check your sign-in, then use Refresh repositories.'
+          : 'Couldn’t load repositories or saved progress. Check your login, then use Refresh repositories.'
         : null;
   const attemptKey =
     state.submitted?.request.creationKey ?? state.status?.creationKey;

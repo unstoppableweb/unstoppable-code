@@ -50,7 +50,10 @@ import {
   type WorkflowScheduleTarget,
   type WorkflowScheduleValues,
 } from '@canopy/protocol/pipelines';
-import { parseWorkspaceContext } from '@canopy/protocol/workspace-context';
+import {
+  parseWorkspaceContext,
+  serializeWorkspaceContext,
+} from '@canopy/protocol/workspace-context';
 import { getPipelineLocalMetadataFilePath } from '../lib/paths';
 import { workflowAuthorForAgentChat } from '../lib/workflow-provenance-author';
 
@@ -487,6 +490,184 @@ export function recordUserPipelineOwner(
   updateUserPipelineEntry(pipelineId, (entry) => ({ ...entry, owner }));
 }
 
+/**
+ * Confirms that stored owners written so far have reached disk: a write can
+ * become visible before its directory is flushed. Throws when the flush fails.
+ */
+export function confirmUserPipelineOwnersDurable(): void {
+  confirmPipelineLocalMetadataDurability();
+}
+
+function canonicalOwnerToken(owner: string): string | null {
+  const parsed = parseWorkspaceContext(owner);
+  return parsed ? serializeWorkspaceContext(parsed) : null;
+}
+
+export type DurableUserPipelineOwnerFailureReason =
+  | 'unreadable'
+  | 'invalid_owner'
+  | 'owner_conflict'
+  | 'write_failed';
+
+export type PrecommitUserPipelineOwnerResult =
+  | { readonly ok: true; readonly restore: () => void }
+  | {
+      readonly ok: false;
+      readonly reason: DurableUserPipelineOwnerFailureReason;
+      readonly message: string;
+    };
+
+export type ConfirmCommittedUserPipelineOwnerResult =
+  | { readonly ok: true }
+  | {
+      readonly ok: false;
+      readonly reason: DurableUserPipelineOwnerFailureReason;
+      readonly message: string;
+    };
+
+/**
+ * Durably stamps and flushes `PipelineLocalMetadata.owner` BEFORE a newly
+ * created user definition is exposed on disk (CAN-8244 phase 01h3). Refuses
+ * if metadata is unreadable, the owner token is invalid, or an existing
+ * entry already belongs to another owner.
+ */
+export function recordPrecommitUserPipelineOwnerDurable(
+  pipelineId: string,
+  owner: string,
+): PrecommitUserPipelineOwnerResult {
+  const normalizedOwner = canonicalOwnerToken(owner);
+  if (normalizedOwner === null) {
+    return {
+      ok: false,
+      reason: 'invalid_owner',
+      message: 'Invalid workflow owner context.',
+    };
+  }
+  const metadata = readMetadataFile();
+  if (metadata.unreadable === true) {
+    return {
+      ok: false,
+      reason: 'unreadable',
+      message: PIPELINE_METADATA_UNREADABLE_MESSAGE,
+    };
+  }
+  const key = userPipelineKey(pipelineId);
+  const previous = metadata.entries[key];
+  if (previous?.owner !== undefined && previous.owner !== normalizedOwner) {
+    return {
+      ok: false,
+      reason: 'owner_conflict',
+      message: 'The workflow already belongs to another owner.',
+    };
+  }
+  if (previous?.owner === normalizedOwner) {
+    return confirmRequiredMetadataWrite('unchanged')
+      ? { ok: true, restore: (): void => undefined }
+      : {
+          ok: false,
+          reason: 'write_failed',
+          message: 'The workflow owner could not be confirmed on disk.',
+        };
+  }
+  metadata.entries[key] = { ...previous, owner: normalizedOwner };
+  const outcome = metadataStore.write(metadata);
+  const restore = (): void => {
+    const current = readMetadataFile();
+    if (current.unreadable === true)
+      throw new Error(PIPELINE_METADATA_UNREADABLE_MESSAGE);
+    if (previous === undefined) delete current.entries[key];
+    else current.entries[key] = previous;
+    if (!confirmRequiredMetadataWrite(metadataStore.write(current)))
+      throw new Error('The previous workflow metadata could not be confirmed.');
+  };
+  if (confirmRequiredMetadataWrite(outcome)) return { ok: true, restore };
+  if (outcome === 'unflushed') {
+    try {
+      restore();
+    } catch {
+      // Best-effort undo when the flush already failed.
+    }
+  }
+  return {
+    ok: false,
+    reason: 'write_failed',
+    message: 'The workflow owner could not be recorded.',
+  };
+}
+
+/**
+ * Revision-independent durable owner confirmation for committed install and
+ * upsert recovery (CAN-8244 phase 01h3). Survives downgrades and older-build
+ * edits at newer revisions without overwriting a different existing owner.
+ */
+export function confirmCommittedUserPipelineOwnerDurable(
+  pipelineId: string,
+  owner: string,
+): ConfirmCommittedUserPipelineOwnerResult {
+  const normalizedOwner = canonicalOwnerToken(owner);
+  if (normalizedOwner === null) {
+    return {
+      ok: false,
+      reason: 'invalid_owner',
+      message: 'Invalid workflow owner context.',
+    };
+  }
+  const locked =
+    withStoredPipelineDefinitionLock<ConfirmCommittedUserPipelineOwnerResult>(
+      () => {
+        const metadata = readMetadataFile();
+        if (metadata.unreadable === true) {
+          return {
+            ok: true,
+            value: {
+              ok: false,
+              reason: 'unreadable',
+              message: PIPELINE_METADATA_UNREADABLE_MESSAGE,
+            },
+          };
+        }
+        const key = userPipelineKey(pipelineId);
+        const previous = metadata.entries[key];
+        if (
+          previous?.owner !== undefined &&
+          previous.owner !== normalizedOwner
+        ) {
+          return {
+            ok: true,
+            value: {
+              ok: false,
+              reason: 'owner_conflict',
+              message: 'The workflow already belongs to another owner.',
+            },
+          };
+        }
+        const outcome =
+          previous?.owner === normalizedOwner
+            ? 'unchanged'
+            : metadataStore.write({
+                ...metadata,
+                entries: {
+                  ...metadata.entries,
+                  [key]: { ...previous, owner: normalizedOwner },
+                },
+              });
+        return {
+          ok: true,
+          value: confirmRequiredMetadataWrite(outcome)
+            ? { ok: true }
+            : {
+                ok: false,
+                reason: 'write_failed',
+                message: 'The workflow owner could not be confirmed on disk.',
+              },
+        };
+      },
+    );
+  return locked.ok
+    ? locked.value
+    : { ok: false, reason: 'write_failed', message: locked.message };
+}
+
 export type UserPipelineMarkerWriteResult =
   | 'written'
   | 'unchanged'
@@ -730,18 +911,50 @@ const requiredMarker = new AsyncLocalStorage<{ write?: RequiredMarkerWrite }>();
 
 function prepareUserMarkerWrite(
   id: string,
+  owner?: string,
 ): ReturnType<NonNullable<StoredPipelineWriteOptions['prepare']>> {
+  const normalizedOwner =
+    owner === undefined ? undefined : canonicalOwnerToken(owner);
+  if (owner !== undefined && normalizedOwner === null) {
+    return {
+      ok: false,
+      reason: 'finalization_failed',
+      message: 'Invalid workflow owner context.',
+    };
+  }
   const metadata = readMetadataFile();
   const key = userPipelineKey(id);
   const entry = metadata.entries[key];
   if (metadata.unreadable !== true) {
-    metadata.entries[key] = { ...entry, markerWritePending: true };
-    const outcome =
-      entry?.markerWritePending === true
-        ? 'unchanged'
-        : metadataStore.write(metadata);
+    if (
+      normalizedOwner !== undefined &&
+      entry?.owner !== undefined &&
+      entry.owner !== normalizedOwner
+    ) {
+      return {
+        ok: false,
+        reason: 'finalization_failed',
+        message: 'The workflow already belongs to another owner.',
+      };
+    }
+    const stampedOwner =
+      normalizedOwner !== undefined &&
+      normalizedOwner !== null &&
+      entry?.owner === undefined
+        ? normalizedOwner
+        : undefined;
+    const unchanged =
+      entry?.markerWritePending === true && stampedOwner === undefined;
+    if (!unchanged) {
+      metadata.entries[key] = {
+        ...entry,
+        ...(stampedOwner === undefined ? {} : { owner: stampedOwner }),
+        markerWritePending: true,
+      };
+    }
+    const outcome = unchanged ? 'unchanged' : metadataStore.write(metadata);
     const restore = (): void => {
-      if (entry?.markerWritePending === true) return;
+      if (unchanged) return;
       const current = readMetadataFile();
       if (entry === undefined) delete current.entries[key];
       else current.entries[key] = entry;
@@ -812,7 +1025,12 @@ export function withRequiredUserPipelineMarker<T>(
     };
   };
   return requiredMarker.run(
-    { write: { prepare: prepareUserMarkerWrite, finalize } },
+    {
+      write: {
+        prepare: (id) => prepareUserMarkerWrite(id, owner),
+        finalize,
+      },
+    },
     run,
   );
 }

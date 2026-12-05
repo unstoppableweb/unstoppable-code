@@ -52,7 +52,7 @@ export function SplitInterruptedModal({
             : ''}
           .
         </p>
-        <Surface variant="group" size="small">
+        <Surface variant="subtle" corner="8">
           <p
             className="px-3 py-2 text-xs fg-secondary"
             data-testid="split-interrupted-resume-note"

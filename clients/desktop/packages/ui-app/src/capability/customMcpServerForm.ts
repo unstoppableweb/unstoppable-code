@@ -76,7 +76,7 @@ export function customMcpUrlProblem(value: string): string | null {
   }
   if (parsed.protocol !== 'https:') return HTTPS_URL_REQUIRED;
   if (parsed.username !== '' || parsed.password !== '')
-    return 'Remove the sign-in details from the URL. Add an access token instead.';
+    return 'Remove the login details from the URL. Add an access token instead.';
   const host = parsed.hostname
     .toLowerCase()
     .replace(/^\[|\]$/g, '')

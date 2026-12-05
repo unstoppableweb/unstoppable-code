@@ -10,7 +10,7 @@ const context = new AsyncLocalStorage<SignInWorkerContext>();
 
 export class SignInOutsideWorkerError extends Error {
   constructor(entry: string) {
-    super(`Provider sign-in runs through the local worker (${entry}).`);
+    super(`Provider login runs through the local worker (${entry}).`);
     this.name = 'SignInOutsideWorkerError';
   }
 }

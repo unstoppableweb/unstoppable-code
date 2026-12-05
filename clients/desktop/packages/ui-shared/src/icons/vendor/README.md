@@ -65,6 +65,7 @@ license at commit `8a1b2821bb768c484fe8da20c5e1838b6bf551a9` of
 
 | File                        | Mark                                             |
 | --------------------------- | ------------------------------------------------ |
+| `simple-icons/android.svg`  | Android (`AndroidPlatformIcon`)                  |
 | `simple-icons/apple.svg`    | Apple (`ApplePlatformIcon`)                      |
 | `simple-icons/deepseek.svg` | DeepSeek (`DeepSeekIcon`)                        |
 | `simple-icons/git.svg`      | Git (`GitIcon`), see attribution below           |
@@ -105,7 +106,7 @@ theme's ink. The source SVG's SHA-256 is
 `5b5d0cfd07cb79ba5d299d80b754e7c91d782dc1199811688dec67a0a11ba240`.
 Antigravity and Google are trademarks of Google LLC.
 
-Apple, DeepSeek, Git, Kimi, MiniMax, OpenRouter, Vercel, Z.ai, and Windows marks are trademarks of
+Android, Apple, DeepSeek, Git, Kimi, MiniMax, OpenRouter, Vercel, Z.ai, and Windows marks are trademarks of
 their respective owners. Canopy uses them only to refer to those products and
 platforms; their use does not imply endorsement.
 

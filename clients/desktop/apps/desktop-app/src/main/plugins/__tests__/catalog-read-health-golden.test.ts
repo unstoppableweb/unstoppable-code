@@ -13131,3 +13131,160 @@ describe('Codex-official install status is read only from the listing the row wa
     });
   });
 });
+
+describe('another app copy registered the curated marketplace with Claude (CAN-9086)', () => {
+  const curatedName = curatedSync.getCuratedPluginMarketplaceName();
+  let copyRoot: string;
+
+  function writeCopyManifest(manifest: Record<string, unknown>): void {
+    fs.mkdirSync(path.join(copyRoot, '.claude-plugin'), { recursive: true });
+    write(
+      {
+        name: curatedName,
+        plugins: [{ name: 'p', source: './p' }],
+        ...manifest,
+      },
+      path.join(copyRoot, '.claude-plugin', 'marketplace.json'),
+    );
+  }
+
+  beforeEach(() => {
+    copyRoot = path.join(root, 'other-copy', 'curated-plugins', 'marketplace');
+    fs.mkdirSync(path.join(copyRoot, 'p', '.claude-plugin'), {
+      recursive: true,
+    });
+    write(
+      { name: 'p', description: 'Curated plugin' },
+      path.join(copyRoot, 'p', '.claude-plugin', 'plugin.json'),
+    );
+    fs.mkdirSync(path.join(root, 'plugins'));
+    write(
+      {
+        [curatedName]: {
+          source: { source: 'directory', path: copyRoot },
+          installLocation: copyRoot,
+          lastUpdated: 'stamp',
+        },
+      },
+      path.join(root, 'plugins', 'known_marketplaces.json'),
+    );
+    jest.mocked(listCodexPlugins).mockResolvedValue({
+      marketplaces: [],
+      marketplaceLoadErrors: [],
+      featuredPluginIds: [],
+    });
+    jest
+      .mocked(addCodexMarketplace)
+      .mockResolvedValue({ accepted: false, error: 'not supported' });
+    jest
+      .mocked(runClaudeCliProcessOffMain)
+      .mockResolvedValue({ stdout: '', stderr: '' });
+  });
+
+  function claudeClaimants(): string[] {
+    const current = readPluginCatalogHealth();
+    if (current.state !== 'valid') throw new Error('expected valid catalog');
+    return current.data.marketplaces
+      .filter(
+        (marketplace) =>
+          marketplace.providerStatus.claude.marketplaceName === curatedName,
+      )
+      .map((marketplace) => marketplace.id);
+  }
+
+  const generated = {
+    owner: { name: 'Another Copy' },
+    metadata: { description: 'Curated plugins synced from another copy.' },
+  };
+
+  test('folds the registration into the curated marketplace instead of a second row', async () => {
+    writeCopyManifest(generated);
+    expect((await refreshMarketplaces()).success).toBe(true);
+    expect(claudeClaimants()).toEqual([]);
+  });
+
+  test('drops a row an earlier refresh listed for the registration', async () => {
+    writeCopyManifest({});
+    expect((await refreshMarketplaces()).success).toBe(true);
+    expect(claudeClaimants()).toEqual([curatedName]);
+    writeCopyManifest(generated);
+    expect(
+      (await refreshMarketplaces(undefined, { providerUpdates: 'always' }))
+        .success,
+    ).toBe(true);
+    expect(claudeClaimants()).toEqual([]);
+  });
+
+  test('keeps a same-named marketplace with a different manifest as its own row', async () => {
+    writeCopyManifest({ owner: 'someone else' });
+    expect((await refreshMarketplaces()).success).toBe(true);
+    expect(claudeClaimants()).toEqual([curatedName]);
+  });
+
+  test('an unresolved owner leaves the other rows readable and blocks changes to its own row', async () => {
+    const { installedItemService } =
+      await import('../../installed-items/installed-item-service');
+    const base = healthy();
+    const [row] = base.marketplaces;
+    const claimant = (id: string): PluginsCache['marketplaces'][number] => ({
+      ...row,
+      id,
+      name: id,
+      sourceUrl: `https://github.com/owner/${id}`,
+      providerStatus: {
+        ...row.providerStatus,
+        claude: { ...row.providerStatus.claude, marketplaceName: curatedName },
+      },
+      plugins: row.plugins.map((plugin) => ({
+        ...plugin,
+        name: 'q',
+        marketplaceId: id,
+        facets: {
+          claude: plugin.facets.claude && {
+            ...plugin.facets.claude,
+            name: 'q',
+          },
+        },
+      })),
+    });
+    write({
+      ...base,
+      marketplaces: [row, claimant('a'), claimant('b')],
+    });
+    write(
+      {
+        version: 2,
+        plugins: {
+          'p@m': [{ scope: 'user', installPath: pluginPath }],
+          [`q@${curatedName}`]: [{ scope: 'user', installPath: pluginPath }],
+        },
+      },
+      path.join(root, 'plugins', 'installed_plugins.json'),
+    );
+    write({ enabledPlugins: {} }, path.join(root, 'settings.json'));
+
+    const listed = await installedItemService.listStatus();
+    const item = (
+      marketplaceId: string,
+      pluginName: string,
+    ): (typeof listed.items)[number] | undefined =>
+      listed.items.find(
+        (entry) =>
+          entry.target.kind === 'plugin' &&
+          entry.target.marketplaceId === marketplaceId &&
+          entry.target.pluginName === pluginName,
+      );
+    expect(item('m', 'p')).toMatchObject({
+      status: 'available',
+      removable: true,
+    });
+    expect(item('a', 'q')).toMatchObject({ removable: false });
+
+    await expect(
+      installedItemService.setStatus({
+        target: { kind: 'plugin', marketplaceId: 'a', pluginName: 'q' },
+        status: 'disabled',
+      }),
+    ).rejects.toThrow('Claude marketplace identity is ambiguous');
+  });
+});

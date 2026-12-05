@@ -28,6 +28,7 @@ import {
 import { parseAnsweredQuestions } from './answered-questions';
 import { readToolAuthRecoveryFailures } from './tool-auth-recovery';
 import type { DisplayBlock, DisplayMessage } from './types';
+import { rendersNothing } from './work-card-stack';
 
 type ToolUseBlock = Extract<DisplayBlock, { type: 'tool_use' }>;
 type ThinkingBlock = Extract<DisplayBlock, { type: 'thinking' }>;
@@ -216,11 +217,16 @@ function splitAtBreaks(
     return cached.pieces;
   const isBreak = (block: DisplayBlock): boolean =>
     cleanBlockRole(block, keepsOwnRow) === 'break';
+  // A block that renders nothing (blank text, an empty thought) stays in the
+  // piece before it, so it never splits one row in two: two work cards with
+  // only blank text between them stack as they do outside a turn (CAN-9092).
   const starts: number[] = [];
+  let pieceIsBreak = false;
   message.blocks.forEach((block, index) => {
-    if (index === 0 || isBreak(block) !== isBreak(message.blocks[index - 1])) {
-      starts.push(index);
-    }
+    if (index > 0 && rendersNothing(block)) return;
+    const blockIsBreak = isBreak(block);
+    if (index === 0 || blockIsBreak !== pieceIsBreak) starts.push(index);
+    pieceIsBreak = blockIsBreak;
   });
   const pieces =
     starts.length < 2

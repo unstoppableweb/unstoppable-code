@@ -193,6 +193,7 @@ import {
   PIPELINE_OPEN_DESCRIPTION,
   PIPELINE_SAVE_DESCRIPTION,
   PIPELINE_SET_YAML_DESCRIPTION,
+  WORKFLOW_ATTACHMENT_READ_DESCRIPTION,
   askUserQuestionJsonSchema as pipelineEditorAskUserQuestionJsonSchema,
   automationCreateJsonSchema,
   automationGetJsonSchema,
@@ -202,6 +203,7 @@ import {
   pipelineGetActionDefinitionJsonSchema,
   pipelineOpenJsonSchema,
   pipelineSetYamlJsonSchema,
+  workflowAttachmentReadJsonSchema,
 } from '../pipeline-editor/definitions';
 import type { CanopyWorktreeSessionRoute } from './canopy-tool-router';
 
@@ -705,6 +707,10 @@ export const PIPELINE_EDITOR_TERMINAL_TOOL_DEFINITIONS: Readonly<
     description: LOAD_DEFERRED_TOOLS_DESCRIPTION,
     inputSchema: loadDeferredToolsJsonSchema,
   },
+  workflow_attachment_read: {
+    description: WORKFLOW_ATTACHMENT_READ_DESCRIPTION,
+    inputSchema: workflowAttachmentReadJsonSchema,
+  },
 };
 
 export const PIPELINE_EDITOR_TERMINAL_MCP_TOOLS =
@@ -875,6 +881,7 @@ export function getCanopyRouteTools(
               isPipelineEditorToolAdvertised(
                 tool.canonicalKey,
                 route.interfaceTools,
+                route,
               ),
             )
         : getClaudeCanopyToolsForSurface(effectiveSurface);

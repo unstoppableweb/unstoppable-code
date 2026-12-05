@@ -103,11 +103,13 @@ export function setMcpHttpAuthPreference(
 }
 
 /** Definition and chat preferences retain precedence over an index default. */
-export function getMcpHttpAuthDefault(
-  definition: McpServerDefinitionData,
+export function getMcpHttpAuthDefault<
+  Handler extends McpHttpAuthHandler | null,
+>(
+  definition: Pick<McpServerDefinitionData, 'httpAuthHandler'>,
   entry: Pick<McpServerIndexEntry, 'scope' | 'authHandler'> | undefined,
-  globalHandler: McpHttpAuthHandler,
-): McpHttpAuthHandler {
+  globalHandler: Handler,
+): McpHttpAuthHandler | Handler {
   return (
     definition.httpAuthHandler ??
     entry?.authHandler ??

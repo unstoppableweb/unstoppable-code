@@ -250,7 +250,7 @@ describe('Needs you member setup flow (CAN-8460)', () => {
     expect(container.textContent).not.toContain('Gone connector');
     expect(
       Array.from(container.querySelectorAll('button')).filter(
-        (button) => button.textContent === 'Sign in',
+        (button) => button.textContent === 'Log in',
       ),
     ).toHaveLength(1);
     const connect = Array.from(container.querySelectorAll('button')).find(
@@ -476,7 +476,7 @@ describe('Needs you member setup flow (CAN-8460)', () => {
     };
     await render();
     const signIns = Array.from(container.querySelectorAll('button')).filter(
-      (button) => button.textContent === 'Sign in',
+      (button) => button.textContent === 'Log in',
     );
     // The tracker account the server refuses offers no Sign in; the other
     // connector's expired account keeps its own.
@@ -776,7 +776,7 @@ describe('Needs you member setup flow (CAN-8460)', () => {
     await settle();
     await settle();
     expect(container.textContent).toContain(
-      'Tracker isn’t on yet. Couldn’t turn it on in 1 project. Your account needs attention first: open it to sign in or turn it on.',
+      'Tracker isn’t on yet. Couldn’t turn it on in 1 project. Your account needs attention first: open it to log in or turn it on.',
     );
 
     // Signing out stops the run and asks the member to sign in again.
@@ -799,7 +799,7 @@ describe('Needs you member setup flow (CAN-8460)', () => {
     await settle();
     await settle();
     expect(container.textContent).toContain(
-      'Tracker isn’t on yet. Stopped because you signed out. Sign in again to finish.',
+      'Tracker isn’t on yet. Stopped because you signed out. Log in again to finish.',
     );
 
     // An account removed meanwhile asks to connect it again, not to sign in.
@@ -886,7 +886,7 @@ describe('Needs you member setup flow (CAN-8460)', () => {
     host = { ...host, canSignIn: (): boolean => false };
     await render();
     const signIn = Array.from(container.querySelectorAll('button')).find(
-      (button) => button.textContent === 'Sign in',
+      (button) => button.textContent === 'Log in',
     );
     expect(signIn?.disabled).toBe(true);
   });

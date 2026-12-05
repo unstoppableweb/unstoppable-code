@@ -55,8 +55,8 @@ export function OrganizationAiGatewaySection({
     const read = personal
       ? client
           .read('account.settings.ai-gateway.read', {})
-          .then(({ gateway, useInCloudChats }) =>
-            personalGatewayEditorConfig(gateway, useInCloudChats),
+          .then(({ gateway, useInCloudChats, gatewayKind }) =>
+            personalGatewayEditorConfig(gateway, useInCloudChats, gatewayKind),
           )
       : getOrganizationConfig(client, detail.id).then(
           organizationGatewayEditorConfig,

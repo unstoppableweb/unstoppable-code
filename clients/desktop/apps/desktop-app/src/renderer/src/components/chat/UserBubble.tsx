@@ -20,10 +20,11 @@ import {
   useChatMessageContextMenu,
   WakeTurnBoundary,
   watcherFiredPresentation,
+  AgentSentStampLine,
+  useIsPhone,
 } from '@canopy/ui-shared/components';
 import {
-  AgentSentTitle,
-  useAgentSentBotTint,
+  AgentSentFromLine,
   useAgentSentReceivingContext,
   type AgentSentReceivingContext,
 } from '@canopy/ui-shared';
@@ -40,6 +41,9 @@ import { ChatBlockRenderer } from './ChatBlockRenderer';
 import { CollapsibleUserMessageContent } from './CollapsibleUserMessageContent';
 import { MemoryUsedButton } from './MemoryUsedDialog';
 import { MessageImages } from './MessageImages';
+import { WorkflowMessageAttachments } from './WorkflowMessageAttachments';
+import { ChatMarkdownFileTargetContext } from './chat-markdown-file-target';
+import { PIPELINE_EDITOR_PROJECT_ID } from '@canopy/desktop-shared/types';
 import { CloudMessageMedia } from './CloudMessageMedia';
 import { hasCloudAttachments } from '@/cloud-chats/cloud-message-attachments';
 import { MutedUserBubblesContext } from './muted-user-bubbles-context';
@@ -85,14 +89,19 @@ export const UserBubble = memo(function UserBubble({
   onJumpToMessage,
 }: UserBubbleProps): JSX.Element {
   const receivingContext = useAgentSentReceivingContext(explicitContext);
+  const isPhone = useIsPhone();
   const [resetDialogOpen, setResetDialogOpen] = useState(false);
   const mutedBubble = useContext(MutedUserBubblesContext);
   const legacySearch = useContext(LegacyTranscriptSearchContext);
   // Everything sent with the message is a tile inside the bubble. A cloud
   // chat's attachments are the shared message media's (CAN-6775).
   const cloudAttachments = hasCloudAttachments(message.attachmentPaths);
+  const fileTarget = useContext(ChatMarkdownFileTargetContext);
+  const isWorkflow =
+    fileTarget?.projectId === PIPELINE_EDITOR_PROJECT_ID &&
+    fileTarget.worktreeId.startsWith('wf-');
   const attachments = useSentAttachments(
-    cloudAttachments ? undefined : message.attachmentPaths,
+    cloudAttachments || isWorkflow ? undefined : message.attachmentPaths,
   );
   const hasBody = message.blocks.some(
     (block) => block.type !== 'text' || block.text.trim() !== '',
@@ -117,7 +126,6 @@ export const UserBubble = memo(function UserBubble({
   // text, so text-derived presentation never applies to it: its trusted
   // sender marker always shows.
   const agentSent = message.agentSent;
-  const botTint = useAgentSentBotTint(agentSent);
   // A Bot-started task's result posted into this Bot chat (CAN-8875) reads
   // in full, like a reply.
   const isTaskResult = isBotTaskResultMessageId(message.id);
@@ -238,6 +246,102 @@ export const UserBubble = memo(function UserBubble({
     <SteeringTitle />
   ) : undefined;
   const watcher = message.agentSent ? undefined : message.watcherFired;
+  const bubble = (
+    <SharedUserBubble
+      copyText={copyText}
+      onRevert={handleRevertClick}
+      onNavigate={onJumpToMessage}
+      contextMenu={contextMenuTarget}
+      actionsOnCorner={true}
+      footer={
+        appliedMemory?.facts.length === 0 ? (
+          <MemoryUsedButton memory={appliedMemory} />
+        ) : undefined
+      }
+      footerGap="inline"
+      variant={
+        watcher
+          ? 'transcript-row'
+          : message.watcherFired || steeringRequest?.variant === 'info'
+            ? 'info'
+            : message.agentSent
+              ? 'muted'
+              : mutedBubble || isAutoResume
+                ? 'muted'
+                : 'default'
+      }
+      header={
+        // Plain messages keep an undefined header so the bubble can skip.
+        // An agent-sent message has no text-derived presentation; its
+        // sender shows on the line above, so the bubble's title row only
+        // carries the steering state.
+        watcher ? undefined : message.agentSent ? (
+          isSteering ? (
+            <SteeringTitle />
+          ) : undefined
+        ) : (
+          statusHeader
+        )
+      }
+      media={
+        cloudAttachments && message.attachmentPaths !== undefined ? (
+          <CloudMessageMedia
+            attachmentPaths={message.attachmentPaths}
+            alone={!hasBody}
+          />
+        ) : isWorkflow && originChatTabId && message.attachmentPaths?.length ? (
+          <WorkflowMessageAttachments
+            worktreeId={fileTarget.worktreeId}
+            chatId={originChatTabId}
+            messageId={message.id}
+            paths={message.attachmentPaths}
+            alone={!hasBody}
+          />
+        ) : attachments.length > 0 ? (
+          <MessageImages attachments={attachments} alone={!hasBody} />
+        ) : null
+      }
+    >
+      <div data-chat-message-id={message.id}>
+        {watcher ? (
+          <WakeTurnBoundary
+            watcher={watcher}
+            followUp={
+              watcherFiredPresentation(copyText, 'block', watcher)?.text
+            }
+            timestamp={message.timestamp}
+            forceOpen={forceExpanded || legacySearch}
+          />
+        ) : (
+          <CollapsibleUserMessageContent
+            forceExpanded={forceExpanded || isTaskResult}
+            measurementKey={message.id}
+          >
+            {message.blocks.map((block, i) => (
+              <ChatBlockRenderer
+                key={i}
+                block={
+                  block.type !== 'text'
+                    ? block
+                    : steeringRequest?.textBlockIndex === i
+                      ? { ...block, text: steeringRequest.text }
+                      : attachedSubagentReference?.firstTextBlockIndex === i
+                        ? { ...block, text: attachedSubagentReference.body }
+                        : block
+                }
+                invocableMentionIndex={invocableMentionIndex}
+                filePathMentionIndex={filePathMentionIndex}
+                pluginMentionIndex={pluginMentionIndex}
+                originChatTabId={originChatTabId}
+                preserveLineBreaks
+              />
+            ))}
+          </CollapsibleUserMessageContent>
+        )}
+      </div>
+      {message.cancelled ? <UserBubbleCancelledNote /> : null}
+    </SharedUserBubble>
+  );
 
   return (
     <>
@@ -267,94 +371,28 @@ export const UserBubble = memo(function UserBubble({
           </div>
         </TranscriptEventRow>
       ) : null}
-      <SharedUserBubble
-        copyText={copyText}
-        onRevert={handleRevertClick}
-        onNavigate={onJumpToMessage}
-        contextMenu={contextMenuTarget}
-        actionsOnCorner={true}
-        footer={
-          appliedMemory?.facts.length === 0 ? (
-            <MemoryUsedButton memory={appliedMemory} />
-          ) : undefined
-        }
-        footerGap="inline"
-        variant={
-          watcher
-            ? 'transcript-row'
-            : message.watcherFired || steeringRequest?.variant === 'info'
-              ? 'info'
-              : botTint
-                ? 'bot'
-                : mutedBubble || isAutoResume
-                  ? 'muted'
-                  : 'default'
-        }
-        botColor={botTint}
-        header={
-          // Plain messages keep an undefined header so the bubble can skip.
-          // An agent-sent message has no text-derived presentation, so its
-          // title row carries the steering state itself.
-          watcher ? undefined : message.agentSent ? (
-            <AgentSentTitle
-              agentSent={message.agentSent}
-              receivingContext={receivingContext}
-              steering={isSteering}
-            />
-          ) : (
-            statusHeader
-          )
-        }
-        media={
-          cloudAttachments && message.attachmentPaths !== undefined ? (
-            <CloudMessageMedia
-              attachmentPaths={message.attachmentPaths}
-              alone={!hasBody}
-            />
-          ) : attachments.length > 0 ? (
-            <MessageImages attachments={attachments} alone={!hasBody} />
-          ) : null
-        }
-      >
-        <div data-chat-message-id={message.id}>
-          {watcher ? (
-            <WakeTurnBoundary
-              watcher={watcher}
-              followUp={
-                watcherFiredPresentation(copyText, 'block', watcher)?.text
-              }
-              timestamp={message.timestamp}
-              forceOpen={forceExpanded || legacySearch}
-            />
-          ) : (
-            <CollapsibleUserMessageContent
-              forceExpanded={forceExpanded || isTaskResult}
-              measurementKey={message.id}
-            >
-              {message.blocks.map((block, i) => (
-                <ChatBlockRenderer
-                  key={i}
-                  block={
-                    block.type !== 'text'
-                      ? block
-                      : steeringRequest?.textBlockIndex === i
-                        ? { ...block, text: steeringRequest.text }
-                        : attachedSubagentReference?.firstTextBlockIndex === i
-                          ? { ...block, text: attachedSubagentReference.body }
-                          : block
-                  }
-                  invocableMentionIndex={invocableMentionIndex}
-                  filePathMentionIndex={filePathMentionIndex}
-                  pluginMentionIndex={pluginMentionIndex}
-                  originChatTabId={originChatTabId}
-                  preserveLineBreaks
-                />
-              ))}
-            </CollapsibleUserMessageContent>
-          )}
+      {agentSent ? (
+        // Each agent-sent message names its own sender on the line above its
+        // bubble, so folding a turn never hides a visible message's line, and
+        // has its own time line under it: it starts no turn here, so it has
+        // no turn footer. The three rows share one box so they move as one
+        // object: on the phone tier the box right-aligns them together with
+        // the bubble's own fit-content wrapper. Its 8px gap is the turn
+        // column's, which the time line already relies on.
+        <div
+          data-testid="agent-sent-message"
+          className={`flex min-w-0 flex-col gap-2${isPhone ? ' items-end' : ''}`}
+        >
+          <AgentSentFromLine
+            agentSent={agentSent}
+            receivingContext={receivingContext}
+          />
+          {bubble}
+          <AgentSentStampLine timestamp={message.timestamp} />
         </div>
-        {message.cancelled ? <UserBubbleCancelledNote /> : null}
-      </SharedUserBubble>
+      ) : (
+        bubble
+      )}
       {contextMenu}
       {resetDialogOpen && (
         <ResetToPointDialog

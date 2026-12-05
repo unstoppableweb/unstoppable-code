@@ -78,6 +78,7 @@ export function createWorkerScriptAdapter(
         return reads.readScriptRunsInDaemon(
           'get',
           params.scope,
+          context.caller,
           (session) =>
             session.query('worker.script.execution.get', params, {
               signal: context.signal,
@@ -94,6 +95,7 @@ export function createWorkerScriptAdapter(
         return reads.readScriptRunsInDaemon(
           'list',
           params.scope,
+          context.caller,
           (session) =>
             session.query('worker.script.execution.list', params, {
               signal: context.signal,
@@ -112,6 +114,7 @@ export function createWorkerScriptAdapter(
         return reads.readScriptRunsInDaemon(
           'groupMembers',
           params.scope,
+          context.caller,
           (session) =>
             session.query('worker.script.execution.groupMembers', params, {
               signal: context.signal,
@@ -162,6 +165,7 @@ export function createWorkerScriptAdapter(
           const writes = await import('../lib/daemon-script-write-route');
           return writes.clearScriptRunInDaemon(
             params,
+            context.caller,
             writes.forwardedClearKey(
               context.caller.principalId,
               context.metadata.idempotencyKey ?? randomUUID(),

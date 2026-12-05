@@ -203,9 +203,7 @@ export function McpServersSectionBody({
             const connectLabel =
               authConnectLabel !== undefined
                 ? (server.connectActionLabel ??
-                  (server.authStatus === 'error'
-                    ? authConnectLabel
-                    : 'Sign in'))
+                  (server.authStatus === 'error' ? authConnectLabel : 'Log in'))
                 : requirementUnknown
                   ? (server.connectLabel ?? 'Connect')
                   : undefined;
@@ -342,7 +340,7 @@ export function McpServersSectionBody({
                           type="button"
                           variant="secondary"
                           size="compact"
-                          aria-label={`Cancel ${server.displayName} sign-in`}
+                          aria-label={`Cancel ${server.displayName} login`}
                           data-testid="mcp-servers-card-sign-in-cancel"
                           onClick={(): void => onCancelSignIn(server)}
                         >
@@ -363,14 +361,14 @@ export function McpServersSectionBody({
                           loadingLabel={
                             requirementUnknown
                               ? 'Connecting…'
-                              : 'Opening sign-in…'
+                              : 'Opening login…'
                           }
                           // A static name would hide the busy label from screen readers.
                           aria-label={
-                            connectLabel === 'Sign in' &&
+                            connectLabel === 'Log in' &&
                             !isConnecting &&
                             server.waitingForSignIn !== true
-                              ? `Sign in to ${server.displayName}`
+                              ? `Log in to ${server.displayName}`
                               : undefined
                           }
                           data-testid="mcp-servers-card-connect"
@@ -516,7 +514,7 @@ function BoxUnlessCompact({
   return compact ? (
     <>{children}</>
   ) : (
-    <Surface variant="group" size="small" className="overflow-hidden">
+    <Surface variant="subtle" corner="8" className="overflow-hidden">
       {children}
     </Surface>
   );

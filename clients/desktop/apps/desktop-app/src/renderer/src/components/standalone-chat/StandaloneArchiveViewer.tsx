@@ -211,7 +211,7 @@ export function StandaloneArchiveViewer({
             // with a resolved height. A plain `min-h` block collapses that
             // scroller to 0px and the transcript renders invisibly, so give it an
             // explicit flex-column height here.
-            <Surface variant="group" className="overflow-hidden">
+            <Surface variant="subtle" className="overflow-hidden">
               <div className="flex flex-col h-[min(70vh,800px)] min-h-80">
                 <Suspense
                   fallback={
@@ -240,6 +240,9 @@ export function StandaloneArchiveViewer({
                       />
                     }
                     transcriptTurns={tab?.transcriptWindow?.turns}
+                    transcriptMessageOrdinals={
+                      tab?.transcriptWindow?.messageOrdinals
+                    }
                     onLoadTurn={loadTurn}
                     turnPageId={turnPageId}
                     turnLoading={loading}

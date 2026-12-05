@@ -4,10 +4,11 @@ import {
   APP_ADVISOR_PROJECT_ID,
   APP_ADVISOR_WORKTREE_ID,
   CODE_REVIEW_CHAT_PROJECT_ID,
-  PIPELINE_EDITOR_PROJECT_ID,
-  PIPELINE_EDITOR_WORKTREE_ID,
   PLAN_EXPLORE_CHAT_PROJECT_ID,
+  PIPELINE_EDITOR_PROJECT_ID,
   type ChatTabPluginSelections,
+  isPipelineEditorChatScope,
+  isWorkflowAssistantScopeId,
 } from '@canopy/desktop-shared/types';
 import { isPairedComputerId } from '@canopy/protocol/authority-qualified-id';
 import {
@@ -95,10 +96,8 @@ export function isPipelineEditorChatTarget(
   projectId: string,
   worktreeId: string,
 ): boolean {
-  return (
-    projectId === PIPELINE_EDITOR_PROJECT_ID &&
-    worktreeId === PIPELINE_EDITOR_WORKTREE_ID
-  );
+  // The legacy editor scope or a workflow assistant scope (phase 01g2).
+  return isPipelineEditorChatScope(projectId, worktreeId);
 }
 
 export function withRequiredPluginSelectionsForTarget(
@@ -165,7 +164,20 @@ export function shouldArchiveChatTargetOnClose(
 ): boolean {
   return (
     isCoworkChatTarget(projectId) ||
+    // A workflow assistant chat archives (phase 01g2); main discards a used
+    // chat only in the legacy editor scope.
+    isWorkflowAssistantChatTarget(projectId, worktreeId) ||
     !isSyntheticChatTarget(projectId, worktreeId)
+  );
+}
+
+function isWorkflowAssistantChatTarget(
+  projectId: string,
+  worktreeId: string,
+): boolean {
+  return (
+    projectId === PIPELINE_EDITOR_PROJECT_ID &&
+    isWorkflowAssistantScopeId(worktreeId)
   );
 }
 

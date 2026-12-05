@@ -88,7 +88,7 @@ import { describeChatEventData } from '../lib/chat-event-description';
 import { getResourceMonitorService } from '../resource-monitor';
 import { createAppAdvisorToolRuntime } from './runtime';
 import type { AppAdvisorToolRuntimeSurfaces } from './runtime';
-import { slackTurnGuidanceFor } from './slack-turn-guidance';
+import { messagingTurnGuidanceFor } from './messaging-turn-guidance';
 import { APP_ADVISOR_SYSTEM_PROMPT } from './system-prompt';
 import { chatAddressPrompt } from '@canopy/desktop-shared/lib/chat-address-prompt';
 import { isBotProjectId, type BotId } from '@canopy/protocol/chat-targets';
@@ -545,9 +545,10 @@ export async function dispatchAppAdvisorChatMessage(
         'App Advisor execution harness does not match host-owned routing',
       );
     }
-    // A Slack tab's turn (CAN-7608) adds the Slack-turn guidance between the
-    // base prompt and the address; Global Instructions still come last.
-    const slackTurnGuidance = await slackTurnGuidanceFor(
+    // A messaging channel tab's turn adds that channel's guidance between the
+    // base prompt and the address (CAN-7608 for Slack, unchanged; CAN-9004
+    // for every other channel); Global Instructions still come last.
+    const slackTurnGuidance = await messagingTurnGuidanceFor(
       request.worktreeId,
       request.chatId,
     );

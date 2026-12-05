@@ -2,7 +2,9 @@ import type { McpServer } from '@agentclientprotocol/sdk';
 import type { Tool } from '@modelcontextprotocol/sdk/types.js';
 import {
   EFFECTIVE_CAPABILITY_SNAPSHOT_VERSION,
+  effectiveCapabilityDigest,
   saveEffectiveCapabilitySnapshot,
+  withoutSourceInputSchemaTools,
   type EffectiveCapabilityBinding,
   type EffectiveCapabilityGrants,
   type EffectiveCapabilityMcpServer,
@@ -36,6 +38,9 @@ async function discover(
   signal: AbortSignal,
   budget: AbortSignal,
   cache: AntigravityToolListCache | undefined,
+  listedTools?: () => () => readonly Tool[] | undefined,
+  /** Bounds the catalog as a binding saved before source schemas did. */
+  historical = false,
 ): Promise<EffectiveCapabilityMcpServer> {
   const transport = 'command' in server ? 'stdio' : 'http';
   const cacheKey = role === 'selected' ? identity : undefined;
@@ -43,6 +48,8 @@ async function discover(
   if (cached)
     return { name: server.name, role, transport, identity, tools: [...cached] };
   try {
+    // Marked before listing, so the catalog read below is this listing's own.
+    const listed = listedTools?.();
     const [entry] = await readOpenCodeMcpSnapshot(
       [server],
       { [server.name]: identity },
@@ -52,8 +59,35 @@ async function discover(
       (stdio) => Promise.resolve(stdio),
       'Antigravity',
     );
-    const tools = entry ? [...entry.tools] : [];
-    if (cacheKey) cache?.set(cacheKey, tools);
+    // Discovery follows the route's upstream cursors, but sees only its two
+    // wrapper declarations. Read the completed catalog from that same route.
+    const catalog = listed ? listed() : (entry?.tools ?? []);
+    if (catalog === undefined) throw new Error(UNREADABLE_REASON);
+    const tools = [...catalog];
+    let cacheable = true;
+    if (listed) {
+      tools.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+      // Discovery bounded the wrapper declarations, not the evidence we cache.
+      // A resume of a binding saved before source schemas were recorded
+      // bounds the catalog as that binding recorded it; its comparison then
+      // uses the same representation. New snapshots keep the full bound.
+      effectiveCapabilityDigest([
+        {
+          name: server.name,
+          identity,
+          tools: historical ? withoutSourceInputSchemaTools(tools) : tools,
+        },
+      ]);
+      // A catalog only the historical bound admits is never reused by a
+      // capture that needs the full one.
+      if (historical)
+        try {
+          effectiveCapabilityDigest([{ name: server.name, identity, tools }]);
+        } catch {
+          cacheable = false;
+        }
+    }
+    if (cacheKey && cacheable) cache?.set(cacheKey, tools);
     return { name: server.name, role, transport, identity, tools };
   } catch (error) {
     signal.throwIfAborted();
@@ -91,6 +125,8 @@ export async function captureAntigravityCapabilitySnapshot(input: {
   toolLists?: AntigravityToolListCache;
   /** Defaults to the chat budget. */
   budgetMs?: number;
+  /** For a binding saved before source schemas were recorded. */
+  historical?: boolean;
 }): Promise<EffectiveCapabilitySnapshot> {
   const budget = AbortSignal.any([
     input.signal,
@@ -128,6 +164,8 @@ export async function captureAntigravityCapabilitySnapshot(input: {
           input.signal,
           budget,
           input.toolLists,
+          entry.listedTools,
+          input.historical === true,
         ),
       ),
     ]),
@@ -164,6 +202,8 @@ export async function captureAntigravityCapabilitySnapshot(input: {
         : []),
     ],
     complete: 'files' in files && mcp.every((server) => server.tools !== null),
+    // Selected tools carry this host's source-schema records.
+    sourceInputSchemas: 1,
   };
 }
 

@@ -149,7 +149,7 @@ export function cloudWorkspaceFileWrites(deps: {
 
 const COPY: Readonly<Record<FailureReason, string>> = {
   disabled: "Workspace files can't be changed here right now.",
-  unauthenticated: 'Sign in again to change workspace files.',
+  unauthenticated: 'Log in again to change workspace files.',
   too_large: 'File is too large.',
   unsupported_type: 'File type is not supported.',
   conflict: 'This file changed since the list loaded. Try again.',

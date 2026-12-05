@@ -397,6 +397,13 @@ export interface StartMcpOAuthLoginRequest {
   serverId?: string;
   configId?: string;
   plugin?: StartMcpOAuthPluginTarget;
+  /** Keyed device starts are scoped to the requesting desktop window. */
+  attemptId?: string;
+  startDeadlineMs?: number;
+  configurationRevision?: string;
+  expectedAccountId?: string | null;
+  /** Revision actually presented to the endpoint that rejected it. */
+  rejectedOAuthTokenRevision?: string;
   /** When true, discard any existing token and force a fresh browser login. */
   force?: boolean;
   /** Return the validated sign-in URL for the marketplace's browser panel. */
@@ -415,10 +422,50 @@ export interface StartMcpOAuthLoginRequest {
  */
 export interface StartMcpOAuthLoginResponse {
   status: 'started' | 'completed';
+  completion?: 'already_authorized' | 'no_auth_required';
   authorizationUrl?: string;
   /** Opaque identifier used to cancel a pending sign-in. */
   flowId?: string;
 }
+
+export interface McpOAuthAttemptKey {
+  attemptId: string;
+}
+
+export type McpOAuthAttemptStatus =
+  | 'pending'
+  | 'completed'
+  | 'cancelled'
+  | 'failed'
+  | 'unknown';
+
+export type StartDeviceMcpOAuthResult =
+  | StartMcpOAuthLoginResponse
+  | { status: 'failed' | 'cancelled' };
+
+export interface VerifyMcpOAuthConnectionRequest {
+  verificationId: string;
+  serverId: string;
+  configId: string;
+  expectedAccountId: string | null;
+  deadlineMs: number;
+  configurationRevision?: string;
+}
+
+export type VerifyMcpOAuthConnectionResult =
+  | {
+      status: 'ready';
+      configurationRevision: string;
+      tools: string[];
+      usedAuthorization: boolean;
+      expiresAtMs?: number;
+    }
+  | {
+      status: 'needs_auth';
+      configurationRevision: string;
+      rejectedOAuthTokenRevision?: string;
+    }
+  | { status: 'failed' };
 
 /** Request payload for `mcp-servers:clear-oauth-token`. */
 export interface ClearMcpOAuthTokenRequest {
@@ -458,6 +505,18 @@ export interface SaveMcpServerRequest extends McpServerDataView {
   accountConnectionId?: string;
   /** Explicit editor choice; omitted saves preserve index-owned routing. */
   accountRouting?: 'clear';
+}
+
+export interface DesktopMcpSaveOptions {
+  harnessInstallAccountId: string | null;
+}
+
+export interface SaveMcpServerResult extends McpServerFileView {
+  harnessInstallReceipt?: string;
+}
+
+export interface DesktopMcpHarnessInstallRequest extends InstallMcpServerForHarnessesRequest {
+  harnessInstallReceipt?: string;
 }
 
 /** Preload API surface for MCP servers */
@@ -672,7 +731,10 @@ export interface McpServersAPI {
   ): Promise<AccountMcpConnection | AccountMcpConnectionFailure>;
   loadIndex(): Promise<McpServersIndexFile>;
   loadServer(id: string): Promise<McpServerFileView>;
-  saveServer(server: SaveMcpServerRequest): Promise<McpServerFileView>;
+  saveServer(
+    server: SaveMcpServerRequest,
+    options?: DesktopMcpSaveOptions,
+  ): Promise<SaveMcpServerResult>;
   listAccountConnections(): Promise<AccountMcpConnectionSummary[]>;
   deleteServer(id: string): Promise<void>;
   checkHealth(
@@ -694,7 +756,16 @@ export interface McpServersAPI {
    * Begin (or complete) an OAuth Authorization Code flow for a standalone
    * HTTP MCP server config that has an `oauth` block.
    */
-  cancelOAuthLogin(flowId: string): Promise<void>;
+  cancelOAuthLogin(
+    request: string | McpOAuthAttemptKey | { verificationId: string },
+  ): Promise<void>;
+  pollOAuthLogin(request: McpOAuthAttemptKey): Promise<McpOAuthAttemptStatus>;
+  verifyOAuthConnection(
+    request: VerifyMcpOAuthConnectionRequest,
+  ): Promise<VerifyMcpOAuthConnectionResult>;
+  startOAuthLogin(
+    request: StartMcpOAuthLoginRequest & McpOAuthAttemptKey,
+  ): Promise<StartDeviceMcpOAuthResult>;
   startOAuthLogin(
     request: StartMcpOAuthLoginRequest,
   ): Promise<StartMcpOAuthLoginResponse>;
@@ -763,7 +834,7 @@ export interface McpServersAPI {
    * `null` when none can. Absent on hosts that cannot install per harness.
    */
   installForHarnesses?(
-    request: InstallMcpServerForHarnessesRequest,
+    request: DesktopMcpHarnessInstallRequest,
   ): Promise<McpServerHarnessInstalls | null>;
   /** Stage one harness of an earlier install again (CAN-6815). */
   retryHarnessInstall?(

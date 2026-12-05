@@ -98,6 +98,20 @@ export async function resolveWorkOwner(
     // A broken registry target is not work outside a workspace (Personal).
     validateWorktreeChatScope(projectId, worktreeId);
   }
+  // CAN-8244 phase 01f1: a workflow assistant scope works for the owner
+  // pinned when it was created, never for live navigation.
+  if (projectId === PIPELINE_EDITOR_PROJECT_ID && worktreeId) {
+    const { isWorkflowChatScope, workflowScopePinnedOwner } =
+      await import('../pipeline-editor/workflow-scope-access');
+    if (isWorkflowChatScope(projectId, worktreeId)) {
+      const pinned = await workflowScopePinnedOwner(worktreeId);
+      if (!pinned)
+        throw new Error('The workflow assistant scope has no pinned owner.');
+      return pinned.kind === 'organization'
+        ? { kind: 'organization', organizationId: pinned.organizationId }
+        : PERSONAL_WORK_OWNER;
+    }
+  }
   if (
     !projectId ||
     (projectId !== undefined && isBotProjectId(projectId)) ||

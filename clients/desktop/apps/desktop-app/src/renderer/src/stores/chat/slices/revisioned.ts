@@ -827,6 +827,9 @@ function installSnapshotIntoStore(
       hostQueueViewsToQueuedMessages(entry.queue),
     ]),
   );
+  // A snapshot leaves out a chat whose queue is empty (CAN-8586).
+  for (const tab of chatState.tabs)
+    if (!queuedByChatId.has(tab.id)) queuedByChatId.set(tab.id, []);
   chatState.tabs = attachHostQueueMirror(chatState.tabs, queuedByChatId);
   chatState.tabs = attachHostQueueSummariesFromQueueSnapshots(
     chatState.tabs,

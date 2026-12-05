@@ -1,3 +1,4 @@
+import { classifyChatTurnFailure } from '../observability/chat-turn-failure';
 import { assertHelperWorkerContext } from '../helper-runs/helper-worker-context';
 import { runHelperThroughWorker } from '../helper-runs/helper-runs';
 import { query as claudeQuery } from '@anthropic-ai/claude-agent-sdk';
@@ -37,6 +38,7 @@ import {
   getExecutionHarnessForModel,
   getModelSource,
   isOllamaServerUnavailableError,
+  PIPELINE_EDITOR_PROJECT_ID,
   type ResolveEnvironmentRequest,
   type ThinkingLevel,
 } from '@canopy/desktop-shared/types';
@@ -284,6 +286,8 @@ const SUMMARY_MODEL_POLICY_REFUSAL =
   'Summary generation was skipped: this model is blocked by your organization policy.';
 const SUMMARY_EMPTY_OUTPUT_FALLBACK =
   'Summary generation returned no usable text.';
+const SUMMARY_UNSUPPORTED_HARNESS_FALLBACK =
+  'Summary generation was skipped: this model keeps a native session on disk, which workflow chats do not allow.';
 
 // Word-internal punctuation stays (`node-gyp`, `v2.0`, `CI/CD`, `don't`), as
 // do trailing `+` and `#` (`C++`, `C#`). Other punctuation becomes a word
@@ -656,7 +660,10 @@ async function generateChatSummaryWithClaude(
       submittedText: submittedPrompt,
       systemPrompt: SHORT_CHAT_TITLE_SYSTEM_PROMPT,
     });
-    if (await shouldUseBackgroundTextWorker(model)) {
+    // Workflow assistant titles keep no native session on disk, so they skip
+    // the terminal worker and never resume a failed attempt.
+    const persistNativeSession = workspaceId !== PIPELINE_EDITOR_PROJECT_ID;
+    if (persistNativeSession && (await shouldUseBackgroundTextWorker(model))) {
       const result = await runBackgroundTextWorker({
         kind: 'chat_summary',
         label: 'Chat Summary',
@@ -732,11 +739,12 @@ async function generateChatSummaryWithClaude(
                   thinkingOptions.settings,
                 ),
                 ...(resumeSessionId ? { resume: resumeSessionId } : {}),
+                ...(persistNativeSession ? {} : { persistSession: false }),
               },
             }),
           captureEvent,
           (sessionId) => {
-            resumeSessionId = sessionId;
+            if (persistNativeSession) resumeSessionId = sessionId;
           },
         ),
       onRetry: (notice) =>
@@ -1032,9 +1040,27 @@ export async function generateChatSummary(
     };
   }
 
+  const summaryHarness = getExecutionHarnessForModel(effectiveModel);
+  if (
+    options?.workspaceId === PIPELINE_EDITOR_PROJECT_ID &&
+    summaryHarness !== 'claude' &&
+    summaryHarness !== 'codex'
+  ) {
+    // Only Claude and Codex can generate a workflow chat's title without
+    // keeping a native session on disk.
+    return {
+      text:
+        options.purpose === 'chat-title'
+          ? chatTitleFallback(userMessage)
+          : userMessage.slice(0, 100),
+      usage: {},
+      fallback: { reason: SUMMARY_UNSUPPORTED_HARNESS_FALLBACK },
+    };
+  }
+
   try {
     await mkdir(effectiveCwd, { recursive: true });
-    if (getExecutionHarnessForModel(effectiveModel) === 'codex') {
+    if (summaryHarness === 'codex') {
       return await runHelperThroughWorker({
         kind: 'chat_summary',
         model: effectiveModel,
@@ -1090,9 +1116,17 @@ export async function generateChatSummary(
         fallback: { reason: err.message, skipped: true },
       };
     }
-    // eslint-disable-next-line no-console
-    console.error('[generateChatSummary] failed:', err);
     const reason = err instanceof Error ? err.message : String(err);
+    // Log only a closed category: the provider's error text can quote the
+    // conversation being titled, including workflow assistant content.
+    // eslint-disable-next-line no-console
+    console.error(
+      '[generateChatSummary] failed:',
+      classifyChatTurnFailure({
+        provider: summaryHarness === 'codex' ? 'codex' : 'claude',
+        error: reason,
+      })?.category ?? 'other',
+    );
     return {
       text:
         options?.purpose === 'chat-title'

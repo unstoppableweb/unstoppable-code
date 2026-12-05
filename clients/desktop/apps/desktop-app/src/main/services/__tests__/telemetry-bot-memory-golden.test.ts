@@ -6,10 +6,21 @@
  * non-Bot chat's body is uploaded exactly as before. The local transcript
  * itself is never changed.
  */
-import { mkdtemp, rm } from 'node:fs/promises';
+import {
+  chmod,
+  stat,
+  mkdtemp,
+  rm,
+  readFile,
+  mkdir,
+  writeFile,
+} from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
-import type { AgentAuditEntry } from '@canopy/desktop-shared/types';
+import { join, dirname } from 'node:path';
+import {
+  PIPELINE_EDITOR_PROJECT_ID,
+  type AgentAuditEntry,
+} from '@canopy/desktop-shared/types';
 import { defaultToolCounts } from '@canopy/core-runtime/observability';
 import type * as TelemetrySyncModule from '../telemetry-sync-service';
 
@@ -30,7 +41,10 @@ const mockRequestCanopyCloudJson = jest.fn<
 let mockDataDir = '';
 const mockObservabilityListeners = new Set<(event: unknown) => void>();
 const mockEntries: AgentAuditEntry[] = [];
+const mockLoadedTranscriptIds: string[] = [];
 const mockTranscripts = new Map<string, unknown>();
+const mockSealedTranscriptEntries = new Map<string, AgentAuditEntry>();
+const mockHistoryOptions: unknown[] = [];
 
 jest.mock('../../canopy-cloud/client', () => ({
   CanopyCloudClientError: class CanopyCloudClientError extends Error {
@@ -54,10 +68,12 @@ jest.mock('../../lib/org-billing-state', () => ({
 }));
 jest.mock('../../lib/paths', () => ({
   ...jest.requireActual<object>('../../lib/paths'),
+  getWorkflowAuditTranscriptsDir: (): string =>
+    join(mockDataDir, 'workflow-assistant-chats-v1', 'audit-transcripts'),
   getTelemetrySyncMapFilePath: (): string =>
     join(mockDataDir, 'telemetry-sync-map.json'),
   getTelemetrySyncQueueFilePath: (): string =>
-    join(mockDataDir, 'telemetry-sync-queue.jsonl'),
+    join(mockDataDir, 'agent-observability', 'telemetry-sync', 'queue.jsonl'),
 }));
 jest.mock('../../lib/preferences-store', () => ({
   peekPreferencesLoadError: (): null => null,
@@ -113,18 +129,41 @@ jest.mock('../../observability', () => ({
     },
     recordAppDiagnostic: (): void => undefined,
     recordSessionDiagnostic: (): void => undefined,
-    loadHistory: (request: { projectId?: string }): Promise<unknown> =>
-      Promise.resolve({
+    loadHistory: (
+      request: { projectId?: string },
+      options?: unknown,
+    ): Promise<unknown> => {
+      mockHistoryOptions.push(options);
+      return Promise.resolve({
         entries: mockEntries.filter(
           (entry) =>
             entry.projectId === request.projectId ||
             entry.projectId === undefined,
         ),
-      }),
-    loadTranscript: (request: { id: string }): Promise<unknown> =>
-      Promise.resolve(
-        mockTranscripts.get(request.id) ?? { type: 'not_available' },
-      ),
+      });
+    },
+    loadTranscript: async (request: { id: string }): Promise<unknown> => {
+      mockLoadedTranscriptIds.push(request.id);
+      const entry = mockSealedTranscriptEntries.get(request.id);
+      if (entry) {
+        // The production viewer opens sealed workflow sidecars, not legacy
+        // plaintext paths. Keep a real decryptable body behind this host port
+        // so removing the common telemetry loader guard leaks into the queue.
+        const { workflowTranscriptIdentity, readWorkflowTranscript } =
+          await import('../../observability/workflow-transcripts');
+        const identity = workflowTranscriptIdentity(entry);
+        if (!identity) throw new Error('Expected sealed transcript identity');
+        const text = await readWorkflowTranscript(identity);
+        return {
+          type: 'success',
+          lines: text.trimEnd().split('\n'),
+          injectedPrompts: [],
+          providerHint: 'claude',
+          truncation: { truncated: false },
+        };
+      }
+      return mockTranscripts.get(request.id) ?? { type: 'not_available' };
+    },
   }),
 }));
 jest.mock('../../lib/plan-persistence', () => ({
@@ -268,6 +307,9 @@ describe('Bot memory in cloud uploads (CAN-8201)', () => {
     });
     mockEntries.length = 0;
     mockTranscripts.clear();
+    mockSealedTranscriptEntries.clear();
+    mockLoadedTranscriptIds.length = 0;
+    mockHistoryOptions.length = 0;
     mockObservabilityListeners.clear();
     jest.resetModules();
     telemetry = await import('../telemetry-sync-service');
@@ -302,12 +344,18 @@ describe('Bot memory in cloud uploads (CAN-8201)', () => {
   ): Promise<string> {
     mockTranscripts.set(entry.id, memoryTranscript(entry.id));
     mockEntries.push(entry);
+    mockHistoryOptions.length = 0;
     const before = uploadedBodies().length;
     await telemetry
       .getTelemetrySyncService()
       .ingestSessionForShare(projectId, WORKTREE_ID, entry.chatId ?? '', null);
     const sent = uploadedBodies().slice(before).join('\n');
     expect(sent).toContain(entry.id);
+    // Share Run reads history for metadata only and must never ask it to
+    // open sealed workflow sidecars of sibling chats.
+    expect(mockHistoryOptions.length).toBeGreaterThan(0);
+    for (const options of mockHistoryOptions)
+      expect(options).toEqual({ probeTranscriptAvailability: false });
     return sent;
   }
 
@@ -373,4 +421,254 @@ describe('Bot memory in cloud uploads (CAN-8201)', () => {
     // Only org memory is ever prepended; its text is unchanged for non-Bot.
     expect(share).toContain(INJECTED);
   });
+  // Without loadTranscriptBody's shared workflow guard both sealed bodies
+  // are opened by the viewer port and persisted just like the ordinary turn.
+  it.each(['sealed', 'legacy'] as const)(
+    'never loads or persists %s workflow turn or title-helper bodies while ordinary transcript sharing stays on',
+    async (format) => {
+      const secret = 'workflow-audit-telemetry-secret-01e1';
+      const ordinaryText = 'ordinary-audit-body-01e1';
+      const entries = [
+        auditEntry(
+          'workflow-turn',
+          PIPELINE_EDITOR_PROJECT_ID,
+          'pipeline_editor',
+        ),
+        auditEntry(
+          'workflow-title',
+          PIPELINE_EDITOR_PROJECT_ID,
+          'chat_summary',
+        ),
+        auditEntry('ordinary-turn', OTHER_PROJECT_ID, 'worktree_chat'),
+      ];
+      const { createWorkflowSealedStorage } =
+        await import('../../pipeline-editor/workflow-sealed-storage');
+      const { setChatScopeSealedStorageForTesting } =
+        await import('../../lib/chat-scope-file-codec');
+      const {
+        appendWorkflowTranscript,
+        workflowTranscriptIdentity,
+        readWorkflowTranscript,
+        workflowTranscriptPath,
+      } = await import('../../observability/workflow-transcripts');
+      setChatScopeSealedStorageForTesting(
+        createWorkflowSealedStorage({
+          keysFilePath: join(mockDataDir, 'telemetry-test-vault.bin'),
+          encryption: {
+            assertCanRead: (): void => undefined,
+            assertCanWrite: (): void => undefined,
+            encrypt: (text): Buffer => Buffer.from(text),
+            decrypt: (bytes): string => bytes.toString('utf8'),
+          },
+        }),
+      );
+      const { getAgentObservabilityTranscriptFilePath } =
+        await import('../../lib/paths');
+      const legacyPaths: string[] = [];
+      for (const entry of entries) {
+        if (
+          format === 'legacy' &&
+          entry.projectId === PIPELINE_EDITOR_PROJECT_ID
+        ) {
+          const path = getAgentObservabilityTranscriptFilePath(entry);
+          const line = JSON.stringify({ type: 'result', result: secret });
+          legacyPaths.push(path);
+          await mkdir(dirname(path), { recursive: true });
+          await writeFile(path, line + '\n');
+          mockTranscripts.set(entry.id, {
+            type: 'success',
+            lines: (await readFile(path, 'utf8')).trimEnd().split('\n'),
+            injectedPrompts: [],
+            providerHint: 'claude',
+            truncation: { truncated: false },
+          });
+          continue;
+        }
+        const identity = workflowTranscriptIdentity(entry);
+        if (identity) {
+          mockSealedTranscriptEntries.set(entry.id, entry);
+          await appendWorkflowTranscript(identity, [
+            JSON.stringify({ type: 'result', result: secret }),
+          ]);
+          // Prove the fixture can leak if the loader policy is removed, and
+          // prove its source is ciphertext, not an already-redacted empty stub.
+          expect(await readWorkflowTranscript(identity)).toContain(secret);
+          expect(
+            (await readFile(workflowTranscriptPath(identity))).includes(
+              Buffer.from(secret),
+            ),
+          ).toBe(false);
+        } else {
+          mockTranscripts.set(entry.id, {
+            type: 'success',
+            lines: [JSON.stringify({ type: 'result', result: ordinaryText })],
+            injectedPrompts: [],
+            providerHint: 'claude',
+            truncation: { truncated: false },
+          });
+        }
+      }
+      // Keep auto-flush from draining the durable queue, while permitting all
+      // asynchronous handleTurn I/O to finish under real filesystem calls.
+      jest.useFakeTimers({ doNotFake: ['setImmediate', 'nextTick'] });
+      try {
+        const service = telemetry.getTelemetrySyncService();
+        await service.start();
+        for (const listener of mockObservabilityListeners)
+          listener({ type: 'entries', entries });
+        const queuePath = join(
+          mockDataDir,
+          'agent-observability',
+          'telemetry-sync',
+          'queue.jsonl',
+        );
+        let queue = Buffer.alloc(0);
+        for (let attempt = 0; attempt < 200; attempt += 1) {
+          queue = await readFile(queuePath).catch(() => Buffer.alloc(0));
+          if (
+            queue.includes(Buffer.from(ordinaryText)) &&
+            entries.every((entry) => queue.includes(Buffer.from(entry.id)))
+          )
+            break;
+          await new Promise<void>((resolve) => setImmediate(resolve));
+        }
+        for (const entry of entries)
+          expect(queue.toString('utf8')).toContain(entry.id);
+        expect(mockLoadedTranscriptIds).toEqual(['ordinary-turn']);
+        expect(queue.toString('utf8')).toContain(ordinaryText);
+        expect(queue.includes(Buffer.from(secret))).toBe(false);
+        expect(queue.includes(Buffer.from(secret, 'utf16le'))).toBe(false);
+      } finally {
+        await telemetry.getTelemetrySyncService().dispose();
+        setChatScopeSealedStorageForTesting(null);
+        for (const path of legacyPaths) await rm(path, { force: true });
+        jest.useRealTimers();
+      }
+    },
+  );
+
+  // Queues written before workflow bodies were excluded are restored on start.
+  it.each([
+    ['items', 'succeeds'],
+    ['legacy', 'succeeds'],
+    ['items', 'fails once'],
+  ] as const)(
+    'strips workflow bodies from %s queue items restored after an upgrade when the rewrite %s',
+    async (format, rewrite) => {
+      const secret = 'restored-workflow-telemetry-secret-01e1';
+      const ordinaryText = 'restored-ordinary-body-01e1';
+      const { mapAuditEntryToTurnPayload } =
+        await import('@canopy/desktop-shared/lib/telemetry-mapping');
+      const turn = (
+        entry: AgentAuditEntry,
+        body: string,
+      ): Record<string, unknown> => {
+        const payload = mapAuditEntryToTurnPayload(entry, {
+          transcriptBody: JSON.stringify({ type: 'result', result: body }),
+        });
+        if (!payload?.body) throw new Error('Expected a turn with a body');
+        return { ...payload, contentHash: 'queued-before-upgrade' };
+      };
+      const line = (
+        projectId: string,
+        turns: Record<string, unknown>[],
+      ): string =>
+        JSON.stringify({
+          version: 2,
+          projectId,
+          worktreeId: WORKTREE_ID,
+          workspaceName: 'Relay project',
+          workspaceType: 'single-repo',
+          branchName: 'feature/relay',
+          ...(format === 'items'
+            ? {
+                turns: [],
+                items: {
+                  turns: turns.map((value) => ({
+                    id: String(value.clientTurnId),
+                    value,
+                    capturedAt: '2026-11-28T10:00:00.000Z',
+                  })),
+                },
+              }
+            : { turns }),
+        });
+      const queuePath = join(
+        mockDataDir,
+        'agent-observability',
+        'telemetry-sync',
+        'queue.jsonl',
+      );
+      await mkdir(dirname(queuePath), { recursive: true });
+      await writeFile(
+        queuePath,
+        [
+          line(PIPELINE_EDITOR_PROJECT_ID, [
+            turn(
+              auditEntry(
+                'restored-workflow-turn',
+                PIPELINE_EDITOR_PROJECT_ID,
+                'pipeline_editor',
+              ),
+              secret,
+            ),
+            turn(
+              auditEntry(
+                'restored-workflow-title',
+                PIPELINE_EDITOR_PROJECT_ID,
+                'chat_summary',
+              ),
+              secret,
+            ),
+          ]),
+          line(OTHER_PROJECT_ID, [
+            turn(
+              auditEntry(
+                'restored-ordinary-turn',
+                OTHER_PROJECT_ID,
+                'worktree_chat',
+              ),
+              ordinaryText,
+            ),
+          ]),
+        ].join('\n') + '\n',
+      );
+      const seeded = await readFile(queuePath, 'utf8');
+      // A read-only queue directory makes the atomic rewrite fail before it
+      // replaces anything, while an in-place overwrite of the still-writable
+      // file would succeed and could be interrupted after truncation.
+      if (rewrite === 'fails once') await chmod(dirname(queuePath), 0o500);
+      jest.useFakeTimers({ doNotFake: ['setImmediate', 'nextTick'] });
+      try {
+        const service = telemetry.getTelemetrySyncService();
+        await service.start();
+        const onDisk = await readFile(queuePath, 'utf8');
+        if (rewrite === 'fails once') {
+          // Startup still completed and the previous queue, including the
+          // unrelated ordinary turn, is untouched until the retry succeeds.
+          expect(onDisk).toBe(seeded);
+          await chmod(dirname(queuePath), 0o700);
+        } else {
+          expect(onDisk).toContain('restored-workflow-turn');
+          expect(onDisk).toContain('restored-workflow-title');
+          expect(onDisk).not.toContain(secret);
+          expect(onDisk).toContain(ordinaryText);
+        }
+        const before = uploadedBodies().length;
+        await service.flushWorktreeNow(PIPELINE_EDITOR_PROJECT_ID, WORKTREE_ID);
+        const sent = uploadedBodies().slice(before).join('\n');
+        expect(sent).toContain('restored-workflow-turn');
+        expect(sent).toContain('restored-workflow-title');
+        expect(sent).not.toContain(secret);
+        expect(sent).not.toContain('queued-before-upgrade');
+        expect(await readFile(queuePath, 'utf8')).not.toContain(secret);
+        // The atomic rewrite keeps the queue owner-only.
+        expect((await stat(queuePath)).mode & 0o777).toBe(0o600);
+      } finally {
+        await chmod(dirname(queuePath), 0o700).catch(() => undefined);
+        await telemetry.getTelemetrySyncService().dispose();
+        jest.useRealTimers();
+      }
+    },
+  );
 });

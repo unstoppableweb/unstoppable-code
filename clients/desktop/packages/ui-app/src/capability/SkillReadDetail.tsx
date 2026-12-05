@@ -781,7 +781,7 @@ export function SkillReadDetail({
   const truncationNotice =
     contentTruncatedNotice !== undefined && contentTruncatedNotice !== '' ? (
       <div className="pb-4 empty:hidden">
-        <Surface variant="group">
+        <Surface variant="subtle">
           <p
             className="px-4 py-3 text-s fg-secondary"
             role="note"

@@ -460,9 +460,7 @@ export const ACTIVITY_GALLERY_SECTIONS: readonly ActivityGallerySection[] = [
         action: 'refresh',
         tone: 'warning',
         body: {
-          rows: [
-            { label: 'Notion', meta: 'Sign in required', tone: 'warning' },
-          ],
+          rows: [{ label: 'Notion', meta: 'Login required', tone: 'warning' }],
         },
       },
       {

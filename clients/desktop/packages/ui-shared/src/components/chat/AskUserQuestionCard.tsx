@@ -44,7 +44,7 @@ import {
 } from '../../lib/replay-privacy';
 
 // A pending-input form: the neutral group box (docs/design/surfaces.md).
-const QUESTION_BOX_CLASS = surfaceClassName({ variant: 'group' });
+const QUESTION_BOX_CLASS = surfaceClassName({ variant: 'subtle' });
 
 // Browsers ignore autocomplete="off" on a password field; keep password
 // managers from saving or filling an agent's secret.

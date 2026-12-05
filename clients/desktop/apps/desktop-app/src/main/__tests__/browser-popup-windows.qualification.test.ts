@@ -410,10 +410,10 @@ describe('BrowserPopupWindows', () => {
     guest.title = 'accounts.example.com/signin';
     guest.emit('did-navigate', {}, guest.url);
     expect(window.title).toBe('accounts.example.com');
-    guest.title = 'Sign in - Google Accounts';
+    guest.title = 'Log in - Google Accounts';
     guest.emit('page-title-updated');
     expect(window.title).toBe(
-      'accounts.example.com — Sign in - Google Accounts',
+      'accounts.example.com — Log in - Google Accounts',
     );
   });
 

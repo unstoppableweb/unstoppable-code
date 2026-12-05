@@ -18,7 +18,8 @@ export function DigestDetailNavigation({
   return (
     <Surface
       as="nav"
-      variant="card"
+      variant="base"
+      corner="16"
       padding="compact"
       aria-label="Digest navigation"
       data-testid="digest-detail-navigation"

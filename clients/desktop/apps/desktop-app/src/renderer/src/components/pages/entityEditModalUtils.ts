@@ -27,6 +27,7 @@ export async function runCancellableModalLoad(
 }
 
 interface EntityEditOperationOptions {
+  isCurrent?: () => boolean;
   setSaving: Dispatch<SetStateAction<boolean>>;
   setError: Dispatch<SetStateAction<string>>;
   onSaved: () => Promise<void>;
@@ -37,16 +38,19 @@ export async function runEntityEditOperation(
   operation: () => Promise<void>,
   options: EntityEditOperationOptions,
 ): Promise<void> {
+  const isCurrent = options.isCurrent ?? ((): boolean => true);
+  if (!isCurrent()) return;
   options.setSaving(true);
   options.setError('');
   try {
     await operation();
+    if (!isCurrent()) return;
     await options.onSaved();
-    options.onClose();
+    if (isCurrent()) options.onClose();
   } catch (error) {
-    options.setError(getErrorMessage(error));
+    if (isCurrent()) options.setError(getErrorMessage(error));
   } finally {
-    options.setSaving(false);
+    if (isCurrent()) options.setSaving(false);
   }
 }
 

@@ -196,6 +196,13 @@ export function PipelineRelatedSections({
   const { marketplaces, loading: marketplacesLoading } =
     useInstalledMarketplaces();
   const openPipelineEdit = useNavigationStore((s) => s.openPipelineEdit);
+  // The checkout the shown editor opened in, so a project workflow opened
+  // from here keeps its own assistant chats (phase 01g2).
+  const shownEdit = useNavigationStore((s) => s.workflowEdit);
+  const originWorktree =
+    cwd !== undefined && shownEdit?.kind === 'pipeline' && shownEdit.cwd === cwd
+      ? shownEdit.worktree
+      : undefined;
   const openPluginsNavigation = useNavigationStore(
     (s) => s.openPluginsNavigation,
   );
@@ -314,6 +321,9 @@ export function PipelineRelatedSections({
             onNavigate((savedPipelineInfo) => {
               openPipelineEdit({
                 ...editLinkForPipeline(item.info, effectiveCwd),
+                ...(item.info.source === 'project' && originWorktree
+                  ? { worktree: originWorktree }
+                  : {}),
                 returnToPipeline: savedPipelineInfo
                   ? returnTargetForPipeline(savedPipelineInfo, cwd, {
                       returnToEntryId,

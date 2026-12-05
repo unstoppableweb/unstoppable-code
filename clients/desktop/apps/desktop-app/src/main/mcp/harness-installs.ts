@@ -264,8 +264,9 @@ async function requireServer(
   deps: McpHarnessInstallDeps,
   serverId: string,
   configId: string,
+  snapshot?: McpServerFile,
 ): Promise<{ file: McpServerFile; server: StagedMcpServer }> {
-  const file = await deps.loadServer(serverId);
+  const file = snapshot ?? (await deps.loadServer(serverId));
   if (file === undefined) throw new Error('This MCP server is not installed.');
   const server = stagedMcpServer(file, configId);
   if (server === undefined)
@@ -281,6 +282,7 @@ async function requireServer(
 export async function installMcpServerForHarnesses(
   deps: McpHarnessInstallDeps,
   request: InstallMcpServerForHarnessesRequest,
+  admission?: { file: McpServerFile; assertCurrent: () => void },
 ): Promise<McpServerHarnessInstalls | null> {
   // Checked again when the record is written: a removal while the harnesses
   // are staged discards this Add rather than recreating its record.
@@ -290,19 +292,24 @@ export async function installMcpServerForHarnesses(
     deps,
     request.serverId,
     request.configId,
+    admission?.file,
   );
+  admission?.assertCurrent();
   const checked: ConfirmedSetUpHarnesses =
     (await deps.confirmedSetUpHarnesses?.()) ?? {
       confirmed: [],
       pending: [],
     };
+  admission?.assertCurrent();
   const compatibility = await deps.compatibility(file);
+  admission?.assertCurrent();
   // Catching up stages only harnesses the record has no state for; a
   // recorded one is neither staged again nor rewritten (CAN-6817).
   const latest =
     request.mode === 'catch-up'
       ? (await deps.store.read())[request.serverId]
       : undefined;
+  admission?.assertCurrent();
   const recorded = latest?.configId === request.configId ? latest : undefined;
   const absent = (harness: HarnessCompatibilityHarness): boolean =>
     recorded?.harnesses[harness] === undefined;
@@ -322,8 +329,10 @@ export async function installMcpServerForHarnesses(
   const harnesses: Partial<
     Record<HarnessCompatibilityHarness, McpHarnessInstallState>
   > = {};
-  for (const harness of targets)
+  for (const harness of targets) {
     harnesses[harness] = await stage(deps, harness, server);
+    admission?.assertCurrent();
+  }
   for (const harness of pending)
     harnesses[harness] = {
       status: 'failed',
@@ -335,6 +344,7 @@ export async function installMcpServerForHarnesses(
   // Merged into the latest record in one store step (CAN-6817), so a
   // concurrent Try again or sync keeps its own harnesses.
   const record = await deps.store.update(request.serverId, (existing) => {
+    admission?.assertCurrent();
     if (removalGeneration(request.serverId) !== generation) {
       removed = true;
       return existing;

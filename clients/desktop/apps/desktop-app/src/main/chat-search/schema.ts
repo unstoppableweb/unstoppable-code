@@ -1,4 +1,5 @@
 import { mkdirSync, rmSync } from 'node:fs';
+import { rm } from 'node:fs/promises';
 import { dirname } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { isSqliteRow } from './sqlite-rows';
@@ -22,8 +23,11 @@ import { isSqliteRow } from './sqlite-rows';
  * filter scanned the whole index; existing body rows have no recorded rowid.
  * Version 11 keys worktree documents by the worktree's UUID instead of its
  * name, so an index built before UUID IDs is rebuilt under the current IDs.
+ * Version 12 never indexes workflow assistant chats. Earlier files can hold
+ * their text, including in freed pages and WAL frames that dropping tables
+ * keeps, so a file from another version is deleted rather than rebuilt in it.
  */
-export const CHAT_SEARCH_SCHEMA_VERSION = 11;
+export const CHAT_SEARCH_SCHEMA_VERSION = 12;
 
 const REQUIRED_TABLES = [
   'search_meta',
@@ -177,26 +181,89 @@ function closeQuietly(db: DatabaseSync | null): void {
   }
 }
 
-function removeDatabaseFiles(dbPath: string): void {
-  for (const path of [dbPath, `${dbPath}-shm`, `${dbPath}-wal`]) {
-    try {
-      rmSync(path, { force: true });
-    } catch {
-      // A memory fallback below still keeps search usable.
-    }
-  }
+function databaseFilePaths(dbPath: string): string[] {
+  return [dbPath, `${dbPath}-shm`, `${dbPath}-wal`, `${dbPath}-journal`];
 }
 
-export function openChatSearchDatabase(dbPath: string): DatabaseSync {
+function isNotDirectoryError(error: unknown): boolean {
+  return (
+    typeof error === 'object' &&
+    error !== null &&
+    'code' in error &&
+    error.code === 'ENOTDIR'
+  );
+}
+
+/** True only when the database and every sidecar are gone. */
+function removeDatabaseFiles(dbPath: string): boolean {
+  const paths = databaseFilePaths(dbPath);
+  let removed = true;
+  for (const path of paths) {
+    try {
+      // `force` ignores a file that is already gone, so a throw means the
+      // file may still be there. ENOTDIR means a parent is a regular file,
+      // so nothing can exist at the path.
+      rmSync(path, { force: true });
+    } catch (error) {
+      if (!isNotDirectoryError(error)) removed = false;
+    }
+  }
+  return removed;
+}
+
+function openInMemoryDatabase(): DatabaseSync {
+  const fallback = new DatabaseSync(':memory:');
+  initializeDatabase(fallback);
+  return fallback;
+}
+
+/** A file written by another schema version, which may hold content it no longer keeps. */
+function hasOtherSchemaVersion(db: DatabaseSync): boolean {
+  const version = readSchemaVersion(db);
+  return version !== null && version !== CHAT_SEARCH_SCHEMA_VERSION;
+}
+
+/** An index from another schema version survived deletion and was left as it is. */
+export class ChatSearchIndexPurgeError extends Error {
+  override readonly name = 'ChatSearchIndexPurgeError';
+}
+
+/**
+ * `failIfUnpurgeable` throws `ChatSearchIndexPurgeError` instead of serving
+ * memory when an old-version file can't be deleted, for a caller that would
+ * otherwise put the index in another file.
+ */
+export function openChatSearchDatabase(
+  dbPath: string,
+  options: { failIfUnpurgeable?: boolean } = {},
+): DatabaseSync {
   let db: DatabaseSync | null = null;
   try {
     mkdirSync(dirname(dbPath), { recursive: true });
     db = new DatabaseSync(dbPath);
+    if (dbPath !== ':memory:' && hasOtherSchemaVersion(db)) {
+      db.close();
+      db = null;
+      // Never rebuild inside a file that could not be deleted: its freed
+      // pages and WAL frames would keep the content this version removes.
+      if (!removeDatabaseFiles(dbPath))
+        throw new ChatSearchIndexPurgeError(
+          'The previous search index could not be removed.',
+        );
+      db = new DatabaseSync(dbPath);
+    }
     initializeDatabase(db);
     return db;
   } catch {
     closeQuietly(db);
-    removeDatabaseFiles(dbPath);
+    db = null;
+    if (!removeDatabaseFiles(dbPath)) {
+      if (options.failIfUnpurgeable)
+        throw new ChatSearchIndexPurgeError(
+          'The previous search index could not be removed.',
+        );
+      return openInMemoryDatabase();
+    }
   }
 
   try {
@@ -205,8 +272,19 @@ export function openChatSearchDatabase(dbPath: string): DatabaseSync {
     return db;
   } catch {
     closeQuietly(db);
-    const fallback = new DatabaseSync(':memory:');
-    initializeDatabase(fallback);
-    return fallback;
+    return openInMemoryDatabase();
   }
+}
+
+/**
+ * Deletes the index builds before schema 12 wrote, with every sidecar, each
+ * on its own so a leftover `-wal` goes even when the main file is gone. Only
+ * those builds use this path, so nothing here opens or races it.
+ */
+export async function removeLegacyChatSearchIndexFiles(
+  legacyDbPath: string,
+): Promise<void> {
+  await Promise.all(
+    databaseFilePaths(legacyDbPath).map((path) => rm(path, { force: true })),
+  );
 }

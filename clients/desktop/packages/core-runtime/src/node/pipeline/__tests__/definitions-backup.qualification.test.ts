@@ -618,82 +618,95 @@ describe('pipeline definitions backup and restore (CAN-5340)', () => {
     expect(await contents()).toEqual(before);
   });
 
-  it('completes a restore killed at any row boundary, and no kill leaves an index naming a missing document', async () => {
-    seed();
-    const before = await contents();
-    const answered = await read(root);
-    const records = await backupPipelineDefinitions(options());
-    const recordsFile = join(root, 'records.json');
-    writeFileSync(recordsFile, JSON.stringify(records));
-    const dry = emptyRootWithBackups();
-    const flushed: string[] = [];
-    try {
-      await restorePipelineDefinitionsBackup(
-        records,
-        options({
-          dataRoot: dry,
-          syncDirectory: (path) => {
-            flushed.push(path.slice(realpathSync(dry).length));
-            return strictFlush(path);
-          },
-        }),
-      );
-    } finally {
-      rmSync(dry, { recursive: true, force: true });
-    }
-    const after = (path: string, nth = 1): number => {
-      let seen = 0;
-      const index = flushed.findIndex(
-        (each) => each === path && ++seen === nth,
-      );
-      if (index < 0) throw new Error(`No flush of ${path}`);
-      return index + 1;
-    };
-    const boundaries = [
-      after('/backups/pipeline-definitions-1'),
-      after(''),
-      after('/pipeline-data'),
-      after('/pipelines'),
-      after('/pipelines', 2),
-    ];
-    for (const killAt of boundaries) {
-      const killed = emptyRootWithBackups();
+  it(
+    'completes a restore killed at any row boundary, and no kill leaves an index naming a missing document',
+    async () => {
+      seed();
+      const before = await contents();
+      const answered = await read(root);
+      const records = await backupPipelineDefinitions(options());
+      const recordsFile = join(root, 'records.json');
+      writeFileSync(recordsFile, JSON.stringify(records));
+      const dry = emptyRootWithBackups();
+      const flushed: string[] = [];
       try {
-        const child = spawnSync(
-          process.execPath,
-          [
-            '--disable-warning=ExperimentalWarning',
-            '--import',
-            'tsx',
-            join(__dirname, 'definitions-backup-kill.fixture.ts'),
-            killed,
-            recordsFile,
-            String(killAt),
-          ],
-          { encoding: 'utf8', timeout: 60_000 },
-        );
-        expect({ killAt, signal: child.signal, stderr: child.stderr }).toEqual({
-          killAt,
-          signal: 'SIGKILL',
-          stderr: '',
-        });
-        expect([[], listed(root)]).toContainEqual(listed(killed));
         await restorePipelineDefinitionsBackup(
           records,
-          options({ dataRoot: killed }),
+          options({
+            dataRoot: dry,
+            syncDirectory: (path) => {
+              flushed.push(path.slice(realpathSync(dry).length));
+              return strictFlush(path);
+            },
+          }),
         );
-        expect(await contents(killed)).toEqual(before);
-        expect(await read(killed)).toEqual(answered);
-        expect(
-          existsSync(
-            join(killed, 'backups/pipeline-definitions-1/restore-journal.json'),
-          ),
-        ).toBe(false);
       } finally {
-        rmSync(killed, { recursive: true, force: true });
+        rmSync(dry, { recursive: true, force: true });
       }
-    }
-  });
+      const after = (path: string, nth = 1): number => {
+        let seen = 0;
+        const index = flushed.findIndex(
+          (each) => each === path && ++seen === nth,
+        );
+        if (index < 0) throw new Error(`No flush of ${path}`);
+        return index + 1;
+      };
+      const boundaries = [
+        after('/backups/pipeline-definitions-1'),
+        after(''),
+        after('/pipeline-data'),
+        after('/pipelines'),
+        after('/pipelines', 2),
+      ];
+      for (const killAt of boundaries) {
+        const killed = emptyRootWithBackups();
+        try {
+          const child = spawnSync(
+            process.execPath,
+            [
+              '--disable-warning=ExperimentalWarning',
+              '--import',
+              'tsx',
+              join(__dirname, 'definitions-backup-kill.fixture.ts'),
+              killed,
+              recordsFile,
+              String(killAt),
+            ],
+            { encoding: 'utf8', timeout: 60_000 },
+          );
+          expect({
+            killAt,
+            signal: child.signal,
+            stderr: child.stderr,
+          }).toEqual({
+            killAt,
+            signal: 'SIGKILL',
+            stderr: '',
+          });
+          expect([[], listed(root)]).toContainEqual(listed(killed));
+          await restorePipelineDefinitionsBackup(
+            records,
+            options({ dataRoot: killed }),
+          );
+          expect(await contents(killed)).toEqual(before);
+          expect(await read(killed)).toEqual(answered);
+          expect(
+            existsSync(
+              join(
+                killed,
+                'backups/pipeline-definitions-1/restore-journal.json',
+              ),
+            ),
+          ).toBe(false);
+        } finally {
+          rmSync(killed, { recursive: true, force: true });
+        }
+      }
+      // Five `node --import tsx` restores. A cold start on a loaded runner
+      // exceeds Jest's 5s default; the crash-point scenarios use this budget.
+    },
+    CRASH_POINTS_TIMEOUT_MS,
+  );
 
   it('refuses to resume over writes made after a failed restore, unless a person confirms and logs the loss', async () => {
     seed();

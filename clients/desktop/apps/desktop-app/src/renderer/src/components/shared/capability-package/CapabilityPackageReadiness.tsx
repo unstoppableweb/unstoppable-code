@@ -111,7 +111,8 @@ export function CapabilityPackageReadiness({
   return (
     <Surface
       as="section"
-      variant="inset"
+      variant="sunken"
+      corner="8"
       className=""
       data-testid="pipeline-trigger-modal-package-readiness"
       data-status={readiness.status}

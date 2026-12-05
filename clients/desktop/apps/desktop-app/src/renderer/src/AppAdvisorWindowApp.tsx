@@ -623,6 +623,18 @@ export function AppAdvisorWindowApp(): JSX.Element {
         }
         return;
       }
+      if (command.type === 'archive_entry') {
+        // The main sidebar's Archive on an Orchestrator chat row (CAN-9018).
+        // This store owns the chat, so it archives it as its own Archive
+        // does and, when it is open here, moves to the next chat or the
+        // Primary. Awaited so a later selection runs after it.
+        await useStandaloneChatStore
+          .getState()
+          .deleteWorkEntry(command.entryId, APP_ADVISOR_PROJECT_ID, {
+            lockAfterArchive: true,
+          });
+        return;
+      }
       if (command.type === 'new_entry') {
         await startAppAdvisorNewEntry();
         return;
@@ -681,7 +693,7 @@ export function AppAdvisorWindowApp(): JSX.Element {
 
   return (
     <Surface
-      variant={floating || docked ? 'advisor-window-clear' : 'app-pane'}
+      variant={floating || docked ? 'section' : 'app-pane'}
       extent="viewport"
       className="flex w-screen flex-col overflow-hidden"
     >

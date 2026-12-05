@@ -54,7 +54,7 @@ function signInPresentation(
   const { status } = signIn;
   let description: ReactNode;
   if (status === null) {
-    description = 'Checking sign-in…';
+    description = 'Checking login…';
   } else if (status.authenticated) {
     description = signedInProviderLine(status, signIn.detail);
   } else {

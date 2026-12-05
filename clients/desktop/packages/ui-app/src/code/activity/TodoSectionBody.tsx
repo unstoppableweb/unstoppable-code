@@ -77,7 +77,7 @@ function TodoItemRow({ item }: { item: TodoSectionBodyItem }): JSX.Element {
   const isActive = item.status === 'in_progress';
 
   return (
-    <Surface variant="group">
+    <Surface variant="subtle">
       <div
         className="flex items-center gap-2.5 px-3 py-2"
         data-testid="activity-todo-item"

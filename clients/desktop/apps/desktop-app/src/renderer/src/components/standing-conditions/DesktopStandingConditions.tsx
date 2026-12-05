@@ -100,7 +100,7 @@ function useLocalStandingConditions(): readonly StandingConditionInput[] {
                   openCloudAccountSettings();
                 },
               }
-            : { label: 'Sign in', onAction: startHostedSettingsSignIn },
+            : { label: 'Log in', onAction: startHostedSettingsSignIn },
       });
     }
     if (probes.claude.unreachable) {

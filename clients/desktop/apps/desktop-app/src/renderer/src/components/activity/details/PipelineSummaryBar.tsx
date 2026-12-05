@@ -94,7 +94,7 @@ export function PipelineSummaryBar({
       gap="item"
       // A container, so the facts reflow with the width the bar is given (a
       // narrow panel, a rail, a zoomed window), not the window's width.
-      variant="group"
+      variant="subtle"
       padding="default"
       className="@container"
       data-testid="pipeline-summary-bar"

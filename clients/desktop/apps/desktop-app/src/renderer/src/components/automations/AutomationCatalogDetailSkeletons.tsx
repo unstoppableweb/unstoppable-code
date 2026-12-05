@@ -36,7 +36,7 @@ export function SharedAutomationDetailSkeleton(): JSX.Element {
       label="Loading automation"
       testId="shared-automation-detail-loading"
     >
-      <Surface variant="inset" padding="default" gap="group">
+      <Surface variant="sunken" corner="8" padding="default" gap="group">
         <div className="min-w-0">
           <Heading level={3} variant="section" truncate>
             {SAMPLE_NAME}

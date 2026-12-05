@@ -12,8 +12,8 @@
  */
 
 /**
- * Voice dictation runs on macOS (the system's speech recognizer) and Linux
- * (the bundled helper with a downloaded speech model). The voice IPC
+ * Voice dictation runs on macOS (voice mode's speech engine) and Linux (the
+ * bundled helper), both with a downloaded speech model. The voice IPC
  * handlers stay registered on every platform so the renderer can call them
  * safely, but they short-circuit to unsupported responses elsewhere.
  */
@@ -30,10 +30,9 @@ export function isVoiceDictationPlatform(platform: NodeJS.Platform): boolean {
 }
 
 /**
- * Whether dictation needs the operating system's microphone and Speech
- * Recognition permissions (macOS TCC). Linux has no such prompt: Chromium
- * grants audio-only capture, and getUserMedia reports a missing or busy
- * device.
+ * Whether dictation needs the operating system's microphone permission
+ * (macOS TCC). Linux has no such prompt: Chromium grants audio-only
+ * capture, and getUserMedia reports a missing or busy device.
  */
 export function isVoiceSystemAccessPlatform(
   platform: NodeJS.Platform,

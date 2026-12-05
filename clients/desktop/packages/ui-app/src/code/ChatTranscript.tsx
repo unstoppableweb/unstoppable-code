@@ -1,6 +1,9 @@
 'use client';
 
-import { outputlessProjectedAutoResumes } from '@canopy/ui-shared/components/chat';
+import {
+  CHAT_META_TEXT_CLASS,
+  outputlessProjectedAutoResumes,
+} from '@canopy/ui-shared/components/chat';
 import {
   BotSilentRunFold,
   ChatEmptyState,
@@ -544,7 +547,7 @@ export function ChatTranscript({
   ) : working ? (
     <div
       {...(workingStatus === null ? {} : { role: 'status' })}
-      className="flex items-center gap-2 px-3 py-1 text-xs fg-secondary"
+      className={`flex items-center gap-2 px-3 py-1 ${CHAT_META_TEXT_CLASS}`}
       data-testid="chat-transcript-streaming"
     >
       <ThinkingSpinner />

@@ -55,7 +55,10 @@ import {
   type SlackConnectThisComputerResult,
 } from '@canopy/desktop-shared/types';
 import { setAccountProxyRemoteSignInProvider } from '../account-proxy/remote-sign-in';
-import { getDesktopCanopyRuntime } from '../canopy-runtime/desktop-runtime-access';
+import {
+  getDesktopCanopyRuntime,
+  peekDesktopCanopyRuntime,
+} from '../canopy-runtime/desktop-runtime-access';
 import { createRemoteCoreAccess } from './host/remote-core-access';
 import {
   registerCanopyPorts,
@@ -85,6 +88,7 @@ import {
   revokeDeviceRelayAccess,
 } from '../canopy-cloud/client';
 import { openStrictAuthenticatedCloudPage } from '../canopy-cloud/authenticated-cloud-page';
+import { saveMessagingChannelListening } from '../lib/messaging-channel-listening';
 import { CLIENT_FEATURE_FLAGS } from '@canopy/protocol/feature-flags';
 import { broadcastPreferencesChanged } from '../lib/preferences-broadcast';
 import type { SlackConnectDeps } from './slack-connect';
@@ -121,10 +125,7 @@ import {
   MAIN_WINDOW_RENDERER_PAGE,
 } from '../lib/renderer-pages';
 import { shouldShowUiAutomationWindow } from '../lib/ui-automation-window';
-import {
-  readPreferencesFile,
-  updatePreferencesFile,
-} from '../lib/preferences-store';
+import { readPreferencesFile } from '../lib/preferences-store';
 import { getSecretStoragePolicy } from '../lib/secure-storage-policy';
 import {
   applySavedUiZoom,
@@ -669,7 +670,10 @@ export function initializeRemoteControl(options: {
       if (!browserService) throw new Error('The in-app browser is not ready.');
       await browserService.openRemotePreviewTab(deviceId, url);
     },
-    core: createRemoteCoreAccess(getDesktopCanopyRuntime),
+    core: createRemoteCoreAccess(
+      getDesktopCanopyRuntime,
+      peekDesktopCanopyRuntime,
+    ),
     // A paired person's answer to a RequestSecrets form (U7): the local
     // form's own settlement, loaded on first use.
     secretRequests: {
@@ -710,6 +714,26 @@ export function initializeRemoteControl(options: {
         return hostedSlackOrchestratorReads.turnStatus(request);
       },
     },
+    hostedMessagingReads: (
+      channel,
+    ): {
+      readsChat(entryId: string, chatId: string): Promise<boolean>;
+      turnStatus(request: unknown): Promise<unknown>;
+    } => ({
+      readsChat: async (entryId, chatId): Promise<boolean> => {
+        const { hostedMessagingOrchestratorReads } =
+          await import('./host/hosted-chat-desktop');
+        return hostedMessagingOrchestratorReads(channel).readsChat(
+          entryId,
+          chatId,
+        );
+      },
+      turnStatus: async (request): Promise<unknown> => {
+        const { hostedMessagingOrchestratorReads } =
+          await import('./host/hosted-chat-desktop');
+        return hostedMessagingOrchestratorReads(channel).turnStatus(request);
+      },
+    }),
     completeAccountProxySignIn: async (
       controllerDeviceId,
       callback,
@@ -1056,9 +1080,11 @@ function slackConnectDeps(service: RemoteControlService): SlackConnectDeps {
       service.armExpectedPairing(controllerDeviceId),
     hasHostedController: (): boolean => service.hasHostedController(),
     enableSlackMentions: async (): Promise<void> => {
-      await updatePreferencesFile(() => ({
-        slackOrchestratorRequestsEnabled: true,
-      }));
+      // Slack's old key and the per-channel map together (CAN-9004).
+      await saveMessagingChannelListening({
+        channel: 'slack',
+        listening: true,
+      });
       broadcastPreferencesChanged();
     },
     setAllowIncoming: (allow: true): Promise<RemoteControlState> =>

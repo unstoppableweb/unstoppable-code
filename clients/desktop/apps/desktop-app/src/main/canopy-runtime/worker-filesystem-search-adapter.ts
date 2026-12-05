@@ -30,6 +30,7 @@ import { listIgnoredPathEntries } from '../lib/git';
 import { readPreferencesFile } from '../lib/preferences-store';
 import { validateId } from '../lib/validation';
 import { readBoundaryForRoot } from '../services/files-service';
+import { REMOTE_DEVICE_PRINCIPAL_PREFIX } from './desktop-ipc-caller';
 import { RENDERER_RELAY_LIMITS } from './renderer-relay/relay';
 import {
   requireDesktopScope,
@@ -43,10 +44,24 @@ export interface WorkerFilesystemSearchServices {
   ): Promise<FileBrowserRootsResult>;
   readFileIndexingPreferences(): Promise<FileIndexingPreferences>;
   /** Desktop Git's `ls-files --others --ignored` listing, as today's index. */
-  listIgnoredPathEntries(root: string): Promise<string[]>;
+  listIgnoredPathEntries(root: string, signal?: AbortSignal): Promise<string[]>;
   readBoundaryForRoot(
     root: FileBrowserRoot,
   ): FileSystemReadBoundary | undefined;
+}
+
+/** Paused search walks one paired controller keeps; its oldest goes first. */
+export const REMOTE_DEVICE_MAX_SEARCH_WALKS = 4;
+
+/** Searches one paired controller may run at once; past it, retry. */
+export const REMOTE_SEARCHES_IN_FLIGHT = 2;
+
+function busy(): CanopyOperationError {
+  return new CanopyOperationError({
+    kind: 'resource_exhausted',
+    message: 'Too many searches are running for this device. Try again.',
+    retry: { kind: 'same_request', delayMs: 1_000 },
+  });
 }
 
 export const DEFAULT_FILE_SEARCH_SERVICES: WorkerFilesystemSearchServices = {
@@ -115,11 +130,17 @@ export function createWorkerFilesystemSearchAdapter(
 ): WorkerFilesystemSearchHandlerMap {
   const services = options.services ?? DEFAULT_FILE_SEARCH_SERVICES;
   const policy = createFileIndexingMatchPolicy(hostPlatformOperatingSystem());
+  // A paired controller's searches running now, by principal. A place is
+  // held until the handler settles, past an aborted request, so a walk still
+  // reading a directory counts (CAN-8398 1c).
+  const running = new Map<string, number>();
   return {
     'worker.filesystem.search': async (
       params,
       context,
     ): Promise<WorkerFilesystemSearchResult> => {
+      const owner = context.caller.principalId;
+      let counted = false;
       try {
         const { projectId, worktreeId } = requireDesktopScope(params.scope);
         validateId(projectId, 'projectId');
@@ -129,6 +150,20 @@ export function createWorkerFilesystemSearchAdapter(
           worktreeId,
           params.fileRootId,
         );
+        // A paired controller's own searches (not the file index it reads
+        // through the bridge) are bounded per controller.
+        const remote =
+          !projected && owner.startsWith(REMOTE_DEVICE_PRINCIPAL_PREFIX);
+        if (remote) {
+          const inFlight = running.get(owner) ?? 0;
+          if (inFlight >= REMOTE_SEARCHES_IN_FLIGHT) throw busy();
+          running.set(owner, inFlight + 1);
+          counted = true;
+        }
+        const deadlineAt =
+          context.metadata.deadlineAt === undefined
+            ? undefined
+            : Date.parse(context.metadata.deadlineAt);
         const page = await options.engine.search(params, {
           resolve: async () => {
             const root =
@@ -156,7 +191,7 @@ export function createWorkerFilesystemSearchAdapter(
                 policy,
                 ...(readBoundary && { readBoundary }),
                 listIgnoredPathEntries: (path): Promise<string[]> =>
-                  services.listIgnoredPathEntries(path),
+                  services.listIgnoredPathEntries(path, context.signal),
               },
             };
           },
@@ -164,11 +199,20 @@ export function createWorkerFilesystemSearchAdapter(
             maxResultBytes: RENDERER_RELAY_LIMITS.maxReplyBytes,
           }),
           signal: context.signal,
+          ...(deadlineAt !== undefined && { deadlineAt }),
+          owner,
+          ...(remote && { maxOwnerWalks: REMOTE_DEVICE_MAX_SEARCH_WALKS }),
         });
         options.projection?.capture(page);
         return page.result;
       } catch (error) {
         throw toSearchError(error);
+      } finally {
+        if (counted) {
+          const left = (running.get(owner) ?? 1) - 1;
+          if (left > 0) running.set(owner, left);
+          else running.delete(owner);
+        }
       }
     },
   };

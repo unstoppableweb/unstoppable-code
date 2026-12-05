@@ -107,6 +107,11 @@ function assertRun(run: DelegationRun): void {
  * The scope's chat storage owns these files. Copies and removal run under
  * the scope lease; appends run outside it and only add whole lines, so a
  * copy taken mid-append at worst ends in a torn line, which reads skip.
+ *
+ * A sealed scope (a workflow assistant's) keeps no such logs (phase 01d3c):
+ * its delegations use sealed child streams, and a plaintext line appended in
+ * place could be neither sealed nor authenticated as these files are written.
+ * It refuses to write one and never reads one, so a planted file is ignored.
  */
 export class ChatDelegationLogs {
   private readonly stats = new Map<string, LogStats>();
@@ -121,6 +126,7 @@ export class ChatDelegationLogs {
   public constructor(
     private readonly transcriptsRoot: string,
     private readonly readOnly = false,
+    private readonly sealed = false,
   ) {
     this.deleteFence = chatChildDeleteFence(transcriptsRoot);
   }
@@ -168,6 +174,11 @@ export class ChatDelegationLogs {
 
   private assertWritable(): void {
     if (this.readOnly) throw new Error('Delegation log store is read-only');
+  }
+
+  private assertUnsealed(): void {
+    if (this.sealed)
+      throw new Error('A workflow chat scope keeps no legacy delegation logs');
   }
 
   private serial<T>(path: string, work: () => Promise<T>): Promise<T> {
@@ -220,6 +231,7 @@ export class ChatDelegationLogs {
     items: readonly AgentDelegationTranscriptItem[],
   ): Promise<void> {
     this.assertWritable();
+    this.assertUnsealed();
     if (items.length === 0) return;
     for (const item of items)
       if (!isAgentDelegationTranscriptItem(item))
@@ -297,6 +309,7 @@ export class ChatDelegationLogs {
     run: DelegationRun,
   ): Promise<AgentDelegationTranscriptItem[]> {
     const path = this.path(chatId, run);
+    if (this.sealed) return [];
     return this.serial(path, async () =>
       liveItems((await this.readText(path)) ?? ''),
     );
@@ -304,6 +317,7 @@ export class ChatDelegationLogs {
 
   /** Whether the run has a log. */
   public async has(chatId: string, run: DelegationRun): Promise<boolean> {
+    if (this.sealed) return false;
     try {
       await stat(this.path(chatId, run));
       return true;
@@ -333,6 +347,7 @@ export class ChatDelegationLogs {
       return;
     const items = await this.read(sourceChatId, run);
     if (items.length === 0) return;
+    destination.assertUnsealed();
     const target = destination.path(targetChatId, run);
     destination.deleteFence.restore(targetChatId);
     await destination.serial(target, async () => {

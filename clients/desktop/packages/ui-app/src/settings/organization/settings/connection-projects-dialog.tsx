@@ -309,7 +309,7 @@ export function ConnectionProjectsDialog({
           <span className={REPLAY_MASK_CLASS}>{connection.name}</span>
         </>
       }
-      subtitle="People on these projects can use it without seeing its sign-in."
+      subtitle="People on these projects can use it without seeing its login."
       dataTestId="organization-connector-projects-dialog"
       maxWidth="md"
       trapFocus

@@ -297,6 +297,7 @@ export type PipelineProjectBotOptions = Pick<
   | 'plannedTaskId'
   | 'reuseStarterChat'
   | 'newChat'
+  | 'primaryScopeTab'
 >;
 
 /**

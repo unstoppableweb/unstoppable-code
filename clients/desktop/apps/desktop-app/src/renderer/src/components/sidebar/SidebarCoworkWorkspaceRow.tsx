@@ -1,4 +1,5 @@
 import { Button, ControlButton, MoreRow } from '@canopy/ui-shared/components';
+import { MessagingChannelMark } from '@canopy/ui-app/settings/messaging/MessagingChannelMark';
 import {
   SidebarDropLine,
   SidebarWorkspaceFrame,
@@ -826,11 +827,22 @@ function SidebarWorkEntryRowContent({
     [readUnreadRows],
   );
 
-  // BOTS-21: a Bot-created entry shows its creator; other rows are unchanged.
+  // BOTS-21: a Bot-created entry shows its creator. CAN-9004: a messaging
+  // channel's conversations entry shows that channel's mark. The two never
+  // meet: the computer creates conversations entries, never a Bot. Other rows
+  // are unchanged.
   const creatorBotId = entry.createdBy?.botId;
+  const messagingChannel = entry.messagingChannel;
   const creatorSlot = useMemo(
     () =>
-      creatorBotId === undefined ? undefined : (
+      messagingChannel !== undefined ? (
+        <span
+          className="inline-flex"
+          data-testid={`sidebar-messaging-channel-mark-${messagingChannel}`}
+        >
+          <MessagingChannelMark channel={messagingChannel} />
+        </span>
+      ) : creatorBotId === undefined ? undefined : (
         <DesktopBotCreatorMark
           botId={creatorBotId}
           projectId={workspaceId}
@@ -840,7 +852,7 @@ function SidebarWorkEntryRowContent({
             : { testIdSuffix: pinnedSurface })}
         />
       ),
-    [creatorBotId, workspaceId, entry.id, pinnedSurface],
+    [messagingChannel, creatorBotId, workspaceId, entry.id, pinnedSurface],
   );
 
   const commitRename = useCallback(

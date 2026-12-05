@@ -26,8 +26,8 @@ import type {
 } from '@canopy/execution-engine/types/mcp-servers';
 import type { SecretValueInput } from '@canopy/execution-engine/types/stored-secrets';
 
-const REOPEN_ENDED = 'That sign-in has ended. Sign in again.';
-const REOPEN_FAILED = "Couldn't open the sign-in page. Try again.";
+const REOPEN_ENDED = 'That login has ended. Log in again.';
+const REOPEN_FAILED = "Couldn't open the login page. Try again.";
 
 interface PendingConnection {
   /** Settles after cancellation rollback and owned-key release. */

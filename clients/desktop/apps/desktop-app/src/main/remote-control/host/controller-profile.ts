@@ -301,7 +301,12 @@ export function controllerPushWithheld(
  */
 const FIRST_PARTY_CLIENT_NAMES: Readonly<
   Record<HostedFirstPartyClient, string>
-> = { slack: 'Slack' };
+> = {
+  slack: 'Slack',
+  telegram: 'Telegram',
+  discord: 'Discord',
+  webhook: 'Webhook',
+};
 
 /** Domain label for the hosted agent attribution's connection identifier. */
 const HOSTED_AGENT_SENDER_LABEL = 'canopy-hosted-agent-sender-v1';

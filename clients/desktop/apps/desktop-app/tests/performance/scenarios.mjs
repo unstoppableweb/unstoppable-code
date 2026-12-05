@@ -6546,8 +6546,19 @@ async function waitForChatSearchResult(page, needle, chatId) {
   );
 }
 
+/**
+ * The index the measured build wrote: schema 11 and later use
+ * `chat-search-v11.sqlite`, earlier builds `chat-search.sqlite`, so matched
+ * runs against a pre-schema-11 baseline still find its database.
+ */
+function chatSearchIndexPath(userDataDir) {
+  const current = path.join(userDataDir, 'derived', 'chat-search-v11.sqlite');
+  const legacy = path.join(userDataDir, 'derived', 'chat-search.sqlite');
+  return existsSync(current) || !existsSync(legacy) ? current : legacy;
+}
+
 function chatSearchIndexStorageStats(userDataDir) {
-  const dbPath = path.join(userDataDir, 'derived', 'chat-search.sqlite');
+  const dbPath = chatSearchIndexPath(userDataDir);
   const bytes = (filePath) =>
     existsSync(filePath) ? statSync(filePath).size : 0;
   return {
@@ -6558,7 +6569,7 @@ function chatSearchIndexStorageStats(userDataDir) {
 }
 
 function chatSearchIndexCheckpointState(userDataDir) {
-  const dbPath = path.join(userDataDir, 'derived', 'chat-search.sqlite');
+  const dbPath = chatSearchIndexPath(userDataDir);
   if (!existsSync(dbPath)) return { unavailable: 'database-missing' };
   let database;
   try {

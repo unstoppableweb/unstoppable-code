@@ -41,9 +41,9 @@ function status(
     case 'reauth_required':
       return {
         authStatus: 'expired',
-        authStatusLabel: 'Needs sign-in',
+        authStatusLabel: 'Needs login',
         canConnect: true,
-        connectActionLabel: 'Sign in on the web',
+        connectActionLabel: 'Log in on the web',
       };
     case 'not_connected':
       return {

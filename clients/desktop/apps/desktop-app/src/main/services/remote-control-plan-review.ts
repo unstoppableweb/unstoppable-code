@@ -22,7 +22,7 @@ export interface PlanReviewProjectionTab {
  * review and every id the approval must echo. Fails closed: a missing source
  * is never read as Claude (unlike the renderer's fallback), a Codex proposal
  * the renderer hasn't linked to a tracked plan stays hidden until it does,
- * and Cursor and Antigravity stay unprojected. So does a proposal whose
+ * and Cursor stays unprojected (CAN-8962). So does a proposal whose
  * revision isn't saved yet (`revisionPending`, CAN-8890): the chat would
  * still name the previous revision.
  */

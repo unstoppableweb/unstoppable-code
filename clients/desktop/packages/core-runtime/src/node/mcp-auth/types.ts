@@ -58,6 +58,13 @@ export interface McpUpstreamAuthorizer {
 export interface McpConnectionCredentials extends McpUpstreamAuthorizer {
   /** Idempotent. Outstanding handles of the credential go stale. */
   release(credential: McpCredentialRef): void;
+  /**
+   * The revocation generation of the credential's grant: it changes when a
+   * revocation for its scope commits (a clear, invalidation, error or
+   * migration), so data obtained under an earlier generation can be told
+   * apart. Undefined for an unknown credential.
+   */
+  generation?(credential: McpCredentialRef): number | undefined;
 }
 
 /** The credential owner's side; Electron main implements it until V6 composes the vault. */

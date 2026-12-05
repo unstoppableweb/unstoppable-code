@@ -12,14 +12,14 @@ const CONNECTION_CHECK_FAILED: InlineFailure = {
   error: "Couldn't check your Google connection. Try again.",
 };
 const SIGN_IN_REQUIRED: InlineFailure = {
-  error: 'Sign in with your personal Google account to refresh models.',
+  error: 'Log in with your personal Google account to refresh models.',
 };
 const MODEL_REFRESH_FAILED: InlineFailure = {
   error: "Couldn't refresh Antigravity models. Try again.",
 };
 const PAIRED_SIGN_IN: InlineFailure = {
   error:
-    'To sign in to Google, open Providers in Settings on the paired computer.',
+    'To log in to Google, open Providers in Settings on the paired computer.',
 };
 
 interface ConnectionAttempt {

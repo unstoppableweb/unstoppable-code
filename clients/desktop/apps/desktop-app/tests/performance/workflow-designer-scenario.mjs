@@ -33,9 +33,9 @@ const OPEN_TIMEOUT_MS = 180_000;
 const SETTLE_QUIET_MS = 600;
 // Phase 04's stored Designer view choice (renderer localStorage).
 const DESIGNER_VIEW_STORAGE_PREFIX = 'canopy.workflows.designerView.v1:';
-// A Definition pane of about 880 px: under Tree's 1000 px drill-in boundary,
-// over List's 760 px.
-const STEP_OPEN_VIEWPORT = Object.freeze({ width: 1900, height: 900 });
+// A Definition pane of about 880 px fits either view. It is under Tree's
+// 1000 px drill-in boundary and over List's 760 px boundary.
+const DESIGNER_VIEWPORT = Object.freeze({ width: 1900, height: 900 });
 const SETTLE_TIMEOUT_MS = 60_000;
 const CARD = '[data-testid="workflow-designer-card"]';
 const OUTLINE_STEP_ROW = '[data-testid^="workflow-designer-outline-row-card-"]';
@@ -125,6 +125,7 @@ function seedDesignerView(page, view) {
 }
 
 async function openWorkflowInYaml(page, openPipelinesPage, view, steps) {
+  await page.setViewportSize(DESIGNER_VIEWPORT);
   // A List picked in an earlier sample is remembered per workflow; seeding
   // Tree keeps the same Tree-first warm-up on every sample and build.
   await seedDesignerView(page, 'tree');
@@ -212,6 +213,7 @@ export function workflowDesignerScenarios({
   const directScenario = (view) => ({
     prepare: prepareWorkflowDesigner,
     beforeCapture: async ({ page }) => {
+      await page.setViewportSize(DESIGNER_VIEWPORT);
       await seedDesignerView(page, view);
       await openPipelinesPage(page);
       await page
@@ -289,7 +291,7 @@ export function workflowDesignerScenarios({
     'workflow-designer-step-open': {
       prepare: prepareWorkflowDesigner,
       beforeCapture: async ({ page, fixture }) => {
-        await page.setViewportSize(STEP_OPEN_VIEWPORT);
+        await page.setViewportSize(DESIGNER_VIEWPORT);
         await openWorkflowInYaml(
           page,
           openPipelinesPage,

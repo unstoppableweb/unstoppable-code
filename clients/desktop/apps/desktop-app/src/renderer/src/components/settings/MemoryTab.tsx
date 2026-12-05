@@ -192,7 +192,7 @@ function YourMemoriesPage({
             grows with the list and the page scrolls. A memory opens in
             a dialog over the list; the page already has its title and its
             back. */}
-        <Surface variant="group" padding="none">
+        <Surface variant="subtle" padding="none">
           <div className="flex flex-col gap-2 p-1.5">
             <MemoryScopePicker
               choices={choices}

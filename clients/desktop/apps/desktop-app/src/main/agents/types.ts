@@ -29,6 +29,7 @@ export type AgentSessionTurnSettings = ChatSessionTurnSettings;
 import type { CodexContextWindowSetting } from '@canopy/execution-engine/lib/codex-context-window';
 import type { AppAdvisorToolRuntime } from '../app-advisor/runtime';
 import type { PipelineEditorToolRuntime } from '../pipeline-editor/runtime';
+import type { WorkflowAttachmentRef } from '../pipeline-editor/workflow-turn-attachments';
 import type { PipelinePackageCapabilityOverlay } from '@canopy/execution-engine/types/pipeline';
 
 export interface AgentSessionOptions {
@@ -56,6 +57,23 @@ export interface AgentSessionOptions {
   model?: ChatModel;
   selectedModel?: ChatModel;
   sdkSessionId?: string;
+  /**
+   * Keep no native provider history on disk (workflow assistant chats). The
+   * harness ignores `sdkSessionId`, never resumes by id, and prefixes the first
+   * message of each new native conversation with `recoverHistory`, the chat's
+   * earlier turns rebuilt from the Canopy transcript.
+   */
+  nativeHistory?: {
+    readonly persist: false;
+    readonly recoverHistory: (
+      userMessageId: string | undefined,
+    ) => Promise<string>;
+    /**
+     * Forget the stored id of the previous native conversation before a new
+     * one starts, so its events are not read against a root that is gone.
+     */
+    readonly forgetNativeConversation: () => Promise<void>;
+  };
   codexReconstructionSeedId?: string;
   /** Fork the resumed Claude session instead of continuing it in place. */
   claudeForkSession?: boolean;
@@ -182,6 +200,13 @@ export interface AgentSessionSendOptions {
   lifecycleExecutionId?: string;
   /** Antigravity acknowledges a seeded prompt after the native turn completes. */
   onPromptCompleted?: () => Promise<void>;
+  /**
+   * Sealed workflow assistant attachments the turn delivers (phase 01e4).
+   * Claude and Codex bind them to the session's Pipeline Editor runtime under
+   * `userMessageId`; the provider reads each through ReadWorkflowAttachment,
+   * in memory, and no decrypted copy is written to disk.
+   */
+  inMemoryAttachments?: readonly WorkflowAttachmentRef[];
 }
 
 /**

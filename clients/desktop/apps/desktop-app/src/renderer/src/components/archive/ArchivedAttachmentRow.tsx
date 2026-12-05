@@ -21,8 +21,8 @@ export function ArchivedAttachmentRow({
 }: ArchivedAttachmentRowProps): JSX.Element {
   return (
     <Surface
-      variant="group"
-      size="small"
+      variant="subtle"
+      corner="8"
       className="group"
       data-testid={`archived-attachment-row-${filename}`}
       onMouseEnter={onMouseEnter}

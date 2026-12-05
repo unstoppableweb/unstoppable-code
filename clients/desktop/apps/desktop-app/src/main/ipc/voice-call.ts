@@ -20,7 +20,7 @@ import {
 import { resolveVoiceId } from '@canopy/core-runtime/voice';
 import { readPreferencesFile } from '../lib/preferences-store';
 import {
-  resolveInstalledSpeechModel,
+  installedAsrModel,
   resolveInstalledVoiceModel,
 } from '../voice/speech-model-source';
 import {
@@ -101,19 +101,13 @@ async function installedModels(): Promise<{
   asr: AsrModelFiles | null;
   tts: TtsModelFiles | null;
 }> {
-  const [recognition, voices, preferences] = await Promise.all([
-    resolveInstalledSpeechModel(),
+  const [asr, voices, preferences] = await Promise.all([
+    installedAsrModel(),
     resolveInstalledVoiceModel(),
     readPreferencesFile(),
   ]);
   return {
-    asr: recognition
-      ? {
-          root: recognition.directory,
-          model:
-            recognition.architecture === 'small-streaming' ? 'small' : 'medium',
-        }
-      : null,
+    asr,
     tts: voices
       ? {
           root: voices,

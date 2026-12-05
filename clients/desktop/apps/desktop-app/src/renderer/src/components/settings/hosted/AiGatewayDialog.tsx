@@ -39,7 +39,7 @@ function AiGatewayDialogBody({
     return (
       <HostedSettingsErrorState
         code="signed_out"
-        signedOutMessage="Sign in to set up your AI gateway."
+        signedOutMessage="Log in to set up your AI gateway."
         onSignIn={(): void => {
           onClose();
           useNavigationStore.getState().openAccountOrganizationSettings({

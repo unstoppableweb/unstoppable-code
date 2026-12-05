@@ -64,6 +64,7 @@ export type AppAdvisorCoreExecutor =
   | 'repository-owner'
   | 'automation'
   | 'slack-thread'
+  | 'conversation'
   | 'resource';
 export type AppAdvisorHostPresentationExecutor =
   | 'shared-engine'
@@ -1868,6 +1869,13 @@ export const APP_ADVISOR_ACTION_DISPOSITIONS: Readonly<
   // CAN-7749: hosted reads of the Slack thread behind a Slack tab's request.
   // A Slack turn runs with no window, so these are core reads: no lease, no
   // grant and no receipt (a retried turn reads again).
+  // CAN-9004: the other messaging channels' conversation read, on Slack's
+  // terms: a windowless core read with no lease, grant or receipt.
+  'conversation.read': Object.freeze({
+    kind: 'core',
+    access: 'read',
+    executor: 'conversation',
+  }),
   'slack_thread.open_file': Object.freeze({
     kind: 'core',
     access: 'read',

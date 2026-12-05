@@ -242,7 +242,7 @@ export function McpToolSelection({
       {!allTools && tools.status !== 'loaded' && (
         <Surface
           variant="outline"
-          size="small"
+          corner="8"
           padding="compact"
           data-testid={`${dataTestId}-status`}
         >
@@ -329,11 +329,7 @@ export function McpToolSelection({
                   </Button>
                 </div>
               </div>
-              <Surface
-                variant="outline"
-                size="small"
-                className="overflow-hidden"
-              >
+              <Surface variant="outline" corner="8" className="overflow-hidden">
                 <ul
                   className="flex max-h-72 flex-col overflow-y-auto p-1"
                   data-testid={`${dataTestId}-list`}

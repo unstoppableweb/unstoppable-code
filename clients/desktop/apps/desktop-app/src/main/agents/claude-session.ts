@@ -1,4 +1,5 @@
 import { isWatchDelegatesCompatibilityName } from '@canopy/desktop-shared/node/delegation/watch-delegates-tombstone';
+import { bindInMemoryAttachments } from '../pipeline-editor/workflow-turn-attachments';
 import { isAgentSecretRequestsEnabled } from '../agent-secrets/feature-gate';
 import { secretFileReadRedirect } from '../agent-secrets/secret-files';
 import {
@@ -1982,6 +1983,12 @@ export class ClaudeCodeProvider implements AgentProvider {
       text: string,
       sendOptions?: AgentSessionSendOptions,
     ): void => {
+      // Refused before anything is queued: the turn names files it must read.
+      bindInMemoryAttachments(
+        opts.pipelineEditorRuntime?.workflowAttachments,
+        sendOptions?.userMessageId,
+        sendOptions?.inMemoryAttachments,
+      );
       advanceTurnEpoch(true);
       const queuedMessage: QueuedClaudeMessage = {
         text,
@@ -3482,6 +3489,9 @@ export class ClaudeCodeProvider implements AgentProvider {
         uuid?: UUID;
       }
       const stagedHandoffs = new WeakMap<ClaudePromptMessage, () => boolean>();
+      // A new native conversation with no stored history starts by replaying
+      // the chat's earlier turns, once, ahead of its first normal message.
+      let historyRecoveryPending = opts.nativeHistory !== undefined;
       // Async generator for multi-turn prompts (same pattern as Conductor claudeHandler.ts:1164-1196)
       const promptInput =
         (async function* (): AsyncGenerator<ClaudePromptMessage> {
@@ -3547,9 +3557,17 @@ export class ClaudeCodeProvider implements AgentProvider {
               ledger.tools !== null && !queuedMessage.steering
                 ? await ledger.tools.assignmentHint()
                 : undefined;
-            const turnText = ledgerHint
-              ? `${ledgerHint}\n\n${normalizedText}`
-              : normalizedText;
+            let recoveredHistory: string | undefined;
+            if (historyRecoveryPending && !queuedMessage.steering) {
+              historyRecoveryPending = false;
+              recoveredHistory = await opts.nativeHistory?.recoverHistory(
+                queuedMessage.userMessageId,
+              );
+              if (abortController.signal.aborted) return;
+            }
+            const turnText = [recoveredHistory, ledgerHint, normalizedText]
+              .filter((part): part is string => Boolean(part))
+              .join('\n\n');
             if (!isTypedSteer)
               onPromptDispatched(queuedMessage, startSkillUsage, deliveryUuid);
             if (!queuedMessage.steering)
@@ -4986,7 +5004,10 @@ export class ClaudeCodeProvider implements AgentProvider {
           ? { settings: admittedSdkSettings }
           : {}),
         ...(routedSdkModel ? { model: routedSdkModel } : {}),
-        ...(opts.sdkSessionId && !forkResumePointRejected
+        // Workflow assistant sessions write no native transcript, so there is
+        // nothing to resume; their history is replayed from the Canopy chat.
+        ...(opts.nativeHistory ? { persistSession: false } : {}),
+        ...(opts.sdkSessionId && !opts.nativeHistory && !forkResumePointRejected
           ? { resume: opts.sdkSessionId }
           : {}),
         ...(opts.sdkSessionId &&

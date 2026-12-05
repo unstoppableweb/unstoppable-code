@@ -67,8 +67,8 @@ export function DesktopSharePanel({
   const connect = useCallback((): void => {
     requestConnect(
       {
-        title: 'Sign in to share',
-        subtitle: `Sign in to share ${noun}s and unlock more.`,
+        title: 'Log in to share',
+        subtitle: `Log in to share ${noun}s and unlock more.`,
         toastMessage: `You're all set. You can now share this ${noun}.`,
         guestBenefits: true,
       },
@@ -94,7 +94,7 @@ export function DesktopSharePanel({
     return {
       guest: {
         message: copy.guestState ?? '',
-        action: { label: 'Sign in', onClick: connect },
+        action: { label: 'Log in', onClick: connect },
       },
       disconnected: { message: copy.emptyState ?? '' },
       unsupported: { message: copy.missingCapability ?? '' },

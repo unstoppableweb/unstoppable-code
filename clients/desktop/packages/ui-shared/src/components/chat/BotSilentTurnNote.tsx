@@ -1,6 +1,7 @@
 'use client';
 
 import { memo, type JSX } from 'react';
+import { CHAT_META_TEXT_CLASS } from '../../primitives/control-button-shared';
 
 interface BotSilentTurnNoteProps {
   /**
@@ -23,7 +24,7 @@ export const BotSilentTurnNote = memo(function BotSilentTurnNote({
       <span
         data-testid="bot-silent-turn-note"
         data-silent-input={input}
-        className="text-2xs fg-tertiary"
+        className={CHAT_META_TEXT_CLASS}
       >
         {input === 'person' ? 'No reply' : 'Handled quietly'}
       </span>

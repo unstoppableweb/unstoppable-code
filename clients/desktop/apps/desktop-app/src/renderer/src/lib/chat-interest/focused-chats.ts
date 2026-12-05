@@ -15,16 +15,17 @@ import type {
   NavigationPage,
   WorktreeSelection,
 } from '@canopy/desktop-shared/types';
-import {
-  PIPELINE_EDITOR_PROJECT_ID,
-  PIPELINE_EDITOR_WORKTREE_ID,
-} from '@canopy/desktop-shared/types';
+import {} from '@canopy/desktop-shared/types';
 import type { PanelLayoutViewModel } from '@canopy/ui-shared/panels';
 import { layoutFocusedChatIds } from './layout-focused-chats';
 
 export { layoutFocusedChatIds };
 import { isCoworkChatTarget } from '@/lib/cowork';
 import { isWorkflowsTabId } from '@/lib/navigation/workflows-target';
+import {
+  pipelineAssistantChatKey,
+  usePipelineAssistantScopeStore,
+} from '@/components/pipeline/pipelineAssistantScope';
 import { useAppAdvisorStore } from '@/stores/appAdvisorStore';
 import { useChatStore } from '@/stores/chatStore';
 import { useCurrentUiStateStore } from '@/stores/currentUiStateStore';
@@ -39,8 +40,15 @@ export type ChatInterestSurface = 'main' | 'app-advisor';
 /** Slice the Pipelines page reports its assistant drawer state under. */
 export const PIPELINE_ASSISTANT_UI_STATE_KEY = 'pipelines.chatPanel';
 
-/** The Pipeline Assistant drawer's chat scope. */
-export const PIPELINE_EDITOR_SCOPE_KEY = `${PIPELINE_EDITOR_PROJECT_ID}/${PIPELINE_EDITOR_WORKTREE_ID}`;
+/**
+ * The chat scope the Pipeline Assistant shows (phase 01g2): the open
+ * workflow's or the Library drawer's `wf-*` scope, or null before it
+ * resolves.
+ */
+export function pipelineAssistantScopeKey(): string | null {
+  const { scopeId } = usePipelineAssistantScopeStore.getState();
+  return scopeId === null ? null : pipelineAssistantChatKey(scopeId);
+}
 
 /** A pulled-out panel window: its owning worktree and its own layout. */
 export interface ChatInterestAuxLayout {
@@ -61,6 +69,8 @@ export interface ChatInterestSources {
   };
   /** Whether the Pipelines page reports its assistant drawer open. */
   readonly pipelineAssistantOpen: boolean;
+  /** The assistant's chat scope key, null before it resolves. */
+  readonly pipelineAssistantScopeKey: string | null;
   /** Whether App Advisor shows its floating single-chat layout. */
   readonly appAdvisorFloating: boolean;
   readonly auxLayouts: readonly ChatInterestAuxLayout[];
@@ -130,8 +140,12 @@ export function computeFocusedChats(
       }
     } else if (page === 'chat') {
       if (workEntryKey !== null) addLayout(workEntryKey, workEntryKey);
-    } else if (isWorkflowsTabId(page) && sources.pipelineAssistantOpen) {
-      addActiveChat(PIPELINE_EDITOR_SCOPE_KEY);
+    } else if (
+      isWorkflowsTabId(page) &&
+      sources.pipelineAssistantOpen &&
+      sources.pipelineAssistantScopeKey !== null
+    ) {
+      addActiveChat(sources.pipelineAssistantScopeKey);
     }
   }
 
@@ -174,6 +188,8 @@ export function readChatInterestSources(
     },
     pipelineAssistantOpen:
       surface === 'main' ? readPipelineAssistantOpen() : false,
+    pipelineAssistantScopeKey:
+      surface === 'main' ? pipelineAssistantScopeKey() : null,
     appAdvisorFloating:
       surface === 'app-advisor' &&
       useAppAdvisorStore.getState().layout === 'floating',

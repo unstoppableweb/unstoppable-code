@@ -214,6 +214,9 @@ async function startMigrationChannel(
             throw new Error('Migration hello repeated.');
           }
           greeted = true;
+          // Restart recovery: a daemon serves one hello, after the handshake
+          // and after the launcher has refreshed its sources.
+          for (const module of modules) await module.reconcile();
           const frames: MigrationWireFrame[] = [
             encodeMigrationFrame({ type: 'welcome' }),
           ];
@@ -256,20 +259,27 @@ async function startMigrationChannel(
                 ],
           };
         }
-        const result = moduleFor(frame.sessionId).importSlot(
+        const module = moduleFor(frame.sessionId);
+        const result = module.importSlot(
           frame.sessionId,
           presentation,
           frame.value,
         );
-        return {
-          frames: [
-            encodeMigrationFrame(
-              result.accepted
-                ? migrationResultFrame(frame.sessionId, await result.outcome)
-                : migrationRefusedFrame(frame.sessionId, result.reason),
-            ),
-          ],
-        };
+        if (!result.accepted)
+          return {
+            frames: [
+              encodeMigrationFrame(
+                migrationRefusedFrame(frame.sessionId, result.reason),
+              ),
+            ],
+          };
+        const outcome = await result.outcome;
+        const answer = encodeMigrationFrame(
+          migrationResultFrame(frame.sessionId, outcome),
+        );
+        // The use check follows the import and never changes its answer.
+        if (outcome.state === 'completed') await module.verify();
+        return { frames: [answer] };
       } finally {
         busy = false;
       }

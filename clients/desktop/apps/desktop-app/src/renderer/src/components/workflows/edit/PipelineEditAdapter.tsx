@@ -8,6 +8,8 @@ import {
   useCallback,
   useDeferredValue,
   useEffect,
+  useId,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -34,8 +36,11 @@ import {
   InlineTextInput,
   Notice,
 } from '@canopy/ui-shared/components';
-import { TreeListToggle } from '@canopy/ui-shared/primitives';
-import { copyDesignerViewChoice } from '@canopy/ui-app/workflows/designer';
+import {
+  copyDesignerViewChoice,
+  TREE_VIEW_MINIMUM,
+  WorkflowDesignerViewTabs,
+} from '@canopy/ui-app/workflows/designer';
 import { desktopDesignerViewPersistence } from '../../pipeline/designer-view-persistence';
 import { REPLAY_MASK_CLASS } from '@canopy/ui-shared/lib/replay-privacy';
 import { useCurrentUiStateReporter } from '@/hooks/useCurrentUiStateReporter';
@@ -76,6 +81,10 @@ import {
   PipelineViewModeControls,
 } from '../../pipeline/PipelineToolbar';
 import { usePipelineEditorSession } from '../../pipeline/usePipelineEditorSession';
+import {
+  shownWorkflowScopeIdForItem,
+  workflowEditAssistantItemKey,
+} from '../../pipeline/pipelineAssistantScope';
 import type { PipelineHostSaveResult } from '../../pipeline/pipeline-save-command';
 import {
   PipelineHistorySection,
@@ -279,6 +288,8 @@ export function PipelineEditAdapter({
     [target.cwd, targetKey],
   );
 
+  const targetRef = useRef(target);
+  targetRef.current = target;
   const saveCommandRef = useRef<
     (agentPipelineId?: string) => Promise<PipelineHostSaveResult>
   >(() => Promise.resolve({ ok: false }));
@@ -309,6 +320,11 @@ export function PipelineEditAdapter({
       // with its "Send as" check and preference write.
       saveCommand: (agentPipelineId): Promise<PipelineHostSaveResult> =>
         saveCommandRef.current(agentPipelineId),
+      // Phase 01g2: bound to the scope this item's assistant shows.
+      getWorkflowScopeId: (): string | undefined =>
+        shownWorkflowScopeIdForItem(
+          workflowEditAssistantItemKey(targetRef.current),
+        ),
     },
   );
 
@@ -725,9 +741,50 @@ export function PipelineEditAdapter({
     },
     [save, schedulesDirty, sessionDirty],
   );
+  const designerPanelId = useId();
+  const [treeFits, setTreeFits] = useState<boolean | null>(null);
+  const designerFocusedElement = useRef<Element | null>(null);
+  const resizeFocus = useRef<Element | null>(null);
+  const reportPaneWidth = useCallback(
+    (pane: HTMLElement, width: number): void => {
+      if (width === 0) return;
+      const fits = width >= TREE_VIEW_MINIMUM;
+      const focused = pane.ownerDocument.activeElement;
+      resizeFocus.current =
+        focused &&
+        (pane.contains(focused) || designerFocusedElement.current === focused)
+          ? focused
+          : null;
+      setTreeFits(fits);
+    },
+    [],
+  );
+  const shownDesignerView = treeFits === false ? 'list' : session.designerView;
+  const designerSettled = treeFits !== null && session.designerViewSettled;
+  useLayoutEffect(() => {
+    const previous = resizeFocus.current;
+    resizeFocus.current = null;
+    if (previous === null) return;
+    const doc = previous.ownerDocument;
+    const lostFocus =
+      !previous.isConnected || previous.closest('[hidden], [inert]');
+    if (lostFocus && designerFocusedElement.current === previous)
+      designerFocusedElement.current = null;
+    if (
+      lostFocus &&
+      (doc.activeElement === doc.body || doc.activeElement === previous)
+    ) {
+      doc.getElementById(`${designerPanelId}-${shownDesignerView}`)?.focus();
+    }
+  }, [designerPanelId, shownDesignerView, treeFits]);
   const bodySession = useMemo(
-    () => ({ ...session, relatedNavigate }),
-    [relatedNavigate, session],
+    () => ({
+      ...session,
+      relatedNavigate,
+      designerView: shownDesignerView,
+      designerViewSettled: designerSettled,
+    }),
+    [relatedNavigate, session, shownDesignerView, designerSettled],
   );
 
   // Text typed into the Assistant and not sent is unsaved work too (Sergii's
@@ -1214,27 +1271,30 @@ export function PipelineEditAdapter({
     return <WorkflowEditNotFound kind="pipeline" backLabel={backLabel} />;
   }
 
+  const designerTabs = (
+    <WorkflowDesignerViewTabs
+      panelId={designerPanelId}
+      value={designerSettled ? shownDesignerView : null}
+      treeUnavailable={treeFits === false}
+      onChange={session.setDesignerView}
+    />
+  );
+  const designerActive = session.readDefinition
+    ? session.readDetailView === 'designer'
+    : session.mainView === 'designer';
+
   const definitionToolbar: ReactNode = session.readDefinition ? (
-    <div className="flex shrink-0 items-center gap-3 pb-3">
+    <div className="flex shrink-0 flex-wrap items-center gap-x-3 gap-y-2 pb-3">
       <PipelineViewModeControls
         mode="read"
         view={session.readDetailView}
         onViewChange={session.setReadDetailView}
       />
-      {session.readDetailView === 'designer' && (
-        <TreeListToggle
-          dataTestId="workflow-designer-view"
-          label="Designer view"
-          treeLabel="Tree"
-          listLabel="List"
-          value={session.designerView}
-          onChange={session.setDesignerView}
-        />
-      )}
+      {designerActive && designerTabs}
     </div>
   ) : session.pipeline ? (
     <div
-      className="flex shrink-0 items-center gap-3 pb-3"
+      className="flex shrink-0 flex-wrap items-center gap-x-3 gap-y-2 pb-3"
       data-testid="pipeline-definition-toolbar"
     >
       <PipelineViewModeControls
@@ -1247,16 +1307,7 @@ export function PipelineEditAdapter({
         open={session.settingsOpen}
         onToggle={session.toggleSettings}
       />
-      {session.mainView === 'designer' && (
-        <TreeListToggle
-          dataTestId="workflow-designer-view"
-          label="Designer view"
-          treeLabel="Tree"
-          listLabel="List"
-          value={session.designerView}
-          onChange={session.setDesignerView}
-        />
-      )}
+      {designerActive && designerTabs}
       <div className="flex-1" />
       {session.showHistoryControls && (
         <PipelineHistoryControls
@@ -1316,9 +1367,23 @@ export function PipelineEditAdapter({
           >
             {/* Edge to edge under the toolbar: the canvas, the outline and
                 the details panel draw their own boundaries. */}
-            <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden">
+            <div
+              className="relative flex min-h-0 flex-1 flex-col overflow-hidden"
+              onFocusCapture={(event): void => {
+                // React focus events also reach this panel from its portals.
+                designerFocusedElement.current = event.target;
+              }}
+              {...(designerActive && designerSettled
+                ? {
+                    id: designerPanelId,
+                    role: 'tabpanel',
+                    'aria-labelledby': `${designerPanelId}-${shownDesignerView}`,
+                  }
+                : {})}
+            >
               <PipelineEditorBody
                 session={bodySession}
+                onPaneWidthChange={reportPaneWidth}
                 returnToEntryId={target.returnToEntryId}
                 returnToEntryContext={target.returnToEntryContext}
                 returnToPipeline={target.returnToPipeline}

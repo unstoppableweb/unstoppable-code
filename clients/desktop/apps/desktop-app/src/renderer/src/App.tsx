@@ -2059,7 +2059,7 @@ function App(): JSX.Element {
                 useCloudConnectGateStore.getState().requestConnect(
                   {
                     title: REMOTE_CONTROL_LABEL,
-                    subtitle: `Sign in to ${brandText.appName} Cloud to enable ${REMOTE_CONTROL_LABEL}.`,
+                    subtitle: `Log in to ${brandText.appName} Cloud to enable ${REMOTE_CONTROL_LABEL}.`,
                     toastMessage: `You're signed in. You can now turn on ${REMOTE_CONTROL_LABEL}.`,
                   },
                   () => {

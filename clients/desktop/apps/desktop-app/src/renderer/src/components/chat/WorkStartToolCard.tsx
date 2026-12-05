@@ -57,7 +57,7 @@ import { useChatSidebarStore } from '@/stores/chatSidebarStore';
 import { usePipelineRunsStore } from '@/stores/pipelineRunsStore';
 import { usePipelineExecutionSummaryInterest } from '@/stores/pipelineDetailCoordinator';
 import { openAgentArtifactNavigation } from './agent-artifact-navigation';
-import { useBotTaskResultPosted } from '@/lib/bot-task-results';
+import { useDisplayedTaskReply } from './displayed-transcript';
 import {
   readCodeChatTurn,
   useWorkCardProject,
@@ -72,6 +72,7 @@ import {
   type WorkEntryState,
   type WorkOpenRoute,
 } from './work-start-model';
+import { useWorkCardStackAttributes } from './work-card-stack';
 
 const requestedRows = new Set<string>();
 
@@ -378,12 +379,13 @@ function taskStateSource(
 
 export const WorkStartToolCard = memo(function WorkStartToolCard({
   work,
-  originChatId,
+  toolUseId,
 }: {
   work: WorkStart;
-  /** The chat this card sits in, where the task's result is posted. */
-  originChatId?: string;
+  /** The tool call this card shows; its place in a work card stack. */
+  toolUseId?: string;
 }): JSX.Element {
+  const stackAttributes = useWorkCardStackAttributes(toolUseId);
   // A Bot's own Task names its Bot, not a project.
   const project = useWorkCardProject(
     work.botId === null ? work.projectId : null,
@@ -416,11 +418,12 @@ export const WorkStartToolCard = memo(function WorkStartToolCard({
   const runStatus = useRunStatus(
     work.kind === 'workflow-run' ? work.executionId : null,
   );
-  // The task's result was posted into this chat (CAN-8875).
-  const resultPosted = useBotTaskResultPosted(
-    originChatId,
-    work.kind === 'workflow-run' ? null : statusKey,
+  // The task chat's replies in the transcript this card is shown in, live or
+  // archived: a posted result (CAN-8875) and the latest reply View lands on.
+  const reply = useDisplayedTaskReply(
+    statusKey === null ? null : { key: statusKey, chatId: work.chatId },
   );
+  const resultPosted = reply.posted;
   const taskStatus = taskCardStatus(signals, entryState, resultPosted);
   const status: WorkCardStatus =
     (work.kind === 'workflow-run' ? runStatus : taskStatus) ??
@@ -467,20 +470,35 @@ export const WorkStartToolCard = memo(function WorkStartToolCard({
       : defaultTitle(work));
 
   const route = workOpenRoute(work, { cowork: project?.type === 'cowork' });
+  // A card with nothing to open (a Bot's own Task) whose reply is in this
+  // transcript offers View. The transcript's reveal opens whatever folds the
+  // reply away and lands on its row.
+  const { messageId: replyId, reveal } = reply;
+  const viewReply =
+    route === null && replyId !== null && reveal !== null
+      ? (): void => reveal(replyId)
+      : null;
 
   return (
-    <div ref={cardRef}>
+    // `data-chat-work-card` marks the card's slot for the work card stack
+    // rules in globals.css, which read its place in the stack from the
+    // attributes beside it (see `work-card-stack.ts`).
+    <div ref={cardRef} data-chat-work-card="" {...stackAttributes}>
       <WorkCard
         icon={kindIcon(work)}
         kind={kind}
         title={title}
         status={status}
-        {...(status === 'replied' && resultPosted
+        {...(status === 'replied' && resultPosted && viewReply === null
           ? { statusLabel: 'Replied ↓' }
           : {})}
         rows={rows}
         unread={unread}
-        {...(route !== null ? { onOpen: (): void => open(route) } : {})}
+        {...(route !== null
+          ? { onOpen: (): void => open(route) }
+          : viewReply !== null
+            ? { onOpen: viewReply, openLabel: 'View' }
+            : {})}
         testId="chat-work-card"
       />
     </div>

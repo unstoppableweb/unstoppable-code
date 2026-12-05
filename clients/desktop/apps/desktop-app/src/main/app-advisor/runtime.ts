@@ -1886,6 +1886,9 @@ export function createAppAdvisorToolRuntime(
             watcherDestination: destination,
             toolUseId: requestId,
             surfaces,
+            // CAN-9023: the canonical receipt names its scope, so the
+            // Orchestrator's own Task may open beside its Primary.
+            ownTaskPrimaryTab: true,
           });
           return { requestId, ok: true, result: { ...receipt } };
         } catch (cause) {
@@ -2507,7 +2510,7 @@ export function createAppAdvisorToolRuntime(
             title: 'Uninstall installed item',
             description:
               request.target.kind === 'account-mcp'
-                ? 'Remove this connection and its sign-in from the account.'
+                ? 'Remove this connection and its login from the account.'
                 : request.target.kind === 'mcp-server'
                   ? 'Remove this device server, every configuration and their sign-ins.'
                   : 'Remove this installed item and its saved selections.',

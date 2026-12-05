@@ -18,7 +18,7 @@ const STATUS: Record<
   connected: { authStatus: 'connected', authStatusLabel: 'Connected' },
   needsSignIn: {
     authStatus: 'not_connected',
-    authStatusLabel: 'Needs sign-in',
+    authStatusLabel: 'Needs login',
   },
   pending: { authStatus: 'not_connected', authStatusLabel: 'Not signed in' },
   disconnected: {

@@ -1,4 +1,5 @@
 import { logMainProcessError } from '../lib/main-process-logging';
+import { guardWorkflowChatStatePort } from '../pipeline-editor/workflow-scope-access';
 import { classifyError } from '@canopy/protocol/app-errors/classification';
 import { isSharedConnectionWriteList } from '@canopy/desktop-shared/lib/automations';
 import {
@@ -146,10 +147,11 @@ export function getChatStateCommandPort(): ChatStateCommandPort | null {
   return installedChatStatePort;
 }
 
+/** Installs the port guarded per workflow assistant scope (phase 01f1). */
 export function setChatStateCommandPort(
   port: ChatStateCommandPort | null,
 ): void {
-  installedChatStatePort = port;
+  installedChatStatePort = port && guardWorkflowChatStatePort(port);
 }
 
 export { recordedChatInterest } from './chat-interest-registry';
@@ -3280,7 +3282,7 @@ async function botTabCreateAdmission(
  * Returns cleanup for tests/application shutdown; delivery never affects commit.
  */
 export function registerChatStateHandlers(
-  port: ChatStateCommandPort,
+  unguardedPort: ChatStateCommandPort,
   getWindows: () => Array<BrowserWindow | null>,
   runtime: {
     dispatcher: DesktopCanopyDispatcher;
@@ -3290,6 +3292,12 @@ export function registerChatStateHandlers(
     ) => () => void;
   },
 ): () => void {
+  // CAN-8244 phase 01f1: the port these handlers and the installed port
+  // share is guarded per workflow assistant scope. The `core.chat.*`
+  // adapters guard their own port the same way (desktop-runtime.ts), and
+  // every IPC request naming a workflow scope is checked in
+  // registerIpcHandler.
+  const port = guardWorkflowChatStatePort(unguardedPort);
   const rethrowLegacyError = (error: unknown): never => {
     if (error instanceof CanopyOperationError) {
       if (error.runtimeCause instanceof Error) throw error.runtimeCause;

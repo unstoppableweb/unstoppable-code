@@ -1634,6 +1634,53 @@ describe('Remote Control device key custody (CAN-8407)', () => {
   });
 });
 
+describe("the device key's migration capability (CAN-8407-5w-2)", () => {
+  it('opens the copy slot only for a composition that selected it, once, and the writer still refuses the family', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'rc-device-key-slot-'));
+    const slots = createFakeSecretProtection({
+      backend: 'macos_keychain',
+    }).port;
+    const platform = {
+      os: 'darwin',
+      secureFiles: recordingSecureFiles(),
+    } as const;
+    const plain = createDaemonVault({ secureDataRoot: root, platform, slots });
+    try {
+      await expect(
+        plain.migrationSlot('remote-control-device-key'),
+      ).rejects.toBeDefined();
+    } finally {
+      await plain.dispose();
+    }
+    const vault = createDaemonVault({
+      secureDataRoot: root,
+      platform,
+      slots,
+      migrationSlots: ['remote-control-device-key'],
+    });
+    try {
+      const capability = await vault.migrationSlot('remote-control-device-key');
+      expect(capability.writer.family).toBe(REMOTE_CONTROL_DEVICE_KEY_FAMILY);
+      expect(capability.storage.read().attempts).toEqual([]);
+      expect(await capability.repository.list()).toEqual([]);
+      await expect(
+        vault.migrationSlot('remote-control-device-key'),
+      ).rejects.toBeDefined();
+      await expect(
+        vault.writer(REMOTE_CONTROL_DEVICE_KEY_FAMILY),
+      ).rejects.toMatchObject({
+        payload: {
+          code: 'core.vault.entry.writerRefused',
+          details: { reason: 'managed_family' },
+        },
+      });
+    } finally {
+      await vault.dispose();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+});
+
 describe('ADR 7 copy slot over per-slot storage (CAN-8407, inert)', () => {
   const COPY_DEFINITION = {
     id: COPY_SLOT.id,

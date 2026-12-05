@@ -1254,7 +1254,7 @@ export function ArchivedContainerView({
               {/* Explicit-height flex column: ChatMessageList's scroller is
                   `absolute inset-0` and needs a resolved height. */}
               <Surface
-                variant="group"
+                variant="subtle"
                 className="flex flex-col min-h-0 flex-1 overflow-hidden"
               >
                 {transcriptLoading ? (
@@ -1287,6 +1287,9 @@ export function ArchivedContainerView({
                         />
                       }
                       transcriptTurns={transcriptTab?.transcriptWindow?.turns}
+                      transcriptMessageOrdinals={
+                        transcriptTab?.transcriptWindow?.messageOrdinals
+                      }
                       onLoadTurn={loadTranscriptTurn}
                       turnPageId={turnPageId}
                       turnLoading={pagingLoading}
@@ -1450,7 +1453,7 @@ export function ArchivedContainerView({
                   </span>
                 </div>
                 <Surface
-                  variant="group"
+                  variant="subtle"
                   className="min-h-0 flex-1 flex flex-col overflow-hidden"
                   data-testid="archived-plan-content"
                 >

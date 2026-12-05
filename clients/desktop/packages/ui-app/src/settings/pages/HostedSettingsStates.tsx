@@ -30,14 +30,14 @@ import { SettingsPageColumn } from '../layout/SettingsPageColumn';
  */
 
 export const HOSTED_SETTINGS_COPY = {
-  signedOut: 'Sign in to manage your account and organizations.',
-  expired: 'Your session ended. Sign in again to continue.',
+  signedOut: 'Log in to manage your account and organizations.',
+  expired: 'Your session ended. Log in again to continue.',
   offline: "Couldn't load these settings. Check your connection.",
   accessLost: 'You no longer have access to this organization.',
   unavailable: "These settings aren't available for your account.",
   unsupported: 'These settings need a newer server.',
   uncertain: "Couldn't confirm the change. Check again before trying again.",
-  signIn: 'Sign in',
+  signIn: 'Log in',
   retry: 'Try again',
   organizations: 'Organizations',
   openOnWeb: 'Open on web',

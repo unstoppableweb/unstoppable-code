@@ -776,9 +776,12 @@ describe('MCP OAuth credentials (CAN-4126)', () => {
     const second = clearMcpOAuthToken('a1', 'c2', () =>
       Promise.reject(new Error('workspace authority changed')),
     );
+    const refused = expect(second).rejects.toThrow(
+      'workspace authority changed',
+    );
     release();
-    await expect(first).resolves.toBeUndefined();
-    await expect(second).rejects.toThrow('workspace authority changed');
+    await expect(first).resolves.toBe(true);
+    await refused;
     expect(await getMcpOAuthToken('a1', 'c1')).toBeNull();
     expect(await getMcpOAuthToken('a1', 'c2')).not.toBeNull();
     await clearMcpOAuthToken('a1', 'c2');

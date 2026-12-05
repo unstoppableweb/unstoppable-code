@@ -117,11 +117,14 @@ const oneWindowSenders = new Set<number>();
 const commitGuardBySender = new Map<number, () => boolean>();
 // Bridges this computer's pairing record names a device for (CAN-7947).
 const pairedDeviceBySender = new Map<number, string>();
+// Each bridge's session's edit hold owner (CAN-8548).
+const holdOwnerBySender = new Map<number, string>();
 jest.mock('../host/bridge-window', () => ({
   remoteBridgeIsOneWindow: (sender: { id: number }): boolean =>
     oneWindowSenders.has(sender.id),
-  // No edit holds here; CAN-8548's golden is in chat-state-service.
-  remoteBridgeHoldOwner: (): undefined => undefined,
+  // What the queue does with a hold owner is chat-state-service's golden.
+  remoteBridgeHoldOwner: (sender: { id: number }): string | undefined =>
+    holdOwnerBySender.get(sender.id),
   remoteBridgeCommitGuard: (sender: {
     id: number;
   }): (() => boolean) | undefined => commitGuardBySender.get(sender.id),
@@ -497,6 +500,7 @@ import {
   ChatStateService,
   resetChatStateServiceForTests,
 } from '../../services/chat-state-service';
+import { getChatQueueService } from '../../services/chat-queue-service';
 import { isRemoteTurn } from '../host/remote-turn';
 import { dispatchHostedChatCommandOnDesktop } from '../host/hosted-chat-desktop';
 import { noteChatDriver, resetChatDriversForTests } from '../host/chat-drivers';
@@ -747,6 +751,7 @@ describe("one-window session's new chat (CAN-7907)", () => {
     registeredHandlers.clear();
     oneWindowSenders.clear();
     commitGuardBySender.clear();
+    holdOwnerBySender.clear();
     registeredWorkspaces.clear();
     registeredWorktrees.clear();
     registeredWorkEntries.clear();
@@ -828,10 +833,65 @@ describe("one-window session's new chat (CAN-7907)", () => {
     }
   });
 
+  it("carries a one-window session's hold owner and pairing check into a queued message's edit and hold, and none from this computer (CAN-8586)", async () => {
+    holdOwnerBySender.set(ONE_WINDOW_SENDER_ID, 'remote-session:laptop');
+    // What the queue receives: the session's pairing check and hold owner.
+    const queue = getChatQueueService();
+    const edit = jest.spyOn(queue, 'edit');
+    const hold = jest.spyOn(queue, 'setEditLock');
+    const actor = (args: readonly unknown[]): unknown => ({
+      holdOwner: args.find(
+        (arg) => typeof arg === 'string' && arg.startsWith('remote-session:'),
+      ),
+      guarded: args.some((arg) => typeof arg === 'function'),
+    });
+    const queued = { chatId: 'chat-1', queuedMessageId: 'row-1' };
+    try {
+      for (const sender of [ONE_WINDOW_SENDER_ID, LOCAL_SENDER_ID])
+        for (const queueCommand of [
+          {
+            type: 'chat.set_queued_message_edit_lock',
+            ...queued,
+            locked: true,
+          },
+          {
+            type: 'chat.edit_queued_message',
+            ...queued,
+            text: 'Edited there',
+            queuedMessageRevision: 1,
+          },
+        ])
+          await Promise.resolve(
+            chatCommandHandler(
+              makeEvent(sender),
+              commandEnvelope(
+                `${'locked' in queueCommand ? 'hold' : 'edit'}-${sender}`,
+                {
+                  ...queueCommand,
+                },
+              ),
+            ),
+          ).catch(() => undefined);
+      const remote = { holdOwner: 'remote-session:laptop', guarded: true };
+      const local = { holdOwner: undefined, guarded: false };
+      expect(hold.mock.calls.map(actor)).toEqual([remote, local]);
+      expect(edit.mock.calls.map(actor)).toEqual([remote, local]);
+      // A one-window edit is that computer's input.
+      expect(edit.mock.calls.map(([request]) => request.remoteInput)).toEqual([
+        true,
+        undefined,
+      ]);
+    } finally {
+      edit.mockRestore();
+      hold.mockRestore();
+    }
+  });
+
   it('carries no Run now release smuggled into a chat:command force, from another computer or this one (CAN-7947)', async () => {
     const REMOTE_SENDER_ID = 54;
     commitGuardBySender.set(REMOTE_SENDER_ID, () => true);
-    const command = jest.spyOn(service(), 'command');
+    // Watched where a release would act: the queue's Run now.
+    const force = jest.spyOn(getChatQueueService(), 'force');
     try {
       for (const sender of [REMOTE_SENDER_ID, LOCAL_SENDER_ID]) {
         const result = await Promise.resolve(
@@ -845,17 +905,14 @@ describe("one-window session's new chat (CAN-7907)", () => {
             }),
           ),
         ).catch((error: unknown) => error);
-        expect(result).not.toMatchObject({ outcome: 'applied' });
+        // Refused as a field the command doesn't carry, before any write.
+        expect(readErrorClassification(result)?.code).toBe(
+          'input.not_accepted',
+        );
       }
-      expect(
-        command.mock.calls.some(
-          ([envelope, options]) =>
-            options?.releaseHold !== undefined ||
-            JSON.stringify(envelope).includes('releaseHold'),
-        ),
-      ).toBe(false);
+      expect(force.mock.calls.some((args) => args.includes(true))).toBe(false);
     } finally {
-      command.mockRestore();
+      force.mockRestore();
       commitGuardBySender.delete(REMOTE_SENDER_ID);
     }
   });

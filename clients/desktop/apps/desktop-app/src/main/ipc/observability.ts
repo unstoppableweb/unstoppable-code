@@ -1,4 +1,5 @@
 import type { BrowserWindow } from 'electron';
+import { withoutHiddenWorkflowRows } from '../pipeline-editor/workflow-scope-access';
 import {
   adoptDesktopPostHogSession,
   getDesktopPostHogSession,
@@ -174,7 +175,11 @@ export function registerObservabilityHandlers(
   const service = getObservabilityService();
   registerRendererDiagnosticsHandler(getExecutionObservabilityIngest());
 
-  service.subscribe((event) => {
+  service.subscribe((update) => {
+    // CAN-8244 phase 01f2: live rows of a workflow assistant scope reach a
+    // window only while its pinned owner is selected.
+    const event = withoutHiddenWorkflowRows(update);
+    if (event === null) return;
     sendToWindow(getWindow(), IPC_CHANNELS.observabilityEvent, event);
     // The Orchestrator's page shows usage too: its composer ring re-reads a
     // plan's usage when a turn ends, which it learns from these entries.

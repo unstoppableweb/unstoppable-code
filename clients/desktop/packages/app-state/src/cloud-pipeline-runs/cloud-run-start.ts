@@ -69,7 +69,7 @@ export type CloudPipelineRunLaunchOutcome =
 
 export const CLOUD_RUN_START_UNCERTAIN =
   "Couldn't confirm the cloud run started. Try again; it won't start twice.";
-export const CLOUD_RUN_SIGN_IN = 'Sign in to run workflows in the cloud.';
+export const CLOUD_RUN_SIGN_IN = 'Log in to run workflows in the cloud.';
 export const CLOUD_RUN_UNAVAILABLE =
   "Cloud runs aren't available right now. Try again later.";
 const CHOOSE_MODELS = 'Choose a cloud model for each agent step first.';

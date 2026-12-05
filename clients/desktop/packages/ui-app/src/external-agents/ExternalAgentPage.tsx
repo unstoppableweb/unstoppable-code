@@ -319,8 +319,11 @@ function ExternalAgentDetailView({
   const disabled = state.pending !== null;
   const editorDisabled = disabled || detail.status === 'expired';
   // A connection the product owns (CAN-7606: Slack) has fixed access: no
-  // editor, no Save; Pause and Remove still work.
+  // editor, no Save. It is paused, resumed and disconnected in Settings →
+  // Connections (CAN-9004), so this page links there instead of offering
+  // its own Pause and Remove.
   const firstParty = detail.firstPartyClient !== undefined;
+  const openConnections = (): void => onOpenPath(CONNECTIONS_PATH);
   // Pausing or resuming reloads the agent, so it waits until edits are saved
   // or discarded rather than dropping them silently.
   const hasUnsavedEdits =
@@ -443,7 +446,7 @@ function ExternalAgentDetailView({
       <BackRow
         onBack={(): void => onOpenPath(EXTERNAL_AGENTS_PATH)}
         actions={
-          detail.status === 'expired' ? null : (
+          detail.status === 'expired' || firstParty ? null : (
             <>
               <Button
                 variant="destructive"
@@ -522,13 +525,19 @@ function ExternalAgentDetailView({
               intent="neutral"
               title="Paused."
               actions={
-                <NoticeButton
-                  variant="secondary"
-                  disabled={disabled || hasUnsavedEdits}
-                  onClick={resume}
-                >
-                  Resume
-                </NoticeButton>
+                firstParty ? (
+                  <NoticeButton variant="secondary" onClick={openConnections}>
+                    {OPEN_CONNECTIONS_LABEL}
+                  </NoticeButton>
+                ) : (
+                  <NoticeButton
+                    variant="secondary"
+                    disabled={disabled || hasUnsavedEdits}
+                    onClick={resume}
+                  >
+                    Resume
+                  </NoticeButton>
+                )
               }
               data-testid="external-agent-paused-notice"
               shape="settings"
@@ -668,7 +677,7 @@ function ExternalAgentDetailView({
         </div>
 
         {firstParty ? (
-          <FirstPartyAccessNotice onOpenPath={onOpenPath} />
+          <FirstPartyAccessNotice onOpenConnections={openConnections} />
         ) : (
           <>
             <AccessEditorSections
@@ -841,11 +850,7 @@ function ExternalAgentDetailView({
       {confirmingRemoval ? (
         <ConfirmDialog
           title={`Remove ${externalAgentDisplayName(detail)}?`}
-          message={
-            firstParty
-              ? `${externalAgentDisplayName(detail)} stops working with your account at once, and Slack is disconnected from your account. This cannot be undone.`
-              : `${externalAgentDisplayName(detail)} stops working with your account at once. Every sign-in it holds stops working. This cannot be undone.`
-          }
+          message={`${externalAgentDisplayName(detail)} stops working with your account at once. Every login it holds stops working. This cannot be undone.`}
           confirmLabel="Remove"
           destructive
           onConfirm={(): void => void confirmRemove()}
@@ -863,36 +868,37 @@ function ExternalAgentDetailView({
   );
 }
 
+/** Settings → Connections, where Slack is paused, moved and disconnected. */
+const CONNECTIONS_PATH = settingsRouteToPath({
+  scope: 'account',
+  page: 'integrations',
+});
+const OPEN_CONNECTIONS_LABEL = 'Open Connections';
+
 /**
- * Where a first-party connection's access is managed instead of here. Slack
- * (CAN-7606) is the only one: Connect Slack sets which computer it reaches.
+ * Where a first-party connection is managed instead of here. Slack
+ * (CAN-7606) is the only one: its row in Settings → Connections holds Pause
+ * and Resume, Change computer and Disconnect (CAN-9004).
  */
 function FirstPartyAccessNotice({
-  onOpenPath,
+  onOpenConnections,
 }: {
-  readonly onOpenPath: (path: string) => void;
+  readonly onOpenConnections: () => void;
 }): JSX.Element {
   return (
     <Notice
       intent="neutral"
-      title="Access is set by Connect Slack."
+      title="Slack is managed in Connections."
       actions={
-        <NoticeButton
-          variant="secondary"
-          onClick={(): void =>
-            onOpenPath(
-              settingsRouteToPath({ scope: 'account', page: 'integrations' }),
-            )
-          }
-        >
-          Open integrations
+        <NoticeButton variant="secondary" onClick={onOpenConnections}>
+          {OPEN_CONNECTIONS_LABEL}
         </NoticeButton>
       }
       data-testid="external-agent-first-party-notice"
       shape="settings"
     >
-      Slack reaches only the computer you chose when you connected it. To choose
-      another, connect Slack again from Integrations.
+      To pause Slack, change its computer or disconnect it, go to Settings →
+      Connections.
     </Notice>
   );
 }

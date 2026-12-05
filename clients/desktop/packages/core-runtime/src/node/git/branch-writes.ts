@@ -254,6 +254,12 @@ export interface GitBranchDeletePort {
   deleteBranch(this: void, branch: string, force: boolean): Promise<void>;
   /** Effect: `update-ref -d refs/heads/<branch> <tip>`. */
   deleteBranchRef(this: void, branch: string, tip: string): Promise<void>;
+  /**
+   * Branches no delete may remove: the repository's default branch and each
+   * recorded worktree's base branch (CAN-4731). Rejects when they can't be
+   * read, so the delete fails closed. Absent, only checkouts protect.
+   */
+  protectedBranches?(this: void): Promise<ReadonlySet<string>>;
 }
 
 export type GitBranchWriteRefusalReason =
@@ -264,6 +270,7 @@ export type GitBranchWriteRefusalReason =
   | 'invalid-start-point'
   | 'name-unavailable'
   | 'checked-out'
+  | 'protected'
   | 'head-changed';
 
 /**
@@ -632,20 +639,21 @@ export type GitBranchDeletion =
   | { readonly kind: 'tip'; readonly tip: string };
 
 /**
- * Deletes local branch `branch`. `merged` and `force` run `branch -d` and
- * `branch -D`, which Git refuses for a checked-out branch itself. `tip`
- * refuses a branch any worktree has checked out, then deletes the ref only
- * while it still points at `tip`. Git's own refusals reject as Git errors.
+ * Deletes local branch `branch`, never a remote one. Every kind first
+ * refuses a branch any worktree has checked out, and a protected branch,
+ * without relying on Git's own refusal (CAN-4731). `merged` then runs
+ * `branch -d`, which Git refuses for an unmerged branch; only `force` runs
+ * `branch -D`. `tip` deletes the ref only while it still points at `tip`.
+ * A name {@link gitBranchDeleteName} refuses, such as one containing `@{`
+ * that Git would resolve past these checks, is refused before any of them
+ * on every path.
  */
 export async function deleteGitBranch(
   port: GitBranchDeletePort,
   branch: string,
   deletion: GitBranchDeletion,
 ): Promise<void> {
-  if (deletion.kind !== 'tip') {
-    await port.deleteBranch(branch, deletion.kind === 'force');
-    return;
-  }
+  gitBranchDeleteName(branch);
   const checkedOutPath = (await port.listCheckedOutBranches()).get(branch);
   if (checkedOutPath)
     throw new GitBranchWriteRefusal(
@@ -653,12 +661,26 @@ export async function deleteGitBranch(
       `Cannot delete branch "${branch}" because it is checked out at ${checkedOutPath}`,
       `Branch "${branch}" is checked out in a worktree.`,
     );
-  await port.deleteBranchRef(branch, deletion.tip);
+  if ((await port.protectedBranches?.())?.has(branch))
+    throw new GitBranchWriteRefusal(
+      'protected',
+      `Branch "${branch}" is the default branch or a worktree's base branch.`,
+    );
+  if (deletion.kind === 'tip') {
+    await port.deleteBranchRef(branch, deletion.tip);
+    return;
+  }
+  await port.deleteBranch(branch, deletion.kind === 'force');
 }
 
-/** A branch name a delete may run with: never empty, an option, or NUL-bearing. */
+/** A branch name a delete may run with: never empty, an option, NUL-bearing or containing `@{`. */
 export function gitBranchDeleteName(branch: string): string {
-  if (!branch || branch.startsWith('-') || branch.includes('\0'))
+  if (
+    !branch ||
+    branch.startsWith('-') ||
+    branch.includes('\0') ||
+    branch.includes('@{')
+  )
     throw new GitBranchWriteRefusal('invalid-name', 'Invalid branch name');
   return branch;
 }

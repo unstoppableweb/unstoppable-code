@@ -1518,7 +1518,7 @@ export class DefaultClaudeTerminalSessionService implements ClaudeTerminalSessio
       const message =
         authStatus.error === 'Claude CLI is not installed.'
           ? authStatus.error
-          : 'Claude is not authenticated. Sign in from Settings before using terminal mode.';
+          : 'Claude is not authenticated. Log in from Settings before using terminal mode.';
       throw new ClaudeTerminalLaunchError('claude_not_authenticated', message);
     }
 

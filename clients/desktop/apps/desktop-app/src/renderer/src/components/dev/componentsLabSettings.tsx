@@ -141,7 +141,7 @@ export function SettingsPagesSpecimen(): JSX.Element {
             description="Not signed in."
             action={
               <Button size="compact" onClick={noop}>
-                Sign in
+                Log in
               </Button>
             }
             onClick={noop}
@@ -532,7 +532,7 @@ export function GoogleSubscriptionSpecimen(): JSX.Element {
                     failed ? (
                       <ErrorBanner
                         errorSource="preview-google-subscription-specimen"
-                        error="Google sign-in failed. Try again."
+                        error="Google login failed. Try again."
                       />
                     ) : undefined
                   }

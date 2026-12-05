@@ -39,7 +39,7 @@ export function startHostedSettingsSignIn(): void {
         window.dispatchEvent(new Event(CANOPY_CLOUD_ACCOUNT_CHANGED_EVENT));
       } else {
         raiseHostedSettingsFailure(attempt, scope, {
-          error: 'Couldn’t complete sign-in. Try again.',
+          error: 'Couldn’t complete login. Try again.',
         });
       }
     })
@@ -53,7 +53,7 @@ export function startHostedSettingsSignIn(): void {
           scope,
           inlineFailure(
             appError,
-            `Couldn’t start sign-in. Check your ${brandText.serverName} configuration.`,
+            `Couldn’t start login. Check your ${brandText.serverName} configuration.`,
           ),
         );
     })

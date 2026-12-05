@@ -356,7 +356,7 @@ export async function deliverGeneratedWatcherMessageToChat(
 
   try {
     assertWritableScope(delivery.projectId);
-    assertChatScopeAcceptsTurns(delivery.projectId);
+    assertChatScopeAcceptsTurns(delivery.projectId, delivery.worktreeId);
   } catch {
     return 'parent_gone';
   }
@@ -375,7 +375,7 @@ export async function deliverWatcherMessageToChat(
   const userMessageId = `watcher-${delivery.deliveryId}`;
   validateId(userMessageId, 'userMessageId');
   assertWritableScope(delivery.projectId);
-  assertChatScopeAcceptsTurns(delivery.projectId);
+  assertChatScopeAcceptsTurns(delivery.projectId, delivery.worktreeId);
 
   const outcome = await deliverGeneratedWatcherMessageToChat({
     projectId: delivery.projectId,

@@ -6,10 +6,15 @@ import { normalizeModelGatewayBaseUrl } from '@canopy/protocol/canopy-server';
 import {
   gatewayBaseUrlSchema,
   gatewayDisplayNameSchema,
+  gatewayKindSchema,
   gatewayModelsSchema,
   personalAiGatewayUpdateSchema,
   type PersonalAiGatewayConfig,
 } from '@canopy/protocol/model-gateway';
+import {
+  nextAiGatewayKind,
+  type AiGatewayKind,
+} from '@canopy/protocol/model-gateway/presets';
 import { normalizeUuid } from '@canopy/execution-engine/lib/workspace-owner';
 import { writeFileAtomically } from './atomic-file';
 import { isMissingFileError } from './fs-utils';
@@ -49,6 +54,12 @@ const storedConfigSchema = z.object({
   enabled: z.boolean(),
   onlyThisGateway: z.boolean(),
   promptCachePassthrough: z.boolean(),
+  /**
+   * The preset a custom URL belongs to. Stored only when set, so it joins the
+   * revision only then and older files keep their revision.
+   */
+  // A kind this build doesn't know (written by a newer one) reads as none.
+  kind: gatewayKindSchema.optional().catch(undefined),
 });
 type StoredConfig = z.output<typeof storedConfigSchema>;
 
@@ -196,12 +207,22 @@ function revisionOf(config: StoredConfig): string {
   return createHash('sha256').update(JSON.stringify(fields)).digest('hex');
 }
 
+/**
+ * The config as the strict shared shape, which has no kind: the kind travels
+ * beside it, as the hosted gateway's does.
+ */
 function projectConfig(file: LocalGatewayFile): PersonalAiGatewayConfig | null {
   if (!file.config) return null;
+  const { config } = file;
   return {
     organizationId: file.organizationId,
-    ...file.config,
-    revision: revisionOf(file.config),
+    displayName: config.displayName,
+    baseUrl: config.baseUrl,
+    models: config.models,
+    enabled: config.enabled,
+    onlyThisGateway: config.onlyThisGateway,
+    promptCachePassthrough: config.promptCachePassthrough,
+    revision: revisionOf(config),
   };
 }
 
@@ -264,17 +285,42 @@ export async function readLocalModelGateway(): Promise<PersonalAiGatewayConfig |
   return projectConfig(await readStore());
 }
 
+/** The device gateway's saved kind, carried beside its config. */
+export async function readLocalModelGatewayKind(): Promise<AiGatewayKind | null> {
+  return (await readStore()).config?.kind ?? null;
+}
+
+/** The device gateway and its kind, read from one snapshot of the store. */
+export async function readLocalModelGatewaySnapshot(): Promise<{
+  gateway: PersonalAiGatewayConfig | null;
+  gatewayKind: AiGatewayKind | null;
+}> {
+  const file = await readStore();
+  return {
+    gateway: projectConfig(file),
+    gatewayKind: file.config?.kind ?? null,
+  };
+}
+
 function nextConfig(
   current: StoredConfig | undefined,
   patch: z.output<typeof personalAiGatewayUpdateSchema>,
 ): StoredConfig {
+  const baseUrl =
+    patch.baseUrl === undefined ? (current?.baseUrl ?? null) : patch.baseUrl;
+  const kind = nextAiGatewayKind(
+    patch,
+    current?.baseUrl ?? null,
+    current?.kind ?? null,
+    baseUrl,
+  );
   const next = storedConfigSchema.safeParse({
     displayName:
       patch.displayName === undefined
         ? (current?.displayName ?? null)
         : patch.displayName,
-    baseUrl:
-      patch.baseUrl === undefined ? (current?.baseUrl ?? null) : patch.baseUrl,
+    baseUrl,
+    ...(kind ? { kind } : {}),
     models: patch.models ?? current?.models ?? [],
     enabled: patch.enabled ?? current?.enabled ?? false,
     onlyThisGateway: patch.onlyThisGateway ?? current?.onlyThisGateway ?? false,

@@ -6,6 +6,7 @@ import {
   type ReactNode,
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -331,6 +332,7 @@ export function PipelineEditorNotices({
 
 export interface PipelineEditorBodyProps {
   readonly session: PipelineEditorSession;
+  readonly onPaneWidthChange?: (pane: HTMLElement, width: number) => void;
   readonly returnToEntryId?: string;
   readonly returnToEntryContext?: EntryDetailReturnContext;
   readonly returnToPipeline?: PipelineReturnTarget;
@@ -400,6 +402,7 @@ export interface DesignerTriggerHost {
  */
 export function PipelineEditorBody({
   session,
+  onPaneWidthChange,
   returnToEntryId,
   returnToEntryContext,
   returnToPipeline,
@@ -459,16 +462,22 @@ export function PipelineEditorBody({
     null,
   );
   const [paneWidth, setPaneWidth] = useState(0);
-  useEffect((): (() => void) | undefined => {
-    if (!primaryColumn || typeof ResizeObserver === 'undefined')
-      return undefined;
-    const observer = new ResizeObserver((entries): void => {
+  useLayoutEffect((): (() => void) | undefined => {
+    if (!primaryColumn) return undefined;
+    const report = (width: number): void => {
+      setPaneWidth(width);
+      onPaneWidthChange?.(primaryColumn, width);
+    };
+    report(primaryColumn.clientWidth);
+    const Observer = primaryColumn.ownerDocument.defaultView?.ResizeObserver;
+    if (!Observer) return undefined;
+    const observer = new Observer((entries): void => {
       const width = entries[0]?.contentRect.width;
-      if (width !== undefined) setPaneWidth(Math.round(width));
+      if (width !== undefined) report(Math.round(width));
     });
     observer.observe(primaryColumn);
     return (): void => observer.disconnect();
-  }, [primaryColumn]);
+  }, [primaryColumn, onPaneWidthChange]);
   const [focusRequest, setFocusRequest] = useState<DesignerFocusRequest | null>(
     null,
   );

@@ -350,7 +350,12 @@ function TooltipSurface({
   readonly children: JSX.Element;
 }): JSX.Element {
   return (
-    <Surface variant="card" padding="tight" className="w-80 max-w-full">
+    <Surface
+      variant="base"
+      corner="16"
+      padding="tight"
+      className="w-80 max-w-full"
+    >
       <div className="text-xs fg-secondary">{children}</div>
     </Surface>
   );

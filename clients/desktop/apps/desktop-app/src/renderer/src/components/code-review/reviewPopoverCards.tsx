@@ -45,7 +45,7 @@ export function ReviewAnnotationCard({
   onClear,
 }: ReviewAnnotationCardProps): JSX.Element {
   return (
-    <Surface variant="review-card">
+    <Surface variant="base" padding="compact" gap="inline">
       {sourceLabel ? (
         <span className="text-2xs font-medium fg-secondary">{sourceLabel}</span>
       ) : null}

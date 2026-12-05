@@ -13,6 +13,7 @@ import {
 } from '../../chat-waits/desktop-chat-waits';
 import {
   answerChatQuestionFromRenderer,
+  dismissChatQuestionFromRenderer,
   respondToChatQuestion,
   respondToLiveChatQuestion,
   trackSettledChatQuestions,
@@ -22,6 +23,16 @@ import {
   rejectRequest,
 } from '../../mcp/pending-requests';
 import { setChatStateCommandPort } from '../../ipc/chat-state';
+import {
+  PIPELINE_EDITOR_PROJECT_ID,
+  PIPELINE_EDITOR_WORKTREE_ID,
+} from '@canopy/desktop-shared/types';
+import { LEGACY_PIPELINE_EDITOR_READ_ONLY_MESSAGE } from '../../lib/retired-chat-scope-guard';
+import {
+  setWorkflowScopeOwnerSourcesForTesting,
+  setWorkflowScopeSelectedOwnerReader,
+} from '../../pipeline-editor/workflow-scope-access';
+import type { WorkspaceContext } from '@canopy/protocol/workspace-context';
 import {
   createCoreChatQuestionAdapter,
   QUESTION_ANSWER_SHAPE_MESSAGE,
@@ -174,6 +185,152 @@ it('answers a live question through core.chat.question.respond and resumes the w
     workspaceId: SCOPE.projectId,
     worktreeId: SCOPE.worktreeId,
     revision: await revision(),
+  });
+});
+
+describe("a Pipeline Editor turn's question (CAN-8244 phase 01f3b)", () => {
+  const ORG_A: WorkspaceContext = {
+    kind: 'organization',
+    organizationId: '3f9a1c2e-5b7d-4e8f-a1b2-c3d4e5f60718',
+  };
+  const ORG_A_KEY = 'org:3f9a1c2e-5b7d-4e8f-a1b2-c3d4e5f60718';
+  let selected: WorkspaceContext;
+  beforeEach(() => {
+    selected = { kind: 'personal' };
+    setWorkflowScopeOwnerSourcesForTesting({
+      pinnedOwner: () => Promise.resolve(null),
+      selectedOwner: () => Promise.resolve(selected),
+    });
+    setWorkflowScopeSelectedOwnerReader(() => selected);
+  });
+  afterEach(() => {
+    setWorkflowScopeOwnerSourcesForTesting(null);
+    setWorkflowScopeSelectedOwnerReader(null);
+  });
+  const askForOrgA = async (
+    requestId: string,
+  ): Promise<{ answers: Promise<McpQuestionAnswer[]>; settled: jest.Mock }> => {
+    const settled = jest.fn();
+    const answers = createPendingRequest(requestId, 'session-A', {
+      scope: { ...SCOPE, chatId: 'chat-1' },
+    });
+    answers.then(settled, () => undefined);
+    await fixture.service.upsertPendingQuestion(SCOPE, {
+      requestId,
+      chatId: 'chat-1',
+      questions: QUESTIONS,
+      questionOwner: ORG_A_KEY,
+    });
+    return { answers, settled };
+  };
+  const OWNER_MESSAGE =
+    'This question was asked for another owner. Select that owner to answer it.';
+
+  it('CAN-8244 phase 01g3: a retired scope refuses an answer for good, not as a retryable failure', async () => {
+    const outcome = await respondToChatQuestion({
+      port: {
+        getState: () => Promise.resolve({ tabsFile: { pendingQuestions: [] } }),
+        command: () => Promise.reject(new Error('unused')),
+      } as never,
+      scope: {
+        projectId: PIPELINE_EDITOR_PROJECT_ID,
+        worktreeId: PIPELINE_EDITOR_WORKTREE_ID,
+      },
+      chatId: 'legacy-chat',
+      questionId: 'question-1',
+      response: { kind: 'dismiss' },
+      commandId: 'legacy-dismiss',
+      dispatch: () =>
+        Promise.resolve({
+          commandId: 'legacy-dismiss',
+          revision: 0,
+          outcome: 'rejected',
+          reason: LEGACY_PIPELINE_EDITOR_READ_ONLY_MESSAGE,
+        }),
+    });
+    expect(outcome).toEqual({
+      status: 'invalid',
+      message: LEGACY_PIPELINE_EDITOR_READ_ONLY_MESSAGE,
+    });
+  });
+
+  it('settles only while the owner it was asked for is selected', async () => {
+    const { answers, settled } = await askForOrgA('q-owner');
+    const refused = {
+      payload: containing({ kind: 'invalid_argument', message: OWNER_MESSAGE }),
+    };
+    // Personal is selected: neither an answer nor a dismissal settles it.
+    await expect(
+      respond({ questionId: 'q-owner', answers: KEYED }),
+    ).rejects.toMatchObject(refused);
+    await expect(
+      respond({ questionId: 'q-owner', dismissed: true }),
+    ).rejects.toMatchObject(refused);
+    // Nor does a chat command, which reaches the chat state directly.
+    for (const command of [
+      {
+        type: 'chat.answer_question' as const,
+        chatId: 'chat-1',
+        questionId: 'q-owner',
+        answers: STORED,
+      },
+      {
+        type: 'chat.dismiss_question' as const,
+        chatId: 'chat-1',
+        questionId: 'q-owner',
+      },
+    ]) {
+      await expect(
+        fixture.service.command({
+          schemaVersion: 1,
+          commandId: `cmd-${command.type}`,
+          ...SCOPE,
+          command,
+        }),
+      ).resolves.toMatchObject({ outcome: 'rejected', reason: OWNER_MESSAGE });
+    }
+    await Promise.resolve();
+    expect(settled).not.toHaveBeenCalled();
+    expect(await record('q-owner')).toMatchObject({ questionOwner: ORG_A_KEY });
+    expect(await record('q-owner')).not.toHaveProperty('answeredAt');
+    expect(await record('q-owner')).not.toHaveProperty('dismissedAt');
+    // Its owner is selected again: the answer settles it.
+    selected = ORG_A;
+    await respond({ questionId: 'q-owner', answers: KEYED });
+    await expect(answers).resolves.toEqual(RESOLVED_BY_AGENT);
+  });
+
+  it('the question card keeps a refused answer or dismissal and the provider keeps waiting', async () => {
+    const { settled } = await askForOrgA('q-owner-card');
+    await expect(
+      answerChatQuestionFromRenderer('q-owner-card', STORED),
+    ).rejects.toThrow(OWNER_MESSAGE);
+    await expect(
+      dismissChatQuestionFromRenderer('q-owner-card'),
+    ).rejects.toThrow(OWNER_MESSAGE);
+    expect(getDesktopChatWaits().isOpen('q-owner-card')).toBe(true);
+    expect(settled).not.toHaveBeenCalled();
+    expect(await record('q-owner-card')).not.toHaveProperty('answeredAt');
+  });
+
+  it('a question refused as it is written is neither stored nor published', async () => {
+    const before = await revision();
+    await expect(
+      fixture.service.upsertPendingQuestion(
+        SCOPE,
+        {
+          requestId: 'q-owner-write',
+          chatId: 'chat-1',
+          questions: QUESTIONS,
+          questionOwner: ORG_A_KEY,
+        },
+        () => {
+          throw new Error('owner changed');
+        },
+      ),
+    ).rejects.toThrow('owner changed');
+    expect(await record('q-owner-write')).toBeUndefined();
+    expect(await revision()).toBe(before);
   });
 });
 

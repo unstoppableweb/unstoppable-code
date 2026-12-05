@@ -92,7 +92,7 @@ function ChoicePreview({
   children,
 }: {
   label: string;
-  variant: 'raised' | 'inset';
+  variant: 'elevated' | 'sunken';
   children: ReactNode;
 }): JSX.Element {
   return (
@@ -127,10 +127,10 @@ export function ChoiceOptionsLab(): JSX.Element {
         description="The shared Checkbox, Radio, and ChoiceMark. Click the rows to toggle them, or Tab to see the focus halo."
       />
       <div className="flex flex-col gap-3 md:flex-row">
-        <ChoicePreview label="In the question card" variant="raised">
+        <ChoicePreview label="In the question card" variant="elevated">
           <Contents />
         </ChoicePreview>
-        <ChoicePreview label="On a page" variant="inset">
+        <ChoicePreview label="On a page" variant="sunken">
           <Contents />
         </ChoicePreview>
       </div>

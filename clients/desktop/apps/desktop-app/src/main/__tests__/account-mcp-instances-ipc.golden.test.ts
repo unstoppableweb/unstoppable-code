@@ -89,6 +89,7 @@ jest.mock('../mcp/account-routing', () => ({
     Promise.resolve(undefined),
 }));
 jest.mock('../lib/canopy-cloud-account-store', () => ({
+  peekCanopyCloudAccountIdentity: (): null => null,
   subscribeCanopyCloudAccountChanges: jest.fn(),
 }));
 jest.mock('../mcp/server-ref-rewrite', () => ({}));

@@ -224,7 +224,9 @@ export function attachHostQueueMirror(
 
   return tabs.map((tab) => {
     const mirrored = queuedByChatId.get(tab.id);
-    if (!mirrored || mirrored.length === 0) return tab;
+    // Unknown leaves the rows; an empty queue drops only the host's rows.
+    if (!mirrored) return tab;
+    const previous = tab;
     tab = withdrawQueuedSends(
       restoreDispatchedQueueRow(tab, mirrored),
       mirrored,
@@ -234,15 +236,37 @@ export function attachHostQueueMirror(
     const localRows = tab.queuedMessages.filter(
       (message) => message.hostQueueEntryId === undefined,
     );
-    return {
+    const queuedMessages = [...localRows, ...mirrored];
+    const next: ChatTab = {
       ...tab,
-      queuedMessages: [...localRows, ...mirrored],
+      queuedMessages,
       pendingQueueMessages: reconcilePendingQueueMessages(
         tab.pendingQueueMessages,
         mirrored,
       ),
     };
+    return followEditedRow(previous, next);
   });
+}
+
+/**
+ * `next` with the editor open in `previous` still on its own row: one whose
+ * row left closes and keeps its text (CAN-6799), never landing on another.
+ */
+export function followEditedRow(previous: ChatTab, next: ChatTab): ChatTab {
+  const index = previous.editingQueuedMessageIndex;
+  const editedId =
+    index === undefined
+      ? undefined
+      : previous.queuedMessages[index]?.hostQueueEntryId;
+  if (editedId === undefined) return next;
+  const editing = next.queuedMessages.findIndex(
+    (row) => row.hostQueueEntryId === editedId,
+  );
+  if (editing >= 0) return { ...next, editingQueuedMessageIndex: editing };
+  const closed = { ...next };
+  delete closed.editingQueuedMessageIndex;
+  return closed;
 }
 
 /**

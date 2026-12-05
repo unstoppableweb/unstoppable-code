@@ -1,8 +1,4 @@
 import { useCallback, useMemo, type JSX } from 'react';
-import {
-  PIPELINE_EDITOR_PROJECT_ID,
-  PIPELINE_EDITOR_WORKTREE_ID,
-} from '@canopy/desktop-shared/types';
 import type { PanelTabModel } from '@canopy/ui-shared/panels';
 import {
   PanelFillChatTabGlyph,
@@ -10,12 +6,10 @@ import {
 } from '@canopy/ui-shared/components/panels';
 import { CHAT_UNIT_LABEL } from '@canopy/protocol/ui-labels';
 import { useChatStore, useWorktreeChatRenderState } from '@/stores/chatStore';
-import { PIPELINE_EDITOR_CHAT_KEY } from './pipelineAssistantDraft';
-
-const PIPELINE_EDITOR_SCOPE = {
-  projectId: PIPELINE_EDITOR_PROJECT_ID,
-  worktreeId: PIPELINE_EDITOR_WORKTREE_ID,
-} as const;
+import {
+  pipelineAssistantChatKey,
+  pipelineAssistantTarget,
+} from './pipelineAssistantScope';
 
 /** The strip's group id: one group, the assistant's own. */
 const ASSISTANT_GROUP_ID = 'pipeline-assistant';
@@ -33,9 +27,18 @@ interface AssistantTab {
  * view's assistant card is laid out like a worktree panel card, so its tabs
  * read the same.
  */
-export function PipelineAssistantTabStrip(): JSX.Element {
+export function PipelineAssistantTabStrip({
+  scopeId,
+}: {
+  readonly scopeId: string | null;
+}): JSX.Element {
+  const chatKey = scopeId === null ? null : pipelineAssistantChatKey(scopeId);
+  const scope = useMemo(
+    () => (scopeId === null ? null : pipelineAssistantTarget(scopeId)),
+    [scopeId],
+  );
   const assistantTabs = useWorktreeChatRenderState(
-    PIPELINE_EDITOR_CHAT_KEY,
+    chatKey,
     (chat): readonly AssistantTab[] =>
       (chat?.tabs ?? []).flatMap((tab) =>
         tab.kind === 'file'
@@ -58,7 +61,7 @@ export function PipelineAssistantTabStrip(): JSX.Element {
       ),
   );
   const activeTabId = useWorktreeChatRenderState(
-    PIPELINE_EDITOR_CHAT_KEY,
+    chatKey,
     (chat) => chat?.activeTabId ?? null,
   );
   const switchTab = useChatStore((state) => state.switchTab);
@@ -80,22 +83,25 @@ export function PipelineAssistantTabStrip(): JSX.Element {
   );
   const handleSelectTab = useCallback(
     (_groupId: string, tabId: string): void => {
-      switchTab(tabId, PIPELINE_EDITOR_SCOPE);
+      if (scope) switchTab(tabId, scope);
     },
-    [switchTab],
+    [switchTab, scope],
   );
   const handleCloseTab = useCallback(
     (_groupId: string, tabId: string): void => {
-      closeTab(tabId, { ...PIPELINE_EDITOR_SCOPE });
+      if (scope) closeTab(tabId, { ...scope });
     },
-    [closeTab],
+    [closeTab, scope],
   );
   const addTab = useMemo(
-    () => ({
-      label: `New ${CHAT_UNIT_LABEL}`,
-      onAddTab: (): void => createTab(PIPELINE_EDITOR_SCOPE),
-    }),
-    [createTab],
+    () =>
+      scope
+        ? {
+            label: `New ${CHAT_UNIT_LABEL}`,
+            onAddTab: (): void => createTab(scope),
+          }
+        : undefined,
+    [createTab, scope],
   );
 
   return (

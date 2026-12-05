@@ -264,6 +264,7 @@ export async function materializeCodexCapabilityTransition(input: {
         }),
       interfaceTools: input.interfaceTools ?? [],
       toolSchemaProfile,
+      scope: { projectId: input.projectId, worktreeId: input.worktreeId },
     });
     const snapshotId = createCodexCapabilitySnapshotId({
       roots: resolved.selectedCapabilityRoots,

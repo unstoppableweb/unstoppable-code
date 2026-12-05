@@ -119,6 +119,11 @@ export function coreDaemonStaticInputs({
     ...[...CODE_GRAPH_RUNTIME_MODULES, 'node-pty'].map((name) =>
       join(root, 'node_modules', name, 'package.json'),
     ),
+    // Staging copies this JavaScript without bundling it. Same-version pnpm
+    // patches must invalidate the daemon even when package.json is unchanged.
+    ...filesUnder(join(root, 'node_modules', 'node-pty', 'lib')).filter(
+      (path) => path.endsWith('.js') && !path.endsWith('.test.js'),
+    ),
     // Windows host builds also stage the W5 worker's owned-child addon.
     ...(platform === 'win32'
       ? [

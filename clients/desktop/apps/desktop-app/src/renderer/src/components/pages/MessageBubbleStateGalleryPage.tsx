@@ -168,7 +168,8 @@ function GallerySection({
   return (
     <Surface
       data-testid={`bubble-gallery-section-${messageSectionSlug(title)}`}
-      variant="inset"
+      variant="sunken"
+      corner="8"
       gap="group"
       padding="default"
     >

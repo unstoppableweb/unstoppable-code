@@ -179,7 +179,7 @@ export async function importChatAttachments(
 export const CLOUD_UPLOAD_FAILURE: Readonly<Record<string, string>> = {
   too_large: 'Attachment is too large',
   offline: "Couldn't upload it. Check your connection and try again",
-  unauthenticated: 'Sign in again to attach files to cloud chats',
+  unauthenticated: 'Log in again to attach files to cloud chats',
   disabled: "Attachments aren't available in this cloud chat",
   rejected: "Couldn't upload it",
   unknown: "Couldn't confirm the file uploaded. Attach it again to be sure",

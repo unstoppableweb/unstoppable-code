@@ -1,4 +1,5 @@
 import type { SecureStorageFailure } from '@canopy/execution-engine/types/secure-storage';
+import { createHash } from 'node:crypto';
 import { mkdir, readFile, rm } from 'node:fs/promises';
 import { dirname } from 'node:path';
 import type {
@@ -69,6 +70,7 @@ export interface McpOAuthTokenRecord {
 }
 
 interface McpOAuthErrorBinding {
+  revision?: string;
   upstreamUrl?: string;
   accessToken?: string;
 }
@@ -131,7 +133,9 @@ export type McpOAuthRevocationReason =
   | 'cleared'
   | 'invalidated'
   | 'errored'
-  | 'migrated';
+  | 'migrated'
+  /** Replaced by a new sign-in, or by a refresh that changed the scope. */
+  | 'regranted';
 export interface McpOAuthCredentialRevokedEvent {
   readonly serverId: string;
   readonly configId: string;
@@ -143,9 +147,11 @@ const revocationListeners = new Set<
 
 /**
  * CAN-4126: fires once per changed record after a committed write that
- * cleared, invalidated, errored or migrated it. Never fires for saves or for a
- * write rolled back by `isCurrent`. A throwing listener is skipped. Returns an
- * unsubscribe function.
+ * cleared, invalidated, errored or migrated it, or that replaced it under
+ * another grant: a new sign-in over an existing record, or a refresh whose
+ * granted scope differs. Never fires for a first save, a refresh within the
+ * same grant, or a write rolled back by `isCurrent`. A throwing listener is
+ * skipped. Returns an unsubscribe function.
  */
 export function onMcpOAuthCredentialRevoked(
   listener: (event: McpOAuthCredentialRevokedEvent) => void,
@@ -307,7 +313,10 @@ function queueTokenStoreMutation(
   mutation: (file: StoredMcpOAuthTokenFile) => Promise<void> | void,
   isCurrent?: () => boolean,
   requiresWrite: () => boolean = () => false,
-  revocation?: McpOAuthRevocationReason,
+  /** Read after the mutation, so it can depend on what the mutation found. */
+  revocation?:
+    | McpOAuthRevocationReason
+    | (() => McpOAuthRevocationReason | undefined),
   validateCurrent?: () => Promise<void>,
 ): Promise<boolean> {
   const next = tokenStoreMutationQueue.then(async (): Promise<boolean> => {
@@ -365,11 +374,13 @@ function queueTokenStoreMutation(
     } finally {
       // A failing inventory refresh cannot leave broker handles usable after
       // their credential was durably removed. Preserve the refresh rejection.
-      if (revocation) {
+      const reason =
+        typeof revocation === 'function' ? revocation() : revocation;
+      if (reason) {
         for (const changed of changedRecords) {
           for (const listener of Array.from(revocationListeners)) {
             try {
-              listener({ ...changed, reason: revocation });
+              listener({ ...changed, reason });
             } catch {
               /* skipped */
             }
@@ -440,10 +451,47 @@ function decryptRecord(
   };
 }
 
+function credentialRevision(
+  record: StoredMcpOAuthTokenRecord | undefined,
+): string {
+  // Timestamps can repeat across imports and replacements. Bind rejection to
+  // the encrypted row, without exposing it or altering its persisted format.
+  return record
+    ? createHash('sha256').update(JSON.stringify(record)).digest('hex')
+    : 'missing';
+}
+
+function credentialGrantIdentity(
+  record: StoredMcpOAuthTokenRecord | undefined,
+): string {
+  if (!record) return 'missing';
+  return createHash('sha256')
+    .update(
+      JSON.stringify([
+        record.serverId,
+        record.configId,
+        record.encryptedAccessTokenBase64,
+        record.encryptedRefreshTokenBase64,
+        record.upstreamUrl,
+        record.clientId,
+        record.authorizationUrl,
+        record.tokenUrl,
+        record.tokenUrlRequiresPublicAddress,
+        record.tokenEndpointAuthMethod,
+        record.resource,
+        record.tokenType,
+        record.scope,
+      ]),
+    )
+    .digest('hex');
+}
+
 export async function getMcpOAuthToken(
   serverId: string,
   configId: string,
-): Promise<McpOAuthTokenRecord | null> {
+): Promise<
+  (McpOAuthTokenRecord & { revision: string; grantIdentity: string }) | null
+> {
   const safeStorage = getMcpSecretStoragePolicy();
   safeStorage.assertCanRead();
   const file = await readTokenStoreSnapshot();
@@ -452,7 +500,11 @@ export async function getMcpOAuthToken(
     return null;
   }
 
-  return decryptRecord(safeStorage, record);
+  return {
+    ...decryptRecord(safeStorage, record),
+    revision: credentialRevision(record),
+    grantIdentity: credentialGrantIdentity(record),
+  };
 }
 
 /** Non-secret cache revision for the stored OAuth state of one config. */
@@ -460,8 +512,28 @@ export async function getMcpOAuthTokenRevision(
   serverId: string,
   configId: string,
 ): Promise<string> {
+  return getMcpOAuthCredentialRevision(serverId, configId);
+}
+
+/** Identifies exactly the credential tested, including replacements made in the same clock tick. */
+export async function getMcpOAuthCredentialRevision(
+  serverId: string,
+  configId: string,
+): Promise<string> {
   const file = await readTokenStoreSnapshot();
-  return file.records[tokenKey(serverId, configId)]?.updatedAt ?? 'missing';
+  return credentialRevision(file.records[tokenKey(serverId, configId)]);
+}
+
+export async function getMcpOAuthCredentialIdentity(
+  serverId: string,
+  configId: string,
+): Promise<{ revision: string; grantIdentity: string }> {
+  const file = await readTokenStoreSnapshot();
+  const record = file.records[tokenKey(serverId, configId)];
+  return {
+    revision: credentialRevision(record),
+    grantIdentity: credentialGrantIdentity(record),
+  };
 }
 
 /** Move legacy plugin credentials under the existing single-writer queue. */
@@ -556,16 +628,27 @@ export async function saveMcpOAuthTokenIfCurrent(
   record: McpOAuthTokenRecord,
   expected?: McpOAuthTokenRecord,
   isCurrent?: () => boolean,
-): Promise<boolean> {
+  guard?:
+    | { kind: 'row'; revision: string }
+    | { kind: 'grant'; identity: string },
+): Promise<string | undefined> {
   const safeStorage = getMcpSecretStoragePolicy();
-  let saved = false;
+  let revision: string | undefined;
+  let regranted = false;
   const committed = await queueTokenStoreMutation(
     (file): void => {
+      const key = tokenKey(record.serverId, record.configId);
+      const stored = file.records[key];
+      if (
+        (guard?.kind === 'row' &&
+          credentialRevision(stored) !== guard.revision) ||
+        (guard?.kind === 'grant' &&
+          credentialGrantIdentity(stored) !== guard.identity)
+      )
+        return;
       if (expected) {
-        const current =
-          file.records[tokenKey(record.serverId, record.configId)];
-        if (!current) return;
-        const decrypted = decryptRecord(safeStorage, current);
+        if (!stored) return;
+        const decrypted = decryptRecord(safeStorage, stored);
         if (
           decrypted.accessToken !== expected.accessToken ||
           decrypted.refreshToken !== expected.refreshToken ||
@@ -574,8 +657,14 @@ export async function saveMcpOAuthTokenIfCurrent(
           return;
         }
       }
-      saved = true;
-      file.records[tokenKey(record.serverId, record.configId)] = {
+      // A new sign-in can be another principal or grant, and a refresh may
+      // narrow the scope: either way what the old grant allowed no longer
+      // holds, so its holders (and catalogs listed under it) are revoked.
+      regranted =
+        stored !== undefined &&
+        (!expected ||
+          grantedScope(stored.scope) !== grantedScope(record.scope));
+      file.records[key] = {
         serverId: record.serverId,
         configId: record.configId,
         encryptedAccessTokenBase64: safeStorage
@@ -598,27 +687,46 @@ export async function saveMcpOAuthTokenIfCurrent(
         updatedAt: record.updatedAt,
         lastError: record.lastError,
       };
+      revision = credentialRevision(file.records[key]);
     },
     isCurrent,
     () => true,
+    () => (regranted ? 'regranted' : undefined),
   );
-  return saved && committed;
+  return committed ? revision : undefined;
+}
+
+/** A scope string as a set, so order and spacing do not count as a change. */
+function grantedScope(scope: string | undefined): string {
+  return [...new Set((scope ?? '').split(/\s+/).filter(Boolean))]
+    .sort()
+    .join(' ');
 }
 
 export async function clearMcpOAuthToken(
   serverId: string,
   configId: string,
   validateCurrent?: () => Promise<void>,
-): Promise<void> {
-  await queueTokenStoreMutation(
+  expectedRevision?: string,
+): Promise<boolean> {
+  let matched = false;
+  const committed = await queueTokenStoreMutation(
     (file): void => {
-      delete file.records[tokenKey(serverId, configId)];
+      const key = tokenKey(serverId, configId);
+      if (
+        expectedRevision !== undefined &&
+        credentialRevision(file.records[key]) !== expectedRevision
+      )
+        return;
+      matched = true;
+      delete file.records[key];
     },
     undefined,
     undefined,
     'cleared',
     validateCurrent,
   );
+  return committed && matched;
 }
 
 /**
@@ -667,11 +775,18 @@ export async function recordMcpOAuthTokenError(
   lastError: string,
   binding?: McpOAuthErrorBinding,
   isCurrent?: () => boolean,
-): Promise<void> {
+): Promise<string | undefined> {
   let encryptedNewRecord = false;
-  await queueTokenStoreMutation(
+  let revision: string | undefined;
+  const committed = await queueTokenStoreMutation(
     (file): void => {
-      const record = file.records[tokenKey(serverId, configId)];
+      const key = tokenKey(serverId, configId);
+      const record = file.records[key];
+      if (
+        binding?.revision !== undefined &&
+        credentialRevision(record) !== binding.revision
+      )
+        return;
       const updatedAt = new Date().toISOString();
       if (
         binding?.accessToken !== undefined &&
@@ -689,7 +804,7 @@ export async function recordMcpOAuthTokenError(
       if (!record) {
         encryptedNewRecord = true;
         const safeStorage = getMcpSecretStoragePolicy();
-        file.records[tokenKey(serverId, configId)] = {
+        file.records[key] = {
           serverId,
           configId,
           encryptedAccessTokenBase64: safeStorage
@@ -700,20 +815,21 @@ export async function recordMcpOAuthTokenError(
           updatedAt,
           lastError,
         };
-        return;
+      } else {
+        file.records[key] = {
+          ...record,
+          upstreamUrl: binding?.upstreamUrl ?? record.upstreamUrl,
+          lastError,
+          updatedAt,
+        };
       }
-
-      file.records[tokenKey(serverId, configId)] = {
-        ...record,
-        upstreamUrl: binding?.upstreamUrl ?? record.upstreamUrl,
-        lastError,
-        updatedAt,
-      };
+      revision = credentialRevision(file.records[key]);
     },
     isCurrent,
     () => encryptedNewRecord,
     'errored',
   );
+  return committed ? revision : undefined;
 }
 
 /** A rejected access token does not prove that the account's refresh grant is invalid. */

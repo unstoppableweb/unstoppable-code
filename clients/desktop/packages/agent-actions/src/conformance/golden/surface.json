@@ -370,6 +370,7 @@
                 "additionalProperties": false
               },
               "baseUrl": { "type": "string" },
+              "gatewayKind": { "enum": ["ibm-bob"] },
               "expectedRevision": { "type": "string" },
               "discoveryId": { "type": "string" },
               "patch": {
@@ -380,6 +381,7 @@
                     "maxLength": 64
                   },
                   "baseUrl": { "type": ["string", "null"] },
+                  "gatewayKind": { "enum": ["ibm-bob", null] },
                   "models": {
                     "type": "array",
                     "maxItems": 100,

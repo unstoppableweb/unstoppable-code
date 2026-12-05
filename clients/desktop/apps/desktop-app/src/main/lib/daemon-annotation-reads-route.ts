@@ -25,8 +25,7 @@ import {
 } from '../canopy-runtime/electron-daemon-access';
 import { getElectronDaemonHealth } from '../canopy-runtime/electron-daemon-health';
 import type { ElectronDaemonClient } from '../canopy-runtime/electron-daemon-host';
-import { remoteBridgeOfCaller } from '../canopy-runtime/desktop-ipc-caller';
-import { LOCAL_DESKTOP_AUTHORITY_ID } from '../canopy-runtime/desktop-runtime-identity';
+import { isDaemonRoutableCaller } from '../canopy-runtime/daemon-routable-caller';
 import { getDataDir, isAppManagedChatWorkspace } from './paths';
 import { getWorkspaceType } from './workspace-registry';
 
@@ -73,20 +72,6 @@ export function selectDaemonAnnotationReads(): boolean {
     platform !== null &&
     DAEMON_ANNOTATION_READS_PLATFORMS[platform] === true &&
     !getElectronDaemonHealth().isLatched()
-  );
-}
-
-// shortcut: duplicated in #11905's route; hoist into desktop-ipc-caller.ts when both have landed.
-/** Main's own local desktop caller; never by interfaceKind, which remote devices share. */
-function isLocalDesktopCaller(
-  caller: CanopyCallerDescriptor | undefined,
-): boolean {
-  if (caller === undefined) return false;
-  // Defence in depth: the principal check below already refuses a bridge.
-  if (remoteBridgeOfCaller(caller) !== null) return false;
-  return (
-    caller.principalId === 'local-desktop-user' &&
-    caller.authorityId === LOCAL_DESKTOP_AUTHORITY_ID
   );
 }
 
@@ -226,7 +211,7 @@ export function withDaemonAnnotationReads(
     ...adapter,
     queries: {
       'core.annotation.document.get': (params, context) =>
-        isLocalDesktopCaller(context?.caller)
+        isDaemonRoutableCaller(context?.caller)
           ? readAnnotationsInDaemon(
               params.scope,
               params,
@@ -237,7 +222,7 @@ export function withDaemonAnnotationReads(
             )
           : inProcess['core.annotation.document.get'](params, context),
       'core.annotation.thread.get': (params, context) =>
-        isLocalDesktopCaller(context?.caller)
+        isDaemonRoutableCaller(context?.caller)
           ? readAnnotationsInDaemon(
               params.scope,
               params,
@@ -248,7 +233,7 @@ export function withDaemonAnnotationReads(
             )
           : inProcess['core.annotation.thread.get'](params, context),
       'core.annotation.thread.list': (params, context) =>
-        isLocalDesktopCaller(context?.caller)
+        isDaemonRoutableCaller(context?.caller)
           ? readAnnotationsInDaemon(
               params.scope,
               params,

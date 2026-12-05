@@ -1,3 +1,27 @@
+import { isErrnoException } from '../lib/type-guards';
+import { assertWorkflowChatScopeAccess } from '../pipeline-editor/workflow-scope-access';
+import { yieldToEventLoop } from '../lib/chat-transcript-field-spool';
+import {
+  chatSummaryProjectFromId,
+  forgetWorkflowTranscript,
+  removeWorkflowTranscript,
+  WORKFLOW_TRANSCRIPT_MAX_BYTES,
+  isWorkflowAuditTranscript,
+  isWorkflowProjectChatRequest,
+  auditTranscriptPath,
+  workflowTranscriptPath,
+  workflowTranscriptIdentity,
+  readWorkflowTranscript,
+  workflowTranscriptHasDisplayableRecord,
+  appendWorkflowTranscript,
+  retainWorkflowTranscripts,
+  type WorkflowTranscriptIdentity,
+} from './workflow-transcripts';
+import {
+  WorkflowSessionDiagnostics,
+  projectWorkflowAuditEntry,
+  projectWorkflowUsageEvent,
+} from './workflow-audit-projection';
 import {
   allowlistedErrorCode,
   allowlistedErrorName,
@@ -36,8 +60,9 @@ import {
   stat,
   writeFile,
 } from 'node:fs/promises';
-import { dirname, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { BRAND } from '@canopy/brand/current';
+import { hostPlatformOperatingSystem } from '@canopy/core-platform';
 import type { CodeGraphBuildTimings } from '@canopy/desktop-shared/types/code-graph';
 import type { BrowserDownloadSource } from '@canopy/execution-engine/types/browser';
 import type { CodeGraphReadFailure } from '@canopy/desktop-shared/types/code-graph-tools';
@@ -77,6 +102,7 @@ import {
 import type { AgentAuditInterfaceToolCall } from '@canopy/protocol/observability';
 import {
   CODE_REVIEW_CHAT_PROJECT_ID,
+  PIPELINE_EDITOR_PROJECT_ID,
   PLAN_EXPLORE_CHAT_PROJECT_ID,
   getExecutionHarnessForModel,
   getGatewayModelEntries,
@@ -388,7 +414,7 @@ const FLUSH_DEBOUNCE_MS = 400;
 const FLUSH_MAX_PENDING_AGE_MS = 2_000;
 const FLUSH_BYTE_TRIGGER = 256 * 1024;
 const APPEND_BATCH_MAX_BYTES = 256 * 1024;
-const TRANSCRIPT_MAX_BYTES = 8 * 1024 * 1024;
+const TRANSCRIPT_MAX_BYTES = WORKFLOW_TRANSCRIPT_MAX_BYTES;
 const TRANSCRIPT_MARKER_RESERVATION_BYTES = 512;
 // Delegation records may use this much of a turn's file; root records keep the rest.
 const TRANSCRIPT_DELEGATION_MAX_BYTES = 4 * 1024 * 1024;
@@ -903,6 +929,7 @@ export interface ChatTranscriptStartOptions {
 }
 
 interface TranscriptSidecarState {
+  workflowIdentity?: WorkflowTranscriptIdentity;
   key: string;
   request: AgentAuditTranscriptRequest;
   path: string;
@@ -3232,23 +3259,23 @@ function claudeCredentialFailureMessage(
   switch (reason) {
     case 'credential_not_found':
       if (source === 'credentials_file') {
-        return 'Claude credentials were not found in the Claude Code config directory. Sign in to Claude Code, then refresh.';
+        return 'Claude credentials were not found in the Claude Code config directory. Log in to Claude Code, then refresh.';
       }
-      return process.platform === 'win32'
-        ? 'Claude credentials were not found in the Windows Claude config or legacy Credential Manager. Sign in to Claude Code from Windows (a WSL-only login is stored separately), then refresh.'
-        : 'Claude credentials were not found in the system credential store. Sign in to Claude Code, then refresh.';
+      return hostPlatformOperatingSystem() === 'win32'
+        ? 'Claude credentials were not found in the Windows Claude config or legacy Credential Manager. Log in to Claude Code from Windows (a WSL-only login is stored separately), then refresh.'
+        : 'Claude credentials were not found in the system credential store. Log in to Claude Code, then refresh.';
     case 'credential_read_failed':
       if (source === 'credentials_file') {
-        return 'Could not read the Claude Code credentials file. Check its permissions or sign in to Claude Code again, then refresh.';
+        return 'Could not read the Claude Code credentials file. Check its permissions or log in to Claude Code again, then refresh.';
       }
-      return process.platform === 'win32'
-        ? 'Could not read Claude credentials from Windows Credential Manager. Sign in to Claude Code from Windows again, then refresh.'
-        : 'Could not read Claude credentials from the system credential store. Sign in to Claude Code again, then refresh.';
+      return hostPlatformOperatingSystem() === 'win32'
+        ? 'Could not read Claude credentials from Windows Credential Manager. Log in to Claude Code from Windows again, then refresh.'
+        : 'Could not read Claude credentials from the system credential store. Log in to Claude Code again, then refresh.';
     case 'credential_parse_failed':
       if (source === 'credentials_file') {
-        return 'The Claude Code credentials file is invalid or unreadable. Sign in to Claude Code again, then refresh.';
+        return 'The Claude Code credentials file is invalid or unreadable. Log in to Claude Code again, then refresh.';
       }
-      return 'The stored Claude credential is invalid or unreadable. Sign in to Claude Code again, then refresh.';
+      return 'The stored Claude credential is invalid or unreadable. Log in to Claude Code again, then refresh.';
     case 'credential_expired':
       return 'The stored Claude credential has expired. Run Claude Code to renew it, then refresh.';
     case 'username_unavailable':
@@ -3328,7 +3355,7 @@ async function readClaudeUsageDetails(
       return claudeUsageFailure(
         classifyUsageFetchHttpStatus(response.status),
         signInAgain
-          ? `Claude rejected the stored credential (HTTP ${response.status}). Sign in to Claude Code again, then refresh.`
+          ? `Claude rejected the stored credential (HTTP ${response.status}). Log in to Claude Code again, then refresh.`
           : `Claude usage request failed (HTTP ${response.status}).`,
         `GET /api/oauth/usage responded ${response.status} ${response.statusText}`,
         rateLimited ? response.headers.get('retry-after') : undefined,
@@ -3626,6 +3653,9 @@ export function sanitizeTurnDispatchSlowDiagnostic(
   };
 }
 
+/** Bounded history re-reads when a worktree purge races the probe. */
+const HISTORY_PURGE_RETRIES = 3;
+
 export class ObservabilityService {
   private readonly listeners = new Set<
     (event: AgentObservabilityUpdateEvent) => void
@@ -3878,8 +3908,26 @@ export class ObservabilityService {
     if (allowsAutomaticCall('usage.anthropic-poll')) {
       await this.refreshUsageAdapters();
     }
+    if (this.disposing) return;
     this.emitSnapshot();
     this.scheduleCostHistoryRepair();
+    this.workflowAvailabilityHydration =
+      this.hydrateStartupWorkflowAvailability().catch((): void => undefined);
+  }
+
+  private workflowAvailabilityHydration: Promise<void> | undefined;
+
+  private async hydrateStartupWorkflowAvailability(): Promise<void> {
+    // Never put a vault/sidecar read on start()'s critical path. One file at a
+    // time bounds I/O, with a macrotask gap before and between files.
+    const entries = this.recentEntries.filter(isWorkflowAuditTranscript);
+    for (const entry of entries) {
+      await yieldToEventLoop();
+      if (this.disposing) return;
+      await this.hydrateWorkflowTranscriptAvailability(entry);
+      if (this.disposing) return;
+    }
+    if (!this.disposing && entries.length > 0) this.emitSnapshot();
   }
 
   private async startHostServices(): Promise<void> {
@@ -4107,12 +4155,70 @@ export class ObservabilityService {
       version: 1,
       historicalMode: 'forward-only',
       retentionDays: this.retentionDays,
-      recentEntries: [...this.recentEntries].sort(compareEntries),
+      recentEntries: this.recentEntries
+        .map((entry) => this.projectTranscriptAvailability(entry))
+        .sort(compareEntries),
     };
   }
 
+  /**
+   * `probeTranscriptAvailability: false` is for metadata-only callers such as
+   * Share Run: workflow rows report only already-authenticated availability,
+   * so no sealed sidecar is opened for rows the caller will discard.
+   */
   async loadHistory(
     request: AgentAuditHistoryRequest,
+    options: { probeTranscriptAvailability?: boolean } = {},
+  ): Promise<AgentAuditHistoryResponse> {
+    // The availability probe awaits vault and sealed-file I/O after the
+    // persisted rows are read. A worktree purge that completes meanwhile makes
+    // those rows stale, so read again; the bounded last attempt skips the probe.
+    for (let attempt = 1; ; attempt += 1) {
+      const generation = this.persistedHistoryGeneration;
+      const response = await this.loadHistoryPage(
+        request,
+        options.probeTranscriptAvailability !== false &&
+          attempt < HISTORY_PURGE_RETRIES,
+      );
+      if (
+        generation === this.persistedHistoryGeneration ||
+        attempt >= HISTORY_PURGE_RETRIES
+      )
+        return response;
+    }
+  }
+
+  /**
+   * Bumped when a worktree purge completes. History, viewer reads and
+   * availability probes that awaited across a purge discard their result.
+   */
+  private persistedHistoryGeneration = 0;
+
+  /** The generation at which each sealed scope (worktree id) was last purged. */
+  private readonly scopePurgeGenerations = new Map<string, number>();
+
+  /**
+   * Bump the history generation for every purge. Sealed scopes are keyed by
+   * worktree id alone, so only a workflow-project purge clears that scope's
+   * availability or invalidates its in-flight reads.
+   */
+  private finishWorktreePurge(projectId: string, worktreeId: string): void {
+    this.persistedHistoryGeneration += 1;
+    if (projectId !== PIPELINE_EDITOR_PROJECT_ID) return;
+    for (const path of Array.from(this.workflowTranscriptAvailability.keys()))
+      if (basename(dirname(path)) === worktreeId)
+        this.workflowTranscriptAvailability.delete(path);
+    this.scopePurgeGenerations.set(worktreeId, this.persistedHistoryGeneration);
+  }
+
+  /** Whether this sealed scope was purged after `generation` was captured. */
+  private scopePurgedSince(scopeId: string, generation: number): boolean {
+    return (this.scopePurgeGenerations.get(scopeId) ?? 0) > generation;
+  }
+
+  private async loadHistoryPage(
+    request: AgentAuditHistoryRequest,
+    probeTranscriptAvailability: boolean,
   ): Promise<AgentAuditHistoryResponse> {
     await this.loadRetentionDaysFromPreferences();
 
@@ -4189,21 +4295,38 @@ export class ObservabilityService {
       }
     }
 
-    const deduped = new Map<string, AgentAuditEntry>(persistedEntries);
-    for (const entry of this.recentEntries) {
-      deduped.set(entry.id, entry);
-    }
+    const selectPage = (): {
+      filtered: AgentAuditEntry[];
+      startIndex: number;
+      page: AgentAuditEntry[];
+    } => {
+      const deduped = new Map<string, AgentAuditEntry>(persistedEntries);
+      for (const entry of this.recentEntries) {
+        deduped.set(entry.id, entry);
+      }
+      const filtered = Array.from(deduped.values())
+        .filter(matchesRequest)
+        .sort(compareEntries);
+      const startIndex =
+        cursor === undefined
+          ? 0
+          : Math.max(0, filtered.findIndex((entry) => entry.id === cursor) + 1);
+      return {
+        filtered,
+        startIndex,
+        page: filtered.slice(startIndex, startIndex + limit),
+      };
+    };
 
-    const filtered = Array.from(deduped.values())
-      .filter(matchesRequest)
-      .sort(compareEntries);
-
-    const startIndex =
-      cursor === undefined
-        ? 0
-        : Math.max(0, filtered.findIndex((entry) => entry.id === cursor) + 1);
-    const entries = filtered
-      .slice(startIndex, startIndex + limit)
+    if (probeTranscriptAvailability)
+      for (const entry of selectPage().page)
+        await this.hydrateWorkflowTranscriptAvailability(entry);
+    // A turn can finalize while the probe is pending. Select, filter and page
+    // again from live rows, so the response neither regresses a finalized row
+    // nor returns a row that no longer matches the request.
+    const { filtered, startIndex, page } = selectPage();
+    const entries = page
+      .map((entry) => this.projectTranscriptAvailability(entry))
       .map((entry): AgentAuditEntry => {
         const contextWorkspaceId = resolveAuditContextWorkspaceId(entry);
         return withCurrentWorktreeOwner(
@@ -4821,6 +4944,93 @@ export class ObservabilityService {
     return botMemoryOriginForAuditEntry(found);
   }
 
+  // Only successful sealed content writes or authenticated cold reads establish
+  // availability. Neither plaintext audit flags nor transcript indexes do.
+  private readonly workflowTranscriptAvailability = new Map<string, boolean>();
+  private readonly workflowTranscriptWrites = new Set<string>();
+  private workflowTranscriptWriteEpoch = 0;
+  /**
+   * The write epoch of each sealed path's latest write. Probes and viewer reads
+   * compare only their own path, so a flush of another transcript never
+   * discards a result. One number per sealed path written in this process.
+   */
+  private readonly workflowTranscriptLastWrite = new Map<string, number>();
+
+  private bumpWorkflowTranscriptWrite(path: string): void {
+    this.workflowTranscriptWriteEpoch += 1;
+    this.workflowTranscriptLastWrite.set(
+      path,
+      this.workflowTranscriptWriteEpoch,
+    );
+  }
+
+  private workflowTranscriptWrittenSince(path: string, epoch: number): boolean {
+    return (this.workflowTranscriptLastWrite.get(path) ?? 0) > epoch;
+  }
+
+  private rememberWorkflowTranscriptAvailability(
+    path: string,
+    available: boolean,
+  ): void {
+    this.workflowTranscriptAvailability.delete(path);
+    this.workflowTranscriptAvailability.set(path, available);
+    if (this.workflowTranscriptAvailability.size > 512) {
+      const oldest = this.workflowTranscriptAvailability.keys().next().value;
+      if (oldest !== undefined)
+        this.workflowTranscriptAvailability.delete(oldest);
+    }
+  }
+
+  private projectTranscriptAvailability(
+    entry: AgentAuditEntry,
+  ): AgentAuditEntry {
+    if (!isWorkflowAuditTranscript(entry)) return entry;
+    let available = false;
+    try {
+      available =
+        this.workflowTranscriptAvailability.get(auditTranscriptPath(entry)) ===
+        true;
+    } catch {
+      // Invalid retained scope identity is unavailable, never a plaintext read.
+    }
+    return { ...entry, hasTranscript: available };
+  }
+
+  private async hydrateWorkflowTranscriptAvailability(
+    entry: AgentAuditEntry,
+  ): Promise<void> {
+    if (!isWorkflowAuditTranscript(entry)) return;
+    try {
+      const identity = workflowTranscriptIdentity(entry);
+      if (!identity) return;
+      const path = workflowTranscriptPath(identity);
+      if (
+        this.workflowTranscriptAvailability.has(path) ||
+        this.workflowTranscriptWrites.has(path)
+      )
+        return;
+      const epoch = this.workflowTranscriptWriteEpoch;
+      const generation = this.persistedHistoryGeneration;
+      const available = await workflowTranscriptHasDisplayableRecord(
+        identity,
+        (): boolean => this.disposing,
+      );
+      // Cache positive facts only: a temporarily unavailable vault or file can
+      // recover on a later user-triggered history read without a new append.
+      if (
+        available &&
+        !this.workflowTranscriptWrittenSince(path, epoch) &&
+        !this.scopePurgedSince(identity.scopeId, generation) &&
+        !this.workflowTranscriptWrites.has(path) &&
+        !this.disposing &&
+        !this.workflowTranscriptAvailability.has(path)
+      )
+        this.rememberWorkflowTranscriptAvailability(path, true);
+    } catch {
+      // Fail closed; do not cache key/open failures so a recovered vault retries.
+    }
+  }
+
   async loadTranscript(
     request: AgentAuditTranscriptRequest,
   ): Promise<AgentAuditTranscriptResponse> {
@@ -4835,13 +5045,114 @@ export class ObservabilityService {
       }
     }
 
-    const transcriptPath = getAgentObservabilityTranscriptFilePath(request);
     let contents: string;
+    let sealedPath: string | undefined;
+    let retainedScope:
+      | { projectId: string; worktreeId: string | undefined }
+      | undefined;
+    const readEpoch = this.workflowTranscriptWriteEpoch;
+    const readGeneration = this.persistedHistoryGeneration;
     try {
-      contents = await readFile(transcriptPath, 'utf8');
+      let retained = this.recentEntries.find(
+        (entry) =>
+          entry.id === request.id &&
+          entry.startedAt === request.startedAt &&
+          entry.eventType === request.eventType,
+      );
+      // A legacy workflow turn may be labelled as an ordinary chat; its id
+      // still names the workflow project, so it resolves like other workflow
+      // rows and is never read from a plaintext sidecar.
+      const workflowProjectChat = isWorkflowProjectChatRequest(request);
+      const needsAuditIdentity =
+        request.eventType === 'pipeline_editor' ||
+        request.eventType === 'chat_summary' ||
+        workflowProjectChat;
+      if (needsAuditIdentity && !retained) {
+        const audit = await readFile(
+          getAgentObservabilityAuditDayFilePath(toIsoDay(request.startedAt)),
+          'utf8',
+        ).catch(() => '');
+        for (const line of audit.split('\n')) {
+          const parsed = safeJsonParse(line);
+          const entry = parsed ? normalizeAuditEntry(parsed) : null;
+          if (
+            entry?.id === request.id &&
+            entry.startedAt === request.startedAt &&
+            entry.eventType === request.eventType
+          )
+            retained = entry;
+        }
+      }
+      if (request.eventType === 'chat_summary') {
+        const encodedProject = chatSummaryProjectFromId(request.id);
+        if (encodedProject && encodedProject !== retained?.projectId)
+          return { type: 'not_available' };
+      }
+      const identity = retained
+        ? workflowTranscriptIdentity(retained)
+        : undefined;
+      if (
+        needsAuditIdentity &&
+        (!retained ||
+          (request.eventType === 'chat_summary' && !retained.projectId) ||
+          (workflowProjectChat && !identity))
+      )
+        return { type: 'not_available' };
+      // CAN-8244 phase 01f2: a workflow scope's transcript only for its
+      // pinned owner, checked before the read and again after it.
+      if (retained?.projectId !== undefined) {
+        retainedScope = {
+          projectId: retained.projectId,
+          worktreeId: retained.worktreeId,
+        };
+        await assertWorkflowChatScopeAccess(
+          retainedScope.projectId,
+          retainedScope.worktreeId,
+        );
+      }
+      if (identity) sealedPath = workflowTranscriptPath(identity);
+      contents = identity
+        ? await readWorkflowTranscript(identity)
+        : await readFile(
+            getAgentObservabilityTranscriptFilePath(request),
+            'utf8',
+          );
+    } catch {
+      // Like the success path, a stale read must not override a newer write.
+      if (
+        sealedPath &&
+        !this.workflowTranscriptWrites.has(sealedPath) &&
+        !this.workflowTranscriptWrittenSince(sealedPath, readEpoch)
+      )
+        this.workflowTranscriptAvailability.delete(sealedPath);
+      return { type: 'not_available' };
+    }
+    try {
+      if (retainedScope)
+        await assertWorkflowChatScopeAccess(
+          retainedScope.projectId,
+          retainedScope.worktreeId,
+        );
     } catch {
       return { type: 'not_available' };
     }
+    // A purge that completed during the read removed this sealed transcript.
+    if (
+      sealedPath &&
+      this.scopePurgedSince(basename(dirname(sealedPath)), readGeneration)
+    )
+      return { type: 'not_available' };
+    if (
+      sealedPath &&
+      !this.workflowTranscriptWrittenSince(sealedPath, readEpoch) &&
+      !this.workflowTranscriptWrites.has(sealedPath)
+    )
+      this.rememberWorkflowTranscriptAvailability(
+        sealedPath,
+        contents
+          .split('\n')
+          .some((line) => isPersistedTranscriptContentLine(line)),
+      );
 
     const rawLines = contents.split('\n');
     const lines: string[] = [];
@@ -4957,8 +5268,10 @@ export class ObservabilityService {
         maxBytes: TRANSCRIPT_MAX_BYTES,
         storedBytes: Math.max(0, storedBytes),
       },
+      // A sealed workflow transcript shows only what was authenticated from the
+      // sealed file; an in-memory prompt whose sealed write failed never shows.
       injectedPrompts:
-        dedupedInjectedPrompts.length > 0
+        dedupedInjectedPrompts.length > 0 || sealedPath
           ? dedupedInjectedPrompts
           : (openTranscript?.injectedPrompts ?? []),
     };
@@ -4997,8 +5310,13 @@ export class ObservabilityService {
     this.scheduleFlush(estimatePendingRecordBytes(sanitized));
   }
 
+  private readonly workflowSessionDiagnostics =
+    new WorkflowSessionDiagnostics();
+
   recordSessionDiagnostic(event: SessionDiagnosticRecord): void {
-    const sanitizedEvent = sanitizeTurnDispatchSlowDiagnostic(event);
+    const sanitizedEvent = this.workflowSessionDiagnostics.project(
+      sanitizeTurnDispatchSlowDiagnostic(event),
+    );
     this.pendingSessionDiagnostics.push(sanitizedEvent);
     this.scheduleFlush(estimatePendingRecordBytes(sanitizedEvent));
   }
@@ -5019,7 +5337,7 @@ export class ObservabilityService {
         this.applyPlanUsageEventToAuditEntry(event);
       }
     }
-    this.pendingUsageMetricEvents.push(event);
+    this.pendingUsageMetricEvents.push(projectWorkflowUsageEvent(event));
     this.emit({ type: 'usage', usage: this.buildUsageOverview() });
     this.scheduleFlush(estimatePendingRecordBytes(event));
   }
@@ -5293,10 +5611,13 @@ export class ObservabilityService {
 
     const startedAt = new Date().toISOString();
     const isPlanExplore = options.projectId === PLAN_EXPLORE_CHAT_PROJECT_ID;
+    // Every chat in the workflow project is a workflow assistant turn, even a
+    // steering turn whose earlier audit row has aged out of recent history.
     const eventType: AgentAuditEventType =
       options.assistantMode === 'app-advisor'
         ? 'app_advisor'
-        : options.assistantMode === 'pipeline-editor'
+        : options.assistantMode === 'pipeline-editor' ||
+            options.projectId === PIPELINE_EDITOR_PROJECT_ID
           ? 'pipeline_editor'
           : isPlanExplore
             ? 'worktree_plan_chat'
@@ -5821,7 +6142,8 @@ export class ObservabilityService {
         this.initializeTranscriptState(ownedKey, entry);
         owned = this.transcriptStates.get(ownedKey);
         if (!owned) return;
-        owned.firstAppendSucceeded = entry.hasTranscript;
+        owned.firstAppendSucceeded =
+          !owned.workflowIdentity && entry.hasTranscript;
         owned.delegationRunGeneration = child.runGeneration;
       }
       owned.finalizedEntry = { ...entry };
@@ -7334,11 +7656,35 @@ export class ObservabilityService {
       }
 
       const request = buildTranscriptRequest(finalizedEntry);
-      const path = getAgentObservabilityTranscriptFilePath(request);
-      const persistedBytes = await stat(path)
-        .then((stats) => stats.size)
-        .catch(() => 0);
+      const path = auditTranscriptPath(finalizedEntry);
+      const identity = workflowTranscriptIdentity(finalizedEntry);
+      const cachedBudget = this.transcriptBudgets.get(path);
+      const persistedBytes = cachedBudget
+        ? cachedBudget.persistedBytes
+        : identity
+          ? await readWorkflowTranscript(identity)
+              .then((text) => Buffer.byteLength(text))
+              .catch(async (error: unknown): Promise<number | undefined> => {
+                if (isErrnoException(error) && error.code === 'ENOENT') {
+                  // ENOENT can also come from a vault dependency. Establish
+                  // that the sidecar itself is absent before treating it as new.
+                  return stat(path).then(
+                    (): undefined => undefined,
+                    (missing: unknown): number | undefined =>
+                      isErrnoException(missing) && missing.code === 'ENOENT'
+                        ? 0
+                        : undefined,
+                  );
+                }
+                // A vault/corruption/permission failure is not an empty file.
+                // Drop this late record; retry discovery for the next one.
+                return undefined;
+              })
+          : await stat(path)
+              .then((stats) => stats.size)
+              .catch(() => 0);
 
+      if (persistedBytes === undefined) return;
       transcriptState = this.transcriptStates.get(key);
       if (!transcriptState) {
         const budget = this.transcriptBudgets.get(path) ?? {
@@ -7354,11 +7700,13 @@ export class ObservabilityService {
           key,
           request,
           path,
+          workflowIdentity: workflowTranscriptIdentity(finalizedEntry),
           providerHint: finalizedEntry.provider,
           queuedLines: [],
           queuedBytes: 0,
           budget,
-          firstAppendSucceeded: finalizedEntry.hasTranscript === true,
+          firstAppendSucceeded:
+            !identity && finalizedEntry.hasTranscript === true,
           closed: true,
           injectedPrompts: [],
           finalizedEntry: { ...finalizedEntry },
@@ -7537,7 +7885,7 @@ export class ObservabilityService {
       this.retiringTranscriptStates.add(previous);
     }
     const request = buildTranscriptRequest(entry);
-    const transcriptPath = getAgentObservabilityTranscriptFilePath(request);
+    const transcriptPath = auditTranscriptPath(entry);
     const budget = this.transcriptBudgets.get(transcriptPath) ?? {
       persistedBytes: 0,
       queuedBytes: 0,
@@ -7551,6 +7899,7 @@ export class ObservabilityService {
       key,
       request,
       path: transcriptPath,
+      workflowIdentity: workflowTranscriptIdentity(entry),
       providerHint: entry.provider,
       queuedLines: [],
       queuedBytes: 0,
@@ -7652,16 +8001,29 @@ export class ObservabilityService {
   private markTranscriptAvailable(
     transcriptState: TranscriptSidecarState,
   ): void {
-    if (transcriptState.firstAppendSucceeded) {
+    const recoveredWorkflowAvailability =
+      transcriptState.workflowIdentity !== undefined &&
+      this.workflowTranscriptAvailability.get(transcriptState.path) !== true;
+    if (transcriptState.workflowIdentity)
+      this.rememberWorkflowTranscriptAvailability(transcriptState.path, true);
+    if (
+      transcriptState.firstAppendSucceeded &&
+      !recoveredWorkflowAvailability
+    ) {
       return;
     }
 
     transcriptState.firstAppendSucceeded = true;
     const openEntry = this.openEntries.get(transcriptState.key);
     if (openEntry && !transcriptState.closed) {
+      // Legacy rows already advertise a transcript. Their first sealed append
+      // must still replace legacy-format provenance, independently of that bit.
+      if (transcriptState.workflowIdentity || !openEntry.entry.hasTranscript)
+        this.enqueueTranscriptIndexRecord(openEntry.entry, transcriptState);
       if (!openEntry.entry.hasTranscript) {
         openEntry.entry.hasTranscript = true;
-        this.enqueueTranscriptIndexRecord(openEntry.entry, transcriptState);
+        this.upsertRecentEntry(openEntry.entry);
+      } else if (transcriptState.workflowIdentity) {
         this.upsertRecentEntry(openEntry.entry);
       }
       return;
@@ -7671,6 +8033,14 @@ export class ObservabilityService {
       return;
     }
 
+    if (
+      transcriptState.workflowIdentity &&
+      transcriptState.finalizedEntry.hasTranscript
+    )
+      this.enqueueTranscriptIndexRecord(
+        transcriptState.finalizedEntry,
+        transcriptState,
+      );
     if (!transcriptState.finalizedEntry.hasTranscript) {
       // A late plan/context/lineage upsert may precede the first sidecar write.
       // Preserve that newer audit snapshot when publishing transcript availability.
@@ -7684,6 +8054,16 @@ export class ObservabilityService {
         transcriptState,
       );
       this.enqueueAuditEntry(transcriptState.finalizedEntry);
+      this.upsertRecentEntry(transcriptState.finalizedEntry);
+    } else if (transcriptState.workflowIdentity) {
+      const finalized = transcriptState.finalizedEntry;
+      const latest = this.recentEntries.find(
+        (entry) =>
+          entry.id === finalized.id &&
+          entry.startedAt === finalized.startedAt &&
+          entry.eventType === finalized.eventType,
+      );
+      if (latest) transcriptState.finalizedEntry = { ...latest };
       this.upsertRecentEntry(transcriptState.finalizedEntry);
     }
   }
@@ -8106,11 +8486,14 @@ export class ObservabilityService {
           continue;
         }
 
-        transcriptPaths.add(
-          getAgentObservabilityTranscriptFilePath(
-            buildTranscriptRequest(openEntry.entry),
-          ),
-        );
+        transcriptPaths.add(auditTranscriptPath(openEntry.entry));
+        if (workflowTranscriptIdentity(openEntry.entry)) {
+          transcriptPaths.add(
+            getAgentObservabilityTranscriptFilePath(
+              buildTranscriptRequest(openEntry.entry),
+            ),
+          );
+        }
         this.openEntries.delete(key);
         this.pipelineOutputBuffers.delete(key);
         this.transcriptStates.delete(key);
@@ -8131,6 +8514,11 @@ export class ObservabilityService {
       )) {
         if (!ownsChatKey(key) && !ownsRecord(transcriptState.budget)) continue;
         transcriptPaths.add(transcriptState.path);
+        if (transcriptState.workflowIdentity) {
+          transcriptPaths.add(
+            getAgentObservabilityTranscriptFilePath(transcriptState.request),
+          );
+        }
         this.transcriptStates.delete(key);
         this.pipelineOutputBuffers.delete(key);
         if (key.startsWith('pipeline:')) {
@@ -8157,12 +8545,20 @@ export class ObservabilityService {
         (entry) => !ownsRecord(entry),
       );
       await Promise.all(
-        Array.from(transcriptPaths, (path) =>
-          rm(path, { force: true }).catch(() => {}),
-        ),
+        Array.from(transcriptPaths, async (path): Promise<void> => {
+          if (path.endsWith('.cwfenc')) {
+            await removeWorkflowTranscript(path).catch(() => {});
+            this.workflowTranscriptAvailability.delete(path);
+            return;
+          }
+          forgetWorkflowTranscript(path);
+          this.workflowTranscriptAvailability.delete(path);
+          return rm(path, { force: true }).catch(() => {});
+        }),
       );
       await purgePersistedWorktreeObservabilityData(projectId, worktreeId);
       await this.runFlush();
+      this.finishWorktreePurge(projectId, worktreeId);
     });
 
     this.emitSnapshot();
@@ -8177,13 +8573,21 @@ export class ObservabilityService {
     projectId: string,
     worktreeId: string,
   ): Promise<void> {
+    if (projectId === PIPELINE_EDITOR_PROJECT_ID)
+      for (const path of this.workflowTranscriptAvailability.keys())
+        if (basename(dirname(path)) === worktreeId)
+          this.workflowTranscriptAvailability.delete(path);
     const ownsRecord = savedWorktreeRecordMatcher(projectId, worktreeId);
-    await this.enqueuePersistenceTask(async (): Promise<void> => {
-      this.pendingSessionDiagnostics = this.pendingSessionDiagnostics.filter(
-        (entry) => !ownsRecord(entry),
-      );
-      await purgePersistedWorktreeObservabilityData(projectId, worktreeId);
-    });
+    try {
+      await this.enqueuePersistenceTask(async (): Promise<void> => {
+        this.pendingSessionDiagnostics = this.pendingSessionDiagnostics.filter(
+          (entry) => !ownsRecord(entry),
+        );
+        await purgePersistedWorktreeObservabilityData(projectId, worktreeId);
+      });
+    } finally {
+      this.finishWorktreePurge(projectId, worktreeId);
+    }
   }
 
   /**
@@ -8763,6 +9167,7 @@ export class ObservabilityService {
   async dispose(): Promise<void> {
     this.disposing = true;
     await this.storedStateLoad?.catch((): void => undefined);
+    await this.workflowAvailabilityHydration;
     if (this.costHistoryRepairTimer) {
       clearTimeout(this.costHistoryRepairTimer);
       this.costHistoryRepairTimer = null;
@@ -9705,7 +10110,12 @@ export class ObservabilityService {
     nextEntries.push({ ...entry });
     nextEntries.sort(compareEntries);
     this.recentEntries = nextEntries.slice(0, RECENT_ENTRY_LIMIT);
-    this.emit({ type: 'entries', entries: [withCurrentWorktreeOwner(entry)] });
+    this.emit({
+      type: 'entries',
+      entries: [
+        withCurrentWorktreeOwner(this.projectTranscriptAvailability(entry)),
+      ],
+    });
   }
 
   private recordActiveAccountSnapshot(summary: ProviderUsageSummary): void {
@@ -9791,7 +10201,10 @@ export class ObservabilityService {
     entry: AgentAuditEntry,
     cause?: AuditEntryEnqueueCause,
   ): void {
-    const pending = { ...entry };
+    // Workflow assistant rows reach disk only in their content-free form.
+    const pending = projectWorkflowAuditEntry({
+      ...this.projectTranscriptAvailability(entry),
+    });
     this.pendingPersistedEntries.push(pending);
     // A held plan event counts on the latest version of its pinned turn.
     for (const held of this.plansAwaitingCountedIds ?? []) {
@@ -9990,10 +10403,10 @@ export class ObservabilityService {
       const liveEntry = this.getRecoverableRunningEntry(candidate.id);
       if (!liveEntry) continue;
       if (liveEntry.hasTranscript) {
-        const transcriptPath = getAgentObservabilityTranscriptFilePath(
-          buildTranscriptRequest(liveEntry),
-        );
-        transcriptMtimeMs = await stat(transcriptPath)
+        // A malformed workflow identity throws synchronously. Treat it as an
+        // unknown mtime so recovery and the retention sweep after it still run.
+        transcriptMtimeMs = await Promise.resolve()
+          .then(() => stat(auditTranscriptPath(liveEntry)))
           .then((stats) => stats.mtimeMs)
           .catch(() => undefined);
       }
@@ -11037,7 +11450,9 @@ export class ObservabilityService {
         let cursor = 0;
         let committedBytes = 0;
         try {
-          await mkdir(dirname(transcriptState.path), { recursive: true });
+          if (!transcriptState.workflowIdentity) {
+            await mkdir(dirname(transcriptState.path), { recursive: true });
+          }
           while (cursor < capturedCount) {
             const lines: string[] = [];
             let batchBytes = 0;
@@ -11058,10 +11473,39 @@ export class ObservabilityService {
               if (batchBytes >= APPEND_BATCH_MAX_BYTES) break;
             }
             if (lines.length === 0) break;
-            await appendJsonlLines(
-              transcriptState.path,
-              `${lines.join('\n')}\n`,
-            );
+            if (transcriptState.workflowIdentity) {
+              this.workflowTranscriptWrites.add(transcriptState.path);
+              this.bumpWorkflowTranscriptWrite(transcriptState.path);
+              try {
+                await appendWorkflowTranscript(
+                  transcriptState.workflowIdentity,
+                  lines,
+                );
+              } catch {
+                this.workflowTranscriptAvailability.delete(
+                  transcriptState.path,
+                );
+                // Drop sealed failures, never retry plaintext or starve other sinks.
+                // A dropped marker must not permanently disable a recovered vault.
+                if (
+                  lines.some((line) =>
+                    line.includes('"type":"canopy_transcript_truncated"'),
+                  )
+                ) {
+                  transcriptState.budget.truncated = false;
+                }
+                cursor += lines.length;
+                continue;
+              } finally {
+                this.workflowTranscriptWrites.delete(transcriptState.path);
+                this.bumpWorkflowTranscriptWrite(transcriptState.path);
+              }
+            } else {
+              await appendJsonlLines(
+                transcriptState.path,
+                `${lines.join('\n')}\n`,
+              );
+            }
             cursor += lines.length;
             committedBytes += batchBytes;
             if (lines.some((line) => isPersistedTranscriptContentLine(line))) {
@@ -11072,15 +11516,18 @@ export class ObservabilityService {
           if (cursor > 0) {
             // New lines may arrive during append; remove only the captured
             // prefix whose append calls succeeded, once per state.
+            const removedBytes = transcriptState.queuedLines
+              .slice(0, cursor)
+              .reduce((sum, line) => sum + Buffer.byteLength(`${line}\n`), 0);
             transcriptState.queuedLines.splice(0, cursor);
             transcriptState.budget.persistedBytes += committedBytes;
             transcriptState.budget.queuedBytes = Math.max(
               0,
-              transcriptState.budget.queuedBytes - committedBytes,
+              transcriptState.budget.queuedBytes - removedBytes,
             );
             transcriptState.queuedBytes = Math.max(
               0,
-              transcriptState.queuedBytes - committedBytes,
+              transcriptState.queuedBytes - removedBytes,
             );
           }
           this.releaseClosedTranscriptState(transcriptState);
@@ -11250,6 +11697,9 @@ export class ObservabilityService {
       ...this.savedAuditOverview(),
       usage: this.buildUsageOverview(),
     };
+    snapshot.recentEntries = snapshot.recentEntries.map(
+      projectWorkflowAuditEntry,
+    );
     // Native account labels are volatile and must never be restored from disk.
     delete snapshot.usage.openCodeAccounts;
     delete snapshot.usage.antigravityAccount;
@@ -11484,6 +11934,12 @@ export class ObservabilityService {
         }),
     ).catch(() => {});
 
+    await retainWorkflowTranscripts(cutoffTime).catch(() => {});
+    for (const path of this.workflowTranscriptAvailability.keys()) {
+      const day = basename(path).slice(0, 10);
+      if (Date.parse(day) < cutoffTime)
+        this.workflowTranscriptAvailability.delete(path);
+    }
     const transcriptsDir = getAgentObservabilityTranscriptsDir();
     let transcriptDays: string[] = [];
     try {

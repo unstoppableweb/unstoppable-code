@@ -34,7 +34,7 @@ export function RemoteControlPairingQr({
   if (expired) {
     return (
       <div aria-hidden="true" className="h-44 w-44">
-        <Surface variant="group" extent="parent" />
+        <Surface variant="subtle" extent="parent" />
       </div>
     );
   }

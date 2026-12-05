@@ -29,7 +29,8 @@ export function StartChatSummary({
   return (
     <Surface
       as="section"
-      variant="card"
+      variant="base"
+      corner="16"
       padding="default"
       data-testid="start-chat-summary"
     >

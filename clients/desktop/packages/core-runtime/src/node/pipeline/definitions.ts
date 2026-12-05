@@ -365,11 +365,30 @@ export class PipelineDefinitionResumableWrite extends Error {
   }
 }
 
-/** An upsert that committed `revision` before recording `enabled`. */
+/**
+ * A write that committed on disk before post-write verification observed
+ * confirmed drift. Carries the committed receipt so the replay ledger retains
+ * the idempotency key and refuses resends without repeating the write.
+ */
+export class PipelineDefinitionCommittedDrift extends Error {
+  constructor(
+    message: string,
+    readonly committed: Omit<PipelineDefinitionPendingEnablement, 'enabled'> &
+      Partial<Pick<PipelineDefinitionPendingEnablement, 'enabled'>>,
+  ) {
+    super(message);
+    this.name = 'PipelineDefinitionCommittedDrift';
+  }
+}
+
+/** An upsert or import that committed `revision` before recording `enabled`. */
 export interface PipelineDefinitionPendingEnablement {
   readonly definitionId: string;
   readonly revision: number;
   readonly enabled: boolean;
+  readonly checksum?: string;
+  readonly sourceDefinitionId?: string;
+  readonly remoteVersion?: string;
 }
 
 /** A definition write the owner checks or applies effects for (CAN-7522). */
@@ -752,7 +771,11 @@ export interface PipelineDefinitionService {
    * Records the enabled state an upsert committed without, unless a later
    * write has raised the definition's revision since.
    */
-  resumeEnablement(pending: PipelineDefinitionPendingEnablement): Promise<void>;
+  resumeEnablement(
+    pending: PipelineDefinitionPendingEnablement,
+    signal?: AbortSignal,
+    scope?: CanopyWorkspaceScope,
+  ): Promise<void>;
   /**
    * Asks the owner for one reconcile pass (CAN-7522); does nothing without
    * owner effects. An owner that doesn't answer leaves it to the next pass.
@@ -1078,18 +1101,47 @@ export function createPipelineDefinitionService(
   const enablementGeneration = (definitionId: string): number =>
     enablementGenerations.get(definitionId) ?? 0;
 
-  // A later write owns the enabled state once it has a newer revision.
+  // A later write or external content edit owns the enabled state once the
+  // revision or checksum no longer matches the committed receipt. Transient
+  // read/context errors propagate so callers route them through the
+  // resumable-write path instead of silently skipping enablement.
   const recordCommittedEnablement = async (
     writer: PipelineDefinitionWritePort,
     pending: PipelineDefinitionPendingEnablement,
-  ): Promise<void> => {
+    signal?: AbortSignal,
+    scope: CanopyWorkspaceScope = {},
+  ): Promise<'applied' | 'drifted'> => {
     const setEnabled = options.setDefinitionEnabled;
-    if (
-      setEnabled &&
-      (await writer.revision(pending.definitionId)) === pending.revision &&
-      (await disabledIds()).has(pending.definitionId) === pending.enabled
-    )
+    if (!setEnabled) return 'applied';
+    if ((await writer.revision(pending.definitionId)) !== pending.revision)
+      return 'drifted';
+    if (pending.checksum !== undefined) {
+      let current: PipelineDefinitionSourceDocument;
+      try {
+        current = await read(
+          pending.definitionId,
+          scope,
+          signal ?? new AbortController().signal,
+          undefined,
+        );
+      } catch (error) {
+        if (
+          error instanceof CanopyOperationError &&
+          error.payload.code === 'core.pipeline.definitionNotFound'
+        )
+          return 'drifted';
+        throw error;
+      }
+      if (
+        current.revision !== pending.revision ||
+        (current.checksum ?? pipelineDefinitionChecksum(current.text)) !==
+          pending.checksum
+      )
+        return 'drifted';
+    }
+    if ((await disabledIds()).has(pending.definitionId) === pending.enabled)
       await setEnabled(pending.definitionId, pending.enabled);
+    return 'applied';
   };
 
   return {
@@ -1280,13 +1332,35 @@ export function createPipelineDefinitionService(
           },
           signal,
         );
+        const writtenChecksum =
+          written.checksum ?? pipelineDefinitionChecksum(written.text);
         const finish = async (): Promise<PipelineDefinition> => {
-          if (enabled !== undefined)
-            await recordCommittedEnablement(writer, {
-              definitionId: written.definitionId,
-              revision: written.revision,
-              enabled,
-            });
+          if (enabled !== undefined) {
+            const outcome = await recordCommittedEnablement(
+              writer,
+              {
+                definitionId: written.definitionId,
+                revision: written.revision,
+                enabled,
+                checksum: writtenChecksum,
+              },
+              signal,
+              params.scope,
+            );
+            if (outcome === 'drifted') {
+              const message = `Workflow changed since this write: ${written.definitionId}`;
+              throw pipelineDefinitionError(
+                'core.pipeline.revisionConflict',
+                message,
+                new PipelineDefinitionCommittedDrift(message, {
+                  definitionId: written.definitionId,
+                  revision: written.revision,
+                  checksum: writtenChecksum,
+                  enabled,
+                }),
+              );
+            }
+          }
           return definitionFrom(written, params.scope);
         };
         const generation = enablementGeneration(written.definitionId);
@@ -1297,14 +1371,27 @@ export function createPipelineDefinitionService(
           if (
             enabled !== undefined &&
             enablementGeneration(written.definitionId) !== generation
-          )
+          ) {
+            const message = `The workflow's enabled state changed since this write: ${written.definitionId}`;
             throw pipelineDefinitionError(
               'core.pipeline.revisionConflict',
-              `The workflow's enabled state changed since this write: ${written.definitionId}`,
+              message,
+              new PipelineDefinitionCommittedDrift(message, {
+                definitionId: written.definitionId,
+                revision: written.revision,
+                checksum: writtenChecksum,
+                enabled,
+              }),
             );
+          }
           try {
             return await finish();
-          } catch {
+          } catch (error) {
+            if (
+              error instanceof CanopyOperationError &&
+              error.payload.code === 'core.pipeline.revisionConflict'
+            )
+              throw error;
             const message =
               'The workflow was saved, but its enabled state was not.';
             throw pipelineDefinitionError(
@@ -1316,6 +1403,9 @@ export function createPipelineDefinitionService(
                 {
                   definitionId: written.definitionId,
                   revision: written.revision,
+                  checksum:
+                    written.checksum ??
+                    pipelineDefinitionChecksum(written.text),
                   ...(enabled === undefined ? {} : { enabled }),
                 },
                 () => enablementGeneration(written.definitionId) !== generation,
@@ -1750,18 +1840,18 @@ export function createPipelineDefinitionService(
       }
     },
 
-    async resumeEnablement(pending): Promise<void> {
+    async resumeEnablement(pending, signal, scope): Promise<void> {
       const writer = writerFor(pending.definitionId);
       // Taken before waiting for the lock: an enabled state recorded while
       // this waits supersedes it.
       const generation = enablementGeneration(pending.definitionId);
-      await withDefinitionLock(pending.definitionId, () => {
+      await withDefinitionLock(pending.definitionId, async () => {
         if (enablementGeneration(pending.definitionId) !== generation)
           throw pipelineDefinitionError(
             'core.pipeline.revisionConflict',
             `The workflow's enabled state changed since this write: ${pending.definitionId}`,
           );
-        return recordCommittedEnablement(writer, pending);
+        await recordCommittedEnablement(writer, pending, signal, scope);
       });
     },
 

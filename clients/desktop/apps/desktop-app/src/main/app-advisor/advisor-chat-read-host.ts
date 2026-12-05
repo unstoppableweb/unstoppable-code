@@ -1,5 +1,6 @@
 import type { CanopyCallerDescriptor } from '@canopy/protocol/canopy-core';
 import {
+  PIPELINE_EDITOR_PROJECT_ID,
   COWORK_HOME_WORKTREE_ID,
   type AppAdvisorUiStateSnapshot,
   type ChatStateSnapshot,
@@ -14,6 +15,7 @@ import {
 } from '../canopy-runtime/workspace-item-notes-dispatch';
 import { readCollectionIndex } from '../collections/collection-store';
 import { getActiveChatIds } from '../agents/session-manager';
+import { resolveWorkflowChatScopeForRenderer } from '../pipeline-editor/workflow-scope-resolution';
 import { toArchivedChatSummary } from '../lib/chat-archives';
 import { serializeChatProjectOperation } from '../lib/chat-project-operation-queue';
 import { listWorkEntries } from '../lib/cowork-work-entries';
@@ -91,6 +93,12 @@ export function mainAdvisorChatReadHost(options: {
   const itemCaller = advisorReadCaller(options.chatId, 'core.workspace.read');
   return {
     readUiState: options.readUiState,
+    pipelineAssistantScope: async () => {
+      const { scopeId } = await resolveWorkflowChatScopeForRenderer({
+        locator: { kind: 'library' },
+      });
+      return { projectId: PIPELINE_EDITOR_PROJECT_ID, worktreeId: scopeId };
+    },
     readTabs: async (projectId, worktreeId) => {
       const { legacyResult: snapshot } =
         await getActiveDesktopRuntime().queryChatStateForLegacyIpc(

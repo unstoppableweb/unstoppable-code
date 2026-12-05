@@ -1,4 +1,5 @@
 import type { AiGatewayConnectionResult } from '@canopy/protocol/model-gateway/discovery';
+import type { AiGatewayKind } from '@canopy/protocol/model-gateway/presets';
 import type { AccountOrganizationSettingsClient } from '@canopy/app-core/settings';
 import type {
   CreateOrgProjectsRequest,
@@ -762,6 +763,7 @@ export async function updateAiGatewayConfig(
     expectedModelGatewayRevision?: string;
     modelGatewayDisplayName?: string | null;
     modelGatewayBaseUrl?: string | null;
+    modelGatewayKind?: AiGatewayKind;
     modelGatewayModels?: readonly ModelGatewayModel[];
     enforceMemberModelGateway?: boolean;
     modelGatewayEnforced?: boolean;
@@ -785,7 +787,7 @@ export async function updateAiGatewayConfig(
 export async function connectOrganizationAiGateway(
   client: AccountOrganizationSettingsClient,
   orgId: string,
-  input: { baseUrl: string; apiKey?: string },
+  input: { baseUrl: string; kind?: AiGatewayKind; apiKey?: string },
 ): Promise<AiGatewayConnectionResult> {
   return settle(() =>
     client.write('organization.settings.ai-gateway.connect', {

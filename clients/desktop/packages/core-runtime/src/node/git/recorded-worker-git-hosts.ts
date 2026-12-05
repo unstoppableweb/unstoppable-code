@@ -141,7 +141,10 @@ export interface RecordedGitWorktree {
 export interface RecordedWorkerGitHosts {
   readonly worktreeWrite: WorkerGitWorktreeWriteHost;
   readonly branchList: WorkerGitBranchListHost<RecordedGitRepository>;
-  readonly branchWrite: WorkerGitBranchWriteHost<RecordedGitRepository, string>;
+  readonly branchWrite: WorkerGitBranchWriteHost<
+    RecordedGitRepository,
+    RecordedBranchRepository
+  >;
   /** `worker.git.fetch` and `worker.git.pull`, on the branch writes' checkouts. */
   readonly syncWrite: WorkerGitSyncWriteHost<RecordedGitRepository>;
   readonly commitPush: WorkerGitCommitPushHost<RecordedGitRepository>;
@@ -161,6 +164,12 @@ export interface RecordedGitRepo {
 }
 
 /** One tracked workspace's record, as these hosts read it. */
+/** A recorded repository a branch delete runs in, with its workspace record. */
+export interface RecordedBranchRepository {
+  readonly path: string;
+  readonly record: RecordedGitWorkspace;
+}
+
 export interface RecordedGitWorkspace {
   readonly workspaceId: string;
   readonly type: 'single-repo' | 'multi-repo' | 'cowork';
@@ -845,7 +854,7 @@ export function createRecordedWorkerGitHosts(
    * rejects, as the desktop's did.
    */
   function branchDeletePort(
-    repository: string,
+    { path: repository, record }: RecordedBranchRepository,
     invocation: GitRepositoryReadInvocation,
   ): GitBranchDeletePort {
     const { unlessCancelled } = writeCommands(repository, invocation);
@@ -856,6 +865,62 @@ export function createRecordedWorkerGitHosts(
             await git.read({ kind: 'worktree-list' }, repository, invocation),
           ),
         ),
+      // CAN-4731: the default branch, from local origin/HEAD only (every
+      // conventional name when Git reports none), and each recorded
+      // worktree's base branch. An unreadable list or origin/HEAD fails
+      // closed: only Git's own answer that the ref is absent counts as none.
+      protectedBranches: async () => {
+        const list = readWorktreeList(
+          await files.readRecord(join(record.base, 'worktrees.json')),
+          record.workspaceId,
+        );
+        if (
+          list.authority !== 'ok' ||
+          !list.complete ||
+          list.unreadableRowIds.length > 0
+        )
+          throw unresolved();
+        const branches = new Set<string>();
+        for (const row of list.worktrees) {
+          // A single-repo base, then each multi-repo or workspace-root base
+          // by repository; every one is protected, whichever repository the
+          // delete names, so none is ever missed.
+          const perRepo: unknown = row.trackedRepoBaseBranches;
+          const repoBases: unknown[] =
+            typeof perRepo === 'object' && perRepo !== null
+              ? Object.values(perRepo)
+              : [];
+          for (const base of [row.trackedBaseBranch, ...repoBases])
+            if (typeof base === 'string' && base !== '') branches.add(base);
+        }
+        let originHead: string | null;
+        try {
+          originHead = await git.read(
+            { kind: 'origin-head' },
+            repository,
+            invocation,
+          );
+        } catch (error) {
+          invocation.signal.throwIfAborted();
+          // `symbolic-ref` exits 128 when origin/HEAD is absent or not
+          // symbolic; a signal or any other code is not that answer.
+          if (
+            !(error instanceof GitRepositoryReadError) ||
+            error.code !== 'exit_status' ||
+            error.exitCode !== 128
+          )
+            throw unresolved();
+          originHead = null;
+        }
+        const defaultBranch = (originHead ?? '')
+          .replace(/\r?\n$/, '')
+          .replace('refs/remotes/origin/', '');
+        if (defaultBranch !== '') branches.add(defaultBranch);
+        else
+          for (const branch of GIT_CONVENTIONAL_DEFAULT_BRANCHES)
+            branches.add(branch);
+        return branches;
+      },
       deleteBranch: (branch, force) =>
         unlessCancelled({
           kind: force ? 'force-delete-branch' : 'delete-branch',
@@ -913,14 +978,19 @@ export function createRecordedWorkerGitHosts(
     return checkout;
   }
 
-  const branchWrite: WorkerGitBranchWriteHost<RecordedGitRepository, string> = {
+  const branchWrite: WorkerGitBranchWriteHost<
+    RecordedGitRepository,
+    RecordedBranchRepository
+  > = {
     authorityId,
     resolveCheckout: (scope, context) =>
       writeCheckout(scope, context, 'recorded'),
     port: (checkout, context) =>
       branchWritePort(checkout, invocationOf(context)),
-    resolveRepository: async (scope) =>
-      recordedRepository(await readWorkspace(scope), scope),
+    resolveRepository: async (scope) => {
+      const record = await readWorkspace(scope);
+      return { path: recordedRepository(record, scope), record };
+    },
     deletePort: (repository, context) =>
       branchDeletePort(repository, invocationOf(context)),
   };

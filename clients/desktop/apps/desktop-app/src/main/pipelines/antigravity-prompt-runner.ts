@@ -108,8 +108,9 @@ export async function runDesktopAntigravityPipelinePrompt(
           servers: extensions.servers,
           instructions: extensions.instructions,
           expandPrompt: (text) => extensions.expandPrompt(text),
-          captureSnapshot: (signal) =>
+          captureSnapshot: (signal, options) =>
             captureAntigravityCapabilitySnapshot({
+              ...(options?.historical ? { historical: true } : {}),
               appServers: [],
               extensions: extensions.snapshot,
               grants: {

@@ -45,7 +45,7 @@ export function CloudAccountRecoveryPrompt({
   return (
     <div>
       <SidebarFooterBanner
-        ariaLabel="Sign-in needs repair: open account settings"
+        ariaLabel="Login needs repair: open account settings"
         surface="status"
         onClick={(): void =>
           openCloudAccountSettings({
@@ -53,14 +53,12 @@ export function CloudAccountRecoveryPrompt({
           })
         }
         testId="sidebar-cloud-account-recovery"
-        title="Your saved sign-in can’t be read. Open account settings to reset it."
+        title="Your saved login can’t be read. Open account settings to reset it."
       >
         <SidebarFooterBannerIcon tone="warning">
           <WarningIcon size={16} aria-hidden="true" />
         </SidebarFooterBannerIcon>
-        <span className="min-w-0 flex-1 truncate-fade">
-          Sign-in needs repair
-        </span>
+        <span className="min-w-0 flex-1 truncate-fade">Login needs repair</span>
       </SidebarFooterBanner>
     </div>
   );

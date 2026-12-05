@@ -1330,6 +1330,11 @@ export async function saveEditorPipeline(
    * of recording the save.
    */
   restoreProvenance?: { readonly log?: WorkflowProvenanceLog },
+  /**
+   * The owner a new pipeline is saved for, when the writer was authorized for
+   * one (a Pipeline Editor turn, phase 01f3); otherwise the selected owner.
+   */
+  newPipelineOwner?: string,
 ): Promise<IPCResultWithOutcome<PipelineInfo>> {
   if (pipelineResourceContextEnabled() && input.id) {
     try {
@@ -1344,7 +1349,7 @@ export async function saveEditorPipeline(
   const ownerContext =
     existingUserPipelineId !== undefined
       ? await getUserPipelineOwner(existingUserPipelineId)
-      : await selectedOwnerContext();
+      : (newPipelineOwner ?? (await selectedOwnerContext()));
   // Saving in the editor as the user records the owner of a new pipeline
   // and clears any agent marker. CAN-5782: the save is the person's, so it
   // stamps their approval of the content it committed, under the pipeline's

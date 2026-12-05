@@ -81,7 +81,7 @@ export async function assertBotChatScope(
  * page, Remote Control and agents address. The Orchestrator's registry is
  * loaded first, since its Primary is not repaired on this path.
  */
-async function readPersonSendPrimaryChatId(
+export async function readPersonSendPrimaryChatId(
   botId: string,
 ): Promise<string | null> {
   if (botId === APP_ADVISOR_BOT_ID) {

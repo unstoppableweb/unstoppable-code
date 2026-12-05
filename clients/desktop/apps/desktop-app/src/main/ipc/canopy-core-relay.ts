@@ -128,8 +128,11 @@ export function createWebCoreRendererRelay({
     // sandbox.changed (CAN-6766); main reads both, so a web core advertising
     // only revision 2 still sends meters (CAN-6841).
     streamRevisions: {
+      // Revision 3 adds only files items, which the renderer ignores, so a
+      // web core advertising revision 2 still sends tools (CAN-6924).
       'core.chat.live.events': {
         revision: CORE_CHAT_LIVE_EVENTS_SCHEMA_REVISION,
+        minimum: 2,
       },
       'core.chat.events': {
         revision: CORE_CHAT_EVENTS_SANDBOX_REVISION,

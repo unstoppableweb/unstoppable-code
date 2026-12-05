@@ -199,7 +199,7 @@ function InputDefEditor({
   }
 
   return (
-    <Surface variant="group" size="small" padding="compact">
+    <Surface variant="subtle" corner="8" padding="compact">
       <div className="flex flex-col gap-3">
         <FormField
           label="Name"

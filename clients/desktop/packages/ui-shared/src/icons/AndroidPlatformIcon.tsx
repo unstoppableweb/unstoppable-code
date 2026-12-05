@@ -1,0 +1,1 @@
+export { AndroidPlatformIcon } from './AppIcons';

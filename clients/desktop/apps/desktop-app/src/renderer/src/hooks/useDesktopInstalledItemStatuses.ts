@@ -9,6 +9,7 @@ import {
 } from '@canopy/ui-shared';
 import type { InstalledItemUninstallTarget } from '@canopy/protocol/installed-items';
 import { withIpcErrorMessage } from '@/lib/ipcErrorMessage';
+import { uninstallDesktopInstalledItem } from '@/lib/desktopMcpSignIn';
 import { SKILLS_CHANGED_EVENT } from '@/lib/skillsChanged';
 import { useCanopyOrgProjectsEnabled } from '@/hooks/useCanopyOrgProjectsEnabled';
 import { useFeatureFlagsStore } from '@/stores/featureFlagsStore';
@@ -84,7 +85,7 @@ export function desktopInstalledItemSource(
     uninstall: (request) =>
       withIpcErrorMessage(() => {
         assertCurrentSource(sourceKey);
-        return api.uninstall(
+        return uninstallDesktopInstalledItem(
           context === undefined
             ? request
             : {

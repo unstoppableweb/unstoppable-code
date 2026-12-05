@@ -98,7 +98,7 @@ function PipelineStepRowComponent({
 
   return (
     <Surface
-      variant="group"
+      variant="subtle"
       className="overflow-hidden"
       data-testid={
         jobId.startsWith(MATRIX_JOB_ID_PREFIX)

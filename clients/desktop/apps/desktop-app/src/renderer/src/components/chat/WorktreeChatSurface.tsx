@@ -18,6 +18,7 @@ import {
   type ChatTranscriptHostControls,
 } from '@canopy/ui-app/chat-panel';
 import { useChatStore as useSharedChatStore } from '@canopy/app-state';
+import { offersQueuedRunNow } from '@canopy/app-core';
 import { projectPersistedChatTranscript } from '@canopy/desktop-shared/remote-control/persisted-chat-projection';
 import {
   type AppAdvisorJson,
@@ -162,6 +163,7 @@ export const WorktreeChatSurface = memo(function WorktreeChatSurface({
     chatInterfaceModes,
     chatQueueCancel,
     chatQueueEdits,
+    chatQueueRunNow,
     chatResetToPoint,
     chatTabFork,
     terminalPty,
@@ -209,7 +211,9 @@ export const WorktreeChatSurface = memo(function WorktreeChatSurface({
     scheduledMessages,
     editingScheduledMessageId: editingScheduledId,
     composerTab,
-    scheduleEnabled: true,
+    // A paired computer's row is edited as text only (CAN-8586).
+    scheduleEnabled: !isPairedComputerId(selectedProjectId ?? ''),
+    pickersEnabled: !isPairedComputerId(selectedProjectId ?? ''),
   });
 
   // Recurring automations surface as a composer notice, not transcript
@@ -502,10 +506,11 @@ export const WorktreeChatSurface = memo(function WorktreeChatSurface({
                         : { onClearQueuedMessage: handleClearQueuedMessage })}
                       {...(readOnly || chatQueueEdits !== true
                         ? {}
-                        : {
-                            onForceQueuedMessage: handleForceQueuedMessage,
-                            onEditQueuedMessage: handleEditQueuedMessage,
-                          })}
+                        : { onEditQueuedMessage: handleEditQueuedMessage })}
+                      {...(readOnly ||
+                      !offersQueuedRunNow({ chatQueueEdits, chatQueueRunNow })
+                        ? {}
+                        : { onForceQueuedMessage: handleForceQueuedMessage })}
                       {...(readOnly || chatResetToPoint !== true
                         ? {}
                         : { onResetToPoint: handleResetToPoint })}

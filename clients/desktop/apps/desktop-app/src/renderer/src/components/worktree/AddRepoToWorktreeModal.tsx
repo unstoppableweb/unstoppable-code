@@ -758,7 +758,7 @@ function AddRepoToWorktreeModalContent({
       }}
       selectionAccessory={
         showModeToggle ? (
-          <Surface variant="group" gap="inline" padding="compact">
+          <Surface variant="subtle" gap="inline" padding="compact">
             <span className="block text-xs fg-secondary">Update mode</span>
             <ChoiceList className="" kind="radio" aria-label="Update mode">
               <ChoiceField

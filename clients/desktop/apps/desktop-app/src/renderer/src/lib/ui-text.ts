@@ -194,9 +194,9 @@ export const uiText = {
     // other wording in anything rendered (docs/ux-writing.md).
     get toggleLabel(): UiTextEntry {
       return {
-        darwin: `Open ${brandText.appName} when you sign in to your Mac`,
-        win32: `Open ${brandText.appName} when you sign in to Windows`,
-        default: `Open ${brandText.appName} when you sign in`,
+        darwin: `Open ${brandText.appName} when you log in to your Mac`,
+        win32: `Open ${brandText.appName} when you log in to Windows`,
+        default: `Open ${brandText.appName} when you log in`,
       };
     },
   },

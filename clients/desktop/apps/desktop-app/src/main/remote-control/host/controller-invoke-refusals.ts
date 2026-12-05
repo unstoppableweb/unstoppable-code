@@ -7,7 +7,7 @@ import { MCP_SERVER_CHANNELS } from '@canopy/desktop-shared/constants/mcp-server
  * only start the external sign-in, which the host opens in its own browser.
  */
 export const CONTROLLER_EMBEDDED_SIGN_IN_REFUSAL =
-  "Signing in inside the app isn't available from another device. Finish signing in on the computer you're controlling, or choose Open in default browser.";
+  "Logging in inside the app isn't available from another device. Finish logging in on the computer you're controlling, or choose Open in default browser.";
 
 interface ControllerRefusedCall {
   /** The URL fields this refusal keeps from controllers, as the check reads them. */

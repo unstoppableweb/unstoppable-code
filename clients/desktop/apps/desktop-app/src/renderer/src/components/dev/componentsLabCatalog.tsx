@@ -26,6 +26,7 @@ import { CHAT_MARKERS_LAB_ENTRIES } from './componentsLabChatMarkers';
 import { CHAT_QUEUE_LAB_ENTRIES } from './componentsLabChatQueue';
 import { POLISH_BATCH_LAB_ENTRIES } from './componentsLabPolishBatch';
 import { DATA_CHOICES_LAB_ENTRIES } from './componentsLabDataChoices';
+import { MESSAGING_APPS_LAB_ENTRIES } from './componentsLabMessagingApps';
 import { CHAT_SUBAGENTS_LAB_ENTRIES } from './componentsLabChatSubagents';
 import { CHAT_TURN_LAB_ENTRIES } from './componentsLabChatTurn';
 import { AgentSentSpecimen } from './componentsLabAgentSent';
@@ -388,7 +389,7 @@ export const COMPONENTS_LAB_ENTRIES: readonly ComponentsLabEntry[] = [
     id: 'customize-tile-benchmark',
     name: 'Customize tile benchmark',
     group: 'Unified',
-    note: 'Every New Customize tile case on one layout: MCP connected, couldn’t connect, sign in needed and disabled; plugin; curated plugin; skill; skill inside a plugin; workflow; collection; ChatGPT app with and without a stand-in; update available; shared with me; and not installed. Also the curated plugin logos.',
+    note: 'Every New Customize tile case on one layout: MCP connected, couldn’t connect, login needed and disabled; plugin; curated plugin; skill; skill inside a plugin; workflow; collection; ChatGPT app with and without a stand-in; update available; shared with me; and not installed. Also the curated plugin logos.',
     source:
       'packages/ui-shared/src/components/{CustomizeInstalledRow,CustomizeRowSplitButton,CustomizeWorksWithChips}.tsx',
     prs: [],
@@ -803,6 +804,7 @@ export const COMPONENTS_LAB_ENTRIES: readonly ComponentsLabEntry[] = [
   ...CHAT_QUEUE_LAB_ENTRIES,
   ...POLISH_BATCH_LAB_ENTRIES,
   ...DATA_CHOICES_LAB_ENTRIES,
+  ...MESSAGING_APPS_LAB_ENTRIES,
   ...CHAT_TURN_LAB_ENTRIES,
   ...AGENT_ACTIVITY_LAB_ENTRIES,
   ...CHAT_SUBAGENTS_LAB_ENTRIES,

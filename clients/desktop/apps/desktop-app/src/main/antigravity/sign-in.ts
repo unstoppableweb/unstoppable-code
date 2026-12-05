@@ -121,7 +121,7 @@ export class AntigravitySignIn {
         else await this.browserSignIn();
         this.abort.signal.throwIfAborted();
         invalidateAntigravityModels();
-        this.output('Google sign-in completed.\r\n');
+        this.output('Google login completed.\r\n');
         exitCode = 0;
       } catch (error) {
         if (this.abort.signal.aborted) {
@@ -129,7 +129,7 @@ export class AntigravitySignIn {
           signal = 'cancelled';
         } else
           this.output(
-            `${error instanceof Error ? error.message : 'Google sign-in failed.'}\r\n`,
+            `${error instanceof Error ? error.message : 'Google login failed.'}\r\n`,
           );
       } finally {
         try {
@@ -157,7 +157,7 @@ export class AntigravitySignIn {
 
   private async browserSignIn(): Promise<void> {
     this.output(
-      'Sign in with your personal Google account in the browser. Antigravity on this computer will use the same account.\r\n',
+      'Log in with your personal Google account in the browser. Antigravity on this computer will use the same account.\r\n',
     );
     const cwd = await this.signInDirectory();
     this.runtime = await openAntigravityRuntime({
@@ -178,7 +178,7 @@ export class AntigravitySignIn {
     onPasteCodeReady?: (sessionId: string) => void,
   ): Promise<void> {
     this.output(
-      'Open the Google link below on the computer you are using and sign in with your personal Google account. Then paste the code Google shows here and press Enter.\r\n\r\n',
+      'Open the Google link below on the computer you are using and log in with your personal Google account. Then paste the code Google shows here and press Enter.\r\n\r\n',
     );
     const cwd = await this.signInDirectory();
     const profile = await prepareAntigravityProfile();

@@ -101,9 +101,21 @@ import {
   initModelHarnessAssignments,
   initOllamaModels,
   CODE_REVIEW_CHAT_PROJECT_ID,
+  PIPELINE_EDITOR_PROJECT_ID,
+  PIPELINE_EDITOR_WORKTREE_ID,
   PLAN_EXPLORE_CHAT_PROJECT_ID,
   SHARED_CONTAINER_VIEWER_PROJECT_ID,
 } from '@canopy/desktop-shared/types';
+import {
+  LEGACY_PIPELINE_EDITOR_READ_ONLY_MESSAGE,
+  LegacyPipelineEditorScopeReadOnlyError,
+  assertNotLegacyPipelineEditorScope,
+  isLegacyPipelineEditorScope,
+} from '../../lib/legacy-pipeline-editor-scope';
+import {
+  RetiredChatScopeError,
+  assertChatScopeAcceptsTurns,
+} from '../../lib/retired-chat-scope-guard';
 import { RETIRED_PLAN_CHAT_MESSAGE } from '@canopy/desktop-shared/lib/retired-chat-scopes';
 import { normalizePluginSelections } from '@canopy/execution-engine/lib/plugin-selections-normalization';
 import {
@@ -22431,21 +22443,25 @@ describe('chat state service', () => {
   });
 
   describe('steering compared with the authority the message would start its own turn with (CAN-4821)', () => {
+    // Undone after each test even when it times out, so a hung test cannot
+    // leave its approval default or singleton routing behind for later ones.
+    const cleanups: (() => void)[] = [];
+    afterEach(() => {
+      for (const cleanup of cleanups.splice(0).reverse()) cleanup();
+    });
     const applied = (mode: ApprovalMode): Partial<AgentSession> => ({
       getAppliedApprovalMode: () => mode,
     });
-    async function withDefault<T>(
+    /** The spy stays in place for the rest of the test, until `afterEach`. */
+    function withDefault<T>(
       mode: ApprovalMode,
       run: (resolve: jest.SpyInstance) => Promise<T>,
     ): Promise<T> {
       const resolve = jest
         .spyOn(approvalModeResolution, 'resolvePersistedApprovalMode')
         .mockResolvedValue(mode);
-      try {
-        return await run(resolve);
-      } finally {
-        resolve.mockRestore();
-      }
+      cleanups.push(() => resolve.mockRestore());
+      return run(resolve);
     }
     async function saveTabMode(
       f: Awaited<ReturnType<typeof deliveryFixture>>,
@@ -22484,10 +22500,35 @@ describe('chat state service', () => {
         true,
       );
     function ordinaryQueue(f: Awaited<ReturnType<typeof deliveryFixture>>) {
+      // The queue's default tab-options reader goes through the process-wide
+      // chat state service, whose storage is the Jest worker's data directory
+      // and is shared with every earlier test in the worker. A scope another
+      // test left unreadable there failed each dispatch before provider start
+      // and retried it forever. Read this fixture's isolated repository.
+      const service = jest
+        .spyOn(chatStateServiceModule, 'getChatStateService')
+        .mockReturnValue(f.target);
+      cleanups.push(() => service.mockRestore());
       let complete: (() => void) | undefined;
-      const delivered = new Promise<void>((resolve) => {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      // Half the file's 60 s `jest.setTimeout`, so a stalled delivery fails
+      // while the test's own `finally` blocks (such as its send admission
+      // check) can still unwind.
+      const deliveryCapMs = 30_000;
+      const delivered = new Promise<void>((resolve, reject) => {
         complete = resolve;
-      });
+        timer = setTimeout(() => {
+          reject(
+            new Error(
+              `The ordinary queue did not dispatch within ${deliveryCapMs} ms; see the [chat-queue] warnings above.`,
+            ),
+          );
+        }, deliveryCapMs);
+      }).finally(() => clearTimeout(timer));
+      // Callers that await `delivered` still see the rejection; a test stuck
+      // on an earlier await doesn't add an unhandled rejection to its failure.
+      void delivered.catch(() => undefined);
+      cleanups.push(() => clearTimeout(timer));
       const dispatch = jest.fn<
         Promise<void>,
         [ChatSendMessageRequest, 'desktop' | 'portal', boolean]
@@ -22538,24 +22579,17 @@ describe('chat state service', () => {
         'portal',
         1,
       );
-      const service = jest
-        .spyOn(chatStateServiceModule, 'getChatStateService')
-        .mockReturnValue(f.target);
-      try {
-        await expect(
-          ordinary.queue.steer(f.scope, f.request.userMessageId, {
-            commandId: 'queued-command',
-            outcome: 'applied',
-            entityId: f.scope.chatId,
-          }),
-        ).resolves.toBe('applied');
-        expect(f.submission).not.toHaveBeenCalled();
-        await ordinary.delivered;
-        expect(ordinary.dispatch).toHaveBeenCalledTimes(1);
-        expect((await f.getRow()).state).toBe('queued');
-      } finally {
-        service.mockRestore();
-      }
+      await expect(
+        ordinary.queue.steer(f.scope, f.request.userMessageId, {
+          commandId: 'queued-command',
+          outcome: 'applied',
+          entityId: f.scope.chatId,
+        }),
+      ).resolves.toBe('applied');
+      expect(f.submission).not.toHaveBeenCalled();
+      await ordinary.delivered;
+      expect(ordinary.dispatch).toHaveBeenCalledTimes(1);
+      expect((await f.getRow()).state).toBe('queued');
     });
 
     it.each(['preparation', 'after claim'] as const)(
@@ -22565,12 +22599,13 @@ describe('chat state service', () => {
         await saveTabMode(f, 'full-access');
         const ordinary = ordinaryQueue(f);
         if (boundary === 'preparation') {
-          jest
+          const instruction = jest
             .spyOn(activePlan, 'resolveActivePlanSystemInstruction')
             .mockImplementationOnce(async () => {
               await saveTabMode(f, 'ask');
               return null;
             });
+          cleanups.push(() => instruction.mockRestore());
         } else {
           const transact = f.repository.transactWith.bind(f.repository);
           jest
@@ -27210,6 +27245,242 @@ describe('chat state service', () => {
     expect(reloaded.tabsFile.tabs.map((tab) => tab.id)).toEqual([
       'published-chat',
     ]);
+  });
+
+  it('CAN-8244 phase 01g3: refuses new tabs, sends and restores in the read-only legacy Pipeline Editor scope', async () => {
+    const target = service();
+    const legacyScope = {
+      projectId: PIPELINE_EDITOR_PROJECT_ID,
+      worktreeId: PIPELINE_EDITOR_WORKTREE_ID,
+    };
+    const legacyEnvelope = <T extends ChatCommand>(
+      commandId: string,
+      command: T,
+    ): ChatCommandEnvelope<T> => ({
+      schemaVersion: 1,
+      commandId,
+      ...legacyScope,
+      command,
+    });
+    for (const [commandId, command] of [
+      [
+        'legacy-create',
+        {
+          type: 'chat.create_tab',
+          tabId: 'chat-legacy',
+          providerType: 'claude',
+        },
+      ],
+      [
+        'legacy-send',
+        {
+          type: 'chat.send_message',
+          chatId: 'chat-legacy',
+          userMessageId: 'user-legacy',
+          text: 'Nothing new starts in the legacy scope',
+        },
+      ],
+      [
+        'legacy-restore',
+        { type: 'chat.restore_archive', archiveEntryId: 'chat-archived' },
+      ],
+      [
+        'legacy-reset',
+        {
+          type: 'chat.reset_to_point',
+          chatId: 'chat-legacy',
+          userMessageId: 'user-legacy',
+        },
+      ],
+    ] as const) {
+      await expect(
+        target.command(legacyEnvelope(commandId, command as ChatCommand)),
+      ).resolves.toMatchObject({
+        outcome: 'rejected',
+        reason: LEGACY_PIPELINE_EDITOR_READ_ONLY_MESSAGE,
+      });
+    }
+    expect((await target.getState(legacyScope)).tabsFile.tabs).toEqual([]);
+    // A workflow assistant scope's own predicate is untouched.
+    expect(
+      isLegacyPipelineEditorScope(
+        PIPELINE_EDITOR_PROJECT_ID,
+        'wf-6a7b8c9d-0e1f-4a2b-8c3d-4e5f6a7b8c9d',
+      ),
+    ).toBe(false);
+    expect(() =>
+      assertNotLegacyPipelineEditorScope(
+        PIPELINE_EDITOR_PROJECT_ID,
+        PIPELINE_EDITOR_WORKTREE_ID,
+      ),
+    ).toThrow(LegacyPipelineEditorScopeReadOnlyError);
+    // A retired scope's refusal: a queued message there is dropped, not
+    // retried, and every send funnel refuses it.
+    expect(new LegacyPipelineEditorScopeReadOnlyError()).toBeInstanceOf(
+      RetiredChatScopeError,
+    );
+    expect(() =>
+      assertChatScopeAcceptsTurns(
+        PIPELINE_EDITOR_PROJECT_ID,
+        PIPELINE_EDITOR_WORKTREE_ID,
+      ),
+    ).toThrow(LegacyPipelineEditorScopeReadOnlyError);
+  });
+
+  it('CAN-8244 phase 01g3: closes a legacy Pipeline Editor chat without a replacement, refuses an answer, and opens nothing for a refused command', async () => {
+    const legacyScope = {
+      projectId: PIPELINE_EDITOR_PROJECT_ID,
+      worktreeId: PIPELINE_EDITOR_WORKTREE_ID,
+    };
+    const legacyEnvelope = <T extends ChatCommand>(
+      commandId: string,
+      command: T,
+    ): ChatCommandEnvelope<T> => ({
+      schemaVersion: 1,
+      commandId,
+      ...legacyScope,
+      command,
+    });
+    // A refused command never opens (or could migrate) the legacy scope.
+    const fresh = serviceWithRepository();
+    const getRevision = jest.spyOn(fresh.repository, 'getRevision');
+    const getState = jest.spyOn(fresh.repository, 'getState');
+    await expect(
+      fresh.target.command(
+        legacyEnvelope('legacy-create-fresh', {
+          type: 'chat.create_tab',
+          tabId: 'chat-new',
+          providerType: 'claude',
+        }),
+      ),
+    ).resolves.toMatchObject({ outcome: 'rejected' });
+    expect(getRevision).not.toHaveBeenCalled();
+    expect(getState).not.toHaveBeenCalled();
+
+    // An earlier chat, as stored before the cutover.
+    const { target, repository } = serviceWithRepository();
+    await createChat(target);
+    const earlier = (await target.getState(SCOPE)).tabsFile.tabs[0];
+    if (!earlier) throw new Error('Expected chat');
+    await repository.transactWith(
+      legacyScope,
+      () => [{ type: 'tab.created', tab: { ...earlier, id: 'legacy-chat' } }],
+      { source: 'provider' },
+    );
+    await expect(
+      target.command(
+        legacyEnvelope('legacy-answer', {
+          type: 'chat.answer_question',
+          chatId: 'legacy-chat',
+          questionId: 'question-1',
+          answers: [],
+        } as unknown as ChatCommand),
+      ),
+    ).resolves.toMatchObject({
+      outcome: 'rejected',
+      reason: LEGACY_PIPELINE_EDITOR_READ_ONLY_MESSAGE,
+    });
+    // A settings patch may rename an earlier chat, but holds no scheduled
+    // send there.
+    await expect(
+      target.command(
+        legacyEnvelope('legacy-rename', {
+          type: 'chat.patch_tab_settings',
+          tabId: 'legacy-chat',
+          patch: { title: 'Earlier chat' },
+        } as unknown as ChatCommand),
+      ),
+    ).resolves.toMatchObject({ outcome: 'applied' });
+    await expect(
+      target.command(
+        legacyEnvelope('legacy-scheduled-draft', {
+          type: 'chat.patch_tab_settings',
+          tabId: 'legacy-chat',
+          patch: { scheduledSendDraft: null },
+        } as unknown as ChatCommand),
+      ),
+    ).resolves.toMatchObject({
+      outcome: 'rejected',
+      reason: LEGACY_PIPELINE_EDITOR_READ_ONLY_MESSAGE,
+    });
+    // This fixture keys every scope to one store, so the seeding chat is
+    // here too; with it closed, the legacy chat is the last one.
+    await expect(
+      target.command(
+        legacyEnvelope('legacy-close-seed', {
+          type: 'chat.close_tab',
+          tabId: 'chat-1',
+          mode: 'discard_empty',
+        }),
+      ),
+    ).resolves.toMatchObject({ outcome: 'applied' });
+    // A pre-cutover admission marker is retired in the same commit that
+    // cancels the legacy send, so restart recovery never takes it up again.
+    const preCutoverRequest = {
+      projectId: PIPELINE_EDITOR_PROJECT_ID,
+      worktreeId: PIPELINE_EDITOR_WORKTREE_ID,
+      chatId: 'legacy-chat',
+      userMessageId: 'legacy-admitted-user',
+      text: 'Queued before cutover',
+      providerType: 'claude' as const,
+    };
+    await repository.transactWith(
+      legacyScope,
+      (current) => {
+        const runtime = current.runtimeByChatId['legacy-chat'];
+        return [
+          {
+            type: 'runtime.patched',
+            chatId: 'legacy-chat',
+            runtime: {
+              ...runtime,
+              status: runtime?.status ?? 'idle',
+              queuedMessageIds: runtime?.queuedMessageIds ?? [],
+              queuedMessages: [
+                ...(runtime?.queuedMessages ?? []),
+                {
+                  id: `admission:${preCutoverRequest.userMessageId}`,
+                  request: preCutoverRequest,
+                  origin: 'desktop' as const,
+                  enqueuedAtMs: 1,
+                  admitting: true as const,
+                },
+              ],
+            },
+          },
+        ];
+      },
+      { source: 'provider' },
+    );
+    await target.reconcileHostQueue(
+      { ...legacyScope, chatId: 'legacy-chat' },
+      [],
+      false,
+      {
+        type: 'cancel',
+        request: preCutoverRequest,
+        lastErrorMessage: LEGACY_PIPELINE_EDITOR_READ_ONLY_MESSAGE,
+      },
+      [],
+    );
+    const afterCancelRuntime = (await target.getState(legacyScope))
+      .runtimeByChatId['legacy-chat'];
+    expect(afterCancelRuntime?.queuedMessages).toEqual([]);
+    expect(afterCancelRuntime?.error?.message).toBe(
+      LEGACY_PIPELINE_EDITOR_READ_ONLY_MESSAGE,
+    );
+    // Closing the last one leaves none: no replacement starts there.
+    await expect(
+      target.command(
+        legacyEnvelope('legacy-close', {
+          type: 'chat.close_tab',
+          tabId: 'legacy-chat',
+          mode: 'discard_empty',
+          replacementTabId: 'legacy-replacement',
+        }),
+      ),
+    ).resolves.toMatchObject({ outcome: 'applied' });
+    expect((await target.getState(legacyScope)).tabsFile.tabs).toEqual([]);
   });
 
   it("hard-removes a contentful chat via close mode 'discard' in a hard-delete sentinel scope", async () => {
@@ -39028,6 +39299,26 @@ describe('chat state service', () => {
       });
     });
 
+    it("marks a tracked plan's Execute for its queued dispatch, and no other send (CAN-8826)", async () => {
+      dispatched.length = 0;
+      const target = service();
+      await createChat(target);
+      await target.command(envelope('implement-marked', send));
+      await target.command(
+        envelope('plain-unmarked', {
+          type: 'chat.send_message',
+          chatId: 'chat-1',
+          userMessageId: 'plain-1',
+          text: 'An ordinary message.',
+        }),
+      );
+      const sent = (id: string): ChatSendMessageRequest | undefined =>
+        dispatched.find(({ userMessageId }) => userMessageId === id);
+      expect(sent(link.userMessageId)?.queuedPlanImplementation).toBe(true);
+      expect(sent('plain-1')).toBeDefined();
+      expect(sent('plain-1')).not.toHaveProperty('queuedPlanImplementation');
+    });
+
     it('acknowledges duplicate terminal starts without rewriting runtime or rebinding a settled attempt', async () => {
       const target = service();
       await createChat(target);
@@ -39828,6 +40119,38 @@ describe('chat state service', () => {
         planId: 'tracked-plan',
         revisionNumber: 1,
       });
+    });
+
+    it('projects a waiting Antigravity proposal like a Codex one, and keeps Cursor unprojected (CAN-8904)', () => {
+      const waiting = (source: 'antigravity' | 'cursor') => ({
+        planMode: true,
+        pendingPlanExit: { source, reviewMode: 'proposal' },
+        pendingPlanExitRequestId: `review-${source}`,
+        trackedPlanId: 'tracked-plan',
+        trackedPlanSource: source,
+        trackedPlanReviewStatus: 'pending',
+        latestRevisionNumber: 3,
+      });
+      expect(
+        projectRemoteControlPlanReview('worktree', waiting('antigravity')),
+      ).toEqual({
+        source: 'antigravity',
+        requestId: 'review-antigravity',
+        planId: 'tracked-plan',
+        revisionNumber: 3,
+      });
+      // Its revision is saved after its request, as Codex's is (CAN-8890).
+      expect(
+        projectRemoteControlPlanReview(
+          'worktree',
+          waiting('antigravity'),
+          true,
+        ),
+      ).toBe(null);
+      // No computer implements a Cursor plan yet (CAN-8962).
+      expect(
+        projectRemoteControlPlanReview('worktree', waiting('cursor')),
+      ).toBe(null);
     });
 
     it('never holds an approval past a restart: the wait lives only in this process', async () => {

@@ -175,8 +175,8 @@ function SplitProgressOverlay({
 }): JSX.Element {
   return (
     <Surface
-      variant="group"
-      size="small"
+      variant="subtle"
+      corner="8"
       padding="compact"
       data-testid="split-progress"
     >
@@ -240,8 +240,8 @@ function SplitResultView({
 }): JSX.Element {
   return (
     <Surface
-      variant="group"
-      size="small"
+      variant="subtle"
+      corner="8"
       padding="compact"
       data-testid="split-result"
     >
@@ -304,8 +304,8 @@ function SplitDiscardArtifacts({
     artifacts.branches.length > 0 || artifacts.prNumbers.length > 0;
   return (
     <Surface
-      variant="group"
-      size="small"
+      variant="subtle"
+      corner="8"
       padding="tight"
       data-testid="split-pr-discard-artifacts"
     >

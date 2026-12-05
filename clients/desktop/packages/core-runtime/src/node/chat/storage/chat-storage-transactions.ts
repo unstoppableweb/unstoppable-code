@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdir, readFile, rename, rm, stat } from 'node:fs/promises';
-import { dirname, join } from 'node:path';
+import { mkdir, rename, rm, stat } from 'node:fs/promises';
+import { basename, dirname, join } from 'node:path';
 import { performance } from 'node:perf_hooks';
 import type { PersistedChatMessage } from '@canopy/agent-transcript/types';
 import type { PersistedToolOutputReference } from '@canopy/agent-transcript/types';
@@ -27,6 +27,7 @@ import {
   readCompleteTranscriptMessages,
   readCompleteTranscriptRows,
   prepareRowsWithActiveTail,
+  sealTranscriptLines,
   transcriptFieldPolicy,
   type TranscriptFieldMode,
   type TranscriptDescriptor,
@@ -46,9 +47,20 @@ import { iterateAsync, writeJsonValuesCooperatively } from './cooperative-json';
 import { fsyncDirectory } from './directory-sync';
 import { isErrnoException, isRecord } from '../../type-guards';
 import {
+  chatIndexRecord,
+  chatStagedTranscriptRowCodec,
+  isChatScopeRecordEmpty,
+  readChatScopeRecordText,
+  writeChatScopeRecordValues,
+  type ChatScopeRecord,
+  type ChatScopeSealing,
+  type ChatTranscriptRowCodec,
+} from './chat-scope-file-codec';
+import {
   loadStreamCatalog,
   loadStreamRegistry,
   parseStreamDescriptor,
+  readStreamMetadata,
   streamDescriptorAnswerReferences,
   streamRegistryPaths,
 } from './chat-delta-journal/stream-registry';
@@ -192,6 +204,7 @@ export function withTranscriptDescriptor(
 }
 
 async function atomicValues(
+  record: ChatScopeRecord,
   path: string,
   values: readonly unknown[],
   jsonl = false,
@@ -203,7 +216,7 @@ async function atomicValues(
   const temporary = `${path}.${randomUUID()}.tmp`;
   let renamed = false;
   try {
-    await writeJsonValuesCooperatively(temporary, values, {
+    await writeChatScopeRecordValues(record, temporary, values, {
       pretty: false,
       separator: jsonl ? '\n' : '',
       trailingSeparator: jsonl,
@@ -226,8 +239,13 @@ async function atomicValues(
 }
 
 /** Publish a synced index file; the caller syncs their shared parent once. */
-async function atomicIndex(path: string, value: unknown): Promise<void> {
+async function atomicIndex(
+  scope: ChatScopeSealing,
+  path: string,
+  value: unknown,
+): Promise<void> {
   await atomicValues(
+    chatIndexRecord(scope, basename(path)),
     path,
     [value],
     false,
@@ -318,6 +336,8 @@ function normalizeAppendActiveTails(pending: PendingCommit): PendingCommit {
 export class ChatStorageTransactions {
   public readonly transcripts: ChatTranscriptLog;
   private readonly journalPath: string;
+  private readonly sealing: ChatScopeSealing;
+  private readonly journalRecord: ChatScopeRecord;
   private readonly retainedPayloadBytes: number;
   private deltaJournalClear?: () => boolean;
   /** Registered format-4 children share their parent chat's artifact owner. */
@@ -356,7 +376,7 @@ export class ChatStorageTransactions {
     for (const entry of registry.entries) {
       const paths = streamRegistryPaths(root, chatId, entry.streamKey);
       const descriptor = parseStreamDescriptor(
-        await readFile(paths.descriptor),
+        await readStreamMetadata(root, paths.descriptor),
       );
       identityInputs.push({
         streamKey: entry.streamKey,
@@ -416,7 +436,7 @@ export class ChatStorageTransactions {
     for (const entry of registry.entries) {
       const paths = streamRegistryPaths(root, chatId, entry.streamKey);
       const descriptor = parseStreamDescriptor(
-        await readFile(paths.descriptor),
+        await readStreamMetadata(root, paths.descriptor),
       );
       const references = Array.from(
         streamDescriptorAnswerReferences(descriptor),
@@ -437,7 +457,7 @@ export class ChatStorageTransactions {
       ),
       this.transcripts.artifacts,
       undefined,
-      { readOnly: true, childMode: true },
+      { readOnly: true, childMode: true, sealing: this.sealing },
     );
   }
   public constructor(
@@ -449,8 +469,15 @@ export class ChatStorageTransactions {
   ) {
     this.transcripts = new ChatTranscriptLog(
       join(store.directory, 'transcripts'),
+      undefined,
+      { sealing: store.sealing },
     );
     this.journalPath = join(store.directory, 'metadata-journal.jsonl');
+    this.sealing = store.sealing;
+    this.journalRecord = chatIndexRecord(
+      this.sealing,
+      'metadata-journal.jsonl',
+    );
     this.retainedPayloadBytes =
       options.retainedPayloadBytes ?? RETAINED_PAYLOAD_BYTES;
   }
@@ -471,7 +498,7 @@ export class ChatStorageTransactions {
    */
   public async journalIsClear(): Promise<boolean> {
     return (
-      (await stat(this.journalPath)).size === 0 &&
+      (await isChatScopeRecordEmpty(this.journalRecord, this.journalPath)) &&
       (!(await this.store.journalFile()) || this.deltaJournalClear?.() === true)
     );
   }
@@ -504,15 +531,34 @@ export class ChatStorageTransactions {
       `${index}.jsonl`,
     );
   }
+  /**
+   * The row codec of one staged payload for a sealed scope, whose AAD names
+   * the payload file, `pending-transcripts/<txId>/<index>.jsonl`, and each
+   * row's offset in it. `undefined` for every other scope.
+   */
+  private payloadCodec(
+    transactionId: string,
+    index: number,
+    chatId: string,
+  ): ChatTranscriptRowCodec | undefined {
+    assertTranscriptIdentity(transactionId);
+    return chatStagedTranscriptRowCodec(
+      this.sealing,
+      chatId,
+      `pending-transcripts/${transactionId}/${index}.jsonl`,
+    );
+  }
   /** Read and parse one staged payload from disk. */
   private async *readPayload(
     transactionId: string,
     index: number,
     hashed: boolean,
+    chatId: string,
   ): AsyncGenerator<PersistedChatMessage> {
     recordChatStoragePayloadPass(hashed);
     yield* readCompleteTranscriptMessages(
       this.payloadPath(transactionId, index),
+      this.payloadCodec(transactionId, index, chatId),
     );
   }
   public async load(): Promise<ChatStorageIndexes> {
@@ -561,7 +607,10 @@ export class ChatStorageTransactions {
         new Error('Scope must migrate before accepting v2 transactions'),
       ),
     );
-    const text = await readFile(this.journalPath, 'utf8');
+    const text = await readChatScopeRecordText(
+      this.journalRecord,
+      this.journalPath,
+    );
     if (!text.trim()) return;
     const parsed: unknown = JSON.parse(text);
     // The pending record carries the live, archive, and recovery indexes.
@@ -605,7 +654,10 @@ export class ChatStorageTransactions {
     // An independently restored stale WAL must never roll newer state back.
     for (const name of ['live-index.json', 'archive-index.json']) {
       const current: unknown = JSON.parse(
-        await readFile(join(this.store.directory, name), 'utf8'),
+        await readChatScopeRecordText(
+          chatIndexRecord(this.sealing, name),
+          join(this.store.directory, name),
+        ),
       );
       recordChatStorageIndexParses(1);
       if (
@@ -729,33 +781,35 @@ export class ChatStorageTransactions {
               : write.kind === 'append' || write.kind === 'delete'
                 ? 0
                 : Number.POSITIVE_INFINITY;
+          const codec = this.payloadCodec(transactionId, index, write.chatId);
+          const rows = (async function* (): AsyncGenerator<string> {
+            for await (const stored of prepareRowsWithActiveTail(
+              input,
+              activeTailCount,
+              (message, final) => {
+                if (write.kind === 'delete')
+                  throw new Error('Delete must not carry transcript data');
+                return transcript.artifacts.externalize(
+                  write.chatId,
+                  message,
+                  created,
+                  transcriptFieldPolicy(fields, final),
+                );
+              },
+            )) {
+              const json = JSON.stringify(stored);
+              if (json === undefined)
+                throw new Error('Prepared transcript row is not serializable');
+              hash.update(json).update('\n');
+              count += 1;
+              yield json;
+            }
+          })();
+          // The hash stays over each row's JSON; a sealed scope stores the
+          // rows sealed under the payload file's AAD.
           const bytes = await writeJsonValuesCooperatively(
             this.payloadPath(transactionId, index),
-            (async function* (): AsyncGenerator<string> {
-              for await (const stored of prepareRowsWithActiveTail(
-                input,
-                activeTailCount,
-                (message, final) => {
-                  if (write.kind === 'delete')
-                    throw new Error('Delete must not carry transcript data');
-                  return transcript.artifacts.externalize(
-                    write.chatId,
-                    message,
-                    created,
-                    transcriptFieldPolicy(fields, final),
-                  );
-                },
-              )) {
-                const json = JSON.stringify(stored);
-                if (json === undefined)
-                  throw new Error(
-                    'Prepared transcript row is not serializable',
-                  );
-                hash.update(json).update('\n');
-                count += 1;
-                yield json;
-              }
-            })(),
+            codec ? sealTranscriptLines(codec, rows) : rows,
             {
               pretty: false,
               serializedValues: true,
@@ -830,6 +884,7 @@ export class ChatStorageTransactions {
         );
         const journalPending = normalizeAppendActiveTails(pending);
         await atomicValues(
+          this.journalRecord,
           this.journalPath,
           [journalPending],
           true,
@@ -897,7 +952,12 @@ export class ChatStorageTransactions {
           let ordinal = 0;
           for await (const message of retained
             ? iterateAsync(retained)
-            : this.readPayload(pending.transactionId, index, false)) {
+            : this.readPayload(
+                pending.transactionId,
+                index,
+                false,
+                write.chatId,
+              )) {
             ids.add(message.id);
             const state = await committed.committedMessageState(message);
             if (state === 'different')
@@ -1032,7 +1092,7 @@ export class ChatStorageTransactions {
       const retained = validated.get(index);
       const rows = retained
         ? iterateAsync(retained)
-        : this.readPayload(pending.transactionId, index, false);
+        : this.readPayload(pending.transactionId, index, false, write.chatId);
       let ordinal = 0;
       for await (const message of rows) {
         payloadIds.add(message.id);
@@ -1113,7 +1173,7 @@ export class ChatStorageTransactions {
       const retained = validated.get(index);
       const rows = retained
         ? iterateAsync(retained)
-        : this.readPayload(pending.transactionId, index, false);
+        : this.readPayload(pending.transactionId, index, false, write.chatId);
       let ordinal = 0;
       for await (const message of rows) {
         if (contextIds.has(message.id)) {
@@ -1240,6 +1300,7 @@ export class ChatStorageTransactions {
         bytes: jsonBytes,
       } of readCompleteTranscriptRows(
         this.payloadPath(pending.transactionId, index),
+        this.payloadCodec(pending.transactionId, index, write.chatId),
       )) {
         if (ids.has(message.id))
           throw new Error('Duplicate prepared message id');
@@ -1273,6 +1334,7 @@ export class ChatStorageTransactions {
           pending.transactionId,
           index,
           true,
+          write.chatId,
         ))
           canonicalHash.update(JSON.stringify(message)).update('\n');
         if (canonicalHash.digest('hex') !== write.sha256)
@@ -1321,7 +1383,7 @@ export class ChatStorageTransactions {
       const retained = validated?.get(index);
       const rows = retained
         ? iterateAsync(retained)
-        : this.readPayload(pending.transactionId, index, false);
+        : this.readPayload(pending.transactionId, index, false, write.chatId);
       const anchors =
         write.anchors === undefined ? undefined : decodeAnchors(write.anchors);
       if (write.kind === 'replace') {
@@ -1401,14 +1463,17 @@ export class ChatStorageTransactions {
     // index file is synced before publication; one parent-directory sync then
     // makes all three names durable before the journal is cleared.
     await atomicIndex(
+      this.sealing,
       join(this.store.directory, 'live-index.json'),
       indexes.live,
     );
     await atomicIndex(
+      this.sealing,
       join(this.store.directory, 'archive-index.json'),
       indexes.archive,
     );
     await atomicIndex(
+      this.sealing,
       join(this.store.directory, 'recovery-index.json'),
       indexes.recovery,
     );
@@ -1417,7 +1482,7 @@ export class ChatStorageTransactions {
     await this.checkpoint('indexes');
     for (const write of pending.writes)
       if (write.kind === 'delete') await this.transcripts.remove(write.chatId);
-    await atomicValues(this.journalPath, [], true);
+    await atomicValues(this.journalRecord, this.journalPath, [], true);
     if (pending.writes.length)
       await rm(dirname(this.payloadPath(pending.transactionId, 0)), {
         recursive: true,

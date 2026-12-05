@@ -12746,9 +12746,9 @@ describe('a cloud task in the cowork page (CAN-6175 R2)', () => {
       '';
     for (const [name, state] of [
       ['Linear', 'Connected'],
-      ['Figma', 'Needs sign-in'],
+      ['Figma', 'Needs login'],
       // Signing in is all it lacks, though the catalog names no state.
-      ['Notion', 'Needs sign-in'],
+      ['Notion', 'Needs login'],
       ['Sentry', 'Not connected'],
       ['Local Postgres', 'On this desktop'],
       ['Jira', 'Turned off'],
@@ -12907,7 +12907,7 @@ describe('a cloud task in the cowork page (CAN-6175 R2)', () => {
           ?.click();
       });
       await settle();
-      expect(host.textContent).toContain('FigmaNeeds sign-in');
+      expect(host.textContent).toContain('FigmaNeeds login');
       // Signed in on the web: coming back to the window reads it again.
       extraMcpServers = [['figma', 'Figma', 'connected', 'available']];
       act(() => {

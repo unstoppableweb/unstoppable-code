@@ -60,6 +60,7 @@ import {
 import { MAX_TRANSCRIPT_ROW_BYTES } from './chat-transcript-prefix-replace';
 import {
   FieldSpool,
+  SPOOL_MAX_STRING_CODE_UNITS,
   SPOOL_YIELD_BYTES,
   Utf8FieldEncoder,
   yieldToEventLoop,
@@ -71,6 +72,18 @@ import {
 } from './chat-artifact-references';
 import { fsyncDirectory } from './directory-sync';
 import { isErrnoException } from '../../type-guards';
+import {
+  chatArtifactChunkCodec,
+  chatScopeSealingForTranscriptsRoot,
+  chatStagedArtifactChunkCodec,
+  sealedChatArtifactStoredLength,
+  type ChatArtifactChunkCodec,
+  type ChatScopeSealing,
+} from './chat-scope-file-codec';
+import {
+  SealedArtifactReader,
+  SealedArtifactWriter,
+} from './chat-sealed-artifact-file';
 import { isPersistedChatBlock } from './persisted-chat-message-validation';
 
 /**
@@ -542,6 +555,22 @@ function isArtifactIntegrityError(error: unknown): boolean {
   );
 }
 
+function artifactIntegrityError(family: StoredArtifactFamily): Error {
+  return new Error(
+    family === 'visual'
+      ? 'Visual artifact failed integrity validation'
+      : 'Tool output artifact failed integrity validation',
+  );
+}
+
+/** Reads into `buffer` at `offset`, from `position`; resolves to bytes read. */
+type ArtifactByteReader = (
+  buffer: Buffer,
+  offset: number,
+  length: number,
+  position: number,
+) => Promise<number>;
+
 function isWellFormedUtf16(value: string): boolean {
   return !/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?:^|[^\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(
     value,
@@ -645,6 +674,12 @@ export interface ChatTranscriptArtifactOptions {
   pageTargetBytes?: number;
   manifestTargetBytes?: number;
   rowTargetBytes?: number;
+  /**
+   * The scope's sealing. Omitted, it is derived from the transcripts root; a
+   * store over a copy of a scope's files elsewhere, such as a scratch
+   * directory, must pass it.
+   */
+  sealing?: ChatScopeSealing;
 }
 
 interface PlannedBlockArtifact {
@@ -695,6 +730,12 @@ export class ChatTranscriptArtifacts {
   private readonly pageTargetBytes: number;
   private readonly manifestTargetBytes: number;
   private readonly rowTargetBytes: number;
+  /**
+   * Whether this scope's artifacts are sealed (phase 01d4): each file is the
+   * chunked envelopes of `chat-sealed-artifact-file`, never plaintext.
+   * References, digests and content addresses stay over the plaintext.
+   */
+  public readonly sealing: ChatScopeSealing;
 
   public constructor(
     private readonly transcriptsRoot: string,
@@ -706,6 +747,8 @@ export class ChatTranscriptArtifacts {
     this.manifestTargetBytes =
       options.manifestTargetBytes ?? DEFAULT_BLOCK_ARTIFACT_TARGET_BYTES;
     this.rowTargetBytes = options.rowTargetBytes ?? MAX_TRANSCRIPT_ROW_BYTES;
+    this.sealing =
+      options.sealing ?? chatScopeSealingForTranscriptsRoot(transcriptsRoot);
     for (const target of [
       this.pageTargetBytes,
       this.manifestTargetBytes,
@@ -728,6 +771,85 @@ export class ChatTranscriptArtifacts {
     );
     if (!location) throw new Error('Unknown transcript artifact family');
     return join(this.transcriptsRoot, location.directory, chatId);
+  }
+
+  /** A stored artifact's chunk codec; `undefined` for a scope that is not sealed. */
+  private chunkCodec(
+    chatId: string,
+    family: StoredArtifactFamily,
+    ref: VisualContentReference,
+  ): ChatArtifactChunkCodec | undefined {
+    return chatArtifactChunkCodec(this.sealing, chatId, family, ref);
+  }
+
+  /** The bytes a stored artifact of `byteLength` plaintext bytes occupies. */
+  private storedLength(byteLength: number): number {
+    return this.sealing.sealed
+      ? sealedChatArtifactStoredLength(byteLength)
+      : byteLength;
+  }
+
+  /**
+   * A verified file's key in the verification cache. A sealed artifact
+   * authenticates its chat, so its key names the chat as well.
+   */
+  private verifiedKey(
+    chatId: string,
+    family: StoredArtifactFamily,
+    sha256: string,
+  ): string {
+    const key = family === 'visual' ? `visual:${sha256}` : sha256;
+    return this.sealing.sealed ? `${chatId}:${key}` : key;
+  }
+
+  /**
+   * Positional reads of an open artifact's plaintext: its bytes for a
+   * plaintext scope, the chunks a read touches, opened, for a sealed one.
+   */
+  private byteReader(
+    handle: FileHandle,
+    chatId: string,
+    family: StoredArtifactFamily,
+    ref: VisualContentReference,
+  ): ArtifactByteReader {
+    const codec = this.chunkCodec(chatId, family, ref);
+    if (!codec)
+      return async (buffer, offset, length, position) =>
+        (await handle.read(buffer, offset, length, position)).bytesRead;
+    const reader = new SealedArtifactReader(handle, codec, ref.byteLength, () =>
+      artifactIntegrityError(family),
+    );
+    // An empty read, at the end of the artifact, still authenticates a chunk.
+    return async (buffer, offset, length, position) => {
+      if (length > 0) return reader.read(buffer, offset, length, position);
+      await reader.authenticateLast();
+      return 0;
+    };
+  }
+
+  /** An open artifact's plaintext in order, for hashing or copying. */
+  private async *plaintextChunks(
+    handle: FileHandle,
+    chatId: string,
+    family: StoredArtifactFamily,
+    ref: VisualContentReference,
+    signal?: AbortSignal,
+  ): AsyncGenerator<Buffer> {
+    const codec = this.chunkCodec(chatId, family, ref);
+    if (codec) {
+      yield* new SealedArtifactReader(handle, codec, ref.byteLength, () =>
+        artifactIntegrityError(family),
+      ).chunks(signal);
+      return;
+    }
+    for await (const chunk of handle.createReadStream({
+      start: 0,
+      autoClose: false,
+      signal,
+    })) {
+      signal?.throwIfAborted();
+      yield Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    }
   }
 
   /** The caller owns and closes this bounded maintenance iterator. */
@@ -761,7 +883,7 @@ export class ChatTranscriptArtifacts {
         );
       await rm(join(directory, `${artifactId}${extension}`), { force: true });
       this.verified.delete(
-        `${family === 'visual' ? 'visual:' : ''}${artifactId.slice('sha256-v1-'.length)}`,
+        this.verifiedKey(chatId, family, artifactId.slice('sha256-v1-'.length)),
       );
     }
     if (artifactIds.length) await fsyncDirectory(directory);
@@ -824,7 +946,7 @@ export class ChatTranscriptArtifacts {
     }
     try {
       try {
-        await this.verifyHandle(handle, ref);
+        await this.verifyHandle(handle, chatId, ref);
       } catch (error) {
         if (isArtifactIntegrityError(error)) return false;
         throw error;
@@ -856,10 +978,16 @@ export class ChatTranscriptArtifacts {
     const handle = await open(temporary, 'wx', 0o600);
     try {
       const writeChunks = encodedOutputChunks(output, encoding, encodingBuffer);
+      const codec = this.chunkCodec(chatId, 'tool-output', ref);
+      const sealed = codec
+        ? new SealedArtifactWriter(handle, codec)
+        : undefined;
       for (let next = writeChunks.next(); !next.done; next = writeChunks.next())
-        await handle.writeFile(next.value);
+        if (sealed) await sealed.write(next.value);
+        else await handle.writeFile(next.value);
+      const stored = sealed ? await sealed.finish(ref.byteLength) : undefined;
       await handle.sync();
-      recordChatStorageFileWrite(temporary, ref.byteLength, false);
+      recordChatStorageFileWrite(temporary, stored ?? ref.byteLength, false);
       recordChatStorageFileSync(temporary);
     } catch (error) {
       await handle.close();
@@ -901,7 +1029,7 @@ export class ChatTranscriptArtifacts {
     }
     try {
       try {
-        await this.verifyVisualHandle(handle, ref);
+        await this.verifyVisualHandle(handle, chatId, ref);
       } catch (error) {
         if (isArtifactIntegrityError(error)) return false;
         throw error;
@@ -943,9 +1071,15 @@ export class ChatTranscriptArtifacts {
     const temporary = join(directory, `.${randomUUID()}.tmp`);
     const handle = await open(temporary, 'wx', 0o600);
     try {
-      await handle.writeFile(bytes);
+      const codec = this.chunkCodec(chatId, 'visual', ref);
+      let stored = ref.byteLength;
+      if (codec) {
+        const sealed = new SealedArtifactWriter(handle, codec);
+        await sealed.write(bytes);
+        stored = await sealed.finish(ref.byteLength);
+      } else await handle.writeFile(bytes);
       await handle.sync();
-      recordChatStorageFileWrite(temporary, ref.byteLength, false);
+      recordChatStorageFileWrite(temporary, stored, false);
       recordChatStorageFileSync(temporary);
     } catch (error) {
       await handle.close();
@@ -970,7 +1104,7 @@ export class ChatTranscriptArtifacts {
     signal?.throwIfAborted();
     const handle = await open(this.path(chatId, ref), 'r');
     try {
-      await this.verifyHandle(handle, ref, signal);
+      await this.verifyHandle(handle, chatId, ref, signal);
     } finally {
       await handle.close();
     }
@@ -984,7 +1118,7 @@ export class ChatTranscriptArtifacts {
     signal?.throwIfAborted();
     const handle = await open(this.visualPath(chatId, ref), 'r');
     try {
-      await this.verifyVisualHandle(handle, ref, signal);
+      await this.verifyVisualHandle(handle, chatId, ref, signal);
     } finally {
       await handle.close();
     }
@@ -1043,6 +1177,7 @@ export class ChatTranscriptArtifacts {
     created?: CreatedArtifacts,
   ): Promise<void> {
     if (destination.readOnly) throw new Error('Tool output store is read-only');
+    this.assertCopyWithinScope(destination);
     await this.verify(sourceChatId, ref);
     if (
       this.transcriptsRoot === destination.transcriptsRoot &&
@@ -1058,13 +1193,26 @@ export class ChatTranscriptArtifacts {
     const temporary = join(directory, `.${randomUUID()}.tmp`);
     let renamed = false;
     try {
-      await copyFile(this.path(sourceChatId, ref), temporary);
+      if (this.sealing.sealed)
+        await this.resealForChat(
+          this.path(sourceChatId, ref),
+          temporary,
+          sourceChatId,
+          targetChatId,
+          'tool-output',
+          ref,
+        );
+      else await copyFile(this.path(sourceChatId, ref), temporary);
       // Verification reads the copy; Windows fsync also requires write access.
       const handle = await open(temporary, 'r+');
       try {
-        await this.verifyHandle(handle, ref);
+        await this.verifyHandle(handle, targetChatId, ref);
         await handle.sync();
-        recordChatStorageFileWrite(temporary, ref.byteLength, false);
+        recordChatStorageFileWrite(
+          temporary,
+          this.storedLength(ref.byteLength),
+          false,
+        );
         recordChatStorageFileSync(temporary);
       } finally {
         await handle.close();
@@ -1090,6 +1238,7 @@ export class ChatTranscriptArtifacts {
     created?: CreatedArtifacts,
   ): Promise<void> {
     if (destination.readOnly) throw new Error('Visual store is read-only');
+    this.assertCopyWithinScope(destination);
     await this.verifyVisual(sourceChatId, ref);
     if (
       this.transcriptsRoot === destination.transcriptsRoot &&
@@ -1104,12 +1253,25 @@ export class ChatTranscriptArtifacts {
     const temporary = join(directory, `.${randomUUID()}.tmp`);
     let renamed = false;
     try {
-      await copyFile(this.visualPath(sourceChatId, ref), temporary);
+      if (this.sealing.sealed)
+        await this.resealForChat(
+          this.visualPath(sourceChatId, ref),
+          temporary,
+          sourceChatId,
+          targetChatId,
+          'visual',
+          ref,
+        );
+      else await copyFile(this.visualPath(sourceChatId, ref), temporary);
       const handle = await open(temporary, 'r+');
       try {
-        await destination.verifyVisualHandle(handle, ref);
+        await destination.verifyVisualHandle(handle, targetChatId, ref);
         await handle.sync();
-        recordChatStorageFileWrite(temporary, ref.byteLength, false);
+        recordChatStorageFileWrite(
+          temporary,
+          destination.storedLength(ref.byteLength),
+          false,
+        );
         recordChatStorageFileSync(temporary);
       } finally {
         await handle.close();
@@ -1127,26 +1289,85 @@ export class ChatTranscriptArtifacts {
     }
   }
 
+  /**
+   * A sealed artifact authenticates its scope id, so a copy stays within one
+   * sealed scope and never crosses between sealed and plaintext storage.
+   */
+  private assertCopyWithinScope(destination: ChatTranscriptArtifacts): void {
+    if (
+      (this.sealing.sealed || destination.sealing.sealed) &&
+      (this.sealing.sealed !== destination.sealing.sealed ||
+        this.sealing.scopeId !== destination.sealing.scopeId)
+    )
+      throw new Error(
+        'A workflow chat scope only copies artifacts within itself',
+      );
+  }
+
+  /**
+   * Writes a new file at `temporary` holding a sealed artifact of this scope
+   * resealed for `targetChatId`: each chunk is opened under the source chat
+   * and sealed under the target's, one chunk at a time.
+   */
+  private async resealForChat(
+    sourcePath: string,
+    temporary: string,
+    sourceChatId: string,
+    targetChatId: string,
+    family: StoredArtifactFamily,
+    ref: VisualContentReference,
+  ): Promise<void> {
+    const sourceCodec = this.chunkCodec(sourceChatId, family, ref);
+    const targetCodec = this.chunkCodec(targetChatId, family, ref);
+    if (!sourceCodec || !targetCodec)
+      throw new Error('Only a sealed artifact is resealed');
+    const source = await open(sourcePath, 'r');
+    try {
+      const target = await open(temporary, 'wx', 0o600);
+      try {
+        const writer = new SealedArtifactWriter(target, targetCodec);
+        for await (const chunk of new SealedArtifactReader(
+          source,
+          sourceCodec,
+          ref.byteLength,
+          () => artifactIntegrityError(family),
+        ).chunks())
+          await writer.write(chunk);
+        await writer.finish(ref.byteLength);
+      } finally {
+        await target.close();
+      }
+    } finally {
+      await source.close();
+    }
+  }
+
+  /**
+   * Checks the stored length, then the plaintext's length and digest. A sealed
+   * artifact's plaintext is its opened chunks, every one authenticated.
+   */
   private async verifyHandle(
     handle: FileHandle,
+    chatId: string,
     ref: PersistedToolOutputReference,
     signal?: AbortSignal,
   ): Promise<void> {
     signal?.throwIfAborted();
     const info = await handle.stat();
-    if (info.size !== ref.byteLength)
+    if (info.size !== this.storedLength(ref.byteLength))
       throw new Error('Tool output artifact failed integrity validation');
     const signature = `${info.dev}:${info.ino}:${info.size}:${info.mtimeMs}:${info.ctimeMs}`;
-    if (this.verified.get(ref.sha256) === signature) return;
+    const cacheKey = this.verifiedKey(chatId, 'tool-output', ref.sha256);
+    if (this.verified.get(cacheKey) === signature) return;
     const hash = createHash('sha256');
     let byteLength = 0;
-    for await (const chunk of handle.createReadStream({
-      start: 0,
-      autoClose: false,
+    for await (const bytes of this.plaintextChunks(
+      handle,
+      chatId,
+      'tool-output',
+      ref,
       signal,
-    })) {
-      signal?.throwIfAborted();
-      const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    )) {
       hash.update(bytes);
       byteLength += bytes.length;
     }
@@ -1160,7 +1381,7 @@ export class ChatTranscriptArtifacts {
       after.ctimeMs !== info.ctimeMs
     )
       throw new Error('Tool output artifact changed during validation');
-    this.verified.set(ref.sha256, signature);
+    this.verified.set(cacheKey, signature);
     if (this.verified.size > 128) {
       const oldest = this.verified.keys().next().value;
       if (oldest !== undefined) this.verified.delete(oldest);
@@ -1169,25 +1390,26 @@ export class ChatTranscriptArtifacts {
 
   private async verifyVisualHandle(
     handle: FileHandle,
+    chatId: string,
     ref: VisualContentReference,
     signal?: AbortSignal,
   ): Promise<void> {
     signal?.throwIfAborted();
     const info = await handle.stat();
-    if (info.size !== ref.byteLength)
+    if (info.size !== this.storedLength(ref.byteLength))
       throw new Error('Visual artifact failed integrity validation');
     const signature = `${info.dev}:${info.ino}:${info.size}:${info.mtimeMs}:${info.ctimeMs}`;
-    const cacheKey = `visual:${ref.sha256}`;
+    const cacheKey = this.verifiedKey(chatId, 'visual', ref.sha256);
     if (this.verified.get(cacheKey) === signature) return;
     const hash = createHash('sha256');
     let byteLength = 0;
-    for await (const chunk of handle.createReadStream({
-      start: 0,
-      autoClose: false,
+    for await (const bytes of this.plaintextChunks(
+      handle,
+      chatId,
+      'visual',
+      ref,
       signal,
-    })) {
-      signal?.throwIfAborted();
-      const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    )) {
       hash.update(bytes);
       byteLength += bytes.length;
     }
@@ -1207,7 +1429,32 @@ export class ChatTranscriptArtifacts {
     }
   }
 
-  /** Read an exact raw-byte range after verifying the complete visual. */
+  /**
+   * The check before a range read. A plaintext artifact is verified whole,
+   * its length and digest. A sealed one needs only its stored length: each
+   * chunk the read opens authenticates its artifact id, length and index, and
+   * only this scope's writer, which hashed the plaintext before sealing it,
+   * holds the key. So a page opens the chunks it touches, never every chunk.
+   */
+  private async verifyForRange(
+    handle: FileHandle,
+    family: StoredArtifactFamily,
+    ref: VisualContentReference,
+    verifyWhole: () => Promise<void>,
+    signal?: AbortSignal,
+  ): Promise<void> {
+    if (!this.sealing.sealed) return verifyWhole();
+    signal?.throwIfAborted();
+    const info = await handle.stat();
+    if (info.size !== this.storedLength(ref.byteLength))
+      throw artifactIntegrityError(family);
+  }
+
+  /**
+   * Read an exact raw-byte range of a visual: after verifying the complete
+   * visual in a plaintext scope, or authenticating each chunk it reads in a
+   * sealed one.
+   */
   public async readVisualRange(
     chatId: string,
     ref: PersistedVisualReference,
@@ -1234,21 +1481,28 @@ export class ChatTranscriptArtifacts {
     }
     const handle = await open(this.visualPath(chatId, ref), 'r');
     try {
-      await this.verifyVisualHandle(handle, ref, signal);
+      await this.verifyForRange(
+        handle,
+        'visual',
+        ref,
+        () => this.verifyVisualHandle(handle, chatId, ref, signal),
+        signal,
+      );
+      const read = this.byteReader(handle, chatId, 'visual', ref);
       const length = Math.min(limit, ref.byteLength - offset);
       const bytes = Buffer.alloc(length);
+      if (length === 0) await read(bytes, 0, 0, offset);
       let bytesRead = 0;
       while (bytesRead < length) {
         signal?.throwIfAborted();
-        const read = await handle.read(
+        const count = await read(
           bytes,
           bytesRead,
           length - bytesRead,
           offset + bytesRead,
         );
-        if (read.bytesRead === 0)
-          throw new Error('Unexpected end of visual artifact');
-        bytesRead += read.bytesRead;
+        if (count === 0) throw new Error('Unexpected end of visual artifact');
+        bytesRead += count;
       }
       signal?.throwIfAborted();
       return {
@@ -1283,20 +1537,28 @@ export class ChatTranscriptArtifacts {
     }
     const handle = await open(this.path(chatId, ref), 'r');
     try {
-      await this.verifyHandle(handle, ref, signal);
+      await this.verifyForRange(
+        handle,
+        'tool-output',
+        ref,
+        () => this.verifyHandle(handle, chatId, ref, signal),
+        signal,
+      );
+      const read = this.byteReader(handle, chatId, 'tool-output', ref);
       const buffer = Buffer.alloc(Math.min(limit + 4, ref.byteLength - offset));
+      if (buffer.length === 0) await read(buffer, 0, 0, offset);
       let bytesRead = 0;
       while (bytesRead < buffer.length) {
         signal?.throwIfAborted();
-        const read = await handle.read(
+        const count = await read(
           buffer,
           bytesRead,
           buffer.length - bytesRead,
           offset + bytesRead,
         );
-        if (read.bytesRead === 0)
+        if (count === 0)
           throw new Error('Unexpected end of tool output artifact');
-        bytesRead += read.bytesRead;
+        bytesRead += count;
       }
       signal?.throwIfAborted();
       if (
@@ -1318,8 +1580,7 @@ export class ChatTranscriptArtifacts {
           const unit = buffer.readUInt16LE(0);
           if (unit >= 0xdc00 && unit <= 0xdfff) {
             const before = Buffer.alloc(2);
-            const read = await handle.read(before, 0, 2, offset - 2);
-            if (read.bytesRead !== 2)
+            if ((await read(before, 0, 2, offset - 2)) !== 2)
               throw new Error('Unexpected end of tool output artifact');
             const previous = before.readUInt16LE(0);
             if (previous >= 0xd800 && previous <= 0xdbff)
@@ -1506,6 +1767,8 @@ export class ChatTranscriptArtifacts {
     await mkdir(directory, { recursive: true });
     await fsyncDirectory(join(this.transcriptsRoot, 'tool-output'));
     await fsyncDirectory(this.transcriptsRoot);
+    if (this.sealing.sealed)
+      return this.putStreamSealed(chatId, directory, chunks, created, signal);
     const encodedPath = join(directory, `.${randomUUID()}.tmp`);
     let encodedHandle: FileHandle | undefined;
     let spool: FieldSpool | undefined;
@@ -1600,6 +1863,140 @@ export class ChatTranscriptArtifacts {
       } finally {
         await rm(encodedPath, { force: true });
         await spool?.discard();
+      }
+    }
+  }
+
+  /**
+   * {@link putStream} for a sealed scope, where no plaintext reaches the disk.
+   * The body's exact UTF-16LE code units are staged as sealed chunks while
+   * both candidate encodings are hashed, since the content address is known
+   * only at the end. Each staged chunk is then opened, encoded as the
+   * artifact stores it (UTF-8 unless the body holds an unpaired surrogate)
+   * and sealed under the artifact's own identity. The reference equals
+   * {@link put} of the joined chunks, as for any other scope.
+   */
+  private async putStreamSealed(
+    chatId: string,
+    directory: string,
+    chunks: Iterable<string> | AsyncIterable<string>,
+    created: CreatedArtifacts | undefined,
+    signal: AbortSignal | undefined,
+  ): Promise<PersistedToolOutputReference> {
+    const stagedName = `.${randomUUID()}.tmp`;
+    const stagedPath = join(directory, stagedName);
+    const temporary = join(directory, `.${randomUUID()}.tmp`);
+    const stagedCodec = chatStagedArtifactChunkCodec(
+      this.sealing,
+      chatId,
+      stagedName,
+    );
+    if (!stagedCodec)
+      throw new Error('Only a sealed scope stages sealed bodies');
+    let staged: FileHandle | undefined;
+    try {
+      const stagedFile = await open(stagedPath, 'wx+', 0o600);
+      staged = stagedFile;
+      const stagedWriter = new SealedArtifactWriter(
+        stagedFile,
+        stagedCodec,
+        signal,
+      );
+      const units = Buffer.allocUnsafe(SPOOL_MAX_STRING_CODE_UNITS * 2);
+      const utf16Hash = createHash('sha256');
+      const utf8Hash = createHash('sha256');
+      let utf8Length = 0;
+      let utf8 = true;
+      const encoder = new Utf8FieldEncoder();
+      for await (const chunk of chunks) {
+        signal?.throwIfAborted();
+        for (
+          let start = 0;
+          start < chunk.length;
+          start += SPOOL_MAX_STRING_CODE_UNITS
+        ) {
+          // UTF-16LE keeps every code unit, a lone surrogate included.
+          const written = units.write(
+            chunk.slice(start, start + SPOOL_MAX_STRING_CODE_UNITS),
+            0,
+            'utf16le',
+          );
+          utf16Hash.update(units.subarray(0, written));
+          await stagedWriter.write(units.subarray(0, written));
+        }
+        if (utf8 && encoder.accept(chunk))
+          await encoder.encode(chunk, (bytes) => {
+            utf8Hash.update(bytes);
+            utf8Length += bytes.length;
+            return Promise.resolve();
+          });
+        else utf8 = false;
+      }
+      if (utf8 && !encoder.finish()) utf8 = false;
+      const unitBytes = stagedWriter.byteLength;
+      await stagedWriter.finish(unitBytes);
+      const sha256 = (utf8 ? utf8Hash : utf16Hash).digest('hex');
+      const ref: PersistedToolOutputReference = {
+        version: 1,
+        artifactId: `sha256-v1-${sha256}`,
+        byteLength: utf8 ? utf8Length : unitBytes,
+        sha256,
+        encoding: utf8 ? 'utf-8' : 'utf-16le',
+        mediaType: 'text/plain',
+      };
+      signal?.throwIfAborted();
+      if (await this.syncIfVerified(chatId, ref)) return ref;
+      const codec = this.chunkCodec(chatId, 'tool-output', ref);
+      if (!codec) throw new Error('Only a sealed scope stages sealed bodies');
+      const handle = await open(temporary, 'wx', 0o600);
+      try {
+        const writer = new SealedArtifactWriter(handle, codec, signal);
+        const check = createHash('sha256');
+        const emit = async (bytes: Buffer): Promise<void> => {
+          check.update(bytes);
+          await writer.write(bytes);
+        };
+        let carry = '';
+        for await (const plaintext of new SealedArtifactReader(
+          stagedFile,
+          stagedCodec,
+          unitBytes,
+          () => new Error('Staged transcript field failed to authenticate'),
+        ).chunks(signal)) {
+          if (!utf8) {
+            await emit(plaintext);
+            continue;
+          }
+          // Chunks hold whole code units; a pair split between two is joined.
+          let text = carry + plaintext.toString('utf16le');
+          carry = '';
+          const last = text.charCodeAt(text.length - 1);
+          if (text.length > 0 && last >= 0xd800 && last <= 0xdbff) {
+            carry = text.slice(-1);
+            text = text.slice(0, -1);
+          }
+          await emit(Buffer.from(text, 'utf8'));
+        }
+        if (carry.length > 0) await emit(Buffer.from(carry, 'utf8'));
+        const stored = await writer.finish(ref.byteLength);
+        if (check.digest('hex') !== ref.sha256)
+          throw new Error('Staged transcript field changed during publication');
+        await handle.sync();
+        recordChatStorageFileWrite(temporary, stored, false);
+        recordChatStorageFileSync(temporary);
+      } finally {
+        await handle.close();
+      }
+      signal?.throwIfAborted();
+      await this.publishTemporary(chatId, temporary, ref, created);
+      return ref;
+    } finally {
+      // A published temporary has already moved, so removal is a no-op.
+      try {
+        await staged?.close();
+      } finally {
+        await rm(stagedPath, { force: true });
+        await rm(temporary, { force: true });
       }
     }
   }
@@ -1788,9 +2185,18 @@ export class ChatTranscriptArtifacts {
     const handle = await open(path, 'r');
     try {
       const before = await handle.stat();
-      if (before.size !== reference.byteLength)
+      if (before.size !== this.storedLength(reference.byteLength))
         throw new Error('Tool output artifact failed integrity validation');
-      const bytes = await handle.readFile();
+      const codec = this.chunkCodec(chatId, 'tool-output', reference);
+      // A sealed artifact is opened one chunk at a time into one buffer.
+      const bytes = codec
+        ? await new SealedArtifactReader(
+            handle,
+            codec,
+            reference.byteLength,
+            () => artifactIntegrityError('tool-output'),
+          ).readAll(signal)
+        : await handle.readFile();
       if (bytes.byteLength !== reference.byteLength)
         throw new Error('Tool output artifact failed integrity validation');
       const hash = createHash('sha256');

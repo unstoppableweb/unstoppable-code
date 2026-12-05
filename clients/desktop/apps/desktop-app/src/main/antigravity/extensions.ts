@@ -5,6 +5,8 @@ import { rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { z } from 'zod';
 import type { McpServer } from '@agentclientprotocol/sdk';
+import type { Tool } from '@modelcontextprotocol/sdk/types.js';
+import type { McpToolCallTranslation } from '@canopy/execution-engine/node/codex-runtime/mcp-tool-call-transform';
 import { prepareAntigravityCapabilities } from '@canopy/desktop-shared/node/antigravity/capabilities';
 import {
   capabilityFiles,
@@ -37,10 +39,8 @@ import { resolvePlugins } from '../plugins/plugin-resolver';
 import { antigravityProfileDirectory } from './runtime';
 import { assertAntigravityHarnessEnabled } from './feature-flag';
 import { isAntigravityConnectionEnabled } from './connection';
-import {
-  AntigravityExternalToolSchemas,
-  type AntigravityExternalToolSchema,
-} from './external-mcp-schemas';
+import { getAntigravityConnectionGeneration } from './connection-generation';
+import { AntigravityExternalToolSchemas } from './external-mcp-schemas';
 
 const definitionSchema = z.object({
   type: z.enum(['stdio', 'http', 'sse']).optional(),
@@ -70,6 +70,12 @@ export interface AntigravitySelectedMcp {
    * discovery runs inside the broker's process-tree ownership.
    */
   server: McpServer;
+  /**
+   * Starts a read of the route's full upstream declarations. Call it before
+   * listing the route; the returned function gives the catalog that listing
+   * completed, or undefined while that is not known.
+   */
+  listedTools?: () => () => readonly Tool[] | undefined;
 }
 
 /** The snapshot inputs this resolution owns (CAP-09). */
@@ -92,8 +98,6 @@ export interface AntigravityExtensions {
   notices: string[];
   snapshot: AntigravityExtensionSnapshot;
   expandPrompt(text: string): string;
-  /** Selected external tools as last listed this turn; turn-scoped, not persisted. */
-  externalToolSchemas(): AntigravityExternalToolSchema[];
   close(): Promise<void>;
 }
 
@@ -215,7 +219,7 @@ export async function openAntigravityExtensions(input: {
       callSignal === signal ? signal : AbortSignal.any([signal, callSignal]);
     assertAntigravityHarnessEnabled();
     if (!(await isAntigravityConnectionEnabled()) || !available()) return false;
-    // The runtime may have received a projected schema; the upstream one decides.
+    // The wrapper accepts arbitrary arguments. Approve the underlying tool's input.
     const checked = await schemas.check(server, tool, args, callAbort);
     if (!checked.ok) return { refusal: checked.refusal };
     if (!available() || callSignal.aborted) return false;
@@ -267,6 +271,73 @@ export async function openAntigravityExtensions(input: {
   };
   const registeredUrls = new Set<string>();
   const namesByUrl = new Map<string, string>();
+  // tool_search answers from the catalog without reaching the gate, so it
+  // reads live consent itself before returning any catalog metadata.
+  const translate = async (
+    server: string | undefined,
+    tool: string,
+    args: unknown,
+    visibleTools?: ReadonlyMap<string, string>,
+    grant?: number,
+  ): Promise<McpToolCallTranslation> => {
+    const usable = (): boolean => !!server && available() && permitted();
+    if (!usable()) throw new Error('The selected MCP route is unavailable.');
+    assertAntigravityHarnessEnabled();
+    // Consent as read below; any later change moves the generation.
+    const generation = getAntigravityConnectionGeneration();
+    if (!(await isAntigravityConnectionEnabled()) || !server || !usable())
+      throw new Error('The selected MCP route is unavailable.');
+    const translated = schemas.translate(
+      server,
+      tool,
+      args,
+      visibleTools,
+      grant,
+    );
+    // A local answer is released only while that consent and the session
+    // still hold, checked by the relay with no await before its write.
+    return 'result' in translated
+      ? {
+          ...translated,
+          current: (): boolean =>
+            getAntigravityConnectionGeneration() === generation &&
+            usable() &&
+            (translated.current?.() ?? true),
+        }
+      : translated;
+  };
+  proxy.setSessionToolCallTransform(ownerId, async (call) => {
+    const server = namesByUrl.get(call.proxyUrl);
+    // Before a search contacts the upstream: the same checks, no catalog.
+    if (call.preflight) {
+      if (!server || !available() || !permitted())
+        throw new Error('The selected MCP route is unavailable.');
+      assertAntigravityHarnessEnabled();
+      // Consent as read below; any later change moves the generation.
+      const generation = getAntigravityConnectionGeneration();
+      if (
+        !(await isAntigravityConnectionEnabled()) ||
+        !available() ||
+        !permitted()
+      )
+        throw new Error('The selected MCP route is unavailable.');
+      // The proxy rechecks this with no await before each listing request.
+      return {
+        result: { content: [] },
+        current: (): boolean =>
+          getAntigravityConnectionGeneration() === generation &&
+          available() &&
+          permitted(),
+      };
+    }
+    return translate(
+      server,
+      call.tool,
+      call.args,
+      call.visibleTools,
+      call.grant,
+    );
+  });
   proxy.setSessionToolCallGate(ownerId, (call) => {
     const name = namesByUrl.get(call.proxyUrl);
     return name ? gate(name, call.tool, call.args) : Promise.resolve(false);
@@ -400,6 +471,10 @@ export async function openAntigravityExtensions(input: {
             definition,
           ),
           server,
+          listedTools: () => {
+            const since = schemas.listingMark(name);
+            return (): Tool[] | undefined => schemas.listedTools(name, since);
+          },
         });
       } else if (
         (definition.type === undefined || definition.type === 'stdio') &&
@@ -435,6 +510,8 @@ export async function openAntigravityExtensions(input: {
             signal,
             toolCallGate: (call) =>
               gate(name, call.toolName, call.arguments, call.signal),
+            toolCallTransform: (call) =>
+              translate(name, call.toolName, call.arguments),
             toolListTransform: (page) => {
               if (!available())
                 throw new Error('The selected MCP route is unavailable.');
@@ -460,6 +537,10 @@ export async function openAntigravityExtensions(input: {
             definition,
           ),
           server,
+          listedTools: () => {
+            const since = schemas.listingMark(name);
+            return (): Tool[] | undefined => schemas.listedTools(name, since);
+          },
         });
       } else if (
         definition.type === 'sse' &&
@@ -485,10 +566,18 @@ export async function openAntigravityExtensions(input: {
         notices.map((notice) => notice.split('Cursor').join('Antigravity')),
       ),
     ];
+    const instructions = servers.length
+      ? [
+          prepared.instructions,
+          'Use tool_search on each selected third-party MCP server to find its tools and input schemas. Use tool_call on the same server with the exact name and arguments.',
+        ]
+          .filter(Boolean)
+          .join('\n')
+      : prepared.instructions;
     return {
       ...prepared,
       servers,
-      externalToolSchemas: () => schemas.entries(),
+      instructions,
       notices: finalNotices,
       snapshot: {
         selections: effectiveCapabilitySelections({
@@ -502,6 +591,9 @@ export async function openAntigravityExtensions(input: {
           commands: prepared.commandIds,
           // The private root is new each turn; identical content must keep
           // one digest, so the root is normalized out of the instructions.
+          // The wrapper sentence follows from the selected servers, which the
+          // MCP evidence records; leaving it out keeps the digest of workflows
+          // saved before the wrappers, so they still resume when unchanged.
           fingerprint: effectiveCapabilityDigest({
             instructions: capabilityInstructionIdentity(prepared.instructions, [
               capabilityRoot,

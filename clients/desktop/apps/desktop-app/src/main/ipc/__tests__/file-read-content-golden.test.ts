@@ -73,6 +73,13 @@ import {
 } from '../../canopy-runtime/desktop-runtime';
 import { LOCAL_DESKTOP_AUTHORITY_ID } from '../../canopy-runtime/desktop-runtime-identity';
 import { registerFilePreviewHandlers } from '../file-preview';
+import { resetResolvedCanopyDataDirForTests } from '@canopy/execution-engine/canopy-paths';
+import type { WorkspaceContext } from '@canopy/protocol/workspace-context';
+import {
+  WorkflowChatScopeAccessError,
+  setWorkflowScopeOwnerSourcesForTesting,
+  setWorkflowScopeSelectedOwnerReader,
+} from '../../pipeline-editor/workflow-scope-access';
 
 const mockedGetFileBrowserRoots = jest.mocked(getFileBrowserRoots);
 
@@ -542,6 +549,58 @@ describe('Cowork project', () => {
     await expect(scoped(join(prompts, 'ask.txt'))).resolves.toMatchObject({
       kind: 'text',
       content: 'ask',
+    });
+  });
+});
+
+// CAN-8244 phase 01f2: the unscoped full-content read refuses workflow
+// assistant storage, and another owner's provider home, like a preview.
+describe('workflow assistant storage', () => {
+  const SCOPE = 'wf-5e6f7081-92a3-4b4c-85d6-e7f8091a2b3c';
+  const ORG_A: WorkspaceContext = {
+    kind: 'organization',
+    organizationId: '3f9a1c2e-5b7d-4e8f-a1b2-c3d4e5f60718',
+  };
+  let previousDataDir: string | undefined;
+  let selected: WorkspaceContext;
+
+  beforeEach(() => {
+    previousDataDir = process.env.CANOPY_DATA_DIR;
+    process.env.CANOPY_DATA_DIR = join(tempRoot, 'data');
+    resetResolvedCanopyDataDirForTests();
+    selected = { kind: 'personal' };
+    setWorkflowScopeOwnerSourcesForTesting({
+      pinnedOwner: (scopeId) =>
+        Promise.resolve(scopeId === SCOPE ? ORG_A : null),
+      selectedOwner: () => Promise.resolve(selected),
+    });
+    setWorkflowScopeSelectedOwnerReader(() => selected);
+  });
+
+  afterEach(() => {
+    setWorkflowScopeOwnerSourcesForTesting(null);
+    setWorkflowScopeSelectedOwnerReader(null);
+    if (previousDataDir === undefined) delete process.env.CANOPY_DATA_DIR;
+    else process.env.CANOPY_DATA_DIR = previousDataDir;
+    resetResolvedCanopyDataDirForTests();
+  });
+
+  it('refuses sealed stores and another owner provider home', async () => {
+    const data = join(tempRoot, 'data');
+    const chat = join(data, 'workflow-assistant-chats-v1', 'chats', 'x.txt');
+    const note = join(data, 'workflow-assistant-homes-v1', SCOPE, 'notes.txt');
+    await put(chat, 'org-a-workflow-content');
+    await put(note, 'org-a-workflow-content');
+    await expect(readContent({ absolutePath: chat })).rejects.toBeInstanceOf(
+      WorkflowChatScopeAccessError,
+    );
+    await expect(readContent({ absolutePath: note })).rejects.toBeInstanceOf(
+      WorkflowChatScopeAccessError,
+    );
+    selected = ORG_A;
+    await expect(readContent({ absolutePath: note })).resolves.toMatchObject({
+      kind: 'text',
+      content: 'org-a-workflow-content',
     });
   });
 });

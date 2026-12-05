@@ -2,20 +2,21 @@ import {
   AgentSentTitle,
   useAgentSentReceivingContext,
 } from '@canopy/ui-shared';
-import { useCallback, useRef, useState, type JSX } from 'react';
+import { useCallback, useEffect, useRef, useState, type JSX } from 'react';
 import type {
   AttachmentMeta,
   ChatAttachmentPromptContext,
   FileReference,
 } from '@canopy/desktop-shared/types';
-import { isChatAttachmentPromptKind } from '@canopy/desktop-shared/types';
 import {
   useChatStore as useLiveChatStore,
   type QueuedChatMessage,
 } from '@/stores/chatStore';
-import { findQueuedEditScope } from '@/stores/chat/slices/queue';
+import {
+  findQueuedEditScope,
+  queuedEditStart,
+} from '@/stores/chat/slices/queue';
 import { useChatSurfaceStore } from '@/stores/chat/surface-store';
-import { getFilenameFromPath } from '@/lib/file-type';
 import { ChatInput, type ChatInputEditingState } from './ChatInput';
 import type { ActiveComposerView } from './types';
 
@@ -35,26 +36,8 @@ interface QueuedMessageEditorProps {
     expected?: QueuedChatMessage,
   ) => void;
   scheduleEnabled?: boolean;
+  pickersEnabled?: boolean;
   autoFocus?: boolean;
-}
-
-function attachmentPathsToMeta(
-  paths: readonly string[],
-  contexts: readonly ChatAttachmentPromptContext[] | undefined,
-): AttachmentMeta[] {
-  const promptKindByPath = new Map(
-    (contexts ?? [])
-      .filter((context) => isChatAttachmentPromptKind(context.promptKind))
-      .map((context) => [context.attachmentPath, context.promptKind] as const),
-  );
-  return paths.map((path) => {
-    const promptKind = promptKindByPath.get(path);
-    return {
-      filename: getFilenameFromPath(path),
-      absolutePath: path,
-      ...(promptKind ? { promptKind } : {}),
-    };
-  });
 }
 
 export function QueuedMessageEditor({
@@ -64,6 +47,7 @@ export function QueuedMessageEditor({
   onCancel,
   onSave,
   scheduleEnabled = false,
+  pickersEnabled = true,
   autoFocus,
 }: QueuedMessageEditorProps): JSX.Element {
   const receivingContext = useAgentSentReceivingContext();
@@ -74,13 +58,24 @@ export function QueuedMessageEditor({
     findQueuedEditScope(useChatStore.getState(), message),
   );
   const closedByUser = useRef(false);
-  const agentSent = message.agentSent ?? message.dispatchOptions?.agentSent;
-  const [attachments, setAttachments] = useState<AttachmentMeta[]>(() =>
-    attachmentPathsToMeta(
-      message.attachmentPaths ?? [],
-      message.attachmentPromptContexts,
-    ),
+  // The draft the row's last editor closed on, as for a tab switch: this
+  // editor resumes it, and it's no longer kept (CAN-8902).
+  const [start] = useState(() =>
+    queuedEditStart(useChatStore.getState(), openedIn, message),
   );
+  const resumed = start.resumed;
+  useEffect(() => {
+    if (resumed) useChatStore.getState().dismissUnsavedQueuedEdit(resumed);
+  }, [resumed, useChatStore]);
+  const agentSent = message.agentSent ?? message.dispatchOptions?.agentSent;
+  const [attachments, setAttachments] = useState<AttachmentMeta[]>(
+    start.attachments,
+  );
+  // The attachments a kept draft closes on, as its text (CAN-8902).
+  const attachmentsNow = useRef(attachments);
+  useEffect(() => {
+    attachmentsNow.current = attachments;
+  }, [attachments]);
 
   const handleAddAttachments = useCallback(
     (additions: AttachmentMeta[]): void => {
@@ -136,17 +131,25 @@ export function QueuedMessageEditor({
   }, [onCancel]);
 
   const handleUnmount = useCallback(
-    (text: string): void => {
+    (text: string, fileReferences: FileReference[]): void => {
       if (closedByUser.current || openedIn === undefined) return;
-      useChatStore.getState().keepQueuedEditIfRowLeft(openedIn, message, text);
+      useChatStore
+        .getState()
+        .keepQueuedEditIfRowLeft(
+          openedIn,
+          message,
+          text,
+          fileReferences,
+          attachmentsNow.current,
+        );
     },
     [message, openedIn, useChatStore],
   );
 
   const editingState: ChatInputEditingState = {
     autoFocus,
-    initialText: message.text,
-    initialFileReferences: message.fileReferences ?? [],
+    initialText: start.text,
+    initialFileReferences: start.fileReferences,
     attachments,
     onAddAttachments: handleAddAttachments,
     onRemoveAttachment: handleRemoveAttachment,
@@ -155,6 +158,7 @@ export function QueuedMessageEditor({
     onUnmount: handleUnmount,
     scheduledSendDraft: message.scheduledSendDraft,
     scheduleEnabled,
+    pickersEnabled,
   };
 
   return (

@@ -174,8 +174,8 @@ export function ClaudeConnectorNotice({
         ? `This chat uses ${route}.`
         : `This chat was started with ${route} configured.`}{' '}
       Claude Code turns off claude.ai connectors, such as Slack and Linear, when
-      another sign-in is used.{' '}
-      {confirmed ? null : 'Claude settings can use a different sign-in. '}
+      another login is used.{' '}
+      {confirmed ? null : 'Claude settings can use a different login. '}
       Connect them through {appName} to use them here.
     </Notice>
   );

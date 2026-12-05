@@ -14,8 +14,6 @@ import {
 } from '@canopy/execution-engine/lib/usage-limit-resume-prompt';
 import {
   IPC_CHANNELS,
-  PIPELINE_EDITOR_PROJECT_ID,
-  PIPELINE_EDITOR_WORKTREE_ID,
   TRANSIENT_RETRY_STATE_EVENT_TYPE,
   getProviderForModel,
   isTerminalBackedInterfaceMode,
@@ -26,6 +24,7 @@ import {
   type TransientRetryStateEventData,
   type TransientRetryStateSnapshotEntry,
   type UsageLimitedChatTarget,
+  isPipelineEditorTurnTarget,
 } from '@canopy/desktop-shared/types';
 import {
   getAllActiveSessionInfos,
@@ -436,10 +435,7 @@ async function dispatchPersistedRetry(
     inputMode: prompt.inputMode ?? 'typed',
     ...tabOptions,
   };
-  if (
-    target.projectId === PIPELINE_EDITOR_PROJECT_ID &&
-    target.worktreeId === PIPELINE_EDITOR_WORKTREE_ID
-  ) {
+  if (isPipelineEditorTurnTarget(target.projectId, target.worktreeId)) {
     // Keep the specialized runtime out of the retry service's eager import
     // graph while routing Pipeline Assistant retries through its canonical
     // system prompt, tools, model selection, and working directory.
@@ -449,6 +445,7 @@ async function dispatchPersistedRetry(
     await dispatchPipelineEditorChatMessage(request, {
       getMainWindow: getWindow,
       toolSurfaces: { getMainWindow: getWindow },
+      retryOfFailedTurn: true,
     });
     return;
   }

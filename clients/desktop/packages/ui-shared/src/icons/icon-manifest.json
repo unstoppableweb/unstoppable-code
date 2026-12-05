@@ -96,6 +96,14 @@
       "class": "identity",
       "note": "Official Antigravity one-color mark from https://antigravity.google/press, retrieved 2026-11-11. Original path and viewBox, with theme-aware ink. Google model vendors keep the separate Google mark."
     },
+    "android": {
+      "source": "simple-icons",
+      "name": "android",
+      "fill": 0,
+      "class": "identity",
+      "inset": 2,
+      "note": "Android platform mark (Simple Icons, CC0-1.0), beside the Apple mark on the download page's phone cards (Daniil, 2026-12-02). Inset 2, as the Apple mark."
+    },
     "apple": {
       "source": "simple-icons",
       "name": "apple",
@@ -1633,6 +1641,13 @@
       "class": "gap",
       "note": "Lucide command, 2px stroke. Replaces keyboard_command_key; regular 20px, compact 14px."
     },
+    "scanLine": {
+      "source": "lucide",
+      "name": "scan-line",
+      "fill": 0,
+      "class": "direct",
+      "note": "Lucide scan-line, 2px stroke. The download page's Scan QR code row."
+    },
     "server": {
       "source": "lucide",
       "name": "database",
@@ -2062,6 +2077,13 @@
       "fill": 0,
       "class": "identity",
       "note": "Repository logo; OpenCode app icon from https://opencode.ai/favicon.svg."
+    },
+    "ibmBob": {
+      "source": "repo",
+      "name": "IbmBobLogo",
+      "fill": 0,
+      "class": "identity",
+      "note": "Repository logo; IBM Bob's official icon as IBM serves it at https://bob.ibm.com/icon.svg (retrieved 2026-12-03), paths and hat fade mask unchanged; monochrome in currentColor in place of its gradient and theme inks. IBM trademark, used to name the gateway. AI gateway preset row."
     },
     "litellm": {
       "source": "repo",

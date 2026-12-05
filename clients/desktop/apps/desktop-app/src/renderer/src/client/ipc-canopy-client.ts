@@ -107,8 +107,9 @@ import { registerHostedSettingsCanopyClient } from './hosted-settings-client-reg
 
 /**
  * Build the desktop capability set for a given platform. Desktop runs the full
- * local-first app, so everything is enabled except voice dictation, which is
- * macOS-only (`canopy-dictate` is not shipped on Windows). The web adapter
+ * local-first app, so everything is enabled except voice dictation, which
+ * runs on macOS (voice mode's speech engine) and Linux (the bundled helper),
+ * not on Windows. The web adapter
  * reports a relay-limited set (CAN-736).
  *
  * `nativeWorktreeOpen` is `true` because the native `OpenDropdown` IDE/Finder

@@ -365,7 +365,7 @@ const ChatImageBlock = memo(function ChatImageBlock({
 
   if (src === undefined) {
     return (
-      <Surface variant="group" data-testid="chat-generated-image-loading">
+      <Surface variant="subtle" data-testid="chat-generated-image-loading">
         <div className="flex items-center justify-center min-h-32 fg-secondary">
           <ThinkingSpinner tone="accent" />
         </div>
@@ -374,7 +374,7 @@ const ChatImageBlock = memo(function ChatImageBlock({
   }
   if (src === null) {
     return (
-      <Surface variant="group" data-testid="chat-generated-image-unavailable">
+      <Surface variant="subtle" data-testid="chat-generated-image-unavailable">
         <div className="px-4 py-3 text-s fg-secondary">Image unavailable</div>
       </Surface>
     );
@@ -1448,7 +1448,7 @@ export const ChatBlockRenderer = memo(function ChatBlockRenderer({
       }
       if (isClaudeAiCreditsFallbackErrorCode(block.errorCode)) {
         return isPairedScope ? (
-          <ChatAppNote text="Sign in on the paired computer." />
+          <ChatAppNote text="Log in on the paired computer." />
         ) : (
           <ClaudeAiCreditsFallbackError />
         );

@@ -311,7 +311,7 @@ export function McpServerConfigList({
             const feedback = configToggleFeedback?.[config.id];
             return (
               <Surface
-                variant="group"
+                variant="subtle"
                 padding="compact"
                 key={config.id}
                 data-testid="mcp-server-read-config"

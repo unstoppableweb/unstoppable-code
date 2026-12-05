@@ -470,7 +470,7 @@ test.describe('Credits notice', () => {
         .getByTestId('provider-choice-action-credits');
       await expect(buy).toBeEnabled({ timeout: 15_000 });
       // A guest's purchase action names the sign-in, never the bare purchase.
-      await expect(buy).toHaveText('Sign in to buy credits');
+      await expect(buy).toHaveText('Log in to buy credits');
 
       // The guest's purchase action is the sign-in: it opens the account
       // sign-in, never a billing page.

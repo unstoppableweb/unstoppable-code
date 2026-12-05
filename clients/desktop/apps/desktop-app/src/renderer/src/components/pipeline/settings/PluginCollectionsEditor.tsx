@@ -210,7 +210,7 @@ function CollectionItem({
   const summary = `${collection.defaults.length} plugin${collection.defaults.length === 1 ? '' : 's'}`;
 
   return (
-    <Surface variant="group" size="small">
+    <Surface variant="subtle" corner="8">
       {/* The remove action sits beside the toggle, not inside it. */}
       <div className="flex items-start">
         <ControlButton
@@ -323,8 +323,8 @@ function CollectionItem({
                   return (
                     <Surface
                       as="li"
-                      variant="inset"
-                      size="small"
+                      variant="sunken"
+                      corner="8"
                       key={entry.key}
                     >
                       <div className="flex items-center gap-2 px-2.5 py-1.5">

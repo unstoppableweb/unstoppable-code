@@ -58,6 +58,26 @@
 //                                  // deviceId is the relay device id a
 //                                  // desktop matches against its own
 //     },
+//     discord: {                   // Messaging apps → Discord (CAN-9007);
+//                                  // absent: not offered, read 404
+//       available: true, unavailableReason: null, installUrl: null,
+//       links: [...],              // { linkId, username, computer, status,
+//                                  //   attentionReason, linkedAt }
+//       computers: [...],          // as slack.computers
+//     },
+//     telegram: {                  // Messaging apps → Telegram (CAN-9005);
+//                                  // absent: not offered, read 404
+//       available: true, unavailableReason: null, botUsername,
+//       links: [...],              // { linkId, accountName, computer,
+//                                  //   status, attentionReason, linkedAt }
+//       computers: [...],          // as for Slack
+//     },
+//     webhook: {                   // Messaging apps → Webhook (CAN-9006);
+//                                  // absent: not offered, read 404
+//       tokens: [...],             // { tokenId, name, computer, lastUsedAt,
+//                                  //   createdAt }
+//       computers: [...],          // as slack.computers
+//     },
 //     viewer: { id?, name?, email? },
 //     incomingInvitations: [...],  // { id, organization, role, invitedByName, createdAt, expiresAt }
 //     organizations: [...],        // defaultHostedSettingsOrganizations() shape
@@ -319,12 +339,36 @@ function initialState(config, scenario) {
     incomingInvitations,
     aiGatewayEnabled: config.aiGatewayEnabled === true,
     delegationEnabled: config.delegationEnabled === true,
+    webhook: config.webhook
+      ? {
+          tokens: clone(config.webhook.tokens ?? []),
+          computers: clone(config.webhook.computers ?? []),
+        }
+      : null,
     slack: config.slack
       ? {
           available: config.slack.available !== false,
           unavailableReason: config.slack.unavailableReason ?? null,
           links: clone(config.slack.links ?? []),
           computers: clone(config.slack.computers ?? []),
+        }
+      : null,
+    discord: config.discord
+      ? {
+          available: config.discord.available !== false,
+          unavailableReason: config.discord.unavailableReason ?? null,
+          installUrl: config.discord.installUrl ?? null,
+          links: clone(config.discord.links ?? []),
+          computers: clone(config.discord.computers ?? []),
+        }
+      : null,
+    telegram: config.telegram
+      ? {
+          available: config.telegram.available !== false,
+          unavailableReason: config.telegram.unavailableReason ?? null,
+          botUsername: config.telegram.botUsername ?? 'UnstoppableBot',
+          links: clone(config.telegram.links ?? []),
+          computers: clone(config.telegram.computers ?? []),
         }
       : null,
     delegation: {
@@ -648,6 +692,32 @@ function slackLinkFor(ctx, match) {
   return link;
 }
 
+/** The viewer's Discord link named by the path, or a 404 already sent. */
+function discordLinkFor(ctx, match) {
+  const linkId = decodeURIComponent(match[1]);
+  const link = ctx.state.discord?.links.find(
+    (candidate) => candidate.linkId === linkId,
+  );
+  if (!link) {
+    respond(ctx, 404, { error: 'Not found' });
+    return null;
+  }
+  return link;
+}
+
+/** The viewer's Telegram link named by the path, or a 404 already sent. */
+function telegramLinkFor(ctx, match) {
+  const linkId = decodeURIComponent(match[1]);
+  const link = ctx.state.telegram?.links.find(
+    (candidate) => candidate.linkId === linkId,
+  );
+  if (!link) {
+    respond(ctx, 404, { error: 'Not found' });
+    return null;
+  }
+  return link;
+}
+
 function editableOrgFor(ctx, match) {
   const org = orgFor(ctx, match);
   if (org === null) return null;
@@ -954,6 +1024,216 @@ const OPERATION_ROUTES = [
           ? { ok: true, intent: 'mock-slack-connect-intent-0000000000000000' }
           : { ok: false, reason: 'computer_not_paired' },
       );
+    },
+  },
+
+  /* Messaging apps → Discord (CAN-9007) ---------------------------------- */
+  {
+    operation: 'account.discord.link.read',
+    method: 'GET',
+    path: /^\/api\/v1\/settings\/discord-links$/,
+    handle(ctx) {
+      if (!ctx.state.discord) return respond(ctx, 404, { error: 'Not found' });
+      respond(ctx, 200, clone(ctx.state.discord));
+    },
+  },
+  {
+    operation: 'account.discord.link.start',
+    method: 'POST',
+    path: /^\/api\/v1\/settings\/discord-links\/start$/,
+    handle(ctx) {
+      if (!ctx.state.discord) return respond(ctx, 404, { error: 'Not found' });
+      const remoteId = isRecord(ctx.body) ? ctx.body.remoteId : undefined;
+      const paired = ctx.state.discord.computers.some(
+        (computer) => computer.remoteId === remoteId,
+      );
+      respond(
+        ctx,
+        200,
+        paired
+          ? {
+              ok: true,
+              authorizeUrl:
+                'https://discord.com/oauth2/authorize?client_id=0&response_type=code&scope=identify&state=mock',
+            }
+          : { ok: false, reason: 'computer_not_paired' },
+      );
+    },
+  },
+  {
+    operation: 'account.discord.link.remove',
+    method: 'DELETE',
+    path: /^\/api\/v1\/settings\/discord-links\/([^/]+)$/,
+    handle(ctx, match) {
+      const link = discordLinkFor(ctx, match);
+      if (link === null) return;
+      ctx.state.discord.links = ctx.state.discord.links.filter(
+        (candidate) => candidate !== link,
+      );
+      respond(ctx, 200, { ok: true });
+    },
+  },
+  {
+    operation: 'account.discord.link.pause',
+    method: 'PUT',
+    path: /^\/api\/v1\/settings\/discord-links\/([^/]+)\/paused$/,
+    handle(ctx, match) {
+      const link = discordLinkFor(ctx, match);
+      if (link === null) return;
+      const paused = isRecord(ctx.body) && ctx.body.paused === true;
+      if (link.status !== 'needs_attention')
+        link.status = paused ? 'paused' : 'active';
+      respond(ctx, 200, { ok: true });
+    },
+  },
+  {
+    operation: 'account.discord.link.move',
+    method: 'PATCH',
+    path: /^\/api\/v1\/settings\/discord-links\/([^/]+)$/,
+    handle(ctx, match) {
+      const link = discordLinkFor(ctx, match);
+      if (link === null) return;
+      const remoteId = isRecord(ctx.body) ? ctx.body.remoteId : undefined;
+      const computer = ctx.state.discord.computers.find(
+        (candidate) => candidate.remoteId === remoteId,
+      );
+      if (!computer)
+        return respond(ctx, 200, { ok: false, reason: 'computer_not_paired' });
+      link.computer = clone(computer);
+      respond(ctx, 200, { ok: true });
+    },
+  },
+
+  /* Messaging apps → Telegram (CAN-9005) ------------------------------- */
+  {
+    operation: 'account.telegram.link.read',
+    method: 'GET',
+    path: /^\/api\/v1\/settings\/telegram-links$/,
+    handle(ctx) {
+      if (!ctx.state.telegram) return respond(ctx, 404, { error: 'Not found' });
+      respond(ctx, 200, clone(ctx.state.telegram));
+    },
+  },
+  {
+    operation: 'account.telegram.link.start',
+    method: 'POST',
+    path: /^\/api\/v1\/settings\/telegram-links\/starts$/,
+    handle(ctx) {
+      if (!ctx.state.telegram) return respond(ctx, 404, { error: 'Not found' });
+      const remoteId = isRecord(ctx.body) ? ctx.body.remoteId : undefined;
+      const paired = ctx.state.telegram.computers.some(
+        (computer) => computer.remoteId === remoteId,
+      );
+      respond(
+        ctx,
+        200,
+        paired
+          ? {
+              ok: true,
+              url: `https://t.me/${ctx.state.telegram.botUsername}?start=mock-telegram-token-000000000000000000000`,
+              expiresAt: new Date(Date.now() + 10 * 60_000).toISOString(),
+            }
+          : { ok: false, reason: 'computer_not_paired' },
+      );
+    },
+  },
+  {
+    operation: 'account.telegram.link.remove',
+    method: 'DELETE',
+    path: /^\/api\/v1\/settings\/telegram-links\/([^/]+)$/,
+    handle(ctx, match) {
+      const link = telegramLinkFor(ctx, match);
+      if (link === null) return;
+      ctx.state.telegram.links = ctx.state.telegram.links.filter(
+        (candidate) => candidate !== link,
+      );
+      respond(ctx, 200, { ok: true });
+    },
+  },
+  {
+    operation: 'account.telegram.link.move',
+    method: 'PATCH',
+    path: /^\/api\/v1\/settings\/telegram-links\/([^/]+)$/,
+    handle(ctx, match) {
+      const link = telegramLinkFor(ctx, match);
+      if (link === null) return;
+      const remoteId = isRecord(ctx.body) ? ctx.body.remoteId : undefined;
+      const computer = ctx.state.telegram.computers.find(
+        (candidate) => candidate.remoteId === remoteId,
+      );
+      if (!computer)
+        return respond(ctx, 200, { ok: false, reason: 'computer_not_paired' });
+      link.computer = clone(computer);
+      respond(ctx, 200, { ok: true });
+    },
+  },
+  {
+    operation: 'account.telegram.link.pause',
+    method: 'PUT',
+    path: /^\/api\/v1\/settings\/telegram-links\/([^/]+)\/paused$/,
+    handle(ctx, match) {
+      const link = telegramLinkFor(ctx, match);
+      if (link === null) return;
+      const paused = isRecord(ctx.body) && ctx.body.paused === true;
+      link.status = paused ? 'paused' : 'active';
+      respond(ctx, 200, { ok: true });
+    },
+  },
+  /* Messaging apps → Webhook tokens (CAN-9006) --------------------------- */
+  {
+    operation: 'account.webhook.tokens.read',
+    method: 'GET',
+    path: /^\/api\/v1\/settings\/webhook-tokens$/,
+    handle(ctx) {
+      if (!ctx.state.webhook) return respond(ctx, 404, { error: 'Not found' });
+      respond(ctx, 200, clone(ctx.state.webhook));
+    },
+  },
+  {
+    operation: 'account.webhook.tokens.create',
+    method: 'POST',
+    path: /^\/api\/v1\/settings\/webhook-tokens$/,
+    handle(ctx) {
+      if (!ctx.state.webhook) return respond(ctx, 404, { error: 'Not found' });
+      const name = isRecord(ctx.body) ? ctx.body.name : undefined;
+      const remoteId = isRecord(ctx.body) ? ctx.body.remoteId : undefined;
+      const computer = ctx.state.webhook.computers.find(
+        (candidate) => candidate.remoteId === remoteId,
+      );
+      if (typeof name !== 'string' || name.trim() === '')
+        return respond(ctx, 400, { error: 'Name is required' });
+      if (!computer)
+        return respond(ctx, 200, { ok: false, reason: 'computer_not_paired' });
+      const token = {
+        tokenId: `0000000${ctx.state.webhook.tokens.length + 1}-0000-4000-8000-000000000000`,
+        name: name.trim(),
+        computer: clone(computer),
+        lastUsedAt: null,
+        createdAt: new Date().toISOString(),
+      };
+      ctx.state.webhook.tokens.unshift(token);
+      // A fixed fake value: never a real token.
+      respond(ctx, 200, {
+        ok: true,
+        token: clone(token),
+        secret: `cwh_${'MOCKxTOKENxNOTxREAL'.padEnd(43, 'x')}`,
+      });
+    },
+  },
+  {
+    operation: 'account.webhook.tokens.revoke',
+    method: 'DELETE',
+    path: /^\/api\/v1\/settings\/webhook-tokens\/([^/]+)$/,
+    handle(ctx, match) {
+      const tokenId = decodeURIComponent(match[1]);
+      const before = ctx.state.webhook?.tokens.length ?? 0;
+      if (ctx.state.webhook)
+        ctx.state.webhook.tokens = ctx.state.webhook.tokens.filter(
+          (token) => token.tokenId !== tokenId,
+        );
+      if ((ctx.state.webhook?.tokens.length ?? 0) === before)
+        return respond(ctx, 404, { error: 'Not found' });
+      respond(ctx, 200, { ok: true });
     },
   },
 

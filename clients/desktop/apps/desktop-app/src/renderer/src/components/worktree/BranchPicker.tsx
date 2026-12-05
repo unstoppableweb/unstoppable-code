@@ -387,7 +387,7 @@ export function BranchPicker({
   };
 
   return (
-    <Surface variant="product-preview" className="w-full">
+    <Surface variant="elevated" corner="16" className="w-full">
       {view === 'list' && (
         <>
           {/* Search input */}

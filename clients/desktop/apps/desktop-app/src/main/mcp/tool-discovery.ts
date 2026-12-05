@@ -39,6 +39,7 @@ import {
   recordMcpServerHealth,
 } from './connection-status';
 import {
+  fetchPinnedHttpDeleteResponse,
   fetchPinnedHttpResponse,
   type PinnedHttpAddress,
 } from './pinned-http-fetch';
@@ -72,6 +73,7 @@ const MCP_SUPPORTED_PROTOCOL_VERSIONS = new Set([
   '2024-11-05',
 ]);
 const MCP_MAX_REDIRECTS = 5;
+const MCP_SESSION_CLOSE_TIMEOUT_MS = 1_000;
 const PRIVATE_NETWORKS = new BlockList();
 const LOOPBACK_NETWORKS = new BlockList();
 LOOPBACK_NETWORKS.addSubnet('127.0.0.0', 8, 'ipv4');
@@ -175,6 +177,8 @@ export async function writeMcpToolsCacheEntry(
   serverId: string,
   configId: string,
   entry: McpServerToolsCacheEntry,
+  isCurrent?: () => Promise<boolean>,
+  canPublish?: () => boolean,
 ): Promise<void> {
   const mutation = toolsCacheMutationQueue.then(async () => {
     const cache = await readMcpToolsCache();
@@ -185,7 +189,7 @@ export async function writeMcpToolsCacheEntry(
         ? { sourceFingerprint: entry.sourceFingerprint }
         : {}),
     };
-    await writeMcpToolsCache(cache);
+    await writeMcpToolsCache(cache, isCurrent, canPublish);
   });
   // A failed write must reject its caller without poisoning later mutations.
   toolsCacheMutationQueue = mutation.catch(() => undefined);
@@ -355,13 +359,27 @@ async function readJsonRpcMessage(
   }
 }
 
+function requestDeadline(
+  timeoutMs: number,
+  caller?: AbortSignal,
+): { signal: AbortSignal; clear: () => void } {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  return {
+    signal: caller
+      ? AbortSignal.any([caller, controller.signal])
+      : controller.signal,
+    clear: () => clearTimeout(timer),
+  };
+}
+
 async function sendInitializedNotification(
   url: string,
   headers: Record<string, string>,
   safeTarget: SafeHttpTarget,
+  caller?: AbortSignal,
 ): Promise<void> {
-  const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 10_000);
+  const deadline = requestDeadline(10_000, caller);
   try {
     const response = await fetchWithSafeRedirects(
       url,
@@ -371,7 +389,7 @@ async function sendInitializedNotification(
         method: 'notifications/initialized',
         params: {},
       },
-      controller.signal,
+      deadline.signal,
       'tools',
       safeTarget,
     );
@@ -393,7 +411,7 @@ async function sendInitializedNotification(
       'tools',
     );
   } finally {
-    clearTimeout(timeout);
+    deadline.clear();
   }
 }
 
@@ -401,7 +419,6 @@ interface JsonRpcHttpResult {
   ok: boolean;
   status: number;
   statusText: string;
-  sessionId: string | null;
   message: Record<string, unknown> | null;
   responseBytes: number;
   safeTarget: SafeHttpTarget;
@@ -522,12 +539,32 @@ export async function fetchWithSafeRedirects(
   phase: 'initialize' | 'tools',
   safeTarget?: SafeHttpTarget,
 ): Promise<Response> {
+  const { response } = await fetchWithSafeRedirectEndpoint(
+    url,
+    headers,
+    body,
+    signal,
+    phase,
+    safeTarget,
+  );
+  return response;
+}
+
+async function fetchWithSafeRedirectEndpoint(
+  url: string,
+  headers: Record<string, string>,
+  body: Record<string, unknown>,
+  signal: AbortSignal,
+  phase: 'initialize' | 'tools',
+  safeTarget?: SafeHttpTarget,
+): Promise<{ response: Response; endpoint: URL }> {
   const target =
     safeTarget ?? (await resolveSafeHttpTarget(url, phase, signal));
   let requestUrl = target.url;
   let redirects = 0;
   const encodedBody = JSON.stringify(body);
   while (true) {
+    signal.throwIfAborted();
     noteMcpEgressHost(requestUrl);
     const response = await fetchPinnedHttpResponse(
       requestUrl,
@@ -536,10 +573,11 @@ export async function fetchWithSafeRedirects(
       encodedBody,
       signal,
     );
-    if (!isRedirectStatus(response.status)) return response;
+    if (!isRedirectStatus(response.status))
+      return { response, endpoint: requestUrl };
     const location = response.headers.get('location');
     await response.body?.cancel().catch(() => undefined);
-    if (!location) return response;
+    if (!location) return { response, endpoint: requestUrl };
     if (redirects >= MCP_MAX_REDIRECTS) {
       throw new McpToolDiscoveryError(
         `MCP redirect limit of ${String(MCP_MAX_REDIRECTS)} exceeded`,
@@ -573,6 +611,31 @@ export async function fetchWithSafeRedirects(
   }
 }
 
+async function closeDiscoverySession(
+  target: SafeHttpTarget,
+  endpoint: URL,
+  headers: Record<string, string>,
+): Promise<void> {
+  const deadline = requestDeadline(MCP_SESSION_CLOSE_TIMEOUT_MS);
+  try {
+    const cleanupHeaders = new Headers(headers);
+    cleanupHeaders.delete('content-length');
+    cleanupHeaders.delete('transfer-encoding');
+    noteMcpEgressHost(endpoint);
+    const response = await fetchPinnedHttpDeleteResponse(
+      endpoint,
+      target.addresses,
+      Object.fromEntries(cleanupHeaders),
+      deadline.signal,
+    );
+    await response.body?.cancel();
+  } catch {
+    return;
+  } finally {
+    deadline.clear();
+  }
+}
+
 /**
  * POST one JSON-RPC request and read its response (plain JSON or SSE). The
  * timeout bounds the whole exchange, including the body read, because SSE
@@ -584,25 +647,27 @@ async function requestJsonRpc(
   body: Record<string, unknown>,
   timeoutMs: number,
   phase: 'initialize' | 'tools',
+  caller?: AbortSignal,
   safeTarget?: SafeHttpTarget,
+  onSession?: (target: SafeHttpTarget, endpoint: URL, id: string) => void,
 ): Promise<JsonRpcHttpResult> {
-  const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), timeoutMs);
+  const deadline = requestDeadline(timeoutMs, caller);
   try {
     let response: Response;
+    let endpoint: URL;
     let target: SafeHttpTarget;
     try {
       target =
         safeTarget ??
-        (await resolveSafeHttpTarget(url, phase, controller.signal));
-      response = await fetchWithSafeRedirects(
+        (await resolveSafeHttpTarget(url, phase, deadline.signal));
+      ({ response, endpoint } = await fetchWithSafeRedirectEndpoint(
         url,
         headers,
         body,
-        controller.signal,
+        deadline.signal,
         phase,
         target,
-      );
+      ));
     } catch (error) {
       if (error instanceof McpToolDiscoveryError) throw error;
       const message = error instanceof Error ? error.message : 'Unknown error';
@@ -618,30 +683,36 @@ async function requestJsonRpc(
         ok: false,
         status: response.status,
         statusText: response.statusText,
-        sessionId: response.headers.get('mcp-session-id'),
         message: null,
         responseBytes: 0,
         safeTarget: target,
       };
     }
-    const rpcMessage = await readJsonRpcMessage(response, phase);
-    return {
-      ok: true,
-      status: response.status,
-      statusText: response.statusText,
-      sessionId: response.headers.get('mcp-session-id'),
-      message: rpcMessage.message,
-      responseBytes: rpcMessage.bytesRead,
-      safeTarget: target,
-    };
+    const sessionId = response.headers.get('mcp-session-id');
+    try {
+      if (sessionId) onSession?.(target, endpoint, sessionId);
+      const rpcMessage = await readJsonRpcMessage(response, phase);
+      return {
+        ok: true,
+        status: response.status,
+        statusText: response.statusText,
+        message: rpcMessage.message,
+        responseBytes: rpcMessage.bytesRead,
+        safeTarget: target,
+      };
+    } catch (error) {
+      await response.body?.cancel().catch(() => undefined);
+      throw error;
+    }
   } finally {
-    clearTimeout(timeout);
+    deadline.clear();
   }
 }
 
 /** Initialize an HTTP MCP endpoint and return its advertised tool names. */
 export async function discoverHttpTools(
   definition: McpServerDefinitionData,
+  signal?: AbortSignal,
 ): Promise<string[]> {
   if (!definition.url) {
     throw new McpToolDiscoveryError(
@@ -655,83 +726,96 @@ export async function discoverHttpTools(
     Accept: MCP_ACCEPT_HEADER,
     ...(definition.headers ?? {}),
   };
-  const init = await requestJsonRpc(
-    definition.url,
-    headers,
-    initializeBody(),
-    30_000,
-    'initialize',
-  );
-  const safeTarget = init.safeTarget;
-  if (!init.ok) {
-    throw new McpToolDiscoveryError(
-      `HTTP ${String(init.status)}: ${init.statusText}`,
-      init.status === 401 || init.status === 403 ? 'auth' : 'http',
-      'initialize',
-      init.status,
-    );
-  }
-  const initData = init.message ?? {};
-  if (initData.error) {
-    const rpcError = initData.error;
-    throw new McpToolDiscoveryError(
-      isRecord(rpcError) && typeof rpcError.message === 'string'
-        ? rpcError.message
-        : JSON.stringify(rpcError),
-      'rpc',
-      'initialize',
-    );
-  }
-  if (!isRecord(initData.result)) {
-    throw new McpToolDiscoveryError(
-      'Invalid MCP initialize response — missing result field',
-      'invalid',
-      'initialize',
-    );
-  }
-
-  const negotiatedProtocolVersion = initData.result.protocolVersion;
-  if (
-    typeof negotiatedProtocolVersion !== 'string' ||
-    !MCP_SUPPORTED_PROTOCOL_VERSIONS.has(negotiatedProtocolVersion)
-  ) {
-    throw new McpToolDiscoveryError(
-      'MCP server returned an unsupported protocol version',
-      'invalid',
-      'initialize',
-    );
-  }
-
-  const sessionId = init.sessionId;
-  const sessionHeaders = {
-    ...headers,
-    'MCP-Protocol-Version': negotiatedProtocolVersion,
-    ...(sessionId ? { 'mcp-session-id': sessionId } : {}),
-  };
   const url = definition.url;
-  await sendInitializedNotification(url, sessionHeaders, safeTarget);
-  return listMcpToolNames(async (request, timeoutMs) => {
-    const toolsResult = await requestJsonRpc(
+  const negotiatedHeaders = new Headers(headers);
+  negotiatedHeaders.delete('MCP-Protocol-Version');
+  let closeSession: (() => Promise<void>) | undefined;
+  try {
+    const init = await requestJsonRpc(
       url,
-      sessionHeaders,
-      request,
-      timeoutMs,
-      'tools',
-      safeTarget,
+      headers,
+      initializeBody(),
+      30_000,
+      'initialize',
+      signal,
+      undefined,
+      (target, endpoint, id) => {
+        negotiatedHeaders.set('mcp-session-id', id);
+        closeSession = (): Promise<void> =>
+          closeDiscoverySession(
+            target,
+            endpoint,
+            Object.fromEntries(negotiatedHeaders),
+          );
+      },
     );
-    if (!toolsResult.ok) {
+    const safeTarget = init.safeTarget;
+    if (!init.ok) {
       throw new McpToolDiscoveryError(
-        `HTTP ${String(toolsResult.status)}`,
-        'tools-http',
-        'tools',
-        toolsResult.status,
+        `HTTP ${String(init.status)}: ${init.statusText}`,
+        init.status === 401 || init.status === 403 ? 'auth' : 'http',
+        'initialize',
+        init.status,
       );
     }
-    return {
-      message: toolsResult.message,
-      responseBytes: toolsResult.responseBytes,
-    };
-  }, MCP_DISCOVERY_MAX_RESPONSE_BYTES);
+    const initData = init.message ?? {};
+    if (initData.error) {
+      const rpcError = initData.error;
+      throw new McpToolDiscoveryError(
+        isRecord(rpcError) && typeof rpcError.message === 'string'
+          ? rpcError.message
+          : JSON.stringify(rpcError),
+        'rpc',
+        'initialize',
+      );
+    }
+    if (!isRecord(initData.result)) {
+      throw new McpToolDiscoveryError(
+        'Invalid MCP initialize response — missing result field',
+        'invalid',
+        'initialize',
+      );
+    }
+    const negotiatedProtocolVersion = initData.result.protocolVersion;
+    if (
+      typeof negotiatedProtocolVersion !== 'string' ||
+      !MCP_SUPPORTED_PROTOCOL_VERSIONS.has(negotiatedProtocolVersion)
+    ) {
+      throw new McpToolDiscoveryError(
+        'MCP server returned an unsupported protocol version',
+        'invalid',
+        'initialize',
+      );
+    }
+    negotiatedHeaders.set('MCP-Protocol-Version', negotiatedProtocolVersion);
+    const sessionHeaders = Object.fromEntries(negotiatedHeaders);
+    await sendInitializedNotification(url, sessionHeaders, safeTarget, signal);
+    return await listMcpToolNames(async (request, timeoutMs) => {
+      const toolsResult = await requestJsonRpc(
+        url,
+        sessionHeaders,
+        request,
+        timeoutMs,
+        'tools',
+        signal,
+        safeTarget,
+      );
+      if (!toolsResult.ok) {
+        throw new McpToolDiscoveryError(
+          `HTTP ${String(toolsResult.status)}`,
+          'tools-http',
+          'tools',
+          toolsResult.status,
+        );
+      }
+      return {
+        message: toolsResult.message,
+        responseBytes: toolsResult.responseBytes,
+      };
+    }, MCP_DISCOVERY_MAX_RESPONSE_BYTES);
+  } finally {
+    await closeSession?.();
+  }
 }
 
 async function readServer(serverId: string): Promise<McpServerFile> {
@@ -754,7 +838,15 @@ async function readServer(serverId: string): Promise<McpServerFile> {
 export async function withStoredOAuthAuthorization(
   definition: McpServerDefinitionData,
   config: McpServerConfigData,
+  observeRevision?: (
+    revision: string,
+    hasBearer: boolean,
+    expiresAt?: string,
+  ) => void,
+  signal?: AbortSignal,
+  options?: { preserveMismatchedBinding?: boolean },
 ): Promise<McpServerDefinitionData> {
+  signal?.throwIfAborted();
   if (
     definition.url === undefined ||
     new URL(definition.url).protocol !== 'https:'
@@ -764,23 +856,28 @@ export async function withStoredOAuthAuthorization(
   if (config.authToken) {
     return definition;
   }
-  const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 10_000);
+  const deadline = requestDeadline(10_000, signal);
   let accessToken: string | null;
   try {
     accessToken = await getValidMcpAccessToken(
       definition,
       config,
-      controller.signal,
+      deadline.signal,
+      observeRevision,
+      options,
     );
   } finally {
-    clearTimeout(timeout);
+    deadline.clear();
   }
   if (!accessToken) return definition;
   return {
     ...definition,
     headers: {
-      ...(definition.headers ?? {}),
+      ...Object.fromEntries(
+        Object.entries(definition.headers ?? {}).filter(
+          ([name]) => name.toLowerCase() !== 'authorization',
+        ),
+      ),
       Authorization: `Bearer ${accessToken}`,
     },
   };

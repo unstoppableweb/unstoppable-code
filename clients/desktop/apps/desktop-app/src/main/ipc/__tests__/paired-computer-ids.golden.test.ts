@@ -20,6 +20,8 @@ import {
 } from '../../../shared/paired-computer-target';
 import { IPC_CHANNELS } from '@canopy/desktop-shared/types';
 import { onIpcMessage, registerIpcHandler } from '../register';
+import type { WorkspaceContext } from '@canopy/protocol/workspace-context';
+import { setWorkflowScopeOwnerSourcesForTesting } from '../../pipeline-editor/workflow-scope-access';
 
 type Invoke = (event: unknown, ...args: unknown[]) => unknown;
 type Listen = (event: unknown, ...args: unknown[]) => void;
@@ -402,5 +404,76 @@ describe('main refuses paired computer ids (CAN-8065)', () => {
         }),
       ).resolves.toBe('served');
     }
+  });
+});
+
+// CAN-8244 phase 01f1: every IPC handler serves a request that names a
+// workflow assistant scope only for the scope's pinned owner, checked before
+// the handler runs and again before its result is returned.
+describe('workflow assistant scope requests', () => {
+  const SCOPE = 'wf-2b3c4d5e-6f70-4812-93a4-b5c6d7e8f901';
+  let selected: WorkspaceContext;
+  let lookups: number;
+
+  beforeEach(() => {
+    selected = { kind: 'personal' };
+    lookups = 0;
+    setWorkflowScopeOwnerSourcesForTesting({
+      pinnedOwner: () => {
+        lookups += 1;
+        return Promise.resolve({
+          kind: 'organization',
+          organizationId: '3f9a1c2e-5b7d-4e8f-a1b2-c3d4e5f60718',
+        });
+      },
+      selectedOwner: () => Promise.resolve(selected),
+    });
+  });
+
+  afterEach(() => setWorkflowScopeOwnerSourcesForTesting(null));
+
+  it('runs a handler for a workflow scope only while its pinned owner is selected', async () => {
+    const calls: unknown[] = [];
+    let switchDuringHandler = false;
+    registerIpcHandler('test:workflow-scope', (_event, request: unknown) => {
+      calls.push(request);
+      if (switchDuringHandler) selected = { kind: 'personal' };
+      return 'org-a-chat-data';
+    });
+    const request = { projectId: 'pipeline-editor', worktreeId: SCOPE };
+    await expect(invoke('test:workflow-scope', request)).rejects.toThrow(
+      'external.state_changed',
+    );
+    expect(calls).toEqual([]);
+
+    selected = {
+      kind: 'organization',
+      organizationId: '3f9a1c2e-5b7d-4e8f-a1b2-c3d4e5f60718',
+    };
+    await expect(invoke('test:workflow-scope', request)).resolves.toBe(
+      'org-a-chat-data',
+    );
+
+    // An owner switch while the handler runs returns nothing.
+    switchDuringHandler = true;
+    await expect(invoke('test:workflow-scope', request)).rejects.toThrow(
+      'external.state_changed',
+    );
+
+    // Any other scope is served without a lookup.
+    lookups = 0;
+    await expect(
+      invoke('test:workflow-scope', {
+        projectId: 'pipeline-editor',
+        worktreeId: 'pipeline-editor',
+      }),
+    ).resolves.toBe('org-a-chat-data');
+    await expect(
+      invoke('test:workflow-scope', {
+        projectId: 'code-ws',
+        worktreeId: SCOPE,
+      }),
+    ).resolves.toBe('org-a-chat-data');
+    expect(lookups).toBe(0);
   });
 });

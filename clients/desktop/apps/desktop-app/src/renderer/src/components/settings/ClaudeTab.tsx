@@ -42,7 +42,7 @@ import {
 } from './SettingsLayout';
 
 const SAVE_FAILED = "Couldn't save Claude settings.";
-const TERMINAL_SIGN_IN_REQUIRED = 'Sign in to Claude to use Terminal or Auto.';
+const TERMINAL_SIGN_IN_REQUIRED = 'Log in to Claude to use Terminal or Auto.';
 const TURN_LIMIT_INVALID =
   'Enter a whole number from 1 to 9,999, or leave it empty for no limit.';
 

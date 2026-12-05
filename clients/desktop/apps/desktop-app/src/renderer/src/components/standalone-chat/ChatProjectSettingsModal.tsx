@@ -623,7 +623,7 @@ export function ChatProjectSettingsModal({
               )}
             </FormField>
 
-            <Surface variant="group">
+            <Surface variant="subtle">
               <div className="flex flex-col px-3 py-3 gap-1">
                 <div className="text-xs font-medium fg-secondary">Created</div>
                 <div className="text-s fg-primary">

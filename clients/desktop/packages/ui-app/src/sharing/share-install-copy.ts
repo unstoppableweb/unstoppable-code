@@ -467,9 +467,9 @@ export function shareLandingErrorCopy(
     case 'not-found':
       return "This share isn't available. It may no longer exist, or you may not have access.";
     case 'sign-in-required':
-      return `Sign in to open this ${noun}.`;
+      return `Log in to open this ${noun}.`;
     case 'not-a-member':
-      return `This account doesn't have access to this ${noun}. Try signing in with another account.`;
+      return `This account doesn't have access to this ${noun}. Try logging in with another account.`;
     case 'client-upgrade-required':
       // Never offer a YAML-only fallback here: the share is packaged, and
       // installing the definition alone would be an incomplete install
@@ -520,7 +520,7 @@ export function shareLandingRecoveryActionLabel(
 ): string {
   switch (action) {
     case 'sign-in':
-      return 'Sign in';
+      return 'Log in';
     case 'switch-account':
       return 'Switch account';
     case 'retry':

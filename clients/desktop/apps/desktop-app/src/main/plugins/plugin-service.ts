@@ -191,6 +191,7 @@ import {
   scanCuratedMarketplace,
   type CuratedMarketplaceScanDeps,
 } from './curated-plugin-marketplace';
+import { isCuratedMarketplaceCopyRoot } from './curated-marketplace-copy';
 import { runClaudeCliProcessOffMain } from '../agents/claude-process-host-runner';
 import { withMarketplaceRefreshLock } from './marketplace-refresh-lock';
 import {
@@ -460,11 +461,25 @@ function getClaudeConfigDirectory(): string {
   );
 }
 
+export const CLAUDE_MARKETPLACE_IDENTITY_AMBIGUOUS_MESSAGE =
+  'Claude marketplace identity is ambiguous. Refresh the installed catalog before changing it.';
+
+/**
+ * Which Claude installs belong to one plugin row. When two rows register the
+ * install's marketplace name, the owner is unknown: a strict read (any read
+ * that plans a change to this row) throws. A listing read instead reports the
+ * row as `ambiguous` with no owned ids, so one unresolved row cannot fail the
+ * whole Customize read (CAN-9086). `enabled` then reflects the matching
+ * installs' flags for display only.
+ */
 export function readClaudeInstalledItemState(
   marketplace: InheritedPluginMarketplace,
   pluginName: string,
   marketplaces: readonly InheritedPluginMarketplace[],
-): { ids: string[]; enabled: boolean } {
+  options: { strict?: boolean } = {},
+): { ids: string[]; enabled: boolean; ambiguous?: true } {
+  const strict = options.strict !== false;
+  const ambiguousIds: string[] = [];
   const read = (file: string): unknown => {
     try {
       return JSON.parse(fs.readFileSync(file, 'utf8'));
@@ -510,12 +525,20 @@ export function readClaudeInstalledItemState(
       ).map((candidate) => candidate.id),
     );
     if (!owners.has(marketplace.id)) return [];
-    if (owners.size > 1)
-      throw new Error(
-        'Claude marketplace identity is ambiguous. Refresh the installed catalog before changing it.',
-      );
+    if (owners.size > 1) {
+      if (strict)
+        throw new Error(CLAUDE_MARKETPLACE_IDENTITY_AMBIGUOUS_MESSAGE);
+      ambiguousIds.push(id);
+      return [];
+    }
     return [id];
   });
+  if (ambiguousIds.length)
+    return {
+      ids: [],
+      enabled: [...ids, ...ambiguousIds].every((id) => flags[id] !== false),
+      ambiguous: true,
+    };
   return { ids, enabled: ids.every((id) => flags[id] !== false) };
 }
 
@@ -1762,6 +1785,29 @@ function isKnownMarketplaceEntryManagedRoot(
     marketplaceName,
     managedRoot,
     entry.installLocation,
+  );
+}
+
+/**
+ * True when a Claude registry entry under the curated marketplace name points
+ * at another app copy's curated marketplace (CAN-9086). App copies of one
+ * brand share Claude Code's registry and the curated name, so only one copy's
+ * root can hold the registration. That entry is the curated marketplace, so
+ * discovery folds it into the managed curated row, which then owns its
+ * installs, instead of listing a second, removable row that claims the same
+ * name. Removing that row would also break the other copy's registration.
+ * See `isCuratedMarketplaceCopyRoot` for what counts as a copy.
+ */
+async function isKnownMarketplaceEntryCuratedCopy(
+  marketplaceName: string,
+  entry: KnownMarketplaceEntry,
+): Promise<boolean> {
+  return (
+    marketplaceName === getCuratedPluginMarketplaceName() &&
+    (await isCuratedMarketplaceCopyRoot(entry.installLocation, {
+      marketplaceName,
+      ownRoot: getCuratedPluginsMarketplaceDir(),
+    }))
   );
 }
 
@@ -4311,7 +4357,8 @@ async function buildMarketplaces(
     const managedRoot = managedMarketplaceRootsByName.get(id);
     if (
       managedRoot !== undefined &&
-      isKnownMarketplaceEntryManagedRoot(id, managedRoot, entry)
+      (isKnownMarketplaceEntryManagedRoot(id, managedRoot, entry) ||
+        (await isKnownMarketplaceEntryCuratedCopy(id, entry)))
     ) {
       continue;
     }

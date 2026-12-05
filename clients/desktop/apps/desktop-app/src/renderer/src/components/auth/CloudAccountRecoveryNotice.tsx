@@ -60,7 +60,7 @@ export function CloudAccountRecoveryNotice({
         // `text-left` guards against the sign-in wall's centered column.
         className={`text-left ${className ?? ''}`}
         data-testid="cloud-account-recovery-notice"
-        title="Saved sign-in can't be read"
+        title="Saved login can't be read"
         actions={
           <NoticeButton
             variant="secondary"
@@ -70,20 +70,20 @@ export function CloudAccountRecoveryNotice({
             onClick={(): void => setConfirmOpen(true)}
             data-testid="cloud-account-recovery-reset"
           >
-            Reset saved sign-in
+            Reset saved login
           </NoticeButton>
         }
       >
         {/* The consequences of a reset live in the confirmation dialog,
             which repeats them word for word; the notice carries only the
             state and its likely cause. */}
-        Another copy of the app may have changed it. Reset it to sign in again.
+        Another copy of the app may have changed it. Reset it to log in again.
       </Notice>
       {confirmOpen && (
         <ConfirmDialog
-          title="Reset saved sign-in?"
-          message="Resetting keeps a local backup, removes downloaded shared-cloud data from this device, and you'll sign in again. Your cloud account isn't deleted."
-          confirmLabel="Reset saved sign-in"
+          title="Reset saved login?"
+          message="Resetting keeps a local backup, removes downloaded shared-cloud data from this device, and you'll log in again. Your cloud account isn't deleted."
+          confirmLabel="Reset saved login"
           busyLabel="Resetting…"
           busy={resetting}
           errorMessage={errorMessage}

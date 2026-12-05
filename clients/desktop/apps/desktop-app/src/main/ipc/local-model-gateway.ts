@@ -14,7 +14,7 @@ import {
 import {
   getLocalModelGatewayOrganizationId,
   LocalModelGatewayError,
-  readLocalModelGateway,
+  readLocalModelGatewaySnapshot,
   updateLocalModelGateway,
 } from '../lib/local-model-gateway-store';
 import {
@@ -54,7 +54,7 @@ export function registerLocalModelGatewayHandlers(): void {
     IPC_CHANNELS.localModelGatewayRead,
     async (): Promise<LocalModelGatewayState> => ({
       organizationId: await getLocalModelGatewayOrganizationId(),
-      gateway: await readLocalModelGateway(),
+      ...(await readLocalModelGatewaySnapshot()),
     }),
   );
 

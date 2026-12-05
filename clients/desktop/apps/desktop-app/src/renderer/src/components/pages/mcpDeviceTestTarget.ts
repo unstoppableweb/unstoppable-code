@@ -276,7 +276,7 @@ export type McpRowConnectEligibility =
 export const MCP_ROW_TEST_DISABLED_REASON =
   'Enable this server before testing its connection.';
 export const MCP_ROW_CONNECT_NEEDS_CONFIG_REASON =
-  'Add a configuration to sign in.';
+  'Add a configuration to log in.';
 
 /**
  * Whether the row's Test is offered, and for which target. A saved HTTP
@@ -351,6 +351,7 @@ export function mcpRowTestEligibility(
 export function mcpRowConnectEligibility(
   entry: UnifiedPluginEntry,
   readiness: McpRowConnectReadiness,
+  pairedWindow = false,
 ): McpRowConnectEligibility {
   const fallback = readiness.authDefault ?? DEFAULT_MCP_HTTP_AUTH_HANDLER;
   const resolved = mcpDeviceTargetOf(entry, readiness.servers, fallback);
@@ -395,7 +396,22 @@ export function mcpRowConnectEligibility(
       candidate.configId === target.configId,
   );
   if (detected === undefined) return loading;
+  if (pairedWindow && mcpKeyedRowConfigId(detected, target) !== undefined)
+    return { available: false, reason: MCP_MANAGEMENT_REASONS.desktopOnly };
   return { available: true, target, detected };
+}
+
+export function mcpKeyedRowConfigId(
+  server: DetectedMcpServerInfo,
+  target: McpTestTarget,
+): string | undefined {
+  return server.curatedKey &&
+    server.scope !== 'account' &&
+    server.enabled &&
+    server.type === 'http' &&
+    server.httpAuthHandler === 'canopy'
+    ? target.configId
+    : undefined;
 }
 
 /**

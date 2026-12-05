@@ -9,7 +9,7 @@ import {
   stat,
   truncate,
 } from 'node:fs/promises';
-import { dirname, join } from 'node:path';
+import { dirname, join, relative, sep } from 'node:path';
 import {
   PersistedToolOutputReferenceSchema,
   type PersistedToolOutputReference,
@@ -39,6 +39,19 @@ import {
   type DelegationTranscriptTarget,
 } from '../../delegation/transcript-port';
 import { assertTranscriptIdentity } from '../chat-transcript-artifacts';
+import {
+  chatDelegationFileRecord,
+  chatDelegationRegistryRecordCodec,
+  chatScopeRecordStoredLimit,
+  chatScopeSealingForTranscriptsRoot,
+  decodeChatScopeRecordText,
+  encodeChatScopeRecordText,
+  isChatScopeSecureStorageUnavailable,
+  sealedTranscriptLineLength,
+  type ChatScopeRecord,
+  type ChatScopeSealing,
+  type ChatTranscriptRowCodec,
+} from '../chat-scope-file-codec';
 import { fsyncDirectory } from '../directory-sync';
 import {
   delegationRegistryJsonFits,
@@ -53,8 +66,8 @@ import { DelegationRegistryOperationError } from './delegation-registry-error';
 
 const SEGMENT_ENTRY_LIMIT = 64;
 const MAX_METADATA_BYTES = 128 * 1024;
-const MAX_SEGMENT_BYTES =
-  SEGMENT_ENTRY_LIMIT * (DELEGATION_REGISTRY_MAX_ENTRY_BYTES + 1024);
+/** The longest segment line of record JSON, with its newline. */
+const MAX_RECORD_LINE_BYTES = DELEGATION_REGISTRY_MAX_ENTRY_BYTES + 1024;
 const EMPTY_DIGEST = createHash('sha256').update(Buffer.alloc(0)).digest('hex');
 const utf8 = new TextDecoder('utf-8', { fatal: true });
 
@@ -141,7 +154,149 @@ interface PendingOverlay {
   lastResultIndex?: number;
 }
 
-function isLocator(value: unknown): value is Locator {
+/**
+ * Where one scope's registries live, and how their bytes are stored. Every
+ * scope keeps its plaintext files except a sealed workflow scope (phase
+ * 01d3d): its segment lines are sealed one record at a time, bound to the
+ * segment file and their offset in it, and every other registry file is one
+ * whole-file record named by its path under `transcripts`. Offsets, lengths
+ * and the head's `currentSegmentBytes` count stored bytes; size limits apply
+ * to the record text, with stored sizes allowed the envelope overhead.
+ */
+interface RegistryStorage {
+  readonly root: string;
+  readonly sealing: ChatScopeSealing;
+  /** The longest stored segment line, with its newline. */
+  readonly lineLimit: number;
+  readonly segmentLimit: number;
+}
+
+function registryStorage(root: string): RegistryStorage {
+  const sealing = chatScopeSealingForTranscriptsRoot(root);
+  const lineLimit = sealing.sealed
+    ? sealedTranscriptLineLength(MAX_RECORD_LINE_BYTES - 1) + 1
+    : MAX_RECORD_LINE_BYTES;
+  return {
+    root,
+    sealing,
+    lineLimit,
+    segmentLimit: SEGMENT_ENTRY_LIMIT * lineLimit,
+  };
+}
+
+function registryRelativePath(storage: RegistryStorage, path: string): string {
+  return relative(storage.root, path).split(sep).join('/');
+}
+
+function metadataRecord(
+  storage: RegistryStorage,
+  path: string,
+): ChatScopeRecord {
+  return chatDelegationFileRecord(
+    storage.sealing,
+    registryRelativePath(storage, path),
+  );
+}
+
+/** A metadata value as the bytes to store: its JSON line, or an envelope of it. */
+function encodeMetadata(
+  storage: RegistryStorage,
+  path: string,
+  value: unknown,
+): Promise<Buffer> {
+  return encodeChatScopeRecordText(
+    metadataRecord(storage, path),
+    `${JSON.stringify(value)}\n`,
+  );
+}
+
+/** The record codec of segment `path`; `undefined` for an unsealed scope. */
+function segmentCodec(
+  storage: RegistryStorage,
+  chatId: string,
+  path: string,
+): ChatTranscriptRowCodec | undefined {
+  return chatDelegationRegistryRecordCodec(
+    storage.sealing,
+    chatId,
+    registryRelativePath(storage, path),
+  );
+}
+
+/**
+ * The record JSON of a sealed segment line, without its newline. A line that
+ * is blank, not canonical base64, or fails to authenticate where it lies is
+ * refused, never skipped.
+ */
+async function openSegmentLine(
+  codec: ChatTranscriptRowCodec,
+  offset: number,
+  line: Uint8Array,
+): Promise<string> {
+  let opened: Buffer;
+  try {
+    opened = await codec.open(offset, line);
+  } catch (error) {
+    if (isChatScopeSecureStorageUnavailable(error))
+      return fail('storage_failure', 'Workflow chat storage is unavailable');
+    return fail(
+      'corruption',
+      'Delegation registry record failed to authenticate',
+    );
+  }
+  try {
+    return utf8.decode(opened);
+  } catch {
+    return fail('corruption', 'Invalid delegation registry record UTF-8');
+  }
+}
+
+/** One complete segment line: its record JSON, and where it is stored. */
+interface SegmentLine {
+  readonly json: string;
+  readonly offset: number;
+  /** Stored bytes, with the newline. */
+  readonly length: number;
+}
+
+/** A plaintext segment's lines, from its text as each reader decodes it. */
+function* plaintextSegmentLines(text: string): Generator<SegmentLine> {
+  const lines = text.split('\n');
+  lines.pop();
+  let offset = 0;
+  for (const line of lines) {
+    const length = Buffer.byteLength(`${line}\n`, 'utf8');
+    yield { json: line, offset, length };
+    offset += length;
+  }
+}
+
+/**
+ * A sealed segment's lines, found in its stored bytes. Each line is
+ * authenticated as the exact bytes stored at its exact offset, never as
+ * decoded or re-encoded text: a decoder that strips a byte order mark or
+ * maps bytes back to the authenticated ones would accept bytes a direct
+ * read refuses. A line is authenticated only when the caller asks for it,
+ * so a caller stops at its committed head before reaching the uncommitted
+ * tail, which the next append truncates.
+ */
+async function* sealedSegmentLines(
+  codec: ChatTranscriptRowCodec,
+  bytes: Buffer,
+): AsyncGenerator<SegmentLine> {
+  for (
+    let offset = 0, end = bytes.indexOf(10);
+    end !== -1;
+    offset = end + 1, end = bytes.indexOf(10, offset)
+  )
+    yield {
+      json: await openSegmentLine(codec, offset, bytes.subarray(offset, end)),
+      offset,
+      length: end + 1 - offset,
+    };
+}
+
+function isLocator(value: unknown, storage: RegistryStorage): value is Locator {
   return (
     isRecord(value) &&
     exactKeys(value, ['version', 'sequence', 'segment', 'offset', 'length']) &&
@@ -153,8 +308,8 @@ function isLocator(value: unknown): value is Locator {
     value.sequence > 0 &&
     value.segment === Math.floor((value.sequence - 1) / SEGMENT_ENTRY_LIMIT) &&
     value.length > 0 &&
-    value.length <= DELEGATION_REGISTRY_MAX_ENTRY_BYTES + 1024 &&
-    value.offset + value.length <= MAX_SEGMENT_BYTES
+    value.length <= storage.lineLimit &&
+    value.offset + value.length <= storage.segmentLimit
   );
 }
 
@@ -684,6 +839,7 @@ function headMatchesOwner(
 function assertHead(
   value: unknown,
   identity: RegistryIdentity,
+  storage: RegistryStorage,
 ): asserts value is RegistryHead {
   if (
     !isRecord(value) ||
@@ -712,7 +868,7 @@ function assertHead(
         value.admissionCount !== 0 ||
         value.lastResultIndex !== undefined)) ||
     !isSafeCount(value.currentSegmentBytes) ||
-    value.currentSegmentBytes > MAX_SEGMENT_BYTES ||
+    value.currentSegmentBytes > storage.segmentLimit ||
     (value.highWater === 0 && value.currentSegmentBytes !== 0) ||
     (value.highWater > 0 && value.currentSegmentBytes === 0) ||
     (value.lastResultIndex !== undefined &&
@@ -769,16 +925,31 @@ async function writeRebuildable(path: string, bytes: Buffer): Promise<void> {
   }
 }
 
-async function readJson(path: string): Promise<unknown> {
+async function readJson(
+  storage: RegistryStorage,
+  path: string,
+): Promise<unknown> {
+  const record = metadataRecord(storage, path);
   try {
     const info = await stat(path);
-    if (info.size > MAX_METADATA_BYTES)
+    if (info.size > chatScopeRecordStoredLimit(record, MAX_METADATA_BYTES))
       fail('corruption', 'Registry metadata exceeds size limit');
-    const parsed: unknown = JSON.parse(utf8.decode(await readFile(path)));
+    const bytes = await readFile(path);
+    let text: string;
+    if (storage.sealing.sealed) {
+      // An authoritative head or manifest that fails to authenticate fails
+      // closed; a locator's caller rebuilds its index from the segments.
+      text = await decodeChatScopeRecordText(record, bytes);
+      if (Buffer.byteLength(text, 'utf8') > MAX_METADATA_BYTES)
+        fail('corruption', 'Registry metadata exceeds size limit');
+    } else text = utf8.decode(bytes);
+    const parsed: unknown = JSON.parse(text);
     return parsed;
   } catch (error) {
     if (isRecord(error) && error.code === 'ENOENT') return undefined;
     if (error instanceof DelegationRegistryOperationError) throw error;
+    if (isChatScopeSecureStorageUnavailable(error))
+      fail('storage_failure', 'Workflow chat storage is unavailable');
     fail('corruption', 'Invalid registry metadata');
   }
 }
@@ -864,11 +1035,14 @@ export class DelegationRegistryStore {
   private readonly replayLoads = new Map<string, Promise<void>>();
   private readonly indexed = new Map<string, true>();
   private readonly ephemeralIndexes = new Map<string, Map<string, Locator>>();
+  private readonly storage: RegistryStorage;
 
   public constructor(
     public readonly transcriptsRoot: string,
     private readonly options: DelegationRegistryStoreOptions = {},
-  ) {}
+  ) {
+    this.storage = registryStorage(transcriptsRoot);
+  }
 
   /** Drops every cached entry of a chat whose registry tree was removed. */
   public forgetChat(chatId: string): void {
@@ -910,7 +1084,7 @@ export class DelegationRegistryStore {
       return cached;
     }
     const directory = identityRoot(this.transcriptsRoot, identity);
-    const parsed = await readJson(join(directory, 'head.json'));
+    const parsed = await readJson(this.storage, join(directory, 'head.json'));
     if (parsed === undefined) {
       try {
         const names = await readdir(join(directory, 'segments'));
@@ -932,7 +1106,7 @@ export class DelegationRegistryStore {
       this.remember(key, initial);
       return initial;
     }
-    assertHead(parsed, identity);
+    assertHead(parsed, identity, this.storage);
     this.remember(key, parsed);
     return parsed;
   }
@@ -1293,11 +1467,15 @@ export class DelegationRegistryStore {
     const directory = identityRoot(this.transcriptsRoot, identity);
     let parsed: unknown;
     try {
-      parsed = await readJson(indexPath(directory, category, key));
+      parsed = await readJson(
+        this.storage,
+        indexPath(directory, category, key),
+      );
     } catch {
       parsed = undefined;
     }
-    if (isLocator(parsed) && parsed.sequence <= head.highWater) return parsed;
+    if (isLocator(parsed, this.storage) && parsed.sequence <= head.highWater)
+      return parsed;
     const memoryIndex = await this.readOnlyIndex(identity, head);
     return memoryIndex.get(`${category}:${key}`);
   }
@@ -1321,26 +1499,28 @@ export class DelegationRegistryStore {
       let resultOrdinal = 0;
       let generationOrdinal = 0;
       for (let segment = 0; expectedSequence <= head.highWater; segment += 1) {
-        const bytes = await readFile(segmentPath(directory, segment)).catch(
-          () => fail('corruption', 'Missing committed registry segment'),
+        const path = segmentPath(directory, segment);
+        const codec = segmentCodec(this.storage, identity.chatId, path);
+        const bytes = await readFile(path).catch(() =>
+          fail('corruption', 'Missing committed registry segment'),
         );
-        if (bytes.length > MAX_SEGMENT_BYTES)
+        if (bytes.length > this.storage.segmentLimit)
           fail('corruption', 'Registry segment exceeds bounded size');
-        let text: string;
-        try {
-          text = utf8.decode(bytes);
-        } catch {
-          return fail('corruption', 'Invalid registry segment UTF-8');
+        let lines: AsyncIterable<SegmentLine> | Iterable<SegmentLine>;
+        if (codec) lines = sealedSegmentLines(codec, bytes);
+        else {
+          let text: string;
+          try {
+            text = utf8.decode(bytes);
+          } catch {
+            return fail('corruption', 'Invalid registry segment UTF-8');
+          }
+          lines = plaintextSegmentLines(text);
         }
-        const lines = text.split('\n');
-        lines.pop();
-        let offset = 0;
-        for (const line of lines) {
-          if (expectedSequence > head.highWater) break;
-          const lineBytes = Buffer.from(`${line}\n`, 'utf8');
+        for await (const { json, offset, length } of lines) {
           let value: unknown;
           try {
-            value = JSON.parse(line);
+            value = JSON.parse(json);
           } catch {
             return fail(
               'corruption',
@@ -1362,7 +1542,7 @@ export class DelegationRegistryStore {
             sequence: expectedSequence,
             segment,
             offset,
-            length: lineBytes.length,
+            length,
           };
           const effect = value.effect;
           if (effect.kind === 'delegation-receipt') {
@@ -1408,7 +1588,9 @@ export class DelegationRegistryStore {
           }
           previousDigest = value.entriesSha256;
           expectedSequence += 1;
-          offset += lineBytes.length;
+          // Stop before the next line is read: bytes past the committed head
+          // are an uncommitted tail, never authenticated or parsed here.
+          if (expectedSequence > head.highWater) break;
         }
       }
       if (
@@ -1439,6 +1621,7 @@ export class DelegationRegistryStore {
   ): Promise<SegmentRecord> {
     const directory = identityRoot(this.transcriptsRoot, identity);
     const path = segmentPath(directory, locator.segment);
+    const codec = segmentCodec(this.storage, identity.chatId, path);
     let handle;
     try {
       handle = await open(path, 'r');
@@ -1455,9 +1638,13 @@ export class DelegationRegistryStore {
       );
       if (bytesRead !== locator.length || bytes[bytes.length - 1] !== 10)
         fail('corruption', 'Truncated delegation registry record');
+      const line = bytes.subarray(0, bytes.length - 1);
+      const json = codec
+        ? await openSegmentLine(codec, locator.offset, line)
+        : undefined;
       let parsed: unknown;
       try {
-        parsed = JSON.parse(utf8.decode(bytes.subarray(0, bytes.length - 1)));
+        parsed = JSON.parse(json ?? utf8.decode(line));
       } catch {
         return fail('corruption', 'Invalid delegation registry record JSON');
       }
@@ -1479,9 +1666,10 @@ export class DelegationRegistryStore {
     key: string,
     locator: Locator,
   ): Promise<void> {
+    const path = indexPath(directory, category, key);
     await writeRebuildable(
-      indexPath(directory, category, key),
-      Buffer.from(`${JSON.stringify(locator)}\n`, 'utf8'),
+      path,
+      await encodeMetadata(this.storage, path, locator),
     );
   }
 
@@ -1645,13 +1833,20 @@ export class DelegationRegistryStore {
         previousDigest,
         entriesSha256,
       };
-      const line = Buffer.from(`${canonicalDelegationJson(record)}\n`, 'utf8');
-      if (line.length > DELEGATION_REGISTRY_MAX_ENTRY_BYTES + 1024)
+      const json = canonicalDelegationJson(record);
+      let line = Buffer.from(`${json}\n`, 'utf8');
+      if (line.length > MAX_RECORD_LINE_BYTES)
         fail(
           'invalid_request',
           'Delegation registry record exceeds segment limit',
         );
       const offset = segmentBatch.offset + segmentBatch.length;
+      const codec = segmentCodec(
+        this.storage,
+        identity.chatId,
+        segmentPath(directory, segment),
+      );
+      if (codec) line = Buffer.from(`${await codec.seal(offset, json)}\n`);
       segmentBatch.chunks.push(line);
       segmentBatch.length += line.length;
       indexedEffects.push({
@@ -1690,11 +1885,13 @@ export class DelegationRegistryStore {
     // Segments never exist without a head: a crash before the final head
     // leaves high-water 0, and recovery replays the journal over it.
     const publishedHead = await this.loadHead(identity);
-    if (publishedHead.highWater === 0)
+    if (publishedHead.highWater === 0) {
+      const headPath = join(directory, 'head.json');
       await writeAtomic(
-        join(directory, 'head.json'),
-        Buffer.from(`${JSON.stringify(publishedHead)}\n`, 'utf8'),
+        headPath,
+        await encodeMetadata(this.storage, headPath, publishedHead),
       );
+    }
     await mkdirDurable(join(directory, 'segments'));
     let createdSegment = false;
     for (const [segment, batch] of Array.from(segmentChunks.entries())) {
@@ -1746,9 +1943,10 @@ export class DelegationRegistryStore {
     );
     const settled = await Promise.allSettled(
       staged.map(async ({ identity, directory, nextHead }) => {
+        const headPath = join(directory, 'head.json');
         await writeAtomic(
-          join(directory, 'head.json'),
-          Buffer.from(`${JSON.stringify(nextHead)}\n`, 'utf8'),
+          headPath,
+          await encodeMetadata(this.storage, headPath, nextHead),
         );
         this.remember(identityKey(identity), nextHead);
       }),
@@ -1841,7 +2039,7 @@ export class DelegationRegistryStore {
     }>,
   ): Promise<void> {
     const path = join(chatRoot(this.transcriptsRoot, chatId), 'manifest.json');
-    const value = await readJson(path);
+    const value = await readJson(this.storage, path);
     let previous = EMPTY_DIGEST;
     let revision = 0;
     if (value !== undefined) {
@@ -1869,10 +2067,7 @@ export class DelegationRegistryStore {
       revision: revision + effects.length,
       digest,
     };
-    await writeAtomic(
-      path,
-      Buffer.from(`${JSON.stringify(manifest)}\n`, 'utf8'),
-    );
+    await writeAtomic(path, await encodeMetadata(this.storage, path, manifest));
   }
 
   private async readByLocator(
@@ -1975,19 +2170,20 @@ export class DelegationRegistryStore {
     let resultsSeen = 0;
     let generationsSeen = 0;
     for (let segment = 0; expectedSequence <= head.highWater; segment += 1) {
-      const bytes = await readFile(segmentPath(directory, segment)).catch(() =>
+      const path = segmentPath(directory, segment);
+      const codec = segmentCodec(this.storage, identity.chatId, path);
+      const bytes = await readFile(path).catch(() =>
         fail('corruption', 'Missing delegation registry segment'),
       );
-      if (bytes.length > MAX_SEGMENT_BYTES)
+      if (bytes.length > this.storage.segmentLimit)
         fail('corruption', 'Registry segment exceeds bounded size');
-      const lines = bytes.toString('utf8').split('\n');
-      lines.pop();
-      let offset = 0;
-      for (const line of lines) {
-        const lineBytes = Buffer.from(`${line}\n`, 'utf8');
+      const lines = codec
+        ? sealedSegmentLines(codec, bytes)
+        : plaintextSegmentLines(bytes.toString('utf8'));
+      for await (const { json, offset, length } of lines) {
         let parsed: unknown;
         try {
-          parsed = JSON.parse(line);
+          parsed = JSON.parse(json);
         } catch {
           return fail('corruption', 'Invalid registry segment JSON');
         }
@@ -2004,7 +2200,7 @@ export class DelegationRegistryStore {
           sequence: expectedSequence,
           segment,
           offset,
-          length: lineBytes.length,
+          length,
         };
         await this.indexEffect(
           directory,
@@ -2018,7 +2214,7 @@ export class DelegationRegistryStore {
           generationsSeen += 1;
         previousDigest = nextDigest;
         expectedSequence += 1;
-        offset += lineBytes.length;
+        // As in `readOnlyIndex`: nothing past the committed head is read.
         if (expectedSequence > head.highWater) break;
       }
     }
@@ -2185,9 +2381,10 @@ export class DelegationRegistryStore {
   ): Promise<void> {
     const directory = identityRoot(this.transcriptsRoot, checkpoint.identity);
     await mkdir(directory, { recursive: true });
+    const path = join(directory, 'checkpoint.json');
     await writeAtomic(
-      join(directory, 'checkpoint.json'),
-      Buffer.from(`${JSON.stringify(checkpoint)}\n`, 'utf8'),
+      path,
+      await encodeMetadata(this.storage, path, checkpoint),
     );
   }
 
@@ -2635,6 +2832,7 @@ export async function* scanDelegationRegistryAnswerReferences(
   chatId: string,
 ): AsyncGenerator<PersistedToolOutputReference | null> {
   validateChatId(chatId);
+  const storage = registryStorage(transcriptsRoot);
   const root = chatRoot(transcriptsRoot, chatId);
   let delegationDirs: string[];
   try {
@@ -2646,7 +2844,7 @@ export async function* scanDelegationRegistryAnswerReferences(
   for (const name of delegationDirs) {
     if (!/^(?:receipts-)?[a-f0-9]{64}$/.test(name)) continue;
     const directory = join(root, name);
-    const headValue = await readJson(join(directory, 'head.json'));
+    const headValue = await readJson(storage, join(directory, 'head.json'));
     if (!isRecord(headValue))
       fail('corruption', 'Registry directory has no high-water identity');
     const identityValue = headValue.owner ?? headValue.identity;
@@ -2668,7 +2866,7 @@ export async function* scanDelegationRegistryAnswerReferences(
       };
     else return fail('corruption', 'Invalid registry directory identity');
     validateChatId(identity.chatId);
-    assertHead(headValue, identity);
+    assertHead(headValue, identity, storage);
     if (identity.chatId !== chatId || identityDigest(identity) !== name)
       fail('corruption', 'Registry directory identity mismatch');
     let previousDigest = EMPTY_DIGEST;
@@ -2678,24 +2876,27 @@ export async function* scanDelegationRegistryAnswerReferences(
       expectedSequence <= headValue.highWater;
       segment += 1
     ) {
+      const path = segmentPath(directory, segment);
+      const codec = segmentCodec(storage, chatId, path);
       let bytes: Buffer;
       try {
-        bytes = await readFile(segmentPath(directory, segment));
+        bytes = await readFile(path);
       } catch {
         return fail('corruption', 'Missing committed registry segment');
       }
-      if (
-        bytes.length >
-        SEGMENT_ENTRY_LIMIT * (DELEGATION_REGISTRY_MAX_ENTRY_BYTES + 1024)
-      )
+      if (bytes.length > storage.segmentLimit)
         fail('corruption', 'Registry segment exceeds bounded size');
       let offset = 0;
       while (expectedSequence <= headValue.highWater) {
         const newline = bytes.indexOf(10, offset);
         if (newline < 0) fail('corruption', 'Torn committed registry segment');
+        const line = bytes.subarray(offset, newline);
+        const json = codec
+          ? await openSegmentLine(codec, offset, line)
+          : undefined;
         let record: unknown;
         try {
-          record = JSON.parse(utf8.decode(bytes.subarray(offset, newline)));
+          record = JSON.parse(json ?? utf8.decode(line));
         } catch {
           return fail('corruption', 'Invalid committed registry record');
         }
@@ -2733,6 +2934,7 @@ export async function registrySnapshotDigest(
 ): Promise<string> {
   validateChatId(chatId);
   const value = await readJson(
+    registryStorage(transcriptsRoot),
     join(chatRoot(transcriptsRoot, chatId), 'manifest.json'),
   );
   if (value === undefined) return EMPTY_DIGEST;

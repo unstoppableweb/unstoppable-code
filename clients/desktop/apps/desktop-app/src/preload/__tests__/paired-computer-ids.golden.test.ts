@@ -440,3 +440,16 @@ describe('paired computer ids stay off local IPC (CAN-8065)', () => {
     expect(offenders).toEqual([]);
   });
 });
+
+describe('the device key source stays off the renderer bridge (CAN-8407)', () => {
+  it('exposes no bridge member that reaches the launcher key source', () => {
+    expect(loadErrors).toEqual([]);
+    const paths = members().map(([at]) => at);
+    expect(paths.length).toBeGreaterThan(0);
+    expect(
+      paths.filter((at) =>
+        /device-?key|exportSavedIdentity|migrationDeviceKey/i.test(at),
+      ),
+    ).toEqual([]);
+  });
+});

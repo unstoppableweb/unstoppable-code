@@ -72,7 +72,6 @@
   },
   "dictation": {
     "binaryName": "unstoppable-code-dictate",
-    "bundleId": "com.unstoppable.code.dictate",
     "displayName": "Unstoppable Code Dictate"
   },
   "web": {
@@ -113,28 +112,31 @@
       "copyrightHolder": "Unstoppable Domains Inc.",
       "footerLinkGroups": [
         {
-          "heading": "Products",
+          "heading": "Product",
           "links": [
             { "label": "Desktop app", "href": "/code" },
             { "label": "Mobile app", "href": "/products/mobile-app" },
-            { "label": "Work", "href": "/work" },
-            { "label": "Web agents", "href": "/chat" },
-            { "label": "Site builder", "href": "/products/ai-site-builder" },
-            { "label": "Download app", "href": "/download" }
+            { "label": "Download", "href": "/download" },
+            {
+              "label": "GitHub",
+              "href": "https://github.com/unstoppableweb/unstoppable-code"
+            },
+            {
+              "label": "Feedback",
+              "href": "https://feedback.unstoppabledomains.com"
+            },
+            {
+              "label": "Report a bug",
+              "href": "https://support.unstoppabledomains.com/support/tickets/new"
+            }
           ]
-        },
-        {
-          "heading": "Features",
-          "links": []
         },
         {
           "heading": "Company",
           "links": [
-            {
-              "label": "About",
-              "href": "/about"
-            },
+            { "label": "About", "href": "/about" },
             { "label": "Blog", "href": "/blog" },
+            { "label": "Changelog", "href": "/changelog" },
             {
               "label": "Partners",
               "href": "https://unstoppabledomains.com/partners/registration"
@@ -143,46 +145,58 @@
               "label": "Contact",
               "href": "mailto:support@unstoppabledomains.com"
             },
-            { "label": "Terms", "href": "/terms" },
-            { "label": "Privacy", "href": "/privacy" },
+            { "label": "Support", "href": "/support" }
+          ]
+        },
+        {
+          "heading": "Socials",
+          "links": [
+            { "label": "X.com", "href": "https://twitter.com/unstoppableweb" },
             {
-              "label": "Support",
-              "href": "/support"
+              "label": "YouTube",
+              "href": "https://www.youtube.com/c/UnstoppableDomains/featured"
+            },
+            {
+              "label": "LinkedIn",
+              "href": "https://www.linkedin.com/company/unstoppable-domains"
+            },
+            {
+              "label": "Instagram",
+              "href": "https://www.instagram.com/unstoppabledomains/"
+            },
+            {
+              "label": "Facebook",
+              "href": "https://www.facebook.com/unstoppableweb/"
+            },
+            {
+              "label": "TikTok",
+              "href": "https://www.tiktok.com/@unstoppableweb"
             }
           ]
         }
       ],
       "footerUtilityLinks": [
+        { "label": "Terms", "href": "/terms" },
+        { "label": "Privacy", "href": "/privacy" },
         {
-          "label": "Report a Bug",
-          "href": "https://support.unstoppabledomains.com/support/tickets/new"
-        },
-        {
-          "label": "Feedback",
-          "href": "https://feedback.unstoppabledomains.com"
-        },
-        {
-          "label": "Registrant Educational Information",
+          "label": "Registrant information",
           "href": "https://www.icann.org/resources/pages/benefits-2013-09-16-en"
         },
         {
-          "label": "Registrants Benefits and Responsibilities",
+          "label": "Registrant rights",
           "href": "https://www.icann.org/resources/pages/approved-with-specs-2013-09-17-en#registrant"
         },
         {
-          "label": "Submit Disclosure Request",
+          "label": "Disclosure requests",
           "href": "https://support.unstoppabledomains.com/support/solutions/articles/48001278851-request-for-disclosure-of-non-public-registrant-data"
         },
         {
-          "label": "Abuse",
+          "label": "Report abuse",
           "href": "https://support.unstoppabledomains.com/support/solutions/articles/48001279126-how-to-report-domain-abuse"
         }
       ],
       "socialLinks": [
-        {
-          "label": "X (Twitter)",
-          "href": "https://twitter.com/unstoppableweb"
-        },
+        { "label": "X.com", "href": "https://twitter.com/unstoppableweb" },
         {
           "label": "YouTube",
           "href": "https://www.youtube.com/c/UnstoppableDomains/featured"
@@ -208,14 +222,8 @@
           "href": "https://open.spotify.com/show/2ZlyOpkkprGKS5KODk1PSS"
         },
         { "label": "TikTok", "href": "https://www.tiktok.com/@unstoppableweb" },
-        {
-          "label": "GitHub",
-          "href": "https://github.com/unstoppabledomains"
-        },
-        {
-          "label": "Discord",
-          "href": "https://discord.gg/thU89YfnR"
-        }
+        { "label": "GitHub", "href": "https://github.com/unstoppabledomains" },
+        { "label": "Discord", "href": "https://discord.gg/thU89YfnR" }
       ],
       "sourceRepository": {
         "url": "https://github.com/unstoppableweb/unstoppable-code",
@@ -235,6 +243,8 @@
     "wordmarkSvg": "./wordmark.svg",
     "appIconPng": "./app-icon.png",
     "webIconPng": "./web-icon.png",
+    "faviconLightSvg": "./favicon-light.svg",
+    "faviconDarkSvg": "./favicon-dark.svg",
     "windowsIconIco": "./icon-full.ico",
     "linuxIconDir": "./icons",
     "macIconIcns": "./icon.icns"

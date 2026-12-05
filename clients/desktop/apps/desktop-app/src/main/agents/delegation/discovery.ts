@@ -405,7 +405,7 @@ export async function discoverManagedDelegationModels(
           authState: ready ? 'ready' : 'required',
           disabledReason: ready
             ? undefined
-            : 'Sign in to the selected provider before delegating.',
+            : 'Log in to the selected provider before delegating.',
         };
       } catch (error) {
         const capabilityError = delegationAgentCapabilityError(error);

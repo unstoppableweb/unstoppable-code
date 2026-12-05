@@ -57,7 +57,8 @@ export function KeyValueTable({
   // value column always wider than a short value.
   return (
     <Surface
-      variant="inset"
+      variant="sunken"
+      corner="8"
       className="@container overflow-hidden"
       data-testid="pipeline-key-value-table"
     >
@@ -66,28 +67,30 @@ export function KeyValueTable({
         return (
           <Surface
             key={key}
-            variant="metadata-row"
+            variant="section"
+            boundary="between-rows"
             padding="section-compact"
-            className="grid min-w-0 grid-cols-1 @xs:grid-cols-[minmax(120px,180px)_minmax(0,1fr)]"
             data-testid="pipeline-key-value-row"
           >
-            <Tooltip
-              replayBlock
-              label={key}
-              clamp={false}
-              disabled={!key}
-              className="min-w-0 max-w-full"
-              allowShrink
-            >
-              <span
-                tabIndex={0}
-                className="block truncate font-mono text-2xs fg-secondary"
+            <div className="grid min-w-0 grid-cols-1 gap-x-3 gap-y-0.5 text-s @xs:grid-cols-[minmax(120px,180px)_minmax(0,1fr)]">
+              <Tooltip
+                replayBlock
+                label={key}
+                clamp={false}
+                disabled={!key}
+                className="min-w-0 max-w-full"
+                allowShrink
               >
-                {key}
-              </span>
-            </Tooltip>
-            <div className="min-w-0 break-words font-mono text-2xs fg-primary/80">
-              {text}
+                <span
+                  tabIndex={0}
+                  className="block truncate font-mono text-2xs fg-secondary"
+                >
+                  {key}
+                </span>
+              </Tooltip>
+              <div className="min-w-0 break-words font-mono text-2xs fg-primary/80">
+                {text}
+              </div>
             </div>
           </Surface>
         );
@@ -174,7 +177,7 @@ export function ShellCommandContent({
       : templateRun;
 
   return (
-    <Surface variant="inset" className="overflow-hidden">
+    <Surface variant="sunken" corner="8" className="overflow-hidden">
       <Surface
         variant="section"
         boundary="bottom"
@@ -341,7 +344,7 @@ export function TimingSummaryCard({
   source?: PipelineTimingSource;
 }): JSX.Element {
   return (
-    <Surface variant="group" gap="inline" padding="compact">
+    <Surface variant="subtle" gap="inline" padding="compact">
       <div className="text-2xs font-medium fg-secondary">{title}</div>
       <TimingSummaryGrid
         identity={identity}

@@ -55,7 +55,7 @@ export function cloudSyncProblem(
   }
   const items = waitingItems(status.pendingCount);
   if (cloudConnected === false) {
-    return { message: `Sign in to sync${items}.`, fix: 'sign-in' };
+    return { message: `Log in to sync${items}.`, fix: 'sign-in' };
   }
   if (status.lastError === 'upload-failed') {
     return { message: `Couldn't sync${items}.`, fix: 'try-again' };

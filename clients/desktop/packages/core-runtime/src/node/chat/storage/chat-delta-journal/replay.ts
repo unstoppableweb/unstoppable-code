@@ -23,6 +23,7 @@ import {
   effectRowsWithFinality,
   scanDeltaJournalFrames,
   type DeltaJournalCommitRecord,
+  type DeltaJournalFrame,
   type DeltaJournalSegmentRecord,
   type DeltaJournalTornTail,
   type DeltaJournalV2CommitRecord,
@@ -34,6 +35,12 @@ import {
   IndexDeltaMismatchError,
   restoreTranscriptDescriptors,
 } from './index-delta';
+import {
+  chatIndexRecord,
+  chatScopeSealingForDirectory,
+  decodeChatScopeRecordText,
+  openChatJournalFrame,
+} from '../chat-scope-file-codec';
 
 /** The version 2 index contract, injected to keep this module acyclic. */
 export type AssertChatStorageIndexes = (
@@ -146,8 +153,25 @@ export async function readDeltaJournal(
   if (!selected) return integrity('Scope has no selected delta journal');
   const bytes = await readOptional(join(directory, selected));
   if (!bytes) return integrity('Delta journal is missing');
-  const scan = scanDeltaJournalFrames(bytes);
-  const [first, ...rest] = scan.frames;
+  const sealing = chatScopeSealingForDirectory(directory, scopeId);
+  const openPayload = (frame: DeltaJournalFrame): Promise<Buffer> =>
+    openChatJournalFrame(sealing, frame.offset, frame.payload);
+  const scan = sealing.sealed
+    ? await scanDeltaJournalFrames(bytes, openPayload)
+    : await scanDeltaJournalFrames(bytes);
+  // A sealed frame's checksum and digest stay those of its stored bytes;
+  // only its payload is opened for decoding.
+  const frames = sealing.sealed
+    ? await Promise.all(
+        scan.frames.map(
+          async (frame): Promise<DeltaJournalFrame> => ({
+            ...frame,
+            payload: await openPayload(frame),
+          }),
+        ),
+      )
+    : scan.frames;
+  const [first, ...rest] = frames;
   if (!first) return integrity('Delta journal has no segment header');
   const segment =
     selected === DELTA_JOURNAL_FILE_NAME
@@ -203,9 +227,9 @@ function isMarker(value: unknown): value is DeltaCheckpointMarker {
   );
 }
 
-function parseJson(bytes: Buffer, what: string): unknown {
+function parseJson(text: string, what: string): unknown {
   try {
-    return JSON.parse(bytes.toString('utf8'));
+    return JSON.parse(text);
   } catch (error) {
     return integrity(`${what} is not valid JSON`, error);
   }
@@ -213,12 +237,22 @@ function parseJson(bytes: Buffer, what: string): unknown {
 
 export async function readCheckpointMarker(
   directory: string,
+  scopeId: string,
 ): Promise<DeltaCheckpointMarker | undefined> {
   const bytes = await readOptional(
     join(directory, DELTA_CHECKPOINT_MARKER_NAME),
   );
   if (!bytes) return undefined;
-  const value = parseJson(bytes, 'Delta checkpoint marker');
+  const value = parseJson(
+    await decodeChatScopeRecordText(
+      chatIndexRecord(
+        chatScopeSealingForDirectory(directory, scopeId),
+        DELTA_CHECKPOINT_MARKER_NAME,
+      ),
+      bytes,
+    ),
+    'Delta checkpoint marker',
+  );
   if (!isMarker(value)) return integrity('Invalid delta checkpoint marker');
   return value;
 }
@@ -229,9 +263,10 @@ export async function readCheckpointMarker(
  */
 export async function readCheckpointState(
   directory: string,
+  scopeId: string,
   assertIndexes: AssertChatStorageIndexes,
 ): Promise<DeltaCheckpointState> {
-  const marker = await readCheckpointMarker(directory);
+  const marker = await readCheckpointMarker(directory, scopeId);
   const values: unknown[] = [];
   for (const name of DELTA_INDEX_FILE_NAMES) {
     const staged =
@@ -241,7 +276,18 @@ export async function readCheckpointState(
           )
         : undefined;
     const bytes = staged ?? (await readFile(join(directory, name)));
-    values.push(parseJson(bytes, name));
+    values.push(
+      parseJson(
+        await decodeChatScopeRecordText(
+          chatIndexRecord(
+            chatScopeSealingForDirectory(directory, scopeId),
+            name,
+          ),
+          bytes,
+        ),
+        name,
+      ),
+    );
   }
   const [live, archive, recovery] = values;
   const indexes = { live, archive, recovery };

@@ -35,6 +35,8 @@ export interface QueuedMessageComposerEditorOptions {
   composerTab: ActiveComposerView | null;
   /** Allow the editor to add, change or remove a one-time schedule. */
   scheduleEnabled?: boolean;
+  /** Offer Files and folders and Plugins in the queued message's editor. */
+  pickersEnabled?: boolean;
 }
 
 /**
@@ -56,6 +58,7 @@ export function useQueuedMessageComposerEditor({
   onSaveEditScheduledMessage,
   composerTab,
   scheduleEnabled = false,
+  pickersEnabled = true,
 }: QueuedMessageComposerEditorOptions): ReactElement | null {
   const getQueuedMessageKey = useQueuedMessageKey();
 
@@ -79,6 +82,7 @@ export function useQueuedMessageComposerEditor({
         onCancel={onCancelEditQueuedMessage}
         onSave={onSaveEditQueuedMessage}
         scheduleEnabled={scheduleEnabled}
+        pickersEnabled={pickersEnabled}
       />
     );
   }

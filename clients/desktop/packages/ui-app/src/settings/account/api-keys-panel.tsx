@@ -338,8 +338,8 @@ export function ApiKeysManager(): JSX.Element {
         >
           <FormField label={createdToken.userApiKey.name}>
             <Surface
-              variant="card"
-              size="small"
+              variant="base"
+              corner="8"
               className="overflow-hidden"
               aria-live="polite"
             >

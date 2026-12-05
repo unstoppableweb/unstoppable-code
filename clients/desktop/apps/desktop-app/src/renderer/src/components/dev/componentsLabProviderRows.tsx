@@ -46,9 +46,9 @@ const DOT_STATES: readonly {
   caption: string;
 }[] = [
   { tone: 'connected', label: 'Connected', caption: 'connected' },
-  { tone: 'failed', label: 'Sign-in failed', caption: 'failed' },
+  { tone: 'failed', label: 'Login failed', caption: 'failed' },
   { tone: 'limited', label: 'At usage limit', caption: 'limited' },
-  { tone: 'pending', label: 'Signing in', caption: 'pending' },
+  { tone: 'pending', label: 'Logging in', caption: 'pending' },
   { tone: 'idle', label: 'Stopped', caption: 'idle' },
   { tone: 'signed-out', label: 'Not connected', caption: 'signed-out' },
 ];
@@ -511,8 +511,7 @@ const SCENARIOS: readonly {
     },
   },
   {
-    label:
-      'Web: subscriptions need the desktop app, a guest buys after sign-in',
+    label: 'Web: subscriptions need the desktop app, a guest buys after login',
     input: {
       current: 'credits',
       condition: 'out_of_credits',

@@ -171,7 +171,7 @@ export function WorkspaceHealthIssuesBlock({
   }
   return (
     <>
-      <Surface variant="group" padding="default">
+      <Surface variant="subtle" padding="default">
         <div className="flex flex-col gap-2 text-s">
           <Stack gap="item">
             <Stack gap="tight">

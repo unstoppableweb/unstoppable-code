@@ -14,6 +14,8 @@ import { CanopyOperationError } from '@canopy/core-runtime';
 import {
   pipelineDefinitionError,
   pipelineDefinitionOwnerKey,
+  pipelineDefinitionReplayKey,
+  pipelineDefinitionRequestFingerprint,
   PipelineDefinitionSourceError,
 } from '@canopy/core-runtime/node/pipeline';
 import {
@@ -70,6 +72,24 @@ import {
   setUserPipelineAgentAuthorIfCurrent,
 } from '../pipelines/pipeline-local-metadata-store';
 import { withRequiredUserPipelineMarker } from '../pipelines/pipeline-local-metadata-store';
+import {
+  withPipelineImportBoundaryContext,
+  withPipelineUpsertBoundaryContext,
+  type PipelineImportBoundaryContext,
+  type PipelineUpsertBoundaryContext,
+} from '../pipelines/core-pipeline-definition-sources';
+import {
+  getPipelineUpsertIntentStore,
+  recoverPendingPipelineUpsertIntents,
+  type PipelineUpsertRecoveryOutcome,
+} from '../pipelines/pipeline-upsert-intents';
+import {
+  listUnresolvedCommittedImportReceipts,
+  recoverInterruptedPipelineInstalls,
+  resumeCommittedImportIntent,
+  settleLiveCommittedImportIntent,
+} from '../pipelines/pipeline-install-intents';
+import { logMainProcessWarn } from '../lib/main-process-logging';
 import type {
   WorkflowProvenanceAuthor,
   WorkflowProvenanceLog,
@@ -588,6 +608,10 @@ export interface UserPipelineWrite {
    * (CAN-7507); the caller still records it after the save.
    */
   owner?: PendingDefinitionOwnerSource;
+  /** Caller-supplied idempotency key for keyed save recovery (CAN-8244). */
+  idempotencyKey?: string;
+  /** Draft workflow key when saving a workflow editor draft (CAN-8244). */
+  draftKey?: string;
 }
 
 /** The message a legacy caller showed for a failed read or write. */
@@ -666,7 +690,7 @@ export async function saveUserPipeline(
       success: false,
       error: 'Raw pipeline document does not match parsed pipeline content.',
     };
-  const idempotencyKey = randomUUID();
+  const idempotencyKey = write.idempotencyKey ?? randomUUID();
   const params: PipelineDefinitionUpsertParams = {
     definitionId: write.id ?? null,
     ...(write.createId !== undefined && { createId: write.createId }),
@@ -681,16 +705,42 @@ export async function saveUserPipeline(
     document: write.rawContent ?? { pipeline: write.content },
     _meta: { idempotencyKey },
   };
+  const hasKeyedUpsertBoundary =
+    write.idempotencyKey !== undefined || write.draftKey !== undefined;
+  const resolvedOwner = hasKeyedUpsertBoundary
+    ? (marker?.owner ??
+      (typeof write.owner === 'function'
+        ? (await write.owner())?.owner
+        : write.owner?.owner))
+    : undefined;
+  const upsertBoundary: PipelineUpsertBoundaryContext | undefined =
+    hasKeyedUpsertBoundary
+      ? {
+          callerKey: pipelineDefinitionReplayKey(caller, idempotencyKey),
+          idempotencyKey,
+          requestFingerprint: pipelineDefinitionRequestFingerprint(params),
+          ...(write.draftKey === undefined ? {} : { draftKey: write.draftKey }),
+          ...(resolvedOwner === undefined ? {} : { owner: resolvedOwner }),
+          ...(write.enabled === undefined
+            ? {}
+            : { desiredEnabled: write.enabled }),
+        }
+      : undefined;
   try {
     const { definition } = await sendDefinitionWrite(
       'upsert',
       idempotencyKey,
-      () =>
-        getDesktopCanopyRuntime().instruction(
-          'core.pipeline.definition.upsert',
-          params,
-          { caller, metadata: { idempotencyKey } },
-        ),
+      () => {
+        const dispatch = (): Promise<PipelineDefinitionUpsertResult> =>
+          getDesktopCanopyRuntime().instruction(
+            'core.pipeline.definition.upsert',
+            params,
+            { caller, metadata: { idempotencyKey } },
+          );
+        return upsertBoundary
+          ? withPipelineUpsertBoundaryContext(upsertBoundary, dispatch)
+          : dispatch();
+      },
       (route, options) => route.upsert(params, options),
       { marker, owner: write.id === undefined ? write.owner : undefined },
       {
@@ -699,6 +749,23 @@ export async function saveUserPipeline(
         saved: ({ definition }): PipelineDefinition => definition,
       },
     );
+    if (upsertBoundary?.intentWritten) {
+      const receiptStored =
+        getDesktopCanopyRuntime().pipelineDefinitionReplays.isReceiptStored(
+          'core.pipeline.definition.upsert',
+          upsertBoundary.callerKey,
+        );
+      if (receiptStored) {
+        await getPipelineUpsertIntentStore()
+          .removeIntent(upsertBoundary.callerKey)
+          .catch(() => undefined);
+      } else {
+        logMainProcessWarn(
+          '[pipelines] Replay receipt not durable after workflow upsert; retaining sealed upsert intent for recovery',
+          { callerKey: upsertBoundary.callerKey },
+        );
+      }
+    }
     void republishPipelineSchedules(definition.definitionId);
     return {
       success: true,
@@ -754,6 +821,10 @@ export interface RemotePipelineImport {
   definitionId?: string;
   /** Who owns the installed pipeline, recorded before a routed import commits. */
   owner?: PendingDefinitionOwnerSource;
+  /** Caller-supplied idempotency key for keyed import recovery (CAN-8244). */
+  idempotencyKey?: string;
+  /** Draft workflow key when importing a shared workflow into a draft (CAN-8244). */
+  draftKey?: string;
 }
 
 /**
@@ -766,7 +837,7 @@ export async function importRemotePipeline(
   input: RemotePipelineImport,
   caller: CanopyCallerDescriptor = PIPELINE_DEFINITION_DESKTOP_CALLER,
 ): Promise<PipelineInfo> {
-  const idempotencyKey = randomUUID();
+  const idempotencyKey = input.idempotencyKey ?? randomUUID();
   const params: PipelineDefinitionImportParams = {
     remoteDefinitionId: input.remoteDefinitionId,
     targetScope: {},
@@ -777,19 +848,101 @@ export async function importRemotePipeline(
       : { definitionId: input.definitionId }),
     _meta: { idempotencyKey },
   };
+  const hasImportReceipt =
+    input.idempotencyKey !== undefined || input.draftKey !== undefined;
+  const resolvedImportOwner =
+    typeof input.owner === 'function'
+      ? hasImportReceipt || input.remoteDefinitionId.startsWith('shared:')
+        ? (await input.owner())?.owner
+        : undefined
+      : input.owner?.owner;
+  const importBoundary: PipelineImportBoundaryContext | undefined =
+    resolvedImportOwner !== undefined || hasImportReceipt
+      ? {
+          ...(resolvedImportOwner === undefined
+            ? {}
+            : { owner: resolvedImportOwner }),
+          ...(hasImportReceipt
+            ? {
+                receipt: {
+                  callerKey: pipelineDefinitionReplayKey(
+                    caller,
+                    idempotencyKey,
+                  ),
+                  createIdempotencyKey: idempotencyKey,
+                  requestFingerprint:
+                    pipelineDefinitionRequestFingerprint(params),
+                  ...(input.draftKey === undefined
+                    ? {}
+                    : { draftKey: input.draftKey }),
+                },
+              }
+            : {}),
+        }
+      : undefined;
   const { definition } = await sendDefinitionWrite(
     'import',
     idempotencyKey,
-    () =>
-      getDesktopCanopyRuntime().instruction(
-        'core.pipeline.definition.import',
-        params,
-        { caller, metadata: { idempotencyKey } },
-      ),
+    () => {
+      const dispatch = (): Promise<PipelineDefinitionImportResult> =>
+        getDesktopCanopyRuntime().instruction(
+          'core.pipeline.definition.import',
+          params,
+          { caller, metadata: { idempotencyKey } },
+        );
+      return importBoundary
+        ? withPipelineImportBoundaryContext(importBoundary, dispatch)
+        : dispatch();
+    },
     (route, options) => route.import(params, options),
     { owner: input.owner },
   );
+  if (importBoundary?.committedIntentId !== undefined) {
+    const receiptStored =
+      importBoundary.receipt !== undefined &&
+      getDesktopCanopyRuntime().pipelineDefinitionReplays.isReceiptStored(
+        'core.pipeline.definition.import',
+        importBoundary.receipt.callerKey,
+      );
+    if (receiptStored) {
+      await settleLiveCommittedImportIntent(
+        importBoundary.committedIntentId,
+      ).catch((error: unknown) => {
+        logMainProcessWarn(
+          '[pipelines] Deferred committed import receipt finalization failed; retained for recovery',
+          error,
+        );
+      });
+    } else {
+      logMainProcessWarn(
+        '[pipelines] Replay receipt not durable after shared import; retaining version-7 intent for recovery',
+        { intentId: importBoundary.committedIntentId },
+      );
+    }
+  }
   return savedPipelineInfo(definition, parsePipelineText(definition.document));
+}
+
+/**
+ * Recovers pending install-journal intents (including version-7 sealed import
+ * receipts) and sealed `pipeline-upsert-intents-v1` save intents before a
+ * workflow draft retry evaluates its state (CAN-8244 phase 01h3).
+ */
+export async function recoverWorkflowSaveBoundaryIntents(): Promise<{
+  readonly upsertOutcomes: readonly PipelineUpsertRecoveryOutcome[];
+  readonly unresolvedImportCount: number;
+}> {
+  await recoverInterruptedPipelineInstalls();
+  for (const unresolved of listUnresolvedCommittedImportReceipts()) {
+    await resumeCommittedImportIntent(unresolved.intentId).catch(
+      () => undefined,
+    );
+  }
+  const upsertOutcomes = await recoverPendingPipelineUpsertIntents();
+  return {
+    upsertOutcomes,
+    unresolvedImportCount: listUnresolvedCommittedImportReceipts().length,
+  };
 }
 
 /** Deletes a user pipeline through core, with the store's effects. */

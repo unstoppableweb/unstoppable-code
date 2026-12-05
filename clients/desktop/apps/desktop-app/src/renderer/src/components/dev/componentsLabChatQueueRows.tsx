@@ -30,7 +30,7 @@ const SHOT = `data:image/svg+xml;utf8,${encodeURIComponent(
 )}`;
 
 const LONG_TEXT =
-  'Rework the sign-in flow so the session token refreshes in the background, keeps the current draft, and never shows the expired banner while a request is still in flight';
+  'Rework the login flow so the session token refreshes in the background, keeps the current draft, and never shows the expired banner while a request is still in flight';
 
 const ALL_HELD_SETTINGS: readonly SettingsHeldChange[] = [
   'model',
@@ -61,7 +61,8 @@ function RowList({
 }): JSX.Element {
   return (
     <Surface
-      variant={drawer ? 'inset' : 'group'}
+      variant={drawer ? 'sunken' : 'subtle'}
+      corner={drawer ? '8' : '12'}
       role="list"
       className="w-full min-w-0"
     >
@@ -572,7 +573,7 @@ function BubbleFrame({
   return (
     <div className="w-full min-w-0 max-w-md pr-2 pt-2">
       <div className="group relative">
-        <Surface variant="group" padding="section-compact">
+        <Surface variant="subtle" padding="section-compact">
           <span className="text-s fg-primary">{MESSAGE}</span>
         </Surface>
         <div className={revealed ? '[&>div]:opacity-100' : undefined}>
@@ -632,7 +633,7 @@ export function QueuedMessageActionsSpecimen(): JSX.Element {
             </BubbleFrame>
           </SpecimenCell>
           <SpecimenCell label="Nothing to show: no callbacks, renders nothing">
-            <Surface variant="group" size="small" className="w-full">
+            <Surface variant="subtle" corner="8" className="w-full">
               <div className="min-h-7 px-2 py-1 text-2xs fg-tertiary">
                 <QueuedMessageActions placement="corner" />
                 (empty)

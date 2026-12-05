@@ -236,7 +236,7 @@ export function JobList({
             <DragOverlay>
               {activeStep ? (
                 <div className="opacity-80">
-                  <Surface variant="raised" size="small">
+                  <Surface variant="elevated" corner="8">
                     <PipelineStepRow
                       name={activeStep.name ?? activeStep.id ?? 'Step'}
                       kind={stepKind(activeStep)}

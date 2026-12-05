@@ -9,7 +9,7 @@ import {
   rm,
   stat,
 } from 'node:fs/promises';
-import { join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { TextDecoder } from 'node:util';
 import {
   clampVisualHeight,
@@ -20,6 +20,16 @@ import {
 } from '@canopy/agent-transcript/lib/visual-ref';
 import { isErrnoException, isRecord } from './type-guards';
 import { fsyncDirectory } from './fsync-directory';
+import {
+  chatIndexRecord,
+  chatScopeRecordStoredLimit,
+  chatScopeSealingForDirectory,
+  decodeChatScopeRecordBytes,
+  encodeChatScopeRecordText,
+  isChatScopeRecordRejected,
+  type ChatScopeRecord,
+  type ChatScopeSealing,
+} from './chat-scope-file-codec';
 import {
   SHOW_VISUAL_TOOL_KEY,
   VISUAL_STAGING_RETENTION_MS,
@@ -39,6 +49,24 @@ const UTF8_DECODER = new TextDecoder('utf-8', {
 
 export interface VisualStagingOptions {
   now?: () => number;
+}
+
+/**
+ * Bytes a reader can trust from a staged file: the file itself for every
+ * other scope, the opened envelope for a sealed one. A sealed file that fails
+ * to authenticate is `undefined`, unreadable like a torn plaintext one;
+ * unavailable secure storage throws.
+ */
+async function openStagedBytes(
+  record: ChatScopeRecord,
+  bytes: Buffer,
+): Promise<Buffer | undefined> {
+  try {
+    return await decodeChatScopeRecordBytes(record, bytes);
+  } catch (error) {
+    if (isChatScopeRecordRejected(error)) return undefined;
+    throw error;
+  }
 }
 
 function isWellFormedUtf16(value: string): boolean {
@@ -159,12 +187,28 @@ async function pathExists(path: string): Promise<boolean> {
 export class VisualStagingStoreImpl implements VisualStagingStore {
   private readonly ids = new Set<string>();
   private readonly now: () => number;
+  /**
+   * A workflow assistant scope's staged visuals are sealed (phase 01d4): each
+   * HTML file and sidecar is one envelope whose AAD names its file,
+   * `visual-staging/<visualId>.html` or `.json`, under the scope id.
+   */
+  private readonly sealing: ChatScopeSealing;
 
+  /** `directory` is a scope directory's `visual-staging`. */
   public constructor(
     private readonly directory: string,
     options: VisualStagingOptions = {},
   ) {
     this.now = options.now ?? Date.now;
+    const scopeDirectory = dirname(directory);
+    this.sealing = chatScopeSealingForDirectory(
+      scopeDirectory,
+      basename(scopeDirectory),
+    );
+  }
+
+  private record(name: string): ChatScopeRecord {
+    return chatIndexRecord(this.sealing, `visual-staging/${name}`);
   }
 
   private htmlPath(visualId: string): string {
@@ -178,11 +222,19 @@ export class VisualStagingStoreImpl implements VisualStagingStore {
   private async readSidecar(
     visualId: string,
   ): Promise<VisualStagingSidecar | undefined> {
+    const record = this.record(`${visualId}.json`);
     try {
       const info = await stat(this.sidecarPath(visualId));
-      if (!info.isFile() || info.size > MAX_SIDECAR_BYTES) return undefined;
-      const bytes = await readFile(this.sidecarPath(visualId));
-      if (bytes.length > MAX_SIDECAR_BYTES) return undefined;
+      if (
+        !info.isFile() ||
+        info.size > chatScopeRecordStoredLimit(record, MAX_SIDECAR_BYTES)
+      )
+        return undefined;
+      const bytes = await openStagedBytes(
+        record,
+        await readFile(this.sidecarPath(visualId)),
+      );
+      if (!bytes || bytes.length > MAX_SIDECAR_BYTES) return undefined;
       const parsed: unknown = JSON.parse(UTF8_DECODER.decode(bytes));
       return isValidSidecar(parsed, visualId) ? parsed : undefined;
     } catch (error) {
@@ -291,10 +343,23 @@ export class VisualStagingStoreImpl implements VisualStagingStore {
       throw new Error('Visual id has an invalid staging sidecar');
 
     await rm(this.htmlPath(document.visualId), { force: true });
-    await this.writeAtomic(this.htmlPath(document.visualId), htmlBytes);
+    await this.writeAtomic(
+      this.htmlPath(document.visualId),
+      this.sealing.sealed
+        ? await encodeChatScopeRecordText(
+            this.record(`${document.visualId}.html`),
+            document.html,
+          )
+        : htmlBytes,
+    );
     await this.writeAtomic(
       this.sidecarPath(document.visualId),
-      sidecarBytes,
+      this.sealing.sealed
+        ? await encodeChatScopeRecordText(
+            this.record(`${document.visualId}.json`),
+            JSON.stringify(sidecar),
+          )
+        : sidecarBytes,
       () => {
         this.ids.add(document.visualId);
       },
@@ -310,8 +375,12 @@ export class VisualStagingStoreImpl implements VisualStagingStore {
     const sidecar = await this.readSidecar(visualId);
     if (!sidecar || sidecar.chatId !== chatId) return undefined;
     try {
-      const bytes = await readFile(this.htmlPath(visualId));
+      const bytes = await openStagedBytes(
+        this.record(`${visualId}.html`),
+        await readFile(this.htmlPath(visualId)),
+      );
       if (
+        !bytes ||
         bytes.length !== sidecar.byteLength ||
         bytes.length > VISUAL_PREPARED_MAX_BYTES ||
         digest(bytes) !== sidecar.sha256

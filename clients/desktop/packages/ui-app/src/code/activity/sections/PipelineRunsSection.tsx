@@ -138,7 +138,7 @@ function PipelineRunRow({
   const progress = run.progress;
   return (
     <Surface
-      variant="group"
+      variant="subtle"
       interactive={!active}
       className={active ? undefined : 'group/pipeline-run relative'}
       data-testid={`pipeline-run-row-${run.localId ?? run.pipelineLocalId ?? run.pipelineName}`}

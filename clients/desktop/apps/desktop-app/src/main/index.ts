@@ -2,6 +2,13 @@ import './lifecycle/build-storage-startup';
 // Must stay before every import that can open a connection (local-only
 // builds only; docs/local-only-build.md).
 import './local-only/install-egress-guard';
+import {
+  isWorkflowScopedMessageBlocked,
+  setWorkflowScopeSelectedOwnerReader,
+} from './pipeline-editor/workflow-scope-access';
+import { setChatRunningTurnReader } from './pipeline-editor/editor-turns';
+import { setOutboundMessageGate } from './lib/web-contents-send';
+import { backgroundExecutionContextEnabled } from './services/background-execution-context';
 import { prepareCanopySecureStorage } from '@canopy/desktop-shared/node/build-storage-startup';
 import { startWorkEntryAutoDeleteScheduler } from './lib/work-entry-auto-delete';
 import { windowAgentInterfacePort } from './agents/agent-interface-port';
@@ -232,10 +239,7 @@ import {
   startResumeQueue,
   stopResumeQueue,
 } from './services/resume-queue-host';
-import {
-  initializeSidebarItemGroups,
-  sidebarItemGroupsService,
-} from './services/sidebar-item-groups-service';
+import { initializeSidebarItemGroups } from './services/sidebar-item-groups-service';
 // Imported directly (not via the ./ipc barrel) so the module cycle
 // index → ipc barrel → snapshot handler cannot leave this binding
 // undefined when the before-quit cleanup path runs.
@@ -321,6 +325,7 @@ import {
   destroyAllSessions,
   getChatTurnConcurrencySnapshot,
   getChildToolLiveness,
+  getProviderTurnUserMessageId,
   hasActiveChatTurnsForProject,
   updateClaudeSessionIdleTimeoutMinutes,
 } from './agents/session-manager';
@@ -507,7 +512,6 @@ import {
 import { applyHostAuthorityGates } from './lib/preference-commit-effects';
 import { subscribeHostAuthority } from './lib/preference-host-authority';
 import {
-  createWorkEntry,
   listWorkEntries,
   resolveWorkEntryForChat,
   syncWorkEntrySummaryFromWrite,
@@ -2116,6 +2120,13 @@ function unlockStartupWork(): void {
       console.error('Failed to initialize shared plan startup:', error);
       reportStartupStepFailure('service.shared_plan', error);
     });
+  // Chat search schema 11 (CAN-8244): the index earlier builds wrote, at its
+  // old path, can hold workflow assistant chat text. Delete it every launch;
+  // the live index has its own path, so this opens nothing and races nothing.
+  const chatSearch = getChatSearchService();
+  void chatSearch.purgeStaleStorage().catch((error: unknown): void => {
+    logMainProcessError('Failed to purge an old chat search index:', error);
+  });
   initializeResourceMonitorService(() => mainWindow);
   recordRealisticStartupPerformanceEvent('startup:resource-monitor:started');
   // Beachballs are main-thread stalls that process CPU averages cannot show.
@@ -3386,6 +3397,7 @@ async function sendAppAdvisorWindowRequestCommands(
           (await readChatArchivesFile(projectId, scopeId)).archived.map(
             (entry) => entry.tab.id,
           ),
+        orchestratorPrimaryScope: isBotsExperimentEnabled,
       },
     ));
     selections.push({
@@ -3469,6 +3481,19 @@ async function sendAppAdvisorWindowRequestCommands(
         : {}),
     });
   }
+  if (request?.archiveWorkEntryId !== undefined) {
+    // The Bot renderer's store owns the Orchestrator's chats, so it runs the
+    // archive and moves its open chat off it (CAN-9018). A custom `botId`
+    // beside it was refused above.
+    validateId(request.archiveWorkEntryId, 'archiveWorkEntryId');
+    const entries = await listWorkEntries(APP_ADVISOR_PROJECT_ID);
+    if (!entries.some((entry) => entry.id === request.archiveWorkEntryId)) {
+      throw new Error(
+        `Unknown App Advisor work entry ${request.archiveWorkEntryId}.`,
+      );
+    }
+    send({ type: 'archive_entry', entryId: request.archiveWorkEntryId });
+  }
   if (newEntryPlacement === 'command') {
     send({ type: 'new_entry' });
   }
@@ -3482,51 +3507,12 @@ async function sendAppAdvisorWindowRequestCommands(
     const chatId = request.quickPromptChatId ?? randomUUID();
     const userMessageId = request.quickPromptUserMessageId ?? randomUUID();
     validateId(userMessageId, 'quickPromptUserMessageId');
-    // A targeted Work Entry receives the new chat as-is: it is neither
-    // retitled nor removed when the send fails.
-    let entryId: string;
-    let removeEntryOnFailure: boolean;
-    let replaceActiveEmpty: boolean;
-    if (request.quickPromptWorkEntryId) {
-      validateId(request.quickPromptWorkEntryId, 'quickPromptWorkEntryId');
-      const entries = await listWorkEntries(APP_ADVISOR_PROJECT_ID);
-      if (
-        !entries.some((entry) => entry.id === request.quickPromptWorkEntryId)
-      ) {
-        throw new Error(
-          `Unknown App Advisor work entry ${request.quickPromptWorkEntryId}.`,
-        );
-      }
-      entryId = request.quickPromptWorkEntryId;
-      removeEntryOnFailure = false;
-      replaceActiveEmpty = false;
-    } else {
-      const created = await createWorkEntry(APP_ADVISOR_PROJECT_ID, {
-        id: chatId,
-        createdAt: new Date().toISOString(),
-        ...(request.quickPromptTitle?.trim()
-          ? { title: request.quickPromptTitle.trim() }
-          : {}),
-      });
-      entryId = created.entry.id;
-      removeEntryOnFailure = !created.reusedExistingEmpty;
-      replaceActiveEmpty = !created.reusedExistingEmpty;
-      const sidebarGroupName = request.quickPromptSidebarGroupName;
-      if (sidebarGroupName?.trim()) {
-        try {
-          await sidebarItemGroupsService.assignItemToNamedGroup({
-            scope: { appAdvisor: true },
-            itemId: created.entry.id,
-            name: sidebarGroupName,
-          });
-        } catch {
-          // Group names are user text; keep this best-effort log content-free.
-          logMainProcessError('App Advisor sidebar group assignment failed', {
-            operation: 'assign-sidebar-group',
-          });
-        }
-      }
-    }
+    // A targeted Work Entry, a new tab beside the Orchestrator's Primary
+    // while Bots are on (CAN-9023), or a Work Entry created for the prompt.
+    const { resolveQuickPromptTarget } =
+      await import('./app-advisor/quick-prompt-target');
+    const { entryId, removeEntryOnFailure, replaceActiveEmpty } =
+      await resolveQuickPromptTarget(request, chatId);
     send({
       type: 'send_quick_prompt',
       // Resolved file-reference offsets belong to the untrimmed prompt.
@@ -6061,6 +6047,24 @@ void app.whenReady().then(async (): Promise<void> => {
     workspaceServices: createDesktopW5CachedWorkspaceServices(),
   });
   setDesktopCanopyRuntime(desktopCanopyRuntime);
+  // CAN-8244 phase 01f2: a workflow assistant scope's chat data leaves main
+  // only toward its pinned owner, decided on every outbound message.
+  setWorkflowScopeSelectedOwnerReader(
+    () =>
+      backgroundExecutionContextEnabled()
+        ? getWorkspaceContextService().getState().context
+        : { kind: 'personal' },
+    // Phase 01g1: a switch away and back still moves the revision.
+    () =>
+      backgroundExecutionContextEnabled()
+        ? getWorkspaceContextService().getState().revision
+        : 0,
+  );
+  setOutboundMessageGate(isWorkflowScopedMessageBlocked);
+  // Phase 01f3b: a question a Pipeline Editor turn asks is its owner's.
+  setChatRunningTurnReader((chat) =>
+    getProviderTurnUserMessageId(chat.projectId, chat.worktreeId, chat.chatId),
+  );
   void import('./lib/script-run-startup-reap').then(
     ({ startDesktopScriptRunStartupReap }) =>
       startDesktopScriptRunStartupReap(),

@@ -257,6 +257,7 @@ import {
   type ModelGatewayCredentialSaveSettlement,
 } from '../lib/model-gateway-credential-save-outcome';
 import {
+  currentModelGatewayKind,
   getCurrentModelGatewayIndex,
   refreshPersonalGatewayKey,
 } from '../lib/model-gateway-state';
@@ -267,7 +268,7 @@ import { broadcastModelRegistryUpdated } from '../models/model-registry';
 const CANOPY_CLOUD_REQUEST_TIMEOUT_MS = 15_000;
 const CLOUD_DISPLAY_NAME = `${BRAND.displayName} Cloud`;
 const GUEST_MANUAL_KEY_REPLACEMENT_ERROR =
-  'A manual API key cannot replace a guest session. Sign in with your browser to keep your guest work.';
+  'A manual API key cannot replace a guest session. Log in with your browser to keep your guest work.';
 const SUPERSEDED_MANUAL_KEY_SAVE_ERROR =
   'The connected account changed while the API key was being validated. Review the current account and try again.';
 
@@ -1841,7 +1842,14 @@ async function probeModelGatewayCredential(
   await authorizeModelGatewayCredential(input.organizationId, input.baseUrl);
   // The key leaves only for a caller still waiting.
   signal?.throwIfAborted();
-  const result = await probeModelGateway({ ...input, signal });
+  const kind =
+    input.kind ?? currentModelGatewayKind(input.organizationId, input.baseUrl);
+  const result = await probeModelGateway({
+    baseUrl: input.baseUrl,
+    apiKey: input.apiKey,
+    ...(kind ? { kind } : {}),
+    signal,
+  });
   return {
     valid: result.status === 'connected',
     rejected: result.status === 'unauthorized',

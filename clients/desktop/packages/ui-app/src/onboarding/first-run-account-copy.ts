@@ -13,7 +13,7 @@
 export const FIRST_RUN_ACCOUNT_READY = 'AI Credits are ready in your chats.';
 
 /** Shown while the host reads whether an account is signed in. */
-export const FIRST_RUN_ACCOUNT_CHECKING = 'Checking sign-in…';
+export const FIRST_RUN_ACCOUNT_CHECKING = 'Checking login…';
 
 /** Who is signed in when the account has no email to show. */
 export const FIRST_RUN_ACCOUNT_SIGNED_IN = 'Signed in';

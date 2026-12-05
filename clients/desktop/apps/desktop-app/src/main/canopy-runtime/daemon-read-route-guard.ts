@@ -6,7 +6,7 @@ import type {
 } from '@canopy/protocol/canopy-core';
 import { isBotProjectId } from '@canopy/protocol/chat-targets';
 import type { WorkspaceType } from '@canopy/desktop-shared/types';
-import { LOCAL_DESKTOP_AUTHORITY_ID } from './desktop-runtime-identity';
+import { isDaemonRoutableWindowSender } from './daemon-routable-caller';
 
 /**
  * Which local reads may be sent to the core daemon, as code (CAN-5501).
@@ -215,8 +215,6 @@ export interface ReadRouteInput {
   readonly lookups: ReadRouteLookups;
 }
 
-const LOCAL_CALLER_PREFIX = 'electron-web-contents:';
-
 const SCOPE_SELECTORS: Readonly<
   Record<ReadRouteScopeShape, ReadonlySet<string>>
 > = {
@@ -256,11 +254,7 @@ export function isLocalWindowCaller(
   caller: CanopyCallerDescriptor,
   senderId: number,
 ): boolean {
-  return (
-    caller.interfaceKind === 'desktop' &&
-    caller.authorityId === LOCAL_DESKTOP_AUTHORITY_ID &&
-    caller.clientInstanceId === `${LOCAL_CALLER_PREFIX}${senderId}`
-  );
+  return isDaemonRoutableWindowSender(caller, senderId);
 }
 
 /**

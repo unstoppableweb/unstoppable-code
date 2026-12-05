@@ -14,20 +14,23 @@ import type { OrganizationDefaultsSettingsCalls } from '../organization-capabili
 import type { SettingsOrchestratedOperation } from './account-organization-settings';
 
 // ---------------------------------------------------------------------------
-// The organization Settings Project defaults page on desktop (CAN-6237).
+// The organization Settings Project defaults and recommended connectors calls
+// on desktop (CAN-6237, CAN-8460).
 //
-// Its two settings table entries name a web compatibility route; desktop
-// main answers them through `core.catalog.organizationDefaults.get` /
-// `.update` on the web core instead, as the signed-in account, the same
-// operations and connection the organization layer reads (phase 03). A
-// refusal becomes the settings error the web route would have answered, so
-// the shared page handles both hosts alike.
+// Their settings table entries name web compatibility routes; desktop main
+// answers them through `core.catalog.organizationDefaults.*` and
+// `core.catalog.recommendedConnectors.*` on the web core instead, as the
+// signed-in account. A refusal becomes the settings error the web route would
+// have answered, so the shared pages handle both hosts alike.
 // ---------------------------------------------------------------------------
 
 const READ = 'organization.settings.projectDefaults';
 const CANDIDATES =
   'organization.settings.projectDefaults.recommendedConnectorCandidates';
 const UPDATE = 'organization.settings.projectDefaults.update';
+const RECOMMENDED_LIST = 'organization.settings.recommendedConnectors';
+const RECOMMENDED_PROJECTS =
+  'organization.settings.recommendedConnectors.projects';
 
 const REVISION_CONFLICT = 'core.catalog.capabilitySetup.revisionConflict';
 const INVALID_ITEM = 'core.catalog.capabilitySetup.invalidItem';
@@ -61,13 +64,21 @@ export function projectDefaultsSettingsError(
             serverCode: CAPABILITY_SETUP_REVISION_CONFLICT_CODE,
           })
         : new SettingsOperationError({ code: 'failed', status: 409 });
+    case 'failed_precondition':
+      return new SettingsOperationError({
+        code: 'failed',
+        status: 409,
+        ...(payload.code === undefined ? {} : { serverCode: payload.code }),
+      });
     case 'invalid_argument':
       return new SettingsOperationError({
         code: 'failed',
         status: 400,
         ...(payload.code === INVALID_ITEM
           ? { serverCode: CAPABILITY_SETUP_INVALID_ITEM_CODE }
-          : {}),
+          : payload.code === undefined
+            ? {}
+            : { serverCode: payload.code }),
       });
     case 'permission_denied':
       return new SettingsOperationError({ code: 'forbidden', status: 403 });
@@ -82,21 +93,30 @@ export function projectDefaultsSettingsError(
   }
 }
 
-/** The organization a validated Project defaults save is for, or null. */
+/** The organization a validated Project defaults or recommendations save is for, or null. */
 export function projectDefaultsUpdateOrganizationId(
   name: SettingsOperationName,
   validatedInput: unknown,
 ): string | null {
-  if (name !== UPDATE) return null;
-  const input =
-    ORGANIZATION_SETTINGS_OPERATIONS[UPDATE].input.safeParse(validatedInput);
-  return input.success ? input.data.organizationId : null;
+  if (name === UPDATE) {
+    const input =
+      ORGANIZATION_SETTINGS_OPERATIONS[UPDATE].input.safeParse(validatedInput);
+    return input.success ? input.data.organizationId : null;
+  }
+  if (name === RECOMMENDED_PROJECTS) {
+    const input =
+      ORGANIZATION_SETTINGS_OPERATIONS[RECOMMENDED_PROJECTS].input.safeParse(
+        validatedInput,
+      );
+    return input.success ? input.data.organizationId : null;
+  }
+  return null;
 }
 
 /**
- * The web core call that answers a Project defaults table entry, or null for
- * any other entry. `getCalls` is lazy so the web core client loads only
- * when the page is opened.
+ * The web core call that answers a Project defaults or recommended connectors
+ * table entry, or null for any other entry. `getCalls` is lazy so the web core
+ * client loads only when the page is opened.
  */
 export function projectDefaultsOrchestration(
   name: SettingsOperationName,
@@ -126,6 +146,36 @@ export function projectDefaultsOrchestration(
         return await (await getCalls()).candidates(input.data);
       } catch (error) {
         throw projectDefaultsSettingsError(error, false);
+      }
+    };
+  }
+  if (name === RECOMMENDED_LIST) {
+    const input =
+      ORGANIZATION_SETTINGS_OPERATIONS[RECOMMENDED_LIST].input.safeParse(
+        validatedInput,
+      );
+    if (!input.success) return null;
+    return async (): Promise<unknown> => {
+      try {
+        return await (await getCalls()).recommendedConnectors(input.data);
+      } catch (error) {
+        throw projectDefaultsSettingsError(error, false);
+      }
+    };
+  }
+  if (name === RECOMMENDED_PROJECTS) {
+    const input =
+      ORGANIZATION_SETTINGS_OPERATIONS[RECOMMENDED_PROJECTS].input.safeParse(
+        validatedInput,
+      );
+    if (!input.success) return null;
+    return async (): Promise<unknown> => {
+      try {
+        return await (
+          await getCalls()
+        ).updateRecommendedConnectorProjects(input.data);
+      } catch (error) {
+        throw projectDefaultsSettingsError(error, true);
       }
     };
   }

@@ -187,7 +187,7 @@ export function usePersonalModelGateway(): OrgModelGateway | null {
   return resolvePersonalModelGateway(
     effectivePersonalModelGateway(
       account ?? null,
-      localModelGatewayProjection(device?.gateway),
+      localModelGatewayProjection(device?.gateway, device?.gatewayKind),
     ).personalModelGateway,
   );
 }

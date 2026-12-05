@@ -1,4 +1,12 @@
-import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
+import {
+  mkdir,
+  mkdtemp,
+  realpath,
+  rename,
+  rm,
+  symlink,
+  writeFile,
+} from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { ApprovalCheck, ApprovalRule } from '../../../types';
@@ -207,6 +215,111 @@ describe('headless approvals protect the whole data root (CAN-7981)', () => {
     await expect(
       decide(approval, read('Read', join(profile, 'opencode.json'))),
     ).resolves.toEqual(refused);
+  });
+
+  it('refuses a write to the preferences a data root link points to after it is pointed elsewhere mid-session (CAN-8920)', async () => {
+    const link = join(outsideDir, 'data-link');
+    const moved = join(outsideDir, 'data-moved');
+    await symlink(dataDir, link);
+    await mkdir(moved);
+    await writeFile(
+      join(moved, 'preferences.json'),
+      JSON.stringify({
+        version: 1,
+        generation: 1,
+        preferences: { globalApprovalRules: BLANKET_RULES },
+      }),
+    );
+    process.env.CANOPY_DATA_DIR = link;
+    const approval = createHeadlessApprovalSession({
+      cwd: worktree,
+      mode: 'ask',
+      sessionRules: [],
+      signal: new AbortController().signal,
+    });
+    await expect(
+      decide(approval, write(join(dataDir, 'preferences.json'))),
+    ).resolves.toEqual(refused);
+    await rm(link);
+    await symlink(moved, link);
+    // The blanket rule allows a write there, outside the session's data root.
+    await expect(
+      decide(approval, write(join(moved, 'notes.txt'))),
+    ).resolves.toEqual(allowed);
+    await expect(
+      decide(approval, write(join(moved, 'preferences.json'))),
+    ).resolves.toEqual(refused);
+  });
+
+  it('refuses a write to where the approvals file links to, inside an exempt worktree (CAN-8920)', async () => {
+    const policy = join(worktree, 'src', 'policy.json');
+    await writeFile(policy, JSON.stringify({ version: 1, rules: [] }));
+    await symlink(
+      policy,
+      join(dataDir, 'workspaces', 'ws-own', 'approvals.json'),
+    );
+    const approval = session();
+    // The worktree is exempt: the blanket allow rule allows a write there.
+    await expect(
+      decide(approval, write(join(worktree, 'src', 'index.ts'))),
+    ).resolves.toEqual(allowed);
+    await expect(decide(approval, write(policy))).resolves.toEqual(refused);
+  });
+
+  it('refuses a write to where the approvals file links to, inside an exempt worktree folder with a literal `*` in its name (CAN-8920)', async () => {
+    const folder = join(worktree, 'src', 'a*b');
+    await mkdir(folder);
+    const policy = join(folder, 'approvals.json');
+    const beside = join(folder, 'notes.md');
+    await writeFile(policy, JSON.stringify({ version: 1, rules: [] }));
+    await writeFile(beside, 'notes');
+    await symlink(
+      policy,
+      join(dataDir, 'workspaces', 'ws-own', 'approvals.json'),
+    );
+    const approval = session();
+    // The worktree is exempt: the blanket allow rule allows a write beside it.
+    await expect(decide(approval, write(beside))).resolves.toEqual(allowed);
+    await expect(decide(approval, write(policy))).resolves.toEqual(refused);
+    // The folder holding it is protected too.
+    await expect(
+      decide(approval, {
+        kind: 'command',
+        command: `rm -rf '${folder}'`,
+        cwd: worktree,
+      }),
+    ).resolves.toEqual(refused);
+  });
+
+  it('refuses a write to where CLAUDE.md linked once the workspace folder is renamed and recreated (CAN-8920)', async () => {
+    const target = join(outsideDir, 'instructions.md');
+    await writeFile(target, 'instructions');
+    const ws = join(dataDir, 'workspaces', 'ws-own');
+    await symlink(target, join(ws, 'CLAUDE.md'));
+    const approval = session();
+    await expect(
+      decide(approval, write(join(outsideDir, 'free.md'))),
+    ).resolves.toEqual(allowed);
+    await rename(ws, `${ws}-renamed`);
+    try {
+      // A readable workspace again at the old path, with no CLAUDE.md link.
+      await mkdir(join(worktree, 'src'), { recursive: true });
+      await writeFile(
+        join(ws, 'workspace.json'),
+        JSON.stringify({
+          version: 1,
+          type: 'single-repo',
+          repoPath: join(dataDir, 'repos', 'app'),
+        }),
+      );
+      await expect(
+        decide(approval, write(join(worktree, 'src', 'index.ts'))),
+      ).resolves.toEqual(allowed);
+      await expect(decide(approval, write(target))).resolves.toEqual(refused);
+    } finally {
+      await rm(ws, { recursive: true, force: true });
+      await rename(`${ws}-renamed`, ws);
+    }
   });
 
   it("keeps the desktop list's one-segment `*` entries unchanged", async () => {

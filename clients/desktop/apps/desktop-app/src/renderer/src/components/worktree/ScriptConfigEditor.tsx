@@ -778,7 +778,7 @@ function DevServerPatternsSection({
                 <Surface
                   as="li"
                   variant="outline"
-                  size="small"
+                  corner="8"
                   padding="tight"
                   key={row.id}
                 >

@@ -263,7 +263,7 @@ export function PipelineModelAliasEditor({
               error={errorFor('base')}
               errorId={errorId}
             >
-              <Surface variant="inset" size="small" className="w-full">
+              <Surface variant="sunken" corner="8" className="w-full">
                 <div className="flex items-center px-2 py-1.5">
                   <ModelPicker
                     currentModel={

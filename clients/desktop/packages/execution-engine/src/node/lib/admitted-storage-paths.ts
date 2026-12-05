@@ -311,8 +311,23 @@ function isSlackConversationsPath(
   target: string,
   dataRoot: string | null,
 ): boolean {
-  if (basename(target).toLowerCase() !== 'slack-conversations.json')
-    return false;
+  return isAppAdvisorFile(target, dataRoot, 'slack-conversations.json');
+}
+
+/** The later messaging channels' conversations record (CAN-9039). */
+function isMessagingConversationsPath(
+  target: string,
+  dataRoot: string | null,
+): boolean {
+  return isAppAdvisorFile(target, dataRoot, 'messaging-conversations.json');
+}
+
+function isAppAdvisorFile(
+  target: string,
+  dataRoot: string | null,
+  name: string,
+): boolean {
+  if (basename(target).toLowerCase() !== name) return false;
   const parent = fold(dirname(target));
   return dataRoot === null
     ? basename(parent) === 'app-advisor' &&
@@ -329,6 +344,7 @@ export function isAdmittedStorageCandidate(targetPath: string): boolean {
     codeReviewRow(target, null) !== undefined ||
     terminalRecordsRoot(target) !== undefined ||
     isSlackConversationsPath(target, null) ||
+    isMessagingConversationsPath(target, null) ||
     dataRootFile(name) !== undefined ||
     isPluginCachePath(target, null) ||
     WORKSPACE_FILES.has(name) ||
@@ -382,6 +398,8 @@ function fileRowForPath(
   if (record !== undefined) return record;
   if (isSlackConversationsPath(target, dataRoot))
     return 'app_advisor_slack_conversations';
+  if (isMessagingConversationsPath(target, dataRoot))
+    return 'app_advisor_messaging_conversations';
   if (isPluginCachePath(target, dataRoot)) return 'plugin_cache';
   const secureRoot =
     secureDataRoot === undefined && dataRoot === null ? null : secureDataRoot;

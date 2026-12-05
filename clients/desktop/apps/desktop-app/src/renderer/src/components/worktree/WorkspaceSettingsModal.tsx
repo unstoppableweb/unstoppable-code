@@ -2900,7 +2900,7 @@ export function WorkspaceSettingsModal({
               !isTemporaryWorkspace &&
               scriptEditMode === 'source' &&
               workspaceSettingsLoadError ? (
-              <Surface variant="group" padding="default">
+              <Surface variant="subtle" padding="default">
                 <div className="flex flex-col gap-3 text-s">
                   <Stack gap="tight">
                     <p className="font-medium fg-primary">
@@ -4175,7 +4175,7 @@ export function WorkspaceSettingsModal({
               !isTemporaryWorkspace &&
               hookEditMode === 'source' &&
               workspaceSettingsLoadError ? (
-              <Surface variant="group" padding="default">
+              <Surface variant="subtle" padding="default">
                 <div className="flex flex-col gap-3 text-s">
                   <Stack gap="tight">
                     <p className="font-medium fg-primary">
@@ -4369,7 +4369,7 @@ export function WorkspaceSettingsModal({
                   helperText={SOURCE_PLUGINS_HELPER_TEXT}
                 />
               ) : workspaceSettingsLoadError ? (
-                <Surface variant="group" padding="default">
+                <Surface variant="subtle" padding="default">
                   <div className="flex flex-col gap-3 text-s">
                     <Stack gap="tight">
                       <p className="font-medium fg-primary">

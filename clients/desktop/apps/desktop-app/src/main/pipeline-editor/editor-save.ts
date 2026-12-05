@@ -40,6 +40,8 @@ export async function savePipelineEditorSnapshot(
   snapshot: PipelineEditorSaveSnapshot,
   chat?: WorkflowProvenanceChat,
   personTurn = false,
+  /** The owner a new draft is saved for: the turn's, not the selected one. */
+  newPipelineOwner?: string,
 ): Promise<PipelineEditorSaveOutcome> {
   if (!personTurn)
     return { ok: false, error: UNATTENDED_ASSISTANT_SAVE_REFUSED };
@@ -76,6 +78,8 @@ export async function savePipelineEditorSnapshot(
     },
     'person',
     chat && workflowAuthorForAgentChat(chat),
+    undefined,
+    newPipelineOwner,
   );
   if (!result.success)
     return {

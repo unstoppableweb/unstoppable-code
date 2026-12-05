@@ -79,7 +79,7 @@ export function useCopilotConnection(): CopilotConnection {
             });
             setError({
               error:
-                'Copilot sign-in changed. Reconnect the account you want to use.',
+                'Copilot login changed. Reconnect the account you want to use.',
             });
           }
         }

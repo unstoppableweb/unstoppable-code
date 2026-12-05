@@ -52,7 +52,7 @@ export function UnavailableProjectRow({
       <Surface
         as="span"
         variant="dashed"
-        size="small"
+        corner="8"
         className="mt-0.5 shrink-0"
       >
         <span

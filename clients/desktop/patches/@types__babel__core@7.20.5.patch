@@ -1,0 +1,12 @@
+diff --git a/index.d.ts b/index.d.ts
+--- a/index.d.ts
++++ b/index.d.ts
+@@ -236,7 +236,7 @@ export interface TransformOptions {
+      *
+      * Default: `null`
+      */
+-    inputSourceMap?: InputSourceMap | null | undefined;
++    inputSourceMap?: InputSourceMap | boolean | null | undefined;
+ 
+     /**
+      * Should the output be minified (not printing last semicolons in blocks, printing literal string values instead of escaped ones, stripping `()` from `new` when safe)

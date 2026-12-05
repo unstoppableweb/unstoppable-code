@@ -220,7 +220,7 @@ export function providerSwitchFailedMessage(
  * so the list stays the way to retry or pick another provider.
  */
 export function providerSignInFailedMessage(providerName: string): string {
-  return `Couldn't open the ${providerName} sign-in. Try again, or choose another provider.`;
+  return `Couldn't open the ${providerName} login. Try again, or choose another provider.`;
 }
 
 /** The usage-limit notice's Resume action. */

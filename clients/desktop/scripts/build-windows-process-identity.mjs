@@ -123,11 +123,7 @@ if (!fresh || process.argv[2] === '--test') {
       assertProcessHelper(root, arch);
     }
   });
-  if (testing && arch === 'arm64') {
-    console.log(
-      'Windows ARM64 process-identity self-test passed; cold-observation-test.c is deferred on win32-arm64 (cold-observation.h currently supports x64 native hosts only).',
-    );
-  } else if (testing) {
+  if (testing) {
     const fixture = `${binary}.${randomUUID()}.exe`;
     await withProcessBuildArtifacts([fixture, `${fixture}.obj`], async () => {
       await run(
@@ -145,7 +141,8 @@ if (!fresh || process.argv[2] === '--test') {
         ],
         { cwd: directory, env, timeout: 60000, maxBuffer: 1048576 },
       );
-      for (const phase of [
+      const phases = [
+        ...(arch === 'arm64' ? ['73', '74', '75', '76'] : []),
         '71',
         '72',
         '67',
@@ -218,7 +215,9 @@ if (!fresh || process.argv[2] === '--test') {
         '30',
         '31',
         '32',
-      ]) {
+      ];
+      const arm64RefusalReceipts = new Set();
+      for (const phase of phases) {
         const { stdout, stderr: rawStderr } = await run(
           fixture,
           [phase, String(process.pid)],
@@ -406,6 +405,10 @@ if (!fresh || process.argv[2] === '--test') {
           }
         }
         if (stderr.endsWith('fixture owner-mismatch\r\n')) {
+          if (['73', '74', '75', '76'].includes(phase))
+            throw new Error(
+              `ARM64 ProcessMachineTypeInfo refusal phase ${phase} cannot run because the observer's TokenOwner and TokenUser SIDs differ; rerun with an observer where TokenOwner == TokenUser.`,
+            );
           if (
             stdout !== '' ||
             !stderr.includes(
@@ -413,7 +416,7 @@ if (!fresh || process.argv[2] === '--test') {
             )
           )
             throw new Error(
-              'Native cold fixture did not refuse the elevated observer',
+              'Native cold fixture did not refuse an observer whose TokenOwner and TokenUser SIDs differ',
             );
           continue;
         }
@@ -429,6 +432,21 @@ if (!fresh || process.argv[2] === '--test') {
           throw new Error(
             `Native non-File replacement did not refuse at File-type query: ${rawStderr}`,
           );
+        if (['73', '74', '75', '76'].includes(phase)) {
+          const expectedWin32 = phase === '76' ? 87 : 50;
+          if (
+            receipt[2] !== 'refused' ||
+            !stderr.includes('stage=ProcessMachineTypeInfo ') ||
+            !stderr.includes(`win32=${expectedWin32} ntstatus=0x00000000`)
+          )
+            throw new Error(
+              `Native ARM64 ProcessMachineTypeInfo refusal mismatch (phase ${phase}): ${rawStderr}`,
+            );
+          arm64RefusalReceipts.add(phase);
+          process.stdout.write(
+            `cold-arm64-machine-refusal phase=${phase} pid=${receipt[1]} stage=ProcessMachineTypeInfo win32=${expectedWin32}\n`,
+          );
+        }
         if (['71', '72'].includes(phase)) {
           const fact = `fixture-file-type phase=${phase} errors=1 handle-queries=1 tracked-duplicates=1`;
           if (
@@ -653,6 +671,14 @@ if (!fresh || process.argv[2] === '--test') {
             `Native cold fixture admitted an uninspectable live child: phase=${phase} stderr=${rawStderr.slice(-4000)} stdout-tail=${stdout.slice(-4000)}`,
           );
         }
+      }
+      if (
+        arch === 'arm64' &&
+        ['73', '74', '75', '76'].some((id) => !arm64RefusalReceipts.has(id))
+      ) {
+        throw new Error(
+          `Missing ARM64 ProcessMachineTypeInfo refusal receipts: observed [${[...arm64RefusalReceipts].join(', ')}]`,
+        );
       }
     });
   }

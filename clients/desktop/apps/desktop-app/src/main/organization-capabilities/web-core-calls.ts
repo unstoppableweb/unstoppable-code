@@ -10,9 +10,15 @@ import {
   CORE_CATALOG_CAPABILITY_SETUP_QUERY_DEFINITIONS,
   CORE_CATALOG_RECOMMENDED_CONNECTORS_INSTRUCTION_DEFINITIONS,
   CORE_CATALOG_RECOMMENDED_CONNECTORS_QUERY_DEFINITIONS,
+  CatalogOrganizationRecommendedConnectorsListResultSchema,
   CatalogRecommendedConnectorCandidatesResultSchema,
+  CatalogRecommendedConnectorProjectsUpdateResultSchema,
   CatalogRecommendedConnectorsDismissResultSchema,
   CatalogRecommendedConnectorsListResultSchema,
+  type CatalogOrganizationRecommendedConnectorsListParams,
+  type CatalogOrganizationRecommendedConnectorsListResult,
+  type CatalogRecommendedConnectorProjectsUpdateParams,
+  type CatalogRecommendedConnectorProjectsUpdateResult,
   type CatalogRecommendedConnectorsDismissParamsSchema,
   type CatalogRecommendedConnectorsDismissResult,
   type CatalogRecommendedConnectorsListParamsSchema,
@@ -276,6 +282,14 @@ export interface OrganizationDefaultsSettingsCalls {
   candidates(
     input: CandidatePage & { organizationId: string },
   ): Promise<CatalogRecommendedConnectorCandidatesResult>;
+  recommendedConnectors(
+    params: CatalogOrganizationRecommendedConnectorsListParams,
+  ): Promise<CatalogOrganizationRecommendedConnectorsListResult>;
+  updateRecommendedConnectorProjects(
+    input: Omit<CatalogRecommendedConnectorProjectsUpdateParams, '_meta'> & {
+      readonly idempotencyKey: string;
+    },
+  ): Promise<CatalogRecommendedConnectorProjectsUpdateResult>;
   read(organizationId: string): Promise<CatalogOrganizationDefaultsGetResult>;
   update(input: {
     readonly organizationId: string;
@@ -351,6 +365,25 @@ export function createWebCoreOrganizationDefaultsSettingsCalls(): OrganizationDe
       readRecommendedConnectorCandidates({
         ...page,
         scope: { kind: 'organization', organizationId },
+      }),
+    recommendedConnectors: (params) =>
+      withWebCoreClient(async (client) => {
+        const method = 'core.catalog.recommendedConnectors.organization.list';
+        requireOperation(client, method);
+        return CatalogOrganizationRecommendedConnectorsListResultSchema.parse(
+          await client.query(method, params),
+        );
+      }),
+    updateRecommendedConnectorProjects: ({ idempotencyKey, ...params }) =>
+      withWebCoreClient(async (client) => {
+        const method = 'core.catalog.recommendedConnectors.projects.update';
+        requireOperation(client, method);
+        return CatalogRecommendedConnectorProjectsUpdateResultSchema.parse(
+          await client.instruction(method, {
+            ...params,
+            _meta: { idempotencyKey },
+          }),
+        );
       }),
     read: (organizationId) =>
       withWebCoreClient(async (client) => {

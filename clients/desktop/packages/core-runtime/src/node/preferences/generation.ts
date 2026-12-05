@@ -19,11 +19,100 @@ function isGeneration(value: unknown): value is number {
  * 0 without a `generation` (before CAN-5154). Null when one is present but
  * invalid or unsafe: it may hide a newer generation, so it never counts as 0.
  */
+export interface PreferencesEnablementChain {
+  readonly lastEnablementAwareGeneration: number | null;
+  readonly enablementChainSinceGeneration: number | null;
+}
+
+export interface PreferencesEnablementSnapshot {
+  readonly status: 'ok' | 'absent' | 'unreadable';
+  readonly generation: number;
+  readonly lastEnablementAwareGeneration: number | null;
+  readonly enablementChainSinceGeneration: number | null;
+  readonly disabledPipelineIds: readonly string[];
+}
+
+export interface ExpectedEnablementGeneration {
+  readonly generation: number;
+  readonly lastEnablementAwareGeneration: number | null;
+  readonly existed: boolean;
+}
+
 export function documentGeneration(
   parsed: Record<string, unknown>,
 ): number | null {
   if (parsed.generation === undefined) return 0;
   return isGeneration(parsed.generation) ? parsed.generation : null;
+}
+
+/**
+ * Extracts enablement-chain tracking fields written by CAN-8244-aware builds.
+ * Older builds omit both fields, causing both to read as `null` (breaking the
+ * chain on the next aware save).
+ */
+export function documentEnablementChain(
+  parsed: Record<string, unknown>,
+): PreferencesEnablementChain {
+  const lastAware = isGeneration(parsed.lastEnablementAwareGeneration)
+    ? parsed.lastEnablementAwareGeneration
+    : null;
+  const chainSince = isGeneration(parsed.enablementChainSinceGeneration)
+    ? parsed.enablementChainSinceGeneration
+    : null;
+  return {
+    lastEnablementAwareGeneration: lastAware,
+    enablementChainSinceGeneration:
+      lastAware !== null && chainSince !== null && chainSince <= lastAware
+        ? chainSince
+        : null,
+  };
+}
+
+export function expectedEnablementGenerationFromSnapshot(
+  snapshot: PreferencesEnablementSnapshot,
+): ExpectedEnablementGeneration | null {
+  if (snapshot.status === 'unreadable') return null;
+  return {
+    generation: snapshot.status === 'absent' ? 0 : snapshot.generation,
+    lastEnablementAwareGeneration:
+      snapshot.status === 'absent'
+        ? null
+        : snapshot.lastEnablementAwareGeneration,
+    existed: snapshot.status === 'ok',
+  };
+}
+
+/**
+ * True only when no older-build preference save and no `disabledPipelineIds`
+ * change could have occurred between `expected` and `current`.
+ */
+export function isPreferencesEnablementChainUnbroken(
+  expected: ExpectedEnablementGeneration,
+  current: PreferencesEnablementSnapshot,
+): boolean {
+  if (current.status === 'unreadable') return false;
+  if (current.status === 'absent') {
+    return !expected.existed && expected.generation === 0;
+  }
+  if (current.generation < expected.generation) return false;
+  if (current.generation === expected.generation) {
+    return (
+      expected.existed &&
+      current.lastEnablementAwareGeneration ===
+        expected.lastEnablementAwareGeneration
+    );
+  }
+  if (
+    expected.existed &&
+    expected.lastEnablementAwareGeneration !== expected.generation
+  ) {
+    return false;
+  }
+  return (
+    current.lastEnablementAwareGeneration === current.generation &&
+    current.enablementChainSinceGeneration !== null &&
+    current.enablementChainSinceGeneration <= expected.generation
+  );
 }
 
 /** Only `ENOENT` is absent: any other failure may hide a newer generation. */

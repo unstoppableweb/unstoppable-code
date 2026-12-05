@@ -17,7 +17,7 @@ import { validateId } from '../lib/validation';
 
 /**
  * Fields of a Bot window open request that name only the default Bot's
- * archives or prompts. A custom Bot request carrying any of them is refused,
+ * archives, archive requests or prompts. A custom Bot request carrying any of them is refused,
  * so a selection never lands in the wrong Bot. `openSettings` is not one: it
  * opens the settings of the Bot the request names (CAN-7405). Neither are
  * `chatId` and `workEntryId` (with `delegationId` and `userMessageId`): they
@@ -29,6 +29,7 @@ import { validateId } from '../lib/validation';
 const DEFAULT_BOT_REQUEST_FIELDS = [
   'archivedContainer',
   'archivedOverview',
+  'archiveWorkEntryId',
   'quickPrompt',
 ] as const satisfies readonly (keyof AppAdvisorWindowOpenRequest)[];
 
@@ -155,6 +156,11 @@ export interface BotWindowChatDeps {
     projectId: string,
     scopeId: string,
   ) => Promise<readonly string[]>;
+  /**
+   * CAN-9022: whether the Orchestrator's Primary scope is shown (Bots on),
+   * where its automations' tabs sit beside the Primary. Absent reads as off.
+   */
+  readonly orchestratorPrimaryScope?: () => boolean;
 }
 
 /**
@@ -171,10 +177,12 @@ export async function resolveBotWindowChat(
   const owner = await deps.resolveWorkEntryForChat(projectId, chatId);
   if (owner.entryId !== null) return { archived: false };
   if (owner.archivedInEntryId !== null) return { archived: true };
-  if (projectId !== APP_ADVISOR_PROJECT_ID) {
-    // A custom Bot's Primary scope is never a Task: it holds the Bot's
-    // current Primary and the earlier Primary sessions a handoff left there,
-    // and its archive the chats closed there (CAN-8614).
+  const customBot = projectId !== APP_ADVISOR_PROJECT_ID;
+  if (customBot || deps.orchestratorPrimaryScope?.() === true) {
+    // A Bot's Primary scope is never a Task: it holds the Bot's current
+    // Primary and the earlier Primary sessions a handoff left there, the
+    // tabs beside it (an automation's own among them, CAN-9022), and its
+    // archive the chats closed there (CAN-8614).
     if (
       (await deps.readLiveChatIds(projectId, BOT_PRIMARY_SCOPE_ID)).includes(
         chatId,
@@ -187,7 +195,7 @@ export async function resolveBotWindowChat(
       ).includes(chatId)
     )
       return { archived: true };
-    throw new Error(`Unknown Bot chat ${chatId}.`);
+    if (customBot) throw new Error(`Unknown Bot chat ${chatId}.`);
   }
   // Pre-entry archives exist only for the default Bot.
   const legacy = await deps.readArchivedChatIds(

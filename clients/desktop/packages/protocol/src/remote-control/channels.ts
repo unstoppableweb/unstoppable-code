@@ -646,6 +646,7 @@ export const BROWSER_CONTROLLER_CHANNELS: readonly string[] = [
 export const HOSTED_CONTROLLER_CHANNELS: readonly string[] = [
   'activity:changed-files',
   'activity:file-diff',
+  'app-advisor:messaging-turn-status',
   'app-advisor:slack-turn-status',
   'chat:cancel',
   'chat:command',

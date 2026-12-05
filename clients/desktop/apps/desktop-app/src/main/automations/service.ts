@@ -353,11 +353,16 @@ import {
 } from './automation-send';
 import {
   APP_ADVISOR_BOT_ID,
+  BOT_PRIMARY_SCOPE_ID,
   botIdForProjectId,
   isBotId,
   isBotProjectId,
   projectIdForBotId,
 } from '@canopy/protocol/chat-targets';
+import {
+  resolveAutomationPrimaryTab,
+  type AutomationPrimaryTab,
+} from './automation-primary-tab';
 import {
   resolveAutomationApprovalMode,
   resolveAutomationPromptPlugins,
@@ -8612,24 +8617,103 @@ export class AutomationsService {
         const initialMessage = resolvedPrompt.fileReferences?.length
           ? resolvedPrompt.prompt
           : resolvedPrompt.prompt.trim();
-        const created = await dispatchAutomationCreation(
+        const automationDispatch = {
+          version: 1 as const,
+          automationName: activity.name,
+          ...automationSharedConnectionWrites(activity),
+          // The quick prompt always focused its chat in the window.
+          presentation: 'foreground' as const,
+          executionContext: executionContext ?? 'personal',
+          ...(packageOverlay ? { packageOverlay } : {}),
+        };
+        // CAN-9022: with Bots on and no chosen task, the automation's own
+        // tab beside the Orchestrator's Primary, not a new task per run.
+        const primaryTab =
           action.workEntryId === undefined
+            ? await this.primaryTabFor(activity.id)
+            : null;
+        if (primaryTab?.kind === 'reuse') {
+          const target = {
+            projectId: APP_ADVISOR_PROJECT_ID,
+            worktreeId: BOT_PRIMARY_SCOPE_ID,
+            chatId: primaryTab.chatId,
+          };
+          // Each run applies the automation's settings to its tab, as a
+          // new tab's seed would.
+          const turnOverride = await resolveChatTurnOverride(
+            target,
+            await buildExistingTabDispatchOptions(
+              target.projectId,
+              target.worktreeId,
+              target.chatId,
+            ),
+            {
+              model,
+              approvalCompatibleDefault: true,
+              ...(modelConfig ? { modelConfig } : {}),
+              planMode: action.planMode === true,
+              approvalMode,
+              ...(pluginSelections || resolvedPrompt.referencedPluginSelections
+                ? { pluginSelections: dispatchPluginSelections }
+                : {}),
+            },
+          );
+          const sendIds = automationSendIds(runId, 'session', executionHarness);
+          await dispatchAutomationAction(
+            {
+              type: 'bots.send_message',
+              botId: APP_ADVISOR_BOT_ID,
+              taskId: BOT_PRIMARY_SCOPE_ID,
+              chatId: target.chatId,
+              text: initialMessage,
+            },
+            caller,
+            {
+              actionType: action.type,
+              turnOverride,
+              ...(resolvedPrompt.fileReferences
+                ? {
+                    composition: {
+                      fileReferences: resolvedPrompt.fileReferences,
+                    },
+                  }
+                : {}),
+              fixedIds: sendIds,
+              automationDispatch,
+              ...(surfaces ? { surfaces } : {}),
+            },
+          );
+          return {
+            appAdvisorChatId: target.chatId,
+            userMessageId: sendIds.userMessageId,
+          };
+        }
+        const created = await dispatchAutomationCreation(
+          primaryTab
             ? {
-                type: 'bots.create_task',
-                botId: APP_ADVISOR_BOT_ID,
-                title: workEntryTitle(activity.name),
-                initialMessage,
-              }
-            : {
                 type: 'bots.create_task_chat',
                 botId: APP_ADVISOR_BOT_ID,
-                taskId: action.workEntryId,
+                taskId: BOT_PRIMARY_SCOPE_ID,
                 initialMessage,
-              },
+              }
+            : action.workEntryId === undefined
+              ? {
+                  type: 'bots.create_task',
+                  botId: APP_ADVISOR_BOT_ID,
+                  title: workEntryTitle(activity.name),
+                  initialMessage,
+                }
+              : {
+                  type: 'bots.create_task_chat',
+                  botId: APP_ADVISOR_BOT_ID,
+                  taskId: action.workEntryId,
+                  initialMessage,
+                },
           caller,
           {
             actionType: action.type,
-            ...(action.workEntryId === undefined
+            ...(primaryTab ? { primaryScopeTab: true } : {}),
+            ...(action.workEntryId === undefined && !primaryTab
               ? { plannedTaskId: ids.taskId }
               : {}),
             newChatSeed: {
@@ -8650,19 +8734,24 @@ export class AutomationsService {
                 }
               : {}),
             fixedIds: ids,
-            automationDispatch: {
-              version: 1,
-              automationName: activity.name,
-              ...automationSharedConnectionWrites(activity),
-              // The quick prompt always focused its chat in the window.
-              presentation: 'foreground',
-              executionContext: executionContext ?? 'personal',
-              ...(packageOverlay ? { packageOverlay } : {}),
-            },
+            automationDispatch,
             ...(surfaces ? { surfaces } : {}),
+            // CAN-9022: the new tab is the automation's from its commit,
+            // before the message is sent, so a failed send never leaves a
+            // second tab next run.
+            ...(primaryTab
+              ? {
+                  onChatResolved: ({
+                    chatId,
+                  }: {
+                    chatId: string;
+                  }): Promise<void> =>
+                    this.rememberPrimaryTab(activity.id, chatId),
+                }
+              : {}),
           },
         );
-        if (action.workEntryId === undefined) {
+        if (!primaryTab && action.workEntryId === undefined) {
           await assignNewAutomationItemToSidebarGroup({
             scope: { appAdvisor: true },
             itemId: created.address.taskId,
@@ -11697,6 +11786,31 @@ export class AutomationsService {
     const scheduleId = activity.cloudSchedule.scheduleId;
     if (scheduleId !== undefined) this.cloudRecords.delete(scheduleId);
     return null;
+  }
+
+  /**
+   * CAN-9022: the tab beside the Orchestrator's Primary a run of this
+   * automation posts to, or null when it keeps today's target. With
+   * `pipelineId`, only for a step of the automation's own workflow.
+   */
+  async primaryTabFor(
+    activityId: string,
+    pipelineId?: string,
+  ): Promise<AutomationPrimaryTab | null> {
+    const file = await this.ensureFile();
+    return resolveAutomationPrimaryTab(file.activities, activityId, pipelineId);
+  }
+
+  /** CAN-9022: remembers the tab a run created, for the next runs. */
+  async rememberPrimaryTab(activityId: string, chatId: string): Promise<void> {
+    await this.enqueueMutation(async () => {
+      const file = await this.ensureFile();
+      const activity = file.activities.find((entry) => entry.id === activityId);
+      if (!activity || activity.primaryTabChatId === chatId) return;
+      activity.primaryTabChatId = chatId;
+      activity.updatedAt = nextActivityUpdateTime(activity.updatedAt);
+      await this.persistAndNotify(file);
+    });
   }
 
   private enqueueMutation<T>(fn: () => Promise<T>): Promise<T> {

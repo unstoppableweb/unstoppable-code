@@ -9,23 +9,48 @@
  *
  * Only chats with a message are listed: the Orchestrator page keeps one
  * empty draft entry for its new-chat state (reused, never duplicated), which
- * is not a chat yet. Pin, rename, archive, delete and groups are not
- * offered from the docked layout yet: the docked page no longer links to
- * the separate window (CAN-8870), and these actions are tracked in
- * CAN-8878 (see docs/planning/2026-11-09-orchestrator-normal-chat-layout).
+ * is not a chat yet. An Orchestrator chat row offers Archive, in its •••
+ * menu and on right-click, with the same confirmation as other chat rows
+ * (CAN-9018). The Orchestrator page's renderer owns its chats, so the
+ * archive runs there (main forwards `archiveWorkEntryId` as an
+ * `archive_entry` command): its open chat moves to the next chat or the
+ * Primary, and the chat lands in its Archived and deleted list. Pin,
+ * rename, delete and groups are not offered here.
  *
  * A custom Bot's row lists its Tasks the same way, from its own workspace,
  * and choosing one opens that Bot on it (CAN-8614).
  */
-import { useEffect, useMemo, useState, type JSX } from 'react';
+import {
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useState,
+  type JSX,
+  type ReactNode,
+} from 'react';
+import { create } from 'zustand';
 import type { CoworkWorkEntryMeta } from '@canopy/desktop-shared/types';
+import { resolveArchiveRetentionDays } from '@canopy/desktop-shared/lib/archive-retention';
 import {
   APP_ADVISOR_BOT_ID,
   projectIdForBotId,
   type BotId,
 } from '@canopy/protocol/chat-targets';
 import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
-import { WorkEntryRow } from '@canopy/ui-shared/components';
+import { CHAT_UNIT_LABEL_PLURAL } from '@canopy/protocol';
+import {
+  SidebarMoreRow,
+  WorkEntryRow,
+  WorkEntryRowMenuItems,
+  type WorkEntryRowMenuContext,
+} from '@canopy/ui-shared/components';
+import {
+  ARCHIVE_TOOLTIP,
+  SidebarListMemoryContext,
+} from '@canopy/ui-app/sidebar';
+import { WorkEntryRemovalConfirmDialog } from '@/components/standalone-chat/WorkEntryRemovalConfirmDialog';
+import { useWorkEntryRemovalConfirmation } from '@/components/sidebar/useWorkEntryRemovalConfirmation';
 import { useAppAdvisorStore } from '@/stores/appAdvisorStore';
 import {
   useChatSidebarStore,
@@ -34,6 +59,46 @@ import {
 import { useCurrentUiStateStore } from '@/stores/currentUiStateStore';
 
 const ENTRY_REFRESH_MS = 1500;
+/** How often, and how long, an archive asked of the page is awaited. */
+const ARCHIVE_SETTLE_POLL_MS = 500;
+const ARCHIVE_SETTLE_LIMIT_MS = 20_000;
+
+/**
+ * Bumped when an archive asked from this window settled, so the listed
+ * chats reload at once rather than on the next mirror change.
+ */
+const useEntryListRevision = create<{ readonly revision: number }>(() => ({
+  revision: 0,
+}));
+
+/**
+ * Archives an Orchestrator chat in the Orchestrator page's renderer, the
+ * single writer of its chats (CAN-9018). Main checks the chat is listed
+ * and hands the page an `archive_entry` command, starting the page hidden
+ * when it has not started. Settles once the chat left the list, or after
+ * a bounded wait when the archive failed there (the page reports it);
+ * failures are reported, never thrown, as the confirmation expects.
+ */
+async function archiveOrchestratorEntry(entryId: string): Promise<void> {
+  const projectId = projectIdForBotId(APP_ADVISOR_BOT_ID);
+  try {
+    await window.api.appAdvisor.ensureWindow({ archiveWorkEntryId: entryId });
+    const deadline = Date.now() + ARCHIVE_SETTLE_LIMIT_MS;
+    while (Date.now() < deadline) {
+      await new Promise<void>((resolve) => {
+        window.setTimeout(resolve, ARCHIVE_SETTLE_POLL_MS);
+      });
+      const { entries } = await window.api.workEntries.list({ projectId });
+      if (!entries.some((entry) => entry.id === entryId)) return;
+    }
+  } catch (error) {
+    reportClientAppError(error);
+  } finally {
+    useEntryListRevision.setState((state) => ({
+      revision: state.revision + 1,
+    }));
+  }
+}
 
 /** The chat mirror key prefix of a Bot's entries. */
 function entryKeyPrefix(botId: BotId): string {
@@ -90,6 +155,7 @@ export function useAppAdvisorSidebarEntries(
 ): readonly CoworkWorkEntryMeta[] {
   const prefix = entryKeyPrefix(botId);
   const [entries, setEntries] = useState<CoworkWorkEntryMeta[]>([]);
+  const listRevision = useEntryListRevision((s) => s.revision);
   // A read in the separate Orchestrator window can change the list summary
   // without changing any of this window's mirror tabs.
   const pollEntries = useChatSidebarStore(
@@ -147,7 +213,7 @@ export function useAppAdvisorSidebarEntries(
       cancelled = true;
       if (timer !== undefined) window.clearInterval(timer);
     };
-  }, [enabled, docked, chatsSignature, pollEntries, botId]);
+  }, [enabled, docked, chatsSignature, pollEntries, botId, listRevision]);
 
   return entries;
 }
@@ -184,52 +250,126 @@ function AppAdvisorSidebarEntryRow({
   selected: boolean;
 }): JSX.Element {
   const { working, unread } = useEntryStatus(botId, entry);
+  const rowTestId = `sidebar-app-advisor-entry-${entry.id}`;
+  const workspaceId = projectIdForBotId(botId);
+  // Archive is offered on the Orchestrator's chats only; a custom Bot's
+  // Tasks keep their own page's actions.
+  const archivable = botId === APP_ADVISOR_BOT_ID;
+  const {
+    removalDisabledReason,
+    confirmingRemoval,
+    begin,
+    cancel,
+    confirm,
+    busy,
+    blockedReason,
+    confirmDisabled,
+  } = useWorkEntryRemovalConfirmation({
+    workspaceId,
+    entryId: entry.id,
+    onDelete: archiveOrchestratorEntry,
+  });
+  const renderMenuItems = useCallback(
+    (menu: WorkEntryRowMenuContext): ReactNode => (
+      <WorkEntryRowMenuItems
+        menu={menu}
+        onArchive={(): void => begin('archive')}
+        archiveTitle={ARCHIVE_TOOLTIP}
+        removalDisabledReason={removalDisabledReason}
+      />
+    ),
+    [begin, removalDisabledReason],
+  );
   return (
-    <WorkEntryRow
-      title={entry.title}
-      testId={`sidebar-app-advisor-entry-${entry.id}`}
-      entryId={entry.id}
-      status={entry.status === 'done' ? 'done' : 'active'}
-      selected={selected}
-      working={working}
-      hasUnread={!selected && unread}
-      pinnedToTop={entry.pinned === true}
-      onOpen={(): void =>
-        useAppAdvisorStore
-          .getState()
-          .openDocked(
-            botId === APP_ADVISOR_BOT_ID
-              ? { workEntryId: entry.id }
-              : { botId, workEntryId: entry.id },
-          )
-      }
-    />
+    <>
+      <WorkEntryRow
+        title={entry.title}
+        testId={rowTestId}
+        entryId={entry.id}
+        status={entry.status === 'done' ? 'done' : 'active'}
+        selected={selected}
+        working={working}
+        hasUnread={!selected && unread}
+        pinnedToTop={entry.pinned === true}
+        removing={busy}
+        onOpen={(): void =>
+          useAppAdvisorStore
+            .getState()
+            .openDocked(
+              botId === APP_ADVISOR_BOT_ID
+                ? { workEntryId: entry.id }
+                : { botId, workEntryId: entry.id },
+            )
+        }
+        {...(archivable ? { renderMenuItems, menuLabel: entry.title } : {})}
+      />
+      {archivable && confirmingRemoval !== null && (
+        <WorkEntryRemovalConfirmDialog
+          projectId={workspaceId}
+          entryId={entry.id}
+          mode={confirmingRemoval}
+          entryTitle={entry.title}
+          // Archive keeps the chat until it is deleted; no retention applies.
+          retentionDays={resolveArchiveRetentionDays('app-advisor', undefined)}
+          rowTestId={rowTestId}
+          busy={busy}
+          blockedReason={blockedReason}
+          confirmDisabled={confirmDisabled}
+          onCancel={cancel}
+          onConfirm={(): void => void confirm()}
+        />
+      )}
+    </>
   );
 }
+
+const SHOW_ALL_TEST_ID = 'sidebar-app-advisor-entries-show-all';
 
 export function AppAdvisorSidebarEntries({
   entries,
   docked,
   botId = APP_ADVISOR_BOT_ID,
+  maxEntries,
 }: {
   entries: readonly CoworkWorkEntryMeta[];
   /** This Bot's page shows in this window: its chat is selected. */
   docked: boolean;
   /** The Bot whose chats these are; the Orchestrator by default. */
   botId?: BotId;
+  /**
+   * Caps the list, the rest behind a More / Less row, as the Chats section
+   * does (CAN-9031). The open chat past the cap keeps its row. Uncapped
+   * when omitted.
+   */
+  maxEntries?: number;
 }): JSX.Element | null {
   const activeWorkEntryId = useAppAdvisorActiveEntryId();
   const selectedId = useMemo(
     () => (docked ? activeWorkEntryId : null),
     [docked, activeWorkEntryId],
   );
+  // Remembered for the session where the host keeps sidebar list memory,
+  // like the Chats section's Show all.
+  const listMemory = useContext(SidebarListMemoryContext);
+  const showAllMemoryKey = `bot-chats:${botId}`;
+  const [showAll, setShowAll] = useState(
+    () => listMemory?.get(showAllMemoryKey) === 1,
+  );
   if (entries.length === 0) return null;
+  const capped = maxEntries !== undefined && !showAll;
+  const shownEntries = capped
+    ? entries.filter(
+        (entry, index) => index < maxEntries || entry.id === selectedId,
+      )
+    : entries;
+  const hiddenCount = entries.length - shownEntries.length;
+  const chatsLabel = CHAT_UNIT_LABEL_PLURAL.toLowerCase();
   return (
     <div
       className="flex flex-col gap-px"
       data-testid="sidebar-app-advisor-entries"
     >
-      {entries.map((entry) => (
+      {shownEntries.map((entry) => (
         <AppAdvisorSidebarEntryRow
           key={entry.id}
           botId={botId}
@@ -237,6 +377,24 @@ export function AppAdvisorSidebarEntries({
           selected={entry.id === selectedId}
         />
       ))}
+      {maxEntries !== undefined && (showAll || hiddenCount > 0) && (
+        <SidebarMoreRow
+          expanded={showAll}
+          onToggle={(): void => {
+            listMemory?.set(showAllMemoryKey, showAll ? 0 : 1);
+            setShowAll(!showAll);
+          }}
+          // The name starts with the visible label (Label in Name).
+          ariaLabel={
+            showAll
+              ? `Less, show fewer ${chatsLabel}`
+              : `More, show all ${entries.length} ${chatsLabel}`
+          }
+          count={hiddenCount}
+          testId={SHOW_ALL_TEST_ID}
+          countTestId={`${SHOW_ALL_TEST_ID}-count`}
+        />
+      )}
     </div>
   );
 }

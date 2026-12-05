@@ -139,7 +139,13 @@ export function classifyConnectionFailure(
     return 'network';
   if (/runtime|install|download|unavailable|not supported/i.test(message))
     return 'runtime_unavailable';
-  if (/sign.in|authenticat|declined|access|credential|401|403/i.test(message))
+  // `log.in` too: the copy says "Log in" since 2026-12-02, and the category
+  // must not move with the wording.
+  if (
+    /sign.in|log.?in|authenticat|declined|access|credential|401|403/i.test(
+      message,
+    )
+  )
     return 'authentication';
   return 'other';
 }

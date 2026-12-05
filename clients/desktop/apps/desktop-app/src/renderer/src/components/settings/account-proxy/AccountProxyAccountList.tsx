@@ -57,8 +57,8 @@ const STATUS_LABELS: Readonly<Record<AccountProxyAccountStatus, string>> = {
   cooling: 'At a limit',
   error: 'Needs attention',
   disabled: 'Turned off',
-  pending: 'Signing in',
-  'sign-in-required': 'Needs sign-in',
+  pending: 'Logging in',
+  'sign-in-required': 'Needs login',
 };
 
 export function AccountProxyStatusDot({
@@ -326,7 +326,7 @@ export function AccountProxyAccountList({
                 {removing.label}
               </span>{' '}
               is removed from the server, so every app and device that uses this
-              proxy loses it. To use it again, sign in to it on the server.
+              proxy loses it. To use it again, log in to it on the server.
             </p>
           }
           confirmLabel="Remove"

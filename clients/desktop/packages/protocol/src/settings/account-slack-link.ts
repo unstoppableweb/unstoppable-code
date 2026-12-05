@@ -39,6 +39,11 @@ export function accountSlackLinkPath(linkId: string): string {
   return `${ACCOUNT_SLACK_LINKS_PATH}/${encodeURIComponent(linkId)}`;
 }
 
+/** Where one link's paused state is set (CAN-9004). */
+export function accountSlackLinkPausedPath(linkId: string): string {
+  return `${accountSlackLinkPath(linkId)}/paused`;
+}
+
 /**
  * Why linking is unavailable for this account. `not_configured`: this
  * deployment has no Slack app config. `client_disabled`: Slack links are
@@ -134,6 +139,19 @@ export const accountSlackLinkInputSchema = z.strictObject({
 });
 
 export type AccountSlackLinkInput = z.infer<typeof accountSlackLinkInputSchema>;
+
+/**
+ * Pause or Resume a link from Settings → Connections (CAN-9004): pauses or
+ * resumes the link's own "Slack" connection, as External agents did.
+ */
+export const accountSlackLinkPauseInputSchema = z.strictObject({
+  linkId: z.string().uuid(),
+  paused: z.boolean(),
+});
+
+export type AccountSlackLinkPauseInput = z.infer<
+  typeof accountSlackLinkPauseInputSchema
+>;
 
 /** A computer paired for agents, by its remote id, to connect Slack to. */
 export const accountSlackLinkIntentInputSchema = z.strictObject({

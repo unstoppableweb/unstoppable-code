@@ -90,15 +90,15 @@ export function PluginConnectionNotice({
   const title = checkingStatus
     ? 'Connection status unavailable'
     : untrusted
-      ? 'Sign-in unavailable'
+      ? 'Login unavailable'
       : 'Couldn’t connect';
   const message =
     guidance ??
     (checkingStatus
       ? 'Reopen this plugin to check its connection again.'
       : untrusted
-        ? 'Sign-in setup couldn’t be verified. Update the plugin or contact its publisher.'
-        : 'Sign-in didn’t finish. Try connecting again.');
+        ? 'Login setup couldn’t be verified. Update the plugin or contact its publisher.'
+        : 'Login didn’t finish. Try connecting again.');
   return (
     <Notice
       errorSource="plugin-connection-title"

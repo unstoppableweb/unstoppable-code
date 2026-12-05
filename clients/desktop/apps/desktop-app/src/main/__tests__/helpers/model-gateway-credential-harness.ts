@@ -33,6 +33,13 @@ import {
  */
 
 export const GATEWAY_URL = 'https://gateway.example.test';
+/** IBM Bob's preset URL; its fake answers `/inference/v1/model/info`. */
+export const IBM_BOB_URL = 'https://api.us-east.bob.ibm.com/inference/v1';
+const IBM_BOB_ORIGIN = 'https://api.us-east.bob.ibm.com';
+/** A self-hosted Bob, which only a saved gateway kind marks as Bob. */
+export const SELF_HOSTED_BOB_URL = 'https://bob.example.test/inference';
+const SELF_HOSTED_BOB_ORIGIN = 'https://bob.example.test';
+export const IBM_BOB_MODEL_INFO_PATH = '/inference/v1/model/info';
 /** The hosted settings origin a fake settings session sends to. */
 export const HOSTED_URL = 'https://cloud.example.test';
 export const AUTHORIZE_PATH = '/api/v1/settings/ai-gateway/authorize';
@@ -52,6 +59,35 @@ export interface RecordedRequest {
 
 /** How the fake gateway answers `/v1/models`. */
 export type GatewayAnswer = 'models' | 'offline' | number;
+/**
+ * How the fake IBM Bob answers: its model list, its network edge's HTML
+ * refusal, or a JSON error status.
+ */
+export type IbmBobAnswer = 'models' | 'edge' | number;
+
+/** Bob's `/v1/model/info`, as live qualification read it (sanitized). */
+function ibmBobModelInfo(): Response {
+  const row = (name: string, input: number): unknown => ({
+    model_name: name,
+    litellm_params: { model: name },
+    model_info: {
+      id: `fixture-${name}`,
+      max_input_tokens: input,
+      max_output_tokens: 32000,
+      max_tokens: 32000,
+      supports_vision: true,
+      supports_prompt_caching: true,
+    },
+  });
+  return Response.json({
+    data: [
+      row('fast', 200000),
+      row('premium', 200000),
+      row('fast', 200000),
+      row('wxO-model', 1000000),
+    ],
+  });
+}
 
 // A recognisable stand-in for the OS cipher: sealed bytes never carry the
 // plaintext, and anything not sealed by it fails to decrypt.
@@ -188,6 +224,8 @@ export interface ModelGatewayHarness {
   modelRequests(): number;
   /** Hosted authorize requests since the last `resetRequests`. */
   authorizeRequests(): number;
+  /** Sets how the fake IBM Bob answers later requests. */
+  answerIbmBob(next: IbmBobAnswer): void;
   resetRequests(): void;
   /** Sets every later answer, and drops any queued by `answerNext`. */
   answer(next: GatewayAnswer): void;
@@ -292,6 +330,7 @@ export function installModelGatewayHarness(
   const queued: GatewayAnswer[] = [];
   const modelRequestHooks: (() => void | Promise<void>)[] = [];
   let authorizeAnswer: 'allow' | number = 'allow';
+  let ibmBobAnswer: IbmBobAnswer = 'models';
   // Hosted settings' memberships, by account and then organization.
   const hostedMemberships = new Map<string, Map<string, HostedMembership>>();
   const grantHostedRole = (
@@ -335,6 +374,34 @@ export function installModelGatewayHarness(
           'organizationId' in answer
             ? Response.json(answer)
             : new Response('Refused', { status: answer.status }),
+        );
+      }
+      if (
+        url.origin === IBM_BOB_ORIGIN ||
+        url.origin === SELF_HOSTED_BOB_ORIGIN
+      ) {
+        if (url.pathname !== IBM_BOB_MODEL_INFO_PATH)
+          return Promise.resolve(
+            Response.json(
+              { error: 'forbidden', message: 'Access denied' },
+              { status: 403 },
+            ),
+          );
+        return Promise.resolve(
+          ibmBobAnswer === 'models'
+            ? ibmBobModelInfo()
+            : ibmBobAnswer === 'edge'
+              ? new Response(
+                  '<!DOCTYPE html><title>Attention Required!</title>',
+                  {
+                    status: 403,
+                    headers: { 'content-type': 'text/html; charset=UTF-8' },
+                  },
+                )
+              : Response.json(
+                  { error: { message: 'invalid JWT' } },
+                  { status: ibmBobAnswer },
+                ),
         );
       }
       if (url.origin !== GATEWAY_URL)
@@ -393,6 +460,9 @@ export function installModelGatewayHarness(
     },
     answerAuthorize: (next) => {
       authorizeAnswer = next;
+    },
+    answerIbmBob: (next) => {
+      ibmBobAnswer = next;
     },
     useTarget: async (
       target,

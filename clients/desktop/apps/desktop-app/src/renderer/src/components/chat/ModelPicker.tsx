@@ -109,7 +109,10 @@ import {
   modelPickerPlatformName,
   type ModelPickerManagedHarness,
 } from '@canopy/ui-shared';
-import { matchAiGatewayPreset } from '@canopy/protocol/model-gateway/presets';
+import {
+  resolveAiGatewayPreset,
+  type AiGatewayKind,
+} from '@canopy/protocol/model-gateway/presets';
 import {
   resolveModelRowGate,
   type LockedProviderBehavior,
@@ -440,7 +443,7 @@ const LOCKED_COMMIT_FALLBACK_REASON = 'We couldn’t switch models on that chat.
  * row vanished, was disabled, or the picker now shows a different chat.
  */
 function guestFallbackUnavailableReason(label: string): string {
-  return `${label} isn’t available right now. Sign in, or pick another model.`;
+  return `${label} isn’t available right now. Log in, or pick another model.`;
 }
 
 /**
@@ -1401,20 +1404,28 @@ function ConcreteModelPicker(props: ModelPickerProps): JSX.Element {
   const gatewayTabs = useMemo<readonly ModelPickerGatewayTab[]>(() => {
     const byOrganization = new Map<
       string,
-      { baseUrl: string | undefined; modelIds: string[] }
+      {
+        baseUrl: string | undefined;
+        gatewayKind: AiGatewayKind | undefined;
+        modelIds: string[];
+      }
     >();
     for (const route of catalogSnapshot?.gatewayRoutes ?? []) {
       if (route.origin !== 'org-gateway' || !route.organizationId) continue;
       if (!rowById.has(route.modelId)) continue;
       const gateway = byOrganization.get(route.organizationId) ?? {
         baseUrl: route.baseUrl,
+        gatewayKind: route.gatewayKind,
         modelIds: [],
       };
       gateway.modelIds.push(route.modelId);
       byOrganization.set(route.organizationId, gateway);
     }
     return Array.from(byOrganization, ([organizationId, gateway]) => {
-      const iconProvider = matchAiGatewayPreset(gateway.baseUrl)?.id;
+      const iconProvider = resolveAiGatewayPreset(
+        gateway.baseUrl,
+        gateway.gatewayKind,
+      )?.id;
       return {
         id: `gateway:${organizationId}` as const,
         label: vendorLabels[orgVendorKey(organizationId)] ?? 'AI gateway',

@@ -59,6 +59,7 @@ import {
 } from './transcript-reset';
 import { fromPersistedTab, relabelFileTabs } from './persisted-tabs';
 import { resolveTabProviderType } from './tab-utils';
+import { followEditedRow } from './queue-mirror';
 import {
   preserveProvisionalFirstSendTitle,
   reconcileProvisionalTerminalFirstSend,
@@ -1242,14 +1243,14 @@ export function applyCanonicalChanges(
                   (row) => row.hostQueueEntryId === removedIds[0],
                 )
               : undefined;
-          const updated = {
+          const updated = followEditedRow(tab, {
             ...tab,
             queuedMessages: tab.queuedMessages.filter(
               (row) =>
                 !row.hostQueueEntryId ||
                 !removedIds.includes(row.hostQueueEntryId),
             ),
-          };
+          });
           const ownedByInputDelivery =
             row !== undefined &&
             tab.inputDelivery?.rows.some(

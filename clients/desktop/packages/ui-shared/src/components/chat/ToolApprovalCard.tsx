@@ -873,7 +873,7 @@ export const ToolApprovalCard = memo(function ToolApprovalCard({
       tabIndex={-1}
       // A pending-input form: the neutral group box (docs/design/surfaces.md).
       className={surfaceClassName({
-        variant: 'group',
+        variant: 'subtle',
         className: 'flex flex-col gap-3 px-4 py-3',
       })}
     >

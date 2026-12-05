@@ -569,13 +569,13 @@ export function ComposerDrawerSheet(): JSX.Element {
             <ComposerBox />
           </div>
         </SpecimenCell>
-        <SpecimenCell label="Bottom edge: sits under the composer (MCP sign-in)">
+        <SpecimenCell label="Bottom edge: sits under the composer (MCP login)">
           <div className="flex w-full flex-col">
             <ComposerBox />
             <ComposerDrawer edge="bottom">
               <ComposerDrawerSection>
                 <DrawerTip>
-                  Sign in to the Linear connector to continue.
+                  Log in to the Linear connector to continue.
                 </DrawerTip>
               </ComposerDrawerSection>
             </ComposerDrawer>
@@ -622,7 +622,7 @@ function QueueCard({
 }): JSX.Element {
   return (
     <div className="px-4">
-      <Surface variant="group" className="relative">
+      <Surface variant="subtle" className="relative">
         <div className="flex items-center gap-2 px-3 py-2 pb-5 text-s fg-secondary">
           {children}
         </div>

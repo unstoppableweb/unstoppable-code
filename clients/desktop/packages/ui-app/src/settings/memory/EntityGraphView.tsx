@@ -377,7 +377,7 @@ export function EntityGraphView({ orgId }: EntityGraphViewProps): JSX.Element {
 
   return (
     <Stack gap="group">
-      <Surface gap="item" variant="card" padding="default">
+      <Surface gap="item" variant="base" corner="16" padding="default">
         <form onSubmit={submitQuery} className="flex gap-2">
           <SearchField
             value={queryInput}
@@ -488,7 +488,7 @@ export function EntityGraphView({ orgId }: EntityGraphViewProps): JSX.Element {
         )
       ) : (
         <div className="grid gap-4 xl:grid-cols-[minmax(0,1fr)_minmax(300px,24rem)]">
-          <Surface variant="card" className="overflow-hidden">
+          <Surface variant="base" corner="16" className="overflow-hidden">
             <section className={`relative ${GRAPH_AREA_HEIGHT}`}>
               <MemoryGraphLegend>
                 {ENTITY_GRAPH_LEGEND.map(({ kind, label }) => (
@@ -539,7 +539,7 @@ export function EntityGraphView({ orgId }: EntityGraphViewProps): JSX.Element {
               </div>
             </section>
           </Surface>
-          <Surface variant="card" className="overflow-hidden">
+          <Surface variant="base" corner="16" className="overflow-hidden">
             <aside className={`${GRAPH_AREA_HEIGHT} overflow-y-auto p-4`}>
               <Heading level={2} variant="section">
                 <span

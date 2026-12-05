@@ -813,7 +813,7 @@ try {
       [join(root, 'scripts/build-windows-process-identity.mjs')],
       { stdio: 'inherit' },
     );
-    stageProcessHelper(root, outDir);
+    stageProcessHelper(root, outDir, process.arch);
     console.log('Building and staging the Windows pipe security addon…');
     buildWindowsPipeSecurity({
       out: join(outDir, WINDOWS_PIPE_SECURITY_FILE),

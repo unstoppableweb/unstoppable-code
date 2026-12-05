@@ -235,7 +235,8 @@ export function ComponentsLabPage(): JSX.Element {
             <div className="flex min-w-0 flex-1 flex-col py-1 pr-1">
               <Surface
                 as="main"
-                variant="card"
+                variant="base"
+                corner="16"
                 data-view="sheets"
                 className="flex min-h-0 flex-1 flex-col overflow-hidden"
               >

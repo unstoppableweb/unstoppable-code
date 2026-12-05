@@ -801,7 +801,7 @@ function AddMemberDialog({
     >
       {outcome ? (
         <div className="flex flex-col gap-4" data-testid="add-member-success">
-          <Surface variant="group" size="small" padding="default">
+          <Surface variant="subtle" corner="8" padding="default">
             <Stack gap="item">
               <Stack gap="tight">
                 <p className="text-s font-medium fg-primary">
@@ -839,7 +839,7 @@ function AddMemberDialog({
                 </p>
               </Stack>
               <div className="flex items-center gap-2">
-                <Surface variant="card" size="small" className="min-w-0 flex-1">
+                <Surface variant="base" corner="8" className="min-w-0 flex-1">
                   <code
                     className={joinClassNames(
                       'block truncate px-3 py-2 text-xs fg-secondary',

@@ -20,6 +20,11 @@ export function buildCodexSessionDynamicToolSpecs(options: {
   /** Only for an interactive root chat with secret requests on. */
   includeSecretRequests?: boolean;
   toolSchemaProfile: AiGatewayToolSchemaProfile;
+  /**
+   * The session's chat scope; it decides the workflow-only Pipeline Editor
+   * tools, which are not listed without one.
+   */
+  scope?: { readonly projectId: string; readonly worktreeId: string };
 }): DynamicToolSpec[] {
   if (options.assistantMode === 'app-advisor') {
     return buildAppAdvisorDynamicToolSpecs({
@@ -36,6 +41,7 @@ export function buildCodexSessionDynamicToolSpecs(options: {
   if (options.assistantMode === 'pipeline-editor') {
     return buildPipelineEditorDynamicToolSpecs({
       interfaceTools: options.interfaceTools,
+      scope: options.scope,
     });
   }
   return buildCanopyDynamicToolSpecs({

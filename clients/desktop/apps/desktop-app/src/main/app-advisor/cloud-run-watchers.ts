@@ -130,7 +130,7 @@ export async function cloudRunWatcherRefusal(
 ): Promise<string | null> {
   try {
     if (!(await deps.available()))
-      return "Cloud runs aren't available right now: sign in, or try again later.";
+      return "Cloud runs aren't available right now: log in, or try again later.";
     const access = await deps.access(target);
     if (target.executionId === undefined) return null;
     const view = await readCloudRun(access, target.executionId);

@@ -101,6 +101,7 @@ describe('terminal native closed-peer golden (CAN-3238)', () => {
       const ptys: IPty[] = [];
       const descriptors = new Map<number, number>();
       const outstanding = new Map<number, number>();
+      const writesAfterClose = new Map<number, number>();
       const restoreObservers: Array<() => void> = [];
       const resources = new Set<number>();
       const persisted = new Map<string, PersistedTerminalEntry>();
@@ -131,6 +132,12 @@ describe('terminal native closed-peer golden (CAN-3238)', () => {
             const generation =
               typeof fd === 'number' ? descriptors.get(fd) : undefined;
             if (generation !== undefined && typeof callback === 'function') {
+              if (seen('tty-close', generation)) {
+                writesAfterClose.set(
+                  generation,
+                  (writesAfterClose.get(generation) ?? 0) + 1,
+                );
+              }
               outstanding.set(
                 generation,
                 (outstanding.get(generation) ?? 0) + 1,
@@ -365,7 +372,11 @@ describe('terminal native closed-peer golden (CAN-3238)', () => {
         if (typeof oldWriter !== 'object' || oldWriter === null) {
           throw new Error('Pinned node-pty write observation seam changed');
         }
+        // A pre-close native write may finish late; only new writes after
+        // close violate disposal. Checking callbacks.failed would conflate them.
+        expect(writesAfterClose.get(0) ?? 0).toBe(0);
         expect(Reflect.get(oldWriter, '_writeImmediate')).toBeUndefined();
+        expect(Reflect.get(oldWriter, '_writeQueue')).toEqual([]);
         record('old-writer-quiescent', {
           generation: 0,
           outstanding: outstanding.get(0) ?? 0,

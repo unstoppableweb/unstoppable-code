@@ -208,14 +208,14 @@ function summarizeUseHere(result: McpNeedsYouUseHereResult): string {
     parts.push(`Couldn’t turn it on in ${projects(result.failed)}.`);
   if (result.accountNeedsAttention)
     parts.push(
-      'Your account needs attention first: open it to sign in or turn it on.',
+      'Your account needs attention first: open it to log in or turn it on.',
     );
   else if (result.accountRemoved)
     parts.push('That account isn’t connected any more. Connect it again.');
   else if (result.notServedYet)
     parts.push('Use here isn’t available yet. Try again in a few minutes.');
   else if (result.signedOut)
-    parts.push('Stopped because you signed out. Sign in again to finish.');
+    parts.push('Stopped because you signed out. Log in again to finish.');
   else if (result.stopped)
     parts.push('Stopped because you signed out or switched accounts.');
   return parts.join(' ');
@@ -637,7 +637,7 @@ function McpNeedsYouConnected({
                 {aside
                   ? 'Undo'
                   : row.action === 'sign-in'
-                    ? 'Sign in'
+                    ? 'Log in'
                     : row.action === 'review' || row.action === 'open'
                       ? // Neither host's account detail can turn an account back
                         // on yet, and an unread project selection can't say

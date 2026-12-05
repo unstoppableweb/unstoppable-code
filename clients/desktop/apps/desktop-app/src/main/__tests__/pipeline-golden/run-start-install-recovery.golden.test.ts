@@ -1,4 +1,5 @@
 // CAN-7308 golden: a run never starts against a workflow whose interrupted
+import type { WorkflowSealedStorage } from '../../pipeline-editor/workflow-sealed-storage';
 // update is still being undone. It drives the real desktop IPC, the real
 // install intents and real shell steps in the CAN-5061 pipeline world. Each
 // case leaves a real interrupted install (a `replaced` definition whose new
@@ -21,6 +22,7 @@ import {
   forkGoldenUtilityProcess,
   invokeIpc,
   registerGoldenIpcHandler,
+  unusedPipelineDefinitionMethods,
   type GoldenIpcHandler,
 } from './harness';
 import { waitForExecution } from './executions';
@@ -1683,6 +1685,814 @@ describe('pipeline runs and interrupted workflow updates (CAN-7308)', () => {
         jest.useRealTimers();
         waits.restore();
         await live.finishUnchanged();
+      }
+    });
+  });
+
+  describe('version 7 install journal commitReceiptCiphertext recovery (CAN-8244 phase 01h3)', () => {
+    async function makeTestVault(
+      dataDir: string,
+    ): Promise<WorkflowSealedStorage> {
+      const { createWorkflowSealedStorage } =
+        await import('../../pipeline-editor/workflow-sealed-storage');
+      return createWorkflowSealedStorage({
+        keysFilePath: join(dataDir, 'p01h3-journal-vault.bin'),
+        encryption: {
+          assertCanRead: (): void => undefined,
+          assertCanWrite: (): void => undefined,
+          encrypt: (plain: string): Buffer =>
+            Buffer.from(`enc:${plain}`, 'utf8'),
+          decrypt: (buf: Buffer): string => {
+            const text = buf.toString('utf8');
+            if (!text.startsWith('enc:')) throw new Error('bad-key');
+            return text.slice(4);
+          },
+        },
+      });
+    }
+
+    it('seals commitReceiptCiphertext in version 7 intents, retains unresolved intents on finalization failure, and settles owner, replay receipt, and draft promotion on resume', async () => {
+      const intents = await import('../../pipelines/pipeline-install-intents');
+      const { getPipelineInstallIntentsDir } = await import('../../lib/paths');
+      const { savePipeline } = await import('../../pipelines/pipeline-service');
+      const { readPipelineLocalMetadata } =
+        await import('../../pipelines/pipeline-local-metadata-store');
+      const { createWorkflowChatRegistry } =
+        await import('../../pipeline-editor/workflow-chat-registry');
+      const { isWorkflowSealedEnvelope } =
+        await import('../../pipeline-editor/workflow-sealed-storage');
+      const { pipelineDefinitionChecksum } =
+        await import('@canopy/core-runtime/node/pipeline');
+      const { workflowInstallEvent } =
+        await import('../../pipelines/workflow-install-provenance');
+
+      const vault = await makeTestVault(world.dataDir);
+      const registry = createWorkflowChatRegistry({
+        filePath: join(world.dataDir, 'p01h3-journal-registry.cwfenc'),
+        sealedStorage: vault,
+      });
+      const ownerToken = 'org:33333333-3333-4333-8333-333333333333';
+      const ownerCtx = {
+        kind: 'organization' as const,
+        organizationId: '33333333-3333-4333-8333-333333333333',
+      };
+      const draftKey = 'draft-p01h3-import-v7';
+      const callerKey = '4'.repeat(64);
+      const fingerprint = '5'.repeat(64);
+      const defId = `p01h3-v7-import-${randomUUID().slice(0, 8)}`;
+      const yaml = versionYaml('Imported V7', 'v7');
+
+      await registry.resolveOrCreateWorkflowChatScope(
+        { kind: 'draft', draftKey },
+        ownerCtx,
+      );
+
+      const saved = savePipeline(
+        {
+          name: 'Imported V7',
+          description: '',
+          icon: '',
+          content: parsePipelineText(yaml),
+          rawContent: yaml,
+        },
+        { id: defId },
+      );
+      expect(saved.success).toBe(true);
+
+      const recordedReceipts: unknown[] = [];
+      const unpinnedKeys: Array<{ operation: string; key: string }> = [];
+      let replaysReady = false;
+
+      intents.setCommittedImportReceiptRecoveryDependencies({
+        storage: () => vault,
+        registry: () => registry,
+        replays: () =>
+          replaysReady
+            ? {
+                recordRecoveredReceipt: (entry): Promise<void> => {
+                  recordedReceipts.push(entry);
+                  return Promise.resolve();
+                },
+                unpinPromotedReceipt: (operation, key): Promise<boolean> => {
+                  unpinnedKeys.push({ operation, key });
+                  return Promise.resolve(true);
+                },
+                isReceiptStored: (): boolean => true,
+              }
+            : null,
+      });
+
+      try {
+        const intent = await intents.beginPipelineInstallIntent('shared');
+        await intent.noteDefinition({
+          definitionId: defId,
+          change: 'created',
+          contentHash: hashPipelinePackageYaml(yaml),
+        });
+        const ciphertext = await intents.sealCommittedImportReceipt(
+          intent.id,
+          {
+            version: 1,
+            draftKey,
+            callerKey,
+            createIdempotencyKey: 'import-idem-v7',
+            requestFingerprint: fingerprint,
+            definitionId: defId,
+            revision: 1,
+            checksum: pipelineDefinitionChecksum(yaml),
+            enabled: true,
+            owner: ownerToken,
+            remoteDefinitionId: 'shared:canopy-cloud:remote-v7',
+            remoteVersion: 'hash-v7',
+          },
+          vault,
+        );
+        expect(
+          isWorkflowSealedEnvelope(Buffer.from(ciphertext, 'base64')),
+        ).toBe(true);
+
+        await expect(
+          intent.finish(
+            [
+              {
+                definitionId: defId,
+                revision: 1,
+                event: workflowInstallEvent(true, new Date().toISOString()),
+              },
+            ],
+            undefined,
+            ciphertext,
+          ),
+        ).rejects.toThrow(intents.PipelineInstallCleanupPendingError);
+
+        // Intent file stays on disk as version 7 with zero plaintext metadata.
+        const intentFile = join(
+          getPipelineInstallIntentsDir(),
+          `${intent.id}.json`,
+        );
+        expect(existsSync(intentFile)).toBe(true);
+        const rawJson = readFileSync(intentFile, 'utf8');
+        expect(rawJson).not.toContain(draftKey);
+        expect(rawJson).not.toContain(ownerToken);
+        expect(rawJson).not.toContain(callerKey);
+        expect(rawJson).not.toContain('import-idem-v7');
+        expect(JSON.parse(rawJson)).toMatchObject({
+          version: 7,
+          commitReceiptCiphertext: ciphertext,
+        });
+
+        // Unresolved committed import is discoverable by draftKey and callerKey.
+        const unresolved = await intents.findUnresolvedCommittedImport({
+          draftKey,
+        });
+        expect(unresolved).toMatchObject({
+          intentId: intent.id,
+          payload: {
+            draftKey,
+            callerKey,
+            definitionId: defId,
+            owner: ownerToken,
+          },
+        });
+
+        // Once replay controls are ready, resume confirms owner, publishes the
+        // recovered receipt, promotes the draft, unpins, and removes the file.
+        replaysReady = true;
+        await intents.resumeCommittedImportIntent(intent.id);
+        expect(existsSync(intentFile)).toBe(false);
+        expect(
+          await intents.findUnresolvedCommittedImport({ draftKey }),
+        ).toBeNull();
+        expect(
+          readPipelineLocalMetadata({
+            type: 'stored',
+            source: 'user',
+            value: defId,
+          }).owner,
+        ).toBe(ownerToken);
+        expect(recordedReceipts).toEqual([
+          {
+            operation: 'core.pipeline.definition.import',
+            key: callerKey,
+            fingerprint,
+            receipt: {
+              kind: 'definition',
+              definitionId: defId,
+              revision: 1,
+              checksum: pipelineDefinitionChecksum(yaml),
+              enabled: true,
+              sourceDefinitionId: 'shared:canopy-cloud:remote-v7',
+              remoteVersion: 'hash-v7',
+            },
+            pinnedUntilPromoted: true,
+          },
+        ]);
+        expect(unpinnedKeys).toEqual([
+          { operation: 'core.pipeline.definition.import', key: callerKey },
+        ]);
+        const promoted = await registry.getDraftWorkflowState(
+          draftKey,
+          ownerCtx,
+        );
+        expect(promoted).toMatchObject({
+          kind: 'promoted',
+          promotedDefinitionId: defId,
+          promotedRevision: 1,
+        });
+      } finally {
+        intents.setCommittedImportReceiptRecoveryDependencies(null);
+      }
+    });
+
+    it('preserves version 7 committed intents untouched when a host lacks commit_receipt finalization', async () => {
+      const { createPipelineInstallJournal } =
+        await import('@canopy/core-runtime/node/pipeline/store');
+      const { pipelineInstallJournalEnvironment } =
+        await import('../../pipelines/pipeline-install-intents');
+      const { getPipelineInstallIntentsDir } = await import('../../lib/paths');
+      const { writeFileSync } = await import('node:fs');
+
+      const intentId = randomUUID();
+      const defId = `p01h3-v7-host-${intentId.slice(0, 8)}`;
+      const intentPath = join(
+        getPipelineInstallIntentsDir(),
+        `${intentId}.json`,
+      );
+      mkdirSync(getPipelineInstallIntentsDir(), { recursive: true });
+      writeFileSync(
+        intentPath,
+        JSON.stringify(
+          {
+            version: 7,
+            id: intentId,
+            source: 'shared',
+            startedAt: new Date().toISOString(),
+            definitions: [
+              {
+                definitionId: defId,
+                change: 'created',
+                contentHash: 'a'.repeat(64),
+              },
+            ],
+            markerClears: [{ definitionId: defId, revision: 1 }],
+            commitReceiptCiphertext:
+              Buffer.from('CWF1\0test-payload').toString('base64'),
+          },
+          null,
+          2,
+        ),
+        'utf8',
+      );
+
+      // Host without finalizeCommittedImportReceipt leaves the v7 file intact.
+      const { finalizeCommittedImportReceipt: _omit, ...envWithoutReceipt } =
+        pipelineInstallJournalEnvironment;
+      void _omit;
+      const hostless = createPipelineInstallJournal(envWithoutReceipt);
+      await hostless.recoverInterruptedPipelineInstalls();
+      expect(existsSync(intentPath)).toBe(true);
+      expect(hostless.listUnresolvedCommittedReceipts()).toEqual([
+        {
+          intentId,
+          commitReceiptCiphertext:
+            Buffer.from('CWF1\0test-payload').toString('base64'),
+          definitionIds: [defId],
+        },
+      ]);
+      // Clean up synthetic test intent before afterEach.
+      const { rmSync } = await import('node:fs');
+      rmSync(intentPath, { force: true });
+    });
+
+    it('defers live keyed shared import receipt finalization until normal replay settles, avoiding self-deadlock', async () => {
+      const intents = await import('../../pipelines/pipeline-install-intents');
+      const { getPipelineInstallIntentsDir } = await import('../../lib/paths');
+      const { savePipeline } = await import('../../pipelines/pipeline-service');
+      const { createWorkflowChatRegistry } =
+        await import('../../pipeline-editor/workflow-chat-registry');
+      const {
+        pipelineDefinitionChecksum,
+        createCorePipelineDefinitionHandlers,
+      } = await import('@canopy/core-runtime/node/pipeline');
+      const { createCanopyDispatcher } = await import('@canopy/core-runtime');
+      const {
+        PIPELINE_DEFINITION_IMPORT_GRANTS,
+        PIPELINE_DEFINITION_INSTRUCTION_DEFINITIONS,
+        PIPELINE_DEFINITION_QUERY_DEFINITIONS,
+        PIPELINE_GRANTS,
+      } = await import('@canopy/protocol/canopy-core');
+      const { workflowInstallEvent } =
+        await import('../../pipelines/workflow-install-provenance');
+
+      const vault = await makeTestVault(world.dataDir);
+      const registry = createWorkflowChatRegistry({
+        filePath: join(world.dataDir, 'p01h3-live-import-registry.cwfenc'),
+        sealedStorage: vault,
+      });
+      const ownerToken = 'org:66666666-6666-4666-8666-666666666666';
+      const ownerCtx = {
+        kind: 'organization' as const,
+        organizationId: '66666666-6666-4666-8666-666666666666',
+      };
+      const draftKey = 'draft-p01h3-live-import';
+      const defId = `p01h3-live-imp-${randomUUID().slice(0, 8)}`;
+      const yaml = versionYaml('Live Deferred Import', 'live-deferred');
+      const caller = {
+        principalId: 'local-desktop-user',
+        clientInstanceId: 'live-import-test',
+        authorityId: 'local-desktop',
+        interfaceKind: 'desktop' as const,
+        grants: [
+          PIPELINE_GRANTS.read,
+          PIPELINE_GRANTS.write,
+          ...PIPELINE_DEFINITION_IMPORT_GRANTS,
+        ],
+      };
+      const idempotencyKey = 'live-deferred-import-key';
+      const params = {
+        remoteDefinitionId: 'shared:canopy-cloud:remote-live-1',
+        targetScope: {},
+        expectedRemoteVersion: null,
+        nameOverride: null,
+        _meta: { idempotencyKey },
+      };
+      const {
+        pipelineDefinitionReplayKey,
+        pipelineDefinitionRequestFingerprint,
+      } = await import('@canopy/core-runtime/node/pipeline');
+      const callerKey = pipelineDefinitionReplayKey(caller, idempotencyKey);
+      const fingerprint = pipelineDefinitionRequestFingerprint(params);
+
+      await registry.resolveOrCreateWorkflowChatScope(
+        { kind: 'draft', draftKey },
+        ownerCtx,
+      );
+
+      let deferredIntentId: string | undefined;
+      const handlers = createCorePipelineDefinitionHandlers({
+        authorityId: 'local-desktop',
+        load: () =>
+          Promise.resolve({
+            ...unusedPipelineDefinitionMethods,
+            list: () => Promise.reject(new Error('unused')),
+            validate: () => {
+              throw new Error('unused');
+            },
+            get: () => Promise.reject(new Error('unused')),
+            upsert: () => Promise.reject(new Error('unused')),
+            delete: () => Promise.reject(new Error('unused')),
+            duplicate: () => Promise.reject(new Error('unused')),
+            setEnabled: () => Promise.reject(new Error('unused')),
+            resumeEnablement: () => Promise.resolve(),
+            reconcileOwnerEffects: () => Promise.resolve(),
+            import: async () => {
+              const saved = savePipeline(
+                {
+                  name: 'Live Deferred Import',
+                  description: '',
+                  icon: '',
+                  content: parsePipelineText(yaml),
+                  rawContent: yaml,
+                },
+                { id: defId },
+              );
+              if (!saved.success) throw new Error('save failed');
+              const intent = await intents.beginPipelineInstallIntent('shared');
+              await intent.noteDefinition({
+                definitionId: defId,
+                change: 'created',
+                contentHash: hashPipelinePackageYaml(yaml),
+              });
+              const ciphertext = await intents.sealCommittedImportReceipt(
+                intent.id,
+                {
+                  version: 1,
+                  draftKey,
+                  callerKey,
+                  createIdempotencyKey: idempotencyKey,
+                  requestFingerprint: fingerprint,
+                  definitionId: defId,
+                  revision: 1,
+                  checksum: pipelineDefinitionChecksum(yaml),
+                  enabled: true,
+                  owner: ownerToken,
+                  remoteDefinitionId: 'shared:canopy-cloud:remote-live-1',
+                  remoteVersion: 'hash-live-1',
+                },
+                vault,
+              );
+              await intent.finish(
+                [
+                  {
+                    definitionId: defId,
+                    revision: 1,
+                    event: workflowInstallEvent(true, new Date().toISOString()),
+                  },
+                ],
+                undefined,
+                ciphertext,
+                { deferCommitReceiptFinalization: true },
+              );
+              deferredIntentId = intent.id;
+              return {
+                definition: {
+                  definitionId: defId,
+                  scope: {},
+                  source: 'user' as const,
+                  owner: ownerToken,
+                  name: 'Live Deferred Import',
+                  description: '',
+                  icon: '',
+                  enabled: true,
+                  readonly: false,
+                  format: 'yaml' as const,
+                  revision: 1,
+                  checksum: pipelineDefinitionChecksum(yaml),
+                  triggerTypes: ['dispatch' as const],
+                  executionScopes: ['directory' as const],
+                  createdAt: null,
+                  updatedAt: null,
+                  document: yaml,
+                  normalized: null,
+                  diagnostics: [],
+                },
+                remoteDefinitionId: 'shared:canopy-cloud:remote-live-1',
+                remoteVersion: 'hash-live-1',
+              };
+            },
+          }),
+      });
+      const dispatcher = createCanopyDispatcher({
+        profile: 'core',
+        definitions: {
+          queries: PIPELINE_DEFINITION_QUERY_DEFINITIONS,
+          instructions: PIPELINE_DEFINITION_INSTRUCTION_DEFINITIONS,
+          streams: {},
+        },
+        handlers: {
+          queries: handlers.queries,
+          instructions: handlers.instructions,
+          streams: {},
+        },
+      });
+      intents.setCommittedImportReceiptRecoveryDependencies({
+        storage: () => vault,
+        registry: () => registry,
+        replays: () => handlers.replays,
+      });
+      try {
+        // Completes without deadlocking on its own in-flight replay entry.
+        const imported = await dispatcher.instruction(
+          'core.pipeline.definition.import',
+          params,
+          { caller, metadata: { idempotencyKey } },
+        );
+        expect(imported.definition.definitionId).toBe(defId);
+        expect(deferredIntentId).toBeDefined();
+        if (!deferredIntentId) throw new Error('Missing deferred intent id');
+        const intentFile = join(
+          getPipelineInstallIntentsDir(),
+          `${deferredIntentId}.json`,
+        );
+        expect(existsSync(intentFile)).toBe(true);
+
+        // Post-replay live settlement promotes draft and deletes the intent file.
+        await intents.settleLiveCommittedImportIntent(deferredIntentId);
+        expect(existsSync(intentFile)).toBe(false);
+        const promoted = await registry.getDraftWorkflowState(
+          draftKey,
+          ownerCtx,
+        );
+        expect(promoted).toMatchObject({
+          kind: 'promoted',
+          promotedDefinitionId: defId,
+          promotedRevision: 1,
+        });
+      } finally {
+        intents.setCommittedImportReceiptRecoveryDependencies(null);
+      }
+    });
+
+    it('reports isReceiptStored false when replay save fails and fences same-key startup import retries behind recovery', async () => {
+      const intents = await import('../../pipelines/pipeline-install-intents');
+      const { getPipelineInstallIntentsDir } = await import('../../lib/paths');
+      const { savePipeline } = await import('../../pipelines/pipeline-service');
+      const { createWorkflowChatRegistry } =
+        await import('../../pipeline-editor/workflow-chat-registry');
+      const {
+        createCorePipelineDefinitionHandlers,
+        pipelineDefinitionChecksum,
+        pipelineDefinitionReplayKey,
+        pipelineDefinitionRequestFingerprint,
+      } = await import('@canopy/core-runtime/node/pipeline');
+      const { createCanopyDispatcher } = await import('@canopy/core-runtime');
+      const {
+        PIPELINE_DEFINITION_IMPORT_GRANTS,
+        PIPELINE_DEFINITION_INSTRUCTION_DEFINITIONS,
+        PIPELINE_DEFINITION_QUERY_DEFINITIONS,
+        PIPELINE_GRANTS,
+      } = await import('@canopy/protocol/canopy-core');
+      const { workflowInstallEvent } =
+        await import('../../pipelines/workflow-install-provenance');
+
+      const vault = await makeTestVault(world.dataDir);
+      const registry = createWorkflowChatRegistry({
+        filePath: join(world.dataDir, 'p01h3-startup-fence-registry.cwfenc'),
+        sealedStorage: vault,
+      });
+      const ownerToken = 'org:77777777-7777-4777-8777-777777777777';
+      const defId = `p01h3-fence-${randomUUID().slice(0, 8)}`;
+      const yaml = versionYaml('Startup Fence Import', 'startup-fence');
+      const checksum = pipelineDefinitionChecksum(yaml);
+      const caller = {
+        principalId: 'local-desktop-user',
+        clientInstanceId: 'startup-fence-test',
+        authorityId: 'local-desktop',
+        interfaceKind: 'desktop' as const,
+        grants: [
+          PIPELINE_GRANTS.read,
+          PIPELINE_GRANTS.write,
+          ...PIPELINE_DEFINITION_IMPORT_GRANTS,
+        ],
+      };
+      const idempotencyKey = 'startup-fence-import-key';
+      const params = {
+        remoteDefinitionId: 'shared:canopy-cloud:remote-fence-1',
+        targetScope: {},
+        expectedRemoteVersion: null,
+        nameOverride: null,
+        _meta: { idempotencyKey },
+      };
+      const callerKey = pipelineDefinitionReplayKey(caller, idempotencyKey);
+      const fingerprint = pipelineDefinitionRequestFingerprint(params);
+      const saved = savePipeline(
+        {
+          name: 'Startup Fence Import',
+          description: '',
+          icon: '',
+          content: parsePipelineText(yaml),
+          rawContent: yaml,
+        },
+        { id: defId },
+      );
+      if (!saved.success) throw new Error('save failed');
+
+      const makeDefinition = (): {
+        definitionId: string;
+        scope: Record<string, never>;
+        source: 'user';
+        owner: string;
+        name: string;
+        description: string;
+        icon: string;
+        enabled: boolean;
+        readonly: boolean;
+        format: 'yaml';
+        revision: number;
+        checksum: string;
+        triggerTypes: ['dispatch'];
+        executionScopes: ['directory'];
+        createdAt: null;
+        updatedAt: null;
+        document: string;
+        normalized: null;
+        diagnostics: [];
+      } => ({
+        definitionId: defId,
+        scope: {},
+        source: 'user',
+        owner: ownerToken,
+        name: 'Startup Fence Import',
+        description: '',
+        icon: '',
+        enabled: true,
+        readonly: false,
+        format: 'yaml',
+        revision: 1,
+        checksum,
+        triggerTypes: ['dispatch'],
+        executionScopes: ['directory'],
+        createdAt: null,
+        updatedAt: null,
+        document: yaml,
+        normalized: null,
+        diagnostics: [],
+      });
+
+      // 1. Failing replay persistence leaves isReceiptStored === false so the
+      // caller retains the version-7 recovery intent on disk.
+      let failSave = true;
+      const failingHandlers = createCorePipelineDefinitionHandlers({
+        authorityId: 'local-desktop',
+        replays: {
+          load: () => Promise.resolve({ entries: [], expired: [] }),
+          save: () =>
+            failSave
+              ? Promise.reject(new Error('disk full'))
+              : Promise.resolve(),
+        },
+        load: () =>
+          Promise.resolve({
+            ...unusedPipelineDefinitionMethods,
+            list: () => Promise.reject(new Error('unused')),
+            validate: () => {
+              throw new Error('unused');
+            },
+            get: () => Promise.resolve(makeDefinition()),
+            upsert: () => Promise.reject(new Error('unused')),
+            delete: () => Promise.reject(new Error('unused')),
+            duplicate: () => Promise.reject(new Error('unused')),
+            setEnabled: () => Promise.reject(new Error('unused')),
+            resumeEnablement: () => Promise.resolve(),
+            reconcileOwnerEffects: () => Promise.resolve(),
+            import: () =>
+              Promise.resolve({
+                definition: makeDefinition(),
+                remoteDefinitionId: 'shared:canopy-cloud:remote-fence-1',
+                remoteVersion: 'hash-fence-1',
+              }),
+          }),
+      });
+      const failingDispatcher = createCanopyDispatcher({
+        profile: 'core',
+        definitions: {
+          queries: PIPELINE_DEFINITION_QUERY_DEFINITIONS,
+          instructions: PIPELINE_DEFINITION_INSTRUCTION_DEFINITIONS,
+          streams: {},
+        },
+        handlers: {
+          queries: failingHandlers.queries,
+          instructions: failingHandlers.instructions,
+          streams: {},
+        },
+      });
+      await failingDispatcher.instruction(
+        'core.pipeline.definition.import',
+        params,
+        { caller, metadata: { idempotencyKey } },
+      );
+      expect(
+        failingHandlers.replays.isReceiptStored(
+          'core.pipeline.definition.import',
+          callerKey,
+        ),
+      ).toBe(false);
+
+      // 2. Concurrent startup journal recovery + same-key import retry:
+      // beforeAdmitWrite waits for startup recovery before registering in-flight,
+      // so recovery publishes the recovered receipt without deadlocking and the
+      // retry replays directly without re-invoking import().
+      failSave = false;
+      let releaseStartupRecovery: () => void = () => undefined;
+      const startupRecoveryHeld = new Promise<void>((resolve) => {
+        releaseStartupRecovery = resolve;
+      });
+      let importCalls = 0;
+      const { createPipelineInstallJournal } =
+        await import('@canopy/core-runtime/node/pipeline/store');
+      const { writeFileSync } = await import('node:fs');
+      const intentId = randomUUID();
+      const ciphertext = await intents.sealCommittedImportReceipt(
+        intentId,
+        {
+          version: 1,
+          callerKey,
+          createIdempotencyKey: idempotencyKey,
+          requestFingerprint: fingerprint,
+          definitionId: defId,
+          revision: 1,
+          checksum,
+          enabled: true,
+          owner: ownerToken,
+          remoteDefinitionId: 'shared:canopy-cloud:remote-fence-1',
+          remoteVersion: 'hash-fence-1',
+        },
+        vault,
+      );
+      const intentPath = join(
+        getPipelineInstallIntentsDir(),
+        `${intentId}.json`,
+      );
+      mkdirSync(getPipelineInstallIntentsDir(), { recursive: true });
+      writeFileSync(
+        intentPath,
+        JSON.stringify(
+          {
+            version: 7,
+            id: intentId,
+            source: 'shared',
+            startedAt: new Date().toISOString(),
+            definitions: [
+              {
+                definitionId: defId,
+                change: 'created',
+                contentHash: hashPipelinePackageYaml(yaml),
+              },
+            ],
+            markerClears: [
+              {
+                definitionId: defId,
+                revision: 1,
+                event: workflowInstallEvent(true, new Date().toISOString()),
+              },
+            ],
+            commitReceiptCiphertext: ciphertext,
+          },
+          null,
+          2,
+        ),
+        'utf8',
+      );
+
+      let recoveryJournal: ReturnType<
+        typeof createPipelineInstallJournal
+      > | null = null;
+      const fencedHandlers = createCorePipelineDefinitionHandlers({
+        authorityId: 'local-desktop',
+        replays: {
+          load: () => Promise.resolve({ entries: [], expired: [] }),
+          save: () => Promise.resolve(),
+        },
+        beforeAdmitWrite: async (operation): Promise<void> => {
+          if (operation === 'core.pipeline.definition.import') {
+            await recoveryJournal?.whenPipelineInstallsRecovered();
+          }
+        },
+        load: () =>
+          Promise.resolve({
+            ...unusedPipelineDefinitionMethods,
+            list: () => Promise.reject(new Error('unused')),
+            validate: () => {
+              throw new Error('unused');
+            },
+            get: () => Promise.resolve(makeDefinition()),
+            upsert: () => Promise.reject(new Error('unused')),
+            delete: () => Promise.reject(new Error('unused')),
+            duplicate: () => Promise.reject(new Error('unused')),
+            setEnabled: () => Promise.reject(new Error('unused')),
+            resumeEnablement: () => Promise.resolve(),
+            reconcileOwnerEffects: () => Promise.resolve(),
+            import: () => {
+              importCalls += 1;
+              return Promise.resolve({
+                definition: makeDefinition(),
+                remoteDefinitionId: 'shared:canopy-cloud:remote-fence-1',
+                remoteVersion: 'hash-fence-1',
+              });
+            },
+          }),
+      });
+      const fencedDispatcher = createCanopyDispatcher({
+        profile: 'core',
+        definitions: {
+          queries: PIPELINE_DEFINITION_QUERY_DEFINITIONS,
+          instructions: PIPELINE_DEFINITION_INSTRUCTION_DEFINITIONS,
+          streams: {},
+        },
+        handlers: {
+          queries: fencedHandlers.queries,
+          instructions: fencedHandlers.instructions,
+          streams: {},
+        },
+      });
+      intents.setCommittedImportReceiptRecoveryDependencies({
+        storage: () => vault,
+        registry: () => registry,
+        replays: () => fencedHandlers.replays,
+      });
+      const { pipelineInstallJournalEnvironment } = intents;
+      recoveryJournal = createPipelineInstallJournal({
+        ...pipelineInstallJournalEnvironment,
+        finalizeCommittedImportReceipt: async (ct, ctx) => {
+          await startupRecoveryHeld;
+          await pipelineInstallJournalEnvironment.finalizeCommittedImportReceipt?.(
+            ct,
+            ctx,
+          );
+        },
+      });
+      try {
+        const recoveryPromise = recoveryJournal.whenPipelineInstallsRecovered();
+        const retryPromise = fencedDispatcher.instruction(
+          'core.pipeline.definition.import',
+          params,
+          { caller, metadata: { idempotencyKey } },
+        );
+        // Release startup recovery while the same-key retry is waiting at beforeAdmitWrite.
+        releaseStartupRecovery();
+        await recoveryPromise;
+        const replayed = await retryPromise;
+        expect(replayed.definition.definitionId).toBe(defId);
+        expect(importCalls).toBe(0);
+        expect(existsSync(intentPath)).toBe(false);
+        expect(
+          fencedHandlers.replays.isReceiptStored(
+            'core.pipeline.definition.import',
+            callerKey,
+          ),
+        ).toBe(true);
+      } finally {
+        intents.setCommittedImportReceiptRecoveryDependencies(null);
       }
     });
   });

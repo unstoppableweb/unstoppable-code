@@ -44,10 +44,16 @@ import { interpolateAutomationIfCommandOutput } from '@canopy/desktop-shared/lib
 import { mapConfiguredPromptText } from '@canopy/protocol/configured-prompt-references';
 import {
   APP_ADVISOR_BOT_ID,
+  BOT_PRIMARY_SCOPE_ID,
   isBotId,
   projectIdForBotId,
   type BotId,
 } from '@canopy/protocol/chat-targets';
+import {
+  automationPrimaryTabForStep,
+  rememberAutomationPrimaryTabForStep,
+  type AutomationPrimaryTab,
+} from '../automations/automation-primary-tab';
 import {
   APP_ADVISOR_PROJECT_ID,
   APP_ADVISOR_WORKTREE_ID,
@@ -144,6 +150,10 @@ export interface SendAgentMessageHostDeps {
   resolveNativeGrant?: (
     caller: PipelineHostActionCaller,
   ) => Promise<PipelineNativeGrant | undefined>;
+  /** Injected in tests; defaults to the automation's Primary tab rule (CAN-9022). */
+  primaryTab?: typeof automationPrimaryTabForStep;
+  /** Injected in tests; remembers the tab a run created for its automation. */
+  rememberPrimaryTab?: typeof rememberAutomationPrimaryTabForStep;
 }
 
 /** The resolved target: where its tabs live, and how it is named. */
@@ -156,6 +166,13 @@ interface SendTarget {
   tabsProjectId: string;
   workspaceType?: WorkspaceType;
   chatId?: string;
+  /**
+   * CAN-9022: the automation's own tab in the Orchestrator's Primary scope,
+   * as resolved before the journal was read; `runOperation` settles it.
+   */
+  primaryTab?: AutomationPrimaryTab;
+  /** CAN-9022: creates the automation's new tab beside the Primary. */
+  primaryScopeTab?: true;
   /** Empty outputs with the target's ids set. */
   baseOutputs: Record<string, string>;
 }
@@ -302,6 +319,17 @@ async function resolveSendTarget(
   source: PipelineSenderSource,
 ): Promise<SendTarget> {
   const requested = inputs.target;
+  // CAN-9022: the Orchestrator entry step of an automation's own workflow
+  // routed the run to the Primary scope; this run's tab is found or opened
+  // there. Any other `home` target is refused as before.
+  const primaryTab =
+    requested.kind === 'bot' &&
+    requested.taskId === BOT_PRIMARY_SCOPE_ID &&
+    requested.chatId === undefined &&
+    inputs.replaceEmptyChat === true
+      ? ((await (deps.primaryTab ?? automationPrimaryTabForStep)(caller)) ??
+        undefined)
+      : undefined;
   const { target } = await resolveTask(
     requested.kind === 'project'
       ? {
@@ -312,6 +340,7 @@ async function resolveSendTarget(
       : { kind: 'bot', botId: requested.botId, taskId: requested.taskId },
     caller,
     deps.resolveBot,
+    primaryTab !== undefined,
   ).catch(async (error: unknown) => {
     if (
       error instanceof HostTaskNotFoundError ||
@@ -351,6 +380,7 @@ async function resolveSendTarget(
           taskId: target.taskId,
           tabsProjectId: projectIdForBotId(target.botId),
           ...(chatId !== undefined ? { chatId } : {}),
+          ...(primaryTab ? { primaryTab } : {}),
           baseOutputs: {
             ...emptySendAgentMessageOutputs(),
             bot_id: target.botId,
@@ -1611,6 +1641,31 @@ function recordedChatOutputs(
     : {};
 }
 
+/**
+ * CAN-9022: the automation's tab for this attempt. A resumed attempt keeps
+ * the journaled choice: a create replays its fixed tab ID, a reuse sends to
+ * the same chat. A new attempt reuses the automation's open tab or opens one.
+ */
+function settlePrimaryTab(
+  target: SendTarget,
+  read: Awaited<ReturnType<typeof readSendJournal>>,
+): void {
+  const journaled = read.kind === 'present' ? read.record : undefined;
+  const reuseChatId = journaled
+    ? journaled.ids.createTabCommandId === undefined
+      ? journaled.chatId
+      : undefined
+    : target.primaryTab?.kind === 'reuse'
+      ? target.primaryTab.chatId
+      : undefined;
+  if (reuseChatId !== undefined) {
+    target.chatId = reuseChatId;
+    target.baseOutputs = { ...target.baseOutputs, chat_id: reuseChatId };
+  } else {
+    target.primaryScopeTab = true;
+  }
+}
+
 function newRecord(
   caller: PipelineHostActionCaller,
   fingerprint: string,
@@ -1664,6 +1719,7 @@ async function dispatchSend(
   source: PipelineSenderSource,
   deps: SendAgentMessageHostDeps,
   artifactsDir: string,
+  hostCaller: PipelineHostActionCaller,
 ): Promise<SendOutcome> {
   const dispatch = deps.dispatch ?? dispatchPipelineProjectBotAction;
   const caller = { kind: 'pipeline' as const, source };
@@ -1696,7 +1752,11 @@ async function dispatchSend(
           ...(resolved.nativeGrant
             ? { nativeGrant: resolved.nativeGrant }
             : {}),
-          ...(resolved.reuseStarterChat ? { reuseStarterChat: true } : {}),
+          ...(target.primaryScopeTab
+            ? { primaryScopeTab: true }
+            : resolved.reuseStarterChat
+              ? { reuseStarterChat: true }
+              : {}),
           ...(resolved.newChat ? { newChat: true } : {}),
           ...(resolved.automationDispatch
             ? { automationDispatch: resolved.automationDispatch }
@@ -1721,6 +1781,12 @@ async function dispatchSend(
             record.chatCreated = created;
             record.phase = 'sending';
             await writeSendJournal(artifactsDir, record);
+            // CAN-9022: the automation's tab from now on, before the message
+            // is sent, so a failed send never leaves a second tab next run.
+            if (target.primaryScopeTab)
+              await (
+                deps.rememberPrimaryTab ?? rememberAutomationPrimaryTabForStep
+              )(hostCaller, chatId);
           },
         },
       ),
@@ -1948,6 +2014,7 @@ async function runOperation(
       );
     }
   }
+  if (target.primaryTab) settlePrimaryTab(target, read);
   // A resumed attempt keeps its IDs, so every dispatch below replays.
   const record =
     read.kind === 'present'
@@ -2014,6 +2081,7 @@ async function runOperation(
     source,
     deps,
     artifactsDir,
+    caller,
   );
   if (sent.kind === 'refused') {
     // A chat the creation made before its message was refused is reported.

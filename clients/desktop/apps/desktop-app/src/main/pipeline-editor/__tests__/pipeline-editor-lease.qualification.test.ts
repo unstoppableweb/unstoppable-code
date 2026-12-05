@@ -2,10 +2,27 @@ import type { PipelineSaveInput } from '@canopy/execution-engine/types/pipeline'
 import type * as PipelineDefinitionDispatch from '../../canopy-runtime/pipeline-definition-dispatch';
 
 let mockBoundTools: readonly string[] = [];
+// Background execution contexts, which make a turn's owner selectable.
+let mockContextsEnabled = false;
+jest.mock('../../services/background-execution-context', () => ({
+  backgroundExecutionContextEnabled: (): boolean => mockContextsEnabled,
+}));
 jest.mock('../../agents/session-manager', () => ({
   getActiveSessionCapabilityProfile: (): {
     interfaceTools: readonly string[];
   } => ({ interfaceTools: mockBoundTools }),
+}));
+
+// The runtime each automation change dispatches with.
+const mockResourceRuntimes: unknown[] = [];
+jest.mock('../../canopy-tools/resource-actions', () => ({
+  dispatchAgentResourceAction: (
+    _action: unknown,
+    runtime: unknown,
+  ): unknown => {
+    mockResourceRuntimes.push(runtime);
+    return Promise.resolve({ ok: true });
+  },
 }));
 
 const mockInstruction = jest.fn<
@@ -25,8 +42,11 @@ jest.mock('../../pipelines/pipeline-local-metadata-store', () => ({
 }));
 // The editor's Save button path: the owner rules around it are unchanged by
 // CAN-5822; the write itself is the canonical upsert.
+// Every saveEditorPipeline call's arguments past the input.
+const mockSaveArgs: unknown[][] = [];
 jest.mock('../../pipelines/pipeline-handlers', () => ({
-  saveEditorPipeline: (input: PipelineSaveInput): unknown =>
+  saveEditorPipeline: (input: PipelineSaveInput, ...rest: unknown[]): unknown =>
+    mockSaveArgs.push(rest) &&
     jest
       .requireActual<
         typeof PipelineDefinitionDispatch
@@ -68,6 +88,20 @@ import {
   createPipelineEditorToolRuntime,
   type PipelineEditorToolRuntime,
 } from '../runtime';
+import {
+  WorkflowTurnOwnerChangedError,
+  setWorkflowScopeOwnerSourcesForTesting,
+  setWorkflowScopeSelectedOwnerReader,
+} from '../workflow-scope-access';
+import {
+  PipelineEditorTurnSupersededError,
+  assertPipelineEditorTurnCurrent,
+  bindPipelineEditorTurn,
+  currentPipelineEditorTurn,
+  resetPipelineEditorTurnsForTesting,
+  runningPipelineEditorTurn,
+} from '../editor-turns';
+import type { WorkspaceContext } from '@canopy/protocol/workspace-context';
 import { noteWorkflowAssistantInput } from '../turn-initiator';
 
 const EDITOR_TOOLS: readonly InterfaceToolName[] = INTERFACE_TOOL_NAMES.filter(
@@ -241,9 +275,14 @@ describe('pipeline editor tools through the interface lease (CAN-5822)', () => {
 
   it('with no lease the editor tools and SavePipeline are absent and the other tools remain', () => {
     const names = (interfaceTools: readonly InterfaceToolName[]): string[] =>
-      buildPipelineEditorDynamicToolSpecs({ interfaceTools }).map(
-        (spec) => spec.name,
-      );
+      buildPipelineEditorDynamicToolSpecs({
+        interfaceTools,
+        // The shared editor chat, whose tools are pinned here.
+        scope: {
+          projectId: PIPELINE_EDITOR_PROJECT_ID,
+          worktreeId: PIPELINE_EDITOR_WORKTREE_ID,
+        },
+      }).map((spec) => spec.name);
     const all = names(EDITOR_TOOLS);
     const unbound = names([]);
     expect(all).toHaveLength(15);
@@ -591,5 +630,375 @@ describe('pipeline editor tools through the interface lease (CAN-5822)', () => {
     await expect(pending).resolves.toEqual(
       pipelineEditorSurfaceUnavailableResponse('r-gone'),
     );
+  });
+});
+
+// CAN-8244 phase 01f3: a Pipeline Editor turn's tools act for the workflow
+// and owner it started on.
+describe('per-turn identity of the editor tools', () => {
+  const SCOPE = 'wf-6a7b8c9d-0e1f-4a2b-8c3d-4e5f6a7b8c9d';
+  // The owner's Library drawer scope, bound to no one workflow (phase 01g2).
+  const LIBRARY_SCOPE = 'wf-1b2c3d4e-5f60-4718-9a2b-3c4d5e6f7081';
+  const ORG_A: WorkspaceContext = {
+    kind: 'organization',
+    organizationId: '3f9a1c2e-5b7d-4e8f-a1b2-c3d4e5f60718',
+  };
+  let selected: WorkspaceContext;
+
+  beforeEach(() => {
+    selected = ORG_A;
+    setWorkflowScopeOwnerSourcesForTesting({
+      pinnedOwner: (scopeId) =>
+        Promise.resolve(
+          scopeId === SCOPE || scopeId === LIBRARY_SCOPE ? ORG_A : null,
+        ),
+      selectedOwner: () => Promise.resolve(selected),
+      workflowTargetKey: (scopeId) =>
+        Promise.resolve(scopeId === SCOPE ? 'user:pipe-1' : null),
+    });
+    setWorkflowScopeSelectedOwnerReader(() => selected);
+  });
+  afterEach(() => {
+    setWorkflowScopeOwnerSourcesForTesting(null);
+    setWorkflowScopeSelectedOwnerReader(null);
+    resetPipelineEditorTurnsForTesting();
+  });
+
+  const chatIn = (
+    worktreeId: string,
+  ): { projectId: string; worktreeId: string; chatId: string } => ({
+    projectId: PIPELINE_EDITOR_PROJECT_ID,
+    worktreeId,
+    chatId: CHAT_ID,
+  });
+  // A runtime as a provider session holds it, reading the chat's running
+  // turn on every call; a turn is bound as dispatch binds it.
+  const sessionRuntime = (worktreeId: string): PipelineEditorToolRuntime =>
+    createPipelineEditorToolRuntime(
+      {
+        getMainWindow: (): null => null,
+        readTurnUserMessageId: () => runningTurn,
+      },
+      {
+        projectId: PIPELINE_EDITOR_PROJECT_ID,
+        worktreeId,
+        chatId: CHAT_ID,
+        providerType: 'claude',
+        getTurn: () => currentPipelineEditorTurn(chatIn(worktreeId)),
+      },
+    );
+  const turnRuntime = async (
+    worktreeId: string,
+  ): Promise<PipelineEditorToolRuntime> => {
+    await bindPipelineEditorTurn(chatIn(worktreeId), 'turn-1', 'new');
+    return sessionRuntime(worktreeId);
+  };
+
+  it("the shared editor chat's tools act only while the turn's owner is selected", async () => {
+    let switchDuringCall = false;
+    const lease = mainWindowLease((call) => {
+      if (switchDuringCall) selected = { kind: 'personal' };
+      return {
+        ok: true,
+        originChatId: call.input.originChatId,
+        pipelineYaml: 'name: Org A workflow\n',
+        ...(call.toolName === 'ui.pipeline_editor.list'
+          ? { pipelines: [{ pipelineId: 'org-a-pipe' }] }
+          : {}),
+      };
+    });
+    const editor = await turnRuntime(PIPELINE_EDITOR_WORKTREE_ID);
+    await expect(editor.listPipelines('r-1')).resolves.toEqual([
+      { pipelineId: 'org-a-pipe' },
+    ]);
+    expect(lease.calls.map((call) => call.input.originScopeId)).toEqual([
+      undefined,
+    ]);
+    // Another owner selected: the turn's tools act no more.
+    selected = { kind: 'personal' };
+    await expect(editor.listPipelines('r-2')).rejects.toThrow(
+      'Another owner was selected while this turn ran',
+    );
+    await expect(editor.requestEditorState('r-3')).resolves.toMatchObject({
+      ok: false,
+    });
+    await expect(
+      editor.dispatchEditorAction(
+        { type: 'pipeline.set_yaml', yaml: 'name: x\n' },
+        'r-4',
+      ),
+    ).resolves.toMatchObject({ ok: false });
+    expect(lease.calls).toHaveLength(1);
+    // A read whose owner changed while it ran returns nothing.
+    selected = ORG_A;
+    switchDuringCall = true;
+    const read = await editor.requestEditorState('r-5');
+    expect(read).toMatchObject({ ok: false });
+    expect(read.pipelineYaml).toBeUndefined();
+  });
+
+  it("the Library drawer's chat opens and creates workflows for its owner only", async () => {
+    const lease = mainWindowLease((call) => ({
+      ok: true,
+      originChatId: call.input.originChatId,
+    }));
+    const editor = await turnRuntime(LIBRARY_SCOPE);
+    await expect(
+      editor.dispatchEditorAction(
+        { type: 'pipeline.open', locator: { pipelineId: 'other' } },
+        'l-1',
+      ),
+    ).resolves.toMatchObject({ ok: true });
+    await expect(
+      editor.dispatchEditorAction({ type: 'pipeline.create' }, 'l-2'),
+    ).resolves.toMatchObject({ ok: true });
+    // It names no workflow scope, so it is bound to no one editor.
+    expect(lease.calls.map((call) => call.input.originScopeId)).toEqual([
+      undefined,
+      undefined,
+    ]);
+    selected = { kind: 'personal' };
+    await expect(
+      editor.dispatchEditorAction({ type: 'pipeline.create' }, 'l-3'),
+    ).resolves.toMatchObject({ ok: false });
+    expect(lease.calls).toHaveLength(2);
+  });
+
+  it('a workflow chat names its scope and stays on its own workflow', async () => {
+    const lease = mainWindowLease((call) => ({
+      ok: true,
+      originChatId: call.input.originChatId,
+    }));
+    const editor = await turnRuntime(SCOPE);
+    await expect(editor.requestEditorState('w-1')).resolves.toMatchObject({
+      ok: true,
+    });
+    expect(lease.calls[0]?.input.originScopeId).toBe(SCOPE);
+    await expect(
+      editor.dispatchEditorAction(
+        { type: 'pipeline.open', locator: { pipelineId: 'other' } },
+        'w-2',
+      ),
+    ).resolves.toMatchObject({ ok: false });
+    await expect(
+      editor.dispatchEditorAction({ type: 'pipeline.create' }, 'w-3'),
+    ).resolves.toMatchObject({ ok: false });
+    expect(lease.calls).toHaveLength(1);
+    // Its attachments are read only for its owner.
+    const attachments = editor.workflowAttachments;
+    if (!attachments) throw new Error('no workflow attachments');
+    const blob = '0b1c2d3e-4f50-4617-8293-a4b5c6d7e8f9';
+    await expect(attachments.read(blob)).resolves.toEqual({
+      ok: false,
+      reason: 'not_attached',
+    });
+    selected = { kind: 'personal' };
+    await expect(attachments.read(blob)).resolves.toEqual({
+      ok: false,
+      reason: 'unavailable',
+    });
+    await expect(editor.requestEditorState('w-4')).resolves.toMatchObject({
+      ok: false,
+    });
+    expect(lease.calls).toHaveLength(1);
+  });
+
+  it('a reused session follows the running turn, and a resumed turn keeps its owner', async () => {
+    const lease = mainWindowLease((call) => ({
+      ok: true,
+      originChatId: call.input.originChatId,
+    }));
+    const chat = chatIn(PIPELINE_EDITOR_WORKTREE_ID);
+    // One runtime for the session's whole life, as a reused session keeps it.
+    const editor = sessionRuntime(PIPELINE_EDITOR_WORKTREE_ID);
+    await bindPipelineEditorTurn(chat, 'turn-1', 'new');
+    await expect(editor.requestEditorState('s-1')).resolves.toMatchObject({
+      ok: true,
+    });
+    // A retried call after the switch gets nothing, not its first result.
+    selected = { kind: 'personal' };
+    await expect(editor.requestEditorState('s-1')).resolves.toMatchObject({
+      ok: false,
+    });
+    // The next turn, started under Personal, acts for Personal.
+    await bindPipelineEditorTurn(chat, 'turn-2', 'new');
+    await expect(editor.requestEditorState('s-2')).resolves.toMatchObject({
+      ok: true,
+    });
+    // A dispatch whose chat the next one rebound never reaches the provider.
+    expect(() => assertPipelineEditorTurnCurrent(chat, 'turn-1')).toThrow(
+      PipelineEditorTurnSupersededError,
+    );
+    expect(() => assertPipelineEditorTurnCurrent(chat, 'turn-2')).not.toThrow();
+    // A turn resumed after a tool reload keeps the owner it started with.
+    selected = ORG_A;
+    await expect(
+      bindPipelineEditorTurn(chat, 'turn-2', 'resume'),
+    ).rejects.toBeInstanceOf(WorkflowTurnOwnerChangedError);
+    expect(lease.calls).toHaveLength(2);
+  });
+
+  it("an automatic retry acts for the failed turn's owner, not the one selected when it runs", async () => {
+    const chat = chatIn(PIPELINE_EDITOR_WORKTREE_ID);
+    await bindPipelineEditorTurn(chat, 'failed', 'new');
+    selected = { kind: 'personal' };
+    await expect(
+      bindPipelineEditorTurn(chat, 'retry-1', 'retry'),
+    ).rejects.toBeInstanceOf(WorkflowTurnOwnerChangedError);
+    selected = ORG_A;
+    await expect(
+      bindPipelineEditorTurn(chat, 'retry-2', 'retry'),
+    ).resolves.toMatchObject({
+      originTurnId: 'retry-2',
+      originOwner: ORG_A,
+    });
+  });
+
+  it('a resumed turn whose chat a newer turn rebound is refused and leaves that binding', async () => {
+    const chat = chatIn(PIPELINE_EDITOR_WORKTREE_ID);
+    await bindPipelineEditorTurn(chat, 'retry', 'new');
+    // A send under Personal binds the chat while the first turn reloads tools.
+    selected = { kind: 'personal' };
+    await bindPipelineEditorTurn(chat, 'manual', 'new');
+    await expect(
+      bindPipelineEditorTurn(chat, 'retry', 'resume'),
+    ).rejects.toBeInstanceOf(PipelineEditorTurnSupersededError);
+    expect(currentPipelineEditorTurn(chat)).toMatchObject({
+      originTurnId: 'manual',
+      originOwner: { kind: 'personal' },
+    });
+    expect(runningPipelineEditorTurn(chat, 'retry')).toMatchObject({
+      originOwner: ORG_A,
+    });
+  });
+
+  it("an automation change acts for its turn's owner, not the one selected when it runs", async () => {
+    const chat = chatIn(PIPELINE_EDITOR_WORKTREE_ID);
+    const editor = sessionRuntime(PIPELINE_EDITOR_WORKTREE_ID);
+    await bindPipelineEditorTurn(chat, 'turn-1', 'new');
+    selected = { kind: 'personal' };
+    mockResourceRuntimes.length = 0;
+    await editor.dispatchAutomationAction(
+      { type: 'automation.list', includeRuns: false },
+      { requestId: 'a-1' },
+    );
+    expect(mockResourceRuntimes).toEqual([
+      expect.objectContaining({ pinnedCallerOwner: ORG_A }),
+    ]);
+  });
+
+  it("a turn's new draft is saved for the turn's owner", async () => {
+    mainWindowLease((call) =>
+      call.toolName === 'ui.pipeline_editor.prepare_save'
+        ? {
+            ...saveReply('snap-new'),
+            snapshot: {
+              id: 'snap-new',
+              target: {},
+              pipeline: draft,
+            },
+          }
+        : { ok: true, originChatId: call.input.originChatId },
+    );
+    mockSaveArgs.length = 0;
+    mockInstruction.mockResolvedValue(definition(1));
+    const editor = await turnRuntime(PIPELINE_EDITOR_WORKTREE_ID);
+    await editor.dispatchEditorAction({ type: 'pipeline.save' }, 'n-1');
+    expect(mockSaveArgs[0]?.[3]).toBe(
+      'org:3f9a1c2e-5b7d-4e8f-a1b2-c3d4e5f60718',
+    );
+  });
+
+  it("a save waiting on the window keeps its own turn's owner when the next turn is bound", async () => {
+    const pending: InterfaceToolCall[] = [];
+    const lease = mainWindowLease((call) => {
+      if (call.toolName === 'ui.pipeline_editor.prepare_save') {
+        pending.push(call);
+        return null;
+      }
+      return { ok: true, originChatId: call.input.originChatId };
+    });
+    mockSaveArgs.length = 0;
+    mockInstruction.mockResolvedValue(definition(1));
+    const chat = chatIn(PIPELINE_EDITOR_WORKTREE_ID);
+    const editor = await turnRuntime(PIPELINE_EDITOR_WORKTREE_ID);
+    const saved = editor.dispatchEditorAction({ type: 'pipeline.save' }, 'p-1');
+    for (let tick = 0; tick < 20 && pending.length === 0; tick += 1)
+      await Promise.resolve();
+    const prepare = pending[0];
+    if (!prepare) throw new Error('prepare_save never sent');
+    // The chat's next turn starts under Personal while the save waits.
+    selected = { kind: 'personal' };
+    await bindPipelineEditorTurn(chat, 'turn-2', 'new');
+    lease.registry.reply('main-1', prepare.callId, {
+      requestId: prepare.callId,
+      ...saveReply('snap-wait'),
+      snapshot: { id: 'snap-wait', target: {}, pipeline: draft },
+    });
+    await saved;
+    expect(mockSaveArgs[0]?.[3]).toBe(
+      'org:3f9a1c2e-5b7d-4e8f-a1b2-c3d4e5f60718',
+    );
+  });
+
+  it("a turn's requests name its owner only while owners can be selected", async () => {
+    const lease = mainWindowLease((call) => ({
+      ok: true,
+      originChatId: call.input.originChatId,
+    }));
+    const editor = await turnRuntime(PIPELINE_EDITOR_WORKTREE_ID);
+    try {
+      mockContextsEnabled = true;
+      await editor.requestEditorState('o-1');
+      mockContextsEnabled = false;
+      await editor.requestEditorState('o-2');
+    } finally {
+      mockContextsEnabled = false;
+    }
+    expect(lease.calls.map((call) => call.input.originOwner)).toEqual([
+      'org:3f9a1c2e-5b7d-4e8f-a1b2-c3d4e5f60718',
+      undefined,
+    ]);
+  });
+
+  it('a turn already running keeps its own owner when a newer send binds the chat', async () => {
+    const lease = mainWindowLease((call) => ({
+      ok: true,
+      originChatId: call.input.originChatId,
+    }));
+    const chat = chatIn(PIPELINE_EDITOR_WORKTREE_ID);
+    let running: string | undefined;
+    // A runtime that reads the turn the provider is running, as dispatch's.
+    const editor = createPipelineEditorToolRuntime(
+      {
+        getMainWindow: (): null => null,
+        readTurnUserMessageId: () => runningTurn,
+      },
+      {
+        projectId: PIPELINE_EDITOR_PROJECT_ID,
+        worktreeId: PIPELINE_EDITOR_WORKTREE_ID,
+        chatId: CHAT_ID,
+        providerType: 'claude',
+        getTurn: () => runningPipelineEditorTurn(chat, running),
+      },
+    );
+    // An automatic retry under org A reaches the provider.
+    await bindPipelineEditorTurn(chat, 'failed', 'new');
+    await bindPipelineEditorTurn(chat, 'retry', 'retry');
+    running = 'retry';
+    // A manual send under Personal binds the chat while the retry runs.
+    selected = { kind: 'personal' };
+    await bindPipelineEditorTurn(chat, 'manual', 'new');
+    // The retry's tools still act for org A, so they are refused now.
+    await expect(editor.requestEditorState('m-1')).resolves.toMatchObject({
+      ok: false,
+    });
+    expect(lease.calls).toHaveLength(0);
+    // Once the provider runs the manual send, its tools act for Personal.
+    running = 'manual';
+    await expect(editor.requestEditorState('m-2')).resolves.toMatchObject({
+      ok: true,
+    });
+    expect(lease.calls).toHaveLength(1);
   });
 });

@@ -27,6 +27,11 @@ import {
   mcpExtraHeadersProblem,
 } from '@canopy/protocol/mcp-servers';
 import { isLoopbackMcpHost } from '@canopy/ui-app/capability';
+import {
+  deleteDesktopMcpServer,
+  saveDesktopMcpServer,
+  uninstallDesktopInstalledItem,
+} from '@/lib/desktopMcpSignIn';
 import { pointRefsAt } from '@/lib/mcpServerRefs';
 import { useGitHubStore } from '@/stores/githubStore';
 import type { AccountMcpActions } from '@/hooks/useAccountMcpActions';
@@ -42,7 +47,7 @@ export const CLOUD_LOOPBACK_UNSUPPORTED =
 export const CLOUD_HTTPS_REQUIRED =
   'Use an HTTPS URL to add this server to your cloud account.';
 export const CLOUD_SIGN_IN_REQUIRED =
-  'Sign in to add this server to your cloud account.';
+  'Log in to add this server to your cloud account.';
 export const CLOUD_CONNECT_FAILED =
   'Could not add this server to your cloud account. Try again.';
 // A move carries one configuration into one cloud connection, so references
@@ -304,7 +309,7 @@ export async function promoteCustomMcpServer(
     onStarted: async (connection): Promise<void> => {
       // The device token stays until the cloud connects: a cancelled move
       // restores this server by reference, and the reference needs it.
-      await window.mcpServers.saveServer({
+      await saveDesktopMcpServer({
         ...server,
         definition: {
           ...definition,
@@ -325,7 +330,7 @@ export async function promoteCustomMcpServer(
     // it is now, so edits saved meanwhile stay.
     onConnected: async (connection): Promise<void> => {
       const current = (await window.mcpServers.loadServer(row.id)).server;
-      await window.mcpServers.saveServer({
+      await saveDesktopMcpServer({
         ...current,
         configs: withoutAuthTokens(current.configs),
         accountConnectionId: connection.id,
@@ -335,7 +340,7 @@ export async function promoteCustomMcpServer(
     // was, keeping the handler the index held for it before.
     onCancelled: async (connection): Promise<void> => {
       cancelled = true;
-      await window.mcpServers.saveServer({
+      await saveDesktopMcpServer({
         ...server,
         definition: {
           ...definition,
@@ -365,11 +370,14 @@ export async function requireCapturedMcpAccount(
 }
 
 /** Develop's device removal: a failure opens repair and rethrows. */
-async function deleteDeviceMcpServer(serverId: string): Promise<void> {
+async function deleteDeviceMcpServer(
+  serverId: string,
+  isCurrent: () => boolean,
+): Promise<void> {
   try {
-    await window.mcpServers.deleteServer(serverId);
+    await deleteDesktopMcpServer(serverId);
   } catch (error) {
-    requestMcpRemovalRepair(serverId);
+    if (isCurrent()) requestMcpRemovalRepair(serverId);
     throw error;
   }
 }
@@ -388,16 +396,17 @@ async function deleteDeviceMcpServer(serverId: string): Promise<void> {
 async function uninstallDeviceMcpServer(
   serverId: string,
   serverName: string,
+  isCurrent: () => boolean,
 ): Promise<void> {
   const reportCleanup = captureMcpDeleteCleanupReporter();
   const target: InstalledItemUninstallTarget = { kind: 'mcp-server', serverId };
   let result: InstalledItemMutationResult;
   try {
-    result = await window.installedItems.uninstall({ target });
+    result = await uninstallDesktopInstalledItem({ target });
   } catch (error) {
     // Recorded, not shown: develop's delete still removes the server.
     reportClientAppError(error);
-    await deleteDeviceMcpServer(serverId);
+    await deleteDeviceMcpServer(serverId, isCurrent);
     return;
   }
   if (
@@ -410,7 +419,7 @@ async function uninstallDeviceMcpServer(
   // An incomplete removal stays with its receipt and repair; ordinary delete
   // must not bypass a saved custody recovery.
   if (!result.errors.some((error) => error.code === 'uninstall_incomplete')) {
-    await deleteDeviceMcpServer(serverId);
+    await deleteDeviceMcpServer(serverId, isCurrent);
     return;
   }
   if (
@@ -420,7 +429,7 @@ async function uninstallDeviceMcpServer(
     reportCleanup({ serverId, serverName });
     return;
   }
-  requestMcpRemovalRepair(serverId);
+  if (isCurrent()) requestMcpRemovalRepair(serverId);
   const message = result.errors
     .map((error) => error.message)
     .filter((text) => text.length > 0)
@@ -436,10 +445,12 @@ export async function deleteDesktopMcpTarget({
   connection,
   expectedAccountId,
   uninstallDeviceServer,
+  isCurrent = () => true,
 }: {
   serverId?: string;
   connection?: AccountMcpConnectionSummary;
   expectedAccountId?: string;
+  isCurrent?: () => boolean;
   /**
    * New Customize's Delete stands in for the hidden Uninstall, so it removes
    * the device server the way Uninstall does. Account removal is unchanged.
@@ -452,8 +463,12 @@ export async function deleteDesktopMcpTarget({
   if (connection && expectedAccountId)
     await requireCapturedMcpAccount(expectedAccountId);
   if (serverId && uninstallDeviceServer)
-    await uninstallDeviceMcpServer(serverId, uninstallDeviceServer.serverName);
-  else if (serverId) await deleteDeviceMcpServer(serverId);
+    await uninstallDeviceMcpServer(
+      serverId,
+      uninstallDeviceServer.serverName,
+      isCurrent,
+    );
+  else if (serverId) await deleteDeviceMcpServer(serverId, isCurrent);
   if (!connection) return;
   if (!serverId) {
     const { removed } = await window.mcpServers.removeAccountConnection(
@@ -467,16 +482,17 @@ export async function deleteDesktopMcpTarget({
     const { removed } = await window.mcpServers.removeAccountConnection(
       connection.id,
     );
-    if (!removed)
+    if (!removed && isCurrent())
       useGitHubStore
         .getState()
         .addToast(DELETED_HERE_REMOVE_UNSUPPORTED, 'error');
   } catch (error) {
-    useGitHubStore
-      .getState()
-      .addToast(DELETED_HERE_REMOVE_FAILED, 'error', undefined, {
-        caught: error,
-      });
+    if (isCurrent())
+      useGitHubStore
+        .getState()
+        .addToast(DELETED_HERE_REMOVE_FAILED, 'error', undefined, {
+          caught: error,
+        });
   }
 }
 
@@ -485,13 +501,15 @@ export async function moveDesktopMcpTarget({
   data,
   connection,
   expectedAccountId,
+  isCurrent = () => true,
 }: {
   data: SaveMcpServerRequest;
   connection: AccountMcpConnectionSummary;
   expectedAccountId?: string;
+  isCurrent?: () => boolean;
 }): Promise<void> {
   if (expectedAccountId) await requireCapturedMcpAccount(expectedAccountId);
-  await window.mcpServers.saveServer(data);
+  await saveDesktopMcpServer(data);
   await pointRefsAt(accountConnectionRefs(connection), {
     serverId: data.definition.id,
     configId: getDefaultConfigId(data.configs),
@@ -501,11 +519,12 @@ export async function moveDesktopMcpTarget({
     const { removed } = await window.mcpServers.removeAccountConnection(
       connection.id,
     );
-    if (!removed)
+    if (!removed && isCurrent())
       useGitHubStore.getState().addToast(MOVED_REMOVE_UNSUPPORTED, 'error');
   } catch (error) {
-    useGitHubStore
-      .getState()
-      .addToast(MOVED_REMOVE_FAILED, 'error', undefined, { caught: error });
+    if (isCurrent())
+      useGitHubStore
+        .getState()
+        .addToast(MOVED_REMOVE_FAILED, 'error', undefined, { caught: error });
   }
 }

@@ -22,6 +22,7 @@ import type {
 } from '../installed-items';
 import type { McpRemovalRecovery } from '../mcp-removal';
 import type { McpHttpAuthHandler } from '../mcp-servers';
+import type { MessagingChannelListening } from '../messaging-channels/index';
 import type { PlanModeHintRecord } from '../onboarding';
 import type { OnboardingTipDismissals } from '../onboarding-tips';
 import type { GitHubStarPromptRecord } from '../onboarding/github-star-prompt';
@@ -872,6 +873,16 @@ export interface PreferencesData extends TerminalDrawerPreferences {
    * status stay available so in-flight turns can finish and be read.
    */
   slackOrchestratorRequestsEnabled: boolean;
+  /**
+   * Whether each messaging channel's requests may start Orchestrator turns
+   * on this computer (CAN-9004), keyed by channel id; a missing channel is
+   * off. Slack keeps `slackOrchestratorRequestsEnabled` above too: every
+   * writer sets both, and Slack listens only while both agree (see
+   * `messagingChannelListening` in `@canopy/protocol/messaging-channels`).
+   * Turned on per channel by Connect and by the channel row's Turn on in
+   * Settings → Connections, which also turn on `allowIncoming`.
+   */
+  messagingChannelRequestsEnabled: MessagingChannelListening;
   /** Injects organization memory into eligible interactive chat turns. */
   orgMemoryInjectionEnabled: boolean;
   /**

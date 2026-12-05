@@ -90,7 +90,7 @@ export const GITHUB_CLOUD_UNAVAILABLE_COPY =
   "Linking GitHub isn't available for your account yet.";
 
 export const GITHUB_CLOUD_SIGNED_OUT_COPY =
-  'Your session ended. Sign in again to continue.';
+  'Your session ended. Log in again to continue.';
 
 /** A failed GitHub for cloud call. Its message is never user copy. */
 export class GitHubCloudApiError extends Error {

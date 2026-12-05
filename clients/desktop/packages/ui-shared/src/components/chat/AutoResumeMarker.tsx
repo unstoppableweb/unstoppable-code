@@ -6,6 +6,7 @@ import {
 import { useChatAppName } from '../chat-look';
 import { ChatCopyAction } from './ChatCopyAction';
 import { getWindow } from '../../lib/window-registry';
+import { CHAT_META_TEXT_CLASS } from '../../primitives/control-button-shared';
 
 // Cached at module load: transcript rows render often. The marker always
 // shows its date so the label never depends on when it is rendered.
@@ -55,11 +56,11 @@ export function autoResumeHeadline(
           : 'Resumed after a usage limit',
       );
     case 'provider_sign_in':
-      return withTime('Resumed after signing in');
+      return withTime('Resumed after logging in');
     case 'authentication':
       return withTime('Resumed after an account change');
     case 'auth_recovery':
-      return withTime('Resumed after sign-in recovery');
+      return withTime('Resumed after login recovery');
     case undefined:
       return withTime('Sent automatically');
   }
@@ -189,7 +190,7 @@ export const AutoResumeMarker = memo(function AutoResumeMarker({
       data-auto-resume-resends={
         autoResume ? String(autoResume.resendsUserMessage) : undefined
       }
-      className="flex flex-col items-center py-2 gap-0.5 text-2xs fg-tertiary"
+      className={`flex flex-col items-center py-2 gap-0.5 ${CHAT_META_TEXT_CLASS}`}
     >
       <div className="flex w-full min-w-0 items-center gap-2">
         <span aria-hidden="true" className="min-w-4 flex-1 border-t" />

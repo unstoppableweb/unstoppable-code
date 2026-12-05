@@ -6,7 +6,11 @@ import {
 } from '@canopy/core-platform';
 import {
   authenticateMigrationDestination,
+  encodeMigrationFrame,
+  parseMigrationCoreFrame,
+  REMOTE_CONTROL_DEVICE_KEY_SLOT,
   type MigrationDaemonExpectation,
+  type MigrationWireFrame,
 } from '@canopy/core-runtime/node/vault';
 import { createCanopyFramedConnection } from '@canopy/core-transport';
 import {
@@ -26,6 +30,77 @@ export const ELECTRON_MIGRATION_ROLE = Object.freeze({
   reason: 'release-gate-and-v5-ports',
 } as const);
 
+/**
+ * The Remote Control device key as the launcher sends it to the daemon's copy
+ * slot (CAN-8407). Compiled off with the launch role.
+ */
+export interface ElectronMigrationDeviceKey {
+  /**
+   * The saved key's PKCS#8 with its public record refreshed first, or null
+   * without a saved key. Never creates a key. The caller zeroes the bytes.
+   */
+  read(): Promise<Uint8Array | null>;
+}
+
+/**
+ * Hello, then the device key for its own offer only; other offers get no
+ * frame. Never fails the launch: the next launch offers again.
+ */
+async function importDeviceKey(
+  exchange: (frame: MigrationWireFrame) => Promise<readonly unknown[]>,
+  deviceKey: ElectronMigrationDeviceKey,
+  signal: AbortSignal,
+): Promise<void> {
+  let value: Uint8Array | null = null;
+  let reading: Promise<Uint8Array | null> | undefined;
+  try {
+    // Read first: the record must be current when hello makes the offer.
+    reading = deviceKey.read();
+    value = await Promise.race([
+      reading,
+      new Promise<never>((_, reject) => {
+        signal.throwIfAborted();
+        signal.addEventListener(
+          'abort',
+          () => reject(new Error('The device key read timed out.')),
+          { once: true },
+        );
+      }),
+    ]);
+    const frames = await exchange(encodeMigrationFrame({ type: 'hello' }));
+    if (!value) return;
+    const [offer] = frames.flatMap((raw) => {
+      const parsed = parseMigrationCoreFrame(raw);
+      return parsed.ok &&
+        parsed.frame.type === 'offer' &&
+        parsed.frame.slot === REMOTE_CONTROL_DEVICE_KEY_SLOT.id
+        ? [parsed.frame]
+        : [];
+    });
+    if (!offer) return;
+    await exchange(
+      encodeMigrationFrame({
+        type: 'import',
+        sessionId: offer.sessionId,
+        challenge: offer.challenge,
+        operation: offer.operation,
+        purpose: offer.purpose,
+        value,
+      }),
+    );
+  } catch {
+    // Migration is best effort; the launch goes on.
+  } finally {
+    value?.fill(0);
+    // A key that lands after the budget is zeroed and never sent.
+    if (!value)
+      void reading?.then(
+        (late) => late?.fill(0),
+        () => undefined,
+      );
+  }
+}
+
 /** Electron main only. The native channel and authenticated client never leave this closure. */
 export function createElectronMigrationLaunch(
   options:
@@ -35,6 +110,7 @@ export function createElectronMigrationLaunch(
         readonly children: OwnedChildServices;
         readonly peerIdentity: PeerIdentityServices;
         readonly expected: MigrationDaemonExpectation;
+        readonly deviceKey?: ElectronMigrationDeviceKey;
       },
 ): CanopyDaemonMigrationLaunch | undefined {
   if (!options.enabled) return undefined;
@@ -89,7 +165,27 @@ export function createElectronMigrationLaunch(
           clientName: 'migration-launcher',
           clientVersion: '1',
         });
-        // V5 owns source reads and deletion; no plaintext is read by this disabled leg.
+        // V5 owns deletion; the device key is the only source read here.
+        if (options.deviceKey) {
+          // One budget for the key read and both exchanges; the daemon
+          // recovers and verifies before it answers.
+          const exchangeSignal = AbortSignal.any([
+            signal,
+            AbortSignal.timeout(5000),
+          ]);
+          await importDeviceKey(
+            async (frame) =>
+              (
+                await client.instruction(
+                  'core.vaultMigration.exchange',
+                  { frame },
+                  { signal: exchangeSignal },
+                )
+              ).frames,
+            options.deviceKey,
+            exchangeSignal,
+          );
+        }
         void child.exited
           .then(
             () => client.close(),

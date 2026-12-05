@@ -1,7 +1,10 @@
 /** Build-time payload checks only; these receipts are not load-time authorization. */
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { isX64PeImage, stripPeAuthenticodeSignature } from './pe-signature.mjs';
+import {
+  isPeImageForArch,
+  stripPeAuthenticodeSignature,
+} from './pe-signature.mjs';
 import {
   chmodSync,
   copyFileSync,
@@ -24,6 +27,7 @@ const TARGETS = new Set([
   'darwin-arm64',
   'darwin-x64',
   'win32-x64',
+  'win32-arm64',
   'linux-x64',
   'linux-arm64',
 ]);
@@ -66,9 +70,9 @@ export function assertSecretProtectionBinary(path, target) {
       `Native vault payload must be an ELF shared object: ${path}`,
     );
   if (platform === 'win32') {
-    if (!isX64PeImage(bytes))
+    if (!isPeImageForArch(bytes, arch))
       throw new Error(
-        `Native vault payload must be an x64 PE32+ image: ${path}`,
+        `Native vault payload must be a ${arch} PE32+ image: ${path}`,
       );
     const pe = bytes.readUInt32LE(0x3c);
     if (bytes.length < pe + 24 || (bytes.readUInt16LE(pe + 22) & 0x2000) === 0)

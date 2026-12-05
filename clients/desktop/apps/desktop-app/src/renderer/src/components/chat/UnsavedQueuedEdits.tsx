@@ -3,6 +3,7 @@ import { useShallow } from 'zustand/react/shallow';
 import { UnsavedMessageEdits } from '@canopy/ui-shared/components';
 import { useChatStore as useLiveChatStore } from '@/stores/chatStore';
 import type { UnsavedQueuedEdit } from '@/stores/chat/state';
+import { unsavedQueuedEditShown } from '@/stores/chat/slices/queue';
 import { useChatSurfaceStore } from '@/stores/chat/surface-store';
 import { requestChatComposerText } from '@canopy/app-core';
 
@@ -28,7 +29,10 @@ export function UnsavedQueuedEdits({
   const edits = useChatStore(
     useShallow((state) =>
       state.unsavedQueuedEdits.filter(
-        (edit) => edit.worktreeKey === worktreeKey && edit.chatId === chatId,
+        (edit) =>
+          edit.worktreeKey === worktreeKey &&
+          edit.chatId === chatId &&
+          unsavedQueuedEditShown(state, edit),
       ),
     ),
   );

@@ -1,20 +1,30 @@
 /** @jest-environment jsdom */
 /**
  * CAN-8614 golden: a person opens every chat a custom Bot has, the way they
- * open the Orchestrator's. The Bots sidebar list is flat (CAN-8871): a
- * Bot's chats are tabs on its page, not rows under its row. A workflow
+ * open the Orchestrator's. A custom Bot's sidebar row is flat (CAN-8871):
+ * its chats are tabs on its page, not rows under its row. The Orchestrator's
+ * existing chats list under its Bot row, and each can be archived there
+ * through the Orchestrator page, which owns them (CAN-9018). A workflow
  * run's Go to chat and a search-history result open the Bot on that run's
  * or result's chat, not on its Primary and not in the Orchestrator. Each
  * opener calls `api.appAdvisor.openWindow` (`app-advisor:window-open`). A
  * chat in the
  * Bot's Primary scope, its current Primary or an earlier Primary session,
  * is found there too, since that scope is never a Task.
+ *
+ * CAN-9103: in a main-window project chat, the "Message from <Bot>" line of a
+ * message a custom Bot's Task sent opens that Bot on that Task's chat, as it
+ * does inside the Bot window; an Orchestrator sender opens the Orchestrator
+ * as before. A Bot main refuses (deleted or unavailable) opens nothing and
+ * the click does not fail: the renderer records the refusal once.
  */
 import { act, type JSX } from 'react';
+import type { CoworkWorkEntryMeta } from '@canopy/desktop-shared/types';
 import { createRoot, type Root } from 'react-dom/client';
 import type { BotsSnapshot } from '@canopy/app-core';
 import type { BotRecord } from '@canopy/protocol/canopy-core/core';
 import {
+  APP_ADVISOR_BOT_ID,
   APP_ADVISOR_PROJECT_ID,
   BOT_PRIMARY_SCOPE_ID,
   projectIdForBotId,
@@ -30,7 +40,11 @@ import {
   resolveAvailableAutomationRunDestination,
 } from '@/components/automations/resolveAutomationRunDestination';
 import { navigateToChatCatalogEntry } from '@/components/command-palette/paletteProviders';
+import { useAppAdvisorSidebarEntries } from '@/components/app-advisor/AppAdvisorSidebarEntries';
 import { resolveChatOwner } from '@/lib/bots/bot-chat-owner';
+import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
+import { mainWindowSenderOpener } from '@/lib/agent-sent-sender-opener';
+import { useCurrentUiStateStore } from '@/stores/currentUiStateStore';
 import { useDesktopBotsSidebar } from '../useDesktopBotsSidebar';
 
 const BOT_ID: BotId = 'bot_01m8s1g2qf0nex3ns0tne8ac24';
@@ -44,6 +58,8 @@ const EARLIER_PRIMARY_CHAT_ID = '3c4d5e6f-7a8b-4c9d-8e0f-1a2b3c4d5e6f';
 const ARCHIVED_HOME_CHAT_ID = '6f7a8b9c-0d1e-4f2a-9b3c-4d5e6f7a8b9c';
 const FILE_TAB_ID = '9a0b1c2d-3e4f-4a5b-8c6d-7e8f9a0b1c2d';
 const UNKNOWN_CHAT_ID = 'b2c3d4e5-f6a7-4b8c-9d0e-1f2a3b4c5d6e';
+const ORCHESTRATOR_ENTRY_ID = 'c1d2e3f4-a5b6-4c7d-8e9f-0a1b2c3d4e5f';
+const OTHER_ORCHESTRATOR_ENTRY_ID = 'd2e3f4a5-b6c7-4d8e-9f0a-1b2c3d4e5f6a';
 
 const record: BotRecord = {
   botId: BOT_ID,
@@ -62,13 +78,26 @@ const record: BotRecord = {
   deletedAt: null,
 };
 
+/** The default Bot, whose row lists the Orchestrator's chats (CAN-9018). */
+const orchestratorRecord: BotRecord = {
+  ...record,
+  botId: APP_ADVISOR_BOT_ID,
+  kind: 'default',
+  name: 'Orchestrator',
+};
+
 jest.mock('@canopy/app-state/bots', (): object => ({
   ...jest.requireActual<object>('@canopy/app-state/bots'),
   useSharedBotsSnapshot: (): BotsSnapshot => ({
     status: 'ready',
-    bots: [record],
+    bots: [orchestratorRecord, record],
     writable: true,
   }),
+}));
+
+jest.mock('@canopy/desktop-instrumentation/client', (): object => ({
+  ...jest.requireActual<object>('@canopy/desktop-instrumentation/client'),
+  reportClientAppError: jest.fn(),
 }));
 
 jest.mock('@/stores/labsExperimentsStore', (): object => ({
@@ -101,6 +130,8 @@ function callableBridge(overrides: Record<string, unknown>): unknown {
 interface MainSide {
   /** Each window open request, as main received it. */
   readonly opened: Record<string, unknown>[];
+  /** Each window ensure request (never shows the window). */
+  readonly ensured: Record<string, unknown>[];
   /** The workspaces whose Work Entries were listed. */
   readonly listed: string[];
   /** The workspaces a chat was resolved in. */
@@ -112,8 +143,50 @@ interface MainSide {
  * Primary scope holds the current Primary, an earlier Primary session, a
  * file tab and an archived chat.
  */
-function installMain(): MainSide {
-  const side: MainSide = { opened: [], listed: [], resolvedIn: [] };
+/** Further Orchestrator chats past the two named ones, oldest last. */
+function extraOrchestratorEntryId(index: number): string {
+  return `e0000000-0000-4000-8000-${String(index).padStart(12, '0')}`;
+}
+
+function installMain({
+  extraOrchestratorChats = 0,
+  refuseOpen = false,
+}: {
+  readonly extraOrchestratorChats?: number;
+  /** Main refuses every open, as it does for a deleted Bot. */
+  readonly refuseOpen?: boolean;
+} = {}): MainSide {
+  const side: MainSide = {
+    opened: [],
+    ensured: [],
+    listed: [],
+    resolvedIn: [],
+  };
+  // The Orchestrator page archives what an ensure asks it to; main then
+  // lists the chat no more.
+  const archived = new Set<string>();
+  const orchestratorEntries = (): object[] =>
+    [
+      ORCHESTRATOR_ENTRY_ID,
+      OTHER_ORCHESTRATOR_ENTRY_ID,
+      ...Array.from({ length: extraOrchestratorChats }, (_, index) =>
+        extraOrchestratorEntryId(index + 1),
+      ),
+    ]
+      .filter((id) => !archived.has(id))
+      .map((id, index) => ({
+        id,
+        projectId: APP_ADVISOR_PROJECT_ID,
+        title:
+          id === ORCHESTRATOR_ENTRY_ID
+            ? 'Plan release'
+            : id === OTHER_ORCHESTRATOR_ENTRY_ID
+              ? 'Triage bugs'
+              : `Chat ${index + 1}`,
+        createdAt: NOW,
+        updatedAt: NOW,
+        lastMessageAt: NOW,
+      }));
   Object.defineProperty(window, 'api', {
     configurable: true,
     value: callableBridge({
@@ -122,8 +195,23 @@ function installMain(): MainSide {
         // what this test reads.
         openWindow: (request: Record<string, unknown>): Promise<never> => {
           side.opened.push(request);
-          return new Promise<never>(() => undefined);
+          return refuseOpen
+            ? Promise.reject(new Error('Bot was not found.'))
+            : new Promise<never>(() => undefined);
         },
+        ensureWindow: (request: Record<string, unknown>): Promise<object> => {
+          side.ensured.push(request);
+          const entryId = request.archiveWorkEntryId;
+          if (typeof entryId === 'string') archived.add(entryId);
+          return Promise.resolve({ open: false, focused: false });
+        },
+      }),
+      // The archive confirmation's reads: no live work, no schedule affected.
+      activity: callableBridge({
+        listLiveBgTasks: (): Promise<object> => Promise.resolve({ chats: {} }),
+      }),
+      automations: callableBridge({
+        listArchiveImpact: (): Promise<object[]> => Promise.resolve([]),
       }),
       workEntries: callableBridge({
         list: (request: { projectId: string }): Promise<object> => {
@@ -148,7 +236,9 @@ function installMain(): MainSide {
                       updatedAt: NOW,
                     },
                   ]
-                : [],
+                : request.projectId === APP_ADVISOR_PROJECT_ID
+                  ? orchestratorEntries()
+                  : [],
           });
         },
         resolveChat: (request: {
@@ -206,9 +296,42 @@ async function settle(): Promise<void> {
   }
 }
 
-function Sidebar(): JSX.Element {
+async function settleUntil(done: () => boolean): Promise<void> {
+  for (let turn = 0; turn < 60 && !done(); turn += 1) {
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    });
+  }
+}
+
+/** The Orchestrator's chat rows in the sidebar, in order. */
+function orchestratorChatRows(container: HTMLElement): HTMLElement[] {
+  return Array.from(
+    container.querySelectorAll<HTMLElement>(
+      '[data-testid^="sidebar-app-advisor-entry-"]',
+    ),
+  ).filter((row) =>
+    /^sidebar-app-advisor-entry-[0-9a-f-]{36}$/.test(row.dataset.testid ?? ''),
+  );
+}
+
+function Sidebar({
+  appAdvisorOpen = false,
+  appAdvisorDocked = false,
+  appAdvisorActiveEntryId = null,
+}: {
+  readonly appAdvisorOpen?: boolean;
+  readonly appAdvisorDocked?: boolean;
+  readonly appAdvisorActiveEntryId?: string | null;
+} = {}): JSX.Element {
+  // The Orchestrator's listed chats, as the app sidebar reads them.
+  const appAdvisorEntries: readonly CoworkWorkEntryMeta[] =
+    useAppAdvisorSidebarEntries(true, appAdvisorDocked);
   const sidebar = useDesktopBotsSidebar({
-    appAdvisorOpen: false,
+    appAdvisorEntries,
+    appAdvisorActiveEntryId,
+    appAdvisorDocked,
+    appAdvisorOpen,
     appAdvisorThinking: false,
     appAdvisorUnread: false,
     orchestratorPageEnabled: true,
@@ -253,7 +376,7 @@ describe("a custom Bot's other chats (CAN-8614)", () => {
     jest.restoreAllMocks();
   });
 
-  it("keeps the Bots list flat: no chats under the Bot's row, which opens its page", async () => {
+  it("keeps a custom Bot's row flat: no chats under the Bot's row, which opens its page", async () => {
     const main = installMain();
     act(() => {
       root.render(<Sidebar />);
@@ -263,10 +386,12 @@ describe("a custom Bot's other chats (CAN-8614)", () => {
       `[data-testid="sidebar-bot-${BOT_ID}"]`,
     );
     expect(row).not.toBeNull();
-    // A Bot's chats are tabs on its page, not rows under its sidebar row,
-    // so the sidebar does not list the Bot's Tasks at all.
+    // A custom Bot's chats are tabs on its page, not rows under its sidebar
+    // row, so the sidebar does not list the Bot's Tasks at all.
     expect(
-      container.querySelector('[data-testid^="sidebar-app-advisor-entry-"]'),
+      row?.parentElement?.querySelector(
+        '[data-testid^="sidebar-app-advisor-entry-"]',
+      ),
     ).toBeNull();
     expect(main.listed).not.toContain(BOT_PROJECT_ID);
     // The row opens the Bot's page (docked here), not one of its chats.
@@ -402,5 +527,290 @@ describe("a custom Bot's other chats (CAN-8614)", () => {
     });
     await resolveAvailableAutomationRunDestination(destination);
     expect(main.resolvedIn[0]).toBe(APP_ADVISOR_PROJECT_ID);
+  });
+});
+
+describe("a custom Bot's sender line in a project chat (CAN-9103)", () => {
+  afterEach(() => {
+    jest.restoreAllMocks();
+  });
+
+  it("opens the custom Bot on the sending Task's chat from the main window", async () => {
+    const main = installMain();
+    const sender = {
+      kind: 'bot',
+      botId: BOT_ID,
+      taskId: RUN_TASK_ID,
+      chatId: RUN_CHAT_ID,
+    } as const;
+    expect(mainWindowSenderOpener.canOpen(sender)).toBe(true);
+    mainWindowSenderOpener.open(sender);
+    await settle();
+    // Naming the Bot makes main find the chat in that Bot's workspace, not
+    // the Orchestrator's ("Unknown App Advisor chat").
+    expect(main.opened).toEqual([
+      expect.objectContaining({ botId: BOT_ID, chatId: RUN_CHAT_ID }),
+    ]);
+  });
+
+  it('opens an Orchestrator sender in the Orchestrator, as before', async () => {
+    const main = installMain();
+    mainWindowSenderOpener.open({
+      kind: 'bot',
+      botId: APP_ADVISOR_BOT_ID,
+      taskId: ORCHESTRATOR_ENTRY_ID,
+      chatId: RUN_CHAT_ID,
+    });
+    await settle();
+    expect(main.opened).toEqual([
+      expect.objectContaining({ chatId: RUN_CHAT_ID }),
+    ]);
+    expect(main.opened[0]).not.toHaveProperty('botId');
+  });
+
+  it('opens nothing for a Bot main refuses or an id that is no Bot, without failing', async () => {
+    const report = jest.mocked(reportClientAppError);
+    report.mockClear();
+    const main = installMain({ refuseOpen: true });
+    // A deleted Bot: main refuses the open; the click records the refusal
+    // once and does not reject.
+    mainWindowSenderOpener.open({
+      kind: 'bot',
+      botId: BOT_ID,
+      taskId: RUN_TASK_ID,
+      chatId: UNKNOWN_CHAT_ID,
+    });
+    await settle();
+    expect(main.opened).toEqual([
+      expect.objectContaining({ botId: BOT_ID, chatId: UNKNOWN_CHAT_ID }),
+    ]);
+    expect(report).toHaveBeenCalledTimes(1);
+    expect(report).toHaveBeenCalledWith(
+      expect.objectContaining({ message: 'Bot was not found.' }),
+    );
+    // An id that is no Bot's leaves the name plain text and opens nothing.
+    const unknown = {
+      kind: 'bot',
+      botId: 'not-a-bot',
+      taskId: RUN_TASK_ID,
+      chatId: RUN_CHAT_ID,
+    } as const;
+    expect(mainWindowSenderOpener.canOpen(unknown)).toBe(false);
+    mainWindowSenderOpener.open(unknown);
+    await settle();
+    expect(main.opened).toHaveLength(1);
+  });
+});
+
+const SHOW_ALL_TEST_ID = 'sidebar-app-advisor-entries-show-all';
+
+describe("the Orchestrator's existing chats under its Bot row (CAN-9018)", () => {
+  let container: HTMLDivElement;
+  let root: Root;
+
+  beforeEach(() => {
+    jest.spyOn(console, 'error').mockImplementation(() => undefined);
+    jest.spyOn(console, 'warn').mockImplementation(() => undefined);
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+  });
+
+  afterEach(() => {
+    act(() => root.unmount());
+    container.remove();
+    useCurrentUiStateStore.setState({ slices: {} });
+    jest.restoreAllMocks();
+  });
+
+  it('lists them under the Orchestrator row only, and an open chat carries the selection', async () => {
+    const main = installMain();
+    // The docked Orchestrator page reports its open chat.
+    useCurrentUiStateStore.setState({
+      slices: {
+        'appAdvisor.window': { activeWorkEntryId: ORCHESTRATOR_ENTRY_ID },
+      },
+    });
+    act(() => {
+      root.render(
+        <Sidebar
+          appAdvisorOpen
+          appAdvisorDocked
+          appAdvisorActiveEntryId={ORCHESTRATOR_ENTRY_ID}
+        />,
+      );
+    });
+    await settleUntil(() => orchestratorChatRows(container).length === 2);
+    expect(main.listed).toContain(APP_ADVISOR_PROJECT_ID);
+    // Five or fewer chats list whole, with no More row (CAN-9031).
+    expect(
+      container.querySelector(`[data-testid="${SHOW_ALL_TEST_ID}"]`),
+    ).toBeNull();
+    const orchestratorRow = container.querySelector<HTMLElement>(
+      `[data-testid="sidebar-bot-${APP_ADVISOR_BOT_ID}"]`,
+    );
+    const customRow = container.querySelector<HTMLElement>(
+      `[data-testid="sidebar-bot-${BOT_ID}"]`,
+    );
+    const chats = orchestratorChatRows(container);
+    expect(chats.map((chat) => chat.textContent)).toEqual([
+      expect.stringContaining('Plan release'),
+      expect.stringContaining('Triage bugs'),
+    ]);
+    // Nested under the Orchestrator's row; the custom Bot's row stays flat.
+    for (const chat of chats) {
+      expect(orchestratorRow?.parentElement?.contains(chat)).toBe(true);
+      expect(customRow?.parentElement?.contains(chat)).toBe(false);
+    }
+    // The open chat is selected, not the Orchestrator row.
+    expect(chats[0]?.getAttribute('aria-current')).toBe('page');
+    expect(chats[1]?.getAttribute('aria-current')).toBeNull();
+    expect(orchestratorRow?.getAttribute('aria-current')).toBeNull();
+
+    // On its Primary chat (no listed chat open), the Orchestrator row is.
+    act(() => {
+      root.render(
+        <Sidebar
+          appAdvisorOpen
+          appAdvisorDocked
+          appAdvisorActiveEntryId={null}
+        />,
+      );
+    });
+    expect(
+      container
+        .querySelector(`[data-testid="sidebar-bot-${APP_ADVISOR_BOT_ID}"]`)
+        ?.getAttribute('aria-current'),
+    ).toBe('page');
+
+    // Choosing a chat opens the Orchestrator page docked on it.
+    act(() => {
+      orchestratorChatRows(container)[1]?.click();
+    });
+    expect(main.opened).toEqual([
+      expect.objectContaining({
+        workEntryId: OTHER_ORCHESTRATOR_ENTRY_ID,
+        layout: 'docked',
+      }),
+    ]);
+  });
+
+  it('archives a chat through the Orchestrator page after the person confirms', async () => {
+    const main = installMain();
+    act(() => {
+      root.render(<Sidebar />);
+    });
+    await settleUntil(() => orchestratorChatRows(container).length === 2);
+    const rowTestId = `sidebar-app-advisor-entry-${ORCHESTRATOR_ENTRY_ID}`;
+    act(() => {
+      container
+        .querySelector<HTMLElement>(`[data-testid="${rowTestId}-menu"]`)
+        ?.click();
+    });
+    const archive = document.querySelector<HTMLElement>(
+      `[data-testid="${rowTestId}-archive"]`,
+    );
+    expect(archive?.textContent).toContain('Archive');
+    act(() => {
+      archive?.click();
+    });
+    // Nothing is archived before the person confirms.
+    expect(main.ensured).toEqual([]);
+    const dialog = document.querySelector<HTMLElement>(
+      `[data-testid="${rowTestId}-delete-dialog"]`,
+    );
+    expect(dialog?.textContent).toContain('Archive “Plan release”?');
+    const confirmButton = document.querySelector<HTMLButtonElement>(
+      `[data-testid="${rowTestId}-confirm-delete"]`,
+    );
+    await settleUntil(() => confirmButton?.disabled === false);
+    act(() => {
+      confirmButton?.click();
+    });
+    // Main hands the archive to the Orchestrator page without showing it.
+    await settleUntil(() => orchestratorChatRows(container).length === 1);
+    expect(main.ensured).toEqual([
+      { archiveWorkEntryId: ORCHESTRATOR_ENTRY_ID },
+    ]);
+    expect(main.opened).toEqual([]);
+    // Once main no longer lists it, the row leaves with its dialog.
+    expect(
+      orchestratorChatRows(container).map((row) => row.textContent),
+    ).toEqual([expect.stringContaining('Triage bugs')]);
+    expect(
+      document.querySelector(`[data-testid="${rowTestId}-delete-dialog"]`),
+    ).toBeNull();
+    // The archive settles on main's list, polled every half second.
+  }, 15_000);
+  it('lists the five newest chats, the rest behind More, like the Chats section (CAN-9031)', async () => {
+    installMain({ extraOrchestratorChats: 5 });
+    act(() => {
+      root.render(<Sidebar />);
+    });
+    await settleUntil(() => orchestratorChatRows(container).length > 0);
+    await settle();
+    const titles = (): (string | null)[] =>
+      orchestratorChatRows(container).map((row) => row.textContent);
+    const showAll = (): HTMLElement | null =>
+      container.querySelector<HTMLElement>(
+        `[data-testid="${SHOW_ALL_TEST_ID}"]`,
+      );
+    // Seven chats: the first five, newest first, then More with the two left.
+    expect(titles()).toEqual([
+      expect.stringContaining('Plan release'),
+      expect.stringContaining('Triage bugs'),
+      expect.stringContaining('Chat 3'),
+      expect.stringContaining('Chat 4'),
+      expect.stringContaining('Chat 5'),
+    ]);
+    expect(showAll()?.textContent).toBe('More2');
+    expect(showAll()?.getAttribute('aria-expanded')).toBe('false');
+    expect(showAll()?.getAttribute('aria-label')).toBe(
+      'More, show all 7 chats',
+    );
+
+    // More shows all seven; Less folds them back to five.
+    act(() => {
+      showAll()?.click();
+    });
+    expect(titles()).toHaveLength(7);
+    expect(titles()[6]).toContain('Chat 7');
+    expect(showAll()?.textContent).toBe('Less');
+    expect(showAll()?.getAttribute('aria-expanded')).toBe('true');
+    act(() => {
+      showAll()?.click();
+    });
+    expect(titles()).toHaveLength(5);
+    expect(showAll()?.textContent).toBe('More2');
+
+    // The open chat past the cap keeps its row; only the other one is behind
+    // More.
+    useCurrentUiStateStore.setState({
+      slices: {
+        'appAdvisor.window': { activeWorkEntryId: extraOrchestratorEntryId(5) },
+      },
+    });
+    act(() => {
+      root.render(
+        <Sidebar
+          appAdvisorOpen
+          appAdvisorDocked
+          appAdvisorActiveEntryId={extraOrchestratorEntryId(5)}
+        />,
+      );
+    });
+    await settle();
+    expect(titles()).toEqual([
+      expect.stringContaining('Plan release'),
+      expect.stringContaining('Triage bugs'),
+      expect.stringContaining('Chat 3'),
+      expect.stringContaining('Chat 4'),
+      expect.stringContaining('Chat 5'),
+      expect.stringContaining('Chat 7'),
+    ]);
+    expect(
+      orchestratorChatRows(container)[5]?.getAttribute('aria-current'),
+    ).toBe('page');
+    expect(showAll()?.textContent).toBe('More1');
   });
 });

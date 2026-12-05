@@ -311,6 +311,22 @@ export interface AgentChatSendContext {
    * worktree did.
    */
   newChat?: true;
+  /**
+   * Trusted, automation only (CAN-9022): `bots.create_task_chat` with
+   * `taskId: 'home'` creates a new tab beside the Orchestrator's Primary,
+   * admitted by the same scope check as + and Cmd/Ctrl+T. Never an empty or
+   * starter tab, which may be a person's. Refused for any other caller.
+   */
+  primaryScopeTab?: true;
+  /**
+   * Trusted (CAN-9023): set only by the Orchestrator's canonical
+   * `bots.create_task` agent action, whose receipt names its scope. With it,
+   * the Orchestrator's own Task for itself opens as a tab beside its Primary
+   * (`taskId: 'home'`) while Bots is on and the Primary is named. Callers
+   * whose result promises a registered Work Entry (the legacy
+   * `advisor-chat.*` adapter and the pipeline debug chat) never set it.
+   */
+  ownTaskPrimaryTab?: true;
   /** Injected in tests; defaults to the App Advisor watcher service. */
   watchers?: InlineChatWatcherReservationPort;
 }

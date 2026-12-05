@@ -370,7 +370,7 @@ export function StatusLabelSection(): JSX.Element {
               {tone === 'positive'
                 ? 'Connected'
                 : tone === 'attention'
-                  ? 'Needs sign-in'
+                  ? 'Needs login'
                   : 'Expired'}
             </StatusLabel>
           </SpecimenCell>

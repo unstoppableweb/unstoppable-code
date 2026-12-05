@@ -15,11 +15,8 @@ import {
   PlusLargeIcon,
   StopIcon,
 } from '@canopy/ui-shared/icons/AppIcons';
-import {
-  ONE_LINE_COMPOSER_BOX_STYLE,
-  VOICE_TAKE_EDITOR_CONTAINER_CLASS,
-} from '@/components/chat/ComposerLayout';
-import { VoiceRecordingRow } from '@/components/chat/VoiceRecordingRow';
+import { ONE_LINE_COMPOSER_BOX_STYLE } from '@/components/chat/ComposerLayout';
+import { DictationComposerRow } from '@canopy/ui-shared/components';
 import { Surface } from '@canopy/ui-shared/components';
 
 /**
@@ -295,21 +292,21 @@ function useStreamingTranscript(): string {
 function OptionExpanded(): JSX.Element {
   const transcript = useStreamingTranscript();
   const readLevel = useFakeSpeechLevel();
-  const [since] = useState(() => Date.now());
   return (
     <div className={`${CHAT_COMPOSER_SHELL_CLASS} flex flex-col`}>
       <div
-        className={`px-4 pt-3.5 pb-1 text-s fg-primary ${VOICE_TAKE_EDITOR_CONTAINER_CLASS}`}
+        className={`px-4 pt-3.5 pb-1 text-s fg-primary min-h-[calc(2*var(--text-s--line-height)+1.125rem)]`}
       >
         {transcript || <span className="fg-tertiary">Start talking…</span>}
       </div>
       {/* The composer's real recording row, with synthetic levels. */}
-      <VoiceRecordingRow
+      <DictationComposerRow
+        phase="listening"
+        percent={null}
         readLevel={readLevel}
-        listeningSince={since}
+        inline={false}
         onCancel={(): void => {}}
-        onStop={(): void => {}}
-        onSend={(): void => {}}
+        onAccept={(): void => {}}
       />
     </div>
   );
@@ -401,7 +398,7 @@ export function ComposerVoiceOptionsLab({
         {OPTIONS.map((option) => (
           <Surface
             as="section"
-            variant="group"
+            variant="subtle"
             key={option.id}
             data-testid={`voice-option-${option.id}`}
           >

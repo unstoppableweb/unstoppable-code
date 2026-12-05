@@ -237,7 +237,7 @@ export function DesktopMcpManagementSections({
   const cloudReason = !accountEnabled
     ? 'Cloud connections are unavailable.'
     : !accountId
-      ? 'Sign in to manage cloud connections.'
+      ? 'Log in to manage cloud connections.'
       : undefined;
   const promotionReason =
     server && custom && !cloud

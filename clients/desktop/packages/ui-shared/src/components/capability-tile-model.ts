@@ -147,7 +147,7 @@ const REFERENCE_STATES: Record<
 > = {
   installed: { label: 'Installed', tone: 'muted' },
   available: { label: 'Not installed', tone: 'muted' },
-  'needs-auth': { label: 'Needs sign-in', tone: 'warning', glyph: 'needs-you' },
+  'needs-auth': { label: 'Needs login', tone: 'warning', glyph: 'needs-you' },
   unknown: undefined,
 };
 

@@ -492,7 +492,7 @@ async function run(
           error: {
             code: 'invalid_payload',
             message:
-              'MCP sign-in preferences cannot be changed here. Leave them out, or change them in Settings.',
+              'MCP login preferences cannot be changed here. Leave them out, or change them in Settings.',
           },
         };
       // Only what is installed and usable now: no install, fetch or sign-in

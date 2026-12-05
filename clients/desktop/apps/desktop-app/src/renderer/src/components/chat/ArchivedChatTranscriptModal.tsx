@@ -390,6 +390,7 @@ export function ArchivedChatTranscriptModal({
               />
             }
             transcriptTurns={tab?.transcriptWindow?.turns}
+            transcriptMessageOrdinals={tab?.transcriptWindow?.messageOrdinals}
             onLoadTurn={loadTurn}
             turnPageId={turnPageId}
             turnLoading={pageLoading}

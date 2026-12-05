@@ -41,7 +41,10 @@ import {
   type CreateBotEntryInputs,
   type CreateProjectEntryInputs,
 } from '@canopy/execution-engine/pipelines/host-create-entry';
-import { APP_ADVISOR_BOT_ID } from '@canopy/protocol/chat-targets';
+import {
+  APP_ADVISOR_BOT_ID,
+  BOT_PRIMARY_SCOPE_ID,
+} from '@canopy/protocol/chat-targets';
 import type { SidebarItemGroupScope } from '@canopy/protocol/sidebar';
 import { z } from 'zod';
 import {
@@ -56,6 +59,7 @@ import {
 import type { CanopyInjectedToolRuntime } from '../canopy-tools/core';
 import { ADVISOR_ACCESS_DISABLED_MESSAGE } from '../lib/app-advisor-project-agent-access';
 import { readChatTabsFile } from '../lib/chat-tabs-reader';
+import { automationPrimaryTabForStep } from '../automations/automation-primary-tab';
 import {
   logMainProcessError,
   logMainProcessWarn,
@@ -86,6 +90,8 @@ export interface CreateEntryHostDeps {
     plannedTaskId: string,
   ) => AgentProjectBotPort<CanopyInjectedToolRuntime>;
   receipts?: AgentActionReceiptStore<CanopyInjectedToolRuntime>;
+  /** Injected in tests; defaults to the automation's Primary tab rule (CAN-9022). */
+  primaryTab?: typeof automationPrimaryTabForStep;
 }
 
 type EntryRequest =
@@ -483,6 +489,25 @@ async function runOperation(
       "This step's earlier attempt couldn't be read. Check the project before retrying.",
     );
   }
+  // CAN-9022: with Bots on, an automation's own Orchestrator workflow posts
+  // to its tab beside the Primary, so no task is created: the send step
+  // finds or opens the tab in the Primary scope. Decided only before any
+  // attempt was journaled; a resumed attempt finishes the task it started.
+  if (
+    read.kind === 'absent' &&
+    request.action === 'create-bot-entry' &&
+    target.id === APP_ADVISOR_BOT_ID &&
+    (await (deps.primaryTab ?? automationPrimaryTabForStep)(caller)) !== null
+  )
+    return {
+      status: 'success',
+      outputs: {
+        ...target.baseOutputs,
+        task_id: BOT_PRIMARY_SCOPE_ID,
+        task_created: 'false',
+        chat_created: 'false',
+      },
+    };
   let record: EntryAttemptRecord;
   let created: CreatedTask | undefined;
   if (read.kind === 'present') {

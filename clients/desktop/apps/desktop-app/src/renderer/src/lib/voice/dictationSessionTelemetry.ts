@@ -6,7 +6,6 @@ import type { ChatMessageSendSurface } from '../chatMessageSendTelemetry';
 import {
   VoiceMicrophoneError,
   VoicePermissionError,
-  VoiceSpeechPermissionError,
   VoiceUnsupportedError,
 } from './voice-types';
 
@@ -76,7 +75,6 @@ export function dictationFailureReasonForStartError(
         return 'unknown';
     }
   }
-  if (error instanceof VoiceSpeechPermissionError) return 'permission_denied';
   // A bare permission error does not say what went wrong.
   if (error instanceof VoicePermissionError) return 'unknown';
   if (error instanceof VoiceUnsupportedError) return 'unsupported';

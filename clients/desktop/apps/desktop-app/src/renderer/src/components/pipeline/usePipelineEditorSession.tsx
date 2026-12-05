@@ -154,6 +154,11 @@ export interface PipelineEditorSessionOptions {
    * whether or not that save reached main.
    */
   saveCommand?: (agentPipelineId?: string) => Promise<PipelineHostSaveResult>;
+  /**
+   * The workflow assistant scope the editor is bound to (phase 01g2): the
+   * one its own assistant shows, read when a workflow turn's tool acts.
+   */
+  getWorkflowScopeId?: () => string | undefined;
 }
 
 export interface PreparedPipelineDiscard {
@@ -333,6 +338,7 @@ export function usePipelineEditorSession(
     runWithoutGuard,
     onSaved,
     saveCommand,
+    getWorkflowScopeId,
   }: PipelineEditorSessionOptions = {},
 ): PipelineEditorSession {
   const [editorTarget, setEditorTarget] = useState<PipelineEditorTarget>({
@@ -536,9 +542,13 @@ export function usePipelineEditorSession(
     (s) => s.unregisterEditorController,
   );
 
+  const getWorkflowScopeIdRef = useRef(getWorkflowScopeId);
+  getWorkflowScopeIdRef.current = getWorkflowScopeId;
+
   useEffect(() => {
     const adapter: PipelineEditorControllerAdapter = {
       getTarget: () => editorTargetRef.current,
+      getWorkflowScopeId: () => getWorkflowScopeIdRef.current?.(),
       getEditor: () => editorRef.current,
       isRawMode: () => isRawModeRef.current,
       getRawYamlText: () => rawYamlTextRef.current,

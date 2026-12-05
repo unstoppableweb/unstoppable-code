@@ -503,7 +503,17 @@ export function encodeDeltaJournalFrame(record: AnyDeltaJournalRecord): {
   frame: Buffer;
   digest: string;
 } {
-  const payload = Buffer.from(JSON.stringify(record), 'utf8');
+  return frameDeltaJournalPayload(Buffer.from(JSON.stringify(record), 'utf8'));
+}
+
+/**
+ * Frame payload bytes as they are stored: a record's JSON, or, for a sealed
+ * scope, its envelope. The checksum and the chain digest cover these bytes.
+ */
+export function frameDeltaJournalPayload(payload: Buffer): {
+  frame: Buffer;
+  digest: string;
+} {
   if (payload.length > MAX_RECORD_PAYLOAD_BYTES)
     throw new Error('Delta journal record exceeds the maximum record size');
   const checksum = createHash('sha256').update(payload).digest();
@@ -543,7 +553,12 @@ function probeFrame(bytes: Buffer, offset: number): FrameProbe {
  * record of the batch the invalid bytes are in: the batch was one unsynced
  * append, so the tail starts at the invalid bytes.
  */
-export function scanDeltaJournalFrames(bytes: Buffer): DeltaJournalFrameScan {
+export async function scanDeltaJournalFrames(
+  bytes: Buffer,
+  /** A sealed scope's frame payloads are envelopes; this opens one. */
+  openPayload: (frame: DeltaJournalFrame) => Promise<Buffer> = (frame) =>
+    Promise.resolve(frame.payload),
+): Promise<DeltaJournalFrameScan> {
   const frames: DeltaJournalFrame[] = [];
   let offset = 0;
   let stop: FrameProbe | undefined;
@@ -568,7 +583,7 @@ export function scanDeltaJournalFrames(bytes: Buffer): DeltaJournalFrameScan {
     // Group commit writes a batch with one append and one sync. A verified
     // frame of the batch the damage is in was never acknowledged either.
     // Any other verified frame was appended after that batch's sync.
-    if (!continuesBatchFrom(probe, offset))
+    if (!(await continuesBatchFrom(probe, offset, openPayload)))
       throw new ChatDeltaJournalIntegrityError(
         `Delta journal is corrupt at byte ${offset} before a later valid record`,
       );
@@ -595,13 +610,14 @@ export function scanDeltaJournalFrames(bytes: Buffer): DeltaJournalFrameScan {
  * batch's first frame (`batchStart`), which only a record that is not the
  * first of its batch does.
  */
-function continuesBatchFrom(
+async function continuesBatchFrom(
   frame: DeltaJournalFrame,
   damagedAt: number,
-): boolean {
+  openPayload: (frame: DeltaJournalFrame) => Promise<Buffer>,
+): Promise<boolean> {
   let value: unknown;
   try {
-    value = JSON.parse(frame.payload.toString('utf8'));
+    value = JSON.parse((await openPayload(frame)).toString('utf8'));
   } catch {
     return false;
   }

@@ -162,7 +162,7 @@ it.each([true, false])(
 it('a failed Antigravity sign-in shows the reason it printed', async () => {
   remote = true;
   const reason =
-    'Google sign-in did not complete: invalid_grant: Malformed auth code.';
+    'Google login did not complete: invalid_grant: Malformed auth code.';
   await act(async () => {
     root.render(<AuthLoginModal provider="antigravity" onClose={jest.fn()} />);
     await Promise.resolve();
@@ -191,7 +191,7 @@ it.each([true, false])(
         Promise.resolve({ antigravity: [{ id: 'gemini-3-pro' }] }),
       ),
     });
-    const reason = 'Google sign-in did not complete: invalid_grant: Bad code.';
+    const reason = 'Google login did not complete: invalid_grant: Bad code.';
     const onClose = jest.fn();
     await act(async () => {
       root.render(<AuthLoginModal provider="antigravity" onClose={onClose} />);
@@ -255,7 +255,7 @@ it('replays output and exit that arrive before the start answers', async () => {
         }),
     ),
   });
-  const reason = 'Google sign-in did not complete: early failure.';
+  const reason = 'Google login did not complete: early failure.';
   await act(async () => {
     root.render(<AuthLoginModal provider="antigravity" onClose={jest.fn()} />);
     await Promise.resolve();

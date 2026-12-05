@@ -119,7 +119,7 @@ export function ProviderSignInRow({
       <CodexIcon size="md" className="shrink-0 fg-primary" />
     );
   const statusLine: ReactNode = !status ? (
-    'Checking sign-in…'
+    'Checking login…'
   ) : status.authenticated ? (
     signedInProviderLine(status, detail)
   ) : (
@@ -137,10 +137,10 @@ export function ProviderSignInRow({
       disabled={status === null}
       data-testid={`auth-panel-${provider}-connect`}
       aria-label={
-        status?.authenticated ? `Change ${name} account` : `Sign in to ${name}`
+        status?.authenticated ? `Change ${name} account` : `Log in to ${name}`
       }
     >
-      {status?.authenticated ? 'Change account' : 'Sign in'}
+      {status?.authenticated ? 'Change account' : 'Log in'}
     </ProviderRowAction>
   );
   if (onOpenSettings) {

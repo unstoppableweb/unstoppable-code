@@ -75,7 +75,7 @@ export function PlanAccountUsage({
     }
   }
   const status = needsConnection
-    ? `Sign in to ${label} to see plan limits.`
+    ? `Log in to ${label} to see plan limits.`
     : errorKind === 'unsupported'
       ? `${label} doesn't report plan limits for this account.`
       : failed

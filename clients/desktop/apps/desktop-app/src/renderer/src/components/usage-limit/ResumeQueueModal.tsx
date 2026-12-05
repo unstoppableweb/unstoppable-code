@@ -317,7 +317,7 @@ export function ResumeQueueModal(): JSX.Element | null {
             error={visibleError}
           />
         </div>
-        <Surface variant="group" className="flex min-h-0 flex-col">
+        <Surface variant="subtle" className="flex min-h-0 flex-col">
           <div className="overflow-hidden">
             <ol
               className="max-h-[45vh] overflow-y-auto px-3"

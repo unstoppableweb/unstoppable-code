@@ -59,6 +59,14 @@ import {
 } from '../transcript-stream-paths';
 import { isErrnoException, isRecord } from '../../../type-guards';
 import {
+  chatDelegationStreamActiveSidecarCodec,
+  chatManifestRecord,
+  chatScopeSealingForDirectory,
+  decodeChatScopeRecordText,
+  readChatScopeRecordText,
+  type ChatActiveSidecarCodec,
+} from '../chat-scope-file-codec';
+import {
   assertNoNewerChatStorageManifest,
   ChatDeltaJournalIntegrityError,
   journalFileFor,
@@ -70,13 +78,17 @@ import {
   loadStreamCatalog,
   applyStreamDescriptorUpdate,
   createEmptyStreamDescriptor,
+  decodeStreamMetadata,
   UnknownTranscriptStreamError,
   loadStreamRegistry,
   parseStreamCatalog,
   parseStreamDescriptor,
   parseStreamRegistry,
   publishedAtOrBefore,
+  readStreamMetadata,
   streamCatalogPath,
+  streamLogCodec,
+  streamLogIdentity,
   streamRegistryPaths,
   validateStreamClosure,
   validateStreamTarget,
@@ -173,6 +185,7 @@ async function publishingStreamRegistrations(
     );
   const digest = (bytes: Buffer): string =>
     createHash('sha256').update(bytes).digest('hex');
+  // The marker pins the stored bytes; a sealed scope's are then opened.
   const selected = async (path: string, expected?: string): Promise<Buffer> => {
     let bytes: Buffer;
     try {
@@ -185,7 +198,7 @@ async function publishingStreamRegistrations(
       throw new ChatDeltaJournalIntegrityError(
         'Publishing stream metadata digest mismatch',
       );
-    return bytes;
+    return decodeStreamMetadata(root, path, bytes);
   };
   const catalogPath = streamCatalogPath(root);
   const catalog = parseStreamCatalog(
@@ -230,7 +243,12 @@ async function publishingStreamRegistrations(
           )?.sha256,
         ),
       );
-      const body = await readFile(item.log);
+      // A sealed log's digest is over its rows' JSON; see streamLogIdentity.
+      const codec = streamLogCodec(root, parent, entry.streamKey);
+      const body = codec ? undefined : await readFile(item.log);
+      const log = body
+        ? { bytes: body.length, sha256: digest(body) }
+        : await streamLogIdentity(item.log, codec);
       if (
         descriptor.streamKey !== entry.streamKey ||
         !publishedAtOrBefore(
@@ -240,8 +258,8 @@ async function publishingStreamRegistrations(
         ) ||
         transcriptTargetKey(descriptor.target) !==
           transcriptTargetKey(entry.target) ||
-        descriptor.committedByteLength !== body.length ||
-        descriptor.committedSha256 !== digest(body)
+        descriptor.committedByteLength !== log.bytes ||
+        descriptor.committedSha256 !== log.sha256
       )
         throw new ChatDeltaJournalIntegrityError(
           'Publishing descriptor/log mismatch',
@@ -321,19 +339,26 @@ async function copyChatFiles(
     );
 }
 
-/** A child sidecar whose header still names a checkpoint's staged append. */
-async function hasChildAppendIntent(streamDirectory: string): Promise<boolean> {
-  let text: string;
+/**
+ * A child sidecar whose header still names a checkpoint's staged append. A
+ * sealed scope's `codec` opens the header line.
+ */
+async function hasChildAppendIntent(
+  streamDirectory: string,
+  codec: ChatActiveSidecarCodec | undefined,
+): Promise<boolean> {
+  let bytes: Buffer;
   try {
-    text = await readFile(
-      join(streamDirectory, 'transcript.active.json'),
-      'utf8',
-    );
+    bytes = await readFile(join(streamDirectory, 'transcript.active.json'));
   } catch (error) {
     if (isErrnoException(error) && error.code === 'ENOENT') return false;
     throw error;
   }
-  const header: unknown = JSON.parse(text.split('\n', 1)[0]);
+  const newline = bytes.indexOf(10);
+  const line = newline === -1 ? bytes : bytes.subarray(0, newline);
+  const header: unknown = JSON.parse(
+    (codec ? await codec.header.open(0, line) : line).toString('utf8'),
+  );
   return isRecord(header) && header.finalizing !== undefined;
 }
 
@@ -419,16 +444,19 @@ function scopedRegistryReader(
         input.limit > 65_536
       )
         registryFailure('invalid_request', 'The answer range is invalid');
-      try {
-        await artifacts.verify(input.chatId, answer.ref, signal);
-      } catch (error) {
-        signal?.throwIfAborted();
-        if (isErrnoException(error) && error.code !== 'ENOENT') throw error;
-        registryFailure(
-          'corruption',
-          'The known result answer is missing or damaged',
-        );
-      }
+      // A sealed answer's range read authenticates each chunk it opens, so a
+      // page never decrypts the whole answer; a plaintext one is verified whole.
+      if (!artifacts.sealing.sealed)
+        try {
+          await artifacts.verify(input.chatId, answer.ref, signal);
+        } catch (error) {
+          signal?.throwIfAborted();
+          if (isErrnoException(error) && error.code !== 'ENOENT') throw error;
+          registryFailure(
+            'corruption',
+            'The known result answer is missing or damaged',
+          );
+        }
       try {
         const range = await artifacts.readRange(
           input.chatId,
@@ -540,7 +568,12 @@ export async function openDelegationRegistryReadView(
   artifacts?: ChatTranscriptArtifacts,
 ): Promise<DelegationRegistryReadView> {
   const manifest: unknown = JSON.parse(
-    (await readFile(scopeManifestPath(scope))).toString('utf8'),
+    await decodeChatScopeRecordText(
+      chatManifestRecord(
+        chatScopeSealingForDirectory(scope.directory, scope.scopeId),
+      ),
+      await readFile(scopeManifestPath(scope)),
+    ),
   );
   assertNoNewerChatStorageManifest(
     manifest,
@@ -561,7 +594,11 @@ export async function openDelegationRegistryReadView(
       dispose: () => replay.dispose(),
     };
   }
-  const checkpoint = await readCheckpointState(scope.directory, assertIndexes);
+  const checkpoint = await readCheckpointState(
+    scope.directory,
+    scope.scopeId,
+    assertIndexes,
+  );
   const root = join(scope.directory, 'transcripts');
   const catalog = await loadStreamCatalog(root);
   await validateStreamClosure(root, catalog, { readOnly: true, deep: false });
@@ -609,7 +646,14 @@ export async function openReplayedChatScope(
   attempt = 0,
 ): Promise<ReplayedChatScope> {
   const manifestBytes = await readFile(scopeManifestPath(scope));
-  const manifest: unknown = JSON.parse(manifestBytes.toString('utf8'));
+  const manifest: unknown = JSON.parse(
+    await decodeChatScopeRecordText(
+      chatManifestRecord(
+        chatScopeSealingForDirectory(scope.directory, scope.scopeId),
+      ),
+      manifestBytes,
+    ),
+  );
   assertNoNewerChatStorageManifest(
     manifest,
     scope.scopeId,
@@ -621,7 +665,11 @@ export async function openReplayedChatScope(
   let checkpoint: Awaited<ReturnType<typeof readCheckpointState>>;
   try {
     journal = await readDeltaJournal(scope.directory, scope.scopeId, manifest);
-    checkpoint = await readCheckpointState(scope.directory, assertIndexes);
+    checkpoint = await readCheckpointState(
+      scope.directory,
+      scope.scopeId,
+      assertIndexes,
+    );
     assertJournalCovers(journal, checkpoint);
   } catch (error) {
     const current = await readFile(scopeManifestPath(scope));
@@ -673,8 +721,9 @@ export async function openReplayedChatScope(
         if (
           error instanceof ChatDeltaJournalIntegrityError &&
           attempt < 3 &&
-          JSON.stringify(await readCheckpointMarker(scope.directory)) !==
-            JSON.stringify(checkpoint.marker)
+          JSON.stringify(
+            await readCheckpointMarker(scope.directory, scope.scopeId),
+          ) !== JSON.stringify(checkpoint.marker)
         )
           return openReplayedChatScope(
             scope,
@@ -718,8 +767,12 @@ export async function openReplayedChatScope(
       primaryEffects(record).map((effect) => effect.chatId),
     ),
   );
+  // The scratch copy's rows stay sealed as the scope's own: they open under
+  // the scope's sealing, never one derived from the scratch path.
+  const sealing = chatScopeSealingForDirectory(scope.directory, scope.scopeId);
   const canonical = new ChatTranscriptLog(canonicalRoot, undefined, {
     readOnly: true,
+    sealing,
   });
   let scratch: string | undefined;
   try {
@@ -733,7 +786,9 @@ export async function openReplayedChatScope(
       const rootNames = await listOptional(canonicalRoot);
       for (const chatId of Array.from(materialized))
         await copyChatFiles(canonicalRoot, scratchRoot, chatId, rootNames);
-      const writable = new ChatTranscriptLog(scratchRoot);
+      const writable = new ChatTranscriptLog(scratchRoot, undefined, {
+        sealing,
+      });
       for (const record of transcriptRecords)
         await applyRecordTranscripts(
           writable,
@@ -757,11 +812,13 @@ export async function openReplayedChatScope(
                     effectIndex,
                     effect,
                   },
+                  scope.scopeId,
                 )
             : undefined,
         );
       scratchLog = new ChatTranscriptLog(scratchRoot, undefined, {
         readOnly: true,
+        sealing,
       });
     }
     const descriptors = new Map<string, TranscriptDescriptor>();
@@ -804,7 +861,8 @@ export async function openReplayedChatScope(
         (pending
           ? createEmptyStreamDescriptor(registration, checkpoint.revision)
           : parseStreamDescriptor(
-              await readFile(
+              await readStreamMetadata(
+                canonicalRoot,
                 streamRegistryPaths(
                   canonicalRoot,
                   target.chatId,
@@ -882,7 +940,10 @@ export async function openReplayedChatScope(
           checkpoint.revision,
         );
         const currentGeneration = async (): Promise<string> => {
-          const marker = await readCheckpointMarker(scope.directory);
+          const marker = await readCheckpointMarker(
+            scope.directory,
+            scope.scopeId,
+          );
           return checkpointGeneration(
             marker,
             marker
@@ -901,6 +962,11 @@ export async function openReplayedChatScope(
           target.chatId,
           key,
         );
+        const childActiveCodec = chatDelegationStreamActiveSidecarCodec(
+          sealing,
+          target.chatId,
+          key,
+        );
         // A resumed checkpoint can append finals without changing its generation.
         const childLogBytes = async (): Promise<number> => {
           try {
@@ -913,7 +979,10 @@ export async function openReplayedChatScope(
         const startBytes = await childLogBytes();
         let childScratch: string | undefined;
         try {
-          if (checkpointed && (await hasChildAppendIntent(streamDirectory))) {
+          if (
+            checkpointed &&
+            (await hasChildAppendIntent(streamDirectory, childActiveCodec))
+          ) {
             // Only a checkpoint writes the intent; this view predates it.
             if (!checkpointInProgress)
               return retry(
@@ -947,7 +1016,12 @@ export async function openReplayedChatScope(
             ),
             new ChatTranscriptArtifacts(canonicalRoot, true),
             () => Promise.resolve(),
-            { childMode: true, readOnly: childScratch === undefined },
+            // A scratch copy's rows stay sealed as the scope's own.
+            {
+              childMode: true,
+              readOnly: childScratch === undefined,
+              sealing,
+            },
           );
           const checkpointedOpen: DelegationChildRow[] = [];
           if (checkpointed) {
@@ -1029,7 +1103,10 @@ export async function openReplayedChatScope(
             ((await currentGeneration()) !== openGeneration ||
               (checkpointed &&
                 childScratch === undefined &&
-                (await hasChildAppendIntent(streamDirectory))))
+                (await hasChildAppendIntent(
+                  streamDirectory,
+                  childActiveCodec,
+                ))))
           )
             return retry(
               error instanceof Error ? error : new Error(String(error)),
@@ -1093,7 +1170,12 @@ export async function summarizeDeltaJournal(scope: {
   maxManifestVersion?: 3 | 4;
 }): Promise<DeltaJournalSummary> {
   const manifest: unknown = JSON.parse(
-    await readFile(scopeManifestPath(scope), 'utf8'),
+    await readChatScopeRecordText(
+      chatManifestRecord(
+        chatScopeSealingForDirectory(scope.directory, scope.scopeId),
+      ),
+      scopeManifestPath(scope),
+    ),
   );
   assertNoNewerChatStorageManifest(
     manifest,

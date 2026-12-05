@@ -7,7 +7,10 @@
  * closes under the read and a read refused for a lapsed lease. Any other
  * refusal, a pull request's own not_found included, is the answer and reads
  * nothing in process. Writes are never routed. The daemon's next read of a
- * pull request whose cached status a write here dropped refreshes it.
+ * pull request whose cached status a write here dropped refreshes it. Only
+ * Electron main's own local desktop caller is routed: a remote device's
+ * bridge, any other principal or authority and a missing caller read in
+ * process, so the daemon never answers them under main's session.
  */
 import type * as CorePlatform from '@canopy/core-platform';
 
@@ -42,6 +45,8 @@ import {
   type CorePullRequestHandlers,
 } from '@canopy/core-runtime/node/github';
 import { invalidateGitHubPullRequest } from '@canopy/desktop-shared/node/github/github-pr-read-model';
+import { remoteBridgeCaller } from '../../canopy-runtime/desktop-ipc-caller';
+import { LOCAL_DESKTOP_AUTHORITY_ID } from '../../canopy-runtime/desktop-runtime-identity';
 import { markUnreachable } from '../../canopy-runtime/electron-daemon-connection';
 import { runInGitHubProjection } from '../../github/projection-capture';
 import { routePullRequestReadsToDaemon } from '../../canopy-runtime/core-pull-request-route-adapter';
@@ -83,12 +88,29 @@ function route(): {
   });
 }
 
-function call(read: Read): Promise<unknown> {
+const LOCAL_CALLER = {
+  principalId: 'local-desktop-user',
+  clientInstanceId: 'electron-web-contents:1',
+  authorityId: LOCAL_DESKTOP_AUTHORITY_ID,
+  interfaceKind: 'desktop',
+  grants: ['core.pullRequest.read'],
+} as const;
+/** The renderer relay's caller for the main window, as the relay dispatches it. */
+const RELAY_MAIN = {
+  ...LOCAL_CALLER,
+  principalId: 'local-desktop-renderer:main',
+  clientInstanceId: 'renderer-relay:00000000-0000-4000-8000-000000000003',
+} as const;
+
+function call(read: Read, caller: unknown = LOCAL_CALLER): Promise<unknown> {
   const handler = routed.queries[read] as unknown as (
     params: unknown,
-    context: { signal: AbortSignal },
+    context: { signal: AbortSignal; caller?: unknown },
   ) => Promise<unknown>;
-  return handler(PARAMS[read], { signal: new AbortController().signal });
+  return handler(PARAMS[read], {
+    signal: new AbortController().signal,
+    caller,
+  });
 }
 
 /** A daemon session double; `query` answers with `answer`. */
@@ -274,12 +296,12 @@ it("has the daemon refresh a pull request this process's writes dropped, once", 
   mockGet.mockResolvedValue({ client: daemon.client });
   const get = routed.queries['core.pullRequest.get'] as unknown as (
     params: unknown,
-    context: { signal: AbortSignal },
+    context: { signal: AbortSignal; caller?: unknown },
   ) => Promise<unknown>;
   const read = (): Promise<unknown> =>
     get(
       { pullRequestId, refresh: false },
-      { signal: new AbortController().signal },
+      { signal: new AbortController().signal, caller: LOCAL_CALLER },
     );
 
   await read();
@@ -292,6 +314,94 @@ it("has the daemon refresh a pull request this process's writes dropped, once", 
     { pullRequestId, refresh: false },
   ]);
   expect(local['core.pullRequest.get']).not.toHaveBeenCalled();
+});
+
+describe.each(READS)('%s from a caller other than main', (read) => {
+  it.each([
+    [
+      "a remote device's bridge",
+      remoteBridgeCaller({ controllerDeviceId: 'phone-1', bridgeId: 7 }, [
+        'core.pullRequest.read',
+      ]),
+    ],
+    [
+      'another principal',
+      { ...LOCAL_CALLER, principalId: 'another-principal' },
+    ],
+    [
+      'the local principal on another authority',
+      { ...LOCAL_CALLER, authorityId: 'another-authority' },
+    ],
+    [
+      'an agent action',
+      {
+        ...LOCAL_CALLER,
+        clientInstanceId: 'agent-action:chat-1',
+        interfaceKind: 'mcp',
+      },
+    ],
+    [
+      'a desktop caller that is not a window',
+      { ...LOCAL_CALLER, clientInstanceId: 'agent-action:chat-1' },
+    ],
+    [
+      'a window client on another interface',
+      { ...LOCAL_CALLER, interfaceKind: 'mcp' },
+    ],
+    [
+      'a relay surface of no main window',
+      { ...RELAY_MAIN, principalId: 'local-desktop-renderer:other' },
+    ],
+    [
+      "the relay's main surface on a window client id",
+      { ...RELAY_MAIN, clientInstanceId: 'electron-web-contents:3' },
+    ],
+    [
+      'the local principal on a relay client id',
+      { ...LOCAL_CALLER, clientInstanceId: RELAY_MAIN.clientInstanceId },
+    ],
+    ['a context without a caller', undefined],
+  ])(
+    'reads %s in process, never opening a daemon session',
+    async (_label, caller) => {
+      mockGet.mockResolvedValue({
+        client: session(() => Promise.resolve({ from: 'daemon' })).client,
+      });
+      const handler = routed.queries[read] as unknown as (
+        params: unknown,
+        context: { signal: AbortSignal; caller?: unknown },
+      ) => Promise<unknown>;
+      const context = {
+        signal: new AbortController().signal,
+        ...(caller === undefined ? {} : { caller }),
+      };
+
+      await expect(handler(PARAMS[read], context)).resolves.toEqual({
+        from: 'in-process',
+        name: read,
+      });
+      expect(local[read]).toHaveBeenCalledWith(PARAMS[read], context);
+      expect(mockFilesContext).not.toHaveBeenCalled();
+      expect(mockGet).not.toHaveBeenCalled();
+    },
+  );
+});
+
+describe.each(READS)('%s from a main window relay surface', (read) => {
+  it.each([
+    ["the main window's relay", RELAY_MAIN],
+    [
+      "the App Advisor window's relay",
+      { ...RELAY_MAIN, principalId: 'local-desktop-renderer:app-advisor' },
+    ],
+  ])('is answered by the daemon for %s', async (_label, caller) => {
+    const daemon = session(() => Promise.resolve({ from: 'daemon' }));
+    mockGet.mockResolvedValue({ client: daemon.client });
+
+    await expect(call(read, caller)).resolves.toEqual({ from: 'daemon' });
+    expect(daemon.query.mock.calls[0]?.[0]).toBe(read);
+    expect(local[read]).not.toHaveBeenCalled();
+  });
 });
 
 it('routes only the three reads: search and the writes stay as they were', () => {
@@ -336,11 +446,11 @@ describe('core.pullRequest.list pages and searches', () => {
   const list = (params: Record<string, unknown>): Promise<unknown> => {
     const handler = routed.queries['core.pullRequest.list'] as unknown as (
       params: unknown,
-      context: { signal: AbortSignal },
+      context: { signal: AbortSignal; caller?: unknown },
     ) => Promise<unknown>;
     return handler(
       { ...(PARAMS['core.pullRequest.list'] as object), ...params },
-      { signal: new AbortController().signal },
+      { signal: new AbortController().signal, caller: LOCAL_CALLER },
     );
   };
 
@@ -363,6 +473,40 @@ describe('core.pullRequest.list pages and searches', () => {
     );
     await expect(list({ cursor: 'daemon-cursor' })).rejects.toBeDefined();
     expect(local['core.pullRequest.list']).not.toHaveBeenCalled();
+  });
+
+  it("keeps the next page of a daemon list in process for a caller other than main's window", async () => {
+    const daemon = session(() =>
+      Promise.resolve({ pullRequests: [], nextCursor: 'daemon-cursor' }),
+    );
+    mockGet.mockResolvedValue({ client: daemon.client });
+    await list({});
+    mockGet.mockReset();
+    const handler = routed.queries['core.pullRequest.list'] as unknown as (
+      params: unknown,
+      context: { signal: AbortSignal; caller: unknown },
+    ) => Promise<unknown>;
+    const params = {
+      ...(PARAMS['core.pullRequest.list'] as object),
+      cursor: 'daemon-cursor',
+    };
+    const context = {
+      signal: new AbortController().signal,
+      caller: remoteBridgeCaller(
+        { controllerDeviceId: 'phone-1', bridgeId: 7 },
+        ['core.pullRequest.read'],
+      ),
+    };
+
+    await expect(handler(params, context)).resolves.toMatchObject({
+      from: 'in-process',
+    });
+    expect(local['core.pullRequest.list']).toHaveBeenCalledWith(
+      params,
+      context,
+    );
+    expect(mockGet).not.toHaveBeenCalled();
+    expect(daemon.query).toHaveBeenCalledTimes(1);
   });
 
   it('keeps a page whose cursor the desktop minted in process', async () => {

@@ -1,6 +1,14 @@
-import { realpath } from 'node:fs/promises';
+import { lstat, readlink, realpath } from 'node:fs/promises';
 import { homedir, userInfo } from 'node:os';
-import { basename, dirname, join, parse, resolve } from 'node:path';
+import {
+  basename,
+  dirname,
+  isAbsolute,
+  join,
+  parse,
+  resolve,
+  sep,
+} from 'node:path';
 import { hostOperatingSystem } from '@canopy/core-platform/host-platform';
 import type { ApprovalCheck } from '../../types';
 import {
@@ -11,6 +19,24 @@ import {
   resolveExistingAncestorPath as resolvePath,
   isPathCaseInsensitiveAt,
 } from './paths';
+
+/** Links a dangling chain is followed through before it adds nothing. */
+const MAX_LINK_HOPS = 8;
+/** Missing or dangling folders one entry walks past before it stops. */
+const MAX_DANGLING_DETOURS = 64;
+
+/** A session's protected entries and where each pointed when built. */
+interface SessionEntries {
+  names: string[];
+  startTargets: Map<string, string>;
+}
+
+/** One entry's walk: the check's shared folder lookups and its own budget. */
+interface LinkWalk {
+  realFolder: (folder: string) => Promise<string | undefined>;
+  /** Whether another missing or dangling folder may be walked past. */
+  detour: () => boolean;
+}
 
 export interface CanonicalApprovalCheck {
   check: ApprovalCheck;
@@ -60,6 +86,11 @@ export function createApprovalCanonicalizer(
   resolveExistingAncestorPathFrom = resolvePath,
   pathCaseInsensitiveAt = isPathCaseInsensitiveAt,
   writeOnlyPaths: () => Promise<string[]> = () => Promise.resolve([]),
+  /** The same files by their own paths, followed on every check (CAN-8920). */
+  originals: {
+    fileWrite: () => string[];
+    writeOnly: () => string[];
+  } = { fileWrite: () => [], writeOnly: () => [] },
 ): {
   canonicalizeCheck: (check: ApprovalCheck) => Promise<CanonicalApprovalCheck>;
   canonicalProtectedFileWritePaths: () => Promise<string[]>;
@@ -67,10 +98,14 @@ export function createApprovalCanonicalizer(
 } {
   let canonicalWorkspaceRootPromise: Promise<string | undefined> | undefined;
   let canonicalProtectedRootsPromise: Promise<string[]> | undefined;
-  let canonicalProtectedFileWritePathsPromise: Promise<string[]> | undefined;
-  let canonicalProtectedFileWriteOnlyPathsPromise:
-    | Promise<string[]>
+  let canonicalProtectedFileWritePathsPromise:
+    | Promise<SessionEntries>
     | undefined;
+  let canonicalProtectedFileWriteOnlyPathsPromise:
+    | Promise<SessionEntries>
+    | undefined;
+  let fileWriteOriginals: Promise<SessionEntries> | undefined;
+  let writeOnlyOriginals: Promise<SessionEntries> | undefined;
   let pathCaseInsensitivePromise: Promise<boolean> | undefined;
 
   function resolveExistingAncestorPath(
@@ -99,14 +134,162 @@ export function createApprovalCanonicalizer(
   }
 
   function canonicalProtectedFileWritePaths(): Promise<string[]> {
-    canonicalProtectedFileWritePathsPromise ??= protectedPaths();
-    return canonicalProtectedFileWritePathsPromise;
+    canonicalProtectedFileWritePathsPromise ??=
+      sessionEntries(protectedPaths());
+    fileWriteOriginals ??= sessionEntries(
+      Promise.resolve().then(originals.fileWrite),
+    );
+    return withLinkTargets(
+      canonicalProtectedFileWritePathsPromise,
+      fileWriteOriginals,
+    );
   }
 
-  /** Resolved once per session, like `canonicalProtectedFileWritePaths`. */
+  /** Built once per session, like `canonicalProtectedFileWritePaths`. */
   function canonicalProtectedFileWriteOnlyPaths(): Promise<string[]> {
-    canonicalProtectedFileWriteOnlyPathsPromise ??= writeOnlyPaths();
-    return canonicalProtectedFileWriteOnlyPathsPromise;
+    canonicalProtectedFileWriteOnlyPathsPromise ??=
+      sessionEntries(writeOnlyPaths());
+    writeOnlyOriginals ??= sessionEntries(
+      Promise.resolve().then(originals.writeOnly),
+    );
+    return withLinkTargets(
+      canonicalProtectedFileWriteOnlyPathsPromise,
+      writeOnlyOriginals,
+    );
+  }
+
+  /** The session's entries and where each pointed when they were built. */
+  async function sessionEntries(
+    entries: Promise<string[]>,
+  ): Promise<SessionEntries> {
+    const names = await entries;
+    const targets = await Promise.all(
+      names.map((name) => realpath(name).catch(() => undefined)),
+    );
+    const startTargets = new Map<string, string>();
+    names.forEach((name, index) => {
+      const target = targets[index];
+      if (target !== undefined && target !== name) {
+        startTargets.set(name, target);
+      }
+    });
+    return { names, startTargets };
+  }
+
+  /**
+   * The session's entries, built once, plus what each check finds now
+   * (CAN-8920). Where each entry pointed at the session's start stays
+   * protected. An entry that is a link now adds where it points; a glob or
+   * missing entry adds nothing, and its own name still matches. Each original
+   * path adds where it points and its name under the folder it sits in now,
+   * so a link made or pointed elsewhere mid-session, at the file or at a
+   * parent folder, is still protected.
+   */
+  async function withLinkTargets(
+    entries: Promise<SessionEntries>,
+    originalEntries: Promise<SessionEntries>,
+  ): Promise<string[]> {
+    const [session, originals] = await Promise.all([entries, originalEntries]);
+    const { names } = session;
+    const originalPaths = originals.names;
+    // Scoped to this one check: originals share folders, and a folder may move.
+    const folders = new Map<string, Promise<string | undefined>>();
+    const realFolder = (folder: string): Promise<string | undefined> => {
+      let resolved = folders.get(folder);
+      if (resolved === undefined) {
+        resolved = realpath(folder).catch(() => undefined);
+        folders.set(folder, resolved);
+      }
+      return resolved;
+    };
+    // Each entry's own budget bounds dangling folder links that lead into
+    // each other; the kernel refuses to write through such a loop (ELOOP),
+    // so stopping adds nothing.
+    const walk = (): LinkWalk => {
+      let detours = MAX_DANGLING_DETOURS;
+      return { realFolder, detour: () => (detours -= 1) >= 0 };
+    };
+    const added = await Promise.all([
+      ...names.map(async (name): Promise<string[]> => {
+        const stats = await lstat(name).catch(() => undefined);
+        return stats?.isSymbolicLink() === true
+          ? linkTargets(name, walk())
+          : [];
+      }),
+      ...originalPaths.map(async (path) => {
+        const entryWalk = walk();
+        return [
+          ...(await folderNames(path, entryWalk)),
+          ...(await linkTargets(path, entryWalk)),
+        ];
+      }),
+    ]);
+    return Array.from(
+      new Set([
+        ...names,
+        ...originalPaths,
+        // Where each pointed at the session's start stays protected, as before
+        // CAN-8920: a running provider may still read it, say through a
+        // workspace folder renamed or replaced under it.
+        ...session.startTargets.values(),
+        ...originals.startTargets.values(),
+        ...added.flat(),
+      ]),
+    );
+  }
+
+  /**
+   * `path`'s name under the folder a write to it would land in now: the
+   * folder's real path or, past a dangling link on the way, where that
+   * link's chain ends.
+   */
+  async function folderNames(path: string, walk: LinkWalk): Promise<string[]> {
+    const folder = dirname(path);
+    const name = basename(path);
+    // A write can't pass through a missing folder's `.` or `..`.
+    if (folder === path || name === '.' || name === '..') return [];
+    const real = await walk.realFolder(folder);
+    const landing =
+      real !== undefined
+        ? [real]
+        : walk.detour()
+          ? await linkTargets(folder, walk)
+          : [];
+    const folders =
+      landing.length > 0 ? landing : await folderNames(folder, walk);
+    return folders.map((resolved) => join(resolved, name));
+  }
+
+  /**
+   * Where `entry` points now. A dangling chain adds each link on the way and
+   * the file a write through it would create, as named under its resolved
+   * folder; a chain longer than `MAX_LINK_HOPS` adds nothing.
+   */
+  async function linkTargets(entry: string, walk: LinkWalk): Promise<string[]> {
+    const target = await realpath(entry).catch(() => undefined);
+    if (target !== undefined) return [target];
+    const hops: string[] = [];
+    let path = entry;
+    for (let hop = 0; hop <= MAX_LINK_HOPS; hop += 1) {
+      const next = await readlink(path).catch(() => undefined);
+      if (next === undefined) return hops;
+      if (hop === MAX_LINK_HOPS) return [];
+      // Left unnormalised: native realpath follows each link before its `..`,
+      // as the kernel does, where path.resolve would drop it by string.
+      const raw = isAbsolute(next) ? next : `${dirname(path)}${sep}${next}`;
+      const name = basename(raw);
+      if (name === '.' || name === '..') return hops;
+      const folder = await walk.realFolder(dirname(raw));
+      // A missing folder: the file a write creating it would make.
+      if (folder === undefined) {
+        return walk.detour()
+          ? [...hops, ...(await folderNames(raw, walk))]
+          : hops;
+      }
+      path = join(folder, name);
+      hops.push(path);
+    }
+    return [];
   }
 
   function pathCaseInsensitive(): Promise<boolean> {

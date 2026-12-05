@@ -2,10 +2,13 @@
  * The shared Bots section in the desktop sidebar (BOTS-08). While the `bots`
  * Labs experiment is on and the registry has loaded, the section replaces
  * the Orchestrator nav row (decision D1): the default Bot is its first row
- * unless the person pins another above it. The list is flat: Bot rows only,
- * no Tasks under them; a Bot's page holds its chats as tabs. Its rows carry
- * the person's placement menus (Pin to top,
- * Pin to project, Hide from sidebar), written through the registry; the
+ * unless the person pins another above it. The Orchestrator's existing chats
+ * list under its row exactly as under the nav row while Bots is off; its
+ * row opens its Primary chat. Custom Bot rows list no Tasks; a custom Bot's
+ * page holds its chats as tabs. Each Orchestrator chat row offers Archive,
+ * run by the Orchestrator page that owns it (CAN-9018). Bot rows carry
+ * the person's placement menus (Pin to top, Pin to project, Hide from
+ * sidebar), written through the registry; the
  * header's ••• lists hidden Bots. Hide from sidebar hides the row only: the
  * Bot keeps running. Archive (BOTS-56) opens the Bots list to confirm it.
  * The header's **+** opens New Bot (BOTS-26) over the current page and opens
@@ -37,6 +40,9 @@ import {
   type BotRowStatus,
   type BotsMenuProject,
 } from '@canopy/ui-app/bots';
+import type { CoworkWorkEntryMeta } from '@canopy/desktop-shared/types';
+import { AppAdvisorSidebarEntries } from '@/components/app-advisor/AppAdvisorSidebarEntries';
+import { CHATS_SECTION_VISIBLE_ENTRIES } from '@canopy/ui-app';
 import { useAutomationScope } from '@/hooks/useAutomationScope';
 import { useBotsListFocusStore } from '@/stores/botsListFocusStore';
 import { useLabsExperimentEnabled } from '@/stores/labsExperimentsStore';
@@ -83,6 +89,11 @@ function customBotActivity(
 }
 
 export interface DesktopBotsSidebarInput {
+  /** The Orchestrator's listed chats (`useAppAdvisorSidebarEntries`). */
+  readonly appAdvisorEntries: readonly CoworkWorkEntryMeta[];
+  readonly appAdvisorActiveEntryId: string | null;
+  /** The Orchestrator page shows docked in this window. */
+  readonly appAdvisorDocked: boolean;
   /** The Orchestrator is open in any layout. */
   readonly appAdvisorOpen: boolean;
   readonly appAdvisorThinking: boolean;
@@ -167,6 +178,9 @@ export function useDesktopBotsSidebar(
     [projectsInContext],
   );
   const {
+    appAdvisorEntries,
+    appAdvisorActiveEntryId,
+    appAdvisorDocked,
     appAdvisorOpen,
     appAdvisorThinking,
     appAdvisorUnread,
@@ -187,10 +201,31 @@ export function useDesktopBotsSidebar(
     readonly botId: string;
     readonly pinnedProjectId: string;
   } | null>(null);
-  // No Tasks list under the rows, so the open Bot's own row carries the
-  // selection: the custom Bot shown, else the default Bot while open.
-  const selectedBotId =
-    shownCustomBotId ?? (appAdvisorOpen ? APP_ADVISOR_BOT_ID : null);
+  const showChats = orchestratorPageEnabled && appAdvisorEntries.length > 0;
+  // Docked, an Orchestrator chat listed under its row that is active carries
+  // the selection, as under the nav row; otherwise (its Primary chat, or the
+  // Orchestrator open elsewhere) the Orchestrator row is selected. A custom
+  // Bot shown carries the selection on its own row.
+  const selectedBotId = useMemo((): string | null => {
+    if (shownCustomBotId !== null) return shownCustomBotId;
+    if (!appAdvisorOpen) return null;
+    if (appAdvisorDocked) {
+      const chatSelected =
+        showChats &&
+        !collapsed &&
+        appAdvisorEntries.some((entry) => entry.id === appAdvisorActiveEntryId);
+      return chatSelected ? null : APP_ADVISOR_BOT_ID;
+    }
+    return APP_ADVISOR_BOT_ID;
+  }, [
+    appAdvisorActiveEntryId,
+    appAdvisorDocked,
+    appAdvisorEntries,
+    appAdvisorOpen,
+    collapsed,
+    shownCustomBotId,
+    showChats,
+  ]);
   const selectedPinnedProjectId =
     openedFrom !== null && openedFrom.botId === selectedBotId
       ? openedFrom.pinnedProjectId
@@ -278,6 +313,20 @@ export function useDesktopBotsSidebar(
   const onCollapsedChange = useCallback((next: boolean): void => {
     useSidebarStore.getState().setOrchestratorCollapsed(next);
   }, []);
+  // The Orchestrator's existing chats list under its row, as they do under
+  // the nav row while Bots is off: the newest five, the rest behind More,
+  // like the Chats section (CAN-9031).
+  const renderBotChildren = useCallback(
+    (botId: string): ReactNode =>
+      botId === APP_ADVISOR_BOT_ID && showChats ? (
+        <AppAdvisorSidebarEntries
+          entries={appAdvisorEntries}
+          docked={appAdvisorDocked}
+          maxEntries={CHATS_SECTION_VISIBLE_ENTRIES}
+        />
+      ) : null,
+    [appAdvisorDocked, appAdvisorEntries, showChats],
+  );
   const section = visible ? (
     <>
       <BotsSidebarSection
@@ -289,6 +338,7 @@ export function useDesktopBotsSidebar(
         onOpenBotsList={onOpenBotsList}
         onOpenBotSettings={onOpenBotSettings}
         statusFor={statusFor}
+        renderBotChildren={renderBotChildren}
         actions={actions}
         projects={projects}
         writeFailure={writeFailure}

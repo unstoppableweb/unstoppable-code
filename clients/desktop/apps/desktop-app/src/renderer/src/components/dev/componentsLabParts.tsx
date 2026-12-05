@@ -47,7 +47,7 @@ export function SpecimenPanel({
           ) : null}
         </div>
       ) : null}
-      <Surface variant="group" padding="default" gap="group">
+      <Surface variant="subtle" padding="default" gap="group">
         {children}
       </Surface>
     </div>

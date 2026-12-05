@@ -494,7 +494,7 @@ export function createInstalledItemStatusService(
           ref.kind === 'collection'
             ? 'Removes the collection and its saved selections. Members stay installed.'
             : ref.kind === 'account-mcp'
-              ? 'Removes this account connection and its sign-in across the account.'
+              ? 'Removes this account connection and its login across the account.'
               : ref.kind === 'plugin'
                 ? 'Removes the provider installations, managed cache and saved selections. Claude persistent data is kept.'
                 : ref.kind === 'skill'

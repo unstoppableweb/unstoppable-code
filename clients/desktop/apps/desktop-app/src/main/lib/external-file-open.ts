@@ -1,4 +1,6 @@
+import { realpath } from 'node:fs/promises';
 import type { OpenExternalFileRequest } from '@canopy/desktop-shared/types';
+import { assertWorkflowDataPathReadable } from '../pipeline-editor/workflow-scope-access';
 import {
   getAuthorizedFileRoots,
   type AuthorizedFileRoots,
@@ -16,6 +18,11 @@ export async function assertExternalFileOpenAllowed(
   if (request.projectId) assertWritableScope(request.projectId);
   validateAbsolutePath(request.absolutePath, 'absolutePath');
   await assertPathOutsideSharedContainerReplicas(request.absolutePath);
+  // CAN-8244 phase 01f2: workflow assistant storage is not opened, except a
+  // provider home for its scope's pinned owner.
+  await assertWorkflowDataPathReadable(
+    await realpath(request.absolutePath).catch(() => request.absolutePath),
+  );
 }
 
 /**

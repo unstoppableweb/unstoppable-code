@@ -129,7 +129,6 @@ import {
   type UsageRepoScope,
   type WorkspaceConfigFile,
   type WorkspaceRepoData,
-  type WorkspaceWorktreeRepairIssue,
   type WorktreeDeletedUsageEvent,
   type WorktreeHealthIssue,
 } from '@canopy/desktop-shared/types';
@@ -203,15 +202,15 @@ import {
   type WorktreeCreateReservationBinding,
 } from './worktree-create-ports';
 import {
-  addMultiRepoMemberCheckouts,
   reserveWorktreeCreation,
+  runMultiRepoCreation,
   runSingleRepoCreation,
-  setUpMultiRepoRoot,
   WORKTREE_CREATE_NEEDS_REPAIR,
   type MultiRepoMemberCheckout,
-  type MultiRepoRootSetup,
+  type WorktreeCreateLifecyclePort,
   type WorktreeCreateTarget,
 } from '@canopy/core-runtime/node/worktree/create-orchestration';
+import type { DesktopW5LifecycleTypes } from '@canopy/desktop-shared/node/worktree-record-decisions';
 import {
   refuseWorktreeCreation,
   WorktreeCreationRefusedError,
@@ -243,17 +242,13 @@ import {
 import {
   applyReservedWorktreeRecord,
   applyReservedWorktreeRemoval,
-  applyWorktreeSetupRecord,
 } from './worktree-creation-decision-port';
 import {
   applyArchiveCleanupTombstone,
   applyArchiveJournalRecord,
   applyArchivedWorktreeRowRemoval,
 } from './worktree-archive-record-decision-port';
-import type {
-  ArchiveJournalDecision,
-  WorktreeCreationPromoteDecision,
-} from './worktree-record-decisions';
+import type { ArchiveJournalDecision } from './worktree-record-decisions';
 import { readAllSidebarItems, readWorkspaceIndexEntry } from './sidebar-items';
 import { readEffectiveWorkspaceConfig } from './workspace-source';
 import { resolveProjectReferenceRepoPath } from './project-reference-repo';
@@ -1043,6 +1038,124 @@ function createSetupFailureHealthIssue(
  */
 const PHASE_B_NEEDS_REPAIR: typeof WORKTREE_CREATE_NEEDS_REPAIR =
   WORKTREE_CREATE_NEEDS_REPAIR;
+
+/**
+ * The create lifecycle hooks that are the same for every workspace kind: the
+ * eager graph seed, the post-create projections, the caller's hook, the
+ * failure report and the deferred setup's queue.
+ */
+function sharedCreateLifecycle(
+  options: CreateWorktreeServiceOptions,
+  worktreeId: string,
+  worktreePath: string,
+): Pick<
+  WorktreeCreateLifecyclePort<DesktopW5LifecycleTypes, never>,
+  | 'afterCheckout'
+  | 'deferCodeGraphRefresh'
+  | 'beforeGitReady'
+  | 'beginReadyProjection'
+  | 'failed'
+  | 'storageFailure'
+  | 'isStorageUnavailable'
+  | 'schedule'
+> {
+  const startPostCreateSetup = options.startPostCreateSetup === true;
+  return {
+    // Desktop creation has a post-create lifecycle that schedules the first
+    // full graph refresh after the setup script settles. Do not put eager
+    // graph cloning on the Git-ready critical path: large published graphs
+    // can take tens of seconds to clone, rebind, checkpoint, and fsync even
+    // in the utility process, leaving the row stuck at "Setting up…" after
+    // the checkout itself is usable. Callers without that lifecycle (for
+    // example the synchronous CLI path) still receive the eager snapshot.
+    afterCheckout: async () => {
+      if (startPostCreateSetup) return;
+      await eagerSeedNewWorktreeCodeGraph({
+        workspaceId: options.workspaceId,
+        worktreeId,
+        ...(options.baseWorktreeId
+          ? { baseWorktreeId: options.baseWorktreeId }
+          : {}),
+      });
+    },
+    deferCodeGraphRefresh: () =>
+      startPostCreateSetup
+        ? deferCodeGraphRefreshUntilPostCreateSetup(
+            options.workspaceId,
+            worktreeId,
+          )
+        : undefined,
+    beforeGitReady: async (branchName) => {
+      await options.beforeGitReady?.({
+        projectId: options.workspaceId,
+        worktreeId,
+        branchName,
+      });
+    },
+    beginReadyProjection: () =>
+      startPostCreateSetup
+        ? beginWorktreePostCreateSetup(options.workspaceId, worktreeId)
+        : undefined,
+    failed: ({ error, healthIssue, storageUnavailable, storageFailure }) => {
+      // A synchronous create rethrows to its caller, which reports it.
+      const recordedError =
+        options.deferGitSetup === true
+          ? reportGitSetupFailure(error)
+          : undefined;
+      options.onGitFailed?.({
+        projectId: options.workspaceId,
+        worktreeId,
+        ...(recordedError ? { recordedError } : {}),
+        error: getErrorMessage(error),
+        failureReason: storageUnavailable
+          ? 'storage-unavailable'
+          : worktreeSourceFailure(error)?.failureReason,
+        ...(storageFailure === undefined ? {} : { storageFailure }),
+        ...(storageUnavailable || !healthIssue.sourceRepoId
+          ? {}
+          : { sourceRepoId: healthIssue.sourceRepoId }),
+        healthIssue,
+      });
+    },
+    storageFailure: setupStorageFailure,
+    isStorageUnavailable: isSetupStorageUnavailable,
+    schedule: (runPhaseB) => {
+      const settleGitSetup = beginWorktreeGitSetup(
+        options.workspaceId,
+        worktreeId,
+      );
+      enqueueProjectGitSetup(options.workspaceId, async (): Promise<void> => {
+        try {
+          const branchName = await admitDeferredPhaseB(
+            options,
+            worktreeId,
+            worktreePath,
+            runPhaseB,
+          );
+          // A needs-repair detour keeps the setup pending: completing the
+          // repair settles it ready, and dismissing it tears the worktree
+          // down, which settles it cancelled. Sends held for the setup wait
+          // through the repair.
+          if (branchName === PHASE_B_NEEDS_REPAIR) return;
+          settleGitSetup(branchName === null ? 'cancelled' : 'ready');
+          options.onGitSetupSettled?.({
+            projectId: options.workspaceId,
+            worktreeId,
+            outcome: branchName === null ? 'cancelled' : 'ready',
+          });
+        } catch (error) {
+          settleGitSetup('failed');
+          options.onGitSetupSettled?.({
+            projectId: options.workspaceId,
+            worktreeId,
+            outcome: 'failed',
+          });
+          throw error;
+        }
+      });
+    },
+  };
+}
 
 /**
  * Deferred Phase B outlives its create's admission, so it is admitted again
@@ -3329,6 +3442,7 @@ async function createAdmittedSingleRepoWorktree(
         },
       },
       lifecycle: {
+        ...sharedCreateLifecycle(options, reservation.id, worktreePath),
         shouldContinue: shouldContinuePhaseB,
         cancelled: async (createdBranchName) => {
           await cleanupCancelledSingleRepoSetup({
@@ -3340,41 +3454,6 @@ async function createAdmittedSingleRepoWorktree(
           });
           consumeWorktreeSetupCancellation(setupRef);
         },
-        // Desktop creation has a post-create lifecycle that schedules the first
-        // full graph refresh after the setup script settles. Do not put eager
-        // graph cloning on the Git-ready critical path: large published graphs
-        // can take tens of seconds to clone, rebind, checkpoint, and fsync even
-        // in the utility process, leaving the row stuck at "Setting up…" after
-        // the checkout itself is usable. Callers without that lifecycle (for
-        // example the synchronous CLI path) still receive the eager snapshot.
-        afterCheckout: async () => {
-          if (startPostCreateSetup) return;
-          await eagerSeedNewWorktreeCodeGraph({
-            workspaceId: options.workspaceId,
-            worktreeId: reservation.id,
-            ...(options.baseWorktreeId
-              ? { baseWorktreeId: options.baseWorktreeId }
-              : {}),
-          });
-        },
-        deferCodeGraphRefresh: () =>
-          startPostCreateSetup
-            ? deferCodeGraphRefreshUntilPostCreateSetup(
-                options.workspaceId,
-                reservation.id,
-              )
-            : undefined,
-        beforeGitReady: async (branchName) => {
-          await options.beforeGitReady?.({
-            projectId: options.workspaceId,
-            worktreeId: reservation.id,
-            branchName,
-          });
-        },
-        beginReadyProjection: () =>
-          startPostCreateSetup
-            ? beginWorktreePostCreateSetup(options.workspaceId, reservation.id)
-            : undefined,
         ready: async ({
           branchName,
           releaseCodeGraphRefresh,
@@ -3435,66 +3514,8 @@ async function createAdmittedSingleRepoWorktree(
               ),
           };
         },
-        failed: ({
-          error,
-          healthIssue,
-          storageUnavailable,
-          storageFailure,
-        }) => {
-          // A synchronous create rethrows to its caller, which reports it.
-          const recordedError = shouldDeferGitSetup
-            ? reportGitSetupFailure(error)
-            : undefined;
-          options.onGitFailed?.({
-            projectId: options.workspaceId,
-            worktreeId: reservation.id,
-            ...(recordedError ? { recordedError } : {}),
-            error: getErrorMessage(error),
-            failureReason: storageUnavailable
-              ? 'storage-unavailable'
-              : worktreeSourceFailure(error)?.failureReason,
-            ...(storageFailure === undefined ? {} : { storageFailure }),
-            healthIssue,
-          });
-        },
         failureHealthIssue: (error) =>
           createSetupFailureHealthIssue(worktreePath, error),
-        storageFailure: setupStorageFailure,
-        isStorageUnavailable: isSetupStorageUnavailable,
-        schedule: (runPhaseB) => {
-          const settleGitSetup = beginWorktreeGitSetup(
-            options.workspaceId,
-            reservation.id,
-          );
-          enqueueProjectGitSetup(
-            options.workspaceId,
-            async (): Promise<void> => {
-              try {
-                const branchName = await admitDeferredPhaseB(
-                  options,
-                  reservation.id,
-                  worktreePath,
-                  runPhaseB,
-                );
-                if (branchName === PHASE_B_NEEDS_REPAIR) return;
-                settleGitSetup(branchName === null ? 'cancelled' : 'ready');
-                options.onGitSetupSettled?.({
-                  projectId: options.workspaceId,
-                  worktreeId: reservation.id,
-                  outcome: branchName === null ? 'cancelled' : 'ready',
-                });
-              } catch (error) {
-                settleGitSetup('failed');
-                options.onGitSetupSettled?.({
-                  projectId: options.workspaceId,
-                  worktreeId: reservation.id,
-                  outcome: 'failed',
-                });
-                throw error;
-              }
-            },
-          );
-        },
         respond: ({ branchName, setupPhase, trackedBaseBranch }) =>
           buildCreateResponse(
             branchName,
@@ -4097,35 +4118,178 @@ async function createAdmittedMultiRepoWorktree(
   const requiredBaseWorktreeName = options.baseWorktreeId
     ? baseWorktreeName
     : null;
-  let branchName = reservation.worktree.branchName;
-  let rootBranchName: string | null = null;
-  let shouldReuseSuggestedBranch = false;
   const setupRef: WorktreeSetupCancellationRef = {
     workspaceId: options.workspaceId,
     worktreeId: reservation.id,
     createdAt: reservation.worktree.createdAt,
   };
-  const shouldEnforceSetupRef = shouldDeferGitSetup;
   const shouldContinuePhaseB = async (): Promise<boolean> =>
-    shouldEnforceSetupRef
+    shouldDeferGitSetup
       ? shouldContinueReservedSetup(setupRef)
       : !isWorktreeSetupCancellationRequested(setupRef);
+  const startPostCreateSetup = options.startPostCreateSetup === true;
+  const response = (branchName: string): CreateWorkspaceWorktreeResponse => ({
+    id: reservation.worktree.uuid,
+    displayName: reservation.worktree.displayName,
+    branchName,
+    createdAt: reservation.worktree.createdAt,
+    trackedRepoBaseBranches,
+  });
 
-  // Creates the workspace-ROOT worktree checkout, reconciles the branch name,
-  // validates it, and (when `repairWorkspaceRoot` is set) repairs it. Returns a
-  // discriminated result rather than mutating outer state so it can run either
-  // synchronously in Phase A (non-deferred/CLI) or inside the deferred Phase B.
-  //
-  // Task I1: for the deferred (`deferGitSetup: true`) path this whole block —
-  // the `git worktree add` (which does a full root checkout and, for existing
-  // branches, a network `fetchOrigin`) plus `validateWorkspaceRootWorktree` —
-  // now runs in Phase B instead of gating the reservation response, so the
-  // renderer gets a `git-pending` worktree id back in the low-hundreds-of-ms
-  // range (no root checkout, no network) and can queue the user's message.
-  const performRootWorktreeSetup = async (): Promise<
-    MultiRepoRootSetup<WorkspaceWorktreeRepairIssue>
-  > => {
-    const rootSetup = await setUpMultiRepoRoot(hostPorts, {
+  return runMultiRepoCreation(
+    {
+      ...hostPorts,
+      lifecycle: {
+        ...sharedCreateLifecycle(options, reservation.id, worktreeDir),
+        shouldContinue: shouldContinuePhaseB,
+        cancelled: async (rootBranchName, createdRepoBranches) => {
+          await cleanupCancelledMultiRepoSetup({
+            setupRef,
+            workspaceId: options.workspaceId,
+            worktreeId: reservation.id,
+            referenceRepoPath,
+            worktreeDir,
+            reposDir,
+            rootWorktreePath,
+            metadataDir: reservation.metadataDir,
+            configuredRepos: workspace.repos,
+            repos: includedRepos,
+            createdRepoBranches: new Map(createdRepoBranches),
+            rootBranchName,
+          });
+          consumeWorktreeSetupCancellation(setupRef);
+        },
+        ready: async ({
+          branchName,
+          releaseCodeGraphRefresh,
+          endReadyProjection,
+        }) => {
+          const worktreeEffective = startPostCreateSetup
+            ? await resolveWorkspaceWorktreeEffective(
+                options.workspaceId,
+                reservation.id,
+                worktreeDir,
+                includedRepos,
+                workspace.repos,
+              )
+            : undefined;
+          if (!(await shouldContinuePhaseB())) return 'cancelled';
+
+          options.onGitReady?.({
+            projectId: options.workspaceId,
+            worktreeId: reservation.id,
+            branchName,
+            worktreeEffective,
+          });
+          trackDetachedWork(() =>
+            publishWorktreeGitReady({
+              projectId: options.workspaceId,
+              worktreeId: reservation.id,
+              branchName,
+              worktreeEffective,
+              workspaceKind: 'multi-repo',
+            }),
+          );
+          if (!(await shouldContinuePhaseB())) return 'cancelled';
+
+          await recordWorktreeCreatedUsageEvent(
+            options.workspaceId,
+            reservation.id,
+            reservation.worktree.createdAt,
+            {
+              version: 1,
+              type: 'multi-repo',
+              repos: includedRepos,
+              sourceRepoPath: workspace.sourceRepoPath,
+            },
+          ).catch(() => {});
+
+          return {
+            started:
+              startPostCreateSetup &&
+              startWorkspacePostCreateSetupSafely(
+                options.startWorkspacePostCreateSetup,
+                {
+                  workspaceId: options.workspaceId,
+                  worktreeId: reservation.id,
+                  workspaceRootPath: worktreeDir,
+                  repos: includedRepos,
+                  getWindow,
+                },
+                releaseCodeGraphRefresh,
+                endReadyProjection,
+              ),
+          };
+        },
+        failureHealthIssue: (error) =>
+          createSetupFailureHealthIssue(
+            worktreeDir,
+            error,
+            includedRepos.find(
+              (repo) =>
+                repo.repoPath === worktreeSourceFailure(error)?.sourceRepoPath,
+            )?.id,
+          ),
+        rootFailureHealthIssue: (error) =>
+          createSetupFailureHealthIssue(worktreeDir, error),
+        // Deferred repair contract (Task I1): the root checkout exists but has
+        // blocking issues and repair was not pre-authorized. The row, metadata
+        // and checkout identity stay for explicit recovery.
+        needsRepair: (event) => {
+          if (options.onNeedsRepair) {
+            options.onNeedsRepair({
+              projectId: options.workspaceId,
+              worktreeId: reservation.id,
+              ...event,
+              repairIssues: [...event.repairIssues],
+              ...(trackedRepoBaseBranches ? { trackedRepoBaseBranches } : {}),
+            });
+            return true;
+          }
+          options.onGitFailed?.({
+            projectId: options.workspaceId,
+            worktreeId: reservation.id,
+            error: 'Created worktree requires repair.',
+          });
+          return false;
+        },
+        respond: async ({ branchName, setupPhase, needsRepair }) => {
+          if (!needsRepair) {
+            return setupPhase
+              ? { ...response(branchName), setupPhase }
+              : response(branchName);
+          }
+          // Synchronous callers retain the existing throw / needsRepair
+          // response; the identity survives a repair requirement.
+          if (
+            !startPostCreateSetup &&
+            options.surfaceNeedsRepairInResponse !== true
+          ) {
+            await recordCreationPhase(setupRef, 'source-root-repair', true);
+            throw new Error(
+              'Created project root worktree requires repair and cannot be finalized from the CLI. ' +
+                'Re-run this command with --repair to repair project root files during creation. ' +
+                'Add --no-restore-claude-md if repair should not copy CLAUDE.md from the project source repo.',
+            );
+          }
+          const repairResponse: CreateWorkspaceWorktreeResponse = {
+            ...response(branchName),
+            ...(needsRepair.existingBranch
+              ? { existingBranch: needsRepair.existingBranch }
+              : {}),
+            needsRepair: true,
+            repairIssues: [...needsRepair.repairIssues],
+          };
+          const keyed = options.w5KeyedCreation;
+          const retain = (): Promise<boolean> =>
+            recordCreationPhase(setupRef, 'source-root-repair', true);
+          if (keyed) await keyed.commitRepairOutcome(repairResponse, retain);
+          else await retain();
+          return repairResponse;
+        },
+      },
+    },
+    {
       ref: setupRef,
       reservedBranchName: reservation.worktree.branchName,
       existingBranch: existingBranch ?? null,
@@ -4158,406 +4322,13 @@ async function createAdmittedMultiRepoWorktree(
       trackedBase: trackedRepoBaseBranches !== undefined,
       repairRoot: options.repairWorkspaceRoot === true,
       restoreClaudeMd: options.restoreClaudeMd ?? true,
-    });
-    shouldReuseSuggestedBranch = rootSetup.reusedSuggestedBranch;
-    return rootSetup;
-  };
-
-  const runPhaseB = async (phaseBOptions: {
-    includeRootSetup: boolean;
-  }): Promise<string | null | typeof PHASE_B_NEEDS_REPAIR> => {
-    const createdRepoBranches = new Map<string, string>();
-    let releasePostCreateRefreshDeferral: (() => void) | undefined;
-    let endPostCreateSetupProjection: (() => void) | undefined;
-    let postCreateSetupStarted = false;
-    const cleanupCancelledSetup = async (): Promise<void> => {
-      await cleanupCancelledMultiRepoSetup({
-        setupRef,
-        workspaceId: options.workspaceId,
-        worktreeId: reservation.id,
-        referenceRepoPath,
-        worktreeDir,
-        reposDir,
-        rootWorktreePath,
-        metadataDir: reservation.metadataDir,
-        configuredRepos: workspace.repos,
-        repos: includedRepos,
-        createdRepoBranches,
-        rootBranchName,
-      });
-      consumeWorktreeSetupCancellation(setupRef);
-    };
-    const cleanupIfCancelled = async (): Promise<boolean> => {
-      if (await shouldContinuePhaseB()) {
-        return false;
-      }
-
-      await cleanupCancelledSetup();
-      return true;
-    };
-
-    try {
-      if (await cleanupIfCancelled()) {
-        return null;
-      }
-
-      if (phaseBOptions.includeRootSetup) {
-        const rootSetup = await performRootWorktreeSetup();
-        if (await cleanupIfCancelled()) {
-          return null;
-        }
-        if (rootSetup.status === 'needs-repair') {
-          const repairExistingBranch =
-            existingBranch ??
-            (shouldReuseSuggestedBranch ? suggestedBranch : null);
-          // Deferred repair contract (Task I1): the root checkout exists but has
-          // blocking issues and repair was not pre-authorized. Retain the row,
-          // metadata and checkout identity for explicit recovery; surface the
-          // existing repair event without proceeding to child creation.
-          await recordCreationPhase(setupRef, 'source-root-repair', true);
-          const repairEvent: WorktreeNeedsRepairEvent = {
-            projectId: options.workspaceId,
-            worktreeId: reservation.id,
-            branchName: rootSetup.branchName,
-            repairIssues: rootSetup.repairIssues,
-            ...(repairExistingBranch
-              ? { existingBranch: repairExistingBranch }
-              : {}),
-            ...(trackedRepoBaseBranches ? { trackedRepoBaseBranches } : {}),
-          };
-          if (options.onNeedsRepair) {
-            options.onNeedsRepair(repairEvent);
-            return PHASE_B_NEEDS_REPAIR;
-          }
-          options.onGitFailed?.({
-            projectId: options.workspaceId,
-            worktreeId: reservation.id,
-            error: 'Created worktree requires repair.',
-          });
-          return null;
-        }
-        branchName = rootSetup.branchName;
-        rootBranchName = rootSetup.rootBranchName;
-      }
-
-      const members = await addMultiRepoMemberCheckouts(hostPorts, {
-        ref: setupRef,
-        branchName,
-        existingBranch: existingBranch ?? null,
-        suggestedBranch: suggestedBranch ?? null,
-        baseWorktreeName: requiredBaseWorktreeName,
-        members: memberCheckouts,
-        createdRepoBranches,
-        sourceFailure: worktreeSourceFailure,
-        snapshotRefusalCode: (reason) =>
-          isWorktreeSnapshotRefusalError(reason) ? reason.code : undefined,
-        shouldContinue: shouldContinuePhaseB,
-      });
-      if (members === 'cancelled') {
-        await cleanupCancelledSetup();
-        return null;
-      }
-
-      // See the single-repo path above. Automatic desktop setup owns the
-      // post-setup refresh, so a potentially large eager graph seed must not
-      // extend the Git-pending gate.
-      if (options.startPostCreateSetup !== true) {
-        await eagerSeedNewWorktreeCodeGraph({
-          workspaceId: options.workspaceId,
-          worktreeId: reservation.id,
-          ...(options.baseWorktreeId
-            ? { baseWorktreeId: options.baseWorktreeId }
-            : {}),
-        });
-      }
-      if (await cleanupIfCancelled()) {
-        return null;
-      }
-      if (options.startPostCreateSetup === true) {
-        releasePostCreateRefreshDeferral =
-          deferCodeGraphRefreshUntilPostCreateSetup(
-            options.workspaceId,
-            reservation.id,
-          );
-      }
-
-      await options.beforeGitReady?.({
-        projectId: options.workspaceId,
-        worktreeId: reservation.id,
-        branchName,
-      });
-      if (await cleanupIfCancelled()) {
-        return null;
-      }
-
-      // See the single-repo path: begin before the promotion write.
-      if (options.startPostCreateSetup === true) {
-        endPostCreateSetupProjection = beginWorktreePostCreateSetup(
-          options.workspaceId,
-          reservation.id,
-        );
-      }
-      const promotion: WorktreeCreationPromoteDecision = {
-        kind: 'worktree.create.promote',
-        workspaceKind: 'multi-repo',
-        branchName,
-        trackedRepoBaseBranches,
-      };
-      const promoted = shouldEnforceSetupRef
-        ? await applyReservedWorktreeRecord(setupRef, promotion)
-        : await applyWorktreeSetupRecord(setupRef, promotion).then(() => true);
-      if (!promoted) {
-        await cleanupCancelledSetup();
-        return null;
-      }
-      if (await cleanupIfCancelled()) {
-        return null;
-      }
-
-      const worktreeEffective =
-        options.startPostCreateSetup === true
-          ? await resolveWorkspaceWorktreeEffective(
-              options.workspaceId,
-              reservation.id,
-              worktreeDir,
-              includedRepos,
-              workspace.repos,
-            )
-          : undefined;
-
-      if (await cleanupIfCancelled()) {
-        return null;
-      }
-
-      options.onGitReady?.({
-        projectId: options.workspaceId,
-        worktreeId: reservation.id,
-        branchName,
-        worktreeEffective,
-      });
-      trackDetachedWork(() =>
-        publishWorktreeGitReady({
-          projectId: options.workspaceId,
-          worktreeId: reservation.id,
-          branchName,
-          worktreeEffective,
-          workspaceKind: 'multi-repo',
-        }),
-      );
-
-      if (await cleanupIfCancelled()) {
-        return null;
-      }
-
-      await recordWorktreeCreatedUsageEvent(
-        options.workspaceId,
-        reservation.id,
-        reservation.worktree.createdAt,
-        {
-          version: 1,
-          type: 'multi-repo',
-          repos: includedRepos,
-          sourceRepoPath: workspace.sourceRepoPath,
-        },
-      ).catch(() => {});
-
-      if (options.startPostCreateSetup === true) {
-        postCreateSetupStarted = startWorkspacePostCreateSetupSafely(
-          options.startWorkspacePostCreateSetup,
-          {
-            workspaceId: options.workspaceId,
-            worktreeId: reservation.id,
-            workspaceRootPath: worktreeDir,
-            repos: includedRepos,
-            getWindow,
-          },
-          releasePostCreateRefreshDeferral ?? ((): void => {}),
-          endPostCreateSetupProjection ?? ((): void => {}),
-        );
-      }
-
-      return branchName;
-    } catch (error) {
-      const initialStorageFailure = setupStorageFailure(error);
-      if (!isSetupStorageUnavailable(error)) {
-        try {
-          if (!(await shouldContinuePhaseB())) {
-            await cleanupCancelledSetup();
-            return null;
-          }
-        } catch (cleanupError) {
-          error = cleanupError;
-        }
-      }
-
-      const normalizedError = normalizeError(error);
-      const healthIssue = createSetupFailureHealthIssue(
-        worktreeDir,
-        normalizedError,
-        includedRepos.find(
-          (repo) =>
-            repo.repoPath ===
-            worktreeSourceFailure(normalizedError)?.sourceRepoPath,
-        )?.id,
-      );
-      let storageUnavailable = isSetupStorageUnavailable(error);
-      let storageFailure = initialStorageFailure;
-      // A thrown write cannot prove staleness; false confirms the reservation is gone.
-      const marked = await recordCreationPhase(
-        setupRef,
-        undefined,
-        true,
-        healthIssue,
-      ).catch((phaseError) => {
-        storageUnavailable ||= isSetupStorageUnavailable(phaseError);
-        // A failed recovery write cannot promote an unrelated Git defect to
-        // an external overload, or hide unreadable records behind one.
-        if (storageFailure !== undefined) {
-          const secondary = setupStorageFailure(phaseError);
-          if (secondary === undefined || secondary === 'unreadable')
-            storageFailure = 'unreadable';
-          else if (storageFailure === 'overloaded') storageFailure = secondary;
-        }
-        return undefined;
-      });
-      if (marked === false && shouldEnforceSetupRef) return null;
-      // A synchronous create rethrows to its caller, which reports it.
-      const recordedError = shouldDeferGitSetup
-        ? reportGitSetupFailure(normalizedError)
-        : undefined;
-      options.onGitFailed?.({
-        projectId: options.workspaceId,
-        worktreeId: reservation.id,
-        ...(recordedError ? { recordedError } : {}),
-        error: getErrorMessage(normalizedError),
-        failureReason: storageUnavailable
-          ? 'storage-unavailable'
-          : worktreeSourceFailure(normalizedError)?.failureReason,
-        ...(storageFailure === undefined ? {} : { storageFailure }),
-        ...(storageUnavailable || !healthIssue.sourceRepoId
-          ? {}
-          : { sourceRepoId: healthIssue.sourceRepoId }),
-        healthIssue,
-      });
-      throw normalizedError;
-    } finally {
-      if (!postCreateSetupStarted) {
-        releasePostCreateRefreshDeferral?.();
-        endPostCreateSetupProjection?.();
-      }
-    }
-  };
-
-  if (shouldDeferGitSetup) {
-    // Reservation-only response: root add + validation + repair decision now run
-    // inside Phase B (see `runPhaseB({ includeRootSetup: true })`). The row is a
-    // `git-pending` worktree, and main holds a send into it until the setup
-    // registered below settles; a required repair is surfaced later via
-    // `onNeedsRepair`.
-    const settleGitSetup = beginWorktreeGitSetup(
-      options.workspaceId,
-      reservation.id,
-    );
-    enqueueProjectGitSetup(options.workspaceId, async (): Promise<void> => {
-      try {
-        const branchName = await admitDeferredPhaseB(
-          options,
-          reservation.id,
-          worktreeDir,
-          () => runPhaseB({ includeRootSetup: true }),
-        );
-        // A needs-repair detour keeps the setup pending: completing the
-        // repair settles it ready, and dismissing it tears the worktree
-        // down, which settles it cancelled. Sends held for the setup wait
-        // through the repair.
-        if (branchName === PHASE_B_NEEDS_REPAIR) return;
-        settleGitSetup(branchName === null ? 'cancelled' : 'ready');
-        options.onGitSetupSettled?.({
-          projectId: options.workspaceId,
-          worktreeId: reservation.id,
-          outcome: branchName === null ? 'cancelled' : 'ready',
-        });
-      } catch (error) {
-        settleGitSetup('failed');
-        options.onGitSetupSettled?.({
-          projectId: options.workspaceId,
-          worktreeId: reservation.id,
-          outcome: 'failed',
-        });
-        throw error;
-      }
-    });
-    return {
-      id: reservation.worktree.uuid,
-      displayName: reservation.worktree.displayName,
-      branchName,
-      createdAt: reservation.worktree.createdAt,
+      sourceFailure: worktreeSourceFailure,
+      snapshotRefusalCode: (reason) =>
+        isWorktreeSnapshotRefusalError(reason) ? reason.code : undefined,
       trackedRepoBaseBranches,
-      setupPhase: 'git-pending',
-    };
-  }
-
-  // Synchronous callers retain the existing throw / needsRepair response.
-  // The identity now survives an uncertain failure or a repair requirement.
-  let rootSetup: MultiRepoRootSetup<WorkspaceWorktreeRepairIssue>;
-  try {
-    rootSetup = await performRootWorktreeSetup();
-  } catch (error) {
-    const normalizedError = normalizeError(error);
-    await recordCreationPhase(
-      setupRef,
-      undefined,
-      true,
-      createSetupFailureHealthIssue(worktreeDir, normalizedError),
-    );
-    throw normalizedError;
-  }
-  if (rootSetup.status === 'needs-repair') {
-    if (
-      options.startPostCreateSetup === true ||
-      options.surfaceNeedsRepairInResponse === true
-    ) {
-      const repairExistingBranch =
-        existingBranch ?? (shouldReuseSuggestedBranch ? suggestedBranch : null);
-      const response: CreateWorkspaceWorktreeResponse = {
-        id: reservation.worktree.uuid,
-        displayName: reservation.worktree.displayName,
-        branchName: rootSetup.branchName,
-        createdAt: reservation.worktree.createdAt,
-        ...(repairExistingBranch
-          ? { existingBranch: repairExistingBranch }
-          : {}),
-        trackedRepoBaseBranches,
-        needsRepair: true,
-        repairIssues: rootSetup.repairIssues,
-      };
-      const keyed = options.w5KeyedCreation;
-      const retain = (): Promise<boolean> =>
-        recordCreationPhase(setupRef, 'source-root-repair', true);
-      if (keyed) await keyed.commitRepairOutcome(response, retain);
-      else await retain();
-      return response;
-    }
-    await recordCreationPhase(setupRef, 'source-root-repair', true);
-    throw new Error(
-      'Created project root worktree requires repair and cannot be finalized from the CLI. ' +
-        'Re-run this command with --repair to repair project root files during creation. ' +
-        'Add --no-restore-claude-md if repair should not copy CLAUDE.md from the project source repo.',
-    );
-  }
-  branchName = rootSetup.branchName;
-  rootBranchName = rootSetup.rootBranchName;
-
-  const createdBranchName = cancelPhaseBIfRequested(
-    await runPhaseB({ includeRootSetup: false }),
+      deferred: shouldDeferGitSetup,
+    },
   );
-  return {
-    id: reservation.worktree.uuid,
-    displayName: reservation.worktree.displayName,
-    branchName: createdBranchName,
-    createdAt: reservation.worktree.createdAt,
-    trackedRepoBaseBranches,
-  };
 }
 
 /**
@@ -5012,19 +4783,6 @@ function assertAutoArchiveEligibilityUnchanged(
       'Auto Delete eligibility changed before deletion',
     );
   }
-}
-
-function cancelPhaseBIfRequested(
-  branchName: string | null | typeof PHASE_B_NEEDS_REPAIR,
-): string {
-  if (branchName === null) {
-    throw new Error('Worktree setup was cancelled');
-  }
-  if (branchName === PHASE_B_NEEDS_REPAIR) {
-    throw new Error('Created worktree requires repair.');
-  }
-
-  return branchName;
 }
 
 function consumeSetupCancellationOnError(

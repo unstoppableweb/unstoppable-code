@@ -215,7 +215,7 @@ function accountAvailability(harness: string): RouteState {
     if (signedIn === false)
       return {
         availability: 'unavailable',
-        reason: `Not connected. Sign in to ${harnessLabel(harness)}; your choice is kept.`,
+        reason: `Not connected. Log in to ${harnessLabel(harness)}; your choice is kept.`,
       };
   }
   if (harness === 'cursor') {
@@ -224,7 +224,7 @@ function accountAvailability(harness: string): RouteState {
     if (account === null)
       return {
         availability: 'unavailable',
-        reason: 'Not connected. Sign in to Cursor; your choice is kept.',
+        reason: 'Not connected. Log in to Cursor; your choice is kept.',
       };
   }
   return {

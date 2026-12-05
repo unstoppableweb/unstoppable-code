@@ -598,9 +598,9 @@ export function McpRemovalRepair({
           <div className="text-pretty py-1">
             <Stack gap="group">
               <p>
-                Repair clears a server's sign-ins, removes it from this device
-                and keeps a private copy of its files. Account connections
-                aren't changed.
+                Repair clears a server's logins, removes it from this device and
+                keeps a private copy of its files. Account connections aren't
+                changed.
               </p>
               {!port ? (
                 <Notice intent="neutral" title="Repair is unavailable">
@@ -762,8 +762,7 @@ export function McpRemovalRepair({
                         >
                           <p>
                             Earlier removal: files{' '}
-                            {recovery.custody ? 'kept' : 'not kept yet'},
-                            sign-ins{' '}
+                            {recovery.custody ? 'kept' : 'not kept yet'}, logins{' '}
                             {recovery.credentials
                               ? 'cleared'
                               : 'not cleared yet'}
@@ -837,10 +836,10 @@ export function McpRemovalRepair({
                         ? "An earlier removal of this server didn't finish. Check the server again to continue it."
                         : outcome.status === 'complete'
                           ? outcome.uninstall === 'complete'
-                            ? 'Its sign-ins are cleared, workspaces and chats no longer use it, and a private copy of its files is kept. A damaged server list may still not load.'
+                            ? 'Its logins are cleared, workspaces and chats no longer use it, and a private copy of its files is kept. A damaged server list may still not load.'
                             : outcome.uninstall === 'pending'
                               ? 'The server is removed and a copy of its files is kept, but some workspaces or chats may still list it. Check the server again and follow any step it shows.'
-                              : 'Its sign-ins are cleared and a private copy of its files is kept. If it was marked Cleanup incomplete, check it again and follow any step it shows.'
+                              : 'Its logins are cleared and a private copy of its files is kept. If it was marked Cleanup incomplete, check it again and follow any step it shows.'
                           : outcome.status === 'unresolved'
                             ? "A copy of its files is kept, but the server list wasn't changed. Check the server again to continue."
                             : outcome.status === 'refused'
@@ -875,7 +874,7 @@ export function McpRemovalRepair({
                       <p>
                         {confirmation.finishUninstall
                           ? "Workspaces and chats stop using this server once its removal is confirmed. Account connections aren't changed."
-                          : 'Its sign-ins are cleared and its files move to private storage on this device. A damaged server list stays as it is, so removal may not finish.'}
+                          : 'Its logins are cleared and its files move to private storage on this device. A damaged server list stays as it is, so removal may not finish.'}
                       </p>
                       {/* A label that needs an ID gets the whole one here. */}
                       {labelParts(confirmation.serverId).suffix !== '' && (

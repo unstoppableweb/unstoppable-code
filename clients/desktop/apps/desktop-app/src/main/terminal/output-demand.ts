@@ -1,6 +1,6 @@
 import {
-  onRemoteSessionsListeningChanged,
-  remoteSessionsListening,
+  onTerminalOutputListeningChanged,
+  terminalOutputListening,
 } from '../remote-control/host/main-window-pushes';
 
 /** Whether a renderer reads a terminal on its own daemon connection. */
@@ -12,8 +12,10 @@ export type TerminalOutputDemandTarget = object &
 
 /**
  * Which daemon terminals main must read the bytes of (CAN-8072). RC-A: every
- * one while a Remote Control session listens, since its copy of the app
- * window and the bridge's attach replay come from main. And a terminal a
+ * one while a classic Remote Control session listens, since its copy of the
+ * app window's `terminal:output` comes from main; a one-window, phone or
+ * browser session never gets it, so it doesn't count (CAN-9033), and a
+ * bridge's attach reads the daemon's replay itself. And a terminal a
  * local window asked main to replay while that window does not read it on
  * its own connection, so main relays it there: over the window's stream
  * cap, before its grant lands, after the window hands it back, or from an
@@ -36,7 +38,7 @@ export interface TerminalOutputDemand {
 }
 
 export function createTerminalOutputDemand(port: {
-  readonly remoteListening: () => boolean;
+  readonly classicListening: () => boolean;
 }): TerminalOutputDemand {
   const asks = new Map<TerminalOutputDemandTarget, Set<string>>();
   const listeners = new Set<(terminalId?: string) => void>();
@@ -47,7 +49,7 @@ export function createTerminalOutputDemand(port: {
 
   return {
     wants(terminalId, readsDirectly) {
-      if (port.remoteListening()) return true;
+      if (port.classicListening()) return true;
       for (const [target, terminals] of Array.from(asks)) {
         if (target.isDestroyed?.() === true) {
           asks.delete(target);
@@ -88,6 +90,6 @@ export function createTerminalOutputDemand(port: {
 }
 
 export const terminalOutputDemand = createTerminalOutputDemand({
-  remoteListening: remoteSessionsListening,
+  classicListening: terminalOutputListening,
 });
-onRemoteSessionsListeningChanged(() => terminalOutputDemand.changed());
+onTerminalOutputListeningChanged(() => terminalOutputDemand.changed());

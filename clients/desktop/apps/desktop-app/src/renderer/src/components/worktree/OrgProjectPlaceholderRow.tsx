@@ -102,7 +102,7 @@ export function OrgProjectPlaceholderRow({
         <Surface
           as="span"
           variant="dashed"
-          size="small"
+          corner="8"
           role="img"
           aria-label={statusText}
           className="flex shrink-0 items-center justify-center"

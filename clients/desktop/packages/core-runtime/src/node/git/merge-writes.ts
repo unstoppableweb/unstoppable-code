@@ -40,7 +40,8 @@ export type GitMergeRefusalReason =
   | 'sameBranch'
   | 'baseNotFound'
   | 'uncommittedChanges'
-  | 'headChanged';
+  | 'headChanged'
+  | 'abortFailed';
 export class GitMergeRefusal extends Error {
   constructor(
     readonly reason: GitMergeRefusalReason,
@@ -91,15 +92,30 @@ export async function mergeGitBranches(
       (await port.currentBranch()) !== expectedBranch
     )
       throw new GitMergeRefusal('headChanged', GIT_BRANCH_HEAD_CHANGED_MESSAGE);
+    const before = await port.head(path);
     try {
       await port.merge(path, source, base);
     } catch (error) {
       if (error instanceof GitBranchWriteInterrupted) throw error;
       // Classification must precede abort; it must never replace Git's failure.
       const conflict = await port.hasUnmergedPaths(path).catch(() => false);
-      await port.abort(path).catch(() => undefined);
-      if (conflict) return { outcome: 'conflict' };
-      throw error;
+      const aborted = await port.abort(path).then(
+        () => true,
+        () => false,
+      );
+      if (!conflict) throw error;
+      // CAN-4731: a conflict answers "nothing was merged" only once the abort
+      // ran and left HEAD where it was, with no unmerged path.
+      if (
+        !aborted ||
+        (await port.head(path).catch(() => null)) !== before ||
+        (await port.hasUnmergedPaths(path).catch(() => true))
+      )
+        throw new GitMergeRefusal(
+          'abortFailed',
+          `The merge into "${base}" stopped on conflicts and could not be undone. Its worktree may hold an unfinished merge.`,
+        );
+      return { outcome: 'conflict' };
     }
     return { outcome: 'merged', mergeCommitHash: await port.head(path) };
   } finally {

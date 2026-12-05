@@ -303,7 +303,10 @@ export interface ModelPickerMenuProps {
   readonly currentModel?: string;
   readonly currentModelLabel?: string;
   readonly providerType?: string;
-  /** Explicit trigger glyph override for hosts with a captured execution lane. */
+  /**
+   * Explicit trigger glyph override for hosts with a captured execution lane.
+   * A model served by the user's own AI gateway shows the gateway instead.
+   */
   readonly triggerProvider?: string;
   readonly providerAvailability?: Readonly<
     Partial<Record<ModelCatalogProvider, boolean>>
@@ -1785,6 +1788,16 @@ export function ModelPickerMenu({
   const resolvedTriggerProvider =
     explicitTriggerProvider ?? selectedOption?.provider ?? hintProvider;
   /*
+   * A model served by the user's own AI gateway shows that gateway on the
+   * trigger, as its section and rail tab do (CAN-6444), rather than the
+   * harness that runs it: a preset's icon, else the generic gateway glyph.
+   * The gateway is what the person picked, so it outranks `triggerProvider`.
+   */
+  const selectedGateway =
+    selectedOption?.funding === 'org-gateway'
+      ? { presetId: selectedOption.gatewayPresetId }
+      : undefined;
+  /*
    * Auto owns the trigger while selected and names only the mode. The model
    * Auto picked for each turn is shown on that turn, not in the chip.
    */
@@ -2045,6 +2058,10 @@ export function ModelPickerMenu({
   );
 
   const foldTriggerIcon = foldIconWhenTight;
+  const triggerIconClassName =
+    !foldTriggerIcon && variant === 'capsule'
+      ? 'mr-0.5 shrink-0 fg-secondary'
+      : 'shrink-0 fg-secondary';
   const triggerIcon = currentModelUnavailable ? (
     <WarningIcon
       size="sm"
@@ -2060,41 +2077,41 @@ export function ModelPickerMenu({
   ) : autoSelected ? (
     <AutoModelIcon
       size="sm"
-      className={
-        foldTriggerIcon
-          ? 'shrink-0 fg-secondary'
-          : variant === 'capsule'
-            ? 'mr-0.5 shrink-0 fg-secondary'
-            : 'shrink-0 fg-secondary'
-      }
+      className={triggerIconClassName}
       data-testid={`${testIdPrefix}-picker-provider-icon`}
       data-selection-mode="auto"
+    />
+  ) : selectedGateway?.presetId ? (
+    <ModelProviderIcon
+      provider={selectedGateway.presetId}
+      central={variant === 'capsule'}
+      size={variant === 'capsule' ? 'md' : 'sm'}
+      className={triggerIconClassName}
+      data-testid={`${testIdPrefix}-picker-provider-icon`}
+      data-provider={selectedGateway.presetId}
+    />
+  ) : selectedGateway ? (
+    <GatewayIcon
+      size={variant === 'capsule' ? 'md' : 'sm'}
+      // At the brand marks' size, not snapped to the Lucide tiers.
+      exactSize
+      className={triggerIconClassName}
+      data-testid={`${testIdPrefix}-picker-provider-icon`}
+      data-provider="gateway"
     />
   ) : resolvedTriggerProvider ? (
     <ModelProviderIcon
       provider={resolvedTriggerProvider}
       central={variant === 'capsule'}
       size={variant === 'capsule' ? 'md' : 'sm'}
-      className={
-        foldTriggerIcon
-          ? 'shrink-0 fg-secondary'
-          : variant === 'capsule'
-            ? 'mr-0.5 shrink-0 fg-secondary'
-            : 'shrink-0 fg-secondary'
-      }
+      className={triggerIconClassName}
       data-testid={`${testIdPrefix}-picker-provider-icon`}
       data-provider={resolvedTriggerProvider}
     />
   ) : (
     <DotIcon
       size="sm"
-      className={
-        foldTriggerIcon
-          ? 'shrink-0 fg-secondary'
-          : variant === 'capsule'
-            ? 'mr-0.5 shrink-0 fg-secondary'
-            : 'shrink-0 fg-secondary'
-      }
+      className={triggerIconClassName}
       data-testid={`${testIdPrefix}-picker-provider-icon`}
     />
   );
@@ -2272,7 +2289,7 @@ export function ModelPickerMenu({
             key={harness.id}
             role="menuitem"
             tone="secondary"
-            aria-label={signIn ? `Sign in to ${label}` : `Connect ${label}`}
+            aria-label={signIn ? `Log in to ${label}` : `Connect ${label}`}
             data-testid={`${testIdPrefix}-connect-row-${harness.id}`}
             data-connect-harness={harness.id}
             onMouseDown={(event): void => event.preventDefault()}
@@ -2290,7 +2307,7 @@ export function ModelPickerMenu({
               <PickerOptionLabel>{label}</PickerOptionLabel>
             </PickerOptionContent>
             <span className="shrink-0 text-xs fg-accent">
-              {signIn ? 'Sign in' : 'Connect'}
+              {signIn ? 'Log in' : 'Connect'}
             </span>
           </PickerOption>
         );
@@ -3326,7 +3343,7 @@ export function ModelPickerMenu({
                     title={
                       activeRunnableHarness.unavailableReason ??
                       (activeRunnableHarness.connectVia === 'sign-in'
-                        ? `Sign in to ${connectHarnessLabel}`
+                        ? `Log in to ${connectHarnessLabel}`
                         : `Connect ${connectHarnessLabel} in Settings`)
                     }
                     action={
@@ -3366,7 +3383,7 @@ export function ModelPickerMenu({
                           }}
                         >
                           {activeRunnableHarness.connectVia === 'sign-in'
-                            ? 'Sign in'
+                            ? 'Log in'
                             : 'Open settings'}
                         </Button>
                       ) : undefined

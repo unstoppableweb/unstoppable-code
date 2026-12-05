@@ -83,7 +83,7 @@ const LOAD_KNOWN: readonly KnownSettingsError[] = [
   },
   {
     code: 'unauthenticated',
-    copy: "Sign in to see this project's shared setup.",
+    copy: "Log in to see this project's shared setup.",
   },
 ];
 

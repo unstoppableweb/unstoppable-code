@@ -107,7 +107,7 @@ function Panel({
       <Heading level={3} variant="title" data-lab-toc="">
         {title}
       </Heading>
-      <Surface variant="group" padding="default" gap="item">
+      <Surface variant="subtle" padding="default" gap="item">
         {children}
       </Surface>
     </section>
@@ -377,7 +377,7 @@ export function ContextSection(): JSX.Element {
   return (
     <Panel id="context" title="In context">
       <span className="text-xs font-medium fg-secondary">Schema diagram</span>
-      <Surface variant="group" size="small" className="w-full max-w-90">
+      <Surface variant="subtle" corner="8" className="w-full max-w-90">
         <Surface variant="section" boundary="bottom">
           <div className="px-3 py-1.5 text-xs font-medium fg-primary">
             users
@@ -404,7 +404,7 @@ export function ContextSection(): JSX.Element {
       </Surface>
 
       <span className="text-xs font-medium fg-secondary">Settings</span>
-      <Surface variant="group" size="small" className="w-full max-w-160">
+      <Surface variant="subtle" corner="8" className="w-full max-w-160">
         <ContextRow label="Linear plugin">
           <Badge tone="info">Update available</Badge>
         </ContextRow>
@@ -414,7 +414,7 @@ export function ContextSection(): JSX.Element {
       </Surface>
 
       <span className="text-xs font-medium fg-secondary">Cloud sync</span>
-      <Surface variant="group" size="small" className="w-full max-w-160">
+      <Surface variant="subtle" corner="8" className="w-full max-w-160">
         <ContextRow label="Cloud sync">
           <Dot tone="success" />
           <span className="text-xs fg-secondary">Connected</span>
@@ -426,7 +426,7 @@ export function ContextSection(): JSX.Element {
       </Surface>
 
       <span className="text-xs font-medium fg-secondary">Terminals</span>
-      <Surface variant="group" size="small" className="w-full max-w-160">
+      <Surface variant="subtle" corner="8" className="w-full max-w-160">
         <ContextRow label="Terminal 1">
           <Dot tone="working" />
           <span className="text-xs fg-secondary">node</span>
@@ -439,7 +439,7 @@ export function ContextSection(): JSX.Element {
 
       <span className="text-xs font-medium fg-secondary">Composer</span>
       <Surface
-        variant="group"
+        variant="subtle"
         padding="compact"
         gap="inline"
         className="w-full max-w-160"

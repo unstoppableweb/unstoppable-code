@@ -236,7 +236,7 @@ export function HomeAndResumeSpecimen(): JSX.Element {
 
       <SpecimenPanel title="GuestModelGateContent">
         <SpecimenGrid min={320}>
-          <SpecimenCell label="Sign in, then dismiss">
+          <SpecimenCell label="Log in, then dismiss">
             <div className="w-full max-w-sm">
               <GuestModelGateContent
                 subject={{ modelLabel: 'Opus', appName: 'Acme' }}
@@ -255,7 +255,7 @@ export function HomeAndResumeSpecimen(): JSX.Element {
               />
             </div>
           </SpecimenCell>
-          <SpecimenCell label="Sign in, then purchase">
+          <SpecimenCell label="Log in, then purchase">
             <div className="w-full max-w-sm">
               <GuestModelGateContent
                 subject={{

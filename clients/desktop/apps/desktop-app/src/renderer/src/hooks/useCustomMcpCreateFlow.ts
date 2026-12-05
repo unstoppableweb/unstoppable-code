@@ -1,18 +1,19 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useLayoutEffect, useRef, useState } from 'react';
 import type {
   McpServerFileView,
   McpServerStatusEntry,
   SaveMcpServerRequest,
 } from '@canopy/execution-engine/types/mcp-servers';
 import { extractIpcErrorMessage } from '@/lib/errors';
+import { saveDesktopMcpServer } from '../lib/desktopMcpSignIn';
 
 const SIGN_IN_POLL_INTERVAL_MS = 1_500;
 const SIGN_IN_POLL_TIMEOUT_MS = 120_000;
 const SAVE_FAILED = "Couldn't save the server.";
 const CONNECT_FAILED = "Couldn't connect to the server.";
-const SIGN_IN_FAILED = "Couldn't finish signing in.";
-const SIGN_IN_TIMED_OUT = 'Sign-in timed out before it finished.';
-const SIGN_IN_CANCELLED = 'Sign-in cancelled.';
+const SIGN_IN_FAILED = "Couldn't finish logging in.";
+const SIGN_IN_TIMED_OUT = 'Login timed out before it finished.';
+const SIGN_IN_CANCELLED = 'Login cancelled.';
 
 /** `idle → saving → testing → (signing-in → testing) → verified | failed`. */
 export type CustomMcpCreatePhase =
@@ -41,6 +42,7 @@ export interface CustomMcpCreateFlow {
   /** Saves once, or updates the saved server when its fields changed, then verifies. */
   readonly run: (
     build: (savedServerId: string | undefined) => SaveMcpServerRequest,
+    isCurrent: () => boolean,
   ) => Promise<void>;
   /** Stops a sign-in or check in progress; the saved server stays. */
   readonly cancel: () => void;
@@ -85,8 +87,11 @@ function statusOf(
  * result is ignored. `onVerified` fires at most once per mounted flow.
  */
 export function useCustomMcpCreateFlow(
-  onVerified: (target: CustomMcpCreateTarget) => void | Promise<void>,
-  onRetained?: () => void | Promise<void>,
+  onVerified: (
+    target: CustomMcpCreateTarget,
+    isCurrent: () => boolean,
+  ) => void | Promise<void>,
+  onRetained?: (isCurrent: () => boolean) => void | Promise<void>,
 ): CustomMcpCreateFlow {
   const [phase, setPhase] = useState<CustomMcpCreatePhase>('idle');
   const [error, setError] = useState('');
@@ -106,7 +111,6 @@ export function useCustomMcpCreateFlow(
   onRetainedRef.current = onRetained;
 
   const stop = useCallback((): void => {
-    attempt.current += 1;
     running.current = false;
     wake.current?.();
     wake.current = null;
@@ -116,7 +120,13 @@ export function useCustomMcpCreateFlow(
       void window.mcpServers.cancelOAuthLogin(flow).catch(() => undefined);
   }, []);
 
-  useEffect(() => stop, [stop]);
+  useLayoutEffect(
+    () => (): void => {
+      attempt.current += 1;
+      stop();
+    },
+    [stop],
+  );
 
   const cancel = useCallback((): void => {
     const signingIn = flowId.current !== undefined;
@@ -127,11 +137,12 @@ export function useCustomMcpCreateFlow(
     setError(signingIn ? SIGN_IN_CANCELLED : '');
   }, [stop]);
 
-  const run = useCallback<CustomMcpCreateFlow['run']>(async (build) => {
-    if (running.current || verified.current) return;
+  const run = useCallback<CustomMcpCreateFlow['run']>(async (build, active) => {
+    if (!active() || running.current || verified.current) return;
     running.current = true;
     const current = ++attempt.current;
-    const live = (): boolean => attempt.current === current;
+    const ownsAttempt = (): boolean => attempt.current === current && active();
+    const live = (): boolean => ownsAttempt() && running.current;
     const fail = (message: string): void => {
       if (!live()) return;
       running.current = false;
@@ -157,8 +168,8 @@ export function useCustomMcpCreateFlow(
     if (target.current === null || snapshot !== savedSnapshot.current) {
       setPhase('saving');
       try {
-        const saved = await window.mcpServers.saveServer(request);
-        // A close during the save still leaves this server behind.
+        const saved = await saveDesktopMcpServer(request);
+        if (!ownsAttempt()) return;
         target.current = {
           serverId: saved.server.definition.id,
           configId:
@@ -168,8 +179,12 @@ export function useCustomMcpCreateFlow(
         };
         savedSnapshot.current = snapshot;
         savedServerIdRef.current = saved.server.definition.id;
-        if (live()) setSavedServerId(saved.server.definition.id);
-        else await onRetainedRef.current?.();
+        setSavedServerId(saved.server.definition.id);
+        // Cancel stops verification, not a save that reached the device.
+        if (!live()) {
+          setPhase('failed');
+          await onRetainedRef.current?.(ownsAttempt);
+        }
       } catch (cause) {
         fail(errorMessage(cause, SAVE_FAILED));
         return;
@@ -272,7 +287,7 @@ export function useCustomMcpCreateFlow(
     verified.current = true;
     running.current = false;
     setPhase('verified');
-    await onVerifiedRef.current(saved);
+    await onVerifiedRef.current(saved, ownsAttempt);
   }, []);
 
   return {

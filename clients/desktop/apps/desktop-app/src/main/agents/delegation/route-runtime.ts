@@ -343,7 +343,7 @@ function unavailableReasonText(
 ): string {
   switch (reason) {
     case 'sign_in_required':
-      return 'sign-in required';
+      return 'login required';
     case 'account_unavailable':
       return 'account connection unavailable';
     case 'provider_unsupported':
@@ -387,7 +387,7 @@ function unavailable(
       message:
         message ??
         (code === 'auth_required'
-          ? 'Sign in to the selected child provider before delegating this task.'
+          ? 'Log in to the selected child provider before delegating this task.'
           : 'The selected model, account, or confined runner is unavailable.'),
       retryable: false,
     },

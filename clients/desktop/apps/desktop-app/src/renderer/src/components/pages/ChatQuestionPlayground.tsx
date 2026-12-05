@@ -237,7 +237,7 @@ export function ChatQuestionPlayground(): JSX.Element {
                 </Stack>
                 <Disclosure label="Response payload">
                   <Surface
-                    variant="group"
+                    variant="subtle"
                     padding="compact"
                     className="overflow-auto"
                   >

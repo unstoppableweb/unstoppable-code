@@ -4,6 +4,7 @@ import { STANDALONE_CHAT_PROJECT_ID } from '@canopy/desktop-shared/types';
 import { isBotProjectId } from '@canopy/protocol/chat-targets';
 import { ForkContextNotice } from '@canopy/ui-shared';
 import { Button, Divider } from '@canopy/ui-shared/components';
+import { CHAT_META_TEXT_CLASS } from '@canopy/ui-shared/components/chat';
 import { getProviderLabel } from '@/lib/providerLabels';
 import { isCoworkChatTarget } from '@/lib/cowork';
 import {
@@ -132,7 +133,7 @@ export const ForkedFromLink = memo(function ForkedFromLink({
 
   return (
     <>
-      <div className="flex items-center gap-3 py-3 text-xs">
+      <div className={`flex items-center gap-3 py-3 ${CHAT_META_TEXT_CLASS}`}>
         <Divider className="flex-1" />
         {/* The glyph sits beside the link so the link's hover underline
             reaches its text (an inline-flex child would not take it). */}

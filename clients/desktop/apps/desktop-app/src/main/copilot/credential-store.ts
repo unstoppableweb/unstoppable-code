@@ -66,8 +66,7 @@ type DiskRead =
   | CopilotCredentialRead
   | { status: 'legacy'; grant: CopilotGrant; digest: string };
 
-const STORAGE_UNAVAILABLE =
-  "Couldn't store the Copilot sign-in on this device.";
+const STORAGE_UNAVAILABLE = "Couldn't store the Copilot login on this device.";
 
 function isIsoDate(value: unknown): value is string {
   return typeof value === 'string' && Number.isFinite(Date.parse(value));

@@ -44,7 +44,7 @@ export function TeardownFailureDialog({
           </p>
         )}
         {error.output.trim() && (
-          <Surface variant="group" size="small" className="overflow-hidden">
+          <Surface variant="subtle" corner="8" className="overflow-hidden">
             <div
               className={`max-h-48 overflow-auto p-3 ${POSTHOG_REPLAY_BLOCK_CLASS}`}
             >

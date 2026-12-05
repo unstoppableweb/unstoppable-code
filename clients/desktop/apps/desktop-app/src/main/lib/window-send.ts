@@ -1,5 +1,8 @@
 import { BrowserWindow, type WebContents, type WebFrameMain } from 'electron';
-import { sendToWebContents } from './web-contents-send';
+import {
+  isOutboundMessageBlocked,
+  sendToWebContents,
+} from './web-contents-send';
 
 type SendableWebFrameMain = Pick<WebFrameMain, 'detached' | 'isDestroyed'>;
 
@@ -111,7 +114,10 @@ export function sendToWindowDetailed(
 ): WindowSendResult {
   const failureReason = getSendFailureReason(window);
   if (failureReason) {
-    if (failureReason === 'no_window' || failureReason === 'window_destroyed') {
+    if (
+      (failureReason === 'no_window' || failureReason === 'window_destroyed') &&
+      !isOutboundMessageBlocked(channel, args)
+    ) {
       notifyMissingWindowSend(channel, args);
     }
     return { delivered: false, reason: failureReason };

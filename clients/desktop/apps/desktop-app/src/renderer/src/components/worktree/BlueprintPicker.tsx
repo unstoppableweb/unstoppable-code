@@ -176,7 +176,7 @@ export function BlueprintPicker({
           </div>
           {selectedExternalId !== null && selectedRequirements.length > 0 && (
             <Surface
-              variant="group"
+              variant="subtle"
               className=""
               data-testid="add-workspace-blueprint-requirements"
             >

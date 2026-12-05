@@ -20,6 +20,13 @@ import type {
 import { projectChatRuntime } from '../services/chat-state-projection';
 import type { ChatEventReplayLog } from './chat-event-replay-log';
 import { unservedRevision } from './core-chat-read-adapter';
+import {
+  assertWorkflowChatScopeAccess,
+  isWorkflowChatScope,
+  isWorkflowScopeVisibleNow,
+  selectedWorkflowOwnerKeyNow,
+  workflowScopeOfRequest,
+} from '../pipeline-editor/workflow-scope-access';
 
 const LIVE_WINDOW = 128;
 const MAX_CURSOR_ALIASES = 128;
@@ -319,102 +326,250 @@ export function createCoreChatEventsAdapter(
       if (active === 0) history.length = 0;
     },
     handlers: {
-      'core.chat.events': (params, context, sink): Promise<() => void> => {
-        // Revision 4 only (CAN-4174), served but not advertised. Revisions 2,
-        // 3 and 5 carry a cloud chat's meters, sandbox and agent work
-        // (CAN-6746), and revision 6's chatId narrows a cloud chat's
-        // recipient stream (CAN-6924), which desktop lacks.
-        if (
-          (params.revision !== undefined &&
-            params.revision !== CORE_CHAT_EVENTS_INITIATED_REVISION) ||
-          (params.scope !== 'all' && params.scope.chatId !== undefined)
-        )
-          return Promise.reject(unservedRevision());
-        const initiated =
-          params.revision === CORE_CHAT_EVENTS_INITIATED_REVISION;
-        if (params.scope !== 'all')
-          return openScoped(
-            params.scope,
-            params.cursor ?? null,
-            initiated,
-            sink,
-          );
-        const port = getPort();
-        if (!port) throw new Error('Chat state service is unavailable.');
-        const legacy =
-          context.caller.clientInstanceId === 'electron-main-chat-push';
-        const scopeKey = 'all';
-        if (legacy) {
-          legacyStrandedUnsubscribe?.();
-          legacyStrandedUnsubscribe = undefined;
-        }
-        active += 1;
-        let replaying = true;
-        const pending: ChatStateChangedEvent[] = [];
-        const deliver = (
-          event: ChatStateChangedEvent,
-        ): CanopyStreamCursor | null => {
-          const item = CANOPY_STREAM_DEFINITIONS['core.chat.events'].item.parse(
-            projectEvent(event, initiated),
-          );
-          const settleCapture = captureEvent(event, context);
-          const cursor = sink.emit(item, (assignedCursor) => {
-            settleCapture?.(assignedCursor);
-            const existing = history.find((entry) => entry.event === event);
-            if (existing) {
-              existing.cursors.push({ ...assignedCursor, scopeKey });
-              if (existing.cursors.length > MAX_CURSOR_ALIASES)
-                existing.cursors.shift();
-            } else {
-              history.push({
-                cursors: [{ ...assignedCursor, scopeKey }],
-                event,
-              });
+      'core.chat.events': withVisibleWorkflowChatEvents(
+        (params, context, sink): Promise<() => void> => {
+          // Revision 4 only (CAN-4174), served but not advertised. Revisions 2,
+          // 3 and 5 carry a cloud chat's meters, sandbox and agent work
+          // (CAN-6746), and revision 6's chatId narrows a cloud chat's
+          // recipient stream (CAN-6924), which desktop lacks.
+          if (
+            (params.revision !== undefined &&
+              params.revision !== CORE_CHAT_EVENTS_INITIATED_REVISION) ||
+            (params.scope !== 'all' && params.scope.chatId !== undefined)
+          )
+            return Promise.reject(unservedRevision());
+          const initiated =
+            params.revision === CORE_CHAT_EVENTS_INITIATED_REVISION;
+          if (params.scope !== 'all')
+            return openScoped(
+              params.scope,
+              params.cursor ?? null,
+              initiated,
+              sink,
+            );
+          const port = getPort();
+          if (!port) throw new Error('Chat state service is unavailable.');
+          const legacy =
+            context.caller.clientInstanceId === LEGACY_CHAT_PUSH_CLIENT;
+          const scopeKey = 'all';
+          if (legacy) {
+            legacyStrandedUnsubscribe?.();
+            legacyStrandedUnsubscribe = undefined;
+          }
+          active += 1;
+          let replaying = true;
+          const pending: ChatStateChangedEvent[] = [];
+          const deliver = (
+            event: ChatStateChangedEvent,
+          ): CanopyStreamCursor | null => {
+            const item = CANOPY_STREAM_DEFINITIONS[
+              'core.chat.events'
+            ].item.parse(projectEvent(event, initiated));
+            const settleCapture = captureEvent(event, context);
+            const cursor = sink.emit(item, (assignedCursor) => {
+              settleCapture?.(assignedCursor);
+              const existing = history.find((entry) => entry.event === event);
+              if (existing) {
+                existing.cursors.push({ ...assignedCursor, scopeKey });
+                if (existing.cursors.length > MAX_CURSOR_ALIASES)
+                  existing.cursors.shift();
+              } else {
+                history.push({
+                  cursors: [{ ...assignedCursor, scopeKey }],
+                  event,
+                });
+                if (history.length > LIVE_WINDOW) history.shift();
+              }
+            });
+            if (!cursor) settleCapture?.(null);
+            return cursor;
+          };
+          const unsubscribe = port.subscribe((event) => {
+            if (!history.some((entry) => entry.event === event)) {
+              history.push({ cursors: [], event });
               if (history.length > LIVE_WINDOW) history.shift();
             }
+            if (replaying) pending.push(event);
+            else if (deliver(event) === null && legacy)
+              legacyBacklog.push(event);
           });
-          if (!cursor) settleCapture?.(null);
-          return cursor;
-        };
-        const unsubscribe = port.subscribe((event) => {
-          if (!history.some((entry) => entry.event === event)) {
-            history.push({ cursors: [], event });
-            if (history.length > LIVE_WINDOW) history.shift();
+          if (legacy) legacyActiveUnsubscribe = unsubscribe;
+          const cursor = params.cursor;
+          if (cursor) {
+            const index = history.findIndex((entry) =>
+              entry.cursors.some(
+                (issued) =>
+                  issued.daemonEpoch === cursor.daemonEpoch &&
+                  issued.sequence === cursor.sequence &&
+                  issued.scopeKey === scopeKey,
+              ),
+            );
+            if (index < 0) {
+              sink.end('error', snapshotRequired(OPEN_SNAPSHOT_MESSAGE));
+            } else {
+              for (const entry of history.slice(index + 1))
+                deliver(entry.event);
+            }
           }
-          if (replaying) pending.push(event);
-          else if (deliver(event) === null && legacy) legacyBacklog.push(event);
-        });
-        if (legacy) legacyActiveUnsubscribe = unsubscribe;
-        const cursor = params.cursor;
-        if (cursor) {
-          const index = history.findIndex((entry) =>
-            entry.cursors.some(
-              (issued) =>
-                issued.daemonEpoch === cursor.daemonEpoch &&
-                issued.sequence === cursor.sequence &&
-                issued.scopeKey === scopeKey,
-            ),
-          );
-          if (index < 0) {
-            sink.end('error', snapshotRequired(OPEN_SNAPSHOT_MESSAGE));
-          } else {
-            for (const entry of history.slice(index + 1)) deliver(entry.event);
+          replaying = false;
+          const backlog = legacy ? legacyBacklog.splice(0) : [];
+          for (const event of [...backlog, ...pending]) {
+            if (deliver(event) === null && legacy) legacyBacklog.push(event);
           }
-        }
-        replaying = false;
-        const backlog = legacy ? legacyBacklog.splice(0) : [];
-        for (const event of [...backlog, ...pending]) {
-          if (deliver(event) === null && legacy) legacyBacklog.push(event);
-        }
-        return Promise.resolve(() => {
-          if (legacy && !legacyClosed && !context.signal.aborted) {
-            legacyActiveUnsubscribe = undefined;
-            legacyStrandedUnsubscribe = unsubscribe;
-          } else unsubscribe();
-          active -= 1;
-          if (active === 0 && !legacyStrandedUnsubscribe) history.length = 0;
-        });
-      },
+          return Promise.resolve(() => {
+            if (legacy && !legacyClosed && !context.signal.aborted) {
+              legacyActiveUnsubscribe = undefined;
+              legacyStrandedUnsubscribe = unsubscribe;
+            } else unsubscribe();
+            active -= 1;
+            if (active === 0 && !legacyStrandedUnsubscribe) history.length = 0;
+          });
+        },
+      ),
     },
   };
+}
+
+const LEGACY_CHAT_PUSH_CLIENT = 'electron-main-chat-push';
+// Main's own consumers of every scope's events, which never leave main:
+// the legacy chat push, whose window delivery passes the outbound gate, and
+// the Orchestrator's reaction to Bot chat initiations.
+const MAIN_CHAT_EVENT_CONSUMERS: ReadonlySet<string> = new Set([
+  LEGACY_CHAT_PUSH_CLIENT,
+  'electron-main-initiated-presentation',
+]);
+
+/**
+ * CAN-8244 phase 01f2: `core.chat.events` without the events of workflow
+ * assistant scopes the selected owner may not see. A workflow scope's own
+ * stream is checked before it opens and ends with snapshotRequired as soon
+ * as its owner is no longer selected, so the client reads a fresh, checked
+ * snapshot. A stream of every scope leaves out each hidden scope's events
+ * as they are emitted. Main's legacy chat push is not filtered here: its
+ * window delivery passes the outbound message gate.
+ */
+export function withVisibleWorkflowChatEvents(
+  open: EventsHandler['core.chat.events'],
+): EventsHandler['core.chat.events'] {
+  return async (params, context, sink) => {
+    if (params.scope !== 'all') {
+      const scope = params.scope;
+      if (!isWorkflowChatScope(scope.projectId, scope.worktreeId))
+        return open(params, context, sink);
+      await assertWorkflowChatScopeAccess(scope.projectId, scope.worktreeId);
+      let ended = false;
+      const hidden = (): boolean => {
+        if (ended) return true;
+        if (isWorkflowScopeVisibleNow(scope.projectId, scope.worktreeId))
+          return false;
+        ended = true;
+        sink.end('error', snapshotRequired(LIVE_SNAPSHOT_MESSAGE));
+        return true;
+      };
+      return open(params, context, {
+        buffered: () => sink.buffered?.() ?? 0,
+        emit: (item, onCursorAssigned) =>
+          hidden() ? null : sink.emit(item, onCursorAssigned),
+        emitAt: (cursor, item) => (hidden() ? null : sink.emitAt(cursor, item)),
+        end: (outcome, error) => {
+          ended = true;
+          sink.end(outcome, error);
+        },
+        endAt: (cursor, outcome, error) => {
+          ended = true;
+          sink.endAt(cursor, outcome, error);
+        },
+      });
+    }
+    if (MAIN_CHAT_EVENT_CONSUMERS.has(context.caller.clientInstanceId))
+      return open(params, context, sink);
+    // A stream that left out a workflow event is bound to the owner selected
+    // when it did: its later cursors skipped that event, so they never
+    // resume under another owner, and the stream ends with snapshotRequired
+    // once another owner is selected. A stream that hid nothing is unbound.
+    const resumedFrom = params.cursor ?? null;
+    const resumedOwner =
+      resumedFrom === null
+        ? undefined
+        : skippingCursorOwners.get(cursorKey(resumedFrom));
+    if (
+      resumedOwner !== undefined &&
+      resumedOwner !== selectedWorkflowOwnerKeyNow()
+    ) {
+      sink.end('error', snapshotRequired(OPEN_SNAPSHOT_MESSAGE));
+      return (): void => undefined;
+    }
+    // Bound at the first left-out event, to the owner selected then.
+    let owner = resumedOwner;
+    let skipped = resumedOwner !== undefined;
+    let ended = false;
+    const ownerChanged = (): boolean => {
+      if (ended) return true;
+      if (!skipped || selectedWorkflowOwnerKeyNow() === owner) return false;
+      ended = true;
+      sink.end('error', snapshotRequired(LIVE_SNAPSHOT_MESSAGE));
+      return true;
+    };
+    const visible = (item: unknown): boolean => {
+      const scope = workflowScopeOfRequest(item);
+      if (
+        scope === null ||
+        isWorkflowScopeVisibleNow(scope.projectId, scope.worktreeId)
+      )
+        return true;
+      if (!skipped) {
+        skipped = true;
+        owner = selectedWorkflowOwnerKeyNow();
+      }
+      return false;
+    };
+    const remember = (cursor: CanopyStreamCursor): void => {
+      if (owner !== undefined) rememberSkippingCursor(cursor, owner);
+    };
+    return open(params, context, {
+      buffered: () => sink.buffered?.() ?? 0,
+      emit: (item, onCursorAssigned) =>
+        ownerChanged() || !visible(item)
+          ? null
+          : sink.emit(item, (cursor) => {
+              remember(cursor);
+              onCursorAssigned?.(cursor);
+            }),
+      emitAt: (cursor, item) => {
+        if (ownerChanged() || !visible(item)) return null;
+        remember(cursor);
+        return sink.emitAt(cursor, item);
+      },
+      end: (outcome, error) => {
+        ended = true;
+        sink.end(outcome, error);
+      },
+      endAt: (cursor, outcome, error) => {
+        ended = true;
+        sink.endAt(cursor, outcome, error);
+      },
+    });
+  };
+}
+
+/** Cursors issued past a left-out workflow event, with their owner. */
+const skippingCursorOwners = new Map<string, string>();
+const MAX_SKIPPING_CURSORS = 1_024;
+
+function cursorKey(cursor: CanopyStreamCursor): string {
+  return `${cursor.daemonEpoch}:${cursor.sequence}`;
+}
+
+function rememberSkippingCursor(
+  cursor: CanopyStreamCursor,
+  owner: string,
+): void {
+  const key = cursorKey(cursor);
+  skippingCursorOwners.delete(key);
+  skippingCursorOwners.set(key, owner);
+  while (skippingCursorOwners.size > MAX_SKIPPING_CURSORS) {
+    const oldest = skippingCursorOwners.keys().next();
+    if (oldest.done) break;
+    skippingCursorOwners.delete(oldest.value);
+  }
 }

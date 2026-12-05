@@ -117,7 +117,8 @@ export async function readMemoryIndex(scopeDir: string): Promise<BoundaryClip> {
   return content ? fitMemoryIndex(content) : { text: '', truncated: false };
 }
 
-function isAllowedMemoryFileKey(fileKey: string): boolean {
+/** Whether `readMemoryFile` opens a file key, before containment checks. */
+export function isAllowedMemoryFileKey(fileKey: string): boolean {
   if (fileKey === 'MEMORY.md') return true;
   if (fileKey.includes('..') || fileKey.includes('\\')) return false;
   if (/^(?:topics|inbox)\/[^/\\]+\.md$/.test(fileKey)) return true;

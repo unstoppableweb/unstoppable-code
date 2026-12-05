@@ -202,13 +202,13 @@ function TextTile(): JSX.Element {
 function RadiusTile(): JSX.Element {
   return (
     <div className="grid w-full grid-cols-3 gap-2">
-      <Surface variant="inset">
+      <Surface variant="sunken" corner="8">
         <div className="h-14" />
       </Surface>
       <Surface variant="outline">
         <div className="h-14" />
       </Surface>
-      <Surface variant="raised">
+      <Surface variant="elevated" corner="16">
         <div className="h-14" />
       </Surface>
     </div>
@@ -320,7 +320,8 @@ function Tile({
 }): JSX.Element {
   return (
     <Surface
-      variant="card"
+      variant="base"
+      corner="16"
       padding="default"
       gap="item"
       className={wide ? 'col-span-2 min-w-0' : 'min-w-0'}
@@ -353,7 +354,8 @@ export function ComponentsLabIntro({
       className="grid grid-flow-dense grid-cols-2 gap-1 xl:grid-cols-4"
     >
       <Surface
-        variant="card"
+        variant="base"
+        corner="16"
         padding="roomy"
         gap="group"
         className="col-span-2 items-center justify-center text-center xl:col-start-2 xl:row-span-2 xl:row-start-2"

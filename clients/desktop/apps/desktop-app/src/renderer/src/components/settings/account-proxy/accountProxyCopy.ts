@@ -105,15 +105,15 @@ export function accountProxyAccountDescription(
       return /expired|unauthori[sz]ed|invalid_grant|token/i.test(
         account.statusMessage ?? '',
       )
-        ? 'Sign-in expired. Sign in again on the server to use this account.'
+        ? 'Login expired. Log in again on the server to use this account.'
         : `${plan} · The proxy can't use this account right now.`;
     case 'pending':
-      return `${plan} · Finishing sign-in on the server.`;
+      return `${plan} · Finishing login on the server.`;
     case 'sign-in-required':
       // The proxy also flags revoked or reused tokens, so not "expired".
       return options.signInHere
-        ? "This sign-in can't be renewed. Sign in again to use this account."
-        : "This sign-in can't be renewed. Sign in again on the server to use this account.";
+        ? "This login can't be renewed. Log in again to use this account."
+        : "This login can't be renewed. Log in again on the server to use this account.";
     case 'refreshing':
     case 'active': {
       if (options.withLimits === false) return plan;
@@ -139,9 +139,9 @@ export function accountProxyAccountState(account: AccountProxyAccount): string {
     case 'error':
       return "Can't be used right now";
     case 'pending':
-      return 'Finishing sign-in';
+      return 'Finishing login';
     case 'sign-in-required':
-      return 'Needs sign-in';
+      return 'Needs login';
     case 'refreshing':
     case 'active':
       return accountProxyPlanLabel(account);
@@ -213,7 +213,7 @@ export function accountProxyErrorMessage(
     case 'remote-management-disabled':
       return 'The server only accepts management from its own machine. Turn on remote management in its config to connect.';
     case 'storage-unavailable':
-      return "This device can't store the key securely. Sign in to your desktop keychain and try again.";
+      return "This device can't store the key securely. Log in to your desktop keychain and try again.";
     case 'local-unsupported':
       return "The proxy isn't available for this device. Connect to a server instead.";
     case 'local-failed':

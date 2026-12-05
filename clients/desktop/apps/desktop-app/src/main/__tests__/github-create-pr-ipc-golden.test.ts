@@ -223,7 +223,7 @@ const REQUEST = { projectId: 'project-a', worktreeId: 'wt-1' } as const;
 const PR_URL = (number: number): string =>
   `https://github.com/golden-org/single-repo/pull/${number}`;
 const NO_TOKEN_MESSAGE =
-  'No GitHub token is available. Configure a PAT or sign in with the GitHub CLI.';
+  'No GitHub token is available. Configure a PAT or log in with the GitHub CLI.';
 
 function createPr(request: CreatePrRequest): Promise<CreatePrResponse> {
   const handler = mockHandlers.get(IPC_CHANNELS.githubCreatePr);

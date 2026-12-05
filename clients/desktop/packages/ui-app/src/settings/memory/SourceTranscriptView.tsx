@@ -69,7 +69,7 @@ export function SourceTranscriptView({
 
   if (transcript.restricted) {
     return (
-      <Surface as="section" variant="card">
+      <Surface as="section" variant="base" corner="16">
         <div className="p-5">
           <Heading level={2} variant="section">
             Private source transcript
@@ -92,7 +92,7 @@ export function SourceTranscriptView({
   }
 
   return (
-    <Surface as="section" variant="card">
+    <Surface as="section" variant="base" corner="16">
       <div className="p-5">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div>

@@ -50,7 +50,8 @@ export type AutomaticCallId =
   | 'telemetry.anonymous-id'
   | 'telemetry.sync'
   | 'telemetry.usage-analytics-optout'
-  | 'dictation.speech-model-update';
+  | 'dictation.speech-model-update'
+  | 'slack.thread-updates-wake';
 
 export const AUTOMATIC_CALLS = {
   // Startup flush of queued turn feedback and shared-item subscriptions to
@@ -98,11 +99,15 @@ export const AUTOMATIC_CALLS = {
   // installed older one. The first download, and a download from the
   // Dictation settings, stay user-initiated.
   'dictation.speech-model-update': 'off',
+  // The wake an Orchestrator Slack tab sends the hosted service after each
+  // of its turns ends, so the service posts that turn's update to the Slack
+  // thread (slack work tracking).
+  'slack.thread-updates-wake': 'off',
 } as const satisfies Record<AutomaticCallId, LocalOnlyDisposition>;
 
 /**
  * The self-host dispositions. The cloud is on and pointed at the configured
- * server, so the two calls that go only to it run; every other call goes to
+ * server, so the calls that go only to it run; every other call goes to
  * a third party (or, for `telemetry.*`, is off by decision, as in
  * local-only) and copies its local-only disposition.
  */
@@ -129,6 +134,8 @@ export const SELF_HOST_AUTOMATIC_CALLS = {
     AUTOMATIC_CALLS['telemetry.usage-analytics-optout'],
   'dictation.speech-model-update':
     AUTOMATIC_CALLS['dictation.speech-model-update'],
+  // Goes only to the configured server: the person's own web.
+  'slack.thread-updates-wake': 'on',
 } as const satisfies Record<AutomaticCallId, SelfHostDisposition>;
 
 function activeDisposition(id: AutomaticCallId): SelfHostDisposition {

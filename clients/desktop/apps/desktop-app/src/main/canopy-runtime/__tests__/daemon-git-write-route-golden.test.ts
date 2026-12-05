@@ -8,6 +8,7 @@ import type {
   WorkerGitCheckoutScope,
 } from '@canopy/protocol/canopy-core';
 import type { WorkspaceType } from '@canopy/desktop-shared/types';
+import { CanopyOperationError } from '@canopy/core-runtime';
 import {
   createDaemonGitWriteRoute,
   DAEMON_GIT_WRITE_PRODUCTION_SELECTION,
@@ -18,6 +19,7 @@ import {
 } from '../daemon-git-write-route';
 import { createElectronDaemonCallerLifetime } from '../electron-daemon-caller-lifetime';
 import { markUnreachable } from '../electron-daemon-connection';
+import { mergeForLegacyIpc } from '../worker-git-merge-adapter';
 import {
   bridgeCaller,
   FakeSender,
@@ -45,6 +47,7 @@ const ALL: readonly DaemonGitWriteOperation[] = [
   'worker.git.fetch',
   'worker.git.pull',
   'worker.git.push',
+  'worker.git.merge',
 ];
 
 /** Granted on the daemon, but always sent in process (see the selection). */
@@ -52,15 +55,14 @@ const KEPT = [
   'worker.git.branch.delete',
   'worker.git.branch.create',
   'worker.git.commit',
-  'worker.git.merge',
 ] as const;
 
 /**
  * Each IPC channel and the daemon operations its handler's projections send.
  * worktree:rename-branch runs core.worktree.branch.rename, whose Git effect
  * is worker.git.branch.rename. github:commit-and-push keeps
- * worker.git.commit in process and sends its push (CAN-4731);
- * github:merge-local-branches keeps worker.git.merge and
+ * worker.git.commit in process and sends its push, as github:push-only
+ * does; github:merge-local-branches sends worker.git.merge (CAN-4731); and
  * worktree:create-branch keeps worker.git.branch.create in process.
  */
 const CHANNELS: ReadonlyArray<
@@ -75,6 +77,7 @@ const CHANNELS: ReadonlyArray<
     ['worker.git.fetch', 'worker.git.pull', 'worker.git.push'],
   ],
   ['github:pull', ['worker.git.fetch', 'worker.git.pull']],
+  ['github:merge-local-branches', ['worker.git.merge']],
   ['worktree:switch-branch', ['worker.git.checkout']],
   ['worktree:rename-branch', ['worker.git.branch.rename']],
 ];
@@ -213,7 +216,7 @@ function send(
 }
 
 describe('daemon Git write route (CAN-4731)', () => {
-  it('selects five Git writes on macOS and Linux, none on Windows, and never the ones kept in process', () => {
+  it('selects six Git writes on macOS and Linux, none on Windows, and never the ones kept in process', () => {
     expect([...DAEMON_GIT_WRITE_PRODUCTION_SELECTION.darwin].sort()).toEqual(
       [...ALL].sort(),
     );
@@ -252,7 +255,7 @@ describe('daemon Git write route (CAN-4731)', () => {
     },
   );
 
-  it('keeps branch delete and create, commit and merge, a call without a window sender, a bridge caller, Windows and Cowork in process', async () => {
+  it('keeps branch delete and create, commit, a call without a window sender, a bridge caller, Windows and Cowork in process', async () => {
     const { client, sent } = fakeClient();
     const sender = new FakeSender(7);
     const mac = harness({ client });
@@ -284,6 +287,40 @@ describe('daemon Git write route (CAN-4731)', () => {
       'worker.git.fetch',
       'worker.git.fetch',
     ]);
+  });
+
+  it("sends a merge only for the window's own caller and keeps every other caller in process", async () => {
+    const { client, sent } = fakeClient();
+    const sender = new FakeSender(7);
+    const mac = harness({ client });
+    const local = localCaller(sender);
+    // A renderer relay call carries its own relay client, never the window's.
+    const relay = (surface: string): typeof local => ({
+      ...local,
+      principalId: `local-desktop-renderer:${surface}`,
+      clientInstanceId: 'renderer-relay:2f6c1c0e-58a9-4d6b-9a52-6d2f0c1e7b31',
+    });
+    for (const caller of [
+      bridgeCaller(sender, 'controller'),
+      {
+        ...local,
+        interfaceKind: 'mcp' as const,
+        clientInstanceId: 'agent-action:chat-1',
+      },
+      relay('app-advisor'),
+      relay('main'),
+      // On the window's own client, only the principal differs: a remote
+      // device, or the main window's relay principal (in process until
+      // CAN-8983).
+      { ...local, principalId: 'remote-device:controller' },
+      { ...local, principalId: 'local-desktop-renderer:main' },
+    ])
+      await send(mac.dispatcher(sender), 'worker.git.merge', caller);
+    // A merge with no window sender stays in process too.
+    await send(mac.dispatcher(), 'worker.git.merge', local);
+    expect(sent).toEqual([]);
+    await send(mac.dispatcher(sender), 'worker.git.merge', local);
+    expect(sent.map(({ name }) => name)).toEqual(['worker.git.merge']);
   });
 
   it('keeps a write in process when the daemon does not offer it, or cannot be reached before dispatch', async () => {
@@ -333,5 +370,46 @@ describe('daemon Git write route (CAN-4731)', () => {
     });
     expect(lost.sent.map(({ name }) => name)).toEqual(['worker.git.fetch']);
     expect(direct).toEqual([]);
+  });
+
+  it('reports a routed merge conflict as nothing merged, with no Git text', async () => {
+    const { client, sent } = fakeClient(undefined, () =>
+      Promise.resolve({ outcome: 'conflict' }),
+    );
+    const { dispatcher, direct } = harness({ client });
+    const sender = new FakeSender(7);
+    await expect(
+      mergeForLegacyIpc(
+        dispatcher(sender),
+        { scope, sourceBranch: 'task', baseBranch: 'main' },
+        { caller: localCaller(sender) },
+      ),
+    ).rejects.toThrow('The merge stopped on conflicts. Nothing was merged.');
+    expect(sent.map(({ name }) => name)).toEqual(['worker.git.merge']);
+    expect(direct).toEqual([]);
+  });
+
+  it('passes a routed abortFailed refusal through, never as nothing merged', async () => {
+    const refusal = new CanopyOperationError({
+      kind: 'failed_precondition',
+      code: 'worker.git.merge.abortFailed',
+      message:
+        'The merge into "main" stopped on conflicts and could not be undone. Its worktree may hold an unfinished merge.',
+      retry: { kind: 'never' },
+    });
+    const { client } = fakeClient(undefined, () => Promise.reject(refusal));
+    const { dispatcher } = harness({ client });
+    const sender = new FakeSender(7);
+    const error: unknown = await mergeForLegacyIpc(
+      dispatcher(sender),
+      { scope, sourceBranch: 'task', baseBranch: 'main' },
+      { caller: localCaller(sender) },
+    ).catch((caught: unknown) => caught);
+    expect(error).toMatchObject({
+      payload: { code: 'worker.git.merge.abortFailed' },
+    });
+    expect(String((error as Error).message)).not.toContain(
+      'Nothing was merged',
+    );
   });
 });

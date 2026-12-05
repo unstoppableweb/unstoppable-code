@@ -28,7 +28,10 @@ import {
 } from '@canopy/desktop-shared/canopy-paths';
 import type { SecretStoragePolicy } from '../../lib/secure-storage-policy';
 import { getDataDir, withCodeReviewStorageIdentity } from '../../lib/paths';
+import { IPC_CHANNELS } from '@canopy/desktop-shared/types';
+import { getRemoteChannelDispositions } from '@canopy/desktop-shared/remote-control/channel-dispositions';
 import {
+  createMigrationDeviceKeySource,
   REMOTE_CONTROL_DEVICE_ID_RECORD,
   RemoteAccessStore,
 } from '../remote-access-store';
@@ -181,6 +184,88 @@ describe('Remote Control device ID record for the daemon copy slot (CAN-8407)', 
     // A folder where the record belongs: every write of it fails.
     mkdirSync(recordPath());
     expect((await store().identity()).deviceId).toBe(deviceId);
+  });
+});
+
+describe('the saved key handed to the launcher (CAN-8407-5w)', () => {
+  /** The launcher's key source, as trusted composition would mint it. */
+  function source(enabled = true): { read(): Promise<Uint8Array | null> } {
+    return createMigrationDeviceKeySource({
+      identityPath: keyPath(),
+      secretStorage,
+      deviceIdRecord: { enabled, path: recordPath() },
+    });
+  }
+
+  it('hands over the saved PKCS#8 and refreshes the record, without touching the key file', async () => {
+    const identity = await store().identity();
+    rmSync(recordPath());
+    const before = keyFile();
+    const pkcs8 = await source().read();
+    expect(
+      pkcs8 &&
+        Buffer.from(pkcs8).equals(
+          identity.privateKey.export({ format: 'der', type: 'pkcs8' }),
+        ),
+    ).toBe(true);
+    expect(JSON.parse(readFileSync(recordPath(), 'utf8'))).toMatchObject({
+      deviceId: identity.deviceId,
+    });
+    expect(keyFile()).toEqual(before);
+  });
+
+  it('reads the key file on every read: gone gives null and no record, replaced gives the new key', async () => {
+    await store().identity();
+    const launcher = source();
+    expect(await launcher.read()).not.toBeNull();
+    rmSync(keyPath());
+    rmSync(recordPath());
+    expect(await launcher.read()).toBeNull();
+    expect(existsSync(recordPath())).toBe(false);
+    const replaced = await store().identity();
+    const pkcs8 = await launcher.read();
+    expect(
+      pkcs8 &&
+        Buffer.from(pkcs8).equals(
+          replaced.privateKey.export({ format: 'der', type: 'pkcs8' }),
+        ),
+    ).toBe(true);
+  });
+
+  // The daemon offers by the record, so a key whose record didn't land stays home.
+  it.each([
+    ['cannot be written', true],
+    ['is compiled off', false],
+  ])('hands over nothing when the record %s', async (_name, enabled) => {
+    await store().identity();
+    rmSync(recordPath());
+    // A folder where the record belongs: every write of it fails.
+    mkdirSync(recordPath());
+    expect(await source(enabled).read()).toBeNull();
+  });
+
+  // Pin: no saved key means no key, no record and nothing to send.
+  it('returns null without a saved key, and creates neither file', async () => {
+    expect(await source().read()).toBeNull();
+    expect(existsSync(keyPath())).toBe(false);
+    expect(existsSync(recordPath())).toBe(false);
+  });
+
+  // SWAN: the store itself hands the key to no one; only the minted source can.
+  it('leaves the Remote Control store with no way to export the key', () => {
+    expect(
+      Object.getOwnPropertyNames(RemoteAccessStore.prototype),
+    ).not.toContain('exportSavedIdentityForMigration');
+  });
+
+  // SWAN (static until 5w-3): no main IPC channel and no relayed channel carries it.
+  it('exposes the key source on no IPC channel and no relayed channel', () => {
+    const carriesKey = (name: string): boolean =>
+      /device-?key|deviceKey|exportSavedIdentity|identity-?export/i.test(name);
+    expect(Object.values(IPC_CHANNELS).filter(carriesKey)).toEqual([]);
+    expect(
+      [...getRemoteChannelDispositions().keys()].filter(carriesKey),
+    ).toEqual([]);
   });
 });
 

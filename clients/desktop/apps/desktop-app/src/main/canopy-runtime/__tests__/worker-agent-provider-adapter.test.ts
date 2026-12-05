@@ -292,7 +292,7 @@ it('usage dispatch reports unobserved sources and refuses oversized inventories 
       label: 'Current account',
       usageObservedAt: null,
       usageState: 'unavailable',
-      error: { kind: 'auth', message: 'Sign in again to read account usage.' },
+      error: { kind: 'auth', message: 'Log in again to read account usage.' },
       limits: [],
     },
   ];

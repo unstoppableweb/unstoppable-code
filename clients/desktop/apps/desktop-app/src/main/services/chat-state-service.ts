@@ -1,3 +1,9 @@
+import { setChatScopeSealedStorageProvider } from '../lib/chat-scope-file-codec';
+import {
+  isLegacyPipelineEditorScope,
+  retiredChatScopeReason,
+} from '../lib/retired-chat-scope-guard';
+import { getWorkflowSealedStorage } from '../pipeline-editor/workflow-sealed-storage';
 import { stripPendingBind } from '../lib/remote-turn-pending-bind';
 import type { CapturedTranscriptPreview } from '../lib/chat-transcript-log';
 import type * as PrimaryChatModule from '../bots/primary-chat';
@@ -5,6 +11,10 @@ import {
   REMOTE_QUESTION_ANSWER_REFUSAL,
   remoteQuestionAnswerRefused,
 } from '../chat-questions/remote-answers';
+import {
+  isQuestionForOtherOwner,
+  OTHER_QUESTION_OWNER_MESSAGE,
+} from '../chat-questions/question-owner';
 import { isCodeReviewTargetRetiringSync } from '../lib/code-review-registry';
 import { remoteAnswerTurn } from '../lib/remote-turn-input';
 import { noteCodeReviewNamespaceEffect } from '../lib/code-review-storage-admission';
@@ -264,10 +274,6 @@ import type {
 } from '@canopy/desktop-shared/types';
 import { type AgentSentInfo } from '@canopy/protocol/remote-control/shell/external-agent-sender';
 import { buildUserMessage, textDigest } from './chat-user-prompt-record';
-import {
-  isRetiredPlanChatScope,
-  RETIRED_PLAN_CHAT_MESSAGE,
-} from '@canopy/desktop-shared/lib/retired-chat-scopes';
 import { readMetadataOfRecord } from '@canopy/desktop-shared/node/delegation/record-v3';
 import type {
   TranscriptDescriptor,
@@ -2569,13 +2575,42 @@ function isTurnStartingCommand(command: ChatCommand): boolean {
  * Closing, archiving and dismissing stay allowed so old chats can be cleaned
  * up.
  */
-function isRetiredScopeRefusedCommand(command: ChatCommand): boolean {
+function isRetiredScopeRefusedCommand(
+  command: ChatCommand,
+  scope: ChatScopeKey,
+): boolean {
   return (
     isTurnStartingCommand(command) ||
     command.type === 'chat.commit_terminal_initial_prompt' ||
     command.type === 'chat.fork_tab' ||
-    command.type === 'chat.import_session'
+    command.type === 'chat.import_session' ||
+    // The legacy Pipeline Editor scope (phase 01g3) also starts no new chat,
+    // brings back no archived one, truncates no transcript before Phase 03
+    // migrates it and holds no scheduled send.
+    (isLegacyPipelineEditorScope(scope.projectId, scope.worktreeId) &&
+      (command.type === 'chat.create_tab' ||
+        command.type === 'chat.create_file_tab' ||
+        command.type === 'chat.restore_archive' ||
+        command.type === 'chat.reset_to_point' ||
+        // A settings patch may rename or tune an earlier chat, but holds no
+        // scheduled send there either.
+        (command.type === 'chat.patch_tab_settings' &&
+          'scheduledSendDraft' in command.patch) ||
+        command.type === 'chat.set_scheduled_send_draft'))
   );
+}
+
+/** A close command that never creates a replacement tab. */
+function withoutReplacementTab(
+  envelope: ChatCommandEnvelope<ChatCommand>,
+): ChatCommandEnvelope<ChatCommand> {
+  const { command } = envelope;
+  if (command.type !== 'chat.close_tab' && command.type !== 'chat.close_tabs')
+    return envelope;
+  const stripped = { ...command };
+  delete stripped.replacementTab;
+  delete stripped.replacementTabId;
+  return { ...envelope, command: stripped };
 }
 
 function commandResult(
@@ -4175,6 +4210,10 @@ export class ChatStateService implements ChatStateCommandPort {
             // outcome of the command that produced it.
           });
       });
+    // Workflow assistant chat records are sealed with the app's workflow
+    // vault; the chat storage modules can't load it themselves, because
+    // utility workers bundle them too.
+    setChatScopeSealedStorageProvider(getWorkflowSealedStorage);
     this.repository =
       options.repository ??
       new ChatStateV2Repository({
@@ -7268,21 +7307,31 @@ export class ChatStateService implements ChatStateCommandPort {
   }
 
   public async command(
-    envelope: ChatCommandEnvelope<ChatCommand>,
+    requested: ChatCommandEnvelope<ChatCommand>,
     options: TrustedChatCommandExecutionOptions = {},
   ): Promise<ChatCommandResult> {
+    const retiredReason = retiredChatScopeReason(
+      requested.projectId,
+      requested.worktreeId,
+    );
     if (
-      isRetiredPlanChatScope(envelope.projectId) &&
-      isRetiredScopeRefusedCommand(envelope.command)
+      retiredReason !== null &&
+      isRetiredScopeRefusedCommand(requested.command, requested)
     ) {
       // Canonical command hosts (the chat-command IPC, the portal) reach this
-      // service directly: refuse a legacy plan chat before its scope is
-      // opened, so nothing is read, migrated, or persisted. No surface shows
-      // the retired scope, so the reported revision is never observed.
-      return commandResult(envelope, 0, 'rejected', {
-        reason: RETIRED_PLAN_CHAT_MESSAGE,
+      // service directly: refuse a retired scope's command (a legacy plan
+      // chat, or the legacy Pipeline Editor scope of phase 01g3) before its
+      // scope is opened, so nothing is read, migrated, or persisted. No
+      // surface shows a retired scope, so the reported revision is never
+      // observed.
+      return commandResult(requested, 0, 'rejected', {
+        reason: retiredReason,
       });
     }
+    // A retired scope's chats can still be closed, but a close never
+    // replaces the last one with a new chat there.
+    const envelope =
+      retiredReason !== null ? withoutReplacementTab(requested) : requested;
     if (
       envelope.command.type === 'chat.patch_tab_settings' &&
       Object.prototype.hasOwnProperty.call(envelope.command.patch, 'role')
@@ -9977,6 +10026,11 @@ export class ChatStateService implements ChatStateCommandPort {
   public async upsertPendingQuestion(
     scope: ChatScopeKey,
     question: PersistedPendingQuestion,
+    /**
+     * Checked as the question commits and publishes: a throw leaves nothing
+     * stored or sent (CAN-8244 phase 01f3b, the asking turn's owner).
+     */
+    beforePublish?: () => void,
   ): Promise<void> {
     await this.transactWithTurnHandoff(
       scope,
@@ -9999,6 +10053,7 @@ export class ChatStateService implements ChatStateCommandPort {
         source: 'provider',
         mutationId: `question:${question.requestId}`,
         chatIds: [question.chatId],
+        ...(beforePublish ? { beforePublish } : {}),
       },
     );
     this.pendingQuestionScopes.set(question.requestId, {
@@ -11101,9 +11156,18 @@ export class ChatStateService implements ChatStateCommandPort {
             previousDispatchingRow.request.userMessageId,
           );
         }
+        // A send a retired scope cancels (phase 01g3) never stays admitted:
+        // its admission marker goes in the same commit as the cancellation,
+        // so recovery never takes it up again.
+        const retiredCancelUserMessageId =
+          mutation?.type === 'cancel' &&
+          retiredChatScopeReason(scope.projectId, scope.worktreeId) !== null
+            ? mutation.request.userMessageId
+            : undefined;
         for (const message of previous.queuedMessages ?? []) {
           if (
             message.admitting !== true ||
+            message.request.userMessageId === retiredCancelUserMessageId ||
             representedUserMessageIds.has(message.request.userMessageId) ||
             tab?.messages.some(
               (row) => row.id === message.request.userMessageId,
@@ -14561,6 +14625,14 @@ export class ChatStateService implements ChatStateCommandPort {
     options: TrustedChatCommandExecutionOptions = {},
     asyncAnswer?: { questionId: string; answers: McpQuestionAnswer[] },
   ): Promise<ChatCommandResult> {
+    // Every send, an answer's included, starts nothing in a retired scope:
+    // refused before the answer or its admission is written.
+    const retiredReason = retiredChatScopeReason(
+      scope.projectId,
+      scope.worktreeId,
+    );
+    if (retiredReason !== null)
+      return commandResult(envelope, 0, 'rejected', { reason: retiredReason });
     const originalCommand = envelope.command;
     const command =
       originalCommand.type === 'chat.send_message'
@@ -15442,6 +15514,9 @@ export class ChatStateService implements ChatStateCommandPort {
               asyncAnswer,
             }),
             ...(admittedApproval ? { admittedApproval } : {}),
+            ...(implementation
+              ? { queuedPlanImplementation: true as const }
+              : {}),
           };
           acceptedRequest = request;
           const runtime = current.runtimeByChatId[tab.id] ?? {
@@ -16061,6 +16136,10 @@ export class ChatStateService implements ChatStateCommandPort {
       ...admittedSendRequest(scope, admittedCommand, routedTab, {}),
       ...(dispatch.admissionCheck
         ? { admittedApproval: admittedApprovalOf(tab, admissionDefault) }
+        : {}),
+      // As at admission: dispatch reads the live mode for an Execute.
+      ...(admittedCommand.trackedPlanImplementation
+        ? { queuedPlanImplementation: true as const }
         : {}),
     };
     // A remote sender unpaired while setup ran: end the held turn unsent
@@ -17390,6 +17469,24 @@ export class ChatStateService implements ChatStateCommandPort {
           await this.repository.getRevision(scope),
           'rejected',
         );
+      // CAN-8244 phase 01f3b: a Pipeline Editor turn's question settles only
+      // while the owner it was asked for is selected; checked again as the
+      // settlement commits and publishes.
+      const ownedQuestion = state.tabsFile.pendingQuestions?.find(
+        (candidate) =>
+          candidate.chatId === command.chatId &&
+          candidate.questionOwner !== undefined &&
+          (candidate.requestId === command.questionId ||
+            candidate.toolUseId === command.questionId),
+      );
+      if (isQuestionForOtherOwner(ownedQuestion))
+        return commandResult(
+          envelope,
+          await this.repository.getRevision(scope),
+          'rejected',
+          { reason: OTHER_QUESTION_OWNER_MESSAGE },
+        );
+      const ownerBound = ownedQuestion !== undefined;
       if (!dismiss && command.type === 'chat.answer_question') {
         const pending = state.tabsFile.pendingQuestions?.find(
           (candidate) =>
@@ -17459,7 +17556,7 @@ export class ChatStateService implements ChatStateCommandPort {
       // A local answer's commit carries the closed pause. A guarded one
       // closes it only once the answer has committed: an observation queued
       // here would still be saved after a refusal.
-      if (!canCommit) this.observeTurnPause(pauseClosed);
+      if (!canCommit && !ownerBound) this.observeTurnPause(pauseClosed);
       const commit = await this.transactWithTurnHandoff(
         scope,
         (current) => {
@@ -17485,6 +17582,11 @@ export class ChatStateService implements ChatStateCommandPort {
           }
           if (currentQuestion.answeredAt !== undefined) {
             noOpOutcome = 'already_applied';
+            return [];
+          }
+          if (isQuestionForOtherOwner(currentQuestion)) {
+            noOpOutcome = 'rejected';
+            noOpReason = OTHER_QUESTION_OWNER_MESSAGE;
             return [];
           }
           // A blocking answer reaches its provider only through the
@@ -17578,9 +17680,11 @@ export class ChatStateService implements ChatStateCommandPort {
           chatIds: [command.chatId],
           // At the publication boundary: a remote answer's pairing, and a
           // blocking answer's wait, which can expire while the commit stages.
-          ...(canCommit || command.type === 'chat.answer_question'
+          ...(canCommit || ownerBound || command.type === 'chat.answer_question'
             ? {
                 beforePublish: (): void => {
+                  if (isQuestionForOtherOwner(question))
+                    throw new Error(OTHER_QUESTION_OWNER_MESSAGE);
                   if (canCommit)
                     assertChatPairingAuthorized(
                       canCommit,
@@ -17598,7 +17702,7 @@ export class ChatStateService implements ChatStateCommandPort {
         undefined,
         false,
         undefined,
-        canCommit !== undefined,
+        canCommit !== undefined || ownerBound,
       );
       if (noOpOutcome) {
         return commandResult(envelope, commit.revision, noOpOutcome, {
@@ -17609,7 +17713,11 @@ export class ChatStateService implements ChatStateCommandPort {
       if (!question) {
         return commandResult(envelope, commit.revision, 'rejected');
       }
-      if (commit.applied && canCommit && question.delivery !== 'async')
+      if (
+        commit.applied &&
+        (canCommit || ownerBound) &&
+        question.delivery !== 'async'
+      )
         this.observeTurnPause(pauseClosed);
       if (commit.applied) {
         if (question.delivery === 'async')
@@ -19278,6 +19386,28 @@ export function getChatStateService(): ChatStateService {
  */
 export function resetChatStateServiceForTests(next?: ChatStateService): void {
   replaceChatStateService(next);
+}
+
+/**
+ * A chat that keeps no native provider history (workflow assistant chats) is
+ * starting a new native conversation: drop the previous one's id, which names
+ * nothing that can be resumed and would mis-anchor the new root thread.
+ */
+export async function forgetNativeConversationId(
+  target: ChatScopeKey & { chatId: string },
+): Promise<void> {
+  await getChatStateService().updateCompatibilityTab(
+    { projectId: target.projectId, worktreeId: target.worktreeId },
+    target.chatId,
+    (tab) => {
+      if (tab.sdkSessionId === undefined) return null;
+      const next = { ...tab };
+      delete next.sdkSessionId;
+      return next;
+    },
+    undefined,
+    { metadataOnly: true },
+  );
 }
 
 /** Durably swap the thread ID of a writable chat while its repair still owns the handoff. */

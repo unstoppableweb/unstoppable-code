@@ -55,6 +55,11 @@ import {
   type SlackThreadAction,
 } from '@canopy/agent-actions/families/slack-thread/actions';
 import {
+  CONVERSATION_ACTION_TYPES,
+  conversationActionSchema,
+  type ConversationAction,
+} from '@canopy/agent-actions/families/conversation/actions';
+import {
   appAdvisorPipelineRunActionSchema,
   pipelineHistoryActionSchema,
   type AppAdvisorPipelineRunAction,
@@ -388,6 +393,8 @@ export const searchActionsSchema = z.object({
       z.enum(PIPELINES_ACTION_TYPES),
       // CAN-7749: listed only in a Slack tab; the executor drops them elsewhere.
       z.enum(SLACK_THREAD_ACTION_TYPES),
+      // CAN-9004: listed only in another messaging channel's tab with history.
+      z.enum(CONVERSATION_ACTION_TYPES),
     ])
     .optional(),
   limit: z.number().int().min(1).max(50).optional(),
@@ -407,6 +414,7 @@ export const searchActionsToolShape = {
       z.enum(REMOTE_CONTROL_ACTION_TYPES),
       z.enum(SETTINGS_ACTION_TYPES),
       z.enum(SLACK_THREAD_ACTION_TYPES),
+      z.enum(CONVERSATION_ACTION_TYPES),
     ])
     .optional(),
 };
@@ -2904,8 +2912,10 @@ const appAdvisorDispatchPayloadSchema: z.ZodType<
   | AppAdvisorPipelineRunAction
   | PipelineHistoryAction
   // CAN-7749: main-only Orchestrator reads; never part of the renderer's
-  // AppAdvisorAction, so they can't reach a window.
+  // AppAdvisorAction, so they can't reach a window. CAN-9004 adds the other
+  // messaging channels' conversation read on the same terms.
   | SlackThreadAction
+  | ConversationAction
 > = z.union([
   appAdvisorActionSchema,
   transcriptReadActionSchema,
@@ -2919,6 +2929,7 @@ const appAdvisorDispatchPayloadSchema: z.ZodType<
   appAdvisorPipelineRunActionSchema,
   pipelineHistoryActionSchema,
   slackThreadActionSchema,
+  conversationActionSchema,
 ]);
 
 export const dispatchActionSchema = z.object({
@@ -3033,6 +3044,7 @@ export const searchActionsJsonSchema: JsonValue = {
         ...SETTINGS_ACTION_TYPES,
         ...PIPELINES_ACTION_TYPES,
         ...SLACK_THREAD_ACTION_TYPES,
+        ...CONVERSATION_ACTION_TYPES,
       ],
       description:
         'Optional exact action type to inspect, such as pipeline.debug_run.',

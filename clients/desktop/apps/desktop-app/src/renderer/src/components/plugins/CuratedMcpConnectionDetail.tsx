@@ -3,6 +3,8 @@ import { useCurrentUiStateReporter } from '@/hooks/useCurrentUiStateReporter';
 import {
   useCallback,
   useEffect,
+  useEffectEvent,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -17,8 +19,12 @@ import {
 import { CLIENT_FEATURE_FLAGS } from '@canopy/protocol/feature-flags';
 import type { AccountMcpClientSetup } from '@canopy/protocol/mcp-servers';
 import { flattenMcpServerRows } from '@canopy/desktop-shared/lib/mcp-server-rows';
+import { getMcpHttpAuthDefault } from '@canopy/execution-engine/lib/mcp-http-auth';
+import { useMarketplaceOAuth } from '@/hooks/useMarketplaceOAuth';
+import { mcpSignInTargetKey } from '@canopy/app-state/mcp-sign-in';
 import type {
   AccountMcpConnection,
+  McpHttpAuthHandler,
   McpServerDataView,
   McpServerIndexEntry,
   McpServerStatusEntry,
@@ -26,6 +32,7 @@ import type {
 import {
   Button,
   MCP_SIGN_IN_WAITING_LABEL,
+  MCP_SIGN_IN_CANCEL_LABEL,
   PluginAccountConnection,
   PluginConnectionNotice,
   type UnifiedEntryFoldedPlugin,
@@ -35,7 +42,6 @@ import {
   DetailPageActions,
   PluginConfigurationButton,
   ErrorBanner,
-  MCP_SIGN_IN_CANCEL_LABEL,
   Notice,
 } from '@canopy/ui-shared/components';
 import { McpWorkspaceDefaultsSection } from '@canopy/ui-app';
@@ -52,6 +58,7 @@ import {
   mcpConnectToAccountDescription,
   mcpCustomSetupStaysDescription,
   mcpFoldedPluginSkillsNote,
+  useMcpSignInSession,
   type CuratedMcpDeviceServer,
   type CuratedMcpReplacedDeviceServer,
   type McpConnectionCopyState,
@@ -75,7 +82,12 @@ import {
   oauthFromCuratedHints,
   validateCuratedSetup,
 } from '../pages/McpServersTab';
-import { useMarketplaceOAuth } from '@/hooks/useMarketplaceOAuth';
+import { useCanopyCloudAccountState } from '@/hooks/useCanopyCloudAccountState';
+import { readRemoteControlContext } from '@/stores/remoteControlStore';
+import {
+  desktopMcpSignIn,
+  type DesktopMcpSaveReceipt,
+} from '@/lib/desktopMcpSignIn';
 import { useSettledSetUpHarnesses } from '@/hooks/useSetUpHarnesses';
 import { toAppError } from '@canopy/protocol/app-errors';
 import { useCustomizeDiscoveryEnabled } from '@canopy/ui-app/customize-discovery';
@@ -103,6 +115,8 @@ type McpConnectionSource =
 
 type CuratedMcpConnectionDetailProps = McpConnectionSource & {
   installedServerId: string | null;
+  mcpServers: readonly McpServerIndexEntry[];
+  mcpAuthDefault: McpHttpAuthHandler | null;
   autoConnect?: boolean;
   /**
    * Whether the account connection list was read, as the MCP index reports
@@ -175,6 +189,7 @@ export interface CuratedMcpPrimaryActionInput {
   onInstall: () => void;
   installLabel: 'Install' | 'Add' | 'Connect' | 'Reconnect';
   installBusy: boolean;
+  installDisabled?: boolean;
   /** The detail's own connect action, styled as a secondary. */
   secondaryInstallAction: ReactNode;
   /** The installed server reference, when one exists. */
@@ -198,7 +213,7 @@ interface AccountSetupRequest {
   accountId: string;
 }
 
-const SIGN_IN_TO_CONNECT = 'Sign in to connect account servers.';
+const SIGN_IN_TO_CONNECT = 'Log in to connect account servers.';
 const REPLACE_DEVICE_FAILED =
   "Connected to your account, but couldn't remove the copy on this desktop. Try again.";
 
@@ -400,6 +415,8 @@ function AppMcpConnectionDetail({
   entry,
   localServer,
   installedServerId,
+  mcpServers,
+  mcpAuthDefault,
   autoConnect = false,
   accountConnectionsAvailable,
   accountSignIn,
@@ -452,8 +469,15 @@ function AppMcpConnectionDetail({
     foldedPlugin,
     installFoldedPluginRequest,
   );
-  const [server, setServer] = useState<McpServerDataView | null>(null);
-  const [status, setStatus] = useState<McpServerStatusEntry | undefined>();
+  const [deviceRead, setDeviceRead] = useState<{
+    scope: string;
+    run: number;
+    probe: boolean;
+    connect: boolean;
+    server: McpServerDataView;
+    statuses: McpServerStatusEntry[];
+  }>();
+  const [accountStatus, setAccountStatus] = useState<McpServerStatusEntry>();
   const [editorOpen, setEditorOpen] = useState(false);
   const [moveConnection, setMoveConnection] = useState<AccountMcpConnection>();
   const [moveEditorOpen, setMoveEditorOpen] = useState(false);
@@ -505,11 +529,122 @@ function AppMcpConnectionDetail({
   const [refreshError, setRefreshError] = useState('');
   const [guidance, setGuidance] = useState<string>();
   const [moveNotice, setMoveNotice] = useState<string>();
-  const startingErrorRevision = useRef<string | undefined>(undefined);
   const statusGeneration = useRef(0);
-  const [toolsRevision, setToolsRevision] = useState(0);
+  const { account } = useCanopyCloudAccountState();
+  const catalogSessionKey = entry
+    ? JSON.stringify(['catalog', entry.key])
+    : undefined;
+  const accountId = account ? (account.account?.id ?? null) : undefined;
+  const savedInstallController = useRef<AbortController | undefined>(undefined);
+  const abortSavedInstall = useCallback((): void => {
+    const controller = savedInstallController.current;
+    savedInstallController.current = undefined;
+    controller?.abort();
+  }, []);
+  useLayoutEffect(
+    () => abortSavedInstall,
+    [abortSavedInstall, accountId, catalogSessionKey, accountConnection?.id],
+  );
+  const installation = useMcpSignInSession(
+    desktopMcpSignIn,
+    accountId,
+    accountConnection ? undefined : catalogSessionKey,
+  );
+  const savedTarget = installation.state?.target;
+  const deviceId = accountConnection
+    ? undefined
+    : (installedServerId ?? savedTarget?.serverId);
+  const server =
+    deviceRead?.server.definition.id === deviceId
+      ? (deviceRead?.server ?? null)
+      : null;
+  const persistedRow = useMemo(
+    () =>
+      flattenMcpServerRows(mcpServers).find(
+        (row) => row.id === deviceId && row.updatedAt !== '',
+      ),
+    [deviceId, mcpServers],
+  );
+  const handler =
+    server?.definition.type === 'http'
+      ? getMcpHttpAuthDefault(server.definition, persistedRow, mcpAuthDefault)
+      : undefined;
+  const activeConfig = server?.configs.find((config) => config.enabled);
+  const target = server &&
+    activeConfig && {
+      serverId: server.definition.id,
+      configId: activeConfig.id,
+    };
+  const savedKey = savedTarget && mcpSignInTargetKey(savedTarget);
+  // Listen for edits even during the first definition read, before we know the enabled config.
+  const deviceKey = target
+    ? mcpSignInTargetKey(target)
+    : deviceId
+      ? savedTarget?.serverId === deviceId
+        ? savedKey
+        : JSON.stringify(['definition', deviceId])
+      : undefined;
+  const device = useMcpSignInSession(
+    desktopMcpSignIn,
+    accountId,
+    deviceKey !== savedKey ? deviceKey : undefined,
+    deviceId,
+  );
+  const login = deviceKey && deviceKey !== savedKey ? device : installation;
+  const definitionRevision = login.state?.definitionRevision ?? 0;
+  const readScope = JSON.stringify({
+    deviceId,
+    accountId,
+    accountConnectionId: accountConnection?.id,
+    definitionRevision,
+    mcpAuthDefault,
+    updatedAt: persistedRow?.updatedAt,
+    scope: persistedRow?.scope,
+    authHandler: persistedRow?.authHandler,
+  });
+  const currentScope = useRef(readScope);
+  currentScope.current = readScope;
+  const session = login.session;
+  const definitionIsCurrent = useCallback(
+    (): boolean =>
+      mounted.current &&
+      deviceRead?.scope === currentScope.current &&
+      deviceRead?.run === statusGeneration.current &&
+      (session?.store.getState().definitionRevision ?? 0) ===
+        definitionRevision,
+    [deviceRead, session, definitionRevision],
+  );
+  const freshDefinition = definitionIsCurrent();
+  const queuedConnectRun =
+    freshDefinition && deviceRead?.connect ? deviceRead.run : undefined;
+  const consumedConnectRun = useRef<number | undefined>(undefined);
+  const deviceLogin =
+    !accountConnection &&
+    (handler === 'canopy' ||
+      (!server && (!deviceId || savedTarget?.serverId === deviceId)));
+  const devicePending =
+    deviceLogin && login.state !== undefined && login.state.phase !== 'idle';
   const oauth = useMarketplaceOAuth();
-  const { pending, finish, start, waiting } = oauth;
+  const {
+    cancel: cancelProvider,
+    finish,
+    start: startProvider,
+    waiting,
+  } = oauth;
+  const startingProviderRead = useRef(0);
+  const startingErrorRevision = useRef<string | undefined>(undefined);
+  const pending = devicePending || oauth.pending;
+  const loginOutcome = deviceLogin ? login.state?.outcome.kind : undefined;
+  const loginError =
+    loginOutcome === 'uncertain'
+      ? 'Couldn’t confirm that login started. Connect again to check.'
+      : loginOutcome === 'failed'
+        ? 'Couldn’t connect to this server. Connect again to retry.'
+        : loginOutcome === 'unavailable'
+          ? 'This connection is unavailable. Reopen its settings to try again.'
+          : loginOutcome === 'cancelled'
+            ? 'Login was cancelled. Connect again to retry.'
+            : undefined;
   const detailBusy =
     saving ||
     managementBusy ||
@@ -564,32 +699,32 @@ function AppMcpConnectionDetail({
   // Waits for harness discovery before installing; see the hook.
   const settledHarnesses = useSettledSetUpHarnesses(discoveryEnabled);
   const installForSetUpHarnesses = useCallback(
-    async (saved: McpServerDataView): Promise<void> => {
-      const config = saved.configs.find((item) => item.enabled);
+    async (
+      { target, harnessInstallReceipt }: DesktopMcpSaveReceipt,
+      uiSignal: AbortSignal | undefined,
+    ): Promise<void> => {
       // An empty list still asks: main adds the harnesses it can confirm,
       // so a probe still pending here does not leave one out.
       if (
         !discoveryEnabled ||
-        window.mcpServers.installForHarnesses === undefined ||
-        !config
+        harnessInstallReceipt === undefined ||
+        window.mcpServers.installForHarnesses === undefined
       )
         return;
       try {
         const { harnesses, pendingHarnesses } = await settledHarnesses();
         await window.mcpServers.installForHarnesses({
-          serverId: saved.definition.id,
-          configId: config.id,
+          ...target,
+          harnessInstallReceipt,
           harnesses,
           ...(pendingHarnesses.length > 0 ? { pendingHarnesses } : {}),
         });
-        // The list behind this page shows the record too, so refresh it even
-        // after the page closes.
-        await onServersChanged();
+        if (uiSignal && !uiSignal.aborted) await onServersChanged();
       } catch (cause) {
         // The server is saved and every harness can still select it; only
         // the per-harness record is missing, so Add carries on.
         const reason = toAppError(cause)?.detail.message.trim();
-        if (mounted.current)
+        if (uiSignal && !uiSignal.aborted && mounted.current)
           setGuidance(
             `Added. Couldn't install it for every harness${reason ? `: ${reason}` : '.'}`,
           );
@@ -605,14 +740,20 @@ function AppMcpConnectionDetail({
     };
   }, []);
 
-  const refresh = useCallback(async (): Promise<void> => {
-    const id = serverRef.current?.definition.id ?? installedServerId;
-    if (accountConnection) {
+  const refresh = useCallback(
+    async (probe = true, connect = false): Promise<void> => {
+      // A connect or management action may finish after the page selected another target.
+      if (!mounted.current || currentScope.current !== readScope) return;
       const run = ++statusGeneration.current;
+      const current = (): boolean =>
+        mounted.current &&
+        currentScope.current === readScope &&
+        run === statusGeneration.current;
       try {
-        const statuses = await window.mcpServers.listStatus();
-        if (mounted.current && run === statusGeneration.current) {
-          setStatus(
+        if (accountConnection) {
+          const statuses = await window.mcpServers.listStatus();
+          if (!current()) return;
+          setAccountStatus(
             statuses.find(
               (item) =>
                 item.serverId === accountConnection.serverKey &&
@@ -622,38 +763,33 @@ function AppMcpConnectionDetail({
                 ),
             ),
           );
-          setRefreshError('');
+        } else {
+          if (!deviceId || replacedServerIds.current.has(deviceId)) return;
+          const { server } = await window.mcpServers.loadServer(deviceId);
+          if (!current() || replacedServerIds.current.has(deviceId)) return;
+          const statuses = await window.mcpServers.listStatus();
+          if (!current() || replacedServerIds.current.has(deviceId)) return;
+          setDeviceRead({
+            scope: readScope,
+            run,
+            probe,
+            connect,
+            server,
+            statuses,
+          });
         }
+        setRefreshError('');
       } catch {
-        if (mounted.current && run === statusGeneration.current)
+        if (current())
           setRefreshError(
-            'Could not refresh connection health. Reopen the detail to try again.',
+            accountConnection
+              ? 'Could not refresh connection health. Reopen the detail to try again.'
+              : 'Couldn’t load the connection details. Try again.',
           );
       }
-      return;
-    }
-    if (!id || replacedServerIds.current.has(id)) return;
-    const run = ++statusGeneration.current;
-    try {
-      const [file, statuses] = await Promise.all([
-        window.mcpServers.loadServer(id),
-        window.mcpServers.listStatus(),
-      ]);
-      if (
-        !mounted.current ||
-        run !== statusGeneration.current ||
-        replacedServerIds.current.has(id)
-      )
-        return;
-      setServer(file.server);
-      setStatus(statuses.find((item) => item.serverId === id));
-      setRefreshError('');
-      setToolsRevision((value) => value + 1);
-    } catch (cause) {
-      if (mounted.current && run === statusGeneration.current)
-        setRefreshError(String(cause));
-    }
-  }, [accountConnection, installedServerId]);
+    },
+    [accountConnection, deviceId, readScope],
+  );
   // One subscription: the bridge fires this for every account operation, so
   // the open setup dialog only closes when the signed-in account really
   // differs from the one its credentials were captured under; an unreadable
@@ -672,39 +808,97 @@ function AppMcpConnectionDetail({
         if (mounted.current) setAccountSetup(null);
       });
   }, []);
+  const refreshForAuthChange = useEffectEvent((): void => {
+    const state = login.session?.store.getState();
+    void refresh(!inFlight.current && (!state || state.phase === 'idle'));
+    closeSetupIfAccountChanged();
+  });
   useEffect(() => {
-    void refresh();
-    return window.mcpServers.onAuthChanged?.(() => {
-      void refresh();
-      closeSetupIfAccountChanged();
-    });
-  }, [closeSetupIfAccountChanged, refresh]);
-  const activeConfig = server?.configs.find((config) => config.enabled);
+    void refresh(true);
+    const unsubscribe = window.mcpServers.onAuthChanged?.(() =>
+      refreshForAuthChange(),
+    );
+    return (): void => {
+      statusGeneration.current += 1;
+      unsubscribe?.();
+    };
+  }, [refresh]);
+  const status = accountConnection
+    ? accountStatus
+    : deviceRead?.statuses.find(
+        (item) =>
+          item.serverId === deviceId &&
+          item.handler === handler &&
+          (!activeConfig ||
+            item.configs.some((config) => config.configId === activeConfig.id)),
+      );
   const auth = status?.configs.find(
     (config) => config.configId === activeConfig?.id,
   );
+  const pairedWindow = readRemoteControlContext().mode === 'remote';
   const connected = accountConnection
     ? accountConnection.status === 'CONNECTED'
-    : auth?.authStatus === 'connected';
-  useEffect(() => {
-    if (waiting && connected) finish();
-  }, [connected, waiting, finish]);
+    : freshDefinition &&
+      (handler === 'canopy' && !pairedWindow
+        ? loginOutcome === 'usable'
+        : auth?.authStatus === 'connected');
   useEffect(() => {
     if (
-      waiting &&
+      !waiting ||
+      !freshDefinition ||
+      !deviceRead ||
+      deviceRead.run <= startingProviderRead.current
+    )
+      return;
+    if (connected) finish();
+    else if (
       auth?.authStatus === 'error' &&
-      // Only a matching revision proves this is the previous attempt's error.
       (auth.authErrorRevision === undefined ||
         auth.authErrorRevision !== startingErrorRevision.current)
-    ) {
-      finish(auth.lastError ?? 'Sign-in failed. Connect again to retry.');
-    }
+    )
+      finish(auth.lastError ?? 'Login failed. Connect again to retry.');
+  }, [auth, connected, finish, freshDefinition, deviceRead, waiting]);
+  const started = useRef(false);
+  const probedRead = useRef<number>(0);
+  const probeServerId = target?.serverId;
+  const probeConfigId = target?.configId;
+  useEffect(() => {
+    if (
+      pairedWindow ||
+      !deviceRead?.probe ||
+      !definitionIsCurrent() ||
+      probedRead.current === deviceRead.run ||
+      handler !== 'canopy' ||
+      !session ||
+      !probeServerId ||
+      !probeConfigId
+    )
+      return;
+    probedRead.current = deviceRead.run;
+    const outcome = session.store.getState().outcome.kind;
+    if (
+      session.store.getState().phase === 'idle' &&
+      outcome !== 'cancelled' &&
+      outcome !== 'failed' &&
+      outcome !== 'unavailable' &&
+      !inFlight.current &&
+      queuedConnectRun === undefined &&
+      !(autoConnect && !started.current)
+    )
+      void session.run({
+        kind: 'probe',
+        target: { serverId: probeServerId, configId: probeConfigId },
+      });
   }, [
-    waiting,
-    auth?.authStatus,
-    auth?.lastError,
-    auth?.authErrorRevision,
-    finish,
+    pairedWindow,
+    deviceRead,
+    definitionIsCurrent,
+    handler,
+    session,
+    queuedConnectRun,
+    autoConnect,
+    probeServerId,
+    probeConfigId,
   ]);
   useEffect(() => {
     const expiresAt = auth?.expiresAt ? Date.parse(auth.expiresAt) : NaN;
@@ -713,7 +907,7 @@ function AppMcpConnectionDetail({
     const schedule = (): void => {
       const remaining = expiresAt - Date.now();
       if (remaining <= 0) {
-        void refresh();
+        void refresh(true);
         return;
       }
       timer = setTimeout(schedule, Math.min(2_147_483_647, remaining));
@@ -799,8 +993,7 @@ function AppMcpConnectionDetail({
       }
       if (mounted.current) {
         serverRef.current = null;
-        setServer(null);
-        setStatus(undefined);
+        setDeviceRead(undefined);
       }
       await onServersChanged();
     },
@@ -831,7 +1024,7 @@ function AppMcpConnectionDetail({
       }
       await accountActions.connect(step.serverKey, step.configId, {
         ...(accountFlowKey ? { pendingKey: accountFlowKey } : {}),
-        onStarted: installFoldedPlugin,
+        onStarted: () => installFoldedPlugin(),
         onOAuthClientRequired: (clientSetup): void =>
           void openAccountSetup({
             entry: catalogEntry,
@@ -900,9 +1093,9 @@ function AppMcpConnectionDetail({
     setSaving(true);
     clearErrors();
     try {
-      let current = serverRef.current;
+      const current = serverRef.current;
       if (accountFlowKey && accountSignIn?.isPending(accountFlowKey)) {
-        setGuidance('Finish the current sign-in first.');
+        setGuidance('Finish the current login first.');
         return;
       }
       // Whatever the page answers, it owns this path: a wait or a refusal must
@@ -924,25 +1117,9 @@ function AppMcpConnectionDetail({
           await connectAccount(entry, accountConnection.configId);
         return;
       }
-      if (!current && installedServerId)
-        current = (await window.mcpServers.loadServer(installedServerId))
-          .server;
-      if (!current && entry) {
-        // Re-read before creating so retrying or reopening a pending login
-        // never creates a second account/configuration for the same entry.
-        const index = await window.mcpServers.loadIndex();
-        const rows = flattenMcpServerRows(index.servers).filter(
-          (item) => item.curatedKey === entry.key,
-        );
-        // An account connection already binds this key: nothing to create.
-        // A desktop-only key's account row binds nothing (REG-3035).
-        if (!desktopOnly && rows.some((item) => item.scope === 'account')) {
-          await onServersChanged();
-          return;
-        }
-        const existing = rows.find((item) => item.scope !== 'account');
-        if (existing)
-          current = (await window.mcpServers.loadServer(existing.id)).server;
+      if (deviceId && (!current || !definitionIsCurrent())) {
+        void refresh(true, true);
+        return;
       }
       if (current && (await signInThroughAccount(current))) return;
       if (!current) {
@@ -959,6 +1136,7 @@ function AppMcpConnectionDetail({
           await connectAccount(entry, target.configId);
           return;
         }
+        if (pairedWindow) return;
         const form = oauthFromCuratedHints(entry);
         const setupError = validateCuratedSetup(
           entry,
@@ -982,21 +1160,33 @@ function AppMcpConnectionDetail({
         }
         const stock = stockCuratedServerData(entry);
         if ('error' in stock) throw new Error(stock.error);
-        current = (await window.mcpServers.saveServer(stock.server)).server;
-        // The device file is the plugin's binding; install its skills now.
-        await installFoldedPlugin();
-        // One sign-in below serves every harness this installs for. It runs
-        // beside the sign-in, which never waits for harness discovery.
-        void installForSetUpHarnesses(current);
-      }
-      if (current.definition.type === 'command') {
-        serverRef.current = current;
-        setServer(current);
+        if (!installation.session)
+          throw new Error('Couldn’t open this connection. Try again.');
+        abortSavedInstall();
+        const lifetime = new AbortController();
+        savedInstallController.current = lifetime;
+        const uiSignal = lifetime.signal;
+        await installation.session.run({
+          kind: 'install',
+          input: {
+            catalogKey: entry.key,
+            desktopOnly,
+            defaults: stock.server,
+            async onNewSave(receipt) {
+              await Promise.all([
+                !uiSignal.aborted ? onServersChanged() : undefined,
+                installFoldedPlugin({ uiSignal, canApply: receipt.canApply }),
+                installForSetUpHarnesses(receipt, uiSignal),
+              ]);
+            },
+          },
+        });
         return;
       }
+      if (current.definition.type === 'command') return;
       if (
         current.definition.httpAuthHandler === 'provider' ||
-        current.definition.httpAuthHandler === 'account'
+        handler === 'account'
       ) {
         setError(
           discoveryEnabled
@@ -1012,38 +1202,41 @@ function AppMcpConnectionDetail({
             ? 'Choose Edit and enable a configuration to connect.'
             : 'Enable a configuration in Advanced configuration to connect.',
         );
-      serverRef.current = current;
-      setServer(current);
-      await onServersChanged();
-      if (!mounted.current) return;
-      // Read persisted status before starting. The initial render may still be
-      // loading an old error when Add automatically begins a retry.
-      const freshStatus = (await window.mcpServers.listStatus()).find(
-        (item) => item.serverId === current.definition.id,
-      );
-      const fresh = freshStatus?.configs.find(
-        (item) => item.configId === config.id,
-      );
-      if (!mounted.current) return;
-      startingErrorRevision.current = fresh?.authErrorRevision;
-      statusGeneration.current += 1;
-      setStatus(undefined);
-      // Explicit Connect also discovers an unknown HTTP requirement. The
-      // handler ends no-auth discovery without claiming a healthy connection.
-      // Until CAN-7863 replaces grants after successful sign-in, health alone
-      // must not force deletion of a connected grant that can still refresh.
-      await start({
-        serverId: current.definition.id,
-        configId: config.id,
-        force:
-          fresh?.authStatus === 'error' ||
-          (fresh?.authStatus === 'expired'
-            ? fresh.canRefresh !== true
-            : current.configs.length === 1 &&
-              freshStatus?.connectionStatus === 'auth_required' &&
-              fresh?.canRefresh !== true),
+      if (!deviceRead || !definitionIsCurrent()) return;
+      if (handler === 'provider') {
+        const statuses = await window.mcpServers.listStatus();
+        if (!definitionIsCurrent()) return;
+        const freshStatus = statuses.find(
+          (item) =>
+            item.serverId === current.definition.id &&
+            item.handler === 'provider',
+        );
+        const fresh = freshStatus?.configs.find(
+          (item) => item.configId === config.id,
+        );
+        startingErrorRevision.current = fresh?.authErrorRevision;
+        startingProviderRead.current = deviceRead.run;
+        await startProvider({
+          serverId: current.definition.id,
+          configId: config.id,
+          force:
+            fresh?.canRefresh !== true &&
+            (fresh?.authStatus === 'error' ||
+              fresh?.authStatus === 'expired' ||
+              (current.configs.length === 1 &&
+                freshStatus?.connectionStatus === 'auth_required')),
+        });
+        if (mounted.current) void refresh(false);
+        return;
+      }
+      if (handler === 'canopy' && pairedWindow) return;
+      if (handler !== 'canopy' || !login.session)
+        throw new Error('Couldn’t open this connection. Try again.');
+      await login.session.run({
+        kind: 'connect',
+        target: { serverId: current.definition.id, configId: config.id },
       });
-      await refresh();
+      if (mounted.current) void refresh(false);
     } catch (cause) {
       if (mounted.current)
         setError(cause instanceof Error ? cause.message : String(cause));
@@ -1063,6 +1256,7 @@ function AppMcpConnectionDetail({
       }
     }
   }, [
+    abortSavedInstall,
     accountConnection,
     accountConnectionsAvailable,
     accountConnectionsEnabled,
@@ -1076,11 +1270,17 @@ function AppMcpConnectionDetail({
     entry,
     installFoldedPlugin,
     installForSetUpHarnesses,
-    pageOwnedSignIn,
-    installedServerId,
+    installation.session,
+    login.session,
+    deviceId,
+    definitionIsCurrent,
+    deviceRead,
+    handler,
     onServersChanged,
+    pairedWindow,
+    startProvider,
+    pageOwnedSignIn,
     signInThroughAccount,
-    start,
     refresh,
     reportDetailPending,
   ]);
@@ -1112,13 +1312,59 @@ function AppMcpConnectionDetail({
     reportDetailPending,
     signInThroughAccount,
   ]);
-  const started = useRef(false);
+  const deviceTarget =
+    entry && server && !accountConnection
+      ? curatedMcpAddTarget(entry, {
+          accountConnectionsEnabled,
+          accountConnectionsAvailable,
+          deviceServer: deviceServerOf(entry, server),
+        })
+      : undefined;
+  const replacesDevice =
+    deviceTarget?.kind === 'account'
+      ? deviceTarget.replacesDeviceServer
+      : undefined;
+  const loadingInstalledTarget =
+    Boolean(deviceId) &&
+    (!server ||
+      !freshDefinition ||
+      (server.definition.type === 'http' && !handler));
+  const needsDeviceSession =
+    !accountConnection &&
+    !replacesDevice &&
+    (server
+      ? handler === 'canopy' && Boolean(activeConfig)
+      : entry &&
+        curatedMcpAddTarget(entry, {
+          accountConnectionsEnabled,
+          accountConnectionsAvailable,
+        }).kind === 'device');
+  const deviceActionDisabled = pairedWindow && Boolean(needsDeviceSession);
   useEffect(() => {
-    if (autoConnect && !started.current) {
+    const queuedConnect =
+      queuedConnectRun !== undefined &&
+      queuedConnectRun !== consumedConnectRun.current &&
+      definitionIsCurrent();
+    if (
+      (queuedConnect || (autoConnect && !started.current)) &&
+      !deviceActionDisabled &&
+      (!needsDeviceSession || login.session) &&
+      !loadingInstalledTarget
+    ) {
       started.current = true;
+      if (queuedConnect) consumedConnectRun.current = queuedConnectRun;
       void connect();
     }
-  }, [autoConnect, connect]);
+  }, [
+    needsDeviceSession,
+    autoConnect,
+    connect,
+    definitionIsCurrent,
+    queuedConnectRun,
+    deviceActionDisabled,
+    loadingInstalledTarget,
+    login.session,
+  ]);
   const accountActionError =
     accountActions.error ||
     (accountFlowKey ? accountSignIn?.errorFor(accountFlowKey) : undefined);
@@ -1129,11 +1375,12 @@ function AppMcpConnectionDetail({
       : null;
   const showAccountActionError =
     !error &&
+    !loginError &&
     !oauth.error &&
     accountActionError &&
     (accountErrorOperation === 'disconnect' ||
       accountErrorOperation === 'promote');
-  const actionError = error || oauth.error;
+  const actionError = error || loginError || oauth.error;
   const connectionError =
     actionError ||
     accountActionError ||
@@ -1152,14 +1399,17 @@ function AppMcpConnectionDetail({
   const noAuth =
     accountConnection === undefined &&
     ((server?.definition.type ?? localServer?.type) === 'command' ||
-      Boolean(
-        server &&
-        !server.definition.oauth &&
-        !oauth.pending &&
+      (!pending &&
         !actionError &&
-        (!auth || auth.authStatus === 'not_configured'),
-      ));
+        freshDefinition &&
+        (handler === 'canopy' && !pairedWindow
+          ? login.state?.outcome.kind === 'usable' &&
+            login.state.outcome.authorization === 'no_auth_needed'
+          : handler != null &&
+            !server?.definition.oauth &&
+            auth?.authStatus === 'not_configured')));
   const installed =
+    savedTarget !== undefined ||
     server !== null ||
     installedServerId !== null ||
     accountConnection !== undefined;
@@ -1170,18 +1420,6 @@ function AppMcpConnectionDetail({
     !desktopOnly &&
     accountConnectionsEnabled &&
     accountConnectionsAvailable === true;
-  const deviceTarget =
-    entry && server && !accountConnection
-      ? curatedMcpAddTarget(entry, {
-          accountConnectionsEnabled,
-          accountConnectionsAvailable,
-          deviceServer: deviceServerOf(entry, server),
-        })
-      : undefined;
-  const replacesDevice =
-    deviceTarget?.kind === 'account'
-      ? deviceTarget.replacesDeviceServer
-      : undefined;
   const keepsDeviceSetup =
     deviceTarget?.kind === 'device' && deviceTarget.keepsDeviceSetup === true;
   const accountBehindConnected =
@@ -1196,16 +1434,21 @@ function AppMcpConnectionDetail({
     accountBehindConnected,
   });
   const signInPending =
-    oauth.pending || accountPending || accountConnection?.status === 'PENDING';
+    pending || accountPending || accountConnection?.status === 'PENDING';
   const connection = signInPending
     ? MCP_SIGN_IN_WAITING_LABEL
     : noAuth
       ? 'Not required'
       : mcpConnectionStatusLabel(serviceName, copyState, installed);
   const usableHere = connected || accountBehindConnected;
+  const retrySignIn =
+    installed &&
+    !accountConnection &&
+    Boolean(actionError) &&
+    (deviceLogin || server?.definition.type === 'http');
   const statusConnected = !signInPending && !noAuth && usableHere;
   const offersMove =
-    !noAuth && usableHere && replacesDevice !== undefined && !oauth.pending;
+    !noAuth && usableHere && replacesDevice !== undefined && !pending;
   const serverId = accountConnection?.serverKey ?? server?.definition.id;
   const configId =
     accountConnection?.configId ?? activeConfig?.id ?? server?.configs[0]?.id;
@@ -1217,7 +1460,7 @@ function AppMcpConnectionDetail({
     [configId, serverId],
   );
   const workspaceChoices = useMcpWorkspaceDefaultChoices(selectionRef);
-  const usable = !oauth.pending && (connected || noAuth);
+  const usable = !pending && (connected || noAuth);
   const showWorkspaces =
     selectionRef !== null &&
     (usable || workspaceChoices.some((choice) => choice.enabled === true));
@@ -1245,13 +1488,19 @@ function AppMcpConnectionDetail({
             : 'connect'
       }
       phase={
-        oauth.pending || accountPending
+        oauth.pending ||
+        (deviceLogin && login.state?.phase === 'authorizing') ||
+        accountPending
           ? 'waiting'
-          : saving
+          : saving || pending || (loadingInstalledTarget && !refreshError)
             ? 'connecting'
             : 'idle'
       }
-      disabled={managementBusy}
+      disabled={
+        deviceActionDisabled ||
+        managementBusy ||
+        (loadingInstalledTarget && !refreshError)
+      }
       onClick={() => void connect()}
     />
   );
@@ -1271,7 +1520,7 @@ function AppMcpConnectionDetail({
     ? renderPrimaryAction({
         installation: signInPending
           ? 'pending'
-          : usableHere || noAuth
+          : !retrySignIn && (usableHere || noAuth)
             ? 'installed'
             : 'not-installed',
         onInstall: (): void => void connect(),
@@ -1283,11 +1532,13 @@ function AppMcpConnectionDetail({
           : copyState === 'account-reauth'
             ? 'Reconnect'
             : 'Connect',
-        installBusy: saving || managementBusy,
+        installBusy:
+          saving || managementBusy || (loadingInstalledTarget && !refreshError),
+        installDisabled: deviceActionDisabled,
         secondaryInstallAction: connectAction('secondary'),
         mcpServerRef: selectionRef,
       })
-    : !usableHere &&
+    : (retrySignIn || !usableHere) &&
         !noAuth &&
         (entry !== undefined || accountConnection === undefined)
       ? connectAction('primary')
@@ -1295,7 +1546,7 @@ function AppMcpConnectionDetail({
         ? moveAction('primary')
         : undefined;
   useCurrentUiStateReporter('plugins.connection', {
-    pending: oauth.pending,
+    pending,
     browserOpen: false,
     connected: statusConnected,
     authRequired: connection !== 'Not required',
@@ -1315,19 +1566,15 @@ function AppMcpConnectionDetail({
                 clearErrors();
                 setEditorOpen(true);
               }}
-              disabled={saving || accountPending || managementBusy}
+              disabled={saving || pending || accountPending || managementBusy}
             />
             {waiting && (
               <Button
                 variant="secondary"
                 size="compact"
-                onClick={(): void => {
-                  // Keep cancellation and its next action visible beside Connect.
-                  const message =
-                    'Sign-in was cancelled. Connect again to retry.';
-                  setGuidance(message);
-                  finish(message);
-                }}
+                onClick={(): void =>
+                  cancelProvider('Login was cancelled. Connect again to retry.')
+                }
               >
                 {MCP_SIGN_IN_CANCEL_LABEL}
               </Button>
@@ -1339,6 +1586,19 @@ function AppMcpConnectionDetail({
               />
             )}
             {renderPrimaryAction && offersMove && moveAction('secondary')}
+            {(devicePending || loginOutcome === 'uncertain') && (
+              <Button
+                variant="secondary"
+                size="sm"
+                data-testid="mcp-browse-detail-sign-in-cancel"
+                onClick={() => {
+                  abortSavedInstall();
+                  login.session?.cancel();
+                }}
+              >
+                {MCP_SIGN_IN_CANCEL_LABEL}
+              </Button>
+            )}
           </>
         }
         primary={primaryAction}
@@ -1368,7 +1628,7 @@ function AppMcpConnectionDetail({
             }
           }
           installedServerId={server?.definition.id ?? installedServerId}
-          toolsRevision={toolsRevision}
+          toolsRevision={deviceRead?.run ?? 0}
           {...(identity && {
             ...identity,
             ...(server
@@ -1423,7 +1683,7 @@ function AppMcpConnectionDetail({
                       busy={
                         saving ||
                         (accountPending && !pageSignInCancellable) ||
-                        oauth.pending ||
+                        pending ||
                         editorOpen ||
                         moveEditorOpen
                       }
@@ -1570,11 +1830,7 @@ function AppMcpConnectionDetail({
           initialCurated={installed ? undefined : entry}
           curatedEntries={entry ? [entry] : []}
           onClose={() => setEditorOpen(false)}
-          onSaved={async () => {
-            setEditorOpen(false);
-            await onServersChanged();
-            await refresh();
-          }}
+          onSaved={onServersChanged}
         />
       )}
       {moveEditorOpen && moveConnection && (
@@ -1583,11 +1839,7 @@ function AppMcpConnectionDetail({
           accountConnection={moveConnection}
           entryAction="move-to-device"
           onClose={() => setMoveEditorOpen(false)}
-          onSaved={async (): Promise<void> => {
-            setMoveEditorOpen(false);
-            await onServersChanged();
-            await refresh();
-          }}
+          onSaved={onServersChanged}
         />
       )}
       {accountSetup && (
@@ -1622,7 +1874,7 @@ function AppMcpConnectionDetail({
                 // Bound to the account the dialog opened under; a change in
                 // between is refused before any secret leaves the renderer.
                 expectedAccountId: accountId,
-                onStarted: installFoldedPlugin,
+                onStarted: () => installFoldedPlugin(),
                 // Setup reopens for the user's own app, or the secret it
                 // lacked, on the endpoint this attempt chose.
                 onOAuthClientRequired: (clientSetup): void =>
@@ -1651,10 +1903,7 @@ function AppMcpConnectionDetail({
             clearErrors();
             setAccountSetup(null);
           }}
-          onSaved={async () => {
-            setAccountSetup(null);
-            await onServersChanged();
-          }}
+          onSaved={onServersChanged}
         />
       )}
     </>

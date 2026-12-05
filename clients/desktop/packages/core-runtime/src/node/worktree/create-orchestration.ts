@@ -24,9 +24,9 @@ import type {
  *
  * The multi-repository members below (root files, the empty root, shared
  * branch names, needs-repair) are bound by the host since L5-2c-a. Since
- * L5-2c-b1 the multi-repository root setup and member checkouts are here too;
- * L5-2c-b2 moves their phase B onto the same setup frame as the
- * single-repository one.
+ * L5-2c-b2 a multi-repository create's setup runs here too
+ * (`runMultiRepoCreation`), on the same setup frame as the single-repository
+ * one.
  */
 
 // ---------------------------------------------------------------------------
@@ -500,7 +500,13 @@ export interface MultiRepoWorktreeCreatePorts<
   Response,
   Issue,
 > extends MultiRepoWorktreeCreateHostPorts<T, Issue> {
-  lifecycle: WorktreeCreateLifecyclePort<T, Response, Issue>;
+  lifecycle: WorktreeCreateLifecyclePort<T, Response, Issue> & {
+    /**
+     * A synchronous create's root setup failure, recorded before phase B: it
+     * never names a member repository, as phase B's failures may.
+     */
+    rootFailureHealthIssue(error: Error): T['healthIssue'];
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -1099,7 +1105,7 @@ type MultiRepoCheckoutPorts<T extends WorktreeCreateTypes, Issue> = Pick<
  * one, an empty folder. Answers needs-repair for blocking root issues the
  * create may not repair.
  */
-export async function setUpMultiRepoRoot<
+async function setUpMultiRepoRoot<
   T extends WorktreeCreateTypes,
   Issue extends { readonly blocking: boolean; readonly message: string },
 >(
@@ -1248,7 +1254,7 @@ export async function setUpMultiRepoRoot<
  * A cancellation wins over failures; one failure rethrows; several combine in
  * config order.
  */
-export async function addMultiRepoMemberCheckouts<
+async function addMultiRepoMemberCheckouts<
   T extends WorktreeCreateTypes,
   Issue,
 >(
@@ -1353,4 +1359,128 @@ export async function addMultiRepoMemberCheckouts<
     Object.assign(combined, { code: codes[0] });
   }
   throw combined;
+}
+
+export interface MultiRepoCreatePlan
+  extends
+    MultiRepoRootPlan,
+    Pick<MultiRepoMemberCheckoutPlan, 'sourceFailure' | 'snapshotRefusalCode'> {
+  readonly trackedRepoBaseBranches?: Readonly<Record<string, string>>;
+  /** Run setup in the project's queue and return the pending response. */
+  readonly deferred: boolean;
+}
+
+/**
+ * A multi-repository create after its reservation. Deferred, the root setup
+ * and checkout groups run in phase B behind a pending response, and a root
+ * needing repair leaves the setup pending (`WORKTREE_CREATE_NEEDS_REPAIR`).
+ * Synchronous, the root setup runs first: a failure records the row
+ * recovery-required, and a root needing repair answers through `respond`.
+ */
+export async function runMultiRepoCreation<
+  T extends WorktreeCreateTypes,
+  Response,
+  Issue extends { readonly blocking: boolean; readonly message: string },
+>(
+  ports: MultiRepoWorktreeCreatePorts<T, Response, Issue>,
+  plan: MultiRepoCreatePlan,
+): Promise<Response> {
+  const { decisions, lifecycle } = ports;
+  const { ref, trackedRepoBaseBranches } = plan;
+  let branchName = plan.reservedBranchName;
+  let rootBranchName: string | null = null;
+  const repairEvent = (
+    root: MultiRepoRootSetup<Issue> & { status: 'needs-repair' },
+  ): WorktreeCreateNeedsRepair<Issue> => {
+    const existingBranch =
+      plan.existingBranch ??
+      (root.reusedSuggestedBranch ? plan.suggestedBranch : null);
+    return {
+      branchName: root.branchName,
+      repairIssues: root.repairIssues,
+      ...(existingBranch ? { existingBranch } : {}),
+    };
+  };
+
+  const runPhaseB = async (
+    includeRootSetup: boolean,
+  ): Promise<string | null | typeof WORKTREE_CREATE_NEEDS_REPAIR> => {
+    const createdRepoBranches = new Map<string, string>();
+    let needsRepair = false;
+    const cancel = async (): Promise<null> => {
+      await lifecycle.cancelled(rootBranchName, createdRepoBranches);
+      return null;
+    };
+    const branch = await runWorktreeCreateSetup(
+      { decisions, lifecycle, ref, deferred: plan.deferred, cancel },
+      async () => {
+        if (!(await lifecycle.shouldContinue())) return await cancel();
+        if (includeRootSetup) {
+          const root = await setUpMultiRepoRoot(ports, plan);
+          if (!(await lifecycle.shouldContinue())) return await cancel();
+          if (root.status === 'needs-repair') {
+            // The checkout stays for an explicit repair; no group is added.
+            await recordCreatePhase(decisions, ref, 'source-root-repair', true);
+            needsRepair = lifecycle.needsRepair?.(repairEvent(root)) === true;
+            return null;
+          }
+          branchName = root.branchName;
+          rootBranchName = root.rootBranchName;
+        }
+        const members = await addMultiRepoMemberCheckouts(ports, {
+          ...plan,
+          branchName,
+          createdRepoBranches,
+          shouldContinue: () => lifecycle.shouldContinue(),
+        });
+        if (members === 'cancelled') return await cancel();
+        return {
+          kind: 'worktree.create.promote',
+          workspaceKind: 'multi-repo',
+          branchName,
+          trackedRepoBaseBranches,
+        };
+      },
+    );
+    return needsRepair ? WORKTREE_CREATE_NEEDS_REPAIR : branch;
+  };
+
+  if (plan.deferred) {
+    const pending = await lifecycle.respond({
+      branchName,
+      setupPhase: 'git-pending',
+      trackedRepoBaseBranches,
+    });
+    lifecycle.schedule(() => runPhaseB(true));
+    return pending;
+  }
+
+  let root: MultiRepoRootSetup<Issue>;
+  try {
+    root = await setUpMultiRepoRoot(ports, plan);
+  } catch (error) {
+    const normalizedError = normalizeError(error);
+    await recordCreatePhase(
+      decisions,
+      ref,
+      undefined,
+      true,
+      lifecycle.rootFailureHealthIssue(normalizedError),
+    );
+    throw normalizedError;
+  }
+  if (root.status === 'needs-repair') {
+    return lifecycle.respond({
+      branchName: root.branchName,
+      trackedRepoBaseBranches,
+      needsRepair: repairEvent(root),
+    });
+  }
+  branchName = root.branchName;
+  rootBranchName = root.rootBranchName;
+  const created = await runPhaseB(false);
+  if (typeof created !== 'string') {
+    throw new Error('Worktree setup was cancelled');
+  }
+  return lifecycle.respond({ branchName: created, trackedRepoBaseBranches });
 }

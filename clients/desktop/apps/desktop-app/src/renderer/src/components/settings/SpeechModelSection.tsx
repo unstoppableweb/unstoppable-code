@@ -8,10 +8,10 @@ import {
 import { SettingsRow } from './SettingsLayout';
 
 /**
- * The speech model the Linux dictation helper needs (CAN-7231), as the row
- * under the Dictation switch on the Shortcuts tab: its state, a download with
- * progress, and "Remove speech model". Hosts whose dictation uses the
- * system's speech assets report `unsupported`, and the row renders nothing.
+ * The speech model dictation and voice mode recognize speech with (CAN-7231),
+ * as the row under the Dictation switch: its state, a download with
+ * progress, and "Remove speech model". Hosts with no feature that needs it
+ * report `unsupported`, and the row renders nothing.
  */
 export function SpeechModelRow({
   onInstalledChange,
@@ -20,9 +20,8 @@ export function SpeechModelRow({
   /** Called when the model becomes installed or stops being installed. */
   readonly onInstalledChange?: () => void;
   /**
-   * The feature the row says needs the model: Linux dictation, or the voice
-   * mode prototype on the Voice tab where dictation uses the system's speech
-   * assets (CAN-8467).
+   * The feature the row says needs the model: dictation, or voice mode on
+   * the Voice tab where dictation doesn't run (CAN-8467).
    */
   readonly feature?: 'Dictation' | 'Voice mode';
 }): JSX.Element | null {

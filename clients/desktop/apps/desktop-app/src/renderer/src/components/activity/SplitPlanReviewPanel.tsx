@@ -278,7 +278,7 @@ function HunkRow({
   onReassign,
 }: HunkRowProps): JSX.Element {
   return (
-    <Surface variant="group" size="small">
+    <Surface variant="subtle" corner="8">
       <div className="flex items-start justify-between gap-2 px-2 py-1.5">
         <div className="min-w-0 flex-1">
           <div className="truncate font-mono text-2xs fg-secondary">
@@ -472,7 +472,7 @@ const SplitPlanChildRow = memo(function SplitPlanChildRow({
   return (
     <Surface
       data-testid={`split-plan-row-${child.index}`}
-      variant="group"
+      variant="subtle"
       gap="inline"
       padding="compact"
     >
@@ -730,7 +730,7 @@ export function SplitPlanReviewPanel({
       className="flex min-h-0 flex-1 flex-col"
     >
       <div className="flex flex-col flex-1 overflow-y-auto px-5 py-3 gap-3">
-        <Surface variant="group" className="">
+        <Surface variant="subtle" className="">
           <div className="px-3 py-2.5">
             <div className="text-xs font-medium fg-secondary">Final goal</div>
             <div

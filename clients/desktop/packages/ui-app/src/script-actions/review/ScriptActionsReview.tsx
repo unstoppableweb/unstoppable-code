@@ -745,7 +745,7 @@ function ScriptDetails({
           <span className="text-xs fg-tertiary">From project settings</span>
         ) : null}
       </p>
-      <Surface variant="group" size="small" className="overflow-hidden">
+      <Surface variant="subtle" corner="8" className="overflow-hidden">
         <CodeBlock
           id={commandId}
           variant="command-preview"

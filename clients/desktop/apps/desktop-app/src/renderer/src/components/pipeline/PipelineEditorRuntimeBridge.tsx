@@ -28,6 +28,8 @@ import {
   type PipelineEditorPageController,
 } from '@/stores/pipelineEditorBridgeStore';
 import { useNavigationStore } from '@/stores/navigationStore';
+import { useWorkspaceContextStore } from '@/stores/workspaceContextStore';
+import { serializeWorkspaceContext } from '@canopy/protocol/workspace-context';
 
 const READONLY_MESSAGE =
   'This pipeline is read-only — duplicate it to make changes before editing.';
@@ -37,6 +39,10 @@ const NO_PIPELINE_LOADED_MESSAGE =
   'The pipeline editor is still loading. Try again in a moment.';
 const NO_PAGE_MESSAGE = 'The Pipelines page is not available.';
 const KEPT_EDITING_MESSAGE = 'The person kept editing unsaved changes.';
+const OTHER_OWNER_MESSAGE =
+  "Another owner is selected, so this chat's tools no longer act on the editor.";
+const OTHER_WORKFLOW_EDITOR_MESSAGE =
+  "The open pipeline belongs to another workflow's chat, so this chat can't read or change it.";
 const PAGE_CONTROLLER_TIMEOUT_MS = 5_000;
 const EDITOR_CONTROLLER_TIMEOUT_MS = 5_000;
 const BRIDGE_WAIT_INTERVAL_MS = 25;
@@ -173,9 +179,16 @@ export function PipelineEditorRuntimeBridge(): JSX.Element {
 
     switch (request.kind) {
       case 'list': {
+        // Refused before the page is shown, and again after waiting for it.
+        if (isOtherOwner(request.originOwner)) {
+          return { requestId, ok: false, error: OTHER_OWNER_MESSAGE };
+        }
         const page = await getReadyPageController(requestId);
         if (!page.ok) {
           return page.response;
+        }
+        if (isOtherOwner(request.originOwner)) {
+          return { requestId, ok: false, error: OTHER_OWNER_MESSAGE };
         }
         return {
           requestId,
@@ -185,6 +198,11 @@ export function PipelineEditorRuntimeBridge(): JSX.Element {
       }
 
       case 'open': {
+        // Refused before the page is shown, so nothing navigates.
+        const refused = refusedNavigation(requestId, request, true);
+        if (refused) {
+          return refused;
+        }
         const page = await getReadyPageController(requestId);
         if (!page.ok) {
           return page.response;
@@ -203,6 +221,11 @@ export function PipelineEditorRuntimeBridge(): JSX.Element {
       }
 
       case 'create': {
+        // Refused before the page is shown, so nothing navigates.
+        const refused = refusedNavigation(requestId, request, true);
+        if (refused) {
+          return refused;
+        }
         const page = await getReadyPageController(requestId);
         if (!page.ok) {
           return page.response;
@@ -216,6 +239,11 @@ export function PipelineEditorRuntimeBridge(): JSX.Element {
       }
 
       case 'to_list': {
+        // Refused before the page is shown, so nothing navigates.
+        const refused = refusedNavigation(requestId, request, false);
+        if (refused) {
+          return refused;
+        }
         const page = await getReadyPageController(requestId);
         if (!page.ok) {
           return page.response;
@@ -229,13 +257,13 @@ export function PipelineEditorRuntimeBridge(): JSX.Element {
       }
 
       case 'get_current':
-        return handleGetCurrent(requestId);
+        return handleGetCurrent(requestId, request);
 
       case 'set_yaml':
-        return handleApplyYaml(requestId, request.yaml);
+        return handleApplyYaml(requestId, request.yaml, request);
 
       case 'prepare_save':
-        return handlePrepareSave(requestId);
+        return handlePrepareSave(requestId, request);
 
       case 'adopt_saved':
         return handleAdoptSaved(request);
@@ -253,49 +281,88 @@ export function PipelineEditorRuntimeBridge(): JSX.Element {
     }
   }
 
+  /**
+   * Refuses a navigation for another owner than the one this window shows,
+   * and a workflow chat's navigation away from its own workflow: it may
+   * neither open nor create another, nor leave an editor bound elsewhere.
+   */
+  function refusedNavigation(
+    requestId: string,
+    origin: RequestOrigin,
+    opensWorkflow: boolean,
+  ): PipelineEditorRendererToolResponse | null {
+    if (isOtherOwner(origin.originOwner)) {
+      return { requestId, ok: false, error: OTHER_OWNER_MESSAGE };
+    }
+    if (origin.originScopeId === undefined) {
+      return null;
+    }
+    const editorController =
+      usePipelineEditorBridgeStore.getState().editorController;
+    if (
+      opensWorkflow ||
+      (editorController !== null &&
+        editorController.getWorkflowScopeId?.() !== origin.originScopeId)
+    ) {
+      return { requestId, ok: false, error: OTHER_WORKFLOW_EDITOR_MESSAGE };
+    }
+    return null;
+  }
+
   function handleGetCurrent(
     requestId: string,
+    origin: RequestOrigin,
   ): Promise<PipelineEditorRendererToolResponse> {
-    return withReadyEditorController(requestId, (readyEditorController) => {
-      const editor = readyEditorController.getEditor();
-      if (readyEditorController.isRawMode()) {
-        const rawError = readyEditorController.getRawYamlError();
-        const rawYamlText = readyEditorController.getRawYamlText();
-        const rawValidation:
-          | { success: true; pipeline: Pipeline }
-          | { success: false; error: string } =
-          rawError !== null
-            ? { success: false, error: rawError }
-            : tryParseAndValidateYaml(rawYamlText);
+    return withReadyEditorController(
+      requestId,
+      origin,
+      (readyEditorController) => {
+        const editor = readyEditorController.getEditor();
+        if (readyEditorController.isRawMode()) {
+          const rawError = readyEditorController.getRawYamlError();
+          const rawYamlText = readyEditorController.getRawYamlText();
+          const rawValidation:
+            | { success: true; pipeline: Pipeline }
+            | { success: false; error: string } =
+            rawError !== null
+              ? { success: false, error: rawError }
+              : tryParseAndValidateYaml(rawYamlText);
+          return {
+            requestId,
+            ok: true,
+            pipelineYaml: rawYamlText,
+            isDirty: readyEditorController.isRawYamlDirty() || editor.isDirty,
+            validation: rawValidation.success
+              ? toValidationIssues(rawValidation.pipeline)
+              : [{ type: 'error', path: '', message: rawValidation.error }],
+            readonly: editor.readonly,
+          };
+        }
+
         return {
           requestId,
           ok: true,
-          pipelineYaml: rawYamlText,
-          isDirty: readyEditorController.isRawYamlDirty() || editor.isDirty,
-          validation: rawValidation.success
-            ? toValidationIssues(rawValidation.pipeline)
-            : [{ type: 'error', path: '', message: rawValidation.error }],
+          pipelineYaml: serializePipelineToYaml(editor.pipeline as Pipeline),
+          isDirty: editor.isDirty,
+          validation: editor.validation.map((issue) => ({
+            type: issue.type,
+            path: issue.path,
+            message: issue.message,
+          })),
           readonly: editor.readonly,
         };
-      }
-
-      return {
-        requestId,
-        ok: true,
-        pipelineYaml: serializePipelineToYaml(editor.pipeline as Pipeline),
-        isDirty: editor.isDirty,
-        validation: editor.validation.map((issue) => ({
-          type: issue.type,
-          path: issue.path,
-          message: issue.message,
-        })),
-        readonly: editor.readonly,
-      };
-    });
+      },
+    );
   }
 
+  /**
+   * Runs `handleReady` on the ready editor. A workflow assistant turn's
+   * request (phase 01f3) acts only on an editor bound to the turn's own
+   * workflow scope, so it never reads or overwrites another workflow.
+   */
   async function withReadyEditorController(
     requestId: string,
+    origin: RequestOrigin,
     handleReady: (
       editorController: PipelineEditorControllerAdapter,
     ) =>
@@ -305,6 +372,17 @@ export function PipelineEditorRuntimeBridge(): JSX.Element {
     const ready = await waitForReadyEditorController(requestId);
     if (!ready.ok) {
       return ready.response;
+    }
+    // Checked as it acts, against the owner this window shows: a draft
+    // read, written or snapshotted is never another owner's.
+    if (isOtherOwner(origin.originOwner)) {
+      return { requestId, ok: false, error: OTHER_OWNER_MESSAGE };
+    }
+    if (
+      origin.originScopeId !== undefined &&
+      ready.editorController.getWorkflowScopeId?.() !== origin.originScopeId
+    ) {
+      return { requestId, ok: false, error: OTHER_WORKFLOW_EDITOR_MESSAGE };
     }
     return handleReady(ready.editorController);
   }
@@ -432,98 +510,44 @@ export function PipelineEditorRuntimeBridge(): JSX.Element {
   async function handleApplyYaml(
     requestId: string,
     yamlText: string,
+    origin: RequestOrigin,
   ): Promise<PipelineEditorRendererToolResponse> {
-    return withReadyEditorController(requestId, (readyEditorController) => {
-      const editor = readyEditorController.getEditor();
-      if (editor.readonly) {
-        return {
-          requestId,
-          ok: false,
-          error: READONLY_MESSAGE,
-          readonly: true,
-        };
-      }
-
-      const result = tryParseAndValidateYaml(yamlText);
-      if (!result.success) {
-        // Parse/validation failure: report it without mutating the editor.
-        return {
-          requestId,
-          ok: false,
-          error: result.error,
-          readonly: false,
-        };
-      }
-
-      editor.replaceEntirePipeline(result.pipeline);
-      // Keep the visible raw textarea in sync so a later view-switch does not
-      // clobber the agent's change with a stale competing edit.
-      if (readyEditorController.isRawMode()) {
-        readyEditorController.setRawYamlText(yamlText);
-        readyEditorController.clearRawYamlError();
-        readyEditorController.resetRawYamlBaseline(yamlText);
-      }
-
-      // The parsed pipeline, not the editor's: React has not re-rendered
-      // the replacement yet.
-      return toSave(
-        {
-          requestId,
-          pipelineYaml: serializePipelineToYaml(result.pipeline),
-          isDirty: true,
-          validation: toValidationIssues(result.pipeline),
-        },
-        readyEditorController,
-        result.pipeline,
-        readyEditorController.isRawMode() ? yamlText : undefined,
-      );
-    });
-  }
-
-  /** Hands main the draft to save, applying a dirty raw buffer first. */
-  async function handlePrepareSave(
-    requestId: string,
-  ): Promise<PipelineEditorRendererToolResponse> {
-    return withReadyEditorController(requestId, (readyEditorController) => {
-      const editor = readyEditorController.getEditor();
-      if (editor.readonly) {
-        return {
-          requestId,
-          ok: false,
-          error: READONLY_MESSAGE,
-          readonly: true,
-        };
-      }
-      if (editor.saving) {
-        return {
-          requestId,
-          ok: false,
-          error: editor.error ?? SAVE_BUSY_MESSAGE,
-          isDirty: editor.isDirty,
-          readonly: false,
-        };
-      }
-
-      // Raw mode with unsaved buffer edits: validate and apply the buffer
-      // first (mirrors the editor session's save).
-      if (
-        readyEditorController.isRawMode() &&
-        readyEditorController.isRawYamlDirty()
-      ) {
-        const rawText = readyEditorController.getRawYamlText();
-        if (!readyEditorController.applyRawYaml()) {
+    return withReadyEditorController(
+      requestId,
+      origin,
+      (readyEditorController) => {
+        const editor = readyEditorController.getEditor();
+        if (editor.readonly) {
           return {
             requestId,
             ok: false,
-            error:
-              readyEditorController.getRawYamlError() ??
-              'Failed to apply raw pipeline YAML.',
+            error: READONLY_MESSAGE,
+            readonly: true,
           };
         }
-        const result = tryParseAndValidateYaml(rawText);
+
+        const result = tryParseAndValidateYaml(yamlText);
         if (!result.success) {
-          return { requestId, ok: false, error: result.error };
+          // Parse/validation failure: report it without mutating the editor.
+          return {
+            requestId,
+            ok: false,
+            error: result.error,
+            readonly: false,
+          };
         }
+
+        editor.replaceEntirePipeline(result.pipeline);
+        // Keep the visible raw textarea in sync so a later view-switch does not
+        // clobber the agent's change with a stale competing edit.
+        if (readyEditorController.isRawMode()) {
+          readyEditorController.setRawYamlText(yamlText);
+          readyEditorController.clearRawYamlError();
+          readyEditorController.resetRawYamlBaseline(yamlText);
+        }
+
+        // The parsed pipeline, not the editor's: React has not re-rendered
+        // the replacement yet.
         return toSave(
           {
             requestId,
@@ -533,25 +557,89 @@ export function PipelineEditorRuntimeBridge(): JSX.Element {
           },
           readyEditorController,
           result.pipeline,
-          rawText,
+          readyEditorController.isRawMode() ? yamlText : undefined,
         );
-      }
+      },
+    );
+  }
 
-      const { pipeline } = editor;
-      if (!pipeline) {
-        return { requestId, ok: false, error: NO_PIPELINE_LOADED_MESSAGE };
-      }
-      return toSave(
-        {
-          requestId,
-          pipelineYaml: serializePipelineToYaml(pipeline),
-          validation: toValidationIssues(pipeline),
-          isDirty: editor.isDirty,
-        },
-        readyEditorController,
-        pipeline,
-      );
-    });
+  /** Hands main the draft to save, applying a dirty raw buffer first. */
+  async function handlePrepareSave(
+    requestId: string,
+    origin: RequestOrigin,
+  ): Promise<PipelineEditorRendererToolResponse> {
+    return withReadyEditorController(
+      requestId,
+      origin,
+      (readyEditorController) => {
+        const editor = readyEditorController.getEditor();
+        if (editor.readonly) {
+          return {
+            requestId,
+            ok: false,
+            error: READONLY_MESSAGE,
+            readonly: true,
+          };
+        }
+        if (editor.saving) {
+          return {
+            requestId,
+            ok: false,
+            error: editor.error ?? SAVE_BUSY_MESSAGE,
+            isDirty: editor.isDirty,
+            readonly: false,
+          };
+        }
+
+        // Raw mode with unsaved buffer edits: validate and apply the buffer
+        // first (mirrors the editor session's save).
+        if (
+          readyEditorController.isRawMode() &&
+          readyEditorController.isRawYamlDirty()
+        ) {
+          const rawText = readyEditorController.getRawYamlText();
+          if (!readyEditorController.applyRawYaml()) {
+            return {
+              requestId,
+              ok: false,
+              error:
+                readyEditorController.getRawYamlError() ??
+                'Failed to apply raw pipeline YAML.',
+            };
+          }
+          const result = tryParseAndValidateYaml(rawText);
+          if (!result.success) {
+            return { requestId, ok: false, error: result.error };
+          }
+          return toSave(
+            {
+              requestId,
+              pipelineYaml: serializePipelineToYaml(result.pipeline),
+              isDirty: true,
+              validation: toValidationIssues(result.pipeline),
+            },
+            readyEditorController,
+            result.pipeline,
+            rawText,
+          );
+        }
+
+        const { pipeline } = editor;
+        if (!pipeline) {
+          return { requestId, ok: false, error: NO_PIPELINE_LOADED_MESSAGE };
+        }
+        return toSave(
+          {
+            requestId,
+            pipelineYaml: serializePipelineToYaml(pipeline),
+            validation: toValidationIssues(pipeline),
+            isDirty: editor.isDirty,
+          },
+          readyEditorController,
+          pipeline,
+        );
+      },
+    );
   }
 
   /**
@@ -569,6 +657,15 @@ export function PipelineEditorRuntimeBridge(): JSX.Element {
     const remembered = forgetSnapshot(request.snapshotId);
     const editorController =
       usePipelineEditorBridgeStore.getState().editorController;
+    // A save reported after another owner, or another workflow's editor,
+    // came into view is not adopted there: its guard is freed above.
+    if (
+      isOtherOwner(request.originOwner) ||
+      (request.originScopeId !== undefined &&
+        editorController?.getWorkflowScopeId?.() !== request.originScopeId)
+    ) {
+      return { requestId, ok: true };
+    }
     // Only the editor that handed over the draft, still showing the same
     // pipeline from the same source, adopts what core saved for it.
     const shown = editorController?.getEditor().pipelineInfo;
@@ -793,6 +890,22 @@ export function PipelineEditorRuntimeBridge(): JSX.Element {
       }
     );
   }
+}
+
+/** Who a request acts for: a workflow chat's scope and the turn's owner. */
+type RequestOrigin = Pick<
+  PipelineEditorRendererToolRequest,
+  'originScopeId' | 'originOwner'
+>;
+
+/** Whether a turn's owner is not the owner this window shows. */
+function isOtherOwner(originOwner: string | undefined): boolean {
+  return (
+    originOwner !== undefined &&
+    serializeWorkspaceContext(
+      useWorkspaceContextStore.getState().state.context,
+    ) !== originOwner
+  );
 }
 
 function targetsMatch(

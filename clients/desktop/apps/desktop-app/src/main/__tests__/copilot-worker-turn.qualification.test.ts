@@ -604,7 +604,7 @@ describe('Copilot turns on the local worker (CAN-4119)', () => {
           'could not be loaded: sample skill',
         );
         expect(JSON.stringify(events)).toContain('No supported capabilities');
-        expect(JSON.stringify(events)).toContain('needs sign-in');
+        expect(JSON.stringify(events)).toContain('needs login');
         const root = join(mockWorkspace.directory, 'copilot-sessions');
         const [profile] = await readdir(root);
         const binding: unknown = JSON.parse(
@@ -644,7 +644,7 @@ describe('Copilot turns on the local worker (CAN-4119)', () => {
         for (const text of [
           'No supported capabilities',
           'sample skill',
-          'needs sign-in',
+          'needs login',
         ]) {
           expect(JSON.stringify(resumed).includes(text)).toBe(
             !firstNoticeCommitted,
@@ -705,7 +705,7 @@ describe('Copilot turns on the local worker (CAN-4119)', () => {
         });
         if (hasBinding !== 'native digest change')
           expect(JSON.stringify(events)).toContain('No supported capabilities');
-        expect(JSON.stringify(events)).toContain('needs sign-in');
+        expect(JSON.stringify(events)).toContain('needs login');
       } finally {
         await session.destroy();
       }
@@ -730,7 +730,7 @@ describe('Copilot turns on the local worker (CAN-4119)', () => {
         expect(JSON.stringify(events)).not.toContain(
           'No supported capabilities',
         );
-        expect(JSON.stringify(events)).not.toContain('needs sign-in');
+        expect(JSON.stringify(events)).not.toContain('needs login');
         if (hasBinding === 'native digest change')
           expect(JSON.stringify(events)).not.toContain(
             'Selected capabilities changed',
@@ -786,7 +786,7 @@ describe('Copilot turns on the local worker (CAN-4119)', () => {
         events,
         'Retry after storage recovery',
       );
-      expect(JSON.stringify(events)).toContain('needs sign-in');
+      expect(JSON.stringify(events)).toContain('needs login');
       expect(JSON.parse(await readFile(history, 'utf8'))).toMatchObject({
         announcedNotices: [expect.any(String)],
       });
@@ -856,7 +856,7 @@ describe('Copilot turns on the local worker (CAN-4119)', () => {
           });
         }
         await sendAndSettle(first.session, events, 'Check tools');
-        expect(JSON.stringify(events)).toContain('needs sign-in');
+        expect(JSON.stringify(events)).toContain('needs login');
         events.length = 0;
         connected = scenario === 'late';
         const lock = jest.spyOn(KeyedAsyncLock.prototype, 'run');
@@ -899,7 +899,7 @@ describe('Copilot turns on the local worker (CAN-4119)', () => {
           type: 'result',
           is_error: false,
         });
-        expect(JSON.stringify(events).includes('needs sign-in')).toBe(
+        expect(JSON.stringify(events).includes('needs login')).toBe(
           scenario === 'late',
         );
       } finally {
@@ -926,7 +926,7 @@ describe('Copilot turns on the local worker (CAN-4119)', () => {
       const first = await startSession(receive);
       try {
         await sendAndSettle(first.session, events, 'Initial outage');
-        expect(JSON.stringify(events)).toContain('needs sign-in');
+        expect(JSON.stringify(events)).toContain('needs login');
         events.length = 0;
         connected = true;
         mockConfirmNotice.mockResolvedValueOnce(false);
@@ -941,11 +941,11 @@ describe('Copilot turns on the local worker (CAN-4119)', () => {
       try {
         await sendAndSettle(next.session, events, 'Check after restarting');
         expect(JSON.stringify(events)).toContain(
-          recurs ? 'needs sign-in' : 'connected again',
+          recurs ? 'needs login' : 'connected again',
         );
         events.length = 0;
         await sendAndSettle(next.session, events, 'Unchanged');
-        expect(JSON.stringify(events)).not.toContain('needs sign-in');
+        expect(JSON.stringify(events)).not.toContain('needs login');
         expect(JSON.stringify(events)).not.toContain('connected again');
       } finally {
         await next.session.destroy();
@@ -998,7 +998,7 @@ describe('Copilot turns on the local worker (CAN-4119)', () => {
           return { sessionId: 'replacement', text: 'Done', usage: USAGE };
         });
       await sendAndSettle(first.session, events, 'Check tools');
-      expect(JSON.stringify(events)).toContain('needs sign-in');
+      expect(JSON.stringify(events)).toContain('needs login');
       await first.session.destroy();
       mockGetSessionKeyOwnership.mockImplementation((_key, session) =>
         session === first.session ? 'replaced' : 'registered',
@@ -1038,7 +1038,7 @@ describe('Copilot turns on the local worker (CAN-4119)', () => {
           type: 'result',
           is_error: false,
         });
-        expect(JSON.stringify(events)).not.toContain('needs sign-in');
+        expect(JSON.stringify(events)).not.toContain('needs login');
       } finally {
         releaseWrite.resolve();
         lock.mockRestore();

@@ -106,12 +106,13 @@ export function PipelineReadDetail({
     >
       <Surface
         as="header"
-        variant="card"
+        variant="base"
+        corner="16"
         padding="default"
         data-testid="pipeline-read-detail-meta"
       >
         <div className="flex items-start gap-3">
-          <Surface variant="group" className="w-10 shrink-0">
+          <Surface variant="subtle" className="w-10 shrink-0">
             <div className="flex h-10 items-center justify-center fg-secondary">
               {definition.icon ? (
                 <span className="text-lg">{definition.icon}</span>
@@ -195,7 +196,7 @@ export function PipelineReadDetail({
               </p>
             )}
             {/* Raw YAML holds prompts, scripts, and env values. */}
-            <Surface variant="group" className="overflow-hidden">
+            <Surface variant="subtle" className="overflow-hidden">
               <CodeBlock
                 variant="document"
                 inset="roomy"

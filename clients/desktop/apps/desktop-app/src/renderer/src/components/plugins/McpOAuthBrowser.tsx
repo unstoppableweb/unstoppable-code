@@ -44,7 +44,7 @@ export function McpOAuthBrowser({
   url,
   owner: reservedOwner,
   onClose,
-  title = 'Sign in to connect',
+  title = 'Log in to connect',
   visible = true,
   allowExternalOpen = true,
   onOpenExternal,
@@ -79,7 +79,7 @@ export function McpOAuthBrowser({
     const owner = reservedOwner ?? {};
     if (!useTryItSetupPaneStore.getState().reserve(owner)) {
       setError(
-        'Another connection is using the sign-in panel. Finish or close it, then retry.',
+        'Another connection is using the login panel. Finish or close it, then retry.',
       );
       onErrorRef.current?.();
       return;
@@ -103,8 +103,8 @@ export function McpOAuthBrowser({
         if (disposed) return;
         setError(
           allowExternalOpen
-            ? 'Unable to open the sign-in panel. Open it in your browser to continue.'
-            : 'Unable to open the sign-in panel.',
+            ? 'Unable to open the login panel. Open it in your browser to continue.'
+            : 'Unable to open the login panel.',
         );
         onErrorRef.current?.();
       });
@@ -181,7 +181,7 @@ export function McpOAuthBrowser({
         </div>
       ) : (
         <div className="py-8">
-          <DelayedLoadingPlaceholder slowNote="Still opening sign-in…">
+          <DelayedLoadingPlaceholder slowNote="Still opening login…">
             {/* The native sign-in browser has no DOM content to measure here. */}
             <CenteredLoadingSpinner />
           </DelayedLoadingPlaceholder>

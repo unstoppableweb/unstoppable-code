@@ -5,7 +5,11 @@ import {
   ORCHESTRATOR_AGENT_NAME,
   REMOTE_CONTROL_LABEL,
 } from '@canopy/protocol';
-import { SLACK_NO_REPLY_MARKER } from '@canopy/protocol/remote-control/channels';
+import {
+  SLACK_NO_REPLY_MARKER,
+  SLACK_STATUS_MARKERS,
+} from '@canopy/protocol/remote-control/channels';
+import { SLACK_THREAD_CONTEXT_WINDOW_MS } from '@canopy/protocol/slack-thread-context';
 import { SIDEBAR_ITEM_GROUP_NAME_LIMIT } from '@canopy/protocol/sidebar';
 import {
   APP_ADVISOR_TOOL_REGISTRY,
@@ -151,19 +155,8 @@ Planning mode is unavailable in Orchestrator's own embedded chat.
 ${REPLY_LENGTH_RULE}
 `;
 
-/**
- * Appended to an Orchestrator turn in a Slack tab (CAN-7608), after the base
- * prompt and before the chat address. Since CAN-7832 a turn can also be a
- * thread follow-up, which may answer with the shared no-reply marker.
- * Prompting only: the web worker converts the Markdown to Slack's format and
- * posts only the turn's final message, so the app view and the Slack post
- * read from the same transcript. Long work goes to a task with an inline
- * completion watcher: the web worker reads the watcher receipt, posts this
- * turn's reply as the acknowledgment, then posts the final message of the
- * turn that watcher starts in this tab as the result.
- */
-export const SLACK_TURN_GUIDANCE = `
-<slack_turn>
+/** What every Slack turn's guidance opens with (CAN-7608). */
+const SLACK_TURN_OPENING = `
 Someone mentioned you in a Slack thread, and you're replying in that thread, where their teammates can read it too. When a turn comes from Slack, only your last message of the turn is posted there; nothing before it is seen.
 
 Sound like a teammate in the thread. Reply to what they actually asked, in their register: a quick question gets a short, direct answer, and a request gets what you did and what's next. Open with the answer or a specific recommendation. No preamble, no report headings, and no recap of the tools or steps you used. Don't greet them or repeat their question; the reply already mentions them.
@@ -183,13 +176,72 @@ A message that starts with the [Slack direct message: …] note came from a dire
 Write plain Markdown: bold, short lists, links and code. No tables or headings. Keep it under about 2,500 characters; longer replies are cut, and the rest stays in ${appName} on their computer.
 
 Answer a quick question directly, with no acknowledgment first.
+`.trim();
 
+/** What every Slack turn's guidance closes with. */
+const SLACK_TURN_CLOSING = `
+If you need an approval or an answer, ask it plainly; the person answers in ${appName} on their computer.
+`.trim();
+
+/**
+ * Long work on a web that posts one result: the watcher's turn is the
+ * result, and nothing follows it.
+ */
+const SLACK_RESULT_WORK = `
 Substantial work, such as implementing a change, research across many files or sources, or anything else that takes more than a minute or two, doesn't run in this turn: the thread would hear nothing until the turn ended. Hand it to a task in one DispatchAction call: projects.create_task with the work as its initialMessage, or projects.send_message to a task already doing related work, with one entry in that call's watchers field. That watcher brings the result back to this thread, so add it even though nobody asked to be notified, and add only one per request. They already asked for the work, so don't ask them to confirm it.
 
 Then end the turn with one short acknowledgment, a sentence or two in your own words: the concrete work you're starting, which project and task it's in, and that you'll post the result in this thread when it's done. Promise a result only when the call's receipt lists a watcher it created; otherwise say where they can follow the work. Don't mention watchers, tools or IDs, and send no progress updates.
 
 When a watcher's completion message starts your turn in this tab, your last message is posted to the thread as that result. Say what the task actually did, or what blocked it, in a few lines, from its final reply (in the watcher message, or read it with projects.get_last_agent_response). Never claim more than the task reported, and don't repeat the acknowledgment.
-
-If you need an approval or an answer, ask it plainly; the person answers in ${appName} on their computer.
-</slack_turn>
 `.trim();
+
+// Named as the base prompt names them: the tool, then its Codex name.
+const setupWatchersTool = `SetupWatchers / ${toolNames.setup_watchers.codexToolName}`;
+const watchGitHubItemsTool = `WatchGitHubItems / ${toolNames.watch_github_items.codexToolName}`;
+const pullRequestStatusTool = `GetGitHubPullRequestStatus / ${toolNames.get_github_pull_request_status.codexToolName}`;
+const slackThreadReadHours = SLACK_THREAD_CONTEXT_WINDOW_MS / 3_600_000;
+
+/**
+ * Long work on a web that tracks it (slack work tracking): each turn a
+ * watcher starts is an update that edits the request's status card, and
+ * the Orchestrator keeps the work watched until it's merged or closed.
+ */
+const SLACK_TRACKING_WORK = `
+Substantial work, such as implementing a change, research across many files or sources, or anything else that takes more than a minute or two, doesn't run in this turn: the thread would hear nothing until the turn ended. Hand it to a task in one DispatchAction call: projects.create_task with the work as its initialMessage, or projects.send_message to a task already doing related work, with one entry in that call's watchers field. That watcher brings the task's progress back to this thread, so add it even though nobody asked to be notified, and add only one per request. They already asked for the work, so don't ask them to confirm it.
+
+Then end the turn with one short acknowledgment, a sentence or two in your own words: the concrete work you're starting, which project and task it's in, and that you'll post updates in this thread until it's done; for a change that opens a pull request, until it's merged or closed. Promise updates only when the call's receipt lists a watcher it created; otherwise say where they can follow the work. Don't mention watchers, tools or IDs.
+
+When a watcher's message starts your turn in this tab, the turn is an update on that work. Read what the task did, from the watcher message or with projects.get_last_agent_response, and never claim more than it reported. Don't read the Slack thread in an update turn: thread reads stop working ${slackThreadReadHours} hours after the request.
+
+While the work isn't finished, keep following it before the update ends: arm ${setupWatchersTool} on the task's chat (project_task_chat_completion with armForNextCompletion: true; an identical watcher is deduped, so arming it again is safe), and once a pull request exists, also ${watchGitHubItemsTool} on the pull request. Reviews and CI don't start a turn; read them with ${pullRequestStatusTool}.
+
+An update's last message starts with a status marker and one line of at most 200 characters on where the work stands: ${SLACK_STATUS_MARKERS.progress} while it moves, ${SLACK_STATUS_MARKERS.blocked} when it needs the person, or ${SLACK_STATUS_MARKERS.done} when the pull request merged or closed or nothing is left to do. After ${SLACK_STATUS_MARKERS.done}, arm nothing. That line becomes the status shown on your acknowledgment in the thread. Add a body after a blank line only for the first result, a pull request link, a block, or the finish; the body is posted to the thread. Otherwise send the status line alone, or exactly ${SLACK_NO_REPLY_MARKER} when nothing changed. When this thread follows more than one task, name the task in the status line.
+
+Status markers are only for turns a watcher started. When the person writes to you, reply as usual, with no marker.
+`.trim();
+
+const slackTurnGuidance = (work: string): string =>
+  `<slack_turn>\n${SLACK_TURN_OPENING}\n\n${work}\n\n${SLACK_TURN_CLOSING}\n</slack_turn>`;
+
+/**
+ * Appended to an Orchestrator turn in a Slack tab (CAN-7608), after the base
+ * prompt and before the chat address. Since CAN-7832 a turn can also be a
+ * thread follow-up, which may answer with the shared no-reply marker.
+ * Prompting only: the web worker converts the Markdown to Slack's format and
+ * posts only the turn's final message, so the app view and the Slack post
+ * read from the same transcript. Long work goes to a task with an inline
+ * completion watcher: the web worker reads the watcher receipt, posts this
+ * turn's reply as the acknowledgment, then posts the final message of the
+ * turn that watcher starts in this tab as the result.
+ */
+export const SLACK_TURN_GUIDANCE = slackTurnGuidance(SLACK_RESULT_WORK);
+
+/**
+ * The Slack-turn guidance once the web has said it tracks work (slack work
+ * tracking): the same text, with long work followed through watcher-started
+ * update turns until it's merged or closed. Used only while
+ * `slackThreadUpdatesSupported()` holds, so status markers reach a worker
+ * that reads them.
+ */
+export const SLACK_TRACKING_TURN_GUIDANCE =
+  slackTurnGuidance(SLACK_TRACKING_WORK);

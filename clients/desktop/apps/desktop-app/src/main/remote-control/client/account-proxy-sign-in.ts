@@ -87,7 +87,7 @@ export class AccountProxySignInPortBusyError extends RpcPublicError {
   constructor(provider: AccountProxySignInProvider, port: number) {
     const label = PROVIDER_LABELS[provider];
     super(
-      `Port ${String(port)} on this computer is in use, so the ${label} sign-in can't finish here. Close what is using it, such as another ${label} sign-in or an account proxy on this computer, and try again.`,
+      `Port ${String(port)} on this computer is in use, so the ${label} login can't finish here. Close what is using it, such as another ${label} login or an account proxy on this computer, and try again.`,
     );
     this.name = 'AccountProxySignInPortBusyError';
   }
@@ -118,7 +118,7 @@ interface Startup {
 
 class SignInCancelledError extends RpcPublicError {
   constructor() {
-    super('The sign-in was cancelled.');
+    super('The login was cancelled.');
     this.name = 'SignInCancelledError';
   }
 }
@@ -325,7 +325,7 @@ export class RemoteAccountProxySignIns {
           return;
         }
         try {
-          sendPage(response, 500, 'Sign-in failed', 'Return to the app.');
+          sendPage(response, 500, 'Login failed', 'Return to the app.');
         } catch {
           response.destroy();
         }
@@ -390,8 +390,8 @@ export class RemoteAccountProxySignIns {
       sendPage(
         response,
         400,
-        'Sign-in not found',
-        'This page is not for the sign-in the app is waiting on. Start the sign-in again from the app.',
+        'Login not found',
+        'This page is not for the login the app is waiting on. Start the login again from the app.',
       );
       return;
     }
@@ -407,8 +407,8 @@ export class RemoteAccountProxySignIns {
       sendPage(
         response,
         400,
-        'Sign-in not finished',
-        'The sign-in did not finish. Start it again from the app.',
+        'Login not finished',
+        'The login did not finish. Start it again from the app.',
       );
       return;
     }
@@ -416,8 +416,8 @@ export class RemoteAccountProxySignIns {
       sendPage(
         response,
         409,
-        'Already signing in',
-        'This sign-in is already finishing. Return to the app.',
+        'Already logging in',
+        'This login is already finishing. Return to the app.',
       );
       return;
     }
@@ -429,7 +429,7 @@ export class RemoteAccountProxySignIns {
           sendPage(
             response,
             200,
-            error === null ? 'Almost done' : 'Sign-in cancelled',
+            error === null ? 'Almost done' : 'Login cancelled',
             error === null
               ? 'Return to the app. The account appears there once the proxy finishes adding it. You can close this tab.'
               : 'The provider did not sign the account in. Return to the app to try again. You can close this tab.',
@@ -438,8 +438,8 @@ export class RemoteAccountProxySignIns {
           sendPage(
             response,
             502,
-            "Sign-in couldn't finish",
-            'The other computer did not accept the sign-in. Return to the app to try again.',
+            "Login couldn't finish",
+            'The other computer did not accept the login. Return to the app to try again.',
           ),
       )
       .finally(() => {

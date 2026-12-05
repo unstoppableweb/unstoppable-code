@@ -17,6 +17,7 @@ import {
   type QueuedMessageHeldOn,
 } from '@canopy/ui-shared';
 import { ScheduleIcon } from '@canopy/ui-shared/icons';
+import { CHAT_META_TEXT_CLASS } from '@canopy/ui-shared/components/chat';
 import {
   BubbleCopyBadge,
   Button,
@@ -318,7 +319,7 @@ export const QueuedMessageBubble = memo(function QueuedMessageBubble({
                 isScheduled ? (
                   <div
                     data-testid="scheduled-message-send-label"
-                    className="flex items-center gap-1 text-xs fg-secondary"
+                    className={`flex items-center gap-1 ${CHAT_META_TEXT_CLASS}`}
                   >
                     <ScheduleIcon size="sm" className="shrink-0" />
                     <span>

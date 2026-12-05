@@ -335,7 +335,7 @@ export function shareResourceCopy(noun: string): ShareResourceCopy {
     emptyAction: 'Open account settings',
     guestState: `Create an account to share this ${noun}.`,
     // There is no trial to start: signing in is the whole step.
-    guestAction: 'Sign in',
+    guestAction: 'Log in',
     missingCapability: `This account does not support shared ${noun}s.`,
     conflict: `This ${noun} changed in the cloud since you last shared it. Close and reopen to review the latest version.`,
     preflightLoading: `Checking whether this ${noun} can be shared…`,
@@ -385,7 +385,7 @@ export const SHARE_RESOURCE_COPY = {
     `We couldn't confirm the last share of this ${noun}. Check its sharing status before trying again.`,
   completionFailed: (noun: string): string =>
     `Your ${noun} was shared, but this window couldn't finish updating.`,
-  signIn: 'Sign in',
+  signIn: 'Log in',
   createTeam: 'Create a team',
   stopSharingToast: 'Sharing stopped',
 } as const;

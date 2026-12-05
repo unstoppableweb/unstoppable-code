@@ -1246,8 +1246,8 @@ export function ActivityFormBody({
           <>
             {formReadOnly ? (
               <Surface
-                variant="group"
-                size="small"
+                variant="subtle"
+                corner="8"
                 data-testid="automations-form-schedule-readonly"
               >
                 <div className="flex flex-col px-3 py-2 gap-2">
@@ -1255,8 +1255,8 @@ export function ActivityFormBody({
                     Trigger
                   </div>
                   <Surface
-                    variant="group"
-                    size="small"
+                    variant="subtle"
+                    corner="8"
                     className="inline-block self-start"
                   >
                     <div className="inline-flex self-start px-2 py-1 text-xs fg-primary">
@@ -1913,9 +1913,9 @@ export function ActivityFormBody({
                 <>
                   <Field label="Workflow">
                     <Surface
-                      variant="inset"
+                      variant="sunken"
+                      corner="8"
                       gap="inline"
-                      size="small"
                       padding="tight"
                     >
                       {state.pipelineId ? (
@@ -1976,9 +1976,9 @@ export function ActivityFormBody({
                   {state.pipelineInputs.length > 0 && (
                     <Field label="Inputs">
                       <Surface
-                        variant="group"
+                        variant="subtle"
+                        corner="8"
                         gap="tight"
-                        size="small"
                         padding="tight"
                         data-testid="automations-form-pipeline-inputs"
                       >

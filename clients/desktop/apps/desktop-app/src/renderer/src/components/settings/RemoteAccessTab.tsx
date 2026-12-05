@@ -90,7 +90,7 @@ const WEB_PREVIEW_UNREAD_MESSAGE =
 // timer, and a refused one (401/403) retries once you sign in again, so the
 // copy names both instead of promising an automatic retry.
 const INVENTORY_DELETE_FAILED =
-  "Couldn't remove this computer's lists from the web yet. It tries again later, or after you sign in again.";
+  "Couldn't remove this computer's lists from the web yet. It tries again later, or after you log in again.";
 
 /**
  * Settings → Remote Control, in three sections: the switches (the single
@@ -307,7 +307,7 @@ export function RemoteAccessTab(): JSX.Element {
         <EmptyState
           testId="settings-remote-access-signed-out"
           art={MacbookIcon}
-          title="Sign in to pair devices"
+          title="Log in to pair devices"
           subtitle="Every device you pair must be signed in to the same account."
           action={
             <Button

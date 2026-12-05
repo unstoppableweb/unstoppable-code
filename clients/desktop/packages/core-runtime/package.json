@@ -100,6 +100,8 @@
     "./node/chat/storage/chat-delta-journal/stream-registry": "./src/node/chat/storage/chat-delta-journal/stream-registry.ts",
     "./node/chat/storage/chat-delta-journal/transcript-overlay": "./src/node/chat/storage/chat-delta-journal/transcript-overlay.ts",
     "./node/chat/storage/chat-delta-journal/writer": "./src/node/chat/storage/chat-delta-journal/writer.ts",
+    "./node/chat/storage/chat-scope-file-codec": "./src/node/chat/storage/chat-scope-file-codec.ts",
+    "./node/chat/storage/chat-sealed-artifact-file": "./src/node/chat/storage/chat-sealed-artifact-file.ts",
     "./node/chat/storage/chat-storage-discovery": "./src/node/chat/storage/chat-storage-discovery.ts",
     "./node/chat/storage/chat-storage-transactions": "./src/node/chat/storage/chat-storage-transactions.ts",
     "./node/chat/storage/chat-storage-v2": "./src/node/chat/storage/chat-storage-v2.ts",

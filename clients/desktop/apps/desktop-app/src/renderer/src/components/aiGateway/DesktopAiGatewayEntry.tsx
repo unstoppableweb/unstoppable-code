@@ -82,6 +82,7 @@ export function useDesktopAiGatewayEntry(): DesktopAiGatewayEntry | null {
           organizationId: scope.organizationId,
           name: saved.displayName || gatewayHostname(saved.baseUrl),
           baseUrl: saved.baseUrl,
+          gatewayKind: saved.gatewayKind,
           modelCount: saved.models.length,
         }
       : projected && projected.organizationId === scope.organizationId

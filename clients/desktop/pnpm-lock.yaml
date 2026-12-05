@@ -165,8 +165,10 @@ settings:
 patchedDependencies:
   '@posthog/core@1.55.2': b042174649f18c53c92cf4f7bb2fde6daaf2804b1fcc23361b0e7a7bcac72ddd
   '@ramka/react@0.0.2': 5d6ee66e45870432e048b97f9d2005d9db8e528f3abc7e41b452befad499987d
+  '@types/babel__core@7.20.5': a45f0ad4f406b587d3200301b897b0eb9d68c63cb215578db27528fa0f6c2b33
   builder-util-runtime@9.5.1: 24aa7ce6b2a37dd3ac402553705ed169ff843be1b8ef3217abd0046e018900da
   electron-vite@5.0.0: 42373e3996bd93f486111b6d6871b42cba3b594916ea52466fa448a42f67a2e6
+  node-pty@1.1.0: 84c50a4e56ecee91dd45f334195a26b4cad64664d82b41941dd03b4f4fa8b779
   playwright-core@1.64.1: 26fb2b68a441cf0d29b3561c0754a3956ddaed453e1512d45a216b6ef07b2f45
   skullet@0.0.3: 0e0c3de7f731b7638fd44a5e2ea87bee8468b7618c4c13db23b57e989b5925df
 
@@ -242,7 +244,7 @@ importers:
         version: 0.58.0
       node-pty:
         specifier: ^1.1.0
-        version: 1.1.0
+        version: 1.1.0(patch_hash=84c50a4e56ecee91dd45f334195a26b4cad64664d82b41941dd03b4f4fa8b779)
       ollama:
         specifier: ^0.6.3
         version: 0.6.3
@@ -557,9 +559,18 @@ importers:
         specifier: ^8.0.2
         version: 8.0.5
     devDependencies:
+      '@babel/core':
+        specifier: 7.29.0
+        version: 7.29.0(supports-color@8.1.1)
+      '@babel/plugin-transform-arrow-functions':
+        specifier: 7.27.1
+        version: 7.27.1(@babel/core@7.29.0(supports-color@8.1.1))
       '@canopy/remote-session':
         specifier: workspace:*
         version: link:../../packages/remote-session
+      '@types/babel__core':
+        specifier: 7.20.5
+        version: 7.20.5(patch_hash=a45f0ad4f406b587d3200301b897b0eb9d68c63cb215578db27528fa0f6c2b33)
       '@types/dagre':
         specifier: ^0.7.54
         version: 0.7.54
@@ -8305,7 +8316,7 @@ snapshots:
       tslib: 2.8.1
     optional: true
 
-  '@types/babel__core@7.20.5':
+  '@types/babel__core@7.20.5(patch_hash=a45f0ad4f406b587d3200301b897b0eb9d68c63cb215578db27528fa0f6c2b33)':
     dependencies:
       '@babel/parser': 7.29.0
       '@babel/types': 7.29.0
@@ -8844,7 +8855,7 @@ snapshots:
     dependencies:
       '@babel/core': 7.29.0(supports-color@8.1.1)
       '@jest/transform': 30.4.1(supports-color@8.1.1)
-      '@types/babel__core': 7.20.5
+      '@types/babel__core': 7.20.5(patch_hash=a45f0ad4f406b587d3200301b897b0eb9d68c63cb215578db27528fa0f6c2b33)
       babel-plugin-istanbul: 7.0.1(supports-color@8.1.1)
       babel-preset-jest: 30.4.0(@babel/core@7.29.0(supports-color@8.1.1))
       chalk: 4.1.2
@@ -8865,7 +8876,7 @@ snapshots:
 
   babel-plugin-jest-hoist@30.4.0:
     dependencies:
-      '@types/babel__core': 7.20.5
+      '@types/babel__core': 7.20.5(patch_hash=a45f0ad4f406b587d3200301b897b0eb9d68c63cb215578db27528fa0f6c2b33)
 
   babel-plugin-macros@3.1.0:
     dependencies:
@@ -11228,7 +11239,7 @@ snapshots:
     dependencies:
       write-file-atomic: 1.3.4
 
-  node-pty@1.1.0:
+  node-pty@1.1.0(patch_hash=84c50a4e56ecee91dd45f334195a26b4cad64664d82b41941dd03b4f4fa8b779):
     dependencies:
       node-addon-api: 7.1.1
 

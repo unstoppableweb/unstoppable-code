@@ -7,10 +7,12 @@ import {
   type PipelineEditorRendererToolResponse,
   type PipelineEditorSaveSnapshot,
   type PipelineEditorSaveTarget,
+  type ResolveWorkflowChatScopeResult,
 } from '@canopy/desktop-shared/types';
 import { parsePipelineText } from '@canopy/execution-engine/pipelines/parse-pipeline';
 import { validateId } from '../lib/validation';
 import { registerIpcHandler } from './register';
+import { resolveWorkflowChatScopeForRenderer } from '../pipeline-editor/workflow-scope-resolution';
 
 /*
  * The Pipeline Editor's renderer tools reach the main window only through its
@@ -206,5 +208,9 @@ export function registerPipelineEditorHandlers(): void {
       // Nothing else waits on these replies: an unclaimed one is late or stray.
       interfaceToolReplyHandler?.(event.sender.id, value);
     },
+  );
+  registerIpcHandler<[unknown], ResolveWorkflowChatScopeResult>(
+    IPC_CHANNELS.pipelineEditorResolveWorkflowChatScope,
+    (_event, value) => resolveWorkflowChatScopeForRenderer(value),
   );
 }

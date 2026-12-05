@@ -20,10 +20,10 @@ export function getSecureStorageNotice(
   if (!failure) return null;
   const outcome =
     failure.operation === 'read'
-      ? "Couldn't read your saved sign-in. It hasn't been removed."
+      ? "Couldn't read your saved login. It hasn't been removed."
       : failure.operation === 'write'
-        ? "Couldn't save your sign-in. Your saved sign-in hasn't been removed."
-        : "Couldn't check secure storage. Your saved sign-in hasn't been removed.";
+        ? "Couldn't save your login. Your saved login hasn't been removed."
+        : "Couldn't check secure storage. Your saved login hasn't been removed.";
   const recovery = failure.retryable
     ? "Start or unlock your system's secure storage, then try again."
     : "Start or set up your system's secure storage, then reopen the app.";

@@ -421,8 +421,8 @@ function TreeEntryRow({
   const details = (
     <div className="pl-5">
       <Surface
-        variant="group"
-        size="small"
+        variant="subtle"
+        corner="8"
         className="min-w-0"
         data-testid="feed-operations-tree-details"
       >

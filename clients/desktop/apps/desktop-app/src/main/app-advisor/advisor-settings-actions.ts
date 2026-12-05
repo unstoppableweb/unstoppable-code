@@ -437,14 +437,14 @@ async function setLaunchAtLogin(
   if (!result.ok && result.reason === 'unsupported')
     return failure(
       'missing_capability',
-      'Launch at sign-in is only available in the installed app on macOS and Windows.',
+      'Launch at login is only available in the installed app on macOS and Windows.',
     );
   if (!result.ok) {
     const { status } = result;
     const kept = launchAtLoginSatisfies(status, true) ? 'on' : 'off';
-    let message = `The system kept launch at sign-in ${kept}.`;
+    let message = `The system kept launch at login ${kept}.`;
     if (status.pendingApproval) {
-      message = `The system kept launch at sign-in ${kept} while it waits for approval in System Settings.`;
+      message = `The system kept launch at login ${kept} while it waits for approval in System Settings.`;
     } else if (status.platform === 'win32' && enabled) {
       message = `${message} It may be turned off in Startup apps.`;
     }

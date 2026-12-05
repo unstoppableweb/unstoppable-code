@@ -1,3 +1,25 @@
+import { mkdir, open, writeFile } from 'node:fs/promises';
+import { dirname } from 'node:path';
+import { open as openZip, type Entry, type ZipFile } from 'yauzl';
+import {
+  PIPELINE_EDITOR_PROJECT_ID,
+  type AgentAuditEntry,
+} from '@canopy/desktop-shared/types';
+import { defaultToolCounts } from '@canopy/core-runtime/observability';
+import { FeedbackBundleBuilder } from '../feedback-archive';
+import { feedbackChatDetailsForTests } from '../feedback-bundle';
+import {
+  appendWorkflowTranscript,
+  auditTranscriptPath,
+  workflowTranscriptIdentity,
+} from '../../observability/workflow-transcripts';
+import { setChatScopeSealedStorageForTesting } from '../../lib/chat-scope-file-codec';
+import { createWorkflowSealedStorage } from '../../pipeline-editor/workflow-sealed-storage';
+import {
+  getAgentObservabilityTranscriptFilePath,
+  getAgentObservabilityAuditDayFilePath,
+  getDataDir,
+} from '../../lib/paths';
 // CAN-4171 capture golden: turn, product and org-memory feedback as the
 // desktop serves them today, pinned before preparation and delivery move
 // behind the core boundary. It drives the real IPC handlers, client, outbox
@@ -728,3 +750,207 @@ describe('product and org-memory feedback as the desktop serves them (CAN-4171)'
     expect(sent).toEqual([]);
   });
 });
+
+async function readWorkflowFeedbackZip(
+  path: string,
+): Promise<Map<string, Buffer>> {
+  const zip = await new Promise<ZipFile>((resolve, reject) => {
+    openZip(path, { lazyEntries: true }, (error, result) => {
+      if (error || !result) reject(error ?? new Error('Cannot open bundle'));
+      else resolve(result);
+    });
+  });
+  return new Promise((resolve, reject) => {
+    const files = new Map<string, Buffer>();
+    zip.on('error', reject);
+    zip.on('entry', (entry: Entry) => {
+      zip.openReadStream(entry, (error, stream) => {
+        if (error || !stream) {
+          reject(error ?? new Error('Cannot open entry'));
+          return;
+        }
+        const chunks: Buffer[] = [];
+        stream.on('data', (chunk: Buffer) => chunks.push(chunk));
+        stream.on('error', reject);
+        stream.on('end', () => {
+          files.set(entry.fileName, Buffer.concat(chunks));
+          zip.readEntry();
+        });
+      });
+    });
+    zip.once('end', () => resolve(files));
+    zip.readEntry();
+  });
+}
+
+// Before 01e1 the selected workflow chat_summary is sought as plaintext and
+// not policy-excluded; the archive also admits its sealed tree when requested.
+it.each(['sealed', 'legacy'] as const)(
+  'policy-excludes %s workflow audit transcripts unread while bundling ordinary transcript bytes',
+  async (format) => {
+    const secret = 'workflow-feedback-secret-01e1';
+    const ordinaryText = 'ordinary-feedback-transcript-01e1';
+    const startedAt = '2026-11-28T10:00:00.000Z';
+    const workflow: AgentAuditEntry = {
+      id: 'feedback-workflow-title',
+      eventType: 'chat_summary',
+      status: 'success',
+      provider: 'claude',
+      label: 'Title',
+      startedAt,
+      hasTranscript: true,
+      projectId: PIPELINE_EDITOR_PROJECT_ID,
+      worktreeId: 'pipeline-editor',
+      tokens: {
+        input: 1,
+        output: 1,
+        cacheReadInputTokens: 0,
+        cacheCreationInputTokens: 0,
+      },
+      messageCount: 1,
+      assistantMessageCount: 1,
+      toolUseCount: 0,
+      subAgentCount: 0,
+      toolCounts: defaultToolCounts(),
+    };
+    const ordinary: AgentAuditEntry = {
+      ...workflow,
+      id: 'feedback-ordinary-turn',
+      eventType: 'worktree_chat',
+      projectId: 'project-feedback-audit',
+      worktreeId: 'ordinary-feedback',
+    };
+    const identity = workflowTranscriptIdentity(workflow);
+    if (!identity) throw new Error('Workflow identity missing');
+    const auditPath = getAgentObservabilityAuditDayFilePath(
+      startedAt.slice(0, 10),
+    );
+    const sealedPath = auditTranscriptPath(workflow);
+    const legacyPath = getAgentObservabilityTranscriptFilePath(workflow);
+    const ordinaryPath = auditTranscriptPath(ordinary);
+    setChatScopeSealedStorageForTesting(
+      createWorkflowSealedStorage({
+        keysFilePath: join(suiteRoot, 'feedback-test-vault.bin'),
+        encryption: {
+          assertCanRead: (): void => undefined,
+          assertCanWrite: (): void => undefined,
+          encrypt: seal,
+          decrypt: unseal,
+        },
+      }),
+    );
+    try {
+      if (format === 'sealed') {
+        await appendWorkflowTranscript(identity, [
+          JSON.stringify({ type: 'result', result: secret }),
+        ]);
+      } else {
+        await mkdir(dirname(legacyPath), { recursive: true });
+        await writeFile(
+          legacyPath,
+          JSON.stringify({ type: 'result', result: secret }) + '\n',
+        );
+      }
+      await mkdir(dirname(ordinaryPath), { recursive: true });
+      await writeFile(ordinaryPath, ordinaryText + '\n');
+      await mkdir(dirname(auditPath), { recursive: true });
+      await writeFile(
+        auditPath,
+        [workflow, ordinary].map((entry) => JSON.stringify(entry)).join('\n') +
+          '\n',
+      );
+      const builder = new FeedbackBundleBuilder();
+      await feedbackChatDetailsForTests.includeWorktreeChatDetails(builder, [
+        {
+          workspaceId: PIPELINE_EDITOR_PROJECT_ID,
+          worktreeIds: ['pipeline-editor'],
+        },
+        {
+          workspaceId: 'project-feedback-audit',
+          worktreeIds: ['ordinary-feedback'],
+        },
+      ]);
+      const sealedZipPath = relative(getDataDir(), sealedPath)
+        .split('\\')
+        .join('/');
+      // Also pin the archive's unconditional deny rule, even with all content
+      // opt-ins, so another collector cannot accidentally include ciphertext.
+      await builder.addFileIfSafe(sealedPath, sealedZipPath, {
+        sourceRoot: getDataDir(),
+        allowTranscript: true,
+        allowChatContent: true,
+      });
+      expect(builder.skippedFiles()).toEqual(
+        expect.arrayContaining([
+          {
+            path: 'workflow-assistant-chats-v1/audit-transcripts/pipeline-editor',
+            reason: 'policy-excluded',
+          },
+          { path: sealedZipPath, reason: 'policy-excluded' },
+        ]),
+      );
+      builder.addManifest({
+        version: 1,
+        preparedAt: startedAt,
+        description: 'workflow audit sink golden',
+        area: 'worktrees',
+        workspaceSelections: [],
+        chatProjectIds: [],
+        includeChatDetails: true,
+        includePipelineExecutions: false,
+        app: {
+          version: 'test',
+          runtimeMode: 'dev',
+          platform: 'darwin',
+          arch: 'arm64',
+          electron: undefined,
+          node: process.versions.node,
+        },
+        machine: {
+          hostname: 'test',
+          osType: 'test',
+          osRelease: 'test',
+          osVersion: 'test',
+          totalMemoryBytes: 0,
+          cpuCount: 1,
+        },
+        modelHarnessAssignments: {
+          persistenceSchemaVersion: 1,
+          revision: 0,
+          assignments: {},
+        },
+      });
+      const zipPath = join(suiteRoot, 'workflow-audit-feedback.zip');
+      const handle = await open(zipPath, 'w');
+      try {
+        await builder.writeTo(handle);
+      } finally {
+        await handle.close().catch(() => undefined);
+      }
+      const files = await readWorkflowFeedbackZip(zipPath);
+      const ordinaryZipPath = relative(getDataDir(), ordinaryPath)
+        .split('\\')
+        .join('/');
+      expect(files.get(ordinaryZipPath)?.toString('utf8')).toBe(
+        ordinaryText + '\n',
+      );
+      expect(
+        files.has(relative(getDataDir(), legacyPath).split('\\').join('/')),
+      ).toBe(false);
+      for (const [name, bytes] of files) {
+        expect(name.endsWith('.cwfenc')).toBe(false);
+        expect(bytes.includes(Buffer.from(secret))).toBe(false);
+        expect(bytes.includes(Buffer.from(secret, 'utf16le'))).toBe(false);
+      }
+      expect(files.get('feedback.json')?.toString('utf8')).toContain(
+        'policy-excluded',
+      );
+    } finally {
+      setChatScopeSealedStorageForTesting(null);
+      rmSync(auditPath, { force: true });
+      rmSync(ordinaryPath, { force: true });
+      rmSync(sealedPath, { force: true });
+      rmSync(legacyPath, { force: true });
+    }
+  },
+);

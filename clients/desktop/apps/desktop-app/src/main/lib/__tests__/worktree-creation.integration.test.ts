@@ -77,7 +77,7 @@ import {
   setArchivedContainerGitIoExecutorForTests,
 } from '../archived-container-git';
 import { markWorkspaceTargetRemovalPending } from '../workspace-target-exclusion';
-import { realpathSync } from 'node:fs';
+import { existsSync, realpathSync } from 'node:fs';
 import { canonicalizePossiblyMissingPath } from '../worktree-registration-removal';
 import { registerWorkspaceTypes } from '../workspace-registry';
 import { spawnTerminalForRenderer } from '../../services/terminal-service';
@@ -789,6 +789,64 @@ describe('worktree creation boundary round trips (real git and fs)', () => {
         );
         expect(git(repository, ['branch', '--list', branch])).toContain(branch);
       }
+    },
+    TEST_TIMEOUT_MS,
+  );
+
+  // CAN-4382: recovery compares filesystem identities, so a checkout a scoped
+  // row does not own is still reported when the data root is read through an
+  // alias of where Git registered it.
+  it.each([
+    ['an excluded child repository', ['api'], 'web'],
+    ['a root-only worktree', [], 'api'],
+  ] as const)(
+    'reports %s checkout through an aliased data root without broadening row ownership',
+    async (_case, includedRepoIds, strayRepoId) => {
+      const strayRepo = strayRepoId === 'api' ? apiRepo : webRepo;
+      const row: WorktreeData = {
+        uuid: '7c3e9a51-2b8d-4f60-9e1a-5d4c3b2a1f09',
+        displayName: 'scoped',
+        branchName: 'scoped',
+        createdAt: '2026-01-01T00:00:00.000Z',
+        includedRepoIds: [...includedRepoIds],
+      };
+      const checkout = getWorkspaceWorktreeRepoDir(
+        MULTI,
+        row.uuid,
+        strayRepoId,
+      );
+      await mkdir(path.dirname(checkout), { recursive: true });
+      const dataDir = process.env.CANOPY_DATA_DIR ?? '';
+      const branch = `stray-${path.basename(dataDir)}`;
+      git(strayRepo, ['worktree', 'add', '-b', branch, checkout, 'main']);
+      const before = await registeredWorktrees(strayRepo);
+      const config = await readWorkspaceConfig(MULTI);
+      const alias = `${dataDir}-alias`;
+      await symlink(dataDir, alias, 'junction');
+      process.env.CANOPY_DATA_DIR = alias;
+
+      const issues = await inspectWorktreeCreationRecovery(MULTI, config, [
+        row,
+      ]);
+
+      expect(issues).toMatchObject([
+        {
+          fixPrompt: null,
+          recovery: {
+            phase: 'orphan-checkout',
+            repositoryPath: strayRepo,
+            branchName: branch,
+          },
+        },
+      ]);
+      expect(issues).toHaveLength(1);
+      const reported = issues[0]?.recovery?.checkoutPath ?? '';
+      expect(await canonicalizePossiblyMissingPath(reported)).toBe(
+        await canonicalizePossiblyMissingPath(checkout),
+      );
+      // Reported, never adopted or removed.
+      expect(await registeredWorktrees(strayRepo)).toEqual(before);
+      expect(existsSync(checkout)).toBe(true);
     },
     TEST_TIMEOUT_MS,
   );

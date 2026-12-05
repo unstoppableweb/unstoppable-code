@@ -47,6 +47,7 @@ import {
   setRemoteControlMcpConfigEnabled,
 } from '../services/plugin-catalog-service';
 import {
+  CLAUDE_MARKETPLACE_IDENTITY_AMBIGUOUS_MESSAGE,
   loadMarketplacesCacheOnly,
   readClaudeInstalledItemState,
   setClaudeInstalledItemEnabled,
@@ -207,10 +208,18 @@ async function records(
         pluginName: plugin.name.toLowerCase(),
       } as const;
       const key = installedItemKey(ref);
+      // A change to this row must know its owner; a listing read isolates an
+      // unresolved owner to this row instead of failing every row (CAN-9086).
       const claude = readClaudeInstalledItemState(
         marketplace,
         plugin.name,
         cache.marketplaces,
+        {
+          strict:
+            target?.kind === 'plugin' &&
+            target.marketplaceId === ref.marketplaceId &&
+            target.pluginName === ref.pluginName,
+        },
       );
       const native = providerMarketplace?.plugins.find(
         (entry) =>
@@ -223,6 +232,7 @@ async function records(
       const recovery = recoveries.find((entry) => entry.key === key);
       const ownedInstall = Boolean(
         claude.ids.length ||
+        claude.ambiguous ||
         native ||
         plugin.cachePath ||
         plugin.facets.claude?.cachePath ||
@@ -237,6 +247,7 @@ async function records(
         continue;
       const removable =
         ownedInstall &&
+        !claude.ambiguous &&
         !plugin.builtIn &&
         !isBuiltInPluginMarketplaceId(marketplace.id);
       result.set(key, {
@@ -248,7 +259,9 @@ async function records(
               reason:
                 plugin.builtIn || isBuiltInPluginMarketplaceId(marketplace.id)
                   ? 'Bundled plugins cannot be uninstalled.'
-                  : INSTALLED_ITEM_MARKETPLACE_OWNED_REASON,
+                  : claude.ambiguous
+                    ? CLAUDE_MARKETPLACE_IDENTITY_AMBIGUOUS_MESSAGE
+                    : INSTALLED_ITEM_MARKETPLACE_OWNED_REASON,
             }
           : {}),
         claudeIds: claude.ids,

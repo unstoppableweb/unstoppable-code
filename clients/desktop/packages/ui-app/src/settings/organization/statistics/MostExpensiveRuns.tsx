@@ -122,7 +122,7 @@ export function MostExpensiveRuns({
           run.branchName,
         ]);
         return (
-          <Surface as="li" variant="card" key={run.sessionId}>
+          <Surface as="li" variant="base" corner="16" key={run.sessionId}>
             <div className="flex items-start justify-between gap-3 px-4 py-3">
               <div className="min-w-0">
                 <div className="flex items-center gap-2">

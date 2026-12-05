@@ -4030,7 +4030,7 @@ export class ChatStateV2Backend {
       const sourceLog = new ChatTranscriptLog(
         join(source.directory, 'transcripts'),
         undefined,
-        { readOnly: true },
+        { readOnly: true, sealing: source.sealing },
       );
       const parents: StreamCopyParent[] = Array.from(
         capturedEntries,
@@ -4629,7 +4629,7 @@ export class ChatStateV2Backend {
     const parentLog = new ChatTranscriptLog(
       join(this.store.directory, 'transcripts'),
       undefined,
-      { readOnly: true },
+      { readOnly: true, sealing: this.store.sealing },
     );
     parentLog.setActiveProjection((id) =>
       this.journal?.isOpen() ? this.journal.activeProjection(id) : undefined,
@@ -4771,7 +4771,7 @@ export class ChatStateV2Backend {
       paths,
       this.storage.transcripts.artifacts,
       undefined,
-      { childMode: true, readOnly: true },
+      { childMode: true, readOnly: true, sealing: this.store.sealing },
     );
     // Open rows stay in the stream's active sidecar, as the journal's child
     // overlay reads them.

@@ -213,8 +213,8 @@ function DemoBody({
             return (
               <Surface
                 as="li"
-                variant="group"
-                size="small"
+                variant="subtle"
+                corner="8"
                 key={`${row.label}-${index}`}
               >
                 <div className="flex items-center min-h-9 gap-2 px-2.5 py-2 text-xs">
@@ -454,7 +454,8 @@ export function ActivityStateGalleryPage(): JSX.Element {
                 return (
                   <Surface
                     as="article"
-                    variant="inset"
+                    variant="sunken"
+                    corner="8"
                     padding="default"
                     className="min-w-0"
                     key={section.id}
@@ -539,7 +540,8 @@ export function ActivityStateGalleryPage(): JSX.Element {
                     {section.states.map((state) => (
                       <Surface
                         as="article"
-                        variant="inset"
+                        variant="sunken"
+                        corner="8"
                         padding="compact"
                         key={state.id}
                         data-testid={`activity-gallery-catalog-${section.id}-${state.id}`}

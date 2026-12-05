@@ -35,8 +35,8 @@ export function RemoteControlComputerNotice({
     <Surface
       data-testid={testId}
       data-state={state}
-      variant="group"
-      size="small"
+      variant="subtle"
+      corner="8"
       padding="compact"
       gap="inline"
       role="status"

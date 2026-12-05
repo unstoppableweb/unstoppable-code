@@ -89,7 +89,7 @@ export function ReviewCommentPopover({
       dataTestId={dataTestId}
     >
       {mode === 'compose' && (
-        <Surface variant="review-composer">
+        <Surface variant="base" padding="tight" gap="inline">
           <TextArea
             aria-label="Comment"
             value={draftBody}

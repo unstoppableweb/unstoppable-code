@@ -17,6 +17,7 @@ import type * as PipelineUsageModule from '../../../pipelines/pipeline-usage-eve
 import type * as HostModule from '../../host';
 import type * as ServiceModule from '../../service';
 import type { OpenAiPricingCacheState } from '../../../openai-pricing/pricing-client';
+import { resetWorkflowTranscriptQuarantineForTesting } from '../../workflow-transcripts';
 import {
   GOLDEN_CODEX_MODEL,
   GOLDEN_CODEX_PRICES,
@@ -221,6 +222,7 @@ export function restoreGoldenEnvironment(
 ): void {
   jest.useRealTimers();
   onReset(null);
+  resetWorkflowTranscriptQuarantineForTesting();
   if (originalDataDir === undefined) delete process.env.CANOPY_DATA_DIR;
   else process.env.CANOPY_DATA_DIR = originalDataDir;
   for (const root of roots.splice(0)) {

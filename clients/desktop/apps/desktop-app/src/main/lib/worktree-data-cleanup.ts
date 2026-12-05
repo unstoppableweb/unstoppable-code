@@ -222,6 +222,17 @@ function buildCleanupTasks(
         }),
     },
     {
+      label: 'workflow assistant scopes',
+      run: async (): Promise<void> => {
+        const { getWorkflowChatRegistry } =
+          await import('../pipeline-editor/workflow-chat-registry');
+        await getWorkflowChatRegistry().retireWorkflowChatScopesForWorktree(
+          projectId,
+          worktreeId,
+        );
+      },
+    },
+    {
       label: 'browser tab state',
       removes: () => [getWorktreeBrowserStateFilePath(projectId, worktreeId)],
       run: async (): Promise<void> => {

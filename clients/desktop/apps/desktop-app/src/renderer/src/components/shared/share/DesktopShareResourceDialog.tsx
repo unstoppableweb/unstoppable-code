@@ -59,7 +59,7 @@ import {
 const CLOUD_ACCOUNT_NAME = `${brandText.appName} Cloud`;
 
 /** Title of the sign-in gate a guest opens from the share dialog. */
-const DESKTOP_SHARE_GUEST_GATE_TITLE = 'Sign in to share';
+const DESKTOP_SHARE_GUEST_GATE_TITLE = 'Log in to share';
 
 /** Desktop account copy: names the brand's cloud account. */
 export function desktopShareCopy(noun: string): Partial<ShareResourceCopy> {
@@ -236,7 +236,7 @@ export function DesktopShareResourceDialog({
     requestConnect(
       {
         title: DESKTOP_SHARE_GUEST_GATE_TITLE,
-        subtitle: `Sign in to ${CLOUD_ACCOUNT_NAME} to share ${resourceNoun}s and unlock more.`,
+        subtitle: `Log in to ${CLOUD_ACCOUNT_NAME} to share ${resourceNoun}s and unlock more.`,
         toastMessage: `You're all set. You can now share this ${resourceNoun}.`,
         guestBenefits: true,
       },

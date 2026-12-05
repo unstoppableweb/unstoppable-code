@@ -264,7 +264,7 @@ export function useAccountMcpSignIn(
       if (request !== setupRequest.current) return;
       if (!accountId) {
         setupAttempt.current = undefined;
-        failSetup(attempt, 'Sign in to connect account servers.');
+        failSetup(attempt, 'Log in to connect account servers.');
         return;
       }
       capturedAccountId.current = accountId;

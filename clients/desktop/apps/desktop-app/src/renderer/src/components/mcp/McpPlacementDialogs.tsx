@@ -36,6 +36,7 @@ interface McpMoveToCloudDialogProps {
   };
   dataTestId: string;
   confirmTestId: string;
+  confirmDisabled?: boolean;
   onConfirm: () => void;
   onClose: () => void;
 }
@@ -49,6 +50,7 @@ export function McpMoveToCloudDialog({
   token,
   dataTestId,
   confirmTestId,
+  confirmDisabled,
   onConfirm,
   onClose,
 }: McpMoveToCloudDialogProps): JSX.Element {
@@ -74,8 +76,8 @@ export function McpMoveToCloudDialog({
                 : 'Its URL and headers move to your cloud account. No access token goes with it.'}
             </p>
             <p className="text-s fg-secondary">
-              OAuth sign-ins don't move. If it signs in with OAuth, sign in
-              again after it moves.
+              OAuth logins don't move. If it signs in with OAuth, log in again
+              after it moves.
             </p>
           </>
         )}
@@ -124,7 +126,11 @@ export function McpMoveToCloudDialog({
           <Button
             variant="primary"
             onClick={onConfirm}
-            disabled={blockedReason !== undefined || token?.loading === true}
+            disabled={
+              confirmDisabled ||
+              blockedReason !== undefined ||
+              token?.loading === true
+            }
             data-testid={confirmTestId}
           >
             Move to cloud account
@@ -204,6 +210,7 @@ export function McpPromoteDialog({
 }
 
 interface McpMoveToDeviceDialogProps {
+  confirmDisabled?: boolean;
   serverName: string;
   signInAgain: boolean;
   /** Present when the move would leave the cloud's stored headers behind. */
@@ -218,6 +225,7 @@ interface McpMoveToDeviceDialogProps {
 }
 
 export function McpMoveToDeviceDialog({
+  confirmDisabled,
   serverName,
   signInAgain,
   storedHeadersChoice,
@@ -238,7 +246,7 @@ export function McpMoveToDeviceDialog({
         </p>
         {signInAgain && (
           <p className="text-s fg-secondary">
-            Sign in to it again on this device after it moves.
+            Log in to it again on this device after it moves.
           </p>
         )}
         {storedHeadersChoice && (
@@ -266,8 +274,9 @@ export function McpMoveToDeviceDialog({
             variant="primary"
             onClick={onConfirm}
             disabled={
-              storedHeadersChoice !== undefined &&
-              !storedHeadersChoice.confirmed
+              confirmDisabled ||
+              (storedHeadersChoice !== undefined &&
+                !storedHeadersChoice.confirmed)
             }
             data-testid="mcp-move-to-device-confirm"
           >

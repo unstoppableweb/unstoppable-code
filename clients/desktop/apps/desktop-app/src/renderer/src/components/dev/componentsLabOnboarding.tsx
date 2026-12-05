@@ -100,7 +100,7 @@ const AGENT_STATES: readonly (readonly [string, OnboardingAgentRowState])[] = [
     },
   ],
   [
-    'Signing in under the row: the terminal, for a code from the browser',
+    'Logging in under the row: the terminal, for a code from the browser',
     {
       kind: 'connecting',
       status: 'Paste the code from your browser below',
@@ -119,7 +119,7 @@ const AGENT_STATES: readonly (readonly [string, OnboardingAgentRowState])[] = [
             >
               <CodeBlock variant="bare" size="xs" tone="inherit">
                 {
-                  'Opening the browser to sign in…\nPaste code here if prompted >'
+                  'Opening the browser to log in…\nPaste code here if prompted >'
                 }
               </CodeBlock>
             </div>
@@ -148,18 +148,18 @@ const AGENT_STATES: readonly (readonly [string, OnboardingAgentRowState])[] = [
     },
   ],
   [
-    'Waiting for another sign-in to finish',
+    'Waiting for another login to finish',
     {
       kind: 'idle',
       onConnect: noop,
-      waiting: 'Finish the sign-in in progress first',
+      waiting: 'Finish the login in progress first',
     },
   ],
   [
     'Failed, with Try again',
     {
       kind: 'failed',
-      message: 'Couldn’t start sign-in',
+      message: 'Couldn’t start login',
       retry: noop,
       cancel: noop,
     },

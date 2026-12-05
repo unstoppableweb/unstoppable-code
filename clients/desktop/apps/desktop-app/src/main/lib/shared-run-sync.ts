@@ -468,12 +468,16 @@ async function loadFinishedChatEntries(
   const collected: AgentAuditEntry[] = [];
   let cursor: string | undefined;
   for (let page = 0; page < 10; page++) {
-    const response = await observability.loadHistory({
-      projectId,
-      worktreeId,
-      limit: 200,
-      ...(cursor ? { cursor } : {}),
-    });
+    // Metadata only: never open sibling chats' sealed workflow sidecars.
+    const response = await observability.loadHistory(
+      {
+        projectId,
+        worktreeId,
+        limit: 200,
+        ...(cursor ? { cursor } : {}),
+      },
+      { probeTranscriptAvailability: false },
+    );
     for (const entry of response.entries) {
       if (entry.chatId === chatId && entry.status !== 'running') {
         collected.push(entry);

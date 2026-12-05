@@ -9,6 +9,7 @@ import type {
 import {
   gatewayModelsSchema,
   personalAiGatewayConfigSchema,
+  personalAiGatewayKindSchema,
   personalAiGatewayUseInCloudChatsSchema,
   type AiGatewayScope,
   type PersonalAiGatewayConfig,
@@ -19,7 +20,11 @@ import {
   type AiGatewayConnectionResult,
   type DiscoveredGatewayModel,
 } from '@canopy/protocol/model-gateway/discovery';
-import { matchAiGatewayPreset } from '@canopy/protocol/model-gateway/presets';
+import {
+  parseAiGatewayKind,
+  resolveAiGatewayPreset,
+  type AiGatewayKind,
+} from '@canopy/protocol/model-gateway/presets';
 import { MODEL_GATEWAY_MAX_MODELS } from '@canopy/protocol/canopy-server';
 import { organizationConfigDetailSchema } from '@canopy/protocol/settings/organization';
 import { IPC_CHANNELS } from '@canopy/desktop-shared/types';
@@ -45,6 +50,7 @@ import {
   getLocalModelGatewayOrganizationId,
   LOCAL_MODEL_GATEWAY_ACCOUNT_ID,
   readLocalModelGateway,
+  readLocalModelGatewayKind,
   updateLocalModelGateway,
 } from '../lib/local-model-gateway-store';
 import {
@@ -56,6 +62,7 @@ interface DiscoveryReceipt {
   accountId: string;
   organizationId: string;
   baseUrl: string;
+  kind?: AiGatewayKind;
   sessionKey: string;
   expiresAt: number;
   models: DiscoveredGatewayModel[];
@@ -73,6 +80,8 @@ type GatewayPatch = Extract<
 
 interface GatewayRead {
   gateway: PersonalAiGatewayConfig | null;
+  /** The preset a custom gateway URL belongs to. */
+  gatewayKind: AiGatewayKind | null;
   /** Hosted Personal only: where the gateway is used. */
   useOn?: { useInCloudChats: boolean; useOnThisComputer: boolean };
 }
@@ -91,7 +100,7 @@ interface GatewayBackend {
   onScopeChange(abort: () => void): () => void;
   readConfig(signal: AbortSignal): Promise<GatewayRead>;
   connect(
-    input: { baseUrl: string; apiKey?: string },
+    input: { baseUrl: string; kind?: AiGatewayKind; apiKey?: string },
     signal: AbortSignal,
   ): Promise<AiGatewayConnectionResult>;
   write(input: {
@@ -100,6 +109,19 @@ interface GatewayBackend {
     models: PersonalAiGatewayConfig['models'];
     replaceModels: boolean;
   }): Promise<void>;
+}
+
+/** A Personal update names the gateway kind `kind`. */
+function personalGatewayPatch(
+  patch: Omit<GatewayPatch, 'addDiscovered' | 'useOnThisComputer'>,
+): Omit<GatewayPatch, 'addDiscovered' | 'useOnThisComputer' | 'gatewayKind'> & {
+  kind?: AiGatewayKind | null;
+} {
+  const { gatewayKind, ...fields } = patch;
+  return {
+    ...fields,
+    ...(gatewayKind === undefined ? {} : { kind: gatewayKind }),
+  };
 }
 
 async function hostedGatewayBackend(
@@ -149,10 +171,12 @@ async function hostedGatewayBackend(
           .object({
             gateway: personalAiGatewayConfigSchema.nullable(),
             useInCloudChats: personalAiGatewayUseInCloudChatsSchema,
+            gatewayKind: personalAiGatewayKindSchema,
           })
           .parse(value);
         return {
           gateway: read.gateway,
+          gatewayKind: read.gatewayKind,
           useOn: {
             useInCloudChats: read.useInCloudChats,
             useOnThisComputer:
@@ -179,6 +203,7 @@ async function hostedGatewayBackend(
           promptCachePassthrough: value.modelGatewayPromptCachePassthrough,
           revision: value.modelGatewayRevision ?? 'absent',
         },
+        gatewayKind: parseAiGatewayKind(value.modelGatewayKind),
       };
     },
     connect: (input, signal) =>
@@ -207,7 +232,7 @@ async function hostedGatewayBackend(
               input: {
                 expectedOrganizationId: organizationId,
                 expectedRevision,
-                ...patch,
+                ...personalGatewayPatch(patch),
                 ...(replaceModels ? { models } : {}),
               },
             })
@@ -223,6 +248,9 @@ async function hostedGatewayBackend(
                 ...(patch.baseUrl === undefined
                   ? {}
                   : { modelGatewayBaseUrl: patch.baseUrl }),
+                ...(patch.gatewayKind === undefined
+                  ? {}
+                  : { modelGatewayKind: patch.gatewayKind }),
                 ...(patch.models === undefined && !replaceModels
                   ? {}
                   : { modelGatewayModels: models }),
@@ -271,7 +299,10 @@ async function deviceGatewayBackend(
       subscribeCanopyCloudAccountChanges((next) => {
         if (!accountUsesDeviceModelGateway(next)) abort();
       }),
-    readConfig: async () => ({ gateway: await readLocalModelGateway() }),
+    readConfig: async () => ({
+      gateway: await readLocalModelGateway(),
+      gatewayKind: await readLocalModelGatewayKind(),
+    }),
     connect: (input, signal) =>
       connectDeviceGateway(
         { expectedOrganizationId: organizationId, ...input },
@@ -282,7 +313,7 @@ async function deviceGatewayBackend(
       await updateLocalModelGateway({
         expectedOrganizationId: organizationId,
         expectedRevision,
-        ...patch,
+        ...personalGatewayPatch(patch),
         ...(replaceModels ? { models } : {}),
       });
     },
@@ -332,10 +363,15 @@ export async function executeDesktopAiGateway(
   try {
     signal.throwIfAborted();
     if (action.type === 'settings.ai_gateway.get') {
-      const { gateway, useOn } = await readConfig();
+      const { gateway, gatewayKind, useOn } = await readConfig();
       await backend.authorize('read');
       signal.throwIfAborted();
-      return json({ scope, gateway, ...useOn });
+      return json({
+        scope,
+        gateway,
+        ...(gateway && gatewayKind ? { gatewayKind } : {}),
+        ...useOn,
+      });
     }
     if (!identity || !getWindow()) return { status: 'key_required' };
     const event = {
@@ -363,6 +399,7 @@ export async function executeDesktopAiGateway(
             await backend.connect(
               {
                 baseUrl: action.baseUrl,
+                ...(action.gatewayKind ? { kind: action.gatewayKind } : {}),
                 ...(secret ? { apiKey: secret } : {}),
               },
               signal,
@@ -383,6 +420,7 @@ export async function executeDesktopAiGateway(
         organizationId,
         sessionKey,
         baseUrl: result.baseUrl,
+        ...(action.gatewayKind ? { kind: action.gatewayKind } : {}),
         models: result.models,
         expiresAt: Date.now() + 5 * 60_000,
       });
@@ -391,7 +429,8 @@ export async function executeDesktopAiGateway(
     const { gateway: current, useOn } = await readConfig();
     if ((current?.revision ?? 'absent') !== action.expectedRevision)
       throw new Error('Stale gateway revision');
-    const { addDiscovered, useOnThisComputer, ...patch } = action.patch;
+    const { addDiscovered, useOnThisComputer, ...requested } = action.patch;
+    let patch = requested;
     if (
       !useOn &&
       (patch.useInCloudChats !== undefined || useOnThisComputer !== undefined)
@@ -415,6 +454,9 @@ export async function executeDesktopAiGateway(
       )
         throw new Error('Stale gateway discovery');
       reusedReceipt = receipt;
+      // Models discovered the Bob way save as Bob unless the patch says.
+      if (receipt.kind && patch.gatewayKind === undefined)
+        patch = { ...patch, gatewayKind: receipt.kind };
       models = [...models];
       let adding = receipt.models.filter(
         (discovered) =>
@@ -426,7 +468,8 @@ export async function executeDesktopAiGateway(
         const room = Math.max(0, MODEL_GATEWAY_MAX_MODELS - models.length);
         const pending = adding;
         adding = (
-          matchAiGatewayPreset(receipt.baseUrl)?.suggestedModelIds ?? []
+          resolveAiGatewayPreset(receipt.baseUrl, receipt.kind)
+            ?.suggestedModelIds ?? []
         )
           .flatMap((id) => pending.filter((discovered) => discovered.id === id))
           .slice(0, room);
@@ -436,7 +479,12 @@ export async function executeDesktopAiGateway(
           );
       }
       for (const discovered of adding)
-        models.push(suggestGatewayModel(discovered, models, organizationId));
+        models.push(
+          suggestGatewayModel(discovered, models, organizationId, {
+            baseUrl: receipt.baseUrl,
+            kind: receipt.kind,
+          }),
+        );
     }
     models = gatewayModelsSchema.parse(models);
     const enabled = patch.enabled ?? current?.enabled ?? false;

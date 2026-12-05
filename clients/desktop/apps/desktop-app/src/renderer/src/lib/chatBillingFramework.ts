@@ -287,7 +287,7 @@ export function resolveChatBillingFramework(
       toggleVisible: true,
       toggleDisabled: true,
       lockKind: 'no-native-login',
-      lockedReason: `You're not signed in to ${getProviderLabel(provider)}, so this chat bills to your AI Credits. Sign in to bill your subscription.`,
+      lockedReason: `You're not signed in to ${getProviderLabel(provider)}, so this chat bills to your AI Credits. Log in to bill your subscription.`,
     });
   }
 

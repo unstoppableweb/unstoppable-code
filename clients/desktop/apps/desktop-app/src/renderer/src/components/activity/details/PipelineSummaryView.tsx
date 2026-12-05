@@ -63,7 +63,7 @@ function AdaptiveAdvisor({
   const headerHealth = advisorSnapshot?.latestReport?.health?.status;
 
   return (
-    <Surface variant="inset" data-testid="pipeline-summary-advisor">
+    <Surface variant="sunken" corner="8" data-testid="pipeline-summary-advisor">
       <div className="flex items-center gap-2 px-4 py-2.5">
         <ControlButton
           type="button"
@@ -165,7 +165,7 @@ export function PipelineSummaryView({
           advisorStartError={advisorStartError}
         />
       )}
-      <Surface variant="inset" className="overflow-hidden">
+      <Surface variant="sunken" corner="8" className="overflow-hidden">
         <Surface variant="section" boundary="bottom">
           <div className="px-4 py-2 text-xs font-medium fg-secondary">Flow</div>
         </Surface>

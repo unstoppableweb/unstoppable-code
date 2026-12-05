@@ -2126,9 +2126,20 @@ export async function workingTreeIgnoreState(
  * repository, minutes for 150,000 files). Both report only untracked paths
  * under the standard exclude sources.
  */
-export async function listIgnoredPathEntries(cwd: string): Promise<string[]> {
+export async function listIgnoredPathEntries(
+  cwd: string,
+  signal?: AbortSignal,
+): Promise<string[]> {
   const executable = await getResolvedGitExecutableForSpawn();
+  // An aborted request starts no listing; a running one ends with it.
+  signal?.throwIfAborted();
   return new Promise((resolvePromise, reject) => {
+    // An abort answers before the killed child exits; an aborted listing
+    // settles once it has, so the caller's work has really stopped. A child
+    // that never spawned has no close to wait for.
+    let spawned = false;
+    let closed = false;
+    let settleOnClose: (() => void) | undefined;
     execFile(
       executable,
       [
@@ -2143,17 +2154,28 @@ export async function listIgnoredPathEntries(cwd: string): Promise<string[]> {
         cwd,
         maxBuffer: IGNORED_LISTING_MAX_BUFFER_BYTES,
         windowsHide: process.platform === 'win32',
+        ...(signal && { signal }),
       },
       (error, stdout) => {
         if (error) {
-          reject(normalizeRejectedError(error));
+          const rejected = normalizeRejectedError(error);
+          if (signal?.aborted && spawned && !closed)
+            settleOnClose = (): void => reject(rejected);
+          else reject(rejected);
           return;
         }
         resolvePromise(
           normalizeExecFileStdout(stdout).split('\0').filter(Boolean),
         );
       },
-    );
+    )
+      .once('spawn', () => {
+        spawned = true;
+      })
+      .once('close', () => {
+        closed = true;
+        settleOnClose?.();
+      });
   });
 }
 

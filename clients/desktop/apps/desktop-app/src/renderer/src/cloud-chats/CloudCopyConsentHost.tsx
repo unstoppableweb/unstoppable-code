@@ -31,7 +31,7 @@ const REFUSALS: Record<
   string
 > = {
   disabled: 'Cloud chats are turned off on this computer.',
-  'signed-out': 'Sign in to add this to your cloud account.',
+  'signed-out': 'Log in to add this to your cloud account.',
   'account-mismatch':
     'This computer is signed in to a different account than this cloud chat.',
   unsupported: 'This can’t be added to the cloud from here.',

@@ -122,6 +122,9 @@ import {
   LOOPBACK_BROKER_AUTH_TOKEN,
 } from './gateway-broker-routes';
 import { buildAiCreditsProxyBaseUrl } from '@canopy/core-runtime/node/model-broker/broker-routes';
+import type { GatewayInferenceAdapter } from '@canopy/core-runtime/node/model-broker/gateway-proxy';
+import { gatewayInferenceAdapter } from '@canopy/protocol/model-gateway/presets';
+import { ibmBobDesktopUserAgent } from '../lib/ibm-bob-client';
 import {
   resolveAccountProxySessionRoute,
   previewAccountProxySessionRoute,
@@ -348,6 +351,24 @@ export function buildProxyBaseUrl(
   return buildAiCreditsProxyBaseUrl(cloudBaseUrl, harness);
 }
 
+/**
+ * The broker adapter an organization or Personal gateway needs, keyed on its
+ * configured URL and saved kind (never the e2e mock origin a request may go
+ * to instead).
+ */
+export function orgGatewayInferenceAdapterOption(
+  entry: Pick<GatewayModelEntry, 'baseUrl' | 'gatewayKind'>,
+): { inferenceAdapter?: GatewayInferenceAdapter } {
+  return gatewayInferenceAdapter(entry.baseUrl, entry.gatewayKind) === 'ibm-bob'
+    ? {
+        inferenceAdapter: {
+          kind: 'ibm-bob',
+          userAgent: ibmBobDesktopUserAgent(),
+        },
+      }
+    : {};
+}
+
 /** Codex appends `/responses`, while an organization configures its gateway root. */
 export function buildOrgGatewayCodexBaseUrl(baseUrl: string): string {
   return `${baseUrl.replace(/\/+$/, '')}/v1`;
@@ -534,6 +555,7 @@ export async function buildBrokeredOrgGatewayClaudeEnv(
     },
     forwardHeaders: CLAUDE_BROKER_FORWARD_HEADERS,
     stripCacheControl: entry.promptCachePassthrough === false,
+    ...orgGatewayInferenceAdapterOption(entry),
     onCredentialRejected: (status, credentialVersion) =>
       markOrgGatewayCredentialRejected(
         organizationId,
@@ -1818,6 +1840,7 @@ async function resolveRoutingOverride(
           : null;
       },
       stripCacheControl: entry.promptCachePassthrough === false,
+      ...orgGatewayInferenceAdapterOption(entry),
       onCredentialRejected: (status, credentialVersion) =>
         markOrgGatewayCredentialRejected(
           entry.organizationId ?? '',

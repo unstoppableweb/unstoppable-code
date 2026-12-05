@@ -120,7 +120,7 @@ export function SummarySectionBody({
                 <div className={`${REPLAY_BLOCK_CLASS} flex flex-col gap-2`}>
                   {summary.highlights.map((highlight, index) => (
                     <Surface
-                      variant="group"
+                      variant="subtle"
                       padding="compact"
                       key={`highlight-${index}`}
                     >
@@ -145,7 +145,7 @@ export function SummarySectionBody({
                   {summary.repos.map((repo) => (
                     <Surface
                       key={repo.name}
-                      variant="group"
+                      variant="subtle"
                       padding="compact"
                       gap="tight"
                     >

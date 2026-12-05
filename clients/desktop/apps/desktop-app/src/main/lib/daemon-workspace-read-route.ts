@@ -20,6 +20,7 @@ import {
   getElectronDaemonFilesContext,
 } from '../canopy-runtime/electron-daemon-access';
 import { getElectronDaemonHealth } from '../canopy-runtime/electron-daemon-health';
+import { isDaemonRoutableCaller } from '../canopy-runtime/daemon-routable-caller';
 import { LOCAL_DESKTOP_AUTHORITY_ID } from '../canopy-runtime/desktop-runtime-identity';
 import { isW5DaemonFlipCompiled } from './w5-flip-gate';
 
@@ -39,7 +40,9 @@ import { isW5DaemonFlipCompiled } from './w5-flip-gate';
  * daemon keeps listings, their quota and their cursors per caller, as main's
  * own snapshot store does. A scope naming main's authority reaches the daemon
  * naming the daemon's; one naming any other authority reads in process, where
- * main refuses it as before.
+ * main refuses it as before. Only main's own renderer window caller reads on
+ * the daemon: a remote device's bridge, an agent action or any other caller
+ * reads in process under main's own scoping, cursor resumes included.
  */
 
 /** Which hosts read workspaces from the daemon. Windows stays in process. */
@@ -261,7 +264,12 @@ export async function readWorkspaceListInDaemon(
   inProcess: () => Promise<CanopyQueryResult<'core.workspace.list'>>,
 ): Promise<CanopyQueryResult<'core.workspace.list'>> {
   // Another authority's scope is refused by main exactly as it always was.
-  if (inLegacyProjection || namesOtherAuthority(params)) return inProcess();
+  if (
+    inLegacyProjection ||
+    namesOtherAuthority(params) ||
+    !isDaemonRoutableCaller(caller)
+  )
+    return inProcess();
   if (params.cursor !== undefined) {
     if (!daemonCursors.has(params.cursor)) return inProcess();
     // Kept, not consumed: a page can be requested again, as in process.
@@ -300,6 +308,7 @@ export async function readWorkspaceGetInDaemon(
   if (
     inLegacyProjection ||
     namesOtherAuthority(params) ||
+    !isDaemonRoutableCaller(caller) ||
     !selectDaemonWorkspaceRead()
   )
     return inProcess();

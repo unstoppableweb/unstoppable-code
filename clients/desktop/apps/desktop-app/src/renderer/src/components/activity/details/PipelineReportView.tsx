@@ -136,7 +136,8 @@ export function PipelineReportView({
 
   return (
     <Surface
-      variant="inset"
+      variant="sunken"
+      corner="8"
       className="overflow-hidden"
       data-testid="pipeline-report"
     >

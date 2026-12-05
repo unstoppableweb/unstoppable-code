@@ -15,6 +15,7 @@ import type {
   CanopyOrgEnforcedSettings,
   ModelGatewayModel,
 } from '../canopy-server';
+import type { AiGatewayKind } from '../model-gateway/presets';
 import { settingsDtoSchema } from './operation-definition';
 
 /** Mirrors the Prisma `OrganizationRole` enum values. */
@@ -380,6 +381,12 @@ export interface OrganizationConfigDetail {
   modelGatewayDisplayName?: string | null;
   modelGatewayRevision?: string;
   modelGatewayBaseUrl: string | null;
+  /**
+   * The preset a custom gateway URL belongs to; absent from older servers.
+   * A plain string so the mobile protocol codegen can represent it; read it
+   * through `parseAiGatewayKind`.
+   */
+  modelGatewayKind?: string | null;
   modelGatewayModels: ModelGatewayModel[];
   modelGatewayEnforced: boolean;
   modelGatewayPromptCachePassthrough: boolean;
@@ -430,6 +437,7 @@ export interface UpdateOrganizationConfigRequest {
   modelGatewayDisplayName?: string | null;
   expectedModelGatewayRevision?: string;
   modelGatewayBaseUrl?: string | null;
+  modelGatewayKind?: AiGatewayKind | null;
   modelGatewayModels?: ModelGatewayModel[];
   modelGatewayEnforced?: boolean;
   modelGatewayPromptCachePassthrough?: boolean;
@@ -692,6 +700,7 @@ export const organizationConfigDetailShape = z.looseObject({
   modelGatewayDisplayName: z.string().nullable().optional(),
   modelGatewayRevision: z.string().optional(),
   modelGatewayBaseUrl: z.string().nullable(),
+  modelGatewayKind: z.string().nullable().optional(),
   modelGatewayModels: z.array(modelGatewayModelShape),
   modelGatewayEnforced: z.boolean(),
   modelGatewayPromptCachePassthrough: z.boolean(),

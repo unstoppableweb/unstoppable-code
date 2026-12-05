@@ -248,11 +248,11 @@ export const SHARE_PANEL_COPY = {
   sharedWithEveryoneAt: (organization: string): string =>
     `Shared with everyone at ${organization}`,
   teamDescription: (team: string): string =>
-    `Members of ${team} can open it after signing in`,
+    `Members of ${team} can open it after logging in`,
   organizationDescription: (organization: string): string =>
-    `Everyone at ${organization} can open it after signing in`,
+    `Everyone at ${organization} can open it after logging in`,
   publicDescription:
-    'Anyone with the link can view it, even without signing in',
+    'Anyone with the link can view it, even without logging in',
   teamStatus: (team: string): string => `Members of ${team} can open this link`,
   organizationStatus: (organization: string): string =>
     `Everyone at ${organization} can open this link`,
@@ -285,7 +285,7 @@ export const SHARE_PANEL_COPY = {
   stopSharingToast: 'Sharing stopped',
   publicConfirmTitle: 'Share with anyone who has the link?',
   publicConfirmBody: (noun: string): string =>
-    `Anyone with the link can view this ${noun}, even without signing in. Check that it doesn't contain private data, such as keys, customer details or internal notes.`,
+    `Anyone with the link can view this ${noun}, even without logging in. Check that it doesn't contain private data, such as keys, customer details or internal notes.`,
   publicConfirmAction: 'Share publicly',
   publicConfirmBusy: 'Sharing…',
   applying: 'Saving…',

@@ -179,7 +179,11 @@ function ListDemo({
     () => new Set(),
   );
   return (
-    <Surface variant="inset" className="flex flex-col w-full overflow-hidden">
+    <Surface
+      variant="sunken"
+      corner="8"
+      className="flex flex-col w-full overflow-hidden"
+    >
       <SubagentsList
         tree={tree}
         selectedId={selectedId}

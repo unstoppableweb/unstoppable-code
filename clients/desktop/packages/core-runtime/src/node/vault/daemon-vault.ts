@@ -26,6 +26,7 @@ import {
   type VaultReadRepository,
 } from './repository/read-repository';
 import { openVaultStore, type VaultStore } from './repository/store';
+import type { MigrationStorage } from './repository/migration-storage';
 
 /**
  * Closed custody table; reserving a family does not move its legacy writer.
@@ -64,9 +65,25 @@ export interface DaemonVault {
   ): Promise<VaultFamilyWriter>;
   /** Trusted composition only; includes material and synchronous admission. */
   repository(): Promise<VaultRepository>;
+  /**
+   * Trusted composition only (CAN-8407): a copy slot's journal, writer and
+   * repository, for a family the composition selected; issued once.
+   */
+  migrationSlot(
+    family: DaemonVaultMigrationFamily,
+  ): Promise<DaemonVaultMigrationSlot>;
   /** Trusted composition only; throttled, prompt-free probe when no key is held. */
   probeKeyIfDue(): Promise<void>;
   dispose(): Promise<void>;
+}
+
+/** The reserved families a composition may open as copy slots. */
+export type DaemonVaultMigrationFamily = 'remote-control-device-key';
+
+export interface DaemonVaultMigrationSlot {
+  readonly storage: MigrationStorage;
+  readonly writer: VaultFamilyWriter;
+  readonly repository: VaultRepository;
 }
 
 export interface DaemonVaultOptions {
@@ -77,6 +94,8 @@ export interface DaemonVaultOptions {
   readonly loadFailure?: VaultProtectionLoadFailure | null;
   /** Trusted composition only; never an RPC grant or environment switch. */
   readonly cloudAccountSelected?: boolean;
+  /** Trusted composition only; never an RPC grant or environment switch. */
+  readonly migrationSlots?: readonly DaemonVaultMigrationFamily[];
 }
 
 export function createDaemonVault(options: DaemonVaultOptions): DaemonVault {
@@ -88,6 +107,7 @@ export function createDaemonVault(options: DaemonVaultOptions): DaemonVault {
   let disposal: Promise<void> | undefined;
   let refinement: Promise<PlatformSecretProtectionState | null> | undefined;
   const issuedWriters = new Set<string>();
+  const issuedMigrationSlots = new Set<string>();
   let last: VaultStatusGetResult = {
     protection: slots
       ? { state: 'unknown', backend: slots.backend }
@@ -311,6 +331,24 @@ export function createDaemonVault(options: DaemonVaultOptions): DaemonVault {
       const reader = await repository();
       lifetime.signal.throwIfAborted();
       return reader.repository;
+    },
+    migrationSlot: async (family): Promise<DaemonVaultMigrationSlot> => {
+      if (
+        !options.migrationSlots?.includes(family) ||
+        issuedMigrationSlots.has(family)
+      )
+        throw refused();
+      const reader = await repository();
+      lifetime.signal.throwIfAborted();
+      if (issuedMigrationSlots.has(family)) throw refused();
+      const storage = reader.openMigrationSlot(family);
+      if (!storage) throw refused();
+      issuedMigrationSlots.add(family);
+      return {
+        storage,
+        writer: reader.writer(family),
+        repository: reader.repository,
+      };
     },
     probeKeyIfDue: async (): Promise<void> => {
       const reader = await repository();

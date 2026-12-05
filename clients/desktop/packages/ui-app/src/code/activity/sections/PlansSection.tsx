@@ -105,7 +105,7 @@ function PlanCard({
   }
   return (
     <Surface
-      variant="group"
+      variant="subtle"
       interactive
       padding="compact"
       className="group/plan relative w-full"

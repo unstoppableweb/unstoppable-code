@@ -400,11 +400,11 @@ function PendingSignInRow({
                 {pending.message}
               </span>
             ) : (
-              'Sign-in failed.'
+              'Login failed.'
             )}
           </ErrorText>
         ) : (
-          'Finish signing in with your browser.'
+          'Finish logging in with your browser.'
         )
       }
       control={
@@ -422,7 +422,7 @@ function PendingSignInRow({
                 }).catch((caught: unknown) =>
                   onError(
                     extractIpcErrorMessage(caught) ||
-                      'Sign-in did not start. Try again.',
+                      'Login did not start. Try again.',
                   ),
                 );
               }}
@@ -467,7 +467,7 @@ function PendingSignInRow({
   );
 }
 
-const ADD_ACCOUNT_MENU_LABEL = 'Sign in with';
+const ADD_ACCOUNT_MENU_LABEL = 'Log in with';
 
 /**
  * "Add an account" for the proxy on this device: signs in through the
@@ -495,7 +495,7 @@ export function AccountProxyAddAccount({
               {error}
             </ErrorText>
           ) : running ? (
-            'Sign in through the proxy so agents on this device can use it.'
+            'Log in through the proxy so agents on this device can use it.'
           ) : (
             'Start the proxy to add an account.'
           )
@@ -535,7 +535,7 @@ export function AccountProxyAddAccount({
                         (caught: unknown) =>
                           setError(
                             extractIpcErrorMessage(caught) ||
-                              'Sign-in did not start. Try again.',
+                              'Login did not start. Try again.',
                           ),
                       );
                     }}

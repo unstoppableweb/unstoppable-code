@@ -65,7 +65,7 @@ export function sharedContainerBlockReasonCopy(
     case 'git-credentials-missing':
       return {
         title: 'Git credentials are missing',
-        detail: `${brandText.appName} could not find credentials for this repository. Sign in to GitHub in Settings, then re-check access.`,
+        detail: `${brandText.appName} could not find credentials for this repository. Log in to GitHub in Settings, then re-check access.`,
       };
     default:
       return assertNever(reason);

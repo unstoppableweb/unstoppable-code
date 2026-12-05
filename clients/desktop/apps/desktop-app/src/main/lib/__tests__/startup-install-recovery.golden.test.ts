@@ -100,6 +100,8 @@ jest.mock('../paths', () => ({
     `${mockState.root}/pipeline-data/${id}/assets.json`,
   getWorkspacesRootDir: (): string => `${mockState.root}/workspaces`,
   getAppWorkspacesRootDir: (): string => `${mockState.root}/app-workspaces`,
+  getWorkflowAssistantChatsDir: (): string =>
+    `${mockState.root}/workflow-assistant-chats-v1`,
 }));
 jest.mock('../main-process-logging', () => ({
   logMainProcessWarn: (message: string): void => {

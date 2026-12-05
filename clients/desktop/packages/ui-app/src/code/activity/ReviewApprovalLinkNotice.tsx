@@ -73,7 +73,7 @@ function noticeCopy(
       }
     : {
         title: 'Link GitHub to get review approvals',
-        body: `${organizationName ?? 'Your organization'} approves pull requests when your review passes, using the GitHub account you link in ${brandName}. Your local sign-in isn't shared.`,
+        body: `${organizationName ?? 'Your organization'} approves pull requests when your review passes, using the GitHub account you link in ${brandName}. Your local login isn't shared.`,
       };
 }
 

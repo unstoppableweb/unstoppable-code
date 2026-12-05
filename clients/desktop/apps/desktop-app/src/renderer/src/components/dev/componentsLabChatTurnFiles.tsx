@@ -43,7 +43,7 @@ function Frame({
 }): JSX.Element {
   return (
     <div className="max-w-full" style={width ? { width } : { width: '100%' }}>
-      <Surface variant="inset" className="overflow-hidden">
+      <Surface variant="sunken" corner="8" className="overflow-hidden">
         <div className="p-1">{children}</div>
       </Surface>
     </div>
@@ -160,7 +160,8 @@ export function TurnFileChipSpecimen(): JSX.Element {
       <SpecimenPanel title="Summary presentation" hint="One file in a header">
         <SpecimenCell label="Created" wide>
           <Surface
-            variant="inset"
+            variant="sunken"
+            corner="8"
             padding="compact"
             className="flex items-center w-full"
           >
@@ -169,7 +170,8 @@ export function TurnFileChipSpecimen(): JSX.Element {
         </SpecimenCell>
         <SpecimenCell label="Creating" wide>
           <Surface
-            variant="inset"
+            variant="sunken"
+            corner="8"
             padding="compact"
             className="flex items-center w-full"
           >

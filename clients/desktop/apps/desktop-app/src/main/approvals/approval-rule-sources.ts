@@ -175,30 +175,8 @@ export async function protectedApprovalFileWritePaths(
   const migrationsPath = getMigrationsFilePath();
   const chatState = await chatStateProtectedEntries();
   const paths = await Promise.all([
-    resolveExistingAncestorPath(
-      getWorkspaceApprovalsFilePath(workspaceId),
-      basePath,
-    ),
-    resolveExistingAncestorPath(preferencesPath, basePath),
-    resolveExistingAncestorPath(
-      createPreferencesLastGoodPath(preferencesPath),
-      basePath,
-    ),
-    resolveExistingAncestorPath(
-      createPreferencesGenerationPath(preferencesPath),
-      basePath,
-    ),
-    resolveExistingAncestorPath(
-      join(dirname(preferencesPath), PREFERENCE_OUTBOX_FILE_NAME),
-      basePath,
-    ),
-    resolveExistingAncestorPath(migrationsPath, basePath),
-    resolveExistingAncestorPath(
-      createMigrationsLastGoodPath(migrationsPath),
-      basePath,
-    ),
-    ...[dirname(ownerRecords), ownerRecords, dirname(backups), backups].map(
-      (folder) => resolveExistingAncestorPath(folder, basePath),
+    ...protectedApprovalFileWriteOriginals(workspaceId).map((path) =>
+      protectedNamePath(path, basePath),
     ),
     // The folder, not the glob: a file literally named like the glob must not
     // redirect the pattern through a symlink.
@@ -238,26 +216,72 @@ export async function protectedApprovalFileWritePaths(
  * The workspace's own `CLAUDE.md` and its `AGENTS.md` alias, which the app
  * saves under its own lock and ownership check (CAN-4735): an agent asks
  * before writing them, but reads and searches them freely. Each is named
- * under its resolved folder, which a save keeps when it replaces a link, and
- * as the file a link there points to now. A repository's `CLAUDE.md` is
- * another path and stays unprotected.
+ * under its resolved folder, which a save keeps when it replaces a link. A
+ * repository's `CLAUDE.md` is another path and stays unprotected.
  */
 export async function protectedApprovalWriteOnlyPaths(
   workspaceId: string,
   basePath: string,
 ): Promise<string[]> {
   const paths = await Promise.all(
-    [
-      getWorkspaceClaudeMdPath(workspaceId),
-      join(getWorkspaceDir(workspaceId), 'AGENTS.md'),
-    ].flatMap((path) => [
-      resolveExistingAncestorPath(dirname(path), basePath).then((folder) =>
-        folder === undefined ? undefined : join(folder, basename(path)),
-      ),
-      resolveExistingAncestorPath(path, basePath),
-    ]),
+    protectedApprovalWriteOnlyOriginals(workspaceId).map((path) =>
+      protectedNamePath(path, basePath),
+    ),
   );
   return Array.from(
     new Set(paths.filter((path): path is string => path !== undefined)),
+  );
+}
+
+/**
+ * The protected approval policy files by their own paths, which the approval
+ * session follows on every check (CAN-8920): where each points now, and its
+ * name under the folder it sits in now, so a link at the file or at a parent
+ * folder can be made or pointed elsewhere mid-session.
+ */
+export function protectedApprovalFileWriteOriginals(
+  workspaceId: string,
+): string[] {
+  const preferencesPath = preferencesReadPaths.document();
+  const ownerRecords = preferencesReadPaths.ownerRecords();
+  const backups = preferencesReadPaths.backups();
+  const migrationsPath = getMigrationsFilePath();
+  return [
+    getWorkspaceApprovalsFilePath(workspaceId),
+    preferencesPath,
+    createPreferencesLastGoodPath(preferencesPath),
+    createPreferencesGenerationPath(preferencesPath),
+    join(dirname(preferencesPath), PREFERENCE_OUTBOX_FILE_NAME),
+    migrationsPath,
+    createMigrationsLastGoodPath(migrationsPath),
+    dirname(ownerRecords),
+    ownerRecords,
+    dirname(backups),
+    backups,
+  ];
+}
+
+/** The workspace's `CLAUDE.md` and `AGENTS.md` by their own paths, as above. */
+export function protectedApprovalWriteOnlyOriginals(
+  workspaceId: string,
+): string[] {
+  return [
+    getWorkspaceClaudeMdPath(workspaceId),
+    join(getWorkspaceDir(workspaceId), 'AGENTS.md'),
+  ];
+}
+
+/**
+ * A protected file by its name in its folder as resolved at the session's
+ * start. It stays protected for the session, since a running provider reads
+ * the workspace's `CLAUDE.md` from the folder it was started in; the approval
+ * session adds where it points whenever it is a link (CAN-8920).
+ */
+function protectedNamePath(
+  path: string,
+  basePath: string,
+): Promise<string | undefined> {
+  return resolveExistingAncestorPath(dirname(path), basePath).then((folder) =>
+    folder === undefined ? undefined : join(folder, basename(path)),
   );
 }

@@ -1435,7 +1435,7 @@ function SkillEditorBody({
           />
         )
       ) : (
-        <Surface variant="group">
+        <Surface variant="subtle">
           <p className="px-3 py-2 text-xs fg-secondary">
             This file cannot be edited here. It is kept unchanged when the skill
             is saved.
@@ -1513,7 +1513,7 @@ function SkillEditorBody({
         </Button>
 
         {state.showAdvanced && (
-          <Surface gap="inline" variant="group" padding="compact" className="">
+          <Surface gap="inline" variant="subtle" padding="compact" className="">
             <div className="flex flex-col gap-2">
               <p className="text-xs fg-secondary">
                 Extra YAML frontmatter keys. <code>name</code> and{' '}

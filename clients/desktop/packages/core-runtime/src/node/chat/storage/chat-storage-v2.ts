@@ -6,7 +6,6 @@ import {
   lstat,
   mkdir,
   open,
-  readFile,
   readdir,
   realpath,
   rename,
@@ -63,6 +62,8 @@ import {
   loadStreamCatalog,
   loadStreamRegistry,
   parseStreamDescriptor,
+  readStreamMetadata,
+  streamMetadataSealing,
   streamDescriptorAnswerReferences,
   streamRegistryPaths,
   validateStreamClosure,
@@ -88,7 +89,15 @@ import {
   recordChatStorageIndexSerializations,
 } from '../chat-storage-activity';
 import { fsyncDirectory } from './directory-sync';
-import { writeJsonValuesCooperatively } from './cooperative-json';
+import {
+  chatIndexRecord,
+  chatManifestRecord,
+  chatScopeSealing,
+  readChatScopeRecordText,
+  writeChatScopeRecordValues,
+  type ChatScopeRecord,
+  type ChatScopeSealing,
+} from './chat-scope-file-codec';
 import { classifyError } from '@canopy/protocol/app-errors/classification';
 import { isErrnoException, isRecord } from '../../type-guards';
 
@@ -331,12 +340,18 @@ const migrationTails = new Map<string, Promise<void>>();
 /** The legacy family files a version 2 store was migrated from. */
 const LEGACY_SOURCES_FILE = 'legacy-sources.json';
 
-async function writeJson(path: string, value: unknown): Promise<void> {
+async function writeJson(
+  record: ChatScopeRecord,
+  path: string,
+  value: unknown,
+): Promise<void> {
   const temporary = `${path}.${randomUUID()}.tmp`;
   await mkdir(dirname(path), { recursive: true });
   let renamed = false;
   try {
-    await writeJsonValuesCooperatively(temporary, [value], { pretty: false });
+    await writeChatScopeRecordValues(record, temporary, [value], {
+      pretty: false,
+    });
     await rename(temporary, path);
     renamed = true;
     recordChatStorageAtomicReplacement(path);
@@ -518,7 +533,7 @@ async function verifyChildStreamRows(
     for (const entry of registry?.entries ?? []) {
       const paths = streamRegistryPaths(root, parentChatId, entry.streamKey);
       const descriptor = parseStreamDescriptor(
-        await readFile(paths.descriptor),
+        await readStreamMetadata(root, paths.descriptor),
       );
       for (const candidate of streamDescriptorAnswerReferences(descriptor)) {
         const reference = PersistedToolOutputReferenceSchema.parse(candidate);
@@ -529,7 +544,11 @@ async function verifyChildStreamRows(
         delegationTranscriptPaths(root, entry.target),
         artifacts,
         undefined,
-        { readOnly: true, childMode: true },
+        {
+          readOnly: true,
+          childMode: true,
+          sealing: streamMetadataSealing(root),
+        },
       );
       const verifyRow = async (row: PersistedChatMessage): Promise<void> => {
         for await (const reference of artifacts.referenceClosure(
@@ -540,7 +559,10 @@ async function verifyChildStreamRows(
           await visit(reference, parentChatId);
         }
       };
-      for await (const row of readCompleteTranscriptMessages(paths.log))
+      for await (const row of readCompleteTranscriptMessages(
+        paths.log,
+        child.rowCodec(entry.streamKey),
+      ))
         await verifyRow(row);
       for (const row of await child.activeMessages(entry.streamKey))
         await verifyRow(row);
@@ -552,11 +574,15 @@ async function reachableToolOutputPaths(
   directory: string,
   indexes: { live: ChatLiveIndex; archive: ChatArchiveIndex },
   format: 'v1' | 'v2' | 'v3' | 'v4',
+  sealing: ChatScopeSealing,
 ): Promise<Set<string>> {
   const root = join(directory, 'transcripts');
-  const transcript = new ChatTranscriptLog(root, undefined, { readOnly: true });
+  const transcript = new ChatTranscriptLog(root, undefined, {
+    readOnly: true,
+    sealing,
+  });
   const paths = new Set<string>();
-  const artifacts = new ChatTranscriptArtifacts(root, true);
+  const artifacts = new ChatTranscriptArtifacts(root, true, { sealing });
   const addReference = (
     reference: PersistedToolOutputReference,
     chatId: string,
@@ -658,6 +684,8 @@ export class ChatStorageV2 {
   public readonly manifestPath: string;
   private readonly legacyPaths: readonly string[];
   public readonly maxManifestVersion: 3 | 4;
+  /** Whether this scope's records are sealed; see chat-scope-file-codec. */
+  public readonly sealing: ChatScopeSealing;
   private committedSummary?: {
     identities: readonly string[];
     summary: ChatIndexSummary;
@@ -671,6 +699,7 @@ export class ChatStorageV2 {
   ) {
     this.maxManifestVersion = options.maxManifestVersion ?? 4;
     assertTranscriptIdentity(scopeId);
+    this.sealing = chatScopeSealing(workspaceRoot, scopeId);
     this.directory = join(workspaceRoot, 'chat-storage-v2', scopeId);
     this.manifestPath = join(
       workspaceRoot,
@@ -729,7 +758,12 @@ export class ChatStorageV2 {
   > {
     let parsed: unknown;
     try {
-      parsed = JSON.parse(await readFile(this.manifestPath, 'utf8'));
+      parsed = JSON.parse(
+        await readChatScopeRecordText(
+          chatManifestRecord(this.sealing),
+          this.manifestPath,
+        ),
+      );
     } catch (error) {
       if (isErrnoException(error) && error.code === 'ENOENT') return undefined;
       throw error;
@@ -777,11 +811,23 @@ export class ChatStorageV2 {
   }
 
   private async prepareStorageRoots(): Promise<void> {
-    await mkdir(dirname(this.directory), { recursive: true });
+    const created = await mkdir(dirname(this.directory), { recursive: true });
     await mkdir(dirname(this.manifestPath), { recursive: true });
     // Sync their containing directory, not only files inside the namespaces.
     // Repeat on retry: existence does not prove a prior mkdir was durable.
     await fsyncDirectory(dirname(dirname(this.directory)));
+    // A root this call created, such as the workflow assistant root on its
+    // first scope, also needs its entry made durable in its parent, as does
+    // every directory created above it.
+    if (created !== undefined && created !== dirname(this.directory))
+      for (let dir = this.workspaceRoot; ; dir = dirname(dir)) {
+        await fsyncDirectory(dirname(dir));
+        if (dir === created || dirname(dir) === dir) break;
+      }
+    // A retry after a failed sync finds the sealed root already there, so a
+    // sealed scope syncs the root's entry in its parent every time.
+    else if (this.sealing.sealed)
+      await fsyncDirectory(dirname(this.workspaceRoot));
   }
 
   /**
@@ -948,7 +994,14 @@ export class ChatStorageV2 {
         identity = undefined;
       }
       identities.push(identity);
-      parsed.push(JSON.parse(await readFile(path, 'utf8')));
+      parsed.push(
+        JSON.parse(
+          await readChatScopeRecordText(
+            chatIndexRecord(this.sealing, name),
+            path,
+          ),
+        ),
+      );
     }
     const [live, archive, recovery] = parsed;
     recordChatStorageIndexParses(3);
@@ -1021,7 +1074,11 @@ export class ChatStorageV2 {
     const migrationId = randomUUID();
     const staging = `${this.directory}.staging-${migrationId}`;
     await mkdir(join(staging, 'transcripts'), { recursive: true });
-    const transcript = new ChatTranscriptLog(join(staging, 'transcripts'));
+    const transcript = new ChatTranscriptLog(
+      join(staging, 'transcripts'),
+      undefined,
+      { sealing: this.sealing },
+    );
     const live: ChatLiveIndex = {
       ...source.index,
       version: 2,
@@ -1062,15 +1119,19 @@ export class ChatStorageV2 {
         await fsyncDirectory(directory);
       }
       if (source.consumedSources)
-        await writeJson(join(staging, LEGACY_SOURCES_FILE), {
-          version: 1,
-          consumed: await Promise.all(
-            source.consumedSources.map(async (path) => ({
-              path: relativeTo(this.workspaceRoot, path),
-              ...(await hashFile(path)),
-            })),
-          ),
-        });
+        await writeJson(
+          chatIndexRecord(this.sealing, LEGACY_SOURCES_FILE),
+          join(staging, LEGACY_SOURCES_FILE),
+          {
+            version: 1,
+            consumed: await Promise.all(
+              source.consumedSources.map(async (path) => ({
+                path: relativeTo(this.workspaceRoot, path),
+                ...(await hashFile(path)),
+              })),
+            ),
+          },
+        );
       for await (const chat of source.chats) {
         const id = chat.metadata.id;
         assertTranscriptIdentity(id);
@@ -1117,11 +1178,24 @@ export class ChatStorageV2 {
           .update('\n');
       }
       const sourceDigest = digest.digest('hex');
-      await writeJson(join(staging, 'live-index.json'), live);
-      await writeJson(join(staging, 'archive-index.json'), archive);
-      await writeJson(join(staging, 'recovery-index.json'), recovery);
+      await writeJson(
+        chatIndexRecord(this.sealing, 'live-index.json'),
+        join(staging, 'live-index.json'),
+        live,
+      );
+      await writeJson(
+        chatIndexRecord(this.sealing, 'archive-index.json'),
+        join(staging, 'archive-index.json'),
+        archive,
+      );
+      await writeJson(
+        chatIndexRecord(this.sealing, 'recovery-index.json'),
+        join(staging, 'recovery-index.json'),
+        recovery,
+      );
       recordChatStorageIndexSerializations(3);
-      await writeJsonValuesCooperatively(
+      await writeChatScopeRecordValues(
+        chatIndexRecord(this.sealing, 'metadata-journal.jsonl'),
         join(staging, 'metadata-journal.jsonl'),
         [],
         { pretty: false },
@@ -1151,7 +1225,11 @@ export class ChatStorageV2 {
         sourceDigest,
         cleanupComplete: false,
       };
-      await writeJson(this.manifestPath, manifest);
+      await writeJson(
+        chatManifestRecord(this.sealing),
+        this.manifestPath,
+        manifest,
+      );
       await checkpoint('manifest');
       await this.validate(this.directory, sourceDigest);
       if (retainLegacy) await this.markValidated(manifest);
@@ -1183,6 +1261,15 @@ export class ChatStorageV2 {
         // only once checkpointed (the repository flushes it under the scope
         // lease first), without its journal; a journaled destination would
         // lose its journal. Format-4 sources retain checkpointed format 4.
+        // A sealed record authenticates its scope id, so a byte copy only
+        // opens under the same id, and a copy never crosses between sealed
+        // and plaintext storage.
+        if (
+          (this.sealing.sealed || destination.sealing.sealed) &&
+          (this.sealing.sealed !== destination.sealing.sealed ||
+            this.scopeId !== destination.scopeId)
+        )
+          throw new Error('A workflow chat scope is only copied to its own id');
         if (await destination.journalFile()) throw ChatStorageV2.newerFormat();
         if (
           (await this.journalFile()) &&
@@ -1222,6 +1309,7 @@ export class ChatStorageV2 {
             this.directory,
             indexes,
             sourceFormat,
+            this.sealing,
           );
           const includeCapturePath = capturePathPredicate(
             reachableArtifacts,
@@ -1287,9 +1375,9 @@ export class ChatStorageV2 {
           }
           if (
             (
-              await readFile(
+              await readChatScopeRecordText(
+                chatIndexRecord(this.sealing, 'metadata-journal.jsonl'),
                 join(this.directory, 'metadata-journal.jsonl'),
-                'utf8',
               )
             ).trim()
           )
@@ -1315,12 +1403,18 @@ export class ChatStorageV2 {
               throw new Error('Chat capture source changed during copy');
             if (updateMetadata) {
               if (sourceFormat !== 'v4') updateMetadata(indexes);
-              await writeJson(join(staging, 'live-index.json'), indexes.live);
               await writeJson(
+                chatIndexRecord(destination.sealing, 'live-index.json'),
+                join(staging, 'live-index.json'),
+                indexes.live,
+              );
+              await writeJson(
+                chatIndexRecord(destination.sealing, 'archive-index.json'),
                 join(staging, 'archive-index.json'),
                 indexes.archive,
               );
               await writeJson(
+                chatIndexRecord(destination.sealing, 'recovery-index.json'),
                 join(staging, 'recovery-index.json'),
                 indexes.recovery,
               );
@@ -1364,6 +1458,7 @@ export class ChatStorageV2 {
               cleanupComplete: true,
             };
             await writeJson(
+              chatManifestRecord(destination.sealing),
               destination.manifestPath,
               sourceFormat === 'v4'
                 ? ({ version: 4, ...copied } satisfies Format4StorageManifest)
@@ -1438,7 +1533,7 @@ export class ChatStorageV2 {
     const transcript = new ChatTranscriptLog(
       join(directory, 'transcripts'),
       undefined,
-      { readOnly: true },
+      { readOnly: true, sealing: this.sealing },
     );
     for (const tab of [
       ...indexes.live.tabs,
@@ -1522,7 +1617,11 @@ export class ChatStorageV2 {
       )
         throw new Error('Legacy recovery evidence failed integrity validation');
     }
-    const transcript = new ChatTranscriptLog(join(directory, 'transcripts'));
+    const transcript = new ChatTranscriptLog(
+      join(directory, 'transcripts'),
+      undefined,
+      { sealing: this.sealing },
+    );
     const digest = createHash('sha256');
     digest.update(JSON.stringify(this.metadata(indexes)));
     for (const tab of [
@@ -1590,7 +1689,10 @@ export class ChatStorageV2 {
 
   private async markValidated(manifest: StorageManifest): Promise<void> {
     if (manifest.cleanupComplete) return;
-    await writeJson(this.manifestPath, { ...manifest, cleanupComplete: true });
+    await writeJson(chatManifestRecord(this.sealing), this.manifestPath, {
+      ...manifest,
+      cleanupComplete: true,
+    });
   }
 
   /**
@@ -1602,7 +1704,10 @@ export class ChatStorageV2 {
   private async cleanup(manifest: StorageManifest): Promise<void> {
     if (manifest.cleanupComplete) return;
     await this.removeLegacyFiles();
-    await writeJson(this.manifestPath, { ...manifest, cleanupComplete: true });
+    await writeJson(chatManifestRecord(this.sealing), this.manifestPath, {
+      ...manifest,
+      cleanupComplete: true,
+    });
   }
 
   /**
@@ -1749,7 +1854,10 @@ export class ChatStorageV2 {
     let parsed: unknown;
     try {
       parsed = JSON.parse(
-        await readFile(join(this.directory, LEGACY_SOURCES_FILE), 'utf8'),
+        await readChatScopeRecordText(
+          chatIndexRecord(this.sealing, LEGACY_SOURCES_FILE),
+          join(this.directory, LEGACY_SOURCES_FILE),
+        ),
       );
     } catch (error) {
       if (isMissing(error)) return undefined;
@@ -1803,7 +1911,10 @@ export class ChatStorageV2 {
     }
     try {
       const recovery: unknown = JSON.parse(
-        await readFile(join(this.directory, 'recovery-index.json'), 'utf8'),
+        await readChatScopeRecordText(
+          chatIndexRecord(this.sealing, 'recovery-index.json'),
+          join(this.directory, 'recovery-index.json'),
+        ),
       );
       if (isRecord(recovery)) add(recovery.legacyEvidence);
     } catch {

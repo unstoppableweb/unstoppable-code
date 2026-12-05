@@ -233,7 +233,7 @@ export const desktopInstalledItemsPort: AgentInstalledItemsPort<CanopyInjectedTo
             title: 'Uninstall installed item',
             description:
               request.target.kind === 'account-mcp'
-                ? 'Remove this account connection and its sign-in for the account.'
+                ? 'Remove this account connection and its login for the account.'
                 : request.target.kind === 'mcp-server'
                   ? 'Remove this device server, all its configurations and their sign-ins.'
                   : 'Remove this installed item and its saved selections.',

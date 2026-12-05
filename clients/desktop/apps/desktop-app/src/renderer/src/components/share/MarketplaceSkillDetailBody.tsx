@@ -255,7 +255,7 @@ export function MarketplaceSkillDetailBody({
         )}
         {snapshot?.entity === 'plugin' && (
           <Surface
-            variant="group"
+            variant="subtle"
             padding="default"
             gap="item"
             data-testid="deep-link-plugin-summary"
@@ -407,7 +407,8 @@ function PackageReview({
     <Surface
       as="section"
       gap="item"
-      variant="inset"
+      variant="sunken"
+      corner="8"
       data-testid="deep-link-share-package-summary"
     >
       <div className="flex flex-col gap-3 px-3 py-2.5">

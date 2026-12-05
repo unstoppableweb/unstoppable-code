@@ -116,7 +116,7 @@ function ProviderAccountRow({
     ? 'Signed in'
     : authStatus === null && provider.authState !== 'unauthenticated'
       ? 'Checking account…'
-      : 'Sign in to see usage';
+      : 'Log in to see usage';
 
   const handleCloseLoginModal = useCallback((): void => {
     setLoginOpen(false);
@@ -142,7 +142,7 @@ function ProviderAccountRow({
           disabled={authStatus === null && provider.authState === 'unknown'}
           data-testid={`usage-provider-${provider.provider}-connect`}
         >
-          {authenticated ? 'Change account' : 'Sign in'}
+          {authenticated ? 'Change account' : 'Log in'}
         </Button>
       </ProviderUsageAccountRow>
       {loginOpen && (
@@ -170,7 +170,7 @@ function ManagedAccountRow({ provider }: ManagedAccountRowProps): JSX.Element {
     provider.authState === 'authenticated'
       ? 'Signed in'
       : provider.authState === 'unauthenticated'
-        ? 'Sign in to see usage'
+        ? 'Log in to see usage'
         : 'Checking account…';
 
   const label = getModelCatalogProviderLabel(provider.provider);

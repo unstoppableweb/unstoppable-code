@@ -134,9 +134,9 @@ function missingTokenError(source: GitHubPermissionSource): string {
     return 'No personal access token configured. Add one in Settings.';
   }
   if (source === 'oauth') {
-    return 'gh CLI is not signed in. Click Sign in above to authenticate.';
+    return 'gh CLI is not signed in. Click Log in above to authenticate.';
   }
-  return 'No GitHub token found. Add a personal access token in Settings or sign in with `gh auth login`.';
+  return 'No GitHub token found. Add a personal access token in Settings or log in with `gh auth login`.';
 }
 
 /**
@@ -191,7 +191,7 @@ export async function probeGitHubPermissions(
           'The stored personal access token was rejected (401). Replace it with a valid token.';
       } else if (source === 'oauth') {
         rejectionMessage =
-          'The gh CLI token was rejected (401). Re-run the OAuth sign-in.';
+          'The gh CLI token was rejected (401). Re-run the OAuth login.';
       } else {
         rejectionMessage =
           'GitHub token was rejected (401). Replace it with a valid token.';

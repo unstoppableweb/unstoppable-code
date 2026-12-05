@@ -174,9 +174,9 @@ export const CLOUD_SCHEDULE_MESSAGES = {
     "An agent can't change a schedule that runs in the cloud yet. Change it on its Workflow page.",
   review: 'Review the shared workflow before moving this schedule.',
   running: 'This schedule is running. Move it after the run finishes.',
-  signedOut: 'Sign in to move schedules to the cloud.',
+  signedOut: 'Log in to move schedules to the cloud.',
   otherAccount:
-    'This schedule belongs to another cloud account. Sign in to that account to change it.',
+    'This schedule belongs to another cloud account. Log in to that account to change it.',
   workflowMissing: "Couldn't read this workflow to move it to the cloud.",
   pending:
     "Couldn't confirm the move with the cloud. The schedule is paused here until you move it again.",

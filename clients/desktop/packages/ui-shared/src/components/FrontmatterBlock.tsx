@@ -43,7 +43,7 @@ export function FrontmatterBlock({
 
   return (
     <Surface
-      variant="group"
+      variant="subtle"
       padding="default"
       data-selectable
       className={className}

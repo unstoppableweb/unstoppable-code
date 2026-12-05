@@ -1,14 +1,29 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { mkdir, readFile, rename } from 'node:fs/promises';
 import { dirname } from 'node:path';
-import { APP_ADVISOR_PROJECT_ID } from '@canopy/protocol/chat-targets';
+import {
+  APP_ADVISOR_BOT_ID,
+  APP_ADVISOR_PROJECT_ID,
+  BOT_PRIMARY_SCOPE_ID,
+} from '@canopy/protocol/chat-targets';
 import { CLIENT_FEATURE_FLAGS } from '@canopy/protocol/feature-flags';
 import {
+  MESSAGING_CHANNEL_FLAG_KEYS,
+  MESSAGING_CHANNEL_IDS,
+  MESSAGING_CHANNELS,
+  isMessagingChannelId,
+  messagingChannelListening,
+  type MessagingChannelId,
+} from '@canopy/protocol/messaging-channels';
+import {
   SLACK_THREAD_JUST_CLOSED_REFUSAL,
+  SLACK_THREAD_PRIMARY_UNAVAILABLE_REFUSAL,
   SLACK_THREAD_REMOVED_REFUSAL,
   SLACK_THREAD_TOO_LONG_REFUSAL,
   type HostedSlackTurnStatus,
+  type HostedSlackTurnWatchers,
 } from '@canopy/protocol/remote-control/channels';
+import { isRootUserTurnBoundary } from '@canopy/agent-transcript/lib/turn-boundary';
 import type {
   ChatCommand,
   ChatCommandRequest,
@@ -25,13 +40,18 @@ import {
   listWorkEntryIds,
 } from '../../lib/cowork-work-entries';
 import { resolveBotChatStartSelection } from '../../agents/agent-default-model';
-import { getAppAdvisorSlackConversationsFilePath } from '../../lib/paths';
+import {
+  getAppAdvisorMessagingConversationsFilePath,
+  getAppAdvisorSlackConversationsFilePath,
+} from '../../lib/paths';
 import { logMainProcessWarn } from '../../lib/main-process-logging';
 import { getFeatureFlagService } from '../../feature-flags';
 import { readPreferencesFile } from '../../lib/preferences-store';
+import { allowsAutomaticCall } from '../../local-only/policy';
 import type {
   HostedChatAttribution,
   HostedOrchestratorDeps,
+  HostedSlackRequestsState,
   HostedSlackTabOutcome,
 } from './hosted-chat-dispatch';
 import {
@@ -40,17 +60,17 @@ import {
 } from './remote-chat-create';
 
 /**
- * The Orchestrator's Slack conversations entry and its tabs (CAN-7604). This
- * computer owns the entry: it creates it on the first Slack send, reuses it,
- * and creates a new one (under a new ID) when the person deleted it. Each
- * person's mentions in one Slack thread are one tab, named by the caller's
- * chat ID (derived from the thread and the sender); a closed tab is restored
- * under the same ID, so that person's thread never gets a second tab. The ID
- * is opaque here: two people in one thread are two tabs, like any other two.
+ * The Orchestrator's conversations entries and their tabs, one entry per
+ * messaging channel (CAN-7604 for Slack, CAN-9004 for every channel). This
+ * computer owns each entry: it creates it on the channel's first send,
+ * reuses it, and creates a new one (under a new ID) when the person deleted
+ * it. Each person's messages in one conversation are one tab, named by the
+ * caller's chat ID (derived on the web from the conversation and the
+ * sender); a closed tab is restored under the same ID, so that person's
+ * conversation never gets a second tab. The ID is opaque here: two people in
+ * one conversation are two tabs, like any other two.
+ * With Bots enabled, new Slack threads open beside the Primary (CAN-9023).
  */
-
-/** The entry's title, as the sidebar shows it. */
-export const SLACK_CONVERSATIONS_TITLE = 'Slack conversations';
 
 /**
  * Entry IDs kept for reads of older threads. A Slack session can't read a
@@ -69,57 +89,164 @@ const MAX_RECORDED_CHATS = 2000;
 /** Older transcript pages read to find a resent message in a closed tab. */
 const MAX_CLOSED_TAB_PAGES = 40;
 
+/** The turn window a Slack turn's watcher facts are read for. */
+export interface SlackWatcherFactsRequest {
+  readonly projectId: string;
+  readonly worktreeId: string;
+  readonly chatId: string;
+  /** The turn's prompt time, in epoch milliseconds. */
+  readonly from: number;
+  /** The next root prompt's time; absent while no later prompt exists. */
+  readonly to?: number;
+}
+
 export interface HostedOrchestratorChatReads {
   getState(request: ChatGetStateRequest): Promise<ChatStateSnapshot>;
   transcriptPage(request: ChatTranscriptPageRequest): Promise<TranscriptPage>;
+  /**
+   * What the stored watchers say about a Slack tab (slack work tracking).
+   * Read-only; a reader without it reports no watcher facts.
+   */
+  watcherFacts?(
+    request: SlackWatcherFactsRequest,
+  ): Promise<HostedSlackTurnWatchers>;
 }
 
-interface SlackConversationsRecord {
-  readonly version: 1;
-  /** The entry Slack sends land in now. */
+/**
+ * Whether this computer may push thread-update wakes to the web (slack work
+ * tracking): the Slack requests flag is on and the build allows the call.
+ * Watcher facts are reported only then, so a computer that can't wake the
+ * web keeps the result path that polls.
+ */
+export function slackThreadUpdatesWakeAllowed(): boolean {
+  return (
+    getFeatureFlagService().isEnabled(
+      CLIENT_FEATURE_FLAGS.canopyDesktopSlackOrchestratorRequests.key,
+    ) && allowsAutomaticCall('slack.thread-updates-wake')
+  );
+}
+
+/**
+ * One channel's conversations entry and the chats it sent to. Slack's lives
+ * at the top level of `slack-conversations.json`, as it shipped (CAN-7604).
+ * Every later channel's lives in `messaging-conversations.json` (CAN-9039),
+ * a file no desktop released before it reads or writes: those desktops
+ * rewrite the Slack file from the fields they know, so a later channel's
+ * part kept there would be lost on their next Slack send.
+ */
+interface ChannelConversations {
+  /** The entry the channel's sends land in now. */
   readonly entryId: string | null;
   /**
    * An entry being created. Set before the create, so a restart midway
    * finishes it instead of leaving a second entry.
    */
   readonly pendingEntryId?: string;
-  /** Every entry ID the Slack conversations entry has had, oldest first. */
+  /** Every entry ID the channel's conversations entry has had, oldest first. */
   readonly entryIds: readonly string[];
-  /** Each chat Slack sent to and the entry it last sent to, oldest first. */
-  readonly chats: readonly SlackChat[];
+  /** Each chat and its entry, oldest first; Slack may also use the Primary scope. */
+  readonly chats: readonly ConversationChat[];
 }
 
-interface SlackChat {
+/** A channel that came after Slack and keeps its record in its own file. */
+type LaterChannel = Exclude<MessagingChannelId, 'slack'>;
+
+function isLaterChannel(value: string): value is LaterChannel {
+  return isMessagingChannelId(value) && value !== 'slack';
+}
+
+/**
+ * `slack-conversations.json`: Slack's record, at version 1 for good. A
+ * desktop released before CAN-9039 sets aside a file of any other version,
+ * and Slack's conversations with it. Every other top-level key, such as the
+ * `channels` a CAN-9004 build kept here, is written back as read and never
+ * used. Storage namespace `app_advisor_slack_conversations`, unchanged.
+ */
+interface SlackRecord extends ChannelConversations {
+  readonly rest: Readonly<Record<string, unknown>>;
+}
+
+/**
+ * The version of `messaging-conversations.json` this desktop reads and
+ * writes (storage namespace `app_advisor_messaging_conversations`). A later
+ * desktop that changes what a channel's part means raises it. This desktop
+ * never reads, writes or sets aside a file of a higher version: every later
+ * channel then refuses its sends and reads on this computer until it is
+ * updated ({@link laterRecordServes}).
+ */
+const LATER_RECORD_VERSION = 1;
+
+/** `messaging-conversations.json` at {@link LATER_RECORD_VERSION}. */
+interface LaterRecord {
+  readonly channels: Partial<Record<LaterChannel, ChannelConversations>>;
+  /** Channels this desktop doesn't know, written back as read. */
+  readonly otherChannels: Readonly<Record<string, unknown>>;
+  /** Every other top-level key, written back as read. */
+  readonly rest: Readonly<Record<string, unknown>>;
+}
+
+/** A later channels' file this desktop must leave alone. */
+interface NewerRecord {
+  readonly newer: number;
+}
+
+interface UnreadableRecord {
+  readonly unreadable: string;
+}
+
+interface ConversationChat {
   readonly chatId: string;
   readonly entryId: string;
 }
 
-const EMPTY_RECORD: SlackConversationsRecord = {
-  version: 1,
+const EMPTY_CHANNEL: ChannelConversations = {
   entryId: null,
   entryIds: [],
   chats: [],
 };
 
+const EMPTY_SLACK_RECORD: SlackRecord = { ...EMPTY_CHANNEL, rest: {} };
+
+const EMPTY_LATER_RECORD: LaterRecord = {
+  channels: {},
+  otherChannels: {},
+  rest: {},
+};
+
+const CHANNEL_KEYS: readonly string[] = [
+  'version',
+  'entryId',
+  'pendingEntryId',
+  'entryIds',
+  'chats',
+];
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-/** The record, or null when the file holds something else. */
-function parseRecord(value: unknown): SlackConversationsRecord | null {
-  if (!isRecord(value) || value.version !== 1) return null;
+/** The keys of `value` other than `known`, as read. */
+function otherKeys(
+  value: Record<string, unknown>,
+  known: readonly string[],
+): Record<string, unknown> {
+  return Object.fromEntries(
+    Object.entries(value).filter(([key]) => !known.includes(key)),
+  );
+}
+
+function parseChannel(value: Record<string, unknown>): ChannelConversations {
   const entryIds = Array.isArray(value.entryIds)
     ? value.entryIds.filter((id): id is string => typeof id === 'string')
     : [];
   return {
-    version: 1,
     entryId: typeof value.entryId === 'string' ? value.entryId : null,
     ...(typeof value.pendingEntryId === 'string'
       ? { pendingEntryId: value.pendingEntryId }
       : {}),
     entryIds,
     chats: Array.isArray(value.chats)
-      ? value.chats.flatMap((chat): SlackChat[] =>
+      ? value.chats.flatMap((chat): ConversationChat[] =>
           isRecord(chat) &&
           typeof chat.chatId === 'string' &&
           typeof chat.entryId === 'string'
@@ -130,70 +257,279 @@ function parseRecord(value: unknown): SlackConversationsRecord | null {
   };
 }
 
+/** Only a channel's own fields, so nothing else is written into its part. */
+function ownFields(next: ChannelConversations): ChannelConversations {
+  return {
+    entryId: next.entryId,
+    ...(next.pendingEntryId === undefined
+      ? {}
+      : { pendingEntryId: next.pendingEntryId }),
+    entryIds: next.entryIds,
+    chats: next.chats,
+  };
+}
+
+/** Slack's record, or null when the file holds something else. */
+function parseSlackRecord(value: unknown): SlackRecord | null {
+  if (!isRecord(value) || value.version !== 1) return null;
+  return { ...parseChannel(value), rest: otherKeys(value, CHANNEL_KEYS) };
+}
+
 /**
- * The record on disk: missing reads as empty, and anything unreadable or of
- * another shape as `unreadable`, left in place.
+ * The later channels' record. A higher numeric version is newer and left
+ * alone; a missing, lower or non-numeric one, or anything but an object, is
+ * unreadable. A known channel's part that isn't an object reads as empty.
  */
-async function peekRecord(): Promise<
-  SlackConversationsRecord | { readonly unreadable: string }
-> {
+function parseLaterRecord(
+  value: unknown,
+): LaterRecord | NewerRecord | UnreadableRecord {
+  if (!isRecord(value)) return { unreadable: 'unexpected shape' };
+  const version = value.version;
+  // Any number above this desktop's version is newer, so a later format
+  // that numbers versions differently is still left alone.
+  if (typeof version === 'number' && version > LATER_RECORD_VERSION)
+    return { newer: version };
+  if (version !== LATER_RECORD_VERSION)
+    return { unreadable: 'unexpected version' };
+  if (value.channels !== undefined && !isRecord(value.channels))
+    return { unreadable: 'unexpected shape' };
+  const channels: Partial<Record<LaterChannel, ChannelConversations>> = {};
+  const parts = Object.entries(value.channels ?? {});
+  for (const [key, part] of parts) {
+    if (isLaterChannel(key) && isRecord(part))
+      channels[key] = parseChannel(part);
+  }
+  return {
+    channels,
+    // Built as own keys, so even a `__proto__` key is written back as read.
+    otherChannels: Object.fromEntries(
+      parts.filter(([key]) => !isLaterChannel(key)),
+    ),
+    rest: otherKeys(value, ['version', 'channels']),
+  };
+}
+
+/** A record file's JSON: null when missing. Other read errors throw. */
+async function readJson(
+  path: string,
+): Promise<{ readonly value: unknown } | UnreadableRecord | null> {
   let text: string;
   try {
-    text = await readFile(getAppAdvisorSlackConversationsFilePath(), 'utf8');
+    text = await readFile(path, 'utf8');
   } catch (error) {
-    if (isRecord(error) && error.code === 'ENOENT') return EMPTY_RECORD;
+    if (isRecord(error) && error.code === 'ENOENT') return null;
     throw error;
   }
-  let value: unknown;
   try {
-    value = JSON.parse(text);
+    const value: unknown = JSON.parse(text);
+    return { value };
   } catch (error) {
     if (!(error instanceof SyntaxError)) throw error;
     return { unreadable: error.message };
   }
-  return parseRecord(value) ?? { unreadable: 'unexpected shape' };
+}
+
+/** Slack's record on disk: missing reads as empty. */
+async function peekSlackRecord(): Promise<SlackRecord | UnreadableRecord> {
+  const json = await readJson(getAppAdvisorSlackConversationsFilePath());
+  if (json === null) return EMPTY_SLACK_RECORD;
+  if ('unreadable' in json) return json;
+  return parseSlackRecord(json.value) ?? { unreadable: 'unexpected shape' };
+}
+
+/** The later channels' record on disk: missing reads as empty. */
+async function peekLaterRecord(): Promise<
+  LaterRecord | NewerRecord | UnreadableRecord
+> {
+  const json = await readJson(getAppAdvisorMessagingConversationsFilePath());
+  if (json === null) return EMPTY_LATER_RECORD;
+  if ('unreadable' in json) return json;
+  return parseLaterRecord(json.value);
 }
 
 /**
- * Reads without changing anything. Writes are atomic, so this needs no
- * queue; an unreadable record reads as empty until the next entry
- * resolution sets it aside.
+ * Whether this computer can serve the later channels' record: not while it
+ * is from a newer desktop or can't be read at all. Each later channel's gate
+ * reads `unavailable` until then, so its sends are refused before anything
+ * changes, with that channel's own refusal. An unreadable file still serves:
+ * the next entry resolution sets it aside and starts over.
  */
-async function readRecordForReads(): Promise<SlackConversationsRecord> {
-  const record = await peekRecord();
-  return 'unreadable' in record ? EMPTY_RECORD : record;
+async function laterRecordServes(): Promise<boolean> {
+  const record = await peekLaterRecord().catch(() => null);
+  return record !== null && !('newer' in record);
 }
 
-/** The record for entry resolution; runs only inside `serialized`. */
-async function readRecord(): Promise<SlackConversationsRecord> {
-  const record = await peekRecord();
-  if (!('unreadable' in record)) return record;
-  // Unreadable: keep it aside for diagnosis rather than overwrite it, then
-  // start over. Older Slack entries stay in the sidebar; only their
-  // transcript reads by a Slack session are lost.
-  const path = getAppAdvisorSlackConversationsFilePath();
+/**
+ * One channel's part, read without changing anything. Writes are atomic, so
+ * this needs no queue. An unreadable file, or a later channels' file from a
+ * newer desktop or that can't be read at all, reads as empty, so nothing it
+ * names can be read. Slack's read errors still reject, as they always did.
+ */
+async function readChannelForReads(
+  channel: MessagingChannelId,
+): Promise<ChannelConversations> {
+  if (channel === 'slack') {
+    const record = await peekSlackRecord();
+    return 'unreadable' in record ? EMPTY_CHANNEL : record;
+  }
+  // A file that can't be read at all serves nothing either.
+  return laterPart(await peekLaterRecord().catch((): null => null), channel);
+}
+
+/**
+ * A later channel's part of a peeked record: empty when the file is from a
+ * newer desktop, unreadable, or couldn't be read at all (`null`).
+ */
+function laterPart(
+  record: LaterRecord | NewerRecord | UnreadableRecord | null,
+  channel: LaterChannel,
+): ChannelConversations {
+  return record !== null && 'channels' in record
+    ? (record.channels[channel] ?? EMPTY_CHANNEL)
+    : EMPTY_CHANNEL;
+}
+
+/**
+ * Every channel's part, each file read once. The later channels' file never
+ * fails a Slack read: if it can't be read, they read as empty.
+ */
+async function readPartsForReads(): Promise<
+  (channel: MessagingChannelId) => ChannelConversations
+> {
+  const [slack, later] = await Promise.all([
+    readChannelForReads('slack'),
+    peekLaterRecord().catch((): null => null),
+  ]);
+  return (channel) => (channel === 'slack' ? slack : laterPart(later, channel));
+}
+
+/**
+ * Keeps an unreadable record file aside for diagnosis rather than overwrite
+ * it, so the caller can start over. Older conversations entries stay in the
+ * sidebar; only their transcript reads by a channel's session are lost.
+ */
+async function setAside(
+  path: string,
+  message: string,
+  error: string,
+): Promise<void> {
   const aside = `${path}.corrupt-${Date.now()}`;
-  logMainProcessWarn(
-    'Slack conversations record unreadable; set aside and starting over',
-    { aside, error: record.unreadable },
-  );
+  logMainProcessWarn(message, { aside, error });
   await rename(path, aside).catch((cause: unknown) => {
     if (!(isRecord(cause) && cause.code === 'ENOENT')) throw cause;
   });
-  return EMPTY_RECORD;
 }
 
-async function writeRecord(record: SlackConversationsRecord): Promise<void> {
-  const path = getAppAdvisorSlackConversationsFilePath();
-  await mkdir(dirname(path), { recursive: true });
-  await writeFileAtomically(path, JSON.stringify(record, null, 2), {
+/** Slack's record for entry resolution; runs only inside `serialized`. */
+async function readSlackRecord(): Promise<SlackRecord> {
+  const record = await peekSlackRecord();
+  if (!('unreadable' in record)) return record;
+  await setAside(
+    getAppAdvisorSlackConversationsFilePath(),
+    'Slack conversations record unreadable; set aside and starting over',
+    record.unreadable,
+  );
+  return EMPTY_SLACK_RECORD;
+}
+
+/**
+ * The later channels' record for entry resolution; runs only inside
+ * `serialized`. A file from a newer desktop is refused untouched.
+ */
+async function readLaterRecord(): Promise<LaterRecord> {
+  const record = await peekLaterRecord();
+  if ('newer' in record)
+    throw new Error(
+      `Messaging conversations record version ${record.newer} is newer than this app reads.`,
+    );
+  if (!('unreadable' in record)) return record;
+  await setAside(
+    getAppAdvisorMessagingConversationsFilePath(),
+    'Messaging conversations record unreadable; set aside and starting over',
+    record.unreadable,
+  );
+  return EMPTY_LATER_RECORD;
+}
+
+/** Writes one record file; its caller has made the file's directory. */
+async function writeJson(
+  path: string,
+  value: unknown,
+  namespace:
+    | 'app_advisor_slack_conversations'
+    | 'app_advisor_messaging_conversations',
+): Promise<void> {
+  await writeFileAtomically(path, JSON.stringify(value, null, 2), {
     mode: 0o600,
     admittedWriter: {
-      namespace: 'app_advisor_slack_conversations',
+      namespace,
       writer: 'electron_main',
       module: 'main/remote-control/host/hosted-orchestrator-desktop',
     },
   });
+}
+
+async function writeSlackRecord(record: SlackRecord): Promise<void> {
+  const path = getAppAdvisorSlackConversationsFilePath();
+  await mkdir(dirname(path), { recursive: true });
+  await writeJson(
+    path,
+    { ...record.rest, version: 1, ...ownFields(record) },
+    'app_advisor_slack_conversations',
+  );
+}
+
+async function writeLaterRecord(record: LaterRecord): Promise<void> {
+  const path = getAppAdvisorMessagingConversationsFilePath();
+  await mkdir(dirname(path), { recursive: true });
+  await writeJson(
+    path,
+    {
+      ...record.rest,
+      version: LATER_RECORD_VERSION,
+      channels: { ...record.otherChannels, ...record.channels },
+    },
+    'app_advisor_messaging_conversations',
+  );
+}
+
+/** One channel's part for entry resolution, and how to write it back. */
+interface LockedPart {
+  readonly own: ChannelConversations;
+  write(next: ChannelConversations): Promise<void>;
+}
+
+function slackPart(record: SlackRecord): LockedPart {
+  return {
+    own: record,
+    write: (next) =>
+      writeSlackRecord({ ...ownFields(next), rest: record.rest }),
+  };
+}
+
+/** One channel's part, read under the record lock; runs only inside `serialized`. */
+async function lockedPart(channel: MessagingChannelId): Promise<LockedPart> {
+  if (channel === 'slack') return slackPart(await readSlackRecord());
+  const record = await readLaterRecord();
+  return {
+    own: record.channels[channel] ?? EMPTY_CHANNEL,
+    write: (next) =>
+      writeLaterRecord({
+        ...record,
+        channels: { ...record.channels, [channel]: ownFields(next) },
+      }),
+  };
+}
+
+/**
+ * The Orchestrator's Primary while its scope takes new tabs (Bots on and a
+ * Primary named), else null. Loaded on use: the Bot registry is not this
+ * module's dependency at startup.
+ */
+async function readOpenPrimaryChatId(): Promise<string | null> {
+  const { readPersonSendPrimaryChatId } =
+    await import('../../bots/bot-chat-scope');
+  return readPersonSendPrimaryChatId(APP_ADVISOR_BOT_ID);
 }
 
 let entryQueue: Promise<unknown> = Promise.resolve();
@@ -208,8 +544,8 @@ function serialized<T>(task: () => Promise<T>): Promise<T> {
 const chatQueues = new Map<string, Promise<unknown>>();
 
 /**
- * Readies one Slack tab at a time per chat, so two sends to the same closed
- * thread never both restore it and refuse the loser.
+ * Readies one channel tab at a time per chat, so two sends to the same closed
+ * conversation never both restore it and refuse the loser.
  */
 function serializedForChat<T>(key: string, task: () => Promise<T>): Promise<T> {
   const previous = chatQueues.get(key) ?? Promise.resolve();
@@ -223,51 +559,97 @@ function serializedForChat<T>(key: string, task: () => Promise<T>): Promise<T> {
 }
 
 /**
- * The Slack conversations entry, created when there is none or the person
+ * A channel's conversations entry, created when there is none or the person
  * deleted it. A deleted entry is never recreated under its old ID: archived
  * containers are keyed by entry ID, and reusing one would overwrite the
- * deleted entry's retained copy.
+ * deleted entry's retained copy. Each channel has its own entry, titled for
+ * the channel ("Telegram conversations"), so people can see and clear them
+ * separately (CAN-9004).
  */
-export function resolveSlackConversationsEntry(): Promise<string> {
+export function resolveConversationsEntry(
+  channel: MessagingChannelId,
+): Promise<string> {
+  return serialized(async () =>
+    resolveEntry(await lockedPart(channel), channel),
+  );
+}
+
+/** Resolve an entry while holding the record lock. */
+async function resolveEntry(
+  part: LockedPart,
+  channel: MessagingChannelId,
+): Promise<string> {
+  const own = part.own;
+  const live = await listWorkEntryIds(APP_ADVISOR_PROJECT_ID);
+  if (own.entryId !== null && live.includes(own.entryId)) return own.entryId;
+  // A crash between the create and the write below leaves a live entry
+  // known only by pendingEntryId. If the person deletes it before the next
+  // send, that send recreates it under the same ID; this narrow window is
+  // accepted rather than probing archived containers here.
+  const entryId = own.pendingEntryId ?? randomUUID();
+  if (own.pendingEntryId === undefined)
+    await part.write({ ...own, pendingEntryId: entryId });
+  await createWorkEntry(APP_ADVISOR_PROJECT_ID, {
+    id: entryId,
+    title: MESSAGING_CHANNELS[channel].conversationsTitle,
+  });
+  await part.write({
+    entryId,
+    entryIds: [...own.entryIds.filter((id) => id !== entryId), entryId].slice(
+      -MAX_RECORDED_ENTRY_IDS,
+    ),
+    chats: own.chats,
+  });
+  return entryId;
+}
+
+/** Keep Slack threads in their original scope; new Bots threads join the Primary. */
+export function resolveSlackThreadScope(chatId: string): Promise<string> {
   return serialized(async () => {
-    const record = await readRecord();
-    const live = await listWorkEntryIds(APP_ADVISOR_PROJECT_ID);
-    if (record.entryId !== null && live.includes(record.entryId))
-      return record.entryId;
-    // A crash between the create and the write below leaves a live entry
-    // known only by pendingEntryId. If the person deletes it before the next
-    // send, that send recreates it under the same ID; this narrow window is
-    // accepted rather than probing archived containers here.
-    const entryId = record.pendingEntryId ?? randomUUID();
-    if (record.pendingEntryId === undefined)
-      await writeRecord({ ...record, pendingEntryId: entryId });
-    await createWorkEntry(APP_ADVISOR_PROJECT_ID, {
-      id: entryId,
-      title: SLACK_CONVERSATIONS_TITLE,
-    });
-    await writeRecord({
-      version: 1,
-      entryId,
-      entryIds: [
-        ...record.entryIds.filter((id) => id !== entryId),
-        entryId,
-      ].slice(-MAX_RECORDED_ENTRY_IDS),
-      chats: record.chats,
-    });
+    const record = await readSlackRecord();
+    const last = record.chats.find((chat) => chat.chatId === chatId);
+    if (last?.entryId === BOT_PRIMARY_SCOPE_ID) return BOT_PRIMARY_SCOPE_ID;
+    const primaryChatId =
+      last === undefined ? await readOpenPrimaryChatId() : null;
+    if (primaryChatId === chatId) return BOT_PRIMARY_SCOPE_ID;
+    const entryId =
+      primaryChatId !== null
+        ? BOT_PRIMARY_SCOPE_ID
+        : await resolveEntry(slackPart(record), 'slack');
+    if (last?.entryId !== entryId) {
+      const current = await readSlackRecord();
+      await writeSlackRecord({
+        ...current,
+        chats: [
+          ...current.chats.filter((chat) => chat.chatId !== chatId),
+          { chatId, entryId },
+        ].slice(-MAX_RECORDED_CHATS),
+      });
+    }
     return entryId;
   });
 }
 
-/** Records that Slack sends `chatId`'s messages to `entryId`. */
-function recordSlackChat(entryId: string, chatId: string): Promise<void> {
+/** The Slack conversations entry (CAN-7604); see {@link resolveConversationsEntry}. */
+export function resolveSlackConversationsEntry(): Promise<string> {
+  return resolveConversationsEntry('slack');
+}
+
+/** Records that `channel` sends `chatId`'s messages to `entryId`. */
+function recordConversationChat(
+  channel: MessagingChannelId,
+  entryId: string,
+  chatId: string,
+): Promise<void> {
   return serialized(async () => {
-    const record = await readRecord();
-    const last = record.chats.find((chat) => chat.chatId === chatId);
+    const part = await lockedPart(channel);
+    const own = part.own;
+    const last = own.chats.find((chat) => chat.chatId === chatId);
     if (last?.entryId === entryId) return;
-    await writeRecord({
-      ...record,
+    await part.write({
+      ...own,
       chats: [
-        ...record.chats.filter((chat) => chat.chatId !== chatId),
+        ...own.chats.filter((chat) => chat.chatId !== chatId),
         { chatId, entryId },
       ].slice(-MAX_RECORDED_CHATS),
     });
@@ -275,19 +657,107 @@ function recordSlackChat(entryId: string, chatId: string): Promise<void> {
 }
 
 /**
- * Whether a Slack session may read `chatId` in `entryId`: a chat Slack sent
- * to, in an entry that is, or was, the Slack conversations entry and is still
- * live. Never a chat made on this computer, nor an entry the person deleted.
+ * Whether a channel's session may read `chatId` in `entryId`: a chat that
+ * channel sent to, in an entry that is, or was, that channel's conversations
+ * entry and is still live. Never a chat made on this computer, another
+ * channel's chat, nor an entry the person deleted.
  */
-export async function isSlackConversationsChat(
+export async function isConversationsChat(
+  channel: MessagingChannelId,
   entryId: string,
   chatId: string,
 ): Promise<boolean> {
-  const record = await readRecordForReads();
-  if (record.entryId !== entryId && !record.entryIds.includes(entryId))
+  const own = await readChannelForReads(channel);
+  if (entryId === BOT_PRIMARY_SCOPE_ID) {
+    if (
+      channel !== 'slack' ||
+      !own.chats.some(
+        (chat) =>
+          chat.chatId === chatId && chat.entryId === BOT_PRIMARY_SCOPE_ID,
+      )
+    )
+      return false;
+    const primaryChatId = await readOpenPrimaryChatId();
+    return primaryChatId !== null && primaryChatId !== chatId;
+  }
+  if (own.entryId !== entryId && !own.entryIds.includes(entryId)) return false;
+  if (
+    !own.chats.some(
+      (chat) => chat.chatId === chatId && chat.entryId !== BOT_PRIMARY_SCOPE_ID,
+    )
+  )
     return false;
-  if (!record.chats.some((chat) => chat.chatId === chatId)) return false;
   return (await listWorkEntryIds(APP_ADVISOR_PROJECT_ID)).includes(entryId);
+}
+
+/** Whether a Slack session may read `chatId` in `entryId` (CAN-7604). */
+export function isSlackConversationsChat(
+  entryId: string,
+  chatId: string,
+): Promise<boolean> {
+  return isConversationsChat('slack', entryId, chatId);
+}
+
+/**
+ * The channel whose conversations tab `chatId` in `entryId` is, or null for
+ * any other Orchestrator chat. Read-only.
+ */
+export async function conversationsChannelOf(
+  entryId: string,
+  chatId: string,
+): Promise<MessagingChannelId | null> {
+  if (entryId === BOT_PRIMARY_SCOPE_ID)
+    return (await isSlackConversationsChat(entryId, chatId)) ? 'slack' : null;
+  const partOf = await readPartsForReads();
+  const channel = MESSAGING_CHANNEL_IDS.find((candidate) => {
+    const own = partOf(candidate);
+    return (
+      (own.entryId === entryId || own.entryIds.includes(entryId)) &&
+      own.chats.some((chat) => chat.chatId === chatId)
+    );
+  });
+  if (channel === undefined) return null;
+  return (await listWorkEntryIds(APP_ADVISOR_PROJECT_ID)).includes(entryId)
+    ? channel
+    : null;
+}
+
+/**
+ * Every Orchestrator entry that is, or was, a channel's conversations entry,
+ * with its channel, for the sidebar's channel mark. Read-only.
+ */
+export async function conversationsEntryChannels(): Promise<
+  ReadonlyMap<string, MessagingChannelId>
+> {
+  const partOf = await readPartsForReads();
+  const channels = new Map<string, MessagingChannelId>();
+  for (const channel of MESSAGING_CHANNEL_IDS) {
+    const own = partOf(channel);
+    for (const entryId of own.entryIds) channels.set(entryId, channel);
+    if (own.entryId !== null) channels.set(own.entryId, channel);
+  }
+  return channels;
+}
+
+/**
+ * The Orchestrator's work entries as `work-entries:list` returns them, each
+ * channel's conversations entry marked with its channel for the sidebar's
+ * mark (CAN-9004). A failed read of the record leaves them unmarked.
+ */
+export async function withConversationChannels<
+  T extends { readonly id: string },
+>(
+  entries: readonly T[],
+): Promise<(T & { messagingChannel?: MessagingChannelId })[]> {
+  const channels = await conversationsEntryChannels().catch(
+    (): ReadonlyMap<string, MessagingChannelId> => new Map(),
+  );
+  return entries.map((entry) => {
+    const channel = channels.get(entry.id);
+    return channel === undefined
+      ? entry
+      : { ...entry, messagingChannel: channel };
+  });
 }
 
 /** A sub-command's ID, derived from the send's so a retry replays it. */
@@ -329,17 +799,32 @@ async function transcriptHasMessage(
   return (await scanTranscript(port, target, userMessageId)).present;
 }
 
+interface TranscriptScan {
+  readonly present: boolean | 'unknown';
+  readonly latest: boolean;
+  /** The message's own time, when present. */
+  readonly promptAt?: number;
+  /**
+   * The time of the next root prompt after it (a user message that starts a
+   * turn, a watcher's included), when there is one.
+   */
+  readonly nextRootPromptAt?: number;
+}
+
 /**
  * Whether a tab's transcript holds `userMessageId`, read newest page first,
- * and whether it is the latest prompt (read from that same first page).
+ * whether it is the latest prompt (read from that same first page), and the
+ * times bounding its turn.
  */
 async function scanTranscript(
   port: HostedOrchestratorChatReads,
   target: { projectId: string; worktreeId: string; chatId: string },
   userMessageId: string,
-): Promise<{ present: boolean | 'unknown'; latest: boolean }> {
+): Promise<TranscriptScan> {
   let before: number | undefined;
   let latest = false;
+  // The earliest root prompt in the newer pages already read.
+  let newerRootPromptAt: number | undefined;
   for (let page = 0; page < MAX_CLOSED_TAB_PAGES; page += 1) {
     const result = await port.transcriptPage({
       ...target,
@@ -351,8 +836,24 @@ async function scanTranscript(
       );
       latest = users[users.length - 1]?.id === userMessageId;
     }
-    if (result.messages.some((message) => message.id === userMessageId))
-      return { present: true, latest };
+    const index = result.messages.findIndex(
+      (message) => message.id === userMessageId,
+    );
+    if (index !== -1) {
+      const message = result.messages[index];
+      const nextRootPromptAt =
+        result.messages.slice(index + 1).find(isRootUserTurnBoundary)
+          ?.timestamp ?? newerRootPromptAt;
+      return {
+        present: true,
+        latest,
+        ...(message === undefined ? {} : { promptAt: message.timestamp }),
+        ...(nextRootPromptAt === undefined ? {} : { nextRootPromptAt }),
+      };
+    }
+    newerRootPromptAt =
+      result.messages.find(isRootUserTurnBoundary)?.timestamp ??
+      newerRootPromptAt;
     if (result.before === undefined || result.before <= 0)
       return { present: false, latest };
     before = result.before;
@@ -368,7 +869,11 @@ export interface HostedOrchestratorDesktopDeps {
   ) => Promise<ChatCommandResult>;
 }
 
-/** The desktop wiring of a Slack session's Orchestrator send. */
+/**
+ * The desktop wiring of a messaging channel session's Orchestrator send:
+ * Slack's (CAN-7604) and every later channel's (CAN-9004), each with its own
+ * flag, listening preference, conversations entry and tabs.
+ */
 export function createHostedOrchestratorDesktop(
   deps: HostedOrchestratorDesktopDeps,
 ): HostedOrchestratorDeps {
@@ -385,151 +890,183 @@ export function createHostedOrchestratorDesktop(
     command: body,
   });
 
-  return {
-    slackRequests: async () => {
-      if (
-        !getFeatureFlagService().isEnabled(
-          CLIENT_FEATURE_FLAGS.canopyDesktopSlackOrchestratorRequests.key,
-        )
-      )
-        return 'unavailable';
-      return (await readPreferencesFile()).slackOrchestratorRequestsEnabled ===
-        true
-        ? 'on'
-        : 'off';
-    },
-    slackConversationsEntry: resolveSlackConversationsEntry,
-    openSlackTab: (
-      { entryId, chatId, userMessageId, commandId },
-      attribution,
-      send,
-    ): Promise<HostedSlackTabOutcome> =>
-      serializedForChat(`${entryId}\u0000${chatId}`, async () => {
-        const port = deps.chatPort();
-        const target = {
-          projectId: APP_ADVISOR_PROJECT_ID,
-          worktreeId: entryId,
-          chatId,
-        };
-        const state = await port.getState({
-          projectId: APP_ADVISOR_PROJECT_ID,
-          worktreeId: entryId,
-        });
-        const wasOpen = state.tabsFile.tabs.some((tab) => tab.id === chatId);
-        if (!wasOpen) {
-          if (state.archives.some((archive) => archive.chatId === chatId)) {
-            // A resent message never reopens its closed tab.
-            const sent = await transcriptHasMessage(
-              port,
-              target,
-              userMessageId,
-            );
-            if (sent === 'unknown')
-              return {
-                status: 'refused',
-                reason: SLACK_THREAD_TOO_LONG_REFUSAL,
-              };
-            if (sent) return { status: 'sent' };
-            const restored = await deps.dispatch(
-              command(entryId, stepCommandId(commandId, 'restore'), {
-                type: 'chat.restore_archive',
-                archiveEntryId: chatId,
-              }),
-              attribution,
-            );
-            if (!succeeded(restored))
-              return {
-                status: 'refused',
-                reason: restored.reason ?? SLACK_THREAD_REMOVED_REFUSAL,
-              };
-          } else {
-            // The Orchestrator's own model, never the generic worktree default.
-            const { model } = await resolveBotChatStartSelection(
-              await readPreferencesFile(),
-              APP_ADVISOR_PROJECT_ID,
-            );
-            const seed = await resolveRemoteCreateTabSeed(
-              APP_ADVISOR_PROJECT_ID,
-              { model },
-            );
-            if ('noDispatchableModel' in seed)
-              return {
-                status: 'refused',
-                reason: remoteCreateTabNoModelMessage(seed.noDispatchableModel),
-              };
-            const created = await deps.dispatch(
-              command(entryId, stepCommandId(commandId, 'create'), {
-                ...seed,
-                type: 'chat.create_tab',
-                tabId: chatId,
-              }),
-              attribution,
-            );
-            // A tombstoned ID whose archive is gone: the thread can't reopen.
-            if (created.outcome === 'not_found')
-              return {
-                status: 'refused',
-                reason: SLACK_THREAD_REMOVED_REFUSAL,
-              };
-            if (!succeeded(created))
-              return {
-                status: 'refused',
-                reason: created.reason ?? SLACK_THREAD_REMOVED_REFUSAL,
-              };
-          }
-        } else {
-          // A resent message never starts a second turn: it is queued, running
-          // or already in the open tab's transcript, whatever its command ID.
-          const runtime = state.runtimeByChatId[chatId];
-          if (
-            runtimeQueues(runtime, userMessageId) ||
-            runtime?.activeTurn?.userMessageId === userMessageId
-          )
-            return { status: 'sent' };
+  /**
+   * This computer's flag and listening preference for one channel, read for
+   * every send. Slack listens only while its old key and the per-channel map
+   * agree (`messagingChannelListening`). A later channel is also
+   * unavailable while this computer can't serve its record
+   * (`laterRecordServes`).
+   */
+  const requests = async (
+    channel: MessagingChannelId,
+  ): Promise<HostedSlackRequestsState> => {
+    if (
+      !getFeatureFlagService().isEnabled(MESSAGING_CHANNEL_FLAG_KEYS[channel])
+    )
+      return 'unavailable';
+    if (channel !== 'slack' && !(await laterRecordServes()))
+      return 'unavailable';
+    return messagingChannelListening(await readPreferencesFile(), channel)
+      ? 'on'
+      : 'off';
+  };
+
+  const openTab = (
+    channel: MessagingChannelId,
+    {
+      entryId,
+      chatId,
+      userMessageId,
+      commandId,
+    }: Parameters<HostedOrchestratorDeps['openSlackTab']>[0],
+    attribution: HostedChatAttribution,
+    send: () => Promise<ChatCommandResult>,
+  ): Promise<HostedSlackTabOutcome> =>
+    serializedForChat(`${entryId}\u0000${chatId}`, async () => {
+      if (entryId === BOT_PRIMARY_SCOPE_ID) {
+        if (channel !== 'slack')
+          return { status: 'refused', reason: SLACK_THREAD_REMOVED_REFUSAL };
+        const primaryChatId = await readOpenPrimaryChatId();
+        if (primaryChatId === null)
+          return {
+            status: 'refused',
+            reason: SLACK_THREAD_PRIMARY_UNAVAILABLE_REFUSAL,
+          };
+        if (primaryChatId === chatId)
+          return { status: 'refused', reason: SLACK_THREAD_REMOVED_REFUSAL };
+      }
+      const port = deps.chatPort();
+      const target = {
+        projectId: APP_ADVISOR_PROJECT_ID,
+        worktreeId: entryId,
+        chatId,
+      };
+      const state = await port.getState({
+        projectId: APP_ADVISOR_PROJECT_ID,
+        worktreeId: entryId,
+      });
+      const wasOpen = state.tabsFile.tabs.some((tab) => tab.id === chatId);
+      if (!wasOpen) {
+        if (state.archives.some((archive) => archive.chatId === chatId)) {
+          // A resent message never reopens its closed tab.
           const sent = await transcriptHasMessage(port, target, userMessageId);
           if (sent === 'unknown')
-            return { status: 'refused', reason: SLACK_THREAD_TOO_LONG_REFUSAL };
+            return {
+              status: 'refused',
+              reason: SLACK_THREAD_TOO_LONG_REFUSAL,
+            };
           if (sent) return { status: 'sent' };
+          const restored = await deps.dispatch(
+            command(entryId, stepCommandId(commandId, 'restore'), {
+              type: 'chat.restore_archive',
+              archiveEntryId: chatId,
+            }),
+            attribution,
+          );
+          if (!succeeded(restored))
+            return {
+              status: 'refused',
+              reason: restored.reason ?? SLACK_THREAD_REMOVED_REFUSAL,
+            };
+        } else {
+          // The Orchestrator's own model, never the generic worktree default.
+          const { model } = await resolveBotChatStartSelection(
+            await readPreferencesFile(),
+            APP_ADVISOR_PROJECT_ID,
+          );
+          const seed = await resolveRemoteCreateTabSeed(
+            APP_ADVISOR_PROJECT_ID,
+            { model },
+          );
+          if ('noDispatchableModel' in seed)
+            return {
+              status: 'refused',
+              reason: remoteCreateTabNoModelMessage(seed.noDispatchableModel),
+            };
+          const created = await deps.dispatch(
+            command(entryId, stepCommandId(commandId, 'create'), {
+              ...seed,
+              type: 'chat.create_tab',
+              tabId: chatId,
+            }),
+            attribution,
+          );
+          // A tombstoned ID whose archive is gone: the thread can't reopen.
+          if (created.outcome === 'not_found')
+            return {
+              status: 'refused',
+              reason: SLACK_THREAD_REMOVED_REFUSAL,
+            };
+          if (!succeeded(created))
+            return {
+              status: 'refused',
+              reason: created.reason ?? SLACK_THREAD_REMOVED_REFUSAL,
+            };
         }
-        // The tab closes once the turn this message starts completes. If the
-        // send then fails, the empty tab stays open for the thread's next
-        // message; closing it would tombstone the thread with nothing to
-        // restore.
-        const marked = await deps.dispatch(
-          command(entryId, stepCommandId(commandId, 'close'), {
-            type: 'chat.patch_tab_settings',
-            tabId: chatId,
-            patch: { autoArchive: true },
-          }),
-          attribution,
-        );
-        // An open tab whose previous turn just ended can auto-close before
-        // this mark or the send lands; the thread is still restorable.
-        const closedMeanwhile = (result: ChatCommandResult): boolean =>
-          wasOpen && result.outcome === 'not_found';
-        if (closedMeanwhile(marked))
-          return {
-            status: 'refused',
-            reason: SLACK_THREAD_JUST_CLOSED_REFUSAL,
-          };
-        if (!succeeded(marked))
-          return {
-            status: 'refused',
-            reason: marked.reason ?? SLACK_THREAD_REMOVED_REFUSAL,
-          };
-        // Before the send, so a Slack session can read the chat it sends to.
-        await recordSlackChat(entryId, chatId);
-        // Still under this chat's lock: a second delivery of this message
-        // waits here, then finds it queued or sent. The lock relies on the
-        // send settling once the message is admitted, not when its turn ends.
-        const result = await send();
-        if (closedMeanwhile(result))
-          return {
-            status: 'refused',
-            reason: SLACK_THREAD_JUST_CLOSED_REFUSAL,
-          };
-        return { status: 'dispatched', result };
-      }),
+      } else {
+        // A resent message never starts a second turn: it is queued, running
+        // or already in the open tab's transcript, whatever its command ID.
+        const runtime = state.runtimeByChatId[chatId];
+        if (
+          runtimeQueues(runtime, userMessageId) ||
+          runtime?.activeTurn?.userMessageId === userMessageId
+        )
+          return { status: 'sent' };
+        const sent = await transcriptHasMessage(port, target, userMessageId);
+        if (sent === 'unknown')
+          return { status: 'refused', reason: SLACK_THREAD_TOO_LONG_REFUSAL };
+        if (sent) return { status: 'sent' };
+      }
+      // The tab closes once the turn this message starts completes. If the
+      // send then fails, the empty tab stays open for the thread's next
+      // message; closing it would tombstone the thread with nothing to
+      // restore.
+      const marked = await deps.dispatch(
+        command(entryId, stepCommandId(commandId, 'close'), {
+          type: 'chat.patch_tab_settings',
+          tabId: chatId,
+          patch: { autoArchive: true },
+        }),
+        attribution,
+      );
+      // An open tab whose previous turn just ended can auto-close before
+      // this mark or the send lands; the thread is still restorable.
+      const closedMeanwhile = (result: ChatCommandResult): boolean =>
+        wasOpen && result.outcome === 'not_found';
+      if (closedMeanwhile(marked))
+        return {
+          status: 'refused',
+          reason: SLACK_THREAD_JUST_CLOSED_REFUSAL,
+        };
+      if (!succeeded(marked))
+        return {
+          status: 'refused',
+          reason: marked.reason ?? SLACK_THREAD_REMOVED_REFUSAL,
+        };
+      // Before the send, so a Slack session can read the chat it sends to.
+      await recordConversationChat(channel, entryId, chatId);
+      // Still under this chat's lock: a second delivery of this message
+      // waits here, then finds it queued or sent. The lock relies on the
+      // send settling once the message is admitted, not when its turn ends.
+      const result = await send();
+      if (closedMeanwhile(result))
+        return {
+          status: 'refused',
+          reason: SLACK_THREAD_JUST_CLOSED_REFUSAL,
+        };
+      return { status: 'dispatched', result };
+    });
+
+  return {
+    slackRequests: () => requests('slack'),
+    slackConversationsEntry: resolveSlackThreadScope,
+    openSlackTab: (target, attribution, send) =>
+      openTab('slack', target, attribution, send),
+    channels: {
+      requests,
+      conversationsEntry: resolveConversationsEntry,
+      openTab,
+    },
   };
 }
 
@@ -560,6 +1097,78 @@ class TurnStatusUndecidedError extends RpcPublicError {
   }
 }
 
+/** A delivered watcher's input: `services/watcher-chat-delivery.ts` names it. */
+const WATCHER_INPUT_PREFIX = 'watcher-';
+
+/**
+ * Whether a tab's runtime holds a watcher's input waiting, or has a turn
+ * starting or running after the settled one: a watcher turn between leaving
+ * the queue and its prompt being persisted reads as this. Conservative: any
+ * later turn counts.
+ */
+function runtimePending(
+  runtime: ChatStateSnapshot['runtimeByChatId'][string] | undefined,
+): boolean {
+  if (runtime === undefined) return false;
+  return (
+    runtime.queuedMessageIds.some((id) =>
+      id.startsWith(WATCHER_INPUT_PREFIX),
+    ) ||
+    runtime.queuedMessages?.some(
+      (row) =>
+        row.id.startsWith(WATCHER_INPUT_PREFIX) ||
+        row.request.userMessageId?.startsWith(WATCHER_INPUT_PREFIX) === true,
+    ) === true ||
+    runtime.activeTurn !== undefined ||
+    runtime.status === 'awaiting_input' ||
+    IN_FLIGHT_STATES.has(runtime.status)
+  );
+}
+
+/** What a settled Slack turn's status adds about its tab's watchers. */
+interface WatcherFactsInput {
+  readonly port: HostedOrchestratorChatReads;
+  readonly target: { projectId: string; worktreeId: string; chatId: string };
+  readonly closed: boolean;
+  readonly runtime: ChatStateSnapshot['runtimeByChatId'][string] | undefined;
+  readonly scan: TranscriptScan;
+}
+
+/**
+ * The `watchers` field of a settled Slack turn (slack work tracking), or
+ * nothing when this computer can't push wakes or the read failed. A closed
+ * tab has nothing pending and reads no watchers.
+ */
+async function slackTurnWatchers(
+  input: WatcherFactsInput,
+): Promise<{ readonly watchers?: HostedSlackTurnWatchers }> {
+  if (input.closed)
+    return { watchers: { armedThisTurn: false, pending: false } };
+  const { port } = input;
+  if (port.watcherFacts === undefined || input.scan.promptAt === undefined)
+    return {};
+  try {
+    const facts = await port.watcherFacts({
+      ...input.target,
+      from: input.scan.promptAt,
+      ...(input.scan.nextRootPromptAt === undefined
+        ? {}
+        : { to: input.scan.nextRootPromptAt }),
+    });
+    return {
+      watchers: {
+        armedThisTurn: facts.armedThisTurn,
+        pending: facts.pending || runtimePending(input.runtime),
+      },
+    };
+  } catch (error) {
+    logMainProcessWarn('Slack turn watcher facts unreadable', {
+      error: error instanceof Error ? error.name : 'unknown',
+    });
+    return {};
+  }
+}
+
 /** Where one thread's turn stands in one entry's chat state. */
 async function turnStatusIn(
   port: HostedOrchestratorChatReads,
@@ -568,6 +1177,7 @@ async function turnStatusIn(
   chatId: string,
   userMessageId: string,
   projectId: string = APP_ADVISOR_PROJECT_ID,
+  options: { readonly withWatchers?: boolean } = {},
 ): Promise<HostedSlackTurnStatus | null> {
   const open = state.tabsFile.tabs.some((tab) => tab.id === chatId);
   const closed =
@@ -600,11 +1210,23 @@ async function turnStatusIn(
   // prompt is committed before the send is acknowledged, so there is no
   // window in which it is neither. The prompt commits together with its
   // `starting` runtime, so an open tab with no runtime is idle, not starting.
-  const { present, latest } = await scanTranscript(port, target, userMessageId);
+  const scan = await scanTranscript(port, target, userMessageId);
+  const { present, latest } = scan;
   // Never "not found" for a message a long thread may still hold. This also
   // ends readSlackTurnStatus's search before older entries, deliberately.
   if (present === 'unknown') throw new TurnStatusUndecidedError();
   if (!present) return { state: 'not_found', ...located };
+  // Every settled state carries the watcher facts on the Slack path, so a
+  // failed or cancelled final turn still says whether anything is pending.
+  const settled = async (
+    settledState: HostedSlackTurnStatus['state'],
+  ): Promise<HostedSlackTurnStatus> => ({
+    state: settledState,
+    ...located,
+    ...(options.withWatchers === true
+      ? await slackTurnWatchers({ port, target, closed, runtime, scan })
+      : {}),
+  });
   // A tab auto-closes only once its turn completes, and the person can't
   // close a tab while a turn runs. A turn that ended unfinished and was then
   // closed by hand still reads completed; its reply is what the transcript
@@ -617,9 +1239,9 @@ async function turnStatusIn(
     if (IN_FLIGHT_STATES.has(runtime.status))
       return { state: 'running', ...located };
     const unfinished = UNFINISHED_STATES[runtime.status];
-    if (unfinished !== undefined) return { state: unfinished, ...located };
+    if (unfinished !== undefined) return settled(unfinished);
   }
-  return { state: 'completed', ...located };
+  return settled('completed');
 }
 
 /**
@@ -657,28 +1279,35 @@ export async function readChatTurnStatus(
 }
 
 /**
- * Where the turn a Slack message started stands, read from its tab
- * in the Slack conversations entry, or in an earlier one the person deleted
- * since (CAN-7604). Only a Slack session reads it.
+ * Where the turn a channel's message started stands, read from its tab in
+ * that channel's conversations entry, or in an earlier one the person
+ * deleted since (CAN-7604, generalized by CAN-9004). Only that channel's
+ * session reads it. Watcher facts are reported for Slack only, which is the
+ * one channel whose web side reads them so far.
  */
-export async function readSlackTurnStatus(
+export async function readConversationTurnStatus(
+  channel: MessagingChannelId,
   port: HostedOrchestratorChatReads,
   request: { readonly chatId: string; readonly userMessageId: string },
 ): Promise<HostedSlackTurnStatus> {
-  const record = await readRecordForReads();
-  // Only a chat Slack sent to has a Slack turn to read.
-  const chat = record.chats.find((each) => each.chatId === request.chatId);
+  const own = await readChannelForReads(channel);
+  // Only a chat the channel sent to has a turn to read.
+  const chat = own.chats.find((each) => each.chatId === request.chatId);
   if (chat === undefined) return { state: 'not_found' };
   const live = new Set(await listWorkEntryIds(APP_ADVISOR_PROJECT_ID));
-  // The entry Slack last sent this chat to first, so a poll usually reads
-  // one entry; the others only when it doesn't hold the message.
-  const entries = [
-    chat.entryId,
-    ...[...record.entryIds].reverse().filter((id) => id !== chat.entryId),
-  ].filter((entryId) => live.has(entryId));
+  // The entry the channel last sent this chat to first, so a poll usually
+  // reads one entry; the others only when it doesn't hold the message.
+  const entries =
+    channel === 'slack' && chat.entryId === BOT_PRIMARY_SCOPE_ID
+      ? [BOT_PRIMARY_SCOPE_ID]
+      : [
+          chat.entryId,
+          ...[...own.entryIds].reverse().filter((id) => id !== chat.entryId),
+        ].filter((entryId) => live.has(entryId));
   // The newest entry holding the message answers. A tab without it (an
   // older entry the person restored can share the tab ID) doesn't end the
   // search; its not_found stands only if no entry holds the message.
+  const withWatchers = channel === 'slack' && slackThreadUpdatesWakeAllowed();
   let missing: HostedSlackTurnStatus | undefined;
   for (const entryId of entries) {
     const state = await port.getState({
@@ -691,10 +1320,23 @@ export async function readSlackTurnStatus(
       entryId,
       request.chatId,
       request.userMessageId,
+      APP_ADVISOR_PROJECT_ID,
+      { withWatchers },
     );
     if (status === null) continue;
     if (status.state !== 'not_found') return status;
     missing ??= status;
   }
   return missing ?? { state: 'not_found' };
+}
+
+/**
+ * Where the turn a Slack message started stands (CAN-7604); see
+ * {@link readConversationTurnStatus}.
+ */
+export function readSlackTurnStatus(
+  port: HostedOrchestratorChatReads,
+  request: { readonly chatId: string; readonly userMessageId: string },
+): Promise<HostedSlackTurnStatus> {
+  return readConversationTurnStatus('slack', port, request);
 }

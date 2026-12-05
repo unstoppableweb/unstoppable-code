@@ -125,7 +125,7 @@ function InlineStepDetail({
     Object.keys(resolved.stepDef.env ?? {}).length > 0;
 
   return (
-    <Surface variant="group" size="small" className="overflow-hidden">
+    <Surface variant="subtle" corner="8" className="overflow-hidden">
       {resolved.stepResult?.agentTerminalMode && (
         <Surface variant="section" boundary="bottom" padding="section-compact">
           <TerminalModeBanner
@@ -462,7 +462,7 @@ export function PipelineExecutionInlineDetail({
                     return (
                       <Surface
                         key={jobId}
-                        variant="group"
+                        variant="subtle"
                         gap="item"
                         padding="compact"
                       >
@@ -502,7 +502,7 @@ export function PipelineExecutionInlineDetail({
                           </div>
                         </Stack>
 
-                        <Surface variant="inset" size="small" className="">
+                        <Surface variant="sunken" corner="8" className="">
                           <div className="p-2.5">
                             <TimingSummaryGrid
                               identity={`job:${executionId}:${jobId}:current`}

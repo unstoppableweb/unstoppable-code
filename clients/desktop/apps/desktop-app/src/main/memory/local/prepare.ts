@@ -8,7 +8,13 @@ import {
   renderLocalMemoryRecall,
 } from './render';
 import { resolveLocalMemoryPolicy } from './policy';
-import type { RecentInboxNote } from './store';
+import {
+  isAllowedMemoryFileKey,
+  listTopics,
+  type RecentInboxNote,
+} from './store';
+import { READ_MEMORY_FILE_KEY_PATTERN } from '@canopy/agent-actions/tools/memory';
+import type { BoundaryClip } from '@canopy/memory-consolidation/boundary-truncation';
 import { getCanopyReleaseFlavor } from '../../lib/app-identity';
 
 const recentNotesBudget = {
@@ -58,6 +64,39 @@ function recordInjectedUsage(
       ? undefined
       : (): string[] => topicKeysFor(scopeDir, indexExcerpt, parse),
   );
+}
+
+/** Whether ReadMemory opens a file key: its tool schema and the store read. */
+function isReadableMemoryFileKey(fileKey: string): boolean {
+  return (
+    READ_MEMORY_FILE_KEY_PATTERN.test(fileKey) &&
+    isAllowedMemoryFileKey(fileKey)
+  );
+}
+
+/**
+ * A scope's index with each long entry shown title-only (CAN-8741). An entry
+ * is shortened only when ReadMemory opens its link and the scope's topics
+ * folder lists the topic; a failed listing keeps every entry whole.
+ */
+async function compactIndexForRecall(
+  index: BoundaryClip,
+  scopeDir: string | null,
+): Promise<BoundaryClip> {
+  if (scopeDir === null || !index.text) return index;
+  const [topics, { compactMemoryIndexForRecall }] = await Promise.all([
+    listTopics(scopeDir).catch((): string[] => []),
+    // The Markdown parser stays off Electron's startup import path.
+    import('@canopy/memory-consolidation/compact-recall'),
+  ]);
+  const compacted = compactMemoryIndexForRecall(index.text, {
+    existingTopics: new Set(topics.map((name) => `topics/${name}.md`)),
+    isReadableFileKey: isReadableMemoryFileKey,
+  });
+  return {
+    text: compacted.text,
+    truncated: index.truncated || compacted.truncated,
+  };
 }
 
 export interface PreparedLocalMemory {
@@ -113,10 +152,14 @@ export async function prepareLocalMemoryContext(options: {
     await Promise.all([
       userMemoryExcluded
         ? Promise.resolve({ text: '', truncated: false })
-        : localMemoryStore.readIndex(userScope),
+        : localMemoryStore
+            .readIndex(userScope)
+            .then((index) => compactIndexForRecall(index, userScopeDir)),
       workspaceScope === null
         ? Promise.resolve({ text: '', truncated: false })
-        : localMemoryStore.readIndex(workspaceScope),
+        : localMemoryStore
+            .readIndex(workspaceScope)
+            .then((index) => compactIndexForRecall(index, workspaceScopeDir)),
       userMemoryExcluded
         ? Promise.resolve([])
         : localMemoryStore.readRecentNotes(userScope, recentNotesBudget),

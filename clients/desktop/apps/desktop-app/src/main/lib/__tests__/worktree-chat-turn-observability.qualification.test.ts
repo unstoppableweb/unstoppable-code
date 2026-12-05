@@ -7,6 +7,20 @@ import { isAgentDelegationTranscript } from '@canopy/protocol/delegation';
 import { currentAgentWorkerContext } from '../../agent-runs/agent-worker-context';
 import type { AgentSession } from '../../agents/types';
 import type { inlineTurnRunsModule } from '../../__tests__/helpers/inline-agent-runs';
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import * as preferencesStore from '../../lib/preferences-store';
+import * as localMemoryPolicy from '../../memory/local/policy';
+import { localMemoryStore } from '../../memory/local/memory-store';
+import { flushPendingMemoryUsageForScope } from '../../memory/local/usage';
 import { dispatchWorktreeChatTurn } from '../worktree-chat-turn';
 
 type ProviderHandler = (data: unknown) => void | Promise<void>;
@@ -288,4 +302,245 @@ it('managed subagent frames reach the audit through the port', async () => {
     'chat',
     frame,
   ]);
+});
+
+/**
+ * Runs one worktree turn with real memory preparation over `index` as the
+ * user MEMORY.md, in this test's own data directory (never an inherited one),
+ * and returns the `<local_memory>` block the provider was sent.
+ */
+// The topic keys `usage.json` held after the last turn, read from disk.
+let persistedUsageKeys: string[] = [];
+
+async function submittedMemoryBlock(
+  index: string,
+  missingTopics: readonly string[] = [],
+): Promise<string> {
+  const inheritedDataDir = process.env.CANOPY_DATA_DIR;
+  const dataDir = mkdtempSync(join(tmpdir(), 'can-8741-turn-'));
+  process.env.CANOPY_DATA_DIR = dataDir;
+  const preferences = jest
+    .spyOn(preferencesStore, 'readPreferencesFile')
+    .mockResolvedValue({
+      localMemoryEnabled: true,
+    } as Awaited<ReturnType<typeof preferencesStore.readPreferencesFile>>);
+  const policy = jest
+    .spyOn(localMemoryPolicy, 'resolveLocalMemoryPolicy')
+    .mockResolvedValue({ kind: 'unscoped' });
+  try {
+    const { dir } = localMemoryStore.resolve({ scope: 'user' });
+    mkdirSync(join(dir, 'topics'), { recursive: true });
+    writeFileSync(join(dir, 'MEMORY.md'), index);
+    // Every linked topic file exists unless the case names it missing.
+    for (const [, path] of index.matchAll(/\]\((?:\.\/)?(topics\/[^)\s]+)\)/g))
+      if (path && !missingTopics.includes(path))
+        writeFileSync(join(dir, path.replace(/[#?].*$/, '')), '# Topic\n');
+    const done = callsOf('completeChatTurn').length;
+    provider.frames = [
+      { type: 'result', subtype: 'success', is_error: false, result: 'ok' },
+    ];
+    await dispatchWorktreeChatTurn({
+      ...scope,
+      userMessageId: 'message',
+      text: 'How do I get my pull request through the merge queue?',
+      planMode: false,
+      model: 'claude-sonnet-4-6',
+      providerType: 'claude',
+      initiationSource: 'user',
+      getWindow: () => null,
+      onBeforeChatEvent: () => Promise.resolve(),
+    });
+    await waitFor(() => callsOf('completeChatTurn').length > done);
+    // Rendering never writes memory.
+    expect(readFileSync(join(dir, 'MEMORY.md'), 'utf8')).toBe(index);
+    // Apply the turn's batched usage and read what reached disk, before the
+    // fixture is removed.
+    await flushPendingMemoryUsageForScope(dir);
+    const usagePath = join(dir, 'usage.json');
+    const usage: unknown = existsSync(usagePath)
+      ? (JSON.parse(readFileSync(usagePath, 'utf8')) as unknown)
+      : null;
+    const entries: unknown =
+      usage !== null && typeof usage === 'object'
+        ? Reflect.get(usage, 'entries')
+        : undefined;
+    persistedUsageKeys =
+      entries !== null && typeof entries === 'object'
+        ? Object.keys(entries)
+        : [];
+    const start: unknown = callsOf('startChatTurn').at(-1)?.[0];
+    const submitted =
+      start !== null && typeof start === 'object'
+        ? String(Reflect.get(start, 'submittedText'))
+        : '';
+    return /<local_memory>[\s\S]*?<\/local_memory>/.exec(submitted)?.[0] ?? '';
+  } finally {
+    preferences.mockRestore();
+    policy.mockRestore();
+    if (inheritedDataDir === undefined) delete process.env.CANOPY_DATA_DIR;
+    else process.env.CANOPY_DATA_DIR = inheritedDataDir;
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+}
+
+const memoryProse =
+  'Merge queue rules and the CI labels it needs, with the preflight, reruns and owners. ';
+
+/** A long index entry linking `path`. */
+function longEntry(label: string, path: string): string {
+  return `[${label}](${path}): ${memoryProse.repeat(4)}`.trimEnd();
+}
+
+it('a turn submits long index entries as titles only, and records their topics as used', async () => {
+  const long = longEntry('Merge queue', 'topics/merge-queue.md');
+  const listed =
+    `- [Checks](topics/checks.md): Run \`pnpm run checks:dirty\` first. ${memoryProse.repeat(3)}`.trimEnd();
+  const short = '[Short](topics/short.md): One short line.';
+  const prose =
+    `Free prose that is not an entry. ${memoryProse.repeat(3)}`.trimEnd();
+  const block = await submittedMemoryBlock(
+    `## Queue\n${long}\n\n${listed}\n\n${short}\n\n${prose}`,
+  );
+  // A long entry keeps only its marker and link, exactly as written.
+  expect(block).toContain('## Queue\n[Merge queue](topics/merge-queue.md)\n\n');
+  expect(block).toContain('\n- [Checks](topics/checks.md)\n\n');
+  expect(block).not.toContain(long);
+  expect(block).not.toContain(listed);
+  expect(block).not.toContain('pnpm run checks:dirty');
+  // A short entry and a non-entry paragraph are kept as written.
+  expect(block).toContain(short);
+  expect(block).toContain(prose);
+  // Topics of title-only entries are still recorded as used, on disk.
+  expect(persistedUsageKeys).toEqual(
+    expect.arrayContaining([
+      'topics/merge-queue.md',
+      'topics/checks.md',
+      'topics/short.md',
+    ]),
+  );
+});
+
+// Entries are found with the Markdown parser: an entry-shaped line inside
+// code, an HTML block or a code span crossing lines is not an entry, while a
+// real entry after it is still shown title-only.
+const outside = longEntry('Outside', 'topics/outside.md');
+
+async function expectOnlyOutsideCompacted(kept: string): Promise<void> {
+  const block = await submittedMemoryBlock(`${kept}\n\n${outside}`);
+  expect(block).toContain(`${kept}\n\n[Outside](topics/outside.md)`);
+  expect(block).not.toContain(outside);
+}
+
+it('a turn keeps an entry inside a tilde fence as written', async () => {
+  await expectOnlyOutsideCompacted(
+    `~~~\n${longEntry('T', 'topics/t.md')}\n~~~`,
+  );
+});
+
+it('a turn keeps an entry inside an HTML comment as written', async () => {
+  await expectOnlyOutsideCompacted(
+    `<!--\n${longEntry('T', 'topics/t.md')}\n-->`,
+  );
+});
+
+it('a turn keeps an entry inside a code span crossing lines as written', async () => {
+  // One backtick on each of two lines: the span holds the entry's line.
+  await expectOnlyOutsideCompacted(
+    `A code span opens \`here\n${longEntry('T', 'topics/t.md')}\nand closes\` there`,
+  );
+});
+
+it('a turn keeps an entry inside a backtick run as written', async () => {
+  // A double-backtick span crossing lines, and a four-backtick fence.
+  await expectOnlyOutsideCompacted(
+    `Run \`\`a\n${longEntry('T', 'topics/t.md')}\nb\`\` now`,
+  );
+  await expectOnlyOutsideCompacted(
+    `\`\`\`\`\n${longEntry('T', 'topics/t.md')}\n\`\`\`\``,
+  );
+});
+
+it('a turn keeps an entry after an escaped backtick as written', async () => {
+  // The escaped backtick is literal, so a real span crosses lines.
+  await expectOnlyOutsideCompacted(
+    `Literal \\\` and a span \`opens\n${longEntry('T', 'topics/t.md')}\ncloses\` here`,
+  );
+});
+
+it('a turn keeps an entry indented as code inside a list item as written', async () => {
+  await expectOnlyOutsideCompacted(
+    `-     ${longEntry('Deploy', 'topics/deploy.md')}`,
+  );
+});
+
+it('a turn keeps an entry naming another topic whole, and records that topic as used', async () => {
+  const entry =
+    `[Queue](topics/queue.md): See topics/Related.MD first. ${memoryProse.repeat(3)}`.trimEnd();
+  expect(await submittedMemoryBlock(entry)).toContain(entry);
+  // Both topics reach usage.json on disk.
+  expect(persistedUsageKeys).toEqual(
+    expect.arrayContaining(['topics/queue.md', 'topics/related.md']),
+  );
+  // Encoded spellings of a topic reference keep the entry whole too, and so
+  // does a continuation line that links one.
+  for (const description of [
+    'See topics/related%2Emd first.',
+    'See topics/related&#46;md first.',
+    `${memoryProse}\n[Related](topics/related.md): next.`,
+  ]) {
+    const line =
+      `[Queue](topics/queue.md): ${description} ${memoryProse.repeat(3)}`.trimEnd();
+    expect(await submittedMemoryBlock(line)).toContain(line);
+  }
+});
+
+it('a turn keeps an entry with a reference-style link whole', async () => {
+  // The link's topic is in a definition elsewhere, and its identifier is not
+  // visible text, so neither a long nor a short description is shortened.
+  const longId = `${'checks-'.repeat(30)}ref`;
+  for (const index of [
+    `[Queue](topics/queue.md): See [checks][ref]. ${memoryProse.repeat(3)}`.trimEnd() +
+      '\n\n[ref]: topics/checks.md',
+    `[Queue](topics/queue.md): Run [checks][${longId}].\n\n[${longId}]: topics/checks.md`,
+  ])
+    expect(await submittedMemoryBlock(index)).toContain(index);
+});
+
+it('a turn keeps a long entry whole when its topic file is missing', async () => {
+  const missing = longEntry('Gone', 'topics/gone.md');
+  const present = longEntry('Here', 'topics/here.md');
+  const block = await submittedMemoryBlock(`${missing}\n\n${present}`, [
+    'topics/gone.md',
+  ]);
+  // The description is the only copy of a missing topic's text.
+  expect(block).toContain(missing);
+  expect(block).toContain('\n[Here](topics/here.md)\n');
+  expect(block).not.toContain(present);
+});
+
+it('a turn keeps the generated chat-history profile entry whole', async () => {
+  const profile = longEntry(
+    'Chat history profile',
+    'topics/chat-history-profile.md',
+  );
+  const normal = longEntry('Here', 'topics/here.md');
+  const block = await submittedMemoryBlock(`${profile}\n\n${normal}`);
+  // The profile entry carries facts every turn needs.
+  expect(block).toContain(profile);
+  expect(block).toContain('\n[Here](topics/here.md)\n');
+  expect(block).not.toContain(normal);
+});
+
+it('a turn keeps a long entry whole when ReadMemory cannot open its link', async () => {
+  // Each linked topic file exists; ReadMemory rejects each link as written.
+  for (const path of [
+    'topics/here.md#usage',
+    'topics/here.md?x=1',
+    'topics/my%20topic.md',
+    'topics/release..notes.md',
+    './topics/here.md',
+  ]) {
+    const entry = longEntry('X', path);
+    expect(await submittedMemoryBlock(entry)).toContain(entry);
+  }
 });

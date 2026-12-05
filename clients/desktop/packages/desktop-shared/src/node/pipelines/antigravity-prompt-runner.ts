@@ -53,8 +53,9 @@ import type {
 import type { AcpClientOptions } from '../acp';
 import type { McpServer } from '@agentclientprotocol/sdk';
 import {
-  effectiveCapabilityDigest,
+  matchesCapabilityBinding,
   readEffectiveCapabilitySnapshot,
+  recordsSourceInputSchemas,
   saveEffectiveCapabilitySnapshot,
   type EffectiveCapabilitySnapshot,
 } from '../capabilities/effective-snapshot';
@@ -65,7 +66,15 @@ export interface AntigravityPipelineCapabilities {
   instructions: string;
   expandPrompt(text: string): string;
   /** Evidence of what the step was given. It never grants anything. */
-  captureSnapshot(signal: AbortSignal): Promise<EffectiveCapabilitySnapshot>;
+  /**
+   * `historical` captures for a binding saved before source schemas were
+   * recorded: each catalog's size bound applies to it as that binding
+   * recorded it, without the metadata it predates.
+   */
+  captureSnapshot(
+    signal: AbortSignal,
+    options?: { readonly historical?: boolean },
+  ): Promise<EffectiveCapabilitySnapshot>;
   /** Unregisters routes, stops workers and removes delivered copies. */
   close(): Promise<void>;
 }
@@ -460,7 +469,12 @@ export async function runAntigravityPipelinePrompt(
       // here, before any inference. The snapshot is evidence of what the step
       // was given; it never grants anything.
       const captured = await bounded(
-        capabilities.captureSnapshot(signal),
+        capabilities.captureSnapshot(
+          signal,
+          prior && !recordsSourceInputSchemas(prior.snapshot)
+            ? { historical: true }
+            : undefined,
+        ),
       ).catch((error: unknown) => {
         signal.throwIfAborted();
         if (withdrawal.reason) throw error;
@@ -472,7 +486,10 @@ export async function runAntigravityPipelinePrompt(
       });
       if (!captured.complete)
         throw new Error(capabilitiesUnconfirmed(captured));
-      if (prior && effectiveCapabilityDigest(captured) !== prior.binding.digest)
+      // A binding records its selected tools' source schemas, so a change the
+      // advertised projection drops still refuses the resume. One saved
+      // before they were recorded compares as it was captured.
+      if (prior && !matchesCapabilityBinding(prior, captured))
         throw new Error(CAPABILITIES_CHANGED);
       current = captured;
     }

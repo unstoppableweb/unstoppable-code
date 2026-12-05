@@ -309,6 +309,54 @@ export async function resolveFilesystemScopeOwner(
   return organizationId;
 }
 
+/**
+ * A code workspace's recorded worktree ids (CAN-4731), from the trusted
+ * records the Files reads use, for the mutation fence's repository-scoped
+ * admission. `null` when the workspace, its owner or its worktree list
+ * can't be read in full, so the caller fails closed.
+ */
+export async function readRecordedWorktreeIds(
+  workspaceId: string,
+  dependencies: FilesystemScopeDependencies,
+): Promise<readonly string[] | null> {
+  const fail: ScopeFailure = (reason = 'invalidState') => {
+    throw filesystemScopeError('roots', reason);
+  };
+  try {
+    const { type, base, config } = await readSelectedManifest(
+      { workspaceId },
+      dependencies,
+      fail,
+      'roots',
+    );
+    if (
+      type === 'cowork' ||
+      persistedOrganizationId(config, fail) !== dependencies.organizationId
+    )
+      return null;
+    const list = readWorktreeList(
+      await scopeFileReader(
+        dependencies,
+        'roots',
+      )(dependencies.paths.join(base, 'worktrees.json')),
+      workspaceId,
+    );
+    if (
+      list.authority !== 'ok' ||
+      !list.complete ||
+      list.unreadableRowIds.length > 0 ||
+      list.worktrees.some(
+        (row) =>
+          row.workspaceId !== undefined && row.workspaceId !== workspaceId,
+      )
+    )
+      return null;
+    return list.worktrees.map((row) => row.uuid);
+  } catch {
+    return null;
+  }
+}
+
 /** Reads canonical tracking records only; never registers paths or changes W5 state. */
 export async function readFilesystemScope(
   scope: CanopyWorkspaceScope,

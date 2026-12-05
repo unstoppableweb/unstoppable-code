@@ -136,6 +136,7 @@ import {
 } from '@canopy/execution-engine/types/plugins';
 import type {
   McpServerIndexEntry,
+  McpHttpAuthHandler,
   ProviderConnectorListResult,
 } from '@canopy/execution-engine/types/mcp-servers';
 import {
@@ -246,6 +247,7 @@ export interface PluginEntryDetailProps {
   marketplaces: MarketplaceInfo[];
   /** Local MCP server index, used to join a curated key to an installed server. */
   mcpServers: McpServerIndexEntry[];
+  mcpAuthDefault: McpHttpAuthHandler | null;
   /** Whether the account connection list was read; drives the Add rule. */
   accountConnectionsAvailable?: boolean;
   /** The page's sign-in, which owns Connect for an account-backed card. */
@@ -810,6 +812,7 @@ function PluginEntryDetailContent({
   preferCatalogDetail = false,
   marketplaces,
   mcpServers,
+  mcpAuthDefault,
   accountConnectionsAvailable,
   accountSignIn,
   sharedCollectionEditAvailable = false,
@@ -1142,17 +1145,21 @@ function PluginEntryDetailContent({
   const selectedAccountConnection = accountConnections.find(
     (connection) => connection.id === selectedAccountConnectionId,
   );
-  // Account rows carry no device file, so only a device-backed row (or a
-  // device copy nested under an account row) may be loaded by the local
-  // connection detail. Account-only rows continue to open account details.
+  // Synthetic account rows have no device file. A persisted file can also
+  // be account-scoped; keep it available when no hosted binding backs the card.
   const installedCurated = useMemo(() => {
-    if (ref.type !== 'curated-mcp') return { deviceId: null, accountId: null };
+    if (ref.type !== 'curated-mcp')
+      return { deviceId: null, accountId: null, accountFileId: null };
     const rows = flattenMcpServerRows(mcpServers).filter(
       (server) => server.curatedKey === ref.key,
     );
     return {
       deviceId: rows.find((server) => server.scope !== 'account')?.id ?? null,
       accountId: rows.find((server) => server.scope === 'account')?.id ?? null,
+      accountFileId:
+        rows.find(
+          (server) => server.scope === 'account' && server.updatedAt !== '',
+        )?.id ?? null,
     };
   }, [mcpServers, ref]);
   const installedCuratedServerId = installedCurated.deviceId;
@@ -2637,6 +2644,8 @@ function PluginEntryDetailContent({
           // creates must not remount the detail and replay its Add (REG-3033).
           key={`${entry.id}:${selectedAccountConnection?.id ?? 'primary'}`}
           {...connectionSource}
+          mcpServers={mcpServers}
+          mcpAuthDefault={mcpAuthDefault}
           // New Customize: the page wears the tile's logo and publisher.
           {...(customizeLogoPlate
             ? {
@@ -2665,13 +2674,15 @@ function PluginEntryDetailContent({
             />
           }
           installedServerId={
-            selectedAccountConnection && !curatedDesktopOnly
-              ? null
-              : ref.type === 'local-mcp'
-                ? localServer?.scope === 'account'
-                  ? null
-                  : ref.serverId
-                : installedCuratedServerId
+            curatedDesktopOnly
+              ? installedCuratedServerId
+              : accountConnection
+                ? null
+                : ref.type === 'local-mcp'
+                  ? localServer?.updatedAt === ''
+                    ? null
+                    : ref.serverId
+                  : (installedCuratedServerId ?? installedCurated.accountFileId)
           }
           // Add on an existing account binding that is not connected
           // reconnects it at once; a connected binding never reaches Add. A
@@ -2724,6 +2735,7 @@ function PluginEntryDetailContent({
               onInstall={primary.onInstall}
               installLabel={primary.installLabel}
               installBusy={primary.installBusy}
+              installDisabled={primary.installDisabled}
               installBusyLabel="Connecting…"
               guestInstallAction={primary.secondaryInstallAction}
             />

@@ -731,6 +731,9 @@ export function ChatContent({
                     searchSelection={transcriptSearch.selection}
                     pagingControls={pageControls}
                     transcriptTurns={transcript.transcriptWindow?.turns}
+                    transcriptMessageOrdinals={
+                      transcript.transcriptWindow?.messageOrdinals
+                    }
                     onLoadTurn={loadTurn}
                     turnPageId={turnPageId}
                     turnLoading={pageLoading}

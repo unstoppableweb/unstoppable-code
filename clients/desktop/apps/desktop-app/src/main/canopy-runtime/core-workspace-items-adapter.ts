@@ -1,10 +1,22 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
+import { CanopyOperationError } from '@canopy/core-runtime';
+import {
+  LEGACY_PIPELINE_EDITOR_READ_ONLY_MESSAGE,
+  LegacyPipelineEditorScopeReadOnlyError,
+  isLegacyPipelineEditorScope,
+} from '../lib/legacy-pipeline-editor-scope';
 import { randomBytes } from 'node:crypto';
 import { join } from 'node:path';
 import {
   SHARED_CONTAINER_VIEWER_PROJECT_ID,
   type ClipboardAttachmentData,
 } from '@canopy/desktop-shared/types';
+import { getWorkflowAttachmentStore } from '../pipeline-editor/workflow-attachments';
+import {
+  assertWorkflowChatScopeAccess,
+  runWithWorkflowScopeAccess,
+} from '../pipeline-editor/workflow-scope-access';
+import { isWorkflowAssistantChatScope } from '../lib/resolve-worktree';
 import { isBotProjectId } from '@canopy/protocol/chat-targets';
 import { getCoworkManagedSubdir } from '@canopy/desktop-shared/node/lib/cowork-managed-dir';
 import type { CoreWorkspaceItemScope } from '@canopy/core-runtime/node/workspace/workspace-item-ids';
@@ -114,6 +126,21 @@ class UnknownAttachmentSourceError extends Error {
 }
 
 /**
+ * The scope id of a workflow assistant scope, whose attachments live sealed in
+ * the workflow attachment store and never in a worktree folder; `null` for
+ * every other scope. Refuses one before phase 01g admits them, so no import
+ * can land in a plaintext folder first.
+ */
+export function workflowAttachmentScopeId(
+  scope: CoreWorkspaceItemScope,
+): string | null {
+  return scope.worktreeId !== null &&
+    isWorkflowAssistantChatScope(scope.workspaceId, scope.worktreeId)
+    ? scope.worktreeId
+    : null;
+}
+
+/**
  * A Cowork workspace or Bot's working folder: a custom Bot's own home
  * (CAN-7410), the Orchestrator home for the default Bot. A path only: each
  * entry that reads, writes or copies out of it runs the Bot entry guard.
@@ -133,6 +160,9 @@ export function attachmentStoreDir(
   scope: CoreWorkspaceItemScope,
 ): string | null {
   const { workspaceId, worktreeId } = scope;
+  const workflowScopeId = workflowAttachmentScopeId(scope);
+  if (workflowScopeId !== null)
+    return getWorkflowAttachmentStore().scopeDir(workflowScopeId);
   if (worktreeId === null)
     return isWorkEntryWorkspace(workspaceId)
       ? getCoworkManagedSubdir(workEntryHomeDir(workspaceId), 'attachments')
@@ -147,6 +177,9 @@ export function attachmentHostPath(
   scope: CoreWorkspaceItemScope,
   filename: string,
 ): string {
+  const workflowScopeId = workflowAttachmentScopeId(scope);
+  if (workflowScopeId !== null)
+    return getWorkflowAttachmentStore().blobPath(workflowScopeId, filename);
   const dir = attachmentStoreDir(scope);
   if (dir === null) throw new Error('This scope has no attachments folder.');
   return join(dir, filename);
@@ -157,6 +190,16 @@ async function copyInto(
   input: AttachmentImportInput,
 ): Promise<CoreWorkspaceAttachmentEntry> {
   const { workspaceId } = scope;
+  const workflowScopeId = workflowAttachmentScopeId(scope);
+  if (workflowScopeId !== null) {
+    const store = getWorkflowAttachmentStore();
+    return input.kind === 'clipboard'
+      ? store.importBytes(workflowScopeId, {
+          filename: input.item.filename,
+          bytes: input.item.data,
+        })
+      : store.importFile(workflowScopeId, input.path);
+  }
   const dir = attachmentStoreDir(scope);
   if (dir === null) throw new Error('This scope has no attachments folder.');
   // A custom Bot's per-entry attachments sit in its folder (CAN-7448): the
@@ -198,6 +241,14 @@ export const desktopWorkspaceAttachmentsHost: CoreWorkspaceAttachmentsHost = {
     return dir;
   },
   async list(scope) {
+    const workflowScopeId = workflowAttachmentScopeId(scope);
+    // CAN-8244 phase 01f2: only for the scope's pinned owner, checked before
+    // the listing and again before it is returned.
+    if (workflowScopeId !== null)
+      return runWithWorkflowScopeAccess(
+        { projectId: scope.workspaceId, worktreeId: workflowScopeId },
+        () => getWorkflowAttachmentStore().list(workflowScopeId),
+      );
     const dir = attachmentStoreDir(scope);
     if (dir === null) return [];
     const items =
@@ -211,7 +262,30 @@ export const desktopWorkspaceAttachmentsHost: CoreWorkspaceAttachmentsHost = {
     }));
   },
   async importSource(scope, source) {
+    // CAN-8244 phase 01f2: a workflow scope takes imports only from its
+    // pinned owner.
+    const targetWorkflowScopeId = workflowAttachmentScopeId(scope);
+    if (targetWorkflowScopeId !== null)
+      await assertWorkflowChatScopeAccess(
+        scope.workspaceId,
+        targetWorkflowScopeId,
+      );
     if (source.kind === 'item') {
+      const sourceWorkflowScopeId = workflowAttachmentScopeId(source.scope);
+      if (sourceWorkflowScopeId !== null) {
+        // A sealed attachment is copied only within its own scope, so its
+        // bytes are never decrypted into a plaintext store or another
+        // owner's scope.
+        if (sourceWorkflowScopeId !== workflowAttachmentScopeId(scope))
+          throw new UnknownAttachmentSourceError();
+        const store = getWorkflowAttachmentStore();
+        const sealed = await store.read(sourceWorkflowScopeId, source.name);
+        if (!sealed) throw new UnknownAttachmentSourceError();
+        return store.importBytes(sourceWorkflowScopeId, {
+          filename: sealed.metadata.originalFilename,
+          bytes: sealed.bytes,
+        });
+      }
       const dir = attachmentStoreDir(source.scope);
       if (dir === null) throw new UnknownAttachmentSourceError();
       const path = join(dir, source.name);
@@ -232,6 +306,29 @@ export const desktopWorkspaceAttachmentsHost: CoreWorkspaceAttachmentsHost = {
       call.failures.set(source.handle, error);
       throw error;
     }
+  },
+  async authorizeImport(scope) {
+    // Phase 01g3: the legacy Pipeline Editor scope takes no new attachments.
+    // Core callers get the operation's read-only refusal; the attachment
+    // channels get its typed cause.
+    if (
+      scope.worktreeId !== null &&
+      isLegacyPipelineEditorScope(scope.workspaceId, scope.worktreeId)
+    )
+      throw new CanopyOperationError(
+        {
+          kind: 'failed_precondition',
+          code: 'core.workspace.item.readOnlyScope',
+          message: LEGACY_PIPELINE_EDITOR_READ_ONLY_MESSAGE,
+          retry: { kind: 'never' },
+        },
+        new LegacyPipelineEditorScopeReadOnlyError(),
+      );
+    // CAN-8244 phase 01f2: checked before the import's idempotency replay,
+    // so a replayed receipt reaches only the pinned owner too.
+    const workflowScopeId = workflowAttachmentScopeId(scope);
+    if (workflowScopeId !== null)
+      await assertWorkflowChatScopeAccess(scope.workspaceId, workflowScopeId);
   },
   classifyFailure(error) {
     if (error instanceof UnknownAttachmentSourceError) return 'unknownHandle';

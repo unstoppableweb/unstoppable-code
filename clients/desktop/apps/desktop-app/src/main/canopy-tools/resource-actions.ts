@@ -276,6 +276,13 @@ export interface AgentResourceActionRuntime {
   /** CAN-7370: how an agent's schedule change asks the person first. */
   scheduleChangeAsk?: AgentScheduleChangeAskContext;
   /**
+   * Host-only: the owner the calling turn started for (a Pipeline Editor
+   * turn, phase 01f3b). An automation action acts for the caller's owner only
+   * while it is this one, checked again in the service queue, and otherwise
+   * fails closed as an unknown owner.
+   */
+  pinnedCallerOwner?: WorkspaceContext;
+  /**
    * Host-only, never from tool input: the person started the workflow
    * assistant turn making this call, so a schedule it creates or updates is
    * theirs and records no agent author. Its history still names the chat.
@@ -2187,7 +2194,23 @@ async function automationAction(
     projectId: runtime.projectId,
     worktreeId: runtime.worktreeId,
   };
-  const callerOwner = await resolveProjectSavedOwner(caller);
+  const resolveCallerOwner = async (): Promise<ResolvedProjectOwner> => {
+    const resolved = await resolveProjectSavedOwner(caller);
+    const pinned = runtime.pinnedCallerOwner;
+    if (!pinned) return resolved;
+    const resolvedContext = automationOwnerContext(resolved);
+    return resolvedContext !== undefined &&
+      serializeWorkspaceContext(resolvedContext) ===
+        serializeWorkspaceContext(pinned)
+      ? resolved
+      : { kind: 'unknown' };
+  };
+  const callerOwner = await resolveCallerOwner();
+  // A turn whose owner is no longer the resolved one gets the same answer
+  // whatever the action names, so it cannot tell another owner's schedules
+  // from missing ones.
+  if (runtime.pinnedCallerOwner && callerOwner.kind === 'unknown')
+    return automationOwnerUnavailable();
   const advisorAccess = await decideAppAdvisorAccessForCaller(
     caller,
     callerOwner,
@@ -2229,7 +2252,7 @@ async function automationAction(
     advisorFailure: () => Promise.resolve(deniedAdvisorAccess),
   };
   const freshOwnerView = async (): Promise<OwnerView> => {
-    const freshCallerOwner = await resolveProjectSavedOwner(caller);
+    const freshCallerOwner = await resolveCallerOwner();
     return {
       callerOwner: freshCallerOwner,
       decideTarget: (target) => decideSameOwnerAccess(freshCallerOwner, target),

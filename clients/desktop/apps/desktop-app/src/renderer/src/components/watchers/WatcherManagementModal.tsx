@@ -413,7 +413,7 @@ export function WatcherManagementModal({
                       key={watcher.id}
                       data-testid={`watcher-management-row-${watcher.id}`}
                       as="li"
-                      variant="group"
+                      variant="subtle"
                       padding="compact"
                     >
                       <Stack gap="item" className="min-w-0">

@@ -159,7 +159,7 @@ function ModelMetadataPre({
   expanded?: boolean;
 }): JSX.Element {
   return (
-    <Surface variant="inset" padding="tight">
+    <Surface variant="sunken" corner="8" padding="tight">
       <CodeBlock
         variant="bare"
         size="inherit"
@@ -285,8 +285,8 @@ function OllamaModelRow({
               <Stack gap="inline">
                 {model.show.messages.map((message, index) => (
                   <Surface
-                    variant="group"
-                    size="small"
+                    variant="subtle"
+                    corner="8"
                     padding="tight"
                     key={`${message.role}-${String(index)}`}
                   >
@@ -1200,7 +1200,7 @@ export function OllamaProviderCard(): JSX.Element {
               )
             }
           >
-            <Surface variant="inset">
+            <Surface variant="sunken" corner="8">
               <CodeBlock
                 variant="command"
                 size="xs"

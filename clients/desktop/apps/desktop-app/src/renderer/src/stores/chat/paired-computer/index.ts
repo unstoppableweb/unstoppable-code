@@ -320,6 +320,10 @@ registerPairedTeardown('chat store', (drops) => {
     ),
     runtimeByChatId: withoutChats(current.runtimeByChatId, drops),
     chatStateNotices: withoutChats(current.chatStateNotices, drops),
+    // Kept edits too, loaded scope or not (CAN-8586).
+    unsavedQueuedEdits: current.unsavedQueuedEdits.filter(
+      (edit) => !drops(edit.worktreeKey),
+    ),
     unreadWorktreeKeys: new Set(
       Array.from(current.unreadWorktreeKeys).filter((key) => !drops(key)),
     ),
@@ -506,6 +510,13 @@ function checkAccount(unexplained: boolean): void {
   });
 }
 
+const oneWindowOffHandlers: Array<() => void> = [];
+
+/** Runs `handler` each time One Window turns off (CAN-8586). */
+export function onPairedOneWindowOff(handler: () => void): void {
+  oneWindowOffHandlers.push(handler);
+}
+
 function ensureLifecycleSubscriptions(): void {
   if (lifecycleSubscribed) return;
   lifecycleSubscribed = true;
@@ -526,6 +537,7 @@ function ensureLifecycleSubscriptions(): void {
       core?.closeAll();
       // Nothing serves its chat any more: the window shows no task.
       closeOpenPairedChat('none');
+      for (const handler of oneWindowOffHandlers) handler();
       return;
     }
     if (!previous && enabled) {

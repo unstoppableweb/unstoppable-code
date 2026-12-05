@@ -19,9 +19,9 @@ import { mkdir } from 'node:fs/promises';
 import {
   IPC_CHANNELS,
   PIPELINE_EDITOR_PROJECT_ID,
-  PIPELINE_EDITOR_WORKTREE_ID,
   getModelSource,
   getExecutionHarnessForModel,
+  isWorkflowAssistantScopeId,
   requireProviderForModel,
   resolveProviderModelConfig,
   type AgentProviderType,
@@ -29,7 +29,9 @@ import {
   type ChatModel,
   type ChatSendMessageRequest,
   type ChatTabPluginSelections,
+  isPipelineEditorTurnTarget,
 } from '@canopy/desktop-shared/types';
+import type { ModelHarness } from '@canopy/execution-engine/types/model-harnesses';
 import {
   PIPELINE_EDITOR_REQUIRED_SKILL_NAME,
   PIPELINE_EDITOR_REQUIRED_SKILL_REF,
@@ -42,8 +44,23 @@ import { validateId } from '../lib/validation';
 import { buildSubmittedMessageText } from '../lib/chat-submitted-message';
 import {
   getPipelineEditorHomeDir,
+  getWorkflowAssistantHomeDir,
   getWorktreeAttachmentsDir,
 } from '../lib/paths';
+import { getWorkflowAttachmentStore } from './workflow-attachments';
+import {
+  assertWorkflowChatScopeAccess,
+  isWorkflowScopeTurn,
+} from './workflow-scope-access';
+import {
+  assertPipelineEditorTurnCurrent,
+  bindPipelineEditorTurn,
+  runningPipelineEditorTurn,
+} from './editor-turns';
+import {
+  resolveWorkflowAttachmentRefs,
+  workflowAttachmentNotice,
+} from './workflow-turn-attachments';
 import { readPreferencesFile } from '../lib/preferences-store';
 import { assertTurnModelGatewayRoute } from '../lib/model-gateway-turn';
 import { resolveAiCreditsScopeOwner } from '../agents/work-owner';
@@ -52,6 +69,8 @@ import { resolveLaneSubstitutedProviderType } from '../lib/lane-substituted-prov
 import { scheduleChatSummary } from '../lib/worktree-chat-turn';
 import {
   destroySession,
+  getProviderTurnUserMessageId,
+  getSession,
   restrictSessionApprovalRules,
   getSessionExecutionHarness,
   shouldRecreateSessionOnNextTurn,
@@ -72,13 +91,18 @@ import {
 import { describeChatEventData } from '../lib/chat-event-description';
 import { resolveAgentModelRuntime } from '../agents/agent-model-runtime';
 import { getResourceMonitorService } from '../resource-monitor';
+import { readNativeHistoryReplayPrompt } from '../agents/transcript-fork-context';
+import type { AgentSessionOptions } from '../agents/types';
 import {
   createPipelineEditorToolRuntime,
   type PipelineEditorToolRuntimeSurfaces,
 } from './runtime';
 import { getPipelineEditorSystemPrompt } from './system-prompt';
 import { deferredToolsReloadCoordinator } from '../deferred-tools/reload-coordinator';
-import { getChatStateService } from '../services/chat-state-service';
+import {
+  forgetNativeConversationId,
+  getChatStateService,
+} from '../services/chat-state-service';
 import { logMainProcessError } from '../lib/main-process-logging';
 import { setLiveApprovalMode } from '../approvals/live-approval-modes';
 import { resolveChatTurnApprovalAuthority } from '../lib/chat-turn-approval-authority';
@@ -143,7 +167,25 @@ function sendPipelineEditorChatEvent(
   }
 }
 
-export async function resolvePipelineEditorCwd(): Promise<string> {
+const WORKFLOW_ASSISTANT_HARNESS_REFUSAL =
+  'Workflow Assistant runs on Claude and Codex models only. Choose one of those models and send again.';
+
+function isWorkflowAssistantHarness(harness: ModelHarness): boolean {
+  return harness === 'claude' || harness === 'codex';
+}
+
+/**
+ * The provider's working folder: a workflow assistant scope's own empty home
+ * (phase 01e4), or the shared editor home.
+ */
+export async function resolvePipelineEditorCwd(
+  worktreeId: string,
+): Promise<string> {
+  if (isWorkflowAssistantScopeId(worktreeId)) {
+    const home = getWorkflowAssistantHomeDir(worktreeId);
+    await mkdir(home, { recursive: true, mode: 0o700 });
+    return home;
+  }
   const cwd = getPipelineEditorHomeDir();
   await mkdir(cwd, { recursive: true });
   return cwd;
@@ -173,19 +215,39 @@ export async function dispatchPipelineEditorChatMessage(
   options: {
     getMainWindow: () => BrowserWindow | null;
     toolSurfaces: PipelineEditorToolRuntimeSurfaces;
+    /**
+     * An automatic retry of the chat's failed turn: it acts for that turn's
+     * owner and workflow, not the one selected when it runs (phase 01f3).
+     */
+    retryOfFailedTurn?: boolean;
   },
 ): Promise<void> {
-  if (
-    request.projectId !== PIPELINE_EDITOR_PROJECT_ID ||
-    request.worktreeId !== PIPELINE_EDITOR_WORKTREE_ID
-  ) {
+  if (!isPipelineEditorTurnTarget(request.projectId, request.worktreeId)) {
     throw new Error(
-      'Pipeline Editor chat must use the pipeline-editor sentinel ids.',
+      'Pipeline Editor chat must use the pipeline-editor project with its legacy scope or a workflow assistant scope.',
     );
   }
 
   validateId(request.chatId, 'chatId');
   validateId(request.userMessageId, 'userMessageId');
+  // CAN-8244 phase 01f1: a workflow scope only for its pinned owner.
+  await assertWorkflowChatScopeAccess(request.projectId, request.worktreeId);
+  // Phase 01f3: the workflow and owner this turn's tools act for. A turn
+  // resumed after a deferred tool reload keeps the identity it started with.
+  const editorChat = {
+    projectId: request.projectId,
+    worktreeId: request.worktreeId,
+    chatId: request.chatId,
+  };
+  const turnIdentity = await bindPipelineEditorTurn(
+    editorChat,
+    request.userMessageId,
+    request.deferredToolsReloadRequestId !== undefined
+      ? 'resume'
+      : options.retryOfFailedTurn === true
+        ? 'retry'
+        : 'new',
+  );
   // Whether the turn this message roots is the person's decides whose its
   // edits are; the editor's save and schedule tools read it.
   noteWorkflowAssistantInput(
@@ -297,24 +359,14 @@ export async function dispatchPipelineEditorChatMessage(
     });
     const model = runtime.runtimeModel;
     const providerType = runtime.providerType;
+    // Workflow chats keep no native provider history on disk. Only Claude
+    // (`persistSession: false`) and Codex (ephemeral threads), including
+    // Ollama through either, can run that way; refuse any other harness
+    // before the prompt or settings are saved.
     if (
-      executionHarness === 'cursor' ||
-      runtime.executionHarness === 'cursor' ||
-      providerType === 'cursor' ||
-      request.executionHarness === 'cursor'
-    ) {
-      // Check restored models too, before persisting the prompt or settings.
-      const { isCursorRuntimeAvailable } =
-        await import('../cursor/runtime-availability');
-      const { readCursorAccount } = await import('../cursor/connection');
-      if (
-        !(await isCursorRuntimeAvailable()) ||
-        !(await readCursorAccount(AbortSignal.timeout(20_000)))
-      )
-        throw new Error(
-          'Connect Cursor in Settings to use Workflow Assistant.',
-        );
-    }
+      !isWorkflowAssistantHarness(runtime.executionHarness ?? executionHarness)
+    )
+      throw new Error(WORKFLOW_ASSISTANT_HARNESS_REFUSAL);
     if (
       request.executionHarness !== undefined &&
       request.executionHarness !== executionHarness &&
@@ -347,12 +399,27 @@ export async function dispatchPipelineEditorChatMessage(
       runtime.pluginSelections ?? selectedPluginSelections;
     const runtimeSystemPromptAppend =
       runtime.systemPromptAppend ?? systemPromptAppend;
-    const cwd = await resolvePipelineEditorCwd();
-    const visibleSubmittedText = buildSubmittedMessageText({
+    const cwd = await resolvePipelineEditorCwd(request.worktreeId);
+    // A workflow scope's attachments are sealed records: the turn names them
+    // by blob id and the provider reads them in memory (phase 01e4).
+    const workflowScope = isWorkflowAssistantScopeId(request.worktreeId);
+    const inMemoryAttachments =
+      workflowScope && request.attachmentPaths?.length
+        ? await resolveWorkflowAttachmentRefs(
+            request.worktreeId,
+            request.attachmentPaths,
+            getWorkflowAttachmentStore(),
+          )
+        : [];
+    const submittedText = buildSubmittedMessageText({
       text: request.text,
       fileReferences: request.fileReferences,
-      attachmentPaths: request.attachmentPaths,
-      attachmentPromptContexts: request.attachmentPromptContexts,
+      ...(workflowScope
+        ? {}
+        : {
+            attachmentPaths: request.attachmentPaths,
+            attachmentPromptContexts: request.attachmentPromptContexts,
+          }),
       attachmentBaseDir: getWorktreeAttachmentsDir(
         request.projectId,
         request.worktreeId,
@@ -360,6 +427,18 @@ export async function dispatchPipelineEditorChatMessage(
       cwd,
       inputMode: request.inputMode,
     });
+    const visibleSubmittedText =
+      inMemoryAttachments.length > 0
+        ? [
+            submittedText,
+            '',
+            workflowAttachmentNotice(
+              inMemoryAttachments,
+              PIPELINE_EDITOR_TOOL_REGISTRY.workflow_attachment_read
+                .displayName,
+            ),
+          ].join('\n')
+        : submittedText;
     const providerSubmittedText = request.hiddenContext?.text
       ? [request.hiddenContext.text, '', visibleSubmittedText].join('\n')
       : visibleSubmittedText;
@@ -382,7 +461,7 @@ export async function dispatchPipelineEditorChatMessage(
       options.toolSurfaces,
       {
         projectId: PIPELINE_EDITOR_PROJECT_ID,
-        worktreeId: PIPELINE_EDITOR_WORKTREE_ID,
+        worktreeId: request.worktreeId,
         chatId: request.chatId,
         providerType,
         pluginSelections,
@@ -390,6 +469,17 @@ export async function dispatchPipelineEditorChatMessage(
           executionHarness !== 'cursor' &&
           request.deferredToolsAllowed !== false,
         ...(model ? { model } : {}),
+        // The turn the provider is running, so a newer binding never leaks
+        // into a turn already in flight.
+        getTurn: () =>
+          runningPipelineEditorTurn(
+            editorChat,
+            getProviderTurnUserMessageId(
+              editorChat.projectId,
+              editorChat.worktreeId,
+              editorChat.chatId,
+            ),
+          ),
       },
     );
     const toolProfileHash = stableHash({
@@ -452,8 +542,16 @@ export async function dispatchPipelineEditorChatMessage(
         linkTarget: {
           page: 'pipelines',
           kind: 'pipeline-editor',
+          // The chat's scope, so Inspect finds it in its own drawer.
+          projectId: request.projectId,
+          worktreeId: request.worktreeId,
           chatId: request.chatId,
         },
+        // A workflow scope's summary works for its pinned owner; the shared
+        // editor chat's still resolves its own (Personal).
+        ...(isWorkflowScopeTurn(turnIdentity)
+          ? { workOwner: Promise.resolve(turnIdentity.originOwner) }
+          : {}),
       });
     }
     let executionUserMessageId = request.userMessageId;
@@ -520,6 +618,29 @@ export async function dispatchPipelineEditorChatMessage(
       request.chatId,
       turnApproval.chatApprovalMode,
     );
+    const chatScope = {
+      projectId: request.projectId,
+      worktreeId: request.worktreeId,
+      chatId: request.chatId,
+    };
+    // A deferred-tools continuation resumes the turn that asked for the
+    // reload, so its replay keeps that turn's request and saved effects.
+    const continuedUserMessageId = request.deferredToolsReloadRequestId
+      ? request.userMessageId
+      : undefined;
+    const nativeHistory: NonNullable<AgentSessionOptions['nativeHistory']> = {
+      persist: false,
+      recoverHistory: (userMessageId: string | undefined) =>
+        readNativeHistoryReplayPrompt(chatScope, userMessageId, {
+          throughTurn:
+            continuedUserMessageId !== undefined &&
+            userMessageId === continuedUserMessageId,
+        }),
+      forgetNativeConversation: () => forgetNativeConversationId(chatScope),
+    };
+    // No live session means the next one starts a new native conversation.
+    if (!getSession(request.projectId, request.worktreeId, request.chatId))
+      await nativeHistory.forgetNativeConversation();
     const turnRun = await beginChatTurnRun({
       scope: {
         workspaceId: request.projectId,
@@ -534,9 +655,6 @@ export async function dispatchPipelineEditorChatMessage(
       model: model ?? null,
       initiationSource: 'user',
       settleOn: 'root-terminal',
-      codexRootThreadId: laneSubstitutedProviderType
-        ? undefined
-        : request.sdkSessionId,
     });
     editorTurnRun = turnRun;
     const session = await turnRun.execute(() =>
@@ -553,12 +671,9 @@ export async function dispatchPipelineEditorChatMessage(
           modelConfig,
           model,
           selectedModel,
-          // A provider's session id is meaningless to the other one, and
-          // `getOrCreateSession` has no provider-change guard — see
-          // `worktree-chat-turn.ts`.
-          ...(laneSubstitutedProviderType
-            ? {}
-            : { sdkSessionId: request.sdkSessionId }),
+          // No native session id is ever resumed: earlier turns are replayed
+          // from the Canopy transcript whenever a new conversation starts.
+          nativeHistory,
           pluginSelections,
           deferredToolsAllowed:
             executionHarness !== 'cursor' &&
@@ -754,10 +869,6 @@ export async function dispatchPipelineEditorChatMessage(
             ...request,
             userMessageId: reloadRequest.userMessageId,
             text: reloadRequest.continuationText,
-            sdkSessionId:
-              reloadRequest.sdkSessionId ??
-              session.getProviderSessionId?.() ??
-              request.sdkSessionId,
             providerType: reloadRequest.providerType ?? providerType,
             pluginSelections:
               reloadRequest.pluginSelections ?? pluginSelections,
@@ -866,10 +977,15 @@ export async function dispatchPipelineEditorChatMessage(
     );
     await session.setApprovalMode(liveApprovalAuthority.approvalMode);
     turnRun.signal.throwIfAborted();
+    // Phase 01f3: in the same tick as the handoff, a dispatch whose chat a
+    // newer dispatch rebound never reaches the provider, whose tools would
+    // read the newer turn's identity.
+    assertPipelineEditorTurnCurrent(editorChat, request.userMessageId);
     turnRun.executeSync(() =>
       session.sendMessage(providerSubmittedText, {
         userInitiatedTurn: isDirectChatTurn(request),
         userMessageId: request.userMessageId,
+        ...(inMemoryAttachments.length > 0 ? { inMemoryAttachments } : {}),
       }),
     );
     turnRun.accepted();

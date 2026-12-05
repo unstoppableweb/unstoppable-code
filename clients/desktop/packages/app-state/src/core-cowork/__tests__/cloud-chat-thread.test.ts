@@ -3257,6 +3257,44 @@ describe('cloud chat thread binding (CAN-4185)', () => {
       });
     });
 
+    it('tells its host each time the running turn changes its files, and the live reply goes on (CAN-6924)', async () => {
+      const { thread, state, lives } = harness({
+        'core.chat.snapshot.get': () => ok(snapshot('streaming')),
+        'core.chat.transcript.page': () => ok(transcript(prompt('p1', 'Hi'))),
+      });
+      const filesChanged = jest.fn();
+      thread.subscribeFilesChanged(filesChanged);
+      thread.setLive(true);
+      await flush();
+      lives[0]?.push(liveTurn('Hel'));
+      lives[0]?.push({
+        kind: 'item',
+        cursor: { daemonEpoch: 'web-core-chat-live-1', sequence: 2 },
+        item: { kind: 'files', chatId: 'chat-1' },
+      });
+      lives[0]?.push({
+        kind: 'item',
+        cursor: { daemonEpoch: 'web-core-chat-live-1', sequence: 3 },
+        item: {
+          kind: 'append',
+          chatId: 'chat-1',
+          turnId: 'turn-1',
+          textOffset: 3,
+          text: 'lo',
+          reasoningOffset: 0,
+          reasoning: '',
+        },
+      });
+      await flush();
+      expect(filesChanged).toHaveBeenCalledTimes(1);
+      // The same stream goes on: the append after it applies, with no reattach.
+      expect(lives).toHaveLength(1);
+      expect(shown(state)[1]).toMatchObject({
+        messageId: LIVE_ID,
+        text: 'Hello',
+      });
+    });
+
     describe('revision 2 (CAN-6116)', () => {
       const STARTED_AT = '2026-11-07T17:59:30.000Z';
       const liveTool = (

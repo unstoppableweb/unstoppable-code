@@ -13,6 +13,7 @@ import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
 export function DesktopAiGatewayConnectionKey({
   organizationId,
   baseUrl,
+  gatewayKind,
   revision,
   label,
   onReadinessChange,
@@ -72,6 +73,7 @@ export function DesktopAiGatewayConnectionKey({
           organizationId,
           baseUrl,
           apiKey,
+          ...(gatewayKind ? { kind: gatewayKind } : {}),
         });
         if (result.secureStorageFailure)
           return "Couldn't save your key. Unlock secure storage and try again.";
@@ -89,7 +91,7 @@ export function DesktopAiGatewayConnectionKey({
         return "Couldn't save your API key. Try again.";
       }
     },
-    [organizationId, baseUrl],
+    [organizationId, baseUrl, gatewayKind],
   );
   return (
     <AiGatewayConnectionSlot

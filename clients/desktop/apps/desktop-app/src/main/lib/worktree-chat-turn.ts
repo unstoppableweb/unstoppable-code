@@ -2113,7 +2113,7 @@ async function dispatchHeldWorktreeChatTurn<
   // A legacy plan chat keeps its transcript but never starts a turn; refuse
   // it here, the funnel every dispatch path (including deferred-tools
   // continuations and direct callers) shares, before any turn state exists.
-  assertChatScopeAcceptsTurns(options.projectId);
+  assertChatScopeAcceptsTurns(options.projectId, options.worktreeId);
   // A Stop or newer dispatch since admission makes this attempt stale.
   consumeDispatchAuthorization(options.authorization, {
     projectId: options.projectId,

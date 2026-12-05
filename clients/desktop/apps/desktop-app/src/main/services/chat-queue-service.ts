@@ -94,7 +94,10 @@ import { logMainProcessWarn } from '../lib/main-process-logging';
 import { sendToWindow } from '../lib/window-send';
 import { isAutoModelRoutingApplyError } from '../model-routing/apply-error';
 import { isAutoModelRoutingInProgressError } from '../model-routing/in-progress-error';
-import { RetiredChatScopeError } from '../lib/retired-chat-scope-guard';
+import {
+  RetiredChatScopeError,
+  retiredChatScopeReason,
+} from '../lib/retired-chat-scope-guard';
 import { isChatScopeDeletingError } from './chat-scope-lifecycle';
 import * as turnSessionReuse from '../lib/turn-session-reuse';
 import type { TurnSessionReuseDecision } from '../lib/turn-session-reuse';
@@ -3628,7 +3631,11 @@ export class ChatQueueService {
       }
       if (
         entry.queue.length > 0 &&
-        !this.isExternalRetryParkActive(entry) &&
+        (!this.isExternalRetryParkActive(entry) ||
+          retiredChatScopeReason(
+            entry.target.projectId,
+            entry.target.worktreeId,
+          ) !== null) &&
         entry.drainTimer === undefined
       ) {
         void this.drain(entry.target, entry);
@@ -5579,13 +5586,15 @@ export class ChatQueueService {
     const entry = this.entries.get(chatQueueKey(target));
     if (entry) this.releaseUnownedTurnGate(target, entry);
     if (entry) this.markSteeringEligibility(entry);
+    const retired =
+      retiredChatScopeReason(target.projectId, target.worktreeId) !== null;
     if (
       !entry ||
-      this.getTurnPhase(target, entry) === 'foreground' ||
+      (!retired && this.getTurnPhase(target, entry) === 'foreground') ||
       entry.dispatchInFlight ||
       entry.recoveryInFlight ||
-      entry.authenticationPause !== undefined ||
-      entry.worktreeSetupHold !== undefined ||
+      (!retired && entry.authenticationPause !== undefined) ||
+      (!retired && entry.worktreeSetupHold !== undefined) ||
       entry.queue.length === 0 ||
       entry.drainTimer
     ) {
@@ -6796,12 +6805,88 @@ export class ChatQueueService {
     }
   }
 
+  private async drainRetiredScope(
+    target: ChatQueueTarget,
+    entry: ChatQueueEntry,
+    retiredReason: string,
+  ): Promise<void> {
+    if (entry.drainInFlight === true) {
+      entry.drainRequested = true;
+      return;
+    }
+    entry.drainInFlight = true;
+    try {
+      delete entry.authenticationPause;
+      delete entry.creditHold;
+      delete entry.externalRetryParked;
+      if (
+        entry.frozenForDeletion === true ||
+        entry.discardedForDeletion === true ||
+        entry.reservation !== undefined ||
+        entry.dispatchInFlight ||
+        entry.recoveryInFlight ||
+        entry.queue.length === 0
+      ) {
+        return;
+      }
+      const guarded = entry.guardedSave;
+      if (guarded) {
+        void guarded.then(() => {
+          if (this.entries.get(chatQueueKey(target)) === entry)
+            this.scheduleDrain(target, entry, 0);
+        });
+        return;
+      }
+      this.clearAllDrainDeclines(entry);
+      const [dequeued] = entry.queue.splice(0, 1);
+      if (!dequeued) {
+        this.broadcastBestEffort(target, entry);
+        return;
+      }
+      const persisted = await this.persistRestoredQueueUntilDurable(
+        dequeued.request,
+        entry,
+        {
+          type: 'cancel',
+          request: dequeued.request,
+          lastErrorMessage: retiredReason,
+        },
+      );
+      if (persisted) {
+        this.releaseWatcherAuthority(dequeued.request);
+        if (
+          this.entries.get(chatQueueKey(target)) === entry &&
+          entry.queue.length > 0
+        ) {
+          entry.drainRequested = true;
+        }
+      }
+    } finally {
+      const drainRequested = entry.drainRequested === true;
+      delete entry.drainRequested;
+      delete entry.drainInFlight;
+      if (drainRequested && entry.queue.length > 0) {
+        this.scheduleDrain(target, entry, 0);
+      }
+    }
+  }
+
   private async drain(
     target: ChatQueueTarget,
     entry: ChatQueueEntry,
   ): Promise<void> {
     // Startup recovery: drains wait for the core to accept (CAN-4112).
     if (this.startupDrainHeld) return;
+    // A retired scope takes nothing new: cancel any restored rows before
+    // authentication or credit holds can park or poll them.
+    const retiredReason = retiredChatScopeReason(
+      target.projectId,
+      target.worktreeId,
+    );
+    if (retiredReason !== null) {
+      await this.drainRetiredScope(target, entry, retiredReason);
+      return;
+    }
     if (entry.creditHold) {
       await this.refreshCreditHold(entry);
       if (this.entries.get(chatQueueKey(target)) !== entry) return;
@@ -7037,6 +7122,31 @@ export class ChatQueueService {
     if (entry.reservation) {
       restore();
       return 'restored';
+    }
+    // A retired scope (a legacy plan chat, or the legacy Pipeline Editor
+    // scope of phase 01g3) takes nothing new: its queued row is cancelled
+    // unsent, never written again as a dispatching row.
+    const retiredReason = retiredChatScopeReason(
+      message.request.projectId,
+      message.request.worktreeId,
+    );
+    if (retiredReason !== null) {
+      const persisted = await this.persistRestoredQueueUntilDurable(
+        message.request,
+        entry,
+        {
+          type: 'cancel',
+          request: message.request,
+          lastErrorMessage: retiredReason,
+        },
+      );
+      if (persisted) {
+        this.releaseWatcherAuthority(message.request);
+      }
+      // Every other row there settles the same way, without waiting for an
+      // unrelated wake.
+      if (entry.queue.length > 0) this.scheduleDrain(message.request, entry, 0);
+      return 'refused';
     }
     // Set when the acting controller's check refuses, so the refusal puts the
     // row back instead of retiring it: the row's own sender may still be
@@ -7826,13 +7936,16 @@ export class ChatQueueService {
     entry: ChatQueueEntry,
     delayMs: number,
   ): void {
+    const retired =
+      retiredChatScopeReason(target.projectId, target.worktreeId) !== null;
     if (
-      entry.authenticationPause !== undefined ||
-      this.isExternalRetryParkActive(entry) ||
-      entry.worktreeSetupHold !== undefined ||
+      (!retired &&
+        (entry.authenticationPause !== undefined ||
+          this.isExternalRetryParkActive(entry) ||
+          entry.worktreeSetupHold !== undefined ||
+          this.isBackgroundWorkHoldActive(target, entry))) ||
       entry.frozenForDeletion === true ||
-      entry.discardedForDeletion === true ||
-      this.isBackgroundWorkHoldActive(target, entry)
+      entry.discardedForDeletion === true
     ) {
       return;
     }
@@ -7852,12 +7965,13 @@ export class ChatQueueService {
       delete entry.drainTimerDueAtMs;
       if (
         this.entries.get(chatQueueKey(target)) !== entry ||
-        this.isExternalRetryParkActive(entry) ||
-        entry.authenticationPause !== undefined ||
-        entry.worktreeSetupHold !== undefined ||
+        (!retired &&
+          (this.isExternalRetryParkActive(entry) ||
+            entry.authenticationPause !== undefined ||
+            entry.worktreeSetupHold !== undefined ||
+            this.isBackgroundWorkHoldActive(target, entry))) ||
         entry.frozenForDeletion === true ||
-        entry.discardedForDeletion === true ||
-        this.isBackgroundWorkHoldActive(target, entry)
+        entry.discardedForDeletion === true
       ) {
         return;
       }
@@ -8089,7 +8203,11 @@ export class ChatQueueService {
             origin,
             fromQueue,
             authorization,
-            withoutPairingCheck(options),
+            // Stop reaches a terminal send's last check before it is typed.
+            {
+              ...withoutPairingCheck(options),
+              isStopped: (): boolean => isTurnPreparationCancelled(preparation),
+            },
           ),
         );
       const outcome = request.agentSenderProvenance
@@ -8181,6 +8299,26 @@ export class ChatQueueService {
           true,
         );
         this.armHeldWatcherRetry(request, entry);
+        return;
+      }
+      // Stop cancelled this send before it was typed (CAN-8826): settle it as
+      // a dequeued one would be, untyped and not failed.
+      if (
+        isAutoModelRoutingInProgressError(error) &&
+        isTurnPreparationCancelled(preparation) &&
+        entry.discardedForDeletion !== true
+      ) {
+        if ((entry.untaggedTerminals ?? 0) === untaggedTerminalsAtStart)
+          entry.reservation = {
+            kind: 'stop',
+            owner: Symbol('chat-queue-stop'),
+          };
+        await this.settleCancelledHandoffUntilDurable(
+          request,
+          entry,
+          request.userMessageId,
+        );
+        this.removeDispatchOwners(request, entry, { token: dispatchOwner });
         return;
       }
       // Generated input skips submit's pre-dispatch hold check, so a direct

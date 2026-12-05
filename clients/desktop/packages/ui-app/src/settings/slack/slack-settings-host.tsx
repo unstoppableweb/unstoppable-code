@@ -10,9 +10,11 @@ import {
 // Schema-free import: web's signed-in layout mounts this host provider.
 import { settingsRouteToPath } from '@canopy/protocol/settings/route-paths';
 import { useSettingsHost } from '../host/settings-host';
+import { useMessagingThisComputer } from '../messaging/messaging-apps-host';
 
 // ---------------------------------------------------------------------------
-// Slack-local host ports for Account → Integrations → Slack (CAN-7606).
+// Slack-local host ports for Settings → Connections → Messaging apps → Slack
+// (CAN-7606, CAN-9004).
 //
 // Linking a Slack account is a browser round trip through Slack's sign-in.
 // Two hosts start it differently, and shared code only reads which port it
@@ -27,12 +29,10 @@ import { useSettingsHost } from '../host/settings-host';
 //   Slack's sign-in. The section then says to finish in the browser and
 //   reads again until the link lands.
 //
-// Without a provider, Connect opens the web Integrations page in the browser.
+// Without a provider, Connect opens the web Connections page in the browser.
 //
-// The slots are separate: the desktop reports this computer (its relay
-// device and whether it listens for Slack mentions, with a way to change
-// that), and learns whether the section is showing so its own fallback
-// switch never renders where the section is.
+// This computer (its relay device and whether it listens for each channel)
+// comes from the Messaging apps slot, shared by every channel.
 // ---------------------------------------------------------------------------
 
 /** Exactly one: a computer picked here, or a desktop connect intent. */
@@ -200,24 +200,7 @@ export function useSlackLinkHost(): SlackLinkHost {
   return provided ?? handoff;
 }
 
-/** Host-supplied pieces of the Slack section. */
-export interface SlackSettingsSlots {
-  /**
-   * Called with `true` while the Slack section is on the page and `false`
-   * once the Integrations page settles without it, so a host can show its
-   * own fallback only where the section isn't.
-   */
-  readonly onSectionPresence?: (present: boolean) => void;
-  /**
-   * A hook reporting the computer the host runs on, so the section can show
-   * that computer's own link instead of Connect Slack, offer Turn on when it
-   * isn't listening, and stop listening when its link is disconnected.
-   * Stable for the provider's life.
-   */
-  readonly useThisComputer?: () => SlackThisComputerState;
-}
-
-/** The computer a desktop host runs on, as the Slack section needs it. */
+/** The computer a desktop host runs on, as Slack's rows need it. */
 export interface SlackThisComputerState {
   /** This computer's relay device id, or `null` while unknown. */
   readonly deviceId: string | null;
@@ -231,46 +214,22 @@ export interface SlackThisComputerState {
   readonly setListening?: (listening: boolean) => Promise<void>;
 }
 
-const NO_THIS_COMPUTER: SlackThisComputerState = {
-  deviceId: null,
-  listening: null,
-};
-
-function useNoThisComputer(): SlackThisComputerState {
-  return NO_THIS_COMPUTER;
-}
-
-const NO_SLOTS: SlackSettingsSlots = {};
-
-const SlackSettingsSlotsContext = createContext<SlackSettingsSlots>(NO_SLOTS);
-
-export interface SlackSettingsSlotsProviderProps {
-  /** Stable for the provider's life. */
-  readonly slots: SlackSettingsSlots;
-  readonly children: ReactNode;
-}
-
-export function SlackSettingsSlotsProvider({
-  slots,
-  children,
-}: SlackSettingsSlotsProviderProps): JSX.Element {
-  return (
-    <SlackSettingsSlotsContext.Provider value={slots}>
-      {children}
-    </SlackSettingsSlotsContext.Provider>
-  );
-}
-
-export function useSlackSettingsSlots(): SlackSettingsSlots {
-  return useContext(SlackSettingsSlotsContext);
-}
-
 /**
- * The host's computer, or nothing known on a host that doesn't run on one.
- * Slots are stable for a provider's life, so which hook runs is too.
+ * The host's computer as Slack sees it: the Messaging apps slot's computer,
+ * with its Slack listening value. Nothing is known on a host that doesn't
+ * run on a computer.
  */
 export function useSlackThisComputer(): SlackThisComputerState {
-  const { useThisComputer } = useContext(SlackSettingsSlotsContext);
-  const useComputer = useThisComputer ?? useNoThisComputer;
-  return useComputer();
+  const computer = useMessagingThisComputer();
+  const { setListening } = computer;
+  return {
+    deviceId: computer.deviceId,
+    listening: computer.listening('slack'),
+    ...(setListening === undefined
+      ? {}
+      : {
+          setListening: (listening: boolean): Promise<void> =>
+            setListening('slack', listening),
+        }),
+  };
 }

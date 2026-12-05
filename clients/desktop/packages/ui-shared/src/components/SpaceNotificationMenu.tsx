@@ -62,7 +62,7 @@ export const SPACE_NOTIFICATION_MENU_HEADING = 'Notifications';
 
 /** Status and failure lines every host shows for the same situation. */
 export const SPACE_NOTIFICATION_MENU_COPY = {
-  signIn: 'Sign in to choose notifications for this space.',
+  signIn: 'Log in to choose notifications for this space.',
   writesClosed: 'Changing this isn’t available right now.',
   loadFailed: 'Couldn’t load notifications.',
   saveFailed: 'Couldn’t save. Try again.',

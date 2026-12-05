@@ -836,11 +836,11 @@ export class CopilotProvider implements AgentProvider {
           const lines = [
             ...(needsSignIn.length === 1
               ? [
-                  `${needsSignIn[0]} needs sign-in. Connect it in the Activity panel to use its tools.`,
+                  `${needsSignIn[0]} needs login. Connect it in the Activity panel to use its tools.`,
                 ]
               : needsSignIn.length > 1
                 ? [
-                    `${listNames(needsSignIn)} need sign-in. Connect them in the Activity panel to use their tools.`,
+                    `${listNames(needsSignIn)} need login. Connect them in the Activity panel to use their tools.`,
                   ]
                 : []),
             ...unavailable

@@ -41,6 +41,7 @@ export function mainAdvisorChatSettingsHost(options: {
   return {
     readUiState: () => reads.readUiState(),
     readTabs: (projectId, worktreeId) => reads.readTabs(projectId, worktreeId),
+    pipelineAssistantScope: () => reads.pipelineAssistantScope(),
     locateCoworkChat: (projectId, chatId) =>
       reads.locateCoworkChat(projectId, chatId),
     isMainWindowOpen: () => {

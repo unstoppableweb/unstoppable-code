@@ -126,7 +126,7 @@ function LinearTicketCard({
 }: LinearTicketCardProps): JSX.Element {
   const description = ticket.description?.trim() ?? '';
   return (
-    <Surface variant="inset" padding="compact">
+    <Surface variant="sunken" corner="8" padding="compact">
       <div className="flex items-start gap-2">
         <Stack gap="inline" className="min-w-0 flex-1">
           <div className="flex items-center gap-2">
@@ -244,7 +244,7 @@ function LinearSearch({
         data-testid="create-task-linear-search"
       />
       {dropdownContent && (
-        <Surface variant="inset" className="overflow-hidden">
+        <Surface variant="sunken" corner="8" className="overflow-hidden">
           <div className="max-h-64 overflow-y-auto">{dropdownContent}</div>
         </Surface>
       )}
@@ -305,7 +305,7 @@ function BranchResultList({
   onSelect,
 }: Pick<BranchResultsProps, 'options' | 'onSelect'>): JSX.Element {
   return (
-    <Surface variant="inset" className="overflow-hidden">
+    <Surface variant="sunken" corner="8" className="overflow-hidden">
       <ul className="max-h-64 overflow-y-auto p-1">
         {options.map((option) => {
           const badge = getBranchProvenanceBadge(option);
@@ -360,7 +360,7 @@ function BranchResults({
   }
   if (options.length === 0) {
     return (
-      <Surface variant="inset">
+      <Surface variant="sunken" corner="8">
         <p className="px-3 py-2 text-xs fg-secondary">No matching branches</p>
       </Surface>
     );
@@ -381,7 +381,7 @@ function PrPreview({
 }: PrPreviewProps): JSX.Element | null {
   if (resolving) {
     return (
-      <Surface variant="inset">
+      <Surface variant="sunken" corner="8">
         <div className="flex items-center justify-center px-3 py-3 fg-secondary">
           <LoadingSpinner />
         </div>
@@ -405,7 +405,8 @@ function PrPreview({
   return (
     <Surface
       data-testid="create-from-pr-card"
-      variant="inset"
+      variant="sunken"
+      corner="8"
       gap="inline"
       padding="compact"
     >
@@ -758,7 +759,7 @@ export function CreateTaskModal({
         ) : (
           <>
             {contextChanged && (
-              <Surface variant="outline" size="small">
+              <Surface variant="outline" corner="8">
                 <p
                   className="px-3 py-2 text-xs fg-secondary"
                   role="status"
@@ -800,7 +801,8 @@ export function CreateTaskModal({
                 {mode === 'branch' &&
                   (selectedBranch ? (
                     <Surface
-                      variant="inset"
+                      variant="sunken"
+                      corner="8"
                       padding="compact"
                       data-testid="create-from-branch-selected"
                     >

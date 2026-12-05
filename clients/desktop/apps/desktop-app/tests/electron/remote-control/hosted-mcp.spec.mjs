@@ -2074,7 +2074,12 @@ test('a Slack session reaches the Orchestrator only behind its gate, in one Slac
     // The turn completes and its tab closes on its own.
     await expect
       .poll(() => status('slack-message-1'), { ...POLL, timeout: 90_000 })
-      .toEqual({ state: 'completed', worktreeId: entryId, closed: true });
+      .toEqual({
+        state: 'completed',
+        worktreeId: entryId,
+        closed: true,
+        watchers: { armedThisTurn: false, pending: false },
+      });
 
     // The Slack sender, verified, on the Orchestrator's own model.
     const page = await settle(
@@ -2125,7 +2130,12 @@ test('a Slack session reaches the Orchestrator only behind its gate, in one Slac
     });
     await expect
       .poll(() => status('slack-message-2'), { ...POLL, timeout: 90_000 })
-      .toEqual({ state: 'completed', worktreeId: entryId, closed: true });
+      .toEqual({
+        state: 'completed',
+        worktreeId: entryId,
+        closed: true,
+        watchers: { armedThisTurn: false, pending: false },
+      });
 
     // Another person asking in the same Slack thread gets their own tab.
     const third = `Canopy-CSLACK${randomBytes(4).toString('hex')}`;
@@ -2150,7 +2160,12 @@ test('a Slack session reaches the Orchestrator only behind its gate, in one Slac
         ...POLL,
         timeout: 90_000,
       })
-      .toEqual({ state: 'completed', worktreeId: entryId, closed: true });
+      .toEqual({
+        state: 'completed',
+        worktreeId: entryId,
+        closed: true,
+        watchers: { armedThisTurn: false, pending: false },
+      });
 
     expect((await slackEntries()).map((entry) => entry.id)).toEqual([entryId]);
     const state = await desktop.window.evaluate(
@@ -2207,7 +2222,12 @@ test('a Slack session reaches the Orchestrator only behind its gate, in one Slac
     ]);
     await expect
       .poll(() => status('slack-message-4'), { ...POLL, timeout: 90_000 })
-      .toEqual({ state: 'completed', worktreeId: newEntryId, closed: true });
+      .toEqual({
+        state: 'completed',
+        worktreeId: newEntryId,
+        closed: true,
+        watchers: { armedThisTurn: false, pending: false },
+      });
 
     // A Slack session reads no other entry, and no ordinary project.
     const elsewhere = await settle(

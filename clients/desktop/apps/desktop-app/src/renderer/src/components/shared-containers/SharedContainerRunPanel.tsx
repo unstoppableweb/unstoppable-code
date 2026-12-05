@@ -115,7 +115,7 @@ function SharedContainerRunCommandRow({
     <Surface
       as="li"
       variant="outline"
-      size="small"
+      corner="8"
       data-testid={`shared-container-run-command-${command.name}`}
     >
       <div className="px-2 py-1.5">

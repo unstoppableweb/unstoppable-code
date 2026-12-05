@@ -4,7 +4,6 @@ import { DEFAULT_VOICE_DICTATION_ENABLED } from '@canopy/desktop-shared/constant
 import type {
   VoiceIsSupportedResponse,
   VoiceMicrophoneAccess,
-  VoiceSpeechRecognitionAccess,
 } from '@canopy/desktop-shared/types';
 import {
   isVoiceDictationPlatform,
@@ -15,10 +14,7 @@ import {
   StatusLabel,
   ToggleSwitch,
 } from '@canopy/ui-shared/components';
-import {
-  MICROPHONE_PRIVACY_SETTINGS_URL,
-  SPEECH_PRIVACY_SETTINGS_URL,
-} from '@/lib/voice/voice-error';
+import { MICROPHONE_PRIVACY_SETTINGS_URL } from '@/lib/voice/voice-error';
 import { notifyVoiceDictationEnabledChanged } from '@/lib/voice/voice-dictation-pref';
 import { localPlatform } from '@/lib/local-platform';
 import { SettingsRow } from './SettingsLayout';
@@ -57,13 +53,12 @@ function openPrivacyPane(url: string): void {
 /**
  * The first thing that stops dictation from working, or `null` when nothing
  * known does. A microphone macOS has not asked about yet is not a problem:
- * the first dictation asks. A missing Linux speech model is shown by the
- * Speech model row under this one, with its download.
+ * the first dictation asks. A missing speech model is shown by the Speech
+ * model row under this one, with its download.
  */
 function readinessProblem(
   support: SupportState,
   microphone: VoiceMicrophoneAccess | null,
-  speech: VoiceSpeechRecognitionAccess | null,
   recheck: () => void,
 ): DictationProblem | null {
   if (
@@ -94,59 +89,32 @@ function readinessProblem(
       fix: null,
     };
   }
-  if (speech === 'denied') {
-    return {
-      text: "Can't work until you allow Speech Recognition.",
-      fix: {
-        label: 'Fix',
-        run: () => openPrivacyPane(SPEECH_PRIVACY_SETTINGS_URL),
-      },
-    };
-  }
-  if (speech === 'restricted') {
-    return {
-      text: "Can't work: Speech Recognition is restricted by system policy.",
-      fix: null,
-    };
-  }
   return null;
 }
 
 /**
- * Shortcuts → Dictation: one switch. What dictation needs
- * (on-device speech recognition, and on macOS the microphone and Speech
- * Recognition permissions) only matters when it can't work, so then the
- * row's subtitle says why with the one button that fixes it. The microphone
- * is read again when the window regains focus, after a change in System
- * Settings. On Linux the Speech model row follows it.
+ * Shortcuts → Dictation: one switch. What dictation needs (the speech
+ * model, and on macOS the microphone permission) only matters when it
+ * can't work, so then the row's subtitle says why with the one button that
+ * fixes it. The microphone is read again when the window regains focus,
+ * after a change in System Settings. The Speech model row follows it.
  *
  * Hidden where dictation does not run (Windows).
  */
 export function DictationSettingRows(): JSX.Element | null {
   const platform = localPlatform();
   if (!isVoiceDictationPlatform(platform)) return null;
-  return (
-    <DictationRows
-      systemAccess={isVoiceSystemAccessPlatform(platform)}
-      managedModel={platform === 'linux'}
-    />
-  );
+  return <DictationRows systemAccess={isVoiceSystemAccessPlatform(platform)} />;
 }
 
 function DictationRows({
   systemAccess,
-  managedModel,
 }: {
   readonly systemAccess: boolean;
-  /** Linux dictation loads the managed speech model; macOS uses the system's. */
-  readonly managedModel: boolean;
 }): JSX.Element {
   const [enabled, setEnabled] = useState(DEFAULT_VOICE_DICTATION_ENABLED);
   const [support, setSupport] = useState<SupportState>({ status: 'checking' });
   const [microphone, setMicrophone] = useState<VoiceMicrophoneAccess | null>(
-    null,
-  );
-  const [speech, setSpeech] = useState<VoiceSpeechRecognitionAccess | null>(
     null,
   );
 
@@ -207,18 +175,7 @@ function DictationRows({
   const recheck = useCallback((): void => {
     void readSupport(true);
     void readMicrophone();
-    if (systemAccess) {
-      // Asks for Speech Recognition only when macOS has not decided yet,
-      // and answers with its state either way.
-      void window.api.voice
-        .requestSystemAccess()
-        .then((access) => setSpeech(access.speechRecognition))
-        .catch((error: unknown) => {
-          reportClientAppError(error);
-          setSpeech(null);
-        });
-    }
-  }, [readMicrophone, readSupport, systemAccess]);
+  }, [readMicrophone, readSupport]);
 
   const handleToggle = useCallback((next: boolean): void => {
     setEnabled(next);
@@ -231,7 +188,7 @@ function DictationRows({
   }, [readSupport]);
 
   const problem = enabled
-    ? readinessProblem(support, microphone, speech, recheck)
+    ? readinessProblem(support, microphone, recheck)
     : null;
 
   return (
@@ -272,9 +229,7 @@ function DictationRows({
           </>
         }
       />
-      {managedModel ? (
-        <SpeechModelRow onInstalledChange={handleModelInstalledChange} />
-      ) : null}
+      <SpeechModelRow onInstalledChange={handleModelInstalledChange} />
     </>
   );
 }

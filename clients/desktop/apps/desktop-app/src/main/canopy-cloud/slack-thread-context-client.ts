@@ -105,7 +105,11 @@ function failureFromError(
   return { kind: 'invalid_response' };
 }
 
-async function post<Schema extends z.ZodType>(
+/**
+ * One POST to a hosted Slack thread route, parsed with `schema`. Shared with
+ * the thread-updates wake (`slack-thread-updates-client.ts`).
+ */
+export async function postSlackThreadRoute<Schema extends z.ZodType>(
   transport: SlackThreadContextTransport,
   pathname: string,
   body: unknown,
@@ -149,7 +153,7 @@ export function createSlackThreadContextClient(
 ): SlackThreadContextClient {
   return {
     read: (request, signal) =>
-      post(
+      postSlackThreadRoute(
         transport,
         SLACK_THREAD_CONTEXT_PATH,
         request,
@@ -158,7 +162,7 @@ export function createSlackThreadContextClient(
         signal,
       ),
     openFile: (request, signal) =>
-      post(
+      postSlackThreadRoute(
         transport,
         SLACK_THREAD_CONTEXT_FILE_PATH,
         request,

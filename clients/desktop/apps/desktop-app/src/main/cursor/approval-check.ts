@@ -294,7 +294,7 @@ export async function runCursorApprovalCheck(options: {
       message:
         error instanceof Error && error.message.startsWith('Cursor CLI ')
           ? error.message
-          : 'The Cursor check could not complete. Check the executable and CLI sign-in, then try again.',
+          : 'The Cursor check could not complete. Check the executable and CLI login, then try again.',
     };
   } finally {
     clearTimeout(deadline);

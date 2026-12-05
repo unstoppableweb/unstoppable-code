@@ -430,7 +430,7 @@ test('Run on keeps each destination on this computer and starts a cloud run in t
     cloud.state.preparing = 1;
     cloud.state.signedOut = 1;
     await runTaskInCloud();
-    await expect(window.getByText('Sign in to run workflows')).toBeVisible({
+    await expect(window.getByText('Log in to run workflows')).toBeVisible({
       timeout: 30_000,
     });
     git('checkout', '-q', '-b', 'moved-after-refusal');

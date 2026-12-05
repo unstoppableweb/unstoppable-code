@@ -7,14 +7,18 @@ import { linuxUpdateCopy } from '@canopy/desktop-shared/lib/linux-update-copy';
 import { restoreStartupEnvironmentForRelaunch } from '@canopy/execution-engine/pipelines/config-paths';
 import {
   detectLinuxInstallSource,
+  probeLinuxInstallSource,
   installedLinuxPackageArchitecture,
   PACMAN_UPDATE_COMMAND,
   type LinuxPackageArchitecture,
+  type LinuxInstallRoots,
   type PackageManagedLinuxInstallSource,
 } from './updater/linux-manual-update';
 import {
   createDpkgBackend,
+  createPacmanBackend,
   watchInstalledPackage,
+  watchPacmanRegistration,
   type InstalledPackageWatch,
 } from './updater/linux-installed-package';
 import { systemUpdaterAvailable } from './updater/linux-system-updater';
@@ -136,7 +140,7 @@ type ProgressInfoLike = {
 type BeforeInstallUpdate = () => Promise<void>;
 interface UpdaterOptions {
   isWorkflowDirty: () => boolean;
-  linuxRoots?: { dpkgDir: string; execPath?: string };
+  linuxRoots?: { dpkgDir?: string; pacmanDir?: string; execPath?: string };
   isPackageTransactionRunning?: () => boolean;
   /** Host supplies the routed terminal port without loading the PTY graph here. */
   startPackageTransactionTracking?: (
@@ -164,11 +168,14 @@ let installInFlight: Promise<void> | null = null;
 let unsubscribeChatSessionActivity: (() => void) | null = null;
 let activeTargetUpdate: TargetUpdateInfo | null = null;
 let updaterGeneration = 0;
+let updaterActive = false;
 let isWorkflowDirty: () => boolean = () => false;
 let isPackageTransactionRunning: () => boolean = () => false;
 let linuxRoots: UpdaterOptions['linuxRoots'];
 let linuxInstalledPackageWatch: InstalledPackageWatch | null = null;
 let linuxInstalledPackageWatchStart: Promise<void> | null = null;
+let stopLinuxInstalledPackageRegistration: (() => void) | null = null;
+let startPackageTransactionTracking: UpdaterOptions['startPackageTransactionTracking'];
 let stopPackageTransactionTracking: (() => void) | null = null;
 /**
  * Cached GitHub token used to configure the electron-updater feed URL.
@@ -752,28 +759,52 @@ function linuxRelaunchBlockReason(): string | null {
   return null;
 }
 
-function linuxInstallRoots(): { dpkgInfoDir?: string; execPath?: string } {
+function linuxInstallRoots(): LinuxInstallRoots {
   return linuxRoots
     ? {
-        dpkgInfoDir: join(linuxRoots.dpkgDir, 'info'),
+        dpkgInfoDir: linuxRoots.dpkgDir
+          ? join(linuxRoots.dpkgDir, 'info')
+          : undefined,
+        pacmanLocalDir: linuxRoots.pacmanDir
+          ? join(linuxRoots.pacmanDir, 'local')
+          : undefined,
         execPath: linuxRoots.execPath,
       }
     : {};
 }
 
-async function startLinuxInstalledPackageWatch(
-  options?: UpdaterOptions,
-): Promise<void> {
+async function startLinuxInstalledPackageWatch(): Promise<void> {
   if (hostPlatformOperatingSystem() !== 'linux' || !app.isPackaged) return;
   const generation = updaterGeneration;
-  const source = await detectLinuxInstallSource(linuxInstallRoots());
-  if (generation !== updaterGeneration || source.kind !== 'deb') return;
-  const backend = createDpkgBackend({
-    packageName: source.packageName,
-    dpkgDir: linuxRoots?.dpkgDir,
-  });
+  const source = await probeLinuxInstallSource(linuxInstallRoots());
+  if (generation !== updaterGeneration) return;
+  if (source.kind === 'unknown') {
+    stopLinuxInstalledPackageRegistration ??= watchPacmanRegistration(
+      linuxRoots?.pacmanDir ?? '/var/lib/pacman',
+      async (): Promise<void> => {
+        if (generation === updaterGeneration)
+          await ensureLinuxInstalledPackageWatch();
+      },
+    );
+    return;
+  }
+  stopLinuxInstalledPackageRegistration?.();
+  stopLinuxInstalledPackageRegistration = null;
+  if (source.kind !== 'deb' && source.kind !== 'pacman') return;
+  const backend =
+    source.kind === 'deb'
+      ? createDpkgBackend({
+          packageName: source.packageName,
+          dpkgDir: linuxRoots?.dpkgDir,
+        })
+      : createPacmanBackend({
+          packageName: source.packageName,
+          ownedPath: source.ownedPath,
+          pacmanDir: linuxRoots?.pacmanDir,
+        });
+  if (generation !== updaterGeneration) return;
   stopPackageTransactionTracking =
-    options?.startPackageTransactionTracking?.(
+    startPackageTransactionTracking?.(
       backend.transactionProcessNames,
       maybeRunDeferredInstall,
     ) ?? null;
@@ -785,7 +816,7 @@ async function startLinuxInstalledPackageWatch(
       const wasSuspended =
         hasLinuxInstalledUpdate() && updateState.phase === 'idle';
       const info: UpdateInfoData = {
-        version: backend.toAppVersion(rawVersion),
+        version: backend.toAppVersion(rawVersion).slice(0, 128) || 'unknown',
         installedByPackageManager: true,
       };
       activeTargetUpdate = null;
@@ -841,8 +872,25 @@ async function startLinuxInstalledPackageWatch(
   await linuxInstalledPackageWatch.readNow();
 }
 
+function ensureLinuxInstalledPackageWatch(): Promise<void> {
+  if (!updaterActive) return Promise.resolve();
+  if (linuxInstalledPackageWatchStart === null) {
+    const generation = updaterGeneration;
+    linuxInstalledPackageWatchStart = startLinuxInstalledPackageWatch()
+      .catch((error: unknown) => {
+        logMainProcessWarn('Installed package watcher could not start', error);
+      })
+      .finally(() => {
+        // Keep update checks as a secondary registration retry path.
+        if (generation === updaterGeneration && !linuxInstalledPackageWatch)
+          linuxInstalledPackageWatchStart = null;
+      });
+  }
+  return linuxInstalledPackageWatchStart;
+}
+
 async function readLinuxInstalledPackage(): Promise<void> {
-  await linuxInstalledPackageWatchStart;
+  await ensureLinuxInstalledPackageWatch();
   await linuxInstalledPackageWatch?.readNow();
 }
 
@@ -1250,7 +1298,9 @@ async function shouldCheckAutomatically(): Promise<boolean> {
 }
 
 async function runAutomaticCheck(): Promise<void> {
-  if (!(await shouldCheckAutomatically())) return;
+  const generation = updaterGeneration;
+  if (!(await shouldCheckAutomatically()) || generation !== updaterGeneration)
+    return;
   await checkForUpdates();
 }
 
@@ -1419,18 +1469,14 @@ export function startUpdater(
   // Keep only the window reference so manual actions can explain the policy.
   // Local-only and self-host builds never schedule an update check either.
   if (isSourceDistribution() || isLocalOnlyBuild()) return;
+  updaterActive = true;
   beforeInstallUpdate = beforeInstall ?? null;
   isWorkflowDirty = options?.isWorkflowDirty ?? ((): boolean => false);
   isPackageTransactionRunning =
     options?.isPackageTransactionRunning ?? ((): boolean => false);
   linuxRoots = options?.linuxRoots;
-  if (linuxInstalledPackageWatchStart === null) {
-    linuxInstalledPackageWatchStart = startLinuxInstalledPackageWatch(
-      options,
-    ).catch((error: unknown) => {
-      logMainProcessWarn('Installed package watcher could not start', error);
-    });
-  }
+  startPackageTransactionTracking = options?.startPackageTransactionTracking;
+  void ensureLinuxInstalledPackageWatch();
   if (unsubscribeChatSessionActivity === null) {
     unsubscribeChatSessionActivity = subscribeChatSessionActivity(() => {
       maybeRunDeferredInstall();
@@ -1441,10 +1487,14 @@ export function startUpdater(
 }
 
 export function stopUpdater(): void {
+  updaterActive = false;
   updaterGeneration += 1;
+  stopLinuxInstalledPackageRegistration?.();
+  stopLinuxInstalledPackageRegistration = null;
   linuxInstalledPackageWatch?.dispose();
   linuxInstalledPackageWatch = null;
   linuxInstalledPackageWatchStart = null;
+  startPackageTransactionTracking = undefined;
   stopPackageTransactionTracking?.();
   stopPackageTransactionTracking = null;
   isWorkflowDirty = (): boolean => false;

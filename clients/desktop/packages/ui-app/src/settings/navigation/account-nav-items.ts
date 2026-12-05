@@ -88,7 +88,7 @@ export const ACCOUNT_NAV_ITEMS: readonly AccountNavItem[] = [
   {
     key: 'account',
     label: 'Account',
-    description: 'Your name, photo and how you sign in.',
+    description: 'Your name, photo and how you log in.',
     href: '/account',
     icon: User,
   },
@@ -119,7 +119,7 @@ export const ACCOUNT_NAV_ITEMS: readonly AccountNavItem[] = [
     // the page key and the GitHub return page keep "integrations".
     label: 'Connections',
     description:
-      'Connect the accounts agents use to work for you, such as GitHub.',
+      'Connect accounts agents use, and the apps you message your computer from.',
     href: '/account/integrations',
     icon: PluginsIcon,
   },

@@ -43,7 +43,7 @@ const SHORTCUT_ENTRIES: readonly DesktopSettingsSearchEntry[] =
 export const APP_SEARCH_ENTRIES: readonly DesktopSettingsSearchEntry[] = [
   {
     id: 'general-launch-at-login',
-    label: `Open ${brandText.appName} when you sign in`,
+    label: `Open ${brandText.appName} when you log in`,
     tabId: 'advanced',
     keywords: 'This computer launch at login startup autostart boot',
     scrollTo: 'settings-canopy-launch-at-login',

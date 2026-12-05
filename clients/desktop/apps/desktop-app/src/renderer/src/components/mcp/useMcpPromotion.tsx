@@ -13,7 +13,7 @@ import {
   requireCapturedMcpAccount,
 } from './mcpManagementOperations';
 
-const SIGN_IN_REQUIRED = 'Sign in to connect account servers.';
+const SIGN_IN_REQUIRED = 'Log in to connect account servers.';
 
 interface PromotionPrompt {
   readonly kind: 'confirm' | 'token';

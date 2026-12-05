@@ -35,6 +35,12 @@ export interface PipelineEditorControllerTarget {
 export interface PipelineEditorControllerAdapter {
   /** Latest editor target backing this adapter. */
   getTarget: () => PipelineEditorControllerTarget;
+  /**
+   * The workflow assistant scope this editor is bound to, when one is (phase
+   * 01g binds it). A workflow assistant turn's tools act only on an editor
+   * bound to the turn's own scope.
+   */
+  getWorkflowScopeId?: () => string | undefined;
   /** Latest `usePipelineEditor` return for the mounted editor. */
   getEditor: () => UsePipelineEditorReturn;
   /** True when the editor's main view is the raw YAML textarea. */

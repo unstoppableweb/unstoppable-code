@@ -80,16 +80,34 @@ export function hostOwnedChildAddon(): string | undefined {
 }
 
 /**
- * Electron main addon selection keyed strictly on `app.isPackaged`, never on
- * compiled release flavor (`getCanopyRuntimeMode()`), so unpackaged `rc`
- * launches load the checkout-staged addon instead of `resources/cli`.
+ * Electron uses `app.isPackaged`, not the compiled release flavor, so
+ * unpackaged `rc` launches still load the checkout addon. UI automation
+ * stages the same architecture-specific layout under its isolated lane root
+ * instead. Only an unpackaged E2E build can use that explicit root.
  */
 export function selectElectronOwnedChildAddon(
   isPackaged: boolean,
   host: Omit<W5ConfinementAddonHost, 'runtimeMode'> = currentAddonHost(),
 ): string | undefined {
+  let sourceDirectory = host.sourceDirectory;
+  if (!isPackaged && typeof __CANOPY_E2E__ !== 'undefined' && __CANOPY_E2E__) {
+    const laneRoot = process.env.CANOPY_E2E_LANE_RUNTIME_ROOT;
+    if (laneRoot !== undefined) {
+      const path = host.os === 'win32' ? win32 : posix;
+      const validLaneRoot =
+        host.os === 'win32'
+          ? /^[A-Za-z]:[\\/]/.test(laneRoot)
+          : path.isAbsolute(laneRoot);
+      if (!validLaneRoot) {
+        return undefined;
+      }
+      // Match productDaemonTargets in scripts/lib/e2e-daemon-product-bridge.mjs.
+      sourceDirectory = path.join(laneRoot, '.cache/native-owned-child');
+    }
+  }
   return selectOwnedChildAddon({
     ...host,
+    sourceDirectory,
     runtimeMode: isPackaged ? 'prod' : 'dev',
   });
 }

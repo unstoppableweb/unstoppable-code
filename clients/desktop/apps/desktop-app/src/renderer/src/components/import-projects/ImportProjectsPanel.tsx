@@ -712,8 +712,8 @@ export function ImportProjectsPanel({
             return (
               <Surface
                 as="li"
-                variant="group"
-                size="small"
+                variant="subtle"
+                corner="8"
                 key={result.candidateId}
                 data-testid={`import-projects-result-${result.candidateId}`}
                 data-status={result.status}
@@ -758,8 +758,8 @@ export function ImportProjectsPanel({
         {detectedPlugins.length > 0 && (
           <Surface
             variant="outline"
+            corner="8"
             gap="inline"
-            size="small"
             data-testid="import-projects-plugins"
           >
             <div className="flex flex-col gap-2 px-3 py-2">
@@ -773,7 +773,7 @@ export function ImportProjectsPanel({
               </p>
               <p className="mt-0.5 text-xs fg-secondary">
                 Adding them keeps your preferred plugins in one place. Plugins
-                that need sign-in ask for it in {CUSTOMIZE_LABEL}.
+                that need login ask for it in {CUSTOMIZE_LABEL}.
               </p>
               <div className="flex items-center gap-2">
                 <Button
@@ -836,8 +836,8 @@ export function ImportProjectsPanel({
     <div className={wrapperClass} data-testid="import-projects-choose">
       {scopingContext?.kind === 'organization' && (
         <Surface
-          variant="group"
-          size="small"
+          variant="subtle"
+          corner="8"
           role="note"
           data-testid="import-projects-personal-notice"
         >
@@ -973,7 +973,7 @@ export function ImportProjectsPanel({
                 as="li"
                 key={candidate.id}
                 variant="outline"
-                size="small"
+                corner="8"
                 selected={checked}
                 data-testid={`import-projects-row-${candidate.id}`}
                 data-status={candidate.status}

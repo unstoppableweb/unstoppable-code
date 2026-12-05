@@ -25,6 +25,7 @@ import type {
   CapabilityPackageInstallRecordV1,
   PipelinePackageInstallRecordV1,
 } from '@canopy/execution-engine/types/pipeline';
+import type { CorePipelineDefinitionReplayControls } from '@canopy/core-runtime/node/pipeline';
 import {
   assertRowWritable,
   createPipelineInstallJournal,
@@ -32,6 +33,22 @@ import {
   type PipelineInstallJournalEnvironment,
   type PipelineInstallJournalIntent,
 } from '@canopy/core-runtime/node/pipeline/store';
+import {
+  parseWorkspaceContext,
+  serializeWorkspaceContext,
+} from '@canopy/protocol/workspace-context';
+import { peekDesktopCanopyRuntime } from '../canopy-runtime/desktop-runtime-access';
+import {
+  getWorkflowChatRegistry,
+  WorkflowDraftPromotionError,
+  type WorkflowChatRegistry,
+} from '../pipeline-editor/workflow-chat-registry';
+import {
+  getWorkflowSealedStorage,
+  isWorkflowSealedEnvelope,
+  type WorkflowSealedStorage,
+} from '../pipeline-editor/workflow-sealed-storage';
+import { isRecord } from '../lib/type-guards';
 import {
   readCommittedInstallSubscriptionVersion,
   recordCommittedSharedItemInstall,
@@ -53,6 +70,7 @@ import {
 } from '../lib/paths';
 import { createResourceInstallReceiptsStore } from '../lib/resource-install-receipts';
 import {
+  confirmCommittedUserPipelineOwnerDurable,
   deleteUserPipelineLocalMetadata,
   setUserPipelineAgentAuthorIfCurrent,
 } from './pipeline-local-metadata-store';
@@ -76,6 +94,7 @@ export {
   type PipelineDefinitionRecovery,
   type PipelineDefinitionRecoveryRefusal,
   type PipelineInstallIntentSource,
+  type UnresolvedCommittedImportReceipt,
 } from '@canopy/core-runtime/node/pipeline/store';
 
 /** A run start's wait for its definition's rollback (CAN-7308) is main's job. */
@@ -88,6 +107,233 @@ export type PipelineInstallIntent = PipelineInstallJournalIntent<
   InstallReceipt,
   PipelinePackageInstallRecordV1
 >;
+
+const HEX_64 = /^[0-9a-f]{64}$/;
+const COMMIT_RECEIPT_AAD_PURPOSE = 'pipeline-install-commit-receipt';
+
+/**
+ * Sealed commit receipt payload embedded in version-7 install intents
+ * (`commitReceiptCiphertext`, CAN-8244 phase 01h3). Encrypted under the
+ * workflow vault `metadata` key so downgraded builds never see plaintext
+ * owner, draftKey, callerKey, or idempotency details.
+ */
+export interface CommittedImportReceiptPayload {
+  readonly version: 1;
+  readonly draftKey?: string;
+  readonly callerKey: string;
+  readonly createIdempotencyKey: string;
+  readonly requestFingerprint: string;
+  readonly definitionId: string;
+  readonly revision: number;
+  readonly checksum: string;
+  readonly enabled: boolean;
+  readonly owner: string;
+  readonly remoteDefinitionId: string;
+  readonly remoteVersion: string | null;
+}
+
+function parseCommittedImportReceiptPayload(
+  value: unknown,
+): CommittedImportReceiptPayload | null {
+  if (!isRecord(value) || value.version !== 1) return null;
+  if (
+    (value.draftKey !== undefined &&
+      (typeof value.draftKey !== 'string' ||
+        value.draftKey.trim() === '' ||
+        value.draftKey.length > 256)) ||
+    typeof value.callerKey !== 'string' ||
+    !HEX_64.test(value.callerKey) ||
+    typeof value.createIdempotencyKey !== 'string' ||
+    value.createIdempotencyKey.trim() === '' ||
+    value.createIdempotencyKey.length > 256 ||
+    typeof value.requestFingerprint !== 'string' ||
+    !HEX_64.test(value.requestFingerprint) ||
+    typeof value.definitionId !== 'string' ||
+    value.definitionId.trim() === '' ||
+    value.definitionId.length > 512 ||
+    typeof value.revision !== 'number' ||
+    !Number.isSafeInteger(value.revision) ||
+    value.revision <= 0 ||
+    typeof value.checksum !== 'string' ||
+    value.checksum.trim() === '' ||
+    value.checksum.length > 512 ||
+    typeof value.enabled !== 'boolean' ||
+    typeof value.owner !== 'string' ||
+    typeof value.remoteDefinitionId !== 'string' ||
+    value.remoteDefinitionId.trim() === '' ||
+    (value.remoteVersion !== null && typeof value.remoteVersion !== 'string')
+  ) {
+    return null;
+  }
+  const ownerCtx = parseWorkspaceContext(value.owner);
+  if (ownerCtx === null) return null;
+  return {
+    version: 1,
+    ...(value.draftKey === undefined ? {} : { draftKey: value.draftKey }),
+    callerKey: value.callerKey,
+    createIdempotencyKey: value.createIdempotencyKey,
+    requestFingerprint: value.requestFingerprint,
+    definitionId: value.definitionId,
+    revision: value.revision,
+    checksum: value.checksum,
+    enabled: value.enabled,
+    owner: serializeWorkspaceContext(ownerCtx),
+    remoteDefinitionId: value.remoteDefinitionId,
+    remoteVersion: value.remoteVersion,
+  };
+}
+
+export async function sealCommittedImportReceipt(
+  intentId: string,
+  payload: CommittedImportReceiptPayload,
+  storage: WorkflowSealedStorage = getWorkflowSealedStorage(),
+): Promise<string> {
+  const validated = parseCommittedImportReceiptPayload(payload);
+  if (!validated) throw new Error('Invalid committed import receipt payload.');
+  const envelope = await storage.seal(
+    'metadata',
+    { purpose: COMMIT_RECEIPT_AAD_PURPOSE, intentId },
+    JSON.stringify(validated),
+  );
+  return envelope.toString('base64');
+}
+
+export async function openCommittedImportReceipt(
+  intentId: string,
+  ciphertext: string,
+  storage: WorkflowSealedStorage = getWorkflowSealedStorage(),
+): Promise<CommittedImportReceiptPayload> {
+  const bytes = Buffer.from(ciphertext, 'base64');
+  if (!isWorkflowSealedEnvelope(bytes)) {
+    throw new Error('Committed import receipt is not a sealed envelope.');
+  }
+  const plaintext = await storage.open(
+    'metadata',
+    { purpose: COMMIT_RECEIPT_AAD_PURPOSE, intentId },
+    bytes,
+  );
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(plaintext.toString('utf8'));
+  } catch {
+    throw new Error('Committed import receipt payload is not valid JSON.');
+  }
+  const validated = parseCommittedImportReceiptPayload(parsed);
+  if (!validated)
+    throw new Error('Committed import receipt payload is invalid.');
+  return validated;
+}
+
+export interface CommittedImportReceiptRecoveryDependencies {
+  readonly replays: () => CorePipelineDefinitionReplayControls | null;
+  readonly registry: () => WorkflowChatRegistry;
+  readonly storage: () => WorkflowSealedStorage;
+}
+
+const defaultReceiptDependencies: CommittedImportReceiptRecoveryDependencies = {
+  replays: () => peekDesktopCanopyRuntime()?.pipelineDefinitionReplays ?? null,
+  registry: () => getWorkflowChatRegistry(),
+  storage: () => getWorkflowSealedStorage(),
+};
+
+let receiptDependencies: CommittedImportReceiptRecoveryDependencies =
+  defaultReceiptDependencies;
+
+/** Test/runtime hook to wire custom replay controls, registry, or sealed storage. */
+export function setCommittedImportReceiptRecoveryDependencies(
+  overrides: Partial<CommittedImportReceiptRecoveryDependencies> | null,
+): void {
+  receiptDependencies = overrides
+    ? { ...defaultReceiptDependencies, ...overrides }
+    : defaultReceiptDependencies;
+}
+
+async function finalizeDesktopCommittedImportReceipt(
+  commitReceiptCiphertext: string,
+  context: {
+    readonly intentId: string;
+    readonly recovery: 'live' | 'replay';
+    readonly skipReplayReceiptPublication?: boolean;
+  },
+): Promise<void> {
+  const payload = await openCommittedImportReceipt(
+    context.intentId,
+    commitReceiptCiphertext,
+    receiptDependencies.storage(),
+  );
+  const ownerResult = confirmCommittedUserPipelineOwnerDurable(
+    payload.definitionId,
+    payload.owner,
+  );
+  if (!ownerResult.ok) {
+    throw new Error(ownerResult.message);
+  }
+  const publishRecoveredReceipt = context.skipReplayReceiptPublication !== true;
+  const replays = publishRecoveredReceipt
+    ? receiptDependencies.replays()
+    : null;
+  if (publishRecoveredReceipt) {
+    if (!replays) {
+      throw new Error(
+        'Pipeline replay ledger is not ready to publish the recovered import receipt.',
+      );
+    }
+    await replays.recordRecoveredReceipt({
+      operation: 'core.pipeline.definition.import',
+      key: payload.callerKey,
+      fingerprint: payload.requestFingerprint,
+      receipt: {
+        kind: 'definition',
+        definitionId: payload.definitionId,
+        revision: payload.revision,
+        checksum: payload.checksum,
+        enabled: payload.enabled,
+        sourceDefinitionId: payload.remoteDefinitionId,
+        ...(payload.remoteVersion === null
+          ? {}
+          : { remoteVersion: payload.remoteVersion }),
+      },
+      ...(payload.draftKey === undefined ? {} : { pinnedUntilPromoted: true }),
+    });
+  }
+  if (payload.draftKey !== undefined) {
+    const ownerCtx = parseWorkspaceContext(payload.owner);
+    if (!ownerCtx) throw new Error('Invalid workflow owner context.');
+    const registry = receiptDependencies.registry();
+    try {
+      await registry.promoteDraftWorkflowChatScope({
+        draftKey: payload.draftKey,
+        owner: ownerCtx,
+        receipt: {
+          definitionId: payload.definitionId,
+          revision: payload.revision,
+          checksum: payload.checksum,
+          enabled: payload.enabled,
+          kind: 'import',
+        },
+        stagedCreate: {
+          createIdempotencyKey: payload.createIdempotencyKey,
+          callerKey: payload.callerKey,
+          kind: 'import',
+          stagedPayload: {
+            remoteDefinitionId: payload.remoteDefinitionId,
+            expectedRemoteVersion: payload.remoteVersion,
+          },
+          requestFingerprint: payload.requestFingerprint,
+          expectedRemoteVersion: payload.remoteVersion,
+        },
+      });
+      if (replays) {
+        await replays.unpinPromotedReceipt(
+          'core.pipeline.definition.import',
+          payload.callerKey,
+        );
+      }
+    } catch (error) {
+      if (!(error instanceof WorkflowDraftPromotionError)) throw error;
+    }
+  }
+}
 
 /** The journal's environment over Electron main's paths, stores and writes. */
 export const pipelineInstallJournalEnvironment: PipelineInstallJournalEnvironment<
@@ -156,6 +402,8 @@ export const pipelineInstallJournalEnvironment: PipelineInstallJournalEnvironmen
       recovery,
       observedLedgerVersion,
     ),
+  finalizeCommittedImportReceipt: (commitReceiptCiphertext, context) =>
+    finalizeDesktopCommittedImportReceipt(commitReceiptCiphertext, context),
   installRecords: {
     storePath: () => getPipelinePackageInstallStorePath(),
     find: (storePath, owner) =>
@@ -203,13 +451,70 @@ export const whenPipelineDefinitionRecovered =
   journal.whenPipelineDefinitionRecovered;
 export const pipelineDefinitionRecoveryRefusal =
   journal.pipelineDefinitionRecoveryRefusal;
+export const listUnresolvedCommittedImportReceipts =
+  journal.listUnresolvedCommittedReceipts;
+export const resumeCommittedImportIntent = journal.resumeCommittedImportIntent;
+export const settleLiveCommittedImportIntent =
+  journal.settleLiveCommittedImportIntent;
+
+/**
+ * Finds an unresolved version-7 committed import receipt matching `draftKey`
+ * or `callerKey` (or returns any unreadable unresolved intent conservatively
+ * so callers never start a duplicate import).
+ */
+export async function findUnresolvedCommittedImport(filter: {
+  readonly draftKey?: string;
+  readonly callerKey?: string;
+}): Promise<{
+  readonly intentId: string;
+  readonly payload: CommittedImportReceiptPayload | null;
+  readonly unreadable?: true;
+} | null> {
+  const pending = journal.listUnresolvedCommittedReceipts();
+  if (pending.length === 0) return null;
+  let unreadableFallback: {
+    readonly intentId: string;
+    readonly payload: null;
+    readonly unreadable: true;
+  } | null = null;
+  for (const item of pending) {
+    try {
+      const payload = await openCommittedImportReceipt(
+        item.intentId,
+        item.commitReceiptCiphertext,
+        receiptDependencies.storage(),
+      );
+      if (
+        (filter.draftKey !== undefined &&
+          payload.draftKey === filter.draftKey) ||
+        (filter.callerKey !== undefined &&
+          payload.callerKey === filter.callerKey)
+      ) {
+        return { intentId: item.intentId, payload };
+      }
+    } catch {
+      unreadableFallback ??= {
+        intentId: item.intentId,
+        payload: null,
+        unreadable: true,
+      };
+    }
+  }
+  return unreadableFallback;
+}
+
 export async function beginPipelineInstallIntent(
   source: PipelineInstallIntentSource,
 ): Promise<PipelineInstallIntent> {
   const intent = await journal.beginPipelineInstallIntent(source);
   return {
     ...intent,
-    async finish(markerClears, subscription): Promise<void> {
+    async finish(
+      markerClears,
+      subscription,
+      commitReceiptCiphertext,
+      finishOptions,
+    ): Promise<void> {
       // The definition and index can both be visible after an unconfirmed
       // directory flush. Keep the install reversible until they are confirmed.
       if (markerClears?.length && !isDaemonPipelineDefinitionOwner())
@@ -223,6 +528,8 @@ export async function beginPipelineInstallIntent(
             ...subscription,
           }),
         },
+        commitReceiptCiphertext,
+        finishOptions,
       );
     },
   };

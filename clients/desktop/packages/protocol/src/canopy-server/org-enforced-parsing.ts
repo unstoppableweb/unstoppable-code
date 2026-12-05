@@ -41,6 +41,7 @@ import {
   AI_GATEWAY_THINKING_LEVELS,
   isAiGatewayThinkingLevel,
 } from '../ai-gateway-models';
+import { parseAiGatewayKind } from '../model-gateway/presets';
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -195,8 +196,11 @@ export function normalizeOrgEnforcedPolicy(
     ) {
       return null;
     }
+    // A kind this client doesn't know reads as none: the URL decides.
+    const gatewayKind = parseAiGatewayKind(value.gatewayKind);
     return {
       kind: 'model-gateway',
+      ...(gatewayKind ? { gatewayKind } : {}),
       ...(typeof value.displayName === 'string' &&
       value.displayName.trim().length > 0 &&
       value.displayName.trim().length <= MODEL_GATEWAY_MAX_DISPLAY_NAME_LENGTH

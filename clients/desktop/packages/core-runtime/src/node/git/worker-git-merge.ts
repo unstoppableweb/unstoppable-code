@@ -49,6 +49,7 @@ const REFUSAL_CODES: Record<
   baseNotFound: 'worker.git.merge.baseNotFound',
   uncommittedChanges: 'worker.git.merge.uncommittedChanges',
   headChanged: 'worker.git.merge.headChanged',
+  abortFailed: 'worker.git.merge.abortFailed',
 };
 export function createWorkerGitMergeHandlers<Checkout>(
   host: WorkerGitMergeHost<Checkout>,
@@ -112,7 +113,9 @@ export function createWorkerGitMergeHandlers<Checkout>(
               code: REFUSAL_CODES[error.reason],
               message: error.message.slice(0, 4096),
               retry:
-                error.reason === 'sameBranch' ? { kind: 'never' } : REFRESH,
+                error.reason === 'sameBranch' || error.reason === 'abortFailed'
+                  ? { kind: 'never' }
+                  : REFRESH,
             },
             error,
           );

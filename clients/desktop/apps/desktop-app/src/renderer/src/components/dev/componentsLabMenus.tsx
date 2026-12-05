@@ -270,7 +270,7 @@ export function MenusSheet(): JSX.Element {
                 <MenuItemIcon>
                   <LoginIcon />
                 </MenuItemIcon>
-                Sign in
+                Log in
               </MenuLinkItem>
             </OpenMenu>
           </SpecimenCell>

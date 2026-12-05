@@ -109,8 +109,8 @@ export function AttachmentItemRow({
   return (
     <Surface
       as={as}
-      variant="group"
-      size="small"
+      variant="subtle"
+      corner="8"
       className="group relative"
       data-testid={testId}
       data-attachment-id={attachmentId}

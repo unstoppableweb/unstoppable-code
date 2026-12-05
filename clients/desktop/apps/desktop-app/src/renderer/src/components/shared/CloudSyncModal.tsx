@@ -81,7 +81,7 @@ export function CloudSyncModal({
       const message = mergeFailed
         ? GUEST_MERGE_FAILURE_MESSAGE
         : result.replacedManualKey
-          ? `${baseMessage} Your saved API key was replaced by this sign-in.`
+          ? `${baseMessage} Your saved API key was replaced by this login.`
           : baseMessage;
       useGitHubStore
         .getState()

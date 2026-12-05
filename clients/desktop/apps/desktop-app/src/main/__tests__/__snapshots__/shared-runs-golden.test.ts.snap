@@ -124,7 +124,7 @@ exports[`shared runs (CAN-4169 golden) classifies failed shares and retries with
         "commitState": "not-committed",
         "httpStatus": 401,
         "kind": "authentication",
-        "message": "Sign in to <Brand> Cloud again to share.",
+        "message": "Log in to <Brand> Cloud again to share.",
         "retryable": false,
         "stage": "publish",
         "version": 1,

@@ -1657,7 +1657,7 @@ function ModelRecoveryAttempt({
     return shell(
       modelLabel,
       <span data-testid="model-recovery-guest">
-        {`Sign in, then buy credits to use ${modelLabel}.`}
+        {`Log in, then buy credits to use ${modelLabel}.`}
         {creditsRecoveryView}
       </span>,
       <>

@@ -112,7 +112,7 @@ function PluginSectionCard({
 }): JSX.Element {
   const author = pluginSectionAuthor(server, context.plugin);
   return (
-    <Surface variant="group" padding="default" gap="inline">
+    <Surface variant="subtle" padding="default" gap="inline">
       {/* One label width for both lists, so their values line up. */}
       <FactList labelWidth="6rem" rowGap="2" labelTone="secondary">
         <Fact label="Plugin">
@@ -349,7 +349,7 @@ function StandaloneConfigCards({
   return (
     <Stack gap="inline">
       {configs.map((config) => (
-        <Surface key={config.id} variant="group" padding="compact" gap="tight">
+        <Surface key={config.id} variant="subtle" padding="compact" gap="tight">
           <div className="flex items-center gap-2">
             <span className="text-s font-medium fg-primary">{config.name}</span>
             <Badge tone={config.enabled ? 'success' : 'neutral'}>

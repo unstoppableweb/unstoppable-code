@@ -173,6 +173,10 @@ describe("opening a custom Bot's own chats (CAN-8614)", () => {
     await expect(admit({ botId: BOT_ID, quickPrompt: 'hi' })).rejects.toThrow(
       'A custom Bot opens only its own chats.',
     );
+    // The main sidebar's Archive names an Orchestrator chat (CAN-9018).
+    await expect(
+      admit({ botId: BOT_ID, archiveWorkEntryId: CHAT_ID }),
+    ).rejects.toThrow('A custom Bot opens only its own chats.');
   });
 
   it('refuses an unavailable custom Bot and settings that also open a chat', async () => {

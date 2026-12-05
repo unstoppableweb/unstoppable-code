@@ -11,7 +11,11 @@ import {
   type CoworkWorkEntryResolveChatResponse,
   type CoworkWorkEntryUpdateRequest,
 } from '@canopy/desktop-shared/types';
-import { isBotProjectId } from '@canopy/protocol/chat-targets';
+import {
+  APP_ADVISOR_PROJECT_ID,
+  isBotProjectId,
+} from '@canopy/protocol/chat-targets';
+import { withConversationChannels } from '../remote-control/host/hosted-orchestrator-desktop';
 import { getActiveChatIds } from '../agents/session-manager';
 import {
   createWorkEntry,
@@ -63,8 +67,12 @@ export function registerWorkEntryHandlers(): void {
       const workspaceId = assertWorkEntryWorkspace(request.projectId);
       // Live session lookup injected here (not statically imported by the
       // registry lib) so hasActiveChat reflects in-flight turns at list time.
+      const entries = await listWorkEntries(workspaceId, { getActiveChatIds });
       return {
-        entries: await listWorkEntries(workspaceId, { getActiveChatIds }),
+        entries:
+          workspaceId === APP_ADVISOR_PROJECT_ID
+            ? await withConversationChannels(entries)
+            : entries,
       };
     },
   );

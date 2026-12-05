@@ -1,17 +1,11 @@
-import {
-  PIPELINE_EDITOR_PROJECT_ID,
-  PIPELINE_EDITOR_WORKTREE_ID,
-} from '@canopy/desktop-shared/types';
+import { isPipelineEditorTurnTarget } from '@canopy/desktop-shared/types';
 
 /** Whether `chat` is a workflow assistant (Pipeline Editor) chat. */
 export function isWorkflowAssistantChat(chat: {
   projectId: string;
   worktreeId: string;
 }): boolean {
-  return (
-    chat.projectId === PIPELINE_EDITOR_PROJECT_ID &&
-    chat.worktreeId === PIPELINE_EDITOR_WORKTREE_ID
-  );
+  return isPipelineEditorTurnTarget(chat.projectId, chat.worktreeId);
 }
 
 /**

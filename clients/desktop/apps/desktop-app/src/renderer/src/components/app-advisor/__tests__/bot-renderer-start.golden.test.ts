@@ -207,7 +207,7 @@ describe('the Bot renderer started by the first new Bot (CAN-7405)', () => {
     expect(main.createdEntryProjects).toEqual([APP_ADVISOR_PROJECT_ID]);
   });
 
-  it('opens settings and focuses the composer on the Bot it shows, and shows the Orchestrator for its entries', async () => {
+  it('opens settings, focuses the composer and archives an Orchestrator chat on the Bot it shows, and shows the Orchestrator for its entries', async () => {
     const main = installMain({ type: 'select_bot', botId: BOT_ID });
     const renderer = await startRenderer();
     main.deliverLabs(true);
@@ -217,11 +217,15 @@ describe('the Bot renderer started by the first new Bot (CAN-7405)', () => {
     main.send({ type: 'open_settings' });
     main.send({ type: 'open_settings', botId: BOT_ID });
     main.send({ type: 'focus_composer' });
+    // Archiving an Orchestrator chat from the main sidebar names its own
+    // project and leaves the Bot shown (CAN-9018).
+    main.send({ type: 'archive_entry', entryId: 'entry-1' });
     await settle();
     expect(renderer.handled).toEqual([
       { type: 'open_settings', scope: BOT_PROJECT_ID },
       { type: 'open_settings', scope: BOT_PROJECT_ID },
       { type: 'focus_composer', scope: BOT_PROJECT_ID },
+      { type: 'archive_entry', scope: BOT_PROJECT_ID },
     ]);
     expect(main.createdEntryProjects).toEqual([]);
     // A new chat is the Orchestrator's: it shows the Orchestrator first.

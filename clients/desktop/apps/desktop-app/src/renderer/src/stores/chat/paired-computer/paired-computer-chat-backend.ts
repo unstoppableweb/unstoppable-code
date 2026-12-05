@@ -7,6 +7,7 @@ import type {
   ApprovalResolvedDefaultRequest,
   ChatActiveSessions,
   ChatCancelResult,
+  ChatCommand,
   ChatCommandEnvelope,
   ChatCommandResult,
   ChatEvent,
@@ -309,9 +310,9 @@ export interface PairedComputerChatBackendCore {
       req: PairedChatCreate,
     ) => Promise<ChatCommandResult>;
     /**
-     * A queued row's Cancel, Steer or move, or a delivery row's action, under
-     * the fence of the person's press (CAN-8532). Rejects with that
-     * computer's reason when it refuses.
+     * A queued row's Cancel, Steer, move or Edit, or a delivery row's
+     * action, under the fence of the person's press (CAN-8532, CAN-8586).
+     * Rejects with that computer's reason when it refuses.
      */
     readonly queueAction: (
       fence: PairedFenceToken,
@@ -337,7 +338,8 @@ export interface PairedPlanApproval {
 }
 
 /**
- * A queued row's Cancel, Steer or move, by that computer's entry id, or a
+ * A queued row's Cancel, Steer or move, by that computer's entry id, and
+ * its Edit: the hold and the save at the revision seen (CAN-8586). Or a
  * delivery row's action, by its row id and the revision this window saw.
  */
 export type PairedQueueAction =
@@ -347,6 +349,18 @@ export type PairedQueueAction =
       readonly kind: 'move';
       readonly entryId: string;
       readonly beforeEntryId: string | null;
+    }
+  | {
+      readonly kind: 'hold';
+      readonly entryId: string;
+      readonly locked: boolean;
+      readonly acquisitionId?: string;
+    }
+  | {
+      readonly kind: 'edit';
+      readonly entryId: string;
+      readonly text: string;
+      readonly revision: number;
     }
   | {
       readonly kind: 'delivery';
@@ -1700,14 +1714,59 @@ export function createPairedComputerChatBackendCore(
       );
       return;
     }
+    const command: ChatCommand =
+      action.kind === 'delivery'
+        ? {
+            type: 'chat.input_delivery_action',
+            chatId,
+            rowId: action.rowId,
+            rowRevision: action.rowRevision,
+            action: action.action,
+            ...(action.text !== undefined ? { text: action.text } : {}),
+            ...(action.editToken !== undefined
+              ? { editToken: action.editToken }
+              : {}),
+          }
+        : action.kind === 'steer'
+          ? {
+              type: 'chat.steer_queued_message',
+              chatId,
+              queuedMessageId: action.entryId,
+            }
+          : action.kind === 'move'
+            ? {
+                type: 'chat.move_queued_message',
+                chatId,
+                queuedMessageId: action.entryId,
+                beforeQueuedMessageId: action.beforeEntryId,
+              }
+            : action.kind === 'hold'
+              ? {
+                  type: 'chat.set_queued_message_edit_lock',
+                  chatId,
+                  queuedMessageId: action.entryId,
+                  locked: action.locked,
+                  ...(action.acquisitionId === undefined
+                    ? {}
+                    : { acquisitionId: action.acquisitionId }),
+                }
+              : {
+                  type: 'chat.edit_queued_message',
+                  chatId,
+                  queuedMessageId: action.entryId,
+                  text: action.text,
+                  queuedMessageRevision: action.revision,
+                };
     const result = await dispatchToDevice(
       fence,
       deviceId,
-      action.kind !== 'delivery'
-        ? 'queue'
-        : action.editToken !== undefined
+      action.kind === 'delivery'
+        ? action.editToken !== undefined
           ? 'deliveryEditTokens'
-          : 'deliveryActions',
+          : 'deliveryActions'
+        : action.kind === 'hold' || action.kind === 'edit'
+          ? 'queueEdit'
+          : 'queue',
       'chat:command',
       [
         {
@@ -1715,31 +1774,7 @@ export function createPairedComputerChatBackendCore(
           commandId: generateOneWindowId(),
           projectId,
           worktreeId,
-          command:
-            action.kind === 'delivery'
-              ? {
-                  type: 'chat.input_delivery_action',
-                  chatId,
-                  rowId: action.rowId,
-                  rowRevision: action.rowRevision,
-                  action: action.action,
-                  ...(action.text !== undefined ? { text: action.text } : {}),
-                  ...(action.editToken !== undefined
-                    ? { editToken: action.editToken }
-                    : {}),
-                }
-              : action.kind === 'steer'
-                ? {
-                    type: 'chat.steer_queued_message',
-                    chatId,
-                    queuedMessageId: action.entryId,
-                  }
-                : {
-                    type: 'chat.move_queued_message',
-                    chatId,
-                    queuedMessageId: action.entryId,
-                    beforeQueuedMessageId: action.beforeEntryId,
-                  },
+          command,
         },
       ],
       isChatCommandResultPayload,
@@ -1815,6 +1850,10 @@ export function createPairedComputerChatBackendCore(
     req: PairedPlanApproval,
   ): Promise<ChatResolvePlanExitResult> {
     const target = parsePairedDeviceTarget(req);
+    // An Antigravity plan's decision and write go only to a session whose
+    // host takes its plan write (CAN-8904): one reconnected to an older host
+    // would commit the decision and then refuse the write.
+    let capability = 'planReview';
     // A refusal keeps the host's curated advice, which preload records for
     // the rejection, so a refused plan write reads as conflict, not as one
     // that may have applied (CAN-8569 part 3b-1).
@@ -1826,16 +1865,38 @@ export function createPairedComputerChatBackendCore(
       dispatchToDevice(
         fence,
         target.deviceId,
-        'planReview',
+        capability,
         channel,
         args,
         decode,
-      ).catch((error: unknown) => {
-        const operationFailure = resolveIpcOperationFailure(error);
-        throw error instanceof Error && operationFailure
-          ? Object.assign(error, { operationFailure })
-          : error;
-      });
+      )
+        .then((value) => {
+          const tabs: unknown =
+            channel === 'chat:get-state' &&
+            isRecord(value) &&
+            isRecord(value.tabsFile)
+              ? value.tabsFile.tabs
+              : undefined;
+          const tab: unknown = Array.isArray(tabs)
+            ? tabs.find(
+                (entry: unknown) =>
+                  isRecord(entry) && entry.id === target.chatId,
+              )
+            : undefined;
+          if (
+            isRecord(tab) &&
+            isRecord(tab.pendingPlanExit) &&
+            tab.pendingPlanExit.source === 'antigravity'
+          )
+            capability = 'planAntigravity';
+          return value;
+        })
+        .catch((error: unknown) => {
+          const operationFailure = resolveIpcOperationFailure(error);
+          throw error instanceof Error && operationFailure
+            ? Object.assign(error, { operationFailure })
+            : error;
+        });
     const notServed = (): never => {
       throw pairedComputerUnavailable('Paired plan approval');
     };

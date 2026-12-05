@@ -34,7 +34,7 @@ export function GrokUnifyRow({
       rowTestId="grok-unify"
       data-testid="grok-unify-accounts"
       aria-label="Grok: unify accounts"
-      tooltip="Opens Cursor's page for unifying your accounts. Once they are unified, your Grok plan shows next to your Cursor sign-in."
+      tooltip="Opens Cursor's page for unifying your accounts. Once they are unified, your Grok plan shows next to your Cursor login."
       onClick={(): void => {
         void window.api.browser.openExternal({
           url: CURSOR_UNIFY_ACCOUNTS_URL,
@@ -53,7 +53,7 @@ export function GrokUnifyRow({
           }
           title="Grok"
           {...(preview ? { badge: <LabsBadge /> } : {})}
-          subtitle="Grok is now merged with Cursor. Unify your accounts, then sign in with Cursor."
+          subtitle="Grok is now merged with Cursor. Unify your accounts, then log in with Cursor."
         />
       }
     />

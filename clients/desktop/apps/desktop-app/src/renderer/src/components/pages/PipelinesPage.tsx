@@ -670,6 +670,8 @@ export function PipelinesPage({
   sharedRowsRef.current = shared.rows;
   const cwdRef = useRef(cwd);
   cwdRef.current = cwd;
+  const projectContextRef = useRef(projectContext);
+  projectContextRef.current = projectContext;
   const refreshRef = useRef(refresh);
   refreshRef.current = refresh;
 
@@ -685,6 +687,12 @@ export function PipelinesPage({
             : {}),
           ...(locator.sharedRemoteId !== undefined
             ? { sharedRemoteId: locator.sharedRemoteId }
+            : {}),
+          // A project row of the selected checkout opens with its worktree,
+          // as the Library's own link does (phase 01g2).
+          ...(locator.cwd !== undefined &&
+          locator.cwd === projectContextRef.current?.cwd
+            ? { worktree: projectContextRef.current.worktree }
             : {}),
         }).then((opened) => opened !== null),
       openNewDraft:
@@ -789,13 +797,16 @@ export function PipelinesPage({
   const handleRowEdit = (pipeline: PipelineInfo): void =>
     // Share and Edit must resolve a row to the same document; both go
     // through `pipelineInfoToDocumentLocator` so they cannot drift.
-    useNavigationStore
-      .getState()
-      .openPipelineEdit(
-        pipelineEditLinkFromLocator(
-          pipelineInfoToDocumentLocator(pipeline, cwd),
-        ),
-      );
+    useNavigationStore.getState().openPipelineEdit({
+      ...pipelineEditLinkFromLocator(
+        pipelineInfoToDocumentLocator(pipeline, cwd),
+      ),
+      // Its checkout, so its assistant has the project workflow's own
+      // chats, as the worktree panel's link does (phase 01g2).
+      ...(pipeline.source === 'project' && projectContext
+        ? { worktree: projectContext.worktree }
+        : {}),
+    });
   const handleOpenDuplicate = async (pipeline: PipelineInfo): Promise<void> => {
     const origin = useNavigationStore.getState().workflowEdit;
     const originKey = origin === undefined ? null : workflowEditKey(origin);

@@ -25,6 +25,14 @@ import {
   RENDERER_RELAY_SURFACES,
   relayAllows,
 } from '../renderer-relay/surface-allowlist';
+import { PIPELINE_EDITOR_PROJECT_ID } from '@canopy/desktop-shared/types';
+import { setChatScopeSealedStorageForTesting } from '../../lib/chat-scope-file-codec';
+import {
+  getWorkflowAttachmentStore,
+  setWorkflowAttachmentOwnersForTesting,
+} from '../../pipeline-editor/workflow-attachments';
+import { createWorkflowSealedStorage } from '../../pipeline-editor/workflow-sealed-storage';
+import { setWorkflowScopeOwnerSourcesForTesting } from '../../pipeline-editor/workflow-scope-access';
 import type {
   ChatStateCommandPort,
   ChatStateSnapshot,
@@ -1765,6 +1773,125 @@ describe('chat attachment previews for paired phones (PM 262)', () => {
     );
   }
 
+  it('serves a recorded sealed picture only to the local window of its selected owner', async () => {
+    const previousDataDir = process.env.CANOPY_DATA_DIR;
+    process.env.CANOPY_DATA_DIR = join(base, 'data');
+    const workflowScope = {
+      ...scope,
+      workspaceId: PIPELINE_EDITOR_PROJECT_ID,
+      worktreeId: 'wf-0b5f1d2e-7a64-4c1e-9d3a-2f8e6b4c1a90',
+    };
+    const desktopCaller = {
+      ...caller,
+      principalId: 'local-desktop-user',
+      clientInstanceId: 'electron-web-contents:1',
+      interfaceKind: 'desktop' as const,
+    };
+    let personal = true;
+    setWorkflowScopeOwnerSourcesForTesting({
+      pinnedOwner: () => Promise.resolve({ kind: 'personal' }),
+      selectedOwner: () =>
+        Promise.resolve(
+          personal
+            ? { kind: 'personal' }
+            : {
+                kind: 'organization',
+                organizationId: '6e20ec28-4080-4a6f-b8c8-236654fa4783',
+              },
+        ),
+    });
+    setWorkflowAttachmentOwnersForTesting(() => Promise.resolve('personal'));
+    setChatScopeSealedStorageForTesting(
+      createWorkflowSealedStorage({
+        keysFilePath: join(base, 'workflow-keys.bin'),
+        encryption: {
+          assertCanRead: () => undefined,
+          assertCanWrite: () => undefined,
+          encrypt: (value) => Buffer.from(value, 'utf8'),
+          decrypt: (value) => value.toString('utf8'),
+        },
+      }),
+    );
+    const dispatcher = previewRuntime({ screen: 'shown' });
+    try {
+      const store = getWorkflowAttachmentStore();
+      const saved = await store.importBytes(workflowScope.worktreeId, {
+        filename: 'diagram.png',
+        bytes: PNG,
+      });
+      const path = store.blobPath(workflowScope.worktreeId, saved.name);
+      const request = { scope: workflowScope, messageId: 'message-1', path };
+      records.set(
+        `${workflowScope.workspaceId}/${workflowScope.worktreeId}/${workflowScope.chatId}/message-1`,
+        [path],
+      );
+      await expect(
+        dispatcher.query('core.chat.attachmentPreview.read', request, {
+          caller: desktopCaller,
+        }),
+      ).resolves.toEqual({
+        mediaType: 'image/png',
+        data: Buffer.from(PNG).toString('base64'),
+        byteLength: PNG.byteLength,
+      });
+      const jpeg = Uint8Array.from([0xff, 0xd8, 0xff, 0xe0]);
+      const jfif = await store.importBytes(workflowScope.worktreeId, {
+        filename: 'diagram.jfif',
+        bytes: jpeg,
+      });
+      await expect(
+        store.readMetadata(workflowScope.worktreeId, jfif.name),
+      ).resolves.toMatchObject({ mimeType: 'application/octet-stream' });
+      const jpegPath = store.blobPath(workflowScope.worktreeId, jfif.name);
+      records.set(
+        `${workflowScope.workspaceId}/${workflowScope.worktreeId}/${workflowScope.chatId}/message-1`,
+        [path, jpegPath],
+      );
+      await expect(
+        dispatcher.query(
+          'core.chat.attachmentPreview.read',
+          { ...request, path: jpegPath },
+          { caller: desktopCaller },
+        ),
+      ).resolves.toEqual({
+        mediaType: 'image/jpeg',
+        data: Buffer.from(jpeg).toString('base64'),
+        byteLength: jpeg.byteLength,
+      });
+      await expect(
+        dispatcher.query(
+          'core.chat.attachmentPreview.read',
+          { ...request, messageId: 'unlisted' },
+          { caller: desktopCaller },
+        ),
+      ).rejects.toMatchObject({
+        payload: { code: 'core.chat.attachmentPreview.read.notAttachment' },
+      });
+      await expect(
+        reply(dispatcher, {
+          projectId: workflowScope.workspaceId,
+          worktreeId: workflowScope.worktreeId,
+          path,
+        }),
+      ).resolves.toEqual({ ok: false, reason: 'refused' });
+      personal = false;
+      await expect(
+        dispatcher.query('core.chat.attachmentPreview.read', request, {
+          caller: desktopCaller,
+        }),
+      ).rejects.toMatchObject({
+        payload: { code: 'core.chat.attachmentPreview.read.refused' },
+      });
+    } finally {
+      await dispatcher.shutdown();
+      setChatScopeSealedStorageForTesting(null);
+      setWorkflowAttachmentOwnersForTesting(null);
+      setWorkflowScopeOwnerSourcesForTesting(null);
+      if (previousDataDir === undefined) delete process.env.CANOPY_DATA_DIR;
+      else process.env.CANOPY_DATA_DIR = previousDataDir;
+    }
+  });
+
   it('keeps the attachment preview read off every renderer relay surface and access mode (PM 262)', () => {
     const method = 'core.chat.attachmentPreview.read';
     for (const mode of [
@@ -2412,15 +2539,30 @@ describe('chat attachment previews for paired phones (PM 262)', () => {
       gate = new Promise<void>((resolve) => {
         open = resolve;
       });
-      const held = ['phone-1', 'phone-2', 'phone-3', 'phone-4'].map((peer) =>
-        reply(dispatcher, { path: files.picture }, { peer }),
+      const held = Promise.all(
+        ['phone-1', 'phone-2', 'phone-3', 'phone-4'].map((peer) =>
+          reply(dispatcher, { path: files.picture }, { peer }),
+        ),
       );
-      // A fifth, from another phone, is answered at once.
-      expect(
-        await reply(dispatcher, { path: files.picture }, { peer: 'phone-5' }),
-      ).toEqual({ ok: false, reason: 'unavailable' });
-      open();
-      for (const result of await Promise.all(held))
+      try {
+        // A fifth, from another phone, is answered at once.
+        expect(
+          await reply(dispatcher, { path: files.picture }, { peer: 'phone-5' }),
+        ).toEqual({ ok: false, reason: 'unavailable' });
+        await expect(
+          dispatcher.query(
+            'core.chat.attachmentPreview.read',
+            { scope, messageId: 'message-1', path: files.picture },
+            { caller },
+          ),
+        ).rejects.toMatchObject({
+          payload: { kind: 'unavailable', retry: { kind: 'same_request' } },
+        });
+      } finally {
+        open();
+        await held;
+      }
+      for (const result of await held)
         expect(result).toMatchObject({ ok: true });
       gate = undefined;
       expect(

@@ -239,6 +239,7 @@ import {
   type AppAdvisorRendererToolCancellation,
   type AppAdvisorRendererToolResponse,
   type PipelineEditorRendererToolResponse,
+  type ResolveWorkflowChatScopeRequest,
   type AppAdvisorUiStateEnvelope,
   type AppAdvisorSettingsLoadResponse,
   type AppAdvisorSettingsSaveRequest,
@@ -2486,6 +2487,11 @@ const canopyApi: CanopyApi = {
     ipcRenderer.invoke(IPC_CHANNELS.preferencesSave, preferences, options),
   setPipelineDisabledPreference: (request) =>
     ipcRenderer.invoke(IPC_CHANNELS.preferencesSetPipelineDisabled, request),
+  setMessagingChannelListening: (request) =>
+    ipcRenderer.invoke(
+      IPC_CHANNELS.preferencesSetMessagingChannelListening,
+      request,
+    ),
   updateSuggestions: (update) =>
     ipcRenderer.invoke(IPC_CHANNELS.preferencesUpdateSuggestions, update),
   updateOnboardingTips: (update) =>
@@ -6024,6 +6030,11 @@ const canopyApi: CanopyApi = {
     },
     completeToolRequest: (response: PipelineEditorRendererToolResponse) =>
       ipcRenderer.invoke(IPC_CHANNELS.pipelineEditorToolResponse, response),
+    resolveWorkflowChatScope: (request: ResolveWorkflowChatScopeRequest) =>
+      ipcRenderer.invoke(
+        IPC_CHANNELS.pipelineEditorResolveWorkflowChatScope,
+        request,
+      ),
   },
   foreignActivity: {
     get: (): Promise<ForeignActivityProjection> =>

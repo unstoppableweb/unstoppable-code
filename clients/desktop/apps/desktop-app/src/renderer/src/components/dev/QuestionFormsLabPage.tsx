@@ -56,7 +56,7 @@ function QuestionComposerFrame({
 }): JSX.Element {
   if (open) {
     return (
-      <Surface variant="raised" className="overflow-hidden">
+      <Surface variant="elevated" corner="16" className="overflow-hidden">
         {children}
       </Surface>
     );

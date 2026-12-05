@@ -88,10 +88,3 @@ export class VoiceMicrophoneError extends VoicePermissionError {
     this.reason = reason;
   }
 }
-
-export class VoiceSpeechPermissionError extends Error {
-  constructor(message = 'Speech Recognition permission denied') {
-    super(message);
-    this.name = 'VoiceSpeechPermissionError';
-  }
-}

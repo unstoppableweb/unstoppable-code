@@ -54,8 +54,10 @@ allowBuilds:
 patchedDependencies:
   '@posthog/core@1.55.2': patches/@posthog__core@1.55.2.patch
   '@ramka/react@0.0.2': patches/@ramka__react@0.0.2.patch
+  '@types/babel__core@7.20.5': patches/@types__babel__core@7.20.5.patch
   builder-util-runtime@9.5.1: patches/builder-util-runtime@9.5.1.patch
   electron-vite@5.0.0: patches/electron-vite@5.0.0.patch
+  node-pty@1.1.0: patches/node-pty@1.1.0.patch
   playwright-core@1.64.1: patches/playwright-core@1.64.1.patch
   skullet@0.0.3: patches/skullet@0.0.3.patch
 permissions:

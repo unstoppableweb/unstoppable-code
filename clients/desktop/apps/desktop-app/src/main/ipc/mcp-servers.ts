@@ -33,7 +33,12 @@ import {
   isCustomAccountMcpServerKey,
   legacyAccountMcpConnectionId,
 } from '@canopy/desktop-shared/lib/effective-plugin-selections';
-import { subscribeCanopyCloudAccountChanges } from '../lib/canopy-cloud-account-store';
+import { isConclusiveAccountRead } from '@canopy/desktop-shared/lib/canopy-cloud-account-read';
+import {
+  loadCanopyCloudAccountPublicState,
+  peekCanopyCloudAccountIdentity,
+  subscribeCanopyCloudAccountChanges,
+} from '../lib/canopy-cloud-account-store';
 import {
   listAccountMcpConnections,
   startAccountMcpConnection,
@@ -55,7 +60,12 @@ import {
   withAccountMcpProxy,
 } from '../mcp/account-routing';
 import { spawnMcpConnectionProbe } from '../mcp/connection-process';
-import { randomUUID } from 'node:crypto';
+import {
+  createHmac,
+  randomBytes,
+  randomUUID,
+  timingSafeEqual,
+} from 'node:crypto';
 import { mcpConfigRepository as configRepository } from '../mcp/config-store';
 import {
   McpConfigRemovalService,
@@ -79,12 +89,13 @@ import {
   McpConfigNotFoundError,
   McpConfigStateError,
 } from '../mcp/config-repository-format';
-import type { BrowserWindow } from 'electron';
+import type { BrowserWindow, IpcMainInvokeEvent, WebContents } from 'electron';
 import { DEFAULT_MCP_HTTP_AUTH_HANDLER } from '@canopy/desktop-shared/types';
 import { MCP_SERVER_CHANNELS } from '@canopy/desktop-shared/constants/mcp-server-channels';
 import type {
   AccountMcpConnectionSummary,
   SaveMcpServerRequest,
+  SaveMcpServerResult,
   ClearMcpOAuthTokenRequest,
   ListDetectedMcpServersRequest,
   McpProxyState,
@@ -107,6 +118,10 @@ import type {
   McpServerDefinitionData,
   McpServerConfigData,
   StartMcpOAuthLoginRequest,
+  StartMcpOAuthLoginResponse,
+  McpOAuthAttemptKey,
+  VerifyMcpOAuthConnectionRequest,
+  VerifyMcpOAuthConnectionResult,
   StartMcpOAuthPluginTarget,
   McpHttpAuthHandler,
   ProviderConnectorProvider,
@@ -135,13 +150,19 @@ import {
 } from '../lib/preferences-store';
 import { getMcpHttpProxyService } from '../mcp/http-proxy-service';
 import { resumeChatsAfterMcpOAuthSuccess } from '../lib/auth-failure-resume';
-import { setMcpOAuthSettledListener } from '../mcp/oauth-client';
+import {
+  McpOAuthRefreshUnavailable,
+  setMcpOAuthSettledListener,
+} from '../mcp/oauth-client';
 import { getMcpOAuthCoordinator } from '../mcp/oauth-coordinator';
+import { McpOAuthAttempts, type McpOAuthAttempt } from '../mcp/oauth-attempts';
+import { McpVerificationAttempts } from '../mcp/verification-attempts';
 import {
   clearMcpOAuthToken,
   clearMcpOAuthTokensForServer,
   getMcpOAuthAuthStatusForDefinition,
   getMcpOAuthTokenRevision,
+  getMcpOAuthCredentialRevision,
   setMcpOAuthTokensChangedListener,
 } from '../mcp/oauth-token-store';
 import {
@@ -231,6 +252,76 @@ import {
 
 const SAFE_ID_RE = /^[a-f0-9-]+$/;
 
+const deviceOAuthTarget = z.object({
+  serverId: z.string().regex(SAFE_ID_RE),
+  configId: z.string().regex(SAFE_ID_RE),
+  expectedAccountId: z.string().min(1).max(256).nullable(),
+});
+const attemptIdSchema = z.string().uuid();
+const configurationRevisionSchema = z.string().regex(/^[a-f0-9]{64}$/);
+const configurationRevisionKey = randomBytes(32);
+function deviceConfigurationRevision(
+  definition: McpServerDefinitionData,
+  config: McpServerConfigData,
+): string {
+  return createHmac('sha256', configurationRevisionKey)
+    .update(stableStringify([definition, config]))
+    .digest('hex');
+}
+function harnessSaveReceipt(
+  file: McpServerFile,
+  identity: string | null,
+  generation: number,
+): string | undefined {
+  const { definition, configs } = file.server;
+  const config = configs.find((entry) => entry.enabled);
+  if (definition.type !== 'http' || !config) return undefined;
+  return createHmac('sha256', configurationRevisionKey)
+    .update(
+      stableStringify([
+        'desktop-harness-save',
+        identity,
+        generation,
+        definition,
+        config,
+      ]),
+    )
+    .digest('hex');
+}
+const harnessSaveOptionsSchema = z
+  .object({
+    harnessInstallAccountId: deviceOAuthTarget.shape.expectedAccountId,
+  })
+  .strict();
+const deviceOAuthVerification = deviceOAuthTarget
+  .extend({
+    verificationId: attemptIdSchema,
+    deadlineMs: z.number().int(),
+    configurationRevision: configurationRevisionSchema.optional(),
+  })
+  .strict();
+const deviceOAuthCancellation = z.union([
+  z.object({ attemptId: attemptIdSchema }).strict(),
+  z.object({ verificationId: attemptIdSchema }).strict(),
+]);
+const keyedDeviceStart = deviceOAuthTarget
+  .extend({
+    attemptId: attemptIdSchema,
+    startDeadlineMs: z.number().int(),
+    configurationRevision: configurationRevisionSchema,
+    rejectedOAuthTokenRevision: z
+      .union([z.literal('missing'), z.string().regex(/^[a-f0-9]{64}$/)])
+      .optional(),
+    browser: z.literal('external').optional(),
+    force: z.literal(false).optional(),
+  })
+  .strict();
+
+function assertLocalOAuthCaller(event: IpcMainInvokeEvent): void {
+  if (resolveRemoteBridgeSender(event.sender) !== null)
+    throw new Error('Open this sign-in on the desktop.');
+}
+
 // One Add for every harness (CAN-6815): records beside the index.
 const harnessInstallStore = createMcpHarnessInstallStore();
 const harnessInstallDeps: McpHarnessInstallDeps = {
@@ -261,6 +352,7 @@ const harnessInstallRequestSchema = z
       .max(5)
       .optional(),
     mode: z.enum(['add', 'catch-up']).optional(),
+    harnessInstallReceipt: configurationRevisionSchema.optional(),
   })
   .strict();
 
@@ -413,7 +505,9 @@ function removalService(
     clearServerCredentials: async (serverId, validateCurrent) => {
       await clearMcpOAuthTokensForServer(serverId, validateCurrent);
     },
-    clearConfigCredentials: clearMcpOAuthToken,
+    clearConfigCredentials: async (serverId, configId, validateCurrent) => {
+      await clearMcpOAuthToken(serverId, configId, validateCurrent);
+    },
     recordRecovery: async (serverId, recoveryId, source) => {
       await updatePreferencesFile(async (current) => {
         const entries = current.pendingInstalledItemUninstalls ?? [];
@@ -2382,9 +2476,243 @@ export async function testMcpServerConnection(
   return result;
 }
 
+async function verifyDeviceTools(
+  definition: McpServerDefinitionData,
+  config: McpServerConfigData,
+  scopeIsCurrent: () => boolean,
+  signal: AbortSignal,
+): Promise<VerifyMcpOAuthConnectionResult> {
+  const serverId = definition.id;
+  const configId = config.id;
+  const configurationRevision = deviceConfigurationRevision(definition, config);
+  let observedCredentialRevision: string | undefined;
+  let rejectedOAuthTokenRevision: string | undefined;
+  let expiresAtMs: number | undefined;
+  try {
+    const source = await mcpToolsSourceFingerprint(definition, config);
+    if ((await resolveStandaloneHttpHandler(definition)) !== 'canopy')
+      return { status: 'failed' };
+    const before = await getMcpOAuthCredentialRevision(serverId, configId);
+    if (!scopeIsCurrent()) return { status: 'failed' };
+    const configured = mergeConfigIntoDefinition(definition, config);
+    let probe: McpServerDefinitionData;
+    try {
+      probe = await withStoredOAuthAuthorization(
+        configured,
+        config,
+        (revision, hasBearer, expiresAt) => {
+          observedCredentialRevision = revision;
+          rejectedOAuthTokenRevision = hasBearer ? revision : undefined;
+          if (hasBearer && expiresAt !== undefined) {
+            const expiration = Date.parse(expiresAt);
+            if (Number.isFinite(expiration)) expiresAtMs = expiration;
+          }
+        },
+        signal,
+        { preserveMismatchedBinding: true },
+      );
+    } catch (error) {
+      // A refresh that fails transiently or is backing off has not revoked the
+      // grant. Explicit Connect may replace it through browser sign-in fenced to
+      // that grant, which stays stored until consent succeeds. Nothing is
+      // published, so passive health keeps its last verdict.
+      if (error instanceof McpOAuthRefreshUnavailable && scopeIsCurrent())
+        return {
+          status: 'needs_auth',
+          configurationRevision,
+          rejectedOAuthTokenRevision: error.revision,
+        };
+      throw error;
+    }
+    const generation = getMcpServerHealthGeneration(serverId);
+    if (!scopeIsCurrent()) return { status: 'failed' };
+    let result: VerifyMcpOAuthConnectionResult;
+    try {
+      result = {
+        status: 'ready',
+        configurationRevision,
+        tools: await discoverHttpTools(probe, signal),
+        usedAuthorization: Object.entries(probe.headers ?? {}).some(
+          ([name, value]) =>
+            /^(?:authorization|(?:x-)?api-key)$/i.test(name) &&
+            value.trim() !== '',
+        ),
+        expiresAtMs,
+      };
+    } catch (error) {
+      result =
+        error instanceof McpToolDiscoveryError &&
+        (error.statusCode === 401 || error.statusCode === 403)
+          ? {
+              status: 'needs_auth',
+              configurationRevision,
+              rejectedOAuthTokenRevision,
+            }
+          : { status: 'failed' };
+    }
+    if (!scopeIsCurrent()) return { status: 'failed' };
+    const credential = observedCredentialRevision ?? before;
+    const fingerprint = await mcpToolsSourceFingerprint(
+      definition,
+      config,
+      credential,
+    );
+    const canPublish = (): boolean =>
+      scopeIsCurrent() &&
+      generation === getMcpServerHealthGeneration(serverId) &&
+      (result.status !== 'ready' ||
+        expiresAtMs === undefined ||
+        Date.now() < expiresAtMs);
+    const current = async (): Promise<boolean> => {
+      const { server } = await readServer(serverId);
+      const selected = server.configs.find((entry) => entry.id === configId);
+      return (
+        selected?.enabled === true &&
+        deviceConfigurationRevision(server.definition, selected) ===
+          configurationRevision &&
+        (await resolveStandaloneHttpHandler(server.definition)) === 'canopy' &&
+        (await mcpToolsSourceFingerprint(server.definition, selected)) ===
+          source &&
+        (await getMcpOAuthCredentialRevision(serverId, configId)) ===
+          credential &&
+        canPublish()
+      );
+    };
+    if (!(await current())) return { status: 'failed' };
+    const checkedAt = new Date().toISOString();
+    if (result.status === 'ready') {
+      await writeMcpToolsCacheEntry(
+        serverId,
+        configId,
+        {
+          tools: result.tools,
+          sourceFingerprint: fingerprint,
+          discoveredAt: checkedAt,
+        },
+        current,
+        canPublish,
+      ).catch(() => undefined);
+      if (!(await current())) return { status: 'failed' };
+    }
+    if (!canPublish()) return { status: 'failed' };
+    if (
+      recordMcpServerHealth(
+        {
+          serverId,
+          configId,
+          checkedAt,
+          message:
+            result.status === 'ready'
+              ? 'Server is responding'
+              : result.status === 'needs_auth'
+                ? 'Sign-in is required'
+                : 'Tool discovery failed',
+          status:
+            result.status === 'ready'
+              ? 'healthy'
+              : result.status === 'needs_auth'
+                ? 'needs_auth'
+                : 'unhealthy',
+        },
+        generation,
+      )
+    )
+      notifyDesktopInventoryChanged(['mcp_servers']);
+    return result;
+  } catch {
+    return { status: 'failed' };
+  }
+}
+
 export function registerMcpServerHandlers(
   getWindow: () => BrowserWindow | null,
 ): void {
+  const attempts = new McpOAuthAttempts((flowId) =>
+    getMcpOAuthCoordinator().cancel(flowId),
+  );
+  const verifications = new McpVerificationAttempts();
+  const documentIds = new WeakMap<WebContents, number>();
+  let nextDocumentId = 0;
+  const deviceDocumentId = (event: IpcMainInvokeEvent): number => {
+    const { sender, senderFrame } = event;
+    if (
+      sender.isDestroyed() ||
+      !senderFrame ||
+      senderFrame !== sender.mainFrame
+    )
+      throw new Error('Sign-in was canceled.');
+    const existing = documentIds.get(sender);
+    if (existing !== undefined) return existing;
+    const retire = (): void => {
+      const id = documentIds.get(sender);
+      documentIds.delete(sender);
+      if (id !== undefined) {
+        verifications.cancelOwner(id);
+        attempts.cancelOwner(id);
+      }
+    };
+    const advance = (): number => {
+      retire();
+      const id = ++nextDocumentId;
+      documentIds.set(sender, id);
+      return id;
+    };
+    // WebContents survives reload; did-navigate excludes in-page navigation.
+    sender.on('did-navigate', advance);
+    sender.on('render-process-gone', advance);
+    sender.once('destroyed', retire);
+    return advance();
+  };
+  let accountGeneration = 0;
+  let observedIdentity = peekCanopyCloudAccountIdentity();
+  const observeIdentity = (identity: typeof observedIdentity): void => {
+    if (observedIdentity !== undefined && observedIdentity !== identity)
+      accountGeneration++;
+    observedIdentity = identity;
+  };
+  const captureHarnessSaveScope = ():
+    | {
+        identity: string | null;
+        receipt: (file: McpServerFile) => string | undefined;
+        isCurrent: () => boolean;
+      }
+    | undefined => {
+    const identity = peekCanopyCloudAccountIdentity();
+    if (identity === undefined || identity === false) return undefined;
+    observeIdentity(identity);
+    const generation = accountGeneration;
+    return {
+      identity,
+      receipt: (file: McpServerFile): string | undefined =>
+        harnessSaveReceipt(file, identity, generation),
+      isCurrent: (): boolean =>
+        generation === accountGeneration &&
+        peekCanopyCloudAccountIdentity() === identity,
+    };
+  };
+  const deviceScope = async (
+    event: IpcMainInvokeEvent,
+    expectedAccountId: string | null,
+  ): Promise<() => boolean> => {
+    assertLocalOAuthCaller(event);
+    if (
+      peekCanopyCloudAccountIdentity() === undefined &&
+      !isConclusiveAccountRead(await loadCanopyCloudAccountPublicState())
+    )
+      throw new Error('The account is unavailable.');
+    const identity = peekCanopyCloudAccountIdentity();
+    if (identity === undefined || (identity || null) !== expectedAccountId)
+      throw new Error('The account changed. Reopen this connection.');
+    observeIdentity(identity);
+    const generation = accountGeneration;
+    const isCurrent = (): boolean =>
+      generation === accountGeneration &&
+      !event.sender.isDestroyed() &&
+      peekCanopyCloudAccountIdentity() === identity;
+    if (!isCurrent())
+      throw new Error('The account changed. Reopen this connection.');
+    return isCurrent;
+  };
   setMcpOAuthTokensChangedListener((serverIds): void => {
     clearMcpServerAuthHealthCache(serverIds);
     sendToAllWindows(MCP_SERVER_CHANNELS.AUTH_CHANGED);
@@ -2517,7 +2845,10 @@ export function registerMcpServerHandlers(
         logMainProcessError('Installed MCP state notification failed', error),
       );
   };
-  subscribeCanopyCloudAccountChanges(accountChanged);
+  subscribeCanopyCloudAccountChanges((entry) => {
+    observeIdentity(entry ? (entry.account?.id ?? false) : null);
+    accountChanged();
+  });
   const installedMcpChanged = (): void => {
     void import('../installed-items/installed-item-events')
       .then(({ notifyInstalledItemsChanged }) => notifyInstalledItemsChanged())
@@ -2854,14 +3185,47 @@ export function registerMcpServerHandlers(
   // while the `customize-discovery` Labs experiment is on.
   registerIpcHandler(
     MCP_SERVER_CHANNELS.INSTALL_FOR_HARNESSES,
-    async (_event, request: unknown) => {
-      const parsed = harnessInstallRequestSchema.parse(request);
+    async (event, request: unknown) => {
+      const { harnessInstallReceipt, ...parsed } =
+        harnessInstallRequestSchema.parse(request);
+      if (harnessInstallReceipt !== undefined) assertLocalOAuthCaller(event);
       // The window that asked reloads the index it shows; every window
       // rereads installed-item status, so a fresh Add never reads
       // "Unavailable" (not in the installed list).
       const result = await configRepository.withServerMutation(
         parsed.serverId,
-        () => installMcpServerForHarnesses(harnessInstallDeps, parsed),
+        async () => {
+          if (harnessInstallReceipt === undefined)
+            return installMcpServerForHarnesses(harnessInstallDeps, parsed);
+          const scope = captureHarnessSaveScope();
+          const assertCurrent = (): void => {
+            if (!scope?.isCurrent())
+              throw new Error('The account changed. Reopen this connection.');
+          };
+          assertCurrent();
+          const file = await configRepository.readServerForMutation(
+            parsed.serverId,
+          );
+          assertCurrent();
+          const config = file?.server.configs.find((entry) => entry.enabled);
+          const receipt = file && scope?.receipt(file);
+          if (
+            file === undefined ||
+            config?.id !== parsed.configId ||
+            receipt === undefined ||
+            !timingSafeEqual(
+              Buffer.from(receipt, 'hex'),
+              Buffer.from(harnessInstallReceipt, 'hex'),
+            )
+          )
+            throw new Error(
+              'The saved configuration changed. Reopen this connection.',
+            );
+          return installMcpServerForHarnesses(harnessInstallDeps, parsed, {
+            file,
+            assertCurrent,
+          });
+        },
       );
       installedMcpChanged();
       return result;
@@ -2984,15 +3348,31 @@ export function registerMcpServerHandlers(
   // Save server (create or update)
   registerIpcHandler(
     MCP_SERVER_CHANNELS.SAVE_SERVER,
-    async (event, server: SaveMcpServerRequest): Promise<McpServerFileView> =>
-      projectMcpServerFile(
-        await saveMcpServer(
-          server,
-          resolveRemoteBridgeSender(event.sender) === null
-            ? 'local'
-            : 'controller',
-        ),
-      ),
+    async (
+      event,
+      server: SaveMcpServerRequest,
+      options?: unknown,
+    ): Promise<SaveMcpServerResult> => {
+      const local = resolveRemoteBridgeSender(event.sender) === null;
+      const requested =
+        local && options !== undefined
+          ? harnessSaveOptionsSchema.parse(options)
+          : undefined;
+      const scope =
+        requested === undefined ? undefined : captureHarnessSaveScope();
+      const saved = await saveMcpServer(server, local ? 'local' : 'controller');
+      const harnessInstallReceipt =
+        scope?.isCurrent() &&
+        scope.identity === requested?.harnessInstallAccountId
+          ? scope.receipt(saved)
+          : undefined;
+      return {
+        ...projectMcpServerFile(saved),
+        ...(harnessInstallReceipt === undefined
+          ? {}
+          : { harnessInstallReceipt }),
+      };
+    },
   );
 
   registerIpcHandler(MCP_SERVER_CHANNELS.REMOVAL_CANDIDATES, () =>
@@ -3081,11 +3461,68 @@ export function registerMcpServerHandlers(
   registerIpcHandler(
     MCP_SERVER_CHANNELS.TEST_CONNECTION,
     async (
-      _event,
-      serverId: string,
+      event,
+      serverId: string | VerifyMcpOAuthConnectionRequest,
       configId?: string,
-    ): Promise<McpServerTestConnectionResult> => {
-      return testMcpServerConnection(serverId, configId);
+    ): Promise<
+      McpServerTestConnectionResult | VerifyMcpOAuthConnectionResult
+    > => {
+      if (typeof serverId === 'string')
+        return testMcpServerConnection(serverId, configId);
+      const target = deviceOAuthVerification.parse(serverId);
+      assertLocalOAuthCaller(event);
+      if (event.sender.isDestroyed()) return { status: 'failed' };
+      const accountAtAdmission = peekCanopyCloudAccountIdentity();
+      if (
+        accountAtAdmission !== undefined &&
+        (accountAtAdmission || null) !== target.expectedAccountId
+      )
+        return { status: 'failed' };
+      const generation = accountGeneration;
+      const verification = verifications.begin(
+        deviceDocumentId(event),
+        target.verificationId,
+        target.serverId,
+        target.configId,
+        target.deadlineMs,
+      );
+      if (!verification) return { status: 'failed' };
+      try {
+        validateId(target.serverId, 'MCP server id');
+        validateId(target.configId, 'MCP server config id');
+        const isCurrent = await deviceScope(event, target.expectedAccountId);
+        const scopeIsCurrent = (): boolean =>
+          verification.isCurrent() &&
+          generation === accountGeneration &&
+          isCurrent();
+        if (!scopeIsCurrent()) return { status: 'failed' };
+        const {
+          server: { definition, configs },
+        } = await readServer(target.serverId);
+        const config = configs.find(
+          (candidate) => candidate.id === target.configId,
+        );
+        if (
+          !config?.enabled ||
+          definition.type !== 'http' ||
+          (target.configurationRevision !== undefined &&
+            deviceConfigurationRevision(definition, config) !==
+              target.configurationRevision) ||
+          (await resolveStandaloneHttpHandler(definition)) !== 'canopy' ||
+          !scopeIsCurrent()
+        )
+          return { status: 'failed' };
+        return await verifyDeviceTools(
+          definition,
+          config,
+          scopeIsCurrent,
+          verification.signal,
+        );
+      } catch {
+        return { status: 'failed' };
+      } finally {
+        verification.finish();
+      }
     },
   );
 
@@ -3163,17 +3600,216 @@ export function registerMcpServerHandlers(
 
   registerIpcHandler(
     MCP_SERVER_CHANNELS.CANCEL_OAUTH_LOGIN,
-    async (_event, flowId: string) => {
+    async (
+      event,
+      flowId: string | McpOAuthAttemptKey | { verificationId: string },
+    ) => {
+      if (typeof flowId === 'object') {
+        assertLocalOAuthCaller(event);
+        const cancellation = deviceOAuthCancellation.parse(flowId);
+        const documentId = deviceDocumentId(event);
+        if ('verificationId' in cancellation) {
+          verifications.cancel(documentId, cancellation.verificationId);
+          return;
+        }
+        verifications.cancelRunning(
+          documentId,
+          `start:${cancellation.attemptId}`,
+        );
+        return attempts.cancel(documentId, cancellation.attemptId);
+      }
       if (typeof flowId !== 'string' || !/^[A-Za-z0-9_-]{22}$/.test(flowId)) {
         throw new Error('Invalid sign-in identifier.');
       }
-      await getMcpOAuthCoordinator().cancel(flowId);
+      await attempts.cancelByFlow(
+        documentIds.has(event.sender) ? deviceDocumentId(event) : undefined,
+        flowId,
+      );
     },
   );
 
+  const isDeviceSignInConfigurationCurrent = async (
+    request: Pick<
+      StartMcpOAuthLoginRequest,
+      'serverId' | 'configId' | 'configurationRevision'
+    >,
+  ): Promise<boolean> => {
+    const { serverId } = request;
+    if (!serverId) return false;
+    const current = await configRepository.readServerForMutation(serverId);
+    if (!current) return false;
+    const { definition, configs } = current.server;
+    const selected = configs.find((entry) => entry.id === request.configId);
+    return (
+      selected?.enabled === true &&
+      definition.type === 'http' &&
+      deviceConfigurationRevision(definition, selected) ===
+        request.configurationRevision &&
+      (await resolveStandaloneHttpHandler(definition)) === 'canopy'
+    );
+  };
+
+  const startStandalone = async (
+    event: IpcMainInvokeEvent,
+    request: StartMcpOAuthLoginRequest,
+    attempt?: McpOAuthAttempt & { attemptId: string },
+  ): Promise<StartMcpOAuthLoginResponse> => {
+    if (!request.serverId || !SAFE_ID_RE.test(request.serverId)) {
+      throw new Error(`Invalid MCP server id: ${request.serverId}`);
+    }
+    if (!request.configId || !SAFE_ID_RE.test(request.configId)) {
+      throw new Error(`Invalid MCP server config id: ${request.configId}`);
+    }
+
+    const file = await readServer(request.serverId);
+    const handler = await resolveStandaloneHttpHandler(file.server.definition);
+    if (handler === 'account' || (attempt && handler !== 'canopy'))
+      throw new Error(MCP_ACCOUNT_RECONNECT_DETAIL);
+    const { definition, configs } = file.server;
+    const config = configs.find((entry) => entry.id === request.configId);
+    if (!config) {
+      throw new Error(
+        `Config ${request.configId} not found on server ${request.serverId}`,
+      );
+    }
+    if (definition.type !== 'http') {
+      throw new Error('OAuth is only supported for HTTP MCP servers.');
+    }
+
+    const probeInputs = standaloneMcpOAuthProbeInputs(definition, config);
+    if (
+      attempt &&
+      (!config.enabled ||
+        deviceConfigurationRevision(definition, config) !==
+          request.configurationRevision)
+    )
+      throw new Error(
+        'The server configuration changed. Test the connection again.',
+      );
+    const configurationIsCurrent = (): Promise<boolean> =>
+      isDeviceSignInConfigurationCurrent(request);
+    attempt?.assertStarting();
+    let rejectedRevision = request.rejectedOAuthTokenRevision;
+    if (attempt && probeInputs && !rejectedRevision) {
+      const probe = verifications.begin(
+        deviceDocumentId(event),
+        `start:${attempt.attemptId}`,
+        definition.id,
+        config.id,
+        request.startDeadlineMs ?? 0,
+      );
+      if (!probe) throw new Error('Could not test the server connection.');
+      const verification = await verifyDeviceTools(
+        definition,
+        config,
+        () => attempt.isLive() && probe.isCurrent(),
+        probe.signal,
+      ).finally(probe.finish);
+      attempt.assertStarting();
+      if (verification.status === 'ready') {
+        return {
+          status: 'completed',
+          completion: verification.usedAuthorization
+            ? 'already_authorized'
+            : 'no_auth_required',
+        };
+      }
+      if (verification.status === 'failed')
+        throw new Error('Could not test the server connection.');
+      rejectedRevision = verification.rejectedOAuthTokenRevision;
+    } else if (
+      !attempt &&
+      (await connectNeedsNoSignIn(probeInputs, definition, config))
+    ) {
+      return { status: 'completed' };
+    }
+    const proxyPort = await ensureMcpProxyStartedForOAuth();
+    const definitionForOAuth: McpServerDefinitionData = definition.oauth
+      ? definition
+      : {
+          ...definition,
+          oauth: { usePkce: true },
+        };
+    const result = await getMcpOAuthCoordinator().start({
+      definition: definitionForOAuth,
+      attempt,
+      ...(attempt && {
+        configurationIsCurrent,
+        commitCredential: (save): Promise<string | undefined> =>
+          configRepository.withServerMutation(definition.id, async () => {
+            if (
+              !attempt.isLive() ||
+              !(await configurationIsCurrent()) ||
+              !attempt.isLive()
+            )
+              return undefined;
+            return save();
+          }),
+      }),
+      rejectedOAuthTokenRevision: rejectedRevision,
+      config,
+      proxyPort,
+      force: request.force,
+      browser: request.browser,
+      presenterWebContentsId: event.sender.id,
+    });
+    if (result.status === 'completed') {
+      attempt?.assertStarting();
+      await refreshCodexSessionsAfterMcpOAuth({
+        serverId: definitionForOAuth.id,
+        configId: config.id,
+      });
+    }
+    return result;
+  };
+
   registerIpcHandler(
     MCP_SERVER_CHANNELS.START_OAUTH_LOGIN,
-    async (event, request: StartMcpOAuthLoginRequest) => {
+    async (
+      event,
+      request: StartMcpOAuthLoginRequest | { pollAttemptId: string },
+    ) => {
+      if ('pollAttemptId' in request) {
+        assertLocalOAuthCaller(event);
+        return attempts.poll(
+          deviceDocumentId(event),
+          attemptIdSchema.parse(request.pollAttemptId),
+        );
+      }
+      if (request.attemptId !== undefined) {
+        assertLocalOAuthCaller(event);
+        const keyed = keyedDeviceStart.safeParse(request);
+        if (!keyed.success) return { status: 'failed' };
+        try {
+          validateId(keyed.data.serverId, 'MCP server id');
+          validateId(keyed.data.configId, 'MCP server config id');
+          const documentId = deviceDocumentId(event);
+          const isCurrent = await deviceScope(
+            event,
+            keyed.data.expectedAccountId,
+          );
+          return await attempts.start(
+            documentId,
+            keyed.data,
+            () => documentIds.get(event.sender) === documentId && isCurrent(),
+            (attempt) =>
+              startStandalone(event, keyed.data, {
+                ...attempt,
+                attemptId: keyed.data.attemptId,
+              }),
+            () => isDeviceSignInConfigurationCurrent(keyed.data),
+          );
+        } catch {
+          return { status: 'failed' };
+        }
+      }
+      if (
+        request.startDeadlineMs !== undefined ||
+        request.configurationRevision !== undefined ||
+        request.rejectedOAuthTokenRevision !== undefined ||
+        request.expectedAccountId !== undefined
+      )
+        throw new Error('A sign-in attempt is required.');
       if (request.plugin) {
         const pluginServer = await resolvePluginOAuthTarget(request.plugin);
         const probeInputs = pluginMcpOAuthProbeInputs(
@@ -3207,56 +3843,7 @@ export function registerMcpServerHandlers(
         return result;
       }
 
-      if (!request.serverId || !SAFE_ID_RE.test(request.serverId)) {
-        throw new Error(`Invalid MCP server id: ${request.serverId}`);
-      }
-      if (!request.configId || !SAFE_ID_RE.test(request.configId)) {
-        throw new Error(`Invalid MCP server config id: ${request.configId}`);
-      }
-
-      const file = await readServer(request.serverId);
-      if (
-        (await resolveStandaloneHttpHandler(file.server.definition)) ===
-        'account'
-      )
-        throw new Error(MCP_ACCOUNT_RECONNECT_DETAIL);
-      const { definition, configs } = file.server;
-      const config = configs.find((entry) => entry.id === request.configId);
-      if (!config) {
-        throw new Error(
-          `Config ${request.configId} not found on server ${request.serverId}`,
-        );
-      }
-      if (definition.type !== 'http') {
-        throw new Error('OAuth is only supported for HTTP MCP servers.');
-      }
-
-      const probeInputs = standaloneMcpOAuthProbeInputs(definition, config);
-      if (await connectNeedsNoSignIn(probeInputs, definition, config)) {
-        return { status: 'completed' };
-      }
-      const proxyPort = await ensureMcpProxyStartedForOAuth();
-      const definitionForOAuth: McpServerDefinitionData = definition.oauth
-        ? definition
-        : {
-            ...definition,
-            oauth: { usePkce: true },
-          };
-      const result = await getMcpOAuthCoordinator().start({
-        definition: definitionForOAuth,
-        config,
-        proxyPort,
-        force: request.force,
-        browser: request.browser,
-        presenterWebContentsId: event.sender.id,
-      });
-      if (result.status === 'completed') {
-        await refreshCodexSessionsAfterMcpOAuth({
-          serverId: definitionForOAuth.id,
-          configId: config.id,
-        });
-      }
-      return result;
+      return startStandalone(event, request);
     },
   );
 

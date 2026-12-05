@@ -3,7 +3,6 @@ import { AppleSpeechBridgeProvider } from '../lib/voice/apple-speech-bridge';
 import {
   VoiceMicrophoneError,
   VoicePermissionError,
-  VoiceSpeechPermissionError,
   VoiceUnsupportedError,
   type VoiceSessionState,
   type VoiceTranscriptionProvider,
@@ -17,6 +16,10 @@ import {
 } from '../lib/voice/voice-error';
 import type { VoiceTarget } from '../lib/voice/voice-target';
 import {
+  createVoiceModeCues,
+  type VoiceModeCues,
+} from '../lib/voice/voice-mode-cues';
+import {
   beginDictationSession,
   dictationFailureReasonForStartError,
   type DictationFailureReason,
@@ -26,6 +29,11 @@ import {
 
 export interface UseVoiceTranscriptionOptions {
   target: VoiceTarget | null;
+  /**
+   * The sounds a take makes as its microphone opens and as it ends, voice
+   * mode's connected and ended cues by default; null for none.
+   */
+  cues?: VoiceModeCues | null;
   /** A new draft can reuse the same editor; its identity still ends the take. */
   destinationKey?: string | null;
   onFinalCommitted?: (text: string) => void;
@@ -67,6 +75,8 @@ export interface SpeechModelRequest {
 
 export interface UseVoiceTranscriptionResult {
   state: VoiceSessionState;
+  /** The take was stopped and its last words are still on their way. */
+  finishing: boolean;
   error: string | null;
   /**
    * Recovery guidance for the current failure, or `null` when there is none to
@@ -94,8 +104,6 @@ export interface UseVoiceTranscriptionResult {
    * audio chunks never re-render the composer.
    */
   readLevel: () => number;
-  /** When the current take started listening (epoch ms), else `null`. */
-  listeningSince: number | null;
   /** The latest missing-model request, while `speechModelOffer` is set. */
   speechModelRequest: SpeechModelRequest | null;
   /**
@@ -124,11 +132,6 @@ function guidanceForStartError(error: unknown): VoiceTakeFailure {
     // and aria-label need; the full steps live in the modal.
     const guidance = guidanceForMicrophoneFailure(error.reason);
     return { guidance, message: guidance.title, reason };
-  }
-  if (error instanceof VoiceSpeechPermissionError) {
-    const message =
-      'Speech Recognition access denied. Enable it in System Settings → Privacy & Security → Speech Recognition.';
-    return { guidance: classifyVoiceError(message), message, reason };
   }
   if (error instanceof VoicePermissionError) {
     // Bare, i.e. not a VoiceMicrophoneError — the cause is unknown, so never
@@ -185,9 +188,14 @@ interface VoiceTake {
   terminal: boolean;
   /** The user chose Send when stopping; set by `stop({ send: true })`. */
   sendRequested: boolean;
+  /** The microphone opened: the take started and its end sounds a cue. */
+  listening: boolean;
   /** Null when the composer reports no sessions. */
   readonly telemetry: DictationSessionTelemetry | null;
 }
+
+/** Voice mode's cues: dictation turns on and off with the same sounds. */
+const DICTATION_CUES = createVoiceModeCues();
 
 export function useVoiceTranscription(
   options: UseVoiceTranscriptionOptions,
@@ -199,9 +207,14 @@ export function useVoiceTranscription(
     provider,
     telemetrySurface,
     speechModelOffer,
+    cues = DICTATION_CUES,
   } = options;
+  // Read through a ref: a new cues object must not end the take in progress.
+  const cuesRef = useRef(cues);
+  cuesRef.current = cues;
   const offerKey = speechModelOffer?.destinationKey;
   const [state, setState] = useState<VoiceSessionState>('idle');
+  const [stopRequested, setStopRequested] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [guidance, setGuidance] = useState<VoiceErrorGuidance | null>(null);
   const [guidanceDismissed, setGuidanceDismissed] = useState(false);
@@ -213,7 +226,6 @@ export function useVoiceTranscription(
   const requestVersionRef = useRef(0);
   const takeRef = useRef<VoiceTake | null>(null);
   const peakLevelRef = useRef(0);
-  const [listeningSince, setListeningSince] = useState<number | null>(null);
   const offerKeyRef = useRef(offerKey);
   offerKeyRef.current = offerKey;
   const destinationGenerationRef = useRef(0);
@@ -247,7 +259,9 @@ export function useVoiceTranscription(
     const take = takeRef.current;
     if (take) {
       take.terminal = true;
+      take.target?.preview('');
       take.telemetry?.end({ outcome: 'discarded' });
+      if (take.listening) cuesRef.current?.ended();
     }
     takeRef.current = null;
   }, []);
@@ -303,6 +317,8 @@ export function useVoiceTranscription(
       const transcript =
         finalText !== null && finalText.trim() ? finalText : take.transcript;
       take.transcript = '';
+      take.target?.preview('');
+      if (take.listening) cuesRef.current?.ended();
       if (takeRef.current === take) takeRef.current = null;
       let outcome = failure;
       let inserted = false;
@@ -363,6 +379,7 @@ export function useVoiceTranscription(
         transcript: '',
         terminal: false,
         sendRequested: false,
+        listening: false,
         telemetry: surface ? beginDictationSession(surface) : null,
       };
       takeRef.current = take;
@@ -382,15 +399,18 @@ export function useVoiceTranscription(
       // A new attempt is a new failure opportunity — never let the previous
       // dismissal suppress whatever this attempt reports.
       setGuidanceDismissed(false);
+      setStopRequested(false);
       setState('connecting');
       peakLevelRef.current = 0;
-      setListeningSince(Date.now());
       try {
         await activeProvider.start({
           onInterim: (text) => {
             if (!isLive(take)) return;
             // Buffer only: the editor stays the user's while they record.
-            if (text.trim()) take.transcript = text;
+            if (text.trim()) {
+              take.transcript = text;
+              take.target?.preview(text);
+            }
             setState('listening');
           },
           onFinal: (text) => {
@@ -433,6 +453,8 @@ export function useVoiceTranscription(
           },
         });
         if (!isLive(take)) return 'cancelled';
+        take.listening = true;
+        cuesRef.current?.connected();
         setState('listening');
         return 'started';
       } catch (err) {
@@ -480,6 +502,7 @@ export function useVoiceTranscription(
         // an insertion failure, or the state of a subsequent take.
         return;
       }
+      setStopRequested(true);
       try {
         // The take keeps its transcript until the provider's terminal event.
         await activeProvider.stop();
@@ -533,13 +556,9 @@ export function useVoiceTranscription(
     return level;
   }, []);
 
-  // A take's clock runs only while it is connecting or listening.
-  useEffect(() => {
-    if (state === 'idle' || state === 'error') setListeningSince(null);
-  }, [state]);
-
   return {
     state,
+    finishing: stopRequested && state === 'listening',
     error,
     errorGuidance: guidanceDismissed ? null : guidance,
     dismissError,
@@ -547,7 +566,6 @@ export function useVoiceTranscription(
     stop,
     cancel,
     readLevel,
-    listeningSince,
     speechModelRequest: offerKey === undefined ? null : speechModelRequest,
     reportError,
   };

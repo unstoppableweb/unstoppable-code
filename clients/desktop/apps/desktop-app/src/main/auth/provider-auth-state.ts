@@ -288,7 +288,7 @@ function deliverConfirmedProviderAuth(
     listener(event);
   } catch (error) {
     logMainProcessWarn(
-      `provider-auth: listener failed for ${event.provider} sign-in`,
+      `provider-auth: listener failed for ${event.provider} login`,
       error instanceof Error ? error.message : String(error),
     );
   }
@@ -1099,7 +1099,7 @@ export function commitVerifiedCodexAccount(
   lastConfirmedFingerprints.set('codex', fingerprint);
   pendingConfirmedFingerprints.delete('codex');
   logMainProcessInfo(
-    'provider-auth: applying explicit codex auth transition (managed-sign-in)',
+    'provider-auth: applying explicit codex auth transition (managed-login)',
   );
   codexAuthStatusCache = { status: verified, checkedAtMs: Date.now() };
   lastConfirmedCodexAuthStatus = verified;

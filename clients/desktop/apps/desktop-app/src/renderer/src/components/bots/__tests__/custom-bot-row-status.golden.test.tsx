@@ -77,6 +77,10 @@ let defaultInput = { thinking: false, unread: false, open: false };
 
 function Sidebar(): JSX.Element {
   const sidebar = useDesktopBotsSidebar({
+    // Row status only: no Orchestrator chats listed under its row.
+    appAdvisorEntries: [],
+    appAdvisorActiveEntryId: null,
+    appAdvisorDocked: false,
     appAdvisorOpen: defaultInput.open,
     appAdvisorThinking: defaultInput.thinking,
     appAdvisorUnread: defaultInput.unread,

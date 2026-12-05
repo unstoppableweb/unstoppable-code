@@ -8,6 +8,7 @@ import {
   readPullRequestsInDaemon,
   readPullRequestsOnDaemon,
 } from '../lib/daemon-pull-request-route';
+import { isDaemonRoutableCaller } from './daemon-routable-caller';
 import type { ElectronDaemonClient } from './electron-daemon-host';
 
 /** Cursors the daemon minted that a caller may still follow, oldest first. */
@@ -42,6 +43,10 @@ function githubKey(ref: {
  * The daemon keeps its own pull request cache, and the writes here drop only
  * this process's. So the daemon's next read of a pull request dropped here
  * refreshes from GitHub.
+ *
+ * Only main's own renderer window is routed, checked on the caller before
+ * anything is sent. Remote devices, agent actions and every other caller read
+ * in process, so the daemon never answers them under main's session.
  */
 export function routePullRequestReadsToDaemon<
   A extends { readonly queries: CorePullRequestHandlers },
@@ -72,6 +77,10 @@ export function routePullRequestReadsToDaemon<
     queries: {
       ...local,
       'core.pullRequest.get': (params, context) => {
+        if (!isDaemonRoutableCaller(context.caller))
+          return Promise.resolve(
+            local['core.pullRequest.get'](params, context),
+          );
         const key = githubKeyOf(params.pullRequestId);
         const drop = key === null ? undefined : dropped.get(key);
         return readPullRequestsInDaemon(
@@ -100,7 +109,11 @@ export function routePullRequestReadsToDaemon<
           remember(result);
           return result;
         };
-        if (params.query !== undefined) return inProcess();
+        if (
+          !isDaemonRoutableCaller(context.caller) ||
+          params.query !== undefined
+        )
+          return inProcess();
         if (params.cursor !== null)
           return daemonCursors.has(params.cursor)
             ? readPullRequestsOnDaemon(onDaemon)
@@ -108,16 +121,20 @@ export function routePullRequestReadsToDaemon<
         return readPullRequestsInDaemon(onDaemon, inProcess);
       },
       'core.pullRequest.mergeQueue.get': (params, context) =>
-        readPullRequestsInDaemon(
-          (session) =>
-            session.query('core.pullRequest.mergeQueue.get', params, {
-              signal: context.signal,
-            }),
-          () =>
-            Promise.resolve(
+        !isDaemonRoutableCaller(context.caller)
+          ? Promise.resolve(
               local['core.pullRequest.mergeQueue.get'](params, context),
+            )
+          : readPullRequestsInDaemon(
+              (session) =>
+                session.query('core.pullRequest.mergeQueue.get', params, {
+                  signal: context.signal,
+                }),
+              () =>
+                Promise.resolve(
+                  local['core.pullRequest.mergeQueue.get'](params, context),
+                ),
             ),
-        ),
     },
   };
 }

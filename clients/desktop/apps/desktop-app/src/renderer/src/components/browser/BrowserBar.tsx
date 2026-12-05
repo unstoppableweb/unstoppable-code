@@ -160,7 +160,7 @@ export function BrowserBar({
 
           <Surface
             variant="outline"
-            size="small"
+            corner="8"
             className="flex items-center mx-0.5 shrink-0"
           >
             <IconButton

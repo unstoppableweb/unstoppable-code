@@ -52,7 +52,7 @@ import {
   type SettingsWorkspaceContext,
 } from '@canopy/ui-app/settings/host';
 import { CreditsPurchaseProvider } from '@canopy/ui-app/credits';
-import { DesktopSlackSettingsProvider } from './DesktopSlackSettings';
+import { DesktopMessagingAppsProvider } from './DesktopMessagingAppsSettings';
 import {
   OrganizationSettingsSlotsProvider,
   type OrganizationPromotionDialogProps,
@@ -985,8 +985,9 @@ export function DesktopHostedSettingsProvider({
             accountId={settingsApi === null ? null : accountId}
           >
             <OrganizationSettingsSlotsProvider slots={organizationSlots}>
-              {/* Connect Slack on this computer and its Slack switch. */}
-              <DesktopSlackSettingsProvider>
+              {/* Connect Slack on this computer, and whether this computer
+                  listens for each messaging channel. */}
+              <DesktopMessagingAppsProvider>
                 <DesktopSettingsAnchorBoundary>
                   <MemorySettingsSlotsProvider
                     slots={DESKTOP_MEMORY_SETTINGS_SLOTS}
@@ -994,7 +995,7 @@ export function DesktopHostedSettingsProvider({
                     {children}
                   </MemorySettingsSlotsProvider>
                 </DesktopSettingsAnchorBoundary>
-              </DesktopSlackSettingsProvider>
+              </DesktopMessagingAppsProvider>
             </OrganizationSettingsSlotsProvider>
           </CreditsPurchaseProvider>
         </SettingsHostProvider>

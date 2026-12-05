@@ -782,7 +782,7 @@ describe('names from the plugin in session replay (CAN-7545)', () => {
                 default:
                   return {
                     kind: 'unavailable',
-                    reason: 'Sign in to use it',
+                    reason: 'Log in to use it',
                     connection,
                   };
               }
@@ -804,7 +804,7 @@ describe('names from the plugin in session replay (CAN-7545)', () => {
       'plugin-detail-mcp-connect',
     ])
       expect(container.querySelector(`[data-testid^="${id}"]`)).not.toBeNull();
-    expect(container.textContent).toContain('Sign in to use it');
+    expect(container.textContent).toContain('Log in to use it');
     expect(namesInRecordedAttributes(container, PRIVATE_NAMES)).toEqual([]);
     // The text itself stays private too.
     const list = byTestId('plugin-detail-contents');

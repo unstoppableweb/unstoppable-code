@@ -518,6 +518,7 @@ beforeEach(() => {
     (channel, args) => {
       remotePushes.push({ channel, args });
     },
+    { terminalOutput: true },
   );
   registerTerminalHandlers({
     getMainWindow: () => main,
@@ -1306,9 +1307,12 @@ describe('terminal clients project one worker terminal (CAN-4148)', () => {
         ]);
         const remote = createMainWindowPushSource(
           () => main.webContents,
-        ).subscribe((channel, args) => {
-          remotePushes.push({ channel, args });
-        });
+        ).subscribe(
+          (channel, args) => {
+            remotePushes.push({ channel, args });
+          },
+          { terminalOutput: true },
+        );
         try {
           await settle();
           expect(attachments).toEqual([
@@ -1346,6 +1350,85 @@ describe('terminal clients project one worker terminal (CAN-4148)', () => {
           remote();
         }
         expect(attachments.at(-1)).toBe(`close ${shell.id}`);
+      });
+
+      it('RC-A counts only a classic session: a one-window session never keeps main reading, and a page ask outlasts a classic one (CAN-9033)', async () => {
+        const pushes = createMainWindowPushSource(() => main.webContents);
+        // A one-window session drops terminal:output (`allows`), so only a
+        // classic one records what it would forward.
+        const listen = (terminalOutput: boolean): (() => void) =>
+          pushes.subscribe(
+            (channel, args) => {
+              if (terminalOutput) remotePushes.push({ channel, args });
+            },
+            { terminalOutput },
+          );
+        const shell = await daemonTerminal(false);
+        snapshot(shell);
+        eventsItem({ type: 'output', terminalId: shell.id, outputOffset: 3 });
+        attachments = [];
+        remotePushes = [];
+        // A one-window session alone: main opens nothing and mirrors nothing.
+        const oneWindow = listen(false);
+        await settle();
+        eventsItem({ type: 'output', terminalId: shell.id, outputOffset: 6 });
+        await settle();
+        expect(attachments).toEqual([]);
+        expect(mirroredOutput()).toEqual([]);
+        // A classic session opens it; the one-window one leaving and
+        // returning beside it closes nothing.
+        const classic = listen(true);
+        await settle();
+        expect(attachments).toEqual([`open ${shell.id}@0`]);
+        oneWindow();
+        const again = listen(false);
+        await settle();
+        expect(attachments).toEqual([`open ${shell.id}@0`]);
+        daemonOutput(shell.id, 0, 'abcdef');
+        daemonOutput(shell.id, 6, 'g');
+        expect(mirroredOutput()).toEqual([
+          expect.objectContaining({
+            terminalId: shell.id,
+            data: Buffer.from('g'),
+            seq: 7,
+          }),
+        ]);
+        // A page that asked holds it after the classic session leaves.
+        await invokeFromPage(IPC_CHANNELS.terminalAttach, {
+          terminalId: shell.id,
+        });
+        classic();
+        await settle();
+        expect(attachments).toEqual([`open ${shell.id}@0`]);
+        await invokeFromPage(IPC_CHANNELS.terminalWindowRelease, {
+          terminalId: shell.id,
+        });
+        await settle();
+        expect(attachments).toEqual([
+          `open ${shell.id}@0`,
+          `close ${shell.id}`,
+        ]);
+        // With no classic session, a bridge's attach reads the daemon's
+        // replay through a short attachment, then lets it go.
+        const replayed = invoke(
+          IPC_CHANNELS.terminalAttach,
+          { terminalId: shell.id },
+          bridge,
+        );
+        await settle();
+        expect(attachments.at(-1)).toBe(`open ${shell.id}@0`);
+        daemonOutput(shell.id, 0, 'abcdefg');
+        await expect(replayed).resolves.toMatchObject({
+          replay: Buffer.from('abcdefg'),
+          seq: 7,
+        });
+        await settle();
+        expect(attachments.at(-1)).toBe(`close ${shell.id}`);
+        again();
+        await settle();
+        expect(
+          attachments.filter((line) => line.startsWith('open')),
+        ).toHaveLength(2);
       });
 
       it("Q-F: a local window's Claude terminal input goes through main to worker.terminal.write", async () => {

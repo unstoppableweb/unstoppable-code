@@ -309,7 +309,7 @@ export function WorkspaceReadinessRecommendations({
     <Surface
       as="section"
       gap="group"
-      variant="group"
+      variant="subtle"
       padding="default"
       data-testid="workspace-readiness-recommendations"
     >
@@ -372,7 +372,7 @@ export function WorkspaceReadinessRecommendations({
                         launched !== undefined &&
                         missingChats.includes(launched.saved.key);
                       return (
-                        <Surface variant="inset" key={key}>
+                        <Surface variant="sunken" corner="8" key={key}>
                           <div className="flex items-center justify-between gap-4 px-3 py-3">
                             <Stack gap="tight" className="min-w-0">
                               <div className="text-xs font-medium fg-primary">

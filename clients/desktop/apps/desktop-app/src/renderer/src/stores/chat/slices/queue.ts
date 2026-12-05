@@ -22,7 +22,12 @@ import {
   queueShownNotice,
 } from '../web-core/queue-unconfirmed';
 import { blockedPersistenceKeys } from '../persistence';
-import { isTerminalBackedInterfaceMode } from '@canopy/desktop-shared/types';
+import {
+  isTerminalBackedInterfaceMode,
+  type AttachmentMeta,
+  type ChatQueueEditRequest,
+  type FileReference,
+} from '@canopy/desktop-shared/types';
 import { useClaudeTerminalStore } from '@/stores/claudeTerminalStore';
 import { attachmentMetasFromPaths } from '../attachments';
 import { cancelProvisionalFirstSendQueue } from '../provisional-first-send';
@@ -45,7 +50,11 @@ import {
   localChatBackend,
   reportUnlessUnavailable,
 } from '../backend';
-import { dispatchPairedQueueAction } from '../paired-computer';
+import {
+  dispatchPairedQueueAction,
+  onPairedOneWindowOff,
+} from '../paired-computer';
+import { tryChatStoreApi } from '../store-ref';
 import { mintFenceTokenFor } from '../paired-computer/dispatch-fence';
 import type { PairedQueueAction } from '../paired-computer/paired-computer-chat-backend';
 import { isPairedComputerId } from '@canopy/protocol/authority-qualified-id';
@@ -72,6 +81,59 @@ export function queuedMessageEditFailureKey(
     message.dispatchOptions?.acceptedInputId ??
     message.dispatchOptions?.userMessageId
   );
+}
+
+/**
+ * Whether an unsaved edit is shown: a draft kept for its row's next editor
+ * stays out of sight while that row is still queued (CAN-8902).
+ */
+export function unsavedQueuedEditShown(
+  state: Pick<ChatState, 'worktreeChats'>,
+  edit: UnsavedQueuedEdit,
+): boolean {
+  return !(
+    edit.resumable &&
+    state.worktreeChats[edit.worktreeKey]?.tabs
+      .find((tab) => tab.id === edit.chatId)
+      ?.queuedMessages.some(
+        (row) => queuedMessageEditFailureKey(row) === edit.id,
+      )
+  );
+}
+
+/**
+ * What a queued row's editor opens with: the draft the row's last editor
+ * closed on, as for a tab switch, or else the row's own (CAN-8902).
+ */
+export function queuedEditStart(
+  state: Pick<ChatState, 'unsavedQueuedEdits'>,
+  openedIn: { worktreeKey: string; chatId: string } | undefined,
+  message: QueuedChatMessage,
+): {
+  resumed: UnsavedQueuedEdit | undefined;
+  text: string;
+  fileReferences: FileReference[];
+  attachments: AttachmentMeta[];
+} {
+  const resumed = state.unsavedQueuedEdits.find(
+    (edit) =>
+      edit.resumable &&
+      edit.worktreeKey === openedIn?.worktreeKey &&
+      edit.chatId === openedIn.chatId &&
+      edit.id === queuedMessageEditFailureKey(message),
+  );
+  return {
+    resumed,
+    text: resumed?.text ?? message.text,
+    fileReferences: resumed?.fileReferences ?? message.fileReferences ?? [],
+    attachments:
+      resumed?.attachments ??
+      attachmentMetasFromPaths(
+        message.attachmentPaths,
+        message.attachmentPromptContexts,
+      ) ??
+      [],
+  };
 }
 
 type ChatSet = Parameters<StateCreator<ChatState, [], [], ChatQueueSlice>>[0];
@@ -223,7 +285,8 @@ function settleQueueCommandFailure(
  * been made there, so the chat is read again under the unconfirmed notice
  * (CAN-8536). A refusal shows that computer's reason while the press's
  * account still holds; with `rejectRefusal` it rejects with it instead, for
- * a caller that shows it itself.
+ * a caller that shows it itself. `onUnconfirmed` runs for one that may have
+ * been made (CAN-8586).
  */
 export async function runPairedQueueAction(
   sel: { readonly projectId: string; readonly worktreeId: string },
@@ -233,6 +296,7 @@ export async function runPairedQueueAction(
   // An unconfirmed change rejects too, after its notice: a delivery row's
   // Edit opens the row here only once that computer applied it (CAN-8532).
   rejectUnconfirmed = false,
+  onUnconfirmed?: () => void,
 ): Promise<void> {
   const fence = mintFenceTokenFor(sel.projectId);
   try {
@@ -243,6 +307,7 @@ export async function runPairedQueueAction(
     // Loaded here, since the module reads the store this slice is part of.
     const timeouts = await import('../paired-call-timeout');
     if (fence !== undefined && timeouts.isPairedCallTimeout(error)) {
+      onUnconfirmed?.();
       await timeouts.showUnconfirmedPairedChange(fence, { ...sel, chatId });
       if (rejectUnconfirmed) {
         const message =
@@ -273,6 +338,180 @@ export async function runPairedQueueAction(
         .addToast(extractIpcErrorMessage(error), 'info', onClick, meta);
     }
   }
+}
+
+/**
+ * Holds or releases a queued row for editing: a paired computer's row on
+ * that computer, under the fence of this press (CAN-8586).
+ */
+/**
+ * Each paired edit's hold, by row, while it holds the row: its acquisition,
+ * and the row revision its editor opened on, which its save is checked at.
+ */
+const pairedEditHolds = new Map<
+  string,
+  { readonly acquisitionId: string; revision?: number }
+>();
+// Each chat's paired editor's fence: its draft never outlives its pairing.
+const editorFences = new Map<string, ReturnType<typeof mintFenceTokenFor>>();
+// Each paired row's edits so far, so a late save's recovery never replaces a
+// newer edit's text.
+const pairedEditGenerations = new Map<string, number>();
+const isPairedScopeKey = (scopeKey: string): boolean =>
+  isPairedComputerId(scopeKey.split('/')[0] ?? '');
+// One Window turned off: paired chats' open editors close, and their holds
+// and pending opens are forgotten, so an editor opens there again only
+// through a new Edit, under a fresh hold. Their fences stay, stale, so an
+// editor that unmounts after this keeps no draft. Local chats keep theirs
+// (CAN-8586).
+onPairedOneWindowOff(() => {
+  for (const map of [pairedEditHolds, pendingEditLocks, pairedEditGenerations])
+    for (const key of [...map.keys()]) {
+      const scope: unknown = JSON.parse(key);
+      if (
+        Array.isArray(scope) &&
+        typeof scope[0] === 'string' &&
+        isPairedScopeKey(scope[0])
+      )
+        map.delete(key);
+    }
+  tryChatStoreApi()?.setState((state) => ({
+    worktreeChats: Object.fromEntries(
+      Object.entries(state.worktreeChats).map(([key, chats]) => [
+        key,
+        isPairedScopeKey(key)
+          ? { ...chats, tabs: chats.tabs.map(withoutEditor) }
+          : chats,
+      ]),
+    ),
+  }));
+});
+function withoutEditor(tab: ChatTab): ChatTab {
+  const next = { ...tab };
+  delete next.editingQueuedMessageIndex;
+  return next;
+}
+const pairedEditKey = (
+  sel: { readonly projectId: string; readonly worktreeId: string },
+  chatId: string,
+  entryId: string,
+): string => JSON.stringify([sel.projectId, sel.worktreeId, chatId, entryId]);
+
+function setQueuedEditHold(
+  sel: { readonly projectId: string; readonly worktreeId: string },
+  chatId: string,
+  entryId: string,
+  locked: boolean,
+  /** The edit whose hold a release is for; by default the row's current one. */
+  acquisition?: string,
+): Promise<string | void> {
+  const key = pairedEditKey(sel, chatId, entryId);
+  if (isPairedComputerId(sel.projectId) && locked) {
+    // A hold that computer didn't confirm in time opens no editor, and is
+    // released in case it was taken.
+    const fence = mintFenceTokenFor(sel.projectId);
+    if (fence === undefined)
+      return Promise.reject(new Error('The paired computer is unavailable.'));
+    const acquisitionId = globalThis.crypto.randomUUID();
+    pairedEditHolds.set(key, { acquisitionId });
+    pairedEditGenerations.set(key, (pairedEditGenerations.get(key) ?? 0) + 1);
+    const action = { kind: 'hold', entryId, acquisitionId } as const;
+    return dispatchPairedQueueAction(fence, {
+      ...sel,
+      chatId,
+      action: { ...action, locked: true },
+    }).then(
+      () => acquisitionId,
+      async (error: unknown) => {
+        const timeouts = await import('../paired-call-timeout');
+        if (timeouts.isPairedCallTimeout(error))
+          void runPairedQueueAction(
+            sel,
+            chatId,
+            { ...action, locked: false },
+            true,
+          ).catch(reportUnlessUnavailable);
+        throw error;
+      },
+    );
+  }
+  if (isPairedComputerId(sel.projectId)) {
+    // A release names its own edit's hold, so a late one never drops a
+    // later edit's hold on that computer.
+    const acquisitionId =
+      acquisition ?? pairedEditHolds.get(key)?.acquisitionId;
+    if (pairedEditHolds.get(key)?.acquisitionId === acquisitionId)
+      pairedEditHolds.delete(key);
+    return runPairedQueueAction(
+      sel,
+      chatId,
+      { kind: 'hold', entryId, locked: false, acquisitionId },
+      true,
+    );
+  }
+  return chatBackendFor(sel).chat.setQueuedMessageEditLock({
+    projectId: sel.projectId,
+    worktreeId: sel.worktreeId,
+    chatId,
+    entryId,
+    locked,
+  });
+}
+
+/**
+ * Saves a queued row's edit: a paired computer's on that computer, text
+ * only, at the revision this window saw, under the fence of this press
+ * (CAN-8586).
+ */
+function queuedEdits(
+  sel: { readonly projectId: string; readonly worktreeId: string },
+  revision: number | undefined,
+  /** Keeps the text of a save that may not have landed. */
+  keepUnconfirmed: () => void,
+  /** The paired edit's hold acquisition, as the save starts. */
+  acquisition?: string,
+): { editQueuedMessage: (req: ChatQueueEditRequest) => Promise<unknown> } {
+  if (!isPairedComputerId(sel.projectId))
+    return {
+      editQueuedMessage: (req) =>
+        chatBackendFor(sel).chat.editQueuedMessage(req),
+    };
+  return {
+    editQueuedMessage: (req) =>
+      revision === undefined
+        ? Promise.reject(
+            new Error('The queued message changed. Refresh and try again.'),
+          )
+        : // The editor sends empty lists with a text-only edit. A pasted file
+          // reference's label is already in the text, so it saves as text.
+          [req.attachmentPaths, req.attachmentPromptContexts].some(
+              (list) => (list?.length ?? 0) > 0,
+            )
+          ? Promise.reject(
+              new Error(
+                "Attachments can't be added to a message on another computer.",
+              ),
+            )
+          : runPairedQueueAction(
+              sel,
+              req.chatId,
+              { kind: 'edit', entryId: req.entryId, text: req.text, revision },
+              true,
+              false,
+              // A save that may not have landed keeps its text and leaves the
+              // hold to release; one that did already cleared it there.
+              () => {
+                keepUnconfirmed();
+                void setQueuedEditHold(
+                  sel,
+                  req.chatId,
+                  req.entryId,
+                  false,
+                  acquisition,
+                ).catch(reportUnlessUnavailable);
+              },
+            ),
+  };
 }
 
 /**
@@ -319,7 +558,17 @@ export const createQueueSlice: StateCreator<
     }));
   },
 
-  keepQueuedEditIfRowLeft: (openedIn, message, text): void => {
+  keepQueuedEditIfRowLeft: (
+    openedIn,
+    message,
+    text,
+    fileReferences,
+    attachments,
+  ): void => {
+    const fence = editorFences.get(
+      JSON.stringify([openedIn.worktreeKey, openedIn.chatId]),
+    );
+    if (fence !== undefined && !fence.isCurrent()) return;
     const id = queuedMessageEditFailureKey(message);
     if (id === undefined || text.trim() === message.text.trim()) return;
     const stillQueued = get()
@@ -327,8 +576,18 @@ export const createQueueSlice: StateCreator<
         (tab) => tab.id === openedIn.chatId,
       )
       ?.queuedMessages.some((row) => queuedMessageEditFailureKey(row) === id);
-    if (stillQueued) return;
-    get().keepUnsavedQueuedEdit({ ...openedIn, id, text });
+    // A row still queued (its editor closed for a tab switch) keeps the draft
+    // for its next editor, shown only if the row leaves (CAN-8902). A paired
+    // computer's row doesn't yet (CAN-9091).
+    if (stillQueued && isPairedScopeKey(openedIn.worktreeKey)) return;
+    get().keepUnsavedQueuedEdit({
+      ...openedIn,
+      id,
+      text,
+      ...(stillQueued
+        ? { resumable: true as const, fileReferences, attachments }
+        : {}),
+    });
   },
 
   dismissUnsavedQueuedEdit: (edit): void => {
@@ -727,14 +986,9 @@ export const createQueueSlice: StateCreator<
           : activeTab?.queuedMessages[previousIndex]?.hostQueueEntryId;
       updateEditing(null);
       if (previousEntryId) {
-        await chatBackendFor(sel)
-          .chat.setQueuedMessageEditLock({
-            ...sel,
-            chatId,
-            entryId: previousEntryId,
-            locked: false,
-          })
-          .catch(ignoreUnavailable);
+        await setQueuedEditHold(sel, chatId, previousEntryId, false).catch(
+          ignoreUnavailable,
+        );
       } else if (
         activeTab?.status === 'idle' &&
         activeTab.queuedMessages.length > 0
@@ -795,12 +1049,7 @@ export const createQueueSlice: StateCreator<
     };
     globalThis.document?.addEventListener('focusin', onFocus);
     try {
-      await chatBackendFor(sel).chat.setQueuedMessageEditLock({
-        ...sel,
-        chatId,
-        entryId,
-        locked: true,
-      });
+      const acquisition = await setQueuedEditHold(sel, chatId, entryId, true);
       const currentTab = get().worktreeChats[key]?.tabs.find(
         (tab) => tab.id === chatId,
       );
@@ -817,17 +1066,28 @@ export const createQueueSlice: StateCreator<
         currentMessage.queuedHookQueueId ||
         currentTab?.editingQueuedMessageIndex !== undefined
       ) {
-        // Only a successful acquisition owns a lock that this attempt may release.
-        await chatBackendFor(sel).chat.setQueuedMessageEditLock({
-          ...sel,
+        // Only a successful acquisition owns a lock that this attempt may
+        // release, and only its own (CAN-8586).
+        await setQueuedEditHold(
+          sel,
           chatId,
           entryId,
-          locked: false,
-        });
+          false,
+          acquisition || undefined,
+        );
         if (pendingEditLocks.get(attemptKey) === attempt && stillInContext())
           showUnavailable(findQueuedRow(get(), scope, entryId));
         return;
       }
+      // A paired save is checked at the revision this editor opened on, so a
+      // newer change made there refuses it (CAN-8586).
+      const hold = pairedEditHolds.get(pairedEditKey(sel, chatId, entryId));
+      if (hold && hold.acquisitionId === acquisition)
+        hold.revision = currentMessage.hostQueueRevision;
+      editorFences.set(
+        JSON.stringify([key, chatId]),
+        mintFenceTokenFor(sel.projectId),
+      );
       updateEditing(currentIndex, !focusMoved);
     } catch (error) {
       const appError = toAppError(resolveClientAppError(error));
@@ -879,11 +1139,27 @@ export const createQueueSlice: StateCreator<
         ) ?? -1)
       : requestedIndex;
     const edited = activeTab?.queuedMessages[index];
+    // A paired save's text stays only while the account and pairing it was
+    // typed under do (CAN-8586).
+    const fence = mintFenceTokenFor(sel.projectId);
+    // ...and only while no newer edit of its row has started (CAN-8586).
+    const editKey =
+      edited?.hostQueueEntryId === undefined
+        ? undefined
+        : pairedEditKey(sel, chatId, edited.hostQueueEntryId);
+    const generation =
+      editKey === undefined ? undefined : pairedEditGenerations.get(editKey);
     // Keeps the text the save didn't store (CAN-6799), unless it's unchanged.
     const keepUnsaved = (
       row: QueuedChatMessage | undefined,
       unconfirmed = false,
     ): void => {
+      if (fence !== undefined && !fence.isCurrent()) return;
+      if (
+        editKey !== undefined &&
+        pairedEditGenerations.get(editKey) !== generation
+      )
+        return;
       const id =
         row === undefined ? undefined : queuedMessageEditFailureKey(row);
       if (row === undefined || id === undefined || row.text === text) return;
@@ -927,8 +1203,17 @@ export const createQueueSlice: StateCreator<
         };
       });
 
-      void chatBackendFor(sel)
-        .chat.editQueuedMessage({
+      const hold = pairedEditHolds.get(
+        pairedEditKey(sel, chatId, hostQueueEntryId),
+      );
+      const acquisition = hold?.acquisitionId;
+      void queuedEdits(
+        sel,
+        hold?.revision,
+        () => keepUnsaved(edited, true),
+        acquisition,
+      )
+        .editQueuedMessage({
           projectId: sel.projectId,
           worktreeId: sel.worktreeId,
           chatId,
@@ -967,15 +1252,13 @@ export const createQueueSlice: StateCreator<
             );
           // A failed edit leaves the host lock intact; release it so the queue
           // can continue draining after the local editor has closed.
-          void chatBackendFor(sel)
-            .chat.setQueuedMessageEditLock({
-              projectId: sel.projectId,
-              worktreeId: sel.worktreeId,
-              chatId,
-              entryId: hostQueueEntryId,
-              locked: false,
-            })
-            .catch(reportUnlessUnavailable);
+          void setQueuedEditHold(
+            sel,
+            chatId,
+            hostQueueEntryId,
+            false,
+            acquisition,
+          ).catch(reportUnlessUnavailable);
         });
       return;
     }

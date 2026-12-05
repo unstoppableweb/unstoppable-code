@@ -2870,6 +2870,62 @@ it('the live follower expires a stopped reply by its turn and stops retrying a c
   expect(opens).toHaveLength(opened);
 });
 
+it("the live follower skips the web's files item and keeps applying the same stream (CAN-6924)", async () => {
+  const opens: unknown[] = [];
+  const streams: ReturnType<typeof controlledStream>[] = [];
+  const published = new Map<string, LiveChatState>();
+  const invoker: CoreCoworkInvoker = {
+    request: () => Promise.reject(new Error('unexpected request')),
+    openStream: (_method, params) => {
+      opens.push(params);
+      const stream = controlledStream();
+      streams.push(stream);
+      return Promise.resolve(stream);
+    },
+  };
+  const follower = createLiveFollower({
+    invoker: () => invoker,
+    turnRuns: () => true,
+    publish: (key, chat) => {
+      published.set(key, chat);
+    },
+    reopenDelayMs: 0,
+  });
+  closers.push(() => follower.closeAll());
+  const chat = { ...SCOPE, chatId: CHAT_KEY };
+  follower.setFocused([chat]);
+  await settle();
+  const stream = streams[0];
+  stream?.push(
+    liveFrame({
+      kind: 'turn',
+      turnId: 't1',
+      promptMessageId: 'u1',
+      text: 'Half',
+      reasoning: '',
+      state: 'streaming',
+    }),
+  );
+  // Revision 3's mid-turn files refresh: it must parse, and desktop has
+  // nothing to refresh, so the append after it applies on the same stream.
+  stream?.push(liveFrame({ kind: 'files' }));
+  stream?.push(
+    liveFrame({
+      kind: 'append',
+      turnId: 't1',
+      textOffset: 4,
+      text: ' done',
+      reasoningOffset: 0,
+      reasoning: '',
+    }),
+  );
+  await settle();
+  expect(
+    published.get(liveReplyKey(chat))?.replies.map((reply) => reply.text),
+  ).toEqual(['Half done']);
+  expect(opens).toHaveLength(1);
+});
+
 it('the desktop store re-reads a cloud transcript whose send receipt outlasted the echo wait', async () => {
   core.revision = 60;
   core.status = 'idle';
@@ -4542,6 +4598,47 @@ describe("a queued prompt's queue re-read after a Cancel that may have landed (C
       landed: (): boolean => landed,
     };
   }
+
+  it('keeps a row queued while a snapshot reads its pages (CAN-8586)', async () => {
+    core.queues = { [CHAT]: [] };
+    const io = side();
+    const desktop = desktopPath(io);
+    await settle();
+    await desktop.backend.getState(SCOPE);
+    const pageReads = (): number =>
+      io.calls.filter((call) => call.method === 'core.chat.transcript.page')
+        .length;
+    let release = (): void => undefined;
+    core.pageGate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    try {
+      const before = pageReads();
+      const snapshot = desktop.backend.getState(SCOPE);
+      await untilQueueReread(
+        () => pageReads() > before,
+        () => 'The snapshot never read its pages',
+      );
+      // A row is queued there while the pages load, and a queue read (here
+      // after a Cancel whose answer was lost) holds it.
+      core.queues = { [CHAT]: [queued('t20', 'late')] };
+      core.revision += 1;
+      await desktop.backend
+        .cancelQueued({ ...SCOPE, chatId: CHAT_KEY, entryId: 't20' })
+        .catch(() => undefined);
+      release();
+      const state = await snapshot;
+      expect(state.queue).toEqual([
+        expect.objectContaining({
+          chatId: CHAT_KEY,
+          queue: [expect.objectContaining({ id: 't20' })],
+        }),
+      ]);
+    } finally {
+      core.pageGate = null;
+      desktop.backend.closeAll();
+    }
+  });
 
   it('reports only its first failed read, however many fail, and nothing once one is in', async () => {
     mockReported.mockClear();

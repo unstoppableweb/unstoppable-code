@@ -1,4 +1,8 @@
 import { createCoreWorktreeRecoveryAdapter } from './core-worktree-recovery-adapter';
+import {
+  guardWorkflowChatStatePort,
+  runWithWorkflowScopeAccess,
+} from '../pipeline-editor/workflow-scope-access';
 import { createCoreWorktreeSetupAdapter } from './core-worktree-setup-adapter';
 import {
   createCoreMemoryChatsAdapter,
@@ -345,6 +349,7 @@ import {
   pipelineHostCoreCaller,
   settlePipelineHostRequests,
   type CorePipelineDefinitionHost,
+  type CorePipelineDefinitionReplayControls,
 } from '@canopy/core-runtime/node/pipeline';
 import type { CoreScriptDefinitionsHost } from '@canopy/core-runtime/node/script/core-script-definitions';
 import type { CoreWorkspaceMetadataHost } from '@canopy/core-runtime/node/workspace/metadata-commands';
@@ -507,6 +512,8 @@ const loadInterfaceToolProvenanceIngest =
 
 export interface CreateDesktopRuntimeOptions {
   services?: WorkerFilesystemServices;
+  /** Paused search walks kept for cursors; the engine's default otherwise. */
+  fileSearchMaxOpenWalks?: number;
   runtimeServices?: readonly RuntimeService[];
   getChatStatePort?: () => ChatStateCommandPort | null;
   workspaceServices?: CoreWorkspaceReadServices;
@@ -903,6 +910,8 @@ export interface DesktopCanopyDispatcher extends CanopyDispatcher<
   /** Resolves the original event for a legacy-push frame, including from `onFrame`. */
   takeChatEventForLegacyIpc(cursor: CanopyStreamCursor): ChatStateChangedEvent;
   closeChatEventsForLegacyIpc(): void;
+  /** Serialized replay controls for core pipeline definition recovery (CAN-8244). */
+  readonly pipelineDefinitionReplays: CorePipelineDefinitionReplayControls;
   /**
    * Opens an in-process `worker.filesystem.watch` stream for the file-tree
    * IPC. `attached` settles once its native handle is attached, or rejects
@@ -932,6 +941,8 @@ export interface DesktopCanopyDispatcher extends CanopyDispatcher<
   ): Promise<{ handle: FileTreeWatchHandle; attached: Promise<void> }>;
   /** Closes every in-process watch stream; runs before runtime shutdown. */
   closeFileTreeWatchesForLegacyIpc(): void;
+  /** Ends the paused search walks of a caller that is gone. */
+  releaseSearchWalks(owner: string): void;
   queryChatStateForLegacyIpc(
     params: CanopyQueryParams<'core.chat.snapshot.get'>,
     options: CanopyQueryOptions,
@@ -1224,8 +1235,15 @@ export function createDesktopRuntime(
   const chatEventReplay = createChatEventReplayLog(
     options.getChatStatePort ?? ((): ChatStateCommandPort | null => null),
   );
+  // CAN-8244 phase 01f1: snapshot and list reads are guarded per workflow
+  // assistant scope. The event replay and events stream stay unguarded
+  // until phase 01f2 filters outbound events.
+  const getGuardedChatStatePort = (): ChatStateCommandPort | null => {
+    const port = options.getChatStatePort?.() ?? null;
+    return port && guardWorkflowChatStatePort(port);
+  };
   const chatStateAdapter = createCoreChatStateAdapter(
-    options.getChatStatePort ?? ((): ChatStateCommandPort | null => null),
+    getGuardedChatStatePort,
     {
       captureState: (result): void => {
         const context = chatProjectionContext.getStore();
@@ -1285,6 +1303,9 @@ export function createDesktopRuntime(
   );
   const chatReadProjectionContext =
     new AsyncLocalStorage<ChatReadProjectionContext>();
+  const chatDirectoryAdapter = createCoreChatDirectoryAdapter(
+    options.chatDirectoryHost,
+  );
   const chatAdapter = createCoreChatReadAdapter(options.chatServices, {
     requestId: (): string | undefined =>
       chatReadProjectionContext.getStore()?.requestId,
@@ -1371,7 +1392,11 @@ export function createDesktopRuntime(
   const fileSearchServices: WorkerFilesystemSearchServices =
     options.fileSearchServices ?? DEFAULT_FILE_SEARCH_SERVICES;
   // Paused walks behind this dispatcher's `worker.filesystem.search` cursors.
-  const searchEngine = createFilesystemSearchEngine();
+  const searchEngine = createFilesystemSearchEngine(
+    options.fileSearchMaxOpenWalks === undefined
+      ? {}
+      : { maxOpenWalks: options.fileSearchMaxOpenWalks },
+  );
   const searchAdapter = createWorkerFilesystemSearchAdapter({
     engine: searchEngine,
     services: fileSearchServices,
@@ -1433,9 +1458,16 @@ export function createDesktopRuntime(
       'core.chat.attachmentPreview.read':
         chatAdapter['core.chat.attachmentPreview.read'],
       'core.chat.locate': chatLocateAdapter['core.chat.locate'],
-      'core.chat.directory.list': createCoreChatDirectoryAdapter(
-        options.chatDirectoryHost,
-      )['core.chat.directory.list'],
+      'core.chat.directory.list': async (params, context) => {
+        // CAN-8244 phase 01f1: checked before the read and again before its
+        // result is returned, like every guarded chat read.
+        const { workspaceId, worktreeId } = params.scope;
+        return runWithWorkflowScopeAccess(
+          { projectId: workspaceId, worktreeId },
+          () =>
+            chatDirectoryAdapter['core.chat.directory.list'](params, context),
+        );
+      },
       'worker.filesystem.roots.list': (params, context) => {
         const direct = (): Promise<WorkerFilesystemRootsListResult> =>
           translateAdapterCall(() =>
@@ -1548,11 +1580,17 @@ export function createDesktopRuntime(
       },
     },
   };
+  // CAN-8244 phase 01f1: every core.chat.* adapter reaches chat state through
+  // the port guarded per workflow assistant scope.
+  const guardedChatPort = (): ChatStateCommandPort =>
+    guardWorkflowChatStatePort(
+      options.chatCommandPort ?? getChatStateService(),
+    );
   const chatTransferAdapter = createCoreChatTransferAdapter(
     options.chatTransferHost,
   );
   const messageAdapter = createCoreChatMessageAdapter(
-    () => options.chatCommandPort ?? getChatStateService(),
+    guardedChatPort,
     chatCommandKeys,
   );
   const ledgerAdapter: DesktopDomainAdapter = {
@@ -1855,8 +1893,7 @@ export function createDesktopRuntime(
   };
   const defaultChatState = (
     scope: ChatCancelRequest,
-  ): Promise<ChatStateSnapshot> =>
-    (options.chatCommandPort ?? getChatStateService()).getState(scope);
+  ): Promise<ChatStateSnapshot> => guardedChatPort().getState(scope);
   const turnAdapter: DesktopDomainAdapter = {
     instructions: createCoreChatTurnAdapter(
       options.turnCancelHost ?? {
@@ -1884,7 +1921,7 @@ export function createDesktopRuntime(
         respond: (request) =>
           respondToChatQuestion({
             ...request,
-            port: options.chatCommandPort ?? getChatStateService(),
+            port: guardedChatPort(),
           }),
       },
     ),
@@ -3136,6 +3173,7 @@ export function createDesktopRuntime(
       chatEventsAdapter.closeLegacy();
       legacyEvents.length = 0;
     },
+    pipelineDefinitionReplays: pipelineDefinitionAdapter.replays,
     openFileTreeWatchForLegacyIpc: refuseOnceShuttingDown(
       openFileTreeWatchForLegacyIpc,
     ),
@@ -3152,6 +3190,8 @@ export function createDesktopRuntime(
         ),
     ),
     closeFileTreeWatchesForLegacyIpc,
+    releaseSearchWalks: (owner: string): void =>
+      searchEngine.releaseOwner(owner),
     queryFileTreeRootsForLegacyIpc: refuseOnceShuttingDown(
       queryFileTreeRootsForLegacyIpc,
     ),

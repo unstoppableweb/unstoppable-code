@@ -419,6 +419,15 @@ export function peekCanopyCloudAccountId(): string | null | undefined {
   return held?.account?.id ?? null;
 }
 
+export function peekCanopyCloudAccountIdentity():
+  | string
+  | false
+  | null
+  | undefined {
+  const held = accountCache.peekHeld();
+  return held ? (held.account?.id ?? false) : held;
+}
+
 function writeCache(
   entry: CanopyCloudAccountEntry | null,
   backend = credentialPort.backendKey(),

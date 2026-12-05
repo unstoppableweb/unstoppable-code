@@ -15,7 +15,7 @@ export const TOOLS_SEARCH_ENTRIES: readonly DesktopSettingsSearchEntry[] = [
     id: 'connections-github-device',
     label: 'GitHub',
     tabId: 'connections',
-    keywords: 'gh cli git sign in login change account',
+    keywords: 'gh cli git log in sign in login change account',
     scrollTo: 'auth-panel-github',
   },
   {
@@ -48,7 +48,7 @@ export const TOOLS_SEARCH_ENTRIES: readonly DesktopSettingsSearchEntry[] = [
   },
   {
     id: 'connections-github-method',
-    label: 'Sign-in method',
+    label: 'Login method',
     tabId: 'connections',
     keywords: 'github cli managed personal access token',
     scrollTo: 'auth-panel-github-method-select',

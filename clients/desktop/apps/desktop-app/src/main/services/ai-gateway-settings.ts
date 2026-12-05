@@ -119,6 +119,7 @@ export async function connectDesktopGateway(
         const result = await probeModelGateway({
           baseUrl: parsed.baseUrl,
           apiKey,
+          ...(parsed.kind ? { kind: parsed.kind } : {}),
           signal: connectionSignal,
         });
         if (result.status !== 'connected') return result;
@@ -132,6 +133,7 @@ export async function connectDesktopGateway(
               organizationId,
               baseUrl: result.baseUrl,
               apiKey,
+              ...(parsed.kind ? { kind: parsed.kind } : {}),
             },
             {
               signal: connectionSignal,
@@ -216,12 +218,18 @@ export async function connectDeviceGateway(
         const result = await probeModelGateway({
           baseUrl: parsed.baseUrl,
           apiKey,
+          ...(parsed.kind ? { kind: parsed.kind } : {}),
           ...(signal ? { signal } : {}),
         });
         if (result.status !== 'connected') return result;
         if (parsed.apiKey) {
           const save = await saveModelGatewayCredentialInOrder(
-            { organizationId, baseUrl: result.baseUrl, apiKey },
+            {
+              organizationId,
+              baseUrl: result.baseUrl,
+              apiKey,
+              ...(parsed.kind ? { kind: parsed.kind } : {}),
+            },
             {
               ...(signal ? { signal } : {}),
               expectedAccountId: LOCAL_MODEL_GATEWAY_ACCOUNT_ID,

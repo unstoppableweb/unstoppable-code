@@ -370,6 +370,8 @@ interface Connected {
   /** Events each side received, in order. */
   atController: unknown[];
   atHost: unknown[];
+  /** Requests the host has answered, by method, in order. */
+  servedAtHost: string[];
   controllerStates: SessionState[];
   closes: { controller: SessionCloseReason[]; host: SessionCloseReason[] };
 }
@@ -400,6 +402,7 @@ async function connect(
   controllerSession.setResumeNegotiated(negotiated);
   const atController: unknown[] = [];
   const atHost: unknown[] = [];
+  const servedAtHost: string[] = [];
   const controllerRpc = new RpcPeer(controllerSession, {
     onRequest: (): Promise<unknown> => Promise.resolve(null),
     onEvent: (name, payload): void => {
@@ -408,6 +411,9 @@ async function connect(
   });
   const hostRpc = new RpcPeer(hostSession, {
     onRequest: (method, params): Promise<unknown> => {
+      // RpcPeer queues the reply in the microtask after this resolves, so a
+      // timer that sees the method here also sees its reply queued.
+      servedAtHost.push(method);
       if (method === 'upload' && params instanceof Uint8Array) {
         return Promise.resolve(params.byteLength);
       }
@@ -433,6 +439,7 @@ async function connect(
     hostRpc,
     atController,
     atHost,
+    servedAtHost,
     controllerStates,
     closes,
   };
@@ -1189,8 +1196,18 @@ describe('ordered compression off main', () => {
     // A small picture, well under the 32 KiB replies a revocation keeps.
     const picture = link.controllerRpc.request('picture', 'p'.repeat(200));
     const after = link.controllerRpc.request('echo', 'kept: after');
+    // Handled at once, so if this case fails early its unsettled requests
+    // are not reported as unhandled rejections in the next one.
+    for (const request of [before, picture, after]) {
+      request.catch(() => undefined);
+    }
+    // All three answered and still queued behind the deflate: a byte count
+    // alone passes once the first two are, and a revocation before the host
+    // reads the third rightly leaves it unanswered.
     await waitFor(
-      () => link.hostSession.heldBytes > queued + 200,
+      () =>
+        link.servedAtHost.join() === 'echo,picture,echo' &&
+        link.hostSession.heldBytes > queued + 200,
       'the replies to queue',
     );
     link.hostSession.discardUnsent();
@@ -1220,7 +1237,9 @@ describe('ordered compression off main', () => {
     // Like pair.revoke's reply, answered while its removal is still saving.
     const revoke = link.controllerRpc.request('echo', 'revoked: true');
     await waitFor(
-      () => link.hostSession.heldBytes > queued + 200,
+      () =>
+        link.servedAtHost.join() === 'echo,picture,echo' &&
+        link.hostSession.heldBytes > queued + 200,
       'the replies to queue',
     );
     // The authority change: the ending follows only later.

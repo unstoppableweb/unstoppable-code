@@ -157,12 +157,35 @@ export function createHeadlessApprovalSession(options: {
     return canonicalDataRoot;
   }
   const { canonicalizeCheck, canonicalProtectedFileWritePaths } =
-    createApprovalCanonicalizer(options.cwd, async () => {
-      // Protect all app policy and recovery files at any depth, including
-      // other workspaces'; `protectedFileExemptPaths` carves out working trees.
-      const root = await canonicalRoot();
-      return [root, join(root, '**')];
-    });
+    createApprovalCanonicalizer(
+      options.cwd,
+      async () => {
+        // Protect all app policy and recovery files at any depth, including
+        // other workspaces'; `protectedFileExemptPaths` carves out working
+        // trees.
+        const root = await canonicalRoot();
+        return [root, join(root, '**')];
+      },
+      undefined,
+      undefined,
+      undefined,
+      {
+        // The files this session reads its rules from, and the workspace's
+        // instructions, followed by their own paths on every check: the root
+        // above is resolved once (CAN-8920).
+        fileWrite: () => [
+          join(dataRoot, 'preferences.json'),
+          ...(projectPath === undefined
+            ? []
+            : [
+                projectPath,
+                join(dirname(projectPath), 'CLAUDE.md'),
+                join(dirname(projectPath), 'AGENTS.md'),
+              ]),
+        ],
+        writeOnly: () => [],
+      },
+    );
   async function exemptFolders(
     repoPath: string | undefined,
   ): Promise<string[]> {

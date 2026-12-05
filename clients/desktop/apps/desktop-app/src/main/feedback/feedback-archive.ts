@@ -934,6 +934,11 @@ function isAllowedZipPath(zipPath: string, options: AddFileOptions): boolean {
     )
   )
     return false;
+  if (
+    zipPath === 'workflow-assistant-chats-v1/audit-transcripts' ||
+    zipPath.startsWith('workflow-assistant-chats-v1/audit-transcripts/')
+  )
+    return false;
   const parts = zipPath.split('/');
   const firstPart = parts[0];
   if (firstPart !== undefined && SENSITIVE_TOP_LEVEL_ZIP_PARTS.has(firstPart)) {

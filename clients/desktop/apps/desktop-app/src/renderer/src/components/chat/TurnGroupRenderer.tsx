@@ -125,6 +125,13 @@ import {
   type MouseEvent,
   type ReactNode,
 } from 'react';
+import { BOTS_EXPERIMENT_ID } from '@canopy/protocol/experiments';
+import { useLabsExperimentEnabled } from '@/stores/labsExperimentsStore';
+import {
+  useWorkCardStackSlots,
+  workCardStackRow,
+  WorkCardStackContext,
+} from './work-card-stack';
 import { createPortal } from 'react-dom';
 import { useShallow } from 'zustand/react/shallow';
 import { AutoArchiveToggleButton } from './AutoArchiveToggleButton';
@@ -1152,10 +1159,15 @@ export const TurnGroupRenderer = memo(function TurnGroupRenderer({
     prevRevertedRef.current = isReverted;
   }, [isReverted]);
 
-  // Opened as saved state, so the person can collapse the turn again.
+  // Opened as saved state, so the person can collapse the turn again. A
+  // reverted turn's fold opens too: a reveal shows the message it names. A
+  // request naming the turn's own head row (CAN-9098) opens only the fold;
+  // the head shows whether or not the turn's steps are collapsed.
   useLayoutEffect(() => {
-    if (revealRequest) setIsCollapsed(false);
-  }, [revealRequest, setIsCollapsed]);
+    if (!revealRequest) return;
+    if (revealRequest.messageId !== userMessageId) setIsCollapsed(false);
+    setIsRevertedCollapsed(false);
+  }, [revealRequest, setIsCollapsed, userMessageId]);
 
   const { intermediateMessages, finalMessages, trailingToolMessages } =
     useMemo(() => {
@@ -1450,6 +1462,7 @@ export const TurnGroupRenderer = memo(function TurnGroupRenderer({
   // Bot proposals that wait for an answer keep their row (CAN-8163).
   // Started work keeps its card in view too.
   const keepsOwnRow = useWorkStartRows(useBotProposalRows(chatId));
+  const botsEnabled = useLabsExperimentEnabled(BOTS_EXPERIMENT_ID);
   const needsCollapsedMessages =
     group.isComplete &&
     (isCollapsed ||
@@ -1547,6 +1560,30 @@ export const TurnGroupRenderer = memo(function TurnGroupRenderer({
     () => segmentCleanSteps(renderedVisibleMessages, keepsOwnRow),
     [renderedVisibleMessages, keepsOwnRow],
   );
+  const rendersVisualOnly = useCallback(
+    (msg: DisplayMessage): boolean =>
+      isCollapsed &&
+      displayMessageHasVisual(msg) &&
+      !finalMessages.includes(stepPieceOf(msg).source),
+    [isCollapsed, finalMessages],
+  );
+  // The turn's rows in render order: a message segment is a row, and a step
+  // group between rows ends any work card stack (see `work-card-stack.ts`).
+  const workCardRows = useMemo(
+    () =>
+      botsEnabled
+        ? cleanSegments.map((segment) =>
+            segment.kind === 'message'
+              ? workCardStackRow(
+                  segment.message,
+                  rendersVisualOnly(segment.message),
+                )
+              : null,
+          )
+        : [],
+    [botsEnabled, cleanSegments, rendersVisualOnly],
+  );
+  const workCardSlots = useWorkCardStackSlots(workCardRows, botsEnabled);
   const renderMessageItem = (msg: DisplayMessage): JSX.Element => {
     // With the live step window a row can be part of a message, or a trimmed
     // copy of one; key, settle and place it by the message it came from.
@@ -1556,11 +1593,7 @@ export const TurnGroupRenderer = memo(function TurnGroupRenderer({
         key={piece.key}
         message={msg}
         blockKeyOffset={piece.blockOffset}
-        visualOnly={
-          isCollapsed &&
-          displayMessageHasVisual(msg) &&
-          !finalMessages.includes(piece.source)
-        }
+        visualOnly={rendersVisualOnly(msg)}
         turnExpanded={!isCollapsed}
         forceSearchExpanded={searchMessageId === msg.id}
         streaming={!group.isComplete}
@@ -2185,6 +2218,7 @@ export const TurnGroupRenderer = memo(function TurnGroupRenderer({
   const revertedHeader = isReverted ? (
     <div className="px-2">
       <StepRow
+        meta
         step
         expandable
         isOpen={!isRevertedCollapsed}
@@ -2279,7 +2313,7 @@ export const TurnGroupRenderer = memo(function TurnGroupRenderer({
           and expand/collapse, while preserving the original message order.
           Questions never fold into a tool-step group, so they stay keyed at
           this level. */}
-      <>
+      <WorkCardStackContext.Provider value={workCardSlots}>
         {cleanSegments.map((segment, index) =>
           segment.kind === 'message' ? (
             renderMessageItem(segment.message)
@@ -2352,7 +2386,7 @@ export const TurnGroupRenderer = memo(function TurnGroupRenderer({
             </CleanToolStepGroup>
           ),
         )}
-      </>
+      </WorkCardStackContext.Provider>
 
       {/* Live runs stay in the drawer; finished runs remain discoverable
           even when the parent turn is paused or still working. */}

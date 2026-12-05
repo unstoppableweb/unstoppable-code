@@ -1,13 +1,10 @@
 import { useCallback, useMemo } from 'react';
-import {
-  PIPELINE_EDITOR_PROJECT_ID,
-  PIPELINE_EDITOR_WORKTREE_ID,
-} from '@canopy/desktop-shared/types';
 import { discardChatDraft } from '@/lib/chatDrafts';
 import { useChatStore, useWorktreeChatRenderState } from '@/stores/chatStore';
-
-/** The Pipeline Assistant's chats, kept under the pipeline-editor sentinel. */
-export const PIPELINE_EDITOR_CHAT_KEY = `${PIPELINE_EDITOR_PROJECT_ID}/${PIPELINE_EDITOR_WORKTREE_ID}`;
+import {
+  pipelineAssistantChatKey,
+  usePipelineAssistantScopeStore,
+} from './pipelineAssistantScope';
 
 export interface PipelineAssistantDraft {
   /** Text typed into the shown Assistant composer and not sent. */
@@ -23,8 +20,9 @@ export interface PipelineAssistantDraft {
  * nothing to lose here.
  */
 export function usePipelineAssistantDraft(): PipelineAssistantDraft {
+  const scopeId = usePipelineAssistantScopeStore((state) => state.scopeId);
   const tabId = useWorktreeChatRenderState(
-    PIPELINE_EDITOR_CHAT_KEY,
+    scopeId === null ? null : pipelineAssistantChatKey(scopeId),
     (chat) => chat?.activeTabId ?? null,
   );
   const present = useChatStore(

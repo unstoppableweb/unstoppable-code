@@ -114,6 +114,10 @@ export const DESKTOP_AGENT_ACTION_HOST = defineAgentActionHost({
     // Mounts only in the Orchestrator, through desktop-slack-thread-port,
     // and refuses outside a Slack tab.
     'slack-thread',
+    // The other messaging channels' conversation read (CAN-9004). Mounts
+    // only in the Orchestrator, through desktop-conversation-port, and is
+    // listed only in a channel tab with earlier messages to read.
+    'conversation',
   ],
   profiles: {
     worktree: {

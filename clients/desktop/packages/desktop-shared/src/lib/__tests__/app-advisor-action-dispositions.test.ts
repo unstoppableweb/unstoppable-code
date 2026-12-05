@@ -9,6 +9,7 @@ import {
   TRANSCRIPT_READ_ACTION_TYPES,
 } from '@canopy/agent-actions';
 import { SLACK_THREAD_ACTION_TYPES } from '@canopy/agent-actions/families/slack-thread/actions';
+import { CONVERSATION_ACTION_TYPES } from '@canopy/agent-actions/families/conversation/actions';
 import { CanopyGrantNameSchema } from '@canopy/protocol/canopy-core';
 import {
   APP_ADVISOR_ACTION_DISPOSITIONS,
@@ -33,6 +34,9 @@ const DISPATCH_ACTION_TYPES = [
     // CAN-7749: main-only Orchestrator reads, accepted by DispatchAction but
     // kept out of the renderer's catalog.
     ...SLACK_THREAD_ACTION_TYPES,
+    // CAN-9004: the other messaging channels' conversation read, on the same
+    // terms.
+    ...CONVERSATION_ACTION_TYPES,
   ]),
 ].sort();
 
@@ -71,7 +75,7 @@ describe('App Advisor action dispositions (CAN-4133)', () => {
       legacyReads: count((d) => d.kind === 'legacy' && d.access === 'read'),
     }).toEqual({
       coreWrites: 183,
-      coreReads: 126,
+      coreReads: 127,
       hostPresentation: 5,
       presentation: 87,
       legacyWrites: 36,

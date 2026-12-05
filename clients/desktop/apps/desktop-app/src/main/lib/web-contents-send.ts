@@ -301,11 +301,45 @@ export function redirectIpcSends(
   };
 }
 
+/**
+ * A gate on every outbound message, consulted before filters, barriers,
+ * interception and observers: a message it blocks is neither delivered nor
+ * mirrored to a paired controller. Main installs one at startup.
+ */
+export type OutboundMessageGate = (
+  channel: string,
+  args: readonly unknown[],
+) => boolean;
+
+let outboundGate: OutboundMessageGate | null = null;
+
+/** Installs the outbound gate; returns its removal. */
+export function setOutboundMessageGate(gate: OutboundMessageGate): () => void {
+  outboundGate = gate;
+  return (): void => {
+    if (outboundGate === gate) outboundGate = null;
+  };
+}
+
+/** Whether the outbound gate blocks a message; never throws. */
+export function isOutboundMessageBlocked(
+  channel: string,
+  args: readonly unknown[],
+): boolean {
+  try {
+    return outboundGate?.(channel, args) === true;
+  } catch {
+    // A gate that cannot decide withholds the message.
+    return true;
+  }
+}
+
 export function sendToWebContents(
   addressed: IpcSendTarget,
   channel: string,
   ...args: unknown[]
 ): void {
+  if (isOutboundMessageBlocked(channel, args)) return;
   const target = sendRedirects.get(addressed)?.() ?? addressed;
   if (deliveryFilters.get(channel)?.(target, args)) {
     notifySendObservers(target, channel, args);
@@ -334,6 +368,9 @@ export function sendWrappedToWebContents(
   channel: string,
   args: unknown[],
 ): void {
+  // Not gated: these are another computer's pushes, already decided by its
+  // own outbound gate before it mirrored them. Workflow scopes are a host's,
+  // so this computer's registry could only withhold them all.
   if (deliveryFilters.get(channel)?.(target, args)) {
     notifySendObservers(target, channel, args);
     return;

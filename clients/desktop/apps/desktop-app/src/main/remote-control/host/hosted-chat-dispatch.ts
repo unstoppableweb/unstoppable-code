@@ -1,9 +1,12 @@
 import type { HostedFirstPartyClient } from '@canopy/protocol/remote-control';
 import {
-  HOSTED_SLACK_CONVERSATIONS_TARGET,
-  HOSTED_SLACK_REQUESTS_OFF_REFUSAL,
-  HOSTED_SLACK_REQUESTS_UNAVAILABLE_REFUSAL,
+  HOSTED_MESSAGING_REQUESTS_OFF_REFUSALS,
+  HOSTED_MESSAGING_REQUESTS_UNAVAILABLE_REFUSALS,
 } from '@canopy/protocol/remote-control/channels';
+import {
+  MESSAGING_CHANNELS,
+  type MessagingChannelId,
+} from '@canopy/protocol/messaging-channels';
 import {
   APP_ADVISOR_PROJECT_ID,
   isBotProjectId,
@@ -109,8 +112,13 @@ export type HostedSlackRequestsState = 'on' | 'off' | 'unavailable';
 export interface HostedOrchestratorDeps {
   /** This computer's Slack flag and gate, read for every send. */
   slackRequests(): Promise<HostedSlackRequestsState>;
-  /** The Slack conversations entry, created or recreated when missing. */
-  slackConversationsEntry(): Promise<string>;
+  /**
+   * The scope the caller's thread tab `chatId` lives in: the Slack
+   * conversations entry, created or recreated when missing, or, for a thread
+   * that opened while Bots were on, `home` beside the Orchestrator's Primary
+   * (CAN-9023).
+   */
+  slackConversationsEntry(chatId: string): Promise<string>;
   /**
    * Readies the caller's tab in `entryId` for a new message: reuses it,
    * restores it from the entry's history under the same ID, or creates it on
@@ -122,7 +130,9 @@ export interface HostedOrchestratorDeps {
    * The tab ID is the caller's `chatId`, which the web's Slack worker derives
    * from the thread and the sender. This computer can't check that
    * derivation: the root-signed Slack delegation is the trust boundary, and
-   * the ID only ever names a tab in the Slack conversations entry.
+   * the ID only ever names a tab in the Slack conversations entry or, for a
+   * thread that opened while Bots were on, beside the Orchestrator's Primary
+   * (never the Primary itself).
    */
   openSlackTab(
     target: {
@@ -131,6 +141,25 @@ export interface HostedOrchestratorDeps {
       readonly userMessageId: string;
       readonly commandId: string;
     },
+    attribution: HostedChatAttribution,
+    send: () => Promise<ChatCommandResult>,
+  ): Promise<HostedSlackTabOutcome>;
+  /**
+   * Every later messaging channel's send (CAN-9004), the same three steps
+   * as Slack's for the named channel: its own flag and listening preference,
+   * its own conversations entry ("Telegram conversations"), and its tab
+   * there. Without it every channel but Slack is refused.
+   */
+  channels?: HostedMessagingChannelDeps;
+}
+
+/** One later messaging channel's gate, entry and tab (CAN-9004). */
+export interface HostedMessagingChannelDeps {
+  requests(channel: MessagingChannelId): Promise<HostedSlackRequestsState>;
+  conversationsEntry(channel: MessagingChannelId): Promise<string>;
+  openTab(
+    channel: MessagingChannelId,
+    target: Parameters<HostedOrchestratorDeps['openSlackTab']>[0],
     attribution: HostedChatAttribution,
     send: () => Promise<ChatCommandResult>,
   ): Promise<HostedSlackTabOutcome>;
@@ -471,11 +500,47 @@ export function createHostedChatDispatcher(
   };
 }
 
+/** One channel's gate, entry and tab, whichever channel the session is. */
+interface OrchestratorRoute {
+  requests(): Promise<HostedSlackRequestsState>;
+  conversationsEntry(chatId: string): Promise<string>;
+  openTab: HostedOrchestratorDeps['openSlackTab'];
+}
+
+/**
+ * The route for a first-party session's channel: Slack's own methods, as
+ * they shipped, or the later channels' (CAN-9004). Null for any other
+ * session, or a channel this computer doesn't serve.
+ */
+function orchestratorRoute(
+  orchestrator: HostedOrchestratorDeps | undefined,
+  client: HostedFirstPartyClient | undefined,
+): OrchestratorRoute | null {
+  if (orchestrator === undefined || client === undefined) return null;
+  if (client === 'slack')
+    return {
+      requests: () => orchestrator.slackRequests(),
+      conversationsEntry: (chatId) =>
+        orchestrator.slackConversationsEntry(chatId),
+      openTab: (target, attribution, send) =>
+        orchestrator.openSlackTab(target, attribution, send),
+    };
+  const channels = orchestrator.channels;
+  if (channels === undefined) return null;
+  return {
+    requests: () => channels.requests(client),
+    conversationsEntry: () => channels.conversationsEntry(client),
+    openTab: (target, attribution, send) =>
+      channels.openTab(client, target, attribution, send),
+  };
+}
+
 /**
  * A Slack session's message to the Orchestrator (CAN-7604). Only the plain
  * send to the reserved Slack conversations target is served, and only while
  * this computer's Slack gate is on. It lands in the caller's tab of the Slack
- * conversations entry, on the Orchestrator's own model and approval mode,
+ * conversations entry (or beside the Primary, CAN-9023), on the
+ * Orchestrator's own model and approval mode,
  * attributed to the verified Slack sender. Anything else naming a Bot is
  * refused before anything changes.
  */
@@ -485,28 +550,33 @@ async function sendToOrchestrator(
   attribution: HostedChatAttribution,
 ): Promise<HostedChatCommandResult> {
   const command = request.command;
-  const orchestrator = deps.orchestrator;
+  const client = attribution.firstPartyClient;
+  const route = orchestratorRoute(deps.orchestrator, client);
   if (
-    orchestrator === undefined ||
-    attribution.firstPartyClient !== 'slack' ||
+    route === null ||
+    client === undefined ||
     request.projectId !== APP_ADVISOR_PROJECT_ID ||
-    request.worktreeId !== HOSTED_SLACK_CONVERSATIONS_TARGET ||
+    request.worktreeId !== MESSAGING_CHANNELS[client].conversationsTarget ||
     command.type !== 'chat.send_message' ||
     command.model !== undefined ||
     command.planMode !== undefined
   )
     return refused(request, 'rejected', HOSTED_CHAT_COMMAND_REFUSAL);
-  const slackRequests = await orchestrator.slackRequests();
-  if (slackRequests === 'unavailable')
+  const gate = await route.requests();
+  if (gate === 'unavailable')
     return refused(
       request,
       'rejected',
-      HOSTED_SLACK_REQUESTS_UNAVAILABLE_REFUSAL,
+      HOSTED_MESSAGING_REQUESTS_UNAVAILABLE_REFUSALS[client],
     );
-  if (slackRequests === 'off')
-    return refused(request, 'rejected', HOSTED_SLACK_REQUESTS_OFF_REFUSAL);
-  const entryId = await orchestrator.slackConversationsEntry();
-  const tab = await orchestrator.openSlackTab(
+  if (gate === 'off')
+    return refused(
+      request,
+      'rejected',
+      HOSTED_MESSAGING_REQUESTS_OFF_REFUSALS[client],
+    );
+  const entryId = await route.conversationsEntry(command.chatId);
+  const tab = await route.openTab(
     {
       entryId,
       chatId: command.chatId,

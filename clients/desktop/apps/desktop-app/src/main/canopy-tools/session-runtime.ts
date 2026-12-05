@@ -7,8 +7,6 @@ import { randomUUID } from 'node:crypto';
 import {
   IPC_CHANNELS,
   CODE_REVIEW_CHAT_PROJECT_ID,
-  PIPELINE_EDITOR_PROJECT_ID,
-  PIPELINE_EDITOR_WORKTREE_ID,
   type AgentProviderType,
   type ChatModel,
   type McpAskUserEvent,
@@ -16,8 +14,16 @@ import {
   type McpQuestionAnswer,
   type ReviewCommentAnchor,
   type ReviewCommentThread,
+  isPipelineEditorChatScope,
 } from '@canopy/desktop-shared/types';
 import { isBotProjectId } from '@canopy/protocol/chat-targets';
+import { serializeWorkspaceContext } from '@canopy/protocol/workspace-context';
+import { askingPipelineEditorTurn } from '../pipeline-editor/editor-turns';
+import {
+  assertWorkflowTurnOwner,
+  isWorkflowTurnOwnerSelectedNow,
+  WorkflowTurnOwnerChangedError,
+} from '../pipeline-editor/workflow-scope-access';
 import {
   sendToWindow,
   sendToWindowDetailed,
@@ -284,6 +290,10 @@ export async function requestAnswersFromRenderer(options: {
 }): Promise<McpQuestionAnswer[]> {
   if (options.signal?.aborted) throw new Error('ask_user_cancelled');
 
+  // Phase 01f3b: a Pipeline Editor turn asks for its own owner, and only
+  // while that owner is selected.
+  const askingTurn = askingPipelineEditorTurn(options);
+  if (askingTurn) await assertWorkflowTurnOwner(askingTurn);
   const requestId = randomUUID();
   if (options.personOnly) {
     markPersonOnlyChatQuestion(requestId);
@@ -371,7 +381,22 @@ export async function requestAnswersFromRenderer(options: {
             chatId: options.chatId,
             questions: options.questions,
             ...(options.toolUseId ? { toolUseId: options.toolUseId } : {}),
+            ...(askingTurn
+              ? {
+                  questionOwner: serializeWorkspaceContext(
+                    askingTurn.originOwner,
+                  ),
+                }
+              : {}),
           },
+          // Checked as the question is written: once another owner is
+          // selected it is neither stored nor sent to any window.
+          askingTurn
+            ? (): void => {
+                if (!isWorkflowTurnOwnerSelectedNow(askingTurn))
+                  throw new WorkflowTurnOwnerChangedError();
+              }
+            : undefined,
         );
       } catch (error) {
         upsertPromise = Promise.reject(
@@ -384,6 +409,9 @@ export async function requestAnswersFromRenderer(options: {
     } catch (error) {
       if (cancelled) throw new Error('ask_user_cancelled');
       rejectRequest(requestId, 'ask_user_persistence_failed');
+      // A write refused for its owner already opened the turn's pause, and
+      // consuming the missing question is what closes it (phase 01f3b).
+      if (askingTurn) await consumePending().catch(() => undefined);
       // Never persisted, so never consumed: drop it here (CAN-8168).
       clearAskUserRequestCancellation(requestId);
       throw error;
@@ -391,6 +419,16 @@ export async function requestAnswersFromRenderer(options: {
     if (cancelled || options.signal?.aborted) {
       abortPendingRequest();
       throw new Error('ask_user_cancelled');
+    }
+    if (askingTurn) {
+      try {
+        await assertWorkflowTurnOwner(askingTurn);
+      } catch (error) {
+        // Another owner is selected now: the question is never shown.
+        if (rejectRequest(requestId, 'ask_user_cancelled')) cancelled = true;
+        await consumeAndExpire().catch(() => undefined);
+        throw error;
+      }
     }
     options.onRequestCreated?.(requestId);
 
@@ -477,8 +515,7 @@ export async function loadWorktreeScriptOutput(options: {
   }
   if (
     isBotProjectId(options.projectId) ||
-    (options.projectId === PIPELINE_EDITOR_PROJECT_ID &&
-      options.worktreeId === PIPELINE_EDITOR_WORKTREE_ID)
+    isPipelineEditorChatScope(options.projectId, options.worktreeId)
   ) {
     return {
       found: false,
@@ -960,8 +997,7 @@ export async function loadWorktreePipelineYaml(
   // safe to read from there.
   if (
     isBotProjectId(options.projectId) ||
-    (options.projectId === PIPELINE_EDITOR_PROJECT_ID &&
-      options.worktreeId === PIPELINE_EDITOR_WORKTREE_ID)
+    isPipelineEditorChatScope(options.projectId, options.worktreeId)
   ) {
     return {
       ok: false,

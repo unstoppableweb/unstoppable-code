@@ -73,6 +73,11 @@ export interface BotsSidebarSectionProps {
   /** Live status for a Bot row (working, unread, question). */
   readonly statusFor?: (botId: string) => BotRowStatus | undefined;
   /**
+   * Rows the host lists under one Bot's row while the section is expanded:
+   * the default Bot's existing chats.
+   */
+  readonly renderBotChildren?: (botId: string) => ReactNode;
+  /**
    * The person's placement writes (BOTS-08). Omitted or not writable, every
    * row and the header render read-only, without menus.
    */
@@ -220,6 +225,7 @@ export function BotsSidebarSection({
   onNewBot,
   onOpenBotSettings,
   statusFor,
+  renderBotChildren,
   actions,
   projects = NO_PROJECTS,
   writeFailure = null,
@@ -309,20 +315,21 @@ export function BotsSidebarSection({
       )}
       {!collapsed && (
         <div className="flex flex-col gap-px" data-testid="sidebar-bots-rows">
-          {/* Flat: Bot rows only. A Bot's chats are tabs on its page. */}
           {model.rows.map((bot) => (
-            <BotSidebarRow
-              key={bot.botId}
-              bot={bot}
-              selected={selectedBotId === bot.botId}
-              status={statusFor?.(bot.botId)}
-              onOpenBot={onOpenBot}
-              testIdPrefix="sidebar-bot-"
-              touch={touch}
-              actions={actions}
-              projects={projects}
-              onOpenBotSettings={onOpenBotSettings}
-            />
+            <div key={bot.botId} className="flex flex-col gap-px">
+              <BotSidebarRow
+                bot={bot}
+                selected={selectedBotId === bot.botId}
+                status={statusFor?.(bot.botId)}
+                onOpenBot={onOpenBot}
+                testIdPrefix="sidebar-bot-"
+                touch={touch}
+                actions={actions}
+                projects={projects}
+                onOpenBotSettings={onOpenBotSettings}
+              />
+              {renderBotChildren?.(bot.botId)}
+            </div>
           ))}
         </div>
       )}

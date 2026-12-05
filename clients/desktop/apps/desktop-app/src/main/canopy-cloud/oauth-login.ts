@@ -207,8 +207,8 @@ function writeSuccessPage(
 function writeAlreadyFinishedPage(response: ServerResponse): void {
   writeBrandedCallbackPage(response, 200, {
     tone: 'neutral',
-    title: 'Sign-in finished',
-    message: `This sign-in link has already been used. Check ${BRAND.displayName} Desktop for the result.`,
+    title: 'Login finished',
+    message: `This login link has already been used. Check ${BRAND.displayName} Desktop for the result.`,
     hint: `You can close this tab.`,
     scrubQuery: true,
   });
@@ -223,8 +223,8 @@ function writeAlreadyFinishedPage(response: ServerResponse): void {
 function writeSignInInProgressPage(response: ServerResponse): void {
   writeBrandedCallbackPage(response, 200, {
     tone: 'neutral',
-    title: 'Finishing sign-in',
-    message: `${BRAND.displayName} Desktop is completing this sign-in.`,
+    title: 'Finishing login',
+    message: `${BRAND.displayName} Desktop is completing this login.`,
     hint: `You can close this tab.`,
     scrubQuery: true,
   });
@@ -745,7 +745,7 @@ const COMMIT_QUEUE_TIMEOUT_MS = 30_000;
 
 class CommitQueueTimeoutError extends Error {
   constructor() {
-    super('Timed out waiting for a previous sign-in to finish saving.');
+    super('Timed out waiting for a previous login to finish saving.');
     this.name = 'CommitQueueTimeoutError';
   }
 }
@@ -1091,7 +1091,7 @@ async function runCanopyCloudOAuthLogin(
               recordTerminalDiagnostic('state_mismatch', address.port);
               writeErrorPage(
                 response,
-                `This sign-in link doesn't match the request from your desktop app.`,
+                `This login link doesn't match the request from your desktop app.`,
               );
               finish(new Error('OAuth callback state did not match.'));
               return;
@@ -1106,7 +1106,7 @@ async function runCanopyCloudOAuthLogin(
             }
             if (!code) {
               recordTerminalDiagnostic('missing_code', address.port);
-              writeErrorPage(response, 'The sign-in response was incomplete.');
+              writeErrorPage(response, 'The login response was incomplete.');
               finish(new Error('OAuth callback is missing code.'));
               return;
             }
@@ -1146,7 +1146,7 @@ async function runCanopyCloudOAuthLogin(
             // before the commit rather than saving a credential and applying
             // org-enforced settings for a sign-in that was abandoned.
             if (settled) {
-              writeErrorPage(response, 'This sign-in was already cancelled.');
+              writeErrorPage(response, 'This login was already cancelled.');
               return;
             }
 
@@ -1187,14 +1187,14 @@ async function runCanopyCloudOAuthLogin(
               committing = false;
               if (persistError instanceof LoginAbandonedError) {
                 // `finish()` already ran via the cancel/replace path.
-                writeErrorPage(response, 'This sign-in was already cancelled.');
+                writeErrorPage(response, 'This login was already cancelled.');
                 return;
               }
               if (persistError instanceof CommitQueueTimeoutError) {
                 recordTerminalDiagnostic('commit_queue_timeout', address.port);
                 writeErrorPage(
                   response,
-                  `${BRAND.displayName} Desktop is still finishing a previous sign-in. Please try again.`,
+                  `${BRAND.displayName} Desktop is still finishing a previous login. Please try again.`,
                 );
                 finish(persistError);
                 return;

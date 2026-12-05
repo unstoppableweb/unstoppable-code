@@ -205,7 +205,7 @@ function TerminalProviderAuthPanel({
     onStatusChange?.(authenticated);
   }, [authenticated, onStatusChange]);
 
-  const loginLabel = status?.authenticated ? 'Change account' : 'Sign in';
+  const loginLabel = status?.authenticated ? 'Change account' : 'Log in';
   const logo =
     provider === 'claude' ? (
       <ClaudeLogo className="h-4 w-4 shrink-0 fg-primary" aria-hidden />
@@ -637,14 +637,14 @@ function GitHubAuthPanel({
           variant="secondary"
           className={layout === 'panel' ? 'ml-auto' : undefined}
         >
-          {ghStatus?.authenticated ? 'Change account' : 'Sign in'}
+          {ghStatus?.authenticated ? 'Change account' : 'Log in'}
         </Button>
       </QuietSecondaryButtons>
     ) : null;
 
   const modeControl = (
     <SettingsSegmentedControl
-      label="GitHub sign-in method"
+      label="GitHub login method"
       value={ghMode}
       disabled={ghMode === null}
       onChange={handleGhModeChange}
@@ -670,8 +670,8 @@ function GitHubAuthPanel({
         </>
       }
     >
-      {brandText.appName} uses it for GitHub access, so CLI sign-in can&apos;t
-      be changed here. Unset it in your shell to manage sign-in from{' '}
+      {brandText.appName} uses it for GitHub access, so CLI login can&apos;t be
+      changed here. Unset it in your shell to manage login from{' '}
       {brandText.appName}.
     </Notice>
   ) : null;
@@ -696,7 +696,7 @@ function GitHubAuthPanel({
     if (ghMode === 'pat') {
       subtitle = patAuthenticated
         ? 'Signed in with a personal access token.'
-        : 'Paste a personal access token to sign in.';
+        : 'Paste a personal access token to log in.';
     } else if (ghMode === null || loading) {
       subtitle = 'Checking the GitHub CLI…';
     } else if (ghStatus.envOverride) {
@@ -751,13 +751,13 @@ function GitHubAuthPanel({
               {missing.map((permission) => permission.label).join(', ')}.{' '}
               {ghMode === 'pat'
                 ? 'Give your token these permissions, then paste it again.'
-                : 'Sign in again and approve them.'}
+                : 'Log in again and approve them.'}
             </Notice>
           ) : null}
           {loginModal}
         </SettingsRow>
         <SettingsRow
-          label="Sign-in method"
+          label="Login method"
           htmlFor={methodSelectId}
           dataTestId="auth-panel-github-method"
           control={
@@ -879,7 +879,7 @@ function GitHubAuthPanel({
         description={statusLine}
         control={connectButton}
       >
-        <SettingsSubRow label="Sign-in method" control={modeControl} />
+        <SettingsSubRow label="Login method" control={modeControl} />
         {envOverrideNotice}
         {pendingClearNote}
         <SecureStorageNotice
@@ -1073,7 +1073,7 @@ function GitHubPermissionsSection({
   } else if (!permissions.tokenAvailable) {
     message =
       permissions.error ??
-      'Add a personal access token or sign in with the GitHub CLI to see permissions.';
+      'Add a personal access token or log in with the GitHub CLI to see permissions.';
   } else if (permissions.tokenType === 'fine-grained') {
     message = (
       <>

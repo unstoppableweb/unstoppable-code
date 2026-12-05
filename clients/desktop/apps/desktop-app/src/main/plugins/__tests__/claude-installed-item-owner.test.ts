@@ -78,6 +78,22 @@ describe('readClaudeInstalledItemState', () => {
     ).toThrow('Claude marketplace identity is ambiguous');
   });
 
+  it('reports an unresolved owner on that row alone when listing (CAN-9086)', () => {
+    const other = marketplace('other', {
+      claude: { marketplaceName: CURATED },
+    });
+    expect(
+      readClaudeInstalledItemState(cloud, 'short-answers', [cloud, other], {
+        strict: false,
+      }),
+    ).toEqual({ ids: [], enabled: true, ambiguous: true });
+    expect(
+      readClaudeInstalledItemState(cloud, 'other-plugin', [cloud, other], {
+        strict: false,
+      }),
+    ).toEqual({ ids: [], enabled: true });
+  });
+
   it('falls back to the id when no marketplace registered the name', () => {
     expect(
       readClaudeInstalledItemState(codexOnly, 'short-answers', [codexOnly]),

@@ -1931,7 +1931,12 @@ function Panel({
   testId,
 }: PanelProps): JSX.Element {
   return (
-    <Surface variant="raised" padding="default" data-testid={testId}>
+    <Surface
+      variant="elevated"
+      corner="16"
+      padding="default"
+      data-testid={testId}
+    >
       <div className="pb-3 flex items-center justify-between gap-2">
         <div className="flex flex-col gap-0.5">
           <Heading level={3} variant="title">

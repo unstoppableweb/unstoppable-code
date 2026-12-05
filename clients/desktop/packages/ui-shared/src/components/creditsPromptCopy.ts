@@ -35,7 +35,7 @@ export const AI_CREDITS_PURCHASE_LABEL = 'Buy credits';
  * CAN-4766 — the purchase action a guest sees. A guest can't buy before
  * signing in, so no guest action carries the bare purchase label.
  */
-export const AI_CREDITS_GUEST_PURCHASE_LABEL = 'Sign in to buy credits';
+export const AI_CREDITS_GUEST_PURCHASE_LABEL = 'Log in to buy credits';
 
 /** The re-read after checkout, on every surface. */
 export const AI_CREDITS_CHECK_AGAIN_LABEL = 'Check again';
@@ -262,8 +262,8 @@ export type LockedModelLibraryAccess = Exclude<ModelLibraryAccess, 'unlocked'>;
 export const MODEL_LIBRARY_UNLOCK_HINTS: Readonly<
   Record<LockedModelLibraryAccess, string>
 > = {
-  needs_sign_in: 'Unlock by signing in',
-  needs_sign_in_then_purchase: 'Unlock by signing in and buying credits',
+  needs_sign_in: 'Unlock by logging in',
+  needs_sign_in_then_purchase: 'Unlock by logging in and buying credits',
   needs_purchase: 'Unlock by buying credits',
 };
 
@@ -281,9 +281,9 @@ export const MODEL_LIBRARY_UNLOCK_COPY = {
   purchaseBody: `${PURCHASE_SCOPE_BODY} We'll switch to your model once you've paid.`,
   // Billing links and proxy recovery can open checkout without a pending model.
   purchaseBodyWithoutSelection: PURCHASE_SCOPE_BODY,
-  guestBody: 'Sign in, then buy credits.',
+  guestBody: 'Log in, then buy credits.',
   purchaseAction: AI_CREDITS_PURCHASE_LABEL,
-  signInAction: 'Sign in',
+  signInAction: 'Log in',
   /** The row label when a purchase follows sign-in. */
   signInThenPurchaseLabel: AI_CREDITS_GUEST_PURCHASE_LABEL,
   dismissAction: 'Not now',

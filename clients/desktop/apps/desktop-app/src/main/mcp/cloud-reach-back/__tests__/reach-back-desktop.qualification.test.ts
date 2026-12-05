@@ -1351,7 +1351,7 @@ describe('allowing a server in cloud chats (CAN-6176 D26)', () => {
         enabledTools: null,
         allowWithoutAsking: [],
       }),
-    ).rejects.toThrow('Sign in');
+    ).rejects.toThrow('Log in');
     expect(removed).toEqual([SERVER.connectionId]);
     await expect(allowList.list('acct-1')).resolves.toEqual([]);
     await expect(allowList.list('acct-2')).resolves.toEqual([]);

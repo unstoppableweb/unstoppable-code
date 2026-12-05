@@ -301,8 +301,8 @@ export function SplitWorkflowView({
 
             {splitResult !== undefined && (
               <Surface
-                variant="group"
-                size="small"
+                variant="subtle"
+                corner="8"
                 padding="compact"
                 className="min-w-0"
               >

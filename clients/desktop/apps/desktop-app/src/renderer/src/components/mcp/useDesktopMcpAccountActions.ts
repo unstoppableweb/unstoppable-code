@@ -23,9 +23,9 @@ const CATALOG_LOADING =
 const ACCOUNT_CHANGED = new AccountMcpConnectionError('account-changed')
   .message;
 // The same words a setup step uses when no cloud account is signed in.
-const SIGN_IN_REQUIRED = 'Sign in to connect account servers.';
+const SIGN_IN_REQUIRED = 'Log in to connect account servers.';
 // Another account of this server is signing in; the same words as Connect's.
-const SIGN_IN_UNDERWAY = 'Finish the current sign-in first.';
+const SIGN_IN_UNDERWAY = 'Finish the current login first.';
 // The row changed since it was drawn: connected, turned off or gone.
 const ACCOUNT_STATE_CHANGED =
   'This account changed since the list was shown. Check it and try again.';

@@ -1,6 +1,6 @@
 import { randomBytes } from 'node:crypto';
-import { realpath } from 'node:fs/promises';
-import { basename, resolve } from 'node:path';
+import { realpath, stat } from 'node:fs/promises';
+import { basename, join, relative, resolve } from 'node:path';
 import picomatch from 'picomatch';
 import {
   WORKER_FILESYSTEM_SEARCH_DEFAULT_LIMIT,
@@ -9,7 +9,10 @@ import {
   type WorkerFilesystemSearchPurpose,
   type WorkerFilesystemSearchResult,
 } from '@canopy/protocol/canopy-core';
-import { CanopyOperationError } from '../../runtime/errors';
+import {
+  CanopyOperationError,
+  canopyDeadlineExceededError,
+} from '../../runtime/errors';
 import {
   isDefaultIgnoredPath,
   readDirectoryEntries,
@@ -81,7 +84,9 @@ function isMissingError(error: unknown): boolean {
  * as an explicit stack so a page can stop and resume. Each directory is read
  * once, when the walk reaches it: entries sort directories first, then by
  * `localeCompare`. Excluded directories and symlinked directories are never
- * entered, and a directory whose real path was already visited is skipped.
+ * entered, a directory whose real path was already visited is skipped, and
+ * so is one whose real path is no longer inside the root's (swapped for a
+ * link while the walk was paused).
  * Directories the matcher defers are walked after everything else, in the
  * order they were found. A page is full at `limit` files, and it reports a
  * remainder whenever any entry or deferred directory is left unvisited, even
@@ -96,6 +101,7 @@ export function createFileIndexWalk(
   const frames: WalkFrame[] = [];
   const deferred: string[] = [];
   const visited = new Set<string>();
+  let realRoot: string | undefined;
   let started = false;
   let deferredPhase = false;
   let deferredIndex = 0;
@@ -109,11 +115,20 @@ export function createFileIndexWalk(
         realDirectory = resolve(directory);
       } else {
         realDirectory = await realpath(directory);
+        // The walk's first directory is its root.
+        realRoot ??= realDirectory;
+        // A directory resolving anywhere but the path it was queued under has
+        // a link at some level below the root, swapped in while the walk was
+        // paused, or is a symlinked directory: skip it.
+        // shortcut: it can still be swapped between this check and its readdir; names stay inside the authorized root, so upgrade to an openat walk if exclusions ever become an authority boundary.
+        if (realDirectory !== join(realRoot, relative(rootPath, directory)))
+          return;
       }
     } catch (error) {
       if (isMissingError(error)) return;
       throw error instanceof Error ? error : new Error(String(error));
     }
+    signal?.throwIfAborted();
     if (visited.has(realDirectory)) return;
     visited.add(realDirectory);
     const entries = await readDirectoryEntries(
@@ -121,6 +136,7 @@ export function createFileIndexWalk(
       directory,
       root.excludedDescendantRoots,
       readBoundary,
+      signal,
     );
     frames.push({
       entries: sortDirectoryEntries(
@@ -263,7 +279,10 @@ export interface FilesystemSearchInputs {
 }
 
 export interface FilesystemSearchHost {
-  /** Resolves the root and inputs for a new walk; not called for a cursor. */
+  /**
+   * Resolves the root and inputs. Runs for every page, so a cursor's page
+   * meets the same root checks as a new walk, and its root must not change.
+   */
   resolve(): Promise<{
     root: FilesystemSearchRoot;
     inputs: FilesystemSearchInputs;
@@ -273,6 +292,12 @@ export interface FilesystemSearchHost {
   /** The JSON-encoded page budget of a framed binding; unset in process. */
   readonly maxResultBytes?: number;
   readonly signal?: AbortSignal;
+  /** The request's deadline (epoch ms): a page that ends past it keeps no cursor. */
+  readonly deadlineAt?: number;
+  /** The caller a walk belongs to: only the same owner resumes its cursor. */
+  readonly owner?: string;
+  /** Paused walks kept per owner; past it, the owner's own oldest goes. */
+  readonly maxOwnerWalks?: number;
 }
 
 /** A matched walk entry, for host projections that need its local path. */
@@ -293,6 +318,8 @@ export interface FilesystemSearchEngine {
   ): Promise<FilesystemSearchPage>;
   /** Ends an unfinished walk a client will not continue. */
   release(cursor: string): void;
+  /** Ends every paused walk of `owner`, a caller that is gone. */
+  releaseOwner(owner: string): void;
 }
 
 export interface FilesystemSearchEngineOptions {
@@ -357,6 +384,34 @@ export function filesystemSearchError(
   }
 }
 
+/** A continuation's cursor is already spent, so it can only start again. */
+function poolFull(continuation: boolean): CanopyOperationError {
+  return new CanopyOperationError(
+    continuation
+      ? {
+          kind: 'resource_exhausted',
+          message:
+            'Too many searches are paused on this computer. Start the search again.',
+          retry: { kind: 'never' },
+        }
+      : {
+          kind: 'resource_exhausted',
+          message: 'Too many searches are paused on this computer. Try again.',
+          retry: { kind: 'same_request', delayMs: 1_000 },
+        },
+  );
+}
+
+/** A directory's filesystem identity, or undefined when it is missing. */
+async function directoryIdentity(path: string): Promise<string | undefined> {
+  try {
+    const found = await stat(path);
+    return found.isDirectory() ? `${found.dev}:${found.ino}` : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 function revisionConflict(): CanopyOperationError {
   return new CanopyOperationError({
     kind: 'conflict',
@@ -379,8 +434,12 @@ function sortedScope(
 }
 
 /** Everything a cursor must repeat except `limit` and `maxBytesPerMatch`. */
-function searchIdentity(params: WorkerFilesystemSearchParams): string {
+function searchIdentity(
+  params: WorkerFilesystemSearchParams,
+  owner: string | undefined,
+): string {
   return JSON.stringify([
+    owner ?? null,
     sortedScope(params.scope),
     params.fileRootId,
     params.mode,
@@ -436,8 +495,11 @@ export function deferIgnoredDirectories(
 
 interface OpenWalk {
   readonly identity: string;
+  readonly owner: string | undefined;
   readonly revision: string | undefined;
   readonly root: FilesystemSearchRoot;
+  /** The root directory's `dev:ino` when the walk began, if it existed. */
+  readonly rootIdentity: string | undefined;
   readonly walk: FileIndexWalk;
   readonly accept: ((file: IndexedFile) => boolean) | undefined;
   readonly isIgnored: (relativePath: string) => boolean;
@@ -463,11 +525,32 @@ export function createFilesystemSearchEngine(
   const expired = (walk: OpenWalk, at: number): boolean =>
     at - walk.touchedAt > idleMs;
 
-  function keep(walk: OpenWalk): string {
+  function keep(
+    walk: OpenWalk,
+    maxOwnerWalks: number | undefined,
+    continuation: boolean,
+  ): string {
     const at = now();
-    for (const [cursor, entry] of Array.from(open)) {
-      if (open.size < maxOpenWalks && !expired(entry, at)) break;
-      open.delete(cursor);
+    for (const [cursor, entry] of Array.from(open))
+      if (expired(entry, at)) open.delete(cursor);
+    if (walk.owner !== undefined && maxOwnerWalks !== undefined) {
+      // A capped owner makes room only among its own walks, oldest first,
+      // and never takes another caller's place in a full pool.
+      const owned = Array.from(open).filter(
+        ([, entry]) => entry.owner === walk.owner,
+      );
+      const excess = Math.max(
+        0,
+        owned.length - maxOwnerWalks + 1,
+        open.size - maxOpenWalks + 1,
+      );
+      for (const [cursor] of owned.slice(0, excess)) open.delete(cursor);
+      if (open.size >= maxOpenWalks) throw poolFull(continuation);
+    } else {
+      for (const [cursor] of Array.from(open)) {
+        if (open.size < maxOpenWalks) break;
+        open.delete(cursor);
+      }
     }
     const cursor = `fs1.${randomBytes(24).toString('base64url')}`;
     walk.touchedAt = at;
@@ -493,6 +576,8 @@ export function createFilesystemSearchEngine(
     identity: string,
   ): Promise<OpenWalk> {
     const { root, inputs } = await host.resolve();
+    host.signal?.throwIfAborted();
+    const rootIdentity = await directoryIdentity(root.absolutePath);
     const list = inputs.listIgnoredPathEntries;
     let ignoreStateUnknown = false;
     const isIgnored = await readIgnoredPathMatcher(
@@ -505,8 +590,10 @@ export function createFilesystemSearchEngine(
     );
     return {
       identity,
+      owner: host.owner,
       revision: host.revision,
       root,
+      rootIdentity,
       walk: createFileIndexWalk(root, {
         matcher: deferIgnoredDirectories(inputs.matcher, isIgnored),
         ...(inputs.readBoundary && { readBoundary: inputs.readBoundary }),
@@ -522,13 +609,48 @@ export function createFilesystemSearchEngine(
     async search(params, host): Promise<FilesystemSearchPage> {
       if (params.mode !== 'name')
         throw filesystemSearchError('modeUnavailable');
-      const identity = searchIdentity(params);
+      const identity = searchIdentity(params, host.owner);
       let walk: OpenWalk;
       if (params.cursor === undefined) {
         walk = await begin(params, host, identity);
       } else {
         walk = take(params.cursor, identity);
         if (walk.revision !== host.revision) throw revisionConflict();
+        // The resolver (and the guards it runs) decides every page, not only
+        // the first; a refusal here drops the walk, which take() removed.
+        const { root, inputs } = await host.resolve();
+        host.signal?.throwIfAborted();
+        if (
+          root.id !== walk.root.id ||
+          root.absolutePath !== walk.root.absolutePath
+        )
+          throw filesystemSearchError('cursorMismatch');
+        // A root built from its path can be gone, or be another directory
+        // recreated at the same path; either way its buffered names are stale.
+        try {
+          if (inputs.readBoundary)
+            await inputs.readBoundary.assertDirectory(
+              root.absolutePath,
+              root.absolutePath,
+            );
+          const current = await stat(root.absolutePath);
+          if (
+            !current.isDirectory() ||
+            `${current.dev}:${current.ino}` !== walk.rootIdentity
+          )
+            throw filesystemSearchError('notFound');
+        } catch (error) {
+          // A missing root, or one under a parent that is now a file.
+          if (
+            isMissingError(error) ||
+            (typeof error === 'object' &&
+              error !== null &&
+              Reflect.get(error, 'code') === 'ENOTDIR')
+          )
+            throw filesystemSearchError('notFound');
+          throw error;
+        }
+        host.signal?.throwIfAborted();
       }
       const limit = params.limit ?? WORKER_FILESYSTEM_SEARCH_DEFAULT_LIMIT;
       let budget =
@@ -551,6 +673,18 @@ export function createFilesystemSearchEngine(
         }),
         ...(host.signal && { signal: host.signal }),
       });
+      // A request that ended meanwhile keeps no cursor nobody will receive,
+      // even one past its deadline whose timer has not fired yet: the
+      // dispatcher refuses that page on the same clock. Only synchronous
+      // mapping runs between the two checks, so a page that crosses the
+      // deadline there leaves its cursor to expire idle.
+      host.signal?.throwIfAborted();
+      if (
+        !page.exhausted &&
+        host.deadlineAt !== undefined &&
+        Date.now() >= host.deadlineAt
+      )
+        throw canopyDeadlineExceededError();
       const isIgnored = walk.isIgnored;
       const files: FilesystemSearchFile[] = [];
       const matches: WorkerFilesystemSearchMatch[] = [];
@@ -568,7 +702,9 @@ export function createFilesystemSearchEngine(
       return {
         result: {
           matches,
-          nextCursor: page.exhausted ? null : keep(walk),
+          nextCursor: page.exhausted
+            ? null
+            : keep(walk, host.maxOwnerWalks, params.cursor !== undefined),
           truncated: !page.exhausted,
           ...(walk.ignoreStateUnknown && { ignoreStateUnknown: true }),
         },
@@ -577,6 +713,10 @@ export function createFilesystemSearchEngine(
     },
     release(cursor): void {
       open.delete(cursor);
+    },
+    releaseOwner(owner): void {
+      for (const [cursor, walk] of Array.from(open))
+        if (walk.owner === owner) open.delete(cursor);
     },
   };
 }

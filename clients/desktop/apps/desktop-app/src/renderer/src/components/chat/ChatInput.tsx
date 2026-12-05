@@ -3,7 +3,10 @@ import { CLIENT_FEATURE_FLAGS } from '@canopy/protocol/feature-flags';
 import { mintFenceTokenFor } from '@/stores/chat/paired-computer/dispatch-fence';
 import { activeChatSelection } from '@/stores/chat/active-chat-selection';
 import { resumeFailureUserIndex } from '@canopy/protocol/session-recovery';
-import { SessionResumeNotice } from '@canopy/ui-shared/components';
+import {
+  DictationComposerRow,
+  SessionResumeNotice,
+} from '@canopy/ui-shared/components';
 import { chatModelRecoveryTarget } from '@/lib/composerModelRecoveryTarget';
 import { OrgProjectConnectorsNoticeHost } from './OrgProjectConnectorsNoticeHost';
 import type { ModelRecoveryFreshness } from '@/lib/modelRecoveryLease';
@@ -47,7 +50,6 @@ import {
   TerminalModeLabel,
   useAnimatedComposerBox,
   useOneLineComposer,
-  VOICE_TAKE_EDITOR_CONTAINER_CLASS,
   offeredPromptSuggestion,
   promptSuggestionKeyAction,
   PromptSuggestionKeyHint,
@@ -568,7 +570,7 @@ import { VoiceDictationErrorModal } from '../shared/VoiceDictationErrorModal';
 import { useVoiceTranscription } from '@/hooks/useVoiceTranscription';
 import { useHoldToDictate } from '@/hooks/useHoldToDictate';
 import { useSpeechModelPrompt } from '@/hooks/useSpeechModelPrompt';
-import { SpeechModelDownloadPrompt } from './SpeechModelDownloadPrompt';
+import { useDictationKeys } from '@/hooks/useDictationKeys';
 import { onVoiceDictationEnabledChanged } from '@/lib/voice/voice-dictation-pref';
 import { createSlateVoiceTarget } from '@/lib/voice/insert-into-slate';
 import { shouldMarkFinalTranscriptAsVoiceInput } from './dictation-input-mode';
@@ -611,7 +613,6 @@ import {
 import { resolveComposerPendingPlanExit } from './resolveComposerPendingPlanExit';
 import { ChatDropOverlay } from './ChatDropOverlay';
 import { useChatFileDrop } from './useChatFileDrop';
-import { VoiceRecordingRow } from './VoiceRecordingRow';
 import {
   ComposerVoiceModeButton,
   ComposerVoiceModeRow,
@@ -688,6 +689,7 @@ import {
   CatchingUpNotice,
   ConfirmDialog,
   ThinkingLevelPanelPicker,
+  offersThinkingLevelChoice,
   NoticeShapeProvider,
   ChatComposerShell,
   ComposerAccessUsage,
@@ -860,11 +862,12 @@ export interface ChatInputEditingState {
   ) => void;
   scheduledSendDraft?: { runAt: string };
   scheduleEnabled?: boolean;
+  pickersEnabled?: boolean;
   /**
    * The editor's text when it unmounts, whatever closed it; the host keeps
    * text an edit closed without Save or Cancel would lose (CAN-6799).
    */
-  onUnmount?: (text: string) => void;
+  onUnmount?: (text: string, fileReferences: FileReference[]) => void;
 }
 
 export interface ComposerFileIndexOptions {
@@ -1178,8 +1181,10 @@ function ChatInputContent({
   const editUnmountRef = useRef(editingState?.onUnmount);
   editUnmountRef.current = editingState?.onUnmount;
   useEffect(
-    () => (): void =>
-      editUnmountRef.current?.(serializeEditorValue(editor.children).text),
+    () => (): void => {
+      const { text, fileReferences } = serializeEditorValue(editor.children);
+      editUnmountRef.current?.(text, fileReferences);
+    },
     [editor],
   );
   const [, setSelectionRevision] = useState(0);
@@ -1423,9 +1428,12 @@ function ChatInputContent({
   const scopeCapabilities = useScopeCapabilities({
     projectId: targetOverride?.projectId ?? selectedWorktree?.projectId ?? '',
   });
+  // A paired computer's queued row is edited as text only (CAN-8586).
+  const pickersEnabled = editingState?.pickersEnabled !== false;
   const canChangePluginSelections =
-    scopeCapabilities.chatPluginSelections === true;
-  const canAttachFiles = scopeCapabilities.chatAttachments === true;
+    scopeCapabilities.chatPluginSelections === true && pickersEnabled;
+  const canAttachFiles =
+    scopeCapabilities.chatAttachments === true && pickersEnabled;
   const modelChangeKey = ((): string | undefined => {
     const selection = targetOverride ?? selectedWorktree;
     const chatId = targetOverride?.chatId ?? tab?.id;
@@ -3292,14 +3300,15 @@ function ChatInputContent({
       thinkingHarness,
     );
   const effortVisible =
-    supportedThinkingLevels.length > 0 &&
+    offersThinkingLevelChoice(supportedThinkingLevels) &&
     scopeCapabilities.chatThinkingLevel === true;
   // A cloud or paired model that runs fast mode without effort levels gets
-  // the speed-only panel.
+  // the speed-only panel, as does any fast-mode model with a single level.
   const effortControl = composerEffortControl({
     effortVisible,
     supportsFastMode,
     runsElsewhere: nonLocalProject,
+    singleLevel: supportedThinkingLevels.length === 1,
   });
   // Tiers the model does not support display as the nearest lower supported
   // tier (e.g. `ultra` on non-Ultra models) while the canonical stored value
@@ -3396,6 +3405,8 @@ function ChatInputContent({
     planReview: planReviewHere,
     revisionRequiresProposal:
       scopeCapabilities.chatWorkflows?.revisionRequiresProposal === true,
+    antigravityPlanApproval:
+      scopeCapabilities.chatWorkflows?.antigravityPlanApproval === true,
     source: resolvedExit?.source,
     tab,
     turnActive: composerTurn.activity !== 'idle',
@@ -4106,7 +4117,9 @@ function ChatInputContent({
   const slashTypeaheadEnabled = composerCommands.length > 0 || isRefreshing;
 
   const composerMenu = useComposerMenu(editor, {
-    enabled: !isTerminalMode && !readOnly,
+    // A text-only editor offers no `/`, `$` or `@` picker: each lists this
+    // computer's skills, plugins or files (CAN-8586).
+    enabled: !isTerminalMode && !readOnly && pickersEnabled,
     dollar: isCodex,
     // The scope is the composer's target only. A harness or provider switch
     // commits in main after the picker already reads the new model, so a `/`
@@ -6617,9 +6630,10 @@ function ChatInputContent({
     },
   });
   const voiceAvailable = voiceSupported && voiceEnabledPref;
-  // Linux with no speech model: the mic offers the download (CAN-7341). The
-  // mic's own disabled conditions end what it started, and so does a chat
-  // that turns read-only, which hides the mic and the recording row.
+  // With no speech model, the mic downloads it in the recording row, then
+  // starts the take (CAN-7341). The mic's own disabled conditions end what
+  // it started, and so does a chat that turns read-only, which hides the mic
+  // and the recording row.
   const speechModelPrompt = useSpeechModelPrompt({
     voice,
     enabled: voiceAvailable && !isTerminalMode && !sandbox && !readOnly,
@@ -7699,7 +7713,8 @@ function ChatInputContent({
     },
   });
 
-  // Dictation owns the box's bottom row while it runs (see VoiceRecordingRow).
+  // Dictation's controls take the toolbar's place while it runs, and its
+  // words show at the caret (see DictationComposerRow).
   const voiceRecording =
     voice.state === 'connecting' || voice.state === 'listening';
   // Voice mode (CAN-8468): in this computer's own writable chats only, never
@@ -7714,14 +7729,25 @@ function ChatInputContent({
       webCoreProjectId === undefined,
   );
   const voiceModeActive = voiceMode?.active === true && !voiceRecording;
-  // Send from the recording row: stop the take, and send once its final words
-  // have landed in the draft (the session reports idle after committing them).
+  // The recording row also shows the speech model download a first take
+  // waits for.
+  const dictationRowShown = voiceRecording || speechModelPrompt.downloading;
+  const cancelDictation = useCallback((): void => {
+    if (speechModelPrompt.downloading) {
+      speechModelPrompt.cancel();
+      return;
+    }
+    dictationInputModeRef.current = 'typed';
+    void voice.cancel();
+  }, [speechModelPrompt.downloading, speechModelPrompt.cancel, voice]);
+  // Enter while dictating: stop the take, and send once its words have
+  // landed in the draft (the session reports idle after committing them).
   const sendAfterVoiceRef = useRef(false);
   useEffect(() => {
     // A take discarded on a chat switch must not send the incoming draft.
     sendAfterVoiceRef.current = false;
   }, [cancelShortcutChatKey]);
-  const handleVoiceSend = useCallback((): void => {
+  const sendDictation = useCallback((): void => {
     sendAfterVoiceRef.current = true;
     void voice.stop({ send: true });
   }, [voice]);
@@ -7735,19 +7761,14 @@ function ChatInputContent({
     sendAfterVoiceRef.current = false;
     handleSend();
   }, [voice.state, handleSend]);
-  // The recording row replaces the microphone that had focus, so Escape
-  // discards the take from anywhere in the window, not only the editor.
-  useEffect(() => {
-    if (!voiceRecording) return undefined;
-    const onKeyDown = (event: globalThis.KeyboardEvent): void => {
-      if (event.key !== 'Escape' || event.defaultPrevented) return;
-      event.preventDefault();
-      dictationInputModeRef.current = 'typed';
-      void voice.cancel();
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return (): void => window.removeEventListener('keydown', onKeyDown);
-  }, [voiceRecording, voice]);
+  useDictationKeys({
+    editor,
+    active: dictationRowShown,
+    recording: voiceRecording,
+    menuOpen: composerMenu.open,
+    onCancel: cancelDictation,
+    onSend: sendDictation,
+  });
 
   const handleSelectionChange = useCallback((): void => {
     setSelectionRevision((current) => current + 1);
@@ -8233,8 +8254,6 @@ function ChatInputContent({
       !isEditingQueued &&
       // A prompt lays out its own rows.
       !promptOpen &&
-      // A take shows its words above the recording row.
-      !voiceRecording &&
       // Voice mode's row spans the box and its live words wrap.
       !voiceModeActive &&
       pendingSelections.length === 0 &&
@@ -8975,9 +8994,7 @@ function ChatInputContent({
   // the density step only caps its height on short panels.
   const expandedEditorContainerClassName =
     expandedComposerEditorContainerClassName(composerDensity);
-  const slateContainerClassName = `${expandedEditorContainerClassName}${
-    voiceRecording ? ` ${VOICE_TAKE_EDITOR_CONTAINER_CLASS}` : ''
-  }`;
+  const slateContainerClassName = expandedEditorContainerClassName;
 
   const voiceModeButton =
     voiceMode !== null ? (
@@ -9301,16 +9318,22 @@ function ChatInputContent({
   const composerControls =
     voiceModeActive && voiceMode !== null ? (
       <ComposerVoiceModeRow voiceMode={voiceMode} />
-    ) : voiceRecording ? (
-      <VoiceRecordingRow
+    ) : dictationRowShown ? (
+      <DictationComposerRow
+        phase={
+          speechModelPrompt.downloading
+            ? 'preparing'
+            : voice.finishing
+              ? 'finishing'
+              : voice.state === 'listening'
+                ? 'listening'
+                : 'starting'
+        }
+        percent={speechModelPrompt.percent}
         readLevel={voice.readLevel}
-        listeningSince={voice.listeningSince}
-        onCancel={(): void => {
-          dictationInputModeRef.current = 'typed';
-          void voice.cancel();
-        }}
-        onStop={(): void => void voice.stop()}
-        onSend={handleVoiceSend}
+        inline={composerInline}
+        onCancel={cancelDictation}
+        onAccept={(): void => void voice.stop()}
       />
     ) : (
       <ChatComposerToolbar
@@ -9356,7 +9379,8 @@ function ChatInputContent({
                       void handleImportAttachments(),
                   }
                 : {})}
-              {...(scopeCapabilities.chatInterfaceModes === true
+              {...(scopeCapabilities.chatInterfaceModes === true &&
+              pickersEnabled
                 ? { onPickLinear: (): void => setLinearPickerOpen(true) }
                 : {})}
               disabled={isTerminalMode || sandbox}
@@ -9643,15 +9667,6 @@ function ChatInputContent({
             renders them while it hides the main composer, so a refresh
             error never hides during a queued edit. */}
         {chatStateNotices}
-        {speechModelPrompt.offering ? (
-          <ComposerNoticeRank kind="speech-model-download">
-            <SpeechModelDownloadPrompt
-              size={speechModelPrompt.size}
-              onDownload={speechModelPrompt.download}
-              onNotNow={speechModelPrompt.notNow}
-            />
-          </ComposerNoticeRank>
-        ) : null}
         <ComposerNoticeRank kind="model-unavailable">
           {unbillableModelSwitch ? (
             <ModelUnavailableNotice
@@ -10823,7 +10838,8 @@ function ChatInputContent({
                 )}
               </div>
               {/* Tri-state contract: a model that declares an explicit empty
-              supported set does not think at all, so the control is hidden
+              supported set does not think at all, and one with a single
+              level leaves nothing to pick, so the control is hidden
               entirely (matching the web composer's gating). An absent
               declaration already resolved to the provider fallback above. */}
               {effortControl !== 'none' ? (

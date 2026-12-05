@@ -73,6 +73,7 @@ import { notifyWorktreeRemoved } from '@/lib/worktree-removal-listeners';
 import { readInstalledOrchestratorPrimaryChatId } from '@/lib/bots/orchestrator-primary';
 import { resolveChatOwner } from '@/lib/bots/bot-chat-owner';
 import { webCoreUnavailable } from './chat/web-core/web-core-chat-backend';
+import { pendingTabCreation } from './chat/pending-tab-creation';
 
 /**
  * A web core project's tasks as work entries, from the cloud cowork store; a
@@ -2709,10 +2710,16 @@ export const useStandaloneChatStore = create<StandaloneChatState>(
     }): Promise<string> => {
       const projectId = get().activeChatProjectId;
       const previousEntryId = get().activeWorkEntryId;
+      // CAN-9023: with Bots on, main opens a quick prompt as a new tab beside
+      // the Orchestrator's Primary, which is never a Work Entry.
+      const primaryScope =
+        precreatedEntryId === BOT_PRIMARY_SCOPE_ID && isBotProjectId(projectId);
 
       let entryId: string;
-      let shouldRemoveEntryOnFailure = removeEntryOnFailure === true;
-      let replaceActiveEmpty = requestedReplaceActiveEmpty === true;
+      let shouldRemoveEntryOnFailure =
+        !primaryScope && removeEntryOnFailure === true;
+      let replaceActiveEmpty =
+        !primaryScope && requestedReplaceActiveEmpty === true;
       if (precreatedEntryId !== undefined) {
         entryId = precreatedEntryId;
       } else {
@@ -2725,12 +2732,17 @@ export const useStandaloneChatStore = create<StandaloneChatState>(
         // keeps that tab when it holds a draft or staged context.
         replaceActiveEmpty = true;
       }
-      markStartPageSuppressed(`${projectId}/${entryId}`);
-      await get().refreshWorkEntries(projectId);
-      if (!get().workEntries.some((entry) => entry.id === entryId)) {
-        throw new Error(`Unknown pre-created work entry ${entryId}`);
+      if (primaryScope) {
+        if (!(await get().selectWorkEntry(entryId)))
+          throw new Error("The Orchestrator's Primary chat isn't available.");
+      } else {
+        markStartPageSuppressed(`${projectId}/${entryId}`);
+        await get().refreshWorkEntries(projectId);
+        if (!get().workEntries.some((entry) => entry.id === entryId)) {
+          throw new Error(`Unknown pre-created work entry ${entryId}`);
+        }
+        await get().selectWorkEntry(entryId);
       }
-      await get().selectWorkEntry(entryId);
 
       const chatStore = useChatStore.getState();
       const resolvedChatId = chatId ?? crypto.randomUUID();
@@ -2765,6 +2777,17 @@ export const useStandaloneChatStore = create<StandaloneChatState>(
       };
 
       try {
+        // A send into the Primary scope names a tab main already holds there
+        // (`assertBotChatScope`), so it waits for this tab's commit, which
+        // the same scope check admits as it does + and Cmd/Ctrl+T.
+        if (
+          primaryScope &&
+          (await pendingTabCreation(projectId, entryId, resolvedChatId)) !==
+            'accepted'
+        )
+          throw new Error(
+            "The Orchestrator's Primary chat can't take a new tab now.",
+          );
         await useChatStore
           .getState()
           .sendMessage(message, config?.fileReferences, target, undefined, {

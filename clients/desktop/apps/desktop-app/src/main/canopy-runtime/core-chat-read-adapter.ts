@@ -1,4 +1,5 @@
 import {
+  CORE_CHAT_ATTACHMENT_PREVIEW_MAX_BYTES,
   CoreChatContentReadResultSchema,
   CoreChatTranscriptPageResultSchema,
   CoreChatTranscriptBlocksPageResultSchema,
@@ -30,6 +31,14 @@ import { getChatStateCommandPort } from '../ipc/chat-state';
 import { IdentifierValidationError } from '../lib/identifier-validation-error';
 import { fitBoundedBlockPage } from './bounded-block-page';
 import { LOCAL_DESKTOP_AUTHORITY_ID } from './desktop-runtime-identity';
+import { basename } from 'node:path';
+import { isDaemonRoutableCaller } from './daemon-routable-caller';
+import {
+  isWorkflowChatScope,
+  runWithWorkflowScopeAccess,
+  selectedWorkflowSelectionRevisionNow,
+  WorkflowChatScopeAccessError,
+} from '../pipeline-editor/workflow-scope-access';
 import { ChatVisualReadError } from '../lib/chat-visual-read-errors';
 import type {
   AttachmentPreviewRootCandidate,
@@ -224,13 +233,17 @@ async function translateAttachmentPreviewError(error: unknown): Promise<never> {
   if (error instanceof CanopyOperationError) throw error;
   const { ChatAttachmentPreviewError } =
     await import('../lib/chat-attachment-preview');
-  if (error instanceof ChatAttachmentPreviewError) {
-    const mapped = ATTACHMENT_PREVIEW_ERRORS[error.reason];
+  const previewError =
+    error instanceof WorkflowChatScopeAccessError
+      ? new ChatAttachmentPreviewError('refused')
+      : error;
+  if (previewError instanceof ChatAttachmentPreviewError) {
+    const mapped = ATTACHMENT_PREVIEW_ERRORS[previewError.reason];
     throw new CanopyOperationError(
       {
         kind: mapped.kind,
         ...(mapped.code === undefined ? {} : { code: mapped.code }),
-        message: error.message,
+        message: previewError.message,
         retry: { kind: 'never' },
       },
       error,
@@ -260,7 +273,7 @@ async function translateAttachmentPreviewError(error: unknown): Promise<never> {
  * Attachment preview reads in flight in this process, across every caller:
  * each holds at most one picture of up to 5 MiB and its base64 copy, so the
  * memory they hold together stays bounded. A read over the limit is answered
- * unavailable at once, before it allocates anything.
+ * retryable unavailable at once, before it allocates anything.
  */
 const ATTACHMENT_PREVIEW_READ_LIMIT = 4;
 let attachmentPreviewReads = 0;
@@ -784,7 +797,7 @@ export function createCoreChatReadAdapter(
           throw new CanopyOperationError({
             kind: 'unavailable',
             message: 'Too many attachment previews are being read.',
-            retry: { kind: 'never' },
+            retry: { kind: 'same_request' },
           });
         const chatScope = requireScope(params.scope);
         const port = requirePort(services);
@@ -799,6 +812,65 @@ export function createCoreChatReadAdapter(
           projectId: chatScope.projectId,
           worktreeId: chatScope.worktreeId,
         };
+        if (isWorkflowChatScope(scope.projectId, scope.worktreeId)) {
+          const {
+            ChatAttachmentPreviewError,
+            sniffAttachmentPreviewMediaType,
+          } = await import('../lib/chat-attachment-preview');
+          if (
+            context.caller?.principalId !== 'local-desktop-user' ||
+            !isDaemonRoutableCaller(context.caller)
+          ) {
+            throw new ChatAttachmentPreviewError('refused');
+          }
+          const revision = selectedWorkflowSelectionRevisionNow();
+          const result = await runWithWorkflowScopeAccess(scope, async () => {
+            const record = await readRecord({
+              ...chatScope,
+              messageId: params.messageId,
+            });
+            if (record.kind === 'unavailable')
+              throw new ChatAttachmentPreviewError('unavailable');
+            if (!record.attachmentPaths?.includes(params.path))
+              throw new ChatAttachmentPreviewError('not-attachment');
+
+            const { getWorkflowAttachmentStore } =
+              await import('../pipeline-editor/workflow-attachments');
+            const store = getWorkflowAttachmentStore();
+            const name = basename(params.path);
+            if (store.blobPath(scope.worktreeId, name) !== params.path)
+              throw new ChatAttachmentPreviewError('refused');
+            const metadata = await store.readMetadata(scope.worktreeId, name);
+            if (!metadata) throw new ChatAttachmentPreviewError('missing');
+            if (metadata.sizeBytes > CORE_CHAT_ATTACHMENT_PREVIEW_MAX_BYTES)
+              throw new ChatAttachmentPreviewError('too-large');
+            const attachment = await store.read(scope.worktreeId, name);
+            if (!attachment) throw new ChatAttachmentPreviewError('missing');
+            const { bytes } = attachment;
+            if (bytes.byteLength > CORE_CHAT_ATTACHMENT_PREVIEW_MAX_BYTES)
+              throw new ChatAttachmentPreviewError('too-large');
+            const mediaType = sniffAttachmentPreviewMediaType(bytes);
+            if (!mediaType)
+              throw new ChatAttachmentPreviewError('unsupported-type');
+            const screened = await (
+              services.screenAttachmentPreview ?? desktopScreenAttachmentPreview
+            )(bytes, [params.path]);
+            if (screened === 'hidden')
+              throw new ChatAttachmentPreviewError('refused');
+            if (screened === 'unavailable')
+              throw new ChatAttachmentPreviewError('unavailable');
+            return {
+              mediaType,
+              data: bytes.toString('base64'),
+              byteLength: bytes.byteLength,
+            };
+          });
+          if (context.signal?.aborted)
+            throw new ChatAttachmentPreviewError('cancelled');
+          if (selectedWorkflowSelectionRevisionNow() !== revision)
+            throw new ChatAttachmentPreviewError('refused');
+          return result;
+        }
         const diagnose = services.diagnoseAttachmentPreview ?? diagnoseDesktop;
         // A scope whose folders cannot be resolved grants no folder.
         let roots: readonly AttachmentPreviewRootCandidate[];

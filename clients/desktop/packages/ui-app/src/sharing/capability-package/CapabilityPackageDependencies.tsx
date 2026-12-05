@@ -1207,7 +1207,7 @@ function RecipientSetupList({
             .map(bindingLabelFor)
             .filter((label): label is string => label !== null);
           return (
-            <Surface as="li" variant="inset" key={requirement.id}>
+            <Surface as="li" variant="sunken" corner="8" key={requirement.id}>
               <div className="px-3 py-2">
                 <div className="flex flex-wrap items-center gap-1.5">
                   <span className="text-s fg-primary">

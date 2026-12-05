@@ -67,7 +67,7 @@ export interface DelegatedMcpUnavailable {
 const UNAVAILABLE_REASON_LABEL: Readonly<
   Record<DelegatedMcpUnavailableReason, string>
 > = {
-  sign_in_required: 'sign-in required',
+  sign_in_required: 'login required',
   account_unavailable: 'account unavailable',
   provider_unsupported: 'unavailable in this run',
   unavailable: 'unavailable',

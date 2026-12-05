@@ -11,6 +11,7 @@ import { join } from 'node:path';
 import type {
   McpServerConfigData,
   McpServerDefinitionData,
+  StartDeviceMcpOAuthResult,
 } from '@canopy/execution-engine/types/mcp-servers';
 import type * as CanopyCloudClientModule from '../../canopy-cloud/client';
 import type * as PathsModule from '../../lib/paths';
@@ -49,6 +50,12 @@ jest.mock('../../lib/secure-storage-policy', () => ({
 jest.mock('../../lib/main-process-logging', () => ({
   logMainProcessError: jest.fn(),
 }));
+jest.mock('../../lib/open-external', () => ({
+  openExternalGuarded: (url: string): Promise<void> => {
+    launches.push(url);
+    return Promise.resolve();
+  },
+}));
 jest.mock('../oauth-e2e-fixture', () => ({
   resolveE2eMcpOAuthFixtureUrl: (): null => null,
   resolveE2eMcpOAuthPublicAddresses: (): null => null,
@@ -67,7 +74,12 @@ import {
   createMcpOAuthCoordinator,
   type McpSignInPresenterLeases,
 } from '../oauth-coordinator';
-import { getMcpOAuthToken } from '../oauth-token-store';
+import {
+  getMcpOAuthToken,
+  getMcpOAuthCredentialRevision,
+  saveMcpOAuthToken,
+} from '../oauth-token-store';
+import { McpOAuthAttempts } from '../oauth-attempts';
 
 const CANARIES = [
   'secret-canary-access-1',
@@ -248,7 +260,7 @@ describe('MCP OAuth coordinator (CAN-4126)', () => {
 
     expect(completed).toEqual({
       success: true,
-      message: 'OAuth sign-in completed.',
+      message: 'OAuth login completed.',
     });
     expect(tokenRequests()).toHaveLength(1);
     expect(
@@ -256,6 +268,103 @@ describe('MCP OAuth coordinator (CAN-4126)', () => {
     ).toBe('secret-canary-client-3');
     expect((await getMcpOAuthToken(target.id, CONFIG_ID))?.accessToken).toBe(
       'secret-canary-access-1',
+    );
+  });
+
+  it('runs the callback past its start deadline and exposes only its own receipt', async () => {
+    const target = definition();
+    const attempts = new McpOAuthAttempts((id) => coordinator.cancel(id));
+    const deadline = Date.now() + 60_000;
+    const req = {
+      attemptId: 'mine',
+      serverId: target.id,
+      configId: config.id,
+      expectedAccountId: null,
+      startDeadlineMs: deadline,
+      configurationRevision: 'fixture-configuration',
+    };
+    const start = (): Promise<StartDeviceMcpOAuthResult> =>
+      attempts.start(
+        4,
+        req,
+        () => true,
+        (attempt) =>
+          coordinator.start({ definition: target, config, proxyPort, attempt }),
+      );
+    const [started, replay] = await Promise.all([start(), start()]);
+    expect(replay).toEqual(started);
+    if (started.status !== 'started') throw new Error('Expected handoff.');
+    expect(await start()).toEqual(started);
+    expect(launches).toEqual([started.authorizationUrl]);
+    expect(await attempts.poll(4, 'mine')).toBe('pending');
+    expect(await attempts.poll(5, 'mine')).toBe('unknown');
+    await attempts.cancel(5, 'mine');
+    const clock = jest.spyOn(Date, 'now').mockReturnValue(deadline + 1000);
+    try {
+      const callback = new URL(
+        `http://127.0.0.1/oauth/callback?code=c&state=${stateOf(started.authorizationUrl)}`,
+      );
+      expect((await coordinator.completeCallback(callback)).success).toBe(true);
+      expect(await attempts.poll(4, 'mine')).toBe('completed');
+      expect(await start()).toMatchObject({ status: 'completed' });
+      expect(launches).toHaveLength(1);
+      expect(await attempts.poll(5, 'mine')).toBe('cancelled');
+      expect(await getMcpOAuthToken(target.id, config.id)).not.toBeNull();
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
+  it('does not replace a newer device credential after starting over a rejected revision', async () => {
+    const target = definition();
+    const seed = {
+      serverId: target.id,
+      configId: config.id,
+      accessToken: 'rejected',
+      upstreamUrl: target.url,
+      tokenType: 'Bearer',
+      updatedAt: NOW,
+    };
+    await saveMcpOAuthToken(seed);
+    const attempts = new McpOAuthAttempts((id) => coordinator.cancel(id));
+    const rejectedOAuthTokenRevision = await getMcpOAuthCredentialRevision(
+      target.id,
+      config.id,
+    );
+    const req = {
+      attemptId: 'retry',
+      serverId: target.id,
+      configId: config.id,
+      expectedAccountId: null,
+      startDeadlineMs: Date.now() + 60_000,
+      configurationRevision: 'fixture-configuration',
+      rejectedOAuthTokenRevision,
+    };
+    const started = await attempts.start(
+      4,
+      req,
+      () => true,
+      (attempt) =>
+        coordinator.start({
+          definition: target,
+          config,
+          proxyPort,
+          attempt,
+          rejectedOAuthTokenRevision,
+        }),
+    );
+    if (started.status !== 'started') throw new Error('Expected handoff.');
+    expect((await getMcpOAuthToken(target.id, config.id))?.accessToken).toBe(
+      'rejected',
+    );
+    await saveMcpOAuthToken({ ...seed, accessToken: 'replacement' });
+    const callback = new URL(
+      `http://127.0.0.1/oauth/callback?code=c&state=${stateOf(started.authorizationUrl)}`,
+    );
+    expect((await coordinator.completeCallback(callback)).success).toBe(false);
+    expect(await attempts.poll(4, 'retry')).toBe('failed');
+    expect((await getMcpOAuthToken(target.id, config.id))?.accessToken).toBe(
+      'replacement',
     );
   });
 
@@ -329,13 +438,13 @@ describe('MCP OAuth coordinator (CAN-4126)', () => {
       results.push(refused);
       expect(refused).toEqual({
         success: false,
-        message: 'Sign-in was canceled.',
+        message: 'Login was canceled.',
       });
       expect(tokenRequests()).toHaveLength(0);
       expect(await getMcpOAuthToken(target.id, CONFIG_ID)).toBeNull();
       expect(await coordinator.completeCallback(callback)).toEqual({
         success: false,
-        message: 'OAuth sign-in state expired or invalid.',
+        message: 'OAuth login state expired or invalid.',
       });
     } finally {
       live.add('lease-7');
@@ -359,7 +468,7 @@ describe('MCP OAuth coordinator (CAN-4126)', () => {
   it('the integration server routes callbacks only through the coordinator', async () => {
     await jest.isolateModulesAsync(async () => {
       const completeCallback = jest.fn(() =>
-        Promise.resolve({ success: true, message: 'OAuth sign-in completed.' }),
+        Promise.resolve({ success: true, message: 'OAuth login completed.' }),
       );
       const handleMcpOAuthCallback = jest.fn();
       jest.doMock('../oauth-coordinator', () => ({

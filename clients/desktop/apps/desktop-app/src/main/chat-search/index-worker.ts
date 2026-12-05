@@ -26,7 +26,10 @@ function run(): void {
   const data: unknown = workerData;
   if (!isRecord(data) || typeof data.dbPath !== 'string')
     throw new Error('Invalid search index worker configuration');
-  let db = openChatSearchDatabase(data.dbPath);
+  // An old-version index that can't be deleted fails the worker rather than
+  // moving the index to a temporary file: a second plaintext copy would sit
+  // outside the data directory while the old one stays.
+  let db = openChatSearchDatabase(data.dbPath, { failIfUnpurgeable: true });
   let readablePath = databasePath(db);
   let temporaryDirectory: string | undefined;
   if (!readablePath) {

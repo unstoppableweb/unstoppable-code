@@ -26,6 +26,7 @@ import {
   listPlansInDaemon,
 } from '../lib/daemon-plan-read-route';
 import { logMainProcessWarn } from '../lib/main-process-logging';
+import { isDaemonRoutableCaller } from './daemon-routable-caller';
 import type { DesktopInstructionDefinitions } from './desktop-instruction-definitions';
 import type { DesktopQueryDefinitions } from './desktop-query-definitions';
 import {
@@ -211,8 +212,11 @@ export function createCorePlanAdapter({
   }>({ reusedError: keyReused, forget });
   return {
     queries: {
-      'core.plan.list': ({ scope }) =>
-        listPlansInDaemon(scope, async () => {
+      'core.plan.list': ({ scope }, context) => {
+        const inProcess = async (): Promise<{
+          plans: PlanRecord[];
+          skipped?: number;
+        }> => {
           const listed = await operations.list(scope);
           const plans: PlanRecord[] = [];
           for (const plan of listed.plans) {
@@ -223,15 +227,24 @@ export function createCorePlanAdapter({
           if (unportable > 0) unreadablePlan(scope);
           const skipped = (listed.skipped ?? 0) + unportable;
           return skipped > 0 ? { plans, skipped } : { plans };
-        }),
-      'core.plan.get': ({ scope, planId }) =>
-        getPlanInDaemon(scope, planId, async () => {
+        };
+        // Only main's own renderer window caller takes the daemon route.
+        return isDaemonRoutableCaller(context?.caller)
+          ? listPlansInDaemon(scope, inProcess)
+          : inProcess();
+      },
+      'core.plan.get': ({ scope, planId }, context) => {
+        const inProcess = async (): Promise<{ plan: PlanRecord | null }> => {
           const plan = await operations.get({ ...scope, planId });
           if (!plan) return { plan: null };
           const record = toPlanRecord(plan);
           if (!record) unreadablePlan(scope);
           return { plan: record };
-        }),
+        };
+        return isDaemonRoutableCaller(context?.caller)
+          ? getPlanInDaemon(scope, planId, inProcess)
+          : inProcess();
+      },
       'core.plan.detected.list': async ({ scope }) => ({
         detected: portableDetected(scope, await operations.detectedList(scope)),
       }),

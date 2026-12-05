@@ -23,18 +23,28 @@ import {
   readPreferencesEnvelopeRecord,
 } from '@canopy/protocol/preferences';
 import {
+  documentEnablementChain,
   documentGeneration,
   readPreferencesGeneration,
   writePreferencesGeneration,
   nextPreferencesGeneration,
+  type PreferencesEnablementSnapshot,
 } from './generation';
 
 export interface PreferencesChange<T> {
   readonly previous: T;
   readonly next: T;
 }
+export interface PreferencesUpdateContext {
+  readonly persisted: boolean;
+  readonly generation: number | null;
+  readonly lastEnablementAwareGeneration: number | null;
+  readonly enablementChainSinceGeneration: number | null;
+}
+
 export type PreferencesUpdater<T> = (
   latest: T,
+  context?: PreferencesUpdateContext,
 ) => Partial<T> | null | Promise<Partial<T> | null>;
 export interface PreferencesAuthorityRead<T> {
   preferences: T;
@@ -86,6 +96,12 @@ export interface PreferencesRepositoryOptions<T extends object> {
   /** The envelope version saves write; a readable version (T23). */
   readonly writeVersion?: number;
   /**
+   * Persist `lastEnablementAwareGeneration` and `enablementChainSinceGeneration`
+   * in the envelope. Defaults to true when `codec.defaults` defines
+   * `disabledPipelineIds`.
+   */
+  readonly trackEnablementChain?: boolean;
+  /**
    * Whether a read may write the restore it finds due now. The daemon says
    * no until its write latch admits writes, while another process may still
    * write the family (CAN-8592). Such a read serves the last-good it would
@@ -129,6 +145,11 @@ export interface PreferencesRepository<T extends object> {
   readAuthority(options?: {
     readonly includeServed?: boolean;
   }): Promise<PreferencesAuthorityRead<T>>;
+  /**
+   * Read the current `preferences.json` generation and enablement-chain state
+   * without running recovery writes (CAN-8244 phase 01h3).
+   */
+  readEnablementSnapshot(): Promise<PreferencesEnablementSnapshot>;
   hasPersistedState(): Promise<boolean>;
   update(
     updater: PreferencesUpdater<T>,
@@ -158,6 +179,9 @@ export function createPreferencesRepository<T extends object>(
     writeVersion = PREFERENCES_ENVELOPE_WRITE_VERSION,
     readMayRecover = (): boolean => true,
   } = options;
+  const trackEnablementChain =
+    options.trackEnablementChain ??
+    (isRecord(codec.defaults) && 'disabledPipelineIds' in codec.defaults);
   if (!isReadablePreferencesEnvelopeVersion(writeVersion))
     throw new RangeError(
       `Preferences cannot write unreadable envelope version ${writeVersion}.`,
@@ -176,6 +200,8 @@ export function createPreferencesRepository<T extends object>(
   interface PreferencesEnvelope {
     version: number;
     generation: number;
+    lastEnablementAwareGeneration?: number;
+    enablementChainSinceGeneration?: number;
     preferences: T;
   }
   /**
@@ -185,6 +211,9 @@ export function createPreferencesRepository<T extends object>(
   interface StoredPreferences {
     preferences: T;
     generation: number | null;
+    persisted: boolean;
+    lastEnablementAwareGeneration: number | null;
+    enablementChainSinceGeneration: number | null;
     /** A restore served in memory that `readMayRecover` kept from writing. */
     provisional?: true;
     /** Defaults served because the read found neither file. */
@@ -277,13 +306,45 @@ export function createPreferencesRepository<T extends object>(
     };
   }
 
+  function disabledPipelineIdsFromValue(value: unknown): string[] {
+    if (!isRecord(value) || !Array.isArray(value.disabledPipelineIds))
+      return [];
+    return Array.from(
+      new Set(
+        value.disabledPipelineIds.filter(
+          (id): id is string => typeof id === 'string',
+        ),
+      ),
+    ).sort();
+  }
+
+  function disabledPipelineIdsSignature(value: unknown): string {
+    return JSON.stringify(disabledPipelineIdsFromValue(value));
+  }
+
   function serializePreferencesFile(
     preferences: T,
     generation: number,
+    enablementChain?: {
+      readonly lastEnablementAwareGeneration: number | null;
+      readonly enablementChainSinceGeneration: number | null;
+    },
   ): string {
     const payload: PreferencesEnvelope = {
       version: writeVersion,
       generation,
+      ...(enablementChain?.lastEnablementAwareGeneration != null
+        ? {
+            lastEnablementAwareGeneration:
+              enablementChain.lastEnablementAwareGeneration,
+          }
+        : {}),
+      ...(enablementChain?.enablementChainSinceGeneration != null
+        ? {
+            enablementChainSinceGeneration:
+              enablementChain.enablementChainSinceGeneration,
+          }
+        : {}),
       preferences,
     };
     return JSON.stringify(payload, null, 2);
@@ -316,7 +377,20 @@ export function createPreferencesRepository<T extends object>(
         return { status: 'unreadable' };
       }
 
-      return { status: 'ok', path: lastGoodPath, preferences, generation };
+      const chain = isRecord(parsed)
+        ? documentEnablementChain(parsed)
+        : {
+            lastEnablementAwareGeneration: null,
+            enablementChainSinceGeneration: null,
+          };
+      return {
+        status: 'ok',
+        path: lastGoodPath,
+        preferences,
+        generation,
+        persisted: true,
+        ...chain,
+      };
     } catch {
       return { status: 'unreadable' };
     }
@@ -355,13 +429,25 @@ export function createPreferencesRepository<T extends object>(
       // Latched, so this generation never reaches a save.
       if (lastGood.status !== 'ok') {
         recordFailedPreferencesRecovery(details);
-        return { preferences: codec.defaults, generation: 0 };
+        return {
+          preferences: codec.defaults,
+          generation: 0,
+          persisted: false,
+          lastEnablementAwareGeneration: null,
+          enablementChainSinceGeneration: null,
+        };
       }
       recordFailedPreferencesRecovery(
         { ...details, restoredFromPath: lastGood.path },
         lastGood.preferences,
       );
-      return { preferences: lastGood.preferences, generation: 0 };
+      return {
+        preferences: lastGood.preferences,
+        generation: 0,
+        persisted: true,
+        lastEnablementAwareGeneration: null,
+        enablementChainSinceGeneration: null,
+      };
     }
   }
 
@@ -424,6 +510,9 @@ export function createPreferencesRepository<T extends object>(
         preferences: lastGood.preferences,
         generation: lastGood.generation,
         provisional: true,
+        persisted: false,
+        lastEnablementAwareGeneration: null,
+        enablementChainSinceGeneration: null,
       };
     const recoveryError = { ...error, restoredFromPath: lastGood.path };
     const backupPath = recoveryError.backupPath;
@@ -448,7 +537,11 @@ export function createPreferencesRepository<T extends object>(
       await document.pruneBackups();
       await document.install(
         'primary',
-        serializePreferencesFile(lastGood.preferences, lastGood.generation),
+        serializePreferencesFile(lastGood.preferences, lastGood.generation, {
+          lastEnablementAwareGeneration: lastGood.lastEnablementAwareGeneration,
+          enablementChainSinceGeneration:
+            lastGood.enablementChainSinceGeneration,
+        }),
       );
     } catch (failure) {
       throw new PreferencesRecoveryRequiredError({
@@ -465,6 +558,9 @@ export function createPreferencesRepository<T extends object>(
     return {
       preferences: lastGood.preferences,
       generation: lastGood.generation,
+      persisted: true,
+      lastEnablementAwareGeneration: lastGood.lastEnablementAwareGeneration,
+      enablementChainSinceGeneration: lastGood.enablementChainSinceGeneration,
     };
   }
 
@@ -521,10 +617,19 @@ export function createPreferencesRepository<T extends object>(
     const fresh: StoredPreferences = {
       preferences: codec.defaults,
       generation: 0,
+      persisted: false,
+      lastEnablementAwareGeneration: null,
+      enablementChainSinceGeneration: null,
     };
     const failure = failedPreferencesRecoveries.get(document.key);
     if (failure)
-      return projectRecovery({ preferences: failure.fallback, generation: 0 });
+      return projectRecovery({
+        preferences: failure.fallback,
+        generation: 0,
+        persisted: false,
+        lastEnablementAwareGeneration: null,
+        enablementChainSinceGeneration: null,
+      });
     const recover = (
       error: PreferencesLoadError,
       rawContent: string | null,
@@ -658,6 +763,8 @@ export function createPreferencesRepository<T extends object>(
     return {
       preferences: codec.normalize(parsed.preferences, validation),
       generation: documentGeneration(parsed),
+      persisted: true,
+      ...documentEnablementChain(parsed),
     };
   }
 
@@ -734,6 +841,59 @@ export function createPreferencesRepository<T extends object>(
     }
     return unreadable();
   }
+  async function readEnablementSnapshot(): Promise<PreferencesEnablementSnapshot> {
+    await writePreferencesQueue;
+    const document = resolveDocument();
+    const unreadable = (): PreferencesEnablementSnapshot => ({
+      status: 'unreadable',
+      generation: 0,
+      lastEnablementAwareGeneration: null,
+      enablementChainSinceGeneration: null,
+      disabledPipelineIds: [],
+    });
+    if (failedPreferencesRecoveries.has(document.key)) return unreadable();
+    let raw: string;
+    try {
+      raw = await document.readText('primary');
+    } catch (error) {
+      await refresher.wait(document);
+      const absent =
+        isMissingDocumentError(error) &&
+        (await document.exists('lastGood').then(
+          (exists): boolean => !exists,
+          (): boolean => false,
+        ));
+      return absent && !failedPreferencesRecoveries.has(document.key)
+        ? {
+            status: 'absent',
+            generation: 0,
+            lastEnablementAwareGeneration: null,
+            enablementChainSinceGeneration: null,
+            disabledPipelineIds: [],
+          }
+        : unreadable();
+    }
+    if (failedPreferencesRecoveries.has(document.key)) return unreadable();
+    try {
+      const parsed: unknown = JSON.parse(raw);
+      if (!isRecord(parsed)) return unreadable();
+      const preferences = readPreferencesEnvelopeRecord(parsed);
+      const generation = documentGeneration(parsed);
+      if (!preferences || generation === null) return unreadable();
+      const normalized = codec.normalize(preferences, 'persisted');
+      const chain = documentEnablementChain(parsed);
+      return {
+        status: 'ok',
+        generation,
+        lastEnablementAwareGeneration: chain.lastEnablementAwareGeneration,
+        enablementChainSinceGeneration: chain.enablementChainSinceGeneration,
+        disabledPipelineIds: disabledPipelineIdsFromValue(normalized),
+      };
+    } catch {
+      return unreadable();
+    }
+  }
+
   async function readStoredPayload(): Promise<StoredPreferencesPayloadRead> {
     const document = resolveDocument();
     if (!(await hasPersistedDocument(document))) return { kind: 'missing' };
@@ -813,10 +973,15 @@ export function createPreferencesRepository<T extends object>(
     onCommitted?: (committed: T) => void,
   ): Promise<PreferencesChange<T>> {
     assertPreferencesWritable(document);
-    const { preferences: existing, generation: storedGeneration } =
-      await readStoredPreferences(document, 'persisted');
+    const stored = await readStoredPreferences(document, 'persisted');
+    const { preferences: existing, generation: storedGeneration } = stored;
     assertPreferencesWritable(document);
-    const patch = await updater(existing);
+    const patch = await updater(existing, {
+      persisted: stored.persisted,
+      generation: stored.generation,
+      lastEnablementAwareGeneration: stored.lastEnablementAwareGeneration,
+      enablementChainSinceGeneration: stored.enablementChainSinceGeneration,
+    });
     if (patch === null) return { previous: existing, next: existing };
     const next = codec.merge(existing, patch, {
       loadError,
@@ -830,7 +995,33 @@ export function createPreferencesRepository<T extends object>(
       refresher,
       storedGeneration,
     );
-    const content = serializePreferencesFile(next, generation);
+    const enablementChanged =
+      disabledPipelineIdsSignature(existing) !==
+      disabledPipelineIdsSignature(next);
+    const generationSkipped =
+      storedGeneration !== null && generation !== storedGeneration + 1;
+    const gapDetected =
+      generationSkipped ||
+      (stored.persisted &&
+        (storedGeneration === null ||
+          stored.lastEnablementAwareGeneration !== storedGeneration ||
+          stored.enablementChainSinceGeneration === null));
+    const enablementChainSinceGeneration =
+      enablementChanged || gapDetected
+        ? generation
+        : stored.persisted
+          ? (stored.enablementChainSinceGeneration ?? generation)
+          : 0;
+    const content = serializePreferencesFile(
+      next,
+      generation,
+      trackEnablementChain
+        ? {
+            lastEnablementAwareGeneration: generation,
+            enablementChainSinceGeneration,
+          }
+        : undefined,
+    );
     const save = (async (): Promise<void> => {
       await writePreferencesGeneration(document, generation);
       try {
@@ -911,6 +1102,7 @@ export function createPreferencesRepository<T extends object>(
     read,
     readServed,
     readAuthority,
+    readEnablementSnapshot,
     hasPersistedState,
     update,
     stampGeneration,

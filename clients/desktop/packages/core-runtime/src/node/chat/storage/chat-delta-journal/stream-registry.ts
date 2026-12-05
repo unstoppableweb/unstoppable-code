@@ -10,7 +10,7 @@ import {
   rm,
   stat,
 } from 'node:fs/promises';
-import { dirname, join } from 'node:path';
+import { dirname, join, relative, sep } from 'node:path';
 import {
   TranscriptStreamCatalogSchema,
   TranscriptStreamDescriptorSchema,
@@ -25,6 +25,18 @@ import {
 } from '@canopy/protocol/canopy-core';
 import type { PersistedToolOutputReference } from '@canopy/agent-transcript/types';
 import { delegationStreamKey } from '../transcript-stream-paths';
+import {
+  chatDelegationFileRecord,
+  chatDelegationStreamRowCodec,
+  chatScopeSealingForTranscriptsRoot,
+  decodeChatScopeRecordText,
+  encodeChatScopeRecordText,
+  isChatScopeRecordRejected,
+  type ChatScopeRecord,
+  type ChatScopeSealing,
+  type ChatTranscriptRowCodec,
+} from '../chat-scope-file-codec';
+import { readCompleteTranscriptRows } from '../chat-transcript-log';
 import { fsyncDirectory } from '../directory-sync';
 import {
   recordChatStorageFileSync,
@@ -107,6 +119,91 @@ export function streamRegistryPaths(
 
 export function streamCatalogPath(root: string): string {
   return join(root, 'delegations', 'stream-catalog.json');
+}
+
+/**
+ * The sealing of the scope whose `transcripts` directory is `root`. A sealed
+ * scope's stream metadata and child logs are sealed (phase 01d3c); every
+ * other scope's bytes are unchanged.
+ */
+export function streamMetadataSealing(root: string): ChatScopeSealing {
+  return chatScopeSealingForTranscriptsRoot(root);
+}
+
+/**
+ * The whole-file record of a stream metadata file at `path` under `root`:
+ * the catalog, a registry or its locator, or a descriptor. Its AAD names the
+ * file's final path under `transcripts`, never a staged copy's. `undefined`
+ * for a scope that is not sealed, whose bytes are stored as they are.
+ */
+function sealedStreamMetadataRecord(
+  root: string,
+  path: string,
+): ChatScopeRecord | undefined {
+  const sealing = streamMetadataSealing(root);
+  if (!sealing.sealed) return undefined;
+  const name = relative(root, path).split(sep).join('/');
+  if (!name.startsWith('delegations/'))
+    return integrity('Stream metadata outside its scope');
+  return chatDelegationFileRecord(sealing, name);
+}
+
+/**
+ * The bytes to store for stream metadata `bytes` at `path`: the bytes
+ * themselves for every other scope, one envelope of them for a sealed scope.
+ * Digests a checkpoint marker pins are over these stored bytes; digests the
+ * catalog pins are over the registry's own bytes.
+ */
+export async function encodeStreamMetadata(
+  root: string,
+  path: string,
+  bytes: Buffer,
+): Promise<Buffer> {
+  const record = sealedStreamMetadataRecord(root, path);
+  return record
+    ? encodeChatScopeRecordText(record, bytes.toString('utf8'))
+    : bytes;
+}
+
+/** The metadata bytes of a file's stored bytes; a sealed one is opened. */
+export async function decodeStreamMetadata(
+  root: string,
+  path: string,
+  stored: Buffer,
+): Promise<Buffer> {
+  const record = sealedStreamMetadataRecord(root, path);
+  if (!record) return stored;
+  try {
+    return Buffer.from(await decodeChatScopeRecordText(record, stored), 'utf8');
+  } catch (error) {
+    if (isChatScopeRecordRejected(error))
+      return integrity('Stream metadata failed to authenticate', error);
+    throw error;
+  }
+}
+
+/** A stream metadata file's bytes, opened for a sealed scope. */
+export async function readStreamMetadata(
+  root: string,
+  path: string,
+): Promise<Buffer> {
+  return decodeStreamMetadata(root, path, await readFile(path));
+}
+
+/**
+ * The row codec of a child stream's log under `root`; `undefined` for a
+ * scope that is not sealed.
+ */
+export function streamLogCodec(
+  root: string,
+  parentChatId: string,
+  streamKey: string,
+): ChatTranscriptRowCodec | undefined {
+  return chatDelegationStreamRowCodec(
+    streamMetadataSealing(root),
+    parentChatId,
+    streamKey,
+  );
 }
 
 export function assertStreamRegistration(
@@ -263,9 +360,12 @@ export function deriveStreamRegistryIndex(
   };
 }
 
-async function optionalRead(path: string): Promise<Buffer | undefined> {
+async function optionalRead(
+  root: string,
+  path: string,
+): Promise<Buffer | undefined> {
   try {
-    return await readFile(path);
+    return await readStreamMetadata(root, path);
   } catch (error) {
     if (
       typeof error === 'object' &&
@@ -291,12 +391,34 @@ export class UnknownTranscriptStreamError extends Error {
   public override readonly name = 'UnknownTranscriptStreamError';
 }
 
-async function streamLogIdentity(path: string): Promise<{
+/**
+ * A child log's length, row count and committed digest. The length counts
+ * stored bytes. The digest is over the stored bytes for every other scope;
+ * for a sealed scope's `codec` it is over each row's JSON and its newline,
+ * which a writer can know before it seals the row, and every row is opened.
+ */
+export async function streamLogIdentity(
+  path: string,
+  codec?: ChatTranscriptRowCodec,
+): Promise<{
   bytes: number;
   sha256: string;
   rows: number;
   terminated: boolean;
 }> {
+  if (codec) {
+    const hash = createHash('sha256');
+    let bytes = 0;
+    let rows = 0;
+    for await (const row of readCompleteTranscriptRows(path, codec)) {
+      hash.update(row.bytes);
+      hash.update('\n');
+      rows += 1;
+      bytes = row.end;
+    }
+    // An incomplete tail fails the read, so every byte is a whole row.
+    return { bytes, sha256: hash.digest('hex'), rows, terminated: true };
+  }
   const handle = await open(path, 'r');
   const hash = createHash('sha256');
   const decoder = new TextDecoder('utf-8', { fatal: true });
@@ -362,7 +484,7 @@ export async function validateStreamTarget(
   if (!entry)
     throw new UnknownTranscriptStreamError('Unknown transcript stream');
   const paths = streamRegistryPaths(root, target.chatId, entry.streamKey);
-  const bytes = await optionalRead(paths.descriptor);
+  const bytes = await optionalRead(root, paths.descriptor);
   if (!bytes) return integrity('Missing known stream descriptor');
   const descriptor = parseStreamDescriptor(bytes);
   let logSize: number;
@@ -387,7 +509,10 @@ export async function validateStreamTarget(
   if (options.deep !== false) {
     let identity: Awaited<ReturnType<typeof streamLogIdentity>>;
     try {
-      identity = await streamLogIdentity(paths.log);
+      identity = await streamLogIdentity(
+        paths.log,
+        streamLogCodec(root, target.chatId, entry.streamKey),
+      );
     } catch (error) {
       return integrity('Invalid stream log', error);
     }
@@ -414,26 +539,31 @@ export async function loadStreamRegistry(
   options: StreamRegistryReadOptions = {},
 ): Promise<ParsedStreamRegistry> {
   const paths = streamRegistryPaths(root, parentChatId, emptyDigest);
-  const bytes = await optionalRead(paths.registry);
+  const bytes = await optionalRead(root, paths.registry);
   if (!bytes) return integrity('Missing known stream registry');
   const registry = parseStreamRegistry(bytes, parentChatId);
   if (options.readOnly) return registry;
   const expected = deriveStreamRegistryIndex(registry);
-  const existing = await optionalRead(paths.index);
   let matches = false;
-  if (existing) {
-    try {
-      matches =
-        JSON.stringify(decodeJson(existing, 'stream locator')) ===
+  try {
+    // The locator is derived, so one that fails to authenticate is rewritten.
+    const existing = await optionalRead(root, paths.index);
+    matches =
+      existing !== undefined &&
+      JSON.stringify(decodeJson(existing, 'stream locator')) ===
         JSON.stringify(expected);
-    } catch {
-      matches = false;
-    }
+  } catch (error) {
+    if (!(error instanceof ChatDeltaJournalIntegrityError)) throw error;
+    matches = false;
   }
   if (!matches)
     await publishStreamMetadata(
       paths.index,
-      Buffer.from(JSON.stringify(expected)),
+      await encodeStreamMetadata(
+        root,
+        paths.index,
+        Buffer.from(JSON.stringify(expected)),
+      ),
     );
   return registry;
 }
@@ -555,7 +685,7 @@ export function encodeStreamCatalog(catalog: TranscriptStreamCatalog): Buffer {
 export async function loadStreamCatalog(
   root: string,
 ): Promise<TranscriptStreamCatalog> {
-  const bytes = await optionalRead(streamCatalogPath(root));
+  const bytes = await optionalRead(root, streamCatalogPath(root));
   if (!bytes) return integrity('Missing stream catalog');
   return parseStreamCatalog(bytes);
 }
@@ -614,7 +744,11 @@ export async function pruneStreamCatalog(
   if (Object.keys(parents).length !== Object.keys(catalog.parents).length)
     await publishStreamMetadata(
       streamCatalogPath(root),
-      Buffer.from(JSON.stringify({ ...catalog, parents })),
+      await encodeStreamMetadata(
+        root,
+        streamCatalogPath(root),
+        Buffer.from(JSON.stringify({ ...catalog, parents })),
+      ),
     );
   let owners: Dirent[];
   try {
@@ -663,7 +797,7 @@ export async function validateStreamClosure(
       integrity('Stream registry disagrees with catalog');
     for (const entry of registry.entries) {
       const paths = streamRegistryPaths(root, parentChatId, entry.streamKey);
-      const descriptorBytes = await optionalRead(paths.descriptor);
+      const descriptorBytes = await optionalRead(root, paths.descriptor);
       let logSize: number;
       try {
         logSize = (await stat(paths.log)).size;
@@ -689,7 +823,10 @@ export async function validateStreamClosure(
       if (options.deep) {
         let identity: Awaited<ReturnType<typeof streamLogIdentity>>;
         try {
-          identity = await streamLogIdentity(paths.log);
+          identity = await streamLogIdentity(
+            paths.log,
+            streamLogCodec(root, parentChatId, entry.streamKey),
+          );
         } catch (error) {
           return integrity('Invalid stream log', error);
         }

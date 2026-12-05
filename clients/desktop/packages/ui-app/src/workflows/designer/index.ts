@@ -28,6 +28,7 @@ export * from './async-answer';
 export * from './step-card-lines';
 export * from './designer-outline';
 export * from './WorkflowDesignerOutline';
+export * from './WorkflowDesignerViewTabs';
 export * from './designer-layout';
 export * from './WorkflowDesignerStepLayout';
 export * from './WorkflowDesignerDrillIn';

@@ -227,7 +227,7 @@ function pipelineAgentActionsExecutionId(
 function getClaudeWorkerAuthRequiredMessage(error: string | null): string {
   return error === 'Claude CLI is not installed.'
     ? error
-    : 'Claude is not authenticated. Sign in from Settings before using Claude Workers.';
+    : 'Claude is not authenticated. Log in from Settings before using Claude Workers.';
 }
 
 interface RuntimeRecord {

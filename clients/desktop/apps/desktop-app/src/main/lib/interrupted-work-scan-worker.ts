@@ -3,6 +3,7 @@ import { join } from 'node:path';
 import { createReadStream, type Dirent } from 'node:fs';
 import { createInterface } from 'node:readline';
 import type { ParentPort } from 'electron';
+import type { InterruptedWorkScanStartMessage } from './interrupted-work-scan-message';
 import {
   installWorktreeRowSource,
   worktreeIdForStorageKey,
@@ -11,6 +12,10 @@ import {
   chatStorageScopeIds,
   readChatStorageDiscoveryIndex,
 } from './chat-storage-discovery';
+import {
+  isSealedChatScope,
+  isSealedChatScopeId,
+} from './chat-scope-file-codec';
 
 export interface InterruptedWorkScan {
   chatScopes: Array<{ projectId: string; worktreeId: string }>;
@@ -29,6 +34,17 @@ const interruptedStatuses = new Set([
 function record(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
+function isInterruptedWorkScanStartMessage(
+  value: unknown,
+): value is InterruptedWorkScanStartMessage {
+  return (
+    record(value) &&
+    Array.isArray(value.roots) &&
+    Array.from(value.roots).every((root) => typeof root === 'string') &&
+    typeof value.executionsDir === 'string' &&
+    typeof value.workflowAssistantChatsDir === 'string'
+  );
+}
 async function directories(path: string, errors: string[]): Promise<Dirent[]> {
   try {
     return await readdir(path, { withFileTypes: true });
@@ -46,10 +62,17 @@ async function exists(path: string): Promise<boolean> {
     return false;
   }
 }
-/** Parse histories only in a worker. Return identities, never transcript contents. */
+/**
+ * Parse histories only in a worker. Return identities, never transcript
+ * contents. A sealed workflow assistant scope, in the
+ * `workflowAssistantChatsDir` main passes, is skipped unread: this worker has
+ * no sealed storage to open it with. If main omits that root, sealed-looking
+ * scope ids are still skipped fail-closed.
+ */
 export async function scanInterruptedWork(
   roots: string[],
   executionsDir: string,
+  workflowAssistantChatsDir?: string,
 ): Promise<InterruptedWorkScan> {
   const result: InterruptedWorkScan = {
     chatScopes: [],
@@ -70,7 +93,12 @@ export async function scanInterruptedWork(
           `Chat storage discovery ${workspace.name}: ${String(error)}`,
         );
       }
+      const sealed = (worktreeId: string): boolean =>
+        workflowAssistantChatsDir === undefined
+          ? isSealedChatScopeId(worktreeId)
+          : isSealedChatScope(dir, worktreeId, workflowAssistantChatsDir);
       for (const worktreeId of Array.from(canonicalScopes)) {
+        if (sealed(worktreeId)) continue;
         let candidate = false;
         try {
           const index = await readChatStorageDiscoveryIndex(dir, worktreeId);
@@ -145,7 +173,7 @@ export async function scanInterruptedWork(
         }
       }
       for (const worktreeId of Array.from(names)) {
-        if (canonicalScopes.has(worktreeId)) continue;
+        if (canonicalScopes.has(worktreeId) || sealed(worktreeId)) continue;
         try {
           let candidate = false;
           try {
@@ -281,16 +309,24 @@ export function installScanWorktreeRowSource(
   });
 }
 const parentPort: ParentPort | undefined = process.parentPort;
-parentPort?.once(
-  'message',
-  (event: { data: { roots: string[]; executionsDir: string } }) => {
-    // The parent sends the workspaces root first; app workspaces have no lists.
-    const [workspacesRoot] = event.data.roots;
-    if (workspacesRoot !== undefined)
-      installScanWorktreeRowSource(workspacesRoot);
-    void scanInterruptedWork(event.data.roots, event.data.executionsDir).then(
-      (result) => parentPort.postMessage({ result }),
-      (error: unknown) => parentPort.postMessage({ error: String(error) }),
-    );
-  },
-);
+parentPort?.once('message', (event: { data: unknown }) => {
+  if (!isInterruptedWorkScanStartMessage(event.data)) {
+    parentPort.postMessage({
+      error:
+        'Invalid interrupted work scan message: expected roots to be a string array and executionsDir and workflowAssistantChatsDir to be strings',
+    });
+    return;
+  }
+  // The parent sends the workspaces root first; app workspaces have no lists.
+  const [workspacesRoot] = event.data.roots;
+  if (workspacesRoot !== undefined)
+    installScanWorktreeRowSource(workspacesRoot);
+  void scanInterruptedWork(
+    event.data.roots,
+    event.data.executionsDir,
+    event.data.workflowAssistantChatsDir,
+  ).then(
+    (result) => parentPort.postMessage({ result }),
+    (error: unknown) => parentPort.postMessage({ error: String(error) }),
+  );
+});

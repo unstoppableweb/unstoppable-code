@@ -291,9 +291,7 @@ export interface BrandWebMarketing {
   legacySiteOrigin: string;
   /**
    * Entity credited in the marketing footer copyright line, rendered as
-   * `Copyright © <year> <copyrightHolder>. All rights reserved.` The year is
-   * always computed at render time, so the brand pack never carries a stale
-   * one.
+   * `© <copyrightHolder>`. The pack never carries a year.
    *
    * OPTIONAL IN `brand.json`; defaults to {@link BrandCore.displayName} when
    * omitted, exactly like {@link BrandCore.shortName}. It is required on this
@@ -433,8 +431,6 @@ export interface BrandCore {
   dictation: {
     /** Binary name without `.exe`, e.g. "somebrand-dictate". */
     binaryName: string;
-    /** macOS bundle id for the dictation helper. */
-    bundleId: string;
     /** Human-readable display name for the dictation helper. */
     displayName: string;
   };
@@ -508,6 +504,12 @@ export interface BrandPackManifestAssets {
   linuxIconDir?: string;
   /** Optional pre-built web icon. Derived from {@link appIconPng} when omitted. */
   webIconPng?: string;
+  /**
+   * Optional browser-tab marks, set together: a flat SVG for a light browser
+   * and one for a dark browser. Without them the tab shows {@link webIconPng}.
+   */
+  faviconLightSvg?: string;
+  faviconDarkSvg?: string;
 }
 
 export interface BrandPackManifestDefaultThemeDefinition {
@@ -589,6 +591,12 @@ export interface WebBrandAssets {
   appIconPngUrl: string;
   /** Public URL for the web icon. */
   webIconPngUrl: string;
+  /**
+   * Public URL of the brand's flat browser-tab mark, when it provides one:
+   * one SVG built from its light and dark favicons that switches with the
+   * browser's color scheme. Browsers without SVG favicons keep the PNG.
+   */
+  faviconSvgUrl?: string;
 }
 
 /** Per-brand shape exported in `.cache/brand/web-brands.ts`. */
@@ -1305,11 +1313,6 @@ export function validateBrandCore(
     );
     pushIf(
       errors,
-      !isNonEmptyString(dictation.bundleId),
-      'dictation.bundleId must be a non-empty string',
-    );
-    pushIf(
-      errors,
       !isNonEmptyString(dictation.displayName),
       'dictation.displayName must be a non-empty string',
     );
@@ -1881,6 +1884,35 @@ export function buildBrandDefaultThemeCss(
     '',
     '  :root:not([data-theme]).dark {',
     buildDisplayP3ThemeDeclarations(theme.dark)
+      .split('\n')
+      .map((line) => `  ${line}`)
+      .join('\n'),
+    '  }',
+    '}',
+  ].join('\n');
+}
+
+/**
+ * Build CSS that gives a part of the page carrying `data-color-scope` the
+ * active brand's Default theme for that mode, as `buildBrandDefaultThemeCss`
+ * does for the document. Without it such a part takes the shared built-in
+ * Default theme, whatever the brand. As there, a named user-selected theme
+ * (`data-theme`) still wins.
+ */
+export function buildBrandColorScopeThemeCss(
+  theme: BrandDefaultThemeDefinition,
+  mode: 'light' | 'dark',
+): string {
+  const selector = `:root:not([data-theme]) [data-color-scope='${mode}']`;
+  const tokens = theme[mode];
+  return [
+    `${selector} {`,
+    buildThemeDeclarations(tokens),
+    '}',
+    '',
+    '@supports (color: color(display-p3 1 1 1)) {',
+    `  ${selector} {`,
+    buildDisplayP3ThemeDeclarations(tokens)
       .split('\n')
       .map((line) => `  ${line}`)
       .join('\n'),

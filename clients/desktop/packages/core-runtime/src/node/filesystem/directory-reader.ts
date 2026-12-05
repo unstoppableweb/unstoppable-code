@@ -239,7 +239,9 @@ export async function readDirectoryEntries(
   }
   signal?.throwIfAborted();
 
-  const classified = await Promise.all(
+  // Every started lookup settles before a failure is thrown, so a caller
+  // that ends on the error leaves no lookup running behind it.
+  const classified = await Promise.allSettled(
     entries.map((entry) =>
       classifyDirent(
         root,
@@ -250,8 +252,16 @@ export async function readDirectoryEntries(
       ),
     ),
   );
-  return classified.filter((entry): entry is DirectoryEntryData =>
-    Boolean(entry),
+  const failed = classified.find(
+    (outcome): outcome is PromiseRejectedResult =>
+      outcome.status === 'rejected',
+  );
+  if (failed)
+    throw failed.reason instanceof Error
+      ? failed.reason
+      : new Error(String(failed.reason));
+  return classified.flatMap((outcome) =>
+    outcome.status === 'fulfilled' && outcome.value ? [outcome.value] : [],
   );
 }
 

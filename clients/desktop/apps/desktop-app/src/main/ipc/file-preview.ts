@@ -10,7 +10,10 @@ import { basename, extname, isAbsolute, join, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { nativeImage, shell, type IpcMainInvokeEvent } from 'electron';
 import { IPC_CHANNELS } from '@canopy/desktop-shared/types';
-import { SHARED_CONTAINER_VIEWER_PROJECT_ID } from '@canopy/desktop-shared/types';
+import {
+  PIPELINE_EDITOR_PROJECT_ID,
+  SHARED_CONTAINER_VIEWER_PROJECT_ID,
+} from '@canopy/desktop-shared/types';
 import type {
   FileDocumentBytesRequest,
   FileDocumentBytesResponse,
@@ -25,6 +28,8 @@ import type {
   SaveFileContentResponse,
   ShowFilesWorkspaceTarget,
   ShowInFinderRequest,
+  WorkflowAttachmentPreviewRequest,
+  WorkflowAttachmentPreviewResponse,
 } from '@canopy/desktop-shared/types';
 import { getCodexRuntimeService } from '../codex/runtime-service';
 import { getFileBrowserRoots } from '../lib/file-browser-roots';
@@ -41,6 +46,12 @@ import {
   getWorkspaceWorktreeRepoDir,
 } from '../lib/paths';
 import { resolveWorktreeCwd } from '../lib/resolve-worktree';
+import {
+  assertWorkflowDataPathReadable,
+  isWorkflowChatScope,
+  WorkflowChatScopeAccessError,
+} from '../pipeline-editor/workflow-scope-access';
+import { isDaemonRoutableWindowSender } from '../canopy-runtime/daemon-routable-caller';
 import { validateAbsolutePath, validateId } from '../lib/validation';
 import {
   assertPathOutsideSharedContainerReplicas,
@@ -663,6 +674,7 @@ function rethrowLegacyFileReadError(error: unknown): never {
 
 type FilePreviewDispatcher = Pick<
   DesktopCanopyDispatcher,
+  | 'query'
   | 'queryFileContentForLegacyIpc'
   | 'queryLinkResolveForLegacyIpc'
   | 'saveTextFileForLegacyIpc'
@@ -773,6 +785,7 @@ async function viewedFilePath(request: {
 }
 
 function withSecretSafeView<
+  Event,
   Request extends {
     absolutePath: string;
     workspaceTarget?: { projectId: string; worktreeId: string };
@@ -780,8 +793,8 @@ function withSecretSafeView<
   },
   Response extends { kind: string; content: string; truncated?: boolean },
 >(
-  handler: (event: IpcMainInvokeEvent, request: Request) => Promise<Response>,
-): (event: IpcMainInvokeEvent, request: Request) => Promise<Response> {
+  handler: (event: Event, request: Request) => Promise<Response>,
+): (event: Event, request: Request) => Promise<Response> {
   return async (event, request) => {
     const response = await handler(event, request);
     if (!response.content) return response;
@@ -808,6 +821,76 @@ function withSecretSafeView<
       ? response
       : { ...response, content: text };
   };
+}
+
+/**
+ * The `file:read-preview` result for an absolute path, with agent secret
+ * values redacted or the view withheld.
+ */
+export function readFilePreview(
+  request: FilePreviewRequest,
+): Promise<FilePreviewResponse> {
+  return withSecretSafeView(readAbsoluteFilePreview)(null, request);
+}
+
+async function readAbsoluteFilePreview(
+  _event: unknown,
+  request: FilePreviewRequest,
+): Promise<FilePreviewResponse> {
+  if (
+    !request ||
+    typeof request.absolutePath !== 'string' ||
+    !isAbsolute(request.absolutePath)
+  )
+    throw classifyError(
+      new Error('Invalid absolutePath: must be an absolute path'),
+      'input.not_accepted',
+    );
+  // CAN-8244 phase 01f2: workflow assistant storage is not previewed,
+  // except a provider home for its scope's pinned owner.
+  await assertWorkflowDataPathReadable(
+    await realpath(request.absolutePath).catch(() => request.absolutePath),
+  );
+  const fileStat = await stat(request.absolutePath).catch(
+    classifyPreviewReadFailure,
+  );
+  const sizeBytes = fileStat.size;
+  const modifiedAtMs = fileStat.mtimeMs;
+  const filename = basename(request.absolutePath);
+  if (
+    request.videoFrame === true &&
+    VIDEO_EXTENSIONS.has(extname(request.absolutePath).toLowerCase())
+  ) {
+    return readVideoFrame(
+      request.absolutePath,
+      filename,
+      sizeBytes,
+      modifiedAtMs,
+    );
+  }
+  const kind = classifyExtension(request.absolutePath);
+
+  if (kind === 'unsupported') {
+    return buildUnsupportedResponse(filename, sizeBytes, modifiedAtMs);
+  }
+
+  if (kind === 'image') {
+    return readImageContent(
+      request.absolutePath,
+      filename,
+      sizeBytes,
+      modifiedAtMs,
+    ).catch(classifyPreviewReadFailure);
+  }
+
+  return readTextContent(
+    request.absolutePath,
+    filename,
+    sizeBytes,
+    modifiedAtMs,
+    kind,
+    MAX_PREVIEW_TEXT_BYTES,
+  ).catch(classifyPreviewReadFailure);
 }
 
 export function registerFilePreviewHandlers(
@@ -847,62 +930,55 @@ export function registerFilePreviewHandlers(
 
   registerIpcHandler(
     IPC_CHANNELS.fileReadPreview,
-    withSecretSafeView(
-      async (
-        _event,
-        request: FilePreviewRequest,
-      ): Promise<FilePreviewResponse> => {
-        if (
-          !request ||
-          typeof request.absolutePath !== 'string' ||
-          !isAbsolute(request.absolutePath)
-        )
-          throw classifyError(
-            new Error('Invalid absolutePath: must be an absolute path'),
-            'input.not_accepted',
-          );
-        const fileStat = await stat(request.absolutePath).catch(
-          classifyPreviewReadFailure,
+    async (
+      event,
+      request: FilePreviewRequest | WorkflowAttachmentPreviewRequest,
+    ): Promise<FilePreviewResponse | WorkflowAttachmentPreviewResponse> => {
+      const target = request?.workflowAttachment;
+      if (target === undefined) return readFilePreview(request);
+      const caller = resolveCaller(event);
+      if (
+        !isDaemonRoutableWindowSender(caller, event.sender.id) ||
+        !target ||
+        !isWorkflowChatScope(PIPELINE_EDITOR_PROJECT_ID, target.worktreeId)
+      )
+        throw new WorkflowChatScopeAccessError();
+      try {
+        const result = await dispatcher.query(
+          'core.chat.attachmentPreview.read',
+          {
+            scope: {
+              workspaceId: PIPELINE_EDITOR_PROJECT_ID,
+              worktreeId: target.worktreeId,
+              chatId: target.chatId,
+            },
+            messageId: target.messageId,
+            path: request.absolutePath,
+          },
+          { caller },
         );
-        const sizeBytes = fileStat.size;
-        const modifiedAtMs = fileStat.mtimeMs;
-        const filename = basename(request.absolutePath);
+        return {
+          kind: 'image',
+          content: `data:${result.mediaType};base64,${result.data}`,
+          filename: '',
+          sizeBytes: result.byteLength,
+          truncated: false,
+          modifiedAtMs: 0,
+        };
+      } catch (error) {
+        if (!(error instanceof CanopyOperationError)) throw error;
+        const { code, kind, retry } = error.payload;
         if (
-          request.videoFrame === true &&
-          VIDEO_EXTENSIONS.has(extname(request.absolutePath).toLowerCase())
+          code === 'core.chat.attachmentPreview.read.unsupportedType' ||
+          code === 'core.chat.attachmentPreview.read.tooLarge'
         ) {
-          return readVideoFrame(
-            request.absolutePath,
-            filename,
-            sizeBytes,
-            modifiedAtMs,
-          );
+          return { kind: 'unsupported' };
         }
-        const kind = classifyExtension(request.absolutePath);
-
-        if (kind === 'unsupported') {
-          return buildUnsupportedResponse(filename, sizeBytes, modifiedAtMs);
-        }
-
-        if (kind === 'image') {
-          return readImageContent(
-            request.absolutePath,
-            filename,
-            sizeBytes,
-            modifiedAtMs,
-          ).catch(classifyPreviewReadFailure);
-        }
-
-        return readTextContent(
-          request.absolutePath,
-          filename,
-          sizeBytes,
-          modifiedAtMs,
-          kind,
-          MAX_PREVIEW_TEXT_BYTES,
-        ).catch(classifyPreviewReadFailure);
-      },
-    ),
+        if (kind === 'unavailable' && retry.kind === 'same_request')
+          return { kind: 'busy' };
+        throw error;
+      }
+    },
   );
 
   registerIpcHandler(
@@ -1060,6 +1136,11 @@ export function registerFilePreviewHandlers(
             fileHandle = opened.fileHandle;
             fileStat = opened.fileStat;
           } else {
+            // CAN-8244 phase 01f2: workflow assistant storage is not read,
+            // except a provider home for its scope's pinned owner.
+            await assertWorkflowDataPathReadable(
+              await realpath(absolutePath).catch(() => absolutePath),
+            );
             fileStat = await stat(absolutePath);
           }
         } catch (error) {

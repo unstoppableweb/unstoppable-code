@@ -447,7 +447,7 @@ function codexTurnFailure(options: {
       modelRejected,
       error: {
         code: 'auth_required',
-        message: `Sign in to the provider again${message ? `: ${message}` : '.'}${partial}`,
+        message: `Log in to the provider again${message ? `: ${message}` : '.'}${partial}`,
         retryable: false,
       },
     };

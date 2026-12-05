@@ -516,8 +516,8 @@ export function WorkersPage(): JSX.Element {
           />
           {alreadyCompletedNotice && (
             <Surface
-              variant="card"
-              size="small"
+              variant="base"
+              corner="8"
               className="self-start inline-block"
             >
               <p

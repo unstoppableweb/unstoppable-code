@@ -7,7 +7,6 @@ import { getPcmWorkletModuleUrl } from './pcm-worklet';
 import { openRendererMicrophoneStream } from './renderer-microphone-access';
 import {
   VoiceMicrophoneError,
-  VoiceSpeechPermissionError,
   VoiceUnsupportedError,
   type VoiceMicrophoneFailureReason,
   type VoiceProviderHandlers,
@@ -24,13 +23,6 @@ let idCounter = 0;
 function nextSessionId(): string {
   idCounter += 1;
   return `voice-${Date.now()}-${idCounter}`;
-}
-
-function isSpeechRecognitionDenied(access: VoiceSystemAccessResponse): boolean {
-  return (
-    access.speechRecognition === 'denied' ||
-    access.speechRecognition === 'restricted'
-  );
 }
 
 /**
@@ -127,10 +119,6 @@ export class AppleSpeechBridgeProvider implements VoiceTranscriptionProvider {
       await this.disposeResources();
       throw new VoiceMicrophoneError(microphoneFailure);
     }
-    if (isSpeechRecognitionDenied(access)) {
-      await this.disposeResources();
-      throw new VoiceSpeechPermissionError();
-    }
 
     const stream = await openRendererMicrophoneStream();
     if (generation !== this.startGeneration) {
@@ -185,7 +173,7 @@ export class AppleSpeechBridgeProvider implements VoiceTranscriptionProvider {
         error instanceof Error ? error : new Error(String(error));
       await this.disposeResources();
       if (generation !== this.startGeneration) throw original;
-      // Main probes again before it spawns the helper, so a model removed
+      // Main checks again before it starts the take, so a model removed
       // since the check above fails here with a plain message. Read support
       // once more to tell the caller why; a failed read changes nothing.
       let reread: VoiceIsSupportedResponse;
@@ -213,7 +201,7 @@ export class AppleSpeechBridgeProvider implements VoiceTranscriptionProvider {
       return;
     }
 
-    // From this point the main-process Swift helper is alive. If the audio
+    // From this point main has a take running. If the audio
     // pipeline setup below throws, we must tell main to kill it so the next
     // click of the mic does not hit `Voice session already active`.
     try {
@@ -232,7 +220,7 @@ export class AppleSpeechBridgeProvider implements VoiceTranscriptionProvider {
         if (!this.active || !this.sessionId) return;
         handlers.onLevel?.(pcm16Level(evt.data));
         // We intentionally fire-and-forget this IPC — backpressure here would
-        // drop audio frames, and the Swift helper tolerates bursty writes.
+        // drop audio frames, and the speech engine tolerates bursty writes.
         void voiceApi.pushAudio({
           sessionId: this.sessionId,
           pcm: evt.data,
@@ -254,20 +242,20 @@ export class AppleSpeechBridgeProvider implements VoiceTranscriptionProvider {
   }
 
   async stop(): Promise<void> {
-    // Invalidate any in-flight start() so it bails before spawning the helper.
+    // Invalidate any in-flight start() so it bails before main starts a take.
     this.startGeneration += 1;
     if (!this.sessionId || !this.active) return;
     const voiceApi = window.api.voice;
     if (voiceApi) {
       await voiceApi.stop({ sessionId: this.sessionId });
     }
-    // Keep resources alive until the helper emits `stopped` / `final` so the
+    // Keep resources alive until main emits `stopped` / `final` so the
     // final transcript can still flow through. The main-process voice service
     // will emit one of those events, and our handler disposes the stream.
   }
 
   async cancel(): Promise<void> {
-    // Invalidate any in-flight start() so it bails before spawning the helper.
+    // Invalidate any in-flight start() so it bails before main starts a take.
     this.startGeneration += 1;
     if (!this.sessionId) {
       await this.disposeResources();

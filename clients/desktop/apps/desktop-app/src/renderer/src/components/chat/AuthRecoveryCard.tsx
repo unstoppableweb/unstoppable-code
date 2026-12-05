@@ -77,7 +77,7 @@ const FAILURE_COPY: Record<AuthFailureClass, AuthRecoveryCopy> = {
   misconfigured: { before: '', after: " isn't set up yet." },
   unsupported_auth_method: {
     before: '',
-    after: " uses a sign-in method this app doesn't support.",
+    after: " uses a login method this app doesn't support.",
   },
 };
 
@@ -486,7 +486,7 @@ const AuthRecoveryRow = memo(function AuthRecoveryRow({
       recovery.authorizationUrl !== null ? (
         <div className="flex items-center gap-2">
           <span className="shrink-0 fg-secondary">
-            Finish signing in, then leave this open:
+            Finish logging in, then leave this open:
           </span>
           <Button
             variant="link"
@@ -505,8 +505,8 @@ const AuthRecoveryRow = memo(function AuthRecoveryRow({
           <CopyButton
             value={recovery.authorizationUrl}
             dataTestId="auth-recovery-copy-url"
-            ariaLabel="Copy sign-in link"
-            title="Copy sign-in link"
+            ariaLabel="Copy login link"
+            title="Copy login link"
           />
         </div>
       ) : null}
@@ -516,7 +516,7 @@ const AuthRecoveryRow = memo(function AuthRecoveryRow({
           className="min-w-0 break-words fg-secondary"
         >
           {recovery.timedOut
-            ? 'Still not connected. Switch to your browser to finish signing in, then try again.'
+            ? 'Still not connected. Switch to your browser to finish logging in, then try again.'
             : `Couldn't reconnect ${failure.displayName}.`}
         </p>
       ) : null}
@@ -598,7 +598,7 @@ export const AuthRecoveryCard = memo(function AuthRecoveryCard({
           data-testid="paired-auth-recovery-notice"
           data-blocker-count={rows.length}
           data-chat-notice=""
-          title="Sign in on the paired computer"
+          title="Log in on the paired computer"
         >
           <div className="flex flex-col gap-1">
             {rows.map((row) => (
@@ -614,7 +614,7 @@ export const AuthRecoveryCard = memo(function AuthRecoveryCard({
                 />
                 <span className="min-w-0 flex-1 break-words">
                   <strong className="font-medium">{row.displayName}</strong>
-                  {' needs sign-in on the paired computer.'}
+                  {' needs login on the paired computer.'}
                 </span>
               </div>
             ))}

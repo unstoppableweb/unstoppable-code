@@ -236,8 +236,8 @@ export function PipelineRunPauseForm({
     // question and its fields stay readable; the fields scroll past the cap.
     <div className="flex max-h-[40vh] shrink-0 flex-col">
       <Surface
-        variant="group"
-        size="small"
+        variant="subtle"
+        corner="8"
         padding="compact"
         className="flex min-h-0 flex-col"
         data-testid="pipeline-run-pause-form"

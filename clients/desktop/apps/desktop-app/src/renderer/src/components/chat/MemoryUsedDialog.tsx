@@ -361,7 +361,7 @@ function MemoryUsedDialogImpl({
             key={`${fact.factId ?? fact.sourceTurnIds.join(':')}:${index}`}
             as="section"
             gap="inline"
-            variant="group"
+            variant="subtle"
             padding="compact"
           >
             <p

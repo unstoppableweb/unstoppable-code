@@ -8,7 +8,7 @@ import {
 import type { PersistedChatTab } from '@canopy/desktop-shared/types';
 import type { PersistedChatMessage } from '@canopy/desktop-shared/types';
 import { iterateAsync } from './cooperative-json';
-import { mkdir, mkdtemp, readdir, rm, stat } from 'node:fs/promises';
+import { lstat, mkdir, mkdtemp, readdir, rm, stat } from 'node:fs/promises';
 import { join, dirname, basename } from 'node:path';
 import type {
   ArchivedChatsFile,
@@ -680,6 +680,52 @@ function transcriptArray(
 }
 
 /** Caller owns scope admission for the duration; no v1 snapshot is rewritten. */
+/** Thrown when a sealed scope's root holds a legacy chat file. */
+export class SealedChatScopeLegacyFileError extends Error {
+  override readonly name = 'SealedChatScopeLegacyFileError';
+}
+
+async function assertNoLegacyChatFiles(
+  paths: LegacyChatScopePaths,
+): Promise<void> {
+  for (const path of [paths.tabs, paths.archives, paths.journal].flatMap(
+    (primary) => [primary, `${primary}.bak`],
+  )) {
+    try {
+      await lstat(path);
+    } catch (error) {
+      if (isErrnoException(error) && error.code === 'ENOENT') continue;
+      throw error;
+    }
+    throw new SealedChatScopeLegacyFileError(
+      'A workflow assistant chat scope has an unexpected legacy chat file',
+    );
+  }
+}
+
+/** A sealed scope's first version 2 state: no chats, nothing consumed. */
+function emptySealedScopeSource(): ChatMigrationSource {
+  const tabs = createEmptyChatTabsFile();
+  return {
+    revision: 0,
+    index: {
+      activeTabId: tabs.activeTabId,
+      runtimeByChatId: {},
+    },
+    recovery: {
+      receipts: [],
+      mutationIds: [],
+      removedTabIds: [],
+      removedArchiveEntryIds: [],
+      removedMessageIds: [],
+    },
+    // Nothing was consumed, so legacy cleanup never treats a file it finds
+    // later as migrated.
+    consumedSources: [],
+    chats: (async function* (): AsyncGenerator<ChatMigrationEntry> {})(),
+  };
+}
+
 export async function migrateLegacyChatScope(
   store: ChatStorageV2,
   paths: LegacyChatScopePaths,
@@ -688,9 +734,17 @@ export async function migrateLegacyChatScope(
   let scratch: string | undefined;
   let input: LegacyChatInput | undefined;
   let revisionGapRecovery: LegacyChatRevisionGapRecovery | undefined;
+  // A sealed scope has no legacy history: no build ever wrote one for it, so
+  // any legacy file in its root was planted, and sealing it would vouch for
+  // unauthenticated text. Such a scope starts empty or fails closed.
+  if (store.sealing.sealed) await assertNoLegacyChatFiles(paths);
   try {
     await store.migrate(
       async () => {
+        if (store.sealing.sealed) {
+          await assertNoLegacyChatFiles(paths);
+          return emptySealedScopeSource();
+        }
         await mkdir(dirname(dirname(paths.tabs)), { recursive: true });
         scratch = await mkdtemp(
           join(dirname(dirname(paths.tabs)), '.chat-migration-'),

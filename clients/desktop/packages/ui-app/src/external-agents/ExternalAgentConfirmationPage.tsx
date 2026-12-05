@@ -353,7 +353,11 @@ function ExactRequest({
             The exact request is no longer kept.
           </p>
         ) : (
-          <Surface variant="inset" className="max-w-full overflow-hidden">
+          <Surface
+            variant="sunken"
+            corner="8"
+            className="max-w-full overflow-hidden"
+          >
             <CodeBlock
               variant="document"
               size="xs"

@@ -24,7 +24,7 @@ import type {
 } from '@canopy/protocol/models';
 import type { BuildModelCatalogOptionInput } from '../types/model-catalog';
 import { getModelFamilyMetadata } from '../model-config';
-import { matchAiGatewayPreset } from '@canopy/protocol/model-gateway/presets';
+import { resolveAiGatewayPreset } from '@canopy/protocol/model-gateway/presets';
 import { getManagedModelVendor } from './managed-model-vendor';
 import {
   getCanonicalPickerModel,
@@ -136,7 +136,7 @@ function gatewayFundingField(
   const entry = resolveGatewayModelEntry(id);
   if (entry?.origin !== 'org-gateway') return {};
   // CAN-6444: which preset gateway serves it, for the picker's gateway tab.
-  const presetId = matchAiGatewayPreset(entry.baseUrl)?.id;
+  const presetId = resolveAiGatewayPreset(entry.baseUrl, entry.gatewayKind)?.id;
   return {
     funding: 'org-gateway',
     ...(presetId ? { gatewayPresetId: presetId } : {}),

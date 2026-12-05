@@ -7,11 +7,13 @@ import {
 } from '@canopy/core-runtime';
 import { recordScriptWriteRoute } from '@canopy/desktop-shared/node/work-counters';
 import type {
+  CanopyCallerDescriptor,
   WorkerScriptExecutionClearParams,
   WorkerScriptExecutionClearResult,
 } from '@canopy/protocol/canopy-core';
 import type { ElectronDaemonClient } from '../canopy-runtime/electron-daemon-host';
 import { getElectronDaemonHealth } from '../canopy-runtime/electron-daemon-health';
+import { isDaemonRoutableCaller } from '../canopy-runtime/daemon-routable-caller';
 
 /**
  * Electron main's clear of a finished script run on the daemon (CAN-7663).
@@ -73,13 +75,20 @@ export function forwardedClearKey(
     .digest('hex');
 }
 
-/** One run's clear: the daemon's answer on a selected host, else `inProcess`. */
+/**
+ * One run's clear: the daemon's answer for a window of main's own renderer on
+ * a selected host, else `inProcess`.
+ */
 export async function clearScriptRunInDaemon(
   params: WorkerScriptExecutionClearParams,
+  caller: CanopyCallerDescriptor,
   idempotencyKey: string,
   inProcess: () => Promise<WorkerScriptExecutionClearResult>,
 ): Promise<WorkerScriptExecutionClearResult> {
-  if (!selectDaemonScriptWrite(params.scope)) {
+  if (
+    !isDaemonRoutableCaller(caller) ||
+    !selectDaemonScriptWrite(params.scope)
+  ) {
     recordScriptWriteRoute('clear', 'direct');
     return inProcess();
   }

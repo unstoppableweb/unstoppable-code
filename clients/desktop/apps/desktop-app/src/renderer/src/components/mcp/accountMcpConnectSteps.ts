@@ -160,7 +160,7 @@ export function mcpAlreadyConnectedMessage(serverName: string): string {
 
 /** A finished Connect on a server without sign-in; never claims it connected. */
 export function mcpNoSignInNeededMessage(serverName: string): string {
-  return `${serverName} doesn't need sign-in.`;
+  return `${serverName} doesn't need login.`;
 }
 
 /** How to answer `client_credentials_required`. */

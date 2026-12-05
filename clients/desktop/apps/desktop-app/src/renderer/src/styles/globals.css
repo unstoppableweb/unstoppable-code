@@ -2076,3 +2076,46 @@ tr:has(td[data-review-selected]) td:first-child {
     transition-duration: 0ms !important;
   }
 }
+
+/* Work card stack (CAN-9061): work cards a Bot started back to back read as
+ * one stack: one width, one left edge, joined edges, a single hairline
+ * between them, and rounded corners only at the stack's outer ends. Which
+ * cards join is decided once, from the ordered transcript rows, by
+ * `workCardStackSlots` in `work-card-stack.ts`. Each card slot
+ * (`data-chat-work-card`) carries its answer, and these rules read only the
+ * slot's own attributes, so a stack looks the same however its rows are
+ * wrapped:
+ *   data-work-card-stack: single | first | middle | last
+ *   data-work-card-seam: the gap above a joined card, `block` inside one
+ *     row (the column's gap-1) or `row` between rows (the transcript's gap-2)
+ *   data-work-card-shared-width: the stack spans rows; its rows hold only
+ *     stacked cards, so the one width widens nothing else
+ * A lone card keeps its own shape and width. The cards' inset ring lets the
+ * next card overlap the last by one hairline. The web transcript does not
+ * mount WorkCard yet; move these rules beside the shared component when it
+ * does. */
+[data-chat-work-card][data-work-card-stack='first'] [data-work-card-status],
+[data-chat-work-card][data-work-card-stack='middle'] [data-work-card-status] {
+  border-bottom-left-radius: 0;
+  border-bottom-right-radius: 0;
+}
+[data-chat-work-card][data-work-card-stack='middle'] [data-work-card-status],
+[data-chat-work-card][data-work-card-stack='last'] [data-work-card-status] {
+  border-top-left-radius: 0;
+  border-top-right-radius: 0;
+}
+[data-chat-work-card][data-work-card-shared-width] [data-work-card-status] {
+  width: 36rem;
+  max-width: 100%;
+}
+[data-chat-work-card][data-work-card-stack='middle'] [data-work-card-item],
+[data-chat-work-card][data-work-card-stack='last'] [data-work-card-item] {
+  padding-top: 0;
+}
+/* Pull a joined card up over the gap above it so the two touch. */
+[data-chat-work-card][data-work-card-seam='block'] {
+  margin-top: calc(-0.25rem - var(--border-hairline));
+}
+[data-chat-work-card][data-work-card-seam='row'] {
+  margin-top: calc(-0.5rem - var(--border-hairline));
+}

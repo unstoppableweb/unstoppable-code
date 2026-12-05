@@ -46,11 +46,11 @@ export function AccountProxySignInAgainButton({
             .catch((caught: unknown) => {
               const appError = toAppError(resolveClientAppError(caught));
               if (appError)
-                setFailure(inlineFailure(appError, "Couldn't start sign-in."));
+                setFailure(inlineFailure(appError, "Couldn't start login."));
             });
         }}
       >
-        {waiting ? 'Finishing sign-in…' : 'Sign in'}
+        {waiting ? 'Finishing login…' : 'Log in'}
       </Button>
       {failure ? (
         <DesktopErrorBanner

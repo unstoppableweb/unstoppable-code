@@ -270,7 +270,7 @@ export function PauseInputPanel({
     : '';
 
   return (
-    <Surface variant="group" padding="default" data-testid="pause-input-panel">
+    <Surface variant="subtle" padding="default" data-testid="pause-input-panel">
       <Stack gap="group">
         <Stack gap="item">
           <Stack gap="group">

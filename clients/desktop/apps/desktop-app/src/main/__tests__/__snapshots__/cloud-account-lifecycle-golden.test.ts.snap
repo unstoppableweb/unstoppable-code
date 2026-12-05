@@ -1229,7 +1229,7 @@ exports[`guest accounts mints a guest and protects it from disconnect and manual
       "account": null,
       "authenticated": false,
       "capabilities": [],
-      "error": "A manual API key cannot replace a guest session. Sign in with your browser to keep your guest work.",
+      "error": "A manual API key cannot replace a guest session. Log in with your browser to keep your guest work.",
       "missingCapabilities": [
         "pipelines-crud-v1",
         "account-v1",

@@ -11,6 +11,7 @@ import {
 import { Button } from '../../primitives/Button';
 import { ChatComposerShell } from '../ChatComposerShell';
 import { Stack } from '../../primitives/Stack';
+import { CHAT_META_TEXT_CLASS } from '../../primitives/control-button-shared';
 
 // The desktop composer's editable text (ui-rich composer density), on a
 // plain textarea: no native ring or resize grip, growing with its content.
@@ -70,9 +71,7 @@ export function MessageEditCard({
       <ChatComposerShell dataTestId="message-edit-card">
         <div className="px-4 pt-3.5 pb-1.5">
           <Stack gap="tight">
-            {label ? (
-              <div className="text-3xs fg-secondary">{label}</div>
-            ) : null}
+            {label ? <div className={CHAT_META_TEXT_CLASS}>{label}</div> : null}
             <textarea
               ref={(element): void => {
                 textarea.current = element;

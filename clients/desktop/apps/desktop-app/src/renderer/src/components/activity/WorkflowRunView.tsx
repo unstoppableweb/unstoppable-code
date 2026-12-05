@@ -139,7 +139,7 @@ function WorkflowAgentBlock({
       subBlocks={
         <>
           {agent.promptPreview && (
-            <Surface variant="group" size="small">
+            <Surface variant="subtle" corner="8">
               <div className="flex flex-col px-2.5 py-1.5 gap-1">
                 <div className="text-3xs font-medium fg-secondary/80">
                   Prompt
@@ -277,7 +277,7 @@ export function WorkflowRunView({
       {run.result && (
         <Stack gap="tight">
           <div className="text-xs font-medium fg-secondary">Result</div>
-          <Surface variant="inset" className="max-w-none">
+          <Surface variant="sunken" corner="8" className="max-w-none">
             <div
               className={`prose prose-sm dark:prose-invert break-words px-3 py-2 ${POSTHOG_REPLAY_BLOCK_CLASS}`}
             >

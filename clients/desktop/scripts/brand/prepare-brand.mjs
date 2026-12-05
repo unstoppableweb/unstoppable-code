@@ -216,6 +216,26 @@ function materializeCurrentIndirection(brandId) {
   );
 }
 
+/**
+ * One browser-tab mark from the brand's light and dark favicon SVGs (both
+ * already held to the logo SVG safety rules). Browsers ignore `media` on
+ * icon links, so the switch lives inside the SVG: each mark is nested whole
+ * and a fixed rule written here, never brand-supplied CSS, shows the one for
+ * the browser's color scheme.
+ */
+function combineFaviconSvgs(lightSvg, darkSvg) {
+  const nest = (svg, className) =>
+    svg.trim().replace(/^<svg\b/, `<svg class="${className}"`);
+  return [
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">',
+    '<style>.d{display:none}@media (prefers-color-scheme: dark){.l{display:none}.d{display:inline}}</style>',
+    nest(lightSvg, 'l'),
+    nest(darkSvg, 'd'),
+    '</svg>',
+    '',
+  ].join('\n');
+}
+
 function pruneStaleBrandCacheDirs(validBrandIds) {
   if (!existsSync(brandCacheRoot)) return;
 

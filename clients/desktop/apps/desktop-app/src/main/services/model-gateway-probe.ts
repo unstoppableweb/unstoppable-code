@@ -1,16 +1,21 @@
 import { normalizeModelGatewayBaseUrl } from '@canopy/protocol/canopy-server';
 import {
-  gatewayDiscoveryHeaders,
+  gatewayDiscoveryFailureStatus,
+  gatewayDiscoveryRequest,
   MODEL_GATEWAY_DISCOVERY_MAX_BYTES,
   parseGatewayModelList,
   type AiGatewayConnectionResult,
 } from '@canopy/protocol/model-gateway/discovery';
+import type { AiGatewayKind } from '@canopy/protocol/model-gateway/presets';
 import { getMockLlmOrigin } from '../lib/e2e-mock-control-plane';
+import { ibmBobDesktopUserAgent } from '../lib/ibm-bob-client';
 
 /** Main's existing compatibility transport supports private/VPN HTTPS gateways. */
 export async function probeModelGateway(input: {
   baseUrl: string;
   apiKey: string;
+  /** The preset chosen in setup; a custom Bob URL needs it. */
+  kind?: AiGatewayKind;
   signal?: AbortSignal;
 }): Promise<AiGatewayConnectionResult> {
   const baseUrl = normalizeModelGatewayBaseUrl(input.baseUrl);
@@ -20,24 +25,28 @@ export async function probeModelGateway(input: {
     ? AbortSignal.any([input.signal, AbortSignal.timeout(10_000)])
     : AbortSignal.timeout(10_000);
   try {
-    const requestBaseUrl = getMockLlmOrigin() ?? baseUrl;
-    const response = await fetch(
-      `${requestBaseUrl.replace(/\/+$/, '')}/v1/models`,
-      {
-        method: 'GET',
-        redirect: 'error',
-        signal,
-        // Keyed on the real base URL, not the e2e mock origin.
-        headers: gatewayDiscoveryHeaders(baseUrl, input.apiKey.trim()),
-      },
-    );
-    if (response.status === 401 || response.status === 403) {
-      await response.body?.cancel();
-      return { status: 'unauthorized' };
-    }
+    // Keyed on the real base URL, not the e2e mock origin.
+    const discovery = gatewayDiscoveryRequest(baseUrl, input.apiKey.trim(), {
+      kind: input.kind,
+      requestBaseUrl: getMockLlmOrigin() ?? baseUrl,
+      userAgent: ibmBobDesktopUserAgent(),
+    });
+    const response = await fetch(discovery.url, {
+      method: 'GET',
+      redirect: 'error',
+      signal,
+      headers: discovery.headers,
+    });
     if (!response.ok) {
       await response.body?.cancel();
-      return { status: 'unreachable' };
+      return {
+        status: gatewayDiscoveryFailureStatus(
+          baseUrl,
+          input.kind,
+          response.status,
+          response.headers.get('content-type'),
+        ),
+      };
     }
     if (
       Number(response.headers.get('content-length')) >

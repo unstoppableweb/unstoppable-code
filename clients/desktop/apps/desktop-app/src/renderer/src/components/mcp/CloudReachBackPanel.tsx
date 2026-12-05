@@ -26,7 +26,7 @@ const RESULT_MESSAGES: Record<
   string
 > = {
   disabled: 'Cloud chats are off on this computer.',
-  signed_out: 'Sign in to let cloud chats use this server.',
+  signed_out: 'Log in to let cloud chats use this server.',
   rejected: 'This server can’t be allowed in cloud chats.',
   failed: 'This change didn’t go through. Try again.',
 };

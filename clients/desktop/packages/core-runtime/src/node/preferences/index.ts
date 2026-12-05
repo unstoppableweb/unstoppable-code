@@ -13,6 +13,7 @@ export type {
 export type {
   StoredPreferencesPayloadRead,
   PreferencesChange,
+  PreferencesUpdateContext,
   PreferencesUpdater,
   PreferencesAuthorityRead,
   PreferencesGenerationStamp,
@@ -21,6 +22,14 @@ export type {
   PreferencesRepository,
 } from './repository';
 export { createPreferencesRepository } from './repository';
+export {
+  documentEnablementChain,
+  expectedEnablementGenerationFromSnapshot,
+  isPreferencesEnablementChainUnbroken,
+  type ExpectedEnablementGeneration,
+  type PreferencesEnablementChain,
+  type PreferencesEnablementSnapshot,
+} from './generation';
 export {
   CLIENT_LOCAL_PREFERENCE_KEYS,
   type ClientLocalPreferenceKey,

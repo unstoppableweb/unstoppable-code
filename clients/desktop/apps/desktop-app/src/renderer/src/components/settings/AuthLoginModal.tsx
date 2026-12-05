@@ -151,8 +151,7 @@ async function fetchProviderStatus(
       authenticated: signIn === 'connected',
       accountLabel: null,
       detail: null,
-      error:
-        signIn === 'unknown' ? "Couldn't check your Google sign-in." : null,
+      error: signIn === 'unknown' ? "Couldn't check your Google login." : null,
     };
   }
   if (provider === 'opencode')
@@ -185,7 +184,7 @@ function StatusFooter({
     return (
       <Surface variant="section" boundary="top" data-testid="auth-login-status">
         <div className="px-6 py-3 text-s fg-secondary">
-          Choose a provider and follow its sign-in instructions.
+          Choose a provider and follow its login instructions.
         </div>
       </Surface>
     );
@@ -262,7 +261,7 @@ function LoginFailedView({
             className="text-s fg-secondary"
             data-testid="auth-login-failure-detail"
           >
-            The sign-in timed out after {CLAUDE_ATTEMPT_TIMEOUT_MS / 60_000}{' '}
+            The login timed out after {CLAUDE_ATTEMPT_TIMEOUT_MS / 60_000}{' '}
             minutes.
           </p>
         ) : failure ? (
@@ -284,7 +283,7 @@ function LoginFailedView({
           </p>
         ) : (
           <p className="text-s fg-secondary">
-            {providerLabel(provider)} closed before the sign-in finished.
+            {providerLabel(provider)} closed before the login finished.
           </p>
         )}
       </div>
@@ -783,7 +782,7 @@ function TerminalAuthLoginModal({
         // Any rejected start is a failed start, shown or not.
         onStartResultRef.current?.(false);
         const appError = toAppError(resolveClientAppError(error));
-        const message = `The ${providerLabel(provider)} sign-in didn't open.`;
+        const message = `The ${providerLabel(provider)} login didn't open.`;
         // Say so instead of waiting on a browser that never opened (Claude's
         // terminal starts hidden) or on a terminal with no process behind it.
         setView({
@@ -946,18 +945,18 @@ function TerminalAuthLoginModal({
               >
                 <StatusGlyph state="running" size={12} />
                 {view.kind === 'running'
-                  ? "Finish signing in with your browser. This window updates when you're done."
+                  ? "Finish logging in with your browser. This window updates when you're done."
                   : `Checking your ${providerLabel(provider)} account…`}
               </div>
               <Disclosure
-                label="Trouble signing in?"
+                label="Trouble logging in?"
                 open={fallbackOpen}
                 onOpenChange={setFallbackOpen}
                 keepMounted
                 dataTestId="auth-login-fallback"
               >
                 <p className="text-s fg-secondary">
-                  Open the link in the terminal and sign in. Then paste the code
+                  Open the link in the terminal and log in. Then paste the code
                   here and press Enter. The code stays hidden as you paste.
                 </p>
                 {terminalFrame}

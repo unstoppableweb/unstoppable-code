@@ -15,7 +15,7 @@ import {
 const REASON_LABELS: Record<AccountChangeResumeReason, string> = {
   usage_limit: 'Usage limit',
   authentication: 'Authentication issue',
-  provider_sign_in: 'Sign-in needed',
+  provider_sign_in: 'Login needed',
   app_shutdown: 'Application stopped',
 };
 const REASON_UNAVAILABLE = 'Interruption reason unavailable';

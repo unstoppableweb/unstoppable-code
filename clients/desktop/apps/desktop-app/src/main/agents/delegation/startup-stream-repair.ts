@@ -25,6 +25,7 @@ import {
   getWorkspaceDir,
   getWorkspacesRootDir,
 } from '../../lib/paths';
+import { isSealedChatScopeId } from '../../lib/chat-scope-file-codec';
 import {
   readWorkspaceWorktreesDetailed,
   readWorkspaceConfigDetailed,
@@ -143,6 +144,19 @@ function isValidScopeId(value: string): boolean {
   } catch {
     return false;
   }
+}
+
+function shouldSkipSealedWorkflowScope(
+  projectId: string,
+  scopeId: string,
+): boolean {
+  // A sealed workflow assistant scope is never read here. A workflow
+  // assistant can't start a managed delegation (the delegation gate refuses
+  // its runtime), and run records aren't sealed: a phase that lets it
+  // delegate seals them and repairs these scopes through the codec.
+  return (
+    projectId === PIPELINE_EDITOR_PROJECT_ID && isSealedChatScopeId(scopeId)
+  );
 }
 
 function identityOf(info: Awaited<ReturnType<typeof lstat>>): string {
@@ -734,6 +748,7 @@ async function appManagedScopeCandidates(
           continue;
         }
         const worktreeId = entry.name;
+        if (shouldSkipSealedWorkflowScope(projectId, worktreeId)) continue;
         if (!isValidScopeId(worktreeId)) {
           reportFailure();
           continue;

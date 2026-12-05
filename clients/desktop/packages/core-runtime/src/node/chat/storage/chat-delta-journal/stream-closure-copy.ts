@@ -21,6 +21,7 @@ import { fsyncDirectory } from '../directory-sync';
 import {
   encodeStreamCatalog,
   encodeStreamDescriptor,
+  encodeStreamMetadata,
   encodeStreamRegistry,
   loadStreamCatalog,
   loadStreamRegistry,
@@ -28,6 +29,7 @@ import {
   publishStreamMetadata,
   streamCatalogPath,
   streamDescriptorAnswerReferences,
+  streamMetadataSealing,
   streamRegistryPaths,
   validateStreamTarget,
   UnknownTranscriptStreamError,
@@ -232,6 +234,21 @@ export async function copyStreamClosure(options: {
         );
       leases.set(parent.sourceChatId, lease);
     }
+    // A sealed stream authenticates its scope id, so a copy never leaves its
+    // scope or crosses between sealed and plaintext storage. Within one, a
+    // sealed log and open snapshot are resealed for their new stream.
+    const sourceSealing = streamMetadataSealing(sourceRoot);
+    const destinationSealing = streamMetadataSealing(destinationRoot);
+    const sealed = sourceSealing.sealed || destinationSealing.sealed;
+    if (
+      sealed &&
+      (sourceSealing.sealed !== destinationSealing.sealed ||
+        sourceSealing.scopeId !== destinationSealing.scopeId)
+    )
+      throw new StreamClosureCopyRefusalError(
+        'unsupported_destination',
+        'A workflow chat scope only copies child streams within itself',
+      );
     const sourceCatalog = await loadStreamCatalog(sourceRoot);
     const catalog = await loadStreamCatalog(destinationRoot);
     const streams = [];
@@ -247,7 +264,7 @@ export async function copyStreamClosure(options: {
           delegationTranscriptPaths(sourceRoot, entry.target),
           source.artifacts,
           undefined,
-          { readOnly: true, childMode: true },
+          { readOnly: true, childMode: true, sealing: sourceSealing },
         );
         // Validate the open snapshot as well as the committed log before staging.
         await child.activeMessages(entry.streamKey);
@@ -305,6 +322,9 @@ export async function copyStreamClosure(options: {
         }
       }
     }
+    const copied = new Map(
+      streams.map(({ entry, child }) => [entry.streamKey, child]),
+    );
     for (const { parent, entries } of selected) {
       destination.childDeleteFence.restore(parent.targetChatId);
       const registrations: TranscriptStreamRegistration[] = [];
@@ -328,27 +348,49 @@ export async function copyStreamClosure(options: {
           { readOnly: true },
         );
         await mkdir(paths.streamDirectory, { recursive: true });
-        await copyStreamFile(old.log, paths.log);
-        const sourcePaths = delegationTranscriptPaths(sourceRoot, entry.target);
-        const snapshot = await optionalSnapshot(
-          sourcePaths.file(entry.streamKey, 'active.json'),
-        );
-        if (snapshot)
-          await publishStreamMetadata(
-            delegationTranscriptPaths(destinationRoot, target).file(
-              streamKey,
-              'active.json',
+        const child = copied.get(entry.streamKey);
+        if (sealed) {
+          if (!child) throw new Error('Unvalidated child stream copy');
+          await child.copySealedChildStream(
+            entry.streamKey,
+            new TranscriptStreamStore(
+              delegationTranscriptPaths(destinationRoot, target),
+              destination.artifacts,
+              undefined,
+              { childMode: true, sealing: destinationSealing },
             ),
-            snapshot,
+            streamKey,
           );
+        } else {
+          await copyStreamFile(old.log, paths.log);
+          const sourcePaths = delegationTranscriptPaths(
+            sourceRoot,
+            entry.target,
+          );
+          const snapshot = await optionalSnapshot(
+            sourcePaths.file(entry.streamKey, 'active.json'),
+          );
+          if (snapshot)
+            await publishStreamMetadata(
+              delegationTranscriptPaths(destinationRoot, target).file(
+                streamKey,
+                'active.json',
+              ),
+              snapshot,
+            );
+        }
         await publishStreamMetadata(
           paths.descriptor,
-          encodeStreamDescriptor({
-            ...descriptor,
-            target,
-            streamKey,
-            checkpointRevision: catalog.checkpointRevision,
-          }),
+          await encodeStreamMetadata(
+            destinationRoot,
+            paths.descriptor,
+            encodeStreamDescriptor({
+              ...descriptor,
+              target,
+              streamKey,
+              checkpointRevision: catalog.checkpointRevision,
+            }),
+          ),
         );
         await fsyncDirectory(paths.streamDirectory);
         registrations.push({
@@ -368,7 +410,10 @@ export async function copyStreamClosure(options: {
         parent.targetChatId,
         registrations[0].streamKey,
       );
-      await publishStreamMetadata(paths.registry, bytes);
+      await publishStreamMetadata(
+        paths.registry,
+        await encodeStreamMetadata(destinationRoot, paths.registry, bytes),
+      );
       await fsyncDirectory(paths.parentDirectory);
       await fsyncDirectory(
         join(destinationRoot, 'delegations', parent.targetChatId),
@@ -386,7 +431,11 @@ export async function copyStreamClosure(options: {
     check();
     await publishStreamMetadata(
       streamCatalogPath(destinationRoot),
-      encodeStreamCatalog(catalog),
+      await encodeStreamMetadata(
+        destinationRoot,
+        streamCatalogPath(destinationRoot),
+        encodeStreamCatalog(catalog),
+      ),
     );
     await fsyncDirectory(join(destinationRoot, 'delegations'));
     await fsyncDirectory(destinationRoot);

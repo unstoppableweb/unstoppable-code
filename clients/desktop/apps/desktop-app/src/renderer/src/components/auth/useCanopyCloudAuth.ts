@@ -53,7 +53,7 @@ function describeCanopyCloudStatus(
   }
   return {
     message:
-      "Couldn't sign in with this key. Check the key and your connection.",
+      "Couldn't log in with this key. Check the key and your connection.",
   };
 }
 
@@ -632,7 +632,7 @@ export function useCanopyCloudAuth({
           latestApiKeyInputRef.current.trim().length === 0
         ) {
           setErrorMessage(
-            "Couldn't sign in with this key. Check the key and your connection.",
+            "Couldn't log in with this key. Check the key and your connection.",
           );
         }
       } finally {
@@ -777,7 +777,7 @@ export function useCanopyCloudAuth({
           latestApiKeyInputRef.current.trim() === apiKey
         ) {
           setErrorMessage(
-            "Couldn't sign in with this key. Check the key and your connection.",
+            "Couldn't log in with this key. Check the key and your connection.",
           );
         }
       } finally {
@@ -1079,7 +1079,7 @@ export function useCanopyCloudAuth({
         pendingApiKeyFlushRef.current = false;
         setApiKeyInput('');
         if (replacingManual) {
-          setSuccessMessage('Your saved API key was replaced by this sign-in.');
+          setSuccessMessage('Your saved API key was replaced by this login.');
         }
         window.dispatchEvent(new Event(CANOPY_CLOUD_ACCOUNT_CHANGED_EVENT));
         // See the matching note in `saveApiKeyCandidate`: the ordering here is
@@ -1097,7 +1097,7 @@ export function useCanopyCloudAuth({
       // shows nothing; `finally` still clears the pending state (CAN-6895).
       const failure = describeSignInFailure(
         error,
-        `Couldn't finish signing in to ${cloudName}.`,
+        `Couldn't finish logging in to ${cloudName}.`,
       );
       if (
         !failure.cancelled &&
@@ -1198,7 +1198,7 @@ export function useCanopyCloudAuth({
       setApiKeyInput('');
       setCloudMode(resolveInitialCloudMode(result.account));
       if (result.status === 'reset') {
-        setSuccessMessage('Saved sign-in reset. Sign in again.');
+        setSuccessMessage('Saved login reset. Log in again.');
       }
       window.dispatchEvent(new Event(CANOPY_CLOUD_ACCOUNT_CHANGED_EVENT));
       return true;
@@ -1208,7 +1208,7 @@ export function useCanopyCloudAuth({
       reportClientAppError(error);
       if (mountedRef.current) {
         setErrorMessage(
-          "Couldn't reset the saved sign-in. Close other copies of the app, then try again.",
+          "Couldn't reset the saved login. Close other copies of the app, then try again.",
         );
       }
       return false;

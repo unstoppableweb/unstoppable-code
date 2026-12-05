@@ -33,7 +33,7 @@ const NATIVE_QUOTA_PROVIDERS = new Set([
 ]);
 
 const ERROR_MESSAGES: Readonly<Record<UsageFetchErrorKind, string>> = {
-  auth: 'Sign in again to read account usage.',
+  auth: 'Log in again to read account usage.',
   network: 'The usage service could not be reached.',
   service: 'The usage service returned an error.',
   rate_limited: 'The usage service is temporarily rate limited.',

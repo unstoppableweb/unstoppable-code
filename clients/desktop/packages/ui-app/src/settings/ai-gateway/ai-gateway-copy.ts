@@ -23,7 +23,12 @@ export function connectionFailureCopy(
   status: Exclude<AiGatewayConnectionResult['status'], 'connected'>,
   keepsKeys: boolean,
   providerName?: string,
+  inferenceAdapter?: AiGatewayPreset['inferenceAdapter'],
 ): string {
+  // IBM Bob's network edge can refuse a request before checking its key,
+  // which discovery reports as unreachable; say the key may still be fine.
+  if (status === 'unreachable' && inferenceAdapter === 'ibm-bob')
+    return "Couldn't connect to IBM Bob. Its network may have refused the request before checking your key. Check your connection and try again.";
   switch (status) {
     case 'unauthorized':
       return providerName

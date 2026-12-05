@@ -91,7 +91,7 @@ export function ItemListSection({
       {items.map((item) => (
         <Surface
           as="li"
-          variant="group"
+          variant="subtle"
           className="group"
           key={item.key}
           data-testid={item.dataTestId}

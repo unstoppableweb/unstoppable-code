@@ -176,7 +176,14 @@ function DataModelEntityNodeView({
       search={data.searchState}
     >
       <Handle type="target" position={Position.Top} className="!opacity-0" />
-      <Surface variant="diagram-toolbar" className="shrink-0">
+      <Surface
+        variant="section"
+        boundary="bottom"
+        padding="diagram-toolbar"
+        direction="row"
+        gap="inline"
+        className="shrink-0 items-center"
+      >
         {style && (
           <Badge size="compact" tone={style.tone}>
             {style.label}

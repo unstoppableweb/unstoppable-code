@@ -206,8 +206,8 @@ export function LedgerLeftOpenNote({
 
   return (
     <Surface
-      variant="group"
-      size="small"
+      variant="subtle"
+      corner="8"
       role="group"
       aria-label="Left open options"
       data-testid={testId}

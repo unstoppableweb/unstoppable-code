@@ -1,10 +1,18 @@
-import { useMemo, useRef, useState, type JSX, type ReactNode } from 'react';
+import {
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type JSX,
+  type ReactNode,
+} from 'react';
 import type { Descendant } from 'slate';
 import {
   buildEditorValueFromMessage,
   ComposerEditor,
   createChatEditor,
   serializeEditorValue,
+  setPendingInsertion,
 } from '@canopy/ui-rich/editor';
 import {
   BUBBLE_SURFACE_CLASS,
@@ -40,11 +48,11 @@ import { isGatewayOnlyModel } from '@canopy/execution-engine/lib/gateway-model-a
 import { useComposerMenu } from '@/hooks/useComposerMenu';
 import {
   ChoiceField,
-  ComposerNoticeStack,
   Heading,
+  DictationComposerRow,
   Surface,
+  type DictationRowPhase,
 } from '@canopy/ui-shared/components';
-import { SpeechModelDownloadPrompt } from '@/components/chat/SpeechModelDownloadPrompt';
 import { applyTheme } from '@/lib/theme';
 import { DICTATION_SHORTCUT_LABEL } from '@/lib/keyboardShortcuts';
 import type { EditorSelectionContext } from '@/lib/editorSelectionContext';
@@ -64,7 +72,6 @@ import { QUESTION_PRESETS } from '@/components/pages/chatQuestionPlaygroundData'
 import { DirectoryPicker } from '@/components/chat/DirectoryPicker';
 import { ModelPicker } from '@/components/chat/ModelPicker';
 import { SelectionContextChips } from '@/components/chat/SelectionContextChips';
-import { VoiceRecordingRow } from '@/components/chat/VoiceRecordingRow';
 import { ComposerPlusMenu } from '@/components/shared/ComposerPlusMenu';
 import { VoiceInputButton } from '@/components/shared/VoiceInputButton';
 import { WatcherManagementButton } from '@/components/watchers/WatcherManagementButton';
@@ -81,7 +88,6 @@ import {
   TerminalModeLabel,
   useAnimatedComposerBox,
   useOneLineComposer,
-  VOICE_TAKE_EDITOR_CONTAINER_CLASS,
 } from '@/components/chat/ComposerLayout';
 import { ChatDropOverlay } from '@/components/chat/ChatDropOverlay';
 import { ScheduledSendControl } from '@/components/chat/ScheduledSendChip';
@@ -269,11 +275,12 @@ interface ComposerStateSpec {
   readonly multiRepo?: boolean;
   /** Dictation is turned off or unsupported: no microphone. */
   readonly voiceOff?: boolean;
-  /** Linux with no speech model: the mic's download offer (CAN-7341). */
-  readonly speechModelOffer?: boolean;
-  /** The speech model downloads for this composer: the mic is preparing. */
+  /** Another composer downloads the speech model: the mic is preparing. */
   readonly voicePreparing?: boolean;
-  readonly voiceRecording?: boolean;
+  /** The recording row, in this phase (a take, or the download it waits for). */
+  readonly voiceRecording?: DictationRowPhase;
+  /** The take's words so far, while listening. */
+  readonly voiceLiveText?: string;
   readonly dragging?: boolean;
   readonly pendingModel?: boolean;
   readonly sendBlocked?: boolean;
@@ -310,7 +317,6 @@ function GalleryComposer({
   );
   const [fastMode, setFastMode] = useState(spec.fastMode === true);
   const readFakeLevel = useFakeSpeechLevel();
-  const [listeningSince] = useState(() => Date.now() - 14_000);
   const boxRef = useRef<HTMLDivElement>(null);
   const statusRowRef = useRef<HTMLDivElement>(null);
   const composerMenu = useComposerMenu(editor, {
@@ -334,7 +340,7 @@ function GalleryComposer({
         .split(/\r?\n/, 1)[0]
         ?.trim() ?? '')
     : '';
-  const voiceRecording = spec.voiceRecording === true;
+  const voiceRecording = spec.voiceRecording !== undefined;
   const editingQueued = spec.editingQueued === true;
   const watchers = LAB_WATCHERS.slice(0, spec.watchers ?? 0);
   const showWatcher = !editingQueued && watchers.length > 0;
@@ -387,7 +393,6 @@ function GalleryComposer({
     allowed:
       !editingQueued &&
       !promptCard &&
-      !voiceRecording &&
       selections.length === 0 &&
       attachments.length === 0,
     draftRevision: value,
@@ -431,9 +436,12 @@ function GalleryComposer({
           : TERMINAL_MODE_ERROR_SHELL_CLASS
       }`
     : CHAT_COMPOSER_SHELL_CLASS;
-  const slateContainerClassName = `${expandedComposerEditorContainerClassName(
-    'comfortable',
-  )}${voiceRecording ? ` ${VOICE_TAKE_EDITOR_CONTAINER_CLASS}` : ''}`;
+  const slateContainerClassName =
+    expandedComposerEditorContainerClassName('comfortable');
+  // The take's words so far, at the caret, as the composer shows them.
+  useEffect(() => {
+    setPendingInsertion(editor, spec.voiceLiveText ?? '');
+  }, [editor, spec.voiceLiveText]);
 
   const placeholder = voiceRecording
     ? 'Start talking…'
@@ -551,13 +559,14 @@ function GalleryComposer({
       }
     />
   );
-  const composerControls = voiceRecording ? (
-    <VoiceRecordingRow
+  const composerControls = spec.voiceRecording ? (
+    <DictationComposerRow
+      phase={spec.voiceRecording}
+      percent={spec.voiceRecording === 'preparing' ? 42 : null}
       readLevel={readFakeLevel}
-      listeningSince={listeningSince}
+      inline={inline}
       onCancel={(): void => {}}
-      onStop={(): void => {}}
-      onSend={(): void => {}}
+      onAccept={(): void => {}}
     />
   ) : (
     <ChatComposerToolbar
@@ -663,16 +672,6 @@ function GalleryComposer({
         editingQueued ? 'pb-4' : 'pb-2'
       }`}
     >
-      {/* Placed as ChatInput places its notice stack: above the box. */}
-      <ComposerNoticeStack>
-        {spec.speechModelOffer === true ? (
-          <SpeechModelDownloadPrompt
-            size="269 MB"
-            onDownload={(): void => {}}
-            onNotNow={(): void => {}}
-          />
-        ) : null}
-      </ComposerNoticeStack>
       <div
         ref={boxRef}
         data-composer-layout={
@@ -1027,7 +1026,28 @@ const SECTIONS: readonly GallerySection[] = [
       {
         id: 'recording',
         title: 'Dictating',
-        voiceRecording: true,
+        voiceRecording: 'listening',
+        voiceLiveText: 'and it only happens when the cache is cold',
+        text: 'The upload test fails about one run in five',
+      },
+      {
+        id: 'recording-inline',
+        title: 'Dictating a short draft',
+        voiceRecording: 'listening',
+        voiceLiveText: 'Testing 1, 2, 3.',
+        text: 'This is',
+      },
+      {
+        id: 'recording-empty',
+        title: 'Dictating into an empty draft',
+        voiceRecording: 'listening',
+        voiceLiveText: 'Oh wow, this is pretty cool.',
+      },
+      {
+        id: 'recording-finishing',
+        title: 'Kept, waiting for the last words',
+        voiceRecording: 'finishing',
+        voiceLiveText: 'and it only happens when the cache is cold',
         text: 'The upload test fails about one run in five',
       },
       {
@@ -1205,16 +1225,21 @@ const SECTIONS: readonly GallerySection[] = [
     ],
   },
   {
-    title: 'Dictation: speech model (Linux)',
+    title: 'Dictation: speech model',
     states: [
       {
-        id: 'speech-model-offer',
+        id: 'speech-model-download',
         title: 'Mic clicked with no speech model',
-        speechModelOffer: true,
+        voiceRecording: 'preparing',
+      },
+      {
+        id: 'speech-model-starting',
+        title: 'Starting the first take',
+        voiceRecording: 'starting',
       },
       {
         id: 'speech-model-downloading',
-        title: 'Downloading the speech model',
+        title: 'Another composer downloads the speech model',
         voicePreparing: true,
       },
     ],
@@ -1259,7 +1284,8 @@ export function ComposerStatesGallery(): JSX.Element {
                       {state.title}
                     </figcaption>
                     <Surface
-                      variant="inset"
+                      variant="sunken"
+                      corner="8"
                       data-gallery-capture
                       className="relative overflow-hidden"
                       paneWidth={

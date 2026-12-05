@@ -112,7 +112,7 @@ const plainContracts: readonly { channel: RegExp; text: RegExp }[] = [
   // homeLinkTarget.ts: sign-in/retry/access actions through the home-link adapters.
   {
     channel: /^github:list-user-repos$/,
-    text: /rate limit|429|too many requests|auth|token|credential|connect|401|sign in|404|not found|access denied|forbidden/i,
+    text: /rate limit|429|too many requests|auth|token|credential|connect|401|sign in|log in|404|not found|access denied|forbidden/i,
   },
   {
     channel: /^settings:search-linear-issues$/,
@@ -149,10 +149,11 @@ const plainContracts: readonly { channel: RegExp; text: RegExp }[] = [
     channel: /^chat:(?:send-message|resume)/,
     text: /\bno rollout found for thread id\b/i,
   },
-  // lib/voice/voice-error.ts: platform-specific recovery choices from Swift/OS refusals.
+  // lib/voice/voice-error.ts: recovery choices from microphone refusals and
+  // the Linux helper's probe reasons.
   {
     channel: /^voice:(?:start|request-system-access)$/,
-    text: /siri and dictation|dictation (?:are not available|is disabled|are disabled)|on-device speech recognition unavailable|locale|language|speech authorization denied|speechrecognizer|speech recognition.*denied|microphone.*(?:denied|refused|not allowed|blocked)|permission denied|not allowed|unsupported|not supported|macos 26 or later/i,
+    text: /microphone.*(?:denied|refused|not allowed|blocked)|permission denied|not allowed|it needs avx|isn't included in this build|download the speech model/i,
   },
 ];
 

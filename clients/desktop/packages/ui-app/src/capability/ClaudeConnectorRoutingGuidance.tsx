@@ -6,7 +6,7 @@ import { Button, Notice, NoticeButton } from '@canopy/ui-shared/components';
 export type ClaudeConnectorSettingsRoute = 'account-proxy' | 'ai-credits';
 
 const SIGN_IN_TURNS_OFF_CONNECTORS =
-  'Claude Code turns off claude.ai connectors when it uses another sign-in.';
+  'Claude Code turns off claude.ai connectors when it uses another login.';
 
 /**
  * What the notice says before its connection hint. The account proxy's
@@ -16,7 +16,7 @@ const SIGN_IN_TURNS_OFF_CONNECTORS =
 const ROUTE_COPY = {
   'account-proxy':
     "Claude chats through the account proxy can't use claude.ai connectors.",
-  'ai-credits': `Claude chats on AI Credits use a different sign-in. ${SIGN_IN_TURNS_OFF_CONNECTORS} Choose Wait to avoid switching to AI Credits automatically.`,
+  'ai-credits': `Claude chats on AI Credits use a different login. ${SIGN_IN_TURNS_OFF_CONNECTORS} Choose Wait to avoid switching to AI Credits automatically.`,
 } satisfies Record<ClaudeConnectorSettingsRoute, string>;
 
 const DEFAULT_COPY = `A connector linked to your Claude account may not be available in a chat. ${SIGN_IN_TURNS_OFF_CONNECTORS}`;

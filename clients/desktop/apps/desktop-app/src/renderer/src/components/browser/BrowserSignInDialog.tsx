@@ -84,8 +84,8 @@ export function BrowserSignInDialog({
       title={
         <BrowserServerOrigin title={request.origin} masked={maskServer}>
           {request.isProxy
-            ? `Sign in to the proxy ${host}`
-            : `Sign in to ${host}`}
+            ? `Log in to the proxy ${host}`
+            : `Log in to ${host}`}
         </BrowserServerOrigin>
       }
       titleId={titleId}
@@ -127,7 +127,7 @@ export function BrowserSignInDialog({
             disabled={submitting}
             data-testid="browser-sign-in-submit"
           >
-            Sign in
+            Log in
           </Button>
         </>
       }

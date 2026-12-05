@@ -26,6 +26,7 @@ import {
 import {
   ChatComposerToolbarChip,
   ChoiceField,
+  DictationComposerRow,
   SettingsSelect,
   Surface,
   ResizeRailIndicator,
@@ -60,7 +61,6 @@ import {
   runComposerAction,
   ComposerStatusRow,
   expandedComposerEditorContainerClassName,
-  VOICE_TAKE_EDITOR_CONTAINER_CLASS,
   ONE_LINE_COMPOSER_BOX_STYLE,
   ONE_LINE_COMPOSER_CLASS_NAMES,
   useAnimatedComposerBox,
@@ -84,7 +84,6 @@ import {
   ComposerVoiceOptionsLab,
   useFakeSpeechLevel,
 } from './ComposerVoiceOptionsLab';
-import { VoiceRecordingRow } from '@/components/chat/VoiceRecordingRow';
 
 /**
  * Dev-only lab for polishing the composer status row (model, effort, context
@@ -425,7 +424,7 @@ export function ComposerStatusLabPage(): JSX.Element {
   const inline = useOneLineComposer({
     boxRef,
     hasDraftText,
-    allowed: !voiceRecording,
+    allowed: true,
     draftRevision: draftValue,
   });
   useAnimatedComposerBox(boxRef);
@@ -758,7 +757,8 @@ export function ComposerStatusLabPage(): JSX.Element {
             >
               <Surface
                 as="section"
-                variant="inset"
+                variant="sunken"
+                corner="8"
                 ref={panelRef}
                 data-testid="panel-content-chat"
                 className="relative flex min-h-0 max-w-full flex-col overflow-hidden"
@@ -836,23 +836,21 @@ export function ComposerStatusLabPage(): JSX.Element {
                       containerClassName={
                         inline
                           ? ONE_LINE_COMPOSER_CLASS_NAMES.editorContainer
-                          : `${expandedComposerEditorContainerClassName(
+                          : expandedComposerEditorContainerClassName(
                               'comfortable',
-                            )}${voiceRecording ? ` ${VOICE_TAKE_EDITOR_CONTAINER_CLASS}` : ''}`
+                            )
                       }
                     />
                     {voiceRecording ? (
-                      <VoiceRecordingRow
+                      <DictationComposerRow
+                        phase={
+                          voice.state === 'listening' ? 'listening' : 'starting'
+                        }
+                        percent={null}
                         readLevel={readFakeLevel}
-                        listeningSince={voice.listeningSince}
+                        inline={inline}
                         onCancel={(): void => void voice.cancel()}
-                        onStop={(): void => void voice.stop()}
-                        onSend={(): void => {
-                          void voice.stop().then((): void => {
-                            setDraftValue(buildEditorValueFromMessage('', []));
-                            setStreaming(true);
-                          });
-                        }}
+                        onAccept={(): void => void voice.stop()}
                       />
                     ) : (
                       <ChatComposerToolbar

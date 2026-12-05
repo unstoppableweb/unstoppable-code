@@ -18,7 +18,7 @@ import type {
 
 export class CopilotSignInExpiredError extends Error {
   constructor() {
-    super('Copilot sign-in expired. Reconnect Copilot in Settings.');
+    super('Copilot login expired. Reconnect Copilot in Settings.');
     this.name = 'CopilotSignInExpiredError';
   }
 }
@@ -26,7 +26,7 @@ export class CopilotSignInExpiredError extends Error {
 export class CopilotSignInChangedError extends Error {
   constructor() {
     super(
-      'Copilot sign-in changed. Reconnect the account you want to use in Settings.',
+      'Copilot login changed. Reconnect the account you want to use in Settings.',
     );
     this.name = 'CopilotSignInChangedError';
   }
@@ -34,7 +34,7 @@ export class CopilotSignInChangedError extends Error {
 
 export class CopilotCredentialUnreadableError extends Error {
   constructor(readonly secureStorageFailure?: SecureStorageFailure) {
-    super("Couldn't read the Copilot sign-in on this device.");
+    super("Couldn't read the Copilot login on this device.");
     this.name = 'CopilotCredentialUnreadableError';
   }
 }
@@ -92,7 +92,7 @@ function normalizeHost(host: string): string {
 }
 
 const NETWORK_REFRESH_FAILURE =
-  "Couldn't refresh the Copilot sign-in. Check your connection and try again.";
+  "Couldn't refresh the Copilot login. Check your connection and try again.";
 
 function sameRevision(
   left: CopilotCredentialRevision,

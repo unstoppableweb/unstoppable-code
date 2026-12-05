@@ -69,8 +69,13 @@ export function ReviewLinePopover({
           `shrink-0` so a long list never squeezes them into header-only
           slivers (they keep their full body + reply composer). */}
       <div className="max-h-[60vh] overflow-auto">
-        <Surface variant="annotation-header" className="sticky top-0 z-10">
-          {header}
+        <Surface
+          variant="well"
+          boundary="bottom"
+          padding="compact-toolbar"
+          className="sticky top-0 z-10"
+        >
+          <span className="text-2xs font-medium fg-secondary">{header}</span>
         </Surface>
         <div className="flex flex-col p-2 gap-2">
           {annotations.map((annotation) => (

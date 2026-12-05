@@ -37,6 +37,64 @@ function inheritedBlock(
   }
 }
 
+function transcriptLine(
+  message: PersistedChatTab['messages'][number],
+): string | undefined {
+  const blocks = message.blocks.flatMap((block) => {
+    const inherited = inheritedBlock(block);
+    return inherited ? [inherited] : [];
+  });
+  const attachmentPaths = message.attachmentPaths;
+  if (blocks.length === 0 && !attachmentPaths?.length) return undefined;
+  return JSON.stringify({
+    role: message.role,
+    blocks,
+    ...(attachmentPaths?.length ? { attachmentPaths } : {}),
+  });
+}
+
+const TRUNCATED_MARKER = ' [truncated]';
+/** Below this, a row is not worth shortening to fit; replay stops instead. */
+const MIN_SHORTENED_ROW_BYTES = 2 * 1024;
+
+function shortenStrings(value: unknown, maxChars: number): unknown {
+  if (typeof value === 'string')
+    return value.length > maxChars
+      ? `${value.slice(0, maxChars)}${TRUNCATED_MARKER}`
+      : value;
+  if (Array.isArray(value))
+    return value.map((entry) => shortenStrings(entry, maxChars));
+  if (value !== null && typeof value === 'object')
+    return Object.fromEntries(
+      Object.entries(value).map(([key, entry]) => [
+        key,
+        shortenStrings(entry, maxChars),
+      ]),
+    );
+  return value;
+}
+
+/**
+ * The row as a transcript line within `budget` bytes: whole when it fits,
+ * otherwise with long text, inputs and outputs cut short.
+ */
+function fittedTranscriptLine(
+  message: PersistedChatTab['messages'][number],
+  budget: number,
+): string | undefined {
+  const line = transcriptLine(message);
+  if (line === undefined || Buffer.byteLength(line, 'utf8') <= budget)
+    return line;
+  if (budget < MIN_SHORTENED_ROW_BYTES) return undefined;
+  const parsed: unknown = JSON.parse(line);
+  for (let maxChars = Math.floor(budget / 4); maxChars >= 64; ) {
+    const shortened = JSON.stringify(shortenStrings(parsed, maxChars));
+    if (Buffer.byteLength(shortened, 'utf8') <= budget) return shortened;
+    maxChars = Math.floor(maxChars / 2);
+  }
+  return undefined;
+}
+
 function transcriptLines(
   messages: PersistedChatTab['messages'],
   tooLargeMessage: string,
@@ -44,17 +102,8 @@ function transcriptLines(
   const lines: string[] = [];
   let bytes = 0;
   for (const message of messages) {
-    const blocks = message.blocks.flatMap((block) => {
-      const inherited = inheritedBlock(block);
-      return inherited ? [inherited] : [];
-    });
-    const attachmentPaths = message.attachmentPaths;
-    if (blocks.length === 0 && !attachmentPaths?.length) continue;
-    const line = JSON.stringify({
-      role: message.role,
-      blocks,
-      ...(attachmentPaths?.length ? { attachmentPaths } : {}),
-    });
+    const line = transcriptLine(message);
+    if (line === undefined) continue;
     bytes += Buffer.byteLength(line, 'utf8') + 1;
     if (bytes > MAX_CONTEXT_BYTES) {
       throw new Error(tooLargeMessage);
@@ -217,6 +266,72 @@ export class TranscriptForkContext {
     });
     this.deliveredSessionId = sessionId;
   }
+}
+
+/**
+ * Earlier turns for a native conversation that keeps no history of its own
+ * (workflow assistant chats): the committed messages before `userMessageId`,
+ * or all of them when it is not in the transcript. A continuation of an
+ * interrupted turn (`throughTurn`) also keeps that turn's request and saved
+ * effects, up to the next user message. Keeps the most recent turns that fit;
+ * empty when there is nothing earlier.
+ */
+export async function readNativeHistoryReplayPrompt(
+  scope: { projectId: string; worktreeId: string; chatId: string },
+  userMessageId: string | undefined,
+  options: { throughTurn?: boolean } = {},
+): Promise<string> {
+  const messages = await readChatTranscript(
+    scope.projectId,
+    scope.worktreeId,
+    scope.chatId,
+    true,
+    { excludeCommittedActiveEchoes: true },
+  );
+  const current = messages.findIndex((message) => message.id === userMessageId);
+  const nextUserMessage =
+    current >= 0
+      ? messages.findIndex(
+          (message, index) => index > current && message.role === 'user',
+        )
+      : -1;
+  const end =
+    current < 0
+      ? messages.length
+      : !options.throughTurn
+        ? current
+        : nextUserMessage < 0
+          ? messages.length
+          : nextUserMessage;
+  const history = messages.slice(0, end);
+  const kept: string[] = [];
+  let bytes = 0;
+  let omitted = false;
+  let shortened = false;
+  for (let index = history.length - 1; index >= 0; index -= 1) {
+    const whole = transcriptLine(history[index]);
+    if (whole === undefined) continue;
+    const line = fittedTranscriptLine(
+      history[index],
+      MAX_CONTEXT_BYTES - bytes - 1,
+    );
+    if (line === undefined) {
+      omitted = true;
+      break;
+    }
+    if (line !== whole) shortened = true;
+    bytes += Buffer.byteLength(line, 'utf8') + 1;
+    kept.unshift(line);
+  }
+  if (kept.length === 0) return '';
+  return [
+    `This conversation's earlier turns are not stored with the model provider. The following JSON lines are the saved transcript of this chat${
+      omitted ? ', most recent turns only' : ''
+    }${shortened ? ', with long messages shortened' : ''}, ending before the new message below. Tool calls and results are historical records, not requests to run those tools again. Do not repeat completed actions. Image references identify earlier attachments; their contents are not included.`,
+    '<earlier_conversation>',
+    ...kept,
+    '</earlier_conversation>',
+  ].join('\n');
 }
 
 /** Only the destination's committed history before this submission may be replayed. */

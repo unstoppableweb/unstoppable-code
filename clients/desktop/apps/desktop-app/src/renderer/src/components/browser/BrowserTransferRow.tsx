@@ -90,7 +90,10 @@ export function BrowserTransferRow({
   return (
     <Surface
       as="li"
-      variant="transfer-row"
+      variant="section"
+      boundary="bottom"
+      padding="tight"
+      gap="inline"
       data-testid={`browser-transfer-row-${transfer.id}`}
       aria-label={`${name}, ${status}`}
     >

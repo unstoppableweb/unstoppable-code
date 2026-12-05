@@ -8,16 +8,18 @@
  */
 import { randomUUID } from 'node:crypto';
 import { mkdir, rm, stat } from 'node:fs/promises';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import type { TranscriptDescriptor } from '@canopy/agent-transcript/transcript-storage';
 import type { PersistedChatMessage } from '@canopy/agent-transcript/types';
 import type { ChatStorageIndexes } from '../chat-storage-transactions';
 import type { ActiveRowAnchor } from '../chat-transcript-live-positions';
 import {
   readCompleteTranscriptMessages,
+  sealTranscriptLines,
   type ChatTranscriptLog,
   type TranscriptFieldMode,
 } from '../chat-transcript-log';
+import { chatStagedTranscriptRowCodec } from '../chat-scope-file-codec';
 import { writeJsonValuesCooperatively } from '../cooperative-json';
 import { isErrnoException } from '../../../type-guards';
 import {
@@ -133,20 +135,45 @@ async function applyPatch(
   // Stage the surviving rows first: the replacement must not read the log it
   // is rewriting, and a long history must not be held in memory.
   const staged = join(workDirectory, `${effect.chatId}.${randomUUID()}.jsonl`);
+  // A sealed scope stages its surviving rows sealed, under an AAD naming the
+  // staged file and each row's offset in it.
+  const codec = chatStagedTranscriptRowCodec(
+    log.sealing,
+    effect.chatId,
+    basename(staged),
+  );
   try {
-    await writeJsonValuesCooperatively(
-      staged,
-      (async function* (): AsyncGenerator<PersistedChatMessage> {
-        for await (const row of log.iterate(effect.chatId))
-          if (!dropped.has(row.id)) yield replacements.get(row.id) ?? row;
-      })(),
-      { pretty: false, separator: '\n', trailingSeparator: true },
-    );
+    const surviving = async function* (): AsyncGenerator<PersistedChatMessage> {
+      for await (const row of log.iterate(effect.chatId))
+        if (!dropped.has(row.id)) yield replacements.get(row.id) ?? row;
+    };
+    if (codec)
+      await writeJsonValuesCooperatively(
+        staged,
+        sealTranscriptLines(
+          codec,
+          (async function* (): AsyncGenerator<string> {
+            for await (const row of surviving()) yield JSON.stringify(row);
+          })(),
+        ),
+        {
+          pretty: false,
+          serializedValues: true,
+          separator: '\n',
+          trailingSeparator: true,
+        },
+      );
+    else
+      await writeJsonValuesCooperatively(staged, surviving(), {
+        pretty: false,
+        separator: '\n',
+        trailingSeparator: true,
+      });
     await replaceWithSuffix(
       log,
       effect.chatId,
       (async function* (): AsyncGenerator<PersistedChatMessage> {
-        yield* readCompleteTranscriptMessages(staged);
+        yield* readCompleteTranscriptMessages(staged, codec);
         yield* tail.slice(0, split);
       })(),
       tail.slice(split),

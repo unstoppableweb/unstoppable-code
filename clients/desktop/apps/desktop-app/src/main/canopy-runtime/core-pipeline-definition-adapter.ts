@@ -17,6 +17,13 @@ let desktopService: Promise<PipelineDefinitionService> | undefined;
 export const desktopPipelineDefinitionHost: CorePipelineDefinitionHost = {
   authorityId: LOCAL_DESKTOP_AUTHORITY_ID,
   replays: createPipelineDefinitionReplayStore(),
+  beforeAdmitWrite: async (operation): Promise<void> => {
+    if (operation === 'core.pipeline.definition.import') {
+      const { whenPipelineInstallsRecovered } =
+        await import('../pipelines/pipeline-install-intents');
+      await whenPipelineInstallsRecovered();
+    }
+  },
   load: () => {
     desktopService ??=
       import('../pipelines/core-pipeline-definition-sources').then((module) =>

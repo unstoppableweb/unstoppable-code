@@ -152,6 +152,12 @@ export interface CoreWorkspaceAttachmentsHost {
     source: CoreWorkspaceAttachmentImportSource,
   ): Promise<CoreWorkspaceAttachmentEntry>;
   classifyFailure(error: unknown): CoreWorkspaceAttachmentHostFailure | null;
+  /**
+   * Refuses an import the host's policy denies for the scope, before an
+   * idempotent replay answers, so a replayed result reaches only a caller a
+   * fresh import would serve. Absent, every admitted scope may import.
+   */
+  authorizeImport?(scope: CoreWorkspaceItemScope): Promise<void>;
 }
 
 export interface CoreWorkspaceItemHandlerOptions {
@@ -788,8 +794,15 @@ export function createCoreWorkspaceItemHandlers(
       },
     },
     instructions: {
-      'core.workspace.item.import': (params, context) =>
-        imports.run(context, params, () => runImport(params, context.signal)),
+      'core.workspace.item.import': async (params, context) => {
+        await host.authorizeImport?.({
+          workspaceId: params.workspaceId,
+          worktreeId: params.worktreeId,
+        });
+        return imports.run(context, params, () =>
+          runImport(params, context.signal),
+        );
+      },
       'core.workspace.item.upsert': (params, context) =>
         upserts.run(context, params, (commit) =>
           runUpsert(params, context.signal, commit),

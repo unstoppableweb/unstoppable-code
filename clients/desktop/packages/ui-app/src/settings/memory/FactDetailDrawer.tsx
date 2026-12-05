@@ -93,7 +93,8 @@ export function FactDetailDrawer({
                   {detail.sources.map((source) => (
                     <Surface
                       as="li"
-                      variant="inset"
+                      variant="sunken"
+                      corner="8"
                       padding="compact"
                       key={source.id}
                     >
@@ -173,7 +174,9 @@ function CardIfEmbedded({
   readonly children: ReactNode;
 }): JSX.Element {
   return embedded ? (
-    <Surface variant="card">{children}</Surface>
+    <Surface variant="base" corner="16">
+      {children}
+    </Surface>
   ) : (
     <>{children}</>
   );

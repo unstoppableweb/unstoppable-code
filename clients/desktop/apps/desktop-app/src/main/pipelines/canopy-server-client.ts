@@ -739,6 +739,9 @@ export async function deleteSharedPipeline(remoteId: string): Promise<void> {
     `${API_PREFIX}/pipelines/${encodeURIComponent(remoteId)}`,
     { method: 'DELETE' },
   );
+  const { retireDeletedWorkflowChatScopesInBackground } =
+    await import('../pipeline-editor/workflow-chat-registry');
+  retireDeletedWorkflowChatScopesInBackground({ kind: 'shared', remoteId });
 }
 
 export async function publishPipelinePublicShare(

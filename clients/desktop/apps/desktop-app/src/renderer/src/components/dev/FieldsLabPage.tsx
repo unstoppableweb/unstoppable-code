@@ -950,7 +950,7 @@ export function ChoiceMatrix({
           Radio and checkbox
         </Heading>
       ) : null}
-      <Surface variant="group" className="w-max">
+      <Surface variant="subtle" className="w-max">
         <div
           className="grid gap-px"
           style={{
@@ -1078,7 +1078,7 @@ function StatesView({
       </div>
       {showChoiceMatrix ? <ChoiceMatrix /> : null}
       <div className="overflow-x-auto">
-        <Surface variant="group" className="w-max">
+        <Surface variant="subtle" className="w-max">
           <div
             className="grid gap-px"
             style={{

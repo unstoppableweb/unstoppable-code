@@ -9,6 +9,8 @@ import {
 } from '@canopy/core-runtime/dictation';
 import { DEFAULT_VOICE_MODEL } from '@canopy/core-runtime/voice';
 import { getBrandEnv } from '@canopy/execution-engine/brand/env';
+import { isVoiceDictationPlatform } from '@canopy/desktop-shared/platform-capabilities';
+import type { AsrModelFiles } from '../voice-call/config';
 import {
   getCanopyReleaseFlavor,
   type CanopyReleaseFlavor,
@@ -111,10 +113,9 @@ function speechModelFetch(baseUrl: string | null): SpeechModelFetch {
 
 /**
  * The recognition model this desktop installs. Linux dictation's helper
- * reads {@link DEFAULT_SPEECH_MODEL}. Elsewhere the store serves only voice
- * mode (macOS dictation uses the system's own speech engine), whose engine
- * reads {@link MOONSHINE_MEDIUM_STREAMING_EN_VOICE_MODE} (CAN-8468); Linux
- * doesn't offer voice mode yet.
+ * reads {@link DEFAULT_SPEECH_MODEL}. Elsewhere voice mode's engine reads
+ * {@link MOONSHINE_MEDIUM_STREAMING_EN_VOICE_MODE} (CAN-8468), for voice
+ * mode and, on macOS, dictation; Linux doesn't offer voice mode yet.
  */
 export function desktopSpeechModel(
   os: string = hostPlatformOperatingSystem(),
@@ -126,14 +127,15 @@ export function desktopSpeechModel(
 
 /**
  * The recognition model's store, fetching through Electron's network stack:
- * for Linux dictation, and for voice mode elsewhere while voice features are
- * on (CAN-8468).
+ * for dictation (macOS and Linux), and for voice mode while voice features
+ * are on (CAN-8468).
  */
 export function desktopSpeechModelHostOptions(): DesktopDictationHostOptions {
   const baseUrl = resolveSpeechModelBaseUrl();
   return {
     supported: () =>
-      hostPlatformOperatingSystem() === 'linux' || voiceFeaturesEnabled(),
+      isVoiceDictationPlatform(hostPlatformOperatingSystem()) ||
+      voiceFeaturesEnabled(),
     modelsDir: getDictationModelsDir(),
     baseUrl,
     fetch: speechModelFetch(baseUrl),
@@ -173,6 +175,19 @@ export async function resolveInstalledSpeechModel(): Promise<InstalledSpeechMode
   return {
     directory: join(options.modelsDir, model.id),
     architecture: model.architecture,
+  };
+}
+
+/**
+ * The verified recognition model as voice mode's speech engine loads it:
+ * voice mode, and dictation on macOS. Null when none is installed.
+ */
+export async function installedAsrModel(): Promise<AsrModelFiles | null> {
+  const model = await resolveInstalledSpeechModel();
+  if (model === null) return null;
+  return {
+    root: model.directory,
+    model: model.architecture === 'small-streaming' ? 'small' : 'medium',
   };
 }
 

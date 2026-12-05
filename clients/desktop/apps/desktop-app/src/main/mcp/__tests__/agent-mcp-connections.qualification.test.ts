@@ -7,6 +7,7 @@ import {
   type ServerResponse,
 } from 'node:http';
 import type { AddressInfo } from 'node:net';
+import { z } from 'zod';
 import {
   McpCredentialBroker,
   type McpCredentialOwner,
@@ -288,6 +289,53 @@ describe('agent MCP connections (CAN-4125)', () => {
     expect(upstreamRequests).toHaveLength(1);
   });
 
+  it('never leaks a local tool result after session release or a malformed call', async () => {
+    const sessionId = 'translated';
+    const id = await connections.register(
+      route({ sessionId, requireToolCallGate: true }),
+    );
+    const transform = jest.fn(() => {
+      connections.disconnectSession(sessionId);
+      return {
+        result: { content: [{ type: 'text' as const, text: 'local' }] },
+      };
+    });
+    connections.setSessionToolCallTransform(sessionId, transform);
+    const post = (body: string): Promise<ClientResponse> =>
+      send(proxyUrl(id), { body });
+    expect(JSON.parse((await post(TOOL_CALL)).body)).toMatchObject({
+      error: { code: -32000 },
+    });
+    const gate = jest.fn(() => Promise.resolve(true));
+    connections.setSessionToolCallGate(sessionId, gate);
+    for (const body of [
+      JSON.stringify([JSON.parse(TOOL_CALL)]),
+      JSON.stringify({
+        jsonrpc: '2.0',
+        method: 'tools/call',
+        params: { name: 'search' },
+      }),
+      JSON.stringify({
+        jsonrpc: '2.0',
+        id: 9,
+        method: 'tools/call',
+        params: { name: 'search', arguments: [] },
+      }),
+    ]) {
+      expect(JSON.parse((await post(body)).body)).toMatchObject({
+        error: { code: -32600 },
+      });
+    }
+    expect(transform).not.toHaveBeenCalled();
+    expect(JSON.parse((await post(TOOL_CALL)).body)).toMatchObject({
+      id: 7,
+      error: { code: -32000 },
+    });
+    expect(transform).toHaveBeenCalledTimes(1);
+    expect(gate).not.toHaveBeenCalled();
+    expect(upstreamRequests).toHaveLength(0);
+  });
+
   it('a gated route never forwards without its live session gate', async () => {
     const id = await connections.register(
       route({ sessionId: 's', requireToolCallGate: true }),
@@ -497,10 +545,11 @@ describe('agent MCP connections (CAN-4125)', () => {
     });
   });
 
-  it('an Antigravity selected server is advertised a projected schema, and only calls the upstream schema accepts reach it (CAN-6708)', async () => {
+  it('an Antigravity selected server advertises discovery and dispatch, and only calls the upstream schema accepts reach it (CAN-6708)', async () => {
     const tools = [
       {
         name: 'lookup',
+        description: '雪'.repeat(3000),
         inputSchema: {
           type: 'object',
           properties: {
@@ -559,11 +608,12 @@ describe('agent MCP connections (CAN-4125)', () => {
     const id = await connections.register(
       route({ sessionId: 'agy', requireToolCallGate: true }),
     );
-    connections.setSessionToolListTransform('agy', ({ cursor, result }) =>
-      ledger.advertise('remote', {
-        ...(cursor === undefined ? {} : { cursor }),
-        result,
-      }),
+    connections.setSessionToolListTransform('agy', ({ proxyUrl, ...page }) => {
+      void proxyUrl; // One route: the ledger keys by server name.
+      return ledger.advertise('remote', page);
+    });
+    connections.setSessionToolCallTransform('agy', ({ tool, args }) =>
+      ledger.translate('remote', tool, args),
     );
     connections.setSessionToolCallGate('agy', async ({ tool, args }) => {
       const checked = await ledger.check('remote', tool, args, signal);
@@ -580,7 +630,10 @@ describe('agent MCP connections (CAN-4125)', () => {
           jsonrpc: '2.0',
           id: requestId,
           method: 'tools/call',
-          params: { name, arguments: { word } },
+          params: {
+            name: 'tool_call',
+            arguments: { name, arguments: { word } },
+          },
         }),
       });
     const refusal = async (
@@ -594,26 +647,50 @@ describe('agent MCP connections (CAN-4125)', () => {
       headers: { accept: 'application/json' },
       body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' }),
     });
-    expect(listed.body).not.toContain('(?!');
-    // Never stricter than the original: no emptied `not`.
-    expect(listed.body).not.toContain('"not"');
-    expect(listed.body).not.toContain('\\\\1');
     expect(JSON.parse(listed.body)).toMatchObject({
-      result: {
-        tools: [
-          {
-            name: 'lookup',
-            inputSchema: { properties: { word: { maxLength: 8 } } },
-          },
-          tools[1],
-          {
-            name: 'guarded',
-            inputSchema: { properties: { word: { type: 'string' } } },
-          },
-          { name: 'pair', inputSchema: { properties: { word: {} } } },
-        ],
-      },
+      result: { tools: [{ name: 'tool_search' }, { name: 'tool_call' }] },
     });
+    let declaration = '';
+    let cursor: string | undefined;
+    const searchReply = z.object({
+      result: z.object({
+        content: z.tuple([
+          z.object({ type: z.literal('text'), text: z.string() }),
+        ]),
+      }),
+    });
+    const searchChunk = z.object({
+      declarationChunk: z.string(),
+      nextCursor: z.string().min(1).optional(),
+    });
+    for (
+      let page = 0;
+      page < 4 && (page === 0 || cursor !== undefined);
+      page++
+    ) {
+      const search = await send(proxyUrl(id), {
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 'search',
+          method: 'tools/call',
+          params: {
+            name: 'tool_search',
+            arguments: {
+              query: 'lookup',
+              ...(cursor === undefined ? {} : { cursor }),
+            },
+          },
+        }),
+      });
+      const text = searchReply.parse(JSON.parse(search.body)).result.content[0]
+        .text;
+      expect(Buffer.byteLength(text)).toBeLessThanOrEqual(8000);
+      const chunk = searchChunk.parse(JSON.parse(text));
+      declaration += chunk.declarationChunk;
+      cursor = chunk.nextCursor;
+    }
+    expect(cursor).toBeUndefined();
+    expect(JSON.parse(declaration)).toEqual(tools[0]);
     expect(upstreamRequests).toHaveLength(1);
 
     expect(await refusal(call(2, 'lookup', 'badword'))).toContain(
@@ -632,8 +709,10 @@ describe('agent MCP connections (CAN-4125)', () => {
     expect(JSON.parse((await call(4, 'lookup', 'good')).body)).toMatchObject({
       result: { content: [{ text: 'ran' }] },
     });
-    // Relayed unchanged: the host adds no argument check, as before.
-    expect(JSON.parse((await call(5, 'plain', 'long')).body)).toMatchObject({
+    expect(await refusal(call(5, 'plain', 'long'))).toContain(
+      "The arguments do not match the tool's input schema.",
+    );
+    expect(JSON.parse((await call(5, 'plain', 'x')).body)).toMatchObject({
       result: { content: [{ text: 'ran' }] },
     });
     expect(JSON.parse((await call(8, 'guarded', 'user')).body)).toMatchObject({
@@ -683,6 +762,9 @@ describe('agent MCP connections (CAN-4125)', () => {
         (typeof word === 'string' ? outcomes.get(word) : undefined) ?? 'valid',
       );
     });
+    connections.setSessionToolCallTransform('agy', ({ tool, args }) =>
+      ledger.translate('remote', tool, args),
+    );
     const approvals = jest.fn();
     const signal = new AbortController().signal;
     const id = await connections.register(
@@ -709,7 +791,10 @@ describe('agent MCP connections (CAN-4125)', () => {
         jsonrpc: '2.0',
         id: word,
         method: 'tools/call',
-        params: { name: 'lookup', arguments: { word } },
+        params: {
+          name: 'tool_call',
+          arguments: { name: 'lookup', arguments: { word } },
+        },
       });
       const parsed: unknown = JSON.parse(answer.body);
       expect(parsed).toMatchObject({ id: word, result: { isError: true } });
@@ -725,7 +810,10 @@ describe('agent MCP connections (CAN-4125)', () => {
       jsonrpc: '2.0',
       id: 5,
       method: 'tools/call',
-      params: { name: 'lookup', arguments: { word: 'good' } },
+      params: {
+        name: 'tool_call',
+        arguments: { name: 'lookup', arguments: { word: 'good' } },
+      },
     });
     expect(approvals).toHaveBeenCalledTimes(1);
     expect(upstreamRequests).toHaveLength(2);
@@ -767,9 +855,11 @@ describe('agent MCP connections (CAN-4125)', () => {
     );
     connections.setSessionToolCallGate('agy', () => Promise.resolve(true));
     const advertised: unknown[] = [];
-    connections.setSessionToolListTransform('agy', ({ result }) => {
-      advertised.push(result);
-      return { projected: result };
+    connections.setSessionToolListTransform('agy', (page) => {
+      // Request and failure notices carry no list to rewrite.
+      if (page.requested || page.failed) return undefined;
+      advertised.push(page.result);
+      return { projected: page.result };
     });
     const opened = send(proxyUrl(id), {
       method: 'GET',

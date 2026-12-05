@@ -6,7 +6,14 @@ import { readCodeSignEntitlements } from './check-migration-role-package.mjs';
 import { getWindowsArtifactSigningOptions } from './windows-artifact-signing.mjs';
 
 /** Builder checks positive suffixes first: a broad .node defeats any exclusion. */
-export function windowsNativeSigningExtensions(root, extraResources = []) {
+export function windowsNativeSigningExtensions(
+  root,
+  extraResources = [],
+  { arch = 'x64' } = {},
+) {
+  if (arch !== 'x64' && arch !== 'arm64')
+    throw new Error(`Unsupported Windows signing architecture: ${arch}`);
+  const target = `win32-${arch}`;
   const names = new Set();
   const visited = new Set();
   function visit(file) {
@@ -26,16 +33,15 @@ export function windowsNativeSigningExtensions(root, extraResources = []) {
     }
   }
   for (const directory of [
-    '.cache/bin/win32-x64',
-    '.cache/cli/win32-x64',
+    `.cache/bin/${target}`,
+    `.cache/cli/${target}`,
     'node_modules',
     'out',
   ])
     visit(resolve(root, directory));
   for (const entry of extraResources) {
-    const source = (
-      typeof entry === 'string' ? entry : (entry.from ?? '.')
-    ).replaceAll('${arch}', 'x64');
+    const template = typeof entry === 'string' ? entry : (entry.from ?? '.');
+    const source = template.replaceAll('${arch}', arch);
     if (typeof entry !== 'string') {
       visit(resolve(root, source));
       continue;

@@ -15,6 +15,7 @@ import {
   TextInput,
   type BadgeTone,
   type DataTableColumn,
+  type SurfaceCorner,
   type SurfaceVariant,
 } from '@canopy/ui-shared/components';
 import type { ComponentsLabEntry } from './componentsLabCatalog';
@@ -61,7 +62,7 @@ function useThemeValues(names: readonly string[]): ReadonlyMap<string, string> {
 function FillTile({
   variant,
 }: {
-  readonly variant: 'inset' | 'card' | 'group' | 'rail';
+  readonly variant: 'sunken' | 'base' | 'subtle' | 'rail';
 }): JSX.Element {
   if (variant === 'rail') {
     return (
@@ -80,12 +81,12 @@ function FillTile({
 }
 
 const FILLS: readonly {
-  readonly variant: 'inset' | 'card' | 'group' | 'rail';
+  readonly variant: 'sunken' | 'base' | 'subtle' | 'rail';
   readonly label: string;
 }[] = [
-  { variant: 'inset', label: 'bg-base: the page surface (pane, inset)' },
-  { variant: 'card', label: 'bg-card: a card or work panel (panel, card)' },
-  { variant: 'group', label: 'bg-secondary: a grouped box (well, group)' },
+  { variant: 'sunken', label: 'bg-base: the page surface (pane, sunken)' },
+  { variant: 'base', label: 'bg-card: a box or work panel (panel, base)' },
+  { variant: 'subtle', label: 'bg-secondary: a grouped box (well, subtle)' },
   { variant: 'rail', label: 'bg-sidebar: a navigation region (rail)' },
 ];
 
@@ -399,13 +400,13 @@ function tokenColumns(
 /** A corner, shown by the Surface that owns it. */
 function CornerTile({
   variant,
-  size,
+  corner,
 }: {
   readonly variant: SurfaceVariant;
-  readonly size?: 'small' | 'drawer';
+  readonly corner?: SurfaceCorner;
 }): JSX.Element {
   return (
-    <Surface variant={variant} size={size} className="w-full">
+    <Surface variant={variant} corner={corner} className="w-full">
       <div className="h-16" />
     </Surface>
   );
@@ -417,20 +418,29 @@ function RadiusSpecimen(): JSX.Element {
     <div className="flex flex-col gap-6">
       <SpecimenPanel
         title="Corners by owner"
-        hint="A component owns its corner; a call site never overrides it"
+        hint="A box picks one of the corner presets; 12 is the default"
       >
         <SpecimenGrid min={200}>
-          <SpecimenCell label="Surface inset, or any box at size small: radius-md">
-            <CornerTile variant="inset" />
+          <SpecimenCell label="Surface corner 8: radius-md">
+            <CornerTile variant="outline" corner="8" />
           </SpecimenCell>
-          <SpecimenCell label="Surface outline, group, dashed: radius-lg">
+          <SpecimenCell label="Surface corner 12, the default: radius-lg">
             <CornerTile variant="outline" />
           </SpecimenCell>
-          <SpecimenCell label="Surface card, raised: radius-xl">
-            <CornerTile variant="card" />
+          <SpecimenCell label="Surface corner 16: radius-xl">
+            <CornerTile variant="outline" corner="16" />
           </SpecimenCell>
-          <SpecimenCell label="Surface at size drawer: radius-drawer">
-            <CornerTile variant="outline" size="drawer" />
+          <SpecimenCell label="Surface corner 20: radius-2xl">
+            <CornerTile variant="outline" corner="20" />
+          </SpecimenCell>
+          <SpecimenCell label="Surface corner 24: radius-3xl">
+            <CornerTile variant="outline" corner="24" />
+          </SpecimenCell>
+          <SpecimenCell label="Surface corner pill">
+            <CornerTile variant="outline" corner="pill" />
+          </SpecimenCell>
+          <SpecimenCell label="Surface corner drawer: radius-drawer">
+            <CornerTile variant="outline" corner="drawer" />
           </SpecimenCell>
           <SpecimenCell label="A 28px field: radius-row">
             <TextInput
@@ -462,14 +472,20 @@ function ShadowsSpecimen(): JSX.Element {
     <div className="flex flex-col gap-6">
       <SpecimenPanel
         title="Elevation by owner"
-        hint="A box takes an edge or a shadow, never both, unless its primitive owns both"
+        hint="A filled box takes its edge from its shadow, never a border"
       >
         <SpecimenGrid min={220}>
-          <SpecimenCell label="Surface card: a hairline edge, no shadow">
-            <CornerTile variant="card" />
+          <SpecimenCell label="Surface sunken: shadow-2xs">
+            <CornerTile variant="sunken" />
           </SpecimenCell>
-          <SpecimenCell label="Surface raised: shadow-sm, no edge">
-            <CornerTile variant="raised" />
+          <SpecimenCell label="Surface base: shadow-xs">
+            <CornerTile variant="base" />
+          </SpecimenCell>
+          <SpecimenCell label="Surface elevated: shadow-lg">
+            <CornerTile variant="elevated" />
+          </SpecimenCell>
+          <SpecimenCell label="Surface floating: shadow-xl">
+            <CornerTile variant="floating" />
           </SpecimenCell>
         </SpecimenGrid>
       </SpecimenPanel>

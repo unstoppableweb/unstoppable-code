@@ -4,6 +4,11 @@ import type {
   StandaloneProjectPreset,
   CoworkWorkspaceSettings,
 } from '@canopy/core-runtime/node/workspace/workspace-config-types';
+import type {
+  MessagingChannelId,
+  MessagingChannelListeningPreferences,
+  MessagingChannelListeningRequest,
+} from '@canopy/protocol/messaging-channels';
 import type { WorkflowProvenanceLog } from '@canopy/protocol/pipelines';
 import type { WorkflowTarget } from '@canopy/pipeline-interop/workflow-target';
 import type { AppError } from '@canopy/protocol/app-errors';
@@ -22,6 +27,10 @@ import type {
 } from './voice-call/media-channels';
 import type { CloneJobSnapshot } from '@canopy/protocol/clone-jobs';
 import type { BotId, PrimaryChatRefusal } from '@canopy/protocol/chat-targets';
+import {
+  isLegacyWorkflowArchiveScopeId,
+  isWorkflowAssistantScopeId,
+} from '@canopy/protocol/chat-targets';
 import type { APP_SCOPE_PROJECT_IDS } from '@canopy/protocol/chat-targets';
 import type { ClaudeConnectorAvailability } from '@canopy/protocol/remote-control/shell';
 import type { ProjectDeletionPendingRecovery } from '@canopy/protocol/remote-control/shell/project-deletion-discard';
@@ -272,6 +281,7 @@ import type {
   PersonalAiGatewayUpdate,
 } from '@canopy/protocol/model-gateway';
 import type { AiGatewayConnectionResult } from '@canopy/protocol/model-gateway/discovery';
+import type { AiGatewayKind } from '@canopy/protocol/model-gateway/presets';
 import type {
   RemoteControlChatCloudAttachmentRef,
   W5RecoveryApi,
@@ -2746,6 +2756,70 @@ export const PIPELINE_EDITOR_PROJECT_ID = 'pipeline-editor';
  */
 export const PIPELINE_EDITOR_WORKTREE_ID = 'pipeline-editor';
 
+export {
+  isLegacyWorkflowArchiveScopeId,
+  isReadableLegacyWorkflowArchiveScopeId,
+  isWorkflowAssistantScopeId,
+  LEGACY_WORKFLOW_QUARANTINE_SCOPE_ID,
+} from '@canopy/protocol/chat-targets';
+
+/** Every worktree slot the workflow assistant uses, the legacy shared one included. */
+export function isPipelineEditorScopeId(worktreeId: string): boolean {
+  return (
+    worktreeId === PIPELINE_EDITOR_WORKTREE_ID ||
+    isWorkflowAssistantScopeId(worktreeId) ||
+    isLegacyWorkflowArchiveScopeId(worktreeId)
+  );
+}
+
+export function isPipelineEditorChatScope(
+  projectId: string,
+  worktreeId: string,
+): boolean {
+  return (
+    projectId === PIPELINE_EDITOR_PROJECT_ID &&
+    isPipelineEditorScopeId(worktreeId)
+  );
+}
+
+/**
+ * A Pipeline Editor chat a turn can run in: the shared legacy editor scope
+ * (until phase 01g3 makes it read-only) or a workflow assistant `wf-<uuid>`
+ * scope. A `wf-legacy-*` archive only reads.
+ */
+export function isPipelineEditorTurnTarget(
+  projectId: string,
+  worktreeId: string,
+): boolean {
+  return (
+    projectId === PIPELINE_EDITOR_PROJECT_ID &&
+    (worktreeId === PIPELINE_EDITOR_WORKTREE_ID ||
+      isWorkflowAssistantScopeId(worktreeId))
+  );
+}
+
+/**
+ * The definition a workflow assistant chat scope belongs to. A draft is a
+ * workflow that has not been saved yet; `draftKey` is minted by the editor.
+ */
+export type WorkflowChatLocator =
+  | { readonly kind: 'user'; readonly pipelineId: string }
+  | { readonly kind: 'shared'; readonly remoteId: string }
+  | { readonly kind: 'bundled'; readonly pipelineId: string }
+  | { readonly kind: 'curated'; readonly pipelineId: string }
+  | {
+      readonly kind: 'project';
+      readonly projectId: string;
+      readonly worktreeId: string;
+      readonly relativePath: string;
+    }
+  | { readonly kind: 'draft'; readonly draftKey: string }
+  /**
+   * An owner's Library drawer chat (phase 01g2): bound to no one workflow, so
+   * its turns may open and create workflows.
+   */
+  | { readonly kind: 'library' };
+
 // ---------------------------------------------------------------------------
 // Settings types
 // ---------------------------------------------------------------------------
@@ -2955,11 +3029,15 @@ export interface LocalModelGatewayState {
   organizationId: string;
   /** Null until a gateway is first saved on this device. */
   gateway: PersonalAiGatewayConfig | null;
+  /** The preset the gateway's custom URL belongs to; absent means none. */
+  gatewayKind?: AiGatewayKind | null;
 }
 
 export interface LocalModelGatewayConnectInput {
   expectedOrganizationId: string;
   baseUrl: string;
+  /** The preset chosen in setup; a custom Bob URL needs it. */
+  kind?: AiGatewayKind;
   /** Omitted to reuse this device's stored key for the same endpoint. */
   apiKey?: string;
 }
@@ -3010,6 +3088,11 @@ export interface ModelGatewayCredentialInput {
   organizationId: string;
   baseUrl: string;
   apiKey: string;
+  /**
+   * The preset a custom gateway URL belongs to, so the key is checked the
+   * way that gateway expects. Omitted uses the routed gateway's kind.
+   */
+  kind?: AiGatewayKind;
 }
 
 export interface LinearTicketAttachment {
@@ -8522,6 +8605,12 @@ export interface ChatSendMessageRequest {
    */
   remoteInput?: true;
   /**
+   * Host-only (CAN-8826): a tracked plan's Execute, marked by main when it
+   * admits the send. Its queued dispatch reads the live chat for its path;
+   * other queued sends skip that read. Every ingress must reject it.
+   */
+  queuedPlanImplementation?: true;
+  /**
    * Host-only (CAN-7947): the sending computer's name, taken at IPC entry
    * from this computer's own pairing record, never from the payload. Bounded
    * plain text for display on a held queued row only; never used for
@@ -10656,6 +10745,11 @@ export interface PersistedPendingQuestion {
   answers?: McpQuestionAnswer[];
   answeredAt?: number;
   toolUseId?: string;
+  /**
+   * The owner a Pipeline Editor turn asked for (`personal` or `org:<id>`):
+   * it settles only while that owner is selected. Absent for other chats.
+   */
+  questionOwner?: string;
   /**
    * Host-only (CAN-8335): another computer answered this blocking question
    * during the turn with this id (or, before the turn's id is known, this
@@ -15246,6 +15340,13 @@ export interface CoworkWorkEntryMeta {
   hasActiveChat?: boolean;
   /** BOTS-21: the Bot that created the entry, for the row's creator mark. */
   createdBy?: TaskCreator;
+  /**
+   * CAN-9004: the messaging channel whose conversations entry this is (the
+   * Orchestrator's "Slack conversations", "Telegram conversations"), for the
+   * row's channel mark. Derived when the Orchestrator's entries are listed;
+   * never stored.
+   */
+  messagingChannel?: MessagingChannelId;
 }
 
 export interface CoworkWorkEntryListRequest {
@@ -15505,6 +15606,7 @@ export interface OpenExternalFileRequest {
 
 export interface FilePreviewRequest {
   absolutePath: string;
+  workflowAttachment?: never;
   /**
    * For a video file, answer with an image: the operating system's thumbnail
    * of its first frame (Compact queue attachment tiles). Without it, or where
@@ -15512,6 +15614,21 @@ export interface FilePreviewRequest {
    */
   videoFrame?: boolean;
 }
+
+export interface WorkflowAttachmentPreviewRequest {
+  absolutePath: string;
+  /** One sealed workflow attachment listed on a live user message. */
+  workflowAttachment: {
+    worktreeId: string;
+    chatId: string;
+    messageId: string;
+  };
+}
+
+export type WorkflowAttachmentPreviewResponse =
+  | (FilePreviewResponse & { kind: 'image' })
+  | { kind: 'busy' }
+  | { kind: 'unsupported' };
 
 export interface FilePreviewResponse {
   kind: 'image' | 'text' | 'markdown' | 'html' | 'unsupported';
@@ -17864,6 +17981,14 @@ export interface ScheduledActivity {
    * Additive: older binaries ignore it.
    */
   dependencies?: AutomationDependencies;
+  /**
+   * Main-written (CAN-9022): the chat tab beside the Orchestrator's Primary
+   * this automation's runs post to while the Bots experiment is on and it has
+   * no chosen task. Reused while the tab is still open; a closed or archived
+   * tab is replaced on the next run. Never reused when another automation's
+   * record names the same tab.
+   */
+  primaryTabChatId?: string;
 }
 
 /**
@@ -19503,6 +19628,15 @@ export interface CanopyApi {
   setPipelineDisabledPreference: (
     request: SetPipelineDisabledPreferenceRequest,
   ) => Promise<PreferencesData>;
+  /**
+   * Sets one messaging channel's listening value on this computer
+   * (CAN-9039). Main merges it into the saved map inside the preferences
+   * write queue, so a save from another window or a paired computer is
+   * kept. Resolves with both listening keys as saved.
+   */
+  setMessagingChannelListening: (
+    request: MessagingChannelListeningRequest,
+  ) => Promise<MessagingChannelListeningPreferences>;
   /** Updates the master switch, category dismissals or corner display record (CAN-4343). */
   updateSuggestions: (update: SuggestionsUpdate) => Promise<SuggestionsState>;
   /**
@@ -20717,9 +20851,12 @@ export interface CanopyApi {
    * that offer an "Open in browser" / "Open externally" affordance.
    */
   openExternalFile: (request: OpenExternalFileRequest) => Promise<void>;
-  readFilePreview: (
-    request: FilePreviewRequest,
-  ) => Promise<FilePreviewResponse>;
+  readFilePreview: {
+    (
+      request: WorkflowAttachmentPreviewRequest,
+    ): Promise<WorkflowAttachmentPreviewResponse>;
+    (request: FilePreviewRequest): Promise<FilePreviewResponse>;
+  };
   readFileDocumentBytes: (
     request: FileDocumentBytesRequest,
   ) => Promise<FileDocumentBytesResponse>;
@@ -21151,17 +21288,13 @@ export type VoiceMicrophoneAccess =
   | 'unknown'
   | 'unavailable';
 
-export type VoiceSpeechRecognitionAccess =
-  | 'authorized'
-  | 'denied'
-  | 'not-determined'
-  | 'restricted'
-  | 'unknown'
-  | 'unavailable';
-
+/**
+ * What dictation needs from the operating system: only the microphone. The
+ * speech engine runs in the app, so there is no Speech Recognition
+ * permission to ask for.
+ */
 export interface VoiceSystemAccessResponse {
   microphone: VoiceMicrophoneAccess;
-  speechRecognition: VoiceSpeechRecognitionAccess;
 }
 
 export type VoiceEventPayload =
@@ -21202,9 +21335,8 @@ export interface VoiceCallApi {
 export interface VoiceApi {
   isSupported: () => Promise<VoiceIsSupportedResponse>;
   /**
-   * Forget the cached probe result and re-run the helper. Used by the
-   * Dictation settings tab when the user has enabled dictation or granted
-   * permissions while Canopy was already running.
+   * Checks support again. Used by the Dictation settings row when the
+   * speech model was downloaded or removed while it showed.
    */
   recheckSupported: () => Promise<VoiceIsSupportedResponse>;
   /**
@@ -21213,10 +21345,8 @@ export interface VoiceApi {
    */
   getMicrophoneAccess: () => Promise<VoiceMicrophoneAccess>;
   /**
-   * Prompt for Speech Recognition when macOS has not already made a decision,
-   * and return the current microphone privacy status. Microphone prompts are
-   * owned by the renderer getUserMedia path so macOS attributes the request to
-   * the same app surface that captures audio.
+   * Asks for microphone access while macOS has not decided yet, and returns
+   * the microphone privacy status (always granted on Linux).
    */
   requestSystemAccess: () => Promise<VoiceSystemAccessResponse>;
   start: (request: VoiceStartRequest) => Promise<VoiceStartResponse>;
@@ -25485,28 +25615,75 @@ export interface PipelineEditorValidationIssue {
 // IDs are only unique within a chat, so round trips are keyed by this chat plus
 // `requestId` ({@link getRendererToolRequestScopeKey}). Keep this a plain union
 // of object literals: the native-capability census reads each `kind` from it.
+/**
+ * `originScopeId` names a workflow assistant turn's scope (phase 01f3): the
+ * editor acts on it only while it is bound to that workflow. `originOwner`
+ * is the turn's owner (`personal` or `org:<id>`): the editor reads, changes
+ * or lists only while that owner is selected.
+ */
 export type PipelineEditorRendererToolRequest =
-  | { kind: 'list'; requestId: string; originChatId?: string }
-  | { kind: 'get_current'; requestId: string; originChatId?: string }
-  | { kind: 'set_yaml'; requestId: string; originChatId?: string; yaml: string }
+  | {
+      kind: 'list';
+      requestId: string;
+      originChatId?: string;
+      originScopeId?: string;
+      originOwner?: string;
+    }
+  | {
+      kind: 'get_current';
+      requestId: string;
+      originChatId?: string;
+      originScopeId?: string;
+      originOwner?: string;
+    }
+  | {
+      kind: 'set_yaml';
+      requestId: string;
+      originChatId?: string;
+      originScopeId?: string;
+      originOwner?: string;
+      yaml: string;
+    }
   | {
       kind: 'open';
       requestId: string;
       originChatId?: string;
+      originScopeId?: string;
+      originOwner?: string;
       locator: PipelineEditorOpenLocator;
     }
-  | { kind: 'create'; requestId: string; originChatId?: string }
-  | { kind: 'prepare_save'; requestId: string; originChatId?: string }
+  | {
+      kind: 'create';
+      requestId: string;
+      originChatId?: string;
+      originScopeId?: string;
+      originOwner?: string;
+    }
+  | {
+      kind: 'prepare_save';
+      requestId: string;
+      originChatId?: string;
+      originScopeId?: string;
+      originOwner?: string;
+    }
   | {
       kind: 'adopt_saved';
       requestId: string;
       originChatId?: string;
+      originScopeId?: string;
+      originOwner?: string;
       /** The {@link PipelineEditorSaveSnapshot.id} main tried to save. */
       snapshotId: string;
       /** What core saved; absent when the save failed. */
       saved?: PipelineEditorSavedRecord;
     }
-  | { kind: 'to_list'; requestId: string; originChatId?: string };
+  | {
+      kind: 'to_list';
+      requestId: string;
+      originChatId?: string;
+      originScopeId?: string;
+      originOwner?: string;
+    };
 
 /** Which pipeline the Pipeline Editor would save over (CAN-5822). */
 export interface PipelineEditorSaveTarget {
@@ -25557,7 +25734,11 @@ export function isPipelineEditorRendererToolRequest(
   if (
     !isRecord(value) ||
     typeof value.requestId !== 'string' ||
-    (value.originChatId !== undefined && typeof value.originChatId !== 'string')
+    (value.originChatId !== undefined &&
+      typeof value.originChatId !== 'string') ||
+    (value.originScopeId !== undefined &&
+      typeof value.originScopeId !== 'string') ||
+    (value.originOwner !== undefined && typeof value.originOwner !== 'string')
   ) {
     return false;
   }
@@ -25813,6 +25994,13 @@ export interface AppAdvisorWindowOpenRequest {
     /** Correlates a destructive-confirmation request with the popout result. */
     requestId?: string;
   };
+  /**
+   * Archive this Orchestrator Work Entry in the Bot renderer, whose store
+   * owns its chats (CAN-9018): the main sidebar's Archive on an Orchestrator
+   * chat row. Use with `ensureWindow`, which never shows the window. Main
+   * refuses it for an entry not listed and beside a custom `botId`.
+   */
+  archiveWorkEntryId?: string;
   focusComposer?: boolean;
   focus?: boolean;
   /**
@@ -26700,6 +26888,12 @@ export type AppAdvisorWindowCommand =
   | { type: 'focus_composer' }
   | AppAdvisorNewEntryCommand
   /**
+   * Archive this Orchestrator chat in this renderer, the single writer of
+   * its chats, so its open chat falls back like an archive from its own
+   * page (CAN-9018). Main checked it is listed. Keeps the Bot shown.
+   */
+  | { type: 'archive_entry'; entryId: string }
+  /**
    * Open a Bot's settings: those of `botId` (main admitted it), or of the
    * Bot the window shows when absent. The window keeps the Bot it shows.
    */
@@ -26714,7 +26908,9 @@ export type AppAdvisorWindowCommand =
       userMessageId?: string;
       /**
        * Work Entry that receives the prompt: one created by the main process
-       * specifically for it, or an existing entry the caller targeted.
+       * specifically for it, or an existing entry the caller targeted. Or,
+       * with Bots on, the Orchestrator's Primary scope `home`, where the
+       * prompt opens a new tab beside the Primary (CAN-9023).
        */
       entryId: string;
       /** Whether a failed send should remove that newly created entry. */
@@ -27106,6 +27302,31 @@ export interface PipelineEditorApi {
   completeToolRequest(
     response: PipelineEditorRendererToolResponse,
   ): Promise<void>;
+  /**
+   * The workflow assistant chat scope (`wf-<uuid>`) of the open workflow or
+   * draft for the owner selected now, created on first use, over
+   * `IPC_CHANNELS.pipelineEditorResolveWorkflowChatScope` (phase 01g1).
+   * Rejects when another owner is selected while it resolves.
+   */
+  resolveWorkflowChatScope(
+    request: ResolveWorkflowChatScopeRequest,
+  ): Promise<ResolveWorkflowChatScopeResult>;
+}
+
+/** Names the workflow or draft whose assistant chat scope to resolve. */
+export interface ResolveWorkflowChatScopeRequest {
+  locator: WorkflowChatLocator;
+  /**
+   * The owner the window asks for (`serializeWorkspaceContext`). Main refuses
+   * the request when another owner is selected, so a request that waited
+   * across a switch never binds anything for the new owner.
+   */
+  expectedOwner?: string;
+}
+
+export interface ResolveWorkflowChatScopeResult {
+  /** `wf-<uuid>`, pinned to the owner selected when it resolved. */
+  scopeId: string;
 }
 
 // ---------------------------------------------------------------------------
@@ -27588,6 +27809,8 @@ export const IPC_CHANNELS = {
   preferencesAcknowledgeLoadError: 'preferences:acknowledge-load-error',
   preferencesSave: 'preferences:save',
   preferencesSetPipelineDisabled: 'preferences:set-pipeline-disabled',
+  preferencesSetMessagingChannelListening:
+    'preferences:set-messaging-channel-listening',
   preferencesUpdateSuggestions:
     REMOTE_IPC_CHANNELS.preferencesUpdateSuggestions,
   preferencesUpdateOnboardingTips:
@@ -28796,6 +29019,10 @@ export const IPC_CHANNELS = {
   // (CAN-7604): where one Slack message's Orchestrator turn stands. No
   // renderer or preload calls it.
   appAdvisorSlackTurnStatus: 'app-advisor:slack-turn-status',
+  // Its channel-neutral twin (CAN-9004), served the same way to any
+  // messaging channel's session, read in that channel's own conversations
+  // entries.
+  appAdvisorMessagingTurnStatus: 'app-advisor:messaging-turn-status',
   appAdvisorLoadClaudeMd: 'app-advisor:load-claude-md',
   appAdvisorSaveClaudeMd: 'app-advisor:save-claude-md',
   appAdvisorReportWindowUiState: 'app-advisor:report-window-ui-state',
@@ -28871,6 +29098,9 @@ export const IPC_CHANNELS = {
   // `appAdvisorToolRequest` / `appAdvisorToolResponse` pair.
   pipelineEditorToolRequest: 'pipeline-editor:tool-request',
   pipelineEditorToolResponse: 'pipeline-editor:tool-response',
+  // Phase 01g1: the open workflow's or draft's assistant chat scope.
+  pipelineEditorResolveWorkflowChatScope:
+    'pipeline-editor:resolve-workflow-chat-scope',
   // Automations (triggered activities).
   //  - `automationsList` (renderer → main `invoke`) returns the persisted
   //    {@link AutomationsListResponse} snapshot.

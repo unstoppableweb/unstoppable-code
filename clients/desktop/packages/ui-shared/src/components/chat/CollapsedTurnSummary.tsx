@@ -51,6 +51,7 @@ import {
 import type { TurnCompletionStatus } from './turn-completion-status';
 import { STEP_ROW_DETAIL_INK_CLASS } from './StepRow';
 import { TurnWorkHeader } from './TurnWorkHeader';
+import { CHAT_META_TEXT_CLASS } from '../../primitives/control-button-shared';
 
 /**
  * Tool-counts summary surfaced on collapsed turn groups. Mirrors the
@@ -558,7 +559,7 @@ export const CollapsedTurnSummaryRow = forwardRef<
     <div
       ref={ref}
       data-turn-summary-row=""
-      className={`relative flex w-full items-center gap-3 px-3 py-2 text-xs fg-secondary transition-colors hover:fg-primary${
+      className={`relative flex w-full items-center gap-3 px-3 py-2 ${CHAT_META_TEXT_CLASS} transition-colors hover:fg-primary${
         className === '' ? '' : ` ${className}`
       }${phoneTouchTarget && isPhone ? ' min-h-11' : ''}`}
     >

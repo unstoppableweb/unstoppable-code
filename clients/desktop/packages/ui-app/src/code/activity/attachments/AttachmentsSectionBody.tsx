@@ -1024,8 +1024,8 @@ function PendingUploadRow({
       data-state={upload.state}
       data-upload-id={upload.localId}
       as="li"
-      variant="group"
-      size="small"
+      variant="subtle"
+      corner="8"
     >
       <div className="flex items-center gap-2 px-2 py-1.5">
         {upload.state === 'uploading' ? (

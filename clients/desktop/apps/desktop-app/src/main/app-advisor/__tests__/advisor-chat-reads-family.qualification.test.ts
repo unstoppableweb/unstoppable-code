@@ -55,7 +55,6 @@ import {
   APP_ADVISOR_PROJECT_ID,
   APP_ADVISOR_WORKTREE_ID,
   PIPELINE_EDITOR_PROJECT_ID,
-  PIPELINE_EDITOR_WORKTREE_ID,
 } from '@canopy/desktop-shared/types';
 import {
   routeAppAdvisorAction,
@@ -121,6 +120,9 @@ const SELECTED = {
   worktreeId: 'wt',
 } as AppAdvisorUiStateSnapshot['selectedWorktree'];
 
+// The selected owner's Library workflow assistant scope (phase 01g2).
+const LIBRARY_SCOPE = 'wf-00000000-0000-4000-8000-000000000001';
+
 let root: string;
 let operations: OperationService;
 let runs: AdvisorActionRuns;
@@ -156,12 +158,20 @@ function recordingHost(): AdvisorChatReadHost {
       (calls.readUiState ??= []).push([]);
       return Promise.resolve(ui);
     },
+    pipelineAssistantScope: () => {
+      (calls.pipelineAssistantScope ??= []).push([]);
+      return Promise.resolve({
+        projectId: PIPELINE_EDITOR_PROJECT_ID,
+        worktreeId: LIBRARY_SCOPE,
+      });
+    },
     readTabs: (projectId, worktreeId) => {
       (calls.readTabs ??= []).push([projectId, worktreeId]);
       return Promise.resolve({
         activeTabId: 'chat-1',
         tabs:
-          projectId === PIPELINE_EDITOR_PROJECT_ID
+          projectId === PIPELINE_EDITOR_PROJECT_ID &&
+          worktreeId === LIBRARY_SCOPE
             ? [chatTab('pa-1')]
             : [
                 chatTab('chat-1'),
@@ -531,7 +541,7 @@ describe('App Advisor chat reads in main (CAN-5999)', () => {
     expect(calls.readMessages).toEqual([['cw', 'entry-1', 'chat-1']]);
   });
 
-  it('Pipeline Assistant reads use the pipeline editor scope', async () => {
+  it("Pipeline Assistant reads use the selected owner's Library scope", async () => {
     const result = await setup().route(
       ACTIONS['pipeline-assistant-chat.list_tabs'],
     );
@@ -540,10 +550,28 @@ describe('App Advisor chat reads in main (CAN-5999)', () => {
       ok: true,
       result: {
         projectId: PIPELINE_EDITOR_PROJECT_ID,
-        worktreeId: PIPELINE_EDITOR_WORKTREE_ID,
+        worktreeId: LIBRARY_SCOPE,
         chatTabs: [{ id: 'pa-1' }],
       },
     });
+    expect(calls.pipelineAssistantScope).toHaveLength(1);
+  });
+
+  it('a Pipeline Assistant read fails when no Library scope resolves', async () => {
+    mockHost = {
+      ...mockHost,
+      pipelineAssistantScope: (): Promise<never> =>
+        Promise.reject(new Error('The selected owner changed.')),
+    };
+    const result = await setup().route(
+      ACTIONS['pipeline-assistant-chat.list_tabs'],
+    );
+
+    expect(result).toMatchObject({
+      ok: false,
+      error: { code: 'surface_unavailable', retryable: true },
+    });
+    expect(calls.readTabs).toBeUndefined();
   });
 
   it("plugin lists answer with the shared builder over main's inventories", async () => {
@@ -604,7 +632,7 @@ describe('App Advisor chat reads in main (CAN-5999)', () => {
       result: {
         target: {
           projectId: PIPELINE_EDITOR_PROJECT_ID,
-          worktreeId: PIPELINE_EDITOR_WORKTREE_ID,
+          worktreeId: LIBRARY_SCOPE,
           chatId: 'pa-1',
           title: 'Chat pa-1',
           session: { state: 'idle', expired: false },

@@ -25,7 +25,10 @@ import {
 } from '@canopy/protocol/model-gateway/discovery';
 import {
   AI_GATEWAY_PRESETS,
+  isCustomPresetUrl,
   matchAiGatewayPreset,
+  resolveAiGatewayPreset,
+  type AiGatewayKind,
   type AiGatewayPreset,
   type AiGatewayPresetId,
 } from '@canopy/protocol/model-gateway/presets';
@@ -77,6 +80,15 @@ export interface AiGatewaySetupProps {
    * picked outside the setup. Ignored when reconnecting a stored gateway.
    */
   readonly initialPresetId?: AiGatewayPresetId;
+  /**
+   * For a host whose own forward action sits beside the setup (first run's
+   * Next): receives what Save would run while a connected gateway has models
+   * Save accepts, and `null` otherwise. It resolves `true` once saved; a
+   * failure shows here and resolves `false`.
+   */
+  readonly onPendingSaveChange?: (
+    save: (() => Promise<boolean>) | null,
+  ) => void;
 }
 
 /** Shown once the gateway holds as many enabled models as it can. */
@@ -100,26 +112,48 @@ type SetupStep =
     };
 
 /**
+ * The kind to send with a URL: only for a preset away from its default URL,
+ * which the URL alone can't identify. At the default the URL decides, so a
+ * server that predates kinds, which refuses the field, still connects it.
+ */
+function presetKindField(
+  preset: AiGatewayPreset | null,
+  baseUrl: string,
+): { kind?: AiGatewayKind } {
+  return preset?.kind && isCustomPresetUrl(preset, baseUrl)
+    ? { kind: preset.kind }
+    : {};
+}
+
+/** The preset a stored gateway belongs to, by its saved kind or its URL. */
+function storedPreset(
+  current: AiGatewayEditorConfig | null,
+): AiGatewayPreset | null {
+  return resolveAiGatewayPreset(current?.baseUrl, current?.gatewayKind);
+}
+
+/**
  * The URL a connect step starts from. Reconnecting a stored gateway keeps
- * its own URL (a regional Requesty host stays in its region); a hosted
- * preset otherwise uses its URL, and the URL forms start empty.
+ * its own URL (a regional Requesty host stays in its region, a self-hosted
+ * Bob at its endpoint); a hosted preset otherwise uses its URL, and the URL
+ * forms start empty.
  */
 function seededBaseUrl(
   preset: AiGatewayPreset | null,
   current: AiGatewayEditorConfig | null,
 ): string {
   const stored = current?.baseUrl ?? null;
-  const storedPreset = matchAiGatewayPreset(stored);
+  const storedMatch = storedPreset(current);
   if (preset?.baseUrl)
-    return stored && storedPreset?.id === preset.id ? stored : preset.baseUrl;
-  return stored && storedPreset === null ? stored : '';
+    return stored && storedMatch?.id === preset.id ? stored : preset.baseUrl;
+  return stored && storedMatch === null ? stored : '';
 }
 
 function initialPreset(
   current: AiGatewayEditorConfig | null,
   initialPresetId: AiGatewayPresetId | undefined,
 ): AiGatewayPreset | null {
-  if (current?.baseUrl) return matchAiGatewayPreset(current.baseUrl);
+  if (current?.baseUrl) return storedPreset(current);
   return (
     AI_GATEWAY_PRESETS.find((preset) => preset.id === initialPresetId) ?? null
   );
@@ -148,6 +182,7 @@ export function AiGatewaySetup({
   enableOnSave,
   layout = 'page',
   initialPresetId,
+  onPendingSaveChange,
 }: AiGatewaySetupProps): JSX.Element {
   const errorCopy = useSettingsErrorCopy(AI_GATEWAY_ERROR_SCOPE);
   const { maskClassName } = useSettingsPrivacy();
@@ -227,6 +262,7 @@ export function AiGatewaySetup({
     try {
       result = await adapter.connect({
         baseUrl: baseUrl.trim(),
+        ...presetKindField(preset, baseUrl.trim()),
         ...(typedKey ? { apiKey: typedKey } : {}),
       });
     } catch (err) {
@@ -250,6 +286,7 @@ export function AiGatewaySetup({
           result.status,
           keepsKeys,
           presetShortName(preset),
+          (preset ?? matchAiGatewayPreset(baseUrl.trim()))?.inferenceAdapter,
         ),
       );
       return;
@@ -264,6 +301,8 @@ export function AiGatewaySetup({
       result.models,
       existing,
       adapter.organizationId,
+      result.baseUrl,
+      preset?.kind,
     );
     setSelected(
       new Set(
@@ -280,7 +319,7 @@ export function AiGatewaySetup({
     // follows a switch to another gateway.
     const storedNameIsPrefill =
       !current?.displayName ||
-      current.displayName === matchAiGatewayPreset(current.baseUrl)?.name;
+      current.displayName === storedPreset(current)?.name;
     if (!nameTouchedRef.current && storedNameIsPrefill)
       setName(resolved?.name ?? '');
     setManualModels([]);
@@ -310,6 +349,28 @@ export function AiGatewaySetup({
     [storedModels, connectedSuggestions, manualModels],
   );
 
+  // The latest Save, set on each connected render, so the host's action
+  // always saves the draft on screen.
+  const saveRef = useRef<() => Promise<boolean>>(() => Promise.resolve(false));
+  const chosenCount =
+    step.kind === 'connected'
+      ? models.filter((model) => selected.has(model.id)).length
+      : 0;
+  const savable = chosenCount > 0 && chosenCount <= MODEL_GATEWAY_MAX_MODELS;
+  const reportRef = useRef(onPendingSaveChange);
+  reportRef.current = onPendingSaveChange;
+  useEffect(() => {
+    reportRef.current?.(
+      savable ? (): Promise<boolean> => saveRef.current() : null,
+    );
+  }, [savable]);
+  useEffect(
+    () => (): void => {
+      reportRef.current?.(null);
+    },
+    [],
+  );
+
   if (step.kind === 'choose') {
     return (
       <div className="flex flex-col gap-3" data-testid="ai-gateway-setup">
@@ -325,6 +386,8 @@ export function AiGatewaySetup({
   if (step.kind === 'connect') {
     const { preset } = step;
     const hosted = preset !== null && preset.baseUrl !== null;
+    // A hosted preset that also runs self-hosted shows its URL prefilled.
+    const defaultUrl = preset?.kind ? preset.baseUrl : null;
     // Back sits beside Connect, the wizard's usual footer, on both forms.
     const connectFooter = (
       <div className="flex items-center justify-between gap-3">
@@ -362,7 +425,27 @@ export function AiGatewaySetup({
       </div>
     );
     const urlField = (
-      <FormField label="Gateway URL">
+      <FormField
+        label="Gateway URL"
+        description={defaultUrl ? preset?.urlHint : undefined}
+        trailingAction={
+          defaultUrl && isCustomPresetUrl(preset, baseUrl) ? (
+            <Button
+              type="button"
+              variant="ghost"
+              size="compact"
+              disabled={connecting}
+              data-testid="ai-gateway-setup-url-default"
+              onClick={() => {
+                setBaseUrl(defaultUrl);
+                editInput();
+              }}
+            >
+              Use default
+            </Button>
+          ) : undefined
+        }
+      >
         {(control) => (
           <div className={maskClassName}>
             <TextInput
@@ -450,7 +533,7 @@ export function AiGatewaySetup({
             {preset.name}
           </span>
         </div>
-        {hosted ? null : urlField}
+        {hosted && !defaultUrl ? null : urlField}
         {keyField}
         <div className="flex text-xs">
           {/* A plain external anchor, not `SettingsLink`: desktop first run
@@ -471,6 +554,14 @@ export function AiGatewaySetup({
             </span>
           </TextLink>
         </div>
+        {preset.keyHint ? (
+          <p
+            className="text-xs fg-secondary"
+            data-testid="ai-gateway-preset-key-hint"
+          >
+            {preset.keyHint}
+          </p>
+        ) : null}
         {connectFooter}
       </div>
     );
@@ -482,9 +573,11 @@ export function AiGatewaySetup({
   const overLimit = chosen.length > MODEL_GATEWAY_MAX_MODELS;
   const host = gatewayHostname(step.baseUrl);
   const { preset } = step;
+  // A preset at another URL names its host too, to tell two of them apart.
+  const customHost = isCustomPresetUrl(preset, step.baseUrl) ? host : null;
 
-  const save = async (): Promise<void> => {
-    if (savingRef.current || chosen.length === 0 || overLimit) return;
+  const save = async (): Promise<boolean> => {
+    if (savingRef.current || chosen.length === 0 || overLimit) return false;
     savingRef.current = true;
     const attempt = attemptRef.current;
     setSaving(true);
@@ -493,6 +586,7 @@ export function AiGatewaySetup({
       const saved = await adapter.save(
         {
           baseUrl: step.baseUrl,
+          ...presetKindField(preset, step.baseUrl),
           // A cleared name on a preset falls back to the preset's name; a
           // custom URL falls back to its hostname wherever it shows.
           displayName: name.trim() || preset?.name || null,
@@ -509,20 +603,24 @@ export function AiGatewaySetup({
           cloudKeyRef.current,
           saved.baseUrl,
         );
-      if (attempt === attemptRef.current) onSaved(saved);
+      if (attempt !== attemptRef.current) return false;
+      onSaved(saved);
+      return true;
     } catch (err) {
-      if (attempt !== attemptRef.current) return;
+      if (attempt !== attemptRef.current) return false;
       setError(
         errorCopy.actionFailure(err, {
           action: 'save your AI gateway',
           known: AI_GATEWAY_KNOWN_ERRORS,
         }),
       );
+      return false;
     } finally {
       savingRef.current = false;
       setSaving(false);
     }
   };
+  saveRef.current = save;
 
   const openManual = (gatewayId: string): void => {
     setManualGatewayId(gatewayId);
@@ -559,7 +657,9 @@ export function AiGatewaySetup({
               maskClassName,
             )}
           >
-            {[preset?.name ?? host, step.keySuffix].filter(Boolean).join(' · ')}
+            {[preset?.name ?? host, customHost, step.keySuffix]
+              .filter(Boolean)
+              .join(' · ')}
           </span>
         </p>
         {/* Connected to the wrong gateway: pick another without a reload. */}
@@ -679,6 +779,11 @@ export function suggestModels(
   discovered: readonly DiscoveredGatewayModel[],
   existing: readonly ModelGatewayModel[],
   ownerId: string,
+  baseUrl?: string | null,
+  kind?: AiGatewayKind | null,
 ): ModelGatewayModel[] {
-  return suggestNewGatewayModels(discovered, existing, ownerId);
+  return suggestNewGatewayModels(discovered, existing, ownerId, {
+    baseUrl,
+    kind,
+  });
 }

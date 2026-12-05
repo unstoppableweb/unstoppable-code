@@ -36,7 +36,11 @@ import {
 } from './read-view';
 import { pruneExpiredTombstones } from './reconciliation';
 import { openVaultSecret, verifyVaultSecret } from './sealed-secret';
-import type { VaultStore } from './store';
+import {
+  createMigrationStorage,
+  type MigrationStorage,
+} from './migration-storage';
+import type { VaultMigrationUpdate, VaultStore } from './store';
 import { initializeVault } from './store-init';
 import type { VaultStoredEntry } from './store-records';
 import type { VaultSubkeys } from './vault-keys';
@@ -79,6 +83,11 @@ export interface VaultReadRepository {
   writer(family: string): VaultFamilyWriter;
   /** Qualification-only lazy composition. Never called by ordinary vault open. */
   openCopilotPilotState(mode: CopilotPilotInitialization): CopilotPilotState;
+  /**
+   * Trusted composition only (CAN-8407): a copy slot's journal over this
+   * store, bound into the write path; null without held keys.
+   */
+  openMigrationSlot(slot: string): MigrationStorage | null;
   /** Drops the key and aborts a probe in flight. Idempotent. */
   dispose(): void;
 }
@@ -285,6 +294,7 @@ function createReadRepository(
   };
 
   let pilot: CopilotPilotComposition | undefined;
+  const copySlots: MigrationStorage[] = [];
   const writes = createVaultWritePath({
     view,
     holder,
@@ -294,7 +304,12 @@ function createReadRepository(
       entry.record !== null && !verified(entry, entry.record, keys),
     holdPut: options.holdPut,
     migrationIntent: (draft) =>
-      pilot?.bindIntent(draft) ?? options.migrationIntent?.(draft),
+      pilot?.bindIntent(draft) ??
+      copySlots.reduce<VaultMigrationUpdate | undefined>(
+        (bound, copy) => bound ?? copy.bindIntent(draft),
+        undefined,
+      ) ??
+      options.migrationIntent?.(draft),
     migrationAdmission: (family, key) => {
       if (
         !pilot &&
@@ -320,6 +335,17 @@ function createReadRepository(
         reconcile: () => writes.reconcile(),
       });
       return pilot.open(mode);
+    },
+    openMigrationSlot: (slot) => {
+      const keys = holder.keys();
+      if (!keys || keys.vaultId !== store.header?.vaultId) return null;
+      const copy = createMigrationStorage(store, keys, {
+        id: slot,
+        copy: true,
+        forgetImport: (family, key) => writes.forgetRetiredImport(family, key),
+      });
+      copySlots.push(copy);
+      return copy;
     },
     refresh: () => refreshed(holder.refresh()),
     probeKeyIfDue: () => refreshed(holder.probeIfDue()),

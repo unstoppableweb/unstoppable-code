@@ -10,7 +10,10 @@ import {
   type FilesystemLinkIo,
   type FilesystemLinkResolved,
 } from '@canopy/core-runtime/node';
-import { CanopyOperationError } from '@canopy/core-runtime';
+import {
+  CanopyOperationError,
+  type CanopyHandlerContext,
+} from '@canopy/core-runtime';
 import type {
   CanopyQueryHandlerMap,
   CanopyWorkspaceScope,
@@ -23,6 +26,7 @@ import {
   type FileBrowserRootsResult,
 } from '../lib/file-browser-roots';
 import { validateId } from '../lib/validation';
+import { REMOTE_DEVICE_PRINCIPAL_PREFIX } from './desktop-ipc-caller';
 import {
   requireDesktopScope,
   translateFilesServiceError,
@@ -59,7 +63,7 @@ export interface WorkerFilesystemReadAdapterOptions {
 }
 
 type WorkerFilesystemReadHandlerMap = Pick<
-  CanopyQueryHandlerMap,
+  CanopyQueryHandlerMap<CanopyHandlerContext>,
   'worker.filesystem.file.read' | 'worker.filesystem.link.resolve'
 >;
 
@@ -145,9 +149,12 @@ export function createWorkerFilesystemReadAdapter(
     },
     'worker.filesystem.link.resolve': async (
       params,
+      context,
     ): Promise<WorkerFilesystemLinkResolveResult> => {
       try {
         const { roots } = await readAdapterRoots(params.scope);
+        // Nobody can receive a resolution once its call has ended.
+        context.signal.throwIfAborted();
         const hostBase = options.projection?.linkHostBase?.() ?? null;
         const base: FilesystemLinkBase | undefined = params.base
           ? { kind: 'root', ...params.base }
@@ -164,6 +171,11 @@ export function createWorkerFilesystemReadAdapter(
           href: params.href,
           ...(base && { base }),
           ...(options.linkIo && { io: options.linkIo }),
+          // A paired controller's link text, through core.call or the bridge.
+          spelledInsideRootsOnly: context.caller.principalId.startsWith(
+            REMOTE_DEVICE_PRINCIPAL_PREFIX,
+          ),
+          signal: context.signal,
         });
         options.projection?.captureLink?.(resolved);
         return resolved.result;

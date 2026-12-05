@@ -707,7 +707,9 @@ it("serves the rest of a plan approval under planReview only, held to the shared
   expect(
     oneWindowInvocationAllowed('tracked-plans:update', write(), review),
   ).toBe(true);
-  for (const source of ['codex', 'ollama'])
+  // Antigravity too, since CAN-8904; a paired window offers it only under
+  // planAntigravity.
+  for (const source of ['codex', 'ollama', 'antigravity'])
     expect(
       oneWindowInvocationAllowed(
         'tracked-plans:update',
@@ -734,6 +736,8 @@ it("serves the rest of a plan approval under planReview only, held to the shared
     [unbound],
     write({ expectedRevision: 0 }),
     write({ expectedSource: 'opencode' }),
+    // No computer implements a Cursor plan yet (CAN-8962).
+    write({ expectedSource: 'cursor' }),
     write({ expectedReviewStatus: 'approved' }),
     write({ reviewStatus: 'dismissed' }),
     write({ dismissedAt: '2026-12-02T10:00:00.000Z' }),

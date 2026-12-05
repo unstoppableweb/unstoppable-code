@@ -53,13 +53,21 @@ export function createDeviceAiGatewaySettingsClient(): AccountOrganizationSettin
         message: 'Invalid input',
       });
     switch (operation) {
-      case 'account.settings.ai-gateway.read':
-        return { gateway: (await api.read()).gateway };
+      case 'account.settings.ai-gateway.read': {
+        const state = await api.read();
+        return {
+          gateway: state.gateway,
+          gatewayKind: state.gatewayKind ?? null,
+        };
+      }
       case 'account.settings.ai-gateway.update': {
         const parsed = personalAiGatewayUpdateSchema.safeParse(input);
         if (!parsed.success)
           throw new SettingsOperationError({ code: 'failed' });
-        return { gateway: await settle(api.update(parsed.data)) };
+        const gateway = await settle(api.update(parsed.data));
+        // The update answers the strict config alone; its kind is read beside.
+        const { gatewayKind } = await api.read();
+        return { gateway, gatewayKind: gatewayKind ?? null };
       }
       case 'account.settings.ai-gateway.connect': {
         const parsed = deviceConnectSchema.safeParse(input);

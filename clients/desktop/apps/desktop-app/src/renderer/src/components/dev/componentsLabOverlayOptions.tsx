@@ -88,7 +88,7 @@ function WindowPillStage(): JSX.Element {
         data-testid="lab-selection-window"
         className="w-90 text-xs fg-secondary"
       >
-        <Surface variant="inset" padding="tight">
+        <Surface variant="sunken" corner="8" padding="tight">
           Selected text in an editor
         </Surface>
       </div>

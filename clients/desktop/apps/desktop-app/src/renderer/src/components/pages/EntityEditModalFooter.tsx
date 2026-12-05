@@ -10,6 +10,7 @@ export interface EntityEditModalFooterProps {
   isCreate: boolean;
   saving: boolean;
   canSave: boolean;
+  deleteDisabled?: boolean;
   confirmDelete: boolean;
   onConfirmDeleteStart: () => void;
   onConfirmDeleteCancel: () => void;
@@ -64,6 +65,7 @@ export function EntityEditModalFooter({
   isCreate,
   saving,
   canSave,
+  deleteDisabled,
   confirmDelete,
   onConfirmDeleteStart,
   onConfirmDeleteCancel,
@@ -85,7 +87,7 @@ export function EntityEditModalFooter({
               variant="ghost-destructive"
               size="compact"
               onClick={onConfirmDeleteStart}
-              disabled={saving}
+              disabled={saving || deleteDisabled}
             >
               Delete
             </Button>
@@ -97,7 +99,7 @@ export function EntityEditModalFooter({
                 variant="destructive"
                 size="compact"
                 onClick={onDelete}
-                disabled={saving}
+                disabled={saving || deleteDisabled}
               >
                 Confirm
               </Button>

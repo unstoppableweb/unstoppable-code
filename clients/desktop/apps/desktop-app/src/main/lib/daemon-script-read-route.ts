@@ -8,9 +8,13 @@ import {
   recordScriptReadRoute,
   type ScriptReadRouteOperation,
 } from '@canopy/desktop-shared/node/work-counters';
-import type { WorkerScriptScope } from '@canopy/protocol/canopy-core';
+import type {
+  CanopyCallerDescriptor,
+  WorkerScriptScope,
+} from '@canopy/protocol/canopy-core';
 import type { ElectronDaemonClient } from '../canopy-runtime/electron-daemon-host';
 import { getElectronDaemonHealth } from '../canopy-runtime/electron-daemon-health';
+import { isDaemonRoutableCaller } from '../canopy-runtime/daemon-routable-caller';
 
 /**
  * Electron main's script run reads on the daemon (CAN-7663). The daemon reads
@@ -53,14 +57,18 @@ export function selectDaemonScriptRead(scope: WorkerScriptScope): boolean {
   );
 }
 
-/** One script run read: the daemon's answer on a selected host, else `inProcess`. */
+/**
+ * One script run read: the daemon's answer for a window of main's own
+ * renderer on a selected host, else `inProcess`.
+ */
 export async function readScriptRunsInDaemon<T>(
   operation: ScriptReadRouteOperation,
   scope: WorkerScriptScope,
+  caller: CanopyCallerDescriptor,
   read: (session: ElectronDaemonClient) => Promise<T>,
   inProcess: () => Promise<T>,
 ): Promise<T> {
-  if (!selectDaemonScriptRead(scope)) {
+  if (!isDaemonRoutableCaller(caller) || !selectDaemonScriptRead(scope)) {
     recordScriptReadRoute(operation, 'direct');
     return inProcess();
   }

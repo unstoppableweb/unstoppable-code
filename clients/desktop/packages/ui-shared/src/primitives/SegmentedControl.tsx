@@ -54,6 +54,8 @@ export interface SegmentedControlProps<T extends string> {
   readonly value: T | null;
   readonly options: readonly SegmentedControlOption<T>[];
   readonly onChange: (next: T) => void;
+  /** Activate an already selected option when a navigation key reaches it. */
+  readonly activateSelectedOnNavigation?: boolean;
   /** Accessible name for the group. */
   readonly label: string;
   /**
@@ -88,6 +90,8 @@ export interface SegmentedControlProps<T extends string> {
    * with the floating controls beside it.
    */
   readonly floating?: boolean;
+  /** Whether to slide the indicator when the selection changes. */
+  readonly animateSelection?: boolean;
 }
 
 /**
@@ -226,6 +230,7 @@ export function SegmentedControl<T extends string>({
   value,
   options,
   onChange,
+  activateSelectedOnNavigation = false,
   label,
   semantics = 'toggle',
   describedBy,
@@ -234,6 +239,7 @@ export function SegmentedControl<T extends string>({
   touchTarget = false,
   dataTestId,
   floating = false,
+  animateSelection = true,
 }: SegmentedControlProps<T>): JSX.Element {
   const rowDescriptionId = useSettingsRowDescriptionId();
   const trackRef = useRef<HTMLDivElement>(null);
@@ -251,9 +257,13 @@ export function SegmentedControl<T extends string>({
   useLayoutEffect(() => {
     const track = trackRef.current;
     if (!track) return;
-    placeSurface(track, measuredValueRef.current !== value, setSurface);
+    placeSurface(
+      track,
+      animateSelection && measuredValueRef.current !== value,
+      setSurface,
+    );
     measuredValueRef.current = value;
-  }, [value, layoutKey]);
+  }, [value, layoutKey, animateSelection]);
 
   // The track resizing with its panel, or a segment with its content, moves
   // the surface with it at once rather than trailing behind in a slide.
@@ -332,7 +342,10 @@ export function SegmentedControl<T extends string>({
       '[data-segment-index]',
     );
     segments?.[options.indexOf(option)]?.focus();
-    if (option.unavailable !== true && option.value !== value) {
+    if (
+      option.unavailable !== true &&
+      (option.value !== value || activateSelectedOnNavigation)
+    ) {
       onChange(option.value);
     }
   };

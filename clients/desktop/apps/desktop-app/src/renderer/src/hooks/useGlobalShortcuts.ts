@@ -1,8 +1,10 @@
 import { useEffect } from 'react';
 import {
-  PIPELINE_EDITOR_PROJECT_ID,
-  PIPELINE_EDITOR_WORKTREE_ID,
-} from '@canopy/desktop-shared/types';
+  currentPipelineAssistantTarget,
+  ensureLibraryAssistantTarget,
+  pipelineAssistantChatKey,
+  selectedOwnerKey,
+} from '@/components/pipeline/pipelineAssistantScope';
 import type { NavigationPage } from '@/stores/navigationStore';
 import { useNavigationStore } from '@/stores/navigationStore';
 import { useNavigationHistoryStore } from '@/stores/navigationHistoryStore';
@@ -215,10 +217,29 @@ function handleNewTabChord(target: EventTarget | null): void {
     // `openPipelineAssistantSurface` (the page persists the visibility
     // preference itself when handling it).
     requestPipelineAssistantOpen();
-    useChatStore.getState().createTab({
-      projectId: PIPELINE_EDITOR_PROJECT_ID,
-      worktreeId: PIPELINE_EDITOR_WORKTREE_ID,
-    });
+    // The shown assistant's own scope (phase 01g2): an open workflow's in
+    // its edit view, else the Library drawer's, resolved if it hasn't yet.
+    // An edit view whose scope is still resolving takes no new tab.
+    const shownTarget = currentPipelineAssistantTarget();
+    if (shownTarget) {
+      useChatStore.getState().createTab(shownTarget);
+    } else if (navigation.workflowEdit?.kind !== 'pipeline') {
+      const ownerKey = selectedOwnerKey();
+      void ensureLibraryAssistantTarget().then(
+        (libraryTarget) => {
+          // Only while the Library it was asked for is still what shows.
+          const now = useNavigationStore.getState();
+          if (
+            now.activePage !== 'workflows-library' ||
+            now.workflowEdit?.kind === 'pipeline' ||
+            selectedOwnerKey() !== ownerKey
+          )
+            return;
+          useChatStore.getState().createTab(libraryTarget);
+        },
+        () => undefined,
+      );
+    }
     return;
   }
 
@@ -248,22 +269,28 @@ function resolveComposerShortcutScope(): ComposerShortcutScope | null {
   }
 
   if (navigation.activePage === 'workflows-library') {
-    const assistantChat =
-      chatState.worktreeChats[
-        `${PIPELINE_EDITOR_PROJECT_ID}/${PIPELINE_EDITOR_WORKTREE_ID}`
-      ];
+    const assistantTarget = currentPipelineAssistantTarget();
+    const assistantChat = assistantTarget
+      ? chatState.worktreeChats[
+          pipelineAssistantChatKey(assistantTarget.worktreeId)
+        ]
+      : undefined;
     const assistantPanel = document.querySelector(
       '[data-testid="pipeline-chat-panel"]',
     );
     const assistantDrawerVisible =
       assistantPanel !== null && assistantPanel.getClientRects().length > 0;
-    if (!assistantChat?.activeTabId || !assistantDrawerVisible) {
+    if (
+      !assistantTarget ||
+      !assistantChat?.activeTabId ||
+      !assistantDrawerVisible
+    ) {
       return null;
     }
     return {
       scope: 'chat',
-      projectId: PIPELINE_EDITOR_PROJECT_ID,
-      worktreeId: PIPELINE_EDITOR_WORKTREE_ID,
+      projectId: assistantTarget.projectId,
+      worktreeId: assistantTarget.worktreeId,
       chatId: assistantChat.activeTabId,
     };
   }
@@ -601,19 +628,25 @@ export function handleGlobalShortcutKeyDown(
       // selected worktree. The page conditionally mounts the drawer and its
       // responsive classes can still hide a mounted panel, so rendered layout
       // presence gates dispatch and leaves the chord unclaimed when hidden.
-      const assistantChat =
-        chatState.worktreeChats[
-          `${PIPELINE_EDITOR_PROJECT_ID}/${PIPELINE_EDITOR_WORKTREE_ID}`
-        ];
+      const assistantTarget = currentPipelineAssistantTarget();
+      const assistantChat = assistantTarget
+        ? chatState.worktreeChats[
+            pipelineAssistantChatKey(assistantTarget.worktreeId)
+          ]
+        : undefined;
       const assistantPanel = document.querySelector(
         '[data-testid="pipeline-chat-panel"]',
       );
       const assistantDrawerVisible =
         assistantPanel !== null && assistantPanel.getClientRects().length > 0;
-      if (assistantChat?.activeTabId && assistantDrawerVisible) {
+      if (
+        assistantTarget &&
+        assistantChat?.activeTabId &&
+        assistantDrawerVisible
+      ) {
         const detail: ChatAttachmentShortcutTarget = {
-          projectId: PIPELINE_EDITOR_PROJECT_ID,
-          worktreeId: PIPELINE_EDITOR_WORKTREE_ID,
+          projectId: assistantTarget.projectId,
+          worktreeId: assistantTarget.worktreeId,
           chatId: assistantChat.activeTabId,
         };
         event.preventDefault();

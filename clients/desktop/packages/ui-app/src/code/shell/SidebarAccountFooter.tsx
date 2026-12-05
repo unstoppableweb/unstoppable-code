@@ -155,7 +155,7 @@ export function SidebarAccountRow({
   railActions,
   menu,
   menuAriaLabel = 'Account',
-  signedOutLabel = 'Sign in',
+  signedOutLabel = 'Log in',
   identityTone = 'inherit',
   rowAttributes,
   menuWidth = 'default',
@@ -260,7 +260,7 @@ export function SidebarAccountRow({
                 data-testid={testIds?.identity ?? 'sidebar-account-identity'}
                 title={displayName}
               >
-                {identity.signingIn ? 'Signing in…' : displayName}
+                {identity.signingIn ? 'Logging in…' : displayName}
               </span>
               {subtitle}
             </span>

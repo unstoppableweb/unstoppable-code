@@ -41,7 +41,7 @@ export interface ReachBackControllerDeps {
 
 export class ReachBackSignedOutError extends Error {
   constructor() {
-    super('Sign in to allow servers in cloud chats.');
+    super('Log in to allow servers in cloud chats.');
     this.name = 'ReachBackSignedOutError';
   }
 }

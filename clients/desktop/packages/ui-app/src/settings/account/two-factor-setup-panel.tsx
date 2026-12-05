@@ -278,8 +278,8 @@ export function TwoFactorSetupPanel({
           title="Two-factor authentication"
           subtitle={
             twoFactorEnabled
-              ? 'On. Signing in asks for a code from your authenticator app.'
-              : 'Ask for a code from an authenticator app when you sign in.'
+              ? 'On. Logging in asks for a code from your authenticator app.'
+              : 'Ask for a code from an authenticator app when you log in.'
           }
         />
       }
@@ -463,8 +463,8 @@ export function TwoFactorSetupPanel({
                       dataTestId="two-factor-setup-key"
                     >
                       <Surface
-                        variant="group"
-                        size="small"
+                        variant="subtle"
+                        corner="8"
                         className="overflow-hidden"
                       >
                         <code
@@ -508,7 +508,7 @@ export function TwoFactorSetupPanel({
                 <p className="text-s fg-secondary">
                   These codes are shown once. Store them somewhere safe.
                 </p>
-                <Surface variant="group" size="small" padding="compact">
+                <Surface variant="subtle" corner="8" padding="compact">
                   <ul
                     className={withPrivacyClass(
                       'grid grid-cols-2 gap-2',
@@ -547,7 +547,7 @@ export function TwoFactorSetupPanel({
                   </FormField>
                 ) : (
                   <p className="text-s fg-secondary">
-                    Signing in will no longer ask for a code.
+                    Logging in will no longer ask for a code.
                   </p>
                 )}
               </form>

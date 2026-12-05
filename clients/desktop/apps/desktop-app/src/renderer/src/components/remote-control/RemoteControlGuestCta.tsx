@@ -32,7 +32,7 @@ export function RemoteControlGuestCta({
 }: RemoteControlGuestCtaProps): JSX.Element {
   return (
     <Surface
-      variant="group"
+      variant="subtle"
       padding="compact"
       data-testid="remote-control-guest-cta"
     >
@@ -49,7 +49,7 @@ export function RemoteControlGuestCta({
           onClick={onCreateAccount}
           data-testid="remote-control-guest-cta-button"
         >
-          Sign in
+          Log in
         </Button>
       </div>
     </Surface>

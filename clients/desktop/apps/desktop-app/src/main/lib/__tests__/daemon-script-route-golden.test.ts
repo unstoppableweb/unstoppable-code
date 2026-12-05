@@ -154,7 +154,10 @@ import {
   createDesktopRuntime,
   type DesktopCanopyDispatcher,
 } from '../../canopy-runtime/desktop-runtime';
+import { remoteBridgeCaller } from '../../canopy-runtime/desktop-ipc-caller';
+import { LOCAL_DESKTOP_AUTHORITY_ID } from '../../canopy-runtime/desktop-runtime-identity';
 import { createWorkerScriptAdapter } from '../../canopy-runtime/worker-script-adapter';
+import type { CanopyQueryOptions } from '@canopy/core-runtime';
 import { markUnreachable } from '../../canopy-runtime/electron-daemon-connection';
 import { getDaemonScopeResolver } from '../../canopy-runtime/daemon-scope-resolver';
 import { registerScriptHandlers } from '../../ipc/scripts';
@@ -1180,16 +1183,98 @@ describePosix('daemon script route (CAN-5087)', () => {
   });
 });
 
+// Only Electron main's own windows take a script read or clear to the daemon
+// (CAN-8408, CAN-8983): window IPC, and the main and App Advisor windows'
+// renderer relay. A Remote Control device's bridge, an agent action, which
+// presents as the local desktop user, and any other principal, authority or
+// client stay in process.
+function windowCaller(
+  grants: CanopyCallerDescriptor['grants'],
+): CanopyCallerDescriptor {
+  return {
+    principalId: 'local-desktop-user',
+    clientInstanceId: 'electron-web-contents:1',
+    authorityId: LOCAL_DESKTOP_AUTHORITY_ID,
+    interfaceKind: 'desktop',
+    grants: [...grants],
+  };
+}
+
+/** A main window surface's relay caller, as the renderer relay dispatches it. */
+function relayCaller(
+  grants: CanopyCallerDescriptor['grants'],
+  surface: 'main' | 'app-advisor',
+): CanopyCallerDescriptor {
+  return {
+    ...windowCaller(grants),
+    principalId: `local-desktop-renderer:${surface}`,
+    clientInstanceId: 'renderer-relay:00000000-0000-4000-8000-000000000002',
+  };
+}
+
+const RELAY_SURFACES = [
+  ['the main window relay', 'main'],
+  ['the App Advisor window relay', 'app-advisor'],
+] as const;
+
+function nonWindowCallers(
+  grants: CanopyCallerDescriptor['grants'],
+): [string, CanopyCallerDescriptor][] {
+  const window = windowCaller(grants);
+  return [
+    [
+      'a relay surface of no main window',
+      {
+        ...relayCaller(grants, 'main'),
+        principalId: 'local-desktop-renderer:other',
+      },
+    ],
+    [
+      "the main relay surface on a window's client",
+      { ...window, principalId: 'local-desktop-renderer:main' },
+    ],
+    [
+      'the local principal on a relay client',
+      {
+        ...window,
+        clientInstanceId: relayCaller(grants, 'main').clientInstanceId,
+      },
+    ],
+    [
+      "a remote device's bridge",
+      remoteBridgeCaller(
+        { controllerDeviceId: 'phone-1', bridgeId: 7 },
+        grants,
+      ),
+    ],
+    [
+      'an agent action',
+      {
+        ...window,
+        clientInstanceId: 'agent-action:chat-1',
+        interfaceKind: 'mcp',
+      },
+    ],
+    [
+      "an agent interface on a window's client",
+      { ...window, interfaceKind: 'mcp' },
+    ],
+    [
+      'a local desktop client that is not a window',
+      { ...window, clientInstanceId: 'renderer' },
+    ],
+    ['another principal', { ...window, principalId: 'another-principal' }],
+    [
+      'the local principal on another authority',
+      { ...window, authorityId: 'another-authority' },
+    ],
+  ];
+}
+
 // CAN-7663: an orphaned run's group members, read through the real desktop
 // dispatcher and worker.script adapter.
 describePosix('daemon script reads (CAN-7663)', () => {
-  const READER: CanopyCallerDescriptor = {
-    principalId: 'local-desktop-user',
-    clientInstanceId: 'renderer',
-    authorityId: 'local',
-    interfaceKind: 'desktop',
-    grants: ['worker.script.read'],
-  };
+  const READER = windowCaller(['worker.script.read']);
   const groupMembers = (): Promise<unknown> =>
     runtime.query(
       'worker.script.execution.groupMembers',
@@ -1222,6 +1307,57 @@ describePosix('daemon script reads (CAN-7663)', () => {
           },
         ]);
         expect(local).not.toHaveBeenCalled();
+      } finally {
+        local.mockRestore();
+      }
+    },
+  );
+
+  it.each(RELAY_SURFACES)(
+    "reads %s's group members from the daemon",
+    async (_label, surface) => {
+      mockPlatform = 'darwin';
+      const local = jest.spyOn(desktopScriptWorker, 'groupMembers');
+      try {
+        await expect(
+          runtime.query(
+            'worker.script.execution.groupMembers',
+            {
+              scope: { workspaceId: 'project', worktreeId: 'task' },
+              scriptKey: 'echo',
+              executionId: 'not-a-run',
+            },
+            { caller: relayCaller(['worker.script.read'], surface) },
+          ),
+        ).rejects.toMatchObject(notOrphaned);
+        expect(reads()).toHaveLength(1);
+        expect(local).not.toHaveBeenCalled();
+      } finally {
+        local.mockRestore();
+      }
+    },
+  );
+
+  it.each(nonWindowCallers(['worker.script.read']))(
+    'reads the group members of %s in process, never asking the daemon',
+    async (_name, caller) => {
+      mockPlatform = 'darwin';
+      const local = jest.spyOn(desktopScriptWorker, 'groupMembers');
+      try {
+        await expect(
+          runtime.query(
+            'worker.script.execution.groupMembers',
+            {
+              scope: { workspaceId: 'project', worktreeId: 'task' },
+              scriptKey: 'echo',
+              executionId: 'not-a-run',
+            },
+            { caller },
+          ),
+        ).rejects.toMatchObject(notOrphaned);
+        expect(double.calls).toEqual([]);
+        expect(mockGet).not.toHaveBeenCalled();
+        expect(local).toHaveBeenCalledTimes(1);
       } finally {
         local.mockRestore();
       }
@@ -1268,13 +1404,7 @@ describePosix('daemon script reads (CAN-7663)', () => {
 // CAN-7663: each key's latest run and one key's run, read through the real
 // desktop dispatcher and worker.script adapter.
 describePosix('daemon script run log reads (CAN-7663)', () => {
-  const READER: CanopyCallerDescriptor = {
-    principalId: 'local-desktop-user',
-    clientInstanceId: 'renderer',
-    authorityId: 'local',
-    interfaceKind: 'desktop',
-    grants: ['worker.script.read'],
-  };
+  const READER = windowCaller(['worker.script.read']);
   const scope = { workspaceId: 'project', worktreeId: 'task' };
   const get = (): Promise<unknown> =>
     runtime.query(
@@ -1312,6 +1442,73 @@ describePosix('daemon script run log reads (CAN-7663)', () => {
         ]);
         expect(localGet).not.toHaveBeenCalled();
         expect(localList).not.toHaveBeenCalled();
+      } finally {
+        localGet.mockRestore();
+        localList.mockRestore();
+      }
+    },
+  );
+
+  it.each(RELAY_SURFACES)(
+    "reads %s's run and runs from the daemon",
+    async (_label, surface) => {
+      mockPlatform = 'darwin';
+      const caller = relayCaller(['worker.script.read'], surface);
+      const localGet = jest.spyOn(desktopScriptWorker, 'get');
+      const localList = jest.spyOn(desktopScriptWorker, 'list');
+      try {
+        await expect(
+          runtime.query(
+            'worker.script.execution.get',
+            { scope, scriptKey: 'echo', tailLines: 0 },
+            { caller },
+          ),
+        ).resolves.toEqual({ run: null });
+        await expect(
+          runtime.query(
+            'worker.script.execution.list',
+            { scope, tailLines: 0 },
+            { caller },
+          ),
+        ).resolves.toEqual({ runs: [] });
+        expect(reads()).toEqual([
+          'worker.script.execution.get',
+          'worker.script.execution.list',
+        ]);
+        expect(localGet).not.toHaveBeenCalled();
+        expect(localList).not.toHaveBeenCalled();
+      } finally {
+        localGet.mockRestore();
+        localList.mockRestore();
+      }
+    },
+  );
+
+  it.each(nonWindowCallers(['worker.script.read']))(
+    'reads a run and the runs of %s in process, never asking the daemon',
+    async (_name, caller) => {
+      mockPlatform = 'darwin';
+      const localGet = jest.spyOn(desktopScriptWorker, 'get');
+      const localList = jest.spyOn(desktopScriptWorker, 'list');
+      try {
+        await expect(
+          runtime.query(
+            'worker.script.execution.get',
+            { scope, scriptKey: 'echo', tailLines: 0 },
+            { caller },
+          ),
+        ).resolves.toEqual({ run: null });
+        await expect(
+          runtime.query(
+            'worker.script.execution.list',
+            { scope, tailLines: 0 },
+            { caller },
+          ),
+        ).resolves.toEqual({ runs: [] });
+        expect(double.calls).toEqual([]);
+        expect(mockGet).not.toHaveBeenCalled();
+        expect(localGet).toHaveBeenCalledTimes(1);
+        expect(localList).toHaveBeenCalledTimes(1);
       } finally {
         localGet.mockRestore();
         localList.mockRestore();
@@ -1367,13 +1564,7 @@ describePosix('daemon script run log reads (CAN-7663)', () => {
 // CAN-7663: each routed script run read counts where it ran in the `route`
 // work counters, which a performance receipt reads as route evidence.
 describePosix('daemon script read route records (CAN-7663)', () => {
-  const READER: CanopyCallerDescriptor = {
-    principalId: 'local-desktop-user',
-    clientInstanceId: 'renderer',
-    authorityId: 'local',
-    interfaceKind: 'desktop',
-    grants: ['worker.script.read'],
-  };
+  const READER = windowCaller(['worker.script.read']);
   const scope = { workspaceId: 'project', worktreeId: 'task' };
   const readAll = async (): Promise<void> => {
     await runtime.query(
@@ -1452,13 +1643,7 @@ describePosix('daemon script read route records (CAN-7663)', () => {
 // CAN-7663: a finished run's clear, sent through the real desktop dispatcher
 // and worker.script adapter with the caller's key.
 describePosix('daemon script run clears (CAN-7663)', () => {
-  const CLEARER: CanopyCallerDescriptor = {
-    principalId: 'local-desktop-user',
-    clientInstanceId: 'renderer',
-    authorityId: 'local',
-    interfaceKind: 'desktop',
-    grants: ['worker.script.execute'],
-  };
+  const CLEARER = windowCaller(['worker.script.execute']);
   const params = {
     scope: { workspaceId: 'project', worktreeId: 'task' },
     scriptKey: 'echo',
@@ -1514,7 +1699,7 @@ describePosix('daemon script run clears (CAN-7663)', () => {
     },
   );
 
-  it("keeps two principals' clears apart when they reuse a key, and replays a retry", async () => {
+  it("clears another principal's run in process on the window's key, and replays the window's retry", async () => {
     mockPlatform = 'darwin';
     const other: CanopyCallerDescriptor = {
       ...CLEARER,
@@ -1526,17 +1711,64 @@ describePosix('daemon script run clears (CAN-7663)', () => {
         caller,
         metadata: { idempotencyKey: 'clear-key' },
       });
-    await expect(as(CLEARER)).resolves.toEqual({ cleared: false });
-    await expect(as(other)).resolves.toEqual({ cleared: false });
-    await expect(as(CLEARER)).resolves.toEqual({ cleared: false });
-    expect(clears().map(({ idempotencyKey }) => idempotencyKey)).toEqual([
-      boundKey('local-desktop-user', 'clear-key'),
-      boundKey('remote-user', 'clear-key'),
-    ]);
-    expect(boundKey('local-desktop-user', 'clear-key')).not.toBe(
-      boundKey('remote-user', 'clear-key'),
-    );
+    const local = jest.spyOn(desktopScriptWorker, 'clear');
+    try {
+      await expect(as(CLEARER)).resolves.toEqual({ cleared: false });
+      await expect(as(other)).resolves.toEqual({ cleared: false });
+      await expect(as(CLEARER)).resolves.toEqual({ cleared: false });
+      expect(clears().map(({ idempotencyKey }) => idempotencyKey)).toEqual([
+        boundKey('local-desktop-user', 'clear-key'),
+      ]);
+      expect(local).toHaveBeenCalledTimes(1);
+    } finally {
+      local.mockRestore();
+    }
   });
+
+  it.each(RELAY_SURFACES)(
+    "clears %s's run on the daemon with its bound key",
+    async (_label, surface) => {
+      mockPlatform = 'darwin';
+      const local = jest.spyOn(desktopScriptWorker, 'clear');
+      try {
+        await expect(
+          runtime.instruction('worker.script.execution.clear', params, {
+            caller: relayCaller(['worker.script.execute'], surface),
+            metadata: { idempotencyKey: 'clear-key' },
+          }),
+        ).resolves.toEqual({ cleared: false });
+        expect(clears().map(({ idempotencyKey }) => idempotencyKey)).toEqual([
+          boundKey(`local-desktop-renderer:${surface}`, 'clear-key'),
+        ]);
+        expect(local).not.toHaveBeenCalled();
+        expect(clearRoutes()).toEqual({ 'scripts.clear.daemon.served': 1 });
+      } finally {
+        local.mockRestore();
+      }
+    },
+  );
+
+  it.each(nonWindowCallers(['worker.script.execute']))(
+    'clears the run of %s in process, never asking the daemon',
+    async (_name, caller) => {
+      mockPlatform = 'darwin';
+      const local = jest.spyOn(desktopScriptWorker, 'clear');
+      try {
+        await expect(
+          runtime.instruction('worker.script.execution.clear', params, {
+            caller,
+            metadata: { idempotencyKey: 'clear-key' },
+          }),
+        ).resolves.toEqual({ cleared: false });
+        expect(double.calls).toEqual([]);
+        expect(mockGet).not.toHaveBeenCalled();
+        expect(local).toHaveBeenCalledTimes(1);
+        expect(clearRoutes()).toEqual({ 'scripts.clear.direct': 1 });
+      } finally {
+        local.mockRestore();
+      }
+    },
+  );
 
   it('replays a same-key clear after the route changes, with nothing cleared again', async () => {
     mockPlatform = 'darwin';
@@ -1647,4 +1879,111 @@ describePosix('daemon script run clears (CAN-7663)', () => {
       local.mockRestore();
     }
   });
+});
+
+// An orphaned run's Stop is routed by the host that started it, not by the
+// caller (CAN-8408 exception): main's grant check runs first, so a caller
+// without worker.script.execute is refused before any host is asked.
+describePosix('daemon script stop grant (CAN-8987)', () => {
+  it.each(nonWindowCallers(['worker.script.read']))(
+    'refuses the Stop of %s without the execute grant, asking neither host',
+    async (_name, caller) => {
+      mockPlatform = 'darwin';
+      const local = jest.spyOn(desktopScriptWorker, 'stopOrphan');
+      try {
+        await expect(
+          runtime.instruction(
+            'worker.script.execution.stop',
+            {
+              scope: { workspaceId: 'project', worktreeId: 'task' },
+              scriptKey: 'echo',
+              executionId: 'not-a-run',
+              mode: 'stop',
+            },
+            { caller, metadata: { idempotencyKey: 'stop-key' } },
+          ),
+        ).rejects.toMatchObject({ payload: { kind: 'permission_denied' } });
+        expect(double.calls).toEqual([]);
+        expect(mockGet).not.toHaveBeenCalled();
+        expect(local).not.toHaveBeenCalled();
+      } finally {
+        local.mockRestore();
+      }
+    },
+  );
+});
+
+// A caller with no identity, or without the operation's grant, is refused by
+// main's dispatcher before any route is chosen (CAN-8987).
+describePosix('daemon script read and clear refusals (CAN-8987)', () => {
+  const scope = { workspaceId: 'project', worktreeId: 'task' };
+  const anonymous = {} as unknown as CanopyQueryOptions;
+  const ungranted = { caller: windowCaller([]) };
+  const calls: [
+    string,
+    'get' | 'list' | 'groupMembers' | 'clear',
+    (options: CanopyQueryOptions) => Promise<unknown>,
+  ][] = [
+    [
+      'run read',
+      'get',
+      (options) =>
+        runtime.query(
+          'worker.script.execution.get',
+          { scope, scriptKey: 'echo', tailLines: 0 },
+          options,
+        ),
+    ],
+    [
+      'run list',
+      'list',
+      (options) =>
+        runtime.query(
+          'worker.script.execution.list',
+          { scope, tailLines: 0 },
+          options,
+        ),
+    ],
+    [
+      'group members read',
+      'groupMembers',
+      (options) =>
+        runtime.query(
+          'worker.script.execution.groupMembers',
+          { scope, scriptKey: 'echo', executionId: 'not-a-run' },
+          options,
+        ),
+    ],
+    [
+      'clear',
+      'clear',
+      (options) =>
+        runtime.instruction(
+          'worker.script.execution.clear',
+          { scope, scriptKey: 'echo', executionId: 'not-a-run' },
+          { ...options, metadata: { idempotencyKey: 'clear-key' } },
+        ),
+    ],
+  ];
+
+  it.each(calls)(
+    'refuses the %s of a caller with no identity, and of one without the grant, asking neither host',
+    async (_name, method, call) => {
+      mockPlatform = 'darwin';
+      const local = jest.spyOn(desktopScriptWorker, method);
+      try {
+        await expect(call(anonymous)).rejects.toMatchObject({
+          payload: { kind: 'unauthenticated' },
+        });
+        await expect(call(ungranted)).rejects.toMatchObject({
+          payload: { kind: 'permission_denied' },
+        });
+        expect(double.calls).toEqual([]);
+        expect(mockGet).not.toHaveBeenCalled();
+        expect(local).not.toHaveBeenCalled();
+      } finally {
+        local.mockRestore();
+      }
+    },
+  );
 });

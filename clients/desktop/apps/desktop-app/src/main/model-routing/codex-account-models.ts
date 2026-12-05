@@ -68,8 +68,7 @@ const MAX_PAGES = 10;
 const RETRY_DELAYS_MS = [10_000, 30_000, 90_000];
 const CATALOG_FAILURE_MESSAGE =
   "Couldn't check Codex speed availability. Try again.";
-const EMPTY_CATALOG_MESSAGE =
-  "Codex didn't report any models for this sign-in.";
+const EMPTY_CATALOG_MESSAGE = "Codex didn't report any models for this login.";
 const ROUTE_FAILURE_MESSAGE =
   "Couldn't check Ultra fast on the account proxy. Try again.";
 const ROUTE_EMPTY_MESSAGE = "The account proxy didn't report any Codex models.";

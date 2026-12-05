@@ -465,8 +465,8 @@ function AdvisorReportContent({
             {inefficiencies.map((item, index) => (
               <Surface
                 as="li"
-                variant="group"
-                size="small"
+                variant="subtle"
+                corner="8"
                 key={`${item.title}-${index}`}
               >
                 <div className="flex flex-col px-3 py-2 gap-1">

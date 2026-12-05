@@ -37,7 +37,12 @@ export function ForkedContainerNotice({
   if (provenance === null) return null;
 
   return (
-    <Surface variant="notice-strip" className="shrink-0">
+    <Surface
+      variant="well"
+      boundary="bottom"
+      padding="compact-toolbar"
+      className="shrink-0"
+    >
       <ForkedFromNotice provenance={provenance} focusRef={provenanceRef} />
     </Surface>
   );

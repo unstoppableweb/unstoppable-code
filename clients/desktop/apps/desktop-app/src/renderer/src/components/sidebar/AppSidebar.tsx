@@ -2857,6 +2857,9 @@ export function AppSidebar({
     [onNavigate],
   );
   const botsSidebar = useDesktopBotsSidebar({
+    appAdvisorEntries,
+    appAdvisorActiveEntryId,
+    appAdvisorDocked,
     appAdvisorOpen,
     appAdvisorThinking,
     appAdvisorUnread,

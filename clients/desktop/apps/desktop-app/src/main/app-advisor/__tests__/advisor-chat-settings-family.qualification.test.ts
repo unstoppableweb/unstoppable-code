@@ -31,6 +31,7 @@ jest.mock('../advisor-chat-settings-host', () => ({
   mainAdvisorChatSettingsHost: (): AdvisorChatSettingsHost => mockHost,
 }));
 
+import { PIPELINE_EDITOR_PROJECT_ID } from '@canopy/desktop-shared/types';
 import { normalizePluginSelections } from '@canopy/execution-engine/lib/plugin-selections-normalization';
 import { AdvisorActionRuns } from '@canopy/core-runtime/node/agent/advisor';
 import { OperationService } from '@canopy/core-runtime/node/operations';
@@ -95,6 +96,12 @@ function recordingHost(): AdvisorChatSettingsHost {
     readUiState: () => Promise.resolve(ui),
     readTabs: () =>
       Promise.resolve({ activeTabId: 'chat-1', tabs: [storedTab] }),
+    // The selected owner's Library workflow assistant scope (phase 01g2).
+    pipelineAssistantScope: () =>
+      Promise.resolve({
+        projectId: PIPELINE_EDITOR_PROJECT_ID,
+        worktreeId: 'wf-00000000-0000-4000-8000-000000000001',
+      }),
     locateCoworkChat: (projectId, chatId) => {
       (calls.locate ??= []).push([projectId, chatId]);
       return Promise.resolve(

@@ -1,3 +1,4 @@
+import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
 import {
   useCallback,
   useEffect,
@@ -20,19 +21,19 @@ import {
   speechModelLoadFailedGuidance,
 } from '../lib/voice/voice-error';
 import {
-  formatModelSize,
+  percentOf,
   useSpeechModelStatus,
   type SpeechModelResult,
 } from './useSpeechModelStatus';
 import type { UseVoiceTranscriptionResult } from './useVoiceTranscription';
 
 /**
- * `offering`: the notice shows. `pending`: this composer chose Download and
- * owns the automatic start. `starting`: the model verified and the automatic
- * start runs. `waiting`: another composer owns the download; this one only
- * shows its mic as preparing.
+ * `pending`: this composer started the download and owns the automatic
+ * start. `starting`: the model verified and the automatic start runs.
+ * `waiting`: another composer owns the download; this one only shows its
+ * mic as preparing.
  */
-type Phase = 'idle' | 'offering' | 'pending' | 'starting' | 'waiting';
+type Phase = 'idle' | 'pending' | 'starting' | 'waiting';
 
 /** Failed status reads in a row, while pending, before giving up. */
 const MAX_READ_FAILURES = 3;
@@ -55,14 +56,21 @@ export interface UseSpeechModelPromptInput {
 }
 
 export interface UseSpeechModelPromptResult {
-  /** Render the download notice. */
-  readonly offering: boolean;
-  /** The download's size, such as "269 MB"; null when it couldn't be read. */
-  readonly size: string | null;
+  /**
+   * This composer is downloading the speech model for its take: the
+   * recording row shows the download's progress in place of the words.
+   */
+  readonly downloading: boolean;
+  /** The download's progress while `downloading`; null before the first read. */
+  readonly percent: number | null;
   /** The mic shows "Downloading the speech model…" and takes no starts. */
   readonly preparing: boolean;
-  readonly download: () => void;
-  readonly notNow: () => void;
+  /**
+   * No take starts, and a download this composer started stops (one it
+   * joined goes on). Partial files stay, so the next download picks up
+   * where it stopped.
+   */
+  readonly cancel: () => void;
   /**
    * Call before a mic or shortcut start. True when another composer owns the
    * download: this one shows the preparing mic instead, and must not start.
@@ -71,11 +79,11 @@ export interface UseSpeechModelPromptResult {
 }
 
 /**
- * The composer's offer of the Linux speech model download (CAN-7341). A mic
- * click with no model shows a notice; Download starts the existing download,
- * and the first composer to choose it starts dictation once the model
- * verifies. Every asynchronous result is applied only in the phase it was
- * started in.
+ * The speech model download from the composer's microphone, as voice mode
+ * gets ready on first use: a mic click with no model starts the download
+ * at once, the recording row shows its progress, and the first composer to
+ * start it starts dictation once the model verifies (CAN-7341). Every
+ * asynchronous result is applied only in the phase it was started in.
  */
 export function useSpeechModelPrompt({
   voice,
@@ -86,10 +94,9 @@ export function useSpeechModelPrompt({
   const [phase, setPhaseState] = useState<Phase>('idle');
   const phaseRef = useRef<Phase>('idle');
   const phaseEpochRef = useRef(0);
-  const [offerRead, setOfferRead] = useState<{
-    readonly settled: boolean;
-    readonly size: string | null;
-  }>({ settled: false, size: null });
+  const [percent, setPercent] = useState<number | null>(null);
+  /** This composer's install started the download (rather than joining one). */
+  const startedDownloadRef = useRef(false);
   const readFailuresRef = useRef(0);
   const notInstalledReadsRef = useRef(0);
   const recheckTimerRef = useRef<number | null>(null);
@@ -114,6 +121,7 @@ export function useSpeechModelPrompt({
       // Every phase starts with a fresh status: nothing read for an earlier
       // phase can drive this one.
       reset();
+      setPercent(null);
       setPhaseState(next);
     },
     [reset],
@@ -138,17 +146,7 @@ export function useSpeechModelPrompt({
   }, [leave, setPhase]);
 
   onResultRef.current = (result: SpeechModelResult): void => {
-    const current = phaseRef.current;
-    if (current === 'offering') {
-      if (result.kind !== 'read') return;
-      const size =
-        'status' in result && result.status.model
-          ? formatModelSize(result.status.model.sizeBytes)
-          : null;
-      setOfferRead({ settled: true, size });
-      return;
-    }
-    if (current !== 'pending') return;
+    if (phaseRef.current !== 'pending') return;
     if ('error' in result) {
       if (result.kind === 'action') {
         voiceRef.current.reportError(speechModelDownloadFailedGuidance());
@@ -171,6 +169,7 @@ export function useSpeechModelPrompt({
       leave();
       return;
     }
+    if (status.progress) setPercent(percentOf(status));
     switch (status.state) {
       case 'downloading':
         // Downloading again after `notInstalled` is a new attempt: the one
@@ -211,8 +210,8 @@ export function useSpeechModelPrompt({
     }
   };
 
-  // A request from this destination opens the notice, or waits behind the
-  // composer that owns the download.
+  // A request from this destination starts the download, or waits behind
+  // the composer that owns it.
   const request = voice.speechModelRequest;
   const handledSeqRef = useRef<number | null>(null);
   useEffect(() => {
@@ -220,16 +219,27 @@ export function useSpeechModelPrompt({
     handledSeqRef.current = request.seq;
     if (!enabled || resetKey === null || request.destinationKey !== resetKey)
       return;
-    const current = phaseRef.current;
-    if (current !== 'idle' && current !== 'offering') return;
-    if (hasOtherSpeechModelAutostartOwner(ownerId)) {
+    if (phaseRef.current !== 'idle') return;
+    if (!tryClaimSpeechModelAutostart(ownerId)) {
       setPhase('waiting');
       return;
     }
-    setOfferRead({ settled: false, size: null });
-    setPhase('offering');
-    void refresh();
-  }, [request, enabled, resetKey, ownerId, refresh, setPhase]);
+    readFailuresRef.current = 0;
+    notInstalledReadsRef.current = 0;
+    startedDownloadRef.current = false;
+    setPhase('pending');
+    const epoch = phaseEpochRef.current;
+    void act(async () => {
+      // Joining a download Settings already started: discarding here must
+      // not stop it.
+      const before = await window.api.voice.speechModel.status();
+      // Discarded while the status was read: start nothing.
+      if (epoch !== phaseEpochRef.current) return before;
+      startedDownloadRef.current =
+        before.state !== 'downloading' && before.state !== 'verifying';
+      return window.api.voice.speechModel.install();
+    });
+  }, [request, enabled, resetKey, ownerId, act, setPhase]);
 
   // A destination change, or a mic that becomes unavailable, ends everything
   // this composer started; a start in flight is cancelled first.
@@ -259,52 +269,42 @@ export function useSpeechModelPrompt({
     [ownerId],
   );
 
-  // Once another composer owns the download, an open offer here becomes the
-  // preparing mic, so its Download can never claim a later start (AC 8). A
-  // composer waiting behind another returns to idle once nobody owns it.
+  // A composer waiting behind another returns to idle once nobody owns the
+  // download.
   const owner = useSyncExternalStore(
     subscribeSpeechModelAutostart,
     getSpeechModelAutostartOwner,
   );
   useEffect(() => {
-    const current = phaseRef.current;
-    if (current === 'waiting' && owner === null) setPhase('idle');
-    else if (current === 'offering' && owner !== null && owner !== ownerId)
-      setPhase('waiting');
-  }, [owner, ownerId, phase, setPhase]);
+    if (phaseRef.current === 'waiting' && owner === null) setPhase('idle');
+  }, [owner, phase, setPhase]);
 
-  const download = useCallback((): void => {
-    if (phaseRef.current !== 'offering') return;
-    if (!tryClaimSpeechModelAutostart(ownerId)) {
-      setPhase('waiting');
-      return;
-    }
-    readFailuresRef.current = 0;
-    notInstalledReadsRef.current = 0;
-    setPhase('pending');
-    void act(() => window.api.voice.speechModel.install());
-  }, [ownerId, act, setPhase]);
+  // A mic click starts the download without asking, as voice mode does, so
+  // discarding it right away stops it again.
+  const cancel = useCallback((): void => {
+    if (phaseRef.current !== 'pending') return;
+    leave();
+    if (!startedDownloadRef.current) return;
+    // Nothing waits on it any more: a failed cancel only goes to the error
+    // reports, and Settings still shows the download.
+    void window.api.voice.speechModel.cancel().catch(reportClientAppError);
+  }, [leave]);
 
-  const notNow = useCallback((): void => {
-    if (phaseRef.current === 'offering') setPhase('idle');
-  }, [setPhase]);
-
-  // The first composer to choose Download starts dictation; until it has, a
-  // mic or shortcut start anywhere else only shows the download (AC 8).
+  // The first composer to start the download starts dictation; until it
+  // has, a mic or shortcut start anywhere else only shows the download
+  // (AC 8).
   const interceptStart = useCallback((): boolean => {
     if (!hasOtherSpeechModelAutostartOwner(ownerId)) return false;
-    const current = phaseRef.current;
-    if (current === 'idle' || current === 'offering') setPhase('waiting');
+    if (phaseRef.current === 'idle') setPhase('waiting');
     return true;
   }, [ownerId, setPhase]);
 
   return {
-    offering: phase === 'offering' && offerRead.settled,
-    size: offerRead.size,
+    downloading: phase === 'pending',
+    percent,
     preparing:
       phase === 'pending' || phase === 'starting' || phase === 'waiting',
-    download,
-    notNow,
+    cancel,
     interceptStart,
   };
 }

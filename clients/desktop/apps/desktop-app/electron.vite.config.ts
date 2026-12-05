@@ -27,6 +27,8 @@ import { randomUUID } from 'node:crypto';
 import { dirname, resolve } from 'path';
 import { fileURLToPath } from 'url';
 import type { Plugin, UserConfig } from 'vite';
+import type { TransformResult } from 'rollup';
+import { transformSync } from '@babel/core';
 import { defineConfig, externalizeDepsPlugin } from 'electron-vite';
 import type { UserConfig as ElectronViteUserConfig } from 'electron-vite';
 import { build as esbuildBuild } from 'esbuild';
@@ -40,6 +42,33 @@ import {
   rendererReactWorkHookPlugin,
 } from './src/main/build/renderer-react-work-hook';
 import { rendererStylesheetCredentialPlugin } from './src/main/build/renderer-stylesheet-credentials';
+
+// Keep Babel's syntax tree bounded to one module rather than the whole main chunk.
+function mainBytecodeArrowsPlugin(): Plugin {
+  return {
+    name: 'canopy:main-bytecode-arrows',
+    apply: 'build',
+    enforce: 'post',
+    transform: {
+      order: 'post',
+      handler(code, id): TransformResult {
+        if (!code.includes('=>')) return null;
+        const result = transformSync(code, {
+          plugins: ['@babel/plugin-transform-arrow-functions'],
+          sourceMaps: true,
+          inputSourceMap: false,
+          babelrc: false,
+          configFile: false,
+          filename: id,
+          sourceType: 'unambiguous',
+        });
+        return result?.code == null
+          ? null
+          : { code: result.code, map: result.map };
+      },
+    },
+  };
+}
 
 function pdfWorkerAssetsPlugin(): Plugin {
   return {
@@ -1147,6 +1176,9 @@ export default defineConfig(({ mode }) => {
     main: {
       plugins: [
         ...mainPreloadPlugins,
+        ...(process.env.NODE_ENV_ELECTRON_VITE === 'production'
+          ? [mainBytecodeArrowsPlugin()]
+          : []),
         workspaceBundleGuardPlugin(),
         ...e2eBuildInputGuardPlugins('main'),
         mainSourcemapIdentityPlugin(),
@@ -1214,6 +1246,7 @@ export default defineConfig(({ mode }) => {
         commonjsOptions: workspaceCommonjsOptions,
         bytecode: {
           removeBundleJS: false,
+          transformArrowFunctions: false,
         },
         minify: true,
         sourcemap: rendererSourceMapsEnabled
@@ -1227,6 +1260,8 @@ export default defineConfig(({ mode }) => {
             // intact. Keep main bytecode as a single module so dynamic helpers
             // still resolve to in-module exports at runtime.
             inlineDynamicImports: true,
+            // Inlined dynamic imports must not reintroduce arrows after Babel.
+            generatedCode: { arrowFunctions: false },
           },
         },
       },

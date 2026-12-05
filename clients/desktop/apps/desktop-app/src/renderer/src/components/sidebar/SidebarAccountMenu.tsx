@@ -103,7 +103,7 @@ import { UpdatePrompt } from './UpdatePrompt';
  * error explains it. Any stage can throw, including the token exchange, so it
  * doesn't claim the start failed (CAN-6895).
  */
-const SIGN_IN_FAILED_COPY = "Couldn't sign in.";
+const SIGN_IN_FAILED_COPY = "Couldn't log in.";
 
 /**
  * The `Sync paused` row's explanation (CAN-3512). Activity
@@ -468,7 +468,7 @@ export function SidebarAccountMenu({
     ? 'Sign out'
     : showGuestTrialAction
       ? GUEST_SIGN_IN_CTA_LABEL
-      : 'Sign in';
+      : 'Log in';
 
   return (
     <>

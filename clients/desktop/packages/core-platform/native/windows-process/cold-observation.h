@@ -471,10 +471,41 @@ static int cold_inspect_with_hosts(DWORD pid, DWORD exempt, ULONGLONG *identity,
   if (!address || sizeof wow_query != sizeof address) goto done;
   memcpy(&wow_query, &address, sizeof wow_query);
   if (!wow_query(process, &machine, &native_machine)) goto done;
+#if defined(_M_ARM64)
+  if (native_machine != IMAGE_FILE_MACHINE_ARM64 ||
+      (machine != IMAGE_FILE_MACHINE_UNKNOWN && machine != IMAGE_FILE_MACHINE_I386)) {
+    goto done;
+  }
+  {
+    /* On ARM64 Windows, IsWow64Process2 reports IMAGE_FILE_MACHINE_UNKNOWN for
+     * both native ARM64 and emulated x64 (Prism) / ARM64EC processes. Confirm
+     * the actual process architecture via ProcessMachineTypeInfo (class 9). */
+    typedef BOOL (WINAPI *PROCESS_INFO_QUERY)(HANDLE, ULONG, PVOID, DWORD);
+    PROCESS_INFO_QUERY process_info;
+    struct { USHORT process_machine, reserved; ULONG attributes; } machine_info = {0};
+    stage = "ProcessMachineTypeInfo";
+    address = GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "GetProcessInformation");
+    if (!address || sizeof process_info != sizeof address) goto done;
+    memcpy(&process_info, &address, sizeof process_info);
+    if (!process_info(process, 9, &machine_info, (DWORD)sizeof machine_info)) goto done;
+    if (machine == IMAGE_FILE_MACHINE_UNKNOWN) {
+      if (machine_info.process_machine != IMAGE_FILE_MACHINE_ARM64 ||
+          (machine_info.attributes & 4UL) != 0) {
+        SetLastError(ERROR_NOT_SUPPORTED);
+        goto done;
+      }
+    } else if (machine_info.process_machine != IMAGE_FILE_MACHINE_I386 ||
+               (machine_info.attributes & 4UL) == 0) {
+      SetLastError(ERROR_NOT_SUPPORTED);
+      goto done;
+    }
+  }
+#else
   if (native_machine != IMAGE_FILE_MACHINE_AMD64 ||
       (machine != IMAGE_FILE_MACHINE_UNKNOWN && machine != IMAGE_FILE_MACHINE_I386)) {
     goto done;
   }
+#endif
   wow64 = machine == IMAGE_FILE_MACHINE_I386;
   stage = "initial liveness";
   if (WaitForSingleObject(process, 0) != WAIT_TIMEOUT) goto done;

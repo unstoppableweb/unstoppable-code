@@ -286,7 +286,7 @@ export function PrivacyTab(): JSX.Element {
         onClick={() => openCloudAccountSettings()}
         data-testid="settings-cloud-sync-status-sign-in"
       >
-        Sign in
+        Log in
       </Button>
     );
   } else if (syncProblem?.fix === 'try-again') {

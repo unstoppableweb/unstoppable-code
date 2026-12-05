@@ -313,7 +313,8 @@ export function createSettingsWriteFollowUps(
       case 'organization.delete':
       case 'organization.leave':
         return effects.refresh;
-      case 'organization.settings.projectDefaults.update': {
+      case 'organization.settings.projectDefaults.update':
+      case 'organization.settings.recommendedConnectors.projects': {
         const organizationId = projectDefaultsUpdateOrganizationId(
           name,
           validatedInput,

@@ -25,9 +25,16 @@ import {
   type ChatCommandEnvelope,
 } from '@canopy/desktop-shared/types';
 import {
+  APP_ADVISOR_BOT_ID,
+  APP_ADVISOR_PROJECT_ID,
+  BOT_PRIMARY_SCOPE_ID,
   botIdForProjectId,
   isBotProjectId,
 } from '@canopy/protocol/chat-targets';
+import {
+  assertBotChatScope,
+  readPersonSendPrimaryChatId,
+} from '../bots/bot-chat-scope';
 import type { TaskCreator } from '@canopy/desktop-shared/types';
 import {
   AgentChatSendError,
@@ -137,6 +144,37 @@ function definedSeed(
   return Object.keys(defined).length > 0 ? defined : undefined;
 }
 
+/**
+ * CAN-9023: with the Bots experiment on, a Task the Orchestrator creates for
+ * itself (`bots.create_task` for the Orchestrator, from one of its own chats)
+ * opens as a new chat tab beside its Primary instead, as a quick prompt and a
+ * Slack thread do. Another Bot's or a project agent's creation, a workflow
+ * run, a task chat, Bots off and a Primary not yet named keep today's path.
+ *
+ * The one place the route is decided, and only for a caller that opted in
+ * with `ownTaskPrimaryTab`: the canonical agent action
+ * (`app-advisor/runtime.ts`). Every other caller keeps a registered Work
+ * Entry: the legacy `advisor-chat.*` adapter and the pipeline debug chat,
+ * whose `{ workEntryId, chatId }` result later sends and chats address, and
+ * the project-chat adapter, the project and pipeline ports, which never
+ * create an Orchestrator Task for the Orchestrator.
+ */
+export async function routesOwnTaskToPrimaryScope(
+  action: ChatCreationAction,
+  context: Pick<AgentChatSendContext, 'caller' | 'ownTaskPrimaryTab'>,
+): Promise<boolean> {
+  const { caller } = context;
+  if (
+    context.ownTaskPrimaryTab !== true ||
+    caller.kind !== 'app_advisor' ||
+    caller.source.projectId !== APP_ADVISOR_PROJECT_ID ||
+    action.type !== 'bots.create_task' ||
+    action.botId !== APP_ADVISOR_BOT_ID
+  )
+    return false;
+  return (await readPersonSendPrimaryChatId(APP_ADVISOR_BOT_ID)) !== null;
+}
+
 /** Create without navigation; initial input uses the canonical trusted send path. */
 export async function dispatchAgentChatCreation(
   action: ChatCreationAction,
@@ -144,9 +182,15 @@ export async function dispatchAgentChatCreation(
 ): Promise<CreatedTaskChatReceipt> {
   try {
     let createdBy: TaskCreator | undefined;
-    const receipt = await create(action, context, (creator) => {
-      createdBy = creator;
-    });
+    const ownTab = await routesOwnTaskToPrimaryScope(action, context);
+    const receipt = await create(
+      action,
+      context,
+      (creator) => {
+        createdBy = creator;
+      },
+      ownTab,
+    );
     // BOTS-21: a Bot monitors the project task it created. The task is
     // committed already, so monitoring never fails the creation.
     if (
@@ -287,6 +331,8 @@ async function create(
   input: ChatCreationAction,
   context: AgentChatSendContext,
   noteCreator: (creator: TaskCreator) => void,
+  /** CAN-9023: the Orchestrator's own Task opens as a Primary scope tab. */
+  ownTab = false,
 ): Promise<CreatedTaskChatReceipt> {
   const parsed = parseChatCreationAction(input);
   if (!parsed.ok)
@@ -314,6 +360,24 @@ async function create(
   const projectAction =
     action.type === 'projects.create_task' ||
     action.type === 'projects.create_task_chat';
+  // CAN-9022: trusted, an automation run's own tab in the Primary scope. A
+  // run acting for an agent keeps creating its Task.
+  if (context.primaryScopeTab === true && !automationRun)
+    throw new AgentChatSendError(
+      'unsupported_action',
+      'Only an automation run creates a chat in the Primary scope.',
+    );
+  // CAN-9023: or the Orchestrator's own Task, decided by the caller of
+  // `create` from the trusted sender, never from the action.
+  const ownPrimaryTab =
+    ownTab &&
+    trusted.kind === 'app_advisor' &&
+    action.type === 'bots.create_task';
+  const primaryScopeTab = context.primaryScopeTab === true || ownPrimaryTab;
+  const ownTabTitle =
+    ownPrimaryTab && action.type === 'bots.create_task'
+      ? action.title?.trim() || undefined
+      : undefined;
   // CAN-5479: a converted agent automation's run keeps what its native
   // action set, which its send step verified, while the seed is exactly it.
   const nativeGrant =
@@ -329,7 +393,10 @@ async function create(
     caller = pipelineDiscoveryCaller(trusted.source);
   } else {
     source = await canonicalSource(trusted.source);
-    if ((trusted.kind === 'app_advisor') !== isBotProjectId(source.projectId))
+    if (
+      (trusted.kind === 'app_advisor') !== isBotProjectId(source.projectId) ||
+      (ownPrimaryTab && source.projectId !== APP_ADVISOR_PROJECT_ID)
+    )
       throw new AgentChatSendError(
         'validation_failed',
         'The trusted sender runtime is inconsistent.',
@@ -380,8 +447,9 @@ async function create(
   // A seed's model gets the same checks as an explicit one.
   const requestedModel = actionModel ?? newChatSeed?.model;
   // A code task's ID is its new worktree's, known once that is created.
-  let taskId =
-    'taskId' in action
+  let taskId = ownPrimaryTab
+    ? BOT_PRIMARY_SCOPE_ID
+    : 'taskId' in action
       ? action.taskId
       : trusted.kind === 'pipeline' && context.plannedTaskId !== undefined
         ? context.plannedTaskId
@@ -522,7 +590,35 @@ async function create(
   } else {
     const bot = await requireReadyBotForAgent(action.botId, caller);
     projectId = bot.projectId;
-    if (
+    if (primaryScopeTab) {
+      // CAN-9022: an automation's own tab beside the Orchestrator's Primary,
+      // admitted by the same scope check as + and Cmd/Ctrl+T. CAN-9023: or
+      // the Orchestrator's own new Task, opened there instead.
+      if (
+        bot.botId !== APP_ADVISOR_BOT_ID ||
+        (ownPrimaryTab
+          ? action.type !== 'bots.create_task'
+          : action.type !== 'bots.create_task_chat' ||
+            action.taskId !== BOT_PRIMARY_SCOPE_ID)
+      )
+        throw new AgentChatSendError(
+          'unsupported_action',
+          "Only an automation's chat in the Orchestrator's Primary scope is created here.",
+        );
+      try {
+        await assertBotChatScope(
+          { projectId, worktreeId: BOT_PRIMARY_SCOPE_ID },
+          'create',
+        );
+      } catch (error) {
+        throw new AgentChatSendError(
+          'target_not_ready',
+          error instanceof Error
+            ? error.message
+            : "The Orchestrator's Primary chat is not available.",
+        );
+      }
+    } else if (
       action.type === 'bots.create_task_chat' &&
       isBotPrimaryScopeTask(bot.botId, action.taskId)
     )
@@ -530,7 +626,7 @@ async function create(
         'unsupported_action',
         'The home scope is not a Task. Create a Task with bots.create_task.',
       );
-    if (action.type === 'bots.create_task_chat') {
+    if (action.type === 'bots.create_task_chat' && !primaryScopeTab) {
       const entries = await readBotEntries(bot.botId);
       await runResolvedBotEffect(effectTarget, botAdmission, () => {
         if (!entries.some((entry) => entry.id === action.taskId))
@@ -543,8 +639,9 @@ async function create(
   }
 
   const taskCreated =
-    action.type === 'projects.create_task' ||
-    action.type === 'bots.create_task';
+    !ownPrimaryTab &&
+    (action.type === 'projects.create_task' ||
+      action.type === 'bots.create_task');
   let chatId: string | undefined;
   let replayedTab = false;
   /** The harness the replayed chat already holds, to re-apply a missed pin. */
@@ -586,7 +683,8 @@ async function create(
     !replayedTab &&
     !newChatSeed &&
     context.newChat !== true &&
-    !replacesStarter
+    !replacesStarter &&
+    !primaryScopeTab
   ) {
     const { isReusableEmptyChatTab, isInheritedAntigravityDraft } =
       await import('../services/chat-service');
@@ -625,7 +723,13 @@ async function create(
   // blank starter. A seed still needs its own chat, so the starter is replaced
   // in the same commit and the task keeps one chat, as the native send did.
   let starterTabId: string | undefined;
-  if (chatCreated && !replayedTab && !taskCreated && replacesStarter) {
+  if (
+    chatCreated &&
+    !replayedTab &&
+    !taskCreated &&
+    replacesStarter &&
+    !primaryScopeTab
+  ) {
     const { isReusableEmptyChatTab } = await import('../services/chat-service');
     const { tabs } = (await readTaskRuntimeSnapshot(projectId, taskId))
       .tabsFile;
@@ -680,7 +784,19 @@ async function create(
             ),
             executionOptions: {
               preserveActiveTab: true,
-              ...(botAdmission ? { canCommitCreate: assertCurrent } : {}),
+              ...(botAdmission || primaryScopeTab
+                ? {
+                    // The Primary scope is re-checked as the tab commits:
+                    // Bots turned off or the Primary gone refuses it.
+                    canCommitCreate: (): boolean =>
+                      (!botAdmission || assertCurrent()) &&
+                      (!primaryScopeTab ||
+                        isBotPrimaryScopeTask(
+                          APP_ADVISOR_BOT_ID,
+                          BOT_PRIMARY_SCOPE_ID,
+                        )),
+                  }
+                : {}),
             },
           },
         ),
@@ -901,6 +1017,8 @@ async function create(
         // A pipeline's own bot settings; never project defaults.
         seed = { ...newChatSeed };
       }
+      // CAN-9023: the Task's title names the tab that replaces it.
+      if (ownTabTitle !== undefined) seed = { ...seed, title: ownTabTitle };
       // Advisor resolves its own defaults at its first send, just like
       // advisor-chat.create_entry. Do not stamp project defaults on bots.
       if (taskCreated && !codeTask) {

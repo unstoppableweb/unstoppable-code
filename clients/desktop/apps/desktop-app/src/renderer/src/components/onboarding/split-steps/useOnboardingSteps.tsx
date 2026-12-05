@@ -29,6 +29,7 @@ import {
   type ConsentDataChoicesSeed,
 } from '../useConsentDataChoices';
 import { OnboardingAgents } from './OnboardingAgents';
+import { useOnboardingGatewayDraftStore } from './onboardingGatewayDraft';
 import { OnboardingTerms, OnboardingWelcomePoints } from './OnboardingTerms';
 import type { OnboardingProjects } from './useOnboardingProjects';
 
@@ -163,6 +164,7 @@ export function useOnboardingSteps({
   const savingTerms = useRef(false);
   const [termsSaving, setTermsSaving] = useState(false);
   const roleErrorId = useId();
+  const [gatewaySaving, setGatewaySaving] = useState(false);
   const [roleSave, setRoleSave] = useState<'idle' | 'saving' | 'failed'>(
     'idle',
   );
@@ -344,7 +346,31 @@ export function useOnboardingSteps({
     return {
       ...base,
       parts: {
-        primary: { label: 'Next', run: forward },
+        primary: {
+          label: 'Next',
+          disabled: gatewaySaving,
+          // A gateway connected with models chosen is saved first, as its
+          // own Save would; a failed save keeps the step, with the setup's
+          // error, for Next to try again.
+          run: (): void => {
+            const save = useOnboardingGatewayDraftStore.getState().save;
+            if (save === null) {
+              forward();
+              return;
+            }
+            setGatewaySaving(true);
+            void save().then(
+              (saved): void => {
+                setGatewaySaving(false);
+                if (saved && current.current === 'agents') forward();
+              },
+              (error: unknown): void => {
+                reportClientAppError(error);
+                setGatewaySaving(false);
+              },
+            );
+          },
+        },
         content: <OnboardingAgents />,
       },
     };

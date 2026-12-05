@@ -271,6 +271,7 @@ const PAGE_SPECS: Readonly<
         'settings-diff-agents',
         'agent-alias-model',
         'settings-controls',
+        'messaging-apps',
       ],
     },
     {

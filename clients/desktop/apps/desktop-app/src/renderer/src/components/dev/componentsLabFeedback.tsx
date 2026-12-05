@@ -103,7 +103,7 @@ export function NoticeSpecimen(): JSX.Element {
             <Notice
               errorSource="preview-components-lab-feedback"
               intent="destructive"
-              title="Sign-in expired"
+              title="Login expired"
               role="none"
               actionsPlacement="below"
               actions={
@@ -112,11 +112,11 @@ export function NoticeSpecimen(): JSX.Element {
                   <NoticeButton variant="secondary">
                     Open organizations
                   </NoticeButton>
-                  <NoticeButton variant="primary">Sign in</NoticeButton>
+                  <NoticeButton variant="primary">Log in</NoticeButton>
                 </>
               }
             >
-              Sign in again to keep syncing this workspace.
+              Log in again to keep syncing this workspace.
             </Notice>
           </div>
         </SpecimenCell>

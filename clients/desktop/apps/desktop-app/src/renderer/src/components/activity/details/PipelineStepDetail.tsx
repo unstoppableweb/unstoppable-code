@@ -522,7 +522,7 @@ export function PipelineStepDetail({
               Loading output…
             </div>
           ) : logViewMode === 'rich' && richTranscriptAvailable ? (
-            <Surface variant="group" className="overflow-hidden">
+            <Surface variant="subtle" className="overflow-hidden">
               <div
                 className="min-h-40 overflow-auto px-3 py-2"
                 ref={richContentRef}

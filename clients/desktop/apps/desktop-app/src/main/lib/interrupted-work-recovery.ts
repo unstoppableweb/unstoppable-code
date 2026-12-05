@@ -3,7 +3,7 @@ import { isDaemonPipelineDefinitionOwner } from '@canopy/core-runtime/node/pipel
 import { logMainProcessWarn } from './main-process-logging';
 import { join } from 'node:path';
 import { utilityProcess } from 'electron';
-import { getAppWorkspacesRootDir, getWorkspacesRootDir } from './paths';
+import { interruptedWorkScanStartMessage } from './interrupted-work-scan-message';
 import { getChatStateService } from '../services/chat-state-service';
 import { createElectronExecutionRuntime } from '../pipelines/execution-runtime';
 import { whenPipelineInstallsRecovered } from '../pipelines/pipeline-install-intents';
@@ -45,10 +45,7 @@ function scan(executionsDir: string): Promise<InterruptedWorkScan> {
           );
       },
     );
-    child.postMessage({
-      roots: [getWorkspacesRootDir(), getAppWorkspacesRootDir()],
-      executionsDir,
-    });
+    child.postMessage(interruptedWorkScanStartMessage(executionsDir));
   });
 }
 

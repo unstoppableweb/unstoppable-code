@@ -93,7 +93,7 @@ export function GuestUpgradeNudge(): JSX.Element | null {
   const handleSignIn = (): void => {
     useCloudConnectGateStore.getState().requestConnect(
       {
-        title: `Sign in to ${CLOUD_NAME}`,
+        title: `Log in to ${CLOUD_NAME}`,
         // No subheading: its first half repeated the panel's benefit rows and
         // its second half ("already available") told a guest the headline perk
         // needs no account. See `guest-cta-copy.ts` for the tone rules.
@@ -106,43 +106,45 @@ export function GuestUpgradeNudge(): JSX.Element | null {
   };
 
   return (
-    <Surface
-      variant="guest-nudge"
-      padding="default"
-      gap="item"
-      role="status"
-      aria-live="polite"
-      data-testid="guest-upgrade-nudge"
-      className="pointer-events-auto"
-    >
-      <div className="flex items-start gap-3">
-        <Stack gap="tight" className="min-w-0 flex-1">
-          <p className="text-s font-medium fg-primary">
-            Enjoying {brandText.appName}?
-          </p>
-          <p className="text-s fg-secondary">{GUEST_UPGRADE_NUDGE_BODY}</p>
-        </Stack>
-        <Button
-          variant="ghost"
-          size="sm"
-          iconOnly
-          onClick={() => setDismissed(true)}
-          data-testid="guest-upgrade-nudge-dismiss"
-          aria-label="Dismiss sign-in reminder"
-        >
-          <CloseMediumIcon size={16} aria-hidden="true" />
-        </Button>
-      </div>
-      <div className="flex items-center gap-2">
-        <Button
-          size="sm"
-          variant="primary"
-          onClick={handleSignIn}
-          data-testid="guest-upgrade-nudge-sign-in"
-        >
-          Sign in
-        </Button>
-      </div>
-    </Surface>
+    <div className="pointer-events-auto animate-slide-up">
+      <Surface
+        variant="elevated"
+        corner="16"
+        padding="default"
+        gap="item"
+        role="status"
+        aria-live="polite"
+        data-testid="guest-upgrade-nudge"
+      >
+        <div className="flex items-start gap-3">
+          <Stack gap="tight" className="min-w-0 flex-1">
+            <p className="text-s font-medium fg-primary">
+              Enjoying {brandText.appName}?
+            </p>
+            <p className="text-s fg-secondary">{GUEST_UPGRADE_NUDGE_BODY}</p>
+          </Stack>
+          <Button
+            variant="ghost"
+            size="sm"
+            iconOnly
+            onClick={() => setDismissed(true)}
+            data-testid="guest-upgrade-nudge-dismiss"
+            aria-label="Dismiss login reminder"
+          >
+            <CloseMediumIcon size={16} aria-hidden="true" />
+          </Button>
+        </div>
+        <div className="flex items-center gap-2">
+          <Button
+            size="sm"
+            variant="primary"
+            onClick={handleSignIn}
+            data-testid="guest-upgrade-nudge-sign-in"
+          >
+            Log in
+          </Button>
+        </div>
+      </Surface>
+    </div>
   );
 }

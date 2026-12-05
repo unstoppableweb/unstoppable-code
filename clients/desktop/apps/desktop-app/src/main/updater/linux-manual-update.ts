@@ -1,6 +1,8 @@
 import { execFile } from 'node:child_process';
+import { createReadStream } from 'node:fs';
 import { readdir, readFile, realpath } from 'node:fs/promises';
 import { join } from 'node:path';
+import { isNativeError } from 'node:util/types';
 import { BRAND } from '@canopy/brand/current';
 
 /** Architectures with a published Debian package; nothing else is offered. */
@@ -20,6 +22,12 @@ export type PackageManagedLinuxInstallSource = Extract<
   LinuxInstallSource,
   { packageName: string }
 >;
+
+type LinuxInstallProbe =
+  | Exclude<LinuxInstallSource, { kind: 'pacman' }>
+  | (Extract<LinuxInstallSource, { kind: 'pacman' }> & {
+      ownedPath: string;
+    });
 
 export interface LinuxInstallRoots {
   dpkgInfoDir?: string;
@@ -73,7 +81,7 @@ function pacmanSections(text: string): Map<string, string[]> {
   for (const line of text.split('\n')) {
     const header = /^%([A-Z0-9]+)%$/.exec(line);
     if (header) {
-      current = [];
+      current = sections.get(header[1]) ?? [];
       sections.set(header[1], current);
     } else if (line === '') {
       current = null;
@@ -92,21 +100,88 @@ function singleValue(
   return values?.length === 1 ? values[0] : null;
 }
 
-async function pacmanOwnedVersion(
+const MAX_PACMAN_ENTRY_BYTES = 4 * 1024 * 1024;
+
+async function readPacmanEntryFile(path: string): Promise<string | null> {
+  const input = createReadStream(path, {
+    encoding: 'utf8',
+    end: MAX_PACMAN_ENTRY_BYTES,
+  });
+  let text = '';
+  let bytes = 0;
+  try {
+    for await (const chunk of input) {
+      if (typeof chunk !== 'string')
+        throw new Error('Expected UTF-8 pacman entry data');
+      bytes += Buffer.byteLength(chunk, 'utf8');
+      if (bytes > MAX_PACMAN_ENTRY_BYTES) return null;
+      text += chunk;
+    }
+    return text;
+  } catch (error) {
+    if (isNativeError(error) && 'code' in error && error.code === 'ENOENT')
+      return null;
+    throw error;
+  } finally {
+    input.destroy();
+  }
+}
+
+export async function readPacmanEntryVersion(
   entryDir: string,
   packageName: string,
   ownedPath: string,
 ): Promise<string | null> {
+  const descText = await readPacmanEntryFile(join(entryDir, 'desc'));
+  if (descText === null) return null;
+  const desc = pacmanSections(descText);
+  const version = singleValue(desc, 'VERSION');
+  if (singleValue(desc, 'NAME') !== packageName || !version) return null;
+  const filesText = await readPacmanEntryFile(join(entryDir, 'files'));
+  if (filesText === null) return null;
+  return pacmanSections(filesText).get('FILES')?.includes(ownedPath)
+    ? version
+    : null;
+}
+
+export type PacmanEntriesObservation =
+  | { kind: 'observed'; versions: string[] }
+  | { kind: 'unreadable'; error: NodeJS.ErrnoException };
+
+export async function observePacmanEntries(
+  localDir: string,
+  packageName: string,
+  ownedPath: string,
+): Promise<PacmanEntriesObservation> {
+  let entries;
   try {
-    const desc = pacmanSections(await readFile(join(entryDir, 'desc'), 'utf8'));
-    const version = singleValue(desc, 'VERSION');
-    if (singleValue(desc, 'NAME') !== packageName || !version) return null;
-    const files = pacmanSections(
-      await readFile(join(entryDir, 'files'), 'utf8'),
-    );
-    return files.get('FILES')?.includes(ownedPath) ? version : null;
-  } catch {
-    return null;
+    entries = await readdir(localDir, { withFileTypes: true });
+  } catch (error) {
+    if (isNativeError(error) && 'code' in error && error.code === 'ENOENT')
+      return { kind: 'observed', versions: [] };
+    return {
+      kind: 'unreadable',
+      error: isNativeError(error) ? error : new Error(String(error)),
+    };
+  }
+  const versions: string[] = [];
+  try {
+    for (const entry of entries) {
+      if (!entry.isDirectory() || !entry.name.startsWith(`${packageName}-`))
+        continue;
+      const version = await readPacmanEntryVersion(
+        join(localDir, entry.name),
+        packageName,
+        ownedPath,
+      );
+      if (version) versions.push(version);
+    }
+    return { kind: 'observed', versions };
+  } catch (error) {
+    return {
+      kind: 'unreadable',
+      error: isNativeError(error) ? error : new Error(String(error)),
+    };
   }
 }
 
@@ -114,26 +189,24 @@ async function detectPacman(
   packageName: string,
   pacmanLocalDir: string,
   execPath: string,
-): Promise<LinuxInstallSource> {
+): Promise<LinuxInstallProbe> {
   try {
     const resolved = await realpath(execPath);
     if (!resolved.startsWith('/')) return { kind: 'unknown' };
     // pacman records owned paths relative to the filesystem root.
     const ownedPath = resolved.slice(1);
-    const entries = await readdir(pacmanLocalDir, { withFileTypes: true });
-    const versions: string[] = [];
-    for (const entry of entries) {
-      if (!entry.isDirectory() || !entry.name.startsWith(`${packageName}-`))
-        continue;
-      const version = await pacmanOwnedVersion(
-        join(pacmanLocalDir, entry.name),
-        packageName,
-        ownedPath,
-      );
-      if (version) versions.push(version);
-    }
-    return versions.length === 1
-      ? { kind: 'pacman', packageName, version: versions[0] }
+    const observed = await observePacmanEntries(
+      pacmanLocalDir,
+      packageName,
+      ownedPath,
+    );
+    return observed.kind === 'observed' && observed.versions.length === 1
+      ? {
+          kind: 'pacman',
+          packageName,
+          version: observed.versions[0],
+          ownedPath,
+        }
       : { kind: 'unknown' };
   } catch {
     return { kind: 'unknown' };
@@ -141,9 +214,9 @@ async function detectPacman(
 }
 
 /** Reads ownership records directly: no subprocess, no elevation, no writes. */
-export async function detectLinuxInstallSource(
+export async function probeLinuxInstallSource(
   roots: LinuxInstallRoots = {},
-): Promise<LinuxInstallSource> {
+): Promise<LinuxInstallProbe> {
   if (process.env.APPIMAGE || process.env.APPDIR) return { kind: 'appimage' };
   if (processArchitecture() === null) return { kind: 'unknown' };
   const packageName = linuxPackageName();
@@ -161,6 +234,19 @@ export async function detectLinuxInstallSource(
     roots.pacmanLocalDir ?? '/var/lib/pacman/local',
     execPath,
   );
+}
+
+export async function detectLinuxInstallSource(
+  roots: LinuxInstallRoots = {},
+): Promise<LinuxInstallSource> {
+  const source = await probeLinuxInstallSource(roots);
+  return source.kind === 'pacman'
+    ? {
+        kind: 'pacman',
+        packageName: source.packageName,
+        version: source.version,
+      }
+    : source;
 }
 
 function dpkgPrintArchitecture(): Promise<string | null> {

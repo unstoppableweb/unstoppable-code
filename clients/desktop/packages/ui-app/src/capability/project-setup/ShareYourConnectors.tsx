@@ -135,7 +135,7 @@ export function ShareYourConnectors({
           </p>
           <p className="text-xs text-pretty fg-secondary">
             The organization signs in to the service separately, so everyone in
-            this project can use it. Your own sign-in stays yours.
+            this project can use it. Your own login stays yours.
           </p>
         </div>
       </div>
@@ -196,7 +196,7 @@ export function ShareYourConnectors({
                 data-testid="project-setup-share-yours-confirm"
                 onClick={() => void share(confirming)}
               >
-                Sign in and share
+                Log in and share
               </Button>
             </>
           }
@@ -209,9 +209,8 @@ export function ShareYourConnectors({
             details={busy ? undefined : error?.details}
           />
           <p className="text-s text-pretty fg-secondary">
-            You’ll sign in again as the organization. Your own connector and its
-            sign-in don’t change, and nobody in the project sees the new
-            sign-in.
+            You’ll log in again as the organization. Your own connector and its
+            login don’t change, and nobody in the project sees the new login.
           </p>
         </DialogModal>
       )}

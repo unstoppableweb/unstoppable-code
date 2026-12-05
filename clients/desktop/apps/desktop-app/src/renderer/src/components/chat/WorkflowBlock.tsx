@@ -62,7 +62,7 @@ export function WorkflowBlock({
         data-testid="workflow-block"
         data-tool-use-id={toolUseId}
         data-launched={launched ? 'true' : 'false'}
-        variant="group"
+        variant="subtle"
       >
         <ControlButton
           type="button"

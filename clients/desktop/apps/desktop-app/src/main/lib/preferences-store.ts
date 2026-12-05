@@ -83,13 +83,17 @@ import { normalizePreferences } from '@canopy/desktop-shared/node/preferences/no
 import {
   CLIENT_LOCAL_PREFERENCE_KEYS,
   createPreferencesRepository,
+  isPreferencesEnablementChainUnbroken,
   preserveStoredKeys,
+  type ExpectedEnablementGeneration,
   type PreferencesDocument as PreferencesDocumentPort,
   type PreferencesDocumentSlot,
   type PreferencesAuthorityRead as RepositoryAuthorityRead,
+  type PreferencesEnablementSnapshot,
   type PreferencesGenerationStamp,
   type PreferencesRepositoryHooks,
   type PreferencesChange,
+  type PreferencesUpdateContext,
   type StoredPreferencesPayloadRead,
 } from '@canopy/core-runtime/node/preferences';
 import { DESKTOP_PREFERENCES_CODEC } from '@canopy/desktop-shared/node/preferences/desktop-preferences-codec';
@@ -526,10 +530,57 @@ const saveHooks: Omit<
   onCommitted: (next) => applyDomainCommitted(next),
 };
 
+type PipelineEnablementChangeObserver = (
+  changedIds: readonly string[],
+) => Promise<void>;
+
+const pipelineEnablementChangeObservers =
+  new Set<PipelineEnablementChangeObserver>();
+
+/**
+ * Registers an observer notified durably inside `beforeSave` whenever
+ * `disabledPipelineIds` changes (CAN-8244 phase 01h3).
+ */
+export function registerPipelineEnablementChangeObserver(
+  observer: PipelineEnablementChangeObserver,
+): () => void {
+  pipelineEnablementChangeObservers.add(observer);
+  return () => {
+    pipelineEnablementChangeObservers.delete(observer);
+  };
+}
+
+function changedDisabledPipelineIds(
+  previous: readonly string[],
+  next: readonly string[],
+): string[] {
+  const prevSet = new Set(previous);
+  const nextSet = new Set(next);
+  const changed: string[] = [];
+  for (const id of prevSet) if (!nextSet.has(id)) changed.push(id);
+  for (const id of nextSet) if (!prevSet.has(id)) changed.push(id);
+  return changed;
+}
+
+async function notifyPipelineEnablementChange(
+  change: DomainPreferenceChange,
+): Promise<void> {
+  if (pipelineEnablementChangeObservers.size === 0) return;
+  const changed = changedDisabledPipelineIds(
+    change.previous.disabledPipelineIds,
+    change.next.disabledPipelineIds,
+  );
+  if (changed.length === 0) return;
+  for (const observer of pipelineEnablementChangeObservers) {
+    await observer(changed);
+  }
+}
+
 const preferencesHooks: PreferencesRepositoryHooks<StoredDomainPreferences> = {
   ...saveHooks,
   beforeSave: async (change, document): Promise<void> => {
     noticeCopilotSelectionChanging(change);
+    await notifyPipelineEnablementChange(change);
     await recordUsageDataRevocations(
       createUsageDataConsentJournal(document.key),
       change.next.usageData,
@@ -576,8 +627,9 @@ const preferencesRepository =
 const daemonPreferencesHooks: DaemonPreferencesHooks<StoredDomainPreferences> =
   {
     ...saveHooks,
-    beforeSave: (change): Promise<void> => {
+    beforeSave: async (change): Promise<void> => {
       noticeCopilotSelectionChanging(change);
+      await notifyPipelineEnablementChange(change);
       // As the in-process journal's `deny`: a revoked flow stops in main
       // before the save can land, so an unknown outcome never leaves it on.
       const revoked = USAGE_DATA_KEYS.filter(
@@ -902,6 +954,102 @@ export async function readPersistedPreferencesFile(): Promise<PreferencesData> {
  */
 export async function hasPersistedPreferencesFile(): Promise<boolean> {
   return domainPreferences.hasPersistedState();
+}
+
+/**
+ * Reads the current `preferences.json` generation and enablement-chain state
+ * after waiting for queued preference writes (CAN-8244 phase 01h3).
+ */
+export async function readPreferencesEnablementSnapshot(): Promise<PreferencesEnablementSnapshot> {
+  await domainPreferences.idle();
+  return preferencesRepository.readEnablementSnapshot();
+}
+
+function snapshotFromUpdateContext(
+  latest: StoredDomainPreferences,
+  context: PreferencesUpdateContext,
+): PreferencesEnablementSnapshot {
+  if (!context.persisted) {
+    return {
+      status: 'absent',
+      generation: 0,
+      lastEnablementAwareGeneration: null,
+      enablementChainSinceGeneration: null,
+      disabledPipelineIds: latest.disabledPipelineIds,
+    };
+  }
+  if (context.generation === null) {
+    return {
+      status: 'unreadable',
+      generation: 0,
+      lastEnablementAwareGeneration: null,
+      enablementChainSinceGeneration: null,
+      disabledPipelineIds: [],
+    };
+  }
+  return {
+    status: 'ok',
+    generation: context.generation,
+    lastEnablementAwareGeneration: context.lastEnablementAwareGeneration,
+    enablementChainSinceGeneration: context.enablementChainSinceGeneration,
+    disabledPipelineIds: latest.disabledPipelineIds,
+  };
+}
+
+/**
+ * Updates `disabledPipelineIds` for `definitionId` only when the enablement
+ * chain from `expected` is unbroken, checked inside the serialized write queue.
+ */
+export async function updatePipelineEnabledIfChainUnbroken(
+  definitionId: string,
+  enabled: boolean,
+  expected: ExpectedEnablementGeneration,
+): Promise<{
+  readonly applied: boolean;
+  readonly currentEnabled: boolean;
+  readonly committed?: PreferencesData;
+}> {
+  return enqueueCompositeWrite(async () => {
+    await clientLocalPreferences.ready();
+    const preSnapshot = await readPreferencesEnablementSnapshot();
+    if (preSnapshot.status === 'unreadable') {
+      throw new Error(
+        'Preferences are unreadable; workflow enablement cannot be confirmed.',
+      );
+    }
+    if (!isPreferencesEnablementChainUnbroken(expected, preSnapshot)) {
+      return {
+        applied: false,
+        currentEnabled: !preSnapshot.disabledPipelineIds.includes(definitionId),
+      };
+    }
+    let applied = false;
+    const change = await domainPreferences.update(
+      (latest, context) => {
+        applied = false;
+        const snapshot =
+          context === undefined
+            ? preSnapshot
+            : snapshotFromUpdateContext(latest, context);
+        if (!isPreferencesEnablementChainUnbroken(expected, snapshot)) {
+          return null;
+        }
+        const ids = new Set(latest.disabledPipelineIds);
+        if (enabled) ids.delete(definitionId);
+        else ids.add(definitionId);
+        applied = true;
+        return { disabledPipelineIds: Array.from(ids) };
+      },
+      undefined,
+      { route: 'internal' },
+    );
+    const merged = withClientLocal(change.next);
+    return {
+      applied,
+      currentEnabled: !change.next.disabledPipelineIds.includes(definitionId),
+      ...(applied ? { committed: merged } : {}),
+    };
+  });
 }
 
 /**

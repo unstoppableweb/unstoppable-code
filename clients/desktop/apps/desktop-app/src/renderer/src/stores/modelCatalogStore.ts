@@ -674,6 +674,7 @@ export const useModelCatalogStore = create<ModelCatalogState>((set, get) => ({
         account,
         localModelGatewayProjection(
           device.status === 'fulfilled' ? device.value?.gateway : undefined,
+          device.status === 'fulfilled' ? device.value?.gatewayKind : undefined,
         ),
       );
       if (

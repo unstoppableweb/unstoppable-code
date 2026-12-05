@@ -2428,7 +2428,7 @@ export function PipelineTriggerModal({
 
             {repoSelector}
 
-            <Surface variant="group" className="">
+            <Surface variant="subtle" className="">
               <div className="flex items-center gap-3 px-3 py-2.5">
                 <PipelineGlyph icon={selectedPipeline.info.icon} />
                 <div className="min-w-0 flex-1">

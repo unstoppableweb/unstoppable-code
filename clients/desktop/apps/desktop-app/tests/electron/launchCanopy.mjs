@@ -2799,6 +2799,7 @@ async function launchCanopyUnmeasured(options) {
       {
         ...options.env,
         ...buildE2eLaunchMarkerEnv(options.buildKind, showWindow),
+        [DAEMON_LANE_RUNTIME_ROOT_ENV]: runtimeRoot,
         CANOPY_E2E_OWNER_PID: String(process.pid),
         CANOPY_E2E_SUPERVISED_EXECUTABLE: electronPath,
         [SUPERVISED_PID_FILE_ENV]: supervisedPidFile,

@@ -42,6 +42,7 @@ import { CanopyClientError } from '@canopy/core-client';
 import {
   CanopyOperationError,
   canopyPermissionDeniedError,
+  createCanopyDispatcher,
   type CanopyHandlerContext,
 } from '@canopy/core-runtime';
 import {
@@ -52,10 +53,14 @@ import {
   resetWorkCounters,
   snapshotWorkCounters,
 } from '@canopy/desktop-shared/node/work-counters';
-import type {
-  WorkerPipelineExecution,
-  WorkerPipelineExecutionView,
+import {
+  WORKER_PIPELINE_QUERY_DEFINITIONS,
+  type CanopyCallerDescriptor,
+  type WorkerPipelineExecution,
+  type WorkerPipelineExecutionView,
 } from '@canopy/protocol/canopy-core';
+import { remoteBridgeCaller } from '../desktop-ipc-caller';
+import { LOCAL_DESKTOP_AUTHORITY_ID } from '../desktop-runtime-identity';
 import { markUnreachable } from '../electron-daemon-connection';
 import { createWorkerPipelineAdapter } from '../worker-pipeline-adapter';
 
@@ -122,16 +127,21 @@ const session = {
   },
 };
 
-function context(): CanopyHandlerContext {
+/** Main's own renderer window, the one caller the route may send. */
+const WINDOW_CALLER: CanopyCallerDescriptor = {
+  principalId: 'local-desktop-user',
+  clientInstanceId: 'electron-web-contents:1',
+  authorityId: LOCAL_DESKTOP_AUTHORITY_ID,
+  interfaceKind: 'desktop',
+  grants: ['worker.pipeline.read'],
+};
+
+function context(
+  caller: CanopyCallerDescriptor = WINDOW_CALLER,
+): CanopyHandlerContext {
   return {
     requestId: 'read',
-    caller: {
-      principalId: 'local-desktop-user',
-      clientInstanceId: 'renderer',
-      authorityId: 'local',
-      interfaceKind: 'desktop',
-      grants: ['worker.pipeline.read'],
-    },
+    caller,
     metadata: {},
     signal: new AbortController().signal,
   };
@@ -141,11 +151,12 @@ const adapter = createWorkerPipelineAdapter(() => Promise.resolve(worker));
 function get(
   executionId: string,
   detail?: true,
+  caller: CanopyCallerDescriptor = WINDOW_CALLER,
 ): Promise<WorkerPipelineExecutionView> {
   return Promise.resolve(
     adapter.queries['worker.pipeline.execution.get'](
       { executionId, ...(detail && { detail }) },
-      context(),
+      context(caller),
     ),
   );
 }
@@ -286,5 +297,83 @@ describe('desktop pipeline execution reads on the daemon (CAN-7874)', () => {
     });
     expect(inProcessReads).toEqual([]);
     expect(routes()).toEqual({ 'pipelines.get.daemon.refused': 1 });
+  });
+});
+
+describe('daemon-held runs, read for every caller holding the read grant', () => {
+  const READ_GRANTS: CanopyCallerDescriptor['grants'] = [
+    'worker.pipeline.read',
+  ];
+
+  it.each([
+    [
+      "a remote device's bridge",
+      remoteBridgeCaller(
+        { controllerDeviceId: 'phone-1', bridgeId: 7 },
+        READ_GRANTS,
+      ),
+    ],
+    [
+      'an agent action',
+      {
+        ...WINDOW_CALLER,
+        clientInstanceId: 'agent-action:chat-1',
+        interfaceKind: 'mcp',
+        grants: READ_GRANTS,
+      },
+    ],
+  ] as Array<[string, CanopyCallerDescriptor]>)(
+    'reads a run only the daemon holds for %s, on the daemon',
+    async (_label, caller) => {
+      await expect(
+        get(DAEMON_RUN.executionId, undefined, caller),
+      ).resolves.toEqual({ execution: DAEMON_RUN });
+      expect(daemonQueries).toEqual([
+        {
+          name: 'worker.pipeline.execution.get',
+          params: { executionId: DAEMON_RUN.executionId },
+        },
+      ]);
+      expect(inProcessReads).toEqual([]);
+      expect(routes()).toEqual({ 'pipelines.get.daemon.served': 1 });
+    },
+  );
+
+  it('refuses a caller without the read grant before anything is read', async () => {
+    const dispatcher = createCanopyDispatcher({
+      profile: 'worker',
+      definitions: {
+        queries: {
+          'worker.pipeline.execution.get':
+            WORKER_PIPELINE_QUERY_DEFINITIONS['worker.pipeline.execution.get'],
+        },
+        instructions: {},
+        streams: {},
+      },
+      handlers: {
+        queries: {
+          'worker.pipeline.execution.get':
+            adapter.queries['worker.pipeline.execution.get'],
+        },
+        instructions: {},
+        streams: {},
+      },
+    });
+    const caller = remoteBridgeCaller(
+      { controllerDeviceId: 'phone-1', bridgeId: 7 },
+      [],
+    );
+
+    await expect(
+      dispatcher.query(
+        'worker.pipeline.execution.get',
+        { executionId: DAEMON_RUN.executionId },
+        { caller },
+      ),
+    ).rejects.toMatchObject({ payload: { kind: 'permission_denied' } });
+    expect(mockGet).not.toHaveBeenCalled();
+    expect(daemonQueries).toEqual([]);
+    expect(inProcessReads).toEqual([]);
+    expect(routes()).toEqual({});
   });
 });

@@ -119,7 +119,7 @@ const LINK_DESTINATION: McpRowDestination = {
 
 function Rows({ children }: { readonly children: JSX.Element }): JSX.Element {
   return (
-    <Surface variant="group" className="w-full">
+    <Surface variant="subtle" className="w-full">
       <ul className="divide-y divide-line-base">{children}</ul>
     </Surface>
   );
@@ -283,7 +283,7 @@ const SHARED_CONNECTION_ROWS: readonly McpServersSectionItem[] = [
     displayName: 'GitHub',
     sharedBy: 'organization',
     authStatus: 'not_connected',
-    authStatusLabel: 'Needs sign-in',
+    authStatusLabel: 'Needs login',
   },
   {
     ...SHARED_ROW,
@@ -309,7 +309,7 @@ export function McpSharedConnectionRowsSpecimen(): JSX.Element {
     <div className="flex flex-col gap-6">
       <SpecimenPanel title="Shared connections">
         <SpecimenCell
-          label="Connected, Needs sign-in, Not signed in, Disconnected; no action or destination"
+          label="Connected, Needs login, Not signed in, Disconnected; no action or destination"
           wide
         >
           <McpServersSectionBody

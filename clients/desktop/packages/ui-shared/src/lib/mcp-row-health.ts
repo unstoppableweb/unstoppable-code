@@ -80,7 +80,7 @@ export function mcpRowHealthModel(
     };
   if (connection.signIn === 'connect' || connection.status === 'auth_required')
     return {
-      text: 'Sign-in needed',
+      text: 'Login needed',
       tone: 'attention',
       action: 'connect',
       ...withTime,

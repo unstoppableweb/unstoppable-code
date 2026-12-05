@@ -1,3 +1,4 @@
+import { setChatScopeRootResolver } from '@canopy/core-runtime/node/chat/storage/chat-scope-file-codec';
 import { installChatStorageDirectorySync } from '@canopy/core-runtime/node/chat/storage/directory-sync';
 import { installChatTranscriptProjection } from '@canopy/core-runtime/node/chat/storage/transcript-projection';
 import { isArtifactDispatchTool } from '@canopy/desktop-shared/lib/agent-artifact-projection';
@@ -20,6 +21,7 @@ import type {
   PersistedCommandReceipt as DesktopPersistedCommandReceipt,
 } from '@canopy/desktop-shared/types';
 import * as directoryFlush from './fsync-directory';
+import { getWorkflowAssistantChatsDir } from './paths';
 
 declare module '@canopy/core-runtime/node/chat/storage/documents' {
   interface ChatStorageDocumentTypes {
@@ -52,3 +54,5 @@ installChatTranscriptProjection({
   reorderMessagesForDisplay,
   collectTurnFiles,
 });
+
+setChatScopeRootResolver(() => getWorkflowAssistantChatsDir());

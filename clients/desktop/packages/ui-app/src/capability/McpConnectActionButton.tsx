@@ -46,7 +46,7 @@ export function mcpConnectActionButtonLabel(
         ? mcpConnectActionLabel(serviceName, action === 'reconnect')
         : action === 'reconnect'
           ? 'Reconnect'
-          : 'Sign in';
+          : 'Log in';
     case 'connect-to-account':
       return serviceName !== undefined
         ? mcpConnectToAccountActionLabel(serviceName)
@@ -91,6 +91,7 @@ export function McpConnectActionButton({
       disabled={disabled || phase !== 'idle'}
       onClick={onClick}
       data-testid={testId}
+      data-mcp-connect-phase={phase}
     >
       {phase === 'idle' && label !== undefined
         ? label

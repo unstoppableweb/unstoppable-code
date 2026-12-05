@@ -46,7 +46,7 @@ import {
 } from './useAccountMcpSignIn';
 import { useMcpPromotion } from './useMcpPromotion';
 
-const SIGN_IN_UNDERWAY = 'Finish the current sign-in first.';
+const SIGN_IN_UNDERWAY = 'Finish the current login first.';
 const CATALOG_LOADING =
   'The server catalog is still loading. Try again in a moment.';
 const CATALOG_FAILED = "Couldn't load the server catalog. Try again.";
@@ -200,7 +200,7 @@ export function useAccountMcpActionRequests({
   const unavailableMessage =
     accountConnectionsUnavailableReason === 'unavailable'
       ? 'Account MCP connections are unavailable.'
-      : 'Sign in to see account connections';
+      : 'Log in to see account connections';
 
   const clearErrors = (key?: string): void => {
     clearSurfaceError?.();

@@ -47,7 +47,7 @@ export function BrowserSnapshotsPanel({
           <Surface
             as="li"
             variant="outline"
-            size="small"
+            corner="8"
             padding="tight"
             key={entry.id}
           >

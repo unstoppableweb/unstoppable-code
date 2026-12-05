@@ -23,9 +23,7 @@ import {
 import { sidebarItemGroupIds } from '@canopy/desktop-shared/lib/sidebar-item-group-actions';
 import {
   COWORK_HOME_WORKTREE_ID,
-  PIPELINE_EDITOR_PROJECT_ID,
   isDefaultCoworkWorkspaceId,
-  PIPELINE_EDITOR_WORKTREE_ID,
   type AppAdvisorAction,
   type AppAdvisorActionError,
   type AppAdvisorActionResponse,
@@ -122,6 +120,12 @@ export interface AdvisorChatReadHost {
     worktreeId: string,
     chatId: string,
   ): Promise<PersistedChatMessage[]>;
+  /**
+   * The Pipeline Assistant's chats: the selected owner's Library workflow
+   * assistant scope (phase 01g2), resolved now. Rejects when no owner is
+   * selected or the selection changes while it resolves.
+   */
+  pipelineAssistantScope(): Promise<ScopeTarget>;
   readPluginInventories(): Promise<AdvisorPluginInventories>;
   listChatProjects(): Promise<ChatProjectData[]>;
   /** Prepares a Cowork project for reads, as the window's init does. */
@@ -419,21 +423,32 @@ async function worktreePluginList(
   );
 }
 
-export const PIPELINE_ASSISTANT: ScopeTarget = {
-  projectId: PIPELINE_EDITOR_PROJECT_ID,
-  worktreeId: PIPELINE_EDITOR_WORKTREE_ID,
+const PIPELINE_ASSISTANT_UNAVAILABLE: AppAdvisorActionError = {
+  code: 'surface_unavailable',
+  message:
+    'The Pipeline Assistant chats for the selected owner could not be found. Try again.',
+  retryable: true,
 };
 
+/** The selected owner's Pipeline Assistant scope, or why it has none. */
+export async function pipelineAssistantScope(
+  host: Pick<AdvisorChatReadHost, 'pipelineAssistantScope'>,
+): Promise<ScopeTarget | { error: AppAdvisorActionError }> {
+  try {
+    return await host.pipelineAssistantScope();
+  } catch {
+    return { error: PIPELINE_ASSISTANT_UNAVAILABLE };
+  }
+}
+
 async function readPipelineAssistantTabs(
+  scope: ScopeTarget,
   host: AdvisorChatReadHost,
 ): Promise<
   | { activeTabId: string; tabs: AdvisorStoredChatTab[] }
   | { error: AppAdvisorActionError }
 > {
-  const state = await host.readTabs(
-    PIPELINE_ASSISTANT.projectId,
-    PIPELINE_ASSISTANT.worktreeId,
-  );
+  const state = await host.readTabs(scope.projectId, scope.worktreeId);
   return (
     state ?? {
       error: {
@@ -454,15 +469,13 @@ async function pipelineAssistantRead(
   >,
   host: AdvisorChatReadHost,
 ): Promise<Outcome> {
-  const loaded = await readPipelineAssistantTabs(host);
+  const scope = await pipelineAssistantScope(host);
+  if ('error' in scope) return failure(scope.error);
+  const loaded = await readPipelineAssistantTabs(scope, host);
   if ('error' in loaded) return failure(loaded.error);
   if (action.type === 'pipeline-assistant-chat.list_tabs')
-    return listTabs(PIPELINE_ASSISTANT, host);
-  const target = await resolveChatTarget(
-    PIPELINE_ASSISTANT,
-    action.chatId,
-    host,
-  );
+    return listTabs(scope, host);
+  const target = await resolveChatTarget(scope, action.chatId, host);
   if ('error' in target) return failure(target.error);
   if (action.type === 'pipeline-assistant-chat.list_plugins')
     return pluginList(

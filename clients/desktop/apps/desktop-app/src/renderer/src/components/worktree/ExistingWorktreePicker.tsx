@@ -188,7 +188,7 @@ export function ExistingWorktreePicker({
               })}
         />
       ) : (
-        <Surface variant="inset" className="overflow-hidden">
+        <Surface variant="sunken" corner="8" className="overflow-hidden">
           <ul
             className="flex flex-col max-h-[32vh] overflow-y-auto p-1 gap-1 [&>*]:shrink-0"
             data-testid="existing-worktree-picker-list"

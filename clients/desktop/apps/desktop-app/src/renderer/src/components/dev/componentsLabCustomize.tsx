@@ -382,7 +382,7 @@ const LAB_TILE_CASES: readonly {
     action: labStatus('active', 'Linear'),
   },
   {
-    label: 'MCP sign in needed',
+    label: 'MCP login needed',
     entry: labEntry('mcp-sign-in', {
       ...LAB_MCP,
       name: 'Notion',
@@ -725,7 +725,7 @@ export function CustomizeTileBenchmarkSpecimen(): JSX.Element {
                       {...(signIn
                         ? {
                             signIn: {
-                              accessibleName: `Sign in to ${entry.name}`,
+                              accessibleName: `Log in to ${entry.name}`,
                               run: noop,
                             },
                           }
@@ -819,7 +819,7 @@ export function CustomizePartsSpecimen(): JSX.Element {
             [
               ['success', 'Installed'],
               ['success', 'Connected'],
-              ['warning', 'Sign in required'],
+              ['warning', 'Login required'],
               ['danger', 'Couldn’t connect'],
               ['neutral', 'Not checked'],
             ] as const
@@ -1300,7 +1300,7 @@ export function CustomizePartsSpecimen(): JSX.Element {
           {[false, true].map((busy) => (
             <SpecimenCell
               key={String(busy)}
-              label={busy ? 'Sign-in in progress' : 'Sign-in needed'}
+              label={busy ? 'Login in progress' : 'Login needed'}
               wide
             >
               <div className="flex min-w-0 items-center gap-2">
@@ -1426,10 +1426,7 @@ export function CustomizePartsSpecimen(): JSX.Element {
             />
           </div>
         </SpecimenCell>
-        <SpecimenCell
-          label="No action: neither pairing nor sign-in applies"
-          wide
-        >
+        <SpecimenCell label="No action: neither pairing nor login applies" wide>
           <div className="w-full">
             <CustomizeInstalledUnavailable
               title="Installed items can't be read here yet"

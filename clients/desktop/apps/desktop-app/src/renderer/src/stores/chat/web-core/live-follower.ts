@@ -173,6 +173,8 @@ export function createLiveFollower(options: LiveFollowerOptions): LiveFollower {
     const item = parseLiveItem(frame.item);
     if (item.chatId !== (options.chatToCore ?? bareId)(entry.chat.chatId))
       return 'next';
+    // The web's mid-turn files refresh (revision 3); no reply changes.
+    if (item.kind === 'files') return 'next';
     if (item.kind === 'idle') options.onIdle?.(entry.chat);
     // A turn that streams runs on: its reply no longer expires. A chat runs
     // one turn at a time, so every other turn's reply has stopped, even

@@ -7,6 +7,11 @@
 // publishes the chat.initiated of an accepted initiated send as chat state
 // does (pinned by the chat state golden).
 //
+// CAN-9023: the legacy `advisor-chat.*` adapter keeps a registered Work
+// Entry while Bots is on and the Orchestrator's Primary is named; the
+// Primary, its scope check and which Work Entry holds a chat are replaced at
+// their boundaries for those tests only.
+//
 // #10559 adds the model of a first message into a reused blank Cowork tab.
 // For those tests only, the project lookup, the task list, the Cowork
 // scaffold and the preferences reads are replaced at their boundaries, and
@@ -32,6 +37,9 @@ import type * as ChatProjectUtils from '../../lib/chat-project-utils';
 import type * as PreferencesStore from '../../lib/preferences-store';
 import type * as ChatsList from '../../project-discovery/chats-list';
 import type * as OwnerPolicy from '../../project-discovery/owner-policy';
+import type * as BotChatScope from '../../bots/bot-chat-scope';
+import type * as PrimaryChat from '../../bots/primary-chat';
+import type { AppAdvisorToolRuntimeSurfaces } from '../../app-advisor/runtime';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -77,6 +85,11 @@ function mockDefaults(local: boolean): object {
   };
 }
 const mockEntries: { id: string }[] = [];
+// The scope each created chat tab was committed in (CAN-9023).
+const mockTabScopes = new Map<string, string>();
+// CAN-9023: the Orchestrator's named Primary with Bots on; null keeps the
+// real Primary modules.
+const mockPrimary: { chatId: string | null } = { chatId: null };
 // The direct window calls and the sends of one run, in order.
 const mockOrder: string[] = [];
 // The sidebar group each new Work Entry was assigned to.
@@ -302,6 +315,7 @@ jest.mock('../../canopy-runtime/core-chat-command-adapter', () => ({
     const { command } = envelope;
     if (command.type === 'chat.create_tab') {
       mockTabs.push({ id: command.tabId, kind: 'chat' });
+      mockTabScopes.set(command.tabId, envelope.worktreeId);
       return Promise.resolve({ outcome: 'applied', entityId: command.tabId });
     }
     if (command.type === 'chat.send_message') {
@@ -381,7 +395,53 @@ jest.mock('../../lib/cowork-work-entries', () => ({
   removeWorkEntryRow: (): Promise<void> => Promise.resolve(),
   listWorkEntryIds: (): Promise<string[]> =>
     Promise.resolve(mockEntries.map((entry) => entry.id)),
+  // Only registered Work Entries hold a chat, as the registry scan reads them.
+  resolveWorkEntryForChat: (
+    _projectId: string,
+    chatId: string,
+  ): Promise<{ entryId: string | null; archivedInEntryId: null }> => {
+    const scope = mockTabScopes.get(chatId);
+    return Promise.resolve({
+      entryId:
+        scope !== undefined && mockEntries.some((entry) => entry.id === scope)
+          ? scope
+          : null,
+      archivedInEntryId: null,
+    });
+  },
 }));
+jest.mock('../../bots/bot-chat-scope', () => {
+  const actual = jest.requireActual<typeof BotChatScope>(
+    '../../bots/bot-chat-scope',
+  );
+  return {
+    ...actual,
+    readPersonSendPrimaryChatId: (
+      ...args: Parameters<typeof actual.readPersonSendPrimaryChatId>
+    ): Promise<string | null> =>
+      mockPrimary.chatId !== null
+        ? Promise.resolve(mockPrimary.chatId)
+        : actual.readPersonSendPrimaryChatId(...args),
+    assertBotChatScope: (
+      ...args: Parameters<typeof actual.assertBotChatScope>
+    ): ReturnType<typeof actual.assertBotChatScope> =>
+      mockPrimary.chatId !== null
+        ? Promise.resolve()
+        : actual.assertBotChatScope(...args),
+  };
+});
+jest.mock('../../bots/primary-chat', () => {
+  const actual = jest.requireActual<typeof PrimaryChat>(
+    '../../bots/primary-chat',
+  );
+  return {
+    ...actual,
+    isBotPrimaryScopeTask: (botId: string, taskId: string): boolean =>
+      mockPrimary.chatId !== null
+        ? taskId === 'home'
+        : actual.isBotPrimaryScopeTask(botId, taskId),
+  };
+});
 let mockDirectory = '';
 jest.mock('../../lib/paths', () => ({
   ...jest.requireActual<typeof Paths>('../../lib/paths'),
@@ -426,6 +486,7 @@ import { withAutomationInitiation } from '../automation-dispatch';
 import { runPipelineProjectBotAction } from '../../agent-actions/desktop-project-bot-port';
 import { dispatchAgentChatSend } from '../send-orchestration';
 import { dispatchAgentChatCreation } from '../creation-orchestration';
+import { dispatchAdvisorChatAction } from '../../app-advisor/advisor-chat-actions';
 
 const automationCaller = {
   kind: 'pipeline' as const,
@@ -469,6 +530,7 @@ const dispatch = (
 
 // Any thrown Error, typed for the logged fields it matches.
 const anError: unknown = expect.any(Error);
+const anObject: unknown = expect.any(Object);
 
 const settle = (): Promise<void> =>
   new Promise((resolve) => setImmediate(resolve));
@@ -512,6 +574,9 @@ beforeEach(() => {
   mockCommands.length = 0;
   mockTabs.splice(0, mockTabs.length, { id: 'chat-1', kind: 'chat' });
   mockEntries.splice(0, mockEntries.length, { id: 'task-1' });
+  mockTabScopes.clear();
+  mockTabScopes.set('chat-1', 'task-1');
+  mockPrimary.chatId = null;
   mockReuse.on = false;
   mockReuse.savedLocal = false;
   mockReuse.runtimeLocal = false;
@@ -1508,6 +1573,105 @@ describe('Bot refusals of explicit sends and creations, as on develop (CAN-7375)
     });
     expect(mockCommands).toHaveLength(0);
   });
+});
+
+// CAN-9023: the Orchestrator's own Task opens beside its Primary only for
+// the canonical `bots.create_task` action, whose receipt names its scope. The
+// legacy `advisor-chat.*` actions promise `{ workEntryId, chatId }` naming a
+// registered Work Entry, which their later sends and chats address, so they
+// keep creating one while Bots is on and the Primary is named.
+describe('the legacy advisor-chat actions beside a named Primary (CAN-9023)', () => {
+  const source = {
+    projectId: 'app-advisor',
+    worktreeId: 'task-1',
+    chatId: 'chat-1',
+  };
+  const surfaces = {} as AppAdvisorToolRuntimeSurfaces;
+  // The `{ workEntryId, chatId }` the legacy actions return.
+  const createdIds = (
+    result: unknown,
+  ): { workEntryId: string; chatId: string } => {
+    const ids = result as { workEntryId?: unknown; chatId?: unknown } | null;
+    if (typeof ids?.workEntryId !== 'string' || typeof ids.chatId !== 'string')
+      throw new Error('No { workEntryId, chatId } result.');
+    return { workEntryId: ids.workEntryId, chatId: ids.chatId };
+  };
+
+  beforeEach(() => {
+    mockBotRegistry.only = new Set(['app_advisor']);
+    mockPrimary.chatId = 'primary-chat';
+  });
+
+  it('create_entry returns a registered Work Entry, and send_message and create_chat on it succeed', () =>
+    // Creation commits through the desktop runtime, as every chat here does.
+    withReaction(async () => {
+      const created = await dispatchAdvisorChatAction(
+        {
+          type: 'advisor-chat.create_entry',
+          title: 'Plan the week',
+          text: 'Plan the week',
+        },
+        source,
+        surfaces,
+      );
+      expect(created).toEqual({ ok: true, result: anObject });
+      const { workEntryId, chatId } = createdIds(created.result);
+      expect(workEntryId).not.toBe('home');
+      expect(mockEntries.map((entry) => entry.id)).toContain(workEntryId);
+      expect(mockTabScopes.get(chatId)).toBe(workEntryId);
+
+      await expect(
+        dispatchAdvisorChatAction(
+          { type: 'advisor-chat.send_message', chatId, text: 'And Friday?' },
+          source,
+          surfaces,
+        ),
+      ).resolves.toEqual({ ok: true, result: { workEntryId, chatId } });
+
+      const another = await dispatchAdvisorChatAction(
+        {
+          type: 'advisor-chat.create_chat',
+          workEntryId,
+          text: 'A second look',
+        },
+        source,
+        surfaces,
+      );
+      expect(another).toMatchObject({ ok: true, result: { workEntryId } });
+      const anotherChatId = createdIds(another.result).chatId;
+      expect(anotherChatId).not.toBe(chatId);
+      expect(mockTabScopes.get(anotherChatId)).toBe(workEntryId);
+      expect(
+        mockCommands.some(
+          (envelope) =>
+            envelope.worktreeId === 'home' ||
+            envelope.worktreeId === 'primary-chat',
+        ),
+      ).toBe(false);
+    }));
+
+  it("the canonical bots.create_task, with its opt-in, opens the Orchestrator's own Task beside the Primary", () =>
+    withReaction(async () => {
+      const receipt = await dispatchAgentChatCreation(
+        {
+          type: 'bots.create_task',
+          botId: 'app_advisor',
+          title: 'Own tab check',
+          initialMessage: 'Say hi',
+        },
+        {
+          caller: { kind: 'app_advisor', source },
+          watcherDestination: source,
+          ownTaskPrimaryTab: true,
+        },
+      );
+      expect(receipt).toMatchObject({
+        taskCreated: false,
+        address: { taskId: 'home' },
+      });
+      expect(mockEntries.map((entry) => entry.id)).toEqual(['task-1']);
+      expect(mockTabScopes.get(receipt.address.chatId)).toBe('home');
+    }));
 });
 
 // Settings, Models (#10559): a send nobody sees that names no model never

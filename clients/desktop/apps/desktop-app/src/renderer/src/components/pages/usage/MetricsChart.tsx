@@ -309,7 +309,8 @@ export function MetricsChart({
 
   return (
     <Surface
-      variant="card"
+      variant="base"
+      corner="16"
       padding="default"
       gap="item"
       data-testid={`usage-chart-${spec.id}`}

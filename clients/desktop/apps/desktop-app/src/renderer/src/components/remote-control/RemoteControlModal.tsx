@@ -86,7 +86,7 @@ function noAccountMessage(accountLocation: string): string {
   return `Connect ${CLOUD_NAME} in ${accountLocation} before enabling ${REMOTE_CONTROL_LABEL.toLowerCase()}.`;
 }
 
-const SIGN_IN_BUTTON = `Sign in to enable ${REMOTE_CONTROL_LABEL}`;
+const SIGN_IN_BUTTON = `Log in to enable ${REMOTE_CONTROL_LABEL}`;
 /**
  * Title and supporting line for the sign-in gate a guest opens from the pairing
  * CTA. Deliberately NOT `SIGN_IN_BUTTON`, even though they render the same
@@ -99,7 +99,7 @@ const SIGN_IN_BUTTON = `Sign in to enable ${REMOTE_CONTROL_LABEL}`;
  * duplicated because a second hand-maintained copy of that clause is exactly
  * the drift `guest-cta-copy.ts` exists to prevent.
  */
-const GUEST_GATE_TITLE = `Sign in to enable ${REMOTE_CONTROL_LABEL}`;
+const GUEST_GATE_TITLE = `Log in to enable ${REMOTE_CONTROL_LABEL}`;
 const GUEST_GATE_DESCRIPTION = `An account is what pairs this device with ${REMOTE_CONTROL_LABEL}. ${GUEST_WORK_PRESERVED}`;
 /**
  * Confirmation for the same flow. Overridden alongside the title so the guest

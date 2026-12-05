@@ -35,6 +35,8 @@ export const PIPELINE_SAVE_DESCRIPTION =
 export const NAVIGATION_TO_LIST_DESCRIPTION =
   'Navigate from the pipeline editor back to the pipeline list.';
 
+export const WORKFLOW_ATTACHMENT_READ_DESCRIPTION =
+  'Read a file the user attached to this chat, by the blobId the message lists. Returns text files as text and images as an image; other file types are described but not shown. Only files attached in this chat can be read.';
 export const PIPELINE_GET_ACTION_DEFINITION_DESCRIPTION =
   'Return the raw action.yml definition (inputs, outputs, runtime) for a bundled builtin pipeline action used via "use: builtin/<name>". Accepts the name with or without the "builtin/" prefix (e.g. "agent-prompt" or "builtin/agent-prompt").';
 
@@ -83,6 +85,14 @@ export const pipelineSetYamlSchema = z.object({ yaml: z.string() });
 export const pipelineGetActionDefinitionSchema = z.object({
   name: z.string().min(1),
 });
+
+export const workflowAttachmentReadSchema = z
+  .object({
+    blobId: z
+      .string()
+      .regex(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/),
+  })
+  .strict();
 
 export const automationListSchema = z
   .object({ includeRuns: z.boolean().optional() })
@@ -234,6 +244,18 @@ export const pipelineSetYamlJsonSchema: JsonValue = {
       type: 'string',
       description:
         'Complete replacement pipeline YAML to put in the live editor and auto-save.',
+    },
+  },
+  additionalProperties: false,
+};
+
+export const workflowAttachmentReadJsonSchema: JsonValue = {
+  type: 'object',
+  required: ['blobId'],
+  properties: {
+    blobId: {
+      type: 'string',
+      description: 'The blobId of an attached file, as the message lists it.',
     },
   },
   additionalProperties: false,

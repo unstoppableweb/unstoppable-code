@@ -61,6 +61,11 @@ export interface SlackLinksController {
   readonly actionError: SettingsFailure | null;
   /** Resolves true once the link is gone. */
   readonly remove: (linkId: string) => Promise<boolean>;
+  /**
+   * Pause or Resume (CAN-9004). A failure shows as the section's action
+   * error; the read after it shows the link's real state either way.
+   */
+  readonly setPaused: (linkId: string, paused: boolean) => Promise<void>;
   readonly clearActionError: () => void;
   /**
    * Connect Slack for `remoteId`, a computer picked on this page. `null` is
@@ -94,10 +99,9 @@ export interface SlackLinksController {
 }
 
 /**
- * The one Slack link controller for the Integrations page (CAN-7606). It
- * reads the links through the settings client, runs Disconnect, and starts
- * Connect through the Slack host port. Pause and Resume live on External
- * agents. On a host that hands over a desktop connect intent, it redeems it
+ * The one Slack link controller for the Connections page (CAN-7606). It
+ * reads the links through the settings client, runs Disconnect, Pause and
+ * Resume (CAN-9004), and starts Connect through the Slack host port. On a host that hands over a desktop connect intent, it redeems it
  * once on mount and follows Slack's sign-in; without a valid intent it never
  * starts on its own. It reads again when the window regains focus, and
  * every few seconds while a connect finishes in the browser, so coming back
@@ -290,6 +294,38 @@ export function useSlackLinks({
     [client, errorCopy, refresh],
   );
 
+  const setPaused = useCallback(
+    async (linkId: string, paused: boolean): Promise<void> => {
+      setBusyLinkId(linkId);
+      setActionError(null);
+      try {
+        await client.write('account.slack.link.pause', { linkId, paused });
+        setData((current) =>
+          current === null
+            ? current
+            : {
+                ...current,
+                links: current.links.map((link) =>
+                  link.linkId === linkId && link.status !== 'needs_attention'
+                    ? { ...link, status: paused ? 'paused' : 'active' }
+                    : link,
+                ),
+              },
+        );
+      } catch (error: unknown) {
+        setActionError(
+          errorCopy.actionFailure(error, {
+            action: paused ? 'pause Slack' : 'resume Slack',
+          }),
+        );
+      } finally {
+        setBusyLinkId(null);
+        refresh({ quiet: true });
+      }
+    },
+    [client, errorCopy, refresh],
+  );
+
   const connect = useCallback(
     (remoteId: string | null): void => {
       setConnectState({ kind: 'idle' });
@@ -432,6 +468,7 @@ export function useSlackLinks({
     busyLinkId,
     actionError,
     remove,
+    setPaused,
     clearActionError,
     connect,
     connecting,

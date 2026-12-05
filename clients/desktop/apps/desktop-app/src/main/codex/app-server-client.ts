@@ -194,6 +194,16 @@ interface SteeringInputCorrelation {
 type JsonRpcId = number | string;
 
 const MAX_RETAINED_ROOT_EXECUTION_ANCHORS = 512;
+/** How an ephemeral client replays and resets its chat's native history. */
+interface CodexNativeHistory {
+  readonly recoverHistory: (
+    userMessageId: string | undefined,
+  ) => Promise<string>;
+  readonly forgetNativeConversation: () => Promise<void>;
+}
+
+/** Bounds a crashed ephemeral thread's leftover capability lease. */
+const EPHEMERAL_THREAD_LEASE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 const retainedRootExecutionAnchors = new Map<string, string>();
 
 function retainedRootExecutionAnchorKey(
@@ -2587,6 +2597,13 @@ export class CodexAppServerClient implements CodexInteractiveOwner {
   >();
   private threadId?: string;
   private threadReady = false;
+  /**
+   * Set for a client whose threads keep no rollout on disk (workflow
+   * assistant chats): every thread is ephemeral, and a thread started without
+   * an earlier one in memory replays the chat's history from the transcript.
+   */
+  private readonly nativeHistory?: CodexNativeHistory;
+  private historyRecoveryPending = false;
   private threadSetupGeneration = 0;
   private lastKnownTurnId?: string;
   private hasActivatedPlanCollaborationMode = false;
@@ -2808,6 +2825,8 @@ export class CodexAppServerClient implements CodexInteractiveOwner {
     fallbackSeedItems?: readonly JsonValue[];
     fallbackSeedItemsLoader?: () => Promise<readonly JsonValue[]>;
     seedNewThreadFromFallback?: boolean;
+    /** Keep threads ephemeral; see {@link CodexAppServerClient.nativeHistory}. */
+    nativeHistory?: CodexNativeHistory;
     /** Rebuild even when the persisted snapshot id matches (stale tool state). */
     forceMaterializeOnResume?: boolean;
     /**
@@ -2868,8 +2887,12 @@ export class CodexAppServerClient implements CodexInteractiveOwner {
     this.worktreeId = opts.worktreeId;
     this.chatId = opts.chatId;
     this.sessionKey = opts.sessionKey;
-    this.initialThreadId = opts.initialThreadId;
-    this.threadId = opts.initialThreadId;
+    this.nativeHistory = opts.nativeHistory;
+    // An ephemeral thread has no rollout to resume, so it is never resumed.
+    this.initialThreadId = opts.nativeHistory
+      ? undefined
+      : opts.initialThreadId;
+    this.threadId = this.initialThreadId;
     this.backgroundWorkRegistry = createCodexBackgroundWorkRegistry({
       rootThreadId: () => this.threadId,
     });
@@ -3721,11 +3744,31 @@ export class CodexAppServerClient implements CodexInteractiveOwner {
     return data;
   }
 
-  async startTurn(
+  /**
+   * An ephemeral thread has no rollout to repair call ids from. Retire it
+   * instead: the next thread starts fresh and replays the Canopy transcript.
+   */
+  private withoutEphemeralCallIdRepair(
     opts: StartTurnOptions,
+  ): StartTurnOptions {
+    const repair = opts.callIdRepair;
+    if (!this.nativeHistory || !repair) return opts;
+    if (repair.threadId === this.threadId && !this.hasLiveBackgroundWork()) {
+      this.threadReady = false;
+      this.threadId = undefined;
+      this.connection.unregisterThread(repair.threadId);
+      this.connection.unsubscribeThreadBestEffort(repair.threadId);
+    }
+    repair.onSettled();
+    return { ...opts, callIdRepair: undefined };
+  }
+
+  async startTurn(
+    requestedOpts: StartTurnOptions,
     processRecoveryAttempt = 0,
   ): Promise<CodexTurnResult> {
     this.assertNotDisposed();
+    const opts = this.withoutEphemeralCallIdRepair(requestedOpts);
     assertCodexTurnSpeedAdmitted(
       startTurnModelConfig(opts),
       opts.ultrafastAdmitted === true,
@@ -3741,6 +3784,10 @@ export class CodexAppServerClient implements CodexInteractiveOwner {
     };
     let attemptedCallIdRepair = false;
     let setupFailed = true;
+    // Read during setup, where Stop still cancels the start, and spent
+    // only once the turn is admitted (see `historyRecoveryPending`).
+    let replaysHistory = false;
+    let recoveredHistory: string | undefined;
     try {
       const pendingMcpReloadReadiness = this.pendingMcpReloadReadiness;
       if (pendingMcpReloadReadiness) {
@@ -3767,6 +3814,15 @@ export class CodexAppServerClient implements CodexInteractiveOwner {
         turnStartGeneration,
         turnStartAbortController.signal,
       );
+      replaysHistory =
+        this.historyRecoveryPending && this.nativeHistory !== undefined;
+      if (replaysHistory && this.nativeHistory) {
+        recoveredHistory = await this.nativeHistory.recoverHistory(
+          opts.userMessageId ?? opts.executionUserMessageId,
+        );
+        this.assertNotDisposed();
+        this.assertTurnStartNotCancelled(turnStartGeneration);
+      }
       setupFailed = false;
     } catch (error) {
       if (this.turnStartCancellation?.generation === turnStartGeneration) {
@@ -3930,9 +3986,12 @@ export class CodexAppServerClient implements CodexInteractiveOwner {
         this.threadSandboxKind ?? codexThreadSandboxKind(approvalMode),
       );
       this.threadSandboxKind = turnSandbox.threadKind;
+      const turnText = recoveredHistory
+        ? `${recoveredHistory}\n\n${opts.text}`
+        : opts.text;
       const startParams: AppServerRequestParams<'turn/start'> = {
         threadId,
-        input: [{ type: 'text', text: opts.text, text_elements: [] }],
+        input: [{ type: 'text', text: turnText, text_elements: [] }],
         ...(opts.clientUserMessageId
           ? { clientUserMessageId: opts.clientUserMessageId }
           : {}),
@@ -3954,6 +4013,7 @@ export class CodexAppServerClient implements CodexInteractiveOwner {
       await opts.beforeAdmission?.();
       this.assertNotDisposed();
       const response = await this.request('turn/start', startParams);
+      if (replaysHistory) this.historyRecoveryPending = false;
       this.recordAppliedCollaborationMode(startParams);
       const nativeTurn = extractNativeTurn(response);
       const turnId = extractTurnId(response);
@@ -4752,6 +4812,9 @@ export class CodexAppServerClient implements CodexInteractiveOwner {
     await this.connection.ensureInitialized({ signal: turnStartSignal });
     this.assertNotDisposed();
     this.assertTurnStartNotCancelled(turnStartGeneration);
+    // A thread that is not ready lost its in-memory history with the process;
+    // an ephemeral client starts a new one and replays the transcript instead.
+    if (this.nativeHistory && !this.threadReady) this.threadId = undefined;
     const resumeThreadId = this.threadId ?? this.initialThreadId;
     const callIdRepair =
       opts.callIdRepair &&
@@ -4821,6 +4884,7 @@ export class CodexAppServerClient implements CodexInteractiveOwner {
         : {}),
       ...dynamicToolsField,
       ...selectedCapabilityRootsField,
+      ...(this.nativeHistory ? { ephemeral: true } : {}),
       experimentalRawEvents: false,
     };
     // NOTE (Backend plan B3.2): experimental regeneration confirmed
@@ -4985,11 +5049,17 @@ export class CodexAppServerClient implements CodexInteractiveOwner {
       }
     } else {
       try {
+        // The new root thread's events must not be read against the id of a
+        // thread that is gone, so the stored one is dropped first.
+        await this.nativeHistory?.forgetNativeConversation();
+        this.assertNotDisposed();
+        this.assertTurnStartNotCancelled(turnStartGeneration);
         response = await this.startThreadWithCapabilityLease(
           startParams,
           turnStartGeneration,
         );
         establishedProviderRoute = true;
+        if (this.nativeHistory) this.historyRecoveryPending = true;
         if (this.seedNewThreadFromFallback) {
           // Retained reconstruction seeds come from imported Codex/Ollama
           // rollouts and carry no source-route provenance, so they can hold
@@ -5415,10 +5485,19 @@ export class CodexAppServerClient implements CodexInteractiveOwner {
         snapshotId: this.capabilitySnapshotId,
         fingerprint: 2,
         rootContentIds,
-        kind: 'persisted-chat',
+        kind: this.nativeHistory ? 'ephemeral' : 'persisted-chat',
         reasoningRouteFamily: this.reasoningRouteFamily,
         createdAt: now,
         updatedAt: now,
+        // No rollout outlives the app-server process, so nothing resumes
+        // this thread; the lease only pins its capability roots meanwhile.
+        ...(this.nativeHistory
+          ? {
+              expiresAt: new Date(
+                Date.parse(now) + EPHEMERAL_THREAD_LEASE_TTL_MS,
+              ).toISOString(),
+            }
+          : {}),
       };
       if (pin) {
         await this.capabilityStore.promotePinToLease(pin.pinId, lease);
@@ -8538,7 +8617,9 @@ export class CodexAppServerClient implements CodexInteractiveOwner {
         .ensureInitialized()
         .then((): CodexProcessRecoveryResult => ({ strategy: 'restarted' }));
     }
-    if (active.hostOwnsAdmission) {
+    // An ephemeral thread died with its process and has no rollout to
+    // resume; the next turn starts a new thread and replays the transcript.
+    if (active.hostOwnsAdmission || this.nativeHistory) {
       this.rejectActiveTurn(processError);
       return Promise.reject(processError);
     }

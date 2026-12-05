@@ -160,8 +160,8 @@ export const TurnDiffPopover = memo(function TurnDiffPopover({
           </div>
 
           <Surface
-            variant="group"
-            size="small"
+            variant="subtle"
+            corner="8"
             className="min-h-0 flex-1 overflow-hidden flex flex-col"
           >
             <div className="flex diff-popover-compact min-h-0 flex-1">

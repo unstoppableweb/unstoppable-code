@@ -63,7 +63,7 @@ export function TabBarSpecimen(): JSX.Element {
         <LiveTabBar items={PAGE_TABS} />
       </SpecimenPanel>
       <SpecimenPanel title="Dialog header" hint="Compact, 24px dialog inset">
-        <Surface variant="group">
+        <Surface variant="subtle">
           <LiveTabBar items={PAGE_TABS} density="compact" inset="dialog" />
         </Surface>
       </SpecimenPanel>

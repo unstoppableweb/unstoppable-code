@@ -27,6 +27,7 @@ import {
   PIPELINE_OPEN_DESCRIPTION,
   PIPELINE_SAVE_DESCRIPTION,
   PIPELINE_SET_YAML_DESCRIPTION,
+  WORKFLOW_ATTACHMENT_READ_DESCRIPTION,
   askUserQuestionJsonSchema,
   automationCreateJsonSchema,
   automationGetJsonSchema,
@@ -36,6 +37,7 @@ import {
   pipelineGetActionDefinitionJsonSchema,
   pipelineOpenJsonSchema,
   pipelineSetYamlJsonSchema,
+  workflowAttachmentReadJsonSchema,
 } from './definitions';
 import type { InterfaceToolName } from '@canopy/protocol/canopy-core';
 import type { PipelineEditorToolRuntime } from './runtime';
@@ -58,6 +60,7 @@ const descriptions = {
   navigation_to_list: NAVIGATION_TO_LIST_DESCRIPTION,
   search_deferred_tools: SEARCH_DEFERRED_TOOLS_DESCRIPTION,
   load_deferred_tools: LOAD_DEFERRED_TOOLS_DESCRIPTION,
+  workflow_attachment_read: WORKFLOW_ATTACHMENT_READ_DESCRIPTION,
 } as const;
 
 const schemas = {
@@ -76,14 +79,20 @@ const schemas = {
   navigation_to_list: emptyArgsJsonSchema,
   search_deferred_tools: searchDeferredToolsJsonSchema,
   load_deferred_tools: loadDeferredToolsJsonSchema,
+  workflow_attachment_read: workflowAttachmentReadJsonSchema,
 } as const;
 
 /** Tools that need the editor window are listed only when the session bound them (CAN-5822). */
 export function buildPipelineEditorDynamicToolSpecs(options: {
   interfaceTools: readonly InterfaceToolName[];
+  scope?: { readonly projectId: string; readonly worktreeId: string };
 }): DynamicToolSpec[] {
   return PIPELINE_EDITOR_TOOL_ENTRIES.filter((entry) =>
-    isPipelineEditorToolAdvertised(entry.canonicalKey, options.interfaceTools),
+    isPipelineEditorToolAdvertised(
+      entry.canonicalKey,
+      options.interfaceTools,
+      options.scope,
+    ),
   ).map((entry) =>
     defineCodexFunctionToolSpec({
       name: entry.codexToolName,
@@ -122,7 +131,13 @@ export async function handlePipelineEditorDynamicToolCall(
   );
 
   return {
-    contentItems: [{ type: 'inputText', text: result.text }],
+    contentItems: [
+      { type: 'inputText', text: result.text },
+      // ReadWorkflowAttachment returns an attached image in memory.
+      ...(result.imageDataUrl
+        ? [{ type: 'inputImage' as const, imageUrl: result.imageDataUrl }]
+        : []),
+    ],
     success: result.isError !== true,
   };
 }

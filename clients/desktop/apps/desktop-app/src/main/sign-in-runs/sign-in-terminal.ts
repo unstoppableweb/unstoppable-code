@@ -178,7 +178,7 @@ function classifySignInLaunchFailure(
   try {
     const platform = hostOperatingSystem();
     const windowsErrorCode = parseWindowsErrorCode(error, platform);
-    logMainProcessWarn('[sign-in] launch failed', {
+    logMainProcessWarn('[login] launch failed', {
       provider,
       platform,
       reason: launchFailureReason(error, windowsErrorCode),

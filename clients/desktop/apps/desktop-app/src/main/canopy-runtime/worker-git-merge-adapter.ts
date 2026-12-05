@@ -48,7 +48,9 @@ export async function mergeForLegacyIpc(
     dispatcher.instruction('worker.git.merge', params, options),
   );
   if (result.outcome === 'merged') return result.mergeCommitHash;
+  // A daemon-routed merge sends no Git text (CAN-7113, CAN-4731); either
+  // host has already aborted the merge, so nothing was merged.
   if (!store.failure)
-    throw new Error('The merge conflict was not captured in this context.');
+    throw new Error('The merge stopped on conflicts. Nothing was merged.');
   throw store.failure.error;
 }

@@ -18,6 +18,7 @@ import type {
   SettingsSelectionStorage,
 } from '@canopy/app-core/settings';
 import type { WorkspaceContext } from '@canopy/protocol/workspace-context';
+import type { AiGatewayKind } from '@canopy/protocol/model-gateway/presets';
 
 /**
  * Host ports for the hosted account and organization settings UI.
@@ -143,6 +144,8 @@ export interface AiGatewayConnectionKeyProps {
   readonly onReadinessChange?: (ready: boolean) => void;
   readonly organizationId: string;
   readonly baseUrl: string;
+  /** The preset a custom URL belongs to, so a new key is checked its way. */
+  readonly gatewayKind?: AiGatewayKind | null;
   /** Bumped after a key is saved, so the host reads the stored key again. */
   readonly revision: number;
 }

@@ -43,7 +43,9 @@ import { registerApprovalSession } from './approval-session-registry';
 import {
   approvalPolicyWorkspaceId,
   isPathCaseInsensitiveAt,
+  protectedApprovalFileWriteOriginals,
   protectedApprovalFileWritePaths,
+  protectedApprovalWriteOnlyOriginals,
   protectedApprovalWriteOnlyPaths,
   readGlobalApprovalRuleTier,
   readWorkspaceApprovalRuleTier,
@@ -382,6 +384,10 @@ export function createApprovalSession(
     resolveExistingAncestorPathFrom,
     isPathCaseInsensitiveAt,
     () => protectedApprovalWriteOnlyPaths(policyWorkspaceId, ctx.workspaceRoot),
+    {
+      fileWrite: () => protectedApprovalFileWriteOriginals(policyWorkspaceId),
+      writeOnly: () => protectedApprovalWriteOnlyOriginals(policyWorkspaceId),
+    },
   );
 
   async function loadProjectRules(): Promise<RuleCacheEntry> {

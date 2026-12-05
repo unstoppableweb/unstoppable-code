@@ -7,6 +7,7 @@
 // deliberately with
 // `pnpm test apps/desktop-app/src/main/__tests__/pipeline-golden -u`
 // and review the snapshot diff as a behavior change.
+import { readErrorClassification } from '@canopy/protocol/app-errors/classification';
 import {
   GOLDEN_AGENT_INVALID_PIPELINE_YAML,
   GOLDEN_BUNDLED_PIPELINE_ID,
@@ -1955,6 +1956,80 @@ describe('person approval for schedules', () => {
     expect(await invokeIpc(PIPELINE_CHANNELS.DELETE, id)).toEqual({
       success: true,
     });
+  });
+});
+
+describe('workflow chat scope resolution channel (CAN-8244 phase 01g1)', () => {
+  it('serves pipeline-editor:resolve-workflow-chat-scope with the resolver', async () => {
+    (
+      await import('../../ipc/pipeline-editor')
+    ).registerPipelineEditorHandlers();
+    // The resolver behind the channel refuses a malformed locator before it
+    // reads the owner or the registry.
+    const malformed = await invokeIpc(
+      IPC_CHANNELS.pipelineEditorResolveWorkflowChatScope,
+      { locator: { kind: 'nope' } },
+    ).catch((error: unknown) => error);
+    expect(malformed).toBeInstanceOf(Error);
+    expect(String(malformed)).toContain('Invalid workflow chat locator');
+    // An input error the window can show, not an unexpected failure.
+    expect(readErrorClassification(malformed)).toMatchObject({
+      code: 'input.not_accepted',
+    });
+    await expect(
+      invokeIpc(IPC_CHANNELS.pipelineEditorResolveWorkflowChatScope, {
+        locator: { kind: 'user', pipelineId: '../escape' },
+      }),
+    ).rejects.toThrow('Invalid pipelineId');
+  });
+});
+
+describe("an automation change pinned to its turn's owner (CAN-8244)", () => {
+  it('acts only while the resolved owner is the pinned one', async () => {
+    const { dispatchAgentResourceAction } =
+      await import('../../canopy-tools/resource-actions');
+    const list = async (
+      pinnedCallerOwner: Parameters<
+        typeof dispatchAgentResourceAction
+      >[1]['pinnedCallerOwner'],
+      action: Parameters<typeof dispatchAgentResourceAction>[0] = {
+        type: 'automation.list',
+        includeRuns: false,
+      },
+    ): Promise<string> => {
+      const response = await dispatchAgentResourceAction(action, {
+        ...goldenWorktreeActionRuntime(world.worktreePath),
+        ...(pinnedCallerOwner ? { pinnedCallerOwner } : {}),
+      });
+      return response.ok ? 'ok' : (response.error?.code ?? '');
+    };
+    // The golden project is Personal's: a turn pinned to it lists, and one
+    // pinned to an organization fails closed as an unknown owner.
+    expect(await list(undefined)).toBe('ok');
+    expect(await list({ kind: 'personal' })).toBe('ok');
+    expect(
+      await list({
+        kind: 'organization',
+        organizationId: '3f9a1c2e-5b7d-4e8f-a1b2-c3d4e5f60718',
+      }),
+    ).toBe('owner_context_unavailable');
+    // The same answer for any schedule id, so a turn whose owner changed
+    // cannot tell another owner's schedules from missing ones.
+    expect(
+      await list(
+        {
+          kind: 'organization',
+          organizationId: '3f9a1c2e-5b7d-4e8f-a1b2-c3d4e5f60718',
+        },
+        { type: 'automation.get', id: 'golden-missing-schedule' },
+      ),
+    ).toBe('owner_context_unavailable');
+    expect(
+      await list(undefined, {
+        type: 'automation.get',
+        id: 'golden-missing-schedule',
+      }),
+    ).toBe('not_found');
   });
 });
 

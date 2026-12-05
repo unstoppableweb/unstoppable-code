@@ -1,4 +1,6 @@
 import { randomUUID } from 'node:crypto';
+import { RETIRED_PLAN_CHAT_MESSAGE } from '@canopy/desktop-shared/lib/retired-chat-scopes';
+import { LEGACY_PIPELINE_EDITOR_READ_ONLY_MESSAGE } from '../lib/retired-chat-scope-guard';
 import type {
   ChatCommandExecutionOptions,
   ChatCommandRequest,
@@ -17,6 +19,12 @@ import {
   type ExternalAgentSender,
 } from '@canopy/protocol/remote-control/shell';
 import { getDesktopChatWaits } from '../chat-waits/desktop-chat-waits';
+import {
+  isQuestionForOtherOwner,
+  isQuestionOwnerRefusal,
+  OTHER_QUESTION_OWNER_MESSAGE,
+  questionOwnerRejection,
+} from './question-owner';
 import { getChatStateCommandPort } from '../ipc/chat-state';
 import {
   isPersonOnlyChatQuestion,
@@ -198,6 +206,11 @@ export async function respondToChatQuestion(
       status: 'invalid',
       message: 'Answer this secret request in its form on this computer.',
     };
+  // Phase 01f3b: a Pipeline Editor turn's question settles only while the
+  // owner it was asked for is selected, so another owner's answer or
+  // dismissal never reaches that turn.
+  if (isQuestionForOtherOwner(record))
+    return { status: 'invalid', message: OTHER_QUESTION_OWNER_MESSAGE };
   // An answer must never commit for a provider that stopped listening (D7).
   if (
     response.kind === 'answer' &&
@@ -256,9 +269,15 @@ export async function respondToChatQuestion(
     case 'rejected':
       // A remote controller unpaired while its answer was in flight: nothing
       // was saved and the question stays open for this computer (CAN-7877).
+      // Or another owner was selected as it committed (phase 01f3b).
       if (
         result.reason === CHAT_ANSWER_AUTHORIZATION_REVOKED_MESSAGE ||
-        result.reason === CHAT_SEND_AUTHORIZATION_REVOKED_MESSAGE
+        result.reason === CHAT_SEND_AUTHORIZATION_REVOKED_MESSAGE ||
+        result.reason === OTHER_QUESTION_OWNER_MESSAGE ||
+        // A retired scope's chat never takes an answer (phase 01g3), so the
+        // refusal is final, not a failed commit to retry.
+        result.reason === LEGACY_PIPELINE_EDITOR_READ_ONLY_MESSAGE ||
+        result.reason === RETIRED_PLAN_CHAT_MESSAGE
       )
         return { status: 'invalid', message: result.reason };
       // Its provider stopped waiting before the answer committed, as the
@@ -325,6 +344,8 @@ export async function dismissChatQuestionFromRenderer(
   );
   if (outcome.status === 'applied' || outcome.status === 'already_settled')
     return;
+  // The card stays for the question's owner; its wait stays open.
+  if (isQuestionOwnerRefusal(outcome)) throw questionOwnerRejection();
   if (remote) {
     if (isRemoteQuestionAnswerRefusal(outcome))
       throw remoteQuestionAnswerRejection();
@@ -361,6 +382,9 @@ export async function answerChatQuestionFromRenderer(
   );
   if (outcome.status === 'unavailable')
     throw new Error('The chat state service is temporarily unavailable.');
+  // Not a stale answer: the card keeps it rather than sending it as a new
+  // message to a chat another owner's turn is waiting in.
+  if (isQuestionOwnerRefusal(outcome)) throw questionOwnerRejection();
   // The controlling window says why rather than dropping its answer.
   if (
     options.remoteController === true &&

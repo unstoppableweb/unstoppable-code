@@ -12,6 +12,14 @@ import {
 import { LOOPBACK_BROKER_SECRET_HEADER } from './broker-routes';
 import { flattenOpenCodeInferenceTools } from './inference-tool-schemas';
 import {
+  adaptBobResponse,
+  bobClientRequestForPath,
+  bobUpstreamPathForClientPath,
+  moveBearerToApiKeyHeader,
+  prepareBobRequest,
+  type BobPreparedRequest,
+} from '@canopy/protocol/model-gateway/ibm-bob';
+import {
   resolveCloudAccountGatewayAuthorization,
   type CloudAccountHeaderAuthorization,
 } from '../cloud-account/authorization';
@@ -310,6 +318,7 @@ interface CodexGatewayRouteFields {
   forwardCanopyHeaders: boolean;
   extraHeaders: Readonly<Record<string, string>>;
   inferencePolicy?: OpenCodeGatewayInferencePolicy;
+  inferenceAdapter?: GatewayInferenceAdapter;
   submittedBodies?: Set<string>;
   inferenceFailure?: OpenCodeGatewayInferenceFailure;
   unlimitedRequestBody: boolean;
@@ -420,9 +429,21 @@ interface CodexGatewayRouteOptionsBase {
   }) => void;
 }
 
+/**
+ * A gateway that answers neither client protocol: each request is translated
+ * to its API and its answer back, and the key goes in its own header.
+ */
+export interface GatewayInferenceAdapter {
+  readonly kind: 'ibm-bob';
+  /** The client identity sent upstream in place of the harness's own. */
+  readonly userAgent: string;
+}
+
 interface CodexGatewayBaseRouteOptions extends CodexGatewayRouteOptionsBase {
   daemon?: undefined;
   resolveToken: () => Promise<CodexGatewayResolvedToken | string | null>;
+  /** Organization and Personal gateways only; never a daemon route. */
+  inferenceAdapter?: GatewayInferenceAdapter;
   waitForQuotaRecovery?: (signal: AbortSignal) => Promise<void>;
   inferencePolicy?: OpenCodeGatewayInferencePolicy;
   onCredentialRejected?: (
@@ -440,6 +461,7 @@ interface CodexGatewayDaemonRouteOptions extends CodexGatewayRouteOptionsBase {
   resolveToken?: never;
   waitForQuotaRecovery?: never;
   inferencePolicy?: never;
+  inferenceAdapter?: never;
   onCredentialRejected?: never;
 }
 
@@ -756,6 +778,21 @@ function readBody(
     });
     request.on('error', reject);
   });
+}
+
+/** Relay a locally built web `Response` to the child. */
+async function writeWebResponse(
+  response: ServerResponse,
+  answer: Response,
+): Promise<void> {
+  const body = Buffer.from(await answer.arrayBuffer());
+  const headers: Record<string, string> = {
+    'content-type': answer.headers.get('content-type') ?? 'application/json',
+  };
+  const retryAfter = answer.headers.get('retry-after');
+  if (retryAfter !== null) headers['retry-after'] = retryAfter;
+  response.writeHead(answer.status, headers);
+  response.end(body);
 }
 
 export function waitForResponseDrain(response: ServerResponse): Promise<void> {
@@ -1662,10 +1699,53 @@ export class CodexGatewayProxyService {
       }
       route.submittedBodies.add(digest);
     }
+    let upstreamApiPath = apiPath;
+    let adapted: Extract<BobPreparedRequest, { kind: 'forward' }> | undefined;
+    if (route.inferenceAdapter) {
+      const client = bobClientRequestForPath(apiPath);
+      if (!client) {
+        refuseInferenceRequest(
+          404,
+          'AI Credits proxy route does not permit this API path.',
+          'adapter_path',
+        );
+        return;
+      }
+      const prepared = prepareBobRequest(client.api, body, {
+        countTokens: client.countTokens,
+      });
+      if (prepared.kind === 'respond') {
+        if (route.inferencePolicy)
+          route.inferenceFailure ??= { status: prepared.response.status };
+        await writeWebResponse(response, prepared.response);
+        return;
+      }
+      adapted = prepared;
+      body = Buffer.from(prepared.body);
+      upstreamApiPath = bobUpstreamPathForClientPath(apiPath);
+    }
     const headers = new Headers();
     legacyAuthorization?.apply(headers);
     headers.set('content-type', contentType);
-    for (const [name, value] of Object.entries(request.headers)) {
+    const adapter = route.inferenceAdapter;
+    // An adapted upstream gets only its own headers: the key where it reads
+    // it and the client identity it admits. The harness's headers, the
+    // route's `extraHeaders` and an inference policy's attribution headers
+    // are deliberately not sent to it.
+    const applyAdapterHeaders = (): void => {
+      if (!adapter) return;
+      // Deliberate exception to the lease's `authorization` presentation:
+      // Bob reads the key only from `x-api-key`. This request's headers then
+      // hold the key until it settles, when the finally block below clears it.
+      moveBearerToApiKeyHeader(headers);
+      headers.set('content-type', 'application/json');
+      headers.set('accept', 'application/json, text/event-stream');
+      headers.set('user-agent', adapter.userAgent);
+    };
+    applyAdapterHeaders();
+    for (const [name, value] of adapter
+      ? []
+      : Object.entries(request.headers)) {
       const normalizedName = name.toLowerCase();
       if (normalizedName === LOOPBACK_BROKER_SECRET_HEADER) continue;
       if (
@@ -1685,10 +1765,12 @@ export class CodexGatewayProxyService {
         headers.set(name, value);
       }
     }
-    for (const [name, value] of Object.entries({
-      ...route.extraHeaders,
-      ...(route.inferencePolicy?.headers ?? {}),
-    })) {
+    for (const [name, value] of adapter
+      ? []
+      : Object.entries({
+          ...route.extraHeaders,
+          ...(route.inferencePolicy?.headers ?? {}),
+        })) {
       headers.set(name, value);
     }
     const abortController = new AbortController();
@@ -1766,10 +1848,11 @@ export class CodexGatewayProxyService {
     let releaseQuotaRoute: (() => void) | undefined;
     try {
       const upstreamUrl = new URL(route.upstreamUrl);
-      if (apiPath !== '/') {
-        upstreamUrl.pathname = `${upstreamUrl.pathname.replace(/\/+$/, '')}${apiPath}`;
+      if (upstreamApiPath !== '/') {
+        upstreamUrl.pathname = `${upstreamUrl.pathname.replace(/\/+$/, '')}${upstreamApiPath}`;
       }
-      upstreamUrl.search = requestUrl.search;
+      // Claude Code's `?beta=true` belongs to the Messages API, not Bob's.
+      upstreamUrl.search = adapted ? '' : requestUrl.search;
       let outcome: UpstreamAttemptOutcome;
       for (;;) {
         const candidate = await this.fetchUpstreamWithRetry({
@@ -1820,6 +1903,7 @@ export class CodexGatewayProxyService {
           : null;
         if (!refreshed) throw new Error('Proxy credentials are unavailable.');
         refreshed.authorization.apply(headers);
+        applyAdapterHeaders();
         credentialVersion = refreshed.authorization.credentialVersion;
         budgetExpired = false;
         retryBudgetTimer = startRetryBudgetTimer();
@@ -1891,7 +1975,18 @@ export class CodexGatewayProxyService {
         return;
       }
 
-      const upstream = outcome.response;
+      // Translated before any status handling, so a 401 still marks the key
+      // and a 403 from the gateway's network edge reads as a refusal.
+      // The key is redacted from Bob's error text before it reaches the
+      // harness and its transcript, as the cloud forward does.
+      const bobKey = adapted ? headers.get('x-api-key') : null;
+      const upstream = adapted
+        ? (
+            await adaptBobResponse(adapted, outcome.response, {
+              redact: bobKey ? [bobKey] : [],
+            })
+          ).response
+        : outcome.response;
       const upstreamInferenceFailure:
         | OpenCodeGatewayInferenceFailure
         | undefined =
@@ -2065,6 +2160,9 @@ export class CodexGatewayProxyService {
       response.end();
     } finally {
       attemptLease?.release();
+      // The lease's release clears only `authorization`; clear the key the
+      // adapter moved into `x-api-key` too.
+      if (adapter) headers.delete('x-api-key');
       releaseQuotaRoute?.();
       clearTimeout(retryBudgetTimer);
       request.off('aborted', abortUpstream);

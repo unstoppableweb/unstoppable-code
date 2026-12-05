@@ -130,7 +130,7 @@ export function KeyValueEditor({
         const row = String(index + 1);
         const valType = detectType(val);
         return (
-          <Surface variant="group" size="small" padding="tight" key={key}>
+          <Surface variant="subtle" corner="8" padding="tight" key={key}>
             <div className="flex flex-col gap-2">
               {/* Row 1: key name + type button + enlarge button + delete */}
               <div className="flex gap-2 items-center">

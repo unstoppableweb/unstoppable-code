@@ -1057,9 +1057,12 @@ describe('Bot memory stays local to an active app Bot (BOTS-25)', () => {
     const main = makeMemoryTestWindow(221);
     const source = createMainWindowPushSource(() => main.webContents);
     const pushes: Array<{ channel: string; args: ReadonlyArray<unknown> }> = [];
-    const unsubscribe = source.subscribe((channel, args): void => {
-      pushes.push({ channel, args });
-    });
+    const unsubscribe = source.subscribe(
+      (channel, args): void => {
+        pushes.push({ channel, args });
+      },
+      { terminalOutput: true },
+    );
     try {
       sendToWebContents(
         main.webContents,

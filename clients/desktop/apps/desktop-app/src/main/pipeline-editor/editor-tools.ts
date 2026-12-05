@@ -36,16 +36,21 @@ function inputSchemaFor(
   return schema;
 }
 
-/** The interface tools the live session of this Pipeline Editor chat was created with. */
+/**
+ * The interface tools the live session of this Pipeline Editor chat was
+ * created with, in its own scope: the shared editor chat's, or a workflow
+ * assistant scope's.
+ */
 export async function boundPipelineEditorInterfaceTools(
   chatId: string,
+  worktreeId: string = PIPELINE_EDITOR_WORKTREE_ID,
 ): Promise<readonly InterfaceToolName[]> {
   const { getActiveSessionCapabilityProfile } =
     await import('../agents/session-manager');
   return (
     getActiveSessionCapabilityProfile(
       PIPELINE_EDITOR_PROJECT_ID,
-      PIPELINE_EDITOR_WORKTREE_ID,
+      worktreeId,
       chatId,
     )?.interfaceTools ?? []
   );
@@ -61,15 +66,30 @@ export async function invokePipelineEditorTool(input: {
   toolName: PipelineEditorInterfaceToolName;
   requestId: string;
   chatId: string;
+  /** The chat's scope; the shared editor chat's sentinel when absent. */
+  worktreeId?: string;
+  /**
+   * A workflow assistant turn's scope, sent so the editor acts only when it
+   * is bound to that workflow (phase 01f3).
+   */
+  originScopeId?: string;
+  /** The turn's owner, so the editor acts only while it is selected. */
+  originOwner?: string;
   boundTools: readonly InterfaceToolName[];
   args?: Record<string, unknown>;
 }): Promise<PipelineEditorRendererToolResponse> {
   const { toolName, requestId, chatId } = input;
+  const worktreeId = input.worktreeId ?? PIPELINE_EDITOR_WORKTREE_ID;
   const registry = getSessionInterfaceToolRegistry();
   if (!registry || !input.boundTools.includes(toolName))
     return pipelineEditorSurfaceUnavailableResponse(requestId);
   const serialized: unknown = JSON.parse(
-    JSON.stringify({ ...input.args, originChatId: chatId }),
+    JSON.stringify({
+      ...input.args,
+      originChatId: chatId,
+      ...(input.originScopeId ? { originScopeId: input.originScopeId } : {}),
+      ...(input.originOwner ? { originOwner: input.originOwner } : {}),
+    }),
   );
   const parsed = inputSchemaFor(toolName).safeParse(serialized);
   if (
@@ -88,7 +108,7 @@ export async function invokePipelineEditorTool(input: {
     input: parsed.data,
     scope: {
       workspaceId: PIPELINE_EDITOR_PROJECT_ID,
-      worktreeId: PIPELINE_EDITOR_WORKTREE_ID,
+      worktreeId,
       chatId,
     },
   });

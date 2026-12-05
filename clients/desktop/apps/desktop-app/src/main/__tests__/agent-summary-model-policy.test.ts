@@ -1,5 +1,8 @@
 import type * as InlineHelperRuns from './helpers/inline-helper-runs';
-import { initClaudeModels } from '@canopy/desktop-shared/types';
+import {
+  initClaudeModels,
+  initCodexModels,
+} from '@canopy/desktop-shared/types';
 jest.mock('../canopy-runtime/desktop-runtime', () => ({
   getActiveDesktopRuntimeIfAccepting: jest.fn(),
 }));
@@ -108,4 +111,35 @@ it('generates a chat summary through one chat_summary helper run', async () => {
     origin: 'system',
     scope: { workspaceId: 'workspace' },
   });
+});
+// Phase 01e2: the title helper logs only a closed failure category, classified
+// with the harness that ran it, never the provider's error text.
+it('logs a Codex title helper failure with the Codex classification and no error text', async () => {
+  initCodexModels([{ id: 'gpt-5.5', label: 'GPT 5.5' }]);
+  const { resolveHelperInvocation } = jest.requireMock<{
+    resolveHelperInvocation: jest.Mock;
+  }>('../ollama/helper-invocation');
+  resolveHelperInvocation.mockRejectedValueOnce(
+    new Error('unexpected status 401 Unauthorized: codex-title-secret'),
+  );
+  const errorLog = jest
+    .spyOn(console, 'error')
+    .mockImplementation((): void => undefined);
+  try {
+    await generateChatSummary('Conversation', {
+      model: 'gpt-5.5',
+      cwd: process.env.TMPDIR,
+      workspaceId: 'workspace',
+      purpose: 'chat-title',
+    });
+    expect(errorLog).toHaveBeenCalledWith(
+      '[generateChatSummary] failed:',
+      'provider_auth',
+    );
+    expect(JSON.stringify(errorLog.mock.calls)).not.toContain(
+      'codex-title-secret',
+    );
+  } finally {
+    errorLog.mockRestore();
+  }
 });

@@ -1,5 +1,6 @@
 import { isDirectChatTurn } from '@canopy/desktop-shared/lib/input-request-kind';
 import { classifyError } from '@canopy/protocol/app-errors/classification';
+import { assertNotLegacyPipelineEditorScope } from '../lib/legacy-pipeline-editor-scope';
 import { hasLiveClaudeTerminalTurn } from '../lib/terminal-driven-chat';
 import { turnAccountResolution } from '../agents/turn-account-resolution';
 import {
@@ -84,6 +85,7 @@ import {
   GLOBAL_INSTRUCTIONS_SNAPSHOT_EVENT_TYPE,
   PIPELINE_EDITOR_PROJECT_ID,
   PIPELINE_EDITOR_WORKTREE_ID,
+  isPipelineEditorTurnTarget,
   STANDALONE_CHAT_PROJECT_ID,
   getExecutionHarnessForModel,
   getModelDisplayName,
@@ -111,6 +113,7 @@ import {
   type ChatActiveSessions,
   type ChatInterfaceMode,
   type ChatModel,
+  isPipelineEditorChatScope,
 } from '@canopy/desktop-shared/types';
 import { codexServiceTierForModelConfig } from '@canopy/execution-engine/lib/codex-model-config';
 import {
@@ -332,6 +335,7 @@ import {
   installChatAutoArchiver,
   onCommittedArchiveUnblocks,
 } from '../services/chat-auto-archive';
+import { installSlackThreadUpdatesNotifier } from '../app-advisor/slack-thread-updates';
 import { chatCloseBlockReason } from '../agents/background-work';
 import { dispatchAppAdvisorChatMessage } from '../app-advisor/chat-service';
 
@@ -1077,7 +1081,11 @@ export async function applyChatPluginSelectionsUpdate(
       'Wait for queued Codex messages to finish before updating tools',
     );
   }
-  if (req.materializeCodexThread) {
+  // Workflow chats keep no Codex rollout, so nothing is materialized for them.
+  if (
+    req.materializeCodexThread &&
+    !isPipelineEditorChatScope(projectId, worktreeId)
+  ) {
     await withCodexCapabilityTransitionLock(
       `${projectId}/${worktreeId}/${chatId}`,
       async () => {
@@ -2420,7 +2428,7 @@ function withChatScopeActivity(
     assertWritableScope(request.projectId);
     // A legacy plan chat is refused before its scope is opened, so a crafted
     // send neither migrates nor touches its stored transcript.
-    assertChatScopeAcceptsTurns(request.projectId);
+    assertChatScopeAcceptsTurns(request.projectId, request.worktreeId);
     await assertCoworkChatRootPresent(request.projectId, request.worktreeId);
     assertChatPairingAuthorized(resolvedCanCommit);
     return getChatStateService().runWithScopeActivity(
@@ -2528,6 +2536,11 @@ function installDesktopChatAutoArchiver(
   runtime: DesktopCanopyRuntimeAccessors | undefined,
 ): void {
   const chatState = getChatStateService();
+  // Slack work tracking: wake the web after each Orchestrator Slack tab turn.
+  // Installed here to share the chat-state handle with the auto-archiver.
+  installSlackThreadUpdatesNotifier((listener) =>
+    chatState.onTurnStateCommitted(listener),
+  );
   installChatAutoArchiver({
     onTurnStateCommitted: (listener) =>
       chatState.onTurnStateCommitted(listener),
@@ -2816,9 +2829,10 @@ export function registerChatHandlers(
     const admittedApproval = allowMainOwnedAgentInput
       ? req.admittedApproval
       : undefined;
-    const isPipelineEditorTarget =
-      projectId === PIPELINE_EDITOR_PROJECT_ID &&
-      worktreeId === PIPELINE_EDITOR_WORKTREE_ID;
+    const isPipelineEditorTarget = isPipelineEditorTurnTarget(
+      projectId,
+      worktreeId,
+    );
     // Activation signal (CAN-2438): the user submitted a real task.
     // Deliberately excludes the app-managed assistant surfaces -- a single
     // App Advisor or Pipeline Editor question is not "started working", and
@@ -2876,9 +2890,12 @@ export function registerChatHandlers(
     if (hasPartialPipelineEditorTarget) {
       if (!isPipelineEditorTarget) {
         throw new Error(
-          'Invalid pipeline-editor chat target: projectId and worktreeId must both use the pipeline-editor sentinel IDs.',
+          'Invalid pipeline-editor chat target: use the pipeline-editor project with its legacy scope or a workflow assistant scope.',
         );
       }
+      // Phase 01g3: nothing new runs in the read-only legacy scope, a queued
+      // message from before the cutover included.
+      assertNotLegacyPipelineEditorScope(projectId, worktreeId);
       if (canCommit !== undefined) throw remotePipelineEditorSendRefusal();
       cancelTransientRetryForChat(
         { projectId, worktreeId, chatId },

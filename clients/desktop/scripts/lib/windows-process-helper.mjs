@@ -88,15 +88,10 @@ export function assertProcessHelper(root, arch = 'x64') {
   return file;
 }
 /**
- * Defaults to `'x64'` for existing x64 release/host callers. The host-only
- * call in `scripts/build-core-daemon.mjs` (lines 752-758) cannot be reached on
- * `win32-arm64` in this change because `assertSecretProtectionTarget`
- * (`scripts/build-core-daemon.mjs:270-271`, `scripts/lib/daemon-secret-protection.mjs:23-41`)
- * rejects `win32-arm64` up front before bundling or staging (and `--targets`
- * rejects `win32-arm64` / cross-arch `win32-x64` even earlier at lines 192 and 217).
- * The host CLI build (`scripts/build-cli.mjs:545-546`) passes `process.arch` explicitly,
- * while CLI release staging (`scripts/build-cli.mjs:588-589`) remains `win32-x64`.
- * Multi-arch daemon and release staging pass explicit target architectures separately.
+ * Defaults to `'x64'` for existing x64 release-staging callers. Host builds
+ * (`scripts/build-cli.mjs` and `scripts/build-core-daemon.mjs`) pass
+ * `process.arch` explicitly (`'x64'` or `'arm64'`), while CLI and core daemon
+ * `--targets` release staging remain `win32-x64` until the follow-up PR.
  */
 export function stageProcessHelper(root, directory, arch = 'x64') {
   const source = assertProcessHelper(root, arch);

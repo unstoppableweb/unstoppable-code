@@ -50,6 +50,7 @@ import {
 } from '@canopy/protocol/approval-policy';
 import { normalizeGlobalInstructionsConfig } from '@canopy/protocol/global-instructions';
 import { normalizeSuggestionsState } from '@canopy/protocol/suggestions';
+import { normalizeMessagingChannelListening } from '@canopy/protocol/messaging-channels';
 import { normalizeOnboardingTipDismissals } from '@canopy/protocol/onboarding-tips';
 import {
   isClaudeModAdmission,
@@ -591,6 +592,11 @@ function normalizeDomainPreferenceFields(
     // Only an explicit true turns the gate on (CAN-7604).
     slackOrchestratorRequestsEnabled:
       data?.slackOrchestratorRequestsEnabled === true,
+    // Known channels with a boolean only (CAN-9004); anything else is
+    // dropped, which reads as off.
+    messagingChannelRequestsEnabled: normalizeMessagingChannelListening(
+      data?.messagingChannelRequestsEnabled,
+    ),
     // This intentionally uses a new key instead of reinterpreting the legacy
     // opt-in `orgMemoryEnabled` preference. Existing installs therefore adopt
     // the new enabled-by-default behavior once, while a subsequent opt-out is

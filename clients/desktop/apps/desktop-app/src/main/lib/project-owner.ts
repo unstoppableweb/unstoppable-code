@@ -82,8 +82,20 @@ export async function resolveProjectSavedOwner(
 ): Promise<ResolvedProjectOwner> {
   if (isBotProjectId(target.projectId)) return { kind: 'none' };
   try {
-    if (target.projectId === PIPELINE_EDITOR_PROJECT_ID)
+    if (target.projectId === PIPELINE_EDITOR_PROJECT_ID) {
+      // CAN-8244 phase 01f1: a workflow assistant scope's owner is the one
+      // pinned in the registry, never the selected navigation context.
+      const { isWorkflowChatScope, workflowScopePinnedOwner } =
+        await import('../pipeline-editor/workflow-scope-access');
+      if (isWorkflowChatScope(target.projectId, target.worktreeId)) {
+        const pinned = await workflowScopePinnedOwner(target.worktreeId);
+        if (!pinned) return { kind: 'unknown' };
+        return pinned.kind === 'organization'
+          ? { kind: 'organization', organizationId: pinned.organizationId }
+          : { kind: 'personal' };
+      }
       return await pipelineEditorOwner();
+    }
     const realTarget = await resolveRealTarget(target);
     if (!realTarget) return { kind: 'unknown' };
     if (isBotProjectId(realTarget.projectId)) {

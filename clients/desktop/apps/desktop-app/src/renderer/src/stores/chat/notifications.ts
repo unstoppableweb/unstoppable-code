@@ -7,8 +7,11 @@ import {
   chatTabLabel,
 } from '@canopy/protocol';
 import { worktreeNameFromId } from '@canopy/protocol/worktree-branch-names';
+import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
 import {
+  APP_ADVISOR_BOT_ID,
   APP_ADVISOR_PROJECT_ID,
+  botIdForProjectId,
   isBotProjectId,
 } from '@canopy/protocol/chat-targets';
 import { botChatName } from './bot-chat-names';
@@ -633,11 +636,23 @@ export async function navigateToUnreadChat(
   options: WorktreeChatNavigationTarget,
 ): Promise<void> {
   if (isBotProjectId(options.projectId)) {
-    await window.api.appAdvisor.openWindow({
-      chatId: options.chatId,
-      focus: true,
-      focusComposer: true,
-    });
+    // A custom Bot's chat names its Bot, so main finds it in that Bot's
+    // workspace, not the Orchestrator's (CAN-8614, CAN-9103). Without a
+    // Bot the request names the Orchestrator's chats, as before.
+    const botId = botIdForProjectId(options.projectId);
+    try {
+      await window.api.appAdvisor.openWindow({
+        ...(botId === null || botId === APP_ADVISOR_BOT_ID ? {} : { botId }),
+        chatId: options.chatId,
+        focus: true,
+        focusComposer: true,
+      });
+    } catch (error) {
+      // Main refuses a Bot that is deleted or unavailable, or a chat that is
+      // none of the Bot's: the click opens nothing (fail closed) and the
+      // refusal is recorded, as the Bot window's own opener records it.
+      reportClientAppError(error);
+    }
     return;
   }
 

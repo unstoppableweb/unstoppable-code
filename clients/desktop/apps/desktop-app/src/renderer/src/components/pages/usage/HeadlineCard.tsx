@@ -56,7 +56,7 @@ export function HeadlineCard({
         : 'fg-secondary';
   const testId = `usage-headline-card-${spec.key}`;
   return (
-    <Surface variant="group" padding="compact" data-testid={testId}>
+    <Surface variant="subtle" padding="compact" data-testid={testId}>
       <div className="flex flex-col gap-1 text-s">
         <div className="flex items-baseline justify-between gap-2">
           <div className="text-xs fg-secondary">{spec.title}</div>

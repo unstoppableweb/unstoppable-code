@@ -1,3 +1,4 @@
+import { stat } from 'node:fs/promises';
 import {
   CanopyOperationError,
   defineRuntimeModule,
@@ -93,10 +94,22 @@ export interface MutationFenceRegistry {
   /**
    * Admits a write to `key`, or refuses it while the key is fenced, no owner
    * has published, or a live owner holds no activity stream. An admitted
-   * write to a worktree is reported on its owners' streams. Call the
-   * returned release once the write settles.
+   * write to a worktree is reported on its owners' streams. With `fence`,
+   * the key is held exactly as for a write, but nothing is recorded or
+   * reported: a repository write fences the sibling worktrees it does not
+   * write to. Call the returned release once the write settles.
    */
-  admit(key: string, scope?: CanopyWorkspaceScope): () => void;
+  admit(
+    key: string,
+    scope?: CanopyWorkspaceScope,
+    mode?: 'write' | 'fence',
+  ): () => void;
+  /**
+   * Refuses exactly as `admit` does while no owner has published or a live
+   * owner holds no activity stream, but admits and holds nothing: a
+   * repository write that has no key to admit still waits for its owner.
+   */
+  assertReady(): void;
   /**
    * Opens an activity stream for an owner's client instance. `emit` returns
    * false once the stream has ended. Call the returned close when it ends.
@@ -519,6 +532,20 @@ export function createMutationFenceRegistry(
     );
   };
 
+  const assertReady = (): void => {
+    noteState();
+    if (!awaitingOwner()) return;
+    const waitedMs = awaitingSince === null ? 0 : now() - awaitingSince;
+    if (!overdueReported && waitedMs >= boundMs) {
+      overdueReported = true;
+      options.onAwaitingOwnerOverdue?.(waitedMs);
+    }
+    throw refusal(
+      'awaitingOwner',
+      "Couldn't change these files because the desktop app hasn't reported which worktrees are locked. Open the desktop app, then try again.",
+    );
+  };
+
   return {
     publish: (owner, params) => {
       const { clientInstanceId, leaseId } = owner;
@@ -569,29 +596,23 @@ export function createMutationFenceRegistry(
         noteState();
       };
     },
-    admit: (key, scope) => {
-      noteState();
-      if (awaitingOwner()) {
-        const waitedMs = awaitingSince === null ? 0 : now() - awaitingSince;
-        if (!overdueReported && waitedMs >= boundMs) {
-          overdueReported = true;
-          options.onAwaitingOwnerOverdue?.(waitedMs);
-        }
-        throw refusal(
-          'awaitingOwner',
-          "Couldn't change these files because the desktop app hasn't reported which worktrees are locked. Open the desktop app, then try again.",
-        );
-      }
+    assertReady,
+    admit: (key, scope, mode = 'write') => {
+      assertReady();
       const holds = new Set<MutationFenceHold>();
       for (const fences of owners.values())
         for (const hold of fences.keys.get(key) ?? []) holds.add(hold);
       if (holds.size > 0) throw refusal('held', HELD_MESSAGES[heldBy(holds)]);
       const at = now();
-      lastAdmitted.set(key, at);
+      if (mode === 'write') lastAdmitted.set(key, at);
       // Only a worktree can be deleted for inactivity; a workspace-wide
       // write names none, so it has nothing to report.
       const worktreeId = scope?.worktreeId;
-      if (scope?.workspaceId !== undefined && worktreeId !== undefined)
+      if (
+        mode === 'write' &&
+        scope?.workspaceId !== undefined &&
+        worktreeId !== undefined
+      )
         for (const [owner, fences] of owners) {
           if (!fences.live) continue;
           for (const subscriber of subscribers.get(owner) ?? []) {
@@ -671,9 +692,113 @@ function scopeOf(params: unknown): CanopyWorkspaceScope | undefined {
  * it; any other write needs a resolvable worktree that no owner has fenced, and
  * a Git write must name that worktree.
  */
+/**
+ * The Git writes that change a repository's shared refs, and so may change
+ * any of its worktrees (CAN-4731): a merge writes into the worktree where its
+ * base branch is checked out, and a branch delete names no worktree at all.
+ * Each is admitted against every recorded worktree of its workspace.
+ */
+export const REPOSITORY_SCOPED_GIT_WRITES: ReadonlySet<string> = new Set([
+  'worker.git.merge',
+  'worker.git.branch.delete',
+]);
+
+/**
+ * A workspace's recorded worktree ids, from the same trusted records the
+ * Files reads use; `null` when the list is absent, unreadable, incomplete or
+ * has unreadable rows.
+ */
+export type RecordedWorktreeList = (
+  workspaceId: string,
+) => Promise<readonly string[] | null>;
+
+function unresolvedWrite(message: string): CanopyOperationError {
+  return new CanopyOperationError({
+    kind: 'failed_precondition',
+    message,
+    details: { fence: 'unresolved' },
+    retry: { kind: 'never' },
+  });
+}
+
+async function rootIsGone(root: string): Promise<boolean> {
+  try {
+    await stat(root);
+    return false;
+  } catch (error) {
+    // Not `instanceof Error`: a Node fs error can come from another realm.
+    return (
+      typeof error === 'object' &&
+      error !== null &&
+      'code' in error &&
+      (error.code === 'ENOENT' || error.code === 'ENOTDIR')
+    );
+  }
+}
+
+/**
+ * Admits a repository-scoped write against every recorded worktree of its
+ * workspace, or refuses it with the first fence that holds one, releasing
+ * the keys it already admitted. The owner's readiness is checked first, so a
+ * write with no worktree left to admit is refused exactly as any write is
+ * while no owner has published. A recorded worktree whose root is gone is
+ * skipped: no branch can be checked out there. Any other worktree that can't
+ * be keyed refuses the write as unresolved. Only the worktree the write names
+ * is admitted as a write; every other key is admitted fence-only, so it is
+ * held for the write's length but neither reported nor recorded, and a
+ * sibling's Auto Delete clock keeps running.
+ */
+async function admitRepository(
+  workspaceId: string,
+  scope: CanopyWorkspaceScope,
+  listRecordedWorktrees: RecordedWorktreeList | undefined,
+  registry: MutationFenceRegistry,
+  lookupWorktreeRoot: WorktreeRootLookup<string | undefined>,
+): Promise<() => void> {
+  const worktreeIds = listRecordedWorktrees
+    ? await listRecordedWorktrees(workspaceId).catch(() => null)
+    : null;
+  if (worktreeIds === null)
+    throw unresolvedWrite(
+      "This workspace's worktrees could not be read, so the write is treated as fenced.",
+    );
+  // With no worktree left to admit, the owner's readiness still applies.
+  registry.assertReady();
+  // Each key, and whether the worktree the write names is behind it.
+  const keys = new Map<string, boolean>();
+  for (const worktreeId of worktreeIds) {
+    const root = await lookupWorktreeRoot(workspaceId, worktreeId);
+    if (root !== undefined && (await rootIsGone(root))) continue;
+    const key = await worktreeFenceKey(
+      workspaceId,
+      worktreeId,
+      lookupWorktreeRoot,
+    );
+    keys.set(key, keys.get(key) === true || worktreeId === scope.worktreeId);
+  }
+  const releases: (() => void)[] = [];
+  const releaseAll = (): void => {
+    for (const release of releases.splice(0)) release();
+  };
+  try {
+    for (const [key, named] of keys)
+      releases.push(
+        named
+          ? registry.admit(key, scope)
+          : registry.admit(key, { workspaceId }, 'fence'),
+      );
+  } catch (error) {
+    releaseAll();
+    throw error;
+  }
+  return releaseAll;
+}
+
 export function createMutationFenceGuard(options: {
   readonly registry: MutationFenceRegistry;
   readonly lookupWorktreeRoot: WorktreeRootLookup<string | undefined>;
+  /** Without it, a repository-scoped Git write is refused as unresolved. */
+  readonly listRecordedWorktrees?: RecordedWorktreeList;
 }): RuntimeInstructionGuard {
   return async (operation, params) => {
     if (
@@ -682,24 +807,31 @@ export function createMutationFenceGuard(options: {
     )
       return;
     const scope = scopeOf(params);
-    // A Git write's fence is its worktree's. A repository-scoped one, such as
-    // a branch delete, names none, so no worktree fence could hold it.
+    const repositoryScoped = REPOSITORY_SCOPED_GIT_WRITES.has(operation);
+    // Any other Git write's fence is its worktree's, so it must name one.
     if (
       !scope?.workspaceId ||
-      (operation.startsWith('worker.git.') && scope.worktreeId === undefined)
+      (operation.startsWith('worker.git.') &&
+        !repositoryScoped &&
+        scope.worktreeId === undefined)
     )
-      throw new CanopyOperationError({
-        kind: 'failed_precondition',
-        message: 'This write names no worktree, so it is treated as fenced.',
-        details: { fence: 'unresolved' },
-        retry: { kind: 'never' },
-      });
+      throw unresolvedWrite(
+        'This write names no worktree, so it is treated as fenced.',
+      );
     if (MUTATION_FENCE_RESERVED_WORKSPACE_IDS.has(scope.workspaceId))
       throw new CanopyOperationError({
         kind: 'permission_denied',
         message: 'This scope is read-only.',
         retry: { kind: 'never' },
       });
+    if (repositoryScoped)
+      return admitRepository(
+        scope.workspaceId,
+        scope,
+        options.listRecordedWorktrees,
+        options.registry,
+        options.lookupWorktreeRoot,
+      );
     const key = await worktreeFenceKey(
       scope.workspaceId,
       scope.worktreeId,

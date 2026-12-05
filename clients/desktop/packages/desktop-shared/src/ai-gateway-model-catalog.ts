@@ -15,12 +15,15 @@ import {
   type OrgGatewayModelAliases,
 } from '@canopy/execution-engine/lib/gateway-model-availability';
 import { orgGatewayVendor } from '@canopy/protocol/model-gateway/vendor';
+import type { AiGatewayKind } from '@canopy/protocol/model-gateway/presets';
 
 export interface OrgGatewayCatalogInput {
   personal?: boolean;
   organizationId: string;
   organizationName: string;
   baseUrl: string;
+  /** The preset a custom URL belongs to; routing picks its adapter by it. */
+  gatewayKind?: AiGatewayKind;
   models: readonly ModelGatewayModel[];
   promptCachePassthrough: boolean;
 }
@@ -66,7 +69,11 @@ function gatewayConfig(
   gatewayOnly: boolean,
   route?: Pick<
     GatewayRouteEntry,
-    'origin' | 'baseUrl' | 'organizationId' | 'promptCachePassthrough'
+    | 'origin'
+    | 'baseUrl'
+    | 'gatewayKind'
+    | 'organizationId'
+    | 'promptCachePassthrough'
   >,
 ): GatewayModelConfig {
   return {
@@ -233,7 +240,11 @@ export function mergeAiGatewayModelCatalog(input: {
     model: AiGatewayModelCatalogResponse['models'][number];
     route: Pick<
       GatewayRouteEntry,
-      'origin' | 'baseUrl' | 'organizationId' | 'promptCachePassthrough'
+      | 'origin'
+      | 'baseUrl'
+      | 'gatewayKind'
+      | 'organizationId'
+      | 'promptCachePassthrough'
     >;
   }> = [];
   for (const gateway of sortedOrgGateways) {
@@ -265,6 +276,7 @@ export function mergeAiGatewayModelCatalog(input: {
       const route = {
         origin: 'org-gateway' as const,
         baseUrl: gateway.baseUrl,
+        ...(gateway.gatewayKind ? { gatewayKind: gateway.gatewayKind } : {}),
         organizationId: gateway.organizationId,
         promptCachePassthrough: gateway.promptCachePassthrough,
       };
@@ -323,6 +335,9 @@ export function mergeAiGatewayModelCatalog(input: {
             toolSchemaProfile: entry.gateway.toolSchemaProfile,
             origin: entry.gateway.origin,
             baseUrl: entry.gateway.baseUrl,
+            ...(entry.gateway.gatewayKind
+              ? { gatewayKind: entry.gateway.gatewayKind }
+              : {}),
             organizationId: entry.gateway.organizationId,
             promptCachePassthrough: entry.gateway.promptCachePassthrough,
           },
@@ -353,6 +368,9 @@ export function mergeAiGatewayModelCatalog(input: {
               toolSchemaProfile: entry.toolSchemaProfile,
               origin: orgSource?.route.origin,
               baseUrl: orgSource?.route.baseUrl,
+              ...(orgSource?.route.gatewayKind
+                ? { gatewayKind: orgSource.route.gatewayKind }
+                : {}),
               organizationId: orgSource?.route.organizationId,
               promptCachePassthrough: orgSource?.route.promptCachePassthrough,
             },

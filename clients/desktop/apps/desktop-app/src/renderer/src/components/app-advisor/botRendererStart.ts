@@ -57,11 +57,17 @@ async function selectBot(
 
 /**
  * Commands that act on the Bot this window shows: focusing its composer and
- * opening settings, which name their Bot themselves (CAN-7405). Every other
- * command names the default Bot's chats and entries.
+ * opening settings, which name their Bot themselves (CAN-7405), and archiving
+ * an Orchestrator chat, which names its project itself and must not move the
+ * window off the Bot it shows (CAN-9018). Every other command names the
+ * default Bot's chats and entries.
  */
 function keepsShownBot(command: AppAdvisorWindowCommand): boolean {
-  return command.type === 'focus_composer' || command.type === 'open_settings';
+  return (
+    command.type === 'focus_composer' ||
+    command.type === 'open_settings' ||
+    command.type === 'archive_entry'
+  );
 }
 
 /**

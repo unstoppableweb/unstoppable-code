@@ -1,5 +1,6 @@
 import { McpScopeControlFrame } from '@canopy/ui-shared/components';
 import { Badge } from '@canopy/ui-shared/primitives/Badge';
+import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
 import {
   deleteDesktopMcpTarget,
   moveDesktopMcpTarget,
@@ -17,7 +18,6 @@ import {
   cloudUrlProblem,
   isCloudReadyUrl,
   defaultConfigAuthToken,
-  loadSignedInAccountId,
   withoutAuthTokens,
   sameHeaders,
   clearDeviceSignIns,
@@ -45,6 +45,8 @@ import { DEFAULT_MCP_HTTP_AUTH_HANDLER } from '@canopy/desktop-shared/types';
 import { useCurrentUiStateReporter } from '@/hooks/useCurrentUiStateReporter';
 import { AccountMcpDetails } from '../mcp/AccountMcpControls';
 import { useAccountMcpActions } from '../../hooks/useAccountMcpActions';
+import { useCanopyCloudAccountState } from '../../hooks/useCanopyCloudAccountState';
+import { saveDesktopMcpServer } from '../../lib/desktopMcpSignIn';
 import {
   CUSTOM_MCP_URL_EXAMPLE,
   CustomMcpAdvanced,
@@ -59,7 +61,14 @@ import { extractIpcErrorMessage } from '@/lib/errors';
 import { pointRefsAt } from '@/lib/mcpServerRefs';
 import { CLIENT_FEATURE_FLAGS } from '@canopy/protocol/feature-flags';
 import { useFeatureFlagsStore } from '@/stores/featureFlagsStore';
-import { type JSX, useEffect, useId, useRef, useState } from 'react';
+import {
+  type JSX,
+  useEffect,
+  useId,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from 'react';
 import { REPLAY_BLOCK_CLASS } from '@canopy/ui-shared/lib/replay-privacy';
 import {
   useCustomMcpCreateFlow,
@@ -603,7 +612,7 @@ function ConfigEditor({
   const fieldId = useId();
 
   return (
-    <Surface variant="group">
+    <Surface variant="subtle">
       {/* Header row */}
       <div className="flex items-center gap-3 px-3 py-2">
         <Checkbox
@@ -774,7 +783,7 @@ function ConfigEditor({
 interface McpServerDialogProps {
   serverId: string | null;
   onClose: () => void;
-  onSaved: () => Promise<void>;
+  onSaved: (isCurrent: () => boolean) => Promise<void>;
   /**
    * Names the server a create-mode save added, so the Customize page can open
    * its detail. Not called for edits, moves or a sign-in still in progress.
@@ -833,7 +842,41 @@ function isAuthHandlerChoice(value: string): value is AuthHandlerChoice {
 const CURATED_DESKTOP_ONLY_REASON =
   'Desktop only. This server signs in on this device.';
 
-export function McpServerDialog({
+export function McpServerDialog(props: McpServerDialogProps): JSX.Element {
+  const { account } = useCanopyCloudAccountState();
+  const cloudAccountId =
+    account === null ? undefined : (account.account?.id ?? null);
+  const [accountOpening, setAccountOpening] = useState({
+    accountId: cloudAccountId,
+    generation: 0,
+  });
+  const accountOpeningChanged =
+    cloudAccountId !== undefined && cloudAccountId !== accountOpening.accountId;
+  const generation =
+    accountOpening.generation +
+    (accountOpeningChanged && accountOpening.accountId !== undefined ? 1 : 0);
+  if (accountOpeningChanged)
+    setAccountOpening({ accountId: cloudAccountId, generation });
+  // An editor opening owns its form, pending operations and completion callbacks.
+  const openingKey = JSON.stringify([
+    props.serverId,
+    props.accountConnection?.id,
+    props.initialCurated?.key,
+    props.initialEndpointUrl,
+    props.mode,
+    props.entryAction,
+    generation,
+  ]);
+  return (
+    <McpServerDialogOpening
+      key={openingKey}
+      {...props}
+      cloudAccountId={cloudAccountId}
+    />
+  );
+}
+
+function McpServerDialogOpening({
   serverId,
   onClose,
   onSaved,
@@ -848,8 +891,12 @@ export function McpServerDialog({
   requiresOAuthClient = false,
   clientSetup,
   initialEndpointUrl,
-}: McpServerDialogProps): JSX.Element {
+  cloudAccountId,
+}: McpServerDialogProps & {
+  cloudAccountId: string | null | undefined;
+}): JSX.Element {
   const cloudOnly = serverId === null && accountConnection !== undefined;
+  const accountLoading = cloudAccountId === undefined;
   const isCreate = serverId === null && !cloudOnly;
   const fieldId = useId();
   const [accountFields, setAccountFields] = useState<Record<string, string>>(
@@ -899,8 +946,6 @@ export function McpServerDialog({
     (curatedEntry && curatedRequiresProviderAuth(curatedEntry)),
   );
 
-  // undefined while loading; null when signed out.
-  const [cloudAccountId, setCloudAccountId] = useState<string | null>();
   const accountActions = useAccountMcpActions(ignoreAccountRefresh);
   // Where the server lives when the dialog opened, and the user's choice.
   const [initialScope, setInitialScope] = useState<McpServerScope>('device');
@@ -1004,21 +1049,58 @@ export function McpServerDialog({
   const accessTokenRef = useRef<HTMLInputElement>(null);
   const createdReported = useRef(false);
 
-  // Stable refs for callbacks
+  const openingActive = useRef(true);
+  const operationId = useRef(0);
+  useLayoutEffect(() => {
+    openingActive.current = true;
+    return (): void => {
+      openingActive.current = false;
+      operationId.current += 1;
+    };
+  }, []);
+  const beginOperation = (): (() => boolean) => {
+    const id = ++operationId.current;
+    return (): boolean => openingActive.current && operationId.current === id;
+  };
+
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
   const onSavedRef = useRef(onSaved);
   onSavedRef.current = onSaved;
   const onCreatedRef = useRef(onCreated);
   onCreatedRef.current = onCreated;
+  const refreshSaved = (isCurrent: () => boolean): Promise<void> =>
+    onSavedRef.current(isCurrent);
+  const refreshAfterSave = async (isCurrent: () => boolean): Promise<void> => {
+    try {
+      await refreshSaved(isCurrent);
+    } catch (error) {
+      reportClientAppError(error);
+    }
+  };
+  const closeOpening = (): void => {
+    if (!openingActive.current) return;
+    openingActive.current = false;
+    onCloseRef.current();
+  };
+  const editOperationOptions = (
+    isCurrent: () => boolean,
+    onSaved = (): Promise<void> => refreshSaved(isCurrent),
+  ): Parameters<typeof runEntityEditOperation>[1] => ({
+    isCurrent,
+    setSaving,
+    setError,
+    onSaved,
+    onClose: closeOpening,
+  });
   const createFlow = useCustomMcpCreateFlow(
-    async (target: CustomMcpCreateTarget): Promise<void> => {
+    async (target: CustomMcpCreateTarget, isCurrent): Promise<void> => {
+      await refreshAfterSave(isCurrent);
+      if (!isCurrent()) return;
       reportCreatedDeviceServer(target.saved);
-      // The server works; only the list behind the dialog would be stale.
-      await onSavedRef.current().catch((): void => undefined);
-      onCloseRef.current();
+      if (isCurrent()) closeOpening();
     },
-    () => onSavedRef.current(),
+    refreshSaved,
   );
   useEffect((): void => {
     if (customCreate && (error !== '' || createFlow.error !== ''))
@@ -1035,17 +1117,6 @@ export function McpServerDialog({
   accountConnectionRef.current = accountConnection;
   const accountConnectionKey = accountConnection?.id;
 
-  useEffect((): (() => void) | undefined => {
-    if (!accountConnectionsEnabled) return;
-    let cancelled = false;
-    void loadSignedInAccountId().then((id): void => {
-      if (!cancelled) setCloudAccountId(id ?? null);
-    });
-    return (): void => {
-      cancelled = true;
-    };
-  }, [accountConnectionsEnabled]);
-
   useEffect((): (() => void) => {
     let cancelled = false;
     void window.api
@@ -1058,6 +1129,7 @@ export function McpServerDialog({
           );
       })
       .catch((error: unknown): void => {
+        reportClientAppError(error);
         if (!cancelled)
           setError(error instanceof Error ? error.message : String(error));
       });
@@ -1232,10 +1304,11 @@ export function McpServerDialog({
       .then((connections): void => {
         if (!cancelled) setAccountConnections(connections);
       })
-      .catch((): void => {
+      .catch((error: unknown): void => {
+        reportClientAppError(error);
         if (!cancelled)
           setAccountConnectionsError(
-            'Could not load account connections. Check your cloud sign-in and try again.',
+            'Could not load account connections. Check your cloud login and try again.',
           );
       })
       .finally((): void => {
@@ -1277,6 +1350,11 @@ export function McpServerDialog({
       ? matchedAccountConnection
       : undefined);
   const cloudOwned = cloudConnection?.kind === 'CUSTOM';
+  const connectionToDelete =
+    cloudOwned && initialScope === 'cloud' ? cloudConnection : undefined;
+  const saveWaitingForAccount =
+    accountLoading &&
+    (effectiveScope === 'cloud' || (movingToDevice && cloudOwned));
   const storedHeadersNote = cloudOnly && cloudConnection?.hasExtraHeaders;
   // The cloud never returns its stored headers, so a move carries only the
   // ones on this device's copy or typed here. A connection that doesn't say
@@ -1304,8 +1382,8 @@ export function McpServerDialog({
     !movingToCloud &&
     urlChanged &&
     !cloudToken.trim();
-  // A new cloud server needs a signed-in account; an existing one only
-  // needs one when the save reaches the cloud, which reports it then.
+  // Require sign-in up front for a new cloud server. Edits check the
+  // captured account when the user saves.
   const cloudBlockedReason =
     effectiveScope === 'cloud' && isCustomHttp
       ? (urlCloudProblem ??
@@ -1317,6 +1395,15 @@ export function McpServerDialog({
       : undefined;
 
   const handleSave = async (): Promise<void> => {
+    if (
+      !openingActive.current ||
+      saveWaitingForAccount ||
+      saving ||
+      connecting ||
+      createFlow.busy ||
+      createFlow.phase === 'verified'
+    )
+      return;
     if (!name.trim() || (serverType === 'http' && !effectiveAuthHandler))
       return;
     if (
@@ -1439,45 +1526,43 @@ export function McpServerDialog({
       setAdvancedOpen(true);
       return;
     }
+    const isCurrent = beginOperation();
     if (inCloud && curatedToPersist?.key) {
-      await runEntityEditOperation(
-        async (): Promise<void> => {
-          reportCreatedDeviceServer(
-            await window.mcpServers.saveServer(buildServerData(undefined)),
-          );
-        },
-        {
-          setSaving,
-          setError,
-          onSaved: onSavedRef.current,
-          onClose: onCloseRef.current,
-        },
-      );
+      await saveDeviceServer(buildServerData(undefined), isCurrent);
       return;
     }
     if (inCloud && cloudConnection) {
-      await saveCloudEdit(cloudConnection, buildServerData);
+      await saveCloudEdit(cloudConnection, buildServerData, isCurrent);
       return;
     }
     if (inCloud) {
-      const problem = !cloudAccountId
-        ? CLOUD_SIGN_IN_REQUIRED
-        : (headersCloudProblem ??
-          (isCloudReadyUrl(url)
-            ? undefined
-            : (urlCloudProblem ?? CLOUD_HTTPS_REQUIRED)));
+      if (!cloudAccountId) {
+        setError(CLOUD_SIGN_IN_REQUIRED);
+        return;
+      }
+      const problem =
+        headersCloudProblem ??
+        (isCloudReadyUrl(url)
+          ? undefined
+          : (urlCloudProblem ?? CLOUD_HTTPS_REQUIRED));
       if (problem) {
         setError(problem);
         return;
       }
-      const expectedAccountId = cloudAccountId ?? undefined;
+      const expectedAccountId = cloudAccountId;
       if (movingToCloud) {
-        pendingMoveToCloud.current = (): Promise<void> =>
-          createAccountServer(buildServerData, expectedAccountId);
+        pendingMoveToCloud.current = async (): Promise<void> => {
+          if (isCurrent())
+            await createAccountServer(
+              buildServerData,
+              expectedAccountId,
+              isCurrent,
+            );
+        };
         setConfirmMoveToCloud(true);
         return;
       }
-      await createAccountServer(buildServerData, expectedAccountId);
+      await createAccountServer(buildServerData, expectedAccountId, isCurrent);
       return;
     }
     if (movingToDevice && cloudOwned && cloudConnection) {
@@ -1497,21 +1582,29 @@ export function McpServerDialog({
       await createFlow.run(
         (savedId): SaveMcpServerRequest =>
           buildServerData(undefined, savedId ?? ''),
+        isCurrent,
       );
       return;
     }
+    await saveDeviceServer(buildServerData(undefined), isCurrent);
+  };
+
+  const saveDeviceServer = async (
+    data: SaveMcpServerRequest,
+    isCurrent: () => boolean,
+  ): Promise<void> => {
+    let saved: McpServerFileView | undefined;
     await runEntityEditOperation(
       async (): Promise<void> => {
-        reportCreatedDeviceServer(
-          await window.mcpServers.saveServer(buildServerData(undefined)),
-        );
+        saved = await saveDesktopMcpServer(data);
       },
-      {
-        setSaving,
-        setError,
-        onSaved: onSavedRef.current,
-        onClose: onCloseRef.current,
-      },
+      editOperationOptions(isCurrent, async (): Promise<void> => {
+        try {
+          await refreshSaved(isCurrent);
+        } finally {
+          if (isCurrent() && saved) reportCreatedDeviceServer(saved);
+        }
+      }),
     );
   };
 
@@ -1532,7 +1625,12 @@ export function McpServerDialog({
   const saveCloudEdit = async (
     connection: AccountMcpConnectionSummary,
     buildServerData: (boundConnectionId: string) => SaveMcpServerRequest,
+    isCurrent: () => boolean,
   ): Promise<void> => {
+    if (!cloudAccountId) {
+      setError(CLOUD_SIGN_IN_REQUIRED);
+      return;
+    }
     const request: UpdateAccountMcpConnectionRequest = {};
     const displayName = name.trim().slice(0, CLOUD_DISPLAY_NAME_MAX);
     if (connection.kind === 'CUSTOM') {
@@ -1574,32 +1672,24 @@ export function McpServerDialog({
       request.secretSource = { serverId: loadedServer.definition.id };
       request.customUrl ??= loadedServer.definition.url;
     }
-    await runEntityEditOperation(
-      async (): Promise<void> => {
-        if (Object.keys(request).length > 0) {
-          const result = await window.mcpServers.updateAccountConnection(
-            connection.id,
-            {
-              ...request,
-              ...(cloudAccountId ? { expectedAccountId: cloudAccountId } : {}),
-            },
+    await runEntityEditOperation(async (): Promise<void> => {
+      if (Object.keys(request).length > 0) {
+        const result = await window.mcpServers.updateAccountConnection(
+          connection.id,
+          {
+            ...request,
+            expectedAccountId: cloudAccountId,
+          },
+        );
+        if ('error' in result)
+          throw new AccountMcpConnectionError(
+            result.error.code,
+            result.error.header,
           );
-          if ('error' in result)
-            throw new AccountMcpConnectionError(
-              result.error.code,
-              result.error.header,
-            );
-        }
-        if (!cloudOnly)
-          await window.mcpServers.saveServer(buildServerData(connection.id));
-      },
-      {
-        setSaving,
-        setError,
-        onSaved: onSavedRef.current,
-        onClose: onCloseRef.current,
-      },
-    );
+      }
+      if (!cloudOnly)
+        await saveDesktopMcpServer(buildServerData(connection.id));
+    }, editOperationOptions(isCurrent));
   };
 
   // Moves a cloud server here: the device server is saved first, desktop
@@ -1607,8 +1697,22 @@ export function McpServerDialog({
   const moveToDevice = async (): Promise<void> => {
     const connection = cloudConnection;
     const build = pendingMoveData.current;
-    if (!connection || !build) return;
+    if (
+      !openingActive.current ||
+      accountLoading ||
+      saving ||
+      connecting ||
+      !connection ||
+      !build
+    )
+      return;
+    if (!cloudAccountId) {
+      setConfirmMoveToDevice(false);
+      setError(CLOUD_SIGN_IN_REQUIRED);
+      return;
+    }
     if (moveDropsStoredHeaders && !moveWithoutStoredHeaders) return;
+    const isCurrent = beginOperation();
     setConfirmMoveToDevice(false);
     setSaving(true);
     setError('');
@@ -1619,19 +1723,19 @@ export function McpServerDialog({
       await moveDesktopMcpTarget({
         data: build(deviceId),
         connection,
-        ...(cloudAccountId ? { expectedAccountId: cloudAccountId } : {}),
+        isCurrent,
+        expectedAccountId: cloudAccountId,
       });
     } catch (err) {
-      setSaving(false);
-      setError(extractIpcErrorMessage(err));
+      if (isCurrent()) {
+        setSaving(false);
+        setError(extractIpcErrorMessage(err));
+      }
       return;
     }
-    try {
-      await onSavedRef.current();
-    } catch {
-      // The server moved; only the list behind the dialog is stale.
-    }
-    onCloseRef.current();
+    if (!isCurrent()) return;
+    await refreshAfterSave(isCurrent);
+    if (isCurrent()) closeOpening();
   };
 
   // Creates the cloud connection first and binds the device row to it. A
@@ -1640,8 +1744,10 @@ export function McpServerDialog({
   // also points its references at the connection and drops its own sign-ins.
   const createAccountServer = async (
     buildServerData: (boundConnectionId: string) => SaveMcpServerRequest,
-    expectedAccountId: string | undefined,
+    expectedAccountId: string,
+    isCurrent: () => boolean,
   ): Promise<void> => {
+    if (!isCurrent()) return;
     setSaving(true);
     setError('');
     let bound = false;
@@ -1661,7 +1767,7 @@ export function McpServerDialog({
       customUrl: url.trim(),
       displayName: name.trim().slice(0, CLOUD_DISPLAY_NAME_MAX),
       ...(hasAccountHeaders ? { headers: accountHeaders } : {}),
-      ...(expectedAccountId ? { expectedAccountId } : {}),
+      expectedAccountId,
       ...(moving ? { pendingKey: moving.definition.id } : {}),
       // Saved headers and tokens go by reference, resolved against this
       // device server and its own URL only.
@@ -1679,18 +1785,12 @@ export function McpServerDialog({
           : {}),
       onStarted: async (connection): Promise<void> => {
         try {
-          await window.mcpServers.saveServer(buildServerData(connection.id));
+          await saveDesktopMcpServer(buildServerData(connection.id));
         } catch (err) {
           saveError = err instanceof Error ? err.message : String(err);
           throw err;
         }
         bound = true;
-        if (serverId === null && !moving)
-          onCreatedRef.current?.({
-            kind: 'mcp-server',
-            serverId: connection.serverKey,
-            configId: connection.configId,
-          });
         if (moving) {
           await clearDeviceSignIns(moving);
           // The bound device copy still routes through the cloud, so a
@@ -1703,19 +1803,25 @@ export function McpServerDialog({
               },
             ],
             { serverId: connection.serverKey, configId: connection.configId },
-          ).catch((): void => undefined);
+          ).catch((error: unknown): void => {
+            reportClientAppError(error);
+          });
         }
         // The row now points at the connection; a failed list refresh must
         // not throw, or the connection would be rolled back under it.
-        try {
-          await onSavedRef.current();
-        } catch {
-          // The row is saved; only the list shown behind the dialog is stale.
-        }
-        onCloseRef.current();
+        if (!isCurrent()) return;
+        await refreshAfterSave(isCurrent);
+        if (!isCurrent()) return;
+        if (serverId === null && !moving)
+          onCreatedRef.current?.({
+            kind: 'mcp-server',
+            serverId: connection.serverKey,
+            configId: connection.configId,
+          });
+        if (isCurrent()) closeOpening();
       },
     });
-    if (bound) return;
+    if (bound || !isCurrent()) return;
     setSaving(false);
     if (!saveError && code === 'oauth-client-required') {
       setError(CLOUD_REGISTRATION_UNAVAILABLE);
@@ -1734,30 +1840,34 @@ export function McpServerDialog({
   // The device copy goes first, so a failure there leaves the cloud server in
   // place; once it is gone, a cloud failure closes the editor with a toast.
   const handleDelete = async (): Promise<void> => {
-    const connection =
-      cloudOwned && initialScope === 'cloud' ? cloudConnection : undefined;
-    if (!serverId && !connection) return;
-    await runEntityEditOperation(
-      async (): Promise<void> => {
-        try {
-          await deleteDesktopMcpTarget({
-            ...(serverId ? { serverId } : {}),
-            ...(connection ? { connection } : {}),
-            ...(cloudAccountId ? { expectedAccountId: cloudAccountId } : {}),
-          });
-        } catch (error) {
-          if (!serverId && connection)
-            await onSavedRef.current().catch((): void => undefined);
-          throw error;
-        }
-      },
-      {
-        setSaving,
-        setError,
-        onSaved: onSavedRef.current,
-        onClose: onCloseRef.current,
-      },
-    );
+    const connection = connectionToDelete;
+    if (
+      !openingActive.current ||
+      (connection && accountLoading) ||
+      saving ||
+      connecting ||
+      (!serverId && !connection)
+    )
+      return;
+    if (connection && !cloudAccountId) {
+      setError(CLOUD_SIGN_IN_REQUIRED);
+      return;
+    }
+    const isCurrent = beginOperation();
+    await runEntityEditOperation(async (): Promise<void> => {
+      try {
+        await deleteDesktopMcpTarget({
+          isCurrent,
+          ...(serverId ? { serverId } : {}),
+          ...(connection ? { connection } : {}),
+          ...(cloudAccountId ? { expectedAccountId: cloudAccountId } : {}),
+        });
+      } catch (error) {
+        if (isCurrent() && !serverId && connection)
+          await refreshAfterSave(isCurrent);
+        throw error;
+      }
+    }, editOperationOptions(isCurrent));
   };
 
   const handleHealthCheck = async (): Promise<void> => {
@@ -1808,7 +1918,15 @@ export function McpServerDialog({
   };
 
   const handleConnect = async (): Promise<void> => {
-    if (!serverId) return;
+    if (
+      !openingActive.current ||
+      saving ||
+      connecting ||
+      !serverId ||
+      configs.length === 0
+    )
+      return;
+    const isCurrent = beginOperation();
     setConnecting(true);
     setConnectMessage('');
     try {
@@ -1816,19 +1934,21 @@ export function McpServerDialog({
         serverId,
         configId: selectedConfigId || undefined,
       });
-      setConnectMessage(
+      if (!isCurrent()) return;
+      const message =
         result.status === 'completed'
           ? await completedConnectMessage(
               serverId,
               selectedConfigId || undefined,
               name.trim() || 'This server',
             )
-          : 'Switch to your browser to finish signing in, then re-check the status.',
-      );
+          : 'Switch to your browser to finish logging in, then re-check the status.';
+      if (isCurrent()) setConnectMessage(message);
     } catch (err) {
-      setConnectMessage(err instanceof Error ? err.message : String(err));
+      if (isCurrent())
+        setConnectMessage(err instanceof Error ? err.message : String(err));
     } finally {
-      setConnecting(false);
+      if (isCurrent()) setConnecting(false);
     }
   };
 
@@ -1927,7 +2047,9 @@ export function McpServerDialog({
     : null;
   const canSave =
     name.trim().length > 0 &&
+    !saveWaitingForAccount &&
     !saving &&
+    !connecting &&
     !createFlow.busy &&
     (serverType !== 'http' ||
       effectiveScope === 'cloud' ||
@@ -1957,22 +2079,22 @@ export function McpServerDialog({
     entryMoveOpened.current = true;
     void handleSave();
   });
-  const deleteNote =
-    cloudOwned && initialScope === 'cloud'
-      ? serverId
-        ? mcpDeleteImpact('device-and-cloud')
-        : mcpDeleteImpact('cloud')
-      : cloudConnection && serverId
-        ? mcpDeleteImpact('device-retaining-cloud')
-        : undefined;
+  const deleteNote = connectionToDelete
+    ? serverId
+      ? mcpDeleteImpact('device-and-cloud')
+      : mcpDeleteImpact('cloud')
+    : cloudConnection && serverId
+      ? mcpDeleteImpact('device-retaining-cloud')
+      : undefined;
   // Leaving after a save keeps that server, so the list behind has to catch up.
   // Nothing here says it connected.
   const closeDialog = (): void => {
+    if (!openingActive.current) return;
     createFlow.cancel();
     if (createFlow.savedServerIdRef.current !== null) {
-      void onSavedRef.current().catch((): void => undefined);
+      void refreshAfterSave(() => openingActive.current);
     }
-    onClose();
+    closeOpening();
   };
   const createFailed = customCreate && createFlow.phase === 'failed';
   const footerProps = {
@@ -1986,6 +2108,8 @@ export function McpServerDialog({
       closeDialog,
       () => void handleSave(),
     ),
+    deleteDisabled:
+      (Boolean(connectionToDelete) && accountLoading) || connecting,
     ...(customCreate
       ? {
           saveLabel: createFailed ? 'Try again' : 'Add server',
@@ -2077,8 +2201,9 @@ export function McpServerDialog({
       : requiredFields;
     const unsupportedMessage =
       'This server needs setup fields that account connections do not support yet.';
+    const canConnectAccount = supportedFields && Boolean(cloudAccountId);
     const connectAccount = (): void => {
-      if (!supportedFields) return;
+      if (!openingActive.current || !canConnectAccount) return;
       if (
         requiredFields.some(
           (field): boolean => !accountFields[field.kind]?.trim(),
@@ -2110,7 +2235,7 @@ export function McpServerDialog({
     };
     return (
       <DialogModal
-        onClose={onClose}
+        onClose={closeDialog}
         title={`Connect ${initialCurated.name}`}
         titleId="mcp-server-dialog-title"
         maxWidth="xl"
@@ -2188,14 +2313,14 @@ export function McpServerDialog({
               error={error}
             />
             <div className="flex justify-end gap-2">
-              <Button size="compact" onClick={onClose}>
+              <Button size="compact" onClick={closeDialog}>
                 Cancel
               </Button>
               <Button
                 size="compact"
                 variant="primary"
                 onClick={connectAccount}
-                disabled={!supportedFields}
+                disabled={!canConnectAccount}
               >
                 Connect
               </Button>
@@ -2367,8 +2492,8 @@ export function McpServerDialog({
                   data-testid="mcp-cloud-move-carries"
                 >
                   Its URL, headers, and access token move to your cloud account.
-                  OAuth sign-ins don't move, so sign in again after you save if
-                  it uses OAuth.
+                  OAuth logins don't move, so log in again after you save if it
+                  uses OAuth.
                 </p>
               )}
             </div>
@@ -2389,7 +2514,7 @@ export function McpServerDialog({
                 ? 'Optional. The token is stored in your cloud account.'
                 : cloudConnection?.authMode === 'BEARER'
                   ? 'Leave it empty to keep the stored token.'
-                  : 'Optional. Connects with this token instead of signing in.'
+                  : 'Optional. Connects with this token instead of logging in.'
             }
           >
             <TextInput
@@ -2429,7 +2554,7 @@ export function McpServerDialog({
               intent="attention"
               data-testid="mcp-cloud-url-warning"
             >
-              Changing the URL signs you out. Sign in again after you save.
+              Changing the URL signs you out. Log in again after you save.
             </Notice>
           )}
         </div>
@@ -2534,7 +2659,7 @@ export function McpServerDialog({
       </div>
 
       {curatedRequiresProvider && (
-        <Surface variant="group" data-testid="mcp-curated-provider-auth">
+        <Surface variant="subtle" data-testid="mcp-curated-provider-auth">
           <div className="px-3 py-2 text-s fg-secondary">
             This catalog entry requires a confidential OAuth client. The agent
             provider will handle authentication so the client secret is never
@@ -2545,7 +2670,7 @@ export function McpServerDialog({
 
       {/* OAuth section (HTTP only, for locally managed public clients) */}
       {!curatedRequiresProvider && !cloudOnlyInCloud && (
-        <Surface variant="group" padding="compact">
+        <Surface variant="subtle" padding="compact">
           <div className="flex flex-col gap-3">
             <ChoiceField
               checked={oauthForm.enabled}
@@ -2575,7 +2700,7 @@ export function McpServerDialog({
                     </Notice>
                   )}
 
-                  <Surface variant="group" size="small">
+                  <Surface variant="subtle" corner="8">
                     <div className="px-3 py-2 text-xs fg-secondary">
                       PKCE and the loopback redirect are managed by{' '}
                       {brandText.appName}.
@@ -2598,7 +2723,7 @@ export function McpServerDialog({
                   </Button>
 
                   {oauthForm.advancedOpen && (
-                    <Surface variant="group" size="small">
+                    <Surface variant="subtle" corner="8">
                       <div className="flex flex-col gap-3 p-3">
                         <p className="text-xs fg-secondary">
                           Fill these only when OAuth discovery or dynamic
@@ -2941,7 +3066,7 @@ export function McpServerDialog({
                     variant="primary"
                     size="compact"
                     onClick={() => void handleConnect()}
-                    disabled={connecting || configs.length === 0}
+                    disabled={saving || connecting || configs.length === 0}
                     data-testid="mcp-server-connect"
                   >
                     {connecting ? 'Connecting\u2026' : 'Connect'}
@@ -2952,7 +3077,7 @@ export function McpServerDialog({
 
           {/* Connect (OAuth) result */}
           {connectMessage && (
-            <Surface variant="group">
+            <Surface variant="subtle">
               <div className="px-3 py-2 text-xs fg-secondary">
                 {connectMessage}
               </div>
@@ -3199,6 +3324,7 @@ export function McpServerDialog({
       </DialogModal>
       {confirmMoveToDevice && (
         <McpMoveToDeviceDialog
+          confirmDisabled={accountLoading || saving || connecting}
           serverName={name.trim() || (cloudConnection?.displayName ?? '')}
           signInAgain={
             !cloudToken.trim() &&
@@ -3220,6 +3346,7 @@ export function McpServerDialog({
       )}
       {confirmMoveToCloud && (
         <McpMoveToCloudDialog
+          confirmDisabled={accountLoading || saving || connecting}
           serverName={name.trim()}
           tokenMoves={
             cloudToken.trim().length > 0 || savedCloudToken !== undefined
@@ -3227,6 +3354,13 @@ export function McpServerDialog({
           dataTestId="mcp-move-to-cloud-dialog"
           confirmTestId="mcp-move-to-cloud-confirm"
           onConfirm={(): void => {
+            if (
+              !openingActive.current ||
+              accountLoading ||
+              saving ||
+              connecting
+            )
+              return;
             const move = pendingMoveToCloud.current;
             pendingMoveToCloud.current = null;
             setConfirmMoveToCloud(false);
@@ -3361,7 +3495,7 @@ export function McpServerDetailOverlay({
           )}
 
           {/* Connection details */}
-          <Surface variant="group">
+          <Surface variant="subtle">
             <div className="px-4 py-3">
               <McpConnectionFacts
                 type={def.type === 'command' ? 'command' : 'http'}

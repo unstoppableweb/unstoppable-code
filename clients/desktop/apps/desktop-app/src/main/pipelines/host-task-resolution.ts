@@ -35,6 +35,7 @@ import {
 import { readWorkEntriesFileStrict } from '../lib/cowork-work-entries';
 import { resolveCoworkWorkspaceId } from '../lib/cowork-migration-map';
 import { isWritableScope } from '../lib/read-only-scope';
+import { isBotPrimaryScopeTask } from '../bots/primary-chat';
 
 export type PipelineHostTarget =
   | {
@@ -338,6 +339,11 @@ export async function resolveTask(
   task: MoveToGroupInputs['task'],
   caller?: PipelineHostActionCaller,
   resolveBot: typeof resolveHostBot = resolveHostBot,
+  /**
+   * CAN-9022: the caller already admitted the Orchestrator's Primary scope
+   * (`home`) for an automation's own tab; every other caller keeps refusing it.
+   */
+  primaryScope = false,
 ): Promise<ResolvedTask> {
   if (task.kind === 'bot') {
     const bot = await resolveBot(task.botId, caller);
@@ -346,6 +352,12 @@ export async function resolveTask(
       botId: bot.botId,
       taskId: task.taskId,
     };
+    if (
+      primaryScope &&
+      bot.botId === APP_ADVISOR_BOT_ID &&
+      isBotPrimaryScopeTask(bot.botId, task.taskId)
+    )
+      return { target, scope: { appAdvisor: true } };
     const found = await hasWorkEntry(bot.projectId, task.taskId).catch(
       (error: unknown) => {
         throw new HostTaskLookupError(target, error);

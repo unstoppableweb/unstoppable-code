@@ -863,7 +863,13 @@ describe('controller preview proxy (CAN-8742)', () => {
   it("names the paired computer and the port when it can't open a stream", async () => {
     const r = await rig();
     const { proxy, auth } = await openPreview(r);
-    const closedPort = await freePort();
+    // Not a port `freePort()` just released: until the dial, any process on
+    // the runner (another Jest worker, the dev servers' `::1` listener) may
+    // bind that number, on either loopback family `localhost` dials. The
+    // host then connects and its owner check refuses it as `policy`. Port 1
+    // is outside every ephemeral range, so neither `listen(0)` nor a dial's
+    // own source port lands on it, and nothing listens there.
+    const closedPort = 1;
     const nothing = await viaProxy(
       proxy,
       `http://localhost:${String(closedPort)}/`,

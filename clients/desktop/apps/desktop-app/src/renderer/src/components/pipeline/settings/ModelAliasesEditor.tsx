@@ -189,7 +189,7 @@ function ModelAliasItem({
   const summary = buildAliasSummary(alias);
 
   return (
-    <Surface variant="group" size="small">
+    <Surface variant="subtle" corner="8">
       {/* The remove action sits beside the toggle, not inside it. */}
       <div className="flex items-start">
         <ControlButton
@@ -314,7 +314,7 @@ function ModelAliasItem({
             {mode === 'inline' && (
               <div className="flex flex-col pt-1 gap-3">
                 <FormField label="Base model">
-                  <Surface variant="inset" size="small">
+                  <Surface variant="sunken" corner="8">
                     <div className="flex items-center px-2 py-1.5">
                       <ModelPicker
                         currentModel={getInlineDefaults(alias).base || ''}

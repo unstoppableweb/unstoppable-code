@@ -32,7 +32,7 @@ import { isProviderSignInLink } from '@canopy/desktop-shared/lib/provider-sign-i
 
 /** Answer to a start while another window's Codex sign-in runs (CAN-6718). */
 const ALREADY_RUNNING_COPY =
-  'A Codex sign-in is already running on the computer. Try again when it finishes.';
+  'A Codex login is already running on the computer. Try again when it finishes.';
 
 interface CodexLoginModalProps {
   onClose: () => void;
@@ -59,7 +59,7 @@ function openSignInPage(
       openSignInLink(state.verificationUrl);
     else
       refuse(
-        "The other computer sent a sign-in page that isn't OpenAI's, so it wasn't opened.",
+        "The other computer sent a login page that isn't OpenAI's, so it wasn't opened.",
       );
     return;
   }
@@ -337,7 +337,7 @@ export function CodexLoginModal({
               data-testid="auth-login-submit"
               onClick={() => start()}
             >
-              Pause work and sign in
+              Pause work and log in
             </Button>
           )}
           {state.phase === 'waiting' && (
@@ -397,13 +397,13 @@ export function CodexLoginModal({
         >
           {state.phase === 'confirm' ? (
             <>
-              <p>Your active Codex work will pause during sign-in.</p>
+              <p>Your active Codex work will pause during login.</p>
               <p className="fg-secondary">
-                After signing in or cancelling, you can choose which chats and
+                After logging in or cancelling, you can choose which chats and
                 workflows to resume.
               </p>
               {!remote && (
-                <ChoiceList aria-label="Sign-in method">
+                <ChoiceList aria-label="Login method">
                   <ChoiceField
                     layout="row"
                     checked={method === 'chatgptDeviceCode'}
@@ -421,7 +421,7 @@ export function CodexLoginModal({
             </>
           ) : state.phase === 'waiting' ? (
             <>
-              <p>Finish signing in with your browser.</p>
+              <p>Finish logging in with your browser.</p>
               {state.userCode ? (
                 <Stack gap="inline">
                   <p className="fg-secondary">
@@ -449,8 +449,8 @@ export function CodexLoginModal({
                 </Stack>
               ) : (
                 <p className="fg-secondary">
-                  This window will update when sign-in finishes. Your paused
-                  work will stay stopped until you resume it.
+                  This window will update when login finishes. Your paused work
+                  will stay stopped until you resume it.
                 </p>
               )}
             </>

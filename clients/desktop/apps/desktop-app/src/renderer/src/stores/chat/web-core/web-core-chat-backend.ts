@@ -2146,16 +2146,20 @@ export function createWebCoreChatBackendCore(
     }
     // A choice made while the pages loaded is newer than the snapshot's
     // overlay, so the window's choices are laid over it again (CAN-6324),
-    // and so is a model pick made meanwhile (CAN-6345).
-    return withTabModels(
-      req,
-      withTabChoices(
-        withUsage(req, withTranscriptPages(snapshot, new Map(pages))),
-        tabChoices.get(scopeKey(req)),
+    // and so is a model pick made meanwhile (CAN-6345), and a queue read
+    // meanwhile, so no row queued then is lost (CAN-8586).
+    return {
+      ...withTabModels(
+        req,
+        withTabChoices(
+          withUsage(req, withTranscriptPages(snapshot, new Map(pages))),
+          tabChoices.get(scopeKey(req)),
+        ),
+        coreRevisionOf.get(snapshot) ?? 0,
+        false,
       ),
-      coreRevisionOf.get(snapshot) ?? 0,
-      false,
-    );
+      queue: heldQueue(req),
+    };
   }
 
   async function readState(
@@ -5379,7 +5383,7 @@ export function createWebCoreChatBackendCore(
   function secretRefusal(error: CoreCoworkRequestError): string {
     const { code, details } = error.payload;
     if (code === 'core.chat.secretRequest.signInRequired')
-      return 'Sign in to provide secrets.';
+      return 'Log in to provide secrets.';
     // The web core's rollout gate refuses uncoded.
     if (
       code === 'core.chat.secretRequest.unavailable' ||

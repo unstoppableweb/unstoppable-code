@@ -409,7 +409,7 @@ describe('App Advisor settings actions in main (CAN-6004)', () => {
       error: {
         code: 'execution_failed',
         message:
-          'The system kept launch at sign-in on while it waits for approval in System Settings.',
+          'The system kept launch at login on while it waits for approval in System Settings.',
       },
     });
     await expect(

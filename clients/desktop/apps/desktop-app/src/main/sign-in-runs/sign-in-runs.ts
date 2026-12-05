@@ -25,7 +25,7 @@ export class SignInWorkerUnavailableError extends Error {
   declare readonly cause?: unknown;
 
   constructor(options?: { cause?: unknown }) {
-    super('Sign-in could not start on the local worker.');
+    super('Login could not start on the local worker.');
     this.name = 'SignInWorkerUnavailableError';
     if (options && 'cause' in options) this.cause = options.cause;
   }
@@ -112,13 +112,10 @@ export function beginSignInRun(request: {
       (recordThrew ||
         (record?.status !== 'succeeded' && record?.status !== 'cancelled'))
     )
-      logMainProcessWarn(
-        '[sign-in-runs] The sign-in run record did not settle',
-        {
-          provider,
-          signInRunId,
-        },
-      );
+      logMainProcessWarn('[login-runs] The login run record did not settle', {
+        provider,
+        signInRunId,
+      });
     return { ran };
   })();
   return { signInRunId, settled };

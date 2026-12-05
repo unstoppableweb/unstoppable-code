@@ -29,6 +29,8 @@ import {
 const VARIANTS: readonly ButtonVariant[] = [
   'primary',
   'secondary',
+  'outline',
+  'inverse',
   'ghost',
   'ghost-destructive',
   'destructive',
@@ -211,8 +213,8 @@ export function ButtonsSpecimen(): JSX.Element {
           </SpecimenCell>
           <SpecimenCell label='variant="link", inside a sentence' wide>
             <p className="text-s fg-secondary">
-              The token expired. <Button variant="link">Sign in again</Button>{' '}
-              to keep syncing.
+              The token expired. <Button variant="link">Log in again</Button> to
+              keep syncing.
             </p>
           </SpecimenCell>
         </SpecimenGrid>

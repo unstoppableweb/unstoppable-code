@@ -12,7 +12,9 @@ import type {
   ListDetectedMcpServersRequest,
   ListDetectedMcpServersResponse,
   McpProxyState,
+  DesktopMcpSaveOptions,
   SaveMcpServerRequest,
+  SaveMcpServerResult,
   AccountMcpConnectionSummary,
   McpServerHealthCheckResult,
   McpServerStatusEntry,
@@ -27,9 +29,27 @@ import type {
   RewriteMcpServerRefsResponse,
   StartMcpOAuthLoginRequest,
   StartMcpOAuthLoginResponse,
+  StartDeviceMcpOAuthResult,
+  McpOAuthAttemptKey,
 } from '@canopy/execution-engine/types/mcp-servers';
 
 export type { McpServersAPI };
+
+// Never send a keyed start to an older paired host: it might ignore the
+// attempt fields, open a browser, and be unable to cancel or replay it.
+function startOAuthLogin(
+  request: StartMcpOAuthLoginRequest & McpOAuthAttemptKey,
+): Promise<StartDeviceMcpOAuthResult>;
+function startOAuthLogin(
+  request: StartMcpOAuthLoginRequest,
+): Promise<StartMcpOAuthLoginResponse>;
+function startOAuthLogin(
+  request: StartMcpOAuthLoginRequest,
+): Promise<StartDeviceMcpOAuthResult> {
+  if (request.attemptId !== undefined && remoteWindowContext)
+    return Promise.resolve({ status: 'failed' });
+  return ipcRenderer.invoke(MCP_SERVER_CHANNELS.START_OAUTH_LOGIN, request);
+}
 
 export function createMcpServersAPI(): McpServersAPI {
   return {
@@ -99,8 +119,13 @@ export function createMcpServersAPI(): McpServersAPI {
       ipcRenderer.invoke(MCP_SERVER_CHANNELS.LOAD_INDEX),
     loadServer: (id: string): Promise<McpServerFile> =>
       ipcRenderer.invoke(MCP_SERVER_CHANNELS.LOAD_SERVER, id),
-    saveServer: (server: SaveMcpServerRequest): Promise<McpServerFile> =>
-      ipcRenderer.invoke(MCP_SERVER_CHANNELS.SAVE_SERVER, server),
+    saveServer: (
+      server: SaveMcpServerRequest,
+      options?: DesktopMcpSaveOptions,
+    ): Promise<SaveMcpServerResult> =>
+      options === undefined
+        ? ipcRenderer.invoke(MCP_SERVER_CHANNELS.SAVE_SERVER, server)
+        : ipcRenderer.invoke(MCP_SERVER_CHANNELS.SAVE_SERVER, server, options),
     deleteServer: (id: string): Promise<void> =>
       ipcRenderer.invoke(MCP_SERVER_CHANNELS.DELETE_SERVER, id),
     checkHealth: (
@@ -121,12 +146,21 @@ export function createMcpServersAPI(): McpServersAPI {
       request: ListDetectedMcpServersRequest,
     ): Promise<ListDetectedMcpServersResponse> =>
       ipcRenderer.invoke(MCP_SERVER_CHANNELS.LIST_DETECTED, request),
-    cancelOAuthLogin: (flowId: string): Promise<void> =>
-      ipcRenderer.invoke(MCP_SERVER_CHANNELS.CANCEL_OAUTH_LOGIN, flowId),
-    startOAuthLogin: (
-      request: StartMcpOAuthLoginRequest,
-    ): Promise<StartMcpOAuthLoginResponse> =>
-      ipcRenderer.invoke(MCP_SERVER_CHANNELS.START_OAUTH_LOGIN, request),
+    pollOAuthLogin: ({ attemptId }) =>
+      remoteWindowContext
+        ? Promise.resolve('unknown')
+        : ipcRenderer.invoke(MCP_SERVER_CHANNELS.START_OAUTH_LOGIN, {
+            pollAttemptId: attemptId,
+          }),
+    verifyOAuthConnection: (request) =>
+      remoteWindowContext
+        ? Promise.resolve({ status: 'failed' })
+        : ipcRenderer.invoke(MCP_SERVER_CHANNELS.TEST_CONNECTION, request),
+    cancelOAuthLogin: (flowId): Promise<void> =>
+      remoteWindowContext && typeof flowId !== 'string'
+        ? Promise.resolve()
+        : ipcRenderer.invoke(MCP_SERVER_CHANNELS.CANCEL_OAUTH_LOGIN, flowId),
+    startOAuthLogin,
     clearOAuthToken: (request: ClearMcpOAuthTokenRequest): Promise<void> =>
       ipcRenderer.invoke(MCP_SERVER_CHANNELS.CLEAR_OAUTH_TOKEN, request),
     getProxyState: (): Promise<McpProxyState> =>

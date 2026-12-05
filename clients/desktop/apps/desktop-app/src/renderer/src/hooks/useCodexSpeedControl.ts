@@ -333,7 +333,7 @@ export function codexSpeedConnectionStates(
       selectable: false,
       shortReason: 'Not available on this connection',
       reason:
-        'Ultra fast runs only on a Codex sign-in. Choose Regular or Fast for this connection.',
+        'Ultra fast runs only on a Codex login. Choose Regular or Fast for this connection.',
     };
   } else if (catalog.status !== 'ready') {
     ultrafast = unconfirmed;

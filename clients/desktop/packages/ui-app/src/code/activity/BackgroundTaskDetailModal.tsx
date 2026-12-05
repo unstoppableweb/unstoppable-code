@@ -300,7 +300,7 @@ export function BackgroundTaskDetailModal({
           {detail?.command && (
             <Stack gap="tight">
               <div className="text-xs font-medium fg-secondary">Command</div>
-              <Surface variant="inset" className="overflow-hidden">
+              <Surface variant="sunken" corner="8" className="overflow-hidden">
                 <div
                   className={`${REPLAY_BLOCK_CLASS} overflow-auto px-3 py-2 font-mono text-xs leading-5 fg-secondary`}
                 >
@@ -314,7 +314,7 @@ export function BackgroundTaskDetailModal({
           {detail?.prompt && (
             <Stack gap="tight">
               <div className="text-xs font-medium fg-secondary">Prompt</div>
-              <Surface variant="inset" className="overflow-hidden">
+              <Surface variant="sunken" corner="8" className="overflow-hidden">
                 <div
                   className={`${REPLAY_BLOCK_CLASS} max-h-32 overflow-auto px-3 py-2 text-s fg-secondary`}
                 >
@@ -370,13 +370,13 @@ export function BackgroundTaskDetailModal({
                 inputRef={searchInputRef}
               />
               {loading ? (
-                <Surface variant="inset" className="flex flex-1">
+                <Surface variant="sunken" corner="8" className="flex flex-1">
                   <div className="flex flex-1 items-center justify-center py-8 text-s fg-secondary">
                     Loading output…
                   </div>
                 </Surface>
               ) : shownLines.length === 0 ? (
-                <Surface variant="inset" className="flex flex-1">
+                <Surface variant="sunken" corner="8" className="flex flex-1">
                   <div className="flex flex-1 items-center justify-center py-8 text-s fg-secondary">
                     No output available
                   </div>

@@ -1,8 +1,7 @@
 import type { CodeGraphPathResult } from '@canopy/desktop-shared/types/code-graph-tools';
 import {
-  PIPELINE_EDITOR_PROJECT_ID,
-  PIPELINE_EDITOR_WORKTREE_ID,
   WORKSPACE_ROOT_REPO_ID,
+  isPipelineEditorChatScope,
 } from '@canopy/desktop-shared/types';
 import { isBotProjectId } from '@canopy/protocol/chat-targets';
 import type {
@@ -178,8 +177,7 @@ function guardRejectionMessage(
   }
   if (
     isBotProjectId(projectId) ||
-    (projectId === PIPELINE_EDITOR_PROJECT_ID &&
-      worktreeId === PIPELINE_EDITOR_WORKTREE_ID)
+    isPipelineEditorChatScope(projectId, worktreeId)
   ) {
     return `${toolDisplayName} requires a real worktree; assistant sentinel ids are not valid code graph targets.`;
   }

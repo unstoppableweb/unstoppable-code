@@ -126,6 +126,7 @@ export const DEFAULT_DOMAIN_PREFERENCES: DomainPreferencesData = {
   globalInstructions: createEmptyGlobalInstructionsConfig(),
   pipelineAdvisorEnabled: true,
   slackOrchestratorRequestsEnabled: false,
+  messagingChannelRequestsEnabled: {},
   orgMemoryInjectionEnabled: true,
   // Local memory is enabled by default (CAN-2657); an explicit opt-out is
   // persisted normally and keeps provider-native memory on harness defaults.

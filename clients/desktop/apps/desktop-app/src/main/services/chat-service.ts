@@ -65,7 +65,6 @@ import type { AppAdvisorToolRuntimeSurfaces } from '../app-advisor/runtime';
 import {
   APP_ADVISOR_PROJECT_ID,
   PIPELINE_EDITOR_PROJECT_ID,
-  PIPELINE_EDITOR_WORKTREE_ID,
   APP_ADVISOR_WORKTREE_ID,
   CANOPY_ACCEPTED_CLAIMS_CHAT_START_FIELD,
   CANOPY_ACCEPTED_STAGED_PROMPT_FIELD,
@@ -81,6 +80,7 @@ import {
   isInheritingAgentModel,
   isTerminalBackedInterfaceMode,
   normalizeAgentModelConfig,
+  isPipelineEditorChatScope,
 } from '@canopy/desktop-shared/types';
 import { REMOTE_CONTROL_LABEL } from '@canopy/protocol';
 import { resolvePersonalGatewaySendRoute } from '../agents/no-billing-source-refusal';
@@ -241,6 +241,8 @@ export interface ChatServiceOptions {
   queueDispatch?: { authorization?: AuthorizedChatDispatch; dequeued?: true };
   /** Host-only live pairing check for remote sends; never a DTO or persisted. */
   canCommit?: ChatPairingCheck;
+  /** Host-only: the queue's Stop state, checked right before a terminal send. */
+  isStopped?: ChatQueueDispatchOptions['isStopped'];
   /** Host-only: a Run now receipt that commits with this send's acceptance. */
   acceptanceReceipt?: ChatQueueDispatchOptions['acceptanceReceipt'];
 }
@@ -577,7 +579,7 @@ export async function dispatchLocalWorktreeChatMessage(
   validateId(request.userMessageId, 'userMessageId');
   validateOptionalRepoId(request.selectedRepoId, 'selectedRepoId');
   // Refuse a legacy plan chat before a durable queue row is written.
-  assertChatScopeAcceptsTurns(request.projectId);
+  assertChatScopeAcceptsTurns(request.projectId, request.worktreeId);
   // A Bot turn must name an active Bot and a scope of its own (CAN-7400 F1,
   // F2) before the queue row, the chat or its prompt become durable.
   await assertBotSendScope(request);
@@ -702,7 +704,7 @@ async function dispatchLocalWorktreeChatMessageNow(
   const turnDispatchTiming = new TurnDispatchTiming();
   // Before the chat or its prompt become durable: covers stopped-turn resume
   // and drains of queue rows written before plan chats were retired.
-  assertChatScopeAcceptsTurns(request.projectId);
+  assertChatScopeAcceptsTurns(request.projectId, request.worktreeId);
   // Again for a drained row: the Bot or its Primary may have changed while
   // it waited.
   await assertBotSendScope(request);
@@ -1389,26 +1391,43 @@ async function dispatchHostQueuedWorktreeChatMessageNow(
       );
     }
   }
-  const terminalPlanImplementation =
+  // Only a Claude chat can be terminal-backed: one saved in terminal mode, or
+  // an Execute main marked at admission, since its chat may have switched
+  // since. Other sends skip the read. Tab metadata is enough here, so no
+  // transcript is loaded.
+  const liveTab =
     (dispatchRequest.providerType ??
       (dispatchRequest.model
         ? getProviderForModel(dispatchRequest.model)
         : 'claude')) === 'claude' &&
+    (dispatchRequest.queuedPlanImplementation === true ||
+      isTerminalBackedInterfaceMode(
+        getEffectiveClaudeChatInterfaceMode(dispatchRequest.interfaceMode),
+      ))
+      ? (
+          await readChatTabsFile(
+            dispatchRequest.projectId,
+            dispatchRequest.worktreeId,
+          )
+        ).tabs.find((tab) => tab.id === dispatchRequest.chatId)
+      : undefined;
+  // A plan implementation goes by the live chat's mode, whichever way it
+  // switched after the Execute was queued: one saved while the chat was
+  // native takes the terminal path, and its refusal, once the chat is
+  // terminal-backed (CAN-8826).
+  const planImplementation =
+    liveTab?.trackedPlanImplementation?.userMessageId ===
+      dispatchRequest.userMessageId &&
+    !liveTab.trackedPlanImplementation.outcome;
+  if (planImplementation)
+    dispatchRequest = {
+      ...dispatchRequest,
+      interfaceMode: liveTab?.interfaceMode,
+    };
+  const terminalPlanImplementation =
+    planImplementation &&
     isTerminalBackedInterfaceMode(
       getEffectiveClaudeChatInterfaceMode(dispatchRequest.interfaceMode),
-    ) &&
-    (
-      await readChatTabsFile(
-        dispatchRequest.projectId,
-        dispatchRequest.worktreeId,
-        { chatIds: [dispatchRequest.chatId] },
-      )
-    ).tabs.some(
-      (tab) =>
-        tab.id === dispatchRequest.chatId &&
-        tab.trackedPlanImplementation?.userMessageId ===
-          dispatchRequest.userMessageId &&
-        !tab.trackedPlanImplementation.outcome,
     );
   if (
     (dispatchRequest.agentSent || terminalPlanImplementation) &&
@@ -1438,11 +1457,14 @@ async function dispatchHostQueuedWorktreeChatMessageNow(
     )
   ) {
     assertChatPairingAuthorized(canCommit);
+    // A Stop since the queue took this row: settle it as stopped, untyped.
+    if (queueOptions.isStopped?.()) throw new AutoModelRoutingInProgressError();
     await sendWorktreeChatMessage(dispatchRequest, {
       getWindow,
       preserveActiveTab: true,
       appAdvisorSurfaces: queuedAppAdvisorSurfaces,
       ...(canCommit ? { canCommit } : {}),
+      ...(queueOptions.isStopped ? { isStopped: queueOptions.isStopped } : {}),
     });
     // The terminal session reports no acceptance; it took the prompt.
     queueOptions.reportHandoff?.(true);
@@ -2801,7 +2823,7 @@ async function sendWorktreeChatMessageNow(
   if (request.userMessageId) validateId(request.userMessageId, 'userMessageId');
   validateOptionalRepoId(request.selectedRepoId, 'selectedRepoId');
   // Before the tabs are read, so no tab is minted in a legacy plan chat scope.
-  assertChatScopeAcceptsTurns(request.projectId);
+  assertChatScopeAcceptsTurns(request.projectId, request.worktreeId);
   if ('activePlan' in request) parseChatActivePlanContext(request.activePlan);
   const splitLockTarget = assertWorktreeChatSendNotSplitLocked(
     request.projectId,
@@ -3245,9 +3267,10 @@ async function sendWorktreeChatMessageNow(
 
   // Track real user work independently of the retired checklist. Refused sends
   // and Canopy-owned assistant surfaces do not count as activation.
-  const isPipelineEditorTarget =
-    request.projectId === PIPELINE_EDITOR_PROJECT_ID &&
-    request.worktreeId === PIPELINE_EDITOR_WORKTREE_ID;
+  const isPipelineEditorTarget = isPipelineEditorChatScope(
+    request.projectId,
+    request.worktreeId,
+  );
   if (!isBotProjectId(request.projectId) && !isPipelineEditorTarget) {
     void latchFirstTaskSubmitted(new Date().toISOString());
   }
@@ -3383,6 +3406,8 @@ async function sendWorktreeChatMessageNow(
     let transportStarted = false;
     const deliver = (): ReturnType<typeof sendToWindowDetailed> => {
       assertChatPairingAuthorized(canCommit);
+      // A Stop during window setup: the queue settles the row as stopped.
+      if (options.isStopped?.()) throw new AutoModelRoutingInProgressError();
       if (!trustedAgentRequest)
         stageTerminalPresentationTurn(
           presentationKey,
@@ -3407,6 +3432,27 @@ async function sendWorktreeChatMessageNow(
           )
         : deliver();
     } catch (error) {
+      // Stop won before the send: withdraw the agent's saved input so its row
+      // never stays sending. A pairing refusal keeps it for the row's retry.
+      if (
+        trustedAgentRequest &&
+        !nativeAutomationInput &&
+        !transportStarted &&
+        error instanceof AutoModelRoutingInProgressError
+      ) {
+        // A failed withdraw is logged and never hides the Stop (CAN-8931).
+        try {
+          await getChatStateService().cancelRetainedTerminalAgentInput(
+            target,
+            userMessageId,
+          );
+        } catch (withdrawError) {
+          logMainProcessWarn(
+            '[chat] Could not withdraw a stopped terminal agent input:',
+            withdrawError,
+          );
+        }
+      }
       if (nativeAutomationInput) {
         if (transportStarted) {
           await getChatStateService().observeNativeAutomationTerminalInput(

@@ -56,6 +56,7 @@ export const TURN_LAUNCH_MEMBERS = {
   model: 'params',
   selectedModel: 'launch',
   sdkSessionId: 'launch',
+  nativeHistory: 'host',
   codexReconstructionSeedId: 'launch',
   claudeForkSession: 'launch',
   claudeForkResumeAt: 'launch',

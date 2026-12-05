@@ -1254,7 +1254,7 @@ function githubPullRequestSetupError(
   const messages = {
     internal_error: 'Unable to create the GitHub pull request watcher.',
     not_authenticated:
-      'No GitHub token is available. Configure a PAT or sign in with the GitHub CLI.',
+      'No GitHub token is available. Configure a PAT or log in with the GitHub CLI.',
     not_found_or_inaccessible:
       'Pull request was not found or is not accessible.',
     github_unavailable:
@@ -9789,6 +9789,49 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
   }
 
   /**
+   * What the stored watchers say about one chat, for its Slack turn status
+   * (slack work tracking). Read-only, from rows directly: {@link list} keeps
+   * only active rows, and a fired row still shows the turn armed it.
+   *
+   * - `armedThisTurn`: a row of any status, GitHub watchers included,
+   *   created inside `window` (`to` open when absent). A deduped arm made no
+   *   row and doesn't count.
+   * - `pending`: an active or firing row with no pending cancellation, or a
+   *   firing row still holding its undelivered chat event.
+   */
+  async chatDestinationFacts(
+    destination: Pick<
+      AppAdvisorWatcherDestination,
+      'projectId' | 'worktreeId' | 'chatId'
+    >,
+    window: { readonly from: number; readonly to?: number },
+  ): Promise<{ armedThisTurn: boolean; pending: boolean }> {
+    let armedThisTurn = false;
+    let pending = false;
+    for (const watcher of await this.readSharedWatchers()) {
+      if (!isSameDestination(watcher, { ...destination })) continue;
+      const createdAt = Date.parse(watcher.createdAt);
+      if (
+        Number.isFinite(createdAt) &&
+        createdAt >= window.from &&
+        (window.to === undefined || createdAt < window.to)
+      )
+        armedThisTurn = true;
+      const cancelling =
+        watcher.runtimeState?.kind === 'local_watcher' &&
+        watcher.runtimeState.cancellationPending !== undefined;
+      if (
+        ((watcher.status === 'active' || watcher.status === 'firing') &&
+          !cancelling) ||
+        (watcher.status === 'firing' && watcher.pendingChatEvent !== undefined)
+      )
+        pending = true;
+      if (armedThisTurn && pending) break;
+    }
+    return { armedThisTurn, pending };
+  }
+
+  /**
    * Whether a visible hook watcher in this worktree waits on one of
    * `triggerNames` for `scope` and `repoId`; a watcher without a scope or
    * repo matches any. Reads rows only, never {@link list}'s chat-access
@@ -11448,7 +11491,7 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
             ok: false,
             code: 'not_authenticated',
             message:
-              'No GitHub token is available. Configure a PAT or sign in with the GitHub CLI.',
+              'No GitHub token is available. Configure a PAT or log in with the GitHub CLI.',
             ...(itemIndex !== undefined ? { itemIndex } : {}),
           };
         }
@@ -11620,7 +11663,7 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
               ok: false,
               code: 'not_authenticated',
               message:
-                'No GitHub token is available. Configure a PAT or sign in with the GitHub CLI.',
+                'No GitHub token is available. Configure a PAT or log in with the GitHub CLI.',
             };
           }
           if (

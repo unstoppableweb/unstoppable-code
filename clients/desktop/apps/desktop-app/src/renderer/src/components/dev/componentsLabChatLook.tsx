@@ -163,7 +163,7 @@ const RESUME_REASONS: readonly {
     resume: { reason: 'authentication', resendsUserMessage: false },
   },
   {
-    label: 'Sign-in recovery',
+    label: 'Login recovery',
     resume: { reason: 'auth_recovery', resendsUserMessage: false },
   },
   { label: 'No recorded reason', resume: undefined },
@@ -320,7 +320,7 @@ function ComposerBox({
 }): JSX.Element {
   return (
     <Surface
-      variant="group"
+      variant="subtle"
       padding="section-compact"
       className={`max-w-full ${narrow ? 'w-60' : 'w-160'}`}
     >

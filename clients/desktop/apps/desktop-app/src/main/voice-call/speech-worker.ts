@@ -1,19 +1,27 @@
 /**
- * The voice call's speech engines, in their own utility process: streaming
- * recognition (`role: 'asr'`) or synthesis (`role: 'tts'`), both with
- * Moonshine Voice on this computer. A crash or a slow model never blocks
- * main.
+ * The speech engines, in their own utility process: a voice call's
+ * streaming recognition (`role: 'asr'`), synthesis (`role: 'tts'`), or the
+ * composer's dictation (`role: 'dictation'`, macOS), all with Moonshine
+ * Voice on this computer. A crash or a slow model never blocks main.
  *
- * Audio moves on the MessagePort main hands over at `init`, straight to and
- * from the call's media window; main sees only text and control messages.
+ * A call's audio moves on the MessagePort main hands over at `init`,
+ * straight to and from the call's media window; main sees only text and
+ * control messages. Dictation's audio comes from main, which relays the
+ * composer's microphone as the dictation helper on Linux receives it.
  * Nothing here writes audio or text anywhere.
  */
 import type { MessagePortMain, ParentPort } from 'electron';
 import type { AsrModelFiles, TtsModelFiles } from './config';
-import { loadMoonshineRecognizer } from './moonshine-asr';
+import {
+  loadMoonshineDictation,
+  loadMoonshineRecognizer,
+  type DictationRecognizer,
+} from './moonshine-asr';
 import { loadMoonshineSynthesizer } from './moonshine-tts';
 import {
   isSpeechWorkerCommand,
+  MAX_TRANSCRIPT,
+  type SpeechWorkerCommand,
   type SpeechWorkerEvent,
 } from './speech-protocol';
 import {
@@ -57,6 +65,110 @@ async function runAsr(
     }
   });
   send(parent, { type: 'ready' });
+}
+
+/** Audio frames dictation keeps while the model loads (the composer's are 100 ms). */
+const MAX_WAITING_AUDIO_FRAMES = 3_000;
+
+/**
+ * Dictation takes, one at a time. Commands that arrive while the model
+ * loads wait for it, so a take's first words are heard even when the
+ * person starts speaking before the engine is ready.
+ */
+async function runDictation(
+  parent: ParentPort,
+  files: AsrModelFiles,
+): Promise<void> {
+  let recognizer: DictationRecognizer | null = null;
+  const waiting: SpeechWorkerCommand[] = [];
+  let waitingAudio = 0;
+  let take: number | null = null;
+
+  const handle = (
+    engine: DictationRecognizer,
+    command: SpeechWorkerCommand,
+  ): void => {
+    switch (command.type) {
+      case 'take':
+        take = command.take;
+        engine.begin();
+        return;
+      case 'audio':
+        if (command.take === take) engine.accept(command.samples);
+        return;
+      case 'finish': {
+        if (command.take !== take) return;
+        // Longer than an event may carry (hours of speech): keep what fits
+        // rather than losing the whole take.
+        const text = engine.finish().slice(0, MAX_TRANSCRIPT);
+        take = null;
+        send(parent, {
+          type: 'transcript',
+          take: command.take,
+          text,
+          final: true,
+        });
+        return;
+      }
+      case 'discard':
+        if (command.take !== take) return;
+        take = null;
+        engine.discard();
+        return;
+      default:
+        return;
+    }
+  };
+
+  const apply = (command: SpeechWorkerCommand): void => {
+    if (!recognizer) {
+      if (command.type === 'discard') {
+        // Nothing of a discarded take need be heard once the model loads.
+        const kept = waiting.filter(
+          (queued) => !('take' in queued) || queued.take !== command.take,
+        );
+        waiting.splice(0, waiting.length, ...kept);
+        waitingAudio = kept.filter(({ type }) => type === 'audio').length;
+        return;
+      }
+      // Audio past the cap (minutes of speech) is dropped; commands never are.
+      if (command.type === 'audio' && ++waitingAudio > MAX_WAITING_AUDIO_FRAMES)
+        return;
+      waiting.push(command);
+      return;
+    }
+    try {
+      handle(recognizer, command);
+    } catch {
+      const failed = take;
+      take = null;
+      try {
+        recognizer.discard();
+      } catch {
+        // The take is failing already; its stream closes on the next begin.
+      }
+      if (failed !== null)
+        send(parent, {
+          type: 'error',
+          code: 'transcription_failed',
+          take: failed,
+        });
+    }
+  };
+
+  parent.on('message', ({ data }: { data: unknown }) => {
+    if (isSpeechWorkerCommand(data)) apply(data);
+  });
+  recognizer = await loadMoonshineDictation(files, (text) => {
+    // An interim too long to send is skipped: the next one, or the final,
+    // which fails the take when it is too long, reports what was heard.
+    if (take !== null && text.length <= MAX_TRANSCRIPT)
+      send(parent, { type: 'transcript', take, text, final: false });
+  });
+  // Ready first: a take that fails below is the take's error, not the
+  // engine's.
+  send(parent, { type: 'ready' });
+  for (const command of waiting.splice(0)) apply(command);
 }
 
 async function runTts(
@@ -172,6 +284,10 @@ if (parentPort) {
       try {
         if (init.role === 'asr' && init.asr && port)
           runAsr(parentPort, port, init.asr).catch(() => {
+            send(parentPort, { type: 'error', code: 'model_load_failed' });
+          });
+        else if (init.role === 'dictation' && init.asr)
+          runDictation(parentPort, init.asr).catch(() => {
             send(parentPort, { type: 'error', code: 'model_load_failed' });
           });
         else if (init.role === 'tts' && init.tts)

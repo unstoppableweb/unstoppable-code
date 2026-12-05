@@ -171,6 +171,7 @@ const DELETE_CODES: FamilyCodes<WorkerGitBranchDeleteErrorCode> = {
   refusals: {
     'invalid-name': 'worker.git.branch.invalidName',
     'checked-out': 'worker.git.branch.checkedOut',
+    protected: 'worker.git.branch.protected',
   },
 };
 
@@ -182,6 +183,7 @@ const REFUSAL_KINDS: Record<GitBranchWriteRefusalReason, CanopyErrorKind> = {
   'invalid-start-point': 'invalid_argument',
   'name-unavailable': 'conflict',
   'checked-out': 'failed_precondition',
+  protected: 'failed_precondition',
   'head-changed': 'conflict',
 };
 

@@ -39,6 +39,7 @@ jest.mock('@canopy/core-platform', () => ({
 
 import { CanopyClientError } from '@canopy/core-client';
 import { canopyPermissionDeniedError } from '@canopy/core-runtime';
+import { agentActionCaller } from '../../agent-actions/desktop-environment-port';
 import { remoteBridgeCaller } from '../../canopy-runtime/desktop-ipc-caller';
 import { LOCAL_DESKTOP_AUTHORITY_ID } from '../../canopy-runtime/desktop-runtime-identity';
 import { markUnreachable } from '../../canopy-runtime/electron-daemon-connection';
@@ -198,6 +199,12 @@ const LOCAL_CALLER = {
   interfaceKind: 'desktop',
   grants: ['core.workspace.read'],
 } as const;
+/** The renderer relay's caller for the main window, as the relay dispatches it. */
+const RELAY_MAIN = {
+  ...LOCAL_CALLER,
+  principalId: 'local-desktop-renderer:main',
+  clientInstanceId: 'renderer-relay:00000000-0000-4000-8000-000000000003',
+} as const;
 
 it.each([
   [
@@ -216,6 +223,33 @@ it.each([
   [
     'the local principal on another authority',
     { caller: { ...LOCAL_CALLER, authorityId: 'another-authority' } },
+  ],
+  [
+    'an agent action',
+    {
+      caller: agentActionCaller(
+        { scope: { chatId: 'chat-1' } } as Parameters<
+          typeof agentActionCaller
+        >[0],
+        ['core.workspace.read'],
+      ),
+    },
+  ],
+  [
+    'a window client on another interface',
+    { caller: { ...LOCAL_CALLER, interfaceKind: 'mcp' } },
+  ],
+  [
+    'a non-window client of the local principal',
+    { caller: { ...LOCAL_CALLER, clientInstanceId: 'electron-main:other' } },
+  ],
+  [
+    'a relay surface of no main window',
+    { caller: { ...RELAY_MAIN, principalId: 'local-desktop-renderer:other' } },
+  ],
+  [
+    "the relay's main surface on a window client id",
+    { caller: { ...RELAY_MAIN, clientInstanceId: 'electron-web-contents:3' } },
   ],
   ['a context without a caller', {}],
 ])(
@@ -245,6 +279,31 @@ it.each([
     expect(mockGet).not.toHaveBeenCalled();
   },
 );
+
+it.each([
+  ["the main window's relay", RELAY_MAIN],
+  [
+    "the App Advisor window's relay",
+    { ...RELAY_MAIN, principalId: 'local-desktop-renderer:app-advisor' },
+  ],
+])('reads the instructions of %s on the daemon', async (_label, caller) => {
+  const get = jest.fn(() => Promise.resolve(IN_PROCESS));
+  const routed = withDaemonWorkspaceInstructionsRead({
+    queries: { 'core.workspace.instructions.get': get },
+    instructions: {},
+  } as unknown as CoreWorkspaceInstructionsHandlers);
+  mockGet.mockResolvedValue({
+    client: session(() => Promise.resolve(ON_DAEMON)).client,
+  });
+
+  await expect(
+    routed.queries['core.workspace.instructions.get'](
+      { workspaceId: WORKSPACE },
+      { caller } as unknown as CanopyHandlerContext,
+    ),
+  ).resolves.toEqual(ON_DAEMON);
+  expect(get).not.toHaveBeenCalled();
+});
 
 it('routes only the read of the local desktop caller: the update runs in process unchanged', async () => {
   const update = jest.fn(() => Promise.resolve({}));

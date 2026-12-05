@@ -48,7 +48,7 @@ export function HomeBelowComposerGallery(): JSX.Element {
   return (
     <>
       <Surface
-        variant="gallery-banner"
+        variant="sunken"
         direction="row"
         gap="item"
         padding="section-default"

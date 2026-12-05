@@ -14,7 +14,9 @@ import {
   pipelineGetActionDefinitionSchema,
   pipelineOpenSchema,
   pipelineSetYamlSchema,
+  workflowAttachmentReadSchema,
 } from './definitions';
+import { workflowAttachmentToolResult } from './workflow-attachment-result';
 import type { PipelineEditorToolRuntime } from './runtime';
 
 function invalidArguments(toolName: string): CanopyInjectedToolTextResult {
@@ -172,6 +174,18 @@ export async function executePipelineEditorTool(
         ),
         isError: response.ok !== true,
       };
+    }
+    case 'workflow_attachment_read': {
+      const parsed = workflowAttachmentReadSchema.safeParse(rawArgs);
+      if (!parsed.success) return invalidArguments('ReadWorkflowAttachment');
+      if (!runtime.workflowAttachments)
+        return {
+          text: 'This chat has no attached files to read.',
+          isError: true,
+        };
+      return workflowAttachmentToolResult(
+        await runtime.workflowAttachments.read(parsed.data.blobId),
+      );
     }
     case 'navigation_to_list': {
       const parsed = emptyArgsSchema.safeParse(rawArgs);

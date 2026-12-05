@@ -654,7 +654,7 @@ export function useSelectedMcpSignIn({
           setActionError(
             error instanceof Error
               ? error.message
-              : 'Couldn’t load sign-in details',
+              : 'Couldn’t load login details',
           );
       } finally {
         if (valid(owner, attempt)) busy.current = false;
@@ -714,7 +714,7 @@ export function useSelectedMcpSignIn({
       } catch (error: unknown) {
         if (valid(captured.owner, attempt))
           setActionError(
-            `${error instanceof Error ? error.message : 'Couldn’t start sign-in.'}${accepted ? ' This task still uses desktop sign-in. Try again to keep using that route.' : ''}`,
+            `${error instanceof Error ? error.message : 'Couldn’t start login.'}${accepted ? ' This task still uses desktop login. Try again to keep using that route.' : ''}`,
           );
       } finally {
         if (valid(captured.owner, attempt)) busy.current = false;
@@ -761,13 +761,11 @@ export function useSelectedMcpSignIn({
           className="fg-secondary"
           aria-label={
             row?.waitingForSignIn
-              ? `Waiting for ${item.displayName} sign-in`
+              ? `Waiting for ${item.displayName} login`
               : undefined
           }
         >
-          {row?.waitingForSignIn
-            ? MCP_SIGN_IN_WAITING_LABEL
-            : 'Opening sign-in…'}
+          {row?.waitingForSignIn ? MCP_SIGN_IN_WAITING_LABEL : 'Opening login…'}
         </span>
         <Button
           variant="link"
@@ -788,7 +786,7 @@ export function useSelectedMcpSignIn({
     actionError ??
     signIn.error ??
     (detected.error && retainedRouteKey
-      ? `${detected.error} This task still uses desktop sign-in. Try again to keep using that route.`
+      ? `${detected.error} This task still uses desktop login. Try again to keep using that route.`
       : detected.error);
   const errorCode = signIn.error === null ? null : signIn.errorCode;
   const catalogBlocksConnect =
@@ -833,7 +831,7 @@ export function useSelectedMcpSignIn({
       detected.cancelConnect();
       if (retainedRouteKey)
         setActionError(
-          'Sign-in cancelled. This task still uses desktop sign-in. Try again to keep using that route.',
+          'Login cancelled. This task still uses desktop login. Try again to keep using that route.',
         );
     },
     servers: decorated,
@@ -855,7 +853,7 @@ export function useSelectedMcpSignIn({
         {choice && choice.owner === ownerKey && (
           <DialogModal
             inset="flush"
-            title="Sign in on this desktop?"
+            title="Log in on this desktop?"
             onClose={(): void => {
               generation.current += 1;
               busy.current = false;
@@ -865,9 +863,9 @@ export function useSelectedMcpSignIn({
             <Stack gap="group">
               <Stack gap="inline">
                 <p className="text-s fg-secondary">
-                  You’ll sign in to{' '}
+                  You’ll log in to{' '}
                   {rowsByKey.get(choice.key)?.displayName ?? 'this service'} in
-                  your browser. This task uses that sign-in on this desktop; web
+                  your browser. This task uses that login on this desktop; web
                   chats aren’t affected.
                 </p>
                 <ErrorBanner
@@ -888,7 +886,7 @@ export function useSelectedMcpSignIn({
                   >
                     Cancel
                   </Button>
-                  <Button onClick={confirmDesktop}>Sign in</Button>
+                  <Button onClick={confirmDesktop}>Log in</Button>
                 </>
               </div>
             </Stack>
@@ -920,7 +918,7 @@ export function useSelectedMcpSignIn({
             </NoticeButton>
           }
         >
-          Couldn’t load sign-in details.
+          Couldn’t load login details.
         </Notice>
       ) : error === null ? undefined : (
         <div

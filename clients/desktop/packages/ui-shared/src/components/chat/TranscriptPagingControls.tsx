@@ -5,6 +5,7 @@ import { HistoryIcon } from '../../icons/AppIcons';
 import { StepRow } from './StepRow';
 import { Notice, NoticeButton } from '../../primitives/Notice';
 import { TRY_AGAIN_LABEL } from '../../primitives/useRetry';
+import { CHAT_META_TEXT_CLASS } from '../../primitives/control-button-shared';
 
 export interface TranscriptPagingControlsProps {
   loading: boolean;
@@ -62,7 +63,7 @@ export const TranscriptPagingControls = memo(function TranscriptPagingControls({
   return (
     <div
       ref={sentinel}
-      className="flex min-h-2 shrink-0 items-center justify-center gap-2 text-xs fg-secondary"
+      className={`flex min-h-2 shrink-0 items-center justify-center gap-2 ${CHAT_META_TEXT_CLASS}`}
       data-testid="chat-transcript-paging"
     >
       {(loading || needsLoad) && !error ? (
@@ -72,6 +73,7 @@ export const TranscriptPagingControls = memo(function TranscriptPagingControls({
           data-testid="chat-transcript-loading-spinner"
         >
           <StepRow
+            meta
             step
             running
             extent="fill"

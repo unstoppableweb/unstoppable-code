@@ -329,6 +329,15 @@ export interface RemoteControlServiceDeps {
     readsChat(entryId: string, chatId: string): Promise<boolean>;
     turnStatus(request: unknown): Promise<unknown>;
   };
+  /**
+   * Every later messaging channel's Orchestrator reads (CAN-9004), the same
+   * two reads held to that channel's own conversations entries. Without it
+   * those channels' sessions read nothing in the Orchestrator.
+   */
+  hostedMessagingReads?: (channel: HostedFirstPartyClient) => {
+    readsChat(entryId: string, chatId: string): Promise<boolean>;
+    turnStatus(request: unknown): Promise<unknown>;
+  };
   /** Hands a controller's account proxy sign-in redirect to the proxy here. */
   completeAccountProxySignIn?: (
     controllerDeviceId: string,
@@ -2166,6 +2175,27 @@ export class RemoteControlService {
     return narrowed;
   }
 
+  /**
+   * The Orchestrator reads a first-party session's channel gets: Slack's own
+   * (CAN-7604), or a later channel's held to that channel's entries
+   * (CAN-9004). Nothing for any other session.
+   */
+  private hostedOrchestratorFor(client: HostedFirstPartyClient | undefined): {
+    hostedOrchestrator?: {
+      readsChat(entryId: string, chatId: string): Promise<boolean>;
+      turnStatus(request: unknown): Promise<unknown>;
+    };
+  } {
+    if (client === undefined) return {};
+    if (client === 'slack')
+      return this.deps.hostedOrchestratorReads === undefined
+        ? {}
+        : { hostedOrchestrator: this.deps.hostedOrchestratorReads };
+    return this.deps.hostedMessagingReads === undefined
+      ? {}
+      : { hostedOrchestrator: this.deps.hostedMessagingReads(client) };
+  }
+
   private authorizeDelegated(
     request: HandshakeAdmission,
     presence: DeviceKind | null,
@@ -2385,10 +2415,7 @@ export class RemoteControlService {
               : {
                   hostedProfile: { firstPartyClient: grant.firstPartyClient },
                 }),
-            ...(grant.firstPartyClient === 'slack' &&
-            this.deps.hostedOrchestratorReads
-              ? { hostedOrchestrator: this.deps.hostedOrchestratorReads }
-              : {}),
+            ...this.hostedOrchestratorFor(grant.firstPartyClient),
           }
         : {}),
     });

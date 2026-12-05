@@ -15,11 +15,12 @@ import { SettingsGroup, SettingsPage, SettingsSection } from './SettingsLayout';
 export function VoiceTab(): JSX.Element {
   return (
     <SettingsPage title="Voice" dataTestId="settings-tab-voice">
-      {/* The recognition model: on Linux under Dictation, which loads it;
-          elsewhere here, for voice mode (CAN-8468). */}
+      {/* The recognition model: under Dictation where dictation runs, since
+          it loads the same model; elsewhere here, for voice mode
+          (CAN-8468). */}
       <VoiceSettingsSections
         modelRows={
-          localPlatform() === 'linux' ? null : (
+          isVoiceDictationPlatform(localPlatform()) ? null : (
             <SpeechModelRow feature="Voice mode" />
           )
         }

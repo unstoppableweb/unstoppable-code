@@ -4,6 +4,7 @@ import { runWithW5Caller } from '@canopy/desktop-shared/node/work-counters';
 import {
   CODE_REVIEW_CHAT_PROJECT_ID,
   COWORK_HOME_WORKTREE_ID,
+  PIPELINE_EDITOR_PROJECT_ID,
   PLAN_EXPLORE_CHAT_PROJECT_ID,
   SHARED_CONTAINER_VIEWER_PROJECT_ID,
   STANDALONE_CHAT_PROJECT_ID,
@@ -15,6 +16,7 @@ import { worktreeNameOf } from '@canopy/protocol/worktree-reference';
 import { isBotProjectId } from '@canopy/protocol/chat-targets';
 import { getDesktopCanopyRuntime } from '../canopy-runtime/desktop-runtime-access';
 import { LOCAL_DESKTOP_AUTHORITY_ID } from '../canopy-runtime/desktop-runtime-identity';
+import { isSealedChatScopeId } from './chat-scope-file-codec';
 import { getCodeReviewTargetSync } from './code-review-registry';
 import { getCurrentBranch } from './git';
 import { resolveCoworkWorkspaceId } from './cowork-migration-map';
@@ -43,6 +45,7 @@ import {
   getPlanExploreChatTabsFilePath,
   getBotHomeDirForProjectId,
   getDataDir,
+  getWorkflowAssistantChatsDir,
   getSharedContainerRunRepoDir,
   getSharedContainerRunRootDir,
 } from './paths';
@@ -220,6 +223,48 @@ export function resolveWorktreeTargetIds(
 }
 
 /**
+ * A workflow assistant scope. Its chat storage lives in its own sealed root,
+ * whose legacy `chats/`, `chat-archives/` and `chat-journals/` files no build
+ * ever writes, and its attachments in the sealed attachment store. Throws
+ * `WorkflowAssistantChatScopeUnavailableError` for one while they are not
+ * admitted (only before phase 01g2, or when a test withdraws admission).
+ */
+export function isWorkflowAssistantChatScope(
+  projectId: string,
+  worktreeId: string,
+): boolean {
+  if (
+    projectId !== PIPELINE_EDITOR_PROJECT_ID ||
+    !isSealedChatScopeId(worktreeId)
+  )
+    return false;
+  if (!workflowAssistantChatScopesAdmitted)
+    throw new WorkflowAssistantChatScopeUnavailableError(
+      'Workflow assistant chats are not available yet',
+    );
+  return true;
+}
+
+/** A workflow assistant chat scope was requested before they are admitted. */
+export class WorkflowAssistantChatScopeUnavailableError extends Error {
+  override readonly name = 'WorkflowAssistantChatScopeUnavailableError';
+}
+
+// Phase 01g2 of the workflow assistant history plan admits workflow assistant
+// chat scopes, now that the editor and the Library drawer chat on them; 01f
+// authorizes each one against the scope registry. A withdrawn admission
+// refuses them before any chat storage is resolved, so a request can never
+// create one.
+let workflowAssistantChatScopesAdmitted = true;
+
+/** Tests withdraw the admission to check that refusal. */
+export function setWorkflowAssistantChatScopesAdmittedForTesting(
+  admitted: boolean,
+): void {
+  workflowAssistantChatScopesAdmitted = admitted;
+}
+
+/**
  * Resolve the chat tabs file path for a worktree.
  */
 export function resolveChatTabsFilePath(
@@ -228,7 +273,13 @@ export function resolveChatTabsFilePath(
 ): string {
   validateWorktreeChatScope(projectId, worktreeId);
   let filePath: string;
-  if (getWorkspaceType(projectId) !== null) {
+  if (isWorkflowAssistantChatScope(projectId, worktreeId)) {
+    filePath = join(
+      getWorkflowAssistantChatsDir(),
+      'chats',
+      `${worktreeId}.json`,
+    );
+  } else if (getWorkspaceType(projectId) !== null) {
     filePath = getWorkspaceChatTabsFilePath(projectId, worktreeId);
   } else if (projectId === PLAN_EXPLORE_CHAT_PROJECT_ID) {
     filePath = getPlanExploreChatTabsFilePath(worktreeId);
@@ -271,7 +322,13 @@ export function resolveChatArchivesFilePath(
 ): string {
   validateWorktreeChatScope(projectId, worktreeId);
   let filePath: string;
-  if (getWorkspaceType(projectId) !== null) {
+  if (isWorkflowAssistantChatScope(projectId, worktreeId)) {
+    filePath = join(
+      getWorkflowAssistantChatsDir(),
+      'chat-archives',
+      `${worktreeId}.json`,
+    );
+  } else if (getWorkspaceType(projectId) !== null) {
     filePath = getWorkspaceChatArchivesFilePath(projectId, worktreeId);
   } else if (projectId === STANDALONE_CHAT_PROJECT_ID) {
     // Legacy sentinel keying carries the cowork workspace id in worktreeId;

@@ -1,10 +1,7 @@
-import { Surface } from '@canopy/ui-shared/components';
+import { EmptyState, Surface } from '@canopy/ui-shared/components';
 import { useEffect, useMemo, useRef, useState, type JSX } from 'react';
-import {
-  PIPELINE_EDITOR_PROJECT_ID,
-  PIPELINE_EDITOR_WORKTREE_ID,
-} from '@canopy/desktop-shared/types';
 import { PIPELINE_EDITOR_REQUIRED_SKILL_REF } from '@canopy/desktop-shared/lib/pipeline-editor-tools';
+import type { WorkflowChatLocator } from '@canopy/desktop-shared/types';
 import {
   useChatStore,
   useChatTabRenderState,
@@ -21,17 +18,22 @@ import { ChevronRightMediumIcon as AppCatalogChevronRightMediumIcon } from '@can
 import { PipelineAssistantStarters } from './PipelineAssistantStarters';
 import { PipelineAssistantTabStrip } from './PipelineAssistantTabStrip';
 import type { PipelineAssistantContext } from './pipelineAssistantSuggestions';
-import { PIPELINE_EDITOR_CHAT_KEY } from './pipelineAssistantDraft';
+import {
+  LIBRARY_ASSISTANT_ITEM_KEY,
+  LIBRARY_ASSISTANT_LOCATOR,
+  pipelineAssistantChatKey,
+  pipelineAssistantTarget,
+  workflowEditAssistantItemKey,
+} from './pipelineAssistantScope';
+import { useWorkflowChatScope } from './useWorkflowChatScope';
+import { resolveWorkflowChatLocatorForEditTarget } from './workflowChatLocator';
+import { useWorkspaceItemsStore } from '@/stores/workspaceItemsStore';
+import { useNavigationStore } from '@/stores/navigationStore';
 import { openPipelineAssistantChat } from './pipelineAssistantConversation';
 import {
   PIPELINE_ASSISTANT_NEW_CHAT_EVENT,
   consumePipelineAssistantNewChatRequest,
 } from '@/lib/pipelineAssistantEvents';
-
-const PIPELINE_EDITOR_TARGET = {
-  projectId: PIPELINE_EDITOR_PROJECT_ID,
-  worktreeId: PIPELINE_EDITOR_WORKTREE_ID,
-} as const;
 
 /**
  * The bundled skill the pipeline-editor assistant always requires. The backend
@@ -64,18 +66,18 @@ interface PipelineChatPanelProps {
 }
 
 /**
- * Embedded pipeline-editor chat drawer. Reuses the proven `ChatContent`
- * surface bound to the pipeline-editor sentinel target
- * ({@link PIPELINE_EDITOR_PROJECT_ID} / {@link PIPELINE_EDITOR_WORKTREE_ID}),
- * so multi-tab support comes for free from `chatStore.worktreeChats` keyed by
- * that target. Routing to the pipeline-editor runtime happens on the main
- * process by sentinel target — the renderer never sets `assistantMode`, so the
- * normal `chatStore.sendMessage(targetOverride)` path is all that is needed.
+ * Embedded pipeline-editor chat. Reuses the proven `ChatContent` surface bound
+ * to the shown item's workflow assistant scope (phase 01g2): the open
+ * workflow's or draft's `wf-<uuid>` scope in an edit view, the owner's
+ * Library scope beside the list. Multi-tab support comes from
+ * `chatStore.worktreeChats` keyed by that scope, and main routes its sends to
+ * the pipeline-editor runtime by its project, so the renderer never sets
+ * `assistantMode`.
  *
  * Modeled on `StandaloneChatPage` / `AppAdvisorDialog`; the tab strip reuses
- * the shared `ChatTabBar` bound to the sentinel scope so it matches the
- * worktree / App Advisor tab UX (provider icons, context menu, drag-reorder,
- * close-last-tab → new-empty-tab) without a mirror store.
+ * the shared `ChatTabBar` so it matches the worktree / App Advisor tab UX
+ * (provider icons, context menu, drag-reorder, close-last-tab → new-empty-tab)
+ * without a mirror store.
  */
 export function PipelineChatPanel({
   onCollapse,
@@ -92,22 +94,51 @@ export function PipelineChatPanel({
     (s) => s.saveEditedQueuedMessage,
   );
 
+  // Phase 01g2: the shown workflow's or draft's own scope in an edit view,
+  // the owner's Library scope beside the list. Nothing shows until main
+  // resolves it for the owner selected now.
+  const workflowEdit = useNavigationStore((state) => state.workflowEdit);
+  const scopeRequest = useMemo(
+    () =>
+      placement === 'start'
+        ? workflowEdit === undefined
+          ? null
+          : {
+              itemKey: workflowEditAssistantItemKey(workflowEdit),
+              locator: (): Promise<WorkflowChatLocator | null> =>
+                resolveWorkflowChatLocatorForEditTarget(workflowEdit),
+            }
+        : {
+            itemKey: LIBRARY_ASSISTANT_ITEM_KEY,
+            locator: (): Promise<WorkflowChatLocator | null> =>
+              Promise.resolve(LIBRARY_ASSISTANT_LOCATOR),
+          },
+    [placement, workflowEdit],
+  );
+  const { scopeId, failed } = useWorkflowChatScope(scopeRequest);
+  const scopeTarget = useMemo(
+    () => (scopeId === null ? null : pipelineAssistantTarget(scopeId)),
+    [scopeId],
+  );
+
   const chat = useWorktreeChatRenderState(
-    PIPELINE_EDITOR_CHAT_KEY,
+    scopeId === null ? null : pipelineAssistantChatKey(scopeId),
     (worktreeChat) => worktreeChat,
   );
 
-  // Hydrate persisted tabs for the sentinel target, then pick the composer's
-  // chat: a new one when a new or opened workflow asked for it (CAN-4319),
-  // else the one it had. `loadTabsForTarget` short-circuits once the slice
-  // is hydrated, so re-mounting the drawer is cheap and idempotent.
-  const loadedRef = useRef(false);
+  // Hydrate the scope's persisted tabs, then pick the composer's chat: a new
+  // one when a new or opened workflow asked for it (CAN-4319), else the one
+  // it had. `loadTabsForTarget` short-circuits once the slice is hydrated,
+  // so re-mounting the drawer is cheap and idempotent.
+  const loadedRef = useRef<string | null>(null);
   // Placement remounts the panel, so this stays what it mounted with.
   const editViewRef = useRef(placement === 'start');
-  // An edit view shows no chat until it has picked one: a starter or a
-  // keystroke must not land in the chat a new one is about to replace.
-  const [chatPicked, setChatPicked] = useState(placement !== 'start');
+  // No chat shows until one is picked in the resolved scope: a starter or a
+  // keystroke must not land in a chat that is about to be replaced.
+  const [pickedScopeId, setPickedScopeId] = useState<string | null>(null);
+  const chatPicked = scopeId !== null && pickedScopeId === scopeId;
   useEffect(() => {
+    if (scopeTarget === null) return;
     let cancelled = false;
     void (async (): Promise<void> => {
       let pluginSelections;
@@ -122,26 +153,26 @@ export function PipelineChatPanel({
         await useChatStore
           .getState()
           .loadTabsForTarget(
-            PIPELINE_EDITOR_PROJECT_ID,
-            PIPELINE_EDITOR_WORKTREE_ID,
+            scopeTarget.projectId,
+            scopeTarget.worktreeId,
             pluginSelections ? { pluginSelections } : undefined,
           );
       } catch {
         // Show whatever chat there is rather than none, and drop a new-chat
         // request this edit view can no longer take.
         if (editViewRef.current) consumePipelineAssistantNewChatRequest();
-        if (!cancelled) setChatPicked(true);
+        if (!cancelled) setPickedScopeId(scopeTarget.worktreeId);
         return;
       }
       if (cancelled) return;
-      loadedRef.current = true;
-      openPipelineAssistantChat(editViewRef.current);
-      setChatPicked(true);
+      loadedRef.current = scopeTarget.worktreeId;
+      openPipelineAssistantChat(editViewRef.current, scopeTarget);
+      setPickedScopeId(scopeTarget.worktreeId);
     })();
     // A workflow opened while the loaded edit view stays mounted.
     const handleNewChat = (): void => {
-      if (loadedRef.current && editViewRef.current) {
-        openPipelineAssistantChat(true);
+      if (loadedRef.current === scopeTarget.worktreeId && editViewRef.current) {
+        openPipelineAssistantChat(true, scopeTarget);
       }
     };
     window.addEventListener(PIPELINE_ASSISTANT_NEW_CHAT_EVENT, handleNewChat);
@@ -152,7 +183,7 @@ export function PipelineChatPanel({
         handleNewChat,
       );
     };
-  }, []);
+  }, [scopeTarget]);
 
   const activeTabId = chat?.activeTabId;
   const activeTab = useMemo(() => {
@@ -161,7 +192,7 @@ export function PipelineChatPanel({
     return found && found.kind !== 'file' ? found : null;
   }, [chat?.tabs, activeTabId, chatPicked]);
   const activeLastActivityAt = useChatTabRenderState(
-    activeTabId ? { ...PIPELINE_EDITOR_TARGET, chatId: activeTabId } : null,
+    activeTabId && scopeTarget ? { ...scopeTarget, chatId: activeTabId } : null,
     ({ runtime }) => (activeTabId ? runtime?.lastActivityAt : undefined),
   );
 
@@ -180,15 +211,35 @@ export function PipelineChatPanel({
   }, [activeTabFocusId]);
 
   const transcript = activeTab ? toActiveTranscriptView(activeTab) : null;
+  const attachmentChatId = transcript?.messages.some(
+    (message) => message.attachmentPaths?.length,
+  )
+    ? transcript.id
+    : null;
+  useEffect(() => {
+    if (scopeTarget === null || attachmentChatId === null) return;
+    let cancelled = false;
+    void useWorkspaceItemsStore
+      .getState()
+      .loadAttachments(
+        scopeTarget.projectId,
+        scopeTarget.worktreeId,
+        () => !cancelled,
+      );
+    return (): void => {
+      cancelled = true;
+    };
+  }, [attachmentChatId, scopeTarget]);
   const composerTab = activeTab
     ? toActiveComposerView(activeTab, {
         includeActiveAgentStep: true,
         lastActivityAt: activeLastActivityAt,
       })
     : null;
-  const targetOverride = activeTab
-    ? { ...PIPELINE_EDITOR_TARGET, chatId: activeTab.id }
-    : undefined;
+  const targetOverride =
+    activeTab && scopeTarget
+      ? { ...scopeTarget, chatId: activeTab.id }
+      : undefined;
 
   const inEditView = placement === 'start';
   return (
@@ -209,7 +260,7 @@ export function PipelineChatPanel({
       {...(inEditView ? { 'data-title-edge': 'top' } : {})}
     >
       {inEditView ? (
-        <PipelineAssistantTabStrip />
+        <PipelineAssistantTabStrip scopeId={scopeId} />
       ) : (
         <>
           {/* This header sits in the top 40px band that `App.tsx` paints as
@@ -248,72 +299,65 @@ export function PipelineChatPanel({
               close-last-tab → new-empty-tab) bound to the pipeline-editor
               sentinel scope. `dragRegion={false}` keeps the embedded strip
               from acting as a window-drag handle. */}
-          <ChatTabBar
-            scope={PIPELINE_EDITOR_TARGET}
-            dragRegion={false}
-            dataTestId="pipeline-chat-tabs"
-          />
+          {scopeTarget ? (
+            <ChatTabBar
+              scope={scopeTarget}
+              dragRegion={false}
+              dataTestId="pipeline-chat-tabs"
+            />
+          ) : null}
         </>
       )}
 
       {/* The whole chat takes dropped files (see ChatDropOverlay). */}
       <div
-        data-chat-drop-zone
+        data-chat-drop-zone={activeTab ? '' : undefined}
         // Chat keeps plain line breaks (see canopy-tokens-core.css).
         data-chat-window
         className="relative flex min-h-0 min-w-0 flex-1 flex-col"
       >
-        <ChatContent
-          transcript={transcript}
-          composerTab={composerTab}
-          targetOverride={targetOverride}
-          hideComposer={!activeTab}
-          {...((creating || assistantContext) && activeTab
-            ? {
-                emptyStateCenter: (
-                  <PipelineAssistantStarters
-                    tabId={activeTab.id}
-                    {...(!creating && assistantContext
-                      ? { context: assistantContext }
-                      : {})}
-                  />
-                ),
-                emptyStateCenterPlacement: 'center',
-              }
-            : {})}
-          hideBranchActions
-          hidePlanMode
-          hideDirectoryPicker
-          disableTerminalMode
-          disableFileTypeahead
-          lockedSkillRefs={REQUIRED_PIPELINE_SKILL_REFS}
-          onClearQueuedMessage={(index): void => {
-            if (targetOverride) clearQueuedMessage(index, targetOverride);
-          }}
-          onForceQueuedMessage={(index): void => {
-            if (targetOverride)
-              forceQueuedMessage(index, targetOverride, { releaseHold: true });
-          }}
-          onEditQueuedMessage={(index, message): void => {
-            if (targetOverride)
-              void setEditingQueuedMessage(index, targetOverride, message);
-          }}
-          onCancelEditQueuedMessage={(): void => {
-            if (targetOverride)
-              void setEditingQueuedMessage(null, targetOverride);
-          }}
-          onSaveEditQueuedMessage={(
-            index,
-            text,
-            fileReferences,
-            attachmentPaths,
-            attachmentPromptContexts,
-            inputMode,
-            scheduledSendDraft,
-            expected,
-          ): void => {
-            if (!targetOverride) return;
-            saveEditedQueuedMessage(
+        {activeTab ? (
+          <ChatContent
+            transcript={transcript}
+            composerTab={composerTab}
+            targetOverride={targetOverride}
+            {...((creating || assistantContext) && activeTab
+              ? {
+                  emptyStateCenter: (
+                    <PipelineAssistantStarters
+                      tabId={activeTab.id}
+                      {...(!creating && assistantContext
+                        ? { context: assistantContext }
+                        : {})}
+                    />
+                  ),
+                  emptyStateCenterPlacement: 'center',
+                }
+              : {})}
+            hideBranchActions
+            hidePlanMode
+            hideDirectoryPicker
+            disableTerminalMode
+            disableFileTypeahead
+            lockedSkillRefs={REQUIRED_PIPELINE_SKILL_REFS}
+            onClearQueuedMessage={(index): void => {
+              if (targetOverride) clearQueuedMessage(index, targetOverride);
+            }}
+            onForceQueuedMessage={(index): void => {
+              if (targetOverride)
+                forceQueuedMessage(index, targetOverride, {
+                  releaseHold: true,
+                });
+            }}
+            onEditQueuedMessage={(index, message): void => {
+              if (targetOverride)
+                void setEditingQueuedMessage(index, targetOverride, message);
+            }}
+            onCancelEditQueuedMessage={(): void => {
+              if (targetOverride)
+                void setEditingQueuedMessage(null, targetOverride);
+            }}
+            onSaveEditQueuedMessage={(
               index,
               text,
               fileReferences,
@@ -321,11 +365,47 @@ export function PipelineChatPanel({
               attachmentPromptContexts,
               inputMode,
               scheduledSendDraft,
-              targetOverride,
               expected,
-            );
-          }}
-        />
+            ): void => {
+              if (!targetOverride) return;
+              saveEditedQueuedMessage(
+                index,
+                text,
+                fileReferences,
+                attachmentPaths,
+                attachmentPromptContexts,
+                inputMode,
+                scheduledSendDraft,
+                targetOverride,
+                expected,
+              );
+            }}
+          />
+        ) : failed ? (
+          <div
+            className="flex flex-1 items-center justify-center px-4"
+            role="status"
+          >
+            <EmptyState
+              testId="workflow-assistant-unavailable"
+              title="Workflow assistant unavailable"
+              subtitle={
+                inEditView
+                  ? // A refused scope can also be missing. Main deliberately
+                    // gives both cases the same answer.
+                    'The assistant opens in the workspace that owns this workflow. Switch to that workspace and reopen it. Choose Personal for your own workflows.'
+                  : 'Reopen the workflow assistant to try again.'
+              }
+            />
+          </div>
+        ) : scopeId !== null && chatPicked ? (
+          <div className="flex flex-1 items-center justify-center px-4">
+            <EmptyState
+              title="No chat open"
+              subtitle="Choose New chat to start a conversation."
+            />
+          </div>
+        ) : null}
       </div>
     </Surface>
   );

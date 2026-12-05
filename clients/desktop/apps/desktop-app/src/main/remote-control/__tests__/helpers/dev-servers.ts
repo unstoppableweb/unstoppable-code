@@ -1,6 +1,7 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import { createInterface } from 'node:readline';
 import { z } from 'zod';
+import { isReservedLoopbackPort } from '../../../lib/loopback-listeners';
 
 /**
  * Real HTTP and WebSocket servers in a child Node process, standing in for a
@@ -140,10 +141,33 @@ process.on('disconnect', () => process.exit(0));
 /**
  * Starts the servers and waits until they listen. `args` land on the
  * child's command line, as a proxy's config path does on its own.
+ *
+ * Neither port is one the deny registry already names. The kernel picks
+ * them from its ephemeral range, which on Linux (32768-60999) holds the
+ * fixed MCP proxy port, 37645. A dev server given that number would be
+ * refused as Canopy's own (`reserved-port`) before any dial, on IPv4 or
+ * IPv6 alike, as the registry keys ports by number alone.
  */
 export async function startDevServers(
   args: readonly string[] = [],
 ): Promise<DevServers> {
+  const drawn: string[] = [];
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    const started = await spawnDevServers(args);
+    if (
+      !isReservedLoopbackPort(started.port) &&
+      (started.v6Port === null || !isReservedLoopbackPort(started.v6Port))
+    )
+      return started;
+    drawn.push(`${String(started.port)}/${String(started.v6Port)}`);
+    await started.stop();
+  }
+  throw new Error(
+    `The dev servers kept getting a reserved Canopy port (IPv4/IPv6 per attempt: ${drawn.join(', ')}).`,
+  );
+}
+
+async function spawnDevServers(args: readonly string[]): Promise<DevServers> {
   const child: ChildProcess = spawn(process.execPath, ['-e', SCRIPT, ...args], {
     env: {
       ...process.env,

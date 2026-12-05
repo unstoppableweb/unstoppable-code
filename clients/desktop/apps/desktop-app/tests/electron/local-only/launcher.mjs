@@ -281,15 +281,21 @@ export async function launchLocalOnlyApp({
   freshFirstRun = false,
 }) {
   const mainEntry = resolveMainEntry();
+  const runtimeRoot = resolveRuntimeRoot();
   seedFirstRunState(roots.data, { freshFirstRun });
   const extra = extraElectronArgs();
   const electronApp = await electron.launch({
     executablePath: electronPath,
-    // Only the working directory: buildLocalOnlyEnv drops every CANOPY_*
-    // variable, the lane root included, from the app's environment.
-    cwd: resolveRuntimeRoot(),
+    cwd: runtimeRoot,
     args: [...platformElectronArgs(roots.data), mainEntry],
-    env: buildLocalOnlyEnv({ roots, proxyUrl, noProxy, extraEnv }),
+    env: buildLocalOnlyEnv({
+      roots,
+      proxyUrl,
+      noProxy,
+      // Inherited CANOPY_* variables are stripped. Pass the same root that
+      // selected the bundle explicitly for its E2E-only addon selection.
+      extraEnv: { ...extraEnv, CANOPY_E2E_LANE_RUNTIME_ROOT: runtimeRoot },
+    }),
     // Playwright adds --no-sandbox to Linux launches unless told otherwise;
     // only a caller's explicit switch turns the sandbox off.
     chromiumSandbox: !extra.includes('--no-sandbox'),

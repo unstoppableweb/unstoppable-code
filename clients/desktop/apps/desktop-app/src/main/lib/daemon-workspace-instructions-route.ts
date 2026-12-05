@@ -19,8 +19,7 @@ import {
   getElectronDaemonFilesContext,
 } from '../canopy-runtime/electron-daemon-access';
 import { getElectronDaemonHealth } from '../canopy-runtime/electron-daemon-health';
-import { remoteBridgeOfCaller } from '../canopy-runtime/desktop-ipc-caller';
-import { LOCAL_DESKTOP_AUTHORITY_ID } from '../canopy-runtime/desktop-runtime-identity';
+import { isDaemonRoutableCaller } from '../canopy-runtime/daemon-routable-caller';
 
 /**
  * Electron main's workspace instructions read on the daemon (CAN-8801). On a
@@ -58,20 +57,6 @@ export function selectDaemonWorkspaceInstructionsRead(): boolean {
     platform !== null &&
     DAEMON_WORKSPACE_INSTRUCTIONS_READ_PLATFORMS[platform] === true &&
     !getElectronDaemonHealth().isLatched()
-  );
-}
-
-// shortcut: duplicated in #11894's route; hoist into desktop-ipc-caller.ts when both have landed.
-/** Main's own local desktop caller; never by interfaceKind, which remote devices share. */
-function isLocalDesktopCaller(
-  caller: CanopyCallerDescriptor | undefined,
-): boolean {
-  if (caller === undefined) return false;
-  // Defence in depth: the principal check below already refuses a bridge.
-  if (remoteBridgeOfCaller(caller) !== null) return false;
-  return (
-    caller.principalId === 'local-desktop-user' &&
-    caller.authorityId === LOCAL_DESKTOP_AUTHORITY_ID
   );
 }
 
@@ -155,7 +140,7 @@ export function withDaemonWorkspaceInstructionsRead(
     ...handlers,
     queries: {
       'core.workspace.instructions.get': (params, context) =>
-        isLocalDesktopCaller(context?.caller)
+        isDaemonRoutableCaller(context?.caller)
           ? readWorkspaceInstructionsInDaemon(params.workspaceId, async () =>
               inProcess(params, context),
             )

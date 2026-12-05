@@ -1,3 +1,9 @@
+import { toAppError } from '@canopy/protocol/app-errors';
+import {
+  ensureLibraryAssistantTarget,
+  selectedOwnerKey,
+  type PipelineAssistantTarget,
+} from '@/components/pipeline/pipelineAssistantScope';
 import {
   deriveWorkflowTarget,
   workflowTargetsBot,
@@ -323,8 +329,6 @@ import {
 import {
   COWORK_HOME_WORKTREE_ID,
   APP_ADVISOR_PROJECT_ID,
-  PIPELINE_EDITOR_PROJECT_ID,
-  PIPELINE_EDITOR_WORKTREE_ID,
   PLAN_EXPLORE_CHAT_PROJECT_ID,
   PLUGINS_MANAGEMENT_SECTIONS,
   WORKFLOW_EDIT_SECTIONS,
@@ -1683,7 +1687,7 @@ function isSelectableShareScope(
 }
 
 const SIGN_IN_PAGES_PRIVATE_MESSAGE =
-  'Sign-in pages are private. Complete sign-in yourself in the browser.';
+  'Login pages are private. Complete login yourself in the browser.';
 
 function validateAppAdvisorAction(action: unknown): ActionValidationResult {
   if (!isRecord(action)) {
@@ -5852,25 +5856,50 @@ async function openTrackedPlanPanelResult(
   };
 }
 
-function pipelineAssistantChatTarget(chatId?: string): {
-  projectId: string;
-  worktreeId: string;
-  chatId?: string;
-} {
-  return {
-    projectId: PIPELINE_EDITOR_PROJECT_ID,
-    worktreeId: PIPELINE_EDITOR_WORKTREE_ID,
-    ...(chatId ? { chatId } : {}),
-  };
-}
+/**
+ * Loads the Pipeline Assistant's tabs in the Library drawer's chat scope
+ * (phase 01g2), resolved for the selected owner once per action so every
+ * step of one action addresses the same scope.
+ */
+const PIPELINE_ASSISTANT_HIDDEN: AppAdvisorActionError = {
+  code: 'surface_unavailable',
+  message:
+    'Another page replaced the Pipeline Assistant before the change applied. Try again.',
+  retryable: true,
+};
+
+const PIPELINE_ASSISTANT_OWNER_CHANGED: AppAdvisorActionError = {
+  code: 'surface_unavailable',
+  message: 'The selected owner changed. Try again in the Pipeline Assistant.',
+  retryable: true,
+};
 
 async function ensurePipelineAssistantTabsLoaded(): Promise<
   | {
+      target: PipelineAssistantTarget;
+      /** The owner `target` belongs to (`selectedOwnerKey`). */
+      ownerKey: string;
       worktreeChat: WorktreeChatState;
     }
   | { error: AppAdvisorActionError }
 > {
-  const target = pipelineAssistantChatTarget();
+  const ownerKey = selectedOwnerKey();
+  let target: PipelineAssistantTarget;
+  try {
+    target = await ensureLibraryAssistantTarget();
+  } catch (error: unknown) {
+    // Another owner was selected while it resolved, or none is selected.
+    const ownerChanged = toAppError(error)?.kind === 'external';
+    return {
+      error: ownerChanged
+        ? PIPELINE_ASSISTANT_OWNER_CHANGED
+        : {
+            code: 'not_found',
+            message:
+              'The Pipeline Assistant chat is not available for this owner.',
+          },
+    };
+  }
   const key = worktreeKey(target.projectId, target.worktreeId);
   if (!useChatStore.getState().worktreeChats[key]) {
     let pluginSelections;
@@ -5898,7 +5927,7 @@ async function ensurePipelineAssistantTabsLoaded(): Promise<
       },
     };
   }
-  return { worktreeChat };
+  return { target, ownerKey, worktreeChat };
 }
 
 async function resolvePipelineAssistantChatHistoryTarget(action: {
@@ -5906,17 +5935,52 @@ async function resolvePipelineAssistantChatHistoryTarget(action: {
 }): Promise<ChatHistoryTarget | { error: AppAdvisorActionError }> {
   const loaded = await ensurePipelineAssistantTabsLoaded();
   if ('error' in loaded) return loaded;
-  return resolveChatHistoryTarget(pipelineAssistantChatTarget(action.chatId));
+  return resolveChatHistoryTarget({
+    ...loaded.target,
+    ...(action.chatId ? { chatId: action.chatId } : {}),
+  });
 }
 
-async function openPipelineAssistantSurface(): Promise<void> {
-  useNavigationStore.getState().navigate('workflows-library');
+/**
+ * Shows the Library drawer, or says why it can't: an open workflow's edit
+ * view hides it (phase 01g2), so that view is left first through its
+ * unsaved-changes guard, and a guard still waiting on the person refuses.
+ */
+async function openPipelineAssistantSurface(
+  ownerKey: string,
+): Promise<AppAdvisorActionError | null> {
+  const navigation = useNavigationStore.getState();
+  // Only a workflow's edit view hides the drawer; an automation's keeps it.
+  if (navigation.workflowEdit?.kind === 'pipeline') {
+    navigation.returnToSectionRoot('workflows-library');
+    if (useNavigationStore.getState().workflowEdit?.kind === 'pipeline') {
+      return {
+        code: 'surface_unavailable',
+        message:
+          'An open workflow hides the Pipeline Assistant. Save or discard its changes, then try again.',
+        retryable: true,
+      };
+    }
+  } else {
+    navigation.navigate('workflows-library');
+  }
   requestPipelineAssistantOpen();
   await window.api
     .savePreferences({ pipelineChatPanelVisible: true })
     .catch(() => {
       // The immediate renderer event still opens the drawer for this session.
     });
+  // The drawer now shows the owner selected after that wait: a target
+  // resolved for another owner is never switched to or sent to there.
+  if (selectedOwnerKey() !== ownerKey) return PIPELINE_ASSISTANT_OWNER_CHANGED;
+  // Nor is a Library chat acted on once a workflow opened over the drawer.
+  const shown = useNavigationStore.getState();
+  if (
+    shown.activePage !== 'workflows-library' ||
+    shown.workflowEdit?.kind === 'pipeline'
+  )
+    return PIPELINE_ASSISTANT_HIDDEN;
+  return null;
 }
 
 async function createPipelineAssistantChatTabResult(
@@ -5931,12 +5995,11 @@ async function createPipelineAssistantChatTabResult(
 }> {
   const loaded = await ensurePipelineAssistantTabsLoaded();
   if ('error' in loaded) return { ok: false, error: loaded.error };
-  await openPipelineAssistantSurface();
-  useChatStore.getState().createTab(pipelineAssistantChatTarget());
-  const key = worktreeKey(
-    PIPELINE_EDITOR_PROJECT_ID,
-    PIPELINE_EDITOR_WORKTREE_ID,
-  );
+  const { target } = loaded;
+  const hidden = await openPipelineAssistantSurface(loaded.ownerKey);
+  if (hidden) return { ok: false, error: hidden };
+  useChatStore.getState().createTab(target);
+  const key = worktreeKey(target.projectId, target.worktreeId);
   const worktreeChat = useChatStore.getState().worktreeChats[key];
   const chatId = worktreeChat?.activeTabId;
   const createdTab = chatId
@@ -5953,28 +6016,22 @@ async function createPipelineAssistantChatTabResult(
   }
   const initialMessage = action.initialMessage?.trim();
   if (initialMessage) {
-    await useChatStore.getState().sendMessage(
-      initialMessage,
-      undefined,
-      {
-        projectId: PIPELINE_EDITOR_PROJECT_ID,
-        worktreeId: PIPELINE_EDITOR_WORKTREE_ID,
-        chatId,
-      },
-      undefined,
-      { throwOnDispatchFailure: true },
-    );
+    await useChatStore
+      .getState()
+      .sendMessage(
+        initialMessage,
+        undefined,
+        { ...target, chatId },
+        undefined,
+        { throwOnDispatchFailure: true },
+      );
   }
   return {
     ok: true,
     result: {
       chatId,
       tabs: worktreeChat
-        ? worktreeTabsResult(
-            PIPELINE_EDITOR_PROJECT_ID,
-            PIPELINE_EDITOR_WORKTREE_ID,
-            worktreeChat,
-          )
+        ? worktreeTabsResult(target.projectId, target.worktreeId, worktreeChat)
         : null,
     },
   };
@@ -6004,23 +6061,19 @@ async function pipelineAssistantChatSwitchTabResult(
       },
     };
   }
-  await openPipelineAssistantSurface();
-  useChatStore
-    .getState()
-    .switchTab(action.tabId, pipelineAssistantChatTarget());
+  const { target } = loaded;
+  const hidden = await openPipelineAssistantSurface(loaded.ownerKey);
+  if (hidden) return { ok: false, error: hidden };
+  useChatStore.getState().switchTab(action.tabId, target);
   const updated =
     useChatStore.getState().worktreeChats[
-      worktreeKey(PIPELINE_EDITOR_PROJECT_ID, PIPELINE_EDITOR_WORKTREE_ID)
+      worktreeKey(target.projectId, target.worktreeId)
     ] ?? loaded.worktreeChat;
   return {
     ok: true,
     result: {
       activeTabId: action.tabId,
-      tabs: worktreeTabsResult(
-        PIPELINE_EDITOR_PROJECT_ID,
-        PIPELINE_EDITOR_WORKTREE_ID,
-        updated,
-      ),
+      tabs: worktreeTabsResult(target.projectId, target.worktreeId, updated),
     },
   };
 }
@@ -6035,23 +6088,26 @@ async function sendPipelineAssistantChatMessageResult(
   result?: AppAdvisorJson;
   error?: AppAdvisorActionError;
 }> {
-  const target = await resolvePipelineAssistantChatHistoryTarget(action);
+  const loaded = await ensurePipelineAssistantTabsLoaded();
+  if ('error' in loaded) return { ok: false, error: loaded.error };
+  const target = await resolveChatHistoryTarget({
+    ...loaded.target,
+    chatId: action.chatId,
+  });
   if ('error' in target) return { ok: false, error: target.error };
-  await openPipelineAssistantSurface();
-  useChatStore
+  const hidden = await openPipelineAssistantSurface(loaded.ownerKey);
+  if (hidden) return { ok: false, error: hidden };
+  const scope = { projectId: target.projectId, worktreeId: target.worktreeId };
+  useChatStore.getState().switchTab(action.chatId, scope);
+  await useChatStore
     .getState()
-    .switchTab(action.chatId, pipelineAssistantChatTarget());
-  await useChatStore.getState().sendMessage(
-    action.text,
-    undefined,
-    {
-      projectId: PIPELINE_EDITOR_PROJECT_ID,
-      worktreeId: PIPELINE_EDITOR_WORKTREE_ID,
-      chatId: action.chatId,
-    },
-    undefined,
-    { throwOnDispatchFailure: true },
-  );
+    .sendMessage(
+      action.text,
+      undefined,
+      { ...scope, chatId: action.chatId },
+      undefined,
+      { throwOnDispatchFailure: true },
+    );
   return {
     ok: true,
     result: {
@@ -12867,7 +12923,7 @@ async function routeAction(
           ok: false,
           error: {
             code: 'surface_unavailable',
-            message: `Sign in to a non-guest ${brandText.appName} Cloud account before importing a session.`,
+            message: `Log in to a non-guest ${brandText.appName} Cloud account before importing a session.`,
           },
         };
       }
@@ -13965,6 +14021,12 @@ async function routeAction(
             pipelineId: action.pipelineId,
             cwd,
             filePath: pipeline.filePath,
+            // Its checkout, so its assistant has the project workflow's own
+            // chats, as the Library's link does (phase 01g2).
+            worktree: {
+              projectId: action.projectId,
+              worktreeId: action.worktreeId,
+            },
           },
           editOptions,
         );

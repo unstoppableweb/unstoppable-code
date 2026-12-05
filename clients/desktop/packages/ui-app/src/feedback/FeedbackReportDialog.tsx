@@ -683,7 +683,7 @@ export function FeedbackReportDialog({
       attachments={
         showAttachments ? (
           <Surface
-            variant="group"
+            variant="subtle"
             padding="compact"
             gap="group"
             data-testid="feedback-modal-attachments"

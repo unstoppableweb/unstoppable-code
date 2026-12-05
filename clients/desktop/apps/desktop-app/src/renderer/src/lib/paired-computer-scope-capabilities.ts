@@ -47,12 +47,15 @@ export const PAIRED_TOKENED_DELIVERY_ROW_ACTIONS: ReadonlySet<ChatInputDeliveryA
  * - `planReview`: with `send`, Approve on the chat's plan card (CAN-8569)
  * - `planRevise`: Approve and Revise on a Codex plan's card, whose revision
  *   that computer then holds to a new proposal (CAN-8901)
+ * - `planAntigravity`: Approve on an Antigravity plan's card, whose approval
+ *   that computer's plan write takes (CAN-8904)
  * - `answerApprovals`: Allow once, Deny and Deny and stop on its tool
  *   approvals, and Deny on its secret approvals (CAN-8566)
  * - `answerQuestions`: answers to its questions, except secret ones
  *   (CAN-8566)
  * - `createChat`: New chat, from `+` and ⌘/Ctrl+T (CAN-8567)
  * - `queue`: a queued row's Cancel, Steer and move (CAN-8532)
+ * - `queueEdit`: a queued row's Edit (CAN-8586)
  * - `activityReads`: its task's live background tasks, read only (CAN-7777)
  * - `deliveryActions`: a delivery row's Resend and editor (CAN-8532)
  * - `deliveryEditTokens`: with it, the editor's session token and autosave
@@ -67,12 +70,14 @@ export const PAIRED_COMPOSER_CAPABILITIES = [
   'pluginCatalog',
   'planReview',
   'planRevise',
+  'planAntigravity',
   'answerApprovals',
   'answerQuestions',
   'createChat',
   'queue',
   'activityReads',
   'deliveryActions',
+  'queueEdit',
   'deliveryEditTokens',
 ] as const;
 
@@ -136,10 +141,11 @@ const PAIRED_ACTIVITY_SECTION_IDS: readonly string[] = [
  *   Skip stays off: that computer serves no dismissal
  * - New chat (`createChat`, CAN-8567), created by that computer
  * - A queued row's Cancel, Steer and move (`queue`, CAN-8532)
+ * - A queued row's Edit (`queueEdit`, CAN-8586)
  *
  * Deferred (explicitly `false` so UI hides them rather than calling local IPC):
  * - Renaming and closing chat tabs: that computer renames and archives them
- * - A queued row's Edit and Run now (`CAN-8586`)
+ * - A queued row's Run now (`CAN-8586`)
  * - Approval-mode settings (`CAN-8345` B2)
  * - Session approval rules (`CAN-8629`), skipping questions and secret entry
  * - Plan mode (`CAN-8360`), attachments, file mentions, files, terminal, browser, etc.
@@ -167,6 +173,7 @@ function buildPairedComputerScopeCapabilities(
       planMode: false,
       planReview: options.send === true && options.planReview === true,
       revisionRequiresProposal: options.planRevise === true,
+      antigravityPlanApproval: options.planAntigravity === true,
       deferredCapabilities: false,
       independentFork: false,
       interruptedTurnResume: false,
@@ -188,7 +195,8 @@ function buildPairedComputerScopeCapabilities(
     chatRootTabLifecycle: false,
     chatPluginSelections:
       options.settings === true && options.pluginCatalog === true,
-    chatQueueEdits: false,
+    chatQueueEdits: options.queueEdit === true,
+    chatQueueRunNow: false,
     chatQueueCancel: options.queue === true,
     chatQueueSteerAndMove: options.queue === true,
     chatDeliveryActions: options.deliveryActions === true,
@@ -261,10 +269,12 @@ export function localComposerPluginControls(chat: {
  * The plan sources a paired chat's card always approves (CAN-8569). A Codex
  * plan joins them where that computer holds a revision to a new proposal
  * (`planRevise`, CAN-8901); otherwise a revision sent from here could be
- * answered in prose and the old plan approved. An OpenCode plan approves
- * through an atomic send this window doesn't make (CAN-8661). Cursor stays
- * read-only, as desktop doesn't approve it locally either, and Antigravity
- * waits for the shared approval to take it (CAN-8904).
+ * answered in prose and the old plan approved. An Antigravity plan joins
+ * them where that computer's plan write takes it (`planAntigravity`,
+ * CAN-8904); it has no proposal mode, as every plan-mode reply but a bare
+ * question is a new proposal. An OpenCode plan approves through an atomic
+ * send this window doesn't make (CAN-8661). Cursor stays read-only, as
+ * desktop doesn't implement it locally either (CAN-8962).
  */
 const PAIRED_APPROVAL_SOURCES: ReadonlySet<string> = new Set([
   'claude',
@@ -311,8 +321,9 @@ function pairedApprovalFits(tab: Partial<PersistedChatTab>): boolean {
  * The paired chat's waiting plan, on its card (CAN-8569). Without
  * `planReview` the card says where to approve and takes no answer: a host
  * that doesn't announce it fails closed, and so does any plan but Claude's
- * or Ollama's (`PAIRED_APPROVAL_SOURCES`), or Codex's where that computer
- * announces `planRevise`. Open
+ * or Ollama's (`PAIRED_APPROVAL_SOURCES`), Codex's where that computer
+ * announces `planRevise`, or Antigravity's where it announces
+ * `planAntigravity`. Open
  * plan reads this computer's plans, so a paired chat never offers it. While
  * a turn runs there (a revision) the card is hidden, so Stop stays. Approve
  * also needs what that computer's Remote Control projection needs
@@ -325,6 +336,8 @@ export function pairedPlanCard(chat: {
   readonly planReview: boolean;
   /** That computer holds a revision to a new proposal (`planRevise`). */
   readonly revisionRequiresProposal?: boolean;
+  /** That computer's plan write takes an Antigravity plan (`planAntigravity`). */
+  readonly antigravityPlanApproval?: boolean;
   readonly source: string | undefined;
   readonly tab: Partial<PersistedChatTab> | null | undefined;
   readonly turnActive?: boolean;
@@ -343,7 +356,9 @@ export function pairedPlanCard(chat: {
     // implementation sent after the approval.
     chat.queuedInput !== true &&
     (PAIRED_APPROVAL_SOURCES.has(chat.source ?? '') ||
-      (chat.source === 'codex' && chat.revisionRequiresProposal === true)) &&
+      (chat.source === 'codex' && chat.revisionRequiresProposal === true) ||
+      (chat.source === 'antigravity' &&
+        chat.antigravityPlanApproval === true)) &&
     chat.tab?.planMode === true &&
     // That computer refuses to implement in a chat now running on Cursor
     // (CAN-8704), so an approval there would lose the review.

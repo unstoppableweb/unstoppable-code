@@ -162,7 +162,8 @@ export function PanelSection({
       }
       return (
         <Surface
-          variant={showBodyWithActionCard ? 'attached-action-card' : 'section'}
+          variant={showBodyWithActionCard ? 'elevated' : 'section'}
+          className={showBodyWithActionCard ? 'overflow-hidden' : undefined}
           data-testid="action-card-container"
         >
           <div className="w-full" data-testid="body-only-section-action-card">

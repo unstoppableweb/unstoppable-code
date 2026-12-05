@@ -1,5 +1,8 @@
 import { gatewayHostname } from '@canopy/protocol/model-gateway/discovery';
-import { orderGatewayModelsForDefault } from '@canopy/protocol/model-gateway/presets';
+import {
+  orderGatewayModelsForDefault,
+  type AiGatewayKind,
+} from '@canopy/protocol/model-gateway/presets';
 import type { WorkOwner } from '@canopy/protocol/llm-gateway';
 import type { ModelGatewayModel } from '@canopy/protocol/canopy-server';
 import type { PersonalAiGatewayConfig } from '@canopy/protocol/model-gateway';
@@ -18,6 +21,8 @@ export interface OrganizationModelGateway {
   organizationName: string;
   displayName?: string;
   baseUrl: string;
+  /** The preset a custom URL belongs to, which picks discovery and adapter. */
+  gatewayKind?: AiGatewayKind;
   enforced: boolean;
   promptCachePassthrough: boolean;
   models: readonly ModelGatewayModel[];
@@ -75,6 +80,7 @@ export function accountUsesDeviceModelGateway(
 /** Project a device gateway config like the hosted account response does. */
 export function localModelGatewayProjection(
   config: PersonalAiGatewayConfig | null | undefined,
+  gatewayKind?: AiGatewayKind | null,
 ): PersonalModelGatewayProjection | null {
   const organizationId = normalizeUuid(config?.organizationId);
   if (!config?.enabled || !config.baseUrl || !organizationId) return null;
@@ -85,6 +91,7 @@ export function localModelGatewayProjection(
     models: config.models,
     enforced: config.onlyThisGateway,
     promptCachePassthrough: config.promptCachePassthrough,
+    ...(gatewayKind ? { gatewayKind } : {}),
     ...(config.displayName ? { displayName: config.displayName } : {}),
   };
 }
@@ -153,10 +160,12 @@ export function resolveModelGatewayIndex(
       (policy) => policy.kind === 'model-gateway',
     );
     const previous = byOrganization.get(organizationId);
+    const gatewayKind = gateway ? gateway.gatewayKind : previous?.gatewayKind;
     byOrganization.set(organizationId, {
       organizationName: gateway?.displayName ?? setting.organizationName,
       displayName: gateway?.displayName,
       baseUrl: gateway?.baseUrl ?? previous?.baseUrl ?? '',
+      ...(gatewayKind ? { gatewayKind } : {}),
       enforced: gateway?.enforced ?? previous?.enforced ?? false,
       promptCachePassthrough:
         gateway?.promptCachePassthrough ??
@@ -185,6 +194,9 @@ export function resolveModelGatewayIndex(
         personalGateway.displayName ?? gatewayHostname(personalGateway.baseUrl),
       displayName: personalGateway.displayName,
       baseUrl: personalGateway.baseUrl,
+      ...(personalGateway.gatewayKind
+        ? { gatewayKind: personalGateway.gatewayKind }
+        : {}),
       models: personalGateway.models,
       enforced: personalGateway.enforced,
       promptCachePassthrough: personalGateway.promptCachePassthrough,
@@ -308,6 +320,7 @@ export function listPersonalGatewayDefaultModels(
   const ordered: string[] = [];
   for (const saved of orderGatewayModelsForDefault(
     gateway.baseUrl,
+    gateway.gatewayKind,
     gateway.models,
   )) {
     const model = routable.find(

@@ -366,7 +366,8 @@ function LeadingPriorityCard(): JSX.Element {
   return (
     <Surface
       data-testid="leading-priority-list"
-      variant="inset"
+      variant="sunken"
+      corner="8"
       gap="item"
       padding="default"
     >
@@ -418,7 +419,7 @@ function LeadingPriorityCard(): JSX.Element {
                     <SortablePriorityRow key={id} id={id}>
                       <Surface
                         variant="dashed"
-                        size="small"
+                        corner="8"
                         className="cursor-default"
                         data-testid="priority-not-promoted-divider"
                       >
@@ -506,7 +507,8 @@ export function WorktreeStateGalleryPage(): JSX.Element {
 
           <Surface
             data-testid="state-color-legend"
-            variant="inset"
+            variant="sunken"
+            corner="8"
             gap="item"
             padding="default"
           >
@@ -537,7 +539,8 @@ export function WorktreeStateGalleryPage(): JSX.Element {
             <Surface
               key={section.title}
               data-testid={`gallery-section-${sectionSlug(section.title)}`}
-              variant="inset"
+              variant="sunken"
+              corner="8"
               gap="item"
               padding="default"
             >

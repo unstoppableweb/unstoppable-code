@@ -183,7 +183,7 @@ export function CanopyCloudAccountSection({
   } else if (!accountUnreadable && mode === 'oauth') {
     let oauthStatus: ReactNode;
     if (oauthPending) {
-      oauthStatus = <>Waiting for browser sign-in&hellip;</>;
+      oauthStatus = <>Waiting for browser login&hellip;</>;
     } else if (disconnecting) {
       oauthStatus = <>Disconnecting&hellip;</>;
     } else if (oauthConnected && accountInfo && !errorMessage) {
@@ -191,7 +191,7 @@ export function CanopyCloudAccountSection({
     } else if (errorMessage) {
       oauthStatus = <StatusLabel>{errorMessage}</StatusLabel>;
     } else {
-      oauthStatus = `Sign in through your browser to connect your ${cloudName} account.`;
+      oauthStatus = `Log in through your browser to connect your ${cloudName} account.`;
     }
     statusLine = (
       <span data-testid="settings-account-canopy-cloud-oauth">
@@ -246,18 +246,18 @@ export function CanopyCloudAccountSection({
   if (switchAccountIdle && guestAccount) {
     // A guest credential never counts as connected (neither OAuth nor an API
     // key), so the guest line does not wait for `connected`.
-    switchAccountHint = `You're using ${cloudName} as a guest. Sign in to keep your work.`;
+    switchAccountHint = `You're using ${cloudName} as a guest. Log in to keep your work.`;
   } else if (switchAccountIdle && connected) {
     switchAccountHint = signedIn
-      ? 'Sign in on this computer with a different account.'
-      : 'Sign in again to see your account and organizations.';
+      ? 'Log in on this computer with a different account.'
+      : 'Log in again to see your account and organizations.';
   }
   const label: ReactNode = switchAccount ? (
     signedIn ? (
       'Switch account'
     ) : sessionEnded ? (
       // The row's button already says Sign in: the title says what happened.
-      'Your sign-in ended'
+      'Your login ended'
     ) : guestAccount ? (
       'Guest account'
     ) : (
@@ -306,10 +306,10 @@ export function CanopyCloudAccountSection({
         <EmptyState
           testId="settings-account-signed-out"
           art={PersonIcon}
-          title={`Sign in to ${cloudName}`}
+          title={`Log in to ${cloudName}`}
           subtitle={
             oauthPending
-              ? 'Finish signing in in your browser.'
+              ? 'Finish logging in in your browser.'
               : 'Sync your work, share it with your team, and manage your account and organizations.'
           }
           action={
@@ -343,7 +343,7 @@ export function CanopyCloudAccountSection({
                       disabled={busy}
                       data-testid="settings-account-canopy-cloud-oauth-login"
                     >
-                      Sign in
+                      Log in
                     </Button>
                     <Button
                       size="compact"
@@ -424,7 +424,7 @@ export function CanopyCloudAccountSection({
                   ? 'Waiting for browser…'
                   : oauthConnected && (!switchAccount || signedIn)
                     ? 'Change account'
-                    : 'Sign in'}
+                    : 'Log in'}
               </Button>
             </>
           ) : apiKeyActive ? (
@@ -436,7 +436,7 @@ export function CanopyCloudAccountSection({
               disabled={busy}
               data-testid="settings-account-canopy-cloud-mode-oauth"
             >
-              Back to sign in
+              Back to log in
             </Button>
           ) : null
         }

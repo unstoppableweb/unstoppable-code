@@ -9,6 +9,7 @@ import type { AppAdvisorActionResponse } from '@canopy/desktop-shared/types';
 import { executeDesktopAgentActionTool } from '../agent-actions/desktop-surface';
 import { dispatchDesktopEditorSetupReview } from '../agent-actions/desktop-editor-setup-port';
 import { dispatchDesktopCloudChats } from '../agent-actions/desktop-cloud-chats-port';
+import { dispatchDesktopConversation } from '../agent-actions/desktop-conversation-port';
 import { dispatchDesktopSlackThread } from '../agent-actions/desktop-slack-thread-port';
 import { dispatchDesktopScriptPreferences } from '../agent-actions/desktop-script-preferences-port';
 import { getActiveDesktopRuntimeIfAccepting } from '../canopy-runtime/desktop-runtime';
@@ -339,6 +340,17 @@ export async function routeAppAdvisorAction(
         isError: response.ok !== true,
         ...(toolImageDataUrl ? { imageDataUrl: toolImageDataUrl } : {}),
       };
+    }
+    if (action.type === 'conversation.read') {
+      // CAN-9004: the tab and its channel come from the turn, never the model.
+      const destination = runtime.watcherDestination;
+      const response = await dispatchDesktopConversation(action, {
+        requestId,
+        worktreeId: destination.worktreeId,
+        chatId: destination.chatId,
+        ...(signal ? { signal } : {}),
+      });
+      return { text: jsonText(response), isError: response.ok !== true };
     }
     if (presentation) {
       const presented = appAdvisorActionSchema.safeParse(action);

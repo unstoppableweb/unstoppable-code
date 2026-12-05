@@ -16,10 +16,12 @@ import {
 import { validateId } from '../lib/validation';
 import { isWorkEntryWorkspace } from '../lib/workspace-registry';
 import { listAttachmentsForProject } from '../services/workspace-items-service';
+import { getWorkflowAttachmentStore } from '../pipeline-editor/workflow-attachments';
 import {
   attachmentHostPath,
   createAttachmentImportCall,
   runAttachmentImportCall,
+  workflowAttachmentScopeId,
   type AttachmentImportInput,
 } from './core-workspace-items-adapter';
 import type { DesktopCanopyDispatcher } from './desktop-runtime';
@@ -51,12 +53,29 @@ export function workspaceItemsChannelScope(
   };
 }
 
-function toLegacyAttachment(
+/**
+ * A workflow assistant scope's item title is its opaque blob name; the legacy
+ * payload shows the sealed original file name, opened in memory only.
+ */
+async function legacyFilename(
   scope: CoreWorkspaceItemScope,
   item: CoreWorkspaceItem,
-): WorkspaceAttachmentItem {
+): Promise<string> {
+  const workflowScopeId = workflowAttachmentScopeId(scope);
+  if (workflowScopeId === null) return item.title;
+  const metadata = await getWorkflowAttachmentStore().readMetadata(
+    workflowScopeId,
+    item.title,
+  );
+  return metadata?.originalFilename ?? item.title;
+}
+
+async function toLegacyAttachment(
+  scope: CoreWorkspaceItemScope,
+  item: CoreWorkspaceItem,
+): Promise<WorkspaceAttachmentItem> {
   return {
-    filename: item.title,
+    filename: await legacyFilename(scope, item),
     absolutePath: attachmentHostPath(scope, item.title),
     sizeBytes: item.sizeBytes ?? 0,
     createdAt: item.createdAt,
@@ -125,7 +144,7 @@ export async function importAttachmentsForIpc(
     );
     for (const [index, outcome] of outcomes.entries()) {
       if (outcome.status === 'imported')
-        imported.push(toLegacyAttachment(scope, outcome.item));
+        imported.push(await toLegacyAttachment(scope, outcome.item));
       else if (outcome.status === 'failed') {
         const cause = call.failures.get(handles[index]);
         throw cause instanceof Error ? cause : new Error(outcome.error.message);
@@ -178,7 +197,7 @@ export async function listAttachmentsForIpc(
     for (const item of page.items) {
       if (seen.has(item.itemId)) continue;
       seen.add(item.itemId);
-      attachments.push(toLegacyAttachment(scope, item));
+      attachments.push(await toLegacyAttachment(scope, item));
     }
     cursor = page.nextCursor;
   } while (cursor !== null);

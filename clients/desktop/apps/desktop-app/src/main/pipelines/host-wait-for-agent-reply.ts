@@ -38,6 +38,8 @@ import {
   PERSONAL_WORKSPACE_CONTEXT,
   type WorkspaceContext,
 } from '@canopy/protocol/workspace-context';
+import { BOT_PRIMARY_SCOPE_ID } from '@canopy/protocol/chat-targets';
+import { automationPrimaryTabForStep } from '../automations/automation-primary-tab';
 import { writeFileAtomically } from '../lib/atomic-file';
 import { ADVISOR_ACCESS_DISABLED } from '../lib/app-advisor-project-agent-access';
 import type { ProjectDiscoveryCaller } from '../project-discovery';
@@ -80,6 +82,8 @@ export interface WaitForAgentReplyHostDeps {
   wait?: typeof waitForAgentReplyTurn;
   /** Pause between reads while the transcript catches up. Default 1 s. */
   readRetryMs?: number;
+  /** Injected in tests; defaults to the automation's Primary tab rule (CAN-9022). */
+  primaryTab?: typeof automationPrimaryTabForStep;
 }
 
 const BINDING_FILE = 'binding.json';
@@ -359,11 +363,19 @@ export async function runWaitForAgentReplyHostAction(
   );
 
   try {
+    // CAN-9022: a run waits in the Primary scope only on its automation's
+    // own tab there; any other `home` chat is refused as before.
+    const primaryTab =
+      chat.kind === 'bot' && chat.taskId === BOT_PRIMARY_SCOPE_ID
+        ? await (deps.primaryTab ?? automationPrimaryTabForStep)(caller)
+        : null;
     const { target } = await resolveTask(
       chat.kind === 'project'
         ? { kind: 'project', projectId: chat.projectId, taskId: chat.taskId }
         : { kind: 'bot', botId: chat.botId, taskId: chat.taskId },
       caller,
+      undefined,
+      primaryTab?.kind === 'reuse' && primaryTab.chatId === chat.chatId,
     );
     await deps.assertTargetOwner(caller, target);
     signal.throwIfAborted();

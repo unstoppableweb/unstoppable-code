@@ -12,6 +12,8 @@ import { observeMissingWindowSends } from '../../lib/window-send';
 export interface MainWindowPushSource {
   subscribe(
     listener: (channel: string, args: ReadonlyArray<unknown>) => void,
+    /** Whether the listener forwards `terminal:output` (CAN-9033). */
+    options: { terminalOutput: boolean },
   ): () => void;
 }
 
@@ -107,39 +109,42 @@ function isMirroredPush(
   return isMirrored(channel) && !isBotMemoryChanged(channel, args);
 }
 
-/** Push sources with at least one listening remote session. */
-let listeningSources = 0;
-const listeningChanged = new Set<() => void>();
+/** Listeners that forward `terminal:output` to a remote session. */
+let terminalOutputListeners = 0;
+const terminalOutputListeningChanged = new Set<() => void>();
 
 /**
- * Whether a remote session hears this computer's app window, so main must
- * produce what it sends there, daemon terminal output included (CAN-8072).
+ * Whether a remote session hears this computer's app window's terminal
+ * output, so main must read every daemon terminal's bytes (CAN-8072). Only a
+ * classic session does: a one-window session never gets `terminal:output`,
+ * so it must not keep main reading them (CAN-9033).
  */
-export function remoteSessionsListening(): boolean {
-  return listeningSources > 0;
+export function terminalOutputListening(): boolean {
+  return terminalOutputListeners > 0;
 }
 
-/** Calls `listener` when {@link remoteSessionsListening} changes; returns its removal. */
-export function onRemoteSessionsListeningChanged(
+/** Calls `listener` when {@link terminalOutputListening} changes; returns its removal. */
+export function onTerminalOutputListeningChanged(
   listener: () => void,
 ): () => void {
-  listeningChanged.add(listener);
+  terminalOutputListeningChanged.add(listener);
   return (): void => {
-    listeningChanged.delete(listener);
+    terminalOutputListeningChanged.delete(listener);
   };
 }
 
-function countListening(delta: 1 | -1): void {
-  const was = listeningSources > 0;
-  listeningSources += delta;
-  if (was === listeningSources > 0) return;
-  for (const listener of Array.from(listeningChanged)) listener();
+function countTerminalOutputListener(delta: 1 | -1): void {
+  const was = terminalOutputListeners > 0;
+  terminalOutputListeners += delta;
+  if (was === terminalOutputListeners > 0) return;
+  for (const listener of Array.from(terminalOutputListeningChanged)) listener();
 }
 
 export function createMainWindowPushSource(
   getMainWebContents: () => object | null,
 ): MainWindowPushSource {
-  const listeners = new Set<
+  const listeners = new Map<
+    object,
     (channel: string, args: ReadonlyArray<unknown>) => void
   >();
   let stopObserving: (() => void) | null = null;
@@ -152,7 +157,8 @@ export function createMainWindowPushSource(
     if (!isMirroredPush(channel, args) || target !== getMainWebContents()) {
       return;
     }
-    for (const listener of Array.from(listeners)) listener(channel, args);
+    for (const listener of Array.from(listeners.values()))
+      listener(channel, args);
   };
 
   // While the app window is closed (macOS keeps the app running), main's
@@ -161,12 +167,15 @@ export function createMainWindowPushSource(
   // for another window and are not mirrored.
   const observeMissing = (channel: string, args: readonly unknown[]): void => {
     if (!isMirroredPush(channel, args) || getMainWebContents() !== null) return;
-    for (const listener of Array.from(listeners)) listener(channel, args);
+    for (const listener of Array.from(listeners.values()))
+      listener(channel, args);
   };
 
   return {
-    subscribe(listener) {
-      listeners.add(listener);
+    subscribe(listener, { terminalOutput }) {
+      const subscription = {};
+      listeners.set(subscription, listener);
+      if (terminalOutput) countTerminalOutputListener(1);
       if (stopObserving === null) {
         const stopSends = observeWebContentsSends(observe);
         const stopMissing = observeMissingWindowSends(observeMissing);
@@ -174,14 +183,13 @@ export function createMainWindowPushSource(
           stopSends();
           stopMissing();
         };
-        countListening(1);
       }
       return (): void => {
-        listeners.delete(listener);
+        if (!listeners.delete(subscription)) return;
+        if (terminalOutput) countTerminalOutputListener(-1);
         if (listeners.size === 0 && stopObserving !== null) {
           stopObserving();
           stopObserving = null;
-          countListening(-1);
         }
       };
     },

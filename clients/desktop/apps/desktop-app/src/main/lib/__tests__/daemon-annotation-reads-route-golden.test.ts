@@ -59,6 +59,7 @@ import {
 } from '@canopy/desktop-shared/types';
 import { STANDALONE_CHAT_PROJECT_ID } from '@canopy/protocol/chat-targets';
 import type { CoreAnnotationAdapter } from '../../canopy-runtime/core-annotation-adapter';
+import { agentActionCaller } from '../../agent-actions/desktop-environment-port';
 import { remoteBridgeCaller } from '../../canopy-runtime/desktop-ipc-caller';
 import { LOCAL_DESKTOP_AUTHORITY_ID } from '../../canopy-runtime/desktop-runtime-identity';
 import { markUnreachable } from '../../canopy-runtime/electron-daemon-connection';
@@ -341,6 +342,31 @@ const LOCAL_CALLER = {
   interfaceKind: 'desktop',
   grants: ['core.annotation.read'],
 } as const;
+/** The renderer relay's caller for the main window, as the relay dispatches it. */
+const RELAY_MAIN = {
+  ...LOCAL_CALLER,
+  principalId: 'local-desktop-renderer:main',
+  clientInstanceId: 'renderer-relay:00000000-0000-4000-8000-000000000003',
+} as const;
+
+function annotationReads(): {
+  readonly inProcess: Record<string, jest.Mock>;
+  readonly routed: ReturnType<typeof withDaemonAnnotationReads>;
+} {
+  const inProcess = {
+    'core.annotation.document.get': jest.fn(() => Promise.resolve('doc')),
+    'core.annotation.thread.get': jest.fn(() => Promise.resolve('thread')),
+    'core.annotation.thread.list': jest.fn(() => Promise.resolve('list')),
+  };
+  const routed = withDaemonAnnotationReads(
+    {
+      queries: inProcess,
+      instructions: {},
+    } as unknown as CoreAnnotationAdapter,
+    mainRoots,
+  );
+  return { inProcess, routed };
+}
 
 it.each([
   [
@@ -365,6 +391,33 @@ it.each([
   [
     'the local principal on another authority',
     { caller: { ...LOCAL_CALLER, authorityId: 'another-authority' } },
+  ],
+  [
+    'an agent action',
+    {
+      caller: agentActionCaller(
+        { scope: { chatId: 'chat-1' } } as Parameters<
+          typeof agentActionCaller
+        >[0],
+        ['core.annotation.read'],
+      ),
+    },
+  ],
+  [
+    'a window client on another interface',
+    { caller: { ...LOCAL_CALLER, interfaceKind: 'mcp' } },
+  ],
+  [
+    'a non-window client of the local principal',
+    { caller: { ...LOCAL_CALLER, clientInstanceId: 'electron-main:other' } },
+  ],
+  [
+    'a relay surface of no main window',
+    { caller: { ...RELAY_MAIN, principalId: 'local-desktop-renderer:other' } },
+  ],
+  [
+    "the relay's main surface on a window client id",
+    { caller: { ...RELAY_MAIN, clientInstanceId: 'electron-web-contents:3' } },
   ],
   ['a context without a caller', {}],
 ])(
@@ -412,6 +465,29 @@ it.each([
     );
     expect(mockFilesContext).not.toHaveBeenCalled();
     expect(mockGet).not.toHaveBeenCalled();
+  },
+);
+
+it.each([
+  ["the main window's relay", RELAY_MAIN],
+  [
+    "the App Advisor window's relay",
+    { ...RELAY_MAIN, principalId: 'local-desktop-renderer:app-advisor' },
+  ],
+])(
+  'reads the annotation thread list of %s on the daemon',
+  async (_label, caller) => {
+    const { inProcess, routed } = annotationReads();
+    const daemon = session(() => Promise.resolve(ON_DAEMON));
+    mockGet.mockResolvedValue({ client: daemon.client });
+
+    await routed.queries['core.annotation.thread.list']({ scope: SCOPE }, {
+      caller,
+    } as unknown as CanopyHandlerContext);
+    expect(daemon.query.mock.calls).toEqual([
+      ['core.annotation.thread.list', { scope: SCOPE }],
+    ]);
+    expect(inProcess['core.annotation.thread.list']).not.toHaveBeenCalled();
   },
 );
 

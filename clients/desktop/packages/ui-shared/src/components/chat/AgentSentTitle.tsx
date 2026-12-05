@@ -3,12 +3,17 @@
 import {
   AGENT_SENT_INLINE_TITLE_CLASS,
   AGENT_SENT_TITLE_CLASS,
+  CHAT_META_TEXT_CLASS,
 } from '../../primitives/control-button-shared';
+import { Badge } from '../../primitives/Badge';
 import { ControlButton } from '../../primitives/Button';
+import { Tooltip } from '../../primitives/Tooltip';
 import { memo, type JSX } from 'react';
 import type { ChatAgentSentInfo } from '@canopy/protocol/remote-control/shell';
 import type { AgentSentInfo } from '@canopy/protocol/remote-control/shell/external-agent-sender';
 import type { BotColor } from '@canopy/protocol/bot-glyph';
+import { APP_ADVISOR_BOT_ID } from '@canopy/protocol/chat-targets';
+import { parseAuthorityQualifiedId } from '@canopy/protocol/authority-qualified-id';
 import { AgentIcon, WorkflowIcon } from '../../icons/AppIcons';
 import { BotGlyph } from '../bots/BotGlyph';
 import {
@@ -53,6 +58,60 @@ export function useAgentSentBot(
       ? agentSent.sender.botId
       : undefined;
   return useBotIdentity(botId);
+}
+
+/** A Canopy chat sender: a project, Bot or cloud chat, never a pipeline. */
+type ChatAgentSentChatSender = Exclude<
+  ChatAgentSentInfo['sender'],
+  { kind: 'pipeline' }
+>;
+
+/**
+ * Whether the sender belongs to the receiving Bot or project: then its own
+ * Task or chat names it, otherwise its Bot or project does.
+ */
+/**
+ * Whether two project ids name the same project. A paired Desktop qualifies
+ * the receiving project id with its device (`computer-<deviceId>:<id>`),
+ * while the sender keeps the raw id it was captured with, so an id that is
+ * qualified on one side only is compared by its local id. Two qualified ids
+ * must match whole, so the same local id on two devices stays distinct.
+ */
+function sameProjectId(a: string, b: string): boolean {
+  const parsedA = parseAuthorityQualifiedId(a);
+  const parsedB = parseAuthorityQualifiedId(b);
+  if (parsedA !== null && parsedB !== null) return a === b;
+  return (parsedA?.localId ?? a) === (parsedB?.localId ?? b);
+}
+
+function agentSentSenderInReceivingContext(
+  sender: ChatAgentSentChatSender,
+  receivingContext: AgentSentReceivingContext,
+): boolean {
+  return sender.kind === 'bot'
+    ? receivingContext.kind === 'bot' && sender.botId === receivingContext.botId
+    : receivingContext.kind === 'project' &&
+        sameProjectId(sender.projectId, receivingContext.projectId);
+}
+
+/**
+ * The name a foreign sender shows when its live Bot is not resolved. The
+ * sender context captures the Orchestrator label for every Bot sender, so a
+ * Bot may show its captured label only when it is Orchestrator; any other
+ * unresolved Bot is "Unknown Bot", never another Bot's name. A project shows
+ * its captured label. Captured labels are display text only, never authority.
+ */
+function agentSentCapturedSenderName(
+  sender: ChatAgentSentChatSender,
+  projectLabel: string,
+): string {
+  const label = projectLabel.trim();
+  if (sender.kind === 'bot') {
+    return sender.botId === APP_ADVISOR_BOT_ID && label !== ''
+      ? label
+      : 'Unknown Bot';
+  }
+  return label || 'Unknown project';
 }
 
 /** The bubble tint of a message a Bot sent, or `null` for no tint. */
@@ -133,7 +192,7 @@ function ChatAgentSentTitle({
   layout,
 }: {
   agentSent: ChatAgentSentInfo;
-  sender: Exclude<ChatAgentSentInfo['sender'], { kind: 'pipeline' }>;
+  sender: ChatAgentSentChatSender;
   receivingContext: AgentSentReceivingContext;
   layout: 'block' | 'inline';
 }): JSX.Element {
@@ -143,12 +202,10 @@ function ChatAgentSentTitle({
     : AGENT_SENT_TITLE_CLASS;
   const opener = useAgentSentSenderOpener();
   const bot = useAgentSentBot(agentSent);
-  const sameContext =
-    sender.kind === 'bot'
-      ? receivingContext.kind === 'bot' &&
-        sender.botId === receivingContext.botId
-      : receivingContext.kind === 'project' &&
-        sender.projectId === receivingContext.projectId;
+  const sameContext = agentSentSenderInReceivingContext(
+    sender,
+    receivingContext,
+  );
   // A live Bot sender shows its own identity in place of the agent icon and
   // the captured label; an unknown or deleted Bot keeps the captured title.
   const content = bot ? (
@@ -178,7 +235,9 @@ function ChatAgentSentTitle({
           <span
             className={`min-w-0 truncate ${REPLAY_MASK_CLASS}${inline ? '' : ' font-normal fg-tertiary'}`}
           >
-            {agentSent.projectLabel}
+            {sender.kind === 'bot'
+              ? agentSentCapturedSenderName(sender, agentSent.projectLabel)
+              : agentSent.projectLabel}
           </span>
         </>
       )}
@@ -247,3 +306,121 @@ function TintedBotName({
     </span>
   );
 }
+
+// `max-w-full` caps the line at its column's width. On the phone tier the
+// column right-aligns its rows, so the line sizes to its content and, without
+// the cap, a long sender name would push "Message from" off-screen instead of
+// truncating.
+const AGENT_SENT_FROM_LINE_CLASS = `flex min-w-0 max-w-full items-center justify-start gap-1.5 whitespace-nowrap pb-1.5 pl-3 pt-1 ${CHAT_META_TEXT_CLASS}`;
+
+/**
+ * The quiet line above a message another agent sent: "Message from", the
+ * sender's glyph and name, and its kind. It replaces the title row inside the
+ * bubble; the sender chat's title moves to the name's tooltip. Every message
+ * shows its own line.
+ */
+export const AgentSentFromLine = memo(function AgentSentFromLine({
+  agentSent,
+  receivingContext,
+}: {
+  agentSent: AgentSentInfo;
+  receivingContext: AgentSentReceivingContext;
+}): JSX.Element {
+  const opener = useAgentSentSenderOpener();
+  const bot = useAgentSentBot(agentSent);
+  // Only tool senders (external agents, managed delegates) carry a `kind`.
+  if ('kind' in agentSent) {
+    return (
+      <div
+        className={AGENT_SENT_FROM_LINE_CLASS}
+        data-testid="agent-sent-from-line"
+      >
+        <AgentSentMarker agentSent={agentSent} layout="inline" />
+      </div>
+    );
+  }
+  const sender = agentSent.sender;
+  const chatSender = sender.kind === 'pipeline' ? null : sender;
+  const sameContext =
+    chatSender !== null &&
+    agentSentSenderInReceivingContext(chatSender, receivingContext);
+  const kindLabel =
+    chatSender === null
+      ? 'Workflow'
+      : chatSender.kind === 'bot'
+        ? sameContext
+          ? 'Task'
+          : 'Bot'
+        : sameContext
+          ? 'Chat'
+          : 'Project';
+  const glyph = bot ? (
+    <BotGlyph value={bot.glyph} size="xs" />
+  ) : chatSender === null ? (
+    <WorkflowIcon size="sm" className="shrink-0" aria-hidden="true" />
+  ) : (
+    <AgentIcon size="sm" className="shrink-0" aria-hidden="true" />
+  );
+  // A same-context sender, and a workflow, is named by its own Task, chat or
+  // automation. Any other sender is named by its live Bot, else by
+  // `agentSentCapturedSenderName`: never the sending chat's title, which the
+  // kind tag would present as a Bot's or project's name.
+  const foreign = chatSender !== null && !sameContext;
+  const name = foreign
+    ? (bot?.name ??
+      agentSentCapturedSenderName(chatSender, agentSent.projectLabel))
+    : agentSent.chatTitle.trim() ||
+      (chatSender === null ? 'Untitled workflow' : 'Untitled chat');
+  const canOpen = chatSender !== null && opener?.canOpen(chatSender) === true;
+  // The sender chat's title is the name's tooltip, masked from session
+  // replay, and opens on hover or keyboard focus. A name that is not a
+  // button gets its own tab stop so the keyboard can reach the title. A
+  // same-context sender already shows the chat title as its name.
+  const tooltip = foreign && agentSent.chatTitle.trim() !== '';
+  const nameNode = (
+    <span
+      className="inline-flex min-w-0 items-center gap-1 fg-secondary"
+      tabIndex={tooltip && !canOpen ? 0 : undefined}
+    >
+      {glyph}
+      <span className={`min-w-0 truncate ${REPLAY_MASK_CLASS}`}>{name}</span>
+    </span>
+  );
+  return (
+    <div
+      className={AGENT_SENT_FROM_LINE_CLASS}
+      data-testid="agent-sent-from-line"
+    >
+      <span className="shrink-0">Message from</span>
+      <Tooltip
+        label={<span className={REPLAY_MASK_CLASS}>{agentSent.chatTitle}</span>}
+        disabled={!tooltip}
+        allowShrink
+        className="min-w-0"
+      >
+        {canOpen && chatSender !== null ? (
+          <ControlButton
+            type="button"
+            presentation="agent-sent-title"
+            appearance={{ inline: true }}
+            onClick={(event) => {
+              // The bubble below the line has its own click behavior.
+              event.stopPropagation();
+              opener?.open(chatSender);
+            }}
+          >
+            {nameNode}
+          </ControlButton>
+        ) : (
+          nameNode
+        )}
+      </Tooltip>
+      {/* The compact tag keeps the line as small as its text (DESIGN.md
+          reserves compact badges for dense views; this one-line caption is
+          one). */}
+      <Badge tone="neutral" size="compact" className="shrink-0">
+        {kindLabel}
+      </Badge>
+    </div>
+  );
+});

@@ -45,10 +45,10 @@ import { createDesktopRuntime } from '../desktop-runtime';
 import { resetDaemonWorkspaceCursorsForTests } from '../../lib/daemon-workspace-read-route';
 
 const caller = {
-  principalId: 'test-user',
-  clientInstanceId: 'test-client',
+  principalId: 'local-desktop-user',
+  clientInstanceId: 'electron-web-contents:1',
   authorityId: 'local-desktop',
-  interfaceKind: 'test' as const,
+  interfaceKind: 'desktop' as const,
   grants: ['core.workspace.read' as const, 'core.worktree.read' as const],
 };
 

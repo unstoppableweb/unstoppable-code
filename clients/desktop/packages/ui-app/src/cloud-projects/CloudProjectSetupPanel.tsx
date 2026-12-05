@@ -118,7 +118,7 @@ export function cloudProjectSetupUnavailableMessage(
 ): string {
   switch (reason) {
     case 'signed-out':
-      return 'Sign in to see projects from your other computers.';
+      return 'Log in to see projects from your other computers.';
     case 'not-supported':
       return "Projects from your other computers aren't available for your account yet.";
     case 'sharing-off':

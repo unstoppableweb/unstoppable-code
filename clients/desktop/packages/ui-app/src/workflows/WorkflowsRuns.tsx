@@ -468,8 +468,8 @@ export const WorkflowsRunsTable = memo(function WorkflowsRunsTable({
                       {expanded && row.output !== undefined ? (
                         <div className="pt-1 empty:hidden">
                           <Surface
-                            variant="group"
-                            size="small"
+                            variant="subtle"
+                            corner="8"
                             className="overflow-hidden"
                           >
                             <CodeBlock

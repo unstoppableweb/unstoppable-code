@@ -36,7 +36,6 @@ const UNSUPPORTED_VOICE_RESPONSE: VoiceIsSupportedResponse =
   UNSUPPORTED_VOICE_DICTATION_RESPONSE;
 const UNAVAILABLE_SYSTEM_ACCESS: VoiceSystemAccessResponse = {
   microphone: 'unavailable',
-  speechRecognition: 'unavailable',
 };
 
 /**
@@ -46,7 +45,6 @@ const UNAVAILABLE_SYSTEM_ACCESS: VoiceSystemAccessResponse = {
  */
 const LINUX_SYSTEM_ACCESS: VoiceSystemAccessResponse = {
   microphone: 'granted',
-  speechRecognition: 'authorized',
 };
 
 function getMicrophoneAccess(): VoiceMicrophoneAccess {
@@ -216,7 +214,6 @@ export function registerVoiceHandlers(): void {
       if (!voiceSupportedPlatform) {
         return UNSUPPORTED_VOICE_RESPONSE;
       }
-      service.resetSupportCache();
       return service.isSupported();
     },
   );
@@ -247,15 +244,12 @@ export function registerVoiceHandlers(): void {
         return UNAVAILABLE_SYSTEM_ACCESS;
       }
       if (e2eAccessFlowApplies('deny-microphone', voiceSupportedPlatform)) {
-        return { microphone: 'denied', speechRecognition: 'denied' };
+        return { microphone: 'denied' };
       }
       if (e2eAccessFlowApplies('grant-after-request', voiceSupportedPlatform)) {
         await waitForE2eVoiceAccessDelay();
         e2eMicrophoneRequested = true;
-        return {
-          microphone: 'granted',
-          speechRecognition: 'authorized',
-        };
+        return { microphone: 'granted' };
       }
       if (!voiceSupportedPlatform) {
         return UNAVAILABLE_SYSTEM_ACCESS;
@@ -264,9 +258,7 @@ export function registerVoiceHandlers(): void {
         return LINUX_SYSTEM_ACCESS;
       }
 
-      const microphone = await requestMicrophoneAccess();
-      const speechRecognition = await service.requestSpeechRecognitionAccess();
-      return { microphone, speechRecognition };
+      return { microphone: await requestMicrophoneAccess() };
     },
   );
 

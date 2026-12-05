@@ -14,7 +14,6 @@ import {
 } from '@canopy/ui-shared/components';
 import { findBotSilentRuns, type BotSilentRun } from '@/lib/bots/bot-workspace';
 import { usePrimaryPresentationBot } from '@/components/bots/useBotWorkspace';
-import { BotReplyGlyphContext } from '@/components/bots/BotReplyGlyphContext';
 import { isCreditHeldQueuedMessage } from '@canopy/ui-shared/lib/queued-message-force';
 import { isPairedComputerId } from '@canopy/protocol/authority-qualified-id';
 import { isWebCoreScope } from '@/lib/chat-authority';
@@ -104,6 +103,13 @@ import {
   type RefCallback,
   type RefObject,
 } from 'react';
+import { BOTS_EXPERIMENT_ID } from '@canopy/protocol/experiments';
+import { useLabsExperimentEnabled } from '@/stores/labsExperimentsStore';
+import {
+  standaloneWorkCardStackRow,
+  useWorkCardStackSlots,
+  WorkCardStackContext,
+} from './work-card-stack';
 import { createPortal } from 'react-dom';
 import { useShallow } from 'zustand/shallow';
 import { WaitingDelegationsContext } from './ChatBlockRenderer';
@@ -272,6 +278,10 @@ import {
   type TranscriptStickySection,
 } from './transcriptStickySections';
 import { TurnGroupRenderer } from './TurnGroupRenderer';
+import {
+  DisplayedTranscriptContext,
+  useDisplayedTranscriptHandle,
+} from './displayed-transcript';
 import type { TurnGroup, TurnGroupOrMessage } from './types';
 import {
   activeContinuationPromptIds,
@@ -325,6 +335,40 @@ function stickySectionContainsMessage(
         item.foldedTimerIds?.includes(messageId) === true
       : item.message.id === messageId,
   );
+}
+
+/**
+ * The turn a message sits inside rather than heading: a reply steered into a
+ * running turn, an assistant row or a timer row. Such a message has no item
+ * wrapper of its own; its turn's wrapper holds its row.
+ */
+function turnHoldingMessage(
+  section: TranscriptStickySection,
+  messageId: string,
+): string | undefined {
+  for (const item of section.items) {
+    if (item.kind !== 'turn-group' || item.userMessage.id === messageId)
+      continue;
+    if (
+      item.assistantMessages.some((message) => message.id === messageId) ||
+      item.timerMessage.id === messageId ||
+      item.foldedTimerIds?.includes(messageId) === true
+    )
+      return item.userMessage.id;
+  }
+  return undefined;
+}
+
+/** Where a reveal's target sits in the transcript as it renders now. */
+interface RevealLocation {
+  sectionIndex: number;
+  sectionKey: string;
+  /** The turn holding the message inside it; undefined when it heads one. */
+  ownerItemId: string | undefined;
+  /** The message heads a reverted turn, whose fold hides it. */
+  foldedHead: boolean;
+  /** The turn holding or headed by the message is reverted. */
+  holderReverted: boolean;
 }
 
 /** The section, turn and message holding a tool call, when it is loaded. */
@@ -760,6 +804,7 @@ function openScheduleWorkflow(scheduled: ScheduledQueuedMessage): void {
 export function ChatMessageList({
   pagingControls,
   transcriptTurns,
+  transcriptMessageOrdinals,
   turnPageId,
   onLoadTurn,
   turnLoading,
@@ -802,6 +847,8 @@ export function ChatMessageList({
 }: {
   pagingControls?: ReactNode;
   transcriptTurns?: TranscriptTurnSummary[];
+  /** The window's transcript ordinal for each loaded row, by message id. */
+  transcriptMessageOrdinals?: Readonly<Record<string, number>>;
   turnPageId?: string | null;
   onLoadTurn?: (id: string) => void | Promise<void>;
   turnLoading?: boolean;
@@ -1816,6 +1863,36 @@ export function ChatMessageList({
     startingTurnUserMessageId,
     startingTurnPresentationKey,
   ]);
+  // Standalone transcript items in render order, for the work card stack
+  // (see `work-card-stack.ts`). Each standalone message is a row, and one
+  // that renders nothing still mounts its wrapper, so it ends a stack. A turn
+  // group (its prompt, steps and footer), a fork divider and a section edge
+  // (its own virtual window row) all sit between rows and end a stack; a
+  // turn's own rows stack in `TurnGroupRenderer`.
+  const botsEnabled = useLabsExperimentEnabled(BOTS_EXPERIMENT_ID);
+  const standaloneWorkCardRows = useMemo(
+    () =>
+      botsEnabled
+        ? stickySections.flatMap((section) => [
+            null,
+            ...section.items.flatMap((item, offset) => {
+              const row =
+                item.kind === 'turn-group'
+                  ? null
+                  : standaloneWorkCardStackRow(item.message);
+              return forkDividerIndex === section.startIndex + offset &&
+                forkedFrom
+                ? [row, null]
+                : [row];
+            }),
+          ])
+        : [],
+    [botsEnabled, stickySections, forkDividerIndex, forkedFrom],
+  );
+  const standaloneWorkCardSlots = useWorkCardStackSlots(
+    standaloneWorkCardRows,
+    botsEnabled,
+  );
   const scrollProjectId = worktreeTarget?.projectId;
   const scrollWorktreeId = worktreeTarget?.worktreeId;
   const scrollTarget = useMemo<ChatScrollPositionTarget>(
@@ -2977,7 +3054,29 @@ export function ChatMessageList({
   } | null>(null);
   const turnFocusFrameRef = useRef<number | null>(null);
 
+  // The turn a reveal opens, with the message inside it to show: a tool call
+  // (a wake's boundary row), an inline message (a Task card's View), or the
+  // head row of a reverted turn. The turn expands, the reverted fold and the
+  // step row folding the message open.
+  const [callReveal, setCallReveal] = useState<{
+    groupId: string;
+    request: { messageId: string };
+  } | null>(null);
+  // The request the pending reveal sent (CAN-9098). It is released once the
+  // reveal lands, times out or is cancelled, so a turn that remounts later
+  // (scrolled out of the virtualized window and back) is not opened again
+  // over the person's own collapse. Identity guards the release: it never
+  // clears a newer reveal's request.
+  const revealRequestRef = useRef<{ messageId: string } | null>(null);
+
   const clearTurnFocusHighlight = useCallback((): void => {
+    const request = revealRequestRef.current;
+    if (request !== null) {
+      revealRequestRef.current = null;
+      setCallReveal((current) =>
+        current?.request === request ? null : current,
+      );
+    }
     const active = turnFocusHighlightRef.current;
     if (active) {
       window.clearTimeout(active.timer);
@@ -2990,6 +3089,18 @@ export function ChatMessageList({
       turnFocusFrameRef.current = null;
     }
   }, []);
+
+  // A reveal's pending frames belong to the transcript they were requested
+  // for (CAN-9060). A chat switched in place cancels them before it paints,
+  // and every retry checks the identity again before it scrolls, so an old
+  // section index never moves the new chat's list. Unmount cancels them too
+  // (the cleanup effect below the turn-focus consumer).
+  const revealTargetRef = useRef(scrollTarget);
+  useLayoutEffect(() => {
+    if (revealTargetRef.current === scrollTarget) return;
+    revealTargetRef.current = scrollTarget;
+    clearTurnFocusHighlight();
+  }, [clearTurnFocusHighlight, scrollTarget]);
 
   // `chatCallFocus` rings one row (a tool call or a prompt bubble) instead of
   // its whole section.
@@ -3020,6 +3131,92 @@ export function ChatMessageList({
     [],
   );
 
+  // The one place a reveal opens everything that keeps a loaded row from
+  // mounting (CAN-9060). `holderId` is the turn the row sits in, or the row's
+  // own turn when it heads one; `opensTurn` marks a row its turn folds away:
+  // a row inside the turn, or the head row of a reverted turn (CAN-9098).
+  // - A Bot's folded silent run renders none of its turns: open the run.
+  // - A folded row also needs its turn open. `revealRequest` opens the
+  //   collapsed turn, the reverted fold, progressive mounting and the folded
+  //   step row (TurnGroupRenderer). Call `clearTurnFocusHighlight` first: it
+  //   releases the previous reveal's request.
+  // Virtualization is the caller's: it scrolls the section into the window.
+  // An unloaded row cannot be opened; Task cards show no View for it
+  // (`firstIndexPastGaps`). Returns whether the row may mount only on a
+  // later frame.
+  const openRowContainers = useCallback(
+    (holderId: string, messageId: string, opensTurn: boolean): boolean => {
+      const run = silentRuns.get(holderId);
+      if (!opensTurn && run === undefined) return false;
+      // Opening grows the transcript: leave bottom-follow so the resize
+      // cannot pin back to the bottom over the reveal's scroll.
+      isNearBottomRef.current = false;
+      if (run !== undefined)
+        setOpenSilentRuns((current) =>
+          current.has(run.headId) ? current : new Set(current).add(run.headId),
+        );
+      if (opensTurn) {
+        const request = { messageId };
+        revealRequestRef.current = request;
+        setCallReveal({ groupId: holderId, request });
+      }
+      return true;
+    },
+    [silentRuns],
+  );
+
+  // Where a message sits in the transcript as it renders now. A reveal looks
+  // it up again on every try (CAN-9098): an older page landing mid-reveal
+  // adds sections before the target and shifts its index. Undefined once the
+  // message is no longer loaded.
+  const locateMessage = (messageId: string): RevealLocation | undefined => {
+    // A human prompt resolves to its canonical head, never a continuation
+    // clone. Automatic turns (including resumes) stay inline, so their
+    // message anchor can instead live inside another prompt's section.
+    const sectionIndex = stickySections.findIndex(
+      (candidate) =>
+        candidate.key === messageId ||
+        stickySectionContainsMessage(candidate, messageId),
+    );
+    const section = stickySections[sectionIndex];
+    if (section === undefined) return undefined;
+    // An inline message (a steered reply, an assistant row) sits in its
+    // owner turn; any other message heads its own item.
+    const ownerItemId = turnHoldingMessage(section, messageId);
+    const holderId = ownerItemId ?? messageId;
+    let holderReverted = false;
+    for (const item of section.items) {
+      if (item.kind !== 'turn-group' || item.userMessage.id !== holderId)
+        continue;
+      // The same turn id the renderer's `isReverted` reads.
+      holderReverted = revertedUserMessageIds.has(
+        promptTurnOwnerId(item, continuationDiffOwnerByPrompt),
+      );
+      break;
+    }
+    return {
+      sectionIndex,
+      sectionKey: section.key,
+      ownerItemId,
+      // A reverted turn folds its head row behind the reverted-turn bar.
+      foldedHead: ownerItemId === undefined && holderReverted,
+      holderReverted,
+    };
+  };
+  // Every reveal retry reads its layout inputs live (CAN-9098): an older
+  // page landing mid-reveal can shift the target's section, regroup it into
+  // another turn or silent run, and push the transcript across the
+  // virtualization threshold. A value captured when the reveal began is stale
+  // by its next frame.
+  const locateMessageRef = useRef(locateMessage);
+  locateMessageRef.current = locateMessage;
+  const stickySectionsRef = useRef(stickySections);
+  stickySectionsRef.current = stickySections;
+  const virtualizationEnabledRef = useRef(virtualizationEnabled);
+  virtualizationEnabledRef.current = virtualizationEnabled;
+  const openRowContainersRef = useRef(openRowContainers);
+  openRowContainersRef.current = openRowContainers;
+
   const focusUserMessageById = useCallback(
     (userMessageId: string, bubbleOnly = false): void => {
       const el = scrollRef.current;
@@ -3045,25 +3242,59 @@ export function ChatMessageList({
           ) ?? sectionEl.querySelector<HTMLElement>('[data-role="user"]');
         highlightSectionElement(bubble ?? sectionEl, 'chatCallFocus');
       };
-      // A human prompt resolves to its canonical head, never a continuation
-      // clone. Automatic turns (including resumes) stay inline, so their
-      // message anchor can instead live inside another prompt's section.
-      const canonicalSectionIndex = stickySections.findIndex(
-        (candidate) =>
-          candidate.key === userMessageId ||
-          stickySectionContainsMessage(candidate, userMessageId),
-      );
-      const sectionKey = stickySections[canonicalSectionIndex]?.key;
-      if (sectionKey === undefined) return;
+      const initial = locateMessageRef.current(userMessageId);
+      if (initial === undefined) return;
+      let location = initial;
+      // A folded row needs its turn opened. The open request is sent again
+      // only when the holder turn or its fold changed on a later try: a page
+      // merge regrouped the row, or the turn was reverted mid-reveal.
+      const opensTurn = (at: RevealLocation): boolean =>
+        at.ownerItemId !== undefined || at.foldedHead;
+      const openKey = (at: RevealLocation): string =>
+        [
+          at.ownerItemId ?? userMessageId,
+          String(opensTurn(at)),
+          String(at.holderReverted),
+        ].join('\n');
+      const open = (at: RevealLocation): boolean =>
+        openRowContainersRef.current(
+          at.ownerItemId ?? userMessageId,
+          userMessageId,
+          opensTurn(at),
+        );
+      // Cancels the previous reveal and releases its open request.
+      clearTurnFocusHighlight();
+      const opening = open(location);
+      let openedFor = openKey(location);
+      // The turn wrapper holding a folded row: an inline row's owner turn, or
+      // the reverted turn the row heads.
+      const findHolder = (): HTMLElement | undefined => {
+        const holderId =
+          location.ownerItemId ??
+          (location.foldedHead ? userMessageId : undefined);
+        if (holderId === undefined) return undefined;
+        return (
+          findSectionElement(location.sectionKey)?.querySelector<HTMLElement>(
+            `[data-chat-transcript-item-id="${CSS.escape(holderId)}"]`,
+          ) ?? undefined
+        );
+      };
       const findTarget = (): HTMLElement | undefined => {
-        const section = findSectionElement(sectionKey);
-        // The item wrapper includes resume markers and sender headings, and
-        // stays mounted when a reverted turn hides its message content.
-        return sectionKey === userMessageId
-          ? section
-          : (section?.querySelector<HTMLElement>(
-              `[data-chat-transcript-item-id="${CSS.escape(userMessageId)}"]`,
-            ) ?? undefined);
+        // A folded row lands on its own row, once its opened turn renders it.
+        if (opensTurn(location))
+          return (
+            findHolder()?.querySelector<HTMLElement>(
+              `[data-chat-message-id="${CSS.escape(userMessageId)}"]`,
+            ) ?? undefined
+          );
+        const section = findSectionElement(location.sectionKey);
+        if (location.sectionKey === userMessageId) return section;
+        // The item wrapper includes resume markers and sender headings.
+        return (
+          section?.querySelector<HTMLElement>(
+            `[data-chat-transcript-item-id="${CSS.escape(userMessageId)}"]`,
+          ) ?? undefined
+        );
       };
       const targetTopInset = (target: HTMLElement): number => {
         const padding = Number.parseFloat(
@@ -3074,25 +3305,45 @@ export function ChatMessageList({
           '[data-chat-sticky-section]',
         );
         const stickyHeight =
-          sectionKey !== userMessageId && section
+          location.sectionKey !== userMessageId && section
             ? readStickyUserHeight(section)
             : 0;
         return stickyHeight > 0 ? topInset + stickyHeight + 8 : topInset;
       };
 
-      if (virtualizationEnabled) {
-        transcriptVirtualizer.scrollToIndex(canonicalSectionIndex, {
-          align: 'start',
-        });
-        clearTurnFocusHighlight();
-        let framesLeft = 30;
-        let stableFrames = 0;
-        const settleVirtualTurn = (): void => {
-          const sectionEl = findTarget();
-          if (!sectionEl) {
-            transcriptVirtualizer.scrollToIndex(canonicalSectionIndex, {
+      // A virtualized section mounts, and an opened turn renders its folded
+      // row, only after later frames: settle on the target as it appears.
+      if (virtualizationEnabled || opening) {
+        const mountSection = (): void => {
+          if (virtualizationEnabledRef.current)
+            transcriptVirtualizer.scrollToIndex(location.sectionIndex, {
               align: 'start',
             });
+        };
+        mountSection();
+        let framesLeft = 30;
+        let stableFrames = 0;
+        const requestedFor = scrollTarget;
+        const settleVirtualTurn = (): void => {
+          if (revealTargetRef.current !== requestedFor) {
+            turnFocusFrameRef.current = null;
+            return;
+          }
+          const next = locateMessageRef.current(userMessageId);
+          if (next === undefined) {
+            // The row left the loaded transcript: stop where the list is.
+            clearTurnFocusHighlight();
+            return;
+          }
+          location = next;
+          const nextKey = openKey(next);
+          if (nextKey !== openedFor) {
+            openedFor = nextKey;
+            open(next);
+          }
+          const sectionEl = findTarget();
+          if (!sectionEl) {
+            mountSection();
           } else {
             const delta =
               sectionEl.getBoundingClientRect().top -
@@ -3113,7 +3364,9 @@ export function ChatMessageList({
           framesLeft -= 1;
           if (framesLeft <= 0) {
             turnFocusFrameRef.current = null;
-            if (sectionEl) highlight(sectionEl);
+            const landed = sectionEl ?? findHolder();
+            if (landed) highlight(landed);
+            else clearTurnFocusHighlight();
             return;
           }
           turnFocusFrameRef.current =
@@ -3131,7 +3384,6 @@ export function ChatMessageList({
         el.getBoundingClientRect().top -
         targetTopInset(sectionEl);
       el.scrollTo({ top: el.scrollTop + delta, behavior: 'smooth' });
-      clearTurnFocusHighlight();
       turnFocusFrameRef.current = window.requestAnimationFrame(() => {
         turnFocusFrameRef.current = null;
         highlight(sectionEl);
@@ -3141,7 +3393,7 @@ export function ChatMessageList({
       clearTurnFocusHighlight,
       findSectionElement,
       highlightSectionElement,
-      stickySections,
+      scrollTarget,
       transcriptVirtualizer,
       virtualizationEnabled,
     ],
@@ -3162,14 +3414,21 @@ export function ChatMessageList({
   // helpers rebuilt alongside them.
   const focusUserMessageByIdRef = useRef(focusUserMessageById);
   focusUserMessageByIdRef.current = focusUserMessageById;
+  // Cards in this transcript (a Task card's View, CAN-9060) read its rows and
+  // reveal one through the same lookup a turn focus uses.
+  const revealTranscriptMessage = useCallback((messageId: string): void => {
+    focusUserMessageByIdRef.current(messageId);
+  }, []);
+  const displayedTranscript = useDisplayedTranscriptHandle(
+    messages,
+    transcriptTurns,
+    transcriptMessageOrdinals,
+    revealTranscriptMessage,
+  );
 
   // A wake's boundary row brings the tool call that started its task into
   // view, opening the turn and step row that fold it away. Without the call
   // loaded, it falls back to the prompt's bubble.
-  const [callReveal, setCallReveal] = useState<{
-    groupId: string;
-    request: { messageId: string };
-  } | null>(null);
   const focusSpawningCall = (target: SpawningCallTarget): void => {
     const el = scrollRef.current;
     const { toolUseId, userMessageId } = target;
@@ -3185,19 +3444,19 @@ export function ChatMessageList({
       fallBack();
       return;
     }
-    // Opening the turn grows the transcript: leave bottom-follow so the
-    // resize cannot pin back to the bottom over this scroll.
-    isNearBottomRef.current = false;
-    setCallReveal({
-      groupId: call.groupId,
-      request: { messageId: call.messageId },
-    });
+    // Cancels the previous reveal and releases its open request first.
     clearTurnFocusHighlight();
+    openRowContainers(call.groupId, call.messageId, true);
     const mountSection = (): void => {
-      if (virtualizationEnabled)
-        transcriptVirtualizer.scrollToIndex(call.sectionIndex, {
-          align: 'start',
-        });
+      if (!virtualizationEnabledRef.current) return;
+      // Looked up on every try: an older page may have shifted the section.
+      const current =
+        toolUseId === undefined
+          ? undefined
+          : findToolCall(stickySectionsRef.current, toolUseId);
+      transcriptVirtualizer.scrollToIndex((current ?? call).sectionIndex, {
+        align: 'start',
+      });
     };
     mountSection();
     const finish = (row: HTMLElement): void => {
@@ -3206,7 +3465,12 @@ export function ChatMessageList({
     };
     let framesLeft = 30;
     let stableFrames = 0;
+    const requestedFor = scrollTarget;
     const settleCall = (): void => {
+      if (revealTargetRef.current !== requestedFor) {
+        turnFocusFrameRef.current = null;
+        return;
+      }
       const row = Array.from(
         el.querySelectorAll<HTMLElement>('[data-tool-use-id]'),
       ).find((candidate) => candidate.dataset.toolUseId === toolUseId);
@@ -3219,7 +3483,7 @@ export function ChatMessageList({
           rowRect.top +
           rowRect.height / 2 -
           (scrollerRect.top + scrollerRect.height / 2);
-        if (!virtualizationEnabled) {
+        if (!virtualizationEnabledRef.current) {
           el.scrollTo({ top: el.scrollTop + delta, behavior: 'smooth' });
           finish(row);
           return;
@@ -3946,7 +4210,11 @@ export function ChatMessageList({
                       <TranscriptTurnSection
                         data-chat-sticky-section={section.key}
                       >
-                        {renderStickySection(section)}
+                        <WorkCardStackContext.Provider
+                          value={standaloneWorkCardSlots}
+                        >
+                          {renderStickySection(section)}
+                        </WorkCardStackContext.Provider>
                       </TranscriptTurnSection>
                     </Stack>
                   ))
@@ -4008,7 +4276,11 @@ export function ChatMessageList({
                           <TranscriptTurnSection
                             data-chat-sticky-section={section.key}
                           >
-                            {renderStickySection(section)}
+                            <WorkCardStackContext.Provider
+                              value={standaloneWorkCardSlots}
+                            >
+                              {renderStickySection(section)}
+                            </WorkCardStackContext.Provider>
                           </TranscriptTurnSection>
                         </div>
                       );
@@ -4286,22 +4558,22 @@ export function ChatMessageList({
                         >
                           <ChatMessageLinkActionsProvider value={linkActions}>
                             <ChatMessageLookUpProvider value={lookUpSelection}>
-                              <StreamingTranscript
-                                id={chatId}
-                                hasContent={messages.length > 0}
+                              <DisplayedTranscriptContext.Provider
+                                value={displayedTranscript}
                               >
-                                {primaryBot !== null && chatIsPrimary ? (
-                                  <ChatDetailProvider value="compact">
-                                    <BotReplyGlyphContext.Provider
-                                      value={primaryBot.glyph}
-                                    >
+                                <StreamingTranscript
+                                  id={chatId}
+                                  hasContent={messages.length > 0}
+                                >
+                                  {primaryBot !== null && chatIsPrimary ? (
+                                    <ChatDetailProvider value="compact">
                                       {messageList}
-                                    </BotReplyGlyphContext.Provider>
-                                  </ChatDetailProvider>
-                                ) : (
-                                  messageList
-                                )}
-                              </StreamingTranscript>
+                                    </ChatDetailProvider>
+                                  ) : (
+                                    messageList
+                                  )}
+                                </StreamingTranscript>
+                              </DisplayedTranscriptContext.Provider>
                             </ChatMessageLookUpProvider>
                           </ChatMessageLinkActionsProvider>
                         </ManagedDelegationStopContext.Provider>

@@ -1,4 +1,5 @@
 import { constants, type Stats } from 'node:fs';
+import { assertWorkflowDataPathReadable } from '../pipeline-editor/workflow-scope-access';
 import { lstat, open, realpath } from 'node:fs/promises';
 import type { FileHandle } from 'node:fs/promises';
 import { sep } from 'node:path';
@@ -83,6 +84,9 @@ export async function openRegularFileForRead(
     );
   }
   const canonical = await realpath(absolutePath);
+  // CAN-8244 phase 01f2: workflow assistant storage is never opened here,
+  // except a provider home for its scope's pinned owner.
+  await assertWorkflowDataPathReadable(canonical);
   const root =
     roots === null
       ? null

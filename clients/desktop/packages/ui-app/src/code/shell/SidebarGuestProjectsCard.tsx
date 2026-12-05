@@ -27,7 +27,7 @@ export function SidebarGuestProjectsCard({
 }: SidebarGuestProjectsCardProps): JSX.Element {
   return (
     <div className="px-1 empty:hidden">
-      <Surface variant="group" size="small" data-testid={testId}>
+      <Surface variant="subtle" corner="8" data-testid={testId}>
         <div className="flex flex-col items-start gap-2 px-3 py-2.5">
           <p className="text-s fg-secondary">
             Run agents on your own repos and keep every chat across your

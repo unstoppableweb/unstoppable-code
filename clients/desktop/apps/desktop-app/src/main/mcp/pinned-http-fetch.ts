@@ -18,7 +18,7 @@ export interface PinnedHttpAddress {
 function requestPinnedHttpResponse(
   url: URL,
   addresses: PinnedHttpAddress[],
-  method: 'GET' | 'POST',
+  method: 'GET' | 'POST' | 'DELETE',
   headers: Record<string, string>,
   body: string | undefined,
   signal: AbortSignal,
@@ -57,21 +57,26 @@ function requestPinnedHttpResponse(
             responseHeaders.set(name, value);
           }
         }
-        const responseBody = new ReadableStream<Uint8Array>({
-          start(controller): void {
-            incoming.on('data', (chunk: Buffer): void => {
-              controller.enqueue(chunk);
+        const status = incoming.statusCode ?? 500;
+        const bodyless = status === 204 || status === 205 || status === 304;
+        if (bodyless) incoming.on('error', reject).resume();
+        const responseBody = bodyless
+          ? null
+          : new ReadableStream<Uint8Array>({
+              start(controller): void {
+                incoming.on('data', (chunk: Buffer): void => {
+                  controller.enqueue(chunk);
+                });
+                incoming.on('end', (): void => controller.close());
+                incoming.on('error', (error): void => controller.error(error));
+              },
+              cancel(): void {
+                incoming.destroy();
+              },
             });
-            incoming.on('end', (): void => controller.close());
-            incoming.on('error', (error): void => controller.error(error));
-          },
-          cancel(): void {
-            incoming.destroy();
-          },
-        });
         resolve(
           new Response(responseBody, {
-            status: incoming.statusCode ?? 500,
+            status,
             statusText: incoming.statusMessage,
             headers: responseHeaders,
           }),
@@ -116,6 +121,22 @@ export function fetchPinnedHttpGetResponse(
     url,
     addresses,
     'GET',
+    headers,
+    undefined,
+    signal,
+  );
+}
+
+export function fetchPinnedHttpDeleteResponse(
+  url: URL,
+  addresses: PinnedHttpAddress[],
+  headers: Record<string, string>,
+  signal: AbortSignal,
+): Promise<Response> {
+  return requestPinnedHttpResponse(
+    url,
+    addresses,
+    'DELETE',
     headers,
     undefined,
     signal,

@@ -459,7 +459,9 @@ it('a probe without Check again keeps the setup facts throttled', async () => {
 it('mirrors normal registry updates and keeps a local Connect receipt on its window', () => {
   const sender = { send: jest.fn() };
   const mirror = jest.fn();
-  const stop = createMainWindowPushSource(() => sender).subscribe(mirror);
+  const stop = createMainWindowPushSource(() => sender).subscribe(mirror, {
+    terminalOutput: true,
+  });
   try {
     const receipt = {
       ...fixture,

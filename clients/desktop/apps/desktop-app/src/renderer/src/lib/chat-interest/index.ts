@@ -23,6 +23,7 @@ import { declarePairedComputerChatInterest } from '@/stores/chat/paired-computer
 import { followWebCoreLiveChats } from '@/stores/chat/web-core';
 import { useChatStore } from '@/stores/chatStore';
 import { useCurrentUiStateStore } from '@/stores/currentUiStateStore';
+import { usePipelineAssistantScopeStore } from '@/components/pipeline/pipelineAssistantScope';
 import { useNavigationStore } from '@/stores/navigationStore';
 import { usePanelLayoutStore } from '@/stores/panelLayoutStore';
 import { usePanelWindowsStore } from '@/stores/panelWindowsStore';
@@ -30,7 +31,7 @@ import { useStandaloneChatStore } from '@/stores/standaloneChatStore';
 import { useObservabilityStore } from '@/stores/observabilityStore';
 import {
   PIPELINE_ASSISTANT_UI_STATE_KEY,
-  PIPELINE_EDITOR_SCOPE_KEY,
+  pipelineAssistantScopeKey,
   computeFocusedChats,
   readChatInterestSources,
   type ChatInterestSurface,
@@ -235,7 +236,10 @@ function logSendFailure(error: unknown): void {
 
 /** The chat-store scopes whose active tab {@link computeFocusedChats} reads. */
 function activeTabScopeKeys(surface: ChatInterestSurface): string[] {
-  if (surface === 'main') return [PIPELINE_EDITOR_SCOPE_KEY];
+  if (surface === 'main') {
+    const key = pipelineAssistantScopeKey();
+    return key === null ? [] : [key];
+  }
   const { activeChatProjectId, activeWorkEntryId } =
     useStandaloneChatStore.getState();
   return activeWorkEntryId === null
@@ -248,6 +252,10 @@ function subscribeSources(
   invalidate: () => void,
 ): () => void {
   const unsubscribers = [
+    // The assistant's scope resolves after its panel mounts (phase 01g2).
+    usePipelineAssistantScopeStore.subscribe((state, previous) => {
+      if (state.scopeId !== previous.scopeId) invalidate();
+    }),
     useNavigationStore.subscribe((state, previous) => {
       if (
         state.activePage !== previous.activePage ||

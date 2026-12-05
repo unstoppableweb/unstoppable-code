@@ -145,7 +145,7 @@ export function NoticeComposerPreview({
       {/* The composer centers itself at `--chat-composer-shell-width`, so the
           frame stays full width and lets it find its own measure, exactly as
           the chat panel does. */}
-      <Surface variant="inset">
+      <Surface variant="sunken" corner="8">
         <div
           className="flex flex-col justify-end min-h-155"
           ref={surfaceRef}

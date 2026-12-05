@@ -65,7 +65,14 @@ export type PipelineInstallJournalHostPort =
   | 'install_records'
   | 'install_receipts'
   | 'shared_item_ledger'
-  | 'agent_markers';
+  | 'agent_markers'
+  | 'commit_receipt';
+
+export interface UnresolvedCommittedImportReceipt {
+  readonly intentId: string;
+  readonly commitReceiptCiphertext: string;
+  readonly definitionIds: readonly string[];
+}
 
 interface CommittedPipelineSubscription {
   readonly localId: string;
@@ -155,6 +162,18 @@ export interface PipelineInstallJournalEnvironment<
     recovery: 'live' | 'replay',
   ) => Promise<void>;
   /**
+   * Finalizes a version-7 committed import intent's sealed receipt (owner
+   * confirmation + replay/registry publication) before the intent is removed.
+   */
+  readonly finalizeCommittedImportReceipt?: (
+    commitReceiptCiphertext: string,
+    context: {
+      readonly intentId: string;
+      readonly recovery: 'live' | 'replay';
+      readonly skipReplayReceiptPublication?: boolean;
+    },
+  ) => Promise<void>;
+  /**
    * The host's package install records. A host without them leaves every
    * record that notes one, or creates a definition, as it is.
    */
@@ -219,7 +238,9 @@ function hashPipelinePackageYaml(rawPipeline: string): string {
   return createHash('sha256').update(rawPipeline).digest('hex');
 }
 
-const INTENT_VERSION = 6;
+const INTENT_VERSION = 7;
+const BASE64_PATTERN =
+  /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
 export const INTENT_FILE = /^[0-9a-f-]{36}\.json$/;
 const INTENT_ID = /^[0-9a-f-]{36}$/;
 const SHA256 = /^[0-9a-f]{64}$/;
@@ -483,6 +504,8 @@ export interface PipelineInstallJournalIntent<
   TReceipt,
   TNextRecord extends PipelineInstallJournalRecord,
 > {
+  /** Stable UUID of this install intent record. */
+  readonly id: string;
   /**
    * Before saving `definitionId`: a `created` id must be new, a `replaced`
    * definition's current document is kept for rollback, and a `linked` one
@@ -521,10 +544,12 @@ export interface PipelineInstallJournalIntent<
       previous: TReceipt | undefined;
     },
   ): Promise<void>;
-  /** Commit the install and retain any pending marker clears for recovery. */
+  /** Commit the install and retain any pending marker clears and sealed receipt for recovery. */
   finish(
     markerClears?: readonly CommittedMarkerClear[],
     subscription?: CommittedPipelineSubscription,
+    commitReceiptCiphertext?: string,
+    options?: { readonly deferCommitReceiptFinalization?: boolean },
   ): Promise<void>;
   /**
    * The install failed: undo what is left of it after the caller's own
@@ -554,6 +579,16 @@ export interface PipelineInstallJournal<
   readonly beginPipelineInstallIntent: (
     source: PipelineInstallIntentSource,
   ) => Promise<PipelineInstallJournalIntent<TReceipt, TNextRecord>>;
+  /** Version-7 committed intents whose sealed receipt finalization has not settled yet. */
+  readonly listUnresolvedCommittedReceipts: () => readonly UnresolvedCommittedImportReceipt[];
+  /** Retries finalization for one unresolved version-7 committed intent. */
+  readonly resumeCommittedImportIntent: (intentId: string) => Promise<void>;
+  /**
+   * Settles a live committed version-7 intent whose receipt finalization was
+   * deferred until the enclosing `core.pipeline.definition.import` call
+   * persisted its normal replay receipt.
+   */
+  readonly settleLiveCommittedImportIntent: (intentId: string) => Promise<void>;
 }
 
 /**
@@ -659,6 +694,7 @@ export function createPipelineInstallJournal<
   interface IntentFile {
     markerClears?: readonly CommittedMarkerClear[];
     subscription?: CommittedPipelineSubscription;
+    commitReceiptCiphertext?: string;
     id: string;
     source: PipelineInstallIntentSource;
     startedAt: string;
@@ -786,7 +822,7 @@ export function createPipelineInstallJournal<
       return { kind: 'unreadable' };
     if (value.version > INTENT_VERSION) return { kind: 'newer' };
     if (
-      ![1, 2, 3, 4, 5, 6].includes(value.version) ||
+      ![1, 2, 3, 4, 5, 6, 7].includes(value.version) ||
       typeof value.id !== 'string' ||
       typeof value.startedAt !== 'string' ||
       (value.source !== 'shared' &&
@@ -803,9 +839,14 @@ export function createPipelineInstallJournal<
       definitions.push(definition);
     }
     // Version 5 is an uncommitted record that notes the written revision;
-    // version 6 is a committed one whose clears carry provenance (CAN-7409).
+    // version 6 is a committed one whose clears carry provenance (CAN-7409);
+    // version 7 adds a sealed commitReceiptCiphertext for crash/downgrade
+    // recovery (CAN-8244 phase 01h3).
     const committed =
-      value.version === 3 || value.version === 4 || value.version === 6;
+      value.version === 3 ||
+      value.version === 4 ||
+      value.version === 6 ||
+      value.version === 7;
     const markerClears: CommittedMarkerClear[] = [];
     if (committed) {
       if (!Array.isArray(value.markerClears) || value.markerClears.length === 0)
@@ -844,10 +885,23 @@ export function createPipelineInstallJournal<
       !markerClears.some(({ event }) => event !== undefined)
     )
       return { kind: 'unreadable' };
+    let commitReceiptCiphertext: string | undefined;
+    if (value.version === 7) {
+      if (
+        typeof value.commitReceiptCiphertext !== 'string' ||
+        value.commitReceiptCiphertext.length === 0 ||
+        !BASE64_PATTERN.test(value.commitReceiptCiphertext)
+      )
+        return { kind: 'unreadable' };
+      commitReceiptCiphertext = value.commitReceiptCiphertext;
+    } else if (value.commitReceiptCiphertext !== undefined) {
+      return { kind: 'unreadable' };
+    }
     let subscription: CommittedPipelineSubscription | undefined;
     if (
       value.version === 4 ||
-      (value.version === 6 && value.subscription !== undefined)
+      ((value.version === 6 || value.version === 7) &&
+        value.subscription !== undefined)
     ) {
       const record = value.subscription;
       if (
@@ -886,6 +940,9 @@ export function createPipelineInstallJournal<
         definitions,
         ...(committed && { markerClears }),
         ...(subscription && { subscription }),
+        ...(commitReceiptCiphertext !== undefined && {
+          commitReceiptCiphertext,
+        }),
       },
     };
   }
@@ -909,21 +966,22 @@ export function createPipelineInstallJournal<
     // alone when they cannot settle them. Clears that carry provenance use
     // version 6, which earlier readers leave for a host that can replay the
     // event instead of dropping or setting it aside.
-    const version = intent.markerClears?.some(
-      ({ event }) => event !== undefined,
-    )
-      ? 6
-      : intent.subscription
-        ? 4
-        : intent.markerClears
-          ? 3
-          : intent.definitions.some(
-                (entry) => entry.writtenRevision !== undefined,
-              )
-            ? 5
-            : intent.definitions.some((entry) => entry.assetFiles)
-              ? 2
-              : 1;
+    const version =
+      intent.commitReceiptCiphertext !== undefined
+        ? 7
+        : intent.markerClears?.some(({ event }) => event !== undefined)
+          ? 6
+          : intent.subscription
+            ? 4
+            : intent.markerClears
+              ? 3
+              : intent.definitions.some(
+                    (entry) => entry.writtenRevision !== undefined,
+                  )
+                ? 5
+                : intent.definitions.some((entry) => entry.assetFiles)
+                  ? 2
+                  : 1;
     await writeStoreFileDurably(
       intentPath(intent.id),
       `${JSON.stringify({ ...intent, version }, null, 2)}\n`,
@@ -1441,15 +1499,22 @@ export function createPipelineInstallJournal<
     id: string,
     markerClears: readonly CommittedMarkerClear[],
     subscription: CommittedPipelineSubscription | undefined,
+    commitReceiptCiphertext: string | undefined,
     recovery: 'live' | 'replay',
+    options?: {
+      readonly keepIntentFile?: boolean;
+      readonly skipReplayReceiptPublication?: boolean;
+    },
   ): Promise<void> {
     await assertWritable();
-    const clearMarker = environment.clearInstalledPipelineMarker;
-    if (!clearMarker)
-      throw new PipelineInstallJournalLeftForHostError('agent_markers');
-    // The journal writer can return after a rename with an unconfirmed flush.
-    await syncDirectory(getPipelineInstallIntentsDir());
-    for (const marker of markerClears) clearMarker(marker);
+    if (markerClears.length > 0) {
+      const clearMarker = environment.clearInstalledPipelineMarker;
+      if (!clearMarker)
+        throw new PipelineInstallJournalLeftForHostError('agent_markers');
+      // The journal writer can return after a rename with an unconfirmed flush.
+      await syncDirectory(getPipelineInstallIntentsDir());
+      for (const marker of markerClears) clearMarker(marker);
+    }
     if (subscription) {
       const record = environment.recordCommittedSubscription;
       if (!record)
@@ -1459,7 +1524,21 @@ export function createPipelineInstallJournal<
         throw new Error('The installed workflow could not be confirmed.');
       if (stored.kind === 'stored') await record(subscription, recovery);
     }
-    await removeIntent(id);
+    if (commitReceiptCiphertext !== undefined) {
+      const finalizeReceipt = environment.finalizeCommittedImportReceipt;
+      if (!finalizeReceipt)
+        throw new PipelineInstallJournalLeftForHostError('commit_receipt');
+      await finalizeReceipt(commitReceiptCiphertext, {
+        intentId: id,
+        recovery,
+        ...(options?.skipReplayReceiptPublication
+          ? { skipReplayReceiptPublication: true }
+          : {}),
+      });
+    }
+    if (!options?.keepIntentFile) {
+      await removeIntent(id);
+    }
   }
 
   async function rollBackIntent(
@@ -1641,6 +1720,7 @@ export function createPipelineInstallJournal<
             intent.id,
             intent.markerClears,
             intent.subscription,
+            intent.commitReceiptCiphertext,
             'replay',
           );
         } else {
@@ -1648,6 +1728,7 @@ export function createPipelineInstallJournal<
         }
         releaseClaims(intent.id);
         unconfirmedIntents.delete(intent.id);
+        unresolvedCommittedIntents.delete(intent.id);
         settle(
           'ready',
           intent.markerClears ? new Set() : noteUndoneDefinitions(intent),
@@ -1657,6 +1738,12 @@ export function createPipelineInstallJournal<
         // process may take over what it covers, and no run starts against it.
         claimDefinitions(intent);
         unconfirmedIntents.add(intent.id);
+        if (
+          intent.markerClears &&
+          intent.commitReceiptCiphertext !== undefined
+        ) {
+          unresolvedCommittedIntents.set(intent.id, intent);
+        }
         settle('unconfirmed', new Set());
         logMainProcessWarn(
           '[pipeline-install] Could not recover an interrupted install',
@@ -1736,6 +1823,53 @@ export function createPipelineInstallJournal<
    * the next start, and runs against the definitions they cover stay fenced.
    */
   const unconfirmedIntents = new Set<string>();
+  const unresolvedCommittedIntents = new Map<string, IntentFile>();
+
+  function listUnresolvedCommittedReceipts(): readonly UnresolvedCommittedImportReceipt[] {
+    const results: UnresolvedCommittedImportReceipt[] = [];
+    for (const intent of unresolvedCommittedIntents.values()) {
+      if (intent.commitReceiptCiphertext === undefined) continue;
+      results.push({
+        intentId: intent.id,
+        commitReceiptCiphertext: intent.commitReceiptCiphertext,
+        definitionIds: intent.definitions.map((d) => d.definitionId),
+      });
+    }
+    return results;
+  }
+
+  async function resumeCommittedImportIntent(intentId: string): Promise<void> {
+    const intent = unresolvedCommittedIntents.get(intentId);
+    if (!intent || !intent.markerClears) return;
+    await finalizeCommittedIntent(
+      intent.id,
+      intent.markerClears,
+      intent.subscription,
+      intent.commitReceiptCiphertext,
+      'replay',
+    );
+    releaseClaims(intent.id);
+    unconfirmedIntents.delete(intent.id);
+    unresolvedCommittedIntents.delete(intent.id);
+  }
+
+  async function settleLiveCommittedImportIntent(
+    intentId: string,
+  ): Promise<void> {
+    const intent = unresolvedCommittedIntents.get(intentId);
+    if (!intent || !intent.markerClears) return;
+    await finalizeCommittedIntent(
+      intent.id,
+      [],
+      undefined,
+      intent.commitReceiptCiphertext,
+      'live',
+      { skipReplayReceiptPublication: true },
+    );
+    releaseClaims(intent.id);
+    unconfirmedIntents.delete(intent.id);
+    unresolvedCommittedIntents.delete(intent.id);
+  }
 
   /** Each definition startup recovery covers until its record settles. */
   const recoveringDefinitions = new Map<string, Promise<SettledRecovery>>();
@@ -1960,6 +2094,7 @@ export function createPipelineInstallJournal<
       }
     };
     return {
+      id: intent.id,
       async noteDefinition(input): Promise<void> {
         if (
           intent.definitions.some(
@@ -2096,28 +2231,59 @@ export function createPipelineInstallJournal<
         };
         await save();
       },
-      async finish(markerClears = [], subscription): Promise<void> {
+      async finish(
+        markerClears = [],
+        subscription,
+        commitReceiptCiphertext,
+        finishOptions,
+      ): Promise<void> {
         if (markerClears.length === 0) return settle();
+        if (
+          commitReceiptCiphertext !== undefined &&
+          (commitReceiptCiphertext.length === 0 ||
+            !BASE64_PATTERN.test(commitReceiptCiphertext))
+        ) {
+          throw new Error('Invalid commit receipt ciphertext.');
+        }
         await assertWritable();
-        // Recovery switches from rollback to cleanup at this durable write.
-        await writeIntent({
+        const committedIntent: IntentFile = {
           ...intent,
           markerClears,
           ...(subscription && { subscription }),
-        });
+          ...(commitReceiptCiphertext !== undefined && {
+            commitReceiptCiphertext,
+          }),
+        };
+        // Recovery switches from rollback to cleanup at this durable write.
+        await writeIntent(committedIntent);
         intent.markerClears = markerClears;
+        if (subscription) intent.subscription = subscription;
+        if (commitReceiptCiphertext !== undefined) {
+          intent.commitReceiptCiphertext = commitReceiptCiphertext;
+        }
+        const deferReceipt =
+          commitReceiptCiphertext !== undefined &&
+          finishOptions?.deferCommitReceiptFinalization === true;
         try {
           await finalizeCommittedIntent(
             intent.id,
             markerClears,
             subscription,
+            deferReceipt ? undefined : commitReceiptCiphertext,
             'live',
+            deferReceipt ? { keepIntentFile: true } : undefined,
           );
+          if (deferReceipt) {
+            unresolvedCommittedIntents.set(intent.id, committedIntent);
+          }
           written = false;
           release();
           ended('finished');
         } catch (error) {
           unconfirmedIntents.add(intent.id);
+          if (commitReceiptCiphertext !== undefined) {
+            unresolvedCommittedIntents.set(intent.id, committedIntent);
+          }
           ended('unconfirmed');
           logMainProcessWarn(
             '[pipeline-install] Committed install needs marker cleanup',
@@ -2154,5 +2320,8 @@ export function createPipelineInstallJournal<
     whenPipelineDefinitionRecovered,
     pipelineDefinitionRecoveryRefusal,
     beginPipelineInstallIntent,
+    listUnresolvedCommittedReceipts,
+    resumeCommittedImportIntent,
+    settleLiveCommittedImportIntent,
   };
 }

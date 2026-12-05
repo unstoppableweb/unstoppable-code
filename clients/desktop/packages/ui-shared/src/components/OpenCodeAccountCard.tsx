@@ -19,7 +19,7 @@ import {
 
 const METHOD_LABELS: Record<OpenCodeAccountMethod, string> = {
   key: 'API key',
-  oauth: 'Browser sign-in',
+  oauth: 'Browser login',
   external: 'External credentials',
   env: 'Environment variable',
 };
@@ -31,7 +31,7 @@ function usageDescription(usage: OpenCodeAccountUsage | undefined): string {
     case 'not-selected':
       return 'Select this account in OpenCode to view usage';
     case 'sign-in-required':
-      return 'Sign in again to view usage';
+      return 'Log in again to view usage';
     case 'unavailable':
       return 'Usage is unavailable. Refresh to try again.';
     default:
@@ -96,7 +96,7 @@ export function OpenCodeAccountCard({
                   {account.needsSignIn && (
                     <>
                       {' · '}
-                      <StatusLabel>Sign in again</StatusLabel>
+                      <StatusLabel>Log in again</StatusLabel>
                     </>
                   )}
                   <span className="block">
@@ -149,8 +149,8 @@ export function OpenCodeAccountCard({
           title="Account settings"
           detail={
             onManageProviders
-              ? 'Add or update provider sign-ins'
-              : 'Open OpenCode settings in the desktop app to manage provider sign-ins'
+              ? 'Add or update provider logins'
+              : 'Open OpenCode settings in the desktop app to manage provider logins'
           }
           trailingKind="action"
           trailing={

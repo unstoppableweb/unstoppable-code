@@ -5,6 +5,7 @@ import type {
 } from '../agents/delegation/record-reader-contract';
 import { DELEGATION_COMPATIBILITY_PAGE_LIMITS } from '../agents/delegation/record-reader-contract';
 import type { DelegationReadMetadataSource } from '@canopy/desktop-shared/node/delegation/record-read-metadata';
+import { isChatScopeSecureStorageUnavailable } from '../lib/chat-scope-file-codec';
 import { DelegationRegistryOperationError } from '../lib/chat-delta-journal/delegation-registry-error';
 import type {
   DelegationRegistryOperations,
@@ -2209,9 +2210,14 @@ export class ChatStateV2Repository {
             { cause },
           );
           // Waiting on a live host settles on its own, and an operating-system
-          // I/O failure (EIO, EBUSY, EMFILE, ...) may clear; the next access
-          // retries those. Integrity failures stay sticky until releaseScope.
-          if (!transient && !isOperatingSystemFailure(cause))
+          // I/O failure (EIO, EBUSY, EMFILE, ...) or unavailable OS secure
+          // storage for a sealed scope may clear; the next access retries
+          // those. Integrity failures stay sticky until releaseScope.
+          if (
+            !transient &&
+            !isOperatingSystemFailure(cause) &&
+            !isChatScopeSecureStorageUnavailable(cause)
+          )
             entry.loadError = error;
           throw error;
         } finally {

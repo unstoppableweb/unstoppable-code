@@ -507,7 +507,7 @@ function failure(
     return refused(
       'cloud_unavailable',
       payload.kind === 'unauthenticated'
-        ? 'Sign in to run workflows in the cloud.'
+        ? 'Log in to run workflows in the cloud.'
         : "Cloud runs aren't available right now. Run on this computer, or try again later.",
     );
   return refused('cloud_run_refused', refusalMessage(payload));

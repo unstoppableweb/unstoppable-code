@@ -177,7 +177,7 @@ export function PairComputerDialog({
           content: (
             <Notice
               intent="attention"
-              title="Sign in to pair computers"
+              title="Log in to pair computers"
               data-testid="remote-access-pair-signed-out"
               actions={
                 <NoticeButton variant="primary" onClick={openAccounts}>

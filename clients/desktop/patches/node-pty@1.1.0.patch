@@ -1,0 +1,112 @@
+diff --git a/lib/unixTerminal.js b/lib/unixTerminal.js
+index 1ec12f796a822c78fba9ad7f6448c3987e325c23..b4097d72b074a6af4fef791ad42b535382912b67 100644
+--- a/lib/unixTerminal.js
++++ b/lib/unixTerminal.js
+@@ -152,6 +152,13 @@ var UnixTerminal = /** @class */ (function (_super) {
+         enumerable: false,
+         configurable: true
+     });
++    UnixTerminal.prototype._close = function () {
++        var _a;
++        // Closing the read side also ends queued input, before the child exits.
++        // open() creates a terminal without a custom writer.
++        (_a = this._writeStream) === null || _a === void 0 ? void 0 : _a.dispose();
++        _super.prototype._close.call(this);
++    };
+     UnixTerminal.prototype._write = function (data) {
+         this._writeStream.write(data);
+     };
+@@ -283,12 +290,16 @@ var CustomWriteStream = /** @class */ (function () {
+         this._fd = _fd;
+         this._encoding = _encoding;
+         this._writeQueue = [];
++        this._disposed = false;
+     }
+     CustomWriteStream.prototype.dispose = function () {
++        this._disposed = true;
++        this._writeQueue.length = 0;
+         clearImmediate(this._writeImmediate);
+         this._writeImmediate = undefined;
+     };
+     CustomWriteStream.prototype.write = function (data) {
++        if (this._disposed) return;
+         // Writes are put in a queue and processed asynchronously in order to handle
+         // backpressure from the kernel buffer.
+         var buffer = typeof data === 'string'
+@@ -304,7 +315,7 @@ var CustomWriteStream = /** @class */ (function () {
+     CustomWriteStream.prototype._processWriteQueue = function () {
+         var _this = this;
+         this._writeImmediate = undefined;
+-        if (this._writeQueue.length === 0) {
++        if (this._disposed || this._writeQueue.length === 0) {
+             return;
+         }
+         var task = this._writeQueue[0];
+@@ -312,6 +323,8 @@ var CustomWriteStream = /** @class */ (function () {
+         // than using the `net.Socket`/`tty.WriteStream` wrappers which swallow and
+         // mask errors like EAGAIN and can cause the thread to block indefinitely.
+         fs.write(this._fd, task.buffer, task.offset, function (err, written) {
++            // A real write can complete after close/dispose. Never restart its queue.
++            if (_this._disposed) return;
+             if (err) {
+                 if ('code' in err && err.code === 'EAGAIN') {
+                     // `setImmediate` is used to yield to the event loop and re-attempt
+diff --git a/src/unixTerminal.ts b/src/unixTerminal.ts
+index 98733dc0cd752b554bd94e45904ca341ad141bba..39fc7324bd899f67c17594587c301883cb3268af 100644
+--- a/src/unixTerminal.ts
++++ b/src/unixTerminal.ts
+@@ -166,6 +166,13 @@ export class UnixTerminal extends Terminal {
+     this._forwardEvents();
+   }
+ 
++  protected _close(): void {
++    // Closing the read side also ends queued input, before the child exits.
++    // open() creates a terminal without a custom writer.
++    this._writeStream?.dispose();
++    super._close();
++  }
++
+   protected _write(data: string | Buffer): void {
+     this._writeStream.write(data);
+   }
+@@ -315,6 +322,7 @@ class CustomWriteStream implements IDisposable {
+ 
+   private readonly _writeQueue: IWriteTask[] = [];
+   private _writeImmediate: NodeJS.Immediate | undefined;
++  private _disposed = false;
+ 
+   constructor(
+     private readonly _fd: number,
+@@ -323,11 +331,14 @@ class CustomWriteStream implements IDisposable {
+   }
+ 
+   dispose(): void {
++    this._disposed = true;
++    this._writeQueue.length = 0;
+     clearImmediate(this._writeImmediate);
+     this._writeImmediate = undefined;
+   }
+ 
+   write(data: string | Buffer): void {
++    if (this._disposed) return;
+     // Writes are put in a queue and processed asynchronously in order to handle
+     // backpressure from the kernel buffer.
+     const buffer = typeof data === 'string'
+@@ -345,7 +356,7 @@ class CustomWriteStream implements IDisposable {
+   private _processWriteQueue(): void {
+     this._writeImmediate = undefined;
+ 
+-    if (this._writeQueue.length === 0) {
++    if (this._disposed || this._writeQueue.length === 0) {
+       return;
+     }
+ 
+@@ -355,6 +366,8 @@ class CustomWriteStream implements IDisposable {
+     // than using the `net.Socket`/`tty.WriteStream` wrappers which swallow and
+     // mask errors like EAGAIN and can cause the thread to block indefinitely.
+     fs.write(this._fd, task.buffer, task.offset, (err, written) => {
++      // A real write can complete after close/dispose. Never restart its queue.
++      if (this._disposed) return;
+       if (err) {
+         if ('code' in err && err.code === 'EAGAIN') {
+           // `setImmediate` is used to yield to the event loop and re-attempt

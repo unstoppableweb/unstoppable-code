@@ -22,6 +22,7 @@ import {
   APP_ADVISOR_PROJECT_ID,
   COWORK_HOME_WORKTREE_ID,
   IPC_CHANNELS,
+  PIPELINE_EDITOR_PROJECT_ID,
   STANDALONE_CHAT_PROJECT_ID,
   type ChatSearchCatalogEntry,
   type ChatSearchQueryRequest,
@@ -48,6 +49,7 @@ import {
   getArchivedContainerSummaryPath,
   getArchivedContainersRootDir,
   getChatSearchIndexPath,
+  getLegacyChatSearchIndexPath,
   getWorkspaceChatArchivesFilePath,
   getWorkspaceChatHistoryDir,
   getWorkspaceChatHistoryRootDir,
@@ -80,7 +82,10 @@ import {
   type SourceFingerprint,
   type TrackedPlanIndexEntry,
 } from './indexer';
-import { openChatSearchDatabase } from './schema';
+import {
+  openChatSearchDatabase,
+  removeLegacyChatSearchIndexFiles,
+} from './schema';
 import { requireSqliteRow } from './sqlite-rows';
 import {
   readArchivedContainerChatArchives,
@@ -260,6 +265,8 @@ type ResolveWorkspaceOwner = (
 ) => Promise<SearchWorkspaceOwner | undefined | null>;
 
 export interface ChatSearchServiceOptions {
+  /** The legacy index the startup purge deletes. */
+  legacyDbPath?: string;
   dbPath?: string;
   /** Explicit deterministic adapter for repository/unit tests. Production always uses the thread. */
   indexerFactory?: (db: DatabaseSync) => ChatSearchIndexer;
@@ -561,6 +568,14 @@ function chatIdFilter(chatIds: readonly string[] | undefined): string {
     : ` AND chat_id IN (${chatIds.map(() => '?').join(', ')})`;
 }
 
+/**
+ * Workflow assistant chats never reach the on-disk index: it is a plaintext
+ * SQLite file, and their content stays out of it (schema version 12).
+ */
+function isUnindexedProject(projectId: string): boolean {
+  return projectId === PIPELINE_EDITOR_PROJECT_ID;
+}
+
 export class ChatSearchService {
   private db: DatabaseSync | null = null;
   private indexer: ChatSearchIndexer | ThreadedChatSearchIndexer | null = null;
@@ -572,6 +587,7 @@ export class ChatSearchService {
   private indexerRecoveryAttempts = 0;
   private readonly hiddenLiveScopes = new Set<string>();
   private readonly dbPath: string;
+  private readonly legacyDbPath: string;
   private readonly debounceMs: number;
   private readonly childSearchWindowMs: number;
   private readonly broadcastDebounceMs: number;
@@ -620,6 +636,7 @@ export class ChatSearchService {
     this.threadedIndexerFactory =
       options.threadedIndexerFactory ?? createThreadedChatSearchIndexer;
     this.dbPath = options.dbPath ?? getChatSearchIndexPath();
+    this.legacyDbPath = options.legacyDbPath ?? getLegacyChatSearchIndexPath();
     this.largeQueryBodyThresholdBytes =
       options.largeQueryBodyThresholdBytes ?? LARGE_QUERY_BODY_THRESHOLD_BYTES;
     this.resolveWorkspaceOwner =
@@ -635,6 +652,15 @@ export class ChatSearchService {
       options.broadcastDebounceMs ?? DEFAULT_BROADCAST_DEBOUNCE_MS;
     this.broadcastUpdated =
       options.broadcastUpdated ?? broadcastChatSearchUpdated;
+  }
+
+  /**
+   * Startup purge of the index builds before schema 12 wrote, which can hold
+   * workflow assistant chat text, even when nothing opens search this launch.
+   * That file has its own path, so this never touches the live index.
+   */
+  async purgeStaleStorage(): Promise<void> {
+    await removeLegacyChatSearchIndexFiles(this.legacyDbPath);
   }
 
   ensureInitialScan(): void {
@@ -918,6 +944,7 @@ export class ChatSearchService {
     worktreeId: string,
     data: ChatTabsFile,
   ): void {
+    if (isUnindexedProject(projectId)) return;
     this.queueLiveTabs(projectId, worktreeId, data);
   }
 
@@ -928,6 +955,7 @@ export class ChatSearchService {
     changedTabIds: readonly string[],
     removedTabIds: readonly string[],
   ): void {
+    if (isUnindexedProject(projectId)) return;
     this.queueLiveTabChanges(
       projectId,
       worktreeId,
@@ -951,6 +979,7 @@ export class ChatSearchService {
     delta: ChatTabsWriteDelta | undefined,
     isSnapshotCurrent?: () => boolean,
   ): Promise<void> {
+    if (isUnindexedProject(projectId)) return Promise.resolve();
     return new Promise<{ error: unknown } | undefined>((waiter) => {
       if (delta) {
         this.queueLiveTabChanges(
@@ -1316,6 +1345,7 @@ export class ChatSearchService {
     worktreeId: string,
     chatId: string,
   ): void {
+    if (isUnindexedProject(projectId)) return;
     this.indexWorktreeArchives(projectId, worktreeId);
     this.queueArchivedLiveChat(projectId, worktreeId, chatId);
   }
@@ -1346,6 +1376,7 @@ export class ChatSearchService {
     worktreeId: string,
     tab: PersistedChatTab,
   ): void {
+    if (isUnindexedProject(projectId)) return;
     this.reactivateScope(projectId, worktreeId);
     this.indexWorktreeArchives(projectId, worktreeId);
     this.queueLiveTabEntries(
@@ -1364,6 +1395,7 @@ export class ChatSearchService {
   }
 
   indexWorktreeArchives(projectId: string, worktreeId: string): void {
+    if (isUnindexedProject(projectId)) return;
     const fileKey = this.worktreeArchiveFilePath(projectId, worktreeId);
     if (fileKey === undefined) return;
     this.reactivateScope(projectId, worktreeId);
@@ -1873,7 +1905,12 @@ export class ChatSearchService {
   /** Child admissions do not publish a primary transcript mutation. */
   childSearchDirty(event: ChildSearchDirtyNotification): void {
     const { projectId, worktreeId } = event.scope;
-    if (this.closed || this.isScopeDeleted(projectId, worktreeId)) return;
+    if (
+      this.closed ||
+      isUnindexedProject(projectId) ||
+      this.isScopeDeleted(projectId, worktreeId)
+    )
+      return;
     const generation = this.worktreeGeneration(projectId, worktreeId);
     const key = `child:${JSON.stringify([projectId, worktreeId, event.parentChatId])}`;
     // A pending reconcile reads the parent's current children when it runs,
@@ -2994,6 +3031,8 @@ export class ChatSearchService {
     for (const workspaceEntry of workspaceEntries) {
       if (!workspaceEntry.isDirectory()) continue;
       const projectId = workspaceEntry.name;
+      // A leftover workflow assistant folder must not reach a rebuild either.
+      if (isUnindexedProject(projectId)) continue;
       await this.enumerateFlatJsonSources(
         descriptors,
         dirname(getWorkspaceChatTabsFilePath(projectId, 'placeholder')),

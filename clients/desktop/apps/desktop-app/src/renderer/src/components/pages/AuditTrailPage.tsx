@@ -1,3 +1,4 @@
+import { ensureLibraryAssistantTarget } from '@/components/pipeline/pipelineAssistantScope';
 import { CodeBlock } from '@canopy/ui-shared/components';
 import { type BadgeTone } from '@canopy/ui-shared/primitives/Badge';
 import {
@@ -19,11 +20,7 @@ import type {
   AgentAuditTranscriptResponse,
   AgentTranscriptInjectedPrompt,
 } from '@canopy/desktop-shared/types';
-import {
-  AGENT_AUDIT_EVENT_TYPES,
-  PIPELINE_EDITOR_PROJECT_ID,
-  PIPELINE_EDITOR_WORKTREE_ID,
-} from '@canopy/desktop-shared/types';
+import { AGENT_AUDIT_EVENT_TYPES } from '@canopy/desktop-shared/types';
 import {
   CHAT_LABEL,
   CHAT_UNIT_LABEL,
@@ -392,7 +389,7 @@ function AuditEntryCard({
 }: AuditEntryCardProps): JSX.Element {
   const costLabel = formatAuditCostLabel(entry);
   return (
-    <Surface variant="group" data-testid={`audit-entry-${entry.id}`}>
+    <Surface variant="subtle" data-testid={`audit-entry-${entry.id}`}>
       <div className="flex flex-col px-4 py-4 gap-3">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <Stack gap="tight">
@@ -773,14 +770,21 @@ export function AuditTrailPage(): JSX.Element {
         });
       if (linkTarget.chatId) {
         try {
+          // The Library drawer's scope (phase 01g2). Only a chat recorded in
+          // that scope is selected there: one from a workflow's own scope or
+          // the legacy editor chat stays where it is, and the drawer opens
+          // on its own chat. Opening a workflow's chat from here waits for
+          // the run lineage of phase 04.
+          const target = await ensureLibraryAssistantTarget();
+          // Summary links stored before phase 01g2 name no scope; the entry
+          // records the one its chat ran in.
+          const recordedScope = linkTarget.worktreeId ?? entry.worktreeId;
+          if (recordedScope !== target.worktreeId) return;
           await chatStore.loadTabsForTarget(
-            PIPELINE_EDITOR_PROJECT_ID,
-            PIPELINE_EDITOR_WORKTREE_ID,
+            target.projectId,
+            target.worktreeId,
           );
-          chatStore.switchTab(linkTarget.chatId, {
-            projectId: PIPELINE_EDITOR_PROJECT_ID,
-            worktreeId: PIPELINE_EDITOR_WORKTREE_ID,
-          });
+          chatStore.switchTab(linkTarget.chatId, target);
         } catch {
           // Stay on Pipelines; the drawer will fall back to its persisted tab
           // if the sentinel chat target cannot be hydrated.
@@ -1129,7 +1133,7 @@ export function AuditTrailPage(): JSX.Element {
                         (prompt, index) => (
                           <Surface
                             key={`${prompt.kind}-${String(index)}`}
-                            variant="group"
+                            variant="subtle"
                             gap="item"
                             padding="compact"
                           >
@@ -1199,7 +1203,7 @@ export function AuditTrailPage(): JSX.Element {
                     {transcriptResponse.lines.join('\n')}
                   </CodeBlock>
                 ) : (
-                  <Surface variant="group">
+                  <Surface variant="subtle">
                     <div className="px-3 py-2">
                       <TranscriptViewer
                         transcriptKey={`audit:${transcriptDisplayEntry.id}`}

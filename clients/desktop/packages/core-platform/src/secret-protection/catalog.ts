@@ -72,11 +72,7 @@ export function isNativeArtifactCatalog(
     Array.isArray(architectures) &&
     JSON.stringify(architectures) ===
       JSON.stringify(
-        platform === 'darwin'
-          ? ['arm64', 'x64']
-          : platform === 'win32'
-            ? ['x64']
-            : architectures,
+        platform === 'darwin' ? ['arm64', 'x64'] : architectures,
       ) &&
     architectures.length > 0 &&
     (platform === 'darwin'

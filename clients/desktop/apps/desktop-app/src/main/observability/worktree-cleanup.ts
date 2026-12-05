@@ -1,4 +1,17 @@
 import {
+  auditTranscriptPath,
+  removeWorkflowTranscript,
+  removeEmptyWorkflowScopeDirectory,
+  purgeWorkflowScopeTranscripts,
+  isWorkflowAuditTranscript,
+  forgetWorkflowTranscript,
+} from './workflow-transcripts';
+import {
+  contentFreeAuditLine,
+  contentFreeSessionDiagnosticLine,
+  contentFreeSnapshotRow,
+} from './workflow-audit-projection';
+import {
   mkdir,
   readFile,
   readdir,
@@ -7,21 +20,22 @@ import {
   rm,
   writeFile,
 } from 'node:fs/promises';
-import { dirname } from 'node:path';
-import type {
-  AgentAuditEventType,
-  AgentAuditTranscriptRequest,
-} from '@canopy/desktop-shared/types';
-import { parseAgentAuditEventType } from '@canopy/desktop-shared/types';
+import { dirname, relative, isAbsolute, sep } from 'node:path';
+import type { AgentAuditEventType } from '@canopy/desktop-shared/types';
 import { isSavedWorktreeReference } from '@canopy/core-runtime/node/w5/worktree-storage-keys';
 import {
+  PIPELINE_EDITOR_PROJECT_ID,
+  parseAgentAuditEventType,
+} from '@canopy/desktop-shared/types';
+import {
+  getWorkflowAuditTranscriptsDir,
+  getAgentObservabilityTranscriptFilePath,
   getAgentObservabilityAuditDayFilePath,
   getAgentObservabilityAuditDir,
   getAgentObservabilitySessionEventsDayFilePath,
   getAgentObservabilitySessionEventsDir,
   getAgentObservabilitySnapshotPath,
   getAgentObservabilityTranscriptDayDir,
-  getAgentObservabilityTranscriptFilePath,
   getAgentObservabilityTranscriptIndexDayFilePath,
   getAgentObservabilityTranscriptIndexDir,
   getAgentObservabilityTranscriptsDir,
@@ -68,7 +82,37 @@ function writeCleanupWarning(message: string, detail: string): void {
 }
 
 function isSafeTranscriptPath(transcriptPath: string): boolean {
-  return isPathInside(getAgentObservabilityTranscriptsDir(), transcriptPath);
+  if (isPathInside(getAgentObservabilityTranscriptsDir(), transcriptPath))
+    return true;
+  if (!isPathInside(getWorkflowAuditTranscriptsDir(), transcriptPath))
+    return false;
+  return isSafeWorkflowTranscriptPath(
+    getWorkflowAuditTranscriptsDir(),
+    transcriptPath,
+  );
+}
+
+/** Same containment/shape test on either native path dialect, including Windows. */
+export function isSafeWorkflowTranscriptPath(
+  root: string,
+  transcriptPath: string,
+  paths: {
+    relative(from: string, to: string): string;
+    isAbsolute(path: string): boolean;
+    sep: string;
+  } = { relative, isAbsolute, sep },
+): boolean {
+  const local = paths.relative(root, transcriptPath);
+  const parts = local.split(paths.sep);
+  const [scope, file] = parts;
+  return (
+    !paths.isAbsolute(local) &&
+    parts.length === 2 &&
+    scope !== undefined &&
+    /^[a-zA-Z0-9_-]+$/.test(scope) &&
+    file !== undefined &&
+    /^[a-zA-Z0-9_-]+\.cwfenc$/.test(file)
+  );
 }
 
 function normalizePersistedEntry(
@@ -171,16 +215,6 @@ function entryMatchesWorktree(
   );
 }
 
-function buildTranscriptRequest(
-  entry: Pick<PersistedWorktreeAuditEntry, 'id' | 'eventType' | 'startedAt'>,
-): AgentAuditTranscriptRequest {
-  return {
-    id: entry.id,
-    eventType: entry.eventType,
-    startedAt: entry.startedAt,
-  };
-}
-
 async function rewriteAuditDayFile(
   filePath: string,
   contents: string,
@@ -279,7 +313,8 @@ export async function purgeWorktreeEntriesFromSnapshot(
 
   const nextSnapshot: Record<string, unknown> = {
     ...parsed,
-    recentEntries: keptEntries,
+    // A carried-forward workflow row is written content-free, like a flush.
+    recentEntries: keptEntries.map(contentFreeSnapshotRow),
   };
   const tempPath = `${snapshotPath}.tmp`;
   let completed = false;
@@ -327,24 +362,30 @@ export async function purgePersistedWorktreeObservabilityData(
       }
 
       const parsed = safeJsonParse(trimmed);
-      if (
-        !parsed ||
-        !persistedValueMatchesWorktree(parsed, projectId, worktreeId)
-      ) {
+      if (!parsed) {
         keptLines.push(trimmed);
+        continue;
+      }
+      if (!persistedValueMatchesWorktree(parsed, projectId, worktreeId)) {
+        // A carried-forward workflow row is written content-free.
+        keptLines.push(contentFreeAuditLine(trimmed, parsed));
         continue;
       }
 
       const entry = normalizePersistedEntry(parsed);
       if (entry) {
-        await rm(
-          getAgentObservabilityTranscriptFilePath(
-            buildTranscriptRequest(entry),
-          ),
-          {
+        const transcriptPath = auditTranscriptPath(entry);
+        forgetWorkflowTranscript(transcriptPath);
+        if (isWorkflowAuditTranscript(entry)) {
+          await removeWorkflowTranscript(transcriptPath).catch(() => {});
+        } else {
+          await rm(transcriptPath, { force: true }).catch(() => {});
+        }
+        if (isWorkflowAuditTranscript(entry)) {
+          await rm(getAgentObservabilityTranscriptFilePath(entry), {
             force: true,
-          },
-        ).catch(() => {});
+          }).catch(() => {});
+        }
         await removeDirectoryIfEmpty(
           getAgentObservabilityTranscriptDayDir(day),
         );
@@ -415,14 +456,43 @@ export async function purgePersistedWorktreeObservabilityData(
         continue;
       }
 
-      if (!isSafeTranscriptPath(entry.transcriptPath)) {
+      let target: string | undefined;
+      let legacyTarget: string | undefined;
+      try {
+        const identity = {
+          id: entry.entryId,
+          eventType: entry.eventType,
+          startedAt: entry.startedAt,
+          projectId,
+          worktreeId,
+        };
+        target = auditTranscriptPath(identity);
+        if (isWorkflowAuditTranscript(identity))
+          legacyTarget = getAgentObservabilityTranscriptFilePath(identity);
+        if (entry.transcriptPath === legacyTarget) target = legacyTarget;
+      } catch {
+        // Invalid scope/identity is never a deletion authority.
+      }
+      if (
+        !target ||
+        target !== entry.transcriptPath ||
+        !isSafeTranscriptPath(target)
+      ) {
         writeCleanupWarning(
-          '[observability] skipping transcript deletion outside transcripts root during worktree purge',
-          entry.transcriptPath,
+          '[observability] skipping mismatched transcript index deletion during worktree purge',
+          'identity_path_mismatch',
         );
       } else {
-        await rm(entry.transcriptPath, { force: true }).catch(() => {});
-        await removeDirectoryIfEmpty(dirname(entry.transcriptPath));
+        forgetWorkflowTranscript(target);
+        if (
+          isSafeWorkflowTranscriptPath(getWorkflowAuditTranscriptsDir(), target)
+        ) {
+          await removeWorkflowTranscript(target).catch(() => {});
+          await removeEmptyWorkflowScopeDirectory(target);
+        } else {
+          await rm(target, { force: true }).catch(() => {});
+          await removeDirectoryIfEmpty(dirname(target));
+        }
       }
       removedEntries = true;
     }
@@ -439,6 +509,10 @@ export async function purgePersistedWorktreeObservabilityData(
     await rewriteJsonlFile(filePath, `${keptLines.join('\n')}\n`);
   }
 
+  // Sealed scopes are keyed by worktree id alone; an ordinary project's
+  // worktree that shares the id must never sweep a workflow scope.
+  if (projectId === PIPELINE_EDITOR_PROJECT_ID)
+    await purgeWorkflowScopeTranscripts(worktreeId).catch(() => {});
   await purgeWorktreeEntriesFromSnapshot(projectId, worktreeId);
 }
 
@@ -496,7 +570,8 @@ export async function purgePersistedWorktreeSessionDiagnostics(
       }
 
       if (!entryMatchesWorktree(entry, projectId, worktreeId)) {
-        keptLines.push(trimmed);
+        // A carried-forward workflow record is written content-free.
+        keptLines.push(contentFreeSessionDiagnosticLine(trimmed, parsed));
         continue;
       }
 

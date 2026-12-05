@@ -1,3 +1,4 @@
+import { isWorkflowAuditTranscript } from '../observability/workflow-transcripts';
 import {
   FeedbackArchiveSizeLimitError,
   FeedbackBundleBuilder,
@@ -116,6 +117,7 @@ import { resolveCoworkWorkspaceId } from '../lib/cowork-migration-map';
 import { listWorkEntryIds } from '../lib/cowork-work-entries';
 import { isCoworkWorkspace } from '../lib/workspace-registry';
 import { isErrnoException } from '../lib/type-guards';
+import { isSealedChatScope } from '../lib/chat-scope-file-codec';
 import { validateId } from '../lib/validation';
 import { flushMainProcessLogging } from '../lib/main-process-logging';
 import type { MainLogFlushResult } from '../lib/async-main-log-sink';
@@ -426,6 +428,8 @@ const feedbackFilenamePattern = new RegExp(
 export const feedbackChatDetailsForTests = {
   includeWorktreeChatDetails,
   includeStandaloneChatDetails,
+  includeCanonicalChatDetails,
+  addLegacyChatTabsIfCurrent,
 };
 
 export function releaseTemporaryFeedbackBundle(outputPath: string): void {
@@ -1544,7 +1548,11 @@ async function includeChatProjectMetadata(
   );
 }
 
-/** Preserve raw canonical evidence, including interrupted transactions. */
+/**
+ * Preserve raw canonical evidence, including interrupted transactions. A
+ * sealed workflow assistant scope is left out unread: a bundle carries
+ * neither its plaintext nor its ciphertext.
+ */
 async function includeCanonicalChatDetails(
   builder: FeedbackBundleBuilder,
   root: string,
@@ -1554,6 +1562,11 @@ async function includeCanonicalChatDetails(
   const dataDir = getDataDir();
   const manifest = join(root, 'chat-storage-manifests', `${scopeId}.json`);
   const directory = join(root, 'chat-storage-v2', scopeId);
+  if (isSealedChatScope(root, scopeId)) {
+    builder.recordSkipped(dataRelativeZipPath(manifest), 'policy-excluded');
+    builder.recordSkipped(dataRelativeZipPath(directory), 'policy-excluded');
+    return;
+  }
   const options = {
     sourceRoot: dataDir,
     allowChatContent: true,
@@ -1572,7 +1585,8 @@ async function includeCanonicalChatDetails(
 
 /**
  * A scope with an authority manifest never reads its legacy tabs file again,
- * so a copy left beside it is stale and stays out of the bundle.
+ * so a copy left beside it is stale and stays out of the bundle. No build
+ * writes one for a sealed workflow assistant scope, which never reads one.
  */
 async function addLegacyChatTabsIfCurrent(
   builder: FeedbackBundleBuilder,
@@ -1580,6 +1594,10 @@ async function addLegacyChatTabsIfCurrent(
   scopeId: string,
   tabsPath: string,
 ): Promise<void> {
+  if (isSealedChatScope(root, scopeId)) {
+    builder.recordSkipped(dataRelativeZipPath(tabsPath), 'policy-excluded');
+    return;
+  }
   try {
     await lstat(join(root, 'chat-storage-manifests', `${scopeId}.json`));
     return;
@@ -2188,6 +2206,13 @@ async function includeMatchingTranscripts(
           !auditEntry.hasTranscript ||
           !matches(auditEntry)
         ) {
+          continue;
+        }
+        if (isWorkflowAuditTranscript(auditEntry)) {
+          builder.recordSkipped(
+            `workflow-assistant-chats-v1/audit-transcripts/${auditEntry.worktreeId ?? 'unknown'}`,
+            'policy-excluded',
+          );
           continue;
         }
         let zipPath: string | undefined;

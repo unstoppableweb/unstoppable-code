@@ -35,6 +35,7 @@ import {
 import {
   AgentMcpConnections,
   type McpProxiedToolCallGate,
+  type McpProxiedToolCallTransform,
   type McpProxiedToolListTransform,
 } from './agent-mcp-connections';
 import {
@@ -90,6 +91,7 @@ type WindowAccessor = () => BrowserWindow | null;
 
 export type {
   McpProxiedToolCallGate,
+  McpProxiedToolCallTransform,
   McpProxiedToolListTransform,
 } from './agent-mcp-connections';
 
@@ -618,6 +620,13 @@ export class McpHttpProxyService {
     gate: McpProxiedToolCallGate,
   ): void {
     this.connections.setSessionToolCallGate(sessionId, gate);
+  }
+
+  setSessionToolCallTransform(
+    sessionId: string,
+    transform: McpProxiedToolCallTransform,
+  ): void {
+    this.connections.setSessionToolCallTransform(sessionId, transform);
   }
 
   /** Installs (or replaces) the session's `tools/list` rewrite for its gated routes. */

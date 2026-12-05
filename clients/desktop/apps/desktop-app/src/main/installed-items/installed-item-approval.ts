@@ -16,7 +16,7 @@ export async function authorizeInstalledItemUninstall(
         title: 'Uninstall installed item',
         description:
           request.target.kind === 'account-mcp'
-            ? 'Remove this connection and its sign-in from the account.'
+            ? 'Remove this connection and its login from the account.'
             : request.target.kind === 'mcp-server'
               ? 'Remove this device server, all its configurations and their sign-ins.'
               : 'Remove this installed item and its saved selections.',

@@ -24,7 +24,7 @@ export async function cloudRunsAvailable(): Promise<boolean> {
 }
 
 export const CLOUD_RUNS_UNAVAILABLE_MESSAGE =
-  "Cloud runs aren't available right now: sign in, or try again later.";
+  "Cloud runs aren't available right now: log in, or try again later.";
 
 export async function desktopCloudRunAccess(chat: {
   projectId: string;

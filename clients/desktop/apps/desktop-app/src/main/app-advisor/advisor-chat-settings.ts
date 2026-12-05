@@ -13,6 +13,7 @@ import { codexSpeedFromFastMode } from '@canopy/execution-engine/lib/codex-speed
 import {
   COWORK_HOME_WORKTREE_ID,
   getProviderForModel,
+  isPipelineEditorChatScope,
   requireProviderForModel,
   type AppAdvisorAction,
   type AppAdvisorActionError,
@@ -26,7 +27,7 @@ import {
   type ChatSettingsGuard,
 } from '../lib/chat-settings-route';
 import {
-  PIPELINE_ASSISTANT,
+  pipelineAssistantScope,
   resolveChatTarget,
   resolveScope,
   type AdvisorChatReadHost,
@@ -115,7 +116,7 @@ export type ChatUpdateOutcome =
 /** The main owners these changes use; tests replace them. */
 export interface AdvisorChatSettingsHost extends Pick<
   AdvisorChatReadHost,
-  'readUiState' | 'readTabs' | 'locateCoworkChat'
+  'readUiState' | 'readTabs' | 'locateCoworkChat' | 'pipelineAssistantScope'
 > {
   isMainWindowOpen(): boolean;
   /** Whether the main window's lease serves App Advisor presentation. */
@@ -217,8 +218,11 @@ async function resolveTarget(
     action.type === 'pipeline-assistant-chat.set_thinking_level' ||
     action.type === 'pipeline-assistant-chat.update_plugin_selection' ||
     action.type === 'pipeline-assistant-chat.set_plugin_selections'
-  )
-    return resolveChatTarget(PIPELINE_ASSISTANT, action.chatId, host);
+  ) {
+    const scope = await pipelineAssistantScope(host);
+    if ('error' in scope) return scope;
+    return resolveChatTarget(scope, action.chatId, host);
+  }
   if (
     action.type === 'standalone-chat.set_model' ||
     action.type === 'standalone-chat.set_thinking_level' ||
@@ -522,11 +526,12 @@ async function runPluginSetter(
         ? action.selections
         : emptyChatTabPluginSelections();
   // The Pipeline Assistant always keeps its required skill.
-  const selections =
-    target.projectId === PIPELINE_ASSISTANT.projectId &&
-    target.worktreeId === PIPELINE_ASSISTANT.worktreeId
-      ? withRequiredPipelineEditorSkill(requested)
-      : requested;
+  const selections = isPipelineEditorChatScope(
+    target.projectId,
+    target.worktreeId,
+  )
+    ? withRequiredPipelineEditorSkill(requested)
+    : requested;
   const updated = await host.updateChat({
     projectId: target.projectId,
     worktreeId: target.worktreeId,

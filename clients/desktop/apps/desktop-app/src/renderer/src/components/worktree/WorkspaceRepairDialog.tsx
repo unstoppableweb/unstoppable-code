@@ -35,7 +35,7 @@ export function WorkspaceRepairDialog({
       maxWidth="lg"
     >
       <div className="flex flex-col gap-4 text-s fg-primary">
-        <Surface variant="group" padding="compact">
+        <Surface variant="subtle" padding="compact">
           <div className="flex flex-col text-xs fg-secondary gap-1">
             <div>
               Worktree{' '}

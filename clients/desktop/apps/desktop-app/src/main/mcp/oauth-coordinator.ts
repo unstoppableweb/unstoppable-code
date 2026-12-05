@@ -29,7 +29,7 @@ export interface McpOAuthCoordinator {
 }
 
 export const EMBEDDED_SIGN_IN_NEEDS_LEASE_MESSAGE =
-  'Open this sign-in from the main window.';
+  'Open this login from the main window.';
 
 let installedLeases: McpSignInPresenterLeases | null = null;
 

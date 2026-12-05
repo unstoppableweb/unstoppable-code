@@ -41,13 +41,13 @@ export const LINK_LANDING_UNAVAILABLE =
   'This link no longer works. Ask the person who shared it for a new one.';
 export const LINK_LANDING_NOT_ELIGIBLE =
   "You don't have access to this link. Ask the person who shared it to invite you.";
-export const LINK_LANDING_SIGN_IN = 'Sign in to see what’s shared.';
+export const LINK_LANDING_SIGN_IN = 'Log in to see what’s shared.';
 export const LINK_LANDING_OPEN_FAILED = "Couldn't open this. Try again.";
 const OPEN_LABEL = 'Open';
 const ACCEPT_AND_OPEN_LABEL = 'Accept and open';
 const OPENING_LABEL = 'Opening…';
-const SIGN_IN_LABEL = 'Sign in';
-const SIGNING_IN_LABEL = 'Signing in…';
+const LOG_IN_LABEL = 'Log in';
+const LOGGING_IN_LABEL = 'Logging in…';
 const CLOSE_LABEL = 'Close';
 
 const TEST_ID = 'shared-container-link-landing';
@@ -205,7 +205,7 @@ export function SharedContainerLinkLandingModal({
         aria-disabled={signingIn}
         data-testid={`${TEST_ID}-sign-in-action`}
       >
-        {signingIn ? SIGNING_IN_LABEL : SIGN_IN_LABEL}
+        {signingIn ? LOGGING_IN_LABEL : LOG_IN_LABEL}
       </Button>
     );
   } else if (phase.kind === 'loading') {

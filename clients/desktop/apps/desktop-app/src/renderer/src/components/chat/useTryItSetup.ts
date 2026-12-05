@@ -262,7 +262,7 @@ export function useTryItSetup(input: UseTryItSetupInput): TryItSetup {
       if (embedded && !useTryItSetupPaneStore.getState().reserve(attempt)) {
         setPhase('failed');
         setFailure(
-          'Another connection is using the sign-in panel. Finish or close it, then retry.',
+          'Another connection is using the login panel. Finish or close it, then retry.',
         );
         return;
       }
@@ -278,7 +278,7 @@ export function useTryItSetup(input: UseTryItSetupInput): TryItSetup {
           if (!embeddedUrl) {
             fail(
               attempt,
-              "Couldn't open the sign-in panel. Open in default browser to continue.",
+              "Couldn't open the login panel. Open in default browser to continue.",
             );
             return;
           }
@@ -293,7 +293,7 @@ export function useTryItSetup(input: UseTryItSetupInput): TryItSetup {
             onError: (): void =>
               fail(
                 attempt,
-                "Couldn't open the sign-in panel. Open in default browser to continue.",
+                "Couldn't open the login panel. Open in default browser to continue.",
               ),
           });
           if (!opened)

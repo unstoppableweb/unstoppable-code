@@ -479,7 +479,7 @@ linux('Cursor account usage on Linux', () => {
   });
 
   it("never uses the user's own CLI sign-in when the managed one is missing", async () => {
-    installCli(': no managed sign-in');
+    installCli(': no managed login');
     expect(await readUsage()).toMatchObject({
       authState: 'unauthenticated',
       errorInfo: { kind: 'auth' },

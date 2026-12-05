@@ -17,19 +17,21 @@ import {
 } from './DesktopAccountDeviceSlots';
 import { useGitHubRowsInHostedPage } from './DesktopIntegrationsDeviceSlots';
 import { useNotificationRowsInHostedPage } from './DesktopNotificationsDeviceSlots';
-import {
-  SlackMentionsFallback,
-  type SlackFallbackHostState,
-} from './DesktopSlackSettings';
+
+/** Where the hosted account page above the device sections stands. */
+export type HostedAccountPageState =
+  | 'loading'
+  | 'signed_out'
+  | 'error'
+  | 'unavailable'
+  | 'ready';
 
 /**
  * Desktop-only sections under a hosted account page (rendered through the
  * shared frame's `after` region). They hold what is stored on this computer
  * rather than in the account: this computer's cloud sign-in, notification
  * preferences (only while the shared page is not showing them itself),
- * GitHub sign-in, Linear key, the Slack mentions turn-off
- * fallback (the switch itself sits in the shared Slack section) and
- * personal-catalog choice.
+ * GitHub sign-in, Linear key and personal-catalog choice.
  *
  * No section is headed "On this computer": that heading said where a
  * setting is stored, not what it does, and signed out it sat over the
@@ -82,7 +84,7 @@ function AccountPageDeviceSettings({
   return (
     <DeviceSettingsRegion page={page}>
       <SettingsSection
-        ariaLabel="Sign in"
+        ariaLabel="Log in"
         dataTestId="account-device-card-cloud-account"
       >
         {/* Signed out this is the page: the centered sign-in. Otherwise the
@@ -108,7 +110,7 @@ function AccountPageDeviceSettings({
 function ProfilePageDeviceSettings({
   hostState,
 }: {
-  readonly hostState: SlackFallbackHostState;
+  readonly hostState: HostedAccountPageState;
 }): JSX.Element | null {
   const inHostedPage = useDeviceRowInHostedPage('profile');
   if (inHostedPage || hostState === 'signed_out' || hostState === 'loading')
@@ -172,14 +174,22 @@ function NotificationsDeviceRegion(): JSX.Element {
 /**
  * This computer's Connections rows: the GitHub sign-in, on its own only while
  * the shared page is not showing it in its GitHub card (see
- * `DesktopIntegrationsDeviceSlots`), the Linear key and the Slack mentions
- * turn-off fallback (the switch itself sits in the shared Slack section).
+ * `DesktopIntegrationsDeviceSlots`) and the Linear key. Listening for a
+ * messaging channel has no switch here: its only control is the channel
+ * row's Turn on in Messaging apps (CAN-9004).
+ *
+ * The turn-off fallback this page once showed when the Slack rows were
+ * absent is gone by design (CAN-9002 design review). A person can still stop
+ * Slack starting work in each state where the rows are absent:
+ * - the web's Slack gate is off, or Slack isn't configured: the mention
+ *   resolver refuses every mention (`not_enabled`, `slack_unavailable`);
+ * - this computer is signed out: its relay and every hosted session belong
+ *   to the signed-in account, so none reaches it;
+ * - the page failed to load: turning off Remote access's "Allow your other
+ *   devices to control this computer" (`ALLOW_INCOMING_LABEL`) ends every
+ *   hosted session on this computer, Slack's included.
  */
-function IntegrationsPageDeviceSettings({
-  hostState,
-}: {
-  readonly hostState: SlackFallbackHostState;
-}): JSX.Element {
+function IntegrationsPageDeviceSettings(): JSX.Element {
   const githubInHostedPage = useGitHubRowsInHostedPage();
   return (
     <DeviceSettingsRegion page="integrations">
@@ -201,7 +211,6 @@ function IntegrationsPageDeviceSettings({
           <LinearKeyRow />
         </SettingsGroup>
       </SettingsSection>
-      <SlackMentionsFallback hostState={hostState} />
     </DeviceSettingsRegion>
   );
 }
@@ -209,11 +218,8 @@ function IntegrationsPageDeviceSettings({
 export interface AccountDeviceSettingsProps {
   /** The hosted account page the sections sit under. */
   readonly page: AccountSettingsPage;
-  /**
-   * Where the hosted page above stands; Integrations shows the Slack
-   * turn-off fallback only once it has settled without the Slack section.
-   */
-  readonly hostState: SlackFallbackHostState;
+  /** Where the hosted page above stands. */
+  readonly hostState: HostedAccountPageState;
 }
 
 /**
@@ -242,7 +248,7 @@ export function AccountDeviceSettings({
     case 'notifications':
       return <NotificationsPageDeviceSettings />;
     case 'integrations':
-      return <IntegrationsPageDeviceSettings hostState={hostState} />;
+      return <IntegrationsPageDeviceSettings />;
     case 'digests':
     case 'model-providers':
     case 'ai-gateway':

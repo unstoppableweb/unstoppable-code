@@ -2,7 +2,6 @@ import type { AgentSentReceivingContext } from '@canopy/ui-shared';
 import { TranscriptSearchRevealContext } from './transcript-search-reveal';
 import { memo, type ReactNode } from 'react';
 import {
-  BotGlyph,
   BotSilentTurnNote,
   MARKDOWN_ROOT_PROPS,
   useChatMessageContextMenu,
@@ -14,10 +13,10 @@ import { useLabsExperimentEnabled } from '@/stores/labsExperimentsStore';
 import type { AppliedOrgMemoryTurn, PendingQuestion } from '@/stores/chatStore';
 import { ChatBlockRenderer, ChatVisualResult } from './ChatBlockRenderer';
 import { getDisplayBlockKey } from './display-block-keys';
+import { rendersNothing, rowRendersNothing } from './work-card-stack';
 import { LAYOUT_BLOCK_TYPES } from '@canopy/desktop-shared/lib/transcript-fingerprint';
 import { UserBubble } from './UserBubble';
 import type { DisplayMessage } from './types';
-import { useBotReplyGlyph } from '@/components/bots/BotReplyGlyphContext';
 
 /** What started a wake's task: its tool call, else the prompt that made it. */
 export interface SpawningCallTarget {
@@ -94,8 +93,6 @@ export const ChatMessageItem = memo(function ChatMessageItem({
       ),
     });
   const botsEnabled = useLabsExperimentEnabled(BOTS_EXPERIMENT_ID);
-  // A Bot's Primary chat puts its glyph beside each reply (BOTS-09).
-  const botReplyGlyph = useBotReplyGlyph();
   const wake = message.blocks[0];
   if (message.role === 'system' && wake?.type === 'wake_boundary') {
     const target: SpawningCallTarget = {
@@ -240,14 +237,7 @@ export const ChatMessageItem = memo(function ChatMessageItem({
   // streaming artifacts) must not mount a wrapper div: the transcript's
   // space-y rules give even an empty div a margin slot, which makes the
   // bubble→reply gap visibly wider in turns that carry one.
-  const hasVisibleBlocks = message.blocks.some(
-    (block) =>
-      !(
-        (block.type === 'text' || block.type === 'thinking') &&
-        block.text.trim().length === 0
-      ),
-  );
-  if (!hasVisibleBlocks) {
+  if (rowRendersNothing(message.blocks)) {
     return null;
   }
 
@@ -265,43 +255,38 @@ export const ChatMessageItem = memo(function ChatMessageItem({
         // descendants still receive their own events through the shared guard.
         {...contextMenuTarget}
       >
-        {botReplyGlyph !== null &&
-          message.role === 'assistant' &&
-          message.blocks.some(
-            (block) => block.type === 'text' && block.text.trim().length > 0,
-          ) && (
-            <span className="mt-0.5 shrink-0" data-testid="bot-reply-glyph">
-              <BotGlyph value={botReplyGlyph} size="xs" />
-            </span>
-          )}
         <div className="flex flex-col min-w-0 max-w-full text-s fg-primary has-[[data-testid=ask-user-question-card]]:w-full has-[[data-testid=chat-visual-block]]:w-full has-[[data-chat-notice]]:w-full has-[[data-step-row]]:w-full gap-1">
-          {message.blocks.map((block, i) => (
-            <ChatBlockRenderer
-              key={getDisplayBlockKey(block, i + blockKeyOffset)}
-              block={block}
-              streaming={streaming}
-              settled={settled || i < message.blocks.length - 1}
-              turnSettled={turnSettled}
-              chatPendingQuestions={chatPendingQuestions}
-              invocableMentionIndex={
-                message.role === 'assistant' ? invocableMentionIndex : null
-              }
-              filePathMentionIndex={
-                message.role === 'assistant' ? filePathMentionIndex : null
-              }
-              originChatTabId={originChatTabId}
-              originMessageId={message.id}
-              isCodeReviewChat={isCodeReviewChat}
-              stripAgentCitations={message.role === 'assistant'}
-              isSystemMessage={message.role === 'system'}
-              isAssistantMessage={message.role === 'assistant'}
-              progressiveMarkdown={
-                message.role === 'assistant' &&
-                turnExpanded &&
-                !forceSearchExpanded
-              }
-            />
-          ))}
+          {/* A blank block mounts nothing, so it takes no gap in this
+              column (the work card stack relies on the same rule). */}
+          {message.blocks.map((block, i) =>
+            rendersNothing(block) ? null : (
+              <ChatBlockRenderer
+                key={getDisplayBlockKey(block, i + blockKeyOffset)}
+                block={block}
+                streaming={streaming}
+                settled={settled || i < message.blocks.length - 1}
+                turnSettled={turnSettled}
+                chatPendingQuestions={chatPendingQuestions}
+                invocableMentionIndex={
+                  message.role === 'assistant' ? invocableMentionIndex : null
+                }
+                filePathMentionIndex={
+                  message.role === 'assistant' ? filePathMentionIndex : null
+                }
+                originChatTabId={originChatTabId}
+                originMessageId={message.id}
+                isCodeReviewChat={isCodeReviewChat}
+                stripAgentCitations={message.role === 'assistant'}
+                isSystemMessage={message.role === 'system'}
+                isAssistantMessage={message.role === 'assistant'}
+                progressiveMarkdown={
+                  message.role === 'assistant' &&
+                  turnExpanded &&
+                  !forceSearchExpanded
+                }
+              />
+            ),
+          )}
         </div>
       </div>
       {contextMenu}

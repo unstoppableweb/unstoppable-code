@@ -10,8 +10,11 @@ import { applyPluginUpdateToMarketplaceCaches } from '@/hooks/useMarketplaceList
 /** Resolve the original identity from disk; aliases and case-folded UI keys are not install IDs. */
 export async function installRecommendedPlugin(
   keys: readonly string[],
-): Promise<PluginInfo> {
+  canApply: () => boolean | Promise<boolean>,
+): Promise<PluginInfo | undefined> {
   const cache = await window.plugins.loadMarketplacesCacheOnly();
+  const allowed = canApply();
+  if (!(typeof allowed === 'boolean' ? allowed : await allowed)) return;
   const plugin = cache.data?.marketplaces
     .flatMap((marketplace) => marketplace.plugins)
     .find((candidate) =>

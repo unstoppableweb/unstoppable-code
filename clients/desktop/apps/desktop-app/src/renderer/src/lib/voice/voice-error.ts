@@ -3,14 +3,11 @@ import { localPlatform } from '@/lib/local-platform';
 import type { VoiceMicrophoneFailureReason } from './voice-types';
 
 export type VoiceErrorKind =
-  | 'dictation-disabled'
-  | 'speech-permission-denied'
   | 'microphone-permission-denied'
   | 'microphone-permission-not-determined'
   | 'microphone-restricted'
   | 'no-input-device'
   | 'device-unavailable'
-  | 'language-unavailable'
   | 'unsupported'
   | 'generic';
 
@@ -27,10 +24,6 @@ export interface VoiceErrorGuidance {
   settingsLabel?: string;
 }
 
-const DICTATION_SETTINGS_URL =
-  'x-apple.systempreferences:com.apple.Keyboard-Settings.extension?Dictation';
-export const SPEECH_PRIVACY_SETTINGS_URL =
-  'x-apple.systempreferences:com.apple.preference.security?Privacy_SpeechRecognition';
 export const MICROPHONE_PRIVACY_SETTINGS_URL =
   'x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone';
 
@@ -166,127 +159,71 @@ export function unknownMicrophoneFailureGuidance(
 }
 
 /**
- * Map a raw error message (from the Swift helper, the macOS permission
- * handler, or a thrown VoicePermissionError) into a structured guidance
- * payload the UI can render.
+ * Map a raw error message (from the speech engine, the microphone, or a
+ * thrown VoicePermissionError) into a structured guidance payload the UI
+ * can render. Dictation recognizes speech in the app on every platform, so
+ * no operating system speech setting can be at fault; on macOS only the
+ * microphone permission can block it.
  */
 export function classifyVoiceError(
   message: string | null,
   platform: NodeJS.Platform = localPlatform(),
 ): VoiceErrorGuidance {
-  if (platform === 'linux') {
-    return classifyLinuxVoiceError(message);
-  }
   const raw = (message ?? '').toLowerCase();
-
-  if (
-    raw.includes('siri and dictation') ||
-    raw.includes('dictation are not available') ||
-    raw.includes('dictation is disabled') ||
-    raw.includes('dictation are disabled')
-  ) {
-    return {
-      kind: 'dictation-disabled',
-      title: 'Enable dictation in macOS',
-      steps: [
-        'Open System Settings → Keyboard → Dictation.',
-        'Turn Dictation on. macOS may take a moment to download the language model.',
-        `Return to ${brandText.appName} and click the microphone again.`,
-      ],
-      settingsUrl: DICTATION_SETTINGS_URL,
-      settingsLabel: 'Open Keyboard Settings',
-    };
+  if (platform !== 'linux') {
+    // Naming the microphone is not by itself evidence of a denial —
+    // messages like "microphone unavailable" are capture failures — and the
+    // denial copy asserts macOS will not ask again, so over-matching here
+    // sends users to a Settings toggle that is already on. Require a denial
+    // signal alongside it.
+    const namesMicrophone = raw.includes('microphone');
+    const signalsDenial =
+      raw.includes('denied') ||
+      raw.includes('refused') ||
+      raw.includes('not allowed') ||
+      raw.includes('blocked');
+    if (
+      (namesMicrophone && signalsDenial) ||
+      raw.includes('permission denied') ||
+      raw.includes('not allowed')
+    ) {
+      return microphoneDeniedGuidance();
+    }
   }
-
-  if (
-    raw.includes('on-device speech recognition unavailable') ||
-    raw.includes('locale') ||
-    raw.includes('language')
-  ) {
-    return {
-      kind: 'language-unavailable',
-      title: 'Install a speech recognition language',
-      steps: [
-        'Open System Settings → Keyboard → Dictation.',
-        `Add English under Languages — macOS will download the on-device model ${brandText.appName} currently uses.`,
-        `Return to ${brandText.appName} once the download finishes.`,
-      ],
-      settingsUrl: DICTATION_SETTINGS_URL,
-      settingsLabel: 'Open Keyboard Settings',
-    };
-  }
-
-  if (
-    raw.includes('speech authorization denied') ||
-    raw.includes('speechrecognizer') ||
-    (raw.includes('speech recognition') && raw.includes('denied'))
-  ) {
-    return {
-      kind: 'speech-permission-denied',
-      title: `Allow speech recognition for ${brandText.appName}`,
-      steps: [
-        'Open System Settings → Privacy & Security → Speech Recognition.',
-        `Toggle ${brandText.appName} on (you may need to unlock settings first).`,
-        `Return to ${brandText.appName} and click the microphone again.`,
-      ],
-      settingsUrl: SPEECH_PRIVACY_SETTINGS_URL,
-      settingsLabel: 'Open Speech Recognition Privacy',
-    };
-  }
-
-  // Naming the microphone is not by itself evidence of a denial — messages
-  // like "microphone unavailable" are capture failures — and the denial copy
-  // asserts macOS will not ask again, so over-matching here sends users to a
-  // Settings toggle that is already on. Require a denial signal alongside it,
-  // mirroring the two-token shape used for speech recognition above.
-  const namesMicrophone = raw.includes('microphone');
-  const signalsDenial =
-    raw.includes('denied') ||
-    raw.includes('refused') ||
-    raw.includes('not allowed') ||
-    raw.includes('blocked');
-  if (
-    (namesMicrophone && signalsDenial) ||
-    raw.includes('permission denied') ||
-    raw.includes('not allowed')
-  ) {
-    return microphoneDeniedGuidance();
-  }
-
-  if (
-    raw.includes('unsupported') ||
-    raw.includes('not supported') ||
-    raw.includes('speechanalyzer requires macos 26 or later') ||
-    raw.includes('macos 26 or later')
-  ) {
+  // Match the exact reasons VoiceService sends for the Linux probe codes, so
+  // a helper error that merely mentions a missing file isn't mistaken for
+  // one. A missing speech model arrives typed (`speechModelMissingGuidance`).
+  if (raw.includes('it needs avx')) {
     return {
       kind: 'unsupported',
-      title: 'Voice input is unavailable on this device',
+      title: 'Dictation is unavailable on this computer',
       steps: [
-        `macOS 26 or later is required for voice dictation in ${brandText.appName}.`,
-        `If you are already on macOS 26+, try restarting ${brandText.appName}. If the problem persists, disable voice input.`,
+        "This computer's processor doesn't support the instructions (AVX) dictation needs.",
       ],
     };
   }
-
+  if (raw.includes("isn't included in this build")) {
+    return {
+      kind: 'unsupported',
+      title: 'Dictation is unavailable in this build',
+      steps: [`This build of ${brandText.appName} doesn't include dictation.`],
+    };
+  }
   return {
     kind: 'generic',
     title: "Couldn't start voice dictation",
     steps: [
-      'macOS reported the following error while starting voice input:',
+      'Dictation reported the following error while starting:',
       message?.trim() || 'Unknown error.',
-      'Check System Settings → Keyboard → Dictation and Privacy & Security → Speech Recognition.',
+      `Try again. If it keeps failing, restart ${brandText.appName}.`,
     ],
-    settingsUrl: DICTATION_SETTINGS_URL,
-    settingsLabel: 'Open Keyboard Settings',
   };
 }
 
 /*
- * Linux: dictation runs in the bundled helper with a downloaded speech model,
- * and there is no system permission or Settings pane to send anyone to. The
- * failures are a missing model, a processor without AVX, a missing or busy
- * microphone, or the helper itself.
+ * Linux has no system microphone permission or Settings pane to send anyone
+ * to: the failures are a missing or busy microphone, or something on the
+ * computer blocking capture.
  */
 
 function linuxMicrophoneFailureGuidance(
@@ -324,38 +261,6 @@ function linuxMicrophoneFailureGuidance(
         ],
       };
   }
-}
-
-function classifyLinuxVoiceError(message: string | null): VoiceErrorGuidance {
-  const raw = (message ?? '').toLowerCase();
-  // Match the exact reasons VoiceService sends for the Linux probe codes, so
-  // a helper error that merely mentions a missing file isn't mistaken for
-  // one. A missing speech model arrives typed (`speechModelMissingGuidance`).
-  if (raw.includes('it needs avx')) {
-    return {
-      kind: 'unsupported',
-      title: 'Dictation is unavailable on this computer',
-      steps: [
-        "This computer's processor doesn't support the instructions (AVX) dictation needs.",
-      ],
-    };
-  }
-  if (raw.includes("isn't included in this build")) {
-    return {
-      kind: 'unsupported',
-      title: 'Dictation is unavailable in this build',
-      steps: [`This build of ${brandText.appName} doesn't include dictation.`],
-    };
-  }
-  return {
-    kind: 'generic',
-    title: "Couldn't start voice dictation",
-    steps: [
-      'Dictation reported the following error while starting:',
-      message?.trim() || 'Unknown error.',
-      `Try again. If it keeps failing, restart ${brandText.appName}.`,
-    ],
-  };
 }
 
 /**

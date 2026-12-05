@@ -55,7 +55,7 @@ import { brandText } from './brand';
  * in full (WCAG 2.5.3, Label in Name). `guest-sign-in-cta-fit.spec.mjs` asserts
  * it fits; run it after changing this string.
  */
-export const GUEST_SIGN_IN_CTA_LABEL: string = 'Sign in for more';
+export const GUEST_SIGN_IN_CTA_LABEL: string = 'Log in for more';
 
 /**
  * The reassurance clause every guest-facing sign-in prompt closes on: nothing
@@ -89,7 +89,7 @@ export const GUEST_WORK_PRESERVED: string = GUEST_WORK_PRESERVED_COPY;
  * guest already has is an argument against signing in anyway.
  */
 export const GUEST_UPGRADE_NUDGE_BODY: string =
-  'Sign in to sync your work across devices, and check on your agents from your phone or any browser. Your guest work comes with you.';
+  'Log in to sync your work across devices, and check on your agents from your phone or any browser. Your guest work comes with you.';
 
 // ---------------------------------------------------------------------------
 // CAN-3026 — the guest model gate.
@@ -122,7 +122,7 @@ export const GUEST_UPGRADE_NUDGE_BODY: string =
  * the import. Every other export in this file already reads it at call time.
  */
 export function guestModelGateTitle(): string {
-  return `Sign in to ${brandText.appName} Cloud`;
+  return `Log in to ${brandText.appName} Cloud`;
 }
 
 /**

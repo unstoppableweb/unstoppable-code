@@ -37,7 +37,7 @@ const EMPTY_FILTERS: Filters = { connections: [], projects: [], people: [] };
 const REASON_COPY: Readonly<Record<string, string>> = {
   toolLimited: 'Tool not allowed in this project',
   notOnProject: 'Not on the project',
-  claimInvalid: 'No valid project sign-in',
+  claimInvalid: 'No valid project login',
   otherOrganization: 'Another organization’s project',
   projectArchived: 'Project archived',
   notInProject: 'Not shared with the project',

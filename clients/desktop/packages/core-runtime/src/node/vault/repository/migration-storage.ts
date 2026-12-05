@@ -535,6 +535,8 @@ export function createMigrationStorage(
         outcome(attempt).kind !== 'committed'
       )
         throw new Error('Migration import is not committed.');
+      // Recovery runs on every start; a done slot's journal stays as it is.
+      if (journal.head.authority === 'vault') return;
       write(stored, {
         ...journal,
         head: { ...journal.head, authority: 'vault' },

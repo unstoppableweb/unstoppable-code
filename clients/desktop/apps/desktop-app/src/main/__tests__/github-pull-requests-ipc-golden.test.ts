@@ -220,7 +220,7 @@ const mockedListWorktreeRepoEntries = jest.mocked(
 );
 
 const NO_TOKEN_MESSAGE =
-  'No GitHub token is available. Configure a PAT or sign in with the GitHub CLI.';
+  'No GitHub token is available. Configure a PAT or log in with the GitHub CLI.';
 
 let dir: string;
 let originalDataDir: string | undefined;

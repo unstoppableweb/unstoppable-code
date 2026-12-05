@@ -1,3 +1,5 @@
+import { isWorkflowAuditTranscript } from '../observability/workflow-transcripts';
+import { projectWorkflowAuditEntry } from '../observability/workflow-audit-projection';
 import type { DataSharingOptInHistoryEntry } from '@canopy/desktop-shared/types';
 import {
   botMemoryOriginForAuditEntry,
@@ -232,6 +234,7 @@ import {
   removePipelineRunCompletionListener,
   type PipelineRunCompletionEvent,
 } from '../lib/pipeline-run-completion-emitter';
+import { writeFileAtomically } from '../lib/atomic-file';
 import { logMainProcessWarn } from '../lib/main-process-logging';
 import {
   PR_RECONCILIATION_INTERVAL_MS,
@@ -1576,13 +1579,17 @@ export class TelemetrySyncService {
       return;
     }
 
-    // Only pay the cost of reconstructing the transcript when transcripts are
-    // opted in; otherwise the body would be discarded at flush anyway.
+    // Only reconstruct opted-in transcripts. The common loadTranscriptBody
+    // boundary excludes workflow bodies for both ambient sync and Share Run;
+    // keep that policy there rather than a redundant ambient-only guard here.
     const transcriptBody =
       sharing.transcripts === 'off'
         ? undefined
         : await this.loadTranscriptBody(entry);
-    const payload = mapAuditEntryToTurnPayload(entry, { transcriptBody });
+    const payload = mapAuditEntryToTurnPayload(
+      projectWorkflowAuditEntry(entry),
+      { transcriptBody },
+    );
     if (payload === null) {
       // Desktop-only audit event types (e.g. `pr_split_planning`) are not in
       // the telemetry wire contract yet; they stay local-only.
@@ -2879,6 +2886,7 @@ export class TelemetrySyncService {
     // why deletion authority must not outlive the flush that earned it.
     const lapseConfirmation: LapseConfirmationCache = { confirmed: false };
 
+    if (this.scrubbedQueueRewritePending) await this.rewriteScrubbedQueue();
     if (this.isOff()) {
       return;
     }
@@ -4438,7 +4446,7 @@ export class TelemetrySyncService {
   private async loadTranscriptBody(
     entry: AgentAuditEntry,
   ): Promise<string | undefined> {
-    if (!entry.hasTranscript) {
+    if (!entry.hasTranscript || isWorkflowAuditTranscript(entry)) {
       return undefined;
     }
     try {
@@ -4596,10 +4604,13 @@ export class TelemetrySyncService {
     const turns: TelemetryTurnPayload[] = [];
     for (const entry of entries) {
       const transcriptBody = await this.loadTranscriptBody(entry);
-      const payload = mapAuditEntryToTurnPayload(entry, {
-        transcriptBody,
-        maxBodyBytes: MAX_TELEMETRY_SHARE_BODY_BYTES,
-      });
+      const payload = mapAuditEntryToTurnPayload(
+        projectWorkflowAuditEntry(entry),
+        {
+          transcriptBody,
+          maxBodyBytes: MAX_TELEMETRY_SHARE_BODY_BYTES,
+        },
+      );
       if (payload) {
         turns.push(payload);
       }
@@ -4755,12 +4766,17 @@ export class TelemetrySyncService {
     // Safety cap: at most 10 pages of 200 entries. A single chat session should
     // never exceed this; the per-worktree turn cap bounds the ingest anyway.
     for (let page = 0; page < 10; page++) {
-      const response = await observability.loadHistory({
-        projectId,
-        worktreeId: currentWorktreeId,
-        limit: 200,
-        ...(cursor ? { cursor } : {}),
-      });
+      // Metadata only: workflow transcript bodies are never shared, so do not
+      // open sibling chats' sealed sidecars before filtering to this chat.
+      const response = await observability.loadHistory(
+        {
+          projectId,
+          worktreeId: currentWorktreeId,
+          limit: 200,
+          ...(cursor ? { cursor } : {}),
+        },
+        { probeTranscriptAvailability: false },
+      );
       for (const entry of response.entries) {
         if (entry.chatId === chatId && entry.status !== 'running') {
           collected.push(entry);
@@ -4826,10 +4842,14 @@ export class TelemetrySyncService {
         lines.push(JSON.stringify(persisted));
       }
       await mkdir(dirname(filePath), { recursive: true });
-      await writeFile(
+      // Temp file plus rename: an interrupted rewrite keeps the previous queue
+      // whole instead of a truncated file whose lost lines loadQueue skips.
+      // Owner-only: the queue holds chat turn bodies, and the renamed
+      // replacement must never be wider than the private queue it replaces.
+      await writeFileAtomically(
         filePath,
         lines.length > 0 ? `${lines.join('\n')}\n` : '',
-        'utf8',
+        { mode: 0o600 },
       );
     });
   }
@@ -4841,6 +4861,7 @@ export class TelemetrySyncService {
     } catch {
       return;
     }
+    let scrubbedWorkflowBodies = false;
     for (const line of raw.split('\n')) {
       const trimmed = line.trim();
       if (trimmed.length === 0) {
@@ -4929,10 +4950,34 @@ export class TelemetrySyncService {
             );
         }
       };
+      // Turns queued before workflow transcripts were excluded can still
+      // carry a workflow body. Strip it before any retry can upload it.
+      const projectId = parsed.projectId;
+      const scrubTurn = (turn: TelemetryTurnPayload): TelemetryTurnPayload => {
+        if (
+          (turn.body === undefined && turn.contentHash === undefined) ||
+          !isWorkflowAuditTranscript({
+            eventType: turn.eventType,
+            projectId,
+            id: turn.clientTurnId,
+          })
+        )
+          return turn;
+        scrubbedWorkflowBodies = true;
+        const scrubbed = { ...turn };
+        delete scrubbed.body;
+        delete scrubbed.contentHash;
+        return scrubbed;
+      };
       restore(
         pending.turns,
-        parsed.items?.turns,
-        parsed.turns ?? [],
+        parsed.items?.turns?.map(
+          (item): PersistedPendingItem<TelemetryTurnPayload> => ({
+            ...item,
+            value: scrubTurn(item.value),
+          }),
+        ),
+        (parsed.turns ?? []).map(scrubTurn),
         (turn) => turn.clientTurnId,
       );
       restore(
@@ -4999,6 +5044,25 @@ export class TelemetrySyncService {
         }
       }
       this.pending.set(pendingWorktreeKey(pending), pending);
+    }
+    // Rewrite the durable queue so the body leaves disk too. A failed rewrite
+    // must not stop startup: uploads use the scrubbed in-memory queue, and the
+    // next drain retries the rewrite first.
+    if (scrubbedWorkflowBodies) await this.rewriteScrubbedQueue();
+  }
+
+  private scrubbedQueueRewritePending = false;
+
+  private async rewriteScrubbedQueue(): Promise<void> {
+    try {
+      await this.persistQueue();
+      this.scrubbedQueueRewritePending = false;
+    } catch (error) {
+      this.scrubbedQueueRewritePending = true;
+      logMainProcessWarn(
+        '[telemetry-sync] scrubbed queue rewrite failed',
+        error,
+      );
     }
   }
 

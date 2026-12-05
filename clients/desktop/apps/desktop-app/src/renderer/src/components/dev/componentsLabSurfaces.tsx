@@ -19,11 +19,12 @@ import {
 
 const VARIANTS: readonly { variant: SurfaceVariant; use: string }[] = [
   { variant: 'outline', use: 'a hairline box, no fill' },
-  { variant: 'group', use: 'grouped rows, Settings' },
-  { variant: 'card', use: 'a standalone item' },
-  { variant: 'raised', use: 'floats over a busy background' },
-  { variant: 'inset', use: 'a well inside a group or card' },
   { variant: 'dashed', use: 'a drop zone or empty placeholder' },
+  { variant: 'sunken', use: 'a well inside another box' },
+  { variant: 'subtle', use: 'a quiet grouped box, hairline ring' },
+  { variant: 'base', use: 'a standalone box on the page' },
+  { variant: 'elevated', use: 'over a busy background' },
+  { variant: 'floating', use: 'the most lifted, over the page' },
 ];
 
 const PADDINGS: readonly { padding: SurfacePadding; px: number }[] = [
@@ -112,13 +113,13 @@ export function SurfacesSpecimen(): JSX.Element {
           ))}
         </SpecimenGrid>
       </SpecimenPanel>
-      <SpecimenPanel title="Small" hint="8px corners on a compact box">
+      <SpecimenPanel title="Corner 8" hint="A compact box">
         <SpecimenGrid min={180}>
           {VARIANTS.map(({ variant }) => (
             <SpecimenCell key={variant} label={variant}>
               <Surface
                 variant={variant}
-                size="small"
+                corner="8"
                 padding="tight"
                 className="w-full"
               >
@@ -134,11 +135,31 @@ export function SurfacesSpecimen(): JSX.Element {
             <SpecimenCell key={variant} label={variant}>
               <Surface
                 variant={variant}
-                size="drawer"
+                corner="drawer"
                 padding="compact"
                 className="w-full"
               >
                 <Sample title="Release checklist" />
+              </Surface>
+            </SpecimenCell>
+          ))}
+        </SpecimenGrid>
+      </SpecimenPanel>
+
+      <SpecimenPanel
+        title="Corner 24"
+        hint="One line of content reads as a capsule"
+      >
+        <SpecimenGrid min={180}>
+          {VARIANTS.map(({ variant }) => (
+            <SpecimenCell key={variant} label={variant}>
+              <Surface
+                variant={variant}
+                corner="24"
+                padding="compact"
+                className="w-full"
+              >
+                <Sample title="Cookie preferences" />
               </Surface>
             </SpecimenCell>
           ))}
@@ -166,7 +187,12 @@ export function SurfacesSpecimen(): JSX.Element {
         <SpecimenGrid min={160}>
           {PADDINGS.map(({ padding, px }) => (
             <SpecimenCell key={padding} label={`${padding}, ${px}px`}>
-              <Surface variant="card" padding={padding} className="w-full">
+              <Surface
+                variant="base"
+                corner="16"
+                padding={padding}
+                className="w-full"
+              >
                 <Sample title="Runs" />
               </Surface>
             </SpecimenCell>
@@ -187,7 +213,12 @@ export function SurfacesSpecimen(): JSX.Element {
       <SpecimenPanel title="Empty and long content">
         <SpecimenGrid min={260}>
           <SpecimenCell label="card, padding=default, no children">
-            <Surface variant="card" padding="default" className="w-full" />
+            <Surface
+              variant="base"
+              corner="16"
+              padding="default"
+              className="w-full"
+            />
           </SpecimenCell>
           <SpecimenCell label="outline, long text wraps inside the padding">
             <Surface variant="outline" padding="compact" className="w-full">
@@ -204,13 +235,14 @@ export function SurfacesSpecimen(): JSX.Element {
         <SpecimenGrid min={260}>
           <SpecimenCell label="card, padding=default, gap=item">
             <Surface
-              variant="card"
+              variant="base"
+              corner="16"
               padding="default"
               gap="item"
               className="w-full"
             >
               <Sample title="Pull request" />
-              <Surface variant="inset" padding="tight">
+              <Surface variant="sunken" corner="8" padding="tight">
                 <span
                   className={`${REPLAY_BLOCK_CLASS} font-mono text-xs fg-secondary`}
                 >
@@ -220,7 +252,7 @@ export function SurfacesSpecimen(): JSX.Element {
             </Surface>
           </SpecimenCell>
           <SpecimenCell label="group, rows split by a Divider">
-            <Surface variant="group" className="w-full">
+            <Surface variant="subtle" className="w-full">
               <div className="px-4 py-3">
                 <Sample title="Model" />
               </div>

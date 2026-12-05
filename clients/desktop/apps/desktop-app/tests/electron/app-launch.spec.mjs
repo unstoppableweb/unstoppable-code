@@ -122,45 +122,29 @@ test('launches the built Electron shell', async ({}, testInfo) => {
       });
     await expect(window.getByTestId('app-sidebar')).toBeVisible();
     if (process.platform === 'darwin') {
-      // Compatibility detection must be safe before the macOS-26-only helper
-      // can load. Exercise the real preload/main path on an older host.
-      await electronApp.evaluate(() => {
-        const os = process.getBuiltinModule('os');
-        const childProcess = process.getBuiltinModule('child_process');
-        globalThis.__restoreVoiceHost = {
-          release: os.release,
-          execFile: childProcess.execFile,
-          executable: process.env.DICTATE_EXECUTABLE,
-        };
-        os.release = () => '24.6.0';
-        process.env.DICTATE_EXECUTABLE = process.execPath;
-        const execFile = childProcess.execFile;
-        childProcess.execFile = (file, ...args) => {
-          if (file === process.execPath) {
-            throw new Error('Unsupported macOS launched the dictation helper');
-          }
-          return execFile(file, ...args);
-        };
+      // macOS dictation runs voice mode's speech engine on the managed
+      // speech model, through the real preload and main voice path. This
+      // run's data dir has no model: support says to download it (the mic
+      // then downloads it), and a take can't start without one.
+      const dictation = await window.evaluate(async () => {
+        const voice = window.api.voice;
+        const support = await voice.recheckSupported();
+        let start = 'started';
+        try {
+          await voice.start({ sessionId: 'macos-dictation-e2e' });
+        } catch (error) {
+          start = error instanceof Error ? error.message : String(error);
+        }
+        const model = await voice.speechModel.status();
+        return { support, start, model: model.state };
       });
-      try {
-        const support = await window.evaluate(() =>
-          window.api.voice.recheckSupported(),
-        );
-        expect(support.supported).toBe(false);
-        expect(support.reason).toContain('macOS 26');
-      } finally {
-        await electronApp.evaluate(() => {
-          const original = globalThis.__restoreVoiceHost;
-          process.getBuiltinModule('os').release = original.release;
-          process.getBuiltinModule('child_process').execFile =
-            original.execFile;
-          if (original.executable === undefined)
-            delete process.env.DICTATE_EXECUTABLE;
-          else process.env.DICTATE_EXECUTABLE = original.executable;
-          delete globalThis.__restoreVoiceHost;
-        });
-        await window.evaluate(() => window.api.voice.recheckSupported());
-      }
+      expect(dictation.support).toEqual({
+        supported: false,
+        reason: 'Download the speech model to use dictation.',
+        code: 'model-missing',
+      });
+      expect(dictation.start).toContain('Download the speech model');
+      expect(dictation.model).toBe('notInstalled');
     }
     if (process.platform === 'linux') {
       // Linux dictation (CAN-7232) through the real preload and main voice
@@ -253,10 +237,7 @@ test('launches the built Electron shell', async ({}, testInfo) => {
         });
         expect(dictation.support).toEqual({ supported: true });
         expect(dictation.microphone).toBe('granted');
-        expect(dictation.access).toEqual({
-          microphone: 'granted',
-          speechRecognition: 'authorized',
-        });
+        expect(dictation.access).toEqual({ microphone: 'granted' });
         expect(dictation.model).toEqual({
           state: 'installed',
           model: speechModel.id,

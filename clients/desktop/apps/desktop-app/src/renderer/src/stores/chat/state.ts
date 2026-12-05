@@ -1112,6 +1112,13 @@ export interface UnsavedQueuedEdit {
   text: string;
   /** The save's answer never came, so it may have saved (CAN-7196). */
   unconfirmed?: true;
+  /**
+   * Kept while its row stayed queued, as on a tab switch: that row's next
+   * editor resumes it, with its file references and attachments (CAN-8902).
+   */
+  resumable?: true;
+  fileReferences?: FileReference[];
+  attachments?: AttachmentMeta[];
 }
 
 export interface ChatQueueSlice {
@@ -1124,14 +1131,17 @@ export interface ChatQueueSlice {
   keepUnsavedQueuedEdit: (edit: UnsavedQueuedEdit) => void;
   dismissUnsavedQueuedEdit: (edit: UnsavedQueuedEdit) => void;
   /**
-   * Keeps `text` from an editor that closed without Save or Cancel when its
-   * message has left the chat's queue; a message still queued (the editor
-   * closed for a tab switch) keeps nothing.
+   * Keeps `text` from an editor that closed without Save or Cancel: as an
+   * unsaved edit when its message has left the chat's queue, or, while it's
+   * still queued (the editor closed for a tab switch), for its next editor
+   * (CAN-8902).
    */
   keepQueuedEditIfRowLeft: (
     openedIn: { worktreeKey: string; chatId: string },
     message: QueuedChatMessage,
     text: string,
+    fileReferences?: FileReference[],
+    attachments?: AttachmentMeta[],
   ) => void;
   clearQueuedMessage: (
     index: number,

@@ -1,6 +1,23 @@
 import {
+  ACCOUNT_DISCORD_LINK_START_PATH,
+  ACCOUNT_DISCORD_LINKS_PATH,
+  accountDiscordLinkInputSchema,
+  accountDiscordLinkMoveInputSchema,
+  accountDiscordLinkMoveResultSchema,
+  accountDiscordLinkPath,
+  accountDiscordLinkPausedPath,
+  accountDiscordLinkPauseInputSchema,
+  accountDiscordLinksSchema,
+  accountDiscordLinkStartInputSchema,
+  accountDiscordLinkStartResultSchema,
+  type AccountDiscordLinkMoveResult,
+  type AccountDiscordLinks,
+  type AccountDiscordLinkStartResult,
+} from './account-discord-link';
+import {
   personalAiGatewayConfigSchema,
   personalAiGatewayUseInCloudChatsSchema,
+  personalAiGatewayKindSchema,
   personalAiGatewayUpdateSchema,
   aiGatewayConnectSchema,
 } from '../model-gateway';
@@ -65,13 +82,41 @@ import {
   accountSlackLinkIntentInputSchema,
   accountSlackLinkIntentResultSchema,
   accountSlackLinkMoveInputSchema,
+  accountSlackLinkPauseInputSchema,
   accountSlackLinkMoveResultSchema,
   accountSlackLinkPath,
+  accountSlackLinkPausedPath,
   accountSlackLinksSchema,
   type AccountSlackLinkIntentResult,
   type AccountSlackLinkMoveResult,
   type AccountSlackLinks,
 } from './account-slack-link';
+import {
+  ACCOUNT_TELEGRAM_LINK_STARTS_PATH,
+  ACCOUNT_TELEGRAM_LINKS_PATH,
+  accountTelegramLinkInputSchema,
+  accountTelegramLinkMoveInputSchema,
+  accountTelegramLinkMoveResultSchema,
+  accountTelegramLinkPath,
+  accountTelegramLinkPausedPath,
+  accountTelegramLinkPauseInputSchema,
+  accountTelegramLinkStartInputSchema,
+  accountTelegramLinkStartResultSchema,
+  accountTelegramLinksSchema,
+  type AccountTelegramLinkMoveResult,
+  type AccountTelegramLinkStartResult,
+  type AccountTelegramLinks,
+} from './account-telegram-link';
+import {
+  ACCOUNT_WEBHOOK_TOKENS_PATH,
+  accountWebhookTokenCreateInputSchema,
+  accountWebhookTokenCreateResultSchema,
+  accountWebhookTokenPath,
+  accountWebhookTokenRevokeInputSchema,
+  accountWebhookTokensSchema,
+  type AccountWebhookTokenCreateResult,
+  type AccountWebhookTokens,
+} from './account-webhook-tokens';
 import {
   isGitHubCloudConnectionDto,
   isGitHubCloudConnectResponse,
@@ -311,6 +356,7 @@ export const ACCOUNT_SETTINGS_OPERATIONS = {
     result: z.looseObject({
       gateway: personalAiGatewayConfigSchema.nullable(),
       useInCloudChats: personalAiGatewayUseInCloudChatsSchema,
+      gatewayKind: personalAiGatewayKindSchema,
     }),
     request: () => ({ method: 'GET', path: '/api/v1/settings/ai-gateway' }),
   }),
@@ -321,6 +367,7 @@ export const ACCOUNT_SETTINGS_OPERATIONS = {
     result: z.looseObject({
       gateway: personalAiGatewayConfigSchema,
       useInCloudChats: personalAiGatewayUseInCloudChatsSchema,
+      gatewayKind: personalAiGatewayKindSchema,
     }),
     request: (input) => ({
       method: 'PATCH',
@@ -947,6 +994,20 @@ export const ACCOUNT_SETTINGS_OPERATIONS = {
     }),
   }),
   /**
+   * Pause or Resume (CAN-9004): the link's "Slack" connection, so a paused
+   * link's mentions stop at the resolver and the link keeps its computer.
+   */
+  'account.slack.link.pause': defineSettingsWrite({
+    transport: 'backend',
+    input: accountSlackLinkPauseInputSchema,
+    result: settingsAcknowledgementSchema,
+    request: (input) => ({
+      method: 'PUT',
+      path: accountSlackLinkPausedPath(input.linkId),
+      body: { paused: input.paused },
+    }),
+  }),
+  /**
    * Change computer: the link's mentions run on another of the person's
    * computers paired for agents. No new Slack sign-in.
    */
@@ -977,6 +1038,162 @@ export const ACCOUNT_SETTINGS_OPERATIONS = {
       method: 'POST',
       path: ACCOUNT_SLACK_LINK_INTENTS_PATH,
       body: { remoteId: input.remoteId },
+    }),
+  }),
+
+  /* ------------------------------------------------------------------------ */
+  /* Integrations tab: Discord account link (CAN-9007)                        */
+  /* ------------------------------------------------------------------------ */
+
+  'account.discord.link.read': defineSettingsRead({
+    transport: 'backend',
+    input: settingsEmptyInputSchema,
+    result: settingsDtoSchema<AccountDiscordLinks>(accountDiscordLinksSchema),
+    request: () => ({ method: 'GET', path: ACCOUNT_DISCORD_LINKS_PATH }),
+  }),
+  /**
+   * Connect: Discord's authorize URL (identity only) for one computer. The
+   * callback links the Discord user only for the account that started it.
+   */
+  'account.discord.link.start': defineSettingsWrite({
+    transport: 'backend',
+    input: accountDiscordLinkStartInputSchema,
+    result: settingsDtoSchema<AccountDiscordLinkStartResult>(
+      accountDiscordLinkStartResultSchema,
+    ),
+    request: (input) => ({
+      method: 'POST',
+      path: ACCOUNT_DISCORD_LINK_START_PATH,
+      body: { remoteId: input.remoteId },
+    }),
+  }),
+  /** Disconnect: unlinks and revokes the Discord connection together. */
+  'account.discord.link.remove': defineSettingsWrite({
+    transport: 'backend',
+    input: accountDiscordLinkInputSchema,
+    result: settingsAcknowledgementSchema,
+    request: (input) => ({
+      method: 'DELETE',
+      path: accountDiscordLinkPath(input.linkId),
+    }),
+  }),
+  /** Pause or Resume: the link's "Discord" connection. */
+  'account.discord.link.pause': defineSettingsWrite({
+    transport: 'backend',
+    input: accountDiscordLinkPauseInputSchema,
+    result: settingsAcknowledgementSchema,
+    request: (input) => ({
+      method: 'PUT',
+      path: accountDiscordLinkPausedPath(input.linkId),
+      body: { paused: input.paused },
+    }),
+  }),
+  /** Change computer, with no new Discord sign-in. */
+  'account.discord.link.move': defineSettingsWrite({
+    transport: 'backend',
+    input: accountDiscordLinkMoveInputSchema,
+    result: settingsDtoSchema<AccountDiscordLinkMoveResult>(
+      accountDiscordLinkMoveResultSchema,
+    ),
+    request: (input) => ({
+      method: 'PATCH',
+      path: accountDiscordLinkPath(input.linkId),
+      body: { remoteId: input.remoteId },
+    }),
+  }),
+
+  /* ------------------------------------------------------------------------ */
+  /* Connections: Telegram account link (CAN-9005)                            */
+  /* ------------------------------------------------------------------------ */
+
+  'account.telegram.link.read': defineSettingsRead({
+    transport: 'backend',
+    input: settingsEmptyInputSchema,
+    result: settingsDtoSchema<AccountTelegramLinks>(accountTelegramLinksSchema),
+    request: () => ({ method: 'GET', path: ACCOUNT_TELEGRAM_LINKS_PATH }),
+  }),
+  /**
+   * Connect Telegram: a one-time, ten-minute `t.me` deep link for one of the
+   * person's computers paired for agents. Tapping Start in Telegram links.
+   */
+  'account.telegram.link.start': defineSettingsWrite({
+    transport: 'backend',
+    input: accountTelegramLinkStartInputSchema,
+    result: settingsDtoSchema<AccountTelegramLinkStartResult>(
+      accountTelegramLinkStartResultSchema,
+    ),
+    request: (input) => ({
+      method: 'POST',
+      path: ACCOUNT_TELEGRAM_LINK_STARTS_PATH,
+      body: { remoteId: input.remoteId },
+    }),
+  }),
+  /** Disconnect: unlinks and revokes the Telegram connection together. */
+  'account.telegram.link.remove': defineSettingsWrite({
+    transport: 'backend',
+    input: accountTelegramLinkInputSchema,
+    result: settingsAcknowledgementSchema,
+    request: (input) => ({
+      method: 'DELETE',
+      path: accountTelegramLinkPath(input.linkId),
+    }),
+  }),
+  /** Pause or Resume: the link's own "Telegram" connection. */
+  'account.telegram.link.pause': defineSettingsWrite({
+    transport: 'backend',
+    input: accountTelegramLinkPauseInputSchema,
+    result: settingsAcknowledgementSchema,
+    request: (input) => ({
+      method: 'PUT',
+      path: accountTelegramLinkPausedPath(input.linkId),
+      body: { paused: input.paused },
+    }),
+  }),
+  /** Change computer: no new Telegram handshake. */
+  'account.telegram.link.move': defineSettingsWrite({
+    transport: 'backend',
+    input: accountTelegramLinkMoveInputSchema,
+    result: settingsDtoSchema<AccountTelegramLinkMoveResult>(
+      accountTelegramLinkMoveResultSchema,
+    ),
+    request: (input) => ({
+      method: 'PATCH',
+      path: accountTelegramLinkPath(input.linkId),
+      body: { remoteId: input.remoteId },
+    }),
+  }),
+
+  /* ------------------------------------------------------------------------ */
+  /* Integrations tab: personal webhook tokens (CAN-9006)                     */
+  /* ------------------------------------------------------------------------ */
+
+  'account.webhook.tokens.read': defineSettingsRead({
+    transport: 'backend',
+    input: settingsEmptyInputSchema,
+    result: settingsDtoSchema<AccountWebhookTokens>(accountWebhookTokensSchema),
+    request: () => ({ method: 'GET', path: ACCOUNT_WEBHOOK_TOKENS_PATH }),
+  }),
+  /** Create: the result carries the token's value once. */
+  'account.webhook.tokens.create': defineSettingsWrite({
+    transport: 'backend',
+    input: accountWebhookTokenCreateInputSchema,
+    result: settingsDtoSchema<AccountWebhookTokenCreateResult>(
+      accountWebhookTokenCreateResultSchema,
+    ),
+    request: (input) => ({
+      method: 'POST',
+      path: ACCOUNT_WEBHOOK_TOKENS_PATH,
+      body: { name: input.name, remoteId: input.remoteId },
+    }),
+  }),
+  /** Revoke: the token stops working at once. */
+  'account.webhook.tokens.revoke': defineSettingsWrite({
+    transport: 'backend',
+    input: accountWebhookTokenRevokeInputSchema,
+    result: settingsAcknowledgementSchema,
+    request: (input) => ({
+      method: 'DELETE',
+      path: accountWebhookTokenPath(input.tokenId),
     }),
   }),
 

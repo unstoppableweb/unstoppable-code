@@ -131,6 +131,7 @@
     "./lib/bot-colors": "./src/lib/bot-colors.ts",
     "./lib/bot-silent-runs": "./src/lib/bot-silent-runs.ts",
     "./primitives/Button": "./src/primitives/Button.tsx",
+    "./primitives/SplitButton": "./src/primitives/SplitButton.tsx",
     "./primitives/CopyButton": "./src/primitives/CopyButton.tsx",
     "./primitives/TextLink": "./src/primitives/TextLink.tsx",
     "./primitives/Field": "./src/primitives/Field.tsx",

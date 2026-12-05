@@ -1,6 +1,12 @@
-import { readFile, readdir } from 'node:fs/promises';
+import { readdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import { ChatStorageV2 } from './chat-storage-v2';
+import {
+  chatIndexRecord,
+  chatManifestRecord,
+  chatScopeSealing,
+  readChatScopeRecordText,
+} from './chat-scope-file-codec';
 import { summarizeDeltaJournal } from './chat-delta-journal/reader';
 import {
   assertNoNewerChatStorageManifest,
@@ -51,6 +57,10 @@ function parseLiveIndex(
  * 2 scope answers from `live-index.json`. A delta-journal scope answers from
  * its last checkpoint plus the journal records after it, through the shared
  * read-only replay, because its index file alone is only the checkpoint.
+ * A sealed workflow assistant scope is read through its codec, so only
+ * Electron main can read one: in a utility worker, which has no sealed
+ * storage, it throws rather than read the scope's files as plaintext. The
+ * interrupted work scan worker skips such scopes before calling this.
  */
 export async function readChatStorageDiscoveryIndex(
   root: string,
@@ -59,10 +69,11 @@ export async function readChatStorageDiscoveryIndex(
 ): Promise<ChatStorageDiscoveryIndex> {
   if (!/^[a-zA-Z0-9_-]+$/.test(scopeId))
     throw new Error('Invalid chat storage scope');
+  const sealing = chatScopeSealing(root, scopeId);
   const manifest: unknown = JSON.parse(
-    await readFile(
+    await readChatScopeRecordText(
+      chatManifestRecord(sealing),
       join(root, 'chat-storage-manifests', `${scopeId}.json`),
-      'utf8',
     ),
   );
   assertNoNewerChatStorageManifest(
@@ -102,9 +113,9 @@ export async function readChatStorageDiscoveryIndex(
     return { ...parseLiveIndex(live), pendingJournal: false };
   }
   const index: unknown = JSON.parse(
-    await readFile(
+    await readChatScopeRecordText(
+      chatIndexRecord(sealing, 'live-index.json'),
       join(root, 'chat-storage-v2', scopeId, 'live-index.json'),
-      'utf8',
     ),
   );
   return { ...parseLiveIndex(index), pendingJournal: false };

@@ -2474,37 +2474,56 @@ function writeProtectedPaths(ctx: ApprovalEvaluationContext): string[] {
 
 /**
  * How the absolute `path` relates to the context's protected entries: one it
- * names (`exact`) beats a folder above one (`ancestor`). A path at or below a
- * `protectedFileExemptPaths` folder relates to none. A read skips the
- * write-only entries.
+ * names (`exact`) beats a folder above one (`ancestor`). At or below a
+ * `protectedFileExemptPaths` folder, entries are compared as written, with no
+ * glob matching: a glob such as the data root's `**` relaxes there, but an
+ * entry naming that path or a path below it, whatever its characters, still
+ * relates (CAN-8920). A read skips the write-only entries.
  */
 function protectedPathRelation(
   path: string,
   ctx: ApprovalEvaluationContext,
   access: 'read' | 'write' = 'write',
 ): 'exact' | 'ancestor' | undefined {
-  if (
-    ctx.protectedFileExemptPaths?.some((folder) =>
-      isPathAtOrBelowPattern(path, folder, ctx.pathCaseInsensitive),
-    )
-  ) {
-    return undefined;
-  }
+  const exempt = ctx.protectedFileExemptPaths?.some((folder) =>
+    isPathAtOrBelowPattern(path, folder, ctx.pathCaseInsensitive),
+  );
+  const relate = exempt ? literalFileRelation : protectedFileRelation;
   let relation: 'ancestor' | undefined;
   const entries =
     access === 'read'
       ? (ctx.protectedFileWritePaths ?? [])
       : writeProtectedPaths(ctx);
   for (const protectedPath of entries) {
-    const next = protectedFileRelation(
-      path,
-      protectedPath,
-      ctx.pathCaseInsensitive,
-    );
+    const next = relate(path, protectedPath, ctx.pathCaseInsensitive);
     if (next === 'exact') return 'exact';
     relation ??= next;
   }
   return relation;
+}
+
+/** `protectedFileRelation` with every segment compared as written. */
+function literalFileRelation(
+  path: string,
+  protectedPath: string,
+  pathCaseInsensitive = false,
+): 'exact' | 'ancestor' | undefined {
+  const candidate = normalizeAbsolutePath(path, pathCaseInsensitive);
+  const entry = normalizeAbsolutePath(protectedPath, pathCaseInsensitive);
+  if (
+    !candidate ||
+    !entry ||
+    candidate.root !== entry.root ||
+    candidate.segments.length > entry.segments.length ||
+    !candidate.segments.every(
+      (segment, index) => segment === entry.segments[index],
+    )
+  ) {
+    return undefined;
+  }
+  return candidate.segments.length === entry.segments.length
+    ? 'exact'
+    : 'ancestor';
 }
 
 function isPathAtOrBelowPattern(

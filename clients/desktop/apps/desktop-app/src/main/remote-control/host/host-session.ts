@@ -183,16 +183,17 @@ export interface HostSessionOptions {
    */
   hostedProfile?: HostedInvocationProfile;
   /**
-   * A Slack session's Orchestrator reads, served on this computer (CAN-7604).
-   * Without it a hosted session's Orchestrator reads are refused.
+   * A messaging channel session's Orchestrator reads, served on this computer
+   * for that session's channel (CAN-7604, CAN-9004). Without it a hosted
+   * session's Orchestrator reads are refused.
    */
   hostedOrchestrator?: {
     /**
      * Whether a transcript read may name this chat in this Orchestrator Work
-     * Entry: a Slack conversations entry, and a chat Slack sent to.
+     * Entry: the channel's conversations entry, and a chat it sent to.
      */
     readsChat(entryId: string, chatId: string): Promise<boolean>;
-    /** `app-advisor:slack-turn-status`, already admitted by the policy. */
+    /** The turn status read, already admitted by the policy. */
     turnStatus(request: unknown): Promise<unknown>;
   };
   /** This computer's version; a controller on another protocol is refused. */
@@ -397,6 +398,8 @@ export class RemoteHostSession {
    * suspension holds the close, so its reads run on for the resume.
    */
   private readonly coreCalls = new AbortController();
+  /** Counted as one of the controller's live sessions by the core access. */
+  private attachedCore = false;
   private readonly urlWritebacks: ControllerUrlWritebacks;
   /** Made on the first `tunnel.open`; desktop controllers only. */
   private tunnels: TunnelStreamMux | null = null;
@@ -423,6 +426,10 @@ export class RemoteHostSession {
     });
     this.rpc.onClose((reason) => this.handleClosed(reason));
     if (this.rpc.isClosed) this.pushSummary.close();
+    else {
+      this.options.core?.attach?.(this.controllerDeviceId);
+      this.attachedCore = true;
+    }
   }
 
   get controllerDeviceId(): string {
@@ -666,12 +673,15 @@ export class RemoteHostSession {
       () => this.pushSummary.duplicateDropped(),
     );
     this.forwarder = forwarder;
-    // A first-party session hears none of them (`forwardPush`), so it must
-    // not keep main reading every daemon terminal's bytes (CAN-8072).
+    // A first-party session hears none of them (`forwardPush`). Only a
+    // session that forwards `terminal:output` keeps main reading every daemon
+    // terminal's bytes (CAN-8072); a one-window, phone or browser session
+    // never gets it, so it doesn't (CAN-9033).
     if (this.options.hostedProfile?.firstPartyClient === undefined)
       this.unsubscribers.push(
-        this.options.mainWindowPushes.subscribe((channel, args) =>
-          forwarder.offer(channel, args),
+        this.options.mainWindowPushes.subscribe(
+          (channel, args) => forwarder.offer(channel, args),
+          { terminalOutput: this.allows(IPC_CHANNELS.terminalOutput) },
         ),
       );
     return forwarder;
@@ -965,7 +975,7 @@ export class RemoteHostSession {
         if (this.servesHostedChat(channel)) {
           return this.dispatchHostedChat(channel, args[0]);
         }
-        if (this.servesSlackTurnStatus(channel)) {
+        if (this.servesTurnStatus(channel)) {
           const orchestrator =
             this.options.kind === 'hosted'
               ? this.options.hostedOrchestrator
@@ -1505,11 +1515,17 @@ export class RemoteHostSession {
   }
 
   /**
-   * A Slack session's turn status, which this computer serves itself. It
-   * never reaches the bridge, so every other controller is refused it.
+   * A first-party session's turn status read: Slack's name (CAN-7604) or the
+   * neutral one (CAN-9004). This computer serves it itself and it never
+   * reaches the bridge, so every other controller is refused it. The policy
+   * already admitted it for this session's channel; `hostedOrchestrator`
+   * reads that channel's entries only.
    */
-  private servesSlackTurnStatus(channel: string): boolean {
-    return channel === IPC_CHANNELS.appAdvisorSlackTurnStatus;
+  private servesTurnStatus(channel: string): boolean {
+    return (
+      channel === IPC_CHANNELS.appAdvisorSlackTurnStatus ||
+      channel === IPC_CHANNELS.appAdvisorMessagingTurnStatus
+    );
   }
 
   /** A hosted transcript read in the Orchestrator project. */
@@ -1690,10 +1706,7 @@ export class RemoteHostSession {
       return;
     }
     // Reads have no effect as sends; an Orchestrator one never reaches the bridge.
-    if (
-      this.servesSlackTurnStatus(channel) ||
-      this.namesOrchestrator(channel, args)
-    )
+    if (this.servesTurnStatus(channel) || this.namesOrchestrator(channel, args))
       return;
     void this.bridgeFor(surface ?? 'main').then(
       (bridge) => bridge.post(channel, args),
@@ -1709,6 +1722,8 @@ export class RemoteHostSession {
     for (const close of Array.from(this.coreSubscriptions.values())) close();
     this.coreSubscriptions.clear();
     this.coreCalls.abort();
+    if (this.attachedCore)
+      this.options.core?.release?.(this.controllerDeviceId);
     this.tunnels?.close();
     for (const unsubscribe of this.unsubscribers) unsubscribe();
     this.unsubscribers.length = 0;

@@ -76,6 +76,14 @@ export class McpCredentialBroker<TSubject> implements McpConnectionCredentials {
     const credentialId: unknown = credential?.credentialId;
     if (typeof credentialId === 'string') this.bindings.delete(credentialId);
   }
+  generation(credential: McpCredentialRef): number | undefined {
+    const credentialId: unknown = credential?.credentialId;
+    const binding =
+      typeof credentialId === 'string'
+        ? this.bindings.get(credentialId)
+        : undefined;
+    return binding ? this.epoch(binding.scope) : undefined;
+  }
   /** Owner side only: a revocation committed for this scope. */
   revokeScope(scope: string): void {
     this.epochs.set(scope, this.epoch(scope) + 1);

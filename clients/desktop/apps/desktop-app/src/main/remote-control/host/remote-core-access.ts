@@ -18,10 +18,12 @@ import {
   type CoreCallResult,
 } from '../remote-protocol';
 
+// A dispatcher without a search engine has no paused walks to release.
 type RemoteCoreDispatcher = Pick<
   DesktopCanopyDispatcher,
   'query' | 'instruction' | 'openStream'
->;
+> &
+  Partial<Pick<DesktopCanopyDispatcher, 'releaseSearchWalks'>>;
 
 /** Who is calling, and when a gated call must stop (CAN-4182). */
 export interface RemoteCoreCallContext {
@@ -57,6 +59,13 @@ export interface RemoteCoreAccess {
     params: unknown,
     onFrame: (frame: unknown) => void,
   ): Promise<RemoteCoreSubscription>;
+  /** A session of the controller opened; paired with one `release`. */
+  attach?(controllerDeviceId: string): void;
+  /**
+   * A session of the controller closed for good. When it was the
+   * controller's last, what the controller left paused is dropped.
+   */
+  release?(controllerDeviceId: string): void;
 }
 
 function failure(
@@ -101,7 +110,7 @@ function invalid(): Extract<CoreCallResult, { ok: false }> {
  * the daemon route), so any revision a browser sends is one it can't honor.
  */
 function staleRevision(
-  operation: 'roots' | 'directory',
+  operation: 'roots' | 'directory' | 'search' | 'link',
 ): Extract<CoreCallResult, { ok: false }> {
   return asFailure(filesystemScopeError(operation, 'revisionConflict'));
 }
@@ -147,7 +156,12 @@ function remoteCaller(
 
 export function createRemoteCoreAccess(
   resolveDispatcher: () => RemoteCoreDispatcher,
+  // Cleanup runs during quit too, after the runtime may be gone: it must not
+  // throw, and a runtime that is gone holds no walks.
+  peekDispatcher: () => RemoteCoreDispatcher | null = resolveDispatcher,
 ): RemoteCoreAccess {
+  // Live sessions per controller: walks are the controller's, not a session's.
+  const sessions = new Map<string, number>();
   const run = async (
     action: () => Promise<unknown>,
   ): Promise<CoreCallResult> => {
@@ -160,6 +174,23 @@ export function createRemoteCoreAccess(
 
   return {
     operations: REMOTE_CORE_OPERATIONS,
+    attach: (controllerDeviceId): void => {
+      sessions.set(
+        controllerDeviceId,
+        (sessions.get(controllerDeviceId) ?? 0) + 1,
+      );
+    },
+    release: (controllerDeviceId): void => {
+      const left = (sessions.get(controllerDeviceId) ?? 1) - 1;
+      if (left > 0) {
+        sessions.set(controllerDeviceId, left);
+        return;
+      }
+      sessions.delete(controllerDeviceId);
+      peekDispatcher()?.releaseSearchWalks?.(
+        remoteCaller(controllerDeviceId, 'browser').principalId,
+      );
+    },
     call: (controllerDeviceId, operation, version, params, context) => {
       if (!served(context.kind, operation, version)) {
         return Promise.resolve(
@@ -199,6 +230,65 @@ export function createRemoteCoreAccess(
           if (!parsed.success) return Promise.resolve(invalid());
           if (parsed.data.catalogRevision !== undefined)
             return Promise.resolve(staleRevision('directory'));
+          return run(() =>
+            dispatcher.query(operation, parsed.data, queryOptions),
+          );
+        }
+        case 'worker.filesystem.search': {
+          const parsed =
+            WORKER_FILESYSTEM_QUERY_DEFINITIONS[operation].params.safeParse(
+              params,
+            );
+          // Names only: no content or symbol search, no preview bytes, and
+          // no include or exclude patterns, which compile to regexes that
+          // run synchronously in main (a bounded matcher is CAN-8946). The
+          // search handler caps searches in flight.
+          if (
+            !parsed.success ||
+            parsed.data.mode !== 'name' ||
+            (parsed.data.maxBytesPerMatch ?? 0) > 0 ||
+            (parsed.data.include?.length ?? 0) > 0 ||
+            (parsed.data.exclude?.length ?? 0) > 0
+          )
+            return Promise.resolve(invalid());
+          if (parsed.data.catalogRevision !== undefined)
+            return Promise.resolve(staleRevision('search'));
+          const continuation = parsed.data.cursor !== undefined;
+          return run(() =>
+            dispatcher.query(operation, parsed.data, queryOptions),
+          ).then((result) =>
+            // A continuation spends its cursor as it starts, so one that ran
+            // out of time can only start the search again.
+            continuation &&
+            !result.ok &&
+            result.error.kind === 'deadline_exceeded'
+              ? {
+                  ok: false,
+                  error: {
+                    ...result.error,
+                    message:
+                      'The search took too long. Start the search again.',
+                    retry: { kind: 'never' },
+                  },
+                }
+              : result,
+          );
+        }
+        case 'worker.filesystem.link.resolve': {
+          const parsed =
+            WORKER_FILESYSTEM_QUERY_DEFINITIONS[operation].params.safeParse(
+              params,
+            );
+          // Transcript links only: a browser resolves agent link text and
+          // has no markdown document to resolve against.
+          if (
+            !parsed.success ||
+            parsed.data.mode !== 'transcript' ||
+            parsed.data.base !== undefined
+          )
+            return Promise.resolve(invalid());
+          if (parsed.data.catalogRevision !== undefined)
+            return Promise.resolve(staleRevision('link'));
           return run(() =>
             dispatcher.query(operation, parsed.data, queryOptions),
           );

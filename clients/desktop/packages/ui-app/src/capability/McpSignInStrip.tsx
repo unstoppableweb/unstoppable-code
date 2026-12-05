@@ -97,7 +97,7 @@ function stripRow(server: McpServersSectionItem): McpServersSectionItem {
     authStatusLabel: mcpSignInStatusLabel(server),
     ...(server.connectActionLabel === undefined &&
     (server.authStatus === 'not_connected' || server.authStatus === 'expired')
-      ? { connectActionLabel: 'Sign in' }
+      ? { connectActionLabel: 'Log in' }
       : {}),
     canConnect: !signedIn && server.canConnect,
     canDisconnect: false,
@@ -193,7 +193,7 @@ export function McpSignInStrip({
       className="px-2 py-1.5 text-xs fg-secondary"
     >
       {pending.length === 0
-        ? 'Checking MCP sign-in details…'
+        ? 'Checking MCP login details…'
         : summary === undefined
           ? selectedSummary(pending)
           : summary(pending)}

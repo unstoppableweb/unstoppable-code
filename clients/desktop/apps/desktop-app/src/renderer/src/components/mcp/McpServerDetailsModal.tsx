@@ -213,7 +213,7 @@ export function McpServerDetailsModal({
           )}
         </div>
 
-        <Surface variant="group">
+        <Surface variant="subtle">
           <div className="px-4 py-3">
             <McpConnectionFacts
               source={

@@ -104,6 +104,12 @@ export interface EffectiveCapabilitySnapshot {
   readonly omitted: readonly EffectiveCapabilityOmission[];
   /** False when any MCP catalog could not be read: never inherit from it. */
   readonly complete: boolean;
+  /**
+   * Set by the capture when each selected tool's `_meta` carries this host's
+   * source-schema record. A host-owned format marker, outside tool metadata a
+   * server can edit: snapshots saved before it are compared as recorded then.
+   */
+  readonly sourceInputSchemas?: 1;
 }
 
 /** Binds a snapshot to one native conversation. */
@@ -176,7 +182,21 @@ export function canonicalEffectiveCapability(
   value: unknown,
   depth = 0,
 ): string {
-  if (depth > 64) throw new Error('Capability snapshot is too deeply nested.');
+  return canonicalJson(value, 64, depth);
+}
+
+/**
+ * The canonical JSON snapshots are digested with, for any JSON value: array
+ * order kept, record keys sorted at every depth, non-JSON refused. Values
+ * nested deeper than `maxDepth` throw.
+ */
+export function canonicalJson(
+  value: unknown,
+  maxDepth: number,
+  depth = 0,
+): string {
+  if (depth > maxDepth)
+    throw new Error('Capability snapshot is too deeply nested.');
   if (value === null || value === undefined) return 'null';
   if (
     typeof value === 'string' ||
@@ -185,7 +205,7 @@ export function canonicalEffectiveCapability(
   )
     return JSON.stringify(value);
   if (Array.isArray(value))
-    return `[${value.map((item) => canonicalEffectiveCapability(item, depth + 1)).join(',')}]`;
+    return `[${value.map((item) => canonicalJson(item, maxDepth, depth + 1)).join(',')}]`;
   if (typeof value !== 'object')
     throw new Error('Capability snapshot contains unsupported data.');
   return `{${Object.entries(value)
@@ -193,9 +213,109 @@ export function canonicalEffectiveCapability(
     .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
     .map(
       ([key, item]) =>
-        `${JSON.stringify(key)}:${canonicalEffectiveCapability(item, depth + 1)}`,
+        `${JSON.stringify(key)}:${canonicalJson(item, maxDepth, depth + 1)}`,
     )
     .join(',')}}`;
+}
+
+/**
+ * The `_meta` key a selected MCP tool's snapshot declaration carries: a
+ * digest of the input schema the server listed, and whether the server's
+ * declaration had a `_meta` of its own. The declaration itself keeps the
+ * schema the runtime was advertised (projected for Antigravity), so a change
+ * the projection drops still changes the snapshot's digest.
+ */
+export const SOURCE_INPUT_SCHEMA_META = 'canopy/sourceInputSchema';
+
+/**
+ * The value recorded under {@link SOURCE_INPUT_SCHEMA_META}. A value the
+ * server itself sent under that key is kept as `upstreamValue`, so the
+ * declaration as recorded before can be restored.
+ */
+export function sourceInputSchemaMeta(
+  inputSchemaDigest: string,
+  upstreamMeta: boolean,
+  upstreamValue?: unknown,
+): {
+  readonly inputSchema: string;
+  readonly upstreamMeta: boolean;
+  readonly upstreamValue?: unknown;
+} {
+  return {
+    inputSchema: inputSchemaDigest,
+    upstreamMeta,
+    ...(upstreamValue === undefined ? {} : { upstreamValue }),
+  };
+}
+
+/** True for a value this host recorded, not one a server sent. */
+function recordedSourceInputSchema(
+  value: unknown,
+): value is { inputSchema: string; upstreamMeta: boolean } {
+  return (
+    isRecord(value) &&
+    typeof value.inputSchema === 'string' &&
+    /^[a-f0-9]{64}$/.test(value.inputSchema) &&
+    typeof value.upstreamMeta === 'boolean'
+  );
+}
+
+/**
+ * True when the snapshot records its selected tools' source schemas, as its
+ * host-owned format marker says. Tool metadata, which a server can edit, is
+ * never read to decide it.
+ */
+export function recordsSourceInputSchemas(
+  snapshot: EffectiveCapabilitySnapshot,
+): boolean {
+  return snapshot.sourceInputSchemas === 1;
+}
+
+/**
+ * The snapshot as one captured before source schemas were recorded would
+ * read, so a binding saved then still compares. The declaration gets back
+ * the `_meta` its server sent: kept, even empty, when the server sent one,
+ * and dropped when it did not.
+ */
+export function withoutSourceInputSchemas(
+  snapshot: EffectiveCapabilitySnapshot,
+): EffectiveCapabilitySnapshot {
+  // Only a snapshot this host marked carries its records.
+  if (!recordsSourceInputSchemas(snapshot)) return snapshot;
+  const { sourceInputSchemas: _marker, ...earlier } = snapshot;
+  void _marker;
+  return {
+    ...earlier,
+    mcp: snapshot.mcp.map((server) =>
+      server.tools === null
+        ? server
+        : { ...server, tools: withoutSourceInputSchemaTools(server.tools) },
+    ),
+  };
+}
+
+/** Tool declarations as recorded before source schemas were recorded. */
+export function withoutSourceInputSchemaTools(tools: readonly Tool[]): Tool[] {
+  return tools.map((tool): Tool => {
+    const recorded = isRecord(tool._meta)
+      ? tool._meta[SOURCE_INPUT_SCHEMA_META]
+      : undefined;
+    // Only this host's record is removed; a value a server sent is data.
+    if (!isRecord(tool._meta) || !recordedSourceInputSchema(recorded))
+      return tool;
+    const { [SOURCE_INPUT_SCHEMA_META]: _recorded, ...rest } = tool._meta;
+    void _recorded;
+    const { _meta: _dropped, ...declaration } = tool;
+    void _dropped;
+    // A value the server sent under the key goes back where it was.
+    const restored =
+      isRecord(recorded) && 'upstreamValue' in recorded
+        ? { ...rest, [SOURCE_INPUT_SCHEMA_META]: recorded.upstreamValue }
+        : rest;
+    return recorded.upstreamMeta || Object.keys(restored).length > 0
+      ? { ...declaration, _meta: restored }
+      : declaration;
+  });
 }
 
 export function effectiveCapabilityDigest(value: unknown): string {
@@ -203,6 +323,28 @@ export function effectiveCapabilityDigest(value: unknown): string {
   if (Buffer.byteLength(text) > MAX_SNAPSHOT_BYTES)
     throw new Error('Capability snapshot exceeds the size limit.');
   return createHash('sha256').update(text).digest('hex');
+}
+
+/**
+ * Whether a resumed step's capture matches the binding it resumes. A binding
+ * saved before source schemas were recorded compares the capture as it would
+ * have been recorded then, so it stays resumable; a newer one also refuses a
+ * change to a source schema that the advertised projection drops.
+ */
+export function matchesCapabilityBinding(
+  prior: {
+    readonly snapshot: EffectiveCapabilitySnapshot;
+    readonly binding: Pick<EffectiveCapabilityBinding, 'digest'>;
+  },
+  captured: EffectiveCapabilitySnapshot,
+): boolean {
+  return (
+    effectiveCapabilityDigest(
+      recordsSourceInputSchemas(prior.snapshot)
+        ? captured
+        : withoutSourceInputSchemas(captured),
+    ) === prior.binding.digest
+  );
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -380,6 +522,7 @@ const SnapshotSchema = z.strictObject({
     )
     .max(4096),
   complete: z.boolean(),
+  sourceInputSchemas: z.literal(1).optional(),
 });
 
 /** Validate a persisted snapshot, including each MCP tool against the SDK schema. */

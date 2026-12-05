@@ -212,7 +212,7 @@ export function DesktopSidebarShadowPanel({
             onOpenChange={setExpanded}
             dataTestId="desktop-sidebar-shadow-disclosure"
           >
-            <Surface variant="outline" size="small" className="overflow-hidden">
+            <Surface variant="outline" corner="8" className="overflow-hidden">
               <Profiler
                 id="desktop-sidebar-shadow"
                 onRender={commitCounter.increment}

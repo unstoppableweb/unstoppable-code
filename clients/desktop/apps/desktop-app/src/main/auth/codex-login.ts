@@ -460,7 +460,7 @@ export class CodexLoginManager {
     } catch {
       this.publish({
         phase: 'verification-failed',
-        error: "Couldn't finish cancelling Codex sign-in. Try again.",
+        error: "Couldn't finish cancelling Codex login. Try again.",
       });
       return;
     }

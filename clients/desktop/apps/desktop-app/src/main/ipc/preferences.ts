@@ -18,6 +18,11 @@ import {
   type SuggestionsState,
 } from '@canopy/protocol/suggestions';
 import { isDataSharingOptInFeature } from '@canopy/protocol/canopy-server';
+import type {
+  MessagingChannelListeningPreferences,
+  MessagingChannelListeningRequest,
+} from '@canopy/protocol/messaging-channels';
+import { setMessagingChannelListening } from '../lib/messaging-channel-listening';
 import { DATA_SHARING_OPT_IN_SCOPES } from '@canopy/ui-shared/lib/data-sharing-features';
 import { normalizeUuid } from '@canopy/execution-engine/lib/workspace-owner';
 import type { TelemetryEnforcement } from '@canopy/desktop-shared/lib/telemetry-enforcement';
@@ -1389,6 +1394,20 @@ export function registerPreferenceHandlers(
       });
       return normalized;
     },
+  );
+
+  // One messaging channel's Turn on or off (CAN-9039): merged in main, so
+  // two windows, or a paired computer, never drop each other's change.
+  registerIpcHandler<
+    [MessagingChannelListeningRequest],
+    MessagingChannelListeningPreferences
+  >(
+    IPC_CHANNELS.preferencesSetMessagingChannelListening,
+    (_event, request: unknown) =>
+      setMessagingChannelListening(request, (saved) => {
+        broadcastCommittedPreferences(saved);
+        broadcastPreferencesChanged();
+      }),
   );
 
   // Narrow reads for controllers that are not served `preferences:load`

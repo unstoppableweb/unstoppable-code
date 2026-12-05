@@ -46,6 +46,7 @@ import {
   type ScriptRunWriterFence,
 } from '@canopy/core-runtime/node/script/execution';
 import type {
+  CanopyCallerDescriptor,
   WorkerScriptExecutionStopParams,
   WorkerScriptExecutionStopResult,
 } from '@canopy/protocol/canopy-core';
@@ -54,6 +55,8 @@ import {
   snapshotWorkCounters,
 } from '@canopy/desktop-shared/node/work-counters';
 import { createWorkerScriptAdapter } from '../../canopy-runtime/worker-script-adapter';
+import { remoteBridgeCaller } from '../../canopy-runtime/desktop-ipc-caller';
+import { LOCAL_DESKTOP_AUTHORITY_ID } from '../../canopy-runtime/desktop-runtime-identity';
 import { markUnreachable } from '../../canopy-runtime/electron-daemon-connection';
 import {
   DAEMON_SCRIPT_STOP_PLATFORMS,
@@ -350,17 +353,18 @@ let adapter: ReturnType<typeof createWorkerScriptAdapter>;
 function stop(
   params: WorkerScriptExecutionStopParams,
   idempotencyKey = randomUUID(),
+  caller: CanopyCallerDescriptor = {
+    principalId: 'local-desktop-user',
+    clientInstanceId: 'renderer',
+    authorityId: 'local',
+    interfaceKind: 'desktop',
+    grants: ['worker.script.execute'],
+  },
 ): Promise<WorkerScriptExecutionStopResult> {
   return Promise.resolve(
     adapter.instructions['worker.script.execution.stop'](params, {
       requestId: randomUUID(),
-      caller: {
-        principalId: 'local-desktop-user',
-        clientInstanceId: 'renderer',
-        authorityId: 'local',
-        interfaceKind: 'desktop',
-        grants: ['worker.script.execute'],
-      },
+      caller,
       metadata: { idempotencyKey },
       signal: new AbortController().signal,
     }),
@@ -640,5 +644,65 @@ describe('an orphaned run stops on the host that started it (CAN-7586)', () => {
     expect(mainHost.stopChild).toHaveBeenCalledTimes(1);
     expect(mockGet).not.toHaveBeenCalled();
     expect(stopRoutes()).toEqual({ 'scripts.stop.direct': 1 });
+  });
+});
+
+// The one exception to the window-only daemon routes (CAN-8408): an orphaned
+// run's Stop goes to the host that started it for any caller main's grant
+// check admits, because Electron main can't end a process the daemon started.
+// Main's scope check still runs before the route is chosen.
+describe('an orphaned run stops on its owner for any granted caller (CAN-8987)', () => {
+  it.each<[string, CanopyCallerDescriptor]>([
+    [
+      "a remote device's bridge",
+      remoteBridgeCaller({ controllerDeviceId: 'phone-1', bridgeId: 7 }, [
+        'worker.script.execute',
+      ]),
+    ],
+    [
+      'an agent action in the same scope',
+      {
+        principalId: 'local-desktop-user',
+        clientInstanceId: 'agent-action:chat-1',
+        authorityId: LOCAL_DESKTOP_AUTHORITY_ID,
+        interfaceKind: 'mcp',
+        grants: ['worker.script.execute'],
+      },
+    ],
+  ])(
+    'sends the Stop of %s for a run the daemon started to the daemon',
+    async (_name, caller) => {
+      const runId = await orphanBy('daemon');
+      const key = randomUUID();
+      await expect(stop(stopParams(runId), key, caller)).resolves.toEqual({
+        outcome: 'stopped',
+      });
+      expect(mainHost.stopChild).not.toHaveBeenCalled();
+      expect(daemonHost.stopChild).toHaveBeenCalledTimes(1);
+      expect(double.calls.at(-1)).toEqual({
+        name: 'worker.script.execution.stop',
+        params: stopParams(runId),
+        idempotencyKey: key,
+      });
+      expect(stopRoutes()).toEqual({ 'scripts.stop.daemon.served': 1 });
+    },
+  );
+
+  it("refuses a bridged Stop naming another authority's scope in process, asking neither host", async () => {
+    const runId = await orphanBy('daemon');
+    await expect(
+      stop(
+        stopParams(runId, {
+          scope: { ...scope, authorityId: 'another-authority' },
+        }),
+        randomUUID(),
+        remoteBridgeCaller({ controllerDeviceId: 'phone-1', bridgeId: 7 }, [
+          'worker.script.execute',
+        ]),
+      ),
+    ).rejects.toMatchObject({ payload: { kind: 'capability_unavailable' } });
+    expect(mockGet).not.toHaveBeenCalled();
+    expect(mainHost.stopChild).not.toHaveBeenCalled();
+    expect(daemonHost.stopChild).not.toHaveBeenCalled();
   });
 });

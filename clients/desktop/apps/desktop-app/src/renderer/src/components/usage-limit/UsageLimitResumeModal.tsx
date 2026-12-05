@@ -626,7 +626,7 @@ function UsageLimitResumeModalContent(): JSX.Element | null {
       void window.api.codexLogin
         .cancel()
         .then(close)
-        .catch(() => setError("Couldn't finish canceling sign-in. Try again."));
+        .catch(() => setError("Couldn't finish canceling login. Try again."));
       return;
     }
     close();
@@ -1185,8 +1185,8 @@ function UsageLimitResumeModalContent(): JSX.Element | null {
   const subtitle =
     origin === 'authentication'
       ? authentication?.account?.authenticated
-        ? `Resume work paused while signing in with ${authentication.account.accountLabel ?? 'your current Codex account'}.`
-        : 'Work paused for Codex sign-in. Verify an account before resuming.'
+        ? `Resume work paused while logging in with ${authentication.account.accountLabel ?? 'your current Codex account'}.`
+        : 'Work paused for Codex login. Verify an account before resuming.'
       : origin === 'account-change'
         ? `You switched ${providerLabel} accounts. Resume work that was interrupted on the previous account.`
         : listed !== null && listed.length > 0
@@ -1982,7 +1982,7 @@ function UsageLimitResumeModalContent(): JSX.Element | null {
                 errorSource="usage-limit-resume-codex-sign-in"
                 className=""
                 error={
-                  authentication.error || "Couldn't verify your Codex sign-in."
+                  authentication.error || "Couldn't verify your Codex login."
                 }
                 onRetry={(): void => {
                   void window.api.codexLogin
@@ -2000,7 +2000,7 @@ function UsageLimitResumeModalContent(): JSX.Element | null {
           authentication?.phase === 'complete' &&
           !authentication.account?.authenticated && (
             <p className="px-6 py-4 text-s fg-secondary">
-              Codex is signed out. Sign in before resuming this work.
+              Codex is signed out. Log in before resuming this work.
             </p>
           )}
         {effectDisclosure ? (

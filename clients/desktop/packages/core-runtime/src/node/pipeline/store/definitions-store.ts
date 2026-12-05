@@ -161,9 +161,38 @@ export type StoredPipelineWriteResult<T> =
 
 export type StoredPipelineInfo = PipelineInfo & { readonly revision: number };
 
+/**
+ * Atomic index marker tying a committed user-pipeline revision and its exact
+ * YAML digest to the keyed write that installed it (CAN-8244 phase 01h3).
+ */
+export interface StoredPipelineCommitMarker {
+  readonly revision: number;
+  readonly commitToken: string;
+  readonly requestFingerprint: string;
+  readonly contentSha256: string;
+}
+
+export interface StoredPipelineCommitMarkerInput {
+  readonly commitToken: string;
+  readonly requestFingerprint: string;
+}
+
+export interface StoredPipelinePrepareContext {
+  readonly definitionId: string;
+  readonly existing: boolean;
+  readonly baseRevision: number | null;
+  readonly targetRevision: number;
+  readonly previousBytes: string | null;
+  readonly contentSha256: string;
+  readonly commitToken?: string;
+}
+
 export interface StoredPipelineWriteOptions {
   /** Trusted host precondition checked before publication under the writer lock. */
-  readonly prepare?: (id: string) => StoredPipelineWriteResult<() => void>;
+  readonly prepare?: (
+    id: string,
+    context: StoredPipelinePrepareContext,
+  ) => StoredPipelineWriteResult<() => void>;
   /** Trusted host effect that must succeed under the writer lock. */
   readonly finalize?: (
     saved: StoredPipelineInfo,
@@ -172,6 +201,7 @@ export interface StoredPipelineWriteOptions {
   readonly createId?: string;
   readonly expectedRevision?: number | null;
   readonly requireExisting?: boolean;
+  readonly commitMarker?: StoredPipelineCommitMarkerInput;
 }
 
 export type StoredPipelineIndexStatus =
@@ -222,6 +252,7 @@ export type StoredPipelineDocumentState =
       readonly kind: 'stored';
       readonly rawContent: string;
       readonly revision: number;
+      readonly commitMarker?: StoredPipelineCommitMarker;
     }
   | { readonly kind: 'unlisted'; readonly rawContent: string }
   | { readonly kind: 'unreadable'; readonly message: string };
@@ -280,6 +311,16 @@ export interface PipelineDefinitionStore {
     id: string,
     expectedSha256: string,
   ) => StoredPipelineWriteResult<{ readonly removed: boolean }>;
+  /**
+   * Restore `previousBytes` on disk only while the index entry is still at
+   * `expectedRevision` and the YAML file holds `expectedInterruptedSha256`.
+   */
+  readonly restoreStoredPipelineDocumentBytesIfRevision: (
+    id: string,
+    expectedRevision: number,
+    expectedInterruptedSha256: string,
+    previousBytes: string,
+  ) => StoredPipelineWriteResult<{ readonly restored: boolean }>;
   /** Presence for publish checks; damaged or unreadable state fails closed. */
   readonly readStoredPipelinePresence: (
     id: string,
@@ -893,9 +934,52 @@ export function createPipelineDefinitionStore(
     });
   }
 
-  function replaceRawEntry(raw: RawIndex, entry: PipelineIndexEntry): RawIndex {
+  const SHA256_HEX = /^[0-9a-f]{64}$/;
+
+  function sha256Hex(content: string): string {
+    return createHash('sha256').update(content, 'utf8').digest('hex');
+  }
+
+  function parseCommitMarker(
+    value: unknown,
+  ): StoredPipelineCommitMarker | undefined {
+    if (!isRecord(value)) return undefined;
+    if (
+      typeof value.revision !== 'number' ||
+      !Number.isSafeInteger(value.revision) ||
+      value.revision <= 0 ||
+      typeof value.commitToken !== 'string' ||
+      value.commitToken.trim() === '' ||
+      value.commitToken.length > 256 ||
+      typeof value.requestFingerprint !== 'string' ||
+      value.requestFingerprint.trim() === '' ||
+      value.requestFingerprint.length > 256 ||
+      typeof value.contentSha256 !== 'string' ||
+      !SHA256_HEX.test(value.contentSha256)
+    )
+      return undefined;
+    return {
+      revision: value.revision,
+      commitToken: value.commitToken,
+      requestFingerprint: value.requestFingerprint,
+      contentSha256: value.contentSha256,
+    };
+  }
+
+  function replaceRawEntry(
+    raw: RawIndex,
+    entry: PipelineIndexEntry,
+    markerUpdate?: {
+      readonly replaceCommitMarker?: boolean;
+      readonly commitMarker?: StoredPipelineCommitMarker;
+    },
+  ): RawIndex {
     const entries: unknown[] = [];
     let replaced = false;
+    const nextEntry =
+      markerUpdate?.commitMarker === undefined
+        ? entry
+        : { ...entry, commitMarker: markerUpdate.commitMarker };
     for (const value of raw.entries) {
       if (
         isRecord(value) &&
@@ -916,16 +1000,17 @@ export function createPipelineDefinitionStore(
             'scopes',
             'remote',
             'revision',
+            ...(markerUpdate?.replaceCommitMarker ? ['commitMarker'] : []),
           ]);
           const unknown = Object.fromEntries(
             Object.entries(value).filter(([key]) => !known.has(key)),
           );
-          entries.push({ ...unknown, ...entry });
+          entries.push({ ...unknown, ...nextEntry });
           replaced = true;
         }
       } else entries.push(value);
     }
-    if (!replaced) entries.push(entry);
+    if (!replaced) entries.push(nextEntry);
     return { rest: raw.rest, entries };
   }
 
@@ -1269,9 +1354,28 @@ export function createPipelineDefinitionStore(
         return { kind: 'unreadable', message: `Invalid pipeline id: ${id}` };
       if (!entry) lstatSync(filePath);
       const rawContent = readFileSync(filePath, 'utf8');
-      return entry
-        ? { kind: 'stored', rawContent, revision: entry.revision ?? 0 }
-        : { kind: 'unlisted', rawContent };
+      if (!entry) return { kind: 'unlisted', rawContent };
+      const revision = entry.revision ?? 0;
+      const rawEntry = raw.entries.find(
+        (candidate) => isRecord(candidate) && candidate.id === id,
+      );
+      const parsedMarker = isRecord(rawEntry)
+        ? parseCommitMarker(rawEntry.commitMarker)
+        : undefined;
+      // Expose commitMarker only when it proves both this exact revision and
+      // the exact YAML bytes currently on disk.
+      const commitMarker =
+        parsedMarker !== undefined &&
+        parsedMarker.revision === revision &&
+        parsedMarker.contentSha256 === sha256Hex(rawContent)
+          ? parsedMarker
+          : undefined;
+      return {
+        kind: 'stored',
+        rawContent,
+        revision,
+        ...(commitMarker === undefined ? {} : { commitMarker }),
+      };
     } catch (error) {
       return errorCode(error) === 'ENOENT'
         ? { kind: 'absent' }
@@ -1311,6 +1415,62 @@ export function createPipelineDefinitionStore(
       env.removeUserFile(`${id}.yaml`);
       flushRemovedDocuments();
       return { ok: true, value: { removed: true } };
+    });
+  }
+
+  function restoreStoredPipelineDocumentBytesIfRevision(
+    id: string,
+    expectedRevision: number,
+    expectedInterruptedSha256: string,
+    previousBytes: string,
+  ): StoredPipelineWriteResult<{ readonly restored: boolean }> {
+    if (
+      !isSafePipelineId(id) ||
+      !Number.isSafeInteger(expectedRevision) ||
+      expectedRevision < 0 ||
+      !SHA256_HEX.test(expectedInterruptedSha256)
+    )
+      return refused('invalid', `Invalid pipeline restore arguments for ${id}`);
+    return withDefinitionLock<{ readonly restored: boolean }>(() => {
+      const read = readRawIndex();
+      if (read.status === 'unreadable')
+        return refused(
+          'index_unreadable',
+          `The workflow list cannot be read (${read.code}). Nothing was restored.`,
+        );
+      if (read.status === 'newer')
+        return refused(
+          'index_newer',
+          'The workflow list was saved by a newer version of the app. Update the app to change workflows.',
+        );
+      if (read.status === 'damaged')
+        return refused(
+          'index_damaged',
+          'The workflow list is damaged; interrupted YAML was not restored.',
+        );
+      const entry = visibleEntries(read.raw, id).find(
+        (candidate) => candidate.id === id,
+      );
+      if (!entry || (entry.revision ?? 0) !== expectedRevision)
+        return { ok: true, value: { restored: false } };
+      const filePath = resolveUserPipelineFilePath(entry.filename);
+      if (!filePath)
+        return refused('invalid', `Invalid pipeline path for id: ${id}`);
+      const current = readTextFile(filePath);
+      if ('code' in current)
+        return refused('io', `Could not read workflow file (${current.code}).`);
+      const currentBytes = current.text;
+      if (currentBytes === previousBytes)
+        return { ok: true, value: { restored: false } };
+      if (sha256Hex(currentBytes) !== expectedInterruptedSha256)
+        return { ok: true, value: { restored: false } };
+      try {
+        const confirmed = installDurably(filePath, previousBytes);
+        if (!confirmed) env.flushUserDirectory();
+      } catch (error) {
+        return refused('io', errorMessage(error));
+      }
+      return { ok: true, value: { restored: true } };
     });
   }
 
@@ -1535,13 +1695,35 @@ export function createPipelineDefinitionStore(
             'exists',
             'Pipeline create identity already exists or is invalid',
           );
+        const targetRevision = existing ? (existing.revision ?? 0) + 1 : 1;
+        const contentSha256 = sha256Hex(yamlContent);
+        const commitMarker =
+          options.commitMarker === undefined
+            ? undefined
+            : parseCommitMarker({
+                revision: targetRevision,
+                commitToken: options.commitMarker.commitToken,
+                requestFingerprint: options.commitMarker.requestFingerprint,
+                contentSha256,
+              });
+        if (options.commitMarker !== undefined && commitMarker === undefined)
+          return refused('invalid', 'Invalid workflow commit marker.');
         if (read.status === 'damaged')
           installDurably(damagedCopyPath(userPipelineIndexPath()), read.bytes);
-        const prepared = options.prepare?.(id);
+        const prepared = options.prepare?.(id, {
+          definitionId: id,
+          existing: Boolean(existing),
+          baseRevision: existing ? (existing.revision ?? 0) : null,
+          targetRevision,
+          previousBytes,
+          contentSha256,
+          ...(commitMarker ? { commitToken: commitMarker.commitToken } : {}),
+        });
         if (prepared && !prepared.ok) return prepared;
         // An adopted document can survive without its index entry.
         if (!adopted) restorePreparation = prepared?.value;
-        if (!adopted) installDurably(filePath, yamlContent);
+        // Arm file undo BEFORE installing YAML bytes so a partial or failed
+        // write restores previousBytes (or removes a half-created file).
         undo = adopted
           ? undefined
           : existing
@@ -1550,7 +1732,14 @@ export function createPipelineDefinitionStore(
               : (): void => {
                   installDurably(filePath, previousBytes);
                 }
-            : (): void => env.removeUserFile(userFileName(filePath));
+            : (): void => {
+                try {
+                  env.removeUserFile(userFileName(filePath));
+                } catch (removeError) {
+                  if (errorCode(removeError) !== 'ENOENT') throw removeError;
+                }
+              };
+        if (!adopted) installDurably(filePath, yamlContent);
         const now = new Date().toISOString();
         const curatedOrigin = parseCuratedOrigin(
           input.curatedOrigin ?? existing?.curatedOrigin,
@@ -1568,7 +1757,7 @@ export function createPipelineDefinitionStore(
           updatedAt: now,
           ...(curatedOrigin ? { curatedOrigin } : {}),
           ...(existing?.remote ? { remote: existing.remote } : {}),
-          revision: existing ? (existing.revision ?? 0) + 1 : 1,
+          revision: targetRevision,
           triggerTypes: getTriggerTypes(contentToSave.on),
           stepCount: Object.values(contentToSave.jobs).reduce(
             (count, job) => count + job.steps.length,
@@ -1576,7 +1765,10 @@ export function createPipelineDefinitionStore(
           ),
           scopes,
         };
-        const next = replaceRawEntry(raw, entry);
+        const next = replaceRawEntry(raw, entry, {
+          replaceCommitMarker: true,
+          ...(commitMarker ? { commitMarker } : {}),
+        });
         const indexConfirmed = installDurably(
           indexPath,
           JSON.stringify({ ...next.rest, pipelines: next.entries }, null, 2),
@@ -1946,6 +2138,7 @@ export function createPipelineDefinitionStore(
     readStoredPipelineDocument,
     inspectStoredPipelineDocument,
     removeUnlistedStoredPipelineDocument,
+    restoreStoredPipelineDocumentBytesIfRevision,
     readStoredPipelinePresence,
     getStoredPipelineText,
     getStoredPipelinePath,

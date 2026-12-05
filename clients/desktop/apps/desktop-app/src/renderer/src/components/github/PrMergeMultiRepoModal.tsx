@@ -169,8 +169,8 @@ export const PrMergeMultiRepoModal = memo(function PrMergeMultiRepoModal({
                 return (
                   <Surface
                     as="li"
-                    variant="group"
-                    size="small"
+                    variant="subtle"
+                    corner="8"
                     padding="compact"
                     key={repoId ?? repo.repoName}
                   >

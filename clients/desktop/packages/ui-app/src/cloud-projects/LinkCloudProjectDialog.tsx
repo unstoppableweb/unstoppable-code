@@ -85,7 +85,7 @@ export function linkCloudProjectUnavailableMessage(
 ): ReactNode {
   switch (reason) {
     case 'signed-out':
-      return 'Sign in to link projects.';
+      return 'Log in to link projects.';
     case 'not-supported':
       return "Linking projects isn't available for your account yet.";
     case 'sharing-off':

@@ -84,7 +84,8 @@ export function HeadlineCards({
         return (
           <Surface
             key={card.key}
-            variant="raised"
+            variant="elevated"
+            corner="16"
             padding="default"
             data-testid={`usage-card-${card.key}`}
           >

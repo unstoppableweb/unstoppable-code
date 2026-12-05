@@ -81,7 +81,7 @@ export function ArchiveDisconnectDialog({
           only active project using{' '}
           <MaskedNameList names={offer.connections} noun="connection" />.
           Disconnect {several ? 'them' : 'it'} so the organization stops holding{' '}
-          {several ? 'their' : 'its'} sign-in? You can reconnect from the
+          {several ? 'their' : 'its'} login? You can reconnect from the
           Connectors page.
         </p>
       }

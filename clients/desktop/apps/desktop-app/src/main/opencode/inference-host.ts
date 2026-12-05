@@ -18,6 +18,7 @@ import {
 import {
   attributionHeaderPairs,
   buildOrgGatewayCodexBaseUrl,
+  orgGatewayInferenceAdapterOption,
   buildProxyBaseUrl,
   getAiCreditsRoutingContext,
   markOrgGatewayCredentialRejected,
@@ -77,6 +78,7 @@ function routeFingerprint(entry: GatewayModelEntry): string {
     entry.recommendedHarness,
     entry.origin ?? 'hosted',
     entry.baseUrl,
+    entry.gatewayKind ?? null,
     entry.organizationId,
     entry.toolSchemaProfile,
     entry.contextWindow,
@@ -316,6 +318,9 @@ export async function openOpenCodeInferenceLease(options: {
           return null;
         }
       },
+      ...(funding === 'org-gateway'
+        ? orgGatewayInferenceAdapterOption(entry)
+        : {}),
       ...(funding === 'org-gateway' && entry.organizationId
         ? {
             onCredentialRejected: (

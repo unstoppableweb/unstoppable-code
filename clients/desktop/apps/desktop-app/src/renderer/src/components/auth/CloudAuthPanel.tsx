@@ -403,7 +403,7 @@ export function CloudAuthPanel({
             {oauthPending && <LoadingSpinner decorative />}
             {oauthPending
               ? 'Waiting for browser…'
-              : `Sign in with ${brandText.appName}`}
+              : `Log in with ${brandText.appName}`}
           </Button>
           <p className="text-center text-xs fg-secondary">{OAUTH_MICROCOPY}</p>
           {oauthPending ? (
@@ -455,7 +455,7 @@ export function CloudAuthPanel({
               className="-scale-x-100"
               aria-hidden="true"
             />
-            Back to sign in
+            Back to log in
           </Button>
         </div>
 

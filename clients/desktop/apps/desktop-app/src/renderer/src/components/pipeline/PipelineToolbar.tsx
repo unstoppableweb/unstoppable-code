@@ -226,7 +226,14 @@ export function PipelineToolbar({
   headerAction,
 }: PipelineToolbarProps): JSX.Element {
   return (
-    <Surface variant="workflow-toolbar">
+    <Surface
+      variant="panel"
+      boundary="bottom"
+      padding="panel-heading"
+      direction="row"
+      gap="item"
+      className="shrink-0 items-center"
+    >
       {/* Back button */}
       <Button
         variant="ghost"

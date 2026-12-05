@@ -1,4 +1,8 @@
 import { isIP } from 'node:net';
+import {
+  MCP_OAUTH_CALLBACK_TTL_MS,
+  type McpOAuthAttempt,
+} from './oauth-attempts';
 import { reportMainAppError } from '@canopy/desktop-instrumentation/electron/main';
 import { classifyFetchFailure } from '@canopy/desktop-shared/node/lib/app-error-classification';
 import { classifyError } from '@canopy/protocol/app-errors/classification';
@@ -47,6 +51,7 @@ import type {
 import {
   clearMcpOAuthToken,
   getMcpOAuthToken,
+  getMcpOAuthCredentialIdentity,
   recordMcpOAuthTokenError,
   saveMcpOAuthTokenIfCurrent,
   type McpOAuthTokenRecord,
@@ -75,7 +80,7 @@ import { getCanopyCloudBaseUrl } from '../canopy-cloud/config';
 import { noteMcpEgressHost } from '../local-only/mcp-egress-hosts';
 import { reserveServerPort } from '../lib/loopback-listeners';
 
-const OAUTH_STATE_TTL_MS = 10 * 60_000;
+const OAUTH_STATE_TTL_MS = MCP_OAUTH_CALLBACK_TTL_MS;
 
 const OAUTH_HTTP_TIMEOUT_MS = 30_000;
 const MAX_METADATA_REDIRECTS = 5;
@@ -173,6 +178,12 @@ export interface StartMcpOAuthFlowInput {
   proxyPort: number;
   force?: boolean;
   browser?: 'external' | 'embedded';
+  attempt?: McpOAuthAttempt;
+  rejectedOAuthTokenRevision?: string;
+  configurationIsCurrent?: () => Promise<boolean>;
+  commitCredential?: (
+    save: () => Promise<string | undefined>,
+  ) => Promise<string | undefined>;
   /**
    * CAN-4126: set for a sign-in a client presents itself (embedded). The
    * callback is refused, and nothing is saved, once `isLive()` is false.
@@ -182,6 +193,9 @@ export interface StartMcpOAuthFlowInput {
 
 interface PendingMcpOAuthState {
   processing?: boolean;
+  attempt?: McpOAuthAttempt;
+  commitCredential?: StartMcpOAuthFlowInput['commitCredential'];
+  initialGrantIdentity?: string;
   state: string;
   serverId: string;
   configId: string;
@@ -209,7 +223,7 @@ interface ResolvedMcpOAuthConfig extends TokenRequestConfig {
 }
 
 const ISSUER_MISMATCH_MESSAGE =
-  'Sign-in came back from a different service. Connect again.';
+  'Login came back from a different service. Connect again.';
 
 /**
  * Whether an authorization response may be exchanged: an `iss` it carries
@@ -238,6 +252,7 @@ function attemptKey(serverId: string, configId: string): string {
 /** Invalidates callbacks, including an exchange that is already in flight. */
 export async function cancelMcpOAuthFlow(flowId: string): Promise<void> {
   const pending = pendingStates.get(flowId);
+  pending?.attempt?.settle('cancelled');
   pendingStates.delete(flowId);
   if (pending?.callbackTimeout) clearTimeout(pending.callbackTimeout);
   for (const [key, state] of Array.from(latestAttempts.entries())) {
@@ -248,6 +263,7 @@ export async function cancelMcpOAuthFlow(flowId: string): Promise<void> {
 
 function isCurrentAttempt(pending: PendingMcpOAuthState): boolean {
   return (
+    (pending.attempt?.isLive() ?? true) &&
     pendingStates.get(pending.state) === pending &&
     latestAttempts.get(attemptKey(pending.serverId, pending.configId)) ===
       pending.state
@@ -379,6 +395,8 @@ async function cancelPendingFixedPortFlows(port: number): Promise<void> {
 async function replaceFixedCallbackServer(
   port: number,
   pending: PendingMcpOAuthState,
+  assertStarting: () => void,
+  assertCurrentBinding: () => Promise<void>,
 ): Promise<void> {
   const previousTail = fixedPortOperationTails.get(port) ?? Promise.resolve();
   let releaseCurrent: () => void = () => undefined;
@@ -392,8 +410,13 @@ async function replaceFixedCallbackServer(
 
   await previousTail.catch(() => undefined);
   try {
+    assertStarting();
+    await assertCurrentBinding();
+    assertStarting();
     await cancelPendingFixedPortFlows(port);
+    assertStarting();
     pending.callbackServer = await startFixedCallbackServer(port);
+    assertStarting();
     pending.callbackTimeout = setTimeout(() => {
       if (pendingStates.get(pending.state) !== pending) return;
       void cancelMcpOAuthFlow(pending.state);
@@ -519,13 +542,16 @@ function hasCurrentUpstreamBinding(
 async function clearInvalidStoredToken(
   definition: McpServerDefinitionData,
   config: McpServerConfigData,
-): Promise<void> {
+  revision: string,
+): Promise<string> {
   try {
-    await clearMcpOAuthToken(definition.id, config.id);
+    if (await clearMcpOAuthToken(definition.id, config.id, undefined, revision))
+      return 'missing';
   } catch {
     // Leave the flow resilient if token cleanup fails; the caller still
     // treats the token as unusable for this request.
   }
+  return revision;
 }
 
 export async function openExternalUrl(url: string): Promise<void> {
@@ -938,6 +964,8 @@ async function recordOAuthCallbackError(
   message: string,
 ): Promise<void> {
   try {
+    // Keyed attempts report their own failures; do not poison a previously usable grant.
+    if (pending.attempt) return;
     await recordMcpOAuthTokenError(
       pending.serverId,
       pending.configId,
@@ -1006,6 +1034,12 @@ async function requestToken(
   return parseTokenResponse(payload);
 }
 
+export class McpOAuthRefreshUnavailable extends Error {
+  constructor(readonly revision: string) {
+    super('MCP authorization is temporarily unavailable. Try again shortly.');
+  }
+}
+
 class OAuthTokenEndpointError extends Error {
   readonly requiresReauthorization: boolean;
   constructor(status: number, code: string | undefined) {
@@ -1040,11 +1074,25 @@ function reportTokenFailure(
   reportMainAppError(classified, { source });
 }
 
+interface AccessTokenSnapshot {
+  accessToken: string | null;
+  revision: string;
+  expiresAt?: string;
+  mismatchedBinding?: true;
+}
+
 async function adoptCurrentUsableMcpAccessToken(
   definition: McpServerDefinitionData,
   config: McpServerConfigData,
-): Promise<string | null> {
+): Promise<AccessTokenSnapshot | null> {
   const current = await getMcpOAuthToken(definition.id, config.id);
+  return usableSnapshot(current, definition);
+}
+
+function usableSnapshot(
+  current: (McpOAuthTokenRecord & { revision: string }) | null,
+  definition: McpServerDefinitionData,
+): AccessTokenSnapshot | null {
   if (
     !current ||
     current.lastError ||
@@ -1054,10 +1102,14 @@ async function adoptCurrentUsableMcpAccessToken(
   ) {
     return null;
   }
-  return current.accessToken;
+  return {
+    accessToken: current.accessToken,
+    revision: current.revision,
+    expiresAt: current.expiresAt,
+  };
 }
 
-const tokenResolutions = new Map<string, Promise<string | null>>();
+const tokenResolutions = new Map<string, Promise<AccessTokenSnapshot>>();
 const refreshRetryAfter = new Map<string, { revision: string; at: number }>();
 
 /** Share rotating refreshes and keep caller cancellation independent. */
@@ -1065,7 +1117,28 @@ export async function getValidMcpAccessToken(
   definition: McpServerDefinitionData,
   config: McpServerConfigData,
   signal?: AbortSignal,
+  observeRevision?: (
+    revision: string,
+    hasBearer: boolean,
+    expiresAt?: string,
+  ) => void,
+  options?: { preserveMismatchedBinding?: boolean },
 ): Promise<string | null> {
+  const token = await sharedValidMcpAccessToken(definition, config, signal);
+  signal?.throwIfAborted();
+  const revision =
+    token.mismatchedBinding && !options?.preserveMismatchedBinding
+      ? await clearInvalidStoredToken(definition, config, token.revision)
+      : token.revision;
+  observeRevision?.(revision, Boolean(token.accessToken), token.expiresAt);
+  return token.accessToken;
+}
+
+async function sharedValidMcpAccessToken(
+  definition: McpServerDefinitionData,
+  config: McpServerConfigData,
+  signal?: AbortSignal,
+): Promise<AccessTokenSnapshot> {
   signal?.throwIfAborted();
   const key = JSON.stringify([
     definition.id,
@@ -1107,27 +1180,25 @@ async function resolveValidMcpAccessToken(
   definition: McpServerDefinitionData,
   config: McpServerConfigData,
   signal?: AbortSignal,
-): Promise<string | null> {
+): Promise<AccessTokenSnapshot> {
   const token = await getMcpOAuthToken(definition.id, config.id);
-  if (!token) {
-    return null;
-  }
+  if (!token) return { accessToken: null, revision: 'missing' };
+  const unavailable = { accessToken: null, revision: token.revision };
 
   if (!hasCurrentUpstreamBinding(token, definition)) {
-    await clearInvalidStoredToken(definition, config);
-    return null;
+    return { ...unavailable, mismatchedBinding: true };
   }
 
   if (token.lastError) {
-    return null;
+    return unavailable;
   }
 
   if (isAccessTokenFresh(token.expiresAt)) {
-    return token.accessToken;
+    return usableSnapshot(token, definition) ?? unavailable;
   }
 
   if (!token.refreshToken) {
-    return null;
+    return unavailable;
   }
 
   const clientId = firstNonEmptyString(
@@ -1139,7 +1210,7 @@ async function resolveValidMcpAccessToken(
     definition.oauth?.tokenUrl,
   );
   if (!clientId || !tokenUrl) {
-    return null;
+    return unavailable;
   }
   const tokenUrlRequiresPublicAddress =
     token.tokenUrlRequiresPublicAddress ??
@@ -1152,25 +1223,22 @@ async function resolveValidMcpAccessToken(
     token.upstreamUrl,
   ]);
   const retry = refreshRetryAfter.get(retryKey);
-  if (retry?.revision === token.updatedAt && retry.at > Date.now())
-    throw new Error(
-      'MCP authorization is temporarily unavailable. Try again shortly.',
-    );
+  if (retry?.revision === token.revision && retry.at > Date.now())
+    throw new McpOAuthRefreshUnavailable(token.revision);
   refreshRetryAfter.delete(retryKey);
+  const body = new URLSearchParams({
+    grant_type: 'refresh_token',
+    refresh_token: token.refreshToken,
+  });
+  if (token.resource) body.set('resource', token.resource);
+  const clientSecret = resolveGoogleOAuthClientSecret(
+    definition.oauth?.clientSecret,
+    definition.url,
+    tokenUrl,
+  );
+  let refreshed: TokenExchangeResult;
   try {
-    const body = new URLSearchParams({
-      grant_type: 'refresh_token',
-      refresh_token: token.refreshToken,
-    });
-    if (token.resource) {
-      body.set('resource', token.resource);
-    }
-    const clientSecret = resolveGoogleOAuthClientSecret(
-      definition.oauth?.clientSecret,
-      definition.url,
-      tokenUrl,
-    );
-    const refreshed = await requestToken(
+    refreshed = await requestToken(
       {
         tokenUrl,
         clientId,
@@ -1185,60 +1253,96 @@ async function resolveValidMcpAccessToken(
       body,
       signal,
     );
-    const saved = await saveMcpOAuthTokenIfCurrent(
-      {
-        serverId: definition.id,
-        configId: config.id,
-        accessToken: refreshed.accessToken,
-        refreshToken: refreshed.refreshToken ?? token.refreshToken,
-        upstreamUrl: getCanonicalUpstreamUrl(definition),
-        clientId,
-        authorizationUrl:
-          token.authorizationUrl ?? definition.oauth?.authorizationUrl,
-        tokenUrl,
-        tokenUrlRequiresPublicAddress,
-        tokenEndpointAuthMethod: token.tokenEndpointAuthMethod,
-        resource: token.resource,
-        tokenType: refreshed.tokenType,
-        scope: refreshed.scope ?? token.scope,
-        expiresAt: refreshed.expiresAt,
-        updatedAt: new Date().toISOString(),
-      },
-      token,
-    );
-    return saved
-      ? refreshed.accessToken
-      : adoptCurrentUsableMcpAccessToken(definition, config);
   } catch (error: unknown) {
     reportTokenFailure(error, 'mcp.oauth.refresh');
     if (
       error instanceof OAuthTokenEndpointError &&
       error.requiresReauthorization
     ) {
-      await recordMcpOAuthTokenError(definition.id, config.id, error.message, {
-        upstreamUrl: token.upstreamUrl,
-        accessToken: token.accessToken,
-      });
-      return adoptCurrentUsableMcpAccessToken(definition, config);
+      const revision = await recordMcpOAuthTokenError(
+        definition.id,
+        config.id,
+        error.message,
+        {
+          upstreamUrl: token.upstreamUrl,
+          accessToken: token.accessToken,
+          revision: token.revision,
+        },
+      );
+      return revision === undefined
+        ? ((await adoptCurrentUsableMcpAccessToken(definition, config)) ??
+            unavailable)
+        : { accessToken: null, revision };
     } else {
       // Network failures, rate limits and server outages do not revoke a grant.
       // Bound retries across chat traffic and UI probes without persisting a dead end.
       refreshRetryAfter.set(retryKey, {
-        revision: token.updatedAt,
+        revision: token.revision,
         at: Date.now() + 30_000,
       });
-      throw new Error(
-        'MCP authorization is temporarily unavailable. Try again shortly.',
-      );
+      throw new McpOAuthRefreshUnavailable(token.revision);
     }
-    return null;
   }
+  const revision = await saveMcpOAuthTokenIfCurrent(
+    {
+      serverId: definition.id,
+      configId: config.id,
+      accessToken: refreshed.accessToken,
+      refreshToken: refreshed.refreshToken ?? token.refreshToken,
+      upstreamUrl: getCanonicalUpstreamUrl(definition),
+      clientId,
+      authorizationUrl:
+        token.authorizationUrl ?? definition.oauth?.authorizationUrl,
+      tokenUrl,
+      tokenUrlRequiresPublicAddress,
+      tokenEndpointAuthMethod: token.tokenEndpointAuthMethod,
+      resource: token.resource,
+      tokenType: refreshed.tokenType,
+      scope: refreshed.scope ?? token.scope,
+      expiresAt: refreshed.expiresAt,
+      updatedAt: new Date().toISOString(),
+    },
+    token,
+    undefined,
+    { kind: 'grant', identity: token.grantIdentity },
+  );
+  if (revision !== undefined) {
+    // The renewal window decides when to refresh a cached token, not whether
+    // the provider's freshly issued token can serve the requesting caller.
+    const { accessToken, expiresAt } = refreshed;
+    return {
+      accessToken:
+        accessToken &&
+        (expiresAt === undefined || Date.parse(expiresAt) > Date.now())
+          ? accessToken
+          : null,
+      revision,
+      expiresAt,
+    };
+  }
+  return (
+    (await adoptCurrentUsableMcpAccessToken(definition, config)) ?? unavailable
+  );
 }
 
 export async function startMcpOAuthFlow(
   input: StartMcpOAuthFlowInput,
 ): Promise<StartMcpOAuthLoginResponse> {
   const key = attemptKey(input.definition.id, input.config.id);
+  let initialGrantIdentity: string | undefined;
+  input.attempt?.assertStarting();
+  // A newer grant won the race with the failed probe. Let verification judge it
+  // without superseding a newer callback or overwriting its credential.
+  if (input.rejectedOAuthTokenRevision !== undefined) {
+    const current = await getMcpOAuthCredentialIdentity(
+      input.definition.id,
+      input.config.id,
+    );
+    if (current.revision !== input.rejectedOAuthTokenRevision)
+      throw new Error('The sign-in changed. Test the connection again.');
+    initialGrantIdentity = current.grantIdentity;
+  }
+  input.attempt?.assertStarting();
   const previous = latestAttempts.get(key);
   const cancelPrevious = previous
     ? cancelMcpOAuthFlow(previous)
@@ -1258,20 +1362,39 @@ export async function startMcpOAuthFlow(
 
     if (input.force) {
       await clearMcpOAuthToken(definition.id, input.config.id);
-    } else {
+    } else if (input.rejectedOAuthTokenRevision === undefined) {
       let existingToken: string | null = null;
       try {
-        existingToken = await getValidMcpAccessToken(definition, input.config);
+        existingToken = await getValidMcpAccessToken(
+          definition,
+          input.config,
+          undefined,
+          undefined,
+          { preserveMismatchedBinding: input.attempt !== undefined },
+        );
       } catch {
         // Renewal is only an optimization for an explicit sign-in. A temporary
         // token-endpoint failure must not prevent browser authorization, even
         // during the bounded refresh backoff window.
       }
       if (existingToken) {
-        return { status: 'completed' };
+        input.attempt?.assertStarting();
+        return input.attempt
+          ? { status: 'completed', completion: 'already_authorized' }
+          : { status: 'completed' };
       }
     }
 
+    // Renewal can rotate the token or record a rejected refresh. Fence the
+    // callback to the grant observed after renewal.
+    if (input.attempt && input.rejectedOAuthTokenRevision === undefined) {
+      const current = await getMcpOAuthToken(definition.id, input.config.id);
+      input.attempt.assertStarting();
+      if (usableSnapshot(current, definition))
+        return { status: 'completed', completion: 'already_authorized' };
+      initialGrantIdentity = current?.grantIdentity ?? 'missing';
+    }
+    input.attempt?.assertStarting();
     pruneExpiredStates();
     // Who owns the OAuth client decides the redirect shape — and that is stated
     // explicitly rather than inferred. `callbackPort` alone is not the signal: it
@@ -1342,14 +1465,44 @@ export async function startMcpOAuthFlow(
       configId: input.config.id,
       codeVerifier,
       createdAt: Date.now(),
+      attempt: input.attempt,
+      commitCredential: input.commitCredential,
+      initialGrantIdentity,
       redirectUri,
       upstreamUrl: getCanonicalUpstreamUrl(definition),
       oauth,
       ...(input.presentation ? { presentation: input.presentation } : {}),
     };
+    const assertStarting = (): void => {
+      input.attempt?.assertStarting();
+      if (latestAttempts.get(key) !== state)
+        throw new Error('Sign-in was canceled.');
+    };
+    const assertCurrentBinding = async (): Promise<void> => {
+      if (!input.attempt) return;
+      if (
+        input.configurationIsCurrent &&
+        !(await input.configurationIsCurrent())
+      )
+        throw new Error(
+          'The server configuration changed. Test the connection again.',
+        );
+      assertStarting();
+      if (
+        (await getMcpOAuthCredentialIdentity(definition.id, input.config.id))
+          .grantIdentity !== initialGrantIdentity
+      )
+        throw new Error('The sign-in changed. Test the connection again.');
+    };
     try {
+      assertStarting();
       if (declaredCallbackPort !== undefined) {
-        await replaceFixedCallbackServer(callbackPort, pending);
+        await replaceFixedCallbackServer(
+          callbackPort,
+          pending,
+          assertStarting,
+          assertCurrentBinding,
+        );
       } else {
         pendingStates.set(state, pending);
       }
@@ -1362,7 +1515,14 @@ export async function startMcpOAuthFlow(
         );
       }
       if (!isCurrentAttempt(pending)) throw new Error('Sign-in was canceled.');
-      if (input.browser !== 'embedded') await openExternalUrl(url);
+      if (input.attempt) {
+        const { openExternalGuarded } = await import('../lib/open-external');
+        await assertCurrentBinding();
+        if (!isCurrentAttempt(pending))
+          throw new Error('Sign-in was canceled.');
+        input.attempt.presenting(state);
+        await openExternalGuarded(url);
+      } else if (input.browser !== 'embedded') await openExternalUrl(url);
       return { status: 'started', authorizationUrl: url, flowId: state };
     } catch (error) {
       pendingStates.delete(state);
@@ -1424,19 +1584,21 @@ async function handleMcpOAuthCallbackInternal(
   if (!pending || pending.processing || !isCurrentAttempt(pending)) {
     return {
       success: false,
-      message: 'OAuth sign-in state expired or invalid.',
+      message: 'OAuth login state expired or invalid.',
     };
   }
 
   pending.processing = true;
+  let status: 'completed' | 'failed' | 'cancelled' = 'failed';
   try {
     pending.callbackServer?.close();
     if (pending.callbackTimeout) clearTimeout(pending.callbackTimeout);
     if (pending.presentation && !pending.presentation.isLive())
-      return { success: false, message: 'Sign-in was canceled.' };
+      return { success: false, message: 'Login was canceled.' };
 
     const error = url.searchParams.get('error');
     if (error) {
+      if (error === 'access_denied') status = 'cancelled';
       const description = url.searchParams.get('error_description');
       const message = description ? `${error}: ${description}` : error;
       await recordOAuthCallbackError(pending, message);
@@ -1482,31 +1644,39 @@ async function handleMcpOAuthCallbackInternal(
       // Never pair its access token with a refresh grant from the previous
       // authorization when the provider omits a new refresh token. Google is
       // asked for fresh consent above so it can issue a replacement grant.
-      const saved = await saveMcpOAuthTokenIfCurrent(
-        {
-          serverId: pending.serverId,
-          configId: pending.configId,
-          accessToken: token.accessToken,
-          refreshToken: token.refreshToken,
-          upstreamUrl: pending.upstreamUrl,
-          clientId: pending.oauth.clientId,
-          authorizationUrl: pending.oauth.authorizationUrl,
-          tokenUrl: pending.oauth.tokenUrl,
-          tokenUrlRequiresPublicAddress:
-            pending.oauth.tokenUrlRequiresPublicAddress,
-          tokenEndpointAuthMethod: pending.oauth.tokenEndpointAuthMethod,
-          resource: pending.oauth.resource,
-          tokenType: token.tokenType,
-          scope: token.scope,
-          expiresAt: token.expiresAt,
-          updatedAt: new Date().toISOString(),
-        },
-        undefined,
-        () => isCurrentAttempt(pending),
-      );
+      const save = (): Promise<string | undefined> =>
+        saveMcpOAuthTokenIfCurrent(
+          {
+            serverId: pending.serverId,
+            configId: pending.configId,
+            accessToken: token.accessToken,
+            refreshToken: token.refreshToken,
+            upstreamUrl: pending.upstreamUrl,
+            clientId: pending.oauth.clientId,
+            authorizationUrl: pending.oauth.authorizationUrl,
+            tokenUrl: pending.oauth.tokenUrl,
+            tokenUrlRequiresPublicAddress:
+              pending.oauth.tokenUrlRequiresPublicAddress,
+            tokenEndpointAuthMethod: pending.oauth.tokenEndpointAuthMethod,
+            resource: pending.oauth.resource,
+            tokenType: token.tokenType,
+            scope: token.scope,
+            expiresAt: token.expiresAt,
+            updatedAt: new Date().toISOString(),
+          },
+          undefined,
+          () => isCurrentAttempt(pending),
+          pending.initialGrantIdentity === undefined
+            ? undefined
+            : { kind: 'grant', identity: pending.initialGrantIdentity },
+        );
+      const saved = await (pending.commitCredential
+        ? pending.commitCredential(save)
+        : save());
       if (!saved || !isCurrentAttempt(pending))
-        return { success: false, message: 'Sign-in was canceled.' };
-      return { success: true, message: 'OAuth sign-in completed.' };
+        return { success: false, message: 'Login was canceled.' };
+      status = 'completed';
+      return { success: true, message: 'OAuth login completed.' };
     } catch (callbackError: unknown) {
       reportTokenFailure(callbackError, 'mcp.oauth.exchange');
       const message =
@@ -1520,6 +1690,7 @@ async function handleMcpOAuthCallbackInternal(
       };
     }
   } finally {
+    pending.attempt?.settle(status);
     await cancelMcpOAuthFlow(state);
   }
 }

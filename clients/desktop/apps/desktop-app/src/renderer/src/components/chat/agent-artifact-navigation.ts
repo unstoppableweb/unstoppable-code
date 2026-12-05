@@ -64,10 +64,23 @@ export async function openAgentArtifactNavigation(
             pipelineId: target.pipelineId,
             cwd,
             filePath: pipeline.filePath,
+            // Its checkout, so its assistant has the project workflow's own
+            // chats wherever it is opened from (phase 01g2).
+            worktree: {
+              projectId: target.projectId,
+              worktreeId: target.worktreeId,
+            },
           });
           return;
         }
-        navigation.openPipelineEdit({ pipelineId: target.pipelineId });
+        navigation.openPipelineEdit({
+          pipelineId: target.pipelineId,
+          ...(target.source === 'bundled' ||
+          target.source === 'user' ||
+          target.source === 'curated'
+            ? { source: target.source }
+            : {}),
+        });
         return;
       }
       case 'pipeline_execution':

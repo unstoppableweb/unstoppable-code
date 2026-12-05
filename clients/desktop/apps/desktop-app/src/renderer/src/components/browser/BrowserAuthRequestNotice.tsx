@@ -61,7 +61,7 @@ export function BrowserAuthRequestNotice({
                 variant="primary"
                 onClick={onSignIn}
               >
-                Sign in…
+                Log in…
               </NoticeButton>
             </>
           }
@@ -71,7 +71,7 @@ export function BrowserAuthRequestNotice({
             title={request.origin}
             masked={maskServer}
           >
-            {`${authRequestHost(request.origin)} needs you to sign in`}
+            {`${authRequestHost(request.origin)} needs you to log in`}
           </BrowserServerOrigin>
         </Notice>
       </div>

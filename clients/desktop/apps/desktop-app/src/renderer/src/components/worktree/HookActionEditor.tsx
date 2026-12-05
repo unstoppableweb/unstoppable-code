@@ -600,7 +600,7 @@ function PipelineActionFields({
           />
         )}
 
-        <Surface variant="group" className="overflow-hidden">
+        <Surface variant="subtle" className="overflow-hidden">
           <div className="max-h-64 overflow-y-auto">
             {pipelineOptionsLoading ? (
               <div className="flex items-center justify-center gap-2 py-6 text-xs fg-secondary">
@@ -673,7 +673,7 @@ function PipelineActionFields({
                 def.default,
               );
               return (
-                <Surface key={key} variant="group" padding="tight">
+                <Surface key={key} variant="subtle" padding="tight">
                   <div className="grid gap-3 md:grid-cols-[minmax(0,16rem)_minmax(0,1fr)]">
                     <Stack gap="inline" className="min-w-0">
                       <Stack gap="tight">
@@ -1127,7 +1127,7 @@ function ActionFrame({
 }): JSX.Element {
   return (
     <Surface
-      variant="group"
+      variant="subtle"
       padding={framed ? 'compact' : undefined}
       gap={framed ? 'item' : undefined}
     >

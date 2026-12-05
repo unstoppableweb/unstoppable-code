@@ -41,6 +41,8 @@ import type {
   CallerLifetimeSender,
   ElectronDaemonCallerLifetime,
 } from './electron-daemon-caller-lifetime';
+import { remoteBridgeOfCaller } from './desktop-ipc-caller';
+import { LOCAL_DESKTOP_AUTHORITY_ID } from './desktop-runtime-identity';
 import { daemonUnreachableReason } from './electron-daemon-connection';
 import type { ElectronDaemonClient } from './electron-daemon-host';
 import type { WorkerGitWriteDispatcher } from './worker-git-adapter';
@@ -54,19 +56,21 @@ export type DaemonGitWriteOperation =
   | 'worker.git.branch.rename'
   | 'worker.git.fetch'
   | 'worker.git.pull'
-  | 'worker.git.push';
+  | 'worker.git.push'
+  | 'worker.git.merge';
 
 /**
  * Per-platform production selection (CAN-4731). Windows waits on CAN-4732.
- * Branch delete is never selectable: its repository scope names no
- * worktree, so the daemon's fence refuses it as unresolved. Push is routed:
- * with no GitHub credential in the daemon's vault it pushes with the
- * request's token-free environment, as main does. Commit stays in process:
- * a routed failure carries no Git text (CAN-7113), which the pre-commit
- * failure hook hands to its action, and a cancel can't land between the
- * daemon's staging and commit. Merge writes into the base branch's own
- * worktree, which the fence does not admit, and a routed branch create
- * loses its partial-failure state.
+ * Push is routed: with no GitHub credential in the daemon's vault it pushes
+ * with the request's token-free environment, as main does. The daemon's
+ * fence admits a merge against every recorded worktree of its workspace,
+ * including the one its base branch is checked out in. Branch delete is
+ * fenced the same way on the daemon, but no window sends it yet: its
+ * lifecycle callers delete in process until CAN-4098 moves them. Commit
+ * stays in process: a routed failure carries no Git text (CAN-7113), which
+ * the pre-commit failure hook hands to its action, and a cancel can't land
+ * between the daemon's staging and commit. A routed branch create loses its
+ * partial-failure state.
  */
 export const DAEMON_GIT_WRITE_PRODUCTION_SELECTION: Readonly<
   Record<ReadRoutePlatform, ReadonlySet<DaemonGitWriteOperation>>
@@ -77,6 +81,7 @@ export const DAEMON_GIT_WRITE_PRODUCTION_SELECTION: Readonly<
     'worker.git.fetch',
     'worker.git.pull',
     'worker.git.push',
+    'worker.git.merge',
   ]),
   win32: new Set(),
   linux: new Set([
@@ -85,10 +90,26 @@ export const DAEMON_GIT_WRITE_PRODUCTION_SELECTION: Readonly<
     'worker.git.fetch',
     'worker.git.pull',
     'worker.git.push',
+    'worker.git.merge',
   ]),
 };
 
 const NO_SELECTION: ReadonlySet<DaemonGitWriteOperation> = new Set();
+
+/**
+ * Whether a merge comes from the requesting window itself: never a remote
+ * device's bridge, an agent action or a renderer relay surface. A relay call
+ * from the main window runs in process until CAN-8983.
+ */
+function isWindowMergeCaller(caller: CanopyCallerDescriptor): boolean {
+  return (
+    caller.interfaceKind === 'desktop' &&
+    caller.authorityId === LOCAL_DESKTOP_AUTHORITY_ID &&
+    caller.clientInstanceId.startsWith('electron-web-contents:') &&
+    caller.principalId === 'local-desktop-user' &&
+    remoteBridgeOfCaller(caller) === null
+  );
+}
 
 const EXCLUDED_WORKSPACES = new Set([
   CODE_REVIEW_CHAT_PROJECT_ID,
@@ -191,6 +212,8 @@ export function createDaemonGitWriteRoute(
   return {
     async run(operation, scope, caller, request, send, direct) {
       if (!request || !selectable.has(operation)) return direct();
+      if (operation === 'worker.git.merge' && !isWindowMergeCaller(caller))
+        return direct();
       const target = evaluateLocalRouteTarget({
         shape: 'repository',
         scope,
@@ -495,9 +518,20 @@ export class RoutedGitWriteDispatcher implements DesktopGitWriteDispatcher {
         );
       }
       case 'worker.git.merge': {
-        // Never routed: see DAEMON_GIT_WRITE_PRODUCTION_SELECTION.
         const [name, params, options] = args;
-        return direct.instruction(name, params, options);
+        return route.run(
+          name,
+          params.scope,
+          options.caller,
+          request,
+          (client, scope, signal) =>
+            client.instruction(
+              'worker.git.merge',
+              { ...params, scope },
+              call(options, signal),
+            ),
+          () => direct.instruction(name, params, options),
+        );
       }
     }
   }

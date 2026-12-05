@@ -15,6 +15,12 @@ import {
 const WORKER_ENTRY_FILENAME = 'voice-call-speech-worker.js';
 /** Loading a model can take a few seconds on a cold disk. */
 const READY_TIMEOUT_MS = 30_000;
+/**
+ * Dictation's audio waits in the worker while the model loads, so a slow
+ * first load (a cold disk, an older Mac) only delays the words; it is given
+ * longer before the take fails.
+ */
+const DICTATION_READY_TIMEOUT_MS = 90_000;
 
 export interface SpeechWorker {
   post(command: SpeechWorkerCommand): void;
@@ -33,11 +39,19 @@ export interface SpeechEngines {
   close(): void;
 }
 
-function startWorker(
-  role: 'asr' | 'tts',
+/** A worker that was just forked, and its start. */
+export interface ForkedSpeechWorker {
+  readonly worker: SpeechWorker;
+  /** Settles once the model loaded; rejects (and kills it) if it can't. */
+  readonly ready: Promise<void>;
+}
+
+function forkWorker(
+  role: 'asr' | 'tts' | 'dictation',
   port: MessagePortMain | null,
   models: { asr?: AsrModelFiles; tts?: TtsModelFiles },
-): Promise<SpeechWorker> {
+  readyTimeoutMs = READY_TIMEOUT_MS,
+): ForkedSpeechWorker {
   const child: UtilityProcess = utilityProcess.fork(
     join(__dirname, WORKER_ENTRY_FILENAME),
     [],
@@ -73,16 +87,16 @@ function startWorker(
     },
   };
   child.postMessage({ type: 'init', role, ...models }, port ? [port] : []);
-  return new Promise<SpeechWorker>((resolve, reject) => {
+  const ready = new Promise<void>((resolve, reject) => {
     const timer = setTimeout(() => {
       worker.kill();
       reject(new Error(`voice-call ${role} worker did not start`));
-    }, READY_TIMEOUT_MS);
+    }, readyTimeoutMs);
     const settle = (event: SpeechWorkerEvent): void => {
       if (event.type === 'ready') {
         clearTimeout(timer);
         listeners.delete(settle);
-        resolve(worker);
+        resolve();
       } else if (event.type === 'error') {
         clearTimeout(timer);
         listeners.delete(settle);
@@ -96,6 +110,17 @@ function startWorker(
       reject(new Error(`voice-call ${role} worker exited`));
     });
   });
+  return { worker, ready };
+}
+
+async function startWorker(
+  role: 'asr' | 'tts',
+  port: MessagePortMain | null,
+  models: { asr?: AsrModelFiles; tts?: TtsModelFiles },
+): Promise<SpeechWorker> {
+  const { worker, ready } = forkWorker(role, port, models);
+  await ready;
+  return worker;
 }
 
 /** Starts recognition and synthesis for one call. */
@@ -145,4 +170,13 @@ export function startSynthesisWorker(
   tts: TtsModelFiles,
 ): Promise<SpeechWorker> {
   return startWorker('tts', null, { tts });
+}
+
+/**
+ * Forks recognition for the composer's dictation (macOS), with voice mode's
+ * engine and model. It takes commands at once: those sent before `ready`
+ * wait in the worker until the model loads.
+ */
+export function forkDictationWorker(asr: AsrModelFiles): ForkedSpeechWorker {
+  return forkWorker('dictation', null, { asr }, DICTATION_READY_TIMEOUT_MS);
 }

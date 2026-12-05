@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import type {
   ChatCommandRequest,
   PersistedChatMessage,
+  VoiceEventPayload,
 } from '@canopy/desktop-shared/types';
 import type { CanopyCallerDescriptor } from '@canopy/protocol/canopy-core';
 import {
@@ -16,7 +17,12 @@ import {
   PIPELINE_EDITOR_WORKTREE_ID,
 } from '@canopy/desktop-shared/types';
 import type { VoiceMediaEvent } from '@canopy/desktop-shared/voice-call/media-channels';
-import type { SpeechEngines, SpeechWorker } from '../../voice-call/speech-host';
+import type {
+  ForkedSpeechWorker,
+  SpeechEngines,
+  SpeechWorker,
+} from '../../voice-call/speech-host';
+import type { MoonshineDictation } from '../moonshine-dictation';
 import type { VoiceCall } from '../../voice-call/call';
 import type { VoiceMediaWindow } from '../../voice-call/media-window';
 import type {
@@ -27,7 +33,11 @@ import type {
 } from '../../voice-call/conversation';
 import type { VoiceHandoffStatus } from '@canopy/protocol/remote-control';
 import type { CoreVoiceConversationHost } from '@canopy/core-runtime/voice';
-import type { SpeechWorkerEvent } from '../../voice-call/speech-protocol';
+import type {
+  SpeechWorkerCommand,
+  SpeechWorkerEvent,
+} from '../../voice-call/speech-protocol';
+import type { AsrModelFiles } from '../../voice-call/config';
 import { getChatQueueService } from '../../services/chat-queue-service';
 import type { ChatScopeKey } from '../../services/chat-state-contracts';
 import * as chatStateServiceModule from '../../services/chat-state-service';
@@ -1682,6 +1692,351 @@ describe('voice mode’s recognition model (CAN-8468)', () => {
       ).toEqual(wanted);
     }
     expect(desktopSpeechModel('linux')).toBe(DEFAULT_SPEECH_MODEL);
+  });
+});
+
+describe('dictation on voice mode’s speech engine (macOS)', () => {
+  /*
+   * macOS dictation runs voice mode's Moonshine engine in a speech worker
+   * on the same recognition model, one take at a time: the composer hears
+   * `interim` as words arrive, then `final` and `stopped` once the take's
+   * audio ends. A cancelled take reports nothing, and the model stays
+   * loaded for the next take.
+   */
+  type Fake = {
+    posted: SpeechWorkerCommand[];
+    killed: boolean;
+    emit(event: SpeechWorkerEvent): void;
+    exit(): void;
+    failReady(): void;
+    resolveReady(): void;
+  };
+
+  async function dictationWith(
+    model: AsrModelFiles | null,
+    finishTimeoutMs = 1_000,
+  ): Promise<{
+    dictation: MoonshineDictation;
+    events: VoiceEventPayload[];
+    workers: Fake[];
+    setModel: (next: AsrModelFiles | null) => void;
+  }> {
+    const { MoonshineDictation } = await import('../moonshine-dictation');
+    const events: VoiceEventPayload[] = [];
+    const workers: Fake[] = [];
+    let current = model;
+    const dictation = new MoonshineDictation({
+      resolveModel: (): Promise<AsrModelFiles | null> =>
+        Promise.resolve(current),
+      fork: (): ForkedSpeechWorker => {
+        const listeners = new Set<(event: SpeechWorkerEvent) => void>();
+        const exits = new Set<() => void>();
+        let rejectReady: (error: Error) => void = () => undefined;
+        let resolveReady: () => void = () => undefined;
+        const ready = new Promise<void>((resolve, reject) => {
+          resolveReady = resolve;
+          rejectReady = reject;
+        });
+        const fake: Fake = {
+          posted: [],
+          killed: false,
+          emit: (event): void =>
+            listeners.forEach((listener) => listener(event)),
+          exit: (): void => exits.forEach((listener) => listener()),
+          failReady: (): void => rejectReady(new Error('model failed')),
+          resolveReady: (): void => resolveReady(),
+        };
+        workers.push(fake);
+        return {
+          ready,
+          worker: {
+            post: (command): void => {
+              fake.posted.push(command);
+            },
+            transfer: (): void => undefined,
+            onEvent: (listener): void => {
+              listeners.add(listener);
+            },
+            onExit: (listener): void => {
+              exits.add(listener);
+            },
+            kill: (): void => {
+              fake.killed = true;
+            },
+          },
+        };
+      },
+      emit: (event): void => {
+        events.push(event);
+      },
+      finishTimeoutMs,
+    });
+    return {
+      dictation,
+      events,
+      workers,
+      setModel: (next): void => {
+        current = next;
+      },
+    };
+  }
+
+  const RECOGNITION: AsrModelFiles = {
+    root: '/models/recognition',
+    model: 'medium',
+  };
+
+  it('streams a take’s words, then its final transcript once it stops', async () => {
+    const { dictation, events, workers } = await dictationWith({
+      root: '/models/recognition',
+      model: 'medium',
+    });
+    await dictation.start('take-1');
+    const pcm = Buffer.alloc(3200);
+    pcm.writeInt16LE(16384, 0);
+    dictation.pushAudio('take-1', pcm);
+    const [worker] = workers;
+    expect(worker?.posted[0]).toEqual({ type: 'take', take: 1 });
+    const audio = worker?.posted[1];
+    expect(audio?.type === 'audio' && audio.samples[0]).toBeCloseTo(0.5);
+    worker?.emit({
+      type: 'transcript',
+      take: 1,
+      text: 'run the',
+      final: false,
+    });
+    dictation.stop('take-1');
+    expect(worker?.posted.at(-1)).toEqual({ type: 'finish', take: 1 });
+    worker?.emit({
+      type: 'transcript',
+      take: 1,
+      text: 'Run the upload test.',
+      final: true,
+    });
+    expect(events).toEqual([
+      { type: 'interim', sessionId: 'take-1', text: 'run the' },
+      { type: 'final', sessionId: 'take-1', text: 'Run the upload test.' },
+      { type: 'stopped', sessionId: 'take-1' },
+    ]);
+  });
+
+  it('keeps the model loaded for the next take, and never reports a cancelled one', async () => {
+    const { dictation, events, workers } = await dictationWith({
+      root: '/models/recognition',
+      model: 'medium',
+    });
+    await dictation.start('take-1');
+    dictation.cancel('take-1');
+    await dictation.start('take-2');
+    expect(workers).toHaveLength(1);
+    expect(workers[0]?.posted).toEqual([
+      { type: 'take', take: 1 },
+      { type: 'discard', take: 1 },
+      { type: 'take', take: 2 },
+    ]);
+    workers[0]?.emit({ type: 'transcript', take: 1, text: 'old', final: true });
+    expect(events).toEqual([]);
+    await expect(dictation.start('take-3')).rejects.toThrow('already active');
+  });
+
+  it('says to download the model when none is installed, and reports an engine that stops', async () => {
+    const missing = await dictationWith(null);
+    await expect(missing.dictation.start('take-1')).rejects.toThrow(
+      'Download the speech model',
+    );
+    expect(missing.workers).toHaveLength(0);
+
+    const { dictation, events, workers } = await dictationWith({
+      root: '/models/recognition',
+      model: 'medium',
+    });
+    await dictation.start('take-1');
+    workers[0]?.exit();
+    expect(events.map(({ type, sessionId }) => [type, sessionId])).toEqual([
+      ['error', 'take-1'],
+    ]);
+    await dictation.start('take-2');
+    expect(workers).toHaveLength(2);
+    dictation.shutdown();
+    expect(workers[1]?.killed).toBe(true);
+  });
+
+  it('finishes a take stopped while it was still starting', async () => {
+    const { dictation, workers } = await dictationWith(RECOGNITION);
+    const starting = dictation.start('take-1');
+    dictation.stop('take-1');
+    await starting;
+    expect(workers[0]?.posted).toEqual([
+      { type: 'take', take: 1 },
+      { type: 'finish', take: 1 },
+    ]);
+  });
+
+  it('fails a take whose engine never loads or never answers, and starts fresh', async () => {
+    jest.useFakeTimers();
+    try {
+      const { dictation, events, workers } = await dictationWith(RECOGNITION);
+      await dictation.start('take-1');
+      workers[0]?.failReady();
+      await flushAll();
+      expect(events.map(({ type, sessionId }) => [type, sessionId])).toEqual([
+        ['error', 'take-1'],
+      ]);
+      expect(workers[0]?.killed).toBe(true);
+
+      await dictation.start('take-2');
+      expect(workers).toHaveLength(2);
+      workers[1]?.resolveReady();
+      await flushAll();
+      dictation.stop('take-2');
+      jest.advanceTimersByTime(1_000);
+      expect(events.map(({ type, sessionId }) => [type, sessionId])).toEqual([
+        ['error', 'take-1'],
+        ['error', 'take-2'],
+      ]);
+      expect(workers[1]?.killed).toBe(true);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it('starts the next take once a stopped one has its words, instead of refusing', async () => {
+    const { dictation, events, workers } = await dictationWith(RECOGNITION);
+    await dictation.start('take-1');
+    dictation.stop('take-1');
+    const next = dictation.start('take-2');
+    await flushAll();
+    expect(workers[0]?.posted).toEqual([
+      { type: 'take', take: 1 },
+      { type: 'finish', take: 1 },
+    ]);
+    workers[0]?.emit({
+      type: 'transcript',
+      take: 1,
+      text: 'first',
+      final: true,
+    });
+    await next;
+    expect(workers[0]?.posted.at(-1)).toEqual({ type: 'take', take: 2 });
+    expect(events.map(({ type }) => type)).toEqual(['final', 'stopped']);
+  });
+
+  it('gives up on a stopped take whose words are late, so the next take starts', async () => {
+    jest.useFakeTimers();
+    try {
+      const { dictation, events, workers } = await dictationWith(RECOGNITION);
+      await dictation.start('take-1');
+      workers[0]?.resolveReady();
+      await flushAll();
+      dictation.stop('take-1');
+      const next = dictation.start('take-2');
+      await jest.advanceTimersByTimeAsync(5_000);
+      await next;
+      expect(events.map(({ type, sessionId }) => [type, sessionId])).toEqual([
+        ['error', 'take-1'],
+      ]);
+      expect(workers[0]?.killed).toBe(true);
+      expect(workers[1]?.posted).toEqual([{ type: 'take', take: 2 }]);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it('lets a take stopped during a slow first load wait for the load before its deadline', async () => {
+    jest.useFakeTimers();
+    try {
+      const { dictation, events, workers } = await dictationWith(RECOGNITION);
+      await dictation.start('take-1');
+      dictation.stop('take-1');
+      jest.advanceTimersByTime(5_000);
+      expect(events).toEqual([]);
+      workers[0]?.resolveReady();
+      await flushAll();
+      jest.advanceTimersByTime(1_000);
+      expect(events.map(({ type, sessionId }) => [type, sessionId])).toEqual([
+        ['error', 'take-1'],
+      ]);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it('bounds a new take’s wait on one stopped during a slow first load, and keeps the load', async () => {
+    jest.useFakeTimers();
+    try {
+      const { dictation, events, workers } = await dictationWith(RECOGNITION);
+      await dictation.start('take-1');
+      dictation.stop('take-1');
+      const next = dictation.start('take-2');
+      await jest.advanceTimersByTimeAsync(5_000);
+      await next;
+      expect(events.map(({ type, sessionId }) => [type, sessionId])).toEqual([
+        ['error', 'take-1'],
+      ]);
+      expect(workers).toHaveLength(1);
+      expect(workers[0]?.killed).toBe(false);
+      expect(workers[0]?.posted).toEqual([
+        { type: 'take', take: 1 },
+        { type: 'finish', take: 1 },
+        { type: 'discard', take: 1 },
+        { type: 'take', take: 2 },
+      ]);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it('gives a stopped take its full time back when the start waiting on it is cancelled', async () => {
+    jest.useFakeTimers();
+    try {
+      const { dictation, events, workers } = await dictationWith(
+        RECOGNITION,
+        60_000,
+      );
+      await dictation.start('take-1');
+      workers[0]?.resolveReady();
+      await flushAll();
+      dictation.stop('take-1');
+      void dictation.start('take-2');
+      await flushAll();
+      dictation.cancel('take-2');
+      await jest.advanceTimersByTimeAsync(10_000);
+      expect(events).toEqual([]);
+      workers[0]?.emit({
+        type: 'transcript',
+        take: 1,
+        text: 'first',
+        final: true,
+      });
+      expect(events.map(({ type }) => type)).toEqual(['final', 'stopped']);
+      expect(workers[0]?.killed).toBe(false);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it('says the engine couldn’t start when its model fails to load', async () => {
+    const { dictation, events, workers } = await dictationWith(RECOGNITION);
+    await dictation.start('take-1');
+    workers[0]?.emit({ type: 'error', code: 'model_load_failed' });
+    expect(events).toEqual([
+      {
+        type: 'error',
+        sessionId: 'take-1',
+        message: "The speech engine couldn't start. Try again.",
+      },
+    ]);
+  });
+
+  it('loads the engine again for a new model version', async () => {
+    const { dictation, workers, setModel } = await dictationWith(RECOGNITION);
+    await dictation.start('take-1');
+    dictation.cancel('take-1');
+    setModel({ root: '/models/recognition-2', model: 'medium' });
+    await dictation.start('take-2');
+    expect(workers).toHaveLength(2);
+    expect(workers[0]?.killed).toBe(true);
+    expect(workers[1]?.posted).toEqual([{ type: 'take', take: 2 }]);
   });
 });
 

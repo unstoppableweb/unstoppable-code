@@ -19,7 +19,8 @@ export function AppAdvisorPanelShadow(): JSX.Element | null {
       data-testid="app-advisor-panel-shadow"
       paneWidth={size.width}
       paneHeight={size.height}
-      variant="advisor-shadow"
+      variant="floating"
+      corner="20"
       extent="advisor-overlay"
       className="pointer-events-none fixed bottom-4 right-4 z-drawer max-w-[calc(100vw-32px)]"
     />

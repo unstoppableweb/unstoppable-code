@@ -1,7 +1,9 @@
 'use client';
 
 import {
+  createContext,
   memo,
+  useContext,
   useLayoutEffect,
   useState,
   type JSX,
@@ -17,6 +19,15 @@ import {
 import type { ChatToolStepLive } from './chat/live-tool-activity';
 import { TOOL_APPROVAL_WAITING_LABEL } from './chat/tool-approval-wait';
 import { TurnOutcomeWords } from './chat/TurnOutcomeWords';
+
+/**
+ * Set by a turn's timer footer row (`TurnFooterRow`) around its status line
+ * ("Thinking", "Running pnpm test"), host-supplied or default: the line there
+ * is a minor info line, so its own row takes the chat meta text style. Only
+ * the group's head line reads it; the steps it opens to keep their tool-step
+ * style.
+ */
+export const TurnFooterStatusLineContext = createContext(false);
 
 /**
  * One transcript row standing in for a run of agent steps (tool calls, and
@@ -106,6 +117,16 @@ export const ChatToolStepGroup = memo(function ChatToolStepGroup({
   bareChildren?: boolean;
 }): JSX.Element {
   const [open, setOpen] = useState<boolean | null>(null);
+  const footerLine = useContext(TurnFooterStatusLineContext);
+  // The steps under a footer line are ordinary steps again.
+  const asSteps = (node: ReactNode): ReactNode =>
+    footerLine ? (
+      <TurnFooterStatusLineContext.Provider value={false}>
+        {node}
+      </TurnFooterStatusLineContext.Provider>
+    ) : (
+      node
+    );
   // A host reveal opens the group as saved state, so it can be closed again.
   useLayoutEffect(() => {
     if (openRequest) setOpen(true);
@@ -114,11 +135,20 @@ export const ChatToolStepGroup = memo(function ChatToolStepGroup({
   if (collapsedStepCount !== undefined && collapsedStepCount < 2) {
     return (
       <div className={STEP_GROUP_BODY_CLASS} data-testid="chat-tool-step-live">
-        {children}
-        {trailingActivity}
+        {asSteps(
+          <>
+            {children}
+            {trailingActivity}
+          </>,
+        )}
         {trailingActivity == null && live?.showWhenUngrouped && (
           <div className={`flex min-w-0 max-w-full${inset ? ' px-3' : ''}`}>
-            <StepRow label={live.label} icon={live.icon} running />
+            <StepRow
+              label={live.label}
+              icon={live.icon}
+              running
+              meta={footerLine}
+            />
           </div>
         )}
       </div>
@@ -138,6 +168,7 @@ export const ChatToolStepGroup = memo(function ChatToolStepGroup({
         <StepRow
           prioritizeDetail
           step={live !== undefined}
+          meta={footerLine}
           icon={live === undefined ? icon : live.icon}
           label={
             <span data-testid="chat-tool-step-summary">
@@ -182,7 +213,7 @@ export const ChatToolStepGroup = memo(function ChatToolStepGroup({
           }
           data-chat-reveal-body=""
         >
-          {hiddenSteps ?? children}
+          {asSteps(hiddenSteps ?? children)}
         </div>
       ) : null}
       {liveSteps !== undefined ? (
@@ -196,8 +227,12 @@ export const ChatToolStepGroup = memo(function ChatToolStepGroup({
           }
           data-testid="chat-tool-step-live"
         >
-          {liveSteps}
-          {trailingActivity}
+          {asSteps(
+            <>
+              {liveSteps}
+              {trailingActivity}
+            </>,
+          )}
         </div>
       ) : null}
     </div>

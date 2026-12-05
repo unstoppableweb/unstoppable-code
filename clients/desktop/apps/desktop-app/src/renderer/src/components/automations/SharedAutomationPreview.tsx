@@ -125,7 +125,8 @@ export function SharedAutomationPreview({
 
   return (
     <Surface
-      variant="inset"
+      variant="sunken"
+      corner="8"
       gap="group"
       padding="default"
       data-testid="shared-automation-preview"

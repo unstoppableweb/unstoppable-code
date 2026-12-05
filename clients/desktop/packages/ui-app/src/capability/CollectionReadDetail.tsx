@@ -281,13 +281,13 @@ export function CollectionReadDetail({
 
       <div className="flex flex-col gap-1.5">
         <p className="text-s fg-secondary">Name</p>
-        <Surface variant="group">
+        <Surface variant="subtle">
           <p className="px-3 py-2 text-s fg-primary">{collection.name}</p>
         </Surface>
       </div>
       <div className="flex flex-col gap-1.5">
         <p className="text-s fg-secondary">Description</p>
-        <Surface variant="group">
+        <Surface variant="subtle">
           <div className="px-3 py-2 text-s fg-primary">
             {hasMarkdownDescriptionText(collection.description) ? (
               <DescriptionMarkdown

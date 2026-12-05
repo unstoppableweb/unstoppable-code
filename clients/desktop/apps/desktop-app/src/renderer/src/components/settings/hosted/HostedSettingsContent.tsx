@@ -84,9 +84,9 @@ function openAccountSignIn(): void {
 const SIGNED_OUT_MESSAGES: Partial<
   Readonly<Record<AccountSettingsPage, string>>
 > = {
-  profile: 'Sign in to set up your public profile.',
-  billing: 'Sign in to see your credits, payment methods and invoices.',
-  digests: 'Sign in to choose the digests you get.',
+  profile: 'Log in to set up your public profile.',
+  billing: 'Log in to see your credits, payment methods and invoices.',
+  digests: 'Log in to choose the digests you get.',
 };
 
 /**

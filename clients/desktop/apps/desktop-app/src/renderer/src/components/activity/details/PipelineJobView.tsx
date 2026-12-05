@@ -139,7 +139,7 @@ function PipelineJobViewComponent({
       canRetryFailedMatrixVariants(state.status, group, state.jobs);
     return (
       <Stack gap="group" data-testid={`pipeline-matrix-view-${jobId}`}>
-        <Surface variant="inset" gap="item" padding="default">
+        <Surface variant="sunken" corner="8" gap="item" padding="default">
           <Stack gap="inline">
             <div className="flex items-center gap-2">
               <Heading level={2} variant="section">
@@ -233,7 +233,7 @@ function PipelineJobViewComponent({
             </Stack>
           )}
         </Surface>
-        <Surface variant="inset" className="overflow-hidden">
+        <Surface variant="sunken" corner="8" className="overflow-hidden">
           <div className="flex flex-col max-h-96 overflow-y-auto p-2 gap-1 [&>*]:shrink-0">
             {group.variant_job_ids.map((variantJobId) => {
               const definition = state.job_definitions[variantJobId];
@@ -326,7 +326,7 @@ function PipelineJobViewComponent({
 
   return (
     <Stack gap="group" data-testid={`pipeline-job-view-${displayJobId}`}>
-      <Surface variant="inset" gap="item" padding="default">
+      <Surface variant="sunken" corner="8" gap="item" padding="default">
         <div className="flex items-start justify-between gap-3">
           <Stack gap="tight" className="min-w-0">
             <div className="flex items-center gap-2">
@@ -361,7 +361,7 @@ function PipelineJobViewComponent({
           </div>
         ) : null}
 
-        <Surface variant="group" size="small" className="">
+        <Surface variant="subtle" corner="8" className="">
           <div className="p-2.5">
             <TimingSummaryGrid
               identity={`job:${executionId}:${displayJobId}:current`}

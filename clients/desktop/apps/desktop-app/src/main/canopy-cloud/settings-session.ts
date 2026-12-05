@@ -838,7 +838,7 @@ export class SettingsBridgeSession {
     if (location === null || target.origin !== this.origin)
       throw settingsError('invalid_response');
     if (target.pathname === '/login' || target.pathname.startsWith('/login/'))
-      throw settingsError('expired', 'The sign-in link was not accepted');
+      throw settingsError('expired', 'The login link was not accepted');
   }
 
   /** `settings.bootstrap` through the table; its body and the viewer it names. */

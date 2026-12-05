@@ -215,9 +215,7 @@ import { HomeBaseBranchPicker } from './HomeBaseBranchPicker';
 import {
   HomeComposerControls,
   type HomeSendAttempt,
-  type HomeSpeechModelPrompt,
 } from './HomeComposerControls';
-import { SpeechModelDownloadPrompt } from '@/components/chat/SpeechModelDownloadPrompt';
 import { useUnbillableModelSwitch } from '@/lib/unbillableModel';
 import { HomeComposerContextRow } from './HomeComposerContextRow';
 import { HomeLinkTarget } from './HomeLinkTargetChip';
@@ -1806,8 +1804,6 @@ function HomeSurfaceContent({ variant }: HomeSurfaceProps): JSX.Element {
   const [planModeHint, setPlanModeHint] = useState<PlanModeSuggestion | null>(
     null,
   );
-  const [speechModelPrompt, setSpeechModelPrompt] =
-    useState<HomeSpeechModelPrompt | null>(null);
 
   return (
     <Surface
@@ -1886,15 +1882,6 @@ function HomeSurfaceContent({ variant }: HomeSurfaceProps): JSX.Element {
           ) : null,
           showsRestoreNotices ? (
             <HomeRestoreNotices key="home-restore" />
-          ) : null,
-          speechModelPrompt?.offering ? (
-            <SpeechModelDownloadPrompt
-              key="home-speech-model"
-              className="pointer-events-auto"
-              size={speechModelPrompt.size}
-              onDownload={speechModelPrompt.download}
-              onNotNow={speechModelPrompt.notNow}
-            />
           ) : null,
           unbillableModelSwitch ? (
             <ModelUnavailableNotice
@@ -2167,7 +2154,6 @@ function HomeSurfaceContent({ variant }: HomeSurfaceProps): JSX.Element {
                   onVoiceRecordingChange={setVoiceRecording}
                   onPlanModeHintChange={setPlanModeHint}
                   voiceDestinationKey={`${workspaceId ?? ''}/${draftGeneration}`}
-                  onSpeechModelPromptChange={setSpeechModelPrompt}
                 />
                 {mode === 'pipeline' && taskPlanPreset && (
                   <div
@@ -2175,8 +2161,8 @@ function HomeSurfaceContent({ variant }: HomeSurfaceProps): JSX.Element {
                     className="flex flex-wrap items-center gap-x-3 gap-y-2 px-4 pb-3"
                   >
                     <Surface
-                      variant="group"
-                      size="small"
+                      variant="subtle"
+                      corner="8"
                       className="shrink-0 inline-block"
                     >
                       <div className="inline-flex items-center gap-1 py-0.5 pl-2.5 pr-0.5 text-xs font-medium fg-secondary">

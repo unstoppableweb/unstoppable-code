@@ -9,6 +9,9 @@ export {
   type StoredPipelineInfo,
   type StoredPipelineWriteRefusal,
   type StoredPipelineWriteResult,
+  type StoredPipelineCommitMarker,
+  type StoredPipelineCommitMarkerInput,
+  type StoredPipelinePrepareContext,
   type StoredPipelineWriteOptions,
   type StoredPipelineIndexStatus,
   type StoredPipelineWriterContext,
@@ -57,6 +60,7 @@ export {
   type PipelineInstallJournalEnvironment,
   type PipelineInstallJournalIntent,
   type PipelineInstallJournalRecord,
+  type UnresolvedCommittedImportReceipt,
 } from './install-journal';
 export {
   OwnerRecordWriteError,

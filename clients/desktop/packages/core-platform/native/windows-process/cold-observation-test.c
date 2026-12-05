@@ -515,6 +515,38 @@ static NTSTATUS NTAPI system_query_fixture(ULONG kind, PVOID buffer, ULONG size,
   }
   return query(kind, buffer, size, needed);
 }
+#if defined(_M_ARM64)
+static BOOL WINAPI process_info_fixture(HANDLE process, ULONG info_class, PVOID buffer, DWORD size) {
+  typedef BOOL (WINAPI *PROCESS_INFO_QUERY)(HANDLE, ULONG, PVOID, DWORD);
+  struct { USHORT process_machine, reserved; ULONG attributes; } *info = buffer;
+  PROCESS_INFO_QUERY query;
+  FARPROC address = GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "GetProcessInformation");
+  assert(address && sizeof query == sizeof address);
+  memcpy(&query, &address, sizeof query);
+  if (phase >= 73 && phase <= 76 && info_class == 9 &&
+      GetProcessId(process) == child.dwProcessId) {
+    assert(size >= sizeof *info);
+    ++intercepted;
+    if (phase == 76) {
+      SetLastError(ERROR_INVALID_PARAMETER);
+      return FALSE;
+    }
+    info->reserved = 0;
+    if (phase == 73) {
+      info->process_machine = IMAGE_FILE_MACHINE_AMD64;
+      info->attributes = 1UL;
+    } else if (phase == 74) {
+      info->process_machine = 0xA641;
+      info->attributes = 1UL;
+    } else {
+      info->process_machine = IMAGE_FILE_MACHINE_ARM64;
+      info->attributes = 5UL;
+    }
+    return TRUE;
+  }
+  return query(process, info_class, buffer, size);
+}
+#endif
 static FARPROC WINAPI address_fixture(HMODULE module, LPCSTR name) {
   FARPROC address;
   if (!strcmp(name, "NtQuerySystemInformation")) {
@@ -530,6 +562,15 @@ static FARPROC WINAPI address_fixture(HMODULE module, LPCSTR name) {
     memcpy(&address, &query, sizeof address);
     return address;
   }
+#if defined(_M_ARM64)
+  if (!strcmp(name, "GetProcessInformation")) {
+    typedef BOOL (WINAPI *PROCESS_INFO_QUERY)(HANDLE, ULONG, PVOID, DWORD);
+    PROCESS_INFO_QUERY query = process_info_fixture;
+    assert(sizeof address == sizeof query);
+    memcpy(&address, &query, sizeof address);
+    return address;
+  }
+#endif
   return GetProcAddress(module, name);
 }
 
@@ -578,7 +619,11 @@ int main(int argc, char **argv) {
   }
   assert(argc == 3);
   phase = atoi(argv[1]);
+#if defined(_M_ARM64)
+  assert((phase >= 0 && phase <= 69) || (phase >= 71 && phase <= 76));
+#else
   assert((phase >= 0 && phase <= 69) || phase == 71 || phase == 72);
+#endif
   success = (phase >= 40 && phase != 52 && phase != 54 && phase != 56 && phase != 57 && phase != 58 && phase != 60 && phase < 63) || phase == 38 || phase == 39 || phase == 10 || phase == 26 || phase < 2 || phase == 4 || phase == 5 || phase == 7 || phase == 9 ||
             (phase >= 33 && phase <= 35) || phase == 51 ||
             phase == 14 || phase == 15 || phase == 16 || phase == 17 ||

@@ -894,8 +894,14 @@ windowsDescribe('windows owned child', () => {
           ? Object.keys(echoedEnv).sort()
           : null,
     });
+    // Windows ARM64 CreateProcessW unconditionally injects PROCESSOR_ARCHITECTURE=ARM64
+    // into the child PEB environment even with an explicit lpEnvironment block.
+    const expectedEnvironment =
+      process.arch === 'arm64'
+        ? { ...environment, PROCESSOR_ARCHITECTURE: 'ARM64' }
+        : environment;
     expect(field(echoed, 'argv')).toEqual(args);
-    expect(field(echoed, 'env')).toEqual(environment);
+    expect(field(echoed, 'env')).toEqual(expectedEnvironment);
     expect(text(field(echoed, 'cwd')).toLowerCase()).toBe(
       systemRoot.toLowerCase(),
     );

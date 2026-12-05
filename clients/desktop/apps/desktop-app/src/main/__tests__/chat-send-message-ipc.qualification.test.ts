@@ -866,6 +866,10 @@ const mockChatStateCommand = jest.fn<
     });
   },
 );
+const mockCancelRetainedTerminalAgentInput = jest.fn<
+  Promise<'applied' | 'not_found' | 'conflict'>,
+  [unknown, string]
+>(() => Promise.resolve('applied'));
 const mockRetainTrustedTerminalInput = jest.fn<
   Promise<{ status: 'retained' | 'already-retained' }>,
   [unknown, unknown, (() => boolean) | undefined]
@@ -966,6 +970,9 @@ jest.mock('../services/chat-state-service', () => ({
     },
     get retainTrustedTerminalInput() {
       return mockRetainTrustedTerminalInput;
+    },
+    get cancelRetainedTerminalAgentInput() {
+      return mockCancelRetainedTerminalAgentInput;
     },
     get replaceCompatibilityTabs() {
       return mockReplaceCompatibilityTabs;
@@ -1453,6 +1460,12 @@ describe('chat:send-message IPC qualification (CAN-5897)', () => {
       .mockImplementation(ingestResultFromOutcome);
     mockHasMutation.mockResolvedValue(false);
     mockedGetOrCreateSession.mockResolvedValue(makeMockSession());
+    // The real reader always returns a file; a test sets its own chats.
+    mockReadChatTabsFile.mockResolvedValue({
+      version: 1,
+      activeTabId: '',
+      tabs: [],
+    });
     registerChatHandlers(makeWindowAccessors());
   });
 
@@ -1506,6 +1519,8 @@ describe('chat:send-message IPC qualification (CAN-5897)', () => {
       // canopy#125 phase 02a: host-issued managed delegation delivery identity.
       'managedDelegationDeliveryId',
       'internalRow',
+      // CAN-8826: only main marks a tracked plan's Execute.
+      'queuedPlanImplementation',
     ])
       await expect(
         getHandler(IPC_CHANNELS.chatSendMessage)(undefined, {
@@ -2133,11 +2148,23 @@ describe('chat:send-message IPC qualification (CAN-5897)', () => {
       expect(invalidate).not.toHaveBeenCalled();
       expect(chatDriver(editorSend.chatId)).toBeNull();
 
-      // This computer's own Pipeline Editor send is unchanged.
+      // This computer can send in a workflow's own scope. The old shared
+      // scope is read-only, including for this computer.
       await expect(
         sendMessage(
           { sender: { id: 1 } },
-          { ...editorSend, userMessageId: 'local-editor-send' },
+          { ...editorSend, userMessageId: 'local-legacy-editor-send' },
+        ),
+      ).rejects.toThrow('Earlier workflow assistant chats are read-only.');
+      expect(mockDispatchPipelineEditorChatMessage).not.toHaveBeenCalled();
+      await expect(
+        sendMessage(
+          { sender: { id: 1 } },
+          {
+            ...editorSend,
+            worktreeId: 'wf-00000000-0000-4000-8000-000000000001',
+            userMessageId: 'local-editor-send',
+          },
         ),
       ).resolves.toEqual({ disposition: 'dispatched' });
       expect(mockDispatchPipelineEditorChatMessage).toHaveBeenCalledTimes(1);
@@ -3207,6 +3234,380 @@ describe('chat:send-message IPC qualification (CAN-5897)', () => {
       expect(typed()).toBe(1);
     } finally {
       tuiModeSpy.mockRestore();
+      resolveTargetSpy.mockRestore();
+    }
+  });
+
+  it("takes the live chat's terminal mode for a queued Execute saved in native mode (CAN-8826)", async () => {
+    const resolveWorktree = await import('../lib/resolve-worktree');
+    const claudeTuiChats = await import('../lib/claude-tui-chats');
+    const { dispatchHostQueuedWorktreeChatMessage } =
+      await import('../services/chat-service');
+    const { TerminalDeliveryRefusedError } =
+      await import('../services/chat-dispatch-authorization');
+    const { AutoModelRoutingInProgressError } =
+      await import('../model-routing/in-progress-error');
+    const resolveTargetSpy = jest
+      .spyOn(resolveWorktree, 'resolveWorktreeTargetIds')
+      .mockReturnValue({
+        projectId: send.projectId,
+        worktreeId: send.worktreeId,
+      });
+    // Terminal chats are on: a saved mode means what it says.
+    const tuiEnabledSpy = jest
+      .spyOn(claudeTuiChats, 'isClaudeTuiChatsEnabled')
+      .mockReturnValue(true);
+    const tuiModeSpy = jest
+      .spyOn(claudeTuiChats, 'getEffectiveClaudeChatInterfaceMode')
+      .mockImplementation((mode) => mode ?? 'canopy');
+    // The chat switched to terminal mode after the Execute was queued.
+    mockReadChatTabsFile.mockResolvedValue({
+      version: 1,
+      activeTabId: send.chatId,
+      tabs: [
+        {
+          id: send.chatId,
+          title: 'Terminal Chat',
+          createdAt: '2026-01-01T00:00:00.000Z',
+          messages: [],
+          kind: 'chat',
+          interfaceMode: 'claude-code',
+          trackedPlanImplementation: {
+            planId: 'plan-1',
+            revisionNumber: 1,
+            userMessageId: 'implement-plan',
+            startedAt: '2026-01-01T00:00:00.000Z',
+          },
+        },
+      ],
+    });
+    // Saved while the chat was still native, and marked as an Execute when
+    // main admitted it.
+    const implementation = {
+      ...send,
+      userMessageId: 'implement-plan',
+      text: 'Implement the approved plan',
+      interfaceMode: 'canopy' as const,
+      queuedPlanImplementation: true as const,
+    };
+    const dispatch = (
+      request: typeof implementation & { remoteInput?: true },
+      isStopped?: () => boolean,
+    ): Promise<void> =>
+      dispatchHostQueuedWorktreeChatMessage(
+        request,
+        'desktop',
+        true,
+        {
+          authorizationToken: Symbol('authorization'),
+          scope: {
+            projectId: send.projectId,
+            worktreeId: send.worktreeId,
+            chatId: send.chatId,
+          },
+          dispatchOwner: Symbol('dispatch-owner'),
+          userMessageId: request.userMessageId,
+          operationEpoch: 0,
+          kind: 'ordinary',
+          canDispatch: () => true,
+        },
+        isStopped ? { isStopped } : {},
+      );
+    const typed = (): number =>
+      mockedSendToWindowDetailed.mock.calls.filter(
+        (call) => call[1] === IPC_CHANNELS.claudeTerminalScheduledPrompt,
+      ).length;
+    mockedSendToWindowDetailed.mockClear();
+    mockReadChatTabsFile.mockClear();
+    try {
+      // A Stop that lands before the terminal send settles the Execute as
+      // stopped, and nothing is typed.
+      await expect(dispatch(implementation, () => true)).rejects.toBeInstanceOf(
+        AutoModelRoutingInProgressError,
+      );
+      expect(typed()).toBe(0);
+      // Picking the path read the chat's tab metadata, never its transcript:
+      // the live-mode read, then the terminal-to-native fallback's.
+      expect(mockReadChatTabsFile.mock.calls).toEqual([
+        [send.projectId, send.worktreeId],
+        [send.projectId, send.worktreeId],
+      ]);
+      // A Stop that lands while terminal delivery sets up its window, after
+      // the queued path's own check, still wins before the prompt is typed.
+      let stopChecks = 0;
+      await expect(
+        dispatch(implementation, () => ++stopChecks > 1),
+      ).rejects.toBeInstanceOf(AutoModelRoutingInProgressError);
+      expect(stopChecks).toBe(2);
+      expect(typed()).toBe(0);
+      // Another computer's Execute reaches the terminal path's refusal, and
+      // is never typed or run natively.
+      await expect(
+        dispatch({ ...implementation, remoteInput: true }),
+      ).rejects.toBeInstanceOf(TerminalDeliveryRefusedError);
+      expect(typed()).toBe(0);
+      // This computer's own Execute is typed into the live terminal.
+      await expect(dispatch(implementation)).resolves.toBeUndefined();
+      expect(typed()).toBe(1);
+    } finally {
+      tuiModeSpy.mockRestore();
+      tuiEnabledSpy.mockRestore();
+      resolveTargetSpy.mockRestore();
+    }
+  });
+
+  it('reads the live chat only for a marked Execute among queued Claude sends (CAN-8826)', async () => {
+    const resolveWorktree = await import('../lib/resolve-worktree');
+    const claudeTuiChats = await import('../lib/claude-tui-chats');
+    const { dispatchHostQueuedWorktreeChatMessage } =
+      await import('../services/chat-service');
+    const resolveTargetSpy = jest
+      .spyOn(resolveWorktree, 'resolveWorktreeTargetIds')
+      .mockReturnValue({
+        projectId: send.projectId,
+        worktreeId: send.worktreeId,
+      });
+    // Terminal chats are on, so any chat could have switched modes.
+    const tuiEnabledSpy = jest
+      .spyOn(claudeTuiChats, 'isClaudeTuiChatsEnabled')
+      .mockReturnValue(true);
+    const tuiModeSpy = jest
+      .spyOn(claudeTuiChats, 'getEffectiveClaudeChatInterfaceMode')
+      .mockImplementation((mode) => mode ?? 'canopy');
+    mockReadChatTabsFile.mockResolvedValue({
+      version: 1,
+      activeTabId: send.chatId,
+      tabs: [
+        {
+          id: send.chatId,
+          title: 'Native Chat',
+          createdAt: '2026-01-01T00:00:00.000Z',
+          messages: [],
+          kind: 'chat',
+          interfaceMode: 'canopy',
+          trackedPlanImplementation: {
+            planId: 'plan-1',
+            revisionNumber: 1,
+            userMessageId: 'implement-plan',
+            startedAt: '2026-01-01T00:00:00.000Z',
+          },
+        },
+      ],
+    });
+    // The pairing check holds for the dispatch's first check, then refuses,
+    // so each send stops just past the point its path is chosen.
+    const readsBeforeSend = async (
+      request: typeof send & {
+        interfaceMode: 'canopy';
+        queuedPlanImplementation?: true;
+      },
+    ): Promise<unknown[][]> => {
+      let checks = 0;
+      mockReadChatTabsFile.mockClear();
+      await expect(
+        dispatchHostQueuedWorktreeChatMessage(request, 'desktop', true, {
+          authorizationToken: Symbol('authorization'),
+          scope: {
+            projectId: send.projectId,
+            worktreeId: send.worktreeId,
+            chatId: send.chatId,
+          },
+          dispatchOwner: Symbol('dispatch-owner'),
+          userMessageId: request.userMessageId,
+          operationEpoch: 0,
+          kind: 'ordinary',
+          canDispatch: () => (checks += 1) === 1,
+        }),
+      ).rejects.toThrow();
+      return mockReadChatTabsFile.mock.calls;
+    };
+    try {
+      // An ordinary queued Claude send reads no tab.
+      await expect(
+        readsBeforeSend({
+          ...send,
+          userMessageId: 'ordinary',
+          interfaceMode: 'canopy',
+        }),
+      ).resolves.toEqual([]);
+      // A marked Execute reads the live chat's tab metadata once.
+      await expect(
+        readsBeforeSend({
+          ...send,
+          userMessageId: 'implement-plan',
+          interfaceMode: 'canopy',
+          queuedPlanImplementation: true,
+        }),
+      ).resolves.toEqual([[send.projectId, send.worktreeId]]);
+    } finally {
+      tuiModeSpy.mockRestore();
+      tuiEnabledSpy.mockRestore();
+      resolveTargetSpy.mockRestore();
+    }
+  });
+
+  it("withdraws an agent's saved terminal input when Stop wins during window setup (CAN-8826)", async () => {
+    const resolveWorktree = await import('../lib/resolve-worktree');
+    const claudeTuiChats = await import('../lib/claude-tui-chats');
+    const senderContext = await import('../agent-messaging/sender-context');
+    const { dispatchHostQueuedWorktreeChatMessage } =
+      await import('../services/chat-service');
+    const { AutoModelRoutingInProgressError } =
+      await import('../model-routing/in-progress-error');
+    const { ChatSendAuthorizationRevokedError } =
+      await import('../services/chat-dispatch-authorization');
+    const resolveTargetSpy = jest
+      .spyOn(resolveWorktree, 'resolveWorktreeTargetIds')
+      .mockReturnValue({
+        projectId: send.projectId,
+        worktreeId: send.worktreeId,
+      });
+    const tuiEnabledSpy = jest
+      .spyOn(claudeTuiChats, 'isClaudeTuiChatsEnabled')
+      .mockReturnValue(true);
+    const tuiModeSpy = jest
+      .spyOn(claudeTuiChats, 'getEffectiveClaudeChatInterfaceMode')
+      .mockImplementation((mode) => mode ?? 'canopy');
+    // The sender chat is still live, so the agent's authority holds.
+    const revalidateSpy = jest
+      .spyOn(senderContext, 'revalidateAgentSenderRequest')
+      .mockResolvedValue(undefined);
+    const authoritySpy = jest
+      .spyOn(senderContext, 'withAgentSenderAuthority')
+      .mockImplementation(async (_request, handoff) => await handoff());
+    mockReadChatTabsFile.mockResolvedValue({
+      version: 1,
+      activeTabId: send.chatId,
+      tabs: [
+        {
+          id: send.chatId,
+          title: 'Terminal Chat',
+          createdAt: '2026-01-01T00:00:00.000Z',
+          messages: [],
+          kind: 'chat',
+          interfaceMode: 'claude-code',
+        },
+      ],
+    });
+    // A bot's message: it keeps the target chat's approval settings.
+    const sender = {
+      kind: 'bot' as const,
+      botId: 'sender-bot',
+      taskId: 'sender-task',
+      chatId: 'sender-chat',
+    };
+    const agentMessage = {
+      ...send,
+      userMessageId: 'agent-message',
+      text: 'A message from another chat',
+      interfaceMode: 'claude-code' as const,
+      agentSent: { sender, chatTitle: 'Sender', projectLabel: 'Sender' },
+      agentSenderProvenance: {
+        version: 1 as const,
+        capturedAt: '2026-01-01T00:00:00.000Z',
+        acceptedInputId: 'agent-message',
+        sender,
+        owner: { kind: 'none' as const },
+      },
+    };
+    const typed = (): number =>
+      mockedSendToWindowDetailed.mock.calls.filter(
+        (call) => call[1] === IPC_CHANNELS.claudeTerminalScheduledPrompt,
+      ).length;
+    mockedSendToWindowDetailed.mockClear();
+    mockRetainTrustedTerminalInput.mockClear();
+    mockCancelRetainedTerminalAgentInput.mockClear();
+    // Stop lands after the queued path's own check, while delivery sets up
+    // its window: the saved input is withdrawn, so it never stays sending.
+    let stopChecks = 0;
+    try {
+      await expect(
+        dispatchHostQueuedWorktreeChatMessage(
+          agentMessage,
+          'desktop',
+          true,
+          {
+            authorizationToken: Symbol('authorization'),
+            scope: {
+              projectId: send.projectId,
+              worktreeId: send.worktreeId,
+              chatId: send.chatId,
+            },
+            dispatchOwner: Symbol('dispatch-owner'),
+            userMessageId: agentMessage.userMessageId,
+            operationEpoch: 0,
+            kind: 'ordinary',
+            canDispatch: () => true,
+          },
+          { isStopped: () => ++stopChecks > 1 },
+        ),
+      ).rejects.toBeInstanceOf(AutoModelRoutingInProgressError);
+      expect(typed()).toBe(0);
+      expect(mockRetainTrustedTerminalInput).toHaveBeenCalledTimes(1);
+      expect(mockCancelRetainedTerminalAgentInput).toHaveBeenCalledWith(
+        expect.objectContaining({ chatId: send.chatId }),
+        'agent-message',
+      );
+      // A withdraw that fails never hides the Stop: the queue still settles
+      // the row as stopped.
+      mockCancelRetainedTerminalAgentInput.mockRejectedValueOnce(
+        new Error('chat storage unavailable'),
+      );
+      let failedWithdrawStopChecks = 0;
+      await expect(
+        dispatchHostQueuedWorktreeChatMessage(
+          agentMessage,
+          'desktop',
+          true,
+          {
+            authorizationToken: Symbol('authorization'),
+            scope: {
+              projectId: send.projectId,
+              worktreeId: send.worktreeId,
+              chatId: send.chatId,
+            },
+            dispatchOwner: Symbol('dispatch-owner'),
+            userMessageId: agentMessage.userMessageId,
+            operationEpoch: 0,
+            kind: 'ordinary',
+            canDispatch: () => true,
+          },
+          { isStopped: () => ++failedWithdrawStopChecks > 1 },
+        ),
+      ).rejects.toBeInstanceOf(AutoModelRoutingInProgressError);
+      expect(typed()).toBe(0);
+      // A pairing refusal at the send isn't Stop: the queue can restore the
+      // row, so the saved input stays retained for its retry.
+      mockedSendToWindowDetailed.mockClear();
+      mockRetainTrustedTerminalInput.mockClear();
+      mockCancelRetainedTerminalAgentInput.mockClear();
+      let checksAfterRetain = 0;
+      await expect(
+        dispatchHostQueuedWorktreeChatMessage(agentMessage, 'desktop', true, {
+          authorizationToken: Symbol('authorization'),
+          scope: {
+            projectId: send.projectId,
+            worktreeId: send.worktreeId,
+            chatId: send.chatId,
+          },
+          dispatchOwner: Symbol('dispatch-owner'),
+          userMessageId: agentMessage.userMessageId,
+          operationEpoch: 0,
+          kind: 'ordinary',
+          // Holds through window setup, then refuses at the send itself.
+          canDispatch: () =>
+            mockRetainTrustedTerminalInput.mock.calls.length === 0 ||
+            (checksAfterRetain += 1) < 2,
+        }),
+      ).rejects.toBeInstanceOf(ChatSendAuthorizationRevokedError);
+      expect(typed()).toBe(0);
+      expect(mockRetainTrustedTerminalInput).toHaveBeenCalledTimes(1);
+      expect(mockCancelRetainedTerminalAgentInput).not.toHaveBeenCalled();
+    } finally {
+      authoritySpy.mockRestore();
+      revalidateSpy.mockRestore();
+      tuiModeSpy.mockRestore();
+      tuiEnabledSpy.mockRestore();
       resolveTargetSpy.mockRestore();
     }
   });

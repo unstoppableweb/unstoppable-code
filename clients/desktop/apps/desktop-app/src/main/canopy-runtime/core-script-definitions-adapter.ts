@@ -9,6 +9,7 @@ import {
   type CoreScriptDefinitionHandlers,
   type CoreScriptDefinitionsHost,
 } from '@canopy/core-runtime/node/script/core-script-definitions';
+import { isDaemonRoutableCaller } from './daemon-routable-caller';
 
 // Loaded on the first script definition call, because the host modules import
 // back into the runtime. Errors come only from host calls, so the loaded host
@@ -74,7 +75,8 @@ export function createCoreScriptDefinitionsAdapter(
         const route = await import('../lib/daemon-script-definition-route');
         return route.readScriptDefinitionsInDaemon(
           'list',
-          route.selectDaemonScriptDefinitionRead(params.target, params.layer),
+          isDaemonRoutableCaller(context.caller) &&
+            route.selectDaemonScriptDefinitionRead(params.target, params.layer),
           (session) =>
             session.query('core.script.definition.list', params, {
               signal: context.signal,
@@ -87,7 +89,8 @@ export function createCoreScriptDefinitionsAdapter(
         const route = await import('../lib/daemon-script-definition-route');
         return route.readScriptDefinitionsInDaemon(
           'get',
-          route.selectDaemonScriptDefinitionRead(params.target, undefined),
+          isDaemonRoutableCaller(context.caller) &&
+            route.selectDaemonScriptDefinitionRead(params.target, undefined),
           (session) =>
             session.query('core.script.definition.get', params, {
               signal: context.signal,
@@ -103,7 +106,8 @@ export function createCoreScriptDefinitionsAdapter(
           const route = await import('../lib/daemon-script-definition-route');
           return route.writeScriptDefinitionInDaemon(
             'upsert',
-            route.selectDaemonScriptDefinitionWrite(params.target),
+            isDaemonRoutableCaller(context.caller) &&
+              route.selectDaemonScriptDefinitionWrite(params.target),
             (session) =>
               session.instruction('core.script.definition.upsert', params, {
                 metadata: {
@@ -127,7 +131,8 @@ export function createCoreScriptDefinitionsAdapter(
           const route = await import('../lib/daemon-script-definition-route');
           return route.writeScriptDefinitionInDaemon(
             'delete',
-            route.selectDaemonScriptDefinitionWrite(params.target),
+            isDaemonRoutableCaller(context.caller) &&
+              route.selectDaemonScriptDefinitionWrite(params.target),
             (session) =>
               session.instruction('core.script.definition.delete', params, {
                 metadata: {

@@ -92,6 +92,7 @@ import {
   useAntigravityHostSupported,
 } from '@/lib/antigravity-settings';
 import { brand } from '@/lib/brand';
+import { setOnboardingGatewayDraft } from './onboardingGatewayDraft';
 import { useAuthTerminalLive } from './authTerminalLive';
 import { InlineAuthTerminal } from './InlineAuthTerminal';
 import { type InlineFailure } from '@/lib/inline-app-error';
@@ -104,7 +105,7 @@ import { useModelCatalogStore } from '@/stores/modelCatalogStore';
 import { useObservabilityStore } from '@/stores/observabilityStore';
 
 /** What a row says while the person finishes a sign-in in the browser. */
-const IN_BROWSER = 'Finish signing in in your browser';
+const IN_BROWSER = 'Finish logging in in your browser';
 
 /**
  * The list's marks, one ink each, sized so six different brands sit at one
@@ -164,7 +165,7 @@ const TerminalSlotContext = createContext<TerminalSlot>({
   setOwner: () => undefined,
 });
 
-const WAITING = 'Finish the sign-in in progress first';
+const WAITING = 'Finish the login in progress first';
 
 /** Holds the slot while `active`; true while another row holds it. */
 function useTerminalSlot(id: string, active: boolean): boolean {
@@ -266,7 +267,7 @@ function ClaudeAgentRow(): JSX.Element {
     );
     const timeout = window.setTimeout(() => {
       setAttempt(null);
-      setFailure('Sign-in timed out');
+      setFailure('Login timed out');
     }, CLAUDE_TIMEOUT_MS);
     return (): void => {
       window.clearTimeout(code);
@@ -304,7 +305,7 @@ function ClaudeAgentRow(): JSX.Element {
     }
     // A fixed line: Claude Code's own failure line can name the account, and
     // the row is not kept out of session replay (the terminal is).
-    setFailure('Sign-in didn’t finish');
+    setFailure('Login didn’t finish');
   };
   // Held until its terminal is gone, a start still on its way included.
   const terminalLive = useAuthTerminalLive('claude');
@@ -342,7 +343,7 @@ function ClaudeAgentRow(): JSX.Element {
                 onStartFailed={(error): void => {
                   reportClientAppError(error);
                   setAttempt(null);
-                  setFailure('Couldn’t start sign-in');
+                  setFailure('Couldn’t start login');
                 }}
               />
             </div>
@@ -512,7 +513,7 @@ function CodexAgentRow(): JSX.Element {
       return;
     }
     if (next.outcome === 'failed' && next.activeWorkCount === 0) {
-      setFailure(next.error ?? 'Sign-in didn’t finish');
+      setFailure(next.error ?? 'Login didn’t finish');
       return;
     }
     invalidateCodexAuthStatusCache();
@@ -541,7 +542,7 @@ function CodexAgentRow(): JSX.Element {
           pending.current = [];
           setSession(null);
           setLogin(null);
-          setFailure('Sign-in is already open in another window');
+          setFailure('Login is already open in another window');
           return;
         }
         // Pushes held while the start was out: only this attempt's count,
@@ -561,7 +562,7 @@ function CodexAgentRow(): JSX.Element {
         awaiting.current = false;
         pending.current = [];
         setSession(null);
-        setFailure('Couldn’t start sign-in');
+        setFailure('Couldn’t start login');
       });
     started.current = attempt;
   };
@@ -642,7 +643,7 @@ function CodexAgentRow(): JSX.Element {
       ? login?.phase === 'confirm'
         ? {
             kind: 'connecting',
-            status: 'Pause running work to sign in',
+            status: 'Pause running work to log in',
             asks: true,
             action: {
               label: 'Pause',
@@ -690,7 +691,7 @@ function CodexAgentRow(): JSX.Element {
             : login?.phase === 'verification-failed'
               ? {
                   kind: 'failed',
-                  message: login.error ?? 'Couldn’t check the sign-in',
+                  message: login.error ?? 'Couldn’t check the login',
                   retry: (): void =>
                     void window.api.codexLogin
                       .retryVerification()
@@ -704,8 +705,8 @@ function CodexAgentRow(): JSX.Element {
                   kind: 'connecting',
                   status:
                     login?.phase === 'verifying'
-                      ? 'Checking the sign-in…'
-                      : 'Preparing sign-in…',
+                      ? 'Checking the login…'
+                      : 'Preparing login…',
                   asks: false,
                   cancel,
                 }
@@ -944,7 +945,7 @@ function CursorConnectionAgentRow({
           : cursor.accountUnavailable
             ? {
                 kind: 'failed',
-                message: 'Couldn’t read the Cursor sign-in',
+                message: 'Couldn’t read the Cursor login',
                 retry: cursor.retryAccount,
               }
             : account === undefined
@@ -952,10 +953,10 @@ function CursorConnectionAgentRow({
               : account === null
                 ? {
                     kind: 'connecting',
-                    status: 'Sign in to use Cursor',
+                    status: 'Log in to use Cursor',
                     asks: true,
                     action: {
-                      label: 'Sign in',
+                      label: 'Log in',
                       run: (): void =>
                         run(() => cursor.changeAccount('sign-in')),
                     },
@@ -1021,7 +1022,7 @@ function OpenCodeAgentRow(): JSX.Element | null {
   const own: OnboardingAgentRowState = signIn
     ? {
         kind: 'connecting',
-        status: 'Choose a provider and sign in below',
+        status: 'Choose a provider and log in below',
         asks: true,
         cancel: (): void => setSignIn(false),
         expanded: (
@@ -1030,7 +1031,7 @@ function OpenCodeAgentRow(): JSX.Element | null {
               provider="opencode"
               onExit={(exitCode): void => {
                 setSignIn(false);
-                if (exitCode !== 0) setSignInFailure('Sign-in didn’t finish');
+                if (exitCode !== 0) setSignInFailure('Login didn’t finish');
                 void window.api.opencodeConnection
                   ?.listModels()
                   .catch((reason: unknown): void => {
@@ -1040,7 +1041,7 @@ function OpenCodeAgentRow(): JSX.Element | null {
               onStartFailed={(reason): void => {
                 reportClientAppError(reason);
                 setSignIn(false);
-                setSignInFailure('Couldn’t start sign-in');
+                setSignInFailure('Couldn’t start login');
               }}
             />
           </div>
@@ -1087,9 +1088,9 @@ function OpenCodeAgentRow(): JSX.Element | null {
               : models === 0
                 ? {
                     kind: 'connecting',
-                    status: 'Sign in to a provider to use OpenCode',
+                    status: 'Log in to a provider to use OpenCode',
                     asks: true,
-                    action: { label: 'Sign in', run: providers },
+                    action: { label: 'Log in', run: providers },
                   }
                 : {
                     kind: 'connected',
@@ -1286,7 +1287,7 @@ function AntigravityConnectionAgentRow({
                       onStartFailed={(reason): void => {
                         reportClientAppError(reason);
                         antigravity.setSignIn(false);
-                        setSignInFailure('Couldn’t start sign-in');
+                        setSignInFailure('Couldn’t start login');
                       }}
                     />
                   </div>
@@ -1439,7 +1440,7 @@ function AccountAgentRow(): JSX.Element {
     panel && signedIn !== true
       ? {
           kind: 'connecting',
-          status: 'Sign in to use your account',
+          status: 'Log in to use your account',
           asks: true,
           cancel: panelPending ? undefined : (): void => setPanel(false),
           expanded: (
@@ -1589,6 +1590,7 @@ function GatewayAgentRow(): JSX.Element | null {
                 entry.onSaved(config);
                 close();
               }}
+              onPendingSaveChange={setOnboardingGatewayDraft}
               testIdPrefix="onboarding-ai-gateway"
             />
           </div>

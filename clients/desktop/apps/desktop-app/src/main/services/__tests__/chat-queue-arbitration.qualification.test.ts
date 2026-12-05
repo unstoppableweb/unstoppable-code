@@ -128,6 +128,92 @@ describe('chat queue arbitration (CAN-4112)', () => {
     expect(harness.dispatches).toHaveLength(1);
   });
 
+  it('CAN-8244 phase 01g3: cancels a row queued in the legacy Pipeline Editor scope unsent, never writing it as dispatching', async () => {
+    const legacy = {
+      projectId: 'pipeline-editor',
+      worktreeId: 'pipeline-editor',
+      chatId: 'chat-legacy',
+    };
+    const harness = createQueueHarness();
+    harness.service.hydratePersistedInput(
+      queuedRequest(legacy, 'queued-before-cutover'),
+      'row-legacy',
+      'desktop',
+      1,
+    );
+    harness.service.hydratePersistedInput(
+      queuedRequest(legacy, 'queued-second'),
+      'row-legacy-2',
+      'desktop',
+      2,
+    );
+    // One wake settles every row there.
+    harness.service.releaseInputOwnership(legacy);
+    await harness.flush();
+    expect(harness.dispatches).toHaveLength(0);
+    expect(
+      harness.persisted.filter((record) => record.mutation?.type === 'cancel'),
+    ).toHaveLength(2);
+    expect(
+      harness.service
+        .getWorktreeSnapshots('pipeline-editor', 'pipeline-editor')
+        .flatMap((event) => event.queue),
+    ).toEqual([]);
+    expect(
+      harness.persisted.some((record) => record.inFlight !== undefined),
+    ).toBe(false);
+    expect(
+      harness.persisted.find((record) => record.mutation?.type === 'cancel')
+        ?.mutation,
+    ).toMatchObject({
+      type: 'cancel',
+      lastErrorMessage: expect.stringContaining('read-only') as unknown,
+    });
+  });
+
+  it('CAN-8244 phase 01g3: cancels retired legacy rows even with restored auth pause and unfunded credit hold without polling funding', async () => {
+    const legacy = {
+      projectId: 'pipeline-editor',
+      worktreeId: 'pipeline-editor',
+      chatId: 'chat-legacy-held',
+    };
+    const readCreditFunding = jest.fn(() => Promise.resolve(false));
+    const harness = createQueueHarness({ readCreditFunding });
+    harness.service.hydratePersistedInput(
+      queuedRequest(legacy, 'held-before-cutover-1'),
+      'row-held-1',
+      'desktop',
+      1,
+      'auth-attempt-1',
+      undefined,
+      { creditRefused: true },
+    );
+    harness.service.hydratePersistedInput(
+      queuedRequest(legacy, 'held-before-cutover-2'),
+      'row-held-2',
+      'desktop',
+      2,
+      'auth-attempt-1',
+      undefined,
+      { creditRefused: true },
+    );
+    harness.service.releaseInputOwnership(legacy);
+    await harness.flush();
+    expect(harness.dispatches).toHaveLength(0);
+    expect(readCreditFunding).not.toHaveBeenCalled();
+    expect(
+      harness.persisted.filter((record) => record.mutation?.type === 'cancel'),
+    ).toHaveLength(2);
+    expect(
+      harness.service
+        .getWorktreeSnapshots('pipeline-editor', 'pipeline-editor')
+        .flatMap((event) => event.queue),
+    ).toEqual([]);
+    expect(
+      harness.persisted.some((record) => record.inFlight !== undefined),
+    ).toBe(false);
+  });
+
   it('only one admitted turn executes per chat', async () => {
     const harness = createQueueHarness();
     seed(harness, 3);

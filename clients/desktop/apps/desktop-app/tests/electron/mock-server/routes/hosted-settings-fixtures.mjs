@@ -335,7 +335,9 @@ export function bootstrapPayload(state, organizationId) {
       // Cloud Git (Integrations) page off.
       // CAN-7606: Integrations also lists Slack where it is offered.
       integrationsEnabled:
-        state.integrationsEnabled !== false || Boolean(state.slack),
+        state.integrationsEnabled !== false ||
+        Boolean(state.slack) ||
+        Boolean(state.webhook),
       delegationEnabled: state.delegationEnabled === true,
       freeAccess: true,
     },
@@ -1098,12 +1100,31 @@ function accountPageData(state, kind, route) {
       // The web page guard 404s while the server's Integrations flag is off.
       // CAN-7606: GitHub is on unless the flag is off; Slack follows the
       // scenario's `slack` slice.
-      if (state.integrationsEnabled === false && !state.slack) return null;
+      if (
+        state.integrationsEnabled === false &&
+        !state.slack &&
+        !state.telegram &&
+        !state.webhook &&
+        !state.discord
+      )
+        return null;
       return {
         data: {
           userId: state.viewer.id,
           githubCloud: state.integrationsEnabled !== false,
           slack: Boolean(state.slack),
+          // CAN-9005, CAN-9006 and CAN-9007: Telegram, the webhook and Discord
+          // are offered only with the scenario's slice.
+          ...(state.telegram || state.webhook || state.discord
+            ? {
+                messagingChannels: [
+                  ...(state.slack ? ['slack'] : []),
+                  ...(state.telegram ? ['telegram'] : []),
+                  ...(state.webhook ? ['webhook'] : []),
+                  ...(state.discord ? ['discord'] : []),
+                ],
+              }
+            : {}),
         },
       };
     case 'account.security':

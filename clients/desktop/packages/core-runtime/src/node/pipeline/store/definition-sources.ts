@@ -29,6 +29,8 @@ export interface StoredPipelineDefinitionPortOptions {
   prepare?: StoredPipelineWriteOptions['prepare'];
   /** Host-only finalizer for the current write invocation. */
   finalize?: StoredPipelineWriteOptions['finalize'];
+  /** Optional atomic commit marker for keyed saves (CAN-8244 phase 01h3). */
+  commitMarker?: StoredPipelineWriteOptions['commitMarker'];
 }
 
 function isoTimestamp(value: string | undefined): string | null {
@@ -242,6 +244,9 @@ export function createStoredPipelineDefinitionWriter(
                 }),
             prepare: options.prepare,
             finalize: options.finalize,
+            ...(options.commitMarker
+              ? { commitMarker: options.commitMarker }
+              : {}),
           },
         );
         if (!saved.ok) throw refusalError(saved);

@@ -56,8 +56,8 @@ export function ImportedCursorRulesOffer({
   return (
     <Surface
       variant="outline"
+      corner="8"
       gap="inline"
-      size="small"
       data-testid="import-projects-cursor-rules"
     >
       <div className="flex flex-col gap-2 px-3 py-2">

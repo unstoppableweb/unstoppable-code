@@ -30,13 +30,11 @@ import {
 import { AuthRecoveryCard } from './AuthRecoveryCard';
 import { readToolAuthRecoveryFailures } from './tool-auth-recovery';
 import { BotProposalToolCard } from './BotProposalToolCard';
-import {
-  readBotProposalToolCall,
-  readWorkStartToolCall,
-} from '@canopy/ui-shared/components/bots';
+import { readBotProposalToolCall } from '@canopy/ui-shared/components/bots';
 import { BOTS_EXPERIMENT_ID } from '@canopy/protocol/experiments';
 import { useLabsExperimentEnabled } from '@/stores/labsExperimentsStore';
 import { WorkStartToolCard } from './WorkStartToolCard';
+import { readWorkCardStart } from './work-card-stack';
 
 function toUnknown(value: unknown): unknown {
   return value;
@@ -113,10 +111,7 @@ export const ToolCallBlock = memo(function ToolCallBlock({
   // Work a Bot started (a Task, chat, worktree or workflow run) shows as an
   // inline work card in place of the tool row.
   const workStart = useMemo(
-    () =>
-      botsEnabled
-        ? readWorkStartToolCall(toolName, input, result, brand.tools.namespace)
-        : null,
+    () => readWorkCardStart(toolName, input, result, botsEnabled),
     [botsEnabled, toolName, input, result],
   );
   // Clean rows stay colorless, including their opened output.
@@ -201,9 +196,7 @@ export const ToolCallBlock = memo(function ToolCallBlock({
   const displayInput = getToolRowInput(toolName, input);
 
   if (workStart !== null) {
-    return (
-      <WorkStartToolCard work={workStart} originChatId={originChatTabId} />
-    );
+    return <WorkStartToolCard work={workStart} toolUseId={toolUseId} />;
   }
 
   const outputIdentity: ToolOutputIdentity | undefined =

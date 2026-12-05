@@ -1,4 +1,5 @@
-import { readdir, stat } from 'node:fs/promises';
+import { readdir, realpath, stat } from 'node:fs/promises';
+import { assertWorkflowDataPathReadable } from '../../pipeline-editor/workflow-scope-access';
 import { homedir } from 'node:os';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 import type {
@@ -43,6 +44,9 @@ export async function listRemoteDirectory(
     throw new Error('Choose an absolute folder path.');
   }
   const path = resolve(requested ?? homedir());
+  // CAN-8244 phase 01f2: workflow assistant storage is not listed, except a
+  // provider home for its scope's pinned owner.
+  await assertWorkflowDataPathReadable(await realpath(path).catch(() => path));
   const dirents = await readdir(path, { withFileTypes: true });
   const kinds = await Promise.all(
     dirents.map((entry) => entryKind(entry, join(path, entry.name))),

@@ -695,7 +695,7 @@ export class LedgerFeedService {
       return {
         status: 'error',
         reason: 'NOT_FOUND',
-        message: 'Sign in to see entries from your other devices.',
+        message: 'Log in to see entries from your other devices.',
       };
     }
     let beforeRevision: number | undefined;

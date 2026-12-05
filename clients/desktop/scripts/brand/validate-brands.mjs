@@ -260,13 +260,6 @@ export function validateGlobalUniqueness(brands, errors) {
     addUnique(
       seen,
       errors,
-      'dictation.bundleId',
-      brand.dictation.bundleId,
-      brand.id,
-    );
-    addUnique(
-      seen,
-      errors,
       'web.wellKnownNamespace',
       brand.web.wellKnownNamespace,
       brand.id,

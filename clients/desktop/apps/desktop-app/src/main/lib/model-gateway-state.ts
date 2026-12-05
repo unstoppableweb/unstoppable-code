@@ -3,6 +3,7 @@ import { mkdir, readFile } from 'node:fs/promises';
 import { dirname } from 'node:path';
 import type { WorkOwner } from '@canopy/protocol/llm-gateway';
 import type { ModelGatewayModel } from '@canopy/protocol/canopy-server';
+import type { AiGatewayKind } from '@canopy/protocol/model-gateway/presets';
 import {
   AI_GATEWAY_MODELS,
   getExecutionHarnessForModel,
@@ -37,7 +38,7 @@ import { getModelGatewayMarkerFilePath } from './paths';
 import { writeFileAtomically } from './atomic-file';
 import { shouldRecordUnknownEnforcementOwner } from '../agents/work-owner';
 import { modelGatewayAccountFields } from '@canopy/desktop-shared/lib/org-enforced-parsing';
-import { readLocalModelGateway } from './local-model-gateway-store';
+import { readLocalModelGatewaySnapshot } from './local-model-gateway-store';
 import { readModelGatewayDeviceOptOuts } from './model-gateway-device-use';
 import {
   resetModelGatewayEgressOriginsForTests,
@@ -83,9 +84,8 @@ export type LocalModelGatewayProjectionRead =
  */
 export async function readLocalModelGatewayProjectionStatus(): Promise<LocalModelGatewayProjectionRead> {
   try {
-    const projection = localModelGatewayProjection(
-      await readLocalModelGateway(),
-    );
+    const { gateway, gatewayKind } = await readLocalModelGatewaySnapshot();
+    const projection = localModelGatewayProjection(gateway, gatewayKind);
     localProjectionFailureLogged = false;
     return { ok: true, projection };
   } catch (error) {
@@ -328,6 +328,7 @@ function catalogGateways(
     organizationId: string;
     organizationName: string;
     baseUrl: string;
+    gatewayKind?: AiGatewayKind;
     models: readonly ModelGatewayModel[];
     promptCachePassthrough: boolean;
     personal?: boolean;
@@ -348,6 +349,7 @@ function catalogGateways(
       personal,
       organizationName: gateway.organizationName,
       baseUrl: gateway.baseUrl,
+      ...(gateway.gatewayKind ? { gatewayKind: gateway.gatewayKind } : {}),
       models: gateway.models,
       promptCachePassthrough: gateway.promptCachePassthrough,
     });
@@ -418,6 +420,8 @@ export function setCurrentModelGatewayAccount(
     gateway
       ? {
           baseUrl: gateway.baseUrl,
+          // A new kind changes the adapter the route needs.
+          gatewayKind: gateway.gatewayKind,
           enforced: gateway.enforced,
           promptCachePassthrough: gateway.promptCachePassthrough,
           models: gateway.models,
@@ -522,6 +526,24 @@ export async function getModelGatewayRequirementForOwner(
  */
 export function getCurrentModelGatewayIndex(): ModelGatewayIndex {
   return currentIndex;
+}
+
+/**
+ * The kind of the gateway this account routes for an organization at this
+ * URL, for a key check that names only the endpoint. Undefined when the
+ * gateway isn't routed here or now sits at another URL.
+ */
+export function currentModelGatewayKind(
+  organizationId: string,
+  baseUrl: string,
+): AiGatewayKind | undefined {
+  const id = normalizeUuid(organizationId);
+  const gateway = id ? currentIndex.byOrganization.get(id) : undefined;
+  if (!gateway?.baseUrl) return undefined;
+  return normalizeModelGatewayBaseUrl(gateway.baseUrl) ===
+    normalizeModelGatewayBaseUrl(baseUrl)
+    ? gateway.gatewayKind
+    : undefined;
 }
 
 export function getCurrentModelGatewayRequirementForOwner(

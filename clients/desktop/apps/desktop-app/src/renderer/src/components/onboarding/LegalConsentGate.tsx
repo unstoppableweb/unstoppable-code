@@ -208,7 +208,12 @@ export function LegalConsentGate({
               (clicking it toggles), and the document names continue it
               outside that label, so clicking one never accepts them
               (CAN-2621). */}
-          <Surface variant="card" padding="default" className="w-full">
+          <Surface
+            variant="base"
+            corner="16"
+            padding="default"
+            className="w-full"
+          >
             <div className="text-left">
               <ChoiceField
                 aria-label="I agree to the Terms of Service and Privacy Policy"

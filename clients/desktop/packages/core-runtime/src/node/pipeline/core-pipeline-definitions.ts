@@ -5,6 +5,7 @@ import {
   PipelineDefinitionSetEnabledResultSchema,
   type CanopyInstructionHandler,
   type CanopyQueryHandler,
+  type CanopyWorkspaceScope,
   type PipelineDefinition,
   type PipelineDefinitionDeleteResult,
   type PipelineDefinitionDuplicateResult,
@@ -32,6 +33,7 @@ import {
 } from '../../runtime/errors';
 import type { CanopyHandlerContext } from '../../runtime/types';
 import {
+  PipelineDefinitionCommittedDrift,
   pipelineDefinitionError,
   PipelineDefinitionResumableWrite,
   type PipelineDefinitionCreateReplay,
@@ -85,6 +87,38 @@ export interface CorePipelineDefinitionHandlers {
       CanopyHandlerContext
     >;
   };
+  readonly replays: CorePipelineDefinitionReplayControls;
+}
+
+export interface RecordRecoveredReplayReceiptInput {
+  readonly operation:
+    | 'core.pipeline.definition.upsert'
+    | 'core.pipeline.definition.import';
+  /** Digest produced by `pipelineDefinitionReplayKey`. */
+  readonly key: string;
+  /** Digest produced by `pipelineDefinitionRequestFingerprint`. */
+  readonly fingerprint: string;
+  readonly receipt: Extract<
+    PipelineDefinitionReplayReceipt,
+    { kind: 'definition' }
+  > & { readonly checksum: string; readonly enabled: boolean };
+  /** Protects this receipt from FIFO eviction until `unpinPromotedReceipt`. */
+  readonly pinnedUntilPromoted?: boolean;
+}
+
+export interface CorePipelineDefinitionReplayControls {
+  recordRecoveredReceipt(
+    input: RecordRecoveredReplayReceiptInput,
+  ): Promise<void>;
+  unpinPromotedReceipt(
+    operation: PipelineDefinitionWriteOperation,
+    key: string,
+  ): Promise<boolean>;
+  /** True only when the receipt for `(operation, key)` is durably stored in the replay store. */
+  isReceiptStored(
+    operation: PipelineDefinitionWriteOperation,
+    key: string,
+  ): boolean;
 }
 
 export interface CorePipelineDefinitionHost {
@@ -94,6 +128,14 @@ export interface CorePipelineDefinitionHost {
   readonly authorityId: string;
   /** Keeps write receipts across restarts; without it they last the process. */
   readonly replays?: PipelineDefinitionReplayStore;
+  /**
+   * Optional barrier run before admitting a keyed write to the replay ledger
+   * (e.g., waiting for startup install-journal recovery before a same-key
+   * import retry registers an in-flight entry).
+   */
+  readonly beforeAdmitWrite?: (
+    operation: PipelineDefinitionWriteOperation,
+  ) => Promise<void>;
 }
 
 function assertServingAuthority(
@@ -121,6 +163,11 @@ export type PipelineDefinitionReplayReceipt =
       readonly kind: 'definition';
       readonly definitionId: string;
       readonly revision: number;
+      /**
+       * Content checksum of the committed definition. Absent only on legacy
+       * pre-upgrade receipts without a sidecar entry, which fail closed.
+       */
+      readonly checksum?: string;
       /**
        * The enabled state the write answered with; absent for a write that
        * set none and failed before answering.
@@ -162,6 +209,8 @@ export interface PipelineDefinitionReplayEntry {
   /** A digest of the request payload. */
   readonly fingerprint: string;
   readonly receipt: PipelineDefinitionReplayReceipt;
+  /** Protects recovered draft-create receipts from FIFO eviction until promoted. */
+  readonly pinnedUntilPromoted?: boolean;
 }
 
 export interface PipelineDefinitionReplayLedger {
@@ -174,15 +223,53 @@ export interface PipelineDefinitionReplayLedger {
   }[];
 }
 
+export interface PipelineDefinitionReplaySaveOptions {
+  /**
+   * When true, if authenticated sidecar staging fails after a write already
+   * committed, persist a stripped version-1 marker in the JSON ledger before
+   * rethrowing so a post-restart retry fails closed instead of duplicating.
+   */
+  readonly persistFallbackMarkerOnSidecarFailure?: boolean;
+}
+
 /** Where a host keeps the replay ledger across restarts. */
 export interface PipelineDefinitionReplayStore {
   load(): Promise<PipelineDefinitionReplayLedger>;
-  save(ledger: PipelineDefinitionReplayLedger): Promise<void>;
+  save(
+    ledger: PipelineDefinitionReplayLedger,
+    options?: PipelineDefinitionReplaySaveOptions,
+  ): Promise<void>;
+  prepareWrite?(operation: PipelineDefinitionWriteOperation): Promise<void>;
+}
+
+const REPLAY_DIGEST = /^[a-f0-9]{64}$/;
+
+/** The 64-hex replay key for a caller and idempotency key. */
+export function pipelineDefinitionReplayKey(
+  caller: Pick<
+    CanopyHandlerContext['caller'],
+    'principalId' | 'clientInstanceId'
+  >,
+  idempotencyKey: string | undefined,
+): string {
+  return createHash('sha256')
+    .update(
+      [caller.principalId, caller.clientInstanceId, idempotencyKey ?? ''].join(
+        '\0',
+      ),
+    )
+    .digest('hex');
+}
+
+/** The 64-hex payload fingerprint for a definition write request. */
+export function pipelineDefinitionRequestFingerprint(params: object): string {
+  const payload = Object.entries(params).filter(([name]) => name !== '_meta');
+  return createHash('sha256').update(JSON.stringify(payload)).digest('hex');
 }
 
 interface Replay<T> {
   readonly fingerprint: string;
-  /** The committed result in this process. */
+  /** The in-flight promise; omitted once a receipt settles so replays revalidate. */
   readonly result?: Promise<T>;
   /** The step a retry finishes. */
   readonly resume?: () => Promise<T>;
@@ -192,12 +279,13 @@ interface Replay<T> {
   readonly stored?: boolean;
 }
 
-interface ReplayHandling<T> {
+interface ReplayHandling<T, P extends object = object> {
   readonly receiptOf: (result: T) => PipelineDefinitionReplayReceipt;
   /** Answers a receipt an earlier process stored. */
   readonly restore: (
     receipt: PipelineDefinitionReplayReceipt,
     signal: AbortSignal,
+    params: P,
   ) => Promise<T>;
   /** The step a retry finishes when the write committed before failing. */
   readonly resumeOf?: (error: unknown) =>
@@ -206,6 +294,13 @@ interface ReplayHandling<T> {
         receipt: PipelineDefinitionReplayReceipt;
       }
     | undefined;
+  /**
+   * Settled receipt to retain (non-resumably) when a write committed on disk
+   * before failing with confirmed drift, preventing resends from repeating it.
+   */
+  readonly committedReceiptOf?: (
+    error: unknown,
+  ) => PipelineDefinitionReplayReceipt | undefined;
 }
 
 /**
@@ -232,12 +327,31 @@ interface ReplayIntent<T> {
   ): Promise<{ readonly committed: T } | 'notCommitted' | 'superseded'>;
 }
 
-type ReplayCache<T> = (
+type ReplayCache<T, P extends object = object> = (
   context: CanopyHandlerContext,
-  params: object,
+  params: P,
   run: () => Promise<T>,
   intent?: ReplayIntent<T>,
 ) => Promise<T>;
+
+interface PreparedReplayMutation<R> {
+  readonly shouldSave: boolean;
+  readonly result: R;
+  readonly sectionOverride?: {
+    readonly operation: PipelineDefinitionWriteOperation;
+    readonly snapshot: Pick<
+      PipelineDefinitionReplayLedger,
+      'entries' | 'expired'
+    >;
+  };
+  readonly lockKeys?: readonly string[];
+  readonly commit: () => void;
+}
+
+type PersistReplayMutation = <R>(
+  prepare: () => PreparedReplayMutation<R>,
+  lockAdditionalKeys: (keys: readonly string[]) => () => void,
+) => Promise<R>;
 
 interface ReplaySection {
   readonly operation: PipelineDefinitionWriteOperation;
@@ -250,6 +364,22 @@ interface ReplaySection {
    * running here keeps its answer and records its receipt if it commits.
    */
   supersedeIntents(targets: ReadonlySet<string>, key: string | undefined): void;
+  recordRecoveredReceipt(
+    input: RecordRecoveredReplayReceiptInput,
+    persistMutation: PersistReplayMutation,
+  ): Promise<void>;
+  unpinPromotedReceipt(
+    key: string,
+    persistMutation: PersistReplayMutation,
+  ): Promise<boolean>;
+  isReceiptStored(key: string): boolean;
+}
+
+function sameReceipt(
+  left: PipelineDefinitionReplayReceipt | undefined,
+  right: PipelineDefinitionReplayReceipt,
+): boolean {
+  return left !== undefined && JSON.stringify(left) === JSON.stringify(right);
 }
 
 function upsertResumeOf(error: unknown):
@@ -261,11 +391,22 @@ function upsertResumeOf(error: unknown):
   const cause =
     error instanceof CanopyOperationError ? error.runtimeCause : undefined;
   if (!(cause instanceof PipelineDefinitionResumableWrite)) return undefined;
-  const { definitionId, revision, enabled } = cause.pending;
+  const { definitionId, revision, checksum, enabled } = cause.pending;
   const receipt: PipelineDefinitionReplayReceipt =
     enabled === undefined
-      ? { kind: 'definition', definitionId, revision }
-      : { kind: 'enablement', definitionId, revision, enabled };
+      ? {
+          kind: 'definition',
+          definitionId,
+          revision,
+          ...(checksum === undefined ? {} : { checksum }),
+        }
+      : {
+          kind: 'enablement',
+          definitionId,
+          revision,
+          enabled,
+          ...(checksum === undefined ? {} : { checksum }),
+        };
   return {
     resume: async (): Promise<PipelineDefinitionUpsertResult> => ({
       definition: await cause.resume(),
@@ -273,6 +414,73 @@ function upsertResumeOf(error: unknown):
     // Only a request that set the enabled state leaves one to record, and
     // not once a newer enabled state has been recorded since its attempt,
     // even before this failure reached the ledger.
+    receipt:
+      receipt.kind === 'enablement' && cause.superseded()
+        ? supersededReceipt(receipt)
+        : receipt,
+  };
+}
+
+function upsertCommittedReceiptOf(
+  error: unknown,
+): PipelineDefinitionReplayReceipt | undefined {
+  const cause =
+    error instanceof CanopyOperationError ? error.runtimeCause : undefined;
+  if (!(cause instanceof PipelineDefinitionCommittedDrift)) return undefined;
+  const { definitionId, revision, checksum, enabled } = cause.committed;
+  return {
+    kind: 'definition',
+    definitionId,
+    revision,
+    ...(checksum === undefined ? {} : { checksum }),
+    ...(enabled === undefined ? {} : { enabled }),
+  };
+}
+
+function importResumeOf(error: unknown):
+  | {
+      resume: () => Promise<PipelineDefinitionImportResult>;
+      receipt: PipelineDefinitionReplayReceipt;
+    }
+  | undefined {
+  const cause =
+    error instanceof CanopyOperationError ? error.runtimeCause : undefined;
+  if (!(cause instanceof PipelineDefinitionResumableWrite)) return undefined;
+  const {
+    definitionId,
+    revision,
+    checksum,
+    enabled,
+    sourceDefinitionId,
+    remoteVersion,
+  } = cause.pending;
+  if (sourceDefinitionId === undefined || remoteVersion === undefined)
+    return undefined;
+  const receipt: PipelineDefinitionReplayReceipt =
+    enabled === undefined
+      ? {
+          kind: 'definition',
+          definitionId,
+          revision,
+          ...(checksum === undefined ? {} : { checksum }),
+          sourceDefinitionId,
+          remoteVersion,
+        }
+      : {
+          kind: 'enablement',
+          definitionId,
+          revision,
+          enabled,
+          ...(checksum === undefined ? {} : { checksum }),
+          sourceDefinitionId,
+          remoteVersion,
+        };
+  return {
+    resume: async (): Promise<PipelineDefinitionImportResult> => ({
+      definition: await cause.resume(),
+      remoteDefinitionId: sourceDefinitionId,
+      remoteVersion,
+    }),
     receipt:
       receipt.kind === 'enablement' && cause.superseded()
         ? supersededReceipt(receipt)
@@ -370,21 +578,43 @@ function writeError(error: unknown): unknown {
  * aged out is refused rather than written again. With a store, receipts
  * survive a restart once stored.
  */
-function createReplayLedger(store: PipelineDefinitionReplayStore | undefined): {
-  cache<T>(
+function createReplayLedger(
+  store: PipelineDefinitionReplayStore | undefined,
+  beforeAdmitWrite?: (
     operation: PipelineDefinitionWriteOperation,
-    handling: ReplayHandling<T>,
-  ): ReplayCache<T>;
+  ) => Promise<void>,
+): {
+  cache<T, P extends object = object>(
+    operation: PipelineDefinitionWriteOperation,
+    handling: ReplayHandling<T, P>,
+  ): ReplayCache<T, P>;
   /**
    * A later enabled state for this definition supersedes any write still
    * waiting to record its own: replaying that write is refused, never
    * resumed over the newer state.
    */
   supersedeEnablement(definitionId: string): void;
+  recordRecoveredReceipt(
+    input: RecordRecoveredReplayReceiptInput,
+  ): Promise<void>;
+  unpinPromotedReceipt(
+    operation: PipelineDefinitionWriteOperation,
+    key: string,
+  ): Promise<boolean>;
+  isReceiptStored(
+    operation: PipelineDefinitionWriteOperation,
+    key: string,
+  ): boolean;
 } {
   const sections: ReplaySection[] = [];
   let loaded: Promise<void> | undefined;
   let saving: Promise<void> = Promise.resolve();
+  let recoveryQueue: Promise<void> = Promise.resolve();
+  // Active recovery/unpin persistence transaction. Replay settlements wait for
+  // it before mutating live maps so the persisted snapshot and live FIFO
+  // eviction state stay identical.
+  let activeMutation: Promise<void> | null = null;
+  const currentActiveMutation = (): Promise<void> | null => activeMutation;
 
   const load = (): Promise<void> => {
     loaded ??= (async (): Promise<void> => {
@@ -402,12 +632,74 @@ function createReplayLedger(store: PipelineDefinitionReplayStore | undefined): {
   const save = (): Promise<void> => {
     if (!store) return Promise.resolve();
     const write = (): Promise<void> =>
-      store.save({
-        entries: sections.flatMap((section) => section.snapshot().entries),
-        expired: sections.flatMap((section) => section.snapshot().expired),
-      });
+      store.save(
+        {
+          entries: sections.flatMap((section) => section.snapshot().entries),
+          expired: sections.flatMap((section) => section.snapshot().expired),
+        },
+        { persistFallbackMarkerOnSidecarFailure: true },
+      );
     const next = saving.then(write, write);
     saving = next.catch((): void => undefined);
+    return next;
+  };
+
+  // Persists a prospective recovery/unpin snapshot inside the save queue before
+  // mutating live maps so neither concurrent dispatches nor earlier queued saves
+  // can observe tentative evictions or uncommitted entries if persistence fails.
+  const saveMutation: PersistReplayMutation = <R>(
+    prepare: () => PreparedReplayMutation<R>,
+    lockAdditionalKeys: (keys: readonly string[]) => () => void,
+  ): Promise<R> => {
+    const work = async (): Promise<R> => {
+      const prepared = prepare();
+      if (!prepared.shouldSave || !store) {
+        prepared.commit();
+        return prepared.result;
+      }
+      const releaseLocks = prepared.lockKeys?.length
+        ? lockAdditionalKeys(prepared.lockKeys)
+        : undefined;
+      let releaseMutation: (() => void) | undefined;
+      const mutationGate = new Promise<void>((resolve) => {
+        releaseMutation = resolve;
+      });
+      activeMutation = mutationGate;
+      try {
+        await store.save({
+          entries: sections.flatMap((section) =>
+            section.operation === prepared.sectionOverride?.operation
+              ? prepared.sectionOverride.snapshot.entries
+              : section.snapshot().entries,
+          ),
+          expired: sections.flatMap((section) =>
+            section.operation === prepared.sectionOverride?.operation
+              ? prepared.sectionOverride.snapshot.expired
+              : section.snapshot().expired,
+          ),
+        });
+        prepared.commit();
+        return prepared.result;
+      } finally {
+        if (activeMutation === mutationGate) activeMutation = null;
+        releaseMutation?.();
+        releaseLocks?.();
+      }
+    };
+    const next = saving.then(work, work);
+    saving = next.then(
+      () => undefined,
+      () => undefined,
+    );
+    return next;
+  };
+
+  const runRecoveryMutation = <R>(work: () => Promise<R>): Promise<R> => {
+    const next = recoveryQueue.then(work, work);
+    recoveryQueue = next.then(
+      () => undefined,
+      () => undefined,
+    );
     return next;
   };
 
@@ -415,40 +707,189 @@ function createReplayLedger(store: PipelineDefinitionReplayStore | undefined): {
     supersedeEnablement(definitionId: string): void {
       for (const section of sections) section.supersedeEnablement(definitionId);
     },
-    cache<T>(
+    recordRecoveredReceipt(input): Promise<void> {
+      if (
+        !REPLAY_DIGEST.test(input.key) ||
+        !REPLAY_DIGEST.test(input.fingerprint) ||
+        input.receipt.kind !== 'definition' ||
+        input.receipt.definitionId.length < 1 ||
+        input.receipt.definitionId.length > 512 ||
+        !Number.isSafeInteger(input.receipt.revision) ||
+        input.receipt.revision < 0 ||
+        typeof input.receipt.enabled !== 'boolean' ||
+        input.receipt.checksum.length < 1 ||
+        input.receipt.checksum.length > 512
+      ) {
+        return Promise.reject(
+          new CanopyOperationError({
+            kind: 'invalid_argument',
+            message: 'Recovered replay receipt is malformed.',
+            retry: { kind: 'never' },
+          }),
+        );
+      }
+      return runRecoveryMutation(async () => {
+        await load();
+        const section = sections.find(
+          (candidate) => candidate.operation === input.operation,
+        );
+        if (!section)
+          throw new CanopyOperationError({
+            kind: 'invalid_argument',
+            message: `Unsupported recovered replay operation: ${input.operation}`,
+            retry: { kind: 'never' },
+          });
+        await section.recordRecoveredReceipt(input, saveMutation);
+      });
+    },
+    unpinPromotedReceipt(operation, key): Promise<boolean> {
+      if (!REPLAY_DIGEST.test(key)) return Promise.resolve(false);
+      return runRecoveryMutation(async () => {
+        await load();
+        const section = sections.find(
+          (candidate) => candidate.operation === operation,
+        );
+        if (!section) return false;
+        return section.unpinPromotedReceipt(key, saveMutation);
+      });
+    },
+    isReceiptStored(operation, key): boolean {
+      if (!REPLAY_DIGEST.test(key)) return false;
+      const section = sections.find(
+        (candidate) => candidate.operation === operation,
+      );
+      return section ? section.isReceiptStored(key) : false;
+    },
+    cache<T, P extends object = object>(
       operation: PipelineDefinitionWriteOperation,
-      handling: ReplayHandling<T>,
-    ): ReplayCache<T> {
+      handling: ReplayHandling<T, P>,
+    ): ReplayCache<T, P> {
       const replays = new Map<string, Replay<T>>();
       const expired = new Set<string>();
+      // Track pin state separately from `Replay<T>` entries so unpinning
+      // never replaces an in-flight entry or breaks settlement identity checks.
+      const pinnedKeys = new Set<string>();
+      // Serialize affected-key dispatches behind in-flight recovery/unpin
+      // mutations (including keys facing prospective eviction) so dispatches
+      // never observe tentative state before commit or rollback.
+      const keyMutations = new Map<string, Promise<void>>();
+      const lockKeys = (keys: readonly string[]): (() => void) => {
+        const owned: Array<{
+          readonly key: string;
+          readonly barrier: Promise<void>;
+          readonly release: () => void;
+        }> = [];
+        for (const k of keys) {
+          if (keyMutations.has(k)) continue;
+          let release: (() => void) | undefined;
+          const barrier = new Promise<void>((resolve) => {
+            release = resolve;
+          });
+          keyMutations.set(k, barrier);
+          if (release) owned.push({ key: k, barrier, release });
+        }
+        return (): void => {
+          for (const item of owned) {
+            if (keyMutations.get(item.key) === item.barrier)
+              keyMutations.delete(item.key);
+            item.release();
+          }
+        };
+      };
+      const withKeyMutation = async <R>(
+        key: string,
+        work: () => Promise<R>,
+      ): Promise<R> => {
+        const release = lockKeys([key]);
+        try {
+          return await work();
+        } finally {
+          release();
+        }
+      };
+
+      const isEvictableIn = (
+        key: string,
+        replay: Replay<T>,
+        pinned: ReadonlySet<string>,
+      ): boolean => replay.result === undefined && !pinned.has(key);
+
+      const trimEvictableIn = (
+        targetReplays: Map<string, Replay<T>>,
+        targetExpired: Set<string>,
+        pinned: ReadonlySet<string>,
+      ): string[] => {
+        const evictedReplayKeys: string[] = [];
+        let evictableCount = 0;
+        for (const [k, v] of targetReplays) {
+          if (isEvictableIn(k, v, pinned)) evictableCount += 1;
+        }
+        while (evictableCount > REPLAY_LIMIT) {
+          let oldestEvictable: string | undefined;
+          for (const [k, v] of targetReplays) {
+            if (isEvictableIn(k, v, pinned)) {
+              oldestEvictable = k;
+              break;
+            }
+          }
+          if (oldestEvictable === undefined) break;
+          targetReplays.delete(oldestEvictable);
+          evictedReplayKeys.push(oldestEvictable);
+          targetExpired.add(oldestEvictable);
+          evictableCount -= 1;
+        }
+        while (targetExpired.size > EXPIRED_LIMIT) {
+          const oldest = targetExpired.values().next().value;
+          if (oldest === undefined) break;
+          targetExpired.delete(oldest);
+        }
+        return evictedReplayKeys;
+      };
+
+      const snapshotOf = (
+        sourceReplays: ReadonlyMap<string, Replay<T>>,
+        sourceExpired: ReadonlySet<string>,
+        pinned: ReadonlySet<string>,
+      ): Pick<PipelineDefinitionReplayLedger, 'entries' | 'expired'> => ({
+        entries: Array.from(sourceReplays).flatMap(([key, replay]) =>
+          replay.receipt
+            ? [
+                {
+                  operation,
+                  key,
+                  fingerprint: replay.fingerprint,
+                  receipt: replay.receipt,
+                  ...(pinned.has(key) ? { pinnedUntilPromoted: true } : {}),
+                },
+              ]
+            : [],
+        ),
+        expired: Array.from(sourceExpired, (key) => ({ operation, key })),
+      });
+
+      const settle = (key: string, replay: Replay<T>): string[] => {
+        replays.delete(key);
+        replays.set(key, replay);
+        return trimEvictableIn(replays, expired, pinnedKeys);
+      };
+
       sections.push({
         operation,
         restore: (ledger): void => {
           for (const entry of ledger.expired)
             if (entry.operation === operation) expired.add(entry.key);
           for (const entry of ledger.entries)
-            if (entry.operation === operation)
+            if (entry.operation === operation) {
+              expired.delete(entry.key);
+              if (entry.pinnedUntilPromoted === true) pinnedKeys.add(entry.key);
               replays.set(entry.key, {
                 fingerprint: entry.fingerprint,
                 receipt: entry.receipt,
                 stored: true,
               });
+            }
         },
-        snapshot: () => ({
-          entries: Array.from(replays).flatMap(([key, replay]) =>
-            replay.receipt
-              ? [
-                  {
-                    operation,
-                    key,
-                    fingerprint: replay.fingerprint,
-                    receipt: replay.receipt,
-                  },
-                ]
-              : [],
-          ),
-          expired: Array.from(expired, (key) => ({ operation, key })),
-        }),
+        snapshot: () => snapshotOf(replays, expired, pinnedKeys),
         supersedeEnablement: (definitionId): void => {
           for (const [key, replay] of Array.from(replays)) {
             const receipt = replay.receipt;
@@ -461,6 +902,123 @@ function createReplayLedger(store: PipelineDefinitionReplayStore | undefined): {
                 receipt: supersededReceipt(receipt),
               });
           }
+        },
+        recordRecoveredReceipt: async (
+          input,
+          persistMutation,
+        ): Promise<void> => {
+          for (;;) {
+            const inflight = replays.get(input.key);
+            if (inflight && inflight.fingerprint !== input.fingerprint)
+              throw new CanopyOperationError({
+                kind: 'conflict',
+                message:
+                  'This idempotency key was already used for a different request.',
+                retry: { kind: 'never' },
+              });
+            if (!inflight?.result) break;
+            await inflight.result.catch(() => undefined);
+          }
+          await withKeyMutation(input.key, async () => {
+            try {
+              await persistMutation(() => {
+                const nextEntry: Replay<T> = {
+                  fingerprint: input.fingerprint,
+                  receipt: { ...input.receipt },
+                  stored: true,
+                };
+                const projectedReplays = new Map(replays);
+                const projectedExpired = new Set(expired);
+                const projectedPinned = new Set(pinnedKeys);
+                projectedExpired.delete(input.key);
+                if (input.pinnedUntilPromoted === true)
+                  projectedPinned.add(input.key);
+                projectedReplays.delete(input.key);
+                projectedReplays.set(input.key, nextEntry);
+                const evictedKeys = trimEvictableIn(
+                  projectedReplays,
+                  projectedExpired,
+                  projectedPinned,
+                );
+                return {
+                  shouldSave: true,
+                  result: undefined,
+                  sectionOverride: {
+                    operation,
+                    snapshot: snapshotOf(
+                      projectedReplays,
+                      projectedExpired,
+                      projectedPinned,
+                    ),
+                  },
+                  lockKeys: evictedKeys,
+                  commit: (): void => {
+                    expired.delete(input.key);
+                    if (input.pinnedUntilPromoted === true)
+                      pinnedKeys.add(input.key);
+                    settle(input.key, nextEntry);
+                  },
+                };
+              }, lockKeys);
+            } catch (error) {
+              throw receiptUnavailable(error);
+            }
+          });
+        },
+        unpinPromotedReceipt: async (
+          key,
+          persistMutation,
+        ): Promise<boolean> => {
+          if (!replays.has(key) || !pinnedKeys.has(key)) return false;
+          return withKeyMutation(key, async () => {
+            try {
+              return await persistMutation(() => {
+                if (!replays.has(key) || !pinnedKeys.has(key))
+                  return {
+                    shouldSave: false,
+                    result: false,
+                    commit: (): void => undefined,
+                  };
+                const projectedReplays = new Map(replays);
+                const projectedExpired = new Set(expired);
+                const projectedPinned = new Set(pinnedKeys);
+                projectedPinned.delete(key);
+                const evictedKeys = trimEvictableIn(
+                  projectedReplays,
+                  projectedExpired,
+                  projectedPinned,
+                );
+                return {
+                  shouldSave: true,
+                  result: true,
+                  sectionOverride: {
+                    operation,
+                    snapshot: snapshotOf(
+                      projectedReplays,
+                      projectedExpired,
+                      projectedPinned,
+                    ),
+                  },
+                  lockKeys: evictedKeys,
+                  commit: (): void => {
+                    pinnedKeys.delete(key);
+                    trimEvictableIn(replays, expired, pinnedKeys);
+                  },
+                };
+              }, lockKeys);
+            } catch (error) {
+              throw receiptUnavailable(error);
+            }
+          });
+        },
+        isReceiptStored: (key: string): boolean => {
+          const entry = replays.get(key);
+          return (
+            entry?.receipt !== undefined &&
+            entry.receipt.kind !== 'intent' &&
+            entry.receipt.kind !== 'superseded' &&
+            (store === undefined || entry.stored === true)
+          );
         },
         supersedeIntents: (targets, current): void => {
           for (const [key, replay] of Array.from(replays)) {
@@ -479,22 +1037,6 @@ function createReplayLedger(store: PipelineDefinitionReplayStore | undefined): {
           }
         },
       });
-
-      const settle = (key: string, replay: Replay<T>): void => {
-        replays.delete(key);
-        replays.set(key, replay);
-        while (replays.size > REPLAY_LIMIT) {
-          const oldest = replays.keys().next().value;
-          if (oldest === undefined) break;
-          replays.delete(oldest);
-          expired.add(oldest);
-        }
-        while (expired.size > EXPIRED_LIMIT) {
-          const oldest = expired.values().next().value;
-          if (oldest === undefined) break;
-          expired.delete(oldest);
-        }
-      };
 
       // A committed write is answered even when its receipt could not be
       // stored: failing it would make a caller that sends a new key per
@@ -515,20 +1057,31 @@ function createReplayLedger(store: PipelineDefinitionReplayStore | undefined): {
         return value;
       };
 
+      // Synchronous gate check so callers re-check and register in-flight state
+      // with zero intervening microtask yield once the barrier clears.
+      const pendingGateFor = (key: string): Promise<void> | undefined =>
+        activeMutation ?? keyMutations.get(key);
+
+      const lastKeyOf = (
+        map: ReadonlyMap<string, Replay<T>>,
+      ): string | undefined => {
+        let last: string | undefined;
+        for (const entryKey of map.keys()) last = entryKey;
+        return last;
+      };
+
       const answer = async (
         key: string,
         context: CanopyHandlerContext,
-        params: object,
+        params: P,
         run: () => Promise<T>,
         intent: ReplayIntent<T> | undefined,
       ): Promise<T> => {
+        const fingerprint = pipelineDefinitionRequestFingerprint(params);
+        for (let gate = pendingGateFor(key); gate; gate = pendingGateFor(key))
+          await gate;
+        context.signal.throwIfAborted();
         if (expired.has(key)) throw replayExpired();
-        const payload = Object.entries(params).filter(
-          ([name]) => name !== '_meta',
-        );
-        const fingerprint = createHash('sha256')
-          .update(JSON.stringify(payload))
-          .digest('hex');
         let previous = replays.get(key);
         if (previous && previous.fingerprint !== fingerprint)
           throw new CanopyOperationError({
@@ -539,9 +1092,31 @@ function createReplayLedger(store: PipelineDefinitionReplayStore | undefined): {
           });
         if (previous?.result)
           return acknowledge(key, previous, await previous.result);
+        if (!previous?.resume && !previous?.receipt && store?.prepareWrite) {
+          try {
+            await store.prepareWrite(operation);
+          } catch (error) {
+            throw receiptUnavailable(error);
+          }
+          for (let gate = pendingGateFor(key); gate; gate = pendingGateFor(key))
+            await gate;
+          context.signal.throwIfAborted();
+          if (expired.has(key)) throw replayExpired();
+          previous = replays.get(key);
+          if (previous && previous.fingerprint !== fingerprint)
+            throw new CanopyOperationError({
+              kind: 'conflict',
+              message:
+                'This idempotency key was already used for a different request.',
+              retry: { kind: 'never' },
+            });
+          if (previous?.result)
+            return acknowledge(key, previous, await previous.result);
+        }
         if (previous?.receipt?.kind === 'superseded') throw receiptSuperseded();
         if (previous?.receipt?.kind === 'intent') {
           // An earlier process recorded this write but not its outcome.
+          const resolving = previous;
           const resolution = intent
             ? await intent
                 .resolve(previous.receipt.before, context.signal)
@@ -549,17 +1124,15 @@ function createReplayLedger(store: PipelineDefinitionReplayStore | undefined): {
                   throw writeError(error);
                 })
             : 'superseded';
-          // A newer write may have marked it while that read was in flight:
-          // the mark is final, so it is never answered over.
-          if (
-            resolution === 'superseded' ||
-            replays.get(key)?.receipt?.kind === 'superseded'
-          )
+          for (let gate = pendingGateFor(key); gate; gate = pendingGateFor(key))
+            await gate;
+          context.signal.throwIfAborted();
+          // A newer write may have superseded or recovered it during the read.
+          if (resolution === 'superseded' || replays.get(key) !== resolving)
             throw receiptSuperseded();
           if (resolution !== 'notCommitted') {
             const answered: Replay<T> = {
               fingerprint,
-              result: Promise.resolve(resolution.committed),
               receipt: handling.receiptOf(resolution.committed),
             };
             settle(key, answered);
@@ -572,15 +1145,16 @@ function createReplayLedger(store: PipelineDefinitionReplayStore | undefined): {
         // Whether the stored ledger names this key, so freeing it saves.
         const wasRecorded = replays.get(key)?.receipt?.kind === 'intent';
         if (!previous && intent) {
+          const preparing = replays.get(key);
           const prepared = await intent
             .prepare(context.signal)
             .catch((error: unknown): never => {
               throw writeError(error);
             });
-          // A newer write recorded while this resolved or prepared
-          // supersedes it: never settle over that mark.
-          if (replays.get(key)?.receipt?.kind === 'superseded')
-            throw receiptSuperseded();
+          for (let gate = pendingGateFor(key); gate; gate = pendingGateFor(key))
+            await gate;
+          context.signal.throwIfAborted();
+          if (replays.get(key) !== preparing) throw receiptSuperseded();
           // A recorded write that resolved as never run, whose workflow then
           // moved so it records no intent, would run unrecorded: it never
           // runs, and its key stays refused.
@@ -608,25 +1182,38 @@ function createReplayLedger(store: PipelineDefinitionReplayStore | undefined): {
             try {
               await save();
             } catch (error) {
+              for (
+                let gate = pendingGateFor(key);
+                gate;
+                gate = pendingGateFor(key)
+              )
+                await gate;
               // Nothing ran: this request's own entry goes back, unless a
               // newer write marked it meanwhile. Its marks on others stand.
-              if (replays.get(key)?.receipt?.kind !== 'superseded') {
+              if (replays.get(key)?.receipt === recorded) {
                 if (kept) settle(key, kept);
                 else replays.delete(key);
               }
               await save().catch((): void => undefined);
               throw receiptUnavailable(error);
             }
-            // Marked by a newer write while its intent saved: it never runs.
-            if (replays.get(key)?.receipt?.kind === 'superseded')
+            for (
+              let gate = pendingGateFor(key);
+              gate;
+              gate = pendingGateFor(key)
+            )
+              await gate;
+            context.signal.throwIfAborted();
+            if (replays.get(key)?.receipt !== recorded)
               throw receiptSuperseded();
           }
         }
+        context.signal.throwIfAborted();
         const stored = previous?.receipt;
         const result = previous?.resume
           ? previous.resume()
           : stored
-            ? handling.restore(stored, context.signal)
+            ? handling.restore(stored, context.signal, params)
             : run();
         // A receipt already stored stays in every snapshot while this runs.
         const pending: Replay<T> = previous?.receipt
@@ -645,6 +1232,8 @@ function createReplayLedger(store: PipelineDefinitionReplayStore | undefined): {
                 stored: replays.get(key)?.stored ?? true,
               }
             : { fingerprint, result };
+        const reorderedOnAdmit =
+          previous !== undefined && lastKeyOf(replays) !== key;
         settle(key, pending);
         // Still this attempt's entry, though a newer intent may have marked
         // it superseded meanwhile.
@@ -656,62 +1245,137 @@ function createReplayLedger(store: PipelineDefinitionReplayStore | undefined): {
         try {
           value = await result;
         } catch (error) {
+          for (
+            let gate = currentActiveMutation();
+            gate;
+            gate = currentActiveMutation()
+          )
+            await gate;
           const entry = own();
           if (entry) {
             const resumable = handling.resumeOf?.(error);
             if (resumable) {
-              settle(key, { fingerprint, ...resumable });
-              // The original failure is the answer; a retry stores it again.
-              await save().catch((): void => undefined);
-            } else if (previous) {
-              settle(key, previous);
-              if (previous.receipt) await save().catch((): void => undefined);
-            } else if (recorded && !refused(error)) {
-              // It may have landed: a resend reads what stands.
               settle(key, {
                 fingerprint,
-                receipt: entry.receipt ?? recorded,
-                stored: entry.stored,
+                ...resumable,
               });
-            } else if (entry.receipt?.kind === 'superseded') {
-              // A newer write has passed it: the key stays refused, so a
-              // resend never runs this request after that write.
-              settle(key, { fingerprint, receipt: entry.receipt });
+              // The original failure is the answer; a retry stores it again.
+              await save().catch((): void => undefined);
             } else {
-              replays.delete(key);
-              // A refused write leaves no intent of its own behind; its marks
-              // on others stand.
-              if (recorded || wasRecorded)
-                await save().catch((): void => undefined);
+              const settledOnFailure = handling.committedReceiptOf?.(error);
+              if (settledOnFailure) {
+                const settledEntry: Replay<T> = {
+                  fingerprint,
+                  receipt: settledOnFailure,
+                };
+                settle(key, settledEntry);
+                const saved = await save().then(
+                  () => true,
+                  () => false,
+                );
+                if (saved && replays.get(key) === settledEntry)
+                  replays.set(key, { ...settledEntry, stored: true });
+              } else if (entry.receipt?.kind === 'superseded') {
+                settle(key, { fingerprint, receipt: entry.receipt });
+              } else if (previous) {
+                const reorderedOnRestore =
+                  reorderedOnAdmit || lastKeyOf(replays) !== key;
+                const restored: Replay<T> = reorderedOnRestore
+                  ? {
+                      fingerprint: previous.fingerprint,
+                      ...(previous.receipt
+                        ? { receipt: previous.receipt }
+                        : {}),
+                      ...(previous.resume ? { resume: previous.resume } : {}),
+                    }
+                  : previous;
+                const evicted = settle(key, restored);
+                if (
+                  (restored.receipt && !restored.stored) ||
+                  evicted.length > 0 ||
+                  reorderedOnRestore
+                ) {
+                  const saved = await save().then(
+                    () => true,
+                    () => false,
+                  );
+                  if (
+                    saved &&
+                    replays.get(key) === restored &&
+                    restored.receipt
+                  )
+                    replays.set(key, { ...restored, stored: true });
+                }
+              } else if (recorded && !refused(error)) {
+                // It may have landed: a resend reads what stands.
+                settle(key, {
+                  fingerprint,
+                  receipt: entry.receipt ?? recorded,
+                  stored: entry.stored,
+                });
+              } else {
+                replays.delete(key);
+                // A refused write leaves no intent of its own behind; its marks
+                // on others stand.
+                if (recorded || wasRecorded)
+                  await save().catch((): void => undefined);
+              }
             }
           }
           throw writeError(error);
         }
+        for (
+          let gate = currentActiveMutation();
+          gate;
+          gate = currentActiveMutation()
+        )
+          await gate;
+        const nextReceipt = handling.receiptOf(value);
+        const reorderedOnCommit =
+          reorderedOnAdmit || lastKeyOf(replays) !== key;
+        // Omit `result` whenever a receipt is present so every post-settlement
+        // replay revalidates against the current stored definition state.
+        const alreadyStoredUnchanged =
+          previous !== undefined &&
+          !previous.resume &&
+          stored !== undefined &&
+          previous.stored === true &&
+          !reorderedOnCommit &&
+          sameReceipt(previous.receipt, nextReceipt);
         const committed: Replay<T> = {
           fingerprint,
-          result,
-          receipt: handling.receiptOf(value),
+          receipt: nextReceipt,
+          ...(alreadyStoredUnchanged ? { stored: true } : {}),
         };
-        if (own()) settle(key, committed);
+        const evicted = own() !== undefined ? settle(key, committed) : [];
+        if (evicted.length > 0 && replays.get(key) === committed) {
+          const unsaved: Replay<T> = {
+            fingerprint,
+            receipt: nextReceipt,
+          };
+          replays.set(key, unsaved);
+          return acknowledge(key, unsaved, value);
+        }
         return acknowledge(key, committed, value);
       };
 
-      // Calls with one key take turns here: a resend waits for the first
-      // attempt to settle, as it waited on its answer before, and never
-      // runs beside it.
+      // Intent preparation can persist or supersede a receipt before dispatch.
+      // Serialize it per key. Other writes join their in-flight dispatch after
+      // preflight, with the final gate and map check done without yielding.
       const turns = new Map<string, Promise<void>>();
 
       return async (context, params, run, intent): Promise<T> => {
+        context.signal.throwIfAborted();
         await load();
-        const key = createHash('sha256')
-          .update(
-            [
-              context.caller.principalId,
-              context.caller.clientInstanceId,
-              context.metadata.idempotencyKey ?? '',
-            ].join('\0'),
-          )
-          .digest('hex');
+        if (beforeAdmitWrite) {
+          await beforeAdmitWrite(operation);
+          context.signal.throwIfAborted();
+        }
+        const key = pipelineDefinitionReplayKey(
+          context.caller,
+          context.metadata.idempotencyKey,
+        );
+        if (!intent) return answer(key, context, params, run, undefined);
         const prior = turns.get(key);
         const turn = (async (): Promise<T> => {
           if (prior) await prior;
@@ -744,6 +1408,13 @@ function supersededReceipt(
     definitionId: receipt.definitionId,
     revision: receipt.revision,
     enabled: receipt.enabled,
+    ...(receipt.checksum === undefined ? {} : { checksum: receipt.checksum }),
+    ...(receipt.sourceDefinitionId === undefined
+      ? {}
+      : { sourceDefinitionId: receipt.sourceDefinitionId }),
+    ...(receipt.remoteVersion === undefined
+      ? {}
+      : { remoteVersion: receipt.remoteVersion }),
   };
 }
 
@@ -834,16 +1505,22 @@ async function restoreDefinition(
   host: CorePipelineDefinitionHost,
   receipt: PipelineDefinitionReplayReceipt,
   signal: AbortSignal,
+  scope: CanopyWorkspaceScope = {},
 ): Promise<PipelineDefinition> {
   if (receipt.kind !== 'definition' && receipt.kind !== 'enablement')
     throw receiptMismatch();
+  // A legacy receipt without a verified checksum fails closed without rerunning.
+  if (receipt.checksum === undefined) throw receiptMismatch();
   const service = await host.load();
-  if (receipt.kind === 'enablement') await service.resumeEnablement(receipt);
-  const definition = await service.get(receipt.definitionId, {}, signal);
-  // A later write or enablement change leaves a different state than the
-  // one this key answered with.
+  if (receipt.kind === 'enablement') {
+    await service.resumeEnablement(receipt, signal, scope);
+  }
+  const definition = await service.get(receipt.definitionId, scope, signal);
+  // A later write, content edit, or enablement change leaves a different state
+  // than the one this key answered with.
   if (
     definition.revision !== receipt.revision ||
+    definition.checksum !== receipt.checksum ||
     (receipt.enabled !== undefined && definition.enabled !== receipt.enabled)
   )
     throw receiptMismatch();
@@ -859,6 +1536,7 @@ function definitionReceipt(
     kind: 'definition',
     definitionId: definition.definitionId,
     revision: definition.revision,
+    checksum: definition.checksum,
     enabled: definition.enabled,
     ...(sourceDefinitionId === undefined ? {} : { sourceDefinitionId }),
     ...(remoteVersion === undefined ? {} : { remoteVersion }),
@@ -1048,17 +1726,18 @@ function remoteClearIntent(
 export function createCorePipelineDefinitionHandlers(
   host: CorePipelineDefinitionHost,
 ): CorePipelineDefinitionHandlers {
-  const ledger = createReplayLedger(host.replays);
-  const replayUpsert = ledger.cache<PipelineDefinitionUpsertResult>(
-    'core.pipeline.definition.upsert',
-    {
-      receiptOf: ({ definition }) => definitionReceipt(definition),
-      restore: async (receipt, signal) => ({
-        definition: await restoreDefinition(host, receipt, signal),
-      }),
-      resumeOf: upsertResumeOf,
-    },
-  );
+  const ledger = createReplayLedger(host.replays, host.beforeAdmitWrite);
+  const replayUpsert = ledger.cache<
+    PipelineDefinitionUpsertResult,
+    { readonly scope: CanopyWorkspaceScope }
+  >('core.pipeline.definition.upsert', {
+    receiptOf: ({ definition }) => definitionReceipt(definition),
+    restore: async (receipt, signal, params) => ({
+      definition: await restoreDefinition(host, receipt, signal, params.scope),
+    }),
+    resumeOf: upsertResumeOf,
+    committedReceiptOf: upsertCommittedReceiptOf,
+  });
   const replayDelete = ledger.cache<PipelineDefinitionDeleteResult>(
     'core.pipeline.definition.delete',
     {
@@ -1073,41 +1752,52 @@ export function createCorePipelineDefinitionHandlers(
       },
     },
   );
-  const replayDuplicate = ledger.cache<PipelineDefinitionDuplicateResult>(
-    'core.pipeline.definition.duplicate',
-    {
-      receiptOf: ({ definition, sourceDefinitionId }) =>
-        definitionReceipt(definition, sourceDefinitionId),
-      restore: async (receipt, signal) => {
-        if (receipt.kind !== 'definition' || !receipt.sourceDefinitionId)
-          throw receiptMismatch();
-        return {
-          definition: await restoreDefinition(host, receipt, signal),
-          sourceDefinitionId: receipt.sourceDefinitionId,
-        };
-      },
+  const replayDuplicate = ledger.cache<
+    PipelineDefinitionDuplicateResult,
+    { readonly scope: CanopyWorkspaceScope }
+  >('core.pipeline.definition.duplicate', {
+    receiptOf: ({ definition, sourceDefinitionId }) =>
+      definitionReceipt(definition, sourceDefinitionId),
+    restore: async (receipt, signal, params) => {
+      if (receipt.kind !== 'definition' || !receipt.sourceDefinitionId)
+        throw receiptMismatch();
+      return {
+        definition: await restoreDefinition(
+          host,
+          receipt,
+          signal,
+          params.scope,
+        ),
+        sourceDefinitionId: receipt.sourceDefinitionId,
+      };
     },
-  );
-  const replayImport = ledger.cache<PipelineDefinitionImportResult>(
-    'core.pipeline.definition.import',
-    {
-      receiptOf: ({ definition, remoteDefinitionId, remoteVersion }) =>
-        definitionReceipt(definition, remoteDefinitionId, remoteVersion),
-      restore: async (receipt, signal) => {
-        if (
-          receipt.kind !== 'definition' ||
-          !receipt.sourceDefinitionId ||
-          receipt.remoteVersion === undefined
-        )
-          throw receiptMismatch();
-        return {
-          definition: await restoreDefinition(host, receipt, signal),
-          remoteDefinitionId: receipt.sourceDefinitionId,
-          remoteVersion: receipt.remoteVersion,
-        };
-      },
+  });
+  const replayImport = ledger.cache<
+    PipelineDefinitionImportResult,
+    { readonly targetScope: CanopyWorkspaceScope }
+  >('core.pipeline.definition.import', {
+    receiptOf: ({ definition, remoteDefinitionId, remoteVersion }) =>
+      definitionReceipt(definition, remoteDefinitionId, remoteVersion),
+    restore: async (receipt, signal, params) => {
+      if (
+        (receipt.kind !== 'definition' && receipt.kind !== 'enablement') ||
+        !receipt.sourceDefinitionId ||
+        receipt.remoteVersion === undefined
+      )
+        throw receiptMismatch();
+      return {
+        definition: await restoreDefinition(
+          host,
+          receipt,
+          signal,
+          params.targetScope,
+        ),
+        remoteDefinitionId: receipt.sourceDefinitionId,
+        remoteVersion: receipt.remoteVersion,
+      };
     },
-  );
+    resumeOf: importResumeOf,
+  });
   const replaySetEnabled = ledger.cache<PipelineDefinitionSetEnabledResult>(
     'core.pipeline.definition.setEnabled',
     {
@@ -1282,6 +1972,13 @@ export function createCorePipelineDefinitionHandlers(
           },
           remoteClearIntent(host, params),
         ),
+    },
+    replays: {
+      recordRecoveredReceipt: (input) => ledger.recordRecoveredReceipt(input),
+      unpinPromotedReceipt: (operation, key) =>
+        ledger.unpinPromotedReceipt(operation, key),
+      isReceiptStored: (operation, key) =>
+        ledger.isReceiptStored(operation, key),
     },
   };
 }
