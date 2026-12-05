@@ -30,6 +30,7 @@ import type {
   WorkerGitPullResult,
   WorkerGitPushParams,
 } from '@canopy/protocol/canopy-core';
+import { GitCheckoutCreationError } from '@canopy/core-runtime/node/git';
 import { daemonGitRequestExecution } from './daemon-git-environment';
 import {
   evaluateLocalRouteTarget,
@@ -41,8 +42,7 @@ import type {
   CallerLifetimeSender,
   ElectronDaemonCallerLifetime,
 } from './electron-daemon-caller-lifetime';
-import { remoteBridgeOfCaller } from './desktop-ipc-caller';
-import { LOCAL_DESKTOP_AUTHORITY_ID } from './desktop-runtime-identity';
+import { isDaemonRoutableWindowSender } from './daemon-routable-caller';
 import { daemonUnreachableReason } from './electron-daemon-connection';
 import type { ElectronDaemonClient } from './electron-daemon-host';
 import type { WorkerGitWriteDispatcher } from './worker-git-adapter';
@@ -57,7 +57,8 @@ export type DaemonGitWriteOperation =
   | 'worker.git.fetch'
   | 'worker.git.pull'
   | 'worker.git.push'
-  | 'worker.git.merge';
+  | 'worker.git.merge'
+  | 'worker.git.branch.create';
 
 /**
  * Per-platform production selection (CAN-4731). Windows waits on CAN-4732.
@@ -69,8 +70,10 @@ export type DaemonGitWriteOperation =
  * lifecycle callers delete in process until CAN-4098 moves them. Commit
  * stays in process: a routed failure carries no Git text (CAN-7113), which
  * the pre-commit failure hook hands to its action, and a cancel can't land
- * between the daemon's staging and commit. A routed branch create loses its
- * partial-failure state.
+ * between the daemon's staging and commit. Branch create is routed: its
+ * partial failure crosses as the typed worker.git.branch.creationIncomplete
+ * with the branch and whether it was created, so the desktop answers it as
+ * in process.
  */
 export const DAEMON_GIT_WRITE_PRODUCTION_SELECTION: Readonly<
   Record<ReadRoutePlatform, ReadonlySet<DaemonGitWriteOperation>>
@@ -82,6 +85,7 @@ export const DAEMON_GIT_WRITE_PRODUCTION_SELECTION: Readonly<
     'worker.git.pull',
     'worker.git.push',
     'worker.git.merge',
+    'worker.git.branch.create',
   ]),
   win32: new Set(),
   linux: new Set([
@@ -91,25 +95,11 @@ export const DAEMON_GIT_WRITE_PRODUCTION_SELECTION: Readonly<
     'worker.git.pull',
     'worker.git.push',
     'worker.git.merge',
+    'worker.git.branch.create',
   ]),
 };
 
 const NO_SELECTION: ReadonlySet<DaemonGitWriteOperation> = new Set();
-
-/**
- * Whether a merge comes from the requesting window itself: never a remote
- * device's bridge, an agent action or a renderer relay surface. A relay call
- * from the main window runs in process until CAN-8983.
- */
-function isWindowMergeCaller(caller: CanopyCallerDescriptor): boolean {
-  return (
-    caller.interfaceKind === 'desktop' &&
-    caller.authorityId === LOCAL_DESKTOP_AUTHORITY_ID &&
-    caller.clientInstanceId.startsWith('electron-web-contents:') &&
-    caller.principalId === 'local-desktop-user' &&
-    remoteBridgeOfCaller(caller) === null
-  );
-}
 
 const EXCLUDED_WORKSPACES = new Set([
   CODE_REVIEW_CHAT_PROJECT_ID,
@@ -196,6 +186,38 @@ function mayHaveCompleted(key: string | undefined): CanopyOperationError {
   });
 }
 
+/**
+ * A routed create's partial failure, the typed creationIncomplete with its
+ * state summary, as the in-process host error it stands for (CAN-4731), so
+ * worktree:create-branch answers it exactly as in process.
+ */
+function asCreationFailure(error: unknown): unknown {
+  const payload =
+    error instanceof CanopyClientError || error instanceof CanopyOperationError
+      ? error.payload
+      : null;
+  const details = payload?.details;
+  if (
+    payload?.code !== 'worker.git.branch.creationIncomplete' ||
+    details === null ||
+    typeof details !== 'object' ||
+    Array.isArray(details) ||
+    typeof details.branch !== 'string'
+  )
+    return error;
+  return new CanopyOperationError(
+    payload,
+    new GitCheckoutCreationError(
+      details.branch,
+      typeof details.branchExists === 'boolean'
+        ? details.branchExists
+        : undefined,
+      payload.message,
+      error,
+    ),
+  );
+}
+
 /** Constructing the route makes no daemon contact. */
 export function createDaemonGitWriteRoute(
   options: DaemonGitWriteRouteOptions,
@@ -212,7 +234,13 @@ export function createDaemonGitWriteRoute(
   return {
     async run(operation, scope, caller, request, send, direct) {
       if (!request || !selectable.has(operation)) return direct();
-      if (operation === 'worker.git.merge' && !isWindowMergeCaller(caller))
+      // A write routes only for the window that sent it (CAN-8983): never a
+      // bridge, an agent action or a renderer relay surface.
+      if (
+        (operation === 'worker.git.merge' ||
+          operation === 'worker.git.branch.create') &&
+        !isDaemonRoutableWindowSender(caller, request.sender.id)
+      )
         return direct();
       const target = evaluateLocalRouteTarget({
         shape: 'repository',
@@ -439,9 +467,24 @@ export class RoutedGitWriteDispatcher implements DesktopGitWriteDispatcher {
         );
       }
       case 'worker.git.branch.create': {
-        // Never routed: see DAEMON_GIT_WRITE_PRODUCTION_SELECTION.
         const [name, params, options] = args;
-        return direct.instruction(name, params, options);
+        return route.run(
+          name,
+          params.scope,
+          options.caller,
+          request,
+          (client, scope, signal) =>
+            client
+              .instruction(
+                'worker.git.branch.create',
+                { ...params, scope },
+                call(options, signal),
+              )
+              .catch((error: unknown) => {
+                throw asCreationFailure(error);
+              }),
+          () => direct.instruction(name, params, options),
+        );
       }
       case 'worker.git.branch.rename': {
         const [name, params, options] = args;

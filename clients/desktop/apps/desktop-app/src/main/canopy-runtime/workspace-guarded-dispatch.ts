@@ -359,7 +359,7 @@ export function projectedWorkspaceGuardedCommands(
     },
     setWorktreeHooksPaused(request) {
       const run = (): Promise<WorktreeHooksSetPausedOutcome> =>
-        setWorktreeHooksPaused(request);
+        setWorktreeHooksPaused(request, undefined, caller);
       const idempotencyKey = randomUUID();
       const params = CoreWorktreeHooksSetPausedParamsSchema.safeParse({
         workspaceId: request.workspaceId,

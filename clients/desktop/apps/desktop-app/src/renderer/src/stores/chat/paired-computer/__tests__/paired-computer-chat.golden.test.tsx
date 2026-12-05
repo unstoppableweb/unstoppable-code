@@ -23623,22 +23623,34 @@ describe("Opening a paired computer's task in the main window (CAN-8042)", () =>
             unsavedQueuedEditShown(useChatStore.getState(), edit),
         );
 
-    it("keeps no draft for a paired row's next editor when the editor closes for a tab switch, keeps one once the row has left, and forgets it on unpairing", async () => {
+    it("keeps a paired row's draft for its next editor when the editor closes for a tab switch, shows it once the row leaves, and forgets it on unpairing", async () => {
       const { key } = await openPairedQueue(() => undefined);
       await useChatStore.getState().setEditingQueuedMessage(0, target);
       const openedIn = { worktreeKey: key, chatId: target.chatId };
       const row =
         useChatStore.getState().worktreeChats[key]?.tabs[0]?.queuedMessages[0];
       if (!row) throw new Error('No queued row.');
-      // A tab switch closes the editor; the row is still queued. A paired
-      // row's next editor doesn't resume it yet (CAN-9091), so nothing is
-      // kept.
+      // A tab switch closes the editor; the row is still queued. Its draft,
+      // file references included, waits for the row's next editor, out of
+      // the recovery card (CAN-9091).
       useChatStore
         .getState()
         .keepQueuedEditIfRowLeft(openedIn, row, 'notes.md typed', [notePill]);
-      expect(useChatStore.getState().unsavedQueuedEdits).toEqual([]);
-      // That computer cancels the row while its editor is open: the editor
-      // closes on the typed text, which the card shows.
+      expect(useChatStore.getState().unsavedQueuedEdits).toEqual([
+        expect.objectContaining({
+          text: 'notes.md typed',
+          resumable: true,
+          fileReferences: [notePill],
+        }),
+      ]);
+      expect(shownEdits(key)).toEqual([]);
+      expect(queuedEditStart(useChatStore.getState(), openedIn, row)).toEqual(
+        expect.objectContaining({
+          text: 'notes.md typed',
+          fileReferences: [notePill],
+        }),
+      );
+      // That computer cancels the row: the card shows the draft.
       useChatStore.setState((state) => {
         const chats = state.worktreeChats[key];
         if (!chats) return state;
@@ -23652,9 +23664,6 @@ describe("Opening a paired computer's task in the main window (CAN-8042)", () =>
           },
         };
       });
-      useChatStore
-        .getState()
-        .keepQueuedEditIfRowLeft(openedIn, row, 'notes.md typed', [notePill]);
       expect(shownEdits(key)).toEqual([
         expect.objectContaining({ text: 'notes.md typed' }),
       ]);
@@ -23663,6 +23672,49 @@ describe("Opening a paired computer's task in the main window (CAN-8042)", () =>
         state: { ...pairedWithMac, hosts: [] },
       });
       expect(useChatStore.getState().unsavedQueuedEdits).toEqual([]);
+    });
+
+    it("forgets a paired row's kept draft when One Window turns off, and never resumes one under an ended pairing", async () => {
+      const { key } = await openPairedQueue(() => undefined);
+      await useChatStore.getState().setEditingQueuedMessage(0, target);
+      const openedIn = { worktreeKey: key, chatId: target.chatId };
+      const row =
+        useChatStore.getState().worktreeChats[key]?.tabs[0]?.queuedMessages[0];
+      if (!row) throw new Error('No queued row.');
+      const local = {
+        worktreeKey: 'proj-local/wt-local',
+        chatId: 'chat-1',
+        id: 'q-b',
+        text: 'local draft',
+        resumable: true as const,
+      };
+      try {
+        useChatStore
+          .getState()
+          .keepQueuedEditIfRowLeft(openedIn, row, 'typed before');
+        useChatStore.setState((state) => ({
+          unsavedQueuedEdits: [...state.unsavedQueuedEdits, local],
+        }));
+        expect(useChatStore.getState().unsavedQueuedEdits).toHaveLength(2);
+        // The paired edit ends with One Window: its draft goes, and this
+        // computer's own chat keeps its draft.
+        await setOneWindowSwitchForTest(false, currentPairedComputersApi);
+        expect(useChatStore.getState().unsavedQueuedEdits).toEqual([local]);
+        // A draft of that edit that still turns up never resumes: the
+        // pairing it was typed under has ended.
+        const late = {
+          ...local,
+          worktreeKey: key,
+          chatId: target.chatId,
+          id: 'q-1',
+        };
+        useChatStore.setState({ unsavedQueuedEdits: [late] });
+        expect(
+          queuedEditStart(useChatStore.getState(), openedIn, row).resumed,
+        ).toBeUndefined();
+      } finally {
+        useChatStore.setState({ unsavedQueuedEdits: [] });
+      }
     });
 
     it("keeps a local row's draft for its next editor when the editor closes for a tab switch", async () => {
@@ -23932,126 +23984,134 @@ describe("Opening a paired computer's task in the main window (CAN-8042)", () =>
       ]);
     });
 
-    it("keeps a newer edit's text when an earlier save of its row times out", async () => {
-      const commands: Array<{
-        readonly type?: string;
-        readonly locked?: boolean;
-        readonly acquisitionId?: string;
-      }> = [];
-      let timeOutSave: (error: unknown) => void = () => undefined;
-      const fake = makeFakePairedComputersApi({
-        initialState: WITH_QUEUE_EDIT,
-        onInvoke: (_deviceId, channel, args) => {
-          if (channel === 'chat:get-state') return makeWireSnapshot();
-          if (channel === 'model-registry:get') return REMOTE_MODEL_SNAPSHOT;
-          if (channel === 'approval:pending-requests') return [];
-          if (channel === 'approval:resolved-default') return 'ask';
-          if (channel === 'chat:command') {
-            const envelope = args[0] as {
-              readonly commandId: string;
-              readonly command: (typeof commands)[number];
-            };
-            commands.push(envelope.command);
-            // The first save's answer is late.
-            if (envelope.command.type === 'chat.edit_queued_message')
-              return new Promise((_resolve, reject) => {
-                timeOutSave = reject;
-              });
-            return {
-              commandId: envelope.commandId,
-              revision: 2,
-              outcome: 'applied',
-            };
-          }
-          return undefined;
-        },
-      });
-      await setOneWindowSwitchForTest(true, fake.api);
-      guardLocalBridge(hostBridge);
-      await resetAccountBaseline();
-      publishPairedComputerConnectionState(MAC, WITH_QUEUE_EDIT);
-      useChatStore.getState().openPairedChat(scope.projectId, scope.worktreeId);
-      const key = `${scope.projectId}/${scope.worktreeId}`;
-      await settle(
-        () => useChatStore.getState().worktreeChats[key] !== undefined,
-      );
-      const row = {
-        id: 'r-1',
-        text: 'First',
-        hostQueueEntryId: 'q-1',
-        hostQueueRevision: 3,
-      };
-      const showRows = (rows: readonly (typeof row)[]): void =>
-        useChatStore.setState((state) => {
-          const chats = state.worktreeChats[key];
-          if (!chats) return state;
-          return {
-            worktreeChats: {
-              ...state.worktreeChats,
-              [key]: {
-                ...chats,
-                tabs: chats.tabs.map((tab) => ({
-                  ...tab,
-                  queuedMessages: [...rows],
-                })),
-              },
-            },
-          };
+    it.each(['the row leaves the queue', 'a tab switch closes the editor'])(
+      "keeps a newer edit's text when an earlier save of its row times out, after %s",
+      async (route) => {
+        const commands: Array<{
+          readonly type?: string;
+          readonly locked?: boolean;
+          readonly acquisitionId?: string;
+        }> = [];
+        let timeOutSave: (error: unknown) => void = () => undefined;
+        const fake = makeFakePairedComputersApi({
+          initialState: WITH_QUEUE_EDIT,
+          onInvoke: (_deviceId, channel, args) => {
+            if (channel === 'chat:get-state') return makeWireSnapshot();
+            if (channel === 'model-registry:get') return REMOTE_MODEL_SNAPSHOT;
+            if (channel === 'approval:pending-requests') return [];
+            if (channel === 'approval:resolved-default') return 'ask';
+            if (channel === 'chat:command') {
+              const envelope = args[0] as {
+                readonly commandId: string;
+                readonly command: (typeof commands)[number];
+              };
+              commands.push(envelope.command);
+              // The first save's answer is late.
+              if (envelope.command.type === 'chat.edit_queued_message')
+                return new Promise((_resolve, reject) => {
+                  timeOutSave = reject;
+                });
+              return {
+                commandId: envelope.commandId,
+                revision: 2,
+                outcome: 'applied',
+              };
+            }
+            return undefined;
+          },
         });
-      showRows([row]);
-      try {
-        // 1. A save goes out; that computer publishes the row unheld before
-        //    it answers.
-        await useChatStore.getState().setEditingQueuedMessage(0, target);
+        await setOneWindowSwitchForTest(true, fake.api);
+        guardLocalBridge(hostBridge);
+        await resetAccountBaseline();
+        publishPairedComputerConnectionState(MAC, WITH_QUEUE_EDIT);
         useChatStore
           .getState()
-          .saveEditedQueuedMessage(
-            0,
-            'First save',
-            [],
-            [],
-            undefined,
-            'typed',
-            undefined,
-            target,
-          );
-        await settle(() => commands.length === 2);
-        // 2. A second edit opens on the row and is typed into.
-        await useChatStore.getState().setEditingQueuedMessage(0, target);
-        await settle(() => commands.length === 3);
-        // 3. That computer removes the row while the editor is open: the
-        //    editor closes on its text, which the card keeps.
-        showRows([]);
-        useChatStore
-          .getState()
-          .keepQueuedEditIfRowLeft(
-            { worktreeKey: key, chatId: target.chatId },
-            row,
-            'Second edit',
-          );
-        expect(useChatStore.getState().unsavedQueuedEdits).toEqual([
-          expect.objectContaining({ text: 'Second edit' }),
-        ]);
-        // 4. The first save times out: it releases its own hold, and the card
-        //    keeps the newer text.
-        timeOutSave(pairedCallTimedOut());
-        await settle(() => commands.length === 4);
-        expect(commands[3]).toEqual(
-          expect.objectContaining({
-            locked: false,
-            acquisitionId: commands[0]?.acquisitionId,
-          }),
+          .openPairedChat(scope.projectId, scope.worktreeId);
+        const key = `${scope.projectId}/${scope.worktreeId}`;
+        await settle(
+          () => useChatStore.getState().worktreeChats[key] !== undefined,
         );
-        expect(useChatStore.getState().unsavedQueuedEdits).toEqual([
-          expect.not.objectContaining({ unconfirmed: true }),
-        ]);
-        expect(useChatStore.getState().unsavedQueuedEdits).toEqual([
-          expect.objectContaining({ text: 'Second edit' }),
-        ]);
-      } finally {
-        useChatStore.setState({ unsavedQueuedEdits: [] });
-      }
-    });
+        const row = {
+          id: 'r-1',
+          text: 'First',
+          hostQueueEntryId: 'q-1',
+          hostQueueRevision: 3,
+        };
+        const showRows = (rows: readonly (typeof row)[]): void =>
+          useChatStore.setState((state) => {
+            const chats = state.worktreeChats[key];
+            if (!chats) return state;
+            return {
+              worktreeChats: {
+                ...state.worktreeChats,
+                [key]: {
+                  ...chats,
+                  tabs: chats.tabs.map((tab) => ({
+                    ...tab,
+                    queuedMessages: [...rows],
+                  })),
+                },
+              },
+            };
+          });
+        showRows([row]);
+        try {
+          // 1. A save goes out; that computer publishes the row unheld before
+          //    it answers.
+          await useChatStore.getState().setEditingQueuedMessage(0, target);
+          useChatStore
+            .getState()
+            .saveEditedQueuedMessage(
+              0,
+              'First save',
+              [],
+              [],
+              undefined,
+              'typed',
+              undefined,
+              target,
+            );
+          await settle(() => commands.length === 2);
+          // 2. A second edit opens on the row and is typed into.
+          await useChatStore.getState().setEditingQueuedMessage(0, target);
+          await settle(() => commands.length === 3);
+          // 3. The editor closes on its text: that computer removes the row,
+          //    and the card keeps it, or a tab switch keeps it for the row's
+          //    next editor (CAN-9091).
+          const openedIn = { worktreeKey: key, chatId: target.chatId };
+          if (route === 'the row leaves the queue') showRows([]);
+          useChatStore
+            .getState()
+            .keepQueuedEditIfRowLeft(openedIn, row, 'Second edit');
+          expect(useChatStore.getState().unsavedQueuedEdits).toEqual([
+            expect.objectContaining({ text: 'Second edit' }),
+          ]);
+          // 4. The first save times out: it releases its own hold, and the card
+          //    keeps the newer text.
+          timeOutSave(pairedCallTimedOut());
+          await settle(() => commands.length === 4);
+          expect(commands[3]).toEqual(
+            expect.objectContaining({
+              locked: false,
+              acquisitionId: commands[0]?.acquisitionId,
+            }),
+          );
+          expect(useChatStore.getState().unsavedQueuedEdits).toEqual([
+            expect.not.objectContaining({ unconfirmed: true }),
+          ]);
+          expect(useChatStore.getState().unsavedQueuedEdits).toEqual([
+            expect.objectContaining({ text: 'Second edit' }),
+          ]);
+          // After a tab switch, the row's next editor opens on it.
+          if (route === 'a tab switch closes the editor')
+            expect(
+              queuedEditStart(useChatStore.getState(), openedIn, row).text,
+            ).toBe('Second edit');
+        } finally {
+          useChatStore.setState({ unsavedQueuedEdits: [] });
+        }
+      },
+    );
   });
 
   describe("a paired chat's delivery list (CAN-8532)", () => {

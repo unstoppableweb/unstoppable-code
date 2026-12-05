@@ -39,6 +39,7 @@ import {
   type NativeSecretProtectionOwner,
 } from '@canopy/core-platform';
 import {
+  CanopyOperationError,
   createSupervisedLocalWorker,
   DESKTOP_DISPATCH_TAG_PRINCIPAL,
   type CanopyDispatcher,
@@ -124,6 +125,10 @@ import {
   type W5HostedMetadataModuleOptions,
   W5_HOSTED_METADATA_OPERATIONS,
 } from '@canopy/core-runtime/node/w5/workspace-metadata/module';
+import {
+  createW5HostedHookPauseModule,
+  W5_HOSTED_HOOK_PAUSE_OPERATIONS,
+} from '@canopy/core-runtime/node/w5/workspace-metadata/hook-pause-module';
 import {
   createCanopyStartupClaimPort,
   type CanopyStartupClaimPort,
@@ -343,6 +348,8 @@ function connectionCaller(
   cloudAccountGrants: Readonly<CanopyCallerDescriptor['grants']>,
   /** Where the rows make this daemon the preferences writer (CAN-8106). */
   preferenceGrants: Readonly<CanopyCallerDescriptor['grants']>,
+  /** Where the W5 host serves the worktree hook pause (CAN-8885). */
+  hookPauseGrants: Readonly<CanopyCallerDescriptor['grants']>,
 ): CanopyCallerDescriptor {
   return {
     principalId: 'local-user',
@@ -369,6 +376,10 @@ function connectionCaller(
       // desktop-only rule holds: the bridge, Portal, the CLI and renderer
       // windows get none. The worktree lifecycle stays ungranted (CAN-7197).
       ...(peer && window === null ? [WORKER_GIT_GRANTS.write] : []),
+      // CAN-8885: the worktree hook pause, past the same mutation fence, only
+      // for the launching desktop's proven peer. The instruction guard keeps
+      // the grant to DAEMON_PEER_WORKTREE_WRITE_OPERATIONS.
+      ...(peer && window === null ? hookPauseGrants : []),
       // Detected-plan list reads, served from this root's files.
       ...CORE_PLAN_DETECTED_CALLER_GRANTS,
       // CAN-4109: pull request get, list and mergeQueue.get, read from GitHub
@@ -432,6 +443,62 @@ export function daemonDispatchTagPrincipal(
     : undefined;
 }
 
+/** The worktree writes the launching desktop's peer may send (CAN-8885). */
+export const DAEMON_PEER_WORKTREE_WRITE_OPERATIONS: readonly string[] =
+  W5_HOSTED_HOOK_PAUSE_OPERATIONS;
+const DAEMON_HOOK_PAUSE_CALLER_GRANTS: Readonly<
+  CanopyCallerDescriptor['grants']
+> = ['core.worktree.write'];
+
+/** Startup composed `core.worktree.*` writes the peer allow-list omits. */
+export class DaemonWorktreeWriteAllowListError extends Error {
+  override readonly name = 'DaemonWorktreeWriteAllowListError';
+
+  constructor(readonly operations: readonly string[]) {
+    super(
+      `The daemon composes worktree writes outside the peer allow-list: ${operations.join(', ')}`,
+    );
+  }
+}
+
+/**
+ * The graph guards only forwarded worker instructions, so a core-plane
+ * `core.worktree.*` instruction would hold the peer's `core.worktree.write`
+ * unguarded: startup refuses any the allow-list does not name (CAN-8885).
+ * This fails closed on purpose, so a new one joins the allow-list in the PR
+ * that composes it.
+ */
+export function assertWorktreeWritesAllowListed(
+  operations: readonly { readonly name: string; readonly kind: string }[],
+): void {
+  const unlisted = operations
+    .filter(
+      ({ name, kind }) =>
+        kind === 'instruction' &&
+        name.startsWith('core.worktree.') &&
+        !DAEMON_PEER_WORKTREE_WRITE_OPERATIONS.includes(name),
+    )
+    .map(({ name }) => name);
+  if (unlisted.length > 0)
+    throw new DaemonWorktreeWriteAllowListError(unlisted);
+}
+
+/**
+ * Every `core.worktree.*` instruction is a write, so a future one is refused
+ * by default: `core.worktree.write` reaches only the allow-listed ones.
+ */
+export function refuseUnlistedWorktreeWrite(operation: string): void {
+  if (
+    operation.startsWith('core.worktree.') &&
+    !DAEMON_PEER_WORKTREE_WRITE_OPERATIONS.includes(operation)
+  )
+    throw new CanopyOperationError({
+      kind: 'permission_denied',
+      message: 'This worktree change is unavailable on this host.',
+      retry: { kind: 'never' },
+    });
+}
+
 function w5Grants(
   w5: DaemonW5Host | undefined,
 ): Readonly<CanopyCallerDescriptor['grants']> {
@@ -470,6 +537,8 @@ function daemonW5Modules(
   git: GitRepositoryReader,
   os: PlatformOperatingSystem,
   authorityId: string,
+  /** The core's instruction guard; the hook pause runs it itself (CAN-8885). */
+  guard: RuntimeInstructionGuard,
   onUpdateScripts?: W5HostedMetadataModuleOptions['onUpdateScripts'],
 ): RuntimeModule[] {
   const { events } = w5;
@@ -502,6 +571,12 @@ function daemonW5Modules(
                   () => true,
                   () => false,
                 ),
+          }),
+          createW5HostedHookPauseModule({
+            host: events.port(),
+            getReceiptStore: w5.getReceiptStore,
+            pathFlavor: os === 'win32' ? 'win32' : 'posix',
+            guard,
           }),
           createCoreWorkspaceReadModule({
             events,
@@ -1214,6 +1289,7 @@ async function startOwnedDaemon(
       context,
     ) => {
       windowAdmission.instructionGuard(operation, params, context);
+      refuseUnlistedWorktreeWrite(operation);
       return mutationFenceGuard(operation, params, context);
     };
     checkStartup();
@@ -1782,6 +1858,7 @@ async function startOwnedDaemon(
               inputs.git,
               os,
               authorityId,
+              instructionGuard,
               receiveHostedUpdateScripts,
             ),
           },
@@ -1961,6 +2038,7 @@ async function startOwnedDaemon(
       cloudAccountModule
         ? ['core.integration.read', CLOUD_ACCOUNT_TRUSTED_CONNECTION_GRANT]
         : [];
+    assertWorktreeWritesAllowListed(runtime.operations);
     const controlPlane = serveCanopyDaemonControlPlane({
       binding: publication,
       dispatcher: runtime.dispatcher,
@@ -1988,6 +2066,7 @@ async function startOwnedDaemon(
           pipelineDefinitions ? CORE_PIPELINE_DEFINITION_CALLER_GRANTS : [],
           cloudAccountGrants,
           preferenceDocument ? DAEMON_PREFERENCE_CALLER_GRANTS : [],
+          w5?.events ? DAEMON_HOOK_PAUSE_CALLER_GRANTS : [],
         );
         return identity.window
           ? windowConnectionCaller(caller, identity.window)
@@ -2030,6 +2109,7 @@ async function startOwnedDaemon(
             name === 'core.script.definition.delete' ||
             W5_RECORD_PORT_OPERATIONS.includes(name) ||
             W5_HOSTED_METADATA_OPERATIONS.includes(name) ||
+            W5_HOSTED_HOOK_PAUSE_OPERATIONS.includes(name) ||
             CORE_WORKSPACE_READ_OPERATIONS.includes(name) ||
             CORE_OPERATION_OPERATIONS.includes(name) ||
             // CAN-4730 E2-G: each fence set belongs to its publishing lease.
@@ -2051,6 +2131,7 @@ async function startOwnedDaemon(
         .filter(
           ({ name }) =>
             W5_HOSTED_METADATA_OPERATIONS.includes(name) ||
+            W5_HOSTED_HOOK_PAUSE_OPERATIONS.includes(name) ||
             name === 'core.script.definition.upsert' ||
             name === 'core.script.definition.delete' ||
             Object.prototype.hasOwnProperty.call(

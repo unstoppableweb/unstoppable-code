@@ -1,4 +1,7 @@
-import { readSessionResumeFailure } from '@canopy/protocol/session-recovery';
+import {
+  readAntigravityVerification,
+  readSessionResumeFailure,
+} from '@canopy/protocol/session-recovery';
 import {
   CHILD_TOOLS_ENDED_EVENT_TYPE,
   indexCodexAgentCallBlocks,
@@ -3431,8 +3434,11 @@ function handleClaudeErrorEvent(
   const sessionResumeFailure = readSessionResumeFailure(
     data.canopy_session_recovery,
   );
+  const antigravityVerification = readAntigravityVerification(
+    data.canopy_antigravity_verification,
+  );
   const failureMessageId =
-    providerErrorDetails || sessionResumeFailure
+    providerErrorDetails || sessionResumeFailure || antigravityVerification
       ? deriveRuntimeChatMessageId(data)
       : undefined;
   const messages = closeOpenToolUseBlocks(
@@ -3456,18 +3462,16 @@ function handleClaudeErrorEvent(
                 : ensureUniqueMessageId(messages, failureMessageId),
             role: 'system',
             blocks: [
-              providerErrorDetails !== undefined
-                ? {
-                    type: 'text',
-                    text: error,
-                    providerErrorDetails,
-                    sessionResumeFailure,
-                  }
-                : {
-                    type: 'text',
-                    text: `Error: ${displayError}`,
-                    sessionResumeFailure,
-                  },
+              {
+                type: 'text',
+                text:
+                  providerErrorDetails || antigravityVerification
+                    ? error
+                    : `Error: ${displayError}`,
+                ...(providerErrorDetails ? { providerErrorDetails } : {}),
+                ...(antigravityVerification ? { antigravityVerification } : {}),
+                sessionResumeFailure,
+              },
             ],
             timestamp: options.now,
           },

@@ -9,7 +9,10 @@ import {
   connectCanopyClient,
   createDaemonOwnerCredential,
 } from '@canopy/core-client/node';
-import { createCanopyOwnerProof } from '@canopy/core-transport';
+import {
+  createCanopyDesktopPeerProof,
+  createCanopyOwnerProof,
+} from '@canopy/core-transport';
 import {
   CANOPY_RUNTIME_QUERY_DEFINITIONS,
   createCanopyDispatcher,
@@ -160,6 +163,7 @@ async function controlPlane(options: {
 async function client(
   path: string,
   ownerProof?: (connectionId: string) => string,
+  desktopPeerProof?: (connectionId: string) => string,
 ): Promise<
   CanopyClient<
     typeof CANOPY_RUNTIME_QUERY_DEFINITIONS,
@@ -172,6 +176,7 @@ async function client(
     clientVersion: '0',
     definitions: DEFINITIONS,
     ...(ownerProof && { ownerProof }),
+    ...(desktopPeerProof && { desktopPeerProof }),
   });
   teardown.push(() => connected.close());
   return connected;
@@ -248,6 +253,33 @@ posix('daemon owner handover over a socket (CAN-6986)', () => {
         createCanopyOwnerProof(secret, id, AUTH.dataRootHash),
       ),
     ).rejects.toMatchObject({ payload: { kind: 'unauthenticated' } });
+  });
+
+  it("after a takeover, only the new owner's secret proves the launching desktop's peer (CAN-8885)", async () => {
+    const { subject, secret } = handover(DEAD_OWNER, running);
+    const daemon = await controlPlane({
+      handover: subject,
+      socketPeer: () => ({ uid: UID, pid: process.pid }),
+    });
+    const next = randomBytes(32);
+    const reopened = await client(daemon.path);
+    expect(
+      await reopened.instruction('core.runtime.claimOwner', {
+        secret: next.toString('hex'),
+      }),
+    ).toEqual({ ownerGeneration: 1 });
+    const peerOf = async (ownerSecret: Buffer): Promise<boolean> => {
+      const before = daemon.identities.length;
+      const connected = await client(daemon.path, undefined, (id) =>
+        createCanopyDesktopPeerProof(ownerSecret, id, AUTH.dataRootHash),
+      );
+      await connected.query('core.runtime.health.get', {});
+      return daemon.identities.slice(before).some((identity) => identity.peer);
+    };
+    // The daemon grants the worktree hook pause only to a proven peer, so the
+    // old desktop's sessions lose it and the new owner's gain it.
+    expect(await peerOf(next)).toBe(true);
+    expect(await peerOf(secret)).toBe(false);
   });
 
   it('a live owner keeps its session and its secret', async () => {

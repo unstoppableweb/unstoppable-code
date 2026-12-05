@@ -3,6 +3,7 @@ import {
   type AccountProxyQuotaWait,
 } from '../account-proxy/quota-wait';
 import {
+  getChatHarnessOptions,
   getExecutionHarnessForModel,
   getModelSource,
   type ChatModel,
@@ -179,6 +180,26 @@ export async function resolveHelperWorkOwner(
 }
 
 /**
+ * The harness a substituted gateway model runs on: the requested model's,
+ * when the substitute can run there. Callers choose their Claude or Codex
+ * generator from the requested model, so a gateway model whose recommended
+ * harness is the other one must run where that generator expects it. This
+ * covers both swaps above: the Personal gateway and an enforced
+ * organization gateway.
+ */
+function substituteHarness(
+  requestedModel: ChatModel | undefined,
+  model: ChatModel,
+): ModelHarness | undefined {
+  if (!requestedModel || requestedModel === model) return undefined;
+  const requested = getExecutionHarnessForModel(requestedModel);
+  return (requested === 'claude' || requested === 'codex') &&
+    getChatHarnessOptions(model).includes(requested)
+    ? requested
+    : undefined;
+}
+
+/**
  * Resolve the effective invocation (provider + model + env/config overrides)
  * for a background helper task, layering AI Credits routing on top of the
  * existing Ollama / E2E-mock resolution. Helpers usually pass no routing state,
@@ -239,7 +260,12 @@ export async function resolveHelperInvocation(
       };
     };
   const source = model ? getModelSource(model) : 'claude-managed';
-  const harness = model ? getExecutionHarnessForModel(model) : 'claude';
+  const harness = model
+    ? getExecutionHarnessForModel(
+        model,
+        substituteHarness(requestedModel, model),
+      )
+    : 'claude';
   if (harness === 'cursor')
     throw new Error('Cursor is not available for background helpers.');
   if (harness === 'antigravity')

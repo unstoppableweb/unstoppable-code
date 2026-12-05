@@ -35,6 +35,18 @@ import {
   createWorkspaceManifestRepository,
   type WorkspaceManifestRead,
 } from '../workspace-manifest-repository';
+import {
+  createWorktreeListRepository,
+  type W5WorktreeListReadRow,
+  type WorktreeListRead,
+} from '../worktree-list-repository';
+import { decodeW5WorktreeHooksPausedOutcome } from '../worktree-outcome';
+import {
+  createWorktreeHookPauseCommand,
+  type WorktreeHookPauseListEditor,
+  type WorktreeHookPauseResult,
+  type WorktreeHooksSetPausedRequest,
+} from './hook-pause';
 import { createW5DaemonManifestEditor } from './manifest-edit';
 import {
   WORKSPACE_MANIFEST_KEYS,
@@ -170,6 +182,34 @@ export interface W5DaemonMetadataCommands {
     typeof createWorkspacePrivateMemoryCommand
   >;
   readonly repositories: WorkspaceRepositoryCommands;
+  readonly setWorktreeHooksPaused: (
+    request: WorktreeHooksSetPausedRequest,
+  ) => Promise<WorktreeHookPauseResult<W5HookPauseRow>>;
+}
+
+/** A worktree list row as the hook pause command reads and writes it. */
+export type W5HookPauseRow = W5WorktreeListReadRow & {
+  pausedHookKeys?: string[];
+};
+
+/*
+ * `pausedHookKeys` is known so a cleared set stays cleared: a list write
+ * merges back every field of the old row that is not known.
+ */
+const HOOK_PAUSE_ROW_FIELDS: ReadonlySet<string> = new Set(['pausedHookKeys']);
+
+function hookPauseListRead(read: WorktreeListRead<W5HookPauseRow>): {
+  authority: string;
+  unserved?: { message: string };
+} {
+  if (read.authority === 'ok')
+    return { authority: read.complete ? 'ok' : 'partial' };
+  if (read.authority === 'unreadable' && read.error)
+    return {
+      authority: 'unreadable',
+      unserved: { message: read.error.message },
+    };
+  return { authority: read.authority };
 }
 
 /** One wire call's admission and result hooks (W7a). */
@@ -315,6 +355,23 @@ export function createW5DaemonMetadataBinding(
     return taken;
   }
 
+  const hookPauseList = createWorktreeListRepository<W5HookPauseRow>({
+    store,
+    filePath: paths.worktreeList,
+    storage: storage.worktreeList,
+    knownRowFields: HOOK_PAUSE_ROW_FIELDS,
+    readRow: (row) => row,
+  });
+  const hookPauseEditor: WorktreeHookPauseListEditor<W5HookPauseRow> = {
+    async edit(workspaceId, update): Promise<void> {
+      const previous = await hookPauseList.read(workspaceId);
+      const rows = previous.authority === 'ok' ? previous.worktrees : [];
+      const next = update(rows, hookPauseListRead(previous));
+      if (next === rows || previous.authority !== 'ok') return;
+      await hookPauseList.replace(workspaceId, next, previous);
+    },
+  };
+
   return {
     root,
     store,
@@ -385,6 +442,20 @@ export function createW5DaemonMetadataBinding(
                   },
                 }
               : parameters,
+        }),
+        setWorktreeHooksPaused: createWorktreeHookPauseCommand<W5HookPauseRow>({
+          ...commandHost(principalId, call),
+          worktrees: hookPauseEditor,
+          isWritableScope: (workspaceId) =>
+            workspaceId !== W5_SHARED_CONTAINER_VIEWER_WORKSPACE_ID,
+          readOnlyScopeMessage: READ_ONLY_SCOPE_MESSAGE,
+          outcomeRow: (row) =>
+            decodeW5WorktreeHooksPausedOutcome({
+              worktree: { ...row, id: row.uuid },
+              pausedHookKeys: [],
+              changed: false,
+            }).worktree,
+          decode: decodeW5WorktreeHooksPausedOutcome,
         }),
       };
     },

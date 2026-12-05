@@ -81,7 +81,7 @@ import {
   getWorktreeDiscoveryFilePath,
 } from './paths';
 import { scheduleDesktopStructureChanged } from '../services/desktop-structure-signal';
-import { publishWorktreeListWrite } from './worktree-lifecycle-signals';
+import { runWorktreeListAfterWriteEffects } from './worktree-list-after-write-effects';
 import { desktopW5FileStore } from './w5-commit-log-file-store';
 import {
   W5AuthorityUnreachableError,
@@ -671,26 +671,20 @@ async function writeAdmittedWorktreesFile(
     // Every durable worktree-list mutation (create/archive/update/reorder,
     // desktop- or portal-initiated) funnels through this writer, so this is the
     // one shared point that keeps a connected portal session current (CAN-1304).
-    try {
-      await options?.afterWrite?.();
-      publishSidebarItemGroupsChanged(workspaceId);
-    } finally {
-      scheduleDesktopStructureChanged(
-        'structural.workspace-persistence.worktrees',
-      );
-      publishWorktreeListWrite(
-        previous.authority === 'ok'
-          ? previous.worktrees.map((row) => ({
-              id: row.uuid,
-              setupPhase: row.setupPhase,
-            }))
-          : [],
-        worktrees.map((row) => ({
-          id: row.uuid,
-          setupPhase: row.setupPhase,
-        })),
-      );
-    }
+    await runWorktreeListAfterWriteEffects(
+      workspaceId,
+      previous.authority === 'ok'
+        ? previous.worktrees.map((row) => ({
+            id: row.uuid,
+            setupPhase: row.setupPhase,
+          }))
+        : [],
+      worktrees.map((row) => ({
+        id: row.uuid,
+        setupPhase: row.setupPhase,
+      })),
+      options?.afterWrite,
+    );
   });
   // Return the identity that this write actually recorded, including initial
   // replicas. No second disk read or raw replica JSON reaches compatibility callers.

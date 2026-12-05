@@ -1,3 +1,5 @@
+import type { SessionGrant } from '../transport/session-manager';
+
 /**
  * Host-only provenance stays on this computer (CAN-8335): which inputs,
  * answers and turns another computer drove decides this computer's
@@ -109,7 +111,12 @@ function childPosition(
   }
 }
 
-function strip(value: unknown, depth: number, position: Position): unknown {
+function strip(
+  value: unknown,
+  depth: number,
+  position: Position,
+  includeVerificationLink: boolean,
+): unknown {
   if (depth > MAX_DEPTH) return value;
   // Binary payloads (a document preview, say) carry no chat records.
   if (value instanceof ArrayBuffer || ArrayBuffer.isView(value)) return value;
@@ -117,7 +124,12 @@ function strip(value: unknown, depth: number, position: Position): unknown {
     const itemPosition = ITEM_POSITION[position] ?? 'other';
     let changed = false;
     const items = value.map((item) => {
-      const next = strip(item, depth + 1, itemPosition);
+      const next = strip(
+        item,
+        depth + 1,
+        itemPosition,
+        includeVerificationLink,
+      );
       if (next !== item) changed = true;
       return next;
     });
@@ -132,9 +144,27 @@ function strip(value: unknown, depth: number, position: Position): unknown {
       changed = true;
       continue;
     }
+    // Raw provider events and durable text blocks carry the same challenge.
+    // Leave the marker and its adjacent guidance, never a query-bearing URL.
+    if (
+      !includeVerificationLink &&
+      (key === 'canopy_antigravity_verification' ||
+        key === 'antigravityVerification') &&
+      isRecord(child) &&
+      'url' in child
+    ) {
+      result[key] = {};
+      changed = true;
+      continue;
+    }
     const next = TOOL_CONTENT_KEYS.has(key)
       ? child
-      : strip(child, depth + 1, childPosition(value, key, position));
+      : strip(
+          child,
+          depth + 1,
+          childPosition(value, key, position),
+          includeVerificationLink,
+        );
     if (next !== child) changed = true;
     result[key] = next;
   }
@@ -142,6 +172,16 @@ function strip(value: unknown, depth: number, position: Position): unknown {
 }
 
 /** A push or invoke result as a controller may receive it. */
-export function projectControllerHostOnly(value: unknown): unknown {
-  return strip(value, 0, 'other');
+export function projectControllerHostOnly(
+  value: unknown,
+  grant?: SessionGrant | null,
+): unknown {
+  // The relay routes only within the authenticated user's devices. Only a
+  // directly pinned, authenticated interactive surface can open this link;
+  // a delegated hosted agent or a legacy, unknown profile cannot.
+  const includeVerificationLink =
+    grant?.kindAuthenticated === true &&
+    grant.rootDeviceId === null &&
+    (grant.kind === 'browser' || grant.kind === 'desktop');
+  return strip(value, 0, 'other', includeVerificationLink);
 }

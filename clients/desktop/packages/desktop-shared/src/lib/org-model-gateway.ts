@@ -7,6 +7,7 @@ import type { WorkOwner } from '@canopy/protocol/llm-gateway';
 import type { ModelGatewayModel } from '@canopy/protocol/canopy-server';
 import type { PersonalAiGatewayConfig } from '@canopy/protocol/model-gateway';
 import {
+  getChatHarnessOptions,
   getExecutionHarnessForModel,
   type CanopyCloudAccountPublicState,
 } from '../types';
@@ -365,25 +366,34 @@ function modelTierKey(model: string): string | undefined {
  * gateway's models in default order (see `listPersonalGatewayDefaultModels`).
  *
  * Unlike a chat default this picks a different model when it must: a helper's
- * job matters more than its exact model. Only models on the requested
- * model's harness qualify. Closest first: the same model under the gateway's
+ * job matters more than its exact model. Models on the requested model's
+ * harness qualify first; a gateway with none there (IBM Bob lists only
+ * Codex-harness aliases) offers the models that can run on that harness
+ * instead. Among those, closest first: the same model under the gateway's
  * id, then the same tier at another version (a Haiku title model stays a
- * Haiku), then the first on that harness in default order.
+ * Haiku), then the first in default order.
  */
 export function pickPersonalGatewayHelperModel(
   model: string,
   gatewayModels: readonly string[],
 ): string | undefined {
   // Callers choose the Claude or Codex generator from the requested model, so
-  // the pick stays on that harness; with none there, the helper is refused
-  // (and its pre-check skips it) rather than handed to the wrong generator.
+  // the pick must run on that harness: `resolveHelperInvocation` keeps it
+  // there. With nothing that can, the helper is refused (and its pre-check
+  // skips it) rather than handed to the wrong generator.
   const harness = helperHarness(model);
-  const candidates = gatewayModels.filter((candidate) => {
+  const onHarness = gatewayModels.filter((candidate) => {
     const candidateHarness = helperHarness(candidate);
     return harness === 'claude' || harness === 'codex'
       ? candidateHarness === harness
       : candidateHarness === 'claude' || candidateHarness === 'codex';
   });
+  const candidates =
+    onHarness.length === 0 && (harness === 'claude' || harness === 'codex')
+      ? gatewayModels.filter((candidate) =>
+          getChatHarnessOptions(candidate).includes(harness),
+        )
+      : onHarness;
   if (candidates.length === 0) return undefined;
   if (candidates.includes(model)) return model;
   const same = findEquivalentModel(

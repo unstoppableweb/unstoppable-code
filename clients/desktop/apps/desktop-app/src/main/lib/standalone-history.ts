@@ -93,14 +93,20 @@ async function sourceHash(path: string): Promise<string> {
 export async function getStandaloneHistoryStorage(
   projectId: string,
   chatId: string,
-  historyRootDir?: string,
 ): Promise<ChatStorageV2 | null> {
-  const filePath = historyRootDir
-    ? join(historyRootDir, chatId, 'conversation.json')
-    : getWorkspaceChatHistoryConversationFilePath(
-        resolveCoworkWorkspaceId(projectId),
-        chatId,
-      );
+  return openStandaloneHistorySnapshot(
+    chatId,
+    getWorkspaceChatHistoryConversationFilePath(
+      resolveCoworkWorkspaceId(projectId),
+      chatId,
+    ),
+  );
+}
+
+export async function openStandaloneHistorySnapshot(
+  chatId: string,
+  filePath: string,
+): Promise<ChatStorageV2 | null> {
   const store = new ChatStorageV2(dirname(filePath), chatId, [filePath]);
   if ((await store.authority()) === 'v1') {
     try {

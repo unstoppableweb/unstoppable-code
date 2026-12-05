@@ -61,6 +61,7 @@ import {
   CORE_CLOUD_ACCOUNT_CUSTODY_INSTRUCTION_DEFINITIONS,
   CORE_CLOUD_ACCOUNT_CUSTODY_QUERY_DEFINITIONS,
   CORE_CONFIG_DOCUMENT_INSTRUCTION_DEFINITIONS,
+  CORE_GUARDED_SETTINGS_INSTRUCTION_DEFINITIONS,
   CORE_CONFIG_DOCUMENT_QUERY_DEFINITIONS,
   CORE_EXECUTION_STREAMS,
   CORE_INTEGRATION_CREDENTIAL_INSTRUCTIONS,
@@ -253,6 +254,12 @@ export const ELECTRON_DAEMON_DEFINITIONS = {
     // Window tickets and terminal grants for this app's own windows
     // (CAN-8068); a daemon without them keeps every window on main's relay.
     ...CORE_CLIENT_WINDOW_INSTRUCTION_DEFINITIONS,
+    // Main's own hook pauses, which the daemon grants this app's proven peer
+    // only (CAN-8885); DAEMON_HOOK_PAUSE_PLATFORMS decides where they leave.
+    'core.worktree.hooks.setPaused':
+      CORE_GUARDED_SETTINGS_INSTRUCTION_DEFINITIONS[
+        'core.worktree.hooks.setPaused'
+      ],
     // And its renderer worktree builds (CAN-5089).
     'worker.codeGraph.build':
       WORKER_CODE_GRAPH_INSTRUCTION_DEFINITIONS['worker.codeGraph.build'],

@@ -604,6 +604,16 @@ interface ChatQueueEntry {
   /** By queue row id: the eligibility revision at which it was last refused. */
   steeringRefusalRevisions?: Map<string, number>;
   frozenForDeletion?: boolean;
+  /** Stop settlements a deletion freeze paused; its rollback resumes them. */
+  pausedStopSettlements?: Array<{
+    request: ChatSendMessageRequest;
+    turnSettled: boolean;
+  }>;
+  /** A Stop branch's saves a deletion freeze cut short; its rollback redoes them. */
+  pausedStopSaves?: Array<{
+    target: ChatSendMessageRequest;
+    mutation?: ChatQueuePersistenceMutation;
+  }>;
   /** A refused steer's restore found the queue held; retry once it frees (CAN-8517). */
   heldSteerRestores?: true;
   authenticationPause?: string;
@@ -1607,6 +1617,20 @@ function hasOrdinarySteerFallback(error: unknown): boolean {
     error !== null &&
     'fallback' in error &&
     error.fallback === 'ordinary'
+  );
+}
+
+/**
+ * Withdraw an agent's input retained for terminal delivery that will now
+ * never run (CAN-8931). A no-op once picked up, delivered or cancelled.
+ */
+async function withdrawRetainedTerminalAgentInput(
+  request: ChatSendMessageRequest,
+): Promise<void> {
+  const { getChatStateService } = await import('./chat-state-service');
+  await getChatStateService().cancelRetainedTerminalAgentInput(
+    request,
+    request.userMessageId,
   );
 }
 
@@ -5072,6 +5096,15 @@ export class ChatQueueService {
     } finally {
       entry.cancelsInFlight = (entry.cancelsInFlight ?? 1) - 1;
     }
+    // A cancelled agent row may hold the input a refused send kept for its
+    // retry (CAN-8931): withdraw it so it never stays sending.
+    if (message.request.agentSenderProvenance)
+      void withdrawRetainedTerminalAgentInput(message.request).catch((error) =>
+        logMainProcessWarn(
+          "[chat-queue] Could not withdraw a cancelled row's terminal input:",
+          error,
+        ),
+      );
     this.releaseWatcherAuthority(message.request);
     this.committedMessageFallbackRetries.delete(
       chatQueueRowKey(target, message.id),
@@ -6552,6 +6585,19 @@ export class ChatQueueService {
         for (const { key, chatId, entry } of frozen) {
           if (this.entries.get(key) !== entry) continue;
           delete entry.frozenForDeletion;
+          const paused = entry.pausedStopSettlements ?? [];
+          delete entry.pausedStopSettlements;
+          for (const { request, turnSettled } of paused)
+            void this.settleCancelledHandoffUntilDurable(
+              request,
+              entry,
+              request.userMessageId,
+              turnSettled,
+            );
+          const saves = entry.pausedStopSaves ?? [];
+          delete entry.pausedStopSaves;
+          for (const { target: saved, mutation } of saves)
+            void this.persistStopSaveUntilDurable(saved, entry, mutation);
           if (options?.sessionsDestroyed === true) {
             this.releaseTurnGate(entry);
             // A destroyed session can no longer deliver the untagged terminal
@@ -7529,6 +7575,35 @@ export class ChatQueueService {
         entry.discardedForDeletion !== true
       ) {
         actor?.undo();
+        // A Stop came first: settle the send as stopped, which withdraws its
+        // retained input, and still report the refusal (CAN-8931).
+        if (isTurnPreparationCancelled(preparation)) {
+          if ((entry.untaggedTerminals ?? 0) === untaggedTerminalsAtStart)
+            entry.reservation = {
+              kind: 'stop',
+              owner: Symbol('chat-queue-stop'),
+            };
+          await this.settleCancelledHandoffUntilDurable(
+            message.request,
+            entry,
+            message.request.userMessageId,
+          );
+          // An agent's accepted input it ended unsent is settled too, so no
+          // sender waits on it as pending (CAN-8900).
+          if (message.request.agentSenderProvenance)
+            await this.persistStopSaveUntilDurable(message.request, entry, {
+              type: 'settle-agent-input',
+              request: message.request,
+              reason: 'Stopped before it was sent.',
+            });
+          this.removeDispatchOwners(message.request, entry, {
+            token: dispatchOwner,
+          });
+          // And save the queue without the stopped row, so recovery can't
+          // restore it.
+          await this.persistStopSaveUntilDurable(message.request, entry);
+          throw error;
+        }
         restore();
         await this.persistRestoredQueueUntilDurable(message.request, entry);
         throw error;
@@ -7849,18 +7924,30 @@ export class ChatQueueService {
   }
 
   private async settleCancelledHandoffUntilDurable(
-    target: ChatQueueTarget,
+    target: ChatSendMessageRequest,
     entry: ChatQueueEntry,
     turnUserMessageId: string,
+    turnAlreadySettled = false,
   ): Promise<void> {
     let retryDelayMs = QUEUE_PERSISTENCE_RETRY_MIN_MS;
+    let turnSettled = turnAlreadySettled;
     while (
       this.entries.get(chatQueueKey(target)) === entry &&
       entry.frozenForDeletion !== true &&
       entry.discardedForDeletion !== true
     ) {
       try {
-        await this.dependencies.settleCancelledTurn(target, turnUserMessageId);
+        if (!turnSettled) {
+          await this.dependencies.settleCancelledTurn(
+            target,
+            turnUserMessageId,
+          );
+          turnSettled = true;
+        }
+        // Every Stop exit lands here, so the stopped agent input never stays
+        // sending; a failed withdraw retries below and never undoes the Stop.
+        if (target.agentSenderProvenance)
+          await withdrawRetainedTerminalAgentInput(target);
         return;
       } catch (error) {
         logMainProcessWarn(
@@ -7876,6 +7963,30 @@ export class ChatQueueService {
         );
       }
     }
+    // A deletion freeze paused it: a rollback resumes it, a commit drops it.
+    if (
+      this.entries.get(chatQueueKey(target)) === entry &&
+      entry.frozenForDeletion === true
+    )
+      (entry.pausedStopSettlements ??= []).push({
+        request: { ...target, userMessageId: turnUserMessageId },
+        turnSettled,
+      });
+  }
+
+  /** A Stop branch's save; one a deletion freeze cuts short waits for its rollback. */
+  private async persistStopSaveUntilDurable(
+    target: ChatSendMessageRequest,
+    entry: ChatQueueEntry,
+    mutation?: ChatQueuePersistenceMutation,
+  ): Promise<void> {
+    if (await this.persistRestoredQueueUntilDurable(target, entry, mutation))
+      return;
+    if (
+      this.entries.get(chatQueueKey(target)) === entry &&
+      entry.frozenForDeletion === true
+    )
+      (entry.pausedStopSaves ??= []).push({ target, mutation });
   }
 
   private async persistRestoredQueueUntilDurable(

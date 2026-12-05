@@ -517,6 +517,25 @@
         "cursor-connection:progress",
         "cursor-connection:status"
       ]
+    },
+    {
+      "field": "url",
+      "reason": "Google account verification challenge from the native Antigravity error record, restricted by readAntigravityVerification to https://accounts.google.com/v3/signin/continue. Its account-specific query is intentionally available only to directly pinned, authenticated browser and desktop owner views; projectControllerHostOnly strips it for mobile, hosted, delegated and unknown profiles. It is not a Git remote or a saved service credential.",
+      "channels": [
+        "archived-containers:read-chat",
+        "chat:event",
+        "chat:get-state",
+        "chat:hook-tab-started",
+        "chat:load-tabs",
+        "chat:read-archive",
+        "chat:reset-to-point",
+        "chat:restore-archive",
+        "chat:session-imported",
+        "chat:state-changed",
+        "claude-terminal:sync-transcript",
+        "standalone-chat:read-archive",
+        "standalone-chat:resume-archive"
+      ]
     }
   ],
   "ticketed": [
@@ -695,6 +714,12 @@
       "merge": "as-sent",
       "reason": "projects:save admits only display metadata and the start page (sidebar-save-adapter.ts), so a sidebar item's manifest URL is never written.",
       "channels": ["projects:save"]
+    },
+    {
+      "field": "url",
+      "merge": "as-sent",
+      "reason": "Antigravity verification metadata within imported chat messages. portableChatMessage removes the verification URL before storage; no stored URL credential is merged or overwritten.",
+      "channels": ["claude-terminal:launch"]
     }
   ]
 }

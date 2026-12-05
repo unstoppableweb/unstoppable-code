@@ -1052,10 +1052,56 @@ function canonicalModelConfigField(
   return modelConfig ? { modelConfig } : {};
 }
 
+/**
+ * The seeded tab fields another computer may set (CAN-8827): what its create
+ * or settings patch can already set, plus the tab's identity and messages.
+ * Everything else in a seed is this computer's own record.
+ */
+const REMOTE_SEED_TAB_FIELDS: ReadonlySet<string> = new Set([
+  'id',
+  'createdAt',
+  'messages',
+  'title',
+  'customTitle',
+  'providerType',
+  'model',
+  'defaultStampModel',
+  'modelConfig',
+  'modelSelectionMode',
+  'modelExplicitlyChosen',
+  'billingExplicitlyChosen',
+  'thinkingLevel',
+  'codexFastModeEnabled',
+  'planMode',
+  'proposalMode',
+  'pluginSelections',
+  'deferredToolsAllowed',
+  'interfaceMode',
+  'selectedRepoId',
+  'aiCreditsRouting',
+  'subscriptionBillingOverride',
+  'unread',
+  'pinned',
+  'attentionDismissedAt',
+  'autoArchive',
+  'scheduledSendDraft',
+]);
+
+/** Why another computer can't continue a chat on another provider yet. */
+export const REMOTE_CONTINUATION_REFUSAL =
+  "Continuing this chat with another provider isn't available from another computer yet. Do it on the computer that has this chat.";
+
+function keepRemoteSeedFields<T extends object>(seed: T): T {
+  for (const key of Object.keys(seed))
+    if (!REMOTE_SEED_TAB_FIELDS.has(key)) Reflect.deleteProperty(seed, key);
+  return seed;
+}
+
 function persistedChatTabFromCreateCommand(
   command: CreateChatTabCommand,
   createdAt: string,
   projectId: string,
+  remoteCaller = false,
 ): PersistedChatTab {
   if (command.seedTab) assertUntrustedChatInput(command.seedTab);
   if (
@@ -1075,6 +1121,7 @@ function persistedChatTabFromCreateCommand(
     delete seed.fileViewMode;
     delete seed.fileDiffContext;
     delete seed.role;
+    if (remoteCaller) keepRemoteSeedFields(seed);
     return {
       ...seed,
       id: command.tabId,
@@ -7732,6 +7779,7 @@ export class ChatStateService implements ChatStateCommandPort {
           options.preserveActiveTab,
           options.prepareCreateTab,
           options.verifyCanCommitCreate,
+          options.remoteController === true,
         );
       case 'chat.create_file_tab':
         return this.createTab(scope, envelope, true);
@@ -7849,9 +7897,15 @@ export class ChatStateService implements ChatStateCommandPort {
           envelope.command.tabId,
           envelope.command.mode,
           options.canCommitCreate,
+          options.remoteController === true,
         );
       case 'chat.close_tabs':
-        return this.closeTabs(scope, envelope, envelope.command);
+        return this.closeTabs(
+          scope,
+          envelope,
+          envelope.command,
+          options.remoteController === true,
+        );
       case 'chat.archive_tab':
         return this.closeTab(
           scope,
@@ -7873,7 +7927,12 @@ export class ChatStateService implements ChatStateCommandPort {
       case 'chat.mark_all_archives_read':
         return this.markAllArchivesRead(scope, envelope);
       case 'chat.fork_tab':
-        return this.forkTab(scope, envelope, envelope.command);
+        return this.forkTab(
+          scope,
+          envelope,
+          envelope.command,
+          options.remoteController === true,
+        );
       case 'chat.reset_to_point':
         return this.resetToPoint(scope, envelope, envelope.command);
       case 'chat.set_scheduled_send_draft':
@@ -13551,6 +13610,7 @@ export class ChatStateService implements ChatStateCommandPort {
     preserveActiveTab?: true,
     prepareCreateTab?: ChatCommandExecutionOptions['prepareCreateTab'],
     verifyCanCommitCreate?: ChatCommandExecutionOptions['verifyCanCommitCreate'],
+    remoteCaller = false,
   ): Promise<ChatCommandResult> {
     let command = envelope.command;
     let onCommitted: (() => void) | undefined;
@@ -13608,6 +13668,7 @@ export class ChatStateService implements ChatStateCommandPort {
               command,
               createdAt,
               scope.projectId,
+              remoteCaller,
             )
           : undefined;
     if (!tab) {
@@ -17762,6 +17823,7 @@ export class ChatStateService implements ChatStateCommandPort {
     tabId: string,
     mode: 'archive' | 'discard_empty' | 'discard',
     canCommitCreate?: () => boolean,
+    remoteCaller = false,
   ): Promise<ChatCommandResult> {
     const beforePublish = chatCreationPublishCheck(canCommitCreate);
     let outcome: ChatCommandResult['outcome'] = 'applied';
@@ -17871,6 +17933,7 @@ export class ChatStateService implements ChatStateCommandPort {
               replacementCommand,
               new Date(this.now()).toISOString(),
               scope.projectId,
+              remoteCaller,
             );
             mutations.push(
               { type: 'tab.created', tab: replacement },
@@ -17996,6 +18059,7 @@ export class ChatStateService implements ChatStateCommandPort {
     scope: ChatScopeKey,
     envelope: ChatCommandEnvelope,
     command: Extract<ChatCommand, { type: 'chat.close_tabs' }>,
+    remoteCaller = false,
   ): Promise<ChatCommandResult> {
     const cleanupIds: string[] = [];
     let outcome: ChatCommandResult['outcome'] = 'applied';
@@ -18122,6 +18186,7 @@ export class ChatStateService implements ChatStateCommandPort {
               replacementCommand,
               new Date(this.now()).toISOString(),
               scope.projectId,
+              remoteCaller,
             );
             mutations.push(
               { type: 'tab.created', tab: replacement },
@@ -18356,8 +18421,30 @@ export class ChatStateService implements ChatStateCommandPort {
   private async forkTab(
     scope: ChatScopeKey,
     envelope: ChatCommandEnvelope,
-    command: Extract<ChatCommand, { type: 'chat.fork_tab' }>,
+    requested: Extract<ChatCommand, { type: 'chat.fork_tab' }>,
+    remoteCaller = false,
   ): Promise<ChatCommandResult> {
+    // Another computer's continuation (Continue on <provider>) would carry
+    // its own handoff text as this chat's system instructions, and every
+    // Primary handoff is one. Refuse it until this computer builds the
+    // handoff itself (CAN-9101).
+    if (remoteCaller && requested.cloneMode === 'continuation')
+      return commandResult(
+        envelope,
+        await this.repository.getRevision(scope),
+        'rejected',
+        { reason: REMOTE_CONTINUATION_REFUSAL },
+      );
+    // Another computer's destination keeps only caller-chosen fields.
+    const command =
+      remoteCaller && requested.destinationTab
+        ? {
+            ...requested,
+            destinationTab: keepRemoteSeedFields(
+              structuredClone(requested.destinationTab),
+            ),
+          }
+        : requested;
     const handoff = await import('../bots/primary-handoff');
     if (!handoff.isPrimaryHandoffRequest(command))
       return this.forkTabCommit(scope, envelope, command);

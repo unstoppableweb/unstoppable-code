@@ -17,6 +17,7 @@ import {
   getBinaryCacheRoot,
   getRepoRootFromScriptsLib,
   isAlreadyStaged,
+  isValidStagedBinaryImage,
   parseTargetArgs,
   readPinnedPackageVersion,
   resolveTargets,
@@ -50,26 +51,41 @@ async function stageTarget(version, manifest, target) {
     throw new Error(`Target "${target}" not found in Claude manifest`);
   }
 
+  const expectedBinaryName = executableName('claude', target);
   const binaryName =
     typeof metadata.binary === 'string' && metadata.binary.length > 0
       ? metadata.binary
-      : executableName('claude', target);
+      : expectedBinaryName;
+  if (binaryName !== expectedBinaryName) {
+    throw new Error(
+      `Target "${target}" manifest binary "${binaryName}" does not match expected "${expectedBinaryName}"`,
+    );
+  }
   const checksum = metadata.checksum;
   if (typeof checksum !== 'string' || checksum.length === 0) {
     throw new Error(`Target "${target}" is missing a checksum in the manifest`);
   }
 
+  const expectedArch = target === 'win32-arm64' ? 'arm64' : null;
   const targetDir = join(cacheRoot, target);
-  const finalPath = join(targetDir, binaryName);
+  const finalPath = join(targetDir, expectedBinaryName);
   const versionMarkerPath = join(targetDir, '.claude-version');
   mkdirSync(targetDir, { recursive: true });
 
-  if (isAlreadyStaged(finalPath, versionMarkerPath, version, checksum)) {
+  if (
+    isAlreadyStaged(finalPath, versionMarkerPath, version, checksum, {
+      target,
+      expectedArch,
+    })
+  ) {
     console.log(`Claude ${target} already staged at ${finalPath}`);
     return finalPath;
   }
 
-  if (existsSync(finalPath)) {
+  if (
+    existsSync(finalPath) &&
+    isValidStagedBinaryImage(finalPath, finalPath, target, expectedArch)
+  ) {
     const existingChecksum = await sha256File(finalPath);
     if (existingChecksum === checksum) {
       writeVersionMarker(versionMarkerPath, version, checksum);
@@ -82,7 +98,7 @@ async function stageTarget(version, manifest, target) {
     targetDir,
     `${basename(finalPath)}.tmp-${process.pid}-${Date.now()}`,
   );
-  const downloadUrl = `${BUCKET_URL}/${version}/${target}/${binaryName}`;
+  const downloadUrl = `${BUCKET_URL}/${version}/${target}/${expectedBinaryName}`;
 
   try {
     console.log(`Downloading Claude ${target}...`);
@@ -101,6 +117,7 @@ async function stageTarget(version, manifest, target) {
       checksum,
       label: 'Claude',
       target,
+      expectedArch,
     });
   } finally {
     cleanupTempPaths([tempPath]);

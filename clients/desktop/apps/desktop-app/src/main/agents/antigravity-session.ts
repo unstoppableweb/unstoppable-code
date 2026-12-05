@@ -12,6 +12,7 @@ import {
   type AntigravityAppTools,
 } from '../antigravity/app-tools';
 import { assertAntigravityHarnessEnabled } from '../antigravity/feature-flag';
+import { readAntigravityTurnVerification } from '../antigravity/verification';
 import {
   mayExposeLedgerTools,
   openLedgerChatTools,
@@ -924,6 +925,7 @@ export class AntigravityProvider implements AgentProvider {
           guide: (value) =>
             managedDelegation?.applyPolicyGuidance(value) ?? value,
         });
+        const promptStarted = Date.now();
         const result = await opened.client.prompt(
           {
             sessionId: nativeSessionId,
@@ -935,6 +937,34 @@ export class AntigravityProvider implements AgentProvider {
         assertCurrent();
         if (updateFailure.message !== undefined)
           throw new Error(updateFailure.message);
+        // ACP flattens this native challenge to text. It is only a lookup
+        // hint; the terminal error step in this turn must confirm it.
+        if (
+          result.stopReason !== 'cancelled' &&
+          /(?:^|\n)⚠\uFE0F? Verification Required\s*$/u.test(
+            projection.getFinalResponseText(),
+          )
+        ) {
+          const verification = await readAntigravityTurnVerification(
+            profile,
+            nativeSessionId,
+            promptStarted,
+            Date.now(),
+          );
+          assertCurrent();
+          if (verification) {
+            for (const event of projection.finish()) await buffer.push(event);
+            return {
+              type: 'result',
+              is_error: true,
+              result: verification.url
+                ? 'Verify your Google account, then try again.'
+                : 'Google requires account verification. Check your Google account, then try again.',
+              canopy_antigravity_verification: verification,
+              usage: antigravityTokenUsage(result.usage),
+            };
+          }
+        }
         if (result.stopReason === 'end_turn') {
           if (inheritedContext)
             await forkContext.delivered(profile, nativeSessionId);
@@ -1193,13 +1223,20 @@ export class AntigravityProvider implements AgentProvider {
                       type: 'error',
                       error: result.result,
                       ...(result.canopy_provider_error_details ||
-                      result.canopy_session_recovery
+                      result.canopy_session_recovery ||
+                      result.canopy_antigravity_verification
                         ? { message_id: randomUUID() }
                         : {}),
                       ...(result.canopy_session_recovery
                         ? {
                             canopy_session_recovery:
                               result.canopy_session_recovery,
+                          }
+                        : {}),
+                      ...(result.canopy_antigravity_verification
+                        ? {
+                            canopy_antigravity_verification:
+                              result.canopy_antigravity_verification,
                           }
                         : {}),
                       ...(typeof result.canopy_provider_error_details ===

@@ -4,26 +4,29 @@ import http from 'node:http';
 import https from 'node:https';
 import {
   chmodSync,
+  closeSync,
   createReadStream,
   createWriteStream,
   existsSync,
   mkdtempSync,
+  openSync,
   readFileSync,
+  readSync,
   renameSync,
   rmSync,
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import { fileURLToPath } from 'node:url';
 import extractZipArchive from 'extract-zip';
 import {
   getHostTarget as getStrictHostTarget,
-  PRODUCTION_BINARY_TARGETS,
+  STAGED_BINARY_TARGETS,
 } from './binary-staging-targets.mjs';
 
-export const SUPPORTED_TARGETS = new Set(PRODUCTION_BINARY_TARGETS);
+export const SUPPORTED_TARGETS = new Set(STAGED_BINARY_TARGETS);
 export function getHostTarget(binaryLabel, options = {}) {
   try {
     const target = getStrictHostTarget(binaryLabel, options);
@@ -212,13 +215,93 @@ export async function sha256File(filePath) {
   return hash.digest('hex');
 }
 
-export function isAlreadyStaged(finalPath, markerPath, version, checksum) {
+const PE_HEADER_SEARCH_BYTES = 4096;
+const PE_MACHINE_BY_ARCH = Object.freeze({ x64: 0x8664, arm64: 0xaa64 });
+
+function isPe32PlusFileForArch(filePath, arch) {
+  const expectedMachine = PE_MACHINE_BY_ARCH[arch];
+  if (!expectedMachine) {
+    return false;
+  }
+  let fd;
+  try {
+    fd = openSync(filePath, 'r');
+    const buffer = Buffer.alloc(PE_HEADER_SEARCH_BYTES * 2);
+    const length = readSync(fd, buffer, 0, buffer.length, 0);
+    if (length < 64 || buffer.readUInt16LE(0) !== 0x5a4d) {
+      return false;
+    }
+    const pe = buffer.readUInt32LE(0x3c);
+    if (pe < 64 || pe > PE_HEADER_SEARCH_BYTES || pe + 26 > length) {
+      return false;
+    }
+    return (
+      buffer.readUInt32LE(pe) === 0x4550 &&
+      buffer.readUInt16LE(pe + 4) === expectedMachine &&
+      buffer.readUInt16LE(pe + 24) === 0x20b
+    );
+  } catch {
+    return false;
+  } finally {
+    if (fd !== undefined) {
+      try {
+        closeSync(fd);
+      } catch {
+        // Ignore close errors after read attempt.
+      }
+    }
+  }
+}
+
+function expectedWin32Arm64ExeArch(finalPath, target, expectedArchOverride) {
+  const resolvedTarget = target ?? basename(dirname(finalPath));
+  if (resolvedTarget !== 'win32-arm64') {
+    return null;
+  }
+  if (expectedArchOverride !== undefined) {
+    return expectedArchOverride;
+  }
+  const fileName = basename(finalPath);
+  if (!fileName.toLowerCase().endsWith('.exe')) {
+    return null;
+  }
+  return fileName === 'rtk.exe' ? 'x64' : 'arm64';
+}
+
+export function isValidStagedBinaryImage(
+  binaryPath,
+  finalPath,
+  target,
+  expectedArchOverride,
+) {
+  const expectedArch = expectedWin32Arm64ExeArch(
+    finalPath,
+    target,
+    expectedArchOverride,
+  );
+  if (!expectedArch) {
+    return true;
+  }
+  return isPe32PlusFileForArch(binaryPath, expectedArch);
+}
+
+export function isAlreadyStaged(
+  finalPath,
+  markerPath,
+  version,
+  checksum,
+  { target, expectedArch } = {},
+) {
   if (!existsSync(finalPath) || !existsSync(markerPath)) {
     return false;
   }
 
   const marker = readFileSync(markerPath, 'utf8').trim();
-  return marker === `${version}\n${checksum}`;
+  if (marker !== `${version}\n${checksum}`) {
+    return false;
+  }
+
+  return isValidStagedBinaryImage(finalPath, finalPath, target, expectedArch);
 }
 
 export function writeVersionMarker(markerPath, version, checksum) {
@@ -241,7 +324,19 @@ export function finalizeStagedBinary({
   checksum,
   label,
   target,
+  expectedArch: expectedArchOverride,
 }) {
+  const expectedArch = expectedWin32Arm64ExeArch(
+    finalPath,
+    target,
+    expectedArchOverride,
+  );
+  if (expectedArch && !isPe32PlusFileForArch(extractedBinary, expectedArch)) {
+    throw new Error(
+      `Extracted ${label} ${target} binary is not a valid ${expectedArch} PE32+ executable: ${extractedBinary}`,
+    );
+  }
+
   chmodSync(extractedBinary, 0o755);
   renameSync(extractedBinary, finalPath);
   writeVersionMarker(markerPath, version, checksum);

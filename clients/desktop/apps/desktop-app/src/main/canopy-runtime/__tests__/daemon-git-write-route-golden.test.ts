@@ -48,14 +48,11 @@ const ALL: readonly DaemonGitWriteOperation[] = [
   'worker.git.pull',
   'worker.git.push',
   'worker.git.merge',
+  'worker.git.branch.create',
 ];
 
 /** Granted on the daemon, but always sent in process (see the selection). */
-const KEPT = [
-  'worker.git.branch.delete',
-  'worker.git.branch.create',
-  'worker.git.commit',
-] as const;
+const KEPT = ['worker.git.branch.delete', 'worker.git.commit'] as const;
 
 /**
  * Each IPC channel and the daemon operations its handler's projections send.
@@ -63,7 +60,7 @@ const KEPT = [
  * is worker.git.branch.rename. github:commit-and-push keeps
  * worker.git.commit in process and sends its push, as github:push-only
  * does; github:merge-local-branches sends worker.git.merge (CAN-4731); and
- * worktree:create-branch keeps worker.git.branch.create in process.
+ * worktree:create-branch sends worker.git.branch.create.
  */
 const CHANNELS: ReadonlyArray<
   readonly [channel: string, operations: readonly DaemonGitWriteOperation[]]
@@ -80,6 +77,7 @@ const CHANNELS: ReadonlyArray<
   ['github:merge-local-branches', ['worker.git.merge']],
   ['worktree:switch-branch', ['worker.git.checkout']],
   ['worktree:rename-branch', ['worker.git.branch.rename']],
+  ['worktree:create-branch', ['worker.git.branch.create']],
 ];
 
 interface Sent {
@@ -216,7 +214,7 @@ function send(
 }
 
 describe('daemon Git write route (CAN-4731)', () => {
-  it('selects six Git writes on macOS and Linux, none on Windows, and never the ones kept in process', () => {
+  it('selects seven Git writes on macOS and Linux, none on Windows, and never the ones kept in process', () => {
     expect([...DAEMON_GIT_WRITE_PRODUCTION_SELECTION.darwin].sort()).toEqual(
       [...ALL].sort(),
     );
@@ -255,7 +253,7 @@ describe('daemon Git write route (CAN-4731)', () => {
     },
   );
 
-  it('keeps branch delete and create, commit, a call without a window sender, a bridge caller, Windows and Cowork in process', async () => {
+  it('keeps branch delete, commit, a call without a window sender, a bridge caller, Windows and Cowork in process', async () => {
     const { client, sent } = fakeClient();
     const sender = new FakeSender(7);
     const mac = harness({ client });
@@ -314,6 +312,8 @@ describe('daemon Git write route (CAN-4731)', () => {
       // CAN-8983).
       { ...local, principalId: 'remote-device:controller' },
       { ...local, principalId: 'local-desktop-renderer:main' },
+      // Another window's own caller, sent through this window's sender.
+      { ...local, clientInstanceId: 'electron-web-contents:8' },
     ])
       await send(mac.dispatcher(sender), 'worker.git.merge', caller);
     // A merge with no window sender stays in process too.
@@ -321,6 +321,45 @@ describe('daemon Git write route (CAN-4731)', () => {
     expect(sent).toEqual([]);
     await send(mac.dispatcher(sender), 'worker.git.merge', local);
     expect(sent.map(({ name }) => name)).toEqual(['worker.git.merge']);
+  });
+
+  it("sends a branch create only for the window's own caller and keeps every other caller in process", async () => {
+    const { client, sent } = fakeClient();
+    const sender = new FakeSender(7);
+    const mac = harness({ client });
+    const local = localCaller(sender);
+    // A renderer relay call carries its own relay client, never the window's.
+    const relay = (surface: string): typeof local => ({
+      ...local,
+      principalId: `local-desktop-renderer:${surface}`,
+      clientInstanceId: 'renderer-relay:2f6c1c0e-58a9-4d6b-9a52-6d2f0c1e7b31',
+    });
+    for (const caller of [
+      bridgeCaller(sender, 'controller'),
+      {
+        ...local,
+        interfaceKind: 'mcp' as const,
+        clientInstanceId: 'agent-action:chat-1',
+      },
+      relay('app-advisor'),
+      relay('main'),
+      // On the window's own client, only the principal differs: a remote
+      // device, or the main window's relay principal (in process until
+      // CAN-8983). Only the window-write check refuses these two.
+      { ...local, principalId: 'remote-device:controller' },
+      { ...local, principalId: 'local-desktop-renderer:main' },
+      // Another window's own caller, sent through this window's sender.
+      { ...local, clientInstanceId: 'electron-web-contents:8' },
+    ])
+      await send(mac.dispatcher(sender), 'worker.git.branch.create', caller);
+    // A branch create with no window sender stays in process too.
+    await send(mac.dispatcher(), 'worker.git.branch.create', local);
+    expect(sent).toEqual([]);
+    expect(mac.direct).toEqual(
+      Array.from({ length: 8 }, () => 'worker.git.branch.create'),
+    );
+    await send(mac.dispatcher(sender), 'worker.git.branch.create', local);
+    expect(sent.map(({ name }) => name)).toEqual(['worker.git.branch.create']);
   });
 
   it('keeps a write in process when the daemon does not offer it, or cannot be reached before dispatch', async () => {

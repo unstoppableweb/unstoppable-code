@@ -160,6 +160,7 @@ function isAnswerRow(message: PersistedChatMessage): boolean {
     last.authFailures === undefined &&
     last.errorCode === undefined &&
     last.sessionResumeFailure === undefined &&
+    last.antigravityVerification === undefined &&
     last.modelAccessFailure === undefined
   );
 }

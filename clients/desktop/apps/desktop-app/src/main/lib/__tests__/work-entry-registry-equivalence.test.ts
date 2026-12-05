@@ -8,6 +8,7 @@ import { dataRoot, previousDataDir } from './fixtures/work-entry-registry-root';
  * these assertions.
  */
 import {
+  cp,
   mkdir,
   readFile,
   readdir,
@@ -22,6 +23,7 @@ import {
   IPC_CHANNELS,
   PLAN_EXPLORE_CHAT_PROJECT_ID,
   type ChatTabsFile,
+  type PersistedChatTab,
 } from '@canopy/desktop-shared/types';
 import type * as LegacyStorage from './fixtures/w5-legacy-storage';
 import type * as BotsGate from '../../bots/gate';
@@ -60,6 +62,10 @@ import {
 import { migrateAppManagedChatWorkspaces } from '../app-managed-workspaces';
 import { getWorkspacesRootDir, getWorktreePanelLayoutFilePath } from '../paths';
 import { registerIpcHandler } from '../../ipc/register';
+import { ChatStateV2Backend } from '../../services/chat-state-v2-backend';
+import { ChatStorageV2 } from '../chat-storage-v2';
+import { readChatTranscript } from '../chat-tabs-reader';
+import { readArchiveSnapshot } from '../standalone-history';
 import { registerStandaloneChatHandlers } from '../../ipc/standalone-chat';
 
 // Workspace creation for import only: W5 rows on the historical Electron writer.
@@ -964,6 +970,220 @@ describe('bundle export and import', () => {
   beforeAll(() => {
     registerStandaloneChatHandlers();
   });
+
+  test('whole-project transfer keeps chat history but not account-bound verification links', async () => {
+    const ws = workspace('cowork');
+    const chatId = 'chat-one';
+    const scope = 'entry-one';
+    const url = 'https://accounts.google.com/v3/signin/continue?plt=fixture';
+    const ordinary = {
+      type: 'text' as const,
+      text: 'Here is the project brief.',
+    };
+    const guidance = {
+      type: 'text' as const,
+      text: 'Verify your Google account, then try again.',
+    };
+    const manualNotice = { ...guidance, antigravityVerification: {} };
+    const tab: PersistedChatTab = {
+      id: chatId,
+      title: 'Project brief',
+      createdAt: T0,
+      messages: [
+        { id: 'brief', role: 'user', timestamp: 1, blocks: [ordinary] },
+        {
+          id: 'verify',
+          role: 'system',
+          timestamp: 2,
+          blocks: [{ ...guidance, antigravityVerification: { url } }],
+        },
+        {
+          id: 'verify-manually',
+          role: 'system',
+          timestamp: 3,
+          blocks: [manualNotice],
+        },
+      ],
+    };
+    const historyId = 'archived-one';
+    const historyDir = join(ws.root, 'chat-history', historyId);
+    const summary = 'A summary of our project brief.';
+    await seed(ws, bytes([{ id: scope, createdAt: T0 }]));
+    await writeFile(
+      join(ws.root, 'workspace.json'),
+      JSON.stringify({ version: 1, type: 'cowork', repos: [] }),
+    );
+    await mkdir(join(ws.root, 'chats'));
+    const retainedEvidence = '{"note":"Archived project brief."}';
+    await writeFile(
+      join(ws.root, 'chats', `${scope}.json.previous`),
+      retainedEvidence,
+    );
+    await writeFile(
+      join(ws.root, 'chats', `${scope}.json.interrupted`),
+      JSON.stringify(tab),
+    );
+    await writeFile(
+      join(ws.root, 'chats', `${scope}.json`),
+      JSON.stringify({
+        version: 1,
+        activeTabId: chatId,
+        tabs: [tab],
+      } satisfies ChatTabsFile),
+    );
+    await mkdir(historyDir, { recursive: true });
+    await writeFile(join(historyDir, 'summary.md'), summary);
+    await writeFile(
+      join(historyDir, 'conversation.json'),
+      JSON.stringify({
+        version: 1,
+        projectId: ws.id,
+        chatId: historyId,
+        archivedAt: T1,
+        tab: { ...tab, id: historyId },
+      }),
+    );
+
+    const destination = join(dataRoot, '..', 'transfers');
+    await mkdir(destination, { recursive: true });
+    const { exportedPath } = z.object({ exportedPath: z.string() }).parse(
+      await handler(IPC_CHANNELS.standaloneChatExportProject)({
+        projectId: ws.id,
+        destinationPath: destination,
+      }),
+    );
+    // Check all files: inactive log segments and migration backups are
+    // invisible to transcript reads, but still disclose an account link.
+    async function expectPortableFiles(root: string): Promise<void> {
+      const leaks: string[] = [];
+      let keptEvidence = false;
+      for (const relative of await readdir(root, { recursive: true })) {
+        const path = join(root, relative);
+        if (!(await stat(path)).isFile()) continue;
+        const contents = await readFile(path);
+        if (contents.includes(url)) leaks.push(relative);
+        if (contents.equals(Buffer.from(retainedEvidence))) keptEvidence = true;
+      }
+      expect(leaks).toEqual([]);
+      expect(keptEvidence).toBe(true);
+    }
+    await expectPortableFiles(exportedPath);
+    const expectedBlocks = [[ordinary], [manualNotice], [manualNotice]];
+    const exported = await new ChatStateV2Backend(
+      new ChatStorageV2(exportedPath, scope),
+    ).state({ chatIds: [chatId], fullTranscript: true });
+    expect(
+      exported.tabsFile.tabs
+        .find((entry) => entry.id === chatId)
+        ?.messages.map((message) => message.blocks),
+    ).toEqual(expectedBlocks);
+
+    async function transcripts(
+      projectId: string,
+    ): Promise<Array<PersistedChatTab['messages'] | undefined>> {
+      return [
+        await readChatTranscript(projectId, scope, chatId),
+        (
+          await readArchiveSnapshot(projectId, historyId, {
+            chatIds: [historyId],
+            fullTranscript: true,
+          })
+        )?.tab.messages,
+      ];
+    }
+    const importProject = handler(IPC_CHANNELS.standaloneChatImportProject);
+    async function checkImported(sourcePath: string): Promise<void> {
+      const { project } = z
+        .object({ project: z.object({ id: z.string() }) })
+        .parse(await importProject({ sourcePath }));
+      for (const messages of await transcripts(project.id)) {
+        expect(messages?.map((message) => message.blocks)).toEqual(
+          expectedBlocks,
+        );
+      }
+      const root = join(dataRoot, 'workspaces', project.id);
+      expect(
+        await readFile(
+          join(root, 'chat-history', historyId, 'summary.md'),
+          'utf8',
+        ),
+      ).toBe(summary);
+      await expectPortableFiles(root);
+    }
+    await checkImported(exportedPath);
+
+    // An older exporter copied both transcript stores without a projection.
+    const older = join(destination, 'older-export');
+    await mkdir(older);
+    await cp(
+      join(exportedPath, 'cowork-workspace.json'),
+      join(older, 'cowork-workspace.json'),
+    );
+    for (const family of [
+      'work-entries.json',
+      'chat-storage-v2',
+      'chat-storage-manifests',
+      'chat-history',
+    ])
+      await cp(join(ws.root, family), join(older, family), { recursive: true });
+    await checkImported(older);
+    for (const messages of await transcripts(ws.id))
+      expect(messages?.map((message) => message.blocks)).toEqual(
+        tab.messages.map((message) => message.blocks),
+      );
+  });
+
+  test.each(['chat-history', 'history'])(
+    'invalid later archive in %s leaves no partially imported workspace',
+    async (historyDirectory) => {
+      const bundle = join(dataRoot, '..', `bad-archive-${historyDirectory}`);
+      const history = join(bundle, historyDirectory);
+      const workspaces = join(dataRoot, 'workspaces');
+      await mkdir(workspaces, { recursive: true });
+      const before = (await readdir(workspaces)).sort();
+      const existingIndex = before.includes('index.json')
+        ? await readFile(join(workspaces, 'index.json'))
+        : undefined;
+      const chatId = 'a-valid';
+      await mkdir(join(history, chatId), { recursive: true });
+      await writeFile(
+        join(history, chatId, 'conversation.json'),
+        JSON.stringify({
+          version: 1,
+          projectId: 'source',
+          chatId,
+          archivedAt: T1,
+          tab: {
+            id: chatId,
+            title: 'First archive',
+            createdAt: T0,
+            messages: [],
+          },
+        }),
+      );
+      await mkdir(join(history, 'z-invalid'));
+      await writeFile(join(history, 'z-invalid', 'conversation.json'), '{}');
+      if (historyDirectory === 'chat-history') {
+        await writeFile(
+          join(bundle, 'cowork-workspace.json'),
+          JSON.stringify({ version: 2, name: 'Imported project' }),
+        );
+        await mkdir(join(bundle, 'chat-storage-manifests'));
+        await mkdir(join(bundle, 'chat-storage-v2'));
+      }
+
+      const importProject = handler(IPC_CHANNELS.standaloneChatImportProject);
+      await expect(importProject({ sourcePath: bundle })).rejects.toThrow(
+        /Invalid standalone archive snapshot: .*z-invalid/,
+      );
+      expect((await readdir(workspaces)).sort()).toEqual(before);
+      if (existingIndex) {
+        expect(await readFile(join(workspaces, 'index.json'))).toEqual(
+          existingIndex,
+        );
+      }
+    },
+  );
 
   test('export copies the registry bytes; import preflight refuses bad registries', async () => {
     const ws = workspace('cowork');

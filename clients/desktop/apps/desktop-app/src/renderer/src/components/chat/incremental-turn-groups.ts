@@ -230,6 +230,10 @@ function blocksMatch(a: DisplayBlock[], b: DisplayBlock[]): boolean {
       if (
         blkA.text !== blkB.text ||
         blkA.errorCode !== blkB.errorCode ||
+        (blkA.antigravityVerification === undefined) !==
+          (blkB.antigravityVerification === undefined) ||
+        blkA.antigravityVerification?.url !==
+          blkB.antigravityVerification?.url ||
         blkA.providerErrorDetails !== blkB.providerErrorDetails ||
         (blkA.modelAccessFailure !== blkB.modelAccessFailure &&
           JSON.stringify(blkA.modelAccessFailure) !==

@@ -12,6 +12,10 @@ import {
   decodeW5WorktreeHooksPausedOutcome,
   type W5WorktreeHooksPausedOutcome,
 } from '@canopy/core-runtime/node/w5/worktree-outcome';
+import {
+  createWorktreeHookPauseCommand,
+  type WorktreeHooksSetPausedRequest,
+} from '@canopy/core-runtime/node/w5/workspace-metadata/hook-pause';
 import type { WorktreeData } from '@canopy/desktop-shared/types';
 import { normalizeHookInputMap } from '@canopy/desktop-shared/types';
 import type { HookInputMap, HookOverrides } from '@canopy/desktop-shared/hooks';
@@ -20,6 +24,10 @@ import {
   bindHookContextsWithCapturedContext,
   captureBackgroundExecutionContext,
 } from '../services/background-execution-context';
+import {
+  routeWorktreeHookPause,
+  type HookPauseRouteCaller,
+} from './daemon-hook-pause-route';
 import { w5RecordReadPaths } from './paths';
 import { isWritableScope, READ_ONLY_SCOPE_ERROR } from './read-only-scope';
 import { validateId } from './validation';
@@ -30,7 +38,6 @@ import {
 } from './w5-boundary-operation';
 import { withW5Commit } from './w5-commit-log-file-store';
 import type { W5CommitOptions } from './w5-commit-scope';
-import type { W5NamedUnreadableError } from './w5-file-store';
 import {
   createW5SingleDecisionOperation,
   wireW5Decode,
@@ -42,6 +49,7 @@ import {
   w5WorktreeOutcomeFromRow,
 } from './worktree-update';
 import {
+  desktopW5WireCommandHost,
   desktopW5WorkspaceCommandHost,
   desktopW5WorkspaceManifestEditor,
 } from './w5-workspace-command-host';
@@ -50,7 +58,6 @@ import {
   updateWorkspaceConfig,
   updateWorkspaceWorktrees,
   WorkspaceConfigUnreadableError,
-  type WorktreeListAuthority,
 } from './workspace-persistence';
 
 export {
@@ -61,6 +68,12 @@ export {
   type WorkspaceScriptsChange,
   type WorkspaceScriptsUpdateRequest,
 } from '@canopy/core-runtime/node/w5/workspace-metadata/settings';
+
+export {
+  normalizePausedHookKeys,
+  type WorktreeHookPauseChange,
+  type WorktreeHooksSetPausedRequest,
+} from '@canopy/core-runtime/node/w5/workspace-metadata/hook-pause';
 
 /**
  * A change to a workspace's persisted hook overrides
@@ -77,28 +90,10 @@ export type WorkspaceHooksChange =
       repos: ReadonlyArray<{ repoId: string; hooks: HookInputMap | undefined }>;
     };
 
-/**
- * A change to one worktree's paused hooks (`core.worktree.hooks.setPaused`).
- * `replace` sets the whole paused set (the renderer's toggle). `pause` and
- * `resume` add or remove only the named keys, applied to the latest row, so
- * two competing changes never undo each other.
- */
-export type WorktreeHookPauseChange =
-  | { kind: 'replace'; pausedHookKeys: readonly unknown[] }
-  | { kind: 'pause' | 'resume'; hookKeys: readonly string[] };
-
 /** `expectedRevision` is the workspace revision (`workspace:{id}`). */
 export interface WorkspaceHooksUpdateRequest extends W5BoundaryOptions {
   workspaceId: string;
   change: WorkspaceHooksChange;
-  source: ScriptHookSettingsSource;
-}
-
-/** `expectedRevision` is the row revision (`worktree:{ws}/{wt}`). */
-export interface WorktreeHooksSetPausedRequest extends W5BoundaryOptions {
-  workspaceId: string;
-  worktreeId: string;
-  change: WorktreeHookPauseChange;
   source: ScriptHookSettingsSource;
 }
 
@@ -110,9 +105,6 @@ export interface WorktreeHooksSetPausedOutcome {
   /** False when the row already had this paused set; nothing was written. */
   changed: boolean;
 }
-
-const WORKTREES_UNAVAILABLE_MESSAGE =
-  "Couldn't change this worktree's paused hooks because its worktree list couldn't be read. Try again.";
 
 function refuse(reason: ScriptHookSettingsRefusal, message: string): never {
   throw new ScriptHookSettingsRefusedError(reason, message);
@@ -171,17 +163,6 @@ function admitScope(workspaceId: string): void {
   if (!isWritableScope(workspaceId)) {
     refuse('read-only-scope', READ_ONLY_SCOPE_ERROR);
   }
-}
-
-/** Unique non-empty keys, sorted: the persisted form of `pausedHookKeys`. */
-export function normalizePausedHookKeys(keys: readonly unknown[]): string[] {
-  return Array.from(
-    new Set(
-      keys.filter(
-        (key): key is string => typeof key === 'string' && key.length > 0,
-      ),
-    ),
-  ).sort();
 }
 
 /**
@@ -383,63 +364,6 @@ export async function updateWorkspacePlanDetection(
   return workspaceSettingsCommands().updatePlanDetection(request);
 }
 
-function admitPauseChange(
-  change: WorktreeHookPauseChange,
-): WorktreeHookPauseChange {
-  if (change.kind === 'replace') {
-    const keys: unknown = change.pausedHookKeys;
-    if (!Array.isArray(keys)) {
-      refuse('invalid-request', 'Invalid paused hooks.');
-    }
-    return { kind: 'replace', pausedHookKeys: normalizePausedHookKeys(keys) };
-  }
-  const keys: unknown = change.hookKeys;
-  if (!Array.isArray(keys)) {
-    refuse('invalid-request', 'Invalid hook keys.');
-  }
-  return { kind: change.kind, hookKeys: normalizePausedHookKeys(keys) };
-}
-
-function nextPausedHookKeys(
-  current: readonly string[],
-  change: WorktreeHookPauseChange,
-): string[] {
-  if (change.kind === 'replace') {
-    return normalizePausedHookKeys(change.pausedHookKeys);
-  }
-  const next = new Set(current);
-  for (const key of change.hookKeys) {
-    if (change.kind === 'pause') next.add(key);
-    else next.delete(key);
-  }
-  return normalizePausedHookKeys(Array.from(next));
-}
-
-/**
- * Applies a paused-hook change with the desktop's persistence conventions:
- * an empty set removes the key, and the same row object is returned when
- * the set is unchanged, so nothing is written.
- */
-function applyPauseChange(
-  worktree: WorktreeData,
-  change: WorktreeHookPauseChange,
-): WorktreeData {
-  const current = normalizePausedHookKeys(worktree.pausedHookKeys ?? []);
-  const next = nextPausedHookKeys(current, change);
-  if (
-    current.length === next.length &&
-    current.every((key, index) => key === next[index])
-  ) {
-    return worktree;
-  }
-  if (next.length === 0) {
-    const cleared = { ...worktree };
-    delete cleared.pausedHookKeys;
-    return cleared;
-  }
-  return { ...worktree, pausedHookKeys: next };
-}
-
 /**
  * The typed in-process boundary of `core.worktree.hooks.setPaused`: the
  * renderer's `worktree:set-paused-hooks`, the portal's `portal.hook.pause`
@@ -458,105 +382,51 @@ function applyPauseChange(
 export async function setWorktreeHooksPaused(
   request: WorktreeHooksSetPausedRequest,
   wire?: W5WireDecisionCall<W5WorktreeHooksPausedOutcome>,
+  routeCaller?: HookPauseRouteCaller,
 ): Promise<WorktreeHooksSetPausedOutcome> {
-  const { workspaceId, worktreeId, expectedRevision } = request;
-  admitScope(workspaceId);
-  validateId(worktreeId, 'worktreeId');
-  const change = admitPauseChange(request.change);
-  const resource: W5Resource = { kind: 'worktree', workspaceId, worktreeId };
-
-  let live: WorktreeData | undefined;
-  const outcome = await settingsRunner(wire)(
-    {
-      operation: 'core.worktree.hooks.setPaused',
-      source: request.source,
-      idempotencyKey: request.idempotencyKey,
-      parameters: () => ({ workspaceId, worktreeId, change }),
+  // A wired call's receipt and principal live in main, so it stays here.
+  const routed = wire
+    ? undefined
+    : await routeWorktreeHookPause(request, routeCaller);
+  if (routed)
+    return {
+      ...routed,
+      worktree: {
+        ...worktreeDataFromW5Outcome(request.workspaceId, routed.worktree),
+        ...(routed.worktree.pausedHookKeys === undefined
+          ? {}
+          : { pausedHookKeys: routed.worktree.pausedHookKeys }),
+      },
+    };
+  const host = wire
+    ? desktopW5WireCommandHost<ScriptHookSettingsSource>(
+        wire.principalId,
+        wire.admitAddress ?? ((): Promise<void> => Promise.resolve()),
+      )
+    : desktopW5WorkspaceCommandHost<ScriptHookSettingsSource>();
+  const { outcome, live } = await createWorktreeHookPauseCommand<WorktreeData>({
+    ...host,
+    worktrees: {
+      edit: (workspaceId, update) =>
+        updateWorkspaceWorktrees(workspaceId, update),
     },
-    () => Promise.resolve(),
-    wireW5Decode<W5WorktreeHooksPausedOutcome>(
-      decodeW5WorktreeHooksPausedOutcome,
-      wire,
-    ),
-    (_admitted, options, save) => {
-      async function stageWorktreeHooksPaused(): Promise<W5WorktreeHooksPausedOutcome> {
-        await checkW5ExpectedRevision(resource, expectedRevision);
-        const result: {
-          worktree?: WorktreeData;
-          changed: boolean;
-          authority?: WorktreeListAuthority;
-          unserved?: W5NamedUnreadableError;
-        } = { changed: false };
-        await updateWorkspaceWorktrees(workspaceId, (worktrees, read) => {
-          result.authority = read?.authority;
-          result.unserved = read?.unserved;
-          const index = worktrees.findIndex(
-            (worktree) => worktree.uuid === worktreeId,
-          );
-          const target = worktrees[index];
-          if (!target) return worktrees;
-          const next = applyPauseChange(target, change);
-          result.worktree = next;
-          result.changed = next !== target;
-          return result.changed
-            ? worktrees.map((worktree, position) =>
-                position === index ? next : worktree,
-              )
-            : worktrees;
-        });
-        const { worktree } = result;
-        if (!worktree) {
-          // An unreadable list, or a row this version cannot read, is not
-          // proof that the worktree is gone.
-          if (
-            result.authority === 'unreadable' ||
-            result.authority === 'partial'
-          ) {
-            refuse(
-              'worktrees-unavailable',
-              result.unserved
-                ? `${result.unserved.message} This worktree's paused hooks weren't changed.`
-                : WORKTREES_UNAVAILABLE_MESSAGE,
-            );
-          }
-          refuse(
-            'not-found',
-            `Worktree ${worktreeId} not found in project ${workspaceId}`,
-          );
-        }
-        live = worktree;
-        return save({
-          worktree: {
-            ...w5WorktreeOutcomeFromRow(worktree),
-            ...(worktree.pausedHookKeys === undefined
-              ? {}
-              : { pausedHookKeys: worktree.pausedHookKeys }),
-          },
-          pausedHookKeys: normalizePausedHookKeys(
-            worktree.pausedHookKeys ?? [],
-          ),
-          changed: result.changed,
-        });
-      }
-      return withW5Commit(
-        {
-          ...options,
-          locks: [
-            { kind: 'list', path: w5RecordReadPaths.worktrees(workspaceId) },
-          ],
-          expectedRevisions: w5ExpectedRevision(resource, expectedRevision),
-        },
-        stageWorktreeHooksPaused,
-      );
-    },
-  );
+    isWritableScope: (workspaceId) => isWritableScope(workspaceId),
+    readOnlyScopeMessage: READ_ONLY_SCOPE_ERROR,
+    outcomeRow: (row) => ({
+      ...w5WorktreeOutcomeFromRow(row),
+      ...(row.pausedHookKeys === undefined
+        ? {}
+        : { pausedHookKeys: row.pausedHookKeys }),
+    }),
+    decode: wireW5Decode(decodeW5WorktreeHooksPausedOutcome, wire),
+  })(request);
   return {
     ...outcome,
     worktree:
       request.idempotencyKey === undefined && live !== undefined
         ? live
         : {
-            ...worktreeDataFromW5Outcome(workspaceId, outcome.worktree),
+            ...worktreeDataFromW5Outcome(request.workspaceId, outcome.worktree),
             ...(outcome.worktree.pausedHookKeys === undefined
               ? {}
               : { pausedHookKeys: outcome.worktree.pausedHookKeys }),

@@ -1,3 +1,10 @@
+import {
+  copyPortableChatScope,
+  copyPortableHistory,
+  flushStagedScope,
+  installPreparedHistory,
+  withTransferStaging,
+} from '../lib/cowork-chat-transfer';
 import { readChatArchiveMetadata } from '../lib/chat-archives';
 import { migrateLegacyChatScope } from '../lib/legacy-chat-migration';
 import { ChatStateV2Backend } from '../services/chat-state-v2-backend';
@@ -940,16 +947,19 @@ async function exportProject(
     await getChatStateService().captureStorageScope(
       { projectId: workspaceId, worktreeId },
       new ChatStorageV2(targetPath, worktreeId),
+      false,
+      copyPortableChatScope,
     );
   }
   await exportWorkEntryRegistry(workspaceId, targetPath);
-  for (const chatId of await listHistoryChatIds(req.projectId))
-    await getStandaloneHistoryStorage(workspaceId, chatId);
   const chatHistorySource = getWorkspaceChatHistoryRootDir(workspaceId);
   if (await pathIsDirectory(chatHistorySource)) {
-    await cp(chatHistorySource, join(targetPath, 'chat-history'), {
-      recursive: true,
-    });
+    await assertImportTreeHasNoSymlinks(chatHistorySource);
+    await copyPortableHistory(
+      chatHistorySource,
+      join(targetPath, 'chat-history'),
+      false,
+    );
   }
 
   return { exportedPath: targetPath };
@@ -989,7 +999,7 @@ interface CoworkWorkspaceImportSources {
   chatArchivesDirSource?: string;
   /** Single flat tab file from a legacy bundle (restored to home.json). */
   chatTabsSource?: string;
-  chatHistorySource?: string;
+  preparedHistory?: string;
 }
 
 async function preflightCoworkWorkspaceContents(
@@ -1006,7 +1016,6 @@ async function preflightCoworkWorkspaceContents(
     sources.workEntriesSource,
     sources.chatArchivesDirSource,
     sources.chatTabsSource,
-    sources.chatHistorySource,
   ]) {
     if (source && (await pathExists(source))) {
       await assertImportTreeHasNoSymlinks(source);
@@ -1034,185 +1043,120 @@ async function preflightCoworkWorkspaceContents(
   }
 }
 
-async function stripImportedApprovalStateFromHistoryDirectory(
-  workspaceId: string,
-  historyRootDir: string,
-): Promise<void> {
-  for (const directoryEntry of await readdir(historyRootDir, {
-    withFileTypes: true,
-  })) {
-    if (!directoryEntry.isDirectory()) continue;
-    const chatId = directoryEntry.name;
-    validateId(chatId, 'chatId');
-    const store = await getStandaloneHistoryStorage(
-      workspaceId,
-      chatId,
-      historyRootDir,
-    );
-    if (!store) continue;
-    const backend = new ChatStateV2Backend(store);
-    const state = await backend.state();
-    const entry = state.archivesFile.archived.find(
-      (entry) => entry.tab.id === chatId,
-    );
-    if (
-      entry &&
-      (entry.tab.approvalMode !== undefined ||
-        entry.tab.sessionApprovalRules !== undefined)
-    )
-      await backend.transact(
-        () => [
-          {
-            type: 'archive.upserted',
-            entry: {
-              ...entry,
-              tab: {
-                ...entry.tab,
-                approvalMode: undefined,
-                sessionApprovalRules: undefined,
-              },
-            },
-          },
-        ],
-        { source: 'import' },
-      );
-  }
-}
-
 /** Copies bundle content into a newly created cowork workspace. */
 async function restoreCoworkWorkspaceContents(
   workspaceId: string,
   sources: CoworkWorkspaceImportSources,
 ): Promise<void> {
   await preflightCoworkWorkspaceContents(sources);
-  const staging = join(
-    getWorkspaceDir(workspaceId),
-    `chat-import-${randomUUID()}`,
-  );
-  await mkdir(staging, { recursive: true });
-  const home = getWorkspaceHomeDir(workspaceId);
-  assertInsideWorkspaceDir(workspaceId, home);
-  if (sources.homeSource && (await pathIsDirectory(sources.homeSource))) {
-    await cp(sources.homeSource, home, { recursive: true });
-  }
+  await withTransferStaging(async (staging) => {
+    const home = getWorkspaceHomeDir(workspaceId);
+    assertInsideWorkspaceDir(workspaceId, home);
+    if (sources.homeSource && (await pathIsDirectory(sources.homeSource))) {
+      await cp(sources.homeSource, home, { recursive: true });
+    }
 
-  if (
-    sources.chatTabsDirSource &&
-    (await pathIsDirectory(sources.chatTabsDirSource))
-  ) {
-    const chatTabsDir = join(staging, 'chats');
-    assertInsideWorkspaceDir(workspaceId, chatTabsDir);
-    await cp(sources.chatTabsDirSource, chatTabsDir, { recursive: true });
-  }
+    if (
+      sources.chatTabsDirSource &&
+      (await pathIsDirectory(sources.chatTabsDirSource))
+    ) {
+      const chatTabsDir = join(staging, 'chats');
+      await cp(sources.chatTabsDirSource, chatTabsDir, { recursive: true });
+    }
 
-  if (
-    sources.workEntriesSource &&
-    (await pathExists(sources.workEntriesSource))
-  ) {
-    await importWorkEntryRegistry(workspaceId, sources.workEntriesSource);
-  }
+    if (
+      sources.workEntriesSource &&
+      (await pathExists(sources.workEntriesSource))
+    ) {
+      await importWorkEntryRegistry(workspaceId, sources.workEntriesSource);
+    }
 
-  if (
-    sources.chatArchivesDirSource &&
-    (await pathIsDirectory(sources.chatArchivesDirSource))
-  ) {
-    const chatArchivesDir = join(staging, 'chat-archives');
-    assertInsideWorkspaceDir(workspaceId, chatArchivesDir);
-    await cp(sources.chatArchivesDirSource, chatArchivesDir, {
-      recursive: true,
-    });
-  }
-
-  if (sources.chatTabsSource && (await pathExists(sources.chatTabsSource))) {
-    const chatTabsDestination = join(
-      staging,
-      'chats',
-      `${COWORK_HOME_WORKTREE_ID}.json`,
-    );
-    assertInsideWorkspaceDir(workspaceId, chatTabsDestination);
-    await mkdir(dirname(chatTabsDestination), { recursive: true });
-    await cp(sources.chatTabsSource, chatTabsDestination);
-  }
-
-  if (
-    sources.chatHistorySource &&
-    (await pathIsDirectory(sources.chatHistorySource))
-  ) {
-    const stagedChatHistory = join(staging, 'chat-history');
-    const chatHistoryDestination = getWorkspaceChatHistoryRootDir(workspaceId);
-    assertInsideWorkspaceDir(workspaceId, stagedChatHistory);
-    assertInsideWorkspaceDir(workspaceId, chatHistoryDestination);
-    try {
-      await cp(sources.chatHistorySource, stagedChatHistory, {
+    if (
+      sources.chatArchivesDirSource &&
+      (await pathIsDirectory(sources.chatArchivesDirSource))
+    ) {
+      const chatArchivesDir = join(staging, 'chat-archives');
+      await cp(sources.chatArchivesDirSource, chatArchivesDir, {
         recursive: true,
       });
-      await stripImportedApprovalStateFromHistoryDirectory(
-        workspaceId,
-        stagedChatHistory,
-      );
-      await cp(stagedChatHistory, chatHistoryDestination, { recursive: true });
-    } finally {
-      await rm(stagedChatHistory, { recursive: true, force: true });
     }
-  }
 
-  if (sources.transcriptRoot) {
-    for (const family of ['chat-storage-v2', 'chat-storage-manifests']) {
-      const source = join(sources.transcriptRoot, family);
-      if (!(await pathIsDirectory(source)))
-        throw new Error('Transcript bundle is missing its storage closure');
-      await cp(source, join(staging, family), { recursive: true });
+    if (sources.chatTabsSource && (await pathExists(sources.chatTabsSource))) {
+      const chatTabsDestination = join(
+        staging,
+        'chats',
+        `${COWORK_HOME_WORKTREE_ID}.json`,
+      );
+      await mkdir(dirname(chatTabsDestination), { recursive: true });
+      await cp(sources.chatTabsSource, chatTabsDestination);
     }
-  }
-  const scopeIds = new Set<string>();
-  for (const family of ['chats', 'chat-archives', 'chat-storage-manifests']) {
-    const directory = join(staging, family);
-    if (!(await pathIsDirectory(directory))) continue;
-    for (const entry of await readdir(directory, { withFileTypes: true })) {
-      if (
-        !entry.isFile() ||
-        !entry.name.endsWith('.json') ||
-        entry.name.includes('.backup')
-      )
-        continue;
-      const id = entry.name.slice(0, -5);
-      validateId(id, 'scopeId');
-      scopeIds.add(id);
+
+    if (sources.transcriptRoot) {
+      for (const family of ['chat-storage-v2', 'chat-storage-manifests']) {
+        const source = join(sources.transcriptRoot, family);
+        if (!(await pathIsDirectory(source)))
+          throw new Error('Transcript bundle is missing its storage closure');
+        await cp(source, join(staging, family), { recursive: true });
+      }
     }
-  }
-  for (const scopeId of Array.from(scopeIds)) {
-    const store = new ChatStorageV2(staging, scopeId);
-    await migrateLegacyChatScope(store, {
-      tabs: join(staging, 'chats', `${scopeId}.json`),
-      archives: join(staging, 'chat-archives', `${scopeId}.json`),
-      journal: join(staging, 'chat-journals', `${scopeId}.jsonl`),
-    });
-    const state = await new ChatStateV2Backend(store).state();
-    const sanitize = (tab: PersistedChatTab): PersistedChatTab => ({
-      ...tab,
-      approvalMode: undefined,
-      sessionApprovalRules: undefined,
-    });
-    await getChatStateService().importStorageScope(
-      { projectId: workspaceId, worktreeId: scopeId },
-      store,
-      { ...state.tabsFile, tabs: state.tabsFile.tabs.map(sanitize) },
-      {
-        ...state.archivesFile,
-        archived: state.archivesFile.archived.map((entry) => ({
-          ...entry,
-          tab: sanitize(entry.tab),
-        })),
-      },
-    );
-  }
-  await rm(staging, { recursive: true });
+    const scopeIds = new Set<string>();
+    for (const family of ['chats', 'chat-archives', 'chat-storage-manifests']) {
+      const directory = join(staging, family);
+      if (!(await pathIsDirectory(directory))) continue;
+      for (const entry of await readdir(directory, { withFileTypes: true })) {
+        if (
+          !entry.isFile() ||
+          !entry.name.endsWith('.json') ||
+          entry.name.includes('.backup')
+        )
+          continue;
+        const id = entry.name.slice(0, -5);
+        validateId(id, 'scopeId');
+        scopeIds.add(id);
+      }
+    }
+    for (const scopeId of Array.from(scopeIds)) {
+      const store = new ChatStorageV2(staging, scopeId);
+      if (!(await store.journalFile()))
+        await migrateLegacyChatScope(store, {
+          tabs: join(staging, 'chats', `${scopeId}.json`),
+          archives: join(staging, 'chat-archives', `${scopeId}.json`),
+          journal: join(staging, 'chat-journals', `${scopeId}.jsonl`),
+        });
+      await flushStagedScope(store);
+      const portable = new ChatStorageV2(join(staging, 'portable'), scopeId);
+      await copyPortableChatScope(store, portable);
+      const state = await new ChatStateV2Backend(portable).state();
+      const sanitize = (tab: PersistedChatTab): PersistedChatTab => ({
+        ...tab,
+        approvalMode: undefined,
+        sessionApprovalRules: undefined,
+      });
+      await getChatStateService().importStorageScope(
+        { projectId: workspaceId, worktreeId: scopeId },
+        portable,
+        { ...state.tabsFile, tabs: state.tabsFile.tabs.map(sanitize) },
+        {
+          ...state.archivesFile,
+          archived: state.archivesFile.archived.map((entry) => ({
+            ...entry,
+            tab: sanitize(entry.tab),
+          })),
+        },
+      );
+    }
+  });
 
   // Any restored flat home.json (a pre-entry export, or a new-shape bundle
   // whose source workspace never migrated) splits into work entries here —
   // the global startup marker is already set on this install, so the import
   // is the only chance to convert it.
   await migrateWorkspaceChatsToWorkEntries(workspaceId);
+  if (sources.preparedHistory) {
+    const destination = getWorkspaceChatHistoryRootDir(workspaceId);
+    assertInsideWorkspaceDir(workspaceId, destination);
+    await installPreparedHistory(sources.preparedHistory, destination);
+  }
 }
 
 /** Overwrites the newly created workspace's index color / cowork settings block from an imported manifest. */
@@ -1388,28 +1332,35 @@ async function importProject(
   }
 
   const manifest = await readCoworkWorkspaceExportManifest(sourcePath);
-  if (manifest) {
-    const sources: CoworkWorkspaceImportSources = {
-      transcriptRoot: manifest.version === 2 ? sourcePath : undefined,
-      homeSource: join(sourcePath, 'home'),
-      chatTabsDirSource: join(sourcePath, 'chats'),
-      workEntriesSource: workEntryRegistryBundleSource(sourcePath),
-      chatArchivesDirSource: join(sourcePath, 'chat-archives'),
-      chatHistorySource: join(sourcePath, 'chat-history'),
-    };
-    await preflightCoworkWorkspaceContents(sources);
-    return serializeChatProjectOperation(() =>
-      importCoworkWorkspaceBundle(manifest, sources),
-    );
-  }
-  const sources: CoworkWorkspaceImportSources = {
-    chatTabsSource: join(sourcePath, 'chat-tabs.json'),
-    chatHistorySource: join(sourcePath, 'history'),
-  };
+  const sources: CoworkWorkspaceImportSources = manifest
+    ? {
+        transcriptRoot: manifest.version === 2 ? sourcePath : undefined,
+        homeSource: join(sourcePath, 'home'),
+        chatTabsDirSource: join(sourcePath, 'chats'),
+        workEntriesSource: workEntryRegistryBundleSource(sourcePath),
+        chatArchivesDirSource: join(sourcePath, 'chat-archives'),
+      }
+    : { chatTabsSource: join(sourcePath, 'chat-tabs.json') };
   await preflightCoworkWorkspaceContents(sources);
-  return serializeChatProjectOperation(() =>
-    importLegacyProjectBundle(sourcePath, sources),
-  );
+  const restore = (
+    preparedHistory?: string,
+  ): Promise<StandaloneProjectImportResponse> =>
+    serializeChatProjectOperation(() => {
+      const prepared = { ...sources, preparedHistory };
+      return manifest
+        ? importCoworkWorkspaceBundle(manifest, prepared)
+        : importLegacyProjectBundle(sourcePath, prepared);
+    });
+
+  const history = join(sourcePath, manifest ? 'chat-history' : 'history');
+  if (!(await pathExists(history))) return restore();
+  await assertImportTreeHasNoSymlinks(history);
+  if (!(await pathIsDirectory(history))) return restore();
+  return withTransferStaging(async (staging) => {
+    const prepared = join(staging, 'chat-history');
+    await copyPortableHistory(history, prepared, true);
+    return restore(prepared);
+  });
 }
 
 export function registerStandaloneChatHandlers(): void {

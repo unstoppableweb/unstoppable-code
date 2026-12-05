@@ -5,11 +5,17 @@ import { promisify } from 'node:util';
 import * as fs from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { isPeImageForArch } from './lib/pe-signature.mjs';
 
 const run = promisify(execFile);
 
-async function windowsCompilerEnvironment() {
-  if (process.env.VCToolsInstallDir) return process.env;
+async function windowsCompilerEnvironment(arch) {
+  if (
+    process.env.VCToolsInstallDir &&
+    (arch !== 'arm64' ||
+      process.env.VSCMD_ARG_TGT_ARCH?.toLowerCase() === 'arm64')
+  )
+    return process.env;
   const programFiles =
     process.env['ProgramFiles(x86)'] ?? process.env.ProgramFiles;
   const systemRoot = process.env.SystemRoot ?? process.env.SYSTEMROOT;
@@ -17,6 +23,10 @@ async function windowsCompilerEnvironment() {
     throw new Error(
       'The Windows SDK and Visual Studio C++ build tools are required',
     );
+  const vcComponent =
+    arch === 'arm64'
+      ? 'Microsoft.VisualStudio.Component.VC.Tools.ARM64'
+      : 'Microsoft.VisualStudio.Component.VC.Tools.x86.x64';
   const { stdout } = await run(
     path.join(programFiles, 'Microsoft Visual Studio/Installer/vswhere.exe'),
     [
@@ -24,7 +34,7 @@ async function windowsCompilerEnvironment() {
       '-products',
       '*',
       '-requires',
-      'Microsoft.VisualStudio.Component.VC.Tools.x86.x64',
+      vcComponent,
       '-property',
       'installationPath',
     ],
@@ -43,7 +53,7 @@ async function windowsCompilerEnvironment() {
       '/d',
       '/s',
       '/c',
-      `"call "${developerCommand}" -no_logo -arch=x64 >nul && set"`,
+      `"call "${developerCommand}" -no_logo -arch=${arch} >nul && set"`,
     ],
     { windowsVerbatimArguments: true, timeout: 30_000, maxBuffer: 1_048_576 },
   );
@@ -86,6 +96,7 @@ for (const target of targets) {
       'darwin-arm64',
       'darwin-x64',
       'win32-x64',
+      'win32-arm64',
       'linux-x64',
       'linux-arm64',
     ].includes(target)
@@ -120,7 +131,9 @@ for (const target of targets) {
   try {
     fresh =
       (await fs.readFile(marker, 'utf8')) === digest &&
-      (await fs.stat(binary)).size > 0;
+      (await fs.stat(binary)).size > 0 &&
+      (target !== 'win32-arm64' ||
+        isPeImageForArch(await fs.readFile(binary), 'arm64'));
   } catch {
     /* First build. */
   }
@@ -131,6 +144,7 @@ for (const target of targets) {
   const temporary = `${binary}.${randomUUID()}.tmp${process.platform === 'win32' ? '.exe' : ''}`;
   try {
     if (process.platform === 'win32') {
+      const arch = target.slice('win32-'.length);
       // The release/developer build environment supplies the Windows SDK and
       // MSVC developer environment. No runtime compiler is shipped or invoked.
       await run(
@@ -146,10 +160,11 @@ for (const target of targets) {
           source,
           `/Fe:${temporary}`,
           `/Fo:${temporary}.obj`,
+          ...(arch === 'arm64' ? ['/link', '/MACHINE:ARM64'] : []),
         ],
         {
           cwd: directory,
-          env: await windowsCompilerEnvironment(),
+          env: await windowsCompilerEnvironment(arch),
           timeout: 60_000,
           maxBuffer: 1_048_576,
         },

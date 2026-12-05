@@ -685,12 +685,58 @@ function scopeOf(params: unknown): CanopyWorkspaceScope | undefined {
   return parsed.success ? parsed.data : undefined;
 }
 
+/** The hook pause names its worktree in its params, not a scope (CAN-8885). */
+function hookPauseScopeOf(params: unknown): CanopyWorkspaceScope | undefined {
+  if (
+    typeof params !== 'object' ||
+    params === null ||
+    !('workspaceId' in params) ||
+    !('worktreeId' in params)
+  )
+    return undefined;
+  const parsed = CanopyWorkspaceScopeSchema.safeParse({
+    workspaceId: params.workspaceId,
+    worktreeId: params.worktreeId,
+  });
+  return parsed.success ? parsed.data : undefined;
+}
+
+/**
+ * The records have no such worktree: the root lookup refused the scope, or
+ * found no root for it. A root that fails to resolve on disk is not this.
+ */
+function namesNoWorktree(error: unknown): boolean {
+  if (!(error instanceof CanopyOperationError)) return false;
+  const { kind, code, details } = error.payload;
+  if (kind === 'not_found' && code === 'worker.filesystem.root.notFound')
+    return true;
+  return (
+    error.runtimeCause === undefined &&
+    typeof details === 'object' &&
+    details !== null &&
+    !Array.isArray(details) &&
+    details.fence === 'unresolved'
+  );
+}
+
+/** A hook pause for a missing worktree, refused as the settings boundary refuses it. */
+function hookPauseNotFound(scope: CanopyWorkspaceScope): CanopyOperationError {
+  return new CanopyOperationError({
+    kind: 'not_found',
+    code: 'core.worktree.notFound',
+    message: `Worktree ${scope.worktreeId ?? ''} not found in project ${scope.workspaceId}`,
+    details: { reason: 'not-found' },
+    retry: { kind: 'never' },
+  });
+}
+
 /**
  * The core's guard on every forwarded `worker.filesystem.*` and `worker.git.*`
- * instruction (CAN-4730 E2-G, CAN-4731): every one is a write, so a future one
- * is fenced by default. A reserved workspace is refused as the desktop refuses
- * it; any other write needs a resolvable worktree that no owner has fenced, and
- * a Git write must name that worktree.
+ * instruction (CAN-4730 E2-G, CAN-4731), and on the hosted worktree hook pause
+ * (CAN-8885): every one is a write, so a future one is fenced by default. A
+ * reserved workspace is refused as the desktop refuses it; any other write
+ * needs a resolvable worktree that no owner has fenced, and a Git write or a
+ * hook pause must name that worktree.
  */
 /**
  * The Git writes that change a repository's shared refs, and so may change
@@ -801,17 +847,19 @@ export function createMutationFenceGuard(options: {
   readonly listRecordedWorktrees?: RecordedWorktreeList;
 }): RuntimeInstructionGuard {
   return async (operation, params) => {
+    const hookPause = operation === 'core.worktree.hooks.setPaused';
     if (
+      !hookPause &&
       !operation.startsWith('worker.filesystem.') &&
       !operation.startsWith('worker.git.')
     )
       return;
-    const scope = scopeOf(params);
+    const scope = hookPause ? hookPauseScopeOf(params) : scopeOf(params);
     const repositoryScoped = REPOSITORY_SCOPED_GIT_WRITES.has(operation);
     // Any other Git write's fence is its worktree's, so it must name one.
     if (
       !scope?.workspaceId ||
-      (operation.startsWith('worker.git.') &&
+      ((hookPause || operation.startsWith('worker.git.')) &&
         !repositoryScoped &&
         scope.worktreeId === undefined)
     )
@@ -832,11 +880,17 @@ export function createMutationFenceGuard(options: {
         options.registry,
         options.lookupWorktreeRoot,
       );
-    const key = await worktreeFenceKey(
-      scope.workspaceId,
-      scope.worktreeId,
-      options.lookupWorktreeRoot,
-    );
+    let key: string;
+    try {
+      key = await worktreeFenceKey(
+        scope.workspaceId,
+        scope.worktreeId,
+        options.lookupWorktreeRoot,
+      );
+    } catch (error) {
+      if (hookPause && namesNoWorktree(error)) throw hookPauseNotFound(scope);
+      throw error;
+    }
     return options.registry.admit(key, scope);
   };
 }

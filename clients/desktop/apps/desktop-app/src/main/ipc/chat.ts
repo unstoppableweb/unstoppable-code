@@ -246,7 +246,10 @@ import {
   trackSettledChatQuestions,
 } from '../chat-questions/respond';
 import { normalizeAccountMcpSelections } from '../mcp/account-catalog';
-import { getChatStateService } from '../services/chat-state-service';
+import {
+  getChatStateService,
+  REMOTE_CONTINUATION_REFUSAL,
+} from '../services/chat-state-service';
 import {
   assertChatPairingAuthorized,
   ChatSendAuthorizationRevokedError,
@@ -5064,6 +5067,13 @@ export function registerChatHandlers(
     if (req.chatId !== undefined) {
       validateId(req.chatId, 'chatId');
     }
+    // Another computer's continuation is refused at its fork (CAN-8827), so
+    // its handoff summary isn't generated either (CAN-9101 replaces both).
+    if (
+      isRemoteBridgeSender(_event.sender) &&
+      readHandoffSummaryKind(req.kind) === 'continue-on-other-harness'
+    )
+      throw new Error(REMOTE_CONTINUATION_REFUSAL);
     let workOwner: ReturnType<typeof resolveSessionWorkOwner> | undefined;
     if (req.chatId) {
       const sourceSession = {

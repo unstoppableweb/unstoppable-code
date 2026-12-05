@@ -43,6 +43,8 @@ export const BACKGROUND_SERVICE_CONSUMERS = [
   'pull_request_reads',
   // Eligible local workspace instruction reads (CAN-8801).
   'workspace_instruction_reads',
+  // Main's own worktree hook pauses (CAN-8885).
+  'worktree_hook_pauses',
   // Eligible local annotation document and thread reads (CAN-4735).
   'annotation_reads',
 ] as const;

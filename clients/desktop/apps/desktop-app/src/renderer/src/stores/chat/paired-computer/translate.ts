@@ -14,6 +14,7 @@ import {
 import type { ChatPlanReviewApproval } from '@canopy/protocol/canopy-core';
 import type { CodexSpeed } from '@canopy/protocol/automations';
 import type { ThinkingLevel } from '@canopy/protocol/thinking';
+import { readAntigravityVerification } from '@canopy/protocol/session-recovery';
 import { isWorkflowLaunchReceipt } from '@canopy/desktop-shared/lib/workflow-receipt';
 import {
   isHostOnlyInputRequest,
@@ -379,6 +380,10 @@ function sanitizePairedBlock(
           })),
         };
       }
+      const verification = readAntigravityVerification(
+        block.antigravityVerification,
+      );
+      if (verification) sanitized.antigravityVerification = verification;
       if (block.providerErrorDetails !== undefined) {
         sanitized.providerErrorDetails = block.providerErrorDetails;
       }

@@ -1,3 +1,4 @@
+import { portableChatMessage } from './portable-chat-message';
 import { stripPendingBind } from './remote-turn-pending-bind';
 import { constants as fsConstants } from 'node:fs';
 import {
@@ -390,7 +391,7 @@ export function sanitizeTabForExport(
       ? { automaticTitleState: tab.automaticTitleState }
       : {}),
     ...(tab.description !== undefined ? { description: tab.description } : {}),
-    messages: tab.messages,
+    messages: tab.messages.map(portableChatMessage),
     ...(memoryByMessageId ? { memoryByMessageId } : {}),
     ...(agentArtifactCarryByTurn ? { agentArtifactCarryByTurn } : {}),
     createdAt: tab.createdAt,

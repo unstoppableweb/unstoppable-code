@@ -100,6 +100,10 @@ import {
   settleDaemonGitWrites,
 } from './canopy-runtime/electron-daemon-git-write-access';
 import {
+  registerDesktopDaemonHookPauseRoute,
+  settleDaemonHookPauses,
+} from './canopy-runtime/electron-daemon-hook-pause-access';
+import {
   disposeElectronDaemonFiles,
   getDesktopDaemonFilesRoute,
 } from './canopy-runtime/electron-daemon-files-access';
@@ -2717,6 +2721,8 @@ async function cleanupRuntimeResources(
     await daemonTerminalsTeardown;
     // CAN-4731: a routed Git write settles before its daemon session closes.
     await stages.bestEffort('daemon-git-writes', settleDaemonGitWrites);
+    // CAN-8885: so does a routed hook pause.
+    await stages.bestEffort('daemon-hook-pauses', settleDaemonHookPauses);
     await stages.bestEffort(
       'electron-daemon-connections',
       async (): Promise<void> => {
@@ -6047,6 +6053,8 @@ void app.whenReady().then(async (): Promise<void> => {
     workspaceServices: createDesktopW5CachedWorkspaceServices(),
   });
   setDesktopCanopyRuntime(desktopCanopyRuntime);
+  // CAN-8885: main's unwired hook pauses go to the daemon where selected.
+  registerDesktopDaemonHookPauseRoute();
   // CAN-8244 phase 01f2: a workflow assistant scope's chat data leaves main
   // only toward its pinned owner, decided on every outbound message.
   setWorkflowScopeSelectedOwnerReader(

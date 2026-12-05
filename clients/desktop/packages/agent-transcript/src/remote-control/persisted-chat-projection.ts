@@ -1,4 +1,7 @@
-import { readSessionResumeFailure } from '@canopy/protocol/session-recovery';
+import {
+  readAntigravityVerification,
+  readSessionResumeFailure,
+} from '@canopy/protocol/session-recovery';
 import {
   readAutoResumeMetadata,
   readChatAutoResume,
@@ -87,6 +90,8 @@ export interface RemoteControlChatProjectionLimits {
   arrayMaxItems?: number;
   /** Nested child text is a part; root text remains on the message. */
   includeText?: boolean;
+  /** Include Google's account-specific link only for the owner's chat view. */
+  includeAntigravityVerification?: boolean;
   /**
    * Also project turn timers that have not completed, and mark their message
    * as still streaming. Off for the portal wire, where a live timer row
@@ -658,6 +663,8 @@ export function persistedParts(
       if (
         block.type === 'text' &&
         (limits.includeText ||
+          (limits.includeAntigravityVerification &&
+            block.antigravityVerification !== undefined) ||
           block.providerErrorDetails !== undefined ||
           readSessionResumeFailure(block.sessionResumeFailure) !== undefined ||
           isClaudeAiCreditsFallbackErrorCode(block.errorCode) ||
@@ -681,6 +688,14 @@ export function persistedParts(
                 : {}),
               ...(modelAccessFailure ? { modelAccessFailure } : {}),
               ...(sessionResumeFailure ? { sessionResumeFailure } : {}),
+              ...(limits.includeAntigravityVerification &&
+              block.antigravityVerification
+                ? {
+                    antigravityVerification: readAntigravityVerification(
+                      block.antigravityVerification,
+                    ),
+                  }
+                : {}),
               text: truncateText(
                 stripMemoryCitationTags(block.text),
                 partTextMaxChars,
@@ -1016,6 +1031,9 @@ export function persistedMessageToRemoteControlMessage(
     .flatMap((block) =>
       block.type === 'text' &&
       block.providerErrorDetails === undefined &&
+      !(
+        limits.includeAntigravityVerification && block.antigravityVerification
+      ) &&
       readSessionResumeFailure(block.sessionResumeFailure) === undefined &&
       !isClaudeAiCreditsFallbackErrorCode(block.errorCode) &&
       !isCodexAccountModelAccessFailure(block.modelAccessFailure)

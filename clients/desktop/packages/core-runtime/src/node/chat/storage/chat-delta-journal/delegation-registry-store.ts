@@ -2831,6 +2831,17 @@ export async function* scanDelegationRegistryAnswerReferences(
   transcriptsRoot: string,
   chatId: string,
 ): AsyncGenerator<PersistedToolOutputReference | null> {
+  for await (const effect of committedRegistryEffects(transcriptsRoot, chatId))
+    yield effect.kind === 'delegation-result' &&
+    effect.entry.answer.kind === 'body'
+      ? effect.entry.answer.ref
+      : null;
+}
+
+async function* committedRegistryEffects(
+  transcriptsRoot: string,
+  chatId: string,
+): AsyncGenerator<DelegationRegistryJournalEffect> {
   validateChatId(chatId);
   const storage = registryStorage(transcriptsRoot);
   const root = chatRoot(transcriptsRoot, chatId);
@@ -2907,10 +2918,7 @@ export async function* scanDelegationRegistryAnswerReferences(
           identityKey(effectIdentity(record.effect)) !== identityKey(identity)
         )
           fail('corruption', 'Committed registry segment chain mismatch');
-        yield record.effect.kind === 'delegation-result' &&
-        record.effect.entry.answer.kind === 'body'
-          ? record.effect.entry.answer.ref
-          : null;
+        yield record.effect;
         previousDigest = record.entriesSha256;
         expectedSequence += 1;
         offset = newline + 1;
@@ -2926,6 +2934,70 @@ export async function* scanDelegationRegistryAnswerReferences(
         'Registry answer-reference scan did not reach high-water',
       );
   }
+}
+
+/** Rebuild a private captured registry only when a projected physical child log
+ * changes a recorded result. Logical settlement keys/digests, admissions and
+ * all other effects are replayed unchanged by the normal checkpoint writer. */
+export async function projectCapturedRegistryResults(
+  sourceRoot: string,
+  capturedRoot: string,
+  chatId: string,
+  digestFor: (target: DelegationTranscriptTarget) => string | undefined,
+): Promise<void> {
+  const effects = (): AsyncGenerator<DelegationRegistryJournalEffect> =>
+    committedRegistryEffects(sourceRoot, chatId);
+  let changed = false;
+  for await (const effect of effects()) {
+    if (
+      effect.kind === 'delegation-result' &&
+      digestFor(effect.target) !== undefined
+    ) {
+      changed = true;
+      break;
+    }
+  }
+  if (!changed) return;
+  await rm(chatRoot(capturedRoot, chatId), { recursive: true, force: true });
+  const registry = new DelegationRegistryStore(capturedRoot);
+  const identities = new Map<string, RegistryIdentity>();
+  const pending: DelegationRegistryJournalEffect[] = [];
+  const drain = async (): Promise<void> => {
+    if (!pending.length) return;
+    await registry.append(chatId, pending);
+    const checkpoints = await Promise.all(
+      Array.from(identities.values(), (identity) =>
+        registry.highWater(identity),
+      ),
+    );
+    await registry.checkpointChat(checkpoints);
+    pending.length = 0;
+    identities.clear();
+  };
+  for await (const effect of effects()) {
+    const identity = effectIdentity(effect);
+    identities.set(identityKey(identity), identity);
+    const digest =
+      effect.kind === 'delegation-result'
+        ? digestFor(effect.target)
+        : undefined;
+    pending.push(
+      effect.kind === 'delegation-result' && digest !== undefined
+        ? {
+            ...effect,
+            entry: {
+              ...effect.entry,
+              settlement: {
+                ...effect.entry.settlement,
+                finalItemsDigest: digest,
+              },
+            },
+          }
+        : effect,
+    );
+    if (pending.length === SEGMENT_ENTRY_LIMIT) await drain();
+  }
+  await drain();
 }
 
 export async function registrySnapshotDigest(

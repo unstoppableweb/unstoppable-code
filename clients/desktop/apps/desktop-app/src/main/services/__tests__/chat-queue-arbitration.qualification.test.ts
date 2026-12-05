@@ -3,7 +3,11 @@ import type * as SenderContext from '../../agent-messaging/sender-context';
 import { AgentSenderContextError } from '../../agent-messaging/sender-context';
 import { TurnAuthPreflightBlockedError } from '../../lib/auth-preflight-error';
 import { TurnHeldForBackgroundWorkError } from '../../lib/turn-session-reuse';
-import { TerminalDeliveryRefusedError } from '../chat-dispatch-authorization';
+import {
+  ChatSendAuthorizationRevokedError,
+  TerminalDeliveryRefusedError,
+} from '../chat-dispatch-authorization';
+import { AutoModelRoutingInProgressError } from '../../model-routing/in-progress-error';
 import {
   createQueueHarness,
   queuedRequest,
@@ -26,14 +30,22 @@ afterEach(() => {
   mockSetupAwait = undefined;
 });
 
+const mockCancelRetainedTerminalAgentInput = jest.fn<
+  Promise<string>,
+  [unknown, string]
+>(() => Promise.resolve('not_found'));
 jest.mock('../chat-state-service', () => ({
   getChatStateService: (): Record<string, jest.Mock> => ({
-    cancelRetainedTerminalAgentInput: jest.fn(() =>
-      Promise.resolve('not_found'),
-    ),
+    cancelRetainedTerminalAgentInput: mockCancelRetainedTerminalAgentInput,
     editRetainedTerminalAgentInput: jest.fn(() => Promise.resolve('not_found')),
   }),
 }));
+afterEach(() => {
+  mockCancelRetainedTerminalAgentInput.mockReset();
+  mockCancelRetainedTerminalAgentInput.mockImplementation(() =>
+    Promise.resolve('not_found'),
+  );
+});
 
 const target = { projectId: 'ws-1', worktreeId: 'wt-1', chatId: 'chat-1' };
 
@@ -235,6 +247,196 @@ describe('chat queue arbitration (CAN-4112)', () => {
     await harness.flush();
     expect(harness.dispatches).toHaveLength(2);
     expect(harness.dispatches[1]?.request.userMessageId).toBe('m2');
+  });
+
+  describe("an agent's retained terminal input on Stop or cancel (CAN-8931)", () => {
+    const sender = {
+      kind: 'bot' as const,
+      botId: 'sender-bot',
+      taskId: 'sender-task',
+      chatId: 'sender-chat',
+    };
+    const agentRequest = (userMessageId: string): ChatSendMessageRequest => ({
+      ...queuedRequest(target, userMessageId),
+      agentSent: { sender, chatTitle: 'Sender', projectLabel: 'Sender' },
+      agentSenderProvenance: {
+        version: 1,
+        capturedAt: '2026-01-01T00:00:00.000Z',
+        acceptedInputId: userMessageId,
+        sender,
+        owner: { kind: 'none' },
+      },
+    });
+    const withdrawnIds = (): string[] =>
+      mockCancelRetainedTerminalAgentInput.mock.calls.map((call) => call[1]);
+    // One queued row whose dispatch rejects; `stop` cancels its preparation
+    // first, as a Stop that lands while it dispatches does.
+    const dispatchOnce = async (
+      request: ChatSendMessageRequest,
+      rejection: Error,
+      stop: boolean,
+    ): Promise<{ harness: QueueHarness; dispatched: () => number }> => {
+      const preparation = { cancelled: false, finish: (): void => undefined };
+      let dispatched = 0;
+      const harness = createQueueHarness({
+        beginTurnPreparation: () => preparation,
+        dispatch: () => {
+          dispatched += 1;
+          if (stop) preparation.cancelled = true;
+          return Promise.reject(rejection);
+        },
+      });
+      harness.service.hydratePersistedInput(request, 'row-1', 'desktop', 1);
+      harness.service.releaseInputOwnership(target);
+      await harness.flush();
+      return { harness, dispatched: () => dispatched };
+    };
+
+    it('withdraws it once when Stop ends the dispatch, and never sends the row again', async () => {
+      const { harness, dispatched } = await dispatchOnce(
+        agentRequest('agent-1'),
+        new AutoModelRoutingInProgressError(),
+        true,
+      );
+      expect(dispatched()).toBe(1);
+      expect(queuedRowIds(harness)).toEqual([]);
+      expect(withdrawnIds()).toEqual(['agent-1']);
+    });
+
+    it('retries a failed withdraw, and the row still settles as stopped', async () => {
+      mockCancelRetainedTerminalAgentInput.mockRejectedValueOnce(
+        new Error('chat storage unavailable'),
+      );
+      const { harness, dispatched } = await dispatchOnce(
+        agentRequest('agent-1'),
+        new AutoModelRoutingInProgressError(),
+        true,
+      );
+      expect(dispatched()).toBe(1);
+      expect(queuedRowIds(harness)).toEqual([]);
+      expect(withdrawnIds()).toEqual(['agent-1', 'agent-1']);
+    });
+
+    it("keeps it without Stop, on a pairing refusal, and for a row that is not an agent's", async () => {
+      await dispatchOnce(
+        agentRequest('agent-1'),
+        new AutoModelRoutingInProgressError(),
+        false,
+      );
+      await dispatchOnce(
+        agentRequest('agent-2'),
+        new ChatSendAuthorizationRevokedError(),
+        false,
+      );
+      await dispatchOnce(
+        queuedRequest(target, 'plain-1'),
+        new AutoModelRoutingInProgressError(),
+        true,
+      );
+      expect(withdrawnIds()).toEqual([]);
+    });
+
+    it('settles a refused, stopped input once a deletion freeze that cut its saves short rolls back', async () => {
+      let paired = true;
+      let current = { cancelled: false, finish: (): void => undefined };
+      let deletion: { rollback: () => void } | undefined;
+      const harness = createQueueHarness({
+        beginTurnPreparation: () => {
+          current = { cancelled: false, finish: (): void => undefined };
+          return current;
+        },
+        dispatch: (_request, _origin, _fromQueue, authorization) => {
+          current.cancelled = true;
+          paired = false;
+          authorization?.canDispatch?.();
+          return Promise.reject(new ChatSendAuthorizationRevokedError());
+        },
+      });
+      // A worktree deletion freezes the queue as the Stop settles, before
+      // its saves run.
+      mockCancelRetainedTerminalAgentInput.mockImplementationOnce(() => {
+        deletion = harness.service.beginWorktreeDeletion(
+          target.projectId,
+          target.worktreeId,
+        );
+        return Promise.resolve('not_found');
+      });
+      harness.service.hydratePersistedInput(
+        agentRequest('agent-1'),
+        'row-1',
+        'desktop',
+        1,
+      );
+      // The controller's pairing check reaches dispatch as the app's does.
+      jest
+        .spyOn(
+          harness.service as unknown as {
+            registerDispatchOwner: (...args: unknown[]) => unknown;
+          },
+          'registerDispatchOwner',
+        )
+        .mockImplementation((...args: unknown[]) => ({
+          userMessageId: args[3],
+          canDispatch:
+            (args[4] as (() => boolean) | undefined) ?? ((): boolean => true),
+        }));
+      await expect(
+        harness.service.force(
+          target,
+          'row-1',
+          undefined,
+          undefined,
+          () => paired,
+        ),
+      ).rejects.toBeInstanceOf(ChatSendAuthorizationRevokedError);
+      const settledIds = (): unknown[] =>
+        harness.persisted.flatMap((save) =>
+          save.mutation?.type === 'settle-agent-input'
+            ? [save.mutation.request.userMessageId]
+            : [],
+        );
+      expect(settledIds()).toEqual([]);
+      deletion?.rollback();
+      await harness.flush();
+      expect(settledIds()).toEqual(['agent-1']);
+      expect(harness.persisted.at(-1)?.queuedMessageIds).not.toContain('row-1');
+    });
+
+    it('withdraws it when its queued row is cancelled', async () => {
+      const harness = createQueueHarness();
+      // The first row is dispatching, so the rows behind it stay queued.
+      harness.service.hydratePersistedInput(
+        queuedRequest(target, 'plain-0'),
+        'row-1',
+        'desktop',
+        1,
+      );
+      harness.service.hydratePersistedInput(
+        agentRequest('agent-1'),
+        'row-2',
+        'desktop',
+        2,
+      );
+      harness.service.hydratePersistedInput(
+        queuedRequest(target, 'plain-1'),
+        'row-3',
+        'desktop',
+        3,
+      );
+      const held = harness.holdNextDispatch();
+      harness.service.releaseInputOwnership(target);
+      await harness.flush();
+      await expect(harness.service.cancel(target, 'row-2')).resolves.toBe(
+        'applied',
+      );
+      await expect(harness.service.cancel(target, 'row-3')).resolves.toBe(
+        'applied',
+      );
+      await harness.flush();
+      expect(withdrawnIds()).toEqual(['agent-1']);
+      held.release();
+      await harness.flush();
+    });
   });
 
   it('force stops the running turn before it sends', async () => {

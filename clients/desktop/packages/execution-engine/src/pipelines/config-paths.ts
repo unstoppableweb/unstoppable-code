@@ -57,6 +57,7 @@ type BundledTarget =
   | 'darwin-arm64'
   | 'darwin-x64'
   | 'win32-x64'
+  | 'win32-arm64'
   | 'linux-x64'
   | 'linux-arm64';
 
@@ -67,8 +68,11 @@ function getBundledTarget(): BundledTarget | null {
   ) {
     return `darwin-${process.arch}`;
   }
-  if (hostOperatingSystem() === 'win32' && process.arch === 'x64') {
-    return 'win32-x64';
+  if (
+    hostOperatingSystem() === 'win32' &&
+    (process.arch === 'x64' || process.arch === 'arm64')
+  ) {
+    return `win32-${process.arch}`;
   }
   if (
     hostOperatingSystem() === 'linux' &&

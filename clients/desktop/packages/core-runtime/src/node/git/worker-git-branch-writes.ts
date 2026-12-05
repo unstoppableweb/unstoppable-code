@@ -26,6 +26,7 @@ import {
   gitBranchDeleteName,
   GitBranchWriteInterrupted,
   GitBranchWriteRefusal,
+  GitCheckoutCreationError,
   renameGitBranch,
   type GitBranchDeletePort,
   type GitBranchWritePort,
@@ -127,6 +128,8 @@ interface FamilyCodes<Code extends WorkerGitWriteErrorCode> {
   readonly scopeUnsupported: Code;
   readonly callerRefused: Code;
   readonly refusals: Partial<Record<GitBranchWriteRefusalReason, Code>>;
+  /** A create that may have changed Git state before it failed (CAN-4731). */
+  readonly creationIncomplete?: Code;
 }
 
 const CHECKOUT_CODES: FamilyCodes<WorkerGitCheckoutErrorCode> = {
@@ -151,6 +154,7 @@ const CREATE_CODES: FamilyCodes<WorkerGitBranchCreateErrorCode> = {
     'invalid-start-point': 'worker.git.branch.invalidStartPoint',
     'head-changed': 'worker.git.branch.headChanged',
   },
+  creationIncomplete: 'worker.git.branch.creationIncomplete',
 };
 
 const RENAME_CODES: FamilyCodes<WorkerGitBranchRenameErrorCode> = {
@@ -230,6 +234,27 @@ function typedError<Code extends WorkerGitWriteErrorCode>(
           },
           error.hostCause ?? error,
         );
+  // The state summary is Canopy's own text, never Git's (CAN-7113), so a
+  // routed create keeps the branch name and whether it was created.
+  if (
+    error instanceof GitCheckoutCreationError &&
+    codes.creationIncomplete !== undefined
+  )
+    return new CanopyOperationError(
+      {
+        kind: 'failed_precondition',
+        code: codes.creationIncomplete,
+        message: error.message.slice(0, 4_096),
+        details: {
+          branch: error.branch,
+          ...(error.branchExists !== undefined && {
+            branchExists: error.branchExists,
+          }),
+        },
+        retry: REFRESH,
+      },
+      error,
+    );
   if (error instanceof GitBranchWriteRefusal) {
     const kind = REFUSAL_KINDS[error.reason];
     return new CanopyOperationError(

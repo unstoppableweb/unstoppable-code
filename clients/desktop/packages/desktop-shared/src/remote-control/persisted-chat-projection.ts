@@ -206,6 +206,7 @@ export function projectPersistedChatTranscript(input: {
           ...REMOTE_CONTROL_CHAT_UNBOUNDED_LIMITS,
           includeInFlightTurnTimers: true,
           includeLocalImageSources: true,
+          includeAntigravityVerification: true,
         }
       : { includeAssetReferences: input.scope !== 'app_advisor' };
   // Only the LIVE turn — the messages after the last user message — may

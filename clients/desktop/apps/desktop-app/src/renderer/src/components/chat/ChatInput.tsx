@@ -12,6 +12,7 @@ import { OrgProjectConnectorsNoticeHost } from './OrgProjectConnectorsNoticeHost
 import type { ModelRecoveryFreshness } from '@/lib/modelRecoveryLease';
 import { creditNoticeVisibility } from '@canopy/ui-shared/lib';
 import { useSuggestionsClaimApi } from '@canopy/ui-app/suggestions';
+import { isShortcutEvent } from '@canopy/ui-app/find';
 import { importedChatNoticeTitle } from '@/components/import-projects/importProjectsCopy';
 import { useDesktopFilesGuestGate } from '@/hooks/useDesktopFilesGuestGate';
 import {
@@ -8920,14 +8921,23 @@ function ChatInputContent({
       e.preventDefault();
       handleSend();
     }
-    // Cmd+Shift+Enter → approve plan exit (suppressed in edit-queued mode
+    // ⌘/Ctrl+Shift+Enter → approve plan exit (suppressed in edit-queued mode
     // since the plan-exit bar is hidden and Cancel/Save own the action row).
     if (
       !isEditingQueued &&
-      e.key === 'Enter' &&
-      e.shiftKey &&
-      e.metaKey &&
-      pendingExit
+      pendingExit &&
+      isShortcutEvent(
+        {
+          key: e.key,
+          shiftKey: e.shiftKey,
+          altKey: e.altKey,
+          metaKey: e.metaKey,
+          ctrlKey: e.ctrlKey,
+          isComposing: e.nativeEvent.isComposing,
+        },
+        'Enter',
+        { shift: true },
+      )
     ) {
       e.preventDefault();
       handleApprove();

@@ -36,6 +36,7 @@ import {
 } from 'node:fs';
 import { createRequire } from 'node:module';
 import { delimiter, dirname, join, posix, relative, sep } from 'node:path';
+import { PE_HEADER_SEARCH_BYTES, isPeImageForArch } from './pe-signature.mjs';
 import { blankSourceMapDirectives } from './source-map-directives.mjs';
 
 /** The staged directory's name beside the daemon executable. */
@@ -178,12 +179,18 @@ const FORMATS = { darwin: 'mach-o', linux: 'elf', win32: 'pe' };
 /** `null` when the file is a binary for exactly this target, else the reason. */
 export function binaryMismatch(path, target) {
   const { platform, arch } = splitTarget(target);
-  const found = binaryArchitecture(readHeader(path, 4096));
+  const bytes = readHeader(
+    path,
+    target === 'win32-arm64' ? PE_HEADER_SEARCH_BYTES * 2 : 4096,
+  );
+  const found = binaryArchitecture(bytes);
   if (found === null) return 'is not a recognized binary';
   if (found.format !== FORMATS[platform])
     return `is ${found.format}, expected ${FORMATS[platform]}`;
   if (found.arches.length !== 1 || found.arches[0] !== arch)
     return `is ${found.arches.join(' ')}, expected ${arch}`;
+  if (target === 'win32-arm64' && !isPeImageForArch(bytes, arch))
+    return `is not a valid ${arch} PE32+ image`;
   return null;
 }
 

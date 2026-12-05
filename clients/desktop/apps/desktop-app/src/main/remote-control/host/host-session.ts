@@ -746,7 +746,10 @@ export class RemoteHostSession {
     // Bot memory stays on this computer (CAN-8201).
     projectedArgs = projectControllerBotMemoryPush(channel, projectedArgs);
     // So does host-only remote provenance (CAN-8335).
-    const hostOnly = projectControllerHostOnly(projectedArgs);
+    const hostOnly = projectControllerHostOnly(
+      projectedArgs,
+      this.options.session.grant,
+    );
     if (Array.isArray(hostOnly)) projectedArgs = hostOnly;
     const urlArgs = projectControllerPush(channel, projectedArgs);
     // A browser's sign-in text may be held back or split (its scrubber).
@@ -1019,6 +1022,7 @@ export class RemoteHostSession {
               delivered,
               hostBotMemoryReads(bridge),
             ),
+            this.options.session.grant,
           ),
         );
         const result =

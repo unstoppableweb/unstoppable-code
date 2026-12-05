@@ -2696,6 +2696,48 @@ export function runAgentActionConformance<H>(
       );
 
       t.it(
+        'keeps Google verification links out of agent transcript replies',
+        async () => {
+          const url =
+            'https://accounts.google.com/v3/signin/continue?plt=fixture';
+          const text = 'Verify your Google account, then try again.';
+          const row = {
+            id: 'verification',
+            role: 'system' as const,
+            timestamp: 1,
+            blocks: [
+              { type: 'text' as const, text, antigravityVerification: { url } },
+            ],
+          };
+          const current = await session({
+            ...world,
+            transcript: { ...world.transcript, rows: [row] },
+          });
+          for (const action of [
+            { type: 'chat.transcript.page', target },
+            { ...blocksAction, messageId: row.id },
+          ]) {
+            if (!offered(current, action.type)) continue;
+            const { json, result } = await current.dispatch(action);
+            checkEqual(at(json, 'ok'), true, `${action.type} completed`);
+            check(
+              result.text.includes(text),
+              `${action.type} retained the guidance`,
+            );
+            check(
+              !result.text.includes(url),
+              `${action.type} withheld the challenge`,
+            );
+          }
+          checkEqual(
+            row.blocks[0]?.antigravityVerification.url,
+            url,
+            'owner keeps the challenge',
+          );
+        },
+      );
+
+      t.it(
         'reconstructs exact Unicode content using byte offsets and nextOffset',
         async () => {
           const current = await session();

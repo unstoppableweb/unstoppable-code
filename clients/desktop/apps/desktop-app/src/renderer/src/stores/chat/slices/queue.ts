@@ -120,7 +120,13 @@ export function queuedEditStart(
       edit.resumable &&
       edit.worktreeKey === openedIn?.worktreeKey &&
       edit.chatId === openedIn.chatId &&
-      edit.id === queuedMessageEditFailureKey(message),
+      edit.id === queuedMessageEditFailureKey(message) &&
+      // A paired row's draft resumes only under the pairing it was typed
+      // under (CAN-9091).
+      (!isPairedScopeKey(edit.worktreeKey) ||
+        editorFences
+          .get(JSON.stringify([edit.worktreeKey, edit.chatId]))
+          ?.isCurrent() === true),
   );
   return {
     resumed,
@@ -376,6 +382,10 @@ onPairedOneWindowOff(() => {
         map.delete(key);
     }
   tryChatStoreApi()?.setState((state) => ({
+    // A paired row's kept draft ends with its edit (CAN-9091).
+    unsavedQueuedEdits: state.unsavedQueuedEdits.filter(
+      (edit) => !edit.resumable || !isPairedScopeKey(edit.worktreeKey),
+    ),
     worktreeChats: Object.fromEntries(
       Object.entries(state.worktreeChats).map(([key, chats]) => [
         key,
@@ -577,9 +587,8 @@ export const createQueueSlice: StateCreator<
       )
       ?.queuedMessages.some((row) => queuedMessageEditFailureKey(row) === id);
     // A row still queued (its editor closed for a tab switch) keeps the draft
-    // for its next editor, shown only if the row leaves (CAN-8902). A paired
-    // computer's row doesn't yet (CAN-9091).
-    if (stillQueued && isPairedScopeKey(openedIn.worktreeKey)) return;
+    // for its next editor, shown only if the row leaves (CAN-8902), a paired
+    // computer's row too (CAN-9091).
     get().keepUnsavedQueuedEdit({
       ...openedIn,
       id,

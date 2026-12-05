@@ -14,8 +14,10 @@ import {
 } from 'node:fs/promises';
 import { basename, join, posix, relative, resolve, sep } from 'node:path';
 import { Readable } from 'node:stream';
+import { buffer } from 'node:stream/consumers';
 import { pipeline } from 'node:stream/promises';
 import { ZipFile } from 'yazl';
+import { chatEvidenceHasVerification } from './feedback-chat-evidence';
 import {
   MAX_FEEDBACK_ARCHIVE_BYTES,
   MAX_FEEDBACK_ARCHIVE_ENTRIES,
@@ -191,6 +193,7 @@ type BundleEntry =
       sourceRoot: string;
       stats: Stats;
       omitForSize: boolean;
+      rawChatEvidence: boolean;
       scrub?: FeedbackScrubMode;
       scrubOptions?: FeedbackScrubOptions;
     };
@@ -336,6 +339,10 @@ export class FeedbackBundleBuilder {
             sourceRoot: options.sourceRoot,
             stats: fileStat,
             omitForSize: options.omitForSize === true,
+            rawChatEvidence:
+              options.scrub === undefined &&
+              (options.allowChatContent === true ||
+                options.allowTranscript === true),
             ...(options.scrub === undefined ? {} : { scrub: options.scrub }),
             ...(options.scrubOptions === undefined
               ? {}
@@ -584,6 +591,21 @@ export class FeedbackBundleBuilder {
                   resolveClosed();
                 });
               });
+              if (entry.rawChatEvidence) {
+                // Canonical journals wrap JSON in checksummed frames. Don't
+                // rewrite those bytes or send an account challenge to support.
+                // Check the same bounded bytes that would go into the ZIP (one
+                // admitted file at a time), not a separate read of a live file.
+                const bytes = await buffer(source);
+                if (await chatEvidenceHasVerification(bytes, entry.path)) {
+                  this.included.delete(entry.path);
+                  this.recordSkipped(entry.path, 'policy-excluded');
+                  settle(null, Readable.from([]));
+                } else {
+                  settle(null, Readable.from([bytes]));
+                }
+                return;
+              }
               if (entry.scrub === undefined) {
                 settle(null, source);
                 return;

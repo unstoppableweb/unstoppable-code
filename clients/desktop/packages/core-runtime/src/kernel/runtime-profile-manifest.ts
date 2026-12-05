@@ -21,6 +21,7 @@ import {
   CORE_MUTATION_FENCE_STREAM_DEFINITIONS,
   CORE_W5_RECOVERY_INSTRUCTIONS,
   CORE_TRANSPORT_STREAM_DEFINITIONS,
+  CORE_GUARDED_SETTINGS_INSTRUCTION_DEFINITIONS,
   CORE_WORKSPACE_COMMAND_INSTRUCTION_DEFINITIONS,
   CORE_WORKSPACE_METADATA_INSTRUCTION_DEFINITIONS,
   CORE_WORKSPACE_RECORDS_INSTRUCTION_DEFINITIONS,
@@ -104,6 +105,11 @@ const CATALOG = {
     'core.workspace.update':
       CORE_WORKSPACE_COMMAND_INSTRUCTION_DEFINITIONS['core.workspace.update'],
     ...CORE_WORKSPACE_METADATA_INSTRUCTION_DEFINITIONS,
+    // The worktree hook pause the daemon's W5 host composes (CAN-8885).
+    'core.worktree.hooks.setPaused':
+      CORE_GUARDED_SETTINGS_INSTRUCTION_DEFINITIONS[
+        'core.worktree.hooks.setPaused'
+      ],
     // The terminal operations the daemon's terminal module composes
     // (CAN-5088); the web core serves the first set too (CAN-4160).
     ...WORKER_TERMINAL_INSTRUCTION_DEFINITIONS,

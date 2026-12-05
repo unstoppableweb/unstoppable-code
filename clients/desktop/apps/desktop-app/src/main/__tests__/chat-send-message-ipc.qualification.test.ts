@@ -570,6 +570,8 @@ const mockRemoteSenders = new Map<number, () => boolean>();
 const mockSendRefusalReaders = new Set<number>();
 jest.mock('../remote-control/host/bridge-window', () => ({
   ...jest.requireActual<object>('../remote-control/host/bridge-window'),
+  isRemoteBridgeSender: (sender?: { id?: number }): boolean =>
+    typeof sender?.id === 'number' && mockRemoteSenders.has(sender.id),
   resolveRemoteBridgeSender: (sender?: { id?: number }): string | null =>
     typeof sender?.id === 'number' && mockRemoteSenders.has(sender.id)
       ? 'controller-device'
@@ -1427,6 +1429,43 @@ afterEach(() => {
 });
 
 describe('chat:send-message IPC qualification (CAN-5897)', () => {
+  it("refuses another computer's Continue on <provider> summary before the model runs (CAN-8827)", async () => {
+    const utils = await import('../agents/utils');
+    const generate = jest.mocked(utils.generateHandoffSummary);
+    const request = {
+      projectId: 'proj-1',
+      worktreeId: 'wt-1',
+      chatId: 'chat-1',
+      kind: 'continue-on-other-harness',
+      conversationText: 'User: hi',
+    };
+    mockRemoteSenders.set(4242, () => true);
+    try {
+      generate.mockClear();
+      await expect(
+        getHandler(IPC_CHANNELS.chatGenerateHandoffSummary)(
+          { sender: { id: 4242 } },
+          request,
+        ),
+      ).rejects.toBeInstanceOf(Error);
+      expect(generate).not.toHaveBeenCalled();
+      // This computer's own window is not refused by it.
+      const local = await Promise.resolve(
+        getHandler(IPC_CHANNELS.chatGenerateHandoffSummary)(
+          { sender: { id: 7 } },
+          request,
+        ),
+      ).then(
+        () => 'ok',
+        () => 'failed',
+      );
+      expect(local).toBe('ok');
+      expect(generate).toHaveBeenCalledTimes(1);
+    } finally {
+      mockRemoteSenders.delete(4242);
+    }
+  });
+
   beforeEach(() => {
     jest.clearAllMocks();
     getChatQueueService().resetForTests();

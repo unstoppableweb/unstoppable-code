@@ -17,6 +17,8 @@ import {
 } from '@canopy/protocol/llm-gateway';
 import { ClaudeAiCreditsFallbackError } from './ClaudeAiCreditsFallbackError';
 import { codexAgentState } from './agent-block-state';
+import { readAntigravityVerification } from '@canopy/protocol/session-recovery';
+import { openSignInLink } from '@/lib/remote-control/open-sign-in-link';
 import {
   Children,
   createContext,
@@ -33,6 +35,7 @@ import {
 } from 'react';
 import {
   AccountProxySwitchLine,
+  AntigravityVerificationNotice,
   type AnsweredQuestionDisplay,
   AnsweredQuestionsBlock,
   ApprovalSafetyDeniedNotice,
@@ -1434,6 +1437,17 @@ export const ChatBlockRenderer = memo(function ChatBlockRenderer({
       );
 
     case 'text': {
+      const verification = readAntigravityVerification(
+        block.antigravityVerification,
+      );
+      if (verification) {
+        return (
+          <AntigravityVerificationNotice
+            verification={verification}
+            openInBrowser={openSignInLink}
+          />
+        );
+      }
       if (block.providerErrorDetails !== undefined) {
         return (
           <div data-chat-notice>

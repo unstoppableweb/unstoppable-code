@@ -1,3 +1,9 @@
+import {
+  portableAncillaryPath,
+  portableEvidencePaths,
+  writePortableRows,
+  type PortableChatProjection,
+} from './portable-chat-capture';
 import { enumerateDelegationRegistryAnswerReferences } from './chat-delta-journal/delegation-registry-store';
 import { createHash, randomUUID } from 'node:crypto';
 import { createReadStream, type BigIntStats } from 'node:fs';
@@ -1251,6 +1257,7 @@ export class ChatStorageV2 {
       archive: ChatArchiveIndex;
       recovery: ChatRecoveryIndex;
     }) => void,
+    projection?: PortableChatProjection,
   ): Promise<void> {
     const prior =
       migrationTails.get(destination.directory) ?? Promise.resolve();
@@ -1340,6 +1347,7 @@ export class ChatStorageV2 {
           if ((await destination.authority()) === 'v2') {
             if (
               !updateMetadata &&
+              !projection &&
               (await treeDigest(this.directory, includeCapturePath)) ===
                 (await treeDigest(destination.directory))
             ) {
@@ -1392,17 +1400,37 @@ export class ChatStorageV2 {
           const staging = `${destination.directory}.staging-${migrationId}`;
           try {
             const sourceTreeDigest = await treeDigest(this.directory);
+            const evidence = projection
+              ? await portableEvidencePaths(
+                  this.directory,
+                  indexes,
+                  treeFiles(this.directory),
+                  projection,
+                )
+              : undefined;
             const sourceDigest = await copyTreeVerified(
               this.directory,
               staging,
-              includeCapturePath,
+              evidence
+                ? (path): boolean =>
+                    includeCapturePath(path) &&
+                    (portableAncillaryPath(path) || evidence.has(path))
+                : includeCapturePath,
             );
+            if (projection)
+              await writePortableRows(
+                this.directory,
+                staging,
+                indexes,
+                sourceFormat === 'v4',
+                projection,
+              );
             // A caller-held lease excludes writes; this second digest also detects
             // unexpected external modifications before authority publication.
             if (sourceTreeDigest !== (await treeDigest(this.directory)))
               throw new Error('Chat capture source changed during copy');
-            if (updateMetadata) {
-              if (sourceFormat !== 'v4') updateMetadata(indexes);
+            if (projection || updateMetadata) {
+              if (sourceFormat !== 'v4') updateMetadata?.(indexes);
               await writeJson(
                 chatIndexRecord(destination.sealing, 'live-index.json'),
                 join(staging, 'live-index.json'),
@@ -1454,7 +1482,9 @@ export class ChatStorageV2 {
               scopeId: destination.scopeId,
               migrationId,
               sourceRevision: indexes.live.revision,
-              sourceDigest,
+              sourceDigest: projection
+                ? await treeDigest(destination.directory)
+                : sourceDigest,
               cleanupComplete: true,
             };
             await writeJson(
