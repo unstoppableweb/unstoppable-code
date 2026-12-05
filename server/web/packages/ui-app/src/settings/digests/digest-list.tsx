@@ -84,7 +84,7 @@ export function DigestList({
   const { blockClassName } = useSettingsPrivacy();
   if (digests.length === 0) {
     return (
-      <Surface variant="raised">
+      <Surface variant="elevated" corner="16">
         <p className="p-5 text-s fg-secondary">{emptyMessage}</p>
       </Surface>
     );
@@ -145,7 +145,8 @@ export function DigestList({
             ) : (
               <div className="opacity-80">
                 <Surface
-                  variant="raised"
+                  variant="elevated"
+                  corner="16"
                   padding="default"
                   data-testid={`digest-list-item-${digest.externalId}`}
                   data-digest-status={digest.status}

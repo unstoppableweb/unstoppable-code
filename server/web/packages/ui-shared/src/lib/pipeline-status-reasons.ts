@@ -36,7 +36,7 @@ export function pipelineStatusReasonCopy(reason: PipelineStatusReason): {
 } {
   if (reason.kind === 'provider_sign_in')
     return {
-      heading: 'Paused for Codex sign-in.',
+      heading: 'Paused for Codex login.',
       helper:
         'Resume this run when you are ready. Completed steps will be retained.',
     };
@@ -71,7 +71,7 @@ export function pipelineStatusReasonCopy(reason: PipelineStatusReason): {
   if (reason.kind === 'provider_authentication_required') {
     return {
       heading: `${provider} authentication is required.`,
-      helper: `Sign in to ${provider}, then resume this run.`,
+      helper: `Log in to ${provider}, then resume this run.`,
     };
   }
   if (reason.kind === 'provider_usage_limit') {
@@ -163,7 +163,7 @@ export function compactPipelineStatusReasonLabel(
   if (groups.length !== 1) return `Paused · ${groups.length} issues`;
   const reason = groups[0].reasons[0];
   const provider = providerLabel(reason);
-  if (reason.kind === 'provider_sign_in') return 'Paused for sign-in';
+  if (reason.kind === 'provider_sign_in') return 'Paused for login';
   if (reason.kind === 'app_shutdown') return 'Application stopped';
   if (reason.kind === 'owner_lost') return 'Connection lost';
   if (reason.kind === 'host_rollover') return 'Machine replaced';
@@ -171,7 +171,7 @@ export function compactPipelineStatusReasonLabel(
   if (reason.kind === 'input_required') return 'Needs input';
   if (reason.kind === 'provider_usage_limit') return `${provider} usage limit`;
   if (reason.kind === 'provider_authentication_required') {
-    return `${provider} sign-in required`;
+    return `${provider} login required`;
   }
   if (reason.code === 'model_capacity') return `${provider} at capacity`;
   if (reason.kind === 'provider_temporarily_unavailable') {

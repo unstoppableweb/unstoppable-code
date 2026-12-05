@@ -316,7 +316,7 @@ export function CustomizeRowSignInStatus({
         aria-disabled={signIn.busy || undefined}
         onClick={signIn.busy ? undefined : signIn.run}
       >
-        {signIn.busy ? 'Signing in…' : 'Sign in'}
+        {signIn.busy ? 'Logging in…' : 'Log in'}
       </ControlButton>
     </span>
   );

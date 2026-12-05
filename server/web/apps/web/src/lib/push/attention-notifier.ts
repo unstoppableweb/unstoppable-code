@@ -68,7 +68,7 @@ function attentionCopy(transition: AttentionTransition): PushCopy {
       case 'usage_limit':
         return 'Usage limit hit';
       case 'auth_required':
-        return 'Sign in to continue';
+        return 'Log in to continue';
       case 'error':
         return 'Run needs attention';
     }

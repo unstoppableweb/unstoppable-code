@@ -46,7 +46,7 @@ export async function mapAppleProfileToUser(
 
   if (!emailVerified) {
     throw new APIError('BAD_REQUEST', {
-      message: 'Apple sign-in requires a verified email address.',
+      message: 'Apple login requires a verified email address.',
     });
   }
 

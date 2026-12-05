@@ -11,14 +11,19 @@ import {
   gatewayModelsSchema,
   gatewayBaseUrlSchema,
   gatewayDisplayNameSchema,
+  gatewayKindSchema,
 } from '@canopy/protocol/model-gateway';
-import { AI_GATEWAY_PRESETS } from '@canopy/protocol/model-gateway/presets';
+import {
+  AI_GATEWAY_KINDS,
+  AI_GATEWAY_PRESETS,
+} from '@canopy/protocol/model-gateway/presets';
 import type { AgentActionCatalogEntry } from '../../catalog/types';
 import type { AgentActionFamilyJsonSchema } from '../../surface/family';
 
 const KNOWN_GATEWAYS = AI_GATEWAY_PRESETS.flatMap((preset) =>
   preset.baseUrl === null ? [] : [`${preset.name} ${preset.baseUrl}`],
 ).join(', ');
+const GATEWAY_KIND_HELP = `Set gatewayKind ${AI_GATEWAY_KINDS.map((kind) => `"${kind}"`).join(' or ')} for that gateway at a self-hosted or custom URL; omit it for any other gateway.`;
 
 export const AI_GATEWAY_ACTION_TYPES = [
   'settings.ai_gateway.get',
@@ -33,6 +38,7 @@ const patchSchema = z
   .strictObject({
     displayName: gatewayDisplayNameSchema.optional(),
     baseUrl: gatewayBaseUrlSchema.nullable().optional(),
+    gatewayKind: gatewayKindSchema.nullable().optional(),
     models: gatewayModelsSchema.optional(),
     enabled: z.boolean().optional(),
     onlyThisGateway: z.boolean().optional(),
@@ -54,6 +60,7 @@ export const aiGatewayActionSchema = z.discriminatedUnion('type', [
     type: z.literal('settings.ai_gateway.connect'),
     scope: gatewayScopeSchema,
     baseUrl: gatewayBaseUrlSchema,
+    gatewayKind: gatewayKindSchema.optional(),
   }),
   z
     .strictObject({
@@ -104,6 +111,12 @@ export const aiGatewayActionCatalog: readonly AgentActionCatalogEntry[] =
               required: true,
               description: `HTTPS gateway endpoint. Known gateways: ${KNOWN_GATEWAYS}. Never supply an API key in tool arguments.`,
             },
+            {
+              name: 'gatewayKind',
+              type: 'string',
+              required: false,
+              description: GATEWAY_KIND_HELP,
+            },
           ]
         : []),
       ...(type.endsWith('.update')
@@ -120,7 +133,7 @@ export const aiGatewayActionCatalog: readonly AgentActionCatalogEntry[] =
               type: 'object',
               required: true,
               description:
-                'Gateway fields only. Use models or addDiscovered:true with discoveryId. Personal only: useInCloudChats (saved on the account) and useOnThisComputer (saved on this desktop only) choose where the gateway is used; both default to true, and onlyThisGateway keeps both on.',
+                'Gateway fields only. Use models or addDiscovered:true with discoveryId. Save baseUrl with the gatewayKind connect used; a new baseUrl without one clears it. Personal only: useInCloudChats (saved on the account) and useOnThisComputer (saved on this desktop only) choose where the gateway is used; both default to true, and onlyThisGateway keeps both on.',
             },
             {
               name: 'discoveryId',
@@ -157,6 +170,7 @@ export const aiGatewayActionCatalog: readonly AgentActionCatalogEntry[] =
       'API keys are collected through the secure approval prompt, never chat or action payloads.',
       'Cloud chats read gateways but cannot connect or update one: a change needs a confirmation in the Settings UI, so it is refused with missing_capability. Give the user the settings.open link to the AI gateway page instead.',
       'A Personal get returns useInCloudChats beside gateway, and on desktop also useOnThisComputer for that computer.',
+      'A get returns gatewayKind beside gateway when the gateway is a known kind at a custom URL, such as a self-hosted IBM Bob.',
     ],
   }));
 export const aiGatewayDispatchJsonSchema: AgentActionFamilyJsonSchema = {
@@ -172,6 +186,7 @@ export const aiGatewayDispatchJsonSchema: AgentActionFamilyJsonSchema = {
       additionalProperties: false,
     },
     baseUrl: { type: 'string' },
+    gatewayKind: { enum: [...AI_GATEWAY_KINDS] },
     expectedRevision: { type: 'string' },
     discoveryId: { type: 'string' },
     patch: {
@@ -182,6 +197,7 @@ export const aiGatewayDispatchJsonSchema: AgentActionFamilyJsonSchema = {
           maxLength: MODEL_GATEWAY_MAX_DISPLAY_NAME_LENGTH,
         },
         baseUrl: { type: ['string', 'null'] },
+        gatewayKind: { enum: [...AI_GATEWAY_KINDS, null] },
         models: {
           type: 'array',
           maxItems: MODEL_GATEWAY_MAX_MODELS,

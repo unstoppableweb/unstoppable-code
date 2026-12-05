@@ -132,7 +132,7 @@ const DIRECT_FAILURE_MESSAGES: Record<DirectFailureCode, string> = {
   identity_unavailable: 'This browser could not store its Remote control key.',
   relay_unsupported: 'The Remote control service is out of date.',
   host_unsupported: 'That computer needs an update first.',
-  unauthorized: 'Sign in again to use Remote control.',
+  unauthorized: 'Log in again to use Remote control.',
   feature_disabled: 'Remote control is unavailable.',
   entitlement_denied: "Remote control isn't available for this account.",
   entitlement_unavailable: 'Remote control could not check this plan.',

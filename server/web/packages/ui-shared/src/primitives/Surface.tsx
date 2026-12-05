@@ -11,87 +11,86 @@ import {
 
 /**
  * The one way to draw a box. `docs/design/surfaces.md` keeps raw elements
- * plain layout; a surface's radius, fill, edge and shadow come from here,
- * named by what the box is rather than by its classes, so a surface type has
- * one look everywhere.
+ * plain layout; a surface's radius, fill, edge and shadow come from here.
  *
- * - `outline`: a hairline box with no fill, on whatever is behind it (a
- *   bordered list, a preview frame, a group of fields).
- * - `group`: the secondary fill with a hairline edge, the grouped box of
- *   Settings and of any list of rows.
- * - `card`: the card fill with a hairline edge, a standalone item that sits
- *   on the page (a stat, a summary, a result).
- * - `raised`: the card fill lifted by the small shadow instead of an edge,
- *   for a card that floats over a busy or tinted background.
- * - `inset`: the page fill with a hairline edge, a well inside a group or
- *   card (a code sample, a nested preview).
- * - `dashed`: a dashed line with no fill, for a drop zone or an empty
- *   placeholder that is waiting for something.
+ * A box is a {@link SurfaceLevel}, named by how lifted it is, plus a
+ * {@link SurfaceCorner}. Neither says where the box is used, so a new place
+ * never needs a new style.
+ */
+
+/**
+ * How lifted a box is, lowest first. A lifted level takes its edge from its
+ * shadow token, never a border. The two unfilled ones draw a line, because a
+ * shadow has no fill to sit on, and `subtle` keeps the hairline ring.
+ *
+ * - `outline`: a hairline box with no fill.
+ * - `dashed`: a dashed line with no fill, for a drop zone or a placeholder.
+ * - `sunken`: the page fill, a well inside another box.
+ * - `subtle`: the secondary fill with no edge, a quiet grouped box.
+ * - `base`: the card fill, a standalone box on the page.
+ * - `elevated`: the card fill with a deeper shadow, over a busy background.
+ * - `floating`: the tertiary fill with the largest shadow, over the page
+ *   itself.
+ */
+export type SurfaceLevel =
+  | 'outline'
+  | 'dashed'
+  | 'sunken'
+  | 'subtle'
+  | 'base'
+  | 'elevated'
+  | 'floating';
+
+/**
+ * A full-bleed part of a page or pane, with square corners. `boundary`
+ * supplies its attached edge.
+ *
  * - `page`: the full-height page column, with base fill and primary ink.
- * - `pane`: a full-bleed page region, without rounded corners.
+ * - `pane`: a full-bleed page region.
  * - `panel`: a full-bleed card-fill work panel.
  * - `rail`: a full-bleed navigation region on the sidebar fill.
- * - `well`: a full-bleed secondary region for a media preview.
- * - `section`: an unfilled region attached to a pane. `boundary` supplies
- *   the shared edge of headers, footers, toolbars and status regions.
+ * - `well`: a full-bleed secondary region.
+ * - `section`: an unfilled region attached to a pane.
  * - `popover-footer`: an action band at the foot of a popover, on the card
  *   fill (`--bg-primary`). It meets the popover's edges (the host bleeds it through
  *   the surface inset), takes its top edge from `boundary`, and repeats the
  *   popover's inset edge over its fill (`.canopy-popover-footer`).
  */
-export type SurfaceVariant =
-  | 'outline'
-  | 'group'
-  | 'card'
-  | 'raised'
-  | 'product-preview'
-  | 'product-preview-window'
-  | 'inset'
-  | 'dashed'
+export type SurfaceRegion =
   | 'page'
   | 'centered-page'
-  | 'share-recipient-highlight'
-  | 'share-recipient'
-  | 'branch-control'
-  | 'mcp-manage-row'
-  | 'advisor-window-clear'
-  | 'gallery-banner'
-  | 'attached-action-card'
-  | 'guest-nudge'
   | 'pane'
   | 'app-pane'
   | 'startup-pane'
   | 'panel'
   | 'tinted-panel'
-  | 'review-card'
-  | 'review-composer'
-  | 'selection-comment-popover'
-  | 'mode-picker'
-  | 'advisor-shadow'
-  | 'mobile-promo-panel'
-  | 'sign-in-card'
-  | 'share-status-list'
-  | 'guidance-step'
-  | 'pairing-code'
-  | 'notice-strip'
-  | 'diagram-toolbar'
-  | 'annotation-header'
-  | 'date-chip'
-  | 'worktree-panel-group'
-  | 'workflow-icon'
-  | 'workflow-nav-current'
-  | 'workflow-nav-job'
-  | 'workflow-toolbar'
-  | 'transfer-row'
-  | 'metadata-row'
   | 'quiet-panel'
   | 'workspace-panel'
   | 'rail'
   | 'well'
-  | 'transcript-well'
-  | 'transcript-nested-well'
   | 'popover-footer'
   | 'section';
+
+/**
+ * Styles still named after the one place that uses them. Each is a row, a
+ * tinted notice, a marker or a fixed fill rather than a box on a level; they
+ * leave as their callers move to `ListRow`, `Notice` and the marker
+ * vocabulary. Never add one.
+ */
+export type SurfaceLegacy =
+  | 'share-recipient-highlight'
+  | 'share-recipient'
+  | 'branch-control'
+  | 'mcp-manage-row'
+  | 'share-status-list'
+  | 'guidance-step'
+  | 'pairing-code'
+  | 'workflow-icon'
+  | 'worktree-panel-group'
+  | 'workflow-nav-current'
+  | 'workflow-nav-job';
+
+export type SurfaceVariant = SurfaceLevel | SurfaceRegion | SurfaceLegacy;
 
 /** Attached boundaries between regions of a pane, without a rounded box. */
 export type SurfaceBoundary =
@@ -128,13 +127,20 @@ const SURFACE_BOUNDARY_CLASS: Readonly<Record<SurfaceBoundary, string>> = {
 };
 
 /**
- * The corner size. `small` gives every variant 8px corners, for a compact box
- * such as one row of a file list; `drawer` gives the composer drawer's corner
- * (`--radius-drawer`), for a box that holds drawer rows over a 4px inset, so
- * its corners nest around theirs; `default` is the variant's own corner.
- * Flat pane regions always retain square corners.
+ * The corner of a {@link SurfaceLevel} box, in pixels: `none`, `8`, `12`
+ * (the default), `16`, `20`, `24`, or `pill`. `drawer` is the composer drawer's
+ * corner (`--radius-drawer`), for a box that holds drawer rows over a 4px
+ * inset, so its corners nest around theirs. Regions are always square.
  */
-export type SurfaceSize = 'default' | 'small' | 'drawer';
+export type SurfaceCorner =
+  | 'none'
+  | '8'
+  | '12'
+  | '16'
+  | '20'
+  | '24'
+  | 'pill'
+  | 'drawer';
 
 /** A pane's height comes from its parent or the viewport, never a caller override. */
 export type SurfaceExtent =
@@ -225,146 +231,95 @@ export type SurfacePadding =
   | 'safe-area-top'
   | 'wide-trailing';
 
-/**
- * Fill, edge and shadow per variant: the one place a surface's look changes.
- * Corners are {@link SURFACE_RADIUS_CLASS}.
- */
-export const SURFACE_VARIANT_CLASS: Readonly<Record<SurfaceVariant, string>> = {
+/** Fill, edge and shadow per level: the one place a box's look changes. */
+export const SURFACE_LEVEL_CLASS: Readonly<Record<SurfaceLevel, string>> = {
   outline: `${HAIRLINE_INSET_RING_CLASS} ring-line-base`,
-  group: `bg-secondary ${HAIRLINE_INSET_RING_CLASS} ring-line-base`,
-  card: `bg-card ${HAIRLINE_INSET_RING_CLASS} ring-line-base`,
-  raised: 'bg-card shadow-sm',
-  'product-preview': 'bg-card shadow-lg',
-  'product-preview-window': 'bg-card text-xs shadow-lg',
-  inset: `bg-base ${HAIRLINE_INSET_RING_CLASS} ring-line-base`,
   dashed: 'border border-dashed border-line-secondary',
+  sunken: 'bg-base shadow-2xs',
+  // The secondary fill equals the card fill in light theme and is faint in
+  // dark, so a subtle box needs a drawn edge: the hairline ring, which is a
+  // box-shadow and not a border.
+  subtle: `bg-secondary ${HAIRLINE_INSET_RING_CLASS} ring-line-base`,
+  base: 'bg-card shadow-xs',
+  elevated: 'bg-card shadow-lg',
+  floating: 'bg-tertiary shadow-xl',
+};
+
+const SURFACE_REGION_CLASS: Readonly<Record<SurfaceRegion, string>> = {
   page: 'flex min-h-screen flex-col bg-base fg-primary',
   'centered-page': 'flex min-h-screen items-center justify-center bg-base',
-  'share-recipient-highlight':
-    'flex min-w-0 items-center gap-2 bg-success-subtle px-2 py-1 transition-colors duration-200',
-  'share-recipient':
-    'flex min-w-0 items-center gap-2 px-2 py-1 transition-colors duration-200',
-  'branch-control': 'transition-colors hover:bg-subtle',
-  'mcp-manage-row':
-    'flex items-center gap-3 px-2.5 py-2 hover:bg-fg-primary/[0.04]',
-  'advisor-window-clear': 'bg-transparent fg-primary',
-  'gallery-banner': 'bg-depth',
-  'popover-footer': 'canopy-popover-footer bg-card',
-  'attached-action-card': 'overflow-hidden bg-tertiary shadow-sm',
-  'guest-nudge': 'animate-slide-up bg-card fg-primary shadow-lg',
   pane: 'bg-base',
   'app-pane': 'bg-base fg-primary',
   'startup-pane': 'bg-base fg-primary animate-fade-in',
   panel: 'bg-card',
   'tinted-panel': 'bg-card/50',
   'quiet-panel': 'bg-fg-primary/[0.02]',
-  'review-card': 'flex flex-col gap-2 border bg-popover p-3',
-  'review-composer': 'flex flex-col gap-1.5 border bg-popover p-2',
-  'selection-comment-popover': 'flex flex-col gap-1.5 bg-popover p-2 shadow-xl',
-  'metadata-row': 'gap-x-3 gap-y-0.5 text-s border-b last:border-b-0',
-  'advisor-shadow': 'shadow-xl',
-  'mobile-promo-panel': 'bg-card shadow-xl pb-[env(safe-area-inset-bottom)]',
-  'sign-in-card': 'border bg-card/60 p-6',
+  'workspace-panel': 'min-h-55 bg-card/50',
+  rail: 'bg-sidebar',
+  well: 'bg-secondary',
+  'popover-footer': 'canopy-popover-footer bg-card',
+  section: '',
+};
+
+/** Each legacy style's classes, its fixed corner included. */
+const SURFACE_LEGACY_CLASS: Readonly<Record<SurfaceLegacy, string>> = {
+  'share-recipient-highlight':
+    'flex min-w-0 items-center gap-2 rounded-lg bg-success-subtle px-2 py-1 transition-colors duration-200',
+  'share-recipient':
+    'flex min-w-0 items-center gap-2 rounded-lg px-2 py-1 transition-colors duration-200',
+  'branch-control': 'rounded-md transition-colors hover:bg-subtle',
+  'mcp-manage-row':
+    'flex items-center gap-3 rounded-md px-2.5 py-2 hover:bg-fg-primary/[0.04]',
   'share-status-list':
-    'flex list-disc flex-col gap-1 border border-line-attention/30 bg-warning-subtle px-7 py-2 text-xs fg-secondary',
+    'flex list-disc flex-col gap-1 rounded-lg border border-line-attention/30 bg-warning-subtle px-7 py-2 text-xs fg-secondary',
   'guidance-step':
-    'mt-px flex h-5 w-5 shrink-0 items-center justify-center bg-secondary text-xs font-semibold fg-primary',
-  'pairing-code': 'bg-white p-2',
-  'notice-strip': 'border-b bg-subtle px-3 py-1.5',
-  'diagram-toolbar': 'flex items-center gap-1.5 border-b px-2.5 py-1.5',
-  'annotation-header':
-    'border-b bg-quaternary px-3 py-1.5 text-2xs font-medium fg-secondary',
-  'date-chip': 'border bg-card px-3 py-1 text-xs fg-secondary',
-  'worktree-panel-group': 'canopy-panel-group',
+    'mt-px flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-secondary text-xs font-semibold fg-primary',
+  'pairing-code': 'rounded-lg bg-white p-2',
   'workflow-icon':
-    'flex h-9 w-9 shrink-0 items-center justify-center bg-accent-subtle text-m',
+    'flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-accent-subtle text-m',
+  'worktree-panel-group': 'canopy-panel-group',
   'workflow-nav-current':
     'flex items-center bg-fg-primary/[0.04] font-semibold transition-colors',
   'workflow-nav-job':
     'flex items-center transition-colors hover:bg-fg-primary/[0.04]',
-  'workflow-toolbar':
-    'flex shrink-0 items-center gap-3 border-b bg-card px-4 py-3',
-  'transfer-row': 'flex flex-col gap-1.5 border-b px-2 py-2',
-  'mode-picker': 'ml-auto inline-flex items-center gap-1 border bg-base p-1',
-  'workspace-panel': 'min-h-55 bg-card/50',
-  rail: 'bg-sidebar',
-  well: 'bg-secondary',
-  'transcript-well': 'bg-fg-primary/[0.06]',
-  'transcript-nested-well': 'bg-fg-primary/[0.06]',
-  section: '',
+};
+
+/** Fill, edge and shadow per variant. Corners are {@link SURFACE_CORNER_CLASS}. */
+export const SURFACE_VARIANT_CLASS: Readonly<Record<SurfaceVariant, string>> = {
+  ...SURFACE_LEVEL_CLASS,
+  ...SURFACE_REGION_CLASS,
+  ...SURFACE_LEGACY_CLASS,
 };
 
 /**
  * The selected state: the accent's subtle fill and edge, for a box the user
- * picked (a plan, a project, a template). It replaces the variant's own fill
- * and edge and keeps its radius.
+ * picked (a plan, a project, a template). It replaces the level's own fill
+ * and edge and keeps its corner.
  */
 export const SURFACE_SELECTED_CLASS = `bg-accent-subtle ${HAIRLINE_INSET_RING_CLASS} ring-line-accent`;
 
-/**
- * Corners per variant. Radius nests: `inset` sits inside a `group` or `card`
- * with the smaller corner.
- */
-export const SURFACE_RADIUS_CLASS: Readonly<Record<SurfaceVariant, string>> = {
-  outline: 'rounded-lg',
-  group: 'rounded-lg',
-  card: 'rounded-xl',
-  raised: 'rounded-xl',
-  'product-preview': 'rounded-xl',
-  'product-preview-window': 'rounded-xl',
-  inset: 'rounded-md',
-  dashed: 'rounded-lg',
-  page: '',
-  'centered-page': '',
-  'share-recipient-highlight': 'rounded-lg',
-  'share-recipient': 'rounded-lg',
-  'branch-control': 'rounded-md',
-  'mcp-manage-row': 'rounded-md',
-  'advisor-window-clear': '',
-  'gallery-banner': 'rounded-lg',
-  'popover-footer': '',
-  'attached-action-card': 'rounded-lg',
-  'guest-nudge': 'rounded-xl',
-  pane: '',
-  'app-pane': '',
-  'startup-pane': '',
-  panel: '',
-  'tinted-panel': '',
-  'quiet-panel': '',
-  'review-card': 'rounded-lg',
-  'review-composer': 'rounded-lg',
-  'selection-comment-popover': 'rounded-lg',
-  'mode-picker': 'rounded-full',
-  'advisor-shadow': 'rounded-2xl',
-  'mobile-promo-panel': '',
-  'sign-in-card': 'rounded-2xl',
-  'share-status-list': 'rounded-lg',
-  'guidance-step': 'rounded-full',
-  'pairing-code': 'rounded-lg',
-  'notice-strip': '',
-  'diagram-toolbar': '',
-  'annotation-header': '',
-  'date-chip': 'rounded-full',
-  'worktree-panel-group': '',
-  'workflow-icon': 'rounded-lg',
-  'workflow-nav-current': '',
-  'workflow-nav-job': '',
-  'workflow-toolbar': '',
-  'transfer-row': '',
-  'metadata-row': '',
-  'workspace-panel': '',
-  rail: '',
-  well: '',
-  'transcript-well': 'rounded-xl',
-  'transcript-nested-well': 'rounded-lg',
-  section: '',
+/** The class of each {@link SurfaceCorner}. */
+export const SURFACE_CORNER_CLASS: Readonly<Record<SurfaceCorner, string>> = {
+  none: '',
+  '8': 'rounded-md',
+  '12': 'rounded-lg',
+  '16': 'rounded-xl',
+  '20': 'rounded-2xl',
+  '24': 'rounded-3xl',
+  pill: 'rounded-full',
+  drawer: 'rounded-drawer',
 };
 
-/** The corners of a {@link SurfaceSize} `small` box. */
-export const SURFACE_SMALL_RADIUS_CLASS = 'rounded-md';
+/** The corner a level box takes when the caller names none. */
+export const SURFACE_DEFAULT_CORNER: SurfaceCorner = '12';
 
-/** The corners of a {@link SurfaceSize} `drawer` box. */
-export const SURFACE_DRAWER_RADIUS_CLASS = 'rounded-drawer';
+function isSurfaceLevel(variant: SurfaceVariant): variant is SurfaceLevel {
+  return variant in SURFACE_LEVEL_CLASS;
+}
+
+function isSurfaceRegion(variant: SurfaceVariant): variant is SurfaceRegion {
+  return variant in SURFACE_REGION_CLASS;
+}
 
 /** The hover of a clickable box: the fill darkens, as a list row's does. */
 export const SURFACE_INTERACTIVE_CLASS = 'hover:bg-subtle';
@@ -415,7 +370,7 @@ type SurfaceAttributes = Omit<
 >;
 
 export interface SurfaceProps extends SurfaceAttributes {
-  /** What the box is; see {@link SurfaceVariant}. */
+  /** A level, a region, or a legacy style; see {@link SurfaceVariant}. */
   readonly variant: SurfaceVariant;
   /** The element to render. Compound interactive rows use CompositeListRow. */
   readonly as?: LayoutElement | typeof CompositeListRow;
@@ -436,8 +391,8 @@ export interface SurfaceProps extends SurfaceAttributes {
   readonly replay?: 'block' | 'mask';
   /** An attached pane boundary. Box variants already own their full edge. */
   readonly boundary?: SurfaceBoundary;
-  /** Corner size; see {@link SurfaceSize}. */
-  readonly size?: SurfaceSize;
+  /** The corner of a level box; see {@link SurfaceCorner}. */
+  readonly corner?: SurfaceCorner;
   /** Fill the parent's height or the viewport; intrinsic content by default. */
   readonly extent?: SurfaceExtent;
   /** Inner padding by role; `none` by default. */
@@ -465,7 +420,7 @@ export interface SurfaceProps extends SurfaceAttributes {
 /** The class list a {@link Surface} renders, for tests and lab sheets. */
 export function surfaceClassName({
   variant,
-  size = 'default',
+  corner = SURFACE_DEFAULT_CORNER,
   extent = 'content',
   padding = 'none',
   gap,
@@ -479,7 +434,7 @@ export function surfaceClassName({
 }: Pick<
   SurfaceProps,
   | 'variant'
-  | 'size'
+  | 'corner'
   | 'extent'
   | 'padding'
   | 'gap'
@@ -494,21 +449,13 @@ export function surfaceClassName({
     gap
       ? `flex${direction === 'row' ? '' : ' flex-col'} ${SPACE_ROLE_GAP_CLASS[gap]}`
       : '',
-    size === 'small' && SURFACE_RADIUS_CLASS[variant]
-      ? SURFACE_SMALL_RADIUS_CLASS
-      : size === 'drawer' && SURFACE_RADIUS_CLASS[variant]
-        ? SURFACE_DRAWER_RADIUS_CLASS
-        : SURFACE_RADIUS_CLASS[variant],
+    isSurfaceLevel(variant) ? SURFACE_CORNER_CLASS[corner] : '',
     selected ? SURFACE_SELECTED_CLASS : SURFACE_VARIANT_CLASS[variant],
-    (variant === 'pane' ||
-      variant === 'panel' ||
-      variant === 'tinted-panel' ||
-      variant === 'quiet-panel' ||
-      variant === 'workspace-panel' ||
-      variant === 'rail' ||
-      variant === 'well' ||
-      variant === 'popover-footer' ||
-      variant === 'section') &&
+    isSurfaceRegion(variant) &&
+    variant !== 'page' &&
+    variant !== 'centered-page' &&
+    variant !== 'app-pane' &&
+    variant !== 'startup-pane' &&
     !(boundary === 'frame' && selected)
       ? SURFACE_BOUNDARY_CLASS[boundary]
       : '',
@@ -527,9 +474,9 @@ export function surfaceClassName({
 }
 
 /**
- * A box drawn by role. Children never set the box's look, and the caller's
- * `className` never does either: a box that needs another look is a new
- * variant here, with its lab sheet.
+ * A box drawn by level and corner. Children never set the box's look, and
+ * the caller's `className` never does either. A box that seems to need
+ * another look takes the nearest level; it never gets a style of its own.
  */
 export function Surface({
   as: Tag = 'div',
@@ -540,7 +487,7 @@ export function Surface({
   nativeLeadingInset,
   dragRegion,
   focusRing,
-  size,
+  corner,
   extent,
   padding,
   gap,
@@ -571,7 +518,7 @@ export function Surface({
     'data-selected': selected ? '' : undefined,
     className: surfaceClassName({
       variant,
-      size,
+      corner,
       extent,
       padding,
       gap,

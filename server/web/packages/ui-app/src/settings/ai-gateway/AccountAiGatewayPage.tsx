@@ -2,6 +2,7 @@
 
 import { useState, type JSX } from 'react';
 import type { PersonalAiGatewayConfig } from '@canopy/protocol/model-gateway';
+import type { AiGatewayKind } from '@canopy/protocol/model-gateway/presets';
 import type { SettingsPageProps } from '../pages/page-props';
 import { useSettingsClient } from '../host';
 import { AiGatewayEditor } from './AiGatewayEditor';
@@ -25,11 +26,12 @@ export function AccountAiGatewayPage({
   const [replaced, setReplaced] = useState<{
     gateway: PersonalAiGatewayConfig | null;
     useInCloudChats: boolean;
+    gatewayKind: AiGatewayKind | null;
   } | null>(null);
   const reloadGateway = (): void => {
     void client.read('account.settings.ai-gateway.read', {}).then(
-      ({ gateway, useInCloudChats }) =>
-        setReplaced({ gateway, useInCloudChats }),
+      ({ gateway, useInCloudChats, gatewayKind }) =>
+        setReplaced({ gateway, useInCloudChats, gatewayKind }),
       () => setReplaced(null),
     );
   };
@@ -44,10 +46,12 @@ export function AccountAiGatewayPage({
             ? personalGatewayEditorConfig(
                 replaced.gateway,
                 replaced.useInCloudChats,
+                replaced.gatewayKind,
               )
             : personalGatewayEditorConfig(
                 page.data.gateway,
                 page.data.useInCloudChats,
+                page.data.gatewayKind,
               )
         }
       />

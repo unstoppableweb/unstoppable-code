@@ -482,9 +482,9 @@ export function ComposerWorkDrawer({
           <div className="pb-2">
             <Surface
               as="section"
-              variant="card"
+              variant="base"
+              corner="drawer"
               // The rows' 12px corners nest inside the card's 16px corner.
-              size="drawer"
               id={cardId}
               aria-label={shownKind?.label ?? 'Work'}
               className="min-w-0"

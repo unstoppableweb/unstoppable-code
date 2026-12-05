@@ -80,7 +80,7 @@ export function GraphRetrievalPanel({
   };
 
   return (
-    <Surface variant="card" padding="default">
+    <Surface variant="base" corner="16" padding="default">
       <form onSubmit={(event) => void submit(event)} className="flex gap-2">
         <SearchField
           value={query}

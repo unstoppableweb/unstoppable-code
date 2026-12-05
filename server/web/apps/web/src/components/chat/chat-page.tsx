@@ -731,7 +731,7 @@ function RemoteControlEmptyState({
       className="relative flex min-w-0 flex-1 overflow-hidden"
     >
       <div className="relative flex h-full w-full items-center justify-center p-6">
-        <Surface variant="group" padding="compact">
+        <Surface variant="subtle" padding="compact">
           <div className="flex flex-wrap items-center justify-center gap-2">
             <Button
               variant={connectIsPrimary ? 'primary' : 'secondary'}

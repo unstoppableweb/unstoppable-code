@@ -28,7 +28,7 @@ import { WebTryItPrimaryCta } from '../web-try-it-primary-cta';
 import type { MarketplacePluginInstall } from '../use-marketplace-plugin-install';
 
 const ADD_SIGN_IN_PROMPT = {
-  title: 'Sign in to add this plugin',
+  title: 'Log in to add this plugin',
   body: 'Adding a plugin needs an account and the desktop app.',
 } as const;
 

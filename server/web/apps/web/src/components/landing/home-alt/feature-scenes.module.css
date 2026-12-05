@@ -1,0 +1,1361 @@
+/*
+ * The feature cards' scenes (`feature-scenes.tsx`): pieces of the app's own
+ * interface on a stage that scales with its card. The stage is the card's
+ * 568 x 636 drawn at three quarters (757 x 848 scaled by 0.75), so the
+ * pieces sit about 7% over their real size (Daniil, 2026-12-03: "scale
+ * down elements in 25% or so").
+ *
+ * Look: every size, radius, ring and role here is the real component's,
+ * measured in the app windows on the current home page and multiplied by
+ * 1.43 (the app's 14px text at 20, its 13 at 18, its 11 at 16). The real
+ * figure is given beside each. The card's ground is the app window's own
+ * (`--bg-base`).
+ *
+ * Motion: the app's (`docs/design/motion.md`, `../app-demo/demo-player.ts`).
+ * What arrives eases in a few pixels up on the strong ease-out, with no
+ * bounce and no scale; sizes and places glide on the strong ease-in-out; a
+ * value that changes fades through; hover and selection are instant; only
+ * opacity and transform animate, but for the composer's own shape morph.
+ */
+
+.scene {
+  /* The strong ease-out of what comes in, and the ease-in-out of what
+   * moves (demo-player.ts). */
+  --fs-out: cubic-bezier(0.23, 1, 0.32, 1);
+  --fs-move: cubic-bezier(0.77, 0, 0.175, 1);
+  /* The app's own motion (Daniil, 2026-12-03: "the motion isn't like in
+   * the app"). There a message, a step, a row or a notice mounts at once,
+   * so nothing here lifts or fades in. What does move, as in the app: a
+   * menu opening, a button pressed, the composer changing shape, streamed
+   * words, the usage ring. */
+  --fs-enter: 0ms;
+  --fs-lift: 0px;
+  /* Tailwind's default curve, the app's for a press and the ring. */
+  --fs-default: cubic-bezier(0.4, 0, 0.2, 1);
+  /* The safe zone (Daniil, 2026-12-03): the pieces keep 3 of the card's 18
+   * grid columns clear on each side, and the same clear at the top and the
+   * bottom. In stage pixels: 757 * 3 / 18. */
+  --fs-safe: 126px;
+  /* Two columns' worth at the top and the bottom (Daniil, 2026-12-03: less
+   * than the sides). */
+  --fs-safe-y: 84px;
+
+  position: relative;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  /* The card's ground (Daniil, 2026-12-03: the primary ground; was the secondary). */
+  background: var(--bg-primary);
+  color: var(--fg-primary);
+}
+
+.stage {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  width: 757px;
+  height: 848px;
+  font-family:
+    var(--font-inter, 'Inter'),
+    -apple-system,
+    BlinkMacSystemFont,
+    'Segoe UI',
+    Roboto,
+    sans-serif;
+
+  /* 14/20 */
+  font-size: 20px;
+  font-variation-settings: 'opsz' 24;
+  line-height: 28px;
+  /* `--fs-shift` moves a scene down its card by that many of the stage's
+   * pixels (the alt sheet centres a short scene with it on phones). */
+  transform: translate(
+      -50%,
+      calc(-50% + var(--fs-shift, 0) * var(--fs-scale, 1) * 1px)
+    )
+    scale(var(--fs-scale, 1));
+  transition: opacity 600ms ease-in-out;
+}
+
+/* The cut between loops: the scene fades out, resets unseen, fades in. */
+.stage[data-hidden='true'] {
+  opacity: 0;
+}
+
+/* ---------- Shared pieces ---------- */
+
+/* 14/20 at 450 */
+.title {
+  font-size: 20px;
+  font-weight: 450;
+  line-height: 28px;
+  white-space: nowrap;
+}
+
+/* The composer: 48 tall, radius 24, bg-tertiary, a half-pixel inner ring,
+ * 8 padding, 8 gap. Its shape morph between one line and more is the one
+ * size the app animates. */
+.composerBox {
+  position: relative;
+  height: 68px;
+  overflow: hidden;
+  border-radius: 34px;
+  background: var(--bg-tertiary);
+  outline: 0.75px solid color-mix(in oklab, var(--fg-primary) 10%, transparent);
+  outline-offset: calc(-1 * 0.75px);
+  transition:
+    height 200ms cubic-bezier(0.2, 0, 0, 1),
+    border-radius 200ms cubic-bezier(0.2, 0, 0, 1);
+}
+
+/* A second line opens the app's full layout (ComposerLayout): the text
+ * across the top (16 at the sides, 14 above, 4 under), + and send in a row
+ * under it where the capsule had them, the corners 16. It opens as the
+ * prompt wraps, 2.3s into the typing, over 200ms; the text's room changes
+ * at once. Sent, the box is the capsule again. */
+.composerBox[data-tall='true'] {
+  height: 152px;
+  border-radius: 23px;
+  transition-delay: 2300ms;
+}
+
+.composerBox[data-tall='true'] .composerText {
+  padding-inline: 23px;
+  transition: padding 0ms linear 2300ms;
+}
+
+.composerBox .plus,
+.composerBox .blue {
+  position: absolute;
+  bottom: 11px;
+}
+
+.composerBox .plus {
+  left: 11px;
+}
+
+.composerBox .blue {
+  right: 11px;
+}
+
+/* 32px round buttons, 14px icons. */
+.plus,
+.blue {
+  display: grid;
+  width: 46px;
+  height: 46px;
+  flex: none;
+  place-items: center;
+  border-radius: 50%;
+}
+
+.plus {
+  background: var(--bg-subtle);
+  outline: 1px solid var(--line-tertiary);
+  outline-offset: calc(-1 * 1px);
+}
+
+.blue {
+  background: var(--bg-accent);
+  transition: transform 150ms var(--fs-default);
+}
+
+.blue[data-pressed='true'] {
+  transform: scale(0.97);
+}
+
+/* One 20px line centred in the capsule, between + and send. */
+.composerText {
+  position: relative;
+  min-height: 28px;
+  margin: 0;
+  padding: 20px 74px 0;
+}
+
+.placeholder {
+  position: absolute;
+  top: 20px;
+  left: 74px;
+  display: none;
+  color: var(--fg-tertiary);
+  white-space: nowrap;
+}
+
+.placeholder[data-on='true'] {
+  display: block;
+}
+
+.caret {
+  display: inline-block;
+  width: 1.5px;
+  height: 24px;
+  margin-left: 1px;
+  background: var(--fg-primary);
+  opacity: 0;
+  vertical-align: -4px;
+}
+
+.caret[data-on='true'] {
+  opacity: 1;
+}
+
+/* The row under the composer (8 8 0 6 padding): the model, the effort, the
+ * access and the context ring, 13px, all in the primary ink. */
+.settings {
+  display: flex;
+  height: 46px;
+  align-items: center;
+  gap: 32px;
+  margin-top: 11px;
+  padding: 0 14px 0 22px;
+  font-size: 18px;
+  line-height: 26px;
+  white-space: nowrap;
+}
+
+.settingsModel {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.settingsEnd {
+  margin-left: auto;
+}
+
+.settings .ring {
+  margin-left: -10px;
+}
+
+/* The ring alone at the row's end (the workflow composer). */
+.settings .ring.settingsEnd {
+  margin-left: auto;
+}
+
+.settings .ring circle:last-child {
+  transition: stroke-dashoffset 300ms var(--fs-default);
+}
+
+/* A value that changes swaps at once, as in the app. */
+.swap {
+  display: grid;
+}
+
+.swap > span {
+  grid-area: 1 / 1;
+}
+
+.swap > span:last-child,
+.swap[data-second='true'] > span:first-child {
+  opacity: 0;
+}
+
+.swap[data-second='true'] > span:last-child {
+  opacity: 1;
+}
+
+/* The menu: bg-quaternary, radius 12, the popover's ring and shadow, 4
+ * padding; rows 32 tall, radius 8, 8 padding, 14px. It opens with
+ * the app's `floating-menu-enter` (250ms, from 0.97 and clear, growing from
+ * the corner it hangs by) and closes at once. */
+.menu {
+  position: absolute;
+  z-index: 3;
+  display: flex;
+  flex-direction: column;
+  padding: 6px;
+  border-radius: 17px;
+  background: var(--bg-quaternary);
+  outline: 1px solid var(--line-secondary);
+  box-shadow: var(--shadow-xl);
+  opacity: 0;
+  pointer-events: none;
+  transform-origin: top right;
+}
+
+.menu[data-menu='continue'] {
+  transform-origin: bottom right;
+}
+
+.menu[data-on='true'] {
+  opacity: 1;
+  animation-name: fs-menu;
+  animation-duration: 250ms;
+  animation-timing-function: cubic-bezier(0.22, 1, 0.36, 1);
+  animation-fill-mode: both;
+}
+
+@keyframes fs-menu {
+  from {
+    opacity: 0;
+    transform: scale(0.97);
+  }
+}
+
+.menuRow {
+  display: flex;
+  height: 46px;
+  align-items: center;
+  gap: 11px;
+  padding: 0 11px;
+  border-radius: 11px;
+
+  /* The size of the selects and buttons around it (Daniil, 2026-12-03). */
+  font-size: 18px;
+  line-height: 26px;
+  white-space: nowrap;
+}
+
+.menuRow svg:last-child:not(:first-child) {
+  margin-left: auto;
+  color: var(--fg-secondary);
+}
+
+/* Hover is instant, but only once the pointer is over the row: it is told
+ * in the same step the pointer sets off, so it waits out the trip (Daniil,
+ * 2026-12-03: "highlighted earlier than cursor hovers it"). Leaving has no
+ * wait. */
+.menuRow {
+  transition: background-color 0s;
+}
+
+.menuRow[data-hover='true'] {
+  background: var(--bg-subtle);
+  transition-delay: 330ms;
+}
+
+.cursor {
+  position: absolute;
+  z-index: 5;
+  top: 0;
+  left: 0;
+  display: grid;
+  color: var(--bg-depth);
+  filter: drop-shadow(
+    0 2px 6px color-mix(in oklab, var(--bg-depth) 60%, transparent)
+  );
+  opacity: 0;
+  transform: translate(720px, 860px);
+  transition:
+    transform 900ms var(--fs-move),
+    opacity 200ms ease;
+}
+
+.cursor svg {
+  fill: var(--fg-primary);
+}
+
+.cursor:not([data-at='off']) {
+  opacity: 1;
+}
+
+.cursor[data-at='rest'] {
+  opacity: 0;
+}
+
+.cursor[data-at='model'] {
+  transform: translate(559px, 374px);
+}
+
+.cursor[data-at='model-option'] {
+  transform: translate(527px, 466px);
+  transition-duration: 500ms;
+}
+
+.cursor[data-at='continue'] {
+  transform: translate(552px, 588px);
+}
+
+.cursor[data-at='continue-option'] {
+  transform: translate(508px, 462px);
+  transition-duration: 500ms;
+}
+
+.cursor[data-at='create'] {
+  transform: translate(263px, 504px);
+}
+
+[data-scene='workflow'] .cursor[data-at='rest'] {
+  transform: translate(560px, 560px);
+}
+
+[data-scene='limit'] .cursor[data-at='rest'] {
+  transform: translate(540px, 470px);
+}
+
+/* The composer and its row, docked under the page (the app's 14 under). */
+.dock {
+  position: absolute;
+  bottom: var(--fs-safe-y);
+  left: var(--fs-safe);
+  width: calc(100% - 2 * var(--fs-safe));
+}
+
+/* ---------- Workflow ---------- */
+
+.workflow {
+  position: absolute;
+
+  /* Under the sent message (two lines, 92 tall) and 40 more. */
+  top: calc(var(--fs-safe-y) + 132px);
+  left: var(--fs-safe);
+  width: calc(100% - 2 * var(--fs-safe));
+}
+
+/* The body size and weight, on a 32 line. */
+/* The title and the steps start and end on the text of the message over
+ * them and the answer under them, 17 in from the bubble's edge (Daniil,
+ * 2026-12-03: "align pls"). */
+.workflowTitle {
+  margin: 0 17px 16px;
+
+  /* The type of the "Creating workflow" line it takes over from (Daniil,
+   * 2026-12-03). */
+  font-size: inherit;
+  font-weight: inherit;
+  line-height: 32px;
+  opacity: 0;
+  transform: translateY(var(--fs-lift));
+  transition:
+    opacity var(--fs-enter) var(--fs-out),
+    transform var(--fs-enter) var(--fs-out);
+}
+
+.workflowTitle[data-shown='true'] {
+  opacity: 1;
+  transform: none;
+}
+
+/* The workflow is built smoothly, piece by piece: each fades in and
+ * settles from 10 under over 500ms, its model a beat after it. */
+.workflow :is(.workflowTitle, .step, .confirm) {
+  transform: translateY(10px);
+  transition:
+    opacity 500ms var(--fs-out),
+    transform 500ms var(--fs-out);
+}
+
+.workflow :is(.workflowTitle, .step, .confirm)[data-shown='true'] {
+  transform: none;
+}
+
+/* The title is not lifted in: it is uncovered from the left through a soft
+ * edge, the way the shimmer ran over the line before it (Daniil,
+ * 2026-12-03: "slowly reveals with mask fading"). The mask is three times
+ * the title's width, opaque then clear, and slides across it. */
+.workflow h3.workflowTitle {
+  width: fit-content;
+  mask-image: linear-gradient(
+    90deg,
+    var(--fg-primary) 0% 33%,
+    transparent 66% 100%
+  );
+  mask-position: 100% 0;
+  mask-repeat: no-repeat;
+  mask-size: 300% 100%;
+  opacity: 1;
+  transform: none;
+  transition: none;
+}
+
+.workflow h3.workflowTitle[data-shown='true'] {
+  mask-position: 0 0;
+  transition:
+    mask-position 1100ms cubic-bezier(0.3, 0, 0.3, 1) 120ms,
+    opacity 180ms ease-in;
+}
+
+/* Under the steps, at their right edge: Edit, and Create workflow (the
+ * app's 28px capsules). It comes in once the last step has. */
+/* One button, on the steps' left edge (Daniil, 2026-12-03). */
+.confirm {
+  display: flex;
+  gap: 11px;
+  margin: 20px 17px 0;
+  font-size: 18px;
+  line-height: 26px;
+  opacity: 0;
+}
+
+.workflow .confirm[data-shown='true'] {
+  opacity: 1;
+  transition-delay: 200ms;
+}
+
+.confirm .continue {
+  padding: 0 17px;
+}
+
+/* The steps come quickly, one after another, down the line (Daniil,
+ * 2026-12-03: "draw the line from top to bottom, and show step by step
+ * quicker"): the line draws down from the step above, then the step's
+ * number, title and model come in together at its end. The row itself
+ * stays put, so the line is not faded or moved with it. */
+.workflow .steps .step {
+  opacity: 1;
+  transform: none;
+}
+
+.workflow .step > :not(.stepLink) {
+  opacity: 0;
+  transform: translateY(6px);
+  transition:
+    opacity 320ms var(--fs-out) 110ms,
+    transform 320ms var(--fs-out) 110ms;
+}
+
+.workflow .step[data-shown='true'] > :not(.stepLink) {
+  opacity: 1;
+  transform: none;
+}
+
+.workflow .stepLink {
+  transform: scaleY(0);
+  transform-origin: top;
+  transition: transform 220ms cubic-bezier(0.4, 0, 0.6, 1);
+}
+
+.workflow .step[data-shown='true'] .stepLink {
+  transform: none;
+}
+
+/* While it is made: a shimmering line where the title will be, and no
+ * spinner beside it (Daniil, 2026-12-03: the shimmer says it already). */
+.making {
+  position: absolute;
+  top: 0;
+
+  /* On the message's text, as the title that takes its place. */
+  left: 17px;
+  display: flex;
+  height: 32px;
+  align-items: center;
+  gap: 12px;
+  margin: 0;
+  color: var(--fg-primary);
+  opacity: 0;
+  transition: opacity 200ms ease-out;
+}
+
+.making[data-on='true'] {
+  opacity: 1;
+  transition: opacity 300ms ease-out 350ms;
+}
+
+/* The app's soft text shimmer: a band of the primary ink crossing the
+ * tertiary every 2s. */
+.shimmer {
+  background-image: linear-gradient(
+    90deg,
+    var(--fg-tertiary) 35%,
+    var(--fg-primary) 50%,
+    var(--fg-tertiary) 65%
+  );
+  background-clip: text;
+  background-size: 250% 100%;
+  color: transparent;
+  animation-name: fs-shimmer;
+  animation-duration: 2000ms;
+  animation-timing-function: linear;
+  animation-iteration-count: infinite;
+}
+
+@keyframes fs-shimmer {
+  from {
+    background-position: 100% 0;
+  }
+
+  to {
+    background-position: 0 0;
+  }
+}
+
+/* The sent prompt, as a message: it settles in as the composer empties. */
+[data-scene='workflow'] .bubble {
+  opacity: 0;
+  transform: translateY(10px);
+  white-space: normal;
+}
+
+[data-scene='workflow'] .bubble[data-shown='true'] {
+  opacity: 1;
+  transform: none;
+  transition:
+    opacity 400ms var(--fs-out),
+    transform 400ms var(--fs-out);
+}
+
+/* The loop's end: the message, the title and the steps lift away one after
+ * another, quicker than they came, and the composer stays. */
+[data-scene='workflow'] .bubble[data-leaving='true'],
+.workflow[data-leaving='true'] :is(.workflowTitle, .step, .confirm) {
+  opacity: 0;
+  transform: translateY(-16px);
+  transition:
+    opacity 260ms cubic-bezier(0.4, 0, 1, 1) calc(var(--i, 0) * 70ms),
+    transform 260ms cubic-bezier(0.4, 0, 1, 1) calc(var(--i, 0) * 70ms);
+}
+
+/* ---------- Workflow: the empty page ---------- */
+
+/* Centred in the room over the composer (Daniil, 2026-12-03): from the safe
+ * zone's top to the composer's top, 209 above the stage's foot. */
+.empty {
+  position: absolute;
+  top: var(--fs-safe-y);
+  bottom: 209px;
+  left: var(--fs-safe);
+  display: flex;
+  width: calc(100% - 2 * var(--fs-safe));
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+}
+
+/* Its words come in softly, the title then the line under it, once the
+ * page has left or the mark has come home (Daniil, 2026-12-03: "smooth
+ * appear for titles below"), and go at once. */
+.empty > p {
+  opacity: 0;
+  transform: translateY(8px);
+}
+
+.empty[data-on='true'] > p {
+  opacity: 1;
+  transform: none;
+  transition:
+    opacity 700ms var(--fs-out) 120ms,
+    transform 700ms var(--fs-out) 120ms;
+}
+
+.empty[data-on='true'] > .emptyBody {
+  transition-delay: 240ms;
+}
+
+.empty > .mark {
+  opacity: 0;
+}
+
+.empty[data-mark='true'] > .mark {
+  opacity: 1;
+}
+
+/* ---------- Workflow: created ----------
+ * The draft closes into the empty page's mark (Daniil, 2026-12-03), and
+ * nothing stands in for the mark on the way: no crossfade.
+ * 1. 0 to 300ms, the draft's own parts: the message lifts away, the words
+ *    and the lines go, the numbers clear, and the first and third squares
+ *    slide into the second, square-cornered: one plain square.
+ * 2. At 300ms the squares are gone and the mark is there in one frame, its
+ *    two outlines laid over that square as the same filled square (each
+ *    turned onto its side and stretched to it), so nothing is seen to
+ *    change.
+ * 3. 300 to 1250ms, the mark itself: the outlines fly home, turning onto
+ *    their corner, the fill clearing and the line coming up, the second a
+ *    beat behind the first.
+ * Then the loop starts over, and the mark begins to turn. */
+.workflow[data-morph='true'] :is(h3.workflowTitle[data-shown='true'], .confirm),
+.workflow[data-morph='true'] .steps .step > :not(.stepLink, .stepNumber) {
+  opacity: 0;
+  transition: opacity 180ms ease-in;
+}
+
+.workflow[data-morph='true'] .steps .step .stepLink {
+  transform: scaleY(0);
+  transition: transform 160ms ease-in;
+}
+
+/* Under the animation the square is already gone, so nothing fades when
+ * the loop turns. */
+.workflow[data-morph='true'] .steps .step .stepNumber {
+  animation-name: fs-squares-meet;
+  animation-duration: 300ms;
+  animation-timing-function: var(--fs-move);
+  animation-fill-mode: both;
+  opacity: 0;
+  transition: none;
+}
+
+@keyframes fs-squares-meet {
+  0% {
+    border-radius: 6px;
+    color: var(--fg-primary);
+    opacity: 1;
+    transform: none;
+  }
+
+  60% {
+    color: transparent;
+  }
+
+  99.9% {
+    border-radius: 0;
+    color: transparent;
+    opacity: 1;
+    transform: translateY(calc((3 - var(--i)) * 64px));
+  }
+
+  100% {
+    border-radius: 0;
+    color: transparent;
+    opacity: 0;
+    transform: translateY(calc((3 - var(--i)) * 64px));
+  }
+}
+
+.empty[data-morph='true'] > .mark {
+  animation-name: fs-mark-arrives;
+  animation-duration: 300ms;
+  animation-timing-function: step-end;
+  animation-fill-mode: both;
+}
+
+@keyframes fs-mark-arrives {
+  0% {
+    opacity: 0;
+  }
+
+  100% {
+    opacity: 1;
+  }
+}
+
+/* From the second number's square: 218.5 left of the mark and 44.5 under
+ * it, 34 across. The outline's half-diagonals are 19 and 21; stretched to
+ * 24.04 both and turned 45 degrees it is that square. */
+.empty[data-morph='true'] > .mark path {
+  animation-name: fs-mark-home;
+  animation-duration: 950ms;
+  animation-delay: 300ms;
+  animation-timing-function: var(--fs-move);
+  animation-fill-mode: both;
+  transform-origin: 24px 24px;
+}
+
+.empty[data-morph='true'] > .mark path:last-child {
+  animation-delay: 380ms;
+}
+
+@keyframes fs-mark-home {
+  0% {
+    fill: var(--bg-tertiary);
+    stroke: transparent;
+    transform: translate(-218.5px, 44.5px) rotate(45deg) scale(1.265, 1.145);
+  }
+
+  35% {
+    fill: transparent;
+  }
+
+  100% {
+    fill: transparent;
+    stroke: var(--fg-primary);
+    transform: none;
+  }
+}
+
+.empty p {
+  margin: 0;
+}
+
+.emptyTitle {
+  margin-top: 22px !important;
+  color: var(--fg-secondary);
+  font-weight: 450;
+}
+
+.emptyBody {
+  margin-top: 4px !important;
+  color: var(--fg-tertiary);
+  font-size: 18px;
+  line-height: 26px;
+}
+
+/* Hairlines in the primary ink, 1px on screen at the card's size; 36
+ * across there. */
+.mark {
+  width: 48px;
+  height: 48px;
+  overflow: visible;
+  fill: none;
+  stroke: var(--fg-primary);
+  stroke-linejoin: round;
+  stroke-width: 1.35px;
+}
+
+/* The steps, one under another with a line between their numbers. */
+.steps {
+  display: flex;
+  flex-direction: column;
+  margin: 0;
+  padding: 0 17px;
+  list-style: none;
+}
+
+/* A step: its number, what it does, and who does it. No card around it
+ * (Daniil, 2026-12-03: "get rid of the cards and represent steps using
+ * lines"): the numbers hang on one line down the left. */
+.step {
+  position: relative;
+  display: flex;
+  height: 64px;
+  align-items: center;
+  gap: 20px;
+  opacity: 0;
+  transform: translateY(var(--fs-lift));
+  transition:
+    opacity var(--fs-enter) var(--fs-out),
+    transform var(--fs-enter) var(--fs-out);
+}
+
+.step[data-shown='true'] {
+  opacity: 1;
+  transform: none;
+}
+
+/* The line between steps, under the numbers. */
+.stepLink {
+  position: absolute;
+  top: -15px;
+  left: 16.5px;
+  width: 1px;
+  height: 30px;
+  background: var(--line-secondary);
+}
+
+/* 24 square, radius 4, bg-tertiary */
+.stepNumber {
+  display: grid;
+  width: 34px;
+  height: 34px;
+  flex: none;
+  place-items: center;
+  border-radius: 6px;
+  background: var(--bg-tertiary);
+  font-size: 18px;
+  font-variant-numeric: tabular-nums;
+  font-weight: 450;
+}
+
+.stepText {
+  display: flex;
+  min-width: 0;
+  flex: 1;
+  flex-direction: column;
+  gap: 3px;
+}
+
+/* The model's select, quiet (Daniil, 2026-12-03: "cleaner model
+ * selectors"): the mark, the name and a tertiary chevron, with no box
+ * until it is open. It hangs out by its padding so the chevron ends on the
+ * column's edge. */
+.select {
+  display: flex;
+  height: 40px;
+  align-items: center;
+  gap: 6px;
+  margin-right: -10px;
+  padding: 0 10px 0 14px;
+  border-radius: 20px;
+  color: var(--fg-tertiary);
+  transition: background-color 150ms ease;
+  font-size: 18px;
+  line-height: 26px;
+}
+
+/* The shorter of two names keeps to the chevron. */
+.select .swap {
+  justify-items: end;
+}
+
+.select[data-open='true'] {
+  background: var(--bg-tertiary);
+}
+
+.selectValue {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  color: var(--fg-primary);
+  white-space: nowrap;
+}
+
+.menu[data-menu='model'] {
+  top: 170px;
+  right: 7px;
+  min-width: 250px;
+}
+
+/* ---------- Parallel ---------- */
+
+/* The sidebar's worktree rows on their own, 1.8x the app's (a row there is
+ * 50 tall, radius 10, 6 padding, 6 gap), across the safe zone's width, with
+ * air between them (Daniil, 2026-12-03). They are simply there: nothing
+ * arrives or leaves. */
+.tasks {
+  position: absolute;
+  top: 50%;
+  left: var(--fs-safe);
+  display: flex;
+  width: calc(100% - 2 * var(--fs-safe));
+  flex-direction: column;
+  gap: 10px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  transform: translateY(-50%);
+}
+
+/* More room inside a row than the app's (Daniil, 2026-12-03): 20 above
+ * and below, 18 at the sides. */
+.task {
+  display: flex;
+  height: 108px;
+  box-sizing: border-box;
+
+  /* More between the state and the text than the app's 6 (Daniil,
+   * 2026-12-03). */
+  gap: 24px;
+  padding: 20px 22px 20px 24px;
+  border-radius: 22px;
+}
+
+/* Closer rows on phones, where the scene is larger in its card (Daniil,
+ * 2026-12-03: "less gaps between items here"): 12 above and below a row's
+ * text and 4 between rows. */
+@media (max-width: 719px) {
+  .tasks {
+    gap: 4px;
+  }
+
+  .task {
+    height: 92px;
+    padding-top: 12px;
+    padding-bottom: 12px;
+  }
+}
+
+/* The open task: bg-muted. */
+.task[data-selected='true'] {
+  background: var(--bg-muted);
+}
+
+/* The state's slot: 20 x 24 in the app. Running is the design system's
+ * spinner in the primary ink; the rest are the app's 6px dots. */
+.taskState {
+  display: grid;
+  width: 22px;
+  height: 35px;
+  flex: none;
+  place-items: center;
+  color: var(--fg-primary);
+}
+
+/* A state's glyph. They are all in the slot, one on another: the one in
+ * use at full size, the rest shrunk to nothing, so a change of state is the
+ * one shrinking into the other as it grows (Daniil, 2026-12-03: "scale,
+ * transform, morph"). The one arriving overshoots a little and settles. */
+.glyph {
+  display: grid;
+  grid-area: 1 / 1;
+  place-items: center;
+  opacity: 0;
+  transform: scale(0.2);
+  transition:
+    opacity 180ms ease-in,
+    transform 220ms cubic-bezier(0.4, 0, 1, 1);
+}
+
+.glyph[data-on='true'] {
+  opacity: 1;
+  transform: none;
+  transition:
+    opacity 220ms ease-out 120ms,
+    transform 520ms cubic-bezier(0.34, 1.56, 0.64, 1) 120ms;
+}
+
+.dot {
+  width: 11px;
+  height: 11px;
+  border-radius: 50%;
+  background: var(--fg-accent);
+  transition: background 300ms ease-out;
+}
+
+/* Merged: the pull request's purple mark, before the time. It takes its
+ * room as it grows in, so the time is not pushed at once. */
+.mergedMark {
+  display: grid;
+  overflow: hidden;
+  width: 0;
+  justify-items: start;
+  align-items: center;
+  color: var(--fg-special);
+  opacity: 0;
+  transform: scale(0.2);
+  transition:
+    width 300ms var(--fs-move),
+    opacity 180ms ease-in,
+    transform 220ms cubic-bezier(0.4, 0, 1, 1);
+}
+
+.taskTime[data-merged='true'] .mergedMark {
+  /* The 22 mark and 18 clear of the time (Daniil, 2026-12-03: more). */
+  width: 40px;
+  opacity: 1;
+  transform: none;
+  transition:
+    width 300ms var(--fs-move),
+    opacity 220ms ease-out 150ms,
+    transform 520ms cubic-bezier(0.34, 1.56, 0.64, 1) 150ms;
+}
+
+/* A value that changes rolls: the old one up and away, the new one up into
+ * its place. */
+.roll {
+  display: inline-grid;
+  justify-items: end;
+}
+
+.roll > span {
+  grid-area: 1 / 1;
+  transition:
+    opacity 260ms ease-out,
+    transform 420ms cubic-bezier(0.2, 0, 0, 1),
+    filter 260ms ease-out;
+}
+
+.roll > span[data-at='gone'] {
+  filter: blur(3px);
+  opacity: 0;
+  transform: translateY(-14px) scale(0.9);
+}
+
+.roll > span[data-at='next'] {
+  filter: blur(3px);
+  opacity: 0;
+  transform: translateY(14px) scale(0.9);
+}
+
+/* Finished and not read yet. */
+.task[data-state='unread'] .dot {
+  background: var(--fg-accent);
+}
+
+/* Waiting on an answer. */
+.task[data-state='question'] .dot {
+  background: var(--fg-warning);
+}
+
+.taskText {
+  display: flex;
+  min-width: 0;
+  flex: 1;
+  flex-direction: column;
+  gap: 4px;
+}
+
+/* 14/19.25 at 450 */
+.taskText .title {
+  overflow: hidden;
+  font-size: 25px;
+  font-weight: 450;
+  line-height: 35px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* 11/16 at 450: the worktree's animal name and its changes, in the app's
+ * sans (Daniil, 2026-12-03: no mono, animal names not branch names). */
+.branch {
+  display: flex;
+  min-width: 0;
+  gap: 11px;
+  color: var(--fg-tertiary);
+  font-size: 20px;
+  font-variant-numeric: tabular-nums;
+  font-weight: 450;
+  line-height: 29px;
+}
+
+.branchName {
+  overflow: hidden;
+  min-width: 0;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.added {
+  color: var(--fg-positive);
+}
+
+.removed {
+  margin-left: -4px;
+  color: var(--fg-destructive);
+}
+
+.taskTime {
+  display: flex;
+  height: 35px;
+  align-items: center;
+  padding-right: 4px;
+  color: var(--fg-tertiary);
+  font-size: 20px;
+  line-height: 35px;
+}
+
+/* ---------- Limit ---------- */
+
+/* The person's message: radius 16, bg-quaternary, a 1px line-secondary
+ * inner ring, 8 12 padding, 14/24. */
+.bubble {
+  position: absolute;
+  top: var(--fs-safe-y);
+  left: var(--fs-safe);
+  width: calc(100% - 2 * var(--fs-safe));
+  margin: 0;
+  padding: 12px 17px;
+  border-radius: 22px;
+  background: var(--bg-quaternary);
+  outline: 1px solid var(--line-secondary);
+  outline-offset: calc(-1 * 1px);
+  line-height: 34px;
+  white-space: nowrap;
+}
+
+/* A chat's messages, over the composer. At the loop's turn the chat that
+ * is done scrolls up and away and the next one comes up from under it
+ * (Daniil, 2026-12-03: the composer stays, the chats change). */
+.thread {
+  position: absolute;
+  top: var(--fs-safe-y);
+  left: var(--fs-safe);
+  width: calc(100% - 2 * var(--fs-safe));
+
+  /* Between chats, the first card's change (Daniil, 2026-12-03): the one
+   * that is done lifts a little and fades, then the next fades in and
+   * settles from just under. */
+  transition:
+    opacity 500ms var(--fs-out) 320ms,
+    transform 500ms var(--fs-out) 320ms;
+}
+
+.thread[data-place='above'] {
+  opacity: 0;
+  transform: translateY(-16px);
+  transition:
+    opacity 260ms cubic-bezier(0.4, 0, 1, 1),
+    transform 260ms cubic-bezier(0.4, 0, 1, 1);
+}
+
+.thread[data-place='below'] {
+  opacity: 0;
+  transform: translateY(10px);
+  transition: none;
+}
+
+.thread .bubble {
+  position: static;
+  width: auto;
+}
+
+/* The answer: 14/24, 12 in from the transcript's edge. */
+.threadText {
+  margin: 22px 17px 0;
+  line-height: 34px;
+}
+
+.threadText:empty {
+  display: none;
+}
+
+/* The same space under the model's mark as over it. */
+.marker + .threadText {
+  margin-top: 36px;
+}
+
+/* A streamed word: in over 180ms, as the app's. Its ink fades in rather
+ * than its opacity, so the lines already there are not redrawn. */
+.word {
+  animation-name: fs-word;
+  animation-duration: 180ms;
+  animation-timing-function: ease-out;
+  animation-fill-mode: both;
+}
+
+/* A word not streamed yet: in its place, unseen. */
+.wordWaiting {
+  visibility: hidden;
+}
+
+@keyframes fs-word {
+  from {
+    color: transparent;
+  }
+}
+
+/* The change of model, in the chat: its mark and name between two
+ * hairlines. */
+.marker {
+  display: none;
+  align-items: center;
+  gap: 14px;
+  margin: 36px 17px 0;
+  color: var(--fg-tertiary);
+  font-size: 18px;
+  line-height: 26px;
+}
+
+.marker[data-on='true'] {
+  display: flex;
+  animation-name: fs-marker;
+  animation-duration: 400ms;
+  animation-timing-function: var(--fs-out);
+  animation-fill-mode: both;
+}
+
+.marker::before,
+.marker::after {
+  height: 1px;
+  flex: 1;
+  background: var(--line-base);
+  content: '';
+}
+
+.marker span {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  color: var(--fg-secondary);
+  white-space: nowrap;
+}
+
+@keyframes fs-marker {
+  from {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+}
+
+/* The limit notice, over the composer: radius 16, the primary ground, a 1px
+ * line-secondary ring, 12 12 12 8 padding; its warning mark, its line at
+ * 13 (450 for the lead), its 28px capsule button. */
+.notice {
+  position: absolute;
+  bottom: calc(var(--fs-safe-y) + 136px);
+  left: var(--fs-safe);
+  display: flex;
+  width: calc(100% - 2 * var(--fs-safe));
+  align-items: center;
+  gap: 4px;
+  padding: 17px 17px 17px 11px;
+  border-radius: 22px;
+  background: var(--bg-primary);
+  outline: 1px solid var(--line-secondary);
+  font-size: 18px;
+  line-height: 26px;
+  opacity: 0;
+
+  /* It slides up out of the composer as it comes (Daniil, 2026-12-03: not
+   * at once), and goes quicker than it came. */
+  transform: translateY(12px);
+  transition:
+    opacity 160ms ease-in,
+    transform 160ms ease-in;
+}
+
+.notice[data-on='true'] {
+  opacity: 1;
+  transform: none;
+  transition:
+    opacity 320ms cubic-bezier(0, 0, 0.2, 1),
+    transform 320ms cubic-bezier(0, 0, 0.2, 1);
+}
+
+.noticeIcon {
+  display: grid;
+  width: 46px;
+  flex: none;
+  place-items: center;
+  align-self: flex-start;
+  padding-top: 3px;
+  color: var(--fg-warning);
+}
+
+.noticeText {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+}
+
+.noticeText .title {
+  font-size: 18px;
+  line-height: 26px;
+}
+
+.noticeSub {
+  color: var(--fg-secondary);
+  white-space: nowrap;
+}
+
+.continue {
+  display: flex;
+  height: 40px;
+  align-items: center;
+  gap: 6px;
+  padding: 0 12px 0 17px;
+  border-radius: 20px;
+  background: var(--bg-accent);
+  font-weight: 450;
+  transition: transform 150ms var(--fs-default);
+}
+
+.continue[data-pressed='true'] {
+  transform: scale(0.97);
+}
+
+.menu[data-menu='continue'] {
+  right: calc(var(--fs-safe) + 17px);
+  bottom: calc(var(--fs-safe-y) + 230px);
+}
+
+/* The context ring: 16px, in the secondary ink; red when full. */
+.ring {
+  rotate: -90deg;
+  color: var(--fg-secondary);
+}
+
+.ring circle {
+  fill: none;
+  stroke: var(--line-base);
+  stroke-width: 2.5;
+}
+
+.ring circle:last-child {
+  stroke: currentColor;
+  stroke-dasharray: 100;
+  stroke-linecap: round;
+}
+
+.ring[data-full='true'] {
+  color: var(--fg-destructive);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .scene * {
+    animation: none !important;
+    transition: none !important;
+  }
+}
+
+/* The button keeps its width when its label changes; the shorter label is
+ * centred in it. */
+.confirm .swap > span {
+  justify-self: center;
+}
+
+.cursor[data-at='done'] {
+  opacity: 0;
+  transform: translate(263px, 504px);
+}

@@ -17,6 +17,7 @@ import { useBrand } from './brand-provider';
 import { WebAppErrorBoundary } from './web-app-error-boundary';
 import { useGuestGate } from './guest-gate';
 import {
+  McpRouteWebCoreContext,
   useAccountRecommendedConnectors,
   type RecommendedConnectorsSession,
 } from './use-account-recommended-connectors';
@@ -52,7 +53,8 @@ export function CanopyClientBoundary({
     isGuest || account.accountId === null
       ? undefined
       : recommendedConnectorsSession;
-  const recommendedConnectors = useAccountRecommendedConnectors(session);
+  const { client: recommendedConnectors, connection: mcpRouteWebCore } =
+    useAccountRecommendedConnectors(session);
   const marketplaceSourcesWebCore =
     useAccountMarketplaceSourcesWebCore(session);
   const billingFeePercent = useTopUpFeePercent();
@@ -107,7 +109,11 @@ export function CanopyClientBoundary({
   return (
     <CanopyClientProvider client={client}>
       <WebAppErrorBoundary key={account.accountId} appName={brand.displayName}>
-        <HostMermaidExportProvider>{children}</HostMermaidExportProvider>
+        <HostMermaidExportProvider>
+          <McpRouteWebCoreContext.Provider value={mcpRouteWebCore}>
+            {children}
+          </McpRouteWebCoreContext.Provider>
+        </HostMermaidExportProvider>
       </WebAppErrorBoundary>
     </CanopyClientProvider>
   );

@@ -2,6 +2,9 @@ const CLAUDE_AUTH_FAILURE_MESSAGES = new Set([
   'Claude is not authenticated.',
   'Claude is not authenticated. Sign in from Settings before using Claude Workers.',
   'Claude is not authenticated. Sign in from Settings before using terminal mode.',
+  // The current wording; the two above stay for saved transcripts.
+  'Claude is not authenticated. Log in from Settings before using Claude Workers.',
+  'Claude is not authenticated. Log in from Settings before using terminal mode.',
   'Please run /login - API Error: 401 Invalid authentication credentials',
 ]);
 

@@ -229,6 +229,33 @@ Under `selfhost` the boot check also fails when `BETTER_AUTH_URL` is not an abso
 | `SLACK_WORKER_SHUTDOWN_CLEANUP_MS`   | Optional  |         |             | Slack worker shutdown cleanup, in milliseconds. |
 | `SLACK_WORKER_SHUTDOWN_DRAIN_MS`     | Optional  |         |             | Slack worker shutdown drain, in milliseconds.   |
 
+### Discord
+
+| Setting                                | Self-host | Default | Secret file | Description                                                                         |
+| -------------------------------------- | --------- | ------- | ----------- | ----------------------------------------------------------------------------------- |
+| `DISCORD_APPLICATION_ID`               | Optional  |         |             | Discord application ID; also the bot user ID.                                       |
+| `DISCORD_BOT_TOKEN`                    | Optional  |         | Yes         | Discord bot token.                                                                  |
+| `DISCORD_CLIENT_SECRET`                | Optional  |         | Yes         | Discord OAuth client secret, for Discord sign-in.                                   |
+| `DISCORD_DISPATCH_PUBSUB_SUBSCRIPTION` | Optional  |         |             | Pub/Sub subscription for Discord dispatch.                                          |
+| `DISCORD_DISPATCH_PUBSUB_TOPIC`        | Optional  |         |             | Pub/Sub topic for Discord dispatch.                                                 |
+| `DISCORD_PUBLIC_KEY`                   | Optional  |         |             | Discord application public key (64 hex characters) that verifies /ask interactions. |
+| `DISCORD_REPLY_PUBSUB_SUBSCRIPTION`    | Optional  |         |             | Pub/Sub subscription for Discord replies.                                           |
+| `DISCORD_REPLY_PUBSUB_TOPIC`           | Optional  |         |             | Pub/Sub topic for Discord replies.                                                  |
+| `DISCORD_WORKER_SHUTDOWN_CLEANUP_MS`   | Optional  |         |             | Discord worker shutdown cleanup, in milliseconds.                                   |
+| `DISCORD_WORKER_SHUTDOWN_DRAIN_MS`     | Optional  |         |             | Discord worker shutdown drain, in milliseconds.                                     |
+
+### Telegram
+
+| Setting                                          | Self-host | Default | Secret file | Description                                                                 |
+| ------------------------------------------------ | --------- | ------- | ----------- | --------------------------------------------------------------------------- |
+| `MESSAGING_CHANNEL_DISPATCH_PUBSUB_SUBSCRIPTION` | Optional  |         |             | Pub/Sub subscription for messaging channel dispatch jobs.                   |
+| `MESSAGING_CHANNEL_DISPATCH_PUBSUB_TOPIC`        | Optional  |         |             | Pub/Sub topic for messaging channel dispatch jobs on the channel tables.    |
+| `MESSAGING_CHANNEL_REPLY_PUBSUB_SUBSCRIPTION`    | Optional  |         |             | Pub/Sub subscription for messaging channel reply jobs.                      |
+| `MESSAGING_CHANNEL_REPLY_PUBSUB_TOPIC`           | Optional  |         |             | Pub/Sub topic for messaging channel reply jobs on the channel tables.       |
+| `TELEGRAM_BOT_TOKEN`                             | Optional  |         | Yes         | Telegram bot token from BotFather.                                          |
+| `TELEGRAM_BOT_USERNAME`                          | Optional  |         |             | The Telegram bot username, without the @.                                   |
+| `TELEGRAM_WEBHOOK_SECRET`                        | Optional  |         | Yes         | Secret Telegram sends in X-Telegram-Bot-Api-Secret-Token with each webhook. |
+
 ### GitHub App
 
 | Setting                  | Self-host | Default | Secret file | Description                                                                                     |

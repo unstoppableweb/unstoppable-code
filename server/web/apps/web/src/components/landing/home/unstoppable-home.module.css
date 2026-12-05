@@ -1,0 +1,666 @@
+/*
+ * The home page (`../home-alt/unstoppable-home-alt.tsx`; the first part of
+ * its sheet, under `../home-alt/unstoppable-home-alt.module.css`), ported
+ * from the home redesign lab
+ * (`home-lab.css`; Daniil, 2026-12-01 and 2026-12-02). The grid, the section
+ * spacing and the text styles come from `../landing-layout.module.css`; the
+ * header and footer from `unstoppable-code-landing.module.css`. Every
+ * vertical space is a whole number of the 4px baseline.
+ *
+ * Where the lab used colours or shadows this app's sheets may not hold (pure
+ * black, raw rgb() edges, custom shadows), the nearest role or token stands
+ * in and the rule says so.
+ */
+
+/* The eyebrow's face: Geist Mono (Vercel, SIL Open Font License 1.1) at 400,
+ * cut to the capitals and the space, which is all the eyebrow draws (it sets
+ * its words in capitals), so it costs 1.6 KB and no request. Anything else
+ * falls back to the system monospace. */
+@font-face {
+  font-family: 'Landing Geist Mono';
+  font-style: normal;
+  font-weight: 400;
+  font-display: block;
+  src: url(data:font/woff2;base64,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)
+    format('woff2');
+  unicode-range: U+20, U+41-5A;
+}
+
+/* ---------- Page ---------- */
+
+/* The footer continues the closing section's gradient (see `.closing`):
+ * 30% of --bg-primary in bg-depth at its top, easing to bg-depth at the
+ * page's bottom (Daniil, 2026-12-02). */
+.root {
+  --uc-footer-surface: linear-gradient(
+    to bottom,
+    color-mix(in oklab, var(--bg-depth), var(--bg-primary) 30%) 0%,
+    color-mix(in oklab, var(--bg-depth), var(--bg-primary) 8%) 50%,
+    var(--bg-depth) 100%
+  );
+}
+
+/* At the page's top the header is transparent, so the hero's ground runs up
+ * behind it; once scrolled it takes the colour behind its bottom edge
+ * (`home-header-surface.tsx`). No background transition (Daniil,
+ * 2026-12-01): a fade left it see-through as the page started scrolling. */
+.root header:not([data-scrolled='true']) {
+  background: transparent;
+}
+
+/* The header is 65px tall; the content starts on the next baseline line
+ * below it, so everything under it stays on the 4px grid. */
+.main {
+  margin-top: calc(
+    round(up, var(--uc-header-height), 4px) - var(--uc-header-height)
+  );
+}
+
+/* ---------- Hero ---------- */
+
+/* The hero's ground (Daniil, 2026-12-01): bg-depth (near black) at the
+ * page's very top, behind the transparent header, easing to --bg-primary at
+ * the hero's bottom; the space down to the features' divider stays
+ * --bg-primary, so there is no seam. */
+.heroGround {
+  position: relative;
+  /* Above the next section, which rides up 28 under the Works with row
+   * (see `.statement`), so its background never covers the logos. */
+  z-index: 1;
+  isolation: isolate;
+}
+
+.heroGround::before {
+  content: '';
+  position: absolute;
+  z-index: -1;
+  top: calc(-1 * round(up, var(--uc-header-height), 4px));
+  left: 0;
+  width: 100%;
+  height: calc(100% + round(up, var(--uc-header-height), 4px));
+  background: linear-gradient(
+    to bottom,
+    var(--bg-depth) 0%,
+    color-mix(in oklab, var(--bg-depth), var(--bg-primary) 8%) 25%,
+    color-mix(in oklab, var(--bg-depth), var(--bg-primary) 30%) 50%,
+    color-mix(in oklab, var(--bg-depth), var(--bg-primary) 65%) 75%,
+    var(--bg-primary) 100%
+  );
+  pointer-events: none;
+}
+
+/* 80 from the header's edge to the badge (Daniil, 2026-12-02: 128, then
+ * -24, -8, -16, then 84 -> 80; 2026-12-04: it measured 79): 77 here plus
+ * the main's 3 under the 65px header. */
+.hero {
+  padding-top: 77px;
+  row-gap: 0;
+}
+
+/* The subtitle 20 under the title (Daniil, 2026-12-01: 24, -4). */
+.heroLede {
+  margin-top: 20px;
+}
+
+/* The download 32 under the subtitle (Daniil, 2026-12-02: was 40). */
+.heroActions {
+  margin-top: 32px;
+}
+
+.heroWindow {
+  margin-top: 96px;
+}
+
+/* The hero's window is wider than the grid: 48px past each side, never
+ * closer than 24px to the browser's edges, centred on the grid. */
+.heroWide {
+  position: relative;
+  left: 50%;
+  width: min(calc(100% + 96px), calc(100vw - 48px));
+  max-width: none;
+  transform: translateX(-50%);
+}
+
+/* An eyebrow over the hero title (Daniil, 2026-12-01 and 2026-12-02):
+ * plain, no fills, the stripe, "Open source", a full-height divider and the
+ * license; Geist Mono at text-xs's 13px on the caption's 16px line, in
+ * capitals with no added tracking (the mono's own spacing reads as a label),
+ * 24 tall, 32 above the title. */
+.eyebrow {
+  display: flex;
+  width: fit-content;
+  align-items: stretch;
+  margin: 0 0 32px;
+  color: var(--fg-primary);
+  font-family:
+    'Landing Geist Mono', ui-monospace, 'SFMono-Regular', Menlo, monospace;
+  font-size: var(--text-xs);
+  font-variation-settings: normal;
+  line-height: var(--text-caption--line-height);
+  text-transform: uppercase;
+}
+
+/* 4 above and below the 16px line; 10 between the stripe and the label. */
+.eyebrowPart {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 4px 0;
+}
+
+/* The license in the tertiary grey. */
+.eyebrowTail {
+  color: var(--fg-tertiary);
+}
+
+/* 1px wide and 14 tall, centred, 12 either side (Daniil, 2026-12-02). */
+.eyebrowDivider {
+  flex: none;
+  align-self: center;
+  width: 1px;
+  height: 14px;
+  margin-inline: 12px;
+  background: var(--line-primary);
+}
+
+/* The page's motif: one stripe on the 30° grid, like the logo's ray, in the
+ * accent blue (Daniil, 2026-12-01). */
+.eyebrowStripe {
+  flex: none;
+  fill: var(--bg-accent);
+}
+
+/* ---------- Download ---------- */
+
+.downloadRow {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+/* The shared button fills its parent's width; a start-aligned column shrinks
+ * it to its label. */
+.downloadButton {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+}
+
+/* "All platforms" 12 from the download (Daniil, 2026-12-02: the row's 8,
+ * +4). */
+.allPlatforms {
+  margin-left: 4px;
+}
+
+/* The chevron-to-arrow morph. Transforms and opacity only. */
+.morphArrow {
+  flex: none;
+  overflow: visible;
+}
+
+.morphArrowHead,
+.morphArrowShaft {
+  transform-box: view-box;
+  transition:
+    transform 200ms cubic-bezier(0.23, 1, 0.32, 1),
+    opacity 200ms cubic-bezier(0.23, 1, 0.32, 1);
+}
+
+/* The shaft grows leftwards from the arrow's tip. */
+.morphArrowShaft {
+  opacity: 0;
+  transform: scaleX(0);
+  transform-origin: 19px 12px;
+}
+
+/* Lucide's arrow tip sits at x 19, the chevron's at 15. */
+.allPlatforms:is(:hover, :focus-visible) .morphArrowHead {
+  transform: translateX(4px);
+}
+
+.allPlatforms:is(:hover, :focus-visible) .morphArrowShaft {
+  opacity: 1;
+  transform: scaleX(1);
+}
+
+/* ---------- Works with ---------- */
+
+/* The logos 64 under the app window (Daniil, 2026-12-02: they were 68; the
+ * row's tiles are 32 tall with the logos centred, 4 down). The logos are
+ * pictures: no selection, no image drag. */
+.worksWith {
+  margin-top: 60px;
+  user-select: none;
+  -webkit-user-drag: none;
+}
+
+/* One 32px box per tile, the logo centred in it (the label too). */
+.worksWithTile {
+  display: flex;
+  height: 32px;
+  align-items: center;
+  justify-content: center;
+}
+
+.worksWithLabel {
+  color: var(--fg-tertiary);
+  font-size: var(--text-s);
+  line-height: var(--text-s--line-height);
+}
+
+.worksWithImage {
+  display: block;
+  max-width: 100%;
+  height: auto;
+  object-fit: contain;
+}
+
+.worksWithMark {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: var(--text-m);
+  font-weight: 500;
+  line-height: var(--text-m--line-height);
+}
+
+/* ---------- Bring your own subscriptions ---------- */
+
+/* The dark band opens here (Daniil, 2026-12-01: "pure black"; no role is
+ * pure black in dark mode, so --bg-depth stands in, as on the other
+ * redesigned pages): on the section's full-width divider, half a section
+ * in, the hero's --bg-primary running right up to it. It carries on through
+ * the feature rows to the FAQ's divider. */
+.root .statement {
+  background: linear-gradient(
+    to bottom,
+    var(--bg-primary) calc(var(--landing-section) / 2),
+    var(--bg-depth) calc(var(--landing-section) / 2)
+  );
+}
+
+/* The Works with row (its tallest mark and text lines) sits 96 above this
+ * section's divider (Daniil, 2026-12-02: was 124): the section rides up 28,
+ * a whole number of 4px rows, so its divider and everything under it move
+ * together and the divider-to-title space keeps. */
+@media (min-width: 720px) {
+  .root .statement {
+    margin-top: -28px;
+  }
+}
+
+/* The band's full-width divider shows over its shade, as the closing
+ * section's does (Daniil, 2026-12-02: the shade had covered it). */
+.root .statement::before {
+  z-index: 3;
+}
+
+/* The band's top (Daniil, 2026-12-01): a shade inside it, so it reads
+ * recessed under the hero, and the blocks and the grid lines fade into the
+ * dark at its top edge rather than being cut. */
+.root .statement::after {
+  content: '';
+  position: absolute;
+  z-index: 2;
+  top: calc(var(--landing-section) / 2);
+  left: 0;
+  width: 100%;
+  height: 96px;
+  background: linear-gradient(
+    to bottom,
+    var(--bg-depth) 0%,
+    color-mix(in oklab, var(--bg-depth) 74%, transparent) 19%,
+    color-mix(in oklab, var(--bg-depth) 54%, transparent) 34%,
+    color-mix(in oklab, var(--bg-depth) 38%, transparent) 47%,
+    color-mix(in oklab, var(--bg-depth) 19%, transparent) 65%,
+    color-mix(in oklab, var(--bg-depth) 8%, transparent) 80%,
+    color-mix(in oklab, var(--bg-depth) 2%, transparent) 91%,
+    transparent 100%
+  );
+  pointer-events: none;
+}
+
+/* ---------- Features ---------- */
+
+/* The feature rows stay on the statement's dark band, which ends on the
+ * FAQ's divider; their own divider is the usual content-width one (Daniil,
+ * 2026-12-01). The first row sits 164 under it (Daniil, 2026-12-02: was 96,
+ * as the subscriptions section's text sits from its dividers); 96 on
+ * phones. */
+.root .features {
+  padding-top: calc(var(--landing-section) / 2 + 96px);
+  background: var(--bg-depth);
+}
+
+@media (min-width: 720px) {
+  .root .features {
+    padding-top: calc(var(--landing-section) / 2 + 164px);
+  }
+}
+
+/* Every row sits 164 from the dividers above and below it (Daniil,
+ * 2026-12-02: was 96); 48 on phones (their gap below). */
+.feature {
+  --feature-gap: 192px;
+
+  position: relative;
+}
+
+@media (min-width: 720px) {
+  .feature {
+    --feature-gap: 328px;
+  }
+}
+
+.root .feature + .feature {
+  margin-top: var(--feature-gap);
+}
+
+/* A hairline across the grid's content width, centred in the gap between
+ * two rows; drawn over the gap, so it takes no room. */
+.feature + .feature::before {
+  content: '';
+  position: absolute;
+  top: calc(var(--feature-gap) / -2);
+  left: 50%;
+  width: min(
+    var(--landing-max, 1200px),
+    calc(100% - 2 * var(--landing-margin, 24px))
+  );
+  height: var(--border-hairline);
+  background: var(--line-quaternary);
+  pointer-events: none;
+  transform: translateX(-50%);
+}
+
+/* The title in five columns, so every title sets in two lines, and the
+ * subtitle beside it, one column over, its top on the title's top (Daniil,
+ * 2026-12-04: "align"; it sat 10 lower, its first line centred on the
+ * title's). */
+.featureBody {
+  /* Daniil, 2026-12-03: "let's try fg secondary for subtitles". */
+  color: var(--fg-secondary);
+}
+
+/* On tablets the subtitle takes the 10 columns after the title's 8 and a
+ * column of air (Daniil, 2026-12-02: "in smaller breakpoints, we can use
+ * more columns for subtitles"; it had the wide grid's 6). */
+@media (min-width: 720px) and (max-width: 1079px) {
+  .feature .featureBody {
+    grid-column: 10 / 20;
+  }
+}
+
+/* On the wide grid the subtitle starts one column earlier than its snapped
+ * 26 / 39, so it is 14 columns wide (Daniil, 2026-12-03: "expand
+ * subtitles by 1 column"). */
+@media (min-width: 1080px) {
+  .feature .featureBody {
+    grid-column: 25 / 39;
+  }
+}
+
+/* The stage (Daniil, 2026-12-01 and 2026-12-02): a square card on
+ * bg-secondary, the app's window 32 under its top and 64 in from its sides
+ * (so the window scales up to fill), running off its bottom edge. */
+.stage {
+  height: 100%;
+  padding: 32px 64px 0;
+  background: var(--bg-secondary);
+}
+
+/* ---------- FAQ ----------
+ * The dark band ends on this section's full-width divider, 164 under the
+ * last feature card; the title and the first question start 164 under
+ * the divider, on whole 4px rows (Daniil, 2026-12-02). */
+/* The space either side of the FAQ's and the closing's full-width dividers:
+ * 164 (Daniil, 2026-12-02: was the 240 section), the section's own on
+ * phones. */
+.root .faq,
+.root .closing {
+  --home-edge: var(--landing-section);
+}
+
+@media (min-width: 720px) {
+  .root .faq,
+  .root .closing {
+    --home-edge: 164px;
+  }
+}
+
+.root .faq {
+  padding-top: calc(var(--home-edge) * 2);
+  background: linear-gradient(
+    to bottom,
+    var(--bg-depth) var(--home-edge),
+    transparent var(--home-edge)
+  );
+}
+
+.root .faq::before {
+  top: var(--home-edge);
+}
+
+/* Questions between hairlines (Daniil, 2026-12-01). Drawn as backgrounds,
+ * so they take no room and the rows stay on the 4px grid. */
+.faqList {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  background: linear-gradient(var(--line-primary), var(--line-primary)) top /
+    100% var(--border-hairline) no-repeat;
+}
+
+.faqList > li {
+  background: linear-gradient(var(--line-primary), var(--line-primary)) bottom /
+    100% var(--border-hairline) no-repeat;
+}
+
+/* Open and close (2026-12-02): an entering panel takes a strong ease-out
+ * under 300ms, and the exit is quicker than the entry. */
+.faqItem {
+  --faq-ease: cubic-bezier(0.23, 1, 0.32, 1);
+  --faq-open: 260ms;
+  --faq-close: 200ms;
+}
+
+.faqItem summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 24px;
+  padding-block: 20px;
+  color: var(--fg-primary);
+  cursor: pointer;
+  list-style: none;
+}
+
+.faqItem summary::-webkit-details-marker {
+  display: none;
+}
+
+/* A plus that turns into a cross. Rotate and scale are separate
+ * properties, so the open turn and the press squeeze compose. */
+.faqItem summary svg {
+  flex: none;
+  color: var(--fg-tertiary);
+  transition:
+    rotate var(--faq-close) var(--faq-ease),
+    scale 160ms var(--faq-ease),
+    color 150ms ease;
+}
+
+.faqItem[open] summary svg {
+  rotate: 45deg;
+  transition:
+    rotate var(--faq-open) var(--faq-ease),
+    scale 160ms var(--faq-ease),
+    color 150ms ease;
+}
+
+/* Hover only with a real pointer (touch fires a sticky hover on tap). The
+ * question already rests at fg-primary, so the hover lifts the icon. */
+@media (hover: hover) and (pointer: fine) {
+  .faqItem summary:hover svg {
+    color: var(--fg-primary);
+  }
+}
+
+/* Press: the icon squeezes a little; the row itself stays put. */
+.faqItem summary:active svg {
+  scale: 0.85;
+}
+
+.faqItem summary:focus-visible {
+  outline: 2px solid var(--line-focus);
+  outline-offset: 2px;
+}
+
+/* The answer fades in and rises 8px as it opens. On close it only fades;
+ * its offset resets after the panel has shut (the 0s translate waits out
+ * the close), so reopening mid-close fades it back in place. */
+.faqItem p {
+  max-width: 680px;
+  margin: 0;
+  padding-bottom: 20px;
+  opacity: 0;
+  transition:
+    opacity 150ms var(--faq-ease),
+    translate 0s linear var(--faq-close);
+  translate: 0 8px;
+}
+
+.faqItem[open] p {
+  opacity: 1;
+  transition:
+    opacity var(--faq-open) var(--faq-ease),
+    translate var(--faq-open) var(--faq-ease);
+  translate: 0 0;
+}
+
+@starting-style {
+  .faqItem[open] p {
+    opacity: 0;
+    translate: 0 8px;
+  }
+}
+
+/* The height: the details' content box grows from 0 to auto, as a CSS
+ * transition, so a second click mid-way reverses from where it is. Where
+ * the browser can't interpolate to auto it simply opens at once. */
+@supports (interpolate-size: allow-keywords) and selector(::details-content) {
+  .faqItem {
+    interpolate-size: allow-keywords;
+  }
+
+  .faqItem::details-content {
+    overflow: clip;
+    block-size: 0;
+    transition:
+      block-size var(--faq-close) var(--faq-ease),
+      content-visibility var(--faq-close) allow-discrete;
+  }
+
+  .faqItem[open]::details-content {
+    block-size: auto;
+    transition:
+      block-size var(--faq-open) var(--faq-ease),
+      content-visibility var(--faq-open) allow-discrete;
+  }
+}
+
+/* Reduced motion: the design system's global rule already makes every
+ * transition instant; it doesn't reach ::details-content, so the height is
+ * switched off here, and the answer's resting offset goes. */
+@media (prefers-reduced-motion: reduce) {
+  .faqItem::details-content,
+  .faqItem[open]::details-content {
+    transition: none;
+  }
+
+  .faqItem p {
+    translate: 0 0;
+  }
+
+  .morphArrowHead,
+  .morphArrowShaft {
+    transition: none;
+  }
+}
+
+/* ---------- Closing ----------
+ * 240 above its full-width border and 240 below it to the title (Daniil,
+ * 2026-12-02). From the border down it takes the hero's gradient, mirrored:
+ * --bg-primary on the border, easing toward bg-depth, which the footer
+ * finishes (`.root`). Above the border it stays on the page's ground. */
+.root .closing {
+  padding-top: calc(var(--home-edge) * 2);
+  padding-bottom: var(--landing-section);
+  background: linear-gradient(
+    to bottom,
+    transparent var(--home-edge),
+    var(--bg-primary) var(--home-edge),
+    color-mix(in oklab, var(--bg-depth), var(--bg-primary) 65%) 60%,
+    color-mix(in oklab, var(--bg-depth), var(--bg-primary) 30%) 100%
+  );
+}
+
+.root .closing::before {
+  top: var(--home-edge);
+}
+
+/* Centred, two lines, one sentence each (Daniil, 2026-12-02). */
+.closingTitle {
+  text-align: center;
+}
+
+.closingAction {
+  display: flex;
+  justify-content: center;
+  margin-top: 48px;
+}
+
+.closingAction .downloadButton {
+  align-items: center;
+}
+
+/* ---------- Phones ---------- */
+
+/* Every cell stacks; stacked cells get a 24 rhythm. */
+@media (max-width: 719px) {
+  .hero,
+  .feature,
+  .faqGrid,
+  .closingGrid {
+    row-gap: 24px;
+  }
+
+  /* The grid's 24 row gap is the space between the title, the subtitle and
+   * the button. */
+  .heroLede,
+  .heroActions {
+    margin-top: 0;
+  }
+
+  .heroWindow {
+    margin-top: 40px;
+  }
+
+  .feature {
+    --feature-gap: 96px;
+  }
+
+  /* The subtitle 24 under the title. */
+  .featureBody {
+    margin-top: 24px;
+  }
+}
+
+/* The stage's sides give way to the window on a phone (64px of 342 would
+ * leave it 214px wide). */
+@media (max-width: 640px) {
+  .stage {
+    padding: 16px 16px 0;
+  }
+}

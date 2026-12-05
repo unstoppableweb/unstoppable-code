@@ -75,7 +75,7 @@ export function ApprovedPlanView({
         </div>
       </Stack>
 
-      <Surface as="section" variant="card" padding="default">
+      <Surface as="section" variant="base" corner="16" padding="default">
         {detail.content.trim().length > 0 ? (
           <DocumentProse data-testid="approved-plan-content">
             <Markdown options={APPROVED_PLAN_MARKDOWN_OPTIONS}>

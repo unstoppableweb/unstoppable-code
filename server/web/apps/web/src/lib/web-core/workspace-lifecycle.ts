@@ -883,7 +883,7 @@ export async function deleteWebCoreWorkspace(
   const state = params.mode === 'archive' ? 'archived' : 'deleted';
   // REST's trash gate on the same mode.
   if (state === 'deleted' && session.user.isAnonymous)
-    throw refuse('unauthenticated', 'Sign in to move a project to the Trash.');
+    throw refuse('unauthenticated', 'Log in to move a project to the Trash.');
   return keyed(
     deps,
     session,

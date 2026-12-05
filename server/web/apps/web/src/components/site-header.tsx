@@ -5,7 +5,7 @@ import type { WebBrandRuntime } from '@canopy/protocol/brand';
 import { BrandLogo } from '@/components/canopy-logo';
 import { SiteHeaderMenu } from '@/components/site-header-menu';
 import { ThemeToggle } from '@/components/theme-toggle';
-import { CHAT_PAGE, SIGN_IN_LABEL } from '@/lib/account-api-contracts';
+import { CHAT_PAGE, LOG_IN_LABEL } from '@/lib/account-api-contracts';
 
 /**
  * Landing → login links must carry a callbackURL: the proxy bounces
@@ -60,7 +60,7 @@ export function SiteHeader({
     ? 'Request status'
     : signedIn
       ? 'Open app'
-      : SIGN_IN_LABEL;
+      : LOG_IN_LABEL;
 
   // Below `sm` the nav collapses into a hamburger-opened full-screen menu
   // (`SiteHeaderMenu`) — the standard mobile marketing-site pattern — because

@@ -1,8 +1,19 @@
 'use client';
 
-import { useSyncExternalStore, type JSX, type ReactNode } from 'react';
+import {
+  createContext,
+  useContext,
+  useSyncExternalStore,
+  type ComponentProps,
+  type JSX,
+  type ReactNode,
+} from 'react';
 import Link from 'next/link';
-import { buttonClassName } from '@canopy/ui-shared/components';
+import {
+  buttonClassName,
+  type ButtonSize,
+  type ButtonVariant,
+} from '@canopy/ui-shared/components';
 import { Download } from 'lucide-react';
 import type { BrandWebMobileApps } from '@canopy/protocol/brand';
 import {
@@ -13,8 +24,8 @@ import {
   desktopKeyFor,
   type DownloadPlatformKey,
 } from '@/lib/download-platforms';
-import { downloadStartedHref } from '@/lib/downloads/download-contract';
-import { reportDownloadConversion } from '@/lib/download-conversion';
+import { downloadIntentHref } from '@/lib/downloads/download-contract';
+import { reportInPlaceDownloadConversion } from '@/lib/download-conversion';
 import type { MarketingDownloadDestination } from '@/lib/marketing-download-destination';
 import { mobileStoreUrlFor } from '@/lib/mobile/store-links';
 import {
@@ -88,11 +99,11 @@ export function resolveHeroDownloadTarget(
 }
 
 /**
- * A real anchor for one desktop build. Available installers open the
- * `/download/started` confirmation document, which starts the tracked download
- * through the existing tracker, including without JS. Ordinary full-document
- * anchor navigation is required so that page's bootstrap runs. Missing
- * artifacts open the download page.
+ * A real anchor for one desktop build. Available installers go straight to
+ * the download tracker, which records the download server-side (also without
+ * JS) and hands the browser the file, so the visitor stays on the page; no
+ * `/download/started` confirmation (Daniil, 2026-12-02: "download for macOS
+ * should straightly download"). Missing artifacts open the download page.
  */
 export function heroDownloadLinkProps(
   requestedPlatformKey: DownloadPlatformKey,
@@ -107,9 +118,9 @@ export function heroDownloadLinkProps(
   return {
     href:
       (initialHeroDestination?.platform === target.key
-        ? initialHeroDestination.startedHref
-        : undefined) ?? downloadStartedHref(target.key, 'hero'),
-    onClick: reportDownloadConversion,
+        ? initialHeroDestination.trackHref
+        : undefined) ?? downloadIntentHref(target.key, 'hero'),
+    onClick: reportInPlaceDownloadConversion,
   };
 }
 
@@ -140,6 +151,26 @@ export function useHeroVisitorPlatform(
     subscribeNever,
     detectClientVisitorPlatform,
     () => initialPlatform,
+  );
+}
+
+function hydratedSnapshot(): boolean {
+  return true;
+}
+
+function notHydratedSnapshot(): boolean {
+  return false;
+}
+
+/**
+ * False in the server's HTML and the hydration render that must match it,
+ * true in every render after: the browser's own detection is in by then.
+ */
+function useHydrated(): boolean {
+  return useSyncExternalStore(
+    subscribeNever,
+    hydratedSnapshot,
+    notHydratedSnapshot,
   );
 }
 
@@ -179,6 +210,13 @@ const HERO_PRIMARY_BUTTON_CLASS = buttonClassName({
 });
 
 /**
+ * The primary button recipe every CTA variant below renders. `lg` in heroes;
+ * a denser row can pass `size="md"` so the button matches the actions beside
+ * it without restyling it.
+ */
+const HeroPrimaryButtonClass = createContext(HERO_PRIMARY_BUTTON_CLASS);
+
+/**
  * Hero CTA for a visitor on a phone: send them to the store listing for their
  * own device instead of offering a desktop installer their device cannot run.
  *
@@ -186,7 +224,7 @@ const HERO_PRIMARY_BUTTON_CLASS = buttonClassName({
  * the secondary action beside it and honors the stacked full-width rule. The
  * badges are used on `/download` and the promo cards, where the layout allows.
  *
- * **No `reportDownloadConversion` here, deliberately.** The download
+ * **No `reportInPlaceDownloadConversion` here, deliberately.** The download
  * attribution's `DownloadFeedPlatform` union is desktop-only because the feed
  * keeps a download (a CLICK on a web CTA, before a byte moves) separate from an
  * install (the app actually running for the first time) — see the union
@@ -216,6 +254,7 @@ function MobileHeroStoreCta({
   secondaryAction?: ReactNode;
   className?: string;
 }): JSX.Element {
+  const heroPrimaryButtonClass = useContext(HeroPrimaryButtonClass);
   return (
     <HeroCtaCluster
       className={className}
@@ -231,7 +270,7 @@ function MobileHeroStoreCta({
           href={storeUrl}
           target="_blank"
           rel="noopener noreferrer"
-          className={HERO_PRIMARY_BUTTON_CLASS}
+          className={heroPrimaryButtonClass}
         >
           {leadingContent}
           {showDownloadIcon && <Download size={18} aria-hidden />}
@@ -296,6 +335,7 @@ function MobileHeroPageCta({
   secondaryAction?: ReactNode;
   className?: string;
 }): JSX.Element {
+  const heroPrimaryButtonClass = useContext(HeroPrimaryButtonClass);
   const fullLabel = `Download for ${MOBILE_PLATFORM_LABELS[platform]}`;
   return (
     <HeroCtaCluster
@@ -303,7 +343,7 @@ function MobileHeroPageCta({
       primary={
         <Link
           aria-label={fullLabel}
-          className={HERO_PRIMARY_BUTTON_CLASS}
+          className={heroPrimaryButtonClass}
           data-dd-action-name={fullLabel}
           data-hero-download-emphasis="primary"
           data-testid="hero-download-cta"
@@ -348,6 +388,7 @@ function MobileHeroNoListingCta({
   secondaryAction?: ReactNode;
   className?: string;
 }): JSX.Element {
+  const heroPrimaryButtonClass = useContext(HeroPrimaryButtonClass);
   return (
     <HeroCtaCluster
       className={className}
@@ -356,7 +397,7 @@ function MobileHeroNoListingCta({
           data-testid="hero-mobile-no-listing-cta"
           data-dd-action-name="See desktop downloads"
           href={DOWNLOAD_PAGE_HREF}
-          className={HERO_PRIMARY_BUTTON_CLASS}
+          className={heroPrimaryButtonClass}
         >
           {leadingContent}
           {showDownloadIcon && <Download size={18} aria-hidden />}
@@ -425,6 +466,7 @@ function InternalHeroDownload({
   leadingContent?: ReactNode;
   className?: string;
 }): JSX.Element {
+  const heroPrimaryButtonClass = useContext(HeroPrimaryButtonClass);
   return (
     <HeroCtaCluster
       className={className}
@@ -435,7 +477,7 @@ function InternalHeroDownload({
           href={releasesUrl}
           target="_blank"
           rel="noopener noreferrer"
-          className={HERO_PRIMARY_BUTTON_CLASS}
+          className={heroPrimaryButtonClass}
         >
           {leadingContent}
           <span>Download internal build</span>
@@ -446,6 +488,46 @@ function InternalHeroDownload({
       }
       secondaryAction={secondaryAction}
     />
+  );
+}
+
+/** A stable desktop button's mark and label, inside the button itself. */
+function StableHeroButtonFace({
+  platformKey,
+  showPlatformIcons,
+  showDownloadIcon,
+  labelStyle,
+}: {
+  platformKey: DownloadPlatformKey;
+  showPlatformIcons: boolean;
+  showDownloadIcon: boolean;
+  labelStyle: HeroDownloadLabelStyle;
+}): JSX.Element {
+  const PlatformIcon =
+    platformKey === 'windowsX64' ? WindowsPlatformIcon : ApplePlatformIcon;
+  return (
+    <>
+      {showPlatformIcons ? (
+        // The Apple mark's leaf makes it read low beside the
+        // label, so it sits 1px higher (Daniil, 2026-12-02).
+        <span
+          className={
+            PlatformIcon === ApplePlatformIcon
+              ? 'inline-flex -translate-y-px'
+              : 'inline-flex'
+          }
+        >
+          <PlatformIcon size="md" ariaHidden />
+        </span>
+      ) : showDownloadIcon ? (
+        <Download size={18} aria-hidden />
+      ) : null}
+      {labelStyle === 'plain' ? (
+        <span>Download</span>
+      ) : (
+        <span>{`Download for ${HERO_PLATFORM_LABELS[platformKey]}`}</span>
+      )}
+    </>
   );
 }
 
@@ -467,6 +549,7 @@ function StableHeroDownload({
   showPlatformIcons,
   labelStyle,
   primaryHref,
+  installerHrefOverride,
   secondaryAction,
   leadingContent,
   className = '',
@@ -481,10 +564,17 @@ function StableHeroDownload({
   showPlatformIcons: boolean;
   labelStyle: HeroDownloadLabelStyle;
   primaryHref?: string;
+  /**
+   * Where every installer button links instead, with no download reported:
+   * the platform is presumed, not detected yet, so the buttons look final
+   * but none may hand over an installer.
+   */
+  installerHrefOverride?: string;
   secondaryAction?: ReactNode;
   leadingContent?: ReactNode;
   className?: string;
 }): JSX.Element {
+  const heroPrimaryButtonClass = useContext(HeroPrimaryButtonClass);
   const labelKey = platformKey;
   const buttonPlatformKeys: readonly DownloadPlatformKey[] =
     showBothDesktopDownloads && windowsDownloadAvailable
@@ -507,7 +597,7 @@ function StableHeroDownload({
                 ? `Download for ${HERO_PLATFORM_LABELS[labelKey]}`
                 : undefined
             }
-            className={HERO_PRIMARY_BUTTON_CLASS}
+            className={heroPrimaryButtonClass}
             data-dd-action-name={`Download for ${HERO_PLATFORM_LABELS[labelKey]}`}
             data-hero-download-emphasis="primary"
             data-testid="hero-download-cta"
@@ -525,10 +615,6 @@ function StableHeroDownload({
           <>
             {buttonPlatformKeys.map((buttonPlatformKey) => {
               const isPrimaryPlatform = buttonPlatformKey === labelKey;
-              const PlatformIcon =
-                buttonPlatformKey === 'windowsX64'
-                  ? WindowsPlatformIcon
-                  : ApplePlatformIcon;
               const link = heroDownloadLinkProps(
                 buttonPlatformKey,
                 platformDownloads,
@@ -537,8 +623,12 @@ function StableHeroDownload({
               return (
                 <a
                   key={buttonPlatformKey}
-                  href={link.href}
-                  onClick={link.onClick}
+                  href={installerHrefOverride ?? link.href}
+                  onClick={
+                    installerHrefOverride === undefined
+                      ? link.onClick
+                      : undefined
+                  }
                   rel="noopener"
                   data-testid="hero-download-cta"
                   data-dd-action-name={`Download for ${HERO_PLATFORM_LABELS[buttonPlatformKey]}`}
@@ -550,19 +640,15 @@ function StableHeroDownload({
                       ? `Download for ${HERO_PLATFORM_LABELS[buttonPlatformKey]}`
                       : undefined
                   }
-                  className={HERO_PRIMARY_BUTTON_CLASS}
+                  className={heroPrimaryButtonClass}
                 >
                   {isPrimaryPlatform && leadingContent}
-                  {showPlatformIcons ? (
-                    <PlatformIcon size="md" ariaHidden />
-                  ) : showDownloadIcon ? (
-                    <Download size={18} aria-hidden />
-                  ) : null}
-                  {labelStyle === 'plain' ? (
-                    <span>Download</span>
-                  ) : (
-                    <span>{`Download for ${HERO_PLATFORM_LABELS[buttonPlatformKey]}`}</span>
-                  )}
+                  <StableHeroButtonFace
+                    labelStyle={labelStyle}
+                    platformKey={buttonPlatformKey}
+                    showDownloadIcon={showDownloadIcon}
+                    showPlatformIcons={showPlatformIcons}
+                  />
                 </a>
               );
             })}
@@ -602,7 +688,7 @@ function StableHeroDownload({
  * design. The dashboard `/download` panel keeps its own fuller
  * `InternalDownloadContent` treatment with the prerelease disclaimer.
  */
-export function HeroDownloadButton({
+function HeroDownloadButtonContent({
   initialHeroDestination,
   stream,
   brandDisplayName,
@@ -667,6 +753,7 @@ export function HeroDownloadButton({
   secondaryAction?: ReactNode;
   className?: string;
 }): JSX.Element {
+  const heroPrimaryButtonClass = useContext(HeroPrimaryButtonClass);
   // A request-resolved seed owns SSR and hydration. Callers without one render
   // a generic link until browser detection can identify the visitor. Detecting in a
   // useState lazy initializer under `suppressHydrationWarning` does NOT work:
@@ -685,10 +772,43 @@ export function HeroDownloadButton({
         ? 'mac'
         : 'unknown';
   const detectedPlatform = useHeroVisitorPlatform(initialPlatform);
+  const hydrated = useHydrated();
   const visitorPlatform =
     detectedPlatform === 'linux' && platformDownloads?.linuxX64 === undefined
       ? 'unknown'
       : detectedPlatform;
+
+  // Before the browser's own detection is in, a user agent that reads as a
+  // Mac or as Linux gets that platform's button at once, linked to the
+  // download page: its look is then final from the first paint, and nothing
+  // hands an installer to a desktop-mode iPad, which sends the Mac user agent
+  // (Daniil, 2026-12-03:
+  // "make sure on desktop this button doesn't flicker ... ideally for sure
+  // is to show button immediately").
+  const presumedPlatformKey =
+    !hydrated && initialPlatform === 'unknown' && stream === 'stable'
+      ? initialHeroDestination?.presumedPlatform
+      : undefined;
+  if (presumedPlatformKey !== undefined) {
+    return (
+      <StableHeroDownload
+        initialHeroDestination={initialHeroDestination}
+        platformKey={presumedPlatformKey}
+        platformDownloads={platformDownloads}
+        windowsDownloadAvailable={windowsDownloadAvailable}
+        showDownloadIcon={showDownloadIcon}
+        showBothDesktopDownloads={showBothDesktopDownloads}
+        showOtherVersionsLink={showOtherVersionsLink}
+        showPlatformIcons={showPlatformIcons}
+        labelStyle={labelStyle}
+        primaryHref={primaryHref}
+        installerHrefOverride={DOWNLOAD_PAGE_HREF}
+        secondaryAction={secondaryAction}
+        leadingContent={leadingContent}
+        className={className}
+      />
+    );
+  }
 
   if (visitorPlatform === 'unknown' && stream === 'internal') {
     return (
@@ -713,7 +833,7 @@ export function HeroDownloadButton({
         className={className}
         primary={
           <Link
-            className={HERO_PRIMARY_BUTTON_CLASS}
+            className={heroPrimaryButtonClass}
             data-dd-action-name="Open download page"
             data-testid="hero-download-cta"
             href={DOWNLOAD_PAGE_HREF}
@@ -798,5 +918,30 @@ export function HeroDownloadButton({
       leadingContent={leadingContent}
       className={className}
     />
+  );
+}
+
+export function HeroDownloadButton({
+  size = 'lg',
+  variant = 'primary',
+  ...props
+}: ComponentProps<typeof HeroDownloadButtonContent> & {
+  /** Button size: `lg` (default), or `md` / `sm` for a denser row of actions. */
+  size?: Extract<ButtonSize, 'sm' | 'md' | 'lg'>;
+  /** `primary` (default), or `inverse` for a header beside a colored hero CTA. */
+  variant?: Extract<ButtonVariant, 'primary' | 'inverse'>;
+}): JSX.Element {
+  const primaryButtonClass =
+    size === 'lg' && variant === 'primary'
+      ? HERO_PRIMARY_BUTTON_CLASS
+      : buttonClassName({
+          variant,
+          size,
+          className: 'w-full sm:w-auto',
+        });
+  return (
+    <HeroPrimaryButtonClass.Provider value={primaryButtonClass}>
+      <HeroDownloadButtonContent {...props} />
+    </HeroPrimaryButtonClass.Provider>
   );
 }

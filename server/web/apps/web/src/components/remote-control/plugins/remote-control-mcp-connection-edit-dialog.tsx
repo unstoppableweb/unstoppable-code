@@ -258,7 +258,7 @@ function EditDialog({
             </CustomMcpField>
             {url.trim() !== '' && token.trim() === '' && (
               <Notice intent="attention" data-testid={`${TEST_ID}-url-warning`}>
-                Changing the URL signs you out. Sign in again after you save.
+                Changing the URL signs you out. Log in again after you save.
               </Notice>
             )}
           </>
@@ -280,7 +280,7 @@ function EditDialog({
           hint={
             connection.authMode === 'BEARER'
               ? 'Leave it empty to keep the stored token.'
-              : 'Optional. Connects with this token instead of signing in.'
+              : 'Optional. Connects with this token instead of logging in.'
           }
           error={errors.token}
         >

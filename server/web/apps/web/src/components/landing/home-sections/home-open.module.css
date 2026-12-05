@@ -1,0 +1,124 @@
+/* "Open source": one centred statement. The sunflower, the
+ * title, two sentences under it, then the way to the source. */
+
+.center {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+
+  /* The title sits 96 under the divider without the band; with it, 32
+   * under the band's foot. */
+  padding-top: calc(var(--open-band) - 96px + 32px);
+  text-align: center;
+}
+
+.center h2 {
+  margin: 0;
+}
+
+.body {
+  max-width: 560px;
+  margin: 20px 0 0;
+  color: var(--fg-secondary);
+
+  /* As the page's other text: no short last line, and not evened out
+   * (Daniil, 2026-12-03: "text wrap pretty for subtitles, not balance"). */
+  text-wrap: pretty;
+}
+
+.action {
+  margin-top: 32px;
+}
+
+/* ---------- The sunflower ----------
+ * `open-sunflower.tsx`, in a band of its own between the divider and the
+ * title: its centre on the middle of the divider (96 down on a phone, 164
+ * from a tablet up), the lower half of the disc in the band. The statement
+ * starts under it. */
+.section {
+  --open-band: 200px;
+  --open-edge: 96px;
+
+  /* The ground, dark down to the full-width border and the page's from
+   * there on, is the group's (`.group` in the alt sheet). */
+  background: none;
+}
+
+.section > :not(.sunflower) {
+  position: relative;
+}
+
+.sunflower {
+  /* 760 across at most, with no fade over it (Daniil, 2026-12-03: "make
+   * sunflower smaller", "do not need to mask fade it", "a bit bigger"), its
+   * centre raised over the band's top so the cap ends on its own round edge
+   * inside the band, its seats packed closer to match. */
+  --sunflower-width: min(760px, 100vw - 2 * var(--landing-margin, 24px));
+
+  position: absolute;
+
+  /* From the divider's own line down: nothing of it shows over the line
+   * (Daniil, 2026-12-03). */
+  top: 96px;
+  left: 50%;
+  overflow: hidden;
+  width: var(--sunflower-width);
+  height: var(--open-band);
+  color: var(--fg-primary);
+  pointer-events: none;
+  transform: translateX(-50%);
+}
+
+/* One dot in a hundred takes the accent ("add 1% of dots to be blue"): the
+ * brand's own, in Display P3 where the tokens have it ("real p3 accent
+ * blue"). The canvas reads it as a resolved colour from a property it draws
+ * nothing with. */
+.sunflower canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+  text-decoration-color: var(--bg-accent);
+}
+
+@media (min-width: 720px) {
+  .section {
+    --open-band: 320px;
+    --open-edge: 164px;
+  }
+
+  .sunflower {
+    top: 164px;
+  }
+}
+
+/* 15/24, the page's subtitles on phones, 16 under the title as the other
+ * sections' (Daniil, 2026-12-03: was 20). */
+@media (max-width: 719px) {
+  /* The title 180 under the divider (Daniil, 2026-12-03: was 232, 32
+   * under the band's foot, then 200): the section's 64 and this. */
+  .center {
+    padding-top: 116px;
+  }
+
+  /* The divider 64 under the section before it (Daniil, 2026-12-03: was
+   * 96), the picture still hanging from its line. `.group` in the alt
+   * sheet moves the ground's edge with it. */
+  .section.section {
+    --landing-section: 128px;
+  }
+
+  .sunflower {
+    top: 64px;
+  }
+
+  /* The button 24 under the text (was 32). */
+  .center .action {
+    margin-top: 24px;
+  }
+
+  .center .body {
+    margin-top: 16px;
+    font-size: 0.9375rem;
+    line-height: 1.5rem;
+  }
+}

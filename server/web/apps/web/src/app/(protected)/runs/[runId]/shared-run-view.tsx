@@ -416,7 +416,7 @@ export function SharedRunView({
             </div>
           )}
 
-          <Surface gap="inline" variant="card" padding="default">
+          <Surface gap="inline" variant="base" corner="16" padding="default">
             <p className="text-s font-medium fg-primary">Add a comment</p>
             <PlanCommentComposer
               value={newComment}
@@ -950,8 +950,8 @@ function RollupStat({ label, value }: RollupStatProps): JSX.Element {
   return (
     <Surface
       as="span"
-      variant="card"
-      size="small"
+      variant="base"
+      corner="8"
       className="inline-flex"
       data-testid="run-rollup-chip"
     >
@@ -972,7 +972,8 @@ function RunPlanCard({ plan }: RunPlanCardProps): JSX.Element {
     <Surface
       gap="inline"
       as="section"
-      variant="card"
+      variant="base"
+      corner="16"
       padding="default"
       data-testid="run-plan"
     >

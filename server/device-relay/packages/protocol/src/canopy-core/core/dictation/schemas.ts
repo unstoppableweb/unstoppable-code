@@ -37,8 +37,8 @@ export const DictationModelSchema = z.strictObject({
 export type DictationModel = z.output<typeof DictationModelSchema>;
 
 /**
- * `unsupported`: this host has no dictation model to manage (macOS uses the
- * system's speech assets). `notInstalled`: nothing usable is on disk.
+ * `unsupported`: this host has no dictation model to manage (a host
+ * without dictation, with voice features off). `notInstalled`: nothing usable is on disk.
  * `downloading` and `verifying` report progress. `installed`: a verified copy
  * of this model is on disk. `failed`: the last install failed; `failure` says
  * why.

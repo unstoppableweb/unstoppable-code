@@ -1,100 +1,911 @@
 /*
- * /download for the marketing brands, in the homepage's layout: the 1200px
- * column and the hero display type. The sections below the lede use the
- * shared components and token utilities.
+ * The `/download` page (Daniil, 2026-12-02), ported from the home redesign
+ * lab (`download-lab.css`). The grid, type and section spacing come from
+ * `landing-layout`; this sheet holds the page's own pieces. Every vertical
+ * space is a whole number of the 4px baseline.
+ *
+ * Hairlines are drawn as pseudo-elements or background layers, never box
+ * shadows (`check-theme-token-usage`), so they take no room. Where the lab
+ * paints pure black (the outer rings), the darkest role, bg-depth, stands in:
+ * no theme role is pure black.
  */
+
+/* A download page is read in short hops, so a section's divider stands 96
+ * under the cards before it and 96 over its title (Daniil, 2026-12-04:
+ * "80->96", both), not the landing's 240; phones set their own below. The
+ * last cards stand 164 over the footer's line ("160->164"), as the home
+ * page's sections do over theirs. */
 .page {
-  display: flex;
-  width: min(1200px, 100% - 48px);
-  margin: 0 auto;
-  flex-direction: column;
-  align-items: flex-start;
-  /* The homepage hero's 132px gap under the header. */
-  padding: 132px 0 160px;
-  color: var(--bg-inverse);
-  font-family: var(--font-inter), 'Helvetica Neue', Arial, sans-serif;
+  --dl-section: 192px;
+  --dl-header: var(--uc-header-height, 65px);
+  padding-bottom: 164px;
 }
 
-.heading {
-  margin: 0;
-  font-size: 48px;
-  font-weight: var(--font-weight-medium);
-  line-height: 56px;
+@media (prefers-reduced-motion: no-preference) {
+  :global(html):has(.page) {
+    scroll-behavior: smooth;
+  }
 }
 
-.lede {
-  max-width: 640px;
-  margin: 20px 0 0;
-  color: var(--fg-secondary);
-  font-size: 18px;
-  line-height: 26px;
+/* ---------- Hero ----------
+ * The badge, then the title in five of twelve columns, with no line of text
+ * beside it (Daniil, 2026-12-03: removed). No download button either
+ * (Daniil, 2026-12-02: this page is the downloads): the cards below are. */
+.hero {
+  padding-top: 80px;
 }
 
 .notice {
-  margin: 24px 0 0;
-  color: var(--fg-secondary);
-  font-size: 14px;
-  line-height: 22px;
+  margin-top: 32px;
 }
 
-.list {
-  width: 100%;
-  margin-top: 56px;
+/* ---------- Version badge ----------
+ * "Version N | All versions" in Geist Mono capitals at text-xs's 13px, on the
+ * caption's 16px line so it stays 24 tall, with no added tracking (Daniil,
+ * 2026-12-02). A fixed 24 tall with every part filling it, as the home
+ * page's eyebrow, and 32 above the title (Daniil, 2026-12-04: the parts
+ * were the text's 16, so the gap measured 36). */
+.badge {
+  display: flex;
+  width: fit-content;
+  align-items: stretch;
+  height: 24px;
+  margin: 0 0 32px;
+  color: var(--fg-primary);
+  font-family: var(--font-geist-mono), var(--font-mono);
+  font-size: var(--text-xs);
+  font-variation-settings: normal;
+  line-height: var(--text-caption--line-height);
+  text-transform: uppercase;
 }
 
-/* Same 22px line as the meta text, with a soft bar where the copy will land. */
-.rowMetaSkeleton {
-  position: relative;
-  display: block;
-  width: 160px;
-  height: 22px;
+.badge > :not(.badgeDivider) {
+  display: flex;
+  align-items: center;
 }
 
-.rowMetaSkeleton::before {
-  content: '';
-  position: absolute;
-  top: 5px;
-  right: 0;
-  left: 0;
-  height: 12px;
-  border-radius: 4px;
-  background: color-mix(in oklab, var(--bg-inverse) 6%, transparent);
-  animation: download-skeleton-pulse 1.2s ease-in-out infinite;
+/* 1px wide and 14 tall, centred, 12 either side (Daniil, 2026-12-02). */
+.badgeDivider {
+  flex: none;
+  align-self: center;
+  width: 1px;
+  height: 14px;
+  margin-inline: 12px;
+  background: var(--line-primary);
 }
 
-@keyframes download-skeleton-pulse {
-  0%,
-  100% {
-    opacity: 1;
+/* "All versions" in the tertiary grey, primary on hover, with a 12px
+ * up-right arrow 4 after it that moves 1 up and out. */
+.badgeLink a {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--fg-tertiary);
+  text-decoration: none;
+}
+
+.badgeLink svg {
+  flex: none;
+  transition: transform 200ms cubic-bezier(0.23, 1, 0.32, 1);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .badgeLink a:hover {
+    color: var(--fg-primary);
   }
 
-  50% {
-    opacity: 0.5;
+  .badgeLink a:hover svg {
+    transform: translate(1px, -1px);
+  }
+}
+
+.badgeLink a:focus-visible {
+  border-radius: 4px;
+  color: var(--fg-primary);
+  outline: 2px solid var(--fg-secondary);
+  outline-offset: 2px;
+}
+
+/* ---------- Sections ----------
+ * Each section after the first sits a section below, with a hairline across
+ * the grid's content width centred in the space above it. The cards 64
+ * under the title (Daniil, 2026-12-04: was 96; tried 48). */
+.downloads {
+  margin-top: 64px;
+}
+
+.section {
+  position: relative;
+  padding-top: var(--dl-section);
+}
+
+.section::before {
+  content: '';
+  position: absolute;
+  top: calc(var(--dl-section) / 2);
+  left: 50%;
+  width: min(
+    var(--landing-max, 1200px),
+    calc(100% - 2 * var(--landing-margin, 24px))
+  );
+  height: var(--border-hairline);
+  background: var(--line-quaternary);
+  pointer-events: none;
+  transform: translateX(-50%);
+}
+
+/* #macos, #windows, #linux, #mobile and #terminal land 32 under the sticky
+ * header. */
+.cardRow,
+.card {
+  scroll-margin-top: calc(var(--dl-header) + 32px);
+}
+
+/* ---------- Card rows ----------
+ * Three slots of the 38 columns, 12 + 1 + 12 + 1 + 12: the column between
+ * cards is the gap across, and the same 32 between rows. */
+.cards {
+  row-gap: 32px;
+}
+
+/* Cards in a row stretch to the tallest, so their heights match. */
+.slot {
+  display: flex;
+}
+
+.slot > * {
+  flex: 1;
+  min-width: 0;
+}
+
+/* Below 1080 the slots take the whole width, one card per line, the
+ * visitor's first; the intro sits over its cards. */
+@media (max-width: 1079px) {
+  .cardRow .cards > .slot {
+    grid-column: 1 / -1;
+  }
+
+  .cardRow .cards > .slotOwn {
+    order: -1;
+  }
+}
+
+/* A two-card row's first slot: its title and one line. 22 down, so the
+ * title's 28px line is centred on the cards' 24px header line, 24 down: a
+ * centre match, the one place off the 4px steps. */
+.intro {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-top: 22px;
+}
+
+.intro h2 {
+  margin: 0;
+  color: var(--fg-primary);
+}
+
+/* Balanced (Daniil, 2026-12-02): pretty left short last lines. */
+.intro p {
+  margin: 0;
+  color: var(--fg-tertiary);
+  font-size: var(--text-m);
+  line-height: var(--text-m--line-height);
+  text-wrap: balance;
+}
+
+@media (max-width: 1079px) {
+  .intro {
+    padding-top: 0;
+  }
+}
+
+/* ---------- Card ----------
+ * A square card on bg-secondary, 24 inside on every side at every width
+ * (Daniil, 2026-12-02: "smaller paddings inside cards"). */
+.card {
+  --dl-pad: 24px;
+  position: relative;
+  display: flex;
+  box-sizing: border-box;
+  flex-direction: column;
+  padding: var(--dl-pad);
+  background: var(--bg-secondary);
+}
+
+/* Header: the 20px mark, 12 to the name, "Your device" at the far end; 24
+ * tall, and as far above the first row as the card's padding (Daniil,
+ * 2026-12-02: "same gap to divider = top = left = right"). */
+.cardHead {
+  display: flex;
+  height: 24px;
+  align-items: center;
+  gap: 12px;
+  margin-bottom: var(--dl-pad);
+}
+
+.cardMark {
+  display: flex;
+  flex: none;
+  color: var(--fg-primary);
+}
+
+.cardTitle {
+  margin: 0;
+  color: var(--fg-primary);
+  font-size: var(--text-m);
+  font-weight: 500;
+  line-height: var(--text-m--line-height);
+}
+
+/* A subtitle 4 under the title, on its left edge (past the mark and its 12
+ * gap); the card's padding to the command then runs from the subtitle. */
+.cardHead:has(+ .cardSubtitle) {
+  margin-bottom: 4px;
+}
+
+.cardSubtitle {
+  margin: 0 0 var(--dl-pad);
+  padding-left: 32px;
+  color: var(--fg-tertiary);
+  font-size: var(--text-s);
+  line-height: var(--text-s--line-height);
+  text-wrap: balance;
+}
+
+.subtitleLine {
+  display: block;
+}
+
+/* A card's note: small print pinned to the bottom, at least 48 under the
+ * last row (Daniil, 2026-12-02), so the notes of a row's cards line up.
+ * Balanced (Daniil, 2026-12-02). */
+.cardFoot {
+  margin-top: auto;
+  padding-top: 48px;
+  color: var(--fg-tertiary);
+  font-size: var(--text-s);
+  line-height: var(--text-s--line-height);
+}
+
+.cardFoot p {
+  margin: 0;
+  text-wrap: balance;
+}
+
+/* ---------- Your device ----------
+ * The landing's earlier badge in the card header: the blue 30° stripe and
+ * "Your device" in mono capitals, 24 tall, on bg-quaternary, a step above
+ * the card (Daniil, 2026-12-02). Its top hairline is a background layer; a
+ * hairline ring just outside it ("0.5px outer border/shadow") is an
+ * outline in the darkest role. */
+.deviceBadge {
+  position: relative;
+  display: flex;
+  overflow: hidden;
+  flex: none;
+  align-items: center;
+  gap: 10px;
+  margin-left: auto;
+  padding: 4px 8px;
+  background:
+    linear-gradient(var(--line-primary), var(--line-primary)) top / 100%
+      var(--border-hairline) no-repeat,
+    var(--bg-quaternary);
+  color: var(--fg-primary);
+  font-family: var(--font-geist-mono), var(--font-mono);
+  font-size: var(--text-xs);
+  font-variation-settings: normal;
+  line-height: var(--text-caption--line-height);
+  outline: var(--border-hairline) solid var(--bg-depth);
+  text-transform: uppercase;
+}
+
+.stripeMark {
+  flex: none;
+  fill: var(--bg-accent);
+}
+
+/* When the badge appears a soft band of light crosses it, once, and it is
+ * still after (Daniil, 2026-12-03: "glowing/shimmering effect on your device
+ * badge on load/appear", in place of the stripes that crossed the whole
+ * card; "only 1 time"; "bigger, but subtler"; a dithered take was tried and
+ * dropped the same day). The band is the primary ink at 16% at its middle,
+ * clearing to nothing over most of the badge's width either side, slanted
+ * like the stripe mark and added to the badge's own colours. It moves only
+ * by transform. None under reduced motion. */
+.deviceBadge::after {
+  content: '';
+  position: absolute;
+  inset: 0 -60%;
+  background: linear-gradient(
+    120deg,
+    transparent 15%,
+    color-mix(in oklab, var(--fg-primary) 16%, transparent) 50%,
+    transparent 85%
+  );
+  mix-blend-mode: plus-lighter;
+  pointer-events: none;
+  transform: translateX(-75%);
+  animation: dl-badge-shimmer 1300ms ease-in-out 400ms 1 both;
+}
+
+@keyframes dl-badge-shimmer {
+  from {
+    transform: translateX(-75%);
+  }
+
+  to {
+    transform: translateX(75%);
   }
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .rowMetaSkeleton::before {
-    animation: none;
+  .deviceBadge::after {
+    content: none;
   }
 }
 
-@media (max-width: 1024px) {
+/* ---------- Rows ----------
+ * Hairlines between rows only, in line-quaternary, the faintest line
+ * (Daniil, 2026-12-02: "subtler divider", "no need to have the last
+ * divider"). One-line rows are 72 tall: 24 between each divider and the
+ * name. The last row drops the 24 under its name, so the card's own padding
+ * is the space below. */
+.rows {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.row {
+  position: relative;
+  display: flex;
+  box-sizing: border-box;
+  align-items: center;
+  min-height: 72px;
+}
+
+.row::before {
+  content: '';
+  position: absolute;
+  top: 0;
+  right: 0;
+  left: 0;
+  height: var(--border-hairline);
+  background: var(--line-quaternary);
+  pointer-events: none;
+}
+
+.row:last-child {
+  min-height: 48px;
+  padding-top: 24px;
+}
+
+/* The whole row is the link (Daniil, 2026-12-02), filling the row's height:
+ * the name, and a small 16px glyph at the far end. Both are primary at rest
+ * and dim together a step, to secondary, on hover (Daniil, 2026-12-02). */
+.row > a,
+.row > [data-control='marketing-download-qr'],
+.pending {
+  display: flex;
+  flex: 1;
+  align-self: stretch;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  min-width: 0;
+  color: var(--fg-primary);
+  text-decoration: none;
+}
+
+.rowLabel {
+  min-width: 0;
+  font-size: var(--text-m);
+  line-height: var(--text-m--line-height);
+  transition: color 150ms ease;
+}
+
+.row > a svg,
+.row > [data-control] svg,
+.pending svg {
+  flex: none;
+  transition:
+    color 150ms ease,
+    transform 200ms cubic-bezier(0.23, 1, 0.32, 1);
+}
+
+.row > a:focus-visible,
+.row > [data-control]:focus-visible {
+  border-radius: 4px;
+  outline: 2px solid var(--fg-secondary);
+  outline-offset: 2px;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .row > a:hover,
+  .row > [data-control]:hover {
+    color: var(--fg-secondary);
+  }
+
+  /* The page arrow goes 1 up and out (Daniil, 2026-12-02: "less animate
+   * angled arrow"). */
+  .row > a[data-kind='open']:hover svg {
+    transform: translate(1px, -1px);
+  }
+
+  /* In the download glyph only the arrow moves; the tray stays put. At rest
+   * the arrow sits 3 units higher, and on hover it drops back into its tray
+   * (Daniil, 2026-12-02). Its shaft and head are the glyph's first and third
+   * paths. */
+  .row > a[data-kind='download']:hover svg path:nth-child(1),
+  .row > a[data-kind='download']:hover svg path:nth-child(3) {
+    transform: none;
+  }
+}
+
+.row > a[data-kind='download'] svg {
+  overflow: visible;
+}
+
+.row > a[data-kind='download'] svg path {
+  transition: transform 200ms cubic-bezier(0.23, 1, 0.32, 1);
+}
+
+.row > a[data-kind='download'] svg path:nth-child(1),
+.row > a[data-kind='download'] svg path:nth-child(3) {
+  transform: translateY(-3px);
+}
+
+/* A build that can't be downloaded right now: dimmed, with its state where
+ * the glyph would be. */
+.pending {
+  color: var(--fg-tertiary);
+  cursor: default;
+}
+
+.rowState {
+  flex: none;
+  color: var(--fg-quaternary);
+  font-size: var(--text-s);
+  line-height: var(--text-s--line-height);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .row svg,
+  .row svg path,
+  .badgeLink svg {
+    transition: color 150ms ease;
+    transform: none !important;
+  }
+}
+
+/* ---------- Quiet links ----------
+ * The links in the cards' notes and subtitles (Daniil, 2026-12-02): the
+ * secondary ink with a calm underline, 1px at 30% of the link's ink, about 4
+ * under the text. On hover the ink goes primary and a primary line fills the
+ * underline out from its centre. Both underlines are background layers, so
+ * the primary one can grow from the middle and a wrapped link underlines
+ * each line. A strong ease-out, 250 in and a faster 150 out, only for a real
+ * pointer; under reduced motion the line just appears. */
+.noteLink a {
+  color: var(--fg-secondary);
+  text-decoration: none;
+}
+
+.underline {
+  padding-bottom: 3px;
+  background-image:
+    linear-gradient(var(--fg-primary), var(--fg-primary)),
+    linear-gradient(
+      color-mix(in oklab, currentColor 30%, transparent),
+      color-mix(in oklab, currentColor 30%, transparent)
+    );
+  background-position:
+    50% 100%,
+    0 100%;
+  background-repeat: no-repeat;
+  background-size:
+    0% 1px,
+    100% 1px;
+  -webkit-box-decoration-break: clone;
+  box-decoration-break: clone;
+  transition: background-size 150ms cubic-bezier(0.23, 1, 0.32, 1);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .noteLink a:hover {
+    color: var(--fg-primary);
+  }
+
+  .noteLink a:hover .underline {
+    background-size:
+      100% 1px,
+      100% 1px;
+    transition-duration: 250ms;
+  }
+}
+
+.noteLink a:focus-visible {
+  color: var(--fg-primary);
+  outline: none;
+}
+
+.noteLink a:focus-visible .underline {
+  background-size:
+    100% 1px,
+    100% 1px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .underline,
+  .noteLink a:hover .underline {
+    transition-duration: 0ms;
+  }
+}
+
+/* ---------- Scan QR code ----------
+ * The phone cards' last row; a button, so it takes keyboard focus. The code
+ * follows the cursor inside the row (Daniil, 2026-12-02: "show qr code just
+ * above my cursor"): a positioner tracks the pointer with a short ease-out
+ * glide, and the tile sits 12 above that point, centred on it. Keyboard
+ * focus puts it above the glyph. Hidden on touch screens only: a narrow
+ * window on a computer keeps the row (Daniil, 2026-12-03). */
+.qrRow > [data-control='marketing-download-qr'] {
+  width: 100%;
+  padding: 0;
+  border: 0;
+  background: none;
+  font: inherit;
+  text-align: left;
+  cursor: default;
+}
+
+.qrFollow {
+  position: absolute;
+  z-index: 2;
+  top: 0;
+  left: 0;
+  pointer-events: none;
+  transform: translate3d(var(--qr-x, 0px), var(--qr-y, 0px), 0);
+  /* A real shadow under the code, as a drop-shadow so it follows the cut
+   * corners (Daniil, 2026-12-02). */
+  filter: drop-shadow(0 12px 24px var(--overlay-scrim));
+}
+
+.qrFollow[data-tracking] {
+  transition: transform 120ms cubic-bezier(0.23, 1, 0.32, 1);
+}
+
+/* Corners cut like the code blocks', top-left and bottom-right, 12 deep at
+ * 40° (Daniil, 2026-12-02). Three layers clipped one hairline in from each
+ * other: this one the outer ring, the tile the inner hairline, its ::before
+ * the fill. It grows in from 97% and 4 lower over 150ms on a strong
+ * ease-out, and leaves faster (100ms). Reduced motion keeps the fade. */
+.qrPop {
+  --dl-cut: 12px;
+  --dl-tan: 0.8391;
+  --dl-cut-step: calc(
+    var(--border-hairline) *
+      (1 + var(--dl-tan) - sqrt(1 + var(--dl-tan) * var(--dl-tan)))
+  );
+  position: absolute;
+  bottom: 12px;
+  left: 0;
+  width: max-content;
+  padding: var(--border-hairline);
+  background: var(--bg-depth);
+  clip-path: polygon(
+    0 var(--dl-cut),
+    calc(var(--dl-cut) / var(--dl-tan)) 0,
+    100% 0,
+    100% calc(100% - var(--dl-cut)),
+    calc(100% - var(--dl-cut) / var(--dl-tan)) 100%,
+    0 100%
+  );
+  opacity: 0;
+  /* Centred on the positioner in the transform itself, in every state: a
+     separate `translate` was folded into this transform by the build, and
+     the shown state's transform then dropped the centring. */
+  transform: translate(-50%, 4px) scale(0.97);
+  transform-origin: bottom center;
+  transition:
+    opacity 100ms ease,
+    transform 100ms cubic-bezier(0.23, 1, 0.32, 1);
+}
+
+/* The tile: bg-quaternary with a faint inner hairline, 20 of quiet zone
+ * (about four of the codes' 5px modules, the QR standard's margin). */
+.qrTile {
+  --dl-cut-1: calc(var(--dl-cut) - var(--dl-cut-step));
+  --dl-cut-2: calc(var(--dl-cut-1) - var(--dl-cut-step));
+  position: relative;
+  isolation: isolate;
+  padding: 20px;
+  background:
+    linear-gradient(var(--line-secondary), var(--line-secondary)),
+    var(--bg-quaternary);
+  clip-path: polygon(
+    0 var(--dl-cut-1),
+    calc(var(--dl-cut-1) / var(--dl-tan)) 0,
+    100% 0,
+    100% calc(100% - var(--dl-cut-1)),
+    calc(100% - var(--dl-cut-1) / var(--dl-tan)) 100%,
+    0 100%
+  );
+  color: var(--fg-primary);
+}
+
+.qrTile::before {
+  content: '';
+  position: absolute;
+  z-index: -1;
+  inset: var(--border-hairline);
+  background: var(--bg-quaternary);
+  clip-path: polygon(
+    0 var(--dl-cut-2),
+    calc(var(--dl-cut-2) / var(--dl-tan)) 0,
+    100% 0,
+    100% calc(100% - var(--dl-cut-2)),
+    calc(100% - var(--dl-cut-2) / var(--dl-tan)) 100%,
+    0 100%
+  );
+}
+
+.qrImage {
+  display: block;
+  width: 128px;
+  max-width: none;
+  height: 128px;
+  fill: currentColor;
+}
+
+.qrFinderRing {
+  fill: none;
+  stroke: currentColor;
+}
+
+.qrRow > [data-control]:focus-visible + .qrFollow .qrPop {
+  opacity: 1;
+  transform: translateX(-50%);
+  transition-duration: 150ms;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .qrRow > [data-control]:hover + .qrFollow .qrPop {
+    opacity: 1;
+    transform: translateX(-50%);
+    transition-duration: 150ms;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .qrPop {
+    transform: translateX(-50%);
+  }
+}
+
+@media (pointer: coarse) {
+  .qrRow {
+    display: none;
+  }
+
+  /* The store row is then the last one shown: drop the space under its
+   * name, as for any last row. */
+  .rows:has(.qrRow) > .row:nth-last-child(2) {
+    min-height: 48px;
+    padding-top: 24px;
+  }
+}
+
+/* ---------- Command block ----------
+ * A terminal command as a block (Daniil, 2026-12-02): square, filled with
+ * bg-tertiary, "$" in tertiary, the command in mono primary wrapping between
+ * words, a 16px copy glyph at the end. The whole block is the button: on
+ * hover the glyph turns primary; while copied it is a check.
+ *
+ * Around the block the card's padding shrinks to 8 (Daniil, 2026-12-02:
+ * "smaller paddings for code blocks only"): the block reaches 8 from the
+ * card's left, right and bottom edges, while the header keeps the card's 24,
+ * and the block's own 16 inside puts "$" on the card's 24 line. */
+.card[data-command] {
+  --dl-inset: 8px;
+  padding: var(--dl-pad) var(--dl-inset) var(--dl-inset);
+}
+
+.card[data-command] .cardHead,
+.card[data-command] .cardSubtitle {
+  margin-inline: calc(var(--dl-pad) - var(--dl-inset));
+}
+
+/* The block fills down to the inset, so two cards side by side stay even
+ * when their commands wrap to different heights. */
+.card[data-command] .rows {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+}
+
+.commandRow {
+  display: flex;
+  flex: 1;
+  list-style: none;
+}
+
+/* A plain rectangle (Daniil, 2026-12-03: "remove these cutted corners from
+ * here"; they were cut at 40°, top-left and bottom-right). Its two
+ * hairlines are layers, each one hairline in from the last: this item the
+ * outer ring, the button the inner line over bg-tertiary, and the button's
+ * ::before the fill. */
+.commandItem {
+  position: relative;
+  display: flex;
+  flex: 1;
+  margin: calc(-1 * var(--border-hairline));
+  padding: var(--border-hairline);
+  background: var(--bg-depth);
+}
+
+.commandItem > [data-control='marketing-download-command'] {
+  position: relative;
+  isolation: isolate;
+  display: flex;
+  box-sizing: border-box;
+  width: 100%;
+  min-height: 36px;
+  align-items: flex-start;
+  gap: 8px;
+  padding: calc(var(--dl-pad) - var(--dl-inset));
+  border: 0;
+  border-radius: 0;
+  background:
+    linear-gradient(var(--line-quaternary), var(--line-quaternary)),
+    var(--bg-tertiary);
+  color: var(--fg-primary);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.commandItem > [data-control='marketing-download-command']::before {
+  content: '';
+  position: absolute;
+  z-index: -1;
+  inset: var(--border-hairline);
+  background: var(--bg-tertiary);
+}
+
+/* The focus ring sits inside the block, clear of its hairlines. */
+.commandItem > [data-control='marketing-download-command']:focus-visible {
+  outline: 2px solid var(--fg-secondary);
+  outline-offset: -6px;
+}
+
+.commandPrompt {
+  flex: none;
+  color: var(--fg-tertiary);
+  font-family: var(--font-mono);
+  font-size: var(--text-s);
+  line-height: var(--text-s--line-height);
+}
+
+.commandText {
+  flex: 1;
+  min-width: 0;
+  font-family: var(--font-mono);
+  font-size: var(--text-s);
+  line-height: var(--text-s--line-height);
+  overflow-wrap: anywhere;
+}
+
+/* A piece of a command that never breaks inside. */
+.noWrap {
+  white-space: nowrap;
+}
+
+.commandGlyph {
+  display: grid;
+  flex: none;
+  width: 16px;
+  height: 20px;
+  place-items: center;
+  color: var(--fg-tertiary);
+  transition: color 150ms ease;
+}
+
+[data-copied] .commandGlyph {
+  color: var(--fg-primary);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  [data-control='marketing-download-command']:hover .commandGlyph {
+    color: var(--fg-primary);
+  }
+}
+
+/* Copy turns into the check and back as one morph (Daniil, 2026-12-02:
+ * "nice morph transition using scale and blur between copy and check
+ * icons"): the glyph leaving shrinks to 50%, blurs 4px and fades, the one
+ * arriving grows out of the same blur, 200ms on a strong ease-out. Reduced
+ * motion keeps a plain crossfade. */
+.glyph {
+  display: flex;
+  grid-area: 1 / 1;
+  transition:
+    transform 200ms cubic-bezier(0.23, 1, 0.32, 1),
+    filter 200ms cubic-bezier(0.23, 1, 0.32, 1),
+    opacity 200ms cubic-bezier(0.23, 1, 0.32, 1);
+}
+
+.glyphCheck,
+[data-copied] .glyphCopy {
+  filter: blur(4px);
+  opacity: 0;
+  transform: scale(0.5);
+}
+
+[data-copied] .glyphCheck {
+  filter: blur(0);
+  opacity: 1;
+  transform: scale(1);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .glyph {
+    transition: opacity 150ms ease;
+  }
+
+  .glyphCheck,
+  [data-copied] .glyphCopy,
+  [data-copied] .glyphCheck {
+    filter: none;
+    transform: none;
+  }
+}
+
+/* ---------- Phones ----------
+ * The home page's phone spacing (Daniil, 2026-12-03: "update downloads page
+ * paddings, gaps based on the homepage updates on mobile"): 64 from the
+ * header to the badge, 24 to the title, 32 from the title to the cards, 24
+ * between cards. A section's divider stands 64 under the last
+ * card and 32 over the next title, the hairline's own height added so both
+ * read whole on every screen. 16 from a section's title to its line, and 64
+ * from the last card to the footer. */
+@media (max-width: 719px) {
   .page {
-    padding: 56px 0 96px;
+    --dl-section: 96px;
+    padding-bottom: 64px;
   }
 
-  .heading {
-    font-size: 32px;
-    line-height: 40px;
+  /* The badge's text sits 4 inside its 24px box, so both spaces are taken
+     from the text, as the home page's eyebrow reads. */
+  .hero {
+    row-gap: 24px;
+    padding-top: 60px;
   }
 
-  .lede {
-    font-size: 16px;
-    line-height: 24px;
+  .badge {
+    margin-bottom: -4px;
   }
 
-  .list {
-    margin-top: 40px;
+  .downloads {
+    margin-top: 32px;
+  }
+
+  .section {
+    padding-top: calc(var(--dl-section) + var(--border-hairline));
+  }
+
+  .section::before {
+    top: 64px;
+  }
+
+  .cards {
+    row-gap: 24px;
+  }
+
+  .intro {
+    gap: 16px;
+    padding-bottom: 8px;
   }
 }

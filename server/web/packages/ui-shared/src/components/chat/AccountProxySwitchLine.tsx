@@ -1,6 +1,7 @@
 import { memo, type JSX } from 'react';
 import { GlobeIcon } from '../../icons/AppIcons';
 import { REPLAY_BLOCK_CLASS } from '../../lib/replay-privacy';
+import { CHAT_META_TEXT_CLASS } from '../../primitives/control-button-shared';
 
 export interface AccountProxySwitchLineProps {
   /** The account that now serves the chat. */
@@ -36,7 +37,7 @@ function AccountProxySwitchLineComponent({
   return (
     <div
       data-testid={dataTestId}
-      className="flex items-center gap-3 text-2xs fg-tertiary"
+      className={`flex items-center gap-3 ${CHAT_META_TEXT_CLASS}`}
     >
       <span aria-hidden="true" className="h-px flex-1 bg-line-base" />
       <span className="inline-flex min-w-0 items-center gap-1.5">

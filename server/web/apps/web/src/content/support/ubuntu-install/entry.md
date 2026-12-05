@@ -17,7 +17,7 @@ draft: false
 
 Install Unstoppable Code on Ubuntu with one command, or with the Debian
 package (`.deb`) from the [download page](/download). This guide also covers
-sign-in and updates.
+login and updates.
 
 ## Install with one command
 
@@ -47,7 +47,7 @@ less install.sh
 sh install.sh
 ```
 
-Then [set up sign-in](#set-up-sign-in) if you use a desktop without GNOME
+Then [set up login](#set-up-sign-in) if you use a desktop without GNOME
 Keyring.
 
 ### Fix a conflicting repository file
@@ -181,9 +181,9 @@ unstoppable-code-desktop
 The `unstoppable-code-desktop` command opens the graphical app.
 `unstoppable-code` is the command-line tool described below.
 
-## Set up sign-in
+## Set up login
 
-The app stores sign-in tokens in GNOME Keyring and needs it unlocked.
+The app stores login tokens in GNOME Keyring and needs it unlocked.
 
 If you use a minimal desktop without GNOME Keyring, install it:
 
@@ -192,7 +192,7 @@ sudo apt install gnome-keyring
 ```
 
 Sign out of your Ubuntu desktop and sign back in. Open **Passwords and Keys**,
-unlock your login keyring, and try signing in to the app again.
+unlock your login keyring, and try logging in to the app again.
 
 ## Use the command-line tool
 
@@ -402,7 +402,7 @@ Removing the app does not delete this file, so delete it yourself.
 | APT reports `Download is performed unsandboxed as root` and `_apt` permission denied | APT's download helper runs as `_apt`, which cannot read the package inside your home directory. APT falls back to root for that local file. Check whether the install succeeded with `dpkg-query -W -f='${Status}\n' unstoppable-code-desktop`. If it prints `install ok installed`, ignore the warning. Open the app as described above, as your normal user, never with `sudo`. To avoid the warning, or if APT stopped with an error, open a terminal in your download folder. Replace `<file>.deb` with the exact package filename, then run `sudo install -T -m 0644 ./<file>.deb /var/tmp/<file>.deb && sudo apt install /var/tmp/<file>.deb`. Root owns the staged file, and `_apt` can read it. This warning is about APT's download sandbox, not the app's own sandbox. |
 | `apt update` reports `NO_PUBKEY` or "not signed" for the Unstoppable Code repository | Download, verify, and reinstall the current stable `.deb` to restore its signing keyring, then run `sudo apt update` again. If the error remains, contact support; do not bypass signature checks.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
 | APT still shows an older version after a release                                     | Run `sudo apt update` to refresh the repository index, then `sudo apt upgrade`. If the installed `.deb` predates 1.19.0, install the current `.deb` once more first.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
-| Sign-in cannot save your details                                                     | Install GNOME Keyring if needed, sign out and back in, and unlock it in **Passwords and Keys**.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
+| Login cannot save your details                                                       | Install GNOME Keyring if needed, sign out and back in, and unlock it in **Passwords and Keys**.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
 | A sandbox error prevents launch                                                      | Do not disable the sandbox; contact support instead.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
 
 If you still need help, use [Contact support](/support/troubleshooting/contact-support).

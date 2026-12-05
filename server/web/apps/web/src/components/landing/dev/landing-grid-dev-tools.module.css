@@ -1,0 +1,48 @@
+/* The landing lab's guides (development only; see landing-grid-dev-tools). */
+.baseline {
+  position: fixed;
+  inset: 0;
+  z-index: 39;
+  pointer-events: none;
+  background-image: linear-gradient(
+    to bottom,
+    transparent calc(100% - 1px),
+    color-mix(in oklab, var(--fg-accent) 35%, transparent) calc(100% - 1px)
+  );
+}
+
+.columns {
+  position: fixed;
+  inset: 0;
+  z-index: 40;
+  pointer-events: none;
+}
+
+.columnsRow {
+  display: grid;
+  width: 100%;
+  height: 100%;
+  box-sizing: border-box;
+  margin-inline: auto;
+}
+
+/* Alternate bands differ, so columns stay readable with no gutter. */
+.column {
+  height: 100%;
+  border-inline: var(--border-hairline) solid
+    color-mix(in oklab, var(--fg-accent) 60%, transparent);
+  background: color-mix(in oklab, var(--fg-accent) 14%, transparent);
+}
+
+.column:nth-child(even) {
+  background: color-mix(in oklab, var(--fg-accent) 6%, transparent);
+}
+
+.column span {
+  display: block;
+  padding: 72px 4px 0;
+  color: var(--fg-accent);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  line-height: 14px;
+}

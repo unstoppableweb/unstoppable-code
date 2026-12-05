@@ -125,7 +125,7 @@ export const CONSENT_CATEGORY_COPY: Readonly<
 > = {
   marketing: {
     label: 'Marketing tracking',
-    description: 'Allows marketing tags to measure page views and conversions.',
+    description: 'Measures page views and conversions.',
   },
   usageAnalytics: {
     label: 'Usage analytics',
@@ -133,16 +133,14 @@ export const CONSENT_CATEGORY_COPY: Readonly<
   },
   sessionRecordings: {
     label: 'Session recordings',
-    description:
-      'Allows recordings of how you use the site to help improve the experience.',
+    description: 'Records how you use the site, to improve it.',
   },
 };
 
 /** The read-only row in the preferences dialog. */
 export const CONSENT_ALWAYS_ACTIVE_COPY: ConsentCategoryCopy = {
   label: 'Always active',
-  description:
-    'Sign-in, security, essential features, performance monitoring, and first-party attribution.',
+  description: 'Login, security, essentials, performance and attribution.',
 };
 
 /**

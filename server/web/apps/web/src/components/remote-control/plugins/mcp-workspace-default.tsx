@@ -29,7 +29,11 @@ import {
   disableMcpServerInCloudWorkspace,
   enableMcpServerInCloudWorkspace,
   fetchCloudWorkspaceDefaults,
+  onlineWebCore,
+  type CloudWorkspaceDefaults,
 } from '@/lib/cloud-client/cloud-workspace-defaults';
+import type { WebCoreConnection } from '@/lib/web-core-client/web-core-connection';
+import { useMcpRouteWebCore } from '@/components/use-account-recommended-connectors';
 
 const NO_OTHER_ACCOUNTS: readonly string[] = [];
 
@@ -53,6 +57,17 @@ function persistedCloudWorkspaceExternalId(): string | null {
   const target = readPersistedRemoteControlTarget(CHAT_SHELL_SESSION_ID);
   if (target?.kind !== 'workspace' && target?.kind !== 'worktree') return null;
   return cloudWorkspaceExternalId(target.workspaceLocalId);
+}
+
+/** A project's defaults over `live`, else REST; once over REST when a drop failed the web core read. */
+async function readProjectDefaults(
+  externalId: string,
+  live: WebCoreConnection | null,
+): Promise<CloudWorkspaceDefaults | null> {
+  return (
+    (await fetchCloudWorkspaceDefaults(externalId, undefined, live)) ??
+    (live === null ? null : fetchCloudWorkspaceDefaults(externalId))
+  );
 }
 
 function subscribeNothing(): () => void {
@@ -108,17 +123,22 @@ export function useMarketplaceWorkspaces(
     externalId: string;
     name: string;
   } | null>(null);
+  const webCore = useMcpRouteWebCore();
   useEffect(() => {
-    if (!enabled || persistedId === null || persistedInRail) return;
+    // The route's connection is opening: read once, over it.
+    if (!enabled || persistedId === null || persistedInRail || webCore === null)
+      return;
     let cancelled = false;
-    void fetchCloudWorkspaceDefaults(persistedId).then((defaults) => {
-      if (!cancelled && defaults !== null)
-        setPersistedName({ externalId: persistedId, name: defaults.name });
-    });
+    void onlineWebCore(webCore ?? null)
+      .then((live) => readProjectDefaults(persistedId, live))
+      .then((defaults) => {
+        if (!cancelled && defaults !== null)
+          setPersistedName({ externalId: persistedId, name: defaults.name });
+      });
     return (): void => {
       cancelled = true;
     };
-  }, [enabled, persistedId, persistedInRail]);
+  }, [enabled, persistedId, persistedInRail, webCore]);
   return useMemo((): readonly McpWorkspaceTarget[] => {
     if (!enabled) return [];
     const persisted =
@@ -170,15 +190,20 @@ export function CloudMcpWorkspaceDefaults({
     key: string;
     enabled: Readonly<Record<string, boolean | undefined>>;
   } | null>(null);
+  // `/portal/plugins/mcp`'s connection (CAN-6924); REST on other routes.
+  const webCore = useMcpRouteWebCore();
   useEffect(() => {
+    // The route's connection is opening: read once, over it.
+    if (webCore === null) return;
     const [keyServerId = '', keyConfigId = '', ...externalIds] =
       requestKey.split('\n');
     const ref = { serverId: keyServerId, configId: keyConfigId };
     let cancelled = false;
+    const live = onlineWebCore(webCore ?? null);
     void Promise.all(
       externalIds.map(
         async (externalId): Promise<[string, boolean | undefined]> => {
-          const defaults = await fetchCloudWorkspaceDefaults(externalId);
+          const defaults = await readProjectDefaults(externalId, await live);
           return [
             externalId,
             defaults === null
@@ -194,7 +219,7 @@ export function CloudMcpWorkspaceDefaults({
     return (): void => {
       cancelled = true;
     };
-  }, [requestKey]);
+  }, [requestKey, webCore]);
   const loading = result?.key !== requestKey;
   const choices = useMemo(
     (): McpWorkspaceDefaultsChoice[] =>
@@ -223,20 +248,22 @@ export function CloudMcpWorkspaceDefaults({
         externalId,
         { serverId, configId },
         otherAccountConfigIds,
+        webCore ?? null,
       );
       markEnabled(externalId, true);
     },
-    [configId, markEnabled, otherAccountConfigIds, serverId],
+    [configId, markEnabled, otherAccountConfigIds, serverId, webCore],
   );
   const onRemove = useCallback(
     async (externalId: string): Promise<void> => {
-      await disableMcpServerInCloudWorkspace(externalId, {
-        serverId,
-        configId,
-      });
+      await disableMcpServerInCloudWorkspace(
+        externalId,
+        { serverId, configId },
+        webCore ?? null,
+      );
       markEnabled(externalId, false);
     },
-    [configId, markEnabled, serverId],
+    [configId, markEnabled, serverId, webCore],
   );
   const inAnyProject = choices.some(
     (choice): boolean => choice.enabled === true,

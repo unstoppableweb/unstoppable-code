@@ -98,7 +98,7 @@ export const GITHUB_CONNECT_ERROR_COPY = {
     "Couldn't find that GitHub installation. Install the app again.",
   installationSuspended:
     'The GitHub installation is suspended. Unsuspend it on GitHub, then reconnect.',
-  signInRequired: 'Sign in with GitHub, then reconnect.',
+  signInRequired: 'Log in with GitHub, then reconnect.',
   installationNotAdministered:
     "Your GitHub account doesn't administer that installation. Install the app as an owner of that GitHub account or organization.",
   installationAlreadyConnected:

@@ -5,7 +5,6 @@ import { notFound } from 'next/navigation';
 import { headers } from 'next/headers';
 import { parseReleaseNotesFeed } from '@canopy/protocol/release-notes';
 import {
-  CHANGELOG_PATH,
   ChangelogPage,
   changelogDescription,
   changelogTitle,
@@ -18,6 +17,7 @@ import { getBrandForCurrentRequest } from '@/lib/brand';
 import { resolveMarketingChromeFlags } from '@/lib/marketing-chrome-flags';
 import { hasMarketingSurface } from '@/lib/marketing-surface';
 import { buildBrandMetadata } from '@/lib/metadata';
+import { CHANGELOG_URL } from '@/lib/marketing-links';
 import { getRequestOrigin } from '@/lib/request-origin';
 import { releaseNotesResponse } from '@/lib/release-notes/read';
 import {
@@ -31,7 +31,7 @@ export async function generateMetadata(): Promise<Metadata> {
     getBrandForCurrentRequest(),
     getRequestOrigin(),
   ]);
-  const canonical = new URL(CHANGELOG_PATH, origin).href;
+  const canonical = new URL(CHANGELOG_URL, origin).href;
   return {
     ...buildBrandMetadata({
       brand,
@@ -99,6 +99,7 @@ export default async function ChangelogRoute({
         autoActivateSignups={chrome.autoActivateSignups}
         pendingSession={chrome.pendingSession}
         signedIn={chrome.signedIn}
+        surface="depth"
       >
         <ChangelogPage
           appName={brand.displayName}

@@ -228,7 +228,7 @@ export function customizeRowSecondLine(
 }
 
 export function pendingSignInLabel(count: number): string {
-  return count === 1 ? '1 sign-in pending' : `${count} sign-ins pending`;
+  return count === 1 ? '1 login pending' : `${count} logins pending`;
 }
 
 /**

@@ -1,6 +1,9 @@
 'use client';
 
-import { autoResumeIsMarkerOnly } from '@canopy/ui-shared/components/chat';
+import {
+  autoResumeIsMarkerOnly,
+  CHAT_META_TEXT_CLASS,
+} from '@canopy/ui-shared/components/chat';
 import { REPLAY_BLOCK_CLASS } from '@canopy/ui-shared/lib/replay-privacy';
 import {
   AgentSentTitle,
@@ -826,7 +829,9 @@ function ChatMessageViewImpl({
               </div>
             )}
           {message.status === 'cancelled' && !hasOnlyCompletedTimers && (
-            <div className="flex items-center gap-1.5 py-1 text-xs fg-secondary">
+            <div
+              className={`flex items-center gap-1.5 py-1 ${CHAT_META_TEXT_CLASS}`}
+            >
               <span>Cancelled</span>
             </div>
           )}

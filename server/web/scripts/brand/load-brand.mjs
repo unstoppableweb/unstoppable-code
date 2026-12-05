@@ -18,13 +18,6 @@ const BUNDLE_ID_REGEX = /^[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+$/;
 const RELEASE_FLAVORS = new Set(['internal', 'rc', 'stable']);
 const BRAND_COLOR_MODES = new Set(['light', 'dark', 'system']);
 
-/**
- * Heading the web marketing footer gives the group it synthesizes from
- * `web.marketing.socialLinks`. Kept here so the manifest validator can reserve
- * it; see the collision check in `loadBrand`.
- */
-const SYNTHESIZED_SOCIAL_GROUP_HEADING = 'Connect';
-const SOURCE_CODE_FOOTER_LABEL = 'Source code';
 const SPDX_LICENSE_ID_PATTERN = /^[A-Za-z0-9.+-]+$/;
 
 function assertNoDuplicateStrings(values, label) {
@@ -578,7 +571,6 @@ export function loadBrand(brandId, options = {}) {
 
   if (!isRecord(manifest.dictation)) throw new Error('dictation is required');
   validateIdentifier(manifest.dictation.binaryName, 'dictation.binaryName');
-  validateBundleId(manifest.dictation.bundleId, 'dictation.bundleId');
   validateDisplayString(
     manifest.dictation.displayName,
     'dictation.displayName',
@@ -684,6 +676,9 @@ export function loadBrand(brandId, options = {}) {
       'web.marketing.footerLinkGroups[].heading',
     );
 
+    // The footer's bottom row (`footerUtilityLinks`) holds the legal links,
+    // Terms and Privacy among them, so it takes the same hrefs as a footer
+    // column; `socialLinks` stay https-only.
     for (const field of ['footerUtilityLinks', 'socialLinks']) {
       const links = marketing[field];
       if (!Array.isArray(links)) {
@@ -691,31 +686,13 @@ export function loadBrand(brandId, options = {}) {
       }
       links.forEach((link, linkIndex) => {
         validateMarketingLink(link, `web.marketing.${field}[${linkIndex}]`, {
-          httpsOnly: true,
+          httpsOnly: field === 'socialLinks',
         });
       });
       assertNoDuplicateStrings(
         links.map((link) => link.label),
         `web.marketing.${field}[].label`,
       );
-    }
-
-    // The marketing footer renders `socialLinks` as an appended group with this
-    // exact heading rather than storing it as a normal group (the rest of the
-    // app wants the social links on their own). That makes the heading a
-    // reserved word for any brand that ships social links: declaring it too
-    // would render two `Connect` columns under one React key. Scoped to the
-    // colliding case — with no social links nothing is appended and the heading
-    // is the brand's to use.
-    if (marketing.socialLinks.length > 0) {
-      const conflictIndex = marketing.footerLinkGroups.findIndex(
-        (group) => group.heading === SYNTHESIZED_SOCIAL_GROUP_HEADING,
-      );
-      if (conflictIndex !== -1) {
-        throw new Error(
-          `web.marketing.footerLinkGroups[${conflictIndex}].heading must not be "${SYNTHESIZED_SOCIAL_GROUP_HEADING}" when web.marketing.socialLinks is non-empty: the footer appends its own "${SYNTHESIZED_SOCIAL_GROUP_HEADING}" group for those links`,
-        );
-      }
     }
 
     // Public client source. OPTIONAL and additive like copyrightHolder: an
@@ -745,17 +722,6 @@ export function loadBrand(brandId, options = {}) {
       ) {
         throw new Error(
           'web.marketing.sourceRepository.license must be an SPDX license identifier',
-        );
-      }
-      // The marketing footer appends a link with this exact label to the
-      // Connect group and keys it by label. Keep in sync with
-      // SOURCE_CODE_FOOTER_LABEL in apps/web/src/lib/marketing-surface.ts.
-      const conflictIndex = marketing.socialLinks.findIndex(
-        (link) => link.label === SOURCE_CODE_FOOTER_LABEL,
-      );
-      if (conflictIndex !== -1) {
-        throw new Error(
-          `web.marketing.socialLinks[${conflictIndex}].label must not be "${SOURCE_CODE_FOOTER_LABEL}" when web.marketing.sourceRepository is declared: the footer appends its own "${SOURCE_CODE_FOOTER_LABEL}" link`,
         );
       }
     }
@@ -805,6 +771,13 @@ export function loadBrand(brandId, options = {}) {
     windowsIconIco: manifest.assets.windowsIconIco,
     linuxIconDir: manifest.assets.linuxIconDir,
     webIconPng: manifest.assets.webIconPng ?? manifest.assets.appIconPng,
+    ...(manifest.assets.faviconLightSvg === undefined &&
+    manifest.assets.faviconDarkSvg === undefined
+      ? {}
+      : {
+          faviconLightSvg: manifest.assets.faviconLightSvg,
+          faviconDarkSvg: manifest.assets.faviconDarkSvg,
+        }),
   };
   const resolvedAssets = {
     logoSvg: resolveAssetPath(brandDir, assets.logoSvg, 'assets.logoSvg'),
@@ -838,7 +811,27 @@ export function loadBrand(brandId, options = {}) {
       assets.webIconPng,
       'assets.webIconPng',
     ),
+    faviconLightSvg: resolveOptionalAssetPath(
+      brandDir,
+      assets.faviconLightSvg,
+      'assets.faviconLightSvg',
+    ),
+    faviconDarkSvg: resolveOptionalAssetPath(
+      brandDir,
+      assets.faviconDarkSvg,
+      'assets.faviconDarkSvg',
+    ),
   };
+  // The two browser-tab marks come as a pair: one for a light browser, one for
+  // a dark one. Either alone would leave the other mode on the raster icon.
+  if (
+    (resolvedAssets.faviconLightSvg === undefined) !==
+    (resolvedAssets.faviconDarkSvg === undefined)
+  ) {
+    throw new Error(
+      'assets.faviconLightSvg and assets.faviconDarkSvg must be set together',
+    );
+  }
   if (
     resolvedAssets.linuxIconDir !== undefined &&
     !statSync(resolvedAssets.linuxIconDir).isDirectory()
@@ -854,6 +847,11 @@ export function loadBrand(brandId, options = {}) {
       resolvedAssets.wordmarkSvg,
       'assets.wordmarkSvg',
     );
+  }
+  for (const key of ['faviconLightSvg', 'faviconDarkSvg']) {
+    if (resolvedAssets[key] !== undefined) {
+      validateLogoSvgSafety(manifest.id, resolvedAssets[key], `assets.${key}`);
+    }
   }
 
   return {

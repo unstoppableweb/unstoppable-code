@@ -29,6 +29,13 @@
  * logged and that role's subscriber restarts on the next probe interval;
  * only one subscriber per role exists at a time.
  *
+ * Work tracking (slack work tracking): a tracked reply row parks between
+ * updates with its job acked, so the reply consumer also runs the tracking
+ * waker (`lib/slack/tracking-waker.ts`), which republishes due rows. It
+ * starts only when the reply publisher is configured
+ * (`SLACK_REPLY_PUBSUB_TOPIC`); otherwise it logs
+ * `slack_worker.tracking_waker_idle` and no row starts tracking.
+ *
  * Shutdown: stopping fires the abort signal, so a handler waiting on another
  * copy's claim nacks at once and in-flight work releases its claim and
  * nacks. The drain waits for both subscribers' handlers; cleanup then closes
@@ -70,13 +77,23 @@ import {
 } from '@/lib/slack/reply-publisher';
 import type { SlackWorkerSessions } from '@/lib/slack/worker-composition';
 import {
+  CHANNEL_DISPATCH_MAX_MESSAGES,
+  CHANNEL_REPLY_MAX_MESSAGES,
+  ChannelDispatchSubscriber,
+  ChannelReplySubscriber,
+  loadChannelConsumers,
+  type ChannelSweep,
+  type OpenChannelSubscription,
+} from './channel-consumers';
+import {
   createWorkerShutdown,
   installWorkerProcessHandlers,
   readDurationMs,
 } from './shutdown';
 
 type Env = Record<string, string | undefined>;
-type Role = 'dispatch' | 'reply';
+// `channel_*`: the channel-table consumers (CAN-9005, `channel-consumers.ts`).
+type Role = 'dispatch' | 'reply' | 'channel_dispatch' | 'channel_reply';
 type NotReadyOutcome = 'missing' | 'failed';
 
 const REQUIRED_SETTINGS = [
@@ -319,6 +336,13 @@ interface ConsumerSubscriber {
   inFlightCount(): number;
 }
 
+function channelSweepInFlight(
+  sweep: ChannelSweep | undefined,
+): Promise<void>[] {
+  const running = sweep?.inFlight();
+  return running === undefined ? [] : [running];
+}
+
 function withTimeout(task: Promise<void>, ms: number): Promise<void> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   return Promise.race([
@@ -492,6 +516,13 @@ export async function runSlackWorker(
   let pendingPubSub: Promise<SlackPubSubClient> | undefined;
   const states: SubscriptionState[] = [];
   let dispatchConsumer: SlackDispatchConsumer | undefined;
+  // The work-tracking waker, when the reply publisher is configured.
+  let trackingWaker:
+    | import('@/lib/slack/tracking-waker').SlackTrackingWaker
+    | undefined;
+  let closeReplyPublisher: (() => Promise<void>) | undefined;
+  // The channel-table sweeper, while the channel consumers run (CAN-9005).
+  let channelSweep: ChannelSweep | undefined;
   // Re-read after `prepareEnv`, which may load settings from secret files.
   let config: SlackWorkerConfig = readSlackWorkerConfig(env);
 
@@ -507,12 +538,16 @@ export async function runSlackWorker(
       if (heartbeatTimer) clearInterval(heartbeatTimer);
       if (probeTimer) clearInterval(probeTimer);
       for (const loop of loops) loop.clearTimer();
+      trackingWaker?.stop();
+      channelSweep?.stop();
     },
     // In-flight probes are already bounded by `probeTimeoutMs`; the
     // subscriber's stop waits for its handlers, bounded by the drain budget.
     drain: () => [
       ...states.flatMap((state) => (state.inFlight ? [state.inFlight] : [])),
       ...loops.flatMap((loop) => loop.drain()),
+      ...(trackingWaker?.inFlight() ? [trackingWaker.inFlight()] : []),
+      ...channelSweepInFlight(channelSweep),
     ],
     inFlight: () => ({
       readySubscriptions: states
@@ -531,6 +566,8 @@ export async function runSlackWorker(
         );
         const closing = clients.map((client) => client.close());
         if (dispatchConsumer) closing.push(dispatchConsumer.closePublisher());
+        // Safe to call twice.
+        if (closeReplyPublisher) closing.push(closeReplyPublisher());
         for (const result of await Promise.allSettled(closing)) {
           if (result.status === 'rejected') {
             logger.error(
@@ -769,6 +806,43 @@ export async function runSlackWorker(
     return sessions;
   };
 
+  /** The work-tracking waker, or undefined when it can't publish. */
+  const loadTrackingWaker = async (): Promise<
+    import('@/lib/slack/tracking-waker').SlackTrackingWaker | undefined
+  > => {
+    try {
+      const { readSlackReplyPublisherConfig } =
+        await import('@/lib/slack/reply-publisher');
+      if (!readSlackReplyPublisherConfig(env).enabled) {
+        logger.info('slack_worker.tracking_waker_idle', {
+          missing: ['SLACK_REPLY_PUBSUB_TOPIC'],
+        });
+        return undefined;
+      }
+      const [
+        { createSlackTrackingWaker },
+        publisher,
+        { PRISMA_SLACK_TRACKING_WAKE_STORE },
+      ] = await Promise.all([
+        import('@/lib/slack/tracking-waker'),
+        import('@/lib/slack/reply-publisher-composition'),
+        import('@/lib/slack/reply-store'),
+      ]);
+      closeReplyPublisher = publisher.closeSlackReplyPublisher;
+      return createSlackTrackingWaker({
+        store: PRISMA_SLACK_TRACKING_WAKE_STORE,
+        publish: publisher.publishSlackReplyJob,
+        logger,
+      });
+    } catch (error) {
+      logger.error(
+        'slack_worker.tracking_waker_load_failed',
+        safeErrorMeta(error),
+      );
+      return undefined;
+    }
+  };
+
   const startConsumers = async (): Promise<void> => {
     const pending: ConsumerLoop[] = [];
 
@@ -859,10 +933,19 @@ export async function runSlackWorker(
         });
       }
     } else {
+      // Work tracking needs the waker, and the waker needs the reply
+      // publisher (`SLACK_REPLY_PUBSUB_TOPIC` isn't a reply requirement):
+      // without it, rows keep the one-result path.
+      const waker = await loadTrackingWaker();
       const active = replyComposition.createSlackReplyConsumer(
         replyCopy,
         replyPool,
+        { trackingEnabled: waker !== undefined },
       );
+      if (waker !== undefined) {
+        trackingWaker = waker;
+        waker.start();
+      }
       pending.push(
         createConsumerLoop(
           'reply',
@@ -877,6 +960,58 @@ export async function runSlackWorker(
             ),
         ),
       );
+    }
+
+    // The channel-table consumers (CAN-9005): Telegram, on their own
+    // subscriptions. Slack's consumers above don't depend on them.
+    const channels = await loadChannelConsumers(
+      env,
+      logger,
+      async () => (await loadSessions())?.pool,
+    );
+    if (channels !== undefined) {
+      const open =
+        (client: PubSub, role: Role): OpenChannelSubscription =>
+        ({ name, maxMessages, maxExtensionMs }) =>
+          adaptSubscription(
+            client.subscription(name, {
+              flowControl: { maxMessages, allowExcessMessages: false },
+              maxExtensionTime: Duration.from({
+                milliseconds: maxExtensionMs,
+              }),
+            }),
+            logger,
+            role,
+          );
+      pending.push(
+        createConsumerLoop(
+          'channel_dispatch',
+          channels.dispatchSubscription,
+          CHANNEL_DISPATCH_MAX_MESSAGES,
+          (client) =>
+            new ChannelDispatchSubscriber(
+              channels.dispatchSubscription,
+              logger,
+              open(client, 'channel_dispatch'),
+              channels.registry,
+              channels.parseDispatch,
+            ),
+        ),
+        createConsumerLoop(
+          'channel_reply',
+          channels.replySubscription,
+          CHANNEL_REPLY_MAX_MESSAGES,
+          (client) =>
+            new ChannelReplySubscriber(
+              channels.replySubscription,
+              logger,
+              open(client, 'channel_reply'),
+              channels.registry,
+              channels.parseReply,
+            ),
+        ),
+      );
+      channelSweep = channels.sweep;
     }
 
     if (pending.length === 0) return;
@@ -895,6 +1030,7 @@ export async function runSlackWorker(
     }
     if (stopped) return;
     loops.push(...pending);
+    channelSweep?.start();
     await Promise.all(pending.map((loop) => loop.start()));
   };
 

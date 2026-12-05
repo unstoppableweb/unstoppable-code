@@ -20,9 +20,9 @@ export async function generateMetadata(): Promise<Metadata> {
   return buildBrandMetadata({
     brand,
     origin,
-    title: 'Sign in',
+    title: 'Log in',
     index: false,
-    description: `Sign in to ${brand.web.title || brand.displayName}.`,
+    description: `Log in to ${brand.web.title || brand.displayName}.`,
   });
 }
 
@@ -58,9 +58,13 @@ export default async function AuthLayout({
   const { autoActivateSignups, pendingSession } =
     await resolveMarketingChromeFlags();
   return (
+    // The login screen's chrome (Daniil, 2026-12-02): the logo alone and no
+    // footer, on bg-depth.
     <UnstoppableMarketingShell
       autoActivateSignups={autoActivateSignups}
+      chrome="auth"
       pendingSession={pendingSession}
+      surface="depth"
     >
       {children}
     </UnstoppableMarketingShell>

@@ -61,6 +61,13 @@
   --um-surface-panel: var(--bg-base);
 }
 
+/* The redesigned pages' surface (`surface` on the shell, Daniil,
+ * 2026-12-02): the main area paints the page surface the header and footer
+ * use, not the older bg-secondary. */
+:global([data-page-surface]) > .marketingMain {
+  background: var(--uc-page-surface);
+}
+
 /* The reused functional panels (pricing tiers, download cards, checkout) apply
    legacy semantic foreground utilities that were tuned for the app chrome, not
    for this marketing surface. Re-point them at the roles this surface wants.
@@ -729,39 +736,6 @@
   border-radius: 999px;
 }
 
-.legalContent {
-  background: var(--bg-secondary);
-}
-
-.legalContent article {
-  max-width: 860px;
-  padding-top: 96px;
-  padding-bottom: 120px;
-}
-
-.legalContent article > h1 {
-  color: var(--bg-inverse);
-  font-family: var(--font-inter), 'Helvetica Neue', Arial, sans-serif;
-  font-size: clamp(48px, 6vw, 76px);
-  font-weight: 500;
-  line-height: 0.98;
-}
-
-.legalContent article h2,
-.legalContent :global(.fg-primary) {
-  color: var(--bg-inverse);
-}
-
-.legalContent article p,
-.legalContent :global(.fg-secondary) {
-  color: var(--fg-tertiary);
-}
-
-.legalContent article section {
-  padding-top: 28px;
-  border-top: 0.5px solid var(--bg-disabled);
-}
-
 @media (max-width: 1024px) {
   .heroIntro {
     grid-template-columns: 1fr;
@@ -885,10 +859,5 @@
     margin-top: 32px;
     padding: 40px 22px;
     border-radius: 22px;
-  }
-
-  .legalContent article {
-    padding-top: 72px;
-    padding-bottom: 84px;
   }
 }

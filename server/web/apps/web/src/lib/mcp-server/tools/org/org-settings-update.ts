@@ -161,6 +161,8 @@ export const orgSettingsUpdate = defineTool({
           config.modelGatewayDisplayName !== patch.modelGatewayDisplayName) ||
         (input.modelGatewayBaseUrl !== undefined &&
           config.modelGatewayBaseUrl !== patch.modelGatewayBaseUrl) ||
+        (input.modelGatewayKind !== undefined &&
+          (config.modelGatewayKind ?? null) !== patch.modelGatewayKind) ||
         (input.modelGatewayModels !== undefined &&
           JSON.stringify(config.modelGatewayModels) !==
             JSON.stringify(patch.modelGatewayModels)) ||

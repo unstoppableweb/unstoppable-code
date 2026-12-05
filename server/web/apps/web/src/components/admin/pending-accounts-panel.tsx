@@ -207,7 +207,7 @@ export function PendingAccountsPanel(): JSX.Element {
       {status === 'loading' && (
         <DelayedLoadingPlaceholder slowNote="Still loading pending accounts…">
           <Skeleton loading label="Loading pending accounts">
-            <Surface variant="outline" size="small">
+            <Surface variant="outline" corner="8">
               <ul className="divide-y">
                 {SAMPLE_ACCOUNTS.map((account) => (
                   <PendingAccountRow
@@ -233,12 +233,12 @@ export function PendingAccountsPanel(): JSX.Element {
       {status === 'ready' && accounts.length === 0 && nextCursor === null && (
         <EmptyState
           title="No pending accounts"
-          subtitle="Accounts that sign in without an invite wait here until you activate them."
+          subtitle="Accounts that log in without an invite wait here until you activate them."
         />
       )}
 
       {status === 'ready' && accounts.length > 0 && (
-        <Surface variant="outline" size="small">
+        <Surface variant="outline" corner="8">
           <ul className="divide-y" data-testid="pending-accounts-list">
             {accounts.map((account) => (
               <PendingAccountRow

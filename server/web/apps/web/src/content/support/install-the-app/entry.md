@@ -71,7 +71,7 @@ To read the script before you run it, use `wget` instead of `curl`, or fix an er
 2. Select the box next to "I agree to the Terms of Service and Privacy Policy".
 3. Select **Agree & continue**.
 
-You don't need an account to start. You can sign in later.
+You don't need an account to start. You can log in later.
 
 The app also checks for Git, which it needs to work with your projects. If Git is missing, a **Git installation is required** screen opens. Follow the section for your computer below.
 
@@ -109,4 +109,4 @@ The [download page](/download) also links to the iOS app on the [App Store](http
 
 ## Next steps
 
-[Sign in to your account](/support/accounts-and-billing/sign-in-to-your-account), then [start your first project](/support/getting-started/start-your-first-project).
+[Log in to your account](/support/accounts-and-billing/sign-in-to-your-account), then [start your first project](/support/getting-started/start-your-first-project).

@@ -361,7 +361,7 @@ describe('the browser reads it over its connection (CAN-6093)', () => {
       fetch: async () =>
         new Response(
           JSON.stringify({
-            error: { kind: 'unauthenticated', message: 'Sign in.' },
+            error: { kind: 'unauthenticated', message: 'Log in.' },
           }),
           { status: 401, headers: { 'content-type': 'application/json' } },
         ),

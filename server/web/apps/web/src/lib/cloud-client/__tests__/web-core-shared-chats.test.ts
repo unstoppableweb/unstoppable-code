@@ -235,6 +235,7 @@ const EMPTY: CloudWorkspaceListing = {
 };
 const reads: WebCoreWorkspaceReads = {
   readListing: async () => EMPTY,
+  readWorkspace: async () => null,
   listWorkspaces: async () => [],
   getWorktree: async () => {
     throw new Error('No worktrees');

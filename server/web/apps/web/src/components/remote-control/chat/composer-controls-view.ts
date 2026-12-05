@@ -16,6 +16,7 @@ import {
   type ThinkingLevel,
 } from '@canopy/protocol/thinking';
 import {
+  offersThinkingLevelChoice,
   thinkingLevelLabel,
   defaultChatPlaceholder,
   type ChatThinkingProviderHint,
@@ -269,7 +270,7 @@ export function resolveComposerModelView(
         chipProviderOf(guestModel?.provider) ?? modelProviderOf(providerType),
     },
     effort: {
-      visible: levels.length > 0,
+      visible: offersThinkingLevelChoice(levels),
       levels,
       level,
       label: thinkingDefaultSelected

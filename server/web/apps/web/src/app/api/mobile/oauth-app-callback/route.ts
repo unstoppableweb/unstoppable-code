@@ -22,7 +22,7 @@ export const GET = mobileRoute(
     if (brand instanceof Response) return brand;
 
     return new Response(
-      `${brand.shortName} sign-in is complete. Return to the app to continue.`,
+      `${brand.shortName} login is complete. Return to the app to continue.`,
       {
         headers: {
           'Cache-Control': 'no-store',

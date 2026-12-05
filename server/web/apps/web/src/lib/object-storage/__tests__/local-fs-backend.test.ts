@@ -372,12 +372,14 @@ describe('local filesystem object store', () => {
     const store = open();
     await fs.mkdir(path.join(root, 'private'), { recursive: true });
     await fs.writeFile(path.join(root, 'private', 'o.bad'), 'not an object');
-    for (const pending of [
-      store.head('bad'),
-      store.get('bad'),
-      store.list(''),
+    // Start each read only when it is awaited: a rejection created early and
+    // awaited later is unhandled in between, and Jest can fail the test on it.
+    for (const read of [
+      () => store.head('bad'),
+      () => store.get('bad'),
+      () => store.list(''),
     ]) {
-      const error = await caught(pending);
+      const error = await caught(read());
       expect(error).toBeInstanceOf(Error);
       expect(statusOf(error)).toBeUndefined();
       expect(isNotFound(error)).toBe(false);

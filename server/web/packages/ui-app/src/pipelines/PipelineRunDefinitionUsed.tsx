@@ -27,7 +27,7 @@ export function PipelineRunDefinitionUsed({
       data-testid="pipeline-run-definition-used"
     >
       {definition === null ? (
-        <Surface variant="inset">
+        <Surface variant="sunken" corner="8">
           <p
             className="px-4 py-6 text-center text-s fg-secondary"
             data-testid="pipeline-run-definition-used-not-recorded"

@@ -385,7 +385,7 @@ export function FactCorpusView({
         <RetrievalPreview orgId={orgId} />
       ) : (
         <>
-          <Surface gap="item" variant="card" padding="default">
+          <Surface gap="item" variant="base" corner="16" padding="default">
             <form onSubmit={submitSearch} className="flex gap-2">
               <SearchField
                 value={query}

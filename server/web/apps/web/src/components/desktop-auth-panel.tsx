@@ -308,7 +308,8 @@ export function DesktopAuthPanel({
   return (
     <Surface
       as="section"
-      variant="raised"
+      variant="elevated"
+      corner="16"
       className="w-full max-w-md"
       data-testid="desktop-auth-panel"
     >

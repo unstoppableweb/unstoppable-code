@@ -139,7 +139,6 @@ function ArtifactThumbnail({
     >
       <Surface
         variant="well"
-        size="small"
         extent="parent"
         className="relative flex w-full items-center justify-center overflow-hidden"
       >
@@ -399,8 +398,8 @@ export function ArtifactTile({
   if (layout === 'list') {
     return (
       <Surface
-        variant="card"
-        size="small"
+        variant="base"
+        corner="8"
         interactive
         // Masks the title and every label built from it (the group, Open and
         // the ⋯ trigger) in session replay.
@@ -432,8 +431,8 @@ export function ArtifactTile({
 
   return (
     <Surface
-      variant="card"
-      size="small"
+      variant="base"
+      corner="8"
       interactive
       replay="mask"
       role="group"

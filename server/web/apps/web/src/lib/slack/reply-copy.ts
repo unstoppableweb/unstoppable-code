@@ -91,3 +91,77 @@ export function handoffNoteText(
     ? `Started a task in ${product(context)} on your computer.`
     : `Started a task in ${product(context)} on your computer: *${title}*`;
 }
+
+// ---------------------------------------------------------------------------
+// Work tracking (slack work tracking): the acknowledgment is a status card the
+// worker edits in place. Card lines carry no mention: an edit notifies no one,
+// and a mention in an edited message would read as a fresh ping in some
+// clients. Every line here is fixed copy; a model's status line is escaped
+// before it reaches `statusLineText`.
+// ---------------------------------------------------------------------------
+
+/**
+ * The label in front of the card's status line. Once the card has been
+ * edited, the worker finds its base text by cutting Slack's copy at the last
+ * blank line followed by this label (`cardBase` in `reply.ts`), so it must
+ * stay fixed.
+ */
+export const SLACK_STATUS_LABEL = '*Status:*';
+
+/** The card's labelled status line; `line` is already escaped. */
+export function statusLineText(line: string): string {
+  return `${SLACK_STATUS_LABEL} ${line}`;
+}
+
+/** The card's last line after the asker reacted ✋. */
+export function trackingStoppedLine(): string {
+  return 'Stopped following this work, as you asked.';
+}
+
+/**
+ * The card's last line once nothing is left to follow. It reads correctly
+ * right after a final result and when no update ever arrived.
+ */
+export function trackingFinishedLine(): string {
+  return 'No longer following this work.';
+}
+
+/** The card's last line after a newer request in the thread took over. */
+export function trackingSupersededLine(): string {
+  return 'A newer request in this thread is following this work now.';
+}
+
+/**
+ * The card's last line after the 72-hour limit. The hours match
+ * `SLACK_TRACKING_MAX_MS` in `reply.ts`; this file stays free of that import.
+ */
+export function trackingExpiredLine(context: SlackCopyContext): string {
+  return `Stopped following this work after 72 hours. Check ${product(context)} on your computer for updates.`;
+}
+
+/** The card's line while an update turn waits on the asker's computer. */
+export function trackingApprovalLine(context: SlackCopyContext): string {
+  return `Waiting for your approval in ${product(context)} on your computer.`;
+}
+
+/** The card's line once the thread has used its update posts. */
+export function trackingOverCapLine(context: SlackCopyContext): string {
+  return `More updates are in ${product(context)} on your computer.`;
+}
+
+/**
+ * The one post after the 72-hour limit. No mention: the limit isn't news the
+ * asker needs to act on.
+ */
+export function trackingExpiredPostText(context: SlackCopyContext): string {
+  return `Stopped following this work after 72 hours. Check ${product(context)} on your computer for updates.`;
+}
+
+/** The final post when the update turn that ended tracking failed. */
+export function trackingTurnStoppedText(
+  context: SlackCopyContext,
+  senderUserId: string,
+  surface: SlackCopySurface,
+): string {
+  return `${replyPrefix(senderUserId, surface)}The ${ORCHESTRATOR_LABEL} stopped before it finished an update on this work. Check ${product(context)} on your computer.`;
+}

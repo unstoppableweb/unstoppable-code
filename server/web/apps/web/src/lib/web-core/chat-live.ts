@@ -11,6 +11,8 @@
 // LIVE_FLUSH_MS) at the lengths the client holds, then a finished `turn`. A
 // queued next turn follows in the same stream; when none runs it yields
 // `idle` and completes, so a stream never outlives the turns it shows.
+// Revision 3 also sends a `files` item, at most one per LIVE_FILES_MS, when
+// the turn changes files or makes an artifact (CAN-6924).
 //
 // Cursors only order items: each run numbers them from the wall clock, above
 // anything an earlier run sent, and a client never needs one to resume.
@@ -22,7 +24,6 @@
 
 import 'server-only';
 import {
-  CORE_CHAT_LIVE_EVENTS_SCHEMA_REVISION,
   CORE_CHAT_LIVE_STREAM_DEFINITIONS,
   type CanopyStreamCursor,
   type CoreChatLiveEventsItem,
@@ -51,6 +52,11 @@ const log = loggerFor('web-core');
 export const CHAT_LIVE_CURSOR_EPOCH = 'web-core-chat-live-1';
 /** The longest a change waits before it is sent. */
 export const LIVE_FLUSH_MS = 100;
+/**
+ * The least time between two `files` items: each one makes the client read
+ * its files and restart a mention search, which must get time to land.
+ */
+export const LIVE_FILES_MS = 2_000;
 /** A reattach's replay counts as done once Core is quiet this long. */
 export const LIVE_QUIET_MS = 50;
 /** The opening item waits no longer than this for the replay to end. */
@@ -194,10 +200,14 @@ async function open(
     Number.isSafeInteger(cursor.sequence)
       ? cursor
       : null;
+  // One files window back, so a fresh run's first files item goes out at once.
   return {
     from: {
       daemonEpoch: CHAT_LIVE_CURSOR_EPOCH,
-      sequence: Math.max(accepted?.sequence ?? 0, Date.now() * 1000),
+      sequence: Math.max(
+        accepted?.sequence ?? 0,
+        (Date.now() - LIVE_FILES_MS) * 1000,
+      ),
     },
     acceptedCursor: accepted,
     maxInFlight: MAX_IN_FLIGHT,
@@ -234,6 +244,17 @@ interface LiveTool {
 
 const TICK: unique symbol = Symbol('tick');
 
+/**
+ * Per pump (one signal across its runs): when the last files item went out,
+ * and whether a file change or artifact waits for the next one, so a pending
+ * change survives a replacement execution, whose stream does not replay it.
+ */
+interface FilesWindow {
+  sentAt: number;
+  changed: boolean;
+}
+const filesSent = new WeakMap<AbortSignal, FilesWindow>();
+
 async function* frames(
   sources: LiveChatSources,
   context: {
@@ -247,13 +268,23 @@ async function* frames(
   if (!stored.success)
     throw refuse('internal', 'The subscription params are unreadable.');
   const { scope } = stored.data;
-  const revised =
-    stored.data.revision === CORE_CHAT_LIVE_EVENTS_SCHEMA_REVISION;
+  const revision = stored.data.revision ?? 1;
+  // Core replays the turn on every attach, so a change sent just before a
+  // pause must not go out again inside the window. The pump resumes a paused
+  // run with the same signal, which keeps the last files item's time. A new
+  // pump starts from the acknowledged cursor and takes its item's send time
+  // (each cursor is one, in microseconds); a skewed clock can only delay a
+  // send.
   const { signal } = context;
-  let sequence = Math.max(context.from.sequence, Date.now() * 1000);
+  const files = filesSent.get(signal) ?? {
+    sentAt: Math.min(context.from.sequence / 1000, Date.now()),
+    changed: false,
+  };
+  filesSent.set(signal, files);
+  let sequence = context.from.sequence;
   let ready: (() => Promise<void>) | undefined;
   const item = (body: CoreChatLiveEventsItem): WebCoreStreamFrame => {
-    sequence += 1;
+    sequence = Math.max(sequence + 1, Date.now() * 1000);
     const occurredAt = new Date().toISOString();
     return {
       kind: 'item',
@@ -341,11 +372,14 @@ async function* frames(
         item,
         abort,
         running,
-        revised,
+        revision,
+        files,
       );
       // Core closed mid-turn (its own lifetime): pause, so the pump's
       // backoff resumes this run and the next attach rebuilds the reply.
       if (signal.aborted || settled.kind === 'reattach') return;
+      // The turn-end refresh covers a change still pending at its end.
+      if (settled.kind === 'finished') files.changed = false;
       // A replaced execution writes no more either.
       finished.add(executionOf(turn));
     } finally {
@@ -404,10 +438,23 @@ async function* follow(
   release: () => void,
   /** Whether the chat's snapshot still names this turn as running. */
   running: () => Promise<boolean>,
-  /** The client asked for revision 2: the turn's start and its tools. */
-  revised: boolean,
+  /** The revision the client asked for: 2 adds the turn's start and its tools, 3 files items. */
+  revision: number,
+  /** The pump's files window, kept across attaches and replacements. */
+  files: FilesWindow,
 ): AsyncGenerator<WebCoreStreamFrame, Settled> {
   const { turn } = reply;
+  const revised = revision >= 2;
+  const filesAt = (): number | null =>
+    reply.opened && files.changed ? files.sentAt + LIVE_FILES_MS : null;
+  function* sendFiles(): Generator<WebCoreStreamFrame> {
+    const at = filesAt();
+    if (at === null || Date.now() < at) return;
+    files.changed = false;
+    yield item({ kind: 'files', chatId });
+    // Set after the pump delivered it: it asks for the next frame only then.
+    files.sentAt = Date.now();
+  }
   /** The turn's own tool calls by id, in the order they came (revision 2). */
   const tools = new Map<string, LiveTool>();
   /** Results that came before their call. */
@@ -484,7 +531,7 @@ async function* follow(
   const checkAt = (): number | null =>
     erroredAt === null ? null : erroredAt + LIVE_ERROR_SETTLE_MS;
   const due = (): number | null => {
-    const times = [flushAt(), checkAt()].filter((at) => at !== null);
+    const times = [flushAt(), checkAt(), filesAt()].filter((at) => at !== null);
     return times.length > 0 ? Math.min(...times) : null;
   };
   const iterator = sseFrames(body);
@@ -515,6 +562,7 @@ async function* follow(
         const flushDue = flushAt();
         if (flushDue !== null && Date.now() >= flushDue) yield flush();
         if (reply.opened) yield* sendTools();
+        yield* sendFiles();
         continue;
       }
       pending = null;
@@ -524,6 +572,15 @@ async function* follow(
       if (frame.event === 'conversation.recovery_required')
         return { kind: 'reattach' };
       const data = jsonObject(frame.data) ?? undefined;
+      // Any file change or artifact, a subagent's too: the wire parser keeps
+      // only the harness kinds a chat shows, so read the raw kind.
+      if (
+        revision >= 3 &&
+        (frame.event === 'artifact.created' ||
+          (frame.event === 'harness.event' &&
+            (data?.kind === 'fileChange' || data?.kind === 'file-change')))
+      )
+        files.changed = true;
       const wire = parseWireFrame(frame.event ?? '', data);
       if (
         wire.type === 'message.start' ||
@@ -635,6 +692,7 @@ async function* follow(
         if (dirty()) yield flush();
         yield* sendTools();
       }
+      yield* sendFiles();
     }
     return { kind: 'reattach' };
   } finally {

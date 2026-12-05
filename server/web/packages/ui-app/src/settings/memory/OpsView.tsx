@@ -224,7 +224,13 @@ export function OpsView({
           )}
         </section>
 
-        <Surface gap="group" as="section" variant="card" padding="default">
+        <Surface
+          gap="group"
+          as="section"
+          variant="base"
+          corner="16"
+          padding="default"
+        >
           <Heading level={2} variant="section">
             Recently injected
           </Heading>
@@ -285,7 +291,12 @@ export function OpsView({
                   {entry.injectedFacts.length > 0 && (
                     <Stack as="ul" gap="tight">
                       {entry.injectedFacts.map((fact) => (
-                        <Surface as="li" variant="inset" key={fact.id}>
+                        <Surface
+                          as="li"
+                          variant="sunken"
+                          corner="8"
+                          key={fact.id}
+                        >
                           <div
                             className={withPrivacyClass(
                               'line-clamp-2 px-2 py-1.5 text-xs fg-secondary',
@@ -308,7 +319,8 @@ export function OpsView({
       <Surface
         as="aside"
         gap="inline"
-        variant="card"
+        variant="base"
+        corner="16"
         padding="default"
         className="self-start xl:sticky xl:top-6"
       >

@@ -18,8 +18,9 @@ import type {
 } from '@canopy/protocol/canopy-server';
 import { gatewayHostname } from '@canopy/protocol/model-gateway/discovery';
 import {
-  matchAiGatewayPreset,
   orderGatewayModelsForDefault,
+  resolveAiGatewayPreset,
+  type AiGatewayKind,
 } from '@canopy/protocol/model-gateway/presets';
 import { CoreApiError, getCoreFacade } from '@/lib/agentic-core/core-facade';
 import type { CoreModelDefinition } from '@/lib/agentic-core/types';
@@ -33,6 +34,7 @@ import {
 } from '@/lib/model-gateway/cloud-model-id';
 import {
   personalGatewayConfig,
+  personalGatewayKind,
   personalGatewayUseInCloudChats,
   requireGatewaySettings,
   resolvePersonalGatewayScope,
@@ -82,6 +84,8 @@ export interface CloudGatewayScope {
   readonly onlyGateway: boolean;
   /** The gateway's base URL; orders its models for a default (CAN-6444). */
   readonly baseUrl?: string;
+  /** The preset a custom URL belongs to; outranks the URL for both uses. */
+  readonly gatewayKind?: AiGatewayKind;
   /** The well-known preset serving this gateway, for its picker icon (CAN-6444). */
   readonly presetId?: string;
   /** `saved` or `rejected`: the proxy can try the key; a rejection shows per turn. */
@@ -98,10 +102,12 @@ type OwnerGateway = Omit<CloudGatewayScope, 'keyUsable'>;
 
 function presetIdField(
   baseUrl: string | null | undefined,
-): Pick<CloudGatewayScope, 'baseUrl' | 'presetId'> {
-  const presetId = matchAiGatewayPreset(baseUrl)?.id;
+  gatewayKind: AiGatewayKind | null | undefined,
+): Pick<CloudGatewayScope, 'baseUrl' | 'gatewayKind' | 'presetId'> {
+  const presetId = resolveAiGatewayPreset(baseUrl, gatewayKind)?.id;
   return {
     ...(baseUrl ? { baseUrl } : {}),
+    ...(gatewayKind ? { gatewayKind } : {}),
     ...(presetId ? { presetId } : {}),
   };
 }
@@ -135,7 +141,7 @@ async function personalGateway(userId: number): Promise<OwnerGateway | null> {
     name: config.displayName ?? gatewayHostname(config.baseUrl),
     models: config.models,
     onlyGateway: config.onlyThisGateway,
-    ...presetIdField(config.baseUrl),
+    ...presetIdField(config.baseUrl, personalGatewayKind(scope.config)),
   };
 }
 
@@ -158,7 +164,7 @@ async function organizationGateway(
     name: policy.displayName ?? entry.organizationName,
     models: policy.models,
     onlyGateway: policy.enforced,
-    ...presetIdField(policy.baseUrl),
+    ...presetIdField(policy.baseUrl, policy.gatewayKind),
   };
 }
 
@@ -357,7 +363,11 @@ export async function withCloudGatewayModels(
   // The default pick alone uses the shared order, models the user chose first
   // (CAN-6444), the same order the desktop resolver uses.
   const [firstDefaultModel] = scope.keyUsable
-    ? orderGatewayModelsForDefault(scope.baseUrl, scope.models)
+    ? orderGatewayModelsForDefault(
+        scope.baseUrl,
+        scope.gatewayKind,
+        scope.models,
+      )
     : [];
   const defaultRow =
     firstDefaultModel === undefined

@@ -66,7 +66,7 @@ function sentence(
   const name = serverName?.trim() ? serverName.trim() : undefined;
   if (completion.outcome === 'connected')
     return `Signed in${name === undefined ? '' : ` to ${name}`}. Close this tab.`;
-  return `Couldn’t finish signing in${name === undefined ? '' : ` to ${name}`}. Close this tab.`;
+  return `Couldn’t finish logging in${name === undefined ? '' : ` to ${name}`}. Close this tab.`;
 }
 
 export interface McpConnectionCompletionPageInput {
@@ -122,7 +122,7 @@ export function mcpConnectionCompletionResponse({
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="robots" content="noindex">
 <meta name="color-scheme" content="light dark">
-<title>${escapeHtml(completion.outcome === 'connected' ? 'Signed in' : 'Couldn’t finish signing in')}</title>
+<title>${escapeHtml(completion.outcome === 'connected' ? 'Signed in' : 'Couldn’t finish logging in')}</title>
 <style>body{font-family:system-ui,sans-serif;margin:0;display:grid;min-height:100vh;place-items:center}main{max-width:32rem;padding:1.5rem;text-align:center;line-height:1.5}</style>
 </head>
 <body>

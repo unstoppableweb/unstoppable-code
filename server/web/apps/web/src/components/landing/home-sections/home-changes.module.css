@@ -1,0 +1,296 @@
+/* "Changelog": one card per release, 32 apart (Daniil,
+ * 2026-12-03: "wrap releases blocks into cards with 32 gaps"), in the
+ * download page's card (Daniil, 2026-12-03: "same styling for the cards as
+ * we use on the download page"; `unstoppable-download-page.module.css`): a
+ * square card on bg-secondary with no edge, 24 inside on every side, a 24
+ * tall header 24 over the first row, and rows under hairline dividers. */
+
+/* The open source section, the releases and the FAQ stand on one surface,
+ * drawn by their wrapper (`.group` in the alt sheet; Daniil, 2026-12-03),
+ * so none of the three paints a ground of its own. */
+.section,
+.section.section + section {
+  background: none;
+}
+
+/* Phones: 64 from the divider above and below (Daniil, 2026-12-03: "96->64
+ * both"), as the schedule and in-the-app sections. */
+@media (max-width: 719px) {
+  /* Then 32 from the divider to the title ("64->32"). */
+  .section.section {
+    --landing-section: 128px;
+
+    padding-top: calc(96px + var(--border-hairline));
+  }
+}
+
+/* The FAQ starts 96 under its divider, as the releases do (Daniil,
+ * 2026-12-03: "164->96"). */
+.section.section + section {
+  padding-top: calc(var(--home-edge) + 96px);
+}
+
+/* The FAQ is of the group too (Daniil, 2026-12-03: "and faq also in the
+ * same group"): its divider is the content's width, as the one over the
+ * releases, not the full-width edge of a new surface. */
+.section.section + section::before {
+  width: min(
+    var(--landing-max, 1200px),
+    calc(100% - 2 * var(--landing-margin, 24px))
+  );
+}
+
+.releases.releases {
+  display: grid;
+  padding: 0;
+  margin: 0;
+  gap: 32px;
+  list-style: none;
+}
+
+.release.release {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+
+  /* Daniil, 2026-12-03: "try 32 paddings here inside cards" (was 24). */
+  padding: 32px;
+  background: var(--bg-secondary);
+  box-shadow: none;
+}
+
+/* 24 inside and 24 apart on phones (Daniil, 2026-12-03). */
+@media (max-width: 719px) {
+  .releases.releases {
+    gap: 24px;
+  }
+
+  .release.release {
+    padding: 24px;
+  }
+}
+
+/* The date in the small body text, 14/20 (Daniil, 2026-12-03: "smaller
+ * text style for date stamps"; was 17/28). */
+.date {
+  margin: 0;
+  color: var(--fg-secondary);
+  font-size: var(--text-s);
+  line-height: var(--text-s--line-height, 1.25rem);
+  white-space: nowrap;
+}
+
+/* The release's title under it. */
+.title {
+  margin: 12px 0 0;
+  color: var(--fg-primary);
+
+  /* 20/28 (Daniil, 2026-12-03: "try 20/28", after 24/32, 22/32 and
+   * 22/30): a size of this section's own, between the landing's 17 and its
+   * 32 display. */
+  font-size: 1.25rem;
+  font-variation-settings: 'opsz' 32;
+  font-weight: 450;
+  letter-spacing: -0.01em;
+  line-height: 1.75rem;
+  text-wrap: pretty;
+}
+
+.title a {
+  color: inherit;
+  text-decoration: none;
+}
+
+/* The whole card is the link, and lifts a step on hover. */
+.title a::after {
+  position: absolute;
+  content: '';
+  inset: 0;
+}
+
+.release.release {
+  position: relative;
+  isolation: isolate;
+}
+
+/* The lift is a layer fading in over the card's ground, not the ground's
+ * colour changing: a colour transition between two wide-gamut greys steps
+ * at both ends, which read as a blink (Daniil, 2026-12-03). */
+.release.release::before {
+  position: absolute;
+  z-index: -1;
+  background: var(--bg-tertiary);
+  content: '';
+  inset: 0;
+  opacity: 0;
+  transition: opacity 150ms ease;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .release.release:hover::before {
+    opacity: 1;
+  }
+}
+
+.release:has(a:focus-visible) {
+  outline: 2px solid var(--fg-secondary);
+  outline-offset: 2px;
+}
+
+.title a:focus-visible {
+  outline: none;
+}
+
+/* The version at the card's foot, in Geist Mono, at least 32 under the
+ * title; the cards share a height, so the three line up. */
+.version {
+  padding-top: 32px;
+  margin: auto 0 0;
+  text-transform: none;
+}
+
+.srOnly {
+  position: absolute;
+  overflow: hidden;
+  width: 1px;
+  height: 1px;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+/* On the page's grid (Daniil, 2026-12-03: "align with the grid", then
+ * "show me 3 cards version"): three across, 12 columns each with one
+ * between, the three-column sections' own fit of the 38. A tablet's 19
+ * columns do not split in three, so there the cards are equal with one
+ * column's width between them. */
+@media (min-width: 720px) {
+  .releases.releases {
+    column-gap: calc(100% / 19);
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
+
+@media (min-width: 1080px) {
+  .releases.releases {
+    column-gap: 0;
+    grid-template-columns: repeat(38, minmax(0, 1fr));
+  }
+
+  .release.release:nth-child(1) {
+    grid-column: 1 / span 12;
+  }
+
+  .release.release:nth-child(2) {
+    grid-column: 14 / span 12;
+  }
+
+  .release.release:nth-child(3) {
+    grid-column: 27 / span 12;
+  }
+}
+
+/* The way to the whole changelog: a text link with an arrow, on the
+ * title's last line at the head's right end; under the title on phones.
+ * Secondary at rest with a chevron; primary on hover, the chevron an arrow. */
+.action {
+  display: flex;
+  align-items: flex-end;
+  padding-bottom: 6px;
+}
+
+.more {
+  display: inline-flex;
+  align-items: center;
+
+  /* Daniil, 2026-12-03: "gap +2". */
+  gap: 6px;
+  color: var(--fg-secondary);
+  font-size: var(--landing-text-l, 1.0625rem);
+  line-height: var(--landing-text-l--line-height, 1.75rem);
+  text-decoration: none;
+  transition: color 150ms ease;
+}
+
+.more svg {
+  width: 16px;
+  height: 16px;
+  flex: none;
+}
+
+.head {
+  transition: transform 200ms cubic-bezier(0.23, 1, 0.32, 1);
+}
+
+.shaft {
+  opacity: 0;
+  transform: scaleX(0);
+  transform-origin: 18px 12px;
+  transition:
+    transform 200ms cubic-bezier(0.23, 1, 0.32, 1),
+    opacity 120ms ease;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .more:hover {
+    color: var(--fg-primary);
+  }
+
+  .more:hover .head {
+    transform: translateX(4px);
+  }
+
+  .more:hover .shaft {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+.more:focus-visible {
+  border-radius: 4px;
+  outline: 2px solid var(--fg-secondary);
+  outline-offset: 2px;
+}
+
+@media (min-width: 720px) {
+  .action {
+    justify-content: flex-end;
+  }
+}
+
+/* The title links to the changelog as well. On phones it carries a chevron
+ * and "Full changelog" under it goes (Daniil, 2026-12-03). */
+.titleLink {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  color: inherit;
+  text-decoration: none;
+}
+
+.titleLink:focus-visible {
+  border-radius: 4px;
+  outline: 2px solid var(--fg-secondary);
+  outline-offset: 2px;
+}
+
+.titleChevron {
+  display: none;
+  width: 20px;
+  height: 20px;
+  flex: none;
+  color: var(--fg-secondary);
+
+  /* On the letters' middle, which is under the line's (Daniil,
+   * 2026-12-03: "maybe lower 1-2px"). */
+  transform: translateY(2px);
+}
+
+@media (max-width: 719px) {
+  .titleChevron {
+    display: block;
+  }
+
+  .action.action {
+    display: none;
+  }
+}

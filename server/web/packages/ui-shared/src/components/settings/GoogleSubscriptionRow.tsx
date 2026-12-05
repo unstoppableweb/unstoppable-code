@@ -14,7 +14,7 @@ import { SettingsRowsRow } from './SettingsRows';
 // row, and as the hint of the button that leads there in the mark row, whose
 // subtitle stays one line of state.
 const SHARED_SIGN_IN =
-  'Signing in here can also change the account Antigravity uses on this computer.';
+  'Logging in here can also change the account Antigravity uses on this computer.';
 
 /** Host-neutral connection row; the host owns authentication and discovery. */
 export function GoogleSubscriptionRow({
@@ -66,13 +66,13 @@ export function GoogleSubscriptionRow({
   const checkConnection = signInUnknown && !disconnected && !connected;
   const leadsToSignIn = disconnected || (!connected && !checkConnection);
   const state = disconnected
-    ? `Disconnected from ${appName}. Your Google sign-in is unchanged.`
+    ? `Disconnected from ${appName}. Your Google login is unchanged.`
     : connected
       ? // Discovery confirms account access, not a paid subscription tier.
         'Antigravity connected.'
       : signInUnknown
-        ? 'Google sign-in status is unknown.'
-        : 'Sign in with your personal Google account.';
+        ? 'Google login status is unknown.'
+        : 'Log in with your personal Google account.';
   // The mark row keeps the sign-in's side effect for the button's hint.
   const account =
     leadsToSignIn && !markLabel ? `${state} ${SHARED_SIGN_IN}` : state;

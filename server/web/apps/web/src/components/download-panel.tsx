@@ -465,7 +465,8 @@ export function DownloadPanel({
   return (
     <Surface
       as="section"
-      variant="card"
+      variant="base"
+      corner="16"
       data-testid="download-panel"
       className="w-full"
     >

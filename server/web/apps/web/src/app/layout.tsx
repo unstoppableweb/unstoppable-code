@@ -325,6 +325,7 @@ export default async function RootLayout({
             nonce={nonce}
             attribute="class"
             defaultTheme={brand.theme.defaultColorMode}
+            darkOnlyMarketingPages={hasMarketingSurface(brand)}
             storageKey={brandThemeStorageKey(brand.id)}
             enableSystem
             disableTransitionOnChange

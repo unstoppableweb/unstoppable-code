@@ -8,6 +8,7 @@ import {
   normalizeModelGatewayBaseUrl,
 } from '../canopy-server';
 import { AI_GATEWAY_THINKING_LEVELS } from '../ai-gateway-models';
+import { AI_GATEWAY_KINDS } from './presets';
 
 export const gatewayDisplayNameSchema = z
   .string()
@@ -29,6 +30,8 @@ export const gatewayBaseUrlSchema = z
     }
     return normalized;
   });
+/** A preset a saved gateway names because its URL can't identify it. */
+export const gatewayKindSchema = z.enum(AI_GATEWAY_KINDS);
 export const gatewayModelSchema = z.strictObject({
   id: z.string().min(1).max(MODEL_GATEWAY_MAX_ID_LENGTH),
   gatewayId: z.string().min(1).max(MODEL_GATEWAY_MAX_ID_LENGTH),
@@ -80,11 +83,26 @@ export const personalAiGatewayUseInCloudChatsSchema = z
   .boolean()
   .optional()
   .transform((value) => value ?? true);
+/**
+ * The Personal gateway's saved kind. Carried beside `gateway`, never inside
+ * it, for the same reason as `useInCloudChats`; absent means none.
+ */
+export const personalAiGatewayKindSchema = gatewayKindSchema
+  .nullable()
+  .optional()
+  // A kind this client doesn't know reads as none rather than failing the read.
+  .catch(null)
+  .transform((value) => value ?? null);
 export const personalAiGatewayUpdateSchema = z.strictObject({
   expectedOrganizationId: z.uuid(),
   expectedRevision: z.string().max(128),
   displayName: gatewayDisplayNameSchema.optional(),
   baseUrl: gatewayBaseUrlSchema.nullable().optional(),
+  /**
+   * The preset a custom URL belongs to. Omitted keeps the stored kind unless
+   * `baseUrl` changes, which clears it.
+   */
+  kind: gatewayKindSchema.nullable().optional(),
   models: gatewayModelsSchema.optional(),
   enabled: z.boolean().optional(),
   onlyThisGateway: z.boolean().optional(),
@@ -97,6 +115,8 @@ export type PersonalAiGatewayUpdate = z.output<
 >;
 export const aiGatewayConnectSchema = z.strictObject({
   baseUrl: z.string().max(MODEL_GATEWAY_MAX_BASE_URL_LENGTH),
+  /** The preset chosen in setup; a custom Bob URL needs it to be probed. */
+  kind: gatewayKindSchema.optional(),
   apiKey: z.string().trim().min(1).max(16384).optional(),
 });
 export const gatewayScopeSchema = z.discriminatedUnion('kind', [

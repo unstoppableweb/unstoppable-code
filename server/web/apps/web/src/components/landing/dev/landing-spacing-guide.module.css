@@ -1,0 +1,123 @@
+/* The spacing guide (development only; see landing-spacing-guide.tsx). One
+ * hue per spacing preset, from the theme's status roles. */
+.layer {
+  position: absolute;
+  top: 0;
+  left: 0;
+  z-index: 60;
+  width: 0;
+  height: 0;
+  pointer-events: none;
+}
+
+.s240 {
+  --sp: var(--fg-destructive);
+}
+
+.s120 {
+  --sp: var(--fg-warning-strong);
+}
+
+.s96 {
+  --sp: var(--fg-attention);
+}
+
+.s64 {
+  --sp: var(--fg-positive);
+}
+
+.s48 {
+  --sp: var(--fg-accent);
+}
+
+.s32 {
+  --sp: var(--fg-info);
+}
+
+.sSmall {
+  --sp: var(--fg-special);
+}
+
+.box {
+  position: absolute;
+  box-sizing: border-box;
+  overflow: visible;
+  background: color-mix(in oklab, var(--sp) 22%, transparent);
+  outline: var(--border-hairline) solid
+    color-mix(in oklab, var(--sp) 80%, transparent);
+  outline-offset: calc(-1 * var(--border-hairline));
+}
+
+/* The value on a solid chip at the box's top left, so page content (a
+ * centred Replay, a title) never covers it. */
+.box span {
+  position: absolute;
+  top: 2px;
+  left: 4px;
+  z-index: 1;
+  padding: 1px 4px;
+  border-radius: 4px;
+  background: var(--bg-base);
+  color: var(--sp);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 14px;
+  outline: var(--border-hairline) solid var(--sp);
+}
+
+/* A pinned panel's spaces stay with it while the page scrolls. Its values
+ * sit centred on their small boxes. */
+.box[data-pinned] {
+  position: fixed;
+}
+
+.box[data-pinned] span {
+  top: 50%;
+  left: 50%;
+  padding: 0 2px;
+  font-size: 9px;
+  line-height: 11px;
+  translate: -50% -50%;
+}
+
+.legend {
+  position: fixed;
+  bottom: 16px;
+  left: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: color-mix(in oklab, var(--bg-base) 88%, transparent);
+  color: var(--fg-secondary);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 14px;
+}
+
+.legendRow {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.legendRow i {
+  width: 12px;
+  height: 12px;
+  background: color-mix(in oklab, var(--sp) 45%, transparent);
+  outline: var(--border-hairline) solid var(--sp);
+}
+
+.legendRow b {
+  margin-left: auto;
+  padding-left: 12px;
+  color: var(--fg-tertiary);
+  font-weight: 400;
+}
+
+.legendNote {
+  margin-top: 4px;
+  color: var(--fg-tertiary);
+}

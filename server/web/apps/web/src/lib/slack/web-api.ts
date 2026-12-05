@@ -73,6 +73,18 @@ export function isPermanentSlackError(error: string): boolean {
   return PERMANENT_SLACK_ERRORS.has(error);
 }
 
+/**
+ * Whether an edit can never land: a permanent error, or Slack refusing to
+ * edit that message at all (slack work tracking's status card).
+ */
+export function isPermanentSlackEditError(error: string): boolean {
+  return (
+    isPermanentSlackError(error) ||
+    error === 'cant_update_message' ||
+    error === 'edit_window_closed'
+  );
+}
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
@@ -186,6 +198,29 @@ export function postMessage(
       unfurl_links: false,
       unfurl_media: false,
     },
+    options,
+  );
+}
+
+/**
+ * Edits one of the bot's own messages (`chat.update`; `chat:write` covers
+ * them). It sends no `metadata`, so the message keeps its keyed metadata and
+ * a later keyed read still finds it. Repeating an edit with the same text is
+ * safe.
+ */
+export function updateMessage(
+  token: string,
+  message: {
+    readonly channel: string;
+    readonly ts: string;
+    readonly text: string;
+  },
+  options?: SlackApiOptions,
+): Promise<SlackApiResult> {
+  return callSlackApi(
+    token,
+    'chat.update',
+    { channel: message.channel, ts: message.ts, text: message.text },
     options,
   );
 }
@@ -363,7 +398,12 @@ export interface SlackKeyedMessageOptions extends SlackApiOptions {
  * `incomplete`, never "not found".
  */
 export type SlackKeyedMessageResult =
-  | { readonly found: true; readonly ts: string | null }
+  | {
+      readonly found: true;
+      readonly ts: string | null;
+      /** The message's current text as Slack returns it (escaped mrkdwn). */
+      readonly text?: string;
+    }
   | { readonly found: false }
   | { readonly incomplete: true }
   | { readonly error: string; readonly retryAfterMs?: number };
@@ -422,7 +462,11 @@ export async function findKeyedBotMessage(
       if (match !== undefined) {
         const ts =
           isRecord(match) && typeof match.ts === 'string' ? match.ts : null;
-        return { found: true, ts };
+        const text =
+          isRecord(match) && typeof match.text === 'string'
+            ? match.text
+            : undefined;
+        return { found: true, ts, ...(text === undefined ? {} : { text }) };
       }
     }
     const metadata = result.body.response_metadata;

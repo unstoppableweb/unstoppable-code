@@ -26,7 +26,9 @@ import {
   IconAddPhotoAlternate,
   IconAgent,
   IconAgents,
+  IconAndroid,
   IconApple,
+  IconScanLine,
   IconCardAmericanExpress,
   IconCardDinersClub,
   IconCardDiscover,
@@ -277,6 +279,7 @@ import { CodexLogo } from './CodexLogo';
 import { CursorLogo } from './CursorLogo';
 import { LinearLogo } from './LinearLogo';
 import { SlackColorLogo } from './SlackColorLogo';
+import { TelegramLogo } from './TelegramLogo';
 import { SlackLogo } from './SlackLogo';
 import { LinkedInLogo } from './LinkedInLogo';
 import { OllamaLogo } from './OllamaLogo';
@@ -449,6 +452,8 @@ export const AgentAssistantIcon = /* @__PURE__ */ createAppIcon(IconRobot2);
 /** The watcher: a chat that waits on something and acts when it changes. */
 export const AppAdvisorWatcherIcon =
   /* @__PURE__ */ createAppIcon(IconBroadcast);
+/** The Android mark (Simple Icons), beside the Apple mark for phones. */
+export const AndroidPlatformIcon = /* @__PURE__ */ createAppIcon(IconAndroid);
 export const ApplePlatformIcon = /* @__PURE__ */ createAppIcon(IconApple);
 export const ArchiveIcon = /* @__PURE__ */ createAppIcon(IconArchive);
 /**
@@ -617,6 +622,8 @@ export const WindowsPlatformIcon = /* @__PURE__ */ createAppIcon(
 export const LinuxPlatformIcon = /* @__PURE__ */ createAppIcon(IconLinux);
 export const LayoutWindowIcon = /* @__PURE__ */ createAppIcon(IconLayoutWindow);
 export const LinkIcon = /* @__PURE__ */ createAppIcon(IconLink);
+/** A QR code to scan: the download page's Scan QR code row. */
+export const ScanLineIcon = /* @__PURE__ */ createAppIcon(IconScanLine);
 export const BoardIcon = /* @__PURE__ */ createAppIcon(IconBoard);
 export const LinearIcon = /* @__PURE__ */ adaptLogo(LinearLogo, 'LinearLogo');
 export const SlackIcon = /* @__PURE__ */ adaptLogo(SlackLogo, 'SlackLogo');
@@ -624,6 +631,11 @@ export const SlackIcon = /* @__PURE__ */ adaptLogo(SlackLogo, 'SlackLogo');
 export const SlackColorIcon = /* @__PURE__ */ adaptLogo(
   SlackColorLogo,
   'SlackColorLogo',
+);
+/** Telegram's mark in one ink, for a Messaging apps row (CAN-9004). */
+export const TelegramIcon = /* @__PURE__ */ adaptLogo(
+  TelegramLogo,
+  'TelegramLogo',
 );
 // Community identity marks. Distinct from the Lucide close `X` and the
 // existing profile-platform marks, which keep their own contracts.

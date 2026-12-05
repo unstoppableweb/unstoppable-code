@@ -1,0 +1,126 @@
+/* The landing's 404 (Daniil, 2026-12-03): a small field of the home page's
+ * block grid with 404 lit in it, the title, a line of text and one button,
+ * centred under the header. No footer. */
+.page {
+  /* A block: 28 at most (Daniil: "even smaller on desktop"), and thirteen
+   * of them never wider than the room between the page's side margins. */
+  --nf-cell: min(28px, calc((100vw - 2 * var(--landing-margin)) / 13));
+
+  display: flex;
+  min-height: calc(100dvh - var(--uc-header-height, 65px));
+  box-sizing: border-box;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+
+  /* The field's outer ring of fading lines is not counted as the picture:
+   * a block of room under the button evens out the ring over the digits.
+   * On a short screen neither space goes under 64. */
+  padding: calc(64px - var(--nf-cell)) var(--landing-margin) 64px;
+  text-align: center;
+}
+
+/* The field: thirteen blocks by seven, its hairlines clearing over the
+ * outer ring of blocks, so the picture has no hard edge. */
+.field {
+  position: relative;
+  overflow: hidden;
+  width: calc(13 * var(--nf-cell));
+  height: calc(7 * var(--nf-cell));
+  flex: none;
+
+  /* A mask reads only the alpha, so any opaque ink does for its solid part. */
+  mask-composite: intersect;
+  mask-image:
+    linear-gradient(
+      transparent 0,
+      var(--fg-primary) var(--nf-cell),
+      var(--fg-primary) calc(100% - var(--nf-cell)),
+      transparent 100%
+    ),
+    linear-gradient(
+      to right,
+      transparent 0,
+      var(--fg-primary) var(--nf-cell),
+      var(--fg-primary) calc(100% - var(--nf-cell)),
+      transparent 100%
+    );
+}
+
+/* A lit block: tone on tone, the tertiary surface over the page's ground
+ * (Daniil, 2026-12-03: "not white though, still should be subtle"). */
+.block {
+  position: absolute;
+  width: var(--nf-cell);
+  height: var(--nf-cell);
+  animation: nf-settle 1200ms cubic-bezier(0.65, 0, 0.35, 1) both;
+  background: var(--bg-tertiary);
+}
+
+/* Each column starts a few blocks up its lane and glides down into place,
+ * one column after another from the left. */
+.from2 {
+  --nf-from: -2;
+}
+
+.from3 {
+  --nf-from: -3;
+}
+
+.from4 {
+  --nf-from: -4;
+}
+
+@keyframes nf-settle {
+  from {
+    transform: translateY(calc(var(--nf-from, -2) * var(--nf-cell)));
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .block {
+    animation: none;
+  }
+}
+
+/* The grid's lines lie over the blocks, a hairline each. */
+.lines {
+  position: absolute;
+  background-image:
+    linear-gradient(
+      to right,
+      var(--line-primary) var(--border-hairline),
+      transparent var(--border-hairline)
+    ),
+    linear-gradient(
+      var(--line-primary) var(--border-hairline),
+      transparent var(--border-hairline)
+    );
+  background-size: var(--nf-cell) var(--nf-cell);
+  inset: 0;
+  pointer-events: none;
+}
+
+/* 64 from the digits to the title (the ring's block included), 20 to the
+ * text and 32 to the button; 16 to the text on phones, as the home page. */
+.title {
+  margin: calc(64px - var(--nf-cell)) 0 0;
+  color: var(--fg-primary);
+  font-weight: 400;
+}
+
+.text {
+  max-width: 560px;
+  margin: 20px 0 0;
+  color: var(--fg-secondary);
+}
+
+.action {
+  margin-top: 32px;
+}
+
+@media (max-width: 719px) {
+  .text {
+    margin-top: 16px;
+  }
+}

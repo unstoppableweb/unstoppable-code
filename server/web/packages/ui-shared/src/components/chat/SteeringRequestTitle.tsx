@@ -6,6 +6,7 @@ import type {
   ToolMessageSender,
 } from '@canopy/protocol/remote-control/shell';
 import { REPLAY_MASK_CLASS } from '../../lib/replay-privacy';
+import { CHAT_META_TEXT_CLASS } from '../../primitives/control-button-shared';
 import { AgentSentMarker } from './AgentSentMarker';
 import { SubagentIcon } from '../../icons/SubagentIcon';
 import {
@@ -38,8 +39,8 @@ export const SteeringRequestTitle = memo(function SteeringRequestTitle({
       data-testid="steering-request-title"
       className={
         inline
-          ? 'flex min-w-0 items-center gap-1.5 fg-info'
-          : 'pb-1 flex items-center gap-1.5 text-3xs font-medium fg-info'
+          ? `flex min-w-0 items-center gap-1.5 ${CHAT_META_TEXT_CLASS}`
+          : `pb-1 flex items-center gap-1.5 ${CHAT_META_TEXT_CLASS}`
       }
     >
       <SubagentIcon size={inline ? 14 : 11} className="shrink-0" />

@@ -1,5 +1,6 @@
 import { Stack } from '@canopy/ui-shared/primitives/Stack';
 import type { JSX, ReactNode } from 'react';
+import { LegalDocument } from '@/components/landing/legal-document';
 import { LEGAL_ENTITY } from '@/lib/landing-copy';
 
 /**
@@ -19,6 +20,9 @@ interface LegalSection {
   heading: string;
   body: LegalParagraph[];
 }
+
+const EFFECTIVE_DATE = 'December 1, 2026';
+const COOKIES_HEADING = '10. Cookies and Similar Technologies';
 
 const SECTIONS: LegalSection[] = [
   {
@@ -139,17 +143,38 @@ export function PrivacyContent({
   brandDisplayName,
   contactEmail,
   cookiesAction,
+  layout = 'plain',
 }: {
   /** The resolved brand's `displayName`, used wherever the policy names the product. */
   brandDisplayName: string;
   /** The resolved brand's `web.privacyEmail`; null omits the Contact section. */
   contactEmail: string | null;
   cookiesAction?: ReactNode;
+  /** `landing` is the redesigned marketing page (see `LegalDocument`). */
+  layout?: 'plain' | 'landing';
 }): JSX.Element {
   const sections =
     contactEmail === null
       ? SECTIONS
       : [...SECTIONS, contactSection(contactEmail)];
+  if (layout === 'landing') {
+    return (
+      <LegalDocument
+        effectiveDate={EFFECTIVE_DATE}
+        intro={`This Policy describes how ${LEGAL_ENTITY} handles information in connection with the Service.`}
+        sections={sections.map(({ heading, body }) => ({
+          heading,
+          paragraphs: body.map((paragraph) =>
+            typeof paragraph === 'function'
+              ? paragraph(brandDisplayName)
+              : paragraph,
+          ),
+          after: heading === COOKIES_HEADING ? cookiesAction : undefined,
+        }))}
+        title="Privacy Policy"
+      />
+    );
+  }
   return (
     <article className="mx-auto flex w-full max-w-3xl flex-col gap-10 px-4 py-16 sm:px-6 lg:px-8">
       <Stack gap="section">
@@ -158,7 +183,7 @@ export function PrivacyContent({
             Privacy Policy
           </h1>
           <p className="text-s fg-secondary">
-            Effective date: December 1, 2026
+            Effective date: {EFFECTIVE_DATE}
           </p>
         </Stack>
         <p className="text-m text-pretty fg-secondary">
@@ -183,9 +208,7 @@ export function PrivacyContent({
                     : paragraph}
                 </p>
               ))}
-              {heading === '10. Cookies and Similar Technologies'
-                ? cookiesAction
-                : null}
+              {heading === COOKIES_HEADING ? cookiesAction : null}
             </div>
           </Stack>
         ))}

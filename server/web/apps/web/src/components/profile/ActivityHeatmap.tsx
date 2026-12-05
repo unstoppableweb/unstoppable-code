@@ -91,7 +91,8 @@ export function ActivityHeatmap({ days }: ActivityHeatmapProps): JSX.Element {
     <Surface
       gap="group"
       as="section"
-      variant="card"
+      variant="base"
+      corner="16"
       padding="roomy"
       data-testid="public-profile-heatmap"
     >

@@ -9,7 +9,7 @@ export function mcpServerNameList(names: readonly string[]): string {
 }
 
 export function mcpSignInSummary(names: readonly string[]): string {
-  return `Sign in to use ${mcpServerNameList(names)}`;
+  return `Log in to use ${mcpServerNameList(names)}`;
 }
 
 export interface SelectedMcpSignInStatus {
@@ -32,8 +32,8 @@ export function mcpSignInStatusLabel(server: SelectedMcpSignInStatus): string {
   if (server.source === 'shared') return server.authStatusLabel;
   if (server.connectActionLabel !== undefined) return server.authStatusLabel;
   if (server.authStatus === 'connected') return 'Connected';
-  if (server.authStatus === 'not_connected') return 'Sign-in needed';
+  if (server.authStatus === 'not_connected') return 'Login needed';
   if (server.authStatus === 'expired' && !server.canRefresh)
-    return 'Sign-in expired';
+    return 'Login expired';
   return server.authStatusLabel;
 }

@@ -147,7 +147,7 @@ export function NewTaskMcpSignIn({
                         </NoticeButton>
                       }
                     >
-                      Couldn’t load sign-in details
+                      Couldn’t load login details
                     </Notice>
                   )}
                   {model.chatCallbackError !== null && (

@@ -211,7 +211,7 @@ function RowSignInAction({
       onClick={(): void => onReconnect(row)}
       data-testid="mcp-manage-row-reconnect"
     >
-      {connecting === true ? 'Opening sign-in…' : 'Reconnect'}
+      {connecting === true ? 'Opening login…' : 'Reconnect'}
     </Button>
   );
 }

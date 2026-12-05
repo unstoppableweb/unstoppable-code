@@ -4,7 +4,7 @@ import { Notice } from '../primitives/Notice';
 export const SHARED_CONTAINER_READ_ONLY_NOTICE =
   'Browse the chats, files and changes, or make your own copy to customize.';
 export const SHARED_CONTAINER_ACCEPT_CONSENT =
-  'Opening downloads a copy of the files to this computer. For code, it uses your own GitHub sign-in.';
+  'Opening downloads a copy of the files to this computer. For code, it uses your own GitHub login.';
 
 export interface SharedContainerAcceptSummaryProps {
   /** Prefix for the consent (`-consent`) and error (`-error`) test ids. */

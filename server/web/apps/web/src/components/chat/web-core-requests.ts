@@ -543,7 +543,7 @@ export async function submitSecretsOverWebCore(
         message: secretRefusalMessage(details.field, details.reason),
       };
     if (error.status === 403)
-      return { status: 403, message: 'Sign in to provide secrets.' };
+      return { status: 403, message: 'Log in to provide secrets.' };
     return { status: error.status };
   }
 }

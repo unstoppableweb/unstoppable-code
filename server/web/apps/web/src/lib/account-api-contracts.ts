@@ -111,20 +111,22 @@ export const TWO_FACTOR_PAGE = '/two-factor';
 /**
  * The one canonical label for the "start authenticating" action.
  *
- * `docs/ux-writing.md` locks the verb form to `Sign in` (sentence case, two
- * words); the noun/adjective form is `sign-in` ("Sign-in methods"). `Log in`,
- * `Login`, `Sign In`, and a bare `Sign-in` are never button copy.
+ * `docs/ux-writing/sign-in.md` locks the verb form to `Log in` (sentence case,
+ * two words); the noun/adjective form is `login` ("Login methods"). The
+ * designer chose `Log in` over the earlier `Sign in` (Daniil, 2026-12-02:
+ * "Use Log in"); `Sign up` is unchanged. `Sign in`, `Log In`, and a bare
+ * `Login` are never button copy.
  *
  * Every `apps/web` header imports this instead of typing the string, so a new
  * header cannot quietly reintroduce a variant the way the generic and
  * Unstoppable ones previously diverged. Other web CTAs (the login page, the
- * auth layout, the sign-in dialog) still carry their own literals and rely on
- * the check below. `npm run copy:check-sign-in` is the
+ * auth layout, the login dialog) still carry their own literals and rely on
+ * the check below. `pnpm run copy:check-sign-in` is the
  * enforcement backstop for the literals this constant does not cover (including
  * the desktop renderer, which deliberately keeps its own literals rather than
- * taking a cross-package dependency for one three-word string).
+ * taking a cross-package dependency for one two-word string).
  */
-export const SIGN_IN_LABEL = 'Sign in';
+export const LOG_IN_LABEL = 'Log in';
 
 /* -------------------------------------------------------------------------- */
 /* Route & navigation paths (Contracts B & C)                                 */

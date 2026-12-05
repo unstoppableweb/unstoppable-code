@@ -13,7 +13,11 @@ const COMMUNITIES: readonly {
   label: string;
   aliases: readonly string[];
 }[] = [
-  { platform: 'x', label: 'X', aliases: ['x', 'twitter', 'x (twitter)'] },
+  {
+    platform: 'x',
+    label: 'X',
+    aliases: ['x', 'x.com', 'twitter', 'x (twitter)'],
+  },
   { platform: 'linkedin', label: 'LinkedIn', aliases: ['linkedin'] },
   { platform: 'reddit', label: 'Reddit', aliases: ['reddit'] },
   { platform: 'discord', label: 'Discord', aliases: ['discord'] },

@@ -30,6 +30,7 @@ import {
 } from '@/lib/marketing-download-config';
 import { resolveHomebrewInstall } from '@/lib/homebrew-install-guide';
 import { resolveUbuntuOneCommandInstall } from '@/lib/ubuntu-install-guide';
+import { resolveDownloadStoreCodes } from '@/lib/mobile/store-qr-codes';
 import {
   hasMarketingSurface,
   sourceRepositoryFor,
@@ -93,19 +94,6 @@ function DownloadHero({
   // viewport width, so a narrow desktop window would wrongly get mobile-first
   // ordering.
   const mobileFirst = isMobileVisitorPlatform(visitorPlatform);
-  const mobileSection = brand.web.mobileApps ? (
-    <MobileAppsSection
-      brandDisplayName={productName}
-      mobileApps={brand.web.mobileApps}
-      heading={marketing ? 'Mobile app' : undefined}
-      description={
-        marketing
-          ? 'Remote control your desktop agents from iOS or Android.'
-          : undefined
-      }
-    />
-  ) : null;
-
   if (marketing) {
     const repository = sourceRepositoryFor(brand);
     const releasesUrl =
@@ -117,7 +105,8 @@ function DownloadHero({
     // declaring `web.marketing` reaches this page.
     return (
       <UnstoppableDownloadPage
-        mobileApps={brand.web.mobileApps ?? null}
+        // Store rows and their QR codes, encoded here on the server.
+        storeCodes={resolveDownloadStoreCodes(brand)}
         productName={productName}
         visitorPlatform={visitorPlatform}
         initialDownloads={download?.initialDownloads}
@@ -128,6 +117,12 @@ function DownloadHero({
     );
   }
 
+  const mobileSection = brand.web.mobileApps ? (
+    <MobileAppsSection
+      brandDisplayName={productName}
+      mobileApps={brand.web.mobileApps}
+    />
+  ) : null;
   return (
     <section className="relative mx-auto flex w-full max-w-3xl flex-col items-center gap-8 px-4 py-16 text-center sm:px-6 lg:px-8">
       <div className="flex flex-col items-center gap-3">
@@ -194,6 +189,7 @@ export default async function DownloadPage(): Promise<JSX.Element> {
         autoActivateSignups={autoActivateSignups}
         pendingSession={pendingSession}
         signedIn={signedIn}
+        surface="depth"
       >
         {/* Operating systems only from the public release this page links. */}
         <RouteJsonLd

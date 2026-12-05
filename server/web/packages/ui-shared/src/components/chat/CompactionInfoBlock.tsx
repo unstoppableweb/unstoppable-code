@@ -2,6 +2,7 @@ import { REPLAY_BLOCK_CLASS } from '../../lib/replay-privacy';
 import { memo, type JSX } from 'react';
 import { RestoreIcon as AppCatalogRestoreIcon } from '../../icons/AppIcons';
 import { TranscriptEventMarker } from './TranscriptEventRow';
+import { CHAT_META_TEXT_CLASS } from '../../primitives/control-button-shared';
 import { Button } from '../../primitives/Button';
 
 /**
@@ -63,7 +64,7 @@ function CompactionInfoBlockComponent({
     <div
       data-testid={dataTestId}
       data-chat-notice=""
-      className="flex w-full flex-col gap-1 text-center text-xs fg-tertiary"
+      className={`flex w-full flex-col gap-1 text-center ${CHAT_META_TEXT_CLASS}`}
     >
       <TranscriptEventMarker icon={<AppCatalogRestoreIcon size="sm" />}>
         {headline} at {localTime}

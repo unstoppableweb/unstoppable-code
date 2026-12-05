@@ -22,7 +22,8 @@ export function ArticleCard({ post }: ArticleCardProps): JSX.Element {
   return (
     <Surface
       as="article"
-      variant="card"
+      variant="base"
+      corner="16"
       padding="default"
       gap="item"
       data-testid={`blog-article-card-${post.slug}`}

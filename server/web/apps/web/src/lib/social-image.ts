@@ -2,14 +2,54 @@ import { createHash } from 'node:crypto';
 import { isValidElement, type ReactNode } from 'react';
 import { safeErrorMeta } from '@canopy/backend-logging';
 import type { WebBrandRuntime } from '@canopy/protocol/brand';
-import { SOCIAL_IMAGE_HEADLINE } from '@/lib/landing-copy';
+import {
+  SOCIAL_IMAGE_HEADLINE,
+  UNSTOPPABLE_SOCIAL_IMAGE_TITLE,
+} from '@/lib/landing-copy';
 import { loggerFor } from '@/lib/logger';
-import type { ShareImage } from '@/lib/metadata';
-import { buildSocialImageCard } from '@/lib/social-image-card';
+import type { ShareImage, ShareVideo } from '@/lib/metadata';
+import {
+  buildSocialImageCard,
+  UNSTOPPABLE_SOCIAL_IMAGE_FONT_FAMILY,
+} from '@/lib/social-image-card';
+import { SOCIAL_IMAGE_TITLE_FONT_BASE64 } from '@/lib/social-image-font';
 
 /** Size and type of the root `opengraph-image` share card. */
 export const SOCIAL_IMAGE_SIZE = { width: 1200, height: 630 } as const;
 export const SOCIAL_IMAGE_CONTENT_TYPE = 'image/png';
+
+/** A font `next/og` loads for a card, in place of its built-in one. */
+export interface SocialImageFont {
+  name: string;
+  data: Buffer;
+  weight: 400;
+  style: 'normal';
+}
+
+/**
+ * The fonts the brand's share card sets in. Unstoppable's card uses the home
+ * title's face; an empty list leaves `next/og` on its built-in font.
+ */
+export function socialImageFontsForBrand(
+  brand: WebBrandRuntime,
+): SocialImageFont[] {
+  if (brand.id !== 'unstoppable-code') return [];
+  return [
+    {
+      name: UNSTOPPABLE_SOCIAL_IMAGE_FONT_FAMILY,
+      data: Buffer.from(SOCIAL_IMAGE_TITLE_FONT_BASE64, 'base64'),
+      weight: 400,
+      style: 'normal',
+    },
+  ];
+}
+
+/** What the brand's share card says, for its `alt` text. */
+export function socialImageAltForBrand(brand: WebBrandRuntime): string {
+  return brand.id === 'unstoppable-code'
+    ? UNSTOPPABLE_SOCIAL_IMAGE_TITLE
+    : SOCIAL_IMAGE_HEADLINE;
+}
 
 type CardValue =
   | string
@@ -113,6 +153,35 @@ export function socialImageForBrand(brand: WebBrandRuntime): ShareImage {
     url: versionedSocialImageUrl(brand),
     ...SOCIAL_IMAGE_SIZE,
     type: SOCIAL_IMAGE_CONTENT_TYPE,
-    alt: SOCIAL_IMAGE_HEADLINE,
+    alt: socialImageAltForBrand(brand),
+  };
+}
+
+/**
+ * Unstoppable's share card as a loop: the same card with the sunflower's wave
+ * running through it at twice the page's speed (Daniil, 2026-12-04), 1200 ×
+ * 630, one wave period long (about 3.9 seconds) so the end meets the start.
+ * The disc does not turn in it, as that would not loop. Its first frame is
+ * the still card.
+ *
+ * A file, not a route: it was rendered once from the card (the card's PNG
+ * with the sunflower redrawn per frame, encoded as H.264) and must be
+ * rendered again when the card changes. The name carries the file's hash.
+ */
+const UNSTOPPABLE_SOCIAL_VIDEO_URL =
+  '/landing/social/share-card.c0166684a7129680.mp4';
+
+/**
+ * The moving form of the root share card, for the previews that play
+ * `og:video`. Only brands with a rendered loop have one.
+ */
+export function socialVideoForBrand(
+  brand: WebBrandRuntime,
+): ShareVideo | undefined {
+  if (brand.id !== 'unstoppable-code') return undefined;
+  return {
+    url: UNSTOPPABLE_SOCIAL_VIDEO_URL,
+    ...SOCIAL_IMAGE_SIZE,
+    type: 'video/mp4',
   };
 }

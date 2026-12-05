@@ -7,7 +7,6 @@ import {
   AuthRouteSurface,
 } from '@/components/auth-route-surface';
 
-import { Heading } from '@canopy/ui-shared/primitives/Heading';
 import { Suspense, useEffect, useState, type JSX } from 'react';
 import { useSearchParams } from 'next/navigation';
 import { authClient } from '@/lib/auth-client';
@@ -19,6 +18,7 @@ import {
 } from '@/lib/desktop-auth-stash';
 import {
   absoluteFrontendAuthCallback,
+  LOG_IN_LABEL,
   buildAuthCompleteUrl,
   CALLBACK_URL_PARAM,
   SSO_SERVER_PROVIDER_ID,
@@ -37,8 +37,11 @@ import { GitHubIcon } from '@/components/github-icon';
 import { SingleSignOnIcon } from '@/components/single-sign-on-icon';
 import { ThemeToggle } from '@/components/theme-toggle';
 import { useBrand } from '@/components/brand-provider';
-import { UnstoppableAuthAside } from '@/components/unstoppable-marketing-shell';
-import marketingStyles from '@/components/unstoppable-marketing-pages.module.css';
+import {
+  AuthFocusBody,
+  AuthFocusStage,
+  AuthFocusTitle,
+} from '@/components/auth-focus-stage';
 import { hasMarketingSurface } from '@/lib/marketing-surface';
 import {
   FinishSignOutNotice,
@@ -111,25 +114,21 @@ function showsProviderButtons(step: EmailAuthStep): boolean {
   return step === 'signin' || step === 'signup' || step === 'verified';
 }
 
-function marketingIntro(step: EmailAuthStep): {
-  eyebrow: string | null;
-  title: string;
-  body: string | null;
-} {
+/**
+ * Each step's title, alone: every step opens like Log in, with no eyebrow or
+ * tagline (Daniil, 2026-12-02; sign-up had "Get started" and a line).
+ */
+function marketingTitle(step: EmailAuthStep): string {
   switch (step) {
     case 'signup':
-      return {
-        eyebrow: 'Get started',
-        title: 'Create your account',
-        body: 'Create one project for every agent and every kind of work.',
-      };
+      return 'Create your account';
     case 'verify':
-      return { eyebrow: null, title: 'Check your email', body: null };
+      return 'Check your email';
     case 'forgot':
     case 'reset':
-      return { eyebrow: null, title: 'Reset your password', body: null };
+      return 'Reset your password';
     default:
-      return { eyebrow: null, title: 'Sign in', body: null };
+      return LOG_IN_LABEL;
   }
 }
 
@@ -143,7 +142,7 @@ function plainIntro(step: EmailAuthStep): string {
     case 'reset':
       return 'Reset your password';
     default:
-      return 'Sign in to continue';
+      return 'Log in to continue';
   }
 }
 
@@ -190,7 +189,7 @@ function SocialProviderButton({
       size="lg"
       leadingIcon
       data-auth-action="provider"
-      className={marketing ? undefined : 'w-full justify-start'}
+      className={marketing ? 'w-full' : 'w-full justify-start'}
     >
       {button.icon}
       {button.label}
@@ -251,7 +250,6 @@ function LoginForm({
   const busy = submitting || socialLoading !== null;
   const providersVisible =
     !emailPasswordAuthEnabled || showsProviderButtons(step);
-  const intro = marketingIntro(step);
   const providerButton = resolveProviderButton(signInUiConfig.providerId);
   const showProviderButton =
     signInUiConfig.signInEnabled && providerButton !== null;
@@ -329,179 +327,167 @@ function LoginForm({
     }
   };
 
-  return (
-    <AuthRouteSurface marketing={marketing}>
-      {/* Shared glyph theme; mask clears the center so the card floats on
-          clean background with the texture at the edges. */}
-      {marketing ? (
-        <>
-          <UnstoppableAuthAside />
-          <div className={marketingStyles.authThemeToggle}>
-            <ThemeToggle />
-          </div>
-        </>
-      ) : (
-        <>
-          <GlyphBackdrop
-            rows={44}
-            glyphClassName="fg-primary/7"
-            maskClassName="[mask-image:radial-gradient(ellipse_70%_60%_at_50%_50%,transparent_30%,black_80%)]"
-          />
-          <div className="absolute right-4 top-4">
-            <ThemeToggle />
-          </div>
-        </>
-      )}
-      <AuthRouteCard marketing={marketing}>
-        <div
-          className={`flex flex-col items-center gap-6 ${
-            marketing ? marketingStyles.authFormBody : ''
-          }`}
+  // The step's notices, providers and form, shared by both layouts.
+  const body = (
+    <>
+      <FinishSignOutNotice state={finishSignOut} />
+      <LoginNoticeLine
+        notice={notice}
+        step={step}
+        ownSourcesOffered={ownSourcesOffered}
+      />
+
+      {signUpRefused && step === 'signin' && (
+        <Notice
+          role="status"
+          className="w-full"
+          data-testid="login-sign-up-closed-notice"
         >
-          {marketing ? (
-            <div className={marketingStyles.authIntro}>
-              {intro.eyebrow !== null && <span>{intro.eyebrow}</span>}
-              <Heading level={1} variant="page">
-                {intro.title}
-              </Heading>
-              {intro.body !== null && <p>{intro.body}</p>}
-            </div>
-          ) : (
-            <>
-              <div className="flex items-center gap-2.5">
-                <BrandLogo size={36} className="fg-accent" />
-                <span className="font-mono text-xl font-semibold fg-accent">
-                  {brand.web.title || brand.displayName}
-                </span>
-              </div>
-              <p className="text-s fg-secondary">{plainIntro(step)}</p>
-            </>
-          )}
+          {SIGN_UP_CLOSED_ERROR}
+        </Notice>
+      )}
 
-          <FinishSignOutNotice state={finishSignOut} />
-          <LoginNoticeLine
-            notice={notice}
-            step={step}
-            ownSourcesOffered={ownSourcesOffered}
-          />
+      {noSignInMethod && (
+        // Fixed operator-facing state: nothing to sign in with
+        // (CAN-7959). Not an error report, so it records nothing.
+        <Notice
+          intent="attention"
+          role="status"
+          title="No login method is set up"
+          className="w-full"
+          data-testid="login-no-sign-in-method"
+        >
+          Ask your admin to set one up.
+        </Notice>
+      )}
 
-          {signUpRefused && step === 'signin' && (
-            <Notice
-              role="status"
-              className="w-full"
-              data-testid="login-sign-up-closed-notice"
-            >
-              {SIGN_UP_CLOSED_ERROR}
-            </Notice>
-          )}
-
-          {noSignInMethod && (
-            // Fixed operator-facing state: nothing to sign in with
-            // (CAN-7959). Not an error report, so it records nothing.
-            <Notice
-              intent="attention"
-              role="status"
-              title="No sign-in method is set up"
-              className="w-full"
-              data-testid="login-no-sign-in-method"
-            >
-              Ask your admin to set one up.
-            </Notice>
-          )}
-
-          {providersVisible && visibleProviderButtonCount > 0 && (
-            <div
-              data-testid="login-provider-options"
-              className="flex w-full flex-col gap-3"
-            >
-              {firstSocialProvider !== undefined && (
-                <SocialProviderButton
-                  provider={firstSocialProvider}
-                  onClick={() => void handleSocialSignIn(firstSocialProvider)}
-                  disabled={busy}
-                  marketing={marketing}
-                />
-              )}
-              {showOtherWaysDivider && (
-                <div
-                  data-testid="login-other-ways-divider"
-                  className="py-2 flex w-full items-center gap-3"
-                >
-                  <Divider aria-hidden className="flex-1" />
-                  <span className="text-xs fg-secondary">
-                    Other ways to sign in
-                  </span>
-                  <Divider aria-hidden className="flex-1" />
-                </div>
-              )}
-              {otherSocialProviders.map((provider) => (
-                <SocialProviderButton
-                  key={provider}
-                  provider={provider}
-                  onClick={() => void handleSocialSignIn(provider)}
-                  disabled={busy}
-                  marketing={marketing}
-                />
-              ))}
-              {showProviderButton && providerButton !== null && (
-                <Button
-                  type="button"
-                  data-testid={providerButton.testId}
-                  onClick={() => void handleProviderSignIn()}
-                  disabled={busy}
-                  variant="secondary"
-                  size="lg"
-                  leadingIcon
-                  data-auth-action="provider"
-                  className={marketing ? undefined : 'w-full justify-start'}
-                >
-                  {providerButton.icon}
-                  {providerButton.label}
-                </Button>
-              )}
-            </div>
-          )}
-
-          {emailPasswordAuthEnabled && (
-            <>
-              {providersVisible && visibleProviderButtonCount > 0 && (
-                <div className="flex w-full items-center gap-3">
-                  <Divider aria-hidden className="flex-1" />
-                  <span className="text-xs fg-secondary">Or</span>
-                  <Divider aria-hidden className="flex-1" />
-                </div>
-              )}
-              {/* Full width: the card centres its children, which would
-                  otherwise shrink the banner to its narrowest word. The
-                  card's gap spaces it. */}
-              <ErrorBanner
-                errorSource="login-form"
-                className="w-full"
-                error={error}
-              />
-              <EmailAuthPanel
-                step={step}
-                onStepChange={(next) => {
-                  setStep(next);
-                  setError(null);
-                }}
-                callbackURL={callbackURL}
-                disabled={socialLoading !== null}
-                onBusyChange={setSubmitting}
-                socialProviders={socialProviders}
-                inviteCode={inviteCode}
-                signUpOffered={signUpOffered}
-              />
-            </>
-          )}
-
-          {!emailPasswordAuthEnabled && (
-            <ErrorBanner
-              errorSource="login-form"
-              className="w-full"
-              error={error}
+      {providersVisible && visibleProviderButtonCount > 0 && (
+        <div
+          data-testid="login-provider-options"
+          className="flex w-full flex-col gap-4"
+        >
+          {firstSocialProvider !== undefined && (
+            <SocialProviderButton
+              provider={firstSocialProvider}
+              onClick={() => void handleSocialSignIn(firstSocialProvider)}
+              disabled={busy}
+              marketing={marketing}
             />
           )}
+          {showOtherWaysDivider && (
+            <div
+              data-testid="login-other-ways-divider"
+              className="py-2 flex w-full items-center gap-3"
+            >
+              <Divider aria-hidden className="flex-1" />
+              <span className="text-xs fg-secondary">Other ways to log in</span>
+              <Divider aria-hidden className="flex-1" />
+            </div>
+          )}
+          {otherSocialProviders.map((provider) => (
+            <SocialProviderButton
+              key={provider}
+              provider={provider}
+              onClick={() => void handleSocialSignIn(provider)}
+              disabled={busy}
+              marketing={marketing}
+            />
+          ))}
+          {showProviderButton && providerButton !== null && (
+            <Button
+              type="button"
+              data-testid={providerButton.testId}
+              onClick={() => void handleProviderSignIn()}
+              disabled={busy}
+              variant="secondary"
+              size="lg"
+              leadingIcon
+              data-auth-action="provider"
+              className={marketing ? 'w-full' : 'w-full justify-start'}
+            >
+              {providerButton.icon}
+              {providerButton.label}
+            </Button>
+          )}
+        </div>
+      )}
+
+      {emailPasswordAuthEnabled && (
+        <>
+          {providersVisible && visibleProviderButtonCount > 0 && (
+            <div className="flex w-full items-center gap-3">
+              <Divider aria-hidden className="flex-1" />
+              <span className="text-xs fg-secondary">Or</span>
+              <Divider aria-hidden className="flex-1" />
+            </div>
+          )}
+          {/* Full width: the card centres its children, which would
+              otherwise shrink the banner to its narrowest word. The
+              card's gap spaces it. */}
+          <ErrorBanner
+            errorSource="login-form"
+            className="w-full"
+            error={error}
+          />
+          <EmailAuthPanel
+            step={step}
+            onStepChange={(next) => {
+              setStep(next);
+              setError(null);
+            }}
+            callbackURL={callbackURL}
+            disabled={socialLoading !== null}
+            onBusyChange={setSubmitting}
+            socialProviders={socialProviders}
+            inviteCode={inviteCode}
+            signUpOffered={signUpOffered}
+          />
+        </>
+      )}
+
+      {!emailPasswordAuthEnabled && (
+        <ErrorBanner
+          errorSource="login-form"
+          className="w-full"
+          error={error}
+        />
+      )}
+    </>
+  );
+
+  if (marketing) {
+    // The marketing login screen (Daniil, 2026-12-02): the title alone and
+    // the form in one column centred on the viewport.
+    return (
+      <AuthFocusStage>
+        <AuthFocusTitle>{marketingTitle(step)}</AuthFocusTitle>
+        <AuthFocusBody>{body}</AuthFocusBody>
+      </AuthFocusStage>
+    );
+  }
+
+  return (
+    <AuthRouteSurface marketing={false}>
+      {/* Shared glyph theme; mask clears the center so the card floats on
+          clean background with the texture at the edges. */}
+      <GlyphBackdrop
+        rows={44}
+        glyphClassName="fg-primary/7"
+        maskClassName="[mask-image:radial-gradient(ellipse_70%_60%_at_50%_50%,transparent_30%,black_80%)]"
+      />
+      <div className="absolute right-4 top-4">
+        <ThemeToggle />
+      </div>
+      <AuthRouteCard marketing={false}>
+        <div className="flex flex-col items-center gap-6">
+          <div className="flex items-center gap-2.5">
+            <BrandLogo size={36} className="fg-accent" />
+            <span className="font-mono text-xl font-semibold fg-accent">
+              {brand.web.title || brand.displayName}
+            </span>
+          </div>
+          <p className="text-s fg-secondary">{plainIntro(step)}</p>
+          {body}
         </div>
       </AuthRouteCard>
     </AuthRouteSurface>

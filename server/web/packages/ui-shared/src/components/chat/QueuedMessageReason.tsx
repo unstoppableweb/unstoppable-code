@@ -3,6 +3,7 @@ import { REPLAY_BLOCK_CLASS } from '../../lib/replay-privacy';
 import { Stack } from '../../primitives/Stack';
 import type { QueuedMessageWaitingReason } from '@canopy/protocol/remote-control/shell';
 import { Tooltip } from '../../primitives/Tooltip';
+import { CHAT_META_TEXT_CLASS } from '../../primitives/control-button-shared';
 
 /**
  * Copy for each host-reported reason a queued message is waiting. Product
@@ -94,7 +95,7 @@ export type QueuedMessageReasonProps = {
 );
 
 /** The label and reason share one readable size and ink. */
-export const QUEUED_MESSAGE_LABEL_TEXT_CLASS = 'text-xs fg-secondary';
+export const QUEUED_MESSAGE_LABEL_TEXT_CLASS = CHAT_META_TEXT_CLASS;
 /** Compatibility for callers whose parent has not adopted the queued content group. */
 export const QUEUED_MESSAGE_LABEL_CLASS = `pb-1 ${QUEUED_MESSAGE_LABEL_TEXT_CLASS}`;
 
@@ -144,7 +145,7 @@ export const QueuedMessageReason = memo(function QueuedMessageReason(
           {/* Focusable, so a clipped name can be read by keyboard too. */}
           <span
             tabIndex={0}
-            className="line-clamp-2 min-w-0 text-xs fg-tertiary"
+            className={`line-clamp-2 min-w-0 ${CHAT_META_TEXT_CLASS}`}
             data-testid="queued-message-waiting-reason"
             data-waiting-reason={props.waitingReason}
           >
@@ -165,7 +166,7 @@ export const QueuedMessageReason = memo(function QueuedMessageReason(
       return (
         <Tooltip label={text} allowShrink>
           <span
-            className="min-w-0 truncate text-xs fg-tertiary"
+            className={`min-w-0 truncate ${CHAT_META_TEXT_CLASS}`}
             data-testid="queued-message-waiting-reason"
             data-waiting-reason={props.waitingReason}
           >

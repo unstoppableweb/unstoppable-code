@@ -5,14 +5,6 @@ import type {
 } from '@canopy/protocol/brand';
 import { parseGitHubRepositoryUrl } from '@canopy/protocol/settings/github-repository-url';
 
-/**
- * Label of the footer link the marketing chrome appends to the `Connect`
- * group when a brand declares `sourceRepository`. The footer keys links by
- * label, so `scripts/brand/load-brand.mjs` rejects a social link with this
- * label (its own `SOURCE_CODE_FOOTER_LABEL`); keep the two literals in sync.
- */
-export const SOURCE_CODE_FOOTER_LABEL = 'Source code';
-
 /** A brand view narrowed to one that declares a marketing surface. */
 export type MarketingSurfaceBrand = WebBrandRuntime & {
   web: WebBrandRuntime['web'] & { marketing: BrandWebMarketing };

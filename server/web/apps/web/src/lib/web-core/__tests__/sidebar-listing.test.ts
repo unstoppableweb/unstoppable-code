@@ -2,6 +2,8 @@
 // from `GET /api/cloud/workspaces` (CAN-6111): each field equal to the REST
 // listing's, nested cloud records passed through unchanged.
 jest.mock('@/lib/prisma', () => ({ prisma: {} }));
+// The default reads load the REST responders, whose auth helper is ESM.
+jest.mock('@/lib/session-user', () => ({}));
 
 import {
   CoreCloudRecordSchema,
@@ -12,9 +14,12 @@ import {
   CoreWorktreeSchema,
 } from '@canopy/protocol/canopy-core';
 import {
+  CloudOwnerOrganizationNotFoundError,
+  listWorkspaces,
   toChatSummary,
   type CloudWorkspaceSummary,
 } from '@/lib/cloud/cloud-service';
+import { prisma } from '@/lib/prisma';
 import { parseCloudWorktreeFirstMessageInput } from '@/lib/cloud/cloud-worktree-first-message';
 import type { CloudWorkspaceListing } from '@/lib/cloud/read-responses/workspaces';
 import { ACCOUNT_EVENTS_CURSOR_EPOCH } from '../account-event-cursor';
@@ -144,6 +149,9 @@ const listing: CloudWorkspaceListing = {
 
 const reads = (body: CloudWorkspaceListing): WebCoreWorkspaceReads => ({
   readListing: async () => body,
+  readWorkspace: async (_user, workspaceId) =>
+    body.workspaces.find(({ externalId }) => externalId === workspaceId) ??
+    null,
   listWorkspaces: async () => body.workspaces,
   getWorktree: async () => worktree,
 });
@@ -296,6 +304,70 @@ describe('the web core listings carry the REST sidebar fields', () => {
     );
     expect(CoreWorkspaceGetResultSchema.safeParse(got).success).toBe(true);
     expect(wire(got)).toEqual(listed);
+  });
+
+  it('core.workspace.get reads only its project, never the account listing (CAN-6924)', async () => {
+    const readListing = jest.fn(() => Promise.reject(new Error('listing')));
+    const [listed] = rows(
+      wire(await listWebCoreWorkspaces(session, {}, reads(listing))),
+      'items',
+    );
+    const got = await getWebCoreWorkspace(
+      session,
+      { workspaceId: REPO_PROJECT },
+      { ...reads(listing), readListing },
+    );
+    expect(wire(got)).toEqual(listed);
+    expect(readListing).not.toHaveBeenCalled();
+  });
+
+  it("core.workspace.get refuses a project the caller can't see, and one whose owner organization dropped them, as before (CAN-6924)", async () => {
+    // The keyed read's query is the listing's, narrowed to the project: an
+    // archived, purged, other account's or left organization's row is absent.
+    const findMany = jest.fn(() => Promise.resolve([]));
+    Object.assign(prisma, { cloudWorkspace: { findMany } });
+    await listWorkspaces(session.user.id);
+    await expect(
+      getWebCoreWorkspace(session, { workspaceId: REPO_PROJECT }),
+    ).rejects.toMatchObject({
+      payload: { kind: 'not_found', code: 'core.workspace.notFound' },
+    });
+    const [[listQuery], [getQuery]] = findMany.mock.calls as unknown as [
+      [{ where: object }],
+      [{ where: object }],
+    ];
+    expect(getQuery.where).toEqual({
+      ...listQuery.where,
+      externalId: REPO_PROJECT,
+    });
+    expect(listQuery.where).toMatchObject({
+      archivedAt: null,
+      purgedAt: null,
+      account: { userId: session.user.id },
+    });
+    // The column is a UUID: a malformed id is not found, never a query error.
+    await expect(
+      getWebCoreWorkspace(session, { workspaceId: 'not-a-uuid' }),
+    ).rejects.toMatchObject({
+      payload: { kind: 'not_found', code: 'core.workspace.notFound' },
+    });
+    expect(findMany).toHaveBeenCalledTimes(2);
+    await expect(
+      getWebCoreWorkspace(
+        session,
+        { workspaceId: REPO_PROJECT },
+        {
+          ...reads(listing),
+          readWorkspace: () =>
+            Promise.reject(new CloudOwnerOrganizationNotFoundError()),
+        },
+      ),
+    ).rejects.toMatchObject({
+      payload: {
+        kind: 'permission_denied',
+        details: { cloudCode: 'work_owner_not_member' },
+      },
+    });
   });
 
   it('core.worktree.list: every sidebar field equals the REST worktree row', async () => {

@@ -47,6 +47,7 @@ import {
   observeWebCoreCloudChatRunning,
   observeWebCoreCloudChatNotFound,
   observeWebCoreCloudChatSession,
+  observeWebCoreCloudChatFilesChanged,
   observeWebCoreCloudChatTurnSettled,
   holdWebCoreCloudChatConversation,
   latestWebCoreCloudChatConversation,
@@ -131,6 +132,8 @@ interface CloudConversationBindingsProps {
     chatId: string,
     turn: CloudChatSettledTurn,
   ) => void;
+  /** The running turn changed the chat's files, on its web core thread (CAN-6924). */
+  readonly onWebCoreFilesChanged?: (chatId: string) => void;
   /** A live answer's meter on the chat's web core thread (CAN-6509). */
   readonly onWebCoreMeter?: (chatId: string, meter: CloudChatMeter) => void;
   /** A newest-page read by the chat's web core thread (CAN-6509). */
@@ -248,6 +251,7 @@ function CloudConversationBinding({
   onTranscriptReplaced,
   onOpenError,
   onWebCoreTurnSettled,
+  onWebCoreFilesChanged,
   onWebCoreMeter,
   onWebCoreCompactionRead,
   onWebCoreRunning,
@@ -494,6 +498,19 @@ function CloudConversationBinding({
             onWebCoreTurnSettled(identity.localChatId, turn),
           ),
     [identity.localChatId, onWebCoreTurnSettled],
+  );
+  // The thread's mid-turn file changes refresh the chat's files (CAN-6924).
+  // shortcut: the files signal rides the chat's live stream, which closes when
+  // the chat pane is hidden, so an Explorer shown instead catches up at turn
+  // end; tie the stream to visible file consumers if that matters.
+  useEffect(
+    () =>
+      onWebCoreFilesChanged === undefined
+        ? undefined
+        : observeWebCoreCloudChatFilesChanged(identity.localChatId, () =>
+            onWebCoreFilesChanged(identity.localChatId),
+          ),
+    [identity.localChatId, onWebCoreFilesChanged],
   );
   // With the flag on, the thread's live meters and page reads feed the usage
   // meter, once per answer with REST's (CAN-6509); flag off no thread binds.

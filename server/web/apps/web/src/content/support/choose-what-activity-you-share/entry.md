@@ -24,7 +24,7 @@ Activity sharing decides which of your agent activity the desktop app uploads to
 
 The page has two sections:
 
-- **Cloud sync** shows the **Unstoppable Code Cloud** account the app is connected to. Use it to sign in, change account, or disconnect.
+- **Cloud sync** shows the **Unstoppable Code Cloud** account the app is connected to. Use it to log in, change account, or disconnect.
 - **Activity sharing** explains what sharing is for and how your data is protected, then lists one row for each kind of data.
 
 Unstoppable Code always counts how many messages you send, whatever you choose below. That count is not activity sharing.
@@ -69,7 +69,7 @@ The line under **Activity sharing** shows the sync status:
 
 - **Privacy enabled** means nothing is shared.
 - **Synced** with a time means the last upload worked.
-- **Sign in to sync** means you need to sign in before anything uploads. See [Sign in to your account](/support/accounts-and-billing/sign-in-to-your-account).
+- **Log in to sync** means you need to log in before anything uploads. See [Log in to your account](/support/accounts-and-billing/sign-in-to-your-account).
 - **Sync failed** means the last upload didn't go through.
 - **Sync paused** means shared activity hasn't reached your account in over 6 hours. It stays saved on your computer and uploads when the connection works again. The same status appears in the account menu. If it lasts, check your internet connection.
 

@@ -6,28 +6,67 @@ import {
   normalizeModelGatewayBaseUrl,
   type ModelGatewayModel,
 } from '../canopy-server';
-import { matchAiGatewayPreset } from './presets';
+import { resolveAiGatewayPreset, type AiGatewayKind } from './presets';
 
 /** Largest `/v1/models` body either probe reads; large catalogs exceed 1 MiB. */
 export const MODEL_GATEWAY_DISCOVERY_MAX_BYTES = 4 * 1024 * 1024;
 
 /**
- * Headers for `GET {baseUrl}/v1/models`, given the normalized base URL.
- * Anthropic-format endpoints require `anthropic-version`; OpenAI-format
- * gateways such as OpenRouter answer it with a truncated Anthropic page, so
- * it is omitted for them.
+ * The discovery request for a normalized base URL: `GET {base}/v1/models`
+ * with the key as both bearer and `x-api-key`, except IBM Bob, which lists
+ * models at `/v1/model/info` and refuses a request that also carries
+ * `Authorization`. Anthropic-format endpoints require `anthropic-version`;
+ * OpenAI-format gateways such as OpenRouter answer it with a truncated
+ * Anthropic page, so it is omitted for them. `requestBaseUrl` is where the
+ * request goes when it differs from the configured URL (an e2e mock); the
+ * headers are still chosen by `baseUrl` and `kind`.
  */
-export function gatewayDiscoveryHeaders(
+export function gatewayDiscoveryRequest(
   baseUrl: string,
   apiKey: string,
-): Record<string, string> {
+  options: {
+    /** The saved or chosen gateway kind; a custom Bob URL needs it. */
+    readonly kind?: AiGatewayKind | null;
+    readonly requestBaseUrl?: string;
+    readonly userAgent?: string;
+  } = {},
+): { readonly url: string; readonly headers: Record<string, string> } {
+  const root = (options.requestBaseUrl ?? baseUrl).replace(/\/+$/, '');
+  const format = resolveAiGatewayPreset(baseUrl, options.kind)?.discoveryFormat;
+  if (format === 'ibm-bob')
+    return {
+      url: `${root}/v1/model/info`,
+      headers: {
+        'x-api-key': apiKey,
+        accept: 'application/json',
+        ...(options.userAgent ? { 'user-agent': options.userAgent } : {}),
+      },
+    };
   const headers: Record<string, string> = {
     authorization: `Bearer ${apiKey}`,
     'x-api-key': apiKey,
   };
-  if (matchAiGatewayPreset(baseUrl)?.discoveryFormat !== 'openai')
-    headers['anthropic-version'] = '2023-06-01';
-  return headers;
+  if (format !== 'openai') headers['anthropic-version'] = '2023-06-01';
+  return { url: `${root}/v1/models`, headers };
+}
+
+/**
+ * How a non-2xx discovery answer reads. A gateway's network edge refusing
+ * the request with an HTML page (IBM Bob's Cloudflare) never checked the
+ * key, so it is unreachable rather than unauthorized.
+ */
+export function gatewayDiscoveryFailureStatus(
+  baseUrl: string,
+  kind: AiGatewayKind | null | undefined,
+  status: number,
+  contentType: string | null,
+): 'unauthorized' | 'unreachable' {
+  if (
+    resolveAiGatewayPreset(baseUrl, kind)?.discoveryFormat === 'ibm-bob' &&
+    contentType?.toLowerCase().includes('text/html') === true
+  )
+    return 'unreachable';
+  return status === 401 || status === 403 ? 'unauthorized' : 'unreachable';
 }
 
 export const discoveredGatewayModelSchema = z.strictObject({
@@ -153,11 +192,19 @@ export function parseGatewayModelList(
   return models;
 }
 
+export interface GatewayModelSuggestionOptions {
+  /** The gateway's base URL; a preset can narrow what its models declare. */
+  readonly baseUrl?: string | null;
+  /** The saved or chosen gateway kind, which outranks the URL. */
+  readonly kind?: AiGatewayKind | null;
+}
+
 /** Preserve a configured model's ID and overrides when rediscovered. */
 export function suggestGatewayModel(
   discovered: DiscoveredGatewayModel,
   existing: readonly ModelGatewayModel[],
   ownerId: string,
+  options: GatewayModelSuggestionOptions = {},
 ): ModelGatewayModel {
   const configured = existing.find(
     (model) => model.gatewayId === discovered.id,
@@ -168,6 +215,7 @@ export function suggestGatewayModel(
     new Set(existing.map((model) => model.id)),
     new Set(existing.map((model) => model.label.toLowerCase())),
     ownerId,
+    options,
   );
 }
 
@@ -180,6 +228,7 @@ export function suggestNewGatewayModels(
   discovered: readonly DiscoveredGatewayModel[],
   existing: readonly ModelGatewayModel[],
   ownerId: string,
+  options: GatewayModelSuggestionOptions = {},
 ): ModelGatewayModel[] {
   const configured = new Set(existing.map((model) => model.gatewayId));
   const ids = new Set(existing.map((model) => model.id));
@@ -187,7 +236,13 @@ export function suggestNewGatewayModels(
   const suggestions: ModelGatewayModel[] = [];
   for (const model of discovered) {
     if (configured.has(model.id)) continue;
-    const suggestion = suggestNewGatewayModel(model, ids, labels, ownerId);
+    const suggestion = suggestNewGatewayModel(
+      model,
+      ids,
+      labels,
+      ownerId,
+      options,
+    );
     ids.add(suggestion.id);
     labels.add(suggestion.label.toLowerCase());
     suggestions.push(suggestion);
@@ -200,6 +255,7 @@ function suggestNewGatewayModel(
   ids: ReadonlySet<string>,
   labels: ReadonlySet<string>,
   ownerId: string,
+  options: GatewayModelSuggestionOptions,
 ): ModelGatewayModel {
   const slug =
     discovered.label
@@ -223,8 +279,14 @@ function suggestNewGatewayModel(
         MODEL_GATEWAY_MAX_LABEL_LENGTH - ending.length,
       ) + ending;
   }
+  const bob =
+    resolveAiGatewayPreset(options.baseUrl, options.kind)?.inferenceAdapter ===
+    'ibm-bob';
+  // Bob's aliases name no vendor, so none is inferred from an alias name.
   const harness =
-    discovered.anthropic || /claude/i.test(discovered.id) ? 'claude' : 'codex';
+    !bob && (discovered.anthropic || /claude/i.test(discovered.id))
+      ? 'claude'
+      : 'codex';
   return {
     id,
     gatewayId: discovered.id,
@@ -236,8 +298,11 @@ function suggestNewGatewayModel(
       discovered.contextWindow > 0
         ? discovered.contextWindow
         : 200_000,
-    supportedThinkingLevels:
-      harness === 'claude'
+    // The IBM Bob adapter sends no reasoning control, and Bob's aliases name
+    // no vendor, so nothing beyond off is offered for them.
+    supportedThinkingLevels: bob
+      ? ['off']
+      : harness === 'claude'
         ? ['off', 'low', 'medium', 'high']
         : ['off', 'low', 'medium', 'high', 'xhigh'],
     toolSchemaProfile: 'standard',

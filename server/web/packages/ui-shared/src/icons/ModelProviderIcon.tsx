@@ -19,6 +19,7 @@ import {
 import { ClaudeLogo } from './ClaudeLogo';
 import { CodexLogo } from './CodexLogo';
 import { CursorLogo } from './CursorLogo';
+import { IbmBobLogo } from './IbmBobLogo';
 import { LiteLLMLogo } from './LiteLLMLogo';
 import { OllamaLogo } from './OllamaLogo';
 import { RequestyLogo } from './RequestyLogo';
@@ -136,6 +137,9 @@ export function ModelProviderIcon({
       return <RequestyLogo {...svgProps} />;
     case 'litellm':
       return <LiteLLMLogo {...svgProps} />;
+    // IBM's own icon for Bob, from bob.ibm.com.
+    case 'ibm-bob':
+      return <IbmBobLogo {...svgProps} />;
     default:
       return (
         <svg

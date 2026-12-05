@@ -1,5 +1,6 @@
 import type { JSX } from 'react';
 import { InfoIcon } from '../../icons/AppIcons';
+import { CHAT_META_TEXT_CLASS } from '../../primitives/control-button-shared';
 
 /**
  * A message from the app itself in a transcript (an error, an interruption,
@@ -13,7 +14,7 @@ export function ChatAppNote({ text }: { text: string }): JSX.Element {
   return (
     <div
       data-testid="chat-app-note"
-      className="flex items-start gap-2 py-1 text-s fg-secondary"
+      className={`flex items-start gap-2 py-1 ${CHAT_META_TEXT_CLASS}`}
     >
       <span
         className="flex h-5 flex-shrink-0 items-center [&_svg]:size-3.5"

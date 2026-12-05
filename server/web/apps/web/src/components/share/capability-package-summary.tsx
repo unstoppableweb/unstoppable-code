@@ -101,7 +101,7 @@ export function CapabilityPackageSummarySection({
     if (entity === 'skill' || entity === 'collection') return <></>;
     return (
       <div className="pt-6 empty:hidden">
-        <Surface variant="card">
+        <Surface variant="base" corner="16">
           <p
             data-testid="pipeline-share-definition-only-warning"
             role="note"

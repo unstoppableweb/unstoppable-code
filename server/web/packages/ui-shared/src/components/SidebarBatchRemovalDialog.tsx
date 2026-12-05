@@ -419,7 +419,7 @@ function BatchResultRow({
       : undefined;
 
   return (
-    <Surface as="li" variant="group" size="small" data-testid={`${testId}-row`}>
+    <Surface as="li" variant="subtle" corner="8" data-testid={`${testId}-row`}>
       <div
         className="flex flex-col gap-1.5 px-3 py-2.5"
         data-row-key={row.key}

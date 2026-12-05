@@ -222,7 +222,7 @@ function GuestChatEntryContent({
               if (event.button === 1) handleSignIn();
             }}
           >
-            Sign in
+            Log in
           </Button>
         </div>
       )}

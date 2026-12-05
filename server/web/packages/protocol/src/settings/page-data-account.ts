@@ -1,6 +1,7 @@
 import {
   personalAiGatewayConfigSchema,
   personalAiGatewayUseInCloudChatsSchema,
+  personalAiGatewayKindSchema,
 } from '../model-gateway';
 import { CoreIntegrationProviderKeyListResultSchema } from '../canopy-core/core/integration/provider-key';
 import { z } from 'zod';
@@ -217,9 +218,14 @@ export const accountDelegationPageDataSchema = z.looseObject({
 });
 
 /**
- * `/account/integrations` → GitHub for cloud work and Slack. Both section
- * flags are optional for version skew: a missing `githubCloud` means on (the
- * page only had GitHub before CAN-7606), a missing `slack` means off.
+ * `/account/integrations` (Connections) → GitHub for cloud work and the
+ * messaging apps. Every section flag is optional for version skew: a missing
+ * `githubCloud` means on (the page only had GitHub before CAN-7606), a
+ * missing `slack` means off. `messagingChannels` (CAN-9004) lists the
+ * messaging channels offered to this person; a missing list means Slack
+ * alone where `slack` is on. Channel ids this build doesn't know are kept
+ * as strings here and dropped by the page, so a newer server can add one.
+ * `slack` stays set beside it for older clients.
  */
 export const accountIntegrationsPageDataSchema = z.looseObject({
   kind: z.literal('account.integrations'),
@@ -227,6 +233,7 @@ export const accountIntegrationsPageDataSchema = z.looseObject({
     userId: z.string().min(1),
     githubCloud: z.boolean().optional(),
     slack: z.boolean().optional(),
+    messagingChannels: z.array(z.string()).optional(),
   }),
 });
 
@@ -337,6 +344,7 @@ export const accountAiGatewayPageDataSchema = z.looseObject({
     organizationId: z.uuid(),
     gateway: personalAiGatewayConfigSchema.nullable(),
     useInCloudChats: personalAiGatewayUseInCloudChatsSchema,
+    gatewayKind: personalAiGatewayKindSchema,
   }),
 });
 export type AccountAiGatewayPageData = z.infer<

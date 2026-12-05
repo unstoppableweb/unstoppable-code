@@ -71,6 +71,9 @@ export interface WorkCardProps {
   readonly unread?: boolean;
   /** Opens the work. Omit where the host can't open it; no button shows. */
   readonly onOpen?: () => void;
+  /** The button's label: "Open" by default; a host passes "View" when the
+   * button scrolls to the work's reply in this chat instead of opening it. */
+  readonly openLabel?: string;
   readonly testId?: string;
 }
 
@@ -88,12 +91,16 @@ export function WorkCard({
   rows = [],
   unread = false,
   onOpen,
+  openLabel = 'Open',
   testId = 'work-card',
 }: WorkCardProps): JSX.Element {
   return (
-    <div className="pt-1">
+    // `data-work-card-item` lets the host join back-to-back cards into one
+    // stack (desktop: the work card stack rules in globals.css).
+    <div className="pt-1" data-work-card-item="">
       <Surface
-        variant="card"
+        variant="base"
+        corner="16"
         padding="compact"
         data-testid={testId}
         data-work-card-status={status}
@@ -143,7 +150,7 @@ export function WorkCard({
               data-testid={`${testId}-open`}
               onClick={onOpen}
             >
-              Open
+              {openLabel}
             </Button>
           ) : null}
         </div>

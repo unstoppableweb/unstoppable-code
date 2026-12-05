@@ -1,4 +1,8 @@
-import { gatewayDisplayNameSchema } from '@canopy/protocol/model-gateway';
+import {
+  gatewayDisplayNameSchema,
+  gatewayKindSchema,
+} from '@canopy/protocol/model-gateway';
+import { parseAiGatewayKind } from '@canopy/protocol/model-gateway/presets';
 import {
   AI_GATEWAY_MODEL_CATALOG_MAX_MODELS,
   AI_GATEWAY_THINKING_LEVELS,
@@ -100,6 +104,8 @@ export const organizationSettingsUpdateInputSchema = z.strictObject({
   modelGatewayDisplayName: gatewayDisplayNameSchema.optional(),
   expectedModelGatewayRevision: z.string().max(128).optional(),
   modelGatewayBaseUrl: modelGatewayBaseUrlSchema,
+  /** The preset a custom URL belongs to, such as a self-hosted IBM Bob. */
+  modelGatewayKind: gatewayKindSchema.nullable().optional(),
   modelGatewayModels: modelGatewayModelsSchema.optional(),
   modelGatewayEnforced: z.boolean().optional(),
   modelGatewayPromptCachePassthrough: z.boolean().optional(),
@@ -124,6 +130,7 @@ export const organizationSettingsUpdateOutputSchema = z.strictObject({
   modelGatewayDisplayName: z.string().nullable(),
   modelGatewayRevision: z.string().optional(),
   modelGatewayBaseUrl: z.string().nullable(),
+  modelGatewayKind: gatewayKindSchema.nullable(),
   modelGatewayModels: z.array(modelGatewayModelSchema),
   modelGatewayEnforced: z.boolean(),
   modelGatewayPromptCachePassthrough: z.boolean(),
@@ -212,6 +219,7 @@ export function organizationSettingsServicePatch(
     modelGatewayDisplayName: input.modelGatewayDisplayName,
     expectedModelGatewayRevision: input.expectedModelGatewayRevision,
     modelGatewayBaseUrl,
+    modelGatewayKind: input.modelGatewayKind,
     modelGatewayModels: canonicalModelGatewayModels(input.modelGatewayModels),
     modelGatewayEnforced: input.modelGatewayEnforced,
     modelGatewayPromptCachePassthrough:
@@ -236,6 +244,7 @@ export function organizationSettingsUpdateOutput(
     modelGatewayDisplayName: config.modelGatewayDisplayName ?? null,
     modelGatewayRevision: config.modelGatewayRevision,
     modelGatewayBaseUrl: config.modelGatewayBaseUrl,
+    modelGatewayKind: parseAiGatewayKind(config.modelGatewayKind),
     modelGatewayModels: config.modelGatewayModels,
     modelGatewayEnforced: config.modelGatewayEnforced,
     modelGatewayPromptCachePassthrough:

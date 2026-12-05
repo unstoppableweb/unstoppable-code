@@ -10,16 +10,7 @@ export function readField(value: unknown, field: string): unknown {
 }
 
 /**
- * An error's name and string `code`, for a log line. Never the message: a
- * Prisma message can quote the failed call's arguments.
+ * An error's name and string `code`, for a log line. The channel core owns
+ * it now (CAN-9039), so every channel logs the same fields.
  */
-export function errorLogFields(error: unknown): {
-  errorName?: string;
-  errorCode?: string;
-} {
-  const code = readField(error, 'code');
-  return {
-    ...(error instanceof Error ? { errorName: error.name } : {}),
-    ...(typeof code === 'string' ? { errorCode: code } : {}),
-  };
-}
+export { errorLogFields } from '@/lib/messaging-channels/core/log-fields';

@@ -19,7 +19,7 @@ function MarketplaceSourceAddPluginPreview({
   readonly plugin: MarketplaceSourceAddPlugin;
 }): JSX.Element {
   return (
-    <Surface variant="outline" size="small">
+    <Surface variant="outline" corner="8">
       <div className="px-3 py-2">
         <p className={`text-s font-medium fg-primary ${REPLAY_BLOCK_CLASS}`}>
           {plugin.name}

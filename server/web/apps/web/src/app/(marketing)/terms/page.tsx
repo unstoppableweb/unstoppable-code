@@ -9,7 +9,6 @@ import { getRequestOrigin } from '@/lib/request-origin';
 import { buildBrandMetadata } from '@/lib/metadata';
 import { resolveMarketingChromeFlags } from '@/lib/marketing-chrome-flags';
 import { UnstoppableMarketingShell } from '@/components/unstoppable-marketing-shell';
-import marketingStyles from '@/components/unstoppable-marketing-pages.module.css';
 import { hasMarketingSurface } from '@/lib/marketing-surface';
 import { RouteJsonLd } from '@/components/seo/json-ld';
 import { buildWebPageJsonLd } from '@/lib/seo/structured-data';
@@ -56,11 +55,13 @@ export default async function TermsPage(): Promise<JSX.Element> {
       <UnstoppableMarketingShell
         autoActivateSignups={autoActivateSignups}
         pendingSession={pendingSession}
+        surface="depth"
       >
         {structuredData}
-        <div className={marketingStyles.legalContent}>
-          <TermsContent contactEmail={brand.web.legalEmail ?? null} />
-        </div>
+        <TermsContent
+          contactEmail={brand.web.legalEmail ?? null}
+          layout="landing"
+        />
       </UnstoppableMarketingShell>
     );
   }

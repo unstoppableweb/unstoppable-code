@@ -138,7 +138,7 @@ export function CopilotConnectionRow({
           });
           failCheck({
             error:
-              'Copilot sign-in changed. Reconnect the account you want to use.',
+              'Copilot login changed. Reconnect the account you want to use.',
           });
         } else {
           passCheck();
@@ -394,7 +394,7 @@ export function CopilotConnectionRow({
           <Surface
             as="span"
             variant="outline"
-            size="small"
+            corner="8"
             replay="block"
             data-testid="copilot-device-code"
             aria-label={`Device code ${status.userCode}`}

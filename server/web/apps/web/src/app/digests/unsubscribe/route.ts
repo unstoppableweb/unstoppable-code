@@ -192,7 +192,7 @@ function confirmationPage(token: string, head: string): string {
   <body style="font-family: system-ui, sans-serif; max-width: 32rem; margin: 4rem auto; padding: 0 1rem;">
     <h1 style="font-size: 1.25rem;">Stop sending this digest?</h1>
     <p>You will no longer receive work digests at this cadence. You can turn them back on any time in your notification settings.</p>
-    <p style="color: #555;">If this digest belongs to an organization, turning it off applies to every admin, and you will be asked to sign in first.</p>
+    <p style="color: #555;">If this digest belongs to an organization, turning it off applies to every admin, and you will be asked to log in first.</p>
     <form method="post" action="?confirm=1">
       <input type="hidden" name="token" value="${safeToken}" />
       <button type="submit" style="padding: 0.6rem 1.1rem; font-size: 1rem; cursor: pointer;">
@@ -267,10 +267,10 @@ async function unsubscribe(request: NextRequest): Promise<Response> {
       // see it.
       return page(
         authorization === 'unauthenticated' ? 401 : 403,
-        'Sign in to change this digest',
+        'Log in to change this digest',
         `<h1 style="font-size: 1.25rem;">This unsubscribes the whole organization</h1>
     <p>Work digests for an organization are a shared setting, so turning this cadence off stops the digest for every admin — not just for you.</p>
-    <p>Sign in as an organization admin to make that change from your <a href="/account/notifications">notification settings</a>.</p>`,
+    <p>Log in as an organization admin to make that change from your <a href="/account/notifications">notification settings</a>.</p>`,
         await marketingTagsHead(request),
       );
     }

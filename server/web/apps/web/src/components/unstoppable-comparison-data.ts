@@ -214,7 +214,7 @@ export const WORK_COMPARISON_ROWS: readonly ComparisonRow[] = [
  * credits (CAN-4770).
  */
 const COST_ANSWER =
-  'Every app feature is free when you sign in, with no subscription required. Bring your own Claude or ChatGPT subscription to run agents on a plan you already have, or buy AI credits whenever you need them.';
+  'Every app feature is free when you log in, with no subscription required. Bring your own Claude or ChatGPT subscription to run agents on a plan you already have, or buy AI credits whenever you need them.';
 
 /**
  * FAQ copy, parameterized on the hosting brand's product name (CLAUDE.md

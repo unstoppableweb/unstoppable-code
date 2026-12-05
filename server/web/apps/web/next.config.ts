@@ -8,6 +8,10 @@ import removedBlogRedirects from './src/lib/blog/removed-blog-redirects.json';
 import { version as canopyVersion } from '../../package.json';
 import { marketplaceRedirects } from './src/lib/marketplace/marketplace-redirects';
 import { retiredBillingRedirects } from './src/lib/retired-billing-redirects';
+import { storeShortLinkRedirects } from './src/lib/mobile/store-short-links';
+// The prepared brand packs (`pnpm run brand:prepare`), the module the
+// `@canopy/brand/web` alias names; aliases don't exist yet at config time.
+import { WEB_BRANDS } from '../../.cache/brand/web-brands';
 import { MAX_PROXY_REQUEST_BODY_BYTES } from './src/lib/pipelines/pipeline-size-limits';
 import { INTER_ITALIC_ASSET } from './src/lib/inter-italic-asset';
 import { INTER_NORMAL_LATIN_ASSET } from './src/lib/inter-normal-latin-asset';
@@ -262,6 +266,10 @@ const nextConfig: NextConfig = {
       // Config redirects run BEFORE `proxy()`, so these win over the
       // storefront fallback on the apex.
       ...retiredBillingRedirects(),
+      // The download page's QR codes carry `/ios` and `/android` (Daniil,
+      // 2026-12-02: "short links"): each brand's store listings from its
+      // brand pack, on that brand's marketing hosts only.
+      ...storeShortLinkRedirects(WEB_BRANDS),
       // Organization billing moved from its own top-level route to a Settings
       // subtab. The old page is deleted, so without this entry the path 404s.
       //

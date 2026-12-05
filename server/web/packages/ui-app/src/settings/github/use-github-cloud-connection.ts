@@ -85,7 +85,7 @@ import {
 
 export const GITHUB_CLOUD_LINK_FAILED_COPY = "Couldn't link GitHub. Try again.";
 export const GITHUB_CLOUD_LINKED_ELSEWHERE_COPY =
-  'This GitHub account is already linked to another account. Sign in with that account, or link a different GitHub account.';
+  'This GitHub account is already linked to another account. Log in with that account, or link a different GitHub account.';
 export const GITHUB_CLOUD_SETUP_FAILED_COPY =
   "Couldn't finish GitHub setup. Try again.";
 export const GITHUB_CLOUD_REQUESTED_COPY =

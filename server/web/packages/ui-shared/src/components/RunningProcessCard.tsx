@@ -47,7 +47,7 @@ export function RunningProcessCard({
   return (
     <div
       className={surfaceClassName({
-        variant: 'group',
+        variant: 'subtle',
         className: 'flex flex-col gap-1.5 p-2 text-xs',
       })}
       data-testid={dataTestId}

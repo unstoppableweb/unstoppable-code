@@ -58,8 +58,8 @@ export function LedgerCloseIntentPrompt({
   return (
     <Surface
       data-testid={testId}
-      variant="group"
-      size="small"
+      variant="subtle"
+      corner="8"
       padding="compact"
       gap="inline"
     >

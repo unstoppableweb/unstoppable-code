@@ -134,7 +134,7 @@ function PlanPreview({ text }: { readonly text: string }): JSX.Element {
   }, [expanded, text]);
   return (
     <div className="flex min-w-0 flex-col items-start gap-1">
-      <Surface variant="group" size="small" className="w-full overflow-hidden">
+      <Surface variant="subtle" corner="8" className="w-full overflow-hidden">
         <div
           ref={bodyRef}
           data-testid="feed-needs-you-plan-text"

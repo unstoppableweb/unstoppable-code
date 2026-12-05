@@ -4,7 +4,8 @@ import type {
   SlackLinkStartRefusal,
 } from './slack-settings-host';
 
-// Copy for Account → Integrations → Slack (CAN-7606). Every message about a
+// Copy for Slack's rows in Settings → Connections → Messaging apps
+// (CAN-7606, CAN-9004). Every message about a
 // failure is fixed local copy keyed by a typed reason, never response text.
 
 /** The Slack app's handle, as people type it in Slack (CAN-7607 owns it). */
@@ -22,24 +23,23 @@ export const SLACK_UNAVAILABLE_TEXT =
 export const SLACK_NOT_OFFERED_NEXT_STEP_TEXT =
   'You can still give your agents work by starting a task here.';
 
-export function slackCardSubtitle(): string {
-  return `Link your Slack account so your mentions of ${SLACK_MENTION} start work on your computer.`;
+/** Slack's Not connected row with no link yet: what connecting does. */
+export function slackConnectRowText(thisComputer: boolean): string {
+  return `Mention ${SLACK_MENTION} to start work on ${thisComputer ? 'this computer' : 'your computer'}`;
 }
 
-/**
- * The section's one explanation once a workspace is linked: what a mention
- * does and whose mentions count. It is said here once, so the rows under it
- * only name a workspace and its computer (Daniil, 2026-11-26).
- */
-export function slackLinkedCardSubtitle(): string {
-  return `Mention ${SLACK_MENTION} in Slack to start work on your computer. Only your own posts reach it.`;
-}
+/** Slack's Not connected row once a workspace is linked. */
+export const SLACK_ANOTHER_WORKSPACE_TITLE = 'Another Slack workspace';
+export const SLACK_ANOTHER_WORKSPACE_TEXT =
+  "Add a workspace you're a member of";
 
-/**
- * The row that links one more workspace, under the linked ones. Where a
- * computer is picked first, the row opens that form instead.
- */
-export const SLACK_CONNECT_ANOTHER_LABEL = 'Connect another workspace';
+/** The Connect dialog's title. */
+export const SLACK_CONNECT_DIALOG_TITLE = 'Connect Slack';
+
+/** A linked workspace's row title. */
+export function slackLinkTitle(workspace: string): string {
+  return `${workspace} · ${SLACK_CARD_TITLE}`;
+}
 
 /** The button that opens the Add to Slack page. */
 export const SLACK_ADD_TO_SLACK_LABEL = 'Add to Slack';
@@ -70,7 +70,7 @@ export const SLACK_ADD_FIRST_LINK_LABEL = 'Add it to Slack first.';
 
 /**
  * Read to assistive technology when a new link lands. Sighted people see the
- * header's dot turn green and the new row instead.
+ * new row in the Connected list instead.
  */
 export const SLACK_CONNECTED_ANNOUNCEMENT = 'Slack is connected.';
 
@@ -138,14 +138,6 @@ export function slackMovedElsewhereText(
   return `Mentions now start work on ${computerName}. If it isn't listening for Slack yet, open ${appName} on it and select Turn on.`;
 }
 
-/**
- * A paused link. Pause and Resume live on External agents, beside the
- * connection's computer and access, so the Slack section only says where.
- */
-export function slackPausedLinkText(externalAgentsLabel: string): string {
-  return `Paused. Resume it under ${externalAgentsLabel}.`;
-}
-
 export function slackAttentionText(
   reason: SlackLinkAttentionReason | null,
   appName: string,
@@ -166,22 +158,37 @@ export function slackAttentionText(
   }
 }
 
-/** A linked computer's own row, on desktop, while it isn't listening. */
-export const SLACK_THIS_COMPUTER_NOT_LISTENING_TEXT =
-  "This computer isn't listening for Slack mentions.";
-
-/** Turning listening on or off on this desktop didn't save. */
-export const SLACK_LISTEN_SAVE_FAILED_TEXT =
-  "Couldn't change Slack mentions on this computer. Try again.";
-
-/** Web, no computer paired for agents yet. */
-export const SLACK_NO_COMPUTER_TITLE = 'No computer set up for agents yet';
-
-export function slackNoComputerText(
+/**
+ * A row's one line when it already offers the button that fixes it (the
+ * design review, 2026-12-03: one line of state, the button says what to
+ * do): the first sentence of {@link slackAttentionText} or of the offline
+ * text, without the instructions the button stands for.
+ */
+export function slackShortStateText(
+  state:
+    | { readonly kind: 'offline'; readonly computerName: string }
+    | {
+        readonly kind: 'attention';
+        readonly reason: SlackLinkAttentionReason | null;
+      },
   appName: string,
-  externalAgentsLabel: string,
 ): string {
-  return `Install ${appName} on the computer Slack should reach, sign in, and click Connect Slack there. Already installed? Pair it under ${externalAgentsLabel}.`;
+  if (state.kind === 'offline')
+    return `${state.computerName} is offline, so your mentions can't start work`;
+  switch (state.reason) {
+    case 'not_installed':
+      return `${appName} is no longer in this Slack workspace`;
+    case 'desktop_unpaired':
+      return 'Its computer is no longer paired for agents';
+    case 'account_inactive':
+      return "Your account can't take Slack requests right now";
+    case 'not_enabled':
+      return SLACK_UNAVAILABLE_TEXT;
+    case 'connection_invalid':
+    case 'client_disabled':
+    case null:
+      return 'This connection stopped working';
+  }
 }
 
 /**
@@ -220,13 +227,13 @@ export function slackCallbackOutcomeText(
 ): string {
   switch (outcome) {
     case 'cancelled':
-      return 'Slack sign-in was cancelled.';
+      return 'Slack login was cancelled.';
     case 'not_installed':
       return `Add ${appName} to your Slack workspace first. A Slack admin may need to approve it. Then connect again.`;
     case 'failed':
       return "Couldn't connect Slack. Try again.";
     case 'expired':
-      return 'The Slack sign-in took too long. Try again.';
+      return 'The Slack login took too long. Try again.';
     case 'unavailable':
       return SLACK_UNAVAILABLE_TEXT;
     case 'forwarded_workspace':
@@ -251,7 +258,7 @@ export function slackStartRefusalText(
     case 'too_many_attempts':
       return 'Too many unfinished Slack connections. Wait a few minutes and try again.';
     case 'failed':
-      return "Couldn't start Slack sign-in. Try again.";
+      return "Couldn't start Slack login. Try again.";
   }
 }
 
@@ -264,7 +271,7 @@ export function slackConnectRefusalText(
     case 'not_enabled':
       return SLACK_UNAVAILABLE_TEXT;
     case 'signed_out':
-      return `Sign in to ${appName} to connect Slack.`;
+      return `Log in to ${appName} to connect Slack.`;
     case 'identity_changed':
       return 'Your account changed while connecting. Try again.';
     case 'personal_account_required':
@@ -280,7 +287,7 @@ export function slackConnectRefusalText(
     case 'hosted_capacity':
       return 'Pairing is busy right now. Try again in a few minutes.';
     case 'forbidden':
-      return "This computer isn't signed in to this account. Sign in again, then try again.";
+      return "This computer isn't signed in to this account. Log in again, then try again.";
     case 'denied':
       return 'Pairing was declined on this computer.';
     case 'offline':
@@ -295,7 +302,7 @@ export function slackConnectRefusalText(
     case 'too_many_attempts':
       return 'Too many unfinished Slack connections. Wait a few minutes and try again.';
     case 'rate_limited':
-      return "Couldn't check this computer's sign-in right now. Wait a minute and try again.";
+      return "Couldn't check this computer's login right now. Wait a minute and try again.";
     case 'browser_failed':
       return "Couldn't open your browser. Try again.";
   }
@@ -308,4 +315,4 @@ export const SLACK_CONNECT_UNFINISHED_TITLE = "Connecting didn't finish.";
  * lands. It is the row's one line of state, not a notice.
  */
 export const SLACK_CONTINUE_IN_BROWSER_TEXT =
-  'Finish signing in with Slack in your browser.';
+  'Finish logging in with Slack in your browser.';

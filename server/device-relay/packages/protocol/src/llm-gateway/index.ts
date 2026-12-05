@@ -4,6 +4,7 @@ import type {
   AiGatewayToolSchemaProfile,
 } from '../ai-gateway-models';
 import type { ThinkingLevel } from '../thinking/index';
+import type { AiGatewayKind } from '../model-gateway/presets';
 
 /** Presentation context only; the upstream failure remains an HTTP 400. */
 export const CLAUDE_AI_CREDITS_FALLBACK_ERROR_CODE =
@@ -39,6 +40,8 @@ export interface GatewayModelConfig {
   origin?: 'hosted' | 'org-gateway';
   /** Present only for direct org-gateway routes. Never contains credentials. */
   baseUrl?: string;
+  /** Org-gateway routes only: the preset a custom URL belongs to. */
+  gatewayKind?: AiGatewayKind;
   organizationId?: string;
   promptCachePassthrough?: boolean;
 }

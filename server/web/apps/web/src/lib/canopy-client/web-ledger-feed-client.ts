@@ -94,7 +94,7 @@ async function failureFor(
     return {
       status: 'error',
       reason: 'FORBIDDEN',
-      message: 'Sign in again to see the Feed.',
+      message: 'Log in again to see the Feed.',
     };
   }
   return UNREADABLE;

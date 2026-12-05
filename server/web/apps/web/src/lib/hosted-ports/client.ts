@@ -13,5 +13,11 @@ export type ClientPorts = {
      * after a full navigation. Best effort; may throw, so callers wrap it.
      */
     trackDownloadAcrossNavigation: () => void;
+    /**
+     * Reports a desktop installer download that starts in place: the link
+     * answers with the file, so this document stays open. Best effort; may
+     * throw, so callers wrap it.
+     */
+    trackDownloadInPlace: () => void;
   };
 };

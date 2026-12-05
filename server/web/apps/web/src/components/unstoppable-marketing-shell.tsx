@@ -68,26 +68,42 @@ export function UnstoppableMarketingShell({
   autoActivateSignups,
   /** Marks the header nav link for the public section being rendered. */
   currentPage,
+  /**
+   * The redesigned pages' surface (Daniil, 2026-12-02): the page, header and
+   * footer on bg-depth (changelog, download, login) or bg-base (home,
+   * connectors), with the webpage behind them on the darkest role. Omitted,
+   * the shell keeps its earlier bg-secondary page.
+   */
+  surface,
+  /**
+   * `auth` is the login screen's chrome (Daniil, 2026-12-02): a header with
+   * the logo alone and no footer, so nothing competes with the form.
+   */
+  chrome = 'site',
 }: {
   children: ReactNode;
   pendingSession?: boolean;
   signedIn?: boolean;
   autoActivateSignups: boolean;
   currentPage?: 'marketplace';
+  surface?: 'depth' | 'base';
+  chrome?: 'site' | 'auth';
 }): JSX.Element {
   return (
     <div
       className={landingStyles.root}
+      data-page-surface={surface}
       data-testid="unstoppable-marketing-shell"
     >
       <LandingHeader
         autoActivateSignups={autoActivateSignups}
         currentPage={currentPage}
+        logoOnly={chrome === 'auth'}
         pendingSession={pendingSession}
         signedIn={signedIn}
       />
       <main className={styles.marketingMain}>{children}</main>
-      <LandingFooter />
+      {chrome === 'site' && <LandingFooter />}
     </div>
   );
 }

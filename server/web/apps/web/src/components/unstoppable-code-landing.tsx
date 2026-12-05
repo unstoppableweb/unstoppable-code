@@ -117,8 +117,6 @@ export function UnstoppableCodeLanding({
     <div className={styles.root} data-testid="unstoppable-code-landing">
       <LandingHeader
         autoActivateSignups={autoActivateSignups}
-        heroDownload={heroDownload}
-        mobileApps={mobileApps}
         pendingSession={pendingSession}
         signedIn={signedIn}
       />
@@ -178,7 +176,7 @@ export function UnstoppableCodeLanding({
           </>
         )}
       </main>
-      <LandingFooter tone="dark" />
+      <LandingFooter />
     </div>
   );
 }

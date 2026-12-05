@@ -9,6 +9,11 @@ import {
   type PersonalAiGatewayConfig,
   type PersonalAiGatewayUpdate,
 } from '@canopy/protocol/model-gateway';
+import {
+  nextAiGatewayKind,
+  parseAiGatewayKind,
+  type AiGatewayKind,
+} from '@canopy/protocol/model-gateway/presets';
 import { TeamServiceError } from '@/lib/teams/team-permissions';
 import { prisma } from '@/lib/prisma';
 import { runSerializableWrite } from '@/lib/prisma-serializable';
@@ -19,6 +24,7 @@ import type { Prisma } from '../../../generated/client';
 
 type PersonalGatewayColumns = {
   modelGatewayBaseUrl: string | null;
+  modelGatewayKind: string | null;
   modelGatewayModels: unknown;
   modelGatewayDisplayName: string | null;
   enforceMemberModelGateway: boolean;
@@ -45,14 +51,31 @@ export function personalGatewayConfig(
     onlyThisGateway: config.modelGatewayEnforced,
     promptCachePassthrough: config.modelGatewayPromptCachePassthrough,
   };
-  // The cloud choice joins the revision only when it is off, so revisions
-  // issued before it existed stay valid.
-  const revision = gatewayRevision(
-    personalGatewayUseInCloudChats(config)
-      ? value
-      : { ...value, useInCloudChats: false },
-  );
+  // The cloud choice joins the revision only when it is off, and the kind
+  // only when set, so revisions issued before either existed stay valid.
+  const kind = personalGatewayKind(config);
+  const revision = gatewayRevision({
+    ...value,
+    ...(personalGatewayUseInCloudChats(config)
+      ? {}
+      : { useInCloudChats: false }),
+    ...(kind ? { kind } : {}),
+  });
   return { ...value, revision };
+}
+
+/**
+ * The Personal gateway's saved kind. Responses carry it beside `gateway`:
+ * shipped desktops parse `gateway` strictly. A kind without a URL is none.
+ */
+export function personalGatewayKind(
+  config: Pick<
+    PersonalGatewayColumns,
+    'modelGatewayBaseUrl' | 'modelGatewayKind'
+  > | null,
+): AiGatewayKind | null {
+  if (!config?.modelGatewayBaseUrl) return null;
+  return parseAiGatewayKind(config.modelGatewayKind);
 }
 
 /** Whether cloud chats use the Personal gateway: only-mode applies everywhere. */
@@ -96,6 +119,7 @@ export async function resolvePersonalGatewayScope(
 export interface PersonalAiGatewayRead {
   gateway: PersonalAiGatewayConfig | null;
   useInCloudChats: boolean;
+  gatewayKind: AiGatewayKind | null;
 }
 
 /** Reads never create either a Personal organization or a config row. */
@@ -107,6 +131,7 @@ export async function readPersonalAiGateway(user: {
   return {
     gateway: personalGatewayConfig(scope.externalId, scope.config),
     useInCloudChats: personalGatewayUseInCloudChats(scope.config),
+    gatewayKind: personalGatewayKind(scope.config),
   };
 }
 
@@ -114,7 +139,7 @@ export async function readPersonalAiGateway(user: {
 export async function updatePersonalAiGateway(
   user: { id: number },
   raw: PersonalAiGatewayUpdate,
-): Promise<{ gateway: PersonalAiGatewayConfig; useInCloudChats: boolean }> {
+): Promise<PersonalAiGatewayRead & { gateway: PersonalAiGatewayConfig }> {
   await requireGatewaySettings(user.id, isAiGatewaySettingsAvailable);
   const input = personalAiGatewayUpdateSchema.safeParse(raw);
   if (!input.success)
@@ -179,6 +204,12 @@ export async function updatePersonalAiGateway(
     const baseUrl =
       patch.baseUrl === undefined ? (current?.baseUrl ?? null) : patch.baseUrl;
     const next = {
+      modelGatewayKind: nextAiGatewayKind(
+        patch,
+        current?.baseUrl ?? null,
+        personalGatewayKind(stored),
+        baseUrl,
+      ),
       enforceMemberModelGateway: patch.enabled ?? current?.enabled ?? false,
       modelGatewayBaseUrl: baseUrl,
       modelGatewayDisplayName:
@@ -217,7 +248,11 @@ export async function updatePersonalAiGateway(
       await clearCloudGatewayKeyRows(tx, scope.id);
     const gateway = personalGatewayConfig(scope.externalId, saved);
     if (!gateway) throw new Error('Gateway configuration was not saved');
-    return { gateway, useInCloudChats: personalGatewayUseInCloudChats(saved) };
+    return {
+      gateway,
+      useInCloudChats: personalGatewayUseInCloudChats(saved),
+      gatewayKind: personalGatewayKind(saved),
+    };
   });
 }
 

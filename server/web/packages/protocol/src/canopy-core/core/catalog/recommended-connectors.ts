@@ -13,6 +13,7 @@ import {
   keyedOperationErrorSchema,
 } from '../shared';
 import {
+  CAPABILITY_SETUP_RECOMMENDED_CONNECTOR_LIMIT,
   CapabilitySetupRecommendedConnectorItemSchema,
   CAPABILITY_SETUP_RECOMMENDED_CONNECTOR_LOGO_URL_MAX_LENGTH,
   CAPABILITY_SETUP_RECOMMENDED_CONNECTOR_NAME_MAX_LENGTH,
@@ -29,6 +30,12 @@ import { CATALOG_GRANTS } from './operations';
 // which of their own accounts could serve it. Not now is stored hosted, per
 // member, scope and server, so it follows the member to every device.
 //
+// Admin management (`organization.list` and `projects.update`) mirrors
+// `core.integration.sharedConnection.{list,projects.update}`: owners and
+// admins see every recommended connector across the organization and its
+// active organization-visible projects, and update every-project or chosen
+// project scope in one transaction.
+//
 // Served by the web core only. The desktop core does not install these
 // operations and answers capability_unavailable; desktop main reads them from
 // the web core.
@@ -40,6 +47,10 @@ export const RECOMMENDED_CONNECTORS_LIST_ITEM_LIMIT = 200;
 export const RECOMMENDED_CONNECTORS_SCOPE_LIMIT = 500;
 /** Most of the member's own accounts listed for one server. */
 export const RECOMMENDED_CONNECTORS_ACCOUNT_LIMIT = 64;
+/** Most active projects one recommended connector's project lists carry. */
+export const ORGANIZATION_RECOMMENDED_CONNECTOR_PROJECTS_MAX = 2048;
+/** Most per-project changes one recommended connector projects update accepts. */
+export const RECOMMENDED_CONNECTOR_PROJECT_CHANGES_MAX = 2048;
 
 const OrganizationIdSchema = z.string().min(1).max(128);
 const ProjectIdSchema = z.string().min(1).max(128);
@@ -150,10 +161,85 @@ export type RecommendedConnectorListItem = z.output<
   typeof RecommendedConnectorListItemSchema
 >;
 
+/** An active, organization-visible project named on an admin recommendation row. */
+export const OrganizationRecommendedConnectorProjectSchema = z
+  .object({
+    id: ProjectIdSchema,
+    name: ScopeNameSchema,
+  })
+  .catchall(CanopyJsonValueSchema);
+export type OrganizationRecommendedConnectorProject = z.output<
+  typeof OrganizationRecommendedConnectorProjectSchema
+>;
+
+/**
+ * One recommended connector as organization owners and admins see it across
+ * the organization and its active, organization-visible projects.
+ */
+export const OrganizationRecommendedConnectorSchema = z
+  .object({
+    ref: CapabilitySetupRecommendedConnectorRefSchema,
+    serverKey: ServerKeySchema,
+    name: z
+      .string()
+      .max(CAPABILITY_SETUP_RECOMMENDED_CONNECTOR_NAME_MAX_LENGTH),
+    logoUrl: z
+      .string()
+      .max(CAPABILITY_SETUP_RECOMMENDED_CONNECTOR_LOGO_URL_MAX_LENGTH)
+      .nullable(),
+    desktopOnly: z.boolean(),
+    available: z.boolean(),
+    /** Whether it is in the organization's default recommendations (every project). */
+    organizationDefault: z.boolean(),
+    /**
+     * Active, organization-visible projects where this connector is currently
+     * recommended (inherited and not switched off, or added to that project).
+     */
+    projects: z
+      .array(OrganizationRecommendedConnectorProjectSchema)
+      .max(ORGANIZATION_RECOMMENDED_CONNECTOR_PROJECTS_MAX),
+    /**
+     * For an organization default, active organization-visible projects that
+     * switched it off. Empty when not a default.
+     */
+    excludedProjects: z
+      .array(OrganizationRecommendedConnectorProjectSchema)
+      .max(ORGANIZATION_RECOMMENDED_CONNECTOR_PROJECTS_MAX),
+    /** Total active, organization-visible projects currently recommending this connector. */
+    projectCount: z.number().int().min(0).optional(),
+    /**
+     * Server-issued fingerprint of the complete active, organization-visible
+     * project set currently recommending this connector (plus whether it is an
+     * organization default). Returned for safe atomic removal even above 2,048
+     * affected projects.
+     */
+    affectedProjectsFingerprint: z.string().min(1).max(128).optional(),
+  })
+  .catchall(CanopyJsonValueSchema);
+export type OrganizationRecommendedConnector = z.output<
+  typeof OrganizationRecommendedConnectorSchema
+>;
+
 const CODES = [
   'core.catalog.recommendedConnectors.notFound',
   'core.catalog.recommendedConnectors.notInForce',
   'core.catalog.recommendedConnectors.notEditor',
+] as const;
+
+export const RECOMMENDED_CONNECTOR_PROJECTS_CODES = [
+  ...CODES,
+  /** Newly added server is not in the brand's hosted-connectable catalog. */
+  'core.catalog.recommendedConnectors.invalidServer',
+  /**
+   * The organization default or a changed project's recommendation state moved
+   * since the caller read it; nothing was written.
+   */
+  'core.catalog.recommendedConnectors.changed',
+  /**
+   * The update would put more than the maximum recommended connectors in the
+   * organization's defaults or in a project's setup.
+   */
+  'core.catalog.recommendedConnectors.tooMany',
 ] as const;
 
 /** Most catalog servers one candidates page returns. */
@@ -253,6 +339,169 @@ export type CatalogRecommendedConnectorCandidatesResult = z.output<
   typeof CatalogRecommendedConnectorCandidatesResultSchema
 >;
 
+// --- core.catalog.recommendedConnectors.organization.list ------------------
+
+/**
+ * Admin read: every recommended connector in force for the organization or
+ * any of its active, organization-visible projects, with where each is
+ * recommended and excluded. Owners and admins only.
+ */
+export const CatalogOrganizationRecommendedConnectorsListParamsSchema =
+  z.strictObject({
+    organizationId: OrganizationIdSchema,
+    /**
+     * Snapshot-bound cursor returned as `nextCursor` to read additional pages
+     * of recommended connectors in overview mode. Cannot be combined with
+     * `serverKey` or `projectsCursor`.
+     */
+    cursor: z.string().min(1).max(256).optional(),
+    /**
+     * Optional case-insensitive filter matching connector name or server key
+     * across the full organization overview before pagination. Cannot be
+     * combined with `serverKey` or `projectsCursor`.
+     */
+    query: z.string().max(128).optional(),
+    /**
+     * Optional server key filter. When supplied, returns at most that single
+     * connector and allows paginating its complete active project membership
+     * via `projectsCursor`.
+     */
+    serverKey: ServerKeySchema.optional(),
+    /**
+     * Snapshot-bound cursor returned as `nextProjectsCursor` to read
+     * additional active, organization-visible projects recommending
+     * `serverKey`. Requires `serverKey`.
+     */
+    projectsCursor: z.string().min(1).max(256).optional(),
+  });
+export type CatalogOrganizationRecommendedConnectorsListParams = z.output<
+  typeof CatalogOrganizationRecommendedConnectorsListParamsSchema
+>;
+
+export const CatalogOrganizationRecommendedConnectorsListResultSchema = z
+  .object({
+    organizationId: OrganizationIdSchema,
+    items: z
+      .array(OrganizationRecommendedConnectorSchema)
+      .max(RECOMMENDED_CONNECTORS_LIST_ITEM_LIMIT),
+    /** Total number of organization-wide default recommended connectors. */
+    organizationDefaultCount: z
+      .number()
+      .int()
+      .min(0)
+      .max(CAPABILITY_SETUP_RECOMMENDED_CONNECTOR_LIMIT)
+      .optional(),
+    /**
+     * When `serverKey` was requested, cursor for the next page of active,
+     * organization-visible projects recommending it, or null when complete.
+     */
+    /**
+     * In overview mode (no `serverKey`), snapshot-bound cursor for the next
+     * page of recommended connectors, or null when complete.
+     */
+    nextCursor: z.string().min(1).max(256).nullable().optional(),
+    /** Total number of matching recommended connectors across all pages. */
+    totalCount: z.number().int().min(0).optional(),
+    nextProjectsCursor: z.string().min(1).max(256).nullable().optional(),
+    /**
+     * When `serverKey` was requested, server-issued fingerprint of the complete
+     * active, organization-visible project set currently recommending it (even
+     * when it is not yet recommended anywhere and `items` is empty).
+     */
+    affectedProjectsFingerprint: z.string().min(1).max(128).optional(),
+    /**
+     * Server-issued fingerprint of the complete set of active,
+     * organization-visible projects at read time. Callers pass this back as
+     * expectedVisibleProjectsFingerprint when enabling everyProject so a
+     * newly created project cannot be silently excluded.
+     */
+    visibleProjectsFingerprint: z.string().min(1).max(128).optional(),
+  })
+  .catchall(CanopyJsonValueSchema);
+export type CatalogOrganizationRecommendedConnectorsListResult = z.output<
+  typeof CatalogOrganizationRecommendedConnectorsListResultSchema
+>;
+
+// --- core.catalog.recommendedConnectors.projects.update --------------------
+
+/**
+ * Sets where one connector is recommended across the organization: every
+ * project (the organization's default, new ones included) or only chosen
+ * projects, with the caller's per-project changes, in one transaction.
+ * Mirrors `core.integration.sharedConnection.projects.update`.
+ */
+export const CatalogRecommendedConnectorProjectsUpdateParamsSchema =
+  z.strictObject({
+    organizationId: OrganizationIdSchema,
+    serverKey: ServerKeySchema,
+    /** True for every project, new ones included; false for chosen ones. */
+    everyProject: z.boolean(),
+    /** Whether it was an organization default when the caller read it. */
+    expectedEveryProject: z.boolean(),
+    /** The projects the caller changed; every other project keeps its state. */
+    changes: z
+      .array(
+        z.strictObject({
+          projectId: ProjectIdSchema,
+          /** Whether the project should recommend it. */
+          recommend: z.boolean(),
+          /** Whether it recommended it when the caller read it. */
+          recommending: z.boolean(),
+        }),
+      )
+      .max(RECOMMENDED_CONNECTOR_PROJECT_CHANGES_MAX),
+    /**
+     * When true (only valid with `everyProject: false`), verifies under the
+     * write lock that every active, organization-visible project currently
+     * recommending `serverKey` is explicitly turned off in `changes`; refuses
+     * with `core.catalog.recommendedConnectors.changed` otherwise so the caller
+     * can refresh and reconfirm removal.
+     */
+    /**
+     * When true (only valid with `everyProject: true` and
+     * `expectedVisibleProjectsFingerprint`), applies the recommendation to
+     * every active, organization-visible project except the exclusions listed
+     * in `changes`, supporting organizations with more than 2,048 projects.
+     */
+    applyEveryVisibleProject: z.boolean().optional(),
+    removeEverywhere: z.boolean().optional(),
+    /**
+     * Server-issued affectedProjectsFingerprint observed before confirming
+     * removeEverywhere: true. When supplied, the server verifies it under the
+     * write lock and atomically removes the recommendation from every active,
+     * organization-visible project (even above 2,048) without requiring all
+     * project IDs in changes.
+     */
+    expectedAffectedProjectsFingerprint: z.string().min(1).max(128).optional(),
+    /**
+     * Server-issued visibleProjectsFingerprint observed when opening the
+     * project picker. When supplied, the server verifies under the write lock
+     * that the active, organization-visible project set has not changed;
+     * refuses with core.catalog.recommendedConnectors.changed otherwise.
+     */
+    expectedVisibleProjectsFingerprint: z.string().min(1).max(128).optional(),
+    _meta: CanopyRequestMetadataSchema.extend({
+      idempotencyKey: z.string().min(1).max(512),
+    }),
+  });
+export type CatalogRecommendedConnectorProjectsUpdateParams = z.output<
+  typeof CatalogRecommendedConnectorProjectsUpdateParamsSchema
+>;
+
+export const CatalogRecommendedConnectorProjectsUpdateResultSchema = z
+  .object({
+    /**
+     * The updated recommendation row, or null when it is no longer an
+     * organization default and no active organization-visible project
+     * recommends it.
+     */
+    item: OrganizationRecommendedConnectorSchema.nullable(),
+  })
+  .catchall(CanopyJsonValueSchema);
+export type CatalogRecommendedConnectorProjectsUpdateResult = z.output<
+  typeof CatalogRecommendedConnectorProjectsUpdateResultSchema
+>;
+
 export const CORE_CATALOG_RECOMMENDED_CONNECTORS_QUERY_DEFINITIONS =
   defineCanopyQueryRegistry('core', {
     'core.catalog.recommendedConnectors.list': defineCanopyQuery({
@@ -277,6 +526,17 @@ export const CORE_CATALOG_RECOMMENDED_CONNECTORS_QUERY_DEFINITIONS =
       result: CatalogRecommendedConnectorCandidatesResultSchema,
       error: inherentOperationErrorSchema(CODES),
     }),
+    'core.catalog.recommendedConnectors.organization.list': defineCanopyQuery({
+      plane: 'core',
+      domain: 'catalog',
+      version: 1,
+      placement: 'core-only',
+      idempotency: 'inherent',
+      requiredGrants: [CATALOG_GRANTS.read],
+      params: CatalogOrganizationRecommendedConnectorsListParamsSchema,
+      result: CatalogOrganizationRecommendedConnectorsListResultSchema,
+      error: inherentOperationErrorSchema(RECOMMENDED_CONNECTOR_PROJECTS_CODES),
+    }),
   });
 
 export const CORE_CATALOG_RECOMMENDED_CONNECTORS_INSTRUCTION_DEFINITIONS =
@@ -292,4 +552,16 @@ export const CORE_CATALOG_RECOMMENDED_CONNECTORS_INSTRUCTION_DEFINITIONS =
       result: CatalogRecommendedConnectorsDismissResultSchema,
       error: keyedOperationErrorSchema(CODES),
     }),
+    'core.catalog.recommendedConnectors.projects.update':
+      defineCanopyInstruction({
+        plane: 'core',
+        domain: 'catalog',
+        version: 1,
+        placement: 'core-only',
+        idempotency: 'keyed',
+        requiredGrants: [CATALOG_GRANTS.write],
+        params: CatalogRecommendedConnectorProjectsUpdateParamsSchema,
+        result: CatalogRecommendedConnectorProjectsUpdateResultSchema,
+        error: keyedOperationErrorSchema(RECOMMENDED_CONNECTOR_PROJECTS_CODES),
+      }),
   });

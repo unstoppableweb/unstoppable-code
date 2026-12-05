@@ -1,0 +1,413 @@
+/*
+ * Layout and type for the redesigned marketing pages (`landing-layout.tsx`),
+ * ported from the home redesign lab (Daniil, 2026-12-01 and 2026-12-02).
+ * Every vertical space is a whole number of the 4px baseline; text line
+ * heights are multiples of 4 so they sit on it.
+ */
+
+/*
+ * Everything here sits in one cascade layer, so a page's own sheet always
+ * wins over it, whatever order the two load in. Without the layer the two
+ * were told apart by order alone wherever their selectors weigh the same,
+ * and that order changes: each route's stylesheet carries its own copy of
+ * this sheet, so opening a second landing page by a link put a copy after
+ * the first page's rules, and going back gave that page the layout's values
+ * (80 between the home page's feature rows, not their 164; Daniil,
+ * 2026-12-03). Tailwind's layers are declared first, in `globals.css`, so
+ * this one still ranks over the design system's utilities, as it did.
+ */
+@layer landing-layout {
+  /* ---------- Page ---------- */
+
+  .page {
+    /* The Modular grid: 38 gapless columns across at most 1200px with 24px
+   * margins; 19 columns on tablets, 4 on phones. */
+    --landing-max: 1200px;
+    --landing-margin: 24px;
+    --landing-baseline: 4px;
+    --landing-columns: 4;
+    /* Space between sections: 240, half on phones. */
+    --landing-section: 120px;
+    /* A 2- or 3-column section on its own columns (tablets). */
+    --landing-gutter-2: 16px;
+    --landing-gutter-3: 16px;
+  }
+
+  @media (min-width: 720px) {
+    .page {
+      --landing-columns: 19;
+      --landing-section: 240px;
+      --landing-gutter-2: 64px;
+      --landing-gutter-3: 32px;
+    }
+  }
+
+  @media (min-width: 1080px) {
+    .page {
+      --landing-columns: 38;
+    }
+  }
+
+  /* Pretty wrapping for every line of text on the page, titles included
+ * (Daniil, 2026-12-01): lines run full and only the last avoids a lone
+ * word. */
+  .page,
+  .page * {
+    text-wrap: pretty;
+  }
+
+  /* The hero title (h1) and the closing title stay balanced (Daniil,
+ * 2026-12-01 and 2026-12-02). */
+  .page h1,
+  .page .balanced,
+  .balanced {
+    text-wrap: balance;
+  }
+
+  /* Selected text inverts: a primary-ink highlight with the page's ink
+ * (Daniil). */
+  .page ::selection {
+    background: var(--fg-primary);
+    color: var(--bg-base);
+  }
+
+  /* One block per title line, earlier lines drawn over later ones, so a
+ * selected line's descenders are not covered by the next line's highlight
+ * (see LandingTitleLines). */
+  .titleLine {
+    position: relative;
+    display: block;
+  }
+
+  .titleLine:nth-child(1) {
+    z-index: 4;
+  }
+
+  .titleLine:nth-child(2) {
+    z-index: 3;
+  }
+
+  .titleLine:nth-child(3) {
+    z-index: 2;
+  }
+
+  /* ---------- Grid ---------- */
+
+  .grid {
+    display: grid;
+    width: 100%;
+    max-width: calc(
+      var(--landing-max, 1200px) + var(--landing-margin, 24px) * 2
+    );
+    box-sizing: border-box;
+    margin-inline: auto;
+    padding-inline: var(--landing-margin, 24px);
+    grid-template-columns: repeat(var(--landing-columns, 4), minmax(0, 1fr));
+    column-gap: 0;
+  }
+
+  /* A cell's lines come from its `--cell-*` properties (`LandingCell`). Phones
+ * stack every section on the main grid. */
+  .cell {
+    min-width: 0;
+    align-self: var(--cell-align, auto);
+    grid-column: var(--cell-compact);
+  }
+
+  @media (min-width: 720px) {
+    /* Tablets: a 2- or 3-column section gets its own equal columns. */
+    .grid2 {
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      column-gap: var(--landing-gutter-2, 64px);
+    }
+
+    .grid3 {
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      column-gap: var(--landing-gutter-3, 32px);
+    }
+
+    .cell {
+      grid-column: var(--cell-medium);
+      grid-row: var(--cell-row, auto);
+    }
+
+    .grid2 > .cell {
+      grid-column: var(--cell-s2-medium);
+    }
+
+    .grid3 > .cell {
+      grid-column: var(--cell-s3-medium);
+    }
+  }
+
+  @media (min-width: 1080px) {
+    /* The wide grid places both on its own column lines. */
+    .grid2,
+    .grid3 {
+      grid-template-columns: repeat(var(--landing-columns, 38), minmax(0, 1fr));
+      column-gap: 0;
+    }
+
+    .cell {
+      grid-column: var(--cell-wide);
+    }
+
+    .grid2 > .cell {
+      grid-column: var(--cell-s2-wide);
+    }
+
+    .grid3 > .cell {
+      grid-column: var(--cell-s3-wide);
+    }
+  }
+
+  /* ---------- Sections ---------- */
+
+  .section {
+    position: relative;
+    padding-top: var(--landing-section, 240px);
+  }
+
+  /* Dividers: a hairline across the grid's content width, centred in the space
+ * above the section, in the line-quaternary ink. Drawn over the gap, so it
+ * takes no room and keeps the baseline. */
+  .section::before {
+    content: '';
+    position: absolute;
+    top: calc(var(--landing-section, 240px) / 2);
+    left: 50%;
+    width: min(
+      var(--landing-max, 1200px),
+      calc(100% - 2 * var(--landing-margin, 24px))
+    );
+    height: var(--border-hairline);
+    background: var(--line-quaternary);
+    pointer-events: none;
+    transform: translateX(-50%);
+  }
+
+  /* Where a surface changes (the statement's black, the closing gradient), the
+ * divider runs the full width instead (Daniil, 2026-12-01 and 2026-12-02). */
+  .sectionFullDivider::before {
+    z-index: 1;
+    width: 100%;
+  }
+
+  .sectionNoDivider::before {
+    content: none;
+  }
+
+  /* Rows inside one section sit 80 apart. */
+  .section > .grid + .grid {
+    margin-top: 80px;
+  }
+
+  /* ---------- Type ----------
+ * Marketing display steps the design system does not have, written the way
+ * it writes `--text-m` / `--text-m--line-height`: each style owns its size,
+ * line height and tracking, and a title picks a style. Titles are weight 400.
+ */
+
+  .textL,
+  .displayS,
+  .displayM,
+  .displayL,
+  .displayXl,
+  .display2xl,
+  .displayHero,
+  .display56 {
+    /* 17/28 (Daniil, 2026-12-02; was 18/28). */
+    --landing-text-l: 1.0625rem;
+    --landing-text-l--line-height: 1.75rem;
+    --landing-display-2xl: 6.5rem;
+    --landing-display-2xl--line-height: 6.5rem;
+    --landing-display-2xl--letter-spacing: -0.035em;
+    --landing-display-xl: 5rem;
+    --landing-display-xl--line-height: 5rem;
+    --landing-display-xl--letter-spacing: -0.03em;
+    /* 56/64 (Daniil, 2026-12-02; was 64/72, then 60/68). */
+    --landing-display-l: 3.5rem;
+    --landing-display-l--line-height: 4rem;
+    --landing-display-l--letter-spacing: -0.025em;
+    /* 60px: the hero title over the full width (Daniil, 2026-12-01). */
+    --landing-display-hero: 3.75rem;
+    --landing-display-hero--line-height: 4rem;
+    --landing-display-hero--letter-spacing: -0.025em;
+    /* 56px: the hero title beside its subtitle (Daniil, 2026-12-01). */
+    --landing-display-56: 3.5rem;
+    --landing-display-56--line-height: 4rem;
+    --landing-display-56--letter-spacing: -0.0225em;
+    /* 40/48 (Daniil, 2026-12-02; was 48/56, then 44/52). */
+    --landing-display-m: 2.5rem;
+    --landing-display-m--line-height: 3rem;
+    --landing-display-m--letter-spacing: -0.02em;
+    /* 32/40, as the changelog's release titles and log in set (Daniil,
+   * 2026-12-02: was 36/40, then 36/44). */
+    --landing-display-s: 2rem;
+    --landing-display-s--line-height: 2.5rem;
+    --landing-display-s--letter-spacing: -0.015em;
+
+    margin: 0;
+    font-weight: 400;
+  }
+
+  /* 18/28 (Daniil, 2026-12-01: the hero's subtitle), one step above text-m, in
+ * Inter's display cut like the other subtitles. */
+  .textL {
+    font-size: var(--landing-text-l);
+    font-variation-settings: 'opsz' 32;
+    line-height: var(--landing-text-l--line-height);
+  }
+
+  .displayS,
+  .displayM,
+  .displayL,
+  .displayXl,
+  .display2xl,
+  .displayHero,
+  .display56 {
+    font-size: var(--landing-title-size);
+    letter-spacing: var(--landing-title-letter-spacing);
+    line-height: var(--landing-title-line-height);
+  }
+
+  .displayS {
+    --landing-title-size: var(--landing-display-s);
+    --landing-title-line-height: var(--landing-display-s--line-height);
+    --landing-title-letter-spacing: var(--landing-display-s--letter-spacing);
+  }
+
+  .displayM {
+    --landing-title-size: var(--landing-display-m);
+    --landing-title-line-height: var(--landing-display-m--line-height);
+    --landing-title-letter-spacing: var(--landing-display-m--letter-spacing);
+  }
+
+  .displayL {
+    --landing-title-size: var(--landing-display-l);
+    --landing-title-line-height: var(--landing-display-l--line-height);
+    --landing-title-letter-spacing: var(--landing-display-l--letter-spacing);
+  }
+
+  .displayXl {
+    --landing-title-size: var(--landing-display-xl);
+    --landing-title-line-height: var(--landing-display-xl--line-height);
+    --landing-title-letter-spacing: var(--landing-display-xl--letter-spacing);
+  }
+
+  .display2xl {
+    --landing-title-size: var(--landing-display-2xl);
+    --landing-title-line-height: var(--landing-display-2xl--line-height);
+    --landing-title-letter-spacing: var(--landing-display-2xl--letter-spacing);
+  }
+
+  .displayHero {
+    --landing-title-size: var(--landing-display-hero);
+    --landing-title-line-height: var(--landing-display-hero--line-height);
+    --landing-title-letter-spacing: var(--landing-display-hero--letter-spacing);
+  }
+
+  .display56 {
+    --landing-title-size: var(--landing-display-56);
+    --landing-title-line-height: var(--landing-display-56--line-height);
+    --landing-title-letter-spacing: var(--landing-display-56--letter-spacing);
+  }
+
+  /* Under 1280px a title takes its `medium` style (`landingTitleClass`). */
+  @media (max-width: 1279px) {
+    .mediumDisplayS {
+      --landing-title-size: var(--landing-display-s);
+      --landing-title-line-height: var(--landing-display-s--line-height);
+      --landing-title-letter-spacing: var(--landing-display-s--letter-spacing);
+    }
+
+    .mediumDisplayM {
+      --landing-title-size: var(--landing-display-m);
+      --landing-title-line-height: var(--landing-display-m--line-height);
+      --landing-title-letter-spacing: var(--landing-display-m--letter-spacing);
+    }
+
+    .mediumDisplayL {
+      --landing-title-size: var(--landing-display-l);
+      --landing-title-line-height: var(--landing-display-l--line-height);
+      --landing-title-letter-spacing: var(--landing-display-l--letter-spacing);
+    }
+
+    .mediumDisplayXl {
+      --landing-title-size: var(--landing-display-xl);
+      --landing-title-line-height: var(--landing-display-xl--line-height);
+      --landing-title-letter-spacing: var(--landing-display-xl--letter-spacing);
+    }
+
+    .mediumDisplay2xl {
+      --landing-title-size: var(--landing-display-2xl);
+      --landing-title-line-height: var(--landing-display-2xl--line-height);
+      --landing-title-letter-spacing: var(
+        --landing-display-2xl--letter-spacing
+      );
+    }
+
+    .mediumDisplayHero {
+      --landing-title-size: var(--landing-display-hero);
+      --landing-title-line-height: var(--landing-display-hero--line-height);
+      --landing-title-letter-spacing: var(
+        --landing-display-hero--letter-spacing
+      );
+    }
+
+    .mediumDisplay56 {
+      --landing-title-size: var(--landing-display-56);
+      --landing-title-line-height: var(--landing-display-56--line-height);
+      --landing-title-letter-spacing: var(--landing-display-56--letter-spacing);
+    }
+  }
+
+  /* Under 720px, its `compact` style. */
+  @media (max-width: 719px) {
+    .compactDisplayS {
+      --landing-title-size: var(--landing-display-s);
+      --landing-title-line-height: var(--landing-display-s--line-height);
+      --landing-title-letter-spacing: var(--landing-display-s--letter-spacing);
+    }
+
+    .compactDisplayM {
+      --landing-title-size: var(--landing-display-m);
+      --landing-title-line-height: var(--landing-display-m--line-height);
+      --landing-title-letter-spacing: var(--landing-display-m--letter-spacing);
+    }
+
+    .compactDisplayL {
+      --landing-title-size: var(--landing-display-l);
+      --landing-title-line-height: var(--landing-display-l--line-height);
+      --landing-title-letter-spacing: var(--landing-display-l--letter-spacing);
+    }
+
+    .compactDisplayXl {
+      --landing-title-size: var(--landing-display-xl);
+      --landing-title-line-height: var(--landing-display-xl--line-height);
+      --landing-title-letter-spacing: var(--landing-display-xl--letter-spacing);
+    }
+
+    .compactDisplay2xl {
+      --landing-title-size: var(--landing-display-2xl);
+      --landing-title-line-height: var(--landing-display-2xl--line-height);
+      --landing-title-letter-spacing: var(
+        --landing-display-2xl--letter-spacing
+      );
+    }
+
+    .compactDisplayHero {
+      --landing-title-size: var(--landing-display-hero);
+      --landing-title-line-height: var(--landing-display-hero--line-height);
+      --landing-title-letter-spacing: var(
+        --landing-display-hero--letter-spacing
+      );
+    }
+
+    .compactDisplay56 {
+      --landing-title-size: var(--landing-display-56);
+      --landing-title-line-height: var(--landing-display-56--line-height);
+      --landing-title-letter-spacing: var(--landing-display-56--letter-spacing);
+    }
+  }
+}

@@ -278,7 +278,7 @@ function ModelGatewayCard({
              * a route that only the first panel can switch on.
              */
             <div className="flex flex-col gap-3">
-              <Surface gap="item" variant="group" padding="default">
+              <Surface gap="item" variant="subtle" padding="default">
                 <Stack gap="inline">
                   <SettingsRowsRow
                     label="Route member traffic through your gateway"
@@ -553,7 +553,7 @@ function ModelGatewaySkeleton(): JSX.Element {
       testId="settings-skeleton-form"
       className="w-full"
     >
-      <Surface variant="group" padding="default" gap="item">
+      <Surface variant="subtle" padding="default" gap="item">
         {SAMPLE_GATEWAY_ROWS.map((row, index) => (
           <div key={row.label}>
             {index > 0 ? <Divider /> : null}

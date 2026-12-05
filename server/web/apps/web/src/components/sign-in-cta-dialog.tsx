@@ -54,7 +54,7 @@ export function SignInCtaDialog({
   title,
   body,
   dismissLabel = 'Not now',
-  signInLabel = 'Sign in',
+  signInLabel = 'Log in',
   callbackUrl = CHAT_PAGE,
   onDismiss,
   onSignIn,

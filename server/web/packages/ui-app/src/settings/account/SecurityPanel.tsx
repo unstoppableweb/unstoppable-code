@@ -266,7 +266,7 @@ export function SecurityPanel({
           <DelayedLoadingPlaceholder>
             <Skeleton
               loading
-              label="Loading sign-in methods"
+              label="Loading login methods"
               testId="settings-skeleton-form"
             >
               <SettingsRowsGroup>
@@ -307,7 +307,7 @@ export function SecurityPanel({
               ))}
               {noSignInMethods ? (
                 <EmptyStateRow
-                  title="No sign-in methods found."
+                  title="No login methods found."
                   testId="account-sign-in-empty"
                 />
               ) : null}
@@ -334,7 +334,7 @@ function SignInSectionFrame({
     <SettingsRowsSection
       // "Sign-in" alone is a bare noun label (docs/ux-writing/sign-in.md);
       // the section also holds two-factor and API keys.
-      title="Sign-in and security"
+      title="Login and security"
       dataTestId="account-sign-in-section"
     >
       {children}
@@ -373,7 +373,7 @@ export function AccountSignInSection({
         />
       ) : (
         <DelayedLoadingPlaceholder>
-          <Skeleton loading label="Loading sign-in methods">
+          <Skeleton loading label="Loading login methods">
             <SettingsRowsGroup>
               <SocialProviderRow provider="google" />
               <SocialProviderRow provider="github" />
@@ -417,7 +417,7 @@ function useUnlink(
     } catch (err: unknown) {
       setError(
         errorCopy.actionFailure(err, {
-          action: 'remove this sign-in method',
+          action: 'remove this login method',
           known: REMOVE_AUTH_SOURCE_KNOWN_ERRORS,
         }),
       );
@@ -495,11 +495,11 @@ function UnlinkError({
 
 /** A linked method's state line. */
 function linkedSubtitle(source: AuthSource, unlink: UnlinkState): string {
-  if (unlink.confirming) return 'Remove this sign-in method?';
+  if (unlink.confirming) return 'Remove this login method?';
   const linked = `Linked ${formatLinkedDate(source.linkedAt)}.`;
   return source.canUnlink
     ? linked
-    : `${linked} Add another way to sign in before you remove it.`;
+    : `${linked} Add another way to log in before you remove it.`;
 }
 
 interface AuthSourceRowProps {
@@ -656,12 +656,12 @@ export function PasswordSection({
   };
 
   const subtitle = unlink.confirming
-    ? 'Remove password sign-in?'
+    ? 'Remove password login?'
     : saved
       ? PASSWORD_SAVED
       : hasCredential
-        ? 'Sign in with your email and a password.'
-        : 'Not set. Set one to sign in with your email.';
+        ? 'Log in with your email and a password.'
+        : 'Not set. Set one to log in with your email.';
 
   return (
     <SettingsRowsRow

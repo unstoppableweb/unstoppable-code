@@ -39,7 +39,7 @@ import {
 } from '@/components/hero-download-button';
 import { SiteFooter } from '@/components/site-footer';
 import type { MarketingDownloadConfig } from '@/lib/marketing-download-config';
-import { UnstoppableCodeLanding } from '@/components/unstoppable-code-landing';
+import { UnstoppableHomeAlt } from '@/components/landing/home-alt/unstoppable-home-alt';
 import { LANDING_HEADLINE } from '@/lib/landing-copy';
 import {
   hasMarketingSurface,
@@ -92,7 +92,7 @@ const PRIMARY_PROVIDER_COPY = PRIMARY_PROVIDERS.map(({ name }) => name).join(
 const FEATURES = [
   {
     title: 'Bring your own subscription',
-    body: "Sign in with the AI subscriptions you already have. Agents run on your plan's flat rate, so heavy parallel usage won't run up a tab.",
+    body: "Log in with the AI subscriptions you already have. Agents run on your plan's flat rate, so heavy parallel usage won't run up a tab.",
     Icon: CircleDollarSign,
   },
   {
@@ -382,108 +382,111 @@ function HeroDesktopApp(): JSX.Element {
   return (
     <Surface
       aria-hidden="true"
-      variant="product-preview-window"
+      variant="elevated"
+      corner="16"
       className="w-full overflow-hidden"
     >
-      {/* Window chrome */}
-      <ProductPreviewWindowControls />
-      <div className="flex">
-        {/* Sidebar (hidden on the narrowest viewports to keep the chat legible) */}
-        <Surface
-          variant="section"
-          boundary="right"
-          padding="tight"
-          className="hidden w-36 flex-none sm:block"
-        >
-          <div className="flex flex-col gap-3.5">
-            <div className="flex flex-col gap-0.5">
-              {nav.map(({ label, Icon }) => (
-                <div
-                  key={label}
-                  className="flex items-center gap-2 px-2 py-1.5 fg-secondary"
-                >
-                  <Icon size={14} className="flex-none" />
-                  <span>{label}</span>
+      <div className="text-xs">
+        {/* Window chrome */}
+        <ProductPreviewWindowControls />
+        <div className="flex">
+          {/* Sidebar (hidden on the narrowest viewports to keep the chat legible) */}
+          <Surface
+            variant="section"
+            boundary="right"
+            padding="tight"
+            className="hidden w-36 flex-none sm:block"
+          >
+            <div className="flex flex-col gap-3.5">
+              <div className="flex flex-col gap-0.5">
+                {nav.map(({ label, Icon }) => (
+                  <div
+                    key={label}
+                    className="flex items-center gap-2 px-2 py-1.5 fg-secondary"
+                  >
+                    <Icon size={14} className="flex-none" />
+                    <span>{label}</span>
+                  </div>
+                ))}
+              </div>
+              <div className="flex flex-col gap-0.5">
+                <p className="px-2 pb-1 text-3xs font-medium fg-secondary/70">
+                  Workspaces
+                </p>
+                <div className="flex items-center gap-2 px-2 py-1.5 fg-primary">
+                  <ChevronDown size={12} className="flex-none fg-secondary" />
+                  <Folder size={14} className="flex-none fg-secondary" />
+                  <span>acme-app</span>
                 </div>
-              ))}
-            </div>
-            <div className="flex flex-col gap-0.5">
-              <p className="px-2 pb-1 text-3xs font-medium fg-secondary/70">
-                Workspaces
-              </p>
-              <div className="flex items-center gap-2 px-2 py-1.5 fg-primary">
-                <ChevronDown size={12} className="flex-none fg-secondary" />
-                <Folder size={14} className="flex-none fg-secondary" />
-                <span>acme-app</span>
+                <div className="pl-3">
+                  <ProductPreviewSelection>
+                    <Dot tone="unread" />
+                    Passkey login
+                  </ProductPreviewSelection>
+                </div>
+                <div className="flex items-center gap-2 py-1.5 pl-5 pr-2 fg-secondary">
+                  <Dot tone="filter" />
+                  Upgrade to React 19
+                </div>
+                <div className="mt-0.5 flex items-center gap-2 px-2 py-1.5 fg-secondary">
+                  <ChevronRight size={12} className="flex-none" />
+                  <Folder size={14} className="flex-none" />
+                  <span>billing-api</span>
+                </div>
               </div>
-              <div className="pl-3">
-                <ProductPreviewSelection>
-                  <Dot tone="unread" />
-                  Passkey sign-in
-                </ProductPreviewSelection>
-              </div>
-              <div className="flex items-center gap-2 py-1.5 pl-5 pr-2 fg-secondary">
-                <Dot tone="filter" />
-                Upgrade to React 19
-              </div>
-              <div className="mt-0.5 flex items-center gap-2 px-2 py-1.5 fg-secondary">
-                <ChevronRight size={12} className="flex-none" />
-                <Folder size={14} className="flex-none" />
-                <span>billing-api</span>
-              </div>
-            </div>
-          </div>
-        </Surface>
-        {/* Chat panel */}
-        <div className="flex min-w-0 flex-1 flex-col">
-          {/* Top bar */}
-          <Surface variant="section" boundary="bottom">
-            <div className="flex items-center gap-2 px-3 py-2.5 fg-secondary">
-              <GitBranch size="sm" className="flex-none" />
-              <span className="fg-primary">Add passkey sign-in</span>
             </div>
           </Surface>
-          {/* Messages */}
-          <div className="flex flex-col gap-3 p-3">
-            <div className="flex justify-end">
-              <ProductPreviewConversation>
-                Add passkey sign-in across web, iOS, and the API. One agent per
-                surface so they land together.
-              </ProductPreviewConversation>
-            </div>
-            <div className="flex flex-col gap-2">
-              <p className="text-2xs fg-secondary">Completed in 14m</p>
-              <p className="fg-primary">
-                Three parallel agents added passkey sign-in — web, iOS, and the
-                API — each in its own worktree, and the pipeline passed end to
-                end.
-              </p>
-              <ul className="flex flex-col gap-1 fg-secondary">
-                {bullets.map((bullet) => (
-                  <li key={bullet} className="flex gap-2">
-                    <span className="fg-secondary/60">•</span>
-                    <span>{bullet}</span>
-                  </li>
-                ))}
-              </ul>
-              <p className="flex items-center gap-1.5 fg-success">
-                <Check size={13} className="flex-none" />
-                Pull request is ready for review.
-              </p>
-            </div>
-          </div>
-          {/* Composer */}
-          <div className="mt-auto p-3">
-            <Surface variant="inset">
-              <div className="flex items-center gap-2 px-3 py-2.5">
-                <p className="min-w-0 flex-1 truncate fg-secondary">
-                  Send a message, @ to mention, / for commands
-                </p>
-                <ProductPreviewSend>
-                  <ArrowUp size={12} />
-                </ProductPreviewSend>
+          {/* Chat panel */}
+          <div className="flex min-w-0 flex-1 flex-col">
+            {/* Top bar */}
+            <Surface variant="section" boundary="bottom">
+              <div className="flex items-center gap-2 px-3 py-2.5 fg-secondary">
+                <GitBranch size="sm" className="flex-none" />
+                <span className="fg-primary">Add passkey login</span>
               </div>
             </Surface>
+            {/* Messages */}
+            <div className="flex flex-col gap-3 p-3">
+              <div className="flex justify-end">
+                <ProductPreviewConversation>
+                  Add passkey login across web, iOS, and the API. One agent per
+                  surface so they land together.
+                </ProductPreviewConversation>
+              </div>
+              <div className="flex flex-col gap-2">
+                <p className="text-2xs fg-secondary">Completed in 14m</p>
+                <p className="fg-primary">
+                  Three parallel agents added passkey login — web, iOS, and the
+                  API — each in its own worktree, and the pipeline passed end to
+                  end.
+                </p>
+                <ul className="flex flex-col gap-1 fg-secondary">
+                  {bullets.map((bullet) => (
+                    <li key={bullet} className="flex gap-2">
+                      <span className="fg-secondary/60">•</span>
+                      <span>{bullet}</span>
+                    </li>
+                  ))}
+                </ul>
+                <p className="flex items-center gap-1.5 fg-success">
+                  <Check size={13} className="flex-none" />
+                  Pull request is ready for review.
+                </p>
+              </div>
+            </div>
+            {/* Composer */}
+            <div className="mt-auto p-3">
+              <Surface variant="sunken" corner="8">
+                <div className="flex items-center gap-2 px-3 py-2.5">
+                  <p className="min-w-0 flex-1 truncate fg-secondary">
+                    Send a message, @ to mention, / for commands
+                  </p>
+                  <ProductPreviewSend>
+                    <ArrowUp size={12} />
+                  </ProductPreviewSend>
+                </div>
+              </Surface>
+            </div>
           </div>
         </div>
       </div>
@@ -591,7 +594,8 @@ function PlanReviewMockup(): JSX.Element {
   return (
     <Surface
       aria-hidden="true"
-      variant="product-preview"
+      variant="elevated"
+      corner="16"
       padding="default"
       gap="group"
       className="w-full"
@@ -613,7 +617,7 @@ function PlanReviewMockup(): JSX.Element {
             <p>3. Return 429 with a Retry-After header.</p>
           </div>
         </div>
-        <Surface variant="inset" padding="compact" gap="inline">
+        <Surface variant="sunken" corner="8" padding="compact" gap="inline">
           <div className="flex items-center gap-2">
             <DisplayAvatar name="Jordan D" size="md" />
             <span className="text-xs font-medium fg-primary">Jordan</span>
@@ -646,7 +650,8 @@ function FeedMockup(): JSX.Element {
   return (
     <Surface
       aria-hidden="true"
-      variant="product-preview"
+      variant="elevated"
+      corner="16"
       padding="default"
       className="w-full"
     >
@@ -684,7 +689,8 @@ function StatsMockup(): JSX.Element {
   return (
     <Surface
       aria-hidden="true"
-      variant="product-preview"
+      variant="elevated"
+      corner="16"
       padding="default"
       gap="group"
       className="w-full"
@@ -752,7 +758,6 @@ function Showcases(): JSX.Element {
  * CTAs to link to their request status instead.
  */
 export function HomeLanding({
-  nonce,
   brand,
   pendingSession = false,
   signedIn = false,
@@ -765,7 +770,6 @@ export function HomeLanding({
   structuredData,
 }: {
   brand: WebBrandRuntime;
-  nonce?: string;
   pendingSession?: boolean;
   /**
    * Viewer already has a non-guest account session. `/` no longer branches on
@@ -785,28 +789,28 @@ export function HomeLanding({
   structuredData?: ReactNode;
 }): JSX.Element {
   if (hasMarketingSurface(brand)) {
+    const home = {
+      productName: brand.web.title,
+      autoActivateSignups,
+      signedIn,
+      heroDownload: {
+        brandDisplayName: brand.displayName,
+        internalReleasesUrl,
+        stream: releaseStream,
+        windowsDownloadAvailable,
+        platformDownloads,
+        initialHeroDestination,
+      },
+      mobileApps: brand.web.mobileApps,
+      pendingSession,
+      sourceRepository: sourceRepositoryFor(brand),
+    };
     return (
       <>
         {structuredData}
-        <UnstoppableCodeLanding
-          nonce={nonce}
-          defaultColorMode={brand.theme.defaultColorMode}
-          productName={brand.web.title}
-          autoActivateSignups={autoActivateSignups}
-          signedIn={signedIn}
-          heroDownload={{
-            brandDisplayName: brand.displayName,
-            internalReleasesUrl,
-            stream: releaseStream,
-            windowsDownloadAvailable,
-            platformDownloads,
-            initialHeroDestination,
-          }}
-          mobileApps={brand.web.mobileApps}
-          pendingSession={pendingSession}
-          sourceRepository={sourceRepositoryFor(brand)}
-          variant="home"
-        />
+        {/* The redesigned home page (Daniil, 2026-12-01 to 2026-12-03);
+            `/code` and `/work` keep the earlier landing. */}
+        <UnstoppableHomeAlt {...home} />
       </>
     );
   }
@@ -985,7 +989,7 @@ export function HomeLanding({
               ? "You're on the list — we let new accounts in as capacity opens up. Check back soon."
               : autoActivateSignups
                 ? 'Up and running in minutes, on the AI subscriptions you already have.'
-                : 'Sign in to join the approval queue — we let new accounts in as capacity opens up.'}
+                : 'Log in to join the approval queue — we let new accounts in as capacity opens up.'}
           </p>
           <div className="flex w-full flex-col items-center gap-3 pt-2 sm:w-auto">
             <HeroCta

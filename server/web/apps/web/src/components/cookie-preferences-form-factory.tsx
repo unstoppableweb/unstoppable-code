@@ -21,8 +21,6 @@ export interface CookiePreferencesFormHost {
   readonly SettingsRowsRow: typeof import('@canopy/ui-shared/components/settings/SettingsRows').SettingsRowsRow;
   readonly useCookieConsent: typeof import('./cookie-consent-provider').useCookieConsent;
 }
-const DIALOG_INTRO =
-  'Choose which optional tracking to allow. You can change your choices at any time.';
 const RELOAD_NOTICE =
   'Saving will reload this page to stop marketing tracking.';
 const SAVE_ERROR = 'We couldn’t save your preferences. Please try again.';
@@ -76,9 +74,10 @@ export function createCookiePreferencesForm({
       savePreferences(choices);
     };
     return (
-      <div ref={formRef} className="flex flex-col gap-4 px-6 pb-6 pt-4">
-        <p className="text-xs fg-secondary">{DIALOG_INTRO}</p>
-
+      <div
+        ref={formRef}
+        className="flex flex-col gap-4 text-pretty px-6 pb-6 pt-4"
+      >
         {CONSENT_CATEGORIES.map((category: ConsentCategory) => (
           // The shared row's label names the switch, so its text is a real
           // activation target.
@@ -135,7 +134,8 @@ export function createCookiePreferencesForm({
           />
         ) : null}
 
-        <div className="flex justify-end gap-2">
+        {/* Twice the rows' gap over the buttons (Daniil, 2026-12-04). */}
+        <div className="flex justify-end gap-2 pt-4">
           <Button
             type="button"
             variant="secondary"
@@ -154,7 +154,7 @@ export function createCookiePreferencesForm({
             data-testid="cookie-consent-save"
             onClick={(): void => save(draft)}
           >
-            {actionLabel ?? 'Save preferences'}
+            {actionLabel ?? 'Save'}
           </Button>
         </div>
       </div>

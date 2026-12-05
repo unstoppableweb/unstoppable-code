@@ -995,7 +995,7 @@ describe('resolver refusals', () => {
         connectionExternalId: CONNECTION_ID,
       },
       'refused:connection_paused',
-      new RegExp(`account/external-agents/${CONNECTION_ID}\\|Resume Slack`),
+      /account\/integrations\|Resume Slack> in Settings → Connections/,
     ],
     [
       { ok: false, reason: 'not_enabled' },
@@ -1075,7 +1075,11 @@ describe('send and open refusals', () => {
     });
 
   it.each([
-    [GATE_OFF, 'refused:desktop_gate_off', /turn on Listen for Slack mentions/],
+    [
+      GATE_OFF,
+      'refused:desktop_gate_off',
+      /Settings → Connections and select Turn on next to your Slack workspace/,
+    ],
     [
       GATE_UNAVAILABLE,
       'refused:desktop_gate_unavailable',

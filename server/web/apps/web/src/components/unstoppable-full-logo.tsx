@@ -13,6 +13,11 @@ export enum UnstoppableLogoVariant {
   AiInkWordmark = 'ai-ink-wordmark',
   /** Daniil's .ai lockup: blue striped U and white wordmark for dark surfaces. */
   AiWhite = 'ai-white',
+  /**
+   * The .ai lockup all in `currentColor`: the solid U with one filled ray at
+   * 56%, instead of the striped rays (Daniil, 2026-12-01, the landing header).
+   */
+  AiSolidInk = 'ai-solid-ink',
 }
 
 const RAY_FILL = '#00C9FF';
@@ -45,6 +50,49 @@ const WORDMARK_TRANSFORM = `translate(${
   WORDMARK_LEFT - WORDMARK_SCALE * KIT_WORDMARK_LEFT
 } ${KIT_WORDMARK_CENTER_Y * (1 - WORDMARK_SCALE)}) scale(${WORDMARK_SCALE})`;
 
+/**
+ * The landing header draws the `.ai` lockup at 157px for the 132 units it was
+ * before the 2026-12-02 resize, about 1.19px per unit. The gap and drop below
+ * are set in header pixels and converted with this.
+ */
+const AI_HEADER_PX_PER_UNIT = 157 / 132;
+
+/** Gap between the mark and the `.ai` lettering, in viewBox units: exactly
+ *  12px in the landing header (Daniil, 2026-12-02; it was 9 units, 10.7px).
+ *  The Mono.svg lettering sits 6 after the mark. */
+const AI_MARK_WORDMARK_GAP = 12 / AI_HEADER_PX_PER_UNIT;
+
+/** `.ai` lettering scale relative to Mono.svg, about its left edge and
+ *  vertical center, like WORDMARK_SCALE. 6% bigger than the earlier 1.05
+ *  (Daniil, 2026-12-02: "scale label just a biiit"). */
+const AI_WORDMARK_SCALE = 1.05 * 1.06;
+
+/**
+ * How far the lettering sits below the mark's vertical center, in viewBox
+ * units. The lab moved it "1px lower" (Daniil, 2026-12-02) from a step that
+ * sat 0.72px above the center, so it ends 0.28px below it in the header.
+ */
+const AI_WORDMARK_DROP = 0.235;
+
+// Fixed geometry of the Mono.svg `.ai` lettering.
+const KIT_AI_WORDMARK_LEFT = 28;
+const KIT_AI_WORDMARK_RIGHT = 123.34;
+
+const AI_WORDMARK_LEFT = MARK_RIGHT + AI_MARK_WORDMARK_GAP;
+const AI_WORDMARK_TRANSFORM = `translate(${
+  AI_WORDMARK_LEFT - AI_WORDMARK_SCALE * KIT_AI_WORDMARK_LEFT
+} ${
+  KIT_WORDMARK_CENTER_Y * (1 - AI_WORDMARK_SCALE) + AI_WORDMARK_DROP
+}) scale(${AI_WORDMARK_SCALE})`;
+
+/** viewBox width of the `.ai` lockup: the lettering's right edge, rounded
+ *  up, so the box fits the art (139 units since 2026-12-02; was 132).
+ *  Consumers size the lockup from it at their own pixels per unit. */
+export const UNSTOPPABLE_AI_LOGO_VIEW_WIDTH = Math.ceil(
+  AI_WORDMARK_LEFT +
+    AI_WORDMARK_SCALE * (KIT_AI_WORDMARK_RIGHT - KIT_AI_WORDMARK_LEFT),
+);
+
 /** viewBox size of the lockup; consumers derive pixel widths from a height
  *  via the exported UNSTOPPABLE_LOGO_ASPECT. */
 const UNSTOPPABLE_LOGO_VIEW_HEIGHT = 24;
@@ -58,6 +106,20 @@ const RAY_PATH = 'M22 2.34473V9.93093L0 18.8965L22 2.34473Z';
 
 const MARK_PATH =
   'M17.875 2V15.1034C17.875 18.9122 14.7968 22 11 22C7.20315 22 4.125 18.9122 4.125 15.1034V9.58621L8.25 7.31035V15.1034C8.25 15.7436 8.50351 16.3576 8.95477 16.8103C9.40603 17.2629 10.0181 17.5172 10.6562 17.5172C11.2944 17.5172 11.9065 17.2629 12.3577 16.8103C12.809 16.3576 13.0625 15.7436 13.0625 15.1034V4.65517L17.875 2Z';
+
+/**
+ * The solid mark alone, in the current ink: the U and its ray at 56%, on the
+ * lockup's 24-unit grid. The download page's QR codes draw it in their
+ * centre.
+ */
+export function UnstoppableSolidMark(): React.JSX.Element {
+  return (
+    <>
+      <path d={RAY_PATH} fill="currentColor" fillOpacity={0.56} />
+      <path d={MARK_PATH} fill="currentColor" />
+    </>
+  );
+}
 
 /** Wordmark glyphs; geometry shared by Default and White. */
 const WORDMARK_PATHS: string[] = [
@@ -135,7 +197,9 @@ export const UnstoppableFullLogo: React.FC<Props> = ({
   variant = UnstoppableLogoVariant.Default,
   ...props
 }) => {
+  const solidInk = variant === UnstoppableLogoVariant.AiSolidInk;
   const aiWordmark =
+    solidInk ||
     variant === UnstoppableLogoVariant.AiInkWordmark ||
     variant === UnstoppableLogoVariant.AiWhite;
   const mainFill =
@@ -144,27 +208,39 @@ export const UnstoppableFullLogo: React.FC<Props> = ({
     variant === UnstoppableLogoVariant.AiWhite
       ? '#FFFFFF'
       : variant === UnstoppableLogoVariant.InkWordmark ||
-          variant === UnstoppableLogoVariant.AiInkWordmark
+          variant === UnstoppableLogoVariant.AiInkWordmark ||
+          solidInk
         ? 'currentColor'
         : mainFill;
-  const striped = aiWordmark || variant === UnstoppableLogoVariant.Mono;
+  // The .ai and mono lockups share the lettering group below; only the
+  // default and white lockups draw the colored ray beside the kit wordmark.
+  const monoLettering = aiWordmark || variant === UnstoppableLogoVariant.Mono;
   const stripedMarkFill =
     variant === UnstoppableLogoVariant.Mono ? 'currentColor' : DEFAULT_FILL;
 
   return (
     <svg
-      viewBox={`0 0 ${aiWordmark ? 126 : UNSTOPPABLE_LOGO_VIEW_WIDTH} ${UNSTOPPABLE_LOGO_VIEW_HEIGHT}`}
+      viewBox={`0 0 ${aiWordmark ? UNSTOPPABLE_AI_LOGO_VIEW_WIDTH : UNSTOPPABLE_LOGO_VIEW_WIDTH} ${UNSTOPPABLE_LOGO_VIEW_HEIGHT}`}
       fill="none"
       xmlns="http://www.w3.org/2000/svg"
       aria-hidden="true"
       {...props}
     >
-      {striped ? (
+      {monoLettering ? (
         <g>
-          {MONO_MARK_PATHS.map((d, i) => (
-            <path key={i} data-striped-mark d={d} fill={stripedMarkFill} />
-          ))}
-          <g {...(aiWordmark ? {} : { transform: WORDMARK_TRANSFORM })}>
+          {solidInk ? (
+            <>
+              <path d={RAY_PATH} fill="currentColor" fillOpacity={0.56} />
+              <path d={MARK_PATH} fill="currentColor" />
+            </>
+          ) : (
+            MONO_MARK_PATHS.map((d, i) => (
+              <path key={i} data-striped-mark d={d} fill={stripedMarkFill} />
+            ))
+          )}
+          <g
+            transform={aiWordmark ? AI_WORDMARK_TRANSFORM : WORDMARK_TRANSFORM}
+          >
             {(aiWordmark ? AI_WORDMARK_PATHS : MONO_WORDMARK_PATHS).map(
               (d, i) => (
                 <path
@@ -208,8 +284,30 @@ export const UnstoppableFullLogo: React.FC<Props> = ({
  */
 export function UnstoppableBrandLockup({
   className,
+  mark = 'striped',
   ...rest
-}: React.HTMLAttributes<HTMLSpanElement>): React.JSX.Element {
+}: React.HTMLAttributes<HTMLSpanElement> & {
+  /**
+   * `solid` draws the whole lockup in the wrapper's `color`: the solid U and
+   * one ray at 56% (the landing header, Daniil, 2026-12-01). One SVG serves
+   * both themes then, since nothing in it is a fixed color.
+   */
+  mark?: 'striped' | 'solid';
+}): React.JSX.Element {
+  if (mark === 'solid') {
+    return (
+      <span
+        data-testid="unstoppable-brand-lockup"
+        className={className}
+        {...rest}
+      >
+        <UnstoppableFullLogo
+          className="block h-full w-full"
+          variant={UnstoppableLogoVariant.AiSolidInk}
+        />
+      </span>
+    );
+  }
   return (
     <span
       data-testid="unstoppable-brand-lockup"

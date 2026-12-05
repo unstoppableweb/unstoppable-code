@@ -6,7 +6,10 @@ import {
   type ReactNode,
   type ComponentPropsWithoutRef,
 } from 'react';
-import { ChatToolStepGroup } from './ChatToolStepGroup';
+import {
+  ChatToolStepGroup,
+  TurnFooterStatusLineContext,
+} from './ChatToolStepGroup';
 import { ChatCopyAction } from './chat/ChatCopyAction';
 import { PlanCopyAction, type PlanCopyState } from './chat/PlanCopyAction';
 import type { TurnCompletionStatus } from './chat/turn-completion-status';
@@ -15,6 +18,7 @@ import {
   completionStampTooltip,
   formatCompletionTimestamp,
 } from '../lib/format-completion-timestamp';
+import { CHAT_META_TEXT_CLASS } from '../primitives/control-button-shared';
 
 export interface TurnTimerProps {
   /** Epoch ms when the turn started. When omitted, no elapsed time is
@@ -270,7 +274,7 @@ export function TurnFooterRow({
   const className =
     variant === 'actions'
       ? `group/footer flex justify-end gap-0.5 pointer-coarse:gap-4 ${CLEAN_TURN_FOOTER_CONTROLS_CLASSNAME}`
-      : `group/footer flex min-h-7 box-content items-center gap-1.5 pointer-coarse:gap-4 text-s fg-secondary ${inset ? 'px-3' : ''} ${hostTurnGap ? 'pb-3' : 'pb-5'} ${CLEAN_TURN_FOOTER_CONTROLS_CLASSNAME}`;
+      : `group/footer flex min-h-7 box-content items-center gap-1.5 pointer-coarse:gap-4 ${CHAT_META_TEXT_CLASS} ${inset ? 'px-3' : ''} ${hostTurnGap ? 'pb-3' : 'pb-5'} ${CLEAN_TURN_FOOTER_CONTROLS_CLASSNAME}`;
   return (
     <div
       {...props}
@@ -291,7 +295,11 @@ export function TurnFooterRow({
       // event right after this blur, which marks the row again.
       onBlurCapture={(): void => setFocusWithin(false)}
     >
-      {children}
+      {/* A timer row's status line ("Thinking"), host-supplied or default,
+          is a minor info line like the row's other words. */}
+      <TurnFooterStatusLineContext.Provider value={variant === 'timer'}>
+        {children}
+      </TurnFooterStatusLineContext.Provider>
     </div>
   );
 }
@@ -770,7 +778,7 @@ export function TurnTimer({
             <span
               data-testid="turn-timer-relative"
               // Timestamps keep their quiet ink while the turn is hovered or focused.
-              className={`pl-1 shrink-0 whitespace-nowrap text-xs proportional-nums fg-tertiary ${reveal}`}
+              className={`pl-1 shrink-0 whitespace-nowrap proportional-nums ${CHAT_META_TEXT_CLASS} ${reveal}`}
             >
               {relativeLabel}
             </span>
@@ -785,5 +793,37 @@ export function TurnTimer({
           );
         })()}
     </TurnFooterRow>
+  );
+}
+
+/**
+ * The standard time line under a message another Bot, Task, project or
+ * workflow sent. Those messages start no turn here, so they have no turn
+ * footer of their own. Copy stays on the bubble's hover.
+ */
+export function AgentSentStampLine({
+  timestamp,
+}: {
+  timestamp: number;
+}): JSX.Element | null {
+  const relativeLabel = useCompletionStampLabel(timestamp);
+  const hover = completionStampTooltip(timestamp, undefined);
+  if (relativeLabel == null) return null;
+  const stamp = (
+    <span
+      data-testid="agent-sent-stamp-relative"
+      className={`shrink-0 whitespace-nowrap proportional-nums ${CHAT_META_TEXT_CLASS}`}
+    >
+      {relativeLabel}
+    </span>
+  );
+  // 8px under the bubble, like a reply's footer under its text: a column
+  // with the turn's 8px gap supplies it, elsewhere the padding does.
+  return (
+    <div className="pt-2 [.gap-2>&]:pt-0">
+      <TurnFooterRow inset={true} data-testid="agent-sent-stamp">
+        {hover === undefined ? stamp : <Tooltip label={hover}>{stamp}</Tooltip>}
+      </TurnFooterRow>
+    </div>
   );
 }

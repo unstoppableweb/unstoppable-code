@@ -5,7 +5,6 @@ import { redirect } from 'next/navigation';
 import { resolveMarketingViewerSession } from '@/lib/marketing-chrome-flags';
 import { HomeLanding } from '@/components/home-landing';
 import { MarketingLandingJsonLd } from '@/components/seo/json-ld';
-import { faqItems } from '@/components/unstoppable-comparison-data';
 import { hasMarketingSurface } from '@/lib/marketing-surface';
 import { isMarketingSiteEnabled } from '@/lib/marketing-site';
 import { getBrandForCurrentRequest } from '@/lib/brand';
@@ -15,6 +14,7 @@ import {
 } from '@/lib/request-origin';
 import { buildBrandMetadata } from '@/lib/metadata';
 import {
+  homeFaqItems,
   homepageKeywordsForBrand,
   homepageShareDescriptionForBrand,
   homepageTitleForBrand,
@@ -56,7 +56,10 @@ export async function generateMetadata(): Promise<Metadata> {
   };
 }
 
-/** The FAQ is part of the graph only where the marketing landing shows it. */
+/**
+ * The FAQ is part of the graph only where the marketing landing shows it, and
+ * lists the same questions the page shows.
+ */
 function homeStructuredData(
   brand: WebBrandRuntime,
   heroDownload: MarketingDownloadConfig,
@@ -65,7 +68,9 @@ function homeStructuredData(
     <MarketingLandingJsonLd
       brand={brand}
       download={heroDownload}
-      faq={hasMarketingSurface(brand) ? faqItems(brand.web.title) : undefined}
+      faq={
+        hasMarketingSurface(brand) ? homeFaqItems(brand.web.title) : undefined
+      }
     />
   );
 }
@@ -116,7 +121,6 @@ export default async function HomePage(): Promise<JSX.Element> {
     ]);
     return (
       <HomeLanding
-        nonce={currentHeaders.get('x-nonce') ?? undefined}
         brand={brand}
         pendingSession
         releaseStream={heroDownload.stream}
@@ -153,7 +157,6 @@ export default async function HomePage(): Promise<JSX.Element> {
 
   return (
     <HomeLanding
-      nonce={currentHeaders.get('x-nonce') ?? undefined}
       brand={brand}
       signedIn={signedIn}
       autoActivateSignups={autoActivateSignups}

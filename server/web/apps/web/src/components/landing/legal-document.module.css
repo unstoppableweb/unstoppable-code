@@ -1,0 +1,137 @@
+/*
+ * Terms and Privacy on the landing grid (Daniil, 2026-12-02), following the
+ * changelog: the same hero inset and end padding, the same left column (4 of
+ * 12 at wide, as the release meta) and the same hairline blocks as the
+ * changelog's change groups (a hairline, 32 above and below the text).
+ */
+.page {
+  --lg-header: var(--uc-header-height, 65px);
+  padding-bottom: 160px;
+}
+
+.page h1,
+.page p {
+  text-wrap: pretty;
+}
+
+.hero {
+  padding-top: 80px;
+}
+
+/* The changelog's 96 from the title to the first divider. */
+.intro {
+  padding-top: 96px;
+  padding-bottom: 32px;
+}
+
+@media (min-width: 720px) and (max-width: 1079px) {
+  .bodyCell {
+    grid-column: 8 / 20;
+  }
+}
+
+@media (min-width: 1080px) {
+  .metaCell {
+    grid-column: 1 / 13;
+  }
+}
+
+/* The page's own text, not mono, its line on the lead's first line
+ * (Daniil, 2026-12-04): 16/24 beside the lead's 17/28, so 2 down. */
+.effective {
+  margin: 0;
+  padding-top: 2px;
+  color: var(--fg-tertiary);
+  font-size: var(--text-m);
+  line-height: var(--text-m--line-height);
+}
+
+.lead {
+  margin: 0;
+  color: var(--fg-secondary);
+}
+
+.section {
+  position: relative;
+  padding-top: 32px;
+  padding-bottom: 32px;
+}
+
+.section::before {
+  content: '';
+  position: absolute;
+  top: 0;
+  left: 50%;
+  width: min(
+    var(--landing-max, 1200px),
+    calc(100% - 2 * var(--landing-margin, 24px))
+  );
+  height: var(--border-hairline);
+  background: var(--line-quaternary);
+  pointer-events: none;
+  transform: translateX(-50%);
+}
+
+/* Sticky under the header while its section scrolls, as the release meta. */
+.heading {
+  position: sticky;
+  top: calc(var(--lg-header) + 32px);
+  margin: 0;
+  color: var(--fg-primary);
+  font-size: var(--text-m);
+  font-weight: 500;
+  line-height: var(--text-m--line-height);
+}
+
+.body {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: 16px;
+  overflow-wrap: anywhere;
+}
+
+.body p {
+  margin: 0;
+  color: var(--fg-secondary);
+  font-size: var(--text-m);
+  line-height: var(--text-m--line-height);
+}
+
+/* One column on phones: the heading above its text, no longer sticky. The
+ * spacing is the home page's phone rhythm (Daniil, 2026-12-03: "same way as
+ * downloads, update paddings on terms, privacy and changelog pages"): 64
+ * from the header to the title, 16 to the date, 16 to the intro, 32 to the
+ * first divider; each section is a row, 24 above and below its text as the
+ * home page's questions, with 16 from its heading to its text; 64 from the
+ * last section to the footer. */
+@media (max-width: 719px) {
+  .page {
+    padding-bottom: 40px;
+  }
+
+  .hero {
+    padding-top: 64px;
+  }
+
+  .metaCell + .bodyCell {
+    padding-top: 16px;
+  }
+
+  .heading {
+    position: static;
+  }
+
+  .intro {
+    padding-top: 16px;
+  }
+
+  .effective {
+    padding-top: 0;
+  }
+
+  .section {
+    padding-top: calc(24px + var(--border-hairline));
+    padding-bottom: 24px;
+  }
+}

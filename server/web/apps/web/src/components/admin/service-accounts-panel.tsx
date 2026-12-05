@@ -99,8 +99,8 @@ export function ServiceAccountsPanel(): JSX.Element {
             Service accounts
           </Heading>
           <p className="max-w-xl text-s fg-secondary">
-            API-only automation principals. Service accounts cannot sign in;
-            they authenticate with API keys created after the account exists.
+            API-only automation principals. Service accounts cannot log in; they
+            authenticate with API keys created after the account exists.
           </p>
         </Stack>
         <Button
@@ -143,7 +143,7 @@ export function ServiceAccountsPanel(): JSX.Element {
       )}
 
       {status === 'ready' && accounts.length > 0 && (
-        <Surface variant="outline" size="small">
+        <Surface variant="outline" corner="8">
           <ul className="divide-y">
             {accounts.map((account) => (
               <ServiceAccountRow key={account.id} account={account} />
@@ -285,7 +285,7 @@ export function CreateServiceAccountDialog({
     >
       <form onSubmit={handleSubmit} className="flex flex-col gap-4">
         <p className="text-s fg-secondary">
-          Service accounts cannot sign in. The account email is generated
+          Service accounts cannot log in. The account email is generated
           automatically, and API keys are created after the account exists.
         </p>
 

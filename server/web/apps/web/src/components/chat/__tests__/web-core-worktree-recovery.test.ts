@@ -152,6 +152,7 @@ const RESULTS: Record<string, (params: Record<string, unknown>) => unknown> = {
       { worktreeId: String(params.worktreeId) },
       {
         readListing: jest.fn(),
+        readWorkspace: jest.fn(),
         listWorkspaces: jest.fn(),
         getWorktree: async () => ({ ...worktree, creation }),
       },

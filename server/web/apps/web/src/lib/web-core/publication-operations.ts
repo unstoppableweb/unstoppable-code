@@ -75,7 +75,7 @@ export const WEB_CORE_PUBLICATION_OPERATIONS = {
         const user = await getCanopyApiUserForWebSession(session.request, {
           sessionUser: session.user,
         });
-        if (!user) throw refuse('unauthenticated', 'Sign in to stop sharing.');
+        if (!user) throw refuse('unauthenticated', 'Log in to stop sharing.');
         try {
           return tombstone(
             await deleteSharedPlanRecord(user, params.publicationId, {

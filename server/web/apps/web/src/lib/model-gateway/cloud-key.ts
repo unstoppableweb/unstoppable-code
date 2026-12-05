@@ -10,6 +10,7 @@ import type { Prisma } from '../../../generated/client';
 import { TeamServiceError } from '@/lib/teams/team-permissions';
 import { CLEARED_CLOUD_GATEWAY_KEY_FIELDS } from './cloud-key-clear';
 import { discoverPublicGateway } from './discovery';
+import { parseAiGatewayKind } from '@canopy/protocol/model-gateway/presets';
 import { requireGatewaySettings } from './service';
 import { validateGatewayState } from './validation';
 
@@ -69,6 +70,7 @@ async function findMembership(
             select: {
               enforceMemberModelGateway: true,
               modelGatewayBaseUrl: true,
+              modelGatewayKind: true,
               modelGatewayModels: true,
             },
           },
@@ -96,6 +98,8 @@ async function findMembership(
     joinedAt: membership.createdAt,
     key: membership.cloudAiGatewayKey,
     baseUrl,
+    // The probe reads Bob's model list at a custom Bob URL.
+    kind: baseUrl ? parseAiGatewayKind(config?.modelGatewayKind) : null,
     enabled,
   };
 }
@@ -154,6 +158,7 @@ export async function saveCloudGatewayKey(
   const probe = await discoverPublicGateway({
     baseUrl: membership.baseUrl,
     apiKey,
+    ...(membership.kind ? { kind: membership.kind } : {}),
   });
   if (probe.status === 'unauthorized')
     throw new TeamServiceError(400, 'The AI gateway rejected this key.', {

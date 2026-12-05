@@ -142,6 +142,9 @@ const LISTING: CloudWorkspaceListing = {
 
 const reads = (body: CloudWorkspaceListing): WebCoreWorkspaceReads => ({
   readListing: async () => body,
+  readWorkspace: async (_user, workspaceId) =>
+    body.workspaces.find(({ externalId }) => externalId === workspaceId) ??
+    null,
   listWorkspaces: async () => body.workspaces,
   getWorktree: async () => WORKTREE,
 });
@@ -257,7 +260,7 @@ describe('the cloud listing over the web core (CAN-6092, CAN-6093)', () => {
       fetch: async () =>
         new Response(
           JSON.stringify({
-            error: { kind: 'unauthenticated', message: 'Sign in.' },
+            error: { kind: 'unauthenticated', message: 'Log in.' },
           }),
           { status: 401, headers: { 'content-type': 'application/json' } },
         ),

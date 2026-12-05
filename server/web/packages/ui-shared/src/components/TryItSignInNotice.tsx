@@ -229,7 +229,7 @@ export function TryItSignInNotice({
               disabled={disabled}
               testId={`${testId}-sign-in`}
             >
-              Sign in to continue
+              Log in to continue
             </AuthControl>
           )}
         </>
@@ -239,24 +239,24 @@ export function TryItSignInNotice({
     return promptSaved ? (
       <Notice
         {...common}
-        title={`Sign in to use ${capabilityName}`}
+        title={`Log in to use ${capabilityName}`}
         actions={actions}
       >
         {needsCredits
           ? creditsBody
           : selectOnly
-            ? 'Your prompt stays in the composer. Send it after you sign in.'
-            : 'Your prompt is saved so you can continue after sign-in.'}
+            ? 'Your prompt stays in the composer. Send it after you log in.'
+            : 'Your prompt is saved so you can continue after login.'}
       </Notice>
     ) : (
       <Notice {...common} actions={actions}>
-        {needsCredits ? creditsBody : <>Sign in to use {capabilityName}.</>}
+        {needsCredits ? creditsBody : <>Log in to use {capabilityName}.</>}
       </Notice>
     );
   }
 
   if (state === 'signing-in') {
-    return <Notice {...common}>Signing in…</Notice>;
+    return <Notice {...common}>Logging in…</Notice>;
   }
 
   if (state === 'continuing') {
@@ -287,7 +287,7 @@ export function TryItSignInNotice({
       >
         {setup?.requiresSignIn === false
           ? `Connecting ${capabilityName}…`
-          : `Waiting for ${capabilityName} sign-in…`}
+          : `Waiting for ${capabilityName} login…`}
       </Notice>
     );
   }
@@ -390,7 +390,7 @@ export function TryItSignInNotice({
       {...common}
       data-retry="authentication"
       intent="attention"
-      title="Sign-in didn't finish"
+      title="Login didn't finish"
       actions={
         signIn ? (
           <AuthControl

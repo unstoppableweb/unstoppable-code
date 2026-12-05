@@ -78,7 +78,7 @@ export function directNoticeProps(
         case 'unauthorized':
           return {
             state: 'unauthorized',
-            title: `Sign in again to use ${REMOTE_CONTROL_LABEL}`,
+            title: `Log in again to use ${REMOTE_CONTROL_LABEL}`,
           };
         case 'too_many_devices':
           // The connection owner's existing message for the relay's cap.

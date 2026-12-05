@@ -2913,7 +2913,7 @@ export function RemoteControlNewTaskView({
           data-testid="remote-control-new-task"
         >
           <div className="relative mx-auto flex w-full max-w-3xl flex-col items-center gap-6 self-start p-6">
-            <Surface variant="group">
+            <Surface variant="subtle">
               <div className="flex flex-col items-center gap-3 px-4 py-3">
                 <p className="text-center text-s fg-secondary">
                   Add a project before creating a task
@@ -3478,7 +3478,7 @@ export function RemoteControlNewTaskView({
                     }}
                   />
                 ) : (
-                  <Surface variant="card" padding="compact">
+                  <Surface variant="base" corner="16" padding="compact">
                     <p className="text-s fg-secondary">
                       No workflows with task_ready trigger found
                     </p>

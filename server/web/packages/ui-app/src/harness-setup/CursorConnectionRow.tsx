@@ -398,12 +398,12 @@ export function CursorConnectionRow({
             ? 'Signing out of Cursor…'
             : status.phase === 'signing-in'
               ? status.signInUrl
-                ? `Open the Cursor sign-in on ${host.wording.cursorSignInDevice} to finish`
-                : 'Finish signing in with your browser'
+                ? `Open the Cursor login on ${host.wording.cursorSignInDevice} to finish`
+                : 'Finish logging in with your browser'
               : changingAccount
                 ? // The pre-flight read can take seconds and can refuse, so
                   // this must not claim a sign-out that has not run.
-                  'Checking the Cursor sign-in…'
+                  'Checking the Cursor login…'
                 : 'Preparing Cursor…';
   const action = settingUp ? (
     // The hint answers what Connect installs, without a paragraph.
@@ -441,25 +441,25 @@ export function CursorConnectionRow({
     <Tooltip
       label={
         account === null
-          ? 'Opens your browser to sign in to Cursor.'
+          ? 'Opens your browser to log in to Cursor.'
           : host.computerPlatform === undefined ||
               host.computerPlatform === 'darwin'
-            ? `Signs out the Cursor CLI on ${computer}, then opens your browser to sign in to Cursor.`
-            : `Signs out Cursor in ${host.wording.cursorAppSignIn}, then opens your browser to sign in to Cursor. A Cursor CLI you installed yourself stays signed in.`
+            ? `Signs out the Cursor CLI on ${computer}, then opens your browser to log in to Cursor.`
+            : `Signs out Cursor in ${host.wording.cursorAppSignIn}, then opens your browser to log in to Cursor. A Cursor CLI you installed yourself stays signed in.`
       }
       contentClassName="max-w-64 whitespace-normal"
     >
       <ProviderRowAction
         data-testid="cursor-change-account"
         aria-label={
-          account === null ? 'Sign in to Cursor' : 'Change Cursor account'
+          account === null ? 'Log in to Cursor' : 'Change Cursor account'
         }
         disabled={busy}
         onClick={(): void => {
           void state.changeAccount(account === null ? 'sign-in' : 'change');
         }}
       >
-        {account === null ? 'Sign in' : 'Change account'}
+        {account === null ? 'Log in' : 'Change account'}
       </ProviderRowAction>
     </Tooltip>
   );
@@ -550,11 +550,11 @@ export function CursorConnectionRow({
                     className="block"
                   >
                     {accountUnavailable ? (
-                      'Could not check the Cursor sign-in'
+                      'Could not check the Cursor login'
                     ) : account === undefined ? (
-                      'Checking sign-in…'
+                      'Checking login…'
                     ) : account === null ? (
-                      'Sign in to use your Cursor account'
+                      'Log in to use your Cursor account'
                     ) : (
                       // One line, as on the Claude / Codex rows: the account,
                       // then the plan after a middle dot when it is known.
@@ -597,7 +597,7 @@ export function CursorConnectionRow({
                   host.openSignInLink(status.signInUrl, 'cursor');
               }}
             >
-              Open sign-in
+              Open login
             </Button>
           )}
           {inProgress && (

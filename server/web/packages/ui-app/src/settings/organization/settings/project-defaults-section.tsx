@@ -29,7 +29,6 @@ import {
   organizationRecommendationRows,
   recommendationListFull,
 } from '../../../capability/project-setup/recommended-connectors-model';
-import type { AccountOrganizationSettingsClient } from '@canopy/app-core/settings';
 import type { OrganizationDetail } from '@canopy/protocol/settings/organization';
 import {
   CAPABILITY_SETUP_INVALID_ITEM_CODE,
@@ -49,9 +48,10 @@ import {
 } from '@canopy/ui-shared/lib/replay-privacy';
 import type {
   CapabilitySetupConnectorRef,
+  CapabilitySetupItemRef,
   CapabilitySetupRecommendedConnectorItem,
   CapabilitySetupRecommendedConnectorRef,
-  CapabilitySetupItemRef,
+  OrganizationRecommendedConnector,
 } from '@canopy/protocol/canopy-core';
 import {
   availableDefaultRefs,
@@ -65,6 +65,7 @@ import {
   type ProjectDefaultRow,
   type ProjectDefaultsState,
 } from './project-defaults-model';
+import { OrganizationRecommendedConnectorsCard } from './recommended-connectors-card';
 
 const PROJECT_DEFAULTS_ERROR_SCOPE = 'settings.organization.project-defaults';
 
@@ -113,6 +114,22 @@ function shownKinds(
   return agentsAndPipelinesEnabled
     ? ['skill', 'plugin', 'agent', 'pipeline']
     : ['skill', 'plugin'];
+}
+
+function readOnlyRecommendationsFromDefaults(
+  items: readonly CapabilitySetupRecommendedConnectorItem[],
+): OrganizationRecommendedConnector[] {
+  return items.map((item) => ({
+    ref: item.ref,
+    serverKey: item.ref.serverKey,
+    name: item.name,
+    logoUrl: item.logoUrl,
+    desktopOnly: item.desktopOnly,
+    available: item.available,
+    organizationDefault: true,
+    projects: [],
+    excludedProjects: [],
+  }));
 }
 
 /**
@@ -333,6 +350,12 @@ export function ProjectDefaultsSection({
     </div>
   );
 
+  const showRecommendedCard = state.recommendedConnectors !== undefined;
+  const readOnlyRecommendations =
+    state.recommendedConnectors === undefined
+      ? []
+      : readOnlyRecommendationsFromDefaults(state.recommendedConnectors.items);
+
   return (
     <div
       className="flex flex-col gap-10"
@@ -368,7 +391,7 @@ export function ProjectDefaultsSection({
       {/* With nothing shared, the page is only empty when it has no
           connectors either. Beside the Connectors card, each card keeps its
           place with an empty row, as it looks once something is shared. */}
-      {total === 0 && state.connectors !== null ? (
+      {total === 0 && (state.connectors !== null || showRecommendedCard) ? (
         cards
       ) : total === 0 ? (
         agentsAndPipelinesEnabled ? (
@@ -410,27 +433,9 @@ export function ProjectDefaultsSection({
           )}
         </div>
       )}
-      {(state.connectors !== null ||
-        state.recommendedConnectors !== undefined) && (
+      {state.connectors !== null && (
         <ProjectDefaultConnectorsCard
-          client={client}
-          orgId={orgId}
-          canEdit={state.canEdit}
-          recommendations={state.recommendedConnectors?.items ?? []}
-          canRecommend={state.recommendedConnectors !== undefined}
-          onRecommendationChange={(ref, on) =>
-            void save(`recommended:${ref.serverKey}`, on, {
-              items: availableDefaultRefs(state.items),
-              recommendedConnectors: organizationRecommendationsWith(
-                state.recommendedConnectors?.items ?? [],
-                ref,
-                on,
-              ),
-            })
-          }
-          rows={projectDefaultConnectorRows(
-            state.connectors ?? { items: [], candidates: [] },
-          ).map((row) =>
+          rows={projectDefaultConnectorRows(state.connectors).map((row) =>
             pending?.key === row.key ? { ...row, isDefault: pending.on } : row,
           )}
           disabled={busy}
@@ -438,35 +443,88 @@ export function ProjectDefaultsSection({
           onToggle={(row, on) => void toggleConnector(row, on)}
         />
       )}
+      {showRecommendedCard &&
+        state.recommendedConnectors !== undefined &&
+        (state.canEdit ? (
+          <OrganizationRecommendedConnectorsCard
+            organizationId={orgId}
+            canEdit={!stale}
+            defaultAddMode="every"
+            onChanged={reload}
+            unavailableFallback={
+              <SettingsCard
+                title="Recommended connectors"
+                subtitle="Each person connects their own account. A connector added here is recommended for every project, including new ones."
+                testId="organization-project-defaults-recommended-fallback"
+              >
+                <RecommendedConnectorRows
+                  rows={organizationRecommendationRows(
+                    state.recommendedConnectors.items,
+                  )}
+                  organizationDefaults
+                  canEdit={state.canEdit}
+                  disabled={busy}
+                  onChange={(row, on) =>
+                    void save(`recommended:${row.ref.serverKey}`, on, {
+                      items: availableDefaultRefs(state.items),
+                      recommendedConnectors: organizationRecommendationsWith(
+                        state.recommendedConnectors?.items ?? [],
+                        row.ref,
+                        on,
+                      ),
+                    })
+                  }
+                />
+                <RecommendedConnectorPicker
+                  key={orgId}
+                  client={client}
+                  scope={{ kind: 'organization', organizationId: orgId }}
+                  connections={[]}
+                  canEditConnections={false}
+                  canEditRecommendations={state.canEdit}
+                  excluded={state.recommendedConnectors.items.map(
+                    (item) => item.ref,
+                  )}
+                  atLimit={recommendationListFull(
+                    state.recommendedConnectors.items.map((item) => item.ref),
+                  )}
+                  disabled={busy}
+                  onAddRecommendation={(item) =>
+                    void save(`recommended:${item.ref.serverKey}`, true, {
+                      items: availableDefaultRefs(state.items),
+                      recommendedConnectors: organizationRecommendationsWith(
+                        state.recommendedConnectors?.items ?? [],
+                        item.ref,
+                        true,
+                      ),
+                    })
+                  }
+                />
+              </SettingsCard>
+            }
+          />
+        ) : (
+          <OrganizationRecommendedConnectorsCard
+            organizationId={orgId}
+            items={readOnlyRecommendations}
+            canEdit={false}
+            scopeKnown={false}
+          />
+        ))}
     </div>
   );
 }
 
 /**
- * The organization's connections (CAN-6246): a connection that is on is
- * a default for every project, so people on each project can use it.
+ * The organization's shared connections (CAN-6246): a connection that is on
+ * is a default for every project, so people on each project can use it.
  */
 function ProjectDefaultConnectorsCard({
   rows,
   disabled,
   pendingKey,
   onToggle,
-  client,
-  orgId,
-  recommendations,
-  canRecommend,
-  canEdit,
-  onRecommendationChange,
 }: {
-  client: AccountOrganizationSettingsClient;
-  orgId: string;
-  recommendations: readonly CapabilitySetupRecommendedConnectorItem[];
-  canRecommend: boolean;
-  canEdit: boolean;
-  onRecommendationChange: (
-    ref: CapabilitySetupRecommendedConnectorRef,
-    on: boolean,
-  ) => void;
   rows: readonly ProjectDefaultConnectorRow[];
   disabled: boolean;
   pendingKey: string | null;
@@ -474,8 +532,8 @@ function ProjectDefaultConnectorsCard({
 }): JSX.Element {
   return (
     <ScrollableProjectDefaultsCard
-      title="Connectors"
-      subtitle="A connector that is on is in every project, including new ones. Only people added to a project can use it there."
+      title="Shared connections"
+      subtitle="A connection that is on is in every project, including new ones. Only people added to a project can use it there."
       testId="organization-project-defaults-connectors"
     >
       {rows.length === 0 ? (
@@ -503,7 +561,7 @@ function ProjectDefaultConnectorsCard({
                   <Badge>Bot</Badge>
                 )}
                 {!row.available && <Badge>Unavailable</Badge>}
-                {row.needsSignIn && <Badge tone="warning">Needs sign-in</Badge>}
+                {row.needsSignIn && <Badge tone="warning">Needs login</Badge>}
               </div>
               {!row.available ? (
                 <p className="text-xs text-pretty fg-secondary">
@@ -530,28 +588,6 @@ function ProjectDefaultConnectorsCard({
           </div>
         ))
       )}
-      <RecommendedConnectorRows
-        rows={organizationRecommendationRows(recommendations)}
-        organizationDefaults
-        canEdit={canEdit}
-        disabled={disabled}
-        onChange={(row, on) => onRecommendationChange(row.ref, on)}
-      />
-      <RecommendedConnectorPicker
-        key={orgId}
-        client={client}
-        scope={{ kind: 'organization', organizationId: orgId }}
-        // Each organization connection already has its own switch above.
-        connections={[]}
-        canEditConnections={false}
-        canEditRecommendations={canEdit && canRecommend}
-        excluded={recommendations.map((item) => item.ref)}
-        atLimit={recommendationListFull(
-          recommendations.map((item) => item.ref),
-        )}
-        disabled={disabled}
-        onAddRecommendation={(item) => onRecommendationChange(item.ref, true)}
-      />
     </ScrollableProjectDefaultsCard>
   );
 }

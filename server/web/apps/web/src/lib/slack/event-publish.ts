@@ -6,12 +6,17 @@
 // not cover client auth or topic setup on a cold pod. A publish that succeeds
 // after the deadline still stamps the row, so a slow success is not
 // republished; a stamp that fails leaves the row pending, and the sweeper
-// republishes it (the worker's claim absorbs the duplicate).
+// republishes it (the worker's claim absorbs the duplicate). The race and the
+// stamp are the channel core's (`publishJobAndStamp` in `messaging-channels/core/ingress.ts`).
 // ---------------------------------------------------------------------------
 
 import 'server-only';
 import type { PublishResult } from '@canopy/pubsub';
 import { loggerFor } from '@/lib/logger';
+import {
+  publishJobAndStamp,
+  type ChannelPublishOutcome,
+} from '@/lib/messaging-channels/core/ingress';
 import {
   SLACK_DISPATCH_JOB_SCHEMA_VERSION,
   type SlackDispatchJob,
@@ -30,35 +35,15 @@ export type PublishSlackDispatchJob = (
  * - `stamp_failed`: the job was published but the stamp failed; the row
  *   stays pending and will be republished.
  */
-export type PublishAndStampOutcome = 'published' | 'deferred' | 'stamp_failed';
+export type PublishAndStampOutcome = ChannelPublishOutcome;
 
 const log = loggerFor('slack/events');
 
-const TIMED_OUT = Symbol('timed-out');
-
-async function stamp(
-  store: SlackEventStore,
-  event: ClaimedSlackEvent,
-  now: () => Date,
-): Promise<boolean> {
-  try {
-    await store.markPublished(
-      { teamId: event.teamId, appId: event.appId, eventId: event.eventId },
-      now(),
-    );
-    return true;
-  } catch (error) {
-    log.warn('Slack event publish stamp failed', {
-      teamId: event.teamId,
-      appId: event.appId,
-      eventId: event.eventId,
-      ...errorLogFields(error),
-    });
-    return false;
-  }
-}
-
-export async function publishAndStamp(
+/**
+ * Publishes the IDs-only dispatch job and stamps the row, through the
+ * channel core's `publishJobAndStamp` (CAN-9003). Never rejects.
+ */
+export function publishAndStamp(
   store: SlackEventStore,
   publish: PublishSlackDispatchJob,
   event: ClaimedSlackEvent,
@@ -72,23 +57,19 @@ export async function publishAndStamp(
     eventId: event.eventId,
     eventType: event.eventType,
   };
-  const publishing: Promise<PublishResult['status']> = publish(job).then(
-    (result) => result.status,
-    () => 'failed' as const,
-  );
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const deadline = new Promise<typeof TIMED_OUT>((resolve) => {
-    timer = setTimeout(() => resolve(TIMED_OUT), deadlineMs);
+  return publishJobAndStamp({
+    key: { teamId: event.teamId, appId: event.appId, eventId: event.eventId },
+    publish: () => publish(job),
+    markPublished: (key, at) => store.markPublished(key, at),
+    deadlineMs,
+    now,
+    onStampFailed: (error) => {
+      log.warn('Slack event publish stamp failed', {
+        teamId: event.teamId,
+        appId: event.appId,
+        eventId: event.eventId,
+        ...errorLogFields(error),
+      });
+    },
   });
-  const first = await Promise.race([publishing, deadline]);
-  clearTimeout(timer);
-  if (first === TIMED_OUT) {
-    // A late success still stamps; `stamp` never rejects.
-    void publishing.then((status) =>
-      status === 'published' ? stamp(store, event, now) : undefined,
-    );
-    return 'deferred';
-  }
-  if (first !== 'published') return 'deferred';
-  return (await stamp(store, event, now)) ? 'published' : 'stamp_failed';
 }

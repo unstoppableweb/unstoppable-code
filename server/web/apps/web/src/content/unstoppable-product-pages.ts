@@ -392,7 +392,7 @@ const agencyPages: ProductPageDefinition[] = [
       {
         question: 'What does it cost?',
         answer:
-          'Every app feature is free when you sign in, including teammates, so start with one person using their own AI subscription and add people as you go. Buy AI credits when you want agents to run without a personal subscription. Usage stays visible by client so you can understand what each account costs.',
+          'Every app feature is free when you log in, including teammates, so start with one person using their own AI subscription and add people as you go. Buy AI credits when you want agents to run without a personal subscription. Usage stays visible by client so you can understand what each account costs.',
       },
     ],
     visualLabel: 'partner / blueprint-console',

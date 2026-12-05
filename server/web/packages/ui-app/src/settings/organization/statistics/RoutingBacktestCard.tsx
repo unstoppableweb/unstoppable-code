@@ -256,7 +256,8 @@ export function RoutingBacktestCard({
 
   return (
     <Surface
-      variant={variant === 'inset' ? 'group' : 'raised'}
+      variant={variant === 'inset' ? 'subtle' : 'elevated'}
+      corner={variant === 'inset' ? '12' : '16'}
       padding="default"
       gap="group"
       data-testid="routing-backtest-card"

@@ -27,7 +27,10 @@ import {
   type ModelGatewayModel,
 } from '@canopy/protocol/canopy-server';
 import { gatewayHostname } from '@canopy/protocol/model-gateway/discovery';
-import { matchAiGatewayPreset } from '@canopy/protocol/model-gateway/presets';
+import {
+  isCustomPresetUrl,
+  resolveAiGatewayPreset,
+} from '@canopy/protocol/model-gateway/presets';
 import {
   SettingsConfirmDialog,
   useSettingsAiGatewayConnectionKey,
@@ -230,7 +233,7 @@ function ConfiguredAiGateway({
   };
 
   const label = aiGatewayLabel(config, adapter.fallbackName);
-  const preset = matchAiGatewayPreset(config.baseUrl);
+  const preset = resolveAiGatewayPreset(config.baseUrl, config.gatewayKind);
   const lastModel = config.enabled && config.models.length === 1;
 
   return (
@@ -282,8 +285,9 @@ function ConfiguredAiGateway({
                 />
               </div>
               {/* A preset's mark and name already say which gateway it
-                  is; only a custom URL needs the URL to tell. */}
-              {preset ? null : (
+                  is; a custom URL, or a preset away from its default URL,
+                  needs the URL to tell. */}
+              {preset && !isCustomPresetUrl(preset, config.baseUrl) ? null : (
                 <p
                   className={joinClassNames(
                     'truncate font-mono text-xs fg-secondary',
@@ -307,6 +311,7 @@ function ConfiguredAiGateway({
               <KeyRow
                 organizationId={adapter.organizationId}
                 baseUrl={config.baseUrl}
+                gatewayKind={config.gatewayKind}
                 revision={keyRevision}
                 label={personal ? 'API key' : 'Your API key'}
               />

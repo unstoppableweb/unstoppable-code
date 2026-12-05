@@ -3,7 +3,9 @@
 import { ACCOUNT_MCP_CONNECTIONS_CHANGED_EVENT } from '@/lib/remote-control/cloud-mcp-service';
 import { subscribeMcpConnectionCompletions } from '@/lib/remote-control/mcp-sign-in-page-state';
 import {
+  createContext,
   useCallback,
+  useContext,
   useLayoutEffect,
   useMemo,
   useState,
@@ -14,6 +16,7 @@ import type { RecommendedConnectorsClient } from '@canopy/app-core/client';
 import {
   createWebCoreRecommendedConnectorsClient,
   webCoreServesRecommendedConnectors,
+  type WebCoreConnection,
 } from '@/lib/web-core-client/web-core-connection';
 import { useWebCoreConnection } from './chat/use-web-core-connection';
 
@@ -23,6 +26,19 @@ export interface RecommendedConnectorsSession {
 }
 
 const unavailable = (): null => null;
+
+/**
+ * The connection this hook opens on `/portal/plugins/mcp`, for the page's
+ * other web core reads and writes (CAN-6924), so nothing opens a second one.
+ * Null while it opens; undefined where none opens (REST).
+ */
+export const McpRouteWebCoreContext = createContext<
+  WebCoreConnection | null | undefined
+>(undefined);
+
+export function useMcpRouteWebCore(): WebCoreConnection | null | undefined {
+  return useContext(McpRouteWebCoreContext);
+}
 
 /** Whether a client is the one committed for the current connection. */
 class ClientLease {
@@ -81,7 +97,11 @@ const idle = (): boolean => false;
 
 export function useAccountRecommendedConnectors(
   session: RecommendedConnectorsSession | undefined,
-): RecommendedConnectorsClient | undefined {
+): {
+  readonly client: RecommendedConnectorsClient | undefined;
+  /** Null while it opens; undefined while this route opens none. */
+  readonly connection: WebCoreConnection | null | undefined;
+} {
   const pathname = usePathname();
   const [pending] = useState(() => new PendingRequests());
   const writing = useSyncExternalStore(
@@ -90,9 +110,10 @@ export function useAccountRecommendedConnectors(
     idle,
   );
   // A new account or auth generation still closes the connection at once.
+  const enabled =
+    session !== undefined && (pathname === '/portal/plugins/mcp' || writing);
   const connection = useWebCoreConnection({
-    enabled:
-      session !== undefined && (pathname === '/portal/plugins/mcp' || writing),
+    enabled,
     accountKey: session?.accountKey,
     authGeneration: session?.authGeneration,
   });
@@ -179,6 +200,8 @@ export function useAccountRecommendedConnectors(
       current.lease.release();
     };
   }, [current]);
-  const client = current?.port;
-  return client;
+  return {
+    client: current?.port,
+    connection: enabled ? connection : undefined,
+  };
 }

@@ -28,7 +28,7 @@ export async function requireProjectIdentityApiUser(
   if (isGuestPrincipal(auth.user) || auth.user.isServiceAccount)
     return {
       ok: false,
-      response: jsonError(403, 'Sign in with a personal account'),
+      response: jsonError(403, 'Log in with a personal account'),
     };
   if (!(await isMemorySyncEnabledForApiUser(auth.user)))
     return { ok: false, response: jsonError(404, 'Not found') };

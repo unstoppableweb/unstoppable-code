@@ -74,8 +74,10 @@ export function useWebCoreConnection({
     // eslint-disable-next-line react-hooks/set-state-in-effect -- publish the newly owned resource after setup
     setOwned({ accountKey, authGeneration, connection });
     return () => {
-      unregister?.();
-      void closeWebCoreConnectionLater(connection);
+      // Registered until it closes: a sign-out still cuts a save kept open past the page.
+      void closeWebCoreConnectionLater(connection).finally(() =>
+        unregister?.(),
+      );
     };
   }, [enabled, accountKey, authGeneration]);
   return enabled &&

@@ -14,4 +14,5 @@ export const browserTelemetry: ClientPorts['browserTelemetry'] = {
 
 export const marketingConversions: ClientPorts['marketingConversions'] = {
   trackDownloadAcrossNavigation: () => {},
+  trackDownloadInPlace: () => {},
 };

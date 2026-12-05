@@ -103,7 +103,7 @@ function workflowName(execution: WorkerPipelineExecution): string {
 }
 
 const BLOCKED_HEADINGS = {
-  sign_in: 'Sign in to continue',
+  sign_in: 'Log in to continue',
   usage_limit: 'Usage limit hit',
   attention: 'Workflow needs attention',
 } as const satisfies Record<CloudRunBlockedReason, string>;

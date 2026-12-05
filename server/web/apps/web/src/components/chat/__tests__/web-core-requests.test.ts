@@ -306,6 +306,7 @@ function open({ down = false } = {}): WebCoreConnection {
             { worktreeId: String(params.worktreeId) },
             {
               readListing: jest.fn(),
+              readWorkspace: jest.fn(),
               listWorkspaces: jest.fn(),
               getWorktree: async () => ({
                 ...worktree,

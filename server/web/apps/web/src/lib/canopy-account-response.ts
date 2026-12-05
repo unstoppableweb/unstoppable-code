@@ -1,5 +1,8 @@
 import { createHash } from 'node:crypto';
-import { personalGatewayConfig } from '@/lib/model-gateway/service';
+import {
+  personalGatewayConfig,
+  personalGatewayKind,
+} from '@/lib/model-gateway/service';
 import { VISIBLE_ORGANIZATION_WHERE } from '@/lib/teams/personal-organization';
 import {
   CANOPY_CAPABILITIES,
@@ -180,6 +183,10 @@ export async function buildCanopyAccountResponseForApiUser(
           personalOrganization.config,
         )
       : null;
+  const personalGatewayKindValue =
+    personalOrganization?.deletedAt === null
+      ? personalGatewayKind(personalOrganization.config)
+      : null;
 
   // One concurrency point for everything that depends only on `user`.
   // `/account` is the desktop's hot refresh path, so nothing here may
@@ -318,6 +325,9 @@ export async function buildCanopyAccountResponseForApiUser(
             models: personalGateway.models,
             enforced: personalGateway.onlyThisGateway,
             promptCachePassthrough: personalGateway.promptCachePassthrough,
+            ...(personalGatewayKindValue
+              ? { gatewayKind: personalGatewayKindValue }
+              : {}),
             ...(personalGateway.displayName
               ? { displayName: personalGateway.displayName }
               : {}),

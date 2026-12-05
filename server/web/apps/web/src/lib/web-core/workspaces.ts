@@ -65,6 +65,11 @@ export interface WebCoreWorkspaceReads {
   readonly readListing: (
     user: CurrentAccountUser,
   ) => Promise<CloudWorkspaceListing>;
+  /** One project as that listing has it, or null when it has none. */
+  readonly readWorkspace: (
+    user: CurrentAccountUser,
+    workspaceId: string,
+  ) => Promise<CloudWorkspaceSummary | null>;
   /** The caller's visible projects, in sidebar order. */
   readonly listWorkspaces: (
     userId: number,
@@ -89,6 +94,10 @@ const DEFAULT_READS: WebCoreWorkspaceReads = {
     (
       await import('@/lib/cloud/read-responses/workspaces')
     ).readCloudWorkspaceListing(user),
+  readWorkspace: async (user, workspaceId) =>
+    (
+      await import('@/lib/cloud/read-responses/workspaces')
+    ).readCloudWorkspaceListed(user, workspaceId),
   listWorkspaces: async (userId) =>
     (await import('@/lib/cloud/cloud-service')).listWorkspaces(userId),
   // `GET /api/cloud/worktrees/[id]`'s service call (CAN-6110): its setup
@@ -349,13 +358,10 @@ function inOrganization(
   );
 }
 
-/** The REST listing, with its owner refusal as the web core's. */
-async function readListing(
-  session: WebCoreSession,
-  reads: WebCoreWorkspaceReads,
-): Promise<CloudWorkspaceListing> {
+/** A listing read, with its owner refusal as the web core's. */
+async function ownerRefused<T>(read: Promise<T>): Promise<T> {
   try {
-    return await reads.readListing(session.user);
+    return await read;
   } catch (error) {
     // Loaded lazily, as the reader is.
     const { CloudOwnerOrganizationNotFoundError } =
@@ -385,7 +391,7 @@ export async function listWebCoreWorkspaces(
   ]);
   if (unserved) throw unserved;
   const { workspaceId, organizationId } = params.scope ?? {};
-  const listing = await readListing(session, reads);
+  const listing = await ownerRefused(reads.readListing(session.user));
   const workspaces = listing.workspaces.filter(
     (workspace) =>
       (workspaceId === undefined || workspace.externalId === workspaceId) &&
@@ -418,14 +424,10 @@ export async function getWebCoreWorkspace(
 ): Promise<CoreWorkspace> {
   const unserved = unservedScope(session, params.scope, ['organizationId']);
   if (unserved) throw unserved;
-  // shortcut: one listing read per get, so get and list never disagree on
-  // visibility; add a keyed read if gets get hot.
-  const workspace = (await readListing(session, reads)).workspaces.find(
-    (row) =>
-      row.externalId === params.workspaceId &&
-      inOrganization(row, params.scope?.organizationId),
+  const workspace = await ownerRefused(
+    reads.readWorkspace(session.user, params.workspaceId),
   );
-  if (!workspace)
+  if (!workspace || !inOrganization(workspace, params.scope?.organizationId))
     throw refuse('not_found', 'Workspace not found.', {
       code: 'core.workspace.notFound',
     });

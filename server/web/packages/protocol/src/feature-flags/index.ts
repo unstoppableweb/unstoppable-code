@@ -921,7 +921,46 @@ export const CLIENT_FEATURE_FLAGS = {
     localOnlyDefaultValue: false,
     ownership: 'both',
     description:
-      "Offers Slack requests to the Orchestrator: shows Listen for Slack mentions on desktop, lets a person link Slack under Account → Integrations on web and desktop, resolves their Slack mentions to the linked computer, desktop main serves a Slack session's send only while it is on, and the web Slack events endpoint records and announces mentions only while it is on for their workspace.",
+      "Offers Slack requests to the Orchestrator: shows Slack under Settings → Connections (Messaging apps) on web and desktop, where a person links it and, on desktop, turns on this computer's listening, resolves their Slack mentions to the linked computer, desktop main serves a Slack session's send only while it is on, and the web Slack events endpoint records and announces mentions only while it is on for their workspace.",
+  },
+  canopyDesktopTelegramOrchestratorRequests: {
+    key: 'canopy-desktop-telegram-orchestrator-requests',
+    // Off in every state until the channel ships (CAN-9004): without
+    // LaunchDarkly, when LaunchDarkly is configured but unavailable, and in a
+    // local-only build, since the channel reaches this computer through the
+    // web. Its row in Settings → Connections is hidden while it is off.
+    launchDarklyDisabledDefaultValue: false,
+    launchDarklyEnabledUnavailableValue: false,
+    localOnlyDefaultValue: false,
+    ownership: 'both',
+    description:
+      "Offers Telegram messages to the Orchestrator (CAN-9005): shows Telegram under Settings → Connections → Messaging apps on web and desktop, lets a person link a Telegram account, and desktop main serves a Telegram session's send only while it is on.",
+  },
+  canopyDesktopDiscordOrchestratorRequests: {
+    key: 'canopy-desktop-discord-orchestrator-requests',
+    // Off in every state until the channel ships (CAN-9004): without
+    // LaunchDarkly, when LaunchDarkly is configured but unavailable, and in a
+    // local-only build, since the channel reaches this computer through the
+    // web. Its row in Settings → Connections is hidden while it is off.
+    launchDarklyDisabledDefaultValue: false,
+    launchDarklyEnabledUnavailableValue: false,
+    localOnlyDefaultValue: false,
+    ownership: 'both',
+    description:
+      "Offers Discord messages to the Orchestrator (CAN-9007): shows Discord under Settings → Connections → Messaging apps on web and desktop, lets a person link a Discord account, and desktop main serves a Discord session's send only while it is on.",
+  },
+  canopyDesktopWebhookOrchestratorRequests: {
+    key: 'canopy-desktop-webhook-orchestrator-requests',
+    // Off in every state until the channel ships (CAN-9004): without
+    // LaunchDarkly, when LaunchDarkly is configured but unavailable, and in a
+    // local-only build, since the channel reaches this computer through the
+    // web. Its row in Settings → Connections is hidden while it is off.
+    launchDarklyDisabledDefaultValue: false,
+    launchDarklyEnabledUnavailableValue: false,
+    localOnlyDefaultValue: false,
+    ownership: 'both',
+    description:
+      "Offers the personal webhook to the Orchestrator (CAN-9006): shows Webhook under Settings → Connections → Messaging apps on web and desktop, lets a person create webhook tokens, and desktop main serves a webhook session's send only while it is on.",
   },
   canopySharedAgentSecretRequests: {
     key: 'canopy-shared-agent-secret-requests',
@@ -1131,6 +1170,9 @@ export type ClientFeatureFlagValues = {
   [CLIENT_FEATURE_FLAGS.canopyDesktopAccountProxy.key]: boolean;
   [CLIENT_FEATURE_FLAGS.canopyDesktopExternalAgentsMenu.key]: boolean;
   [CLIENT_FEATURE_FLAGS.canopyDesktopSlackOrchestratorRequests.key]: boolean;
+  [CLIENT_FEATURE_FLAGS.canopyDesktopTelegramOrchestratorRequests.key]: boolean;
+  [CLIENT_FEATURE_FLAGS.canopyDesktopDiscordOrchestratorRequests.key]: boolean;
+  [CLIENT_FEATURE_FLAGS.canopyDesktopWebhookOrchestratorRequests.key]: boolean;
   [CLIENT_FEATURE_FLAGS.canopyDesktopMemoryLearnFromChats.key]: boolean;
   [CLIENT_FEATURE_FLAGS.canopyDesktopSkillSuggestions.key]: boolean;
   [CLIENT_FEATURE_FLAGS.canopyDesktopDaemonFilesReads.key]: boolean;
@@ -1394,6 +1436,15 @@ export const CLIENT_FEATURE_FLAG_LAUNCHDARKLY_DISABLED_DEFAULTS: ClientFeatureFl
         .launchDarklyDisabledDefaultValue,
     [CLIENT_FEATURE_FLAGS.canopyDesktopSlackOrchestratorRequests.key]:
       CLIENT_FEATURE_FLAGS.canopyDesktopSlackOrchestratorRequests
+        .launchDarklyDisabledDefaultValue,
+    [CLIENT_FEATURE_FLAGS.canopyDesktopTelegramOrchestratorRequests.key]:
+      CLIENT_FEATURE_FLAGS.canopyDesktopTelegramOrchestratorRequests
+        .launchDarklyDisabledDefaultValue,
+    [CLIENT_FEATURE_FLAGS.canopyDesktopDiscordOrchestratorRequests.key]:
+      CLIENT_FEATURE_FLAGS.canopyDesktopDiscordOrchestratorRequests
+        .launchDarklyDisabledDefaultValue,
+    [CLIENT_FEATURE_FLAGS.canopyDesktopWebhookOrchestratorRequests.key]:
+      CLIENT_FEATURE_FLAGS.canopyDesktopWebhookOrchestratorRequests
         .launchDarklyDisabledDefaultValue,
     [CLIENT_FEATURE_FLAGS.canopyDesktopMemoryLearnFromChats.key]:
       CLIENT_FEATURE_FLAGS.canopyDesktopMemoryLearnFromChats
@@ -1659,6 +1710,15 @@ export const CLIENT_FEATURE_FLAG_LAUNCHDARKLY_ENABLED_UNAVAILABLE_DEFAULTS: Clie
     [CLIENT_FEATURE_FLAGS.canopyDesktopSlackOrchestratorRequests.key]:
       CLIENT_FEATURE_FLAGS.canopyDesktopSlackOrchestratorRequests
         .launchDarklyEnabledUnavailableValue,
+    [CLIENT_FEATURE_FLAGS.canopyDesktopTelegramOrchestratorRequests.key]:
+      CLIENT_FEATURE_FLAGS.canopyDesktopTelegramOrchestratorRequests
+        .launchDarklyEnabledUnavailableValue,
+    [CLIENT_FEATURE_FLAGS.canopyDesktopDiscordOrchestratorRequests.key]:
+      CLIENT_FEATURE_FLAGS.canopyDesktopDiscordOrchestratorRequests
+        .launchDarklyEnabledUnavailableValue,
+    [CLIENT_FEATURE_FLAGS.canopyDesktopWebhookOrchestratorRequests.key]:
+      CLIENT_FEATURE_FLAGS.canopyDesktopWebhookOrchestratorRequests
+        .launchDarklyEnabledUnavailableValue,
     [CLIENT_FEATURE_FLAGS.canopyDesktopMemoryLearnFromChats.key]:
       CLIENT_FEATURE_FLAGS.canopyDesktopMemoryLearnFromChats
         .launchDarklyEnabledUnavailableValue,
@@ -1888,6 +1948,15 @@ export const CLIENT_FEATURE_FLAG_LOCAL_ONLY_DEFAULTS: ClientFeatureFlagValues =
         .localOnlyDefaultValue,
     [CLIENT_FEATURE_FLAGS.canopyDesktopSlackOrchestratorRequests.key]:
       CLIENT_FEATURE_FLAGS.canopyDesktopSlackOrchestratorRequests
+        .localOnlyDefaultValue,
+    [CLIENT_FEATURE_FLAGS.canopyDesktopTelegramOrchestratorRequests.key]:
+      CLIENT_FEATURE_FLAGS.canopyDesktopTelegramOrchestratorRequests
+        .localOnlyDefaultValue,
+    [CLIENT_FEATURE_FLAGS.canopyDesktopDiscordOrchestratorRequests.key]:
+      CLIENT_FEATURE_FLAGS.canopyDesktopDiscordOrchestratorRequests
+        .localOnlyDefaultValue,
+    [CLIENT_FEATURE_FLAGS.canopyDesktopWebhookOrchestratorRequests.key]:
+      CLIENT_FEATURE_FLAGS.canopyDesktopWebhookOrchestratorRequests
         .localOnlyDefaultValue,
     [CLIENT_FEATURE_FLAGS.canopySharedAgentSecretRequests.key]:
       CLIENT_FEATURE_FLAGS.canopySharedAgentSecretRequests

@@ -82,7 +82,7 @@ const VARIANT_CLASS_NAMES: Record<CodeBlockVariant, string> = {
   panel: 'rounded-md bg-secondary p-3',
   tint: 'rounded-md bg-subtle p-3',
   well: 'rounded-md bg-base p-3',
-  card: `rounded-xl p-4 ${SURFACE_VARIANT_CLASS.card}`,
+  card: `rounded-xl p-4 ${SURFACE_VARIANT_CLASS.base}`,
   pane: 'px-4 py-3 leading-5',
   warning: 'bg-warning-subtle px-2 py-1',
   'audit-transcript': 'min-h-60 rounded-lg border bg-base/40 p-4 leading-6',

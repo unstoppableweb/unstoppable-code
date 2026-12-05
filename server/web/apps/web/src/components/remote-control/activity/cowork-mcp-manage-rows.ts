@@ -46,10 +46,10 @@ export interface CoworkMcpManageRow {
   readonly showConfigName: boolean;
 }
 
-export const COWORK_MCP_NO_SIGN_IN_LABEL = 'No sign-in needed';
+export const COWORK_MCP_NO_SIGN_IN_LABEL = 'No login needed';
 export const COWORK_MCP_SIGNED_IN_LABEL = 'Signed in';
-export const COWORK_MCP_SIGN_IN_REQUIRED_LABEL = 'Sign-in required';
-export const COWORK_MCP_SIGN_IN_EXPIRED_LABEL = 'Sign-in expired';
+export const COWORK_MCP_SIGN_IN_REQUIRED_LABEL = 'Login required';
+export const COWORK_MCP_SIGN_IN_EXPIRED_LABEL = 'Login expired';
 /** A server without sign-in that the broker stopped serving. */
 export const COWORK_MCP_RECONNECT_REQUIRED_LABEL = 'Reconnect required';
 export const COWORK_MCP_OFF_LABEL = 'Off';
@@ -425,6 +425,6 @@ export function coworkMcpCardView(row: CoworkMcpManageRow): CoworkMcpCardView {
     };
   return {
     badge: { label: COWORK_MCP_SIGN_IN_REQUIRED_LABEL, tone: 'attention' },
-    action: { label: 'Sign in', mode: 'turn_on' },
+    action: { label: 'Log in', mode: 'turn_on' },
   };
 }

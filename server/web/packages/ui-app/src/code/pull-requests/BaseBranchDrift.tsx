@@ -104,7 +104,7 @@ export function AlignBaseBranchConfirmation({
           Update the locally tracked base branch to match the open pull request?
           This changes the worktree metadata and does not modify the PR.
         </p>
-        <Surface variant="group" size="small" padding="compact">
+        <Surface variant="subtle" corner="8" padding="compact">
           <ul className="flex flex-col gap-1.5 text-xs">
             {drifts.map((drift) => (
               <li key={drift.repoId} className="min-w-0">

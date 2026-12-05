@@ -35,7 +35,7 @@ const CLOUD_BILLING_PATH = '/account/billing';
 /** The guest's sign-in prompt before buying credits. */
 export const BUY_CREDITS_SIGN_IN_PROMPT = {
   title: AI_CREDITS_GUEST_PURCHASE_LABEL,
-  body: 'Sign in and this chat comes with you. You can buy credits after signing in.',
+  body: 'Log in and this chat comes with you. You can buy credits after logging in.',
   callbackUrl: buildBillingTopUpIntentPath(CLOUD_BILLING_PATH, {
     reason: 'credits',
     source: 'banner',

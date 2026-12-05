@@ -1,9 +1,13 @@
 import 'server-only';
 import QRCode from 'qrcode';
-import type { BrandWebMobileApps } from '@canopy/protocol/brand';
+import type {
+  BrandWebMobileApps,
+  WebBrandRuntime,
+} from '@canopy/protocol/brand';
 import type { MobileAppStoreLink } from '@canopy/ui-shared/components/StoreBadgeLink';
 import type { MobileAppQrLink } from '@canopy/ui-shared/components/MobileAppQrPromo';
 import { mobileStoreLinksFor } from '@/lib/mobile/store-links';
+import { storeShortLinkUrl } from '@/lib/mobile/store-short-links';
 import { MOBILE_APP_PRODUCT_SLUG } from '@/content/unstoppable-product-slugs';
 
 /**
@@ -79,4 +83,67 @@ export async function resolveProductMobileDownloads(
     brandDisplayName: brand.displayName,
     links: await encodeStoreQrLinks(mobileStoreLinksFor(brand.web.mobileApps)),
   };
+}
+
+/**
+ * A QR code's dark modules, for a page that draws the code itself: `size`
+ * modules a side, and `modules` row by row, `1` for dark and `0` for light.
+ */
+export interface StoreQrMatrix {
+  readonly size: number;
+  readonly modules: string;
+}
+
+/** A store listing on the download page, with the code its row shows. */
+export interface DownloadStoreCode {
+  readonly store: MobileAppStoreLink['store'];
+  /** The store listing itself, for the row's link. */
+  readonly url: string;
+  /** The code for the listing's short link, or null if encoding failed. */
+  readonly qr: StoreQrMatrix | null;
+}
+
+const matrixByUrl = new Map<string, StoreQrMatrix>();
+
+/**
+ * Encodes `url` at error correction Q (25%): with the short links, both codes
+ * are 29 modules a side, and a decode harness read every one at 1x, 1.5x and
+ * 2x with the centred logo's 7-module clearing (Daniil, 2026-12-02; M at 25
+ * modules failed for `/ios`). One encode per URL serves every request.
+ */
+function encodeMatrix(url: string): StoreQrMatrix {
+  const cached = matrixByUrl.get(url);
+  if (cached) return cached;
+  const { modules } = QRCode.create(url, { errorCorrectionLevel: 'Q' });
+  let bits = '';
+  for (let y = 0; y < modules.size; y += 1) {
+    for (let x = 0; x < modules.size; x += 1) {
+      bits += modules.get(y, x) ? '1' : '0';
+    }
+  }
+  const matrix = { size: modules.size, modules: bits };
+  matrixByUrl.set(url, matrix);
+  return matrix;
+}
+
+/**
+ * The download page's store rows, with each listing's code encoded here on
+ * the server, so the encoder never ships to the browser. A code carries the
+ * brand's short link (`/ios`, `/android`) when it has a marketing origin,
+ * and the listing's own address otherwise. A failed encode drops only the
+ * code; the store row stays.
+ */
+export function resolveDownloadStoreCodes(
+  brand: Pick<WebBrandRuntime, 'web'>,
+): DownloadStoreCode[] {
+  return mobileStoreLinksFor(brand.web.mobileApps).map((link) => {
+    const target = storeShortLinkUrl(brand, link.store) ?? link.url;
+    let qr: StoreQrMatrix | null = null;
+    try {
+      qr = encodeMatrix(target);
+    } catch {
+      qr = null;
+    }
+    return { store: link.store, url: link.url, qr };
+  });
 }

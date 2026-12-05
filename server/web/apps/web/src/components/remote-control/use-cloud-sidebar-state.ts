@@ -11,8 +11,9 @@
  * The sidebar does not need any of it. `buildCloudShellState` is pure, and the
  * `workspaces`/`worktrees` arrays it produces come entirely from the workspaces
  * response; `messagesByChat` only refines `chatMessages` and the activity
- * timestamps. So `{}` yields a complete, correct row projection from two cheap
- * cached reads.
+ * timestamps, and the model catalog only chat details the rail never shows
+ * (CAN-6924). So `{}` and an empty catalog yield a complete, correct row
+ * projection from one cheap cached read.
  *
  * Polling goes through the shared `createVisibilityAwarePoll`: the next tick is scheduled only once the current
  * request SETTLES (never on a wall-clock interval), so a hung endpoint holds
@@ -26,10 +27,7 @@ import {
   firstScreenBody,
   type FirstScreenRead,
 } from '@/lib/first-screen/first-screen-payload';
-import {
-  toModelCatalog,
-  type ProjectableCloudModelOption,
-} from '@canopy/protocol/models';
+import { toModelCatalog } from '@canopy/protocol/models';
 import { buildCloudShellState } from '@/lib/cloud-client/cloud-snapshot';
 import { withReadableWorktrees } from '@/lib/cloud-client/cloud-worktree-summaries';
 import type { RemoteControlSessionShellState } from '@/components/remote-control/remote-control-types';
@@ -56,9 +54,7 @@ function isWorkspaceListing(
 
 /**
  * The rail's cloud rows from the server-rendered first screen's workspace
- * read, or `null` without one. The model catalog only refines chat details the
- * rail does not show, so the rows are complete without it; the first poll
- * brings it.
+ * read, or `null` without one: the same projection a poll makes.
  */
 export function cloudSidebarStateFromFirstScreen(
   read: FirstScreenRead | undefined,
@@ -101,39 +97,15 @@ async function fetchCloudSidebarState(
   signal: AbortSignal,
   priority: RequestPriority | undefined,
 ): Promise<RemoteControlSessionShellState> {
-  // `allSettled`, not `all`: `all` rejects the moment the first leg fails and
-  // leaves the sibling request in flight, so the next tick could start while a
-  // request from this one was still running — exactly the stacking the
-  // settle-chained cadence exists to prevent. Waiting for both to settle keeps
-  // "at most one poll's worth of requests outstanding" true.
-  const [workspacesResult, modelsResult] = await Promise.allSettled([
-    fetchCloudJson<{ workspaces: readonly CloudWorkspaceSummary[] }>(
-      CLOUD_WORKSPACES_PATH,
-      signal,
-      priority,
-    ),
-    fetchCloudJson<{
-      models: readonly ProjectableCloudModelOption[];
-      defaultModelId?: string | null;
-    }>('/cloud/models', signal, priority),
-  ]);
-  if (workspacesResult.status === 'rejected') {
-    throw workspacesResult.reason instanceof Error
-      ? workspacesResult.reason
-      : new Error('/cloud/workspaces failed');
-  }
-  if (modelsResult.status === 'rejected') {
-    throw modelsResult.reason instanceof Error
-      ? modelsResult.reason
-      : new Error('/cloud/models failed');
-  }
-  const { workspaces } = workspacesResult.value;
-  const models = modelsResult.value;
+  const { workspaces } = await fetchCloudJson<{
+    workspaces: readonly CloudWorkspaceSummary[];
+  }>(CLOUD_WORKSPACES_PATH, signal, priority);
   return buildCloudShellState(
     // The listing reaches the projection typed only, so its worktree rows are
     // read at this fetch boundary, as the chat hook reads its own copy of it.
     workspaces.map(withReadableWorktrees),
-    toModelCatalog(models.models, models.defaultModelId ?? null),
+    // No rail reader shows a model; `/chat` reads its own catalog (CAN-6924).
+    toModelCatalog([], null),
     // Deliberately empty: see the module comment. Fetching every chat's
     // transcript to order sidebar rows would cost one request per chat.
     {},
@@ -141,12 +113,12 @@ async function fetchCloudSidebarState(
 }
 
 /**
- * Poll the cloud workspace/model reads and project them into shell state.
+ * Poll the cloud workspace read and project it into shell state.
  *
  * A mode other than `off` is the caller's cloud entitlement: `canopy-cloud-agents`
  * (resolved server-side by `isCloudAgentsEnabledForBrowserUser`) for a
- * principal with a session, anonymous sessions included: a guest reads their
- * own task chats through the same two routes. NOT the retired Portal flag —
+ * signed-in principal. A guest never polls: the cloud routes answer a guest
+ * as no session (CAN-6924). NOT the retired Portal flag —
  * reading it as that flag is the mistake that produced the bug fixed in
  * `1e14ac8597`. `/api/cloud/*` 404s when `canopy-cloud-agents` is off and
  * rejects a visitor with no session, so the hook must issue no request at all
@@ -254,8 +226,7 @@ export function useCloudSidebarState(
       const scope = firstScreenRequest.current;
       firstScreenRequest.current = null;
       // The server answered the mount-time read: the rows painted from it are
-      // current, so the chain starts from them and the next tick reads both.
-      // The model catalog only refines chat details the rail does not show.
+      // current, so the chain starts from them and the next tick reads again.
       const answered = cloudSidebarStateFromFirstScreen(
         scope?.take(CLOUD_WORKSPACES_PATH),
       );

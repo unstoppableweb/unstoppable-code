@@ -186,7 +186,8 @@ export function BotProposalCard({
   return (
     <div className="pt-1">
       <Surface
-        variant="card"
+        variant="base"
+        corner="16"
         padding="compact"
         className="max-w-xl"
         data-testid={testId}

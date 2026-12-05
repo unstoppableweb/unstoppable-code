@@ -123,6 +123,7 @@ const connection: WebCoreConnection = {
             { worktreeId: WORKTREE },
             {
               readListing: jest.fn(),
+              readWorkspace: jest.fn(),
               listWorkspaces: jest.fn(),
               getWorktree: async () => server,
             },

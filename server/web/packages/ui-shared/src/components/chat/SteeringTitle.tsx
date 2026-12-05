@@ -1,5 +1,6 @@
 import { memo, type JSX } from 'react';
 import { SteerIcon } from '../../icons';
+import { CHAT_META_TEXT_CLASS } from '../../primitives/control-button-shared';
 
 /**
  * True when a neutral Portal message carries the picked-up steering marker
@@ -39,7 +40,7 @@ export const SteeringTitle = memo(function SteeringTitle(): JSX.Element {
   return (
     <span
       data-testid="steering-title"
-      className="pb-1 flex items-center gap-1.5 text-3xs font-medium fg-secondary"
+      className={`pb-1 flex items-center gap-1.5 ${CHAT_META_TEXT_CLASS}`}
     >
       <SteerIcon
         data-testid="steering-title-icon"

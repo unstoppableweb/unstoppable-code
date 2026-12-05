@@ -50,7 +50,7 @@ function SkillSuggestionRow({
   return (
     <Surface
       as="li"
-      variant="group"
+      variant="subtle"
       padding="compact"
       gap="inline"
       data-testid="skill-suggestions-row"
@@ -145,8 +145,8 @@ function SkillSuggestionRow({
               {suggestion.examples.map((example, index) => (
                 <Surface
                   as="li"
-                  variant="group"
-                  size="small"
+                  variant="subtle"
+                  corner="8"
                   key={String(index)}
                 >
                   <div className="whitespace-pre-wrap break-words px-2 py-1 text-xs fg-secondary">

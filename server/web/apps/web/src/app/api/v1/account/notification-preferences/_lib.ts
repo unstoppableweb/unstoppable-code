@@ -20,7 +20,7 @@ export async function requireAccount(
   }
   if (isGuestPrincipal(authResult.user)) {
     return Response.json(
-      { error: 'Sign in to an account to change notification settings.' },
+      { error: 'Log in to an account to change notification settings.' },
       { status: 403 },
     );
   }

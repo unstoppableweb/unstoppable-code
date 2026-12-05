@@ -248,7 +248,7 @@ export function AccountMenuItems({
           <MenuItemIcon tone="tertiary">
             <LoginIcon />
           </MenuItemIcon>
-          Sign in
+          Log in
         </MenuLinkItem>
       ) : (
         <>

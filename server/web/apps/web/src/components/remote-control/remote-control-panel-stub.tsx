@@ -151,7 +151,7 @@ function StubEmptyHint({
   description: string;
 }): ReactNode {
   return (
-    <Surface variant="card" className="mx-auto max-w-md">
+    <Surface variant="base" corner="16" className="mx-auto max-w-md">
       <div className="flex flex-col items-center gap-2 px-6 py-8 text-center">
         <p className="text-s font-semibold fg-primary">{title}</p>
         <p className="text-xs fg-secondary">{description}</p>
@@ -206,7 +206,7 @@ function RemoteControlPanelStubBody({
     case 'Terminal': {
       const buffer = pickTerminalBuffer(state, target);
       return buffer ? (
-        <Surface variant="group" size="small">
+        <Surface variant="subtle" corner="8">
           <CodeBlock
             variant="command-preview"
             size="2xs"
@@ -342,8 +342,8 @@ function RemoteControlPanelStubBody({
               gap="tight"
               key={`${message.localChatId}-${message.localMessageId}`}
               as="li"
-              variant="card"
-              size="small"
+              variant="base"
+              corner="8"
               padding="tight"
             >
               <p className="text-3xs font-semibold fg-secondary">

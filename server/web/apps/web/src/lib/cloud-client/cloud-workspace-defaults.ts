@@ -8,7 +8,10 @@ import { parsePluginSelectionsInput } from '@/lib/capabilities/cloud-chat-capabi
 import { fetchBackendUrl } from '@/lib/backend-api/base';
 import { readCloudWorkspaceSettings } from '@/lib/cloud-client/cloud-workspace-settings';
 import type { FirstScreenRead } from '@/lib/first-screen/first-screen-payload';
-import type { WebCoreConnection } from '@/lib/web-core-client/web-core-connection';
+import {
+  webCoreConnectSettled,
+  type WebCoreConnection,
+} from '@/lib/web-core-client/web-core-connection';
 import { WORKSPACE_DEFAULTS_CONFLICT_CODES } from '@/lib/cloud/cloud-errors';
 
 export interface CloudWorkspaceDefaults {
@@ -106,6 +109,50 @@ const RETRYABLE_CONFLICT_CODES: ReadonlySet<string> = new Set(
 /** The first write plus one retry against freshly read defaults. */
 const DEFAULTS_WRITE_ATTEMPTS = 2;
 
+/**
+ * `webCore` once past its first connect, when online: the panel's reads and
+ * writes then go over it (CAN-6924). Null, for REST, without one.
+ */
+export async function onlineWebCore(
+  webCore: WebCoreConnection | null,
+): Promise<WebCoreConnection | null> {
+  if (webCore === null) return null;
+  await webCoreConnectSettled(webCore);
+  return webCore.getSnapshot().state === 'online' ? webCore : null;
+}
+
+/**
+ * The defaults write over `core.workspace.plugins.update`: true once stored,
+ * false for a conflict a reread clears (the REST 409's codes, carried in
+ * `details.cloudCode`), and throws on any other refusal.
+ */
+async function setDefaultsOverWebCore(
+  webCore: WebCoreConnection,
+  workspaceExternalId: string,
+  defaultPluginSelections: RemoteControlChatTabPluginSelections,
+  expectedDefaultPluginSelectionsRevision: number,
+): Promise<boolean> {
+  const reply = await webCore.invoker.request('core.workspace.plugins.update', {
+    workspaceId: workspaceExternalId,
+    change: {
+      kind: 'setDefaults',
+      defaultPluginSelections,
+      expectedDefaultPluginSelectionsRevision,
+    },
+    _meta: { idempotencyKey: crypto.randomUUID() },
+  });
+  if (reply.ok) return true;
+  const { details } = reply.error;
+  const cloudCode = isRecord(details) ? details.cloudCode : undefined;
+  if (
+    reply.error.kind === 'conflict' &&
+    typeof cloudCode === 'string' &&
+    RETRYABLE_CONFLICT_CODES.has(cloudCode)
+  )
+    return false;
+  throw new Error("Couldn't save the default plugins.");
+}
+
 async function isRetryableConflict(response: Response): Promise<boolean> {
   if (response.status !== 409) return false;
   try {
@@ -124,21 +171,53 @@ async function isRetryableConflict(response: Response): Promise<boolean> {
  * Read the stored defaults, apply `update`, and write the result on the
  * condition that the defaults are still at the revision just read. A
  * concurrent write refuses this one instead of being overwritten by it; the
- * edit is then reapplied once to the defaults as they now stand.
+ * edit is then reapplied once to the defaults as they now stand. Over
+ * `webCore` while it is online, else the REST routes.
  */
 async function updateCloudWorkspaceMcpDefaults(
   workspaceExternalId: string,
   update: (
     current: RemoteControlChatTabPluginSelections,
   ) => RemoteControlChatTabPluginSelections,
+  webCore: WebCoreConnection | null,
+): Promise<void> {
+  const live = await onlineWebCore(webCore);
+  // Kept open from the read to the write, so leaving the page mid-save keeps it.
+  return live?.keepOpen
+    ? live.keepOpen(() => saveDefaults(workspaceExternalId, update, live))
+    : saveDefaults(workspaceExternalId, update, live);
+}
+
+async function saveDefaults(
+  workspaceExternalId: string,
+  update: (
+    current: RemoteControlChatTabPluginSelections,
+  ) => RemoteControlChatTabPluginSelections,
+  live: WebCoreConnection | null,
 ): Promise<void> {
   for (let attempt = 1; attempt <= DEFAULTS_WRITE_ATTEMPTS; attempt += 1) {
-    const defaults = await fetchCloudWorkspaceDefaults(workspaceExternalId);
+    const defaults = await fetchCloudWorkspaceDefaults(
+      workspaceExternalId,
+      undefined,
+      live,
+    );
     if (defaults === null)
       throw new Error("Couldn't read the default plugins.");
     const current = defaults.defaultPluginSelections ?? EMPTY_SELECTIONS;
     const next = update(current);
     if (next === current) return;
+    if (live !== null) {
+      if (
+        await setDefaultsOverWebCore(
+          live,
+          workspaceExternalId,
+          next,
+          defaults.defaultPluginSelectionsRevision,
+        )
+      )
+        return;
+      continue;
+    }
     const response = await fetchBackendUrl(
       `/cloud/workspaces/${encodeURIComponent(workspaceExternalId)}`,
       {
@@ -174,9 +253,12 @@ export function enableMcpServerInCloudWorkspace(
    * account added to a project replaces them there (CAN-6229).
    */
   otherAccountConfigIds: readonly string[] = [],
+  webCore: WebCoreConnection | null = null,
 ): Promise<void> {
-  return updateCloudWorkspaceMcpDefaults(workspaceExternalId, (current) =>
-    withMcpServerAccount(current, ref, otherAccountConfigIds),
+  return updateCloudWorkspaceMcpDefaults(
+    workspaceExternalId,
+    (current) => withMcpServerAccount(current, ref, otherAccountConfigIds),
+    webCore,
   );
 }
 
@@ -190,8 +272,11 @@ export function enableMcpServerInCloudWorkspace(
 export function disableMcpServerInCloudWorkspace(
   workspaceExternalId: string,
   ref: McpServerSelectionRef,
+  webCore: WebCoreConnection | null = null,
 ): Promise<void> {
-  return updateCloudWorkspaceMcpDefaults(workspaceExternalId, (current) =>
-    withoutMcpServerRef(current, ref),
+  return updateCloudWorkspaceMcpDefaults(
+    workspaceExternalId,
+    (current) => withoutMcpServerRef(current, ref),
+    webCore,
   );
 }

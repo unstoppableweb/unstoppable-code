@@ -1,3 +1,4 @@
+import { lockOrganizationRecommendations } from '@/lib/capability-setup/recommendation-lock';
 import { createHash } from 'node:crypto';
 import {
   parseCreateSharedMultiRepoOrgProjectRequest,
@@ -357,6 +358,7 @@ export async function createSharedMultiRepoOrgProject(
             'The selection or GitHub installation changed; refresh it',
           );
         await assertOrganizationProjectNameAvailable(tx, org, input.name);
+        await lockOrganizationRecommendations(tx, org, 'shared');
         const definition = await tx.trackedWorkspace.create({
           data: {
             ownerType: 'ORGANIZATION',

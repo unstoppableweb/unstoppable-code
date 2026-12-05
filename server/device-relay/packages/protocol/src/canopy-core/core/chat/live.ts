@@ -14,19 +14,20 @@ const offset = z.number().int().nonnegative();
 
 /**
  * The minor schema revision this stream serves (protocol rule 5, CAN-6116):
- * revision 2 adds `tool` items and a turn's `startedAt`. A runtime advertises
- * it in its manifest; a client asks for it with `revision` only when it is
- * advertised, and a client that does not ask gets revision 1 output.
+ * revision 2 adds `tool` items and a turn's `startedAt`; revision 3 adds
+ * `files` items (CAN-6924). A runtime advertises it in its manifest; a client
+ * asks for a revision only when it is advertised, and a client that does not
+ * ask gets revision 1 output.
  */
-export const CORE_CHAT_LIVE_EVENTS_SCHEMA_REVISION = 2;
+export const CORE_CHAT_LIVE_EVENTS_SCHEMA_REVISION = 3;
 
 /** One chat: the task (`worktreeId`) of its workspace, and the chat itself. */
 export const CoreChatLiveEventsParamsSchema = z.strictObject({
   scope: z.strictObject({ workspaceId: id, worktreeId: id, chatId: id }),
   /** Accepted for symmetry; every open starts from the chat's current state. */
   cursor: CanopyStreamCursorSchema.nullable().optional(),
-  /** Revision 2 output, sent only when the runtime advertises it. */
-  revision: z.literal(CORE_CHAT_LIVE_EVENTS_SCHEMA_REVISION).optional(),
+  /** Revision 2 or 3 output, sent only when the runtime advertises it. */
+  revision: z.union([z.literal(2), z.literal(3)]).optional(),
 });
 
 export const CoreChatLiveEventsOpenResultSchema = z.strictObject({
@@ -88,6 +89,12 @@ export const CoreChatLiveEventsItemSchema = z.discriminatedUnion('kind', [
       .strictObject({ output: z.string(), isError: z.boolean() })
       .optional(),
   }),
+  /**
+   * Revision 3: the running turn changed the chat's workspace files or made
+   * an artifact since the last one, so the client refreshes them mid-turn.
+   * At most one per 2 s; the turn's end still refreshes everything.
+   */
+  z.strictObject({ kind: z.literal('files'), chatId: id }),
 ]);
 export type CoreChatLiveEventsItem = z.output<
   typeof CoreChatLiveEventsItemSchema
@@ -112,7 +119,8 @@ export const CORE_CHAT_LIVE_STREAM_DEFINITIONS = defineCanopyStreamRegistry(
     'core.chat.live.events': defineCanopyStream({
       plane: 'core',
       domain: 'chat',
-      version: 1,
+      // 2: revision 3's files item (CAN-6924); clients match the name only.
+      version: 2,
       placement: 'core-only',
       idempotency: 'inherent',
       requiredGrants: ['core.chat.read'],

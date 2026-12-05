@@ -1,3 +1,4 @@
+import { lockOrganizationRecommendations } from '@/lib/capability-setup/recommendation-lock';
 import { randomUUID } from 'node:crypto';
 import type {
   CreateOrgProjectOutcome,
@@ -604,6 +605,7 @@ export async function createOrganizationProjectIfAbsent(
     organizationId,
     repository.displayName ?? repository.name,
   );
+  await lockOrganizationRecommendations(tx, organizationId, 'shared');
   const created = await tx.trackedWorkspace.create({
     data: {
       ...(input.externalId === undefined
@@ -1189,6 +1191,9 @@ export async function replaceGrants(
       });
     }
     await resetLostPreferences(tx, access.workspace.id, before);
+    if (sharesPrivateProject) {
+      await lockOrganizationRecommendations(tx, organizationId, 'shared');
+    }
     await tx.trackedWorkspace.update({
       where: { id: access.workspace.id },
       data: {
@@ -1326,6 +1331,16 @@ export async function applyLifecycle(
       throw trackedWorkspaceNotFound();
     }
     rejectDefaultChatsMutation(access.workspace.purpose);
+    if (
+      request.action === 'restore' &&
+      access.workspace.ownerOrganizationId !== null
+    ) {
+      await lockOrganizationRecommendations(
+        tx,
+        access.workspace.ownerOrganizationId,
+        'shared',
+      );
+    }
 
     const updated = await tx.trackedWorkspace.updateMany({
       where: {

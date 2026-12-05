@@ -15,7 +15,7 @@ heroImage: /support/accounts-and-billing/is-unstoppable-code-free/hero.png
 draft: false
 ---
 
-Yes. Unstoppable Code is free to download and use, and you don't need a subscription from us. Sign in to your account, or use the desktop app as a guest before you create one. Chats on the web use AI credits.
+Yes. Unstoppable Code is free to download and use, and you don't need a subscription from us. Log in to your account, or use the desktop app as a guest before you create one. Chats on the web use AI credits.
 
 What you may pay for is the model your agents run on. You choose how to supply it.
 
@@ -42,4 +42,4 @@ The desktop app for macOS and Windows and the mobile app for iOS and Android are
 - [AI credits and usage limits](/support/accounts-and-billing/ai-credits-and-usage-limits) explains how credits and your own subscription work together.
 - [Connect your AI models](/support/agents-and-models/connect-claude-codex-or-a-local-model) to run agents on your own subscription or on local models.
 - [How Unstoppable Code works](/support/getting-started/how-unstoppable-code-works) gives the bigger picture.
-- [Sign in to your account](/support/accounts-and-billing/sign-in-to-your-account) to create your account.
+- [Log in to your account](/support/accounts-and-billing/sign-in-to-your-account) to create your account.

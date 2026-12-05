@@ -110,7 +110,7 @@ export function PublicCollectionDetailBody({
               className={`${SHARE_CTA_SECONDARY_CLASS} self-start`}
               href={signInHref}
             >
-              Sign in to save a copy
+              Log in to save a copy
             </Link>
           )}
         </Stack>

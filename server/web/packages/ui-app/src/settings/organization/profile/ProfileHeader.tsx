@@ -86,7 +86,8 @@ export function ProfileHeader({
   return (
     <Surface
       as="header"
-      variant="raised"
+      variant="elevated"
+      corner="16"
       padding="roomy"
       data-testid="profile-header"
       data-editable={editContext ? 'true' : 'false'}

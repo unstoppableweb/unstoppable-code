@@ -216,7 +216,7 @@ import {
 } from './cloud-repository-create-draft';
 import { workspaceFileReferencesForMessage } from '@/lib/cloud/workspace-file-reference';
 import { cloudFileReferencesForEditor } from '@/lib/remote-control/remote-file-references';
-import { publishCloudWorkspaceFilesMutation } from '@/lib/cloud-client/cloud-workspace-files';
+import { refreshCloudChatFiles } from '@/lib/cloud-client/cloud-workspace-files';
 import {
   publishCloudItemGroupChange,
   subscribeCloudItemGroupChanges,
@@ -6477,11 +6477,7 @@ export function useCloudWorkspaces({
       seedTitle: seedTitleUpgrade,
       terminal: runTurnTerminal,
       refreshFiles: (chatId) => {
-        const workspaceLocalId = shellStateRef.current?.chatSummaries.find(
-          (candidate) => candidate.chatId === chatId,
-        )?.workspaceLocalId;
-        if (workspaceLocalId !== undefined)
-          publishCloudWorkspaceFilesMutation(workspaceLocalId);
+        refreshCloudChatFiles(shellStateRef.current?.chatSummaries, chatId);
         handleTurnAnswered();
       },
     }),
@@ -9730,6 +9726,16 @@ export function useCloudWorkspaces({
     },
     [turnEnd, turnEndReactions],
   );
+  // A running turn that changes files or makes an artifact refreshes the
+  // Files tab, mention index and deliverables at once, as REST's stream did;
+  // its end still refreshes them all (CAN-6924).
+  const handleWebCoreFilesChanged = useCallback((chatId: string): void => {
+    refreshCloudChatFiles(
+      shellStateRef.current?.chatSummaries,
+      chatId,
+      clientRef.current,
+    );
+  }, []);
   const observeConversationSideEffect = useCallback(
     (chatId: string, effect: ConversationHostSideEffect): void => {
       // Questions and approvals open and settle live, not at the next poll.
@@ -9738,13 +9744,6 @@ export function useCloudWorkspaces({
       const summary = shellStateRef.current?.chatSummaries.find(
         (candidate) => candidate.chatId === chatId,
       );
-      if (
-        summary?.workspaceLocalId !== undefined &&
-        (effect.event === 'artifact.created' ||
-          effect.event === 'message.finish')
-      ) {
-        publishCloudWorkspaceFilesMutation(summary.workspaceLocalId);
-      }
       if (effect.event === 'message.finish') {
         seedTitleUpgrade(chatId);
         collectTitleUpgrade(chatId, cloudExternalIdOf(chatId));
@@ -9799,13 +9798,6 @@ export function useCloudWorkspaces({
         typeof effect.payload.tokensAfter === 'number'
       ) {
         recordCompactedContext(chatId, effect.payload.tokensAfter);
-      }
-      if (
-        summary?.workspaceLocalId !== undefined &&
-        (effect.payload.kind === 'file-change' ||
-          effect.payload.kind === 'fileChange')
-      ) {
-        publishCloudWorkspaceFilesMutation(summary.workspaceLocalId);
       }
     },
     [
@@ -14568,6 +14560,7 @@ export function useCloudWorkspaces({
           onTranscriptReplaced: replaceConversationTranscript,
           onOpenError: ignoreConversationOpenError,
           onWebCoreTurnSettled: handleWebCoreTurnSettled,
+          onWebCoreFilesChanged: handleWebCoreFilesChanged,
           onWebCoreMeter: handleWebCoreMeter,
           onWebCoreCompactionRead: handleWebCoreCompactionRead,
           onWebCoreRunning: handleWebCoreRunning,

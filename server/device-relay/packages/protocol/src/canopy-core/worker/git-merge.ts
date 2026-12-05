@@ -21,6 +21,7 @@ export const WORKER_GIT_MERGE_ERROR_CODES = [
   'worker.git.merge.sameBranch',
   'worker.git.merge.baseNotFound',
   'worker.git.merge.uncommittedChanges',
+  'worker.git.merge.abortFailed',
 ] as const;
 export type WorkerGitMergeErrorCode =
   (typeof WORKER_GIT_MERGE_ERROR_CODES)[number];

@@ -45,7 +45,7 @@ export async function generateMetadata(): Promise<Metadata> {
     brand,
     origin: new URL(appCanonicalOrigin()),
     canonicalScope: 'app',
-    title: 'Sign in',
+    title: 'Log in',
     index: false,
     canonicalPath: '/login',
   });

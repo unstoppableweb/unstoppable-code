@@ -176,3 +176,42 @@ export interface PrimaryChatRefusal {
   readonly code: typeof PRIMARY_CHAT_PROTECTED_CODE;
   readonly operation: PrimaryChatProtectedOperation;
 }
+
+export const WORKFLOW_ASSISTANT_CHAT_ROOT_NAME = 'workflow-assistant-chats-v1';
+
+const LOWERCASE_UUID =
+  '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}';
+const WORKFLOW_ASSISTANT_SCOPE_ID = new RegExp(`^wf-${LOWERCASE_UUID}$`);
+const LEGACY_WORKFLOW_ARCHIVE_SCOPE_ID = new RegExp(
+  `^wf-legacy-${LOWERCASE_UUID}$`,
+);
+
+/**
+ * Quarantine slot for pre-upgrade workflow assistant chats whose owner can't
+ * be proven. Never readable as an ordinary archive.
+ */
+export const LEGACY_WORKFLOW_QUARANTINE_SCOPE_ID = 'wf-legacy-quarantine-v1';
+
+/**
+ * A per-workflow assistant chat scope, `wf-<uuid>`, paired with
+ * {@link PIPELINE_EDITOR_PROJECT_ID}. The id is opaque: the workflow it belongs
+ * to and its pinned owner live only in main's sealed workflow chat registry.
+ */
+export function isWorkflowAssistantScopeId(worktreeId: string): boolean {
+  return WORKFLOW_ASSISTANT_SCOPE_ID.test(worktreeId);
+}
+
+/** One owner's archive of pre-upgrade workflow assistant chats, `wf-legacy-<uuid>`. */
+export function isReadableLegacyWorkflowArchiveScopeId(
+  worktreeId: string,
+): boolean {
+  return LEGACY_WORKFLOW_ARCHIVE_SCOPE_ID.test(worktreeId);
+}
+
+/** Any legacy workflow archive slot, quarantine included. */
+export function isLegacyWorkflowArchiveScopeId(worktreeId: string): boolean {
+  return (
+    worktreeId === LEGACY_WORKFLOW_QUARANTINE_SCOPE_ID ||
+    isReadableLegacyWorkflowArchiveScopeId(worktreeId)
+  );
+}

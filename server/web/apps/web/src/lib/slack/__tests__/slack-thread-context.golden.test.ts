@@ -21,6 +21,10 @@
  *   reads one page of 15;
  * - the HTTP helpers answer `no-store` everywhere and `Retry-After` on
  *   `rate_limited`;
+ * - the thread-updates wake (`/api/v1/slack/thread-updates`, slack work
+ *   tracking) refuses a guest or a missing key and a malformed body, wakes
+ *   only the caller's own tab, answers `{ ok: true }` when nothing matched,
+ *   and `unavailable` when the store fails;
  * - no log line carries text, names, file names, bytes, cursors, handles,
  *   URLs or Slack ids.
  * The Prisma adapters are outside jest's reach (the generated client is
@@ -38,7 +42,12 @@ import {
   type SlackThreadContextRefusal,
   type SlackThreadPageOrder,
 } from '@canopy/protocol/slack-thread-context';
+import { slackThreadUpdatesResponseSchema } from '@canopy/protocol/slack-thread-context';
 import type { CurrentCanopyApiUser } from '@/lib/canopy-api-auth';
+import {
+  requestSlackThreadUpdates,
+  type SlackThreadUpdatesDeps,
+} from '@/lib/slack/thread-updates';
 import type { SlackBotToken } from '@/lib/slack/bot-token';
 import type { SlackLinkEvaluation } from '@/lib/slack/link/resolve';
 import {
@@ -1240,7 +1249,7 @@ describe('files', () => {
             fileInfo: fileInfoOk({}),
             download: {
               ok: true,
-              bytes: new TextEncoder().encode('<!DOCTYPE html><html>sign in'),
+              bytes: new TextEncoder().encode('<!DOCTYPE html><html>log in'),
               contentType: 'text/html',
             },
           },
@@ -1598,6 +1607,83 @@ describe('HTTP helpers', () => {
       ok: true,
       json: { chatId: CHAT_ID },
     });
+  });
+});
+
+describe('thread-updates wake', () => {
+  function wakeDeps(
+    auth: Awaited<ReturnType<SlackThreadUpdatesDeps['authenticate']>>,
+    fail = false,
+  ): {
+    deps: SlackThreadUpdatesDeps;
+    wakes: Array<[number, string]>;
+  } {
+    const wakes: Array<[number, string]> = [];
+    return {
+      wakes,
+      deps: {
+        authenticate: async () => auth,
+        store: {
+          requestWake: async (userId, chatId) => {
+            if (fail) throw new Error('database down');
+            wakes.push([userId, chatId]);
+          },
+        },
+        logger: { warn: () => undefined },
+      },
+    };
+  }
+
+  it('refuses a missing key or a guest, and a malformed body, with no write', async () => {
+    for (const auth of [
+      { ok: false, status: 401, error: 'unauthorized' } as const,
+      { ok: true, user: apiUser({ apiKeySource: 'GUEST' }) } as const,
+    ]) {
+      const { deps, wakes } = wakeDeps(auth);
+      expect(
+        await requestSlackThreadUpdates(
+          REQUEST_OBJECT,
+          body({ chatId: CHAT_ID }),
+          deps,
+        ),
+      ).toEqual({ ok: false, refusal: 'unauthorized' });
+      expect(wakes).toEqual([]);
+    }
+    const { deps, wakes } = wakeDeps({ ok: true, user: apiUser() });
+    for (const input of [
+      { ok: false } as const,
+      body({ chatId: 'not-a-chat' }),
+      body({ chatId: CHAT_ID, channel: 'C0OTHER' }),
+    ]) {
+      expect(
+        await requestSlackThreadUpdates(REQUEST_OBJECT, input, deps),
+      ).toEqual({ ok: false, refusal: 'invalid_request' });
+    }
+    expect(wakes).toEqual([]);
+  });
+
+  it("wakes the caller's own tab and answers ok whether or not a row matched", async () => {
+    const { deps, wakes } = wakeDeps({ ok: true, user: apiUser() });
+    const outcome = await requestSlackThreadUpdates(
+      REQUEST_OBJECT,
+      body({ chatId: CHAT_ID }),
+      deps,
+    );
+    expect(outcome).toEqual({ ok: true, value: { ok: true } });
+    if (outcome.ok) {
+      expect(slackThreadUpdatesResponseSchema.parse(outcome.value)).toEqual({
+        ok: true,
+      });
+    }
+    expect(wakes).toEqual([[USER_ID, CHAT_ID]]);
+    const failing = wakeDeps({ ok: true, user: apiUser() }, true);
+    expect(
+      await requestSlackThreadUpdates(
+        REQUEST_OBJECT,
+        body({ chatId: CHAT_ID }),
+        failing.deps,
+      ),
+    ).toEqual({ ok: false, refusal: 'unavailable' });
   });
 });
 

@@ -201,7 +201,11 @@ export function DigestReport({
       </FactList>
 
       {digest.variant === 'NUDGE' ? (
-        <Surface variant="raised" data-testid="digest-quiet-period">
+        <Surface
+          variant="elevated"
+          corner="16"
+          data-testid="digest-quiet-period"
+        >
           <div className="p-5">
             <Heading level={2} variant="section">
               Quiet period
@@ -220,7 +224,7 @@ export function DigestReport({
           </div>
         </Surface>
       ) : (
-        <Surface variant="raised">
+        <Surface variant="elevated" corner="16">
           <div className="p-5">
             <div className={joinClassNames(DIGEST_PROSE_CLASS, blockClassName)}>
               <Markdown options={markdownOpts}>
@@ -236,7 +240,8 @@ export function DigestReport({
           <Surface
             gap="item"
             as="section"
-            variant="raised"
+            variant="elevated"
+            corner="16"
             aria-labelledby="digest-contributors-heading"
             data-testid="digest-contributors"
           >

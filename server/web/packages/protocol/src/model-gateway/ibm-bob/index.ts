@@ -1,0 +1,20 @@
+export {
+  adaptBobResponse,
+  bobClientError,
+  bobClientRequestForPath,
+  bobErrorMessage,
+  bobUpstreamPathForClientPath,
+  classifyBobFailure,
+  IBM_BOB_CHAT_COMPLETIONS_PATH,
+  IBM_BOB_PERIMETER_MESSAGE,
+  ibmBobRequestHeaders,
+  IBM_BOB_CLIENT_USER_AGENT,
+  ibmBobUserAgent,
+  moveBearerToApiKeyHeader,
+  prepareBobRequest,
+  type BobAdaptedResponse,
+  type BobClientApi,
+  type BobFailureKind,
+  type BobPreparedRequest,
+} from './adapter';
+export { BOB_OMITTED_DOCUMENT_TEXT, BOB_OMITTED_IMAGE_TEXT } from './anthropic';

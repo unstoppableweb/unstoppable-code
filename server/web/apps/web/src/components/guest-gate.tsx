@@ -39,7 +39,7 @@ export { ATTACHMENT_SIGN_IN_COPY } from '@canopy/ui-app/guest-files';
  * the desktop name the same remedy.
  */
 export const MODEL_SIGN_IN_COPY = {
-  body: 'Choosing a model needs an account. Sign in and this chat comes with you.',
+  body: 'Choosing a model needs an account. Log in and this chat comes with you.',
 } as const;
 
 /** The gated model and product name, when the caller can name them. */

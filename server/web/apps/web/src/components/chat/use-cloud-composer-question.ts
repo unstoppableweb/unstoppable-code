@@ -99,7 +99,7 @@ export function useCloudComposerQuestion(
 }
 
 /** Why a viewer who may send in the chat still cannot provide secrets. */
-export const CLOUD_SECRET_REQUEST_SIGN_IN_HINT = 'Sign in to provide secrets.';
+export const CLOUD_SECRET_REQUEST_SIGN_IN_HINT = 'Log in to provide secrets.';
 export const CLOUD_SECRET_REQUEST_UNAVAILABLE_HINT =
   "Secret requests aren't available for your account yet.";
 

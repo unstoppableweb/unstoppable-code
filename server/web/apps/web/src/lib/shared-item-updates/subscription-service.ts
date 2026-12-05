@@ -514,7 +514,7 @@ export type SharedItemSubscriptionOutcome<T> =
 const GUEST_REFUSAL = {
   ok: false,
   status: 403,
-  error: 'Sign in to an account to track installed items.',
+  error: 'Log in to an account to track installed items.',
 } as const;
 
 /** Desktop owns `desktop:` sources. `cloud:` rows are written only by web. */

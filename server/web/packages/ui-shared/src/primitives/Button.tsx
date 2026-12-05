@@ -32,15 +32,21 @@ import { QuietAwareActionButton } from './quiet-secondary-buttons';
 export { QuietSecondaryButtons } from './quiet-secondary-buttons';
 
 /**
- * The five button looks (design decision, 2026-11-18). `primary` is the one
- * main action, `secondary` every other filled action, `ghost` a quiet action
- * with no fill at rest, and `destructive` / `ghost-destructive` their
- * counterparts for an action that loses something. Nothing else exists: the
- * outline, tinted, warning and the other ghost looks were retired.
+ * The seven button looks (design decision, 2026-11-18; `outline` returned
+ * 2026-11-30; `inverse` added 2026-12-01). `primary` is the one
+ * main action, `secondary` every other filled action, `outline` a 1px
+ * bordered action with no fill (a marketing header's Sign up beside its primary),
+ * `inverse` the page's inverse surface (white on a dark page) for a marketing
+ * header's main action beside a colored hero CTA,
+ * `ghost` a quiet action with no fill at rest, and `destructive` /
+ * `ghost-destructive` their counterparts for an action that loses something.
+ * Nothing else exists: tinted, warning and the other ghost looks were retired.
  */
 export type ButtonVariant =
   | 'primary'
   | 'secondary'
+  | 'outline'
+  | 'inverse'
   | 'ghost'
   | 'ghost-destructive'
   | 'destructive';
@@ -331,10 +337,18 @@ const DISABLED_NO_FILL_CLASS_NAME =
   'disabled:bg-transparent aria-busy:data-[busy-appearance=preserved]:bg-transparent';
 
 const VARIANT_CLASS_NAMES: Record<ButtonVariant, string> = {
-  primary: `bg-accent fg-emphasis hover:bg-[color-mix(in_srgb,var(--bg-accent),#000_12%)] ${DISABLED_FILL_CLASS_NAME} aria-busy:data-[busy-appearance=preserved]:bg-accent`,
+  primary: `bg-accent fg-emphasis hover:bg-[color-mix(in_oklab,var(--bg-accent),#000_12%)] ${DISABLED_FILL_CLASS_NAME} aria-busy:data-[busy-appearance=preserved]:bg-accent`,
   // The house secondary control surface shared with action chips and the
   // header `Open in` split control; only the ink is added here.
   secondary: `${SECONDARY_SURFACE_CLASS} ${SECONDARY_SURFACE_OPEN_CLASS} fg-primary ${DISABLED_FILL_CLASS_NAME} disabled:[background-image:none] aria-busy:data-[busy-appearance=preserved]:[background-image:none]`,
+  // A 1px ring (not the hairline: with no fill to hold its edge, the half-pixel
+  // ring reads too faint) and no fill, so the page shows through. The hover
+  // and open looks are the translucent overlay, like `ghost`.
+  outline: `bg-transparent fg-primary ring-1 ring-line-secondary hover:bg-subtle not-disabled:aria-expanded:bg-subtle ${DISABLED_NO_FILL_CLASS_NAME} disabled:ring-line-disabled aria-busy:data-[busy-appearance=preserved]:fg-primary`,
+  // The page's inverse surface with the page's ink (white with dark text on a
+  // dark page): a marketing header's main action that must not compete with
+  // a colored hero CTA. Hover darkens the fill a step.
+  inverse: `bg-inverse text-[var(--bg-base)] hover:bg-[color-mix(in_srgb,var(--bg-inverse),var(--bg-base)_12%)] ${DISABLED_FILL_CLASS_NAME} aria-busy:data-[busy-appearance=preserved]:bg-inverse`,
   // No fill at rest. The hover is the translucent overlay, so it shows on
   // any surface (a page, a card, a hovered row) instead of punching an
   // opaque hole in it. Open (a menu, `aria-expanded`) holds the hover look;
@@ -423,8 +437,10 @@ const COARSE_HIT_X_CLASS_NAMES: Record<ButtonSize, string> = {
 const COARSE_LINK_HIT_CLASS_NAME =
   "pointer-coarse:before:absolute pointer-coarse:before:inset-x-0 pointer-coarse:before:-inset-y-3.5 pointer-coarse:before:content-['']";
 
+// A pill's round ends eat into its side padding, so the small pill gets the
+// same 12px as `md` (Daniil, 2026-12-01: 10px read as about 6).
 const LABEL_SIZE_CLASS_NAMES: Record<ButtonSize, string> = {
-  sm: 'px-2.5',
+  sm: 'px-3',
   md: 'px-3',
   lg: 'px-4',
   compact: 'px-3',
@@ -470,11 +486,14 @@ const FILL_ROW_STYLE: CSSProperties = {
 /** Each variant's hover look, painted by the `group/checklist` row's hover. */
 const FILL_ROW_HOVER_CLASS_NAMES: Record<ButtonVariant, string> = {
   primary:
-    'group-hover/checklist:bg-[color-mix(in_srgb,var(--bg-accent),#000_12%)]',
+    'group-hover/checklist:bg-[color-mix(in_oklab,var(--bg-accent),#000_12%)]',
   // Written out in full: Tailwind generates only the classes it finds in
   // source, so a class built by string replacement never gets a rule.
   secondary:
     'group-hover/checklist:[background-image:linear-gradient(var(--bg-subtle),var(--bg-subtle))]',
+  outline: 'group-hover/checklist:bg-subtle',
+  inverse:
+    'group-hover/checklist:bg-[color-mix(in_srgb,var(--bg-inverse),var(--bg-base)_12%)]',
   ghost: 'group-hover/checklist:bg-subtle group-hover/checklist:fg-primary',
   'ghost-destructive':
     'group-hover/checklist:bg-destructive-subtle group-hover/checklist:fg-destructive',
@@ -487,9 +506,12 @@ const FILL_ROW_HOVER_CLASS_NAMES: Record<ButtonVariant, string> = {
  */
 const GROUP_HOVER_CLASS_NAMES: Record<ButtonVariant, string> = {
   primary:
-    'enabled:group-hover/gitaction:bg-[color-mix(in_srgb,var(--bg-accent),#000_12%)]',
+    'enabled:group-hover/gitaction:bg-[color-mix(in_oklab,var(--bg-accent),#000_12%)]',
   secondary:
     'enabled:group-hover/gitaction:[background-image:linear-gradient(var(--bg-subtle),var(--bg-subtle))]',
+  outline: 'enabled:group-hover/gitaction:bg-subtle',
+  inverse:
+    'enabled:group-hover/gitaction:bg-[color-mix(in_srgb,var(--bg-inverse),var(--bg-base)_12%)]',
   ghost:
     'enabled:group-hover/gitaction:bg-subtle enabled:group-hover/gitaction:fg-primary',
   'ghost-destructive': 'enabled:group-hover/gitaction:bg-destructive-subtle',
@@ -499,9 +521,12 @@ const GROUP_HOVER_CLASS_NAMES: Record<ButtonVariant, string> = {
 /** Each variant's hover look, held while the toggle is pressed (`pressedHover`). */
 const PRESSED_HOVER_CLASS_NAMES: Record<ButtonVariant, string> = {
   primary:
-    'enabled:aria-pressed:bg-[color-mix(in_srgb,var(--bg-accent),#000_12%)]',
+    'enabled:aria-pressed:bg-[color-mix(in_oklab,var(--bg-accent),#000_12%)]',
   secondary:
     'enabled:aria-pressed:[background-image:linear-gradient(var(--bg-subtle),var(--bg-subtle))]',
+  outline: 'enabled:aria-pressed:bg-subtle',
+  inverse:
+    'enabled:aria-pressed:bg-[color-mix(in_srgb,var(--bg-inverse),var(--bg-base)_12%)]',
   ghost: 'enabled:aria-pressed:bg-subtle enabled:aria-pressed:fg-primary',
   'ghost-destructive': 'enabled:aria-pressed:bg-destructive-subtle',
   destructive: 'enabled:aria-pressed:bg-destructive-hover',

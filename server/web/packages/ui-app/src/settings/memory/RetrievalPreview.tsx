@@ -94,7 +94,8 @@ export function RetrievalPreview({
       <Surface
         as="form"
         gap="item"
-        variant="card"
+        variant="base"
+        corner="16"
         padding="default"
         onSubmit={(event) => void submit(event)}
       >
@@ -210,7 +211,7 @@ export function RetrievalPreview({
                   dataTestId="retrieval-preview-copy-block"
                 />
               </div>
-              <Surface variant="inset" className="overflow-hidden">
+              <Surface variant="sunken" corner="8" className="overflow-hidden">
                 <CodeBlock
                   variant="document"
                   overflow="horizontal"
@@ -223,7 +224,13 @@ export function RetrievalPreview({
             </Disclosure>
           )}
 
-          <Surface gap="inline" as="section" variant="card" padding="default">
+          <Surface
+            gap="inline"
+            as="section"
+            variant="base"
+            corner="16"
+            padding="default"
+          >
             <Heading level={3} variant="title">
               Diagnostics
             </Heading>

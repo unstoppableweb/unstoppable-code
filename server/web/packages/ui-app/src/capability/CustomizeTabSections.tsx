@@ -184,10 +184,9 @@ export interface CustomizeMcpRowActions {
         readonly refresh?: undefined;
       };
   /**
-   * Resolves `'cancelled'` when it ended before any probe started (the person
-   * cancelled the sign-in). The host calls `onProbeStarted` immediately before
-   * starting a probe, so a later probe or refresh failure cannot restore an
-   * older result.
+   * Resolves `'cancelled'` when sign-in is cancelled. The host reports probe
+   * dispatch via `onProbeStarted`, so cancellation or failure after dispatch
+   * cannot restore an older result.
    */
   readonly connect: (
     entry: UnifiedPluginEntry,
@@ -1681,7 +1680,7 @@ function CustomizeTabSectionsBody(
             const result = await action(() => {
               probeStarted = true;
             });
-            endedBeforeProbe = result === 'cancelled';
+            endedBeforeProbe = result === 'cancelled' && !probeStarted;
           } catch (actionError) {
             endedBeforeProbe = !probeStarted;
             throw actionError;
@@ -1860,7 +1859,7 @@ function CustomizeTabSectionsBody(
         if (mcpRow.cancelSignIn !== undefined)
           items.push({
             id: 'cancel-sign-in',
-            label: 'Cancel sign-in',
+            label: 'Cancel login',
             onSelect: mcpRow.cancelSignIn,
           });
         if (mcpRow.connectRun !== undefined)
@@ -2503,7 +2502,7 @@ function CustomizeTabSectionsBody(
                   <CustomizeRowSignInStatus
                     entryId={entry.id}
                     signIn={{
-                      accessibleName: `Sign in to ${entry.name}`,
+                      accessibleName: `Log in to ${entry.name}`,
                       busy: signInAction.busy,
                       run:
                         !severalConnections && connectAction.available
@@ -2712,13 +2711,13 @@ function CustomizeTabSectionsBody(
         ? undefined
         : mcpSignIn
           ? {
-              accessibleName: `Sign in to ${entry.name}`,
+              accessibleName: `Log in to ${entry.name}`,
               busy: mcpSignIn.busy,
               run: mcpSignIn.run,
             }
           : !mcpHealth && connect
             ? {
-                accessibleName: `Sign in to ${signIn?.name ?? entry.name}`,
+                accessibleName: `Log in to ${signIn?.name ?? entry.name}`,
                 run: connect,
               }
             : undefined;

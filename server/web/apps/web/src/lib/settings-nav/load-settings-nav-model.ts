@@ -28,6 +28,9 @@ export async function loadSettingsNavModel(
     providerApiKeys,
     delegationEnabled,
     slackEnabled,
+    discordEnabled,
+    telegramEnabled,
+    webhookEnabled,
   ] = await Promise.all([
     isCanopyBillingEnabledForBrowserUser(user),
 
@@ -44,6 +47,15 @@ export async function loadSettingsNavModel(
     import('@/lib/slack/link/offered')
       .then((module) => module.slackOffered(user))
       .catch(() => false),
+    import('@/lib/discord/offered')
+      .then((module) => module.discordOffered(user))
+      .catch(() => false),
+    import('@/lib/telegram/settings')
+      .then((module) => module.telegramOffered(user))
+      .catch(() => false),
+    import('@/lib/messaging-channels/webhook/offered')
+      .then((module) => module.webhookOffered(user))
+      .catch(() => false),
   ]);
 
   return {
@@ -55,9 +67,15 @@ export async function loadSettingsNavModel(
       providerApiKeys,
       billingEnabled,
       digestsEnabled,
-      // GitHub for cloud work or Slack (CAN-7606); the page shows each one
-      // only where it is offered.
-      integrationsEnabled: isCloudGitConnectOffered() || slackEnabled,
+      // GitHub for cloud work, Slack (CAN-7606), Telegram (CAN-9005), the
+      // webhook (CAN-9006) or Discord (CAN-9007); the page shows each one only
+      // where it is offered.
+      integrationsEnabled:
+        isCloudGitConnectOffered() ||
+        slackEnabled ||
+        telegramEnabled ||
+        webhookEnabled ||
+        discordEnabled,
       externalAgentsEnabled,
       // compat: names the Billing item "AI Credits" on shipped hosts.
       freeAccess: LEGACY_FREE_ACCESS,

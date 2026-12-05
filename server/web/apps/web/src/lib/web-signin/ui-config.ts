@@ -39,10 +39,10 @@ export function isWebSignInMode(value: unknown): value is WebSignInMode {
  * clause.
  */
 export const LEGACY_PROVIDER_FAILED_ERROR =
-  'Unable to sign in with that provider.';
+  'Unable to log in with that provider.';
 
 /** OIDC-mode `/login?error=...` banner copy. */
-export const OIDC_SIGN_IN_FAILED_ERROR = 'Sign-in failed. Please try again.';
+export const OIDC_SIGN_IN_FAILED_ERROR = 'Login failed. Please try again.';
 
 /**
  * The error copy each mode renders. Declared as a total map so a future mode

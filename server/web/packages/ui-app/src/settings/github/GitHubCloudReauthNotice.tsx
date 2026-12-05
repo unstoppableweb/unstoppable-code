@@ -42,7 +42,7 @@ export function GitHubCloudReauthNotice({
   return (
     <Notice
       intent="attention"
-      title="GitHub needs you to sign in again"
+      title="GitHub needs you to log in again"
       data-testid="github-cloud-reauth-notice"
       actions={
         <NoticeButton

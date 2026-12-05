@@ -35,6 +35,7 @@ import {
   type ExternalAgentsOverview,
   type ExternalAgentAccessUpdate,
 } from '@canopy/protocol/external-agents';
+import { HOSTED_FIRST_PARTY_CLIENTS } from '@canopy/protocol/remote-control';
 import { z } from 'zod';
 import { fetchBackendUrl } from '@/lib/backend-api/base';
 
@@ -78,6 +79,9 @@ const externalAgentConnectionSummaryFields = {
   lastUsedAt: z.string().nullable(),
   expiresAt: z.string().nullable(),
   access: externalAgentAccessSummarySchema,
+  // A connection the product owns (Slack): the page shows its fixed access
+  // and links to Settings → Connections instead of its own Pause and Remove.
+  firstPartyClient: z.enum(HOSTED_FIRST_PARTY_CLIENTS).optional(),
 };
 const externalAgentConnectionSummarySchema: z.ZodType<ExternalAgentConnectionSummary> =
   z.object(externalAgentConnectionSummaryFields);

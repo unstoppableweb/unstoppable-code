@@ -5,6 +5,7 @@ import type {
 } from '../pipelines';
 import { MEMORY_SEARCH_CAPABILITY } from '../memory';
 import type { ModelLibraryAccess } from '../models/model-library-access';
+import type { AiGatewayKind } from '../model-gateway/presets';
 import type {
   AiGatewayHarness,
   AiGatewayThinkingLevel,
@@ -203,6 +204,8 @@ export interface ModelGatewayEnforcedPolicy {
   displayName?: string;
   /** HTTPS origin/base path without a trailing slash. */
   baseUrl: string;
+  /** The preset a custom URL belongs to; absent means the URL decides. */
+  gatewayKind?: AiGatewayKind;
   models: ModelGatewayModel[];
   /** True makes the gateway a compliance boundary rather than an extra route. */
   enforced: boolean;

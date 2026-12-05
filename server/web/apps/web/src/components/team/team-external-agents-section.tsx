@@ -315,7 +315,12 @@ function ExternalAgentsCard({
   };
 
   return (
-    <Surface as="section" variant="raised" data-testid="team-external-agents">
+    <Surface
+      as="section"
+      variant="elevated"
+      corner="16"
+      data-testid="team-external-agents"
+    >
       <div className="p-5">
         <div className="flex items-start gap-3">
           <StatusIllustration variant="section-heading" tone="accent">

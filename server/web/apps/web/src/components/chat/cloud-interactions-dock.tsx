@@ -186,7 +186,7 @@ function CloudApprovalDock({
           onDismiss={(): void => setDismissedRejection(problem.id)}
           dismissTestId="tool-approval-rejected-dismiss"
         >
-          Reload the page or sign in again, then decide again.
+          Reload the page or log in again, then decide again.
         </Notice>
       ) : null}
       <ToolApprovalDock
@@ -203,7 +203,7 @@ function CloudApprovalDock({
         {...(!state.canApprove
           ? {
               readOnlyHint: state.canAnswerQuestions
-                ? 'Sign in to approve or deny this tool call.'
+                ? 'Log in to approve or deny this tool call.'
                 : 'Only people who can send messages in this chat can approve or deny.',
             }
           : problem?.send.state === 'failed'

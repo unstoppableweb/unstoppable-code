@@ -127,7 +127,7 @@ function isConsentGroupId(
 
 function AccessFacts({ vm }: { vm: ConsentViewModel }): JSX.Element {
   return (
-    <Surface variant="group">
+    <Surface variant="subtle">
       <div className="divide-y px-4 *:py-2.5">
         <FactRow label="Agent">
           {vm.client.name}, {vm.client.verified ? 'verified' : 'unverified'}
@@ -288,7 +288,7 @@ export function ConsentForm({ vm }: { vm: ConsentViewModel }): JSX.Element {
 
       <SettingsCard
         title="Access"
-        subtitle="Write includes read. An agent can never change billing, manage sign-in, or create keys."
+        subtitle="Write includes read. An agent can never change billing, manage login, or create keys."
       >
         <AgentAccessEditor
           preset={formState.preset}
@@ -332,7 +332,7 @@ export function ConsentForm({ vm }: { vm: ConsentViewModel }): JSX.Element {
           subtitle="The agent can reach organization data only in the ones you choose."
           testId="consent-organizations"
         >
-          <Surface variant="group">
+          <Surface variant="subtle">
             <div className="divide-y px-4">
               <ChoiceRow
                 id="consent-organizations-all"

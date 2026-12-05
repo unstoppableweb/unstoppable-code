@@ -1,3 +1,4 @@
+import { lockOrganizationRecommendations } from '@/lib/capability-setup/recommendation-lock';
 import { loggerFor } from '@/lib/logger';
 import { prisma } from '@/lib/prisma';
 import { listOrganizationGitHubRepositories } from '@/lib/teams/github-repository-picker-service';
@@ -269,6 +270,7 @@ async function restoreSeededProject(
   if (!project) {
     return null;
   }
+  await lockOrganizationRecommendations(tx, input.organizationId, 'shared');
   const { count } = await tx.trackedWorkspace.updateMany({
     where: { id: project.id, ...archivedByHide },
     data: { state: 'ACTIVE', archivedAt: null, revision: { increment: 1 } },

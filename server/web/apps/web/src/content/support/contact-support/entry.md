@@ -41,7 +41,7 @@ Write to [support@unstoppable.ai](mailto:support@unstoppable.ai). Include:
 
 - What you were trying to do, and what happened instead.
 - Your operating system and the app version. Open **Settings**, select **General**, and find the **Version** row in the **Updates** section.
-- The email address on your account, if the problem is about signing in.
+- The email address on your account, if the problem is about logging in.
 
 Never send passwords, authentication codes, or backup codes.
 
@@ -51,6 +51,6 @@ To suggest a feature, select **Send feedback** in the desktop app and choose **I
 
 ## Know who to ask
 
-- **Account access.** If you can't sign in, see [Sign in to your account](/support/accounts-and-billing/sign-in-to-your-account) first, then email us.
+- **Account access.** If you can't log in, see [Log in to your account](/support/accounts-and-billing/sign-in-to-your-account) first, then email us.
 - **Claude or ChatGPT subscriptions.** Your provider manages its own plans, payments, and usage limits. Contact the provider about those.
 - **AI credits.** These belong to your Unstoppable Code account, so we can help. See [AI credits and usage limits](/support/accounts-and-billing/ai-credits-and-usage-limits).

@@ -117,7 +117,7 @@ export const SERVER_ONLY_FEATURE_FLAGS = {
     launchDarklyDisabledDefaultValue: false,
     launchDarklyEnabledUnavailableValue: false,
     description:
-      'Controls browser guest sessions: the Better Auth anonymous sign-in endpoint and the unauthenticated guest-entry state of /chat. Off = /chat redirects anonymous visitors to /login exactly as before.',
+      'Controls browser guest sessions: the Better Auth anonymous login endpoint and the unauthenticated guest-entry state of /chat. Off = /chat redirects anonymous visitors to /login exactly as before.',
   },
   mobileGuestsEnabled: {
     key: 'canopy-web-mobile-guests',
@@ -128,7 +128,7 @@ export const SERVER_ONLY_FEATURE_FLAGS = {
     launchDarklyDisabledDefaultValue: false,
     launchDarklyEnabledUnavailableValue: false,
     description:
-      'Controls mobile guest sessions: POST /api/mobile/guest-session and the availability the mobile sign-in screen reads before offering "Continue as guest". Off = 404 on the mint and no guest entry.',
+      'Controls mobile guest sessions: POST /api/mobile/guest-session and the availability the mobile login screen reads before offering "Continue as guest". Off = 404 on the mint and no guest entry.',
   },
   homeComposerEnabled: {
     key: 'canopy-web-home-composer',
@@ -151,7 +151,7 @@ export const SERVER_ONLY_FEATURE_FLAGS = {
     launchDarklyDisabledDefaultValue: true,
     launchDarklyEnabledUnavailableValue: false,
     description:
-      'Controls automatic SSO entry on the configured Canopy web hosts. Explicit SSO sign-in remains available when disabled.',
+      'Controls automatic SSO entry on the configured Canopy web hosts. Explicit SSO login remains available when disabled.',
   },
   backendApiAgentPrefixEnabled: {
     key: 'canopy-web-backend-api-agent-prefix',

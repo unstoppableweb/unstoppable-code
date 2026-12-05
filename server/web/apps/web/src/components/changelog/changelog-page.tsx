@@ -5,10 +5,18 @@ import {
 } from '@canopy/protocol/release-notes';
 import { ReleaseHighlightsList } from '@canopy/ui-shared/components/ReleaseHighlightsList';
 import { buttonClassName } from '@canopy/ui-shared/primitives/Button';
-import styles from './changelog-page.module.css';
+import { Heading } from '@canopy/ui-shared/primitives/Heading';
 import { EmptyState } from '@canopy/ui-shared/primitives/StatusBlocks';
-
-export const CHANGELOG_PATH = '/changelog';
+import {
+  LandingCell,
+  LandingGrid,
+  LandingPage,
+  landingTitleClass,
+} from '@/components/landing/landing-layout';
+import { geistMono } from '@/components/landing/landing-fonts';
+import { CHANGELOG_URL } from '@/lib/marketing-links';
+import { ReleaseDetails } from './release-details';
+import styles from './changelog-page.module.css';
 
 export function changelogTitle(appName: string): string {
   return `What's new in ${appName}`;
@@ -35,8 +43,8 @@ export interface ChangelogPageProps {
   readonly nextBefore?: string;
   readonly showAllReleases?: boolean;
   /**
-   * Which shell hosts the page. The marketing shell's fixed header needs the
-   * tall top offset; the neutral public shell's header is in normal flow.
+   * Which shell hosts the page: the marketing shell's sticky header, or the
+   * neutral public shell's header in normal flow.
    */
   readonly chrome?: 'marketing' | 'plain';
 }
@@ -50,129 +58,159 @@ function ReleaseHistoryNavigation({
 }): JSX.Element | null {
   if (!nextBefore && !showAllReleases) return null;
   return (
-    <nav
-      className={styles.pagination}
-      aria-label={`Release history, ${position}`}
-    >
-      {showAllReleases ? (
-        <a
-          href={CHANGELOG_PATH}
-          className={buttonClassName({ variant: 'secondary', size: 'lg' })}
+    <LandingGrid>
+      <LandingCell col={[1, 13]}>
+        <nav
+          aria-label={`Release history, ${position}`}
+          className={
+            position === 'top' ? styles.pagination : styles.paginationBottom
+          }
         >
-          Latest releases
-        </a>
-      ) : null}
-      {nextBefore ? (
-        <a
-          href={`${CHANGELOG_PATH}?before=${encodeURIComponent(nextBefore)}`}
-          rel="next"
-          className={`${buttonClassName({ variant: 'secondary', size: 'lg' })} ${styles.older}`}
-        >
-          Older releases
-        </a>
-      ) : null}
-    </nav>
+          {showAllReleases ? (
+            <a
+              className={buttonClassName({ variant: 'secondary', size: 'lg' })}
+              href={CHANGELOG_URL}
+            >
+              Latest releases
+            </a>
+          ) : null}
+          {nextBefore ? (
+            <a
+              className={`${buttonClassName({ variant: 'secondary', size: 'lg' })} ${styles.older}`}
+              href={`${CHANGELOG_URL}?before=${encodeURIComponent(nextBefore)}`}
+              rel="next"
+            >
+              Older releases
+            </a>
+          ) : null}
+        </nav>
+      </LandingCell>
+    </LandingGrid>
   );
 }
 
+/**
+ * One release (Daniil, 2026-12-02): its date and version on the left,
+ * sticky while its notes scroll by, and its notes on the right: the title,
+ * the highlights straight under it, and every change behind one toggle.
+ */
+function Release({ entry }: { entry: ReleaseNotesEntry }): JSX.Element {
+  const anchor = changelogAnchor(entry.version);
+  const titleId = `${anchor}-title`;
+  return (
+    <section
+      aria-labelledby={titleId}
+      className={styles.release}
+      data-testid={`changelog-release-${anchor}`}
+      id={anchor}
+    >
+      <LandingGrid>
+        <LandingCell className={styles.metaCell} col={[1, 5]}>
+          <div className={styles.meta}>
+            {/* The date first, in the body text's style so it lines up with
+                the title's first line, then the version number alone in
+                Geist Mono grey (Daniil, 2026-12-02). The version stays the
+                release's heading and its anchor; its accessible name keeps
+                the word. */}
+            {entry.releasedOn ? (
+              <p className={styles.date}>
+                <time dateTime={entry.releasedOn}>
+                  {formatReleaseDate(entry.releasedOn)}
+                </time>
+              </p>
+            ) : null}
+            <h2 className={styles.version} id={titleId}>
+              <a aria-label={`Version ${entry.version}`} href={`#${anchor}`}>
+                {entry.version}
+              </a>
+            </h2>
+          </div>
+        </LandingCell>
+        <LandingCell className={styles.notesCell} col={[5, 13]}>
+          <div className={styles.notes}>
+            {/* The feed's headline as written: new releases follow the title
+                rule (no product name or version, sentence case, no full
+                stop), and older ones keep their sentence. */}
+            {entry.headline ? (
+              <div className={styles.headline}>
+                <Heading level={3} variant="display">
+                  {entry.headline}
+                </Heading>
+              </div>
+            ) : null}
+            {/* Straight under the title: no heading and no divider (Daniil,
+                2026-12-02). */}
+            {entry.highlights.length > 0 && (
+              <div className={styles.highlights}>
+                <ReleaseHighlightsList
+                  highlights={entry.highlights}
+                  size="reading"
+                />
+              </div>
+            )}
+            <ReleaseDetails details={entry.details ?? []} />
+          </div>
+        </LandingCell>
+      </LandingGrid>
+    </section>
+  );
+}
+
+/**
+ * The `/changelog` page (Daniil, 2026-12-02), on the landing grid: the title
+ * alone, then the releases a divider apart. Every release starts collapsed,
+ * the latest too, so the page scans title by title.
+ */
 export function ChangelogPage({
-  appName,
   entries,
   chrome = 'marketing',
   nextBefore,
   showAllReleases = false,
 }: ChangelogPageProps): JSX.Element {
   return (
-    <article
-      className={
-        chrome === 'plain' ? `${styles.page} ${styles.pagePlain}` : styles.page
-      }
-      data-testid="changelog-page"
-      data-chrome={chrome}
-    >
-      <header className={styles.header}>
-        <p className={`${styles.eyebrow} text-s`}>Changelog</p>
-        <h1 className="text-4xl font-medium md:text-5xl">
-          {changelogTitle(appName)}
-        </h1>
-        <p className={`${styles.lede} text-lg`}>
-          {changelogDescription(appName)}
-        </p>
-      </header>
-      <ReleaseHistoryNavigation
-        nextBefore={nextBefore}
-        showAllReleases={showAllReleases}
-        position="top"
-      />
-      {entries.length === 0 ? (
-        <div className={styles.empty}>
-          <EmptyState
-            inset="none"
-            title="No releases yet"
-            testId="changelog-empty"
-          />
-        </div>
-      ) : (
-        <div className={styles.releases}>
-          {entries.map((entry, index) => {
-            const anchor = changelogAnchor(entry.version);
-            return (
-              <section
-                key={entry.version}
-                className={styles.release}
-                aria-labelledby={anchor}
-                data-testid={`changelog-release-${anchor}`}
-              >
-                <div className={styles.meta}>
-                  {entry.releasedOn ? (
-                    <time className="text-s" dateTime={entry.releasedOn}>
-                      {formatReleaseDate(entry.releasedOn)}
-                    </time>
-                  ) : null}
-                  {index === 0 && !showAllReleases ? (
-                    <span className="text-s fg-secondary">Latest release</span>
-                  ) : null}
-                </div>
-                <div className={styles.body}>
-                  <h2
-                    id={anchor}
-                    className={`${styles.version} text-2xl font-medium md:text-3xl`}
-                  >
-                    <a href={`#${anchor}`}>{`Version ${entry.version}`}</a>
-                  </h2>
-                  {entry.headline ? (
-                    <p className={`${styles.headline} text-lg`}>
-                      {entry.headline}
-                    </p>
-                  ) : null}
-                  <ReleaseHighlightsList
-                    highlights={entry.highlights}
-                    size="reading"
-                  />
-                  {entry.details?.map((detail, detailIndex) => (
-                    <div
-                      key={`${detailIndex}:${detail.heading}`}
-                      className={styles.detail}
-                    >
-                      <h3 className="text-lg font-medium">{detail.heading}</h3>
-                      <ul className="text-m">
-                        {detail.items.map((item, itemIndex) => (
-                          <li key={`${itemIndex}:${item}`}>{item}</li>
-                        ))}
-                      </ul>
-                    </div>
-                  ))}
-                </div>
-              </section>
-            );
-          })}
-        </div>
-      )}
-      <ReleaseHistoryNavigation
-        nextBefore={nextBefore}
-        showAllReleases={showAllReleases}
-        position="bottom"
-      />
-    </article>
+    <LandingPage className={`${styles.page} ${geistMono.variable}`}>
+      <article data-chrome={chrome} data-testid="changelog-page">
+        <LandingGrid className={styles.hero}>
+          <LandingCell col={[1, 6]}>
+            {/* Just "Changelog": no badge and no description (Daniil,
+                2026-12-02). */}
+            <h1
+              className={landingTitleClass({
+                wide: 'display-m',
+                medium: 'display-m',
+                compact: 'display-s',
+              })}
+            >
+              Changelog
+            </h1>
+          </LandingCell>
+        </LandingGrid>
+        <ReleaseHistoryNavigation
+          nextBefore={nextBefore}
+          position="top"
+          showAllReleases={showAllReleases}
+        />
+        {entries.length === 0 ? (
+          <section className={styles.release}>
+            <LandingGrid>
+              <LandingCell col={[1, 13]}>
+                <EmptyState
+                  inset="none"
+                  testId="changelog-empty"
+                  title="No releases yet"
+                />
+              </LandingCell>
+            </LandingGrid>
+          </section>
+        ) : (
+          entries.map((entry) => <Release entry={entry} key={entry.version} />)
+        )}
+        <ReleaseHistoryNavigation
+          nextBefore={nextBefore}
+          position="bottom"
+          showAllReleases={showAllReleases}
+        />
+      </article>
+    </LandingPage>
   );
 }

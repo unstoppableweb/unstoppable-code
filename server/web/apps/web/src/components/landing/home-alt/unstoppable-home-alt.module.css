@@ -1,0 +1,779 @@
+/*
+ * The home page (`unstoppable-home-alt.tsx`): the second part of its sheet,
+ * over `../home/unstoppable-home.module.css`. Every rule sits under `.root`,
+ * so it wins over that sheet's.
+ */
+
+/* ---------- Header ----------
+ * Fixed, not sticky (Daniil, 2026-12-03: "in safari, the header when sticky
+ * isn't stable, it jumps 1-2px when scrolling"). The header's colour is set
+ * from a scroll listener (`home-header-surface.tsx`), and Safari places a
+ * sticky box again on each such update from a scroll position a frame old.
+ * A fixed box has no scroll position to be late with. The main takes the
+ * header's room in the flow instead. */
+.root header {
+  position: fixed;
+  inset: 0 0 auto;
+}
+
+.root main {
+  margin-top: round(up, var(--uc-header-height), 4px);
+}
+
+/* ---------- Hero text on phones ----------
+ * The title 24 under the eyebrow (Daniil, 2026-12-03: was 32) and the
+ * subtitle 16 under the title (was the stacked cells' 24). */
+@media (max-width: 719px) {
+  /* 64 from the header's edge to the eyebrow (Daniil, 2026-12-03: was 79):
+   * 61 here plus the main's 3. */
+  .root .hero {
+    padding-top: 61px;
+  }
+
+  .root .eyebrow {
+    margin-bottom: 24px;
+  }
+
+  .root .heroLede {
+    margin-top: -8px;
+  }
+}
+
+/* Where the eyebrow or the download row would wrap (under 300 wide), the
+ * licence with its divider and "All platforms" go (Daniil, 2026-12-03: "in
+ * such cases, hide mit licensed and divider", "hide all platforms"). */
+@media (max-width: 299px) {
+  .root .eyebrowDivider,
+  .root .eyebrowTail,
+  .root .allPlatforms {
+    display: none;
+  }
+}
+
+/* ---------- Subtitles on phones ----------
+ * 15/24 (Daniil, 2026-12-03: "let's use 15/24"; the landing's text-l is
+ * 17/28): the hero's, the subscriptions section's and the feature rows'.
+ * The schedule and in-the-app heads set the same
+ * (`../home-sections/home-sections.module.css`). No text token is 15, so
+ * the size is written here. */
+@media (max-width: 719px) {
+  .root .heroLede p,
+  .root .statementHead p,
+  .root .featureTextBody {
+    font-size: 0.9375rem;
+    line-height: 1.5rem;
+  }
+}
+
+/* ---------- Section titles on phones ----------
+ * 28/36 (Daniil, 2026-12-03: "let's do 28/36"; the landing's display-s is
+ * 32/40), at the same -1.5% tracking. Every section's h2, the ones from
+ * `../home-sections/` too; the hero's h1 keeps its 32/40. */
+@media (max-width: 719px) {
+  .root main h2 {
+    font-size: 1.75rem;
+    line-height: 2.25rem;
+    letter-spacing: -0.015em;
+  }
+}
+
+/* ---------- Download: plain on phones ----------
+ * The page renders the button twice (`HomeDownloadButton`), with the OS and
+ * its mark and with "Download" alone; one shows at a time. */
+.downloadPhone {
+  display: none;
+}
+
+@media (max-width: 719px) {
+  .downloadWide {
+    display: none;
+  }
+
+  .downloadPhone {
+    display: block;
+  }
+}
+
+/* ---------- Hero window on phones ----------
+ * Daniil, 2026-12-03: "remove replay button on mobile, and scale mockup in
+ * 200%, left aligned", then "downscale a bit, like 25%" and "+10% scale".
+ * The window is 1.6 times the width it had (it scales by its container's
+ * width, so it draws at 1.6 times the size), its left edge on
+ * the page's margin, and runs off the screen's right edge, which the root
+ * clips. No Replay there: the demo plays once. */
+@media (max-width: 719px) {
+  .root .heroWide {
+    left: 0;
+    width: calc((100vw - 48px) * 1.6);
+    transform: none;
+  }
+
+  .root .heroWide [data-placement='edge'] {
+    display: none;
+  }
+}
+
+/* ---------- Works with: one moving line on phones ----------
+ * Daniil, 2026-12-03: "make it scrolling animated on mobile so it fits in
+ * 1 line". From 720 up the grid's tiles show (`.worksTiles`); under it,
+ * the label, then under it the logos passing in one line
+ * (`works-with-marquee-alt.tsx`; "put works with on the line above it"),
+ * fading at the line's two ends. The label sits 64 under the app window
+ * (40 here on the stacked cells' 24) and the logos 16 under the label (12
+ * here, and the logos sit 4 down in their 32px line). */
+.worksMarquee {
+  display: none;
+}
+
+@media (max-width: 719px) {
+  .root .worksTiles {
+    display: none;
+  }
+
+  .worksMarquee {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    margin-top: 40px;
+    user-select: none;
+    -webkit-user-drag: none;
+  }
+}
+
+.worksMarqueeLabel {
+  flex: none;
+  color: var(--fg-tertiary);
+  font-size: var(--text-s);
+  line-height: var(--text-s--line-height);
+}
+
+/* The line runs the screen's full width, past the page's margins, and
+ * fades over them (Daniil, 2026-12-03: "full width, just have fading on the
+ * sides"). */
+.worksMarqueeView {
+  display: flex;
+  width: calc(100% + 2 * var(--landing-margin, 24px));
+  height: 32px;
+  margin-inline: calc(-1 * var(--landing-margin, 24px));
+  align-items: center;
+  overflow: hidden;
+  mask-image: linear-gradient(
+    to right,
+    transparent 0,
+    var(--bg-inverse) 40px,
+    var(--bg-inverse) calc(100% - 40px),
+    transparent 100%
+  );
+}
+
+.worksMarqueeTrack {
+  display: flex;
+  width: max-content;
+  animation: works-marquee 22s linear infinite;
+}
+
+/* Each set ends on the gap, so the second starts where the first did. */
+.worksMarqueeSet {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 36px;
+  margin: 0;
+  padding: 0 36px 0 0;
+  list-style: none;
+}
+
+.worksMarqueeSet li {
+  display: flex;
+  flex: none;
+  align-items: center;
+}
+
+@keyframes works-marquee {
+  to {
+    transform: translateX(-50%);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .worksMarqueeView {
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+
+  .worksMarqueeTrack {
+    animation: none;
+  }
+
+  .worksMarqueeSet[aria-hidden='true'] {
+    display: none;
+  }
+}
+
+/* ---------- Features: split ----------
+ * Daniil, 2026-12-03: the text on the left and the card on the right, both
+ * the same width (the grid's two halves, 18 columns each, 2 between), and
+ * the card taller. */
+
+/* The subtitle 20 under the title (was 16), in the primary ink (Daniil, 2026-12-03:
+ * was the secondary grey; tried at the foot of the text's half, then back
+ * under the title). */
+.root .featureTextBody {
+  margin-top: 20px;
+  color: var(--fg-primary);
+}
+
+/* On phones the subtitles are the secondary grey, as the subscriptions
+ * section's is (Daniil, 2026-12-03). */
+@media (max-width: 719px) {
+  .root .featureTextBody {
+    /* 16 under the title, as the subscriptions section's (was 20). */
+    margin-top: 16px;
+    color: var(--fg-secondary);
+  }
+}
+
+/* No divider between the feature rows, nor over the first (Daniil,
+ * 2026-12-03: "remove these dividers between sections"; the section's own
+ * goes in the markup): each row has its text's divider instead. */
+.root .featureSplit + .featureSplit::before {
+  content: none;
+}
+
+/* A row's divider, eyebrow and title (Daniil, 2026-12-03). The divider is
+ * its own element, so the development spacing guide measures the spaces
+ * around it. It runs over the eyebrow. */
+.root .featureText {
+  display: flex;
+  flex-direction: column;
+}
+
+.root .featureRule {
+  display: block;
+  height: var(--border-hairline);
+  background: var(--line-quaternary);
+}
+
+/* The eyebrow in the hero eyebrow's Geist Mono capitals (24 tall) and the
+ * secondary grey. */
+.root .featureText .featureEyebrow {
+  margin: 0;
+  padding-right: 0;
+  color: var(--fg-secondary);
+}
+
+/* The divider level with the card's top (a hairline above the cell,
+ * so it takes no room), the eyebrow 32 under it, the title 16 under that. */
+.root.root .featureText .featureRule {
+  margin-top: calc(-1 * var(--border-hairline));
+}
+
+.root.root .featureText .featureEyebrow {
+  margin-top: 32px;
+}
+
+.root.root .featureText h2 {
+  margin-top: 16px;
+}
+
+/* The text's cell keeps its 18 columns (the divider runs across all of
+ * them); the title and the subtitle end 3 columns short, on the 15th
+ * column's line (Daniil, 2026-12-03). */
+@media (min-width: 1080px) {
+  /* Both halves on one row, whichever is first in the source (the second
+   * row is mirrored). */
+  .root .featureText,
+  .root .featureCard {
+    grid-row: 1;
+  }
+
+  .root .featureText :is(h2, p) {
+    padding-right: calc(100% * 3 / 18);
+  }
+}
+
+/* The card, empty for now (Daniil, 2026-12-03: no app window in it): 636
+ * tall beside the text, as it was with the window; 16:10 when stacked. */
+.root .stageSplit {
+  /* Plain square corners (Daniil, 2026-12-03: "remove skewed corners
+   * here"; they were cut top-left and bottom-right). */
+  height: 636px;
+  padding: 0;
+}
+
+@media (max-width: 1079px) {
+  .root .stageSplit {
+    height: auto;
+    aspect-ratio: 16 / 10;
+  }
+}
+
+/* Phones (Daniil, 2026-12-03: "scale it, taller sections, so graphics will
+ * be well visible"): the card is the scene's stage without most of its
+ * clear margins (`feature-scenes.tsx` fits the scene to that part), so the
+ * pieces draw at about 0.6 of their size, not 0.25. */
+@media (max-width: 719px) {
+  .root .stageSplit {
+    aspect-ratio: 565 / 740;
+  }
+
+  /* The agents' list is shorter than the other two scenes, so its card is
+   * too: the list as far from the card's top and bottom as from its sides
+   * (Daniil, 2026-12-03: "make shorter card, so we have equal top left
+   * paddings"). The list sits a little over the stage's middle, hence the
+   * shift. */
+  .root .stageSplit[data-feature='parallel'] {
+    --fs-shift: 10;
+
+    aspect-ratio: 565 / 620;
+  }
+}
+
+/* Under 1080px the row stacks: the text across the grid, the card 48 under
+ * it (24 on phones, the row gap there). */
+@media (max-width: 1079px) {
+  .root .featureText,
+  .root .featureCard {
+    grid-column: 1 / -1;
+  }
+}
+
+@media (min-width: 720px) and (max-width: 1079px) {
+  .root .featureCard {
+    margin-top: 48px;
+  }
+}
+
+/* 32 on phones: 8 over the row gap (Daniil, 2026-12-03: was 24). */
+@media (max-width: 719px) {
+  .root .featureCard {
+    margin-top: 8px;
+  }
+}
+
+/* 164 between the feature rows, as the page's other section spaces
+ * (Daniil, 2026-12-03: "240 to 164"; before that 328, sized around the
+ * divider that sat in it). Phones keep their 96. */
+@media (min-width: 720px) {
+  .root .featureSplit {
+    --feature-gap: 164px;
+  }
+}
+
+/* 64 from a card to the next row's divider on phones (Daniil, 2026-12-03:
+ * was 96). */
+@media (max-width: 719px) {
+  .root .featureSplit {
+    --feature-gap: 64px;
+  }
+}
+
+/* Stacked, a row's eyebrow sits 20 into its text's box, so the gap is set
+ * 20 under what the card above should stand from it. */
+@media (min-width: 720px) and (max-width: 1079px) {
+  .root .featureSplit {
+    --feature-gap: 144px;
+  }
+}
+
+/* ---------- Bring your own subscriptions ----------
+ * The head sits 164 under the divider above it, as a feature row does, and
+ * the blocks' first whole row 96 under the head (Daniil, 2026-12-03: were
+ * 120 and 120, then 64 below). */
+@media (min-width: 720px) {
+  .root .statementStack[id='statement-head'] {
+    padding-top: calc(var(--landing-section) / 2 + 164px);
+  }
+}
+
+/* Phones (Daniil, 2026-12-03): the title 64 under the divider (was 60) and
+ * the text 16 under the title (was 48: the grid's 24 row gap and the
+ * cell's 24). */
+@media (max-width: 719px) {
+  .root .statementStack[id='statement-head'] {
+    /* From the divider's lower edge: it is a hairline, half a pixel on a
+     * dense screen, where a fixed 65 measured 65 (Daniil, 2026-12-03). */
+    padding-top: calc(
+      var(--landing-section) / 2 + var(--border-hairline) + 64px
+    );
+  }
+
+  .root .statementHead > :last-child {
+    margin-top: -8px;
+  }
+}
+
+/* Over the band's top shade. */
+.statementHead {
+  position: relative;
+  z-index: 2;
+}
+
+/* The strip: three rows of blocks as wide as the layout, with three tenths of a row
+ * above and half below them fading out (Daniil, 2026-12-03). The engine sets
+ * its height to 3.6 blocks (540 at the full width); until it loads, the same height from the
+ * layout's width (a block is an eighth of it).
+ *
+ * Its spacing counts from the whole rows (Daniil, 2026-12-03): 120 from the
+ * head to the first of them, and 240, a section's gap, from the last to the
+ * first feature row, so each faded part row lies inside that space. The
+ * features start `--strip-after` further down than 240 (their own padding
+ * is half a section and a feature gap), which the strip takes back. The
+ * padding is the part rows' room;
+ * it moves nothing (the blocks are placed from the box's edge) and tells
+ * the dev spacing guide where the whole rows are. */
+.blocksStrip.blocksStrip {
+  --strip-row: calc(
+    min(var(--landing-max, 1200px), 100vw - 2 * var(--landing-margin, 24px)) / 8
+  );
+
+  --strip-after: 44px;
+
+  position: relative;
+  top: auto;
+  bottom: auto;
+  --strip-edge: calc(var(--strip-row) * 0.3);
+
+  height: calc(var(--strip-row) * 3 + var(--strip-edge) * 2);
+  margin-top: calc(96px - var(--strip-edge));
+  margin-bottom: calc(-1 * var(--strip-edge) - var(--strip-after));
+  padding-block: var(--strip-edge);
+
+  /* The guide skips decorative art that takes no pointer. */
+  pointer-events: auto;
+  mask-image: linear-gradient(
+    to bottom,
+    transparent,
+    var(--fg-primary) var(--strip-edge),
+    var(--fg-primary) calc(100% - var(--strip-edge)),
+    transparent
+  );
+}
+
+.blocksStrip.blocksStrip::after {
+  content: none;
+}
+
+/* The row lines are the blocks' own: a hairline along a block's top and
+ * one under its bottom, in the calendar's line colour, so they move with a
+ * sliding column (Daniil, 2026-12-03: "border instead of the lines"). The
+ * blocks alternate with empty cells down a column, so every row line has
+ * its block. */
+.blocksStrip.blocksStrip > div > div::after {
+  content: '';
+  position: absolute;
+  inset: 0 0 calc(-1 * var(--border-hairline));
+  background:
+    linear-gradient(var(--line-primary), var(--line-primary)) top / 100%
+      var(--border-hairline) no-repeat,
+    linear-gradient(var(--line-primary), var(--line-primary)) bottom / 100%
+      var(--border-hairline) no-repeat;
+  pointer-events: none;
+}
+
+/* A block's fill stops short of the line along its top and the upright on
+ * its left, so every line lies on the page's ground and all four sides of a
+ * block read the same, hovered or not. The fill is the body's svg. */
+.blocksStrip.blocksStrip > div > div > div > svg {
+  clip-path: inset(var(--border-hairline) 0 0 var(--border-hairline));
+}
+
+/* The uprights, which never move, lie over the blocks, a hovered one too
+ * (Daniil, 2026-12-03). */
+.blocksStrip.blocksStrip > canvas {
+  z-index: 2;
+  pointer-events: none;
+}
+
+/* Phones: four blocks across (the engine's `BAND_COLUMNS_PHONE`), so a
+ * block stays about 85 wide, 64 under the text (Daniil, 2026-12-03: "the
+ * grid of logos isn't visible"; the strip was hidden there). */
+@media (max-width: 719px) {
+  .blocksStrip.blocksStrip {
+    --strip-row: calc((100vw - 2 * var(--landing-margin, 24px)) / 4);
+
+    /* 64 from the last whole row to the divider under it (was 112). */
+    --strip-after: calc(92px - var(--border-hairline));
+
+    display: block;
+    margin-top: calc(64px - var(--strip-edge));
+  }
+}
+
+/* ---------- FAQ ----------
+ * No divider over the first question, and taller rows: 28 above and below
+ * each question (Daniil, 2026-12-03: was 20). The list and its rows are the
+ * other sheet's, reached here by shape. */
+/* Phones: 64 from the last release card to the FAQ's divider and 32 from
+ * it to the title (Daniil, 2026-12-03: were 120 and 96, then 64 and 64). Repeated to win
+ * over the releases' sheet, which sets the space under the divider. */
+@media (max-width: 719px) {
+  .root.root [id='faq'] {
+    --home-edge: 64px;
+
+    padding-top: calc(var(--home-edge) + var(--border-hairline) + 32px);
+  }
+}
+
+.root [id='faq'] ul {
+  background: none;
+}
+
+/* Nor one under the last question (Daniil, 2026-12-03: "remove the last
+ * divider"). */
+.root [id='faq'] ul > li:last-child {
+  background: none;
+}
+
+.root [id='faq'] summary {
+  padding-block: 28px;
+
+  /* 20/28, the releases' headline size (Daniil, 2026-12-03: "try 20/28";
+   * was the 17/28 body). The line is the same, so the rows keep their
+   * height. */
+  font-size: 1.25rem;
+  font-variation-settings: 'opsz' 32;
+  letter-spacing: -0.01em;
+  line-height: 1.75rem;
+}
+
+/* An open answer ends as far over its line as a closed question does
+ * (Daniil, 2026-12-03: "should same bigger padding"). */
+.root [id='faq'] li p {
+  padding-bottom: 28px;
+}
+
+/* 24 on phones, above and below a question and under an open answer
+ * (Daniil, 2026-12-03: "28->24"). */
+@media (max-width: 719px) {
+  .root [id='faq'] summary {
+    padding-block: 24px;
+  }
+
+  .root [id='faq'] li p {
+    padding-bottom: 24px;
+  }
+
+  /* The first question 32 under the title: 8 over the grid's 24 row gap
+   * (Daniil, 2026-12-03: was 48). */
+  .root [id='faq'] li:first-child summary {
+    padding-top: 8px;
+  }
+}
+
+/* The last question has no divider under it, so it ends on its text: 164
+ * over the closing band's border, 64 on phones (Daniil, 2026-12-03: were
+ * 192 and 88 with the row's padding; "192->164"). Open, its answer ends
+ * there. */
+.root [id='faq'] li:last-child details:not([open]) summary,
+.root [id='faq'] li:last-child p {
+  padding-bottom: 0;
+}
+
+/* The answer rises 2 as it opens, not 8 (Daniil, 2026-12-03: "moves by y
+ * too much on expand"); the fade carries the entrance. */
+.root [id='faq'] details:not([open]) p {
+  translate: 0 2px;
+}
+
+@starting-style {
+  .root [id='faq'] details[open] p {
+    opacity: 0;
+    translate: 0 2px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .root [id='faq'] details:not([open]) p {
+    translate: 0 0;
+  }
+}
+
+/* The row's height is animated in script here (`faq-details-alt.tsx`), so
+ * the other sheet's own height transition is off: the answer's box is its
+ * full size at once and the row clips it. While a row closes, the answer
+ * fades and the icon turns back from the start, not when it has shut. */
+.root [id='faq'] details::details-content,
+.root [id='faq'] details[open]::details-content {
+  block-size: auto;
+  transition: none;
+}
+
+.root [id='faq'] details[data-closing] p {
+  opacity: 0;
+  transition: opacity 160ms ease-out;
+}
+
+.root [id='faq'] details[data-closing] summary svg {
+  rotate: 0deg;
+}
+
+/* The first question's line centred on the title's (Daniil, 2026-12-03):
+ * beside the title, its 28 line sits in the title's 48, so 10 above it. */
+@media (min-width: 720px) {
+  .root [id='faq'] li:first-child summary {
+    padding-top: 10px;
+  }
+}
+
+/* A question is a button: a double click opens and closes it and selects
+ * nothing (Daniil, 2026-12-03). The answers stay selectable. */
+.root [id='faq'] summary {
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+/* The footer finishes the closing band's fade in a straight line (see
+ * `home-changes.module.css`): what the band left of --bg-primary at its
+ * top, black at the page's foot. */
+.root.root {
+  --uc-footer-surface: linear-gradient(
+    to bottom,
+    color-mix(in oklab, var(--bg-depth), var(--bg-primary) 43%) 0%,
+    var(--bg-depth) 100%
+  );
+}
+
+/* Open source, the releases and the FAQ on one surface (Daniil, 2026-12-03:
+ * "it's the surface of the open source, changelog and faq"): black down to
+ * the open source section's border, then one plain fade from the page's
+ * ground at the border to black at the FAQ's foot. */
+.group {
+  --group-edge: 96px;
+
+  background: linear-gradient(
+    to bottom,
+    var(--bg-depth) var(--group-edge),
+    var(--bg-base) var(--group-edge),
+    var(--bg-depth) 100%
+  );
+}
+
+/* The open source section's divider, 64 down on phones
+ * (`home-open.module.css`). */
+@media (max-width: 719px) {
+  .group {
+    --group-edge: 64px;
+  }
+}
+
+@media (min-width: 720px) {
+  .group {
+    --group-edge: 164px;
+  }
+}
+
+/* Phones: the closing download 24 under the title, the grid's row gap
+ * alone (Daniil, 2026-12-03: was 72 with the cell's own 48). */
+@media (max-width: 719px) {
+  .root .closingAction {
+    margin-top: 0;
+  }
+
+  /* 64 above and below the band's border (were 120 and 120). */
+  /* And 64 under the download, to the footer's divider (was 120, then
+   * 96). */
+  .root .closing {
+    --home-edge: 64px;
+
+    padding-bottom: 64px;
+  }
+}
+
+/* The closing band's strip over its border stays on that black (the page's
+ * own ground behind it is lighter). The band and the footer are one plain
+ * fade too, --bg-primary on the border to black at the page's foot; 43% is
+ * what is left of it where the footer takes over (`.root` above). */
+.group.group + section {
+  background: linear-gradient(
+    to bottom,
+    var(--bg-depth) var(--home-edge),
+    var(--bg-primary) var(--home-edge),
+    color-mix(in oklab, var(--bg-depth), var(--bg-primary) 43%) 100%
+  );
+}
+
+/* Where the browser can pin a box to another's edge, the closing band and
+ * the footer stand on one surface as the three above do (Daniil,
+ * 2026-12-03: "just the same way next surface for last section and
+ * footer"): a single plain fade from --bg-primary on the band's border to
+ * black at the page's foot, drawn behind both. The footer is outside the
+ * main, so the surface is the page root's, pinned to the border line.
+ * Elsewhere the two keep the split fade above. */
+@supports (anchor-name: --a) {
+  .root.root {
+    --uc-footer-surface: none;
+
+    position: relative;
+    isolation: isolate;
+  }
+
+  .root.root::after {
+    position: absolute;
+    z-index: -1;
+    top: anchor(--alt-closing-line top);
+    right: 0;
+    bottom: 0;
+    left: 0;
+    background: linear-gradient(to bottom, var(--bg-primary), var(--bg-depth));
+    content: '';
+    pointer-events: none;
+  }
+
+  .group.group + section {
+    background: linear-gradient(
+      to bottom,
+      var(--bg-depth) var(--home-edge),
+      transparent var(--home-edge)
+    );
+  }
+
+  .group.group + section::before {
+    anchor-name: --alt-closing-line;
+  }
+}
+
+/* The provider blocks' lit top edge is off here (Daniil, 2026-12-03:
+ * "subtler", "try 4%", then "remove this top edge for now"); the home page
+ * has it at 24% of the ink. The box holds a layer of blocks, a block holds
+ * its body, and the edge is the body's ::after
+ * (`../home/provider-blocks.module.css`). */
+.blocks.blocks > div > div > div::after {
+  content: none;
+}
+
+/* A hovered block stays in place (Daniil, 2026-12-03: "no need to have this
+ * z movement on hover"); it brightens and shows its provider's name under
+ * the block instead. */
+.blocks.blocks > div > div:hover > div {
+  transform: none;
+}
+
+.blocksLabel {
+  position: absolute;
+  /* Under the block, in the empty cell below it (Daniil, 2026-12-03: "below
+   * the card, not inside the card"). */
+  top: calc(100% + 12px);
+  right: 0;
+  left: 0;
+  color: var(--fg-secondary);
+  font-size: var(--text-xs);
+  line-height: 16px;
+  text-align: center;
+  white-space: nowrap;
+  opacity: 0;
+  transition: opacity 150ms ease-out;
+  pointer-events: none;
+}
+
+.blocks.blocks > div > div:hover .blocksLabel {
+  opacity: 1;
+}
+
+/* No hover on phones or where nothing hovers (Daniil, 2026-12-03: "remove
+ * hovers from mobile"): a tap left a block lit with its name under it. */
+@media (max-width: 719px), (hover: none) {
+  .blocks.blocks > div > div {
+    pointer-events: none;
+  }
+}

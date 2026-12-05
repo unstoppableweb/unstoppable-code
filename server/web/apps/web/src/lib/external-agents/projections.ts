@@ -27,7 +27,7 @@ import {
   findPreRegisteredClient,
   textContentCompatibilityEnabled,
 } from '@/lib/oauth-server/pre-registered-clients';
-import { isSlackFirstPartyClient } from '@/lib/slack/link/first-party-client';
+import { messagingFirstPartyChannelOf } from '@/lib/messaging-channels/first-party-clients';
 import { externalAgentAccessFromPolicy } from './policy';
 
 export { CONFIRMATION_CLASSES_BY_SERVER };
@@ -151,9 +151,8 @@ function policyAccessSummary(
 function firstPartyClientField(
   connection: Pick<ExternalAgentConnectionRecord, 'oauthClient'>,
 ): Pick<ExternalAgentConnectionSummary, 'firstPartyClient'> {
-  return isSlackFirstPartyClient(connection.oauthClient)
-    ? { firstPartyClient: 'slack' }
-    : {};
+  const channel = messagingFirstPartyChannelOf(connection.oauthClient);
+  return channel === null ? {} : { firstPartyClient: channel };
 }
 
 export function projectExternalAgentConnectionSummary(input: {
@@ -186,13 +185,14 @@ export function projectExternalAgentConnectionSummary(input: {
 }
 
 /**
- * A connection the product itself owns (CAN-7606 `canopy:slack`): its access
- * is fixed, so the access editor is hidden and an access update is refused.
+ * A connection the product itself owns (CAN-7606 `canopy:slack`, CAN-9005
+ * `canopy:telegram`): its access is fixed, so the access editor is hidden
+ * and an access update is refused.
  */
 export function isFirstPartyExternalAgentConnection(
   connection: Pick<ExternalAgentConnectionRecord, 'oauthClient'>,
 ): boolean {
-  return isSlackFirstPartyClient(connection.oauthClient);
+  return messagingFirstPartyChannelOf(connection.oauthClient) !== null;
 }
 
 export function projectExternalAgentAccessGroups(

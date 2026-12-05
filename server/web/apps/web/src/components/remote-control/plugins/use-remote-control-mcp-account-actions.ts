@@ -24,11 +24,11 @@ import {
 
 const SAVE_FAILED = "Couldn't save the account. Try again.";
 const REMOVE_FAILED = "Couldn't remove the account. Try again.";
-const ADD_FAILED = "Couldn't start signing in to the account. Try again.";
+const ADD_FAILED = "Couldn't start logging in to the account. Try again.";
 // The open account's own fields (a token, an endpoint, an OAuth app) aren't
 // filled in yet, or its sign-in is already under way.
 const DETAILS_REQUIRED =
-  "Fill in this account's sign-in details below, or finish the sign-in already open.";
+  "Fill in this account's login details below, or finish the login already open.";
 // The connector asks for setup the web panel cannot collect for a new account
 // (a token, the person's own OAuth app, or a choice of endpoint).
 const ADD_NEEDS_SETUP =

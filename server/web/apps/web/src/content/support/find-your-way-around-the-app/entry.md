@@ -58,7 +58,7 @@ Some extra pages are off until you turn them on in **Settings** under **Labs**. 
 
 The bottom row shows your name. Beside it are two buttons: **Send feedback** (the raised hand) and **Settings** (the gear).
 
-Select your name to open the account menu. Your email address is at the top, then your AI credits balance, **Usage** for your subscription limits, **Remote Control**, and **Sign out**. If the app can't upload the activity you share, the menu also shows **Sync paused**. If you're not signed in, the account row is where you sign in. See [Sign in to your account](/support/accounts-and-billing/sign-in-to-your-account).
+Select your name to open the account menu. Your email address is at the top, then your AI credits balance, **Usage** for your subscription limits, **Remote Control**, and **Sign out**. If the app can't upload the activity you share, the menu also shows **Sync paused**. If you're not signed in, the account row is where you log in. See [Log in to your account](/support/accounts-and-billing/sign-in-to-your-account).
 
 ## Settings
 

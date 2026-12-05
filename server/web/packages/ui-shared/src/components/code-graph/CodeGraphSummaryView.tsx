@@ -207,7 +207,7 @@ function MetricCard({
   testId?: string;
 }): JSX.Element {
   return (
-    <Surface variant="card" padding="compact" data-testid={testId}>
+    <Surface variant="base" corner="16" padding="compact" data-testid={testId}>
       <div className="text-lg font-semibold tabular-nums fg-primary">
         {value}
       </div>

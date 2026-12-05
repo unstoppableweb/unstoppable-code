@@ -1,4 +1,5 @@
 import 'server-only';
+import { olderComputerRefusal } from './first-party-refusal';
 import {
   deviceKindOrDefault,
   type DeviceRelayDeviceInfo,
@@ -200,7 +201,7 @@ async function openDelegatedSession(
   } catch (error) {
     connection.close();
     handle.stop();
-    throw error;
+    throw olderComputerRefusal(error, firstPartyClient);
   }
   return {
     transport: connection.transport,

@@ -1,48 +1,37 @@
 'use client';
 
-import { ControlButton } from '@canopy/ui-shared/components';
+import { buttonClassName, ControlButton } from '@canopy/ui-shared/components';
 
-import { CONNECTORS_LABEL, CONNECTORS_URL } from '@/lib/marketing-links';
 import {
-  useEffect,
+  CHANGELOG_URL,
+  CONNECTORS_LABEL,
+  CONNECTORS_URL,
+} from '@/lib/marketing-links';
+import {
   useCallback,
+  useEffect,
   useRef,
   useState,
   useSyncExternalStore,
   type JSX,
+  type ReactNode,
 } from 'react';
 import Link from 'next/link';
 import { usePathname } from 'next/navigation';
-import { X } from 'lucide-react';
-import { MenuSimpleIcon } from '@canopy/ui-shared/icons/AppIcons';
+import { ArrowUpRight, Equal } from 'lucide-react';
 import { focusMenuRow } from '@canopy/ui-shared/lib';
-import type {
-  BrandWebMobileApps,
-  BrandWebMarketingLink,
-} from '@canopy/protocol/brand';
+import type { BrandWebMarketingLink } from '@canopy/protocol/brand';
 import { UnstoppableBrandLockup } from '@/components/unstoppable-full-logo';
 import { useBrandOptional } from '@/components/brand-provider';
 import {
-  getMarketingNav,
-  type MarketingNavSection,
-} from '@/content/unstoppable-marketing-nav';
-import {
   hasMarketingSurface,
-  SOURCE_CODE_FOOTER_LABEL,
   sourceRepositoryFor,
 } from '@/lib/marketing-surface';
-import { GitHubIcon } from '@/components/github-icon';
-import { CHAT_PAGE, SIGN_IN_LABEL } from '@/lib/account-api-contracts';
-import { HeroDownloadButton } from '@/components/hero-download-button';
-import { MarketingChevron } from '@/components/marketing-chevron';
-import type { MarketingDownloadConfig } from '@/lib/marketing-download-config';
+import { CHAT_PAGE, LOG_IN_LABEL } from '@/lib/account-api-contracts';
 import styles from './unstoppable-code-landing.module.css';
 
-type DesktopDropdownId = 'products' | 'use-cases';
-
 /**
- * Public chrome (primary nav header + site footer) for the hosted marketing
- * surface.
+ * Public chrome (header + site footer) for the hosted marketing surface.
  *
  * Split out of `unstoppable-code-landing.tsx` deliberately: every marketing
  * route outside the homepage renders only this chrome, and importing it from
@@ -55,24 +44,24 @@ type DesktopDropdownId = 'products' | 'use-cases';
 
 import { LOGIN_URL, DOWNLOAD_URL } from '@/lib/marketing-links';
 export { LOGIN_URL, DOWNLOAD_URL } from '@/lib/marketing-links';
-const SIGN_UP_LABEL = 'Sign up';
 
 /** DOM id the hamburger points at with `aria-controls`. */
 const MOBILE_MENU_ID = 'mobile-navigation-menu';
 
-/**
- * Focusable controls inside the phone menu. `summary` is included because the
- * Products / Use Cases disclosures are `<details>` elements, and their summary
- * is a real tab stop.
- */
-const MOBILE_MENU_FOCUSABLE_SELECTOR =
-  'a[href], button:not([disabled]), summary';
+/** Focusable controls inside the phone menu. */
+const MOBILE_MENU_FOCUSABLE_SELECTOR = 'a[href], button:not([disabled])';
 
 /**
- * Mirror of the stylesheet breakpoint where `.menuButton` stops being rendered
- * and the desktop nav takes over.
+ * Mirror of the stylesheet breakpoint where the menu button stops being
+ * rendered and the header's centre links take over.
  */
 const DESKTOP_MEDIA_QUERY = '(min-width: 1025px)';
+
+/**
+ * How long the phone menu stays mounted after it closes, for its fade out;
+ * the stylesheet's `uc-menu-out` runs for as long.
+ */
+const MOBILE_MENU_CLOSE_MS = 160;
 
 /**
  * Visible name of the hosting product, read from the injected brand runtime.
@@ -128,15 +117,6 @@ function isAuthRoute(pathname: string): boolean {
   );
 }
 
-/**
- * `/blog` is gated on the same corpus check as the nav dropdowns rather than
- * rendered unconditionally: the blog routes call
- * `requireMarketingBrandForCurrentRequest()`, which 404s a brand that declares
- * the marketing chrome but owns no copy corpus. Linking it from chrome those
- * brands also render would hand them a dead nav entry.
- */
-const BLOG_PATH = '/blog';
-
 /** A footer link, optionally named for Datadog RUM click attribution. */
 type FooterLink = BrandWebMarketingLink & { ddActionName?: string };
 
@@ -146,11 +126,12 @@ interface FooterLinkGroup {
 }
 
 /**
- * Footer nav groups and legal line for the active brand.
- *
- * `socialLinks` is stored separately in the brand pack (it is the one group the
- * rest of the app also wants on its own) and is appended here as the trailing
- * "Connect" column so the rendered footer keeps its shipped shape.
+ * Footer columns, legal links and copyright holder for the active brand,
+ * straight from `brand.web.marketing` (Daniil, 2026-12-02): the columns are
+ * `footerLinkGroups` as written (Product, Company and Socials for
+ * `unstoppable-code`) and the bottom row's legal links are
+ * `footerUtilityLinks`. Nothing is appended or relabelled here, so the brand
+ * data is the one place the footer's wording lives.
  *
  * `copyrightHolder` is brand-owned too: no company name is hard-coded in this
  * file. Brands without a marketing surface fall back to their display name, and
@@ -159,60 +140,35 @@ interface FooterLinkGroup {
  */
 function useFooterContent(): {
   groups: readonly FooterLinkGroup[];
-  utilityLinks: readonly BrandWebMarketingLink[];
+  legalLinks: readonly FooterLink[];
   copyrightHolder: string | null;
 } {
   const brand = useBrandOptional();
   if (brand === null) {
-    return { groups: [], utilityLinks: [], copyrightHolder: null };
+    return { groups: [], legalLinks: [], copyrightHolder: null };
   }
   if (!hasMarketingSurface(brand)) {
     return {
       groups: [],
-      utilityLinks: [],
+      legalLinks: [],
       copyrightHolder: brand.displayName,
     };
   }
-  const { copyrightHolder, footerLinkGroups, footerUtilityLinks, socialLinks } =
+  const { copyrightHolder, footerLinkGroups, footerUtilityLinks } =
     brand.web.marketing;
-  const features = getMarketingNav(brand.id)?.products.find(
-    ({ heading }) => heading === 'Features',
-  );
-  // An empty Features group opts into the corpus-owned navbar destinations.
-  // Explicit brand links stay authoritative; chrome-only brands get no dead
-  // feature links or empty column when they own no product corpus.
-  const resolvedGroups = footerLinkGroups.flatMap((group) => {
-    if (group.heading !== 'Features' || group.links.length > 0) return [group];
-    return features
-      ? [
-          {
-            ...group,
-            links: features.items.map(({ label, href }) => ({ label, href })),
-          },
-        ]
-      : [];
-  });
-  // A declared source repository closes the Connect column, which is created
-  // for it when the brand has no social links.
   const sourceRepository = sourceRepositoryFor(brand);
-  const connectLinks: FooterLink[] =
-    sourceRepository === null
-      ? socialLinks
-      : [
-          ...socialLinks,
-          {
-            label: SOURCE_CODE_FOOTER_LABEL,
-            href: sourceRepository.url,
-            ddActionName: 'Open source repository (footer)',
-          },
-        ];
-  const groups: readonly FooterLinkGroup[] =
-    connectLinks.length > 0
-      ? [...resolvedGroups, { heading: 'Connect', links: connectLinks }]
-      : resolvedGroups;
   return {
-    groups,
-    utilityLinks: footerUtilityLinks,
+    groups: footerLinkGroups
+      .filter((group) => group.links.length > 0)
+      .map((group) => ({
+        heading: group.heading,
+        links: group.links.map((link) =>
+          sourceRepository !== null && link.href === sourceRepository.url
+            ? { ...link, ddActionName: 'Open source repository (footer)' }
+            : link,
+        ),
+      })),
+    legalLinks: footerUtilityLinks,
     copyrightHolder,
   };
 }
@@ -220,19 +176,10 @@ function useFooterContent(): {
 /**
  * "Are we past hydration?" as an external store with exactly one transition.
  *
- * The copyright year is the one value in this chrome that the server cannot
- * compute correctly: the rendered HTML carries the *server's* year (and, for a
- * statically prerendered marketing route, the *build's* year), while the only
- * year a reader cares about is the one in their own timezone right now. Those
- * disagree across the New Year boundary, which is a real hydration mismatch --
- * `suppressHydrationWarning` only hides the warning and freezes the stale
- * server value in the DOM.
- *
- * Rendering it through this store resolves it instead: server render and the
- * hydration pass both take `getServerSnapshot` (no year), so the two trees
- * match exactly, and React re-renders with the client year immediately after
- * hydration. `useSyncExternalStore` rather than an effect because
- * `react-hooks/set-state-in-effect` forbids the effect form.
+ * The header reads `window.location.search` only after hydration, so the
+ * server tree and the hydration pass match exactly and React re-renders with
+ * the real query immediately after. `useSyncExternalStore` rather than an
+ * effect because `react-hooks/set-state-in-effect` forbids the effect form.
  */
 function subscribeToHydration(): () => void {
   return (): void => {};
@@ -271,13 +218,14 @@ function FooterAnchor({ link }: { link: FooterLink }): JSX.Element {
   );
 }
 
+/** The footer's mark: the solid U with its ray at 56%, like the header's. */
 function FooterLogoMark(): JSX.Element {
   return (
     <svg aria-hidden fill="none" viewBox="0 0 24 24">
       <path
         d="M23 2.34473V9.93093L1 18.8965L23 2.34473Z"
         fill="currentColor"
-        fillOpacity="0.32"
+        fillOpacity="0.56"
       />
       <path
         d="M18.875 2V15.1034C18.875 18.9122 15.7968 22 12 22C8.20315 22 5.125 18.9122 5.125 15.1034V9.58621L9.25 7.31035V15.1034C9.25 15.7436 9.50351 16.3576 9.95477 16.8103C10.406 17.2629 11.0181 17.5172 11.6562 17.5172C12.2944 17.5172 12.9065 17.2629 13.3577 16.8103C13.809 16.3576 14.0625 15.7436 14.0625 15.1034V4.65517L18.875 2Z"
@@ -287,61 +235,71 @@ function FooterLogoMark(): JSX.Element {
   );
 }
 
-export function LandingFooter({
-  tone = 'light',
-}: {
-  /**
-   * Matches the section the footer follows: `light` (white) after a light
-   * section, `dark` (inverse) after a dark band such as the homepage's
-   * "Built from the ground up for agentic coding".
-   */
-  tone?: 'light' | 'dark';
-}): JSX.Element {
-  const { groups, utilityLinks, copyrightHolder } = useFooterContent();
+/**
+ * The site footer (Daniil, 2026-12-02): the mark, then the brand's columns on
+ * the landing grid, and a bottom row with the copyright and the legal links.
+ * On phones the legal links are a fourth column, Legal, and the bottom row is
+ * the copyright alone.
+ * It paints `--uc-footer-surface` when a page sets one (the home page's
+ * closing gradient), and the page surface otherwise.
+ */
+export function LandingFooter(): JSX.Element {
+  const { groups, legalLinks, copyrightHolder } = useFooterContent();
   const productName = useHostProductName();
   return (
-    <footer
-      className={`${styles.landingFooter} ${
-        tone === 'dark' ? styles.landingFooterDark : ''
-      }`}
-      data-tone={tone}
-    >
+    <footer className={styles.landingFooter}>
       <div className={styles.footerTop}>
-        <div className={styles.footerBrandColumn}>
-          <Link
-            prefetch={false}
-            aria-label={`${productName} home page`}
-            href="/"
-          >
-            <FooterLogoMark />
-          </Link>
-        </div>
+        <Link
+          prefetch={false}
+          aria-label={`${productName} home page`}
+          className={styles.footerMark}
+          href="/"
+        >
+          <FooterLogoMark />
+        </Link>
         <nav aria-label="Footer navigation" className={styles.footerNav}>
           {groups.map((group) => (
-            <section key={group.heading}>
+            <section className={styles.footerGroup} key={group.heading}>
               <h2>{group.heading}</h2>
-              {group.links.map((link) => (
-                <FooterAnchor
-                  key={`${group.heading}-${link.label}`}
-                  link={link}
-                />
-              ))}
+              <ul>
+                {group.links.map((link) => (
+                  <li key={`${group.heading}-${link.label}`}>
+                    <FooterAnchor link={link} />
+                  </li>
+                ))}
+              </ul>
             </section>
           ))}
+          {/* On phones the legal links are a column here, not a wrapped
+              row under the copyright (Daniil, 2026-12-03); the sheet shows
+              one of the two. */}
+          {legalLinks.length > 0 && (
+            <section
+              className={`${styles.footerGroup} ${styles.footerLegalGroup}`}
+            >
+              <h2>Legal</h2>
+              <ul>
+                {legalLinks.map((link) => (
+                  <li key={`legal-${link.label}`}>
+                    <FooterAnchor link={link} />
+                  </li>
+                ))}
+              </ul>
+            </section>
+          )}
         </nav>
       </div>
-      <div className={styles.footerDivider} />
       <div className={styles.footerBottom}>
-        <nav aria-label="Footer policies" className={styles.footerUtilityLinks}>
-          {utilityLinks.map((link) => (
+        {copyrightHolder !== null && (
+          // Just "© Holder" (Daniil, 2026-12-02): no "Copyright", no year,
+          // no "All rights reserved". The holder keeps its own "Inc.".
+          <p>{`© ${copyrightHolder}`}</p>
+        )}
+        <nav aria-label="Legal" className={styles.footerLegal}>
+          {legalLinks.map((link) => (
             <FooterAnchor key={link.label} link={link} />
           ))}
         </nav>
-        {copyrightHolder !== null && (
-          // A holder that already ends in a period ("… Inc.") must not get a
-          // second one.
-          <p>{`Copyright © ${copyrightHolder.replace(/\.$/, '')}. All rights reserved.`}</p>
-        )}
       </div>
     </footer>
   );
@@ -358,8 +316,8 @@ export function LandingFooter({
  * around both nodes instead of relocating the button into the dialog.
  *
  * Walking up from each live node and inerting the siblings it does not contain
- * covers the branches *inside* the header too -- the logo, the desktop nav, and
- * the "Try it free" CTA -- which a header-level walk left pointer-interactive
+ * covers the branches *inside* the header too -- the logo, the centre links,
+ * and the header actions -- which a header-level walk left pointer-interactive
  * behind the overlay.
  *
  * Returns the undo function; only elements this call marked are cleared, so a
@@ -394,44 +352,222 @@ function markBackgroundInert(
 }
 
 /**
- * True when `element` sits in the hidden part of a collapsed `<details>`.
- *
- * The Products / Use Cases disclosures keep their links in the DOM while shut,
- * so `MOBILE_MENU_FOCUSABLE_SELECTOR` matches nodes that are not tab stops. A
- * summary is exempt: it is the visible part of its own `<details>`, though it
- * still loses if an outer disclosure is shut.
- */
-function isInCollapsedDetails(element: HTMLElement): boolean {
-  let node: HTMLElement | null = element;
-  while (node !== null) {
-    const parent: HTMLElement | null = node.parentElement;
-    if (
-      parent !== null &&
-      parent.tagName === 'DETAILS' &&
-      !parent.hasAttribute('open') &&
-      node.tagName !== 'SUMMARY'
-    ) {
-      return true;
-    }
-    node = parent;
-  }
-  return false;
-}
-
-/**
  * Whether a selector match is actually reachable by Tab right now.
  *
  * The focus cycle's wrap boundary is "first" and "last", so a matched-but-
  * unfocusable node at either end silently breaks the trap and lets focus escape
  * the dialog. `checkVisibility` covers whatever the stylesheet hides at this
  * breakpoint; jsdom implements neither it nor layout (`offsetParent` is
- * hard-coded to `null` there), so its absence means "assume visible" and the
- * disclosure rule above carries the case that matters.
+ * hard-coded to `null` there), so its absence means "assume visible".
  */
 function isTabbable(element: HTMLElement): boolean {
-  if (isInCollapsedDetails(element)) return false;
   if (typeof element.checkVisibility !== 'function') return true;
   return element.checkVisibility();
+}
+
+/** One of the header's centre links, resolved for the current page. */
+interface HeaderNavLink {
+  readonly label: string;
+  readonly href: string;
+  /** Another site: opens in a new tab. */
+  readonly external: boolean;
+  /** The page that's open, marked with `aria-current="page"`. */
+  readonly current: boolean;
+  /** Test ids and Datadog action names, per placement. */
+  readonly testIds?: { readonly header: string; readonly menu: string };
+  readonly ddActionNames?: { readonly header: string; readonly menu: string };
+}
+
+/**
+ * The header's centre links (Daniil, 2026-12-02): Changelog, Connectors,
+ * GitHub and Domains, in that order. The primary navigation's Products and
+ * Use cases menus are gone with this header; GitHub, which was an icon among
+ * the right-hand actions, is one of these links now.
+ */
+function useHeaderNavLinks(
+  pathname: string | null,
+  currentPage: 'marketplace' | undefined,
+): HeaderNavLink[] {
+  const brand = useBrandOptional();
+  const legacySiteOrigin =
+    brand !== null && hasMarketingSurface(brand)
+      ? brand.web.marketing.legacySiteOrigin
+      : null;
+  const sourceRepository = sourceRepositoryFor(brand);
+  const links: HeaderNavLink[] = [
+    {
+      label: 'Changelog',
+      href: CHANGELOG_URL,
+      external: false,
+      current: pathname === CHANGELOG_URL,
+    },
+    {
+      // Unconditional: the Marketplace is public for every brand, so the link
+      // depends on neither billing nor the copy corpus.
+      label: CONNECTORS_LABEL,
+      href: CONNECTORS_URL,
+      external: false,
+      current: currentPage === 'marketplace' || pathname === CONNECTORS_URL,
+      testIds: {
+        header: 'landing-marketplace-link',
+        menu: 'landing-menu-marketplace-link',
+      },
+    },
+  ];
+  if (sourceRepository !== null) {
+    links.push({
+      label: 'GitHub',
+      href: sourceRepository.url,
+      external: true,
+      current: false,
+      testIds: {
+        header: 'landing-source-link',
+        menu: 'landing-menu-source-link',
+      },
+      ddActionNames: {
+        header: 'Open source repository (header)',
+        menu: 'Open source repository (mobile menu)',
+      },
+    });
+  }
+  if (legacySiteOrigin !== null) {
+    links.push({
+      label: 'Domains',
+      href: `${legacySiteOrigin}/search`,
+      external: true,
+      current: false,
+    });
+  }
+  return links;
+}
+
+/**
+ * A header link: `next/link` on this site, a plain anchor that opens a new tab
+ * for another one.
+ */
+function HeaderNavAnchor({
+  link,
+  placement,
+  className,
+  onClick,
+  onFocus,
+  onBlur,
+  onPointerEnter,
+  trailing,
+}: {
+  link: HeaderNavLink;
+  placement: 'header' | 'menu';
+  className?: string;
+  /** Drawn after the label: the phone menu's mark for another site. */
+  trailing?: ReactNode;
+  onClick?: () => void;
+  onFocus?: (event: React.FocusEvent<HTMLAnchorElement>) => void;
+  onBlur?: () => void;
+  onPointerEnter?: (event: React.PointerEvent<HTMLAnchorElement>) => void;
+}): JSX.Element {
+  const shared = {
+    'aria-current': link.current ? ('page' as const) : undefined,
+    className,
+    // The dev spacing guide reads a menu link by its text line, without the
+    // row's padding, so the space between two links shows.
+    'data-landing-guide-block': placement === 'menu' ? '' : undefined,
+    'data-dd-action-name': link.ddActionNames?.[placement],
+    'data-testid': link.testIds?.[placement],
+    onBlur,
+    onClick,
+    onFocus,
+    onPointerEnter,
+  };
+  if (link.external) {
+    return (
+      <a {...shared} href={link.href} rel="noopener noreferrer" target="_blank">
+        {link.label}
+        {trailing}
+      </a>
+    );
+  }
+  return (
+    <Link {...shared} prefetch={false} href={link.href}>
+      {link.label}
+      {trailing}
+    </Link>
+  );
+}
+
+/**
+ * The centre links, absolutely centred in the header whatever the widths of
+ * the logo and the actions (Daniil, 2026-12-02).
+ *
+ * One hover background is shared by the links and moves from link to link
+ * (Daniil, 2026-12-02: "snappy hover bg movement when changing hover between
+ * links"). On the first link hovered it appears in place, fading in rather
+ * than flying in from wherever it last was; between links it slides and
+ * resizes on a strong ease-out in 150ms; leaving the row fades it out where
+ * it is. Keyboard focus moves it too. Mouse only: a tap would leave it stuck.
+ * Reduced motion keeps the fade and drops the slide (the stylesheet). It is
+ * placed through custom properties on the element itself, so moving it never
+ * re-renders the header.
+ */
+function HeaderNavLinks({
+  links,
+}: {
+  links: readonly HeaderNavLink[];
+}): JSX.Element {
+  const highlightRef = useRef<HTMLSpanElement>(null);
+  const shownRef = useRef(false);
+
+  const moveTo = (link: HTMLElement): void => {
+    const highlight = highlightRef.current;
+    if (highlight === null) return;
+    if (!shownRef.current) {
+      // Place it without the slide, then let the style flush fade it in.
+      highlight.setAttribute('data-instant', '');
+      highlight.style.setProperty('--hl-x', `${link.offsetLeft}px`);
+      highlight.style.setProperty('--hl-w', `${link.offsetWidth}px`);
+      void highlight.offsetWidth;
+      highlight.removeAttribute('data-instant');
+      highlight.setAttribute('data-shown', '');
+      shownRef.current = true;
+      return;
+    }
+    highlight.style.setProperty('--hl-x', `${link.offsetLeft}px`);
+    highlight.style.setProperty('--hl-w', `${link.offsetWidth}px`);
+  };
+
+  const hide = (): void => {
+    highlightRef.current?.removeAttribute('data-shown');
+    shownRef.current = false;
+  };
+
+  return (
+    <nav
+      aria-label="Primary navigation"
+      className={styles.headerLinks}
+      onPointerLeave={hide}
+    >
+      <span
+        aria-hidden="true"
+        className={styles.headerLinkHighlight}
+        ref={highlightRef}
+      />
+      {links.map((link) => (
+        <HeaderNavAnchor
+          key={link.label}
+          className={styles.headerLink}
+          link={link}
+          placement="header"
+          onBlur={hide}
+          onFocus={(event) => {
+            if (event.currentTarget.matches(':focus-visible'))
+              moveTo(event.currentTarget);
+          }}
+          onPointerEnter={(event) => {
+            if (event.pointerType === 'mouse') moveTo(event.currentTarget);
+          }}
+        />
+      ))}
+    </nav>
+  );
 }
 
 /**
@@ -449,54 +585,39 @@ function isTabbable(element: HTMLElement): boolean {
  * capability gate, and getting it wrong labels a CTA rather than pointing it at
  * a route that 404s.
  *
- * The brand lockup (`UnstoppableBrandLockup`) renders BOTH theme variants and
- * the stylesheet picks one. Reading the `dark` class off `<html>` on the
- * client cannot avoid a visible swap: the server has no class to read, so a
- * dark-mode visitor would get the light lockup until hydration, and returning
- * the real value from the server snapshot would be a hydration mismatch.
- * `dark:` is class-driven (see `@custom-variant dark` in `app/globals.css`), so
- * the correct variant paints before any JavaScript runs. The utilities sit on
- * the inner SVGs rather than alongside `styles.brandLogo` so a CSS-module
- * `display: block` and a Tailwind `display: none` never compete at equal
- * specificity. Both SVGs are `aria-hidden` and the link carries its own
- * `aria-label`, so the duplicate is silent to assistive technology.
+ * The logo is the solid lockup in the header's ink (`mark="solid"`), one SVG
+ * whose every fill is `currentColor`, so it paints correctly in either theme
+ * before any JavaScript runs and nothing swaps after hydration.
  */
 export function LandingHeader({
-  heroDownload,
-  mobileApps,
   pendingSession = false,
   signedIn = false,
   autoActivateSignups,
   currentPage,
+  logoOnly = false,
 }: {
-  heroDownload?: MarketingDownloadConfig;
-  mobileApps?: BrandWebMobileApps | null;
   pendingSession?: boolean;
   /**
    * Viewer already has a non-guest account session. `/` is now the public
    * homepage for EVERYONE, signed in or not, so without this the header tells
-   * a signed-in member to create another account on the one page they can
-   * still reach while authenticated. Flips the secondary action to a link
-   * into the app instead.
+   * a signed-in member to log in on the one page they can still reach while
+   * authenticated. Flips the secondary action to a link into the app instead.
    * Resolved server-side (`MarketingChromeFlags.signedIn`); defaults to false
    * so a caller that never resolves a session renders the anonymous chrome.
    */
   signedIn?: boolean;
   autoActivateSignups: boolean;
-  /** Marks the primary-nav link for the public section being rendered. */
+  /** Marks the header link for the public section being rendered. */
   currentPage?: 'marketplace';
+  /**
+   * The login screen's header: the logo alone, no links and no actions
+   * (Daniil, 2026-12-02).
+   */
+  logoOnly?: boolean;
 }): JSX.Element {
-  const brand = useBrandOptional();
   const productName = useHostProductName();
-  const legacySiteOrigin =
-    brand !== null && hasMarketingSurface(brand)
-      ? brand.web.marketing.legacySiteOrigin
-      : null;
-  const sourceRepository = sourceRepositoryFor(brand);
-  // Corpus-backed, so it is gated on corpus ownership rather than on the chrome
-  // capability -- see `@/content/unstoppable-marketing-nav`.
-  const nav = getMarketingNav(brand?.id);
   const pathname = usePathname();
+  const navLinks = useHeaderNavLinks(pathname, currentPage);
   const hydrated = useSyncExternalStore(
     subscribeToHydration,
     getHydratedSnapshot,
@@ -513,26 +634,48 @@ export function LandingHeader({
     ? '/pending'
     : resolveLoginHref(pathname, search);
   const showDownloadCta = (autoActivateSignups || signedIn) && !pendingSession;
-  // A signed-in member needs a way INTO the app, not a second sign-in. Pending
+  // A signed-in member needs a way INTO the app, not a second login. Pending
   // still wins: that viewer has a session but no app to open yet.
   const showOpenApp = signedIn && !pendingSession;
+  // The header offers Log in, to the login screen, instead of Sign up
+  // (Daniil, 2026-12-02); Download is the way in for someone new.
   const secondaryHref = showOpenApp
     ? CHAT_PAGE
     : pendingSession
       ? '/pending'
-      : autoActivateSignups
-        ? `${loginHref}&mode=signup`
-        : loginHref;
+      : loginHref;
   const secondaryLabel = showOpenApp
     ? 'Open app'
     : pendingSession
       ? 'Request status'
-      : autoActivateSignups
-        ? SIGN_UP_LABEL
-        : SIGN_IN_LABEL;
+      : LOG_IN_LABEL;
   const [menuOpen, setMenuOpen] = useState(false);
+  // The menu fades out before it leaves the page: closed, it stays mounted
+  // (and out of reach) for `MOBILE_MENU_CLOSE_MS`.
+  const [menuClosing, setMenuClosing] = useState(false);
+  const closeTimerRef = useRef<number | null>(null);
+  const stopClosing = useCallback((): void => {
+    if (closeTimerRef.current === null) return;
+    window.clearTimeout(closeTimerRef.current);
+    closeTimerRef.current = null;
+  }, []);
+  const openMenu = useCallback((): void => {
+    stopClosing();
+    setMenuClosing(false);
+    setMenuOpen(true);
+  }, [stopClosing]);
+  const closeMenu = useCallback((): void => {
+    stopClosing();
+    setMenuOpen(false);
+    setMenuClosing(true);
+    closeTimerRef.current = window.setTimeout(() => {
+      closeTimerRef.current = null;
+      setMenuClosing(false);
+    }, MOBILE_MENU_CLOSE_MS);
+  }, [stopClosing]);
+  useEffect(() => stopClosing, [stopClosing]);
   // The sticky header draws its bottom divider only once content has scrolled
-  // beneath it, so the hero's white top stays seamless at rest.
+  // beneath it, so the hero's top stays seamless at rest.
   const [scrolled, setScrolled] = useState(false);
   useEffect(() => {
     const update = (): void => setScrolled(window.scrollY > 0);
@@ -540,29 +683,6 @@ export function LandingHeader({
     window.addEventListener('scroll', update, { passive: true });
     return () => window.removeEventListener('scroll', update);
   }, []);
-  // `id` outlives `open` so the last menu keeps the frame's shape as it closes.
-  const [dropdownState, setDropdownState] = useState<{
-    id: DesktopDropdownId;
-    open: boolean;
-  }>({ id: 'products', open: false });
-  const openDropdown: DesktopDropdownId | null = dropdownState.open
-    ? dropdownState.id
-    : null;
-  const setOpenDropdown = useCallback(
-    (
-      next:
-        | DesktopDropdownId
-        | null
-        | ((current: DesktopDropdownId | null) => DesktopDropdownId | null),
-    ): void => {
-      setDropdownState((previous) => {
-        const current = previous.open ? previous.id : null;
-        const value = typeof next === 'function' ? next(current) : next;
-        return { id: value ?? previous.id, open: value !== null };
-      });
-    },
-    [],
-  );
   const menuRef = useRef<HTMLDivElement>(null);
   const menuTriggerRef = useRef<HTMLButtonElement>(null);
 
@@ -596,7 +716,7 @@ export function LandingHeader({
 
     function handleKeyDown(event: KeyboardEvent): void {
       if (event.key === 'Escape') {
-        setMenuOpen(false);
+        closeMenu();
         return;
       }
       if (event.key !== 'Tab') return;
@@ -647,7 +767,7 @@ export function LandingHeader({
         ? window.matchMedia(DESKTOP_MEDIA_QUERY)
         : null;
     function handleBreakpointChange(event: MediaQueryListEvent): void {
-      if (event.matches) setMenuOpen(false);
+      if (event.matches) closeMenu();
     }
     desktopQuery?.addEventListener('change', handleBreakpointChange);
 
@@ -659,409 +779,165 @@ export function LandingHeader({
       releaseInert();
       trigger?.focus();
     };
-  }, [menuOpen]);
+  }, [menuOpen, closeMenu]);
 
-  /**
-   * The panel is plain navigation markup, deliberately NOT `role="menu"` /
+  /*
+   * The phone menu is plain navigation markup, deliberately NOT `role="menu"` /
    * `role="menuitem"`. An ARIA menu commits to an Arrow/Home/End keyboard
    * contract; these are Tab-navigated links, so the roles announced a widget
-   * whose keyboard behavior does not exist.
+   * whose keyboard behavior does not exist. It lists the same links as the
+   * header's centre row, which it replaces at 1024px and under.
    */
-  /*
-   * The shared panel sits after both triggers in DOM order, so plain Tab from
-   * the open trigger would land on the next trigger (whose focus handler swaps
-   * the menu) before the open panel's links were ever reachable. Tab from the
-   * open trigger therefore dives into its panel, Shift+Tab from the first
-   * link climbs back to the trigger, and Tab from the last link continues at
-   * whatever follows the trigger, as if the panel were nested under it.
-   */
-  const routeTabThroughDropdown = (
-    event: React.KeyboardEvent<HTMLElement>,
-    id: 'products' | 'use-cases',
-  ): void => {
-    const navElement = event.currentTarget;
-    const { target } = event;
-    if (!(target instanceof HTMLElement)) return;
-    const menu = navElement.querySelector<HTMLElement>(
-      `#${id}-navigation-menu`,
-    );
-    const menuTrigger = navElement.querySelector<HTMLElement>(
-      `[aria-controls="${id}-navigation-menu"]`,
-    );
-    if (menu === null || menuTrigger === null) return;
-    const links = Array.from(menu.querySelectorAll<HTMLElement>('a[href]'));
-    const first = links[0];
-    const last = links[links.length - 1];
-    if (first === undefined || last === undefined) return;
-    if (target === menuTrigger && !event.shiftKey) {
-      event.preventDefault();
-      first.focus();
-      return;
-    }
-    if (target === first && event.shiftKey) {
-      event.preventDefault();
-      menuTrigger.focus();
-      return;
-    }
-    if (target === last && !event.shiftKey) {
-      const panel = menu.parentElement;
-      const stops = Array.from(
-        navElement.querySelectorAll<HTMLElement>('a[href], button'),
-      ).filter((element) => panel === null || !panel.contains(element));
-      const next = stops[stops.indexOf(menuTrigger) + 1];
-      if (next !== undefined) {
-        event.preventDefault();
-        next.focus();
-      }
-    }
-  };
-
-  // Both menus stay in the DOM so crawlers can read their links. The closed
-  // frame is `visibility: hidden` and the inactive menu is `hidden`, which
-  // keeps both out of the tab order and the accessibility tree.
-  const renderMenu = (
-    id: 'products' | 'use-cases',
-    sections: readonly MarketingNavSection[],
-  ) => (
-    <div
-      className={`${styles.navDropdownMenu} ${
-        id === 'use-cases' ? styles.navDropdownUseCaseColumns : ''
-      }`}
-      hidden={dropdownState.id !== id}
-      id={`${id}-navigation-menu`}
-    >
-      {sections.map((section) => (
-        <section
-          className={`${styles.navDropdownColumn} ${
-            section.spanTwo ? styles.navDropdownColumnSpanTwo : ''
-          }`}
-          key={section.heading}
-        >
-          <p>{section.heading}</p>
-          <div
-            className={
-              section.twoColumns ? styles.navDropdownLinksTwoColumns : ''
-            }
+  if (logoOnly) {
+    return (
+      <header
+        className={styles.header}
+        data-scrolled={scrolled ? 'true' : 'false'}
+      >
+        <div className={styles.headerInner}>
+          <Link
+            prefetch={false}
+            href="/"
+            aria-label={`${productName} home page`}
           >
-            {section.items.map((item) => (
-              <Link
-                prefetch={false}
-                href={item.href}
-                key={`${section.heading}-${item.label}`}
-              >
-                <strong>{item.label}</strong>
-                <span>{item.subtitle}</span>
-              </Link>
-            ))}
-          </div>
-        </section>
-      ))}
-    </div>
-  );
-
-  const renderMobileSections = (sections: readonly MarketingNavSection[]) => (
-    <div className={styles.mobileSubmenu}>
-      {sections.map((section) => (
-        <section key={section.heading}>
-          <p>{section.heading}</p>
-          {section.items.map((item) => (
-            <Link
-              prefetch={false}
-              href={item.href}
-              key={`${section.heading}-${item.label}`}
-              onClick={() => setMenuOpen(false)}
-            >
-              {item.label}
-            </Link>
-          ))}
-        </section>
-      ))}
-    </div>
-  );
-
+            <UnstoppableBrandLockup className={styles.brandLogo} mark="solid" />
+          </Link>
+        </div>
+      </header>
+    );
+  }
   return (
     <header
       className={styles.header}
-      data-menu-open={menuOpen ? 'true' : undefined}
+      data-menu-open={menuOpen || menuClosing ? 'true' : undefined}
+      data-menu-closing={menuClosing && !menuOpen ? 'true' : undefined}
       data-scrolled={scrolled ? 'true' : 'false'}
     >
       <div className={styles.headerInner}>
-        <Link prefetch={false} href="/" aria-label={`${productName} home page`}>
-          <UnstoppableBrandLockup className={styles.brandLogo} />
-        </Link>
-        {/* Hover, focus, and Escape are handled at the nav level because the
-            shared panel is a sibling of the triggers, not a child of either. */}
-        <nav
-          className={styles.desktopNav}
-          aria-label="Primary navigation"
-          onBlur={(event) => {
-            if (!event.currentTarget.contains(event.relatedTarget))
-              setOpenDropdown(null);
-          }}
-          onKeyDown={(event) => {
-            if (event.key === 'Escape') {
-              if (openDropdown !== null) {
-                event.currentTarget
-                  .querySelector<HTMLElement>(
-                    `[aria-controls="${openDropdown}-navigation-menu"]`,
-                  )
-                  ?.focus();
-              }
-              // Focus can open a panel; close after the focus handoff.
-              setOpenDropdown(null);
-              event.preventDefault();
-              return;
-            }
-            if (event.key === 'Tab' && openDropdown !== null) {
-              routeTabThroughDropdown(event, openDropdown);
-            }
-          }}
-          onPointerLeave={(event) => {
-            // Chromium 156 follows a touch tap with compatibility mouseleave
-            // events, which would close the panel the tap just opened.
-            if (event.pointerType === 'mouse') setOpenDropdown(null);
-          }}
-          onPointerOver={(event) => {
-            // Flex gaps belong to the nav itself, not a trigger or the panel.
-            if (
-              event.pointerType === 'mouse' &&
-              event.target === event.currentTarget
-            )
-              setOpenDropdown(null);
-          }}
+        <Link
+          prefetch={false}
+          className={styles.brandLink}
+          href="/"
+          aria-label={`${productName} home page`}
         >
-          {nav !== undefined && (
-            <>
-              <div
-                className={styles.navDropdownItem}
-                onFocus={(event) => {
-                  if (
-                    event.target instanceof HTMLElement &&
-                    event.target.matches(':focus-visible')
-                  )
-                    setOpenDropdown('products');
-                }}
-                onPointerEnter={(event) => {
-                  if (event.pointerType === 'mouse')
-                    setOpenDropdown('products');
-                }}
-              >
-                {/* A `<button>`, matching its "Use Cases" sibling. This was
-                    a `<Link href="/code">` that still carried
-                    `aria-expanded`/`aria-controls`, so it announced a
-                    disclosure it could not operate: Enter navigated away
-                    instead of opening the panel it claims to own. Both product
-                    landings stay reachable from inside the panel. */}
-                <ControlButton
-                  presentation="marketing-nav-disclosure"
-                  aria-controls="products-navigation-menu"
-                  aria-expanded={openDropdown === 'products'}
-                  onClick={() =>
-                    setOpenDropdown((value) =>
-                      value === 'products' ? null : 'products',
-                    )
-                  }
-                  type="button"
-                >
-                  Products{' '}
-                  <MarketingChevron
-                    size={16}
-                    expanded={openDropdown === 'products'}
-                  />
-                </ControlButton>
-              </div>
-              <div
-                className={styles.navDropdownItem}
-                onFocus={(event) => {
-                  if (
-                    event.target instanceof HTMLElement &&
-                    event.target.matches(':focus-visible')
-                  )
-                    setOpenDropdown('use-cases');
-                }}
-                onPointerEnter={(event) => {
-                  if (event.pointerType === 'mouse')
-                    setOpenDropdown('use-cases');
-                }}
-              >
-                <ControlButton
-                  presentation="marketing-nav-disclosure"
-                  aria-controls="use-cases-navigation-menu"
-                  aria-expanded={openDropdown === 'use-cases'}
-                  onClick={() =>
-                    setOpenDropdown((value) =>
-                      value === 'use-cases' ? null : 'use-cases',
-                    )
-                  }
-                  type="button"
-                >
-                  Use cases{' '}
-                  <MarketingChevron
-                    size={16}
-                    expanded={openDropdown === 'use-cases'}
-                  />
-                </ControlButton>
-              </div>
-            </>
-          )}
-          {/* Unconditional: `/share` is public for every brand, so the link
-              depends on neither billing nor the copy corpus. */}
-          <Link
-            prefetch={false}
-            aria-current={currentPage === 'marketplace' ? 'page' : undefined}
-            data-testid="landing-marketplace-link"
-            href={CONNECTORS_URL}
-            onMouseEnter={() => setOpenDropdown(null)}
-          >
-            {CONNECTORS_LABEL}
-          </Link>
-          {legacySiteOrigin !== null && (
-            <a
-              href={`${legacySiteOrigin}/search`}
-              onMouseEnter={() => setOpenDropdown(null)}
-            >
-              Domains
-            </a>
-          )}
-          {nav !== undefined && (
-            <div
-              className={`${styles.navDropdown} ${
-                openDropdown !== null ? styles.navDropdownOpen : ''
-              }`}
-            >
-              {renderMenu('products', nav.products)}
-              {renderMenu('use-cases', nav.useCases)}
-            </div>
-          )}
-        </nav>
+          <UnstoppableBrandLockup className={styles.brandLogo} mark="solid" />
+        </Link>
+        <HeaderNavLinks links={navLinks} />
         <div className={styles.headerActions}>
-          {sourceRepository !== null && (
-            <a
-              aria-label="View source on GitHub"
-              className={styles.headerSourceLink}
-              data-dd-action-name="Open source repository (header)"
-              data-testid="landing-source-link"
-              href={sourceRepository.url}
-              rel="noopener noreferrer"
-              target="_blank"
-            >
-              <GitHubIcon aria-hidden="true" size={20} />
-            </a>
-          )}
           <Link
             prefetch={false}
-            className={styles.loginButton}
+            className={buttonClassName({
+              variant: 'outline',
+              size: 'sm',
+              className: styles.headerSignUp,
+            })}
             href={secondaryHref}
           >
             {secondaryLabel}
           </Link>
-          {/* The primary header action is the download itself (homepage
-              design, Figma 48:16909). Blog and the /download nav link left the
-              primary nav with it; both stay reachable from the phone menu. */}
-          {showDownloadCta && heroDownload ? (
-            <HeroDownloadButton
-              initialHeroDestination={heroDownload.initialHeroDestination}
-              {...heroDownload}
-              className={styles.headerSmartDownload}
-              labelStyle="plain"
-              mobileApps={mobileApps}
-              showDownloadIcon={false}
-              showOtherVersionsLink={false}
-            />
-          ) : (
-            <Link
-              prefetch={false}
-              className={styles.tryButton}
-              href={showDownloadCta ? DOWNLOAD_URL : loginHref}
-              data-dd-action-name={
-                showDownloadCta ? 'Open download page' : undefined
-              }
-            >
-              {showDownloadCta ? 'Download' : 'Request access'}
-            </Link>
-          )}
+          {/* On a phone the header's Download steps aside and this same link
+              is the one action, in the ghost button, with no fill: the
+              page's blue stays with Download (Daniil, 2026-12-03). */}
+          <Link
+            prefetch={false}
+            className={buttonClassName({
+              variant: 'ghost',
+              size: 'sm',
+              className: styles.headerSignUpPhone,
+            })}
+            href={secondaryHref}
+          >
+            {secondaryLabel}
+          </Link>
+          {/* The header's white Download opens the download page, every
+              build in one place (Daniil, 2026-12-02); the hero's button is
+              the one that downloads. */}
+          <Link
+            prefetch={false}
+            className={buttonClassName({
+              variant: 'inverse',
+              size: 'sm',
+              className: styles.headerDownloadLink,
+            })}
+            href={showDownloadCta ? DOWNLOAD_URL : loginHref}
+            data-dd-action-name={
+              showDownloadCta ? 'Open download page' : undefined
+            }
+          >
+            {showDownloadCta ? 'Download' : 'Request access'}
+          </Link>
           <ControlButton
             presentation="marketing-nav-menu"
             aria-controls={MOBILE_MENU_ID}
             aria-expanded={menuOpen}
             aria-label={menuOpen ? 'Close menu' : 'Open menu'}
             data-testid="landing-menu-button"
-            onClick={() => setMenuOpen((value) => !value)}
+            onClick={menuOpen ? closeMenu : openMenu}
             ref={menuTriggerRef}
             type="button"
           >
-            {menuOpen ? <X aria-hidden /> : <MenuSimpleIcon size={20} />}
+            {/* Two lines (Lucide's equal; Daniil, 2026-12-03: "2 lines
+                hamburger, not 3") that cross into the close mark as the menu
+                opens (the stylesheet, by aria-expanded). */}
+            <span className={styles.menuGlyph} aria-hidden="true">
+              <Equal />
+            </span>
           </ControlButton>
         </div>
       </div>
-      {menuOpen && (
+      {(menuOpen || menuClosing) && (
         <div
+          aria-hidden={menuOpen ? undefined : true}
           aria-label="Menu"
           aria-modal="true"
           className={styles.mobileMenu}
+          data-landing-guide-overlay=""
+          data-state={menuOpen ? 'open' : 'closing'}
           data-testid="landing-mobile-menu"
           id={MOBILE_MENU_ID}
           ref={menuRef}
           role="dialog"
         >
           <nav aria-label="Mobile navigation">
-            {nav !== undefined && (
-              <>
-                <details>
-                  <summary>
-                    Products <MarketingChevron size={20} />
-                  </summary>
-                  {renderMobileSections(nav.products)}
-                </details>
-                <details>
-                  <summary>
-                    Use cases <MarketingChevron size={20} />
-                  </summary>
-                  {renderMobileSections(nav.useCases)}
-                </details>
-                <Link
-                  prefetch={false}
-                  href={BLOG_PATH}
-                  onClick={() => setMenuOpen(false)}
-                >
-                  Blog
-                </Link>
-              </>
-            )}
-            <Link
-              prefetch={false}
-              aria-current={currentPage === 'marketplace' ? 'page' : undefined}
-              data-testid="landing-menu-marketplace-link"
-              href={CONNECTORS_URL}
-              onClick={() => setMenuOpen(false)}
-            >
-              {CONNECTORS_LABEL}
-            </Link>
-            {legacySiteOrigin !== null && (
-              <a
-                href={`${legacySiteOrigin}/search`}
-                onClick={() => setMenuOpen(false)}
-              >
-                Domains
-              </a>
-            )}
-            {sourceRepository !== null && (
-              <a
-                data-dd-action-name="Open source repository (mobile menu)"
-                href={sourceRepository.url}
-                onClick={() => setMenuOpen(false)}
-                rel="noopener noreferrer"
-                target="_blank"
-              >
-                GitHub
-              </a>
-            )}
+            {navLinks.map((link) => (
+              <HeaderNavAnchor
+                key={link.label}
+                link={link}
+                placement="menu"
+                onClick={closeMenu}
+                trailing={link.external ? <ArrowUpRight aria-hidden /> : null}
+              />
+            ))}
           </nav>
+          {/* The header's two actions, full width at the menu's foot with
+              the main one on top: the header's own Log in steps aside while
+              the menu is open. `multiline` is the button's 44px touch
+              height. */}
           <div className={styles.mobileMenuActions}>
             <Link
               prefetch={false}
+              className={buttonClassName({
+                variant: 'primary',
+                size: 'lg',
+                multiline: true,
+              })}
+              href={showDownloadCta ? DOWNLOAD_URL : loginHref}
+              onClick={closeMenu}
+              data-dd-action-name={
+                showDownloadCta ? 'Open download page (mobile menu)' : undefined
+              }
+            >
+              {showDownloadCta ? 'Download' : 'Request access'}
+            </Link>
+            <Link
+              prefetch={false}
+              className={buttonClassName({
+                variant: 'secondary',
+                size: 'lg',
+                multiline: true,
+              })}
               href={secondaryHref}
-              onClick={() => setMenuOpen(false)}
+              onClick={closeMenu}
             >
               {secondaryLabel}
             </Link>

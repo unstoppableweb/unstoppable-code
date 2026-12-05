@@ -116,8 +116,10 @@ import type {
 import { capabilitySetupDigestInput } from '../service';
 import { isBoundedCanopyJsonValue } from '@canopy/protocol/canopy-core';
 import {
-  CatalogRecommendedConnectorsListResultSchema,
+  CatalogOrganizationRecommendedConnectorsListResultSchema,
   CatalogRecommendedConnectorCandidatesResultSchema,
+  CatalogRecommendedConnectorProjectsUpdateResultSchema,
+  CatalogRecommendedConnectorsListResultSchema,
   type RecommendedConnectorScope,
 } from '@canopy/protocol/canopy-core';
 import type { McpConnectionStatusRow } from '@/lib/mcp-connections/service';
@@ -128,8 +130,16 @@ import {
 } from '../recommended-connectors';
 import {
   WEB_CORE_RECOMMENDED_CONNECTORS_HANDLERS,
+  setOrganizationRecommendedConnectorsStoreForTests,
   setRecommendedConnectorsStoreForTests,
 } from '@/lib/web-core/catalogs/recommended-connectors';
+import {
+  OrganizationRecommendedConnectorError,
+  withOrganizationRecommendationWriteGate,
+  type OrganizationRecommendedConnectorProjectRow,
+  type OrganizationRecommendedConnectorsStore,
+} from '../organization-recommended-connectors';
+import type { RecommendationsLeavingScope } from '../recommended-connectors';
 
 const ORG = { id: 1, externalId: '00000000-0000-4000-8000-0000000000aa' };
 const OTHER_ORG_ID = 2;
@@ -2169,5 +2179,1028 @@ describe('recommended connector candidates', () => {
     } finally {
       mockAccountConnectionsEnabled = true;
     }
+  });
+});
+
+describe('organization recommended connectors management', () => {
+  const listOp =
+    WEB_CORE_RECOMMENDED_CONNECTORS_HANDLERS[
+      'core.catalog.recommendedConnectors.organization.list'
+    ];
+  const updateOp =
+    WEB_CORE_RECOMMENDED_CONNECTORS_HANDLERS[
+      'core.catalog.recommendedConnectors.projects.update'
+    ];
+  const PRIVATE_PROJECT = '00000000-0000-4000-8000-0000000000b3';
+  const ARCHIVED_PROJECT = '00000000-0000-4000-8000-0000000000b4';
+  const DEFAULT_CHAT = '00000000-0000-4000-8000-0000000000b5';
+
+  let orgDefaults: {
+    recommendedConnectorItems: Array<{
+      kind: 'recommendedConnector';
+      serverKey: string;
+    }>;
+    revision: number;
+  };
+  let orgProjects: OrganizationRecommendedConnectorProjectRow[];
+  let deletedDismissals: Array<{
+    organizationId: number;
+    scopes: readonly RecommendationsLeavingScope[];
+  }>;
+  let adminDemoted: boolean;
+
+  function buildOrgStore(): OrganizationRecommendedConnectorsStore {
+    const roleFor = (userId: number) => {
+      if (userId === ADMIN) return adminDemoted ? 'MEMBER' : 'ADMIN';
+      if (userId === MEMBER || userId === CREATOR) return 'MEMBER';
+      return null;
+    };
+    return {
+      organization: async (externalId) =>
+        externalId === ORG.externalId ? ORG : null,
+      role: async (_organizationId, userId) => roleFor(userId),
+      lockRole: async (_organizationId, userId) => roleFor(userId),
+      lockOrganizationWrite: async () => undefined,
+      readDefaults: async () => ({
+        recommendedConnectorItems: [...orgDefaults.recommendedConnectorItems],
+        revision: orgDefaults.revision,
+      }),
+      listProjects: async () => orgProjects.map((project) => ({ ...project })),
+      writeProjectSetup: async (projectId, expectedRevision, setup) => {
+        const target = orgProjects.find((project) => project.id === projectId);
+        if (!target || target.capabilitySetupRevision !== expectedRevision)
+          return false;
+        Object.assign(target, {
+          recommendedConnectorSetup: {
+            added: [...setup.added],
+            removed: [...setup.removed],
+          },
+          capabilitySetupRevision: expectedRevision + 1,
+        });
+        return true;
+      },
+      writeDefaults: async (_organizationId, expectedRevision, items) => {
+        if (orgDefaults.revision !== expectedRevision) return false;
+        orgDefaults = {
+          recommendedConnectorItems: [...items],
+          revision: expectedRevision + 1,
+        };
+        return true;
+      },
+      deleteDismissals: async (organizationId, scopes) => {
+        deletedDismissals.push({ organizationId, scopes });
+      },
+      catalogServers: async (brandId, keys) =>
+        catalog.filter(
+          (record) => record.brandId === brandId && keys.includes(record.key),
+        ),
+    };
+  }
+
+  const listOrg = (
+    userId: number,
+    options?: {
+      cursor?: string;
+      query?: string;
+      serverKey?: string;
+      projectsCursor?: string;
+    },
+  ) => {
+    if (!listOp) throw new Error('Missing org list handler');
+    return listOp.handle({
+      session: session(userId),
+      params: { organizationId: ORG.externalId, ...options },
+    });
+  };
+  const updateOrgProjects = (
+    userId: number,
+    input: {
+      serverKey: string;
+      everyProject: boolean;
+      expectedEveryProject: boolean;
+      changes: Array<{
+        projectId: string;
+        recommend: boolean;
+        recommending: boolean;
+      }>;
+      applyEveryVisibleProject?: boolean;
+      removeEverywhere?: boolean;
+      expectedAffectedProjectsFingerprint?: string;
+      expectedVisibleProjectsFingerprint?: string;
+      idempotencyKey: string;
+    },
+  ) => {
+    if (!updateOp) throw new Error('Missing org projects update handler');
+    const { idempotencyKey, ...rest } = input;
+    return updateOp.handle({
+      session: session(userId),
+      params: {
+        organizationId: ORG.externalId,
+        ...rest,
+        _meta: { idempotencyKey },
+      },
+    });
+  };
+
+  beforeEach(() => {
+    memoryStore();
+    adminDemoted = false;
+    deletedDismissals = [];
+    orgDefaults = { recommendedConnectorItems: [], revision: 1 };
+    orgProjects = [
+      {
+        id: 1,
+        externalId: PROJECT,
+        name: 'Alpha',
+        state: 'ACTIVE',
+        visibility: 'ORGANIZATION',
+        purpose: 'PROJECT',
+        recommendedConnectorSetup: { added: [], removed: [] },
+        capabilitySetupRevision: 0,
+      },
+      {
+        id: 2,
+        externalId: OTHER_PROJECT,
+        name: 'Beta',
+        state: 'ACTIVE',
+        visibility: 'ORGANIZATION',
+        purpose: 'PROJECT',
+        recommendedConnectorSetup: { added: [], removed: [] },
+        capabilitySetupRevision: 0,
+      },
+      {
+        id: 3,
+        externalId: PRIVATE_PROJECT,
+        name: 'Secret',
+        state: 'ACTIVE',
+        visibility: 'PRIVATE',
+        purpose: 'PROJECT',
+        recommendedConnectorSetup: {
+          added: [{ kind: 'recommendedConnector', serverKey: 'slack' }],
+          removed: [],
+        },
+        capabilitySetupRevision: 0,
+      },
+      {
+        id: 4,
+        externalId: ARCHIVED_PROJECT,
+        name: 'Old',
+        state: 'ARCHIVED',
+        visibility: 'ORGANIZATION',
+        purpose: 'PROJECT',
+        recommendedConnectorSetup: { added: [], removed: [] },
+        capabilitySetupRevision: 0,
+      },
+      {
+        id: 5,
+        externalId: DEFAULT_CHAT,
+        name: 'Default',
+        state: 'ACTIVE',
+        visibility: 'ORGANIZATION',
+        purpose: 'DEFAULT',
+        recommendedConnectorSetup: { added: [], removed: [] },
+        capabilitySetupRevision: 0,
+      },
+    ];
+    setOrganizationRecommendedConnectorsStoreForTests(buildOrgStore());
+  });
+
+  afterEach(() => {
+    setOrganizationRecommendedConnectorsStoreForTests(null);
+  });
+
+  test('restricts list and updates to organization owners and admins and hides private or archived projects', async () => {
+    const listed =
+      CatalogOrganizationRecommendedConnectorsListResultSchema.parse(
+        await listOrg(ADMIN),
+      );
+    expect(listed).toEqual({
+      organizationId: ORG.externalId,
+      items: [],
+      organizationDefaultCount: 0,
+      nextCursor: null,
+      totalCount: 0,
+      visibleProjectsFingerprint: expect.any(String),
+    });
+
+    await expect(listOrg(MEMBER)).rejects.toMatchObject({
+      payload: {
+        kind: 'permission_denied',
+        code: 'core.catalog.recommendedConnectors.notEditor',
+      },
+    });
+    await expect(listOrg(CREATOR)).rejects.toMatchObject({
+      payload: {
+        kind: 'permission_denied',
+        code: 'core.catalog.recommendedConnectors.notEditor',
+      },
+    });
+    await expect(listOrg(STRANGER)).rejects.toMatchObject({
+      payload: {
+        kind: 'not_found',
+        code: 'core.catalog.recommendedConnectors.notFound',
+      },
+    });
+    await expect(
+      updateOrgProjects(MEMBER, {
+        serverKey: 'linear',
+        everyProject: true,
+        expectedEveryProject: false,
+        changes: [],
+        idempotencyKey: 'org-rec-member-write',
+      }),
+    ).rejects.toMatchObject({
+      payload: {
+        kind: 'permission_denied',
+        code: 'core.catalog.recommendedConnectors.notEditor',
+      },
+    });
+    await expect(
+      updateOrgProjects(ADMIN, {
+        serverKey: 'linear',
+        everyProject: false,
+        expectedEveryProject: false,
+        changes: [
+          {
+            projectId: PRIVATE_PROJECT,
+            recommend: true,
+            recommending: false,
+          },
+        ],
+        idempotencyKey: 'org-rec-private-project',
+      }),
+    ).rejects.toMatchObject({
+      payload: {
+        kind: 'not_found',
+        code: 'core.catalog.recommendedConnectors.notFound',
+      },
+    });
+  });
+
+  test('pre-selects chosen projects, promotes to every project with exclusions, and preserves private projects', async () => {
+    const chosen = CatalogRecommendedConnectorProjectsUpdateResultSchema.parse(
+      await updateOrgProjects(ADMIN, {
+        serverKey: 'linear',
+        everyProject: false,
+        expectedEveryProject: false,
+        changes: [
+          {
+            projectId: PROJECT,
+            recommend: true,
+            recommending: false,
+          },
+        ],
+        idempotencyKey: 'org-rec-preselect-alpha',
+      }),
+    );
+    expect(chosen.item).toMatchObject({
+      serverKey: 'linear',
+      organizationDefault: false,
+      projects: [{ id: PROJECT, name: 'Alpha' }],
+      excludedProjects: [],
+    });
+
+    const everyWithExclusion =
+      CatalogRecommendedConnectorProjectsUpdateResultSchema.parse(
+        await updateOrgProjects(ADMIN, {
+          serverKey: 'linear',
+          everyProject: true,
+          expectedEveryProject: false,
+          changes: [
+            {
+              projectId: OTHER_PROJECT,
+              recommend: false,
+              recommending: false,
+            },
+          ],
+          idempotencyKey: 'org-rec-every-except-beta',
+        }),
+      );
+    expect(everyWithExclusion.item).toMatchObject({
+      serverKey: 'linear',
+      organizationDefault: true,
+      projects: [{ id: PROJECT, name: 'Alpha' }],
+      excludedProjects: [{ id: OTHER_PROJECT, name: 'Beta' }],
+    });
+
+    // Private project is outside the org admin's bulk scope: its setup and
+    // revision are never written and no exclusion slot is consumed.
+    const privateAfter = orgProjects.find(
+      (project) => project.externalId === PRIVATE_PROJECT,
+    );
+    expect(privateAfter?.recommendedConnectorSetup).toEqual({
+      added: [{ kind: 'recommendedConnector', serverKey: 'slack' }],
+      removed: [],
+    });
+    expect(privateAfter?.capabilitySetupRevision).toBe(0);
+
+    const listed =
+      CatalogOrganizationRecommendedConnectorsListResultSchema.parse(
+        await listOrg(ADMIN),
+      );
+    expect(listed.items).toHaveLength(1);
+    expect(listed.items[0]).toMatchObject({
+      serverKey: 'linear',
+      organizationDefault: true,
+      projects: [{ id: PROJECT, name: 'Alpha' }],
+      excludedProjects: [{ id: OTHER_PROJECT, name: 'Beta' }],
+    });
+
+    // Switching back off every project and clearing Alpha removes it completely
+    // and cleans up member dismissals for the scopes it left.
+    const removed = CatalogRecommendedConnectorProjectsUpdateResultSchema.parse(
+      await updateOrgProjects(ADMIN, {
+        serverKey: 'linear',
+        everyProject: false,
+        expectedEveryProject: true,
+        changes: [
+          {
+            projectId: PROJECT,
+            recommend: false,
+            recommending: true,
+          },
+        ],
+        idempotencyKey: 'org-rec-remove-linear',
+      }),
+    );
+    expect(removed.item).toBeNull();
+    expect(deletedDismissals).toHaveLength(1);
+    expect(deletedDismissals[0]).toEqual({
+      organizationId: ORG.id,
+      scopes: expect.arrayContaining([
+        { scopeKey: 'organization', serverKeys: ['linear'] },
+        { scopeKey: `project:${PROJECT}`, serverKeys: ['linear'] },
+      ]),
+    });
+  });
+
+  test('rejects stale expectations, unavailable additions, and scope limits while pruning stale exclusions', async () => {
+    await expect(
+      updateOrgProjects(ADMIN, {
+        serverKey: 'linear',
+        everyProject: true,
+        expectedEveryProject: true,
+        changes: [],
+        idempotencyKey: 'org-rec-stale-default',
+      }),
+    ).rejects.toMatchObject({
+      payload: {
+        kind: 'failed_precondition',
+        code: 'core.catalog.recommendedConnectors.changed',
+      },
+    });
+
+    await expect(
+      updateOrgProjects(ADMIN, {
+        serverKey: 'inactive',
+        everyProject: true,
+        expectedEveryProject: false,
+        changes: [],
+        idempotencyKey: 'org-rec-inactive-add',
+      }),
+    ).rejects.toMatchObject({
+      payload: {
+        kind: 'invalid_argument',
+        code: 'core.catalog.recommendedConnectors.invalidServer',
+      },
+    });
+
+    // An already-recommended inactive server can still be removed everywhere.
+    orgDefaults.recommendedConnectorItems = [
+      { kind: 'recommendedConnector', serverKey: 'inactive' },
+    ];
+    const removedInactive = await updateOrgProjects(ADMIN, {
+      serverKey: 'inactive',
+      everyProject: false,
+      expectedEveryProject: true,
+      changes: [
+        { projectId: PROJECT, recommend: false, recommending: true },
+        { projectId: OTHER_PROJECT, recommend: false, recommending: true },
+      ],
+      idempotencyKey: 'org-rec-inactive-remove',
+    });
+    expect(removedInactive).toEqual({ item: null });
+
+    // Stale switch-offs for servers no longer in defaults are pruned before
+    // enforcing the 10-item cap on a project exclusion.
+    orgDefaults.recommendedConnectorItems = [
+      { kind: 'recommendedConnector', serverKey: 'slack' },
+    ];
+    Object.assign(orgProjects[0]!, {
+      recommendedConnectorSetup: {
+        added: [],
+        removed: Array.from({ length: 10 }, (_, index) => ({
+          kind: 'recommendedConnector' as const,
+          serverKey: `stale-${index}`,
+        })),
+      },
+    });
+    const prunedExclusion = await updateOrgProjects(ADMIN, {
+      serverKey: 'slack',
+      everyProject: true,
+      expectedEveryProject: true,
+      changes: [
+        {
+          projectId: PROJECT,
+          recommend: false,
+          recommending: true,
+        },
+      ],
+      idempotencyKey: 'org-rec-prune-stale-removed',
+    });
+    expect(prunedExclusion).toMatchObject({
+      item: {
+        serverKey: 'slack',
+        excludedProjects: [{ id: PROJECT, name: 'Alpha' }],
+      },
+    });
+
+    // Filling all 10 org defaults refuses an 11th default with tooMany.
+    orgDefaults.recommendedConnectorItems = Array.from(
+      { length: 10 },
+      (_, index) => ({
+        kind: 'recommendedConnector' as const,
+        serverKey: `cap-${index}`,
+      }),
+    );
+    await expect(
+      updateOrgProjects(ADMIN, {
+        serverKey: 'linear',
+        everyProject: true,
+        expectedEveryProject: false,
+        changes: [],
+        idempotencyKey: 'org-rec-default-cap',
+      }),
+    ).rejects.toMatchObject({
+      payload: {
+        kind: 'failed_precondition',
+        code: 'core.catalog.recommendedConnectors.tooMany',
+      },
+    });
+  });
+
+  test('replays keyed updates for admins, refuses demoted callers, and follows account connections availability', async () => {
+    const first = await updateOrgProjects(ADMIN, {
+      serverKey: 'slack',
+      everyProject: true,
+      expectedEveryProject: false,
+      changes: [],
+      idempotencyKey: 'org-rec-replay-key',
+    });
+    const replay = await updateOrgProjects(ADMIN, {
+      serverKey: 'slack',
+      everyProject: true,
+      expectedEveryProject: false,
+      changes: [],
+      idempotencyKey: 'org-rec-replay-key',
+    });
+    expect(replay).toEqual(first);
+
+    adminDemoted = true;
+    await expect(
+      updateOrgProjects(ADMIN, {
+        serverKey: 'slack',
+        everyProject: true,
+        expectedEveryProject: false,
+        changes: [],
+        idempotencyKey: 'org-rec-replay-key',
+      }),
+    ).rejects.toMatchObject({
+      payload: {
+        kind: 'permission_denied',
+        code: 'core.catalog.recommendedConnectors.notEditor',
+      },
+    });
+    adminDemoted = false;
+
+    expect(await listOp?.available?.(session(ADMIN))).toBe(true);
+    expect(await updateOp?.available?.(session(ADMIN))).toBe(true);
+    mockAccountConnectionsEnabled = false;
+    try {
+      expect(await listOp?.available?.(session(ADMIN))).toBe(false);
+      expect(await updateOp?.available?.(session(ADMIN))).toBe(false);
+    } finally {
+      mockAccountConnectionsEnabled = true;
+    }
+  });
+
+  test('paginates complete active project membership via serverKey/projectsCursor and guards removeEverywhere under the write lock', async () => {
+    orgDefaults.recommendedConnectorItems = [
+      { kind: 'recommendedConnector', serverKey: 'linear' },
+    ];
+    orgProjects = Array.from({ length: 2050 }, (_, index) => ({
+      id: index + 1,
+      externalId: `00000000-0000-4000-8000-${String(index + 1).padStart(12, '0')}`,
+      name: `Project ${String(index + 1).padStart(4, '0')}`,
+      state: 'ACTIVE',
+      visibility: 'ORGANIZATION',
+      purpose: 'PROJECT',
+      recommendedConnectorSetup: { added: [], removed: [] },
+      capabilitySetupRevision: 0,
+    }));
+
+    const page1 =
+      CatalogOrganizationRecommendedConnectorsListResultSchema.parse(
+        await listOrg(ADMIN, { serverKey: 'linear' }),
+      );
+    expect(page1.organizationDefaultCount).toBe(1);
+    expect(page1.items).toHaveLength(1);
+    expect(page1.items[0]?.projects).toHaveLength(2048);
+    expect(page1.nextProjectsCursor).toMatch(/^2048:[0-9a-f]{64}$/);
+
+    const page2 =
+      CatalogOrganizationRecommendedConnectorsListResultSchema.parse(
+        await listOrg(ADMIN, {
+          serverKey: 'linear',
+          projectsCursor: page1.nextProjectsCursor ?? undefined,
+        }),
+      );
+    expect(page2.items).toHaveLength(1);
+    expect(page2.items[0]?.projects).toHaveLength(2);
+    expect(page2.nextProjectsCursor).toBeNull();
+
+    await expect(listOrg(ADMIN, { projectsCursor: '0' })).rejects.toMatchObject(
+      { payload: { kind: 'invalid_argument' } },
+    );
+    await expect(
+      listOrg(ADMIN, { serverKey: 'linear', projectsCursor: 'not-a-number' }),
+    ).rejects.toMatchObject({ payload: { kind: 'invalid_argument' } });
+
+    orgProjects = [
+      {
+        id: 1,
+        externalId: PROJECT,
+        name: 'Alpha',
+        state: 'ACTIVE',
+        visibility: 'ORGANIZATION',
+        purpose: 'PROJECT',
+        recommendedConnectorSetup: { added: [], removed: [] },
+        capabilitySetupRevision: 0,
+      },
+      {
+        id: 2,
+        externalId: OTHER_PROJECT,
+        name: 'Beta',
+        state: 'ACTIVE',
+        visibility: 'ORGANIZATION',
+        purpose: 'PROJECT',
+        recommendedConnectorSetup: { added: [], removed: [] },
+        capabilitySetupRevision: 0,
+      },
+    ];
+
+    await expect(
+      updateOrgProjects(ADMIN, {
+        serverKey: 'linear',
+        everyProject: false,
+        expectedEveryProject: true,
+        changes: [{ projectId: PROJECT, recommend: false, recommending: true }],
+        removeEverywhere: true,
+        idempotencyKey: 'org-rec-remove-missing-beta',
+      }),
+    ).rejects.toMatchObject({
+      payload: {
+        kind: 'failed_precondition',
+        code: 'core.catalog.recommendedConnectors.changed',
+      },
+    });
+
+    await expect(
+      updateOrgProjects(ADMIN, {
+        serverKey: 'linear',
+        everyProject: true,
+        expectedEveryProject: true,
+        changes: [],
+        removeEverywhere: true,
+        idempotencyKey: 'org-rec-remove-every-true',
+      }),
+    ).rejects.toMatchObject({ payload: { kind: 'invalid_argument' } });
+
+    const removedAll = await updateOrgProjects(ADMIN, {
+      serverKey: 'linear',
+      everyProject: false,
+      expectedEveryProject: true,
+      changes: [
+        { projectId: PROJECT, recommend: false, recommending: true },
+        { projectId: OTHER_PROJECT, recommend: false, recommending: true },
+      ],
+      removeEverywhere: true,
+      idempotencyKey: 'org-rec-remove-all-confirmed',
+    });
+    expect(removedAll).toEqual({ item: null });
+  });
+
+  test('removes >2,048 affected projects by fingerprint, revalidates visible projects when enabling everyProject, and preserves private-project exclusions', async () => {
+    // 1) Atomic removal above 2,048 affected active org-visible projects via server-issued fingerprint.
+    orgDefaults.recommendedConnectorItems = [
+      { kind: 'recommendedConnector', serverKey: 'linear' },
+    ];
+    orgProjects = Array.from({ length: 2050 }, (_, index) => ({
+      id: index + 1,
+      externalId: `00000000-0000-4000-8000-${String(index + 1).padStart(12, '0')}`,
+      name: `Project ${String(index + 1).padStart(4, '0')}`,
+      state: 'ACTIVE',
+      visibility: 'ORGANIZATION',
+      purpose: 'PROJECT',
+      recommendedConnectorSetup: { added: [], removed: [] },
+      capabilitySetupRevision: 0,
+    }));
+
+    const listedLarge =
+      CatalogOrganizationRecommendedConnectorsListResultSchema.parse(
+        await listOrg(ADMIN),
+      );
+    const largeItem = listedLarge.items[0]!;
+    expect(largeItem.projectCount).toBe(2050);
+    expect(largeItem.projects).toHaveLength(2048);
+    expect(largeItem.affectedProjectsFingerprint).toEqual(expect.any(String));
+
+    // A stale fingerprint (after another active project starts inheriting) is refused with changed.
+    orgProjects.push({
+      id: 2051,
+      externalId: '00000000-0000-4000-8000-000000002051',
+      name: 'Project 2051',
+      state: 'ACTIVE',
+      visibility: 'ORGANIZATION',
+      purpose: 'PROJECT',
+      recommendedConnectorSetup: { added: [], removed: [] },
+      capabilitySetupRevision: 0,
+    });
+    await expect(
+      updateOrgProjects(ADMIN, {
+        serverKey: 'linear',
+        everyProject: false,
+        expectedEveryProject: true,
+        changes: [],
+        removeEverywhere: true,
+        expectedAffectedProjectsFingerprint:
+          largeItem.affectedProjectsFingerprint,
+        idempotencyKey: 'org-rec-large-remove-stale',
+      }),
+    ).rejects.toMatchObject({
+      payload: {
+        kind: 'failed_precondition',
+        code: 'core.catalog.recommendedConnectors.changed',
+      },
+    });
+
+    // Re-reading yields the updated fingerprint and removes all 2,051 projects atomically.
+    const refreshedLarge =
+      CatalogOrganizationRecommendedConnectorsListResultSchema.parse(
+        await listOrg(ADMIN),
+      );
+    expect(refreshedLarge.items[0]?.projectCount).toBe(2051);
+    const removedLarge = await updateOrgProjects(ADMIN, {
+      serverKey: 'linear',
+      everyProject: false,
+      expectedEveryProject: true,
+      changes: [],
+      removeEverywhere: true,
+      expectedAffectedProjectsFingerprint:
+        refreshedLarge.items[0]?.affectedProjectsFingerprint,
+      idempotencyKey: 'org-rec-large-remove-ok',
+    });
+    expect(removedLarge).toEqual({ item: null });
+    expect(
+      CatalogOrganizationRecommendedConnectorsListResultSchema.parse(
+        await listOrg(ADMIN),
+      ).items,
+    ).toEqual([]);
+
+    // 2) Revalidating visibleProjectsFingerprint when enabling everyProject catches newly created projects.
+    orgProjects = [
+      {
+        id: 1,
+        externalId: PROJECT,
+        name: 'Alpha',
+        state: 'ACTIVE',
+        visibility: 'ORGANIZATION',
+        purpose: 'PROJECT',
+        recommendedConnectorSetup: { added: [], removed: [] },
+        capabilitySetupRevision: 0,
+      },
+    ];
+    const snapshotBeforeNewProject =
+      CatalogOrganizationRecommendedConnectorsListResultSchema.parse(
+        await listOrg(ADMIN, { serverKey: 'linear' }),
+      );
+    expect(snapshotBeforeNewProject.visibleProjectsFingerprint).toEqual(
+      expect.any(String),
+    );
+
+    orgProjects.push({
+      id: 2,
+      externalId: OTHER_PROJECT,
+      name: 'Beta',
+      state: 'ACTIVE',
+      visibility: 'ORGANIZATION',
+      purpose: 'PROJECT',
+      recommendedConnectorSetup: { added: [], removed: [] },
+      capabilitySetupRevision: 0,
+    });
+    await expect(
+      updateOrgProjects(ADMIN, {
+        serverKey: 'linear',
+        everyProject: true,
+        expectedEveryProject: false,
+        changes: [{ projectId: PROJECT, recommend: true, recommending: false }],
+        expectedVisibleProjectsFingerprint:
+          snapshotBeforeNewProject.visibleProjectsFingerprint,
+        idempotencyKey: 'org-rec-every-stale-visible',
+      }),
+    ).rejects.toMatchObject({
+      payload: {
+        kind: 'failed_precondition',
+        code: 'core.catalog.recommendedConnectors.changed',
+      },
+    });
+
+    // After refreshing, both Alpha and Beta are included with no silent exclusion on Beta.
+    const snapshotAfterNewProject =
+      CatalogOrganizationRecommendedConnectorsListResultSchema.parse(
+        await listOrg(ADMIN, { serverKey: 'linear' }),
+      );
+    const enabledEvery =
+      CatalogRecommendedConnectorProjectsUpdateResultSchema.parse(
+        await updateOrgProjects(ADMIN, {
+          serverKey: 'linear',
+          everyProject: true,
+          expectedEveryProject: false,
+          changes: [
+            { projectId: PROJECT, recommend: true, recommending: false },
+            { projectId: OTHER_PROJECT, recommend: true, recommending: false },
+          ],
+          expectedVisibleProjectsFingerprint:
+            snapshotAfterNewProject.visibleProjectsFingerprint,
+          idempotencyKey: 'org-rec-every-fresh-visible',
+        }),
+      );
+    expect(enabledEvery.item).toMatchObject({
+      organizationDefault: true,
+      excludedProjects: [],
+      projectCount: 2,
+    });
+
+    // 3) Private projects are never mutated by org-default updates: existing
+    // exclusions (even at the 10-item cap) and revision stay completely untouched.
+    const existingPrivateRemoved = Array.from({ length: 10 }, (_, index) => ({
+      kind: 'recommendedConnector' as const,
+      serverKey: `private-opt-out-${index}`,
+    }));
+    orgProjects.push({
+      id: 3,
+      externalId: PRIVATE_PROJECT,
+      name: 'Secret',
+      state: 'ACTIVE',
+      visibility: 'PRIVATE',
+      purpose: 'PROJECT',
+      recommendedConnectorSetup: {
+        added: [],
+        removed: existingPrivateRemoved,
+      },
+      capabilitySetupRevision: 0,
+    });
+    const enabledWithPrivate =
+      CatalogRecommendedConnectorProjectsUpdateResultSchema.parse(
+        await updateOrgProjects(ADMIN, {
+          serverKey: 'slack',
+          everyProject: true,
+          expectedEveryProject: false,
+          changes: [
+            { projectId: PROJECT, recommend: true, recommending: false },
+            { projectId: OTHER_PROJECT, recommend: true, recommending: false },
+          ],
+          idempotencyKey: 'org-rec-private-exclusions-untouched',
+        }),
+      );
+    expect(enabledWithPrivate.item?.organizationDefault).toBe(true);
+    const privateRow = orgProjects.find(
+      (project) => project.externalId === PRIVATE_PROJECT,
+    );
+    expect(privateRow?.recommendedConnectorSetup).toEqual({
+      added: [],
+      removed: existingPrivateRemoved,
+    });
+    expect(privateRow?.capabilitySetupRevision).toBe(0);
+  });
+
+  test('supports bulk every-project saves above 2,048 projects, snapshot-bound membership pagination, and overview pagination/search above 200 connectors', async () => {
+    // 1) Bulk applyEveryVisibleProject across 2,050 projects with 1 exclusion.
+    orgProjects = Array.from({ length: 2050 }, (_, index) => ({
+      id: index + 1,
+      externalId: `00000000-0000-4000-8000-${String(index + 1).padStart(12, '0')}`,
+      name: `Project ${String(index + 1).padStart(4, '0')}`,
+      state: 'ACTIVE',
+      visibility: 'ORGANIZATION',
+      purpose: 'PROJECT',
+      recommendedConnectorSetup: { added: [], removed: [] },
+      capabilitySetupRevision: 0,
+    }));
+    const excludedId = orgProjects[1]!.externalId;
+    const beforeBulk =
+      CatalogOrganizationRecommendedConnectorsListResultSchema.parse(
+        await listOrg(ADMIN, { serverKey: 'linear' }),
+      );
+    expect(beforeBulk.affectedProjectsFingerprint).toEqual(expect.any(String));
+
+    const savedBulk =
+      CatalogRecommendedConnectorProjectsUpdateResultSchema.parse(
+        await updateOrgProjects(ADMIN, {
+          serverKey: 'linear',
+          everyProject: true,
+          expectedEveryProject: false,
+          applyEveryVisibleProject: true,
+          expectedVisibleProjectsFingerprint:
+            beforeBulk.visibleProjectsFingerprint,
+          expectedAffectedProjectsFingerprint:
+            beforeBulk.affectedProjectsFingerprint,
+          changes: [
+            { projectId: excludedId, recommend: false, recommending: false },
+          ],
+          idempotencyKey: 'org-rec-bulk-every-2050',
+        }),
+      );
+    expect(savedBulk.item).toMatchObject({
+      organizationDefault: true,
+      projectCount: 2049,
+      excludedProjects: [{ id: excludedId, name: 'Project 0002' }],
+    });
+
+    // 2) Snapshot-bound projectsCursor refuses with changed if a rename shifts
+    // name-ordered pagination between pages, while keeping affectedProjectsFingerprint
+    // order-independent for write preconditions.
+    const page1 =
+      CatalogOrganizationRecommendedConnectorsListResultSchema.parse(
+        await listOrg(ADMIN, { serverKey: 'linear' }),
+      );
+    expect(page1.nextProjectsCursor).toMatch(/^2048:[0-9a-f]{64}$/);
+    // Rename Project 0001 to sort after Project 2050 without changing the ID set.
+    Object.assign(orgProjects[0]!, { name: 'ZZZ Project 0001' });
+    await expect(
+      listOrg(ADMIN, {
+        serverKey: 'linear',
+        projectsCursor: page1.nextProjectsCursor ?? undefined,
+      }),
+    ).rejects.toMatchObject({
+      payload: {
+        kind: 'failed_precondition',
+        code: 'core.catalog.recommendedConnectors.changed',
+      },
+    });
+    const afterRename =
+      CatalogOrganizationRecommendedConnectorsListResultSchema.parse(
+        await listOrg(ADMIN, { serverKey: 'linear' }),
+      );
+    expect(afterRename.affectedProjectsFingerprint).toBe(
+      page1.affectedProjectsFingerprint,
+    );
+    expect(afterRename.nextProjectsCursor).not.toBe(page1.nextProjectsCursor);
+    // Membership changes also invalidate the cursor.
+    Object.assign(orgProjects[0]!, {
+      recommendedConnectorSetup: {
+        added: [],
+        removed: [{ kind: 'recommendedConnector', serverKey: 'linear' }],
+      },
+    });
+    await expect(
+      listOrg(ADMIN, {
+        serverKey: 'linear',
+        projectsCursor: afterRename.nextProjectsCursor ?? undefined,
+      }),
+    ).rejects.toMatchObject({
+      payload: {
+        kind: 'failed_precondition',
+        code: 'core.catalog.recommendedConnectors.changed',
+      },
+    });
+
+    // 3) Overview pagination and full-set search cover >200 connectors without hiding rows.
+    orgDefaults.recommendedConnectorItems = [];
+    orgProjects = Array.from({ length: 21 }, (_, pIdx) => ({
+      id: pIdx + 1,
+      externalId: `00000000-0000-4000-8000-${String(pIdx + 1).padStart(12, '0')}`,
+      name: `Org Project ${pIdx + 1}`,
+      state: 'ACTIVE',
+      visibility: 'ORGANIZATION',
+      purpose: 'PROJECT',
+      recommendedConnectorSetup: {
+        added: Array.from({ length: 10 }, (_, cIdx) => ({
+          kind: 'recommendedConnector' as const,
+          serverKey: `conn-${String(pIdx * 10 + cIdx + 1).padStart(3, '0')}`,
+        })),
+        removed: [],
+      },
+      capabilitySetupRevision: 0,
+    }));
+
+    const overview1 =
+      CatalogOrganizationRecommendedConnectorsListResultSchema.parse(
+        await listOrg(ADMIN),
+      );
+    expect(overview1.totalCount).toBe(210);
+    expect(overview1.items).toHaveLength(200);
+    expect(overview1.nextCursor).toMatch(/^200:[0-9a-f]{64}$/);
+
+    const overview2 =
+      CatalogOrganizationRecommendedConnectorsListResultSchema.parse(
+        await listOrg(ADMIN, { cursor: overview1.nextCursor ?? undefined }),
+      );
+    expect(overview2.totalCount).toBe(210);
+    expect(overview2.items).toHaveLength(10);
+    expect(overview2.nextCursor).toBeNull();
+    expect(overview2.items[9]?.serverKey).toBe('conn-210');
+
+    // Full-set search finds connectors sorted beyond the 200-row page cap.
+    const searched =
+      CatalogOrganizationRecommendedConnectorsListResultSchema.parse(
+        await listOrg(ADMIN, { query: 'conn-210' }),
+      );
+    expect(searched.totalCount).toBe(1);
+    expect(searched.items.map((item) => item.serverKey)).toEqual(['conn-210']);
+    expect(searched.nextCursor).toBeNull();
+  });
+
+  test('withOrganizationRecommendationWriteGate rejects overlapping same-org writes before opening a transaction', async () => {
+    let releaseFirst!: () => void;
+    const firstEntered = new Promise<void>((resolve) => {
+      void withOrganizationRecommendationWriteGate(ORG.externalId, async () => {
+        resolve();
+        await new Promise<void>((done) => {
+          releaseFirst = done;
+        });
+      });
+    });
+    await firstEntered;
+
+    let secondRan = false;
+    await expect(
+      withOrganizationRecommendationWriteGate(ORG.externalId, async () => {
+        secondRan = true;
+      }),
+    ).rejects.toMatchObject({
+      code: 'changed',
+    } satisfies Partial<OrganizationRecommendedConnectorError>);
+    expect(secondRan).toBe(false);
+
+    releaseFirst();
+    // Next microtask releases the gate so a subsequent write proceeds.
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    await expect(
+      withOrganizationRecommendationWriteGate(ORG.externalId, async () => 'ok'),
+    ).resolves.toBe('ok');
+  });
+
+  test('reads organization defaults and project setups in one snapshot transaction', async () => {
+    orgDefaults = {
+      recommendedConnectorItems: [
+        { kind: 'recommendedConnector', serverKey: 'linear' },
+      ],
+      revision: 1,
+    };
+    let snapshotCalls = 0;
+    let outerReadCalled = false;
+    const baseStore = buildOrgStore();
+    setOrganizationRecommendedConnectorsStoreForTests({
+      ...baseStore,
+      readDefaults: async () => {
+        outerReadCalled = true;
+        return { recommendedConnectorItems: [], revision: 2 };
+      },
+      listProjects: async () => {
+        outerReadCalled = true;
+        return orgProjects;
+      },
+      snapshot: async (read) => {
+        snapshotCalls += 1;
+        const frozenDefaults = {
+          recommendedConnectorItems: [...orgDefaults.recommendedConnectorItems],
+          revision: orgDefaults.revision,
+        };
+        const frozenProjects = orgProjects.map((project) => ({ ...project }));
+        return read({
+          ...baseStore,
+          readDefaults: async () => {
+            // Mutate live state mid-read to simulate a concurrent save converting
+            // the org default into a project-specific addition.
+            orgDefaults = { recommendedConnectorItems: [], revision: 2 };
+            return frozenDefaults;
+          },
+          listProjects: async () => frozenProjects,
+        });
+      },
+    });
+
+    const listed =
+      CatalogOrganizationRecommendedConnectorsListResultSchema.parse(
+        await listOrg(ADMIN),
+      );
+    expect(snapshotCalls).toBe(1);
+    expect(outerReadCalled).toBe(false);
+    expect(listed.items).toHaveLength(1);
+    expect(listed.items[0]).toMatchObject({
+      serverKey: 'linear',
+      organizationDefault: true,
+      projectCount: 2,
+    });
   });
 });

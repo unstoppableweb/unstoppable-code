@@ -50,6 +50,7 @@ import { CORE_CHAT_LIVE_STREAM_DEFINITIONS } from '@canopy/protocol/canopy-core'
 import {
   CHAT_LIVE_CURSOR_EPOCH,
   CLOUD_CHAT_LIVE,
+  LIVE_FLUSH_MS,
   WEB_CORE_CHAT_LIVE_HANDLERS,
   type LiveChatSources,
   type LiveTurn,
@@ -860,5 +861,363 @@ describe('core.chat.live.events revision 2 (CAN-6116)', () => {
       ).item,
     ).toMatchObject({ kind: 'turn', startedAt: STARTED_AT });
     await live.return(undefined);
+  });
+});
+
+describe('core.chat.live.events revision 3 (CAN-6924)', () => {
+  /**
+   * A run from `from`, as the pump resumes it: from the last item it sent,
+   * with its own signal; a new pump has a new signal.
+   */
+  function resumed(
+    sources: LiveChatSources,
+    revision: 2 | 3,
+    from: Parameters<typeof frames>[1]['from'],
+    signal = new AbortController().signal,
+  ) {
+    return frames(sources, {
+      session: SESSION,
+      params: { scope: SCOPE, revision },
+      from,
+      signal,
+    });
+  }
+
+  /** A subscription's first run, from the cursor `open` gives the pump. */
+  async function opened(
+    sources: LiveChatSources,
+    revision: 2 | 3,
+    signal?: AbortSignal,
+  ) {
+    const start = await open(sources, SESSION, { scope: SCOPE, revision });
+    return resumed(sources, revision, start.from, signal);
+  }
+
+  /** Two file changes, a subagent's, and an artifact, as Core streams them. */
+  function changeFiles(core: ReturnType<typeof coreStream>): void {
+    core.send('harness.event', {
+      sourceKey: SOURCE_KEY,
+      kind: 'fileChange',
+      event: 'modify',
+      path: 'a.ts',
+    });
+    core.send('harness.event', {
+      sourceKey: SOURCE_KEY,
+      kind: 'fileChange',
+      event: 'create',
+      path: 'b.ts',
+    });
+    core.send('harness.event', {
+      sourceKey: SOURCE_KEY,
+      taskId: 'task-9',
+      kind: 'fileChange',
+      event: 'delete',
+      path: 'c.ts',
+    });
+    core.send('artifact.created', {
+      sourceKey: SOURCE_KEY,
+      toolCallId: 'call-1',
+      toolName: 'Write',
+      artifactIndex: 0,
+      kind: 'document',
+      payload: {},
+    });
+  }
+
+  const FINISH = {
+    sourceKey: SOURCE_KEY,
+    finishReason: 'stop',
+    finalMessage: { role: 'assistant', content: 'Editing.' },
+  };
+
+  /** When an item frame was sent, in fake time. */
+  const sentAt = (result: IteratorResult<WebCoreStreamFrame>): number => {
+    if (result.done || result.value.kind !== 'item')
+      throw new Error('Expected an item.');
+    return Date.parse(result.value.occurredAt);
+  };
+
+  it('an opted-in client hears file changes and artifacts as files items, at most one per 2 s', async () => {
+    const core = coreStream();
+    const live = await opened(fakeChat([TURN, null], [core]).sources, 3);
+    expect(
+      itemOf(
+        await after(live, 60, () =>
+          core.send('message.delta', {
+            sourceKey: SOURCE_KEY,
+            textDelta: 'Editing.',
+          }),
+        ),
+      ).item,
+    ).toMatchObject({ kind: 'turn', state: 'streaming' });
+    // The first change goes out at once; the rest of the burst waits out the
+    // window, so a Files read or mention search can settle, and goes as one.
+    const first = await after(live, 0, () => changeFiles(core));
+    expect(itemOf(first).item).toEqual({ kind: 'files', chatId: 'chat-1' });
+    const trailing = await after(live, 2_000);
+    expect(itemOf(trailing).item).toEqual({ kind: 'files', chatId: 'chat-1' });
+    expect(sentAt(trailing) - sentAt(first)).toBe(2_000);
+    // Another harness event is not a file change.
+    expect(
+      itemOf(
+        await after(live, 0, () => {
+          core.send('harness.event', {
+            sourceKey: SOURCE_KEY,
+            kind: 'status',
+            status: 'working',
+          });
+          core.send('message.finish', FINISH);
+        }),
+      ).item,
+    ).toMatchObject({ kind: 'turn', state: 'finished' });
+    expect(itemOf(await after(live, 0)).item).toEqual({
+      kind: 'idle',
+      chatId: 'chat-1',
+    });
+  });
+
+  const DELTA = { sourceKey: SOURCE_KEY, textDelta: 'Editing.' };
+  const FILE_CHANGE = {
+    sourceKey: SOURCE_KEY,
+    kind: 'fileChange',
+    event: 'modify',
+    path: 'a.ts',
+  };
+
+  it('a file change pending when the execution is replaced still sends a files item', async () => {
+    const first = coreStream();
+    const second = coreStream();
+    const REPLACEMENT: LiveTurn = {
+      ...TURN,
+      sourceKey: 'conversation-turn:turn-1:2',
+      resume: 'stream:9:conversation-turn%3Aturn-1%3A2:0',
+    };
+    const live = await opened(
+      fakeChat([TURN, REPLACEMENT, null], [first, second]).sources,
+      3,
+    );
+    await after(live, 60, () => first.send('message.delta', DELTA));
+    expect(
+      itemOf(
+        await after(live, 0, () => first.send('harness.event', FILE_CHANGE)),
+      ).item,
+    ).toEqual({ kind: 'files', chatId: 'chat-1' });
+    // Another change inside the window, then Core replaces the execution.
+    expect(
+      itemOf(
+        await after(live, 0, () => {
+          first.send('harness.event', FILE_CHANGE);
+          first.send('message.start', {
+            sourceKey: REPLACEMENT.sourceKey,
+            role: 'assistant',
+          });
+        }),
+      ).item,
+    ).toMatchObject({ kind: 'turn', state: 'finished' });
+    expect(
+      itemOf(
+        await after(live, 60, () =>
+          second.send('message.delta', {
+            sourceKey: REPLACEMENT.sourceKey,
+            textDelta: 'New',
+          }),
+        ),
+      ).item,
+    ).toMatchObject({ kind: 'turn', text: 'New', state: 'streaming' });
+    // The replacement changes no files; its reply goes on after the window.
+    // Without the pending change, that append is the next item.
+    const next = await after(live, 2_200, () => {
+      setTimeout(() => {
+        second.send('message.delta', {
+          sourceKey: REPLACEMENT.sourceKey,
+          textDelta: ' more',
+        });
+      }, 2_050);
+    });
+    expect(itemOf(next).item).toEqual({ kind: 'files', chatId: 'chat-1' });
+  });
+
+  it.each([
+    [
+      "a subagent's file change",
+      'harness.event',
+      { ...FILE_CHANGE, taskId: 'task-9', event: 'delete', path: 'c.ts' },
+    ],
+    [
+      'an artifact',
+      'artifact.created',
+      {
+        sourceKey: SOURCE_KEY,
+        toolCallId: 'call-1',
+        toolName: 'Write',
+        artifactIndex: 0,
+        kind: 'document',
+        payload: {},
+      },
+    ],
+  ])('%s alone sends a files item', async (_, event, data) => {
+    const core = coreStream();
+    const live = await opened(fakeChat([TURN, null], [core]).sources, 3);
+    await after(live, 60, () => core.send('message.delta', DELTA));
+    // A reply delta follows: without the files item, its append comes next.
+    expect(
+      itemOf(
+        await after(live, LIVE_FLUSH_MS, () => {
+          core.send(event, data);
+          core.send('message.delta', DELTA);
+        }),
+      ).item,
+    ).toEqual({ kind: 'files', chatId: 'chat-1' });
+  });
+
+  it('another harness event sends no files item while the window is open', async () => {
+    const core = coreStream();
+    const live = await opened(fakeChat([TURN, null], [core]).sources, 3);
+    await after(live, 60, () => core.send('message.delta', DELTA));
+    expect(
+      itemOf(
+        await after(live, LIVE_FLUSH_MS, () => {
+          core.send('harness.event', {
+            sourceKey: SOURCE_KEY,
+            kind: 'status',
+            status: 'working',
+          });
+          core.send('message.delta', DELTA);
+        }),
+      ).item,
+    ).toMatchObject({ kind: 'append' });
+  });
+
+  it('a fresh subscription sends its first files item at once', async () => {
+    const core = coreStream();
+    const live = await opened(fakeChat([TURN, null], [core]).sources, 3);
+    expect(
+      itemOf(await after(live, 60, () => core.send('message.delta', DELTA)))
+        .item,
+    ).toMatchObject({ kind: 'turn', state: 'streaming' });
+    const changedAt = Date.now();
+    const files = await after(live, 2_000, () =>
+      core.send('harness.event', FILE_CHANGE),
+    );
+    expect(itemOf(files).item).toEqual({ kind: 'files', chatId: 'chat-1' });
+    expect(sentAt(files)).toBe(changedAt);
+  });
+
+  it('a files item the pump holds back starts the window when it is delivered', async () => {
+    const core = coreStream();
+    const live = await opened(fakeChat([TURN, null], [core]).sources, 3);
+    await after(live, 60, () => core.send('message.delta', DELTA));
+    const first = await after(live, 0, () =>
+      core.send('harness.event', FILE_CHANGE),
+    );
+    expect(itemOf(first).item).toEqual({ kind: 'files', chatId: 'chat-1' });
+    // The pump waits 1.5 s (ack room, the access recheck) before it sends
+    // the item and asks for the next one; another file changes meanwhile.
+    core.send('harness.event', FILE_CHANGE);
+    await jest.advanceTimersByTimeAsync(1_500);
+    const deliveredAt = Date.now();
+    const next = await after(live, 2_500);
+    expect(itemOf(next).item).toEqual({ kind: 'files', chatId: 'chat-1' });
+    expect(sentAt(next) - deliveredAt).toBe(2_000);
+  });
+
+  /**
+   * A subscription through Core closes. Run 1 shows the turn and, when
+   * `changed`, a file change and its files item. Each run streams appends for
+   * its `streamMs` until Core closes, and the pump resumes it at once from
+   * its last item's cursor; Core replays the turn, file change included. The
+   * last run's replay carries a file change either way.
+   */
+  async function resumedChange(streamMs: readonly number[], changed: boolean) {
+    const cores = [...streamMs, 0].map(() => coreStream());
+    const { sources } = fakeChat([...cores.map(() => TURN), null], [...cores]);
+    // One pump: its resumes share the signal.
+    const { signal } = new AbortController();
+    let filesSentAt: number | null = null;
+    let cursor: Parameters<typeof frames>[1]['from'] | undefined;
+    for (const [index, ms] of streamMs.entries()) {
+      const core = cores[index] ?? coreStream();
+      const live =
+        cursor === undefined
+          ? await opened(sources, 3, signal)
+          : resumed(sources, 3, cursor, signal);
+      let last = await after(live, 60, () => {
+        core.send('message.delta', DELTA);
+        if (changed && index > 0) core.send('harness.event', FILE_CHANGE);
+      });
+      if (changed && index === 0) {
+        last = await after(live, 0, () =>
+          core.send('harness.event', FILE_CHANGE),
+        );
+        expect(itemOf(last).item).toEqual({ kind: 'files', chatId: 'chat-1' });
+        filesSentAt = sentAt(last);
+      }
+      for (let streamed = 0; streamed < ms; streamed += 250) {
+        last = await after(live, 250, () => core.send('message.delta', DELTA));
+        expect(itemOf(last).item).toMatchObject({ kind: 'append' });
+      }
+      expect((await after(live, 0, () => core.close())).done).toBe(true);
+      cursor = itemOf(last).cursor;
+    }
+    const replay = cores.at(-1) ?? coreStream();
+    if (cursor === undefined) throw new Error('Expected a run.');
+    const resumedAt = Date.now();
+    const live = resumed(sources, 3, cursor, signal);
+    expect(
+      itemOf(
+        await after(live, 60, () => {
+          replay.send('message.delta', DELTA);
+          replay.send('harness.event', FILE_CHANGE);
+        }),
+      ).item,
+    ).toMatchObject({ kind: 'turn', state: 'streaming' });
+    const files = await after(live, 2_000);
+    expect(itemOf(files).item).toEqual({ kind: 'files', chatId: 'chat-1' });
+    return { filesSentAt, resumedAt, sentAt: sentAt(files) };
+  }
+
+  it('resumes inside the window send the replayed change 2 s after the last files item, however often Core closes', async () => {
+    // Core replays the turn on every resume: a change already sent moments
+    // ago must not go out again inside the window, nor wait on reply items.
+    const { filesSentAt, sentAt: at } = await resumedChange([500, 1_000], true);
+    expect(filesSentAt).not.toBeNull();
+    expect(at - (filesSentAt ?? 0)).toBe(2_000);
+  });
+
+  it('a resume after reply items alone sends the replayed change at once', async () => {
+    const { resumedAt, sentAt: at } = await resumedChange([500], false);
+    expect(at - resumedAt).toBeLessThan(LIVE_FLUSH_MS);
+  });
+
+  it('a resume after the window since the last files item sends the replayed change at once', async () => {
+    const { resumedAt, sentAt: at } = await resumedChange([3_000], true);
+    expect(at - resumedAt).toBeLessThan(LIVE_FLUSH_MS);
+  });
+
+  it('a revision 2 client gets no files item for the same frames', async () => {
+    const core = coreStream();
+    const live = await opened(fakeChat([TURN, null], [core]).sources, 2);
+    expect(
+      itemOf(
+        await after(live, 60, () =>
+          core.send('message.delta', {
+            sourceKey: SOURCE_KEY,
+            textDelta: 'Editing.',
+          }),
+        ),
+      ).item,
+    ).toMatchObject({ kind: 'turn', state: 'streaming' });
+    expect(
+      itemOf(
+        await after(live, LIVE_FLUSH_MS, () => {
+          changeFiles(core);
+          core.send('message.finish', FINISH);
+        }),
+      ).item,
+    ).toMatchObject({ kind: 'turn', state: 'finished' });
+    expect(itemOf(await after(live, 0)).item).toEqual({
+      kind: 'idle',
+      chatId: 'chat-1',
+    });
   });
 });

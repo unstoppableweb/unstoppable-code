@@ -35,6 +35,7 @@ import {
   postMessage,
   removeReaction,
   setAgentSessionStatus,
+  updateMessage,
 } from './web-api';
 import { abortableSleep } from './worker-composition';
 
@@ -45,10 +46,15 @@ export interface SlackReplyConsumer {
   ): Promise<'ack' | 'nack'>;
 }
 
-/** The reply consumer over the worker's shared session `pool`. */
+/**
+ * The reply consumer over the worker's shared session `pool`.
+ * `trackingEnabled` is true only while the tracking waker runs (the reply
+ * publisher is configured); without it, no row starts work tracking.
+ */
 export function createSlackReplyConsumer(
   copy: SlackCopyContext,
   pool: HostedSessionPool,
+  options: { readonly trackingEnabled: boolean } = { trackingEnabled: false },
 ): SlackReplyConsumer {
   const slackOptions = { timeoutMs: SLACK_REPLY_SLACK_CALL_TIMEOUT_MS };
   // The paired computer records `DispatchAction` under its own build's tool
@@ -81,6 +87,8 @@ export function createSlackReplyConsumer(
     slack: {
       postMessage: (token, message) =>
         postMessage(token, message, slackOptions),
+      updateMessage: (token, message) =>
+        updateMessage(token, message, slackOptions),
       findKeyedBotMessage: async (token, target) => {
         const found = await findKeyedBotMessage(token, target, {
           ...slackOptions,
@@ -97,6 +105,7 @@ export function createSlackReplyConsumer(
     },
     copy,
     dispatchActionToolNames,
+    trackingEnabled: options.trackingEnabled,
     logger: loggerFor('slack/reply'),
     now: () => new Date(),
     sleep: abortableSleep,

@@ -28,6 +28,10 @@
  */
 import { SIDEBAR_ITEM_GROUP_COLORS } from '../canopy-core/sidebar-values';
 import { APP_ADVISOR_PROJECT_ID, isBotProjectId } from '../chat-targets';
+import {
+  MESSAGING_CHANNEL_IDS,
+  MESSAGING_CHANNELS,
+} from '../messaging-channels/index';
 import type { HostedFirstPartyClient } from './security';
 import type {
   RemoteCapabilityValues,
@@ -109,6 +113,18 @@ export const HOSTED_FILE_READ_CHANNEL = 'file:read-content';
  * settled. Takes exactly `{ chatId, userMessageId }`.
  */
 export const HOSTED_SLACK_TURN_STATUS_CHANNEL = 'app-advisor:slack-turn-status';
+
+/**
+ * The channel-neutral twin of {@link HOSTED_SLACK_TURN_STATUS_CHANNEL}
+ * (CAN-9004): the same `{ chatId, userMessageId }` read and the same reply,
+ * for any messaging channel's session, read in that channel's own
+ * conversations entries. A Slack session may use either name; the web keeps
+ * the Slack name for Slack, which every desktop since CAN-7604 answers. Every
+ * other channel uses this one: a desktop that accepted that channel's
+ * delegation knows the channel, so it serves this read.
+ */
+export const HOSTED_MESSAGING_TURN_STATUS_CHANNEL =
+  'app-advisor:messaging-turn-status';
 
 /**
  * Channels the hosted Tasks tools reach for CAN-7445, each with an exact
@@ -207,7 +223,9 @@ export const HOSTED_ARCHIVE_CHANNELS = {
  *
  * CAN-7604: `app-advisor:slack-turn-status` reads where one Slack message's
  * Orchestrator turn stands. Only a Slack session may use it; the computer
- * serves it itself, never through the bridge.
+ * serves it itself, never through the bridge. CAN-9004 adds its neutral
+ * twin, `app-advisor:messaging-turn-status`, for any messaging channel's
+ * session, under the same rule.
  */
 export const HOSTED_DIRECT_CHANNELS: readonly string[] = [
   'activity:changed-files',
@@ -222,6 +240,7 @@ export const HOSTED_DIRECT_CHANNELS: readonly string[] = [
   ...Object.values(HOSTED_TASK_CHANNELS),
   ...Object.values(HOSTED_ARCHIVE_CHANNELS),
   HOSTED_SLACK_TURN_STATUS_CHANNEL,
+  HOSTED_MESSAGING_TURN_STATUS_CHANNEL,
 ];
 
 /** `chat:command` envelope fields a hosted controller may set. */
@@ -936,7 +955,8 @@ export const HOSTED_TRANSCRIPT_PAGE_CHANNEL = 'chat:get-transcript-page';
  * Slack conversations entry, creating or recreating that entry as needed, so
  * the caller never names one.
  */
-export const HOSTED_SLACK_CONVERSATIONS_TARGET = 'slack-conversations';
+export const HOSTED_SLACK_CONVERSATIONS_TARGET =
+  MESSAGING_CHANNELS.slack.conversationsTarget;
 
 /** Where the turn a Slack message started stands. */
 export const HOSTED_SLACK_TURN_STATES = [
@@ -956,6 +976,38 @@ export interface HostedSlackTurnStatus {
   readonly worktreeId?: string;
   /** The tab has closed; its transcript stays readable. */
   readonly closed?: true;
+  /**
+   * The tab's watcher facts for a settled turn (slack work tracking). Only a
+   * desktop that can push thread-update wakes reports it; the web treats a
+   * missing value as unknown, never as "nothing pending".
+   */
+  readonly watchers?: HostedSlackTurnWatchers;
+}
+
+/** What a settled Slack turn left armed in its tab. */
+export interface HostedSlackTurnWatchers {
+  /** The turn created at least one watcher that targets this tab. */
+  readonly armedThisTurn: boolean;
+  /**
+   * A watcher still targets the tab, or a watcher-started turn is queued,
+   * starting or running there.
+   */
+  readonly pending: boolean;
+}
+
+function parseHostedSlackTurnWatchers(
+  value: unknown,
+): HostedSlackTurnWatchers | null {
+  if (!isPlainRecord(value)) return null;
+  const keys = Object.keys(value);
+  if (
+    keys.length !== 2 ||
+    typeof value.armedThisTurn !== 'boolean' ||
+    typeof value.pending !== 'boolean'
+  ) {
+    return null;
+  }
+  return { armedThisTurn: value.armedThisTurn, pending: value.pending };
 }
 
 /** Parses the computer's turn status reply, or null when unreadable. */
@@ -975,7 +1027,16 @@ export function parseHostedSlackTurnStatus(
       ? { worktreeId: value.worktreeId }
       : {}),
     ...(value.closed === true ? { closed: true } : {}),
+    ...withWatchers(value.watchers),
   };
+}
+
+/** A malformed `watchers` drops only that field, never the whole status. */
+function withWatchers(value: unknown): {
+  readonly watchers?: HostedSlackTurnWatchers;
+} {
+  const watchers = parseHostedSlackTurnWatchers(value);
+  return watchers === null ? {} : { watchers };
 }
 
 /**
@@ -987,20 +1048,35 @@ export interface HostedInvocationProfile {
   readonly firstPartyClient?: HostedFirstPartyClient;
 }
 
+/** Every channel's reserved conversations target; no transcript read names one. */
+const RESERVED_CONVERSATIONS_TARGETS: ReadonlySet<string> = new Set(
+  MESSAGING_CHANNEL_IDS.map((id) => MESSAGING_CHANNELS[id].conversationsTarget),
+);
+
 /**
- * Everything a Slack session may do (CAN-7604): a plain message to the
- * Orchestrator through the reserved Slack conversations target (no model,
- * plan mode, approval mode or attachment, so the computer's own Orchestrator
- * settings apply), a transcript read in the Orchestrator project, and one
- * message's turn status. The computer also holds those reads to its Slack
- * conversations entries and refuses the send while its Slack gate is off.
+ * The calls a messaging channel's session may make (CAN-7604, generalized by
+ * CAN-9004): a plain message to the Orchestrator through that channel's own
+ * reserved conversations target (no model, plan mode, approval mode or
+ * attachment, so the computer's own Orchestrator settings apply), a
+ * transcript read in the Orchestrator project, and one message's turn status
+ * through `turnStatusChannels`. The computer also holds those reads to the
+ * channel's own conversations entries and refuses the send while that
+ * channel's gate is off.
  */
-function slackOrchestratorCallAllowed(
+function messagingOrchestratorCallAllowed(
+  client: HostedFirstPartyClient,
+  turnStatusChannels: ReadonlySet<string>,
   channel: string,
   args: readonly unknown[],
 ): boolean {
   if (args.length !== 1) return false;
   const value = args[0];
+  if (turnStatusChannels.has(channel))
+    return (
+      hasShape(value, ['chatId', 'userMessageId']) &&
+      isId(value.chatId) &&
+      isId(value.userMessageId)
+    );
   switch (channel) {
     case HOSTED_CHAT_COMMAND_CHANNEL: {
       if (
@@ -1014,7 +1090,7 @@ function slackOrchestratorCallAllowed(
         value.schemaVersion !== 1 ||
         !isId(value.commandId) ||
         value.projectId !== APP_ADVISOR_PROJECT_ID ||
-        value.worktreeId !== HOSTED_SLACK_CONVERSATIONS_TARGET
+        value.worktreeId !== MESSAGING_CHANNELS[client].conversationsTarget
       )
         return false;
       const command = value.command;
@@ -1027,6 +1103,9 @@ function slackOrchestratorCallAllowed(
       );
     }
     case HOSTED_TRANSCRIPT_PAGE_CHANNEL:
+      // This only keeps reads off the reserved targets. Holding a session to
+      // its own channel's entries and chats is the computer's check
+      // (`hostedOrchestratorFor`), the real boundary: never relax it.
       return (
         hasShape(
           value,
@@ -1034,25 +1113,42 @@ function slackOrchestratorCallAllowed(
           ['before', 'transcriptRevision'],
         ) &&
         value.projectId === APP_ADVISOR_PROJECT_ID &&
-        value.worktreeId !== HOSTED_SLACK_CONVERSATIONS_TARGET &&
+        typeof value.worktreeId === 'string' &&
+        !RESERVED_CONVERSATIONS_TARGETS.has(value.worktreeId) &&
         isId(value.worktreeId) &&
         isId(value.chatId) &&
         (value.before === undefined || isNonNegativeInteger(value.before)) &&
         (value.transcriptRevision === undefined ||
           isNonNegativeInteger(value.transcriptRevision))
       );
-    case HOSTED_SLACK_TURN_STATUS_CHANNEL:
-      return (
-        hasShape(value, ['chatId', 'userMessageId']) &&
-        isId(value.chatId) &&
-        isId(value.userMessageId)
-      );
     default:
       return false;
   }
 }
 
-/** The calls one first-party client's session may make. */
+/** Slack keeps the turn status name it shipped with, beside the neutral one. */
+const SLACK_TURN_STATUS_CHANNELS: ReadonlySet<string> = new Set([
+  HOSTED_SLACK_TURN_STATUS_CHANNEL,
+  HOSTED_MESSAGING_TURN_STATUS_CHANNEL,
+]);
+
+/** Every channel added after Slack reads its turn status by the neutral name. */
+const MESSAGING_TURN_STATUS_CHANNELS: ReadonlySet<string> = new Set([
+  HOSTED_MESSAGING_TURN_STATUS_CHANNEL,
+]);
+
+/**
+ * The calls one first-party client's session may make. Each client has its
+ * own reviewed case: adding a client to `HOSTED_FIRST_PARTY_CLIENTS` fails to
+ * compile here until its profile is written and reviewed, and a client that
+ * arrives unchecked makes no call.
+ *
+ * - `slack` (CAN-7604): the message, transcript and turn-status calls above,
+ *   to `slack-conversations`, with either turn status name.
+ * - `telegram`, `discord`, `webhook` (CAN-9004): the same three calls, each to
+ *   its own reserved target (`telegram-conversations` and so on), with the
+ *   neutral turn status name only. Reviewed for CAN-9004 by Aaron Quirk.
+ */
 function firstPartyCallAllowed(
   client: HostedFirstPartyClient,
   channel: string,
@@ -1060,7 +1156,21 @@ function firstPartyCallAllowed(
 ): boolean {
   switch (client) {
     case 'slack':
-      return slackOrchestratorCallAllowed(channel, args);
+      return messagingOrchestratorCallAllowed(
+        client,
+        SLACK_TURN_STATUS_CHANNELS,
+        channel,
+        args,
+      );
+    case 'telegram':
+    case 'discord':
+    case 'webhook':
+      return messagingOrchestratorCallAllowed(
+        client,
+        MESSAGING_TURN_STATUS_CHANNELS,
+        channel,
+        args,
+      );
     default: {
       // A new client fails to compile here until it has a reviewed profile,
       // and makes no calls if one ever arrives unchecked.
@@ -1076,7 +1186,8 @@ function firstPartyCallAllowed(
  * its allowlist already admits. No hosted call may name a Bot project: the
  * Orchestrator and other Bots are never an ordinary hosted target (CAN-7604).
  * A first-party session is held to its client's reviewed calls alone
- * ({@link slackOrchestratorCallAllowed} for Slack); any other client gets none.
+ * ({@link firstPartyCallAllowed}); a client without a reviewed profile gets
+ * none.
  * Generic or argument-sensitive channels have
  * one: `chat:command` (new chats, messages, ordinary answers, a chat's model,
  * the reviewed settings patch keys, steering a queued message and archiving
@@ -1098,6 +1209,7 @@ export function hostedInvocationAllowed(
   if (namesBotProject(args, 0)) return false;
   switch (channel) {
     case HOSTED_SLACK_TURN_STATUS_CHANNEL:
+    case HOSTED_MESSAGING_TURN_STATUS_CHANNEL:
       return false;
     case HOSTED_IPC_CHANNELS.providerUsageLimitsGet:
       return (
@@ -1181,9 +1293,46 @@ export const HOSTED_SLACK_REQUESTS_OFF_REFUSAL =
 export const HOSTED_SLACK_REQUESTS_UNAVAILABLE_REFUSAL =
   "This computer isn't listening for Slack mentions yet.";
 
+/**
+ * The computer's gate refusals for every messaging channel (CAN-9004): Slack
+ * keeps the two strings above, which the web already compares; each later
+ * channel has its own, which that channel's worker compares to choose its
+ * notice. A computer keeps sending the text it shipped with, so an edited
+ * string stops matching every computer released before the edit: never edit
+ * one, only add new ones.
+ */
+export const HOSTED_MESSAGING_REQUESTS_OFF_REFUSALS: Readonly<
+  Record<HostedFirstPartyClient, string>
+> = {
+  slack: HOSTED_SLACK_REQUESTS_OFF_REFUSAL,
+  telegram:
+    "This computer isn't listening for Telegram messages. Turn it on in Settings → Connections on this computer.",
+  discord:
+    "This computer isn't listening for Discord messages. Turn it on in Settings → Connections on this computer.",
+  webhook:
+    "This computer isn't listening for webhook messages. Turn it on in Settings → Connections on this computer.",
+};
+
+/** The channel's flag is off on the computer: no setting to point at. */
+export const HOSTED_MESSAGING_REQUESTS_UNAVAILABLE_REFUSALS: Readonly<
+  Record<HostedFirstPartyClient, string>
+> = {
+  slack: HOSTED_SLACK_REQUESTS_UNAVAILABLE_REFUSAL,
+  telegram: "This computer isn't listening for Telegram messages yet.",
+  discord: "This computer isn't listening for Discord messages yet.",
+  webhook: "This computer isn't listening for webhook messages yet.",
+};
+
 /** The Slack thread's chat is gone from the computer. */
 export const SLACK_THREAD_REMOVED_REFUSAL =
   "This Slack thread's chat was removed from this computer.";
+
+/**
+ * The Slack thread's chat is a tab beside the Primary chat, which this
+ * computer has turned off (CAN-9023).
+ */
+export const SLACK_THREAD_PRIMARY_UNAVAILABLE_REFUSAL =
+  "This Slack thread's chat is in the Primary chat, which isn't available on this computer now.";
 
 /** The Slack thread's chat closed while the send was checked; retry. */
 export const SLACK_THREAD_JUST_CLOSED_REFUSAL =
@@ -1200,3 +1349,16 @@ export const SLACK_THREAD_TOO_LONG_REFUSAL =
  * in the Slack turn prompt. A contract between desktop and web: never edit it.
  */
 export const SLACK_NO_REPLY_MARKER = '[[no-reply-needed]]';
+
+/*
+ * The first-line markers an Orchestrator puts on a watcher-started Slack
+ * update turn (slack work tracking): the rest of that line is the status the
+ * web writes into the request's status card, and anything after it is a
+ * thread post. The web strips a leading marker from every Slack answer so
+ * none reaches Slack raw. A contract between desktop and web: never edit them.
+ */
+export const SLACK_STATUS_MARKERS = {
+  progress: '[[status]]',
+  blocked: '[[status:blocked]]',
+  done: '[[status:done]]',
+} as const;

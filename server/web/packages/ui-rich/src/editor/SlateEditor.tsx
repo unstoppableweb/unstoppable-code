@@ -1,7 +1,10 @@
 import {
   Editable,
   Slate,
+  useComposing,
+  useSlateSelection,
   type RenderElementProps,
+  type RenderLeafProps,
   type RenderPlaceholderProps,
 } from 'slate-react';
 import {
@@ -25,7 +28,14 @@ import {
 } from 'react';
 import { REPLAY_BLOCK_CLASS } from '@canopy/ui-shared/lib/replay-privacy';
 import { FileReferencePillElement } from './FileReferencePill';
-import type { Descendant, Editor } from 'slate';
+import {
+  Path,
+  Text,
+  type DecoratedRange,
+  type Descendant,
+  type Editor,
+  type NodeEntry,
+} from 'slate';
 import type {
   ChatEditor,
   SerializedEditorValue,
@@ -40,6 +50,11 @@ import {
 } from './slate-utils';
 import { COMPOSER_DENSITY_CLASS_NAMES } from './composer-density';
 import { useTypeToComposer } from './type-to-composer';
+import {
+  pendingInsertionPoint,
+  spacedForInsertion,
+  usePendingInsertion,
+} from './pending-insertion';
 
 /**
  * Imperative handle exposed via `ref`. Hosts use this to drive the editor
@@ -98,6 +113,39 @@ function renderEditorElement(props: RenderElementProps): JSX.Element {
     <p {...props.attributes} className={`${REPLAY_BLOCK_CLASS} m-0`}>
       {props.children}
     </p>
+  );
+}
+
+/**
+ * Leaves render as Slate's default span; the one at the caret also draws
+ * the pending text (see `pending-insertion.ts`) in light italics. It is not
+ * editable or selectable and isn't part of the draft. On an empty line it
+ * comes first: Slate ends an empty line with a line break, and text drawn
+ * after the break would fall to a second line.
+ */
+function renderEditorLeaf({
+  attributes,
+  children,
+  leaf,
+  text,
+}: RenderLeafProps): JSX.Element {
+  const pending =
+    leaf.pendingInsertion === undefined ? null : (
+      <span
+        contentEditable={false}
+        data-testid="composer-pending-insertion"
+        className={`select-none italic fg-tertiary ${REPLAY_BLOCK_CLASS}`}
+      >
+        {leaf.pendingInsertion}
+      </span>
+    );
+  const emptyLine = text.text === '';
+  return (
+    <span {...attributes}>
+      {emptyLine ? pending : null}
+      {children}
+      {emptyLine ? null : pending}
+    </span>
   );
 }
 
@@ -201,11 +249,15 @@ interface EditableSurfaceProps {
   content: Descendant[];
   selection: Editor['selection'];
   placeholder: string;
+  /** The editable's accessible name, which outlives a hidden placeholder. */
+  label: string;
   readOnly: boolean;
   onKeyDown: (event: KeyboardEvent<HTMLDivElement>) => void;
   onPaste: (event: ClipboardEvent<HTMLDivElement>) => void;
   className: string;
   dataTestId: string | undefined;
+  /** Draws pending text at the caret; absent while there is none. */
+  decorate: ((entry: NodeEntry) => DecoratedRange[]) | undefined;
 }
 
 /**
@@ -218,19 +270,22 @@ interface EditableSurfaceProps {
  */
 const EditableSurface = memo(function EditableSurface({
   placeholder,
+  label,
   readOnly,
   onKeyDown,
   onPaste,
   className,
   dataTestId,
+  decorate,
 }: EditableSurfaceProps): JSX.Element {
   return (
     <Editable
+      {...(decorate ? { decorate } : {})}
+      renderLeaf={renderEditorLeaf}
       as={LifecycleSafeEditableElement}
       data-chat-textarea
       data-testid={dataTestId}
-      // The placeholder disappears once text is typed; keep it as the name.
-      aria-label={placeholder}
+      aria-label={label}
       placeholder={placeholder}
       renderPlaceholder={renderEditorPlaceholder}
       readOnly={readOnly}
@@ -242,6 +297,53 @@ const EditableSurface = memo(function EditableSurface({
     />
   );
 });
+
+/**
+ * The editable with any pending text drawn at the caret. It follows the
+ * selection, so the text moves with the caret as the person types or
+ * clicks elsewhere. While text is pending, the empty draft's placeholder
+ * gives way to it.
+ */
+function EditableWithPendingInsertion({
+  editor,
+  placeholder,
+  ...surface
+}: Omit<EditableSurfaceProps, 'decorate' | 'selection' | 'label'> & {
+  readonly editor: ChatEditor;
+}): JSX.Element {
+  const pending = usePendingInsertion(editor);
+  const selection = useSlateSelection();
+  // An IME composition owns the caret's text node; splitting its leaf
+  // mid-composition breaks the composition in Chromium.
+  const composing = useComposing();
+  const decorate = useMemo(() => {
+    if (!pending || composing) return undefined;
+    const point = pendingInsertionPoint(editor, selection);
+    // Spaced as the caret's text renders, so an edit beside it that leaves
+    // the selection alone (a forward delete) still spaces the words right.
+    return ([node, path]: NodeEntry): DecoratedRange[] =>
+      Text.isText(node) && Path.equals(path, point.path)
+        ? [
+            {
+              anchor: point,
+              focus: point,
+              pendingInsertion: spacedForInsertion(editor, point, pending),
+            },
+          ]
+        : [];
+  }, [editor, pending, selection, composing]);
+  return (
+    <EditableSurface
+      {...surface}
+      selection={selection}
+      // The placeholder disappears once text is typed or pending; it stays
+      // the editable's name.
+      label={placeholder}
+      placeholder={pending ? '' : placeholder}
+      decorate={decorate}
+    />
+  );
+}
 
 function SlateEditorInner(
   {
@@ -328,9 +430,9 @@ function SlateEditorInner(
         }
       >
         <PlaceholderSuffixContext.Provider value={placeholderSuffix}>
-          <EditableSurface
+          <EditableWithPendingInsertion
+            editor={editor}
             content={editor.children}
-            selection={editor.selection}
             placeholder={placeholder}
             readOnly={readOnly}
             onKeyDown={handleKeyDown}

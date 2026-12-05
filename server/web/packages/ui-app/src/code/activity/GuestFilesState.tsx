@@ -26,7 +26,7 @@ export function GuestFilesState({
         onClick={onSignIn}
         data-testid="guest-files-sign-in"
       >
-        Sign in
+        Log in
       </Button>
     </div>
   );

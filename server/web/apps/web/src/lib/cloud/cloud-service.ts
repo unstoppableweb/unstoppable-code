@@ -2408,9 +2408,12 @@ export async function createWorkspace(
 
 export async function listWorkspaces(
   userId: number,
+  /** Only this project, through the same filter and projection (CAN-6924). */
+  externalId?: string,
 ): Promise<readonly CloudWorkspaceSummary[]> {
   const listed = await prisma.cloudWorkspace.findMany({
     where: {
+      ...(externalId === undefined ? {} : { externalId }),
       archivedAt: null,
       purgedAt: null,
       account: { userId },

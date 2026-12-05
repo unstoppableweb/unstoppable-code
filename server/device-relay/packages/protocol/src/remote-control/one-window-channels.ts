@@ -69,7 +69,7 @@ import {
  * only its project (CAN-8379), and `changes`, whose reads name a path and
  * are held to their fields (CAN-7777). The `createChat`, `send`,
  * `answerApprovals`, `answerQuestions`, `settings`, `readState`, `modes`,
- * `queue` and `planResolution` capabilities change things, and every call in them
+ * `queue`, `queueEdit` and `planResolution` capabilities change things, and every call in them
  * carries only the fields of its allowlist
  * (`ONE_WINDOW_REQUEST_FIELDS`, `ONE_WINDOW_CHAT_COMMAND_FIELDS`; CAN-7854,
  * CAN-7865, CAN-7866, CAN-8142, CAN-8532); a call that changes anything and has no allowlist is
@@ -237,12 +237,10 @@ export const ONE_WINDOW_CAPABILITY_CHANNELS = {
    * (chat.move_queued_message) and cancel it. Each names a row by the entry
    * id that computer's own queue gave it. Each commits only while the
    * session's pairing holds (CAN-7877, CAN-7947), and a call that isn't
-   * applied, such as one naming a row that's gone, is refused. Run now
-   * (chat:queue-force), editing a row (chat:queue-edit) and its hold
-   * (chat:queue-set-edit-lock) come later as their own capability, once
-   * they are bound to what the controller saw (CAN-8586), and a delivery
-   * row's actions once they check the pairing (CAN-8457): this one never
-   * grows.
+   * applied, such as one naming a row that's gone, is refused. Editing a
+   * row and its hold are `queueEdit`, Run now (chat:queue-force) comes as
+   * its own capability (CAN-8586), and a delivery row's actions are
+   * `deliveryActions` (CAN-8457): this one never grows.
    */
   queue: ['chat:command', 'chat:queue-cancel'],
   /**
@@ -255,6 +253,18 @@ export const ONE_WINDOW_CAPABILITY_CHANNELS = {
    * message on its way or of one an agent or automation there sent.
    */
   deliveryActions: ['chat:command'],
+  /**
+   * Edit a chat's queued message on that computer (CAN-8586): hold it while
+   * the person edits (chat.set_queued_message_edit_lock), then save its text
+   * (chat.edit_queued_message) at the revision the controller saw, or
+   * release it. Text only, within a send's bound, by that computer's own
+   * entry id. The hold belongs to this session: only it saves under it or
+   * releases it, and it goes when the session ends (CAN-8548). That computer
+   * refuses an edit of a row someone else holds, of a retained input or of a
+   * row that runs with its own trust (CAN-8585). Run now gets its own
+   * capability.
+   */
+  queueEdit: ['chat:command'],
   /**
    * A delivery row's edit session (CAN-8815): the same delivery actions
    * carrying the `editToken` this computer minted at Edit, so that computer
@@ -299,6 +309,15 @@ export const ONE_WINDOW_CAPABILITY_CHANNELS = {
    * a revision can't be answered in prose and leave the old plan approvable.
    */
   planRevise: ['chat:command'],
+  /**
+   * The host's plan approval write takes an Antigravity plan (CAN-8904). It
+   * serves no call of its own: the approval's calls stay `planReview`'s. A
+   * paired Antigravity plan offers Approve, and sends its approval, only
+   * where this is announced, since an older host would commit the chat's
+   * approval and then refuse the plan write, leaving it approved but not
+   * started.
+   */
+  planAntigravity: [],
   /**
    * What a task's Activity reads from that computer (CAN-7777): its
    * summary, its tracked plans and its chats' live background tasks, with
@@ -699,6 +718,22 @@ export const ONE_WINDOW_CHAT_COMMAND_FIELDS: ReadonlyMap<
     'chat.move_queued_message',
     new Set(['type', 'chatId', 'queuedMessageId', 'beforeQueuedMessageId']),
   ],
+  // A queued message's edit and its hold, by that computer's entry id
+  // (CAN-8586): the edit names the revision it saw.
+  [
+    'chat.edit_queued_message',
+    new Set([
+      'type',
+      'chatId',
+      'queuedMessageId',
+      'text',
+      'queuedMessageRevision',
+    ]),
+  ],
+  [
+    'chat.set_queued_message_edit_lock',
+    new Set(['type', 'chatId', 'queuedMessageId', 'locked', 'acquisitionId']),
+  ],
   // A delivery row, by its id and the revision seen (CAN-8532).
   [
     'chat.input_delivery_action',
@@ -776,6 +811,8 @@ export const ONE_WINDOW_CHAT_COMMAND_CAPABILITY: Readonly<
   'chat.steer_queued_message': 'queue',
   'chat.move_queued_message': 'queue',
   'chat.input_delivery_action': 'deliveryActions',
+  'chat.edit_queued_message': 'queueEdit',
+  'chat.set_queued_message_edit_lock': 'queueEdit',
 };
 
 /** The command types of {@link ONE_WINDOW_CHAT_COMMAND_FIELDS}, sorted. */
@@ -934,6 +971,21 @@ function oneWindowCommandValuesAllowed(
         isHostedId(command.queuedMessageId) &&
         (command.beforeQueuedMessageId === null ||
           isHostedId(command.beforeQueuedMessageId))
+      );
+    case 'chat.edit_queued_message':
+      return (
+        isHostedId(command.chatId) &&
+        isHostedId(command.queuedMessageId) &&
+        isOneWindowText(command.text) &&
+        isRevision(command.queuedMessageRevision) &&
+        Number(command.queuedMessageRevision) >= 1
+      );
+    case 'chat.set_queued_message_edit_lock':
+      return (
+        isHostedId(command.chatId) &&
+        isHostedId(command.queuedMessageId) &&
+        typeof command.locked === 'boolean' &&
+        optionalId(command.acquisitionId)
       );
     default:
       return false;

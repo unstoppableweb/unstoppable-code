@@ -5,6 +5,7 @@ import {
   DisclosureChevron,
   DisclosureToggle,
 } from '../../primitives/Disclosure';
+import { CHAT_META_TEXT_CLASS } from '../../primitives/control-button-shared';
 
 interface BotSilentRunFoldProps {
   /** How many background turns in a row the Bot handled without a reply. */
@@ -41,7 +42,9 @@ export const BotSilentRunFold = memo(function BotSilentRunFold({
         onClick={onToggle}
         data-testid="bot-silent-run-fold"
       >
-        <span className="inline-flex items-center gap-1 fg-tertiary">
+        <span
+          className={`inline-flex items-center gap-1 ${CHAT_META_TEXT_CLASS}`}
+        >
           {botSilentRunLabel(count)}
           <DisclosureChevron direction={open ? 'down' : 'right'} size="xs" />
         </span>

@@ -272,7 +272,7 @@ export function RemoteControlPlansPanel({
                 </ul>
               )}
               {selected.content && (
-                <Surface variant="card" padding="compact">
+                <Surface variant="base" corner="16" padding="compact">
                   <CodeBlock
                     variant="bare"
                     size="s"

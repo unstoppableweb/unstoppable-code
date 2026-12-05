@@ -71,7 +71,7 @@ async function chatFor(
     case 'allowed':
       return access.chat;
     case 'sign-in-required':
-      throw refuse('permission_denied', 'Sign in to provide secrets.', {
+      throw refuse('permission_denied', 'Log in to provide secrets.', {
         code: `core.chat.${family}.signInRequired`,
       });
     case 'unavailable':

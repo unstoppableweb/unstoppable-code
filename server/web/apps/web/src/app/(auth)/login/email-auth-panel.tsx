@@ -24,7 +24,7 @@ import { clearPendingSignOut } from '@/lib/web-signin/sign-out';
 import {
   buildAuthCompleteUrl,
   PASSWORD_MIN_LENGTH,
-  SIGN_IN_LABEL,
+  LOG_IN_LABEL,
   type SocialProviderId,
 } from '@/lib/account-api-contracts';
 import { stashTwoFactorCallback } from '@/lib/auth-redirect';
@@ -56,9 +56,9 @@ const UNVERIFIED_NEXT_STEP =
 const RESEND_NOTICE =
   'If a new code was due, we emailed it. It can take a minute to arrive.';
 
-const VERIFIED_NOTICE = 'Your email is verified. Sign in to continue.';
+const VERIFIED_NOTICE = 'Your email is verified. Log in to continue.';
 
-const RESET_DONE_NOTICE = 'Your password is reset. Sign in to continue.';
+const RESET_DONE_NOTICE = 'Your password is reset. Log in to continue.';
 
 function resetSentNotice(email: string): string {
   return `If an account exists for ${email}, we sent a 6-digit code.`;
@@ -620,7 +620,7 @@ export function EmailAuthPanel({
 
   const noticeStatus = notice ? (
     <p
-      className="text-s text-pretty fg-secondary"
+      className="text-s text-center text-pretty fg-secondary"
       role="status"
       data-testid="login-email-notice"
     >
@@ -649,7 +649,7 @@ export function EmailAuthPanel({
     <StepFooter>
       Remember your password?{' '}
       <Button onClick={() => goTo('signin')} disabled={busy} variant="link">
-        {SIGN_IN_LABEL}
+        {LOG_IN_LABEL}
       </Button>
     </StepFooter>
   );
@@ -659,14 +659,17 @@ export function EmailAuthPanel({
 
   if (step === 'verify') {
     return (
-      <div className="flex w-full flex-col gap-3">
+      <div className="flex w-full flex-col gap-6">
         {noticeStatus}
-        <p className="text-s fg-primary" data-testid="login-pending-email">
+        <p
+          className="text-s text-center fg-primary"
+          data-testid="login-pending-email"
+        >
           {email}
         </p>
         <form
           onSubmit={handleVerify}
-          className="flex w-full flex-col gap-3"
+          className="flex w-full flex-col gap-6"
           data-testid="login-verify-form"
         >
           <div className="flex flex-col gap-1.5">
@@ -742,11 +745,11 @@ export function EmailAuthPanel({
 
   if (step === 'reset') {
     return (
-      <div className="flex w-full flex-col gap-3">
+      <div className="flex w-full flex-col gap-6">
         {noticeStatus}
         <form
           onSubmit={handleReset}
-          className="flex w-full flex-col gap-3"
+          className="flex w-full flex-col gap-6"
           data-testid="login-reset-form"
         >
           <div className="flex flex-col gap-1.5">
@@ -811,14 +814,14 @@ export function EmailAuthPanel({
 
   if (step === 'forgot') {
     return (
-      <div className="flex w-full flex-col gap-3">
-        <p className="text-s text-pretty fg-secondary">
+      <div className="flex w-full flex-col gap-6">
+        <p className="text-s text-center text-pretty fg-secondary">
           Enter your email and we&rsquo;ll send a 6-digit code to reset your
           password.
         </p>
         <form
           onSubmit={handleForgot}
-          className="flex w-full flex-col gap-3"
+          className="flex w-full flex-col gap-6"
           data-testid="login-forgot-form"
         >
           {emailField}
@@ -840,11 +843,11 @@ export function EmailAuthPanel({
 
   const signingUp = step === 'signup';
   return (
-    <div className="flex w-full flex-col gap-3">
+    <div className="flex w-full flex-col gap-6">
       {noticeStatus}
       <form
         onSubmit={signingUp ? handleSignUp : handleSignIn}
-        className="flex w-full flex-col gap-3"
+        className="flex w-full flex-col gap-6"
         data-testid="login-email-form"
       >
         {emailField}
@@ -886,8 +889,8 @@ export function EmailAuthPanel({
               ? 'Creating account…'
               : 'Create account'
             : submitting
-              ? 'Signing in…'
-              : SIGN_IN_LABEL}
+              ? 'Logging in…'
+              : LOG_IN_LABEL}
         </Button>
       </form>
       {/* Closed sign-up without an invite offers no way to sign up. */}
@@ -900,7 +903,7 @@ export function EmailAuthPanel({
             variant="link"
             data-testid="login-mode-switch"
           >
-            {signingUp ? SIGN_IN_LABEL : 'Sign up'}
+            {signingUp ? LOG_IN_LABEL : 'Sign up'}
           </Button>
         </StepFooter>
       )}

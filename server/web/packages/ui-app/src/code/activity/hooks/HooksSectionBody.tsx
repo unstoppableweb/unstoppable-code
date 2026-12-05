@@ -420,7 +420,8 @@ export function HooksSectionBody({
                   // pipeline labels name the pipeline and stay recorded.
                   <Surface
                     key={`${action.type}-${index}`}
-                    variant="inset"
+                    variant="sunken"
+                    corner="8"
                     className="overflow-hidden"
                   >
                     <CodeBlock
@@ -622,6 +623,6 @@ function BoxUnlessCompact({
   return compact ? (
     <>{children}</>
   ) : (
-    <Surface variant="group">{children}</Surface>
+    <Surface variant="subtle">{children}</Surface>
   );
 }

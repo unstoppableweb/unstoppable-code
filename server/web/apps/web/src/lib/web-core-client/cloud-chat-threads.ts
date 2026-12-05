@@ -742,6 +742,16 @@ export function observeWebCoreCloudChatTurnSettled(
   );
 }
 
+/** Calls `onChange` each time `chatKey`'s running turn changes its files (CAN-6924). */
+export function observeWebCoreCloudChatFilesChanged(
+  chatKey: string,
+  onChange: () => void,
+): () => void {
+  return followThreadEvents(chatKey, (thread) =>
+    thread.subscribeFilesChanged(onChange),
+  );
+}
+
 /** Calls `onMeter` with each live answer's meter on `chatKey`'s thread (CAN-6509). */
 export function observeWebCoreCloudChatMeters(
   chatKey: string,

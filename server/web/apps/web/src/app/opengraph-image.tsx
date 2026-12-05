@@ -4,6 +4,7 @@ import { SOCIAL_IMAGE_HEADLINE } from '@/lib/landing-copy';
 import {
   SOCIAL_IMAGE_CONTENT_TYPE,
   SOCIAL_IMAGE_SIZE,
+  socialImageFontsForBrand,
 } from '@/lib/social-image';
 import { buildSocialImageCard } from '@/lib/social-image-card';
 
@@ -30,5 +31,10 @@ export const alt = SOCIAL_IMAGE_HEADLINE;
 
 export default async function OpengraphImage(): Promise<ImageResponse> {
   const brand = await getBrandForCurrentRequest();
-  return new ImageResponse(buildSocialImageCard(brand), SOCIAL_IMAGE_SIZE);
+  const fonts = socialImageFontsForBrand(brand);
+  return new ImageResponse(buildSocialImageCard(brand), {
+    ...SOCIAL_IMAGE_SIZE,
+    // Without fonts of its own the card sets in the built-in one.
+    ...(fonts.length > 0 ? { fonts } : {}),
+  });
 }

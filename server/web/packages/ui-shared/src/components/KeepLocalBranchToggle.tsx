@@ -23,7 +23,7 @@ export function KeepLocalBranchToggle({
   // A click on the row's text flips the switch, as in a Settings row.
   const { controlRef, onRowClick } = useRowToggleClick();
   return (
-    <Surface variant="group" onClick={onRowClick}>
+    <Surface variant="subtle" onClick={onRowClick}>
       <div className="flex items-center gap-3 py-2 pl-3 pr-2.5">
         <div className="min-w-0 flex-1">
           <div className="text-s fg-primary">Keep the local branch</div>

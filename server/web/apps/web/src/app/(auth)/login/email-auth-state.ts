@@ -137,7 +137,7 @@ export const WRONG_CREDENTIALS_ERROR =
 export function emailAuthUnavailableCopy(
   socialProviders: readonly SocialProviderId[],
 ): string {
-  const state = "Email sign-in isn't available right now.";
+  const state = "Email login isn't available right now.";
   if (socialProviders.length === 0) return state;
   const names = socialProviders.map((provider) => AUTH_SOURCE_LABELS[provider]);
   const last = names.at(-1);

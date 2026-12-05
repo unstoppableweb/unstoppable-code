@@ -539,7 +539,7 @@ describe('share panel v2 for artifacts (CAN-8226)', () => {
 
   it('asks before a public link without naming who it belongs to (CAN-8222)', async () => {
     const body =
-      "Anyone with the link can view this artifact, even without signing in. Check that it doesn't contain private data, such as keys, customer details or internal notes.";
+      "Anyone with the link can view this artifact, even without logging in. Check that it doesn't contain private data, such as keys, customer details or internal notes.";
     await mount({ artifact: null, publicLinkOrganizationId: ORG_ID });
     await pick('public');
     const orgConfirm = required('share-artifact-public-confirm').textContent;

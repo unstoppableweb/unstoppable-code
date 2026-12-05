@@ -87,7 +87,7 @@ import {
 const PERSONAL_OWNER: ReviewApprovalOwner = { kind: 'personal' };
 
 const UNLINK_MESSAGE =
-  "Your reviews won't approve pull requests and cloud projects can't use your repositories until you link it again. Signing in with GitHub isn't affected. Worktrees already running in the cloud keep working.";
+  "Your reviews won't approve pull requests and cloud projects can't use your repositories until you link it again. Logging in with GitHub isn't affected. Worktrees already running in the cloud keep working.";
 
 interface RowActionsProps {
   readonly controller: GitHubCloudConnectionController;

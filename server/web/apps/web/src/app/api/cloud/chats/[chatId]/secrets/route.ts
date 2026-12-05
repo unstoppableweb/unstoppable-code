@@ -26,7 +26,7 @@ export const GET = cloudRoute(
     const access = await resolveCloudSecretAccess(auth.user, chatId);
     if (access.kind === 'sign-in-required')
       return Response.json(
-        { error: 'Sign in to manage secrets.', code: 'SIGN_IN_REQUIRED' },
+        { error: 'Log in to manage secrets.', code: 'SIGN_IN_REQUIRED' },
         { status: 403 },
       );
     if (access.kind !== 'allowed') return jsonError(404, 'chat not found');

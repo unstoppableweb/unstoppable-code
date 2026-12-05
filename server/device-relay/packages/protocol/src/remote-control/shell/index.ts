@@ -1486,16 +1486,17 @@ export const REMOTE_CONTROL_CAPABILITY_CHAT_PLAN_REVIEW =
 /**
  * Plan sources whose pending review the desktop projects to Remote Control.
  * An OpenCode proposal is approved by its atomic `planReviewApproval` send;
- * a Claude, Codex or Ollama plan exit through the review sequence desktop
- * runs (`chat.resolvePlanExit` in the portable adapter). Cursor (desktop
- * itself refuses to approve it) and Antigravity stay unprojected. Older
- * parsers drop a source they don't know.
+ * a Claude, Codex, Ollama or Antigravity plan exit through the review
+ * sequence desktop runs (`chat.resolvePlanExit` in the portable adapter).
+ * Cursor stays unprojected: desktop itself doesn't implement it (CAN-8962).
+ * Older parsers drop a source they don't know.
  */
 export const REMOTE_CONTROL_PLAN_REVIEW_SOURCES = [
   'opencode',
   'claude',
   'codex',
   'ollama',
+  'antigravity',
 ] as const;
 
 export type RemoteControlPlanReviewSource =

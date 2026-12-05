@@ -393,7 +393,8 @@ function MoreWorktreeCard({
   return (
     <Surface
       ref={cardRef}
-      variant="card"
+      variant="base"
+      corner="16"
       padding="compact"
       tabIndex={-1}
       focusRing

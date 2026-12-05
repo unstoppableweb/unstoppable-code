@@ -322,7 +322,7 @@ function EmptySectionHint({
   return (
     <Surface
       variant="dashed"
-      size="small"
+      corner="8"
       padding="compact"
       data-testid={dataTestId}
     >
@@ -354,8 +354,8 @@ function WorkspaceItemsList({
               key={item.key}
               data-testid={`${prefix}-item`}
               as="li"
-              variant="group"
-              size="small"
+              variant="subtle"
+              corner="8"
             >
               <div className="px-2 py-1.5">
                 <div className="truncate text-xs font-medium fg-primary">

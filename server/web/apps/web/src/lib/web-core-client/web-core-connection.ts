@@ -242,7 +242,10 @@ export const WEB_CORE_CLIENT_DEFINITIONS: WebCoreClientDefinitions = {
       CORE_MANAGED_DELEGATION_QUERY_DEFINITIONS['core.managedDelegation.get'],
   },
   instructions: {
-    ...CORE_CATALOG_RECOMMENDED_CONNECTORS_INSTRUCTION_DEFINITIONS,
+    'core.catalog.recommendedConnectors.dismiss':
+      CORE_CATALOG_RECOMMENDED_CONNECTORS_INSTRUCTION_DEFINITIONS[
+        'core.catalog.recommendedConnectors.dismiss'
+      ],
     ...WORKER_TERMINAL_INSTRUCTION_DEFINITIONS,
     // A cloud terminal's keepalive (CAN-6924).
     ...WORKER_TERMINAL_KEEPALIVE_INSTRUCTION_DEFINITIONS,
@@ -654,6 +657,8 @@ const READ_REVISIONS: Readonly<Record<string, number>> = {
  */
 const READ_REVISION_FLOORS: Readonly<Record<string, number>> = {
   'core.chat.events': CORE_CHAT_EVENTS_SCHEMA_REVISION,
+  // A revision 2 web core still sends tool cards; 3 adds files items (CAN-6924).
+  'core.chat.live.events': 2,
 };
 
 /**

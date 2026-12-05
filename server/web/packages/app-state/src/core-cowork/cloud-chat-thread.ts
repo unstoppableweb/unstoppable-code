@@ -214,6 +214,12 @@ export interface CloudChatThread {
     listener: (turn: CloudChatSettledTurn) => void,
   ): () => void;
   /**
+   * Each time the running turn changes the chat's workspace files or makes an
+   * artifact (`core.chat.live.events` revision 3, coalesced), so the host
+   * refreshes them mid-turn as the REST stream did (CAN-6924).
+   */
+  subscribeFilesChanged(listener: () => void): () => void;
+  /**
    * Each live answer's meter, once: an assistant message a page read held
    * with its meter is history and never reported (CAN-6509).
    */
@@ -751,6 +757,7 @@ export function bindCloudChatThread(
   let queueRead: Promise<void> | null = null;
   let queueReadAgain = false;
   const turnSettledListeners = new Set<(turn: CloudChatSettledTurn) => void>();
+  const filesChangedListeners = new Set<() => void>();
   const meterListeners = new Set<(meter: CloudChatMeter) => void>();
   const runningListeners = new Set<() => void>();
   let reportedRunning = false;
@@ -1192,6 +1199,10 @@ export function bindCloudChatThread(
     if (event.chatId !== target.chatId) return true;
     if (event.kind === 'idle') {
       for (const reply of liveReplies.values()) reply.finished = true;
+      return true;
+    }
+    if (event.kind === 'files') {
+      for (const listener of filesChangedListeners) listener();
       return true;
     }
     const held = liveReplies.get(event.turnId);
@@ -2217,6 +2228,7 @@ export function bindCloudChatThread(
     messageIdListeners.clear();
     queueListeners.clear();
     turnSettledListeners.clear();
+    filesChangedListeners.clear();
     meterListeners.clear();
     compactionListeners.clear();
     runningListeners.clear();
@@ -2276,6 +2288,12 @@ export function bindCloudChatThread(
       turnSettledListeners.add(listener);
       return () => {
         turnSettledListeners.delete(listener);
+      };
+    },
+    subscribeFilesChanged: (listener) => {
+      filesChangedListeners.add(listener);
+      return () => {
+        filesChangedListeners.delete(listener);
       };
     },
     subscribeMeters: (listener) => {

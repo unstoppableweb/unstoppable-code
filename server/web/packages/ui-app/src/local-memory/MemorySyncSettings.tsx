@@ -268,7 +268,7 @@ export function MemorySyncSettings({
     />
   );
   const enabledDescription = signedOut
-    ? 'Sign in to sync your memories across your computers.'
+    ? 'Log in to sync your memories across your computers.'
     : 'Turning sync off keeps your memories in the cloud and on each computer.';
 
   const userScopeSwitch =
@@ -472,7 +472,7 @@ export function MemorySyncSettings({
   return (
     <SettingsRowsSection
       title="Sync"
-      description="Keep the same memories on every computer you sign in to. Your memories stay on this computer too."
+      description="Keep the same memories on every computer you log in to. Your memories stay on this computer too."
       dataTestId="memory-sync-settings"
     >
       {mergeNotice}

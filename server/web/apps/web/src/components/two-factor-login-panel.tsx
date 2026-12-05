@@ -29,8 +29,11 @@ import { navigateToHref } from '@/lib/browser-navigation';
 import { BrandLogo } from '@/components/canopy-logo';
 import { ThemeToggle } from '@/components/theme-toggle';
 import { useBrand } from '@/components/brand-provider';
-import { UnstoppableAuthAside } from '@/components/unstoppable-marketing-shell';
-import marketingStyles from '@/components/unstoppable-marketing-pages.module.css';
+import {
+  AuthFocusBody,
+  AuthFocusStage,
+  AuthFocusTitle,
+} from '@/components/auth-focus-stage';
 import { hasMarketingSurface } from '@/lib/marketing-surface';
 import { fetchBackendUrl } from '@/lib/backend-api/base';
 import { Heading } from '@canopy/ui-shared/primitives/Heading';
@@ -113,95 +116,88 @@ export function TwoFactorLoginPanel(): JSX.Element {
     }
   };
 
+  const form = (
+    <form onSubmit={handleSubmit} className="flex w-full flex-col gap-4">
+      <FormField label="Authentication or backup code">
+        {(control) => (
+          // Backup codes are not numeric, so keep every character.
+          <OneTimeCodeInput
+            {...control}
+            format="text"
+            autoFocus
+            required
+            value={code}
+            onValueChange={setCode}
+            disabled={submitting}
+          />
+        )}
+      </FormField>
+
+      <ChoiceField
+        label="Trust this device for 30 days"
+        checked={trustDevice}
+        onChange={(e) => setTrustDevice(e.target.checked)}
+        disabled={submitting}
+      />
+
+      <ErrorBanner
+        errorSource="two-factor-login-panel"
+        className=""
+        error={error}
+      />
+
+      <Button
+        type="submit"
+        variant="primary"
+        size="lg"
+        disabled={submitting || code.trim().length === 0}
+        data-auth-action="submit"
+      >
+        {submitting ? 'Verifying…' : 'Verify'}
+      </Button>
+    </form>
+  );
+
+  if (marketing) {
+    // The marketing login screen (Daniil, 2026-12-02): the title alone, the
+    // one line this step needs, then the form, in one centred column.
+    return (
+      <AuthFocusStage>
+        <AuthFocusTitle>Verify it’s you</AuthFocusTitle>
+        <AuthFocusBody>
+          <p className="text-s text-center text-pretty fg-secondary">
+            Enter your authenticator code or one backup code to continue to your
+            project.
+          </p>
+          {form}
+        </AuthFocusBody>
+      </AuthFocusStage>
+    );
+  }
+
   return (
-    <AuthRouteSurface marketing={marketing} positioned={false}>
-      {marketing ? (
-        <>
-          <UnstoppableAuthAside />
-          <div className={marketingStyles.authThemeToggle}>
-            <ThemeToggle />
+    <AuthRouteSurface marketing={false} positioned={false}>
+      <div className="absolute right-4 top-4">
+        <ThemeToggle />
+      </div>
+      <AuthRouteCard marketing={false} dark={false}>
+        <div className="flex flex-col items-center gap-6">
+          <div className="flex items-center gap-2.5">
+            <BrandLogo size={36} className="fg-accent" />
+            <span className="font-mono text-xl font-semibold fg-accent">
+              {brand.web.title || brand.displayName}
+            </span>
           </div>
-        </>
-      ) : (
-        <div className="absolute right-4 top-4">
-          <ThemeToggle />
-        </div>
-      )}
-      <AuthRouteCard marketing={marketing} dark={false}>
-        <div
-          className={`flex flex-col items-center gap-6 ${
-            marketing ? marketingStyles.authFormBody : ''
-          }`}
-        >
-          {marketing ? (
-            <div className={marketingStyles.authIntro}>
-              <span>Secure sign in</span>
-              <Heading level={1} variant="page">
-                Verify it’s you
-              </Heading>
-              <p>
-                Enter your authenticator code or one backup code to continue to
-                your project.
-              </p>
-            </div>
-          ) : (
-            <>
-              <div className="flex items-center gap-2.5">
-                <BrandLogo size={36} className="fg-accent" />
-                <span className="font-mono text-xl font-semibold fg-accent">
-                  {brand.web.title || brand.displayName}
-                </span>
-              </div>
-              <div className="flex flex-col items-center gap-1 text-center">
-                <Heading level={1} variant="page">
-                  Two-factor verification
-                </Heading>
-                <p className="text-s fg-secondary">
-                  Enter the 6-digit code from your authenticator app or one
-                  backup code.
-                </p>
-              </div>
-            </>
-          )}
-
-          <form onSubmit={handleSubmit} className="flex w-full flex-col gap-4">
-            <FormField label="Authentication or backup code">
-              {(control) => (
-                // Backup codes are not numeric, so keep every character.
-                <OneTimeCodeInput
-                  {...control}
-                  format="text"
-                  autoFocus
-                  required
-                  value={code}
-                  onValueChange={setCode}
-                  disabled={submitting}
-                />
-              )}
-            </FormField>
-
-            <ChoiceField
-              label="Trust this device for 30 days"
-              checked={trustDevice}
-              onChange={(e) => setTrustDevice(e.target.checked)}
-              disabled={submitting}
-            />
-
-            <ErrorBanner
-              errorSource="two-factor-login-panel"
-              className=""
-              error={error}
-            />
-
-            <Button
-              type="submit"
-              variant="primary"
-              disabled={submitting || code.trim().length === 0}
-              data-auth-action="submit"
-            >
-              {submitting ? 'Verifying…' : 'Verify'}
-            </Button>
-          </form>
+          <div className="flex flex-col items-center gap-1 text-center">
+            <Heading level={1} variant="page">
+              Two-factor verification
+            </Heading>
+            <p className="text-s fg-secondary">
+              Enter the 6-digit code from your authenticator app or one backup
+              code.
+            </p>
+          </div>
+          {form}
         </div>
       </AuthRouteCard>
     </AuthRouteSurface>

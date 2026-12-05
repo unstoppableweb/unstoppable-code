@@ -19,7 +19,7 @@ A team is one shared place to work with other people. Teammates see the projects
 
 ## Before you start
 
-- **Sign-in required.** You invite people from the context switcher at the top of the sidebar, which appears once you sign in. See [Sign in to your account](/support/accounts-and-billing/sign-in-to-your-account).
+- **Login required.** You invite people from the context switcher at the top of the sidebar, which appears once you log in. See [Log in to your account](/support/accounts-and-billing/sign-in-to-your-account).
 - To invite people to an existing organization, you need to be one of its owners or admins.
 
 ## Create a team from Personal

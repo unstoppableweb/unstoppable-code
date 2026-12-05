@@ -54,7 +54,7 @@ export const POST = cloudRoute(
       case 'not-found':
         return refusal(404, 'chat not found');
       case 'sign-in-required':
-        return refusal(403, 'Sign in to provide secrets.', {
+        return refusal(403, 'Log in to provide secrets.', {
           code: 'SIGN_IN_REQUIRED',
         });
       case 'unavailable':

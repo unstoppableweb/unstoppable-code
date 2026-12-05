@@ -89,7 +89,7 @@ function CollectionGroup({
       <Heading level={2} variant="label">
         {`${label} (${String(rows.length)})`}
       </Heading>
-      <Surface variant="inset" className="overflow-hidden">
+      <Surface variant="sunken" corner="8" className="overflow-hidden">
         <ul className="divide-y">
           {rows.map((row) => (
             <li
@@ -151,7 +151,7 @@ export function SharedCollectionContents({
           <Heading level={2} variant="label">
             {PIPELINE_PACKAGE_SETUP_HEADING}
           </Heading>
-          <Surface variant="inset" className="overflow-hidden">
+          <Surface variant="sunken" corner="8" className="overflow-hidden">
             <ul className="divide-y">
               {requirements.map((requirement) => (
                 <li

@@ -60,7 +60,7 @@ export function McpRowAttention({
   const instruction =
     instructionOverride ??
     (action === 'connect'
-      ? `Open ${name} to sign in.`
+      ? `Open ${name} to log in.`
       : action === 'reconnect'
         ? `Open ${name} to reconnect.`
         : `Open ${name} for details.`);

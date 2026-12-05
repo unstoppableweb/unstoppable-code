@@ -133,7 +133,11 @@ export function ChartEmpty({
       style={{ height: heightPx }}
       data-testid="chart-empty"
     >
-      <Surface variant="dashed" size={size} className="w-full">
+      <Surface
+        variant="dashed"
+        corner={size === 'small' ? '8' : '12'}
+        className="w-full"
+      >
         <div
           className={`flex h-full items-center justify-center px-4 fg-secondary ${size === 'small' ? 'text-xs' : 'text-s'}`}
         >

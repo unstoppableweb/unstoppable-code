@@ -1,0 +1,47 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="880" height="640" viewBox="0 0 880 640" role="img" aria-labelledby="t d">
+  <title id="t">A CSV file in an agent's reply</title>
+  <desc id="d">Diagram: an agent saves a CSV or TSV file, the turn finishes, and the file shows in the reply as a table. The first row becomes the headings, the table shows the first 20 rows, and Show all N rows opens the rest. Files the agent only edited, tables over 2,000 cells, files over 100,000 characters and empty files stay in the file list.</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+      <path d="M0 0 L10 5 L0 10 z" fill="#526677"/>
+    </marker>
+  </defs>
+  <rect x="0" y="0" width="880" height="640" rx="24" fill="#F7F6F1"/>
+  <text x="40" y="62" font-family="Inter, Arial, sans-serif" font-size="36" font-weight="600" fill="#142638">A CSV file in an agent's reply</text>
+  <text x="40" y="100" font-family="Inter, Arial, sans-serif" font-size="25" fill="#526677">Unstoppable desktop v1.23.0 and later</text>
+
+  <rect x="40" y="130" width="220" height="92" rx="14" fill="#FFFFFF" stroke="#D8DDD9" stroke-width="2"/>
+  <text x="150" y="186" text-anchor="middle" font-family="Inter, Arial, sans-serif" font-size="23" fill="#142638">Agent saves a CSV</text>
+  <path d="M262 176 L304 176" stroke="#526677" stroke-width="2.5" fill="none" marker-end="url(#arrow)"/>
+  <rect x="310" y="130" width="220" height="92" rx="14" fill="#FFFFFF" stroke="#D8DDD9" stroke-width="2"/>
+  <text x="420" y="186" text-anchor="middle" font-family="Inter, Arial, sans-serif" font-size="23" fill="#142638">The turn finishes</text>
+  <path d="M532 176 L574 176" stroke="#526677" stroke-width="2.5" fill="none" marker-end="url(#arrow)"/>
+  <rect x="580" y="130" width="260" height="92" rx="14" fill="#E9EEFD" stroke="#315CD8" stroke-width="2"/>
+  <text x="710" y="186" text-anchor="middle" font-family="Inter, Arial, sans-serif" font-size="23" font-weight="600" fill="#142638">Shown as a table</text>
+
+  <rect x="40" y="256" width="460" height="308" rx="14" fill="#FFFFFF" stroke="#315CD8" stroke-width="2"/>
+  <rect x="62" y="278" width="416" height="44" rx="6" fill="#E9EEFD"/>
+  <text x="80" y="308" font-family="Inter, Arial, sans-serif" font-size="22" font-weight="600" fill="#142638">region</text>
+  <text x="222" y="308" font-family="Inter, Arial, sans-serif" font-size="22" font-weight="600" fill="#142638">orders</text>
+  <text x="350" y="308" font-family="Inter, Arial, sans-serif" font-size="22" font-weight="600" fill="#142638">total</text>
+  <text x="80" y="356" font-family="Inter, Arial, sans-serif" font-size="22" fill="#142638">north</text>
+  <text x="222" y="356" font-family="Inter, Arial, sans-serif" font-size="22" fill="#142638">412</text>
+  <text x="350" y="356" font-family="Inter, Arial, sans-serif" font-size="22" fill="#142638">18,240</text>
+  <path d="M62 370 L478 370" stroke="#D8DDD9" stroke-width="1.5"/>
+  <text x="80" y="402" font-family="Inter, Arial, sans-serif" font-size="22" fill="#142638">south</text>
+  <text x="222" y="402" font-family="Inter, Arial, sans-serif" font-size="22" fill="#142638">387</text>
+  <text x="350" y="402" font-family="Inter, Arial, sans-serif" font-size="22" fill="#142638">16,905</text>
+  <path d="M62 416 L478 416" stroke="#D8DDD9" stroke-width="1.5"/>
+  <text x="80" y="450" font-family="Inter, Arial, sans-serif" font-size="22" fill="#526677">First 20 rows</text>
+  <rect x="160" y="482" width="220" height="50" rx="10" fill="#F7F6F1" stroke="#D8DDD9" stroke-width="2"/>
+  <text x="270" y="514" text-anchor="middle" font-family="Inter, Arial, sans-serif" font-size="22" font-weight="600" fill="#142638">Show all 48 rows</text>
+
+  <rect x="520" y="256" width="320" height="308" rx="14" fill="#FBEFD9" stroke="#6B4A00" stroke-width="2"/>
+  <text x="542" y="296" font-family="Inter, Arial, sans-serif" font-size="24" font-weight="600" fill="#142638">Stays in the list</text>
+  <text x="542" y="346" font-family="Inter, Arial, sans-serif" font-size="22" fill="#526677">Files it only edited</text>
+  <text x="542" y="392" font-family="Inter, Arial, sans-serif" font-size="22" fill="#526677">Over 2,000 cells</text>
+  <text x="542" y="438" font-family="Inter, Arial, sans-serif" font-size="22" fill="#526677">Over 100,000 characters</text>
+  <text x="542" y="484" font-family="Inter, Arial, sans-serif" font-size="22" fill="#526677">Empty files</text>
+
+  <text x="40" y="606" font-family="Inter, Arial, sans-serif" font-size="23" fill="#526677">The file also stays in the list, where you can open it in full.</text>
+</svg>

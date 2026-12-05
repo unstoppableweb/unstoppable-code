@@ -45,7 +45,8 @@ function PipelineList({
         return (
           <Surface
             as="li"
-            variant="raised"
+            variant="elevated"
+            corner="16"
             padding="default"
             key={pipeline.id}
             data-testid="profile-pipeline-row"

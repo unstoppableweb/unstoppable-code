@@ -95,6 +95,8 @@ export {
 } from './customizeCopyIdentity';
 
 export * from './McpRemovalRepair';
+export * from './useMcpSignInSession';
+
 export * from './McpNeedsYouSection';
 export * from './mcp-needs-you-connect-finish';
 export * from './recommended-connector-cues';

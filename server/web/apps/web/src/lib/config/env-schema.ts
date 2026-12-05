@@ -66,6 +66,8 @@ export const SETTING_GROUPS = {
   relays: 'Device and pipeline relays',
   push: 'Mobile push',
   slack: 'Slack',
+  discord: 'Discord',
+  telegram: 'Telegram',
   github: 'GitHub App',
   observability: 'Logging and observability',
   marketing: 'Marketing site',
@@ -821,6 +823,81 @@ export const ENV_SETTINGS = {
   SLACK_WORKER_SHUTDOWN_CLEANUP_MS: intSetting(
     'slack',
     'Slack worker shutdown cleanup, in milliseconds.',
+  ),
+
+  // Discord (CAN-9007) -----------------------------------------------------
+  DISCORD_APPLICATION_ID: setting(
+    'discord',
+    'Discord application ID; also the bot user ID.',
+  ),
+  DISCORD_PUBLIC_KEY: setting(
+    'discord',
+    'Discord application public key (64 hex characters) that verifies /ask interactions.',
+  ),
+  DISCORD_BOT_TOKEN: secret('discord', 'Discord bot token.', {
+    secretFile: true,
+  }),
+  DISCORD_CLIENT_SECRET: secret(
+    'discord',
+    'Discord OAuth client secret, for Discord sign-in.',
+    { secretFile: true },
+  ),
+  DISCORD_DISPATCH_PUBSUB_TOPIC: setting(
+    'discord',
+    'Pub/Sub topic for Discord dispatch.',
+  ),
+  DISCORD_DISPATCH_PUBSUB_SUBSCRIPTION: setting(
+    'discord',
+    'Pub/Sub subscription for Discord dispatch.',
+  ),
+  DISCORD_REPLY_PUBSUB_TOPIC: setting(
+    'discord',
+    'Pub/Sub topic for Discord replies.',
+  ),
+  DISCORD_REPLY_PUBSUB_SUBSCRIPTION: setting(
+    'discord',
+    'Pub/Sub subscription for Discord replies.',
+  ),
+  DISCORD_WORKER_SHUTDOWN_DRAIN_MS: intSetting(
+    'discord',
+    'Discord worker shutdown drain, in milliseconds.',
+  ),
+  DISCORD_WORKER_SHUTDOWN_CLEANUP_MS: intSetting(
+    'discord',
+    'Discord worker shutdown cleanup, in milliseconds.',
+  ),
+  // Telegram (CAN-9005) ----------------------------------------------------
+  // The hosted Telegram bot. Telegram is offered only where the token, the
+  // webhook secret and the username are all set (a self-host leaves them
+  // unset, so its row stays hidden). The channel workers run in the Slack
+  // worker process on the channel-table subscriptions below.
+  TELEGRAM_BOT_TOKEN: secret('telegram', 'Telegram bot token from BotFather.', {
+    secretFile: true,
+  }),
+  TELEGRAM_WEBHOOK_SECRET: secret(
+    'telegram',
+    'Secret Telegram sends in X-Telegram-Bot-Api-Secret-Token with each webhook.',
+    { secretFile: true },
+  ),
+  TELEGRAM_BOT_USERNAME: setting(
+    'telegram',
+    'The Telegram bot username, without the @.',
+  ),
+  MESSAGING_CHANNEL_DISPATCH_PUBSUB_TOPIC: setting(
+    'telegram',
+    'Pub/Sub topic for messaging channel dispatch jobs on the channel tables.',
+  ),
+  MESSAGING_CHANNEL_DISPATCH_PUBSUB_SUBSCRIPTION: setting(
+    'telegram',
+    'Pub/Sub subscription for messaging channel dispatch jobs.',
+  ),
+  MESSAGING_CHANNEL_REPLY_PUBSUB_TOPIC: setting(
+    'telegram',
+    'Pub/Sub topic for messaging channel reply jobs on the channel tables.',
+  ),
+  MESSAGING_CHANNEL_REPLY_PUBSUB_SUBSCRIPTION: setting(
+    'telegram',
+    'Pub/Sub subscription for messaging channel reply jobs.',
   ),
 
   // GitHub App -------------------------------------------------------------

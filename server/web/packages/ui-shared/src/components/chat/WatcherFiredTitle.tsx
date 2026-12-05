@@ -12,6 +12,7 @@ import {
   HoverCard,
   type HoverCardTriggerProps,
 } from '../../primitives/HoverCard';
+import { CHAT_META_TEXT_CLASS } from '../../primitives/control-button-shared';
 
 interface WatcherFiredTitleProps {
   watcherFired: ChatWatcherFiredInfo;
@@ -45,8 +46,8 @@ export const WatcherFiredTitle = memo(function WatcherFiredTitle({
       role={combinedWatchers?.length ? 'button' : undefined}
       className={`${
         inline
-          ? 'flex min-w-0 items-center gap-1.5 fg-info'
-          : 'pb-1 flex items-center gap-1.5 text-3xs font-medium fg-info'
+          ? `flex min-w-0 items-center gap-1.5 ${CHAT_META_TEXT_CLASS}`
+          : `pb-1 flex items-center gap-1.5 ${CHAT_META_TEXT_CLASS}`
       }${combinedWatchers?.length ? ' cursor-help' : ''}`}
     >
       <AppAdvisorWatcherIcon size="sm" className="shrink-0" />

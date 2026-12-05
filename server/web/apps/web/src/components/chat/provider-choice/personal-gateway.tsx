@@ -6,6 +6,7 @@ import type {
   ProviderChoiceRow,
 } from '@canopy/app-state/provider-choice';
 import { gatewayHostname } from '@canopy/protocol/model-gateway/discovery';
+import type { AiGatewayKind } from '@canopy/protocol/model-gateway/presets';
 import { ProviderChoiceActionButton } from '@canopy/ui-app/providers';
 import type { AiGatewaySummary } from '@canopy/ui-app/settings/ai-gateway/AiGatewayEntry';
 import { useSettingsClient } from '@canopy/ui-app/settings/host';
@@ -22,6 +23,7 @@ import { useGuestGate } from '@/components/guest-gate';
 interface GatewayConfigFacts {
   readonly enabled: boolean;
   readonly baseUrl: string | null;
+  readonly gatewayKind?: AiGatewayKind | null;
   readonly displayName?: string | null;
   readonly models: readonly unknown[];
 }
@@ -42,6 +44,7 @@ export function gatewaySummaryOf(
     organizationId,
     name: config.displayName || gatewayHostname(config.baseUrl),
     baseUrl: config.baseUrl,
+    ...(config.gatewayKind ? { gatewayKind: config.gatewayKind } : {}),
     modelCount: config.models.length,
   };
 }
@@ -195,10 +198,13 @@ export function usePersonalGatewaySetup(active: boolean): {
             answer(null);
             return;
           }
-          const { organizationId, gateway } = page.data;
+          const { organizationId, gateway, gatewayKind } = page.data;
           answer({
             organizationId,
-            summary: gatewaySummaryOf(organizationId, gateway),
+            summary: gatewaySummaryOf(
+              organizationId,
+              gateway && { ...gateway, gatewayKind },
+            ),
           });
         },
         // Flag off, or no Personal organization: no gateway row.

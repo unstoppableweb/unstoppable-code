@@ -62,7 +62,7 @@ export function SidebarBrandRow({ brand }: SidebarBrandRowProps): JSX.Element {
         <UnstoppableBrandLockup
           role="img"
           aria-label={`${brand.displayName} logo`}
-          className="block h-6 w-31.5 min-w-0 max-w-full fg-primary"
+          className="block h-6 w-34.75 min-w-0 max-w-full fg-primary"
         />
       ) : (
         <>

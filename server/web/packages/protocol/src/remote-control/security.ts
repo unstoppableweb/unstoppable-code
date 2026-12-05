@@ -51,11 +51,20 @@ export const HOSTED_DELEGATION_LABEL = 'canopy-hosted-delegation-v1';
 export const HOSTED_DELEGATION_V2_LABEL = 'canopy-hosted-delegation-v2';
 export const HOSTED_DELEGATION_MAX_MS = 10 * 60_000;
 /**
- * First-party server callers a hosted delegation may name (CAN-7604). Only
- * the web's own Slack worker opens a session that names `slack`; the hosted
- * MCP tools never name one. A host refuses any other value.
+ * First-party server callers a hosted delegation may name (CAN-7604): the
+ * web's own messaging channel workers, one per channel (CAN-9004). The hosted
+ * MCP tools never name one. A host refuses any value it doesn't know, so an
+ * older desktop refuses a channel added after it shipped during the
+ * handshake (the web reads that as "update your app"). Each client is held
+ * to its own reviewed call profile in `hosted-channels.ts`; a client without
+ * one makes no call at all.
  */
-export const HOSTED_FIRST_PARTY_CLIENTS = ['slack'] as const;
+export const HOSTED_FIRST_PARTY_CLIENTS = [
+  'slack',
+  'telegram',
+  'discord',
+  'webhook',
+] as const;
 export type HostedFirstPartyClient =
   (typeof HOSTED_FIRST_PARTY_CLIENTS)[number];
 export const HostedDelegationSchema = z.object({

@@ -692,7 +692,7 @@ export async function updateWebCoreCoworkSettings(
       );
     // REST's trash gate on the same field.
     if (session.user.isAnonymous)
-      throw refuse('unauthenticated', 'Sign in to change Trash retention.');
+      throw refuse('unauthenticated', 'Log in to change Trash retention.');
   }
   const parsed = parseWorkspaceSettingsPatch(
     sent({

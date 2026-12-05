@@ -303,7 +303,7 @@ async function rejectServiceAccountCredentialPost(
   }
 
   return Response.json(
-    { error: 'Service accounts cannot sign in' },
+    { error: 'Service accounts cannot log in' },
     { status: 403 },
   );
 }

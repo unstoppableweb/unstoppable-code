@@ -57,11 +57,11 @@ export const COWORK_MCP_MANAGE_RENDER_LIMIT = 100;
 
 export const COWORK_MCP_MANAGE_TITLE = 'MCP servers';
 export const COWORK_MCP_MANAGE_SUBTITLE =
-  'Turn on the servers your chats can use. Some need you to sign in first. You choose which ones a chat uses in Plugins.';
+  'Turn on the servers your chats can use. Some need you to log in first. You choose which ones a chat uses in Plugins.';
 export const COWORK_MCP_MANAGE_EMPTY_LABEL =
   'No MCP servers are available for your account.';
 export const COWORK_MCP_MANAGE_FOOTER_NOTE =
-  'Turning a server off keeps your sign-in.';
+  'Turning a server off keeps your login.';
 const COWORK_MCP_MANAGE_LOADING_LABEL = 'Checking MCP servers…';
 const SEARCH_LABEL = 'Search MCP servers';
 

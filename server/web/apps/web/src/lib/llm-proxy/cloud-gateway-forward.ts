@@ -30,6 +30,7 @@ import {
 } from '@/lib/cloud/cloud-provider-key-models';
 import {
   personalGatewayConfig,
+  personalGatewayKind,
   personalGatewayUseInCloudChats,
 } from '@/lib/model-gateway/service';
 import { isModelBlockedForUser } from '@/lib/model-policy/model-policy-service';
@@ -39,6 +40,19 @@ import {
 } from '@/lib/plugin-marketplaces/public-https-fetch';
 import { MAX_PROXY_REQUEST_BODY_BYTES } from '@/lib/pipelines/pipeline-size-limits';
 import type { PersonalAiGatewayConfig } from '@canopy/protocol/model-gateway';
+import { ibmBobWebUserAgent } from '@/lib/model-gateway/ibm-bob-client';
+import {
+  gatewayInferenceAdapter,
+  type AiGatewayKind,
+} from '@canopy/protocol/model-gateway/presets';
+import {
+  adaptBobResponse,
+  IBM_BOB_CHAT_COMPLETIONS_PATH,
+  IBM_BOB_PERIMETER_MESSAGE,
+  ibmBobRequestHeaders,
+  prepareBobRequest,
+  type BobPreparedRequest,
+} from '@canopy/protocol/model-gateway/ibm-bob';
 import type {
   VerifiedWorkOwner,
   WorkOwnerRefusal,
@@ -190,6 +204,8 @@ export interface CloudGatewayTarget {
   stripCacheControl: boolean;
   apiKey: string;
   baseUrl: string;
+  /** The preset a custom gateway URL belongs to, which picks the adapter. */
+  gatewayKind: AiGatewayKind | null;
   keyRevision: string;
 }
 
@@ -221,7 +237,11 @@ export type OwnModelUpstreamTarget =
 
 type OwnerGateway =
   | { refusal: WorkOwnerRefusal }
-  | { organizationId: string; gateway: PersonalAiGatewayConfig };
+  | {
+      organizationId: string;
+      gateway: PersonalAiGatewayConfig;
+      gatewayKind: AiGatewayKind | null;
+    };
 
 async function resolveSourceWorkOwner(source: BilledSource) {
   return source.resolveWorkOwner
@@ -250,6 +270,7 @@ async function readOwnerGateway(
       config: {
         select: {
           modelGatewayBaseUrl: true,
+          modelGatewayKind: true,
           modelGatewayModels: true,
           modelGatewayDisplayName: true,
           enforceMemberModelGateway: true,
@@ -270,7 +291,7 @@ async function readOwnerGateway(
   try {
     const gateway = personalGatewayConfig(organizationId, config);
     return gateway?.enabled && gateway.baseUrl
-      ? { organizationId, gateway }
+      ? { organizationId, gateway, gatewayKind: personalGatewayKind(config) }
       : null;
   } catch {
     // Invalid stored configuration is treated as no gateway.
@@ -365,6 +386,7 @@ export async function resolveCloudGatewayRoute(input: {
       stripCacheControl: !owner.gateway.promptCachePassthrough,
       apiKey: key.apiKey,
       baseUrl: key.baseUrl,
+      gatewayKind: owner.gatewayKind,
       keyRevision: key.keyRevision,
     },
   };
@@ -759,16 +781,41 @@ export async function forwardToOwnModelUpstream(input: {
     if (target.kind === 'gateway' && target.stripCacheControl)
       stripCacheControl(payload);
 
-    const headers: Record<string, string> = {
-      'content-type': 'application/json',
-      // Anthropic takes its key as `x-api-key`, never `authorization`.
-      ...(target.kind === 'provider_key' && target.provider === 'anthropic'
-        ? { 'x-api-key': target.apiKey }
-        : { authorization: `Bearer ${target.apiKey}` }),
-    };
-    for (const name of wireApi === 'anthropic-messages'
-      ? CLAUDE_FORWARD_HEADERS
-      : CODEX_FORWARD_HEADERS) {
+    // IBM Bob answers only Chat Completions: the shared adapter translates
+    // the harness's request and Bob's answer, as desktop's broker does.
+    let bob: Extract<BobPreparedRequest, { kind: 'forward' }> | undefined;
+    if (
+      target.kind === 'gateway' &&
+      gatewayInferenceAdapter(target.baseUrl, target.gatewayKind) === 'ibm-bob'
+    ) {
+      const prepared = prepareBobRequest(
+        wireApi,
+        new TextEncoder().encode(stringifyJson(payload)),
+        { countTokens: input.pathSegments.at(-1) === 'count_tokens' },
+      );
+      if (prepared.kind === 'respond') {
+        log('cloud_gateway_adapter_refused', {
+          status: prepared.response.status,
+        });
+        return prepared.response;
+      }
+      bob = prepared;
+    }
+
+    const headers: Record<string, string> = bob
+      ? ibmBobRequestHeaders(target.apiKey, ibmBobWebUserAgent())
+      : {
+          'content-type': 'application/json',
+          // Anthropic takes its key as `x-api-key`, never `authorization`.
+          ...(target.kind === 'provider_key' && target.provider === 'anthropic'
+            ? { 'x-api-key': target.apiKey }
+            : { authorization: `Bearer ${target.apiKey}` }),
+        };
+    for (const name of bob
+      ? []
+      : wireApi === 'anthropic-messages'
+        ? CLAUDE_FORWARD_HEADERS
+        : CODEX_FORWARD_HEADERS) {
       const value = request.headers.get(name);
       if (value !== null) headers[name] = value;
     }
@@ -785,13 +832,19 @@ export async function forwardToOwnModelUpstream(input: {
     try {
       input.onTransmit();
       upstream = await fetchPublicHttpsStream(
-        upstreamUrl(
-          target.baseUrl,
-          wireApi,
-          input.pathSegments,
-          new URL(request.url).search,
-        ),
-        { method: 'POST', headers, body: stringifyJson(payload) },
+        bob
+          ? `${target.baseUrl}${IBM_BOB_CHAT_COMPLETIONS_PATH}`
+          : upstreamUrl(
+              target.baseUrl,
+              wireApi,
+              input.pathSegments,
+              new URL(request.url).search,
+            ),
+        {
+          method: 'POST',
+          headers,
+          body: bob ? bob.body : stringifyJson(payload),
+        },
         {
           signal: AbortSignal.any([request.signal, headersTimeout.signal]),
           connectTimeoutMs: UPSTREAM_CONNECT_TIMEOUT_MS,
@@ -813,6 +866,16 @@ export async function forwardToOwnModelUpstream(input: {
       clearTimeout(timer);
     }
 
+    const markRejected = async (): Promise<void> => {
+      if (target.kind !== 'gateway') return;
+      await markCloudGatewayKeyRejected({
+        userId: target.userId,
+        organizationId: target.organizationId,
+        keyRevision: target.keyRevision,
+      }).catch((error: unknown) => {
+        logger.error('cloud_gateway_key_mark_failed', { requestId, error });
+      });
+    };
     if (upstream.status >= 300 && upstream.status < 400) {
       await upstream.body?.cancel().catch(() => {});
       log('cloud_gateway_redirect_refused', {
@@ -836,6 +899,39 @@ export async function forwardToOwnModelUpstream(input: {
         return refusal(outcome.code);
       }
       upstream = outcome.upstream;
+    } else if (bob) {
+      // Classified before any key bookkeeping: only Bob's own 401 rejects the
+      // key. An HTML 401 or 403 is its network edge and keeps it, and an HTML
+      // 429 or 5xx is translated with its status, so the harness retries it.
+      const adapted = await adaptBobResponse(bob, upstream, {
+        redact: [target.apiKey],
+      });
+      if (adapted.failure === 'credential') {
+        log('cloud_gateway_key_rejected', {
+          code: 'gateway_key_rejected',
+          status: upstream.status,
+          adapter: 'ibm-bob',
+        });
+        await markRejected();
+        return refusal('gateway_key_rejected');
+      }
+      if (adapted.failure === 'perimeter' || adapted.failure === 'refused') {
+        const gatewayMessage =
+          adapted.failure === 'perimeter'
+            ? IBM_BOB_PERIMETER_MESSAGE
+            : readGatewayRefusalMessage(
+                { error: { message: adapted.message } },
+                target.apiKey,
+              );
+        log('cloud_gateway_upstream_refused', {
+          code: 'gateway_refused',
+          status: upstream.status,
+          adapter: 'ibm-bob',
+          perimeter: adapted.failure === 'perimeter',
+        });
+        return refusal('gateway_refused', gatewayMessage);
+      }
+      upstream = adapted.response;
     } else {
       // A 402 or 403 is the gateway refusing this account or model (Vercel's
       // free tier answers 403), not a bad key: its own message says what to do.
@@ -860,13 +956,7 @@ export async function forwardToOwnModelUpstream(input: {
           code: 'gateway_key_rejected',
           status: upstream.status,
         });
-        await markCloudGatewayKeyRejected({
-          userId: target.userId,
-          organizationId: target.organizationId,
-          keyRevision: target.keyRevision,
-        }).catch((error: unknown) => {
-          logger.error('cloud_gateway_key_mark_failed', { requestId, error });
-        });
+        await markRejected();
         return refusal('gateway_key_rejected');
       }
     }

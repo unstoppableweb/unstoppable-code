@@ -189,7 +189,8 @@ export default async function SlackPage({
       <ol className={styles.steps}>
         <Surface
           as="li"
-          variant="card"
+          variant="base"
+          corner="16"
           padding="default"
           gap="group"
           direction="row"
@@ -211,7 +212,8 @@ export default async function SlackPage({
         </Surface>
         <Surface
           as="li"
-          variant="card"
+          variant="base"
+          corner="16"
           padding="default"
           gap="group"
           direction="row"

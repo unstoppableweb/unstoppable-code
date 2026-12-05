@@ -891,7 +891,7 @@ export async function handleSharedArtifactOperation(
     if (caller.type === 'nobody') {
       if (method === 'core.sharedArtifact.get')
         return await signedOutGet(request, params);
-      return operationRefusal('unauthenticated', 'Sign in to continue.');
+      return operationRefusal('unauthenticated', 'Log in to continue.');
     }
     const { session } = caller;
     if (

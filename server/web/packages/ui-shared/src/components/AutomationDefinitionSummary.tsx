@@ -302,7 +302,7 @@ export function AutomationDefinitionSummary({
         <Heading level={2} variant="title">
           What it does
         </Heading>
-        <Surface variant="card" padding="default">
+        <Surface variant="base" corner="16" padding="default">
           <div className="flex flex-col gap-3 text-s">
             <Stack gap="tight">
               <p className="font-medium">{actionLabel(action)}</p>
@@ -348,7 +348,7 @@ export function AutomationDefinitionSummary({
           <Heading level={2} variant="title">
             What it needs
           </Heading>
-          <Surface variant="card" padding="default">
+          <Surface variant="base" corner="16" padding="default">
             <div className="flex flex-col gap-3 text-s">
               {plugins.length > 0 && (
                 <Stack gap="tight">

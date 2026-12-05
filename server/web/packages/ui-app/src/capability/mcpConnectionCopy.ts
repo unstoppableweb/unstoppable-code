@@ -37,7 +37,7 @@ export function mcpConnectionStatusLabel(
       return added === undefined
         ? `${service} isn't connected to your account`
         : added
-          ? 'Sign in required'
+          ? 'Login required'
           : 'Not connected — add first';
     case 'device-connected-only':
       return `${service} is connected on this desktop only`;
@@ -47,7 +47,7 @@ export function mcpConnectionStatusLabel(
       return added === undefined
         ? `${service} isn't connected on this desktop`
         : added
-          ? 'Sign in required'
+          ? 'Login required'
           : 'Not connected — add first';
   }
 }
@@ -91,7 +91,7 @@ export function mcpConnectToAccountDescription(
   const service = serviceName(name);
   return accountAlreadyConnected
     ? `${service} is connected to your account. Use that connection on this desktop too, so it matches the web and cloud chats.`
-    : `Connect it to your account to use ${service} on the web and in cloud chats. You'll sign in to ${service} once more.`;
+    : `Connect it to your account to use ${service} on the web and in cloud chats. You'll log in to ${service} once more.`;
 }
 
 /** A desktop row reports an install, not a sign-in, so this never claims one. */

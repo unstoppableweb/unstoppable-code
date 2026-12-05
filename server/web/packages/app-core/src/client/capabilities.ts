@@ -205,6 +205,11 @@ export interface CanopyCapabilities {
      * only where its host does.
      */
     readonly revisionRequiresProposal?: boolean;
+    /**
+     * Host's shared plan approval takes an Antigravity plan (CAN-8904). A
+     * paired window offers Approve on one only where its host does.
+     */
+    readonly antigravityPlanApproval?: boolean;
     readonly deferredCapabilities?: boolean;
     readonly independentFork?: boolean;
     /**
@@ -352,6 +357,12 @@ export interface CanopyCapabilities {
    * once the web core serves queued text and edit holds (CAN-6106).
    */
   readonly chatQueueEdits?: boolean;
+  /**
+   * A queued message can be sent now (Run now). Optional; omitted, it
+   * follows `chatQueueEdits`. A paired computer's scope opens Edit under
+   * that computer's `queueEdit` without it (CAN-8586).
+   */
+  readonly chatQueueRunNow?: boolean;
   /**
    * Queued messages can be steered into the turn and reordered. Optional;
    * omitted, it follows `chatQueueEdits`. A paired computer's scope opens it
@@ -1081,6 +1092,16 @@ export function allowsTelemetrySharing(
   capabilities: Pick<CanopyCapabilities, 'telemetrySharing'>,
 ): boolean {
   return capabilities.telemetrySharing !== false;
+}
+
+/**
+ * Whether a scope offers a queued message's Run now. Absent, it follows
+ * `chatQueueEdits` (CAN-8586).
+ */
+export function offersQueuedRunNow(
+  capabilities: Pick<CanopyCapabilities, 'chatQueueEdits' | 'chatQueueRunNow'>,
+): boolean {
+  return (capabilities.chatQueueRunNow ?? capabilities.chatQueueEdits) === true;
 }
 
 /** Whether a host can sign in to a hosted account. Absent means allowed. */

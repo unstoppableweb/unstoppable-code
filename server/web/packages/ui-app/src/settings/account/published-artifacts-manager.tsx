@@ -362,8 +362,8 @@ export function PublishedArtifactsManager(): JSX.Element {
                 <>
                   <p>This is exactly what will be public:</p>
                   <Surface
-                    variant="group"
-                    size="small"
+                    variant="subtle"
+                    corner="8"
                     className="overflow-hidden"
                   >
                     <CodeBlock

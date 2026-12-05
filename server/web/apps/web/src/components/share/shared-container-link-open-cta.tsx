@@ -110,7 +110,7 @@ export function SharedContainerLinkOpenCta({
         data-testid="shared-container-link-get-app-steps"
       >
         <li>Download and install.</li>
-        <li>Sign in.</li>
+        <li>Log in.</li>
         <li>Come back here and click Open again.</li>
       </ol>
       <div className="pt-4 flex flex-wrap items-center gap-3">

@@ -76,7 +76,7 @@ export function AgentDefinitionSummary({
   return (
     <Stack gap="section" data-testid="agent-definition-summary">
       {baseModel !== undefined && (
-        <Surface variant="card" padding="default">
+        <Surface variant="base" corner="16" padding="default">
           <FactList layout="stacked" size="s">
             <Fact
               label={
@@ -95,7 +95,7 @@ export function AgentDefinitionSummary({
         <Heading level={2} variant="title">
           Instructions
         </Heading>
-        <Surface variant="card" padding="default">
+        <Surface variant="base" corner="16" padding="default">
           <AgentInstructionsMarkdown instructions={instructions} />
         </Surface>
       </Stack>
@@ -114,7 +114,8 @@ export function AgentDefinitionSummary({
               <Surface
                 as="li"
                 key={plugin.key}
-                variant="card"
+                variant="base"
+                corner="16"
                 padding="compact"
               >
                 <span className="text-s">{plugin.label}</span>

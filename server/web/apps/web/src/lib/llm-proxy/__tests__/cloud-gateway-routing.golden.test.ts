@@ -57,6 +57,8 @@ jest.mock('@/lib/plugin-marketplaces/public-https-fetch', () => {
   const addresses: Record<string, string> = {
     'gateway.example.com': '93.184.216.34',
     'private.example.com': '10.0.0.5',
+    'api.us-east.bob.ibm.com': '93.184.216.35',
+    'bob.example.com': '93.184.216.36',
   };
   return {
     ...actual,
@@ -75,13 +77,19 @@ jest.mock('@/lib/plugin-marketplaces/public-https-fetch', () => {
             target: URL,
             pinned: { address: string }[],
             _signal: AbortSignal,
-            sent: { headers: Record<string, string>; body: string },
+            sent: {
+              headers: Record<string, string>;
+              body: string | Uint8Array;
+            },
           ) => {
             mockSent.push({
               url: target.toString(),
               address: pinned[0].address,
               headers: sent.headers,
-              body: sent.body,
+              body:
+                typeof sent.body === 'string'
+                  ? sent.body
+                  : new TextDecoder().decode(sent.body),
             });
             return mockUpstream();
           },
@@ -628,5 +636,219 @@ describe('Credits headers lifecycle', () => {
     expect(await response.text()).toContain('gen-healthy');
     await jest.advanceTimersByTimeAsync(0);
     expect(mockCredits).toContain('debit');
+  });
+});
+
+describe('IBM Bob, through the shared Chat Completions adapter', () => {
+  const BOB = 'https://api.us-east.bob.ibm.com/inference';
+  const BOB_MODELS = [
+    { ...MODELS[1], id: 'bob-fast', gatewayId: 'fast', label: 'fast' },
+    { ...MODELS[0], id: 'bob-premium', gatewayId: 'premium', label: 'premium' },
+  ];
+  const chunk = (payload: Record<string, unknown>): string =>
+    `data: ${JSON.stringify({ object: 'chat.completion.chunk', model: 'fast', ...payload })}\n\n`;
+  const bobStream = (): Response =>
+    new Response(
+      [
+        ': ping\n\n',
+        chunk({ choices: [{ index: 0, delta: { content: 'Hi' } }] }),
+        chunk({ choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] }),
+        chunk({
+          choices: [],
+          usage: { prompt_tokens: 9, completion_tokens: 1, total_tokens: 10 },
+        }),
+        chunk({
+          choices: [],
+          metadata: { 'x-bob-cache-expires-at-user': 'x' },
+        }),
+        'data: [DONE]\n\n',
+      ].join(''),
+      { status: 200, headers: { 'content-type': 'text/event-stream' } },
+    );
+
+  beforeEach(() => {
+    mockBaseUrl = BOB;
+    mockConfig = {
+      ...mockConfig,
+      modelGatewayBaseUrl: BOB,
+      modelGatewayModels: BOB_MODELS,
+    };
+    mockUpstream = bobStream;
+  });
+
+  it('sends Bob Chat Completions with only x-api-key and answers each harness in its own protocol', async () => {
+    const codex = await call('responses', {
+      model: byog('bob-fast'),
+      instructions: 'Be brief.',
+      input: [
+        {
+          type: 'message',
+          role: 'user',
+          content: [{ type: 'input_text', text: 'hello' }],
+        },
+      ],
+    });
+    expect(codex.status).toBe(200);
+    const codexText = await codex.text();
+    expect(codexText).toContain('event: response.completed');
+    expect(codexText).toContain('"text":"Hi"');
+
+    const claude = await call('messages', {
+      model: byog('bob-premium'),
+      max_tokens: 32,
+      messages: [{ role: 'user', content: 'hello' }],
+    });
+    expect(claude.status).toBe(200);
+    const claudeText = await claude.text();
+    expect(claudeText).toContain('event: message_stop');
+    expect(claudeText).toContain('"stop_reason":"end_turn"');
+
+    expect(mockSent.map(({ url, address }) => [url, address])).toEqual([
+      [`${BOB}/v1/chat/completions`, '93.184.216.35'],
+      [`${BOB}/v1/chat/completions`, '93.184.216.35'],
+    ]);
+    for (const sent of mockSent) {
+      expect(Object.keys(sent.headers).sort()).toEqual([
+        'accept',
+        'content-type',
+        'user-agent',
+        'x-api-key',
+      ]);
+      expect(sent.headers['x-api-key']).toBe('member-gateway-key');
+      expect(sent.headers['user-agent']).toMatch(
+        /^bob-ide\/2\.0\.1 \(compatible; [a-z-]+-web\)$/,
+      );
+      expect(JSON.stringify(sent.headers)).not.toMatch(
+        /csk_|session=|x-canopy|Bearer/,
+      );
+    }
+    expect(JSON.parse(mockSent[0].body)).toMatchObject({
+      model: 'fast',
+      stream: true,
+      messages: [
+        { role: 'system', content: 'Be brief.' },
+        { role: 'user', content: 'hello' },
+      ],
+    });
+    expect(JSON.parse(mockSent[1].body).model).toBe('premium');
+    expect(mockCredits).toEqual([]);
+  });
+
+  it('sends a self-hosted Bob saved with its kind through the adapter at its own URL', async () => {
+    const SELF_HOSTED = 'https://bob.example.com/inference';
+    mockBaseUrl = SELF_HOSTED;
+    mockConfig = {
+      ...mockConfig,
+      modelGatewayBaseUrl: SELF_HOSTED,
+      modelGatewayKind: 'ibm-bob',
+    };
+    const codex = await call('responses', {
+      model: byog('bob-fast'),
+      input: 'hello',
+    });
+    expect(codex.status).toBe(200);
+    expect(await codex.text()).toContain('event: response.completed');
+    expect(mockSent.map(({ url, address }) => [url, address])).toEqual([
+      [`${SELF_HOSTED}/v1/chat/completions`, '93.184.216.36'],
+    ]);
+    expect(Object.keys(mockSent[0].headers).sort()).toEqual([
+      'accept',
+      'content-type',
+      'user-agent',
+      'x-api-key',
+    ]);
+    expect(mockCredits).toEqual([]);
+  });
+
+  it('marks the key only on a 401, and reads an edge block as a refusal that keeps it', async () => {
+    mockUpstream = () =>
+      Response.json({ error: { message: 'invalid JWT' } }, { status: 401 });
+    await expectRefusal(
+      await call('responses', { model: byog('bob-fast'), input: 'hi' }),
+      'gateway_key_rejected',
+    );
+    expect(mockRejected).toHaveLength(1);
+
+    mockRejected.length = 0;
+    mockUpstream = () =>
+      new Response(
+        '<!DOCTYPE html><title>Attention Required! | Cloudflare</title>',
+        {
+          status: 403,
+          headers: { 'content-type': 'text/html' },
+        },
+      );
+    const blocked = await call('responses', {
+      model: byog('bob-fast'),
+      input: 'hi',
+    });
+    await expectRefusal(blocked.clone(), 'gateway_refused');
+    expect((await blocked.json()).error.message).toContain(
+      'before checking the API key',
+    );
+    expect(mockRejected).toEqual([]);
+
+    // Bob's own JSON 403 is a refusal of this request: its message, key kept.
+    mockUpstream = () =>
+      Response.json(
+        { error: 'forbidden', message: 'Access denied' },
+        { status: 403 },
+      );
+    const denied = await call('responses', {
+      model: byog('bob-fast'),
+      input: 'hi',
+    });
+    await expectRefusal(denied.clone(), 'gateway_refused');
+    expect((await denied.json()).error.message).toContain('Access denied');
+    expect(mockRejected).toEqual([]);
+
+    // An HTML 401 is the edge too: refused, key kept.
+    mockUpstream = () =>
+      new Response('<!DOCTYPE html><title>401 Unauthorized</title>', {
+        status: 401,
+        headers: { 'content-type': 'text/html' },
+      });
+    await expectRefusal(
+      await call('responses', { model: byog('bob-fast'), input: 'hi' }),
+      'gateway_refused',
+    );
+    expect(mockRejected).toEqual([]);
+
+    // Cloudflare's origin-error page passes through with its retryable status.
+    mockUpstream = () =>
+      new Response('<!DOCTYPE html><title>502 | Cloudflare</title>', {
+        status: 502,
+        headers: { 'content-type': 'text/html' },
+      });
+    const outage = await call('responses', {
+      model: byog('bob-fast'),
+      input: 'hi',
+    });
+    expect(outage.status).toBe(502);
+    expect(mockRejected).toEqual([]);
+    expect(mockCredits).toEqual([]);
+  });
+
+  it('refuses token counting without contacting Bob', async () => {
+    const request = new Request(
+      'https://canopy.test/api/v1/llm-proxy/anthropic/v1/messages/count_tokens',
+      {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          authorization: 'Bearer csk_session_token',
+        },
+        body: JSON.stringify({
+          model: byog('bob-premium'),
+          messages: [{ role: 'user', content: 'hi' }],
+        }),
+      },
+    );
+    const response = await messages(request, {
+      params: Promise.resolve({ path: ['v1', 'messages', 'count_tokens'] }),
+    });
+    expect(response.status).toBe(404);
+    expect((await response.json()).error.message).toContain('token counting');
+    expect(mockSent).toEqual([]);
   });
 });

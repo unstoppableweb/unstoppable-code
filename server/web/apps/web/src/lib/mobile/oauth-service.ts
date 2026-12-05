@@ -1007,14 +1007,14 @@ export async function resolveMobileOAuthStart(
       provider,
       ...safeErrorMeta(error),
     });
-    return new Response('Failed to start sign-in', { status: 502 });
+    return new Response('Failed to start login', { status: 502 });
   }
 
   const data: unknown = await res.json().catch(() => null);
   const target =
     data && typeof data === 'object' && 'url' in data ? data.url : null;
   if (typeof target !== 'string' || !isHttpsUrl(target)) {
-    return new Response('Failed to start sign-in', { status: 502 });
+    return new Response('Failed to start login', { status: 502 });
   }
 
   const headers = new Headers({
@@ -2020,7 +2020,7 @@ export async function resolveMobileAppleNative(
   // Unset `APPLE_CLIENT_ID` leaves Apple unregistered (CAN-7959): answer
   // before reading the body or spending the caller's rate limit.
   if (!isAppleSignInConfigured()) {
-    return mobileAppleNativeJsonError(404, 'Apple sign-in is not available');
+    return mobileAppleNativeJsonError(404, 'Apple login is not available');
   }
 
   const rateLimit = consumeMobileOAuthRateLimit(request);
@@ -2041,7 +2041,7 @@ export async function resolveMobileAppleNative(
   if (!body) {
     return mobileAppleNativeJsonError(
       400,
-      'Invalid mobile Apple sign-in request',
+      'Invalid mobile Apple login request',
     );
   }
 

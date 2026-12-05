@@ -51,7 +51,7 @@ export function useUsageRetryWait(retryAt: string | undefined): boolean {
 function titleForKind(kind: UsageErrorNoticeProps['info']['kind']): string {
   switch (kind) {
     case 'auth':
-      return 'Sign-in expired';
+      return 'Login expired';
     case 'network':
       return 'No connection';
     case 'service':

@@ -231,7 +231,7 @@ export function RemoteControlStandaloneChatPanel({
           data-testid="remote-control-chat-transcript"
         >
           {messages.length === 0 ? (
-            <Surface variant="group">
+            <Surface variant="subtle">
               <div className="px-4 py-3 text-s fg-secondary">
                 <RemoteControlPanelEmptyHint
                   hydrating={hydrating}

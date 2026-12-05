@@ -17,7 +17,7 @@ export function WebWorkflowsConnectionNotice({
   if (connection.state === 'closed') {
     return (
       <Notice intent="attention" data-testid="workflows-connection-closed">
-        You&apos;re signed out. Sign in again to see your runs.
+        You&apos;re signed out. Log in again to see your runs.
       </Notice>
     );
   }

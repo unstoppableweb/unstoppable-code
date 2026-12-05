@@ -54,6 +54,10 @@ import {
   waitForOrchestratorReply,
 } from '../slack-orchestrator';
 import {
+  channelOrchestratorRoute,
+  createChannelOrchestratorSession,
+} from '@/lib/messaging-channels/core/orchestrator-session';
+import {
   createDirectAgentReads,
   createDirectHostReads,
 } from '../../../tools/remote/direct-reads';
@@ -651,6 +655,7 @@ class FakeComputer implements RemoteIpcTransport {
         return this.usageReply;
       case 'desktop:session-snapshot':
         return this.snapshot(arg);
+      case 'app-advisor:messaging-turn-status':
       case 'app-advisor:slack-turn-status':
         return (
           this.slackStatuses.shift() ?? {
@@ -2381,6 +2386,16 @@ describe('direct tool paths', () => {
     await createSlackOrchestratorSession(computer).turnStatus({
       chatId: 'slack-thread-1-sender-a',
       userMessageId: 'slack-message-1',
+    });
+    // A later messaging channel's turn status by the neutral name (CAN-9004),
+    // in that channel's session only.
+    computer.profile = { firstPartyClient: 'telegram' };
+    await createChannelOrchestratorSession(
+      computer,
+      channelOrchestratorRoute('telegram'),
+    ).turnStatus({
+      chatId: 'telegram-chat-1-sender-a',
+      userMessageId: 'telegram-message-1',
     });
     computer.profile = {};
 

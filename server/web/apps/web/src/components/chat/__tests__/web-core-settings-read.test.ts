@@ -37,7 +37,12 @@ jest.mock('@/lib/capabilities/workspace-default-unavailability', () => ({
 /** The REST routes the dialog calls, by path; the flag-on path calls none. */
 const routeCalls: string[] = [];
 jest.mock('@/lib/backend-api/base', () => ({
-  fetchBackendUrl: (path: string): Promise<Response> => {
+  fetchBackendUrl: (path: string, init?: RequestInit): Promise<Response> => {
+    // The MCP page's defaults write (CAN-6924): recorded, and answered saved.
+    if (init?.method === 'PATCH') {
+      routeCalls.push(`PATCH ${path}`);
+      return Promise.resolve(Response.json({ workspace: {} }));
+    }
     routeCalls.push(path);
     return callSettingsRoute(path);
   },
@@ -46,9 +51,15 @@ jest.mock('@/lib/backend-api/base', () => ({
 import { CanonicalCoreError } from '../../../../../../packages/core-client/src/__tests__/fixtures/canonical-core';
 import { FakeLeaseCore } from '../../../../../../packages/core-client/src/__tests__/fixtures/lease-core';
 import { createHttpTestServer } from '../../../../../../packages/core-transport/src/__tests__/fixtures/http-pair';
-import { CoreWorkspaceGetResultSchema } from '@canopy/protocol/canopy-core';
+import {
+  CORE_GUARDED_SETTINGS_INSTRUCTION_DEFINITIONS,
+  CoreWorkspaceGetResultSchema,
+} from '@canopy/protocol/canopy-core';
 import { GET as settingsRoute } from '@/app/api/cloud/workspaces/[workspaceId]/settings/route';
-import { CloudNotFoundError } from '@/lib/cloud/cloud-errors';
+import {
+  CloudNotFoundError,
+  CloudWorkspaceDefaultsConflictError,
+} from '@/lib/cloud/cloud-errors';
 import type { CloudWorkspaceListing } from '@/lib/cloud/read-responses/workspaces';
 import { WebCoreError } from '@/lib/web-core/operations';
 import {
@@ -57,10 +68,19 @@ import {
 } from '@/lib/web-core/workspaces';
 import { webCoreTestSession } from '@/lib/web-core/__tests__/outcome';
 import {
+  DEFAULT_DEPS,
+  updateWebCorePlugins,
+  type WebCoreWorkspaceCommandDeps,
+} from '@/lib/web-core/workspace-commands';
+import {
   createWebCoreConnection,
   type WebCoreConnection,
 } from '@/lib/web-core-client/web-core-connection';
-import { fetchCloudWorkspaceDefaults } from '@/lib/cloud-client/cloud-workspace-defaults';
+import {
+  disableMcpServerInCloudWorkspace,
+  enableMcpServerInCloudWorkspace,
+  fetchCloudWorkspaceDefaults,
+} from '@/lib/cloud-client/cloud-workspace-defaults';
 import { readCloudWorkspaceSettings } from '@/lib/cloud-client/cloud-workspace-settings';
 import { fetchWorkspaceSettings } from '../CloudWorkspaceSettingsDialog';
 import { resolveWorkspaceStarterPrompts } from '../workspace-starter-prompts';
@@ -103,6 +123,9 @@ const listing: CloudWorkspaceListing = {
 };
 const reads: WebCoreWorkspaceReads = {
   readListing: async () => listing,
+  readWorkspace: async (_user, workspaceId) =>
+    listing.workspaces.find(({ externalId }) => externalId === workspaceId) ??
+    null,
   listWorkspaces: async () => listing.workspaces,
   getWorktree: () => Promise.reject(new Error('Not read here.')),
 };
@@ -160,6 +183,8 @@ const SETTINGS: Record<string, unknown> = {
     },
   },
 };
+/** What the settings service holds now: a copy of {@link SETTINGS} per test. */
+let stored: Record<string, Record<string, unknown>> = {};
 const UNAVAILABLE = [
   {
     kind: 'skill',
@@ -185,6 +210,49 @@ function callSettingsRoute(path: string): Promise<Response> {
 const session = webCoreTestSession(7);
 /** The projects `core.workspace.get` was asked for. */
 const coreGets: string[] = [];
+const PLUGINS_UPDATE =
+  CORE_GUARDED_SETTINGS_INSTRUCTION_DEFINITIONS[
+    'core.workspace.plugins.update'
+  ];
+/** The defaults revisions `core.workspace.plugins.update` saved against. */
+const pluginSaves: (number | undefined)[] = [];
+/** Concurrent writes still to land first, each moving the stored revision. */
+let concurrentWrites = 0;
+/** The real command, with the settings service's compare and set faked. */
+const pluginDeps: WebCoreWorkspaceCommandDeps = {
+  ...DEFAULT_DEPS,
+  updateWorkspace: async (_user, workspaceId, patch, _expected, expected) => {
+    pluginSaves.push(expected);
+    const settings = stored[workspaceId];
+    if (settings === undefined)
+      throw new CloudNotFoundError('workspace not found');
+    if (concurrentWrites > 0) {
+      concurrentWrites -= 1;
+      settings.defaultPluginSelectionsRevision =
+        Number(settings.defaultPluginSelectionsRevision) + 1;
+    }
+    if (
+      expected === undefined ||
+      expected !== settings.defaultPluginSelectionsRevision
+    )
+      throw new CloudWorkspaceDefaultsConflictError(
+        'workspace_defaults_changed',
+      );
+    settings.defaultPluginSelections = patch.defaultPluginSelections;
+    settings.defaultPluginSelectionsRevision = expected + 1;
+    return { settings };
+  },
+  withIdempotency: (async (
+    _session: unknown,
+    operation: { readonly result: { parse: (value: unknown) => unknown } },
+    _key: unknown,
+    _params: unknown,
+    run: () => Promise<unknown>,
+  ) =>
+    operation.result.parse(
+      await run(),
+    )) as WebCoreWorkspaceCommandDeps['withIdempotency'],
+};
 const owners: WebCoreConnection[] = [];
 
 /** The real browser connection to a test core serving the web core's get. */
@@ -207,6 +275,23 @@ async function open({ revision = true } = {}): Promise<WebCoreConnection> {
             throw error;
           }
         },
+        'core.workspace.plugins.update': async (
+          params: Record<string, unknown>,
+        ) => {
+          try {
+            return PLUGINS_UPDATE.result.parse(
+              await updateWebCorePlugins(
+                session,
+                PLUGINS_UPDATE.params.parse(params),
+                pluginDeps,
+              ),
+            );
+          } catch (error) {
+            if (error instanceof WebCoreError)
+              throw new CanonicalCoreError(error.payload);
+            throw error;
+          }
+        },
       },
       initialize: {
         capabilities: {
@@ -215,6 +300,7 @@ async function open({ revision = true } = {}): Promise<WebCoreConnection> {
             'core.client.lease.renew',
             'core.client.lease.release',
             'core.workspace.get',
+            'core.workspace.plugins.update',
           ],
           events: [],
           streams: [],
@@ -268,8 +354,11 @@ async function restBody(workspaceId: string): Promise<Record<string, unknown>> {
 beforeEach(() => {
   routeCalls.length = 0;
   coreGets.length = 0;
+  pluginSaves.length = 0;
+  concurrentWrites = 0;
+  stored = structuredClone(SETTINGS) as typeof stored;
   mockSettings.mockReset().mockImplementation(async (_userId, workspaceId) => {
-    const settings = SETTINGS[String(workspaceId)];
+    const settings = stored[String(workspaceId)];
     if (settings === undefined)
       throw new CloudNotFoundError('workspace not found');
     return settings;
@@ -439,6 +528,46 @@ describe("New Task's project settings reads over the web core (CAN-6093)", () =>
       `/cloud/workspaces/${COWORK}/settings`,
       `/cloud/workspaces/${COWORK}/settings`,
     ]);
+    expect(coreGets).toEqual([]);
+  });
+});
+
+describe("The MCP page's project defaults over the web core (CAN-6924)", () => {
+  const LINEAR = { serverId: 'linear', configId: 'config-1' };
+  const mcpRefs = (): unknown =>
+    (stored[COWORK]?.defaultPluginSelections as { mcpServerRefs?: unknown })
+      ?.mcpServerRefs;
+
+  it('adds and removes a server over core.workspace.plugins.update against the revision it read, with no route called', async () => {
+    const owner = await open();
+    await enableMcpServerInCloudWorkspace(COWORK, LINEAR, [], owner);
+    expect(JSON.stringify(mcpRefs())).toContain('linear');
+    await disableMcpServerInCloudWorkspace(COWORK, LINEAR, owner);
+    expect(JSON.stringify(mcpRefs())).not.toContain('linear');
+    expect(pluginSaves).toEqual([3, 4]);
+    expect(coreGets).toEqual([COWORK, COWORK]);
+    expect(routeCalls).toEqual([]);
+  });
+
+  it('reads a defaults change it lost to again and retries the write once, over the web core', async () => {
+    const owner = await open();
+    concurrentWrites = 1;
+    await enableMcpServerInCloudWorkspace(COWORK, LINEAR, [], owner);
+    expect(pluginSaves).toEqual([3, 4]);
+    expect(coreGets).toEqual([COWORK, COWORK]);
+    expect(JSON.stringify(mcpRefs())).toContain('linear');
+    expect(routeCalls).toEqual([]);
+  });
+
+  it('keeps the REST read and PATCH without a connection, or with one no longer online', async () => {
+    await enableMcpServerInCloudWorkspace(COWORK, LINEAR, [], null);
+    const closed = await open();
+    await closed.close();
+    await enableMcpServerInCloudWorkspace(COWORK, LINEAR, [], closed);
+    const settings = `/cloud/workspaces/${COWORK}/settings`;
+    const patch = `PATCH /cloud/workspaces/${COWORK}`;
+    expect(routeCalls).toEqual([settings, patch, settings, patch]);
+    expect(pluginSaves).toEqual([]);
     expect(coreGets).toEqual([]);
   });
 });

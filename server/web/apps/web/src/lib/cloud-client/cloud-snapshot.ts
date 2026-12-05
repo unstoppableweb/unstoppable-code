@@ -2010,7 +2010,8 @@ export function buildCloudShellState(
     // yet) has no summary to read one from, and the composer would render with
     // no model chip on the exact first run. The catalog comes from
     // `/api/cloud/models`, which bootstrap fetches independently of workspaces,
-    // so it is available even when `workspaces` is empty.
+    // so it is available even when `workspaces` is empty. The app rail passes
+    // an empty catalog: none of its readers shows a model (CAN-6924).
     availableModels: [...modelCatalog],
     providerAvailability: providerAvailabilityOf(modelCatalog),
   };

@@ -1,9 +1,9 @@
 // ---------------------------------------------------------------------------
 // What the Slack reply worker (CAN-7608) posts, and how it reads in Slack.
 //
-// - Only the final answer of a completed turn: the last assistant message
-//   with text. Earlier narration, tool calls, tool output and thinking are
-//   never posted.
+// - Only the final answer of a completed turn, read by the channel core
+//   (`messaging-channels/core/turn-reading.ts`, CAN-9003), which also reads
+//   the task handoff, the armed watcher and the markers below.
 // - Model text is converted from Markdown to Slack's `mrkdwn` by a small
 //   hand-written converter. Every text token is escaped, and the only control
 //   sequences in the output are the ones built here, so model output can
@@ -13,56 +13,38 @@
 //   rescans the rest of its line, so a line costs at most quadratic time in
 //   its length. Its input is cut to the budget first, so a long message
 //   can't stall the handler.
-// - A best-effort task handoff note from the turn's `DispatchAction` call,
-//   and whether that call armed a completion watcher, so a result follows.
-// - The no-reply marker a follow-up's turn may answer with (CAN-7832).
+// - The handoff's task title, escaped for Slack, and the status line as
+//   Slack text.
+// - The no-reply marker a follow-up's turn may answer with (CAN-7832), and
+//   the status markers a watcher-started update turn leads with (slack work
+//   tracking). A leading marker never reaches Slack raw from any path.
 //
 // Pure: no I/O, never throws.
 // ---------------------------------------------------------------------------
 
 import 'server-only';
+import type { BrandCore } from '@canopy/protocol/brand';
+import type { RemoteControlChatMessage } from '@canopy/protocol/remote-control/shell';
 import {
-  buildInjectedToolNamesForBrand,
-  type BrandCore,
-} from '@canopy/protocol/brand';
-import { SLACK_NO_REPLY_MARKER } from '@canopy/protocol/remote-control/channels';
-import type {
-  RemoteControlChatMessage,
-  RemoteControlChatPart,
-} from '@canopy/protocol/remote-control/shell';
+  CHANNEL_HANDOFF_TITLE_MAX,
+  dispatchActionToolNames,
+  findTaskHandoff as findChannelTaskHandoff,
+  isNoReplyAnswer,
+  parseChannelUpdateAnswer,
+  plainAnswer,
+  type ChannelStatusKind,
+  type ChannelUpdateAnswer,
+} from '@/lib/messaging-channels/core/turn-reading';
 import { escapeSlackText } from './dispatch-copy';
 
 /** The body's cap; the mention and notes stay under 500 more (Slack: 4,000). */
 export const SLACK_REPLY_BODY_MAX = 3_500;
 /** The longest task title the handoff note shows. */
-export const SLACK_REPLY_HANDOFF_TITLE_MAX = 120;
+export const SLACK_REPLY_HANDOFF_TITLE_MAX = CHANNEL_HANDOFF_TITLE_MAX;
 /** How many times the source budget shrinks before the token fallback. */
 const SHRINK_ROUNDS = 3;
 /** Emphasis nesting the converter follows; deeper markers stay as text. */
 const MAX_INLINE_DEPTH = 3;
-
-// ---------------------------------------------------------------------------
-// The final answer
-// ---------------------------------------------------------------------------
-
-/**
- * The turn's final answer: the last assistant message whose status isn't
- * `cancelled` and whose text is non-empty after trimming, or null.
- */
-export function finalAnswerText(
-  reply: readonly RemoteControlChatMessage[],
-): string | null {
-  for (let index = reply.length - 1; index >= 0; index -= 1) {
-    const message = reply[index];
-    if (message === undefined) continue;
-    if (message.role !== 'assistant' || message.status === 'cancelled') {
-      continue;
-    }
-    const text = message.text.trim();
-    if (text !== '') return text;
-  }
-  return null;
-}
 
 // ---------------------------------------------------------------------------
 // Markdown to mrkdwn
@@ -484,20 +466,19 @@ export function formatSlackReplyBody(
 }
 
 // ---------------------------------------------------------------------------
-// Task handoff
+// Turn reading: the channel core's, with the handoff title escaped for Slack
 // ---------------------------------------------------------------------------
+
+export {
+  finalAnswerText,
+  findArmedResultWatcher,
+} from '@/lib/messaging-channels/core/turn-reading';
 
 /** The App Advisor `DispatchAction` names a transcript may carry. */
 export function slackDispatchActionToolNames(
   brand: Pick<BrandCore, 'tools'>,
 ): ReadonlySet<string> {
-  const { appAdvisor } = buildInjectedToolNamesForBrand(brand);
-  return new Set([
-    `${appAdvisor.claudeNamespacePrefix}DispatchAction`,
-    `${appAdvisor.codexNamespacePrefix}dispatch_action`,
-    // The persisted display label, when a transcript carries it.
-    'DispatchAction',
-  ]);
+  return dispatchActionToolNames(brand);
 }
 
 export interface SlackTaskHandoff {
@@ -505,160 +486,17 @@ export interface SlackTaskHandoff {
   readonly title: string | null;
 }
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-
-function jsonRecord(value: unknown): Record<string, unknown> | null {
-  if (isRecord(value)) return value;
-  if (typeof value !== 'string') return null;
-  try {
-    const parsed: unknown = JSON.parse(value);
-    return isRecord(parsed) ? parsed : null;
-  } catch {
-    return null;
-  }
-}
-
-/** A successful call's receipt, or null when the result reads otherwise. */
-function receiptOf(result: unknown): Record<string, unknown> | null {
-  if (!isRecord(result) || result.isError === true) return null;
-  const output = jsonRecord(result.output);
-  if (output === null || output.ok !== true) return null;
-  return isRecord(output.result) ? output.result : null;
-}
-
-function createdTask(result: unknown): boolean {
-  return receiptOf(result)?.taskCreated === true;
-}
-
-function cutTitle(title: string): string {
-  const points = Array.from(title.replace(/\s+/g, ' ').trim());
-  const cut =
-    points.length > SLACK_REPLY_HANDOFF_TITLE_MAX
-      ? `${points
-          .slice(0, SLACK_REPLY_HANDOFF_TITLE_MAX - 1)
-          .join('')
-          .trimEnd()}…`
-      : points.join('');
-  return escapeSlackText(cut);
-}
-
-interface DispatchCall {
-  readonly action: Record<string, unknown>;
-  readonly result: unknown;
-}
-
 /**
- * The turn's `DispatchAction` calls in order, each with its result: inline,
- * or the `tool_result` paired by `toolUseId`. A call whose input can't be
- * read is skipped.
- */
-function dispatchCalls(
-  reply: readonly RemoteControlChatMessage[],
-  toolNames: ReadonlySet<string>,
-): DispatchCall[] {
-  const calls: DispatchCall[] = [];
-  for (const message of reply) {
-    if (message.role !== 'assistant') continue;
-    const parts: readonly RemoteControlChatPart[] = message.parts ?? [];
-    for (const part of parts) {
-      if (part.kind !== 'tool_use' || !isRecord(part.data)) continue;
-      const data = part.data;
-      if (typeof data.toolName !== 'string' || !toolNames.has(data.toolName)) {
-        continue;
-      }
-      const action = jsonRecord(data.input)?.action;
-      if (!isRecord(action)) continue;
-      let result: unknown = data.result;
-      if (result === undefined && typeof data.toolUseId === 'string') {
-        const id = data.toolUseId;
-        result = reply
-          .flatMap((candidate) => candidate.parts ?? [])
-          .find(
-            (candidate) =>
-              candidate.kind === 'tool_result' &&
-              isRecord(candidate.data) &&
-              candidate.data.toolUseId === id,
-          )?.data;
-      }
-      calls.push({ action, result });
-    }
-  }
-  return calls;
-}
-
-/**
- * The last task the turn started with `DispatchAction`, or null. Total: any
- * shape it can't read (truncated input, an externalized or failed result)
- * adds nothing.
+ * The last task the turn started with `DispatchAction`, or null, its title
+ * escaped for Slack (see the core's `findTaskHandoff`).
  */
 export function findTaskHandoff(
   reply: readonly RemoteControlChatMessage[],
   toolNames: ReadonlySet<string>,
 ): SlackTaskHandoff | null {
-  let found: SlackTaskHandoff | null = null;
-  for (const { action, result } of dispatchCalls(reply, toolNames)) {
-    if (action.type !== 'projects.create_task' || !createdTask(result)) {
-      continue;
-    }
-    const title =
-      typeof action.title === 'string' && action.title.trim() !== ''
-        ? cutTitle(action.title)
-        : null;
-    found = { title };
-  }
-  return found;
-}
-
-/** The project and bot actions whose inline watchers notify the caller. */
-const WATCHED_SEND_ACTIONS: ReadonlySet<string> = new Set([
-  'projects.create_task',
-  'projects.create_task_chat',
-  'projects.send_message',
-  'bots.create_task',
-  'bots.create_task_chat',
-  'bots.send_message',
-]);
-
-/**
- * Whether a receipt lists a watcher this call created. A `deduplicated` one
- * already belongs to an earlier send, whose row expects its result.
- */
-function createdWatcher(receipts: unknown): boolean {
-  return (
-    Array.isArray(receipts) &&
-    receipts.some(
-      (receipt) => isRecord(receipt) && receipt.disposition === 'created',
-    )
-  );
-}
-
-function hasWatcherReceipt(receipt: Record<string, unknown> | null): boolean {
-  if (receipt === null) return false;
-  if (createdWatcher(receipt.watcherReceipts)) return true;
-  const input = receipt.input;
-  return isRecord(input) && createdWatcher(input.watcherReceipts);
-}
-
-/**
- * Whether the turn armed a completion watcher on work it started or sent
- * with `DispatchAction`, and the call succeeded: the computer will bring the
- * result back to this tab in a later turn. Only the inline `watchers` of a
- * project or bot send count, read from the receipt's `watcherReceipts` with
- * disposition `created`, so a failed call, a watcher only asked for, or one
- * an earlier send already holds never counts.
- */
-export function findArmedResultWatcher(
-  reply: readonly RemoteControlChatMessage[],
-  toolNames: ReadonlySet<string>,
-): boolean {
-  return dispatchCalls(reply, toolNames).some(
-    ({ action, result }) =>
-      typeof action.type === 'string' &&
-      WATCHED_SEND_ACTIONS.has(action.type) &&
-      hasWatcherReceipt(receiptOf(result)),
-  );
+  const found = findChannelTaskHandoff(reply, toolNames);
+  if (found === null) return null;
+  return { title: found.title === null ? null : escapeSlackText(found.title) };
 }
 
 /**
@@ -667,10 +505,39 @@ export function findArmedResultWatcher(
  * inside a longer answer doesn't count.
  */
 export function isSlackNoReplyAnswer(answer: string): boolean {
-  const trimmed = answer.trim();
-  const unquoted =
-    trimmed.length >= 2 && trimmed.startsWith('`') && trimmed.endsWith('`')
-      ? trimmed.slice(1, -1).trim()
-      : trimmed;
-  return unquoted === SLACK_NO_REPLY_MARKER;
+  return isNoReplyAnswer(answer);
+}
+
+/** The longest status line the card shows. */
+export const SLACK_STATUS_LINE_MAX = 200;
+
+export type SlackStatusKind = ChannelStatusKind;
+export type SlackUpdateAnswer = ChannelUpdateAnswer;
+
+/**
+ * Reads a Slack answer's leading status marker (slack work tracking); see
+ * the core's `parseChannelUpdateAnswer`.
+ */
+export function parseSlackUpdateAnswer(answer: string): SlackUpdateAnswer {
+  return parseChannelUpdateAnswer(answer);
+}
+
+/**
+ * What a plain reply path (a follow-up reply, a legacy result) posts from an
+ * answer: the body, or the status line when there is no body, with any
+ * leading marker stripped. Null means post nothing.
+ */
+export function plainSlackAnswer(answer: string): string | null {
+  return plainAnswer(answer);
+}
+
+/**
+ * A status line as Slack text: one line, escaped and converted like any
+ * model text, at most `SLACK_STATUS_LINE_MAX` characters.
+ */
+export function formatSlackStatusLine(line: string): string {
+  return formatSlackReplyBody(
+    line.replace(/\s*\n\s*/g, ' '),
+    SLACK_STATUS_LINE_MAX,
+  ).body.replace(/\n+/g, ' ');
 }

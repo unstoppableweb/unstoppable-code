@@ -158,7 +158,7 @@ export function interruptedWorkReasonSummary(
   if (cause === 'app_shutdown') {
     return `${appDisplayName} closed before ${subject} finished.`;
   }
-  if (cause === 'sign_in') return `A sign-in problem stopped ${subject}.`;
+  if (cause === 'sign_in') return `A login problem stopped ${subject}.`;
   const providers = new Set(sessions.map((session) => session.provider));
   const [provider] = Array.from(providers);
   return providers.size === 1 && provider && provider !== 'unknown'

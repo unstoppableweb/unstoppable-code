@@ -25,7 +25,7 @@ const NO_ROWS: CuratedPipelineSummary[] = [];
 
 /** What a visitor without an account sees when they open a template. */
 export const CURATED_PIPELINE_SIGN_IN_PROMPT = {
-  title: 'Sign in to open this workflow',
+  title: 'Log in to open this workflow',
   body: 'Viewing and adding curated workflows needs an account.',
 } as const;
 

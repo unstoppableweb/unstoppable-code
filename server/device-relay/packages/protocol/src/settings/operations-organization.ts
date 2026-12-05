@@ -1,5 +1,6 @@
 import {
   gatewayDisplayNameSchema,
+  gatewayKindSchema,
   gatewayModelSchema,
   aiGatewayConnectSchema,
 } from '../model-gateway';
@@ -145,8 +146,11 @@ import {
   StoredProjectRecommendedConnectorSetupSchema,
 } from '../canopy-core/core/catalog/capability-setup';
 import {
+  CatalogOrganizationRecommendedConnectorsListResultSchema,
   CatalogRecommendedConnectorCandidatesParamsSchema,
   CatalogRecommendedConnectorCandidatesResultSchema,
+  CatalogRecommendedConnectorProjectsUpdateParamsSchema,
+  CatalogRecommendedConnectorProjectsUpdateResultSchema,
   RECOMMENDED_CONNECTOR_CANDIDATES_PAGE_LIMIT,
 } from '../canopy-core/core/catalog/recommended-connectors';
 import {
@@ -246,6 +250,13 @@ function memoryExplorerPath(organizationId: string, suffix: string): string {
  */
 function organizationProjectDefaultsPath(organizationId: string): string {
   return `/api/v1/settings/organization/${settingsPathSegment(organizationId)}/project-defaults`;
+}
+
+function organizationRecommendedConnectorsPath(
+  organizationId: string,
+  suffix = '',
+): string {
+  return `/api/v1/settings/organization/${settingsPathSegment(organizationId)}/recommended-connectors${suffix}`;
 }
 
 /**
@@ -443,6 +454,7 @@ const policiesUpdateFields = {
   modelGatewayDisplayName: gatewayDisplayNameSchema.optional(),
   expectedModelGatewayRevision: z.string().max(128).optional(),
   modelGatewayBaseUrl: z.string().max(2048).nullable().optional(),
+  modelGatewayKind: gatewayKindSchema.nullable().optional(),
   modelGatewayModels: z.array(modelGatewayModelInputSchema).max(100).optional(),
   modelGatewayEnforced: z.boolean().optional(),
   modelGatewayPromptCachePassthrough: z.boolean().optional(),
@@ -1580,6 +1592,63 @@ export const ORGANIZATION_SETTINGS_OPERATIONS = {
           ),
         ),
     }),
+  /**
+   * Every recommended connector across the organization and its active,
+   * organization-visible projects (owners and admins). The result is
+   * `core.catalog.recommendedConnectors.organization.list`'s.
+   */
+  'organization.settings.recommendedConnectors': defineSettingsRead({
+    transport: 'backend',
+    input: z.strictObject({
+      ...organizationIdField,
+      cursor: z.string().min(1).max(256).optional(),
+      query: z.string().max(128).optional(),
+      serverKey:
+        CatalogRecommendedConnectorProjectsUpdateParamsSchema.shape.serverKey.optional(),
+      projectsCursor: z.string().min(1).max(256).optional(),
+    }),
+    result: CatalogOrganizationRecommendedConnectorsListResultSchema,
+    request: ({ organizationId, ...query }) =>
+      get(
+        settingsPathWithQuery(
+          organizationRecommendedConnectorsPath(organizationId),
+          query,
+        ),
+      ),
+  }),
+  /**
+   * Sets where one connector is recommended across the organization: every
+   * project or chosen ones, with per-project changes, in one transaction
+   * (`core.catalog.recommendedConnectors.projects.update`).
+   */
+  'organization.settings.recommendedConnectors.projects': defineSettingsWrite({
+    transport: 'backend',
+    maxInputBytes: 256 * 1024,
+    input: z.strictObject({
+      ...organizationIdField,
+      serverKey:
+        CatalogRecommendedConnectorProjectsUpdateParamsSchema.shape.serverKey,
+      everyProject: z.boolean(),
+      expectedEveryProject: z.boolean(),
+      changes:
+        CatalogRecommendedConnectorProjectsUpdateParamsSchema.shape.changes,
+      applyEveryVisibleProject: z.boolean().optional(),
+      removeEverywhere: z.boolean().optional(),
+      expectedAffectedProjectsFingerprint: z
+        .string()
+        .min(1)
+        .max(128)
+        .optional(),
+      expectedVisibleProjectsFingerprint: z.string().min(1).max(128).optional(),
+      ...idempotencyKeyField,
+    }),
+    result: CatalogRecommendedConnectorProjectsUpdateResultSchema,
+    request: ({ organizationId, ...body }) => ({
+      method: 'POST',
+      path: organizationRecommendedConnectorsPath(organizationId, '/projects'),
+      body,
+    }),
+  }),
   /* Organization transcripts (owners only) ------------------------------ */
   'organization.transcripts.sessions': defineSettingsRead({
     transport: 'backend',

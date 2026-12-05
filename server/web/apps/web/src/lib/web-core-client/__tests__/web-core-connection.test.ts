@@ -589,11 +589,12 @@ describe('browser web core connection (CAN-6091)', () => {
     await stream.close();
   });
 
-  it('asks for live reply revision 2 only when the web core advertises it (CAN-6116)', async () => {
+  it('asks for the highest live reply revision both it and the web core read (CAN-6116, CAN-6924)', async () => {
     const scope = { workspaceId: 'ws-1', worktreeId: 'task-1', chatId: 'c-1' };
     for (const [schemaRevisions, expected] of [
       [undefined, { scope }],
       [{ 'core.chat.live.events': 2 }, { scope, revision: 2 }],
+      [{ 'core.chat.live.events': 3 }, { scope, revision: 3 }],
     ] as const) {
       const opens: Record<string, unknown>[] = [];
       const owner = harness({
@@ -1040,7 +1041,7 @@ describe('browser web core connection (CAN-6091)', () => {
     const signedOut = createWebCoreConnection({
       fetch: async () =>
         Response.json(
-          { error: { kind: 'unauthenticated', message: 'Sign in.' } },
+          { error: { kind: 'unauthenticated', message: 'Log in.' } },
           { status: 401 },
         ),
     });

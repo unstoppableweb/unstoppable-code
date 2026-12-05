@@ -426,7 +426,7 @@ function McpPanelConnect({
               className="text-xs fg-secondary"
               data-testid="remote-control-mcp-panel-desktop-setup"
             >
-              Enter an access token, or finish setup in the desktop app to sign
+              Enter an access token, or finish setup in the desktop app to log
               in with your own OAuth app.
             </p>
           ) : undefined

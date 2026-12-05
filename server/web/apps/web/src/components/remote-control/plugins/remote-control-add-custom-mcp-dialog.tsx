@@ -60,7 +60,7 @@ const CLIENT_REGISTRATION_UNAVAILABLE_CODES: ReadonlySet<string | null> =
  */
 const REGISTRATION_REFUSED_FAILURE: SubmitFailure = {
   intent: 'attention',
-  title: 'This server only lets approved apps sign in.',
+  title: 'This server only lets approved apps log in.',
   message: 'Connect with an access token instead.',
 };
 
@@ -346,7 +346,7 @@ export function RemoteControlAddCustomMcpDialog({
           <CustomMcpField
             id="remote-control-add-custom-mcp-token"
             label="Access token"
-            hint="Optional. Leave it empty to sign in through the server instead."
+            hint="Optional. Leave it empty to log in through the server instead."
           >
             {(describedBy) => (
               <TextInput

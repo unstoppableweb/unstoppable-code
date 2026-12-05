@@ -22,7 +22,7 @@ export interface SupportCategory {
 export const SUPPORT_CATEGORIES: Readonly<Record<string, SupportCategory>> = {
   'accounts-and-billing': {
     title: 'Accounts and billing',
-    description: 'Sign in, AI credits, and usage limits.',
+    description: 'Log in, AI credits, and usage limits.',
   },
   'agents-and-models': {
     title: 'Agents and models',
@@ -30,7 +30,7 @@ export const SUPPORT_CATEGORIES: Readonly<Record<string, SupportCategory>> = {
   },
   'getting-started': {
     title: 'Getting started',
-    description: 'Install the app, sign in, and set up your first project.',
+    description: 'Install the app, log in, and set up your first project.',
   },
   'planning-and-review': {
     title: 'Planning and review',

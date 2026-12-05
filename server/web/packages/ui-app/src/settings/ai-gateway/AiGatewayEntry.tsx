@@ -15,7 +15,8 @@ import {
 import { Network } from '@canopy/ui-shared/icons/AppIcons';
 import { REPLAY_MASK_CLASS } from '@canopy/ui-shared/lib/replay-privacy';
 import {
-  matchAiGatewayPreset,
+  resolveAiGatewayPreset,
+  type AiGatewayKind,
   type AiGatewayPresetId,
 } from '@canopy/protocol/model-gateway/presets';
 import {
@@ -23,7 +24,7 @@ import {
   type ProviderChoicePresentation,
 } from '../../providers';
 import { SettingsHostProvider, type SettingsUiHost } from '../host';
-import { AiGatewaySetup } from './AiGatewaySetup';
+import { AiGatewaySetup, type AiGatewaySetupProps } from './AiGatewaySetup';
 import {
   personalGatewayEditorConfig,
   usePersonalAiGatewayAdapter,
@@ -41,6 +42,8 @@ export interface AiGatewaySummary {
   readonly organizationId: string;
   readonly name: string;
   readonly baseUrl: string;
+  /** The preset a custom URL belongs to, for its mark. */
+  readonly gatewayKind?: AiGatewayKind | null;
   readonly modelCount: number;
 }
 
@@ -56,8 +59,12 @@ export interface AiGatewayEntry {
 }
 
 /** The gateway's mark: its preset's logo, or a network glyph. */
-export function gatewayIcon(baseUrl: string | undefined): JSX.Element {
-  const preset = baseUrl === undefined ? null : matchAiGatewayPreset(baseUrl);
+export function gatewayIcon(
+  baseUrl: string | undefined,
+  gatewayKind?: AiGatewayKind | null,
+): JSX.Element {
+  const preset =
+    baseUrl === undefined ? null : resolveAiGatewayPreset(baseUrl, gatewayKind);
   return preset ? (
     <ModelProviderIcon
       provider={preset.id}
@@ -89,7 +96,7 @@ export function aiGatewayPresentation(
     };
   }
   return {
-    icon: gatewayIcon(summary.baseUrl),
+    icon: gatewayIcon(summary.baseUrl, summary.gatewayKind),
     name: <span className={REPLAY_MASK_CLASS}>{summary.name}</span>,
     description: ready
       ? 'Connected with an API key'
@@ -119,7 +126,7 @@ export function ConfiguredAiGatewayRow({
   return (
     <ProviderSourceRow
       dataTestId={testIdPrefix}
-      icon={gatewayIcon(summary.baseUrl)}
+      icon={gatewayIcon(summary.baseUrl, summary.gatewayKind)}
       name={<span className={REPLAY_MASK_CLASS}>{summary.name}</span>}
       {...(keyReady === null
         ? {}
@@ -166,6 +173,8 @@ export interface AiGatewaySetupDialogProps {
   readonly initialPresetId?: AiGatewayPresetId;
   readonly onClose: () => void;
   readonly onSaved: (config: AiGatewayEditorConfig) => void;
+  /** See `AiGatewaySetupProps.onPendingSaveChange`. */
+  readonly onPendingSaveChange?: AiGatewaySetupProps['onPendingSaveChange'];
   /** Test ids start with it, such as `first-run-ai-gateway`. */
   readonly testIdPrefix: string;
 }
@@ -175,10 +184,15 @@ function AiGatewaySetupDialogBody({
   organizationId,
   initialPresetId,
   onSaved,
+  onPendingSaveChange,
   testIdPrefix,
 }: Pick<
   AiGatewaySetupDialogProps,
-  'client' | 'organizationId' | 'initialPresetId' | 'onSaved'
+  | 'client'
+  | 'organizationId'
+  | 'initialPresetId'
+  | 'onSaved'
+  | 'onPendingSaveChange'
 > & { readonly testIdPrefix: string }): JSX.Element {
   const adapter = usePersonalAiGatewayAdapter(client, organizationId);
   const [current, setCurrent] = useState<
@@ -196,7 +210,7 @@ function AiGatewaySetupDialogBody({
     let cancelled = false;
     setCurrent({ status: 'loading' });
     void client.read('account.settings.ai-gateway.read', {}).then(
-      ({ gateway, useInCloudChats }) => {
+      ({ gateway, useInCloudChats, gatewayKind }) => {
         if (cancelled) return;
         // A promotion since the account read: reload rather than save here.
         if (gateway && gateway.organizationId !== organizationId) {
@@ -205,7 +219,11 @@ function AiGatewaySetupDialogBody({
         }
         setCurrent({
           status: 'ready',
-          config: personalGatewayEditorConfig(gateway, useInCloudChats),
+          config: personalGatewayEditorConfig(
+            gateway,
+            useInCloudChats,
+            gatewayKind,
+          ),
         });
       },
       () => {
@@ -232,6 +250,7 @@ function AiGatewaySetupDialogBody({
       enableOnSave
       layout="dialog"
       {...(initialPresetId ? { initialPresetId } : {})}
+      {...(onPendingSaveChange ? { onPendingSaveChange } : {})}
       onSaved={onSaved}
     />
   );

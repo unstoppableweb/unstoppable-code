@@ -15,6 +15,8 @@
 //      client, its status and policy, and the computer's pairing;
 //   13. presence: `online` from relay presence. A failed or slow presence
 //      read is `online: false`, never a refusal.
+// Steps 6 to 13 are the channel core's (`messaging-channels/core/
+// link-evaluation.ts`, CAN-9003); steps 1 to 5 are Slack's own.
 //
 // Contract for CAN-7607:
 // - Call this at checkout, immediately before `openSlackOrchestratorSession`,
@@ -39,19 +41,15 @@
 // ---------------------------------------------------------------------------
 
 import 'server-only';
-import {
-  AgentConnectionStatus,
-  OAuthClientKind,
-  type Prisma,
-} from '../../../../generated/client';
-import { projectUserOrganizationContext } from '@/lib/account/user-organization-context';
-import type { BrowserFeatureFlagUser } from '@/lib/feature-flags/context';
+import type { Prisma } from '../../../../generated/client';
 import { isSlackMentionsEnabledFor } from '@/lib/feature-flags/slack-mentions';
-import { parseStoredConnectionPolicy } from '@/lib/oauth-server/connection-policy-shape';
 import {
-  fromPrismaMcpServer,
-  isConnectionEffectivelyExpired,
-} from '@/lib/oauth-server/contract';
+  evaluateChannelLink,
+  resolveLinkTarget,
+  type ChannelLinkEvaluation,
+  type ChannelLinkEvaluationDeps,
+  type ChannelLinkRefusalReason,
+} from '@/lib/messaging-channels/core/link-evaluation';
 import {
   isSlackId,
   PRISMA_SLACK_BOT_INSTALL_STORE,
@@ -77,15 +75,7 @@ export interface SlackMentionInput {
 }
 
 /** Steps 6 to 12: why an active link can't carry a mention. */
-export type SlackLinkRefusalReason =
-  | 'not_enabled'
-  | 'account_inactive'
-  | 'connection_invalid'
-  | 'client_disabled'
-  | 'connection_paused'
-  | 'connection_revoked'
-  | 'connection_expired'
-  | 'desktop_unpaired';
+export type SlackLinkRefusalReason = ChannelLinkRefusalReason;
 
 export type SlackMentionRefusalReason =
   | 'slack_unavailable'
@@ -189,57 +179,19 @@ export type SlackLinkForEvaluation = Prisma.SlackAccountLinkGetPayload<{
   select: typeof SLACK_LINK_EVALUATION_SELECT;
 }>;
 
-export type SlackLinkEvaluation =
-  | {
-      readonly ok: true;
-      readonly desktop: {
-        readonly remoteId: string;
-        readonly relayDeviceId: string;
-        readonly storedName: string | null;
-      };
-    }
-  | { readonly ok: false; readonly reason: SlackLinkRefusalReason };
+export type SlackLinkEvaluation = ChannelLinkEvaluation;
 
-export interface SlackLinkEvaluationDeps {
-  readonly isGateOnFor: (
-    user: BrowserFeatureFlagUser & { readonly isAnonymous: boolean },
-  ) => Promise<boolean>;
-}
+export type SlackLinkEvaluationDeps = ChannelLinkEvaluationDeps;
 
 const DEFAULT_EVALUATION_DEPS: SlackLinkEvaluationDeps = {
   isGateOnFor: isSlackMentionsEnabledFor,
 };
 
-function flagUserOf(
-  user: SlackLinkForEvaluation['user'],
-): BrowserFeatureFlagUser & { readonly isAnonymous: boolean } {
-  return {
-    id: user.id,
-    externalId: user.externalId,
-    email: user.email,
-    name: user.name,
-    role: user.role,
-    isAnonymous: user.isAnonymous,
-    ...projectUserOrganizationContext(user),
-  };
-}
-
-function policySelectsRemote(
-  link: SlackLinkForEvaluation,
-  remoteId: string,
-): boolean {
-  const connection = link.agentConnection;
-  const server = fromPrismaMcpServer(connection.server);
-  if (server !== 'tasks') return false;
-  const parsed = parseStoredConnectionPolicy(connection.policy, server);
-  if (!parsed.ok) return false;
-  const connected = parsed.value.hosts.connected;
-  return connected.mode === 'all' || connected.remoteIds.includes(remoteId);
-}
-
 /**
- * Steps 6 to 12 over one loaded link. The settings read calls this for each
- * link, so the panel and the resolver always agree about a link's state.
+ * Steps 6 to 12 over one loaded link, run by the channel core
+ * (`evaluateChannelLink`) for the Slack first-party client. The settings read
+ * calls this for each link, so the panel and the resolver always agree about
+ * a link's state.
  */
 export async function evaluateSlackLink(
   link: SlackLinkForEvaluation,
@@ -248,72 +200,11 @@ export async function evaluateSlackLink(
     readonly deps?: SlackLinkEvaluationDeps;
   } = {},
 ): Promise<SlackLinkEvaluation> {
-  const now = options.now ?? new Date();
-  const deps = options.deps ?? DEFAULT_EVALUATION_DEPS;
-  const {
-    user,
-    agentConnection: connection,
-    agentRemoteIdentity: identity,
-  } = link;
-
-  // 6. The gate, for the link's own account.
-  if (!(await deps.isGateOnFor(flagUserOf(user)))) {
-    return { ok: false, reason: 'not_enabled' };
-  }
-  // 7. An active, personal account.
-  if (user.status !== 'ACTIVE' || user.isAnonymous || user.isServiceAccount) {
-    return { ok: false, reason: 'account_inactive' };
-  }
-  // 8. The connection and the computer both belong to the link's account.
-  if (connection.userId !== link.userId || identity.userId !== link.userId) {
-    return { ok: false, reason: 'connection_invalid' };
-  }
-  // 9. The first-party Slack client, enabled.
-  const client = connection.oauthClient;
-  if (
-    client.clientId !== SLACK_FIRST_PARTY_CLIENT_ID ||
-    client.kind !== OAuthClientKind.FIRST_PARTY
-  ) {
-    return { ok: false, reason: 'connection_invalid' };
-  }
-  if (!client.isEnabled) return { ok: false, reason: 'client_disabled' };
-  // 10. Active and not effectively expired.
-  if (
-    connection.status === AgentConnectionStatus.EXPIRED ||
-    isConnectionEffectivelyExpired(connection, now)
-  ) {
-    return { ok: false, reason: 'connection_expired' };
-  }
-  if (connection.status === AgentConnectionStatus.REVOKED) {
-    return { ok: false, reason: 'connection_revoked' };
-  }
-  if (connection.status === AgentConnectionStatus.PAUSED) {
-    return { ok: false, reason: 'connection_paused' };
-  }
-  if (connection.status !== AgentConnectionStatus.ACTIVE) {
-    return { ok: false, reason: 'connection_invalid' };
-  }
-  // 11. The policy parses and still selects the linked computer.
-  if (!policySelectsRemote(link, identity.externalId)) {
-    return { ok: false, reason: 'connection_invalid' };
-  }
-  // 12. The computer is still paired for agents.
-  if (
-    identity.hostedPairedAt === null ||
-    identity.hostedRemovalRequestedAt !== null ||
-    identity.relayDeviceId === null ||
-    identity.hostedHostPublicKey === null
-  ) {
-    return { ok: false, reason: 'desktop_unpaired' };
-  }
-  return {
-    ok: true,
-    desktop: {
-      remoteId: identity.externalId,
-      relayDeviceId: identity.relayDeviceId,
-      storedName: identity.hostedDeviceName,
-    },
-  };
+  return evaluateChannelLink(link, {
+    firstPartyClientId: SLACK_FIRST_PARTY_CLIENT_ID,
+    deps: options.deps ?? DEFAULT_EVALUATION_DEPS,
+    ...(options.now === undefined ? {} : { now: options.now }),
+  });
 }
 
 /** Whether the bot install for `(teamId, appId)` exists and is enabled. */
@@ -454,36 +345,11 @@ export async function resolveSlackMentionTarget(
   ) {
     return { ok: false, reason: 'not_installed' };
   }
-  // 6–12.
-  const evaluation = await evaluateSlackLink(link, { now, deps });
-  if (!evaluation.ok) {
-    return evaluation.reason === 'connection_paused'
-      ? {
-          ok: false,
-          reason: 'connection_paused',
-          connectionExternalId: link.agentConnection.externalId,
-        }
-      : { ok: false, reason: evaluation.reason };
-  }
-  // 13. Presence; a failed or slow read is offline, not a refusal.
-  const peers = await deps.readPresence(link.userId, timeoutMs).catch(() => []);
-  const peer = peers.find(
-    (candidate) => candidate.deviceId === evaluation.desktop.relayDeviceId,
-  );
-  return {
-    ok: true,
-    userId: link.userId,
-    linkId: link.id,
-    connection: {
-      id: link.agentConnection.id,
-      externalId: link.agentConnection.externalId,
-    },
-    desktop: {
-      remoteId: evaluation.desktop.remoteId,
-      relayDeviceId: evaluation.desktop.relayDeviceId,
-      name:
-        peer?.name ?? evaluation.desktop.storedName ?? SLACK_UNNAMED_COMPUTER,
-      online: peer !== undefined,
-    },
-  };
+  // 6–13: the channel core's link evaluation and presence read.
+  return resolveLinkTarget(link, {
+    firstPartyClientId: SLACK_FIRST_PARTY_CLIENT_ID,
+    deps,
+    now,
+    presenceTimeoutMs: timeoutMs,
+  });
 }

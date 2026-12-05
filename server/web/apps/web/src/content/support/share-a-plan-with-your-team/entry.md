@@ -18,7 +18,7 @@ Share a plan so your teammates can review it before any code is written. Agreein
 
 ## Before you start
 
-- **Sign-in required.** Shared plans are stored with your Unstoppable Code account. See [Sign in to your account](/support/accounts-and-billing/sign-in-to-your-account).
+- **Login required.** Shared plans are stored with your Unstoppable Code account. See [Log in to your account](/support/accounts-and-billing/sign-in-to-your-account).
 - You need an organization to share with. To start one and invite people, see [Invite your team](/support/accounts-and-billing/invite-your-team).
 - Have a tracked plan. See [Plan a change with Plan mode](/support/planning-and-review/plan-a-change-with-plan-mode).
 

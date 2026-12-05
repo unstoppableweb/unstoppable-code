@@ -197,7 +197,7 @@ function SlideSection({
       <div className="flex items-center gap-2 text-xs fg-secondary">
         <span>Slide {slide.number}</span>
         {slide.hidden && (
-          <Surface as="span" variant="outline" size="small">
+          <Surface as="span" variant="outline" corner="8">
             <span className="px-1.5" data-testid="pptx-slide-hidden">
               Hidden
             </span>
@@ -228,7 +228,7 @@ function SlideSection({
         </p>
       )}
       {slide.notes.length > 0 && (
-        <Surface variant="outline" size="small" data-testid="pptx-slide-notes">
+        <Surface variant="outline" corner="8" data-testid="pptx-slide-notes">
           <div className="flex flex-col gap-1 px-3 py-2 text-xs">
             <span className="font-medium fg-secondary">Speaker notes</span>
             {slide.notes.map((line, index) => (

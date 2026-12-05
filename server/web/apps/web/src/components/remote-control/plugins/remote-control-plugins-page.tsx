@@ -1461,7 +1461,7 @@ export function UnifiedMarketplace({
         : cloudMcp.phase === 'loading'
           ? 'Loading MCP settings…'
           : cloudMcp.phase === 'error'
-            ? 'Couldn’t load sign-in details'
+            ? 'Couldn’t load login details'
             : !targetedMcpServer
               ? 'This MCP server is no longer available'
               : null;
@@ -2037,8 +2037,8 @@ export function UnifiedMarketplace({
   const interceptEntryAction = useCallback(
     (path: string | null): boolean =>
       guestGate.interceptSignIn({
-        title: 'Sign in to continue',
-        body: 'Sign in to add this item.',
+        title: 'Log in to continue',
+        body: 'Log in to add this item.',
         callbackUrl: path
           ? remoteControlMarketplaceDetailPath(path)
           : currentGuestReturnPath(),
@@ -2573,7 +2573,7 @@ export function UnifiedMarketplace({
                   <Surface
                     role="note"
                     data-testid="plugins-marketplace-truncated"
-                    variant="group"
+                    variant="subtle"
                   >
                     <div className="px-4 py-3 text-s fg-secondary">
                       {entries.length === 0
@@ -2663,7 +2663,7 @@ export function UnifiedMarketplace({
                     // The guest copy names the step its button takes; a
                     // signed-in account connects from the page banner.
                     body: guest
-                      ? 'Sign in, then connect a desktop to see its installed items.'
+                      ? 'Log in, then connect a desktop to see its installed items.'
                       : 'Browse and your account’s available items are listed here. Connect a desktop to see its installed items.',
                     action: guest ? (
                       <Button
@@ -2671,13 +2671,13 @@ export function UnifiedMarketplace({
                         size="md"
                         onClick={() =>
                           guestGate.interceptSignIn({
-                            title: 'Sign in to continue',
-                            body: 'Sign in to connect a desktop.',
+                            title: 'Log in to continue',
+                            body: 'Log in to connect a desktop.',
                             callbackUrl: currentGuestReturnPath(),
                           })
                         }
                       >
-                        Sign in
+                        Log in
                       </Button>
                     ) : // A pairable desktop's Connect desktop is the page
                     // banner's; one button, not two (CAN-4261).

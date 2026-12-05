@@ -25,6 +25,15 @@
  * the thread still holds it, and a failed status call never changes the
  * outcome.
  *
+ * Work tracking (slack work tracking): a Codex handoff persisted as
+ * `system` rows is detected; with the desktop's watcher facts and the waker,
+ * the acknowledgment becomes a status card the worker edits as update turns
+ * arrive oldest first, with at most 5 progress posts plus one final post,
+ * mentions per the table (never in a DM), and every end (a `done` marker,
+ * nothing pending, superseded, 72 hours, ✋); an older desktop or a worker
+ * without the waker keeps the one-result path, and no path posts a raw
+ * status marker.
+ *
  * What it does not prove: the Prisma store's SQL (the claim against the
  * database clock, the guarded writes); the memory store stands in for it.
  */
@@ -63,6 +72,7 @@ import {
 } from '@/lib/slack/reply-format';
 import type { SlackReplyJob } from '@/lib/slack/reply-publisher';
 import type {
+  SlackDispatchUpdateRow,
   SlackReplyFinalKind,
   SlackReplyRow,
   SlackReplyStore,
@@ -103,8 +113,21 @@ interface Post {
   readonly args: Record<string, unknown>;
 }
 let posts: Post[];
-/** What Slack holds in the thread: keyed bot messages and their `ts`. */
-let thread: Array<{ key: string; ts: string; user: string }>;
+/** What Slack holds in the thread: keyed bot messages, their `ts` and text. */
+let thread: Array<{ key: string; ts: string; user: string; text: string }>;
+/** Work tracking: the row's updates, and other rows holding messages. */
+let updates: Array<Mutable<SlackDispatchUpdateRow>>;
+/** The userMessageId of a later tracked row in the tab, or null. */
+let trackedBoundary: string | null;
+/** Per-message update turns: their statuses and replies. */
+let updateTurns: Map<
+  string,
+  {
+    statuses: HostedSlackTurnStatus[];
+    reply: readonly RemoteControlChatMessage[] | null;
+  }
+>;
+let trackingEnabled: boolean;
 /** How the next `postMessage` calls end; default: accepted. */
 let postAnswers: Array<
   'ok' | 'unknown_accepted' | 'unknown_dropped' | SlackApiResult
@@ -175,6 +198,12 @@ function rowFixture(): Mutable<SlackReplyRow> {
     replyCompletedAt: null,
     senderTeamId: 'T0SENDER',
     enterpriseId: null,
+    id: BigInt(1),
+    trackingState: null,
+    trackingStartedAt: null,
+    trackingCheckedAt: null,
+    trackingCardEditedAt: null,
+    trackingPostCount: 0,
   };
 }
 
@@ -355,20 +384,131 @@ const store: SlackReplyStore = {
         !(
           other.finalKind === 'reply' &&
           other.finalPostedAt !== null &&
-          other.resultExpectedAt !== null
+          (other.resultExpectedAt !== null || other.trackingState !== null)
         ),
     );
   },
-  complete: async (_key, token, outcome, now) => {
+  complete: async (_key, token, outcome, now, trackingEnd) => {
     if (row === null || !held(token) || row.replyCompletedAt !== null) {
       return 'claim_lost';
     }
     row.replyCompletedAt = now;
     row.replyOutcome = outcome;
+    if (row.trackingState !== null) {
+      row.trackingState =
+        trackingEnd ??
+        (row.trackingState === 'active' ? 'stopped' : row.trackingState);
+    }
     claimToken = null;
     claimedAt = null;
     return 'ok';
   },
+  startTracking: async (_key, token, now) => {
+    if (row === null || !held(token) || row.trackingState !== null)
+      return 'claim_lost';
+    row.trackingState = 'active';
+    row.trackingStartedAt = now;
+    row.trackingCheckedAt = now;
+    return 'ok';
+  },
+  park: async (_key, token) => {
+    if (row === null || !held(token)) return 'claim_lost';
+    row.trackingCheckedAt = new Date(clock);
+    claimToken = null;
+    claimedAt = null;
+    return 'ok';
+  },
+  claimUpdate: async (_key, token, _row, messageId) => {
+    if (row === null || !held(token)) return { result: 'claim_lost' };
+    if (takenResults.has(messageId)) return { result: 'taken' };
+    const existing = updates.find((update) => update.messageId === messageId);
+    if (existing !== undefined)
+      return { result: 'claimed', update: { ...existing } };
+    const created: Mutable<SlackDispatchUpdateRow> = {
+      id: BigInt(updates.length + 1),
+      seq: updates.length + 1,
+      messageId,
+      kind: null,
+      statusKind: null,
+      attempts: 0,
+      reservedAt: null,
+      postedAt: null,
+      messageTs: null,
+      cardEditedAt: null,
+      completedAt: null,
+    };
+    updates.push(created);
+    return { result: 'claimed', update: { ...created } };
+  },
+  reserveUpdate: async (_key, token, updateId, now, anyState = false) => {
+    if (row === null || !held(token)) return 'claim_lost';
+    const update = updates.find((candidate) => candidate.id === updateId);
+    if (!anyState && row.trackingState !== 'active') return 'stopped';
+    if (update === undefined || update.reservedAt !== null) return 'already';
+    update.reservedAt = now;
+    return 'reserved';
+  },
+  restampUpdate: async (_key, token, updateId, now) => {
+    const update = updates.find((candidate) => candidate.id === updateId);
+    if (row === null || !held(token) || update === undefined)
+      return 'claim_lost';
+    update.reservedAt = now;
+    return 'ok';
+  },
+  confirmUpdate: async (_key, token, updateId, ts, now) => {
+    const update = updates.find((candidate) => candidate.id === updateId);
+    if (row === null || !held(token) || update === undefined)
+      return 'claim_lost';
+    if (update.postedAt === null) {
+      update.postedAt = now;
+      update.messageTs = ts;
+      row.trackingPostCount += 1;
+    }
+    return 'ok';
+  },
+  clearUpdate: async (_key, token, updateId, reservedAt) => {
+    const update = updates.find((candidate) => candidate.id === updateId);
+    if (row === null || !held(token) || update === undefined)
+      return 'claim_lost';
+    if (
+      update.postedAt === null &&
+      update.reservedAt?.getTime() === reservedAt.getTime()
+    )
+      update.reservedAt = null;
+    return 'ok';
+  },
+  setUpdateKind: async (_key, token, updateId, kind, statusKind) => {
+    const update = updates.find((candidate) => candidate.id === updateId);
+    if (row === null || !held(token) || update === undefined)
+      return 'claim_lost';
+    update.kind = kind;
+    update.statusKind = statusKind;
+    return 'ok';
+  },
+  markCardEdited: async (_key, token, updateId, now) => {
+    if (row === null || !held(token)) return 'claim_lost';
+    row.trackingCardEditedAt = now;
+    const update = updates.find((candidate) => candidate.id === updateId);
+    if (update !== undefined) update.cardEditedAt = now;
+    return 'ok';
+  },
+  bumpUpdateAttempts: async (_key, token, updateId) => {
+    const update = updates.find((candidate) => candidate.id === updateId);
+    if (row === null || !held(token) || update === undefined)
+      return 'claim_lost';
+    update.attempts += 1;
+    return update.attempts;
+  },
+  finishUpdate: async (_key, token, updateId, kind, now) => {
+    const update = updates.find((candidate) => candidate.id === updateId);
+    if (row === null || !held(token) || update === undefined)
+      return 'claim_lost';
+    update.kind ??= kind;
+    update.completedAt ??= now;
+    return 'ok';
+  },
+  loadUpdates: async () => updates.map((update) => ({ ...update })),
+  nextTrackedBoundary: async () => trackedBoundary,
 };
 
 function slackTsNow(): string {
@@ -405,7 +545,12 @@ const deps = (): SlackReplyDeps => ({
       const answer = postAnswers.shift() ?? 'ok';
       const ts = slackTsNow();
       if (answer === 'ok' || answer === 'unknown_accepted') {
-        thread.push({ key: metadataKey(args), ts, user: BOT });
+        thread.push({
+          key: metadataKey(args),
+          ts,
+          user: BOT,
+          text: message.text,
+        });
       }
       if (answer === 'ok') return { ok: true, body: { ts } };
       if (answer === 'unknown_accepted' || answer === 'unknown_dropped') {
@@ -428,7 +573,14 @@ const deps = (): SlackReplyDeps => ({
       );
       return match === undefined
         ? { found: false }
-        : { found: true, ts: match.ts };
+        : { found: true, ts: match.ts, text: match.text };
+    },
+    updateMessage: async (_token, message) => {
+      posts.push({ method: 'updateMessage', args: { ...message } });
+      const match = thread.find((entry) => entry.ts === message.ts);
+      if (match === undefined) return { ok: false, error: 'message_not_found' };
+      match.text = message.text;
+      return { ok: true, body: { ts: message.ts } };
     },
     setAgentSessionStatus: async (_token, target) => {
       statusCalls.push({ ...target });
@@ -441,6 +593,7 @@ const deps = (): SlackReplyDeps => ({
   },
   copy: { product: PRODUCT, origin: ORIGIN },
   dispatchActionToolNames: new Set([DISPATCH_TOOL]),
+  trackingEnabled,
   logger: {
     info: (message, meta) => logs.push({ level: 'info', message, meta }),
     warn: (message, meta) => logs.push({ level: 'warn', message, meta }),
@@ -467,6 +620,12 @@ function sessionResult(): SlackSessionOpenResult {
     session: {
       send: () => Promise.reject(new Error('unused')),
       turnStatus: async (target) => {
+        const turn = updateTurns.get(target.userMessageId);
+        if (turn !== undefined) {
+          return turn.statuses.length > 1
+            ? (turn.statuses.shift() ?? { state: 'running' })
+            : (turn.statuses[0] ?? { state: 'running' });
+        }
         if (!isSlackMessage(target)) {
           const status = resultStatuses[
             Math.min(resultIndex, resultStatuses.length - 1)
@@ -481,7 +640,8 @@ function sessionResult(): SlackSessionOpenResult {
         return status;
       },
       readReply: async (target) =>
-        isSlackMessage(target) ? replyMessages : resultReplyMessages,
+        updateTurns.get(target.userMessageId)?.reply ??
+        (isSlackMessage(target) ? replyMessages : resultReplyMessages),
       readFollowing: async () => {
         followingReads += 1;
         return following;
@@ -572,6 +732,10 @@ beforeEach(() => {
   statusAnswers = [];
   otherRows = [];
   holderFails = false;
+  updates = [];
+  trackedBoundary = null;
+  updateTurns = new Map();
+  trackingEnabled = false;
   logs.length = 0;
 });
 
@@ -1136,6 +1300,374 @@ describe('results after an acknowledgment', () => {
   });
 });
 
+describe('work tracking', () => {
+  const CODEX_DISPATCH_TOOL = 'uc_app_advisor_dispatch_action';
+  const receipt = {
+    address: { projectId: 'p', taskId: 't', chatId: 'c' },
+    taskCreated: true,
+    chatCreated: true,
+    watcherReceipts: [{ watcherId: 'w', disposition: 'created' }],
+  };
+  const action = {
+    type: 'projects.create_task',
+    title: 'Fix the upgrade gate',
+    projectId: 'p',
+    initialMessage: 'Go',
+    watchers: [{}],
+  };
+  /** Codex persists its tool calls as `system` rows. */
+  const codexHandoff = (): RemoteControlChatMessage[] => [
+    {
+      messageId: 'sys-1',
+      chatId: 'slack-chat-1',
+      role: 'system',
+      status: 'complete',
+      text: '',
+      createdAtMs: START,
+      parts: [
+        {
+          kind: 'tool_use',
+          data: {
+            toolUseId: 'call-1',
+            toolName: CODEX_DISPATCH_TOOL,
+            input: JSON.stringify({ action }),
+          },
+        },
+        {
+          kind: 'tool_result',
+          data: {
+            toolUseId: 'call-1',
+            toolName: CODEX_DISPATCH_TOOL,
+            output: JSON.stringify({ ok: true, result: receipt }),
+            isError: false,
+          },
+        },
+      ],
+    },
+  ];
+  const fired = (messageId: string): RemoteControlChatMessage => ({
+    messageId,
+    chatId: 'slack-chat-1',
+    role: 'user',
+    status: 'complete',
+    text: 'prompt',
+    createdAtMs: START,
+    watcherFired: { kind: 'Chat finished' },
+  });
+  const armedStatus = (pending = true): HostedSlackTurnStatus => ({
+    state: 'completed',
+    worktreeId: 'slack-entry',
+    watchers: { armedThisTurn: true, pending },
+  });
+  const updateTurn = (
+    messageId: string,
+    text: string,
+    pending: boolean | undefined = true,
+    state: 'completed' | 'failed' = 'completed',
+  ): void => {
+    updateTurns.set(messageId, {
+      statuses: [
+        {
+          state,
+          worktreeId: 'slack-entry',
+          ...(pending === undefined
+            ? {}
+            : { watchers: { armedThisTurn: false, pending } }),
+        },
+      ],
+      reply: [assistant(text)],
+    });
+  };
+  const updatePosts = () =>
+    posts.filter(
+      (post) =>
+        post.method === 'postMessage' &&
+        metadataKey(post.args).startsWith('T0001/A0001/Ev01:update:'),
+    );
+  const edits = () => posts.filter((post) => post.method === 'updateMessage');
+  const card = () => thread.find((entry) => entry.key === FINAL_KEY);
+
+  /** A delivered acknowledgment that started tracking. */
+  async function trackedCard(): Promise<void> {
+    trackingEnabled = true;
+    statuses = [armedStatus()];
+    replyMessages = [...codexHandoff(), assistant('On it. Updates here.')];
+    expect(await deliver()).toBe('ack');
+    expect(row?.trackingState).toBe('active');
+  }
+
+  it('reads a Codex handoff from system rows: armed, with the task note', async () => {
+    completed(...codexHandoff(), assistant('On it.'));
+    if (row === null) throw new Error('no row');
+    expect(
+      findArmedResultWatcher(codexHandoff(), new Set([CODEX_DISPATCH_TOOL])),
+    ).toBe(true);
+    const codexDeps = {
+      ...deps(),
+      dispatchActionToolNames: new Set([CODEX_DISPATCH_TOOL]),
+    };
+    expect(
+      await handleSlackReplyJob(
+        JOB,
+        { deliveryAttempt: 1, signal: new AbortController().signal },
+        codexDeps,
+      ),
+    ).toBe('nack');
+    // Before the fix this completed `replied` and the result was never posted.
+    expect(row.replyCompletedAt).toBeNull();
+    expect(row.resultExpectedAt).not.toBeNull();
+    expect(textOf(finalPosts()[0])).toContain('*Fix the upgrade gate*');
+  });
+
+  it('arms through the desktop fact when the tool input was cut, and the card still posts', async () => {
+    trackingEnabled = true;
+    statuses = [armedStatus()];
+    replyMessages = [assistant('On it.')];
+    expect(await deliver()).toBe('ack');
+    expect(finalPosts()).toHaveLength(1);
+    expect(row?.trackingState).toBe('active');
+    // A tracked row never writes the legacy result slot.
+    expect(row?.resultExpectedAt).toBeNull();
+    expect(row?.replyCompletedAt).toBeNull();
+  });
+
+  it('keeps the legacy path for an older desktop and for a worker without the waker', async () => {
+    for (const [enabled, withWatchers] of [
+      [true, false],
+      [false, true],
+    ] as const) {
+      row = rowFixture();
+      posts = [];
+      thread = [];
+      trackingEnabled = enabled;
+      statuses = [
+        withWatchers
+          ? armedStatus()
+          : { state: 'completed', worktreeId: 'slack-entry' },
+      ];
+      replyMessages = [...codexHandoff(), assistant('On it.')];
+      expect(
+        await handleSlackReplyJob(
+          JOB,
+          { deliveryAttempt: 1, signal: new AbortController().signal },
+          {
+            ...deps(),
+            dispatchActionToolNames: new Set([CODEX_DISPATCH_TOOL]),
+          },
+        ),
+      ).toBe('nack');
+      expect(row?.trackingState).toBeNull();
+      expect(row?.resultExpectedAt).not.toBeNull();
+    }
+  });
+
+  it('follows the work: updates oldest first, a status edits the card, done posts with a mention and ends', async () => {
+    await trackedCard();
+    expect(edits()).toEqual([]);
+    following = [assistant('ack'), fired('w-1'), fired('w-2')];
+    updateTurn('w-1', `[[status]] PR opened\n\nOpened ${SECRET_TEXT}.`);
+    updateTurn('w-2', '[[status:done]] Merged', false);
+    clock += 60_000;
+    expect(await deliver({ attempt: 2 })).toBe('ack');
+    expect(updatePosts().map((post) => textOf(post))).toEqual([
+      `Opened ${SECRET_TEXT}.`,
+      `<@${SENDER}> Merged`,
+    ]);
+    expect(card()?.text).toContain('*Status:* Merged');
+    expect(card()?.text).not.toContain('PR opened');
+    expect(row?.trackingState).toBe('done');
+    expect(outcome()).toBe('tracking_done');
+    expect(
+      posts.filter((post) => post.method === 'removeReaction'),
+    ).toHaveLength(1);
+  });
+
+  it('stops progress posts at 5 and still lands the final post as the sixth', async () => {
+    await trackedCard();
+    const ids = ['w-1', 'w-2', 'w-3', 'w-4', 'w-5', 'w-6', 'w-7'];
+    following = ids.map((id) => fired(id));
+    for (const id of ids.slice(0, 6)) updateTurn(id, `Progress ${id}`);
+    updateTurn('w-7', '[[status:done]] Merged\n\nAll done.', false);
+    for (
+      let attempt = 2;
+      attempt < 12 && row?.replyCompletedAt === null;
+      attempt += 1
+    ) {
+      clock += 60_000;
+      await deliver({ attempt });
+    }
+    expect(updatePosts().map((post) => textOf(post))).toEqual([
+      'Progress w-1',
+      'Progress w-2',
+      'Progress w-3',
+      'Progress w-4',
+      'Progress w-5',
+      `<@${SENDER}> All done.`,
+    ]);
+    expect(row?.trackingPostCount).toBe(6);
+    expect(outcome()).toBe('tracking_done');
+  });
+
+  it('mentions on the change into blocked only, and never in a DM', async () => {
+    await trackedCard();
+    following = [fired('w-1'), fired('w-2')];
+    updateTurn('w-1', '[[status:blocked]] Needs your review');
+    updateTurn('w-2', '[[status:blocked]] Still needs your review');
+    clock += 3 * 60_000;
+    expect(await deliver({ attempt: 2 })).toBe('ack');
+    expect(updatePosts().map((post) => textOf(post))).toEqual([
+      `<@${SENDER}> Needs your review`,
+      'Still needs your review',
+    ]);
+
+    // A DM row's posts never mention.
+    row = { ...rowFixture(), source: 'direct_message' };
+    posts = [];
+    thread = [];
+    updates = [];
+    await trackedCard();
+    following = [fired('w-1')];
+    updateTurn('w-1', '[[status:done]] Merged', false);
+    clock += 60_000;
+    expect(await deliver({ attempt: 2 })).toBe('ack');
+    expect(updatePosts().map((post) => textOf(post))).toEqual(['Merged']);
+  });
+
+  it('ends when nothing is pending and nothing is queued, but not on an unclaimed candidate or unknown facts', async () => {
+    await trackedCard();
+    // Unknown facts park.
+    statuses = [{ state: 'completed', worktreeId: 'slack-entry' }];
+    clock += 60_000;
+    expect(await deliver({ attempt: 2 })).toBe('ack');
+    expect(row?.trackingState).toBe('active');
+    // Nothing pending, but an unclaimed candidate: it is processed first.
+    statuses = [armedStatus(false)];
+    following = [fired('w-1')];
+    updateTurn('w-1', 'Plain result.', true);
+    clock += 60_000;
+    expect(await deliver({ attempt: 3 })).toBe('ack');
+    expect(row?.trackingState).toBe('active');
+    // Nothing pending and nothing left: done, with the last card line.
+    updateTurns.clear();
+    following = [fired('w-1')];
+    clock += 60_000;
+    expect(await deliver({ attempt: 4 })).toBe('ack');
+    expect(row?.trackingState).toBe('done');
+    expect(card()?.text).toContain('No longer following this work.');
+  });
+
+  it('a plain final result that ends tracking posts once with a mention', async () => {
+    await trackedCard();
+    following = [fired('w-1')];
+    updateTurn('w-1', `Done: ${SECRET_TEXT}.`, false);
+    clock += 60_000;
+    expect(await deliver({ attempt: 2 })).toBe('ack');
+    expect(updatePosts().map((post) => textOf(post))).toEqual([
+      `<@${SENDER}> Done: ${SECRET_TEXT}.`,
+    ]);
+    expect(outcome()).toBe('tracking_done');
+  });
+
+  it('a failed final update turn posts the stopped-turn status', async () => {
+    await trackedCard();
+    following = [fired('w-1')];
+    updateTurn('w-1', 'partial', false, 'failed');
+    clock += 60_000;
+    expect(await deliver({ attempt: 2 })).toBe('ack');
+    expect(textOf(updatePosts()[0])).toContain(
+      `<@${SENDER}> The Orchestrator stopped before it finished an update`,
+    );
+    expect(outcome()).toBe('tracking_done');
+  });
+
+  it('ends superseded at a newer tracked request in the tab', async () => {
+    await trackedCard();
+    trackedBoundary = 'slack-msg-2';
+    following = [
+      {
+        messageId: 'slack-msg-2',
+        chatId: 'slack-chat-1',
+        role: 'user',
+        status: 'complete',
+        text: 'next',
+        createdAtMs: START,
+      },
+      fired('w-9'),
+    ];
+    clock += 60_000;
+    expect(await deliver({ attempt: 2 })).toBe('ack');
+    expect(updates).toEqual([]);
+    expect(row?.trackingState).toBe('superseded');
+    expect(outcome()).toBe('tracking_superseded');
+  });
+
+  it('never processes a watcher turn a legacy row of the tab already claimed', async () => {
+    await trackedCard();
+    // The legacy result row holds w-1: the tracked row skips it.
+    takenResults = new Set(['w-1']);
+    following = [fired('w-1'), fired('w-2')];
+    updateTurn('w-1', `Legacy result ${SECRET_TEXT}.`);
+    updateTurn('w-2', '[[status:done]] Merged', false);
+    clock += 60_000;
+    expect(await deliver({ attempt: 2 })).toBe('ack');
+    expect(updates.map((update) => update.messageId)).toEqual(['w-2']);
+    expect(updatePosts().map((post) => textOf(post))).toEqual([
+      `<@${SENDER}> Merged`,
+    ]);
+    expect(outcome()).toBe('tracking_done');
+  });
+
+  it('posts once after 72 hours with the computer offline, unmentioned', async () => {
+    await trackedCard();
+    resolveAnswer = async () => linked({ online: false });
+    clock += 72 * 60 * 60_000;
+    expect(await deliver({ attempt: 2 })).toBe('ack');
+    expect(updatePosts().map((post) => textOf(post))).toEqual([
+      'Stopped following this work after 72 hours. Check Unstoppable Code on your computer for updates.',
+    ]);
+    expect(outcome()).toBe('tracking_expired');
+    expect(row?.trackingState).toBe('expired');
+  });
+
+  it('a ✋ ends tracking with a card line and no post', async () => {
+    await trackedCard();
+    if (row === null) throw new Error('no row');
+    row.trackingState = 'stopped';
+    clock += 60_000;
+    expect(await deliver({ attempt: 2 })).toBe('ack');
+    expect(updatePosts()).toEqual([]);
+    expect(card()?.text).toContain(
+      'Stopped following this work, as you asked.',
+    );
+    expect(outcome()).toBe('tracking_stopped');
+  });
+
+  it('waits more than 2 hours after sent_at without the legacy deadline', async () => {
+    await trackedCard();
+    clock = START + 5 * 60 * 60_000;
+    following = [fired('w-1')];
+    updateTurn('w-1', '[[status]] Still working');
+    expect(await deliver({ attempt: 2 })).toBe('ack');
+    expect(row?.trackingState).toBe('active');
+    expect(finalPosts()).toHaveLength(1);
+    expect(card()?.text).toContain('*Status:* Still working');
+  });
+
+  it('a legacy result that starts with a status marker posts no marker text', async () => {
+    if (row === null) throw new Error('no row');
+    row.finalKind = 'reply';
+    row.finalReservedAt = new Date(START);
+    row.finalPostedAt = new Date(START);
+    row.resultExpectedAt = new Date(START);
+    statuses = [{ state: 'completed', worktreeId: 'slack-entry' }];
+    following = [fired('w-1')];
+    resultStatuses = [{ state: 'completed', worktreeId: 'slack-entry' }];
+    resultReplyMessages = [assistant('[[status:done]] Merged\n\nAll done.')];
+    expect(await deliver()).toBe('ack');
+    expect(textOf(resultPosts()[0])).toBe(`<@${SENDER}> All done.`);
+  });
+});
+
 describe('replay safety', () => {
   it('posts once across a restart after the claim', async () => {
     claimToken = 'crashed-copy';
@@ -1251,6 +1783,7 @@ describe('replay safety', () => {
       key: metadataKey(finalPosts()[0]?.args ?? {}),
       ts: slackTsNow(),
       user: BOT,
+      text: '',
     });
     clock += SLACK_REPLY_READBACK_FLOOR_MS;
     expect(await deliver()).toBe('ack');
@@ -1557,7 +2090,7 @@ describe('formatting', () => {
       '<https://a.example/d|the docs>',
     );
     expect(
-      markdownToMrkdwn('[Sign in at bank.example.](https://evil.example/x)'),
+      markdownToMrkdwn('[Log in at bank.example.](https://evil.example/x)'),
     ).toBe('<https://evil.example/x>');
     expect(markdownToMrkdwn('[**bank.example**](https://evil.example/x)')).toBe(
       '<https://evil.example/x>',

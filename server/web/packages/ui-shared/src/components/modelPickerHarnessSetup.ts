@@ -56,7 +56,7 @@ export function modelPickerHarnessSetupReason(
         ? `Turn on Antigravity in Settings${there}.`
         : `Connect ${label} in Settings${there}.`;
     case 'signed_out':
-      return `Sign in to ${label}${there}.`;
+      return `Log in to ${label}${there}.`;
     case 'unavailable':
       return harness === 'antigravity'
         ? `Check Antigravity in Settings${there} and refresh models.`

@@ -46,7 +46,8 @@ export function AuthRouteCard({
   }
   return (
     <Surface
-      variant="product-preview"
+      variant="elevated"
+      corner="16"
       className={dark ? 'relative w-full max-w-sm' : 'w-full max-w-sm'}
     >
       <div className="p-8">{children}</div>

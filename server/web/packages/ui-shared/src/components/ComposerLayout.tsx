@@ -45,14 +45,6 @@ export {
   TerminalModeLabel,
 } from './TerminalComposerMode';
 
-/**
- * While dictating, the text area holds two lines (two 20px lines plus its 14px
- * top and 4px bottom padding), so the box stays put while recording and when
- * the take's words are inserted as it ends.
- */
-export const VOICE_TAKE_EDITOR_CONTAINER_CLASS =
-  'min-h-[calc(2*var(--text-s--line-height)+1.125rem)]';
-
 export function expandedComposerEditorContainerClassName(
   density: ComposerPresentationDensity,
 ): string {

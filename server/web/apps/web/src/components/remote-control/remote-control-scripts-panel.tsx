@@ -219,8 +219,8 @@ export function RemoteControlScriptsPanel({
                 <Surface
                   as="li"
                   key={descriptor.localId}
-                  variant="card"
-                  size="small"
+                  variant="base"
+                  corner="8"
                   padding="menu-inset"
                   direction="row"
                   gap="inline"
@@ -342,7 +342,7 @@ export function RemoteControlScriptsPanel({
             <p className="text-xs font-semibold fg-secondary">
               Log tail — {selected.descriptor.name}
             </p>
-            <Surface variant="group">
+            <Surface variant="subtle">
               <CodeBlock
                 variant="log-tail"
                 size="2xs"

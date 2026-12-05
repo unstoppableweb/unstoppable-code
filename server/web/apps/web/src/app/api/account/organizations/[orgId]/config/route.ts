@@ -3,7 +3,10 @@ import {
   normalizeModelGatewayBaseUrl,
   type ModelGatewayModel,
 } from '@canopy/protocol';
-import { gatewayDisplayNameSchema } from '@canopy/protocol/model-gateway';
+import {
+  gatewayDisplayNameSchema,
+  gatewayKindSchema,
+} from '@canopy/protocol/model-gateway';
 import { parseGatewayModels } from '@/lib/model-gateway/service';
 import { accountRoute } from '@/lib/observability/api-route';
 import { externalAgentsEnabledForBrowserUser } from '@/lib/external-agents/access';
@@ -335,6 +338,14 @@ export const PATCH = accountRoute(
         'modelGatewayBaseUrl must be an HTTPS URL without credentials, a query, or a fragment',
       );
     }
+    const modelGatewayKind = gatewayKindSchema
+      .nullable()
+      .optional()
+      .safeParse(
+        isRecord(parsed.body) ? parsed.body.modelGatewayKind : undefined,
+      );
+    if (!modelGatewayKind.success)
+      return jsonError(400, 'modelGatewayKind is not a known gateway.');
     const displayName = gatewayDisplayNameSchema
       .optional()
       .safeParse(
@@ -395,6 +406,7 @@ export const PATCH = accountRoute(
         modelGatewayDisplayName: displayName.data,
         expectedModelGatewayRevision: expectedRevision,
         modelGatewayBaseUrl,
+        modelGatewayKind: modelGatewayKind.data,
         modelGatewayModels,
         modelGatewayEnforced,
         modelGatewayPromptCachePassthrough,

@@ -124,7 +124,7 @@ export function ProfileRunsSection({
               label="Loading sessions"
               testId="settings-skeleton-list"
             >
-              <Surface variant="raised" padding="default">
+              <Surface variant="elevated" corner="16" padding="default">
                 <MostExpensiveRuns runs={SAMPLE_EXPENSIVE_RUNS} />
               </Surface>
             </Skeleton>
@@ -140,7 +140,7 @@ export function ProfileRunsSection({
           </p>
         </Surface>
       ) : (
-        <Surface variant="raised" padding="default">
+        <Surface variant="elevated" corner="16" padding="default">
           <MostExpensiveRuns
             runs={usage.mostExpensiveRuns}
             transcriptOrgId={viewerCanViewTranscripts ? orgId : undefined}

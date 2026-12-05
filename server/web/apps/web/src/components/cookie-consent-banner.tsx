@@ -1,8 +1,14 @@
 'use client';
 
-import { useCallback, useEffect, useId, useState, type JSX } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useId,
+  useState,
+  useSyncExternalStore,
+  type JSX,
+} from 'react';
 import { usePathname } from 'next/navigation';
-import { LEGAL_ROUTES } from '@/lib/legal-routes';
 import { Button } from '@canopy/ui-shared/primitives/Button';
 import { DialogModal } from '@canopy/ui-shared/primitives/DialogModal';
 import { CookiePreferencesLoader } from './cookie-preferences-loader';
@@ -11,12 +17,15 @@ import type { ConsentChoices } from '@/lib/cookie-consent/preferences';
 import { useCookieConsent } from '@/components/cookie-consent-provider';
 import { Heading } from '@canopy/ui-shared/primitives/Heading';
 import { Surface } from '@canopy/ui-shared/primitives/Surface';
-import { TextLink } from '@canopy/ui-shared/primitives/TextLink';
+import { MoreHorizontal } from '@canopy/ui-shared/icons/AppIcons';
 import { ErrorBanner } from '@canopy/ui-shared/primitives/StatusBlocks';
 
 const BANNER_HEADING = 'Cookie preferences';
-const BANNER_BODY =
-  'Optional cookies measure ads and feature usage, and improve the site with session recordings. Change anytime.';
+/** Under the dialog's title, above its divider (Daniil, 2026-12-04). */
+const DIALOG_INTRO = 'Choose what to allow. Change it anytime.';
+// One sentence with no full stop, so the banner stays a single line; what each optional
+// cookie does is one click away, under Manage (Daniil, 2026-12-04).
+const BANNER_BODY = 'We use optional cookies to improve the site';
 const SHUTDOWN_NOTICE =
   'Your saved choices have expired. Reload this page to stop marketing tracking.';
 /**
@@ -58,6 +67,25 @@ interface ShutdownNoticeProps {
  * only the first would make the flag unreachable in exactly the case that is
  * most likely to set it.
  */
+// Tailwind's `sm` floor: under it the banner is the phone card.
+const PHONE_QUERY = '(max-width: 639px)';
+
+function useMediaQuery(query: string): boolean {
+  const subscribe = useCallback(
+    (onChange: () => void): (() => void) => {
+      const list = window.matchMedia(query);
+      list.addEventListener('change', onChange);
+      return (): void => list.removeEventListener('change', onChange);
+    },
+    [query],
+  );
+  return useSyncExternalStore(
+    subscribe,
+    (): boolean => window.matchMedia(query).matches,
+    (): boolean => false,
+  );
+}
+
 function ShutdownNotice({
   decided,
   onReload,
@@ -111,7 +139,8 @@ function DismissibleShutdownBar({
       className="fixed inset-x-0 bottom-0 z-40 p-3 pb-[max(0.75rem,env(safe-area-inset-bottom))] pl-[max(0.75rem,env(safe-area-inset-left))] pr-[max(0.75rem,env(safe-area-inset-right))]"
     >
       <Surface
-        variant="raised"
+        variant="elevated"
+        corner="16"
         padding="default"
         className="mx-auto w-full max-w-3xl"
       >
@@ -137,6 +166,9 @@ function DismissibleShutdownBar({
  * which persists and verifies before anything is reported as saved.
  */
 export function CookieConsentBanner(): JSX.Element | null {
+  // The phone card's buttons are the 36px size, the pill's the 28px one.
+  const phone = useMediaQuery(PHONE_QUERY);
+  const buttonSize = phone ? 'lg' : 'compact';
   const pathname = usePathname();
   const {
     decided,
@@ -157,7 +189,7 @@ export function CookieConsentBanner(): JSX.Element | null {
   // The dialog normally returns focus to whatever opened it, which is the right
   // answer for Cancel and for a reopen from a preferences control. The case it
   // cannot cover is an undecided visitor's FIRST save: the banner that held the
-  // Customize button unmounts, and focusing a detached node is a silent no-op
+  // Manage button unmounts, and focusing a detached node is a silent no-op
   // that strands focus on `<body>` behind the page.
   //
   // The inline control on `/privacy` provides the fallback on that page. On
@@ -222,25 +254,26 @@ export function CookieConsentBanner(): JSX.Element | null {
         <section
           aria-labelledby={headingId}
           data-testid="cookie-consent-banner"
-          className="fixed inset-x-0 bottom-0 z-40 p-2 pb-[max(0.5rem,env(safe-area-inset-bottom))] pl-[max(0.25rem,env(safe-area-inset-left))] pr-[max(0.25rem,env(safe-area-inset-right))] sm:p-3 sm:pb-[max(0.75rem,env(safe-area-inset-bottom))] sm:pl-[max(0.75rem,env(safe-area-inset-left))] sm:pr-[max(0.75rem,env(safe-area-inset-right))]"
+          className="fixed inset-x-0 bottom-0 z-40 p-3 pb-[max(0.75rem,env(safe-area-inset-bottom))] pl-[max(0.75rem,env(safe-area-inset-left))] pr-[max(0.75rem,env(safe-area-inset-right))] sm:pb-[max(1rem,env(safe-area-inset-bottom))]"
         >
-          <Surface variant="raised" className="mx-auto w-full max-w-3xl">
-            <div className="flex flex-col gap-1 p-2 sm:flex-row sm:items-center sm:gap-4 sm:p-4">
-              <div className="min-w-0 flex-1 text-xs fg-secondary">
+          {/* One line in a capsule (Daniil, 2026-12-04: "one-line pill"):
+              the sentence, then every choice. A phone stacks the two. */}
+          <Surface
+            variant="floating"
+            corner="24"
+            className="mx-auto w-full sm:w-fit sm:max-w-full"
+          >
+            <div className="flex flex-col gap-5 p-3 pt-4 sm:flex-row sm:items-center sm:gap-6 sm:py-2 sm:pl-5 sm:pr-2">
+              <div className="min-w-0 px-2 text-s text-pretty fg-primary sm:px-0 sm:text-xs">
                 <Heading
                   level={2}
                   variant="label"
                   id={headingId}
-                  className="inline"
+                  className="sr-only"
                 >
                   {BANNER_HEADING}
-                </Heading>{' '}
-                <p className="inline">
-                  {BANNER_BODY}{' '}
-                  <TextLink href={LEGAL_ROUTES.privacy} variant="inline">
-                    Privacy policy
-                  </TextLink>
-                </p>
+                </Heading>
+                <p>{BANNER_BODY}</p>
                 {marketingShutdownRequired ? (
                   <div className="pt-2">
                     <ShutdownNotice decided={false} onReload={reloadNow} />
@@ -260,25 +293,44 @@ export function CookieConsentBanner(): JSX.Element | null {
               {/*
               All choices stay in the first layer. Shared controls retain
               their 44px coarse-pointer targets inside this compact row.
-              Below `sm` the three share one row beside a narrower side
-              gutter, and no label may fold inside its 28px control: glyph
-              advances differ by a few pixels between platforms.
+              Below `sm` the card fills the width and the three share one
+              row at the 36px size, each as wide as its label (Daniil,
+              2026-12-04: "bigger buttons, hug width"): Manage at the
+              start as its icon ("on mobile, show manage button as the
+              icon"), a 36px round outline button beside Reject's capsule
+              ("should be 1:1 button"), Reject and Accept all together at the end.
             */}
-              <div className="grid shrink-0 grid-cols-[max-content_minmax(0,1fr)_max-content] items-center gap-0.5 whitespace-nowrap py-2 sm:flex sm:gap-2 sm:py-0">
+              <div className="flex shrink-0 items-center gap-2 whitespace-nowrap">
+                {phone ? (
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="lg"
+                    iconOnly
+                    aria-label="Manage"
+                    disabled={busy}
+                    data-testid="cookie-consent-customize"
+                    onClick={openPreferences}
+                  >
+                    <MoreHorizontal size="md" aria-hidden />
+                  </Button>
+                ) : (
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="compact"
+                    disabled={busy}
+                    data-testid="cookie-consent-customize"
+                    onClick={openPreferences}
+                  >
+                    Manage
+                  </Button>
+                )}
+                <div className="flex-1 sm:hidden" />
                 <Button
                   type="button"
-                  variant="ghost"
-                  size="compact"
-                  disabled={busy}
-                  data-testid="cookie-consent-customize"
-                  onClick={openPreferences}
-                >
-                  Customize
-                </Button>
-                <Button
-                  type="button"
-                  variant="secondary"
-                  size="compact"
+                  variant="outline"
+                  size={buttonSize}
                   disabled={busy}
                   data-testid="cookie-consent-reject-optional"
                   onClick={
@@ -287,12 +339,12 @@ export function CookieConsentBanner(): JSX.Element | null {
                       : (): void => save(REJECT_OPTIONAL)
                   }
                 >
-                  {actionLabel ?? 'Reject optional'}
+                  {actionLabel ?? 'Reject'}
                 </Button>
                 <Button
                   type="button"
                   variant="primary"
-                  size="compact"
+                  size={buttonSize}
                   disabled={busy}
                   data-testid="cookie-consent-accept-all"
                   onClick={(): void => save(ACCEPT_ALL)}
@@ -313,7 +365,8 @@ export function CookieConsentBanner(): JSX.Element | null {
         <DialogModal
           inset="flush"
           title={BANNER_HEADING}
-          maxWidth="md"
+          subtitle={DIALOG_INTRO}
+          maxWidth="sm"
           dataTestId="cookie-consent-dialog"
           onClose={closePreferences}
           // Consent is a choice, so the dialog has to be fully operable by

@@ -35,7 +35,7 @@ export default function AdminOverviewPage(): JSX.Element {
                   Service accounts
                 </span>
                 <span className="pt-1 block max-w-md text-s fg-secondary">
-                  API-only automation principals. Service accounts cannot sign
+                  API-only automation principals. Service accounts cannot log
                   in; they authenticate exclusively with scoped API keys you
                   create and revoke here.
                 </span>

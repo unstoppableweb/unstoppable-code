@@ -125,7 +125,7 @@ function InviteCard({
 
   return (
     <Surface as="main" variant="centered-page" padding="page-inline">
-      <Surface variant="raised" className="w-full max-w-md">
+      <Surface variant="elevated" corner="16" className="w-full max-w-md">
         <div className="flex flex-col items-center gap-6 p-8 text-center">
           <BrandLogo size={48} className="fg-accent" />
           <Stack gap="inline">
@@ -158,7 +158,7 @@ function InvalidInviteCard({
       body="Ask the person who invited you for a new link."
       cta={
         <Link href="/login" className={SECONDARY_CTA_CLASS}>
-          Go to sign in
+          Go to log in
         </Link>
       }
     />
@@ -209,7 +209,7 @@ function WrongEmailInviteCard({
       }
       cta={
         <Link href="/login" className={SECONDARY_CTA_CLASS}>
-          Go to sign in
+          Go to log in
         </Link>
       }
     />
@@ -482,7 +482,7 @@ export default async function InviteLanderPage({
                 })}
                 data-testid="invite-sign-in"
               >
-                Sign in to accept
+                Log in to accept
               </Link>
             ) : null}
             {emailAuthEnabled ? (

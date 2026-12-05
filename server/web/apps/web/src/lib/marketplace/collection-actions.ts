@@ -20,7 +20,7 @@ export async function saveSharedCollectionAction(
 ): Promise<SaveSharedCollectionActionResult> {
   const user = await getCanopyApiUserForWebSession(await headers());
   if (!user || user.isAnonymous)
-    return { ok: false, error: 'Sign in to save a copy.' };
+    return { ok: false, error: 'Log in to save a copy.' };
   try {
     await withServerActionLog(
       'marketplace/collection-actions',

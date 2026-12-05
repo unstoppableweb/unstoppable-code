@@ -12,7 +12,7 @@ export class CloudGuestModelSelectionError extends Error {
   readonly code = 'unauthorized';
   readonly recovery = 'sign_in';
   constructor() {
-    super('Sign in to unlock advanced models.');
+    super('Log in to unlock advanced models.');
     this.name = 'CloudGuestModelSelectionError';
   }
 }

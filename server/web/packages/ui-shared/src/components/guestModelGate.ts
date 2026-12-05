@@ -101,13 +101,13 @@ export function guestModelGateCopy({
 
   const accountSentence = `${modelLabel} needs an account.`;
   return {
-    title: `Sign in to use ${modelLabel}`,
+    title: `Log in to use ${modelLabel}`,
     body: withAlternative(
       fallbackSentence === undefined
         ? `${accountSentence} ${GUEST_WORK_PRESERVED_COPY}`
         : `${accountSentence} ${fallbackSentence}`,
     ),
-    signInAction: `Sign in to use ${modelLabel}`,
+    signInAction: `Log in to use ${modelLabel}`,
     ...withFallback,
   };
 }

@@ -689,7 +689,7 @@ function RemoteControlChatViewEmpty(): ReactNode {
       className="relative flex min-w-0 flex-1 overflow-hidden"
     >
       <div className="relative flex h-full w-full items-center justify-center p-6">
-        <Surface variant="group">
+        <Surface variant="subtle">
           <div className="px-4 py-3 text-s fg-secondary">
             Select a worktree to start chatting
           </div>
@@ -4963,7 +4963,7 @@ export function ChatTranscript({
                 </DelayedLoadingPlaceholder>
               </div>
             ) : hydrating ? (
-              <Surface variant="group">
+              <Surface variant="subtle">
                 <div className="px-4 py-3 text-s fg-secondary">
                   {`Syncing chat from ${brandDisplayName}...`}
                 </div>

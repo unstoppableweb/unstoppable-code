@@ -429,8 +429,8 @@ export function AntigravityConnectionRow({
                   // gives it.
                   <span data-testid="antigravity-runtime">
                     {cliInstalled
-                      ? 'Sign in with your personal Google account'
-                      : 'Installs the Antigravity CLI · Sign in with your personal Google account'}
+                      ? 'Log in with your personal Google account'
+                      : 'Installs the Antigravity CLI · Log in with your personal Google account'}
                   </span>
                 )
               }

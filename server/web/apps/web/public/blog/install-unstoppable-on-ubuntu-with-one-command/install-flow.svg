@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="880" height="560" viewBox="0 0 880 560" role="img" aria-labelledby="t d">
+  <title id="t">One command installs the app on Ubuntu</title>
+  <desc id="d">Diagram: running curl -fsSL https://unstoppable.ai/install.sh | sh checks for Ubuntu 24.04 or 26.04 LTS on x64 or arm64, outside Windows Subsystem for Linux (WSL), adds the signed Unstoppable Code APT repository, and installs the app with APT, which then delivers updates. Any other system, including WSL, gets a message and the manual-install link, and nothing changes.</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+      <path d="M0 0 L10 5 L0 10 z" fill="#526677"/>
+    </marker>
+  </defs>
+  <rect x="0" y="0" width="880" height="560" rx="24" fill="#F7F6F1"/>
+  <text x="40" y="62" font-family="Inter, Arial, sans-serif" font-size="36" font-weight="600" fill="#142638">One command installs the app on Ubuntu</text>
+  <text x="40" y="100" font-family="Inter, Arial, sans-serif" font-size="25" fill="#526677">The script checks first, then hands the install to APT</text>
+  <rect x="40" y="128" width="800" height="78" rx="14" fill="#E9EEFD" stroke="#315CD8" stroke-width="2"/>
+  <text x="440" y="176" text-anchor="middle" font-family="Inter, Arial, sans-serif" font-size="25" font-weight="600" fill="#142638">curl -fsSL https://unstoppable.ai/install.sh | sh</text>
+  <path d="M440 208 L440 250" stroke="#526677" stroke-width="2.5" fill="none" marker-end="url(#arrow)"/>
+  <rect x="40" y="256" width="800" height="72" rx="14" fill="#FFFFFF" stroke="#D8DDD9" stroke-width="2"/>
+  <text x="440" y="301" text-anchor="middle" font-family="Inter, Arial, sans-serif" font-size="26" fill="#142638">Ubuntu 24.04 or 26.04 LTS on x64 or arm64, not WSL?</text>
+  <path d="M230 330 L230 382" stroke="#526677" stroke-width="2.5" fill="none" marker-end="url(#arrow)"/>
+  <path d="M650 330 L650 382" stroke="#526677" stroke-width="2.5" fill="none" marker-end="url(#arrow)"/>
+  <text x="250" y="364" font-family="Inter, Arial, sans-serif" font-size="23" fill="#526677">Yes</text>
+  <text x="670" y="364" font-family="Inter, Arial, sans-serif" font-size="23" fill="#526677">No</text>
+  <rect x="40" y="388" width="380" height="104" rx="14" fill="#DDEEE7" stroke="#25735E" stroke-width="2"/>
+  <text x="230" y="430" text-anchor="middle" font-family="Inter, Arial, sans-serif" font-size="25" fill="#142638">Adds the signed repository</text>
+  <text x="230" y="466" text-anchor="middle" font-family="Inter, Arial, sans-serif" font-size="25" fill="#142638">and installs with APT</text>
+  <rect x="460" y="388" width="380" height="104" rx="14" fill="#FBEFD9" stroke="#6B4A00" stroke-width="2"/>
+  <text x="650" y="430" text-anchor="middle" font-family="Inter, Arial, sans-serif" font-size="25" fill="#142638">Prints a message and the</text>
+  <text x="650" y="466" text-anchor="middle" font-family="Inter, Arial, sans-serif" font-size="25" fill="#142638">manual steps; changes nothing</text>
+  <text x="40" y="532" font-family="Inter, Arial, sans-serif" font-size="22" fill="#526677">Updates then come with the rest of your system through APT.</text>
+</svg>

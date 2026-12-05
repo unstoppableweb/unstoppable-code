@@ -44,7 +44,13 @@ function CardShell({
   const Icon = meta.icon;
   return (
     <div className="flex h-full flex-col">
-      <Surface variant="card" padding="default" gap="inline" className="flex-1">
+      <Surface
+        variant="base"
+        corner="16"
+        padding="default"
+        gap="inline"
+        className="flex-1"
+      >
         <div className="flex items-center gap-2 text-xs font-medium fg-secondary">
           <Icon size={14} aria-hidden="true" />
           {meta.label}

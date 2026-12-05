@@ -82,7 +82,7 @@ export default async function PublicArtifactDetailPage({
           // the glyph backdrop (mirrors the pipeline branch's <pre> card
           // below).
           <div className="pt-8 empty:hidden">
-            <Surface variant="card">
+            <Surface variant="base" corner="16">
               <div className="p-6 sm:p-8">
                 <DocumentProse variant="artifact">
                   <Markdown>{detail.content}</Markdown>
@@ -100,7 +100,7 @@ export default async function PublicArtifactDetailPage({
               </div>
             )}
             <div className="pt-8 empty:hidden">
-              <Surface variant="card">
+              <Surface variant="base" corner="16">
                 <pre className="overflow-x-auto p-4 text-s fg-primary">
                   <code>{detail.rawPipeline}</code>
                 </pre>

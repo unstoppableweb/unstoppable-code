@@ -5,6 +5,7 @@ import {
 } from '@/lib/settings/organization-team-page-data';
 import {
   personalGatewayConfig,
+  personalGatewayKind,
   personalGatewayUseInCloudChats,
 } from './service';
 import type { z } from 'zod';
@@ -27,6 +28,7 @@ export async function readAiGatewayPageData(
         organizationId: scope.externalId,
         gateway,
         useInCloudChats: personalGatewayUseInCloudChats(scope.config),
+        gatewayKind: personalGatewayKind(scope.config),
       },
     };
   }

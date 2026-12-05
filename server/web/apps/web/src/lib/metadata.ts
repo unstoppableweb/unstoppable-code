@@ -6,7 +6,15 @@ import {
   siteCanonicalUrl,
   type CanonicalScope,
 } from '@/lib/seo/site-origin';
-import { socialImageForBrand } from '@/lib/social-image';
+import { socialImageForBrand, socialVideoForBrand } from '@/lib/social-image';
+
+/** A share video, for the `og:video` tags. */
+export interface ShareVideo {
+  url: string;
+  width: number;
+  height: number;
+  type: string;
+}
 
 /** A share image that both OpenGraph and Twitter metadata accept. */
 export type ShareImage =
@@ -168,6 +176,11 @@ export function buildBrandMetadata({
       : segmentImageFile
         ? undefined
         : [socialImageForBrand(brand)];
+  // The root card's loop goes with the root card only: a page with its own
+  // image must not unfurl as the home page's video.
+  const usesRootCard =
+    (images === undefined || images.length === 0) && !segmentImageFile;
+  const shareVideo = usesRootCard ? socialVideoForBrand(brand) : undefined;
   const resolvedDescription = description ?? brand.web.description;
   const composedTitle = title
     ? absoluteTitle
@@ -193,8 +206,29 @@ export function buildBrandMetadata({
     // Resolve the mismatch once here rather than at every call site.
     keywords: keywords === undefined ? undefined : [...keywords],
     icons: {
-      icon: brand.assets.webIconPngUrl,
-      shortcut: brand.assets.appIconPngUrl,
+      // The flat mark follows the browser's color scheme (Daniil,
+      // 2026-12-02: black in a light browser, white in a dark one). It comes
+      // last and sized `any`, so browsers that take SVG favicons pick it;
+      // the rest keep the PNG.
+      icon:
+        brand.assets.faviconSvgUrl === undefined
+          ? brand.assets.webIconPngUrl
+          : [
+              {
+                url: brand.assets.webIconPngUrl,
+                type: 'image/png',
+                sizes: '256x256',
+              },
+              {
+                url: brand.assets.faviconSvgUrl,
+                type: 'image/svg+xml',
+                sizes: 'any',
+              },
+            ],
+      // The flat mark here too (Daniil, 2026-12-04). A `shortcut icon` link
+      // carries no size, and Chrome takes an unsized PNG over the SVG, so
+      // with the PNG here the tab kept the old icon.
+      shortcut: brand.assets.faviconSvgUrl ?? brand.assets.appIconPngUrl,
     },
     openGraph:
       openGraphType === 'article'
@@ -217,6 +251,18 @@ export function buildBrandMetadata({
             description: resolvedDescription,
             url: canonical ?? url ?? metadataBase,
             ...(shareImages === undefined ? {} : { images: shareImages }),
+            // Next.js resolves share images against `metadataBase` but
+            // leaves a video's URL as written, so it is made absolute here.
+            ...(shareVideo === undefined
+              ? {}
+              : {
+                  videos: [
+                    {
+                      ...shareVideo,
+                      url: new URL(shareVideo.url, metadataBase).toString(),
+                    },
+                  ],
+                }),
           },
     twitter: {
       card: 'summary_large_image',

@@ -272,7 +272,7 @@ export function TeamPanel({
                 <Surface
                   as="li"
                   variant="outline"
-                  size="small"
+                  corner="8"
                   key={invite.id}
                   data-testid="team-invitation-row"
                 >

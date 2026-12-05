@@ -264,7 +264,7 @@ export function SharedPlanView({
         </div>
       </header>
 
-      <Surface as="section" variant="card" padding="default">
+      <Surface as="section" variant="base" corner="16" padding="default">
         <DocumentProse
           ref={contentRef}
           onMouseUp={handleContentMouseUp}
@@ -311,7 +311,7 @@ export function SharedPlanView({
           />
         ))}
 
-        <Surface gap="inline" variant="card" padding="default">
+        <Surface gap="inline" variant="base" corner="16" padding="default">
           <p className="text-s font-medium fg-primary">Add a comment</p>
           <PlanCommentComposer
             value={newComment}

@@ -249,11 +249,16 @@ export const USAGE_TOUCH_FLOOR_CLASS =
 const USAGE_QUIET_ACTION_CLASS =
   'text-xs fg-secondary transition-colors hover:fg-primary';
 
-export const AGENT_SENT_TITLE_CLASS =
-  'pb-1 flex min-w-0 items-center gap-1.5 whitespace-nowrap text-xs font-medium fg-secondary';
+/**
+ * The one size and ink for every minor informational line in a chat
+ * transcript ("Message from", "Worked for", turn footers, queued labels, app
+ * notes, event rows), in project and cowork chats alike.
+ */
+export const CHAT_META_TEXT_CLASS = 'text-xs fg-tertiary';
 
-export const AGENT_SENT_INLINE_TITLE_CLASS =
-  'flex min-w-0 items-center gap-1.5 whitespace-nowrap fg-tertiary';
+export const AGENT_SENT_TITLE_CLASS = `pb-1 flex min-w-0 items-center gap-1.5 whitespace-nowrap ${CHAT_META_TEXT_CLASS}`;
+
+export const AGENT_SENT_INLINE_TITLE_CLASS = `flex min-w-0 items-center gap-1.5 whitespace-nowrap ${CHAT_META_TEXT_CLASS}`;
 
 /** A message's 64px tile, with the corner 6px inside the bubble's. */
 const MESSAGE_TILE_CLASS =
@@ -383,7 +388,78 @@ export const RAIL_INSET_CLASSES = {
 } as const;
 
 /** Presentations for specialized shared widget controls. */
+/**
+ * `SplitButton`'s looks: the main action (`primary`) and every other action
+ * (`secondary`, the house secondary surface the header's `Open in` uses).
+ */
+export type SplitButtonVariant = 'primary' | 'secondary';
+
+/** `SplitButton` heights match `Button`: `sm` is 28px, `md` 32px. */
+export type SplitButtonSize = 'sm' | 'md';
+
+export interface SplitButtonAppearance {
+  readonly variant: SplitButtonVariant;
+  readonly size: SplitButtonSize;
+}
+
+const SPLIT_BUTTON_SHELL_CLASS_NAMES: Record<SplitButtonVariant, string> = {
+  primary: 'bg-accent fg-emphasis shadow-sm',
+  secondary: `${SECONDARY_SURFACE_SHELL_CLASS} fg-primary`,
+};
+
+const SPLIT_BUTTON_HEIGHT_CLASS_NAMES: Record<SplitButtonSize, string> = {
+  sm: 'h-7',
+  md: 'h-8',
+};
+
+/** The joined capsule both halves sit in. */
+export function splitButtonShellClassName({
+  variant,
+  size,
+}: SplitButtonAppearance): string {
+  return `inline-flex shrink-0 items-stretch overflow-hidden rounded-full text-s font-medium has-[:disabled]:opacity-60 ${SPLIT_BUTTON_HEIGHT_CLASS_NAMES[size]} ${SPLIT_BUTTON_SHELL_CLASS_NAMES[variant]}`;
+}
+
+const SPLIT_BUTTON_DIVIDER_CLASS_NAMES: Record<SplitButtonVariant, string> = {
+  primary: 'bg-fg-emphasis/20',
+  secondary: 'bg-line-base',
+};
+
+/** The hairline between the action and the chevron. */
+export function splitButtonDividerClassName(
+  variant: SplitButtonVariant,
+): string {
+  return `h-4 w-[var(--border-hairline)] shrink-0 self-center ${SPLIT_BUTTON_DIVIDER_CLASS_NAMES[variant]}`;
+}
+
+// Each half lights up on its own, so the hover sits on the halves, not the shell.
+const SPLIT_BUTTON_HALF_HOVER_CLASS_NAMES: Record<SplitButtonVariant, string> =
+  {
+    primary:
+      'enabled:hover:bg-[color-mix(in_oklab,var(--bg-accent),#000_12%)] aria-expanded:bg-[color-mix(in_oklab,var(--bg-accent),#000_12%)]',
+    secondary: `${SECONDARY_SURFACE_HOVER_CLASS} ${SECONDARY_SURFACE_OPEN_CLASS}`,
+  };
+
+const SPLIT_BUTTON_HALF_CLASS_NAME =
+  'focus-ring focus-ring-inset flex items-center justify-center transition-colors disabled:cursor-not-allowed';
+
+// The label's inset matches `Button` at the same size; the chevron half is
+// square, as wide as the control is tall.
+const SPLIT_BUTTON_ACTION_PADDING_CLASS_NAMES: Record<SplitButtonSize, string> =
+  {
+    sm: 'px-2.5',
+    md: 'px-3',
+  };
+const SPLIT_BUTTON_MENU_WIDTH_CLASS_NAMES: Record<SplitButtonSize, string> = {
+  sm: 'w-7',
+  md: 'w-8',
+};
+
 export const SHARED_CONTROL_RECIPES = {
+  'split-button-action': ({ variant, size }: SplitButtonAppearance) =>
+    `${SPLIT_BUTTON_HALF_CLASS_NAME} ${SPLIT_BUTTON_HALF_HOVER_CLASS_NAMES[variant]} ${SPLIT_BUTTON_ACTION_PADDING_CLASS_NAMES[size]}`,
+  'split-button-menu': ({ variant, size }: SplitButtonAppearance) =>
+    `${SPLIT_BUTTON_HALF_CLASS_NAME} ${SPLIT_BUTTON_HALF_HOVER_CLASS_NAMES[variant]} ${SPLIT_BUTTON_MENU_WIDTH_CLASS_NAMES[size]}`,
   'disclosure-inline':
     // On touch the ::before grows the 22px line to a 46px target without moving it.
     "focus-ring relative inline-flex max-w-full items-center gap-1 rounded-md py-0.5 pr-1 text-left text-xs font-medium fg-secondary hover:fg-primary pointer-coarse:before:absolute pointer-coarse:before:inset-x-0 pointer-coarse:before:-inset-y-3 pointer-coarse:before:content-['']",
@@ -511,9 +587,20 @@ export const SHARED_CONTROL_RECIPES = {
     `${ruleScopes ? 'rounded-l' : 'rounded'} bg-accent-subtle px-3 py-1.5 text-xs font-medium fg-accent-strong transition-colors hover:bg-accent-subtle/80 pointer-coarse:min-h-11`,
   'approval-deny': ({ split }: { split: boolean }) =>
     `${split ? 'rounded-l' : 'rounded'} px-3 py-1.5 text-xs fg-secondary transition-colors hover:bg-fg-primary/[0.06] hover:fg-primary/80 pointer-coarse:min-h-11`,
-  'agent-frame-activate': ({ needsClick }: { needsClick: boolean }) =>
+  // `passThrough`: for the keyboard only, so touches reach the visual under it.
+  'agent-frame-activate': ({
+    needsClick,
+    passThrough,
+  }: {
+    needsClick: boolean;
+    passThrough: boolean;
+  }) =>
     `focus-ring focus-ring-inset absolute inset-0 bg-transparent ${
-      needsClick ? 'cursor-pointer' : 'cursor-default'
+      passThrough
+        ? 'pointer-events-none'
+        : needsClick
+          ? 'cursor-pointer'
+          : 'cursor-default'
     }`,
   'project-choice': ({ selected }: { selected: boolean }) =>
     `focus-ring flex min-w-0 flex-col justify-start gap-1 rounded-xl border px-4 py-3 text-left transition-colors disabled:cursor-not-allowed disabled:opacity-60 ${
@@ -926,12 +1013,18 @@ export const SHARED_CONTROL_RECIPES = {
     hasIcon,
     stretched,
     extent,
+    quiet = false,
+    meta = false,
   }: {
     hasIcon: boolean;
     stretched: boolean;
     extent: 'content' | 'fill' | 'remaining';
+    /** Chat meta text with tight padding, for transcript event rows. */
+    quiet?: boolean;
+    /** Chat meta text with normal row padding. */
+    meta?: boolean;
   }) =>
-    `focus-ring rounded-sm transition-colors hover:fg-primary group ${STEP_ROW_TEXT_CLASS} flex min-w-0 max-w-full items-center gap-2 py-1${hasIcon ? ' min-h-8' : ''} pointer-coarse:min-h-11 text-left${stretched ? ` ${STRETCHED_TOGGLE_CLASS}` : ''} ${{ content: '', fill: 'w-full', remaining: 'flex-1' }[extent]}`,
+    `focus-ring rounded-sm transition-colors hover:fg-primary group ${quiet || meta ? CHAT_META_TEXT_CLASS : STEP_ROW_TEXT_CLASS} flex min-w-0 max-w-full items-center gap-2 ${quiet ? 'py-0.5' : `py-1${hasIcon ? ' min-h-8' : ''}`} pointer-coarse:min-h-11 text-left${stretched ? ` ${STRETCHED_TOGGLE_CLASS}` : ''} ${{ content: '', fill: 'w-full', remaining: 'flex-1' }[extent]}`,
   'cost-row-open': ({
     density,
     selected,

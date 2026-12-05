@@ -517,7 +517,7 @@ function ProjectConnectorRowView({
             data-testid={`project-setup-connector-reconnect-prompt-${row.testKey}`}
           >
             {canReconnect ? (
-              'Its sign-in expired, so this project can’t use it.'
+              'Its login expired, so this project can’t use it.'
             ) : (
               <>
                 Ask an organization owner or admin to reconnect{' '}

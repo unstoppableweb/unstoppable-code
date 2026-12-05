@@ -72,7 +72,6 @@
   },
   "dictation": {
     "binaryName": "canopy-dictate",
-    "bundleId": "com.canopy.dictate",
     "displayName": "Canopy Dictate"
   },
   "web": {

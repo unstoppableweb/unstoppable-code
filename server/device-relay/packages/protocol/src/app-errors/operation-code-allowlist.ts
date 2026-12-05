@@ -26,6 +26,7 @@ export const APP_ERROR_OPERATION_CODES: ReadonlySet<string> = new Set([
   'worker.git.branch.invalidScope',
   'worker.git.branch.invalidStartPoint',
   'worker.git.branch.nameUnavailable',
+  'worker.git.branch.protected',
   'worker.git.branch.repositoryUnavailable',
   'worker.git.branch.scopeUnsupported',
   'worker.git.branch.uncommittedChanges',

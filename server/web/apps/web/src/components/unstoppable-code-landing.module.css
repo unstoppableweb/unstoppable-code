@@ -1,7 +1,10 @@
 .root {
+  /* The page surface. The sticky header paints the same surface, so a page
+     that sets its own background sets this too. */
+  --uc-page-surface: var(--bg-secondary);
   min-height: 100vh;
   overflow-x: clip;
-  background: var(--bg-secondary);
+  background: var(--uc-page-surface);
   color: var(--fg-primary);
   font-family: var(--font-inter), 'Helvetica Neue', Arial, sans-serif;
   /* Inherited by every heading, paragraph, and label on the landing. */
@@ -9,7 +12,7 @@
   /* The sticky header's height. The header and the phone menu derive from it,
      and so do the main min-height and the public-body offset in
      `unstoppable-marketing-pages.module.css`, whose `.marketingMain` always
-     renders inside this root. `.navDropdown`'s `top` is set by hand. */
+     renders inside this root. */
   --uc-header-height: 65px;
 }
 
@@ -154,14 +157,61 @@
   box-sizing: border-box;
 }
 
+/*
+ * The redesigned pages' surfaces (Daniil, 2026-12-02), chosen with the shell's
+ * `surface` prop: the page, the sticky header and the footer sit on bg-depth
+ * (changelog, download, login) or bg-base (home, connectors). The webpage
+ * behind them, what shows when it is scrolled past either end, is bg-depth.
+ * The lab paints it #000, but no theme role is pure black in dark mode
+ * (bg-depth is #060606 there) and this sheet may not hold color literals
+ * (`check-theme-token-usage`), so the darkest role stands in until the design
+ * system has a black role.
+ */
+.root[data-page-surface='depth'] {
+  --uc-page-surface: var(--bg-depth);
+}
+
+.root[data-page-surface='base'] {
+  --uc-page-surface: var(--bg-base);
+}
+
+:global(html):has(.root[data-page-surface]),
+:global(body):has(.root[data-page-surface]) {
+  background: var(--bg-depth);
+}
+
+/* The page's scrollbar never takes room (Daniil, 2026-12-02: "make sure
+ * scrollbar doesn't affect layout distribution"). The shared theme's custom
+ * `::-webkit-scrollbar` takes 10px whenever a page scrolls, and overlay-mode
+ * browsers ignore the reserved gutter, so a page that scrolls (home) sat 5px
+ * left of one that doesn't (log in) and the header shifted between them.
+ * Setting the standard `scrollbar-color` gives the page the browser's own
+ * scrollbar instead: an overlay one takes no width, and an always-visible one
+ * keeps the reserved gutter, so every page lays out the same. */
+:global(html):has(.root[data-page-surface]) {
+  scrollbar-color: color-mix(in oklab, var(--fg-primary) 30%, transparent)
+    transparent;
+}
+
 .root ::selection {
   background: var(--uc-accent-solid);
   color: var(--uc-on-accent-ink);
 }
 
-.root a {
-  color: inherit;
-  text-decoration: none;
+/* The redesigned pages (a page surface set) invert instead: a primary-ink
+ * highlight with the page's ink, as in the lab (Daniil, 2026-12-02). */
+.root[data-page-surface] ::selection {
+  background: var(--fg-primary);
+  color: var(--bg-base);
+}
+
+/* A reset, so it sits in Tailwind's base layer: the design system's buttons
+ * and links (utilities layer) keep their own ink and underline. */
+@layer base {
+  .root a {
+    color: inherit;
+    text-decoration: none;
+  }
 }
 
 .root button,
@@ -177,17 +227,17 @@
   z-index: 50;
   height: var(--uc-header-height);
   border-bottom: 0.5px solid transparent;
-  background: var(--bg-secondary);
-  transition: border-color 160ms ease;
+  background: var(--uc-page-surface, var(--bg-secondary));
 }
 
-/* The divider appears only once the page has scrolled under the header. */
-.header[data-scrolled='true'] {
-  border-bottom-color: var(--line-base);
-}
-
-/* Figma 48:16874: a 1200px column, logo | centered nav | actions, 24px apart. */
+/* Figma 48:16874: a 1200px column, logo | centred links | actions, 24px apart.
+ * Once the page has scrolled under the header, a hairline runs along its
+ * bottom at that column's width, not edge to edge, in the section dividers'
+ * colour (Daniil, 2026-12-01). The header itself has no background
+ * transition: fading from transparent left it see-through for a moment as the
+ * page started scrolling. */
 .headerInner {
+  position: relative;
   display: flex;
   width: min(1200px, 100% - 48px);
   height: 100%;
@@ -196,238 +246,117 @@
   gap: 24px;
 }
 
+.headerInner::after {
+  content: '';
+  position: absolute;
+  inset: auto 0 0;
+  height: var(--border-hairline);
+  background: var(--line-quaternary);
+  opacity: 0;
+  transition: opacity 160ms ease;
+  pointer-events: none;
+}
+
+.header[data-scrolled='true'] .headerInner::after {
+  opacity: 1;
+}
+
+/* The lockup's 139 viewBox units (UNSTOPPABLE_AI_LOGO_VIEW_WIDTH) at the 157px
+ * per 132 units the mark has always been drawn at, so the mark keeps its size
+ * and the bigger lettering (2026-12-02) adds the width. */
 .brandLogo {
   display: block;
-  width: 150px;
+  width: calc(139 * 157px / 132);
   height: 32px;
   flex: none;
   color: var(--bg-inverse);
 }
 
-.desktopNav {
-  position: relative;
-  display: flex;
-  min-width: 0;
-  flex: 1 1 0;
-  align-items: center;
-  justify-content: center;
-  gap: 4px;
-  color: var(--bg-inverse);
-  font-size: 14px;
-  font-weight: var(--font-weight-medium);
-  line-height: 20px;
-}
-
-.desktopNav > a,
-.loginButton,
-.tryButton {
-  position: relative;
-  transition:
-    opacity 160ms ease,
-    background-color 160ms ease;
-}
-
-/* Same 32px capsule geometry as the header pills (Figma 57:27983). The label
-   never wraps: a capsule has a fixed height, so a folded label would spill out
-   of it. A nav that runs out of room overflows instead. */
-.desktopNav > a {
-  display: inline-flex;
-  height: 32px;
-  min-height: 32px;
-  align-items: center;
-  padding: 0 14px;
-  white-space: nowrap;
-  border-radius: 999px;
-  font-size: 14px;
-  font-weight: var(--font-weight-medium);
-  line-height: 20px;
-}
-
-/* Every primary-nav item (Marketplace, Pricing, Domains) shares the dropdown
-   triggers' hover wash. */
-.desktopNav > a:hover {
-  background: var(--bg-base);
-}
-
-/* The current section (Marketplace on the public share pages) holds that wash.
-   Background only: selection never changes the label weight. */
-.desktopNav > a[aria-current='page'] {
-  background: var(--bg-base);
-}
-
-.navDropdownItem {
-  position: relative;
-  display: inline-flex;
-}
-
-.navDropdownItem::after {
+/* The centre links: Changelog, Connectors, GitHub and Domains, centred in the
+ * header whatever the widths of the logo and the actions (Daniil,
+ * 2026-12-02). 8 between the links, so their texts sit 32 apart. */
+.headerLinks {
   position: absolute;
-  top: 100%;
-  left: 0;
-  display: none;
-  width: 960px;
-  height: 28px;
-  content: '';
-}
-
-.navDropdownItem:hover::after,
-.navDropdownItem:focus-within::after {
-  display: block;
-}
-
-:where(.header) [data-control='marketing-nav-disclosure'] {
-  display: inline-flex;
-  height: 32px;
-  min-height: 32px;
-  align-items: center;
-  gap: 4px;
-  padding: 0 14px;
-  white-space: nowrap;
-  border: 0;
-  border-radius: 999px;
-  background: transparent;
-  color: inherit;
-  font: inherit;
-  font-size: 14px;
-  font-weight: var(--font-weight-medium);
-  line-height: 20px;
-  cursor: pointer;
-}
-
-:where(.header) [data-control='marketing-nav-disclosure']:hover,
-:where(.header)
-  [data-control='marketing-nav-disclosure'][aria-expanded='true'] {
-  background: var(--bg-base);
-}
-
-/*
- * Centered on the viewport rather than under its trigger: the header is
- * sticky at the top, so fixed positioning keeps the panel under the nav.
- */
-.navDropdown {
-  position: fixed;
-  top: 55px;
+  top: 50%;
   left: 50%;
-  z-index: 60;
-  width: 960px;
-  max-width: calc(100vw - 48px);
-  border: 0.5px solid color-mix(in oklab, var(--bg-inverse) 6%, transparent);
-  border-radius: 18px;
-  background: var(--bg-secondary);
-  box-shadow: var(--shadow-xl);
-  opacity: 0;
-  visibility: hidden;
-  pointer-events: none;
-  transform: translate(-50%, -8px);
-  transition:
-    opacity 120ms ease,
-    transform 120ms ease,
-    visibility 120ms ease;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  transform: translate(-50%, -50%);
 }
 
-/* Bridges the gap under the triggers so the pointer can travel into the panel. */
-.navDropdown::before {
+/* Each link is a 28px ghost capsule: 12px sides, 14/20 at weight 450, the
+ * secondary ink turning primary on hover and focus; the page that's open
+ * stays primary. */
+.headerLink {
+  position: relative;
+  z-index: 1;
+  display: inline-flex;
+  height: 28px;
+  align-items: center;
+  padding-inline: 12px;
+  border-radius: 9999px;
+  color: var(--fg-secondary);
+  font-size: var(--text-s);
+  font-weight: 450;
+  line-height: var(--text-s--line-height);
+  white-space: nowrap;
+  text-decoration: none;
+  transition: color 150ms ease;
+}
+
+.headerLink:hover,
+.headerLink:focus-visible,
+.headerLink[aria-current='page'] {
+  color: var(--fg-primary);
+}
+
+/* A hit area 8 bigger above and below each link, and 4 each side so the 8
+ * between links leaves no dead gap (Daniil, 2026-12-02: "tolerance, so my
+ * cursor can be 8px higher and still I can click on the item and see
+ * hover"). Invisible; the link stays 28 tall. */
+.headerLink::before {
   content: '';
   position: absolute;
-  top: -12px;
-  right: 0;
+  inset: -8px -4px;
+}
+
+/* The links' shared hover background (`HeaderNavLinks`): one bg-subtle
+ * capsule that slides between them. Placed by --hl-x and --hl-w; it moves on
+ * transform and resizes on width (a 28px-tall pill, so the width change
+ * costs next to nothing), 150ms on a strong ease-out, and fades in and out
+ * over 120ms. */
+.headerLinkHighlight {
+  position: absolute;
+  top: 50%;
   left: 0;
-  height: 12px;
+  width: var(--hl-w, 0px);
+  height: 28px;
+  margin-top: -14px;
+  border-radius: 9999px;
+  background: var(--bg-subtle);
+  opacity: 0;
+  pointer-events: none;
+  transform: translateX(var(--hl-x, 0px));
+  transition:
+    transform 150ms cubic-bezier(0.23, 1, 0.32, 1),
+    width 150ms cubic-bezier(0.23, 1, 0.32, 1),
+    opacity 120ms ease;
 }
 
-.navDropdownMenu {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  overflow: hidden;
-  border-radius: inherit;
-}
-
-.navDropdownMenu[hidden] {
-  display: none;
-}
-
-.navDropdownUseCaseColumns {
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-}
-
-.navDropdownOpen {
+.headerLinkHighlight[data-shown] {
   opacity: 1;
-  visibility: visible;
-  pointer-events: auto;
-  transform: translate(-50%, 0);
 }
 
-.navDropdownColumn {
-  min-width: 0;
-  padding: 24px 16px 18px;
+/* Placed without the slide on the first hover, then faded in where it is. */
+.headerLinkHighlight[data-instant] {
+  transition: opacity 120ms ease;
 }
 
-.navDropdownColumn:not(:first-child) {
-  border-left: 0.5px solid var(--bg-disabled);
-}
-
-.navDropdownColumnSpanTwo {
-  grid-column: span 2;
-}
-
-.navDropdownColumn > p {
-  margin: 0 0 12px;
-  padding: 0 14px;
-  color: var(--fg-tertiary);
-  font-size: 13px;
-}
-
-.navDropdownColumn > div {
-  display: flex;
-  flex-direction: column;
-}
-
-.navDropdownLinksTwoColumns {
-  display: grid !important;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  column-gap: 16px;
-}
-
-.navDropdownColumn a {
-  display: flex;
-  min-width: 0;
-  min-height: 48px;
-  flex-direction: column;
-  justify-content: center;
-  gap: 2px;
-  padding: 8px 14px;
-  border-radius: 10px;
-}
-
-.navDropdownColumn a:hover,
-.navDropdownColumn a:focus-visible {
-  background: var(--bg-base);
-  outline: none;
-}
-
-.navDropdownColumn strong {
-  overflow: hidden;
-  font-size: 14px;
-  font-weight: var(--font-weight-medium);
-  line-height: 19px;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.navDropdownColumn span {
-  overflow: hidden;
-  color: var(--fg-tertiary);
-  font-size: 12px;
-  line-height: 16px;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.navDropdownUseCaseColumns .navDropdownColumn strong,
-.navDropdownUseCaseColumns .navDropdownColumn span {
-  overflow: visible;
-  text-overflow: clip;
-  white-space: normal;
+@media (prefers-reduced-motion: reduce) {
+  .headerLinkHighlight {
+    transition: opacity 120ms ease;
+  }
 }
 
 .headerActions {
@@ -444,113 +373,10 @@
   max-width: none;
 }
 
-.headerSmartDownload > div > :is(button, a) {
-  width: auto;
-  height: 32px;
-  min-height: 32px;
-  padding: 0 18px;
-  border: 0.5px solid
-    color-mix(in oklab, var(--bg-inverse) 28%, var(--uc-accent-solid));
-  border-radius: 999px;
-  background: var(--uc-accent-solid);
-  color: var(--uc-on-accent-ink) !important;
-  font-size: 14px;
-  font-weight: var(--font-weight-medium);
-  white-space: nowrap;
-}
-
-/* Figma 57:27983 / 57:27985: 32px capsules, 14px side padding (design 16px, tightened on request). */
-.loginButton,
-.tryButton {
-  display: inline-flex;
-  height: 32px;
-  min-height: 32px;
-  align-items: center;
-  justify-content: center;
-  padding: 0 14px;
-  border-radius: 999px;
-  font-size: 14px;
-  font-weight: var(--font-weight-medium);
-  line-height: 20px;
-  white-space: nowrap;
-}
-
-.loginButton {
-  position: relative;
-  background: var(--bg-secondary);
-  color: var(--bg-inverse) !important;
-  box-shadow: var(--shadow-xs);
-}
-
-/* Figma 65:8259: a single 0.5px ring of 12% ink, drawn in the shadow's band. */
-.loginButton::after {
-  content: '';
-  position: absolute;
-  inset: -0.5px;
-  border: 0.5px solid color-mix(in oklab, var(--bg-inverse) 12%, transparent);
-  border-radius: inherit;
-  pointer-events: none;
-}
-
-.loginButton:hover {
-  background: var(--bg-base);
-}
-
-/* Same treatment as the hero's accent pill (Figma 57:27985 / 57:28008). */
-.tryButton {
-  border: 0.5px solid
-    color-mix(in oklab, var(--bg-inverse) 28%, var(--uc-accent-solid));
-  background: var(--uc-accent-solid);
-  color: var(--uc-on-accent-ink) !important;
-  /* Same treatment as the hero Download button (Figma 65:8256). */
-  box-shadow: none;
-  filter: drop-shadow(
-      0 2px 24px color-mix(in oklab, var(--bg-inverse) 8%, transparent)
-    )
-    drop-shadow(
-      0 2px 8px color-mix(in oklab, var(--bg-inverse) 4%, transparent)
-    );
-}
-
-/* Hover lifts the fill with an 8% white wash on an overlay, faded in. */
-.tryButton::after {
-  content: '';
-  position: absolute;
-  inset: 0;
-  border: 0.5px solid
-    color-mix(in oklab, var(--uc-on-accent-ink) 20%, transparent);
-  border-top-color: color-mix(
-    in oklab,
-    var(--uc-on-accent-ink) 40%,
-    transparent
-  );
-  border-bottom-color: color-mix(
-    in oklab,
-    var(--uc-on-accent-ink) 32%,
-    transparent
-  );
-  border-radius: inherit;
-  pointer-events: none;
-}
-
-.tryButton:hover::after {
-  background: color-mix(in oklab, var(--uc-on-accent-ink) 8%, transparent);
-}
-
-/* Icon-only repository link: the capsule's hit area and hover, no label. */
-.headerSourceLink {
-  position: relative;
-  display: inline-flex;
-  width: 32px;
-  height: 32px;
-  align-items: center;
-  justify-content: center;
-  border-radius: 999px;
-  color: var(--bg-inverse) !important;
-}
-
-.headerSourceLink:hover {
-  background: var(--bg-secondary);
+/* The header actions are design system buttons (`buttonClassName`); these
+ * classes only show, hide and place them. */
+.headerSignUpPhone {
+  display: none;
 }
 
 :where(.header) [data-control='marketing-nav-menu'] {
@@ -570,10 +396,77 @@
   height: 20px;
 }
 
+/* The menu button's two lines, set 1.5 units further apart than Lucide
+ * draws them (Daniil, 2026-12-03: "bigger gap between lines"). Open, each
+ * slides to the middle and turns 45 degrees its own way, a little longer,
+ * so the pair reads as the close mark (240ms, the strong ease-out). Units
+ * are the icon's 24 grid. */
+.menuGlyph {
+  display: grid;
+  place-items: center;
+}
+
+.menuGlyph line {
+  transform: translateY(-1.5px);
+  transform-origin: 12px 9px;
+  transition: transform 240ms cubic-bezier(0.23, 1, 0.32, 1);
+}
+
+.menuGlyph line:last-child {
+  transform: translateY(1.5px);
+  transform-origin: 12px 15px;
+}
+
+[aria-expanded='true'] > .menuGlyph line:first-child {
+  transform: translateY(3px) rotate(45deg) scaleX(1.2);
+}
+
+[aria-expanded='true'] > .menuGlyph line:last-child {
+  transform: translateY(-3px) rotate(-45deg) scaleX(1.2);
+}
+
 /*
- * The open menu keeps the page's own layout: the 24px side inset, 8% ink
- * hairlines, the sections' type scale, and the header's capsule buttons.
+ * The phone menu (Daniil, 2026-12-03: "polish hamburger menu on phones,
+ * animation on open, buttons, links"). One surface with the header over it,
+ * the page's 24px side inset, the links in the page title's 32/40 close
+ * together with no lines, and the header's two actions as full-width design
+ * system buttons at its foot.
+ *
+ * Motion: the surface fades in (140ms); the rows and the actions rise 8px
+ * into place one after another, 30ms apart, on the strong ease-out. Closing
+ * is one quicker fade (160ms, `MOBILE_MENU_CLOSE_MS`), with no stagger.
+ * Reduced motion keeps the fades and drops the rise.
  */
+.header {
+  --uc-menu-surface: var(--bg-primary);
+  --uc-menu-ease: cubic-bezier(0.23, 1, 0.32, 1);
+}
+
+/* The header's part of the menu's surface: a layer over the header's own
+ * background (the home page's is transparent at the top) and under its logo
+ * and buttons, reaching the panel's top edge. It fades in and out with the
+ * panel, so the whole background moves as one (Daniil, 2026-12-03: "animate
+ * hamburger menu bg fully, not partially"). The header drops its hairline
+ * meanwhile: header and links are one surface. */
+.header[data-menu-open='true']::before {
+  content: '';
+  position: absolute;
+  z-index: -1;
+  inset: 0;
+  bottom: calc(100% - var(--uc-header-height));
+  animation: uc-menu-in 140ms ease-out both;
+  background: var(--uc-menu-surface);
+  pointer-events: none;
+}
+
+.header[data-menu-closing='true']::before {
+  animation: uc-menu-out 160ms ease-in both;
+}
+
+.header.header[data-menu-open='true'] .headerInner::after {
+  opacity: 0;
+}
+
 .mobileMenu {
   position: absolute;
   top: var(--uc-header-height);
@@ -584,49 +477,25 @@
   height: calc(100dvh - var(--uc-header-height));
   flex-direction: column;
   overflow-y: auto;
-  padding: 8px 24px 24px;
-  background: var(--bg-secondary);
+  padding: 42px 24px max(24px, env(safe-area-inset-bottom));
+  animation: uc-menu-in 140ms ease-out both;
+  background: var(--uc-menu-surface);
+  /* A scroll that reaches the list's end stays in the menu. */
+  overscroll-behavior: contain;
   /* No visible scrollbar (touch devices overlay theirs anyway), so the
      list growing past the fold never shifts it and both insets stay 24px. */
   scrollbar-width: none;
+  -webkit-user-select: none;
   user-select: none;
+}
+
+.mobileMenu[data-state='closing'] {
+  animation: uc-menu-out 160ms ease-in both;
+  pointer-events: none;
 }
 
 .mobileMenu::-webkit-scrollbar {
   display: none;
-}
-
-/* Submenus slide open and fade in, like the FAQ rows. */
-.mobileMenu > nav > details {
-  interpolate-size: allow-keywords;
-}
-
-.mobileMenu > nav > details::details-content {
-  height: 0;
-  overflow: hidden;
-  transition:
-    height 250ms ease-out,
-    content-visibility 250ms allow-discrete;
-}
-
-.mobileMenu > nav > details[open]::details-content {
-  height: auto;
-}
-
-.mobileMenu > nav > details[open] .mobileSubmenu {
-  animation: mobile-submenu-in 200ms ease-out 40ms both;
-}
-
-@keyframes mobile-submenu-in {
-  from {
-    opacity: 0;
-    transform: translateY(-4px);
-  }
-
-  to {
-    opacity: 1;
-    transform: translateY(0);
-  }
 }
 
 .mobileMenu nav {
@@ -634,121 +503,117 @@
   flex-direction: column;
 }
 
-.mobileMenu > nav > a,
-.mobileMenu > nav > details > summary {
+.mobileMenu > nav > a {
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  padding: 16px 0;
-  border-bottom: 0.5px solid
-    color-mix(in oklab, var(--bg-inverse) 8%, transparent);
-  color: var(--bg-inverse);
-  font-size: 18px;
-  font-weight: var(--font-weight-medium);
-  line-height: 24px;
-  cursor: pointer;
-  list-style: none;
+  padding: 6px 0;
+  animation: uc-menu-rise 320ms var(--uc-menu-ease) both;
+  animation-delay: calc(80ms + var(--uc-menu-row, 0) * 30ms);
+  color: var(--fg-primary);
+  font-size: 2rem;
+  font-variation-settings: 'opsz' 32;
+  letter-spacing: -0.02em;
+  line-height: 2.5rem;
+  gap: 8px;
+  -webkit-tap-highlight-color: transparent;
+  touch-action: manipulation;
+  transition: color 120ms ease;
 }
 
-/* Full-width rows take the accent ink and an underline for the current section.
-   A background pill does not suit them, and colour alone would not mark the
-   row for a reader who cannot tell the accent from the body ink. */
+.mobileMenu > nav > a:nth-child(2) {
+  --uc-menu-row: 1;
+}
+
+.mobileMenu > nav > a:nth-child(3) {
+  --uc-menu-row: 2;
+}
+
+.mobileMenu > nav > a:nth-child(4) {
+  --uc-menu-row: 3;
+}
+
+.mobileMenu > nav > a:nth-child(n + 5) {
+  --uc-menu-row: 4;
+}
+
+/* A pressed row answers at once. */
+.mobileMenu > nav > a:active {
+  color: var(--fg-secondary);
+}
+
+.mobileMenu > nav > a:focus-visible {
+  border-radius: 4px;
+  outline: 2px solid var(--fg-secondary);
+  outline-offset: 2px;
+}
+
+/* Another site's mark (Lucide's arrow-up-right), quiet beside the label. */
+.mobileMenu > nav > a svg {
+  width: 24px;
+  height: 24px;
+  flex: none;
+  color: var(--fg-tertiary);
+}
+
+/* The current section's row in the accent ink with an underline: colour
+   alone would not mark it for a reader who cannot tell the accent from the
+   body ink. The underline is the word's own colour at 30%, the download
+   page's link underline (Daniil, 2026-12-03: "alpha underline"). */
 .mobileMenu > nav > a[aria-current='page'] {
   color: var(--uc-accent-text);
   text-decoration: underline;
+  text-decoration-color: color-mix(in oklab, currentColor 30%, transparent);
   text-decoration-thickness: 2px;
   text-underline-offset: 6px;
 }
 
-.mobileMenu summary::-webkit-details-marker {
-  display: none;
-}
-
-.mobileSubmenu {
-  display: grid;
-  padding: 16px 0 20px;
-  gap: 24px;
-  border-bottom: 0.5px solid
-    color-mix(in oklab, var(--bg-inverse) 8%, transparent);
-}
-
-.mobileSubmenu section > p {
-  margin: 0 0 4px;
-  color: var(--fg-tertiary);
-  font-size: 13px;
-  line-height: 20px;
-}
-
-.mobileSubmenu section > a {
-  display: flex;
-  padding: 8px 0;
-  color: var(--bg-inverse);
-  font-size: 16px;
-  line-height: 24px;
-}
-
+/* The actions: two full-width design system buttons (`buttonClassName`),
+ * the main one on top; these rules only place them. */
 .mobileMenuActions {
   display: grid;
   margin-top: auto;
   padding-top: 24px;
-  gap: 12px;
+  animation: uc-menu-rise 320ms var(--uc-menu-ease) both;
+  animation-delay: 160ms;
+  gap: 16px;
 }
 
-.mobileMenuActions a {
-  position: relative;
-  display: flex;
-  height: 44px;
-  align-items: center;
-  justify-content: center;
-  border-radius: 999px;
-  background: var(--bg-secondary);
-  color: var(--bg-inverse);
-  font-size: 16px;
-  font-weight: var(--font-weight-medium);
-  line-height: 24px;
-  box-shadow: var(--shadow-xs);
+@keyframes uc-menu-in {
+  from {
+    opacity: 0;
+  }
 }
 
-/* Same single 0.5px ring as the header's Log in button. */
-.mobileMenuActions a::after {
-  content: '';
-  position: absolute;
-  inset: -0.5px;
-  border: 0.5px solid color-mix(in oklab, var(--bg-inverse) 12%, transparent);
-  border-radius: inherit;
-  pointer-events: none;
+@keyframes uc-menu-out {
+  to {
+    opacity: 0;
+  }
 }
 
-/* The primary is the hero's large accent button: darkened ring, two soft
-   ambient shadows, and a white inset highlight around the edge. */
-.mobileMenuActions a:last-child {
-  border: 0.5px solid
-    color-mix(in oklab, var(--bg-inverse) 28%, var(--uc-accent-solid));
-  background: var(--uc-accent-solid);
-  color: var(--uc-on-accent-ink);
-  box-shadow: none;
-  filter: drop-shadow(
-      0 2px 24px color-mix(in oklab, var(--bg-inverse) 8%, transparent)
-    )
-    drop-shadow(
-      0 2px 8px color-mix(in oklab, var(--bg-inverse) 4%, transparent)
-    );
+@keyframes uc-menu-rise {
+  from {
+    opacity: 0;
+    transform: translateY(8px);
+  }
 }
 
-.mobileMenuActions a:last-child::after {
-  inset: 0;
-  border: 0.5px solid
-    color-mix(in oklab, var(--uc-on-accent-ink) 20%, transparent);
-  border-top-color: color-mix(
-    in oklab,
-    var(--uc-on-accent-ink) 40%,
-    transparent
-  );
-  border-bottom-color: color-mix(
-    in oklab,
-    var(--uc-on-accent-ink) 32%,
-    transparent
-  );
+@media (prefers-reduced-motion: reduce) {
+  .menuGlyph line {
+    transition: none;
+  }
+
+  .mobileMenu > nav > a,
+  .mobileMenuActions {
+    animation: none;
+  }
+}
+
+/* The menu button is gone from here up, so is the menu (it closes itself on
+ * the way, and would show for its fade out). */
+@media (min-width: 1025px) {
+  .mobileMenu {
+    display: none;
+  }
 }
 
 .hero {
@@ -1489,137 +1354,187 @@
 }
 
 /*
- * Mirrors the unstoppable.ai storefront footer, measured on the live site:
- * base-grey surface with a 1px top rule, 80px top padding, a 162px brand
- * column beside five 211px link columns that start 40px down, 13px medium
- * headings, 13px links on a 34px pitch, then a 1px rule, the policy row, and a 12px copyright.
+ * The site footer (Daniil, 2026-12-02), on the landing grid and in the design
+ * system's text styles: everything at text-s (14/20), headings in the primary
+ * ink, links tertiary turning primary on hover, links on a 32px pitch with
+ * the first 40 under its heading. Rows span the grid's content width; from
+ * 1080px the mark sits on column line 1 and the three groups start on column
+ * line 14 of the 38. It paints the page surface, or `--uc-footer-surface`
+ * when a page sets one.
  */
 .landingFooter {
-  border-top: 0.5px solid var(--bg-disabled);
-  background: var(--bg-secondary);
-  color: var(--bg-inverse);
-}
-
-/*
- * Dark footer, used after an inverse section so the page ends in one color.
- * Ink is the page surface (white in light mode) at the same relative
- * strengths the light footer uses for headings, links, rules, and the
- * copyright.
- */
-.landingFooterDark {
-  border-top: 0;
-  background: var(--bg-inverse);
-  color: var(--bg-secondary);
-}
-
-.landingFooterDark .footerBrandColumn > a,
-.landingFooterDark .footerNav h2 {
-  color: var(--bg-secondary);
-}
-
-.landingFooterDark .footerNav a,
-.landingFooterDark .footerUtilityLinks a,
-.landingFooterDark .footerBottom > p {
-  color: color-mix(in oklab, var(--bg-secondary) 64%, transparent);
-}
-
-.landingFooterDark .footerNav a:hover,
-.landingFooterDark .footerUtilityLinks a:hover {
-  color: var(--bg-secondary);
-}
-
-.landingFooterDark .footerDivider {
-  background: color-mix(in oklab, var(--bg-secondary) 12%, transparent);
+  background: var(--uc-footer-surface, var(--uc-page-surface));
+  color: var(--fg-primary);
+  font-size: var(--text-s);
+  line-height: var(--text-s--line-height);
 }
 
 .footerTop,
-.footerDivider,
 .footerBottom {
-  width: min(1216px, calc(100% - 40px));
-  margin-right: auto;
-  margin-left: auto;
+  width: min(1200px, calc(100% - 48px));
+  margin-inline: auto;
 }
 
+/* The divider above the footer spans the grid's content width, not the page,
+ * in the section dividers' colour. 64 from it to the mark and headings, 96
+ * under the links. */
 .footerTop {
+  position: relative;
   display: grid;
-  padding-top: 80px;
-  grid-template-columns: 162px minmax(0, 1fr);
+  padding-block: 64px 96px;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 48px 24px;
 }
 
-.footerBrandColumn {
-  display: flex;
-  min-height: 304px;
-  flex-direction: column;
-  align-items: flex-start;
+.footerTop::before,
+.footerBottom::before {
+  content: '';
+  position: absolute;
+  inset: 0 0 auto;
+  height: var(--border-hairline);
+  background: var(--line-quaternary);
+  pointer-events: none;
 }
 
-.footerBrandColumn > a {
-  display: inline-flex;
-  padding: 2px 0 0 2px;
-  color: var(--bg-inverse);
+.footerMark {
+  display: block;
+  width: 36px;
+  height: 36px;
+  color: var(--fg-primary);
+  grid-column: 1 / -1;
 }
 
-.footerBrandColumn > a svg {
+.footerMark svg {
+  display: block;
   width: 36px;
   height: 36px;
 }
 
 .footerNav {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
+  grid-column: 1 / -1;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 48px 24px;
 }
 
-.footerNav section {
-  display: flex;
-  min-width: 0;
-  flex-direction: column;
-  align-items: flex-start;
-  gap: 14px;
-  padding-left: 40px;
-}
-
-.footerNav h2 {
-  margin: 0 0 6px;
-  color: var(--bg-inverse);
-  font-size: 13px;
-  font-weight: var(--font-weight-medium);
-  line-height: 23px;
-}
-
-.footerNav a,
-.footerUtilityLinks a {
-  color: var(--fg-tertiary);
-  font-size: 13px;
+.footerGroup h2 {
+  margin: 0 0 20px;
+  color: var(--fg-primary);
+  font-size: var(--text-s);
   font-weight: 400;
-  line-height: 20px;
+  line-height: var(--text-s--line-height);
 }
 
-.footerNav a:hover,
-.footerUtilityLinks a:hover {
-  color: var(--bg-inverse);
+.footerGroup ul {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
 }
 
-.footerDivider {
-  height: 1px;
-  margin-top: 80px;
-  background: var(--bg-disabled);
+.footerGroup a {
+  color: var(--fg-tertiary);
+  text-wrap: pretty;
 }
 
+.footerGroup a:hover,
+.footerMark:hover {
+  color: var(--fg-primary);
+}
+
+/* The bottom row a step smaller, text-xs (13/18): the copyright in the
+ * primary ink and the legal links beside it in tertiary, 32 apart, with the
+ * same 32 above and below. */
 .footerBottom {
-  padding: 24px 0 56px;
-}
-
-.footerUtilityLinks {
+  position: relative;
   display: flex;
   flex-wrap: wrap;
+  align-items: baseline;
   gap: 8px 24px;
+  padding-block: 32px;
+  font-size: var(--text-xs);
+  line-height: var(--text-xs--line-height);
 }
 
 .footerBottom > p {
-  margin: 16px 0 0;
+  margin: 0;
+  color: var(--fg-primary);
+}
+
+.footerLegal {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 32px;
+}
+
+.footerLegal a {
   color: var(--fg-tertiary);
-  font-size: 12px;
-  line-height: 18px;
+}
+
+.footerLegal a:hover {
+  color: var(--fg-primary);
+}
+
+/* Phones: the legal links are the Legal column up in the groups, so the
+ * bottom row holds the copyright alone (Daniil, 2026-12-03: the six links
+ * wrapped to three lines there). */
+@media (max-width: 719px) {
+  .footerLegal {
+    display: none;
+  }
+
+  /* 48 from the divider to the mark there (Daniil, 2026-12-03: was 64). */
+  .footerTop {
+    padding-top: 48px;
+  }
+}
+
+@media (min-width: 720px) {
+  .footerNav {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+
+  .footerLegalGroup {
+    display: none;
+  }
+}
+
+/* On the 38-column grid: the mark from line 1, three equal groups from line
+ * 14 to the right edge (seven columns each, two-column gutters, on lines 14,
+ * 23 and 32), and in the bottom row the legal links from line 14 under the
+ * first group. */
+@media (min-width: 1080px) {
+  .footerTop,
+  .footerBottom {
+    display: grid;
+    grid-template-columns: repeat(38, minmax(0, 1fr));
+    column-gap: 0;
+  }
+
+  .footerMark,
+  .footerBottom > p {
+    grid-column: 1 / 14;
+  }
+
+  .footerNav,
+  .footerLegal {
+    grid-column: 14 / 39;
+  }
+
+  .footerNav {
+    grid-template-columns: 7fr 2fr 7fr 2fr 7fr;
+    column-gap: 0;
+  }
+
+  .footerGroup:nth-child(2) {
+    grid-column: 3;
+  }
+
+  .footerGroup:nth-child(3) {
+    grid-column: 5;
+  }
 }
 
 .productHomepageMain {
@@ -1691,19 +1606,6 @@
   margin: 24px auto 0;
 }
 
-/* The narrowest desktop band. With Pricing in the nav and the widest actions
-   pair ("Request status" + "Request access"), the five nav items need about
-   512px and the row has 505px at 1025px, or 490px where a classic scrollbar
-   takes its 15px gutter. Tighter capsules free 40px. Past about 1047px the
-   14px padding fits again in that worst case; the band runs a little wider to
-   leave room for a wider scrollbar or font. */
-@media (min-width: 1025px) and (max-width: 1080px) {
-  .desktopNav > a,
-  :where(.header) [data-control='marketing-nav-disclosure'] {
-    padding: 0 10px;
-  }
-}
-
 @media (max-width: 1024px) {
   /* Marketing scrollbars overlay; a reserved gutter leaves a blank edge. */
   :global(html):has(.root) {
@@ -1726,59 +1628,89 @@
     padding: 0;
   }
 
-  .desktopNav,
+  /* The centre links fold into the menu, as the old primary navigation did,
+     or they would push the page wider on a phone. On a phone Log in is the
+     one action, as a ghost button; Download lives in the open menu. */
+  .headerLinks,
   .headerSmartDownload,
-  .headerSourceLink,
-  .tryButton {
+  .headerDownloadLink,
+  .headerSignUp {
     display: none;
   }
 
-  .loginButton {
-    display: inline-flex;
-    margin-left: auto;
-    background: var(--uc-accent-solid);
-    color: var(--uc-on-accent-ink) !important;
-    box-shadow: none;
+  /* Log in and the menu button stand 4px closer than the desktop actions
+     (Daniil, 2026-12-03). */
+  .headerActions {
+    gap: 8px;
   }
 
-  /* The glyph, not the 32px hit area, aligns with the header's right edge. */
+  /* The ghost button's ink at rest is the secondary grey; here it is the
+     header's one text action beside the logo, so it takes the primary ink
+     (Daniil, 2026-12-03: "fg primary"). A deviation from the ghost recipe,
+     on this button only. */
+  .header .headerSignUpPhone {
+    display: inline-flex;
+    margin-left: auto;
+    color: var(--fg-primary);
+  }
+
+  /* The glyph, not the 32px hit area, aligns with the header's right edge:
+     the button's 6px around its 20px icon, and the 4 of the icon's 24 units
+     from the lines' round ends to its edge. */
   :where(.header) [data-control='marketing-nav-menu'] {
     display: inline-flex;
-    margin-right: -8.5px;
+    margin-right: calc(-6px - 20px * 4 / 24);
   }
 
   /* The open menu carries its own Download, so the header's steps aside. */
-  .header[data-menu-open='true'] .tryButton,
+  .header[data-menu-open='true'] .headerDownloadLink,
   .header[data-menu-open='true'] .headerSmartDownload {
     display: none;
+  }
+
+  /* So does the header's Log in: the menu has it at its foot. It keeps its
+     room, so the menu button does not move. */
+  .headerSignUpPhone {
+    transition:
+      opacity 150ms ease,
+      visibility 150ms;
+  }
+
+  .header[data-menu-open='true'] .headerSignUpPhone {
+    opacity: 0;
+    visibility: hidden;
+  }
+}
+
+/* Phones: the lockup sits 1px lower in the header, level with Log in and the
+ * menu button (Daniil, 2026-12-03: "1px lower"). */
+@media (max-width: 719px) {
+  .brandLogo {
+    translate: 0 1px;
+  }
+}
+
+/* Below this the lockup, Log in and the menu button cannot share the row, so
+ * the logo's link shows the mark alone: it clips the lockup after the mark's
+ * 22 viewBox units (Daniil, 2026-12-03: "in such small breakpoints hide
+ * unstoppable.ai label"). */
+@media (max-width: 319px) {
+  .brandLink {
+    width: calc(22 * 155px / 132);
+    flex: none;
+    overflow: hidden;
   }
 }
 
 /* Below this the logo, Download, and menu control cannot share the row. */
 @media (max-width: 359px) {
-  .tryButton,
+  .headerDownloadLink,
   .headerSmartDownload {
     display: none;
   }
 
   .websiteBuilderExamples button {
     flex-basis: calc((100% - 24px) / 3);
-  }
-
-  .footerTop {
-    padding-top: 80px;
-    grid-template-columns: 112px minmax(0, 1fr);
-    gap: 36px;
-  }
-
-  .footerNav {
-    display: grid;
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: 36px 28px;
-  }
-
-  .footerNav section {
-    padding-left: 0;
   }
 }
 
@@ -1789,12 +1721,11 @@
   }
 
   .brandLogo {
-    width: 148px;
+    width: calc(139 * 155px / 132);
     height: 32px;
   }
 
-  /* Same 32px capsule as on desktop. */
-  .tryButton {
+  .headerDownloadLink {
     margin-left: auto;
   }
 
@@ -2085,46 +2016,6 @@
   .providerStripCompact .cliTile {
     padding: 0 14px;
     font-size: 13px;
-  }
-
-  .footerTop,
-  .footerDivider,
-  .footerBottom {
-    width: calc(100% - 32px);
-  }
-
-  .footerTop {
-    padding-top: 48px;
-    grid-template-columns: 1fr;
-    gap: 44px;
-  }
-
-  .footerBrandColumn {
-    min-height: 0;
-  }
-
-  .footerNav {
-    display: grid;
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: 36px 24px;
-  }
-
-  .footerNav section {
-    gap: 2px;
-  }
-
-  .footerNav a {
-    display: flex;
-    min-height: 44px;
-    align-items: center;
-  }
-
-  .footerDivider {
-    margin-top: 56px;
-  }
-
-  .footerBottom {
-    padding-bottom: 40px;
   }
 }
 

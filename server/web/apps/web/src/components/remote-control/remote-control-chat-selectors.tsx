@@ -319,8 +319,8 @@ function ChatMessagePart({ part }: { part: unknown }): ReactNode {
   return (
     <Surface
       as="li"
-      variant="group"
-      size="small"
+      variant="subtle"
+      corner="8"
       data-testid="remote-control-chat-message-part"
       data-kind={kind}
     >

@@ -9,7 +9,14 @@
  * - `POST /api/v1/slack/thread-context/file` with `{ chatId, handle }`
  *   returns one file from a message a read returned.
  *
- * Neither takes a channel, thread or Slack id: the web reads them from the
+ * A third route carries no Slack content (slack work tracking):
+ *
+ * - `POST /api/v1/slack/thread-updates` with `{ chatId }` asks the web to
+ *   check the caller's tracked Slack requests in that tab soon, after a turn
+ *   there ended. It answers `{ ok: true }` whether or not anything matched,
+ *   and grants nothing: the reply worker still checks every read and post.
+ *
+ * None takes a channel, thread or Slack id: the web reads them from the
  * mapping row recorded for the caller's own tab. Cursors and handles are the
  * web's own signed tokens, opaque here. Both routes answer
  * `{ error: <refusal>, code: <refusal> }` on any refusal, and
@@ -18,6 +25,7 @@
 import { z } from 'zod';
 
 export const SLACK_THREAD_CONTEXT_PATH = '/api/v1/slack/thread-context';
+export const SLACK_THREAD_UPDATES_PATH = '/api/v1/slack/thread-updates';
 export const SLACK_THREAD_CONTEXT_FILE_PATH =
   '/api/v1/slack/thread-context/file';
 
@@ -55,6 +63,8 @@ export const SLACK_THREAD_FILE_DEADLINE_MS = 25_000;
 /** The desktop's request timeouts, above the web's deadlines. */
 export const SLACK_THREAD_READ_CLIENT_TIMEOUT_MS = 20_000;
 export const SLACK_THREAD_FILE_CLIENT_TIMEOUT_MS = 30_000;
+/** The desktop's request timeout for a thread-updates wake. */
+export const SLACK_THREAD_UPDATES_CLIENT_TIMEOUT_MS = 10_000;
 /** Largest request body either route reads. */
 export const SLACK_THREAD_CONTEXT_MAX_BODY_BYTES = 4 * 1024;
 
@@ -94,6 +104,24 @@ export const slackThreadFileRequestSchema = z.strictObject({
 });
 export type SlackThreadFileRequest = z.infer<
   typeof slackThreadFileRequestSchema
+>;
+
+/**
+ * A thread-updates wake. Refusals reuse `unauthorized`, `invalid_request` and
+ * `unavailable` from `SLACK_THREAD_CONTEXT_REFUSALS`.
+ */
+export const slackThreadUpdatesRequestSchema = z.strictObject({
+  chatId: chatIdSchema,
+});
+export type SlackThreadUpdatesRequest = z.infer<
+  typeof slackThreadUpdatesRequestSchema
+>;
+
+export const slackThreadUpdatesResponseSchema = z.strictObject({
+  ok: z.literal(true),
+});
+export type SlackThreadUpdatesResponse = z.infer<
+  typeof slackThreadUpdatesResponseSchema
 >;
 
 /** `image`, `text` (opened as text, SVG included), or `other` (listed only). */

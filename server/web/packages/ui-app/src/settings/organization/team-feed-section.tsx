@@ -682,7 +682,7 @@ export function TeamFeedSection({
     );
   } else if (items.length === 0) {
     body = (
-      <Surface variant="raised">
+      <Surface variant="elevated" corner="16">
         {error && (
           <div className="px-6 pt-6">
             <ErrorBanner

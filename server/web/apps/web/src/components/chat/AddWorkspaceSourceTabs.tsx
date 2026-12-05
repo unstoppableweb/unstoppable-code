@@ -175,7 +175,7 @@ export function AddWorkspaceSourceTabs({
         {coworkFields}
       </div>
       {repositorySource === null ? null : (
-        <Surface variant="group" padding="default" gap="group">
+        <Surface variant="subtle" padding="default" gap="group">
           <div className="flex flex-col gap-2">
             <div className="text-s font-medium fg-primary">
               {ADD_WORKSPACE_SOURCE_COPY.sourceLabel}

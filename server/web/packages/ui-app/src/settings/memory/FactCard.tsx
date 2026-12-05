@@ -75,7 +75,8 @@ function FactCardComponent({ fact, onSelect }: FactCardProps): JSX.Element {
   return (
     <Surface
       as="article"
-      variant="card"
+      variant="base"
+      corner="16"
       interactive={onSelect !== undefined}
       padding="default"
       data-testid={`memory-fact-${fact.id}`}

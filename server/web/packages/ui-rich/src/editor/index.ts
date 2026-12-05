@@ -44,5 +44,9 @@ export {
   serializeEditorValue,
 } from './slate-utils';
 export { fillEditorDraft, readEditorDraft } from './editor-draft';
+export {
+  commitPendingInsertion,
+  setPendingInsertion,
+} from './pending-insertion';
 export { createEmptyValue } from '../types';
 export { appendDraftText, richDraftHasContent } from './append-draft-text';

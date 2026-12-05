@@ -1,5 +1,6 @@
 import { Stack } from '@canopy/ui-shared/primitives/Stack';
 import type { JSX } from 'react';
+import { LegalDocument } from '@/components/landing/legal-document';
 import { LEGAL_ENTITY } from '@/lib/landing-copy';
 
 /**
@@ -13,6 +14,11 @@ interface LegalSection {
   heading: string;
   body: string[];
 }
+
+const EFFECTIVE_DATE = 'October 6, 2026';
+
+/** The entity's name ends in "Inc.", which closes the sentence too. */
+const INTRO = `Please read these Terms carefully. They govern your use of the Service provided by ${LEGAL_ENTITY}${LEGAL_ENTITY.endsWith('.') ? '' : '.'}`;
 
 const SECTIONS: LegalSection[] = [
   {
@@ -147,14 +153,30 @@ function contactSection(contactEmail: string): LegalSection {
  */
 export function TermsContent({
   contactEmail,
+  layout = 'plain',
 }: {
   /** The resolved brand's `web.legalEmail`; null omits the Contact section. */
   contactEmail: string | null;
+  /** `landing` is the redesigned marketing page (see `LegalDocument`). */
+  layout?: 'plain' | 'landing';
 }): JSX.Element {
   const sections =
     contactEmail === null
       ? SECTIONS
       : [...SECTIONS, contactSection(contactEmail)];
+  if (layout === 'landing') {
+    return (
+      <LegalDocument
+        effectiveDate={EFFECTIVE_DATE}
+        intro={INTRO}
+        sections={sections.map(({ heading, body }) => ({
+          heading,
+          paragraphs: body,
+        }))}
+        title="Terms of Service"
+      />
+    );
+  }
   return (
     <article className="mx-auto flex w-full max-w-3xl flex-col gap-10 px-4 py-16 sm:px-6 lg:px-8">
       <Stack gap="section">
@@ -162,12 +184,11 @@ export function TermsContent({
           <h1 className="text-3xl font-semibold text-balance sm:text-4xl">
             Terms of Service
           </h1>
-          <p className="text-s fg-secondary">Effective date: October 6, 2026</p>
+          <p className="text-s fg-secondary">
+            Effective date: {EFFECTIVE_DATE}
+          </p>
         </Stack>
-        <p className="text-m text-pretty fg-secondary">
-          Please read these Terms carefully. They govern your use of the Service
-          provided by {LEGAL_ENTITY}.
-        </p>
+        <p className="text-m text-pretty fg-secondary">{INTRO}</p>
       </Stack>
       <div className="flex flex-col gap-8">
         {sections.map(({ heading, body }) => (

@@ -18,7 +18,7 @@ type SharedConnectionStatus = OrganizationConnection['status'];
 const STATUS: Partial<
   Record<SharedConnectionStatus, { label: string; tone: BadgeTone }>
 > = {
-  needsSignIn: { label: 'Needs sign-in', tone: 'warning' },
+  needsSignIn: { label: 'Needs login', tone: 'warning' },
   pending: { label: 'Not signed in', tone: 'warning' },
   disconnected: { label: 'Disconnected', tone: 'neutral' },
 };
@@ -118,10 +118,10 @@ export function SignInPendingRow({
     <div className={SETTINGS_CARD_ROW_CLASS} data-testid={testId}>
       <p className="text-xs text-pretty fg-secondary">
         {connectionName === undefined ? (
-          'Finish signing in with your browser, then come back here.'
+          'Finish logging in with your browser, then come back here.'
         ) : (
           <>
-            Finish signing in to{' '}
+            Finish logging in to{' '}
             <span className={REPLAY_MASK_CLASS}>{connectionName}</span> with
             your browser, then come back here.
           </>
@@ -133,7 +133,7 @@ export function SignInPendingRow({
         onClick={onOpen}
         data-testid={openTestId}
       >
-        Open sign-in
+        Open login
       </Button>
     </div>
   );

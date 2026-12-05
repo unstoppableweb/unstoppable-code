@@ -48,7 +48,7 @@ export function LoginNoticeLine({
         offered
           ? step === 'signup'
             ? 'Sign up to continue'
-            : 'Sign in to continue'
+            : 'Log in to continue'
           : 'Chats use AI Credits'
       }
       className="w-full"
@@ -58,7 +58,7 @@ export function LoginNoticeLine({
         ? ownSourcesSentence(ownSourcesOffered)
         : step === 'signup'
           ? 'You can buy credits after you sign up.'
-          : 'You can buy credits after you sign in.'}
+          : 'You can buy credits after you log in.'}
     </Notice>
   );
 }

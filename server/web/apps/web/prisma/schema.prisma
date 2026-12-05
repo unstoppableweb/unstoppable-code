@@ -376,6 +376,10 @@ model User {
   slackLinkAttempts                 SlackLinkAttempt[]
   slackConnectIntents               SlackConnectIntent[]
   slackMentionDispatches            SlackMentionDispatch[]
+  channelAccountLinks               ChannelAccountLink[]
+  channelLinkAttempts               ChannelLinkAttempt[]
+  channelDispatches                 ChannelDispatch[]
+  channelWebhookTokens              ChannelWebhookToken[]
   agentCloudEntityIdentities        AgentCloudEntityIdentity[]
   hostedRemoteControllerDevice      HostedRemoteControllerDevice?
   hostedRemoteSessionLeases         HostedRemoteSessionLease[]
@@ -1386,6 +1390,9 @@ model OrganizationConfig {
   enforceMemberModelGateway          Boolean @default(false) @map("enforce_member_model_gateway")
   modelGatewayDisplayName            String? @map("model_gateway_display_name") @db.VarChar(64)
   modelGatewayBaseUrl                String? @map("model_gateway_base_url")
+  // The preset a custom URL belongs to (`ibm-bob`), so a self-hosted Bob keeps
+  // Bob's discovery and adapter. Null: the URL alone decides.
+  modelGatewayKind                   String? @map("model_gateway_kind") @db.VarChar(32)
   modelGatewayModels                 Json?   @map("model_gateway_models")
   modelGatewayEnforced               Boolean @default(false) @map("model_gateway_enforced")
   modelGatewayPromptCachePassthrough Boolean @default(true) @map("model_gateway_prompt_cache_passthrough")
@@ -10959,6 +10966,7 @@ model AgentConnection {
   tokens                   AgentConnectionToken[]
   authorizationCodes       OAuthAuthorizationCode[]
   slackAccountLink         SlackAccountLink?
+  channelAccountLink       ChannelAccountLink?
   events                   AgentConnectionEvent[]
   pendingActions           AgentPendingAction[]
   organizationAccess       AgentConnectionOrganizationAccess[]
@@ -11208,6 +11216,9 @@ model AgentRemoteIdentity {
   taskOrigins              AgentRemoteTaskOrigin[]
   slackAccountLinks        SlackAccountLink[]
   slackConnectIntents      SlackConnectIntent[]
+  channelAccountLinks      ChannelAccountLink[]
+  channelLinkAttempts      ChannelLinkAttempt[]
+  channelWebhookTokens     ChannelWebhookToken[]
   createdAt                DateTime                    @default(now()) @map("created_at") @db.Timestamptz(3)
   updatedAt                DateTime                    @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(3)
 
@@ -13225,79 +13236,132 @@ model SlackEvent {
 /// row is also written for a direct message to the bot (`source`
 /// `direct_message`).
 model SlackMentionDispatch {
-  id                 BigInt     @id @default(autoincrement())
-  slackEventId       BigInt     @unique @map("slack_event_id")
-  slackEvent         SlackEvent @relation(fields: [slackEventId], references: [id], onDelete: Cascade)
-  teamId             String     @map("team_id") @db.VarChar(32)
-  appId              String     @map("app_id") @db.VarChar(32)
-  eventId            String     @map("event_id") @db.VarChar(32)
-  channelId          String     @map("channel_id") @db.VarChar(32)
-  threadTs           String     @map("thread_ts") @db.VarChar(32)
-  messageTs          String     @map("message_ts") @db.VarChar(32)
-  senderUserId       String     @map("sender_user_id") @db.VarChar(32)
-  userId             Int        @map("user_id")
-  user               User       @relation(fields: [userId], references: [id], onDelete: Cascade)
-  slackAccountLinkId Int        @map("slack_account_link_id")
+  id                      BigInt                @id @default(autoincrement())
+  slackEventId            BigInt                @unique @map("slack_event_id")
+  slackEvent              SlackEvent            @relation(fields: [slackEventId], references: [id], onDelete: Cascade)
+  teamId                  String                @map("team_id") @db.VarChar(32)
+  appId                   String                @map("app_id") @db.VarChar(32)
+  eventId                 String                @map("event_id") @db.VarChar(32)
+  channelId               String                @map("channel_id") @db.VarChar(32)
+  threadTs                String                @map("thread_ts") @db.VarChar(32)
+  messageTs               String                @map("message_ts") @db.VarChar(32)
+  senderUserId            String                @map("sender_user_id") @db.VarChar(32)
+  userId                  Int                   @map("user_id")
+  user                    User                  @relation(fields: [userId], references: [id], onDelete: Cascade)
+  slackAccountLinkId      Int                   @map("slack_account_link_id")
   // `AgentRemoteIdentity.externalId` of the computer the mention went to.
-  remoteId           String     @map("remote_id") @db.Uuid
-  relayDeviceId      String     @map("relay_device_id") @db.VarChar(128)
-  chatId             String     @map("chat_id") @db.VarChar(64)
-  userMessageId      String     @unique @map("user_message_id") @db.VarChar(64)
+  remoteId                String                @map("remote_id") @db.Uuid
+  relayDeviceId           String                @map("relay_device_id") @db.VarChar(128)
+  chatId                  String                @map("chat_id") @db.VarChar(64)
+  userMessageId           String                @unique @map("user_message_id") @db.VarChar(64)
   // The Slack conversations entry from the send receipt; null when it named none.
-  worktreeId         String?    @map("worktree_id") @db.VarChar(256)
+  worktreeId              String?               @map("worktree_id") @db.VarChar(256)
   // `accepted` or `queued` from the receipt; null on `already_applied`.
-  delivery           String?    @db.VarChar(16)
+  delivery                String?               @db.VarChar(16)
   // When the worker saw the send acknowledged; a retry's time after a crash.
-  sentAt             DateTime   @map("sent_at") @db.Timestamptz(3)
+  sentAt                  DateTime              @map("sent_at") @db.Timestamptz(3)
   // Reply claim (CAN-7608); the lease is measured with the database clock.
-  replyClaimToken    String?    @map("reply_claim_token") @db.Uuid
-  replyClaimedAt     DateTime?  @map("reply_claimed_at") @db.Timestamptz(3)
+  replyClaimToken         String?               @map("reply_claim_token") @db.Uuid
+  replyClaimedAt          DateTime?             @map("reply_claimed_at") @db.Timestamptz(3)
   // Counted per claim; diagnostic only, never a deadline.
-  replyAttempts      Int        @default(0) @map("reply_attempts")
+  replyAttempts           Int                   @default(0) @map("reply_attempts")
   // The one final post: `reply`, `deadline`, `turn_stopped` or `not_found`.
   // The first kind reserved sticks. Reserved (restamped before each re-send),
   // then confirmed with the posted message's `ts`.
-  finalKind          String?    @map("final_kind") @db.VarChar(24)
-  finalReservedAt    DateTime?  @map("final_reserved_at") @db.Timestamptz(3)
-  finalPostedAt      DateTime?  @map("final_posted_at") @db.Timestamptz(3)
-  finalMessageTs     String?    @map("final_message_ts") @db.VarChar(32)
+  finalKind               String?               @map("final_kind") @db.VarChar(24)
+  finalReservedAt         DateTime?             @map("final_reserved_at") @db.Timestamptz(3)
+  finalPostedAt           DateTime?             @map("final_posted_at") @db.Timestamptz(3)
+  finalMessageTs          String?               @map("final_message_ts") @db.VarChar(32)
   // The one approval status, at most once.
-  approvalReservedAt DateTime?  @map("approval_reserved_at") @db.Timestamptz(3)
-  approvalPostedAt   DateTime?  @map("approval_posted_at") @db.Timestamptz(3)
+  approvalReservedAt      DateTime?             @map("approval_reserved_at") @db.Timestamptz(3)
+  approvalPostedAt        DateTime?             @map("approval_posted_at") @db.Timestamptz(3)
   // The earliest next Slack call after a long `Retry-After`; never cleared.
-  slackRetryAt       DateTime?  @map("slack_retry_at") @db.Timestamptz(3)
+  slackRetryAt            DateTime?             @map("slack_retry_at") @db.Timestamptz(3)
   // Terminal: a completed row acks every later copy of its reply job.
-  replyOutcome       String?    @map("reply_outcome") @db.VarChar(48)
-  replyCompletedAt   DateTime?  @map("reply_completed_at") @db.Timestamptz(3)
+  replyOutcome            String?               @map("reply_outcome") @db.VarChar(48)
+  replyCompletedAt        DateTime?             @map("reply_completed_at") @db.Timestamptz(3)
   // `mention`, `follow_up` (CAN-7832) or `direct_message` (CAN-8124), from
   // the event type. The default keeps a pod on the old build, which only
   // writes mentions, correct.
-  source             String     @default("mention") @db.VarChar(16)
+  source                  String                @default("mention") @db.VarChar(16)
   // A stop on this conversation; set on its latest mention row (CAN-7832).
-  followUpsStoppedAt DateTime?  @map("follow_ups_stopped_at") @db.Timestamptz(3)
+  followUpsStoppedAt      DateTime?             @map("follow_ups_stopped_at") @db.Timestamptz(3)
   // The result post: set when the reply was an acknowledgment whose turn
   // armed a completion watcher, so the row waits for the watcher's turn.
-  resultExpectedAt   DateTime?  @map("result_expected_at") @db.Timestamptz(3)
+  resultExpectedAt        DateTime?             @map("result_expected_at") @db.Timestamptz(3)
   // The watcher-fired message whose turn answers it; one row per message.
-  resultMessageId    String?    @map("result_message_id") @db.VarChar(64)
+  resultMessageId         String?               @map("result_message_id") @db.VarChar(64)
   // The one result post: `reply`, `deadline` or `turn_stopped`; the first kind
   // reserved sticks. Reserved (restamped before a re-send), then confirmed.
-  resultKind         String?    @map("result_kind") @db.VarChar(24)
-  resultReservedAt   DateTime?  @map("result_reserved_at") @db.Timestamptz(3)
-  resultPostedAt     DateTime?  @map("result_posted_at") @db.Timestamptz(3)
+  resultKind              String?               @map("result_kind") @db.VarChar(24)
+  resultReservedAt        DateTime?             @map("result_reserved_at") @db.Timestamptz(3)
+  resultPostedAt          DateTime?             @map("result_posted_at") @db.Timestamptz(3)
   // The posted result's Slack `ts`: a ✋ on it stops follow-ups too.
-  resultMessageTs    String?    @map("result_message_ts") @db.VarChar(32)
-  createdAt          DateTime   @default(now()) @map("created_at") @db.Timestamptz(3)
-  updatedAt          DateTime   @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(3)
+  resultMessageTs         String?               @map("result_message_ts") @db.VarChar(32)
+  // Work tracking: the acknowledgment is a status card the worker edits as
+  // watcher-started update turns arrive, until the work ends. `active`,
+  // `done`, `stopped`, `expired` or `superseded`; null on an untracked row.
+  // A completed row never stays `active`.
+  trackingState           String?               @map("tracking_state") @db.VarChar(16)
+  trackingStartedAt       DateTime?             @map("tracking_started_at") @db.Timestamptz(3)
+  // The last parked run; the waker's backstop counts from it.
+  trackingCheckedAt       DateTime?             @map("tracking_checked_at") @db.Timestamptz(3)
+  // The desktop's latest wake request, and the waker's latest wake (both on
+  // the database clock); a request newer than the wake is due.
+  trackingWakeRequestedAt DateTime?             @map("tracking_wake_requested_at") @db.Timestamptz(3)
+  trackingWokenAt         DateTime?             @map("tracking_woken_at") @db.Timestamptz(3)
+  trackingCardEditedAt    DateTime?             @map("tracking_card_edited_at") @db.Timestamptz(3)
+  // Confirmed update posts in the thread, against the post cap.
+  trackingPostCount       Int                   @default(0) @map("tracking_post_count")
+  updates                 SlackDispatchUpdate[]
+  createdAt               DateTime              @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt               DateTime              @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(3)
 
   @@unique([teamId, appId, eventId])
   @@unique([chatId, resultMessageId])
+  // The tracking waker's due scan.
+  @@index([trackingState, trackingCheckedAt])
   @@index([teamId, channelId, threadTs, senderUserId])
   @@index([userId, chatId, sentAt])
   // The ✋ stop finds the conversation by the reply or result it reacted to.
   @@index([teamId, channelId, finalMessageTs])
   @@index([teamId, channelId, resultMessageTs])
   @@map("slack_mention_dispatches")
+}
+
+// One watcher-started update turn a tracked Slack request processed (slack
+// work tracking), claimed by its message ID: unique per tab, so two rows never
+// process one turn. Holds the update's one replay-safe thread post and its
+// card edit. No `externalId`: no API addresses a row. It stores no Slack or
+// transcript text; the text is re-read from the computer.
+model SlackDispatchUpdate {
+  id                     BigInt               @id @default(autoincrement())
+  slackMentionDispatchId BigInt               @map("slack_mention_dispatch_id")
+  slackMentionDispatch   SlackMentionDispatch @relation(fields: [slackMentionDispatchId], references: [id], onDelete: Cascade)
+  chatId                 String               @map("chat_id") @db.VarChar(64)
+  // The watcher-fired message; `expired:<dispatch id>` for the 72-hour post.
+  messageId              String               @map("message_id") @db.VarChar(64)
+  // 1-based per dispatch row; keys the post's metadata (`update:<seq>`).
+  seq                    Int
+  // `post`, `status`, `none` or `expired`; null until processed.
+  kind                   String?              @db.VarChar(16)
+  // `progress`, `blocked` or `done` when the update carried a status line.
+  statusKind             String?              @map("status_kind") @db.VarChar(16)
+  // Runs that couldn't read the update's turn; it is skipped at the cap.
+  attempts               Int                  @default(0)
+  reservedAt             DateTime?            @map("reserved_at") @db.Timestamptz(3)
+  postedAt               DateTime?            @map("posted_at") @db.Timestamptz(3)
+  // The posted message's Slack `ts`: a ✋ on it stops the tracking.
+  messageTs              String?              @map("message_ts") @db.VarChar(32)
+  cardEditedAt           DateTime?            @map("card_edited_at") @db.Timestamptz(3)
+  completedAt            DateTime?            @map("completed_at") @db.Timestamptz(3)
+  createdAt              DateTime             @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt              DateTime             @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  @@unique([chatId, messageId])
+  @@unique([slackMentionDispatchId, seq])
+  @@index([messageTs])
+  @@map("slack_dispatch_updates")
 }
 
 /// The once-per-day setup notice the dispatch worker (CAN-7607) sends one
@@ -13882,4 +13946,381 @@ model RecommendedConnectorDismissal {
   @@index([organizationId, scopeKey, serverKey], map: "recommended_connector_dismissals_scope_idx")
   @@index([trackedWorkspaceId])
   @@map("recommended_connector_dismissals")
+}
+
+// ---------------------------------------------------------------------------
+// Messaging channels (CAN-9003): the channel-neutral tables the shared channel
+// core reads and writes through its store ports
+// (`apps/web/src/lib/messaging-channels`). New tables with new names: no
+// Slack table is renamed. Slack keeps its own `slack_*` tables until CAN-9008
+// moves it here (dual-write, backfill, read switch) and CAN-9015 drops them.
+// Rows are keyed by `(channel, realm, ...)`: `channel` is the adapter id
+// (`slack`, `telegram`, ...) and `realm` the app-side tenant (a Slack team and
+// app, a Telegram bot id). No `externalId` on the message tables: no API
+// addresses a row; jobs name it by `(channel, realm, event_key)`.
+// ---------------------------------------------------------------------------
+
+/// A person's link from one channel identity to their account and one
+/// computer (CAN-9003). One active link (`unlinked_at IS NULL`) per
+/// `(channel, realm, external_user_id)` and per `(user_id, channel, realm)`:
+/// the partial unique indexes `channel_account_links_active_identity_uq` and
+/// `channel_account_links_active_user_realm_uq`, written in the migration's
+/// raw SQL because Prisma can't express them (as on `slack_account_links`). The link cascades
+/// from the identity and the connection; application code revokes the
+/// connection in the same transaction as any hard delete of the identity.
+model ChannelAccountLink {
+  id                    Int                 @id @default(autoincrement())
+  externalId            String              @unique @default(uuid()) @map("external_id") @db.Uuid
+  userId                Int                 @map("user_id")
+  channel               String              @db.VarChar(16)
+  realm                 String              @db.VarChar(128)
+  /// The person's id on the app, within the realm.
+  externalUserId        String              @map("external_user_id") @db.VarChar(128)
+  /// Slack Enterprise Grid's id, for a link that may answer across teams.
+  enterpriseId          String?             @map("enterprise_id") @db.VarChar(128)
+  /// The realm's display name when linked (a Slack workspace, a bot name).
+  realmName             String?             @map("realm_name") @db.VarChar(120)
+  agentRemoteIdentityId Int                 @map("agent_remote_identity_id")
+  agentConnectionId     Int                 @unique @map("agent_connection_id")
+  linkedAt              DateTime            @map("linked_at") @db.Timestamptz(3)
+  unlinkedAt            DateTime?           @map("unlinked_at") @db.Timestamptz(3)
+  /// `unlinked`, `superseded` or `connection_removed`.
+  unlinkReason          String?             @map("unlink_reason") @db.VarChar(32)
+  user                  User                @relation(fields: [userId], references: [id], onDelete: Cascade)
+  agentRemoteIdentity   AgentRemoteIdentity @relation(fields: [agentRemoteIdentityId], references: [id], onDelete: Cascade)
+  agentConnection       AgentConnection     @relation(fields: [agentConnectionId], references: [id], onDelete: Cascade)
+  createdAt             DateTime            @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt             DateTime            @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  @@index([userId, unlinkedAt], map: "channel_account_links_user_active_idx")
+  @@index([channel, realm, externalUserId], map: "channel_account_links_identity_idx")
+  @@index([agentRemoteIdentityId], map: "channel_account_links_remote_identity_idx")
+  @@map("channel_account_links")
+}
+
+/// One-time state for linking a channel identity (CAN-9003): an OIDC round
+/// trip, a deep link the bot receives, or a code. Secrets are stored as
+/// SHA-256 hashes; the row pins everything the completing request must not
+/// choose. Spent and expired rows are deleted by the flow that creates new
+/// ones.
+model ChannelLinkAttempt {
+  id                    Int                  @id @default(autoincrement())
+  channel               String               @db.VarChar(16)
+  /// `oidc`, `deep_link` or `code`.
+  flow                  String               @db.VarChar(16)
+  stateHash             String               @unique @map("state_hash") @db.VarChar(64)
+  nonceHash             String?              @map("nonce_hash") @db.VarChar(64)
+  userId                Int                  @map("user_id")
+  sessionId             String?              @map("session_id") @db.VarChar(128)
+  /// The realm the attempt is for, when the flow fixes it up front.
+  realm                 String?              @db.VarChar(128)
+  agentRemoteIdentityId Int?                 @map("agent_remote_identity_id")
+  expiresAt             DateTime             @map("expires_at") @db.Timestamptz(3)
+  consumedAt            DateTime?            @map("consumed_at") @db.Timestamptz(3)
+  user                  User                 @relation(fields: [userId], references: [id], onDelete: Cascade)
+  agentRemoteIdentity   AgentRemoteIdentity? @relation(fields: [agentRemoteIdentityId], references: [id], onDelete: Cascade)
+  createdAt             DateTime             @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt             DateTime             @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  @@index([userId, channel], map: "channel_link_attempts_user_channel_idx")
+  @@index([agentRemoteIdentityId], map: "channel_link_attempts_identity_idx")
+  @@index([expiresAt], map: "channel_link_attempts_expires_idx")
+  @@map("channel_link_attempts")
+}
+
+/// One message a channel's ingress recorded (CAN-9003), once per
+/// `(channel, realm, event_key)`, then announced to the dispatch worker with
+/// an IDs-only job. `text_enc` is an `encryptSecret` envelope whose AAD binds
+/// it to the key. Publish states and the dispatch claim match `slack_events`:
+/// `published_at` and `abandoned_at` both null is pending; `abandoned_at` is
+/// terminal; a claim is a token and a lease on the database clock, every
+/// later write checks the token, and `dispatch_completed_at` is terminal.
+/// Its timestamps are `timestamp` without a time zone, as on `slack_events`,
+/// so Slack's rows copy over unchanged (CAN-9008); the claim SQL compares
+/// them against `now() AT TIME ZONE 'UTC'`. `channel_dispatches` uses
+/// `timestamptz` and plain `now()`, as `slack_mention_dispatches` does.
+model ChannelEvent {
+  id                    BigInt           @id @default(autoincrement())
+  channel               String           @db.VarChar(16)
+  realm                 String           @db.VarChar(128)
+  eventKey              String           @map("event_key") @db.VarChar(128)
+  // `mention`, `follow_up` or `direct_message`.
+  eventType             String           @map("event_type") @db.VarChar(32)
+  eventTime             DateTime         @map("event_time")
+  conversationId        String           @map("conversation_id") @db.VarChar(128)
+  // The root of the thread: the message's own id at the top level.
+  threadId              String           @map("thread_id") @db.VarChar(128)
+  messageId             String           @map("message_id") @db.VarChar(128)
+  senderId              String           @map("sender_id") @db.VarChar(128)
+  // The sender's own realm when it differs (a Slack user team), and Slack
+  // Enterprise Grid's id; null when the app sent none.
+  senderRealm           String?          @map("sender_realm") @db.VarChar(128)
+  enterpriseId          String?          @map("enterprise_id") @db.VarChar(128)
+  textEnc               String?          @map("text_enc") @db.Text
+  keyVersion            String?          @map("key_version") @db.VarChar(16)
+  fileCount             Int              @default(0) @map("file_count")
+  publishedAt           DateTime?        @map("published_at")
+  publishAttempts       Int              @default(0) @map("publish_attempts")
+  lastPublishAttemptAt  DateTime?        @map("last_publish_attempt_at")
+  abandonedAt           DateTime?        @map("abandoned_at")
+  dispatchClaimedAt     DateTime?        @map("dispatch_claimed_at")
+  dispatchClaimToken    String?          @map("dispatch_claim_token") @db.Uuid
+  dispatchAttempts      Int              @default(0) @map("dispatch_attempts")
+  dispatchSendStartedAt DateTime?        @map("dispatch_send_started_at")
+  dispatchOutcome       String?          @map("dispatch_outcome") @db.VarChar(48)
+  statusPostedAt        DateTime?        @map("status_posted_at")
+  dispatchCompletedAt   DateTime?        @map("dispatch_completed_at")
+  dispatch              ChannelDispatch?
+  createdAt             DateTime         @default(now()) @map("created_at")
+  updatedAt             DateTime         @default(now()) @updatedAt @map("updated_at")
+
+  @@unique([channel, realm, eventKey])
+  @@index([publishedAt, abandonedAt, createdAt])
+  @@index([createdAt])
+  @@map("channel_events")
+}
+
+/// Where the dispatch worker sent one channel message (CAN-9003), written
+/// only after the computer acknowledged the send, and the contract the reply
+/// worker reads: its claim, the final, approval and result post slots, the
+/// stored `Retry-After` and the outcome, as on `slack_mention_dispatches`. No
+/// message or reply text is stored. `channel_account_link_id` is deliberately
+/// not a relation: a link that is gone is a terminal state for the reply
+/// worker, not a reason to delete the record. Retention follows the event.
+model ChannelDispatch {
+  id                   BigInt       @id @default(autoincrement())
+  channelEventId       BigInt       @unique @map("channel_event_id")
+  channelEvent         ChannelEvent @relation(fields: [channelEventId], references: [id], onDelete: Cascade)
+  channel              String       @db.VarChar(16)
+  realm                String       @db.VarChar(128)
+  eventKey             String       @map("event_key") @db.VarChar(128)
+  conversationId       String       @map("conversation_id") @db.VarChar(128)
+  threadId             String       @map("thread_id") @db.VarChar(128)
+  messageId            String       @map("message_id") @db.VarChar(128)
+  senderId             String       @map("sender_id") @db.VarChar(128)
+  userId               Int          @map("user_id")
+  user                 User         @relation(fields: [userId], references: [id], onDelete: Cascade)
+  channelAccountLinkId Int          @map("channel_account_link_id")
+  remoteId             String       @map("remote_id") @db.Uuid
+  relayDeviceId        String       @map("relay_device_id") @db.VarChar(128)
+  chatId               String       @map("chat_id") @db.VarChar(64)
+  userMessageId        String       @unique @map("user_message_id") @db.VarChar(64)
+  worktreeId           String?      @map("worktree_id") @db.VarChar(256)
+  delivery             String?      @db.VarChar(16)
+  sentAt               DateTime     @map("sent_at") @db.Timestamptz(3)
+  // `mention`, `follow_up` or `direct_message`.
+  source               String       @default("mention") @db.VarChar(16)
+  replyClaimToken      String?      @map("reply_claim_token") @db.Uuid
+  replyClaimedAt       DateTime?    @map("reply_claimed_at") @db.Timestamptz(3)
+  replyAttempts        Int          @default(0) @map("reply_attempts")
+  finalKind            String?      @map("final_kind") @db.VarChar(24)
+  finalReservedAt      DateTime?    @map("final_reserved_at") @db.Timestamptz(3)
+  finalPostedAt        DateTime?    @map("final_posted_at") @db.Timestamptz(3)
+  // The posted message's id on the app.
+  finalMessageRef      String?      @map("final_message_ref") @db.VarChar(128)
+  approvalReservedAt   DateTime?    @map("approval_reserved_at") @db.Timestamptz(3)
+  approvalPostedAt     DateTime?    @map("approval_posted_at") @db.Timestamptz(3)
+  platformRetryAt      DateTime?    @map("platform_retry_at") @db.Timestamptz(3)
+  replyOutcome         String?      @map("reply_outcome") @db.VarChar(48)
+  replyCompletedAt     DateTime?    @map("reply_completed_at") @db.Timestamptz(3)
+  // A stop on this conversation; set on its latest mention row.
+  followUpsStoppedAt   DateTime?    @map("follow_ups_stopped_at") @db.Timestamptz(3)
+  resultExpectedAt     DateTime?    @map("result_expected_at") @db.Timestamptz(3)
+  resultMessageId      String?      @map("result_message_id") @db.VarChar(64)
+  resultKind           String?      @map("result_kind") @db.VarChar(24)
+  resultReservedAt     DateTime?    @map("result_reserved_at") @db.Timestamptz(3)
+  resultPostedAt       DateTime?    @map("result_posted_at") @db.Timestamptz(3)
+  resultMessageRef     String?      @map("result_message_ref") @db.VarChar(128)
+  createdAt            DateTime     @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt            DateTime     @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  @@unique([channel, realm, eventKey])
+  @@unique([chatId, resultMessageId])
+  @@index([channel, realm, conversationId, threadId, senderId])
+  @@index([userId, chatId, sentAt])
+  @@index([channel, realm, conversationId, finalMessageRef])
+  @@index([channel, realm, conversationId, resultMessageRef])
+  @@map("channel_dispatches")
+}
+
+/// The once-per-day setup notice the dispatch worker sends one channel
+/// sender (CAN-9003), whatever the reason: a rolling 24 hours per channel,
+/// realm and sender. No `externalId`: no API addresses a row.
+model ChannelSetupNotice {
+  id             Int      @id @default(autoincrement())
+  channel        String   @db.VarChar(16)
+  realm          String   @db.VarChar(128)
+  externalUserId String   @map("external_user_id") @db.VarChar(128)
+  lastSentAt     DateTime @map("last_sent_at") @db.Timestamptz(3)
+  lastReason     String   @map("last_reason") @db.VarChar(48)
+  createdAt      DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt      DateTime @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  @@unique([channel, realm, externalUserId])
+  @@index([lastSentAt])
+  @@map("channel_setup_notices")
+}
+
+// ---------------------------------------------------------------------------
+// Discord (CAN-9007): what only the Discord channel needs beside the
+// channel-neutral tables above. New tables with new names; nothing existing
+// is renamed or altered.
+// ---------------------------------------------------------------------------
+
+/// A Discord server (guild) the bot is in (CAN-9007). The gateway worker
+/// writes `installed_at` when the bot joins or becomes available there and
+/// `removed_at` when it is removed; a signed `/ask` from a guild install also
+/// marks it installed. Messages from a guild with no row, or one removed, are
+/// refused at ingress and before every dispatch, so removing the bot stops
+/// that server's messages. No `externalId`: no API addresses a row.
+model DiscordGuildInstall {
+  id            Int       @id @default(autoincrement())
+  applicationId String    @map("application_id") @db.VarChar(32)
+  guildId       String    @map("guild_id") @db.VarChar(32)
+  /// The server's name as Discord last reported it; never shown for an id.
+  guildName     String?   @map("guild_name") @db.VarChar(100)
+  installedAt   DateTime  @map("installed_at") @db.Timestamptz(3)
+  removedAt     DateTime? @map("removed_at") @db.Timestamptz(3)
+  createdAt     DateTime  @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt     DateTime  @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  @@unique([applicationId, guildId])
+  @@map("discord_guild_installs")
+}
+
+/// The token of one `/ask` interaction (CAN-9007), kept so the reply worker
+/// can answer in the interaction's own response. The token is an
+/// `encryptSecret` envelope bound to the interaction id and is only used
+/// before `expires_at` (Discord's 15-minute limit, less a margin); after it a
+/// reply posts as an ordinary bot message. Rows are deleted once expired.
+model DiscordInteraction {
+  id            BigInt   @id @default(autoincrement())
+  applicationId String   @map("application_id") @db.VarChar(32)
+  interactionId String   @map("interaction_id") @db.VarChar(32)
+  tokenEnc      String   @map("token_enc") @db.Text
+  keyVersion    String   @map("key_version") @db.VarChar(16)
+  expiresAt     DateTime @map("expires_at") @db.Timestamptz(3)
+  /// sha256 of the key of the post that claimed the response, once claimed.
+  filledBy      String?  @map("filled_by") @db.VarChar(64)
+  createdAt     DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt     DateTime @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  @@unique([applicationId, interactionId])
+  @@index([expiresAt])
+  @@map("discord_interactions")
+}
+
+/// The Discord gateway worker's connection state (CAN-9007), one row per
+/// application and shard. The lease (`lease_holder`, `lease_expires_at`)
+/// keeps one connection at a time; the session id, resume URL and the last
+/// sequence the worker finished recording let a restarted worker resume, so
+/// Discord replays what it missed. The bot token is never stored here.
+model DiscordGatewaySession {
+  id               Int       @id @default(autoincrement())
+  applicationId    String    @map("application_id") @db.VarChar(32)
+  shardId          Int       @default(0) @map("shard_id")
+  sessionId        String?   @map("session_id") @db.VarChar(128)
+  resumeGatewayUrl String?   @map("resume_gateway_url") @db.VarChar(256)
+  sequence         Int?
+  leaseHolder      String?   @map("lease_holder") @db.VarChar(64)
+  leaseExpiresAt   DateTime? @map("lease_expires_at") @db.Timestamptz(3)
+  createdAt        DateTime  @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt        DateTime  @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  @@unique([applicationId, shardId])
+  @@map("discord_gateway_sessions")
+}
+
+// ---------------------------------------------------------------------------
+// Personal webhook (CAN-9006): the messaging channel anything that can make
+// an HTTP request uses. New tables with new names; nothing existing changes.
+// The token is the link: it binds one account to one computer, so the
+// webhook has no `channel_account_links` row and no agent connection.
+// ---------------------------------------------------------------------------
+
+/// A personal webhook token (CAN-9006): created in Settings → Connections for
+/// one computer and shown once. Only its SHA-256 hash is stored. It can only
+/// send messages to that computer's Orchestrator and read their answers.
+/// Revoking stamps `revoked_at`; a revoked token is refused before anything
+/// is recorded. The callback signing key is derived from the token, so the
+/// receiver can compute it, and kept only as an `encryptSecret` envelope
+/// bound to the token's `external_id`.
+model ChannelWebhookToken {
+  id                    Int                     @id @default(autoincrement())
+  externalId            String                  @unique @default(uuid()) @map("external_id") @db.Uuid
+  userId                Int                     @map("user_id")
+  /// The one computer the token sends to.
+  agentRemoteIdentityId Int                     @map("agent_remote_identity_id")
+  name                  String                  @db.VarChar(64)
+  /// SHA-256 hex of the token.
+  tokenHash             String                  @unique @map("token_hash") @db.VarChar(64)
+  callbackKeyEnc        String                  @map("callback_key_enc") @db.Text
+  callbackKeyVersion    String                  @map("callback_key_version") @db.VarChar(16)
+  lastUsedAt            DateTime?               @map("last_used_at") @db.Timestamptz(3)
+  revokedAt             DateTime?               @map("revoked_at") @db.Timestamptz(3)
+  user                  User                    @relation(fields: [userId], references: [id], onDelete: Cascade)
+  agentRemoteIdentity   AgentRemoteIdentity     @relation(fields: [agentRemoteIdentityId], references: [id], onDelete: Cascade)
+  messages              ChannelWebhookMessage[]
+  createdAt             DateTime                @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt             DateTime                @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  @@index([userId, revokedAt], map: "channel_webhook_tokens_user_active_idx")
+  @@index([agentRemoteIdentityId], map: "channel_webhook_tokens_identity_idx")
+  @@map("channel_webhook_tokens")
+}
+
+/// One message a webhook token sent (CAN-9006): the public message id the
+/// caller reads the answer by, and the `channel_events` key it was recorded
+/// under (`channel` `webhook`, `realm` the token's `external_id`). One row
+/// per token and event key, so a retried request with the same idempotency
+/// key finds the first one. The callback URL is kept only as an envelope.
+/// Deleted with the channel event's retention by the webhook sweep.
+model ChannelWebhookMessage {
+  id                    BigInt               @id @default(autoincrement())
+  externalId            String               @unique @map("external_id") @db.Uuid
+  tokenId               Int                  @map("token_id")
+  token                 ChannelWebhookToken  @relation(fields: [tokenId], references: [id], onDelete: Cascade)
+  eventKey              String               @map("event_key") @db.VarChar(128)
+  conversationId        String               @map("conversation_id") @db.VarChar(128)
+  callbackUrlEnc        String?              @map("callback_url_enc") @db.Text
+  callbackUrlKeyVersion String?              @map("callback_url_key_version") @db.VarChar(16)
+  posts                 ChannelWebhookPost[]
+  createdAt             DateTime             @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt             DateTime             @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  @@unique([tokenId, eventKey], map: "channel_webhook_messages_token_event_uq")
+  @@index([tokenId, createdAt], map: "channel_webhook_messages_token_created_idx")
+  @@index([createdAt], map: "channel_webhook_messages_created_idx")
+  @@map("channel_webhook_messages")
+}
+
+/// What the channel core "posted" for a webhook message (CAN-9006): its
+/// answer, a status or a handed-off task's result, which the status endpoint
+/// returns and the callback delivers. One row per message and post key, so
+/// the core's keyed read-back finds a post a retry already made. The text is
+/// an envelope bound to the post. A callback is pending until delivered,
+/// retried with backoff under a lease, and failed after its last attempt.
+model ChannelWebhookPost {
+  id                  BigInt                @id @default(autoincrement())
+  messageId           BigInt                @map("message_id")
+  message             ChannelWebhookMessage @relation(fields: [messageId], references: [id], onDelete: Cascade)
+  postKey             String                @map("post_key") @db.VarChar(64)
+  /// `reply`, `result`, `approval`, `status` or `greeting`.
+  kind                String                @db.VarChar(16)
+  textEnc             String                @map("text_enc") @db.Text
+  keyVersion          String                @map("key_version") @db.VarChar(16)
+  /// `none`, `pending`, `delivered` or `failed`.
+  callbackStatus      String                @default("none") @map("callback_status") @db.VarChar(16)
+  callbackAttempts    Int                   @default(0) @map("callback_attempts")
+  callbackNextAt      DateTime?             @map("callback_next_at") @db.Timestamptz(3)
+  callbackClaimedTill DateTime?             @map("callback_claimed_till") @db.Timestamptz(3)
+  /// A short error code, never a response body.
+  callbackLastError   String?               @map("callback_last_error") @db.VarChar(48)
+  createdAt           DateTime              @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt           DateTime              @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  @@unique([messageId, postKey], map: "channel_webhook_posts_message_key_uq")
+  @@index([callbackStatus, callbackNextAt], map: "channel_webhook_posts_callback_due_idx")
+  @@index([createdAt], map: "channel_webhook_posts_created_idx")
+  @@map("channel_webhook_posts")
 }

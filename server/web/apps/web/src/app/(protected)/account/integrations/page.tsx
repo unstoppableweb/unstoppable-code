@@ -5,6 +5,10 @@ import { AccountIntegrationsPage as SharedAccountIntegrationsPage } from '@canop
 import { auth } from '@/lib/auth';
 import { isCloudGitConnectOffered } from '@/lib/cloud/cloud-git-enabled';
 import { slackOffered } from '@/lib/slack/link/offered';
+import { discordOffered } from '@/lib/discord/offered';
+import { telegramOffered } from '@/lib/telegram/settings';
+import { webhookOffered } from '@/lib/messaging-channels/webhook/offered';
+import { messagingChannelsOffered } from '@/lib/settings/messaging-channels-offered';
 
 /**
  * Integrations tab: connections to third parties that work on the user's
@@ -35,11 +39,24 @@ export default async function AccountIntegrationsPage({
   }
 
   const githubCloud = isCloudGitConnectOffered();
-  const slack = await slackOffered({
+  const flagUser = {
     ...session.user,
     isAnonymous: session.user.isAnonymous === true,
-  });
-  if (!githubCloud && !slack && (await searchParams).slack === undefined) {
+  };
+  const [slack, telegram, webhook, discord] = await Promise.all([
+    slackOffered(flagUser),
+    telegramOffered(flagUser),
+    webhookOffered(flagUser),
+    discordOffered(flagUser),
+  ]);
+  if (
+    !githubCloud &&
+    !slack &&
+    !telegram &&
+    !webhook &&
+    !discord &&
+    (await searchParams).slack === undefined
+  ) {
     redirect('/account');
   }
 
@@ -48,7 +65,17 @@ export default async function AccountIntegrationsPage({
       route={{ scope: 'account', page: 'integrations' }}
       page={{
         kind: 'account.integrations',
-        data: { userId: session.user.id, githubCloud, slack },
+        data: {
+          userId: session.user.id,
+          githubCloud,
+          slack,
+          messagingChannels: messagingChannelsOffered({
+            slack,
+            telegram,
+            webhook,
+            discord,
+          }),
+        },
       }}
     />
   );

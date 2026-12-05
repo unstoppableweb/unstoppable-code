@@ -224,8 +224,6 @@ export function UnstoppableProductPage({
     <div className={styles.root} data-testid="unstoppable-product-page">
       <LandingHeader
         autoActivateSignups={autoActivateSignups}
-        heroDownload={heroDownload}
-        mobileApps={mobileApps}
         pendingSession={pendingSession}
         signedIn={signedIn}
       />
@@ -349,7 +347,7 @@ export function UnstoppableProductPage({
           headline={page.closingCta?.title}
         />
       </main>
-      <LandingFooter tone="dark" />
+      <LandingFooter />
     </div>
   );
 }

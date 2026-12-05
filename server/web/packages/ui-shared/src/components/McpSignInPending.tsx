@@ -8,9 +8,9 @@ import { LoadingSpinner } from '../primitives/LoadingSpinner';
 import { Tooltip } from '../primitives/Tooltip';
 
 /** The status of an MCP sign-in that waits in another tab. */
-export const MCP_SIGN_IN_WAITING_LABEL = 'Waiting for sign-in';
-export const MCP_SIGN_IN_REOPEN_LABEL = 'Reopen sign-in';
-export const MCP_SIGN_IN_CANCEL_LABEL = 'Cancel sign-in';
+export const MCP_SIGN_IN_WAITING_LABEL = 'Waiting for login';
+export const MCP_SIGN_IN_REOPEN_LABEL = 'Reopen login';
+export const MCP_SIGN_IN_CANCEL_LABEL = 'Cancel login';
 
 // The shared badge with a leading glyph: the spinner stands in for the tone
 // dot, and the span stays a live region, which `Badge` cannot be.
@@ -31,7 +31,7 @@ export function McpSignInPendingStatus({
   dataTestId,
 }: McpSignInPendingStatusProps): JSX.Element {
   const accessibleLabel = serviceName
-    ? `Waiting for ${serviceName} sign-in`
+    ? `Waiting for ${serviceName} login`
     : undefined;
   if (variant === 'pill')
     return (
@@ -101,7 +101,7 @@ export function McpSignInPendingActions({
           rel="noopener noreferrer"
           aria-label={
             serviceName
-              ? `Reopen ${serviceName} sign-in`
+              ? `Reopen ${serviceName} login`
               : MCP_SIGN_IN_REOPEN_LABEL
           }
           data-testid={`${dataTestId}-reopen`}
@@ -116,7 +116,7 @@ export function McpSignInPendingActions({
               iconOnly
               aria-label={
                 serviceName
-                  ? `Cancel ${serviceName} sign-in`
+                  ? `Cancel ${serviceName} login`
                   : MCP_SIGN_IN_CANCEL_LABEL
               }
               onClick={onCancel}
@@ -181,9 +181,7 @@ export function McpSignInPendingLine({
       // The row subtitle is `pointer-events-none`, so the link and cancel icon
       // opt back in.
       className="pointer-events-auto flex min-w-0 items-center gap-1.5 pointer-coarse:gap-2"
-      aria-label={
-        serviceName ? `Waiting for ${serviceName} sign-in` : undefined
-      }
+      aria-label={serviceName ? `Waiting for ${serviceName} login` : undefined}
       data-testid={dataTestId}
     >
       <LoadingSpinner decorative />
@@ -195,12 +193,12 @@ export function McpSignInPendingLine({
           rel="noopener noreferrer"
           aria-label={
             serviceName
-              ? `Reopen ${serviceName} sign-in`
+              ? `Reopen ${serviceName} login`
               : MCP_SIGN_IN_REOPEN_LABEL
           }
           data-testid={dataTestId && `${dataTestId}-reopen`}
         >
-          Signing in…
+          Logging in…
         </TextLink>
       </Tooltip>
       {onCancel !== undefined && (
@@ -211,7 +209,7 @@ export function McpSignInPendingLine({
             iconOnly
             aria-label={
               serviceName
-                ? `Cancel ${serviceName} sign-in`
+                ? `Cancel ${serviceName} login`
                 : MCP_SIGN_IN_CANCEL_LABEL
             }
             onClick={onCancel}

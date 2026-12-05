@@ -1,13 +1,11 @@
 export {
-  SlackLinkSettings,
+  SlackMessagingApp,
   SlackSectionAbsent,
-  type SlackLinkSettingsProps,
+  type SlackMessagingAppProps,
 } from './SlackLinkSettings';
 export {
   SlackLinkHostProvider,
-  SlackSettingsSlotsProvider,
   useSlackLinkHost,
-  useSlackSettingsSlots,
   useSlackThisComputer,
   type SlackConnectThisComputerRefusal,
   type SlackConnectThisComputerResult,
@@ -18,8 +16,6 @@ export {
   type SlackLinkStartRefusal,
   type SlackLinkStartRequest,
   type SlackLinkStartResult,
-  type SlackSettingsSlots,
-  type SlackSettingsSlotsProviderProps,
   type SlackThisComputerState,
   type SlackThisComputerPorts,
 } from './slack-settings-host';

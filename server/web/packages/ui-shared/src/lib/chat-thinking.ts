@@ -68,6 +68,18 @@ export function thinkingLevelLabel(
       : THINKING_LEVEL_LABELS[normalizeThinkingForUi(level)];
 }
 
+/**
+ * Whether a model's effort levels leave anything to pick. A model with a
+ * single level (a gateway model that only runs at None, say) gets no effort
+ * control, as one with none doesn't: a chip naming its one level offers
+ * nothing to change.
+ */
+export function offersThinkingLevelChoice(
+  supportedLevels: readonly ThinkingLevel[],
+): boolean {
+  return supportedLevels.length > 1;
+}
+
 export function thinkingControlLevels(
   supportedLevels: readonly ThinkingLevel[],
   includeLow: boolean,

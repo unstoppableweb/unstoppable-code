@@ -1,3 +1,4 @@
+import { lockOrganizationRecommendations } from '@/lib/capability-setup/recommendation-lock';
 import { requireNonPersonalOrganization } from '@/lib/teams/personal-organization';
 import type { OrgProjectPurpose } from '@canopy/protocol/org-projects';
 import type {
@@ -28,6 +29,9 @@ export async function createOrgCoworkDefinition(
   },
 ): Promise<{ id: number; externalId: string }> {
   await requireNonPersonalOrganization(input.organizationId, tx);
+  if (input.visibility === 'ORGANIZATION' && input.purpose === 'project') {
+    await lockOrganizationRecommendations(tx, input.organizationId, 'shared');
+  }
   return tx.trackedWorkspace.create({
     data: {
       ownerType: 'ORGANIZATION',
@@ -66,6 +70,9 @@ export async function createMemberCodeDefinition(
   },
 ): Promise<{ id: number; externalId: string }> {
   await requireNonPersonalOrganization(input.organizationId, tx);
+  if (input.visibility === 'ORGANIZATION') {
+    await lockOrganizationRecommendations(tx, input.organizationId, 'shared');
+  }
   return tx.trackedWorkspace.create({
     data: {
       ownerType: 'ORGANIZATION',

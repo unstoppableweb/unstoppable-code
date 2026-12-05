@@ -13,19 +13,23 @@
 
 import 'server-only';
 import { createHash } from 'node:crypto';
-import {
-  DESKTOP_DOWNLOAD_PATH,
-  externalAgentPath,
-} from '@canopy/ui-app/external-agents/paths';
+import { DESKTOP_DOWNLOAD_PATH } from '@canopy/ui-app/external-agents/paths';
+import { settingsRouteToPath } from '@canopy/protocol/settings/route-paths';
 import { SLACK_UNNAMED_COMPUTER } from './link/computer-name';
 
 /**
  * Where the bot sends people to link Slack. Without an intent this opens
- * Account → Integrations in its connect state (`app/slack/connect/route.ts`).
+ * Settings → Connections in its connect state (`app/slack/connect/route.ts`).
  */
 export const SLACK_CONNECT_PATH = '/slack/connect';
-/** Integrations with Change computer open on the link (see the route). */
+/** Connections with Change computer open on the link (see the route). */
 export const SLACK_CHANGE_COMPUTER_PATH = `${SLACK_CONNECT_PATH}?change=1`;
+
+/** Settings → Connections, where Slack's row has Pause, Resume and Turn on. */
+const CONNECTIONS_PATH = settingsRouteToPath({
+  scope: 'account',
+  page: 'integrations',
+});
 
 /** The longest computer name a status shows. */
 const MAX_COMPUTER_NAME_LENGTH = 80;
@@ -83,20 +87,23 @@ export function setupNoticeText(
     case 'connect':
       return [
         `To ask me things, connect Slack to ${product}.`,
-        `1. ${link(`${context.origin}${DESKTOP_DOWNLOAD_PATH}`, `Download ${context.product}`)} and sign in.`,
+        `1. ${link(`${context.origin}${DESKTOP_DOWNLOAD_PATH}`, `Download ${context.product}`)} and log in.`,
         `2. ${link(connect, 'Connect Slack')} and choose your computer.`,
         `Then ${again}.`,
       ].join('\n');
     case 'reconnect':
       return `Slack was disconnected from ${product}. ${link(connect, 'Connect Slack')} again and choose your computer, then ${again}.`;
+    // Pause and Resume live on the Slack row in Settings → Connections
+    // (CAN-9004), so the link goes there.
     case 'paused':
       return `Slack is paused for your account. ${link(
-        `${context.origin}${externalAgentPath(notice.connectionExternalId)}`,
+        `${context.origin}${CONNECTIONS_PATH}`,
         'Resume Slack',
-      )} in ${product}, then ${again}.`;
-    // "Listen for Slack mentions" is the setting's real label, so a DM keeps it.
+      )} in Settings → Connections, then ${again}.`;
+    // The real control (CAN-9004): the Turn on button on the Slack row in
+    // Settings → Connections, on that computer. There is no switch.
     case 'gate_off':
-      return `Your computer isn't listening for Slack mentions. In ${product} on that computer, go to Settings → Integrations and turn on Listen for Slack mentions.`;
+      return `Your computer isn't listening for Slack mentions. In ${product} on that computer, go to Settings → Connections and select Turn on next to your Slack workspace.`;
     case 'update':
       return surface === 'dm'
         ? `Your computer needs the latest version of ${product} to answer Slack messages. Update the app, then message me again.`

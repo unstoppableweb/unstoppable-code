@@ -79,7 +79,7 @@ export const POST = v1Route(
         return errorResponse(
           403,
           'personal_account_required',
-          'Sign in with a personal account to connect devices.',
+          'Log in with a personal account to connect devices.',
         );
       userId = result.user.externalId;
       desktopUserId = result.user.id;
@@ -119,7 +119,7 @@ export const POST = v1Route(
         return errorResponse(
           403,
           'personal_account_required',
-          'Sign in with a personal account to connect devices.',
+          'Log in with a personal account to connect devices.',
         );
       const entitlement = await checkRemoteControlAdmissionEntitlement(
         result.user,

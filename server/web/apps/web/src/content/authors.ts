@@ -30,6 +30,14 @@ export const CONTENT_AUTHORS: Readonly<Record<string, ContentAuthor>> = {
     url: 'https://github.com/nickshatilo',
     sameAs: ['https://github.com/nickshatilo'],
   },
+  'daniil-bondarenko': {
+    name: 'Daniil Bondarenko',
+    title: 'Product Designer',
+    bio: 'Daniil is a product designer at Unstoppable who works on the chat interface, including how replies and the files agents deliver appear in a conversation.',
+    avatar: '/blog/authors/daniil-bondarenko.webp',
+    url: 'https://github.com/dzzzgnr',
+    sameAs: ['https://github.com/dzzzgnr'],
+  },
   'aaron-quirk': {
     name: 'Aaron Quirk',
     title: 'CTO',
@@ -130,6 +138,13 @@ export const CONTENT_AUTHORS: Readonly<Record<string, ContentAuthor>> = {
     title: 'President',
     bio: 'Mike is President of Unstoppable, focused on helping teams put AI to work.',
     avatar: '/blog/authors/michael-campagnolo.webp',
+    url: 'https://unstoppable.ai',
+    sameAs: [],
+  },
+  'mike-standing': {
+    name: 'Mike Standing',
+    title: 'Unstoppable',
+    avatar: '/blog/authors/mike-standing.webp',
     url: 'https://unstoppable.ai',
     sameAs: [],
   },

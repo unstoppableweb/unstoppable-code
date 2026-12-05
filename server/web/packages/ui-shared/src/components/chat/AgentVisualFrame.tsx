@@ -36,6 +36,7 @@ import { BUBBLE_ACTION_GLYPH_PX } from '../bubble-badge';
 import { ShareStateGlyph, type ShareActionState } from '../ShareActionButton';
 import { ControlButton, Button } from '../../primitives/Button';
 import { Tooltip } from '../../primitives/Tooltip';
+import { useMediaQuery } from '../../primitives/useMediaQuery';
 import {
   AGENT_VISUAL_MODIFIER_KEYS,
   agentVisualNeedsClick,
@@ -169,6 +170,12 @@ const FOCUS_WATCH_MS = 100;
 const SCROLL_REST_MS = 150;
 /** How long after a key typed in the app the pointer waits to be let in. */
 const TYPING_QUIET_MS = 1000;
+/**
+ * How many times a visual that is never inert hands focus back without blame,
+ * counted per document for as long as it is shown. Past that it is refused as
+ * one that took focus unasked, and one already refused loses the visual.
+ */
+const NO_BLAME_RETURNS = 3;
 
 /**
  * A visual answers the pointer as soon as it moves over it, and takes keyboard
@@ -189,6 +196,8 @@ export function AgentVisualFrame(
   const [intersecting, setIntersecting] = useState(false);
   const [allowed, setAllowed] = useState(false);
   const [activated, setActivated] = useState(false);
+  /** Opened by the host control (a click, tap or key), not the pointer. */
+  const [explicitOpen, setExplicitOpen] = useState(false);
   const [status, setStatus] = useState<AgentVisualFrameStatus>('loading');
   const [retry, setRetry] = useState(0);
   const [reportedHeight, setReportedHeight] = useState<number>();
@@ -210,6 +219,28 @@ export function AgentVisualFrame(
     needsClickSnapshot,
     needsClickSnapshot,
   );
+  // A touch can't hover, and an expanded visual fills the view it is in, so
+  // at rest a swipe over it would scroll nothing. On a touch screen it is
+  // never inert, since Chromium can keep a frame that was inert from
+  // scrolling once it isn't, and it opens as a visual under a resting mouse
+  // does. Its script can then try to take focus even while it is closed
+  // (while it loads, and while the app is typed in): that focus goes back,
+  // and repeated grabs refuse it. Open, focus still needs a press the
+  // wrapper confirms. A refused one waits for a tap behind the overlay. Out
+  // of the tab order, it keeps the host control for the keyboard. The frame
+  // mounts only after the visibility observer admits it, so this reads the
+  // device's real pointer, never the server's `false`. Only the primary
+  // pointer counts: a touchscreen laptop keeps the mouse behavior.
+  const coarsePointer = useMediaQuery('(pointer: coarse)');
+  const neverInert = props.variant === 'expanded' && coarsePointer;
+  const neverInertRef = useRef(neverInert);
+  neverInertRef.current = neverInert;
+  const opensAtRest = neverInert && !needsClick;
+  /**
+   * Returns without blame for the document shown (`NO_BLAME_RETURNS`), since
+   * its last press the wrapper confirmed or its last explicit open.
+   */
+  const noBlameReturns = useRef({ document: props.document, count: 0 });
   const frame = useRef<HTMLIFrameElement | null>(null);
   const activatedRef = useRef(false);
   /** A click or key press on the host control opened the visual. */
@@ -361,6 +392,7 @@ export function AgentVisualFrame(
     gestureCheck.current?.cancel();
     gestureCheck.current = null;
     setActivated(false);
+    setExplicitOpen(false);
   }, []);
   useEffect(
     () => (): void => {
@@ -400,13 +432,22 @@ export function AgentVisualFrame(
     deliveredScrollKey.current = null;
     lastAlive.current = Date.now();
     updateStatus('loading');
+    /** Focus sent back and not yet rechecked; a frame still holding it loses it. */
+    let returnsPending = 0;
     const checkFocus = (): void => {
       if (ownerDocument.activeElement !== frame.current) {
         confirmedRef.current = false;
         return;
       }
       if (!activatedRef.current) {
-        updateStatus('error');
+        if (!neverInertRef.current || returnsPending > 0) {
+          updateStatus('error');
+          return;
+        }
+        // Closed but not inert: the wrapper isn't watching, so a tap and the
+        // page's own script (an autofocus while it loads, say) look alike.
+        // Focus goes back without blame, up to the limit.
+        returnWithoutBlame();
         return;
       }
       if (explicitRef.current || confirmedRef.current || gestureCheck.current)
@@ -419,7 +460,7 @@ export function AgentVisualFrame(
         // A page too busy to answer is not a hostile one: focus goes back,
         // and only a refusal that still arrives counts against the visual.
         lateGestureId.current = id;
-        returnFocus();
+        returnWithoutBlame();
       }, GESTURE_ANSWER_MS);
       gestureCheck.current = {
         id,
@@ -440,7 +481,13 @@ export function AgentVisualFrame(
       if (previous?.isConnected) previous.focus({ preventScroll: true });
       else frame.current?.blur();
       // An engine that leaves focus in the frame anyway loses the visual.
-      view.setTimeout(checkFocus, 0);
+      // The recheck can send focus back again, which schedules its own
+      // recheck before this one counts itself done.
+      returnsPending += 1;
+      view.setTimeout((): void => {
+        checkFocus();
+        returnsPending -= 1;
+      }, 0);
     };
     // A visual that takes focus with no gesture inside it gives it back, and
     // moving the pointer over it no longer opens it, here or anywhere else it
@@ -448,6 +495,27 @@ export function AgentVisualFrame(
     const refuseFocus = (): void => {
       rememberAgentVisualNeedsClick(props.document);
       returnFocus();
+    };
+    // A visual that is never inert reopens by itself, so each return without
+    // blame could otherwise repeat for as long as it is shown.
+    const returnWithoutBlame = (): void => {
+      if (!neverInertRef.current) {
+        returnFocus();
+        return;
+      }
+      const returns =
+        noBlameReturns.current.document === props.document
+          ? noBlameReturns.current.count + 1
+          : 1;
+      noBlameReturns.current = { document: props.document, count: returns };
+      if (returns <= NO_BLAME_RETURNS) {
+        returnFocus();
+      } else if (agentVisualNeedsClick(props.document)) {
+        returnFocus();
+        updateStatus('error');
+      } else {
+        refuseFocus();
+      }
     };
     watchFocus.current = checkFocus;
     const onMessage = (event: MessageEvent): void => {
@@ -499,9 +567,14 @@ export function AgentVisualFrame(
         // after it can be a key typed into a field the page focused itself;
         // when the wrapper cannot tell, the focus goes back without blame.
         if (message.gesture === 'none') refuseFocus();
+        // Unclear needs a real press inside the visual, so it never counts
+        // toward the no-blame limit: a script alone can't produce it.
         else if (message.gesture === 'unclear') returnFocus();
-        else if (ownerDocument.activeElement === frame.current)
+        else if (ownerDocument.activeElement === frame.current) {
           confirmedRef.current = true;
+          // A real press: earlier returns weren't a script looping.
+          noBlameReturns.current = { document: props.document, count: 0 };
+        }
       } else if (message.state === 'awaiting-document') {
         // Only a frame the host serves asks; an inline one holds its document.
         // The target origin is `*` because the sandboxed shell has an opaque
@@ -519,11 +592,19 @@ export function AgentVisualFrame(
           );
       } else if (message.state === 'ready' || message.state === 'alive') {
         // A theme posted while the new frame was still loading was lost.
-        if (message.state === 'ready')
+        if (message.state === 'ready') {
           frame.current?.contentWindow?.postMessage(
             buildAgentVisualHostContextMessage(theme.current),
             '*',
           );
+          // A new document's wrapper starts unwatched, as when a page link
+          // swapped it while the visual was open, for every pointer.
+          if (watchingRef.current)
+            frame.current?.contentWindow?.postMessage(
+              buildAgentVisualGestureWatchMessage(true),
+              '*',
+            );
+        }
         ready.current = true;
         lastAlive.current = Date.now();
         updateStatus('ready');
@@ -688,7 +769,12 @@ export function AgentVisualFrame(
     explicitRef.current = true;
     activatedRef.current = true;
     pointerMayBeInFrame.current = true;
+    noBlameReturns.current = { document: props.document, count: 0 };
     setActivated(true);
+    setExplicitOpen(true);
+    // A frame that is never inert may already be open to the pointer, so no
+    // commit follows to move focus in: it takes focus now.
+    if (neverInertRef.current) frame.current.focus();
   };
   const openToPointer = (): void => {
     // Read again rather than from the render: another copy of this visual may
@@ -763,6 +849,26 @@ export function AgentVisualFrame(
       Math.max(SCROLL_REST_MS, typingQuietLeft()),
     );
   };
+  const reopenAtRest = useRef(openToPointer);
+  reopenAtRest.current = openToPointer;
+  const typingQuietLeftRef = useRef(typingQuietLeft);
+  typingQuietLeftRef.current = typingQuietLeft;
+  // A visual that opens at rest opens once ready, and again each time it
+  // closes, once typing in the app pauses. Typing that goes on after it closed
+  // leaves `activated` as it is, so the wait is measured again when it ends.
+  useEffect(() => {
+    if (!opensAtRest || !mounted || status !== 'ready' || activated) return;
+    const view = ownerDocument?.defaultView;
+    if (!view) return;
+    let timer = 0;
+    const openWhenQuiet = (): void => {
+      const wait = typingQuietLeftRef.current();
+      if (wait > 0) timer = view.setTimeout(openWhenQuiet, wait);
+      else reopenAtRest.current();
+    };
+    openWhenQuiet();
+    return (): void => view.clearTimeout(timer);
+  }, [opensAtRest, mounted, status, activated, ownerDocument]);
   const failed =
     status === 'error' || status === 'unresponsive' || status === 'navigated';
   const unavailable = ownerDocument !== null && !ownsRealm;
@@ -810,6 +916,7 @@ export function AgentVisualFrame(
                 ready.current = false;
                 deactivate();
                 updateStatus('loading');
+                noBlameReturns.current = { document: props.document, count: 0 };
                 setRetry((value): number => value + 1);
               }}
             >
@@ -835,14 +942,21 @@ export function AgentVisualFrame(
               allow={AGENT_VISUAL_FRAME_ALLOW}
               src={source.current.frameUrl}
               srcDoc={source.current.srcDoc}
-              inert={!activated}
+              // Never toggled on a touch screen: Chromium can keep a frame
+              // that was inert from scrolling once it isn't.
+              inert={!activated && !neverInert}
+              // Not inert, so out of the tab order until it is opened with the
+              // host control: a key press in the app is no gesture inside the
+              // visual, and would refuse it.
+              tabIndex={neverInert && !explicitOpen ? -1 : undefined}
               // Agent content: kept out of session replay on every surface.
               className={`${REPLAY_BLOCK_CLASS} block h-full w-full border-0`}
             />
-            {!activated ? (
+            {(!activated && !opensAtRest) || (opensAtRest && !explicitOpen) ? (
               // Over the visual at rest: it sees the pointer arrive, and it is
               // the control a keyboard, a tap, or a visual that needs a click
-              // opens the visual with.
+              // opens the visual with. Over one that opens at rest it is for
+              // the keyboard only, and touches pass through to the visual.
               <ControlButton
                 type="button"
                 data-testid={props.testIds.interactButton}
@@ -851,7 +965,7 @@ export function AgentVisualFrame(
                 onWheel={letRestingPointerIn}
                 onClick={activate}
                 presentation="agent-frame-activate"
-                appearance={{ needsClick }}
+                appearance={{ needsClick, passThrough: opensAtRest }}
               />
             ) : null}
           </>

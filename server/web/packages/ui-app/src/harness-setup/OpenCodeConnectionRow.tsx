@@ -285,7 +285,7 @@ export function OpenCodeConnectionRow({
                       data-testid="opencode-provider-login"
                       onClick={() => setLogin(true)}
                     >
-                      Sign in to a provider
+                      Log in to a provider
                     </Button>
                   )}
                 </>

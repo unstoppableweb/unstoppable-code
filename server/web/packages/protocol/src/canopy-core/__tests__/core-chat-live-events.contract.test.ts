@@ -17,9 +17,21 @@ describe('live reply contract (CAN-5984)', () => {
     expect(
       LIVE.params.safeParse({ scope: { workspaceId: 'ws-1' } }).success,
     ).toBe(false);
+    // Revision 3 adds files items (CAN-6924); no later one exists yet.
     expect(LIVE.params.safeParse({ scope: SCOPE, revision: 3 }).success).toBe(
+      true,
+    );
+    expect(LIVE.params.safeParse({ scope: SCOPE, revision: 4 }).success).toBe(
       false,
     );
+    expect(LIVE.item.parse({ kind: 'files', chatId: 'chat-1' })).toEqual({
+      kind: 'files',
+      chatId: 'chat-1',
+    });
+    expect(
+      LIVE.item.safeParse({ kind: 'files', chatId: 'chat-1', path: 'a.ts' })
+        .success,
+    ).toBe(false);
   });
 
   it('stays out of the registries the desktop core serves, so it answers capability_unavailable there', () => {

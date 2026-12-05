@@ -54,7 +54,13 @@ function SharedItem({
       className="block"
       data-testid={`shared-item-${item.kind}`}
     >
-      <Surface variant="card" padding="default" interactive gap="inline">
+      <Surface
+        variant="base"
+        corner="16"
+        padding="default"
+        interactive
+        gap="inline"
+      >
         <div className="flex items-center gap-2 text-xs font-medium fg-secondary">
           <meta.Icon size={14} aria-hidden="true" />
           {meta.label}

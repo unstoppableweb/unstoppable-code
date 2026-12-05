@@ -78,7 +78,8 @@ export function RemoteControlPairingHandoff({
 
   return (
     <Surface
-      variant="raised"
+      variant="elevated"
+      corner="16"
       padding="roomy"
       gap="item"
       className="mx-auto w-full max-w-md"

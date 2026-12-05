@@ -126,7 +126,7 @@ export function PublicTemplateDetailBody({
             <ErrorBanner
               errorSource="workspace-template-content-changed-notice"
               className=""
-              error={`This ${WORKSPACE_TEMPLATE_SHARE_LABEL_LOWER} changed while you were signing in, so nothing was installed. Review it, then install.`}
+              error={`This ${WORKSPACE_TEMPLATE_SHARE_LABEL_LOWER} changed while you were logging in, so nothing was installed. Review it, then install.`}
               testId="workspace-template-content-changed-notice"
             />
           </div>
@@ -226,14 +226,14 @@ export function PublicTemplateDetailBody({
                         key={`custom:${skill.clientKey}`}
                         as="li"
                         variant="outline"
-                        size="small"
+                        corner="8"
                         padding="tight"
                       >
                         <div className="text-xs fg-secondary">
                           <NativeDisclosure
                             label={`Skill: ${skill.name} (custom)`}
                           >
-                            <Surface variant="group" size="small">
+                            <Surface variant="subtle" corner="8">
                               <CodeBlock
                                 variant="document"
                                 inset="compact"
@@ -255,7 +255,7 @@ export function PublicTemplateDetailBody({
                         key={item.key}
                         as="li"
                         variant="outline"
-                        size="small"
+                        corner="8"
                         padding="tight"
                       >
                         <div className="text-xs fg-secondary">
@@ -286,7 +286,7 @@ export function PublicTemplateDetailBody({
                   >
                     Instructions
                   </Heading>
-                  <Surface variant="group" size="small">
+                  <Surface variant="subtle" corner="8">
                     <CodeBlock
                       variant="document"
                       size="xs"

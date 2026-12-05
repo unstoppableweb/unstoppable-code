@@ -9,10 +9,15 @@
 // - A message is eligible when the latest mention row older than it is not
 //   stopped, and it was written no more than 30 minutes after the anchor: the
 //   latest posted reply (`final_kind` `reply`), the latest posted result after
-//   an acknowledgment (`result_kind` `reply`), or the latest send still
-//   waiting for its reply or result. With no anchor it is not eligible.
+//   an acknowledgment (`result_kind` `reply`), the latest posted work-tracking
+//   update (`slack_dispatch_updates.posted_at`; card edits don't count), or
+//   the latest send still waiting for its reply or result. With no anchor it
+//   is not eligible.
 // - A stop marks the latest mention row older than the stop; the next mention
 //   that reaches a send writes a new mention row, which reopens the window.
+//   A ✋ on a reply, result or update post of a row still open also stops
+//   the conversation's active work tracking and asks the waker to deliver
+//   the stop (the card then says so).
 //
 // Every operation is one statement. Nothing here logs: callers log outcomes
 // from a closed list, never which thread has a live conversation.
@@ -47,7 +52,10 @@ export interface SlackFollowUpReactionStop {
   readonly teamId: string;
   readonly appId: string;
   readonly channelId: string;
-  /** The reacted message: a row's `final_message_ts` or `result_message_ts`. */
+  /**
+   * The reacted message: a row's `final_message_ts` or `result_message_ts`,
+   * or one of its update posts' `message_ts`.
+   */
   readonly replyTs: string;
   /** Only the asker's own reaction matches. */
   readonly reactorUserId: string;
@@ -126,7 +134,7 @@ export const PRISMA_SLACK_FOLLOW_UP_STORE: SlackFollowUpStore = {
     const rows = WindowRowsSchema.parse(
       await prisma.$queryRaw(Prisma.sql`
         WITH conv AS (
-          SELECT "source", "message_ts", "follow_ups_stopped_at",
+          SELECT "id", "source", "message_ts", "follow_ups_stopped_at",
                  "final_kind", "final_posted_at", "reply_completed_at",
                  "result_kind", "result_posted_at", "sent_at"
             FROM "slack_mention_dispatches"
@@ -145,6 +153,9 @@ export const PRISMA_SLACK_FOLLOW_UP_STORE: SlackFollowUpStore = {
                    WHERE "final_kind" = 'reply'),
                  (SELECT max("result_posted_at") FROM conv
                    WHERE "result_kind" = 'reply'),
+                 (SELECT max(u."posted_at")
+                    FROM "slack_dispatch_updates" u
+                    JOIN conv ON u."slack_mention_dispatch_id" = conv."id"),
                  (SELECT max("sent_at") FROM conv
                    WHERE "reply_completed_at" IS NULL)
                ) AS "anchor"
@@ -179,33 +190,66 @@ export const PRISMA_SLACK_FOLLOW_UP_STORE: SlackFollowUpStore = {
     const { Prisma } = await import('../../../generated/client');
     const bound = slackReactionTsBound(input.eventTime);
     // The reacted row is found through the (team, channel, final ts) or
-    // (team, channel, result ts) index: a ✋ on the acknowledgment or on the
-    // result it promised. Its sender must be the reactor, so only the asker's
-    // own ✋ counts.
-    await prisma.$executeRaw(Prisma.sql`
-      UPDATE "slack_mention_dispatches"
-         SET "follow_ups_stopped_at" = COALESCE("follow_ups_stopped_at", ${input.now}),
-             "updated_at" = now()
-       WHERE "id" = (
-         SELECT m."id"
-           FROM "slack_mention_dispatches" r
-           JOIN "slack_mention_dispatches" m
-             ON m."team_id" = r."team_id"
-            AND m."app_id" = r."app_id"
-            AND m."channel_id" = r."channel_id"
-            AND m."thread_ts" = r."thread_ts"
-            AND m."sender_user_id" = r."sender_user_id"
-          WHERE r."team_id" = ${input.teamId}
-            AND r."app_id" = ${input.appId}
-            AND r."channel_id" = ${input.channelId}
-            AND (r."final_message_ts" = ${input.replyTs}
-                 OR r."result_message_ts" = ${input.replyTs})
-            AND r."sender_user_id" = ${input.reactorUserId}
-            AND m."source" = 'mention'
-            AND m."message_ts"::numeric < ${bound}::numeric
-          ORDER BY m."message_ts"::numeric DESC
-          LIMIT 1
-       )
-    `);
+    // (team, channel, result ts) index, or an update post's ts index: a ✋ on
+    // the acknowledgment, the result it promised, or a tracking update. Its
+    // sender must be the reactor, so only the asker's own ✋ counts.
+    const reacted = Prisma.sql`
+      r."team_id" = ${input.teamId}
+      AND r."app_id" = ${input.appId}
+      AND r."channel_id" = ${input.channelId}
+      AND (r."final_message_ts" = ${input.replyTs}
+           OR r."result_message_ts" = ${input.replyTs}
+           OR r."id" IN (SELECT u."slack_mention_dispatch_id"
+                           FROM "slack_dispatch_updates" u
+                          WHERE u."message_ts" = ${input.replyTs}))
+      AND r."sender_user_id" = ${input.reactorUserId}
+    `;
+    // Two statements, one transaction: the stopped mention row may also be
+    // the tracked row, and one statement can't update a row twice.
+    await prisma.$transaction([
+      prisma.$executeRaw(Prisma.sql`
+        UPDATE "slack_mention_dispatches"
+           SET "follow_ups_stopped_at" = COALESCE("follow_ups_stopped_at", ${input.now}),
+               "updated_at" = now()
+         WHERE "id" = (
+           SELECT m."id"
+             FROM "slack_mention_dispatches" r
+             JOIN "slack_mention_dispatches" m
+               ON m."team_id" = r."team_id"
+              AND m."app_id" = r."app_id"
+              AND m."channel_id" = r."channel_id"
+              AND m."thread_ts" = r."thread_ts"
+              AND m."sender_user_id" = r."sender_user_id"
+            WHERE ${reacted}
+              AND m."source" = 'mention'
+              AND m."message_ts"::numeric < ${bound}::numeric
+            ORDER BY m."message_ts"::numeric DESC
+            LIMIT 1
+         )
+      `),
+      // Work tracking stops only on a ✋ at a row still open; a ✋ on a
+      // completed row's post changes nothing here. The waker delivers it.
+      prisma.$executeRaw(Prisma.sql`
+        UPDATE "slack_mention_dispatches" t
+           SET "tracking_state" = 'stopped',
+               "tracking_wake_requested_at" = now(),
+               "updated_at" = now()
+          FROM (
+            SELECT r."team_id", r."app_id", r."channel_id", r."thread_ts",
+                   r."sender_user_id"
+              FROM "slack_mention_dispatches" r
+             WHERE ${reacted}
+               AND r."reply_completed_at" IS NULL
+             LIMIT 1
+          ) c
+         WHERE t."team_id" = c."team_id"
+           AND t."app_id" = c."app_id"
+           AND t."channel_id" = c."channel_id"
+           AND t."thread_ts" = c."thread_ts"
+           AND t."sender_user_id" = c."sender_user_id"
+           AND t."tracking_state" = 'active'
+           AND t."reply_completed_at" IS NULL
+      `),
+    ]);
   },
 };

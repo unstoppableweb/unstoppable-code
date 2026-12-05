@@ -761,7 +761,7 @@ export function PluginDetailHost({
       </div>
       {compatToggle && (
         <div className="pt-4 empty:hidden">
-          <Surface variant="group">
+          <Surface variant="subtle">
             <div className="flex items-center justify-between gap-4 px-4 py-3">
               <div className="pr-3">
                 <p className="text-xs font-medium fg-primary">
@@ -907,7 +907,7 @@ export function PluginDetailHost({
         <BuiltInInstallMessage state={builtIn} />
       )}
       {plugin.externalSource && !discoveryEnabled && (
-        <Surface variant="group" className="min-w-0">
+        <Surface variant="subtle" className="min-w-0">
           <div className="px-4 py-3">
             <div className="flex flex-wrap items-start justify-between gap-3">
               <div className="min-w-0 flex-1">
@@ -1106,7 +1106,7 @@ export function PluginDetailHost({
     <div data-testid="plugin-detail-host">
       {truncated && (
         <div className="pb-4 empty:hidden">
-          <Surface variant="group">
+          <Surface variant="subtle">
             <p
               role="note"
               data-testid="plugin-detail-truncated"
@@ -1264,8 +1264,8 @@ function PluginMcpConnectionControls({
               variant="ghost"
               aria-label={
                 serverName === undefined
-                  ? 'Cancel sign-in'
-                  : `Cancel ${serverName} sign-in`
+                  ? 'Cancel login'
+                  : `Cancel ${serverName} login`
               }
               data-testid={hook('plugin-detail-mcp-connect-cancel')}
               onClick={onCancel}

@@ -9,7 +9,6 @@ import { getRequestOrigin } from '@/lib/request-origin';
 import { buildBrandMetadata } from '@/lib/metadata';
 import { resolveMarketingChromeFlags } from '@/lib/marketing-chrome-flags';
 import { UnstoppableMarketingShell } from '@/components/unstoppable-marketing-shell';
-import marketingStyles from '@/components/unstoppable-marketing-pages.module.css';
 import { hasMarketingSurface } from '@/lib/marketing-surface';
 import { RouteJsonLd } from '@/components/seo/json-ld';
 import { buildWebPageJsonLd } from '@/lib/seo/structured-data';
@@ -80,15 +79,15 @@ export default async function PrivacyPage(): Promise<JSX.Element> {
       <UnstoppableMarketingShell
         autoActivateSignups={autoActivateSignups}
         pendingSession={pendingSession}
+        surface="depth"
       >
         {structuredData}
-        <div className={marketingStyles.legalContent}>
-          <PrivacyContent
-            brandDisplayName={brand.displayName}
-            contactEmail={brand.web.privacyEmail ?? null}
-            cookiesAction={<CookiePreferencesControl />}
-          />
-        </div>
+        <PrivacyContent
+          brandDisplayName={brand.displayName}
+          contactEmail={brand.web.privacyEmail ?? null}
+          cookiesAction={<CookiePreferencesControl />}
+          layout="landing"
+        />
       </UnstoppableMarketingShell>
     );
   }

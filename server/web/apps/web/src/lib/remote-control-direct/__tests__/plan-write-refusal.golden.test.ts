@@ -2,6 +2,7 @@ import { RpcRemoteError } from '@canopy/remote-session';
 import { createChannelClient } from '@canopy/ipc-canopy-client/channel-client';
 import { createChatRecoveryHandlers } from '@canopy/ipc-canopy-client/chat-recovery';
 import type { RemoteOperationFailure } from '@canopy/protocol/remote-control';
+import { pickPlanReview } from '@/lib/remote-control/plan-review';
 import { createDirectControlClient } from '../client';
 import { toDirectError } from '../owner-host';
 import {
@@ -129,4 +130,24 @@ describe('web Remote Control plan write refusal (CAN-8678)', () => {
       expect(result).toEqual({ outcome: 'approved_not_started' });
     },
   );
+});
+
+describe('web Remote Control plan review sources (CAN-8904)', () => {
+  it('takes an Antigravity review the computer projects, and drops a Cursor one, which no computer implements yet', () => {
+    const review = (source: string): Record<string, unknown> => ({
+      planReview: {
+        source,
+        requestId: 'plan-req-1',
+        planId: 'plan-1',
+        revisionNumber: 2,
+      },
+    });
+    expect(pickPlanReview(review('antigravity'))).toEqual({
+      source: 'antigravity',
+      requestId: 'plan-req-1',
+      planId: 'plan-1',
+      revisionNumber: 2,
+    });
+    expect(pickPlanReview(review('cursor'))).toBeNull();
+  });
 });

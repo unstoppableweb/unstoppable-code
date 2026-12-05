@@ -6,6 +6,10 @@ import {
   gatewayHostname,
   type AiGatewayConnectionResult,
 } from '@canopy/protocol/model-gateway/discovery';
+import {
+  parseAiGatewayKind,
+  type AiGatewayKind,
+} from '@canopy/protocol/model-gateway/presets';
 import type { OrganizationConfigDetail } from '@canopy/protocol/settings/organization';
 import {
   connectOrganizationAiGateway,
@@ -16,6 +20,8 @@ import {
 export interface AiGatewayEditorConfig {
   readonly displayName: string | null;
   readonly baseUrl: string | null;
+  /** The preset a custom URL belongs to, such as a self-hosted IBM Bob. */
+  readonly gatewayKind: AiGatewayKind | null;
   readonly models: readonly ModelGatewayModel[];
   /** Personal: the gateway is on. Team: offered to members. */
   readonly enabled: boolean;
@@ -29,6 +35,11 @@ export interface AiGatewayEditorConfig {
 export interface AiGatewayEditorPatch {
   readonly displayName?: string | null;
   readonly baseUrl?: string | null;
+  /**
+   * Sent only when set: a server that predates kinds refuses the field, and
+   * a new URL without one clears the stored kind.
+   */
+  readonly kind?: AiGatewayKind;
   readonly models?: readonly ModelGatewayModel[];
   readonly enabled?: boolean;
   readonly onlyThisGateway?: boolean;
@@ -38,6 +49,8 @@ export interface AiGatewayEditorPatch {
 
 export interface AiGatewayConnectInput {
   readonly baseUrl: string;
+  /** The preset chosen in setup; a custom Bob URL needs it to be probed. */
+  readonly kind?: AiGatewayKind;
   /** Omitted to reuse this device's stored key for the same endpoint. */
   readonly apiKey?: string;
 }
@@ -110,10 +123,12 @@ export function aiGatewayLabel(
 function personalEditorConfig(
   gateway: PersonalAiGatewayConfig,
   useInCloudChats: boolean,
+  gatewayKind: AiGatewayKind | null,
 ): AiGatewayEditorConfig {
   return {
     displayName: gateway.displayName,
     baseUrl: gateway.baseUrl,
+    gatewayKind,
     models: gateway.models,
     enabled: gateway.enabled,
     onlyThisGateway: gateway.onlyThisGateway,
@@ -126,10 +141,11 @@ function personalEditorConfig(
 export function personalGatewayEditorConfig(
   gateway: PersonalAiGatewayConfig | null,
   useInCloudChats = true,
+  gatewayKind: AiGatewayKind | null = null,
 ): AiGatewayEditorConfig | null {
   return gateway === null
     ? null
-    : personalEditorConfig(gateway, useInCloudChats);
+    : personalEditorConfig(gateway, useInCloudChats, gatewayKind);
 }
 
 export function organizationGatewayEditorConfig(
@@ -138,6 +154,7 @@ export function organizationGatewayEditorConfig(
   return {
     displayName: config.modelGatewayDisplayName ?? null,
     baseUrl: config.modelGatewayBaseUrl,
+    gatewayKind: parseAiGatewayKind(config.modelGatewayKind),
     models: config.modelGatewayModels,
     enabled: config.enforceMemberModelGateway,
     onlyThisGateway: config.modelGatewayEnforced,
@@ -160,7 +177,7 @@ export function usePersonalAiGatewayAdapter(
           expectedOrganizationId: organizationId,
         }),
       save: async ({ models, ...fields }, expectedRevision) => {
-        const { gateway, useInCloudChats } = await client.write(
+        const { gateway, useInCloudChats, gatewayKind } = await client.write(
           'account.settings.ai-gateway.update',
           {
             expectedOrganizationId: organizationId,
@@ -176,7 +193,7 @@ export function usePersonalAiGatewayAdapter(
                 }),
           },
         );
-        return personalEditorConfig(gateway, useInCloudChats);
+        return personalEditorConfig(gateway, useInCloudChats, gatewayKind);
       },
     }),
     [client, organizationId],
@@ -206,6 +223,9 @@ export function useOrganizationAiGatewayAdapter(
               : {}),
             ...(patch.baseUrl !== undefined
               ? { modelGatewayBaseUrl: patch.baseUrl }
+              : {}),
+            ...(patch.kind !== undefined
+              ? { modelGatewayKind: patch.kind }
               : {}),
             ...(patch.models !== undefined
               ? { modelGatewayModels: patch.models }

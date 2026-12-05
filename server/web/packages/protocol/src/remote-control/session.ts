@@ -543,14 +543,17 @@ export const REMOTE_CORE_OPERATIONS = {
 export type RemoteCoreOperation = keyof typeof REMOTE_CORE_OPERATIONS;
 
 /**
- * The core operations a host serves a browser controller (CAN-8398 1a): the
- * file tree reads, as its `remote-device:<id>` principal with exactly
- * `worker.filesystem.read`. Unlike `REMOTE_CORE_OPERATIONS` they all meet the
- * per-call gate.
+ * The core operations a host serves a browser controller (CAN-8398 1a, and
+ * search in 1c): the file tree reads, as its `remote-device:<id>` principal
+ * with exactly `worker.filesystem.read`. Unlike `REMOTE_CORE_OPERATIONS` they
+ * all meet the per-call gate. Search runs in `name` mode with no preview, and
+ * link resolution in `transcript` mode only.
  */
 export const REMOTE_BROWSER_CORE_OPERATIONS = {
   'worker.filesystem.roots.list': 1,
   'worker.filesystem.directory.list': 1,
+  'worker.filesystem.search': 1,
+  'worker.filesystem.link.resolve': 1,
 } as const;
 
 /**

@@ -46,7 +46,7 @@ export interface CoworkMcpSignInStep {
 }
 
 export const COWORK_MCP_SIGN_IN_WAITING_TITLE =
-  'Finish signing in with your browser';
+  'Finish logging in with your browser';
 
 export function coworkMcpSignInStepTitle(
   mode: CoworkMcpSignInStepMode,
@@ -55,9 +55,9 @@ export function coworkMcpSignInStepTitle(
 ): string {
   switch (mode) {
     case 'turn_on':
-      return auth === 'none' ? `Turn on ${name}` : `Sign in to ${name}`;
+      return auth === 'none' ? `Turn on ${name}` : `Log in to ${name}`;
     case 'reconnect':
-      return auth === 'none' ? `Reconnect ${name}` : `Sign in to ${name} again`;
+      return auth === 'none' ? `Reconnect ${name}` : `Log in to ${name} again`;
     case 'switch_account':
       return `Switch ${name} account`;
     case 'change_endpoint':
@@ -75,18 +75,18 @@ export function coworkMcpSignInStepIntro(
     case 'turn_on':
       return auth === 'none'
         ? `Chats can use ${name} once it's on.`
-        : `${name} needs you to sign in before chats can use it. It turns on once you're done.`;
+        : `${name} needs you to log in before chats can use it. It turns on once you're done.`;
     case 'reconnect':
       return auth === 'none'
         ? `${name} needs reconnecting. Reconnect to keep using it in chats.`
-        : `Your ${name} sign-in expired. Sign in again to keep using it in chats.`;
+        : `Your ${name} login expired. Log in again to keep using it in chats.`;
     case 'switch_account':
       // Signing in again does not turn a server on.
       return on
-        ? `Sign in with a different ${name} account. Chats use it once you're done.`
-        : `Sign in with a different ${name} account. It stays off until you turn it on.`;
+        ? `Log in with a different ${name} account. Chats use it once you're done.`
+        : `Log in with a different ${name} account. It stays off until you turn it on.`;
     case 'change_endpoint':
-      return 'Your sign-in belongs to one endpoint, so changing it means signing in again.';
+      return 'Your login belongs to one endpoint, so changing it means logging in again.';
   }
 }
 
@@ -116,7 +116,7 @@ function continueLabel(
   name: string,
 ): string {
   if (auth === 'none') return busy ? 'Turning on…' : 'Turn on';
-  return busy ? 'Opening sign-in…' : `Continue to ${name}`;
+  return busy ? 'Opening login…' : `Continue to ${name}`;
 }
 
 interface EndpointFieldProps {
@@ -174,7 +174,7 @@ function Waiting({
   return (
     <div className="flex flex-col gap-4 px-6 pb-6 pt-2">
       <p className="text-s fg-secondary">
-        {`${name} sign-in opened in a new tab. This updates when you're done.`}
+        {`${name} login opened in a new tab. This updates when you're done.`}
       </p>
       <div className="flex justify-end gap-2">
         <McpSignInPendingActions

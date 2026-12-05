@@ -154,22 +154,25 @@ export function MobileAppInterstitial({
   // check rejects combining the two.
   return (
     <Surface
-      variant="mobile-promo-panel"
+      variant="floating"
+      corner="none"
       data-testid="mobile-app-interstitial"
       role="region"
       aria-label={`${brandDisplayName} mobile app`}
-      className="fixed inset-x-0 bottom-0 z-50 "
+      className="fixed inset-x-0 bottom-0 z-50"
     >
-      <div className="mx-auto w-full max-w-md px-4 py-4">
-        <MobileAppPromo
-          // Web keeps the workspace vocabulary until its own rename slice lands.
-          description="Monitor your agents, review activity, and manage your workspaces from your phone."
-          brandDisplayName={brandDisplayName}
-          links={links}
-          activation={{ kind: 'anchor' }}
-          variant="inline"
-          onDismiss={handleDismiss}
-        />
+      <div className="pb-[env(safe-area-inset-bottom)]">
+        <div className="mx-auto w-full max-w-md px-4 py-4">
+          <MobileAppPromo
+            // Web keeps the workspace vocabulary until its own rename slice lands.
+            description="Monitor your agents, review activity, and manage your workspaces from your phone."
+            brandDisplayName={brandDisplayName}
+            links={links}
+            activation={{ kind: 'anchor' }}
+            variant="inline"
+            onDismiss={handleDismiss}
+          />
+        </div>
       </div>
     </Surface>
   );

@@ -449,7 +449,7 @@ function RunCard({
   return (
     <Surface
       as={CompositeListRow}
-      variant="group"
+      variant="subtle"
       interactive
       focusRing
       padding="default"

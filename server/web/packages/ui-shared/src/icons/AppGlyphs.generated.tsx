@@ -11,6 +11,7 @@
 //   claudeai → ClaudeLogo
 //   cursor → CursorLogo
 //   hermesAgent → HermesLogo
+//   ibmBob → IbmBobLogo
 //   linear → LinearLogo
 //   linkedin → LinkedInLogo
 //   litellm → LiteLLMLogo
@@ -3569,6 +3570,30 @@ const LucideScanEye = /* @__PURE__ */ React.memo(function LucideScanEye(
   );
 });
 
+const LucideScanLine = /* @__PURE__ */ React.memo(function LucideScanLine(
+  props: AppIconBaseProps,
+): JSX.Element {
+  return (
+    <AppIconBase
+      {...props}
+      viewBox="0 0 24 24"
+      artworkFamily="lucide"
+      fill={props.fill ?? 'none'}
+      stroke="currentColor"
+      strokeWidth={2}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      data-glyph="scan-line"
+    >
+      <path d="M3 7V5a2 2 0 0 1 2-2h2" />
+      <path d="M17 3h2a2 2 0 0 1 2 2v2" />
+      <path d="M21 17v2a2 2 0 0 1-2 2h-2" />
+      <path d="M7 21H5a2 2 0 0 1-2-2v-2" />
+      <path d="M7 12h10" />
+    </AppIconBase>
+  );
+});
+
 const LucideSearch = /* @__PURE__ */ React.memo(function LucideSearch(
   props: AppIconBaseProps,
 ): JSX.Element {
@@ -4558,6 +4583,16 @@ const SimpleIconsAmericanexpress = /* @__PURE__ */ React.memo(
   },
 );
 
+const SimpleIconsAndroidInset2 = /* @__PURE__ */ React.memo(
+  function SimpleIconsAndroidInset2(props: AppIconBaseProps): JSX.Element {
+    return (
+      <AppIconBase {...props} viewBox="-2 -2 28 28" data-glyph="android">
+        <path d="M18.44 5.56c-.68 1.17-1.35 2.33-2.03 3.5-.03-.02-.07-.03-.11-.05-1.82-.69-3.48-.8-4.42-.78-1.85.02-3.35.46-4.26.82C7.54 8.9 5.87 6.03 5.6 5.56a1.15 1.15 0 0 0-.14-.19c-.33-.36-.91-.49-1.38-.2-.48.28-.71.93-.39 1.5 1.95 3.37-.1-.22 1.95 3.36.02.03-.5.26-1.39 1.02C2.9 12.18.45 14.77 0 18.99h24c-.12-1.11-.37-2.1-.75-3.07-.74-1.91-1.84-3.29-2.74-4.18a12.1 12.1 0 0 0-2.13-1.69c.66-1.12 1.31-2.26 1.97-3.38.21-.37.19-.8-.01-1.12a1.1 1.1 0 0 0-.85-.54c-.52-.05-.94.32-1.05.55zm-.04 8.46c.39.59.32 1.33-.16 1.65-.48.32-1.18.1-1.58-.49-.39-.6-.32-1.33.16-1.65.47-.32 1.18-.11 1.58.49zm-11.19-.49c.48.32.55 1.06.15 1.65-.39.59-1.1.81-1.58.49-.48-.32-.55-1.06-.16-1.65.4-.6 1.11-.81 1.59-.49z" />
+      </AppIconBase>
+    );
+  },
+);
+
 const SimpleIconsAppleInset2 = /* @__PURE__ */ React.memo(
   function SimpleIconsAppleInset2(props: AppIconBaseProps): JSX.Element {
     return (
@@ -4723,6 +4758,7 @@ export const IconAgent: AppGlyph = LucideWorkflow;
 export const IconAgents: AppGlyph = LucideNetwork;
 export const IconAllModels: AppGlyph = LucideLayoutGrid;
 export const IconAllModelsFilled: AppGlyph = LucideLayoutGridFill1;
+export const IconAndroid: AppGlyph = SimpleIconsAndroidInset2;
 export const IconApple: AppGlyph = SimpleIconsAppleInset2;
 export const IconApps: AppGlyph = LucideBlocks;
 export const IconArchive: AppGlyph = LucideArchive;
@@ -4933,6 +4969,7 @@ export const IconRobot: AppGlyph = LucideBot;
 export const IconRobot2: AppGlyph = LucideBot;
 export const IconRocket: AppGlyph = LucideRocket;
 export const IconRunShortcut: AppGlyph = LucideCommand;
+export const IconScanLine: AppGlyph = LucideScanLine;
 export const IconSearchX: AppGlyph = LucideSearchX;
 export const IconServer: AppGlyph = LucideDatabase;
 export const IconServer2: AppGlyph = LucideDatabase;

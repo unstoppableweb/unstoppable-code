@@ -630,7 +630,7 @@ export function ScriptsSectionBody({
       details={
         entry.script.command ? (
           // Script command lines can carry arguments and secrets.
-          <Surface variant="inset" className="overflow-hidden">
+          <Surface variant="sunken" corner="8" className="overflow-hidden">
             <CodeBlock
               variant="command"
               inset="compact"
@@ -1288,6 +1288,6 @@ function BoxUnlessCompact({
   return compact ? (
     <>{children}</>
   ) : (
-    <Surface variant="group">{children}</Surface>
+    <Surface variant="subtle">{children}</Surface>
   );
 }

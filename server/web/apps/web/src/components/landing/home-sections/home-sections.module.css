@@ -1,0 +1,521 @@
+/*
+ * Two more home page sections (`home-sections.tsx`; Daniil, 2026-12-03):
+ * the week calendar and the six cells. The grid, section spacing and text
+ * styles come from `../landing-layout.module.css`.
+ */
+
+/* ---------- Every option ----------
+ * As a feature row: 164 from the divider above and below (64 on phones). */
+.option {
+  --landing-section: 192px;
+}
+
+/* The divider stays 164 under the section before it, and the head sits 96
+ * under the divider (Daniil, 2026-12-03: "64 to 96"; it was 164, then
+ * 64). */
+@media (min-width: 720px) {
+  .option {
+    --landing-section: 260px;
+  }
+
+  .option.option::before {
+    top: 164px;
+  }
+}
+
+/* Phones: 64 from the divider above and below (Daniil, 2026-12-03: "both
+ * 64"; were 96). Only the two sections on the band: the open source
+ * section takes `.option` too and hangs its picture from the divider's
+ * line 96 down (`home-open.module.css`). */
+@media (max-width: 719px) {
+  /* Then 32 from the divider to the title ("64->32"). */
+  .option.onBand {
+    --landing-section: 128px;
+
+    padding-top: calc(96px + var(--border-hairline));
+  }
+}
+
+/* On the dark band the feature rows sit on. */
+.onBand {
+  background: var(--bg-depth);
+}
+
+/* 64 from the head to the graphic (Daniil, 2026-12-03: "80 change to 64").
+ * Repeated to win over the layout's 80 between a section's rows. */
+.head + .afterHead.afterHead.afterHead {
+  margin-top: 64px;
+}
+
+/* Over the three cards, the text starts on the third card's left edge
+ * (Daniil, 2026-12-04: "let's try this way"; it started two columns left of
+ * it, on the feature rows' line 25): lines 27 to 39 of the 38 columns.
+ * Repeated to win over the feature rows' own lines. */
+@media (min-width: 1080px) {
+  .head.head > .bodyOnThirdCard {
+    grid-column: 27 / 39;
+  }
+}
+
+@media (max-width: 719px) {
+  .head {
+    row-gap: 24px;
+  }
+
+  /* The text 16 under the title, as the page's other sections (Daniil,
+   * 2026-12-03: was 48, the row gap and the cell's own 24). */
+  .head.head > :last-child {
+    margin-top: -8px;
+  }
+
+  /* 15/24, the page's subtitles on phones (Daniil, 2026-12-03). */
+  .head.head p {
+    font-size: 0.9375rem;
+    line-height: 1.5rem;
+  }
+
+  /* 32 on phones (Daniil, 2026-12-03: was 40). */
+  .head + .afterHead.afterHead.afterHead {
+    margin-top: 32px;
+  }
+}
+
+.caps {
+  color: var(--fg-tertiary);
+  font-family:
+    'Landing Geist Mono', ui-monospace, 'SFMono-Regular', Menlo, monospace;
+  font-size: var(--text-xs);
+  line-height: var(--text-caption--line-height);
+  text-transform: uppercase;
+}
+
+.itemTitle {
+  margin: 0;
+  color: var(--fg-primary);
+  font-size: var(--landing-text-l, 1.0625rem);
+  font-variation-settings: 'opsz' 32;
+  font-weight: 400;
+  line-height: var(--landing-text-l--line-height, 1.75rem);
+}
+
+.itemBody {
+  margin: 4px 0 0;
+  color: var(--fg-secondary);
+  font-size: var(--text-m);
+  line-height: var(--text-m--line-height);
+}
+
+/* ---------- In the app: six cells ---------- */
+
+.cells {
+  display: grid;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  grid-template-columns: minmax(0, 1fr);
+  background: linear-gradient(var(--line-primary), var(--line-primary)) top /
+    100% var(--border-hairline) no-repeat;
+}
+
+.cells li {
+  display: flex;
+  flex-direction: column;
+  padding: 32px 0;
+  background: linear-gradient(var(--line-primary), var(--line-primary)) bottom /
+    100% var(--border-hairline) no-repeat;
+}
+
+@media (min-width: 720px) {
+  .cells {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    background:
+      linear-gradient(var(--line-primary), var(--line-primary)) top / 100%
+        var(--border-hairline) no-repeat,
+      linear-gradient(var(--line-primary), var(--line-primary)) left /
+        var(--border-hairline) 100% no-repeat;
+  }
+
+  .cells li {
+    min-height: 264px;
+    box-sizing: border-box;
+    padding: 32px;
+    background:
+      linear-gradient(var(--line-primary), var(--line-primary)) bottom / 100%
+        var(--border-hairline) no-repeat,
+      linear-gradient(var(--line-primary), var(--line-primary)) right /
+        var(--border-hairline) 100% no-repeat;
+  }
+
+  .cells li p:last-child {
+    max-width: 300px;
+  }
+}
+
+@media (min-width: 1080px) {
+  .cells {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
+
+/* The cells as three tall cards in one row, in the releases' card
+ * (`home-changes.module.css`; Daniil, 2026-12-03): a square card on
+ * bg-secondary with no edge, 24 inside, 32 apart; from a tablet up three
+ * across, on the wide grid 12 columns each with a column between. The art
+ * stands at the top, the words a fixed way under it (so the three titles
+ * share a line however long a body runs), and a shorter body leaves its
+ * room at the card's foot. */
+.cards.cards {
+  gap: 32px;
+  background: none;
+  grid-template-columns: minmax(0, 1fr);
+}
+
+/* 24 apart on phones (Daniil, 2026-12-03: "let's try 24 gaps between
+ * cards"). */
+@media (max-width: 719px) {
+  .cards.cards {
+    gap: 24px;
+  }
+}
+
+.cards.cards li {
+  min-height: 0;
+
+  /* Daniil, 2026-12-03: "and here too" (32 inside, as the release cards).
+   * Named, so a picture that runs to the card's edges knows how far. */
+  --cell-pad: 32px;
+
+  padding: var(--cell-pad);
+  background: var(--bg-secondary);
+}
+
+/* 24 inside on phones (Daniil, 2026-12-03). */
+@media (max-width: 719px) {
+  .cards.cards li {
+    --cell-pad: 24px;
+  }
+}
+
+/* The smaller text style under a card's title (Daniil, 2026-12-03: "use
+ * smaller text style for subtitles"): 14 on 20, as the releases' dates. */
+.cards.cards li p:last-child {
+  font-size: var(--text-s);
+  line-height: var(--text-s--line-height, 1.25rem);
+}
+
+/* A narrower measure for the smaller text, so each body still runs three
+ * full lines. */
+@media (min-width: 1080px) {
+  .cards.cards li p:last-child {
+    max-width: 256px;
+  }
+}
+
+/* The cards carry the field pictures (`cell-fields.tsx`; Daniil,
+ * 2026-12-03). */
+.cards.cards li > .art {
+  display: block;
+  height: 192px;
+  color: var(--fg-primary);
+
+  /* Centred between the card's top and its title (Daniil, 2026-12-03): the
+   * room under the picture is split, so the card's 32 of padding and this
+   * margin over it equal the margin under it. The title stays where it was. */
+  margin-top: 8px;
+  margin-bottom: 40px;
+}
+
+@media (min-width: 720px) {
+  .cards.cards li > .art {
+    margin-top: 16px;
+    margin-bottom: 48px;
+  }
+}
+
+@media (min-width: 1080px) {
+  .cards.cards li > .art {
+    margin-top: 32px;
+    margin-bottom: 64px;
+  }
+}
+
+@media (min-width: 720px) {
+  .cards.cards {
+    column-gap: calc(100% / 19);
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
+
+@media (min-width: 1080px) {
+  .cards.cards {
+    column-gap: 0;
+    grid-template-columns: repeat(38, minmax(0, 1fr));
+  }
+
+  .cards.cards li {
+    grid-column: 1 / span 12;
+  }
+
+  .cards.cards li:nth-child(3n + 2) {
+    grid-column: 14 / span 12;
+  }
+
+  .cards.cards li:nth-child(3n) {
+    grid-column: 27 / span 12;
+  }
+}
+
+/* ---------- Schedule: an abstract calendar ----------
+ * Four days across, four hours down. The day and hour lines run
+ * past the grid and fade out at their ends (Daniil, 2026-12-03: as the
+ * subscriptions section's lines do); a wide, low card for each scheduled
+ * workflow. */
+.week {
+  /* How far the lines between the rows run past the grid into the page's
+   * margin, the head's height, a row's height, and how far the day lines
+   * run under the last row. */
+  --week-pad: 24px;
+  --week-head: 48px;
+  --week-row: 112px;
+  --week-over: 56px;
+  --week-rows: 4;
+
+  position: relative;
+  display: grid;
+  padding: 0 0 var(--week-over);
+
+  /* The day lines fade out into the section's own space under them and add
+   * none: the last hour line stands the section's spacing over its end
+   * (Daniil, 2026-12-03: "update to 164, not 220"). */
+  margin-bottom: calc(-1 * var(--week-over));
+
+  /* Over the next section's ground, which would otherwise paint across the
+   * fading tail and cut the lines at the last row. */
+  z-index: 1;
+  container-type: inline-size;
+
+  /* Four days and nothing else: the hours have no column of their own, they
+   * sit outside the grid, left of its first line (Daniil, 2026-12-03). Where
+   * the page's margin is too narrow to hold them, the grid starts further
+   * in to make their room. */
+  margin-left: 48px;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  grid-template-rows: var(--week-head) repeat(var(--week-rows), var(--week-row));
+}
+
+@media (min-width: 1320px) {
+  .week {
+    --week-pad: 64px;
+
+    margin-left: 0;
+  }
+}
+
+/* The schedule's small text: the page's sans, not a mono (Daniil,
+ * 2026-12-03). */
+.weekSmall {
+  font-size: var(--text-xs);
+  line-height: var(--text-caption--line-height);
+}
+
+.weekLines {
+  --week-line: linear-gradient(var(--line-primary), var(--line-primary));
+
+  /* A day's width, as the grid above lays it out. */
+  --week-day: calc(100cqw / 4);
+  --week-first: calc(var(--week-pad));
+
+  position: absolute;
+  inset: 0 calc(-1 * var(--week-pad));
+  background:
+    /* A line before each day and after the last. */
+    var(--week-line) var(--week-first) 0 / var(--border-hairline) 100% no-repeat,
+    var(--week-line) calc(var(--week-first) + var(--week-day)) 0 /
+      var(--border-hairline) 100% no-repeat,
+    var(--week-line) calc(var(--week-first) + 2 * var(--week-day)) 0 /
+      var(--border-hairline) 100% no-repeat,
+    var(--week-line) calc(var(--week-first) + 3 * var(--week-day)) 0 /
+      var(--border-hairline) 100% no-repeat,
+    var(--week-line) calc(100% - var(--week-pad)) 0 / var(--border-hairline)
+      100% no-repeat,
+    /* The lines between the hours. */
+    repeating-linear-gradient(
+        to bottom,
+        var(--line-primary) 0 var(--border-hairline),
+        transparent var(--border-hairline) var(--week-row)
+      )
+      0 var(--week-head) / 100%
+      calc(var(--week-rows) * var(--week-row) + var(--border-hairline))
+      no-repeat;
+
+  /* Each line clear at its ends. */
+  -webkit-mask-image:
+    linear-gradient(
+      to right,
+      transparent,
+      var(--fg-primary) var(--week-pad),
+      var(--fg-primary) calc(100% - var(--week-pad)),
+      transparent
+    ),
+    linear-gradient(
+      to bottom,
+      transparent,
+      var(--fg-primary) var(--week-head),
+      var(--fg-primary) calc(100% - var(--week-over)),
+      transparent
+    );
+  mask-image:
+    linear-gradient(
+      to right,
+      transparent,
+      var(--fg-primary) var(--week-pad),
+      var(--fg-primary) calc(100% - var(--week-pad)),
+      transparent
+    ),
+    linear-gradient(
+      to bottom,
+      transparent,
+      var(--fg-primary) var(--week-head),
+      var(--fg-primary) calc(100% - var(--week-over)),
+      transparent
+    );
+  -webkit-mask-composite: source-in;
+  mask-composite: intersect;
+  pointer-events: none;
+}
+
+.weekDay {
+  display: flex;
+  align-items: center;
+  padding-left: 16px;
+  color: var(--fg-tertiary);
+  grid-row: 1;
+}
+
+/* An hour, at the top of its row, outside the grid's first line. */
+.weekHour {
+  padding: 10px 12px 0 0;
+  color: var(--fg-tertiary);
+  grid-column: 1;
+  justify-self: start;
+  transform: translateX(-100%);
+}
+
+/* A scheduled workflow: wide and low, across its day's column. */
+.run {
+  position: relative;
+  display: flex;
+  min-width: 0;
+
+  /* As an event sits in a calendar (Daniil, 2026-12-03: not in the middle
+   * of its slot): it starts on its hour's line, hard against its day's
+   * line, and is as tall as it is long, with room left beside it. */
+  height: min(var(--len), calc(var(--week-row) - 6px));
+  box-sizing: border-box;
+  align-items: flex-start;
+  align-self: start;
+  gap: 12px;
+  margin: 3px 20px 0 3px;
+  padding: 11px 16px 0 18px;
+  /* Its bar down the left edge, and a hairline around it. */
+  --run-bar: var(--fg-primary);
+
+  background:
+    linear-gradient(var(--run-bar), var(--run-bar)) left / 2px 100% no-repeat,
+    var(--bg-tertiary);
+  outline: var(--border-hairline) solid var(--line-primary);
+  outline-offset: calc(-1 * var(--border-hairline));
+  color: var(--fg-tertiary);
+  grid-column: var(--day);
+  grid-row: var(--slot);
+}
+
+/* The next one to run. */
+.run[data-next='true'] {
+  --run-bar: var(--bg-accent);
+}
+
+.run svg {
+  flex: none;
+}
+
+.runText {
+  min-width: 0;
+  flex: 1;
+}
+
+.runText p {
+  overflow: hidden;
+  margin: 0;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.runName {
+  color: var(--fg-primary);
+  font-size: var(--text-m);
+  line-height: var(--text-m--line-height);
+}
+
+.runText .runWhen {
+  /* 4 more under the name (Daniil, 2026-12-03). */
+  margin-top: 4px;
+  color: var(--fg-tertiary);
+}
+
+/* Narrower: a card is two days wide, three on a phone. */
+@media (max-width: 1079px) {
+  .run {
+    grid-column: var(--phone-day) / span 2;
+  }
+}
+
+@media (max-width: 719px) {
+  .run {
+    grid-column: min(var(--phone-day), 2) / span 3;
+  }
+}
+
+@media (max-width: 719px) {
+  .week {
+    --week-row: 96px;
+
+    margin-left: 40px;
+  }
+
+  .weekHour {
+    padding-right: 8px;
+  }
+
+  .weekDay {
+    padding-left: 8px;
+  }
+
+  .run {
+    margin: 3px 8px 0 3px;
+    padding: 9px 12px 0 14px;
+  }
+
+  /* A step down on phones (Daniil, 2026-12-03: "use smaller text
+   * styles"): a workflow's name 14/20 (was 16/24), the days, hours and
+   * times 12/16 (were 13/16). */
+  .runName {
+    font-size: var(--text-s);
+    line-height: var(--text-s--line-height);
+  }
+
+  .weekSmall {
+    font-size: var(--text-caption);
+  }
+}
+
+/* A short run has room for its name alone (Daniil, 2026-12-03: no second
+ * line where it does not fit comfortably): the name in the card's middle. */
+.run[data-short='true'] {
+  align-items: center;
+  padding-block: 0;
+}
+
+.run[data-short='true'] .runWhen {
+  display: none;
+}

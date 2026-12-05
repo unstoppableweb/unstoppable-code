@@ -52,7 +52,7 @@ export function AttachmentDropZone({
       <Surface
         as={pressable ? CompositeListRow : 'div'}
         variant="dashed"
-        size="small"
+        corner="8"
         selected={active}
         interactive={pressable}
         focusRing={pressable}

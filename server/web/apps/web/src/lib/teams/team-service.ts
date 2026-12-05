@@ -9,6 +9,11 @@ import {
   parseGatewayModels,
   gatewayRevision,
 } from '@/lib/model-gateway/validation';
+import {
+  nextAiGatewayKind,
+  parseAiGatewayKind,
+  type AiGatewayKind,
+} from '@canopy/protocol/model-gateway/presets';
 import { clearCloudGatewayKeyRows } from '@/lib/model-gateway/cloud-key-clear';
 import { normalizeName } from './organization-name';
 import {
@@ -203,6 +208,11 @@ export interface OrgEnforcedConfigState {
   modelGatewayDisplayName?: string | null;
   modelGatewayRevision?: string;
   modelGatewayBaseUrl: string | null;
+  /**
+   * Present only when set, so it joins the gateway revision only then and
+   * revisions issued before it existed stay valid.
+   */
+  modelGatewayKind?: AiGatewayKind;
   modelGatewayModels: ModelGatewayModel[];
   modelGatewayEnforced: boolean;
   modelGatewayPromptCachePassthrough: boolean;
@@ -244,6 +254,7 @@ export async function resolveOrgEnforcedConfig(
       enforceMemberModelGateway: true,
       modelGatewayDisplayName: true,
       modelGatewayBaseUrl: true,
+      modelGatewayKind: true,
       modelGatewayModels: true,
       modelGatewayEnforced: true,
       modelGatewayPromptCachePassthrough: true,
@@ -294,6 +305,7 @@ export async function resolveOrgEnforcedConfig(
     enforceMemberModelGateway: config.enforceMemberModelGateway === true,
     modelGatewayDisplayName: config.modelGatewayDisplayName ?? null,
     modelGatewayBaseUrl: config.modelGatewayBaseUrl ?? null,
+    ...storedGatewayKindField(config),
     modelGatewayModels:
       parseGatewayModels(config.modelGatewayModels ?? []) ?? [],
     modelGatewayEnforced: config.modelGatewayEnforced === true,
@@ -342,6 +354,17 @@ export async function resolveBrandingForOrg(
   return { logoUrl: branding?.logoUrl ?? null };
 }
 
+/** A stored kind, only beside a URL and only one this server knows. */
+function storedGatewayKindField(config: {
+  readonly modelGatewayBaseUrl: string | null;
+  readonly modelGatewayKind?: string | null;
+}): { modelGatewayKind?: AiGatewayKind } {
+  const kind = config.modelGatewayBaseUrl
+    ? parseAiGatewayKind(config.modelGatewayKind)
+    : null;
+  return kind ? { modelGatewayKind: kind } : {};
+}
+
 /** The subset of `OrganizationConfig` columns that drive enforced policies. */
 export interface OrgEnforcedConfigColumns {
   enforceMemberDataSharing: boolean;
@@ -352,6 +375,7 @@ export interface OrgEnforcedConfigColumns {
   modelGatewayDisplayName?: string | null;
   modelGatewayRevision?: string;
   modelGatewayBaseUrl: string | null;
+  modelGatewayKind?: string | null;
   modelGatewayModels: unknown;
   modelGatewayEnforced: boolean;
   modelGatewayPromptCachePassthrough?: boolean;
@@ -377,6 +401,7 @@ export const ORG_ENFORCED_CONFIG_SELECT = {
   enforceMemberModelGateway: true,
   modelGatewayDisplayName: true,
   modelGatewayBaseUrl: true,
+  modelGatewayKind: true,
   modelGatewayModels: true,
   modelGatewayEnforced: true,
   modelGatewayPromptCachePassthrough: true,
@@ -505,8 +530,10 @@ export function buildOrgEnforcedSettings(
     typeof columns.modelGatewayBaseUrl === 'string' &&
     Array.isArray(columns.modelGatewayModels)
   ) {
+    const { modelGatewayKind: gatewayKind } = storedGatewayKindField(columns);
     policies.push({
       kind: 'model-gateway',
+      ...(gatewayKind ? { gatewayKind } : {}),
       ...(columns.modelGatewayDisplayName
         ? { displayName: columns.modelGatewayDisplayName }
         : {}),
@@ -1038,6 +1065,7 @@ export async function getOrganizationConfig(
     modelGatewayDisplayName: enforcedConfig.modelGatewayDisplayName ?? null,
     modelGatewayRevision: gatewayRevision(enforcedConfig),
     modelGatewayBaseUrl: enforcedConfig.modelGatewayBaseUrl,
+    modelGatewayKind: enforcedConfig.modelGatewayKind ?? null,
     modelGatewayModels: enforcedConfig.modelGatewayModels,
     modelGatewayEnforced: enforcedConfig.modelGatewayEnforced,
     modelGatewayPromptCachePassthrough:
@@ -1063,6 +1091,7 @@ type ModelGatewayState = Pick<
   OrgEnforcedConfigState,
   | 'enforceMemberModelGateway'
   | 'modelGatewayBaseUrl'
+  | 'modelGatewayKind'
   | 'modelGatewayModels'
   | 'modelGatewayEnforced'
   | 'modelGatewayPromptCachePassthrough'
@@ -1075,6 +1104,8 @@ function modelGatewayRequiresCapability(
   if (!next.enforceMemberModelGateway) return false;
   if (!current.enforceMemberModelGateway) return true;
   if (next.modelGatewayBaseUrl !== current.modelGatewayBaseUrl) return true;
+  if ((next.modelGatewayKind ?? null) !== (current.modelGatewayKind ?? null))
+    return true;
   if (
     next.modelGatewayPromptCachePassthrough !==
     current.modelGatewayPromptCachePassthrough
@@ -1215,6 +1246,7 @@ export async function updateOrganizationConfig(
     modelGatewayDisplayName?: string | null;
     expectedModelGatewayRevision?: string;
     modelGatewayBaseUrl?: string | null;
+    modelGatewayKind?: AiGatewayKind | null;
     modelGatewayModels?: ModelGatewayModel[];
     modelGatewayEnforced?: boolean;
     modelGatewayPromptCachePassthrough?: boolean;
@@ -1274,6 +1306,7 @@ export async function updateOrganizationConfig(
       input.enforceMemberModelGateway !== undefined ||
       input.modelGatewayDisplayName !== undefined ||
       input.modelGatewayBaseUrl !== undefined ||
+      input.modelGatewayKind !== undefined ||
       input.modelGatewayModels !== undefined ||
       input.modelGatewayEnforced !== undefined ||
       input.modelGatewayPromptCachePassthrough !== undefined ||
@@ -1306,6 +1339,7 @@ export async function updateOrganizationConfig(
       input.enforceMemberModelGateway !== undefined ||
       input.modelGatewayDisplayName !== undefined ||
       input.modelGatewayBaseUrl !== undefined ||
+      input.modelGatewayKind !== undefined ||
       input.modelGatewayModels !== undefined ||
       input.modelGatewayEnforced !== undefined ||
       input.modelGatewayPromptCachePassthrough !== undefined;
@@ -1405,6 +1439,18 @@ export async function updateOrganizationConfig(
       modelGatewayModels: nextModelGatewayModels,
       modelGatewayDisplayName: nextModelGatewayDisplayName,
     });
+    const nextModelGatewayKind = nextAiGatewayKind(
+      {
+        baseUrl:
+          input.modelGatewayBaseUrl === undefined
+            ? undefined
+            : validatedGateway.baseUrl,
+        kind: input.modelGatewayKind,
+      },
+      current.modelGatewayBaseUrl,
+      current.modelGatewayKind ?? null,
+      validatedGateway.baseUrl,
+    );
 
     if (touchesEnforcement) {
       const entitlements = await resolveOrgEntitlements(orgId);
@@ -1428,6 +1474,9 @@ export async function updateOrganizationConfig(
         modelGatewayRequiresCapability(current, {
           enforceMemberModelGateway: nextEnforceMemberModelGateway,
           modelGatewayBaseUrl: nextModelGatewayBaseUrl,
+          ...(nextModelGatewayKind
+            ? { modelGatewayKind: nextModelGatewayKind }
+            : {}),
           modelGatewayModels: nextModelGatewayModels,
           modelGatewayEnforced: nextModelGatewayEnforced,
           modelGatewayPromptCachePassthrough:
@@ -1524,6 +1573,7 @@ export async function updateOrganizationConfig(
                 enforceMemberModelGateway: nextEnforceMemberModelGateway,
                 modelGatewayDisplayName: validatedGateway.displayName,
                 modelGatewayBaseUrl: validatedGateway.baseUrl,
+                modelGatewayKind: nextModelGatewayKind,
                 modelGatewayModels: validatedGateway.models.map((model) => ({
                   ...model,
                 })),
@@ -1588,6 +1638,7 @@ export async function updateOrganizationConfig(
       enforceMemberModelGateway: nextEnforceMemberModelGateway,
       modelGatewayDisplayName: validatedGateway.displayName,
       modelGatewayBaseUrl: validatedGateway.baseUrl,
+      modelGatewayKind: nextModelGatewayKind,
       modelGatewayModels: validatedGateway.models,
       modelGatewayEnforced: nextModelGatewayEnforced,
       modelGatewayPromptCachePassthrough:
@@ -1599,6 +1650,8 @@ export async function updateOrganizationConfig(
         enforceMemberModelGateway: nextEnforceMemberModelGateway,
         modelGatewayDisplayName: validatedGateway.displayName,
         modelGatewayBaseUrl: validatedGateway.baseUrl,
+        // Undefined drops out of the revision, as an absent kind does.
+        modelGatewayKind: nextModelGatewayKind ?? undefined,
         modelGatewayModels: validatedGateway.models,
         modelGatewayEnforced: nextModelGatewayEnforced,
         modelGatewayPromptCachePassthrough:

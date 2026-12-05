@@ -18,13 +18,13 @@ export const SHARED_ARTIFACT_COPY = {
   unsharedTitle: 'You stopped sharing this artifact',
   unsharedBody:
     'Its link stops working for everyone. Your file or visual isn’t changed.',
-  signInTitle: 'Sign in to view this artifact',
+  signInTitle: 'Log in to view this artifact',
   // The page can't tell a team artifact from a missing one, so the sentence
   // covers both without saying which. Kept to two lines under the empty
   // state's art.
   signInBody:
-    'Sign in with an account in a team or organization that has access.',
-  signInAction: 'Sign in',
+    'Log in with an account in a team or organization that has access.',
+  signInAction: 'Log in',
   noAccessTitle: 'You don’t have access to this artifact',
   // One combined state: "not allowed" and "doesn't exist" are
   // indistinguishable by design, and the owner is never named.
@@ -124,7 +124,7 @@ export const SHARED_ARTIFACT_COPY = {
     'You no longer have permission to take down or restore this artifact.',
   takedownRateLimited:
     'Too many changes in a short time. Wait a moment, then try again.',
-  takedownSignedOut: 'Sign in again to take down or restore this artifact.',
+  takedownSignedOut: 'Log in again to take down or restore this artifact.',
   // Creating and updating (CAN-8018)
   defaultTitle: 'Untitled artifact',
   draftSharingLabel: 'Sharing',
@@ -160,7 +160,7 @@ export const SHARED_ARTIFACT_COPY = {
   sourceChanged:
     'This changed while it was being shared. Try again to share the latest version.',
   sharingUnavailable: 'Sharing artifacts isn’t available right now.',
-  signedOut: 'Sign in again to share this artifact.',
+  signedOut: 'Log in again to share this artifact.',
   offline: 'Couldn’t reach the server. Check your connection and try again.',
   // Public link
   publicLinkLabel: 'Public link',
@@ -176,7 +176,7 @@ export const SHARED_ARTIFACT_COPY = {
     'Public links are turned off, so nothing was shared. If your organization doesn’t allow them, ask an Owner or Admin.',
   makePublicTitle: 'Make this artifact public?',
   makePublicBody:
-    'Anyone with the link can view it without signing in. Check that it doesn’t contain private data, such as keys, customer details or internal notes.',
+    'Anyone with the link can view it without logging in. Check that it doesn’t contain private data, such as keys, customer details or internal notes.',
   makePublicConfirm: 'Make artifact public',
   makePublicBusy: 'Making public…',
   republishTitle: 'Update this public artifact?',
@@ -188,7 +188,7 @@ export const SHARED_ARTIFACT_COPY = {
   pageTitle: ARTIFACTS_PAGE_TITLE,
   pageDescription:
     'Pages, documents and images you shared, and ones shared with you.',
-  pageUnavailable: 'Sign in to your account to see your artifacts.',
+  pageUnavailable: 'Log in to your account to see your artifacts.',
   // Lists
   listLabel: 'Artifacts',
   listEmptyOrganizationPublic: 'This organization has no public artifacts.',

@@ -272,12 +272,10 @@ function FeedNotice({
           {...(onSignIn === undefined
             ? {}
             : {
-                actions: (
-                  <NoticeButton onClick={onSignIn}>Sign in</NoticeButton>
-                ),
+                actions: <NoticeButton onClick={onSignIn}>Log in</NoticeButton>,
               })}
         >
-          Sign in to see your other devices and teammates. Showing work this
+          Log in to see your other devices and teammates. Showing work this
           device did while signed out.
         </Notice>
       </div>

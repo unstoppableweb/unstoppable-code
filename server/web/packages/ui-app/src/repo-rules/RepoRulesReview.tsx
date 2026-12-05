@@ -1088,7 +1088,7 @@ const noop = (): void => undefined;
 /** A rule file's text, cut at the preview limit. */
 function RulePreviewText({ body }: { readonly body: string }): JSX.Element {
   return (
-    <Surface variant="group" size="small" className="overflow-hidden">
+    <Surface variant="subtle" corner="8" className="overflow-hidden">
       <CodeBlock
         variant="document"
         inset="compact"
@@ -1177,7 +1177,7 @@ function RuleRow({
           {rule.flags.length > 0 ? (
             <ul className="flex flex-wrap gap-1" aria-label="Notes">
               {rule.flags.map((flag) => (
-                <Surface as="li" variant="group" size="small" key={flag}>
+                <Surface as="li" variant="subtle" corner="8" key={flag}>
                   <div className="px-1.5 py-0.5 text-xs fg-secondary">
                     {FLAG_LABELS[flag]}
                   </div>

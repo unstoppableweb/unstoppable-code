@@ -17,6 +17,10 @@ import { Prisma } from '../../../generated/client';
 import { listConnectionStatuses } from '@/lib/mcp-connections/service';
 import { connectionBrandListsServer } from '@/lib/capabilities/connection-brand-eligibility';
 import {
+  lockOrganizationRecommendations,
+  tryLockOrganizationRecommendations,
+} from './recommendation-lock';
+import {
   recommendationsLeaving,
   type RecommendationsLeavingScope,
   type RecommendedConnectorsStore,
@@ -36,7 +40,7 @@ import type {
 
 const OWNED_ITEMS_LIMIT = 500;
 
-async function deleteDismissalsLeaving(
+export async function deleteDismissalsLeaving(
   db: Prisma.TransactionClient,
   organizationId: number,
   scopes: readonly RecommendationsLeavingScope[],
@@ -74,26 +78,7 @@ async function cleanOrganizationDismissals(
   );
 }
 
-/** Advisory lock namespace for an organization's recommended connectors. */
-const RECOMMENDATION_LOCK_NAMESPACE = 1380142404;
-
-/**
- * Serializes, per organization, the setup writes that change recommendations
- * (exclusive) against each other and against dismissals (shared), so each
- * cleanup reads the other scope's committed state and no dismissal lands
- * after the cleanup that should have removed it. Held until the transaction
- * ends.
- */
-async function lockOrganizationRecommendations(
-  db: Prisma.TransactionClient,
-  organizationId: number,
-  mode: 'exclusive' | 'shared',
-): Promise<void> {
-  if (mode === 'exclusive')
-    await db.$executeRaw`SELECT pg_advisory_xact_lock(${RECOMMENDATION_LOCK_NAMESPACE}::int, ${organizationId}::int)`;
-  else
-    await db.$executeRaw`SELECT pg_advisory_xact_lock_shared(${RECOMMENDATION_LOCK_NAMESPACE}::int, ${organizationId}::int)`;
-}
+export { lockOrganizationRecommendations, tryLockOrganizationRecommendations };
 
 /** Concurrent project access checks per member read. */
 const PROJECT_ACCESS_CONCURRENCY = 8;

@@ -2615,7 +2615,7 @@ const remove = defineWebCoreOperation(
     if (unsupported.length > 0) throw unservedFields(unsupported);
     // REST's trash gate on the same mode.
     if (action.mode === 'discard' && session.user.isAnonymous)
-      throw refuse('unauthenticated', 'Sign in to move a task to the Trash.');
+      throw refuse('unauthenticated', 'Log in to move a task to the Trash.');
     const operation = {
       name: 'core.chat.delete',
       result: CORE_INSTRUCTION_DEFINITIONS['core.chat.delete'].result,
@@ -2741,7 +2741,7 @@ async function swapCapabilities(
   if (result.kind === 'producer-response')
     throw await fromResponse(result.response, true);
   if (result.kind === 'unauthorized')
-    throw refuse('unauthenticated', 'Sign in again to change capabilities.');
+    throw refuse('unauthenticated', 'Log in again to change capabilities.');
   if (result.kind === 'bundle-too-large')
     throw refuse('invalid_argument', result.message);
   if (result.kind === 'conflict')

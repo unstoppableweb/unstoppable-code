@@ -70,7 +70,7 @@ export function CloudChatDebugDialog({
             <Heading level={3} variant="title">
               {section.title}
             </Heading>
-            <Surface variant="group" padding="compact">
+            <Surface variant="subtle" padding="compact">
               <FactList layout="stacked" rowGap="3" labelTone="secondary">
                 {section.fields.map((field) => {
                   const value =

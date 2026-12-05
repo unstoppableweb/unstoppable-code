@@ -23,6 +23,12 @@ export const WEB_CONTROL_RECIPES = {
   'marketing-site-examples-next': '',
   'marketing-nav-disclosure': '',
   'marketing-nav-menu': '',
+  // The download page's copy-to-clipboard command block and its Scan QR
+  // code row, and the changelog's Show all changes toggle (Daniil,
+  // 2026-12-02): each page's sheet draws them.
+  'marketing-download-command': '',
+  'marketing-download-qr': '',
+  'marketing-changelog-toggle': '',
   'blog-copy-link': '',
   'support-search': 'text-s font-medium',
 } as const;

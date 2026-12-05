@@ -1,5 +1,11 @@
-import { STEP_ROW_TEXT_CLASS } from '../../primitives/control-button-shared';
-export { STEP_ROW_TEXT_CLASS } from '../../primitives/control-button-shared';
+import {
+  CHAT_META_TEXT_CLASS,
+  STEP_ROW_TEXT_CLASS,
+} from '../../primitives/control-button-shared';
+export {
+  CHAT_META_TEXT_CLASS,
+  STEP_ROW_TEXT_CLASS,
+} from '../../primitives/control-button-shared';
 import { ControlButton } from '../../primitives/Button';
 import { useContinuousMotion } from '../../lib/continuous-motion';
 import {
@@ -78,6 +84,16 @@ export interface StepRowProps {
    * and code badges on one line.
    */
   step?: boolean;
+  /**
+   * A transcript event row (Woke up, Loaded tools): the chat meta text style
+   * of `meta`, with tighter padding so a run of events sits close together.
+   */
+  quiet?: boolean;
+  /**
+   * A minor informational row such as "Worked for": the chat meta text style
+   * (the "Message from" line's small tertiary ink) with normal row padding.
+   */
+  meta?: boolean;
 }
 
 /** The lighter ink of a row's detail, for words that sit beside the row. */
@@ -182,6 +198,8 @@ export const StepRow = forwardRef<HTMLButtonElement, StepRowProps>(
       chevronAtRest = false,
       stretched = false,
       step = false,
+      quiet = false,
+      meta = false,
     },
     ref,
   ): JSX.Element {
@@ -218,6 +236,7 @@ export const StepRow = forwardRef<HTMLButtonElement, StepRowProps>(
         )}
       </>
     );
+    const metaText = quiet || meta;
     const words = (
       <span
         className={`${
@@ -226,7 +245,7 @@ export const StepRow = forwardRef<HTMLButtonElement, StepRowProps>(
               ? BADGE_STATUS_LINE_CLASS
               : BADGE_LINE_CLASS
             : 'min-w-0 truncate'
-        }${running ? ' canopy-text-shimmer-strong' : ''}`}
+        }${running ? ` canopy-text-shimmer-strong${metaText ? ' canopy-text-shimmer-meta' : ''}` : ''}`}
         ref={motionRef}
         style={shimmerStyle}
         data-step-row-words=""
@@ -241,7 +260,7 @@ export const StepRow = forwardRef<HTMLButtonElement, StepRowProps>(
           // A 16px glyph on the 12 line puts the words on the 36 line, the
           // same as every other block's text after a glyph.
           <span
-            className="flex size-4 flex-shrink-0 items-center justify-center fg-secondary [&_svg]:size-4"
+            className={`flex size-4 flex-shrink-0 items-center justify-center ${metaText ? 'fg-tertiary [&_svg]:size-3.5' : 'fg-secondary [&_svg]:size-4'}`}
             aria-hidden="true"
           >
             {icon}
@@ -280,7 +299,7 @@ export const StepRow = forwardRef<HTMLButtonElement, StepRowProps>(
     const extentClass = { content: '', fill: 'w-full', remaining: 'flex-1' }[
       extent
     ];
-    const rowClass = `group ${STEP_ROW_TEXT_CLASS} flex min-w-0 max-w-full items-center gap-2 py-1${icon != null ? ' min-h-8' : ''} text-left${extentClass === '' ? '' : ` ${extentClass}`}`;
+    const rowClass = `group ${metaText ? CHAT_META_TEXT_CLASS : STEP_ROW_TEXT_CLASS} flex min-w-0 max-w-full items-center gap-2 ${quiet ? 'py-0.5' : `py-1${icon != null ? ' min-h-8' : ''}`} text-left${extentClass === '' ? '' : ` ${extentClass}`}`;
     if (!expandable) {
       return (
         <div className={rowClass} data-testid={dataTestId} data-step-row="">
@@ -302,7 +321,13 @@ export const StepRow = forwardRef<HTMLButtonElement, StepRowProps>(
         data-testid={dataTestId}
         data-step-row=""
         presentation="step-row-toggle"
-        appearance={{ hasIcon: icon != null, stretched: !!stretched, extent }}
+        appearance={{
+          hasIcon: icon != null,
+          stretched: !!stretched,
+          extent,
+          quiet,
+          meta,
+        }}
       >
         {content}
       </ControlButton>

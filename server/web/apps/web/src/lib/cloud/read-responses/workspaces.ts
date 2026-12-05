@@ -13,6 +13,7 @@ import { isRealtimeStreamEnabled } from '@/lib/realtime/route-support';
 import { readRealtimeHeadSequence } from '@/lib/realtime/sse-core';
 import { CLOUD_WORKSPACE_STREAM_FILTER } from '@/lib/cloud/cloud-workspace-realtime-publish';
 import { getCurrentSessionUser } from '@/lib/session-user';
+import { isUuid } from '@/lib/uuid';
 
 /**
  * The owner's cloud workspace stream position, read before the listing: the
@@ -43,6 +44,61 @@ export interface CloudWorkspaceListing {
 }
 
 /**
+ * Each listed project with its `modelLibrary` access. Throws
+ * `CloudOwnerOrganizationNotFoundError` when an owner organization no longer
+ * has the caller.
+ */
+async function withModelLibrary(
+  user: CurrentAccountUser,
+  workspaces: readonly CloudWorkspaceSummary[],
+): Promise<CloudWorkspaceSummary[]> {
+  const access = createModelLibraryAccessResolver(
+    { id: user.id, isGuest: false },
+    () => isModelLibraryRequiresPurchaseForBrowserUser(user),
+  );
+  const organizations = new Map<string, Promise<number>>();
+  const ownerId = (externalId: string): Promise<number> => {
+    let pending = organizations.get(externalId);
+    if (!pending) {
+      pending = resolveCloudWorkspaceOwnerOrganization(user.id, externalId);
+      organizations.set(externalId, pending);
+    }
+    return pending;
+  };
+  return Promise.all(
+    workspaces.map(async (workspace) => ({
+      ...workspace,
+      modelLibrary: await access(
+        workspace.ownerOrganizationId
+          ? {
+              kind: 'organization',
+              id: await ownerId(workspace.ownerOrganizationId),
+              externalId: workspace.ownerOrganizationId,
+            }
+          : { kind: 'personal' },
+      ),
+    })),
+  );
+}
+
+/**
+ * One project as the listing serves it, or null when the listing would not
+ * show it to the caller: `core.workspace.get` (CAN-6924).
+ */
+export async function readCloudWorkspaceListed(
+  user: CurrentAccountUser,
+  workspaceId: string,
+): Promise<CloudWorkspaceSummary | null> {
+  // The column is a UUID: a malformed id matches nothing instead of throwing.
+  if (!isUuid(workspaceId)) return null;
+  const [workspace] = await withModelLibrary(
+    user,
+    await listWorkspaces(user.id, workspaceId),
+  );
+  return workspace ?? null;
+}
+
+/**
  * The caller's project listing: `GET /api/cloud/workspaces` and the web
  * core's `core.workspace.list` (CAN-6111) both answer it. Throws
  * `CloudOwnerOrganizationNotFoundError` when an owner organization no longer
@@ -59,35 +115,8 @@ export async function readCloudWorkspaceListing(
       ),
       isCloudChatSharingEnabledForUserId(userId),
     ]);
-  const access = createModelLibraryAccessResolver(
-    { id: userId, isGuest: false },
-    () => isModelLibraryRequiresPurchaseForBrowserUser(user),
-  );
-  const organizations = new Map<string, Promise<number>>();
-  const ownerId = (externalId: string): Promise<number> => {
-    let pending = organizations.get(externalId);
-    if (!pending) {
-      pending = resolveCloudWorkspaceOwnerOrganization(userId, externalId);
-      organizations.set(externalId, pending);
-    }
-    return pending;
-  };
-  const projected = await Promise.all(
-    workspaces.map(async (workspace) => ({
-      ...workspace,
-      modelLibrary: await access(
-        workspace.ownerOrganizationId
-          ? {
-              kind: 'organization',
-              id: await ownerId(workspace.ownerOrganizationId),
-              externalId: workspace.ownerOrganizationId,
-            }
-          : { kind: 'personal' },
-      ),
-    })),
-  );
   return {
-    workspaces: projected,
+    workspaces: await withModelLibrary(user, workspaces),
     cloudChatSharingEnabled,
     realtimeStream: isRealtimeStreamEnabled(),
     ...(realtimeCursor === null ? {} : { realtimeCursor }),

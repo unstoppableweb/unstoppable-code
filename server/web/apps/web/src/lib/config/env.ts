@@ -466,7 +466,7 @@ export function validateEnv(
     const unset = isSet(env, names.id) ? names.secret : names.id;
     warnings.push({
       setting: unset,
-      reason: `is not set although ${isSet(env, names.id) ? names.id : names.secret} is, so this sign-in provider is off`,
+      reason: `is not set although ${isSet(env, names.id) ? names.id : names.secret} is, so this login provider is off`,
     });
   }
 

@@ -373,7 +373,7 @@ export function ServiceAccountDetailPanel({
         <Surface
           gap="tight"
           variant="outline"
-          size="small"
+          corner="8"
           padding="roomy"
           className="text-center"
         >
@@ -471,7 +471,7 @@ export function ServiceAccountDetailPanel({
         error={accountError}
       />
 
-      <Surface variant="raised">
+      <Surface variant="elevated" corner="16">
         <form onSubmit={handleSave} className="flex flex-col gap-4 p-5">
           <Heading level={3} variant="title">
             Details
@@ -518,7 +518,7 @@ export function ServiceAccountDetailPanel({
         </form>
       </Surface>
 
-      <Surface variant="raised">
+      <Surface variant="elevated" corner="16">
         <div className="flex flex-col gap-4 p-5">
           <header className="flex flex-wrap items-start justify-between gap-3">
             <Stack gap="tight">
@@ -568,8 +568,8 @@ export function ServiceAccountDetailPanel({
           {createdToken && (
             <Surface
               gap="item"
-              variant="group"
-              size="small"
+              variant="subtle"
+              corner="8"
               padding="default"
               aria-live="polite"
               data-testid="service-account-token-reveal"
@@ -584,8 +584,8 @@ export function ServiceAccountDetailPanel({
               </Stack>
               <div className="flex items-center gap-2">
                 <Surface
-                  variant="card"
-                  size="small"
+                  variant="base"
+                  corner="8"
                   className="flex-1 overflow-x-auto"
                 >
                   <code className="block px-3 py-2 font-mono text-xs fg-primary">
@@ -659,7 +659,7 @@ export function ServiceAccountDetailPanel({
             <EmptyStateRow title="No API keys yet." />
           )}
           {keysStatus === 'ready' && keys.length > 0 && (
-            <Surface variant="outline" size="small">
+            <Surface variant="outline" corner="8">
               <ul className="divide-y">
                 {keys.map((key) => (
                   <ServiceAccountApiKeyRow

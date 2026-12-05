@@ -1,6 +1,6 @@
 ---
 title: 'Connect your AI models'
-description: 'Sign in to Claude, Codex, or Cursor, run hosted models on AI credits, or set up Ollama to run models on your own computer.'
+description: 'Log in to Claude, Codex, or Cursor, run hosted models on AI credits, or set up Ollama to run models on your own computer.'
 date: 2026-10-05
 updated: 2026-11-03
 author: aaron-quirk
@@ -17,26 +17,26 @@ draft: false
 
 Agents in Unstoppable Code run on the model you choose. There are three ways to run models:
 
-- **Your own subscription.** [Use your Claude, ChatGPT, or Cursor subscription](/products/bring-your-own-subscription) by signing in to Claude, Codex, or Cursor.
+- **Your own subscription.** [Use your Claude, ChatGPT, or Cursor subscription](/products/bring-your-own-subscription) by logging in to Claude, Codex, or Cursor.
 - **AI credits.** Run hosted models with credits from your Unstoppable Code account.
 - **Local models.** Run models on your own computer with [Ollama](https://ollama.com).
 
 ## Before you start
 
 - **Desktop app only.** Ollama runs models on your own computer, so you set it up in the desktop app.
-- To use AI credits, [sign in to your account](/support/accounts-and-billing/sign-in-to-your-account). AI credits belong to your Unstoppable Code account.
+- To use AI credits, [log in to your account](/support/accounts-and-billing/sign-in-to-your-account). AI credits belong to your Unstoppable Code account.
 
-## Sign in to Claude or Codex
+## Log in to Claude or Codex
 
 1. Open **Settings** and go to **Accounts**.
 2. In the **LLM provider** section, find the **Claude** or **Codex** row.
-3. Select **Sign in**.
+3. Select **Log in**.
 
-![Accounts settings. The Unstoppable Code Cloud account is signed in, with Use an API key instead, Disconnect, and Change account. Below it, in the LLM provider section, Claude is signed in and offers Change account, Codex offers Sign in, Cursor offers Connect Cursor, with Only have a Grok account? below it](/support/agents-and-models/connect-claude-codex-or-a-local-model/provider-accounts.png)
+![Accounts settings. The Unstoppable Code Cloud account is signed in, with Use an API key instead, Disconnect, and Change account. Below it, in the LLM provider section, Claude is signed in and offers Change account, Codex offers Log in, Cursor offers Connect Cursor, with Only have a Grok account? below it](/support/agents-and-models/connect-claude-codex-or-a-local-model/provider-accounts.png)
 
 For Claude, the app opens a **Connect Claude** dialog. Follow the steps in the terminal it shows.
 
-For Codex, the app opens a **Connect Codex** dialog and your browser. Finish signing in there. If the browser does not open, select **Open browser**. To sign in with a code instead, select **Use a device code**. If Codex work is running, the dialog first asks to pause it: select **Pause work and sign in**, and check **Use a device code** first if you want a code.
+For Codex, the app opens a **Connect Codex** dialog and your browser. Finish logging in there. If the browser does not open, select **Open browser**. To log in with a code instead, select **Use a device code**. If Codex work is running, the dialog first asks to pause it: select **Pause work and log in**, and check **Use a device code** first if you want a code.
 
 When you're signed in, the row shows your account and plan. To switch accounts, select **Change account**.
 
@@ -45,7 +45,7 @@ When you're signed in, the row shows your account and plan. To switch accounts, 
 1. Open **Settings** and go to **Accounts**.
 2. In the **LLM provider** section, find the **Cursor** row and select **Connect Cursor**.
 3. The app downloads its own tested copy of Cursor. Your existing Cursor installation keeps its own updates.
-4. Finish signing in with your browser. If you're already signed in to Cursor on this computer, the app uses that sign-in.
+4. Finish logging in with your browser. If you're already signed in to Cursor on this computer, the app uses that login.
 
 When you're connected, the row shows the account you're signed in as. Your Cursor models appear under **Cursor** in the model picker. They run on your Cursor plan and its usage limits, not on AI credits. To use a different Cursor account, select **Change account**.
 
@@ -53,7 +53,7 @@ Grok is merged with Cursor. If you only have a Grok account, select **Only have 
 
 ## Run models on AI credits
 
-Hosted models run on AI credits, so they don't need a subscription of your own. In the model picker, a model that runs on credits shows **AI Credits** on its row. If you aren't signed in, a model that needs an account shows **Sign in** instead. Claude and Codex models can also run on credits when you aren't signed in to that provider.
+Hosted models run on AI credits, so they don't need a subscription of your own. In the model picker, a model that runs on credits shows **AI Credits** on its row. If you aren't signed in, a model that needs an account shows **Log in** instead. Claude and Codex models can also run on credits when you aren't signed in to that provider.
 
 To get credits and see what happens when a provider limit runs out, see [AI credits and usage limits](/support/accounts-and-billing/ai-credits-and-usage-limits).
 

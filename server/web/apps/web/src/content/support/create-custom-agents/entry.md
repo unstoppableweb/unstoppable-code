@@ -20,7 +20,7 @@ You manage Agents in **Customize**, on the **Agents** tab.
 
 ## Before you start
 
-- **Sign-in required.** You need to be signed in to share an Agent or to install one someone shared. Creating and using your own Agents works without it.
+- **Login required.** You need to be signed in to share an Agent or to install one someone shared. Creating and using your own Agents works without it.
 
 ## Create an Agent
 

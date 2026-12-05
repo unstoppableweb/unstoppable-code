@@ -174,7 +174,7 @@ function GuestSidebarFooter(): JSX.Element {
         variant="ghost"
         size="sm"
       >
-        Sign in
+        Log in
       </Button>
     </div>
   );

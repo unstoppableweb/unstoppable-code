@@ -164,7 +164,7 @@ export function SidebarAccountMenu({
                   variant="ghost"
                   size="sm"
                 >
-                  Sign in
+                  Log in
                 </Button>
               ) : null}
               <SidebarAccountRailActions

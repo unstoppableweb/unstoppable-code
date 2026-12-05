@@ -147,7 +147,8 @@ export function DataChoicesSheet(): JSX.Element | null {
       className="pointer-events-none fixed inset-x-0 bottom-0 z-40 px-2 pb-[max(0.5rem,env(safe-area-inset-bottom))] sm:px-3 sm:pb-[max(0.75rem,env(safe-area-inset-bottom))]"
     >
       <Surface
-        variant="raised"
+        variant="elevated"
+        corner="16"
         padding="compact"
         gap="item"
         className="pointer-events-auto mx-auto w-full max-w-xl"

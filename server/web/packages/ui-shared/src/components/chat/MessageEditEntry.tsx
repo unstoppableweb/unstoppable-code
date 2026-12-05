@@ -228,7 +228,7 @@ export function MessageEditSurface({
       <Surface
         {...props}
         {...gesture}
-        variant="group"
+        variant="subtle"
         padding="compact"
         className="relative"
       >

@@ -4,11 +4,25 @@ export type AiGatewayPresetId =
   | 'openrouter'
   | 'vercel'
   | 'requesty'
+  | 'ibm-bob'
   | 'litellm';
 
 /**
- * A well-known gateway offered as a one-click setup tile. Nothing stores the
- * preset: a saved gateway is recognized from its base URL alone.
+ * The presets a saved gateway can name explicitly, because their URL is
+ * editable and so can't be recognized from the URL alone.
+ */
+export const AI_GATEWAY_KINDS = ['ibm-bob'] as const;
+export type AiGatewayKind = (typeof AI_GATEWAY_KINDS)[number];
+
+/** Narrow an untrusted stored or wire value to a known kind. */
+export function parseAiGatewayKind(value: unknown): AiGatewayKind | null {
+  return AI_GATEWAY_KINDS.find((kind) => kind === value) ?? null;
+}
+
+/**
+ * A well-known gateway offered as a one-click setup tile. A saved gateway is
+ * recognized from its base URL, except a preset with an editable URL, whose
+ * saved gateway records its `kind`.
  */
 export interface AiGatewayPreset {
   readonly id: AiGatewayPresetId;
@@ -17,14 +31,33 @@ export interface AiGatewayPreset {
   readonly shortName?: string;
   /** Null when the user supplies the URL (self-hosted). */
   readonly baseUrl: string | null;
+  /**
+   * Set when setup shows `baseUrl` prefilled but editable, for a self-hosted
+   * or custom deployment. The saved gateway then records this kind, so it
+   * keeps the preset's discovery and adapter at any URL.
+   */
+  readonly kind?: AiGatewayKind;
   readonly urlPlaceholder?: string;
+  /** Help under an editable prefilled URL, saying when to change it. */
+  readonly urlHint?: string;
   readonly keyUrl: string;
   /** Hostnames recognized as this gateway, including regional hosts. */
   readonly hosts: readonly string[];
   /** Normalized path that must match exactly: '/api' or ''. */
   readonly path: string;
-  /** 'openai' gateways answer `anthropic-version` with a truncated Anthropic page. */
-  readonly discoveryFormat: 'openai' | 'any';
+  /**
+   * 'openai' gateways answer `anthropic-version` with a truncated Anthropic
+   * page. 'ibm-bob' lists models at `/v1/model/info` and takes its key only as
+   * `x-api-key`.
+   */
+  readonly discoveryFormat: 'openai' | 'any' | 'ibm-bob';
+  /**
+   * Set when the gateway answers neither the Anthropic Messages nor the
+   * Responses API: every request goes through this adapter instead.
+   */
+  readonly inferenceAdapter?: 'ibm-bob';
+  /** Which kind of key to create, shown beside the key link. */
+  readonly keyHint?: string;
   /** Exact gateway IDs preselected on first setup, intersected with discovery. */
   readonly suggestedModelIds: readonly string[];
 }
@@ -91,6 +124,25 @@ export const AI_GATEWAY_PRESETS: readonly AiGatewayPreset[] = [
     ],
   },
   {
+    // IBM's US East inference endpoint. Bob's Inference API keys answer Chat
+    // Completions only (live-qualified 2026-12-03 with `fast`); the Messages
+    // and Responses paths refused a valid Inference key, so every request
+    // goes through the IBM Bob adapter.
+    id: 'ibm-bob',
+    name: 'IBM Bob',
+    baseUrl: 'https://api.us-east.bob.ibm.com/inference',
+    // Bob also runs self-hosted and at custom endpoints.
+    kind: 'ibm-bob',
+    urlHint: 'Change it for a self-hosted or custom Bob endpoint.',
+    keyUrl: 'https://bob.ibm.com/docs/ide/account/api-keys',
+    hosts: ['api.us-east.bob.ibm.com'],
+    path: '/inference',
+    discoveryFormat: 'ibm-bob',
+    inferenceAdapter: 'ibm-bob',
+    keyHint: 'Create an Inference API key. It needs no team or instance ID.',
+    suggestedModelIds: ['fast'],
+  },
+  {
     id: 'litellm',
     name: 'LiteLLM',
     baseUrl: null,
@@ -123,14 +175,58 @@ export const AI_GATEWAY_PRESETS: readonly AiGatewayPreset[] = [
  */
 export function orderGatewayModelsForDefault<
   T extends { readonly gatewayId: string },
->(baseUrl: string | null | undefined, models: readonly T[]): T[] {
+>(
+  baseUrl: string | null | undefined,
+  kind: AiGatewayKind | null | undefined,
+  models: readonly T[],
+): T[] {
   const suggested = new Set(
-    matchAiGatewayPreset(baseUrl)?.suggestedModelIds ?? [],
+    resolveAiGatewayPreset(baseUrl, kind)?.suggestedModelIds ?? [],
   );
   return [
     ...models.filter((model) => !suggested.has(model.gatewayId)),
     ...models.filter((model) => suggested.has(model.gatewayId)),
   ];
+}
+
+/** The inference adapter a saved gateway needs, if any. */
+export function gatewayInferenceAdapter(
+  baseUrl: string | null | undefined,
+  kind: AiGatewayKind | null | undefined,
+): 'ibm-bob' | undefined {
+  return resolveAiGatewayPreset(baseUrl, kind)?.inferenceAdapter;
+}
+
+/**
+ * The preset a saved gateway belongs to: the one its stored `kind` names,
+ * else the one its URL matches. Use this, not `matchAiGatewayPreset`, for
+ * anything about a saved gateway, so a custom Bob URL stays Bob.
+ */
+export function resolveAiGatewayPreset(
+  baseUrl: string | null | undefined,
+  kind: AiGatewayKind | null | undefined,
+): AiGatewayPreset | null {
+  if (kind)
+    return AI_GATEWAY_PRESETS.find((preset) => preset.kind === kind) ?? null;
+  return matchAiGatewayPreset(baseUrl);
+}
+
+/**
+ * Whether a gateway sits away from the default URL of a preset whose URL is
+ * editable (one with a `kind`). Such a URL can't identify the preset, so it
+ * is worth showing beside the preset's name and the saved gateway needs the
+ * kind. A hosted preset's regional hosts are recognized from the URL and
+ * never count.
+ */
+export function isCustomPresetUrl(
+  preset: AiGatewayPreset | null,
+  baseUrl: string | null | undefined,
+): boolean {
+  if (!preset?.kind || !preset.baseUrl) return false;
+  return (
+    normalizeModelGatewayBaseUrl(baseUrl) !==
+    normalizeModelGatewayBaseUrl(preset.baseUrl)
+  );
 }
 
 /**
@@ -149,4 +245,29 @@ export function matchAiGatewayPreset(
       (preset) => preset.hosts.includes(url.hostname) && preset.path === path,
     ) ?? null
   );
+}
+
+/**
+ * The kind a gateway save stores. A patch that names one wins; otherwise a
+ * new URL from a caller that doesn't know about kinds clears it, so the URL
+ * decides again. No URL, no kind.
+ */
+export function nextAiGatewayKind(
+  patch: {
+    readonly baseUrl?: string | null;
+    readonly kind?: AiGatewayKind | null;
+  },
+  currentBaseUrl: string | null,
+  currentKind: AiGatewayKind | null,
+  nextBaseUrl: string | null,
+): AiGatewayKind | null {
+  if (nextBaseUrl === null) return null;
+  if (patch.kind !== undefined) return patch.kind;
+  if (
+    patch.baseUrl !== undefined &&
+    normalizeModelGatewayBaseUrl(patch.baseUrl) !==
+      normalizeModelGatewayBaseUrl(currentBaseUrl)
+  )
+    return null;
+  return currentKind;
 }

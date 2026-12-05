@@ -374,11 +374,11 @@ describe('SecretRequestPrompt', () => {
   });
 
   it('locks for a viewer who cannot answer and says why', () => {
-    render({ readOnlyHint: 'Sign in to provide secrets.' });
+    render({ readOnlyHint: 'Log in to provide secrets.' });
     expect(input('STRIPE_SECRET_KEY').disabled).toBe(true);
     expect(
       harness.byTestId('chat-secret-request-notice').textContent,
-    ).toContain('Sign in to provide secrets.');
+    ).toContain('Log in to provide secrets.');
     harness.click(harness.byTestId('chat-secret-request-provide'));
     expect(submitted).toEqual([]);
   });

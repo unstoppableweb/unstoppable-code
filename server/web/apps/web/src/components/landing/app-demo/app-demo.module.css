@@ -1,0 +1,103 @@
+/*
+ * The home page's app window (`hero-app-demo.tsx`),
+ * ported from the home redesign lab (Daniil, 2026-12-01 and 2026-12-02):
+ * the window's sizing (the captured document CSS's `.cm*` rules, here as
+ * this module's classes), its frame, and Replay.
+ */
+
+/* The window's container: its width is the window's. */
+.demo {
+  position: relative;
+  width: 100%;
+  container-type: inline-size;
+}
+
+/* The hero's window is as wide as its container down to 1024px (the
+ * narrowest desktop layout), then scales down; one DOM draws every width,
+ * like the live app. 768 tall, as captured (Daniil, 2026-12-02: 32 less
+ * than the first 800). */
+.fit {
+  height: 768px;
+}
+
+/* The window: the app's own ground, its corner from the capture, and a
+ * hairline light edge. The picture inside is the desktop app's, so its
+ * colors are the capture's. */
+.window {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: round(nearest, 100cqw, 1px);
+  height: 768px;
+  overflow: hidden;
+  background: var(--bg-base);
+  outline: var(--border-hairline) solid var(--line-tertiary);
+  transform-origin: 0 0;
+  /* Off screen, the browser skips the window's style and layout: when a
+   * resize crosses a breakpoint it restyles only the windows in view
+   * (Daniil, 2026-12-03: resizing showed stale frames). Its size is set
+   * above, so skipping never changes the page's layout. */
+  content-visibility: auto;
+}
+
+@container (max-width: 1023.98px) {
+  .fit {
+    height: calc(768px * tan(atan2(100cqw, 1024px)));
+  }
+
+  .window {
+    width: 1024px;
+    transform: scale(tan(atan2(100cqw, 1024px)));
+  }
+}
+
+/* The page's layout variables stop at the window. Custom properties inherit
+ * into the shadow root, so when a breakpoint changed one (the grid's
+ * columns, gutters, section spacing, the home page's edges) every one of
+ * the window's thousands of captured elements restyled: about 60ms a frame
+ * with the page's four windows, and a resized browser showed stale, cut-off
+ * frames (Daniil, 2026-12-03). Pinned here, the host's style never changes
+ * at a breakpoint, so the browser skips the whole window. Add any variable
+ * a landing breakpoint sets above a window to this list; nothing inside the
+ * window reads them. */
+.host {
+  --landing-columns: initial;
+  --landing-gutter-2: initial;
+  --landing-gutter-3: initial;
+  --landing-section: initial;
+  --landing-margin: initial;
+  --landing-max: initial;
+  --home-edge: initial;
+  --feature-gap-above: initial;
+  --feature-gap-below: initial;
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+/* The hero's window stands on the page like a window on a desk (Daniil,
+ * 2026-12-01). The lab drew a black ring behind the edge and a stack of
+ * contact shadows; the design system's largest surface shadow stands in
+ * here, since raw shadows are not allowed in this app's sheets. */
+.heroWindow {
+  box-shadow: var(--shadow-xl);
+}
+
+/* ---------- Replay ----------
+ * Shown once the demo has played through; it takes no room. It is centred
+ * on the window's bottom edge, half over it (Daniil, 2026-12-02). */
+.replay {
+  position: absolute;
+  z-index: 3;
+  top: 100%;
+  left: 50%;
+  opacity: 0;
+  pointer-events: none;
+  transform: translate(-50%, -50%);
+  transition: opacity 300ms ease-out;
+}
+
+.replay[data-shown] {
+  opacity: 1;
+  pointer-events: auto;
+}

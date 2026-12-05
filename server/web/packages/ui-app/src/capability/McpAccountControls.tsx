@@ -126,7 +126,7 @@ function accountStatus(connection: AccountMcpConnection): string {
       return 'Needs reconnecting';
     case 'PENDING':
       return isAccountMcpAuthorizationPending(connection)
-        ? 'Waiting for sign-in'
+        ? 'Waiting for login'
         : 'Not connected';
     case 'DISCONNECTED':
       return 'Not connected';
@@ -363,8 +363,8 @@ export function McpAccountControls({
       {addRecovery
         ? addRecovery.unconfirmed
           ? 'Refresh the account list to check whether the new account was saved.'
-          : 'The new account was saved. Refresh the account list to check its sign-in status.'
-        : 'Sign-in finished. Refresh the account list to check its status.'}
+          : 'The new account was saved. Refresh the account list to check its login status.'
+        : 'Login finished. Refresh the account list to check its status.'}
     </Notice>
   ) : null;
   // Only a device copy: the first account is a cloud one, added beside it.
@@ -466,8 +466,8 @@ export function McpAccountControls({
         description={
           addPending
             ? signInAccount
-              ? "Finish signing in to the new account in your browser. If the page didn't open, choose Sign in on its row, or remove the account to cancel."
-              : 'Finish signing in to the new account in your browser, or remove it to cancel.'
+              ? "Finish logging in to the new account in your browser. If the page didn't open, choose Log in on its row, or remove the account to cancel."
+              : 'Finish logging in to the new account in your browser, or remove it to cancel.'
             : several
               ? 'New chats use the default account unless a project or chat picks another.'
               : firstBesideDevice
@@ -524,7 +524,7 @@ export function McpAccountControls({
             }
             description={
               stalePending
-                ? 'Sign-in status needs a refresh'
+                ? 'Login status needs a refresh'
                 : accountStatus(connection)
             }
             open={connection === selectedAccount}
@@ -606,7 +606,7 @@ export function McpAccountControls({
               ? serverName
               : `${serverName} ${connections.length + 1}`
           }
-          helperText={`Shown wherever this account is listed, such as its workspace name. You sign in to ${serverName} next.`}
+          helperText={`Shown wherever this account is listed, such as its workspace name. You log in to ${serverName} next.`}
           maxLength={ACCOUNT_MCP_LABEL_MAX_LENGTH}
           submitLabel="Continue"
           busy={busy || addBusy}
@@ -665,8 +665,8 @@ export function McpAccountControls({
           }
           message={
             removing === defaultAccount && several
-              ? 'Its sign-in is deleted, and projects and chats set to use it stop using it. Another account becomes the default.'
-              : 'Its sign-in is deleted, and projects and chats set to use it stop using it.'
+              ? 'Its login is deleted, and projects and chats set to use it stop using it. Another account becomes the default.'
+              : 'Its login is deleted, and projects and chats set to use it stop using it.'
           }
           confirmLabel="Remove account"
           busyLabel="Removing…"

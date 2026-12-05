@@ -178,14 +178,14 @@ export default async function SharedContainerLinkPage({
     body = (
       <StatusPanel
         testId="shared-container-link-sign-in"
-        title="Sign in to see what's shared"
+        title="Log in to see what's shared"
         action={
           <Link
             href={`/login?callbackURL=${encodeURIComponent(sharedContainerLinkPath(token))}`}
             data-testid="shared-container-link-sign-in-button"
             className={SHARE_CTA_PRIMARY_CLASS}
           >
-            Sign in
+            Log in
           </Link>
         }
       />

@@ -164,18 +164,18 @@ export function describeStatus(
       return account
         ? {
             title: 'Not linked',
-            detail: `Your local GitHub sign-in isn't shared with ${brandName}.`,
+            detail: `Your local GitHub login isn't shared with ${brandName}.`,
           }
         : {
             title: 'Not connected',
-            detail: `You'll sign in with GitHub, then choose where to install the ${brandName} GitHub app.`,
+            detail: `You'll log in with GitHub, then choose where to install the ${brandName} GitHub app.`,
           };
     case 'NEEDS_REAUTH':
       return {
-        title: 'Sign in again',
+        title: 'Log in again',
         detail: account
-          ? 'GitHub needs you to sign in again before review approvals and cloud projects work.'
-          : 'GitHub needs you to sign in again before cloud projects can use your repositories.',
+          ? 'GitHub needs you to log in again before review approvals and cloud projects work.'
+          : 'GitHub needs you to log in again before cloud projects can use your repositories.',
       };
     case 'NEEDS_INSTALL':
       if (isBlockedOnGitHub(connection)) {

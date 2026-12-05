@@ -232,7 +232,8 @@ function CreditsSection({
     // A well inside the invoice card: `inset` nests its corners in the card's.
     <Surface
       as="section"
-      variant="inset"
+      variant="sunken"
+      corner="8"
       padding="default"
       data-testid="invoice-credits"
     >
@@ -371,7 +372,7 @@ export function InvoiceDetailView({
     <Stack gap="group" data-testid="invoice-detail">
       {backLink ? <div>{backLink}</div> : null}
 
-      <Surface variant="card">
+      <Surface variant="base" corner="16">
         <div className="flex flex-col gap-6 p-4 sm:p-6">
           <Stack gap="group">
             <Stack gap="item">

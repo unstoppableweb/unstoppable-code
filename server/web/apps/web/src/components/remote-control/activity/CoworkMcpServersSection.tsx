@@ -204,7 +204,7 @@ export function CoworkMcpServerList({
           {emptyLabel}
         </p>
       ) : (
-        <Surface variant="group" size="small" className="overflow-hidden">
+        <Surface variant="subtle" corner="8" className="overflow-hidden">
           <ul className="divide-y" data-testid="mcp-servers-card-list">
             {rows.map(
               (row): JSX.Element => (
@@ -256,7 +256,7 @@ function CoworkMcpServerCardRow({
   const actionLabel =
     row.auth === 'required' &&
     (row.signIn === 'expired' || row.signIn === 'signed_out')
-      ? 'Sign in'
+      ? 'Log in'
       : view.action?.label;
   const busy =
     item.connecting === true ||
@@ -319,8 +319,8 @@ function CoworkMcpServerCardRow({
                 size="compact"
                 disabled={busy}
                 aria-label={
-                  actionLabel === 'Sign in'
-                    ? `Sign in to ${item.displayName}`
+                  actionLabel === 'Log in'
+                    ? `Log in to ${item.displayName}`
                     : undefined
                 }
                 onClick={(): void => {
@@ -328,7 +328,7 @@ function CoworkMcpServerCardRow({
                 }}
                 data-testid="mcp-servers-card-connect"
               >
-                {item.connecting === true ? 'Opening sign-in…' : actionLabel}
+                {item.connecting === true ? 'Opening login…' : actionLabel}
               </Button>
             )
           )}

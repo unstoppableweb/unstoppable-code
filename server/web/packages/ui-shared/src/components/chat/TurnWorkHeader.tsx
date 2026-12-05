@@ -8,7 +8,7 @@ import {
 } from 'react';
 import { REPLAY_MASK_CLASS } from '../../lib/replay-privacy';
 import { LoadingSpinner } from '../../primitives/LoadingSpinner';
-import { STEP_ROW_TEXT_CLASS, StepRow } from './StepRow';
+import { CHAT_META_TEXT_CLASS, StepRow } from './StepRow';
 import {
   TURN_WAITING_LABEL,
   formatTurnElapsed,
@@ -293,6 +293,7 @@ export const TurnWorkHeader = forwardRef<
         className={`flex min-w-0 items-center gap-2 pb-1${starting ? '' : ' border-b'}`}
       >
         <StepRow
+          meta
           ref={ref}
           icon={
             starting ? (
@@ -350,7 +351,7 @@ export const TurnWorkHeader = forwardRef<
         {outcome != null ? (
           // 6px after the chevron, as a step row's detail sits after its words.
           <span
-            className={`relative -ml-0.5 flex min-w-0 items-center ${STEP_ROW_TEXT_CLASS}`}
+            className={`relative -ml-0.5 flex min-w-0 items-center ${CHAT_META_TEXT_CLASS}`}
             data-turn-work-header-outcome=""
           >
             {outcome}

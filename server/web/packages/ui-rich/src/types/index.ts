@@ -1,4 +1,4 @@
-import type { BaseEditor, Descendant } from 'slate';
+import type { BaseEditor, BaseRange, Descendant } from 'slate';
 import type { HistoryEditor } from 'slate-history';
 import type { ReactEditor } from 'slate-react';
 
@@ -35,7 +35,15 @@ export type CustomElement = ParagraphElement | FileReferenceElement;
 
 export type CustomText = {
   text: string;
+  /**
+   * Set only on a rendered leaf, never in the document: text drawn at the
+   * caret without being part of the draft (see `editor/pending-insertion.ts`).
+   */
+  pendingInsertion?: string;
 };
+
+/** A range, or a decoration that draws pending text at a collapsed point. */
+export type CustomRange = BaseRange & { pendingInsertion?: string };
 
 /**
  * The fully-composed Slate editor type used by `@canopy/ui-rich`. Hosts can
@@ -162,6 +170,7 @@ declare module 'slate' {
     Editor: ChatEditor;
     Element: CustomElement;
     Text: CustomText;
+    Range: CustomRange;
   }
 }
 

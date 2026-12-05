@@ -1,39 +1,53 @@
 'use client';
 
 import type { JSX } from 'react';
-import type { SettingsPageProps } from '../pages/page-props';
+import { SettingsRowsSection } from '@canopy/ui-shared/components';
 import {
-  SlackLinkSettings,
-  SlackSectionAbsent,
-} from '../slack/SlackLinkSettings';
+  isMessagingChannelId,
+  type MessagingChannelId,
+} from '@canopy/protocol/messaging-channels';
+import type { SettingsPageProps } from '../pages/page-props';
+import { MessagingAppsSettings } from '../messaging/MessagingAppsSettings';
+import { SlackSectionAbsent } from '../slack/SlackLinkSettings';
 import { GitHubCloudSettings } from './GitHubCloudSettings';
 
 /**
- * `/account/integrations`: connections to third parties that work on the
- * user's behalf. GitHub for cloud work is one Settings card driven by the
- * single page-level connection controller, which also handles a GitHub
- * callback that landed on this page (`github_cloud=...`). Slack (CAN-7606)
- * links a Slack account to this account and one computer.
+ * `/account/integrations` (Connections): the apps a person messages their
+ * computer from, then the accounts agents use. Messaging apps (CAN-9004)
+ * lists each offered channel in two lists, Connected then Not connected;
+ * Accounts holds GitHub for cloud work, driven by the single page-level
+ * connection controller, which also handles a GitHub callback that landed
+ * on this page (`github_cloud=...`).
  *
  * Each section shows only where it is offered. The page data's flags are
  * optional for version skew: a missing `githubCloud` means on (the page had
- * only GitHub before), a missing `slack` means off. The page's own gate stays
- * with each host's loader: web redirects to `/account`, `settings.pageData`
- * answers `not_found` when neither is offered. Web still renders the page
- * for a visit from a Slack link (`?slack=`), so it can say Slack isn't
- * available instead of landing on Account with no word why.
+ * only GitHub before), a missing `slack` means off, and a missing
+ * `messagingChannels` means Slack alone where `slack` is on. The page's own
+ * gate stays with each host's loader: web redirects to `/account`,
+ * `settings.pageData` answers `not_found` when nothing is offered. Web still
+ * renders the page for a visit from a Slack link (`?slack=`), so it can say
+ * Slack isn't available instead of landing on Account with no word why.
  */
 export function AccountIntegrationsPage({
   page,
 }: SettingsPageProps<'account.integrations'>): JSX.Element {
-  const { userId, githubCloud, slack } = page.data;
+  const { userId, githubCloud, slack, messagingChannels } = page.data;
+  const channels: readonly MessagingChannelId[] =
+    messagingChannels?.filter(isMessagingChannelId) ??
+    (slack === true ? ['slack'] : []);
   // Where Slack isn't offered, its absence comes first: arriving from a
   // Slack link, it says why above everything else (and is empty otherwise).
   return (
     <div className="flex flex-col gap-10">
-      {slack === true ? null : <SlackSectionAbsent />}
-      {githubCloud === false ? null : <GitHubCloudSettings userId={userId} />}
-      {slack === true ? <SlackLinkSettings userId={userId} /> : null}
+      {channels.includes('slack') ? null : <SlackSectionAbsent />}
+      {channels.length > 0 ? (
+        <MessagingAppsSettings userId={userId} channels={channels} />
+      ) : null}
+      {githubCloud === false ? null : (
+        <SettingsRowsSection title="Accounts" dataTestId="connections-accounts">
+          <GitHubCloudSettings userId={userId} />
+        </SettingsRowsSection>
+      )}
     </div>
   );
 }

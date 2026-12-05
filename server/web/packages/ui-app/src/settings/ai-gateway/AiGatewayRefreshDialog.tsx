@@ -18,7 +18,7 @@ import {
   useSettingsPrivacy,
 } from '../host';
 import { gatewayHostname } from '@canopy/protocol/model-gateway/discovery';
-import { matchAiGatewayPreset } from '@canopy/protocol/model-gateway/presets';
+import { resolveAiGatewayPreset } from '@canopy/protocol/model-gateway/presets';
 import { useSettingsErrorCopy } from '../errors';
 import { AddGatewayModelForm } from './gateway-model-list';
 import { AI_GATEWAY_SETUP_CAP_HINT, suggestModels } from './AiGatewaySetup';
@@ -88,8 +88,8 @@ export function AiGatewayRefreshDialog({
   const [manualGatewayId, setManualGatewayId] = useState('');
   const [saving, setSaving] = useState(false);
   const preset = useMemo(
-    () => matchAiGatewayPreset(config.baseUrl),
-    [config.baseUrl],
+    () => resolveAiGatewayPreset(config.baseUrl, config.gatewayKind),
+    [config.baseUrl, config.gatewayKind],
   );
   const attemptRef = useRef(0);
   const discoveringRef = useRef(false);
@@ -103,6 +103,7 @@ export function AiGatewayRefreshDialog({
     try {
       const result = await adapter.connect({
         baseUrl: config.baseUrl,
+        ...(config.gatewayKind ? { kind: config.gatewayKind } : {}),
         ...(key ? { apiKey: key } : {}),
       });
       if (attempt !== attemptRef.current) return;
@@ -113,6 +114,7 @@ export function AiGatewayRefreshDialog({
             result.status,
             keepsKeys,
             presetShortName(preset),
+            preset?.inferenceAdapter,
           ),
         });
         return;
@@ -134,6 +136,8 @@ export function AiGatewayRefreshDialog({
         result.models,
         config.models,
         adapter.organizationId,
+        result.baseUrl,
+        config.gatewayKind,
       );
       setSelected(
         new Set(

@@ -17,7 +17,7 @@ async function handle(request: Request): Promise<Response> {
   if (!auth.ok) return auth.response;
   if (auth.user.isAnonymous || auth.user.isServiceAccount)
     return Response.json(
-      { error: 'Sign in with a personal account' },
+      { error: 'Log in with a personal account' },
       { status: 403 },
     );
   const limit = consumeOrgProjectBearerRateLimit(

@@ -3,7 +3,13 @@ import { AudioWaveform } from '../AudioWaveform';
 import { Button } from '../../primitives/Button';
 import { LoadingSpinner } from '../../primitives/LoadingSpinner';
 import { Tooltip } from '../../primitives/Tooltip';
-import { MicIcon, StopFilledIcon, VoiceModeIcon } from '../../icons/AppIcons';
+import {
+  CheckIcon,
+  CloseLargeIcon,
+  MicIcon,
+  StopFilledIcon,
+  VoiceModeIcon,
+} from '../../icons/AppIcons';
 import { useReducedMotion } from '../../lib/reduced-motion';
 import { REPLAY_BLOCK_CLASS } from '../../lib/replay-privacy';
 import { ComposerIconButton } from './ComposerIconButton';
@@ -270,6 +276,127 @@ export function VoiceModeComposerRow({
           <StopFilledIcon size="sm" aria-hidden />
           Stop
         </Button>
+      </Tooltip>
+    </div>
+  );
+}
+
+/**
+ * Where a dictation take stands in its composer, as the row shows it.
+ * `preparing`: the speech model is downloading. `starting`: the engine and
+ * the microphone are opening. `finishing`: the take was kept and its last
+ * words are on their way.
+ */
+export type DictationRowPhase =
+  | 'preparing'
+  | 'starting'
+  | 'listening'
+  | 'finishing';
+
+export interface DictationComposerRowProps {
+  readonly phase: DictationRowPhase;
+  /** Download progress while `preparing`; null before the first. */
+  readonly percent: number | null;
+  /** The microphone's level now, from 0 to 1; the meter polls it. */
+  readonly readLevel: () => number;
+  /**
+   * The composer is on one line: the controls take the trailing slot beside
+   * the text instead of a row of their own under it.
+   */
+  readonly inline: boolean;
+  /** Throws the take away (or stops the download it waits for). */
+  readonly onCancel: () => void;
+  /** Ends the take and puts its words in the draft at the caret. */
+  readonly onAccept: () => void;
+}
+
+/**
+ * The composer's controls while dictating, pure display. The take's words
+ * show in the text itself, at the caret (see the editor's pending text), so
+ * the box keeps its size: these controls take the place of the toolbar, or
+ * of the trailing controls on the one-line composer. While listening, voice
+ * mode's glow and the microphone's level show; before that, where the take
+ * stands. Discard throws the words away and the check keeps them.
+ */
+export function DictationComposerRow({
+  phase,
+  percent,
+  readLevel,
+  inline,
+  onCancel,
+  onAccept,
+}: DictationComposerRowProps): JSX.Element {
+  const listening = phase === 'listening';
+  return (
+    // Not positioned itself: the glow anchors to the composer box around it,
+    // so it rises from the box's top edge as in voice mode instead of
+    // washing over the draft.
+    <div
+      className={
+        inline
+          ? 'order-4 flex shrink-0 items-center gap-2'
+          : 'flex w-full min-w-0 items-center justify-end gap-2 p-2'
+      }
+      data-testid="voice-recording-row"
+      data-phase={phase}
+    >
+      {/* One live region through every phase, so a screen reader hears
+          each change; while listening, the glow and meter say it on screen. */}
+      <span
+        aria-live="polite"
+        data-testid="voice-recording-status"
+        className={
+          listening
+            ? 'sr-only'
+            : 'flex h-8 min-w-0 items-center gap-2 truncate text-s italic fg-tertiary'
+        }
+      >
+        {phase === 'preparing' || phase === 'finishing' ? (
+          <LoadingSpinner decorative />
+        ) : null}
+        {phase === 'finishing' ? (
+          'Finishing…'
+        ) : phase === 'preparing' && percent !== null ? (
+          <>
+            {/* Announced once, not at every percent. */}
+            Getting voice ready
+            <span aria-hidden="true">, {percent}%</span>
+          </>
+        ) : (
+          statusLine(phase, percent)
+        )}
+      </span>
+      {listening ? (
+        <>
+          <VoiceModeGlow readLevel={readLevel} paused={false} />
+          <div className="w-16 shrink-0">
+            <AudioWaveform
+              readLevel={readLevel}
+              dataTestId="voice-recording-waveform"
+            />
+          </div>
+        </>
+      ) : null}
+      <Tooltip label="Discard" shortcut="Esc" delay="long">
+        <ComposerIconButton
+          capsule
+          aria-label="Discard"
+          data-testid="voice-recording-cancel"
+          onClick={onCancel}
+        >
+          <CloseLargeIcon size="sm" />
+        </ComposerIconButton>
+      </Tooltip>
+      <Tooltip label="Keep" delay="long">
+        <ComposerIconButton
+          capsule
+          aria-label="Keep"
+          data-testid="voice-recording-accept"
+          disabled={phase === 'preparing' || phase === 'finishing'}
+          onClick={onAccept}
+        >
+          <CheckIcon size="sm" />
+        </ComposerIconButton>
       </Tooltip>
     </div>
   );

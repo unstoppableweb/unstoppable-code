@@ -82,6 +82,36 @@ export function publishCloudWorkspaceFilesMutation(
   notify(workspaceLocalId);
   ensureChannel()?.postMessage(normalizeWorkspaceId(workspaceLocalId));
 }
+/**
+ * Reads a chat's workspace files and deliverables again, and with `client`
+ * its file roots and mention index too: at a turn's end, and on a running
+ * turn's live `files` items (CAN-6924).
+ */
+export function refreshCloudChatFiles(
+  chatSummaries:
+    | readonly {
+        readonly chatId: string;
+        readonly workspaceLocalId?: string;
+      }[]
+    | undefined,
+  chatId: string,
+  client?: { refreshChatFiles(chatId: string): void } | null,
+): void {
+  client?.refreshChatFiles(chatId);
+  const workspaceLocalId = chatSummaries?.find(
+    (summary) => summary.chatId === chatId,
+  )?.workspaceLocalId;
+  if (workspaceLocalId === undefined) return;
+  // Mid-turn, every tab following the chat hears its own files items, so a
+  // broadcast would refresh the others twice per window; others catch up at
+  // the turn's end, as with the removed stream.
+  if (client === undefined)
+    publishCloudWorkspaceFilesMutation(workspaceLocalId);
+  // shortcut: the 2 s files window is per chat stream, so N turns running in
+  // one workspace can refresh it up to N times per window; coalesce per
+  // workspace if concurrent turns supersede reads.
+  else notify(workspaceLocalId);
+}
 export class CloudWorkspaceFileRequestError extends Error {
   constructor(
     readonly status: number,

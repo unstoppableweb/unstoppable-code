@@ -34,7 +34,7 @@ export function shareFailureCopy(noun: string, failure: ShareFailure): string {
     return `${capitalize(noun)} shared, but finishing up failed.`;
   switch (failure.kind) {
     case 'authentication':
-      return `Sign in again to share this ${noun}.`;
+      return `Log in again to share this ${noun}.`;
     case 'organization-plan':
       return `This organization has no active plan, so this ${noun} can't be shared with it.`;
     case 'permission':

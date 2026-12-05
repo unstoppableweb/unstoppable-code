@@ -30,8 +30,7 @@ import { BrandLogo } from '@/components/canopy-logo';
 import { GlyphBackdrop } from '@/components/glyph-field';
 import { ThemeToggle } from '@/components/theme-toggle';
 import { useBrand } from '@/components/brand-provider';
-import { UnstoppableAuthAside } from '@/components/unstoppable-marketing-shell';
-import marketingStyles from '@/components/unstoppable-marketing-pages.module.css';
+import { AuthFocusBody, AuthFocusStage } from '@/components/auth-focus-stage';
 import { hasMarketingSurface } from '@/lib/marketing-surface';
 import { SIGN_UP_CLOSED_ERROR } from './email-auth-state';
 
@@ -125,11 +124,11 @@ export function SsoLoginContent({
 
   switch (state) {
     case 'redirecting':
-      message = 'Redirecting to sign in…';
+      message = 'Redirecting to log in…';
       role = 'status';
       break;
     case 'error':
-      message = 'Sign-in failed. Please try again.';
+      message = 'Login failed. Please try again.';
       role = 'alert';
       action = (
         <Button variant="primary" onClick={startSignIn}>
@@ -144,7 +143,7 @@ export function SsoLoginContent({
       // invite code, if any, rides along from the callback URL.
       action = (
         <Button variant="primary" onClick={startSignIn}>
-          Sign in
+          Log in
         </Button>
       );
       break;
@@ -152,12 +151,12 @@ export function SsoLoginContent({
       message = "You're signed out.";
       action = (
         <Button variant="primary" onClick={startSignIn}>
-          Sign in
+          Log in
         </Button>
       );
       break;
     case 'unavailable':
-      message = 'Sign-in is temporarily unavailable.';
+      message = 'Login is temporarily unavailable.';
       role = 'alert';
       action = (
         <Button variant="primary" onClick={() => window.location.reload()}>
@@ -180,41 +179,39 @@ export function SsoLoginContent({
       break;
   }
 
+  if (marketing) {
+    // The marketing login screen (Daniil, 2026-12-02): no heading on this
+    // route, only the line, larger, and its one action, in the login
+    // screen's column.
+    return (
+      <AuthFocusStage>
+        <AuthFocusBody centered>
+          <p role={role}>{message}</p>
+          {action}
+          <FinishSignOutNotice state={finishSignOut} />
+        </AuthFocusBody>
+      </AuthFocusStage>
+    );
+  }
+
   return (
-    <AuthRouteSurface marketing={marketing}>
-      {marketing ? (
-        <>
-          <UnstoppableAuthAside />
-          <div className={marketingStyles.authThemeToggle}>
-            <ThemeToggle />
+    <AuthRouteSurface marketing={false}>
+      <GlyphBackdrop
+        rows={44}
+        glyphClassName="fg-primary/7"
+        maskClassName="[mask-image:radial-gradient(ellipse_70%_60%_at_50%_50%,transparent_30%,black_80%)]"
+      />
+      <div className="absolute right-4 top-4">
+        <ThemeToggle />
+      </div>
+      <AuthRouteCard marketing={false}>
+        <div className="flex flex-col items-center gap-6 text-center">
+          <div className="flex items-center gap-2.5">
+            <BrandLogo size={36} className="fg-accent" />
+            <span className="font-mono text-xl font-semibold fg-accent">
+              {brand.web.title || brand.displayName}
+            </span>
           </div>
-        </>
-      ) : (
-        <>
-          <GlyphBackdrop
-            rows={44}
-            glyphClassName="fg-primary/7"
-            maskClassName="[mask-image:radial-gradient(ellipse_70%_60%_at_50%_50%,transparent_30%,black_80%)]"
-          />
-          <div className="absolute right-4 top-4">
-            <ThemeToggle />
-          </div>
-        </>
-      )}
-      <AuthRouteCard marketing={marketing}>
-        <div
-          className={`flex flex-col items-center gap-6 text-center ${
-            marketing ? marketingStyles.authFormBody : ''
-          }`}
-        >
-          {!marketing && (
-            <div className="flex items-center gap-2.5">
-              <BrandLogo size={36} className="fg-accent" />
-              <span className="font-mono text-xl font-semibold fg-accent">
-                {brand.web.title || brand.displayName}
-              </span>
-            </div>
-          )}
           <p className="text-s fg-primary" role={role}>
             {message}
           </p>

@@ -2,6 +2,12 @@
   "name": "@canopy/web",
   "version": "0.1.0",
   "private": true,
+  "imports": {
+    "#landing-app-snapshot": {
+      "browser": "./src/components/landing/app-demo/snapshot-markup.browser.ts",
+      "default": "./src/components/landing/app-demo/generated/snapshot.generated.ts"
+    }
+  },
   "dependencies": {
     "@aws-sdk/client-s3": "3.1176.0",
     "@better-auth/core": "1.7.15",
@@ -83,6 +89,7 @@
     "@types/yazl": "^3.3.1",
     "@typescript/native": "npm:typescript@7.0.2",
     "colorjs.io": "0.6.1",
+    "dialkit": "2.2.1",
     "esbuild": "0.25.12",
     "eslint": "^9",
     "eslint-config-next": "16.1.6",
@@ -91,6 +98,7 @@
     "jest-environment-jsdom": "30.4.1",
     "jest-environment-node": "^30.3.0",
     "jose": "6.2.3",
+    "motion": "12.23.12",
     "prisma": "^7.10.1",
     "tailwindcss": "^4",
     "typescript": "npm:@typescript/typescript6@6.0.2",

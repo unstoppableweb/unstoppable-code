@@ -1,4 +1,5 @@
 import type { JSX } from 'react';
+import { CHAT_META_TEXT_CLASS } from '../../primitives/control-button-shared';
 
 /**
  * The line under a prompt whose turn was cancelled before it ran, such as a
@@ -9,7 +10,7 @@ import type { JSX } from 'react';
  */
 export function UserBubbleCancelledNote(): JSX.Element {
   return (
-    <div className="pt-0.5 text-xs fg-secondary">
+    <div className={`pt-0.5 ${CHAT_META_TEXT_CLASS}`}>
       <span>Cancelled</span>
     </div>
   );

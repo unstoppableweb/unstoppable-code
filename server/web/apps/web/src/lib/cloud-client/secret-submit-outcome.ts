@@ -45,7 +45,7 @@ export async function secretSubmitOutcome(
     return { status: response.status };
   const body: unknown = await response.json().catch(() => null);
   if (response.status === 403)
-    return { status: 403, message: 'Sign in to provide secrets.' };
+    return { status: 403, message: 'Log in to provide secrets.' };
   const details = isRecord(body) ? body.details : undefined;
   if (
     response.status === 422 &&

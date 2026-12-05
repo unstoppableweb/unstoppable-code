@@ -92,7 +92,9 @@ export function SelectionCommentPopover({
   return place(
     <div style={style} className="w-72">
       <Surface
-        variant="selection-comment-popover"
+        variant="floating"
+        padding="tight"
+        gap="inline"
         data-testid="plan-selection-composer"
       >
         <PlanExcerpt variant="selection">“{selection.text}”</PlanExcerpt>

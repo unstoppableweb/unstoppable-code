@@ -2,7 +2,7 @@
 title: 'Use the composer'
 description: 'Write to an agent, attach files, choose plugins, schedule a message, run a terminal command, dictate, and queue or steer messages while the agent works.'
 date: 2026-11-03
-updated: 2026-11-24
+updated: 2026-12-03
 author: drew-steadman
 category: agents-and-models
 keywords:
@@ -49,9 +49,9 @@ As you type, the composer suggests your project's scripts. Scripts you haven't a
 
 ## Dictate a message
 
-Dictation works on macOS 26 or later and on Linux. Select the microphone button (**Dictate**) and start talking, or hold ⌃M (Ctrl+M on Linux) and let go when you're done. Tap ⌃M once to keep listening until you tap it again. Select **Stop dictation** to finish, and the text lands in the composer. Dictation settings are in **Settings** under **Dictation**.
+Dictation works on macOS and Linux. Select the microphone button (**Dictate**) and start talking, or hold ⌃M (Ctrl+M on Linux) and let go when you're done. Tap ⌃M once to keep listening until you tap it again. A sound plays as the microphone turns on, and your words appear at the cursor in light italics as you speak. Select **Keep** (the check) to put them in your draft, or **Discard** (the X, or Esc) to throw them away. Another sound plays when dictation turns off. Dictation settings are in **Settings** under **Dictation**.
 
-On Linux, if you haven't downloaded the speech model yet, selecting the microphone offers to download it. Select **Download**, and dictation starts when the download finishes.
+The first time you select the microphone, the app downloads a one-time speech model. The composer shows **Getting voice ready** with the download's progress, then starts listening.
 
 ## Send messages while the agent works
 

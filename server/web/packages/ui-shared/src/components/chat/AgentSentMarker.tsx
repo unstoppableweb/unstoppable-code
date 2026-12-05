@@ -3,6 +3,7 @@ import type { ToolMessageSender } from '@canopy/protocol/remote-control/shell';
 import { McpIcon } from '../../icons';
 import { REPLAY_MASK_CLASS } from '../../lib/replay-privacy';
 import { SubagentIcon } from '../../icons/SubagentIcon';
+import { CHAT_META_TEXT_CLASS } from '../../primitives/control-button-shared';
 
 interface AgentSentMarkerProps {
   agentSent: ToolMessageSender;
@@ -29,8 +30,8 @@ export const AgentSentMarker = memo(function AgentSentMarker({
 }: AgentSentMarkerProps): JSX.Element {
   const inline = layout === 'inline';
   const rowClass = inline
-    ? 'flex min-w-0 max-w-full items-center gap-1.5 fg-tertiary'
-    : 'pb-1 flex min-w-0 max-w-full items-center gap-1.5 text-3xs font-medium fg-secondary';
+    ? `flex min-w-0 max-w-full items-center gap-1.5 ${CHAT_META_TEXT_CLASS}`
+    : `pb-1 flex min-w-0 max-w-full items-center gap-1.5 ${CHAT_META_TEXT_CLASS}`;
   const iconSize = inline ? 14 : 11;
   if (agentSent.kind === 'managed_delegate') {
     return (

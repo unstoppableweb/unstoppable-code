@@ -5,6 +5,7 @@
 
 // Actions
 export * from './Button';
+export * from './SplitButton';
 export * from './CopyButton';
 export * from './TextLink';
 

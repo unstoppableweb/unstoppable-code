@@ -216,6 +216,26 @@ function materializeCurrentIndirection(brandId) {
   );
 }
 
+/**
+ * One browser-tab mark from the brand's light and dark favicon SVGs (both
+ * already held to the logo SVG safety rules). Browsers ignore `media` on
+ * icon links, so the switch lives inside the SVG: each mark is nested whole
+ * and a fixed rule written here, never brand-supplied CSS, shows the one for
+ * the browser's color scheme.
+ */
+function combineFaviconSvgs(lightSvg, darkSvg) {
+  const nest = (svg, className) =>
+    svg.trim().replace(/^<svg\b/, `<svg class="${className}"`);
+  return [
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">',
+    '<style>.d{display:none}@media (prefers-color-scheme: dark){.l{display:none}.d{display:inline}}</style>',
+    nest(lightSvg, 'l'),
+    nest(darkSvg, 'd'),
+    '</svg>',
+    '',
+  ].join('\n');
+}
+
 function materializeWebBrandAssets(brand) {
   const publicDir = join(root, 'apps', 'web', 'public', 'brand', brand.id);
   rmSync(publicDir, { recursive: true, force: true });
@@ -223,6 +243,15 @@ function materializeWebBrandAssets(brand) {
   copyFile(brand.__paths.logoSvg, join(publicDir, 'logo.svg'));
   copyFile(brand.__paths.appIconPng, join(publicDir, 'icon.png'));
   copyFile(brand.__paths.webIconPng, join(publicDir, 'web-icon.png'));
+  if (brand.__paths.faviconLightSvg && brand.__paths.faviconDarkSvg) {
+    writeFileSync(
+      join(publicDir, 'favicon.svg'),
+      combineFaviconSvgs(
+        readFileSync(brand.__paths.faviconLightSvg, 'utf8'),
+        readFileSync(brand.__paths.faviconDarkSvg, 'utf8'),
+      ),
+    );
+  }
 }
 
 function pruneStaleWebBrandAssetDirs(validBrandIds) {
@@ -257,6 +286,11 @@ function materializeWebBrands() {
       logoSvgContent: readFileSync(brand.__paths.logoSvg, 'utf8'),
       appIconPngUrl: `/brand/${brand.id}/icon.png`,
       webIconPngUrl: `/brand/${brand.id}/web-icon.png`,
+      ...(brand.__paths.faviconLightSvg && brand.__paths.faviconDarkSvg
+        ? {
+            faviconSvgUrl: `/brand/${brand.id}/favicon.svg`,
+          }
+        : {}),
     },
   }));
 

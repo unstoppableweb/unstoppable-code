@@ -32,6 +32,10 @@ import {
 } from '@canopy/agent-actions';
 import type { PersonalAiGatewayConfig } from '@canopy/protocol/model-gateway';
 import {
+  parseAiGatewayKind,
+  type AiGatewayKind,
+} from '@canopy/protocol/model-gateway/presets';
+import {
   settingsRouteToPath,
   type SettingsRoute,
 } from '@canopy/protocol/settings';
@@ -45,7 +49,14 @@ export interface WebGatewayRead {
   readonly gateway: PersonalAiGatewayConfig | null;
   /** Whether cloud chats use the Personal gateway. */
   readonly useInCloudChats: boolean;
+  /** The preset a custom gateway URL belongs to. */
+  readonly gatewayKind?: AiGatewayKind | null;
 }
+
+/** An organization's gateway, with the preset a custom URL belongs to. */
+export type WebOrganizationGatewayRead = PersonalAiGatewayConfig & {
+  readonly gatewayKind?: AiGatewayKind | null;
+};
 
 /**
  * The hosted gateway reads the port runs as the chat owner. Each throws the
@@ -65,13 +76,14 @@ export interface WebSettingsGatewayReads {
   readOrganization(
     userId: number,
     organizationId: string,
-  ): Promise<PersonalAiGatewayConfig>;
+  ): Promise<WebOrganizationGatewayRead>;
 }
 
 export const webSettingsGatewayReads: WebSettingsGatewayReads = {
   readPersonal: async (userId, expectedOrganizationId) => {
     const {
       personalGatewayConfig,
+      personalGatewayKind,
       personalGatewayUseInCloudChats,
       requireGatewaySettings,
       resolvePersonalGatewayScope,
@@ -93,6 +105,7 @@ export const webSettingsGatewayReads: WebSettingsGatewayReads = {
       organizationId: scope.externalId,
       gateway: personalGatewayConfig(scope.externalId, scope.config),
       useInCloudChats: personalGatewayUseInCloudChats(scope.config),
+      gatewayKind: personalGatewayKind(scope.config),
     };
   },
   readOrganization: async (userId, organizationId) => {
@@ -116,6 +129,7 @@ export const webSettingsGatewayReads: WebSettingsGatewayReads = {
       onlyThisGateway: config.modelGatewayEnforced,
       promptCachePassthrough: config.modelGatewayPromptCachePassthrough,
       revision: config.modelGatewayRevision ?? 'absent',
+      gatewayKind: parseAiGatewayKind(config.modelGatewayKind),
     };
   },
 };
@@ -183,14 +197,17 @@ async function readGateway(
         ...gatewayJson(
           { kind: 'personal', expectedOrganizationId: read.organizationId },
           read.gateway,
+          read.gatewayKind,
         ),
         useInCloudChats: read.useInCloudChats,
       };
     }
     const { organizationId } = action.scope;
+    const gateway = await gateways.readOrganization(userId, organizationId);
     return gatewayJson(
       { kind: 'organization', organizationId },
-      await gateways.readOrganization(userId, organizationId),
+      gateway,
+      gateway.gatewayKind,
     );
   } catch (error) {
     throw gatewayReadError(error);
@@ -203,9 +220,11 @@ function gatewayJson(
     | { kind: 'personal'; expectedOrganizationId: string }
     | { kind: 'organization'; organizationId: string },
   gateway: PersonalAiGatewayConfig | null,
+  gatewayKind: AiGatewayKind | null | undefined,
 ): { [key: string]: AgentJson } {
   return {
     scope,
+    ...(gateway !== null && gatewayKind ? { gatewayKind } : {}),
     gateway:
       gateway === null
         ? null

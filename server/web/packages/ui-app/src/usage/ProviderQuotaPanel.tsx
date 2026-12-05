@@ -43,7 +43,7 @@ interface ProviderQuotaPanelProps {
 function accountState(
   account: RemoteControlProviderUsageAccount,
 ): string | null {
-  if (account.signInRequired) return 'Needs sign-in';
+  if (account.signInRequired) return 'Needs login';
   switch (account.status) {
     case 'disabled':
       return 'Turned off';
@@ -52,7 +52,7 @@ function accountState(
     case 'error':
       return "Can't be used right now";
     case 'pending':
-      return 'Finishing sign-in';
+      return 'Finishing login';
     case 'refreshing':
     case 'active':
       return account.planLabel ?? null;

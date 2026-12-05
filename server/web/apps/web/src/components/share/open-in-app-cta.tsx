@@ -159,8 +159,8 @@ export function OpenInAppCta({
   const handleOpen = useCallback((): void => {
     if (
       guestGate.interceptSignIn({
-        title: 'Sign in to continue',
-        body: 'Sign in to install this item.',
+        title: 'Log in to continue',
+        body: 'Log in to install this item.',
         callbackUrl: currentGuestReturnPath(),
       })
     )

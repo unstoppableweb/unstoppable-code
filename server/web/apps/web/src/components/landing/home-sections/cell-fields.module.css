@@ -1,0 +1,30 @@
+/* The six cards' field pictures (`cell-fields.tsx`): a canvas that fills its
+ * slot. It draws in its own colour, and reads the accent as a resolved
+ * colour from a property it draws nothing with, as the sunflower does. */
+.stage {
+  position: relative;
+  display: block;
+  width: 100%;
+  height: 100%;
+  color: var(--fg-primary);
+}
+
+.field {
+  display: block;
+  width: 100%;
+  height: 100%;
+  text-decoration-color: var(--bg-accent);
+}
+
+/* A picture that runs to the card's edges (the threads): out through the
+ * card's padding on each side, which the card names (24 on phones). */
+.bleed {
+  width: calc(100% + 2 * var(--cell-pad, 32px));
+  margin-inline: calc(-1 * var(--cell-pad, 32px));
+}
+
+/* A real mark over the canvas (the connectors), centred on its seat. */
+.mark {
+  position: absolute;
+  display: flex;
+}

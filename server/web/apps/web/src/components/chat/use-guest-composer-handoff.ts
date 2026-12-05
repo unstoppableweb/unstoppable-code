@@ -28,7 +28,7 @@ import {
 import type { CloudModelCatalogResponse } from '@/lib/cloud/model-catalog';
 
 export const STORAGE_UNAVAILABLE_MESSAGE =
-  "Browser storage is blocked, so your message can't be saved while you sign in. Allow site data for this page, or sign in first.";
+  "Browser storage is blocked, so your message can't be saved while you log in. Allow site data for this page, or log in first.";
 
 /** What a send carries beyond the composer, such as a Try it launch (CAN-4359). */
 export type GuestComposerSendExtras = Pick<

@@ -14,6 +14,10 @@ import { isCanopyBillingEnabledForBrowserUser } from '@/lib/feature-flags/billin
 import { browserSocialProviders } from '@/lib/auth/social-providers';
 import { isCloudGitConnectOffered } from '@/lib/cloud/cloud-git-enabled';
 import { slackOffered } from '@/lib/slack/link/offered';
+import { discordOffered } from '@/lib/discord/offered';
+import { telegramOffered } from '@/lib/telegram/settings';
+import { webhookOffered } from '@/lib/messaging-channels/webhook/offered';
+import { messagingChannelsOffered } from '@/lib/settings/messaging-channels-offered';
 import { isEmailPasswordAuthEnabledForBrowserUser } from '@/lib/feature-flags/email-password-auth';
 import { getPublicProfileSettings } from '@/lib/profile/public-profile-settings-service';
 import { listOrganizationsForUser } from '@/lib/teams/team-service';
@@ -90,14 +94,30 @@ export async function readAccountIntegrationsPageData(
   viewer: SettingsViewer,
 ): Promise<SettingsReadOutcome<AccountIntegrationsPageData['data']>> {
   const githubCloud = isCloudGitConnectOffered();
-  const slack = await slackOffered({
+  const flagUser = {
     ...settingsFlagUser(viewer),
     isAnonymous: viewer.user.isAnonymous,
-  });
-  if (!githubCloud && !slack) {
+  };
+  const [slack, telegram, webhook, discord] = await Promise.all([
+    slackOffered(flagUser),
+    telegramOffered(flagUser),
+    webhookOffered(flagUser),
+    discordOffered(flagUser),
+  ]);
+  if (!githubCloud && !slack && !telegram && !webhook && !discord) {
     return SETTINGS_FORBIDDEN;
   }
-  return settingsReadOk({ userId: viewer.user.externalId, githubCloud, slack });
+  return settingsReadOk({
+    userId: viewer.user.externalId,
+    githubCloud,
+    slack,
+    messagingChannels: messagingChannelsOffered({
+      slack,
+      telegram,
+      webhook,
+      discord,
+    }),
+  });
 }
 
 /**

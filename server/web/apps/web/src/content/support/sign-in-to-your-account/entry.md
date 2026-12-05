@@ -1,6 +1,6 @@
 ---
-title: 'Sign in to your account'
-description: 'Use the desktop app as a guest, or sign in to your account through your browser. Switch accounts or sign out when you need to.'
+title: 'Log in to your account'
+description: 'Use the desktop app as a guest, or log in to your account through your browser. Switch accounts or sign out when you need to.'
 date: 2026-10-05
 updated: 2026-11-20
 author: aaron-quirk
@@ -15,33 +15,33 @@ heroImage: /support/accounts-and-billing/sign-in-to-your-account/hero.png
 draft: false
 ---
 
-You sign in to Unstoppable Code through your browser, on the web and from the desktop app. An account is free, and you can use the desktop app before you have one.
+You log in to Unstoppable Code through your browser, on the web and from the desktop app. An account is free, and you can use the desktop app before you have one.
 
-## Use the desktop app before you sign in
+## Use the desktop app before you log in
 
 You can use the desktop app as a guest, without an account. Your own Claude or ChatGPT subscription and local models work as usual.
 
-Sign in when you want to:
+Log in when you want to:
 
 - Keep your work synced to your account and across your devices.
 - Reach your agents from your phone or any browser with [Remote Control](/products/remote-control).
 - Share with your team.
 - Run hosted models that need an account. They use [AI credits](/support/accounts-and-billing/ai-credits-and-usage-limits).
 
-The work you did as a guest comes with you when you sign in.
+The work you did as a guest comes with you when you log in.
 
-## Sign in on the web
+## Log in on the web
 
-On the [sign-in page](/login), choose one of the options shown, such as **Continue with Google** or **Continue with GitHub**. The page only shows the options that are available to you, so yours may differ.
+On the [login page](/login), choose one of the options shown, such as **Continue with Google** or **Continue with GitHub**. The page only shows the options that are available to you, so yours may differ.
 
-![The sign-in page with Continue with Google and Continue with GitHub](/support/accounts-and-billing/sign-in-to-your-account/sign-in-page.png)
+![The login page with Continue with Google and Continue with GitHub](/support/accounts-and-billing/sign-in-to-your-account/sign-in-page.png)
 
-## Sign in from the desktop app
+## Log in from the desktop app
 
-1. Open the account menu in the sidebar and select **Sign in for more**. In the dialog that opens, select **Sign in with Unstoppable Code**.
-2. Use the browser window that opens to finish signing in. Until you do, the dialog shows **Waiting for browser…**.
+1. Open the account menu in the sidebar and select **Log in for more**. In the dialog that opens, select **Log in with Unstoppable Code**.
+2. Use the browser window that opens to finish logging in. Until you do, the dialog shows **Waiting for browser…**.
 
-You can also sign in from **Settings**. Go to **Accounts** and select **Sign in** on the **Unstoppable Code Cloud** row. While the app waits for your browser, the button reads **Waiting for browser…**. To stop, select **Cancel** in the dialog or on that row.
+You can also log in from **Settings**. Go to **Accounts** and select **Log in** on the **Unstoppable Code Cloud** row. While the app waits for your browser, the button reads **Waiting for browser…**. To stop, select **Cancel** in the dialog or on that row.
 
 ## Switch accounts or sign out
 

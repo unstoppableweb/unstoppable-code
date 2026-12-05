@@ -348,7 +348,7 @@ function proxyFailureBody(options: {
  * a static compile-time constant. If that table ever becomes runtime
  * configurable this must become a function call at refusal time.
  */
-const GUEST_MODEL_NOT_ALLOWED_MESSAGE = `Guest access is limited to ${formatGuestAllowedModelLabels()}. Sign in to use other models.`;
+const GUEST_MODEL_NOT_ALLOWED_MESSAGE = `Guest access is limited to ${formatGuestAllowedModelLabels()}. Log in to use other models.`;
 
 /**
  * Build the hosted, MARKED 403 returned when a guest names a model outside the

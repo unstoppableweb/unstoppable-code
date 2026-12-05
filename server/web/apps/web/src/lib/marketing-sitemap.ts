@@ -63,10 +63,9 @@ export interface MarketingSitemapOptions {
  * The discovery argument does not rescue them either, because there is nothing
  * to discover: the flat routes exist for inbound links of an already-shipped
  * shape, so the URLs are by definition already in circulation, and no Canopy
- * surface links to them — the primary nav
- * (`content/unstoppable-marketing-nav.ts`) and every internal link use
- * `/products/<slug>`. Emitting them bought a duplicate nomination for URLs that
- * are already reachable, and paid for it in split signals and crawl budget.
+ * surface links to them — every internal link uses `/products/<slug>`.
+ * Emitting them bought a duplicate nomination for URLs that are already
+ * reachable, and paid for it in split signals and crawl budget.
  *
  * They remain fully served and fully indexable; they are simply not advertised.
  * `docs/web-reserved-paths.md` records the same rule from the ownership side:

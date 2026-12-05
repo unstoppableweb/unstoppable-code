@@ -1,6 +1,7 @@
 import { useState, type JSX, type ReactNode } from 'react';
 import { Surface } from '../../primitives/Surface';
 import { StepRow } from './StepRow';
+import { CHAT_META_TEXT_CLASS } from '../../primitives/control-button-shared';
 
 export function TranscriptEventRow({
   icon,
@@ -30,6 +31,7 @@ export function TranscriptEventRow({
   const row = (
     <StepRow
       step
+      quiet
       icon={icon}
       label={label}
       detail={detail}
@@ -57,7 +59,7 @@ export function TranscriptEventRow({
             <span className="relative grid shrink-0 items-center justify-items-end pointer-coarse:flex pointer-coarse:gap-1">
               {status != null ? (
                 <span
-                  className={`col-start-1 row-start-1 text-xs fg-tertiary${actions != null ? ' transition-opacity pointer-fine:group-focus-within/event:opacity-0 pointer-fine:group-hover/event:opacity-0' : ''}`}
+                  className={`col-start-1 row-start-1 ${CHAT_META_TEXT_CLASS}${actions != null ? ' transition-opacity pointer-fine:group-focus-within/event:opacity-0 pointer-fine:group-hover/event:opacity-0' : ''}`}
                 >
                   {status}
                 </span>
@@ -75,11 +77,7 @@ export function TranscriptEventRow({
       </div>
       {expanded && expandable ? (
         <div className="pl-9 text-s fg-secondary">
-          <Surface
-            variant="transcript-nested-well"
-            padding="tight"
-            className="min-w-0"
-          >
+          <Surface variant="subtle" padding="tight" className="min-w-0">
             {children}
           </Surface>
         </div>
@@ -102,7 +100,7 @@ export function TranscriptEventMarker({
     <div
       data-testid={dataTestId}
       data-chat-notice=""
-      className="flex min-w-0 items-center gap-2 py-1 text-xs fg-tertiary"
+      className={`flex min-w-0 items-center gap-2 py-1 ${CHAT_META_TEXT_CLASS}`}
     >
       <span aria-hidden="true" className="h-px min-w-3 flex-1 bg-line-base" />
       <span className="flex min-w-0 items-center justify-center gap-1.5 text-center">

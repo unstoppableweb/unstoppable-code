@@ -133,9 +133,10 @@ function accessSummaryLine(summary: ExternalAgentAccessSummary): string {
 }
 
 /**
- * A list row's access line. Slack's connection (CAN-7606) holds a placeholder
- * policy that grants nothing over MCP: its messages reach the Orchestrator on
- * the computer chosen in Connect Slack, so the row says that instead.
+ * A list row's access line. A messaging channel's connection (Slack,
+ * CAN-7606; Telegram, CAN-9005) holds a placeholder policy that grants
+ * nothing over MCP: its messages reach the Orchestrator on the computer
+ * chosen when connecting, so the row says that instead.
  */
 export function connectionAccessLine(
   connection: Pick<
@@ -143,11 +144,11 @@ export function connectionAccessLine(
     'access' | 'firstPartyClient'
   >,
 ): string {
-  if (connection.firstPartyClient !== 'slack') {
+  if (connection.firstPartyClient === undefined) {
     return accessSummaryLine(connection.access);
   }
   const devices = deviceCount(connection.access.desktops);
-  // Connect Slack always stores exactly one computer; this is a fail-safe.
+  // Connecting always stores exactly one computer; this is a fail-safe.
   if (devices === '') return `Chats with ${ORCHESTRATOR_LABEL}.`;
   return `Chats with ${ORCHESTRATOR_LABEL} on ${devices}.`;
 }
