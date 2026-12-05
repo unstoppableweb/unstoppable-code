@@ -323,7 +323,7 @@ class ModelGatewayModel {
 
 /// Org configuration surfaced to the settings UI.
 class OrganizationConfigDetail {
-  const OrganizationConfigDetail({required this.allowExternalContainerSharing, this.allowPublicArtifactSharing, this.applicable, required this.blockedModelIds, required this.enforceMemberDataSharing, required this.enforceMemberModelGateway, required this.enforceMemberModelPolicy, required this.enforcedSync, this.externalAgentAccess, this.modelGatewayBaseUrl, this.modelGatewayDisplayName, required this.modelGatewayEnforced, required this.modelGatewayModels, required this.modelGatewayPromptCachePassthrough, this.modelGatewayRevision, this.prohibitMemberActiveUseSignal, this.prohibitMemberErrorReports, this.prohibitMemberFeatureFlagIdentity, this.prohibitMemberProductAnalytics, this.prohibitMemberSessionReplay, required this.reviewedModelIds, required this.usageStatsMinRole});
+  const OrganizationConfigDetail({required this.allowExternalContainerSharing, this.allowPublicArtifactSharing, this.applicable, required this.blockedModelIds, required this.enforceMemberDataSharing, required this.enforceMemberModelGateway, required this.enforceMemberModelPolicy, required this.enforcedSync, this.externalAgentAccess, this.modelGatewayBaseUrl, this.modelGatewayDisplayName, required this.modelGatewayEnforced, this.modelGatewayKind, required this.modelGatewayModels, required this.modelGatewayPromptCachePassthrough, this.modelGatewayRevision, this.prohibitMemberActiveUseSignal, this.prohibitMemberErrorReports, this.prohibitMemberFeatureFlagIdentity, this.prohibitMemberProductAnalytics, this.prohibitMemberSessionReplay, required this.reviewedModelIds, required this.usageStatsMinRole});
 
   final bool allowExternalContainerSharing;
   /// Whether members may turn on public links for shared artifacts this organization governs (CAN-8016). Off unless an owner or admin turns it on; turning it off pauses links without clearing them. Optional for older servers; the service always populates it.
@@ -342,6 +342,8 @@ class OrganizationConfigDetail {
   final String? modelGatewayBaseUrl;
   final String? modelGatewayDisplayName;
   final bool modelGatewayEnforced;
+  /// The preset a custom gateway URL belongs to; absent from older servers. A plain string so the mobile protocol codegen can represent it; read it through `parseAiGatewayKind`.
+  final String? modelGatewayKind;
   final List<ModelGatewayModel> modelGatewayModels;
   final bool modelGatewayPromptCachePassthrough;
   final String? modelGatewayRevision;
@@ -367,6 +369,7 @@ class OrganizationConfigDetail {
         modelGatewayBaseUrl: json['modelGatewayBaseUrl'] as String?,
         modelGatewayDisplayName: json['modelGatewayDisplayName'] as String?,
         modelGatewayEnforced: json['modelGatewayEnforced'] as bool,
+        modelGatewayKind: json['modelGatewayKind'] as String?,
         modelGatewayModels: _parseList(json['modelGatewayModels'], (e) => ModelGatewayModel.fromJson(e as Map<String, dynamic>)),
         modelGatewayPromptCachePassthrough: json['modelGatewayPromptCachePassthrough'] as bool,
         modelGatewayRevision: json['modelGatewayRevision'] as String?,

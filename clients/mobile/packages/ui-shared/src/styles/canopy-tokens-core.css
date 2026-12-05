@@ -715,10 +715,11 @@
 :root.dark,
 [data-color-scope='dark'] {
   /* On a near-black page the `shadow-sm` layers vanish, so the inset hairline
-   * alone draws the edge. */
+   * alone draws the edge, with a pure black hairline just outside it so the
+   * light edge reads crisp against any surface (Daniil, 2026-12-01). */
   --shadow-bubble-edge:
     inset 0 0 0 var(--border-hairline) var(--line-secondary),
-    var(--shadow-surface-sm);
+    0 0 0 var(--border-hairline) #000, var(--shadow-surface-sm);
   --bg-activity-card-hover: var(--bg-quaternary);
   --bg-tooltip-inverse: var(--bg-quaternary);
   --fg-tooltip-inverse: var(--fg-primary);
@@ -2436,8 +2437,16 @@ body {
 .canopy-text-shimmer-strong {
   position: relative;
   isolation: isolate;
-  color: var(--fg-quaternary);
+  color: var(--canopy-shimmer-base-ink, var(--fg-quaternary));
   -webkit-text-fill-color: transparent;
+}
+
+/* A minor info row (StepRow `meta`, "Loading earlier steps", the turn
+ * footer's "Thinking") keeps the chat meta text's tertiary ink while it
+ * shimmers and when it rests. */
+.canopy-text-shimmer-meta {
+  --canopy-shimmer-base-ink: var(--fg-tertiary);
+  --canopy-shimmer-rest-ink: var(--fg-tertiary);
 }
 
 .canopy-shimmer-layers {
@@ -2574,7 +2583,7 @@ body {
  * live step shows in plain secondary ink instead. */
 @media (prefers-reduced-motion: reduce) {
   .canopy-text-shimmer-strong {
-    color: var(--fg-secondary);
+    color: var(--canopy-shimmer-rest-ink, var(--fg-secondary));
     -webkit-text-fill-color: currentColor;
   }
 
@@ -2683,7 +2692,7 @@ body {
   will-change: auto !important;
 }
 .canopy-text-shimmer-strong[data-canopy-motion-active='false'] {
-  color: var(--fg-secondary);
+  color: var(--canopy-shimmer-rest-ink, var(--fg-secondary));
   -webkit-text-fill-color: currentColor;
 }
 .canopy-text-shimmer-strong[data-canopy-motion-active='false']
