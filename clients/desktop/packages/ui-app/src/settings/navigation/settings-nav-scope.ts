@@ -41,24 +41,50 @@ export function currentSettingsNavScope(
 }
 
 /**
+ * The viewer's Personal organization as a picker choice: its membership when
+ * listed, else one built from its id. The built one is its owner's, since
+ * only the owner ever has a Personal organization; revisit the role if
+ * Personal ever gains other members.
+ */
+function personalOrganizationScope(
+  model: SettingsNavModel,
+  personalOrganizationId: string | null,
+): SettingsNavOrganizationScope | null {
+  const membership = model.organizations?.find(
+    (organization) => organization.isPersonal,
+  );
+  if (membership !== undefined) return membership;
+  if (personalOrganizationId === null) return null;
+  return {
+    id: personalOrganizationId,
+    // The picker shows Personal by that name, whatever it was stored with.
+    name: 'Personal',
+    logoUrl: null,
+    role: 'OWNER',
+    isPersonal: true,
+  };
+}
+
+/**
  * The organizations the scope picker offers: every membership except the
  * Personal organization, which the account scope stands for. With
  * `includePersonal` (the combined rail, where You stands for the account),
- * Personal is listed first, as the app's switcher lists it. The browsed
+ * Personal is listed first, as the app's switcher lists it. The server leaves
+ * Personal out of the membership list, so it comes from
+ * `personalOrganizationId`, the host's account fact. The browsed
  * organization is listed even before the membership list arrives.
  */
 export function settingsNavScopeOrganizations(
   model: SettingsNavModel,
   includePersonal = false,
+  personalOrganizationId: string | null = null,
 ): readonly SettingsNavOrganizationScope[] {
   const memberships = model.organizations ?? [];
   const others = memberships.filter((organization) => !organization.isPersonal);
-  const listed = includePersonal
-    ? [
-        ...memberships.filter((organization) => organization.isPersonal),
-        ...others,
-      ]
-    : others;
+  const personal = includePersonal
+    ? personalOrganizationScope(model, personalOrganizationId)
+    : null;
+  const listed = personal === null ? others : [personal, ...others];
   const scope = currentSettingsNavScope(model);
   if (
     scope.kind === 'organization' &&
@@ -82,7 +108,7 @@ export function settingsNavScopeOrganizations(
 
 /**
  * Where choosing the account in the scope picker lands. Pages both scopes
- * have keep their place (Billing stays on Billing, Integrations on
+ * have keep their place (AI Credits stays on AI Credits, Integrations on
  * Integrations) when the account shows them; anything else opens Account.
  */
 export function accountScopeHref(
@@ -101,13 +127,13 @@ export function accountScopeHref(
 
 /**
  * Where choosing an organization in the scope picker lands. Pages both scopes
- * have keep their place (Billing, Integrations), and moving between
+ * have keep their place (AI Credits, Integrations), and moving between
  * organizations keeps Members, Teams, or the same Settings page. Anything
  * else opens the organization's first page: General for those who manage it,
  * Members for everyone else. A Settings page the viewer does not get falls
- * back to their first one on the page itself. Personal, which refuses team
- * pages and whose only Settings page is its AI gateway, opens You, with
- * its own rows below.
+ * back to their first one on the page itself. Personal refuses team pages,
+ * and its pages are your account's: an organization's AI Credits opens your
+ * AI Credits, anything else opens You, with Personal's rows below.
  */
 export function organizationScopeHref(
   currentPath: string,
@@ -115,10 +141,18 @@ export function organizationScopeHref(
     SettingsNavOrganizationScope,
     'id' | 'role' | 'isPersonal'
   >,
+  /** Your account shows its AI Credits page, where Personal's leads. */
+  accountBillingEnabled = false,
 ): string {
-  if (organization.isPersonal) return '/account';
-  const manages = canEditOrg(organization.role);
   const route = parseSettingsPathname(currentPath);
+  if (organization.isPersonal)
+    return accountBillingEnabled &&
+      route?.scope === 'organization' &&
+      route.page === 'settings' &&
+      route.subtab === 'billing'
+      ? '/account/billing'
+      : '/account';
+  const manages = canEditOrg(organization.role);
   if (route?.scope === 'account' && manages) {
     if (route.page === 'billing')
       return organizationSettingsSubtabHref(organization.id, 'billing');

@@ -108,7 +108,39 @@ function isRejectedGeneratedFrame(url, generatedOutputRoot) {
   return generatedCandidate && !insideRoot(canonicalRoot, canonicalCandidate);
 }
 
-function createSourceMapper(mapFiles, generatedOutputRoot) {
+function generatedFileRelativePath(generatedPath, generatedOutputRoot) {
+  if (generatedOutputRoot) {
+    try {
+      const outputRoot = realpathSync(generatedOutputRoot);
+      const canonicalPath = realpathSync(generatedPath);
+      if (!insideRoot(outputRoot, canonicalPath)) return null;
+      const rendererDir = path.join(outputRoot, 'renderer');
+      const canonicalRenderer = existsSync(rendererDir)
+        ? realpathSync(rendererDir)
+        : null;
+      const rendererRoot =
+        canonicalRenderer && insideRoot(outputRoot, canonicalRenderer)
+          ? canonicalRenderer
+          : rendererDir;
+      return path.relative(rendererRoot, canonicalPath).replaceAll('\\', '/');
+    } catch {
+      return null;
+    }
+  }
+  const normalizedPath = generatedPath.replaceAll('\\', '/');
+  const rendererMarker = '/out-e2e/renderer/';
+  const rendererIndex = normalizedPath.lastIndexOf(rendererMarker);
+  if (rendererIndex !== -1) {
+    return normalizedPath.slice(rendererIndex + rendererMarker.length);
+  }
+  const outMarker = '/out-e2e/';
+  const outIndex = normalizedPath.lastIndexOf(outMarker);
+  return outIndex === -1
+    ? null
+    : `../${normalizedPath.slice(outIndex + outMarker.length)}`;
+}
+
+function createSourceMapper(mapFiles, generatedOutputRoot, mapLookups) {
   const cache = new Map();
   return (frame) => {
     const generatedPath = generatedFilePath(
@@ -123,6 +155,7 @@ function createSourceMapper(mapFiles, generatedOutputRoot) {
           path.dirname(generatedPath),
           `${path.basename(generatedPath).replace(/^_/, '')}.map`,
         );
+    if (!mapLookups.has(generatedPath)) mapLookups.set(generatedPath, mapPath);
     if (frame.url.toLowerCase().startsWith('app-renderer:')) {
       try {
         if (
@@ -130,8 +163,10 @@ function createSourceMapper(mapFiles, generatedOutputRoot) {
             realpathSync(path.join(generatedOutputRoot, 'renderer')),
             realpathSync(mapPath),
           )
-        )
+        ) {
+          mapLookups.set(generatedPath, null);
           return null;
+        }
       } catch {
         if (!mapFiles.has(mapPath)) {
           mapFiles.set(mapPath, existsSync(mapPath) ? 'unreadable' : 'missing');
@@ -350,7 +385,12 @@ export function summarizeCpuProfile(
   },
 ) {
   const mapFiles = new Map();
-  const sourceMapper = createSourceMapper(mapFiles, generatedOutputRoot);
+  const mapLookups = new Map();
+  const sourceMapper = createSourceMapper(
+    mapFiles,
+    generatedOutputRoot,
+    mapLookups,
+  );
   const normalizedNodes = new Map(
     (profile.nodes ?? []).map((node) => [
       node.id,
@@ -421,6 +461,19 @@ export function summarizeCpuProfile(
     0,
   );
   const negativeDeltas = deltas.filter((delta) => delta < 0);
+  const mapIssues = new Map();
+  for (const [generatedPath, mapPath] of mapLookups) {
+    const status = mapPath === null ? 'unreadable' : mapFiles.get(mapPath);
+    if (status !== 'missing' && status !== 'unreadable') continue;
+    const file = generatedFileRelativePath(generatedPath, generatedOutputRoot);
+    if (file && !file.split('/').includes('node_modules'))
+      mapIssues.set(file, status);
+  }
+  const generatedSourceMaps = [...mapIssues]
+    .map(([file, status]) => ({ file, status }))
+    .sort((left, right) =>
+      left.file < right.file ? -1 : left.file > right.file ? 1 : 0,
+    );
 
   return {
     process: processName,
@@ -457,6 +510,7 @@ export function summarizeCpuProfile(
       sampledUs,
       limit,
     }),
+    generatedSourceMaps,
   };
 }
 

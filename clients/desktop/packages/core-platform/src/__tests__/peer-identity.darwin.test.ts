@@ -1279,9 +1279,7 @@ describe('consumer boundary', () => {
       // Named fixtures exercise host-only composition, not production consumers.
       .filter(
         (file) =>
-          file !== 'apps/core-daemon/src/__tests__/closure-sources.test.ts' &&
-          file !==
-            'apps/desktop-app/src/main/canopy-runtime/__tests__/migration-channel.test.ts',
+          file !== 'apps/core-daemon/src/__tests__/closure-sources.test.ts',
       );
     // Exact membership excludes CLI, renderer, preload, agent, Portal, relay and remote exposure.
     expect(hits).toEqual([

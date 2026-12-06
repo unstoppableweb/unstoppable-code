@@ -1065,6 +1065,14 @@ export const IPC_REMOTE_DISPOSITIONS: RemoteDispositions<typeof IPC_CHANNELS> =
     terminalSaveWorktreeState: 'tunnel',
     terminalList: 'tunnel',
     terminalListProfiles: 'tunnel',
+    // A task's own shells reach no other computer until a reviewed one-window
+    // capability serves them (CAN-7779).
+    terminalTaskSpawn: 'blocked',
+    terminalTaskWrite: 'blocked',
+    terminalTaskResize: 'blocked',
+    terminalTaskKill: 'blocked',
+    terminalTaskList: 'blocked',
+    terminalTaskReadOutput: 'blocked',
     terminalGetSettings: 'tunnel',
     terminalUpdateSettings: 'tunnel',
     // daemon window admission for this machine's own windows (CAN-8068)

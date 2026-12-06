@@ -27,12 +27,16 @@ import {
   type AntigravityToolListCache,
 } from '../antigravity/capability-snapshot';
 import type { EffectiveCapabilitySnapshot } from '@canopy/desktop-shared/node/capabilities/effective-snapshot';
+import { writeFileAtomically } from '../lib/atomic-file';
+import { KeyedAsyncLock } from '../lib/keyed-async-lock';
+import { isErrnoException } from '../lib/type-guards';
 import {
   logMainProcessInfo,
   logMainProcessWarn,
 } from '../lib/main-process-logging';
 import { createHash, randomUUID } from 'node:crypto';
-import { resolve } from 'node:path';
+import { mkdir, readFile } from 'node:fs/promises';
+import { join, resolve } from 'node:path';
 import type { BrowserWindow } from 'electron';
 import type { AgentInterfacePort } from './agent-interface-port';
 import type {
@@ -134,6 +138,83 @@ import type {
 /** How long a finished turn waits for capability discovery before stopping it. */
 const SNAPSHOT_GRACE_MS = 250;
 
+const NOTICE_HISTORY_SCHEMA_VERSION = 1;
+const NOTICE_DIGEST_PATTERN = /^[a-f0-9]{64}$/;
+const MAX_CACHED_NOTICE_HISTORIES = 128;
+
+interface AntigravityNoticeSnapshot {
+  version: typeof NOTICE_HISTORY_SCHEMA_VERSION;
+  announced: string[];
+  unconfirmed: Record<string, string[]>;
+}
+
+const noticeHistoryLock = new KeyedAsyncLock();
+// Retain unsaved notice receipts across session recreations during a storage outage.
+const pendingNoticeHistory = new Map<string, AntigravityNoticeSnapshot>();
+// Retain last-known receipts across read failures after earlier writes succeeded.
+const lastKnownNoticeHistory = new Map<string, AntigravityNoticeSnapshot>();
+
+function noticeDigest(value: string): string {
+  return createHash('sha256').update(value).digest('hex');
+}
+
+function isSupportedNoticeSnapshot(raw: unknown): boolean {
+  return (
+    typeof raw === 'object' &&
+    raw !== null &&
+    !Array.isArray(raw) &&
+    'version' in raw &&
+    raw.version === NOTICE_HISTORY_SCHEMA_VERSION
+  );
+}
+
+function mergeAntigravityNotices(
+  raw: unknown,
+  announced: Set<string>,
+  unconfirmed: Map<string, string[]>,
+): void {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return;
+  if ('announced' in raw && Array.isArray(raw.announced)) {
+    for (const digest of raw.announced) {
+      if (typeof digest === 'string' && NOTICE_DIGEST_PATTERN.test(digest))
+        announced.add(digest);
+    }
+  }
+  if (
+    'unconfirmed' in raw &&
+    raw.unconfirmed &&
+    typeof raw.unconfirmed === 'object' &&
+    !Array.isArray(raw.unconfirmed)
+  ) {
+    for (const [messageId, rawDigests] of Object.entries(raw.unconfirmed)) {
+      if (!messageId || !Array.isArray(rawDigests)) continue;
+      const digests = rawDigests.filter(
+        (digest): digest is string =>
+          typeof digest === 'string' && NOTICE_DIGEST_PATTERN.test(digest),
+      );
+      if (digests.length === 0) continue;
+      const existing = unconfirmed.get(messageId);
+      unconfirmed.set(
+        messageId,
+        existing ? Array.from(new Set([...existing, ...digests])) : digests,
+      );
+    }
+  }
+}
+
+function rememberBoundedNoticeEntry<T>(
+  cache: Map<string, T>,
+  noticeFile: string,
+  entry: T,
+): void {
+  cache.delete(noticeFile);
+  cache.set(noticeFile, entry);
+  if (cache.size > MAX_CACHED_NOTICE_HISTORIES) {
+    const oldest = cache.keys().next();
+    if (!oldest.done) cache.delete(oldest.value);
+  }
+}
+
 /** Personal Google subscriptions execute only inside the existing worker turn. */
 
 /**
@@ -168,10 +249,13 @@ export class AntigravityProvider implements AgentProvider {
       chatId: opts.chatId,
     };
     const lifecycle = getTurnLifecycleProducer('antigravity', scope);
+    const scopeHash = createHash('sha256')
+      .update(JSON.stringify(scope))
+      .digest('hex');
     const forkContext = new TranscriptForkContext(
       scope,
       'Google',
-      `fork-context-${createHash('sha256').update(JSON.stringify(scope)).digest('hex')}`,
+      `fork-context-${scopeHash}`,
     );
     const lifetime = new AbortController();
     const turnState = createOwnedTurnState(key, () => session);
@@ -188,38 +272,219 @@ export class AntigravityProvider implements AgentProvider {
     let approval: ApprovalSessionHandle | undefined;
     let runtime: AntigravityRuntime | undefined;
     const toolLists: AntigravityToolListCache = new Map();
-    const announcedNotices = new Set<string>();
-    const unconfirmedNotices = new Map<string, string[]>();
-
-    async function checkNoticeDeliveries(): Promise<void> {
-      if (unconfirmedNotices.size === 0) return;
-      try {
-        await drainChatSessionEvents(
-          opts.projectId,
-          opts.worktreeId,
-          opts.chatId,
-        );
-      } catch {
-        logMainProcessWarn(
-          '[antigravity-session] Could not drain chat events to confirm extension notices.',
-        );
+    let sessionNoticeHistory: AntigravityNoticeSnapshot | undefined;
+    let sessionPendingNoticeHistory: AntigravityNoticeSnapshot | undefined;
+    async function emitExtensionNotices(
+      candidates: readonly string[],
+      profile: string,
+      abort: AbortController,
+      assertCurrent: () => void,
+      userMessageId?: string,
+    ): Promise<void> {
+      const noticeFile = join(profile, `notices-${scopeHash}.json`);
+      if (
+        candidates.length === 0 &&
+        !pendingNoticeHistory.has(noticeFile) &&
+        sessionPendingNoticeHistory === undefined
+      )
         return;
-      }
-      for (const [messageId, notices] of unconfirmedNotices) {
-        try {
-          const { isWorktreeChatMessageCommitted } =
-            await import('../services/chat-service');
-          if (!(await isWorktreeChatMessageCommitted(scope, messageId))) {
-            for (const notice of notices) announcedNotices.delete(notice);
+      await noticeHistoryLock.run(
+        noticeFile,
+        async () => {
+          assertCurrent();
+          const pending =
+            pendingNoticeHistory.get(noticeFile) ?? sessionPendingNoticeHistory;
+          if (candidates.length === 0 && !pending) return;
+
+          const announced = new Set<string>();
+          const unconfirmed = new Map<string, string[]>();
+          let historyReadable = false;
+          let dirty = false;
+          let diskNeedsRewrite = false;
+
+          if (pending) {
+            mergeAntigravityNotices(pending, announced, unconfirmed);
+            dirty = true;
           }
-          unconfirmedNotices.delete(messageId);
-        } catch {
-          // Keep this ID for the next turn and check the remaining receipts.
-          logMainProcessWarn(
-            `[antigravity-session] Could not confirm extension notice ${messageId} in the transcript.`,
+
+          try {
+            const raw: unknown = JSON.parse(
+              await readFile(noticeFile, {
+                encoding: 'utf8',
+                signal: abort.signal,
+              }),
+            );
+            if (isSupportedNoticeSnapshot(raw)) {
+              mergeAntigravityNotices(raw, announced, unconfirmed);
+              historyReadable = true;
+            } else {
+              logMainProcessWarn(
+                '[antigravity-session] Unsupported extension notice history version; keeping file untouched.',
+              );
+            }
+          } catch (error) {
+            assertCurrent();
+            const missing = isErrnoException(error) && error.code === 'ENOENT';
+            historyReadable = missing || error instanceof SyntaxError;
+            if (historyReadable) diskNeedsRewrite = true;
+            if (!missing)
+              logMainProcessWarn(
+                '[antigravity-session] Could not read extension notice history.',
+              );
+          }
+
+          if (sessionNoticeHistory) {
+            mergeAntigravityNotices(
+              sessionNoticeHistory,
+              announced,
+              unconfirmed,
+            );
+            if (
+              diskNeedsRewrite &&
+              (announced.size > 0 || unconfirmed.size > 0)
+            )
+              dirty = true;
+          }
+          if (!historyReadable) {
+            const lastKnown = lastKnownNoticeHistory.get(noticeFile);
+            if (lastKnown)
+              mergeAntigravityNotices(lastKnown, announced, unconfirmed);
+          }
+
+          assertCurrent();
+          if (unconfirmed.size > 0) {
+            let drained = false;
+            try {
+              await drainChatSessionEvents(
+                opts.projectId,
+                opts.worktreeId,
+                opts.chatId,
+              );
+              drained = true;
+            } catch {
+              assertCurrent();
+              logMainProcessWarn(
+                '[antigravity-session] Could not drain chat events to confirm extension notices.',
+              );
+            }
+            if (drained) {
+              assertCurrent();
+              for (const [messageId, digests] of Array.from(unconfirmed)) {
+                try {
+                  const { isWorktreeChatMessageCommitted } =
+                    await import('../services/chat-service');
+                  const committed = await isWorktreeChatMessageCommitted(
+                    scope,
+                    messageId,
+                  );
+                  assertCurrent();
+                  if (committed) {
+                    for (const digest of digests) announced.add(digest);
+                  }
+                  unconfirmed.delete(messageId);
+                  dirty = true;
+                } catch {
+                  assertCurrent();
+                  // Keep this ID for the next turn and check the remaining receipts.
+                  logMainProcessWarn(
+                    `[antigravity-session] Could not confirm extension notice ${messageId} in the transcript.`,
+                  );
+                }
+              }
+            }
+          }
+
+          const suppressed = new Set(announced);
+          for (const digests of unconfirmed.values()) {
+            for (const digest of digests) suppressed.add(digest);
+          }
+
+          const extensionNotices = candidates.filter(
+            (notice) => !suppressed.has(noticeDigest(notice)),
           );
-        }
-      }
+          let messageId: string | undefined;
+          if (extensionNotices.length > 0) {
+            messageId = `google-defaults:${randomUUID()}`;
+            unconfirmed.set(messageId, extensionNotices.map(noticeDigest));
+            dirty = true;
+          }
+
+          const snapshot: AntigravityNoticeSnapshot = {
+            version: NOTICE_HISTORY_SCHEMA_VERSION,
+            announced: [...announced],
+            unconfirmed: Object.fromEntries(unconfirmed),
+          };
+          if (dirty) {
+            let saved = false;
+            if (historyReadable) {
+              try {
+                await mkdir(profile, { recursive: true, mode: 0o700 });
+                await writeFileAtomically(
+                  noticeFile,
+                  JSON.stringify(snapshot),
+                  {
+                    mode: 0o600,
+                    durable: true,
+                    beforeInstall: () => {
+                      assertCurrent();
+                      return Promise.resolve();
+                    },
+                  },
+                );
+                pendingNoticeHistory.delete(noticeFile);
+                sessionPendingNoticeHistory = undefined;
+                saved = true;
+              } catch (error) {
+                assertCurrent();
+                logMainProcessWarn(
+                  '[antigravity-session] Could not save extension notice history.',
+                  error,
+                );
+              }
+            }
+            if (!saved) {
+              sessionPendingNoticeHistory = snapshot;
+              rememberBoundedNoticeEntry(
+                pendingNoticeHistory,
+                noticeFile,
+                snapshot,
+              );
+            }
+          }
+
+          assertCurrent();
+          sessionNoticeHistory = snapshot;
+          rememberBoundedNoticeEntry(
+            lastKnownNoticeHistory,
+            noticeFile,
+            snapshot,
+          );
+
+          if (messageId === undefined) return;
+          // Use the shared system transcript notice, so desktop and Portal
+          // persist the explanation without attributing it to the model.
+          await emit(
+            {
+              type: 'canopy_assistant_patch',
+              messageId,
+              timestamp: Date.now(),
+              revision: 1,
+              role: 'system',
+              patches: [
+                {
+                  index: 0,
+                  block: {
+                    type: 'text',
+                    text: `Google extension notes:\n- ${extensionNotices.join('\n- ')}`,
+                  },
+                },
+              ],
+            },
+            userMessageId,
+          );
+        },
+        abort.signal,
+      );
     }
     // Default-mode worktree chats only, as for OpenCode and Copilot.
     const codeGraphToolsAdvertised =
@@ -843,9 +1108,7 @@ export class AntigravityProvider implements AgentProvider {
               })
             : undefined;
         assertCurrent();
-        await checkNoticeDeliveries();
-        assertCurrent();
-        const extensionNotices = Array.from(
+        const candidateNotices = Array.from(
           new Set(
             managedDelegation
               ? [
@@ -855,33 +1118,15 @@ export class AntigravityProvider implements AgentProvider {
                 ]
               : [...repositoryInstructions.notices, ...extensions.notices],
           ),
-        ).filter((notice) => !announcedNotices.has(notice));
-        if (extensionNotices.length > 0) {
-          const messageId = `google-defaults:${randomUUID()}`;
-          unconfirmedNotices.set(messageId, extensionNotices);
-          for (const notice of extensionNotices) announcedNotices.add(notice);
-          // Use the shared system transcript notice, so desktop and Portal
-          // persist the explanation without attributing it to the model.
-          await emit(
-            {
-              type: 'canopy_assistant_patch',
-              messageId,
-              timestamp: Date.now(),
-              revision: 1,
-              role: 'system',
-              patches: [
-                {
-                  index: 0,
-                  block: {
-                    type: 'text',
-                    text: `Google extension notes:\n- ${extensionNotices.join('\n- ')}`,
-                  },
-                },
-              ],
-            },
-            send?.userMessageId,
-          );
-        }
+        );
+        await emitExtensionNotices(
+          candidateNotices,
+          profile,
+          abort,
+          assertCurrent,
+          send?.userMessageId,
+        );
+        assertCurrent();
         if (history && history.unrestored.length > 0)
           logMainProcessWarn(
             '[antigravity-session] Earlier attachments not restored',

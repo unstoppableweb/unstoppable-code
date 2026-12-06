@@ -181,6 +181,32 @@ export function appAdvisorCloseLeavesBubble({
 }
 
 /**
+ * Whether main refuses a close because it is dock-only (CAN-9059: Back closes
+ * the docked page and nothing else) and App Advisor is not docked right now.
+ * `options` is untrusted renderer input; anything but `{ onlyIfDocked: true }`
+ * reads as a plain close, which is never refused here.
+ */
+export function appAdvisorDockOnlyCloseRefused({
+  options,
+  docked,
+}: {
+  readonly options: unknown;
+  readonly docked: boolean;
+}): boolean {
+  return isAppAdvisorDockOnlyClose(options) && !docked;
+}
+
+/** Whether untrusted close `options` ask for a dock-only close (Back). */
+export function isAppAdvisorDockOnlyClose(options: unknown): boolean {
+  return (
+    typeof options === 'object' &&
+    options !== null &&
+    'onlyIfDocked' in options &&
+    options.onlyIfDocked === true
+  );
+}
+
+/**
  * Where an open request leaves App Advisor after asking for the floating
  * panel. Superseded means a newer move (a close, another open) replaced it
  * while the panel painted: the open shows nothing, rather than falling back

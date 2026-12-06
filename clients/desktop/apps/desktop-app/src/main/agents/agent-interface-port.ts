@@ -1,4 +1,5 @@
 import type { BrowserWindow } from 'electron';
+import type { AgentDelegationTranscript } from '@canopy/protocol/delegation';
 import {
   IPC_CHANNELS,
   type ChatIngestionLagEventData,
@@ -20,6 +21,17 @@ import type { DelegationLiveClass } from './delegation/live-frame-class';
 export type DelegationLiveEventData = {
   delivery: string;
   liveClass: DelegationLiveClass;
+};
+
+/**
+ * A delegate's detached transcript update, after the chat committed it. The
+ * members are the event the delegation service ingests, so the
+ * controller-visible `chat:event` shape is the one its own send had.
+ */
+export type DelegationDetachedEventData = {
+  type: string;
+  delegation: AgentDelegationTranscript;
+  canopy_turn_user_message_id: string;
 };
 
 export interface AgentChatTarget {
@@ -56,6 +68,14 @@ export interface AgentInterfacePort {
     target: AgentChatTarget,
     data: DelegationLiveEventData,
   ): void;
+  /**
+   * A managed delegate's detached transcript update on its root chat's
+   * `chat:event`, sent once the chat has applied it.
+   */
+  publishDelegationDetached(
+    target: AgentChatTarget,
+    data: DelegationDetachedEventData,
+  ): void;
   /** Shows a plan-exit request the session has already committed. */
   presentPlanExit(event: PlanExitRequestEvent): void;
   /**
@@ -87,8 +107,7 @@ export interface AgentInterfacePort {
   publishCreatedWorktree(workspaceId: string): void;
   /**
    * The window, for the intents still to move onto this port: approvals
-   * (including a delegate's), questions, a delegate's detached transcript
-   * updates and the other worktree actions.
+   * (including a delegate's), questions and the other worktree actions.
    */
   legacyWindow(): BrowserWindow | null;
 }
@@ -105,6 +124,14 @@ export function windowAgentInterfacePort(
       sendToWindow(getWindow(), IPC_CHANNELS.chatEvent, { ...target, data });
     },
     publishDelegationLive: (target, data): void => {
+      sendToWindow(getWindow(), IPC_CHANNELS.chatEvent, {
+        projectId: target.projectId,
+        worktreeId: target.worktreeId,
+        chatId: target.chatId,
+        data,
+      });
+    },
+    publishDelegationDetached: (target, data): void => {
       sendToWindow(getWindow(), IPC_CHANNELS.chatEvent, {
         projectId: target.projectId,
         worktreeId: target.worktreeId,

@@ -8,6 +8,9 @@ import type {
   ChatCommandRequest,
   ChatCommandResult,
   ChatStateCommandPort,
+  ChatCommandEnvelope,
+  ChatCommandExecutionOptions,
+  ChatStateSnapshot,
 } from '@canopy/desktop-shared/types';
 import type { DispatchChatCommandOptions } from '../core-chat-command-adapter';
 import {
@@ -19,6 +22,8 @@ import { listFileTreeRoots } from '../../services/files-service';
 import {
   canopyUnavailableError,
   canopyCancelledError,
+  CanopyOperationError,
+  type CanopyDispatcherInstructionParamsInput,
 } from '@canopy/core-runtime';
 import {
   CHAT_COMMAND_ROUTES,
@@ -30,6 +35,13 @@ import {
   getIncompatibleLegacyChatPayloadFallthroughCount,
   getUnsupportedChatHostPathFallthroughCount,
 } from '../core-chat-command-adapter';
+import { classifyError } from '@canopy/protocol/app-errors/classification';
+import { remoteBridgeCaller } from '../desktop-ipc-caller';
+import type { DesktopInstructionDefinitions } from '../desktop-instruction-definitions';
+import {
+  assertChatPairingAuthorized,
+  ChatSendAuthorizationRevokedError,
+} from '../../services/chat-dispatch-authorization';
 
 jest.mock('../../services/files-service', () => ({
   listFileTreeRoots: jest.fn(),
@@ -110,6 +122,7 @@ describe('core chat command router', () => {
       'chat.edit_queued_message',
       'chat.force_queued_message',
       'chat.fork_tab',
+      'chat.input_delivery_action',
       'chat.mark_all_archives_read',
       'chat.mark_archive_read',
       'chat.mark_read',
@@ -145,6 +158,9 @@ describe('core chat command router', () => {
     );
     expect(CHAT_COMMAND_ROUTES['chat.fork_tab']?.instruction).toBe(
       'core.chat.fork',
+    );
+    expect(CHAT_COMMAND_ROUTES['chat.input_delivery_action']?.instruction).toBe(
+      'core.chat.inputDelivery.action',
     );
   });
 
@@ -1391,5 +1407,331 @@ describe('core chat command router', () => {
         action: { type: 'chat.create_tab', tabId: 'tab', seedTab: true },
       }).success,
     ).toBe(true);
+  });
+});
+
+/**
+ * `chat.input_delivery_action` through `core.chat.inputDelivery.action`
+ * (CAN-9077). The legacy command keeps today's results and refusals, and a
+ * remote controller's action still carries its pairing check to the
+ * coordinator, so an action is refused once the pairing is gone (CAN-8457).
+ * A direct core caller gets the catalog's answers: a stale row is a conflict
+ * receipt, and a remote device's bridge is refused, since a direct call
+ * carries no pairing check.
+ *
+ * The port stands in for the delivery coordinator: it applies the real
+ * pairing assertion and the coordinator's classified refusals.
+ */
+const deliveryCaller = {
+  principalId: 'test-user',
+  clientInstanceId: 'test-client',
+  authorityId: 'local-desktop',
+  interfaceKind: 'test' as const,
+  grants: ['core.chat.write' as const],
+};
+
+const SCOPE = { projectId: 'project-1', worktreeId: 'worktree-1' };
+const STALE =
+  'The message changed. Review its current status before trying again.';
+const BUSY = 'Another message action is in progress';
+const EDIT_TOKEN = '0b9d6f0e-4a8f-4c55-9a43-2f1d4d3b8e21';
+
+type ActionCommand = Extract<
+  ChatCommand,
+  { type: 'chat.input_delivery_action' }
+>;
+
+function action(
+  overrides: Partial<Omit<ActionCommand, 'type'>> = {},
+): ActionCommand {
+  return {
+    type: 'chat.input_delivery_action',
+    chatId: 'chat-1',
+    rowId: 'row-1',
+    rowRevision: 3,
+    action: 'save',
+    text: 'Edited there',
+    editToken: EDIT_TOKEN,
+    ...overrides,
+  };
+}
+
+function envelope(
+  command: ActionCommand,
+  commandId = 'command-1',
+): ChatCommandEnvelope {
+  return { schemaVersion: 1, commandId, ...SCOPE, command };
+}
+
+type ActionParams = CanopyDispatcherInstructionParamsInput<
+  DesktopInstructionDefinitions,
+  'core.chat.inputDelivery.action'
+>;
+
+function coreParams(
+  command: ActionCommand,
+  commandId = 'command-1',
+): ActionParams {
+  return {
+    scope: { workspaceId: SCOPE.projectId, worktreeId: SCOPE.worktreeId },
+    commandId,
+    chatId: command.chatId,
+    rowId: command.rowId,
+    rowRevision: command.rowRevision,
+    action: command.action,
+    ...(command.text === undefined ? {} : { text: command.text }),
+    ...(command.editToken === undefined
+      ? {}
+      : { editToken: command.editToken }),
+    _meta: { idempotencyKey: commandId },
+  };
+}
+
+/** A delivery row behind the coordinator's checks, in the order it makes them. */
+function deliveryPort(): {
+  port: ChatStateCommandPort;
+  command: jest.Mock<
+    Promise<ChatCommandResult>,
+    [ChatCommandEnvelope, ChatCommandExecutionOptions?]
+  >;
+  row: { revision: number; text: string };
+  hold: () => () => void;
+} {
+  const row = { revision: 3, text: 'Hello' };
+  let chatRevision = 10;
+  let active = false;
+  let gate: Promise<void> | null = null;
+  const command = jest.fn(
+    async (
+      request: ChatCommandEnvelope,
+      options?: ChatCommandExecutionOptions,
+    ): Promise<ChatCommandResult> => {
+      const delivery = request.command;
+      if (delivery.type !== 'chat.input_delivery_action')
+        throw new Error('Invalid delivery action');
+      assertChatPairingAuthorized(options?.canCommitSend);
+      if (active)
+        throw classifyError(new Error(BUSY), 'external.state_changed');
+      if (delivery.rowId !== 'row-1' || delivery.rowRevision !== row.revision)
+        throw classifyError(new Error(STALE), 'external.state_changed');
+      active = true;
+      try {
+        if (gate) await gate;
+        // The coordinator checks the pairing again at its commit.
+        assertChatPairingAuthorized(options?.canCommitSend);
+        row.revision += 1;
+        row.text = delivery.text ?? row.text;
+        chatRevision += 1;
+        return {
+          commandId: request.commandId,
+          revision: chatRevision,
+          outcome: 'applied',
+        };
+      } finally {
+        active = false;
+      }
+    },
+  );
+  const port: ChatStateCommandPort = {
+    command,
+    getState: jest.fn(() =>
+      Promise.resolve({
+        revision: chatRevision,
+      } as unknown as ChatStateSnapshot),
+    ),
+    getTranscriptPage: jest.fn(),
+    searchTranscript: jest.fn(),
+    readVisual: jest.fn(),
+    readToolOutput: jest.fn(),
+    subscribe: jest.fn(() => () => {}),
+  };
+  const hold = (): (() => void) => {
+    let open = (): void => undefined;
+    gate = new Promise<void>((resolve) => {
+      open = resolve;
+    });
+    return () => {
+      gate = null;
+      open();
+    };
+  };
+  return { port, command, row, hold };
+}
+
+describe('chat.input_delivery_action through core.chat.inputDelivery.action (CAN-9077)', () => {
+  it.each<[string, Partial<Omit<ActionCommand, 'type'>>]>([
+    ['a save with its edit token', {}],
+    ['a draft save', { action: 'save-draft', text: 'Draft' }],
+    ['an edit', { action: 'edit', text: undefined, editToken: undefined }],
+    ['a resend', { action: 'resend', text: undefined, editToken: undefined }],
+    ['a dismiss', { action: 'dismiss', text: undefined, editToken: undefined }],
+  ])(
+    'routes %s to the core instruction and answers the legacy result unchanged',
+    async (_label, overrides) => {
+      const { port, command } = deliveryPort();
+      const runtime = createDesktopRuntime({ chatCommandPort: port });
+      const instruction = jest.spyOn(runtime, 'instruction');
+      try {
+        const legacy = envelope(action(overrides));
+        const result = await dispatchTrustedChatCommand(
+          legacy,
+          createChatCommandDispatchOptions(port, runtime, deliveryCaller),
+        );
+        expect(instruction).toHaveBeenCalledWith(
+          'core.chat.inputDelivery.action',
+          coreParams(action(overrides)),
+          expect.objectContaining({ caller: deliveryCaller }),
+        );
+        expect(command).toHaveBeenCalledTimes(1);
+        expect(command).toHaveBeenCalledWith(legacy);
+        expect(result).toEqual({
+          commandId: 'command-1',
+          revision: 11,
+          outcome: 'applied',
+        });
+      } finally {
+        await runtime.shutdown();
+      }
+    },
+  );
+
+  it("carries a remote controller's pairing check, so its action is refused once the pairing is gone (CAN-8457)", async () => {
+    const { port, command, row } = deliveryPort();
+    const runtime = createDesktopRuntime({ chatCommandPort: port });
+    let paired = true;
+    const remote = (
+      commandId: string,
+      rowRevision: number,
+    ): Promise<ChatCommandResult> =>
+      dispatchTrustedChatCommand(envelope(action({ rowRevision }), commandId), {
+        ...createChatCommandDispatchOptions(port, runtime, deliveryCaller),
+        executionOptions: {
+          remoteController: true,
+          remoteInput: true,
+          canCommitSend: () => paired,
+        },
+      });
+    try {
+      await expect(remote('paired', 3)).resolves.toMatchObject({
+        outcome: 'applied',
+      });
+      expect(command.mock.calls[0]?.[1]?.remoteInput).toBe(true);
+      expect(typeof command.mock.calls[0]?.[1]?.canCommitSend).toBe('function');
+      paired = false;
+      const before = { ...row };
+      await expect(remote('unpaired', 4)).rejects.toBeInstanceOf(
+        ChatSendAuthorizationRevokedError,
+      );
+      expect(row).toEqual(before);
+    } finally {
+      await runtime.shutdown();
+    }
+  });
+
+  it("refuses a direct core call from a remote device's bridge, which carries no pairing check", async () => {
+    const { port, command } = deliveryPort();
+    const runtime = createDesktopRuntime({ chatCommandPort: port });
+    const bridge = remoteBridgeCaller(
+      { controllerDeviceId: 'phone-1', bridgeId: 7 },
+      ['core.chat.write'],
+    );
+    try {
+      await expect(
+        runtime.instruction(
+          'core.chat.inputDelivery.action',
+          coreParams(action(), 'bridge-1'),
+          { caller: bridge, metadata: { idempotencyKey: 'bridge-1' } },
+        ),
+      ).rejects.toMatchObject({ payload: { kind: 'permission_denied' } });
+      expect(command).not.toHaveBeenCalled();
+    } finally {
+      await runtime.shutdown();
+    }
+  });
+
+  it('answers a direct core caller a conflict receipt for a stale row, and the legacy caller the same refusal as today', async () => {
+    const { port, command, row } = deliveryPort();
+    const runtime = createDesktopRuntime({ chatCommandPort: port });
+    try {
+      await expect(
+        runtime.instruction(
+          'core.chat.inputDelivery.action',
+          coreParams(action({ rowRevision: 2 }), 'stale-core'),
+          {
+            caller: deliveryCaller,
+            metadata: { idempotencyKey: 'stale-core' },
+          },
+        ),
+      ).resolves.toEqual({
+        commandId: 'stale-core',
+        revision: 10,
+        outcome: 'conflict',
+        reason: STALE,
+      });
+      const legacy = dispatchTrustedChatCommand(
+        envelope(action({ rowRevision: 2 }), 'stale-legacy'),
+        createChatCommandDispatchOptions(port, runtime, deliveryCaller),
+      );
+      await expect(legacy).rejects.toThrow(STALE);
+      await expect(legacy).rejects.not.toBeInstanceOf(CanopyOperationError);
+      expect(command).toHaveBeenCalledTimes(2);
+      expect(row.revision).toBe(3);
+    } finally {
+      await runtime.shutdown();
+    }
+  });
+
+  it('serialises actions on one row: a second action while the first holds the row is refused, through either path', async () => {
+    const { port, row, hold } = deliveryPort();
+    const runtime = createDesktopRuntime({ chatCommandPort: port });
+    try {
+      const release = hold();
+      const first = runtime.instruction(
+        'core.chat.inputDelivery.action',
+        coreParams(action(), 'first'),
+        { caller: deliveryCaller, metadata: { idempotencyKey: 'first' } },
+      );
+      await new Promise((resolve) => setImmediate(resolve));
+      await expect(
+        runtime.instruction(
+          'core.chat.inputDelivery.action',
+          coreParams(action(), 'second'),
+          { caller: deliveryCaller, metadata: { idempotencyKey: 'second' } },
+        ),
+      ).rejects.toMatchObject({ payload: { kind: 'unavailable' } });
+      await expect(
+        dispatchTrustedChatCommand(
+          envelope(action(), 'third'),
+          createChatCommandDispatchOptions(port, runtime, deliveryCaller),
+        ),
+      ).rejects.toThrow(BUSY);
+      release();
+      await expect(first).resolves.toMatchObject({ outcome: 'applied' });
+      expect(row.revision).toBe(4);
+    } finally {
+      await runtime.shutdown();
+    }
+  });
+
+  it('refuses a key reused with other parameters, and writes nothing for it', async () => {
+    const { port, command } = deliveryPort();
+    const runtime = createDesktopRuntime({ chatCommandPort: port });
+    try {
+      await runtime.instruction(
+        'core.chat.inputDelivery.action',
+        coreParams(action(), 'keyed'),
+        { caller: deliveryCaller, metadata: { idempotencyKey: 'keyed' } },
+      );
+      await expect(
+        runtime.instruction(
+          'core.chat.inputDelivery.action',
+          coreParams(action({ action: 'dismiss', text: undefined }), 'keyed'),
+          { caller: deliveryCaller, metadata: { idempotencyKey: 'keyed' } },
+        ),
+      ).rejects.toMatchObject({ payload: { kind: 'conflict' } });
+      expect(command).toHaveBeenCalledTimes(1);
+    } finally {
+      await runtime.shutdown();
+    }
   });
 });

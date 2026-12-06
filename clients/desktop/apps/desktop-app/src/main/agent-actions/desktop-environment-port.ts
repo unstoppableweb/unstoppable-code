@@ -1385,6 +1385,7 @@ export async function createDesktopChatWorktree(
     const created = await createAgentChatWorktree({
       ...request,
       interfacePort: runtime.interfacePort,
+      getWindow: runtime.getWindow,
     });
     if (created.status === 'created')
       return { ok: true, worktreeId: created.worktreeId };

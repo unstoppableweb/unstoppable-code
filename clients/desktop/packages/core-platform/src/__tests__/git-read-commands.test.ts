@@ -123,6 +123,15 @@ const REPOSITORY_ROWS: Row<
   [{ kind: 'git-unmerged-files', executable: git }, git, [...CHANGE_SET_PREFIX, 'ls-files', '--unmerged', '-z'], 32 * MiB, undefined, 'graceful', CHANGE_SET_ENV], // prettier-ignore
   [{ kind: 'git-object-exists', executable: git, object: OID }, git, [...CHANGE_SET_PREFIX, 'rev-parse', '--verify', '--quiet', `${OID}^{object}`], 32 * MiB, undefined, 'graceful', CHANGE_SET_ENV], // prettier-ignore
 ];
+/** The CAN-6803 fact reads: POSIX only, outside the Windows manifest. */
+const FACT_ROWS: Row<
+  Extract<GitReadCommand, { readonly executable: string }>
+>[] = [
+  [{ kind: 'git-symbolic-head', executable: git }, git, ['symbolic-ref', '--quiet', 'HEAD'], 8 * MiB, 5000, 'graceful', NON_INTERACTIVE], // prettier-ignore
+  [{ kind: 'git-ref-object', executable: git, ref: 'refs/heads/topic' }, git, ['rev-parse', '--verify', '--quiet', '--end-of-options', 'refs/heads/topic^{object}'], 8 * MiB, 5000, 'graceful', NON_INTERACTIVE], // prettier-ignore
+  [{ kind: 'git-merge-base', executable: git, ref: 'origin/topic' }, git, ['merge-base', '--', 'origin/topic', 'HEAD'], 8 * MiB, 5000, 'graceful', NON_INTERACTIVE], // prettier-ignore
+];
+
 const TABLE: Record<'darwin' | 'linux' | 'win32', Row[]> = {
   darwin: [
     [{ kind: 'git-version', executable: git }, git, ['--version'], MiB, 5000, 'graceful', ENV], // prettier-ignore
@@ -131,6 +140,7 @@ const TABLE: Record<'darwin' | 'linux' | 'win32', Row[]> = {
     [{ kind: 'xcode-select-print-path' }, '/usr/bin/xcode-select', ['--print-path'], 4096, 5000, 'graceful', ENV], // prettier-ignore
     [{ kind: 'macos-login-shell-path' }, '/bin/fish', ['-lic', 'exec /usr/bin/printf \'%s\\n\' "$PATH"'], MiB, 10_000, 'force', ENV], // prettier-ignore
     ...REPOSITORY_ROWS,
+    ...FACT_ROWS,
   ],
   linux: [
     [{ kind: 'git-version', executable: git }, git, ['--version'], MiB, 5000, 'force', PROBE_ENV], // prettier-ignore
@@ -139,6 +149,7 @@ const TABLE: Record<'darwin' | 'linux' | 'win32', Row[]> = {
     [{ kind: 'linux-login-shell-path', shell: '/bin/bash' }, '/bin/bash', ['-lic', 'exec /usr/bin/printf \'__CANOPY_LOGIN_PATH__%s\\n\' "$PATH"'], 64 * 1024, 10_000, 'force', PROBE_ENV], // prettier-ignore
     [{ kind: 'getent-passwd', uid: 501 }, '/usr/bin/getent', ['passwd', '501'], 16 * 1024, 1000, 'force', PROBE_ENV], // prettier-ignore
     ...REPOSITORY_ROWS,
+    ...FACT_ROWS,
   ],
   win32: [
     ...REPOSITORY_ROWS.map(
@@ -206,6 +217,7 @@ describe.each(Object.keys(TABLE) as (keyof typeof TABLE)[])(
         { kind: 'getent-passwd', uid: 1 },
         { kind: 'where-git' },
         ...REPOSITORY_ROWS.map(([command]) => command),
+        ...FACT_ROWS.map(([command]) => command),
       ];
       for (const command of all.filter(({ kind }) => !listed.has(kind)))
         expect(
@@ -747,6 +759,34 @@ describe('environments', () => {
       expect(linuxProbeEnvironment(env)).toEqual(desktop);
     } finally {
       process.env = saved;
+    }
+  });
+});
+
+describe('CAN-6803 bounded fact commands', () => {
+  it.each(['-x', 'HEAD~1', 'HEAD:path', 'a..b', '@{u}', 'a'.repeat(257)])(
+    'refuses %s before executable selection',
+    (ref) => {
+      for (const kind of ['ref-object', 'merge-base']) {
+        expect(
+          thrown(() => gitRepositoryCommandFor('linux', { kind, ref })),
+        ).toMatchObject({ code: 'invalid_request' });
+      }
+    },
+  );
+
+  it('maps fact reads through the POSIX-only repository boundary', () => {
+    for (const read of [
+      { kind: 'symbolic-head' },
+      { kind: 'ref-object', ref: 'refs/heads/main' },
+      { kind: 'merge-base', ref: 'origin/main' },
+    ]) {
+      expect(gitRepositoryCommandFor('linux', read)(git).kind).toBe(
+        `git-${read.kind}`,
+      );
+      expect(
+        thrown(() => gitRepositoryCommandFor('win32', read)),
+      ).toMatchObject({ code: 'unsupported_command' });
     }
   });
 });

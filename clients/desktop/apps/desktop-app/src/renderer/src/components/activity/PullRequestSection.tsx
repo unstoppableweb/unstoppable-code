@@ -64,6 +64,29 @@ import {
   buildSplitProgressView,
   type SplitProgressView,
 } from '@/lib/split-progress';
+import { isPairedComputerTask } from '@/lib/panels/paired-computer-support';
+import { POSTHOG_REPLAY_BLOCK_CLASS } from '@canopy/desktop-instrumentation/posthog-replay-privacy';
+import { PairedActivityUpdateNotice } from './PairedActivityUpdateNotice';
+import { usePairedPullRequestReads } from './usePairedActivityReads';
+
+/**
+ * Asks a paired task's computer for its pull request once that computer
+ * serves it, and again on reconnect (CAN-7778); the status arrives as a
+ * push. A local task's refreshes run elsewhere.
+ */
+// eslint-disable-next-line react-refresh/only-export-components
+export function usePairedPullRequestLoad(
+  projectId: string,
+  worktreeId: string,
+): void {
+  const reads = usePairedPullRequestReads(projectId);
+  const requestFastRefresh = useGitHubStore(
+    (state) => state.requestFastRefresh,
+  );
+  useEffect(() => {
+    if (reads === 'served') void requestFastRefresh(projectId, worktreeId);
+  }, [reads, projectId, worktreeId, requestFastRefresh]);
+}
 
 interface PullRequestSectionProps {
   projectId: string;
@@ -399,6 +422,7 @@ export function usePullRequestHeaderChrome({
   collapsedIconColor: CollapsedIconColor;
   hasContent: boolean;
 } {
+  const pairedReads = usePairedPullRequestReads(projectId);
   const key = worktreeKey(projectId, worktreeId);
   const {
     status,
@@ -425,6 +449,13 @@ export function usePullRequestHeaderChrome({
       discardedArtifacts: state.splitPrDiscardedArtifacts[key],
     })),
   );
+  // An older paired computer serves no pull request yet (CAN-7778).
+  if (pairedReads === 'update')
+    return {
+      subtitle: 'Update needed',
+      collapsedIconColor: 'muted',
+      hasContent: true,
+    };
   const count =
     status?.repos.filter((repo) => repo.status !== null).length ?? 0;
   return {
@@ -458,6 +489,10 @@ export function PullRequestSection({
   const chrome = useActivitySectionChrome();
   const key = worktreeKey(projectId, worktreeId);
   const prStatus = useGitHubStore((state) => state.prStatuses[key]);
+  // A task on another computer shows its pull request read only; its split
+  // workflow stays on that computer (CAN-7778, CAN-8997).
+  const paired = isPairedComputerTask(projectId);
+  const pairedReads = usePairedPullRequestReads(projectId);
   const isCreating = useGitHubStore((state) => state.creatingPr.has(key));
   const creationProgress = useGitHubStore(
     (state) => state.creationProgress[key],
@@ -540,8 +575,8 @@ export function PullRequestSection({
   // Hydrate a persisted split map (if any) so the result view survives
   // renderer reloads.
   useEffect(() => {
-    void loadSplitPrMap(projectId, worktreeId);
-  }, [loadSplitPrMap, projectId, worktreeId]);
+    if (!paired) void loadSplitPrMap(projectId, worktreeId);
+  }, [loadSplitPrMap, paired, projectId, worktreeId]);
 
   const [splitOverlayDismissed, setSplitOverlayDismissed] = useState(false);
   // Session-scoped dismissal of the failure/interrupted modals. The failure
@@ -658,6 +693,7 @@ export function PullRequestSection({
   // disabled-with-tooltip in that case rather than being hidden, so a
   // blocked-but-eligible worktree still surfaces the entry point.
   const showSplitButton =
+    !paired &&
     canopyDesktopPrSplitEnabled &&
     splitEligible &&
     !isPlanningSplit &&
@@ -830,6 +866,13 @@ export function PullRequestSection({
     // post-discard artifacts notice (a sibling of SplitResultView) can render.
     discardedArtifacts !== null;
 
+  if (paired && pairedReads === 'update')
+    return (
+      <ActivitySection icon={<GitPullRequestIcon />} title="Pull requests">
+        <PairedActivityUpdateNotice projectId={projectId} />
+      </ActivitySection>
+    );
+
   if (!isCreating && !creationProgressPresent && !prStatus && !hasSplitUi) {
     return <></>;
   }
@@ -841,166 +884,174 @@ export function PullRequestSection({
       subtitle={headerChrome.subtitle}
       collapsedIconColor={headerChrome.collapsedIconColor}
     >
-      <PullRequestSectionBody
-        extensionGap="item"
-        repos={bodyRepos}
-        isCreating={isCreating}
-        creationProgress={creationProgress}
-        framelessChecks={chrome === 'frameless'}
-        renderReviewNotice={(repo) =>
-          repo.status === null ? null : (
-            <PullRequestReviewApprovalNotice
-              runOwner={reviewApprovalRunOwner}
-              prUrl={repo.status.prUrl}
-              prState={repo.status.state}
-              brandName={brandText.appName}
-            />
-          )
+      {/* Another computer's repository and pull request stay out of session
+          replay (CAN-7778); the section's title and controls don't. */}
+      <div
+        className={
+          paired ? `contents ${POSTHOG_REPLAY_BLOCK_CLASS}` : 'contents'
         }
       >
-        {splitRefusal !== undefined && (
-          <Notice
-            intent="attention"
-            data-testid="split-pr-refusal"
-            onDismiss={() => clearSplitPlan(projectId, worktreeId)}
-            dismissLabel="Dismiss split refusal notice"
-            dismissTestId="split-pr-refusal-dismiss"
-          >
-            <Stack gap="tight">
-              <span className="whitespace-pre-wrap break-words">
-                {getSplitRefusalCopy(splitRefusal)}
-              </span>
-              {splitRefusal.issues !== undefined &&
-                splitRefusal.issues.length > 0 && (
-                  <ul
-                    data-testid="split-pr-refusal-issues"
-                    className="flex flex-col list-disc pl-4 gap-0.5"
-                  >
-                    {splitRefusal.issues
-                      .slice(0, SPLIT_PR_REFUSAL_ISSUES_DISPLAY_CAP)
-                      .map((issue, index) => (
+        <PullRequestSectionBody
+          extensionGap="item"
+          repos={bodyRepos}
+          isCreating={isCreating}
+          creationProgress={creationProgress}
+          framelessChecks={chrome === 'frameless'}
+          renderReviewNotice={(repo) =>
+            repo.status === null ? null : (
+              <PullRequestReviewApprovalNotice
+                runOwner={reviewApprovalRunOwner}
+                prUrl={repo.status.prUrl}
+                prState={repo.status.state}
+                brandName={brandText.appName}
+              />
+            )
+          }
+        >
+          {splitRefusal !== undefined && (
+            <Notice
+              intent="attention"
+              data-testid="split-pr-refusal"
+              onDismiss={() => clearSplitPlan(projectId, worktreeId)}
+              dismissLabel="Dismiss split refusal notice"
+              dismissTestId="split-pr-refusal-dismiss"
+            >
+              <Stack gap="tight">
+                <span className="whitespace-pre-wrap break-words">
+                  {getSplitRefusalCopy(splitRefusal)}
+                </span>
+                {splitRefusal.issues !== undefined &&
+                  splitRefusal.issues.length > 0 && (
+                    <ul
+                      data-testid="split-pr-refusal-issues"
+                      className="flex flex-col list-disc pl-4 gap-0.5"
+                    >
+                      {splitRefusal.issues
+                        .slice(0, SPLIT_PR_REFUSAL_ISSUES_DISPLAY_CAP)
+                        .map((issue, index) => (
+                          <li
+                            key={`${issue.code}-${issue.childIndex ?? ''}-${issue.file ?? ''}-${issue.hunkIndex ?? ''}-${index}`}
+                            className="whitespace-pre-wrap break-words"
+                          >
+                            {formatSplitPlanIssue(issue)}
+                          </li>
+                        ))}
+                      {splitRefusal.issues.length >
+                        SPLIT_PR_REFUSAL_ISSUES_DISPLAY_CAP && (
                         <li
-                          key={`${issue.code}-${issue.childIndex ?? ''}-${issue.file ?? ''}-${issue.hunkIndex ?? ''}-${index}`}
-                          className="whitespace-pre-wrap break-words"
+                          data-testid="split-pr-refusal-issues-more"
+                          className="fg-secondary"
                         >
-                          {formatSplitPlanIssue(issue)}
+                          +
+                          {splitRefusal.issues.length -
+                            SPLIT_PR_REFUSAL_ISSUES_DISPLAY_CAP}{' '}
+                          more
                         </li>
-                      ))}
-                    {splitRefusal.issues.length >
-                      SPLIT_PR_REFUSAL_ISSUES_DISPLAY_CAP && (
-                      <li
-                        data-testid="split-pr-refusal-issues-more"
-                        className="fg-secondary"
-                      >
-                        +
-                        {splitRefusal.issues.length -
-                          SPLIT_PR_REFUSAL_ISSUES_DISPLAY_CAP}{' '}
-                        more
-                      </li>
-                    )}
-                  </ul>
-                )}
-            </Stack>
-          </Notice>
-        )}
-        {splitExecuteFailure !== undefined && (
-          <SplitExecuteFailureNotice
-            failure={splitExecuteFailure}
-            onDiscard={handleDiscardSplit}
-            onDismiss={() => clearSplitExecuteFailure(projectId, worktreeId)}
-          />
-        )}
-        {isPlanningSplit && (
-          <div
-            data-testid="split-pr-planning"
-            className="flex items-center gap-2 text-xs fg-secondary"
-          >
-            <LoadingSpinner />
-            <span>Analyzing PR diff…</span>
-          </div>
-        )}
-        {showSplitProgress && (
-          <SplitProgressOverlay
-            view={splitProgressView}
-            isSplitting={isSplitting}
-            canRetry={splitPlan !== undefined}
-            canEditPlan={splitPlan !== undefined}
-            onCancel={() => void cancelSplitPr(projectId, worktreeId)}
-            onRetry={handleSplitRetry}
-            onEditPlan={handleEditPlan}
-            onDismiss={() => setSplitOverlayDismissed(true)}
-          />
-        )}
-        {showSplitResult && splitResult !== undefined && (
-          <SplitResultView
-            map={splitResult}
-            canResume={splitPlan !== undefined}
-            onResume={handleSplitRetry}
-            onPlanNewSplit={handlePlanSplit}
-            onDiscard={handleDiscardSplit}
-          />
-        )}
-        {/* Rendered as a SIBLING of SplitResultView, not nested inside it: a
+                      )}
+                    </ul>
+                  )}
+              </Stack>
+            </Notice>
+          )}
+          {splitExecuteFailure !== undefined && (
+            <SplitExecuteFailureNotice
+              failure={splitExecuteFailure}
+              onDiscard={handleDiscardSplit}
+              onDismiss={() => clearSplitExecuteFailure(projectId, worktreeId)}
+            />
+          )}
+          {isPlanningSplit && (
+            <div
+              data-testid="split-pr-planning"
+              className="flex items-center gap-2 text-xs fg-secondary"
+            >
+              <LoadingSpinner />
+              <span>Analyzing PR diff…</span>
+            </div>
+          )}
+          {showSplitProgress && (
+            <SplitProgressOverlay
+              view={splitProgressView}
+              isSplitting={isSplitting}
+              canRetry={splitPlan !== undefined}
+              canEditPlan={splitPlan !== undefined}
+              onCancel={() => void cancelSplitPr(projectId, worktreeId)}
+              onRetry={handleSplitRetry}
+              onEditPlan={handleEditPlan}
+              onDismiss={() => setSplitOverlayDismissed(true)}
+            />
+          )}
+          {showSplitResult && splitResult !== undefined && (
+            <SplitResultView
+              map={splitResult}
+              canResume={splitPlan !== undefined}
+              onResume={handleSplitRetry}
+              onPlanNewSplit={handlePlanSplit}
+              onDiscard={handleDiscardSplit}
+            />
+          )}
+          {/* Rendered as a SIBLING of SplitResultView, not nested inside it: a
             successful discard deletes `splitPrResults[key]` in the same store
             update, so `splitResult` (and thus SplitResultView) is gone by the
             time this notice should appear. Gate solely on `discardedArtifacts`. */}
-        {discardedArtifacts !== null && (
-          <SplitDiscardArtifacts artifacts={discardedArtifacts} />
-        )}
-        {showSplitButton && (
-          <div>
-            {splitBlocked ? (
-              <Tooltip
-                label="Split PR"
-                description={splitReadiness.blockers
-                  .map((blocker) => SPLIT_PR_BLOCKER_COPY[blocker])
-                  .join('\n')}
-              >
-                <Button size="compact" disabled data-testid="split-pr-button">
+          {discardedArtifacts !== null && (
+            <SplitDiscardArtifacts artifacts={discardedArtifacts} />
+          )}
+          {showSplitButton && (
+            <div>
+              {splitBlocked ? (
+                <Tooltip
+                  label="Split PR"
+                  description={splitReadiness.blockers
+                    .map((blocker) => SPLIT_PR_BLOCKER_COPY[blocker])
+                    .join('\n')}
+                >
+                  <Button size="compact" disabled data-testid="split-pr-button">
+                    <SplitPrIcon size="sm" />
+                    Split PR
+                    {splitLineCount !== undefined
+                      ? ` (${splitLineCount.toLocaleString()} changed lines)`
+                      : ''}
+                  </Button>
+                </Tooltip>
+              ) : (
+                <Button
+                  size="compact"
+                  onClick={() => openSplitPreflight(projectId, worktreeId)}
+                  data-testid="split-pr-button"
+                >
                   <SplitPrIcon size="sm" />
                   Split PR
                   {splitLineCount !== undefined
                     ? ` (${splitLineCount.toLocaleString()} changed lines)`
                     : ''}
                 </Button>
-              </Tooltip>
-            ) : (
-              <Button
-                size="compact"
-                onClick={() => openSplitPreflight(projectId, worktreeId)}
-                data-testid="split-pr-button"
-              >
-                <SplitPrIcon size="sm" />
-                Split PR
-                {splitLineCount !== undefined
-                  ? ` (${splitLineCount.toLocaleString()} changed lines)`
-                  : ''}
-              </Button>
-            )}
-          </div>
-        )}
-        {showFailureModal && splitExecuteFailure !== undefined && (
-          <SplitFailureModal
-            worktreeName={worktreeName}
-            failure={splitExecuteFailure}
-            canRecover={failureCanRecover}
-            onLeave={() => setFailureModalDismissed(true)}
-            onRetry={handleFailureModalRetry}
-            onEditPlan={handleFailureModalEditPlan}
-            onDiscard={handleDiscardSplit}
-            onPlanNew={handlePlanSplit}
-          />
-        )}
-        {showInterruptedModal && splitResult !== undefined && (
-          <SplitInterruptedModal
-            worktreeName={worktreeName}
-            childTotal={splitResult.children.length}
-            onResume={handleInterruptedResume}
-            onDiscard={handleDiscardSplit}
-            onDismiss={() => setInterruptedModalDismissed(true)}
-          />
-        )}
-      </PullRequestSectionBody>
+              )}
+            </div>
+          )}
+          {showFailureModal && splitExecuteFailure !== undefined && (
+            <SplitFailureModal
+              worktreeName={worktreeName}
+              failure={splitExecuteFailure}
+              canRecover={failureCanRecover}
+              onLeave={() => setFailureModalDismissed(true)}
+              onRetry={handleFailureModalRetry}
+              onEditPlan={handleFailureModalEditPlan}
+              onDiscard={handleDiscardSplit}
+              onPlanNew={handlePlanSplit}
+            />
+          )}
+          {showInterruptedModal && splitResult !== undefined && (
+            <SplitInterruptedModal
+              worktreeName={worktreeName}
+              childTotal={splitResult.children.length}
+              onResume={handleInterruptedResume}
+              onDiscard={handleDiscardSplit}
+              onDismiss={() => setInterruptedModalDismissed(true)}
+            />
+          )}
+        </PullRequestSectionBody>
+      </div>
     </ActivitySection>
   );
 }

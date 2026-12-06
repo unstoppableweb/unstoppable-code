@@ -5959,6 +5959,11 @@ export const useProjectsStore = create<ProjectsState>((set, get) => {
         } catch (error) {
           if (archiveSnapshot) {
             rollbackArchiveUiRemoval(archiveSnapshot, get, set);
+            // A refusal for a changed branch recorded git's branch while the
+            // row was hidden, so its branch event was dropped and the restored
+            // row shows the old one. Reload so confirming again names it.
+            if (options?.expectedBranchName)
+              void get().loadProjects({ silent: true });
           }
           archivedContainersStore.clearPendingContainer(projectId, worktreeId);
           // Every desktop worktree removal funnels here or through
@@ -6083,6 +6088,9 @@ export const useProjectsStore = create<ProjectsState>((set, get) => {
         } catch (error) {
           if (archiveSnapshot) {
             rollbackArchiveUiRemoval(archiveSnapshot, get, set);
+            // As in archiveWorktree: pick up the branch a refusal recorded.
+            if (options?.expectedBranchName)
+              void get().loadProjects({ silent: true });
           }
           offerLifecycleJournalQuarantine(error);
           throw error;

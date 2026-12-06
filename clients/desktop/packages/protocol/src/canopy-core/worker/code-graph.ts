@@ -623,6 +623,32 @@ export type WorkerCodeGraphBuildQueueEventsItem = z.output<
   typeof WorkerCodeGraphBuildQueueEventsItemSchema
 >;
 
+/*
+ * `worker.codeGraph.events` (CAN-9073): a worktree graph's build status on
+ * this host. The stream opens with one item per worktree building now, then
+ * sends each change; nothing is replayed, and a cursor only continues
+ * numbering.
+ */
+export const WORKER_CODE_GRAPH_BUILD_STATUSES = ['building', 'idle'] as const;
+export const WorkerCodeGraphEventsParamsSchema = z.strictObject({
+  cursor: CanopyStreamCursorSchema.nullable().optional(),
+});
+export const WorkerCodeGraphEventsOpenResultSchema = z.strictObject({
+  subscriptionId: id,
+  acceptedCursor: CanopyStreamCursorSchema.nullable(),
+});
+export const WorkerCodeGraphEventsItemSchema = z.strictObject({
+  workspaceId: id,
+  worktreeId: id,
+  status: z.enum(WORKER_CODE_GRAPH_BUILD_STATUSES),
+});
+export const WorkerCodeGraphEventsEndSchema = CanopyStreamEndSchema.extend({
+  error: WorkerCodeGraphBuildQueueQueryErrorSchema.nullable(),
+});
+export type WorkerCodeGraphEventsItem = z.output<
+  typeof WorkerCodeGraphEventsItemSchema
+>;
+
 /** Composed only where served: the core daemon (CAN-5628). */
 export const WORKER_CODE_GRAPH_STREAM_DEFINITIONS = defineCanopyStreamRegistry(
   'worker',
@@ -638,6 +664,19 @@ export const WORKER_CODE_GRAPH_STREAM_DEFINITIONS = defineCanopyStreamRegistry(
       openResult: WorkerCodeGraphBuildQueueEventsOpenResultSchema,
       item: WorkerCodeGraphBuildQueueEventsItemSchema,
       end: WorkerCodeGraphBuildQueueEventsEndSchema,
+      error: WorkerCodeGraphBuildQueueQueryErrorSchema,
+    }),
+    'worker.codeGraph.events': defineCanopyStream({
+      plane: 'worker',
+      domain: 'codeGraph',
+      version: 1,
+      placement: 'target-selectable',
+      idempotency: 'inherent',
+      requiredGrants: [WORKER_CODE_GRAPH_GRANTS.read],
+      params: WorkerCodeGraphEventsParamsSchema,
+      openResult: WorkerCodeGraphEventsOpenResultSchema,
+      item: WorkerCodeGraphEventsItemSchema,
+      end: WorkerCodeGraphEventsEndSchema,
       error: WorkerCodeGraphBuildQueueQueryErrorSchema,
     }),
   },

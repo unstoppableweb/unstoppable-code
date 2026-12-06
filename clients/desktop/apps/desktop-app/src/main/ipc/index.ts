@@ -124,6 +124,7 @@ import {
   scheduleSpeechModelLaunchPrefetch,
 } from './voice-speech-model';
 import { registerTerminalHandlers } from './terminal';
+import { registerTerminalTaskHandlers } from './terminal-task';
 import { registerPanelLayoutHandlers } from './panel-layout';
 import { panelLayoutModePersistenceStore } from '../panels/layout-mode-persistence';
 import { registerCodexLoginHandlers } from './codex-login';
@@ -468,6 +469,7 @@ export function registerAllIpcHandlers(
     canopyRuntime.resolveCaller,
   );
   registerTerminalHandlers(accessors);
+  registerTerminalTaskHandlers(canopyRuntime);
   registerPanelLayoutHandlers(panelLayoutModePersistenceStore);
   setBrowserService(
     registerBrowserHandlers(

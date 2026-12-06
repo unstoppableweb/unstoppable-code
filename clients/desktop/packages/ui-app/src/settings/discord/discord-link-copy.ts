@@ -10,7 +10,7 @@ import type {
 
 export const DISCORD_CARD_TITLE = 'Discord';
 
-/** Discord's Not connected row. */
+/** Discord's Available row. */
 export const DISCORD_CONNECT_ROW_TEXT =
   'Mention the bot or use /ask in a server or DM';
 

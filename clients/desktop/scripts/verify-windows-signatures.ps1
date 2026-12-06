@@ -3,14 +3,28 @@ param(
   [string]$PublisherName,
 
   [Parameter(Mandatory = $true)]
-  [string[]]$Paths
+  [string[]]$Paths,
+
+  [switch]$LiteralPaths
 )
 
 $ErrorActionPreference = 'Stop'
 $supportedExtensions = @('.exe', '.dll', '.node')
 $filesByPath = @{}
+if ($LiteralPaths) {
+  $filesByPath = [hashtable]::new([System.StringComparer]::Ordinal)
+}
 
 foreach ($inputPath in $Paths) {
+  if ($LiteralPaths) {
+    $file = Get-Item -LiteralPath $inputPath -Force
+    if ($file -isnot [System.IO.FileInfo] -or $supportedExtensions -notcontains $file.Extension) {
+      throw "Signature verification requires a Windows PE file: $inputPath"
+    }
+    $filesByPath[$file.FullName] = $file
+    continue
+  }
+
   $items = @(Get-Item -Path $inputPath -ErrorAction SilentlyContinue)
   if ($items.Count -eq 0) {
     throw "Signature verification path did not match anything: $inputPath"

@@ -1,3 +1,5 @@
+import { WORKER_GIT_FACT_QUERY_DEFINITIONS } from '@canopy/protocol/canopy-core';
+import { createWorkerGitFactsHandlers } from '@canopy/core-runtime/node/git';
 import { WORKER_GIT_WORKTREE_WRITE_INSTRUCTION_DEFINITIONS } from '@canopy/protocol/canopy-core';
 import { createWorkerGitWorktreeWriteHandlers } from '@canopy/core-runtime/node/git';
 import {
@@ -357,6 +359,7 @@ export function createDaemonFilesystemModule({
 
 /** Every `worker.git.*` query the daemon declares. */
 export const DAEMON_GIT_QUERY_DEFINITIONS = {
+  ...WORKER_GIT_FACT_QUERY_DEFINITIONS,
   ...WORKER_GIT_QUERY_DEFINITIONS,
   ...WORKER_GIT_EXECUTABLE_QUERY_DEFINITIONS,
   ...WORKER_GIT_REMOTE_QUERY_DEFINITIONS,
@@ -400,6 +403,7 @@ export function createDaemonGitModule(
       ...NONE,
       queries: {
         ...createWorkerGitBranchListHandlers(hosts.branchList),
+        ...createWorkerGitFactsHandlers(hosts.facts),
         ...createWorkerGitExecutableHandlers(hosts.executable),
         ...createWorkerGitRemoteHandlers(hosts.remote),
         ...createWorkerGitWorktreeHealthHandlers(hosts.worktreeHealth),
@@ -540,6 +544,11 @@ interface DaemonCoreOptions {
    * bundled or split; the writes stay with Electron main.
    */
   readonly annotationReads?: RuntimeModule;
+  /**
+   * `core.archive.container.list` over the data root (CAN-4098), bundled or
+   * split; Electron main keeps every archive write.
+   */
+  readonly archiveReads?: RuntimeModule;
   readonly identity: CanopyRuntimeIdentity;
   /** Extra core services; tests use one to drive health-change events. */
   readonly services?: readonly RuntimeService[];
@@ -616,6 +625,15 @@ export interface CanopyDaemonGraphOptions extends DaemonCoreOptions {
    * only; production composes none.
    */
   readonly preferences?: readonly RuntimeModule[];
+  /**
+   * The agent host (CAN-6995 S6c), only where the ownership rows hand the
+   * daemon every agent namespace. The bundled composition only; production
+   * composes none.
+   */
+  readonly agentHost?: {
+    readonly service: RuntimeService;
+    readonly modules: readonly RuntimeModule[];
+  };
 }
 
 function authorityOf({ authorityId }: CanopyRuntimeIdentity): string {
@@ -643,6 +661,7 @@ function coreModules(options: DaemonCoreOptions): RuntimeModule[] {
     ...(options.planReads ? [options.planReads] : []),
     ...(options.workspaceInstructions ? [options.workspaceInstructions] : []),
     ...(options.annotationReads ? [options.annotationReads] : []),
+    ...(options.archiveReads ? [options.archiveReads] : []),
   ];
 }
 
@@ -680,6 +699,18 @@ export async function createCanopyDaemonGraph(
       ...(options.operations ? [options.operations] : []),
       ...(options.pipelineDefinitions ? [options.pipelineDefinitions] : []),
       ...(options.preferences ?? []),
+      ...(options.agentHost
+        ? [
+            {
+              name: 'core.daemon.agent-host',
+              plane: 'core' as const,
+              services: [options.agentHost.service],
+              definitions: NONE,
+              handlers: NONE,
+            },
+            ...options.agentHost.modules,
+          ]
+        : []),
       ...coreModules(options),
     ],
     daemonEpoch: options.daemonEpoch,

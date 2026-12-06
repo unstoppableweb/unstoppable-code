@@ -31,6 +31,7 @@ import type {
 } from '@canopy/desktop-shared/types';
 import type { WorkerGitExecutableIssue } from '@canopy/protocol/canopy-core';
 import { readPreferencesFile, writePreferencesFile } from './preferences-store';
+import { readSavedGitExecutablePath } from './saved-git-executable-path';
 import { isErrnoException } from './type-guards';
 
 const VALIDATION_TIMEOUT_MS = 5_000;
@@ -1017,7 +1018,7 @@ export async function getResolvedGitExecutableForSpawn(
   if (published && isLinuxGitSupported()) {
     // The saved choice outranks whatever an environment publishes, including
     // this module's own earlier publication inherited through a copy.
-    const saved = await getCachedGitExecutablePath();
+    const saved = await readSavedGitExecutablePath(getCachedGitExecutablePath);
     if (saved && saved !== published) published = undefined;
   }
   if (env !== process.env && published) {

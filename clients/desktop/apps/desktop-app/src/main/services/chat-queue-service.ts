@@ -89,6 +89,7 @@ import {
 import { getInheritedPluginDefaultsRevision } from '../plugins/plugin-defaults-revision';
 import { isTurnAuthPreflightRefusal } from '../lib/auth-preflight-error';
 import { isModelGatewayRefusal } from '../lib/model-gateway-refusal';
+import { isBackgroundServiceNotRunning } from '../agent-runs/background-service-refusal';
 import { beginChatTurnPreparation } from '../lib/chat-turn-cancel';
 import { logMainProcessWarn } from '../lib/main-process-logging';
 import { sendToWindow } from '../lib/window-send';
@@ -7703,10 +7704,13 @@ export class ChatQueueService {
       // parked with no retry loop; nothing re-drains it on its own, so it waits
       // for the user to edit or remove it, and later rows wait behind it.
       const refusedByGateway = isModelGatewayRefusal(error);
+      // CAN-6986: no background service admitted the turn; it waits the same way.
+      const refusedByBackgroundService = isBackgroundServiceNotRunning(error);
       waitsForExternalRetryTrigger =
         refusedByAuthPreflight ||
         refusedByGateway ||
         autoModelApplyFailed ||
+        refusedByBackgroundService ||
         refusedByBackgroundWork;
       // Stop cancelled this send before it reached the provider (CAN-8630).
       if (
@@ -7980,13 +7984,21 @@ export class ChatQueueService {
     entry: ChatQueueEntry,
     mutation?: ChatQueuePersistenceMutation,
   ): Promise<void> {
-    if (await this.persistRestoredQueueUntilDurable(target, entry, mutation))
-      return;
-    if (
-      this.entries.get(chatQueueKey(target)) === entry &&
-      entry.frozenForDeletion === true
-    )
-      (entry.pausedStopSaves ??= []).push({ target, mutation });
+    while (
+      !(await this.persistRestoredQueueUntilDurable(target, entry, mutation))
+    ) {
+      if (
+        this.entries.get(chatQueueKey(target)) !== entry ||
+        entry.discardedForDeletion === true
+      )
+        return;
+      if (entry.frozenForDeletion === true) {
+        (entry.pausedStopSaves ??= []).push({ target, mutation });
+        return;
+      }
+      // A rollback ran between the save giving up and here, so nothing kept
+      // it for that rollback: save again now (CAN-9164).
+    }
   }
 
   private async persistRestoredQueueUntilDurable(

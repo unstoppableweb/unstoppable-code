@@ -12,13 +12,17 @@ import { WorkspaceConfigUnreadableError } from '@canopy/core-runtime/node/w5/fil
 // The record port runs through the unreachable guard, as the production
 // lease's does; the daemon side is the core-runtime authority served through
 // the daemon control-stream code.
+import { createHash, randomUUID } from 'node:crypto';
 import {
+  lstatSync,
   mkdirSync,
+  readdirSync,
   readFileSync,
   realpathSync,
   rmSync,
   writeFileSync,
 } from 'node:fs';
+import fsPromises from 'node:fs/promises';
 import { join } from 'node:path';
 import type * as WorkerThreads from 'node:worker_threads';
 import type * as CoreStorage from '@canopy/core-runtime/storage';
@@ -89,6 +93,21 @@ import {
 } from '../w5-daemon-record-store';
 import { nodeW5FileStore } from '../w5-file-store';
 import { __resetSidebarItemsStateForTests } from '../sidebar-items';
+import {
+  getW5DestructiveLifecycleDir,
+  getW5QuarantinedLifecycleDir,
+} from '../paths';
+import {
+  inspectSetAsideRecordFolders,
+  lifecycleJournalSlotName,
+  SET_ASIDE_RECORD_FILE,
+  withExclusiveLifecycleJournalAccess,
+  type SetAsideRecord,
+} from '../w5-destructive-recovery';
+import {
+  createSetAsideRecordFolder,
+  moveReadableLifecycleJournalFileIntoRecord,
+} from '../w5-lifecycle-journal-quarantine';
 import {
   getWorkspaceWorktreeCreatedAt,
   isWorkspaceWorktreeCurrent,
@@ -547,3 +566,165 @@ it.each(['recovery', 'client', 'response'] as const)(
     }
   },
 );
+
+describe('CAN-9200 quarantine writes at every crash point', () => {
+  it('at every crash point a set-aside final name holds nothing, its empty reservation or the whole bytes', async () => {
+    const operationId = randomUUID();
+    const journal = getW5DestructiveLifecycleDir();
+    mkdirSync(journal, { recursive: true });
+    const journalCopy = (state: 'recovery-required' | 'completed'): string =>
+      `${JSON.stringify({
+        version: 1,
+        operationId,
+        operation: 'worktree-delete',
+        workspaceId: 'a',
+        worktreeId: oneId,
+        directoryIdentity: null,
+        state,
+        steps: [],
+        ownedPaths: [],
+      })}\n`;
+    // The slot copy and a history copy of one operation, as Set aside moves them.
+    const copies = new Map([
+      [lifecycleJournalSlotName('a', oneId), journalCopy('recovery-required')],
+      [`${operationId}.json`, journalCopy('completed')],
+    ]);
+    for (const [name, contents] of copies)
+      writeFileSync(join(journal, name), contents);
+    const sha256 = (text: string): string =>
+      createHash('sha256').update(text).digest('hex');
+    const record: SetAsideRecord = {
+      version: 1,
+      operationId,
+      workspaceId: 'a',
+      worktreeId: oneId,
+      revision: sha256([...copies.values()].join('')),
+      copies: [...copies].map(([name, contents]) => ({
+        name,
+        sha256: sha256(contents),
+        size: Buffer.byteLength(contents),
+      })),
+    };
+    const quarantine = getW5QuarantinedLifecycleDir();
+    type Seen = {
+      step: string;
+      finals: Map<string, { bytes: Buffer; nlink: number }>;
+      unreadable: string[];
+    };
+    const seen: Seen[] = [];
+    // What a crash right now would leave: every final (not dot) name in the
+    // quarantine, and what the record reader makes of it.
+    const capture = async (step: string): Promise<void> => {
+      const finals: Seen['finals'] = new Map();
+      for (const folder of readdirSync(quarantine)) {
+        if (folder.startsWith('.')) continue;
+        for (const entry of readdirSync(join(quarantine, folder))) {
+          const path = join(quarantine, folder, entry);
+          finals.set(`${folder}/${entry}`, {
+            bytes: readFileSync(path),
+            nlink: lstatSync(path).nlink,
+          });
+        }
+      }
+      const { unreadable } = await inspectSetAsideRecordFolders('a', oneId);
+      seen.push({ step, finals, unreadable });
+    };
+    const inQuarantine = (path: unknown): path is string =>
+      typeof path === 'string' && path.startsWith(`${quarantine}/`);
+    const writeFile = fsPromises.writeFile;
+    const appendFile = fsPromises.appendFile;
+    const renameFile = fsPromises.rename;
+    // A non-empty write lands in two halves, with a crash point between.
+    const writeSpy = jest
+      .spyOn(fsPromises, 'writeFile')
+      .mockImplementation(async (path, data, options) => {
+        const bytes =
+          typeof data === 'string'
+            ? Buffer.from(data)
+            : Buffer.isBuffer(data)
+              ? data
+              : null;
+        if (!inQuarantine(path) || bytes === null)
+          return writeFile(path, data, options);
+        const half = Math.floor(bytes.length / 2);
+        await writeFile(path, bytes.subarray(0, half), options);
+        await capture(`half of ${path}`);
+        if (half < bytes.length) await appendFile(path, bytes.subarray(half));
+        await capture(`after ${path}`);
+      });
+    const renameSpy = jest
+      .spyOn(fsPromises, 'rename')
+      .mockImplementation(async (source, destination) => {
+        if (!inQuarantine(destination)) return renameFile(source, destination);
+        await capture(`before rename to ${destination}`);
+        await renameFile(source, destination);
+        await capture(`after rename to ${destination}`);
+      });
+    let outcome: unknown;
+    try {
+      outcome = await withExclusiveLifecycleJournalAccess(async () => {
+        const folderName = await createSetAsideRecordFolder(record, {
+          renamed: false,
+        });
+        const moved: string[] = [];
+        for (const [name, contents] of copies)
+          moved.push(
+            await moveReadableLifecycleJournalFileIntoRecord(
+              folderName,
+              name,
+              Buffer.from(contents),
+              { renamed: false },
+            ),
+          );
+        return moved;
+      }).catch((error: unknown) => error);
+    } finally {
+      writeSpy.mockRestore();
+      renameSpy.mockRestore();
+    }
+    const [folder] = readdirSync(quarantine).filter((entry) =>
+      entry.startsWith('set-aside-'),
+    );
+    if (!folder) throw new Error('No record folder');
+    const written = readFileSync(
+      join(quarantine, folder, SET_ASIDE_RECORD_FILE),
+    );
+    const partial: string[] = [];
+    for (const { step, finals, unreadable } of seen) {
+      if (unreadable.length) partial.push(`${step}: unreadable record`);
+      for (const [finalName, { bytes, nlink }] of finals) {
+        const [, entry = ''] = finalName.split('/');
+        const whole =
+          entry === SET_ASIDE_RECORD_FILE
+            ? written
+            : Buffer.from(copies.get(entry) ?? '');
+        const reserved = bytes.length === 0 && nlink === 1;
+        if (!reserved && !bytes.equals(whole))
+          partial.push(`${step}: ${finalName} holds other bytes`);
+      }
+    }
+    expect(partial).toEqual([]);
+    expect(outcome).toEqual(
+      [...copies.keys()].map((name) => `${folder}/${name}`),
+    );
+    // Both writes were caught mid-way: the record half written in staging, and
+    // each copy's empty reservation before its rename.
+    expect(
+      seen.some(({ step }) =>
+        step.startsWith(`half of ${quarantine}/.set-aside-staging-`),
+      ),
+    ).toBe(true);
+    for (const [name, contents] of copies) {
+      expect(
+        seen.some(
+          ({ step, finals }) =>
+            step.startsWith('before rename') &&
+            finals.get(`${folder}/${name}`)?.bytes.length === 0,
+        ),
+      ).toBe(true);
+      expect(readFileSync(join(quarantine, folder, name), 'utf8')).toBe(
+        contents,
+      );
+    }
+  });
+});

@@ -106,15 +106,18 @@ export function announcedPairedComputerScopeOptions(
 /**
  * The Activity sections a task on another computer shows (CAN-7777): its
  * agent tasks, from its chats' transcripts; its background processes, whose
- * live status that computer serves under `activityReads`; and its summary,
- * read-only, served the same way (an older computer shows both as needing an
- * update). Every other section reads this computer's checkout, projects or
- * settings, so it stays off until a capability serves it from that computer.
+ * live status that computer serves under `activityReads`; its summary,
+ * read-only, served the same way; and its pull request, read-only, served
+ * under `pullRequestReads` (CAN-7778). An older computer shows each as
+ * needing an update. Every other section reads this computer's checkout,
+ * projects or settings, so it stays off until a capability serves it from
+ * that computer.
  */
 const PAIRED_ACTIVITY_SECTION_IDS: readonly string[] = [
   'summary',
   'todo',
   'background-processes',
+  'pull-request',
 ];
 
 /**

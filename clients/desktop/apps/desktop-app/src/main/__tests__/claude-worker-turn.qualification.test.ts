@@ -349,6 +349,9 @@ import { chatTurnOutcomeOf } from '../agent-runs/turn-runs';
 import { interruptClaudeSessionForStop } from '../agents/claude-session';
 import { isRootTerminalChatEventData } from '../lib/chat-turn-audit';
 import { windowAgentInterfacePort } from '../agents/agent-interface-port';
+import { sendToWindow } from '../lib/window-send';
+import { IPC_CHANNELS } from '@canopy/desktop-shared/types';
+import type { AgentDelegationTranscript } from '@canopy/protocol/delegation';
 
 const TURN: AgentWorkerContext = { kind: 'turn', runId: 'turn-1' };
 const CHAIN_UUID = '11111111-2222-4333-8444-555555555555';
@@ -1578,5 +1581,55 @@ describe('ollama sessions on the local worker', () => {
     } finally {
       await session.destroy();
     }
+  });
+});
+
+describe('CAN-9134 delegate detached update on the agent interface port', () => {
+  it('sends a delegate detached update on chat:event with the payload the delegation service sent itself', () => {
+    const send = jest.mocked(sendToWindow);
+    send.mockClear();
+    const port = windowAgentInterfacePort(() => null);
+    const target = {
+      projectId: 'ws',
+      worktreeId: 'wt',
+      chatId: 'chat',
+      surface: 'worktree-chat',
+    };
+    const delegation: AgentDelegationTranscript = {
+      delegationId: 'd-1',
+      runGeneration: 1,
+      sequence: 4,
+      createdAt: 1,
+      parentHarnessId: 'claude',
+      parentTurnId: 'user-1',
+      parentToolCallId: 'call-1',
+      task: { description: 'count', prompt: 'go', executionMode: 'background' },
+      snapshot: {
+        delegationId: 'd-1',
+        status: 'running',
+        outputTruncated: false,
+      },
+      transcript: [],
+    };
+    const detached = {
+      type: 'canopy_delegation',
+      delegation,
+      canopy_turn_user_message_id: delegation.parentTurnId,
+    };
+    port.publishDelegationDetached(target, detached);
+    expect(
+      send.mock.calls.map(([window, channel]) => [window, channel]),
+    ).toEqual([[null, IPC_CHANNELS.chatEvent]]);
+    expect(
+      send.mock.calls.map(([, , payload]) => JSON.stringify(payload)),
+    ).toEqual([
+      JSON.stringify({
+        projectId: 'ws',
+        worktreeId: 'wt',
+        chatId: 'chat',
+        data: detached,
+      }),
+    ]);
+    expect(send.mock.calls[0]?.[2]).not.toHaveProperty('surface');
   });
 });

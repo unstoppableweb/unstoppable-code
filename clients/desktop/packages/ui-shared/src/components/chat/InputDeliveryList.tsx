@@ -66,6 +66,29 @@ export class InputDeliveryRefusal extends Error {
     super(message);
   }
 }
+
+/**
+ * Rethrows a computer's refusal of a delivery action, typed by its code,
+ * for a surface that receives it untyped (web Remote Control, CAN-8921), as
+ * the desktop's paired adapter types it (CAN-8838). A stale refusal moves
+ * the editor's base. A call that computer never answered (it timed out, or
+ * its outcome is unknown, as after a dropped connection) is unconfirmed: it
+ * may have run there, so the row decides. Anything else is rethrown as it
+ * came.
+ */
+export function rethrowInputDeliveryRefusal(error: unknown): never {
+  if (!(error instanceof Error) || error instanceof InputDeliveryRefusal)
+    throw error;
+  const code = 'code' in error ? error.code : undefined;
+  if (code === 'external.message_changed')
+    throw new InputDeliveryRefusal(error.message, 'stale');
+  if (code === 'timeout' || ('outcome' in error && error.outcome === 'unknown'))
+    throw new InputDeliveryRefusal(
+      "That computer didn't confirm the change. Review the message's status.",
+      'unconfirmed',
+    );
+  throw error;
+}
 // An Edit that settles without opening the row (one that timed out resolves
 // too) stops waiting for it after this long.
 const EDIT_CLAIM_TIMEOUT_MS = 5_000;
@@ -246,6 +269,8 @@ const InputDeliveryRow = memo(function InputDeliveryRow({
     if (row.state !== 'editing' || !localDraft.current) {
       setEdit({ text: row.draft ?? row.text, base: row.revision });
       localDraft.current = false;
+      // The adopted draft is the base now: typing on it autosaves again.
+      staleHold.current = false;
     } else if (
       // This surface's own draft, shown back (CAN-8815): typed text goes on
       // from it. A draft saved elsewhere never moves the base.
@@ -345,10 +370,16 @@ const InputDeliveryRow = memo(function InputDeliveryRow({
       if (
         (action === 'save' || action === 'close-editor') &&
         failure instanceof InputDeliveryRefusal &&
-        failure.reason === 'stale'
+        failure.reason === 'stale' &&
+        // An untouched editor that adopted a newer draft meanwhile already
+        // shows the change; holding it would stop its autosave.
+        (localDraft.current || currentAction.current.row.revision <= edit.base)
       ) {
         const latest = currentAction.current.row.revision;
         staleHold.current = editTokens;
+        // Only to the newest row seen now: a row that arrives later can't be
+        // told from a draft saved after the refusal, so it never moves the
+        // base, and a retry then is refused once more (CAN-8921).
         setEdit((current) =>
           latest > current.base ? { ...current, base: latest } : current,
         );

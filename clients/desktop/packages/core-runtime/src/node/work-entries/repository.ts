@@ -2,6 +2,7 @@ import {
   workEntryProjectDeletedError,
   workEntryRegistryRevision,
   WorkEntryRegistryRevisionConflictError,
+  WorkEntryReorderMismatchError,
   WorkEntryRowIncarnationConflictError,
   type WorkEntryRegistryFile,
   type WorkEntryRegistryRow,
@@ -20,6 +21,11 @@ export interface WorkEntryRegistryWriteOptions {
   newItemId?: string;
   assertCanCommit?: () => void;
   afterWrite?: () => Promise<void>;
+  /**
+   * Runs once the new registry file is in place, before group effects, with
+   * the rows it holds after reconciliation.
+   */
+  onInstalled?: (rows: readonly WorkEntryRegistryRow[]) => void;
 }
 
 export interface WorkEntryRegistryReconciliation<Row> {
@@ -98,6 +104,11 @@ export interface WorkEntryRevisionGuard {
   expectedRevision?: string;
 }
 
+/** A reorder's outcome: the installed rows' revision, or no registry. */
+export type WorkEntryReorderOutcome =
+  | { written: true; revision: string }
+  | { written: false; revision: null };
+
 export interface WorkEntryRepository<Row extends WorkEntryRegistryRow> {
   readStrict(workspaceId: string): Promise<WorkEntryRegistryFile<Row>>;
   readIfPresent(
@@ -123,6 +134,19 @@ export interface WorkEntryRepository<Row extends WorkEntryRegistryRow> {
     entryIds: readonly string[],
     options?: WorkEntryRevisionGuard & { ifPresent?: boolean },
   ): Promise<boolean>;
+  /**
+   * `reorder`, answering the revision of the rows it installed, read in the
+   * same queue slot, so it describes the reconciler's order. `onInstalled`
+   * runs once the new file is in place.
+   */
+  reorderWithRevision(
+    workspaceId: string,
+    entryIds: readonly string[],
+    options?: WorkEntryRevisionGuard & {
+      ifPresent?: boolean;
+      onInstalled?: () => void;
+    },
+  ): Promise<WorkEntryReorderOutcome>;
   /** Appends rows whose ids are new; true when any was appended. */
   appendRows(workspaceId: string, rows: readonly Row[]): Promise<boolean>;
   /**
@@ -196,6 +220,7 @@ export function createWorkEntryRepository<Row extends WorkEntryRegistryRow>(
     serialize: () => string | Uint8Array,
     reconciliation: WorkEntryRegistryReconciliation<Row> | undefined,
     assertCanCommit: (() => void) | undefined,
+    onInstalled?: () => void,
   ): Promise<void> {
     const path = ports.registryPath(workspaceId);
     const tempPath = io.tempPath(path);
@@ -214,6 +239,7 @@ export function createWorkEntryRepository<Row extends WorkEntryRegistryRow>(
       assertCanInstall();
       await io.rename(tempPath, path, { beforeRetry: assertCanInstall });
       installed = true;
+      onInstalled?.();
       assertAdmitted(workspaceId);
     } catch (error) {
       if (prepared && reconciliation?.rollback) {
@@ -248,11 +274,13 @@ export function createWorkEntryRepository<Row extends WorkEntryRegistryRow>(
     const file = reconciliation
       ? { ...data, entries: reconciliation.rows }
       : data;
+    const onInstalled = options?.onInstalled;
     await install(
       workspaceId,
       () => codec.serialize(file),
       reconciliation,
       options?.assertCanCommit,
+      onInstalled && ((): void => onInstalled(file.entries)),
     );
     try {
       await reconciliation?.afterWrite?.();
@@ -329,6 +357,48 @@ export function createWorkEntryRepository<Row extends WorkEntryRegistryRow>(
     return next;
   }
 
+  async function reorderInSlot(
+    tx: WorkEntryRegistryTransaction<Row>,
+    workspaceId: string,
+    entryIds: readonly string[],
+    options: { ifPresent?: boolean; onInstalled?: () => void } | undefined,
+  ): Promise<WorkEntryReorderOutcome> {
+    if (
+      options?.ifPresent &&
+      !(await io.exists(ports.registryPath(workspaceId)))
+    )
+      return { written: false, revision: null };
+    const file = await tx.read();
+    const entriesById = new Map(file.entries.map((entry) => [entry.id, entry]));
+    if (
+      entryIds.length !== file.entries.length ||
+      new Set(entryIds).size !== entryIds.length ||
+      entryIds.some((entryId) => !entriesById.has(entryId))
+    ) {
+      throw new WorkEntryReorderMismatchError();
+    }
+    // The revision comes from the rows the reconciler installed, so a read
+    // that fails after the install can't reject a saved reorder.
+    const installed: { revision?: string } = {};
+    await tx.write(
+      {
+        ...file,
+        entries: entryIds.flatMap((entryId) => entriesById.get(entryId) ?? []),
+      },
+      {
+        onInstalled: (rows) => {
+          installed.revision = workEntryRegistryRevision(rows);
+          options?.onInstalled?.();
+        },
+      },
+    );
+    if (installed.revision === undefined)
+      throw new Error(
+        'The work entry registry write finished without installing.',
+      );
+    return { written: true, revision: installed.revision };
+  }
+
   return {
     readStrict,
     readIfPresent,
@@ -345,31 +415,14 @@ export function createWorkEntryRepository<Row extends WorkEntryRegistryRow>(
     reorder: (workspaceId, entryIds, options) =>
       transact(
         workspaceId,
-        async (tx) => {
-          if (
-            options?.ifPresent &&
-            !(await io.exists(ports.registryPath(workspaceId)))
-          )
-            return false;
-          const file = await tx.read();
-          const entriesById = new Map(
-            file.entries.map((entry) => [entry.id, entry]),
-          );
-          if (
-            entryIds.length !== file.entries.length ||
-            new Set(entryIds).size !== entryIds.length ||
-            entryIds.some((entryId) => !entriesById.has(entryId))
-          ) {
-            throw new Error('Work entry reorder does not match entries');
-          }
-          await tx.write({
-            ...file,
-            entries: entryIds.flatMap(
-              (entryId) => entriesById.get(entryId) ?? [],
-            ),
-          });
-          return true;
-        },
+        async (tx) =>
+          (await reorderInSlot(tx, workspaceId, entryIds, options)).written,
+        options,
+      ),
+    reorderWithRevision: (workspaceId, entryIds, options) =>
+      transact(
+        workspaceId,
+        (tx) => reorderInSlot(tx, workspaceId, entryIds, options),
         options,
       ),
     appendRows: (workspaceId, rows) =>

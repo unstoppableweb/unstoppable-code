@@ -14,10 +14,10 @@ import { GitHubCloudSettings } from './GitHubCloudSettings';
 /**
  * `/account/integrations` (Connections): the apps a person messages their
  * computer from, then the accounts agents use. Messaging apps (CAN-9004)
- * lists each offered channel in two lists, Connected then Not connected;
- * Accounts holds GitHub for cloud work, driven by the single page-level
- * connection controller, which also handles a GitHub callback that landed
- * on this page (`github_cloud=...`).
+ * lists each offered channel under one heading, in two lists: Connected
+ * then Available. Accounts holds GitHub for cloud work, driven by the
+ * single page-level connection controller, which also handles a GitHub
+ * callback that landed on this page (`github_cloud=...`).
  *
  * Each section shows only where it is offered. The page data's flags are
  * optional for version skew: a missing `githubCloud` means on (the page had

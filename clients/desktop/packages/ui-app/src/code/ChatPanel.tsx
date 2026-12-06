@@ -43,7 +43,10 @@ import {
   splitSubagentReference,
   SubagentReferenceChip,
 } from '@canopy/ui-shared';
-import { InputDeliveryList } from '@canopy/ui-shared';
+import {
+  InputDeliveryList,
+  rethrowInputDeliveryRefusal,
+} from '@canopy/ui-shared';
 import {
   ComposerTray,
   ComposerTrayProvider,
@@ -1103,16 +1106,18 @@ export function ChatPanel({
                 ?.focus();
             }}
             onAction={(row, action, text) =>
-              client.command('chat.inputDelivery', {
-                ...queueTarget,
-                rowId: row.id,
-                rowRevision: row.revision,
-                action,
-                ...(text !== undefined ? { text } : {}),
-                ...(row.editToken !== undefined
-                  ? { editToken: row.editToken }
-                  : {}),
-              })
+              client
+                .command('chat.inputDelivery', {
+                  ...queueTarget,
+                  rowId: row.id,
+                  rowRevision: row.revision,
+                  action,
+                  ...(text !== undefined ? { text } : {}),
+                  ...(row.editToken !== undefined
+                    ? { editToken: row.editToken }
+                    : {}),
+                })
+                .catch(rethrowInputDeliveryRefusal)
             }
           />
         )}

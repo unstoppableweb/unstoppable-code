@@ -242,6 +242,478 @@ interface Case {
   readonly writes?: boolean;
 }
 
+import type * as ArchiveListArchiveIoEngine from '../../archive/archive-io-engine';
+import type * as ArchiveListCoreArchiveAdapter from '../core-archive-adapter';
+import type * as ArchiveListArchivedContainers from '../../lib/archived-containers';
+import type * as ArchiveListPaths from '../../lib/paths';
+import type * as ArchiveListArchivedContainerRetention from '../../lib/archived-container-retention';
+import type * as ArchiveListNodeCrypto from 'node:crypto';
+import type * as ArchiveListNodeFs from 'node:fs';
+import type * as ArchiveListPromises from 'node:fs/promises';
+import type * as ArchiveListNodeOs from 'node:os';
+import type * as ArchiveListNodePath from 'node:path';
+import type * as ArchiveListDesktopSharedNodeArchiveArchivedContainerManifestReader from '@canopy/desktop-shared/node/archive/archived-container-manifest-reader';
+import type * as ArchiveListDesktopSharedLibArchivedContainerContracts from '@canopy/desktop-shared/lib/archived-container-contracts';
+import type * as ArchiveListCoreRuntimeNodeArchiveDaemonArchiveReads from '@canopy/core-runtime/node/archive/daemon-archive-reads';
+import type * as ArchiveListDesktopRuntimeIdentity from '../desktop-runtime-identity';
+import type * as ArchiveListArchiveReadsSource from '../../../../../core-daemon/src/archive-reads-source';
+import type * as ArchiveListCoreRuntime from '@canopy/core-runtime';
+import type * as ArchiveListProtocolCanopyCore from '@canopy/protocol/canopy-core';
+import type * as ArchiveListDesktopSharedTypes from '@canopy/desktop-shared/types';
+import type * as ArchiveListArchiveIoProtocol from '../../archive/archive-io-protocol';
+
+/**
+ * CAN-4098: the daemon lists a project's archived containers from the same
+ * manifests Electron main lists. Over one real data root, main's in-process
+ * `core.archive.container.list` and the daemon's read-only module answer
+ * alike: live, locked and partly restored containers are listed newest first,
+ * and an expired container, a corrupt or manifest-less directory, a manifest
+ * filed under another id and a manifest whose Git state identity main rejects
+ * are not. The project's name is read the same way for a present, renamed and
+ * deleted project. The daemon's list leaves every file's bytes and
+ * modification time unchanged, purges nothing and schedules no disk-usage
+ * measurement; main's sweep still purges the expired container. A list that
+ * races an archive commit sees the old or the new manifest, never a partial
+ * one, and a container committed before the list is in it.
+ */
+describe('archived container list parity on the daemon (CAN-9100)', () => {
+  type CanopyHandlerContext = ArchiveListCoreRuntime.CanopyHandlerContext;
+  type RuntimeModule = ArchiveListCoreRuntime.RuntimeModule;
+  type ArchiveContainerListResult =
+    ArchiveListProtocolCanopyCore.ArchiveContainerListResult;
+  type CanopyCallerDescriptor =
+    ArchiveListProtocolCanopyCore.CanopyCallerDescriptor;
+  type ArchivedContainerManifestV1 =
+    ArchiveListDesktopSharedTypes.ArchivedContainerManifestV1;
+  type ArchiveIoOperationRequest =
+    ArchiveListArchiveIoProtocol.ArchiveIoOperationRequest;
+  type ArchiveIoOperationType =
+    ArchiveListArchiveIoProtocol.ArchiveIoOperationType;
+  type ArchiveIoResultMap = ArchiveListArchiveIoProtocol.ArchiveIoResultMap;
+  type ArchiveEngine = typeof ArchiveListArchiveIoEngine;
+  type Adapter = typeof ArchiveListCoreArchiveAdapter;
+  type Archives = typeof ArchiveListArchivedContainers;
+  type Paths = typeof ArchiveListPaths;
+  type Retention = typeof ArchiveListArchivedContainerRetention;
+  const { createHash } =
+    jest.requireActual<typeof ArchiveListNodeCrypto>('node:crypto');
+  const {
+    existsSync,
+    lstatSync,
+    mkdtempSync,
+    readdirSync,
+    readFileSync,
+    rmSync,
+  } = jest.requireActual<typeof ArchiveListNodeFs>('node:fs');
+  const { mkdir, writeFile } =
+    jest.requireActual<typeof ArchiveListPromises>('node:fs/promises');
+  const { tmpdir } = jest.requireActual<typeof ArchiveListNodeOs>('node:os');
+  const nodePath = jest.requireActual<typeof ArchiveListNodePath>('node:path');
+  const join = (...parts: string[]): string => nodePath.join(...parts);
+  const relative = (from: string, to: string): string =>
+    nodePath.relative(from, to);
+  const { isArchivedContainerManifest } = jest.requireActual<
+    typeof ArchiveListDesktopSharedNodeArchiveArchivedContainerManifestReader
+  >('@canopy/desktop-shared/node/archive/archived-container-manifest-reader');
+  const { isArchivedContainerManifest: isArchivedContainerManifestContract } =
+    jest.requireActual<
+      typeof ArchiveListDesktopSharedLibArchivedContainerContracts
+    >('@canopy/desktop-shared/lib/archived-container-contracts');
+  const { createCoreArchiveListReadModule } = jest.requireActual<
+    typeof ArchiveListCoreRuntimeNodeArchiveDaemonArchiveReads
+  >('@canopy/core-runtime/node/archive/daemon-archive-reads');
+  const { LOCAL_DESKTOP_AUTHORITY_ID } = jest.requireActual<
+    typeof ArchiveListDesktopRuntimeIdentity
+  >('../desktop-runtime-identity');
+  const { createDaemonArchiveListHost } = jest.requireActual<
+    typeof ArchiveListArchiveReadsSource
+  >('../../../../../core-daemon/src/archive-reads-source');
+
+  const mockMeasure = jest.fn();
+
+  // Main's archive modules load per test from a fresh registry over these
+  // mocks; both are undone after each test.
+  beforeEach(() => {
+    // The archive I/O utility process runs its engine in this process instead.
+    jest.doMock('../../archive/archive-io-runner', () => ({
+      ...jest.requireActual<object>('../../archive/archive-io-runner'),
+      runArchiveIoRequest: (
+        request: ArchiveIoOperationRequest,
+      ): Promise<ArchiveIoResultMap[ArchiveIoOperationType]> =>
+        jest
+          .requireActual<ArchiveEngine>('../../archive/archive-io-engine')
+          .executeArchiveIoRequest(request, new AbortController().signal, {
+            progress: () => {},
+            child: { started: () => {}, exited: () => {} },
+          }),
+    }));
+    // The chat search index is derived and rebuildable; its worker needs a build.
+    jest.doMock('../../chat-search/service', () => ({
+      getChatSearchService: (): object => ({
+        worktreeContainerPurged: (): Promise<void> => Promise.resolve(),
+      }),
+    }));
+    jest.doMock('../../ledger/lifecycle', () => ({
+      ...jest.requireActual<object>('../../ledger/lifecycle'),
+      recordLedgerRestoreIntent: (): Promise<string> =>
+        Promise.resolve('no_ledger'),
+      notifyLedgerContainerPurged: (): void => undefined,
+      notifyLedgerContainerRestored: (): void => undefined,
+    }));
+    jest.doMock('../../bots/gate', () => ({
+      isBotsExperimentEnabled: (): boolean => true,
+    }));
+    jest.doMock('../../lib/desktop-telemetry', () => ({
+      recordWorkspaceCrudTelemetry: jest.fn(),
+      recordWorktreeCrudTelemetry: jest.fn(),
+    }));
+    jest.doMock('../../lib/archived-container-disk-usage', () => ({
+      scheduleArchivedContainerDiskUsage: (...args: unknown[]): void => {
+        mockMeasure(...args);
+      },
+    }));
+  });
+  afterEach(() => {
+    jest.dontMock('../../archive/archive-io-runner');
+    jest.dontMock('../../chat-search/service');
+    jest.dontMock('../../ledger/lifecycle');
+    jest.dontMock('../../bots/gate');
+    jest.dontMock('../../lib/desktop-telemetry');
+    jest.dontMock('../../lib/archived-container-disk-usage');
+  });
+
+  const DAY_MS = 24 * 60 * 60 * 1_000;
+  const PROJECT = 'parity-project';
+  const PAST = new Date(Date.now() - 30 * DAY_MS).toISOString();
+  const FUTURE = new Date(Date.now() + 30 * DAY_MS).toISOString();
+
+  // Not a window or relay caller, so main answers in process.
+  const caller: CanopyCallerDescriptor = {
+    principalId: 'local-desktop-user',
+    clientInstanceId: 'archive-list-daemon-golden',
+    authorityId: LOCAL_DESKTOP_AUTHORITY_ID,
+    interfaceKind: 'desktop',
+    grants: ['core.archive.read'],
+  };
+  const context = {
+    requestId: 'archive-list-daemon-golden',
+    caller,
+    metadata: {},
+    signal: new AbortController().signal,
+  } as unknown as CanopyHandlerContext;
+
+  let dataDir: string;
+  let previousDataDir: string | undefined;
+  let paths: Paths;
+  let archives: Archives;
+  let retention: Retention;
+  let adapter: Adapter;
+  let daemonModule: RuntimeModule;
+
+  function manifest(
+    id: string,
+    overrides: Partial<ArchivedContainerManifestV1> = {},
+  ): ArchivedContainerManifestV1 {
+    return {
+      version: 1,
+      kind: 'worktree',
+      id,
+      projectId: PROJECT,
+      name: `Archive ${id}`,
+      createdAt: '2026-11-01T00:00:00.000Z',
+      archivedAt: '2026-11-02T00:00:00.000Z',
+      retentionDays: 60,
+      expiresAt: FUTURE,
+      chatCount: 1,
+      archivedChatCount: 0,
+      executionCount: 0,
+      branchName: `feature/${id}`,
+      ...overrides,
+    };
+  }
+
+  /** A version 2 worktree manifest; `referenceRepoPath` picks main's verdict. */
+  function manifestV2(id: string, referenceRepoPath: string): unknown {
+    return {
+      ...manifest(id, { archivedAt: '2026-11-05T00:00:00.000Z' }),
+      version: 2,
+      workspaceType: 'single-repo',
+      originalWorktree: {
+        id,
+        branchName: `feature/${id}`,
+        createdAt: '2026-11-01T00:00:00.000Z',
+      },
+      gitState: {
+        version: 1,
+        diffFormatVersion: 1,
+        repositories: [
+          {
+            repoId: '__single_repo__',
+            repoName: 'Source',
+            relativePath: '.',
+            referenceRepoPath,
+            comparisonBaseCommit: 'a'.repeat(40),
+            headCommit: 'a'.repeat(40),
+            indexSnapshotCommit: 'a'.repeat(40),
+            worktreeSnapshotCommit: 'a'.repeat(40),
+            snapshotRef: `refs/app/archived-containers/${PROJECT}/${id}/__single_repo__`,
+          },
+        ],
+      },
+      gitChanges: {
+        status: 'unavailable',
+        capturedAt: '2026-11-01T00:00:00.000Z',
+      },
+      pullRequestMetadata: {
+        capturedAt: '2026-11-01T00:00:00.000Z',
+        repositories: [
+          {
+            repoId: '__single_repo__',
+            repoName: 'Source',
+            status: 'unavailable',
+          },
+        ],
+      },
+    };
+  }
+
+  async function archive(
+    id: string,
+    overrides: Partial<ArchivedContainerManifestV1> = {},
+  ): Promise<void> {
+    await mkdir(paths.getArchivedContainerDir(PROJECT, id), {
+      recursive: true,
+    });
+    await archives.commitArchivedContainer(manifest(id, overrides));
+  }
+
+  /** Writes `body` as `id`'s manifest without main's commit. */
+  async function rawManifest(id: string, body: string): Promise<void> {
+    await mkdir(paths.getArchivedContainerDir(PROJECT, id), {
+      recursive: true,
+    });
+    await writeFile(paths.getArchivedContainerManifestPath(PROJECT, id), body);
+  }
+
+  async function writeIndex(
+    workspaces: { id: string; name: string }[],
+  ): Promise<void> {
+    await mkdir(join(dataDir, 'workspaces'), { recursive: true });
+    await writeFile(
+      join(dataDir, 'workspaces', 'index.json'),
+      JSON.stringify({
+        version: 1,
+        workspaces: workspaces.map((entry) => ({
+          ...entry,
+          type: 'single-repo',
+          color: 'blue',
+        })),
+      }),
+    );
+  }
+
+  async function mainList(
+    workspaceId = PROJECT,
+  ): Promise<ArchiveContainerListResult> {
+    const query =
+      adapter.createCoreArchiveAdapter().queries?.[
+        'core.archive.container.list'
+      ];
+    if (!query) throw new Error('The desktop list query is missing.');
+    return query({ workspaceId }, context);
+  }
+
+  async function daemonList(
+    workspaceId = PROJECT,
+  ): Promise<ArchiveContainerListResult> {
+    const query: unknown = Reflect.get(
+      daemonModule.handlers.queries,
+      'core.archive.container.list',
+    );
+    if (typeof query !== 'function')
+      throw new Error('The daemon list query is missing.');
+    return Promise.resolve(
+      Reflect.apply(query, undefined, [{ workspaceId }, context]),
+    ) as Promise<ArchiveContainerListResult>;
+  }
+
+  /** Every entry under the project's folder: its kind, bytes and modification time. */
+  function snapshot(): Record<string, string> {
+    const root = join(dataDir, 'workspaces', PROJECT);
+    const entries: Record<string, string> = {};
+    const walk = (directory: string): void => {
+      for (const name of readdirSync(directory)) {
+        const path = join(directory, name);
+        const stat = lstatSync(path);
+        const key = relative(root, path);
+        if (stat.isDirectory()) {
+          entries[key] = `dir ${stat.mtimeMs}`;
+          walk(path);
+        } else {
+          entries[key] = `file ${stat.mtimeMs} ${createHash('sha256')
+            .update(readFileSync(path))
+            .digest('hex')}`;
+        }
+      }
+    };
+    walk(root);
+    return entries;
+  }
+
+  beforeEach(async () => {
+    mockMeasure.mockReset();
+    dataDir = mkdtempSync(join(tmpdir(), 'archive-list-daemon-golden-'));
+    previousDataDir = process.env['CANOPY_DATA_DIR'];
+    process.env['CANOPY_DATA_DIR'] = dataDir;
+    await jest.isolateModulesAsync(async () => {
+      paths = await import('../../lib/paths');
+      archives = await import('../../lib/archived-containers');
+      retention = await import('../../lib/archived-container-retention');
+      adapter = await import('../core-archive-adapter');
+    });
+    daemonModule = createCoreArchiveListReadModule(
+      createDaemonArchiveListHost({ dataRoot: dataDir }),
+    );
+    await mkdir(join(paths.getWorkspacesRootDir(), PROJECT), {
+      recursive: true,
+    });
+    await writeIndex([{ id: PROJECT, name: 'Parity project' }]);
+  });
+
+  afterEach(() => {
+    if (previousDataDir === undefined) delete process.env['CANOPY_DATA_DIR'];
+    else process.env['CANOPY_DATA_DIR'] = previousDataDir;
+    rmSync(dataDir, { recursive: true, force: true });
+  });
+
+  it("rejects the Git state fixture on main's identity check, past the shared contract", () => {
+    const rejected = manifestV2('v2-relative-source', 'relative/source');
+    expect(isArchivedContainerManifestContract(rejected)).toBe(true);
+    expect(isArchivedContainerManifest(rejected)).toBe(false);
+    expect(
+      isArchivedContainerManifest(manifestV2('v2-absolute', dataDir)),
+    ).toBe(true);
+  });
+
+  it('lists what main lists, skips what main skips, and writes nothing', async () => {
+    await archive('live-older', { archivedAt: '2026-11-02T00:00:00.000Z' });
+    await archive('live-newer', { archivedAt: '2026-11-03T00:00:00.000Z' });
+    await archive('locked', {
+      archivedAt: '2026-11-04T00:00:00.000Z',
+      lockedAt: '2026-11-04T01:00:00.000Z',
+    });
+    await archive('partly-restored', {
+      archivedAt: '2026-11-01T00:00:00.000Z',
+      restoredTo: {
+        kind: 'worktree',
+        id: 'restored-worktree',
+        restoredAt: '2026-11-06T00:00:00.000Z',
+        createdAt: '2026-11-06T00:00:00.000Z',
+      },
+    });
+    await archive('expired', { expiresAt: PAST });
+    await rawManifest(
+      'v2-accepted',
+      JSON.stringify(manifestV2('v2-accepted', dataDir)),
+    );
+    await rawManifest(
+      'v2-rejected',
+      JSON.stringify(manifestV2('v2-rejected', 'relative/source')),
+    );
+    await rawManifest('corrupt', '{"version": 1, "id": ');
+    await rawManifest(
+      'filed-elsewhere',
+      JSON.stringify(manifest('another-id')),
+    );
+    await mkdir(paths.getArchivedContainerDir(PROJECT, 'manifest-less'), {
+      recursive: true,
+    });
+
+    const before = snapshot();
+    const daemon = await daemonList();
+    expect(snapshot()).toEqual(before);
+    expect(mockMeasure).not.toHaveBeenCalled();
+    expect(existsSync(paths.getArchivedContainerDir(PROJECT, 'expired'))).toBe(
+      true,
+    );
+
+    expect(daemon.workspaceId).toBe(PROJECT);
+    expect(daemon.containers.map((entry) => entry.archiveId)).toEqual([
+      'v2-accepted',
+      'locked',
+      'live-newer',
+      'live-older',
+      'partly-restored',
+    ]);
+    expect(daemon).toEqual(await mainList());
+    // Main's own list still measures; the daemon's never does.
+    expect(mockMeasure).toHaveBeenCalled();
+  });
+
+  it("leaves an expired container for main's sweep, which still purges it", async () => {
+    await archive('kept', {});
+    await archive('expired', { expiresAt: PAST });
+
+    expect(
+      (await daemonList()).containers.map((entry) => entry.archiveId),
+    ).toEqual(['kept']);
+    expect(existsSync(paths.getArchivedContainerDir(PROJECT, 'expired'))).toBe(
+      true,
+    );
+
+    await retention.applyArchivedContainerRetention(Date.now());
+
+    expect(existsSync(paths.getArchivedContainerDir(PROJECT, 'expired'))).toBe(
+      false,
+    );
+    expect(existsSync(paths.getArchivedContainerDir(PROJECT, 'kept'))).toBe(
+      true,
+    );
+    expect(await daemonList()).toEqual(await mainList());
+  });
+
+  it('names the project as main does when it is present, renamed and deleted', async () => {
+    await archive('named', {});
+    const names = async (): Promise<[string, string]> => [
+      (await daemonList()).containers[0]?.workspaceName ?? '',
+      (await mainList()).containers[0]?.workspaceName ?? '',
+    ];
+
+    expect(await names()).toEqual(['Parity project', 'Parity project']);
+
+    await writeIndex([{ id: PROJECT, name: 'Renamed project' }]);
+    expect(await names()).toEqual(['Renamed project', 'Renamed project']);
+
+    await writeIndex([{ id: 'another-project', name: 'Another' }]);
+    expect(await names()).toEqual([PROJECT, PROJECT]);
+  });
+
+  it('lists a container committed before the list', async () => {
+    expect((await daemonList()).containers).toEqual([]);
+    await archive('just-archived', {});
+    expect(
+      (await daemonList()).containers.map((entry) => entry.archiveId),
+    ).toEqual(['just-archived']);
+  });
+
+  it('sees the old or the new manifest while main commits, never a partial one', async () => {
+    await archive('racing', { name: 'Before' });
+    const seen = new Set<string>();
+    for (let round = 0; round < 20; round += 1) {
+      const name = round % 2 === 0 ? 'After' : 'Before';
+      const [listed] = await Promise.all([
+        daemonList(),
+        archives.commitArchivedContainer(manifest('racing', { name })),
+      ]);
+      expect(listed.containers).toHaveLength(1);
+      const [entry] = listed.containers;
+      expect(['Before', 'After']).toContain(entry?.name);
+      seen.add(entry?.name ?? '');
+    }
+    expect(seen.size).toBeGreaterThan(0);
+  });
+});
+
 posix('daemon pipeline definition route (CAN-5092 S1b)', () => {
   it('opens nothing when constructed and refuses without a session', async () => {
     const session = jest.fn((): ElectronDaemonClient | null => null);

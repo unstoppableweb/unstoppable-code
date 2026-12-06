@@ -51,9 +51,6 @@
     "daemon operation route golden requiring apps/core-daemon",
     "daemon pipeline definition route golden requiring apps/core-daemon",
     "admitted storage path census cross-check requiring planning docs",
-    "Windows, macOS and Linux native vault SEA qualification requiring private release/signing helpers",
-    "four daemon host filesystem integrations requiring apps/core-daemon",
-    "daemon status host-change qualification requiring apps/core-daemon",
-    "Antigravity isolation evidence golden requiring planning docs"
+    "Windows, macOS and Linux native vault SEA qualification requiring private release/signing helpers"
   ]
 }

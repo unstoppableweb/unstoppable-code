@@ -3914,7 +3914,7 @@ export class ChatInputDeliveryCoordinator {
     if (this.activeActions.has(actionKey) || this.isSuspended(target))
       throw classifyError(
         new Error('Another message action is in progress'),
-        'external.state_changed',
+        'external.message_action_in_progress',
       );
     this.activeActions.add(actionKey);
     // A Queue retried under a new command also settles the earlier one's check.
@@ -3937,7 +3937,7 @@ export class ChatInputDeliveryCoordinator {
           new Error(
             'The message changed. Review its current status before trying again.',
           ),
-          'external.state_changed',
+          'external.message_changed',
         );
       // A write from an editor another Edit has since reopened, or that has
       // closed since (CAN-8815). Untokened writes, this computer's own
@@ -3953,7 +3953,7 @@ export class ChatInputDeliveryCoordinator {
           new Error(
             'The message changed. Review its current status before trying again.',
           ),
-          'external.state_changed',
+          'external.message_changed',
         );
       if (row.dismissedAt !== undefined)
         throw classifyError(
@@ -4025,7 +4025,7 @@ export class ChatInputDeliveryCoordinator {
                 new Error(
                   'The message changed before this action could complete',
                 ),
-                'external.state_changed',
+                'external.message_changed',
               );
             actionRevision++;
             return {

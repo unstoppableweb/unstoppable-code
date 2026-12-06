@@ -34,7 +34,12 @@ import {
   type TrackedPlansFile,
 } from '@canopy/desktop-shared/types';
 import { isArchivedContainerExpired } from '@canopy/desktop-shared/lib/archive-retention';
-import { isArchivedContainerManifest as isArchivedContainerManifestContract } from '@canopy/desktop-shared/lib/archived-container-contracts';
+import {
+  isArchivedContainerManifest,
+  listArchivedContainerManifestsIn,
+  readArchivedContainerManifestFile,
+  safeReadDir,
+} from '@canopy/desktop-shared/node/archive/archived-container-manifest-reader';
 import {
   archivedContainerSummaryWithCost,
   captureEntryCostArchive,
@@ -68,13 +73,12 @@ import {
   getWorktreeSummaryFilePath,
   getWorkspaceWorktreeDir,
 } from './paths';
-import { isErrnoException, isRecord } from './type-guards';
+import { isErrnoException } from './type-guards';
 import { validateId } from './validation';
 import { sendToAllWindows } from './window-send';
 import { isTrackedPlansFile } from './plan-persistence';
 import { rebaseArchivedManifestRepositoryPaths } from './archived-container-root-migration';
 import {
-  assertArchivedGitStateManifestIdentity,
   assertArchivedGitStatePurgeable,
   invalidateArchivedContainerChanges,
   discardIncompleteArchivedGitCapture,
@@ -88,7 +92,6 @@ import { readDestructiveRecoveryProtection } from './w5-destructive-recovery';
 import { readWorkEntriesFile } from './cowork-work-entries-file';
 import { isWorkEntryWorkspace } from './workspace-registry';
 import { requestDesktopSessionSnapshotInvalidation } from '../services/desktop-session-snapshot-invalidation';
-import { readWorktreeRowIdentity } from '@canopy/core-runtime/node/w5/worktree-identity';
 import {
   guardBotArchiveCapturePaths,
   guardBotStorage,
@@ -115,46 +118,6 @@ export interface ArchivedContainerCaptureBase {
   chatArchivesFilePresent: boolean;
 }
 
-function isArchivedContainerManifest(
-  value: unknown,
-): value is ArchivedContainerManifest {
-  if (!isRecord(value)) return false;
-  const originalWorktree = value.originalWorktree;
-  if (isRecord(originalWorktree)) {
-    if (typeof value.projectId !== 'string') return false;
-    const version =
-      'id' in originalWorktree
-        ? 1
-        : 'uuid' in originalWorktree && 'displayName' in originalWorktree
-          ? 2
-          : null;
-    if (version === null) return false;
-    if (
-      readWorktreeRowIdentity(value.projectId, version, originalWorktree) ===
-      null
-    )
-      return false;
-  }
-  if (!isArchivedContainerManifestContract(value)) return false;
-  const manifest = value;
-  try {
-    validateId(manifest.id, 'containerId');
-    validateId(manifest.projectId, 'projectId');
-    if (manifest.version === 2) {
-      assertArchivedGitStateManifestIdentity({
-        workspaceId: manifest.projectId,
-        containerId: manifest.id,
-        workspaceType: manifest.workspaceType,
-        gitState: manifest.gitState,
-        allowEmptyRepositories: manifest.restoreScope === 'workspace-root-only',
-      });
-    }
-  } catch {
-    return false;
-  }
-  return true;
-}
-
 async function withWorkspaceMutationLock<T>(
   workspaceId: string,
   mutate: () => Promise<T>,
@@ -164,6 +127,13 @@ async function withWorkspaceMutationLock<T>(
 
 async function waitForWorkspaceMutation(workspaceId: string): Promise<void> {
   await workspaceMutationLocks.wait(workspaceId);
+}
+
+export function waitForArchivedContainerWrites(
+  projectId: string,
+): Promise<void> {
+  validateId(projectId, 'projectId');
+  return waitForWorkspaceMutation(projectId);
 }
 
 export async function withArchivedContainerOperationLock<T>(
@@ -592,29 +562,11 @@ async function readManifestFile(
   containerId: string,
 ): Promise<ArchivedContainerManifest> {
   const filePath = getArchivedContainerManifestPath(projectId, containerId);
-  const parsed: unknown = JSON.parse(await readFile(filePath, 'utf8'));
-  if (
-    !isArchivedContainerManifest(parsed) ||
-    parsed.projectId !== projectId ||
-    parsed.id !== containerId
-  ) {
-    throw new Error(`Invalid archived container manifest: ${filePath}`);
-  }
-  const originalWorktree = parsed.originalWorktree;
-  if (originalWorktree !== undefined) {
-    const row: Record<string, unknown> = Object.fromEntries(
-      Object.entries(originalWorktree),
-    );
-    const version =
-      'id' in row ? 1 : 'uuid' in row && 'displayName' in row ? 2 : null;
-    if (version === null)
-      throw new Error(`Invalid archived worktree identity: ${filePath}`);
-    const identity = readWorktreeRowIdentity(projectId, version, row);
-    if (identity === null)
-      throw new Error(`Invalid archived worktree identity: ${filePath}`);
-    Object.assign(originalWorktree, identity);
-    Reflect.deleteProperty(originalWorktree, 'id');
-  }
+  const parsed = await readArchivedContainerManifestFile(
+    projectId,
+    containerId,
+    filePath,
+  );
   // Archives made before the internal data-root migration still record the
   // old root; every reader sees their repository paths on the current root.
   return rebaseArchivedManifestRepositoryPaths(parsed);
@@ -649,34 +601,15 @@ export async function readArchivedContainerManifestIncludingExpired(
   return readManifestFile(projectId, containerId);
 }
 
-async function safeReadDir(directory: string): Promise<Dirent[]> {
-  try {
-    return await readdir(directory, { withFileTypes: true });
-  } catch (error) {
-    if (isErrnoException(error) && error.code === 'ENOENT') return [];
-    throw error;
-  }
-}
-
 export async function listArchivedContainerManifests(
   projectId: string,
 ): Promise<ArchivedContainerManifest[]> {
   validateId(projectId, 'projectId');
   await waitForWorkspaceMutation(projectId);
-  const manifests: ArchivedContainerManifest[] = [];
-  for (const entry of await safeReadDir(
-    getArchivedContainersRootDir(projectId),
-  )) {
-    if (!entry.isDirectory()) continue;
-    try {
-      validateId(entry.name, 'containerId');
-      manifests.push(await readManifestFile(projectId, entry.name));
-    } catch {
-      // A manifest-less/incomplete or corrupt directory is never visible.
-    }
-  }
-  return manifests.sort((left, right) =>
-    right.archivedAt.localeCompare(left.archivedAt),
+  return listArchivedContainerManifestsIn(
+    projectId,
+    getArchivedContainersRootDir,
+    readManifestFile,
   );
 }
 

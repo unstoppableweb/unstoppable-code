@@ -20,6 +20,7 @@ import {
   ONE_WINDOW_ORGANIZE_CHANNELS,
   ONE_WINDOW_CHANGES_CHANNELS,
   ONE_WINDOW_ACTIVITY_READ_CHANNELS,
+  ONE_WINDOW_PULL_REQUEST_READ_CHANNELS,
   oneWindowPushAllowed,
   oneWindowControllerProfile,
 } from '../channels';
@@ -574,6 +575,97 @@ it("reads a paired task's summary, plans and live background work only under act
   expect(oneWindowPushAllowed('chat:state-changed', [{}])).toBe(true);
 });
 
+it("asks for a paired task's pull request only under pullRequestReads, each refresh and push held to its task's own ids (CAN-7778)", () => {
+  expect(ONE_WINDOW_CAPABILITIES).toContain('pullRequestReads');
+  expect([...oneWindowChannelsFor(['pullRequestReads'])].sort()).toEqual([
+    'github:pr-status-event',
+    'github:request-fast-refresh',
+    'github:request-known-pr-fast-refresh',
+    'github:request-refresh',
+  ]);
+  expect([...ONE_WINDOW_PULL_REQUEST_READ_CHANNELS].sort()).toEqual([
+    'github:request-fast-refresh',
+    'github:request-known-pr-fast-refresh',
+    'github:request-refresh',
+  ]);
+  // Every Git and GitHub write, the merge queue read (a repository, not a
+  // task), this computer's own polling focus and the account-wide rate
+  // limit stay off the list.
+  for (const channel of [
+    'github:commit-and-push',
+    'github:push-only',
+    'github:pull',
+    'github:create-pr',
+    'github:merge-pr',
+    'github:update-pr-base-branch',
+    'github:merge-local-branches',
+    'github:get-merge-queue',
+    'github:set-foreground-worktree',
+    'github:rate-limit-event',
+    'github:split-pr-plan',
+    'github:start-ci-check-fix',
+  ])
+    expect(oneWindowChannelAllowed(channel)).toBe(false);
+  const pullRequestReads = new Set(['pullRequestReads']);
+  const task = { projectId: 'shop', worktreeId: 'release' };
+  for (const channel of ONE_WINDOW_PULL_REQUEST_READ_CHANNELS) {
+    expect(oneWindowInvocationAllowed(channel, [task])).toBe(true);
+    expect(oneWindowInvocationAllowed(channel, [task], pullRequestReads)).toBe(
+      true,
+    );
+    // Only where the host announced it.
+    expect(
+      oneWindowInvocationAllowed(channel, [task], new Set(['activityReads'])),
+    ).toBe(false);
+    for (const args of [
+      [],
+      [{}],
+      [task, task],
+      [{ projectId: 'shop' }],
+      [{ ...task, repoId: 'web' }],
+      [{ ...task, repository: 'octo/other' }],
+      [{ projectId: 42, worktreeId: 'release' }],
+      [{ projectId: 'computer-Mb8kQz3Vh2xN0pRt5LwY7a:shop', worktreeId: 'w' }],
+      [{ projectId: 'shared-container-viewer', worktreeId: 'release' }],
+      [{ projectId: 'app-advisor', worktreeId: 'home' }],
+      [{ projectId: 'bot--01hzy3k5v6w7x8y9z0abcdefgh', worktreeId: 'home' }],
+    ])
+      expect(oneWindowInvocationAllowed(channel, args)).toBe(false);
+  }
+  // A fast refresh may also say to skip a fresh status, as a boolean.
+  for (const skipIfFresh of [true, false])
+    expect(
+      oneWindowInvocationAllowed('github:request-fast-refresh', [
+        { ...task, skipIfFresh },
+      ]),
+    ).toBe(true);
+  expect(
+    oneWindowInvocationAllowed('github:request-fast-refresh', [
+      { ...task, skipIfFresh: 'yes' },
+    ]),
+  ).toBe(false);
+  expect(
+    oneWindowInvocationAllowed('github:request-refresh', [
+      { ...task, skipIfFresh: true },
+    ]),
+  ).toBe(false);
+  // Its status is pushed, never invoked or sent, and reaches the controller
+  // only for a task's own ids.
+  const push = 'github:pr-status-event';
+  expect(oneWindowChannelAllowed(push)).toBe(true);
+  expect(oneWindowInvocationAllowed(push, [task])).toBe(false);
+  expect(oneWindowSendAllowed(push, [task])).toBe(false);
+  expect(oneWindowPushAllowed(push, [{ ...task, status: null }])).toBe(true);
+  for (const args of [
+    [],
+    [{ worktreeId: 'release' }],
+    [{ ...task, projectId: 'app-advisor' }],
+    [{ ...task, projectId: 'shared-container-viewer' }],
+    [{ ...task, projectId: 'computer-Mb8kQz3Vh2xN0pRt5LwY7a:shop' }],
+  ])
+    expect(oneWindowPushAllowed(push, args)).toBe(false);
+});
+
 it('announces planResolution and planReview, and planResolution admits only the guarded resolution patch (CAN-8569)', () => {
   // A host announces what it serves: the resolution patch, and since part
   // 3a-2 the rest of the approval as planReview, which a controller requires
@@ -923,6 +1015,10 @@ it('holds every one-window call that changes something to a field allowlist (CAN
         ONE_WINDOW_CHANGES_CHANNELS.has(channel) ||
         // activityReads: each read held to its task's ids, pushes refused.
         new Set<string>(ONE_WINDOW_CAPABILITY_CHANNELS.activityReads).has(
+          channel,
+        ) ||
+        // pullRequestReads likewise (CAN-7778).
+        new Set<string>(ONE_WINDOW_CAPABILITY_CHANNELS.pullRequestReads).has(
           channel,
         ),
     ).toBe(true);

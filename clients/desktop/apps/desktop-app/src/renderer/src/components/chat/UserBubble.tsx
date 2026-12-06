@@ -8,15 +8,12 @@ import {
   UserBubble as SharedUserBubble,
   UserBubbleCancelledNote,
   SteeringTitle,
-  steeringRequestPresentation,
 } from '@canopy/ui-shared';
 import {
   AutoResumeMarker,
   readMessageAutoResume,
-  SUBAGENT_REFERENCE_PREFIX,
   SubagentReferenceAttachment,
   TranscriptEventRow,
-  splitSubagentReference,
   useChatMessageContextMenu,
   WakeTurnBoundary,
   watcherFiredPresentation,
@@ -25,9 +22,15 @@ import {
 } from '@canopy/ui-shared/components';
 import {
   AgentSentFromLine,
+  agentSentReadAloudEligible,
+  isInTurnSteering,
+  useAgentSentContinuation,
+  useAgentSentContinued,
+  useAgentSentRun,
   useAgentSentReceivingContext,
   type AgentSentReceivingContext,
 } from '@canopy/ui-shared';
+import { TurnReadAloudAction } from '@canopy/ui-app/voice';
 import {
   memo,
   useCallback,
@@ -53,6 +56,10 @@ import { SparkleIcon } from '@canopy/ui-shared/icons/AppIcons';
 import { REPLAY_BLOCK_CLASS } from '@canopy/ui-shared/lib/replay-privacy';
 import { WatcherFiredTitle } from './WatcherFiredTitle';
 import { LegacyTranscriptSearchContext } from './transcript-search-reveal';
+import {
+  agentSentReadKey,
+  userMessagePresentation,
+} from './user-message-presentation';
 
 interface UserBubbleProps {
   receivingContext?: AgentSentReceivingContext;
@@ -89,6 +96,9 @@ export const UserBubble = memo(function UserBubble({
   onJumpToMessage,
 }: UserBubbleProps): JSX.Element {
   const receivingContext = useAgentSentReceivingContext(explicitContext);
+  const agentSentContinuation = useAgentSentContinuation(message.id);
+  const agentSentContinued = useAgentSentContinued(message.id);
+  const agentSentRun = useAgentSentRun(message.id);
   const isPhone = useIsPhone();
   const [resetDialogOpen, setResetDialogOpen] = useState(false);
   const mutedBubble = useContext(MutedUserBubblesContext);
@@ -129,56 +139,21 @@ export const UserBubble = memo(function UserBubble({
   // A Bot-started task's result posted into this Bot chat (CAN-8875) reads
   // in full, like a reply.
   const isTaskResult = isBotTaskResultMessageId(message.id);
-  const steeringRequest = useMemo(() => {
-    const textBlockIndex = message.blocks.findIndex(
-      (block) => block.type === 'text',
-    );
-    const textBlock = message.blocks[textBlockIndex];
-    if (textBlock?.type !== 'text') return null;
-    // Only a managed delegate's request keeps a text-derived presentation.
-    if (agentSent && !('kind' in agentSent)) return null;
-    const request = steeringRequestPresentation(textBlock.text, agentSent);
-    return request ? { ...request, textBlockIndex } : null;
-  }, [agentSent, message.blocks]);
-
-  const attachedSubagentReference = useMemo(() => {
-    const firstTextBlockIndex = message.blocks.findIndex(
-      (block) => block.type === 'text',
-    );
-    const firstTextBlock = message.blocks[firstTextBlockIndex];
-    if (
-      agentSent ||
-      firstTextBlock?.type !== 'text' ||
-      !firstTextBlock.text.startsWith(`${SUBAGENT_REFERENCE_PREFIX} `)
-    ) {
-      return null;
-    }
-    const split = splitSubagentReference(firstTextBlock.text);
-    if (!split.reference) return null;
-    return {
-      firstTextBlockIndex,
-      body: split.body,
-      title: split.reference.title,
-    };
-  }, [agentSent, message.blocks]);
-
-  const copyText = message.blocks
-    .flatMap((block, blockIndex) => {
-      if (block.type === 'text') {
-        return [
-          steeringRequest?.textBlockIndex === blockIndex
-            ? steeringRequest.text
-            : attachedSubagentReference?.firstTextBlockIndex === blockIndex
-              ? attachedSubagentReference.body
-              : block.text,
-        ];
-      }
-      if (block.type === 'file_references') {
-        return block.references.map((reference) => `@${reference.displayPath}`);
-      }
-      return [];
-    })
-    .join('\n');
+  const { steeringRequest, attachedSubagentReference, copyText } = useMemo(
+    () => userMessagePresentation({ agentSent, blocks: message.blocks }),
+    [agentSent, message.blocks],
+  );
+  // Agent-sent text is always read as parts, so its size limit applies to a
+  // lone message too; a run reads each message's own text, each sanitized
+  // and parsed on its own when playback starts.
+  const readAloudText = useMemo(
+    () => agentSentRun?.texts ?? [copyText],
+    [agentSentRun, copyText],
+  );
+  const readAloudMemberKeys = useMemo(
+    () => agentSentRun?.messageIds.map(agentSentReadKey),
+    [agentSentRun],
+  );
   // The message menu (CAN-4277) copies a selection inside the bubble; the
   // corner Copy badge copies `copyText`.
   const { targetProps: contextMenuTarget, menu: contextMenu } =
@@ -202,12 +177,7 @@ export const UserBubble = memo(function UserBubble({
   // Only an input the provider consumed inside a running turn is steering. A
   // steer picked up after its turn settled starts a brand new turn, so it is
   // an ordinary prompt and anchors its own turn group.
-  const isSteering = message.blocks.some(
-    (block) =>
-      block.type === 'text' &&
-      block.steering !== undefined &&
-      block.steering.startsTurn !== true,
-  );
+  const isSteering = isInTurnSteering(message);
   // An app-sent resume prompt is never a human bubble. Its provenance is the
   // persisted source and metadata, never the prompt's text.
   const isAutoResume = message.userMessageSource === 'auto_resume';
@@ -372,23 +342,42 @@ export const UserBubble = memo(function UserBubble({
         </TranscriptEventRow>
       ) : null}
       {agentSent ? (
-        // Each agent-sent message names its own sender on the line above its
-        // bubble, so folding a turn never hides a visible message's line, and
-        // has its own time line under it: it starts no turn here, so it has
-        // no turn footer. The three rows share one box so they move as one
-        // object: on the phone tier the box right-aligns them together with
-        // the bubble's own fit-content wrapper. Its 8px gap is the turn
-        // column's, which the time line already relies on.
+        // Back-to-back messages from one sender form a run (built from the
+        // rows drawn now, after every fold): the "Message from" line sits
+        // above its first message and one footer, Read aloud and the time,
+        // under its last. A message alone is a run of one. The rows share
+        // one box so they move as one object: on the phone tier the box
+        // right-aligns them together with the bubble's own fit-content
+        // wrapper. Its 8px gap is the turn column's, which the footer
+        // already relies on.
         <div
           data-testid="agent-sent-message"
           className={`flex min-w-0 flex-col gap-2${isPhone ? ' items-end' : ''}`}
         >
-          <AgentSentFromLine
-            agentSent={agentSent}
-            receivingContext={receivingContext}
-          />
+          {agentSentContinuation ? null : (
+            <AgentSentFromLine
+              agentSent={agentSent}
+              receivingContext={receivingContext}
+            />
+          )}
           {bubble}
-          <AgentSentStampLine timestamp={message.timestamp} />
+          {agentSentContinued ? null : (
+            <AgentSentStampLine
+              timestamp={message.timestamp}
+              actions={
+                // Playback keeps the key of the message whose footer started
+                // it; a later footer of a run that holds that message shows
+                // and stops it. A watcher message keeps its old look.
+                agentSentReadAloudEligible(message) ? (
+                  <TurnReadAloudAction
+                    readKey={agentSentReadKey(message.id)}
+                    memberKeys={readAloudMemberKeys}
+                    text={readAloudText}
+                  />
+                ) : undefined
+              }
+            />
+          )}
         </div>
       ) : (
         bubble

@@ -1019,7 +1019,7 @@ const REVIEWED_CURRENT_DIAGNOSTIC_OVERLAYS = Object.freeze({
     original:
       '69ca90c612620e7b54a5e85b58d82bedcdfff312240e147963c8d0ec967a3a13',
     installed:
-      'a82191beace1d0dc46e9f049dc7407941ce725faec772fc6b952480bb46f33f4',
+      '6b5e7632e98b657974b761107009bbedaa6c89d332debe63649d706683c58a33',
   }),
 });
 const REVIEWED_LIFECYCLE_HELPER = `${TEST_ROOT}electron/browser-profile-test-lifecycle.mjs`;

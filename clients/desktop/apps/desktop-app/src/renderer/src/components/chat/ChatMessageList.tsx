@@ -76,7 +76,10 @@ import {
 import { useArtifactShareHostAvailable } from '@/stores/shareRequestStore';
 import {
   AgentSentReceivingContextProvider,
+  AgentSentRunsContextProvider,
   StreamingTranscript,
+  agentSentRuns,
+  useAgentSentReceivingContext,
   type AgentSentReceivingContext,
 } from '@canopy/ui-shared';
 import {
@@ -217,6 +220,7 @@ import {
   cloudChatFileTarget,
 } from '@/cloud-chats/cloud-chat-file-target';
 import { ChatMessageAttachmentInteractionProvider } from '@canopy/ui-app';
+import { useReadAloudActiveKey, useVoiceFeatures } from '@canopy/ui-app/voice';
 import { useCloudChatAttachmentInteraction } from '@/cloud-chats/cloud-message-attachments';
 import {
   chatMessageLookUpSelection,
@@ -283,6 +287,14 @@ import {
   useDisplayedTranscriptHandle,
 } from './displayed-transcript';
 import type { TurnGroup, TurnGroupOrMessage } from './types';
+import {
+  agentSentDrawnRows,
+  readAloudFooterHolder,
+  readAloudHolder,
+  readAloudHolders,
+  sectionIndexOfItem,
+} from './agent-sent-drawn-rows';
+import { userMessageCopyText } from './user-message-presentation';
 import {
   activeContinuationPromptIds,
   continuationDiffOwners,
@@ -1248,13 +1260,21 @@ export function ChatMessageList({
   );
   const [openSilentRuns, setOpenSilentRuns] =
     useState<ReadonlySet<string>>(NO_OPEN_SILENT_RUNS);
-  const toggleSilentRun = useCallback((headId: string): void => {
-    setOpenSilentRuns((current) => {
-      const next = new Set(current);
-      if (!next.delete(headId)) next.add(headId);
-      return next;
-    });
-  }, []);
+  // The fold saves what the person asked for. Its line shows the drawn state,
+  // which a reading can hold open, so a click is never a toggle of the saved
+  // set: a collapse during a reading folds the run once the reading ends.
+  const setSilentRunOpen = useCallback(
+    (headId: string, open: boolean): void => {
+      setOpenSilentRuns((current) => {
+        if (current.has(headId) === open) return current;
+        const next = new Set(current);
+        if (open) next.add(headId);
+        else next.delete(headId);
+        return next;
+      });
+    },
+    [],
+  );
   const continuationDiffOwnerByPrompt = useMemo(
     () => continuationDiffOwners(turnGroups),
     [turnGroups],
@@ -1817,6 +1837,15 @@ export function ChatMessageList({
     () => computeRevertedUserMessageIds(messages),
     [messages],
   );
+  // A tools-loaded continuation reverts with the prompt that owns its diff.
+  // The turn renderer and agent-sent runs read this one test.
+  const isTurnReverted = useCallback(
+    (group: TurnGroup): boolean =>
+      revertedUserMessageIds.has(
+        promptTurnOwnerId(group, continuationDiffOwnerByPrompt),
+      ),
+    [revertedUserMessageIds, continuationDiffOwnerByPrompt],
+  );
   const virtualizationEnabled = useMemo(
     () => shouldVirtualizeTranscript(turnGroups),
     [turnGroups],
@@ -1863,6 +1892,84 @@ export function ChatMessageList({
     startingTurnUserMessageId,
     startingTurnPresentationKey,
   ]);
+  // The item whose message is being read aloud holds the key: a fold keeps
+  // it drawn until the reading stops or ends, and the windowed list keeps it
+  // and its run's footer mounted, so its Stop stays on screen
+  // (`readAloudHolders`).
+  const voice = useVoiceFeatures();
+  const readAloudItems = useMemo(
+    () => readAloudHolders(turnGroups),
+    [turnGroups],
+  );
+  const readingKey = useReadAloudActiveKey(
+    voice,
+    useCallback(
+      (key: string) => readAloudHolder(readAloudItems, key) !== undefined,
+      [readAloudItems],
+    ),
+  );
+  const readingItemId = readAloudHolder(readAloudItems, readingKey);
+  const readingSectionIndex = useMemo(
+    () => sectionIndexOfItem(stickySections, readingItemId),
+    [stickySections, readingItemId],
+  );
+  // A folded silent run shows only its line, at its first turn; a search hit
+  // inside it, or a reading of one of its messages, shows the turns.
+  // Agent-sent runs read the same test.
+  const isSilentRunOpen = useCallback(
+    (run: BotSilentRun): boolean =>
+      openSilentRuns.has(run.headId) ||
+      (searchGroupId !== undefined &&
+        searchGroupId !== null &&
+        run.memberIds.includes(searchGroupId)) ||
+      (readingItemId !== undefined && run.memberIds.includes(readingItemId)),
+    [openSilentRuns, searchGroupId, readingItemId],
+  );
+  // Back-to-back messages from one sender share a single "Message from"
+  // line and one footer under the last of them. Runs follow the rows the
+  // transcript draws now, after the Bot silent-run fold, so a folded turn's
+  // prompt never ends or splits a run that looks unbroken. Messages inside a
+  // turn's body group under that turn's own fold (`TurnGroupRenderer`).
+  const agentSentRows = useMemo(
+    () =>
+      agentSentDrawnRows(stickySections, {
+        pinUserMessages,
+        forkDividerIndex,
+        silentRuns,
+        silentRunOpen: isSilentRunOpen,
+        turnReverted: isTurnReverted,
+      }),
+    [
+      stickySections,
+      pinUserMessages,
+      forkDividerIndex,
+      silentRuns,
+      isSilentRunOpen,
+      isTurnReverted,
+    ],
+  );
+  const agentSentReceivingContext =
+    useAgentSentReceivingContext(receivingContext);
+  const agentSentRunsOfRows = useMemo(
+    () =>
+      agentSentRuns(
+        agentSentRows,
+        agentSentReceivingContext,
+        userMessageCopyText,
+      ),
+    [agentSentRows, agentSentReceivingContext],
+  );
+  // A reading's Stop renders under its run's last message, which a
+  // same-sender append moves, possibly into the next section.
+  const readingFooterItemId = readAloudFooterHolder(
+    readAloudItems,
+    agentSentRunsOfRows,
+    readingKey,
+  );
+  const readingFooterSectionIndex = useMemo(
+    () => sectionIndexOfItem(stickySections, readingFooterItemId),
+    [stickySections, readingFooterItemId],
+  );
   // Standalone transcript items in render order, for the work card stack
   // (see `work-card-stack.ts`). Each standalone message is a row, and one
   // that renders nothing still mounts its wrapper, so it ends a stack. A turn
@@ -2120,6 +2227,9 @@ export function ChatMessageList({
       for (const index of retainedInteractionIndexes) {
         indexes.add(index);
       }
+      if (readingSectionIndex >= 0) indexes.add(readingSectionIndex);
+      if (readingFooterSectionIndex >= 0)
+        indexes.add(readingFooterSectionIndex);
       if (transcriptAnchorSectionIndex !== null) {
         indexes.add(transcriptAnchorSectionIndex);
       }
@@ -2135,6 +2245,8 @@ export function ChatMessageList({
       allTranscriptIndexes,
       materializeTranscriptItems,
       retainedInteractionIndexes,
+      readingSectionIndex,
+      readingFooterSectionIndex,
       isTranscriptSectionMeasured,
       scrollTarget,
       transcriptOverscanLimitsFor,
@@ -3700,7 +3812,7 @@ export function ChatMessageList({
           isLastTurnGroup={index === lastTurnGroupIndex}
           isLastForkableTurnGroup={index === lastForkableTurnGroupIndex}
           onResetToPoint={onResetToPoint}
-          isReverted={revertedUserMessageIds.has(diffTurnId)}
+          isReverted={isTurnReverted(item)}
           targetOverride={targetOverride}
           hideBranchActions={hideBranchActions}
           sourceSdkSessionId={sourceSdkSessionId}
@@ -3749,12 +3861,7 @@ export function ChatMessageList({
     // hit inside it shows the turns.
     const silentRun =
       item.kind === 'turn-group' ? silentRuns.get(key) : undefined;
-    const silentRunOpen =
-      silentRun !== undefined &&
-      (openSilentRuns.has(silentRun.headId) ||
-        (searchGroupId !== undefined &&
-          searchGroupId !== null &&
-          silentRun.memberIds.includes(searchGroupId)));
+    const silentRunOpen = silentRun !== undefined && isSilentRunOpen(silentRun);
     const shown =
       silentRun === undefined ? (
         rendered
@@ -3763,7 +3870,9 @@ export function ChatMessageList({
           <BotSilentRunFold
             count={silentRun.memberIds.length}
             open={silentRunOpen}
-            onToggle={(): void => toggleSilentRun(silentRun.headId)}
+            onToggle={(): void =>
+              setSilentRunOpen(silentRun.headId, !silentRunOpen)
+            }
           />
           {silentRunOpen ? rendered : null}
         </>
@@ -4565,13 +4674,17 @@ export function ChatMessageList({
                                   id={chatId}
                                   hasContent={messages.length > 0}
                                 >
-                                  {primaryBot !== null && chatIsPrimary ? (
-                                    <ChatDetailProvider value="compact">
-                                      {messageList}
-                                    </ChatDetailProvider>
-                                  ) : (
-                                    messageList
-                                  )}
+                                  <AgentSentRunsContextProvider
+                                    runs={agentSentRunsOfRows}
+                                  >
+                                    {primaryBot !== null && chatIsPrimary ? (
+                                      <ChatDetailProvider value="compact">
+                                        {messageList}
+                                      </ChatDetailProvider>
+                                    ) : (
+                                      messageList
+                                    )}
+                                  </AgentSentRunsContextProvider>
                                 </StreamingTranscript>
                               </DisplayedTranscriptContext.Provider>
                             </ChatMessageLookUpProvider>

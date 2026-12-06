@@ -67,10 +67,11 @@ import {
 import {
   isBrowserHistoryShortcutEvent,
   isBrowserSurfaceTarget,
-  isEditableTarget,
+  isHistoryChordClaimed,
   isShortcutEvent,
   isTerminalTarget,
 } from '@/lib/keyboardShortcuts';
+import { runDockedAppAdvisorBackChord } from '@/lib/appAdvisorDockBackChord';
 import { runNewTabShortcut } from '@/lib/newTabShortcut';
 import {
   refreshInAppNotificationPrefs,
@@ -445,6 +446,11 @@ export function AppAdvisorWindowApp(): JSX.Element {
         return;
       }
 
+      // CAN-9059: Back closes the page while it is docked.
+      if (runDockedAppAdvisorBackChord(event)) {
+        return;
+      }
+
       const standalone = useStandaloneChatStore.getState();
       // The shown Bot only (BOTS-09): this renderer owns its chat scope.
       if (standalone.activeChatProjectId !== activeBotProjectId()) {
@@ -475,7 +481,7 @@ export function AppAdvisorWindowApp(): JSX.Element {
       if (
         (isBrowserBackChord || isBrowserForwardChord) &&
         isBrowserSurfaceTarget(event.target) &&
-        !isEditableTarget(event.target)
+        !isHistoryChordClaimed(event)
       ) {
         const browserId = getActiveBrowserId(entryId);
         if (browserId !== null) {

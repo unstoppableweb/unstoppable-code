@@ -168,12 +168,29 @@ export function buildSettingsNavGroups(
   ];
 }
 
+const ACCOUNT_ROW_PREFIX = 'account-';
+
+/** The rail row key for one of your account's pages. */
+export function accountNavRowKey(page: string): string {
+  return `${ACCOUNT_ROW_PREFIX}${page}`;
+}
+
+/**
+ * The account page a rail row opens, from its key, or `null` for any other
+ * row. Desktop search files a page's settings under that page's id.
+ */
+export function accountNavPageForRowKey(key: string): string | null {
+  return key.startsWith(ACCOUNT_ROW_PREFIX)
+    ? key.slice(ACCOUNT_ROW_PREFIX.length)
+    : null;
+}
+
 /** The account's rows, as the flags show them. */
 export function accountNavRows(
   flags: SettingsNavModel['account'],
 ): SettingsNavRow[] {
   return visibleAccountNavItems(flags).map((item) => ({
-    key: `account-${item.key}`,
+    key: accountNavRowKey(item.key),
     label: item.label,
     icon: item.icon,
     href: item.href,

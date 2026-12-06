@@ -156,6 +156,8 @@
     "./node/workspace/instruction-files": "./src/node/workspace/instruction-files.ts",
     "./node/workspace/workspace-instructions": "./src/node/workspace/workspace-instructions.ts",
     "./node/workspace/daemon-workspace-instructions": "./src/node/workspace/daemon-workspace-instructions.ts",
+    "./node/archive/core-archive-list": "./src/node/archive/core-archive-list.ts",
+    "./node/archive/daemon-archive-reads": "./src/node/archive/daemon-archive-reads.ts",
     "./node/workspace/workspace-item-ids": "./src/node/workspace/workspace-item-ids.ts",
     "./node/workspace/workspace-items": "./src/node/workspace/workspace-items.ts",
     "./node/workspace/workspace-note-items": "./src/node/workspace/workspace-note-items.ts",

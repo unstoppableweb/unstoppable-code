@@ -146,6 +146,7 @@ import { sendToAllWindows } from '../lib/window-send';
 import { deleteWorkspaceById } from '../lib/workspace-deletion';
 import { registerIpcHandler } from './register';
 import { archiveWorktree } from '../lib/worktree-archive';
+import { refreshBranchOnConfirmedBranchRefusal } from '../lib/worktree-branch-watcher';
 import { withTypedArchiveRefusal } from '../lib/worktree-discard';
 import { readWorkspaceScriptCommands } from '../lib/script-source-info';
 import { mergeWorkspaceScriptCommands } from '../lib/script-definition-saves';
@@ -1764,28 +1765,36 @@ export function registerWorkspaceHandlers(
       }
 
       const lifecycle = lifecycleCommands(event);
-      const response = await withTypedArchiveRefusal(
-        { ...request, intent: worktreeRemovalIntent(request.lockAfterArchive) },
+      const response = await refreshBranchOnConfirmedBranchRefusal(
+        { projectId: request.workspaceId, worktreeId: request.worktreeId },
+        getWindow,
         () =>
-          lifecycle.archiveWorktree(request, () =>
-            archiveWorktree(
-              {
-                workspaceId: request.workspaceId,
-                worktreeId: request.worktreeId,
-                source: 'multi_repo',
-                expectedKind: 'multi-repo',
-                expectedCreatedAt: request.expectedCreatedAt,
-                expectedBranchName: request.expectedBranchName,
-                deleteBranch: request.deleteBranch,
-                lockAfterArchive: request.lockAfterArchive,
-                deleteWithoutRetentionIfMissing:
-                  request.deleteWithoutRetentionIfMissing,
-                remainingWorktreeOrder: request.remainingWorktreeOrder,
-                expectedRemainingWorktreeOrder:
-                  request.expectedRemainingWorktreeOrder,
-              },
-              { telemetryParent: 'inherit' },
-            ),
+          withTypedArchiveRefusal(
+            {
+              ...request,
+              intent: worktreeRemovalIntent(request.lockAfterArchive),
+            },
+            () =>
+              lifecycle.archiveWorktree(request, () =>
+                archiveWorktree(
+                  {
+                    workspaceId: request.workspaceId,
+                    worktreeId: request.worktreeId,
+                    source: 'multi_repo',
+                    expectedKind: 'multi-repo',
+                    expectedCreatedAt: request.expectedCreatedAt,
+                    expectedBranchName: request.expectedBranchName,
+                    deleteBranch: request.deleteBranch,
+                    lockAfterArchive: request.lockAfterArchive,
+                    deleteWithoutRetentionIfMissing:
+                      request.deleteWithoutRetentionIfMissing,
+                    remainingWorktreeOrder: request.remainingWorktreeOrder,
+                    expectedRemainingWorktreeOrder:
+                      request.expectedRemainingWorktreeOrder,
+                  },
+                  { telemetryParent: 'inherit' },
+                ),
+              ),
           ),
       );
       if (!response.refusal)

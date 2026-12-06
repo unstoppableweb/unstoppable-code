@@ -34,6 +34,48 @@ import { seededWorktreeIdentity } from './seededWorktreeIdentity.mjs';
 const UNSUPPORTED_VM_WARNING =
   "The vm module of Node.js is unsupported in Electron's renderer process";
 
+/** User messages carrying `prompt` across every Cowork task's chats. */
+async function countSentPrompts(window, prompt) {
+  return window.evaluate(async (prompt) => {
+    const { entries } = await window.api.workEntries.list({
+      projectId: 'cowork-default',
+    });
+    let count = 0;
+    for (const entry of entries) {
+      const state = await window.api.chat.getState({
+        projectId: 'cowork-default',
+        worktreeId: entry.id,
+      });
+      for (const tab of state.tabsFile.tabs)
+        for (const message of tab.messages)
+          if (
+            message.role === 'user' &&
+            JSON.stringify(message).includes(prompt)
+          )
+            count += 1;
+    }
+    return count;
+  }, prompt);
+}
+
+/** Queued rows across every Cowork task's chats. */
+async function countQueuedRows(window) {
+  return window.evaluate(async () => {
+    const { entries } = await window.api.workEntries.list({
+      projectId: 'cowork-default',
+    });
+    let count = 0;
+    for (const entry of entries) {
+      const snapshots = await window.api.chat.getChatQueueSnapshot({
+        projectId: 'cowork-default',
+        worktreeId: entry.id,
+      });
+      for (const snapshot of snapshots) count += snapshot.queue.length;
+    }
+    return count;
+  });
+}
+
 test('desktop preload avoids renderer vm and still exposes the IPC bridge', async () => {
   // The launcher seeds flags from their fail-closed defaults; the device AI
   // gateway contract below needs its flag on, as unconfigured builds have it.
@@ -890,6 +932,7 @@ test.describe('native background service recovery', () => {
         ).toEqual(unavailable);
       });
 
+      let homeRetry;
       await test.step('Home creates a canonical task while the service is down', async () => {
         // Observe the real write; never replace or suppress a failed write.
         await launched.electronApp.evaluate(({ ipcMain }) => {
@@ -911,12 +954,35 @@ test.describe('native background service recovery', () => {
             }
           });
         });
+        // Observe the real send; never replace or suppress its outcome.
+        await launched.electronApp.evaluate(({ ipcMain }) => {
+          const send = ipcMain._invokeHandlers.get('chat:send-message');
+          if (!send) throw new Error('Missing chat:send-message handler');
+          globalThis.recoveryHomeSends = [];
+          ipcMain.removeHandler('chat:send-message');
+          ipcMain.handle('chat:send-message', async (...args) => {
+            const call = {
+              request: JSON.stringify(args.slice(1)),
+              outcome: null,
+            };
+            globalThis.recoveryHomeSends.push(call);
+            try {
+              const result = await send(...args);
+              call.outcome = { ok: true, result };
+              return result;
+            } catch (error) {
+              call.outcome = { ok: false, error: String(error) };
+              throw error;
+            }
+          });
+        });
         const home = await new CanopyAppDriver(window).openHomeForProject(
           'cowork-default',
         );
         const prompt = 'Keep these recovery notes in a new task.';
         await home.getByTestId('home-composer-editor').fill(prompt);
         await home.getByTestId('home-send-button').click();
+        const homeSendClickedAt = new Date().toISOString();
         await expect
           .poll(() =>
             launched.electronApp.evaluate(() => globalThis.recoveryHomeCreate),
@@ -944,59 +1010,110 @@ test.describe('native background service recovery', () => {
             }, entryId),
           )
           .toBe(true);
-        await expect(home.getByTestId('home-composer-error')).toHaveCount(0);
-        await expect(
-          window.getByTestId('panel-content-chat').getByText(prompt).first(),
-        ).toBeVisible();
-        await expect
-          .poll(() =>
-            window.evaluate(
-              async ({ entryId, prompt }) => {
-                const state = await window.api.chat.getState({
-                  projectId: 'cowork-default',
-                  worktreeId: entryId,
-                });
-                return state.tabsFile.tabs.some((tab) =>
-                  tab.messages.some(
-                    (message) =>
-                      message.role === 'user' &&
-                      JSON.stringify(message).includes(prompt),
-                  ),
-                );
+        // CAN-6986: no background service admits the turn, so the send is
+        // refused within seconds before anything is saved. Home keeps the
+        // draft in its composer, ready to send again, under the background
+        // service notice; nothing is sent and nothing is queued.
+        const mainLogPath = path.join(userDataDir, 'logs/main.log');
+        const readMainLog = () =>
+          existsSync(mainLogPath) ? readFileSync(mainLogPath, 'utf8') : '';
+        const homeSends = () =>
+          launched.electronApp.evaluate(
+            (_electron, prompt) =>
+              globalThis.recoveryHomeSends
+                .filter((call) => call.request.includes(prompt))
+                .map((call) => call.outcome),
+            prompt,
+          );
+        try {
+          // The send reached main once and main answered it.
+          await expect.poll(homeSends, { timeout: 5_000 }).toMatchObject([
+            {
+              ok: true,
+              result: {
+                refusedSend: { code: 'background_service_unavailable' },
               },
-              { entryId, prompt },
+            },
+          ]);
+          await expect(home.getByTestId('home-composer-editor')).toHaveText(
+            prompt,
+            { timeout: 5_000 },
+          );
+          await expect(home.getByTestId('home-send-button')).toBeEnabled({
+            timeout: 5_000,
+          });
+          await expect(
+            window.getByTestId('background-service-notice'),
+          ).toContainText("Couldn't reach the background service");
+          expect(await countSentPrompts(window, prompt)).toBe(0);
+          expect(await countQueuedRows(window)).toBe(0);
+          // Refused before save: the turn never tried to start.
+          const sendLog = readMainLog();
+          expect(sendLog).not.toContain('TurnWorkerUnavailableError');
+          expect(sendLog).not.toContain(
+            "Error occurred in handler for 'chat:send-message'",
+          );
+          homeRetry = { home, prompt };
+          expect(
+            await window.evaluate(() => window.recoveryHomeErrors),
+          ).toEqual([]);
+          expect(
+            await window.evaluate(() => window.recoveryCrashToasts),
+          ).toEqual([]);
+          await expect(
+            window
+              .locator('[data-toast-id]')
+              .filter({ hasText: 'Something went wrong' }),
+          ).toHaveCount(0);
+          await expect(
+            window.getByTestId('background-service-notice'),
+          ).toHaveCount(1);
+          await expect(
+            window.getByTestId('background-service-notice-retry'),
+          ).toBeVisible();
+          await test.info().attach('unavailable-project-refresh-warnings', {
+            body: JSON.stringify(
+              await window.evaluate(() => window.recoveryRefreshWarnings),
             ),
-          )
-          .toBe(true);
-        expect(await window.evaluate(() => window.recoveryHomeErrors)).toEqual(
-          [],
-        );
-        expect(await window.evaluate(() => window.recoveryCrashToasts)).toEqual(
-          [],
-        );
-        await expect(
-          window
-            .locator('[data-toast-id]')
-            .filter({ hasText: 'Something went wrong' }),
-        ).toHaveCount(0);
-        await expect(
-          window.getByTestId('background-service-notice'),
-        ).toHaveCount(1);
-        await expect(
-          window.getByTestId('background-service-notice-retry'),
-        ).toBeVisible();
-        await test.info().attach('unavailable-project-refresh-warnings', {
-          body: JSON.stringify(
+            contentType: 'application/json',
+          });
+          expect(
             await window.evaluate(() => window.recoveryRefreshWarnings),
-          ),
-          contentType: 'application/json',
-        });
-        expect(
-          await window.evaluate(() => window.recoveryRefreshWarnings),
-        ).toEqual([]);
-        expect(
-          await window.evaluate(() => window.api.backgroundService.getStatus()),
-        ).toEqual(unavailable);
+          ).toEqual([]);
+          expect(
+            await window.evaluate(() =>
+              window.api.backgroundService.getStatus(),
+            ),
+          ).toEqual(unavailable);
+        } catch (error) {
+          const observed = async (read) => {
+            try {
+              return JSON.stringify(await read());
+            } catch (reason) {
+              return `unreadable (${String(reason)})`;
+            }
+          };
+          console.log(
+            `[CAN-6986 diagnostic] Home send clicked at ${homeSendClickedAt}; core.workspace.* in main.log: ${JSON.stringify(
+              readMainLog()
+                .split('\n')
+                .filter((line) => line.includes('core.workspace.')),
+            )}`,
+          );
+          console.log(
+            `[CAN-6986 diagnostic] chat:send-message outcomes: ${await observed(
+              homeSends,
+            )}; countSentPrompts: ${await observed(() =>
+              countSentPrompts(window, prompt),
+            )}; countQueuedRows: ${await observed(() =>
+              countQueuedRows(window),
+            )}\nmain.log tail:\n${readMainLog()
+              .split('\n')
+              .slice(-300)
+              .join('\n')}`,
+          );
+          throw error;
+        }
       });
 
       expect(bridge.restage('packaged daemon')).toBe('restaged');
@@ -1039,6 +1156,19 @@ test.describe('native background service recovery', () => {
         { state: 'running', startIdentity: descriptor.startIdentity },
       );
       expect((await readRoots()).roots.length).toBeGreaterThan(0);
+
+      await test.step('Sending the kept draft from Home again sends it exactly once', async () => {
+        const { home, prompt } = homeRetry;
+        await home.getByTestId('home-send-button').click();
+        await expect(
+          window.getByTestId('panel-content-chat').getByText(prompt).first(),
+        ).toBeVisible();
+        await expect.poll(() => countSentPrompts(window, prompt)).toBe(1);
+        // A second turn from the refused send would show here.
+        await window.waitForTimeout(3_000);
+        expect(await countSentPrompts(window, prompt)).toBe(1);
+        expect(await countQueuedRows(window)).toBe(0);
+      });
     } finally {
       await cleanUpRecoveryFixture({
         launched,

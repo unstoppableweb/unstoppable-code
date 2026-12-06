@@ -326,13 +326,14 @@ export async function runPairedQueueAction(
       return;
     }
     // A delivery row's stale refusal arrives as its code (CAN-8365); the row
-    // lets only that move its base (CAN-8838). Best effort: a miss keeps the
+    // lets only that move its base (CAN-8838). Only a revision conflict is
+    // stale (CAN-8921): any other refusal, and an older host's, keeps the
     // base, so a retry is refused again rather than overwriting.
     if (
       rejectRefusal &&
       action.kind === 'delivery' &&
       error instanceof Error &&
-      resolveIpcAppError(error)?.code === 'external.state_changed'
+      resolveIpcAppError(error)?.code === 'external.message_changed'
     )
       // Read as this computer's own refusal reads, without the IPC wrapper.
       throw new InputDeliveryRefusal(extractIpcErrorMessage(error), 'stale');

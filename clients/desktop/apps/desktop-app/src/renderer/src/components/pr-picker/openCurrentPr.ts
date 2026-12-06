@@ -1,4 +1,5 @@
 import { useChatStore } from '@/stores/chatStore';
+import { activeChatSelection } from '@/stores/chat/active-chat-selection';
 import { useGitHubStore } from '@/stores/githubStore';
 import {
   useNavigationStore,
@@ -6,6 +7,7 @@ import {
 } from '@/stores/navigationStore';
 import { isCoworkChatTarget } from '@/lib/cowork';
 import { openUrlExternally } from './openUrlExternally';
+import { isPairedComputerId } from '@canopy/protocol/authority-qualified-id';
 
 export type OpenCurrentPrResult =
   | { kind: 'opened'; option: PrPickerOption }
@@ -40,8 +42,14 @@ function collectWorktreePrOptions(
 }
 
 export function openCurrentWorktreePr(): OpenCurrentPrResult {
-  const selection = useChatStore.getState().selectedWorktree;
-  if (!selection || isCoworkChatTarget(selection.projectId)) {
+  // The task shown. The picker stays on this computer's tasks: a task on
+  // another computer opens nothing here (CAN-7778).
+  const selection = activeChatSelection(useChatStore.getState());
+  if (
+    !selection ||
+    isCoworkChatTarget(selection.projectId) ||
+    isPairedComputerId(selection.projectId)
+  ) {
     return { kind: 'no-worktree' };
   }
 

@@ -36,6 +36,8 @@ export async function createAgentChatWorktree(input: {
   /** BOTS-21: the creating Bot, from the trusted caller only. */
   createdBy?: TaskCreator;
   interfacePort: AgentInterfacePort;
+  /** The window the new worktree's setup scripts report to. */
+  getWindow: () => BrowserWindow | null;
 }): Promise<AgentChatWorktreeResult> {
   const { workspaceId, baseWorktreeId, baseBranch, interfacePort } = input;
   const kind = getWorkspaceType(workspaceId);
@@ -58,7 +60,7 @@ export async function createAgentChatWorktree(input: {
       replayed = true;
     },
     startPostCreateSetup: true,
-    getWindow: (): BrowserWindow | null => interfacePort.legacyWindow(),
+    getWindow: input.getWindow,
     deferGitSetup: true,
     onGitReady: (payload: WorktreeGitReadyEvent): void => {
       interfacePort.publishCreatedWorktreeGitReady(payload);

@@ -1,4 +1,5 @@
 import { memo, useContext, type JSX } from 'react';
+import { isPairedComputerId } from '@canopy/protocol/authority-qualified-id';
 import { isActivitySectionVisibleForWorkspaceType } from '@canopy/app-state';
 import { getHookTriggerDisplayName } from '@canopy/desktop-shared/hooks';
 import type { ActivitySectionId } from '@canopy/desktop-shared/types';
@@ -36,8 +37,11 @@ export const HookInfoBanner = memo(function HookInfoBanner({
     minute: '2-digit',
   });
   const hookName = getHookTriggerDisplayName(triggerName);
+  // Another computer's hooks are that computer's: plain text there (CAN-8572).
   const worktreeKey =
-    target === null ? null : `${target.projectId}/${target.worktreeId}`;
+    target === null || isPairedComputerId(target.projectId)
+      ? null
+      : `${target.projectId}/${target.worktreeId}`;
   const openHooks =
     worktreeKey !== null &&
     originChatTabId !== undefined &&

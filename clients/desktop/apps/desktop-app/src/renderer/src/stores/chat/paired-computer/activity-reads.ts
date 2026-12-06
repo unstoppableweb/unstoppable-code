@@ -19,7 +19,7 @@ type ActivityLiveBgTask = ActivityLiveBgTasksChatState['liveTasks'][number];
 const TEXT_LIMIT = 512;
 const LIST_LIMIT = 200;
 
-function isRecord(value: unknown): value is Record<string, unknown> {
+export function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
@@ -27,7 +27,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 export const isPairedLocalChatId = (id: string): boolean =>
   /^[^:/]{1,256}$/.test(id);
 
-const text = (value: unknown): string | null =>
+export const text = (value: unknown): string | null =>
   typeof value === 'string' ? value.slice(0, TEXT_LIMIT) : null;
 
 const LIVE_TASK_TEXT_FIELDS = [
@@ -80,10 +80,10 @@ const SUMMARY_TEXT_LIMIT = 4_000;
 /** As many highlights, and as many repos, as one summary carries. */
 const SUMMARY_LIST_LIMIT = 50;
 
-const prose = (value: unknown): string | null =>
+export const prose = (value: unknown): string | null =>
   typeof value === 'string' ? value.slice(0, SUMMARY_TEXT_LIMIT) : null;
 
-const count = (value: unknown): number | null =>
+export const count = (value: unknown): number | null =>
   typeof value === 'number' && Number.isSafeInteger(value) && value >= 0
     ? value
     : null;

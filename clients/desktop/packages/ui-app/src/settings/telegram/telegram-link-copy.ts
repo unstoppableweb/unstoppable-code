@@ -19,7 +19,7 @@ export const TELEGRAM_UNNAMED_ACCOUNT = 'Your account';
 /** The same, inside a sentence. */
 export const TELEGRAM_UNNAMED_ACCOUNT_PHRASE = 'your Telegram account';
 
-/** The Not connected row: on desktop, `this computer`; on web, yours. */
+/** The Available row: on desktop, `this computer`; on web, yours. */
 export function telegramConnectRowText(
   appName: string,
   onThisComputer: boolean,

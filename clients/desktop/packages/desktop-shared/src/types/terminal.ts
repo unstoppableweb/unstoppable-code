@@ -256,3 +256,60 @@ export type UpdateTerminalSettingsResponse =
       error: { code: 'conflict'; message: string; settings: TerminalSettings };
     }
   | { ok: false; error: { code: 'invalid'; message: string } };
+
+/**
+ * A task's own worktree on this computer, named by another computer's
+ * one-window view (CAN-7779). The host serves it only to a paired
+ * controller's bridge, and only for plain shells of that worktree.
+ */
+export interface TerminalTaskScope {
+  projectId: string;
+  worktreeId: string;
+}
+
+/** A shell in the task's worktree: no command, no absolute path. */
+export interface TerminalTaskSpawnRequest extends TerminalTaskScope {
+  selectedRepoId?: string;
+  relativeCwd?: string;
+  terminalProfileId?: TerminalShellProfileId;
+  cols: number;
+  rows: number;
+}
+
+/** A task's shell as another computer sees it: never its cwd or shell path. */
+export interface TerminalTaskEntry extends TerminalTaskScope {
+  id: string;
+  shellBasename: string;
+  createdAt: number;
+  running?: boolean;
+}
+
+export interface TerminalTaskTarget extends TerminalTaskScope {
+  terminalId: string;
+}
+
+export interface TerminalTaskWriteRequest extends TerminalTaskTarget {
+  data: string;
+  idempotencyKey?: string;
+}
+
+export interface TerminalTaskResizeRequest extends TerminalTaskTarget {
+  cols: number;
+  rows: number;
+}
+
+/** A long-poll for the shell's output past `fromSeq`, a byte offset. */
+export interface TerminalTaskReadOutputRequest extends TerminalTaskTarget {
+  fromSeq: number;
+}
+
+export interface TerminalTaskReadOutputResponse {
+  /** At most 64 KiB of raw output, from the request's offset or later. */
+  data: Uint8Array;
+  /** The offset to read from next. */
+  nextSeq: number;
+  /** Output before `data` left the replay window, so it starts later. */
+  truncatedBefore: boolean;
+  /** The shell ended; nothing more will come. */
+  exited: boolean;
+}

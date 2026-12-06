@@ -41,6 +41,16 @@ export class WorkEntryRegistryRevisionConflictError extends Error {
   }
 }
 
+/**
+ * A reorder whose ids are not every registry row exactly once. It keeps the
+ * plain `Error` name, so an IPC caller reads the same text it always has.
+ */
+export class WorkEntryReorderMismatchError extends Error {
+  public constructor() {
+    super('Work entry reorder does not match entries');
+  }
+}
+
 export class WorkEntryRowIncarnationConflictError extends Error {
   public readonly entryId: string;
   public readonly expectedCreatedAt: string;

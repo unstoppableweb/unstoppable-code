@@ -43,7 +43,7 @@ export interface PairedComputerFeatureSupport {
   readonly ticket?: string;
   /**
    * The one-window capability that turns the row on for a computer that
-   * announces it. Only `newChat` has one.
+   * announces it: `newChat`'s and `pullRequest`'s.
    */
   readonly servedWhenAnnounced?: string;
 }
@@ -73,6 +73,9 @@ export const PAIRED_COMPUTER_FEATURES: Readonly<
     commands: [],
     ticket: 'CAN-7777',
   },
+  // Its pull request shows read-only in Activity where that computer
+  // announces `pullRequestReads` (CAN-7778). Open current PR stays on this
+  // computer's tasks until CAN-9196; its Git and GitHub actions come later.
   pullRequest: {
     supported: false,
     panelKinds: [],

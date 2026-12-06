@@ -1,4 +1,5 @@
 import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
+import { IPC_CHANNELS } from '@canopy/desktop-shared/types';
 import type {
   ApprovalAutoResolvedEvent,
   ApprovalMode,
@@ -28,6 +29,7 @@ import type {
   PairedComputerState,
   PairedComputerUpdate,
   PairedComputersApi,
+  WorktreePrStatus,
   WorktreeSummaryData,
   WorktreeSummaryGeneratingEvent,
   WorktreeSummaryUpdatedEvent,
@@ -94,7 +96,10 @@ import {
   pairedLiveChatState,
   pairedWorktreeSummary,
 } from './activity-reads';
+import { pairedWorktreePrStatus } from './pull-request-reads';
+import type { PairedPrRefresh } from '../../githubStore';
 import {
+  mintPairedFenceToken,
   pairedDeviceReadFence,
   pairedReadFence,
   type PairedFenceToken,
@@ -160,6 +165,13 @@ interface PairedTaskScope {
   readonly worktreeId: string;
 }
 
+/** A paired task's pull request status push, its ids qualified (CAN-7778). */
+export interface PairedPrStatusPush {
+  readonly projectId: string;
+  readonly worktreeId: string;
+  readonly status: WorktreePrStatus | null;
+}
+
 /** A paired task's summary push, its ids qualified (CAN-7777). */
 export type PairedSummaryPush =
   | ({ readonly kind: 'summary' } & WorktreeSummaryUpdatedEvent)
@@ -220,6 +232,19 @@ export interface PairedComputerChatBackendCore {
     scope: PairedTaskScope,
   ) => Promise<WorktreeSummaryData | null>;
   readonly onSummaryPush: (cb: (push: PairedSummaryPush) => void) => () => void;
+  /**
+   * Asks a paired task's computer to look up its pull request with its own
+   * GitHub credentials (CAN-7778), where it announces `pullRequestReads`;
+   * the status arrives as a push, for a declared scope only, validated. A
+   * known-PR refresh answers whether that computer knew one.
+   */
+  readonly refreshPullRequest: (
+    scope: PairedTaskScope,
+    refresh: PairedPrRefresh,
+  ) => Promise<boolean>;
+  readonly onPrStatusPush: (
+    cb: (push: PairedPrStatusPush) => void,
+  ) => () => void;
   /**
    * Once the account is confirmed the same: replays the pushes held while
    * it was unconfirmed, in order, and reads every computer's approvals.
@@ -827,6 +852,7 @@ export function createPairedComputerChatBackendCore(
   >();
   const liveTasksPushListeners = new Set<(event: LiveBgTasksPush) => void>();
   const summaryPushListeners = new Set<(push: PairedSummaryPush) => void>();
+  const prStatusPushListeners = new Set<(push: PairedPrStatusPush) => void>();
 
   function requireApi(): PairedComputersApi {
     const api = options.getApi();
@@ -1313,6 +1339,30 @@ export function createPairedComputerChatBackendCore(
                 : { kind: 'summary', ...scope, summary };
           if (push !== null)
             for (const listener of summaryPushListeners) listener(push);
+          return;
+        }
+        case 'github:pr-status-event': {
+          // Only for a task in a scope this window declared, and validated
+          // (CAN-7778).
+          if (
+            !isRecord(payload) ||
+            typeof payload.projectId !== 'string' ||
+            typeof payload.worktreeId !== 'string' ||
+            !isScopeDeclaredOnDevice(
+              device,
+              payload.projectId,
+              payload.worktreeId,
+            )
+          )
+            return;
+          const status = pairedWorktreePrStatus(payload.status);
+          if (status === undefined) return;
+          const push: PairedPrStatusPush = {
+            projectId: qualifyPairedId(deviceId, payload.projectId),
+            worktreeId: qualifyPairedId(deviceId, payload.worktreeId),
+            status,
+          };
+          for (const listener of prStatusPushListeners) listener(push);
           return;
         }
         case 'approval:auto-resolved': {
@@ -1978,6 +2028,37 @@ export function createPairedComputerChatBackendCore(
       const value = pairedLiveBgTasks(id, raw);
       return value === null ? null : { value };
     });
+  }
+
+  function refreshPullRequest(
+    scope: PairedTaskScope,
+    refresh: PairedPrRefresh,
+  ): Promise<boolean> {
+    const task = parsePairedDeviceScope(scope);
+    // A refresh can make that computer poll and save, so it goes as a
+    // fenced dispatch: it waits out a pending account check and goes only if
+    // the pairing and account still hold.
+    return dispatchToDevice(
+      mintPairedFenceToken(task.deviceId),
+      task.deviceId,
+      'pullRequestReads',
+      refresh.kind === 'refresh'
+        ? IPC_CHANNELS.githubRequestRefresh
+        : refresh.kind === 'fast'
+          ? IPC_CHANNELS.githubRequestFastRefresh
+          : IPC_CHANNELS.githubRequestKnownPrFastRefresh,
+      [
+        {
+          projectId: task.projectId,
+          worktreeId: task.worktreeId,
+          ...(refresh.kind === 'fast' && refresh.skipIfFresh !== undefined
+            ? { skipIfFresh: refresh.skipIfFresh }
+            : {}),
+        },
+      ],
+      (value): value is boolean | undefined =>
+        value === undefined || typeof value === 'boolean',
+    ).then((raw) => raw === true);
   }
 
   function readWorktreeSummary(
@@ -2771,6 +2852,8 @@ export function createPairedComputerChatBackendCore(
     onLiveTasksPush: (cb) => addListener(liveTasksPushListeners, cb),
     readWorktreeSummary,
     onSummaryPush: (cb) => addListener(summaryPushListeners, cb),
+    refreshPullRequest,
+    onPrStatusPush: (cb) => addListener(prStatusPushListeners, cb),
     releaseHeldUpdates,
     setInterest,
     reacquireRemoteControlOffDevices,

@@ -37,6 +37,7 @@ import type { ProjectDeletionPendingRecovery } from '@canopy/protocol/remote-con
 import type { AntigravityModelEntry } from '@canopy/execution-engine/lib/antigravity-models';
 import type { OrganizationLayerView } from './lib/organization-capabilities';
 import type { CustomSkillActionFile } from './lib/custom-skill-action-files';
+import type { ProjectsLoadResult } from './workspace-read-revisions';
 import type { AssistantMode } from '@canopy/execution-engine/types/assistant-mode';
 import type { WorkspaceType } from '@canopy/execution-engine/types/workspace-type';
 import type {
@@ -8952,8 +8953,13 @@ export interface ChatSendRefusal {
    * `model_gateway_refused`: an enforced organization gateway excludes the
    * model's route. `remote_provider_move_refused`: another device's send
    * would move a started chat to another provider (CAN-8169).
+   * `background_service_unavailable`: no background service admitted the
+   * send's turn, so nothing was sent (CAN-6986).
    */
-  code: 'model_gateway_refused' | 'remote_provider_move_refused';
+  code:
+    | 'model_gateway_refused'
+    | 'remote_provider_move_refused'
+    | 'background_service_unavailable';
   /** Host-authored sentence for the composer notice. */
   message: string;
 }
@@ -19563,7 +19569,7 @@ export interface CanopyApi {
    */
   lookUpSelection: () => Promise<void>;
   notifyStartupUnlocked: () => Promise<void>;
-  loadProjects: () => Promise<SidebarItemsFile>;
+  loadProjects: () => Promise<ProjectsLoadResult>;
   getDesktopSessionSnapshot: (
     args: DesktopSessionSnapshotArgs,
   ) => Promise<RemoteControlSessionShellState>;
@@ -26088,6 +26094,24 @@ export interface AppAdvisorWindowCloseOptions {
    * window instead of closing it outright.
    */
   readonly minimize?: boolean;
+  /**
+   * Close only while the page is docked in the main window (CAN-9059: Back).
+   * Main checks its own placement at the close and otherwise does nothing,
+   * so a stale renderer never hides a floating panel or separate window
+   * opened meanwhile.
+   */
+  readonly onlyIfDocked?: boolean;
+}
+
+/** Main's reply to a close request. */
+export interface AppAdvisorWindowCloseResult extends AppAdvisorWindowState {
+  /**
+   * Set only on the reply to `{ onlyIfDocked: true }` (CAN-9059: Back):
+   * `closed` when this request hid the docked page, `refused` when main
+   * changed nothing because the page was not docked (already hidden, or
+   * showing as the floating panel or separate window).
+   */
+  readonly dockOnlyClose?: 'closed' | 'refused';
 }
 
 /** The kind of event an App Advisor watcher waits for; see `AgentWatcherTriggerType`. */
@@ -27098,7 +27122,7 @@ export interface AppAdvisorApi {
    */
   closeWindow(
     options?: AppAdvisorWindowCloseOptions,
-  ): Promise<AppAdvisorWindowState>;
+  ): Promise<AppAdvisorWindowCloseResult>;
   /**
    * Intentionally stateful and not idempotent: if visible the window is
    * hidden; if hidden or missing the window is opened with the supplied
@@ -28712,6 +28736,13 @@ export const IPC_CHANNELS = {
   terminalSaveWorktreeState: REMOTE_IPC_CHANNELS.terminalSaveWorktreeState,
   terminalList: REMOTE_IPC_CHANNELS.terminalList,
   terminalListProfiles: 'terminal:list-profiles',
+  // A task's own shells, for another computer's one-window view (CAN-7779).
+  terminalTaskSpawn: 'terminal:task-spawn',
+  terminalTaskWrite: 'terminal:task-write',
+  terminalTaskResize: 'terminal:task-resize',
+  terminalTaskKill: 'terminal:task-kill',
+  terminalTaskList: 'terminal:task-list',
+  terminalTaskReadOutput: 'terminal:task-read-output',
   terminalGetSettings: 'terminal:get-settings',
   terminalUpdateSettings: 'terminal:update-settings',
   // Daemon window admission for this app's own windows (CAN-8068).
@@ -29602,6 +29633,14 @@ export type {
   TerminalWindowStreamOpen,
   TerminalWriteDisposition,
   TerminalWriteRequest,
+  TerminalTaskEntry,
+  TerminalTaskReadOutputRequest,
+  TerminalTaskReadOutputResponse,
+  TerminalTaskResizeRequest,
+  TerminalTaskScope,
+  TerminalTaskSpawnRequest,
+  TerminalTaskTarget,
+  TerminalTaskWriteRequest,
   SaveWorktreeTerminalStateRequest,
   WorktreeTerminalLayoutState,
   WorktreeTerminalState,

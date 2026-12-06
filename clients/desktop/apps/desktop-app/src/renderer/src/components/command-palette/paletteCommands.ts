@@ -40,6 +40,7 @@ import { useActivityStore } from '@/stores/activityStore';
 import { useAppAdvisorStore } from '@/stores/appAdvisorStore';
 import { useChatStore } from '@/stores/chatStore';
 import { activeChatSelection } from '@/stores/chat/active-chat-selection';
+import { isPairedComputerId } from '@canopy/protocol/authority-qualified-id';
 import { createChatFromPress } from '@/stores/chat/paired-create-chat';
 import { useNavigationStore } from '@/stores/navigationStore';
 import { isPageAvailable } from '@/lib/navigation/page-availability';
@@ -597,9 +598,13 @@ export function buildBaseCommands(
               };
         }
         case 'open-current-pr': {
+          // The task shown; a task on another computer has no picker here
+          // (CAN-7778).
+          const shown = activeChatSelection(chat);
           if (
-            !latestSelectedWorktree ||
-            isCoworkChatTarget(latestSelectedWorktree.projectId)
+            !shown ||
+            isCoworkChatTarget(shown.projectId) ||
+            isPairedComputerId(shown.projectId)
           ) {
             return {
               closePalette: false,

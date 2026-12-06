@@ -3,6 +3,7 @@
 import type { JSX, ReactNode } from 'react';
 import {
   DetailMoreMenu,
+  Dot,
   SettingsMarkLabel,
   SettingsRowsRow,
   StatusLabel,
@@ -24,6 +25,7 @@ import {
   MESSAGING_RESUME_LABEL,
 } from './messaging-apps-copy';
 import { MessagingChannelMark } from './MessagingChannelMark';
+import { useMessagingAppList } from './messaging-app-list';
 
 /**
  * A linked identity's More menu (the design review, 2026-12-03): Pause or
@@ -91,11 +93,17 @@ export interface MessagingAppRowProps {
   readonly state: ReactNode;
   /** The state is a problem: drawn in the attention ink. */
   readonly attention?: boolean;
+  /**
+   * The link starts work now: active, available, on an online computer that
+   * is listening. In the Connected list it puts the connection dot on the
+   * mark; a paused, offline or not-listening row says so in its state line.
+   */
+  readonly working?: boolean;
   /** A short label after the state, such as "Needs update". */
   readonly badge?: ReactNode;
   /** At most one button that fixes the row, or connects it. */
   readonly fix?: ReactNode;
-  /** A linked identity's More menu; absent on a Not connected row. */
+  /** A linked identity's More menu; absent on an Available row. */
   readonly menu?: MessagingAppMenu;
   /**
    * The menu's accessible name, such as the workspace's name. Where the
@@ -123,6 +131,7 @@ export function MessagingAppRow({
   privateTitle = false,
   state,
   attention = false,
+  working = false,
   badge,
   fix,
   menu,
@@ -133,6 +142,7 @@ export function MessagingAppRow({
   children,
 }: MessagingAppRowProps): JSX.Element {
   const privacy = useSettingsPrivacy();
+  const live = useMessagingAppList() === 'connected' && working;
   const items = menu === undefined ? [] : menuItems(menu, testIdPrefix);
   const name =
     privacy.blockClassName === '' || menuFallbackName === undefined
@@ -143,7 +153,20 @@ export function MessagingAppRow({
       dataTestId={`${testIdPrefix}-row`}
       label={
         <SettingsMarkLabel
-          mark={<MessagingChannelMark channel={channel} />}
+          mark={
+            live ? (
+              <span className="relative flex size-4">
+                <MessagingChannelMark channel={channel} />
+                <Dot
+                  tone="success"
+                  data-testid={`${testIdPrefix}-connected-dot`}
+                  className="absolute -bottom-0.5 -right-0.5"
+                />
+              </span>
+            ) : (
+              <MessagingChannelMark channel={channel} />
+            )
+          }
           title={
             <span
               className={withPrivacyClass(

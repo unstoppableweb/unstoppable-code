@@ -37,6 +37,10 @@ import {
 } from './main-process-logging';
 import { getWorkspaceWorktreeDir } from './paths';
 import { getSidebarItemsPreserveWorkspaceIds } from './sidebar-items-preservation';
+import {
+  readCheckoutBranch,
+  WorktreeBranchChangedError,
+} from './worktree-archive-branch-check';
 import { invalidateWorktreeStats } from './worktree-service';
 import { observeWorktreeGit } from './worktree-git-observations';
 import { registerWorktreeGitReadyHook } from './worktree-git-ready-hooks';
@@ -295,7 +299,7 @@ function createDesktopPorts(
  */
 async function persistBranchChange(
   event: WorktreeBranchChangedEvent,
-): Promise<BranchRecordOutcome> {
+): Promise<{ outcome: BranchRecordOutcome; error?: unknown }> {
   return observeWorktreeGit({
     kind: 'branch',
     workspaceId: event.projectId,
@@ -303,9 +307,12 @@ async function persistBranchChange(
     branchName: event.branchName,
     ...(event.repoId ? { repoId: event.repoId } : {}),
   }).then(
-    (outcome) => outcome.status,
-    (error: unknown) =>
-      error instanceof WorktreeRecordRefusedError ? 'refused' : 'failed',
+    (outcome) => ({ outcome: outcome.status }),
+    (error: unknown) => ({
+      outcome:
+        error instanceof WorktreeRecordRefusedError ? 'refused' : 'failed',
+      error,
+    }),
   );
 }
 
@@ -314,21 +321,25 @@ async function persistBranchChange(
  * on a branch change, and the branch namer calls it after its own rename so
  * the sidebar does not depend on a watch being attached. Both fire within
  * moments of the rename, so recording the same branch twice keeps the name.
- * The observer already holds it, so its next HEAD event is a no-op. Like any
+ * Once the write is saved the observer holds it, so its next HEAD event is a
+ * no-op; a HEAD event during the write records it a second time. Like any
  * branch observation, the second write still clears a recorded PR status.
  */
 export async function recordWorktreeBranchChange(
   event: WorktreeBranchChangedEvent,
   getWindow: () => BrowserWindow | null,
 ): Promise<void> {
-  active?.observer.noteRecorded({
-    workspaceId: event.projectId,
-    worktreeId: event.worktreeId,
-    branchName: event.branchName,
-    ...(event.repoId ? { repoId: event.repoId } : {}),
-  });
   invalidateWorktreeStats(event.projectId, event.worktreeId);
-  const outcome = await persistBranchChange(event);
+  const { outcome, error } = await persistBranchChange(event);
+  // Only a saved branch is held: after a failed or refused write, the HEAD
+  // event for it still records.
+  if (outcome === 'recorded' || outcome === 'unchanged')
+    active?.observer.noteRecorded({
+      workspaceId: event.projectId,
+      worktreeId: event.worktreeId,
+      branchName: event.branchName,
+      ...(event.repoId ? { repoId: event.repoId } : {}),
+    });
   // A dropped write leaves the sidebar on the old name until the next start.
   const log =
     outcome === 'failed' || outcome === 'refused'
@@ -337,6 +348,7 @@ export async function recordWorktreeBranchChange(
   log('Worktree branch recorded', {
     key: `${event.projectId}/${event.worktreeId}/${event.repoId ?? 'root'}`,
     outcome,
+    ...(error === undefined ? {} : { error: describeError(error) }),
   });
 
   const window = getWindow();
@@ -344,6 +356,46 @@ export async function recordWorktreeBranchChange(
     return;
   }
   sendToWindow(window, IPC_CHANNELS.worktreeBranchChanged, event);
+}
+
+/**
+ * Runs an archive confirmed for a branch. When git refuses it because the
+ * checkout is on another branch, the record and the sidebar take the branch
+ * git shows before the refusal returns, so confirming again names it.
+ *
+ * The branch is read again here, not taken from the refusal: the refusal's
+ * read can be older than a branch the watcher recorded since, and recording
+ * it would put the record back on a branch git has left.
+ */
+export async function refreshBranchOnConfirmedBranchRefusal<T>(
+  target: { projectId: string; worktreeId: string },
+  getWindow: () => BrowserWindow | null,
+  run: () => Promise<T>,
+): Promise<T> {
+  try {
+    return await run();
+  } catch (error) {
+    if (error instanceof WorktreeBranchChangedError) {
+      // A refusal names the single checkout or the workspace root, and
+      // both live in the worktree directory.
+      const observed = await readCheckoutBranch(
+        getWorkspaceWorktreeDir(target.projectId, target.worktreeId),
+      );
+      if (
+        observed.kind === 'branch' &&
+        observed.name !== error.confirmedBranchName
+      )
+        await recordWorktreeBranchChange(
+          {
+            ...target,
+            branchName: observed.name,
+            ...(error.repoId ? { repoId: error.repoId } : {}),
+          },
+          getWindow,
+        );
+    }
+    throw error;
+  }
 }
 
 export interface WorktreeBranchObserverOptions {

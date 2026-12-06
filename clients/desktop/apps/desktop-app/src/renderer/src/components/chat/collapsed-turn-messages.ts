@@ -10,17 +10,20 @@ import type { DisplayMessage } from './types';
  * What a finished turn folded under its "Worked for" header still shows: its
  * final messages, and from the rest only what the person reads or acts on:
  * visuals, safety notices, questions waiting for an answer, voice mode turns
- * (CAN-8468), and tool calls `keepsOwnRow` keeps (a Bot proposal that waits
- * for an answer, CAN-8163).
+ * (CAN-8468), tool calls `keepsOwnRow` keeps (a Bot proposal that waits
+ * for an answer, CAN-8163), and the message `keepsMessageId` names (an
+ * agent-sent steer being read aloud, which keeps its Stop on screen).
  */
 export function collapsedTurnMessages(
   assistantMessages: readonly DisplayMessage[],
   retainedFinalMessages: DisplayMessage[],
   retainedQuestionIds: ReadonlySet<string>,
   keepsOwnRow?: KeepsOwnRow,
+  keepsMessageId?: string | null,
 ): DisplayMessage[] {
   const keeps = (message: DisplayMessage): boolean =>
     isVoiceTurn(message) ||
+    message.id === keepsMessageId ||
     (keepsOwnRow !== undefined &&
       message.blocks.some(
         (block) => block.type === 'tool_use' && keepsOwnRow(block),
@@ -38,7 +41,12 @@ export function collapsedTurnMessages(
   }
   const finalIds = new Set(retainedFinalMessages.map((message) => message.id));
   return assistantMessages.flatMap((message) => {
-    if (finalIds.has(message.id) || isVoiceTurn(message)) return [message];
+    if (
+      finalIds.has(message.id) ||
+      isVoiceTurn(message) ||
+      message.id === keepsMessageId
+    )
+      return [message];
     if (displayMessageHasVisual(message)) {
       const visual = visualOnlyDisplayMessage(message);
       if (!displayMessageHasSafetyDenial(message)) return [visual];

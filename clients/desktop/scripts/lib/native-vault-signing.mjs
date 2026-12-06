@@ -185,10 +185,11 @@ export async function signNativeVaultBeforePin({ file, root, staging }) {
         '-NonInteractive',
         '-File',
         join(root, 'scripts/verify-windows-signatures.ps1'),
-        '-Paths',
-        file,
         '-PublisherName',
         azureSignOptions.publisherName,
+        '-Paths',
+        file,
+        '-LiteralPaths',
       ],
       { stdio: 'inherit', env: powerShell.env },
     );

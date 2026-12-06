@@ -152,6 +152,11 @@ import {
   flushPreferencesWrites,
   writePreferencesFile,
 } from '../preferences-store';
+import type * as FsPromisesModule from 'node:fs/promises';
+import type * as GitExecutableModule from '../git-executable';
+import type * as PathsModule from '../paths';
+import type * as PreferencesStoreModule from '../preferences-store';
+import { readSavedGitExecutablePath } from '../saved-git-executable-path';
 
 const TEST_TIMEOUT_MS = 60_000;
 const SINGLE = 'single';
@@ -2780,6 +2785,218 @@ exec git "$@"
         }),
       ).rejects.toThrow('Project missing not found');
     });
+  });
+});
+
+// CAN-6897: Linux spawn-time Git resolution keeps the saved Git path while
+// the preferences document's own file keeps its device, inode, size,
+// modification and change times and has settled, and reads it again after
+// any replacement. A file changed within the settle window, a timestamp in
+// the future, or a file that cannot be stat'ed is read on every launch.
+describe('the saved Git path across launches (CAN-6897)', () => {
+  const fsPromises =
+    jest.requireActual<typeof FsPromisesModule>('node:fs/promises');
+  const preferencesStore = jest.requireActual<typeof PreferencesStoreModule>(
+    '../preferences-store',
+  );
+  const gitExecutable =
+    jest.requireActual<typeof GitExecutableModule>('../git-executable');
+  const preferencesFile = (): string =>
+    jest.requireActual<typeof PathsModule>('../paths').getPreferencesFilePath();
+  /** A clock past the settle window of anything written during the case. */
+  const settled = (): number => Date.now() + 10_000;
+  const loadSaved = jest.fn(
+    (): Promise<string | null> => gitExecutable.getCachedGitExecutablePath(),
+  );
+  const restores: (() => void)[] = [];
+  let dataDir: string;
+  let originalDataDir: string | undefined;
+
+  beforeEach(async () => {
+    loadSaved.mockClear();
+    originalDataDir = process.env.CANOPY_DATA_DIR;
+    dataDir = await mkdtemp(path.join(os.tmpdir(), 'canopy-saved-git-'));
+    process.env.CANOPY_DATA_DIR = dataDir;
+  });
+
+  afterEach(async () => {
+    for (const restore of restores.splice(0).reverse()) restore();
+    await preferencesStore.flushPreferencesWrites();
+    if (originalDataDir === undefined) delete process.env.CANOPY_DATA_DIR;
+    else process.env.CANOPY_DATA_DIR = originalDataDir;
+    await rm(dataDir, { recursive: true, force: true });
+  });
+
+  async function saveGitPath(gitPath: string): Promise<void> {
+    await preferencesStore.writePreferencesFile({
+      gitExecutablePath: gitPath,
+    });
+    await preferencesStore.flushPreferencesWrites();
+  }
+
+  it(
+    'resolves spawn Git with one read of the saved choice while preferences.json is unchanged',
+    async () => {
+      const originalPlatform = process.platform;
+      const originalArch = process.arch;
+      restores.push(() => {
+        Object.defineProperty(process, 'platform', {
+          value: originalPlatform,
+          configurable: true,
+        });
+        Object.defineProperty(process, 'arch', {
+          value: originalArch,
+          configurable: true,
+        });
+      });
+      Object.defineProperty(process, 'platform', {
+        value: 'linux',
+        configurable: true,
+      });
+      Object.defineProperty(process, 'arch', {
+        value: 'x64',
+        configurable: true,
+      });
+      const selected = path.join(
+        path.dirname(preferencesFile()),
+        'saved-git',
+        'git',
+      );
+      await mkdir(path.dirname(selected), { recursive: true });
+      await symlink('/usr/bin/git', selected);
+      await saveGitPath(selected);
+      const now = Date.now.bind(Date);
+      const clock = jest
+        .spyOn(Date, 'now')
+        .mockImplementation(() => now() + 10_000);
+      restores.push(() => clock.mockRestore());
+      const reads = jest.spyOn(preferencesStore, 'readPreferencesFile');
+      restores.push(() => reads.mockRestore());
+      const env = { CANOPY_GIT_EXECUTABLE: selected };
+
+      await gitExecutable.getResolvedGitExecutableForSpawn(env);
+      const warm = reads.mock.calls.length;
+      const resolved = new Set<string>();
+      for (let launch = 0; launch < 20; launch += 1)
+        resolved.add(await gitExecutable.getResolvedGitExecutableForSpawn(env));
+      // Counted before the spies are restored: restoring clears their calls.
+      const steady = reads.mock.calls.length - warm;
+
+      expect(warm).toBe(1);
+      expect(steady).toBe(0);
+      expect(resolved.size).toBe(1);
+    },
+    TEST_TIMEOUT_MS,
+  );
+
+  it('reads again after a replacement with the same size and modification time', async () => {
+    await saveGitPath('/opt/git/bin/git');
+    const file = preferencesFile();
+    // Whole seconds, so the restored modification time is exact.
+    const modified = new Date(Math.floor(Date.now() / 1_000) * 1_000 - 60_000);
+    await fsPromises.utimes(file, modified, modified);
+    expect(await readSavedGitExecutablePath(loadSaved, settled)).toBe(
+      '/opt/git/bin/git',
+    );
+    expect(await readSavedGitExecutablePath(loadSaved, settled)).toBe(
+      '/opt/git/bin/git',
+    );
+    expect(loadSaved).toHaveBeenCalledTimes(1);
+
+    // A rename-replace with the same bytes: a new inode and change time,
+    // the same size and modification time.
+    const bytes = await fsPromises.readFile(file);
+    const replacement = `${file}.replacement`;
+    await fsPromises.writeFile(replacement, bytes);
+    await fsPromises.rename(replacement, file);
+    await fsPromises.utimes(file, modified, modified);
+    expect(await readSavedGitExecutablePath(loadSaved, settled)).toBe(
+      '/opt/git/bin/git',
+    );
+    expect(loadSaved).toHaveBeenCalledTimes(2);
+    await readSavedGitExecutablePath(loadSaved, settled);
+    expect(loadSaved).toHaveBeenCalledTimes(2);
+  });
+
+  it('reads on every launch while the file is inside the settle window', async () => {
+    await saveGitPath('/opt/git/bin/git');
+    const justWritten = (): number => Date.now();
+    for (let launch = 0; launch < 20; launch += 1)
+      await readSavedGitExecutablePath(loadSaved, justWritten);
+    expect(loadSaved).toHaveBeenCalledTimes(20);
+  });
+
+  it('reads on every launch when a timestamp is in the future', async () => {
+    await saveGitPath('/opt/git/bin/git');
+    const future = new Date(Date.now() + 3_600_000);
+    await fsPromises.utimes(preferencesFile(), future, future);
+    for (let launch = 0; launch < 20; launch += 1)
+      await readSavedGitExecutablePath(loadSaved, settled);
+    expect(loadSaved).toHaveBeenCalledTimes(20);
+  });
+
+  it('reads on every launch when the file is missing or cannot be stat-ed', async () => {
+    await expect(fsPromises.access(preferencesFile())).rejects.toMatchObject({
+      code: 'ENOENT',
+    });
+    for (let launch = 0; launch < 5; launch += 1)
+      expect(await readSavedGitExecutablePath(loadSaved, settled)).toBeNull();
+    expect(loadSaved).toHaveBeenCalledTimes(5);
+
+    await saveGitPath('/opt/git/bin/git');
+    expect(await readSavedGitExecutablePath(loadSaved, settled)).toBe(
+      '/opt/git/bin/git',
+    );
+    expect(await readSavedGitExecutablePath(loadSaved, settled)).toBe(
+      '/opt/git/bin/git',
+    );
+    expect(loadSaved).toHaveBeenCalledTimes(6);
+
+    // A stat that fails after the path was kept reads again, every time.
+    const stat = jest.spyOn(fsPromises, 'stat').mockRejectedValue(
+      Object.assign(new Error('EACCES: permission denied'), {
+        code: 'EACCES',
+      }),
+    );
+    restores.push(() => stat.mockRestore());
+    for (let launch = 0; launch < 5; launch += 1)
+      expect(await readSavedGitExecutablePath(loadSaved, settled)).toBe(
+        '/opt/git/bin/git',
+      );
+    expect(loadSaved).toHaveBeenCalledTimes(11);
+  });
+
+  it("stats the preferences document's own file", async () => {
+    await saveGitPath('/opt/git/bin/git');
+    const stat = jest.spyOn(fsPromises, 'stat');
+    restores.push(() => stat.mockRestore());
+    await readSavedGitExecutablePath(loadSaved, settled);
+    await readSavedGitExecutablePath(loadSaved, settled);
+    // Counted before the spy is restored: restoring clears its calls.
+    const statted = stat.mock.calls
+      .filter(([, options]) => options?.bigint === true)
+      .map(([target]) => target);
+    // The store wrote its document at this same file.
+    await expect(fsPromises.access(preferencesFile())).resolves.toBeUndefined();
+    expect(statted).toEqual([preferencesFile(), preferencesFile()]);
+    expect(loadSaved).toHaveBeenCalledTimes(1);
+  });
+
+  it('a real save of the Git path is seen by the next resolution once the file settles', async () => {
+    await saveGitPath('/opt/git/bin/git');
+    expect(await readSavedGitExecutablePath(loadSaved, settled)).toBe(
+      '/opt/git/bin/git',
+    );
+    expect(await readSavedGitExecutablePath(loadSaved, settled)).toBe(
+      '/opt/git/bin/git',
+    );
+    expect(loadSaved).toHaveBeenCalledTimes(1);
+
+    await saveGitPath('/srv/git/bin/git');
+    expect(await readSavedGitExecutablePath(loadSaved, settled)).toBe(
+      '/srv/git/bin/git',
+    );
+    expect(loadSaved).toHaveBeenCalledTimes(2);
   });
 });
 

@@ -47,6 +47,8 @@ export const BACKGROUND_SERVICE_CONSUMERS = [
   'worktree_hook_pauses',
   // Eligible local annotation document and thread reads (CAN-4735).
   'annotation_reads',
+  // Eligible local archived container lists (CAN-4098).
+  'archive_list_reads',
 ] as const;
 export type BackgroundServiceConsumer =
   (typeof BACKGROUND_SERVICE_CONSUMERS)[number];

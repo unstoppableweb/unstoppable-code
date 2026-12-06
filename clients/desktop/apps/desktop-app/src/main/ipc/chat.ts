@@ -40,6 +40,7 @@ import { windowAgentInterfacePort } from '../agents/agent-interface-port';
 import {
   beginChatTurnRun,
   deferredReloadEventNamespace,
+  TurnWorkerUnavailableError,
   type ChatTurnRunHandle,
 } from '../agent-runs/turn-runs';
 import { withEffectiveAiCreditsRouting } from '../agents/effective-ai-credits-routing';
@@ -193,6 +194,11 @@ import {
 } from '../lib/resolve-worktree';
 import { describeTurnAuthRefusal } from '../lib/auth-preflight';
 import { isModelGatewayRefusal } from '../lib/model-gateway-refusal';
+import {
+  BACKGROUND_SERVICE_NOT_RUNNING_MESSAGE,
+  assertBackgroundServiceReachable,
+  isRefusedBeforeSave,
+} from '../agent-runs/background-service-refusal';
 import { assertTurnModelGatewayRoute } from '../lib/model-gateway-turn';
 import { clearUsageLimitedChat } from '../lib/usage-limited-chats-registry';
 import { getWorkspaceType, isCoworkWorkspace } from '../lib/workspace-registry';
@@ -1683,6 +1689,52 @@ function remoteSendRefusalResult(
   };
 }
 
+/**
+ * The answer to a send refused before anything was saved because the
+ * background service wasn't answering (CAN-6986): `refusedSend`, so the
+ * composer takes the draft back, or a failed call for another device that
+ * can't read it and would take it for an accepted send.
+ */
+function backgroundServiceRefusalResult(
+  event: IpcMainInvokeEvent | undefined,
+): ChatSendMessageResult {
+  if (
+    event &&
+    resolveRemoteBridgeSender(event.sender) !== null &&
+    !remoteBridgeReadsSendRefusal(event.sender)
+  )
+    throw classifyError(
+      new Error(BACKGROUND_SERVICE_NOT_RUNNING_MESSAGE),
+      'external.service_unavailable',
+    );
+  return {
+    refusedSend: {
+      code: 'background_service_unavailable',
+      message: BACKGROUND_SERVICE_NOT_RUNNING_MESSAGE,
+    },
+  };
+}
+
+/**
+ * A turn that could not start after its prompt was saved, as when the
+ * background service stopped between the send's check and its turn
+ * (CAN-6986): the ordinary send failure, with the prompt kept, never a defect.
+ */
+function turnCouldNotStart(error: unknown): boolean {
+  let current = error;
+  for (let level = 0; level < 5; level++) {
+    if (current instanceof TurnWorkerUnavailableError) return true;
+    if (
+      typeof current !== 'object' ||
+      current === null ||
+      !('cause' in current)
+    )
+      return false;
+    current = current.cause;
+  }
+  return false;
+}
+
 function sendSettingsRefusal(
   req: ChatSendMessageRequest,
   tab: PersistedChatTab,
@@ -2858,6 +2910,7 @@ export function registerChatHandlers(
       // CAN-2438 activation signal.
     }
     if (isBotProjectId(projectId)) {
+      await assertBackgroundServiceReachable();
       const approvalMode = clampToLiveApprovalMode(
         projectId,
         worktreeId,
@@ -2900,6 +2953,7 @@ export function registerChatHandlers(
       // message from before the cutover included.
       assertNotLegacyPipelineEditorScope(projectId, worktreeId);
       if (canCommit !== undefined) throw remotePipelineEditorSendRefusal();
+      await assertBackgroundServiceReachable();
       cancelTransientRetryForChat(
         { projectId, worktreeId, chatId },
         'manual-send',
@@ -3168,6 +3222,7 @@ export function registerChatHandlers(
         'before-save',
         { deferToPolicy: true },
       );
+      await assertBackgroundServiceReachable();
       // Start owner-scoped memory retrieval before the resource guard, as the
       // worktree dispatch path does, so the fetch overlaps turn setup.
       const memoryStartedAt = Date.now();
@@ -4419,6 +4474,15 @@ export function registerChatHandlers(
         return {
           refusedSend: { code: error.code, message: error.message },
         };
+      // CAN-6986: no background service answered before anything was saved.
+      // A send with no IPC caller (a Cowork, Bot or Pipeline Editor turn the
+      // queue dispatches) rethrows, so its own handler answers the refusal.
+      if (isRefusedBeforeSave(error)) {
+        if (!event) throw error;
+        return backgroundServiceRefusalResult(event);
+      }
+      if (turnCouldNotStart(error))
+        throw classifyError(error, 'external.service_unavailable');
       const refusedAuthDependencies = describeTurnAuthRefusal(error);
       if (!refusedAuthDependencies) throw error;
       return { refusedAuthDependencies };
@@ -4669,6 +4733,10 @@ export function registerChatHandlers(
           return {
             refusedSend: { code: error.code, message: error.message },
           };
+        if (isRefusedBeforeSave(error))
+          return backgroundServiceRefusalResult(event);
+        if (turnCouldNotStart(error))
+          throw classifyError(error, 'external.service_unavailable');
         throw error;
       }
     }),

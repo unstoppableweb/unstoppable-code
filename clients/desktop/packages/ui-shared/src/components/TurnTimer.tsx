@@ -797,32 +797,53 @@ export function TurnTimer({
 }
 
 /**
- * The standard time line under a message another Bot, Task, project or
- * workflow sent. Those messages start no turn here, so they have no turn
- * footer of their own. Copy stays on the bubble's hover.
+ * The standard footer under a message another Bot, Task, project or workflow
+ * sent, or under the last message of a run of them. Those messages start no
+ * turn here, so they have no turn footer of their own. Copy stays on the
+ * bubble's hover; `actions` (Read aloud) lead the row like a reply's.
  */
 export function AgentSentStampLine({
   timestamp,
+  actions,
 }: {
   timestamp: number;
+  actions?: ReactNode;
 }): JSX.Element | null {
-  const relativeLabel = useCompletionStampLabel(timestamp);
-  const hover = completionStampTooltip(timestamp, undefined);
-  if (relativeLabel == null) return null;
-  const stamp = (
-    <span
-      data-testid="agent-sent-stamp-relative"
-      className={`shrink-0 whitespace-nowrap proportional-nums ${CHAT_META_TEXT_CLASS}`}
-    >
-      {relativeLabel}
-    </span>
-  );
+  // A saved time that no date can hold (NaN, or past the ±8.64e15 ms a
+  // Date allows) shows no time; formatting it would throw.
+  const validTime = !Number.isNaN(new Date(timestamp).getTime());
+  const relativeLabel = useCompletionStampLabel(validTime ? timestamp : null);
+  const hover = validTime
+    ? completionStampTooltip(timestamp, undefined)
+    : undefined;
+  if (relativeLabel == null && actions == null) return null;
+  const stamp =
+    relativeLabel == null ? null : (
+      <span
+        data-testid="agent-sent-stamp-relative"
+        className={`shrink-0 whitespace-nowrap proportional-nums peer-[:not(:empty)]:pl-1 ${CHAT_META_TEXT_CLASS}`}
+      >
+        {relativeLabel}
+      </span>
+    );
   // 8px under the bubble, like a reply's footer under its text: a column
   // with the turn's 8px gap supplies it, elsewhere the padding does.
   return (
     <div className="pt-2 [.gap-2>&]:pt-0">
       <TurnFooterRow inset={true} data-testid="agent-sent-stamp">
-        {hover === undefined ? stamp : <Tooltip label={hover}>{stamp}</Tooltip>}
+        <span
+          data-testid="agent-sent-stamp-actions"
+          // Like a reply's row, the first icon (not its 28px button) lines up
+          // with the text above; with no action the time takes its place.
+          className="peer -ml-1.75 flex items-center gap-0.5 empty:hidden pointer-coarse:gap-4"
+        >
+          {actions}
+        </span>
+        {stamp === null ? null : hover === undefined ? (
+          stamp
+        ) : (
+          <Tooltip label={hover}>{stamp}</Tooltip>
+        )}
       </TurnFooterRow>
     </div>
   );

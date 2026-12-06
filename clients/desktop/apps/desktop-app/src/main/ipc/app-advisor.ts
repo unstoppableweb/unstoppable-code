@@ -27,6 +27,7 @@ import {
   type AppAdvisorWindowOpenRequest,
   type AppAdvisorWindowBatchRemovalDialog,
   type AppAdvisorDockResult,
+  type AppAdvisorWindowCloseResult,
   type AppAdvisorWindowState,
   type AppAdvisorWindowUiState,
   type OpenTurnFileRequest,
@@ -67,6 +68,10 @@ import {
   targetsAppAdvisorSurface,
 } from '@canopy/desktop-shared/remote-control/surfaces';
 import { registerIpcHandler } from './register';
+import {
+  appAdvisorDockOnlyCloseRefused,
+  isAppAdvisorDockOnlyClose,
+} from '../app-advisor/floating-layout';
 import { setLatestAppAdvisorWindowUiState } from '../app-advisor/window-ui-state';
 import { isRecord } from '../lib/type-guards';
 import { resolveRemoteBridgeSender } from '../remote-control/host/bridge-window';
@@ -313,7 +318,9 @@ export interface AppAdvisorWindowAccessors extends AppAdvisorRendererToolSurface
     botId: BotId,
   ) => Promise<void>;
   /** `options` is untrusted renderer input (`AppAdvisorWindowCloseOptions`). */
-  closeAppAdvisorWindow: (options?: unknown) => Promise<AppAdvisorWindowState>;
+  closeAppAdvisorWindow: (
+    options?: unknown,
+  ) => Promise<AppAdvisorWindowCloseResult>;
   toggleAppAdvisorWindow: (
     request?: AppAdvisorWindowOpenRequest,
   ) => Promise<AppAdvisorWindowState>;
@@ -1668,13 +1675,26 @@ export function registerAppAdvisorHandlers(
     ).ensureAppAdvisorWindow(request),
   );
 
-  registerIpcHandler<[unknown], AppAdvisorWindowState>(
+  registerIpcHandler<[unknown], AppAdvisorWindowCloseResult>(
     IPC_CHANNELS.appAdvisorWindowClose,
-    (event, options) => {
+    async (event, options) => {
       const remote = remoteWindowHostForSender?.(event.sender);
-      return remote
-        ? remote.closeAppAdvisorWindow()
-        : accessors.closeAppAdvisorWindow(options);
+      if (!remote) return accessors.closeAppAdvisorWindow(options);
+      // CAN-9059: a dock-only close (Back) never hides a controlled
+      // computer's window unless its mirrored state says it is docked.
+      const remoteState = remote.getAppAdvisorWindowState();
+      if (
+        appAdvisorDockOnlyCloseRefused({
+          options,
+          docked: remoteState.open && remoteState.layout === 'docked',
+        })
+      ) {
+        return { ...remoteState, dockOnlyClose: 'refused' };
+      }
+      const state = await remote.closeAppAdvisorWindow();
+      return isAppAdvisorDockOnlyClose(options)
+        ? { ...state, dockOnlyClose: 'closed' }
+        : state;
     },
   );
 

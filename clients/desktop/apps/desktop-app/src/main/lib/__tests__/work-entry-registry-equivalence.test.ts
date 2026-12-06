@@ -7,28 +7,60 @@ import { dataRoot, previousDataDir } from './fixtures/work-entry-registry-root';
  * `app-workspaces/bot--*`). Later CAN-4476 PRs add cases; they never edit
  * these assertions.
  */
+import { randomUUID } from 'node:crypto';
 import {
+  access,
   cp,
   mkdir,
+  mkdtemp,
   readFile,
   readdir,
+  rename,
   rm,
   stat,
   symlink,
+  unlink,
   writeFile,
 } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { z } from 'zod';
 import {
   IPC_CHANNELS,
   PLAN_EXPLORE_CHAT_PROJECT_ID,
   type ChatTabsFile,
+  type CoworkWorkEntryReorderRequest,
   type PersistedChatTab,
 } from '@canopy/desktop-shared/types';
 import type * as LegacyStorage from './fixtures/w5-legacy-storage';
 import type * as BotsGate from '../../bots/gate';
 import type * as BotRegistryStore from '../../bots/registry-store';
 import { botIdForProjectId } from '@canopy/protocol/chat-targets';
+import { isBotProjectId } from '@canopy/protocol/chat-targets';
+import {
+  CORE_WORK_ENTRY_INSTRUCTION_DEFINITIONS,
+  CORE_WORK_ENTRY_REORDER_MAX_ENTRY_IDS,
+  type CanopyCallerDescriptor,
+} from '@canopy/protocol/canopy-core';
+import {
+  CanopyOperationError,
+  createCanopyDispatcher,
+} from '@canopy/core-runtime';
+import {
+  createWorkEntryLifecycleHandlers,
+  createWorkEntryRepository,
+  workEntryRegistryRevision,
+  WorkEntryRemovalRefusedError,
+  WorkEntryWorkspaceRefusedError,
+  type WorkEntryLifecycleHost,
+  type WorkEntryRegistryFile,
+  type WorkEntryRegistryReconciliation,
+  type WorkEntryReorderOutcome,
+  type WorkEntryRepository,
+} from '@canopy/core-runtime/node/work-entries';
+import type * as CorePlatform from '@canopy/core-platform';
+import * as DaemonAccess from '../../canopy-runtime/electron-daemon-access';
+import * as DaemonHealth from '../../canopy-runtime/electron-daemon-health';
 import * as AtomicFile from '../atomic-file';
 import * as SidebarItemGroups from '../sidebar-item-groups';
 import {
@@ -67,6 +99,50 @@ import { ChatStorageV2 } from '../chat-storage-v2';
 import { readChatTranscript } from '../chat-tabs-reader';
 import { readArchiveSnapshot } from '../standalone-history';
 import { registerStandaloneChatHandlers } from '../../ipc/standalone-chat';
+import {
+  coworkMigrationMapTestExports,
+  writeCoworkMigrationMap,
+} from '../cowork-migration-map';
+import {
+  createDesktopRuntime,
+  getActiveDesktopRuntime,
+} from '../../canopy-runtime/desktop-runtime';
+import { registerWorkEntryHandlers } from '../../ipc/work-entries';
+import {
+  APP_ADVISOR_PROJECT_ID,
+  APP_ADVISOR_WORKTREE_ID,
+  SHARED_CONTAINER_VIEWER_PROJECT_ID,
+  type CoworkWorkEntryDeleteRequest,
+} from '@canopy/desktop-shared/types';
+import { BOT_PRIMARY_SCOPE_ID } from '@canopy/protocol/chat-targets';
+import * as SessionManager from '../../agents/session-manager';
+import * as BackgroundWork from '../../agents/background-work';
+import {
+  BACKGROUND_WORK_REMOVAL_REFUSAL,
+  LiveDelegationsError,
+} from '../../agents/delegation/activity';
+import * as TelemetrySync from '../../services/telemetry-sync-service';
+import * as WorktreeDataCleanup from '../worktree-data-cleanup';
+import * as ArchiveCapture from '../archived-container-capture';
+import * as ArchiveRetention from '../archived-container-retention';
+import * as ChatQueue from '../../services/chat-queue-service';
+import * as ChatState from '../../services/chat-state-service';
+import * as BrowserLifecycle from '../../browser/browser-profile-lifecycle';
+import * as Watchers from '../../app-advisor/watchers';
+import * as LedgerLifecycle from '../../ledger/lifecycle';
+import * as StandaloneChatService from '../../services/standalone-chat-service';
+import * as CoworkWorkEntries from '../cowork-work-entries';
+import { PrimaryChatProtectedError } from '../../bots/primary-chat';
+import { READ_ONLY_SCOPE_ERROR } from '../read-only-scope';
+import {
+  commitArchivedContainer,
+  listArchivedContainerManifests,
+} from '../archived-containers';
+import { createArchivedContainerTiming } from '../archived-container-retention';
+import { LOCAL_DESKTOP_AUTHORITY_ID } from '../../canopy-runtime/desktop-runtime-identity';
+import { preserveRuntimeCauseError } from '../../canopy-runtime/runtime-cause-error';
+import { DESKTOP_WORK_ENTRY_HOST } from '../../canopy-runtime/core-work-entry-adapter';
+import { createRemoteControlCaller } from '../../remote-projection/remote-control-caller';
 
 // Workspace creation for import only: W5 rows on the historical Electron writer.
 jest.mock('@canopy/core-runtime/storage', () =>
@@ -104,9 +180,73 @@ jest.mock('../../bots/registry-store', () => ({
 jest.mock('../../services/desktop-structure-signal', () => ({
   scheduleDesktopStructureChanged: (): void => undefined,
 }));
+// CAN-4727: the daemon getters and the platform fall through to the real
+// ones. Only the CAN-4727 channel blocks override them, per test
+// (silenceDaemon and the reorder platform cases).
+jest.mock('../../canopy-runtime/electron-daemon-access', () => {
+  const actual = jest.requireActual<typeof DaemonAccess>(
+    '../../canopy-runtime/electron-daemon-access',
+  );
+  return {
+    ...actual,
+    getElectronDaemonConnections: jest.fn(actual.getElectronDaemonConnections),
+  };
+});
+jest.mock('../../canopy-runtime/electron-daemon-health', () => {
+  const actual = jest.requireActual<typeof DaemonHealth>(
+    '../../canopy-runtime/electron-daemon-health',
+  );
+  return {
+    ...actual,
+    getElectronDaemonHealth: jest.fn(actual.getElectronDaemonHealth),
+  };
+});
+jest.mock('@canopy/core-platform', () => {
+  const actual = jest.requireActual<typeof CorePlatform>(
+    '@canopy/core-platform',
+  );
+  return {
+    ...actual,
+    hostPlatformOperatingSystem: jest.fn(actual.hostPlatformOperatingSystem),
+  };
+});
 
 const T0 = '2026-11-20T10:00:00.000Z';
 const T1 = '2026-11-20T11:00:00.000Z';
+
+const mockDaemonConnect = jest.fn<Promise<never>, [unknown]>();
+/**
+ * CAN-4727 channel blocks: no daemon contact. Each test overrides the real
+ * daemon services' connection and health surface and restores them after.
+ */
+function silenceDaemon(): void {
+  const restores: (() => void)[] = [];
+  beforeEach(() => {
+    mockDaemonConnect.mockImplementation(() =>
+      Promise.reject(new Error('The CAN-4727 channel goldens never connect.')),
+    );
+    const connections = DaemonAccess.getElectronDaemonConnections();
+    const health = DaemonHealth.getElectronDaemonHealth();
+    const spies = [
+      jest
+        .spyOn(connections, 'get')
+        .mockImplementation((caller) => mockDaemonConnect(caller)),
+      jest
+        .spyOn(health, 'setConsumerEnabled')
+        .mockImplementation(() => undefined),
+      jest.spyOn(health, 'isLatched').mockReturnValue(false),
+      jest.spyOn(health, 'noteFallback').mockImplementation(() => undefined),
+    ];
+    for (const spy of spies)
+      restores.push(() => {
+        spy.mockRestore();
+      });
+  });
+  afterEach(() => {
+    for (const restore of restores.splice(0)) restore();
+    mockDaemonConnect.mockReset();
+  });
+}
 const T2 = '2026-11-20T12:00:00.000Z';
 const MISSING_SUMMARY = {
   version: 1,
@@ -1232,5 +1372,1605 @@ describe('bundle export and import', () => {
     expect((await readdir(join(dataRoot, 'workspaces'))).sort()).toEqual(
       before,
     );
+  });
+});
+
+describe('CAN-4727: work-entries:delete through the desktop dispatcher', () => {
+  // Migration golden for the delete channel, captured on develop before the
+  // channel moved onto the desktop dispatcher: its result and commit order,
+  // every refusal the direct path gives, and what a failure before or after
+  // the archive capture leaves behind.
+  describe('the work-entries:delete channel', () => {
+    const deletion = { commit: jest.fn(), rollback: jest.fn() };
+    const steps: string[] = [];
+    let failCleanup: Error | undefined;
+    let failRowRemoval: Error | undefined;
+    let failCapture: Error | undefined;
+    let runtime: ReturnType<typeof createDesktopRuntime> | undefined;
+
+    function deleteHandler(): (event: unknown, request: unknown) => unknown {
+      const calls = jest.mocked(registerIpcHandler).mock.calls;
+      for (let index = calls.length - 1; index >= 0; index -= 1) {
+        const [channel, handler] = calls[index];
+        if (channel === IPC_CHANNELS.workEntriesDelete)
+          return (event, request): unknown => {
+            const result: unknown = Reflect.apply(handler, undefined, [
+              event,
+              request,
+            ]);
+            return result;
+          };
+      }
+      throw new Error('No work-entries:delete handler');
+    }
+    function remove(request: CoworkWorkEntryDeleteRequest): Promise<unknown> {
+      return Promise.resolve(deleteHandler()({ sender: { id: 1 } }, request));
+    }
+
+    const rows = ['a', 'b'].map((id) => ({
+      id,
+      title: id,
+      createdAt: T0,
+      summary: MISSING_SUMMARY,
+    }));
+
+    silenceDaemon();
+    beforeEach(() => {
+      deletion.commit.mockClear();
+      deletion.rollback.mockClear();
+      steps.length = 0;
+      failCleanup = undefined;
+      failRowRemoval = undefined;
+      failCapture = undefined;
+      jest
+        .spyOn(SessionManager, 'destroyWorktreeSessions')
+        .mockImplementation(() => {
+          steps.push('sessions');
+          return Promise.resolve();
+        });
+      jest
+        .spyOn(BackgroundWork, 'assertWorktreeCanBeRemoved')
+        .mockImplementation(() => undefined);
+      jest.spyOn(TelemetrySync, 'getTelemetrySyncService').mockReturnValue({
+        drainWorktreeForDeletion: () => Promise.resolve(),
+      } as unknown as ReturnType<typeof TelemetrySync.getTelemetrySyncService>);
+      jest
+        .spyOn(WorktreeDataCleanup, 'cleanupPersistedWorktreeData')
+        .mockImplementation(() => {
+          steps.push('cleanup');
+          return failCleanup
+            ? Promise.reject(failCleanup)
+            : Promise.resolve([]);
+        });
+      jest
+        .spyOn(ArchiveCapture, 'captureWorkEntryArchivedContainer')
+        .mockImplementation((options) => {
+          steps.push(
+            `capture:${options.entryId}${options.lockAfterArchive === true ? ':locked' : ''}`,
+          );
+          return failCapture ? Promise.reject(failCapture) : Promise.resolve();
+        });
+      jest
+        .spyOn(ArchiveRetention, 'resolveContainerRetentionDays')
+        .mockResolvedValue(7);
+      jest.spyOn(ChatQueue, 'getChatQueueService').mockReturnValue({
+        beginWorktreeDeletion: () => deletion,
+      } as unknown as ReturnType<typeof ChatQueue.getChatQueueService>);
+      jest.spyOn(ChatState, 'getChatStateService').mockReturnValue({
+        runWithScopeDeletionLifecycle: (
+          _scope: unknown,
+          operation: () => Promise<unknown>,
+        ) => operation(),
+        runWithScopeDeletion: (
+          _scope: unknown,
+          operation: () => Promise<unknown>,
+        ) => operation(),
+        ingestProviderEvent: () => undefined,
+      } as unknown as ReturnType<typeof ChatState.getChatStateService>);
+      jest
+        .spyOn(BrowserLifecycle, 'prepareTaskBrowserRetirement')
+        .mockResolvedValue('retirement-a');
+      jest
+        .spyOn(BrowserLifecycle, 'commitTaskBrowserRetirement')
+        .mockResolvedValue(false);
+      jest
+        .spyOn(BrowserLifecycle, 'abortTaskBrowserRetirement')
+        .mockResolvedValue(undefined);
+      jest.spyOn(Watchers, 'getAppAdvisorWatcherService').mockReturnValue({
+        cancelLocalScope: () => Promise.resolve(),
+        commitLocalScopeCancellation: () => Promise.resolve(),
+        releaseLocalScopeFence: () => Promise.resolve(),
+      } as unknown as ReturnType<typeof Watchers.getAppAdvisorWatcherService>);
+      jest
+        .spyOn(LedgerLifecycle, 'notifyLedgerContainerArchived')
+        .mockImplementation(() => undefined);
+      jest
+        .spyOn(StandaloneChatService, 'emitStandaloneChatRemovals')
+        .mockImplementation(() => undefined);
+      const removeRow = CoworkWorkEntries.removeWorkEntryRow;
+      jest
+        .spyOn(CoworkWorkEntries, 'removeWorkEntryRow')
+        .mockImplementation((workspaceId, entryId) => {
+          steps.push('remove');
+          return failRowRemoval
+            ? Promise.reject(failRowRemoval)
+            : removeRow(workspaceId, entryId);
+        });
+      runtime = createDesktopRuntime();
+      registerWorkEntryHandlers();
+    });
+    afterEach(async () => {
+      await runtime?.shutdown();
+      runtime = undefined;
+    });
+
+    test.each(['cowork', 'app-advisor', 'bot'] as const)(
+      'deletes a %s entry, archives it and removes its row',
+      async (kind) => {
+        const ws = workspace(kind);
+        await seed(ws, `${bytes(rows)}\n`);
+        await expect(
+          remove({ projectId: ws.id, entryId: 'a' }),
+        ).resolves.toEqual({ browserCleanupPending: false });
+        expect(await raw(ws)).toBe(bytes([rows[1]]));
+        expect(steps).toEqual(['sessions', 'capture:a', 'cleanup', 'remove']);
+        expect(deletion.commit).toHaveBeenCalledTimes(1);
+        expect(deletion.rollback).not.toHaveBeenCalled();
+      },
+    );
+
+    test.each([
+      [true, 'capture:a:locked'],
+      [false, 'capture:a'],
+    ])(
+      'passes lockAfterArchive %s through to the archive capture',
+      async (lockAfterArchive, capture) => {
+        const ws = workspace('cowork');
+        await seed(ws, `${bytes(rows)}\n`);
+        await expect(
+          remove({ projectId: ws.id, entryId: 'a', lockAfterArchive }),
+        ).resolves.toEqual({ browserCleanupPending: false });
+        expect(steps).toEqual(['sessions', capture, 'cleanup', 'remove']);
+        expect(await raw(ws)).toBe(bytes([rows[1]]));
+      },
+    );
+
+    test('refuses everything the direct path refuses, writing nothing', async () => {
+      const ws = workspace('cowork');
+      await seed(ws, `${bytes(rows)}\n`);
+      expect(
+        await rejection(
+          remove({
+            projectId: SHARED_CONTAINER_VIEWER_PROJECT_ID,
+            entryId: 'a',
+          }),
+        ),
+      ).toBe(READ_ONLY_SCOPE_ERROR);
+      expect(
+        await rejection(remove({ projectId: 'Bad Id', entryId: 'a' })),
+      ).toBe('Invalid projectId: must be lowercase alphanumeric with hyphens');
+      expect(
+        await rejection(remove({ projectId: ws.id, entryId: 'Bad Id' })),
+      ).toBe('Invalid entryId: must be lowercase alphanumeric with hyphens');
+      const unregistered = `cowork-unregistered-${String(serial)}`;
+      expect(
+        await rejection(remove({ projectId: unregistered, entryId: 'a' })),
+      ).toBe(`Project ${unregistered} is not a cowork project`);
+      expect(
+        await rejection(remove({ projectId: ws.id, entryId: 'missing' })),
+      ).toBe('Unknown work entry missing');
+      jest
+        .spyOn(BackgroundWork, 'assertWorktreeCanBeRemoved')
+        .mockImplementation(() => {
+          throw new LiveDelegationsError(BACKGROUND_WORK_REMOVAL_REFUSAL);
+        });
+      expect(await rejection(remove({ projectId: ws.id, entryId: 'a' }))).toBe(
+        BACKGROUND_WORK_REMOVAL_REFUSAL,
+      );
+      expect(await raw(ws)).toBe(`${bytes(rows)}\n`);
+      expect(steps).toEqual([]);
+      expect(deletion.commit).not.toHaveBeenCalled();
+      const code = `code-${String(serial)}`;
+      publishWorkspaceRegistry(
+        beginWorkspaceRegistryRead(getWorkspacesRootDir()),
+        new Map([[code, 'single-repo']]),
+        new Map([[code, null]]),
+        { completeIndex: true },
+      );
+      expect(await rejection(remove({ projectId: code, entryId: 'a' }))).toBe(
+        `Project ${code} is not a cowork project`,
+      );
+    });
+
+    test('refuses the protected Bot and App Advisor scopes', async () => {
+      const bot = workspace('bot');
+      const primary = { id: BOT_PRIMARY_SCOPE_ID, createdAt: T0 };
+      await seed(bot, `${bytes([primary])}\n`);
+      const refused = await rejection(
+        remove({ projectId: bot.id, entryId: BOT_PRIMARY_SCOPE_ID }),
+      );
+      expect(refused).toBe(new PrimaryChatProtectedError('delete').message);
+      const advisor = workspace('app-advisor');
+      const slot = { id: APP_ADVISOR_WORKTREE_ID, createdAt: T0 };
+      await seed(advisor, `${bytes([slot])}\n`);
+      expect(
+        await rejection(
+          remove({
+            projectId: APP_ADVISOR_PROJECT_ID,
+            entryId: APP_ADVISOR_WORKTREE_ID,
+          }),
+        ),
+      ).toBe('The legacy App Advisor global slot cannot be deleted');
+      expect(await raw(bot)).toBe(`${bytes([primary])}\n`);
+      expect(await raw(advisor)).toBe(`${bytes([slot])}\n`);
+      expect(steps).toEqual([]);
+    });
+
+    test('a row-removal failure keeps the archive and rolls the queue back', async () => {
+      const ws = workspace('cowork');
+      await seed(ws, `${bytes(rows)}\n`);
+      failRowRemoval = new Error('registry write failed');
+      expect(await rejection(remove({ projectId: ws.id, entryId: 'a' }))).toBe(
+        'registry write failed',
+      );
+      expect(steps).toEqual(['sessions', 'capture:a', 'cleanup', 'remove']);
+      expect(await raw(ws)).toBe(`${bytes(rows)}\n`);
+      expect(deletion.rollback).toHaveBeenCalledTimes(1);
+      expect(deletion.commit).not.toHaveBeenCalled();
+    });
+
+    test('after a failure past the archive capture, a second delete captures again and removes the row', async () => {
+      const ws = workspace('cowork');
+      await seed(ws, `${bytes(rows)}\n`);
+      // The archive commit is the real one (the copies need the archive IO
+      // utility process, which jest has no Electron for), so the count of
+      // committed archives below is today's.
+      jest
+        .spyOn(ArchiveCapture, 'captureWorkEntryArchivedContainer')
+        .mockImplementation(async (options) => {
+          steps.push(`capture:${options.entryId}`);
+          await commitArchivedContainer({
+            version: 1,
+            id: options.entryId,
+            kind: 'work-entry',
+            projectId: options.workspaceId,
+            name: options.entryTitle,
+            createdAt: options.entryCreatedAt,
+            ...createArchivedContainerTiming(options.retentionDays),
+            retentionDays: options.retentionDays,
+            chatCount: 0,
+            archivedChatCount: 0,
+            executionCount: 0,
+            originalEntry: {
+              id: options.entryId,
+              title: options.entryTitle,
+              createdAt: options.entryCreatedAt,
+            },
+          });
+        });
+      failCleanup = new Error('live-data cleanup failed');
+      expect(await rejection(remove({ projectId: ws.id, entryId: 'a' }))).toBe(
+        'live-data cleanup failed',
+      );
+      expect(await raw(ws)).toBe(`${bytes(rows)}\n`);
+      const kept = await listArchivedContainerManifests(ws.id);
+      expect(kept.map((manifest) => manifest.id)).toEqual(['a']);
+      failCleanup = undefined;
+      await expect(remove({ projectId: ws.id, entryId: 'a' })).resolves.toEqual(
+        { browserCleanupPending: false },
+      );
+      expect(steps).toEqual([
+        'sessions',
+        'capture:a',
+        'cleanup',
+        'sessions',
+        'capture:a',
+        'cleanup',
+        'remove',
+      ]);
+      expect(await raw(ws)).toBe(bytes([rows[1]]));
+      // One archive, not two: the archive is keyed by the entry id, so the
+      // second capture replaces the first one's manifest in place.
+      const manifests = await listArchivedContainerManifests(ws.id);
+      expect(manifests.map((manifest) => manifest.id)).toEqual(['a']);
+    });
+
+    // CAN-4727 PR B: the channel on core.workEntry.delete. These rows hold
+    // only once the channel dispatches.
+    const DESKTOP_CALLER: CanopyCallerDescriptor = {
+      principalId: 'local-desktop-user',
+      clientInstanceId: 'work-entry-delete-test',
+      authorityId: LOCAL_DESKTOP_AUTHORITY_ID,
+      interfaceKind: 'desktop',
+      grants: ['core.workEntry.write'],
+    };
+    function dispatch(
+      params: { workspaceId: string; entryId: string },
+      options: { caller?: CanopyCallerDescriptor; key?: string } = {},
+    ): Promise<unknown> {
+      return getActiveDesktopRuntime().instruction(
+        'core.workEntry.delete',
+        params,
+        {
+          caller: options.caller ?? DESKTOP_CALLER,
+          metadata: { idempotencyKey: options.key ?? randomUUID() },
+        },
+      );
+    }
+    async function typed(
+      promise: Promise<unknown>,
+    ): Promise<{ kind: string; code: string | undefined; retry: unknown }> {
+      try {
+        await promise;
+      } catch (error) {
+        if (!(error instanceof CanopyOperationError)) throw error;
+        const { kind, code, retry } = error.payload;
+        return { kind, code, retry };
+      }
+      throw new Error('Expected a typed refusal');
+    }
+    /** Wraps the served host's hook so a row can see or break it. */
+    function wrapArchiveCommitted(wrap: (committed: () => void) => void): void {
+      const served = DESKTOP_WORK_ENTRY_HOST.delete.bind(
+        DESKTOP_WORK_ENTRY_HOST,
+      );
+      jest
+        .spyOn(DESKTOP_WORK_ENTRY_HOST, 'delete')
+        .mockImplementation((workspaceId, entryId, options) =>
+          served(workspaceId, entryId, {
+            ...options,
+            onArchiveCommitted: () => {
+              wrap(options.onArchiveCommitted);
+            },
+          }),
+        );
+    }
+
+    test('serves the channel through core.workEntry.delete', async () => {
+      const ws = workspace('cowork');
+      await seed(ws, `${bytes(rows)}\n`);
+      const served = jest.spyOn(DESKTOP_WORK_ENTRY_HOST, 'delete');
+      await expect(
+        remove({ projectId: ws.id, entryId: 'a', lockAfterArchive: true }),
+      ).resolves.toEqual({ browserCleanupPending: false });
+      expect(served).toHaveBeenCalledTimes(1);
+      const hook: unknown = expect.any(Function);
+      expect(served).toHaveBeenCalledWith(ws.id, 'a', {
+        lockAfterArchive: true,
+        onArchiveCommitted: hook,
+      });
+      expect(steps).toEqual([
+        'sessions',
+        'capture:a:locked',
+        'cleanup',
+        'remove',
+      ]);
+      expect(mockDaemonConnect).not.toHaveBeenCalled();
+    });
+
+    test('fires the archive hook after the capture and before cleanup', async () => {
+      const ws = workspace('cowork');
+      await seed(ws, `${bytes(rows)}\n`);
+      wrapArchiveCommitted((committed) => {
+        steps.push('committed');
+        committed();
+      });
+      await expect(
+        dispatch({ workspaceId: ws.id, entryId: 'a' }),
+      ).resolves.toEqual({ browserCleanupPending: false });
+      expect(steps).toEqual([
+        'sessions',
+        'capture:a',
+        'committed',
+        'cleanup',
+        'remove',
+      ]);
+    });
+
+    test('refuses a read-only scope with its code before anything else', async () => {
+      const served = jest.spyOn(DESKTOP_WORK_ENTRY_HOST, 'resolveWorkspace');
+      expect(
+        await typed(
+          dispatch({
+            workspaceId: SHARED_CONTAINER_VIEWER_PROJECT_ID,
+            entryId: 'a',
+          }),
+        ),
+      ).toEqual({
+        kind: 'failed_precondition',
+        code: 'core.workEntry.readOnlyScope',
+        retry: { kind: 'never' },
+      });
+      expect(served).not.toHaveBeenCalled();
+      expect(steps).toEqual([]);
+    });
+
+    test('answers each host refusal with its code, writing nothing', async () => {
+      const ws = workspace('cowork');
+      await seed(ws, `${bytes(rows)}\n`);
+      const never = { kind: 'never' };
+      expect(
+        await typed(dispatch({ workspaceId: ws.id, entryId: 'missing' })),
+      ).toEqual({
+        kind: 'not_found',
+        code: 'core.workEntry.notFound',
+        retry: never,
+      });
+      const unregistered = `cowork-unregistered-${String(serial)}`;
+      expect(
+        await typed(dispatch({ workspaceId: unregistered, entryId: 'a' })),
+      ).toEqual({
+        kind: 'unavailable',
+        code: 'core.workEntry.workspaceUnavailable',
+        retry: { kind: 'same_idempotency_key' },
+      });
+      jest
+        .spyOn(BackgroundWork, 'assertWorktreeCanBeRemoved')
+        .mockImplementationOnce(() => {
+          throw new LiveDelegationsError(BACKGROUND_WORK_REMOVAL_REFUSAL);
+        });
+      expect(
+        await typed(dispatch({ workspaceId: ws.id, entryId: 'a' })),
+      ).toEqual({
+        kind: 'failed_precondition',
+        code: 'core.workEntry.activeWork',
+        retry: never,
+      });
+      // The row changes while the call waits for the archive lock: the
+      // deletion's second read sees another incarnation.
+      const list = CoworkWorkEntries.listWorkEntries;
+      jest
+        .spyOn(CoworkWorkEntries, 'listWorkEntries')
+        .mockImplementationOnce(list)
+        .mockImplementationOnce(async (workspaceId, options) =>
+          (await list(workspaceId, options)).map((entry) => ({
+            ...entry,
+            createdAt: T1,
+          })),
+        );
+      expect(
+        await typed(dispatch({ workspaceId: ws.id, entryId: 'a' })),
+      ).toEqual({
+        kind: 'conflict',
+        code: 'core.workEntry.incarnationChanged',
+        retry: { kind: 'after_refresh', resource: 'core.workEntry' },
+      });
+      const bot = workspace('bot');
+      await seed(
+        bot,
+        `${bytes([{ id: BOT_PRIMARY_SCOPE_ID, createdAt: T0 }])}\n`,
+      );
+      expect(
+        await typed(
+          dispatch({ workspaceId: bot.id, entryId: BOT_PRIMARY_SCOPE_ID }),
+        ),
+      ).toEqual({
+        kind: 'failed_precondition',
+        code: 'core.workEntry.protected',
+        retry: never,
+      });
+      const advisor = workspace('app-advisor');
+      await seed(
+        advisor,
+        `${bytes([{ id: APP_ADVISOR_WORKTREE_ID, createdAt: T0 }])}\n`,
+      );
+      expect(
+        await typed(
+          dispatch({
+            workspaceId: APP_ADVISOR_PROJECT_ID,
+            entryId: APP_ADVISOR_WORKTREE_ID,
+          }),
+        ),
+      ).toEqual({
+        kind: 'failed_precondition',
+        code: 'core.workEntry.protected',
+        retry: never,
+      });
+      expect(await raw(ws)).toBe(`${bytes(rows)}\n`);
+      expect(steps).toEqual([]);
+      const code = `code-${String(serial)}`;
+      publishWorkspaceRegistry(
+        beginWorkspaceRegistryRead(getWorkspacesRootDir()),
+        new Map([[code, 'single-repo']]),
+        new Map([[code, null]]),
+        { completeIndex: true },
+      );
+      expect(
+        await typed(dispatch({ workspaceId: code, entryId: 'a' })),
+      ).toEqual({
+        kind: 'failed_precondition',
+        code: 'core.workEntry.notWorkEntryWorkspace',
+        retry: never,
+      });
+    });
+
+    test('a failure before the archive capture commits frees the key', async () => {
+      const ws = workspace('cowork');
+      await seed(ws, `${bytes(rows)}\n`);
+      const key = randomUUID();
+      failCapture = new Error('archive capture failed');
+      expect(
+        await rejection(
+          preserveRuntimeCauseError(
+            dispatch({ workspaceId: ws.id, entryId: 'a' }, { key }),
+          ),
+        ),
+      ).toBe('archive capture failed');
+      expect(await raw(ws)).toBe(`${bytes(rows)}\n`);
+      expect(deletion.rollback).toHaveBeenCalledTimes(1);
+      failCapture = undefined;
+      await expect(
+        dispatch({ workspaceId: ws.id, entryId: 'a' }, { key }),
+      ).resolves.toEqual({ browserCleanupPending: false });
+      expect(steps).toEqual([
+        'sessions',
+        'capture:a',
+        'sessions',
+        'capture:a',
+        'cleanup',
+        'remove',
+      ]);
+      expect(await raw(ws)).toBe(bytes([rows[1]]));
+    });
+
+    test("from the archive capture on, a failure is the key's outcome", async () => {
+      const ws = workspace('cowork');
+      await seed(ws, `${bytes(rows)}\n`);
+      const key = randomUUID();
+      failCleanup = new Error('live-data cleanup failed');
+      const first = dispatch({ workspaceId: ws.id, entryId: 'a' }, { key });
+      expect(await rejection(preserveRuntimeCauseError(first))).toBe(
+        'live-data cleanup failed',
+      );
+      failCleanup = undefined;
+      expect(
+        await rejection(
+          preserveRuntimeCauseError(
+            dispatch({ workspaceId: ws.id, entryId: 'a' }, { key }),
+          ),
+        ),
+      ).toBe('live-data cleanup failed');
+      expect(steps).toEqual(['sessions', 'capture:a', 'cleanup']);
+      expect(await raw(ws)).toBe(`${bytes(rows)}\n`);
+      // Recovery is another delete under a new key.
+      await expect(
+        dispatch({ workspaceId: ws.id, entryId: 'a' }),
+      ).resolves.toEqual({ browserCleanupPending: false });
+      expect(await raw(ws)).toBe(bytes([rows[1]]));
+    });
+
+    test('a hook throw is another failure after the capture: recorded, archive kept', async () => {
+      const ws = workspace('cowork');
+      await seed(ws, `${bytes(rows)}\n`);
+      jest
+        .spyOn(ArchiveCapture, 'captureWorkEntryArchivedContainer')
+        .mockImplementation(async (options) => {
+          steps.push(`capture:${options.entryId}`);
+          await commitArchivedContainer({
+            version: 1,
+            id: options.entryId,
+            kind: 'work-entry',
+            projectId: options.workspaceId,
+            name: options.entryTitle,
+            createdAt: options.entryCreatedAt,
+            ...createArchivedContainerTiming(options.retentionDays),
+            retentionDays: options.retentionDays,
+            chatCount: 0,
+            archivedChatCount: 0,
+            executionCount: 0,
+            originalEntry: {
+              id: options.entryId,
+              title: options.entryTitle,
+              createdAt: options.entryCreatedAt,
+            },
+          });
+        });
+      wrapArchiveCommitted((committed) => {
+        committed();
+        throw new Error('archive hook failed');
+      });
+      const key = randomUUID();
+      for (let attempt = 0; attempt < 2; attempt += 1)
+        expect(
+          await rejection(
+            preserveRuntimeCauseError(
+              dispatch({ workspaceId: ws.id, entryId: 'a' }, { key }),
+            ),
+          ),
+        ).toBe('archive hook failed');
+      expect(steps).toEqual(['sessions', 'capture:a']);
+      expect(await raw(ws)).toBe(`${bytes(rows)}\n`);
+      expect(deletion.rollback).toHaveBeenCalledTimes(1);
+      expect(deletion.commit).not.toHaveBeenCalled();
+      const kept = await listArchivedContainerManifests(ws.id);
+      expect(kept.map((manifest) => manifest.id)).toEqual(['a']);
+    });
+
+    test.each<[string, CanopyCallerDescriptor]>([
+      [
+        'a Remote Control (portal) caller',
+        createRemoteControlCaller({ sessionId: 'session-1' }, [
+          'core.worktree.read',
+        ]),
+      ],
+      [
+        // As desktop-environment-port.ts agentActionCaller builds it.
+        'an agent action (mcp) caller',
+        {
+          principalId: 'local-desktop-user',
+          clientInstanceId: 'agent-action:chat-1',
+          authorityId: LOCAL_DESKTOP_AUTHORITY_ID,
+          interfaceKind: 'mcp',
+          grants: [
+            'core.workspace.read',
+            'core.worktree.read',
+            'core.chat.read',
+          ],
+        },
+      ],
+    ])('refuses %s at the dispatcher', async (_name, caller) => {
+      const ws = workspace('cowork');
+      await seed(ws, `${bytes(rows)}\n`);
+      const served = jest.spyOn(DESKTOP_WORK_ENTRY_HOST, 'delete');
+      expect(
+        (
+          await typed(
+            dispatch({ workspaceId: ws.id, entryId: 'a' }, { caller }),
+          )
+        ).kind,
+      ).toBe('permission_denied');
+      expect(served).not.toHaveBeenCalled();
+      expect(steps).toEqual([]);
+      expect(await raw(ws)).toBe(`${bytes(rows)}\n`);
+    });
+  });
+
+  describe('core.workEntry.delete on a dispatcher', () => {
+    const WS = 'cowork-1';
+    const caller: CanopyCallerDescriptor = {
+      principalId: 'local-desktop-user',
+      clientInstanceId: 'work-entry-delete-test',
+      authorityId: 'local-desktop',
+      interfaceKind: 'desktop',
+      grants: ['core.workEntry.write'],
+    };
+    const definitions = {
+      queries: {},
+      instructions: {
+        'core.workEntry.delete':
+          CORE_WORK_ENTRY_INSTRUCTION_DEFINITIONS['core.workEntry.delete'],
+      },
+      streams: {},
+    };
+    let retired: boolean;
+    let deletes: number;
+    let gate: Promise<void> | undefined;
+    let removal: (onArchiveCommitted: () => void) => Promise<void>;
+
+    function dispatcher(): ReturnType<
+      typeof createCanopyDispatcher<
+        Record<never, never>,
+        (typeof definitions)['instructions'],
+        Record<never, never>
+      >
+    > {
+      const host: WorkEntryLifecycleHost = {
+        assertWritableScope: (): Promise<void> => Promise.resolve(),
+        resolveWorkspace: (workspaceId): Promise<string> =>
+          Promise.resolve(workspaceId),
+        reorder: (): Promise<never> =>
+          Promise.reject(new Error('Not served in the delete cases')),
+        async delete(_workspaceId, _entryId, options) {
+          deletes += 1;
+          await gate;
+          await removal(options.onArchiveCommitted);
+          return { browserCleanupPending: false };
+        },
+        isRetired: (): Promise<boolean> => Promise.resolve(retired),
+        onListChanged: (): void => undefined,
+      };
+      return createCanopyDispatcher({
+        profile: 'core',
+        definitions,
+        handlers: {
+          queries: {},
+          instructions: {
+            'core.workEntry.delete':
+              createWorkEntryLifecycleHandlers(host)['core.workEntry.delete'],
+          },
+          streams: {},
+        },
+      });
+    }
+    function remove(
+      runtime: ReturnType<typeof dispatcher>,
+      entryId: string,
+      key: string,
+    ): Promise<unknown> {
+      return runtime.instruction(
+        'core.workEntry.delete',
+        { workspaceId: WS, entryId },
+        { caller, metadata: { idempotencyKey: key } },
+      );
+    }
+    async function failure(
+      promise: Promise<unknown>,
+    ): Promise<{ kind: string; code: string | undefined; retry: unknown }> {
+      try {
+        await promise;
+      } catch (error) {
+        if (!(error instanceof CanopyOperationError)) throw error;
+        const { kind, code, retry } = error.payload;
+        return { kind, code, retry };
+      }
+      throw new Error('Expected a failure');
+    }
+
+    beforeEach(() => {
+      retired = false;
+      deletes = 0;
+      gate = undefined;
+      removal = (): Promise<void> => Promise.resolve();
+    });
+
+    test('replays the outcome for its key and refuses the key with other params', async () => {
+      const runtime = dispatcher();
+      const key = randomUUID();
+      await expect(remove(runtime, 'a', key)).resolves.toEqual({
+        browserCleanupPending: false,
+      });
+      await expect(remove(runtime, 'a', key)).resolves.toEqual({
+        browserCleanupPending: false,
+      });
+      expect(deletes).toBe(1);
+      expect(await failure(remove(runtime, 'b', key))).toEqual({
+        kind: 'conflict',
+        code: 'core.workEntry.idempotencyKeyReused',
+        retry: { kind: 'never' },
+      });
+      expect(deletes).toBe(1);
+    });
+
+    test('refuses a repeat while the first attempt runs', async () => {
+      let open = (): void => undefined;
+      gate = new Promise((resolve) => {
+        open = resolve;
+      });
+      const runtime = dispatcher();
+      const key = randomUUID();
+      const first = remove(runtime, 'a', key);
+      expect(await failure(remove(runtime, 'a', key))).toEqual({
+        kind: 'unavailable',
+        code: 'core.workEntry.requestInProgress',
+        retry: { kind: 'same_idempotency_key' },
+      });
+      open();
+      await expect(first).resolves.toEqual({ browserCleanupPending: false });
+      expect(deletes).toBe(1);
+    });
+
+    test('a workspace deleted while the call waited wins over its refusal', async () => {
+      removal = (): Promise<void> => {
+        retired = true;
+        return Promise.reject(
+          new WorkEntryRemovalRefusedError(
+            'notFound',
+            new Error('Unknown work entry a'),
+          ),
+        );
+      };
+      expect(await failure(remove(dispatcher(), 'a', randomUUID()))).toEqual({
+        kind: 'not_found',
+        code: 'core.workEntry.workspaceNotFound',
+        retry: { kind: 'never' },
+      });
+    });
+  });
+});
+
+describe('CAN-4727: work-entries:reorder through the desktop dispatcher', () => {
+  // Migration golden for the channel: its bytes, order, signals and
+  // refusals under the Cowork, App Advisor and Bot roots, captured on develop
+  // before the channel moved onto the desktop dispatcher, and the family's
+  // silence toward the daemon without an enablement.
+  describe('the work-entries:reorder channel', () => {
+    const platform = jest.requireMock<{
+      hostPlatformOperatingSystem: jest.Mock<string, []>;
+    }>('@canopy/core-platform');
+
+    function reorderHandler(): (event: unknown, request: unknown) => unknown {
+      const calls = jest.mocked(registerIpcHandler).mock.calls;
+      for (let index = calls.length - 1; index >= 0; index -= 1) {
+        const [channel, handler] = calls[index];
+        if (channel === IPC_CHANNELS.workEntriesReorder)
+          return (event, request): unknown => {
+            const result: unknown = Reflect.apply(handler, undefined, [
+              event,
+              request,
+            ]);
+            return result;
+          };
+      }
+      throw new Error('No work-entries:reorder handler');
+    }
+    function reorder(request: CoworkWorkEntryReorderRequest): Promise<unknown> {
+      return Promise.resolve(reorderHandler()({ sender: { id: 1 } }, request));
+    }
+
+    async function present(path: string): Promise<boolean> {
+      try {
+        await access(path);
+        return true;
+      } catch {
+        return false;
+      }
+    }
+
+    const rows = ['a', 'b', 'c'].map((id) => ({ id, createdAt: T0 }));
+    let runtime: ReturnType<typeof createDesktopRuntime> | undefined;
+
+    silenceDaemon();
+    beforeEach(() => {
+      platform.hostPlatformOperatingSystem.mockReturnValue('darwin');
+      runtime = createDesktopRuntime();
+      registerWorkEntryHandlers();
+    });
+    afterEach(async () => {
+      platform.hostPlatformOperatingSystem.mockImplementation(
+        jest.requireActual<typeof CorePlatform>('@canopy/core-platform')
+          .hostPlatformOperatingSystem,
+      );
+      await runtime?.shutdown();
+      runtime = undefined;
+    });
+    afterAll(() => {
+      coworkMigrationMapTestExports.resetCache();
+    });
+
+    async function refusal(
+      promise: unknown,
+    ): Promise<{ kind: string; retry: unknown } | string> {
+      try {
+        await promise;
+      } catch (error) {
+        if (error instanceof CanopyOperationError)
+          return { kind: error.payload.kind, retry: error.payload.retry };
+        return error instanceof Error ? error.message : 'non-error rejection';
+      }
+      return 'resolved';
+    }
+
+    // CAN-4727: a sparse array crosses IPC as a few bytes, and the
+    // dispatcher's schema check would cost one issue per hole in Electron main.
+    describe('refuses an entryIds list main cannot validate cheaply', () => {
+      const invalid = { kind: 'invalid_argument', retry: { kind: 'never' } };
+
+      test.each([
+        [
+          'a sparse list of a million ids',
+          (): string[] => {
+            const ids: string[] = [];
+            ids.length = 1_000_000;
+            ids[0] = 'a';
+            ids[999_999] = 'b';
+            return ids;
+          },
+        ],
+        [
+          'a dense list over the cap',
+          (): string[] =>
+            Array.from(
+              { length: CORE_WORK_ENTRY_REORDER_MAX_ENTRY_IDS + 1 },
+              (_value, index) => `e${String(index)}`,
+            ),
+        ],
+      ])('%s, before the dispatcher', async (_name, ids) => {
+        const ws = workspace('cowork');
+        await seed(ws, `${bytes(rows)}\n`);
+        if (!runtime) throw new Error('No runtime');
+        const dispatch = jest.spyOn(runtime, 'instruction');
+        expect(
+          await refusal(reorder({ projectId: ws.id, entryIds: ids() })),
+        ).toEqual(invalid);
+        expect(dispatch).not.toHaveBeenCalled();
+        expect(await raw(ws)).toBe(`${bytes(rows)}\n`);
+        expect(listChanged).toEqual([]);
+      });
+
+      test('a value that is not a list, before the dispatcher', async () => {
+        const ws = workspace('cowork');
+        if (!runtime) throw new Error('No runtime');
+        const dispatch = jest.spyOn(runtime, 'instruction');
+        const handler = reorderHandler();
+        expect(
+          await refusal(
+            handler({ sender: { id: 1 } }, { projectId: ws.id, entryIds: 'a' }),
+          ),
+        ).toEqual(invalid);
+        expect(dispatch).not.toHaveBeenCalled();
+      });
+    });
+
+    describe.each(['darwin', 'win32'])('on %s', (operatingSystem) => {
+      beforeEach(() => {
+        platform.hostPlatformOperatingSystem.mockReturnValue(operatingSystem);
+      });
+
+      test.each(['cowork', 'app-advisor', 'bot'] as const)(
+        'reorders a %s registry with the same bytes and signals',
+        async (kind) => {
+          const ws = workspace(kind);
+          await seed(ws, `${bytes(rows)}\n`);
+          await expect(
+            reorder({ projectId: ws.id, entryIds: ['c', 'a', 'b'] }),
+          ).resolves.toBeUndefined();
+          expect(await raw(ws)).toBe(bytes([rows[2], rows[0], rows[1]]));
+          expect(groupPublishes).toEqual([ws.id]);
+          expect(listChanged).toEqual([ws.id]);
+          expect(mockDaemonConnect).not.toHaveBeenCalled();
+        },
+      );
+
+      test('refuses a list that is not a complete, unique permutation', async () => {
+        const ws = workspace('cowork');
+        await seed(ws, `${bytes(rows)}\n`);
+        for (const entryIds of [
+          ['a', 'b'],
+          ['a', 'b', 'b'],
+          ['a', 'b', 'x'],
+          ['a', 'b', 'c', 'd'],
+        ])
+          expect(await rejection(reorder({ projectId: ws.id, entryIds }))).toBe(
+            'Work entry reorder does not match entries',
+          );
+        expect(await raw(ws)).toBe(`${bytes(rows)}\n`);
+        expect(groupPublishes).toEqual([]);
+        expect(listChanged).toEqual([]);
+        expect(mockDaemonConnect).not.toHaveBeenCalled();
+      });
+
+      test('keeps a Bot registry absent until its first Task commits', async () => {
+        const ws = workspace('bot');
+        await expect(
+          reorder({ projectId: ws.id, entryIds: [] }),
+        ).resolves.toBeUndefined();
+        expect(await present(registryPath(ws))).toBe(false);
+        expect(listChanged).toEqual([]);
+        expect(mockDaemonConnect).not.toHaveBeenCalled();
+      });
+
+      test('resolves a pre-migration Cowork id to its workspace', async () => {
+        const ws = workspace('cowork');
+        const legacyId = `legacy-chat-project-${String(serial)}`;
+        await writeCoworkMigrationMap({ [legacyId]: ws.id });
+        await seed(ws, `${bytes(rows)}\n`);
+        await expect(
+          reorder({ projectId: legacyId, entryIds: ['b', 'c', 'a'] }),
+        ).resolves.toBeUndefined();
+        expect(await raw(ws)).toBe(bytes([rows[1], rows[2], rows[0]]));
+        expect(listChanged).toEqual([ws.id]);
+        expect(mockDaemonConnect).not.toHaveBeenCalled();
+      });
+
+      test('refuses a workspace that is not a Work Entry workspace, as before', async () => {
+        const unregistered = `cowork-unregistered-${String(serial)}`;
+        expect(
+          await rejection(reorder({ projectId: unregistered, entryIds: [] })),
+        ).toBe(`Project ${unregistered} is not a cowork project`);
+        const code = `code-${String(serial)}`;
+        publishWorkspaceRegistry(
+          beginWorkspaceRegistryRead(getWorkspacesRootDir()),
+          new Map([[code, 'single-repo']]),
+          new Map([[code, null]]),
+          { completeIndex: true },
+        );
+        expect(
+          await rejection(reorder({ projectId: code, entryIds: [] })),
+        ).toBe(`Project ${code} is not a cowork project`);
+        expect(
+          await rejection(reorder({ projectId: 'Bad Id', entryIds: [] })),
+        ).toBe(
+          'Invalid projectId: must be lowercase alphanumeric with hyphens',
+        );
+        const ws = workspace('cowork');
+        await seed(ws, `${bytes(rows)}\n`);
+        expect(
+          await rejection(
+            reorder({ projectId: ws.id, entryIds: ['a', 'B', 'c'] }),
+          ),
+        ).toBe('Invalid entryId: must be lowercase alphanumeric with hyphens');
+        expect(await raw(ws)).toBe(`${bytes(rows)}\n`);
+        expect(mockDaemonConnect).not.toHaveBeenCalled();
+      });
+
+      test('concurrent channel reorders stay last-writer-wins', async () => {
+        const ws = workspace('cowork');
+        await seed(ws, `${bytes(rows)}\n`);
+        await expect(
+          Promise.all([
+            reorder({ projectId: ws.id, entryIds: ['b', 'a', 'c'] }),
+            reorder({ projectId: ws.id, entryIds: ['c', 'b', 'a'] }),
+          ]),
+        ).resolves.toEqual([undefined, undefined]);
+        expect(await raw(ws)).toBe(bytes([rows[2], rows[1], rows[0]]));
+        expect(listChanged).toEqual([ws.id, ws.id]);
+        expect(mockDaemonConnect).not.toHaveBeenCalled();
+      });
+
+      test('a stale reorder never drops an entry created since its read', async () => {
+        const ws = workspace('cowork');
+        const later = { id: 'd', createdAt: T1 };
+        await seed(ws, `${bytes([...rows, later])}\n`);
+        expect(
+          await rejection(
+            reorder({ projectId: ws.id, entryIds: ['c', 'b', 'a'] }),
+          ),
+        ).toBe('Work entry reorder does not match entries');
+        expect(await raw(ws)).toBe(`${bytes([...rows, later])}\n`);
+      });
+    });
+  });
+
+  // `core.workEntry.reorder` on a dispatcher, over the portable Work Entry
+  // repository with real files: the grant refusal before entry, each error
+  // code with its kind and retry, the revision compare-and-swap, and keyed
+  // replay.
+  describe('core.workEntry.reorder on a dispatcher', () => {
+    interface Row {
+      id: string;
+      createdAt: string;
+    }
+
+    const T0 = '2026-11-20T10:00:00.000Z';
+    const T1 = '2026-11-20T11:00:00.000Z';
+    const COWORK = 'cowork-1';
+    const BOT = 'bot--01jqrstvwxyz00000000000001';
+    const OTHER_TYPE = 'code-1';
+    const UNREGISTERED = 'cowork-pending';
+
+    function isRow(value: unknown): value is Row {
+      return (
+        typeof value === 'object' &&
+        value !== null &&
+        'id' in value &&
+        typeof value.id === 'string' &&
+        'createdAt' in value &&
+        typeof value.createdAt === 'string'
+      );
+    }
+
+    function parse(text: string): WorkEntryRegistryFile<Row> {
+      const parsed: unknown = JSON.parse(text);
+      if (
+        typeof parsed !== 'object' ||
+        parsed === null ||
+        !('version' in parsed) ||
+        parsed.version !== 1 ||
+        !('entries' in parsed) ||
+        !Array.isArray(parsed.entries) ||
+        !parsed.entries.every(isRow)
+      )
+        throw new Error('Invalid work-entry registry');
+      return { version: 1, entries: parsed.entries.filter(isRow) };
+    }
+
+    const bytes = (entries: Row[]): string =>
+      JSON.stringify({ version: 1, entries }, null, 2);
+    const rows: Row[] = ['a', 'b', 'c'].map((id) => ({ id, createdAt: T0 }));
+    const byId = (ids: string[]): Row[] =>
+      ids.flatMap((id) => rows.filter((row) => row.id === id));
+
+    let root: string;
+    let renameGate: Promise<void> | undefined;
+    let readGate: Promise<void> | undefined;
+    let onReadGated: (() => void) | undefined;
+    let failReadAfterInstall = false;
+    let installed = false;
+    let reconciliation:
+      | Partial<WorkEntryRegistryReconciliation<Row>>
+      | undefined;
+    let reconcile: ((entries: Row[]) => Row[]) | undefined;
+    let listChanged: string[];
+    let reorderCalls: number;
+    let repository: WorkEntryRepository<Row>;
+    let host: WorkEntryLifecycleHost;
+
+    function registryPath(workspaceId: string): string {
+      const family = isBotProjectId(workspaceId)
+        ? 'app-workspaces'
+        : 'workspaces';
+      return join(root, family, workspaceId, 'work-entries.json');
+    }
+    const raw = (workspaceId: string): Promise<string> =>
+      readFile(registryPath(workspaceId), 'utf8');
+    async function seed(workspaceId: string, entries: Row[]): Promise<void> {
+      await mkdir(dirname(registryPath(workspaceId)), { recursive: true });
+      await writeFile(registryPath(workspaceId), bytes(entries), 'utf8');
+    }
+    async function exists(path: string): Promise<boolean> {
+      return stat(path).then(
+        () => true,
+        () => false,
+      );
+    }
+
+    const definitions = {
+      queries: {},
+      instructions: {
+        'core.workEntry.reorder':
+          CORE_WORK_ENTRY_INSTRUCTION_DEFINITIONS['core.workEntry.reorder'],
+      },
+      streams: {},
+    };
+    const caller: CanopyCallerDescriptor = {
+      principalId: 'local-desktop-user',
+      clientInstanceId: 'work-entry-reorder-test',
+      authorityId: 'local-desktop',
+      interfaceKind: 'desktop',
+      grants: ['core.workEntry.write'],
+    };
+
+    function dispatcher(): ReturnType<
+      typeof createCanopyDispatcher<
+        Record<never, never>,
+        (typeof definitions)['instructions'],
+        Record<never, never>
+      >
+    > {
+      return createCanopyDispatcher({
+        profile: 'core',
+        definitions,
+        handlers: {
+          queries: {},
+          instructions: {
+            'core.workEntry.reorder':
+              createWorkEntryLifecycleHandlers(host)['core.workEntry.reorder'],
+          },
+          streams: {},
+        },
+      });
+    }
+
+    function reorder(
+      runtime: ReturnType<typeof dispatcher>,
+      params: {
+        workspaceId: string;
+        entryIds: string[];
+        expectedRevision?: string;
+      },
+      options: { key?: string; grants?: CanopyCallerDescriptor['grants'] } = {},
+    ): Promise<unknown> {
+      return runtime.instruction('core.workEntry.reorder', params, {
+        caller: { ...caller, grants: options.grants ?? caller.grants },
+        metadata: { idempotencyKey: options.key ?? randomUUID() },
+      });
+    }
+
+    async function failure(promise: Promise<unknown>): Promise<{
+      kind: string;
+      code: string | undefined;
+      retry: unknown;
+      details: unknown;
+    }> {
+      try {
+        await promise;
+      } catch (error) {
+        if (!(error instanceof CanopyOperationError)) throw error;
+        const { kind, code, retry, details } = error.payload;
+        return { kind, code, retry, details };
+      }
+      throw new Error('Expected a failure');
+    }
+
+    const AFTER_REFRESH = { kind: 'after_refresh', resource: 'core.workEntry' };
+
+    beforeEach(async () => {
+      root = await mkdtemp(join(tmpdir(), 'work-entry-reorder-'));
+      renameGate = undefined;
+      readGate = undefined;
+      onReadGated = undefined;
+      failReadAfterInstall = false;
+      installed = false;
+      reconciliation = undefined;
+      reconcile = undefined;
+      listChanged = [];
+      reorderCalls = 0;
+      repository = createWorkEntryRepository<Row>({
+        registryPath,
+        io: {
+          async readText(path): Promise<string | null> {
+            if (readGate) {
+              onReadGated?.();
+              await readGate;
+            }
+            if (failReadAfterInstall && installed) {
+              failReadAfterInstall = false;
+              throw new Error('registry read failed after the install');
+            }
+            return readFile(path, 'utf8').catch((error: unknown) => {
+              if (
+                typeof error === 'object' &&
+                error !== null &&
+                'code' in error &&
+                error.code === 'ENOENT'
+              )
+                return null;
+              throw error;
+            });
+          },
+          exists,
+          async mkdirParent(path) {
+            await mkdir(dirname(path), { recursive: true });
+          },
+          tempPath: (path) =>
+            join(dirname(path), `.work-entries-${randomUUID()}.tmp`),
+          writeFile: (path, data) => writeFile(path, data, 'utf8'),
+          async rename(source, target) {
+            await renameGate;
+            await rename(source, target);
+            installed = true;
+          },
+          unlink: (path) => unlink(path),
+        },
+        codec: { parse, serialize: (file) => JSON.stringify(file, null, 2) },
+        reconciler: () =>
+          reconciliation === undefined
+            ? undefined
+            : (
+                _workspaceId,
+                entries,
+              ): Promise<WorkEntryRegistryReconciliation<Row>> =>
+                Promise.resolve({
+                  ...reconciliation,
+                  rows: reconcile ? reconcile(entries) : entries,
+                }),
+        assertWriter: () => undefined,
+      });
+      host = {
+        resolveWorkspace(workspaceId): Promise<string> {
+          if (workspaceId === OTHER_TYPE)
+            return Promise.reject(
+              new WorkEntryWorkspaceRefusedError(
+                'notWorkEntryWorkspace',
+                new Error(`Project ${workspaceId} is not a cowork project`),
+              ),
+            );
+          if (workspaceId === UNREGISTERED)
+            return Promise.reject(
+              new WorkEntryWorkspaceRefusedError(
+                'workspaceUnavailable',
+                new Error(`Project ${workspaceId} is not a cowork project`),
+              ),
+            );
+          return Promise.resolve(workspaceId);
+        },
+        reorder(
+          workspaceId,
+          entryIds,
+          options,
+        ): Promise<WorkEntryReorderOutcome> {
+          reorderCalls += 1;
+          return repository.reorderWithRevision(workspaceId, entryIds, options);
+        },
+        assertWritableScope: (): Promise<void> => Promise.resolve(),
+        delete: (): Promise<never> =>
+          Promise.reject(new Error('Not served in the reorder cases')),
+        isRetired: (workspaceId): Promise<boolean> =>
+          Promise.resolve(repository.isRetired(workspaceId)),
+        onListChanged: (workspaceId): void => {
+          listChanged.push(workspaceId);
+        },
+      };
+    });
+
+    afterEach(async () => {
+      await rm(root, { recursive: true, force: true });
+    });
+
+    describe('core.workEntry.reorder (CAN-4727)', () => {
+      test('refuses a caller without core.workEntry.write before the handler', async () => {
+        await seed(COWORK, rows);
+        const runtime = dispatcher();
+        const refused = await failure(
+          reorder(
+            runtime,
+            { workspaceId: COWORK, entryIds: ['c', 'b', 'a'] },
+            { grants: [] },
+          ),
+        );
+        expect(refused.kind).toBe('permission_denied');
+        expect(reorderCalls).toBe(0);
+        expect(await raw(COWORK)).toBe(bytes(rows));
+      });
+
+      test('installs the order and answers the installed revision', async () => {
+        await seed(COWORK, rows);
+        const runtime = dispatcher();
+        await expect(
+          reorder(runtime, { workspaceId: COWORK, entryIds: ['c', 'a', 'b'] }),
+        ).resolves.toEqual({
+          written: true,
+          revision: workEntryRegistryRevision(byId(['c', 'a', 'b'])),
+        });
+        expect(await raw(COWORK)).toBe(bytes(byId(['c', 'a', 'b'])));
+        expect(listChanged).toEqual([COWORK]);
+      });
+
+      test('answers the reconciled order, not the request', async () => {
+        await seed(COWORK, rows);
+        reconciliation = {};
+        reconcile = (entries): Row[] =>
+          [...entries].sort((left, right) => right.id.localeCompare(left.id));
+        const runtime = dispatcher();
+        const reconciled = byId(['c', 'b', 'a']);
+        await expect(
+          reorder(runtime, { workspaceId: COWORK, entryIds: ['c', 'a', 'b'] }),
+        ).resolves.toEqual({
+          written: true,
+          revision: workEntryRegistryRevision(reconciled),
+        });
+        expect(await raw(COWORK)).toBe(bytes(reconciled));
+      });
+
+      test('keeps a Bot registry absent and answers no revision', async () => {
+        const runtime = dispatcher();
+        await expect(
+          reorder(runtime, { workspaceId: BOT, entryIds: [] }),
+        ).resolves.toEqual({ written: false, revision: null });
+        expect(await exists(registryPath(BOT))).toBe(false);
+        expect(listChanged).toEqual([]);
+      });
+
+      test('refuses a list that is not every row once, writing nothing', async () => {
+        await seed(COWORK, rows);
+        const runtime = dispatcher();
+        for (const entryIds of [
+          ['a', 'b'],
+          ['a', 'b', 'b'],
+          ['a', 'b', 'x'],
+        ])
+          expect(
+            await failure(reorder(runtime, { workspaceId: COWORK, entryIds })),
+          ).toEqual({
+            kind: 'conflict',
+            code: 'core.workEntry.reorderMismatch',
+            retry: AFTER_REFRESH,
+            details: undefined,
+          });
+        expect(await raw(COWORK)).toBe(bytes(rows));
+        expect(listChanged).toEqual([]);
+      });
+
+      test('refuses workspaces the host does not admit', async () => {
+        const runtime = dispatcher();
+        expect(
+          await failure(
+            reorder(runtime, { workspaceId: OTHER_TYPE, entryIds: [] }),
+          ),
+        ).toEqual({
+          kind: 'failed_precondition',
+          code: 'core.workEntry.notWorkEntryWorkspace',
+          retry: { kind: 'never' },
+          details: undefined,
+        });
+        expect(
+          await failure(
+            reorder(runtime, { workspaceId: UNREGISTERED, entryIds: [] }),
+          ),
+        ).toEqual({
+          kind: 'unavailable',
+          code: 'core.workEntry.workspaceUnavailable',
+          retry: { kind: 'same_idempotency_key' },
+          details: undefined,
+        });
+        expect(reorderCalls).toBe(0);
+      });
+
+      test('a workspace deleted while the call waited is not found', async () => {
+        await seed(COWORK, rows);
+        const runtime = dispatcher();
+        let release = (): void => undefined;
+        renameGate = new Promise<void>((resolve) => {
+          release = resolve;
+        });
+        const first = reorder(runtime, {
+          workspaceId: COWORK,
+          entryIds: ['b', 'a', 'c'],
+        });
+        const second = reorder(runtime, {
+          workspaceId: COWORK,
+          entryIds: ['c', 'b', 'a'],
+          expectedRevision: workEntryRegistryRevision(rows),
+        });
+        void repository.retire(COWORK);
+        release();
+        await first.catch(() => undefined);
+        expect(await failure(second)).toEqual({
+          kind: 'not_found',
+          code: 'core.workEntry.workspaceNotFound',
+          retry: { kind: 'never' },
+          details: undefined,
+        });
+      });
+
+      test('two reorders at one revision: one installs, the other conflicts', async () => {
+        await seed(COWORK, rows);
+        const runtime = dispatcher();
+        const expectedRevision = workEntryRegistryRevision(rows);
+        const first = reorder(runtime, {
+          workspaceId: COWORK,
+          entryIds: ['b', 'a', 'c'],
+          expectedRevision,
+        });
+        const second = failure(
+          reorder(runtime, {
+            workspaceId: COWORK,
+            entryIds: ['c', 'b', 'a'],
+            expectedRevision,
+          }),
+        );
+        const installed = workEntryRegistryRevision(byId(['b', 'a', 'c']));
+        await expect(first).resolves.toEqual({
+          written: true,
+          revision: installed,
+        });
+        expect(await second).toEqual({
+          kind: 'conflict',
+          code: 'core.workEntry.revisionConflict',
+          retry: AFTER_REFRESH,
+          details: { currentRevision: installed },
+        });
+        expect(await raw(COWORK)).toBe(bytes(byId(['b', 'a', 'c'])));
+      });
+
+      test('without a revision, concurrent reorders stay last-writer-wins', async () => {
+        await seed(COWORK, rows);
+        const runtime = dispatcher();
+        await Promise.all([
+          reorder(runtime, { workspaceId: COWORK, entryIds: ['b', 'a', 'c'] }),
+          reorder(runtime, { workspaceId: COWORK, entryIds: ['c', 'b', 'a'] }),
+        ]);
+        expect(await raw(COWORK)).toBe(bytes(byId(['c', 'b', 'a'])));
+        expect(listChanged).toEqual([COWORK, COWORK]);
+      });
+
+      test('a guarded call that installs the stored order keeps the revision', async () => {
+        await seed(COWORK, rows);
+        const runtime = dispatcher();
+        const expectedRevision = workEntryRegistryRevision(rows);
+        for (let attempt = 0; attempt < 2; attempt += 1)
+          await expect(
+            reorder(runtime, {
+              workspaceId: COWORK,
+              entryIds: ['a', 'b', 'c'],
+              expectedRevision,
+            }),
+          ).resolves.toEqual({ written: true, revision: expectedRevision });
+      });
+
+      test('a repeated key replays its outcome and refuses other params', async () => {
+        await seed(COWORK, rows);
+        const runtime = dispatcher();
+        const params = { workspaceId: COWORK, entryIds: ['c', 'a', 'b'] };
+        const first = await reorder(runtime, params, { key: 'k1' });
+        await seed(COWORK, rows);
+        await expect(reorder(runtime, params, { key: 'k1' })).resolves.toEqual(
+          first,
+        );
+        expect(reorderCalls).toBe(1);
+        expect(await raw(COWORK)).toBe(bytes(rows));
+        expect(
+          await failure(
+            reorder(
+              runtime,
+              { workspaceId: COWORK, entryIds: ['b', 'a', 'c'] },
+              { key: 'k1' },
+            ),
+          ),
+        ).toEqual({
+          kind: 'conflict',
+          code: 'core.workEntry.idempotencyKeyReused',
+          retry: { kind: 'never' },
+          details: undefined,
+        });
+      });
+
+      test('a repeat while the first attempt runs is refused as in progress', async () => {
+        await seed(COWORK, rows);
+        const runtime = dispatcher();
+        let release = (): void => undefined;
+        renameGate = new Promise<void>((resolve) => {
+          release = resolve;
+        });
+        const params = { workspaceId: COWORK, entryIds: ['c', 'a', 'b'] };
+        const first = reorder(runtime, params, { key: 'k2' });
+        expect(await failure(reorder(runtime, params, { key: 'k2' }))).toEqual({
+          kind: 'unavailable',
+          code: 'core.workEntry.requestInProgress',
+          retry: { kind: 'same_idempotency_key' },
+          details: undefined,
+        });
+        release();
+        await first;
+        expect(reorderCalls).toBe(1);
+      });
+
+      test('a refusal before any write frees its key', async () => {
+        await seed(COWORK, [...rows, { id: 'd', createdAt: T1 }]);
+        const runtime = dispatcher();
+        const params = { workspaceId: COWORK, entryIds: ['c', 'a', 'b'] };
+        expect(
+          (await failure(reorder(runtime, params, { key: 'k3' }))).code,
+        ).toBe('core.workEntry.reorderMismatch');
+        await seed(COWORK, rows);
+        await expect(reorder(runtime, params, { key: 'k3' })).resolves.toEqual({
+          written: true,
+          revision: workEntryRegistryRevision(byId(['c', 'a', 'b'])),
+        });
+        expect(reorderCalls).toBe(2);
+      });
+
+      test('a read failure after the install still answers the installed revision and signals', async () => {
+        await seed(COWORK, rows);
+        failReadAfterInstall = true;
+        const runtime = dispatcher();
+        await expect(
+          reorder(runtime, { workspaceId: COWORK, entryIds: ['c', 'a', 'b'] }),
+        ).resolves.toEqual({
+          written: true,
+          revision: workEntryRegistryRevision(byId(['c', 'a', 'b'])),
+        });
+        expect(await raw(COWORK)).toBe(bytes(byId(['c', 'a', 'b'])));
+        expect(listChanged).toEqual([COWORK]);
+      });
+
+      test('a workspace deleted during a guarded read is not found, never a conflict', async () => {
+        await seed(COWORK, rows);
+        const runtime = dispatcher();
+        let release = (): void => undefined;
+        readGate = new Promise<void>((resolve) => {
+          release = resolve;
+        });
+        const gated = new Promise<void>((resolve) => {
+          onReadGated = resolve;
+        });
+        const call = failure(
+          reorder(runtime, {
+            workspaceId: COWORK,
+            entryIds: ['c', 'b', 'a'],
+            expectedRevision: workEntryRegistryRevision(rows),
+          }),
+        );
+        await gated;
+        void repository.retire(COWORK);
+        await rm(registryPath(COWORK));
+        readGate = undefined;
+        release();
+        expect(await call).toEqual({
+          kind: 'not_found',
+          code: 'core.workEntry.workspaceNotFound',
+          retry: { kind: 'never' },
+          details: undefined,
+        });
+        expect(reorderCalls).toBe(1);
+      });
+
+      test('a failure after the install is kept for its key', async () => {
+        await seed(COWORK, rows);
+        reconciliation = {
+          afterWrite: (): Promise<void> =>
+            Promise.reject(new Error('group effects failed')),
+        };
+        const runtime = dispatcher();
+        const params = { workspaceId: COWORK, entryIds: ['c', 'a', 'b'] };
+        const first = await failure(reorder(runtime, params, { key: 'k4' }));
+        expect(await raw(COWORK)).toBe(bytes(byId(['c', 'a', 'b'])));
+        reconciliation = undefined;
+        expect(await failure(reorder(runtime, params, { key: 'k4' }))).toEqual(
+          first,
+        );
+        expect(reorderCalls).toBe(1);
+      });
+    });
   });
 });

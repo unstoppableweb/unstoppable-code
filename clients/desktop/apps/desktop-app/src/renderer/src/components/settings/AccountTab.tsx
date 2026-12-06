@@ -488,15 +488,15 @@ function ProvidersLoading({ rows }: { readonly rows: number }): JSX.Element {
 
 /**
  * Settings, Providers: which AI accounts run your agents, a row a provider,
- * in two lists: the providers you have connected, then the ones you have
- * not yet. Claude and Codex have their account and Change account on the
- * row and their settings in a dialog behind it. The lists show once every
- * provider has been read, all rows at once and each on what the page read,
- * so no row arrives alone, starts in one list and jumps to the other, or
- * opens on "Checking…" (Daniil, 2026-11-26). Until then a skeleton of the
- * lists holds their place; a read slower than the deadline adds its row
- * later, eased in. A row moves when its own connect or disconnect has
- * finished.
+ * in two lists: the providers you have connected (Connected), then the
+ * ones you have not yet (Available). Claude and Codex have their account
+ * and Change account on the row and their settings in a dialog behind it.
+ * The lists show once every provider has been read, all rows at once and
+ * each on what the page read, so no row arrives alone, starts in one list
+ * and jumps to the other, or opens on "Checking…" (Daniil, 2026-11-26).
+ * Until then a skeleton of the lists holds their place; a read slower than
+ * the deadline adds its row later, eased in. A row moves when its own
+ * connect or disconnect has finished.
  * Without hosted account settings (a local-only build, the remote window)
  * the cloud account, GitHub and Linear rows follow, since no other page
  * shows them there.
@@ -545,7 +545,7 @@ export function AccountTab(): JSX.Element {
             ) : null}
             {notConnected.length > 0 ? (
               <SettingsSection
-                title="Not connected"
+                title="Available"
                 dataTestId="settings-providers-not-connected"
               >
                 <SettingsGroup rowEnterMotion>

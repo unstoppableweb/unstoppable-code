@@ -59,6 +59,10 @@ import {
 } from '@canopy/ui-app/capability';
 import { extractIpcErrorMessage } from '@/lib/errors';
 import { pointRefsAt } from '@/lib/mcpServerRefs';
+import {
+  presentMcpRewriteFailure,
+  type McpRewriteFailure,
+} from '@/lib/mcpRewriteFailure';
 import { CLIENT_FEATURE_FLAGS } from '@canopy/protocol/feature-flags';
 import { useFeatureFlagsStore } from '@/stores/featureFlagsStore';
 import {
@@ -842,6 +846,8 @@ function isAuthHandlerChoice(value: string): value is AuthHandlerChoice {
 const CURATED_DESKTOP_ONLY_REASON =
   'Desktop only. This server signs in on this device.';
 
+type McpMoveFailure = McpRewriteFailure['error'];
+
 export function McpServerDialog(props: McpServerDialogProps): JSX.Element {
   const { account } = useCanopyCloudAccountState();
   const cloudAccountId =
@@ -857,6 +863,11 @@ export function McpServerDialog(props: McpServerDialogProps): JSX.Element {
     (accountOpeningChanged && accountOpening.accountId !== undefined ? 1 : 0);
   if (accountOpeningChanged)
     setAccountOpening({ accountId: cloudAccountId, generation });
+  // Kept above the opening, which a refresh after a failed move can remount.
+  const [moveFailure, setMoveFailure] = useState<{
+    readonly error: McpMoveFailure;
+    readonly generation: number;
+  }>();
   // An editor opening owns its form, pending operations and completion callbacks.
   const openingKey = JSON.stringify([
     props.serverId,
@@ -871,7 +882,17 @@ export function McpServerDialog(props: McpServerDialogProps): JSX.Element {
     <McpServerDialogOpening
       key={openingKey}
       {...props}
+      onClose={(): void => {
+        setMoveFailure(undefined);
+        props.onClose();
+      }}
       cloudAccountId={cloudAccountId}
+      moveFailure={
+        moveFailure?.generation === generation ? moveFailure.error : undefined
+      }
+      onMoveFailure={(error): void =>
+        setMoveFailure(error && { error, generation })
+      }
     />
   );
 }
@@ -892,8 +913,12 @@ function McpServerDialogOpening({
   clientSetup,
   initialEndpointUrl,
   cloudAccountId,
+  moveFailure,
+  onMoveFailure,
 }: McpServerDialogProps & {
   cloudAccountId: string | null | undefined;
+  moveFailure: McpMoveFailure | undefined;
+  onMoveFailure: (failure: McpMoveFailure | undefined) => void;
 }): JSX.Element {
   const cloudOnly = serverId === null && accountConnection !== undefined;
   const accountLoading = cloudAccountId === undefined;
@@ -1059,6 +1084,7 @@ function McpServerDialogOpening({
     };
   }, []);
   const beginOperation = (): (() => boolean) => {
+    onMoveFailure(undefined);
     const id = ++operationId.current;
     return (): boolean => openingActive.current && operationId.current === id;
   };
@@ -1729,7 +1755,11 @@ function McpServerDialogOpening({
     } catch (err) {
       if (isCurrent()) {
         setSaving(false);
-        setError(extractIpcErrorMessage(err));
+        await presentMcpRewriteFailure(err, {
+          showTyped: onMoveFailure,
+          showUntyped: (): void => setError(extractIpcErrorMessage(err)),
+          reload: () => refreshAfterSave(isCurrent),
+        });
       }
       return;
     }
@@ -1737,6 +1767,7 @@ function McpServerDialogOpening({
     await refreshAfterSave(isCurrent);
     if (isCurrent()) closeOpening();
   };
+  const typedMoveFailure = error === '' ? moveFailure : undefined;
 
   // Creates the cloud connection first and binds the device row to it. A
   // browser sign-in keeps settling after the dialog closes; the table follows
@@ -3011,6 +3042,14 @@ function McpServerDialogOpening({
                 {accountMcpUnavailableMessage(initialCurated)}
               </Notice>
             )}
+          {typedMoveFailure && (
+            <ErrorBanner
+              className=""
+              errorSource="mcp-server-dialog-move"
+              error={typedMoveFailure}
+              testId="mcp-server-move-failure"
+            />
+          )}
           {confirmDelete && deleteNote && (
             <Notice
               role="none"

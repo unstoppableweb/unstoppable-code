@@ -104,6 +104,7 @@ import {
 } from '@canopy/desktop-shared/lib/send-approval-narrowing';
 import { isModelBlockedByStoredPolicy } from '../lib/model-policy-state';
 import { assertTurnModelGatewayRoute } from '../lib/model-gateway-turn';
+import { assertBackgroundServiceReachable } from '../agent-runs/background-service-refusal';
 import { resolveAiCreditsScopeOwner } from '../agents/work-owner';
 import { previewAccountProxySessionRoute } from '../account-proxy/routing';
 import { assertTurnAuthDependencies } from '../lib/auth-preflight';
@@ -155,7 +156,10 @@ import {
 } from '../lib/claude-tui-chats';
 import { cancelTransientRetryForChat } from '../lib/transient-error-retry-service';
 import { isCoworkWorkspace } from '../lib/workspace-registry';
-import { isGeneratedInputRequest } from './chat-input-request-kind';
+import {
+  classifyInputRequest,
+  isGeneratedInputRequest,
+} from './chat-input-request-kind';
 import { listWorkEntryIds } from '../lib/cowork-work-entries';
 import { mapWithConcurrency } from '../lib/concurrency';
 import {
@@ -163,7 +167,10 @@ import {
   queuedMessageWaitingFields,
   readCommittedPluginSelections,
 } from './chat-queue-service';
-import { AutoModelRoutingInProgressError } from '../model-routing/in-progress-error';
+import {
+  AutoModelRoutingInProgressError,
+  isAutoModelRoutingInProgressError,
+} from '../model-routing/in-progress-error';
 import { applyProviderSwitchToSession } from './chat-provider-sessions';
 import { projectRemoteControlQuestionStates } from '../lib/remote-control-question-states';
 import { projectRemoteControlLastTurnEnd } from '../lib/remote-control-turn-end';
@@ -176,6 +183,8 @@ import {
   liveSessionSettingsOverlay,
   liveSettingsKeepRestrictions,
   livePluginsWithin,
+  liveSettingsWithin,
+  specialNativeSendHoldsForBackgroundWork,
   TurnHeldForBackgroundWorkError,
 } from '../lib/turn-session-reuse';
 import {
@@ -618,6 +627,7 @@ export async function dispatchLocalWorktreeChatMessage(
           ? { providerType: prepared.providerType }
           : {}),
       });
+      await assertBackgroundServiceReachable();
     }
     // A send into a worktree whose Git setup is still running waits in main:
     // the first becomes the held turn, shown as a sent prompt that is
@@ -768,6 +778,9 @@ async function dispatchLocalWorktreeChatMessageNow(
     'before-save',
     { deferToPolicy: true },
   );
+  // CAN-6986: a turn the background service can't admit is refused before
+  // its prompt is saved, so the composer can take the draft back.
+  await assertBackgroundServiceReachable();
   if (request.watcherFired && request.watcherDeliveryId)
     await assertWatcherDeliveryIngress(request);
   const canCommit =
@@ -1344,12 +1357,53 @@ async function dispatchHostQueuedWorktreeChatMessageNow(
     request = { ...request };
     delete request.useLiveSessionSettings;
   }
+  // Generated input keeps the live session's settings only while its
+  // committed selection still allows them. Otherwise it runs on that
+  // selection, held while background work runs, so it may restart an idle
+  // session (CAN-8768). The chat's selection is committed for it, except for
+  // an automation's own authorized one or an explicit turn override.
+  const ownSelection =
+    classifyInputRequest(request) === 'automation' ||
+    request.turnOverride?.pluginSelections !== undefined;
+  let generatedOnCommitted = false;
+  if (isGeneratedInputRequest(request)) {
+    const live =
+      getSessionTurnSettings(
+        request.projectId,
+        request.worktreeId,
+        request.chatId,
+      ) !== undefined;
+    let committed: Awaited<ReturnType<typeof readCommittedPluginSelections>> =
+      ownSelection ? {} : undefined;
+    try {
+      committed ??= await readCommittedPluginSelections(request);
+    } catch (error) {
+      // Stopped meanwhile: settle as stopped, never kept to retry.
+      if (queueOptions.isStopped?.())
+        throw new AutoModelRoutingInProgressError();
+      // Nothing was sent: the queue keeps the row (an immediate send as a
+      // held one) and drains it again.
+      if (!fromQueue) throw new TurnHeldForBackgroundWorkError();
+      throw new AutoModelRoutingInProgressError(undefined, error);
+    }
+    // A Stop during that read: the queue settles the send as stopped.
+    if (queueOptions.isStopped?.()) throw new AutoModelRoutingInProgressError();
+    if (committed) {
+      // Kept on the live session, a fallback to the request's own settings
+      // still never revives what the committed selection removed.
+      request = { ...request, ...committed };
+      if (live ? !liveSettingsWithin(request) : !ownSelection) {
+        delete request.useLiveSessionSettings;
+        generatedOnCommitted = true;
+      }
+    }
+  }
   // Explicit Run now and generated deliveries use captured live settings.
   // Ordinary input keeps live-applicable choices; only a refused send may
   // fall back below, after routing and session reuse have been checked.
   let usesLiveSessionSettings =
     (request.useLiveSessionSettings === true ||
-      isGeneratedInputRequest(request)) &&
+      (isGeneratedInputRequest(request) && !generatedOnCommitted)) &&
     getSessionTurnSettings(
       request.projectId,
       request.worktreeId,
@@ -1362,21 +1416,42 @@ async function dispatchHostQueuedWorktreeChatMessageNow(
   let dispatchRequest: ChatSendMessageRequest = usesLiveSessionSettings
     ? { ...request, useLiveSessionSettings: true }
     : routes && autoModelRoutingDispatcher
-      ? await autoModelRoutingDispatcher(request, origin, fromQueue)
+      ? await autoModelRoutingDispatcher(request, origin, fromQueue).catch(
+          (error: unknown) => {
+            // A Stop that aborted routing settles as stopped, not failed.
+            if (queueOptions.isStopped?.())
+              throw new AutoModelRoutingInProgressError();
+            // Routing asks to retry later: generated input sent at once is
+            // kept as a held row, not lost (CAN-8768).
+            if (
+              !fromQueue &&
+              generatedOnCommitted &&
+              isAutoModelRoutingInProgressError(error)
+            )
+              throw new TurnHeldForBackgroundWorkError();
+            throw error;
+          },
+        )
       : request;
   // Routing awaits: a plugin the chat removed meanwhile is neither sent nor
-  // written back to the tab (CAN-8630).
+  // written back to the tab (CAN-8630), for generated input sent at once too.
+  const followsChatSelection = generatedOnCommitted && !ownSelection;
   if (
     routes &&
-    fromQueue &&
-    !isGeneratedInputRequest(request) &&
+    (fromQueue || followsChatSelection) &&
+    (!isGeneratedInputRequest(request) || followsChatSelection) &&
     request.turnOverride?.pluginSelections === undefined
   ) {
     let committed: Awaited<ReturnType<typeof readCommittedPluginSelections>>;
     try {
       committed = await readCommittedPluginSelections(dispatchRequest);
     } catch (error) {
-      // Nothing was sent: the queue puts the row back and drains it again.
+      // Stopped meanwhile: settle as stopped, never kept to retry.
+      if (queueOptions.isStopped?.())
+        throw new AutoModelRoutingInProgressError();
+      // Nothing was sent: the queue puts the row back (an immediate send as a
+      // held one) and drains it again.
+      if (!fromQueue) throw new TurnHeldForBackgroundWorkError();
       throw new AutoModelRoutingInProgressError(undefined, error);
     }
     // A Stop during that read: the queue settles the send as stopped.
@@ -1492,7 +1567,9 @@ async function dispatchHostQueuedWorktreeChatMessageNow(
       dispatchRequest.projectId === PIPELINE_EDITOR_PROJECT_ID);
   if (
     !specialNativeTarget &&
-    (usesLiveSessionSettings || !isGeneratedInputRequest(dispatchRequest))
+    (usesLiveSessionSettings ||
+      generatedOnCommitted ||
+      !isGeneratedInputRequest(dispatchRequest))
   ) {
     const target = {
       projectId: dispatchRequest.projectId,
@@ -1521,8 +1598,10 @@ async function dispatchHostQueuedWorktreeChatMessageNow(
           : await decideTurnSessionReuse(dispatchRequest);
         // Only a refused ordinary send needs a fallback. Never replace a
         // requested Plan/proposal restriction with broader live permissions.
+        // Nor fall back to live settings the committed selection revoked.
         if (
           !usesLiveSessionSettings &&
+          !generatedOnCommitted &&
           holdsForBackgroundWork(target, decision) &&
           liveSettingsKeepRestrictions(dispatchRequest)
         ) {
@@ -1543,7 +1622,16 @@ async function dispatchHostQueuedWorktreeChatMessageNow(
           error,
         );
       }
-      if (decision !== undefined && holdsForBackgroundWork(target, decision)) {
+      // Stopped during the reuse check: settle as stopped, whatever it decided.
+      if (queueOptions.isStopped?.())
+        throw new AutoModelRoutingInProgressError();
+      // Generated input on the committed selection fails closed: a reuse
+      // check that failed still holds it while background work runs.
+      if (
+        decision !== undefined
+          ? holdsForBackgroundWork(target, decision)
+          : generatedOnCommitted
+      ) {
         assertChatPairingAuthorized(canCommit);
         throw new TurnHeldForBackgroundWorkError();
       }
@@ -1554,6 +1642,17 @@ async function dispatchHostQueuedWorktreeChatMessageNow(
         await applyRequestModelToLiveSession(dispatchRequest);
       }
     }
+  }
+  // A special native dispatcher commits the prompt before it acquires a
+  // session, so a send that would recycle one with background work waits
+  // here, before anything is saved, as a worktree send does above (CAN-8966).
+  if (
+    specialNativeTarget &&
+    (await specialNativeSendHoldsForBackgroundWork(dispatchRequest))
+  ) {
+    if (queueOptions.isStopped?.()) throw new AutoModelRoutingInProgressError();
+    assertChatPairingAuthorized(canCommit);
+    throw new TurnHeldForBackgroundWorkError();
   }
   // On the live session's settings, queued or immediate, the turn has the
   // live plugins and deferred tools (CAN-8630, CAN-8830); a special native
@@ -1580,7 +1679,13 @@ async function dispatchHostQueuedWorktreeChatMessageNow(
         ? false
         : undefined,
     );
-  }
+  } else if (generatedOnCommitted)
+    getChatQueueService().notePluginSelectionsSent(
+      dispatchRequest,
+      dispatchRequest.userMessageId,
+      dispatchRequest.pluginSelections,
+      dispatchRequest.deferredToolsAllowed,
+    );
 
   if (specialNativeTarget) {
     assertChatPairingAuthorized(canCommit);

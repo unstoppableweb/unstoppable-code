@@ -66,6 +66,12 @@ import {
   type GitHubActionContinuation,
 } from './githubConnectOfferStore';
 import { useProjectsStore } from './projectsStore';
+import { isPairedComputerId } from '@canopy/protocol/authority-qualified-id';
+import { registerPairedTeardown } from '@/lib/paired-teardown';
+import {
+  pairedPullRequestRefresher,
+  setPairedPrStatusDelivery,
+} from './chat/paired-computer/pull-request-seam';
 import {
   addToast,
   resetToastStack,
@@ -501,6 +507,51 @@ function clearPrCreationProgress(set: GitHubSetState, key: string): void {
 
 export function worktreeKey(projectId: string, worktreeId: string): string {
   return `${projectId}/${worktreeId}`;
+}
+
+/** Which pull request refresh to ask a paired task's computer for. */
+export type PairedPrRefresh =
+  | { readonly kind: 'refresh' }
+  | { readonly kind: 'fast'; readonly skipIfFresh?: boolean }
+  | { readonly kind: 'known-pr' };
+
+/**
+ * A paired task's pull request status, pushed by its computer and validated
+ * (CAN-7778). It only shows: this computer's own follow-ups (a merged
+ * parent's refresh, creation progress) belong to its own tasks.
+ */
+export function deliverPairedPrStatus(push: {
+  readonly projectId: string;
+  readonly worktreeId: string;
+  readonly status: WorktreePrStatus | null;
+}): void {
+  const key = worktreeKey(push.projectId, push.worktreeId);
+  useGitHubStore.setState((state) => {
+    const livePrStatusWorktreeKeys = new Set(state.livePrStatusWorktreeKeys);
+    livePrStatusWorktreeKeys.add(key);
+    return {
+      prStatuses: { ...state.prStatuses, [key]: push.status },
+      livePrStatusWorktreeKeys,
+    };
+  });
+}
+
+// The paired backend's pushes land here (CAN-7778).
+setPairedPrStatusDelivery(deliverPairedPrStatus);
+
+/**
+ * A paired task's refresh, on its own computer, with that computer's
+ * credentials and never this computer's GitHub; false when none is wired.
+ */
+function refreshPairedPullRequest(
+  projectId: string,
+  worktreeId: string,
+  refresh: PairedPrRefresh,
+): Promise<boolean> {
+  return (
+    pairedPullRequestRefresher()?.({ projectId, worktreeId }, refresh) ??
+    Promise.resolve(false)
+  );
 }
 
 let gitActionFailureSeq = 0;
@@ -3986,6 +4037,12 @@ export const useGitHubStore = create<GitHubState>((set, get) => ({
     worktreeId: string,
   ): Promise<void> => {
     try {
+      if (isPairedComputerId(projectId)) {
+        await refreshPairedPullRequest(projectId, worktreeId, {
+          kind: 'refresh',
+        });
+        return;
+      }
       const api: CanopyApi = window.api;
       await api.github.requestPrStatusRefresh({
         projectId,
@@ -4003,6 +4060,13 @@ export const useGitHubStore = create<GitHubState>((set, get) => ({
     skipIfFresh?: boolean,
   ): Promise<void> => {
     try {
+      if (isPairedComputerId(projectId)) {
+        await refreshPairedPullRequest(projectId, worktreeId, {
+          kind: 'fast',
+          ...(skipIfFresh === undefined ? {} : { skipIfFresh }),
+        });
+        return;
+      }
       const api: CanopyApi = window.api;
       await api.github.requestFastRefresh({
         projectId,
@@ -4020,6 +4084,10 @@ export const useGitHubStore = create<GitHubState>((set, get) => ({
     worktreeId: string,
   ): Promise<boolean> => {
     try {
+      if (isPairedComputerId(projectId))
+        return await refreshPairedPullRequest(projectId, worktreeId, {
+          kind: 'known-pr',
+        });
       const api: CanopyApi = window.api;
       return await api.github.requestKnownPrFastRefresh({
         projectId,
@@ -4132,10 +4200,20 @@ export const useGitHubStore = create<GitHubState>((set, get) => ({
         gitFailureRetries.delete(key);
       }
     }
-    // A removed worktree's failure has nowhere to show; drop it.
+    // A removed worktree's failure has nowhere to show; drop it. A paired
+    // task's status is that computer's push, not this list's (CAN-7778).
+    const paired = (key: string): boolean =>
+      isPairedComputerId(key.slice(0, Math.max(0, key.indexOf('/'))));
     set((state) => ({
-      prStatuses,
-      livePrStatusWorktreeKeys: new Set(),
+      prStatuses: {
+        ...Object.fromEntries(
+          Object.entries(state.prStatuses).filter(([key]) => paired(key)),
+        ),
+        ...prStatuses,
+      },
+      livePrStatusWorktreeKeys: new Set(
+        [...state.livePrStatusWorktreeKeys].filter(paired),
+      ),
       gitActionFailures: Object.fromEntries(
         Object.entries(state.gitActionFailures).filter(([key]) => live(key)),
       ),
@@ -4586,3 +4664,16 @@ if (__CANOPY_E2E__) {
     },
   };
 }
+
+// A paired task's pull request status leaves with its pairing or account
+// (CAN-7778).
+registerPairedTeardown('github', (drops) => {
+  useGitHubStore.setState((state) => ({
+    prStatuses: Object.fromEntries(
+      Object.entries(state.prStatuses).filter(([key]) => !drops(key)),
+    ),
+    livePrStatusWorktreeKeys: new Set(
+      [...state.livePrStatusWorktreeKeys].filter((key) => !drops(key)),
+    ),
+  }));
+});

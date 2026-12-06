@@ -304,7 +304,7 @@ function MessagingAppsSpecimen(): JSX.Element {
     <LabSettings>
       <div className="flex max-w-160 flex-col gap-8">
         <SpecimenPanel
-          title="Connected, then Not connected"
+          title="Connected, then Available"
           hint="One row per linked identity: its name, one line of state and at most one fix; the More menu holds Pause or Resume, Change computer and Disconnect"
         >
           <MessagingAppsSection
@@ -346,7 +346,7 @@ export const MESSAGING_APPS_LAB_ENTRIES: readonly ComponentsLabEntry[] = [
     id: 'messaging-apps',
     name: 'Messaging apps',
     group: 'Unified',
-    note: 'Settings → Connections → Messaging apps: Connected then Not connected, one row per linked identity with one line of state and at most one fix, a More menu for Pause or Resume, Change computer and Disconnect, and Connect and Change computer as dialogs. Shared by desktop and web.',
+    note: 'Settings → Connections → Messaging apps: one heading over Connected then Available, one row per linked identity with one line of state and at most one fix, a More menu for Pause or Resume, Change computer and Disconnect, and Connect and Change computer as dialogs. Shared by desktop and web.',
     source: 'packages/ui-app/src/settings/messaging/MessagingAppsSection.tsx',
     components: [
       'MessagingAppsSection',

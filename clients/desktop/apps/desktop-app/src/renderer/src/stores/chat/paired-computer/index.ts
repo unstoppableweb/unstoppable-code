@@ -92,6 +92,10 @@ import {
   rereadPairedSummary,
   setPairedSummarySource,
 } from './summary-seam';
+import {
+  deliverPairedPrStatusPush,
+  setPairedPullRequestRefresher,
+} from './pull-request-seam';
 import type { ChatResolvePlanExitResult } from '@canopy/app-core';
 import type {
   RemoteControlChatTabPluginSelections,
@@ -663,6 +667,12 @@ function getCore(): PairedComputerChatBackendCore {
   // Its summary too, read-only (CAN-7777).
   setPairedSummarySource((scope) => created.readWorktreeSummary(scope));
   created.onSummaryPush(deliverPairedSummaryPush);
+  // Its pull request, looked up there with that computer's credentials,
+  // read-only (CAN-7778).
+  setPairedPullRequestRefresher((scope, refresh) =>
+    created.refreshPullRequest(scope, refresh),
+  );
+  created.onPrStatusPush(deliverPairedPrStatusPush);
   return core;
 }
 

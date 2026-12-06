@@ -1,6 +1,7 @@
 import path from 'node:path';
 import type { PlatformOperatingSystem } from '@canopy/core-runtime';
 import {
+  isWorkerGitFactRef,
   GIT_CONVENTIONAL_DEFAULT_BRANCHES,
   GIT_OBJECT_ID_PATTERN,
   gitChangeSetReadArgs,
@@ -22,10 +23,21 @@ export type GitReadEnvironment = Readonly<Record<string, string>>;
 
 /**
  * The fixed command set. Nothing else can be expressed: the only arguments a
- * request supplies are a conventional branch and the change-set reads'
- * revisions, each `HEAD` or a full object id.
+ * request supplies are bounded fact refs, a conventional branch and the
+ * change-set reads' revisions, each `HEAD` or a full object id.
  */
 export type GitReadCommand =
+  | { readonly kind: 'git-symbolic-head'; readonly executable: string }
+  | {
+      readonly kind: 'git-ref-object';
+      readonly executable: string;
+      readonly ref: string;
+    }
+  | {
+      readonly kind: 'git-merge-base';
+      readonly executable: string;
+      readonly ref: string;
+    }
   | { readonly kind: 'git-head-commit'; readonly executable: string }
   | { readonly kind: 'git-version'; readonly executable: string }
   /** macOS only: `init --bare` into a fresh directory under `temporaryRoot`. */
@@ -107,7 +119,12 @@ export type GitReadCommand =
 export type GitReadCommandKind = GitReadCommand['kind'];
 
 /** Every repository read, including POSIX-only kinds outside the manifest. */
-type RepositoryCommandKind = RepositoryManifestKind | 'git-head-commit';
+type RepositoryCommandKind =
+  | RepositoryManifestKind
+  | 'git-head-commit'
+  | 'git-symbolic-head'
+  | 'git-ref-object'
+  | 'git-merge-base';
 
 /** The exact E1 repository command manifest Windows runs (CAN-5943). */
 type RepositoryManifestKind =
@@ -339,6 +356,9 @@ export function isRepositoryCommand(
 const AVAILABLE: Readonly<
   Record<GitReadCommandKind, readonly PlatformOperatingSystem[]>
 > = {
+  'git-symbolic-head': POSIX,
+  'git-ref-object': POSIX,
+  'git-merge-base': POSIX,
   'git-head-commit': POSIX,
   'git-version': ['darwin', 'linux', 'win32'],
   'git-bare-init-smoke': ['darwin'],
@@ -480,6 +500,12 @@ export function gitRepositoryCommandFor(
   };
   // Arguments are validated, and copied, before the host check.
   switch (command) {
+    case 'git-ref-object':
+    case 'git-merge-base': {
+      const ref = factRef(field('ref'));
+      available();
+      return (file) => ({ kind: command, executable: file, ref });
+    }
     case 'git-origin-branch': {
       const branch = conventionalBranch(field('branch'));
       available();
@@ -601,6 +627,12 @@ function conventionalBranch(branch: unknown): GitConventionalDefaultBranch {
   return found;
 }
 
+/** A bounded ref name or object id (CAN-6803): never an expression or an option. */
+function factRef(value: unknown): string {
+  if (typeof value !== 'string' || !isWorkerGitFactRef(value)) throw invalid();
+  return value;
+}
+
 /**
  * `HEAD` or a full object id: never a branch, an expression, an option or a
  * path. With no `--`, Git refuses one that also names a root file.
@@ -629,6 +661,9 @@ const REPOSITORY_COMMANDS: ReadonlyMap<string, RepositoryCommandKind> = new Map<
   GitRepositoryRead['kind'],
   RepositoryCommandKind
 >([
+  ['symbolic-head', 'git-symbolic-head'],
+  ['ref-object', 'git-ref-object'],
+  ['merge-base', 'git-merge-base'],
   ['head-commit', 'git-head-commit'],
   ['branch-refs', 'git-branch-refs'],
   ['common-dir', 'git-common-dir'],
@@ -966,6 +1001,28 @@ export function planGitReadCommand(
       return plan('where.exe', ['git']);
     case 'where-winget':
       return plan('where.exe', ['winget']);
+    case 'git-symbolic-head':
+      return repository(command, ['symbolic-ref', '--quiet', 'HEAD'], {
+        timeoutMs: 5000,
+      });
+    case 'git-ref-object':
+      return repository(
+        command,
+        [
+          'rev-parse',
+          '--verify',
+          '--quiet',
+          '--end-of-options',
+          `${factRef(command.ref)}^{object}`,
+        ],
+        { timeoutMs: 5000 },
+      );
+    case 'git-merge-base':
+      return repository(
+        command,
+        ['merge-base', '--', factRef(command.ref), 'HEAD'],
+        { timeoutMs: 5000 },
+      );
     case 'git-branch-refs':
       return repository(command, [
         'for-each-ref',

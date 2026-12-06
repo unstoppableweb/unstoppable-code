@@ -12,7 +12,10 @@ import { memo, type JSX } from 'react';
 import type { ChatAgentSentInfo } from '@canopy/protocol/remote-control/shell';
 import type { AgentSentInfo } from '@canopy/protocol/remote-control/shell/external-agent-sender';
 import type { BotColor } from '@canopy/protocol/bot-glyph';
-import { APP_ADVISOR_BOT_ID } from '@canopy/protocol/chat-targets';
+import {
+  APP_ADVISOR_BOT_ID,
+  BOT_PRIMARY_SCOPE_ID,
+} from '@canopy/protocol/chat-targets';
 import { parseAuthorityQualifiedId } from '@canopy/protocol/authority-qualified-id';
 import { AgentIcon, WorkflowIcon } from '../../icons/AppIcons';
 import { BotGlyph } from '../bots/BotGlyph';
@@ -307,6 +310,147 @@ function TintedBotName({
   );
 }
 
+/**
+ * Who a "Message from" line names, decided from the message and the
+ * receiving Bot or project alone. The line renders from it, and
+ * {@link agentSentFromLineKey} is built from it, so two messages share one
+ * line exactly when their own lines would say and open the same thing.
+ */
+export type AgentSentFromLineSender =
+  /** An external MCP agent or a managed delegate: its `Sent by` marker. */
+  | { readonly kind: 'tool' }
+  /**
+   * A pipeline or automation, named by its captured name: the automation's
+   * when `automationId` is set, otherwise the pipeline's. Never a step or a
+   * run, so a workflow's steps share one line.
+   */
+  | {
+      readonly kind: 'workflow';
+      readonly name: string;
+      readonly workflowId: string | null;
+    }
+  | {
+      readonly kind: 'chat';
+      /** The sender chat the line opens, by its canonical address. */
+      readonly sender: ChatAgentSentChatSender;
+      /** The sender belongs to the receiving Bot or project. */
+      readonly sameContext: boolean;
+      readonly kindLabel: 'Task' | 'Bot' | 'Chat' | 'Project';
+      /**
+       * A same-context sender's own chat title. A foreign sender's captured
+       * Bot or project name, which a live Bot's name replaces on screen.
+       */
+      readonly name: string;
+      /** The sender chat title the name's tooltip shows; '' for none. */
+      readonly tooltip: string;
+    };
+
+export function agentSentFromLineSender(
+  agentSent: AgentSentInfo,
+  receivingContext: AgentSentReceivingContext,
+): AgentSentFromLineSender {
+  // Only tool senders (external agents, managed delegates) carry a `kind`.
+  return 'kind' in agentSent
+    ? { kind: 'tool' }
+    : chatAgentSentFromLineSender(agentSent, receivingContext);
+}
+
+function chatAgentSentFromLineSender(
+  agentSent: ChatAgentSentInfo,
+  receivingContext: AgentSentReceivingContext,
+): Exclude<AgentSentFromLineSender, { kind: 'tool' }> {
+  const sender = agentSent.sender;
+  const chatTitle = agentSent.chatTitle.trim();
+  if (sender.kind === 'pipeline') {
+    return {
+      kind: 'workflow',
+      name: chatTitle || 'Untitled workflow',
+      workflowId:
+        sender.automationId !== undefined
+          ? `automation:${sender.automationId}`
+          : sender.pipelineId !== undefined
+            ? `pipeline:${sender.pipelineId}`
+            : null,
+    };
+  }
+  const sameContext = agentSentSenderInReceivingContext(
+    sender,
+    receivingContext,
+  );
+  // A same-context sender is named by its own Task or chat. Any other sender
+  // is named by its Bot or project, never the sending chat's title, which
+  // the kind tag would present as a Bot's or project's name; that title is
+  // the name's tooltip instead. A same-Bot sender is tagged by the scope it
+  // was recorded in: the Bot's Home (Primary scope) is never a Task.
+  return {
+    kind: 'chat',
+    sender,
+    sameContext,
+    kindLabel:
+      sender.kind === 'bot'
+        ? sameContext
+          ? sender.taskId === BOT_PRIMARY_SCOPE_ID
+            ? 'Chat'
+            : 'Task'
+          : 'Bot'
+        : sameContext
+          ? 'Chat'
+          : 'Project',
+    name: sameContext
+      ? chatTitle || 'Untitled chat'
+      : agentSentCapturedSenderName(sender, agentSent.projectLabel),
+    tooltip: sameContext ? '' : chatTitle,
+  };
+}
+
+/**
+ * The visible sender identity of an agent-sent message: equal for two
+ * messages exactly when their "Message from" lines would name, tag, tooltip
+ * and open the same sender. Back-to-back messages share one line only when
+ * their keys are equal. A project id is compared the way the line compares
+ * it (an authority-qualified id matches its local id), through
+ * `sameContext`; the address keeps the id the sender was captured with.
+ */
+export function agentSentFromLineKey(
+  agentSent: AgentSentInfo,
+  receivingContext: AgentSentReceivingContext,
+): string {
+  if ('kind' in agentSent) {
+    // The marker shows the tool sender's own identity.
+    return JSON.stringify(
+      agentSent.kind === 'managed_delegate'
+        ? [agentSent.kind, agentSent.delegationId, agentSent.title]
+        : [
+            agentSent.kind,
+            agentSent.connectionId,
+            agentSent.userId,
+            agentSent.clientName,
+            agentSent.verified,
+          ],
+    );
+  }
+  const line = agentSentFromLineSender(agentSent, receivingContext);
+  if (line.kind !== 'chat') {
+    return JSON.stringify(
+      line.kind === 'workflow'
+        ? [line.kind, line.workflowId, line.name]
+        : [line.kind],
+    );
+  }
+  const address = line.sender;
+  return JSON.stringify([
+    'chat',
+    address.kind,
+    address.kind === 'bot' ? address.botId : address.projectId,
+    address.taskId,
+    address.chatId,
+    line.sameContext,
+    line.kindLabel,
+    line.name,
+    line.tooltip,
+  ]);
+}
+
 // `max-w-full` caps the line at its column's width. On the phone tier the
 // column right-aligns its rows, so the line sizes to its content and, without
 // the cap, a long sender name would push "Message from" off-screen instead of
@@ -339,21 +483,9 @@ export const AgentSentFromLine = memo(function AgentSentFromLine({
       </div>
     );
   }
-  const sender = agentSent.sender;
-  const chatSender = sender.kind === 'pipeline' ? null : sender;
-  const sameContext =
-    chatSender !== null &&
-    agentSentSenderInReceivingContext(chatSender, receivingContext);
-  const kindLabel =
-    chatSender === null
-      ? 'Workflow'
-      : chatSender.kind === 'bot'
-        ? sameContext
-          ? 'Task'
-          : 'Bot'
-        : sameContext
-          ? 'Chat'
-          : 'Project';
+  const line = chatAgentSentFromLineSender(agentSent, receivingContext);
+  const chatSender = line.kind === 'chat' ? line.sender : null;
+  const kindLabel = line.kind === 'chat' ? line.kindLabel : 'Workflow';
   const glyph = bot ? (
     <BotGlyph value={bot.glyph} size="xs" />
   ) : chatSender === null ? (
@@ -361,22 +493,15 @@ export const AgentSentFromLine = memo(function AgentSentFromLine({
   ) : (
     <AgentIcon size="sm" className="shrink-0" aria-hidden="true" />
   );
-  // A same-context sender, and a workflow, is named by its own Task, chat or
-  // automation. Any other sender is named by its live Bot, else by
-  // `agentSentCapturedSenderName`: never the sending chat's title, which the
-  // kind tag would present as a Bot's or project's name.
-  const foreign = chatSender !== null && !sameContext;
-  const name = foreign
-    ? (bot?.name ??
-      agentSentCapturedSenderName(chatSender, agentSent.projectLabel))
-    : agentSent.chatTitle.trim() ||
-      (chatSender === null ? 'Untitled workflow' : 'Untitled chat');
+  // A live Bot names a foreign Bot sender in place of its captured name.
+  const name =
+    line.kind === 'chat' && !line.sameContext && bot ? bot.name : line.name;
   const canOpen = chatSender !== null && opener?.canOpen(chatSender) === true;
   // The sender chat's title is the name's tooltip, masked from session
   // replay, and opens on hover or keyboard focus. A name that is not a
   // button gets its own tab stop so the keyboard can reach the title. A
   // same-context sender already shows the chat title as its name.
-  const tooltip = foreign && agentSent.chatTitle.trim() !== '';
+  const tooltip = line.kind === 'chat' && line.tooltip !== '';
   const nameNode = (
     <span
       className="inline-flex min-w-0 items-center gap-1 fg-secondary"
@@ -393,7 +518,11 @@ export const AgentSentFromLine = memo(function AgentSentFromLine({
     >
       <span className="shrink-0">Message from</span>
       <Tooltip
-        label={<span className={REPLAY_MASK_CLASS}>{agentSent.chatTitle}</span>}
+        label={
+          <span className={REPLAY_MASK_CLASS}>
+            {line.kind === 'chat' ? line.tooltip : ''}
+          </span>
+        }
         disabled={!tooltip}
         allowShrink
         className="min-w-0"

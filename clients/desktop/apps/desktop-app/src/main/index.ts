@@ -289,6 +289,7 @@ import {
   type AppAdvisorSelectChatCommand,
   type AppAdvisorSelectEntryCommand,
   type AppAdvisorNewEntryCommand,
+  type AppAdvisorWindowCloseResult,
   type AppAdvisorWindowCommand,
   type AppAdvisorWindowLayout,
   type AppAdvisorWindowOpenRequest,
@@ -345,6 +346,8 @@ import {
 import { AppAdvisorViewHost } from './app-advisor/advisor-host';
 import {
   appAdvisorCloseLeavesBubble,
+  appAdvisorDockOnlyCloseRefused,
+  isAppAdvisorDockOnlyClose,
   appAdvisorLayoutAfterFloatingShow,
   appAdvisorPaintProbe,
   appAdvisorRequestedLayout,
@@ -4337,10 +4340,20 @@ async function ensureAppAdvisorWindow(
 
 async function closeAppAdvisorWindow(
   options?: unknown,
-): Promise<AppAdvisorWindowState> {
+): Promise<AppAdvisorWindowCloseResult> {
   const win = appAdvisorWindow;
   if (!win || win.isDestroyed()) {
     return { open: false, focused: false, layout: 'full' };
+  }
+  // CAN-9059: Back's close checks placement here, synchronously with the
+  // hide below, so it never hides a panel or window that replaced the dock.
+  if (
+    appAdvisorDockOnlyCloseRefused({
+      options,
+      docked: appAdvisorHost?.placement === 'docked',
+    })
+  ) {
+    return { ...getAppAdvisorWindowState(), dockOnlyClose: 'refused' };
   }
   appAdvisorMinimized = appAdvisorCloseLeavesBubble({
     options,
@@ -4356,7 +4369,10 @@ async function closeAppAdvisorWindow(
     win.hide();
   }
   broadcastAppAdvisorWindowState();
-  return getAppAdvisorWindowState();
+  const state = getAppAdvisorWindowState();
+  return isAppAdvisorDockOnlyClose(options)
+    ? { ...state, dockOnlyClose: 'closed' }
+    : state;
 }
 
 async function toggleAppAdvisorWindow(

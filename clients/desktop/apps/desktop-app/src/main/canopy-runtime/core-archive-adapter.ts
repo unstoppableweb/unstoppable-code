@@ -13,9 +13,16 @@ import type {
   ArchivedContainerSummary,
   PersistedChatTab,
 } from '@canopy/desktop-shared/types';
-import { validateId } from '../lib/validation';
 import { LOCAL_DESKTOP_AUTHORITY_ID } from './desktop-runtime-identity';
 import type { DesktopDomainAdapter } from './desktop-runtime';
+import { withDaemonArchiveListRead } from '../lib/daemon-archive-list-route';
+import {
+  createCoreArchiveListQueries,
+  nameOf,
+  notServed,
+  toArchiveContainerSummary,
+  validWorkspaceId,
+} from '@canopy/core-runtime/node/archive/core-archive-list';
 
 /** The archive owners behind `core.archive.*`; tests inject them. */
 export interface CoreArchiveHost {
@@ -96,65 +103,6 @@ function ownAuthority(context: CanopyHandlerContext): void {
     });
 }
 
-/** A field only the web core serves (CAN-6109), refused before any read. */
-function notServed(field: string, message: string): CanopyOperationError {
-  return new CanopyOperationError({
-    kind: 'capability_unavailable',
-    message,
-    details: { unsupported: [field] },
-    retry: { kind: 'never' },
-  });
-}
-
-function validWorkspaceId(workspaceId: string | undefined): string {
-  if (workspaceId === undefined)
-    throw notServed('workspaceId', 'This desktop lists one project at a time.');
-  try {
-    validateId(workspaceId, 'workspaceId');
-  } catch {
-    throw new CanopyOperationError({
-      kind: 'invalid_argument',
-      message: 'Not a valid project id.',
-      code: 'core.archive.workspace.invalid',
-      retry: { kind: 'never' },
-    });
-  }
-  return workspaceId;
-}
-
-/** Its project's name, or its id when the index no longer has it. */
-async function nameOf(
-  host: CoreArchiveHost,
-  workspaceId: string,
-): Promise<string> {
-  return (await host.workspaceName(workspaceId)) ?? workspaceId;
-}
-
-export function toArchiveContainerSummary(
-  container: ArchivedContainerSummary,
-  workspaceId: string,
-  workspaceName: string,
-): ArchiveContainerSummary {
-  return {
-    archiveId: container.id,
-    kind: container.kind,
-    workspaceId,
-    workspaceName,
-    // Electron main keeps no per-container revision.
-    revision: null,
-    name: container.name,
-    branchName: container.branchName ?? null,
-    archivedAt: container.archivedAt,
-    expiresAt: container.expiresAt,
-    locked: container.lockedAt !== undefined,
-    lockedAt: container.lockedAt ?? null,
-    chatCount: container.chatCount,
-    archivedChatCount: container.archivedChatCount,
-    executionCount: container.executionCount,
-    partiallyRestored: container.restoredTo !== undefined,
-  };
-}
-
 /** The project's live container, or not_found: never another project's. */
 async function containerOf(
   host: CoreArchiveHost,
@@ -188,25 +136,12 @@ export function createCoreArchiveAdapter(
         retry: { kind: 'never' },
       }),
   });
-  return {
+  const adapter: DesktopDomainAdapter = {
     queries: {
-      'core.archive.container.list': async (params, context) => {
-        ownAuthority(context);
-        // Revision 2 is the web core's (CAN-6792); desktop names every task.
-        if (params.revision !== undefined)
-          throw notServed('revision', 'This desktop lists revision 1 only.');
-        const workspaceId = validWorkspaceId(params.workspaceId);
-        const [containers, workspaceName] = await Promise.all([
-          host.list(workspaceId),
-          nameOf(host, workspaceId),
-        ]);
-        return {
-          workspaceId,
-          containers: containers.map((container) =>
-            toArchiveContainerSummary(container, workspaceId, workspaceName),
-          ),
-        };
-      },
+      'core.archive.container.list': createCoreArchiveListQueries(
+        host,
+        ownAuthority,
+      ).queries['core.archive.container.list'],
       'core.archive.chat.get': async (
         params,
         context,
@@ -261,4 +196,8 @@ export function createCoreArchiveAdapter(
       },
     },
   };
+  // CAN-4098: the desktop host's list is routed to the daemon where selected.
+  return host === desktopArchiveHost
+    ? withDaemonArchiveListRead(adapter)
+    : adapter;
 }

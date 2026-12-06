@@ -161,7 +161,21 @@ import {
 import { hasForkableAssistantContent } from './incremental-turn-groups';
 import { TurnFeedbackSlot } from './TurnFeedbackHosts';
 import { TurnTimer } from './TurnTimer';
-import { TurnReadAloudAction } from '@canopy/ui-app/voice';
+import {
+  TurnReadAloudAction,
+  useReadAloudActiveKey,
+  useVoiceFeatures,
+} from '@canopy/ui-app/voice';
+import { AgentSentRunsProvider } from '@canopy/ui-shared';
+import {
+  agentSentReadKeyMessageId,
+  userMessageCopyText,
+} from './user-message-presentation';
+import {
+  agentSentBodyRows as agentSentBodyRowsOf,
+  readAloudHolder,
+  readAloudHolders,
+} from './agent-sent-drawn-rows';
 import { readStickyUserHeight } from './sticky-user-height';
 import {
   liveStepWindow,
@@ -1468,6 +1482,23 @@ export const TurnGroupRenderer = memo(function TurnGroupRenderer({
     (isCollapsed ||
       (searchMessageId === undefined &&
         group.assistantMessages.length >= PROGRESSIVE_TURN_MESSAGE_THRESHOLD));
+  // While this turn holds the active Read aloud key (`readAloudHolders`),
+  // neither its fold nor its reverted bar takes the message being read off
+  // the screen, so its Stop stays while it plays; once the reading ends,
+  // the fold drops a steer like any other step and the bar folds again.
+  const voice = useVoiceFeatures();
+  const readAloudItems = useMemo(() => readAloudHolders([group]), [group]);
+  const readingKey = useReadAloudActiveKey(
+    voice,
+    useCallback(
+      (key: string) => readAloudHolder(readAloudItems, key) !== undefined,
+      [readAloudItems],
+    ),
+  );
+  const readingMessageId =
+    readingKey === null
+      ? null
+      : (agentSentReadKeyMessageId(readingKey) ?? readingKey);
   const collapsedMessages = useMemo(() => {
     if (!needsCollapsedMessages) return [];
     const retainedFinalMessages = finalMessages.filter((message) => {
@@ -1496,8 +1527,10 @@ export const TurnGroupRenderer = memo(function TurnGroupRenderer({
       retainedFinalMessages,
       retainedQuestionIds,
       keepsOwnRow,
+      readingMessageId,
     );
   }, [
+    readingMessageId,
     needsCollapsedMessages,
     group.assistantMessages,
     finalMessages,
@@ -1564,8 +1597,9 @@ export const TurnGroupRenderer = memo(function TurnGroupRenderer({
     (msg: DisplayMessage): boolean =>
       isCollapsed &&
       displayMessageHasVisual(msg) &&
-      !finalMessages.includes(stepPieceOf(msg).source),
-    [isCollapsed, finalMessages],
+      !finalMessages.includes(stepPieceOf(msg).source) &&
+      msg.id !== readingMessageId,
+    [isCollapsed, finalMessages, readingMessageId],
   );
   // The turn's rows in render order: a message segment is a row, and a step
   // group between rows ends any work card stack (see `work-card-stack.ts`).
@@ -1584,6 +1618,14 @@ export const TurnGroupRenderer = memo(function TurnGroupRenderer({
     [botsEnabled, cleanSegments, rendersVisualOnly],
   );
   const workCardSlots = useWorkCardStackSlots(workCardRows, botsEnabled);
+  // The body's rows as drawn now, after this turn's fold: back-to-back
+  // agent-sent steers from one sender share a line and a footer. The prompt
+  // above and the rows after the turn are never part of a body run, so the
+  // fold can only change runs it draws itself.
+  const agentSentBodyRows = useMemo(
+    () => agentSentBodyRowsOf(cleanSegments, rendersVisualOnly),
+    [cleanSegments, rendersVisualOnly],
+  );
   const renderMessageItem = (msg: DisplayMessage): JSX.Element => {
     // With the live step window a row can be part of a message, or a trimmed
     // copy of one; key, settle and place it by the message it came from.
@@ -2215,18 +2257,19 @@ export const TurnGroupRenderer = memo(function TurnGroupRenderer({
     />
   );
 
+  // A reverted turn whose message is being read stays open until the reading
+  // stops or ends, even after the person folds its bar.
+  const revertedFolded = isRevertedCollapsed && readingKey === null;
   const revertedHeader = isReverted ? (
     <div className="px-2">
       <StepRow
         meta
         step
         expandable
-        isOpen={!isRevertedCollapsed}
-        onToggle={(): void => setIsRevertedCollapsed((value) => !value)}
+        isOpen={!revertedFolded}
+        onToggle={(): void => setIsRevertedCollapsed(!revertedFolded)}
         ariaLabel={
-          isRevertedCollapsed
-            ? 'Expand reverted turn'
-            : 'Collapse reverted turn'
+          revertedFolded ? 'Expand reverted turn' : 'Collapse reverted turn'
         }
         icon={<RevertIcon size="sm" aria-hidden="true" />}
         label="Reverted turn"
@@ -2234,8 +2277,7 @@ export const TurnGroupRenderer = memo(function TurnGroupRenderer({
       />
     </div>
   ) : null;
-  if (isRevertedCollapsed && revertedHeader)
-    return wrapReverted(revertedHeader);
+  if (revertedFolded && revertedHeader) return wrapReverted(revertedHeader);
 
   // The head's slot exists from its first commit, before paint.
   const placeHeader = (header: JSX.Element): ReactNode =>
@@ -2314,78 +2356,87 @@ export const TurnGroupRenderer = memo(function TurnGroupRenderer({
           Questions never fold into a tool-step group, so they stay keyed at
           this level. */}
       <WorkCardStackContext.Provider value={workCardSlots}>
-        {cleanSegments.map((segment, index) =>
-          segment.kind === 'message' ? (
-            renderMessageItem(segment.message)
-          ) : !cleanGrouping ? (
-            <div
-              key={`clean-steps-${segment.key}`}
-              className={STEP_GROUP_BODY_CLASS}
-              data-testid="chat-tool-step-detailed"
-            >
-              {segment.messages.map(renderMessageItem)}
-              {segment === lastCleanSegment && liveLineInSteps && cleanLiveLine}
-            </div>
-          ) : (
-            <CleanToolStepGroup
-              key={`clean-steps-${segment.key}`}
-              segment={segment}
-              trailingActivity={
-                liveStepWindowEnabled && segment === lastCleanSegment
-                  ? cleanLiveLine
-                  : undefined
-              }
-              alwaysFolded={groupToolCalls}
-              settledOnly={
-                groupToolCalls &&
-                !group.isComplete &&
-                index === cleanSegments.length - 1
-              }
-              live={
-                !groupToolCalls &&
-                !group.isComplete &&
-                index === cleanSegments.length - 1
-              }
-              outcomeEvidence={outcomeEvidence}
-              deniedToolUseIds={cleanDeniedToolUseIds}
-              workingLabel={showChoosingModel ? 'Choosing a model…' : undefined}
-              forceExpanded={segment.messages.some((message) => {
-                const id = stepPieceOf(message).source.id;
-                return (
-                  (searchMessageId !== undefined && id === searchMessageId) ||
-                  (revealMessageId !== undefined && id === revealMessageId)
-                );
-              })}
-              openRequest={
-                revealRequest !== undefined &&
-                segment.messages.some(
-                  (message) => message.id === revealRequest.messageId,
-                )
-                  ? revealRequest
-                  : undefined
-              }
-              isCodeReviewChat={isCodeReviewChat}
-              liveSteps={
-                liveStepWindowEnabled &&
-                !group.isComplete &&
-                index === cleanSegments.length - 1
-                  ? liveStepWindow(segment.messages).map(renderMessageItem)
-                  : undefined
-              }
-              hiddenSteps={
-                liveStepWindowEnabled &&
-                !group.isComplete &&
-                index === cleanSegments.length - 1
-                  ? stepsBeforeLiveWindow(segment.messages).map(
-                      renderMessageItem,
-                    )
-                  : undefined
-              }
-            >
-              {segment.messages.map(renderMessageItem)}
-            </CleanToolStepGroup>
-          ),
-        )}
+        <AgentSentRunsProvider
+          rows={agentSentBodyRows}
+          messageText={userMessageCopyText}
+        >
+          {cleanSegments.map((segment, index) =>
+            segment.kind === 'message' ? (
+              renderMessageItem(segment.message)
+            ) : !cleanGrouping ? (
+              <div
+                key={`clean-steps-${segment.key}`}
+                className={STEP_GROUP_BODY_CLASS}
+                data-testid="chat-tool-step-detailed"
+              >
+                {segment.messages.map(renderMessageItem)}
+                {segment === lastCleanSegment &&
+                  liveLineInSteps &&
+                  cleanLiveLine}
+              </div>
+            ) : (
+              <CleanToolStepGroup
+                key={`clean-steps-${segment.key}`}
+                segment={segment}
+                trailingActivity={
+                  liveStepWindowEnabled && segment === lastCleanSegment
+                    ? cleanLiveLine
+                    : undefined
+                }
+                alwaysFolded={groupToolCalls}
+                settledOnly={
+                  groupToolCalls &&
+                  !group.isComplete &&
+                  index === cleanSegments.length - 1
+                }
+                live={
+                  !groupToolCalls &&
+                  !group.isComplete &&
+                  index === cleanSegments.length - 1
+                }
+                outcomeEvidence={outcomeEvidence}
+                deniedToolUseIds={cleanDeniedToolUseIds}
+                workingLabel={
+                  showChoosingModel ? 'Choosing a model…' : undefined
+                }
+                forceExpanded={segment.messages.some((message) => {
+                  const id = stepPieceOf(message).source.id;
+                  return (
+                    (searchMessageId !== undefined && id === searchMessageId) ||
+                    (revealMessageId !== undefined && id === revealMessageId)
+                  );
+                })}
+                openRequest={
+                  revealRequest !== undefined &&
+                  segment.messages.some(
+                    (message) => message.id === revealRequest.messageId,
+                  )
+                    ? revealRequest
+                    : undefined
+                }
+                isCodeReviewChat={isCodeReviewChat}
+                liveSteps={
+                  liveStepWindowEnabled &&
+                  !group.isComplete &&
+                  index === cleanSegments.length - 1
+                    ? liveStepWindow(segment.messages).map(renderMessageItem)
+                    : undefined
+                }
+                hiddenSteps={
+                  liveStepWindowEnabled &&
+                  !group.isComplete &&
+                  index === cleanSegments.length - 1
+                    ? stepsBeforeLiveWindow(segment.messages).map(
+                        renderMessageItem,
+                      )
+                    : undefined
+                }
+              >
+                {segment.messages.map(renderMessageItem)}
+              </CleanToolStepGroup>
+            ),
+          )}
+        </AgentSentRunsProvider>
       </WorkCardStackContext.Provider>
 
       {/* Live runs stay in the drawer; finished runs remain discoverable

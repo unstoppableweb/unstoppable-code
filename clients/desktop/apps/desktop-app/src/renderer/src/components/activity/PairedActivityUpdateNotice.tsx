@@ -23,7 +23,9 @@ export function PairedActivityUpdateNotice({
   return (
     <EmptyStateRow
       title={
-        <>
+        // One span: the row lays its title out as flex, which drops the
+        // spaces between separate text and element children.
+        <span>
           Update{' '}
           {name === undefined ? (
             'that computer'
@@ -31,7 +33,7 @@ export function PairedActivityUpdateNotice({
             <span className={POSTHOG_REPLAY_MASK_CLASS}>{name}</span>
           )}{' '}
           to see this here
-        </>
+        </span>
       }
     />
   );

@@ -38,6 +38,8 @@ import {
   validatePreservedWorkspaceId,
 } from '../lib/sidebar-items';
 import { ProjectsReloadRequiredError } from '../lib/sidebar-save-errors';
+import { projectsLoadRevisions } from '../lib/projects-load-revisions';
+import type { ProjectsLoadResult } from '@canopy/desktop-shared/workspace-read-revisions';
 import { resolveRemoteBridgeSender } from '../remote-control/host/bridge-window';
 import { recordMetadataWork } from '@canopy/desktop-shared/node/work-counters';
 import { saveSidebarItems } from '../lib/sidebar-save-adapter';
@@ -433,8 +435,8 @@ function observeFirstProjectsLoadMain(
  * worktree has no entry (CAN-6962 moves it to the per-worktree read).
  */
 function withRemoteWorktreeEffective(
-  load: (event: IpcMainInvokeEvent) => Promise<SidebarItemsFile>,
-): (event: IpcMainInvokeEvent) => Promise<SidebarItemsFile> {
+  load: (event: IpcMainInvokeEvent) => Promise<ProjectsLoadResult>,
+): (event: IpcMainInvokeEvent) => Promise<ProjectsLoadResult> {
   return async (event) => {
     const result = await load(event);
     if (!event?.sender || resolveRemoteBridgeSender(event.sender) === null)
@@ -635,6 +637,10 @@ export function registerProjectHandlers(
         const response = {
           ...refreshed,
           items: refreshedItems,
+          revisions: projectsLoadRevisions(
+            legacyAuthority,
+            refreshedItems.map((item) => item.id),
+          ),
         };
         if (__CANOPY_E2E__)
           observeFirstProjectsLoadMain(

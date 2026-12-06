@@ -122,6 +122,7 @@ export function mainAdvisorWorktreeActionHost(options: {
         callerSource: 'app-advisor',
         ...(creator ? { createdBy: creator } : {}),
         interfacePort: windowAgentInterfacePort(options.getMainWindow),
+        getWindow: options.getMainWindow,
       });
       if (created.status !== 'created') return created;
       // Windows reload worktrees on a debounce; send the full list, which

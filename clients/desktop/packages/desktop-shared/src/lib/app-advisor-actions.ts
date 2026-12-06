@@ -1339,7 +1339,7 @@ export const APP_ADVISOR_ACTION_CATALOG: readonly AppAdvisorActionCatalogEntry[]
       type: 'navigation.go_back',
       category: 'navigation',
       summary:
-        'Go back one step in the in-memory UI navigation history (pages and worktree selections visited this session), like a browser Back button. Fails when there is no earlier location.',
+        'Go back one step in the in-memory UI navigation history (pages and worktree selections visited this session), like a browser Back button. While the Orchestrator page is docked in the main window, closes it instead and leaves history unchanged. Fails when there is no earlier location and nothing is docked.',
       fields: [],
       example: { type: 'navigation.go_back' },
       keywords: [

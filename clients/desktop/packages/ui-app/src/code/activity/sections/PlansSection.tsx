@@ -7,7 +7,6 @@ import { isCursorPlanExecutionUnavailable } from '@canopy/app-core/client';
 import {
   Stack,
   Button,
-  Markdown,
   PlanActionButtonRow,
   PlanCopyAction,
   PlanReviewStatusBadge,
@@ -20,11 +19,7 @@ import { ChatIcon, DocumentIcon, PipelineIcon } from '@canopy/ui-shared/icons';
 import { resolvePlanDisplayStatus } from '@canopy/ui-shared/lib';
 import { PlansEmptyMessage } from '../plans/PlansEmptyMessage';
 import { SkippedPlansNotice } from '../plans/SkippedPlansNotice';
-import {
-  INLINE_PLAN_MARKDOWN_OPTIONS,
-  PLAN_MARKDOWN_OPTIONS,
-  stripPlanTitleLine,
-} from '../plans/plan-markdown';
+import { PlanCardPreview } from '../plans/PlanCardPreview';
 import { Surface } from '@canopy/ui-shared/components';
 
 export interface PlansSectionProps {
@@ -55,7 +50,6 @@ function PlanCard({
   onImplementPlan,
   onRunPlanPipeline,
 }: PlansSectionProps & { readonly plan: RemoteControlPlan }): JSX.Element {
-  const body = stripPlanTitleLine(plan.content);
   const revision = plan.revisionNumber ?? plan.latestRevisionNumber;
   // List summaries carry the stored review in `status`; loaded details also
   // supply `reviewStatus`. Both are projections of the same review enum.
@@ -112,21 +106,11 @@ function PlanCard({
       data-testid={`activity-plan-row-${plan.localId ?? plan.title}`}
     >
       <div className="flex flex-col gap-2 text-left">
-        <div className="flex flex-col gap-1">
-          <div className="truncate text-s font-semibold fg-primary">
-            <Markdown options={INLINE_PLAN_MARKDOWN_OPTIONS}>
-              {plan.title}
-            </Markdown>
-          </div>
-          {body && (
-            <div
-              className="prose prose-sm line-clamp-3 max-w-none text-xs leading-5 fg-secondary"
-              data-testid={`activity-plan-body-${plan.localId ?? plan.title}`}
-            >
-              <Markdown options={PLAN_MARKDOWN_OPTIONS}>{body}</Markdown>
-            </div>
-          )}
-        </div>
+        <PlanCardPreview
+          title={plan.title}
+          content={plan.content}
+          bodyTestId={`activity-plan-body-${plan.localId ?? plan.title}`}
+        />
         <div className="flex items-center gap-3 text-2xs fg-secondary">
           {typeof revision === 'number' && (
             <Badge

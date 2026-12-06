@@ -1,3 +1,4 @@
+export { isWorkerGitFactRef } from '@canopy/protocol/canopy-core';
 import type { GitIgnoreHostFailureCode } from '../filesystem/read-only-directory-inputs';
 import type { GitChangeSetRead } from './change-set';
 import type { GitReviewFingerprintRead } from './review-fingerprint-reads';
@@ -44,6 +45,12 @@ export type GitRepositoryRead =
   | { readonly kind: 'inside-work-tree' }
   /** The `core.review.get` fingerprint reads (CAN-8939); macOS and Linux only. */
   | GitReviewFingerprintRead
+  /** `symbolic-ref --quiet HEAD`: the full ref of the current branch (CAN-6803) */
+  | { readonly kind: 'symbolic-head' }
+  /** `rev-parse --verify --quiet <ref>^{object}`, for a bounded fact ref (CAN-6803) */
+  | { readonly kind: 'ref-object'; readonly ref: string }
+  /** `merge-base <ref> HEAD`, for a bounded fact ref (CAN-6803) */
+  | { readonly kind: 'merge-base'; readonly ref: string }
   /**
    * The `worker.git.diff.get` change-set reads: the first repository reads
    * that take arguments, which are only `HEAD` and object ids.

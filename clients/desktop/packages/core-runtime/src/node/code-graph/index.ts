@@ -4,5 +4,6 @@ export * from './build-queue-worker';
 export * from './generation-report';
 export * from './read-report';
 export * from './build-queue-events';
+export * from './build-status-events';
 export * from './preferences';
 export * from './workspace-sources';

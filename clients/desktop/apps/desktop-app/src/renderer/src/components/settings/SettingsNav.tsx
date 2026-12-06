@@ -64,7 +64,11 @@ import type {
   RailHostedIcon,
   RailHostedPage,
 } from './hosted/rail-hosted-pages';
-import { Divider, SearchField } from '@canopy/ui-shared/components';
+import {
+  AI_CREDITS_LABEL,
+  Divider,
+  SearchField,
+} from '@canopy/ui-shared/components';
 import { useNavigationStore } from '@/stores/navigationStore';
 import { SETTINGS_SEARCH_ENTRIES, settingsSectionAlias } from './catalog';
 import { offeredSearchEntries } from './catalog/search-facts';
@@ -123,7 +127,8 @@ export interface HostedRailSearch {
 
 /** A row the host draws below the rail, for the rail's search to find. */
 export interface HostedSearchTab extends SettingsSearchTab {
-  readonly open: () => void;
+  /** Opens the tab, bringing the control with this test id into view. */
+  readonly open: (scrollTo?: string) => void;
 }
 
 /**
@@ -509,6 +514,8 @@ type RailEntry =
       readonly label: string;
       readonly icon: RailHostedIcon;
       readonly fallback?: SettingsSection;
+      /** Other words search finds the page by. */
+      readonly keywords?: string;
     };
 
 interface RailGroup {
@@ -561,7 +568,12 @@ const YOU_RAIL_GROUP: RailGroup = {
       id: 'billing',
       kind: 'hosted',
       page: 'billing',
-      label: 'Billing',
+      // Drawn in the single-scope rail, and in the combined rail while
+      // Personal isn't known; otherwise the combined rail lists AI Credits
+      // under Personal, as organizations name their pools. It went by
+      // Billing, so search still finds it by that name.
+      label: AI_CREDITS_LABEL,
+      keywords: 'billing payment methods invoices',
       icon: CreditCard,
     },
   ],
@@ -850,6 +862,7 @@ export function SettingsNav({
               {
                 id: entry.id,
                 label: entry.label,
+                keywords: entry.keywords,
                 icon: <Icon size={16} />,
                 row: <Fragment key={`hosted-${entry.page}`}>{hosted}</Fragment>,
                 hosted: true,
@@ -906,7 +919,11 @@ export function SettingsNav({
     const tabsByGroup = resolveTabs(hostedRow);
     if (searching) {
       const hostedTabs = hostedSearchTabs.map(
-        (tab): RailTab => ({ ...tab, row: null, open: () => tab.open() }),
+        (tab): RailTab => ({
+          ...tab,
+          row: null,
+          open: (scrollTo) => tab.open(scrollTo),
+        }),
       );
       return (
         <SettingsSearchRail

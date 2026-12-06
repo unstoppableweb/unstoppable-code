@@ -443,7 +443,7 @@ function TerminalPaneImpl({
           replay: Uint8Array,
         ): Promise<void> {
           current.pendingReplayWrites += 1;
-          try {
+          const repaint = (async (): Promise<void> => {
             await new Promise<void>((resolve) => {
               current.term.write('', resolve);
             });
@@ -452,11 +452,17 @@ function TerminalPaneImpl({
             await new Promise<void>((resolve) => {
               current.term.write(replay, resolve);
             });
+          })();
+          current.repaint = repaint;
+          try {
+            await repaint;
           } finally {
             current.pendingReplayWrites -= 1;
+            if (current.repaint === repaint) current.repaint = null;
           }
-          // Block ranges are rows of the buffer the reset cleared.
-          if (isActive()) setBlockSelections([]);
+          // Block ranges are rows of the buffer the reset cleared, even when
+          // its owner retired while it ran.
+          if (!current.disposed) setBlockSelections([]);
         }
 
         async function attachOnce(
@@ -465,6 +471,9 @@ function TerminalPaneImpl({
         ): Promise<void> {
           try {
             if (restore) await maybeRestoreTerminal();
+            // A repaint still in flight would reset over what this attach
+            // writes, so it lands first.
+            await current.repaint;
             if (!isActive()) return;
             // Resumes after what this cached instance holds; a host that
             // ignores it replays its whole window, trimmed below. A partial

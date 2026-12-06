@@ -173,8 +173,8 @@ const BASE = {
 
 // Served by the desktop dispatcher over Electron main's archived containers
 // (CAN-6007), and by the web core over its retained items (CAN-6109). Like the
-// restore, they stay out of the shared registries: the daemon does not serve
-// them.
+// restore, they stay out of the shared registries; the daemon serves only
+// container.list, for Electron main's routed reads (CAN-4098).
 export const CORE_ARCHIVE_QUERY_DEFINITIONS = defineCanopyQueryRegistry(
   'core',
   {

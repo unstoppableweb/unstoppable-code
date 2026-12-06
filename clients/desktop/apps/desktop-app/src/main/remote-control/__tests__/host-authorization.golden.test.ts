@@ -3107,6 +3107,189 @@ describe('one-window desktop controllers (CAN-7758)', () => {
     );
   });
 
+  it('gives a second controller on the same host one poll for a task another controller just refreshed, whatever it was pushed (CAN-7778)', async () => {
+    const hub = new Hub();
+    const first = addController(hub, 'desktop');
+    const second = addController(hub, 'desktop');
+    const host = await createHost(hub, {
+      settings: { pairedControllers: [pinned(first), pinned(second)] },
+    });
+    const a = await control(host, first);
+    await hello(a.rpc, { version: VERSION, controller: oneWindow });
+    const b = await control(host, second);
+    await hello(b.rpc, { version: VERSION, controller: oneWindow });
+    const task = { projectId: 'shop', worktreeId: 'shared-view' };
+    const refresh = IPC_CHANNELS.githubRequestFastRefresh;
+    const polls = (): number =>
+      host.bridge.invokes.filter((channel) => channel === refresh).length;
+    expect(await invokeCodeWith(a.rpc, refresh, [task])).toBe('ok');
+    // That poll's status push reaches both controllers.
+    host.mainPush(IPC_CHANNELS.githubPrStatusEvent, [
+      { ...task, status: null },
+    ]);
+    await until(() =>
+      second.pushPayloads.some((push) =>
+        JSON.stringify(push).includes('"shared-view"'),
+      ),
+    );
+    // The first controller's repeat inside the window is held; the second
+    // controller's first view of the task still gets its poll.
+    expect(await invokeCodeWith(a.rpc, refresh, [task])).toBe('ok');
+    expect(polls()).toBe(1);
+    expect(await invokeCodeWith(b.rpc, refresh, [task])).toBe('ok');
+    expect(polls()).toBe(2);
+    expect(await invokeCodeWith(b.rpc, refresh, [task])).toBe('ok');
+    expect(polls()).toBe(2);
+  });
+
+  it("asks for a paired task's pull request only for its own ids, and forwards its status push (CAN-7778)", async () => {
+    const { host, desktop, rpc, answer } = await oneWindowSession({});
+    expect(answer.features?.oneWindow?.capabilities).toContain(
+      'pullRequestReads',
+    );
+    const task = { projectId: 'shop', worktreeId: 'release' };
+    // Outside its shape: another computer's ids, a Bot's home, an extra
+    // field, the status push called as a read; and the writes, the merge
+    // queue read and this computer's polling focus, which stay off.
+    for (const [channel, args] of [
+      [
+        IPC_CHANNELS.githubRequestRefresh,
+        [{ ...task, projectId: 'computer-Mb8kQz3Vh2xN0pRt5LwY7a:shop' }],
+      ],
+      [
+        IPC_CHANNELS.githubRequestFastRefresh,
+        [{ ...task, projectId: 'app-advisor' }],
+      ],
+      [
+        IPC_CHANNELS.githubRequestKnownPrFastRefresh,
+        [{ ...task, repoId: 'web' }],
+      ],
+      [
+        IPC_CHANNELS.githubRequestFastRefresh,
+        [{ ...task, skipIfFresh: 'yes' }],
+      ],
+      [IPC_CHANNELS.githubPrStatusEvent, [task]],
+      [IPC_CHANNELS.githubCreatePr, [task]],
+      [IPC_CHANNELS.githubMergePr, [task]],
+      [IPC_CHANNELS.githubCommitAndPush, [task]],
+      [
+        IPC_CHANNELS.githubGetMergeQueue,
+        [{ repository: 'octo/other', baseBranch: 'main' }],
+      ],
+      [
+        IPC_CHANNELS.githubSetForegroundWorktree,
+        [{ projectId: 'shop', worktreeId: 'release' }],
+      ],
+    ] as const)
+      expect([channel, await invokeCodeWith(rpc, channel, [...args])]).toEqual([
+        channel,
+        'remote_channel_unavailable',
+      ]);
+    expect(host.bridge.invokes).toEqual([]);
+    // In shape, each refresh reaches the host with exactly its arguments,
+    // once per task per window (each here a window apart).
+    const allowed = [
+      IPC_CHANNELS.githubRequestRefresh,
+      IPC_CHANNELS.githubRequestFastRefresh,
+      IPC_CHANNELS.githubRequestKnownPrFastRefresh,
+    ];
+    let clock = Date.parse('2026-12-04T00:00:00.000Z');
+    const now = jest.spyOn(Date, 'now').mockImplementation(() => clock);
+    try {
+      for (const channel of allowed) {
+        expect(await invokeCodeWith(rpc, channel, [task])).toBe('ok');
+        clock += 15_000;
+      }
+      // Once this controller has a task's status, its repeated refreshes
+      // inside the window queue no poll; known-PR is never held.
+      const again = { projectId: 'shop', worktreeId: 'again' };
+      const before = host.bridge.invokes.length;
+      expect(
+        await invokeCodeWith(rpc, IPC_CHANNELS.githubRequestFastRefresh, [
+          again,
+        ]),
+      ).toBe('ok');
+      host.mainPush(IPC_CHANNELS.githubPrStatusEvent, [
+        { ...again, status: null },
+      ]);
+      await until(() =>
+        desktop.pushPayloads.some((push) =>
+          JSON.stringify(push).includes('"again"'),
+        ),
+      );
+      for (const channel of allowed)
+        expect(await invokeCodeWith(rpc, channel, [again])).toBe('ok');
+      expect(host.bridge.invokes.slice(before)).toEqual([
+        IPC_CHANNELS.githubRequestFastRefresh,
+        IPC_CHANNELS.githubRequestKnownPrFastRefresh,
+      ]);
+      // Another controller opening the task inside the window, not yet sent
+      // its status, still gets one poll.
+      const second = await oneWindowSession({});
+      expect(
+        await invokeCodeWith(
+          second.rpc,
+          IPC_CHANNELS.githubRequestFastRefresh,
+          [again],
+        ),
+      ).toBe('ok');
+      expect(second.host.bridge.invokes).toContain(
+        IPC_CHANNELS.githubRequestFastRefresh,
+      );
+      host.bridge.invokes.splice(before);
+      host.bridge.invokeArgs.splice(before);
+      desktop.pushes.length = 0;
+      desktop.pushPayloads.length = 0;
+    } finally {
+      now.mockRestore();
+    }
+    // Its status push reaches the controller for the task's own ids only.
+    host.mainPush(IPC_CHANNELS.githubPrStatusEvent, [
+      { ...task, projectId: 'app-advisor', status: null },
+    ]);
+    host.mainPush(IPC_CHANNELS.githubPrStatusEvent, [
+      { ...task, status: null },
+    ]);
+    await until(() => desktop.pushes.length >= 1);
+    await settle(20);
+    expect(host.bridge.invokes).toEqual(allowed);
+    expect(host.bridge.invokeArgs).toEqual(allowed.map(() => [task]));
+    expect(desktop.pushes).toEqual([IPC_CHANNELS.githubPrStatusEvent]);
+    // Its merge queue stays on this computer: the push leaves without it.
+    const pr = { prNumber: 42, title: 'Checkout' };
+    host.mainPush(IPC_CHANNELS.githubPrStatusEvent, [
+      {
+        ...task,
+        status: {
+          repos: [
+            {
+              repoId: 'shop',
+              repoName: 'shop',
+              status: {
+                ...pr,
+                mergeQueue: { required: true, position: 3 },
+              },
+            },
+          ],
+          lastCheckedAt: '2026-12-04T00:00:00.000Z',
+        },
+      },
+    ]);
+    await until(() => desktop.pushPayloads.length >= 2);
+    expect(desktop.pushPayloads[1]).toEqual({
+      channel: IPC_CHANNELS.githubPrStatusEvent,
+      args: [
+        {
+          ...task,
+          status: {
+            repos: [{ repoId: 'shop', repoName: 'shop', status: pr }],
+            lastCheckedAt: '2026-12-04T00:00:00.000Z',
+          },
+        },
+      ],
+    });
+  });
+
   it("replays a paired task's summary, plans and live background work only for its own ids, and forwards their pushes (CAN-7777)", async () => {
     const { host, desktop, rpc, answer } = await oneWindowSession({});
     expect(answer.features?.oneWindow?.capabilities).toContain('activityReads');
@@ -3375,6 +3558,8 @@ describe('one-window desktop controllers (CAN-7758)', () => {
       ...ONE_WINDOW_CAPABILITY_CHANNELS.activityReads,
       // And a paired task's changes (CAN-7777).
       ...ONE_WINDOW_CAPABILITY_CHANNELS.changes,
+      // And its pull request (CAN-7778).
+      ...ONE_WINDOW_CAPABILITY_CHANNELS.pullRequestReads,
     ];
     expect(readOnly).toEqual(
       new Set(

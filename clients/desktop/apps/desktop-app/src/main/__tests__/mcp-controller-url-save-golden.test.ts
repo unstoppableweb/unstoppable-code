@@ -13,6 +13,20 @@ import { dirname, join } from 'node:path';
 import type * as McpRefRewriteOutcome from '../mcp/server-ref-rewrite-outcome';
 import type * as ToolDiscovery from '../mcp/tool-discovery';
 import type * as BridgeWindow from '../remote-control/host/bridge-window';
+import { JSDOM } from 'jsdom';
+import type * as ReactModule from 'react';
+import type * as ReactDomClient from 'react-dom/client';
+import {
+  createAppError,
+  createAppErrorHandler,
+  createSurfacedErrorRecorder,
+  type AppError,
+  type AppErrorRecord,
+} from '@canopy/protocol/app-errors';
+import type * as DesktopInstrumentationClient from '@canopy/desktop-instrumentation/client';
+import type * as UiSharedLib from '@canopy/ui-shared/lib';
+import type * as McpServersTab from '../../renderer/src/components/pages/McpServersTab';
+import type * as IpcAppError from '../../renderer/src/lib/ipc-app-error';
 
 const logged: unknown[][] = [];
 jest.mock('../observability', () => ({
@@ -315,6 +329,247 @@ beforeAll(() => {
   registerMcpServerHandlers(() => null);
 });
 
+import type * as AtomicNodeFs from 'node:fs';
+import type * as AtomicConfigRepository from '../mcp/config-repository';
+import type * as AtomicRenameWithRetry from '@canopy/desktop-shared/node/lib/rename-with-retry';
+
+/**
+ * CAN-4486: the MCP server definitions and the index are replaced by renaming
+ * a finished temporary file over them. A crash after a file is written but
+ * before it is published leaves the previous file intact, and nothing ever
+ * writes the target path itself. The temporary file is dot-prefixed beside
+ * its target, so a leftover is no server definition to the orphan check.
+ * Production publishes through renameWithRetry, so a Windows sharing
+ * violation on the target is retried instead of failing the save. A file is
+ * published only while its writer's admission still holds: the check runs
+ * again after staging and before every retry of the rename.
+ */
+describe('MCP config publication by rename (CAN-4486)', () => {
+  const { promises: fs } = jest.requireActual<typeof AtomicNodeFs>('node:fs');
+  const { McpConfigRepository, mcpConfigDisk } = jest.requireActual<
+    typeof AtomicConfigRepository
+  >('../mcp/config-repository');
+  const { renameWithRetry } = jest.requireActual<typeof AtomicRenameWithRetry>(
+    '@canopy/desktop-shared/node/lib/rename-with-retry',
+  );
+  type McpConfigRepository = AtomicConfigRepository.McpConfigRepository;
+  type Disk = ConstructorParameters<typeof McpConfigRepository>[1];
+  type Prepared = ReturnType<Parameters<McpConfigRepository['save']>[1]>;
+  type McpServerData = Prepared['server'];
+  type McpServerIndexEntry = Prepared['entry'];
+
+  const serverId = 'a1';
+  const otherId = 'b2';
+  const timestamp = '2026-12-04T00:00:00.000Z';
+  const server = (name: string, id = serverId): McpServerData => ({
+    definition: {
+      id,
+      name,
+      description: '',
+      type: 'http',
+      url: 'https://example.test/mcp',
+      createdAt: timestamp,
+      updatedAt: timestamp,
+    },
+    configs: [
+      {
+        id: 'c1',
+        name: 'Default',
+        description: '',
+        enabled: true,
+        envVars: {},
+        extraArgs: [],
+        extraHeaders: {},
+        createdAt: timestamp,
+        updatedAt: timestamp,
+      },
+    ],
+  });
+  const entry = (name: string, id = serverId): McpServerIndexEntry => ({
+    id,
+    name,
+    description: '',
+    type: 'http',
+    updatedAt: timestamp,
+    configs: [{ id: 'c1', name: 'Default', enabled: true }],
+  });
+
+  let root: string;
+  let servers: string;
+  let indexPath: string;
+  const serverPath = (id: string): string => join(servers, `server-${id}.json`);
+
+  function repositoryWith(disk: Partial<Disk> = {}): McpConfigRepository {
+    return new McpConfigRepository(
+      { index: (): string => indexPath, server: serverPath },
+      { ...fs, ...disk },
+    );
+  }
+
+  async function seed(): Promise<{ server: string; index: string }> {
+    const files = {
+      server: JSON.stringify({ version: 1, server: server('Before') }),
+      index: JSON.stringify({ version: 1, servers: [entry('Before')] }),
+    };
+    await fs.writeFile(serverPath(serverId), files.server);
+    await fs.writeFile(indexPath, files.index);
+    return files;
+  }
+
+  async function leftovers(): Promise<string[]> {
+    return (await fs.readdir(servers)).filter((name) => name.startsWith('.'));
+  }
+
+  const save = (repository: McpConfigRepository): Promise<unknown> =>
+    repository.save(serverId, () => ({
+      server: server('After'),
+      entry: entry('After'),
+    }));
+
+  beforeEach(async () => {
+    root = await fs.mkdtemp(join(tmpdir(), 'can-4486-atomic-'));
+    servers = join(root, 'mcp-servers');
+    indexPath = join(servers, 'index.json');
+    await fs.mkdir(servers);
+  });
+
+  afterEach(async () => {
+    await fs.rm(root, { recursive: true, force: true });
+  });
+
+  it('a crash before the index is published leaves the previous index', async () => {
+    const before = await seed();
+    const crash = new Error('crashed before the index rename');
+    const repository = repositoryWith({
+      rename: (...args: Parameters<typeof fs.rename>): Promise<void> =>
+        args[1] === indexPath ? Promise.reject(crash) : fs.rename(...args),
+    });
+
+    await expect(save(repository)).rejects.toBe(crash);
+    expect(await fs.readFile(indexPath, 'utf8')).toBe(before.index);
+    expect(await leftovers()).toEqual([]);
+  });
+
+  it('a crash before the definition is published leaves both previous files', async () => {
+    const before = await seed();
+    const crash = new Error('crashed before the definition rename');
+    const repository = repositoryWith({
+      rename: (...args: Parameters<typeof fs.rename>): Promise<void> =>
+        args[1] === serverPath(serverId)
+          ? Promise.reject(crash)
+          : fs.rename(...args),
+    });
+
+    await expect(save(repository)).rejects.toBe(crash);
+    expect(await fs.readFile(serverPath(serverId), 'utf8')).toBe(before.server);
+    expect(await fs.readFile(indexPath, 'utf8')).toBe(before.index);
+    expect(await leftovers()).toEqual([]);
+  });
+
+  it('a save publishes each file by rename and never writes a target path', async () => {
+    await seed();
+    const written: string[] = [];
+    const renamed: string[] = [];
+    const repository = repositoryWith({
+      writeFile: (...args: Parameters<typeof fs.writeFile>): Promise<void> => {
+        if (typeof args[0] === 'string') written.push(args[0]);
+        return fs.writeFile(...args);
+      },
+      rename: (...args: Parameters<typeof fs.rename>): Promise<void> => {
+        renamed.push(String(args[1]));
+        return fs.rename(...args);
+      },
+    });
+
+    await save(repository);
+    expect(written).not.toContain(serverPath(serverId));
+    expect(written).not.toContain(indexPath);
+    expect(renamed).toEqual([serverPath(serverId), indexPath]);
+    expect(
+      JSON.parse(await fs.readFile(indexPath, 'utf8')) as unknown,
+    ).toMatchObject({ servers: [{ id: serverId, name: 'After' }] });
+    expect(await leftovers()).toEqual([]);
+  });
+
+  it('a temporary file a crash left behind is no server definition', async () => {
+    await fs.writeFile(
+      join(servers, `.server-${otherId}.json.4242.tmp`),
+      JSON.stringify({ version: 1, server: server('Torn', otherId) }),
+    );
+
+    await save(repositoryWith());
+    expect(
+      JSON.parse(await fs.readFile(indexPath, 'utf8')) as unknown,
+    ).toMatchObject({ servers: [{ id: serverId }] });
+  });
+
+  it('production publishes by renameWithRetry, never a bare rename', () => {
+    expect(mcpConfigDisk.rename).toBe(renameWithRetry);
+  });
+
+  class StaleAdmissionError extends Error {}
+
+  /** Passes `freshCalls` checks, then refuses every later one as stale. */
+  function admissionGoingStaleAfter(freshCalls: number): () => Promise<void> {
+    let calls = 0;
+    return () => {
+      calls += 1;
+      return calls > freshCalls
+        ? Promise.reject(new StaleAdmissionError('admission went stale'))
+        : Promise.resolve();
+    };
+  }
+
+  it('admission that goes stale while the definition is staged publishes nothing', async () => {
+    const before = await seed();
+    const renamed: string[] = [];
+    const repository = repositoryWith({
+      rename: (...args: Parameters<typeof fs.rename>): Promise<void> => {
+        renamed.push(String(args[1]));
+        return fs.rename(...args);
+      },
+    });
+
+    await expect(
+      repository.save(
+        serverId,
+        () => ({ server: server('After'), entry: entry('After') }),
+        admissionGoingStaleAfter(1),
+      ),
+    ).rejects.toBeInstanceOf(StaleAdmissionError);
+    expect(renamed).toEqual([]);
+    expect(await fs.readFile(serverPath(serverId), 'utf8')).toBe(before.server);
+    expect(await fs.readFile(indexPath, 'utf8')).toBe(before.index);
+    expect(await leftovers()).toEqual([]);
+  });
+
+  it('admission that goes stale before a rename retry publishes nothing', async () => {
+    const before = await seed();
+    const repository = repositoryWith({
+      // One sharing violation, then the retry: its fence runs before the attempt.
+      rename: async (
+        source: string,
+        target: string,
+        options?: { beforeRetry?: () => void | Promise<void> },
+      ): Promise<void> => {
+        await options?.beforeRetry?.();
+        await fs.rename(source, target);
+      },
+    });
+
+    await expect(
+      repository.save(
+        serverId,
+        () => ({ server: server('After'), entry: entry('After') }),
+        admissionGoingStaleAfter(2),
+      ),
+    ).rejects.toBeInstanceOf(StaleAdmissionError);
+    expect(await fs.readFile(serverPath(serverId), 'utf8')).toBe(before.server);
+    expect(await fs.readFile(indexPath, 'utf8')).toBe(before.index);
+    expect(await leftovers()).toEqual([]);
+  });
+});
+
 describe("a saved MCP server's URLs a paired controller sends back (CAN-7082)", () => {
   let current: Harness | null = null;
   let spies: jest.SpyInstance[] = [];
@@ -533,5 +788,298 @@ describe("a saved MCP server's URLs a paired controller sends back (CAN-7082)", 
     expect((await readStored()).url).toBe(
       'https://mcp.example.invalid:8443/mcp',
     );
+  });
+});
+
+describe("a failed MCP reference rewrite in the MCP server dialog's move to this device (CAN-8603)", () => {
+  const SHOWN =
+    "Error invoking remote method 'mcp-servers:rewrite-refs': Couldn't move every project and chat to the new MCP server.";
+  const TITLE = "Couldn't move every project and chat to the new MCP server.";
+  const now = '2026-12-04T00:00:00.000Z';
+
+  type Stub = (...args: unknown[]) => unknown;
+
+  let react: typeof ReactModule;
+  let reactDom: typeof ReactDomClient;
+  let instrumentation: typeof DesktopInstrumentationClient;
+  let uiLib: typeof UiSharedLib;
+  let tab: typeof McpServersTab;
+  let ipcAppError: typeof IpcAppError;
+  let dom: JSDOM | undefined;
+  const domGlobals: string[] = [];
+
+  // The dialog needs a DOM, but the host's rows run in node; install one only
+  // for this block, before React DOM reads it at import.
+  beforeAll(async () => {
+    dom = new JSDOM('<!doctype html><html><body></body></html>', {
+      url: 'http://localhost/',
+    });
+    for (const key of Object.getOwnPropertyNames(dom.window)) {
+      if (key in globalThis) continue;
+      Object.defineProperty(globalThis, key, {
+        configurable: true,
+        writable: true,
+        value: Reflect.get(dom.window, key),
+      });
+      domGlobals.push(key);
+    }
+    Reflect.set(globalThis, 'IS_REACT_ACT_ENVIRONMENT', true);
+    react = await import('react');
+    reactDom = await import('react-dom/client');
+    instrumentation = await import('@canopy/desktop-instrumentation/client');
+    uiLib = await import('@canopy/ui-shared/lib');
+    tab = await import('../../renderer/src/components/pages/McpServersTab');
+    ipcAppError = await import('../../renderer/src/lib/ipc-app-error');
+  });
+  afterAll(() => {
+    Reflect.deleteProperty(globalThis, 'IS_REACT_ACT_ENVIRONMENT');
+    for (const key of domGlobals.splice(0))
+      Reflect.deleteProperty(globalThis, key);
+    dom?.window.close();
+    dom = undefined;
+  });
+
+  const connection: NonNullable<
+    Parameters<typeof McpServersTab.McpServerDialog>[0]['accountConnection']
+  > = {
+    id: 'conn-1',
+    serverKey: 'custom-abc',
+    configId: 'default',
+    displayName: 'Move probe',
+    status: 'CONNECTED',
+    routeId: 'route-1',
+    enabledTools: null,
+    kind: 'CUSTOM',
+    upstreamHost: 'example.com',
+    hasExtraHeaders: false,
+  };
+  const deviceServer = {
+    definition: {
+      id: 'dev-1',
+      name: 'Move probe',
+      type: 'http',
+      url: 'https://example.com/mcp',
+      headers: {},
+    },
+    configs: [
+      {
+        id: 'default',
+        name: 'Default',
+        description: '',
+        enabled: true,
+        envVars: {},
+        extraArgs: [],
+        extraHeaders: {},
+        createdAt: now,
+        updatedAt: now,
+      },
+    ],
+  };
+  const failingRewrite = jest.fn(
+    (): Promise<unknown> => Promise.reject(new Error(SHOWN)),
+  );
+
+  let host: HTMLDivElement;
+  let root: ReactDomClient.Root;
+  let serverId: string | null;
+  let saved: number;
+  let records: AppErrorRecord[];
+  let disposeResolver: () => void = () => undefined;
+  let disposeRecording: () => void = () => undefined;
+
+  function bytes(length: number): Uint8Array {
+    return new Uint8Array(length).fill(7);
+  }
+
+  function stubApi(overrides: Record<string, Stub>): unknown {
+    return new Proxy(
+      {},
+      {
+        get: (_target, prop: string | symbol): unknown => {
+          if (typeof prop !== 'string' || prop === 'then') return undefined;
+          return overrides[prop] ?? ((): Promise<unknown> => Promise.resolve());
+        },
+      },
+    );
+  }
+
+  function install(typed: boolean): void {
+    const recorded: AppError = {
+      ...createAppError('external.mcp_refs_move_incomplete', {
+        source: 'ipc:mcp-servers:rewrite-refs',
+        randomBytes: bytes,
+      }),
+      recordedBy: 'desktop-main',
+    };
+    Object.defineProperty(window, 'api', {
+      configurable: true,
+      value: stubApi({
+        loadCanopyCloudAccount: () =>
+          Promise.resolve({
+            read: 'ok',
+            hasApiKey: true,
+            authMode: 'oauth',
+            credentialSource: 'oauth',
+            capabilities: [],
+            account: { id: 'acct-1', email: 'a@example.com', name: 'A' },
+          }),
+        loadPreferences: () => Promise.resolve({}),
+      }),
+    });
+    Object.defineProperty(window, 'appErrors', {
+      configurable: true,
+      value: {
+        resolve: (message: string): unknown =>
+          typed && message === SHOWN ? recorded : undefined,
+        resolveOperationFailure: (message: string): unknown =>
+          typed && message === SHOWN
+            ? {
+                status: 'unavailable',
+                code: 'core.catalog.mcpServer.rewriteIncomplete',
+                retry: { kind: 'never' },
+                effects: 'unknown',
+              }
+            : undefined,
+      },
+    });
+    Object.defineProperty(window, 'mcpServers', {
+      configurable: true,
+      value: stubApi({
+        rewriteServerRefs: failingRewrite,
+        saveServer: () => Promise.resolve({ server: deviceServer }),
+        loadServer: () => Promise.resolve({ server: deviceServer }),
+        loadIndex: () => Promise.resolve({ servers: [] }),
+      }),
+    });
+  }
+
+  async function settle(): Promise<void> {
+    for (let i = 0; i < 15; i++)
+      await react.act(async () => {
+        await Promise.resolve();
+      });
+  }
+
+  function moveFailureText(): string {
+    return (
+      document.querySelector('[data-testid="mcp-server-move-failure"]')
+        ?.textContent ?? ''
+    );
+  }
+
+  function buttonLabels(): (string | null)[] {
+    return [...document.querySelectorAll('button')].map(
+      (button) => button.textContent,
+    );
+  }
+
+  function render(): void {
+    root.render(
+      react.createElement(tab.McpServerDialog, {
+        serverId,
+        accountConnection: connection,
+        entryAction: 'move-to-device',
+        onClose: (): void => undefined,
+        onSaved: (): Promise<void> => {
+          saved += 1;
+          serverId = 'dev-1';
+          react.act(() => {
+            render();
+          });
+          return Promise.resolve();
+        },
+      }),
+    );
+  }
+
+  async function confirmMove(): Promise<void> {
+    react.act(() => {
+      render();
+    });
+    await settle();
+    const confirm = document.querySelector<HTMLButtonElement>(
+      '[data-testid="mcp-move-to-device-confirm"]',
+    );
+    expect(confirm?.disabled).toBe(false);
+    react.act(() => {
+      confirm?.click();
+    });
+    await settle();
+  }
+
+  beforeEach(() => {
+    failingRewrite.mockClear();
+    disposeResolver = instrumentation.setClientAppErrorResolver(
+      ipcAppError.resolveIpcAppError,
+    );
+    records = [];
+    const handler = createAppErrorHandler({
+      sinks: [(record): void => void records.push(record)],
+      host: 'desktop-renderer',
+      appVersion: '1.0.0',
+      randomBytes: bytes,
+    });
+    const recorder = createSurfacedErrorRecorder({
+      report: (value, options) => handler.report(value, options),
+      recordsMessageText: false,
+    });
+    const disposeRecorder = uiLib.setSurfacedErrorRecorder((input) =>
+      recorder.record(input),
+    );
+    disposeRecording = (): void => {
+      disposeRecorder();
+      recorder.dispose();
+      handler.dispose();
+    };
+    host = document.createElement('div');
+    document.body.append(host);
+    root = reactDom.createRoot(host);
+    serverId = null;
+    saved = 0;
+  });
+  afterEach(() => {
+    react.act(() => root.unmount());
+    host.remove();
+    disposeRecording();
+    disposeResolver();
+  });
+
+  it("shows main's recorded failure without recording it again, and keeps it when the reload remounts the dialog", async () => {
+    install(true);
+    await confirmMove();
+    expect(saved).toBe(1);
+    expect(serverId).toBe('dev-1');
+    expect(moveFailureText()).toContain(TITLE);
+    expect(buttonLabels()).not.toContain('Try again');
+    expect(records).toHaveLength(0);
+    expect(failingRewrite).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps the earlier text on a lookup miss: no reload, no typed failure and no other move', async () => {
+    install(false);
+    await confirmMove();
+    expect(saved).toBe(0);
+    expect(serverId).toBeNull();
+    expect(moveFailureText()).toBe('');
+    expect(document.body.textContent).toContain(TITLE);
+    expect(buttonLabels()).not.toContain('Try again');
+    expect(
+      document.querySelector('[data-testid="mcp-move-to-device-confirm"]'),
+    ).toBeNull();
+    expect(failingRewrite).toHaveBeenCalledTimes(1);
+  });
+
+  it('clears the held failure when the dialog closes', async () => {
+    install(true);
+    await confirmMove();
+    expect(moveFailureText()).toContain(TITLE);
+    const cancel = [...document.querySelectorAll('button')].find(
+      (button) => button.textContent === 'Cancel',
+    );
+    react.act(() => {
+      cancel?.click();
+    });
+    await settle();
+    expect(moveFailureText()).toBe('');
   });
 });

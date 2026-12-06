@@ -29,6 +29,8 @@ import {
   type AppAdvisorAskUserAnswer,
   type AppAdvisorAskUserQuestion,
   type AppAdvisorUiStateEnvelope,
+  type AppAdvisorWindowCloseOptions,
+  type AppAdvisorWindowCloseResult,
   type AppAdvisorWindowLayout,
   type AppAdvisorWindowOpenRequest,
   type AppAdvisorWindowState,
@@ -174,6 +176,14 @@ export interface AppAdvisorStore {
    */
   openSeparateWindow: () => void;
   closeDialog: () => void;
+  /**
+   * Closes the page only if main still has it docked (CAN-9059: Back).
+   * Otherwise main changes nothing, so a floating panel or separate window
+   * opened meanwhile stays open. Resolves true only when main reports that
+   * this request closed the docked page; a refusal (already hidden, or not
+   * docked), a reply without an outcome, or a failed request resolves false.
+   */
+  closeDockedDialog: () => Promise<boolean>;
   /** Minimizes the floating chat to its bubble in the main window. */
   minimizeDialog: () => void;
   toggleDialog: () => void;
@@ -321,6 +331,26 @@ function startBotOpening(botId: string | undefined): BotOpening | null {
   return botId === undefined ? UNTRACKED_BOT_OPENING : beginBotOpening(botId);
 }
 
+/**
+ * Hide-only close through main, then applies the state main reports. Do NOT
+ * call `dismissAllQuestions()` here: pending questions, transcripts, and
+ * sessions must survive a user-visible close because the BrowserWindow
+ * remains alive in main. Resolves with the state main reported (after
+ * applying it), or null when the request failed.
+ */
+function hideAppAdvisorWindow(
+  options: AppAdvisorWindowCloseOptions | undefined,
+  sync: (state: AppAdvisorWindowState) => void,
+): Promise<AppAdvisorWindowCloseResult | null> {
+  return window.api.appAdvisor
+    .closeWindow(options)
+    .then((state) => {
+      sync(state);
+      return state;
+    })
+    .catch(() => null);
+}
+
 export const useAppAdvisorStore = create<AppAdvisorStore>((set, get) => ({
   open: false,
   layout: initialAppAdvisorLayout(),
@@ -442,14 +472,14 @@ export const useAppAdvisorStore = create<AppAdvisorStore>((set, get) => ({
       .catch(() => undefined);
   },
   closeDialog: (): void => {
-    // Hide-only: do NOT call `dismissAllQuestions()` here. Pending
-    // questions, transcripts, and sessions must survive a user-visible
-    // close because the BrowserWindow remains alive in main.
-    void window.api.appAdvisor
-      .closeWindow()
-      .then((state) => get().syncWindowState(state))
-      .catch(() => undefined);
+    void hideAppAdvisorWindow(undefined, (state) =>
+      get().syncWindowState(state),
+    );
   },
+  closeDockedDialog: (): Promise<boolean> =>
+    hideAppAdvisorWindow({ onlyIfDocked: true }, (state) =>
+      get().syncWindowState(state),
+    ).then((state) => state?.dockOnlyClose === 'closed'),
   minimizeDialog: (): void => {
     // Hide-only, like closeDialog; the main window then shows the bubble.
     void window.api.appAdvisor
@@ -652,3 +682,32 @@ export const useAppAdvisorStore = create<AppAdvisorStore>((set, get) => ({
       });
   },
 }));
+
+/**
+ * True while the Orchestrator page is docked in the main window, as main last
+ * reported it. The floating panel and the separate window don't count.
+ */
+export function isAppAdvisorDocked(
+  state: Pick<AppAdvisorStore, 'open' | 'layout'>,
+): boolean {
+  return state.open && state.layout === 'docked';
+}
+
+/**
+ * CAN-9059: Back closes the docked Orchestrator page. Every Back input uses
+ * this one rule: `navigationHistoryStore.goBack` (the titlebar button, the
+ * main window's chord and `navigation.go_back`), and the Back chord pressed
+ * inside the docked page's own renderer. Decided now from main's last
+ * report: null when Back doesn't go to the dock; otherwise the close's
+ * outcome, true only when main says this request closed it. History is never
+ * touched. The close is dock-only: if main no longer has the page docked
+ * when the request lands (a second Back on stale state, a window opened
+ * meanwhile), main does nothing and the outcome is false. Key and click
+ * callers claim the gesture from the decision; `navigation.go_back` awaits
+ * the outcome.
+ */
+export function closeDockedAppAdvisorForBack(): Promise<boolean> | null {
+  const advisor = useAppAdvisorStore.getState();
+  if (!isAppAdvisorDocked(advisor)) return null;
+  return advisor.closeDockedDialog();
+}

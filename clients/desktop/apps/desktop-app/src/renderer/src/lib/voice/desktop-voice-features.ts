@@ -7,6 +7,7 @@ import type {
 import {
   joinShortUtterances,
   toSpokenUtterances,
+  toSpokenUtterancesOfParts,
 } from '@canopy/app-core/conversation';
 import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
 import type { PreferencesData } from '@canopy/protocol/preferences';
@@ -223,12 +224,19 @@ export function createDesktopVoiceFeatures(
     void deps.api.readAloud.stop(current.id);
   };
 
-  const start = (key: string, text: string): void => {
+  const start = (key: string, text: string | readonly string[]): void => {
+    // A reply reads as one text; several messages share the session's
+    // utterance limit fairly, each parsed and cut on its own.
+    const sentences = joinShortUtterances(
+      typeof text === 'string'
+        ? toSpokenUtterances(text)
+        : toSpokenUtterancesOfParts(text),
+    );
+    // Nothing to speak (a lone `---`) leaves the playing audio alone.
+    if (sentences.length === 0) return;
     stop();
     // Read aloud and voice mode share the speakers: one or the other.
     voiceMode.stop();
-    const sentences = joinShortUtterances(toSpokenUtterances(text));
-    if (sentences.length === 0) return;
     ensureEvents();
     const id = deps.newSessionId();
     const lastId = `${id}-${sentences.length - 1}`;

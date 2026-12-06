@@ -11,6 +11,7 @@ import {
   type OperationLedger,
   type OperationLedgerTransport,
   type OperationServicePort,
+  type OwnerLivenessSignal,
 } from '@canopy/core-runtime/node/operations';
 import {
   assertRowWritable,
@@ -20,6 +21,7 @@ import {
   logMainProcessInfo,
   logMainProcessWarn,
 } from '../lib/main-process-logging';
+import { createOwnerLiveness } from './owner-liveness';
 
 /*
  * Registers `core.operation.*` on the desktop dispatcher (CAN-4130). The
@@ -122,23 +124,43 @@ let processOwnerRun: string | undefined;
  * this process. Unselected: only a test seam builds it until the
  * `operation_ledger` ownership row names the daemon (CAN-6986 L5).
  */
+/** The daemon-held ledger's service, while one is open in this process. */
+let daemonOperationService: RemoteOperationService | undefined;
+
+/**
+ * Whether a turn's admission would get its session in time where the daemon
+ * holds the operation ledger (CAN-6986); nothing to wait for where the ledger
+ * is in this process. Sends no admission and records nothing.
+ */
+export async function daemonOperationServiceAdmitting(options?: {
+  readonly live?: boolean;
+}): Promise<void> {
+  await daemonOperationService?.admitting(options);
+}
+
 export function createDaemonCoreOperationAdapter(options: {
   /** The owner connection's client; read at each call. */
   readonly ownerClient: () => Promise<OperationLedgerTransport>;
+  /** Whether the background service runs; main's health and daemon by default. */
+  readonly liveness?: OwnerLivenessSignal;
 }): CoreOperationAdapter & { readonly service: RemoteOperationService } {
   processOwnerRun ??= randomUUID();
   const service = new RemoteOperationService({
     transport: options.ownerClient,
     ownerRun: processOwnerRun,
+    liveness: options.liveness ?? createOwnerLiveness(),
     onError: (error, context): void => {
       logMainProcessWarn(`[operations] ${context} failed`, error);
     },
   });
   const handlers = createRemoteCoreOperationHandlers(service);
+  daemonOperationService = service;
   return {
     ...handlers,
     service,
     close: (): void => {
+      if (daemonOperationService === service)
+        daemonOperationService = undefined;
       service.close();
     },
   };

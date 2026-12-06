@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import {
   IPC_CHANNELS,
   type CoworkWorkEntryCreateRequest,
@@ -15,13 +16,14 @@ import {
   APP_ADVISOR_PROJECT_ID,
   isBotProjectId,
 } from '@canopy/protocol/chat-targets';
+import { CORE_WORK_ENTRY_REORDER_MAX_ENTRY_IDS } from '@canopy/protocol/canopy-core';
+import { CanopyOperationError } from '@canopy/core-runtime';
 import { withConversationChannels } from '../remote-control/host/hosted-orchestrator-desktop';
 import { getActiveChatIds } from '../agents/session-manager';
 import {
   createWorkEntry,
   listWorkEntries,
   onWorkEntryListChanged,
-  reorderWorkEntries,
 } from '../lib/cowork-work-entries';
 import { validateId } from '../lib/validation';
 import { assertBotAdmitsNewTask } from '../bots/bot-chat-scope';
@@ -32,13 +34,64 @@ import { preserveRuntimeCauseError } from '../canopy-runtime/runtime-cause-error
 import { registerIpcHandler } from './register';
 import {
   assertWorkEntryWorkspace,
-  deleteWorkEntryMutation,
   updateWorkEntryMutation,
 } from '../lib/work-entry-mutations';
 
 export { assertWorkEntryWorkspace };
 
 let stopWorkEntryListProjection: (() => void) | null = null;
+
+/**
+ * `work-entries:delete` on the desktop dispatcher (CAN-4727): the direct
+ * path's checks in its order, then `core.workEntry.delete`, rethrowing the
+ * host's own error.
+ */
+async function deleteWorkEntryThroughRuntime(
+  request: CoworkWorkEntryDeleteRequest,
+): Promise<CoworkWorkEntryDeleteResponse> {
+  const workspaceId = assertWorkEntryWorkspace(request.projectId);
+  validateId(request.entryId, 'entryId');
+  return preserveRuntimeCauseError(
+    getActiveDesktopRuntime().instruction(
+      'core.workEntry.delete',
+      {
+        workspaceId,
+        entryId: request.entryId,
+        ...(request.lockAfterArchive === true
+          ? { lockAfterArchive: true }
+          : {}),
+      },
+      {
+        caller: {
+          principalId: 'local-desktop-user',
+          clientInstanceId: 'desktop-main-work-entries',
+          authorityId: LOCAL_DESKTOP_AUTHORITY_ID,
+          interfaceKind: 'desktop',
+          grants: ['core.workEntry.write'],
+        },
+        metadata: { idempotencyKey: randomUUID() },
+      },
+    ),
+  );
+}
+
+/**
+ * A sparse list crosses IPC in a few bytes but would cost the dispatcher's
+ * schema check one issue per hole, so refuse it, a non-list or an over-long
+ * list before dispatch (CAN-4727).
+ */
+function assertReorderableEntryIds(entryIds: unknown): void {
+  if (
+    !Array.isArray(entryIds) ||
+    entryIds.length > CORE_WORK_ENTRY_REORDER_MAX_ENTRY_IDS ||
+    Object.keys(entryIds).length !== entryIds.length
+  )
+    throw new CanopyOperationError({
+      kind: 'invalid_argument',
+      message: `Work entry reorder needs a list of at most ${String(CORE_WORK_ENTRY_REORDER_MAX_ENTRY_IDS)} entry ids with no gaps.`,
+      retry: { kind: 'never' },
+    });
+}
 
 /**
  * Creating, deleting, restoring or reordering a Work Entry shifts every
@@ -102,8 +155,24 @@ export function registerWorkEntryHandlers(): void {
     IPC_CHANNELS.workEntriesReorder,
     async (_event, request) => {
       const workspaceId = assertWorkEntryWorkspace(request.projectId);
+      assertReorderableEntryIds(request.entryIds);
       request.entryIds.forEach((entryId) => validateId(entryId, 'entryId'));
-      await reorderWorkEntries(workspaceId, request.entryIds);
+      await preserveRuntimeCauseError(
+        getActiveDesktopRuntime().instruction(
+          'core.workEntry.reorder',
+          { workspaceId, entryIds: request.entryIds },
+          {
+            caller: {
+              principalId: 'local-desktop-user',
+              clientInstanceId: 'desktop-main-work-entries',
+              authorityId: LOCAL_DESKTOP_AUTHORITY_ID,
+              interfaceKind: 'desktop',
+              grants: ['core.workEntry.write'],
+            },
+            metadata: { idempotencyKey: randomUUID() },
+          },
+        ),
+      );
     },
   );
 
@@ -113,7 +182,7 @@ export function registerWorkEntryHandlers(): void {
   >(IPC_CHANNELS.workEntriesDelete, async (_event, request) => {
     // A read-only scope deletes nothing, for every caller (CAN-7446).
     assertWritableScope(request.projectId);
-    return deleteWorkEntryMutation(request);
+    return deleteWorkEntryThroughRuntime(request);
   });
 
   registerIpcHandler<

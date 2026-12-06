@@ -1,6 +1,8 @@
 import {
   isAgentModel,
+  PIPELINE_EDITOR_PROJECT_ID,
   type ChatQueueTarget,
+  type ChatTabPluginSelections,
   type ChatSendMessageRequest,
   type SettingsHeldChange,
 } from '@canopy/desktop-shared/types';
@@ -9,6 +11,8 @@ import {
   subtractPluginSelections,
 } from '@canopy/desktop-shared/lib/effective-plugin-selections';
 import { orderedSettingsHeldChanges } from '@canopy/protocol/remote-control/shell';
+import { logMainProcessWarn } from './main-process-logging';
+import { normalizePluginSelections } from '@canopy/execution-engine/lib/plugin-selections-normalization';
 import {
   buildSessionKey,
   chatHasNativeBackgroundWork,
@@ -16,7 +20,12 @@ import {
   canReuseSession,
   getSession,
   getSessionChangedOptions,
+  getSessionDeferredToolsAllowed,
+  getSessionExecutionHarness,
+  getSessionPluginSelections,
+  getSessionProviderType,
   getSessionRecreateReasons,
+  getSessionSelectedModel,
   getSessionTurnSettings,
   updateSessionModel,
   type SessionRecreateReason,
@@ -149,6 +158,106 @@ export function holdsForBackgroundWork(
   );
 }
 
+/**
+ * Whether a send to a Cowork, Bot or Pipeline Editor chat would recycle its
+ * live session while native background work runs. Those dispatchers commit
+ * the prompt before they acquire a session, so this predicts the recycle up
+ * front: a recreate marker, or another model, provider, harness, plugin
+ * selection or deferred-tools setting (CAN-8966). Plugins compare as the
+ * dispatcher would start the session, through its own transforms; if those
+ * fail, the send is not held, as before.
+ */
+export async function specialNativeSendHoldsForBackgroundWork(
+  request: ChatSendMessageRequest,
+): Promise<boolean> {
+  const { projectId, worktreeId, chatId } = request;
+  if (
+    !getSession(projectId, worktreeId, chatId) ||
+    !chatHasNativeBackgroundWork(projectId, worktreeId, chatId)
+  )
+    return false;
+  const reasons = getSessionRecreateReasons(projectId, worktreeId, chatId);
+  // An aborted session must be recreated and has no live work to protect;
+  // these dispatchers replace the session for any other marker.
+  if (reasons.includes('stop')) return false;
+  if (reasons.length > 0) return true;
+  // An unknown live value predicts nothing, so it holds nothing.
+  const changes = <T>(requested: T | undefined, live: T | undefined): boolean =>
+    requested !== undefined && live !== undefined && requested !== live;
+  if (
+    // A model set while native work runs isn't applied to the live session,
+    // so its next acquisition replaces the session.
+    changes(
+      request.model,
+      getSessionSelectedModel(projectId, worktreeId, chatId),
+    ) ||
+    changes(
+      request.providerType,
+      getSessionProviderType(projectId, worktreeId, chatId),
+    ) ||
+    changes(
+      request.executionHarness,
+      getSessionExecutionHarness(projectId, worktreeId, chatId),
+    ) ||
+    (request.deferredToolsAllowed !== undefined &&
+      (request.deferredToolsAllowed !== false) !==
+        (getSessionDeferredToolsAllowed(projectId, worktreeId, chatId) !==
+          false))
+  )
+    return true;
+  if (request.pluginSelections === undefined) return false;
+  let effective: ChatTabPluginSelections | undefined;
+  try {
+    effective = await specialNativeSessionPluginSelections(request);
+  } catch (error) {
+    logMainProcessWarn(
+      '[chat] Could not predict a special native session recycle:',
+      error,
+    );
+    return false;
+  }
+  return !pluginSelectionsEqual(
+    normalizePluginSelections(effective ?? NO_PLUGINS),
+    normalizePluginSelections(
+      getSessionPluginSelections(projectId, worktreeId, chatId) ?? NO_PLUGINS,
+    ),
+  );
+}
+
+/** The plugin selection a special native dispatcher starts a session with. */
+async function specialNativeSessionPluginSelections(
+  request: ChatSendMessageRequest,
+): Promise<ChatTabPluginSelections | undefined> {
+  const [
+    { withRequiredPipelineEditorSkill },
+    { resolveAgentModelRuntime },
+    { normalizeAccountMcpSelections },
+    { isCoworkWorkspace },
+  ] = await Promise.all([
+    import('@canopy/desktop-shared/lib/pipeline-editor-tools'),
+    import('../agents/agent-model-runtime'),
+    import('../mcp/account-catalog'),
+    import('./workspace-registry'),
+  ]);
+  const requested =
+    request.projectId === PIPELINE_EDITOR_PROJECT_ID
+      ? withRequiredPipelineEditorSkill(request.pluginSelections)
+      : request.pluginSelections;
+  const merged =
+    request.model && isAgentModel(request.model)
+      ? (
+          await resolveAgentModelRuntime({
+            projectId: request.projectId,
+            model: request.model,
+            pluginSelections: requested,
+          })
+        ).pluginSelections
+      : requested;
+  return isCoworkWorkspace(request.projectId)
+    ? normalizeAccountMcpSelections(merged)
+    : merged;
+}
+
 // Session option names and recreate reasons, by what a person would call
 // them. Unlisted entries (`stop`, live-applied `approval`, `unspecified`) name
 // nothing a held send waits to apply.
@@ -271,6 +380,27 @@ export function livePluginsWithin(request: ChatSendMessageRequest): boolean {
     ) &&
     (live.deferredToolsAllowed === false ||
       request.deferredToolsAllowed !== false)
+  );
+}
+
+/**
+ * As `livePluginsWithin`, and the request sets no MCP auth handler the live
+ * session lacks: a handler either side sets alone changes how a connector
+ * signs in (CAN-8768).
+ */
+export function liveSettingsWithin(request: ChatSendMessageRequest): boolean {
+  const live = getSessionTurnSettings(
+    request.projectId,
+    request.worktreeId,
+    request.chatId,
+  );
+  return (
+    live !== undefined &&
+    livePluginsWithin(request) &&
+    subtractPluginSelections(
+      request.pluginSelections ?? NO_PLUGINS,
+      live.pluginSelections ?? NO_PLUGINS,
+    ).mcpHttpAuthPreferences === undefined
   );
 }
 

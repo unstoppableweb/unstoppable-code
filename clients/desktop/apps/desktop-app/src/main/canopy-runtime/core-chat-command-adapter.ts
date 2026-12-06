@@ -15,6 +15,7 @@ import {
   CoreChatCreateParamsSchema,
   CoreChatDeleteParamsSchema,
   CoreChatForkParamsSchema,
+  CoreChatInputDeliveryActionParamsSchema,
   CoreChatLifecycleResultSchema,
   CoreChatUpdateParamsSchema,
 } from '@canopy/protocol/canopy-core';
@@ -48,11 +49,13 @@ import { validateChatCommandRequest } from '../ipc/chat-state';
 import { validateId } from '../lib/validation';
 import { listFileTreeRoots } from '../services/files-service';
 import type { DesktopCanopyDispatcher } from './desktop-runtime';
+import type { DesktopInstructionDefinitions } from './desktop-instruction-definitions';
 import { ChatCommandKeyFingerprints } from './chat-command-key-fingerprints';
 import {
   CHAT_MESSAGE_COMMAND_ROUTES,
   withLegacyChatMessageCommand,
 } from './core-chat-message-command-adapter';
+import { INPUT_DELIVERY_ACTION_ROUTE } from './core-chat-input-delivery-route';
 
 interface ChatFileRef {
   fileRootId: string;
@@ -331,7 +334,7 @@ function canonicalAction(
 }
 
 export interface ChatCommandRoute {
-  instruction: CanopyInstructionName;
+  instruction: keyof DesktopInstructionDefinitions;
   toParams(command: ChatCommand, request: ChatCommandRequest): unknown;
   toLegacyResult(
     canonicalResult: unknown,
@@ -339,7 +342,9 @@ export interface ChatCommandRoute {
   ): ChatCommandResult;
 }
 
-function route(instruction: CanopyInstructionName): ChatCommandRoute {
+function route(
+  instruction: keyof DesktopInstructionDefinitions,
+): ChatCommandRoute {
   return {
     instruction,
     toParams: (command, request) => ({
@@ -383,7 +388,39 @@ export const CHAT_COMMAND_ROUTES: Partial<
   'chat.close_tabs': route('core.chat.delete'),
   'chat.fork_tab': route('core.chat.fork'),
   ...CHAT_MESSAGE_COMMAND_ROUTES,
+  'chat.input_delivery_action': INPUT_DELIVERY_ACTION_ROUTE,
 };
+
+/**
+ * Runs the captured legacy chat command through `port` with its execution
+ * options, as `executeClaimed` does, when it is the command `params` came
+ * from; otherwise undefined (CAN-9077).
+ */
+export function runCapturedChatCommand(
+  port: ChatStateCommandPort,
+  params: unknown,
+): Promise<ChatCommandResult> | undefined {
+  const capture = commandCapture.getStore();
+  const captured = capture?.request;
+  if (
+    !capture ||
+    !captured ||
+    !isDeepStrictEqual(
+      params,
+      CHAT_COMMAND_ROUTES[captured.command.type]?.toParams(
+        captured.command,
+        captured,
+      ),
+    )
+  )
+    return undefined;
+  const result = capture.executionOptions
+    ? port.command(captured, capture.executionOptions)
+    : port.command(captured);
+  capture.portResult = result;
+  capture.releaseAdmission?.();
+  return result;
+}
 
 export interface DispatchChatCommandOptions {
   port: ChatStateCommandPort;
@@ -398,7 +435,7 @@ export interface DispatchChatCommandOptions {
   caller: CanopyCallerDescriptor;
   isShuttingDown?: () => boolean;
   instruction: (
-    name: CanopyInstructionName,
+    name: keyof DesktopInstructionDefinitions,
     params: unknown,
     options: {
       caller: CanopyCallerDescriptor;
@@ -470,6 +507,12 @@ export function createChatCommandDispatchOptions(
           return dispatcher.instruction(
             name,
             CoreChatQueueEntryForceParamsSchema.parse(params),
+            options,
+          );
+        case 'core.chat.inputDelivery.action':
+          return dispatcher.instruction(
+            name,
+            CoreChatInputDeliveryActionParamsSchema.parse(params),
             options,
           );
         default:
@@ -603,7 +646,10 @@ async function dispatchAdmittedChatCommand(
                 ? CoreChatDeleteParamsSchema
                 : commandRoute.instruction === 'core.chat.fork'
                   ? CoreChatForkParamsSchema
-                  : undefined;
+                  : commandRoute.instruction ===
+                      'core.chat.inputDelivery.action'
+                    ? CoreChatInputDeliveryActionParamsSchema
+                    : undefined;
       if (schema && !schema.safeParse(params).success) {
         incompatibleLegacyPayloadFallthroughs += 1;
         return commandPort();

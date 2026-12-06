@@ -59,8 +59,6 @@ interface Route {
   offset: number;
   /** Main's relay output, held while the stream, not the relay, is the source. */
   held: (() => void)[];
-  /** Writes and resizes, in order. */
-  input: Promise<unknown>;
 }
 
 interface Listener {
@@ -531,7 +529,6 @@ export function createWindowTerminalRouter(
       generation: 0,
       offset: 0,
       held: [],
-      input: Promise.resolve(),
     };
     routes.set(terminalId, route);
     return route;
@@ -580,14 +577,27 @@ export function createWindowTerminalRouter(
     };
   };
 
+  /**
+   * Writes and resizes per terminal, in order, across route lifetimes: a
+   * pane hidden and shown again releases its route and acquires a new one,
+   * and input sent meanwhile stays behind what was sent before (CAN-9051).
+   */
+  const inputs = new Map<string, Promise<unknown>>();
   /** Runs `call` after this terminal's earlier input, in order. */
-  const queued = <T>(route: Route, call: () => Promise<T>): Promise<T> => {
-    const next = route.input.then(call, call);
+  const queued = <T>(
+    terminalId: string,
+    call: () => Promise<T>,
+  ): Promise<T> => {
+    const next = (inputs.get(terminalId) ?? Promise.resolve()).then(call, call);
     // Only orders the next call; the caller handles `next`'s own failure.
-    route.input = next.then(
+    const settled = next.then(
       () => undefined,
       () => undefined,
     );
+    inputs.set(terminalId, settled);
+    void settled.then(() => {
+      if (inputs.get(terminalId) === settled) inputs.delete(terminalId);
+    });
     return next;
   };
 
@@ -606,10 +616,9 @@ export function createWindowTerminalRouter(
   const write = (
     args: CommandMap['terminal.write']['args'],
   ): Promise<CommandMap['terminal.write']['result']> => {
-    const route = routes.get(args.terminalId);
-    if (!route) return relay.command('terminal.write', args);
-    return queued(route, async () => {
-      const target = directRights(route, 'write');
+    // The route is read when the write runs: it may have changed meanwhile.
+    return queued(args.terminalId, async () => {
+      const target = directRights(routes.get(args.terminalId), 'write');
       if (
         !target ||
         args.idempotencyKey !== undefined ||
@@ -634,10 +643,8 @@ export function createWindowTerminalRouter(
   const resize = (
     args: CommandMap['terminal.resize']['args'],
   ): Promise<void> => {
-    const route = routes.get(args.terminalId);
-    if (!route) return relay.command('terminal.resize', args);
-    return queued(route, async () => {
-      const target = directRights(route, 'resize');
+    return queued(args.terminalId, async () => {
+      const target = directRights(routes.get(args.terminalId), 'resize');
       if (target) {
         const reply = await terminalWindow.resize({
           scope: target.scope,

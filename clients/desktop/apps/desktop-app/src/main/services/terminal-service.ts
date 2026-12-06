@@ -184,7 +184,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-function validateTerminalProfileId(
+export function validateTerminalProfileId(
   value: unknown,
 ): asserts value is TerminalShellProfileId | undefined {
   if (value === undefined) {

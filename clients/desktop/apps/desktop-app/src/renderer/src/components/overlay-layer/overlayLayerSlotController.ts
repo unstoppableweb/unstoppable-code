@@ -6,8 +6,8 @@ import type {
 import type { InAppNotificationPlacement } from '@canopy/ui-shared';
 import { getWindow } from '@canopy/ui-shared/panels';
 import {
-  BROWSER_NATIVE_VIEW_AVAILABLE_ATTRIBUTE,
   BROWSER_NATIVE_VIEW_OVERLAY_ATTRIBUTE,
+  NATIVE_PAGE_AREA_SELECTOR,
   subscribeBrowserOverlayTopology,
 } from '@/lib/browserNativeOverlay';
 import { BROWSER_VIEW_BOUNDS_INVALIDATED_EVENT } from '@/lib/browserViewBounds';
@@ -281,8 +281,7 @@ export class OverlayLayerSlotController {
       return;
     }
 
-    const hasBrowserViewUnderCorner = this.intersectsAvailableBrowserView();
-    if (!hasBrowserViewUnderCorner) {
+    if (!this.intersectsNativePage()) {
       if (this.layer) {
         this.moveToMain(this.layer, true, false);
       }
@@ -306,7 +305,14 @@ export class OverlayLayerSlotController {
     this.beginLayering(layer);
   }
 
-  private intersectsAvailableBrowserView(): boolean {
+  /**
+   * Whether the corner sits over a native page: a Browser page or the docked
+   * Orchestrator page. Left in this document over the docked page, a toast
+   * counts as an overlay covering it, so the dock swaps the live page for a
+   * still frame until the toast leaves, and the chat takes no input. A toast's
+   * first frame is still in this document, as over a Browser page.
+   */
+  private intersectsNativePage(): boolean {
     const placeholderRect = this.placeholder.getBoundingClientRect();
     if (placeholderRect.width <= 0 || placeholderRect.height <= 0) {
       return false;
@@ -314,12 +320,12 @@ export class OverlayLayerSlotController {
 
     return Array.from(
       this.mainDocument.querySelectorAll<HTMLElement>(
-        `[${BROWSER_NATIVE_VIEW_AVAILABLE_ATTRIBUTE}="true"]`,
+        NATIVE_PAGE_AREA_SELECTOR,
       ),
-    ).some((browserArea) =>
+    ).some((pageArea) =>
       hasPositiveIntersection(
         placeholderRect,
-        browserArea.getBoundingClientRect(),
+        pageArea.getBoundingClientRect(),
       ),
     );
   }
@@ -667,7 +673,7 @@ export class OverlayLayerSlotController {
       if (
         this.contentHeight > 0 &&
         this.mainNonEmptyFramePassed &&
-        this.intersectsAvailableBrowserView() &&
+        this.intersectsNativePage() &&
         isOverlayLayerAvailable(this.slot)
       ) {
         this.evaluate();

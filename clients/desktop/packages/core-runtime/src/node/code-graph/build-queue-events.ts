@@ -19,8 +19,11 @@ export interface CodeGraphBuildQueueEventSource {
 }
 
 export interface WorkerCodeGraphQueueStreamHandlers {
-  streams: CanopyDispatcherStreamHandlerMap<
-    typeof WORKER_CODE_GRAPH_STREAM_DEFINITIONS
+  streams: Pick<
+    CanopyDispatcherStreamHandlerMap<
+      typeof WORKER_CODE_GRAPH_STREAM_DEFINITIONS
+    >,
+    'worker.codeGraph.buildQueue.events'
   >;
 }
 

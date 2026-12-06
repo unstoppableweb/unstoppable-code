@@ -182,6 +182,7 @@ import {
 import { getChatStateService } from '../services/chat-state-service';
 import { getChatTurnOwnership } from '../services/chat-turn-ownership';
 import { createCoreChatMessageAdapter } from './core-chat-message-command-adapter';
+import { createCoreChatInputDeliveryAdapter } from './core-chat-input-delivery-adapter';
 import {
   createCoreWorkspaceAdapter,
   createCoreWorkspaceReadSnapshots,
@@ -198,6 +199,7 @@ import {
 import type { LedgerService } from '../ledger/service';
 import { createCoreCostAdapter } from './core-cost-adapter';
 import { createCoreBotsAdapter, type CoreBotsHost } from './core-bots-adapter';
+import { createCoreWorkEntryAdapter } from './core-work-entry-adapter';
 import { createCoreUpdateAdapter } from './core-update-adapter';
 import type { CoreFeatureFlagHandlers } from '@canopy/core-runtime/feature-flag';
 import { createCoreFeatureFlagAdapter } from './core-feature-flag-adapter';
@@ -336,6 +338,7 @@ import type {
   WorkerGitBranchWriteHost,
   WorkerGitDiffHost,
   WorkerGitExecutableHost,
+  WorkerGitFactsHost,
   WorkerGitRemoteHost,
   WorkerGitSyncWriteHost,
   WorkerGitMergeHost,
@@ -633,6 +636,8 @@ export interface CreateDesktopRuntimeOptions {
   workerGitWorktreeHealthHost?: WorkerGitWorktreeHealthHost<DesktopHealthWorktree>;
   /** Host port for `worker.git.diff.get`; defaults to the desktop checkouts. */
   workerGitDiffHost?: WorkerGitDiffHost<string>;
+  /** Host port for the CAN-6803 Git facts; defaults to the desktop checkouts. */
+  workerGitFactsHost?: WorkerGitFactsHost<string>;
   /**
    * Host port for `worker.git.checkout` and `worker.git.branch.create`;
    * defaults to the desktop checkouts.
@@ -1593,6 +1598,10 @@ export function createDesktopRuntime(
     guardedChatPort,
     chatCommandKeys,
   );
+  const inputDeliveryAdapter = createCoreChatInputDeliveryAdapter(
+    guardedChatPort,
+    chatCommandKeys,
+  );
   const ledgerAdapter: DesktopDomainAdapter = {
     queries: createCoreLedgerQueryHandlers(ledgerService),
     instructions: createCoreLedgerInstructionHandlers(ledgerService),
@@ -1618,6 +1627,7 @@ export function createDesktopRuntime(
       await scaffoldNewBotHome(bot.botId);
     },
   ]);
+  const workEntryAdapter = createCoreWorkEntryAdapter();
   const summaryAdapter = createCoreSummaryAdapter(
     options.summaryAdapterHost ?? DESKTOP_SUMMARY_ADAPTER_HOST,
     {
@@ -1787,6 +1797,7 @@ export function createDesktopRuntime(
     options.workerGitWorktreeHealthHost,
     options.workerGitDiffHost,
     options.workerGitBranchWriteHost,
+    options.workerGitFactsHost,
   );
   const workerGitLocalMutationAdapter: DesktopDomainAdapter = {
     instructions: {
@@ -1931,10 +1942,12 @@ export function createDesktopRuntime(
     turnAdapter,
     questionAdapter,
     messageAdapter,
+    inputDeliveryAdapter,
     chatTransferAdapter,
     ledgerAdapter,
     costAdapter,
     botsAdapter,
+    workEntryAdapter,
     {
       queries: updateAdapter.queries,
       instructions: updateAdapter.instructions,
@@ -2138,10 +2151,12 @@ export function createDesktopRuntime(
       ownedAdapter('core.chat.question', questionAdapter),
       ownedAdapter('core.chat.commands', chatCommandsAdapter),
       ownedAdapter('core.chat.messages', messageAdapter),
+      ownedAdapter('core.chat.inputDelivery', inputDeliveryAdapter),
       ownedAdapter('core.chat.transfer', chatTransferAdapter),
       ownedAdapter('core.ledger', ledgerAdapter),
       ownedAdapter('core.cost', costAdapter),
       ownedAdapter('core.bots', botsAdapter),
+      ownedAdapter('core.workEntry', workEntryAdapter),
       owned(
         'core.update',
         updateAdapter.queries,

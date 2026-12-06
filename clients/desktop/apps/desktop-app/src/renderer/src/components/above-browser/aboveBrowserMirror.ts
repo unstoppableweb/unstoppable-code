@@ -4,12 +4,11 @@ import {
   ABOVE_BROWSER_HOVER_ATTRIBUTE,
 } from '@canopy/ui-shared/lib/above-browser';
 import {
-  ABOVE_BROWSER_NATIVE_PAGE_ATTRIBUTE,
-  BROWSER_NATIVE_VIEW_AVAILABLE_ATTRIBUTE,
   BROWSER_NATIVE_VIEW_COVER_CHANGED_EVENT,
   BROWSER_NATIVE_VIEW_COVERED_ATTRIBUTE,
   BROWSER_NATIVE_VIEW_FROZEN_ATTRIBUTE,
   findBrowserNativeViewOverlays,
+  NATIVE_PAGE_AREA_SELECTOR,
   setAboveBrowserMirrorActive,
   setAboveBrowserMirrorPage,
   subscribeBrowserOverlayTopology,
@@ -28,8 +27,6 @@ const SLOT = 'above-browser';
  */
 const SHADOW_MARGIN = 32;
 const MARKED_SELECTOR = `[${ABOVE_BROWSER_ATTRIBUTE}]`;
-/** Browser page areas, and other native pages drawn over (the docked Orchestrator). */
-const PAGE_SELECTOR = `[${BROWSER_NATIVE_VIEW_AVAILABLE_ATTRIBUTE}="true"], [${ABOVE_BROWSER_NATIVE_PAGE_ATTRIBUTE}="true"]`;
 /**
  * What makes a `"hover"` element show: hovered (now, or by its own delayed
  * `hover` class), or a handle being dragged.
@@ -374,7 +371,7 @@ export class AboveBrowserMirror {
     if (this.layer?.isLost()) this.handleLayerLoss();
 
     const pageElements = Array.from(
-      this.document.querySelectorAll<HTMLElement>(PAGE_SELECTOR),
+      this.document.querySelectorAll<HTMLElement>(NATIVE_PAGE_AREA_SELECTOR),
     )
       // A frozen page's native view is hidden, so the originals already
       // show there: only live pages need the layer.

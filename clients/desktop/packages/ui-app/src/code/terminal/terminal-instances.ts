@@ -71,6 +71,8 @@ export interface TerminalInstanceEntry {
   lastReplayedSeq: number;
   /** Queued history writes, including writes started by a retired pane owner. */
   pendingReplayWrites: number;
+  /** A history repaint still in flight, possibly a retired owner's. */
+  repaint: Promise<void> | null;
   /** True once the renderer has successfully completed `terminalAttach`. */
   attached: boolean;
   /**
@@ -121,6 +123,7 @@ export function getOrCreateInstance(terminalId: string): TerminalInstanceEntry {
     container,
     lastReplayedSeq: -1,
     pendingReplayWrites: 0,
+    repaint: null,
     attached: false,
     heldHistory: 'unknown',
     inputDisposable: null,

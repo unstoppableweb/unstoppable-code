@@ -1,0 +1,189 @@
+import {
+  OperationLedgerError,
+  RemoteOperationService,
+  type OperationLedgerTransport,
+  type OwnerLiveness,
+} from '@canopy/core-runtime/node/operations';
+import {
+  BACKGROUND_SERVICE_NOT_RUNNING_MESSAGE,
+  BackgroundServiceRefusedBeforeSaveError,
+  assertBackgroundServiceReachable,
+  isBackgroundServiceNotRunning,
+  isRefusedBeforeSave,
+} from '../background-service-refusal';
+import { TurnWorkerUnavailableError } from '../turn-runs';
+
+/*
+ * CAN-6986, fixed forward (SWAN, 3 Dec 13:32 GMT): a send whose turn no
+ * background service could admit is refused before anything is saved, with
+ * the composer's sentence, and parked like a gateway refusal so Try again
+ * never sends it twice. Only that refusal reads this way, never another
+ * ledger failure.
+ */
+
+async function lateAdmission(): Promise<unknown> {
+  const remote = new RemoteOperationService({
+    transport: (): Promise<OperationLedgerTransport> =>
+      new Promise<OperationLedgerTransport>(() => undefined),
+    admitWithinMs: 1,
+    liveness: {
+      read: (): Promise<OwnerLiveness> => Promise.resolve('not-running'),
+    },
+  });
+  try {
+    return await remote
+      .admit({
+        kind: 'core.chat.turn.run',
+        status: 'running',
+        origin: { kind: 'client', sourceId: 'desktop-window-1' },
+        owner: { kind: 'system', id: 'local-desktop' },
+        scope: { workspaceId: 'alpha', worktreeId: 'main', chatId: 'chat-1' },
+      })
+      .then(
+        () => null,
+        (error: unknown) => error,
+      );
+  } finally {
+    remote.close();
+  }
+}
+
+describe('a send no background service could admit (CAN-6986)', () => {
+  it('reads the late owner connection through the turn start failure', async () => {
+    const late = await lateAdmission();
+    expect(isBackgroundServiceNotRunning(late)).toBe(true);
+    expect(
+      isBackgroundServiceNotRunning(
+        new TurnWorkerUnavailableError({ cause: late }),
+      ),
+    ).toBe(true);
+    expect(
+      isBackgroundServiceNotRunning(
+        new Error('Dispatch failed.', {
+          cause: new TurnWorkerUnavailableError({ cause: late }),
+        }),
+      ),
+    ).toBe(true);
+  });
+
+  it('never reads another ledger failure or a plain error that way', () => {
+    expect(
+      isBackgroundServiceNotRunning(
+        new TurnWorkerUnavailableError({
+          cause: new OperationLedgerError('WRITER_UNAVAILABLE', 'Held.'),
+        }),
+      ),
+    ).toBe(false);
+    expect(
+      isBackgroundServiceNotRunning(new TurnWorkerUnavailableError()),
+    ).toBe(false);
+    expect(isBackgroundServiceNotRunning(new Error('Nope.'))).toBe(false);
+    expect(isBackgroundServiceNotRunning(undefined)).toBe(false);
+  });
+
+  it('tells a refusal before the prompt was saved from one after it', async () => {
+    const late = await lateAdmission();
+    const afterSave = new TurnWorkerUnavailableError({ cause: late });
+    expect(isRefusedBeforeSave(afterSave)).toBe(false);
+    expect(isBackgroundServiceNotRunning(afterSave)).toBe(true);
+    const beforeSave = new BackgroundServiceRefusedBeforeSaveError(late);
+    expect(isRefusedBeforeSave(beforeSave)).toBe(true);
+    expect(
+      isRefusedBeforeSave(new Error('Dispatch failed.', { cause: beforeSave })),
+    ).toBe(true);
+    expect(isBackgroundServiceNotRunning(beforeSave)).toBe(true);
+  });
+
+  it('says what SWAN ruled', () => {
+    expect(BACKGROUND_SERVICE_NOT_RUNNING_MESSAGE).toBe(
+      "The background service isn't running. Try again.",
+    );
+  });
+});
+
+describe('a send checks the background service before saving (CAN-6986)', () => {
+  it('refuses within the admission deadline when the owner connection never comes while the service may not run, sending nothing', async () => {
+    const transport = jest.fn(
+      (): Promise<OperationLedgerTransport> =>
+        new Promise<OperationLedgerTransport>(() => undefined),
+    );
+    const remote = new RemoteOperationService({
+      transport,
+      admitWithinMs: 50,
+      liveness: {
+        read: (): Promise<OwnerLiveness> => Promise.resolve('unconfirmed'),
+      },
+    });
+    try {
+      const started = Date.now();
+      const refused: unknown = await assertBackgroundServiceReachable({
+        admitting: () => remote.admitting(),
+      }).then(
+        () => null,
+        (error: unknown) => error,
+      );
+      expect(refused).toBeInstanceOf(BackgroundServiceRefusedBeforeSaveError);
+      expect(isRefusedBeforeSave(refused)).toBe(true);
+      expect(isBackgroundServiceNotRunning(refused)).toBe(true);
+      expect(Date.now() - started).toBeLessThan(1_000);
+    } finally {
+      remote.close();
+    }
+  });
+
+  it('makes the session answer while health reports the service degraded, refusing one cached past its daemon', async () => {
+    const late = await lateAdmission();
+    const admitting = jest.fn(({ live }: { live: boolean }) =>
+      live ? Promise.reject(late as Error) : Promise.resolve(),
+    );
+    const refused: unknown = await assertBackgroundServiceReachable({
+      degraded: () => Promise.resolve(true),
+      admitting,
+    }).then(
+      () => null,
+      (error: unknown) => error,
+    );
+    expect(admitting).toHaveBeenCalledWith({ live: true });
+    expect(isRefusedBeforeSave(refused)).toBe(true);
+    expect(isBackgroundServiceNotRunning(refused)).toBe(true);
+  });
+
+  it.each([
+    ['degraded', 'unavailable', true],
+    ['degraded', 'reconnecting', true],
+    ['healthy', 'ok', false],
+  ] as const)(
+    "asks the daemon-held ledger's session to answer by default only while %s (health %s)",
+    async (_label, state, live) => {
+      const admitting = jest.fn(() => Promise.resolve());
+      jest.resetModules();
+      jest.doMock('../../canopy-runtime/core-operation-adapter', () => ({
+        daemonOperationServiceAdmitting: admitting,
+      }));
+      jest.doMock('../../canopy-runtime/electron-daemon-health', () => ({
+        getElectronDaemonHealth: (): { getStatus: () => unknown } => ({
+          getStatus: (): unknown => ({ state, retry: 'idle', sequence: 1 }),
+        }),
+      }));
+      const assertReachable = jest.requireActual<{
+        assertBackgroundServiceReachable: typeof assertBackgroundServiceReachable;
+      }>('../background-service-refusal').assertBackgroundServiceReachable;
+      await expect(assertReachable()).resolves.toBeUndefined();
+      expect(admitting).toHaveBeenCalledWith({ live });
+    },
+  );
+
+  it('passes when the admission would get its session', async () => {
+    await expect(
+      assertBackgroundServiceReachable({ admitting: () => Promise.resolve() }),
+    ).resolves.toBeUndefined();
+  });
+
+  it('leaves any other failure to the send', async () => {
+    await expect(
+      assertBackgroundServiceReachable({
+        admitting: () => Promise.reject(new Error('Not the owner.')),
+      }),
+    ).resolves.toBeUndefined();
+  });
+});

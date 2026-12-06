@@ -194,6 +194,11 @@ import {
 } from './paths';
 import { validateAbsolutePath, validateId } from './validation';
 import {
+  assertConfirmedBranch,
+  readCheckoutBranch,
+  WorktreeBranchChangedError,
+} from './worktree-archive-branch-check';
+import {
   multiRepoWorktreeCreateHostPorts,
   reserveWorktreeMetadataDir,
   selectUnusedRestoredWorktreeUuid,
@@ -5427,9 +5432,8 @@ async function archiveSingleRepoWorktreeWithoutOperationLock(options: {
             (repository) => repository.branchName !== expectedBranchName,
           )
         ) {
-          throw new Error(
-            `Cannot safely archive the worktree because its branch changed after deletion was confirmed for "${expectedBranchName}".`,
-          );
+          // A saved capture, not a live read: it never refreshes the record.
+          throw new WorktreeBranchChangedError(expectedBranchName, null);
         }
         if (options.expectedAutoArchiveBranches)
           await assertAutoArchiveBranchesBeforeQuarantine(
@@ -5596,15 +5600,14 @@ async function archiveSingleRepoWorktreeWithoutOperationLock(options: {
       }
 
       if (expectedBranchName && currentBranchIsDetached) {
-        throw new Error(
-          `Cannot safely archive the worktree because its branch changed after deletion was confirmed for "${expectedBranchName}".`,
-        );
+        throw new WorktreeBranchChangedError(expectedBranchName, null);
       }
 
       if (currentBranch) {
         if (expectedBranchName && currentBranch !== expectedBranchName) {
-          throw new Error(
-            `Cannot safely archive the worktree because its branch changed after deletion was confirmed for "${expectedBranchName}".`,
+          throw new WorktreeBranchChangedError(
+            expectedBranchName,
+            currentBranch,
           );
         }
         branchToDelete = currentBranch;
@@ -6422,9 +6425,32 @@ export async function archiveSingleRepoWorktree(
   );
 }
 
+/**
+ * Reads the confirmed checkout's branch before the row is hidden or any
+ * session stops, so a rename since confirmation refuses with nothing touched.
+ * The same check repeats at teardown for a change during the archive.
+ */
+async function assertConfirmedBranchBeforeArchive(
+  expectedBranchName: string | undefined,
+  checkoutPath: string,
+  repoId?: string,
+): Promise<void> {
+  const confirmed = normalizeRequestedBranch(expectedBranchName);
+  if (!confirmed) return;
+  assertConfirmedBranch(
+    confirmed,
+    await readCheckoutBranch(checkoutPath),
+    repoId,
+  );
+}
+
 async function archiveSingleRepoWorktreeAdmitted(
   options: Parameters<typeof archiveSingleRepoWorktree>[0],
 ): Promise<ArchiveWorktreeResponse> {
+  await assertConfirmedBranchBeforeArchive(
+    options.expectedBranchName,
+    getWorkspaceWorktreeDir(options.workspaceId, options.worktreeId),
+  );
   return runWithWorktreeArchiveDeletionLifecycle(
     options.workspaceId,
     options.worktreeId,
@@ -6982,8 +7008,10 @@ async function archiveMultiRepoWorktreeWithoutOperationLock(options: {
               confirmedRepository &&
               confirmedRepository.branchName !== expectedBranchName
             ) {
-              throw new Error(
-                `Cannot safely archive the worktree because its workspace-root branch changed after archive was confirmed for "${expectedBranchName}".`,
+              throw new WorktreeBranchChangedError(
+                expectedBranchName,
+                null,
+                WORKSPACE_ROOT_REPO_ID,
               );
             }
             if (options.expectedAutoArchiveBranches)
@@ -7186,8 +7214,10 @@ async function archiveMultiRepoWorktreeWithoutOperationLock(options: {
               deletion.repoId === WORKSPACE_ROOT_REPO_ID &&
               deletion.branchName !== expectedBranchName
             ) {
-              throw new Error(
-                `Cannot safely archive the worktree because repository "${deletion.repoId}" no longer matches the confirmed branch "${expectedBranchName}".`,
+              throw new WorktreeBranchChangedError(
+                expectedBranchName,
+                null,
+                WORKSPACE_ROOT_REPO_ID,
               );
             }
           }
@@ -7311,14 +7341,18 @@ async function archiveMultiRepoWorktreeWithoutOperationLock(options: {
               // Root worktree may already be gone.
             }
             if (expectedBranchName && rootBranchIsDetached) {
-              throw new Error(
-                `Cannot safely archive the worktree because repository "${WORKSPACE_ROOT_REPO_ID}" changed branches after archive was confirmed for "${expectedBranchName}".`,
+              throw new WorktreeBranchChangedError(
+                expectedBranchName,
+                null,
+                WORKSPACE_ROOT_REPO_ID,
               );
             }
             if (rootBranch) {
               if (expectedBranchName && rootBranch !== expectedBranchName) {
-                throw new Error(
-                  `Cannot safely archive the worktree because repository "${WORKSPACE_ROOT_REPO_ID}" changed branches after archive was confirmed for "${expectedBranchName}".`,
+                throw new WorktreeBranchChangedError(
+                  expectedBranchName,
+                  rootBranch,
+                  WORKSPACE_ROOT_REPO_ID,
                 );
               }
               await recordPendingBranchDeletion(
@@ -7645,6 +7679,21 @@ export async function archiveMultiRepoWorktree(
 async function archiveMultiRepoWorktreeAdmitted(
   options: Parameters<typeof archiveMultiRepoWorktree>[0],
 ): Promise<ArchiveWorktreeResponse> {
+  // Only a project with a source repository has a branch on its root.
+  if (options.expectedBranchName !== undefined) {
+    const config = await readWorkspaceConfig(options.workspaceId).catch(
+      () => null,
+    );
+    if (config?.sourceRepoPath)
+      await assertConfirmedBranchBeforeArchive(
+        options.expectedBranchName,
+        getWorkspaceWorktreeRootRepoDir(
+          options.workspaceId,
+          options.worktreeId,
+        ),
+        WORKSPACE_ROOT_REPO_ID,
+      );
+  }
   return runWithWorktreeArchiveDeletionLifecycle(
     options.workspaceId,
     options.worktreeId,

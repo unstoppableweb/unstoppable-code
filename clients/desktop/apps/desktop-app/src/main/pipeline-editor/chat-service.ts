@@ -28,14 +28,12 @@ import {
   type AgentTranscriptInjectedPrompt,
   type ChatModel,
   type ChatSendMessageRequest,
-  type ChatTabPluginSelections,
   isPipelineEditorTurnTarget,
 } from '@canopy/desktop-shared/types';
 import type { ModelHarness } from '@canopy/execution-engine/types/model-harnesses';
 import {
-  PIPELINE_EDITOR_REQUIRED_SKILL_NAME,
-  PIPELINE_EDITOR_REQUIRED_SKILL_REF,
   PIPELINE_EDITOR_TOOL_REGISTRY,
+  withRequiredPipelineEditorSkill,
 } from '@canopy/desktop-shared/lib/pipeline-editor-tools';
 import { stableHash } from '@canopy/desktop-shared/lib/stable-hash';
 import { codexServiceTierForModelConfig } from '@canopy/execution-engine/lib/codex-model-config';
@@ -110,30 +108,6 @@ import {
   readPersistedChatDispatchMetadata,
   type PersistedChatDispatchMetadata,
 } from '../lib/chat-tabs-reader';
-
-function createEmptyPluginSelections(): ChatTabPluginSelections {
-  return {
-    collectionIds: [],
-    skillRefs: [],
-    pluginRefs: [],
-    mcpServerRefs: [],
-  };
-}
-
-function withRequiredPipelineSkill(
-  selections: ChatTabPluginSelections | undefined,
-): ChatTabPluginSelections {
-  const base = selections ?? createEmptyPluginSelections();
-  return {
-    ...base,
-    skillRefs: [
-      ...(base.skillRefs ?? []).filter(
-        (ref) => ref.skillName !== PIPELINE_EDITOR_REQUIRED_SKILL_NAME,
-      ),
-      PIPELINE_EDITOR_REQUIRED_SKILL_REF,
-    ],
-  };
-}
 
 function sendPipelineEditorChatEvent(
   getMainWindow: () => BrowserWindow | null,
@@ -318,7 +292,7 @@ export async function dispatchPipelineEditorChatMessage(
       preferences.defaultChatModelByProvider[selectedProviderType]
         ?.thinkingLevel ??
       preferences.defaultChatModelByProvider.claude.thinkingLevel;
-    const selectedPluginSelections = withRequiredPipelineSkill(
+    const selectedPluginSelections = withRequiredPipelineEditorSkill(
       request.pluginSelections ?? preferences.pipelineEditorPluginSelections,
     );
     const persistedDispatchMetadata = await readPersistedChatDispatchMetadata(

@@ -5,10 +5,16 @@ import {
   matchesRecordedRepositoryIdentity,
 } from '@canopy/core-runtime/node/w5/recorded-directory-identity';
 import { hostOperatingSystem } from '@canopy/core-platform/host-platform';
+import { archivedGitStateVersion } from '@canopy/desktop-shared/lib/archived-container-contracts';
 import {
-  archivedGitStateVersion,
-  isArchivedGitSnapshotRef,
-} from '@canopy/desktop-shared/lib/archived-container-contracts';
+  ARCHIVE_REF_NAMESPACE,
+  GIT_OBJECT_ID_RE,
+  assertArchivedGitStateManifestIdentity,
+  buildArchivedContainerSnapshotRef,
+  isArchivedContainerSnapshotRef,
+  isGitRepositoryState,
+  validateRepoId,
+} from '@canopy/desktop-shared/node/archive/archived-container-manifest-reader';
 import {
   archiveRecoveryRepositoryIdentity,
   isArchiveRecoveryRefHeld,
@@ -120,6 +126,11 @@ import {
   type CapturedWorktreeKeys,
 } from '@canopy/core-runtime/node/w5/worktree-storage-keys';
 export { renameArchiveQuarantine } from './archive-quarantine';
+export {
+  assertArchivedGitStateManifestIdentity,
+  buildArchivedContainerSnapshotRef,
+  isArchivedContainerSnapshotRef,
+} from '@canopy/desktop-shared/node/archive/archived-container-manifest-reader';
 import {
   assertGitMetadataSelfContained,
   classifyUnmanagedWorktreeRepository,
@@ -136,7 +147,6 @@ import {
 const execFileAsync = promisify(execFile);
 const GIT_TIMEOUT_MS = 30_000;
 const GIT_MAX_BUFFER = 8 * 1024 * 1024;
-const GIT_OBJECT_ID_RE = /^[0-9a-f]{40,64}$/;
 
 async function captureArchivedWorktreeKeys(
   workspaceId: string,
@@ -176,7 +186,6 @@ async function captureArchivedWorktreeKeys(
         checkoutName: containerId,
       };
 }
-const ARCHIVE_REF_NAMESPACE = 'refs/app/archived-containers';
 const CAPTURE_CONCURRENCY = 2;
 const PULL_REQUEST_CAPTURE_TIMEOUT_MS = 5_000;
 const ARCHIVE_CACHE_MAX_ENTRIES = 4;
@@ -389,38 +398,6 @@ function isIsoDate(value: unknown): value is string {
     typeof value === 'string' &&
     Number.isFinite(Date.parse(value)) &&
     new Date(value).toISOString() === value
-  );
-}
-
-function isGitRepositoryState(
-  value: unknown,
-): value is ArchivedGitRepositoryState {
-  return (
-    isRecord(value) &&
-    typeof value.repoId === 'string' &&
-    value.repoId.length > 0 &&
-    typeof value.repoName === 'string' &&
-    value.repoName.length > 0 &&
-    typeof value.relativePath === 'string' &&
-    typeof value.referenceRepoPath === 'string' &&
-    isAbsolute(value.referenceRepoPath) &&
-    (value.branchName === undefined ||
-      (typeof value.branchName === 'string' && value.branchName.length > 0)) &&
-    (value.comparisonBaseBranch === undefined ||
-      (typeof value.comparisonBaseBranch === 'string' &&
-        value.comparisonBaseBranch.length > 0)) &&
-    (value.baseBranchCommit === undefined ||
-      (typeof value.comparisonBaseBranch === 'string' &&
-        typeof value.baseBranchCommit === 'string' &&
-        GIT_OBJECT_ID_RE.test(value.baseBranchCommit))) &&
-    GIT_OBJECT_ID_RE.test(String(value.comparisonBaseCommit)) &&
-    GIT_OBJECT_ID_RE.test(String(value.headCommit)) &&
-    GIT_OBJECT_ID_RE.test(String(value.indexSnapshotCommit)) &&
-    GIT_OBJECT_ID_RE.test(String(value.worktreeSnapshotCommit)) &&
-    typeof value.snapshotRef === 'string' &&
-    value.snapshotRef.length > 0 &&
-    (value.attributePolicy === undefined ||
-      value.attributePolicy === 'ignore-in-tree-attributes')
   );
 }
 
@@ -743,46 +720,6 @@ async function persistStagedDescriptor(
       version: archivedGitStateVersion(descriptor.repositories),
     },
   );
-}
-
-function validateRepoId(repoId: string): void {
-  if (
-    repoId !== SINGLE_REPO_USAGE_REPO_ID &&
-    repoId !== WORKSPACE_ROOT_REPO_ID
-  ) {
-    validateId(repoId, 'repoId');
-  }
-}
-
-export function buildArchivedContainerSnapshotRef(
-  workspaceId: string,
-  containerId: string,
-  repoId: string,
-  generation?: string,
-): string {
-  validateId(workspaceId, 'workspaceId');
-  validateId(containerId, 'containerId');
-  validateRepoId(repoId);
-  if (
-    generation !== undefined &&
-    !/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(
-      generation,
-    )
-  )
-    throw new Error('Invalid archive capture generation.');
-  // Underscores reserve this component outside the repository-ID charset.
-  return `${ARCHIVE_REF_NAMESPACE}/${workspaceId}/${containerId}/${generation === undefined ? '' : `__generations__/${generation}/`}${repoId}`;
-}
-
-export function isArchivedContainerSnapshotRef(
-  workspaceId: string,
-  containerId: string,
-  repoId: string,
-  ref: string,
-): boolean {
-  // Retain the host's ID validation before applying the portable disk contract.
-  buildArchivedContainerSnapshotRef(workspaceId, containerId, repoId);
-  return isArchivedGitSnapshotRef(workspaceId, containerId, repoId, ref);
 }
 
 /**
@@ -1206,52 +1143,6 @@ export async function assertArchivedGitStateMatchesWorkspace(args: {
     definitions,
     allowAdditionalDefinitions: args.workspaceType === 'multi-repo',
   });
-}
-
-export function assertArchivedGitStateManifestIdentity(args: {
-  workspaceId: string;
-  containerId: string;
-  workspaceType: 'single-repo' | 'multi-repo';
-  gitState: ArchivedGitState;
-  allowEmptyRepositories?: boolean;
-}): void {
-  if (
-    (args.gitState.version !== 1 && args.gitState.version !== 2) ||
-    args.gitState.diffFormatVersion !== 1 ||
-    (args.gitState.repositories.length === 0 && !args.allowEmptyRepositories)
-  ) {
-    throw new Error('Invalid archived Git state version.');
-  }
-  const seen = new Set<string>();
-  for (const repository of args.gitState.repositories) {
-    if (!isGitRepositoryState(repository) || seen.has(repository.repoId)) {
-      throw new Error('Invalid archived Git repository state.');
-    }
-    seen.add(repository.repoId);
-    const expectedRelativePath =
-      repository.repoId === SINGLE_REPO_USAGE_REPO_ID ||
-      repository.repoId === WORKSPACE_ROOT_REPO_ID
-        ? '.'
-        : `repos/${repository.repoId}`;
-    if (
-      repository.relativePath !== expectedRelativePath ||
-      !isArchivedContainerSnapshotRef(
-        args.workspaceId,
-        args.containerId,
-        repository.repoId,
-        repository.snapshotRef,
-      )
-    ) {
-      throw new Error('Invalid archived Git repository identity.');
-    }
-  }
-  if (
-    args.workspaceType === 'single-repo' &&
-    (args.gitState.repositories.length !== 1 ||
-      args.gitState.repositories[0]?.repoId !== SINGLE_REPO_USAGE_REPO_ID)
-  ) {
-    throw new Error('Invalid single-repository archived Git state.');
-  }
 }
 
 /** Capture one bounded, immutable pull-request result per Git repository. */

@@ -89,9 +89,10 @@ import {
   type DesktopMcpSaveReceipt,
 } from '@/lib/desktopMcpSignIn';
 import { useSettledSetUpHarnesses } from '@/hooks/useSetUpHarnesses';
-import { toAppError } from '@canopy/protocol/app-errors';
+import { toAppError, type AppError } from '@canopy/protocol/app-errors';
 import { useCustomizeDiscoveryEnabled } from '@canopy/ui-app/customize-discovery';
 import { pointRefsAt } from '@/lib/mcpServerRefs';
+import { presentMcpRewriteFailure } from '@/lib/mcpRewriteFailure';
 import { stableStringify } from '@canopy/desktop-shared/lib/stable-hash';
 import {
   matchesStockCuratedServer,
@@ -529,6 +530,7 @@ function AppMcpConnectionDetail({
   const [refreshError, setRefreshError] = useState('');
   const [guidance, setGuidance] = useState<string>();
   const [moveNotice, setMoveNotice] = useState<string>();
+  const [moveFailure, setMoveFailure] = useState<AppError>();
   const statusGeneration = useRef(0);
   const { account } = useCanopyCloudAccountState();
   const catalogSessionKey = entry
@@ -673,6 +675,7 @@ function AppMcpConnectionDetail({
     setRefreshError('');
     setGuidance(undefined);
     setMoveNotice(undefined);
+    setMoveFailure(undefined);
     accountActions.clearError();
     oauth.clearError();
     managementErrorClearer.current?.();
@@ -981,9 +984,14 @@ function AppMcpConnectionDetail({
           { serverId: connection.serverKey, configId: connection.configId },
           { serverId: replaced.serverId, fingerprint: replaced.fingerprint },
         ));
-      } catch {
+      } catch (cause) {
         replacedServerIds.current.delete(replaced.serverId);
-        if (mounted.current) setError(REPLACE_DEVICE_FAILED);
+        if (!mounted.current) return;
+        await presentMcpRewriteFailure(cause, {
+          showTyped: setMoveFailure,
+          showUntyped: (): void => setError(REPLACE_DEVICE_FAILED),
+          reload: onServersChanged,
+        });
         return;
       }
       if (retired !== 'removed') {
@@ -1764,6 +1772,12 @@ function AppMcpConnectionDetail({
                     {moveNotice}
                   </p>
                 )}
+                <ErrorBanner
+                  className=""
+                  errorSource="mcp-browse-detail-move"
+                  error={moveFailure}
+                  testId="mcp-browse-detail-move-failure"
+                />
                 {cloudLeftover && (
                   <div
                     className="flex flex-wrap items-center gap-2"

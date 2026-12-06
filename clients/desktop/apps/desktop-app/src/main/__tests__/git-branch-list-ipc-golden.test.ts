@@ -4052,3 +4052,121 @@ describe('paired controllers never reach the daemon Git route (CAN-4729)', () =>
     },
   );
 });
+
+test('CAN-6803 desktop fact dispatcher matches the retained publication read', async () => {
+  registerHandlers();
+  if (!runtime) throw new Error('Desktop runtime missing');
+  const caller: CanopyCallerDescriptor = {
+    ...desktopCaller,
+    grants: [...desktopCaller.grants, 'worker.git.read'],
+  };
+  const path = worktreeDir(OFFLINE_WS, WORKTREE);
+  await expect(
+    runtime.query(
+      'worker.git.branch.publication.get',
+      { scope: { workspaceId: OFFLINE_WS, worktreeId: WORKTREE } },
+      { caller },
+    ),
+  ).resolves.toEqual({
+    published: await gitHelpers.readBranchPublication(path),
+  });
+  const head = git(path, ['rev-parse', 'HEAD']);
+  const base = git(path, ['merge-base', 'HEAD', head]);
+  await expect(
+    runtime.query(
+      'worker.git.mergeBase.get',
+      {
+        scope: { workspaceId: OFFLINE_WS, worktreeId: WORKTREE },
+        candidates: ['refs/heads/missing-review-base', head],
+      },
+      { caller },
+    ),
+  ).resolves.toEqual({ selectedRef: head, mergeBaseSha: base });
+});
+
+test('CAN-6803 desktop merge base keeps a selected ref with an unborn HEAD', async () => {
+  registerHandlers();
+  if (!runtime) throw new Error('Desktop runtime missing');
+  const path = worktreeDir(OFFLINE_WS, WORKTREE);
+  const head = git(path, ['symbolic-ref', 'HEAD']);
+  try {
+    git(path, ['symbolic-ref', 'HEAD', 'refs/heads/review-unborn']);
+    await expect(
+      runtime.query(
+        'worker.git.mergeBase.get',
+        {
+          scope: { workspaceId: OFFLINE_WS, worktreeId: WORKTREE },
+          candidates: [head],
+        },
+        {
+          caller: {
+            ...desktopCaller,
+            grants: [...desktopCaller.grants, 'worker.git.read'],
+          },
+        },
+      ),
+    ).resolves.toEqual({ selectedRef: head, mergeBaseSha: null });
+  } finally {
+    git(path, ['symbolic-ref', 'HEAD', head]);
+  }
+});
+
+test('CAN-6803 desktop publication reads an unborn branch from its origin ref', async () => {
+  registerHandlers();
+  if (!runtime) throw new Error('Desktop runtime missing');
+  const caller: CanopyCallerDescriptor = {
+    ...desktopCaller,
+    grants: [...desktopCaller.grants, 'worker.git.read'],
+  };
+  const path = worktreeDir(OFFLINE_WS, WORKTREE);
+  const head = git(path, ['symbolic-ref', 'HEAD']);
+  const commitSha = git(path, ['rev-parse', 'HEAD']);
+  const remote = 'refs/remotes/origin/review-unborn-publication';
+  const scope = { workspaceId: OFFLINE_WS, worktreeId: WORKTREE };
+  try {
+    git(path, ['symbolic-ref', 'HEAD', 'refs/heads/review-unborn-publication']);
+    await expect(
+      runtime.query('worker.git.branch.publication.get', { scope }, { caller }),
+    ).resolves.toEqual({ published: false });
+    git(path, ['update-ref', remote, commitSha]);
+    await expect(
+      runtime.query('worker.git.branch.publication.get', { scope }, { caller }),
+    ).resolves.toEqual({ published: true });
+  } finally {
+    git(path, ['symbolic-ref', 'HEAD', head]);
+    git(path, ['update-ref', '-d', remote]);
+  }
+});
+
+test('CAN-6803 desktop facts read a plain member folder inside the worktree checkout, as the diff reads do', async () => {
+  registerHandlers();
+  if (!runtime) throw new Error('Desktop runtime missing');
+  const caller: CanopyCallerDescriptor = {
+    ...desktopCaller,
+    grants: [...desktopCaller.grants, 'worker.git.read'],
+  };
+  const home = worktreeDir(MULTI_WS, WORKTREE);
+  const member = join(home, 'repos', 'plain-member');
+  mkdirSync(member, { recursive: true });
+  try {
+    await expect(
+      runtime.query(
+        'worker.git.mergeBase.get',
+        {
+          scope: {
+            workspaceId: MULTI_WS,
+            worktreeId: WORKTREE,
+            repoId: 'plain-member',
+          },
+          candidates: [`refs/heads/${WORKTREE}`],
+        },
+        { caller },
+      ),
+    ).resolves.toEqual({
+      selectedRef: `refs/heads/${WORKTREE}`,
+      mergeBaseSha: git(home, ['rev-parse', 'HEAD']),
+    });
+  } finally {
+    rmSync(member, { recursive: true, force: true });
+  }
+});

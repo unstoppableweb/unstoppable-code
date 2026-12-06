@@ -10,16 +10,9 @@ import {
 
 export const MESSAGING_APPS_TITLE = 'Messaging apps';
 
-/** The section's headings: one list alone is just the section's name. */
-export function messagingAppsListTitle(
-  list: 'connected' | 'not_connected',
-  both: boolean,
-): string {
-  if (!both && list === 'not_connected') return MESSAGING_APPS_TITLE;
-  return list === 'connected'
-    ? `${MESSAGING_APPS_TITLE} · Connected`
-    : `${MESSAGING_APPS_TITLE} · Not connected`;
-}
+/** The section's two lists, under its one heading (forms.md). */
+export const MESSAGING_CONNECTED_LIST_TITLE = 'Connected';
+export const MESSAGING_AVAILABLE_LIST_TITLE = 'Available';
 
 export const MESSAGING_PAUSE_LABEL = 'Pause';
 export const MESSAGING_RESUME_LABEL = 'Resume';

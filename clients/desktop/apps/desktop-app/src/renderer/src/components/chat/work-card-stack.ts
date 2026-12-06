@@ -127,6 +127,21 @@ export function workCardStackRow(
 }
 
 /**
+ * Whether a message row draws nothing on screen: the renderer's own check
+ * (`rowRendersNothing`). A prompt's bubble, a Bot's silent note and a
+ * visual-only row always draw. Agent-sent runs skip such a row in a turn's
+ * body and between standalone items alike (`agentSentDrawnRows`), so a
+ * blank row never splits a run that looks unbroken.
+ */
+export function rowDrawsNothing(
+  message: DisplayMessage,
+  visualOnly = false,
+): boolean {
+  const row = workCardStackRow(message, visualOnly);
+  return row !== null && rowRendersNothing(row.blocks);
+}
+
+/**
  * A standalone transcript item's row. Its wrapper mounts, and takes a gap in
  * the transcript, even when its message renders nothing, so such an item
  * ends a stack instead of being skipped.

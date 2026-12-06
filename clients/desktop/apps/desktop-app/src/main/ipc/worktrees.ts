@@ -80,6 +80,7 @@ import { resolveWorktreeCreationSelection } from '../lib/worktree-creation-selec
 import { mapWithConcurrency } from '../lib/concurrency';
 import { startProjectWorktreePostCreateSetup } from '../lib/project-worktree-runtime';
 import { sendToWindow } from '../lib/window-send';
+import { refreshBranchOnConfirmedBranchRefusal } from '../lib/worktree-branch-watcher';
 import {
   renameWorktreeBranch,
   WorktreeBranchRenameRefusedError,
@@ -421,42 +422,47 @@ export function registerWorktreeHandlers(
         dispatcher: runtime.dispatcher,
         caller: runtime.resolveCaller(event),
       });
-      const response = await withTypedArchiveRefusal(
-        {
-          typedRefusal: request.typedRefusal,
-          intent: worktreeRemovalIntent(request.lockAfterArchive),
-          expectedCreatedAt: request.expectedCreatedAt,
-          workspaceId: request.projectId,
-          worktreeId: request.worktreeId,
-        },
+      const response = await refreshBranchOnConfirmedBranchRefusal(
+        { projectId: request.projectId, worktreeId: request.worktreeId },
+        getWindow,
         () =>
-          lifecycle.archiveWorktree(
+          withTypedArchiveRefusal(
             {
+              typedRefusal: request.typedRefusal,
+              intent: worktreeRemovalIntent(request.lockAfterArchive),
+              expectedCreatedAt: request.expectedCreatedAt,
               workspaceId: request.projectId,
               worktreeId: request.worktreeId,
-              lockAfterArchive: request.lockAfterArchive,
-              deleteWithoutRetentionIfMissing:
-                request.deleteWithoutRetentionIfMissing,
             },
             () =>
-              archiveWorktree(
+              lifecycle.archiveWorktree(
                 {
                   workspaceId: request.projectId,
                   worktreeId: request.worktreeId,
-                  source: 'single_repo',
-                  expectedKind: 'single-repo',
-                  expectedCreatedAt: request.expectedCreatedAt,
-                  expectedBranchName: request.expectedBranchName,
-                  deleteBranch: request.deleteBranch,
                   lockAfterArchive: request.lockAfterArchive,
                   deleteWithoutRetentionIfMissing:
                     request.deleteWithoutRetentionIfMissing,
-                  remainingWorktreeOrder: request.remainingWorktreeOrder,
-                  expectedRemainingWorktreeOrder:
-                    request.expectedRemainingWorktreeOrder,
-                  repoPath: request.repoPath,
                 },
-                { telemetryParent: 'inherit' },
+                () =>
+                  archiveWorktree(
+                    {
+                      workspaceId: request.projectId,
+                      worktreeId: request.worktreeId,
+                      source: 'single_repo',
+                      expectedKind: 'single-repo',
+                      expectedCreatedAt: request.expectedCreatedAt,
+                      expectedBranchName: request.expectedBranchName,
+                      deleteBranch: request.deleteBranch,
+                      lockAfterArchive: request.lockAfterArchive,
+                      deleteWithoutRetentionIfMissing:
+                        request.deleteWithoutRetentionIfMissing,
+                      remainingWorktreeOrder: request.remainingWorktreeOrder,
+                      expectedRemainingWorktreeOrder:
+                        request.expectedRemainingWorktreeOrder,
+                      repoPath: request.repoPath,
+                    },
+                    { telemetryParent: 'inherit' },
+                  ),
               ),
           ),
       );

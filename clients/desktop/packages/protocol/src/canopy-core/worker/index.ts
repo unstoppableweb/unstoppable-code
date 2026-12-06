@@ -33,3 +33,4 @@ export * from './git-repository-creation';
 export * from './git-worktree-writes';
 export * from './artifact';
 export * from './shared-artifact';
+export * from './git-facts';

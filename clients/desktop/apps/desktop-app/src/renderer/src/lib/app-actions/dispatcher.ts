@@ -154,7 +154,10 @@ import {
   type AppAdvisorJson,
 } from './types';
 import type { RemoteControlState } from '@canopy/desktop-shared/types/remote-control';
-import { useAppAdvisorStore } from '@/stores/appAdvisorStore';
+import {
+  closeDockedAppAdvisorForBack,
+  useAppAdvisorStore,
+} from '@/stores/appAdvisorStore';
 import {
   CLAUDE_MAX_TURNS_MIN,
   CLAUDE_MAX_TURNS_MAX,
@@ -10264,6 +10267,36 @@ async function routeAction(
     }
     case 'navigation.go_back':
     case 'navigation.go_forward': {
+      // CAN-9059: Back on the docked Orchestrator page closes it, and reports
+      // success only when main says this request closed it.
+      const dockClose =
+        action.type === 'navigation.go_back'
+          ? closeDockedAppAdvisorForBack()
+          : null;
+      if (dockClose !== null) {
+        const closed = await dockClose;
+        // No history write marks the envelope stale for a dock close, so
+        // re-read it before the response captures it.
+        useCurrentUiStateStore.getState().recomputeEnvelope();
+        // The store applied main's reply before `dockClose` settled. If the
+        // page was already hidden, this Back steps history below instead.
+        if (!closed && useAppAdvisorStore.getState().open) {
+          return {
+            ok: false,
+            error: {
+              code: 'execution_failed',
+              message:
+                'The Orchestrator page was no longer docked, so Back changed nothing.',
+            },
+          };
+        }
+        if (closed) {
+          return {
+            ok: true,
+            result: { page: useNavigationStore.getState().activePage },
+          };
+        }
+      }
       const history = useNavigationHistoryStore.getState();
       const moved =
         action.type === 'navigation.go_back'

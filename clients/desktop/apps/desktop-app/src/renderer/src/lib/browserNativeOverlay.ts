@@ -43,7 +43,8 @@ const BROWSER_NATIVE_VIEW_OVERLAY_MARKER_SELECTOR = `[${BROWSER_NATIVE_VIEW_OVER
 
 /**
  * Marks an area where a native Browser view can be shown (`"true"`). The
- * notification corner's overlay layer only lifts toasts above such an area.
+ * notification corner's overlay layer lifts toasts above such an area, and
+ * above a docked Orchestrator page ({@link ABOVE_BROWSER_NATIVE_PAGE_ATTRIBUTE}).
  */
 export const BROWSER_NATIVE_VIEW_AVAILABLE_ATTRIBUTE =
   'data-browser-native-view-available';
@@ -54,11 +55,18 @@ export const BROWSER_NATIVE_VIEW_AVAILABLE_ATTRIBUTE =
  * mirror treats it as a page: it draws marked elements (tooltips) over it,
  * and, while the area's owner publishes it covered and not yet frozen
  * ({@link publishNativePageAreaState}), the overlays covering it too, so
- * nothing is cut off at its edge. The notification corner does not lift its
- * toasts over it.
+ * nothing is cut off at its edge. The notification corner lifts its toasts
+ * over it, as over a Browser page, so a toast never freezes the page.
  */
 export const ABOVE_BROWSER_NATIVE_PAGE_ATTRIBUTE =
   'data-above-browser-native-page';
+
+/**
+ * Every native page area drawn over this page: Browser pages and the docked
+ * Orchestrator page. The above-browser mirror and the notification corner's
+ * overlay layer both lift over these.
+ */
+export const NATIVE_PAGE_AREA_SELECTOR = `[${BROWSER_NATIVE_VIEW_AVAILABLE_ATTRIBUTE}="true"], [${ABOVE_BROWSER_NATIVE_PAGE_ATTRIBUTE}="true"]`;
 
 /**
  * `"true"` on a Browser page area while an overlay covers it. Set by the

@@ -125,11 +125,12 @@ export interface VoiceFeaturesClient {
     snapshot(): ReadAloudSnapshot;
     subscribe(listener: () => void): Unsubscribe;
     /**
-     * Reads `text` (a reply's Markdown) aloud under `key`, stopping any
-     * other reply first; or stops `key` when it is getting ready or
+     * Reads `text` (a reply's Markdown, or several messages' Markdown read
+     * one after another, each parsed on its own) aloud under `key`, stopping
+     * any other reply first; or stops `key` when it is getting ready or
      * playing. A first read downloads the voices, reporting progress.
      */
-    toggle(key: string, text: string): void;
+    toggle(key: string, text: string | readonly string[]): void;
   };
   /**
    * Voice mode in the chat composers (CAN-8468). One session runs at a

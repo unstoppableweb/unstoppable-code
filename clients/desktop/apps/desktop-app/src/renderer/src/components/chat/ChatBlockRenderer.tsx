@@ -964,11 +964,16 @@ const ClaudeModsSkippedBlockView = memo(function ClaudeModsSkippedBlockView({
       openClaudeModPluginDetails(details),
     [],
   );
+  // Another computer's chat: its Mods are that computer's (CAN-8572).
+  const fileTarget = useContext(ChatMarkdownFileTargetContext);
+  const paired =
+    fileTarget !== null && isPairedComputerId(fileTarget.projectId);
   return (
     <ClaudeModsSkippedNoticeView
       mods={block.mods}
       {...(context !== undefined ? { context } : {})}
       onOpenDetails={onOpenDetails}
+      readOnly={paired}
     />
   );
 });

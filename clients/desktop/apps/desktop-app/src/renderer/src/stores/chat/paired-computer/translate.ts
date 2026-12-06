@@ -15,6 +15,8 @@ import type { ChatPlanReviewApproval } from '@canopy/protocol/canopy-core';
 import type { CodexSpeed } from '@canopy/protocol/automations';
 import type { ThinkingLevel } from '@canopy/protocol/thinking';
 import { readAntigravityVerification } from '@canopy/protocol/session-recovery';
+import { approvalSafetyDeniedInfoSchema } from '@canopy/protocol/approvals';
+import { isClaudeModsSkippedBlock } from '@canopy/agent-transcript';
 import { isWorkflowLaunchReceipt } from '@canopy/desktop-shared/lib/workflow-receipt';
 import {
   isHostOnlyInputRequest,
@@ -316,6 +318,141 @@ function makeUnsupportedPairedBlock(): PersistedMessageBlock {
   };
 }
 
+/** `{ [key]: value }`, or nothing when the value is absent. */
+function optional<K extends string, V>(
+  key: K,
+  value: V | undefined,
+): Partial<Record<K, V>> {
+  const out: Partial<Record<K, V>> = {};
+  if (value !== undefined) out[key] = value;
+  return out;
+}
+
+/** A field's type, or the only values it may hold. */
+type FieldType =
+  | readonly string[]
+  | 'string'
+  | 'number'
+  | 'boolean'
+  | 'string?'
+  | 'number?'
+  | 'boolean?';
+
+/** Whether each named field has its type; a `?` type may be absent. */
+function hasFieldTypes(
+  value: object,
+  fields: Readonly<Record<string, FieldType>>,
+): boolean {
+  return Object.entries(fields).every(([key, type]) => {
+    const field: unknown = Reflect.get(value, key);
+    if (typeof type !== 'string')
+      return type.some((allowed) => allowed === field);
+    return (
+      (type.endsWith('?') && field === undefined) ||
+      typeof field === type.replace('?', '')
+    );
+  });
+}
+
+/** A list of records, each with its fields' types, as a block's rows must be. */
+function isRowList(
+  value: unknown,
+  fields: Readonly<Record<string, FieldType>> = {},
+): boolean {
+  return (
+    Array.isArray(value) &&
+    value.every((row) => isPlainRecord(row) && hasFieldTypes(row, fields))
+  );
+}
+
+/**
+ * The fields each display-only kind reads, with their types (CAN-8572): a
+ * block from that computer whose fields don't match stays a placeholder.
+ */
+const PAIRED_DISPLAY_BLOCK_FIELDS: Readonly<
+  Partial<Record<string, Readonly<Record<string, FieldType>>>>
+> = {
+  hook_info: { triggerName: 'string', timestamp: 'number' },
+  automation_info: { activityName: 'string?', timestamp: 'number' },
+  pending_setup_info: { timestamp: 'number' },
+  claude_terminal_sync_warning: { message: 'string?', timestamp: 'number' },
+  account_proxy_switch: {
+    account: 'string',
+    previousAccount: 'string?',
+    previousAtLimit: 'boolean?',
+    provider: 'string?',
+    sourceEventId: 'string?',
+    timestamp: 'number',
+  },
+  rebase_resolution_info: {
+    kind: ['rebase_conflict', 'stash_pop_conflict'],
+    repoName: 'string',
+    branchName: 'string',
+    timestamp: 'number',
+  },
+  builtin_gh_chat_info: {
+    kind: [
+      'merge_conflict',
+      'review_comment_triage',
+      'ci_check_fix',
+      'merge_queue',
+    ],
+    repoName: 'string?',
+    branchName: 'string?',
+    timestamp: 'number',
+  },
+  revert_info: {
+    revertedFromMessageId: 'string',
+    revertedFromTimestamp: 'number',
+    totalInsertions: 'number',
+    totalDeletions: 'number',
+    timestamp: 'number',
+  },
+  voice_turn: { speaker: 'string', text: 'string', timestamp: 'number' },
+  compaction_info: {
+    provider: 'string',
+    interfaceMode: ['canopy', 'claude-code', 'auto'],
+    reason: 'string?',
+    summary: 'string?',
+    sourceEventId: 'string?',
+    timestamp: 'number',
+  },
+  codex_agent_call: {
+    agentBlockId: 'string',
+    callId: 'string',
+    tool: 'string',
+    status: 'string',
+    senderThreadId: 'string',
+    prompt: 'string',
+    model: 'string?',
+    reasoningEffort: 'string?',
+  },
+};
+
+/** A record whose every entry is a record that passes `check`. */
+function isRecordOfRecords(
+  value: unknown,
+  check: (entry: Record<string, unknown>) => boolean = () => true,
+): boolean {
+  return (
+    isPlainRecord(value) &&
+    Object.values(value).every((entry) => isPlainRecord(entry) && check(entry))
+  );
+}
+
+/** A record with each value mapped. */
+function mapValues<V, W>(
+  record: Record<string, V>,
+  map: (value: V) => W,
+): Record<string, W> {
+  return Object.fromEntries(
+    Object.entries(record).map(([key, value]) => [key, map(value)]),
+  );
+}
+
+const isOptionalString = (value: unknown): boolean =>
+  value === undefined || typeof value === 'string';
+
 function sanitizePairedApprovalMode(
   mode: unknown,
 ): 'ask' | 'auto' | 'full-access' | undefined {
@@ -333,6 +470,18 @@ function sanitizePairedBlock(
   deviceId: string,
   block: PersistedMessageBlock,
 ): PersistedMessageBlock {
+  // A string type naming one of the table's own kinds, never an inherited
+  // key such as `__proto__`.
+  const type: unknown = block.type;
+  if (typeof type !== 'string') return makeUnsupportedPairedBlock();
+  const fields = Object.prototype.hasOwnProperty.call(
+    PAIRED_DISPLAY_BLOCK_FIELDS,
+    block.type,
+  )
+    ? PAIRED_DISPLAY_BLOCK_FIELDS[block.type]
+    : undefined;
+  if (fields !== undefined && !hasFieldTypes(block, fields))
+    return makeUnsupportedPairedBlock();
   switch (block.type) {
     case 'image':
       return {
@@ -484,6 +633,225 @@ function sanitizePairedBlock(
           : [],
       };
     }
+    // Display-only markers, rebuilt from their fields (CAN-8572). Host paths
+    // (a reference's absolutePath, a compaction's transcriptPath, a revert's
+    // tree refs and summary path) stay on that computer, session ids are
+    // scoped to it, and a block whose nested rows aren't records stays a
+    // placeholder.
+    case 'hook_info':
+      return {
+        type: 'hook_info',
+        triggerName: block.triggerName,
+        timestamp: block.timestamp,
+      };
+    case 'automation_info':
+      return {
+        type: 'automation_info',
+        timestamp: block.timestamp,
+        ...optional('activityName', block.activityName),
+      };
+    case 'pending_setup_info':
+      return { type: 'pending_setup_info', timestamp: block.timestamp };
+    case 'claude_terminal_sync_warning':
+      return {
+        type: 'claude_terminal_sync_warning',
+        timestamp: block.timestamp,
+        ...optional('message', block.message),
+      };
+    case 'account_proxy_switch':
+      return {
+        type: 'account_proxy_switch',
+        timestamp: block.timestamp,
+        account: block.account,
+        ...optional('previousAccount', block.previousAccount),
+        ...optional('previousAtLimit', block.previousAtLimit),
+        ...optional('provider', block.provider),
+        ...optional('sourceEventId', block.sourceEventId),
+      };
+    case 'rebase_resolution_info':
+      return {
+        type: 'rebase_resolution_info',
+        kind: block.kind,
+        repoName: block.repoName,
+        branchName: block.branchName,
+        timestamp: block.timestamp,
+      };
+    case 'builtin_gh_chat_info':
+      return {
+        type: 'builtin_gh_chat_info',
+        kind: block.kind,
+        timestamp: block.timestamp,
+        ...optional('repoName', block.repoName),
+        ...optional('branchName', block.branchName),
+      };
+    case 'revert_info':
+      if (
+        !isRowList(block.files, {
+          path: 'string',
+          status: 'string',
+          insertions: 'number',
+          deletions: 'number',
+        })
+      )
+        return makeUnsupportedPairedBlock();
+      return {
+        type: 'revert_info',
+        timestamp: block.timestamp,
+        revertedFromMessageId: block.revertedFromMessageId,
+        revertedFromTimestamp: block.revertedFromTimestamp,
+        files: block.files.map(({ path, status, insertions, deletions }) => ({
+          path,
+          status,
+          insertions,
+          deletions,
+        })),
+        totalInsertions: block.totalInsertions,
+        totalDeletions: block.totalDeletions,
+      };
+    case 'claude_mods_skipped':
+      // Plugin ids and skip reasons as that computer's own transcript checks them.
+      if (!isClaudeModsSkippedBlock(block)) return makeUnsupportedPairedBlock();
+      return {
+        type: 'claude_mods_skipped',
+        timestamp: block.timestamp,
+        mods: block.mods.map(({ pluginId, reason }) => ({ pluginId, reason })),
+        ...optional('sourceEventId', block.sourceEventId),
+      };
+    case 'approval_safety_denied_info': {
+      const parsed = approvalSafetyDeniedInfoSchema.safeParse(block);
+      return parsed.success ? parsed.data : makeUnsupportedPairedBlock();
+    }
+    // Renders nothing; the activation record stays on that computer.
+    case 'mcp_activation':
+      return { type: 'mcp_activation', record: null };
+    case 'file_references':
+      if (
+        !isRowList(block.references, {
+          displayPath: 'string',
+          repoName: 'string?',
+          kind: 'string?',
+          textStart: 'number?',
+        })
+      )
+        return makeUnsupportedPairedBlock();
+      return {
+        type: 'file_references',
+        references: block.references.map((reference) => ({
+          // A path from that computer's disk reads as its last name.
+          displayPath: /^([\\/]|[A-Za-z]:)/.test(reference.displayPath)
+            ? (reference.displayPath.split(/[\\/]/).pop() ?? '')
+            : reference.displayPath,
+          absolutePath: '',
+          ...optional('repoName', reference.repoName),
+          ...optional('kind', reference.kind),
+          ...optional('textStart', reference.textStart),
+        })),
+      };
+    case 'voice_turn': {
+      if (block.speaker !== 'user' && block.speaker !== 'agent')
+        return makeUnsupportedPairedBlock();
+      const sessionId = scopedPairedId(deviceId, block.sessionId);
+      const handoffId = scopedPairedId(deviceId, block.handoffId);
+      if (
+        sessionId === undefined ||
+        (block.handoffId !== undefined && handoffId === undefined)
+      ) {
+        return makeUnsupportedPairedBlock();
+      }
+      return {
+        type: 'voice_turn',
+        speaker: block.speaker,
+        text: block.text,
+        timestamp: block.timestamp,
+        sessionId,
+        ...optional('handoffId', handoffId),
+      };
+    }
+    case 'compaction_info': {
+      const sessionId = scopedPairedId(deviceId, block.sessionId);
+      if (block.sessionId !== undefined && sessionId === undefined) {
+        return makeUnsupportedPairedBlock();
+      }
+      return {
+        type: 'compaction_info',
+        timestamp: block.timestamp,
+        provider: block.provider,
+        interfaceMode: block.interfaceMode,
+        ...optional('sessionId', sessionId),
+        ...optional('reason', block.reason),
+        ...optional('summary', block.summary),
+        ...optional('sourceEventId', block.sourceEventId),
+      };
+    }
+    // Thread ids stay as that computer sent them, as the same chat's
+    // messages carry them (`codexThreadId`), so the two still match.
+    case 'codex_agent_call':
+      if (
+        !Array.isArray(block.receiverThreadIds) ||
+        !block.receiverThreadIds.every((id) => typeof id === 'string') ||
+        !isRecordOfRecords(
+          block.agentsStates,
+          (state) =>
+            hasFieldTypes(state, { status: 'string' }) &&
+            (state.message === null ||
+              hasFieldTypes(state, { message: 'string?' })),
+        ) ||
+        !(
+          block.receiverAgents === undefined ||
+          isRecordOfRecords(block.receiverAgents, (agent) =>
+            ['nickname', 'role', 'agentPath', 'model', 'reasoningEffort'].every(
+              (key) => isOptionalString(agent[key]),
+            ),
+          )
+        ) ||
+        !(
+          block.receiverTimes === undefined ||
+          isRecordOfRecords(block.receiverTimes, (times) =>
+            hasFieldTypes(times, {
+              startedAt: 'number?',
+              settledAt: 'number?',
+            }),
+          )
+        )
+      ) {
+        return makeUnsupportedPairedBlock();
+      }
+      return {
+        type: 'codex_agent_call',
+        agentBlockId: block.agentBlockId,
+        callId: block.callId,
+        tool: block.tool,
+        status: block.status,
+        senderThreadId: block.senderThreadId,
+        receiverThreadIds: [...block.receiverThreadIds],
+        prompt: block.prompt,
+        ...optional('model', block.model),
+        ...optional('reasoningEffort', block.reasoningEffort),
+        // Each thread's record rebuilt from its known fields alone.
+        agentsStates: mapValues(block.agentsStates, ({ status, message }) => ({
+          status,
+          ...optional('message', message),
+        })),
+        ...optional(
+          'receiverAgents',
+          block.receiverAgents &&
+            mapValues(block.receiverAgents, (agent) => ({
+              ...optional('nickname', agent.nickname),
+              ...optional('role', agent.role),
+              ...optional('agentPath', agent.agentPath),
+              ...optional('model', agent.model),
+              ...optional('reasoningEffort', agent.reasoningEffort),
+            })),
+        ),
+        ...optional(
+          'receiverTimes',
+          block.receiverTimes &&
+            mapValues(block.receiverTimes, ({ startedAt, settledAt }) => ({
+              ...optional('startedAt', startedAt),
+              ...optional('settledAt', settledAt),
+            })),
+        ),
+      };
     default:
       return makeUnsupportedPairedBlock();
   }
@@ -1199,14 +1567,10 @@ function isPairedIdText(value: unknown): value is string {
 }
 
 /**
- * A plan id from that computer, scoped to it. One that can't carry a scope
- * (with `:` or `/`, such as an imported plan's) is left out, never kept
- * unscoped (CAN-8739).
+ * An id from that computer (a plan's or a session's), scoped to it. One that can't carry a scope (with `:` or `/`, such as an imported
+ * plan's) is left out, never kept unscoped (CAN-8739).
  */
-function scopedPairedPlanId(
-  deviceId: string,
-  value: unknown,
-): string | undefined {
+function scopedPairedId(deviceId: string, value: unknown): string | undefined {
   return isPairedIdText(value) && !/[:/]/.test(value)
     ? qualifyPairedId(deviceId, value)
     : undefined;
@@ -1233,12 +1597,9 @@ function pairedPlanFields(
   }
   // Scoped to that computer, like its other ids, so its plan never answers
   // to a local plan's request or tracked plan (CAN-8739).
-  const requestId = scopedPairedPlanId(
-    deviceId,
-    value.pendingPlanExitRequestId,
-  );
+  const requestId = scopedPairedId(deviceId, value.pendingPlanExitRequestId);
   if (requestId !== undefined) fields.pendingPlanExitRequestId = requestId;
-  const trackedPlanId = scopedPairedPlanId(deviceId, value.trackedPlanId);
+  const trackedPlanId = scopedPairedId(deviceId, value.trackedPlanId);
   if (trackedPlanId !== undefined) fields.trackedPlanId = trackedPlanId;
   const source = oneOf(PAIRED_TRACKED_PLAN_SOURCES, value.trackedPlanSource);
   if (source !== undefined) fields.trackedPlanSource = source;
@@ -1787,6 +2148,26 @@ function sanitizePairedRecordBlock(deviceId: string, value: unknown): unknown {
             )
           : [],
       };
+    }
+    // A live terminal sync's display-only markers, as a transcript's are
+    // (CAN-8572): each from its typed fields, a compaction's session scoped.
+    case 'compaction_info':
+    case 'hook_info':
+    case 'automation_info':
+    case 'pending_setup_info':
+    case 'claude_terminal_sync_warning':
+    case 'account_proxy_switch':
+    case 'rebase_resolution_info':
+    case 'builtin_gh_chat_info': {
+      const fields = PAIRED_DISPLAY_BLOCK_FIELDS[blockType] ?? {};
+      if (!hasFieldTypes(value, fields)) return makeUnsupportedPairedBlock();
+      const out = pickRecordFields(value, ['type', ...Object.keys(fields)]);
+      if (blockType !== 'compaction_info' || value.sessionId === undefined)
+        return out;
+      const sessionId = scopedPairedId(deviceId, value.sessionId);
+      return sessionId === undefined
+        ? makeUnsupportedPairedBlock()
+        : { ...out, sessionId };
     }
     default:
       return makeUnsupportedPairedBlock();

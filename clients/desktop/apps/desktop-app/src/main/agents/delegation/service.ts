@@ -121,7 +121,6 @@ import {
   DELEGATION_TRANSCRIPT_CHAT_STREAM,
 } from '@canopy/protocol/delegation';
 import {
-  IPC_CHANNELS,
   type ChatInterestRunRef,
   type ChatInternalRow,
   type ChatStateChangedEvent,
@@ -197,7 +196,6 @@ import { getWorktreeDataDir } from '../../lib/paths';
 import { guardBotEntry } from '../../bots/bot-entry-guard';
 import { validateId } from '../../lib/validation';
 import { logMainProcessWarn } from '../../lib/main-process-logging';
-import { sendToWindow } from '../../lib/window-send';
 import {
   windowAgentInterfacePort,
   type AgentInterfacePort,
@@ -2384,16 +2382,7 @@ class ManagedDelegationChatRoot {
       mutationId: `managed-delegation:${transcript.delegationId}:${String(transcript.runGeneration)}:${String(transcript.sequence)}:${randomUUID()}`,
     });
     if (outcome === 'not-applied') return false;
-    sendToWindow(
-      this.actor.interfaces.current.legacyWindow(),
-      IPC_CHANNELS.chatEvent,
-      {
-        projectId: this.target.projectId,
-        worktreeId: this.target.worktreeId,
-        chatId: this.target.chatId,
-        data,
-      },
-    );
+    this.actor.interfaces.current.publishDelegationDetached(this.target, data);
     return outcome === 'applied';
   }
 

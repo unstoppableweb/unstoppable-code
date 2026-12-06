@@ -12,6 +12,7 @@ jest.mock('@canopy/core-runtime/storage', () =>
 // Fault injection models truncated reads and failed or unanswered writes.
 import type * as FsPromises from 'node:fs/promises';
 import type * as TsxWorkerThreads from '../ledger/__tests__/fixtures/tsx-worker-threads';
+import type * as RecordClient from '../terminal/record-client';
 import { deriveWorktreeUuid } from '@canopy/core-runtime/node/w5/worktree-identity';
 
 const ENTRY_WORKTREE_ID = deriveWorktreeUuid(
@@ -76,6 +77,29 @@ jest.mock('../agents/session-manager', () => {
     subscribeGlobalPluginDefaultsRevision: subscribe,
     subscribeSteeringEligibility: subscribe,
   };
+});
+// The cleanup cases retire terminal records. Draining a retirement is
+// detached work that reaches for the daemon, whose startup claims and spawn
+// attempts write under the temporary data root after the test's shutdown and
+// race its removal (ENOTEMPTY). No daemon runs here, so give the store an
+// authority that is unavailable at once: retirements stay in the outbox, as
+// they do when the daemon cannot start.
+jest.mock('../terminal/record-client', () => {
+  const actual = jest.requireActual<typeof RecordClient>(
+    '../terminal/record-client',
+  );
+  const unavailable = (): Promise<never> =>
+    Promise.reject(new Error('No terminal record authority in this test'));
+  const daemonTerminalRecordClient: RecordClient.TerminalRecordClientPort = {
+    peekAvailable: () => false,
+    available: () => Promise.resolve(false),
+    open: unavailable,
+    historyRead: unavailable,
+    apply: unavailable,
+    retire: unavailable,
+    shutdown: unavailable,
+  };
+  return { ...actual, daemonTerminalRecordClient };
 });
 jest.mock('../pipelines/execution-runtime', () => ({}));
 jest.mock('../ledger/lifecycle', () => ({}));

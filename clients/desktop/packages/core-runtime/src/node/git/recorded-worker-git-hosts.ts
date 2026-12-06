@@ -3,6 +3,7 @@ import { selectAvailableGitBranchName } from './branch-writes';
 import { addGitWorktree } from './worktree-writes';
 import { readGitHeadState } from './head-state';
 import type { WorkerGitWorktreeWriteHost } from './worker-git-worktree-writes';
+import type { WorkerGitFactsHost } from './worker-git-facts';
 import { randomUUID } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { lstat, readdir, readFile, realpath, stat } from 'node:fs/promises';
@@ -154,6 +155,8 @@ export interface RecordedWorkerGitHosts {
   readonly executable: WorkerGitExecutableHost;
   /** Changed files only: no patch reads, so `paths` is refused (CAN-4103). */
   readonly diff: WorkerGitDiffHost<string>;
+  /** The CAN-6803 merge-base and publication facts. */
+  readonly facts: WorkerGitFactsHost<RecordedGitRepository>;
 }
 
 /** A repository a workspace record names. */
@@ -1280,21 +1283,27 @@ export function createRecordedWorkerGitHosts(
     },
   };
 
+  // desktop `resolveDiffRepository`, over the records: the worktree must be
+  // listed, and a member is a directory under its `repos/`. The checkout the
+  // read-only diff and fact reads share (CAN-6803).
+  async function readCheckoutPath(
+    scope: CanopyWorkspaceScope,
+    repoId: string,
+  ): Promise<string | null> {
+    if (scope.worktreeId === undefined)
+      throw invalid('The worktree id is invalid.');
+    const record = await readWorkspace(scope);
+    const { home } = await readWorktree(record, scope.worktreeId);
+    if (repoId === WORKSPACE_ROOT_REPO_ID) return home;
+    if (record.type !== 'multi-repo' || !safeId(repoId)) return null;
+    const path = join(home, 'repos', repoId);
+    const entry = await files.lstat(path).catch(() => null);
+    return entry?.isDirectory() === true ? path : null;
+  }
+
   const diff: WorkerGitDiffHost<string> = {
     authorityId,
-    // desktop `resolveDiffRepository`, over the records: the worktree must be
-    // listed, and a member is a directory under its `repos/`.
-    resolveRepository: async ({ scope, repoId }) => {
-      if (scope.worktreeId === undefined)
-        throw invalid('The worktree id is invalid.');
-      const record = await readWorkspace(scope);
-      const { home } = await readWorktree(record, scope.worktreeId);
-      if (repoId === WORKSPACE_ROOT_REPO_ID) return home;
-      if (record.type !== 'multi-repo' || !safeId(repoId)) return null;
-      const path = join(home, 'repos', repoId);
-      const entry = await files.lstat(path).catch(() => null);
-      return entry?.isDirectory() === true ? path : null;
-    },
+    resolveRepository: ({ scope, repoId }) => readCheckoutPath(scope, repoId),
     // Git runs with the request's forwarded environment (CAN-4729); the
     // untracked-size estimate reads the filesystem, not Git.
     reads: (path, context) => {
@@ -1379,7 +1388,34 @@ export function createRecordedWorkerGitHosts(
     stat: (absolutePath) => files.stat(absolutePath),
   });
 
+  const facts: WorkerGitFactsHost<RecordedGitRepository> = {
+    authorityId,
+    servesFacts: options.os === 'darwin' || options.os === 'linux',
+    resolveRepository: async (scope, context) => {
+      if (scope.worktreeId !== undefined) {
+        const path = await readCheckoutPath(
+          scope,
+          scope.repoId ?? WORKSPACE_ROOT_REPO_ID,
+        );
+        if (path === null) throw unresolved();
+        return { path, recorded: [path] };
+      }
+      const record = await readWorkspace(scope);
+      const configured = recordedRepositoryLocation(record, scope.repoId);
+      if (configured === null) throw unresolved();
+      const path = await referenceRoot(
+        configured,
+        record,
+        invocationOf(context),
+      );
+      return { path, recorded: [path] };
+    },
+    read: (checkout, command, context) =>
+      git.read(command, checkout.path, invocationOf(context)),
+  };
+
   return {
+    facts,
     branchList,
     branchWrite,
     worktreeWrite,

@@ -13,6 +13,7 @@ import {
   type ShortcutEventLike,
 } from '@canopy/ui-app/find';
 import { formatShortcut as formatShortcutHint } from '@canopy/ui-shared/lib/shortcuts';
+import { isTerminalTarget } from '@canopy/ui-app/terminal-core';
 
 export type CommandCategory =
   | 'navigation'
@@ -277,7 +278,27 @@ export function isEditableTarget(target: EventTarget | null): boolean {
   );
 }
 
-export { isTerminalTarget } from '@canopy/ui-app/terminal-core';
+/**
+ * True when something other than app navigation owns a Back/Forward chord
+ * (CAN-9059): a focused handler already took it (`defaultPrevented`, such as
+ * a question card stepping on Alt+Left), or the focus is a control that owns
+ * arrow keys itself (text fields and selects move the caret; a terminal has
+ * its own word motion). Both the main window and the docked Orchestrator
+ * page check this before acting on the chord. Their window listeners run in
+ * the bubble phase, so in-page handlers run first.
+ */
+export function isHistoryChordClaimed(event: {
+  readonly defaultPrevented?: boolean;
+  readonly target: EventTarget | null;
+}): boolean {
+  return (
+    event.defaultPrevented === true ||
+    isEditableTarget(event.target) ||
+    isTerminalTarget(event.target)
+  );
+}
+
+export { isTerminalTarget };
 // Shared with the web shell through the find bar's shortcut router.
 export {
   hasClosestMethod,

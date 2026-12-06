@@ -13,10 +13,8 @@ import type {
   TrackedPlanData,
 } from '@canopy/desktop-shared/types';
 import {
-  Stack,
   Disclosure,
   HeaderActionButton,
-  Markdown,
   PlanProvenance,
   PlanReviewStatusBadge,
   PlanStatusNote,
@@ -61,12 +59,11 @@ import { ActivitySection } from './ActivitySection';
 import { PlanSourceMark } from './PlanSourceMark';
 import { useWorkspaceIsReadOnly } from '@/lib/workspace-access';
 import { usePanelWorktreeSelection } from '@/lib/panels/panel-worktree-context';
-import { PlansEmptyMessage, SkippedPlansNotice } from '@canopy/ui-app/plans';
 import {
-  INLINE_PLAN_MARKDOWN_OPTIONS,
-  PLAN_MARKDOWN_OPTIONS,
-  stripPlanTitleLine,
-} from '@canopy/ui-app/plan-markdown';
+  PlanCardPreview,
+  PlansEmptyMessage,
+  SkippedPlansNotice,
+} from '@canopy/ui-app/plans';
 import {
   EyeIcon,
   EyeOffIcon,
@@ -107,7 +104,6 @@ function PlanCard({
   const shareEntryVisible = useTeamOrgShareEntryVisible(
     hasVisiblePlanShare(plan),
   );
-  const body = stripPlanTitleLine(plan.content);
   const shareState = usePlanShareButtonState(plan.share);
   const implementation = usePlanImplementationState(plan);
   const navigationExecution = usePipelineRunsStore((state) =>
@@ -168,21 +164,12 @@ function PlanCard({
 
       <div className="flex items-start gap-2 pr-6">
         <PlanSourceMark source={plan.source} className="mt-0.5 shrink-0" />
-        <Stack gap="tight" className="min-w-0 flex-1">
-          <div
-            className="truncate text-s font-semibold fg-primary"
-            id={titleId}
-          >
-            <Markdown options={INLINE_PLAN_MARKDOWN_OPTIONS}>
-              {plan.title}
-            </Markdown>
-          </div>
-          {body && (
-            <div className="prose prose-sm [--tw-prose-body:var(--fg-primary)] dark:prose-invert line-clamp-3 max-w-none text-xs leading-5 fg-secondary prose-p:my-0 prose-pre:my-0 prose-code:fg-success prose-code:before:content-none prose-code:after:content-none prose-headings:text-xs prose-headings:fg-primary/80 prose-strong:fg-primary/80 prose-li:my-0">
-              <Markdown options={PLAN_MARKDOWN_OPTIONS}>{body}</Markdown>
-            </div>
-          )}
-        </Stack>
+        <PlanCardPreview
+          title={plan.title}
+          content={plan.content}
+          titleId={titleId}
+          className="min-w-0 flex-1"
+        />
       </div>
 
       <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-2xs fg-secondary">

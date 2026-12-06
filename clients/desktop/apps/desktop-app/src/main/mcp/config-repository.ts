@@ -1,9 +1,10 @@
 import { z } from 'zod';
 import { assertMcpConfigAdmission } from './config-writer-admission';
-import { basename, dirname } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import type { InspectMcpRemovalResult } from '@canopy/protocol/mcp-removal';
 import * as fs from 'node:fs/promises';
+import { renameWithRetry } from '@canopy/desktop-shared/node/lib/rename-with-retry';
 import type {
   McpServerData,
   McpServerFile,
@@ -84,6 +85,11 @@ const legacyIndex = z.custom<McpServersIndexFile>(
 
 type Disk = Pick<typeof fs, 'writeFile' | 'mkdir' | 'unlink' | 'readdir'> & {
   readFile(path: string, encoding: 'utf8'): Promise<string>;
+  rename: (
+    source: string,
+    target: string,
+    options?: { beforeRetry?: () => void | Promise<void> },
+  ) => Promise<void>;
 };
 
 /** Observes a removal step; it must not change the step's effects or order. */
@@ -189,11 +195,15 @@ export class McpConfigRepository {
           classifyIndexDocument(await this.readIndexDocument()),
         );
         if (index?.index.servers.some((row) => row.id === id)) {
-          await validateCurrent?.();
-          this.assertAdmission();
+          const admitted = async (): Promise<void> => {
+            await validateCurrent?.();
+            this.assertAdmission();
+          };
+          await admitted();
           await this.writeText(
             this.paths.index(),
             filteredMcpRemovalIndex(index, id),
+            admitted,
           );
         }
         return true;
@@ -235,9 +245,33 @@ export class McpConfigRepository {
     return undefined;
   }
 
-  private async writeText(path: string, text: string): Promise<void> {
+  /**
+   * Replaces `path` by renaming a finished temporary file over it, so a crash
+   * leaves the previous file or the new one, never a torn one. The temporary
+   * name starts with a dot, so no reader or orphan check takes it for a server
+   * definition. `admitted` is the caller's own admission check; it runs again
+   * once the file is staged and before every retry of the rename, so a writer
+   * whose admission went stale publishes nothing.
+   */
+  private async writeText(
+    path: string,
+    text: string,
+    admitted: () => void | Promise<void>,
+  ): Promise<void> {
     await this.disk.mkdir(dirname(path), { recursive: true });
-    await this.disk.writeFile(path, text, 'utf8');
+    const temporary = join(
+      dirname(path),
+      `.${basename(path)}.${process.pid}.tmp`,
+    );
+    try {
+      await this.disk.writeFile(temporary, text, 'utf8');
+      await admitted();
+      await this.disk.rename(temporary, path, { beforeRetry: admitted });
+    } catch (error) {
+      // The write's own error is the answer; a leftover is ignored by readers.
+      await this.disk.unlink(temporary).catch((): void => undefined);
+      throw error;
+    }
   }
 
   private requireRemovalHost(): McpRemovalEvidenceHost {
@@ -345,9 +379,12 @@ export class McpConfigRepository {
       const indexText = latest.indexText;
       if (indexText !== null)
         await observe('indexUpdate', async () => {
-          await validateCurrent?.();
-          this.requireRemovalHost().assertAdmission();
-          await this.writeText(this.paths.index(), indexText);
+          const admitted = async (): Promise<void> => {
+            await validateCurrent?.();
+            this.requireRemovalHost().assertAdmission();
+          };
+          await admitted();
+          await this.writeText(this.paths.index(), indexText, admitted);
         });
     });
   }
@@ -575,10 +612,13 @@ export class McpConfigRepository {
       if (index.kind === 'valid') {
         const text = filteredMcpRemovalIndex(index.value, id);
         await evidence.assertRemoved(id, recoveryId);
-        await validateCurrent?.();
-        host.assertAdmission();
+        const admitted = async (): Promise<void> => {
+          await validateCurrent?.();
+          host.assertAdmission();
+        };
+        await admitted();
         if (index.value.index.servers.some((row) => row.id === id))
-          await this.writeText(this.paths.index(), text);
+          await this.writeText(this.paths.index(), text, admitted);
         return evidence.confirmIndex(
           id,
           recoveryId,
@@ -630,14 +670,16 @@ export class McpConfigRepository {
         id,
       );
       const indexText = serializeIndexOutput(overlayIndexEntry(index, entry));
-      if (!options.indexOnly) {
+      const admitted = async (): Promise<void> => {
         await validateCurrent?.();
         this.assertAdmission();
-        await this.writeText(this.paths.server(id), output.text);
+      };
+      if (!options.indexOnly) {
+        await admitted();
+        await this.writeText(this.paths.server(id), output.text, admitted);
       }
-      await validateCurrent?.();
-      this.assertAdmission();
-      await this.writeText(this.paths.index(), indexText);
+      await admitted();
+      await this.writeText(this.paths.index(), indexText, admitted);
       return output.file;
     });
   }
@@ -683,10 +725,12 @@ export class McpConfigRepository {
         ),
       );
       if (changed) {
-        this.assertAdmission();
+        const admitted = (): void => this.assertAdmission();
+        admitted();
         await this.writeText(
           this.paths.index(),
           serializeIndexOutput(indexEnvelope(current.raw, servers)),
+          admitted,
         );
       }
       return {
@@ -704,6 +748,7 @@ export class McpConfigRepository {
 export const mcpConfigDisk: Disk = {
   mkdir: fs.mkdir,
   writeFile: fs.writeFile,
+  rename: renameWithRetry,
   unlink: fs.unlink,
   readFile: (path, encoding) => fs.readFile(path, encoding),
   readdir: fs.readdir,

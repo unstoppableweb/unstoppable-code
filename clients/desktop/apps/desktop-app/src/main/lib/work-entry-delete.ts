@@ -287,6 +287,7 @@ export async function deleteWorkEntry({
   retirement,
   beforeTeardown,
   confirmBeforeCommit,
+  onArchiveCommitted,
 }: WorkEntryDeletionRequest & {
   retirement?: WorkEntryDeletionRetirement;
   /**
@@ -305,6 +306,8 @@ export async function deleteWorkEntry({
    * browser views are disposed.
    */
   beforeTeardown?: () => void;
+  /** Runs once, right after the archive capture commits. */
+  onArchiveCommitted?: () => void;
 }): Promise<{ browserCleanupPending: boolean }> {
   if (!retirement) {
     return withWorkEntryDeletionRetirement(
@@ -321,6 +324,7 @@ export async function deleteWorkEntry({
           retirement: prepared,
           ...(beforeTeardown ? { beforeTeardown } : {}),
           ...(confirmBeforeCommit ? { confirmBeforeCommit } : {}),
+          ...(onArchiveCommitted ? { onArchiveCommitted } : {}),
         });
       },
       undefined,
@@ -392,6 +396,7 @@ export async function deleteWorkEntry({
           ...(lockAfterArchive === true ? { lockAfterArchive: true } : {}),
         });
         retained = true;
+        onArchiveCommitted?.();
         // From here the live data is deleted, so the archive is kept even if
         // a later step fails: it is then the only copy, and a retry resumes.
         // Drain and drop this entry's telemetry queue, mirroring what code

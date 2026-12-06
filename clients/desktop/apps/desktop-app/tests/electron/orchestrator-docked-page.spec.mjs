@@ -6,8 +6,11 @@ import { closeCanopy, launchCanopy } from './launchCanopy.mjs';
  * its sidebar row as a page in the main window, in the normal chat layout:
  * the main window reports its content area over
  * `app-advisor:window-set-dock` (IPC_CHANNELS.appAdvisorWindowSetDock), and
- * the Orchestrator's own page is placed there, docked. Choosing another
- * sidebar destination leaves the page.
+ * the Orchestrator's own page is placed there, docked. Go back closes the
+ * docked page (CAN-9059): it sends a dock-only close over
+ * `app-advisor:window-close` (IPC_CHANNELS.appAdvisorWindowClose), which main
+ * honors only while the page is docked. Choosing another sidebar destination
+ * also leaves the page.
  */
 test('the Orchestrator opens as a page docked in the main window', async () => {
   const { electronApp, userDataDir } = await launchCanopy();
@@ -90,6 +93,18 @@ test('the Orchestrator opens as a page docked in the main window', async () => {
         visible: true,
       });
     await expect(advisor.getByTestId('app-advisor-nav')).toHaveCount(0);
+
+    // Go back closes the docked page, even from the first history entry.
+    const back = page.getByTestId('nav-history-back');
+    await expect(back).toBeEnabled();
+    await back.click();
+    await expect(slot).toHaveCount(0, { timeout: 15_000 });
+    expect(
+      (await page.evaluate(() => window.api.appAdvisor.getWindowState())).open,
+    ).toBe(false);
+
+    await page.getByTestId('sidebar-nav-app-advisor').click();
+    await expect(slot).toBeVisible({ timeout: 30_000 });
 
     // Another destination leaves the page.
     await page

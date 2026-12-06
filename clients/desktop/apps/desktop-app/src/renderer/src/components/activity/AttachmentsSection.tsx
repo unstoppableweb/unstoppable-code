@@ -5,7 +5,7 @@
  * shared section body's rows: each file's type icon, name, size and date. A
  * click opens the file (an image or a video in the in-app viewer, a known
  * document in its default app); each row reveals @-mention,
- * reveal-in-finder and delete actions, and the section imports by picker
+ * reveal-in-file-manager and delete actions, and the section imports by picker
  * and drop. No file's picture is read for the list.
  */
 import { useCallback, useEffect, useMemo, type JSX } from 'react';
@@ -25,6 +25,8 @@ import { HeaderActionButton } from '@canopy/ui-shared/components';
 import { formatByteSize } from '@canopy/ui-shared/lib';
 import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
 import { useWorkspaceIsReadOnly } from '@/lib/workspace-access';
+import { pt } from '@/lib/platform-text';
+import { uiText } from '@/lib/ui-text';
 import {
   OPEN_EXTERNAL_FILE_FAILED,
   REVEAL_FILE_FAILED,
@@ -402,7 +404,7 @@ function AuthenticatedAttachmentsSection({
               });
             },
             reveal: {
-              label: 'Reveal in Finder',
+              label: pt(uiText.fileManager.showItem),
               run: (row: AttachmentListRow): void | Promise<void> => {
                 const absolutePath = pathOf(row);
                 if (absolutePath === undefined) return undefined;

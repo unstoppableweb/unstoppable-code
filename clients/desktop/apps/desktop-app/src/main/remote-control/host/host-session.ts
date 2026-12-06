@@ -1,4 +1,9 @@
 import { assertLegacyWorktreeBaseRequest } from '../worktree-base-capability';
+import {
+  pairedPullRequestRefreshThrottled,
+  pairedPullRequestRefreshTask,
+  rememberPairedRefresh,
+} from './paired-pull-request-refresh';
 import { voiceCallServed } from '../../voice-call/gate';
 import {
   IPC_CHANNELS,
@@ -7,6 +12,7 @@ import {
 import {
   ONE_WINDOW_CAPABILITIES,
   oneWindowPushAllowed,
+  oneWindowPushArgs,
   REMOTE_IPC_CHANNELS,
 } from '@canopy/protocol/remote-control/channels';
 import { readInstalledItemPushCorrelation } from '../../installed-items/installed-item-push';
@@ -393,6 +399,8 @@ export class RemoteHostSession {
   /** Each open core stream's close, by key, including ones still opening. */
   private readonly coreSubscriptions = new Map<string, () => void>();
   private readonly closedListeners = new Set<() => void>();
+  /** Tasks this controller's own refresh has already polled (CAN-7778). */
+  private readonly pullRequestRefreshed = new Set<string>();
   /**
    * Ends the session's forwarded core reads on a terminal close. A resumable
    * suspension holds the close, so its reads run on for the resume.
@@ -666,7 +674,11 @@ export class RemoteHostSession {
         // A task's Activity pushes reach a one-window controller only for
         // that task's own ids, never a Bot's home or a synthetic scope.
         if (this.oneWindow && !oneWindowPushAllowed(channel, args)) return;
-        this.forwardPush(channel, args, surface);
+        this.forwardPush(
+          channel,
+          this.oneWindow ? [...oneWindowPushArgs(channel, args)] : args,
+          surface,
+        );
       },
       undefined,
       () => Array.from(this.bridges.keys()),
@@ -990,6 +1002,21 @@ export class RemoteHostSession {
           throw new RemoteChannelUnavailableError(channel);
         if (!this.exactWorktreeBaseBranch)
           assertLegacyWorktreeBaseRequest(channel, args[0]);
+        // A paired task's pull request refresh queues this computer's poll
+        // at most once per task per window (CAN-7778).
+        // A paired task's refresh queues this computer's poll at most once per
+        // task per window, except a controller's first refresh of that task:
+        // a view it opens gets that poll, as a local one would, whatever
+        // another controller polled or was pushed (CAN-7778).
+        const refreshTask = pairedPullRequestRefreshTask(channel, args);
+        if (this.oneWindow && refreshTask !== null) {
+          if (
+            pairedPullRequestRefreshThrottled(channel, args) &&
+            this.pullRequestRefreshed.has(refreshTask)
+          )
+            return undefined;
+          rememberPairedRefresh(this.pullRequestRefreshed, refreshTask);
+        }
         const bridge = await this.bridgeFor(surface ?? 'main');
         // The browser still sends exactly three IPC arguments. A fourth
         // value exists only on this host's private Electron bridge hop and

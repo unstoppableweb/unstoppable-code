@@ -12,6 +12,9 @@ import {
   SettingsNavGroups,
   SettingsNavRowLink,
   SettingsScopePicker,
+  accountNavPageForRowKey,
+  accountNavRowKey,
+  parseSettingsPathname,
   settingsNavModelFromBootstrap,
   settingsRailGroups,
   settingsRailModel,
@@ -41,6 +44,12 @@ import {
 
 /** Test-id prefix shared with the local rows (`settings-nav-<key>`). */
 export const HOSTED_SETTINGS_NAV_TEST_ID_PREFIX = 'settings-nav-';
+
+/**
+ * Your AI Credits page went by Billing, so search still finds it by that
+ * name and by what it holds.
+ */
+const AI_CREDITS_SEARCH_KEYWORDS = 'billing payment methods invoices';
 
 /** An organization's results list pages only, so no setting is opened. */
 function noSettingToOpen(): void {
@@ -160,9 +169,12 @@ export function HostedSettingsNav({
     () => hostedSettingsNavModel(bootstrap, browsedOrganizationId, fallback),
     [bootstrap, browsedOrganizationId, fallback],
   );
-  // The organization shown under You: the browsed one,
-  // else the active one. Signed out there is none.
-  const workspaceTarget = useSettingsRailTarget(browsedOrganizationId);
+  // The organization shown under You: the browsed one, Personal on its
+  // account pages, else the active one. Signed out there is none.
+  const workspaceTarget = useSettingsRailTarget(
+    browsedOrganizationId,
+    location === null ? null : settingsRouteToPath(location.route),
+  );
   const target: SettingsRailTarget = signedIn
     ? workspaceTarget
     : { kind: 'single-scope' };
@@ -189,25 +201,42 @@ export function HostedSettingsNav({
     location?.route ?? null,
     browsedOrganizationId,
   );
-  const rowsByKey = new Map(
-    groups.flatMap((group) => group.rows).map((row) => [row.key, row] as const),
+  // You draws only the account group's rows: Personal's AI Credits row keeps
+  // the account's Billing key but belongs to the organization below.
+  const accountRowsByKey = new Map(
+    shared.account
+      .flatMap((group) => group.rows)
+      .map((row) => [row.key, row] as const),
   );
-  const organizationTabs: readonly HostedSearchTab[] =
-    shared.organization.flatMap((group) =>
-      group.rows.map((row) => {
-        const Icon = row.icon;
-        return {
-          id: row.key,
-          label: row.label,
-          icon: <Icon size={16} />,
-          open: () => {
-            if (!row.disabled) router.push(row.href);
-          },
-        };
-      }),
-    );
+  const organizationTabs: readonly HostedSearchTab[] = [
+    ...shared.organization.flatMap((group) => group.rows),
+    ...shared.searchOnly,
+  ].map((row) => {
+    const Icon = row.icon;
+    const accountPage = accountNavPageForRowKey(row.key);
+    return {
+      // Personal's account rows (AI Credits) answer to their account
+      // page's id, so that page's search entries still find them.
+      id: accountPage ?? row.key,
+      label: row.label,
+      keywords:
+        accountPage === 'billing' ? AI_CREDITS_SEARCH_KEYWORDS : undefined,
+      icon: <Icon size={16} />,
+      open: (scrollTo) => {
+        if (row.disabled) return;
+        // A setting found by search opens its page scrolled to it, as You's
+        // own hosted rows do.
+        const route = parseSettingsPathname(row.href);
+        if (scrollTo === undefined || route === null) router.push(row.href);
+        else
+          useNavigationStore
+            .getState()
+            .openAccountOrganizationSettings(route, { scrollTo });
+      },
+    };
+  });
   const hostedRow: HostedRailRowRenderer = (page, label, icon) => {
-    const row = rowsByKey.get(`account-${page}`);
+    const row = accountRowsByKey.get(accountNavRowKey(page));
     if (row === undefined) return null;
     return (
       <SettingsNavRowLink
@@ -275,8 +304,9 @@ export function HostedSettingsNav({
           matches={searchSettings(organizationTabs, [], query)}
           query={query}
           onOpenTab={(tab) => {
-            const row = rowsByKey.get(tab.id);
-            if (row !== undefined && !row.disabled) router.push(row.href);
+            organizationTabs
+              .find((candidate) => candidate.id === tab.id)
+              ?.open();
           }}
           onOpenSetting={noSettingToOpen}
           // The ids the personal rail's results carry.

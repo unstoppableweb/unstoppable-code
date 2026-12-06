@@ -15,6 +15,7 @@ import {
   canOpenPairedComputerTask,
   isPairedComputerTaskReachable,
 } from '@/stores/oneWindowStore';
+import { closeDockedAppAdvisorForBack } from '@/stores/appAdvisorStore';
 import { useArchivedContainersStore } from '@/stores/archivedContainersStore';
 import { useSharedContainerReplicasStore } from '@/stores/sharedContainerReplicasStore';
 import { useChatStore } from '@/stores/chatStore';
@@ -549,6 +550,19 @@ function step(direction: -1 | 1): boolean {
   return false;
 }
 
+/**
+ * Whether Back does something: history can step back, or Back would close
+ * the docked Orchestrator page (`isAppAdvisorDocked`, CAN-9059). The
+ * titlebar button and the agent-facing UI snapshot both use this, so they
+ * can't drift.
+ */
+export function isBackAvailable(
+  canGoBack: boolean,
+  appAdvisorDocked: boolean,
+): boolean {
+  return canGoBack || appAdvisorDocked;
+}
+
 export const useNavigationHistoryStore = create<NavigationHistoryState>(
   (set, get) => ({
     entries: [],
@@ -556,7 +570,15 @@ export const useNavigationHistoryStore = create<NavigationHistoryState>(
     canGoBack: false,
     canGoForward: false,
     hasRecordedNavigation: false,
-    goBack: (): boolean => step(-1),
+    goBack: (): boolean => {
+      // CAN-9059: the docked Orchestrator page covers the current entry, so
+      // Back closes it instead of stepping. History never records the dock,
+      // so the cursor and Forward stay as they were.
+      // A refused close (main's placement moved on) changes nothing; the
+      // next press acts on the synced state.
+      if (closeDockedAppAdvisorForBack() !== null) return true;
+      return step(-1);
+    },
     goForward: (): boolean => step(1),
     reset: (): void => {
       set({

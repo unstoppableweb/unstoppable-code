@@ -1,6 +1,10 @@
 import { toAppError } from '@canopy/protocol/app-errors';
+import { readErrorClassification } from '@canopy/protocol/app-errors/classification';
 import type * as ActiveChatInputModule from '../services/active-chat-input';
 import type { inlineTurnRunsModule } from './helpers/inline-agent-runs';
+import type * as BackgroundServiceRefusalModule from '../agent-runs/background-service-refusal';
+import type * as TurnRunsForRefusalModule from '../agent-runs/turn-runs';
+import type * as OperationsForRefusalModule from '@canopy/core-runtime/node/operations';
 import { setRemoteControllerNameResolver } from '../remote-control/host/remote-sender-label';
 const mockEditRetainedTerminalAgentInput = jest
   .fn<Promise<void>, [unknown]>()
@@ -17,6 +21,7 @@ import type * as SessionManagerModule from '../agents/session-manager';
 import type * as AgentDefaultModelModule from '../agents/agent-default-model';
 import type * as SplitLockServiceModule from '../services/split-lock-service';
 import type * as DesktopSharedTypesModule from '@canopy/desktop-shared/types';
+import { withRequiredPipelineEditorSkill } from '@canopy/desktop-shared/lib/pipeline-editor-tools';
 import type * as WorktreeChatTurnModule from '../lib/worktree-chat-turn';
 import type * as ChatDispatchAuthorizationModule from '../services/chat-dispatch-authorization';
 import type { AuthorizedChatDispatch } from '../services/chat-dispatch-authorization';
@@ -93,6 +98,17 @@ jest.mock('../agent-runs/turn-runs', () =>
     }>('./helpers/inline-agent-runs')
     .inlineTurnRunsModule(),
 );
+// The pre-save background-service check (CAN-6986); answers by default.
+const mockAssertBackgroundServiceReachable = jest.fn(
+  (): Promise<void> => Promise.resolve(),
+);
+jest.mock('../agent-runs/background-service-refusal', () => ({
+  ...jest.requireActual<typeof BackgroundServiceRefusalModule>(
+    '../agent-runs/background-service-refusal',
+  ),
+  assertBackgroundServiceReachable: (): Promise<void> =>
+    mockAssertBackgroundServiceReachable(),
+}));
 jest.mock('../opencode/connection', () => ({
   assertOpenCodeModelAvailable: () =>
     Promise.resolve({ id: 'opencode:fixture%2Fmodel' }),
@@ -441,6 +457,8 @@ jest.mock('../agents/session-manager', () => ({
   isSessionAccountProxyRouted: jest.fn(() => false),
   getSessionAiCreditsRoutedState: jest.fn(() => undefined),
   getSessionPluginSelections: jest.fn(() => undefined),
+  getSessionExecutionHarness: jest.fn(() => undefined),
+  getSessionDeferredToolsAllowed: jest.fn(() => undefined),
   getSessionGlobalPluginDefaultsRevision: jest.fn(() => undefined),
   getGlobalPluginDefaultsRevision: jest.fn(() => 0),
   subscribeGlobalPluginDefaultsRevision: jest.fn((): (() => void) => () => {}),
@@ -1468,6 +1486,12 @@ describe('chat:send-message IPC qualification (CAN-5897)', () => {
 
   beforeEach(() => {
     jest.clearAllMocks();
+    // clearAllMocks keeps queued one-shot answers; a refusal an earlier case
+    // queued but never reached must not refuse the next case's send.
+    mockAssertBackgroundServiceReachable.mockReset();
+    mockAssertBackgroundServiceReachable.mockImplementation(
+      (): Promise<void> => Promise.resolve(),
+    );
     getChatQueueService().resetForTests();
     backgroundHelperQueueTestExports.reset();
     mockedSendToWindow.mockReturnValue(true);
@@ -1515,6 +1539,598 @@ describe('chat:send-message IPC qualification (CAN-5897)', () => {
     userMessageId: 'composer-message',
     text: 'Run the checks',
   };
+
+  // CAN-6986: a send the background service can't admit is refused before
+  // anything about it is saved, so the composer takes the draft back.
+  const refusal = (): typeof BackgroundServiceRefusalModule =>
+    jest.requireActual<typeof BackgroundServiceRefusalModule>(
+      '../agent-runs/background-service-refusal',
+    );
+  const lateOwnerConnection = async (): Promise<unknown> => {
+    const { RemoteOperationService } = jest.requireActual<
+      typeof OperationsForRefusalModule
+    >('@canopy/core-runtime/node/operations');
+    const remote = new RemoteOperationService({
+      transport: () => new Promise<never>(() => undefined),
+      admitWithinMs: 1,
+      liveness: { read: () => Promise.resolve('not-running' as const) },
+    });
+    try {
+      return await remote.admitting().then(
+        () => null,
+        (error: unknown) => error,
+      );
+    } finally {
+      remote.close();
+    }
+  };
+  const promptSaves = (userMessageId: string): number =>
+    mockIngestProviderEvent.mock.calls.filter(
+      ([input]) =>
+        input.mutationId === `${send.chatId}:${userMessageId}:user-prompt`,
+    ).length;
+  const savedPrompt = (userMessageId: string): boolean =>
+    promptSaves(userMessageId) > 0;
+  const queuedRows = (projectId: string, worktreeId: string): number =>
+    getChatQueueService()
+      .getWorktreeSnapshots(projectId, worktreeId)
+      .reduce((rows, event) => rows + event.queue.length, 0);
+
+  describe.each([
+    ['a Home send to a project', 'proj', 'worktree'],
+    ['a Cowork send', 'cowork-default', 'worktree'],
+    ['a Bot send', 'app-advisor', 'advisor-entry'],
+    [
+      'a Pipeline Editor send',
+      PIPELINE_EDITOR_PROJECT_ID,
+      'wf-00000000-0000-4000-8000-000000000001',
+    ],
+  ])(
+    '%s while the background service is down (CAN-6986)',
+    (label, projectId, worktreeId) => {
+      let botEntries: jest.SpyInstance | undefined;
+      beforeEach(async () => {
+        const workEntries = await import('../lib/cowork-work-entries');
+        botEntries =
+          projectId === 'app-advisor'
+            ? jest
+                .spyOn(workEntries, 'listWorkEntryIds')
+                .mockResolvedValue([worktreeId])
+            : undefined;
+        mockIngestProviderEvent.mockClear();
+        mockDispatchAppAdvisorChatMessage.mockClear();
+        mockDispatchPipelineEditorChatMessage.mockClear();
+      });
+      afterEach(() => {
+        botEntries?.mockRestore();
+      });
+      const refuseOnce = async (): Promise<void> => {
+        const late = await lateOwnerConnection();
+        mockAssertBackgroundServiceReachable.mockRejectedValueOnce(
+          new (refusal().BackgroundServiceRefusedBeforeSaveError)(late),
+        );
+      };
+      // How many times this surface's turn was handed off with its prompt.
+      const deliveries = (userMessageId: string, text: string): number => {
+        const handed =
+          projectId === 'app-advisor'
+            ? mockDispatchAppAdvisorChatMessage.mock.calls
+            : projectId === PIPELINE_EDITOR_PROJECT_ID
+              ? mockDispatchPipelineEditorChatMessage.mock.calls
+              : null;
+        if (handed)
+          return handed.filter(
+            ([request]) =>
+              isRecord(request) &&
+              request.userMessageId === userMessageId &&
+              request.text === text,
+          ).length;
+        return mockIngestProviderEvent.mock.calls.filter(
+          ([input]) =>
+            input.mutationId ===
+              `${send.chatId}:${userMessageId}:user-prompt` &&
+            JSON.stringify(input.data).includes(text),
+        ).length;
+      };
+
+      it('is refused with the typed notice, saving no prompt and leaving no queue row', async () => {
+        await refuseOnce();
+        const userMessageId = `refused-before-save-${projectId}`;
+        const text = `Refused before save on ${label}`;
+        await expect(
+          getHandler(IPC_CHANNELS.chatSendMessage)(
+            { sender: { id: 1 } },
+            { ...send, projectId, worktreeId, userMessageId, text },
+          ),
+        ).resolves.toEqual({
+          refusedSend: {
+            code: 'background_service_unavailable',
+            message: refusal().BACKGROUND_SERVICE_NOT_RUNNING_MESSAGE,
+          },
+        });
+        expect(savedPrompt(userMessageId)).toBe(false);
+        expect(deliveries(userMessageId, text)).toBe(0);
+        expect(queuedRows(projectId, worktreeId)).toBe(0);
+      });
+
+      it('is refused while health reports the service degraded and its cached owner session no longer answers', async () => {
+        const late = await lateOwnerConnection();
+        const admitting = jest.fn(({ live }: { live: boolean }) =>
+          live ? Promise.reject(late as Error) : Promise.resolve(),
+        );
+        mockAssertBackgroundServiceReachable.mockImplementationOnce(() =>
+          refusal().assertBackgroundServiceReachable({
+            degraded: () => Promise.resolve(true),
+            admitting,
+          }),
+        );
+        const userMessageId = `refused-by-health-${projectId}`;
+        const text = `Refused by health on ${label}`;
+        await expect(
+          getHandler(IPC_CHANNELS.chatSendMessage)(
+            { sender: { id: 1 } },
+            { ...send, projectId, worktreeId, userMessageId, text },
+          ),
+        ).resolves.toEqual({
+          refusedSend: {
+            code: 'background_service_unavailable',
+            message: refusal().BACKGROUND_SERVICE_NOT_RUNNING_MESSAGE,
+          },
+        });
+        expect(admitting).toHaveBeenCalledWith({ live: true });
+        expect(savedPrompt(userMessageId)).toBe(false);
+        expect(deliveries(userMessageId, text)).toBe(0);
+        expect(queuedRows(projectId, worktreeId)).toBe(0);
+      });
+
+      it('sends once when a stale unavailable flag is up but its owner session still answers', async () => {
+        const admitting = jest.fn(() => Promise.resolve());
+        mockAssertBackgroundServiceReachable.mockImplementationOnce(() =>
+          refusal().assertBackgroundServiceReachable({
+            degraded: () => Promise.resolve(true),
+            admitting,
+          }),
+        );
+        const userMessageId = `stale-flag-${projectId}`;
+        const text = `Sent past a stale flag on ${label}`;
+        await expect(
+          getHandler(IPC_CHANNELS.chatSendMessage)(
+            { sender: { id: 1 } },
+            { ...send, projectId, worktreeId, userMessageId, text },
+          ),
+        ).resolves.not.toHaveProperty('refusedSend');
+        expect(admitting).toHaveBeenCalledWith({ live: true });
+        expect(deliveries(userMessageId, text)).toBe(1);
+        expect(queuedRows(projectId, worktreeId)).toBe(0);
+      });
+
+      it('sends the same message id once, with its prompt, after the service is back', async () => {
+        await refuseOnce();
+        const userMessageId = `refused-then-resent-${projectId}`;
+        const text = `Resent after a refusal on ${label}`;
+        const resent = {
+          ...send,
+          projectId,
+          worktreeId,
+          userMessageId,
+          text,
+        };
+        const sendMessage = getHandler(IPC_CHANNELS.chatSendMessage);
+        await expect(
+          sendMessage({ sender: { id: 1 } }, resent),
+        ).resolves.toHaveProperty(
+          'refusedSend.code',
+          'background_service_unavailable',
+        );
+        expect(deliveries(userMessageId, text)).toBe(0);
+        await expect(
+          sendMessage({ sender: { id: 1 } }, resent),
+        ).resolves.not.toHaveProperty('refusedSend');
+        expect(deliveries(userMessageId, text)).toBe(1);
+        expect(queuedRows(projectId, worktreeId)).toBe(0);
+      });
+    },
+  );
+
+  // CAN-8966: these dispatchers save the prompt before they acquire a
+  // session, so a send that would replace a session with background work
+  // waits before anything is saved, as a worktree send does.
+  describe.each([
+    ['a Cowork send', 'cowork-default', 'worktree'],
+    ['a Bot send', 'app-advisor', 'advisor-entry'],
+    [
+      'a Pipeline Editor send',
+      PIPELINE_EDITOR_PROJECT_ID,
+      'wf-00000000-0000-4000-8000-000000000001',
+    ],
+  ])(
+    '%s that would replace a session with background work (CAN-8966)',
+    (label, projectId, worktreeId) => {
+      const NONE = { collectionIds: [], skillRefs: [], pluginRefs: [] };
+      const A = {
+        ...NONE,
+        mcpServerRefs: [{ serverId: 'connector-a', configId: 'config-a' }],
+      };
+      // What the dispatcher starts the session with: the Pipeline Editor
+      // always adds its required skill.
+      const asStarted = (selections: typeof A): typeof A =>
+        projectId === PIPELINE_EDITOR_PROJECT_ID
+          ? (withRequiredPipelineEditorSkill(selections) as typeof A)
+          : selections;
+      let botEntries: jest.SpyInstance | undefined;
+      let agentRuntime: jest.SpyInstance | undefined;
+      const sessions = (): Promise<typeof SessionManagerModule> =>
+        import('../agents/session-manager');
+      beforeEach(async () => {
+        const workEntries = await import('../lib/cowork-work-entries');
+        botEntries =
+          projectId === 'app-advisor'
+            ? jest
+                .spyOn(workEntries, 'listWorkEntryIds')
+                .mockResolvedValue([worktreeId])
+            : undefined;
+        mockIngestProviderEvent.mockClear();
+        mockDispatchAppAdvisorChatMessage.mockClear();
+        mockDispatchPipelineEditorChatMessage.mockClear();
+        // A live session with connector A and background work running.
+        const live = await sessions();
+        jest.mocked(live.getSession).mockReturnValue(makeMockSession());
+        jest
+          .mocked(live.getSessionPluginSelections)
+          .mockReturnValue(asStarted(A));
+        mockedChatHasNativeBackgroundWork.mockReturnValue(true);
+      });
+      afterEach(async () => {
+        botEntries?.mockRestore();
+        const live = await sessions();
+        jest.mocked(live.getSession).mockReturnValue(undefined);
+        jest.mocked(live.getSessionPluginSelections).mockReturnValue(undefined);
+        jest.mocked(live.getSessionSelectedModel).mockReturnValue(undefined);
+        jest.mocked(live.getSessionRecreateReasons).mockReturnValue([]);
+        agentRuntime?.mockRestore();
+        agentRuntime = undefined;
+        mockedChatHasNativeBackgroundWork.mockReturnValue(false);
+      });
+      // How many times this surface's turn was handed off.
+      const delivered = (userMessageId: string): number => {
+        const handed =
+          projectId === 'app-advisor'
+            ? mockDispatchAppAdvisorChatMessage.mock.calls
+            : projectId === PIPELINE_EDITOR_PROJECT_ID
+              ? mockDispatchPipelineEditorChatMessage.mock.calls
+              : null;
+        return handed
+          ? handed.filter(
+              ([request]) =>
+                isRecord(request) && request.userMessageId === userMessageId,
+            ).length
+          : promptSaves(userMessageId);
+      };
+      const heldRows = (): number =>
+        getChatQueueService()
+          .getWorktreeSnapshots(projectId, worktreeId)
+          .flatMap((event) => event.queue)
+          .filter((row) => row.blockedByBackgroundWork === true).length;
+      const sendWith = (userMessageId: string, pluginSelections: object) =>
+        getHandler(IPC_CHANNELS.chatSendMessage)(
+          { sender: { id: 1 } },
+          {
+            ...send,
+            projectId,
+            worktreeId,
+            userMessageId,
+            text: `${label} (${userMessageId})`,
+            pluginSelections,
+          },
+        );
+
+      it('waits, saving no prompt, when its plugin selection changed, and is sent once when the work ends', async () => {
+        const userMessageId = `held-${projectId}`;
+        await sendWith(userMessageId, NONE);
+        // Let the queue try it: held, it stays queued and unsaved.
+        for (
+          let tick = 0;
+          tick < 100 && heldRows() === 0 && delivered(userMessageId) === 0;
+          tick += 1
+        )
+          await new Promise((resolve) => setImmediate(resolve));
+        expect(savedPrompt(userMessageId)).toBe(false);
+        expect(delivered(userMessageId)).toBe(0);
+        expect(heldRows()).toBe(1);
+        mockedChatHasNativeBackgroundWork.mockReturnValue(false);
+        getChatQueueService().onNativeBackgroundWorkChanged(
+          `${projectId}/${worktreeId}/${send.chatId}`,
+        );
+        // The drain runs on the queue's own timer: wait for it in real time.
+        for (
+          let waited = 0;
+          waited < 2_000 && delivered(userMessageId) === 0;
+          waited += 10
+        )
+          await new Promise((resolve) => setTimeout(resolve, 10));
+        expect(delivered(userMessageId)).toBe(1);
+        expect(queuedRows(projectId, worktreeId)).toBe(0);
+      });
+
+      it.each([
+        ['turned deferred tools off', { deferredToolsAllowed: false }, []],
+        ['finds the session marked for a restart', {}, ['plugins']],
+      ])(
+        'waits, saving no prompt, when it %s',
+        async (_label, overrides, reasons) => {
+          const live = await sessions();
+          jest
+            .mocked(live.getSessionRecreateReasons)
+            .mockReturnValue(reasons as never);
+          try {
+            const userMessageId = `held-${projectId}-${reasons.length}`;
+            await getHandler(IPC_CHANNELS.chatSendMessage)(
+              { sender: { id: 1 } },
+              {
+                ...send,
+                projectId,
+                worktreeId,
+                userMessageId,
+                text: `${label} (${userMessageId})`,
+                pluginSelections: A,
+                ...overrides,
+              },
+            );
+            for (
+              let tick = 0;
+              tick < 100 && heldRows() === 0 && delivered(userMessageId) === 0;
+              tick += 1
+            )
+              await new Promise((resolve) => setImmediate(resolve));
+            expect(savedPrompt(userMessageId)).toBe(false);
+            expect(delivered(userMessageId)).toBe(0);
+            expect(heldRows()).toBe(1);
+          } finally {
+            jest.mocked(live.getSessionRecreateReasons).mockReturnValue([]);
+          }
+        },
+      );
+
+      // The hold decision itself, before any commit.
+      const decide = async (
+        overrides: Partial<DesktopSharedTypesModule.ChatSendMessageRequest>,
+      ): Promise<boolean> =>
+        (
+          await import('../lib/turn-session-reuse')
+        ).specialNativeSendHoldsForBackgroundWork({
+          ...send,
+          projectId,
+          worktreeId,
+          userMessageId: 'decide',
+          pluginSelections: A,
+          ...overrides,
+        });
+      const AGENT = 'agent_model_reviewer';
+      const AGENT_TOOL = { serverId: 'agent-tool', configId: 'agent-config' };
+
+      it("doesn't wait on an Agent model when only the Agent's own plugins differ", async () => {
+        const live = await sessions();
+        const runtime = await import('../agents/agent-model-runtime');
+        jest.mocked(live.getSessionSelectedModel).mockReturnValue(AGENT);
+        jest.mocked(live.getSessionPluginSelections).mockReturnValue(
+          asStarted({
+            ...A,
+            mcpServerRefs: [...A.mcpServerRefs, AGENT_TOOL],
+          }),
+        );
+        agentRuntime = jest
+          .spyOn(runtime, 'resolveAgentModelRuntime')
+          .mockImplementation((options) =>
+            Promise.resolve({
+              pluginSelections: {
+                ...options.pluginSelections,
+                mcpServerRefs: [
+                  ...(options.pluginSelections?.mcpServerRefs ?? []),
+                  AGENT_TOOL,
+                ],
+              },
+            } as never),
+          );
+        await expect(decide({ model: AGENT })).resolves.toBe(false);
+      });
+
+      it("doesn't wait when the dispatcher's own plugin transform fails", async () => {
+        const live = await sessions();
+        const runtime = await import('../agents/agent-model-runtime');
+        jest.mocked(live.getSessionSelectedModel).mockReturnValue(AGENT);
+        agentRuntime = jest
+          .spyOn(runtime, 'resolveAgentModelRuntime')
+          .mockRejectedValue(new Error('Agent unavailable'));
+        // Another selection, so only the failed prediction keeps it moving.
+        await expect(
+          decide({ model: AGENT, pluginSelections: NONE }),
+        ).resolves.toBe(false);
+      });
+
+      it('waits when the session is marked only for an approval change', async () => {
+        const live = await sessions();
+        jest
+          .mocked(live.getSessionRecreateReasons)
+          .mockReturnValue(['approval'] as never);
+        await expect(decide({})).resolves.toBe(true);
+      });
+
+      it('waits when only its model changed', async () => {
+        const live = await sessions();
+        jest
+          .mocked(live.getSessionSelectedModel)
+          .mockReturnValue('claude-sonnet-4-6');
+        await expect(decide({ model: 'claude-opus-4-6' })).resolves.toBe(true);
+      });
+
+      it("is sent at once when its plugin selection is the session's", async () => {
+        const userMessageId = `same-${projectId}`;
+        await sendWith(userMessageId, A);
+        // The drain runs on the queue's own timer: wait for it in real time.
+        for (
+          let waited = 0;
+          waited < 2_000 && delivered(userMessageId) === 0;
+          waited += 10
+        )
+          await new Promise((resolve) => setTimeout(resolve, 10));
+        expect(delivered(userMessageId)).toBe(1);
+        expect(heldRows()).toBe(0);
+      });
+    },
+  );
+
+  it('refuses a send held for its worktree setup before the hold, saving no prompt and holding no turn (CAN-6986)', async () => {
+    const setups = await import('../lib/worktree-git-setup');
+    setups.beginWorktreeGitSetup(send.projectId, send.worktreeId);
+    try {
+      const late = await lateOwnerConnection();
+      mockAssertBackgroundServiceReachable.mockRejectedValueOnce(
+        new (refusal().BackgroundServiceRefusedBeforeSaveError)(late),
+      );
+      mockIngestProviderEvent.mockClear();
+      const userMessageId = 'held-for-setup-refused';
+      await expect(
+        getHandler(IPC_CHANNELS.chatSendMessage)(
+          { sender: { id: 1 } },
+          { ...send, userMessageId },
+        ),
+      ).resolves.toEqual({
+        refusedSend: {
+          code: 'background_service_unavailable',
+          message: refusal().BACKGROUND_SERVICE_NOT_RUNNING_MESSAGE,
+        },
+      });
+      expect(mockHoldLocalSendForWorktreeSetup).not.toHaveBeenCalled();
+      expect(mockEnsureChatForTrustedSend).not.toHaveBeenCalled();
+      expect(savedPrompt(userMessageId)).toBe(false);
+      expect(queuedRows(send.projectId, send.worktreeId)).toBe(0);
+    } finally {
+      setups.endWorktreeGitSetup(send.projectId, send.worktreeId);
+    }
+  });
+
+  it.each([
+    ['a controller that reads refusedSend', 93, true],
+    ['an older controller that does not', 94, false],
+  ])(
+    'answers %s for a Cowork send refused before save, saving nothing (CAN-6986)',
+    async (_label, senderId, readsRefusal) => {
+      const late = await lateOwnerConnection();
+      mockAssertBackgroundServiceReachable.mockRejectedValueOnce(
+        new (refusal().BackgroundServiceRefusedBeforeSaveError)(late),
+      );
+      mockRemoteSenders.set(senderId, () => true);
+      if (readsRefusal) mockSendRefusalReaders.add(senderId);
+      const userMessageId = `remote-refused-${senderId}`;
+      mockIngestProviderEvent.mockClear();
+      try {
+        const outcome: unknown = await Promise.resolve(
+          getHandler(IPC_CHANNELS.chatSendMessage)(
+            { sender: { id: senderId } },
+            { ...send, projectId: 'cowork-default', userMessageId },
+          ),
+        ).then(
+          (result) => ({ result }),
+          (error: unknown) => ({ error }),
+        );
+        if (readsRefusal)
+          expect(outcome).toEqual({
+            result: {
+              refusedSend: {
+                code: 'background_service_unavailable',
+                message: refusal().BACKGROUND_SERVICE_NOT_RUNNING_MESSAGE,
+              },
+            },
+          });
+        else {
+          expect(outcome).toHaveProperty('error');
+          const converted: unknown = JSON.parse(
+            toIpcRejection(
+              IPC_CHANNELS.chatSendMessage,
+              (outcome as { error: unknown }).error,
+            ).message,
+          );
+          expect(converted).toHaveProperty(
+            'appError.code',
+            'external.service_unavailable',
+          );
+        }
+        expect(savedPrompt(userMessageId)).toBe(false);
+        expect(queuedRows('cowork-default', send.worktreeId)).toBe(0);
+      } finally {
+        mockRemoteSenders.delete(senderId);
+        mockSendRefusalReaders.delete(senderId);
+      }
+    },
+  );
+
+  it('fails a Home send to Personal Chats refused after its prompt was saved, keeping the prompt (CAN-6986)', async () => {
+    const late = await lateOwnerConnection();
+    const turnRuns = jest.requireMock<typeof TurnRunsForRefusalModule>(
+      '../agent-runs/turn-runs',
+    );
+    const begin = jest
+      .spyOn(turnRuns, 'beginChatTurnRun')
+      .mockRejectedValueOnce(
+        new turnRuns.TurnWorkerUnavailableError({ cause: late }),
+      );
+    const userMessageId = 'refused-after-save';
+    mockIngestProviderEvent.mockClear();
+    try {
+      const outcome: unknown = await Promise.resolve(
+        getHandler(IPC_CHANNELS.chatSendMessage)(
+          { sender: { id: 1 } },
+          { ...send, projectId: 'cowork-default', userMessageId },
+        ),
+      ).then(
+        (result) => ({ result }),
+        (error: unknown) => ({ error }),
+      );
+      expect(begin).toHaveBeenCalled();
+      expect(outcome).not.toHaveProperty('result.refusedSend');
+      expect(outcome).toHaveProperty('error');
+      expect(savedPrompt(userMessageId)).toBe(true);
+    } finally {
+      begin.mockRestore();
+    }
+  });
+
+  // The service stops between the send's check and its turn: the turn can't
+  // start on the local worker, after the prompt was saved. An ordinary send
+  // failure the composer explains, with the prompt kept, never a defect.
+  it.each([['Personal Chats', 'cowork-default']])(
+    'fails a send to %s whose turn could not start after its prompt was saved as the service being unavailable, never a defect (CAN-6986)',
+    async (_label, projectId) => {
+      const turnRuns = jest.requireMock<typeof TurnRunsForRefusalModule>(
+        '../agent-runs/turn-runs',
+      );
+      const begin = jest
+        .spyOn(turnRuns, 'beginChatTurnRun')
+        .mockRejectedValueOnce(new turnRuns.TurnWorkerUnavailableError());
+      const userMessageId = `turn-could-not-start-${projectId}`;
+      mockIngestProviderEvent.mockClear();
+      try {
+        const outcome: unknown = await Promise.resolve(
+          getHandler(IPC_CHANNELS.chatSendMessage)(
+            { sender: { id: 1 } },
+            { ...send, projectId, userMessageId },
+          ),
+        ).then(
+          (result) => ({ result }),
+          (error: unknown) => ({ error }),
+        );
+        expect(begin).toHaveBeenCalled();
+        expect(outcome).not.toHaveProperty('result.refusedSend');
+        expect(outcome).toHaveProperty('error');
+        expect(
+          readErrorClassification((outcome as { error: unknown }).error)?.code,
+        ).toBe('external.service_unavailable');
+        expect(savedPrompt(userMessageId)).toBe(true);
+      } finally {
+        begin.mockRestore();
+      }
+    },
+  );
 
   // CAN-5483: the hold decides before the host queue sees the send.
   it('a composer worktree send goes through the setup hold before the host queue, unchanged', async () => {
@@ -5492,5 +6108,216 @@ describe('chat:send-message IPC qualification (CAN-5897)', () => {
       waits.cancel('q-in-flight', { reason: 'cancelled' });
       resetDesktopChatWaitsForTest();
     }
+  });
+
+  // CAN-8768: generated input reads the chat's committed plugin selection
+  // before it runs, so it never runs a connector, MCP auth handler or
+  // deferred tools the chat removed, locally or by a remote Save.
+  describe('a watcher or hook continuation never runs a plugin the chat removed (CAN-8768)', () => {
+    type Request = DesktopSharedTypesModule.ChatSendMessageRequest;
+    type Selections = Request['pluginSelections'];
+    const NONE = { collectionIds: [], skillRefs: [], pluginRefs: [] };
+    const A = {
+      ...NONE,
+      mcpServerRefs: [{ serverId: 'connector-a', configId: 'config-a' }],
+    };
+    const B = { serverId: 'connector-b', configId: 'config-b' };
+    const PROVIDER_MANAGED_A: Selections = {
+      ...A,
+      mcpHttpAuthPreferences: [
+        {
+          target: {
+            kind: 'standalone',
+            serverId: 'connector-a',
+            configId: 'config-a',
+          },
+          handler: 'provider',
+        },
+      ],
+    };
+    const continuation = (pluginSelections: Selections = A): Request => ({
+      ...send,
+      userMessageId: 'continuation',
+      model: 'claude-sonnet-4-6',
+      providerType: 'claude',
+      watcherFired: { kind: 'Scheduled wakeup' },
+      pluginSelections,
+    });
+    interface Ran {
+      /** The selection the turn's steering snapshot records, if any. */
+      noted?: { plugins: Selections | null; deferred?: boolean };
+      /** The selection the turn authenticates and runs with. */
+      plugins?: Selections;
+      error?: unknown;
+    }
+
+    /** Dispatches a dequeued request up to its auth preflight. */
+    async function dispatched(
+      request: Request,
+      live:
+        | { pluginSelections?: Selections; deferredToolsAllowed?: boolean }
+        | undefined,
+      tab:
+        | { pluginSelections?: Selections; deferredToolsAllowed?: boolean }
+        | 'unreadable',
+    ): Promise<Ran> {
+      const sessions = await import('../agents/session-manager');
+      const { dispatchHostQueuedWorktreeChatMessage } =
+        await import('../services/chat-service');
+      jest.mocked(sessions.getSessionTurnSettings).mockReturnValue(
+        live && {
+          model: 'claude-sonnet-4-6',
+          providerType: 'claude',
+          ...live,
+        },
+      );
+      if (tab === 'unreadable')
+        mockReadChatTabsFile.mockRejectedValue(new Error('Tab read failed'));
+      else
+        mockReadChatTabsFile.mockResolvedValue({
+          version: 1,
+          activeTabId: send.chatId,
+          tabs: [
+            {
+              id: send.chatId,
+              title: 'Chat',
+              createdAt: '2026-01-01T00:00:00.000Z',
+              messages: [],
+              kind: 'chat',
+              ...tab,
+            },
+          ],
+        });
+      const ran: Ran = {};
+      const note = jest
+        .spyOn(getChatQueueService(), 'notePluginSelectionsSent')
+        .mockImplementation((_target, _id, plugins, deferred) => {
+          ran.noted = { plugins: plugins ?? null, deferred };
+        });
+      // Stop at the preflight: what it judges is what the turn would run.
+      const stop = new Error('stopped at the auth preflight');
+      mockAssertTurnAuthDependencies.mockImplementation(
+        (input: unknown): Promise<void> => {
+          ran.plugins = (
+            input as { pluginSelections?: Selections }
+          ).pluginSelections;
+          return Promise.reject(stop);
+        },
+      );
+      try {
+        await dispatchHostQueuedWorktreeChatMessage(request, 'desktop', true, {
+          authorizationToken: Symbol('authorization'),
+          scope: {
+            projectId: send.projectId,
+            worktreeId: send.worktreeId,
+            chatId: send.chatId,
+          },
+          dispatchOwner: Symbol('dispatch-owner'),
+          userMessageId: request.userMessageId,
+          operationEpoch: 0,
+          kind: 'ordinary',
+          canDispatch: () => true,
+        }).catch((error: unknown) => {
+          // Some call sites rewrap the preflight's error.
+          if (!(error instanceof Error && error.message === stop.message))
+            ran.error = error;
+        });
+        return ran;
+      } finally {
+        note.mockRestore();
+        // A case stopped before its preflight must not leave this to the next.
+        mockAssertTurnAuthDependencies.mockImplementation(() =>
+          Promise.resolve(),
+        );
+        jest.mocked(sessions.getSessionTurnSettings).mockReturnValue(undefined);
+      }
+    }
+
+    it('runs on the committed selection, never the live session, once the chat removed a connector', async () => {
+      const ran = await dispatched(
+        continuation(),
+        { pluginSelections: A },
+        {
+          pluginSelections: NONE,
+        },
+      );
+      expect(ran.error).toBeUndefined();
+      expect(ran.plugins).toEqual(NONE);
+      expect(ran.noted?.plugins).toEqual(NONE);
+    });
+
+    it.each([
+      ['only the chat sets', A, PROVIDER_MANAGED_A],
+      ['only the live session sets', PROVIDER_MANAGED_A, A],
+    ])(
+      'runs on the committed selection when %s an MCP auth handler',
+      async (_label, live, committed) => {
+        const ran = await dispatched(
+          continuation(),
+          { pluginSelections: live },
+          {
+            pluginSelections: committed,
+          },
+        );
+        expect(ran.error).toBeUndefined();
+        expect(ran.plugins).toEqual(committed);
+      },
+    );
+
+    it('runs without deferred tools once the chat turned them off', async () => {
+      const ran = await dispatched(
+        continuation(),
+        { pluginSelections: A, deferredToolsAllowed: true },
+        { pluginSelections: A, deferredToolsAllowed: false },
+      );
+      expect(ran.error).toBeUndefined();
+      expect(ran.noted?.deferred).toBe(false);
+    });
+
+    it('sends nothing when the committed selection cannot be read', async () => {
+      const ran = await dispatched(
+        continuation(),
+        { pluginSelections: A },
+        'unreadable',
+      );
+      expect(ran.error).toBeDefined();
+      expect(ran.plugins).toBeUndefined();
+    });
+
+    it('runs on the committed selection with no live session, not the one it was generated with', async () => {
+      const ran = await dispatched(continuation(), undefined, {
+        pluginSelections: NONE,
+      });
+      expect(ran.error).toBeUndefined();
+      expect(ran.plugins).toEqual(NONE);
+    });
+
+    it('keeps the live session but records the committed selection, so a fallback never revives a removed connector', async () => {
+      // Generated with A and B; the chat has since removed B, which the
+      // live session never had, so the session stays and B never runs.
+      const ran = await dispatched(
+        continuation({ ...A, mcpServerRefs: [...A.mcpServerRefs, B] }),
+        { pluginSelections: A },
+        { pluginSelections: A },
+      );
+      expect(ran.error).toBeUndefined();
+      expect(ran.plugins).toEqual(A);
+      expect(ran.noted?.plugins).toEqual(A);
+    });
+
+    it("lets an automation keep its own authorized selection, not the chat's", async () => {
+      const ran = await dispatched(
+        {
+          ...continuation(),
+          watcherFired: undefined,
+          initiationSource: 'automation',
+          automationName: 'Nightly triage',
+        },
+        undefined,
+        { pluginSelections: NONE },
+      );
+      expect(ran.error).toBeUndefined();
+      expect(ran.plugins).toEqual(A);
+    });
   });
 });

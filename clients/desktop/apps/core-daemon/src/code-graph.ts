@@ -31,9 +31,11 @@ import {
   CodeGraphReadReportCollector,
   createCodeGraphBuildQueueWorker,
   createCodeGraphGenerationReporter,
+  createCodeGraphBuildStatusEvents,
   createCodeGraphQueueListeners,
   createWorkerCodeGraphHandlers,
   createWorkerCodeGraphQueueStreamHandlers,
+  createWorkerCodeGraphStatusStreamHandlers,
   createWorkerCodeGraphReadHandlers,
   DEFAULT_CODE_GRAPH_PREFERENCES,
   isCodeGraphPreferenceEnabledForWorkspace,
@@ -421,6 +423,10 @@ export async function createDaemonCodeGraphModule(
   });
   const queueListeners = createCodeGraphQueueListeners();
   builds.setQueueListener(() => queueListeners.notify());
+  const buildStatuses = createCodeGraphBuildStatusEvents();
+  builds.setBuildStatusListener((key, status) =>
+    buildStatuses.record(key, status),
+  );
 
   /**
    * Reads the saved preferences; a changed answer stops the builds of every
@@ -753,6 +759,8 @@ export async function createDaemonCodeGraphModule(
     queue: () => queueWorker.queue(),
     subscribe: (listener) => queueListeners.subscribe(listener),
   });
+  const statusStreams =
+    createWorkerCodeGraphStatusStreamHandlers(buildStatuses);
   /**
    * Every read resolves its worktree first, so the synchronous ports find it;
    * a worktree this daemon can't resolve is the reads' own not-found refusal.
@@ -808,7 +816,10 @@ export async function createDaemonCodeGraphModule(
             poll = undefined;
             launchSignal.abort();
             await Promise.all([
-              builds.cancelAll().then(() => builds.setQueueListener(null)),
+              builds.cancelAll().then(() => {
+                builds.setQueueListener(null);
+                builds.setBuildStatusListener(null);
+              }),
               reads.shutdown(),
               fingerprints.shutdown(),
             ]);
@@ -841,7 +852,7 @@ export async function createDaemonCodeGraphModule(
         ...buildHandlers.instructions,
         ...readHandlers.instructions,
       },
-      streams: { ...queueStreams.streams },
+      streams: { ...queueStreams.streams, ...statusStreams.streams },
     },
   });
 }

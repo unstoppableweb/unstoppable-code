@@ -1,7 +1,14 @@
 import type { JSX } from 'react';
 import { TitlebarIconButton } from '@canopy/ui-shared';
 import { BackIcon, ForwardIcon } from '@canopy/ui-shared/icons/AppIcons';
-import { useNavigationHistoryStore } from '@/stores/navigationHistoryStore';
+import {
+  isAppAdvisorDocked,
+  useAppAdvisorStore,
+} from '@/stores/appAdvisorStore';
+import {
+  isBackAvailable,
+  useNavigationHistoryStore,
+} from '@/stores/navigationHistoryStore';
 
 interface HistoryArrowButtonProps {
   direction: 'back' | 'forward';
@@ -35,6 +42,8 @@ function HistoryArrowButton({
  */
 export function NavigationHistoryButtons(): JSX.Element {
   const canGoBack = useNavigationHistoryStore((s) => s.canGoBack);
+  // Back also closes the docked Orchestrator page (CAN-9059).
+  const docked = useAppAdvisorStore(isAppAdvisorDocked);
   const canGoForward = useNavigationHistoryStore((s) => s.canGoForward);
   const goBack = useNavigationHistoryStore((s) => s.goBack);
   const goForward = useNavigationHistoryStore((s) => s.goForward);
@@ -46,7 +55,7 @@ export function NavigationHistoryButtons(): JSX.Element {
     >
       <HistoryArrowButton
         direction="back"
-        enabled={canGoBack}
+        enabled={isBackAvailable(canGoBack, docked)}
         onClick={() => void goBack()}
       />
       <HistoryArrowButton

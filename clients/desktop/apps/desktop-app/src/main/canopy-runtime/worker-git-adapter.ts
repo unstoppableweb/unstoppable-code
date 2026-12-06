@@ -40,6 +40,7 @@ import {
   createWorkerGitBranchWriteHandlers,
   createWorkerGitDiffHandlers,
   createWorkerGitExecutableHandlers,
+  createWorkerGitFactsHandlers,
   createWorkerGitRemoteHandlers,
   createWorkerGitWorktreeHealthHandlers,
   WorkerGitScopeError,
@@ -54,6 +55,8 @@ import {
   type WorkerGitDiffHost,
   type WorkerGitExecutableHandlers,
   type WorkerGitExecutableHost,
+  type WorkerGitFactsHandlers,
+  type WorkerGitFactsHost,
   type WorkerGitRemoteHandlers,
   type WorkerGitRemoteHost,
   type WorkerGitWorktreeHealthHandlers,
@@ -66,10 +69,12 @@ import {
   gitBranchWritePort,
   gitChangeSetReads,
   isGitRepo,
+  readBranchPublication,
   readDiffShortstat,
   readGitQuotePath,
 } from '../lib/git';
 import { gitPatchReads } from '../lib/git-patch-reads';
+import { readDesktopGitFact } from '../lib/git-ref-facts';
 import {
   nameStatusNeedsShortstat,
   untrackedListingNeedsQuotePath,
@@ -617,6 +622,40 @@ export const desktopWorkerGitBranchWriteHost: WorkerGitBranchWriteHost<string> =
     deletePort: (repoPath) => gitBranchDeletePort(repoPath),
   };
 
+/**
+ * The host for `worker.git.mergeBase.get` and `worker.git.branch.publication.get`
+ * (CAN-6803): trusted records locate the checkout as the diff reads do, or
+ * the recorded reference repository; publication keeps today's helper.
+ */
+export const desktopWorkerGitFactsHost: WorkerGitFactsHost<string> = {
+  // No enrolled targets: any explicit target is refused.
+  authorityId: LOCAL_DESKTOP_AUTHORITY_ID,
+  resolveRepository: async (scope, context) => {
+    if (scope.worktreeId !== undefined) {
+      const checkout = await resolveDiffRepository({
+        scope: { workspaceId: scope.workspaceId, worktreeId: scope.worktreeId },
+        repoId: scope.repoId ?? WORKSPACE_ROOT_REPO_ID,
+        // Only the scope and repository id select the checkout.
+        head: 'HEAD',
+      });
+      if (checkout === null)
+        throw new WorkerGitScopeError(
+          'unsupported',
+          'The repository is not in this worktree.',
+        );
+      return checkout;
+    }
+    const configured = await desktopWorkerGitBranchWriteHost.resolveRepository(
+      scope,
+      context,
+    );
+    return resolveWorkspaceReferenceRepoPath(configured, context.signal);
+  },
+  read: (repoPath, read, context) =>
+    readDesktopGitFact(repoPath, read, context.signal),
+  publication: (repoPath) => readBranchPublication(repoPath),
+};
+
 /** `worker.git.*` handlers over the desktop hosts. */
 export function createWorkerGitAdapter(
   host: WorkerGitBranchListHost<string> = desktopWorkerGitBranchListHost,
@@ -625,12 +664,14 @@ export function createWorkerGitAdapter(
   healthHost: WorkerGitWorktreeHealthHost<DesktopHealthWorktree> = desktopWorkerGitWorktreeHealthHost,
   diffHost: WorkerGitDiffHost<string> = desktopWorkerGitDiffHost,
   branchWriteHost: WorkerGitBranchWriteHost<string> = desktopWorkerGitBranchWriteHost,
+  factsHost: WorkerGitFactsHost<string> = desktopWorkerGitFactsHost,
 ): {
   queries: WorkerGitBranchListHandlers &
     WorkerGitExecutableHandlers &
     WorkerGitRemoteHandlers &
     WorkerGitWorktreeHealthHandlers &
-    WorkerGitDiffHandlers;
+    WorkerGitDiffHandlers &
+    WorkerGitFactsHandlers;
   instructions: WorkerGitBranchWriteHandlers;
 } {
   return {
@@ -640,6 +681,7 @@ export function createWorkerGitAdapter(
       ...createWorkerGitRemoteHandlers(remoteHost),
       ...createWorkerGitWorktreeHealthHandlers(healthHost),
       ...createWorkerGitDiffHandlers(diffHost),
+      ...createWorkerGitFactsHandlers(factsHost),
     },
     instructions: createWorkerGitBranchWriteHandlers(branchWriteHost),
   };

@@ -50,12 +50,19 @@ import {
   normalizeManagedDelegationMaxDepth,
 } from '@canopy/protocol/delegation/discovery';
 import { captureActivePlanContext } from '@/stores/activePlanStore';
+import {
+  isAppAdvisorDocked,
+  useAppAdvisorStore,
+} from '@/stores/appAdvisorStore';
 import { useChatStore } from '@/stores/chatStore';
 import { useFeatureFlagsStore } from '@/stores/featureFlagsStore';
 import { useFileLabelsStore } from '@/stores/fileLabelsStore';
 import { desktopFileSessionController } from '@/lib/file-viewer/desktop-file-session-controller';
 import { useStandaloneChatStore } from '@/stores/standaloneChatStore';
-import { useNavigationHistoryStore } from '@/stores/navigationHistoryStore';
+import {
+  isBackAvailable,
+  useNavigationHistoryStore,
+} from '@/stores/navigationHistoryStore';
 import { useWorkspaceContextStore } from '@/stores/workspaceContextStore';
 import { useNavigationStore } from '@/stores/navigationStore';
 import { usePipelineRunsStore } from '@/stores/pipelineRunsStore';
@@ -397,7 +404,10 @@ export function buildCurrentUiStateSnapshot(
       : {}),
     ...(orgProjectsSnapshot ? { orgProjects: orgProjectsSnapshot } : {}),
     navigationHistory: {
-      canGoBack: navigationHistory.canGoBack,
+      canGoBack: isBackAvailable(
+        navigationHistory.canGoBack,
+        isAppAdvisorDocked(useAppAdvisorStore.getState()),
+      ),
       canGoForward: navigationHistory.canGoForward,
     },
     changedFilesFilter: {

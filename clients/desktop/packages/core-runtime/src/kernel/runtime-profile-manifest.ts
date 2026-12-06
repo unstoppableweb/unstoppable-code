@@ -1,4 +1,5 @@
 import {
+  WORKER_GIT_FACT_QUERY_DEFINITIONS,
   CANOPY_QUERY_DEFINITIONS,
   CANOPY_INSTRUCTION_DEFINITIONS,
   CANOPY_STREAM_DEFINITIONS,
@@ -17,6 +18,7 @@ import {
   CORE_OPERATION_LEDGER_INSTRUCTION_DEFINITIONS,
   CORE_OPERATION_LEDGER_QUERY_DEFINITIONS,
   CORE_OPERATION_LEDGER_STREAM_DEFINITIONS,
+  CORE_ARCHIVE_QUERY_DEFINITIONS,
   CORE_PLAN_QUERY_DEFINITIONS,
   CORE_MUTATION_FENCE_STREAM_DEFINITIONS,
   CORE_W5_RECOVERY_INSTRUCTIONS,
@@ -60,6 +62,7 @@ export type RuntimeOperationKind = 'query' | 'instruction' | 'stream';
 
 const CATALOG = {
   query: {
+    ...WORKER_GIT_FACT_QUERY_DEFINITIONS,
     ...CANOPY_QUERY_DEFINITIONS,
     ...CORE_TRANSPORT_QUERY_DEFINITIONS,
     // Admission only: the daemon explicitly installs these, never Electron.
@@ -81,6 +84,9 @@ const CATALOG = {
     // Admission only: the daemon's tracked plan reads.
     'core.plan.list': CORE_PLAN_QUERY_DEFINITIONS['core.plan.list'],
     'core.plan.get': CORE_PLAN_QUERY_DEFINITIONS['core.plan.get'],
+    // Admission only: the daemon's archived container list (CAN-4098).
+    'core.archive.container.list':
+      CORE_ARCHIVE_QUERY_DEFINITIONS['core.archive.container.list'],
   },
   instruction: {
     ...CANOPY_INSTRUCTION_DEFINITIONS,

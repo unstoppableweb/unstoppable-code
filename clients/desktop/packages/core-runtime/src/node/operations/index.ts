@@ -22,9 +22,14 @@ export {
   type CoreOperationLedgerHandlers,
 } from './ledger-handlers';
 export {
+  REMOTE_OPERATION_ADMIT_WITHIN_MS,
   RemoteOperationService,
+  isOwnerConnectionLate,
+  ownerSessionAnswering,
   type OperationLedgerEventFrame,
   type OperationLedgerTransport,
+  type OwnerLiveness,
+  type OwnerLivenessSignal,
   type RemoteOperationServiceOptions,
 } from './remote';
 export {

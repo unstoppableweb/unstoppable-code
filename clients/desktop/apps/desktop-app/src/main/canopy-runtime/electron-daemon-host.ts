@@ -101,6 +101,7 @@ import {
   CORE_PULL_REQUEST_MERGE_QUEUE_QUERY_DEFINITIONS,
   CORE_WORKSPACE_INSTRUCTIONS_QUERIES,
   ANNOTATION_QUERY_DEFINITIONS,
+  CORE_ARCHIVE_QUERY_DEFINITIONS,
   WORKER_SCRIPT_STREAM_DEFINITIONS,
   WORKER_TERMINAL_INSTRUCTION_DEFINITIONS,
   WORKER_TERMINAL_QUERY_DEFINITIONS,
@@ -225,6 +226,9 @@ export const ELECTRON_DAEMON_DEFINITIONS = {
       CORE_WORKSPACE_INSTRUCTIONS_QUERIES['core.workspace.instructions.get'],
     // Eligible local annotation document and thread reads (CAN-4735).
     ...ANNOTATION_QUERY_DEFINITIONS,
+    // Eligible local archived container lists (CAN-4098).
+    'core.archive.container.list':
+      CORE_ARCHIVE_QUERY_DEFINITIONS['core.archive.container.list'],
   },
   instructions: {
     // CAN-5908: typing only; no production entry route is selected.

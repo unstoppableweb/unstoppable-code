@@ -111,8 +111,12 @@ import { SettingsGearButton } from './RunOutputControls';
 import { useScriptsSectionHostModel } from './ScriptsSection';
 import { useAutoExpandActivityRail } from './useAutoExpandActivityRail';
 import { useActivitySectionOrder } from './useActivitySectionOrder';
-import { usePairedActivityReads } from './usePairedActivityReads';
+import {
+  usePairedActivityReads,
+  usePairedPullRequestReads,
+} from './usePairedActivityReads';
 import { PairedActivityUpdateNotice } from './PairedActivityUpdateNotice';
+import { usePairedPullRequestLoad } from './PullRequestSection';
 import { useHiddenRailContentMounted } from './useHiddenRailContentMounted';
 
 const LazyCostActivityPreviewSection = lazy(() =>
@@ -447,6 +451,8 @@ function SharedActivityPanelAdapterContents({
   const summaryRefreshEnabled =
     worktreeSummaryEnabled && pairedReads === 'local';
   usePairedSummaryLoad(chromeScope.projectId, chromeScope.worktreeId);
+  // Its pull request, read-only from that computer (CAN-7778).
+  usePairedPullRequestLoad(chromeScope.projectId, chromeScope.worktreeId);
   const refreshWorktreeSummary = useActivityStore(
     (state) => state.refreshWorktreeSummary,
   );
@@ -841,6 +847,8 @@ function SharedActivityPanelAdapterContents({
         }
       : {}),
   };
+  // An older paired computer serves no pull request: say so, not "0".
+  const pairedPrReads = usePairedPullRequestReads(chromeScope.projectId);
   const prCount = useGitHubStore(
     (state) =>
       state.prStatuses[worktreeKey]?.repos.filter(
@@ -879,7 +887,8 @@ function SharedActivityPanelAdapterContents({
             ) : (
               String(changedFilesTotalFileCount ?? 0)
             ),
-          'pull-request': String(prCount),
+          'pull-request':
+            pairedPrReads === 'update' ? 'Update needed' : String(prCount),
           'mcp-servers': String(
             cloudMcp.active
               ? cloudMcp.servers.length

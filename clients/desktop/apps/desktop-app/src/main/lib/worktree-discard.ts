@@ -77,6 +77,7 @@ import {
   withWorktreeDiscardLifecycle,
   type DestructiveRecoveryRecord,
 } from './w5-destructive-recovery';
+import { destructiveFailureRecord } from './destructive-failure-context';
 import {
   isArchivedContainerSnapshotRef,
   deleteArchivedContainerSnapshotRef,
@@ -1886,6 +1887,43 @@ export function isDiscardDescribedArchiveRefusal(error: unknown): boolean {
   );
 }
 
+const INTERRUPTED_ARCHIVE_REFUSAL =
+  'An interrupted archive needs manual recovery. Preserve its remaining checkout, retained payload and journals.';
+
+/**
+ * A failure of this worktree's own archive or delete whose journal, as saved,
+ * is still that failure's, recovery-required and owned by no running
+ * lifecycle. The failure's remembered copy predates its recovery-required
+ * save, so the saved journal decides. A retry resumes such a capture, so
+ * without this a persistent failure never reaches the typed path.
+ */
+async function isStrandedOwnLifecycleFailure(
+  error: unknown,
+  request: { workspaceId: string; worktreeId: string },
+  expectedCreatedAt: string | undefined,
+): Promise<boolean> {
+  const failed = destructiveFailureRecord(error);
+  if (failed === undefined || expectedCreatedAt === undefined) return false;
+  const record = await readDestructiveRecovery(
+    request.workspaceId,
+    request.worktreeId,
+  ).catch(() => null);
+  return (
+    record !== null &&
+    record.operationId === failed.operationId &&
+    record.state === 'recovery-required' &&
+    (record.operation === 'worktree-archive' ||
+      record.operation === 'worktree-delete') &&
+    record.workspaceId === request.workspaceId &&
+    record.worktreeId !== undefined &&
+    worktreeSavedReferences(request.workspaceId, request.worktreeId).includes(
+      record.worktreeId,
+    ) &&
+    record.createdAt === expectedCreatedAt &&
+    isDestructiveRecoveryOwnerless(record)
+  );
+}
+
 /** A refused shape for legacy clients when secondary inspection itself fails. */
 function unavailableDiscardDescription(
   workspaceId: string,
@@ -1959,9 +1997,19 @@ export async function withTypedArchiveRefusal<
         );
       return result;
     } catch (error) {
-      const recoveryRequired =
+      const refusedRecoveryRequired =
         error instanceof W5CommitRefusedError &&
         error.reason === 'recovery-required';
+      const stranded =
+        request.typedRefusal === true &&
+        !refusedRecoveryRequired &&
+        !isDiscardDescribedArchiveRefusal(error) &&
+        (await isStrandedOwnLifecycleFailure(
+          error,
+          request,
+          expectedCreatedAt,
+        ));
+      const recoveryRequired = refusedRecoveryRequired || stranded;
       const recoveryRequest: WorktreeRecoveryContext = {
         workspaceId: request.workspaceId,
         worktreeId: request.worktreeId,
@@ -2008,9 +2056,11 @@ export async function withTypedArchiveRefusal<
               ? recovery.destination.reason === 'unreadable-entry'
                 ? LIFECYCLE_JOURNAL_UNREADABLE_REFUSAL
                 : LIFECYCLE_JOURNAL_DIRECTORY_UNREADABLE_REFUSAL
-              : error instanceof Error
-                ? error.message
-                : String(error),
+              : stranded
+                ? INTERRUPTED_ARCHIVE_REFUSAL
+                : error instanceof Error
+                  ? error.message
+                  : String(error),
           discard: journalReview
             ? unavailableDiscardDescription(
                 request.workspaceId,

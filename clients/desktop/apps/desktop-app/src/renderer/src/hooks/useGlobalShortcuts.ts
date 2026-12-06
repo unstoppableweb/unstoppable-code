@@ -28,6 +28,7 @@ import {
   isBrowserHistoryShortcutEvent,
   isDialogTarget,
   isEditableTarget,
+  isHistoryChordClaimed,
   isShortcutEvent,
   isTerminalTarget,
   type CommandId,
@@ -512,11 +513,8 @@ export function handleGlobalShortcutKeyDown(
   // process instead. Unavailable directions are safe, unclaimed no-ops.
   const isBackChord = isBrowserHistoryShortcutEvent(event, 'ArrowLeft');
   const isForwardChord = isBrowserHistoryShortcutEvent(event, 'ArrowRight');
-  if (
-    (isBackChord || isForwardChord) &&
-    !isEditableTarget(event.target) &&
-    !isTerminalTarget(event.target)
-  ) {
+  // A focused handler that already took the chord keeps it (CAN-9059).
+  if ((isBackChord || isForwardChord) && !isHistoryChordClaimed(event)) {
     // A merely visible browser panel never steals the chord — `event.target`
     // must sit inside the browser surface for the browser to win.
     if (isBrowserSurfaceTarget(event.target)) {

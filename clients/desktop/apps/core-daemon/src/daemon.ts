@@ -204,6 +204,11 @@ import {
   gitReferenceRepoRoot,
 } from '@canopy/core-runtime/node/workspace/daemon-workspace-instructions';
 import {
+  CORE_ARCHIVE_LIST_CALLER_GRANTS,
+  createCoreArchiveListReadModule,
+} from '@canopy/core-runtime/node/archive/daemon-archive-reads';
+import { createDaemonArchiveListHost } from './archive-reads-source';
+import {
   CORE_ANNOTATION_READ_CALLER_GRANTS,
   createCoreAnnotationReadModule,
   createDaemonAnnotationReadHost,
@@ -268,6 +273,7 @@ import {
   unavailableDaemonW5HostService,
 } from './w5-host-health';
 import { unavailableDaemonAgentHostService } from './agent-host-health';
+import type { CreateDaemonAgentHost, DaemonAgentHost } from './agent-host';
 import { createDaemonOperationLedgerFailures } from './operation-ledger-health';
 import { createDaemonExecutionSampleFailures } from './execution-health';
 
@@ -394,6 +400,10 @@ function connectionCaller(
       ...CORE_WORKSPACE_INSTRUCTIONS_CALLER_GRANTS,
       // Annotation reads, served from this root's files (CAN-4735).
       ...CORE_ANNOTATION_READ_CALLER_GRANTS,
+      // CAN-4098: archived container lists, served from this root's files,
+      // only for the launching desktop's proven peer, as Electron main routes
+      // them; other peers, windows included, are refused.
+      ...(peer && window === null ? CORE_ARCHIVE_LIST_CALLER_GRANTS : []),
       ...pipelineGrants,
       ...executionGrants,
       ...operationGrants,
@@ -721,6 +731,13 @@ export interface StartCanopyDaemonOptions extends CanopyDaemonArguments {
     readonly ownership: readonly StorageOwnershipRow[];
   };
   /**
+   * Test seam for the agent host factory (CAN-6995 S6c), as `createW5Host` is
+   * for W5. Called only when the ownership rows hand the daemon every agent
+   * namespace, in the bundled composition. No build supplies a factory of its
+   * own yet, so a selection without one stays `not_composed`.
+   */
+  readonly createAgentHost?: CreateDaemonAgentHost;
+  /**
    * Trusted test composition only (CAN-8106): ownership rows that replace the
    * compiled ones for the preferences row's gate and every write, and a
    * ledger for the format migrations the daemon runs at load in place of the
@@ -960,15 +977,29 @@ const DAEMON_PREFERENCE_LOG: DaemonPreferenceLog = {
   },
 };
 
+type AgentHostSelection =
+  | {
+      readonly kind: 'composed';
+      readonly create: CreateDaemonAgentHost;
+      readonly ownership: readonly StorageOwnershipRow[];
+    }
+  | { readonly kind: 'not_composed' };
+
 /**
- * Whether the ownership rows hand this daemon the agent host: compiled
+ * The agent host when the ownership rows hand it to this daemon: compiled
  * ownership, never a runtime opt-in, as for W5. The compiled rows keep every
  * agent namespace with Electron main, so production selects nothing. Split
  * mode hosts none.
  */
-function selectAgentHost(options: StartCanopyDaemonOptions): boolean {
-  if (options.splitWorker) return false;
-  return isAgentDaemonHostingRequired(options.agentHost?.ownership);
+function selectAgentHost(
+  options: StartCanopyDaemonOptions,
+): AgentHostSelection | undefined {
+  if (options.splitWorker) return undefined;
+  const ownership = options.agentHost?.ownership ?? STORAGE_OWNERSHIP;
+  if (!isAgentDaemonHostingRequired(ownership)) return undefined;
+  return options.createAgentHost
+    ? { kind: 'composed', create: options.createAgentHost, ownership }
+    : { kind: 'not_composed' };
 }
 
 /**
@@ -1495,6 +1526,10 @@ async function startOwnedDaemon(
       | undefined;
     // CAN-8801: workspace instruction reads with the daemon's Git reader.
     let workspaceInstructions: RuntimeModule | undefined;
+    // CAN-4098: the archived container list, read-only over main's archive.
+    const archiveReads = createCoreArchiveListReadModule(
+      createDaemonArchiveListHost({ dataRoot: canonicalDataRoot }),
+    );
     // CAN-4735: the annotation reads, for scopes this root tracks.
     const annotationReads = createCoreAnnotationReadModule(
       createDaemonAnnotationReadHost({
@@ -1515,11 +1550,14 @@ async function startOwnedDaemon(
     // CAN-8106: only where the rows make the daemon the preferences writer.
     let preferenceDocument: DaemonPreferenceDocument | undefined;
     const identity = { runtimeId: randomUUID(), hostId: 'local', authorityId };
+    const agentHostSelection = selectAgentHost(options);
+    // CAN-6995 S6c: only where the rows hand the daemon every agent namespace.
+    let agentHost: DaemonAgentHost | undefined;
     const services = [
       ...(options.services ?? []),
       ...(w5Unavailable ? [unavailableDaemonW5HostService(w5Unavailable)] : []),
-      // CAN-6995: no build composes the agent host yet, so a selection is degraded.
-      ...(selectAgentHost(options)
+      // No build composes the agent host yet, so a selection without a factory is degraded.
+      ...(agentHostSelection?.kind === 'not_composed'
         ? [unavailableDaemonAgentHostService('not_composed')]
         : []),
     ];
@@ -1566,6 +1604,7 @@ async function startOwnedDaemon(
           }),
         ),
         annotationReads,
+        archiveReads,
         services: [...services, supervisor.service],
       });
     } else {
@@ -1822,6 +1861,11 @@ async function startOwnedDaemon(
           ...(owner && { owner }),
         });
       }
+      if (agentHostSelection?.kind === 'composed')
+        agentHost = agentHostSelection.create({
+          canonicalDataRoot,
+          ownership: agentHostSelection.ownership,
+        });
       runtime = await createCanopyDaemonGraph({
         identity,
         vault: vaultModule,
@@ -1874,6 +1918,7 @@ async function startOwnedDaemon(
         ...(pullRequestReads && { pullRequestReads: pullRequestReads.module }),
         ...(workspaceInstructions && { workspaceInstructions }),
         annotationReads,
+        archiveReads,
         ...(pipelines && { pipelines }),
         ...(execution && { execution }),
         ...(operations && { operations }),
@@ -1888,6 +1933,12 @@ async function startOwnedDaemon(
             ...preferenceDocument.events,
           ],
           daemonEpoch,
+        }),
+        ...(agentHost && {
+          agentHost: {
+            service: agentHost.service,
+            modules: agentHost.modules ?? [],
+          },
         }),
       });
     }
@@ -2099,6 +2150,7 @@ async function startOwnedDaemon(
             plane === 'worker' ||
             name === 'core.worktree.residue.get' ||
             name === 'core.workspace.instructions.get' ||
+            name === 'core.archive.container.list' ||
             name === 'core.annotation.document.get' ||
             name === 'core.annotation.thread.get' ||
             name === 'core.annotation.thread.list' ||

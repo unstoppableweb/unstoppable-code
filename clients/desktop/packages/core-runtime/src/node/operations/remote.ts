@@ -102,6 +102,65 @@ export interface RemoteOperationServiceOptions {
   readonly ownerRun?: string;
   /** As `OperationServiceOptions.onError`. */
   readonly onError?: (error: unknown, context: string) => void;
+  /**
+   * How long an admission's session must answer when the background service
+   * might not be running, in ms; {@link REMOTE_OPERATION_ADMIT_WITHIN_MS} by
+   * default.
+   */
+  readonly admitWithinMs?: number;
+  /**
+   * How long a live check waits for a running service's session, in ms;
+   * {@link REMOTE_OPERATION_LIVE_SESSION_CEILING_MS} by default.
+   */
+  readonly liveSessionCeilingMs?: number;
+  /**
+   * Whether the background service holding the ledger runs (CAN-6986). Read
+   * before each admission; without it the service is taken as running.
+   */
+  readonly liveness?: OwnerLivenessSignal;
+}
+
+/**
+ * Whether the background service holding the ledger runs (CAN-6986):
+ * `not-running` only on a real signal that it doesn't, `unconfirmed` when
+ * that can't be told, `running` otherwise.
+ */
+export type OwnerLiveness = 'running' | 'unconfirmed' | 'not-running';
+
+export interface OwnerLivenessSignal {
+  read(): Promise<OwnerLiveness>;
+  /** Calls `listener` when the answer may have changed; returns its unsubscribe. */
+  onChange?(listener: () => void): () => void;
+}
+
+/**
+ * How long an admission's session must answer when the background service
+ * might not be running (CAN-6986), before it is refused as not running. A
+ * service known to run is never cut at this bound. A connection still being
+ * made keeps going for later calls.
+ */
+export const REMOTE_OPERATION_ADMIT_WITHIN_MS = 1_500;
+
+/**
+ * The longest a live check waits for a running service's session (CAN-6986)
+ * before it is refused as late, so a session that never comes can't hold a
+ * send forever.
+ */
+export const REMOTE_OPERATION_LIVE_SESSION_CEILING_MS = 30_000;
+
+/** What an admission's unavailable error carries when no owner connection came. */
+const OWNER_CONNECTION_LATE = Object.freeze({ ownerConnection: 'late' });
+
+/**
+ * Whether `error` is an admission refused because the owner connection
+ * didn't come within its deadline (CAN-6986): nothing was sent, and the
+ * person can try again once the background service runs.
+ */
+export function isOwnerConnectionLate(error: unknown): boolean {
+  return (
+    error instanceof OperationLedgerError &&
+    error.underlying === OWNER_CONNECTION_LATE
+  );
 }
 
 const AWAITING_PAGE = 500;
@@ -185,6 +244,21 @@ function isLostReply(payload: CanopyErrorPayload): boolean {
   );
 }
 
+/** A typed reply the daemon sent, not a reply lost on the way or a cancel. */
+function daemonAnswered(error: unknown): boolean {
+  const raw =
+    typeof error === 'object' && error !== null && 'payload' in error
+      ? error.payload
+      : undefined;
+  const payload =
+    raw === undefined ? null : CanopyErrorPayloadSchema.safeParse(raw);
+  return (
+    payload?.success === true &&
+    payload.data.kind !== 'cancelled' &&
+    !isLostReply(payload.data)
+  );
+}
+
 function closedError(): OperationLedgerError {
   return new OperationLedgerError(
     'STORAGE_UNAVAILABLE',
@@ -241,6 +315,59 @@ interface EventsPlan {
 
 /** An empty or failed stream may be reopened this many times in a row. */
 const EVENT_REOPENS_MAX = 3;
+
+/** The refusal of an admission no running background service would take. */
+function notRunningRefusal(): OperationLedgerError {
+  return new OperationLedgerError(
+    'WRITER_UNAVAILABLE',
+    "The background service isn't running.",
+    OWNER_CONNECTION_LATE,
+  );
+}
+
+/**
+ * `work`'s answer, or the ledger's unavailable error once `ms` pass without
+ * it. The work itself is left to finish for later calls.
+ */
+function settleWithin<T>(work: Promise<T>, ms: number): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const late = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(notRunningRefusal()), ms);
+    timer.unref?.();
+  });
+  work.catch(() => undefined);
+  return Promise.race([work, late]).finally(() => clearTimeout(timer));
+}
+
+/**
+ * Whether an owner session still answers (CAN-6986): one ledger read within
+ * `within`, or the late refusal an admission would get. Any answer from the
+ * daemon, a value or a typed error, is alive; only a session that can't be
+ * had, a lost reply or silence is late. A cached session can outlive its
+ * daemon, so anything that would trust it while health is degraded probes it
+ * this way. Records nothing.
+ */
+export async function ownerSessionAnswering(
+  transport: Promise<OperationLedgerTransport> | OperationLedgerTransport,
+  within: number = REMOTE_OPERATION_ADMIT_WITHIN_MS,
+): Promise<void> {
+  const answered = (async (): Promise<void> => {
+    const client = await transport;
+    try {
+      await client.query('core.operationLedger.get', {
+        operationId: randomUUID(),
+      });
+    } catch (error) {
+      if (!daemonAnswered(error)) throw error;
+    }
+  })();
+  try {
+    await settleWithin(answered, within);
+  } catch (error) {
+    if (isOwnerConnectionLate(error)) throw error;
+    throw notRunningRefusal();
+  }
+}
 
 export class RemoteOperationService implements OperationServicePort {
   private readonly domains = new Map<string, OperationDomain>();
@@ -314,6 +441,37 @@ export class RemoteOperationService implements OperationServicePort {
     await this.connected();
   }
 
+  /**
+   * Whether an admission would get its session (CAN-6986), as the admission
+   * would: refused at once while the background service doesn't run, made to
+   * answer in time while that can't be told, and otherwise waited for. With
+   * `live`, the session must also answer one ledger read in time: while the
+   * service runs, the session is waited for up to a ceiling and only that
+   * read is bounded. Sends no admission and records nothing, so a send can
+   * check it before saving anything.
+   */
+  async admitting(options?: { readonly live?: boolean }): Promise<void> {
+    if (!options?.live) {
+      await this.session(this.admitWithin());
+      return;
+    }
+    const liveness = await this.liveness();
+    if (liveness === 'not-running') throw notRunningRefusal();
+    if (liveness === 'running') {
+      const { transport } = await settleWithin(
+        this.unlessStopped(this.openSession()),
+        this.options.liveSessionCeilingMs ??
+          REMOTE_OPERATION_LIVE_SESSION_CEILING_MS,
+      );
+      await ownerSessionAnswering(transport, this.admitWithin());
+      return;
+    }
+    await ownerSessionAnswering(
+      this.session().then(({ transport }) => transport),
+      this.admitWithin(),
+    );
+  }
+
   /** The ledger's identity, as its event cursors name it. */
   async ledgerId(): Promise<string> {
     const { ledgerId } = await this.session();
@@ -373,20 +531,30 @@ export class RemoteOperationService implements OperationServicePort {
     request: Parameters<OperationService['admit']>[0],
   ): ReturnType<OperationService['admit']> {
     if (!request.receipt)
-      return (await this.instruct('core.operationLedger.admit', { request }))
-        .result;
+      return (
+        await this.instruct(
+          'core.operationLedger.admit',
+          { request },
+          this.admitWithin(),
+        )
+      ).result;
     const receipt = { ...request.receipt, attemptToken: randomUUID() };
     try {
       return (
-        await this.instruct('core.operationLedger.admit', {
-          request: { ...request, receipt },
-        })
+        await this.instruct(
+          'core.operationLedger.admit',
+          { request: { ...request, receipt } },
+          this.admitWithin(),
+        )
       ).result;
     } catch (error) {
       if (!(error instanceof OperationLedgerOutcomeUnknownError)) throw error;
       let lookup: Awaited<ReturnType<OperationService['lookupReceipt']>>;
       try {
-        lookup = await this.lookupReceipt(request.kind, receipt);
+        lookup = await settleWithin(
+          this.lookupReceipt(request.kind, receipt),
+          this.admitWithin(),
+        );
       } catch {
         throw error;
       }
@@ -839,11 +1007,66 @@ export class RemoteOperationService implements OperationServicePort {
    * new client is a new owner session: its domains are claimed again and
    * the ledger starts a new run.
    */
-  private async connected(): Promise<OperationLedgerTransport> {
-    return (await this.session()).transport;
+  private async connected(within?: number): Promise<OperationLedgerTransport> {
+    return (await this.session(within)).transport;
   }
 
-  private async session(): Promise<
+  private admitWithin(): number {
+    return this.options.admitWithinMs ?? REMOTE_OPERATION_ADMIT_WITHIN_MS;
+  }
+
+  /**
+   * With `within`, an admission's session (CAN-6986): refused at once while
+   * the background service doesn't run, before anything is sent; made to
+   * answer within `within` while that can't be told; and otherwise waited
+   * for as any call, never cut at `within`, refused only if the service is
+   * seen to stop meanwhile.
+   */
+  private async session(
+    within?: number,
+  ): Promise<SessionRun & { transport: OperationLedgerTransport }> {
+    if (within === undefined) return this.openSession();
+    const liveness = await this.liveness();
+    if (liveness === 'not-running') throw notRunningRefusal();
+    const opening = this.openSession();
+    if (liveness === 'running') return this.unlessStopped(opening);
+    await ownerSessionAnswering(
+      opening.then(({ transport }) => transport),
+      within,
+    );
+    return opening;
+  }
+
+  private async liveness(): Promise<OwnerLiveness> {
+    const { liveness } = this.options;
+    if (!liveness) return 'running';
+    try {
+      return await liveness.read();
+    } catch {
+      return 'unconfirmed';
+    }
+  }
+
+  /** `work`'s answer, or the refusal once the service is seen not running. */
+  private unlessStopped<T>(work: Promise<T>): Promise<T> {
+    const onChange = this.options.liveness?.onChange?.bind(
+      this.options.liveness,
+    );
+    if (!onChange) return work;
+    let stop = (): void => undefined;
+    const stopped = new Promise<never>((_, reject) => {
+      stop = onChange(() => {
+        void this.liveness().then((now) => {
+          if (now === 'not-running') reject(notRunningRefusal());
+        });
+      });
+    });
+    stopped.catch(() => undefined);
+    work.catch(() => undefined);
+    return Promise.race([work, stopped]).finally(() => stop());
+  }
+
+  private async openSession(): Promise<
     SessionRun & { transport: OperationLedgerTransport }
   > {
     if (this.closed) throw closedError();
@@ -1361,8 +1584,9 @@ export class RemoteOperationService implements OperationServicePort {
   private async instruct<N extends InstructionName>(
     name: N,
     params: CanopySchemaInput<Instructions[N]['params']>,
+    within?: number,
   ): Promise<CanopySchemaOutput<Instructions[N]['result']>> {
-    const transport = await this.connected();
+    const transport = await this.connected(within);
     return this.request(() => transport.instruction(name, params), name);
   }
 

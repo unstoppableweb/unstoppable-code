@@ -104,6 +104,19 @@ import {
 } from '@canopy/execution-engine/pipelines/config-paths';
 import { settleDetachedWork } from '@canopy/desktop-shared/node/lib/detached-work';
 import { controllerRemoteUrl } from '../remote-control/host/controller-remote-urls';
+import type { SidebarItem } from '@canopy/desktop-shared/types';
+import type {
+  ProjectsLoadResult,
+  WorkspaceReadRevisions,
+} from '@canopy/desktop-shared/workspace-read-revisions';
+import * as codeGraphBaseManager from '../lib/code-graph-base-manager';
+import * as githubPoller from '../lib/github-poller';
+import { getWorkspaceDir } from '../lib/paths';
+import { projectsLoadRevisions } from '../lib/projects-load-revisions';
+import { __resetSidebarItemsStateForTests } from '../lib/sidebar-items';
+import * as worktreesFileWatcher from '../lib/worktrees-file-watcher';
+import * as bridgeWindow from '../remote-control/host/bridge-window';
+import * as workspaceVisibility from '@canopy/desktop-shared/lib/workspace-visibility';
 const caller: CanopyCallerDescriptor = {
   principalId: 'local-desktop-user',
   clientInstanceId: 'source-golden',
@@ -671,3 +684,317 @@ it('leaves a credentialed canopy.json entry byte-identical when a controller add
   expect(readFileSync(manifestPath, 'utf8')).toBe(manifestBefore);
   expect(readFileSync(bindingsPath, 'utf8')).toBe(bindingsBefore);
 }, 30_000);
+
+// CAN-3798: projects:load publishes beside its rows exactly the revisions the
+// canonical core.workspace.list read publishes, taken from its own read, only
+// for workspaces its reply carries, and the same to a paired controller. Its
+// own data root and W5 authority, so the projects are born in the commit log.
+describe('projects:load revisions (CAN-3798)', () => {
+  const localSender = { id: 1 };
+  const remoteSender = { id: 4242 };
+  const protoId = '__proto__';
+  const writer: CanopyCallerDescriptor = {
+    ...caller,
+    clientInstanceId: 'projects-load-revisions-golden',
+    grants: [
+      'core.workspace.read',
+      'core.workspace.write',
+      'core.worktree.read',
+      'core.worktree.write',
+    ],
+  };
+  let revisionsRoot = '';
+  let revisionsRuntime: ReturnType<typeof createDesktopRuntime> | undefined;
+  let closeRevisionsStore: (() => Promise<void>) | undefined;
+  let alpha = '';
+  let beta = '';
+
+  async function call(
+    channel: string,
+    sender: { id: number },
+    request?: unknown,
+  ): Promise<unknown> {
+    const handler = mockHandlers.get(channel);
+    if (!handler) throw new Error(`missing handler ${channel}`);
+    return handler({ sender }, request);
+  }
+
+  async function load(sender = localSender): Promise<ProjectsLoadResult> {
+    const file = (await call(IPC_CHANNELS.projectsLoad, sender)) as
+      | ProjectsLoadResult
+      | undefined;
+    if (!file) throw new Error('projects:load answered nothing');
+    return file;
+  }
+
+  /** What the canonical list read publishes, in the side map's shape. */
+  async function canonicalRevisions(): Promise<WorkspaceReadRevisions> {
+    if (!revisionsRuntime) throw new Error('runtime not started');
+    const list = await revisionsRuntime.query(
+      'core.workspace.list',
+      {},
+      { caller: writer },
+    );
+    const workspaces = Object.fromEntries(
+      list.items.flatMap((item) =>
+        item.revision === undefined ? [] : [[item.workspaceId, item.revision]],
+      ),
+    );
+    return list.collectionRevision === undefined
+      ? { workspaces }
+      : { collection: list.collectionRevision, workspaces };
+  }
+
+  /** A project the W5 writer creates, so its files are born in the commit log. */
+  async function createProject(
+    name: string,
+    temporary = false,
+  ): Promise<string> {
+    if (!revisionsRuntime) throw new Error('runtime not started');
+    const key = `projects-load-revisions-${name}`;
+    const created = await revisionsRuntime.instruction(
+      'core.workspace.create',
+      {
+        name,
+        source: { kind: 'empty', workspaceKind: 'multi_repo' },
+        temporary,
+        _meta: { idempotencyKey: key },
+      },
+      { caller: writer, metadata: { idempotencyKey: key } },
+    );
+    if (!created.workspace) throw new Error(`${name} was not created`);
+    return created.workspace.workspaceId;
+  }
+
+  async function renameAll(suffix: string): Promise<void> {
+    const delivered: SidebarItem[] = (await load()).items;
+    await call(
+      IPC_CHANNELS.projectsSave,
+      localSender,
+      delivered.map((item) => ({ ...item, name: `${item.name} ${suffix}` })),
+    );
+  }
+
+  beforeEach(async () => {
+    revisionsRoot = realpathSync(
+      mkdtempSync(join(tmpdir(), 'projects-load-revisions-')),
+    );
+    process.env.CANOPY_DATA_DIR = revisionsRoot;
+    // The handlers' pollers, watchers and code-graph manager would outlive
+    // this data root; the loads under test need none of them.
+    jest
+      .spyOn(githubPoller, 'syncTrackedWorktrees')
+      .mockImplementation(() => undefined);
+    jest
+      .spyOn(codeGraphBaseManager, 'syncCodeGraphBaseRepositories')
+      .mockImplementation(() => undefined);
+    jest
+      .spyOn(worktreesFileWatcher, 'syncWorktreesFileWatchers')
+      .mockImplementation(() => undefined);
+    Object.assign(
+      jest.requireMock<Record<string, unknown>>(
+        '../lib/workspace-reference-repo-poller',
+      ),
+      { syncTrackedWorkspaces: jest.fn() },
+    );
+    // A remote-control bridge's sender; every other sender is a local window.
+    jest
+      .spyOn(bridgeWindow, 'resolveRemoteBridgeSender')
+      .mockImplementation((sender) =>
+        sender.id === remoteSender.id ? 'paired-mobile' : null,
+      );
+    __resetSidebarItemsStateForTests();
+    closeRevisionsStore = await installRoutedW5GoldenStore();
+    revisionsRuntime = createDesktopRuntime();
+    const window = new BrowserWindow();
+    registerProjectHandlers(
+      () => window,
+      revisionsRuntime,
+      () => writer,
+    );
+    alpha = await createProject('Alpha');
+    beta = await createProject('Beta');
+    __resetSidebarItemsStateForTests();
+  });
+
+  afterEach(async () => {
+    await settleDetachedWork();
+    await revisionsRuntime?.shutdown();
+    revisionsRuntime = undefined;
+    await closeRevisionsStore?.();
+    closeRevisionsStore = undefined;
+    jest.restoreAllMocks();
+    __resetSidebarItemsStateForTests();
+    rmSync(revisionsRoot, { recursive: true, force: true });
+  });
+
+  it('publishes the revisions core.workspace.list publishes after a logged change', async () => {
+    await renameAll('(2)');
+
+    const loaded = await load();
+    const canonical = await canonicalRevisions();
+
+    expect(loaded.revisions).toEqual(canonical);
+    expect(Object.keys(canonical.workspaces).sort()).toEqual(
+      [alpha, beta].sort(),
+    );
+    // Opaque tokens: whole revision numbers keyed by ids the rows carry,
+    // with no path, name or content.
+    const tokens = Object.values(loaded.revisions?.workspaces ?? {});
+    expect(
+      tokens.every((token) => Number.isSafeInteger(token) && token >= 0),
+    ).toBe(true);
+    expect(Number.isSafeInteger(loaded.revisions?.collection)).toBe(true);
+    const published = JSON.stringify(loaded.revisions);
+    for (const leak of [revisionsRoot, '/', '\\', 'Alpha', 'Beta'])
+      expect(published).not.toContain(leak);
+  }, 30_000);
+
+  it('publishes no revision for a workspace written outside the commit log', async () => {
+    await renameAll('(2)');
+    const manifest = join(getWorkspaceDir(beta), 'workspace.json');
+    const parsed: unknown = JSON.parse(readFileSync(manifest, 'utf8'));
+    writeFileSync(
+      manifest,
+      JSON.stringify({
+        ...(typeof parsed === 'object' && parsed !== null ? parsed : {}),
+        color: '#10B981',
+      }),
+    );
+    __resetSidebarItemsStateForTests();
+
+    const loaded = await load();
+    const canonical = await canonicalRevisions();
+
+    expect(loaded.revisions).toEqual(canonical);
+    expect(loaded.revisions?.workspaces[beta]).toBeUndefined();
+    expect(loaded.revisions?.workspaces[alpha]).toBe(
+      canonical.workspaces[alpha],
+    );
+  }, 30_000);
+
+  it('gives a paired controller the same revisions as the local window', async () => {
+    await renameAll('(2)');
+
+    const local = await load(localSender);
+    const remote = await load(remoteSender);
+
+    expect(remote.revisions).toEqual(local.revisions);
+    expect(Object.keys(remote.revisions?.workspaces ?? {}).length).toBe(2);
+    for (const reply of [local, remote]) {
+      const rows = new Set(reply.items.map((item) => item.id));
+      expect(
+        Object.keys(reply.revisions?.workspaces ?? {}).filter(
+          (id) => !rows.has(id),
+        ),
+      ).toEqual([]);
+    }
+  }, 30_000);
+
+  it('publishes no revision for a workspace the reply drops', async () => {
+    await renameAll('(2)');
+    // The reply's own visibility filter drops beta's row; the list read
+    // still holds beta's revision.
+    jest
+      .spyOn(workspaceVisibility, 'isRetiredTemporaryWorkspace')
+      .mockImplementation((item) => item.id === beta);
+
+    for (const sender of [localSender, remoteSender]) {
+      const loaded = await load(sender);
+      expect(loaded.items.map((item) => item.id)).not.toContain(beta);
+      expect((await canonicalRevisions()).workspaces[beta]).toBeDefined();
+      expect(Object.hasOwn(loaded.revisions?.workspaces ?? {}, beta)).toBe(
+        false,
+      );
+      expect(loaded.revisions?.workspaces[alpha]).toBeDefined();
+    }
+  }, 30_000);
+
+  it('publishes revisions only for workspaces its own reply carries', () => {
+    const eligible = (revision: number) =>
+      ({ status: 'eligible', revision }) as const;
+    const resource = {
+      completeness: 'complete',
+      filters: [],
+      external: [],
+    } as const;
+    // The list read holds a revision for a workspace the reply leaves out
+    // (a retired temporary one, filtered from the rows); it must not leak.
+    const read = {
+      provenance: {
+        resources: [
+          {
+            ...resource,
+            resource: { kind: 'workspaces' },
+            eligibility: eligible(4),
+          },
+          {
+            ...resource,
+            resource: { kind: 'workspace', workspaceId: 'shown' },
+            eligibility: eligible(2),
+          },
+          {
+            ...resource,
+            resource: { kind: 'workspace', workspaceId: 'retired' },
+            eligibility: eligible(9),
+          },
+        ],
+      },
+    } as const;
+
+    expect(projectsLoadRevisions(read, ['shown'])).toEqual({
+      collection: 4,
+      workspaces: { shown: 2 },
+    });
+    expect(projectsLoadRevisions(read, [])).toEqual({
+      collection: 4,
+      workspaces: {},
+    });
+  });
+
+  // No logged create can mint this id (the slug drops underscores), so the
+  // map is driven from a read's provenance: the schema accepts it, and
+  // filling a plain object by key would run the inherited setter.
+  it('keeps a workspace whose id is __proto__ as its own entry', () => {
+    const eligible = (revision: number) =>
+      ({ status: 'eligible', revision }) as const;
+    const resource = {
+      completeness: 'complete',
+      filters: [],
+      external: [],
+    } as const;
+
+    const revisions = projectsLoadRevisions(
+      {
+        provenance: {
+          resources: [
+            {
+              ...resource,
+              resource: { kind: 'workspaces' },
+              eligibility: eligible(3),
+            },
+            {
+              ...resource,
+              resource: { kind: 'workspace', workspaceId: protoId },
+              eligibility: eligible(7),
+            },
+            {
+              ...resource,
+              resource: { kind: 'workspace', workspaceId: 'alpha' },
+              eligibility: eligible(5),
+            },
+          ],
+        },
+      },
+      [protoId, 'alpha'],
+    );
+
+    expect(Object.hasOwn(revisions.workspaces, protoId)).toBe(true);
+    expect(Object.getPrototypeOf(revisions.workspaces)).toBe(Object.prototype);
+    expect(revisions).toEqual({
+      collection: 3,
+      workspaces: { [protoId]: 7, alpha: 5 },
+    });
+    expect(JSON.parse(JSON.stringify(revisions))).toEqual(revisions);
+  });
+});
