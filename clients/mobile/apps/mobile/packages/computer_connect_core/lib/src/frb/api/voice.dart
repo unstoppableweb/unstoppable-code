@@ -10,7 +10,7 @@ import 'package:freezed_annotation/freezed_annotation.dart' hide protected;
 part 'voice.freezed.dart';
 
 // These functions are ignored because they are not marked as `pub`: `new`
-// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `from`, `from`, `from`, `from`
+// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `from`, `from`, `from`, `from`, `from`, `from`
 
 // Rust type: RustOpaqueMoi<flutter_rust_bridge::for_generated::RustAutoOpaqueInner< VoiceService>>
 abstract class VoiceService implements RustOpaqueInterface {
@@ -37,36 +37,12 @@ abstract class VoiceService implements RustOpaqueInterface {
   /// Ends the call. Handed-off work keeps running.
   Future<void> hangup({required String callId});
 
-  /// Sends a confirmed handoff to the Orchestrator as this phone's message.
-  Future<HandoffSentView> sendHandoff({
-    required String callId,
-    required String handoffId,
-    required String title,
-    required String request,
-  });
-
+  /// Offers the phone's media for a call with `target`'s chat.
   Future<VoiceStartView> start({
     required String callId,
     required String offerSdp,
+    required VoiceChatTarget target,
   });
-}
-
-class HandoffSentView {
-  final String worktreeId;
-  final String chatId;
-
-  const HandoffSentView({required this.worktreeId, required this.chatId});
-
-  @override
-  int get hashCode => worktreeId.hashCode ^ chatId.hashCode;
-
-  @override
-  bool operator ==(Object other) =>
-      identical(this, other) ||
-      other is HandoffSentView &&
-          runtimeType == other.runtimeType &&
-          worktreeId == other.worktreeId &&
-          chatId == other.chatId;
 }
 
 class IceCandidateView {
@@ -117,12 +93,52 @@ class IceServerView {
           credential == other.credential;
 }
 
+/// The computer's speech models while it downloads them for a call.
+class SpeechModelsView {
+  /// `downloading`, `verifying`, `installed` or `failed`.
+  final String state;
+  final int receivedBytes;
+  final int totalBytes;
+
+  /// `source_unavailable`, `network`, `checksum`, `storage` or
+  /// `cancelled`, while `failed`.
+  final String? failure;
+
+  const SpeechModelsView({
+    required this.state,
+    required this.receivedBytes,
+    required this.totalBytes,
+    this.failure,
+  });
+
+  @override
+  int get hashCode =>
+      state.hashCode ^
+      receivedBytes.hashCode ^
+      totalBytes.hashCode ^
+      failure.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is SpeechModelsView &&
+          runtimeType == other.runtimeType &&
+          state == other.state &&
+          receivedBytes == other.receivedBytes &&
+          totalBytes == other.totalBytes &&
+          failure == other.failure;
+}
+
 class VoiceCapabilitiesView {
   final bool available;
 
-  /// `disabled`, `speech_models_missing`, `language_model_unavailable`
-  /// or `busy`, when unavailable.
+  /// `disabled`, `speech_models_downloading`, `speech_models_unavailable`,
+  /// `speech_models_missing`, `language_model_unavailable`, `busy` or
+  /// `unsupported_version`, when unavailable.
   final String? reason;
+
+  /// With `speech_models_downloading` or `speech_models_unavailable`.
+  final SpeechModelsView? speechModels;
   final String? modelLabel;
 
   /// Replies come from a model on the computer (no hosted fallback).
@@ -135,6 +151,7 @@ class VoiceCapabilitiesView {
   const VoiceCapabilitiesView({
     required this.available,
     this.reason,
+    this.speechModels,
     this.modelLabel,
     required this.modelOnComputer,
     required this.iceServers,
@@ -145,6 +162,7 @@ class VoiceCapabilitiesView {
   int get hashCode =>
       available.hashCode ^
       reason.hashCode ^
+      speechModels.hashCode ^
       modelLabel.hashCode ^
       modelOnComputer.hashCode ^
       const DeepCollectionEquality().hash(iceServers) ^
@@ -157,10 +175,37 @@ class VoiceCapabilitiesView {
           runtimeType == other.runtimeType &&
           available == other.available &&
           reason == other.reason &&
+          speechModels == other.speechModels &&
           modelLabel == other.modelLabel &&
           modelOnComputer == other.modelOnComputer &&
           const DeepCollectionEquality().equals(iceServers, other.iceServers) &&
           relayOnly == other.relayOnly;
+}
+
+/// The chat a call talks to; its agent receives the call's handoffs.
+class VoiceChatTarget {
+  final String projectId;
+  final String worktreeId;
+  final String chatId;
+
+  const VoiceChatTarget({
+    required this.projectId,
+    required this.worktreeId,
+    required this.chatId,
+  });
+
+  @override
+  int get hashCode =>
+      projectId.hashCode ^ worktreeId.hashCode ^ chatId.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is VoiceChatTarget &&
+          runtimeType == other.runtimeType &&
+          projectId == other.projectId &&
+          worktreeId == other.worktreeId &&
+          chatId == other.chatId;
 }
 
 enum VoiceControl { mute, unmute, stopSpeaking }
@@ -190,8 +235,9 @@ sealed class VoiceEventView with _$VoiceEventView {
     required String status,
     required String title,
     String? request,
-    String? chatId,
   }) = VoiceEventView_Handoff;
+  const factory VoiceEventView.speechModels(SpeechModelsView field0) =
+      VoiceEventView_SpeechModels;
 }
 
 enum VoiceHandoffAnswer { confirm, decline }

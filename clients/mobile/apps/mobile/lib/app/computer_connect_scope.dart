@@ -6,6 +6,7 @@ import 'package:mobile/ui/features/device_link/computer_connect/home.dart';
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import 'package:mobile/config/app_config.dart';
+import 'package:mobile/services/voice_call_platform.dart';
 import 'package:mobile/ui/core/navigation/home_extra_destination.dart';
 import 'package:mobile/ui/features/device_link/computer_connect/account_model.dart';
 import 'package:mobile/ui/features/device_link/computer_connect/usage_model.dart';
@@ -47,6 +48,11 @@ class _ComputerConnectScopeState extends State<ComputerConnectScope>
   ComputerRecentChats? _recentChats;
   PushChatRouter? _pushChatRouter;
   ComputerUsageModel? _usage;
+
+  /// Voice mode's background and lock-screen hold, one for the account's
+  /// chats; a call in progress keeps the computer's session open.
+  final _voiceCalls = MethodChannelVoiceCallPlatform();
+  AppLifecycleState? _lifecycle;
   bool get _enabled =>
       widget.enabled && widget.accountId != null && widget.sessionToken != null;
 
@@ -69,24 +75,42 @@ class _ComputerConnectScopeState extends State<ComputerConnectScope>
       rows: _recentChats!.rows,
     );
     WidgetsBinding.instance.addObserver(this);
+    _voiceCalls.callActive.addListener(_reportLifecycle);
     // The observer reports only later changes: an account created while the
     // app is not resumed starts in the app's state, so its restore does not
     // act as if the app were in the foreground.
-    final lifecycle = WidgetsBinding.instance.lifecycleState;
-    if (lifecycle != null && lifecycle != AppLifecycleState.resumed) {
-      unawaited(account.lifecycleChanged(lifecycle));
-    }
+    _reported = AppLifecycleState.resumed;
+    _lifecycle = WidgetsBinding.instance.lifecycleState;
+    _reportLifecycle();
     unawaited(account.restore());
   }
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
+    _lifecycle = state;
+    _reportLifecycle();
+  }
+
+  AppLifecycleState? _reported;
+
+  /// The app's state as the account sees it: a voice mode call holds it in
+  /// the foreground, as a phone call holds the line, until the call ends.
+  void _reportLifecycle() {
+    final actual = _lifecycle;
+    if (actual == null) return;
+    final state = _voiceCalls.callActive.value
+        ? AppLifecycleState.resumed
+        : actual;
+    if (state == _reported) return;
+    _reported = state;
     unawaited(_account?.lifecycleChanged(state));
   }
 
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
+    _voiceCalls.callActive.removeListener(_reportLifecycle);
+    _voiceCalls.dispose();
     _account?.dispose();
     _usage?.dispose();
     super.dispose();
@@ -121,6 +145,8 @@ class _ComputerConnectScopeState extends State<ComputerConnectScope>
         ListenableProvider<HomeRecentChatsSource>.value(value: recentChats),
         // Read by the notification-tap binding to open a chat on its computer.
         Provider<PushChatRouter>.value(value: pushChatRouter),
+        // Read by voice mode in the computer's chat composers.
+        Provider<VoiceCallPlatform>.value(value: _voiceCalls),
         // Read by worktree and Cowork rows for their notification choices.
         spaceNotificationsProvider(
           sessionToken: () => widget.sessionToken,

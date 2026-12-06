@@ -405,9 +405,7 @@ class OverviewView {
   final List<NotificationSpaceView> notificationSpaces;
 
   /// The latest roster's `projects:load` worktree rows left out because
-  /// they could not be read, for logs only: the roster that loaded shows
-  /// without an error, whatever the desktop's protocol. Cleared with the
-  /// roster.
+  /// they could not be read, for logs.
   final List<SkippedWorktreeView> skippedWorktrees;
 
   const OverviewView({

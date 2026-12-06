@@ -14,6 +14,7 @@ import 'package:mobile/ui/core/chat/view_models/turn_grouping.dart';
 import 'package:mobile/ui/core/chat/view_models/response_action_target.dart';
 import 'package:mobile/ui/core/chat/widgets/response_actions.dart';
 import 'package:mobile/ui/core/chat/widgets/attachment_thumbnail_scope.dart';
+import 'package:mobile/ui/core/chat/widgets/chat_voice_turn.dart';
 import 'package:mobile/ui/core/chat/widgets/delivery_footer.dart';
 import 'package:mobile/ui/core/chat/widgets/message_bubble_surface.dart';
 import 'package:mobile/ui/core/chat/widgets/retained_message_attribution.dart';
@@ -252,6 +253,12 @@ class _MessageBubble extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    if (voiceTurnOf(message) case final turn?) {
+      return Padding(
+        padding: const EdgeInsets.symmetric(vertical: 4),
+        child: ChatVoiceTurn(messageId: message.messageId, turn: turn),
+      );
+    }
     final colors = AppColors.of(context);
     final status = StatusColors.of(context);
     final isUser = message.role == ChatRole.user;

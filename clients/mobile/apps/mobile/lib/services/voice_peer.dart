@@ -1,10 +1,21 @@
 import 'package:computer_connect_core/computer_connect_core.dart'
     show IceCandidateView, IceServerView;
 
+/// An audio output the call can play through: the earpiece, the
+/// loudspeaker, a wired headset or a Bluetooth device.
+typedef VoiceAudioRoute = ({String id, String label});
+
+/// The microphone didn't open: access is off for the app, or another app
+/// holds it.
+final class VoiceMicrophoneUnavailable implements Exception {
+  const VoiceMicrophoneUnavailable();
+}
+
 /// The phone's side of a call's media: its microphone and speaker on one
 /// peer connection with the computer. Tests substitute a fake.
 abstract interface class VoicePeer {
   /// Opens the microphone and returns the offer to send to the computer.
+  /// Throws [VoiceMicrophoneUnavailable] when the microphone doesn't open.
   Future<String> offer({
     required List<IceServerView> iceServers,
     required bool relayOnly,
@@ -23,8 +34,20 @@ abstract interface class VoicePeer {
   /// Stops or resumes sending the microphone.
   void setMicrophoneEnabled(bool enabled);
 
-  /// Plays the computer through the loudspeaker (hands-free) or earpiece.
-  Future<void> setSpeakerphone(bool on);
+  /// Plays the computer through a connected headset or Bluetooth device,
+  /// or else the loudspeaker (hands-free).
+  Future<void> useDefaultRoute();
+
+  /// The outputs the call can switch to now.
+  Future<List<VoiceAudioRoute>> audioRoutes();
+
+  Future<void> selectAudioRoute(String id);
+
+  /// Fires when a headset or Bluetooth device connects or disconnects.
+  Stream<void> get audioRoutesChanged;
+
+  /// Returns playback to the earpiece default once the call is over.
+  Future<void> releaseRoute();
 
   /// Closes the connection and releases the microphone.
   Future<void> close();

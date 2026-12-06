@@ -7,6 +7,7 @@ import 'package:mobile/ui/core/activity/worktree_activity_context.dart';
 import 'computer_connect/activity_drawer.dart';
 import 'pipelines/chat_activity.dart';
 import 'computer_connect/work_composer.dart';
+import 'computer_connect/voice_call/voice_mode_binding.dart';
 import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:mobile/core/design-system/app-bar/canopy_app_bar.dart';
@@ -53,8 +54,13 @@ class DeviceChatScreen extends StatefulWidget {
     this.speechRecognizer,
     this.attachmentPicker,
     this.cachedTranscript,
+    this.startVoiceMode = false,
   });
   final DeviceChatsViewModel model;
+
+  /// Starts voice mode in the chat once it can: a call placed from the
+  /// computer screen.
+  final bool startVoiceMode;
   final SpeechRecognizer? speechRecognizer;
 
   /// Device pickers behind the composer's attach control. Null uses
@@ -607,45 +613,62 @@ class _DeviceChatScreenState extends State<DeviceChatScreen>
                 reverse: true,
                 child: DeviceWorkComposer(
                   model: model,
-                  builder: (workHeader) => VoiceComposerBinding(
-                    draft: _composer,
-                    target: state?.ref.key,
-                    active: model.online && state?.closed != true,
-                    recognizer: widget.speechRecognizer,
-                    builder: (context, voice) => ChatInput(
-                      key: const ValueKey('device-chat-composer'),
-                      attachedHeader: workHeader,
-                      controller: _composer,
-                      sending: model.chats.sending,
-                      enabled: model.canSend,
-                      hintText: model.chats.pendingSend != null
-                          ? 'Check delivery before sending…'
-                          : null,
-                      voice: voice,
-                      voiceEnabled: model.online && state?.closed != true,
-                      onSend: () {
-                        if (state == null ||
-                            model.state?.ref.key != state.ref.key) {
-                          return;
-                        }
-                        final dictated = voice.dictated;
-                        unawaited(voice.abandon());
-                        unawaited(_send(state.ref, dictated: dictated));
-                      },
-                      controls: deviceComposerControls(model, state?.ref),
-                      commands: sources?.commands,
-                      plugins: sources?.plugins,
-                      actionsEnabled: model.online,
-                      attachments: switch (_attachments) {
-                        final attachments? => chatInputAttachmentsFor(
-                          attachments,
+                  builder: (workHeader) => VoiceModeBinding(
+                    connection: model.connection,
+                    chat: state?.ref,
+                    writable:
+                        model.online &&
+                        state != null &&
+                        !state.closed &&
+                        !state.readOnly,
+                    autoStart: widget.startVoiceMode,
+                    builder: (context, voiceModeButton, voiceModeRow) =>
+                        VoiceComposerBinding(
+                          draft: _composer,
+                          target: state?.ref.key,
+                          // Dictation stops while voice mode has the microphone.
+                          active:
+                              model.online &&
+                              state?.closed != true &&
+                              voiceModeRow == null,
+                          recognizer: widget.speechRecognizer,
+                          builder: (context, voice) => ChatInput(
+                            key: const ValueKey('device-chat-composer'),
+                            attachedHeader: workHeader,
+                            voiceModeButton: voiceModeButton,
+                            voiceModeRow: voiceModeRow,
+                            controller: _composer,
+                            sending: model.chats.sending,
+                            enabled: model.canSend,
+                            hintText: model.chats.pendingSend != null
+                                ? 'Check delivery before sending…'
+                                : null,
+                            voice: voice,
+                            voiceEnabled: model.online && state?.closed != true,
+                            onSend: () {
+                              if (state == null ||
+                                  model.state?.ref.key != state.ref.key) {
+                                return;
+                              }
+                              final dictated = voice.dictated;
+                              unawaited(voice.abandon());
+                              unawaited(_send(state.ref, dictated: dictated));
+                            },
+                            controls: deviceComposerControls(model, state?.ref),
+                            commands: sources?.commands,
+                            plugins: sources?.plugins,
+                            actionsEnabled: model.online,
+                            attachments: switch (_attachments) {
+                              final attachments? => chatInputAttachmentsFor(
+                                attachments,
+                              ),
+                              null => null,
+                            },
+                            attachmentsUnavailableReason: model.online
+                                ? null
+                                : kDeviceAttachmentsNeedReconnect,
+                          ),
                         ),
-                        null => null,
-                      },
-                      attachmentsUnavailableReason: model.online
-                          ? null
-                          : kDeviceAttachmentsNeedReconnect,
-                    ),
                   ),
                 ),
               ),

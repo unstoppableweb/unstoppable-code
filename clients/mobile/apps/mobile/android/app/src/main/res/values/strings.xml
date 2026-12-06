@@ -7,4 +7,8 @@
          AndroidManifest.xml's com.google.firebase.messaging.default_notification_channel_id
          meta-data. Used whenever a push payload doesn't specify its own channel. -->
     <string name="default_notification_channel_id" translatable="false">default_notification_channel</string>
+    <!-- Voice mode with a computer: the ongoing notification's channel and
+         its action, shown while a call runs in the background. -->
+    <string name="voice_call_channel_name">Voice mode</string>
+    <string name="voice_call_hang_up">Hang up</string>
 </resources>

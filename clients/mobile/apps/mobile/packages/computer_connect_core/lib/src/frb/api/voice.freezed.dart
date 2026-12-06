@@ -14,61 +14,30 @@ T _$identity<T>(T value) => value;
 /// @nodoc
 mixin _$VoiceEventView {
 
- String get callId;
-/// Create a copy of VoiceEventView
-/// with the given fields replaced by the non-null parameter values.
-@JsonKey(includeFromJson: false, includeToJson: false)
-@pragma('vm:prefer-inline')
-$VoiceEventViewCopyWith<VoiceEventView> get copyWith => _$VoiceEventViewCopyWithImpl<VoiceEventView>(this as VoiceEventView, _$identity);
+
 
 
 
 @override
 bool operator ==(Object other) {
-  return identical(this, other) || (other.runtimeType == runtimeType&&other is VoiceEventView&&(identical(other.callId, callId) || other.callId == callId));
+  return identical(this, other) || (other.runtimeType == runtimeType&&other is VoiceEventView);
 }
 
 
 @override
-int get hashCode => Object.hash(runtimeType,callId);
+int get hashCode => runtimeType.hashCode;
 
 @override
 String toString() {
-  return 'VoiceEventView(callId: $callId)';
+  return 'VoiceEventView()';
 }
 
 
 }
 
 /// @nodoc
-abstract mixin class $VoiceEventViewCopyWith<$Res>  {
-  factory $VoiceEventViewCopyWith(VoiceEventView value, $Res Function(VoiceEventView) _then) = _$VoiceEventViewCopyWithImpl;
-@useResult
-$Res call({
- String callId
-});
-
-
-
-
-}
-/// @nodoc
-class _$VoiceEventViewCopyWithImpl<$Res>
-    implements $VoiceEventViewCopyWith<$Res> {
-  _$VoiceEventViewCopyWithImpl(this._self, this._then);
-
-  final VoiceEventView _self;
-  final $Res Function(VoiceEventView) _then;
-
-/// Create a copy of VoiceEventView
-/// with the given fields replaced by the non-null parameter values.
-@pragma('vm:prefer-inline') @override $Res call({Object? callId = null,}) {
-  return _then(_self.copyWith(
-callId: null == callId ? _self.callId : callId // ignore: cast_nullable_to_non_nullable
-as String,
-  ));
-}
-
+class $VoiceEventViewCopyWith<$Res>  {
+$VoiceEventViewCopyWith(VoiceEventView _, $Res Function(VoiceEventView) __);
 }
 
 
@@ -86,14 +55,15 @@ extension VoiceEventViewPatterns on VoiceEventView {
 /// }
 /// ```
 
-@optionalTypeArgs TResult maybeMap<TResult extends Object?>({TResult Function( VoiceEventView_Ice value)?  ice,TResult Function( VoiceEventView_State value)?  state,TResult Function( VoiceEventView_Caption value)?  caption,TResult Function( VoiceEventView_Handoff value)?  handoff,required TResult orElse(),}){
+@optionalTypeArgs TResult maybeMap<TResult extends Object?>({TResult Function( VoiceEventView_Ice value)?  ice,TResult Function( VoiceEventView_State value)?  state,TResult Function( VoiceEventView_Caption value)?  caption,TResult Function( VoiceEventView_Handoff value)?  handoff,TResult Function( VoiceEventView_SpeechModels value)?  speechModels,required TResult orElse(),}){
 final _that = this;
 switch (_that) {
 case VoiceEventView_Ice() when ice != null:
 return ice(_that);case VoiceEventView_State() when state != null:
 return state(_that);case VoiceEventView_Caption() when caption != null:
 return caption(_that);case VoiceEventView_Handoff() when handoff != null:
-return handoff(_that);case _:
+return handoff(_that);case VoiceEventView_SpeechModels() when speechModels != null:
+return speechModels(_that);case _:
   return orElse();
 
 }
@@ -111,14 +81,15 @@ return handoff(_that);case _:
 /// }
 /// ```
 
-@optionalTypeArgs TResult map<TResult extends Object?>({required TResult Function( VoiceEventView_Ice value)  ice,required TResult Function( VoiceEventView_State value)  state,required TResult Function( VoiceEventView_Caption value)  caption,required TResult Function( VoiceEventView_Handoff value)  handoff,}){
+@optionalTypeArgs TResult map<TResult extends Object?>({required TResult Function( VoiceEventView_Ice value)  ice,required TResult Function( VoiceEventView_State value)  state,required TResult Function( VoiceEventView_Caption value)  caption,required TResult Function( VoiceEventView_Handoff value)  handoff,required TResult Function( VoiceEventView_SpeechModels value)  speechModels,}){
 final _that = this;
 switch (_that) {
 case VoiceEventView_Ice():
 return ice(_that);case VoiceEventView_State():
 return state(_that);case VoiceEventView_Caption():
 return caption(_that);case VoiceEventView_Handoff():
-return handoff(_that);}
+return handoff(_that);case VoiceEventView_SpeechModels():
+return speechModels(_that);}
 }
 /// A variant of `map` that fallback to returning `null`.
 ///
@@ -132,14 +103,15 @@ return handoff(_that);}
 /// }
 /// ```
 
-@optionalTypeArgs TResult? mapOrNull<TResult extends Object?>({TResult? Function( VoiceEventView_Ice value)?  ice,TResult? Function( VoiceEventView_State value)?  state,TResult? Function( VoiceEventView_Caption value)?  caption,TResult? Function( VoiceEventView_Handoff value)?  handoff,}){
+@optionalTypeArgs TResult? mapOrNull<TResult extends Object?>({TResult? Function( VoiceEventView_Ice value)?  ice,TResult? Function( VoiceEventView_State value)?  state,TResult? Function( VoiceEventView_Caption value)?  caption,TResult? Function( VoiceEventView_Handoff value)?  handoff,TResult? Function( VoiceEventView_SpeechModels value)?  speechModels,}){
 final _that = this;
 switch (_that) {
 case VoiceEventView_Ice() when ice != null:
 return ice(_that);case VoiceEventView_State() when state != null:
 return state(_that);case VoiceEventView_Caption() when caption != null:
 return caption(_that);case VoiceEventView_Handoff() when handoff != null:
-return handoff(_that);case _:
+return handoff(_that);case VoiceEventView_SpeechModels() when speechModels != null:
+return speechModels(_that);case _:
   return null;
 
 }
@@ -156,13 +128,14 @@ return handoff(_that);case _:
 /// }
 /// ```
 
-@optionalTypeArgs TResult maybeWhen<TResult extends Object?>({TResult Function( String callId,  List<IceCandidateView> candidates)?  ice,TResult Function( String callId,  String state,  String? reason)?  state,TResult Function( String callId,  bool assistant,  String text,  bool isFinal)?  caption,TResult Function( String callId,  String handoffId,  String status,  String title,  String? request,  String? chatId)?  handoff,required TResult orElse(),}) {final _that = this;
+@optionalTypeArgs TResult maybeWhen<TResult extends Object?>({TResult Function( String callId,  List<IceCandidateView> candidates)?  ice,TResult Function( String callId,  String state,  String? reason)?  state,TResult Function( String callId,  bool assistant,  String text,  bool isFinal)?  caption,TResult Function( String callId,  String handoffId,  String status,  String title,  String? request)?  handoff,TResult Function( SpeechModelsView field0)?  speechModels,required TResult orElse(),}) {final _that = this;
 switch (_that) {
 case VoiceEventView_Ice() when ice != null:
 return ice(_that.callId,_that.candidates);case VoiceEventView_State() when state != null:
 return state(_that.callId,_that.state,_that.reason);case VoiceEventView_Caption() when caption != null:
 return caption(_that.callId,_that.assistant,_that.text,_that.isFinal);case VoiceEventView_Handoff() when handoff != null:
-return handoff(_that.callId,_that.handoffId,_that.status,_that.title,_that.request,_that.chatId);case _:
+return handoff(_that.callId,_that.handoffId,_that.status,_that.title,_that.request);case VoiceEventView_SpeechModels() when speechModels != null:
+return speechModels(_that.field0);case _:
   return orElse();
 
 }
@@ -180,13 +153,14 @@ return handoff(_that.callId,_that.handoffId,_that.status,_that.title,_that.reque
 /// }
 /// ```
 
-@optionalTypeArgs TResult when<TResult extends Object?>({required TResult Function( String callId,  List<IceCandidateView> candidates)  ice,required TResult Function( String callId,  String state,  String? reason)  state,required TResult Function( String callId,  bool assistant,  String text,  bool isFinal)  caption,required TResult Function( String callId,  String handoffId,  String status,  String title,  String? request,  String? chatId)  handoff,}) {final _that = this;
+@optionalTypeArgs TResult when<TResult extends Object?>({required TResult Function( String callId,  List<IceCandidateView> candidates)  ice,required TResult Function( String callId,  String state,  String? reason)  state,required TResult Function( String callId,  bool assistant,  String text,  bool isFinal)  caption,required TResult Function( String callId,  String handoffId,  String status,  String title,  String? request)  handoff,required TResult Function( SpeechModelsView field0)  speechModels,}) {final _that = this;
 switch (_that) {
 case VoiceEventView_Ice():
 return ice(_that.callId,_that.candidates);case VoiceEventView_State():
 return state(_that.callId,_that.state,_that.reason);case VoiceEventView_Caption():
 return caption(_that.callId,_that.assistant,_that.text,_that.isFinal);case VoiceEventView_Handoff():
-return handoff(_that.callId,_that.handoffId,_that.status,_that.title,_that.request,_that.chatId);}
+return handoff(_that.callId,_that.handoffId,_that.status,_that.title,_that.request);case VoiceEventView_SpeechModels():
+return speechModels(_that.field0);}
 }
 /// A variant of `when` that fallback to returning `null`
 ///
@@ -200,13 +174,14 @@ return handoff(_that.callId,_that.handoffId,_that.status,_that.title,_that.reque
 /// }
 /// ```
 
-@optionalTypeArgs TResult? whenOrNull<TResult extends Object?>({TResult? Function( String callId,  List<IceCandidateView> candidates)?  ice,TResult? Function( String callId,  String state,  String? reason)?  state,TResult? Function( String callId,  bool assistant,  String text,  bool isFinal)?  caption,TResult? Function( String callId,  String handoffId,  String status,  String title,  String? request,  String? chatId)?  handoff,}) {final _that = this;
+@optionalTypeArgs TResult? whenOrNull<TResult extends Object?>({TResult? Function( String callId,  List<IceCandidateView> candidates)?  ice,TResult? Function( String callId,  String state,  String? reason)?  state,TResult? Function( String callId,  bool assistant,  String text,  bool isFinal)?  caption,TResult? Function( String callId,  String handoffId,  String status,  String title,  String? request)?  handoff,TResult? Function( SpeechModelsView field0)?  speechModels,}) {final _that = this;
 switch (_that) {
 case VoiceEventView_Ice() when ice != null:
 return ice(_that.callId,_that.candidates);case VoiceEventView_State() when state != null:
 return state(_that.callId,_that.state,_that.reason);case VoiceEventView_Caption() when caption != null:
 return caption(_that.callId,_that.assistant,_that.text,_that.isFinal);case VoiceEventView_Handoff() when handoff != null:
-return handoff(_that.callId,_that.handoffId,_that.status,_that.title,_that.request,_that.chatId);case _:
+return handoff(_that.callId,_that.handoffId,_that.status,_that.title,_that.request);case VoiceEventView_SpeechModels() when speechModels != null:
+return speechModels(_that.field0);case _:
   return null;
 
 }
@@ -221,7 +196,7 @@ class VoiceEventView_Ice extends VoiceEventView {
   const VoiceEventView_Ice({required this.callId, required final  List<IceCandidateView> candidates}): _candidates = candidates,super._();
   
 
-@override final  String callId;
+ final  String callId;
  final  List<IceCandidateView> _candidates;
  List<IceCandidateView> get candidates {
   if (_candidates is EqualUnmodifiableListView) return _candidates;
@@ -232,7 +207,7 @@ class VoiceEventView_Ice extends VoiceEventView {
 
 /// Create a copy of VoiceEventView
 /// with the given fields replaced by the non-null parameter values.
-@override @JsonKey(includeFromJson: false, includeToJson: false)
+@JsonKey(includeFromJson: false, includeToJson: false)
 @pragma('vm:prefer-inline')
 $VoiceEventView_IceCopyWith<VoiceEventView_Ice> get copyWith => _$VoiceEventView_IceCopyWithImpl<VoiceEventView_Ice>(this, _$identity);
 
@@ -258,7 +233,7 @@ String toString() {
 /// @nodoc
 abstract mixin class $VoiceEventView_IceCopyWith<$Res> implements $VoiceEventViewCopyWith<$Res> {
   factory $VoiceEventView_IceCopyWith(VoiceEventView_Ice value, $Res Function(VoiceEventView_Ice) _then) = _$VoiceEventView_IceCopyWithImpl;
-@override @useResult
+@useResult
 $Res call({
  String callId, List<IceCandidateView> candidates
 });
@@ -277,7 +252,7 @@ class _$VoiceEventView_IceCopyWithImpl<$Res>
 
 /// Create a copy of VoiceEventView
 /// with the given fields replaced by the non-null parameter values.
-@override @pragma('vm:prefer-inline') $Res call({Object? callId = null,Object? candidates = null,}) {
+@pragma('vm:prefer-inline') $Res call({Object? callId = null,Object? candidates = null,}) {
   return _then(VoiceEventView_Ice(
 callId: null == callId ? _self.callId : callId // ignore: cast_nullable_to_non_nullable
 as String,candidates: null == candidates ? _self._candidates : candidates // ignore: cast_nullable_to_non_nullable
@@ -295,13 +270,13 @@ class VoiceEventView_State extends VoiceEventView {
   const VoiceEventView_State({required this.callId, required this.state, this.reason}): super._();
   
 
-@override final  String callId;
+ final  String callId;
  final  String state;
  final  String? reason;
 
 /// Create a copy of VoiceEventView
 /// with the given fields replaced by the non-null parameter values.
-@override @JsonKey(includeFromJson: false, includeToJson: false)
+@JsonKey(includeFromJson: false, includeToJson: false)
 @pragma('vm:prefer-inline')
 $VoiceEventView_StateCopyWith<VoiceEventView_State> get copyWith => _$VoiceEventView_StateCopyWithImpl<VoiceEventView_State>(this, _$identity);
 
@@ -327,7 +302,7 @@ String toString() {
 /// @nodoc
 abstract mixin class $VoiceEventView_StateCopyWith<$Res> implements $VoiceEventViewCopyWith<$Res> {
   factory $VoiceEventView_StateCopyWith(VoiceEventView_State value, $Res Function(VoiceEventView_State) _then) = _$VoiceEventView_StateCopyWithImpl;
-@override @useResult
+@useResult
 $Res call({
  String callId, String state, String? reason
 });
@@ -346,7 +321,7 @@ class _$VoiceEventView_StateCopyWithImpl<$Res>
 
 /// Create a copy of VoiceEventView
 /// with the given fields replaced by the non-null parameter values.
-@override @pragma('vm:prefer-inline') $Res call({Object? callId = null,Object? state = null,Object? reason = freezed,}) {
+@pragma('vm:prefer-inline') $Res call({Object? callId = null,Object? state = null,Object? reason = freezed,}) {
   return _then(VoiceEventView_State(
 callId: null == callId ? _self.callId : callId // ignore: cast_nullable_to_non_nullable
 as String,state: null == state ? _self.state : state // ignore: cast_nullable_to_non_nullable
@@ -365,14 +340,14 @@ class VoiceEventView_Caption extends VoiceEventView {
   const VoiceEventView_Caption({required this.callId, required this.assistant, required this.text, required this.isFinal}): super._();
   
 
-@override final  String callId;
+ final  String callId;
  final  bool assistant;
  final  String text;
  final  bool isFinal;
 
 /// Create a copy of VoiceEventView
 /// with the given fields replaced by the non-null parameter values.
-@override @JsonKey(includeFromJson: false, includeToJson: false)
+@JsonKey(includeFromJson: false, includeToJson: false)
 @pragma('vm:prefer-inline')
 $VoiceEventView_CaptionCopyWith<VoiceEventView_Caption> get copyWith => _$VoiceEventView_CaptionCopyWithImpl<VoiceEventView_Caption>(this, _$identity);
 
@@ -398,7 +373,7 @@ String toString() {
 /// @nodoc
 abstract mixin class $VoiceEventView_CaptionCopyWith<$Res> implements $VoiceEventViewCopyWith<$Res> {
   factory $VoiceEventView_CaptionCopyWith(VoiceEventView_Caption value, $Res Function(VoiceEventView_Caption) _then) = _$VoiceEventView_CaptionCopyWithImpl;
-@override @useResult
+@useResult
 $Res call({
  String callId, bool assistant, String text, bool isFinal
 });
@@ -417,7 +392,7 @@ class _$VoiceEventView_CaptionCopyWithImpl<$Res>
 
 /// Create a copy of VoiceEventView
 /// with the given fields replaced by the non-null parameter values.
-@override @pragma('vm:prefer-inline') $Res call({Object? callId = null,Object? assistant = null,Object? text = null,Object? isFinal = null,}) {
+@pragma('vm:prefer-inline') $Res call({Object? callId = null,Object? assistant = null,Object? text = null,Object? isFinal = null,}) {
   return _then(VoiceEventView_Caption(
 callId: null == callId ? _self.callId : callId // ignore: cast_nullable_to_non_nullable
 as String,assistant: null == assistant ? _self.assistant : assistant // ignore: cast_nullable_to_non_nullable
@@ -434,19 +409,18 @@ as bool,
 
 
 class VoiceEventView_Handoff extends VoiceEventView {
-  const VoiceEventView_Handoff({required this.callId, required this.handoffId, required this.status, required this.title, this.request, this.chatId}): super._();
+  const VoiceEventView_Handoff({required this.callId, required this.handoffId, required this.status, required this.title, this.request}): super._();
   
 
-@override final  String callId;
+ final  String callId;
  final  String handoffId;
  final  String status;
  final  String title;
  final  String? request;
- final  String? chatId;
 
 /// Create a copy of VoiceEventView
 /// with the given fields replaced by the non-null parameter values.
-@override @JsonKey(includeFromJson: false, includeToJson: false)
+@JsonKey(includeFromJson: false, includeToJson: false)
 @pragma('vm:prefer-inline')
 $VoiceEventView_HandoffCopyWith<VoiceEventView_Handoff> get copyWith => _$VoiceEventView_HandoffCopyWithImpl<VoiceEventView_Handoff>(this, _$identity);
 
@@ -454,16 +428,16 @@ $VoiceEventView_HandoffCopyWith<VoiceEventView_Handoff> get copyWith => _$VoiceE
 
 @override
 bool operator ==(Object other) {
-  return identical(this, other) || (other.runtimeType == runtimeType&&other is VoiceEventView_Handoff&&(identical(other.callId, callId) || other.callId == callId)&&(identical(other.handoffId, handoffId) || other.handoffId == handoffId)&&(identical(other.status, status) || other.status == status)&&(identical(other.title, title) || other.title == title)&&(identical(other.request, request) || other.request == request)&&(identical(other.chatId, chatId) || other.chatId == chatId));
+  return identical(this, other) || (other.runtimeType == runtimeType&&other is VoiceEventView_Handoff&&(identical(other.callId, callId) || other.callId == callId)&&(identical(other.handoffId, handoffId) || other.handoffId == handoffId)&&(identical(other.status, status) || other.status == status)&&(identical(other.title, title) || other.title == title)&&(identical(other.request, request) || other.request == request));
 }
 
 
 @override
-int get hashCode => Object.hash(runtimeType,callId,handoffId,status,title,request,chatId);
+int get hashCode => Object.hash(runtimeType,callId,handoffId,status,title,request);
 
 @override
 String toString() {
-  return 'VoiceEventView.handoff(callId: $callId, handoffId: $handoffId, status: $status, title: $title, request: $request, chatId: $chatId)';
+  return 'VoiceEventView.handoff(callId: $callId, handoffId: $handoffId, status: $status, title: $title, request: $request)';
 }
 
 
@@ -472,9 +446,9 @@ String toString() {
 /// @nodoc
 abstract mixin class $VoiceEventView_HandoffCopyWith<$Res> implements $VoiceEventViewCopyWith<$Res> {
   factory $VoiceEventView_HandoffCopyWith(VoiceEventView_Handoff value, $Res Function(VoiceEventView_Handoff) _then) = _$VoiceEventView_HandoffCopyWithImpl;
-@override @useResult
+@useResult
 $Res call({
- String callId, String handoffId, String status, String title, String? request, String? chatId
+ String callId, String handoffId, String status, String title, String? request
 });
 
 
@@ -491,15 +465,80 @@ class _$VoiceEventView_HandoffCopyWithImpl<$Res>
 
 /// Create a copy of VoiceEventView
 /// with the given fields replaced by the non-null parameter values.
-@override @pragma('vm:prefer-inline') $Res call({Object? callId = null,Object? handoffId = null,Object? status = null,Object? title = null,Object? request = freezed,Object? chatId = freezed,}) {
+@pragma('vm:prefer-inline') $Res call({Object? callId = null,Object? handoffId = null,Object? status = null,Object? title = null,Object? request = freezed,}) {
   return _then(VoiceEventView_Handoff(
 callId: null == callId ? _self.callId : callId // ignore: cast_nullable_to_non_nullable
 as String,handoffId: null == handoffId ? _self.handoffId : handoffId // ignore: cast_nullable_to_non_nullable
 as String,status: null == status ? _self.status : status // ignore: cast_nullable_to_non_nullable
 as String,title: null == title ? _self.title : title // ignore: cast_nullable_to_non_nullable
 as String,request: freezed == request ? _self.request : request // ignore: cast_nullable_to_non_nullable
-as String?,chatId: freezed == chatId ? _self.chatId : chatId // ignore: cast_nullable_to_non_nullable
 as String?,
+  ));
+}
+
+
+}
+
+/// @nodoc
+
+
+class VoiceEventView_SpeechModels extends VoiceEventView {
+  const VoiceEventView_SpeechModels(this.field0): super._();
+  
+
+ final  SpeechModelsView field0;
+
+/// Create a copy of VoiceEventView
+/// with the given fields replaced by the non-null parameter values.
+@JsonKey(includeFromJson: false, includeToJson: false)
+@pragma('vm:prefer-inline')
+$VoiceEventView_SpeechModelsCopyWith<VoiceEventView_SpeechModels> get copyWith => _$VoiceEventView_SpeechModelsCopyWithImpl<VoiceEventView_SpeechModels>(this, _$identity);
+
+
+
+@override
+bool operator ==(Object other) {
+  return identical(this, other) || (other.runtimeType == runtimeType&&other is VoiceEventView_SpeechModels&&(identical(other.field0, field0) || other.field0 == field0));
+}
+
+
+@override
+int get hashCode => Object.hash(runtimeType,field0);
+
+@override
+String toString() {
+  return 'VoiceEventView.speechModels(field0: $field0)';
+}
+
+
+}
+
+/// @nodoc
+abstract mixin class $VoiceEventView_SpeechModelsCopyWith<$Res> implements $VoiceEventViewCopyWith<$Res> {
+  factory $VoiceEventView_SpeechModelsCopyWith(VoiceEventView_SpeechModels value, $Res Function(VoiceEventView_SpeechModels) _then) = _$VoiceEventView_SpeechModelsCopyWithImpl;
+@useResult
+$Res call({
+ SpeechModelsView field0
+});
+
+
+
+
+}
+/// @nodoc
+class _$VoiceEventView_SpeechModelsCopyWithImpl<$Res>
+    implements $VoiceEventView_SpeechModelsCopyWith<$Res> {
+  _$VoiceEventView_SpeechModelsCopyWithImpl(this._self, this._then);
+
+  final VoiceEventView_SpeechModels _self;
+  final $Res Function(VoiceEventView_SpeechModels) _then;
+
+/// Create a copy of VoiceEventView
+/// with the given fields replaced by the non-null parameter values.
+@pragma('vm:prefer-inline') $Res call({Object? field0 = null,}) {
+  return _then(VoiceEventView_SpeechModels(
+null == field0 ? _self.field0 : field0 // ignore: cast_nullable_to_non_nullable
+as SpeechModelsView,
   ));
 }
 

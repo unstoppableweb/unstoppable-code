@@ -13,13 +13,18 @@
     <!-- Voice calls route call audio (speakerphone, headset) through
          flutter_webrtc's audio manager. -->
     <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
+    <!-- Voice mode keeps its call running while the app is in the background
+         or the screen is locked, with an ongoing notification to hang up
+         (VoiceCallService, a microphone foreground service). -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
     <!-- Chat attachments: camera capture (image_picker). The photo picker on
          API 33+ needs no storage permission; older releases fall back to the
          legacy picker, which image_picker handles without READ_EXTERNAL_STORAGE
          for the picker intent. -->
     <uses-permission android:name="android.permission.CAMERA" />
     <uses-feature android:name="android.hardware.camera" android:required="false" />
-    <!-- Bluetooth headset dictation. Android 12+ uses BLUETOOTH_CONNECT;
+    <!-- Bluetooth headsets for dictation and voice mode. Android 12+ uses BLUETOOTH_CONNECT;
          earlier releases use the legacy Bluetooth permissions. -->
     <uses-permission
         android:name="android.permission.BLUETOOTH"
@@ -91,6 +96,15 @@
                     android:path="/api/mobile/oauth-app-callback" />
             </intent-filter>
         </activity>
+        <!-- Holds a voice mode call in the foreground while the app is in
+             the background; started only from a call the person placed.
+             stopWithTask="false" so removing the app reaches onTaskRemoved,
+             which ends the call. -->
+        <service
+            android:name=".VoiceCallService"
+            android:exported="false"
+            android:foregroundServiceType="microphone"
+            android:stopWithTask="false" />
         <!-- Don't delete the meta-data below.
              This is used by the Flutter tool to generate GeneratedPluginRegistrant.java -->
         <meta-data

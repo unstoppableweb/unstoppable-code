@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:computer_connect_core/computer_connect_core.dart'
     show IceCandidateView, IceServerView;
+import 'package:flutter/foundation.dart';
 import 'package:flutter_webrtc/flutter_webrtc.dart';
 
 import 'voice_peer.dart';
@@ -15,6 +16,13 @@ final class WebRtcVoicePeer implements VoicePeer {
   MediaStream? _microphone;
   final _candidates = StreamController<IceCandidateView>.broadcast();
   final _states = StreamController<String>.broadcast();
+  final _routes = StreamController<void>.broadcast();
+
+  /// This peer's handler in flutter_webrtc's one global device-change slot,
+  /// cleared on close only while it is still the one installed.
+  void _deviceChanged(dynamic _) {
+    if (!_routes.isClosed) _routes.add(null);
+  }
 
   @override
   Stream<IceCandidateView> get localCandidates => _candidates.stream;
@@ -27,14 +35,21 @@ final class WebRtcVoicePeer implements VoicePeer {
     required List<IceServerView> iceServers,
     required bool relayOnly,
   }) async {
-    final microphone = await navigator.mediaDevices.getUserMedia({
-      'audio': {
-        'echoCancellation': true,
-        'noiseSuppression': true,
-        'autoGainControl': true,
-      },
-      'video': false,
-    });
+    final MediaStream microphone;
+    try {
+      microphone = await navigator.mediaDevices.getUserMedia({
+        'audio': {
+          'echoCancellation': true,
+          'noiseSuppression': true,
+          'autoGainControl': true,
+        },
+        'video': false,
+      });
+    } on Object catch (error) {
+      debugPrint('Microphone did not open: ${error.runtimeType}');
+      throw const VoiceMicrophoneUnavailable();
+    }
+    navigator.mediaDevices.ondevicechange = _deviceChanged;
     _microphone = microphone;
     final connection = await createPeerConnection({
       'iceServers': [
@@ -114,10 +129,35 @@ final class WebRtcVoicePeer implements VoicePeer {
   }
 
   @override
-  Future<void> setSpeakerphone(bool on) => Helper.setSpeakerphoneOn(on);
+  Future<void> useDefaultRoute() =>
+      Helper.setSpeakerphoneOnButPreferBluetooth();
+
+  @override
+  Future<List<VoiceAudioRoute>> audioRoutes() async => [
+    for (final device in await Helper.audiooutputs)
+      if (device.deviceId.isNotEmpty)
+        (
+          id: device.deviceId,
+          label: device.label.isEmpty ? device.deviceId : device.label,
+        ),
+  ];
+
+  @override
+  Future<void> selectAudioRoute(String id) => Helper.selectAudioOutput(id);
+
+  @override
+  Stream<void> get audioRoutesChanged => _routes.stream;
+
+  @override
+  Future<void> releaseRoute() => Helper.setSpeakerphoneOn(false);
 
   @override
   Future<void> close() async {
+    // A newer call's peer may own the slot by now.
+    // Tear-offs of one instance's method compare equal.
+    if (navigator.mediaDevices.ondevicechange == _deviceChanged) {
+      navigator.mediaDevices.ondevicechange = null;
+    }
     final connection = _connection;
     final microphone = _microphone;
     _connection = null;
@@ -129,5 +169,6 @@ final class WebRtcVoicePeer implements VoicePeer {
     await connection?.close();
     await _candidates.close();
     await _states.close();
+    await _routes.close();
   }
 }

@@ -168,8 +168,9 @@ fn message_text(blocks: &[&DvMap]) -> String {
         .join("\n\n")
 }
 
-const RENDERED: [&str; 7] = [
+const RENDERED: [&str; 8] = [
     "text",
+    "voice_turn",
     "thinking",
     "tool_use",
     "tool_result",
@@ -297,6 +298,26 @@ fn parts(
         )),
         // Host filesystem paths cannot be loaded by the phone.
         Some("image") => out.push(Part::new("image", None, None)),
+        // One side of a voice mode turn, as Remote Control projects it
+        // (CAN-8619): who spoke and what was said. A turn without its words
+        // or speaker shows nothing.
+        Some("voice_turn") => {
+            let speaker = block.get("speaker").as_str();
+            let words = block.get("text").as_str().map(trim).unwrap_or_default();
+            if let Some(speaker) = speaker.filter(|s| matches!(*s, "user" | "agent"))
+                && !words.is_empty()
+            {
+                out.push(Part::new(
+                    "voice_turn",
+                    None,
+                    Some(map(vec![
+                        ("speaker", Dv::Str(speaker.to_owned())),
+                        ("text", block.get("text").clone()),
+                        ("occurredAt", block.get("timestamp").clone()),
+                    ])),
+                ));
+            }
+        }
         Some("text") => {}
         other => out.push(Part::new(
             other.unwrap_or("unknown"),

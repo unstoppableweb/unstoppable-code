@@ -870,6 +870,9 @@ abstract class CoreBridgeApiImplPlatform extends BaseApiImpl<CoreBridgeWire> {
   SourceScopeView dco_decode_box_autoadd_source_scope_view(dynamic raw);
 
   @protected
+  SpeechModelsView dco_decode_box_autoadd_speech_models_view(dynamic raw);
+
+  @protected
   SummaryView dco_decode_box_autoadd_summary_view(dynamic raw);
 
   @protected
@@ -907,6 +910,9 @@ abstract class CoreBridgeApiImplPlatform extends BaseApiImpl<CoreBridgeWire> {
 
   @protected
   UsageSpend dco_decode_box_autoadd_usage_spend(dynamic raw);
+
+  @protected
+  VoiceChatTarget dco_decode_box_autoadd_voice_chat_target(dynamic raw);
 
   @protected
   WatcherFiredView dco_decode_box_autoadd_watcher_fired_view(dynamic raw);
@@ -1105,9 +1111,6 @@ abstract class CoreBridgeApiImplPlatform extends BaseApiImpl<CoreBridgeWire> {
 
   @protected
   FormRulesView dco_decode_form_rules_view(dynamic raw);
-
-  @protected
-  HandoffSentView dco_decode_handoff_sent_view(dynamic raw);
 
   @protected
   HarnessChoiceView dco_decode_harness_choice_view(dynamic raw);
@@ -1757,6 +1760,9 @@ abstract class CoreBridgeApiImplPlatform extends BaseApiImpl<CoreBridgeWire> {
   );
 
   @protected
+  SpeechModelsView? dco_decode_opt_box_autoadd_speech_models_view(dynamic raw);
+
+  @protected
   SummaryView? dco_decode_opt_box_autoadd_summary_view(dynamic raw);
 
   @protected
@@ -2120,6 +2126,9 @@ abstract class CoreBridgeApiImplPlatform extends BaseApiImpl<CoreBridgeWire> {
   SourceScopeView dco_decode_source_scope_view(dynamic raw);
 
   @protected
+  SpeechModelsView dco_decode_speech_models_view(dynamic raw);
+
+  @protected
   SpeedView dco_decode_speed_view(dynamic raw);
 
   @protected
@@ -2232,6 +2241,9 @@ abstract class CoreBridgeApiImplPlatform extends BaseApiImpl<CoreBridgeWire> {
 
   @protected
   VoiceCapabilitiesView dco_decode_voice_capabilities_view(dynamic raw);
+
+  @protected
+  VoiceChatTarget dco_decode_voice_chat_target(dynamic raw);
 
   @protected
   VoiceControl dco_decode_voice_control(dynamic raw);
@@ -3158,6 +3170,11 @@ abstract class CoreBridgeApiImplPlatform extends BaseApiImpl<CoreBridgeWire> {
   );
 
   @protected
+  SpeechModelsView sse_decode_box_autoadd_speech_models_view(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   SummaryView sse_decode_box_autoadd_summary_view(SseDeserializer deserializer);
 
   @protected
@@ -3205,6 +3222,11 @@ abstract class CoreBridgeApiImplPlatform extends BaseApiImpl<CoreBridgeWire> {
 
   @protected
   UsageSpend sse_decode_box_autoadd_usage_spend(SseDeserializer deserializer);
+
+  @protected
+  VoiceChatTarget sse_decode_box_autoadd_voice_chat_target(
+    SseDeserializer deserializer,
+  );
 
   @protected
   WatcherFiredView sse_decode_box_autoadd_watcher_fired_view(
@@ -3417,9 +3439,6 @@ abstract class CoreBridgeApiImplPlatform extends BaseApiImpl<CoreBridgeWire> {
 
   @protected
   FormRulesView sse_decode_form_rules_view(SseDeserializer deserializer);
-
-  @protected
-  HandoffSentView sse_decode_handoff_sent_view(SseDeserializer deserializer);
 
   @protected
   HarnessChoiceView sse_decode_harness_choice_view(
@@ -4289,6 +4308,11 @@ abstract class CoreBridgeApiImplPlatform extends BaseApiImpl<CoreBridgeWire> {
   );
 
   @protected
+  SpeechModelsView? sse_decode_opt_box_autoadd_speech_models_view(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   SummaryView? sse_decode_opt_box_autoadd_summary_view(
     SseDeserializer deserializer,
   );
@@ -4754,6 +4778,9 @@ abstract class CoreBridgeApiImplPlatform extends BaseApiImpl<CoreBridgeWire> {
   SourceScopeView sse_decode_source_scope_view(SseDeserializer deserializer);
 
   @protected
+  SpeechModelsView sse_decode_speech_models_view(SseDeserializer deserializer);
+
+  @protected
   SpeedView sse_decode_speed_view(SseDeserializer deserializer);
 
   @protected
@@ -4872,6 +4899,9 @@ abstract class CoreBridgeApiImplPlatform extends BaseApiImpl<CoreBridgeWire> {
   VoiceCapabilitiesView sse_decode_voice_capabilities_view(
     SseDeserializer deserializer,
   );
+
+  @protected
+  VoiceChatTarget sse_decode_voice_chat_target(SseDeserializer deserializer);
 
   @protected
   VoiceControl sse_decode_voice_control(SseDeserializer deserializer);
@@ -6022,6 +6052,12 @@ abstract class CoreBridgeApiImplPlatform extends BaseApiImpl<CoreBridgeWire> {
   );
 
   @protected
+  void sse_encode_box_autoadd_speech_models_view(
+    SpeechModelsView self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_box_autoadd_summary_view(
     SummaryView self,
     SseSerializer serializer,
@@ -6090,6 +6126,12 @@ abstract class CoreBridgeApiImplPlatform extends BaseApiImpl<CoreBridgeWire> {
   @protected
   void sse_encode_box_autoadd_usage_spend(
     UsageSpend self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_box_autoadd_voice_chat_target(
+    VoiceChatTarget self,
     SseSerializer serializer,
   );
 
@@ -6380,12 +6422,6 @@ abstract class CoreBridgeApiImplPlatform extends BaseApiImpl<CoreBridgeWire> {
 
   @protected
   void sse_encode_form_rules_view(FormRulesView self, SseSerializer serializer);
-
-  @protected
-  void sse_encode_handoff_sent_view(
-    HandoffSentView self,
-    SseSerializer serializer,
-  );
 
   @protected
   void sse_encode_harness_choice_view(
@@ -7489,6 +7525,12 @@ abstract class CoreBridgeApiImplPlatform extends BaseApiImpl<CoreBridgeWire> {
   );
 
   @protected
+  void sse_encode_opt_box_autoadd_speech_models_view(
+    SpeechModelsView? self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_opt_box_autoadd_summary_view(
     SummaryView? self,
     SseSerializer serializer,
@@ -8095,6 +8137,12 @@ abstract class CoreBridgeApiImplPlatform extends BaseApiImpl<CoreBridgeWire> {
   );
 
   @protected
+  void sse_encode_speech_models_view(
+    SpeechModelsView self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_speed_view(SpeedView self, SseSerializer serializer);
 
   @protected
@@ -8241,6 +8289,12 @@ abstract class CoreBridgeApiImplPlatform extends BaseApiImpl<CoreBridgeWire> {
   @protected
   void sse_encode_voice_capabilities_view(
     VoiceCapabilitiesView self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_voice_chat_target(
+    VoiceChatTarget self,
     SseSerializer serializer,
   );
 

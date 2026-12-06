@@ -69,6 +69,8 @@ class ChatInput extends StatelessWidget {
     this.actionsEnabled,
     this.controls,
     this.voice,
+    this.voiceModeButton,
+    this.voiceModeRow,
     this.attachments,
     this.attachmentsUnavailableReason,
     this.plugins,
@@ -116,6 +118,14 @@ class ChatInput extends StatelessWidget {
   /// Dictation for the draft; the mic renders only when supplied, so this
   /// widget stays stateless and repository-free.
   final VoiceDictationController? voice;
+
+  /// The control that starts voice mode, beside the dictation microphone;
+  /// null where voice mode isn't offered.
+  final Widget? voiceModeButton;
+
+  /// While voice mode runs, its row replaces the draft and the toolbar, and
+  /// its own Stop takes Send's place (desktop's `ComposerVoiceModeRow`).
+  final Widget? voiceModeRow;
 
   /// Optional feature-owned attachment presentation. The `+` sheet's
   /// attachment source rows and the strip render only when supplied.
@@ -340,161 +350,166 @@ class ChatInput extends StatelessWidget {
           child: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
-              Flexible(
-                child: SingleChildScrollView(
-                  child: Column(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      ListenableBuilder(
-                        listenable: attachments?.listenable ?? controller,
-                        builder: (context, _) {
-                          final plan = _planMode;
-                          final hasAttachments =
-                              attachments?.hasAttachments() ?? false;
-                          if (!(plan?.enabled ?? false) && !hasAttachments) {
-                            return const SizedBox.shrink();
-                          }
-                          return Row(
-                            key: const ValueKey('composer-context-row'),
-                            spacing: 6,
-                            children: [
-                              if (plan != null && plan.enabled)
-                                ComposerPlanChip(
-                                  key: const ValueKey('composer-plan'),
-                                  onDisable: plan.onToggle,
-                                ),
-                              if (hasAttachments && attachments != null)
-                                Expanded(child: attachments.strip),
-                            ],
-                          );
-                        },
-                      ),
-                      TextField(
-                        key: const ValueKey('composer-draft'),
-                        controller: controller,
-                        autofocus: autofocus,
-                        style: AppTypography.body.copyWith(
-                          color: colors.foreground,
+              ?voiceModeRow,
+              if (voiceModeRow == null)
+                Flexible(
+                  child: SingleChildScrollView(
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        ListenableBuilder(
+                          listenable: attachments?.listenable ?? controller,
+                          builder: (context, _) {
+                            final plan = _planMode;
+                            final hasAttachments =
+                                attachments?.hasAttachments() ?? false;
+                            if (!(plan?.enabled ?? false) && !hasAttachments) {
+                              return const SizedBox.shrink();
+                            }
+                            return Row(
+                              key: const ValueKey('composer-context-row'),
+                              spacing: 6,
+                              children: [
+                                if (plan != null && plan.enabled)
+                                  ComposerPlanChip(
+                                    key: const ValueKey('composer-plan'),
+                                    onDisable: plan.onToggle,
+                                  ),
+                                if (hasAttachments && attachments != null)
+                                  Expanded(child: attachments.strip),
+                              ],
+                            );
+                          },
                         ),
-                        minLines: 2,
-                        maxLines: 7,
-                        textInputAction: TextInputAction.newline,
-                        decoration: InputDecoration(
-                          hintStyle: AppTypography.body.copyWith(
-                            color: colors.foregroundMuted,
+                        TextField(
+                          key: const ValueKey('composer-draft'),
+                          controller: controller,
+                          autofocus: autofocus,
+                          style: AppTypography.body.copyWith(
+                            color: colors.foreground,
                           ),
-                          hintText:
-                              hintText ??
-                              (enabled
-                                  ? 'Message the agent…'
-                                  : 'Loading chat…'),
-                          border: InputBorder.none,
-                          enabledBorder: InputBorder.none,
-                          focusedBorder: InputBorder.none,
-                          filled: false,
-                          contentPadding: const EdgeInsets.symmetric(
-                            horizontal: 4,
-                            vertical: 8,
+                          minLines: 2,
+                          maxLines: 7,
+                          textInputAction: TextInputAction.newline,
+                          decoration: InputDecoration(
+                            hintStyle: AppTypography.body.copyWith(
+                              color: colors.foregroundMuted,
+                            ),
+                            hintText:
+                                hintText ??
+                                (enabled
+                                    ? 'Message the agent…'
+                                    : 'Loading chat…'),
+                            border: InputBorder.none,
+                            enabledBorder: InputBorder.none,
+                            focusedBorder: InputBorder.none,
+                            filled: false,
+                            contentPadding: const EdgeInsets.symmetric(
+                              horizontal: 4,
+                              vertical: 8,
+                            ),
                           ),
                         ),
-                      ),
-                    ],
+                      ],
+                    ),
                   ),
                 ),
-              ),
               // Bottom alignment keeps Send in the corner when the effort
               // trigger's taller touch target sets the row's height.
-              Row(
-                crossAxisAlignment: CrossAxisAlignment.end,
-                spacing: 4,
-                children: [
-                  // A surface with nothing to add, such as App Advisor, shows
-                  // no `+` rather than a control that can never be used.
-                  if (hasActions)
-                    CanopyComposerActionsButton(
-                      key: const ValueKey('composer-actions'),
-                      tooltip: 'Add files and more',
-                      onPressed: (actionsEnabled ?? enabled) && !sending
-                          ? () => _openActions(context)
-                          : null,
+              if (voiceModeRow == null)
+                Row(
+                  crossAxisAlignment: CrossAxisAlignment.end,
+                  spacing: 4,
+                  children: [
+                    // A surface with nothing to add, such as App Advisor, shows
+                    // no `+` rather than a control that can never be used.
+                    if (hasActions)
+                      CanopyComposerActionsButton(
+                        key: const ValueKey('composer-actions'),
+                        tooltip: 'Add files and more',
+                        onPressed: (actionsEnabled ?? enabled) && !sending
+                            ? () => _openActions(context)
+                            : null,
+                      ),
+                    Expanded(
+                      child: switch ((controls, watchers)) {
+                        (null, _) => const SizedBox(height: 32),
+                        (final controls?, null) => ComposerToolbar(
+                          data: controls,
+                        ),
+                        // The toolbar's own layout sees the room the chip
+                        // leaves, so the model label shrinks first.
+                        (final controls?, final watchers?) => Row(
+                          crossAxisAlignment: CrossAxisAlignment.end,
+                          spacing: 4,
+                          children: [
+                            Flexible(child: ComposerToolbar(data: controls)),
+                            watchers,
+                          ],
+                        ),
+                      },
                     ),
-                  Expanded(
-                    child: switch ((controls, watchers)) {
-                      (null, _) => const SizedBox(height: 32),
-                      (final controls?, null) => ComposerToolbar(
-                        data: controls,
+                    if (voice != null)
+                      ListenableBuilder(
+                        listenable: voice,
+                        builder: (context, _) => VoiceDictationButton(
+                          key: const ValueKey('composer-mic'),
+                          state: voice.state,
+                          onPressed: switch (voice.state) {
+                            _ when !(voiceEnabled ?? enabled) || sending =>
+                              null,
+                            VoiceDictationState.connecting => null,
+                            VoiceDictationState.listening => () => unawaited(
+                              voice.stop(),
+                            ),
+                            VoiceDictationState.idle ||
+                            VoiceDictationState.error => () => unawaited(
+                              voice.start(),
+                            ),
+                          },
+                        ),
                       ),
-                      // The toolbar's own layout sees the room the chip
-                      // leaves, so the model label shrinks first.
-                      (final controls?, final watchers?) => Row(
-                        crossAxisAlignment: CrossAxisAlignment.end,
-                        spacing: 4,
-                        children: [
-                          Flexible(child: ComposerToolbar(data: controls)),
-                          watchers,
-                        ],
-                      ),
-                    },
-                  ),
-                  if (voice != null)
-                    ListenableBuilder(
-                      listenable: voice,
-                      builder: (context, _) => VoiceDictationButton(
-                        key: const ValueKey('composer-mic'),
-                        state: voice.state,
-                        onPressed: switch (voice.state) {
-                          _ when !(voiceEnabled ?? enabled) || sending => null,
-                          VoiceDictationState.connecting => null,
-                          VoiceDictationState.listening => () => unawaited(
-                            voice.stop(),
-                          ),
-                          VoiceDictationState.idle ||
-                          VoiceDictationState.error => () => unawaited(
-                            voice.start(),
-                          ),
-                        },
-                      ),
-                    ),
-                  ValueListenableBuilder<TextEditingValue>(
-                    valueListenable: controller,
-                    builder: (context, value, _) {
-                      return ListenableBuilder(
-                        listenable: attachments?.listenable ?? controller,
-                        builder: (context, _) {
-                          final hasDraft = value.text.trim().isNotEmpty;
-                          final hasSendableAttachments =
-                              attachments?.hasSendableAttachments?.call() ??
-                              attachments?.hasAttachments() ??
-                              false;
-                          final hasComposerContent =
-                              hasDraft || hasSendableAttachments;
-                          if ((controls?.isRunning ?? false) &&
-                              !hasComposerContent) {
+                    ?voiceModeButton,
+                    ValueListenableBuilder<TextEditingValue>(
+                      valueListenable: controller,
+                      builder: (context, value, _) {
+                        return ListenableBuilder(
+                          listenable: attachments?.listenable ?? controller,
+                          builder: (context, _) {
+                            final hasDraft = value.text.trim().isNotEmpty;
+                            final hasSendableAttachments =
+                                attachments?.hasSendableAttachments?.call() ??
+                                attachments?.hasAttachments() ??
+                                false;
+                            final hasComposerContent =
+                                hasDraft || hasSendableAttachments;
+                            if ((controls?.isRunning ?? false) &&
+                                !hasComposerContent) {
+                              return CanopyComposerAction(
+                                key: const ValueKey('composer-stop'),
+                                stopping: true,
+                                onPressed: enabled ? controls?.onStop : null,
+                              );
+                            }
+                            final attachmentsBlockSend =
+                                attachments != null && !attachments.canSend();
                             return CanopyComposerAction(
-                              key: const ValueKey('composer-stop'),
-                              stopping: true,
-                              onPressed: enabled ? controls?.onStop : null,
+                              key: const ValueKey('composer-send'),
+                              busy: sending,
+                              onPressed:
+                                  enabled &&
+                                      !sending &&
+                                      hasComposerContent &&
+                                      !attachmentsBlockSend
+                                  ? onSend
+                                  : null,
                             );
-                          }
-                          final attachmentsBlockSend =
-                              attachments != null && !attachments.canSend();
-                          return CanopyComposerAction(
-                            key: const ValueKey('composer-send'),
-                            busy: sending,
-                            onPressed:
-                                enabled &&
-                                    !sending &&
-                                    hasComposerContent &&
-                                    !attachmentsBlockSend
-                                ? onSend
-                                : null,
-                          );
-                        },
-                      );
-                    },
-                  ),
-                ],
-              ),
+                          },
+                        );
+                      },
+                    ),
+                  ],
+                ),
             ],
           ),
         ),

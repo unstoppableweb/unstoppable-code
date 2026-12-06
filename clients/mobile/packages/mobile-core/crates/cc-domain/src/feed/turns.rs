@@ -12,21 +12,31 @@ pub struct Turn {
     pub assistant: Vec<usize>,
     /// Index into `assistant`.
     pub final_at: Option<usize>,
+    /// Indexes into `assistant` of voice mode turns, which stay beside the
+    /// final answer when the turn collapses: they are conversation, never
+    /// work (web's `isSystemTextMessage`, desktop's `collapsedTurnMessages`).
+    pub kept: Vec<usize>,
 }
 
 impl Turn {
+    fn is_final(&self, at: usize) -> bool {
+        Some(at) == self.final_at || self.kept.contains(&at)
+    }
     pub fn intermediate(&self) -> Vec<usize> {
         self.assistant
             .iter()
             .enumerate()
-            .filter(|(i, _)| Some(*i) != self.final_at)
+            .filter(|(i, _)| !self.is_final(*i))
             .map(|(_, m)| *m)
             .collect()
     }
+    /// The final answer and the voice mode turns, in transcript order.
     pub fn finals(&self) -> Vec<usize> {
-        self.final_at
-            .map(|i| self.assistant[i])
-            .into_iter()
+        self.assistant
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| self.is_final(*i))
+            .map(|(_, m)| *m)
             .collect()
     }
     /// `[?user, ...intermediate, ...finalMessages]`.
@@ -61,10 +71,17 @@ pub fn group(messages: &[&Presented]) -> Vec<Turn> {
                 return;
             };
             let final_at = rows.iter().rposition(|&i| messages[i].has_text());
+            let kept = rows
+                .iter()
+                .enumerate()
+                .filter(|&(_, &i)| is_voice_turn(messages[i]))
+                .map(|(at, _)| at)
+                .collect();
             turns.push(Turn {
                 user: user.take(),
                 assistant: rows,
                 final_at,
+                kept,
             });
         };
     for (i, message) in messages.iter().enumerate() {
@@ -78,6 +95,11 @@ pub fn group(messages: &[&Presented]) -> Vec<Turn> {
     }
     flush(&mut turns, &mut user, &mut assistant);
     turns
+}
+
+/// One side of a voice mode turn: a system message the voice agent saved.
+pub fn is_voice_turn(message: &Presented) -> bool {
+    message.role == Some(Role::System) && message.parts.iter().any(|p| p.kind == "voice_turn")
 }
 
 /// `hasRenderableContent`.
@@ -94,10 +116,12 @@ pub fn renderable(message: &Presented) -> bool {
     if message.is_streaming() || matches!(message.status, Status::Failed | Status::Cancelled) {
         return true;
     }
-    message
-        .parts
-        .iter()
-        .any(|p| matches!(p.kind.as_str(), "tool_use" | "thinking" | "agent"))
+    message.parts.iter().any(|p| {
+        matches!(
+            p.kind.as_str(),
+            "tool_use" | "thinking" | "agent" | "voice_turn"
+        )
+    })
 }
 
 /// A parsed `turn_timer` part (`TurnTimer`), epoch milliseconds of the

@@ -117,8 +117,8 @@ pub use usage::{
     UsageView, UsageWindow,
 };
 pub use voice::{
-    HandoffSentView, IceCandidateView, IceServerView, VoiceCapabilitiesView, VoiceControl,
-    VoiceEventView, VoiceEvents, VoiceHandoffAnswer, VoiceService, VoiceStartView,
+    IceCandidateView, IceServerView, SpeechModelsView, VoiceCapabilitiesView, VoiceChatTarget,
+    VoiceControl, VoiceEventView, VoiceEvents, VoiceHandoffAnswer, VoiceService, VoiceStartView,
 };
 pub use worktrees::{
     AttemptView, CreatedWorktreeView, WorktreesIntent, WorktreesService, WorktreesSettled,

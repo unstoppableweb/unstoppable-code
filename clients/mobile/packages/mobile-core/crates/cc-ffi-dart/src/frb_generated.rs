@@ -57,7 +57,7 @@ flutter_rust_bridge::frb_generated_boilerplate!(
     default_rust_auto_opaque = RustAutoOpaqueMoi,
 );
 pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_VERSION: &str = "2.13.0";
-pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_CONTENT_HASH: i32 = -1494717864;
+pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_CONTENT_HASH: i32 = 744826741;
 
 // Section: executor
 
@@ -8204,72 +8204,6 @@ fn wire__crate__api__voice__VoiceService_hangup_impl(
         },
     )
 }
-fn wire__crate__api__voice__VoiceService_send_handoff_impl(
-    port_: flutter_rust_bridge::for_generated::MessagePort,
-    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
-    rust_vec_len_: i32,
-    data_len_: i32,
-) {
-    FLUTTER_RUST_BRIDGE_HANDLER.wrap_async::<flutter_rust_bridge::for_generated::SseCodec, _, _, _>(
-        flutter_rust_bridge::for_generated::TaskInfo {
-            debug_name: "VoiceService_send_handoff",
-            port: Some(port_),
-            mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
-        },
-        move || {
-            let message = unsafe {
-                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
-                    ptr_,
-                    rust_vec_len_,
-                    data_len_,
-                )
-            };
-            let mut deserializer =
-                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
-            let api_that = <RustOpaqueMoi<
-                flutter_rust_bridge::for_generated::RustAutoOpaqueInner<VoiceService>,
-            >>::sse_decode(&mut deserializer);
-            let api_call_id = <String>::sse_decode(&mut deserializer);
-            let api_handoff_id = <String>::sse_decode(&mut deserializer);
-            let api_title = <String>::sse_decode(&mut deserializer);
-            let api_request = <String>::sse_decode(&mut deserializer);
-            deserializer.end();
-            move |context| async move {
-                transform_result_sse::<_, crate::api::core::CoreFailure>(
-                    (move || async move {
-                        let mut api_that_guard = None;
-                        let decode_indices_ =
-                            flutter_rust_bridge::for_generated::lockable_compute_decode_order(
-                                vec![flutter_rust_bridge::for_generated::LockableOrderInfo::new(
-                                    &api_that, 0, false,
-                                )],
-                            );
-                        for i in decode_indices_ {
-                            match i {
-                                0 => {
-                                    api_that_guard =
-                                        Some(api_that.lockable_decode_async_ref().await)
-                                }
-                                _ => unreachable!(),
-                            }
-                        }
-                        let api_that_guard = api_that_guard.unwrap();
-                        let output_ok = crate::api::voice::VoiceService::send_handoff(
-                            &*api_that_guard,
-                            api_call_id,
-                            api_handoff_id,
-                            api_title,
-                            api_request,
-                        )
-                        .await?;
-                        std::result::Result::Ok(output_ok)
-                    })()
-                    .await,
-                )
-            }
-        },
-    )
-}
 fn wire__crate__api__voice__VoiceService_start_impl(
     port_: flutter_rust_bridge::for_generated::MessagePort,
     ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
@@ -8297,6 +8231,7 @@ fn wire__crate__api__voice__VoiceService_start_impl(
             >>::sse_decode(&mut deserializer);
             let api_call_id = <String>::sse_decode(&mut deserializer);
             let api_offer_sdp = <String>::sse_decode(&mut deserializer);
+            let api_target = <crate::api::voice::VoiceChatTarget>::sse_decode(&mut deserializer);
             deserializer.end();
             move |context| async move {
                 transform_result_sse::<_, crate::api::core::CoreFailure>(
@@ -8322,6 +8257,7 @@ fn wire__crate__api__voice__VoiceService_start_impl(
                             &*api_that_guard,
                             api_call_id,
                             api_offer_sdp,
+                            api_target,
                         )
                         .await?;
                         std::result::Result::Ok(output_ok)
@@ -11541,18 +11477,6 @@ impl SseDecode for crate::api::pipelines::FormRulesView {
     }
 }
 
-impl SseDecode for crate::api::voice::HandoffSentView {
-    // Codec=Sse (Serialization based), see doc to use other codecs
-    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
-        let mut var_worktreeId = <String>::sse_decode(deserializer);
-        let mut var_chatId = <String>::sse_decode(deserializer);
-        return crate::api::voice::HandoffSentView {
-            worktree_id: var_worktreeId,
-            chat_id: var_chatId,
-        };
-    }
-}
-
 impl SseDecode for crate::api::composer::HarnessChoiceView {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
@@ -14666,6 +14590,19 @@ impl SseDecode for Option<crate::api::composer::SettingsFailureView> {
     }
 }
 
+impl SseDecode for Option<crate::api::voice::SpeechModelsView> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        if (<bool>::sse_decode(deserializer)) {
+            return Some(<crate::api::voice::SpeechModelsView>::sse_decode(
+                deserializer,
+            ));
+        } else {
+            return None;
+        }
+    }
+}
+
 impl SseDecode for Option<crate::api::activity::SummaryView> {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
@@ -16987,6 +16924,22 @@ impl SseDecode for crate::api::composer::SourceScopeView {
     }
 }
 
+impl SseDecode for crate::api::voice::SpeechModelsView {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut var_state = <String>::sse_decode(deserializer);
+        let mut var_receivedBytes = <u64>::sse_decode(deserializer);
+        let mut var_totalBytes = <u64>::sse_decode(deserializer);
+        let mut var_failure = <Option<String>>::sse_decode(deserializer);
+        return crate::api::voice::SpeechModelsView {
+            state: var_state,
+            received_bytes: var_receivedBytes,
+            total_bytes: var_totalBytes,
+            failure: var_failure,
+        };
+    }
+}
+
 impl SseDecode for crate::api::composer::SpeedView {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
@@ -17539,6 +17492,8 @@ impl SseDecode for crate::api::voice::VoiceCapabilitiesView {
     fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
         let mut var_available = <bool>::sse_decode(deserializer);
         let mut var_reason = <Option<String>>::sse_decode(deserializer);
+        let mut var_speechModels =
+            <Option<crate::api::voice::SpeechModelsView>>::sse_decode(deserializer);
         let mut var_modelLabel = <Option<String>>::sse_decode(deserializer);
         let mut var_modelOnComputer = <bool>::sse_decode(deserializer);
         let mut var_iceServers = <Vec<crate::api::voice::IceServerView>>::sse_decode(deserializer);
@@ -17546,10 +17501,25 @@ impl SseDecode for crate::api::voice::VoiceCapabilitiesView {
         return crate::api::voice::VoiceCapabilitiesView {
             available: var_available,
             reason: var_reason,
+            speech_models: var_speechModels,
             model_label: var_modelLabel,
             model_on_computer: var_modelOnComputer,
             ice_servers: var_iceServers,
             relay_only: var_relayOnly,
+        };
+    }
+}
+
+impl SseDecode for crate::api::voice::VoiceChatTarget {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut var_projectId = <String>::sse_decode(deserializer);
+        let mut var_worktreeId = <String>::sse_decode(deserializer);
+        let mut var_chatId = <String>::sse_decode(deserializer);
+        return crate::api::voice::VoiceChatTarget {
+            project_id: var_projectId,
+            worktree_id: var_worktreeId,
+            chat_id: var_chatId,
         };
     }
 }
@@ -17609,15 +17579,18 @@ impl SseDecode for crate::api::voice::VoiceEventView {
                 let mut var_status = <String>::sse_decode(deserializer);
                 let mut var_title = <String>::sse_decode(deserializer);
                 let mut var_request = <Option<String>>::sse_decode(deserializer);
-                let mut var_chatId = <Option<String>>::sse_decode(deserializer);
                 return crate::api::voice::VoiceEventView::Handoff {
                     call_id: var_callId,
                     handoff_id: var_handoffId,
                     status: var_status,
                     title: var_title,
                     request: var_request,
-                    chat_id: var_chatId,
                 };
+            }
+            4 => {
+                let mut var_field0 =
+                    <crate::api::voice::SpeechModelsView>::sse_decode(deserializer);
+                return crate::api::voice::VoiceEventView::SpeechModels(var_field0);
             }
             _ => {
                 unimplemented!("");
@@ -18588,48 +18561,42 @@ fn pde_ffi_dispatcher_primary_impl(
         }
         146 => wire__crate__api__voice__VoiceService_events_impl(port, ptr, rust_vec_len, data_len),
         147 => wire__crate__api__voice__VoiceService_hangup_impl(port, ptr, rust_vec_len, data_len),
-        148 => wire__crate__api__voice__VoiceService_send_handoff_impl(
+        148 => wire__crate__api__voice__VoiceService_start_impl(port, ptr, rust_vec_len, data_len),
+        152 => wire__crate__api__worktrees__WorktreesService_settled_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        149 => wire__crate__api__voice__VoiceService_start_impl(port, ptr, rust_vec_len, data_len),
-        153 => wire__crate__api__worktrees__WorktreesService_settled_impl(
+        153 => wire__crate__api__worktrees__WorktreesService_watch_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        154 => wire__crate__api__worktrees__WorktreesService_watch_impl(
+        154 => wire__crate__api__home__home_choices_view_default_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        155 => wire__crate__api__home__home_choices_view_default_impl(
+        155 => wire__crate__api__home__home_inventory_view_default_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        156 => wire__crate__api__home__home_inventory_view_default_impl(
-            port,
-            ptr,
-            rust_vec_len,
-            data_len,
-        ),
-        157 => wire__crate__api__home__home_view_default_impl(port, ptr, rust_vec_len, data_len),
-        158 => {
+        156 => wire__crate__api__home__home_view_default_impl(port, ptr, rust_vec_len, data_len),
+        157 => {
             wire__crate__api__home__launcher_view_default_impl(port, ptr, rust_vec_len, data_len)
         }
-        159 => wire__crate__api__home__provider_availability_view_default_impl(
+        158 => wire__crate__api__home__provider_availability_view_default_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        160 => {
+        159 => {
             wire__crate__api__home__task_step_result_default_impl(port, ptr, rust_vec_len, data_len)
         }
         _ => unreachable!(),
@@ -18729,13 +18696,13 @@ fn pde_ffi_dispatcher_sync_impl(
         124 => wire__crate__api__core__TestDesktop_computer_id_impl(ptr, rust_vec_len, data_len),
         125 => wire__crate__api__core__TestDesktop_deliver_impl(ptr, rust_vec_len, data_len),
         140 => wire__crate__api__bridge__TransportBridge_submit_impl(ptr, rust_vec_len, data_len),
-        150 => {
+        149 => {
             wire__crate__api__worktrees__WorktreesService_begin_impl(ptr, rust_vec_len, data_len)
         }
-        151 => {
+        150 => {
             wire__crate__api__worktrees__WorktreesService_request_impl(ptr, rust_vec_len, data_len)
         }
-        152 => wire__crate__api__worktrees__WorktreesService_send_impl(ptr, rust_vec_len, data_len),
+        151 => wire__crate__api__worktrees__WorktreesService_send_impl(ptr, rust_vec_len, data_len),
         _ => unreachable!(),
     }
 }
@@ -21371,27 +21338,6 @@ impl flutter_rust_bridge::IntoIntoDart<crate::api::pipelines::FormRulesView>
     for crate::api::pipelines::FormRulesView
 {
     fn into_into_dart(self) -> crate::api::pipelines::FormRulesView {
-        self
-    }
-}
-// Codec=Dco (DartCObject based), see doc to use other codecs
-impl flutter_rust_bridge::IntoDart for crate::api::voice::HandoffSentView {
-    fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
-        [
-            self.worktree_id.into_into_dart().into_dart(),
-            self.chat_id.into_into_dart().into_dart(),
-        ]
-        .into_dart()
-    }
-}
-impl flutter_rust_bridge::for_generated::IntoDartExceptPrimitive
-    for crate::api::voice::HandoffSentView
-{
-}
-impl flutter_rust_bridge::IntoIntoDart<crate::api::voice::HandoffSentView>
-    for crate::api::voice::HandoffSentView
-{
-    fn into_into_dart(self) -> crate::api::voice::HandoffSentView {
         self
     }
 }
@@ -25146,6 +25092,29 @@ impl flutter_rust_bridge::IntoIntoDart<crate::api::composer::SourceScopeView>
     }
 }
 // Codec=Dco (DartCObject based), see doc to use other codecs
+impl flutter_rust_bridge::IntoDart for crate::api::voice::SpeechModelsView {
+    fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
+        [
+            self.state.into_into_dart().into_dart(),
+            self.received_bytes.into_into_dart().into_dart(),
+            self.total_bytes.into_into_dart().into_dart(),
+            self.failure.into_into_dart().into_dart(),
+        ]
+        .into_dart()
+    }
+}
+impl flutter_rust_bridge::for_generated::IntoDartExceptPrimitive
+    for crate::api::voice::SpeechModelsView
+{
+}
+impl flutter_rust_bridge::IntoIntoDart<crate::api::voice::SpeechModelsView>
+    for crate::api::voice::SpeechModelsView
+{
+    fn into_into_dart(self) -> crate::api::voice::SpeechModelsView {
+        self
+    }
+}
+// Codec=Dco (DartCObject based), see doc to use other codecs
 impl flutter_rust_bridge::IntoDart for crate::api::composer::SpeedView {
     fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
         match self {
@@ -25868,6 +25837,7 @@ impl flutter_rust_bridge::IntoDart for crate::api::voice::VoiceCapabilitiesView 
         [
             self.available.into_into_dart().into_dart(),
             self.reason.into_into_dart().into_dart(),
+            self.speech_models.into_into_dart().into_dart(),
             self.model_label.into_into_dart().into_dart(),
             self.model_on_computer.into_into_dart().into_dart(),
             self.ice_servers.into_into_dart().into_dart(),
@@ -25884,6 +25854,28 @@ impl flutter_rust_bridge::IntoIntoDart<crate::api::voice::VoiceCapabilitiesView>
     for crate::api::voice::VoiceCapabilitiesView
 {
     fn into_into_dart(self) -> crate::api::voice::VoiceCapabilitiesView {
+        self
+    }
+}
+// Codec=Dco (DartCObject based), see doc to use other codecs
+impl flutter_rust_bridge::IntoDart for crate::api::voice::VoiceChatTarget {
+    fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
+        [
+            self.project_id.into_into_dart().into_dart(),
+            self.worktree_id.into_into_dart().into_dart(),
+            self.chat_id.into_into_dart().into_dart(),
+        ]
+        .into_dart()
+    }
+}
+impl flutter_rust_bridge::for_generated::IntoDartExceptPrimitive
+    for crate::api::voice::VoiceChatTarget
+{
+}
+impl flutter_rust_bridge::IntoIntoDart<crate::api::voice::VoiceChatTarget>
+    for crate::api::voice::VoiceChatTarget
+{
+    fn into_into_dart(self) -> crate::api::voice::VoiceChatTarget {
         self
     }
 }
@@ -25952,7 +25944,6 @@ impl flutter_rust_bridge::IntoDart for crate::api::voice::VoiceEventView {
                 status,
                 title,
                 request,
-                chat_id,
             } => [
                 3.into_dart(),
                 call_id.into_into_dart().into_dart(),
@@ -25960,9 +25951,11 @@ impl flutter_rust_bridge::IntoDart for crate::api::voice::VoiceEventView {
                 status.into_into_dart().into_dart(),
                 title.into_into_dart().into_dart(),
                 request.into_into_dart().into_dart(),
-                chat_id.into_into_dart().into_dart(),
             ]
             .into_dart(),
+            crate::api::voice::VoiceEventView::SpeechModels(field0) => {
+                [4.into_dart(), field0.into_into_dart().into_dart()].into_dart()
+            }
             _ => {
                 unimplemented!("");
             }
@@ -28663,14 +28656,6 @@ impl SseEncode for crate::api::pipelines::FormRulesView {
     }
 }
 
-impl SseEncode for crate::api::voice::HandoffSentView {
-    // Codec=Sse (Serialization based), see doc to use other codecs
-    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
-        <String>::sse_encode(self.worktree_id, serializer);
-        <String>::sse_encode(self.chat_id, serializer);
-    }
-}
-
 impl SseEncode for crate::api::composer::HarnessChoiceView {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
@@ -30990,6 +30975,16 @@ impl SseEncode for Option<crate::api::composer::SettingsFailureView> {
     }
 }
 
+impl SseEncode for Option<crate::api::voice::SpeechModelsView> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <bool>::sse_encode(self.is_some(), serializer);
+        if let Some(value) = self {
+            <crate::api::voice::SpeechModelsView>::sse_encode(value, serializer);
+        }
+    }
+}
+
 impl SseEncode for Option<crate::api::activity::SummaryView> {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
@@ -32735,6 +32730,16 @@ impl SseEncode for crate::api::composer::SourceScopeView {
     }
 }
 
+impl SseEncode for crate::api::voice::SpeechModelsView {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <String>::sse_encode(self.state, serializer);
+        <u64>::sse_encode(self.received_bytes, serializer);
+        <u64>::sse_encode(self.total_bytes, serializer);
+        <Option<String>>::sse_encode(self.failure, serializer);
+    }
+}
+
 impl SseEncode for crate::api::composer::SpeedView {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
@@ -33207,10 +33212,20 @@ impl SseEncode for crate::api::voice::VoiceCapabilitiesView {
     fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
         <bool>::sse_encode(self.available, serializer);
         <Option<String>>::sse_encode(self.reason, serializer);
+        <Option<crate::api::voice::SpeechModelsView>>::sse_encode(self.speech_models, serializer);
         <Option<String>>::sse_encode(self.model_label, serializer);
         <bool>::sse_encode(self.model_on_computer, serializer);
         <Vec<crate::api::voice::IceServerView>>::sse_encode(self.ice_servers, serializer);
         <bool>::sse_encode(self.relay_only, serializer);
+    }
+}
+
+impl SseEncode for crate::api::voice::VoiceChatTarget {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <String>::sse_encode(self.project_id, serializer);
+        <String>::sse_encode(self.worktree_id, serializer);
+        <String>::sse_encode(self.chat_id, serializer);
     }
 }
 
@@ -33271,7 +33286,6 @@ impl SseEncode for crate::api::voice::VoiceEventView {
                 status,
                 title,
                 request,
-                chat_id,
             } => {
                 <i32>::sse_encode(3, serializer);
                 <String>::sse_encode(call_id, serializer);
@@ -33279,7 +33293,10 @@ impl SseEncode for crate::api::voice::VoiceEventView {
                 <String>::sse_encode(status, serializer);
                 <String>::sse_encode(title, serializer);
                 <Option<String>>::sse_encode(request, serializer);
-                <Option<String>>::sse_encode(chat_id, serializer);
+            }
+            crate::api::voice::VoiceEventView::SpeechModels(field0) => {
+                <i32>::sse_encode(4, serializer);
+                <crate::api::voice::SpeechModelsView>::sse_encode(field0, serializer);
             }
             _ => {
                 unimplemented!("");

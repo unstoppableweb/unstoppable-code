@@ -19,9 +19,6 @@ import 'overview_model.dart';
 import 'project_open_queue.dart';
 import 'new_task_screen.dart';
 import 'search_screen.dart';
-import 'voice_call/voice_call_controller.dart';
-import 'voice_call/voice_call_screen.dart';
-import 'voice_call/webrtc_voice_peer.dart';
 import '../chats_screen.dart';
 import 'package:mobile/device_link/chats/models.dart';
 import 'package:mobile/data/models/workspace_context.dart';
@@ -346,22 +343,40 @@ class _ComputerConnectScreenState extends State<ComputerConnectScreen> {
     );
   }
 
-  void _openVoiceCall(ComputerAccountModel account, String computerName) {
-    final service = account.sessions.voice;
-    if (service == null) return;
-    unawaited(
-      Navigator.of(context).push<void>(
+  bool _openingVoiceCall = false;
+
+  static const voiceCallOpenFailedMessage =
+      "Couldn't open an Orchestrator chat for voice mode. Try again.";
+
+  /// A call placed from the computer screen talks to the Orchestrator: it
+  /// opens a new Orchestrator chat and starts voice mode in its composer.
+  Future<void> _openVoiceCall(ComputerAccountModel account) async {
+    final orchestrator = account.sessions.orchestrator;
+    if (orchestrator == null || _openingVoiceCall) return;
+    setState(() => _openingVoiceCall = true);
+    var opened = false;
+    orchestrator.setVisible(true);
+    try {
+      await orchestrator.refresh();
+      opened = await orchestrator.open(null);
+      if (!opened || !mounted) {
+        if (mounted) setState(() => _openError = voiceCallOpenFailedMessage);
+        return;
+      }
+      await Navigator.of(context).push<void>(
         MaterialPageRoute(
-          builder: (_) => VoiceCallScreen(
-            controller: VoiceCallController(
-              service: service,
-              createPeer: WebRtcVoicePeer.new,
-            ),
-            computerName: computerName,
+          builder: (_) => DeviceChatScreen(
+            model: orchestrator.chats,
+            locationLabel: 'Orchestrator',
+            startVoiceMode: true,
           ),
         ),
-      ),
-    );
+      );
+    } finally {
+      orchestrator.setVisible(false);
+      await orchestrator.leaveChat(refreshCatalog: opened);
+      if (mounted) setState(() => _openingVoiceCall = false);
+    }
   }
 
   bool _includes(DeviceWorktree worktree) =>
@@ -465,11 +480,13 @@ class _ComputerConnectScreenState extends State<ComputerConnectScreen> {
                       MenuItemButton(
                         key: const ValueKey('computer-connect-voice-call'),
                         leadingIcon: CanopyIcon(
-                          glyph: CanopyGlyph.phone,
+                          glyph: CanopyGlyph.voiceMode,
                           tint: AppColors.of(context).foregroundSecondary,
                         ),
-                        onPressed: () => _openVoiceCall(account, title),
-                        child: const Text('Voice call'),
+                        onPressed: _openingVoiceCall
+                            ? null
+                            : () => unawaited(_openVoiceCall(account)),
+                        child: const Text('Voice mode'),
                       ),
                     MenuItemButton(
                       leadingIcon: const SizedBox(width: 24, height: 24),

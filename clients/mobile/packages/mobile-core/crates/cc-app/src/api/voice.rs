@@ -3,20 +3,17 @@
 //!
 //! Audio never passes through here: the app's WebRTC peer connection
 //! carries it. This service speaks exactly one desktop channel,
-//! `voice-call:signal`, and reads exactly one push, `voice-call:event`. A
-//! confirmed handoff is sent like any Orchestrator message from this phone
-//! (`work-entries:create`, `chat:command`, `chat:send-message`), with IDs
-//! derived from the handoff ID, so a retry never sends it twice.
+//! `voice-call:signal` at call protocol version 2, and reads exactly one
+//! push, `voice-call:event`. A call talks to one chat, named at `start`; the
+//! computer's voice agent sends handoffs to that chat itself, so the phone
+//! only answers a proposed one.
 use super::{CoreFailure, CoreInner};
 use crate::chats::Peer;
 use crate::push::{Delivery, Filter, Subscription};
 use cc_protocol::dto::{bridge_value, desktop_value};
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 use serde_json::{Value, json};
-use std::{
-    collections::HashMap,
-    sync::{Arc, Mutex, PoisonError},
-};
+use std::sync::Arc;
 use tokio::sync::mpsc;
 
 const SIGNAL: &str = "voice-call:signal";
@@ -24,8 +21,11 @@ const EVENT: &str = "voice-call:event";
 static OBSERVED: [&str; 1] = [EVENT];
 /// Events a listener may fall behind by before newer ones are dropped.
 const EVENT_CAPACITY: usize = 256;
-/// The Orchestrator's project on the desktop.
-const ORCHESTRATOR_PROJECT: &str = "app-advisor";
+/// The call protocol this phone speaks; it offers no call to a computer on
+/// another version.
+const PROTOCOL_VERSION: u64 = 2;
+/// The reason a computer on another call protocol version is unavailable.
+const UNSUPPORTED_VERSION: &str = "unsupported_version";
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct IceServerView {
@@ -42,13 +42,41 @@ pub struct IceCandidateView {
     pub sdp_m_line_index: Option<u32>,
 }
 
+/// The computer's speech models while it downloads them for a call. Byte
+/// counts sum the recognition model and the voices.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SpeechModelsView {
+    /// `downloading`, `verifying`, `installed` or `failed`.
+    pub state: String,
+    #[serde(default, deserialize_with = "whole")]
+    pub received_bytes: u64,
+    #[serde(default, deserialize_with = "whole")]
+    pub total_bytes: u64,
+    /// Why, while `failed`: `source_unavailable`, `network`, `checksum`,
+    /// `storage` or `cancelled`.
+    pub failure: Option<String>,
+}
+
+/// The chat a call talks to. Its agent receives the call's handoffs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VoiceChatTarget {
+    pub project_id: String,
+    pub worktree_id: String,
+    pub chat_id: String,
+}
+
 /// Whether the computer can take a call now, and how to reach it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VoiceCapabilitiesView {
     pub available: bool,
-    /// Why not, when unavailable: `disabled`, `speech_models_missing`,
-    /// `language_model_unavailable` or `busy`.
+    /// Why not, when unavailable: `disabled`, `speech_models_downloading`,
+    /// `speech_models_unavailable`, `speech_models_missing`,
+    /// `language_model_unavailable`, `busy`, or `unsupported_version` for a
+    /// computer on another call protocol version.
     pub reason: Option<String>,
+    /// With `speech_models_downloading` or `speech_models_unavailable`.
+    pub speech_models: Option<SpeechModelsView>,
     /// The text model replies come from, as the computer names it.
     pub model_label: Option<String>,
     /// The text model runs on the computer (never a hosted fallback).
@@ -102,27 +130,25 @@ pub enum VoiceEventView {
     Handoff {
         call_id: String,
         handoff_id: String,
-        /// `proposed`, `confirmed`, `sent`, `working`, `waiting`, `done`,
-        /// `failed` or `declined`.
+        /// `proposed`, `sent`, `working`, `waiting`, `done`, `failed` or
+        /// `declined`.
         status: String,
         title: String,
         request: Option<String>,
-        chat_id: Option<String>,
     },
-}
-
-/// Where a handoff landed: the Orchestrator Work Entry and its tab.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct HandoffSentView {
-    pub worktree_id: String,
-    pub chat_id: String,
+    /// Speech model download progress, not tied to a call. The last one is
+    /// `installed` (ask for capabilities again) or `failed`.
+    SpeechModels(SpeechModelsView),
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct CapabilitiesWire {
+    #[serde(default, deserialize_with = "whole")]
+    version: u64,
     available: bool,
     reason: Option<String>,
+    speech_models: Option<SpeechModelsView>,
     language_model: Option<LanguageModelWire>,
     #[serde(default)]
     ice_servers: Vec<IceServerView>,
@@ -140,7 +166,9 @@ struct LanguageModelWire {
 #[serde(rename_all = "camelCase")]
 struct StartWire {
     answer: AnswerWire,
-    expires_at: i64,
+    /// Epoch milliseconds: a JavaScript number past 2^31, so the desktop's
+    /// V8 value is a double.
+    expires_at: f64,
 }
 
 #[derive(Deserialize)]
@@ -177,8 +205,9 @@ enum EventWire {
         status: String,
         title: String,
         request: Option<String>,
-        chat_id: Option<String>,
     },
+    #[serde(rename = "speech-models")]
+    SpeechModels(SpeechModelsView),
 }
 
 impl From<EventWire> for VoiceEventView {
@@ -217,17 +246,29 @@ impl From<EventWire> for VoiceEventView {
                 status,
                 title,
                 request,
-                chat_id,
             } => Self::Handoff {
                 call_id,
                 handoff_id,
                 status,
                 title,
                 request,
-                chat_id,
             },
+            EventWire::SpeechModels(models) => Self::SpeechModels(models),
         }
     }
+}
+
+/// A whole JavaScript number. The desktop's V8 serializer sends one past
+/// 2^31 as a double (a download's byte counts, `expiresAt`), so this takes
+/// either form; a negative or fractional part is dropped.
+fn whole<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u64, D::Error> {
+    let number = f64::deserialize(deserializer)?;
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    Ok(if number.is_finite() && number > 0.0 {
+        number.trunc() as u64
+    } else {
+        0
+    })
 }
 
 /// The call's events, as they arrive. Ends when dropped.
@@ -272,17 +313,11 @@ fn decode<T: for<'de> Deserialize<'de>>(value: Value) -> Result<T, CoreFailure> 
 pub struct VoiceService {
     inner: Arc<CoreInner>,
     computer: Peer,
-    /// Handoffs sent from this service, by handoff ID.
-    sent: Arc<Mutex<HashMap<String, HandoffSentView>>>,
 }
 
 impl VoiceService {
     pub(crate) fn new(inner: Arc<CoreInner>, computer: Peer) -> Self {
-        Self {
-            inner,
-            computer,
-            sent: Arc::default(),
-        }
+        Self { inner, computer }
     }
 
     /// One desktop call on the computer's main surface, as plain JSON.
@@ -305,12 +340,25 @@ impl VoiceService {
     }
 
     /// Whether the computer takes calls now. A computer that predates calls
-    /// refuses the channel; that fails, and the phone offers no call.
+    /// refuses the channel; that fails, and the phone offers no call. A
+    /// computer on another call protocol version is `unsupported_version`.
     pub async fn capabilities(&self) -> Result<VoiceCapabilitiesView, CoreFailure> {
         let wire: CapabilitiesWire = decode(self.signal(json!({"op": "capabilities"})).await?)?;
+        if wire.version != PROTOCOL_VERSION {
+            return Ok(VoiceCapabilitiesView {
+                available: false,
+                reason: Some(UNSUPPORTED_VERSION.to_owned()),
+                speech_models: None,
+                model_label: None,
+                model_on_computer: false,
+                ice_servers: Vec::new(),
+                relay_only: false,
+            });
+        }
         Ok(VoiceCapabilitiesView {
             available: wire.available,
             reason: wire.reason,
+            speech_models: wire.speech_models,
             model_on_computer: wire
                 .language_model
                 .as_ref()
@@ -321,23 +369,32 @@ impl VoiceService {
         })
     }
 
-    /// Offers the phone's media; the computer answers.
+    /// Offers the phone's media for a call with `target`'s chat; the
+    /// computer answers. A chat that is gone or read-only fails with
+    /// `voice_call_chat_unavailable`.
     pub async fn start(
         &self,
         call_id: String,
         offer_sdp: String,
+        target: VoiceChatTarget,
     ) -> Result<VoiceStartView, CoreFailure> {
         let wire: StartWire = decode(
             self.signal(json!({
                 "op": "start",
                 "callId": call_id,
                 "offer": {"type": "offer", "sdp": offer_sdp},
+                "target": {
+                    "projectId": target.project_id,
+                    "worktreeId": target.worktree_id,
+                    "chatId": target.chat_id,
+                },
             }))
             .await?,
         )?;
+        #[allow(clippy::cast_possible_truncation)]
         Ok(VoiceStartView {
             answer_sdp: wire.answer.sdp,
-            expires_at: wire.expires_at,
+            expires_at: wire.expires_at.trunc() as i64,
         })
     }
 
@@ -377,7 +434,8 @@ impl VoiceService {
             .map(drop)
     }
 
-    /// Answers a proposed handoff with a tap instead of a spoken yes or no.
+    /// Answers a proposed handoff with a tap instead of a spoken yes or no;
+    /// the computer's voice agent sends it.
     pub async fn answer_handoff(
         &self,
         call_id: String,
@@ -393,115 +451,6 @@ impl VoiceService {
         }))
         .await
         .map(drop)
-    }
-
-    /// Sends a confirmed handoff to the Orchestrator as this phone's message,
-    /// then tells the call where it landed so the computer can report on it.
-    /// The handoff ID is the message's `userMessageId`, so the desktop
-    /// accepts it once; a repeat on this service returns the first result.
-    pub async fn send_handoff(
-        &self,
-        call_id: String,
-        handoff_id: String,
-        title: String,
-        request: String,
-    ) -> Result<HandoffSentView, CoreFailure> {
-        let known = self
-            .sent
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(&handoff_id)
-            .cloned();
-        let sent = match known {
-            Some(sent) => sent,
-            None => match self
-                .send_to_orchestrator(&handoff_id, &title, &request)
-                .await
-            {
-                Ok(sent) => {
-                    self.sent
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .insert(handoff_id.clone(), sent.clone());
-                    sent
-                }
-                Err(failure) => {
-                    let _ = self
-                        .signal(json!({
-                            "op": "handoff", "callId": call_id,
-                            "handoffId": handoff_id, "action": "failed",
-                        }))
-                        .await;
-                    return Err(failure);
-                }
-            },
-        };
-        self.signal(json!({
-            "op": "handoff", "callId": call_id, "handoffId": handoff_id, "action": "sent",
-            "worktreeId": sent.worktree_id, "chatId": sent.chat_id,
-        }))
-        .await?;
-        Ok(sent)
-    }
-
-    async fn send_to_orchestrator(
-        &self,
-        handoff_id: &str,
-        title: &str,
-        request: &str,
-    ) -> Result<HandoffSentView, CoreFailure> {
-        let created = self
-            .call(
-                "work-entries:create",
-                json!({"projectId": ORCHESTRATOR_PROJECT, "title": title}),
-            )
-            .await?;
-        let worktree_id = created["entry"]["id"]
-            .as_str()
-            .ok_or_else(unreadable)?
-            .to_owned();
-        let receipt = self
-            .call(
-                "chat:command",
-                json!({
-                    "schemaVersion": 1,
-                    "commandId": format!("{handoff_id}-tab"),
-                    "projectId": ORCHESTRATOR_PROJECT,
-                    "worktreeId": worktree_id,
-                    "command": {
-                        "type": "chat.create_tab",
-                        "tabId": handoff_id,
-                        "starter": true,
-                        "title": title,
-                    },
-                }),
-            )
-            .await?;
-        let outcome = receipt["outcome"].as_str().unwrap_or_default();
-        if outcome != "applied" && outcome != "already_applied" {
-            return Err(CoreFailure::local("handoff_refused"));
-        }
-        let chat_id = receipt["entityId"]
-            .as_str()
-            .unwrap_or(handoff_id)
-            .to_owned();
-        self.call(
-            "chat:send-message",
-            json!({
-                "projectId": ORCHESTRATOR_PROJECT,
-                "worktreeId": worktree_id,
-                "chatId": chat_id,
-                "userMessageId": handoff_id,
-                "clientUserMessageId": handoff_id,
-                "text": request,
-                "inputMode": "voice",
-            }),
-        )
-        .await?;
-        Ok(HandoffSentView {
-            worktree_id,
-            chat_id,
-        })
     }
 
     /// Ends the call. Handed-off work keeps running.

@@ -2,6 +2,7 @@ import 'package:computer_connect_core/computer_connect_core.dart'
     show SetupRow, SwitcherRow, VoiceService;
 import 'package:flutter/widgets.dart';
 import 'package:mobile/device_link/desktop/saved_computer.dart';
+import '../computer_link_model.dart';
 import 'controller.dart';
 import 'home_launcher.dart';
 import 'orchestrator/model.dart';
@@ -77,6 +78,7 @@ abstract interface class ComputerSessions implements Listenable {
   ComputerOrchestrator? get orchestrator;
   ComputerHomeLauncher get homeLauncher;
 
-  /// The selected computer's voice calls, while one is selected.
-  VoiceService? get voice;
+  /// Voice mode with the computer [connection] belongs to, for any of its
+  /// chats (the Orchestrator's too); null while no session has it.
+  VoiceService? voiceFor(ComputerLinkModel connection);
 }

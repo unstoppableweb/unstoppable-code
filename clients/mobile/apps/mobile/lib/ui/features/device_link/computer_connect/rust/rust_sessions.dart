@@ -6,6 +6,7 @@ import 'package:mobile/data/models/chat_drafts.dart';
 import 'package:mobile/device_link/chats/repository.dart';
 
 import '../../chats_view_model.dart';
+import '../../computer_link_model.dart';
 import '../account_model.dart';
 import '../controller.dart';
 import '../home_launcher.dart';
@@ -138,11 +139,15 @@ final class RustComputerSessions extends ChangeNotifier
   }
 
   @override
-  VoiceService? get voice {
-    final id = _selectedId;
+  VoiceService? voiceFor(ComputerLinkModel connection) {
     final service = _service;
-    if (id == null || service == null) return null;
-    return service.voice(computerId: id);
+    if (service == null) return null;
+    for (final MapEntry(key: id, value: controller) in _sessions.entries) {
+      if (identical(controller.chats.connection, connection)) {
+        return service.voice(computerId: id);
+      }
+    }
+    return null;
   }
 
   @override

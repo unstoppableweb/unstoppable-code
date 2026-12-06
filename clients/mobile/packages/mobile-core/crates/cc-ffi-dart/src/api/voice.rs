@@ -1,6 +1,6 @@
 //! A computer's voice calls (mobile only): signaling for the phone's WebRTC
-//! peer connection, the call's events, and sending a confirmed handoff to
-//! the Orchestrator. Audio never crosses this boundary.
+//! peer connection and the call's events. The computer's voice agent sends
+//! handoffs to the call's chat itself. Audio never crosses this boundary.
 use super::{core::CoreFailure, handler};
 use crate::frb_generated::StreamSink;
 use flutter_rust_bridge::frb;
@@ -19,12 +19,35 @@ pub struct IceCandidateView {
     pub sdp_m_line_index: Option<u32>,
 }
 
+/// The computer's speech models while it downloads them for a call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpeechModelsView {
+    /// `downloading`, `verifying`, `installed` or `failed`.
+    pub state: String,
+    pub received_bytes: u64,
+    pub total_bytes: u64,
+    /// `source_unavailable`, `network`, `checksum`, `storage` or
+    /// `cancelled`, while `failed`.
+    pub failure: Option<String>,
+}
+
+/// The chat a call talks to; its agent receives the call's handoffs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VoiceChatTarget {
+    pub project_id: String,
+    pub worktree_id: String,
+    pub chat_id: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VoiceCapabilitiesView {
     pub available: bool,
-    /// `disabled`, `speech_models_missing`, `language_model_unavailable`
-    /// or `busy`, when unavailable.
+    /// `disabled`, `speech_models_downloading`, `speech_models_unavailable`,
+    /// `speech_models_missing`, `language_model_unavailable`, `busy` or
+    /// `unsupported_version`, when unavailable.
     pub reason: Option<String>,
+    /// With `speech_models_downloading` or `speech_models_unavailable`.
+    pub speech_models: Option<SpeechModelsView>,
     pub model_label: Option<String>,
     /// Replies come from a model on the computer (no hosted fallback).
     pub model_on_computer: bool,
@@ -75,14 +98,29 @@ pub enum VoiceEventView {
         status: String,
         title: String,
         request: Option<String>,
-        chat_id: Option<String>,
     },
+    SpeechModels(SpeechModelsView),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct HandoffSentView {
-    pub worktree_id: String,
-    pub chat_id: String,
+impl From<cc_core::SpeechModelsView> for SpeechModelsView {
+    fn from(v: cc_core::SpeechModelsView) -> Self {
+        Self {
+            state: v.state,
+            received_bytes: v.received_bytes,
+            total_bytes: v.total_bytes,
+            failure: v.failure,
+        }
+    }
+}
+
+impl From<VoiceChatTarget> for cc_core::VoiceChatTarget {
+    fn from(v: VoiceChatTarget) -> Self {
+        Self {
+            project_id: v.project_id,
+            worktree_id: v.worktree_id,
+            chat_id: v.chat_id,
+        }
+    }
 }
 
 impl From<cc_core::IceServerView> for IceServerView {
@@ -152,15 +190,14 @@ impl From<cc_core::VoiceEventView> for VoiceEventView {
                 status,
                 title,
                 request,
-                chat_id,
             } => Self::Handoff {
                 call_id,
                 handoff_id,
                 status,
                 title,
                 request,
-                chat_id,
             },
+            E::SpeechModels(models) => Self::SpeechModels(models.into()),
         }
     }
 }
@@ -183,18 +220,21 @@ impl VoiceService {
         Ok(VoiceCapabilitiesView {
             available: v.available,
             reason: v.reason,
+            speech_models: v.speech_models.map(Into::into),
             model_label: v.model_label,
             model_on_computer: v.model_on_computer,
             ice_servers: v.ice_servers.into_iter().map(Into::into).collect(),
             relay_only: v.relay_only,
         })
     }
+    /// Offers the phone's media for a call with `target`'s chat.
     pub async fn start(
         &self,
         call_id: String,
         offer_sdp: String,
+        target: VoiceChatTarget,
     ) -> Result<VoiceStartView, CoreFailure> {
-        let v = self.inner.start(call_id, offer_sdp).await?;
+        let v = self.inner.start(call_id, offer_sdp, target.into()).await?;
         Ok(VoiceStartView {
             answer_sdp: v.answer_sdp,
             expires_at: v.expires_at,
@@ -232,23 +272,6 @@ impl VoiceService {
             .inner
             .answer_handoff(call_id, handoff_id, answer)
             .await?)
-    }
-    /// Sends a confirmed handoff to the Orchestrator as this phone's message.
-    pub async fn send_handoff(
-        &self,
-        call_id: String,
-        handoff_id: String,
-        title: String,
-        request: String,
-    ) -> Result<HandoffSentView, CoreFailure> {
-        let v = self
-            .inner
-            .send_handoff(call_id, handoff_id, title, request)
-            .await?;
-        Ok(HandoffSentView {
-            worktree_id: v.worktree_id,
-            chat_id: v.chat_id,
-        })
     }
     /// Ends the call. Handed-off work keeps running.
     pub async fn hangup(&self, call_id: String) -> Result<(), CoreFailure> {

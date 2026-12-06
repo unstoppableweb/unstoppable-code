@@ -48,6 +48,7 @@ class MainActivity : FlutterActivity() {
         // Before Dart can open the Computer Connect core, so its TLS uses the
         // Android trust store like dart:io.
         ComputerConnectTls.init(applicationContext)
+        VoiceCallBridge.register(applicationContext, flutterEngine.dartExecutor.binaryMessenger)
 
         MethodChannel(
             flutterEngine.dartExecutor.binaryMessenger,

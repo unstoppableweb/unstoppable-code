@@ -18,6 +18,10 @@ import '../support/rust_test_computer.dart';
 // writes one answer. The production Rust core
 // connects to a scripted desktop that supplies the replies and pushes.
 //
+// CAN-8470: voice turns the computer saved in a chat, from desktop voice
+// mode or a phone's call, show when the chat opens: the person's words in a
+// user bubble and the voice agent's after the voice mode glyph.
+//
 // CAN-8980: the protocol a desktop's hello announces reaches the overview. A
 // Projects roster that cannot be read asks for a phone update only from a
 // desktop newer than the core was checked against; a refusal keeps its own
@@ -133,6 +137,61 @@ void main() {
             matching: find.text('Widget test cleanup'),
           ),
           findsOneWidget,
+        );
+        expect(tester.takeException(), isNull);
+        await tester.pumpWidget(const SizedBox());
+      });
+
+      testWidgets('shows the voice turns the computer saved', (tester) async {
+        Map<String, dynamic> voiceTurn(
+          String id,
+          String speaker,
+          String text,
+        ) => {
+          'id': id,
+          'role': 'system',
+          'timestamp': 1764800000000,
+          'blocks': [
+            {
+              'type': 'voice_turn',
+              'speaker': speaker,
+              'text': text,
+              'timestamp': 1764800000000,
+              'sessionId': 'session-1',
+            },
+          ],
+        };
+        final voice = await buildDeviceChatHarness(
+          tester,
+          computer: FakeDesktopComputer(
+            transcripts: {
+              'chat-pkce': [
+                voiceTurn('voice-1', 'user', 'Did CI pass?'),
+                voiceTurn('voice-2', 'agent', 'Yes, every check passed.'),
+              ],
+            },
+          ),
+        );
+        addTearDown(voice.dispose);
+        await voice.open(tester, 'chat-pkce', mode: mode);
+
+        expect(
+          find.descendant(
+            of: find.byKey(const ValueKey('voice-turn-user-voice-1')),
+            matching: find.text('Did CI pass?'),
+          ),
+          findsOneWidget,
+        );
+        expect(
+          find.descendant(
+            of: find.byKey(const ValueKey('voice-turn-agent-voice-2')),
+            matching: find.text('Yes, every check passed.'),
+          ),
+          findsOneWidget,
+        );
+        expect(
+          find.textContaining('Additional content is available'),
+          findsNothing,
         );
         expect(tester.takeException(), isNull);
         await tester.pumpWidget(const SizedBox());
