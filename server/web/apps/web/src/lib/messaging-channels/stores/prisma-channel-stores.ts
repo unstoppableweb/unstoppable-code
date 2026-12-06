@@ -128,6 +128,13 @@ const ClaimedRowsSchema = z.array(
   }),
 );
 
+/**
+ * Slack's rows on these tables (CAN-9008) are swept by Slack's own sweeper
+ * (`lib/slack/event-sweep.ts`), which writes both table sets in one
+ * transaction. A sweep here would change one copy of a Slack row alone.
+ */
+const NOT_SLACK = { channel: { not: 'slack' } } as const;
+
 export const PRISMA_CHANNEL_EVENT_STORE: ChannelEventIngressStore<
   ChannelEventKey,
   ChannelEventRecord
@@ -213,6 +220,7 @@ export const PRISMA_CHANNEL_EVENT_STORE: ChannelEventIngressStore<
     const { prisma } = await import('@/lib/prisma');
     const { count } = await prisma.channelEvent.updateMany({
       where: {
+        ...NOT_SLACK,
         publishedAt: null,
         abandonedAt: null,
         createdAt: { lt: createdBefore },
@@ -226,6 +234,7 @@ export const PRISMA_CHANNEL_EVENT_STORE: ChannelEventIngressStore<
     const { prisma } = await import('@/lib/prisma');
     const { count } = await prisma.channelEvent.updateMany({
       where: {
+        ...NOT_SLACK,
         createdAt: { lt: createdBefore },
         OR: [{ textEnc: { not: null } }, { keyVersion: { not: null } }],
       },
@@ -235,11 +244,12 @@ export const PRISMA_CHANNEL_EVENT_STORE: ChannelEventIngressStore<
     return count;
   },
   // The retention window is the same for every channel, so these sweeps
-  // span all of them; a per-channel window would add a `channel` filter.
+  // span all of them but Slack (see `NOT_SLACK`); a per-channel window would
+  // add a `channel` filter.
   deleteExpired: async (createdBefore, limit) => {
     const { prisma } = await import('@/lib/prisma');
     const { count } = await prisma.channelEvent.deleteMany({
-      where: { createdAt: { lt: createdBefore } },
+      where: { ...NOT_SLACK, createdAt: { lt: createdBefore } },
       limit,
     });
     return count;
@@ -247,7 +257,7 @@ export const PRISMA_CHANNEL_EVENT_STORE: ChannelEventIngressStore<
   pruneNotices: async (before, limit) => {
     const { prisma } = await import('@/lib/prisma');
     const { count } = await prisma.channelSetupNotice.deleteMany({
-      where: { lastSentAt: { lt: before } },
+      where: { ...NOT_SLACK, lastSentAt: { lt: before } },
       limit,
     });
     return count;
@@ -1003,6 +1013,7 @@ const ConsumedAttemptRowsSchema = z.array(
     realm: z.string().nullable(),
     agent_remote_identity_id: z.number().nullable(),
     expires_at: z.date(),
+    redirect_uri: z.string().nullable(),
   }),
 );
 
@@ -1037,6 +1048,7 @@ export const PRISMA_CHANNEL_LINK_ATTEMPT_STORE: ChannelLinkAttemptStore = {
           realm: attempt.realm,
           agentRemoteIdentityId: attempt.agentRemoteIdentityId,
           expiresAt: attempt.expiresAt,
+          redirectUri: attempt.redirectUri ?? null,
         },
       }),
     ]);
@@ -1057,7 +1069,7 @@ export const PRISMA_CHANNEL_LINK_ATTEMPT_STORE: ChannelLinkAttemptStore = {
            AND "expires_at" > ${now}
         RETURNING "id", "channel", "flow", "state_hash", "nonce_hash",
                   "user_id", "session_id", "realm",
-                  "agent_remote_identity_id", "expires_at"
+                  "agent_remote_identity_id", "expires_at", "redirect_uri"
       `),
     );
     const row = rows[0];
@@ -1075,6 +1087,7 @@ export const PRISMA_CHANNEL_LINK_ATTEMPT_STORE: ChannelLinkAttemptStore = {
       realm: row.realm,
       agentRemoteIdentityId: row.agent_remote_identity_id,
       expiresAt: row.expires_at,
+      redirectUri: row.redirect_uri,
     };
   },
 };

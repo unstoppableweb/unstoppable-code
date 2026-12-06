@@ -12,7 +12,7 @@ import {
 /**
  * Names the current account page with the same label the settings rail marks
  * current, so the two cannot disagree. Detail routes keep their page's name
- * (`/account/billing/invoices/<id>` is "Billing", and `/account/security` is
+ * (`/account/billing/invoices/<id>` is "AI Credits", and `/account/security` is
  * "Account", the page it opens); a route the rail cannot place falls back to
  * "Account".
  *

@@ -423,6 +423,44 @@ export async function serverOnlyVariation(
 }
 
 /**
+ * A server-only flag's value in one evaluation, with whether LaunchDarkly
+ * actually evaluated it. `failed` is true when the value is only the
+ * unavailable fallback: no client, an `ERROR` reason, a mistyped value or a
+ * thrown error. Without an SDK key it answers the unconfigured default,
+ * which is a real answer (`failed: false`).
+ */
+export async function serverOnlyVariationDetail(
+  key: ServerOnlyFeatureFlagKey,
+  context: LDContext,
+): Promise<{
+  readonly value: ServerOnlyFeatureFlagValues[ServerOnlyFeatureFlagKey];
+  readonly failed: boolean;
+}> {
+  if (!readLaunchDarklySdkKey()) {
+    return { value: serverOnlyFlagUnconfiguredValue(key), failed: false };
+  }
+  const fallbackValue =
+    SERVER_ONLY_FEATURE_FLAG_LAUNCHDARKLY_ENABLED_UNAVAILABLE_DEFAULTS[key];
+  try {
+    const client = await getClient();
+    if (!client) return { value: fallbackValue, failed: true };
+    const detail = await client.variationDetail(key, context, fallbackValue);
+    const value: unknown = detail.value;
+    return detail.reason.kind !== 'ERROR' &&
+      isSamePrimitiveType(value, fallbackValue)
+      ? { value, failed: false }
+      : { value: fallbackValue, failed: true };
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    warnFeatureFlag('LaunchDarkly server-only variation failed', {
+      key,
+      error: message,
+    });
+    return { value: fallbackValue, failed: true };
+  }
+}
+
+/**
  * Why `serverOnlyVariation` answers what it does, for diagnostics only: the
  * shared client's evaluation reason (`OFF`, `FALLTHROUGH`, `RULE_MATCH`,
  * `TARGET_MATCH`, `ERROR:<kind>`), or what stopped it reaching one. Each

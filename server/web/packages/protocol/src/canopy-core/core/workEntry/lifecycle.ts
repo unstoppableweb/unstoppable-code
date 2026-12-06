@@ -107,9 +107,17 @@ export const CoreWorkEntryUpdateResultSchema = z.strictObject({
   updated: z.boolean(),
 });
 
+/**
+ * The most ids one reorder may name. Hosts refuse a longer or sparse list
+ * before validating its items.
+ */
+export const CORE_WORK_ENTRY_REORDER_MAX_ENTRY_IDS = 10_000;
+
 export const CoreWorkEntryReorderParamsSchema = z.strictObject({
   workspaceId: WorkEntryWorkspaceIdSchema,
-  entryIds: z.array(WorkEntryIdSchema),
+  entryIds: z
+    .array(WorkEntryIdSchema)
+    .max(CORE_WORK_ENTRY_REORDER_MAX_ENTRY_IDS),
   expectedRevision: WorkEntryRegistryRevisionSchema.optional(),
 });
 // A write answers the revision of the rows it installed, which the sidebar

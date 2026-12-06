@@ -9,6 +9,8 @@
 
 import { revokeConnectionInTx } from '@/lib/oauth-server/connections';
 import type { OAuthDb } from '@/lib/oauth-server/contract';
+import { Prisma } from '../../../../generated/client';
+import { mirrorLinks } from '../channel-tables/mirror-sql';
 
 export type SlackLinkUnlinkReason =
   | 'unlinked'
@@ -55,6 +57,8 @@ export async function unlinkSlackLinkInTx(
     where: { id: input.linkId, unlinkedAt: null },
     data: { unlinkedAt: input.now, unlinkReason: input.reason },
   });
+  // Its copy on the channel tables ends with it (CAN-9008).
+  await mirrorLinks(tx, 'slack', Prisma.sql`s."id" = ${input.linkId}`);
   return ended.count === 1;
 }
 

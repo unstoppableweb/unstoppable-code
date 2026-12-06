@@ -13,6 +13,7 @@
 // ---------------------------------------------------------------------------
 
 import type { OAuthDb } from '@/lib/oauth-server/contract';
+import { mirrorUserLinkAttempts } from '../channel-tables/mirror-sql';
 import {
   SLACK_LINK_PENDING_CAP,
   hashLinkSecret,
@@ -27,8 +28,17 @@ export type MintSlackConnectIntentResult =
   | { readonly ok: false; readonly reason: 'too_many_attempts' };
 
 export interface SlackConnectIntentDb {
-  $transaction<T>(fn: (tx: OAuthDb) => Promise<T>): Promise<T>;
+  $transaction<T>(
+    fn: (tx: OAuthDb) => Promise<T>,
+    options?: { readonly maxWait?: number; readonly timeout?: number },
+  ): Promise<T>;
 }
+
+/** The link transaction's bounds, for a mint and its mirror (CAN-9008). */
+export const SLACK_INTENT_TRANSACTION = {
+  maxWait: 5_000,
+  timeout: 15_000,
+} as const;
 
 export async function mintSlackConnectIntent(
   db: SlackConnectIntentDb,
@@ -66,8 +76,10 @@ export async function mintSlackConnectIntent(
         expiresAt,
       },
     });
+    // The account's intents on the channel tables too (CAN-9008).
+    await mirrorUserLinkAttempts(tx, 'slack', input.userId);
     return { ok: true, intent, expiresAt } as const;
-  });
+  }, SLACK_INTENT_TRANSACTION);
 }
 
 export type RedeemSlackConnectIntentResult =

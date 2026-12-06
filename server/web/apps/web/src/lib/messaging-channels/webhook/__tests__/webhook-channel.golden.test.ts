@@ -735,20 +735,20 @@ describe('status and callbacks', () => {
     expect(db.posts).toHaveLength(1);
     expect(db.posts[0]?.textEnc).not.toContain('Three PRs');
 
-    const status = await readWebhookMessageStatus({
-      bearer: secret,
-      messageId,
-    });
+    const status = await readWebhookMessageStatus(
+      { bearer: secret, messageId },
+      { now },
+    );
     expect(status.status).toBe(200);
     expect(status.body).toMatchObject({
       messageId,
       status: 'replied',
       reply: 'Three PRs are open.',
     });
-    const foreign = await readWebhookMessageStatus({
-      bearer: other.secret,
-      messageId,
-    });
+    const foreign = await readWebhookMessageStatus(
+      { bearer: other.secret, messageId },
+      { now },
+    );
     expect(foreign.status).toBe(404);
 
     const requests: {
@@ -864,10 +864,10 @@ describe('status and callbacks', () => {
     });
     expect(outcomes).toEqual(['failed']);
     expect(requests).toBe(0);
-    const status = await readWebhookMessageStatus({
-      bearer: secret,
-      messageId,
-    });
+    const status = await readWebhookMessageStatus(
+      { bearer: secret, messageId },
+      { now },
+    );
     expect(status.status).toBe(401);
   });
 });

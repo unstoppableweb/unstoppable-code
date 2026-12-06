@@ -13958,6 +13958,13 @@ model RecommendedConnectorDismissal {
 // (`slack`, `telegram`, ...) and `realm` the app-side tenant (a Slack team and
 // app, a Telegram bot id). No `externalId` on the message tables: no API
 // addresses a row; jobs name it by `(channel, realm, event_key)`.
+//
+// Slack (CAN-9008) writes both its `slack_*` tables and these, in one
+// transaction, and reads whichever set the `canopy-web-slack-channel-tables`
+// flag names. Its rows use `channel` `slack`, `realm` `<team id>:<app id>`
+// (the install workspace) and, on links, `external_user_id`
+// `<user team id>:<user id>`; `lib/slack/channel-tables/keys.ts` is the one
+// place that encodes them.
 // ---------------------------------------------------------------------------
 
 /// A person's link from one channel identity to their account and one
@@ -13994,6 +14001,8 @@ model ChannelAccountLink {
 
   @@index([userId, unlinkedAt], map: "channel_account_links_user_active_idx")
   @@index([channel, realm, externalUserId], map: "channel_account_links_identity_idx")
+  /// Slack's sender lookup (CAN-9008): a Slack identity across install teams.
+  @@index([channel, externalUserId], map: "channel_account_links_channel_user_idx")
   @@index([agentRemoteIdentityId], map: "channel_account_links_remote_identity_idx")
   @@map("channel_account_links")
 }
@@ -14017,6 +14026,11 @@ model ChannelLinkAttempt {
   agentRemoteIdentityId Int?                 @map("agent_remote_identity_id")
   expiresAt             DateTime             @map("expires_at") @db.Timestamptz(3)
   consumedAt            DateTime?            @map("consumed_at") @db.Timestamptz(3)
+  /// Sign in with Slack only (CAN-9008): the brand, the frontend origin and
+  /// the exact `redirect_uri` the callback's token exchange must send.
+  brand                 String?              @db.VarChar(20)
+  frontendOrigin        String?              @map("frontend_origin") @db.VarChar(2048)
+  redirectUri           String?              @map("redirect_uri") @db.VarChar(2048)
   user                  User                 @relation(fields: [userId], references: [id], onDelete: Cascade)
   agentRemoteIdentity   AgentRemoteIdentity? @relation(fields: [agentRemoteIdentityId], references: [id], onDelete: Cascade)
   createdAt             DateTime             @default(now()) @map("created_at") @db.Timestamptz(3)
@@ -14131,16 +14145,71 @@ model ChannelDispatch {
   resultReservedAt     DateTime?    @map("result_reserved_at") @db.Timestamptz(3)
   resultPostedAt       DateTime?    @map("result_posted_at") @db.Timestamptz(3)
   resultMessageRef     String?      @map("result_message_ref") @db.VarChar(128)
+  // Work tracking (CAN-9008, as on `slack_mention_dispatches`): the
+  // acknowledgment is a status card the worker edits as watcher-started
+  // update turns arrive, until the work ends. `active`, `done`, `stopped`,
+  // `expired` or `superseded`; null on an untracked row. A completed row
+  // never stays `active`.
+  trackingState           String?                   @map("tracking_state") @db.VarChar(16)
+  trackingStartedAt       DateTime?                 @map("tracking_started_at") @db.Timestamptz(3)
+  // The last parked run; the waker's backstop counts from it.
+  trackingCheckedAt       DateTime?                 @map("tracking_checked_at") @db.Timestamptz(3)
+  // The desktop's latest wake request, and the waker's latest wake (both on
+  // the database clock); a request newer than the wake is due.
+  trackingWakeRequestedAt DateTime?                 @map("tracking_wake_requested_at") @db.Timestamptz(3)
+  trackingWokenAt         DateTime?                 @map("tracking_woken_at") @db.Timestamptz(3)
+  trackingCardEditedAt    DateTime?                 @map("tracking_card_edited_at") @db.Timestamptz(3)
+  // Confirmed update posts in the conversation, against the post cap.
+  trackingPostCount       Int                       @default(0) @map("tracking_post_count")
+  updates                 ChannelDispatchUpdate[]
   createdAt            DateTime     @default(now()) @map("created_at") @db.Timestamptz(3)
   updatedAt            DateTime     @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(3)
 
   @@unique([channel, realm, eventKey])
   @@unique([chatId, resultMessageId])
+  // The tracking waker's due scan.
+  @@index([trackingState, trackingCheckedAt])
   @@index([channel, realm, conversationId, threadId, senderId])
   @@index([userId, chatId, sentAt])
   @@index([channel, realm, conversationId, finalMessageRef])
   @@index([channel, realm, conversationId, resultMessageRef])
   @@map("channel_dispatches")
+}
+
+// One watcher-started update turn a tracked channel request processed
+// (CAN-9008, as `slack_dispatch_updates` is for Slack), claimed by its
+// message ID: unique per tab, so two rows never process one turn. Holds the
+// update's one replay-safe post and its card edit. No `externalId`: no API
+// addresses a row. It stores no message or transcript text.
+model ChannelDispatchUpdate {
+  id                BigInt          @id @default(autoincrement())
+  channelDispatchId BigInt          @map("channel_dispatch_id")
+  channelDispatch   ChannelDispatch @relation(fields: [channelDispatchId], references: [id], onDelete: Cascade)
+  chatId            String          @map("chat_id") @db.VarChar(64)
+  // The watcher-fired message; `expired:<dispatch id>` for the 72-hour post.
+  messageId         String          @map("message_id") @db.VarChar(64)
+  // 1-based per dispatch row; keys the post's metadata (`update:<seq>`).
+  seq               Int
+  // `post`, `status`, `none` or `expired`; null until processed.
+  kind              String?         @db.VarChar(16)
+  // `progress`, `blocked` or `done` when the update carried a status line.
+  statusKind        String?         @map("status_kind") @db.VarChar(16)
+  // Runs that couldn't read the update's turn; it is skipped at the cap.
+  attempts          Int             @default(0)
+  reservedAt        DateTime?       @map("reserved_at") @db.Timestamptz(3)
+  postedAt          DateTime?       @map("posted_at") @db.Timestamptz(3)
+  // The posted message's id on the app: a stop reaction on it stops the
+  // tracking.
+  messageRef        String?         @map("message_ref") @db.VarChar(128)
+  cardEditedAt      DateTime?       @map("card_edited_at") @db.Timestamptz(3)
+  completedAt       DateTime?       @map("completed_at") @db.Timestamptz(3)
+  createdAt         DateTime        @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt         DateTime        @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  @@unique([chatId, messageId])
+  @@unique([channelDispatchId, seq])
+  @@index([messageRef])
+  @@map("channel_dispatch_updates")
 }
 
 /// The once-per-day setup notice the dispatch worker sends one channel

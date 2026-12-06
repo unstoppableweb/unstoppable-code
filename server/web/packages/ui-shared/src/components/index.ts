@@ -47,6 +47,7 @@ export * from './AiCreditsStopLine';
 export * from '../primitives/AppErrorDetails';
 export * from './ClaudeAiCreditsFallbackErrorNotice';
 export * from './CodexAccountModelNotice';
+export * from './AntigravityVerificationNotice';
 export * from './AiCreditsCheckFeedback';
 export * from './creditsPromptCopy';
 export * from './providerChoiceCopy';

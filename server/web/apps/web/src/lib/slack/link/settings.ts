@@ -36,8 +36,18 @@ import {
 } from './resolve';
 import { unlinkSlackLinkInTx } from './unlink';
 import { slackLinkViewOf } from './link-view';
-import { mintSlackConnectIntent } from './intents';
+import { mintSlackConnectIntent, SLACK_CONNECT_INTENT_TTL_MS } from './intents';
 import { PRISMA_SLACK_LINK_STORE, type SlackLinkStore } from './link-store';
+import {
+  findActiveChannelSlackLink,
+  mintChannelSlackConnectIntent,
+  readActiveChannelSlackLinks,
+  unlinkChannelSlackLinkInTx,
+} from '../channel-tables/links';
+import {
+  readSlackTableMode,
+  type SlackTableMode,
+} from '../channel-tables/mode';
 
 const log = loggerFor('slack/link-settings');
 
@@ -207,11 +217,7 @@ export async function readAccountSlackLinks(
   const [unavailableReason, computers, rows] = await Promise.all([
     unavailableReasonFor(userId),
     pairedComputers(userId),
-    prisma.slackAccountLink.findMany({
-      where: { userId, unlinkedAt: null },
-      select: SLACK_LINK_EVALUATION_SELECT,
-      orderBy: { linkedAt: 'desc' },
-    }),
+    readActiveSlackLinks(userId, await readSlackTableMode()),
   ]);
   // In parallel, so links waiting on a name fill wait together.
   const viewed = await Promise.all(
@@ -248,14 +254,31 @@ export type SlackLinkWriteResult =
   | { readonly ok: true }
   | { readonly ok: false; readonly error: 'not_found' | 'conflict' };
 
+/** The account's active Slack links from one table set (CAN-9008). */
+async function readActiveSlackLinks(
+  userId: number,
+  mode: SlackTableMode,
+): Promise<SlackLinkForEvaluation[]> {
+  if (mode === 'channel') return readActiveChannelSlackLinks(userId);
+  return prisma.slackAccountLink.findMany({
+    where: { userId, unlinkedAt: null },
+    select: SLACK_LINK_EVALUATION_SELECT,
+    orderBy: { linkedAt: 'desc' },
+  });
+}
+
 async function findActiveLink(
   userId: number,
   linkExternalId: string,
+  mode: SlackTableMode,
 ): Promise<{ readonly id: number } | null> {
-  const link = await prisma.slackAccountLink.findFirst({
-    where: { externalId: linkExternalId, userId, unlinkedAt: null },
-    select: { id: true, agentConnection: { select: { userId: true } } },
-  });
+  const link =
+    mode === 'channel'
+      ? await findActiveChannelSlackLink(prisma, userId, linkExternalId)
+      : await prisma.slackAccountLink.findFirst({
+          where: { externalId: linkExternalId, userId, unlinkedAt: null },
+          select: { id: true, agentConnection: { select: { userId: true } } },
+        });
   if (link === null || link.agentConnection.userId !== userId) return null;
   return { id: link.id };
 }
@@ -265,11 +288,16 @@ export async function removeAccountSlackLink(
   userId: number,
   linkExternalId: string,
 ): Promise<SlackLinkWriteResult> {
-  const link = await findActiveLink(userId, linkExternalId);
+  // One table set for the read and the write: the link id is that set's.
+  const mode = await readSlackTableMode();
+  const link = await findActiveLink(userId, linkExternalId, mode);
   if (link === null) return { ok: false, error: 'not_found' };
   const now = new Date();
+  const input = { linkId: link.id, reason: 'unlinked', now } as const;
   const ended = await prisma.$transaction((tx) =>
-    unlinkSlackLinkInTx(tx, { linkId: link.id, reason: 'unlinked', now }),
+    mode === 'channel'
+      ? unlinkChannelSlackLinkInTx(tx, input)
+      : unlinkSlackLinkInTx(tx, input),
   );
   return ended ? { ok: true } : { ok: false, error: 'not_found' };
 }
@@ -283,11 +311,25 @@ export async function removeAccountSlackLink(
 export async function mintAccountSlackLinkIntent(
   userId: number,
   remoteId: string,
-  deps: {
+  given?: {
     readonly store: Pick<SlackLinkStore, 'findComputer'>;
     readonly mint: typeof mintSlackConnectIntent;
-  } = { store: PRISMA_SLACK_LINK_STORE, mint: mintSlackConnectIntent },
+  },
 ): Promise<AccountSlackLinkIntentResult> {
+  const deps = given ?? {
+    store: PRISMA_SLACK_LINK_STORE,
+    // The intent is written to the request's table set and mirrored
+    // (CAN-9008); the start route redeems it by its hash in either.
+    mint:
+      (await readSlackTableMode()) === 'channel'
+        ? (db, input) =>
+            mintChannelSlackConnectIntent(
+              db,
+              input,
+              SLACK_CONNECT_INTENT_TTL_MS,
+            )
+        : mintSlackConnectIntent,
+  };
   const computer = await deps.store.findComputer(userId, { remoteId });
   if (computer === null || !computer.paired)
     return { ok: false, reason: 'computer_not_paired' };

@@ -4,8 +4,10 @@
 // Start (`account.discord.link.start`, a signed-in settings write, from
 // desktop or web): the computer must be the account's and paired for agents;
 // a single-use state (32 random bytes, stored hashed, 10 minutes) pins the
-// account and the computer; the answer is Discord's authorize URL with the
-// `identify` scope alone and the deployment's one registered callback.
+// account, the computer and the exact `redirect_uri` sent; the answer is
+// Discord's authorize URL with the `identify` scope alone and the
+// deployment's one registered callback (CAN-9244: the API gateway path when
+// `BACKEND_API_URL_PREFIX` is set, else the web origin).
 //
 // Callback (Discord's redirect, in a browser):
 //  1. signed out → the route sends the browser to sign in and back, and
@@ -15,8 +17,9 @@
 //     (`wrong_account`), so a link someone else started can never attach
 //     the person's Discord user to that someone's computer;
 //  4. Discord's `access_denied` → `cancelled`; no code → `failed`;
-//  5. exchange the code, read who signed in, and revoke the token: nothing
-//     from Discord is stored but the user id;
+//  5. exchange the code with the attempt's pinned `redirect_uri`, read who
+//     signed in, and revoke the token: nothing from Discord is stored but
+//     the user id;
 //  6. the computer is still paired, the flag is on, and the brand has an
 //     OAuth identity for the connection;
 //  7. one transaction ends any active link on that Discord user or this
@@ -98,6 +101,7 @@ export async function startDiscordLink(
       realm: config.applicationId,
       agentRemoteIdentityId: computer.agentRemoteIdentityId,
       expiresAt: new Date(now.getTime() + DISCORD_LINK_ATTEMPT_TTL_MS),
+      redirectUri,
     },
     now,
   );
@@ -208,8 +212,8 @@ export async function completeDiscordLink(
 ): Promise<DiscordLinkOutcome> {
   const now = deps.now?.() ?? new Date();
   const config = deps.config();
-  const redirectUri = deps.redirectUri();
-  if (config === null || redirectUri === null)
+  const configuredRedirectUri = deps.redirectUri();
+  if (config === null || configuredRedirectUri === null)
     return refuse('unavailable', 'not_configured');
   const state = input.params.get('state');
   if (!isLinkSecretShape(state)) return refuse('failed', 'state_invalid');
@@ -223,6 +227,9 @@ export async function completeDiscordLink(
     attempt.agentRemoteIdentityId === null
   )
     return refuse('failed', 'attempt_mismatch');
+  // Discord requires the exchange to repeat the authorize request's exact
+  // `redirect_uri`, so a configuration change mid-flow can't break it.
+  const redirectUri = attempt.redirectUri ?? configuredRedirectUri;
   const discordError = input.params.get('error');
   if (discordError !== null)
     return discordError === 'access_denied'

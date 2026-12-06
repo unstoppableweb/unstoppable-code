@@ -349,6 +349,22 @@ export const ONE_WINDOW_CAPABILITY_CHANNELS = {
    * once the host binds it to a recorded turn.
    */
   changes: ['activity:changed-files', 'activity:file-diff'],
+  /**
+   * A task's pull request, read only (CAN-7778): the refreshes that ask that
+   * computer to look it up with its own GitHub credentials, and the status
+   * push its pull request section shows (checks, reviews, comments). Each
+   * refresh names exactly the task's own ids
+   * (`oneWindowPullRequestReadAllowed`), and the push reaches this window
+   * only for a task's own ids. Every Git and GitHub write stays off until
+   * its own capability, and so does the merge queue read, which names a
+   * repository rather than a task (CAN-8996).
+   */
+  pullRequestReads: [
+    'github:request-refresh',
+    'github:request-fast-refresh',
+    'github:request-known-pr-fast-refresh',
+    'github:pr-status-event',
+  ],
 } as const satisfies Readonly<Record<string, readonly string[]>>;
 
 export type OneWindowCapability = keyof typeof ONE_WINDOW_CAPABILITY_CHANNELS;
@@ -1169,7 +1185,7 @@ const PIPELINE_EDITOR_SENTINEL_ID = 'pipeline-editor';
  * default Bot's or a custom one's: none is a task. The one check every task
  * read and push shares.
  */
-function isOwnWorktree(request: Record<string, unknown>): boolean {
+export function isOwnWorktree(request: Record<string, unknown>): boolean {
   const { projectId, worktreeId } = request;
   return (
     isOwnId(projectId) &&
@@ -1216,17 +1232,91 @@ function oneWindowActivityReadAllowed(
   );
 }
 
+const ONE_WINDOW_PULL_REQUEST_CHANNELS: ReadonlySet<string> = new Set(
+  ONE_WINDOW_CAPABILITY_CHANNELS.pullRequestReads,
+);
+
+/** The `pullRequestReads` refreshes; the status is a push (CAN-7778). */
+export const ONE_WINDOW_PULL_REQUEST_READ_CHANNELS: ReadonlySet<string> =
+  new Set([
+    'github:request-refresh',
+    'github:request-fast-refresh',
+    'github:request-known-pr-fast-refresh',
+  ]);
+
+const ONE_WINDOW_FAST_REFRESH_CHANNEL = 'github:request-fast-refresh';
+const ONE_WINDOW_FAST_REFRESH_FIELDS: ReadonlySet<string> = new Set([
+  'projectId',
+  'worktreeId',
+  'skipIfFresh',
+]);
+
+/**
+ * One `pullRequestReads` refresh: a task's own ids and nothing else, plus a
+ * fast refresh's `skipIfFresh` flag (CAN-7778).
+ */
+function oneWindowPullRequestReadAllowed(
+  channel: string,
+  args: readonly unknown[],
+): boolean {
+  const request = args[0];
+  if (
+    !ONE_WINDOW_PULL_REQUEST_READ_CHANNELS.has(channel) ||
+    args.length !== 1 ||
+    !isRecord(request) ||
+    !isOwnWorktree(request)
+  )
+    return false;
+  if (channel !== ONE_WINDOW_FAST_REFRESH_CHANNEL)
+    return onlyFields(request, ONE_WINDOW_TASK_FIELDS);
+  return (
+    onlyFields(request, ONE_WINDOW_FAST_REFRESH_FIELDS) &&
+    (request.skipIfFresh === undefined ||
+      typeof request.skipIfFresh === 'boolean')
+  );
+}
+
+/**
+ * A one-window push as the controller receives it (CAN-7778): a task's pull
+ * request status leaves without its merge queue, which stays on this
+ * computer (CAN-8996). Every other push is unchanged.
+ */
+export function oneWindowPushArgs(
+  channel: string,
+  args: readonly unknown[],
+): readonly unknown[] {
+  const event = args[0];
+  if (
+    channel !== 'github:pr-status-event' ||
+    !isRecord(event) ||
+    !isRecord(event.status) ||
+    !Array.isArray(event.status.repos)
+  )
+    return args;
+  const repos: unknown[] = event.status.repos.map((repo: unknown) => {
+    if (!isRecord(repo) || !isRecord(repo.status)) return repo;
+    const { mergeQueue: _mergeQueue, ...status } = repo.status;
+    void _mergeQueue;
+    return { ...repo, status };
+  });
+  return [{ ...event, status: { ...event.status, repos } }, ...args.slice(1)];
+}
+
 /**
  * Whether a one-window controller may receive this push. An `activityReads`
- * push names its task, and reaches the controller only for a task's own ids,
- * as its reads do: never a Bot's home or a synthetic scope (CAN-7777).
- * Every other channel's push is unchanged.
+ * or `pullRequestReads` push names its task, and reaches the controller only
+ * for a task's own ids, as its reads do: never a Bot's home or a synthetic
+ * scope (CAN-7777, CAN-7778). Every other channel's push is unchanged.
  */
 export function oneWindowPushAllowed(
   channel: string,
   args: readonly unknown[],
 ): boolean {
-  if (!ONE_WINDOW_ACTIVITY_CHANNELS.has(channel)) return true;
+  if (
+    !ONE_WINDOW_ACTIVITY_CHANNELS.has(channel) &&
+    !ONE_WINDOW_PULL_REQUEST_CHANNELS.has(channel)
+  )
+    return true;
   const event = args[0];
   return isRecord(event) && isOwnWorktree(event);
 }
@@ -1414,6 +1504,13 @@ export function oneWindowInvocationAllowed(
     return (
       (capabilities === undefined || capabilities.has('activityReads')) &&
       oneWindowActivityReadAllowed(channel, args)
+    );
+  // A task's pull request refreshes name its own ids, only where the host
+  // announced them; its status push is never called (CAN-7778).
+  if (ONE_WINDOW_PULL_REQUEST_CHANNELS.has(channel))
+    return (
+      (capabilities === undefined || capabilities.has('pullRequestReads')) &&
+      oneWindowPullRequestReadAllowed(channel, args)
     );
   // The plugin catalog names its project and nothing else (CAN-8379).
   if (channel === ONE_WINDOW_PLUGIN_CATALOG_CHANNEL) {

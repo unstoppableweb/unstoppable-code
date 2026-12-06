@@ -363,6 +363,18 @@ export const SERVER_ONLY_FEATURE_FLAGS = {
     description:
       'Rollout gate for packaged code reviews posted as the GitHub App, per acting user: gates every App review write and the code review approval settings.',
   },
+  slackChannelTables: {
+    key: 'canopy-web-slack-channel-tables',
+    // CAN-9008: which table set the Slack bot reads and decides its guarded
+    // writes on. Off (the old `slack_*` tables) in both modes, so an
+    // unconfigured runtime and a LaunchDarkly outage keep Slack where it has
+    // always been. Both sets are written either way, so flipping it back is
+    // an instant rollback with nothing lost.
+    launchDarklyDisabledDefaultValue: false,
+    launchDarklyEnabledUnavailableValue: false,
+    description:
+      'Slack bot table switch (CAN-9008): on, Slack reads and decides on the shared channel_* tables; off, on its slack_* tables. Both are written either way.',
+  },
 } as const;
 
 export type ServerOnlyFeatureFlagName = keyof typeof SERVER_ONLY_FEATURE_FLAGS;
@@ -408,6 +420,7 @@ export type ServerOnlyFeatureFlagValues = {
   [SERVER_ONLY_FEATURE_FLAGS.cloudAgentSettings.key]: boolean;
   [SERVER_ONLY_FEATURE_FLAGS.sharedAutomationsChatFormGuard.key]: boolean;
   [SERVER_ONLY_FEATURE_FLAGS.githubAppReviews.key]: boolean;
+  [SERVER_ONLY_FEATURE_FLAGS.slackChannelTables.key]: boolean;
 };
 
 export const SERVER_ONLY_FEATURE_FLAG_LAUNCHDARKLY_DISABLED_DEFAULTS: ServerOnlyFeatureFlagValues =
@@ -513,6 +526,9 @@ export const SERVER_ONLY_FEATURE_FLAG_LAUNCHDARKLY_DISABLED_DEFAULTS: ServerOnly
         .launchDarklyDisabledDefaultValue,
     [SERVER_ONLY_FEATURE_FLAGS.githubAppReviews.key]:
       SERVER_ONLY_FEATURE_FLAGS.githubAppReviews
+        .launchDarklyDisabledDefaultValue,
+    [SERVER_ONLY_FEATURE_FLAGS.slackChannelTables.key]:
+      SERVER_ONLY_FEATURE_FLAGS.slackChannelTables
         .launchDarklyDisabledDefaultValue,
   };
 
@@ -621,5 +637,8 @@ export const SERVER_ONLY_FEATURE_FLAG_LAUNCHDARKLY_ENABLED_UNAVAILABLE_DEFAULTS:
         .launchDarklyEnabledUnavailableValue,
     [SERVER_ONLY_FEATURE_FLAGS.githubAppReviews.key]:
       SERVER_ONLY_FEATURE_FLAGS.githubAppReviews
+        .launchDarklyEnabledUnavailableValue,
+    [SERVER_ONLY_FEATURE_FLAGS.slackChannelTables.key]:
+      SERVER_ONLY_FEATURE_FLAGS.slackChannelTables
         .launchDarklyEnabledUnavailableValue,
   };

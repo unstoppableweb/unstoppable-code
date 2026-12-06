@@ -108,7 +108,7 @@ import { useSlackLinks, type SlackLinksController } from './use-slack-links';
 //   - offline computer: Use this computer on a desktop that isn't it, else
 //     Change computer.
 //   Its More menu holds Pause or Resume, Change computer and Disconnect.
-// - Not connected: "Slack" with Connect, or, once a workspace is linked,
+// - Available: "Slack" with Connect, or, once a workspace is linked,
 //   "Another Slack workspace" with Connect. Its one line says a connect is
 //   waiting on the browser, a link moved to another computer, or the last
 //   attempt's quiet outcome.
@@ -607,6 +607,9 @@ function LinkRow({
       privateTitle
       state={state}
       attention={attention && available}
+      working={
+        available && link.status === 'active' && !notListeningHere && !offline
+      }
       fix={fix}
       status={link.status}
       testIdPrefix="slack-link"

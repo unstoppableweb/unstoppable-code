@@ -1,3 +1,24 @@
+/** A Google account challenge confirmed by the native Antigravity runtime. */
+export interface AntigravityVerification {
+  url?: string;
+}
+
+export function readAntigravityVerification(
+  value: unknown,
+): AntigravityVerification | undefined {
+  if (!value || typeof value !== 'object' || Array.isArray(value))
+    return undefined;
+  if (!('url' in value) || typeof value.url !== 'string') return {};
+  const raw = value.url;
+  const challenge = 'https://accounts.google.com/v3/signin/continue';
+  if (
+    raw.length > 8192 ||
+    (raw !== challenge && !raw.startsWith(challenge + '?'))
+  )
+    return {};
+  return { url: raw };
+}
+
 /** A provider rejected resume before accepting a prompt. Never authorizes replay. */
 export interface SessionResumeFailure {
   kind: 'resume-failed';

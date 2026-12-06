@@ -86,7 +86,7 @@ import {
 //   listening on the desktop that is its computer, with Turn on; or why it
 //   needs attention. Its More menu holds Pause, Change computer and
 //   Disconnect.
-// - Not connected: "Discord" with Connect, which opens Connect Discord: a
+// - Available: "Discord" with Connect, which opens Connect Discord: a
 //   computer picker, the Add to Discord link, and Log in with Discord.
 // Sign-in finishes in the browser on either host; the section reads again
 // until the link lands, and a `?discord=` outcome from the callback shows
@@ -298,6 +298,9 @@ function LinkRow({
       privateTitle
       state={state}
       attention={attention && available}
+      working={
+        available && link.status === 'active' && !notListeningHere && !offline
+      }
       fix={fix}
       status={link.status}
       testIdPrefix="discord-link"

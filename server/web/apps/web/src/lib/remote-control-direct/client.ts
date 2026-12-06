@@ -50,11 +50,14 @@ export class DirectControlError extends Error {
   readonly code: string | undefined;
   /** The host's curated advice, read by `readRemoteOperationFailure`. */
   readonly operationFailure: RemoteOperationFailure | undefined;
+  /** `unknown`: the call may have run there (CAN-8921). */
+  readonly outcome: DirectError['outcome'];
   constructor(error: DirectError) {
     super(error.message);
     this.name = error.name;
     this.code = error.code;
     this.operationFailure = error.operationFailure;
+    this.outcome = error.outcome;
   }
 }
 

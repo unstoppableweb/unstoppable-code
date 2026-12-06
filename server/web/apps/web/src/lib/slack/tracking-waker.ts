@@ -34,7 +34,13 @@ export const SLACK_TRACKING_WAKE_INTERVAL_MS = 15_000;
 export const SLACK_TRACKING_WAKE_BATCH = 25;
 
 export interface SlackTrackingWakerDeps {
-  readonly store: Pick<SlackTrackingWakeStore, 'claimDueWakes' | 'clearWake'>;
+  /**
+   * The store for one tick: a tick claims rows and clears some by id, so it
+   * uses one table set throughout (CAN-9008).
+   */
+  readonly store: () => Promise<
+    Pick<SlackTrackingWakeStore, 'claimDueWakes' | 'clearWake'>
+  >;
   publish(job: SlackReplyJob): Promise<PublishResult>;
   readonly logger: {
     info(message: string, meta?: Record<string, unknown>): void;
@@ -65,7 +71,8 @@ export function createSlackTrackingWaker(
     let failed = 0;
     let clearFailed = 0;
     try {
-      const due = await deps.store.claimDueWakes(
+      const store = await deps.store();
+      const due = await store.claimDueWakes(
         SLACK_TRACKING_WAKE_BATCH,
         SLACK_TRACKING_BACKSTOP_MS,
       );
@@ -88,7 +95,7 @@ export function createSlackTrackingWaker(
         }
         failed += 1;
         try {
-          await deps.store.clearWake(wake.id, wake.stamp);
+          await store.clearWake(wake.id, wake.stamp);
         } catch {
           // The backstop retries it; counted so a stuck row can be traced.
           clearFailed += 1;

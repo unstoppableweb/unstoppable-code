@@ -5,9 +5,14 @@
 //   person (its flag and this deployment's bot). Disconnect and Pause act on
 //   the caller's own active link and stay available with the flag off, so a
 //   person can always stop or end a link.
-// - `/api/v1/discord/link/callback`: Discord's redirect. Signed out, it
-//   sends the browser to sign in and back, spending nothing; otherwise it
-//   finishes the link and returns to Connections with `?discord=<outcome>`.
+// - `/api/v1/discord/link/callback`: Discord's redirect. Registered on the
+//   API gateway path (`<BACKEND_API_URL_PREFIX>/v1/discord/link/callback`,
+//   CAN-9244) when the prefix is configured, else on the web origin. On the
+//   gateway host it only hands Discord's answer to the web origin's copy of
+//   the route, because the web session cookie is host-only there. On the web
+//   origin: signed out, it sends the browser to sign in and back, spending
+//   nothing; otherwise it finishes the link and returns to Connections with
+//   `?discord=<outcome>`.
 // An agent never calls these: an agent never grants its own access
 // (agent-actions allowlist).
 // ---------------------------------------------------------------------------
@@ -20,6 +25,11 @@ import {
   DISCORD_LINK_CALLBACK_PATH,
 } from '@canopy/protocol/settings/account-discord-link';
 import { settingsRouteToPath } from '@canopy/protocol/settings/route-paths';
+import { configuredBackendApiBase } from '@/lib/backend-api/config';
+import {
+  isSharedBackendApiRequest,
+  requestHost,
+} from '@/lib/backend-api/shared-host';
 import { isDiscordRequestsEnabledFor } from '@/lib/feature-flags/discord-requests';
 import { MCP_POLICY_CATALOG } from '@/lib/mcp-server/catalog';
 import { isAgentConnectionBrand } from '@/lib/oauth-server/contract';
@@ -48,10 +58,51 @@ const CONNECTIONS_PATH = settingsRouteToPath({
   page: 'integrations',
 });
 
-/** The deployment's one registered Discord callback, or null. */
+/** The callback after the backend API base (`/api` or the gateway prefix). */
+const DISCORD_LINK_CALLBACK_ROUTE_SUFFIX = '/v1/discord/link/callback';
+/** Discord's answer, the only query the gateway hop passes on. */
+const DISCORD_CALLBACK_PARAMS = ['code', 'state', 'error'] as const;
+
+/**
+ * The deployment's one registered Discord callback, or null when Discord has
+ * no web origin to return to. With a valid `BACKEND_API_URL_PREFIX` it is the
+ * gateway path (`https://api.unstoppable.ai/agent/v1/discord/link/callback`),
+ * whatever `BACKEND_API_URL_PREFIX_ENABLED` says: that is what the Discord
+ * applications register. Without one (local development, self-host) it is
+ * the web origin's `/api/v1/discord/link/callback`.
+ */
 export function discordLinkRedirectUri(): string | null {
   const copy = resolveDiscordBotCopyContext();
-  return copy === null ? null : `${copy.origin}${DISCORD_LINK_CALLBACK_PATH}`;
+  if (copy === null) return null;
+  const gateway = configuredBackendApiBase();
+  return gateway === undefined
+    ? `${copy.origin}${DISCORD_LINK_CALLBACK_PATH}`
+    : `${gateway}${DISCORD_LINK_CALLBACK_ROUTE_SUFFIX}`;
+}
+
+/**
+ * The 303 from the gateway host to the web origin's callback, carrying only
+ * Discord's `code`, `state` and `error`. The target is configuration, never
+ * the request, and nothing is read or spent here: the web origin checks the
+ * state against the signed-in account that started the link.
+ */
+function webOriginCallbackHop(
+  origin: string,
+  params: URLSearchParams,
+): Response {
+  const target = new URL(DISCORD_LINK_CALLBACK_PATH, origin);
+  for (const name of DISCORD_CALLBACK_PARAMS) {
+    const value = params.get(name);
+    if (value !== null) target.searchParams.set(name, value);
+  }
+  return new Response(null, {
+    status: 303,
+    headers: {
+      Location: target.toString(),
+      'Cache-Control': 'no-store',
+      'Referrer-Policy': 'no-referrer',
+    },
+  });
 }
 
 export async function handleDiscordLinksRead(
@@ -176,6 +227,10 @@ export async function handleDiscordLinkCallback(
 ): Promise<Response> {
   const url = new URL(request.url);
   const copy = resolveDiscordBotCopyContext();
+  if (isSharedBackendApiRequest(request.headers, requestHost(request.headers)))
+    return copy === null
+      ? jsonError(404, 'Not found')
+      : webOriginCallbackHop(copy.origin, url.searchParams);
   const origin = copy?.origin ?? '';
   const auth = await getCurrentSessionUser(request);
   if (!auth.ok) {

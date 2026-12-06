@@ -6,6 +6,7 @@ import { isAgentDelegationCardData } from '@canopy/protocol/delegation';
 import { APP_ADVISOR_BOT_ID } from '@canopy/protocol/chat-targets';
 import { isClaudeAiCreditsFallbackErrorCode } from '@canopy/protocol/llm-gateway';
 import { readCodexAccountModelAccessFailure } from '@canopy/protocol/auth-recovery';
+import { readAntigravityVerification } from '@canopy/protocol/session-recovery';
 
 import { useContext, useMemo, type ReactNode } from 'react';
 import { useRouter } from 'next/navigation';
@@ -29,6 +30,7 @@ import {
   CanopyProxyErrorSummary,
   ClaudeAiCreditsFallbackErrorNotice,
   CodexAccountModelNotice,
+  AntigravityVerificationNotice,
   CollapsibleBlock as SharedCollapsibleBlock,
   CompactionInfoBlock,
   compactionHeadline,
@@ -1137,6 +1139,12 @@ function PartRenderer({
 
   if (kind === 'text') {
     const data = isRecord(obj.data) ? obj.data : obj;
+    const verification = isRecord(obj.data)
+      ? readAntigravityVerification(obj.data.antigravityVerification)
+      : undefined;
+    if (verification) {
+      return <AntigravityVerificationNotice verification={verification} />;
+    }
     if (isClaudeAiCreditsFallbackErrorCode(data.errorCode)) {
       return <ClaudeAiCreditsFallbackErrorNotice />;
     }

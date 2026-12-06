@@ -17,6 +17,8 @@ import type { ChatInputDeliveryView } from '@canopy/protocol/remote-control/shel
 import { ChatPanel } from '@canopy/ui-app';
 import { RemoteControlDeliveryList } from '../remote-control-delivery-list';
 import { dispatchReceiptlessRemoteCommand } from '@/lib/canopy-client/remote-shell-commands';
+import { RemoteTransportDisconnectedError } from '@canopy/protocol/remote-control';
+import { DirectControlError } from '@/lib/remote-control-direct/client';
 
 const CHAT_ID = 'chat-1';
 
@@ -28,13 +30,17 @@ const commands: Array<[string, unknown]> = [];
  * A client whose project's capabilities say whether its host checks a
  * delivery editor's session (CAN-8815), as `capabilitiesFor` reports them.
  */
-function fakeClient(editTokens = false): CanopyClient {
+function fakeClient(
+  editTokens = false,
+  refuse?: (args: unknown) => Error | undefined,
+): CanopyClient {
   const client = {
     capabilitiesFor: (): Partial<CanopyCapabilities> =>
       editTokens ? { chatDeliveryEditTokens: true } : {},
     command: (name: string, args: unknown): Promise<unknown> => {
       commands.push([name, args]);
-      return Promise.resolve(undefined);
+      const refusal = refuse?.(args);
+      return refusal ? Promise.reject(refusal) : Promise.resolve(undefined);
     },
     query: (): Promise<unknown> => Promise.resolve(undefined),
     subscribe: (): (() => void) => () => undefined,
@@ -239,6 +245,427 @@ describe.each(SURFACES)('%s (CAN-8814)', (_surface, render) => {
       editToken: mine,
     });
   });
+
+  it("reads the computer's stale refusal of Save as stale: nothing more goes out until Save is pressed again, which replaces the newer draft (CAN-8921)", async () => {
+    // The refusal as a browser receives it from the computer, with its code.
+    const client = fakeClient(true, () =>
+      sentDeliveries().filter((args) => args.action === 'save').length === 1 &&
+      sentDeliveries().at(-1)?.action === 'save'
+        ? new DirectControlError({
+            name: 'RpcRemoteError',
+            message:
+              'The message changed. Review its current status before trying again.',
+            code: 'external.message_changed',
+          })
+        : undefined,
+    );
+    act(() => root.render(render(client, [CANCELLED])));
+    await wait(0);
+    await pressEdit();
+    const mine = String(sentDeliveries()[0]?.editToken);
+    const row = (revision: number, draft?: string): ChatInputDeliveryView => ({
+      ...EDITING,
+      revision,
+      editToken: mine,
+      ...(draft !== undefined ? { draft } : {}),
+    });
+    const pressSave = async (): Promise<void> => {
+      const save = Array.from(container.querySelectorAll('button')).find(
+        (button) => button.textContent?.trim() === 'Save',
+      );
+      await act(async () => {
+        save?.click();
+        await Promise.resolve();
+      });
+    };
+    act(() => root.render(render(client, [row(3)])));
+    await wait(0);
+    type('Mine');
+    await wait(400);
+    act(() => root.render(render(client, [row(4, 'Mine')])));
+    // The computer's own newer draft, in this session.
+    act(() => root.render(render(client, [row(5, 'Typed there')])));
+    await wait(0);
+    type('Mine, more');
+    await wait(400);
+    await pressSave();
+    await wait(0);
+    expect(sentDeliveries().at(-1)).toMatchObject({
+      action: 'save',
+      rowRevision: 4,
+    });
+    await wait(600);
+    expect(sentDeliveries().at(-1)).toMatchObject({
+      action: 'save',
+      rowRevision: 4,
+    });
+    await pressSave();
+    expect(sentDeliveries().at(-1)).toMatchObject({
+      action: 'save',
+      rowRevision: 5,
+      text: 'Mine, more',
+    });
+  });
+
+  it("spends a stale refusal once the editor adopts a newer draft, so a later one can't move the base under typed text (CAN-8921)", async () => {
+    const client = fakeClient(true, () =>
+      sentDeliveries().at(-1)?.action === 'close-editor'
+        ? new DirectControlError({
+            name: 'RpcRemoteError',
+            message:
+              'The message changed. Review its current status before trying again.',
+            code: 'external.message_changed',
+          })
+        : undefined,
+    );
+    act(() => root.render(render(client, [CANCELLED])));
+    await wait(0);
+    await pressEdit();
+    const mine = String(sentDeliveries()[0]?.editToken);
+    const row = (revision: number, draft?: string): ChatInputDeliveryView => ({
+      ...EDITING,
+      revision,
+      editToken: mine,
+      ...(draft !== undefined ? { draft } : {}),
+    });
+    const press = async (label: string): Promise<void> => {
+      const button = Array.from(container.querySelectorAll('button')).find(
+        (candidate) => candidate.textContent?.trim() === label,
+      );
+      await act(async () => {
+        button?.click();
+        await Promise.resolve();
+      });
+    };
+    act(() => root.render(render(client, [row(3)])));
+    await wait(0);
+    // Close with nothing typed, refused as stale before any newer row.
+    await press('Close');
+    await wait(0);
+    // The untouched editor adopts the newer draft, and text is typed on it.
+    act(() => root.render(render(client, [row(4, 'Typed there')])));
+    await wait(0);
+    type('Typed there, and mine');
+    // A still newer draft, never shown here, arrives.
+    act(() => root.render(render(client, [row(5, 'Typed there again')])));
+    await wait(0);
+    await press('Save');
+    expect(sentDeliveries().at(-1)).toMatchObject({
+      action: 'save',
+      rowRevision: 4,
+    });
+  });
+
+  it('keeps autosave on a draft adopted while a Close was pending, when the refusal arrives after it (CAN-8921)', async () => {
+    let rejectClose: ((error: Error) => void) | undefined;
+    const plain = fakeClient(true);
+    const client = new Proxy(plain, {
+      get: (target, key) =>
+        key === 'command'
+          ? (name: string, args: unknown): Promise<unknown> => {
+              if (
+                typeof args === 'object' &&
+                args !== null &&
+                'action' in args &&
+                args.action === 'close-editor'
+              ) {
+                commands.push([name, args]);
+                return new Promise((_resolve, reject) => {
+                  rejectClose = reject;
+                });
+              }
+              return target.command(name as never, args as never);
+            }
+          : Reflect.get(target, key),
+    });
+    act(() => root.render(render(client, [CANCELLED])));
+    await wait(0);
+    await pressEdit();
+    const mine = String(sentDeliveries()[0]?.editToken);
+    const row = (revision: number, draft?: string): ChatInputDeliveryView => ({
+      ...EDITING,
+      revision,
+      editToken: mine,
+      ...(draft !== undefined ? { draft } : {}),
+    });
+    act(() => root.render(render(client, [row(3)])));
+    await wait(0);
+    const close = Array.from(container.querySelectorAll('button')).find(
+      (button) => button.textContent?.trim() === 'Close',
+    );
+    await act(async () => {
+      close?.click();
+      await Promise.resolve();
+    });
+    // The newer draft arrives, and is adopted, before Close is refused.
+    act(() => root.render(render(client, [row(4, 'Typed there')])));
+    await wait(0);
+    await act(async () => {
+      rejectClose?.(
+        new DirectControlError({
+          name: 'RpcRemoteError',
+          message:
+            'The message changed. Review its current status before trying again.',
+          code: 'external.message_changed',
+        }),
+      );
+      await Promise.resolve();
+    });
+    await wait(0);
+    type('Typed there, and mine');
+    await wait(400);
+    expect(sentDeliveries().at(-1)).toMatchObject({
+      action: 'save-draft',
+      text: 'Typed there, and mine',
+      editToken: mine,
+    });
+  });
+
+  it('autosaves text typed on a draft adopted after a stale refusal (CAN-8921)', async () => {
+    const client = fakeClient(true, () =>
+      sentDeliveries().at(-1)?.action === 'close-editor'
+        ? new DirectControlError({
+            name: 'RpcRemoteError',
+            message:
+              'The message changed. Review its current status before trying again.',
+            code: 'external.message_changed',
+          })
+        : undefined,
+    );
+    act(() => root.render(render(client, [CANCELLED])));
+    await wait(0);
+    await pressEdit();
+    const mine = String(sentDeliveries()[0]?.editToken);
+    const row = (revision: number, draft?: string): ChatInputDeliveryView => ({
+      ...EDITING,
+      revision,
+      editToken: mine,
+      ...(draft !== undefined ? { draft } : {}),
+    });
+    act(() => root.render(render(client, [row(3)])));
+    await wait(0);
+    const close = Array.from(container.querySelectorAll('button')).find(
+      (button) => button.textContent?.trim() === 'Close',
+    );
+    await act(async () => {
+      close?.click();
+      await Promise.resolve();
+    });
+    await wait(0);
+    // The untouched editor adopts the newer draft; typing on it autosaves.
+    act(() => root.render(render(client, [row(4, 'Typed there')])));
+    await wait(0);
+    type('Typed there, and mine');
+    await wait(400);
+    expect(sentDeliveries().at(-1)).toMatchObject({
+      action: 'save-draft',
+      text: 'Typed there, and mine',
+      editToken: mine,
+    });
+  });
+
+  it("doesn't move the base to a coalesced row past the refused revision, so a draft saved after the refusal can't be replaced unseen (CAN-8921)", async () => {
+    const client = fakeClient(true, () =>
+      sentDeliveries().filter((args) => args.action === 'save').length === 1 &&
+      sentDeliveries().at(-1)?.action === 'save'
+        ? new DirectControlError({
+            name: 'RpcRemoteError',
+            message:
+              'The message changed. Review its current status before trying again.',
+            code: 'external.message_changed',
+          })
+        : undefined,
+    );
+    act(() => root.render(render(client, [CANCELLED])));
+    await wait(0);
+    await pressEdit();
+    const mine = String(sentDeliveries()[0]?.editToken);
+    const row = (revision: number, draft?: string): ChatInputDeliveryView => ({
+      ...EDITING,
+      revision,
+      editToken: mine,
+      ...(draft !== undefined ? { draft } : {}),
+    });
+    const pressSave = async (): Promise<void> => {
+      const save = Array.from(container.querySelectorAll('button')).find(
+        (button) => button.textContent?.trim() === 'Save',
+      );
+      await act(async () => {
+        save?.click();
+        await Promise.resolve();
+      });
+    };
+    act(() => root.render(render(client, [row(4)])));
+    await wait(0);
+    type('Mine');
+    // Save at 4 is refused (the host is at 5) before any newer row arrives.
+    await pressSave();
+    await wait(0);
+    // Snapshots coalesce: the host saves 6, and this browser never sees 5.
+    act(() => root.render(render(client, [row(6, 'Typed there again')])));
+    await wait(0);
+    await pressSave();
+    expect(sentDeliveries().at(-1)).toMatchObject({
+      action: 'save',
+      rowRevision: 4,
+      text: 'Mine',
+    });
+  });
+
+  it("doesn't move the base to a draft the host saved after its refusal, so that draft can't be replaced unseen (CAN-8921)", async () => {
+    const client = fakeClient(true, () =>
+      sentDeliveries().filter((args) => args.action === 'save').length === 1 &&
+      sentDeliveries().at(-1)?.action === 'save'
+        ? new DirectControlError({
+            name: 'RpcRemoteError',
+            message:
+              'The message changed. Review its current status before trying again.',
+            code: 'external.message_changed',
+          })
+        : undefined,
+    );
+    act(() => root.render(render(client, [CANCELLED])));
+    await wait(0);
+    await pressEdit();
+    const mine = String(sentDeliveries()[0]?.editToken);
+    const row = (revision: number, draft?: string): ChatInputDeliveryView => ({
+      ...EDITING,
+      revision,
+      editToken: mine,
+      ...(draft !== undefined ? { draft } : {}),
+    });
+    const pressSave = async (): Promise<void> => {
+      const save = Array.from(container.querySelectorAll('button')).find(
+        (button) => button.textContent?.trim() === 'Save',
+      );
+      await act(async () => {
+        save?.click();
+        await Promise.resolve();
+      });
+    };
+    act(() => root.render(render(client, [row(4)])));
+    await wait(0);
+    type('Mine');
+    // This browser has seen 5 when Save at 4 is refused; the host is at 5 too.
+    act(() => root.render(render(client, [row(5, 'Typed there')])));
+    await wait(0);
+    await pressSave();
+    await wait(0);
+    // The host saves another draft after refusing.
+    act(() => root.render(render(client, [row(6, 'Typed there again')])));
+    await wait(0);
+    await pressSave();
+    expect(sentDeliveries().at(-1)).toMatchObject({
+      action: 'save',
+      rowRevision: 5,
+      text: 'Mine',
+    });
+  });
+
+  it("keeps the base for any other refusal, so a Save after it can't replace a newer draft (CAN-8921)", async () => {
+    // A refusal that isn't a revision conflict, such as a settings change.
+    const client = fakeClient(true, () =>
+      sentDeliveries().at(-1)?.action === 'save'
+        ? new DirectControlError({
+            name: 'RpcRemoteError',
+            message: 'Something changed since this started.',
+            code: 'external.state_changed',
+          })
+        : undefined,
+    );
+    act(() => root.render(render(client, [CANCELLED])));
+    await wait(0);
+    await pressEdit();
+    const mine = String(sentDeliveries()[0]?.editToken);
+    const row = (revision: number, draft?: string): ChatInputDeliveryView => ({
+      ...EDITING,
+      revision,
+      editToken: mine,
+      ...(draft !== undefined ? { draft } : {}),
+    });
+    const pressSave = async (): Promise<void> => {
+      const save = Array.from(container.querySelectorAll('button')).find(
+        (button) => button.textContent?.trim() === 'Save',
+      );
+      await act(async () => {
+        save?.click();
+        await Promise.resolve();
+      });
+    };
+    act(() => root.render(render(client, [row(3)])));
+    await wait(0);
+    type('Mine');
+    // A newer draft is already here when the refusal comes back, and a
+    // still newer one arrives after it.
+    act(() => root.render(render(client, [row(4, 'Typed there')])));
+    await wait(0);
+    await pressSave();
+    await wait(0);
+    act(() => root.render(render(client, [row(5, 'Typed there again')])));
+    await wait(0);
+    await pressSave();
+    expect(sentDeliveries().filter((args) => args.action === 'save')).toEqual([
+      expect.objectContaining({ rowRevision: 3 }),
+      expect.objectContaining({ rowRevision: 3 }),
+    ]);
+  });
+
+  // A call the computer never answered, as each path delivers it to the
+  // browser: it may have run there, so the editor keeps its session.
+  it.each([
+    [
+      'a dropped connection',
+      (): Error => new RemoteTransportDisconnectedError('chat:command'),
+    ],
+    [
+      'a call that timed out',
+      (): Error =>
+        new DirectControlError({
+          name: 'RpcRemoteError',
+          message: 'The other computer took too long to answer.',
+          code: 'timeout',
+        }),
+    ],
+    [
+      'a session that shut down mid-call',
+      (): Error =>
+        new DirectControlError({
+          name: 'RemoteSessionError',
+          message: 'The session was shut down.',
+          code: 'shut_down',
+          outcome: 'unknown',
+        }),
+    ],
+  ])(
+    'keeps its session through an Edit the computer never answered, from %s (CAN-8921)',
+    async (_path, unanswered) => {
+      const client = fakeClient(true, (args) =>
+        typeof args === 'object' &&
+        args !== null &&
+        'action' in args &&
+        args.action === 'edit'
+          ? unanswered()
+          : undefined,
+      );
+      act(() => root.render(render(client, [CANCELLED])));
+      await wait(0);
+      await pressEdit();
+      const mine = sentDeliveries()[0]?.editToken;
+      expect(typeof mine).toBe('string');
+      // The computer had opened it under this session after all.
+      act(() =>
+        root.render(render(client, [{ ...EDITING, editToken: String(mine) }])),
+      );
+      await wait(0);
+      type('Mine');
+      await wait(400);
+      expect(sentDeliveries().at(-1)).toMatchObject({
+        action: 'save-draft',
+        text: 'Mine',
+        editToken: mine,
+      });
+    },
+  );
 
   it('keeps the editor as it was for an older host: no session token, and its draft still saves', async () => {
     const client = fakeClient();

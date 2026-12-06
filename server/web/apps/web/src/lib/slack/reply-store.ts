@@ -37,7 +37,17 @@
 
 import 'server-only';
 import { z } from 'zod';
-import type { Prisma } from '../../../generated/client';
+import { Prisma } from '../../../generated/client';
+import { slackEventFilter } from './channel-tables/filters';
+import {
+  mirrorDispatches,
+  mirrorUpdatedDispatches,
+} from './channel-tables/mirror-sql';
+import {
+  inSlackWrite,
+  slackEventLock,
+  type SlackTx,
+} from './channel-tables/mode';
 import {
   slackDispatchSourceOf,
   type SlackDispatchSource,
@@ -51,7 +61,7 @@ export type SlackReplyFinalKind =
   | 'turn_stopped'
   | 'not_found';
 
-function finalKindOf(value: string | null): SlackReplyFinalKind | null {
+export function finalKindOf(value: string | null): SlackReplyFinalKind | null {
   switch (value) {
     case 'reply':
     case 'deadline':
@@ -66,7 +76,9 @@ function finalKindOf(value: string | null): SlackReplyFinalKind | null {
 /** What the one result post is. */
 export type SlackReplyResultKind = 'reply' | 'deadline' | 'turn_stopped';
 
-function resultKindOf(value: string | null): SlackReplyResultKind | null {
+export function resultKindOf(
+  value: string | null,
+): SlackReplyResultKind | null {
   switch (value) {
     case 'reply':
     case 'deadline':
@@ -103,7 +115,7 @@ export function trackingStateOf(
 /** What a processed update did. */
 export type SlackUpdateKind = 'post' | 'status' | 'none' | 'expired';
 
-function updateKindOf(value: string | null): SlackUpdateKind | null {
+export function updateKindOf(value: string | null): SlackUpdateKind | null {
   switch (value) {
     case 'post':
     case 'status':
@@ -118,7 +130,7 @@ function updateKindOf(value: string | null): SlackUpdateKind | null {
 /** The status an update carried. */
 export type SlackUpdateStatusKind = 'progress' | 'blocked' | 'done';
 
-function updateStatusKindOf(
+export function updateStatusKindOf(
   value: string | null,
 ): SlackUpdateStatusKind | null {
   switch (value) {
@@ -581,7 +593,7 @@ function updateRowOf(row: {
  * The transaction-scoped advisory lock both message claims take, so a legacy
  * result claim and a tracked update claim of one message serialize.
  */
-function messageLockKey(chatId: string, messageId: string): string {
+export function messageLockKey(chatId: string, messageId: string): string {
   return `slack-dispatch-message:${chatId}:${messageId}`;
 }
 
@@ -597,21 +609,49 @@ function updateWhere(
   };
 }
 
-async function updateWrite(
+/**
+ * One write to a dispatch row (or its updates) and its mirror on the channel
+ * tables, in one transaction under the event's lock (CAN-9008). The write is
+ * unchanged; the mirror copies the row and its updates.
+ */
+function replyWrite<T>(
+  key: SlackEventKey,
+  write: (prisma: SlackTx) => Promise<T>,
+): Promise<T> {
+  return inSlackWrite(slackEventLock(key), async (prisma) => {
+    const result = await write(prisma);
+    await mirrorDispatches(prisma, 'slack', slackEventFilter(key));
+    return result;
+  });
+}
+
+function updateWrite(
   key: SlackEventKey,
   token: string,
   updateId: bigint,
   extraWhere: Prisma.SlackDispatchUpdateWhereInput,
   data: Prisma.SlackDispatchUpdateUpdateManyMutationInput,
 ): Promise<SlackReplyWrite> {
-  const { prisma } = await import('@/lib/prisma');
+  return replyWrite(key, (prisma) =>
+    updateWriteIn(prisma, key, token, updateId, extraWhere, data),
+  );
+}
+
+async function updateWriteIn(
+  prisma: SlackTx,
+  key: SlackEventKey,
+  token: string,
+  updateId: bigint,
+  extraWhere: Prisma.SlackDispatchUpdateWhereInput,
+  data: Prisma.SlackDispatchUpdateUpdateManyMutationInput,
+): Promise<SlackReplyWrite> {
   const { count } = await prisma.slackDispatchUpdate.updateMany({
     where: { ...updateWhere(key, token, updateId), ...extraWhere },
     data,
   });
   if (count === 1) return 'ok';
   // The update exists but the extra guard didn't match: still ours.
-  return (await held(key, token)) ? 'ok' : 'claim_lost';
+  return (await held(prisma, key, token)) ? 'ok' : 'claim_lost';
 }
 
 const WakeRowsSchema = z.array(
@@ -628,8 +668,11 @@ const IdRowsSchema = z.array(z.object({ id: z.bigint() }));
 
 const ClaimRowsSchema = z.array(z.object({ reply_attempts: z.number() }));
 
-async function held(key: SlackEventKey, token: string): Promise<boolean> {
-  const { prisma } = await import('@/lib/prisma');
+async function held(
+  prisma: SlackTx,
+  key: SlackEventKey,
+  token: string,
+): Promise<boolean> {
   const count = await prisma.slackMentionDispatch.count({
     where: { ...key, replyClaimToken: token },
   });
@@ -637,18 +680,19 @@ async function held(key: SlackEventKey, token: string): Promise<boolean> {
 }
 
 /** One token-guarded `updateMany`; `claim_lost` when no row matched. */
-async function guardedWrite(
+function guardedWrite(
   key: SlackEventKey,
   token: string,
   extraWhere: Prisma.SlackMentionDispatchWhereInput,
   data: Prisma.SlackMentionDispatchUpdateManyMutationInput,
 ): Promise<SlackReplyWrite> {
-  const { prisma } = await import('@/lib/prisma');
-  const { count } = await prisma.slackMentionDispatch.updateMany({
-    where: { ...key, replyClaimToken: token, ...extraWhere },
-    data,
+  return replyWrite(key, async (prisma) => {
+    const { count } = await prisma.slackMentionDispatch.updateMany({
+      where: { ...key, replyClaimToken: token, ...extraWhere },
+      data,
+    });
+    return count === 1 ? 'ok' : 'claim_lost';
   });
-  return count === 1 ? 'ok' : 'claim_lost';
 }
 
 export const PRISMA_SLACK_REPLY_STORE: SlackReplyStore = {
@@ -670,12 +714,11 @@ export const PRISMA_SLACK_REPLY_STORE: SlackReplyStore = {
       trackingState: trackingStateOf(row.trackingState),
     };
   },
-  claim: async (key, token, leaseMs) => {
-    const { prisma } = await import('@/lib/prisma');
-    const { Prisma } = await import('../../../generated/client');
-    // `timestamptz` columns, so `now()` is the database clock directly.
-    const claimed = ClaimRowsSchema.parse(
-      await prisma.$queryRaw(Prisma.sql`
+  claim: (key, token, leaseMs) =>
+    replyWrite(key, async (prisma): Promise<SlackReplyClaimResult> => {
+      // `timestamptz` columns, so `now()` is the database clock directly.
+      const claimed = ClaimRowsSchema.parse(
+        await prisma.$queryRaw(Prisma.sql`
         UPDATE "slack_mention_dispatches"
            SET "reply_claimed_at" = now(),
                "reply_claim_token" = ${token}::uuid,
@@ -690,55 +733,55 @@ export const PRISMA_SLACK_REPLY_STORE: SlackReplyStore = {
                    - ${leaseMs} * interval '1 millisecond')
         RETURNING "reply_attempts"
       `),
-    );
-    const row = claimed[0];
-    if (row !== undefined) return { ok: true, attempts: row.reply_attempts };
-    const current = await prisma.slackMentionDispatch.findUnique({
-      where: { teamId_appId_eventId: key },
-      select: { replyCompletedAt: true },
-    });
-    return {
-      ok: false,
-      reason:
-        current === null || current.replyCompletedAt !== null
-          ? 'completed'
-          : 'held',
-    };
-  },
-  release: async (key, token) => {
-    const { prisma } = await import('@/lib/prisma');
-    await prisma.slackMentionDispatch.updateMany({
-      where: { ...key, replyClaimToken: token },
-      data: { replyClaimToken: null, replyClaimedAt: null },
-    });
-  },
-  reserveFinal: async (key, token, kind, now) => {
-    const { prisma } = await import('@/lib/prisma');
-    const { count } = await prisma.slackMentionDispatch.updateMany({
-      where: { ...key, replyClaimToken: token, finalKind: null },
-      data: { finalKind: kind, finalReservedAt: now },
-    });
-    if (count === 1) return { result: 'reserved' };
-    const row = await prisma.slackMentionDispatch.findUnique({
-      where: { teamId_appId_eventId: key },
-      select: {
-        replyClaimToken: true,
-        finalKind: true,
-        finalReservedAt: true,
-        finalPostedAt: true,
-      },
-    });
-    const stored = row === null ? null : finalKindOf(row.finalKind);
-    if (row === null || row.replyClaimToken !== token || stored === null) {
-      return { result: 'claim_lost' };
-    }
-    return {
-      result: 'already',
-      kind: stored,
-      reservedAt: row.finalReservedAt,
-      postedAt: row.finalPostedAt,
-    };
-  },
+      );
+      const row = claimed[0];
+      if (row !== undefined) return { ok: true, attempts: row.reply_attempts };
+      const current = await prisma.slackMentionDispatch.findUnique({
+        where: { teamId_appId_eventId: key },
+        select: { replyCompletedAt: true },
+      });
+      return {
+        ok: false,
+        reason:
+          current === null || current.replyCompletedAt !== null
+            ? 'completed'
+            : 'held',
+      };
+    }),
+  release: (key, token) =>
+    replyWrite(key, async (prisma) => {
+      await prisma.slackMentionDispatch.updateMany({
+        where: { ...key, replyClaimToken: token },
+        data: { replyClaimToken: null, replyClaimedAt: null },
+      });
+    }),
+  reserveFinal: (key, token, kind, now) =>
+    replyWrite(key, async (prisma): Promise<SlackReplyFinalReservation> => {
+      const { count } = await prisma.slackMentionDispatch.updateMany({
+        where: { ...key, replyClaimToken: token, finalKind: null },
+        data: { finalKind: kind, finalReservedAt: now },
+      });
+      if (count === 1) return { result: 'reserved' };
+      const row = await prisma.slackMentionDispatch.findUnique({
+        where: { teamId_appId_eventId: key },
+        select: {
+          replyClaimToken: true,
+          finalKind: true,
+          finalReservedAt: true,
+          finalPostedAt: true,
+        },
+      });
+      const stored = row === null ? null : finalKindOf(row.finalKind);
+      if (row === null || row.replyClaimToken !== token || stored === null) {
+        return { result: 'claim_lost' };
+      }
+      return {
+        result: 'already',
+        kind: stored,
+        reservedAt: row.finalReservedAt,
+        postedAt: row.finalPostedAt,
+      };
+    }),
   restampFinal: (key, token, now) =>
     guardedWrite(
       key,
@@ -760,15 +803,15 @@ export const PRISMA_SLACK_REPLY_STORE: SlackReplyStore = {
       { finalReservedAt: reservedAt, finalPostedAt: null },
       { finalKind: null, finalReservedAt: null },
     ),
-  reserveApproval: async (key, token, now) => {
-    const { prisma } = await import('@/lib/prisma');
-    const { count } = await prisma.slackMentionDispatch.updateMany({
-      where: { ...key, replyClaimToken: token, approvalReservedAt: null },
-      data: { approvalReservedAt: now },
-    });
-    if (count === 1) return 'reserved';
-    return (await held(key, token)) ? 'already' : 'claim_lost';
-  },
+  reserveApproval: (key, token, now) =>
+    replyWrite(key, async (prisma): Promise<SlackReplyApprovalReservation> => {
+      const { count } = await prisma.slackMentionDispatch.updateMany({
+        where: { ...key, replyClaimToken: token, approvalReservedAt: null },
+        data: { approvalReservedAt: now },
+      });
+      if (count === 1) return 'reserved';
+      return (await held(prisma, key, token)) ? 'already' : 'claim_lost';
+    }),
   confirmApproval: (key, token, now) =>
     guardedWrite(
       key,
@@ -786,37 +829,39 @@ export const PRISMA_SLACK_REPLY_STORE: SlackReplyStore = {
   expectResult: (key, token, now) =>
     guardedWrite(key, token, {}, { resultExpectedAt: now }),
   claimResultMessage: async (key, token, messageId) => {
-    const { prisma } = await import('@/lib/prisma');
-    const { Prisma } = await import('../../../generated/client');
     try {
-      return await prisma.$transaction(async (tx) => {
-        const row = await tx.slackMentionDispatch.findUnique({
-          where: { teamId_appId_eventId: key },
-          select: {
-            chatId: true,
-            replyClaimToken: true,
-            resultMessageId: true,
-          },
-        });
-        if (row === null || row.replyClaimToken !== token) return 'claim_lost';
-        if (row.resultMessageId !== null) {
-          return row.resultMessageId === messageId ? 'claimed' : 'taken';
-        }
-        await tx.$executeRaw(
-          Prisma.sql`SELECT pg_advisory_xact_lock(hashtextextended(${messageLockKey(row.chatId, messageId)}, 0))`,
-        );
-        // A tracked row's update holds the message: never both.
-        const update = await tx.slackDispatchUpdate.findUnique({
-          where: { chatId_messageId: { chatId: row.chatId, messageId } },
-          select: { id: true },
-        });
-        if (update !== null) return 'taken';
-        const { count } = await tx.slackMentionDispatch.updateMany({
-          where: { ...key, replyClaimToken: token, resultMessageId: null },
-          data: { resultMessageId: messageId },
-        });
-        return count === 1 ? 'claimed' : 'claim_lost';
-      });
+      return await replyWrite(
+        key,
+        async (tx): Promise<SlackReplyResultClaim> => {
+          const row = await tx.slackMentionDispatch.findUnique({
+            where: { teamId_appId_eventId: key },
+            select: {
+              chatId: true,
+              replyClaimToken: true,
+              resultMessageId: true,
+            },
+          });
+          if (row === null || row.replyClaimToken !== token)
+            return 'claim_lost';
+          if (row.resultMessageId !== null) {
+            return row.resultMessageId === messageId ? 'claimed' : 'taken';
+          }
+          await tx.$executeRaw(
+            Prisma.sql`SELECT pg_advisory_xact_lock(hashtextextended(${messageLockKey(row.chatId, messageId)}, 0))`,
+          );
+          // A tracked row's update holds the message: never both.
+          const update = await tx.slackDispatchUpdate.findUnique({
+            where: { chatId_messageId: { chatId: row.chatId, messageId } },
+            select: { id: true },
+          });
+          if (update !== null) return 'taken';
+          const { count } = await tx.slackMentionDispatch.updateMany({
+            where: { ...key, replyClaimToken: token, resultMessageId: null },
+            data: { resultMessageId: messageId },
+          });
+          return count === 1 ? 'claimed' : 'claim_lost';
+        },
+      );
     } catch (error) {
       // The tab's unique (chat, result message) index: another row has it.
       if (
@@ -827,15 +872,15 @@ export const PRISMA_SLACK_REPLY_STORE: SlackReplyStore = {
       throw error;
     }
   },
-  reserveResult: async (key, token, kind, now) => {
-    const { prisma } = await import('@/lib/prisma');
-    const { count } = await prisma.slackMentionDispatch.updateMany({
-      where: { ...key, replyClaimToken: token, resultKind: null },
-      data: { resultKind: kind, resultReservedAt: now },
-    });
-    if (count === 1) return 'reserved';
-    return (await held(key, token)) ? 'already' : 'claim_lost';
-  },
+  reserveResult: (key, token, kind, now) =>
+    replyWrite(key, async (prisma): Promise<SlackReplyApprovalReservation> => {
+      const { count } = await prisma.slackMentionDispatch.updateMany({
+        where: { ...key, replyClaimToken: token, resultKind: null },
+        data: { resultKind: kind, resultReservedAt: now },
+      });
+      if (count === 1) return 'reserved';
+      return (await held(prisma, key, token)) ? 'already' : 'claim_lost';
+    }),
   restampResult: (key, token, now) =>
     guardedWrite(
       key,
@@ -886,13 +931,12 @@ export const PRISMA_SLACK_REPLY_STORE: SlackReplyStore = {
     });
     return holder !== null;
   },
-  complete: async (key, token, outcome, now, trackingEnd) => {
-    const { prisma } = await import('@/lib/prisma');
-    const { Prisma } = await import('../../../generated/client');
-    const end = trackingEnd ?? null;
-    // One write: an `active` row never completes without an end state.
-    const rows = IdRowsSchema.parse(
-      await prisma.$queryRaw(Prisma.sql`
+  complete: (key, token, outcome, now, trackingEnd) =>
+    replyWrite(key, async (prisma): Promise<SlackReplyWrite> => {
+      const end = trackingEnd ?? null;
+      // One write: an `active` row never completes without an end state.
+      const rows = IdRowsSchema.parse(
+        await prisma.$queryRaw(Prisma.sql`
         UPDATE "slack_mention_dispatches"
            SET "reply_completed_at" = ${now},
                "reply_outcome" = ${outcome},
@@ -912,13 +956,11 @@ export const PRISMA_SLACK_REPLY_STORE: SlackReplyStore = {
            AND "reply_completed_at" IS NULL
         RETURNING "id"
       `),
-    );
-    return rows.length === 1 ? 'ok' : 'claim_lost';
-  },
-  startTracking: async (key, token, now) => {
-    const { prisma } = await import('@/lib/prisma');
-    const { Prisma } = await import('../../../generated/client');
-    return prisma.$transaction(async (tx) => {
+      );
+      return rows.length === 1 ? 'ok' : 'claim_lost';
+    }),
+  startTracking: (key, token, now) =>
+    inSlackWrite(slackEventLock(key), async (tx): Promise<SlackReplyWrite> => {
       const { count } = await tx.slackMentionDispatch.updateMany({
         where: { ...key, replyClaimToken: token, trackingState: null },
         data: {
@@ -930,7 +972,8 @@ export const PRISMA_SLACK_REPLY_STORE: SlackReplyStore = {
       if (count !== 1) return 'claim_lost';
       // Older active tracked rows of the tab mark themselves superseded on
       // their next run; ask for it now rather than at the backstop.
-      await tx.$executeRaw(Prisma.sql`
+      const woken = IdRowsSchema.parse(
+        await tx.$queryRaw(Prisma.sql`
         UPDATE "slack_mention_dispatches" AS older
            SET "tracking_wake_requested_at" = now()
           FROM "slack_mention_dispatches" AS self
@@ -943,15 +986,25 @@ export const PRISMA_SLACK_REPLY_STORE: SlackReplyStore = {
            AND older."sent_at" < self."sent_at"
            AND older."tracking_state" = 'active'
            AND older."reply_completed_at" IS NULL
-      `);
+        RETURNING older."id"
+      `),
+      );
+      // This row and the older ones it asked to wake, which it holds
+      // (CAN-9008).
+      await mirrorDispatches(tx, 'slack', slackEventFilter(key), {
+        updates: false,
+      });
+      await mirrorUpdatedDispatches(
+        tx,
+        'slack',
+        woken.map((row) => row.id),
+      );
       return 'ok';
-    });
-  },
-  park: async (key, token) => {
-    const { prisma } = await import('@/lib/prisma');
-    const { Prisma } = await import('../../../generated/client');
-    const rows = IdRowsSchema.parse(
-      await prisma.$queryRaw(Prisma.sql`
+    }),
+  park: (key, token) =>
+    replyWrite(key, async (prisma): Promise<SlackReplyWrite> => {
+      const rows = IdRowsSchema.parse(
+        await prisma.$queryRaw(Prisma.sql`
         UPDATE "slack_mention_dispatches"
            SET "tracking_checked_at" = now(),
                "reply_claim_token" = NULL,
@@ -964,53 +1017,49 @@ export const PRISMA_SLACK_REPLY_STORE: SlackReplyStore = {
            AND "reply_completed_at" IS NULL
         RETURNING "id"
       `),
-    );
-    return rows.length === 1 ? 'ok' : 'claim_lost';
-  },
-  claimUpdate: async (key, token, row, messageId) => {
-    const { prisma } = await import('@/lib/prisma');
-    const { Prisma } = await import('../../../generated/client');
-    try {
-      return await prisma.$transaction(
-        async (tx): Promise<SlackUpdateClaim> => {
-          await tx.$executeRaw(
-            Prisma.sql`SELECT pg_advisory_xact_lock(hashtextextended(${messageLockKey(row.chatId, messageId)}, 0))`,
-          );
-          const mine = await tx.slackMentionDispatch.count({
-            where: { ...key, replyClaimToken: token },
-          });
-          if (mine !== 1) return { result: 'claim_lost' };
-          // A legacy row's result holds the message: never both.
-          const legacy = await tx.slackMentionDispatch.count({
-            where: { chatId: row.chatId, resultMessageId: messageId },
-          });
-          if (legacy > 0) return { result: 'taken' };
-          const existing = await tx.slackDispatchUpdate.findUnique({
-            where: { chatId_messageId: { chatId: row.chatId, messageId } },
-            select: { ...UPDATE_ROW_SELECT, slackMentionDispatchId: true },
-          });
-          if (existing !== null) {
-            if (existing.slackMentionDispatchId !== row.id) {
-              return { result: 'taken' };
-            }
-            return { result: 'claimed', update: updateRowOf(existing) };
-          }
-          const last = await tx.slackDispatchUpdate.aggregate({
-            where: { slackMentionDispatchId: row.id },
-            _max: { seq: true },
-          });
-          const created = await tx.slackDispatchUpdate.create({
-            data: {
-              slackMentionDispatchId: row.id,
-              chatId: row.chatId,
-              messageId,
-              seq: (last._max.seq ?? 0) + 1,
-            },
-            select: UPDATE_ROW_SELECT,
-          });
-          return { result: 'claimed', update: updateRowOf(created) };
-        },
       );
+      return rows.length === 1 ? 'ok' : 'claim_lost';
+    }),
+  claimUpdate: async (key, token, row, messageId) => {
+    try {
+      return await replyWrite(key, async (tx): Promise<SlackUpdateClaim> => {
+        await tx.$executeRaw(
+          Prisma.sql`SELECT pg_advisory_xact_lock(hashtextextended(${messageLockKey(row.chatId, messageId)}, 0))`,
+        );
+        const mine = await tx.slackMentionDispatch.count({
+          where: { ...key, replyClaimToken: token },
+        });
+        if (mine !== 1) return { result: 'claim_lost' };
+        // A legacy row's result holds the message: never both.
+        const legacy = await tx.slackMentionDispatch.count({
+          where: { chatId: row.chatId, resultMessageId: messageId },
+        });
+        if (legacy > 0) return { result: 'taken' };
+        const existing = await tx.slackDispatchUpdate.findUnique({
+          where: { chatId_messageId: { chatId: row.chatId, messageId } },
+          select: { ...UPDATE_ROW_SELECT, slackMentionDispatchId: true },
+        });
+        if (existing !== null) {
+          if (existing.slackMentionDispatchId !== row.id) {
+            return { result: 'taken' };
+          }
+          return { result: 'claimed', update: updateRowOf(existing) };
+        }
+        const last = await tx.slackDispatchUpdate.aggregate({
+          where: { slackMentionDispatchId: row.id },
+          _max: { seq: true },
+        });
+        const created = await tx.slackDispatchUpdate.create({
+          data: {
+            slackMentionDispatchId: row.id,
+            chatId: row.chatId,
+            messageId,
+            seq: (last._max.seq ?? 0) + 1,
+          },
+          select: UPDATE_ROW_SELECT,
+        });
+        return { result: 'claimed', update: updateRowOf(created) };
+      });
     } catch (error) {
       if (
         error instanceof Prisma.PrismaClientKnownRequestError &&
@@ -1018,6 +1067,7 @@ export const PRISMA_SLACK_REPLY_STORE: SlackReplyStore = {
       ) {
         // Lost a race on the (chat, message) or (row, seq) key: read the
         // owner, outside the transaction.
+        const { prisma } = await import('@/lib/prisma');
         const existing = await prisma.slackDispatchUpdate.findUnique({
           where: { chatId_messageId: { chatId: row.chatId, messageId } },
           select: { ...UPDATE_ROW_SELECT, slackMentionDispatchId: true },
@@ -1030,31 +1080,31 @@ export const PRISMA_SLACK_REPLY_STORE: SlackReplyStore = {
       throw error;
     }
   },
-  reserveUpdate: async (key, token, updateId, now, anyState = false) => {
-    const { prisma } = await import('@/lib/prisma');
-    const { count } = await prisma.slackDispatchUpdate.updateMany({
-      where: {
-        id: updateId,
-        reservedAt: null,
-        slackMentionDispatch: {
-          is: {
-            ...key,
-            replyClaimToken: token,
-            ...(anyState ? {} : { trackingState: 'active' }),
+  reserveUpdate: (key, token, updateId, now, anyState = false) =>
+    replyWrite(key, async (prisma): Promise<SlackUpdateReservation> => {
+      const { count } = await prisma.slackDispatchUpdate.updateMany({
+        where: {
+          id: updateId,
+          reservedAt: null,
+          slackMentionDispatch: {
+            is: {
+              ...key,
+              replyClaimToken: token,
+              ...(anyState ? {} : { trackingState: 'active' }),
+            },
           },
         },
-      },
-      data: { reservedAt: now },
-    });
-    if (count === 1) return 'reserved';
-    const row = await prisma.slackMentionDispatch.findUnique({
-      where: { teamId_appId_eventId: key },
-      select: { replyClaimToken: true, trackingState: true },
-    });
-    if (row === null || row.replyClaimToken !== token) return 'claim_lost';
-    if (!anyState && row.trackingState !== 'active') return 'stopped';
-    return 'already';
-  },
+        data: { reservedAt: now },
+      });
+      if (count === 1) return 'reserved';
+      const row = await prisma.slackMentionDispatch.findUnique({
+        where: { teamId_appId_eventId: key },
+        select: { replyClaimToken: true, trackingState: true },
+      });
+      if (row === null || row.replyClaimToken !== token) return 'claim_lost';
+      if (!anyState && row.trackingState !== 'active') return 'stopped';
+      return 'already';
+    }),
   restampUpdate: (key, token, updateId, now) =>
     updateWrite(
       key,
@@ -1063,9 +1113,8 @@ export const PRISMA_SLACK_REPLY_STORE: SlackReplyStore = {
       { reservedAt: { not: null }, postedAt: null },
       { reservedAt: now },
     ),
-  confirmUpdate: async (key, token, updateId, messageTs, now) => {
-    const { prisma } = await import('@/lib/prisma');
-    return prisma.$transaction(async (tx) => {
+  confirmUpdate: (key, token, updateId, messageTs, now) =>
+    replyWrite(key, async (tx): Promise<SlackReplyWrite> => {
       const { count } = await tx.slackDispatchUpdate.updateMany({
         where: {
           ...updateWhere(key, token, updateId),
@@ -1086,8 +1135,7 @@ export const PRISMA_SLACK_REPLY_STORE: SlackReplyStore = {
         where: { ...key, replyClaimToken: token },
       });
       return mine === 1 ? 'ok' : 'claim_lost';
-    });
-  },
+    }),
   clearUpdate: (key, token, updateId, reservedAt) =>
     updateWrite(
       key,
@@ -1098,9 +1146,8 @@ export const PRISMA_SLACK_REPLY_STORE: SlackReplyStore = {
     ),
   setUpdateKind: (key, token, updateId, kind, statusKind) =>
     updateWrite(key, token, updateId, {}, { kind, statusKind }),
-  markCardEdited: async (key, token, updateId, now) => {
-    const { prisma } = await import('@/lib/prisma');
-    return prisma.$transaction(async (tx) => {
+  markCardEdited: (key, token, updateId, now) =>
+    replyWrite(key, async (tx): Promise<SlackReplyWrite> => {
       const { count } = await tx.slackMentionDispatch.updateMany({
         where: { ...key, replyClaimToken: token },
         data: { trackingCardEditedAt: now },
@@ -1113,36 +1160,36 @@ export const PRISMA_SLACK_REPLY_STORE: SlackReplyStore = {
         });
       }
       return 'ok';
-    });
-  },
-  bumpUpdateAttempts: async (key, token, updateId) => {
-    const { prisma } = await import('@/lib/prisma');
-    const { count } = await prisma.slackDispatchUpdate.updateMany({
-      where: updateWhere(key, token, updateId),
-      data: { attempts: { increment: 1 } },
-    });
-    if (count !== 1) return 'claim_lost';
-    const update = await prisma.slackDispatchUpdate.findUnique({
-      where: { id: updateId },
-      select: { attempts: true },
-    });
-    return update === null ? 'claim_lost' : update.attempts;
-  },
-  finishUpdate: async (key, token, updateId, kind, now) => {
-    const { prisma } = await import('@/lib/prisma');
-    const { count } = await prisma.slackDispatchUpdate.updateMany({
-      where: { ...updateWhere(key, token, updateId), kind: null },
-      data: { kind, completedAt: now },
-    });
-    if (count === 1) return 'ok';
-    return updateWrite(
-      key,
-      token,
-      updateId,
-      { completedAt: null },
-      { completedAt: now },
-    );
-  },
+    }),
+  bumpUpdateAttempts: (key, token, updateId) =>
+    replyWrite(key, async (prisma): Promise<number | 'claim_lost'> => {
+      const { count } = await prisma.slackDispatchUpdate.updateMany({
+        where: updateWhere(key, token, updateId),
+        data: { attempts: { increment: 1 } },
+      });
+      if (count !== 1) return 'claim_lost';
+      const update = await prisma.slackDispatchUpdate.findUnique({
+        where: { id: updateId },
+        select: { attempts: true },
+      });
+      return update === null ? 'claim_lost' : update.attempts;
+    }),
+  finishUpdate: (key, token, updateId, kind, now) =>
+    replyWrite(key, async (prisma): Promise<SlackReplyWrite> => {
+      const { count } = await prisma.slackDispatchUpdate.updateMany({
+        where: { ...updateWhere(key, token, updateId), kind: null },
+        data: { kind, completedAt: now },
+      });
+      if (count === 1) return 'ok';
+      return updateWriteIn(
+        prisma,
+        key,
+        token,
+        updateId,
+        { completedAt: null },
+        { completedAt: now },
+      );
+    }),
   loadUpdates: async (dispatchId) => {
     const { prisma } = await import('@/lib/prisma');
     const rows = await prisma.slackDispatchUpdate.findMany({
@@ -1171,13 +1218,13 @@ export const PRISMA_SLACK_REPLY_STORE: SlackReplyStore = {
 };
 
 export const PRISMA_SLACK_TRACKING_WAKE_STORE: SlackTrackingWakeStore = {
-  requestWake: async (userId, chatId) => {
-    const { prisma } = await import('@/lib/prisma');
-    const { Prisma } = await import('../../../generated/client');
-    // An unconsumed request (no wake since it) means no run has started yet,
-    // and the run that starts will see the new state: nothing is lost, and
-    // writes stay bounded to one per waker tick.
-    await prisma.$executeRaw(Prisma.sql`
+  requestWake: (userId, chatId) =>
+    inSlackWrite(null, async (prisma) => {
+      // An unconsumed request (no wake since it) means no run has started yet,
+      // and the run that starts will see the new state: nothing is lost, and
+      // writes stay bounded to one per waker tick.
+      const woken = IdRowsSchema.parse(
+        await prisma.$queryRaw(Prisma.sql`
       UPDATE "slack_mention_dispatches"
          SET "tracking_wake_requested_at" = now()
        WHERE "user_id" = ${userId}
@@ -1189,13 +1236,19 @@ export const PRISMA_SLACK_TRACKING_WAKE_STORE: SlackTrackingWakeStore = {
            AND ("tracking_woken_at" IS NULL
                 OR "tracking_woken_at" < "tracking_wake_requested_at")
          )
-    `);
-  },
-  claimDueWakes: async (limit, backstopMs) => {
-    const { prisma } = await import('@/lib/prisma');
-    const { Prisma } = await import('../../../generated/client');
-    const rows = WakeRowsSchema.parse(
-      await prisma.$queryRaw(Prisma.sql`
+      RETURNING "id"
+    `),
+      );
+      await mirrorUpdatedDispatches(
+        prisma,
+        'slack',
+        woken.map((row) => row.id),
+      );
+    }),
+  claimDueWakes: (limit, backstopMs) =>
+    inSlackWrite(null, async (prisma) => {
+      const rows = WakeRowsSchema.parse(
+        await prisma.$queryRaw(Prisma.sql`
         UPDATE "slack_mention_dispatches"
            SET "tracking_woken_at" = now()
          WHERE "id" IN (
@@ -1218,20 +1271,28 @@ export const PRISMA_SLACK_TRACKING_WAKE_STORE: SlackTrackingWakeStore = {
          )
         RETURNING "id", "team_id", "app_id", "event_id", "tracking_woken_at"
       `),
-    );
-    return rows.map((row) => ({
-      id: row.id,
-      teamId: row.team_id,
-      appId: row.app_id,
-      eventId: row.event_id,
-      stamp: row.tracking_woken_at,
-    }));
-  },
-  clearWake: async (id, stamp) => {
-    const { prisma } = await import('@/lib/prisma');
-    await prisma.slackMentionDispatch.updateMany({
-      where: { id, trackingWokenAt: stamp },
-      data: { trackingWokenAt: null },
-    });
-  },
+      );
+      if (rows.length > 0) {
+        await mirrorUpdatedDispatches(
+          prisma,
+          'slack',
+          rows.map((row) => row.id),
+        );
+      }
+      return rows.map((row) => ({
+        id: row.id,
+        teamId: row.team_id,
+        appId: row.app_id,
+        eventId: row.event_id,
+        stamp: row.tracking_woken_at,
+      }));
+    }),
+  clearWake: (id, stamp) =>
+    inSlackWrite(null, async (prisma) => {
+      await prisma.slackMentionDispatch.updateMany({
+        where: { id, trackingWokenAt: stamp },
+        data: { trackingWokenAt: null },
+      });
+      await mirrorUpdatedDispatches(prisma, 'slack', [id]);
+    }),
 };

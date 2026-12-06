@@ -5,7 +5,6 @@ import type { SettingsPaymentOwner } from '@canopy/protocol/billing';
 import { CardBrandIcon } from '@canopy/ui-shared/icons';
 import { formatCardLabel, formatExpiry } from '@canopy/ui-shared/lib';
 import {
-  AI_CREDITS_LABEL,
   DelayedLoadingPlaceholder,
   ErrorBanner,
   SettingsMarkLabel,
@@ -308,7 +307,9 @@ function AiCreditsSection({
     <>
       {creditPoolSubscription}
       <SettingsRowsSection
-        title={AI_CREDITS_LABEL}
+        // The page is already named AI Credits, so the section names what it
+        // leads with, your balance, rather than repeating the page title.
+        title="Balance"
         dataTestId="billing-ai-credits"
       >
         {/* The balance leads the section on the page itself, like the

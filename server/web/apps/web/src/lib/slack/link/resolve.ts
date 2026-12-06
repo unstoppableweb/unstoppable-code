@@ -55,6 +55,8 @@ import {
   PRISMA_SLACK_BOT_INSTALL_STORE,
 } from '@/lib/slack/bot-installs';
 import { readSlackLinkConfig } from '@/lib/slack/config';
+import { loadActiveChannelSlackLink } from '../channel-tables/links';
+import type { SlackTableMode } from '../channel-tables/mode';
 import { SLACK_UNNAMED_COMPUTER } from './computer-name';
 import { SLACK_FIRST_PARTY_CLIENT_ID } from './first-party-client';
 
@@ -272,6 +274,21 @@ const PRISMA_RESOLVER_DEPS: SlackMentionResolverDeps = {
   loadActiveLink: loadActiveLinkFromPrisma,
   readPresence: readPresenceFromRelay,
 };
+
+const CHANNEL_RESOLVER_DEPS: SlackMentionResolverDeps = {
+  ...PRISMA_RESOLVER_DEPS,
+  loadActiveLink: loadActiveChannelSlackLink,
+};
+
+/**
+ * The resolver's reads for one job's table set (CAN-9008): the link it
+ * answers with carries that set's link id, which the job then writes.
+ */
+export function slackResolverDepsFor(
+  mode: SlackTableMode,
+): SlackMentionResolverDeps {
+  return mode === 'channel' ? CHANNEL_RESOLVER_DEPS : PRISMA_RESOLVER_DEPS;
+}
 
 function nonEmptySlackId(value: string | null): string | null {
   return value !== null && isSlackId(value) ? value : null;

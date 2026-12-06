@@ -31,6 +31,9 @@ export const CANOPY_HOST_EXECUTION_OPERATIONS: ReadonlySet<string> = new Set([
   'worker.git.branch.list',
   'worker.git.remote.get',
   'worker.git.worktree.health.get',
+  // CAN-6803: the fact reads run with the repository reads' environment.
+  'worker.git.mergeBase.get',
+  'worker.git.branch.publication.get',
   // CAN-4729: its change-set reads run with the repository reads' environment.
   'worker.git.diff.get',
   'worker.git.checkout',

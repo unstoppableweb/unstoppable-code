@@ -5202,3 +5202,35 @@ describe('direct checkout readiness', () => {
     ).toMatchObject({ ok: true, output: { taskId: stored.output.taskId } });
   });
 });
+
+// CAN-3798: projects:load gains an optional revisions map. This reader was
+// written before it, and decodes a reply that carries one as before.
+describe('a projects:load reply with revisions (CAN-3798)', () => {
+  const ref = { projectId: 'p', worktreeId: 'w' };
+  function readiness(reply: unknown) {
+    const transport: RemoteIpcTransport = {
+      invoke: async () => reply,
+      send: () => undefined,
+      on: () => () => undefined,
+    };
+    return createHostedHostOperations(transport).worktreeSetup(ref);
+  }
+  const revisions = { collection: 4, workspaces: { p: 2 } };
+
+  it.each([
+    ['a finished row', [{ uuid: 'w', displayName: 'otter' }], 'ready'],
+    [
+      'a pending row',
+      [{ uuid: 'w', displayName: 'otter', setupPhase: 'git-pending' }],
+      'pending',
+    ],
+    ['a missing row', [], 'missing'],
+  ])(
+    'a pre-change controller reads %s the same with and without revisions',
+    async (_label, worktrees, expected) => {
+      const listing = { items: [{ id: 'p', worktrees }] };
+      expect(await readiness(listing)).toBe(expected);
+      expect(await readiness({ ...listing, revisions })).toBe(expected);
+    },
+  );
+});

@@ -14,6 +14,7 @@ import {
   User,
 } from '@canopy/ui-shared/icons/AppIcons';
 import { CUSTOMIZE_LABEL } from '@canopy/protocol/ui-labels';
+import { AI_CREDITS_LABEL } from '@canopy/ui-shared';
 import {
   ACCOUNT_PUBLIC_PROFILE_PATH,
   accountSettingsNavKeyForRoute,
@@ -170,8 +171,9 @@ export const ACCOUNT_NAV_ITEMS: readonly AccountNavItem[] = [
   {
     key: 'billing',
     // Keeps its `billing` key and `/account/billing` route, so desktop, email
-    // and credit deep links keep working.
-    label: 'Billing',
+    // and credit deep links keep working. Named as every organization names
+    // its pool: the combined rail lists it under Personal.
+    label: AI_CREDITS_LABEL,
     description: 'Your AI Credits, payment methods and billing history.',
     href: '/account/billing',
     icon: CreditCard,

@@ -24,7 +24,14 @@ function isLoopbackHost(host: string): boolean {
   return LOOPBACK_HOSTNAMES.has(hostnameWithoutPort(host).toLowerCase());
 }
 
-function configuredBackendApiBase(): string | undefined {
+/**
+ * The configured `BACKEND_API_URL_PREFIX` (https, no credentials, query or
+ * fragment, trailing slashes removed), whatever `BACKEND_API_URL_PREFIX_ENABLED`
+ * says; `undefined` when unset or invalid. For callers that must address the
+ * gateway path while the switch is off, such as Discord's registered OAuth
+ * redirect; everything that follows the switch uses {@link resolveBackendApiBase}.
+ */
+export function configuredBackendApiBase(): string | undefined {
   const configured = process.env.BACKEND_API_URL_PREFIX?.trim();
   if (!configured) return undefined;
 

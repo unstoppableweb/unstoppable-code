@@ -23,15 +23,12 @@ import 'server-only';
 import { loggerFor } from '@/lib/logger';
 import { SLACK_DISPATCH_PUBLISH_TIMEOUT_MS } from './dispatch-publisher';
 import {
-  PRISMA_SLACK_SETUP_NOTICE_STORE,
-  type SlackSetupNoticeStore,
-} from './dispatch-store';
+  MODE_SLACK_EVENT_STORE,
+  MODE_SLACK_SETUP_NOTICE_PRUNE,
+} from './channel-tables/stores';
+import type { SlackSetupNoticeStore } from './dispatch-store';
 import { publishAndStamp, type PublishSlackDispatchJob } from './event-publish';
-import {
-  PRISMA_SLACK_EVENT_STORE,
-  type ClaimedSlackEvent,
-  type SlackEventStore,
-} from './event-store';
+import type { ClaimedSlackEvent, SlackEventStore } from './event-store';
 
 export const SLACK_EVENT_SWEEP_GRACE_MS = 30_000;
 export const SLACK_EVENT_SWEEP_LEASE_MS = 60_000;
@@ -65,8 +62,9 @@ const log = loggerFor('slack/event-sweep');
 
 function defaultDeps(): SlackEventSweepDeps {
   return {
-    store: PRISMA_SLACK_EVENT_STORE,
-    notices: PRISMA_SLACK_SETUP_NOTICE_STORE,
+    // Keyed and bulk calls, so the table set is read per call (CAN-9008).
+    store: MODE_SLACK_EVENT_STORE,
+    notices: MODE_SLACK_SETUP_NOTICE_PRUNE,
     publish: async (job) => {
       const { publishSlackDispatchJob } =
         await import('./dispatch-publisher-composition');

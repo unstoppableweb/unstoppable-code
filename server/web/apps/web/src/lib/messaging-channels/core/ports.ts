@@ -544,6 +544,11 @@ export interface NewChannelLinkAttempt {
   readonly realm: string | null;
   readonly agentRemoteIdentityId: number | null;
   readonly expiresAt: Date;
+  /**
+   * The exact OAuth `redirect_uri` the start sent, for flows whose token
+   * exchange must repeat it (Discord); absent for the others.
+   */
+  readonly redirectUri?: string | null;
 }
 
 export interface ChannelLinkAttempt extends NewChannelLinkAttempt {

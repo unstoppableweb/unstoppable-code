@@ -37,6 +37,8 @@ export interface ClaudeModsSkippedNoticeViewProps {
   /** `composer` says what the next message's launch will skip. */
   readonly placement?: 'transcript' | 'composer';
   readonly onDismiss?: () => void;
+  /** Text only: another computer's chat, whose Mods this one can't change. */
+  readonly readOnly?: boolean;
 }
 
 interface SkippedModRowProps {
@@ -236,9 +238,11 @@ function ClaudeModsSkippedNoticeViewComponent({
   onOpenDetails,
   placement,
   onDismiss,
+  readOnly = false,
 }: ClaudeModsSkippedNoticeViewProps): JSX.Element | null {
   const client = useOptionalCanopyClient();
-  const interactive = client?.capabilities.claudeModAdmission === true;
+  const interactive =
+    !readOnly && client?.capabilities.claudeModAdmission === true;
   const [allowedKeys, setAllowedKeys] = useState<ReadonlySet<string>>(
     () => new Set(),
   );

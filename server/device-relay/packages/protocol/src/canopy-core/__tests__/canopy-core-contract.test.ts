@@ -1,3 +1,4 @@
+import * as gitFacts from '../worker/git-facts';
 import {
   CORE_INTEGRATION_CREDENTIAL_INSTRUCTIONS,
   CoreIntegrationCredentialSetParamsSchema,
@@ -4574,5 +4575,74 @@ describe('worker.terminal.create names its root unless it wakes (CAN-6924)', () 
         expect(parses({ cwdRootId: 'root-1' })).toBe(true);
         expect(parses({ cwdRootId: 'root-1', wake: true })).toBe(true);
       }
+  });
+});
+
+describe('CAN-6803 bounded Git fact contracts', () => {
+  const scope = { workspaceId: 'workspace', worktreeId: 'worktree' };
+
+  it('addresses recorded reference repositories without a worktree or host path', () => {
+    const reference = { workspaceId: 'workspace', repoId: 'member' };
+    const schema = gitFacts.WorkerGitBranchPublicationGetParamsSchema;
+    expect(schema.safeParse({ scope: reference }).success).toBe(true);
+    expect(schema.safeParse({ scope }).success).toBe(true);
+    expect(
+      schema.safeParse({ scope: { ...reference, cwd: '/tmp/repo' } }).success,
+    ).toBe(false);
+  });
+
+  it('accepts bounded ref candidates and rejects revision expressions and options', () => {
+    const schema = gitFacts.WorkerGitMergeBaseGetParamsSchema;
+    for (const ref of [
+      'HEAD',
+      'main',
+      'origin/topic',
+      'refs/heads/topic',
+      'a'.repeat(40),
+      'b'.repeat(64),
+    ]) {
+      expect(schema.safeParse({ scope, candidates: [ref] }).success).toBe(true);
+    }
+    for (const ref of [
+      '-main',
+      'HEAD~1',
+      'HEAD..main',
+      'HEAD:path',
+      '@{u}',
+      'refs/heads/a.lock',
+      'a//b',
+      'a\n',
+    ]) {
+      expect(schema.safeParse({ scope, candidates: [ref] }).success).toBe(
+        false,
+      );
+    }
+    expect(schema.safeParse({ scope, candidates: [] }).success).toBe(false);
+    expect(
+      schema.safeParse({ scope, candidates: Array(65).fill('main') }).success,
+    ).toBe(false);
+    expect(
+      schema.safeParse({ scope, candidates: ['a'.repeat(257)] }).success,
+    ).toBe(false);
+    expect(
+      schema.safeParse({ scope, candidates: ['main'], cwd: '/tmp' }).success,
+    ).toBe(false);
+  });
+
+  it('defines exactly the two fact reads, separate from the reserved status contract', () => {
+    expect(
+      Object.keys(gitFacts.WORKER_GIT_FACT_QUERY_DEFINITIONS).sort(),
+    ).toEqual([
+      'worker.git.branch.publication.get',
+      'worker.git.mergeBase.get',
+    ]);
+    for (const definition of Object.values(
+      gitFacts.WORKER_GIT_FACT_QUERY_DEFINITIONS,
+    )) {
+      expect(definition).toMatchObject({
+        requiredGrants: ['worker.git.read'],
+        idempotency: 'inherent',
+      });
+    }
   });
 });

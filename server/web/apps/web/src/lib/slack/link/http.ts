@@ -42,7 +42,8 @@ import {
   type SlackLinkCallbackResult,
   type SlackLinkSession,
 } from './link-service';
-import { PRISMA_SLACK_LINK_STORE } from './link-store';
+import { slackLinkStoreFor } from '../channel-tables/links';
+import { readSlackTableMode } from '../channel-tables/mode';
 import { defaultSlackOidcDeps } from './oidc';
 import {
   SLACK_LINK_CALLBACK_ROUTE_SUFFIX,
@@ -84,7 +85,7 @@ function linkIdentityFor(brand: string): OAuthServerIdentity | null {
 }
 
 /** Runs the start service with the production deps. */
-export function startSlackLinkForRequest(
+export async function startSlackLinkForRequest(
   request: Request,
   input: {
     readonly user: CurrentAccountUser;
@@ -105,7 +106,8 @@ export function startSlackLinkForRequest(
       brand: resolveBrandForCurrentHeaders(request.headers)?.id ?? null,
     },
     {
-      store: PRISMA_SLACK_LINK_STORE,
+      // One table set per request (CAN-9008).
+      store: slackLinkStoreFor(await readSlackTableMode()),
       config: readSlackLinkConfig,
       gateEnabled: () => isSlackMentionsEnabledFor(input.user),
       brandLinkable: (brand) => linkIdentityFor(brand) !== null,
@@ -171,7 +173,7 @@ export function readSlackLinkStateCookie(request: Request): string | null {
 }
 
 /** Runs the callback service with the production deps. */
-export function completeSlackLinkForRequest(
+export async function completeSlackLinkForRequest(
   request: Request,
   input: {
     readonly user: CurrentAccountUser | null;
@@ -186,7 +188,9 @@ export function completeSlackLinkForRequest(
       session: input.session,
     },
     {
-      store: PRISMA_SLACK_LINK_STORE,
+      // One table set per request (CAN-9008): the attempt it finds is the
+      // one it consumes, by that set's id.
+      store: slackLinkStoreFor(await readSlackTableMode()),
       oidc: defaultSlackOidcDeps(),
       config: readSlackLinkConfig,
       gateEnabled: async () =>

@@ -1,10 +1,58 @@
 import type { RemoteControlChatMessage } from '@canopy/protocol/remote-control/shell';
 import { parseCanopyProxyError } from '@canopy/protocol/llm-gateway';
 import { runtimeChatEventToRemoteControlMessage } from '../runtime-chat-projection';
+import {
+  applyClaudeTranscriptEvent,
+  createEmptyTranscriptReducerState,
+} from '../../lib/transcript-parser';
+import { persistedMessageToRemoteControlMessage } from '../persisted-chat-projection';
 
 // These are provider envelopes on the existing chat:event wire. A missing item
 // must not erase the failure from the paired Portal transcript.
 describe('Portal routed provider failure wire contract', () => {
+  it('keeps a Google verification action across live delivery and private history', () => {
+    const url = 'https://accounts.google.com/v3/signin/continue?plt=fixture';
+    const event = {
+      type: 'error',
+      error: 'Verify your Google account, then try again.',
+      message_id: 'challenge',
+      canopy_antigravity_verification: { url },
+    };
+    const routing = { scope: 'worktree', chatId: 'chat-1' } as const;
+    const live = runtimeChatEventToRemoteControlMessage({
+      ...routing,
+      data: event,
+      fallbackMessageId: 'fallback',
+    });
+    const [message] = applyClaudeTranscriptEvent(
+      createEmptyTranscriptReducerState(),
+      event,
+      {
+        childToolLiveness: { kind: 'unknown' },
+        now: 100,
+        createMessageId: () => 'fallback',
+      },
+    ).messages;
+    if (!message) throw new Error('Expected a persisted verification error');
+    const history = persistedMessageToRemoteControlMessage(
+      { ...routing, message },
+      { includeAntigravityVerification: true },
+    );
+    expect(history.messageId).toBe(live?.messageId);
+    expect(live?.parts).toEqual([
+      {
+        kind: 'text',
+        data: { text: event.error, antigravityVerification: { url } },
+      },
+    ]);
+    expect(history.parts).toEqual(live?.parts);
+    const published = persistedMessageToRemoteControlMessage({
+      ...routing,
+      message,
+    });
+    expect(published.text).toContain(event.error);
+    expect(JSON.stringify(published)).not.toContain(url);
+  });
   it.each(['credentials_unavailable', 'upstream_unavailable'])(
     'publishes %s once per execution across error and terminal frames',
     (code) => {

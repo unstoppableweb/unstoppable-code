@@ -1,7 +1,10 @@
 import { isPlanFileWrite } from '@canopy/protocol/plan-tool-input';
 import { isClaudeAiCreditsFallbackErrorCode } from '@canopy/protocol/llm-gateway';
 import { isCodexAccountModelAccessFailure } from '@canopy/protocol/auth-recovery';
-import { readSessionResumeFailure } from '@canopy/protocol/session-recovery';
+import {
+  readAntigravityVerification,
+  readSessionResumeFailure,
+} from '@canopy/protocol/session-recovery';
 import type {
   RemoteControlChatMessage,
   RemoteControlChatPart,
@@ -495,7 +498,11 @@ function readFailurePartHeadline(
   if (part.kind !== 'text' || !isRecord(part.data)) return undefined;
   const { text, providerErrorDetails, sessionResumeFailure } = part.data;
   if (typeof text !== 'string') return undefined;
-  if (typeof providerErrorDetails === 'string') return text.trim() || undefined;
+  if (
+    typeof providerErrorDetails === 'string' ||
+    readAntigravityVerification(part.data.antigravityVerification)
+  )
+    return text.trim() || undefined;
   if (readSessionResumeFailure(sessionResumeFailure))
     return text.replace(/^Error: /, '').trim() || undefined;
   return undefined;

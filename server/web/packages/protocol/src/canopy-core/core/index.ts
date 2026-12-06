@@ -55,6 +55,7 @@ export * from './chat/locate';
 export * from './chat/directory';
 export * from './chat/conversation-page';
 export * from './chat/transfer';
+export * from './chat/input-delivery-action';
 export * from './ledger';
 export * from './cost';
 export * from './bots';

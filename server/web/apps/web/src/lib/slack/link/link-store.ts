@@ -27,6 +27,10 @@ import {
 } from './first-party-client';
 import { redeemSlackConnectIntent } from './intents';
 import { unlinkSlackLinkInTx } from './unlink';
+import {
+  mirrorLinks,
+  mirrorUserLinkAttempts,
+} from '../channel-tables/mirror-sql';
 
 /** One of the account's computers, as Connect Slack needs it. */
 export interface SlackLinkComputer {
@@ -139,25 +143,84 @@ const LOCK_CLASS_ACCOUNT_TEAM = 760_602;
 /** Shared by every transaction over the link and connection rows. */
 export const LINK_TRANSACTION = { maxWait: 5_000, timeout: 15_000 } as const;
 
+/**
+ * The link transaction's two advisory locks, shared by both table sets
+ * (CAN-9008), so link commits serialize however the table flag reads.
+ */
+export async function lockSlackUserKey(
+  tx: OAuthDb,
+  appId: string,
+  userTeamId: string,
+  slackUserId: string,
+): Promise<void> {
+  const key = `${appId}:${userTeamId}:${slackUserId}`;
+  await tx.$executeRaw(
+    Prisma.sql`SELECT pg_advisory_xact_lock(${LOCK_CLASS_SLACK_USER}::int4, hashtext(${key}))`,
+  );
+}
+
+export async function lockSlackAccountTeamKey(
+  tx: OAuthDb,
+  userId: number,
+  installTeamId: string,
+): Promise<void> {
+  const key = `${userId}:${installTeamId}`;
+  await tx.$executeRaw(
+    Prisma.sql`SELECT pg_advisory_xact_lock(${LOCK_CLASS_ACCOUNT_TEAM}::int4, hashtext(${key}))`,
+  );
+}
+
+/** The `canopy:slack` client row, read inside a link transaction. */
+export function readSlackFirstPartyClient(
+  tx: OAuthDb,
+): Promise<{ readonly id: number; readonly isEnabled: boolean } | null> {
+  return tx.oAuthClient.findUnique({
+    where: { clientId: SLACK_FIRST_PARTY_CLIENT_ID },
+    select: { id: true, isEnabled: true },
+  });
+}
+
+/** The "Slack" connection a link commit creates, in either table set. */
+export async function createSlackLinkConnection(
+  tx: OAuthDb,
+  oauthClientId: number,
+  commit: SlackLinkCommitInput,
+): Promise<
+  | { readonly ok: true; readonly id: number; readonly externalId: string }
+  | { readonly ok: false; readonly error: string }
+> {
+  const created = await createAgentConnection(tx, {
+    userId: commit.userId,
+    oauthClientId,
+    brand: commit.connection.brand,
+    server: 'tasks',
+    resourceUrl: commit.connection.resourceUrl,
+    issuerUrl: commit.connection.issuerUrl,
+    clientName: 'Slack',
+    label: null,
+    verified: true,
+    redirectUri: commit.connection.redirectUri,
+    metadataDocumentHost: null,
+    policy: commit.connection.policy,
+    catalog: commit.connection.catalog,
+    audit: {
+      userExternalId: commit.userExternalId,
+      clientId: SLACK_FIRST_PARTY_CLIENT_ID,
+    },
+    now: commit.now,
+  });
+  return created.ok
+    ? { ok: true, id: created.value.id, externalId: created.value.externalId }
+    : { ok: false, error: created.error };
+}
+
 function prismaLinkTx(tx: OAuthDb): SlackLinkTx {
   return {
-    lockSlackUser: async (appId, userTeamId, slackUserId) => {
-      const key = `${appId}:${userTeamId}:${slackUserId}`;
-      await tx.$executeRaw(
-        Prisma.sql`SELECT pg_advisory_xact_lock(${LOCK_CLASS_SLACK_USER}::int4, hashtext(${key}))`,
-      );
-    },
-    lockAccountTeam: async (userId, installTeamId) => {
-      const key = `${userId}:${installTeamId}`;
-      await tx.$executeRaw(
-        Prisma.sql`SELECT pg_advisory_xact_lock(${LOCK_CLASS_ACCOUNT_TEAM}::int4, hashtext(${key}))`,
-      );
-    },
-    readFirstPartyClient: () =>
-      tx.oAuthClient.findUnique({
-        where: { clientId: SLACK_FIRST_PARTY_CLIENT_ID },
-        select: { id: true, isEnabled: true },
-      }),
+    lockSlackUser: (appId, userTeamId, slackUserId) =>
+      lockSlackUserKey(tx, appId, userTeamId, slackUserId),
+    lockAccountTeam: (userId, installTeamId) =>
+      lockSlackAccountTeamKey(tx, userId, installTeamId),
+    readFirstPartyClient: () => readSlackFirstPartyClient(tx),
     findActiveLinks: (keys) =>
       tx.slackAccountLink.findMany({
         where: {
@@ -177,37 +240,10 @@ function prismaLinkTx(tx: OAuthDb): SlackLinkTx {
     supersede: async (linkId, now) => {
       await unlinkSlackLinkInTx(tx, { linkId, reason: 'superseded', now });
     },
-    createConnection: async ({ oauthClientId, commit }) => {
-      const created = await createAgentConnection(tx, {
-        userId: commit.userId,
-        oauthClientId,
-        brand: commit.connection.brand,
-        server: 'tasks',
-        resourceUrl: commit.connection.resourceUrl,
-        issuerUrl: commit.connection.issuerUrl,
-        clientName: 'Slack',
-        label: null,
-        verified: true,
-        redirectUri: commit.connection.redirectUri,
-        metadataDocumentHost: null,
-        policy: commit.connection.policy,
-        catalog: commit.connection.catalog,
-        audit: {
-          userExternalId: commit.userExternalId,
-          clientId: SLACK_FIRST_PARTY_CLIENT_ID,
-        },
-        now: commit.now,
-      });
-      return created.ok
-        ? {
-            ok: true,
-            id: created.value.id,
-            externalId: created.value.externalId,
-          }
-        : { ok: false, error: created.error };
-    },
-    createLink: ({ agentConnectionId, commit }) =>
-      tx.slackAccountLink.create({
+    createConnection: ({ oauthClientId, commit }) =>
+      createSlackLinkConnection(tx, oauthClientId, commit),
+    createLink: async ({ agentConnectionId, commit }) => {
+      const link = await tx.slackAccountLink.create({
         data: {
           userId: commit.userId,
           slackInstallTeamId: commit.installTeamId,
@@ -221,7 +257,15 @@ function prismaLinkTx(tx: OAuthDb): SlackLinkTx {
           linkedAt: commit.now,
         },
         select: { externalId: true },
-      }),
+      });
+      // The link's copy on the channel tables (CAN-9008).
+      await mirrorLinks(
+        tx,
+        'slack',
+        Prisma.sql`s."external_id" = ${link.externalId}::uuid`,
+      );
+      return link;
+    },
   };
 }
 
@@ -235,14 +279,31 @@ export const PRISMA_SLACK_LINK_STORE: SlackLinkStore = {
     createSlackLinkAttempt(await loadPrisma(), attempt, now),
   findAttempt: async (stateHash) =>
     findSlackLinkAttempt(await loadPrisma(), stateHash),
-  consumeAttempt: async (id, now) =>
-    consumeSlackLinkAttempt(await loadPrisma(), id, now),
+  consumeAttempt: async (id, now) => {
+    const prisma = await loadPrisma();
+    return prisma.$transaction(async (tx) => {
+      const consumed = await consumeSlackLinkAttempt(tx, id, now);
+      const attempt = await tx.slackLinkAttempt.findUnique({
+        where: { id },
+        select: { userId: true },
+      });
+      if (attempt !== null) {
+        await mirrorUserLinkAttempts(tx, 'slack', attempt.userId);
+      }
+      return consumed;
+    }, LINK_TRANSACTION);
+  },
   redeemIntent: async (userId, intent, now) => {
-    const redeemed = await redeemSlackConnectIntent(await loadPrisma(), {
-      userId,
-      intent,
-      now,
-    });
+    const prisma = await loadPrisma();
+    const redeemed = await prisma.$transaction(async (tx) => {
+      const result = await redeemSlackConnectIntent(tx, {
+        userId,
+        intent,
+        now,
+      });
+      await mirrorUserLinkAttempts(tx, 'slack', userId);
+      return result;
+    }, LINK_TRANSACTION);
     return redeemed.ok
       ? { ok: true, agentRemoteIdentityId: redeemed.agentRemoteIdentityId }
       : { ok: false };

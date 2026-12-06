@@ -15,6 +15,18 @@
 
 import 'server-only';
 import { z } from 'zod';
+import { Prisma } from '../../../generated/client';
+import { slackEventFilter } from './channel-tables/filters';
+import {
+  deleteMirroredNoticesGone,
+  mirrorDispatches,
+  mirrorNotice,
+} from './channel-tables/mirror-sql';
+import {
+  inSlackWrite,
+  slackEventLock,
+  slackNoticeLock,
+} from './channel-tables/mode';
 import type { SlackEventKey } from './event-store';
 
 /** Which kind of Slack message a mapping row sent (CAN-7832, CAN-8124). */
@@ -143,7 +155,7 @@ const MAPPING_SELECT = {
   source: true,
 } as const;
 
-function deliveryOf(value: string | null): 'accepted' | 'queued' | null {
+export function deliveryOf(value: string | null): 'accepted' | 'queued' | null {
   return value === 'accepted' || value === 'queued' ? value : null;
 }
 
@@ -162,11 +174,22 @@ export const PRISMA_SLACK_DISPATCH_STORE: SlackDispatchStore = {
           source: slackDispatchSourceOf(row.source),
         };
   },
-  insertMapping: async (key, claimToken, insert) => {
-    const { prisma } = await import('@/lib/prisma');
-    const { Prisma } = await import('../../../generated/client');
-    // No conflict target: the event, triple and message indexes all count.
-    const inserted = await prisma.$executeRaw(Prisma.sql`
+  insertMapping: (key, claimToken, insert) =>
+    inSlackWrite(slackEventLock(key), async (prisma) => {
+      const result = await insertMappingIn(prisma, key, claimToken, insert);
+      await mirrorDispatches(prisma, 'slack', slackEventFilter(key));
+      return result;
+    }),
+};
+
+async function insertMappingIn(
+  prisma: Prisma.TransactionClient,
+  key: SlackEventKey,
+  claimToken: string,
+  insert: SlackMentionDispatchInsert,
+): Promise<SlackMappingInsertResult> {
+  // No conflict target: the event, triple and message indexes all count.
+  const inserted = await prisma.$executeRaw(Prisma.sql`
       INSERT INTO "slack_mention_dispatches" (
         "slack_event_id", "team_id", "app_id", "event_id", "channel_id",
         "thread_ts", "message_ts", "sender_user_id", "user_id",
@@ -188,19 +211,18 @@ export const PRISMA_SLACK_DISPATCH_STORE: SlackDispatchStore = {
          AND e."dispatch_claim_token" = ${claimToken}::uuid
       ON CONFLICT DO NOTHING
     `);
-    if (inserted === 1) return 'inserted';
-    const existing = await prisma.slackMentionDispatch.findUnique({
-      where: { teamId_appId_eventId: key },
-      select: { id: true },
-    });
-    if (existing !== null) return 'recorded';
-    const sameMessage = await prisma.slackMentionDispatch.findUnique({
-      where: { userMessageId: insert.userMessageId },
-      select: { id: true },
-    });
-    return sameMessage !== null ? 'duplicate_message' : 'claim_lost';
-  },
-};
+  if (inserted === 1) return 'inserted';
+  const existing = await prisma.slackMentionDispatch.findUnique({
+    where: { teamId_appId_eventId: key },
+    select: { id: true },
+  });
+  if (existing !== null) return 'recorded';
+  const sameMessage = await prisma.slackMentionDispatch.findUnique({
+    where: { userMessageId: insert.userMessageId },
+    select: { id: true },
+  });
+  return sameMessage !== null ? 'duplicate_message' : 'claim_lost';
+}
 
 const ReservationRowsSchema = z.array(
   z.object({
@@ -210,12 +232,47 @@ const ReservationRowsSchema = z.array(
 );
 
 export const PRISMA_SLACK_SETUP_NOTICE_STORE: SlackSetupNoticeStore = {
-  reserve: async (key, reason, now) => {
-    const { prisma } = await import('@/lib/prisma');
-    const { Prisma } = await import('../../../generated/client');
-    const cutoff = new Date(now.getTime() - SLACK_SETUP_NOTICE_WINDOW_MS);
-    const rows = ReservationRowsSchema.parse(
-      await prisma.$queryRaw(Prisma.sql`
+  reserve: (key, reason, now) =>
+    inSlackWrite(slackNoticeLock(key), async (prisma) => {
+      const reservation = await reserveNoticeIn(prisma, key, reason, now);
+      await mirrorNotice(prisma, 'slack', key);
+      return reservation;
+    }),
+  revert: (key, sentAt, previous) =>
+    inSlackWrite(slackNoticeLock(key), async (prisma) => {
+      const where = { ...key, lastSentAt: sentAt };
+      if (previous === null) {
+        await prisma.slackSetupNotice.deleteMany({ where });
+      } else {
+        await prisma.slackSetupNotice.updateMany({
+          where,
+          data: { lastSentAt: previous.sentAt, lastReason: previous.reason },
+        });
+      }
+      await mirrorNotice(prisma, 'slack', key);
+    }),
+  prune: (before, limit) =>
+    inSlackWrite(null, async (prisma) => {
+      const { count } = await prisma.slackSetupNotice.deleteMany({
+        where: { lastSentAt: { lt: before } },
+        limit,
+      });
+      if (count > 0) {
+        await deleteMirroredNoticesGone(prisma, 'slack', before, limit);
+      }
+      return count;
+    }),
+};
+
+async function reserveNoticeIn(
+  prisma: Prisma.TransactionClient,
+  key: SlackSetupNoticeKey,
+  reason: string,
+  now: Date,
+): Promise<SlackSetupNoticeReservation> {
+  const cutoff = new Date(now.getTime() - SLACK_SETUP_NOTICE_WINDOW_MS);
+  const rows = ReservationRowsSchema.parse(
+    await prisma.$queryRaw(Prisma.sql`
         WITH prev AS (
           SELECT "last_sent_at", "last_reason" FROM "slack_setup_notices"
            WHERE "team_id" = ${key.teamId}
@@ -236,35 +293,14 @@ export const PRISMA_SLACK_SETUP_NOTICE_STORE: SlackSetupNoticeStore = {
         RETURNING (SELECT "last_sent_at" FROM prev) AS "previous_sent_at",
                   (SELECT "last_reason" FROM prev) AS "previous_reason"
       `),
-    );
-    const row = rows[0];
-    if (row === undefined) return { reserved: false };
-    return {
-      reserved: true,
-      previous:
-        row.previous_sent_at !== null && row.previous_reason !== null
-          ? { sentAt: row.previous_sent_at, reason: row.previous_reason }
-          : null,
-    };
-  },
-  revert: async (key, sentAt, previous) => {
-    const { prisma } = await import('@/lib/prisma');
-    const where = { ...key, lastSentAt: sentAt };
-    if (previous === null) {
-      await prisma.slackSetupNotice.deleteMany({ where });
-      return;
-    }
-    await prisma.slackSetupNotice.updateMany({
-      where,
-      data: { lastSentAt: previous.sentAt, lastReason: previous.reason },
-    });
-  },
-  prune: async (before, limit) => {
-    const { prisma } = await import('@/lib/prisma');
-    const { count } = await prisma.slackSetupNotice.deleteMany({
-      where: { lastSentAt: { lt: before } },
-      limit,
-    });
-    return count;
-  },
-};
+  );
+  const row = rows[0];
+  if (row === undefined) return { reserved: false };
+  return {
+    reserved: true,
+    previous:
+      row.previous_sent_at !== null && row.previous_reason !== null
+        ? { sentAt: row.previous_sent_at, reason: row.previous_reason }
+        : null,
+  };
+}

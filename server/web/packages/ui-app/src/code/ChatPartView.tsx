@@ -1,5 +1,6 @@
 'use client';
 import { CodeBlock } from '@canopy/ui-shared/primitives/CodeBlock';
+import { readAntigravityVerification } from '@canopy/protocol/session-recovery';
 import { isClaudeAiCreditsFallbackErrorCode } from '@canopy/protocol/llm-gateway';
 import {
   readCodexAccountModelAccessFailure,
@@ -32,6 +33,7 @@ import {
 import type { TranscriptContentField } from '@canopy/protocol/canopy-core/core';
 import {
   agentSecretToolRowLabel,
+  AntigravityVerificationNotice,
   Markdown,
   ErrorBanner,
   ClaudeAiCreditsFallbackErrorNotice,
@@ -1090,6 +1092,12 @@ function ChatPartContent({
     }
 
     case 'text': {
+      const verification = readAntigravityVerification(
+        data.antigravityVerification,
+      );
+      if (verification) {
+        return <AntigravityVerificationNotice verification={verification} />;
+      }
       if (typeof data.providerErrorDetails === 'string') {
         return (
           <div data-chat-notice>

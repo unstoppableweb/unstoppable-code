@@ -25,6 +25,9 @@
 
 import 'server-only';
 import { z } from 'zod';
+import { Prisma } from '../../../generated/client';
+import { mirrorUpdatedDispatches } from './channel-tables/mirror-sql';
+import { inSlackWrite } from './channel-tables/mode';
 
 /** How long after the bot's last reply a follow-up is still answered. */
 export const SLACK_FOLLOW_UP_WINDOW_MS = 30 * 60_000;
@@ -121,6 +124,8 @@ export function slackReactionTsBound(eventTime: Date): string {
   return String(Math.floor(eventTime.getTime() / 1000) + 1);
 }
 
+const IdRowsSchema = z.array(z.object({ id: z.bigint() }));
+
 const WindowRowsSchema = z.array(
   z.object({ open: z.boolean().nullable(), anchor: z.date().nullable() }),
 );
@@ -128,7 +133,6 @@ const WindowRowsSchema = z.array(
 export const PRISMA_SLACK_FOLLOW_UP_STORE: SlackFollowUpStore = {
   isEligible: async (key, message) => {
     const { prisma } = await import('@/lib/prisma');
-    const { Prisma } = await import('../../../generated/client');
     // Served by the (team, channel, thread, sender) index. `message_ts` is a
     // validated Slack ts, so the numeric cast orders rows as Slack did.
     const rows = WindowRowsSchema.parse(
@@ -164,10 +168,10 @@ export const PRISMA_SLACK_FOLLOW_UP_STORE: SlackFollowUpStore = {
     const row = rows[0];
     return row !== undefined && isSlackFollowUpEligible(row, message.eventTime);
   },
-  stopConversation: async (key, beforeMessageTs, now) => {
-    const { prisma } = await import('@/lib/prisma');
-    const { Prisma } = await import('../../../generated/client');
-    await prisma.$executeRaw(Prisma.sql`
+  stopConversation: (key, beforeMessageTs, now) =>
+    inSlackWrite(null, async (prisma) => {
+      const stopped = IdRowsSchema.parse(
+        await prisma.$queryRaw(Prisma.sql`
       UPDATE "slack_mention_dispatches"
          SET "follow_ups_stopped_at" = COALESCE("follow_ups_stopped_at", ${now}),
              "updated_at" = now()
@@ -183,11 +187,16 @@ export const PRISMA_SLACK_FOLLOW_UP_STORE: SlackFollowUpStore = {
           ORDER BY "message_ts"::numeric DESC
           LIMIT 1
        )
-    `);
-  },
+      RETURNING "id"
+    `),
+      );
+      await mirrorUpdatedDispatches(
+        prisma,
+        'slack',
+        stopped.map((row) => row.id),
+      );
+    }),
   stopByReaction: async (input) => {
-    const { prisma } = await import('@/lib/prisma');
-    const { Prisma } = await import('../../../generated/client');
     const bound = slackReactionTsBound(input.eventTime);
     // The reacted row is found through the (team, channel, final ts) or
     // (team, channel, result ts) index, or an update post's ts index: a ✋ on
@@ -206,8 +215,9 @@ export const PRISMA_SLACK_FOLLOW_UP_STORE: SlackFollowUpStore = {
     `;
     // Two statements, one transaction: the stopped mention row may also be
     // the tracked row, and one statement can't update a row twice.
-    await prisma.$transaction([
-      prisma.$executeRaw(Prisma.sql`
+    await inSlackWrite(null, async (prisma) => {
+      const stopped = IdRowsSchema.parse(
+        await prisma.$queryRaw(Prisma.sql`
         UPDATE "slack_mention_dispatches"
            SET "follow_ups_stopped_at" = COALESCE("follow_ups_stopped_at", ${input.now}),
                "updated_at" = now()
@@ -226,10 +236,13 @@ export const PRISMA_SLACK_FOLLOW_UP_STORE: SlackFollowUpStore = {
             ORDER BY m."message_ts"::numeric DESC
             LIMIT 1
          )
+        RETURNING "id"
       `),
+      );
       // Work tracking stops only on a ✋ at a row still open; a ✋ on a
       // completed row's post changes nothing here. The waker delivers it.
-      prisma.$executeRaw(Prisma.sql`
+      const tracked = IdRowsSchema.parse(
+        await prisma.$queryRaw(Prisma.sql`
         UPDATE "slack_mention_dispatches" t
            SET "tracking_state" = 'stopped',
                "tracking_wake_requested_at" = now(),
@@ -249,7 +262,14 @@ export const PRISMA_SLACK_FOLLOW_UP_STORE: SlackFollowUpStore = {
            AND t."sender_user_id" = c."sender_user_id"
            AND t."tracking_state" = 'active'
            AND t."reply_completed_at" IS NULL
+        RETURNING t."id"
       `),
-    ]);
+      );
+      // The rows it stopped, which it holds (CAN-9008).
+      await mirrorUpdatedDispatches(prisma, 'slack', [
+        ...stopped.map((row) => row.id),
+        ...tracked.map((row) => row.id),
+      ]);
+    });
   },
 };

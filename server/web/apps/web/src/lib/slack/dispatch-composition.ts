@@ -26,20 +26,17 @@ import {
   type SlackDispatchDeps,
 } from './dispatch';
 import type { SlackDispatchJob } from './dispatch-publisher';
-import { PRISMA_SLACK_FOLLOW_UP_STORE } from './follow-up-store';
 import {
   createPrismaSlackRepliesBudget,
   createSlackRepliesNoteBinding,
 } from './replies-budget';
+import { readSlackTableMode, type SlackTableMode } from './channel-tables/mode';
+import { slackDispatchStoresFor } from './channel-tables/stores';
+import { decryptSlackEventText } from './event-store';
 import {
-  PRISMA_SLACK_DISPATCH_STORE,
-  PRISMA_SLACK_SETUP_NOTICE_STORE,
-} from './dispatch-store';
-import {
-  decryptSlackEventText,
-  PRISMA_SLACK_DISPATCH_EVENT_STORE,
-} from './event-store';
-import { resolveSlackMentionTarget } from './link/resolve';
+  resolveSlackMentionTarget,
+  slackResolverDepsFor,
+} from './link/resolve';
 import {
   closeSlackReplyPublisher,
   publishSlackReplyJob,
@@ -101,12 +98,12 @@ export function createSlackDispatchConsumer(
   const repliesNotes = createSlackRepliesNoteBinding(
     createPrismaSlackRepliesBudget(),
   );
-  const deps: SlackDispatchDeps = {
-    events: PRISMA_SLACK_DISPATCH_EVENT_STORE,
-    dispatches: PRISMA_SLACK_DISPATCH_STORE,
-    notices: PRISMA_SLACK_SETUP_NOTICE_STORE,
-    followUps: PRISMA_SLACK_FOLLOW_UP_STORE,
-    resolve: (input) => resolveSlackMentionTarget(input),
+  // One table set per job (CAN-9008): the resolver's link id is the one the
+  // job's mapping row records.
+  const depsFor = (mode: SlackTableMode): SlackDispatchDeps => ({
+    ...slackDispatchStoresFor(mode),
+    resolve: (input) =>
+      resolveSlackMentionTarget(input, { deps: slackResolverDepsFor(mode) }),
     markConnectionUsed: (connectionId) => touchConnectionLastUsed(connectionId),
     openSession: (input) =>
       openSlackOrchestratorSession(input, {
@@ -139,9 +136,11 @@ export function createSlackDispatchConsumer(
     now: () => new Date(),
     sleep: abortableSleep,
     newToken: randomUUID,
-  };
+  });
+  const deps = { slack: depsFor('slack'), channel: depsFor('channel') };
   return {
-    handle: (job, context) => handleSlackDispatchJob(job, context, deps),
+    handle: async (job, context) =>
+      handleSlackDispatchJob(job, context, deps[await readSlackTableMode()]),
     closePublisher: closeSlackReplyPublisher,
   };
 }

@@ -228,6 +228,32 @@ export const APP_ERROR_CATALOG = {
     summary: 'Authentication required',
     status: 401,
   },
+  // A delivery row changed since the revision an action named (CAN-8921):
+  // the one refusal that moves a controller's editor base. Its copy is the
+  // host's own text, so it reads the same over Remote Control.
+  'external.message_changed': {
+    kind: 'external',
+    recovery: 'start_over',
+    copy: {
+      title: 'The message changed.',
+      description: 'Review its current status before trying again.',
+    },
+    summary: 'Delivery row changed since the action began',
+    status: 409,
+  },
+  // A delivery row another action is changing right now (CAN-8921). Unlike
+  // `external.state_changed`, the row may not have changed, so an editor
+  // keeps its base.
+  'external.message_action_in_progress': {
+    kind: 'external',
+    recovery: 'try_again',
+    copy: {
+      title: 'Another change to this message is in progress.',
+      description: 'Try again in a moment.',
+    },
+    summary: 'Message action refused while another runs',
+    status: 409,
+  },
   'external.state_changed': {
     kind: 'external',
     recovery: 'start_over',
@@ -236,6 +262,17 @@ export const APP_ERROR_CATALOG = {
       description: 'Refresh and start this step again.',
     },
     summary: 'State changed',
+    status: 409,
+  },
+  'external.worktree_branch_changed': {
+    kind: 'external',
+    recovery: 'start_over',
+    copy: {
+      title: "Couldn't remove this worktree.",
+      description:
+        'Its branch changed after you confirmed. Check the branch, then confirm again.',
+    },
+    summary: 'Worktree branch changed',
     status: 409,
   },
   'external.worktree_recovery_required': {
@@ -446,9 +483,12 @@ const REMOTE_DISPLAY_APP_ERROR_CODES: ReadonlySet<string> =
     // About the shared state or service; Start over or Try again reruns the
     // remote call. No `retryAt` crosses, so rate limiting shows no countdown.
     'external.state_changed',
+    'external.message_action_in_progress',
+    'external.message_changed',
     'external.service_unavailable',
     'external.rate_limited',
     // About the paired computer's worktree or chat files shown here.
+    'external.worktree_branch_changed',
     'external.worktree_recovery_required',
     'external.worktree_recovery_retryable',
     'external.worktree_recovery_cleanup',

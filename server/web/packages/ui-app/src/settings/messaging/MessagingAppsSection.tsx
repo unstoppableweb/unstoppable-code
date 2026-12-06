@@ -1,8 +1,11 @@
 'use client';
 
-import { Fragment, type JSX, type ReactNode } from 'react';
+import { Fragment, useId, type JSX, type ReactNode } from 'react';
 import {
   Button,
+  Count,
+  Dot,
+  Heading,
   SettingsRowsGroup,
   SettingsRowsRow,
   SettingsRowsSection,
@@ -10,10 +13,13 @@ import {
 import { DESKTOP_DOWNLOAD_PATH } from '../../external-agents/paths';
 import { useSettingsBrand, useSettingsHost } from '../host';
 import {
+  MESSAGING_APPS_TITLE,
+  MESSAGING_AVAILABLE_LIST_TITLE,
+  MESSAGING_CONNECTED_LIST_TITLE,
   MESSAGING_NO_COMPUTER_TITLE,
-  messagingAppsListTitle,
   messagingNoComputerText,
 } from './messaging-apps-copy';
+import { MessagingAppListContext } from './messaging-app-list';
 
 /** One row of the section, and the list it belongs in. */
 export interface MessagingAppEntry {
@@ -73,13 +79,58 @@ function NoComputerRow(): JSX.Element {
 }
 
 /**
- * Settings → Connections → Messaging apps (CAN-9004): every offered
- * channel's rows in two lists, Connected then Not connected (forms.md). A
- * list with no rows isn't drawn, and with one list alone its heading is the
- * section's name. Rows join their list once their channel has been read, so
- * none starts in one list and jumps to the other. A channel that isn't
- * offered (its flag is off, or this deployment has no bot for it) has no
- * rows, and with no rows at all the section isn't drawn.
+ * One of the section's two lists: a small heading led by its dot (green for
+ * Connected, grey for Available) and, on Connected from two rows, how many
+ * are linked, over its rows. The rows learn which list they are in, so a
+ * row that starts work can mark its logo.
+ */
+function MessagingAppList({
+  list,
+  count,
+  dataTestId,
+  children,
+}: {
+  readonly list: 'connected' | 'available';
+  /** How many are linked, shown from two; Connected only. */
+  readonly count?: number;
+  readonly dataTestId: string;
+  readonly children: ReactNode;
+}): JSX.Element {
+  const headingId = useId();
+  return (
+    <section
+      className="flex flex-col gap-2"
+      aria-labelledby={headingId}
+      data-testid={dataTestId}
+    >
+      <div className="flex items-center gap-2">
+        <Dot tone={list === 'connected' ? 'success' : 'filter'} />
+        <Heading level={3} variant="label" id={headingId}>
+          {/* The count is in the heading, so it is part of the list's name.
+              One linked row needs no count: the list shows it. */}
+          <span className="inline-flex items-center gap-2">
+            {list === 'connected'
+              ? MESSAGING_CONNECTED_LIST_TITLE
+              : MESSAGING_AVAILABLE_LIST_TITLE}
+            {count !== undefined && count > 1 ? <Count value={count} /> : null}
+          </span>
+        </Heading>
+      </div>
+      <MessagingAppListContext.Provider value={list}>
+        <SettingsRowsGroup>{children}</SettingsRowsGroup>
+      </MessagingAppListContext.Provider>
+    </section>
+  );
+}
+
+/**
+ * Settings → Connections → Messaging apps (CAN-9004): one section heading
+ * over every offered channel's rows in two lists, Connected then Available
+ * (forms.md), each under its own small heading. A list with no rows isn't
+ * drawn. Rows join their list once their channel has been read, so none
+ * starts in one list and jumps to the other. A channel that isn't offered
+ * (its flag is off, or this deployment has no bot for it) has no rows, and
+ * with no rows at all the section isn't drawn.
  */
 export function MessagingAppsSection({
   channels,
@@ -89,6 +140,7 @@ export function MessagingAppsSection({
   /** Shown while any channel is still reading. */
   readonly loadingFallback?: ReactNode;
 }): JSX.Element | null {
+  const headingId = useId();
   const overlays = channels.map((channel, index) =>
     channel.overlays === undefined ? null : (
       <Fragment key={index}>{channel.overlays}</Fragment>
@@ -108,42 +160,43 @@ export function MessagingAppsSection({
   );
   const noComputer =
     offered.length > 0 && offered.every((channel) => channel.noComputer);
-  const notConnected = noComputer
+  const available = noComputer
     ? []
     : entries.filter((entry) => !entry.connected);
-  if (connected.length === 0 && notConnected.length === 0 && !noComputer)
+  if (connected.length === 0 && available.length === 0 && !noComputer)
     return <>{overlays}</>;
-  const both = connected.length > 0 && (notConnected.length > 0 || noComputer);
   return (
-    <div className="flex flex-col gap-10" data-testid="messaging-apps">
-      {connected.length > 0 ? (
-        <SettingsRowsSection
-          title={messagingAppsListTitle('connected', both)}
-          dataTestId="messaging-apps-connected"
-        >
-          <SettingsRowsGroup>
-            {connected.map((entry) => (
-              <Fragment key={entry.key}>{entry.row}</Fragment>
-            ))}
-          </SettingsRowsGroup>
-        </SettingsRowsSection>
-      ) : null}
-      {notConnected.length > 0 || noComputer ? (
-        <SettingsRowsSection
-          title={messagingAppsListTitle('not_connected', both)}
-          dataTestId="messaging-apps-not-connected"
-        >
-          <SettingsRowsGroup>
-            {noComputer ? (
-              <NoComputerRow />
-            ) : (
-              notConnected.map((entry) => (
+    <div data-testid="messaging-apps">
+      <SettingsRowsSection title={MESSAGING_APPS_TITLE} headingId={headingId}>
+        <div className="flex flex-col gap-6">
+          {connected.length > 0 ? (
+            <MessagingAppList
+              list="connected"
+              count={connected.length}
+              dataTestId="messaging-apps-connected"
+            >
+              {connected.map((entry) => (
                 <Fragment key={entry.key}>{entry.row}</Fragment>
-              ))
-            )}
-          </SettingsRowsGroup>
-        </SettingsRowsSection>
-      ) : null}
+              ))}
+            </MessagingAppList>
+          ) : null}
+          {available.length > 0 || noComputer ? (
+            // The test id predates the "Available" name; goldens use it.
+            <MessagingAppList
+              list="available"
+              dataTestId="messaging-apps-not-connected"
+            >
+              {noComputer ? (
+                <NoComputerRow />
+              ) : (
+                available.map((entry) => (
+                  <Fragment key={entry.key}>{entry.row}</Fragment>
+                ))
+              )}
+            </MessagingAppList>
+          ) : null}
+        </div>
+      </SettingsRowsSection>
       {overlays}
     </div>
   );

@@ -20,10 +20,8 @@ import {
   isGuestPrincipal,
 } from '@/lib/canopy-api-auth';
 import { loggerFor } from '@/lib/logger';
-import {
-  PRISMA_SLACK_TRACKING_WAKE_STORE,
-  type SlackTrackingWakeStore,
-} from './reply-store';
+import { MODE_SLACK_WAKE_REQUEST } from './channel-tables/stores';
+import type { SlackTrackingWakeStore } from './reply-store';
 import type {
   SlackThreadContextBody,
   SlackThreadContextOutcome,
@@ -40,7 +38,8 @@ export interface SlackThreadUpdatesDeps {
 function productionDeps(): SlackThreadUpdatesDeps {
   return {
     authenticate: (request) => getCurrentCanopyApiUser(request),
-    store: PRISMA_SLACK_TRACKING_WAKE_STORE,
+    // Keyed by account and tab, so the table set is read per call (CAN-9008).
+    store: MODE_SLACK_WAKE_REQUEST,
     logger: loggerFor('slack/thread-updates'),
   };
 }

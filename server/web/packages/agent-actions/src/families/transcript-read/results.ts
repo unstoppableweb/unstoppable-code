@@ -53,6 +53,19 @@ function leaksPath(value: AgentJson, persisted: boolean): boolean {
   );
 }
 
+/** Only the human viewing the original transcript may follow a challenge. */
+function redactVerificationLinks(value: AgentJson): void {
+  if (value === null || typeof value !== 'object') return;
+  if (
+    !Array.isArray(value) &&
+    value.type === 'text' &&
+    'antigravityVerification' in value
+  ) {
+    value.antigravityVerification = {};
+  }
+  for (const child of Object.values(value)) redactVerificationLinks(child);
+}
+
 /**
  * Preserve sanctioned persisted strings, including unpaired code units. Check
  * original JSON, not a stripping DTO parse, so unexpected structural metadata
@@ -96,6 +109,8 @@ export function transcriptReadResult(
       'The transcript read returned nonportable metadata or an invalid result.',
     );
   }
+  // This validated JSON copy belongs to the reply, not the owner's transcript.
+  redactVerificationLinks(root);
   const response: AgentActionResponse = {
     requestId: call.toolUseId ?? '',
     ok: true,

@@ -92,6 +92,7 @@ export function WebSettingsNav({
   const route = parseSettingsPathname(currentPath);
   const target = useSettingsRailTarget(
     route?.scope === 'organization' ? route.organizationId : null,
+    currentPath,
   );
   const readId =
     target.kind === 'organization' &&

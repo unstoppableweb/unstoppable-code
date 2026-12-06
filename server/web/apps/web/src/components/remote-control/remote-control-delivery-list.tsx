@@ -1,6 +1,9 @@
 import type { JSX } from 'react';
 import { useCanopyClient } from '@canopy/app-state';
-import { InputDeliveryList } from '@canopy/ui-shared/components';
+import {
+  InputDeliveryList,
+  rethrowInputDeliveryRefusal,
+} from '@canopy/ui-shared/components';
 import type { ChatInputDeliveryView } from '@canopy/protocol/remote-control/shell';
 import type { RemoteControlCommandRequest } from '@/lib/canopy-client/remote-shell-commands';
 
@@ -58,7 +61,7 @@ export function RemoteControlDeliveryList({
               ? { editToken: row.editToken }
               : {}),
           },
-        });
+        }).catch(rethrowInputDeliveryRefusal);
       }}
     />
   );

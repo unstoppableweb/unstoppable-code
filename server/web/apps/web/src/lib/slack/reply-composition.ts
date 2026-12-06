@@ -14,7 +14,12 @@ import type { HostedSessionPool } from '@/lib/mcp-server/remotes/direct/session-
 import { openSlackOrchestratorSession } from '@/lib/mcp-server/remotes/direct/slack-orchestrator';
 import { getSlackBotToken } from './bot-token';
 import type { SlackCopyContext } from './dispatch-copy';
-import { resolveSlackMentionTarget } from './link/resolve';
+import { readSlackTableMode, type SlackTableMode } from './channel-tables/mode';
+import { slackReplyStoreFor } from './channel-tables/stores';
+import {
+  resolveSlackMentionTarget,
+  slackResolverDepsFor,
+} from './link/resolve';
 import {
   handleSlackReplyJob,
   SLACK_REPLY_READBACK_MAX_PAGES,
@@ -29,7 +34,6 @@ import {
   createPrismaSlackRepliesBudget,
   createSlackRepliesNoteBinding,
 } from './replies-budget';
-import { PRISMA_SLACK_REPLY_STORE } from './reply-store';
 import {
   findKeyedBotMessage,
   postMessage,
@@ -71,9 +75,12 @@ export function createSlackReplyConsumer(
   const repliesNotes = createSlackRepliesNoteBinding(
     createPrismaSlackRepliesBudget(),
   );
-  const deps: SlackReplyDeps = {
-    store: PRISMA_SLACK_REPLY_STORE,
-    resolve: (input) => resolveSlackMentionTarget(input),
+  // One table set per job (CAN-9008): the row's ids and its link id are
+  // that set's.
+  const depsFor = (mode: SlackTableMode): SlackReplyDeps => ({
+    store: slackReplyStoreFor(mode),
+    resolve: (input) =>
+      resolveSlackMentionTarget(input, { deps: slackResolverDepsFor(mode) }),
     openSession: (input) =>
       openSlackOrchestratorSession(input, {
         loadUser: loadHostedAdmissionUser,
@@ -110,8 +117,10 @@ export function createSlackReplyConsumer(
     now: () => new Date(),
     sleep: abortableSleep,
     newToken: randomUUID,
-  };
+  });
+  const deps = { slack: depsFor('slack'), channel: depsFor('channel') };
   return {
-    handle: (job, context) => handleSlackReplyJob(job, context, deps),
+    handle: async (job, context) =>
+      handleSlackReplyJob(job, context, deps[await readSlackTableMode()]),
   };
 }

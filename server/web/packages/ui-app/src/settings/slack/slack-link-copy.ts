@@ -23,12 +23,12 @@ export const SLACK_UNAVAILABLE_TEXT =
 export const SLACK_NOT_OFFERED_NEXT_STEP_TEXT =
   'You can still give your agents work by starting a task here.';
 
-/** Slack's Not connected row with no link yet: what connecting does. */
+/** Slack's Available row with no link yet: what connecting does. */
 export function slackConnectRowText(thisComputer: boolean): string {
   return `Mention ${SLACK_MENTION} to start work on ${thisComputer ? 'this computer' : 'your computer'}`;
 }
 
-/** Slack's Not connected row once a workspace is linked. */
+/** Slack's Available row once a workspace is linked. */
 export const SLACK_ANOTHER_WORKSPACE_TITLE = 'Another Slack workspace';
 export const SLACK_ANOTHER_WORKSPACE_TEXT =
   "Add a workspace you're a member of";

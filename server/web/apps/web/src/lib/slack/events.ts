@@ -105,14 +105,11 @@ import {
 } from './event-forward';
 import { publishAndStamp, type PublishSlackDispatchJob } from './event-publish';
 import {
-  PRISMA_SLACK_EVENT_STORE,
-  encryptSlackEventText,
-  type SlackEventStore,
-} from './event-store';
-import {
-  PRISMA_SLACK_FOLLOW_UP_STORE,
-  type SlackFollowUpIngressStore,
-} from './follow-up-store';
+  MODE_SLACK_EVENT_STORE,
+  MODE_SLACK_FOLLOW_UP_STORE,
+} from './channel-tables/stores';
+import { encryptSlackEventText, type SlackEventStore } from './event-store';
+import type { SlackFollowUpIngressStore } from './follow-up-store';
 import { errorLogFields } from './response';
 
 /** Slack's limit on a request's age, either way, in seconds. */
@@ -449,14 +446,15 @@ async function withDeadline<T>(
 
 function defaultDeps(): SlackEventDeps {
   return {
-    events: PRISMA_SLACK_EVENT_STORE,
+    // Keyed calls, so the table set is read per call (CAN-9008).
+    events: MODE_SLACK_EVENT_STORE,
     installs: PRISMA_SLACK_BOT_INSTALL_STORE,
     publish: async (job) => {
       const { publishSlackDispatchJob } =
         await import('./dispatch-publisher-composition');
       return publishSlackDispatchJob(job);
     },
-    followUps: PRISMA_SLACK_FOLLOW_UP_STORE,
+    followUps: MODE_SLACK_FOLLOW_UP_STORE,
     isMentionIngressEnabled: async (teamId) => {
       const { isSlackMentionIngressEnabled } =
         await import('@/lib/feature-flags/slack-mentions');

@@ -15,6 +15,7 @@
 // ---------------------------------------------------------------------------
 
 import type { OAuthDb } from '@/lib/oauth-server/contract';
+import { mirrorUserLinkAttempts } from '../channel-tables/mirror-sql';
 import { SLACK_LINK_PENDING_CAP } from './tokens';
 
 export const SLACK_LINK_ATTEMPT_TTL_MS = 10 * 60 * 1000;
@@ -68,6 +69,8 @@ export async function createSlackLinkAttempt(
       return { ok: false, reason: 'too_many_attempts' } as const;
     }
     await tx.slackLinkAttempt.create({ data: { ...attempt } });
+    // The account's attempts on the channel tables too (CAN-9008).
+    await mirrorUserLinkAttempts(tx, 'slack', attempt.userId);
     return { ok: true } as const;
   });
 }

@@ -178,7 +178,10 @@ export async function readChatHistory(
       persistedMessageToRemoteControlWireMessage(
         { ...routing, message, relatedMessages: visible },
         toolFamilyFor,
-        { includeAssetReferences: args.scope !== 'app_advisor' },
+        {
+          includeAssetReferences: args.scope !== 'app_advisor',
+          includeAntigravityVerification: true,
+        },
       ),
     ),
     page.turnEnds === undefined ? {} : { turnEnds: page.turnEnds },

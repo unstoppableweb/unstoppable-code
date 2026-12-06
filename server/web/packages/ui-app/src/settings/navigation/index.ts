@@ -22,6 +22,8 @@ export {
   type TeamTab,
 } from './organization-nav-items';
 export {
+  accountNavPageForRowKey,
+  accountNavRowKey,
   buildSettingsNavGroups,
   selectSettingsNavRow,
   settingsNavLogicalRowKey,

@@ -1,4 +1,7 @@
-import { readSessionResumeFailure } from '@canopy/protocol/session-recovery';
+import {
+  readAntigravityVerification,
+  readSessionResumeFailure,
+} from '@canopy/protocol/session-recovery';
 /**
  * Live projection of raw desktop provider events (`chat:event` payloads) into
  * canonical whole Portal messages. Browser-safe: Electron main, the desktop
@@ -816,7 +819,14 @@ export function runtimeChatEventToRemoteControlMessage(
     const sessionResumeFailure = readSessionResumeFailure(
       input.data.canopy_session_recovery,
     );
-    if (providerErrorDetails || sessionResumeFailure) {
+    const antigravityVerification = readAntigravityVerification(
+      input.data.canopy_antigravity_verification,
+    );
+    if (
+      providerErrorDetails ||
+      sessionResumeFailure ||
+      antigravityVerification
+    ) {
       projected.text = '';
       projected.parts = [
         {
@@ -825,6 +835,7 @@ export function runtimeChatEventToRemoteControlMessage(
             text,
             ...(providerErrorDetails ? { providerErrorDetails } : {}),
             ...(sessionResumeFailure ? { sessionResumeFailure } : {}),
+            ...(antigravityVerification ? { antigravityVerification } : {}),
           },
         },
       ];

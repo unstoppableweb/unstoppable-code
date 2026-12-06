@@ -84,7 +84,7 @@ import {
 // ---------------------------------------------------------------------------
 // The Webhook row in Settings → Connections → Messaging apps (CAN-9006),
 // shared by desktop and web (mockups A1, A2, C1–C3, D4 and E3):
-// - Not connected: "Webhook", what it's for, and Create token.
+// - Available: "Webhook", what it's for, and Create token.
 // - Connected (one or more active tokens): "Webhook", the token count and
 //   the latest use, and Manage tokens.
 // Manage tokens, Create, the token shown once and Revoke are dialogs. A
@@ -646,6 +646,13 @@ function OfferedWebhookMessagingApp({
                       : WEBHOOK_NOT_CONNECTED_TEXT
                 }
                 attention={notListeningHere}
+                working={
+                  connected &&
+                  !notListeningHere &&
+                  tokens.some(
+                    (each) => isHere(each.computer) || each.computer.online,
+                  )
+                }
                 testIdPrefix="webhook"
                 status={connected ? 'connected' : 'not_connected'}
                 fix={

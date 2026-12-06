@@ -99,6 +99,7 @@ export const WORKER_GIT_BRANCH_CREATE_ERROR_CODES = [
   'worker.git.branch.invalidName',
   'worker.git.branch.invalidStartPoint',
   'worker.git.branch.headChanged',
+  'worker.git.branch.creationIncomplete',
 ] as const;
 
 export type WorkerGitBranchCreateErrorCode =

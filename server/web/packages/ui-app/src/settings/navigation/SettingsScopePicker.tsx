@@ -25,6 +25,7 @@ import {
   useSettingsPrivacy,
   useSettingsWorkspaceContext,
 } from '../host/settings-host';
+import { useResourceContext } from '../../capability/ResourceContext';
 import { MemberAvatar } from '../organization/MemberAvatar';
 import { OrganizationLogo } from '../organization/OrganizationLogo';
 import { ROLE_LABEL } from '../organization/team-role-label';
@@ -74,7 +75,7 @@ export interface SettingsScopePickerProps {
 /**
  * The top of the settings rail: which scope the rows below belong to, your
  * account or one organization, with a menu to switch. Switching keeps the
- * page when both scopes have it (Billing, Integrations) and otherwise opens
+ * page when both scopes have it (AI Credits, Integrations) and otherwise opens
  * the scope's first page. The menu also leads to the full Organizations list
  * and to creating an organization. In the combined rail it heads the
  * organization only and acts as the app's switcher: choosing an organization
@@ -100,9 +101,11 @@ export function SettingsScopePicker({
   const menuId = useId();
   const switchNoteId = useId();
   const scope = currentSettingsNavScope(model);
+  const { personalOrganizationId } = useResourceContext();
   const organizations = useMemo(
-    () => settingsNavScopeOrganizations(model, combined),
-    [model, combined],
+    () =>
+      settingsNavScopeOrganizations(model, combined, personalOrganizationId),
+    [model, combined, personalOrganizationId],
   );
   const viewerName =
     model.viewer?.name?.trim() || model.viewer?.email || 'Personal account';
@@ -264,7 +267,13 @@ export function SettingsScopePicker({
                         setOpen(false);
                         return;
                       }
-                      go(organizationScopeHref(currentPath, organization));
+                      go(
+                        organizationScopeHref(
+                          currentPath,
+                          organization,
+                          model.account.billingEnabled,
+                        ),
+                      );
                     }}
                   >
                     <MenuItemIcon>

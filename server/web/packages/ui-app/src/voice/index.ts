@@ -10,4 +10,8 @@ export {
   voiceModeComposerKey,
   type ComposerVoiceMode,
 } from './VoiceModeControls';
-export { useReadAloudTurnState, useVoiceFeatures } from './use-voice-features';
+export {
+  useReadAloudActiveKey,
+  useReadAloudTurnState,
+  useVoiceFeatures,
+} from './use-voice-features';

@@ -20,6 +20,12 @@ export const SPOKEN_LINK_NOTE = 'a link';
 export const SPOKEN_IMAGE_NOTE = 'an image';
 /** Said after the last sentence when a reply is longer than one session. */
 export const SPOKEN_TRUNCATED_NOTE = 'The rest of the reply is skipped.';
+/**
+ * Said after a message's last sentence when a reading of several messages
+ * shortens it, so the messages after it still get their turn.
+ */
+export const SPOKEN_MESSAGE_TRUNCATED_NOTE =
+  'The rest of this message is skipped.';
 
 /**
  * The longest utterance handed to the speech engine, in characters. Kokoro
@@ -29,6 +35,13 @@ export const SPOKEN_TRUNCATED_NOTE = 'The rest of the reply is skipped.';
 export const SPOKEN_UTTERANCE_MAX = 220;
 /** The most utterances one reply is read in. */
 export const SPOKEN_UTTERANCES_MAX = 400;
+/**
+ * The most characters of agent-sent text one reading parses, shared fairly
+ * among its messages. Another agent controls this text, and parsing cost
+ * grows faster than its length on malformed Markdown, so each message is cut
+ * to its share before parsing. About 20 minutes of speech.
+ */
+export const SPOKEN_PARTS_CHARS_MAX = 24_000;
 /**
  * An utterance shorter than this, in characters, is joined to a neighbor.
  * Kokoro reads a phrase of a few words weakly and pads every utterance
@@ -242,6 +255,65 @@ export function toSpokenUtterances(markdown: string): string[] {
   );
   if (all.length <= SPOKEN_UTTERANCES_MAX) return all;
   return [...all.slice(0, SPOKEN_UTTERANCES_MAX - 1), SPOKEN_TRUNCATED_NOTE];
+}
+
+/**
+ * {@link toSpokenUtterances} for agent-sent messages read one after another,
+ * in one session. Each message is cut to its fair share of
+ * {@link SPOKEN_PARTS_CHARS_MAX} characters and parsed on its own, so a code
+ * fence one leaves open never reaches the next. When they need more than
+ * {@link SPOKEN_UTTERANCES_MAX} utterances, that limit is shared fairly too.
+ * A message that fits its shares is read whole; a longer one ends with
+ * {@link SPOKEN_MESSAGE_TRUNCATED_NOTE}, which a cut message keeps even when
+ * nothing before it is speakable. A late message is never dropped for an
+ * earlier long one.
+ */
+export function toSpokenUtterancesOfParts(parts: readonly string[]): string[] {
+  const chars = fairShares(
+    parts.map((part) => part.length),
+    SPOKEN_PARTS_CHARS_MAX,
+  );
+  const spoken = parts.flatMap((part, index) => {
+    const limit = chars[index] ?? 0;
+    const cut = part.length > limit;
+    const all = blocks(cut ? part.slice(0, limit) : part).flatMap((block) =>
+      sentences(block).flatMap(utterances),
+    );
+    // A cut message always says so, even when what is left of it has
+    // nothing to say, so a reading of it is never silent. The note counts
+    // against the message's utterance share like any other utterance.
+    if (cut) return [[...all, SPOKEN_MESSAGE_TRUNCATED_NOTE]];
+    return all.length === 0 ? [] : [all];
+  });
+  const budgets = fairShares(
+    spoken.map((all) => all.length),
+    SPOKEN_UTTERANCES_MAX,
+  );
+  return spoken.flatMap((all, index) => {
+    const budget = budgets[index] ?? 0;
+    if (all.length <= budget) return all;
+    if (budget === 0) return [];
+    return [...all.slice(0, budget - 1), SPOKEN_MESSAGE_TRUNCATED_NOTE];
+  });
+}
+
+/**
+ * Splits `total` among `needs`: each need gets at most what it asks for and
+ * no other need gets more than it unless it asked for less (max-min
+ * fairness). Returns the shares in the order of `needs`.
+ */
+function fairShares(needs: readonly number[], total: number): number[] {
+  const shares = needs.map(() => 0);
+  const order = needs
+    .map((need, index) => ({ need, index }))
+    .sort((a, b) => a.need - b.need);
+  let left = total;
+  order.forEach(({ need, index }, position) => {
+    const share = Math.min(need, Math.floor(left / (order.length - position)));
+    shares[index] = share;
+    left -= share;
+  });
+  return shares;
 }
 
 /**

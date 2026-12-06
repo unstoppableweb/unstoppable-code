@@ -78,7 +78,7 @@ import {
 // ---------------------------------------------------------------------------
 // Telegram's rows in Settings → Connections → Messaging apps (CAN-9005), the
 // same on desktop and web (the CAN-9002 mockups):
-// - Not connected: "Telegram", "Message the … bot to start work on this
+// - Available: "Telegram", "Message the … bot to start work on this
 //   computer", with Connect. Connect is a two-step dialog: choose the
 //   computer and Open Telegram, then "Finish in Telegram" while the person
 //   taps Start there; the dialog closes when the link lands.
@@ -284,6 +284,13 @@ function LinkRow({
       privateTitle
       state={state}
       attention={attention}
+      working={
+        available &&
+        !unavailableReason &&
+        link.status === 'active' &&
+        !notListeningHere &&
+        !offline
+      }
       fix={fix}
       status={link.status}
       testIdPrefix="telegram-link"
