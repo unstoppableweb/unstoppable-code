@@ -51,9 +51,23 @@ export function subscribePairedAccountConfirmed(
   };
 }
 
+const changeListeners = new Set<() => void>();
+
+/** Runs `listener` each time the account goes unconfirmed, or confirmed. */
+export function subscribePairedAccountUnconfirmedChange(
+  listener: () => void,
+): () => void {
+  changeListeners.add(listener);
+  return (): void => {
+    changeListeners.delete(listener);
+  };
+}
+
 export function setPairedAccountUnconfirmed(unconfirmed: boolean): void {
   const wasUnconfirmed = accountUnconfirmed;
   accountUnconfirmed = unconfirmed;
+  if (wasUnconfirmed !== unconfirmed)
+    for (const listener of Array.from(changeListeners)) listener();
   if (wasUnconfirmed && !unconfirmed) {
     for (const listener of Array.from(confirmedListeners)) listener();
     wakeSettledWaiters();

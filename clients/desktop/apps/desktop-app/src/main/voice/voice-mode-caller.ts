@@ -28,9 +28,10 @@ export function voiceModeCaller(): CanopyCallerDescriptor {
 }
 
 /**
- * The caller a paired phone's call runs `core.voice.*` as (CAN-8781): the
- * phone's own principal on the bridge that started the call, as the bridge
- * attributes the phone's other calls. Its chat reads, handoffs and voice
+ * The caller a paired phone's call runs `core.voice.*` as (CAN-8781), and
+ * web Remote Control's voice mode too (CAN-8620): the controller's own
+ * principal on the bridge that started the call, as the bridge attributes
+ * its other calls. Its chat reads, handoffs and voice
  * turns go through only while that bridge holds its pairing.
  */
 export function phoneCallCaller(owner: {

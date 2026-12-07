@@ -174,12 +174,17 @@ export class CoreSummarySchedule {
     });
   }
 
-  /** A manual refresh: generate in full mode now, or right after the running one. */
+  /**
+   * A manual refresh: generate in full mode now, or right after the running
+   * one. `precondition` runs as it is admitted, under the scope lock; a throw
+   * admits nothing.
+   */
   refresh(
     scope: SummaryScope,
     origin: OperationOrigin,
+    precondition?: () => Promise<void>,
   ): Promise<OperationRecord> {
-    return this.request(scope, origin, undefined, undefined);
+    return this.request(scope, origin, undefined, precondition);
   }
 
   /**
@@ -244,8 +249,8 @@ export class CoreSummarySchedule {
             'This idempotency key was used with other parameters.',
           );
         if (lookup.status !== 'none') return lookup.operation;
-        await precondition?.();
       }
+      await precondition?.();
       const state = this.stateOf(key);
       const superseded = state.queued;
       if (superseded) {

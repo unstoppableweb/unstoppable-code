@@ -15,6 +15,7 @@ import {
   BOT_PRIMARY_SCOPE_ID,
   isBotProjectId,
 } from '@canopy/protocol/chat-targets';
+import { isContinuableHarnessPair } from '@canopy/desktop-shared/lib/chat-continuation';
 import { getProviderLabel } from '@/lib/providerLabels';
 import type { ChatTab } from '@/stores/chat/types';
 
@@ -70,30 +71,6 @@ export function getLockedHarness(tab?: TabLike): ModelHarness | undefined {
     providerType: tab?.providerType,
     hasStarted: true,
   });
-}
-
-/**
- * Execution harnesses a chat can be continued between. Ollama is deliberately
- * excluded in both directions: small local models follow a handoff summary
- * poorly, so a "continued" Ollama chat would silently lose the conversation.
- */
-const CONTINUABLE_HARNESSES: readonly AgentProviderType[] = ['claude', 'codex'];
-
-/**
- * True when the two providers are different execution harnesses that a chat can
- * be carried between. Used by the model picker to decide whether a
- * locked-provider row renders as a normal selectable model.
- */
-export function isContinuableHarnessPair(
-  lockedProvider: AgentProviderType | undefined,
-  rowProvider: AgentProviderType,
-): boolean {
-  return (
-    lockedProvider !== undefined &&
-    lockedProvider !== rowProvider &&
-    CONTINUABLE_HARNESSES.includes(lockedProvider) &&
-    CONTINUABLE_HARNESSES.includes(rowProvider)
-  );
 }
 
 /**

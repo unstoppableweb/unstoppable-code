@@ -5,7 +5,7 @@ import {
   inheritedPluginDefaultsCarry,
   isTabAiCreditsRouted,
 } from '../tab-utils';
-import { createSeededTabUsage } from '@/lib/chatUsageNormalization';
+import { createSeededTabUsage } from '@canopy/desktop-shared/lib/chat-usage-normalization';
 import { retainedCodexSpeedFields } from '../codex-speed';
 import { applyStaleSessionTabReplacement } from '../session-restore';
 import {

@@ -39,6 +39,8 @@ export interface Harness {
   presence: { interactive: boolean; foreground: boolean };
   readPresence: jest.Mock<Harness['presence'], []>;
   issued: string[];
+  /** The owner's state and adopted client index at each `onActive`. */
+  activations: string[];
   attach: jest.Mock<Promise<LeaseTestClient>, [CanopyDeliveryAttempt]>;
   advance: (ms: number) => Promise<void>;
   /** Holds the next attach until the returned gate opens. */
@@ -66,12 +68,16 @@ export async function setup(onError?: OnError): Promise<Harness> {
   jest.useFakeTimers({
     doNotFake: ['nextTick', 'setImmediate', 'clearImmediate', 'queueMicrotask'],
   });
+  const activations: string[] = [];
   const owner = createCanopyClientLease({
     client: clients[0],
     attach,
     identity: { clientInstanceId: 'c-1', interfaceKind: 'test', label: 'Test' },
     renewalIntervalMs: 15_000,
     presence: readPresence,
+    onActive: () => {
+      activations.push(`${owner.state}@${clients.indexOf(owner.client)}`);
+    },
     onError: (error) => {
       errors.push(error);
       onError?.(owner);
@@ -96,7 +102,7 @@ export async function setup(onError?: OnError): Promise<Harness> {
   };
   const acquired = (index: number): Record<string, unknown> =>
     core.callsOf(ACQUIRE)[index].params;
-  const helpers = { advance, holdAttach, acquired };
+  const helpers = { advance, holdAttach, acquired, activations };
   return {
     ...{ core, owner, clients, errors, presence, readPresence, issued, attach },
     ...helpers,

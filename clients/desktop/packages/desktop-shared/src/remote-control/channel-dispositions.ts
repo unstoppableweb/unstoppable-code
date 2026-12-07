@@ -331,6 +331,8 @@ export const IPC_REMOTE_DISPOSITIONS: RemoteDispositions<typeof IPC_CHANNELS> =
     activityLiveBgTasksChanged: 'tunnel',
     activityBgProcessOutput: 'tunnel',
     activityReadWorkflowRun: 'tunnel',
+    activityReadChatWorkflowRun: 'tunnel',
+    activityReadChatWorkflowAgentTranscript: 'tunnel',
     activityReadWorkflowAgentTranscript: 'tunnel',
     repoBrowse: 'tunnel',
     repoDefaultCloneDir: 'tunnel',
@@ -1065,14 +1067,14 @@ export const IPC_REMOTE_DISPOSITIONS: RemoteDispositions<typeof IPC_CHANNELS> =
     terminalSaveWorktreeState: 'tunnel',
     terminalList: 'tunnel',
     terminalListProfiles: 'tunnel',
-    // A task's own shells reach no other computer until a reviewed one-window
-    // capability serves them (CAN-7779).
-    terminalTaskSpawn: 'blocked',
-    terminalTaskWrite: 'blocked',
-    terminalTaskResize: 'blocked',
-    terminalTaskKill: 'blocked',
-    terminalTaskList: 'blocked',
-    terminalTaskReadOutput: 'blocked',
+    // A task's own shells; a one-window controller reaches them only under
+    // `terminal` (CAN-7779).
+    terminalTaskSpawn: 'tunnel',
+    terminalTaskWrite: 'tunnel',
+    terminalTaskResize: 'tunnel',
+    terminalTaskKill: 'tunnel',
+    terminalTaskList: 'tunnel',
+    terminalTaskReadOutput: 'tunnel',
     terminalGetSettings: 'tunnel',
     terminalUpdateSettings: 'tunnel',
     // daemon window admission for this machine's own windows (CAN-8068)
@@ -1580,12 +1582,24 @@ export const IPC_REMOTE_DISPOSITIONS: RemoteDispositions<typeof IPC_CHANNELS> =
     // Connect Slack pairs and links this computer as the person sitting at
     // it (CAN-7606); never reachable from a controller or hosted session.
     slackConnectThisComputer: 'local',
+    // Its channel-neutral setup, the same way: only the person at this
+    // computer sets it up for a channel, never a controller or an agent.
+    messagingPrepareThisComputer: 'local',
     // Served by the host session itself to a Slack session (CAN-7604), never
     // through the bridge window; every other controller is refused it.
     appAdvisorSlackTurnStatus: 'tunnel',
     // Its channel-neutral twin (CAN-9004), the same way, to any messaging
     // channel's session.
     appAdvisorMessagingTurnStatus: 'tunnel',
+    // The workflow webhook binding authority's calls, served by the host
+    // session itself to a `webhook-workflow` session only, never through the
+    // bridge window; every other controller is refused them.
+    workflowWebhooksCatalog: 'tunnel',
+    workflowWebhooksPublish: 'tunnel',
+    workflowWebhooksDisable: 'tunnel',
+    workflowWebhooksHealth: 'tunnel',
+    workflowWebhooksStart: 'tunnel',
+    workflowWebhooksStatus: 'tunnel',
   };
 
 export const PIPELINE_REMOTE_DISPOSITIONS: RemoteDispositions<

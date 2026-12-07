@@ -71,6 +71,7 @@ import {
 } from './daemon-read-route-guard';
 import { translateFilesServiceError } from './worker-filesystem-adapter';
 import { daemonUnreachableReason } from './electron-daemon-connection';
+import { carryDaemonError } from './daemon-error-carrier';
 import type {
   CallerLifetimeSender,
   ElectronDaemonCallerLifetime,
@@ -415,6 +416,7 @@ function documentClosedError(): CanopyOperationError {
  * The operation's typed form of a routed failure: kind, message and details
  * are kept, a code only when the operation declares it, and retry becomes
  * `never` unless it is a refresh.
+ * It carries the daemon's client error, so main keeps its reference (CAN-8606).
  */
 export function normalizeDaemonFilesError(
   operation: DaemonFilesOperation,
@@ -429,7 +431,7 @@ export function normalizeDaemonFilesError(
     payload.code !== undefined && OPERATION_CODES[operation].has(payload.code)
       ? payload.code
       : undefined;
-  return new CanopyOperationError({
+  const normalized = new CanopyOperationError({
     kind: payload.kind,
     message: payload.message,
     ...(code !== undefined && { code }),
@@ -439,6 +441,7 @@ export function normalizeDaemonFilesError(
         ? payload.retry
         : { kind: 'never' },
   });
+  return carryDaemonError(normalized, error);
 }
 
 /**

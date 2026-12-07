@@ -54,6 +54,7 @@
     "./file-kind": "./src/file-kind.ts",
     "./org-project-catalog": "./src/org-project-catalog.ts",
     "./subagents": "./src/subagents.ts",
+    "./workflow-run": "./src/workflow-run.ts",
     "./ledger": "./src/ledger/index.ts",
     "./ledger/page-labels": "./src/ledger/page-labels.ts",
     "./lifecycle-journal": "./src/lifecycle-journal/index.ts",

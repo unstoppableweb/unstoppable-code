@@ -22087,6 +22087,7 @@ async function primeStartupWarmLaunches(count, launchOptions) {
  * shell observations.
  */
 export function startupJourneyMilestones({
+  includeStartupStages = false,
   launchEpochMs,
   main,
   renderer,
@@ -22128,9 +22129,47 @@ export function startupJourneyMilestones({
       milestones.composer_ready_ms,
     ),
   };
+  let stages;
+  if (includeStartupStages) {
+    const onMain = (value) => offset(navigationStart, value);
+    const ordered = (from, to) => (to >= from ? between(from, to) : undefined);
+    const barrier = main.marks?.workspaceBarrierReleased;
+    const preferences = onMain(renderer.rendererPreferencesReadyAtMs);
+    const pageStart = onMain(renderer.homePageImportStartAtMs);
+    const pageDone = onMain(renderer.homePageImportDoneAtMs);
+    const surfaceStart = onMain(renderer.homeSurfaceImportStartAtMs);
+    const surfaceDone = onMain(renderer.homeSurfaceImportDoneAtMs);
+    stages = {
+      workspace_barrier_released_ms: barrier,
+      renderer_preferences_ready_ms: preferences,
+      app_preferences_applied_ms: onMain(renderer.appPreferencesAppliedAtMs),
+      home_page_import_start_ms: pageStart,
+      home_page_import_done_ms: pageDone,
+      home_surface_import_start_ms: surfaceStart,
+      home_surface_import_done_ms: surfaceDone,
+      renderer_preferences_ready_to_react_mount_ms: ordered(
+        preferences,
+        milestones.react_mount_ms,
+      ),
+      workspace_barrier_released_to_home_page_import_start_ms: ordered(
+        barrier,
+        pageStart,
+      ),
+      home_page_import_ms: ordered(pageStart, pageDone),
+      home_page_import_done_to_home_surface_import_start_ms: ordered(
+        pageDone,
+        surfaceStart,
+      ),
+      home_surface_import_ms: ordered(surfaceStart, surfaceDone),
+      home_surface_import_done_to_composer_ms: ordered(
+        surfaceDone,
+        milestones.composer_ready_ms,
+      ),
+    };
+  }
   return Object.fromEntries(
-    Object.entries({ ...milestones, ...phases }).filter(([, value]) =>
-      Number.isFinite(value),
+    Object.entries({ ...milestones, ...phases, ...stages }).filter(
+      ([, value]) => Number.isFinite(value),
     ),
   );
 }
@@ -22146,12 +22185,15 @@ async function readStartupClocks(electronApp, page) {
     ),
     page.evaluate(() => {
       const [navigation] = performance.getEntriesByType('navigation');
+      const timeOrigin = performance.timeOrigin;
+      const domContentLoadedMs = navigation?.domContentLoadedEventEnd ?? null;
+      const { firstCommitAtMs, ...stages } =
+        window.__CANOPY_REACT_WORK__?.snapshot().milestones ?? {};
       return {
-        timeOrigin: performance.timeOrigin,
-        domContentLoadedMs: navigation?.domContentLoadedEventEnd ?? null,
-        reactFirstCommitMs:
-          window.__CANOPY_REACT_WORK__?.snapshot().milestones
-            ?.firstCommitAtMs ?? null,
+        timeOrigin,
+        domContentLoadedMs,
+        reactFirstCommitMs: firstCommitAtMs ?? null,
+        ...stages,
       };
     }),
   ]);
@@ -22241,8 +22283,9 @@ async function measureStartupJourney({
   const timings = {};
   try {
     const clocks = await readStartupClocks(electronApp, page);
-    journey.clocks = clocks;
+    journey.clocks = { ...clocks, launchEpochMs };
     timings.j1 = startupJourneyMilestones({
+      includeStartupStages: true,
       launchEpochMs,
       main: clocks.main,
       renderer: clocks.renderer,

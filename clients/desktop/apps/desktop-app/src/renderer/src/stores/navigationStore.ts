@@ -62,6 +62,7 @@ import { useWorkspaceContextStore } from './workspaceContextStore';
 import { CANOPY_CLOUD_ACCOUNT_CHANGED_EVENT } from '@canopy/desktop-shared/constants/canopy-cloud';
 import type { InstalledSharedSkillTarget } from '@/lib/sharedSkillImport';
 import { requestPipelineAssistantNewChat } from '@/lib/pipelineAssistantEvents';
+import { registerPairedTeardown } from '@/lib/paired-teardown';
 import {
   createSidebarSectionRootRegistry,
   returnSidebarSectionToRoot,
@@ -467,6 +468,8 @@ export interface PrPickerOption {
   prUrl: string;
   prTitle: string;
   prState: PrState;
+  /** The task's key when another computer sent this pull request (CAN-7778). */
+  pairedKey?: string;
 }
 
 export type PluginsTabDeepLink =
@@ -2287,4 +2290,15 @@ useNavigationStore.subscribe((state, previous): void => {
     if (state.pendingPluginsNavigation)
       useNavigationStore.setState({ pendingPluginsNavigation: undefined });
   }
+});
+
+// A picker showing another computer's pull requests closes with its pairing
+// or account (CAN-7778).
+registerPairedTeardown('navigation', (drops) => {
+  if (
+    useNavigationStore
+      .getState()
+      .prPickerOptions.some((option) => drops(option.pairedKey))
+  )
+    useNavigationStore.getState().closePrPicker();
 });

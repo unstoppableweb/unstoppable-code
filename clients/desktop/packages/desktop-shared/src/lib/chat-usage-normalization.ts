@@ -1,4 +1,4 @@
-import { isNativeOpenCodeSelection } from '@canopy/desktop-shared/lib/chat-model-selection';
+import { isNativeOpenCodeSelection } from './chat-model-selection';
 import { resolveGatewayModelEntry } from '@canopy/execution-engine/lib/gateway-model-availability';
 import {
   getEffectiveModelContextWindow,
@@ -6,7 +6,7 @@ import {
   type ChatModel,
   type ModelHarness,
   type ChatTabUsage,
-} from '@canopy/desktop-shared/types';
+} from '../types';
 
 /** A managed OpenCode choice uses its route capacity, independently of the model source. */
 function effectiveContextWindow(

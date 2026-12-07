@@ -7,6 +7,7 @@ import {
   DelegatedAgentCapabilitiesSheet,
   ForkContextNoticeSheet,
   TranscriptEventSheet,
+  TranscriptOriginMarkersSheet,
   UserBubbleCancelledNoteSheet,
 } from './componentsLabChatMarkersSheets';
 import {
@@ -49,6 +50,16 @@ export const CHAT_MARKERS_LAB_ENTRIES: readonly ComponentsLabEntry[] = [
     source: 'packages/ui-shared/src/components/chat/AutoResumeMarker.tsx',
     prs: [],
     View: AutoResumeMarkerSheet,
+  },
+  {
+    id: 'chat-transcript-origin-markers',
+    name: 'Transcript origin markers',
+    group: 'Unified',
+    note: 'Markers for where a chat came from or what changed it: a hook or automation start, a rebase or pull request workflow, a rollback, a Claude Code sync warning. The host may put its own control in the hook banner.',
+    source:
+      'packages/ui-shared/src/components/chat/TranscriptOriginMarkers.tsx',
+    prs: [],
+    View: TranscriptOriginMarkersSheet,
   },
   {
     id: 'chat-safety-denied-notice',

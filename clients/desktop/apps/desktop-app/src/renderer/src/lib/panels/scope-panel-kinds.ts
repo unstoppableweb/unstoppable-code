@@ -34,7 +34,13 @@ export function panelKindsUnavailableFor(
   if (capabilities.inAppBrowserPanel !== true) unavailable.push('browser');
   if (capabilities.automations !== true) unavailable.push('automations');
   if (capabilities.chatWorkflows?.planMode !== true) {
-    unavailable.push('plan', 'plan-diagram');
+    // A paired task's plans open read-only, as a document only (CAN-7777).
+    if (
+      !isPairedComputerTask(projectId) ||
+      capabilities.activitySectionIds?.includes('plans') !== true
+    )
+      unavailable.push('plan');
+    unavailable.push('plan-diagram');
   }
   if (capabilities.chatVisuals !== true) unavailable.push('chat-visuals');
   // A scope whose delegates run on this computer serves them from its

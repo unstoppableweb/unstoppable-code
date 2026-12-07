@@ -125,6 +125,31 @@ const rowCountMemo = new WeakMap<
   W5FileImage,
   ReadonlyMap<string, number> | null
 >();
+// Keyed by image, not capture: a reassembled capture reuses frozen images.
+const fingerprintMemo = new WeakMap<object, string>();
+
+/** Frozen, a plain object, and its bytes an own data field: they cannot change. */
+function hasFixedBytes(image: { readonly base64: string }): boolean {
+  const prototype: unknown = Object.getPrototypeOf(image);
+  const field = Object.getOwnPropertyDescriptor(image, 'base64');
+  return (
+    (prototype === Object.prototype || prototype === null) &&
+    Object.isFrozen(image) &&
+    field !== undefined &&
+    'value' in field
+  );
+}
+
+function imageFingerprint(image: { readonly base64: string }): string {
+  const fixed = hasFixedBytes(image);
+  const known = fixed ? fingerprintMemo.get(image) : undefined;
+  if (known !== undefined) return known;
+  const fingerprint = createHash('sha256')
+    .update(Buffer.from(image.base64, 'base64'))
+    .digest('hex');
+  if (fixed) fingerprintMemo.set(image, fingerprint);
+  return fingerprint;
+}
 
 /**
  * Whether a captured image is the canonical end of its path's retained
@@ -174,11 +199,7 @@ function classifyUncached(
   const latest = decisions[decisions.length - 1];
   if (!latest) return unverified('evidence-unavailable');
   const fingerprint =
-    image.state === 'present'
-      ? createHash('sha256')
-          .update(Buffer.from(image.base64, 'base64'))
-          .digest('hex')
-      : null;
+    image.state === 'present' ? imageFingerprint(image) : null;
   if (fingerprint !== latest.newFingerprint) return unverified('diverged');
   if (!chain.startsAbsent) return unverified('pre-log');
   if (chain.discontinuities > 0) return unverified('foreign-preimage');

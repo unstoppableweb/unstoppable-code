@@ -22,6 +22,7 @@ import type {
   OperationAcceptRequest,
   OperationAcceptResult,
   OperationChange,
+  OperationFailureWriteOptions,
   OperationLedger,
   OperationLedgerEvent,
   OperationListPage,
@@ -189,9 +190,11 @@ export type OperationServicePort = Omit<
   | 'withdrawCancelIntent'
   | 'recordRecovery'
   | 'listUnfinished'
+  | 'finishFailed'
+  | 'errorReferenceOf'
 > & {
   ready(): Promise<unknown>;
-};
+} & Partial<Pick<OperationService, 'finishFailed' | 'errorReferenceOf'>>;
 
 /**
  * A domain whose work runs in the ledger owner's process, not the one that
@@ -715,9 +718,54 @@ export class OperationService {
       error?: CanopyErrorPayload;
     },
   ): Promise<OperationRecord> {
-    const change = (await this.ready()).finish(operationId, terminal);
+    return (await this.writeTerminal(operationId, terminal)).operation;
+  }
+
+  /**
+   * {@link finish} as `failed`, through the same write, also returning the
+   * reference the ledger stored for the failure (CAN-8606) so the caller's
+   * reply can carry it. `errorReference` is ledger-internal: no handler or
+   * wire field supplies it. A repeated finish stores nothing and returns
+   * none.
+   */
+  async finishFailed(
+    operationId: string,
+    error: CanopyErrorPayload | undefined,
+    options: OperationFailureWriteOptions = {},
+  ): Promise<{ operation: OperationRecord; errorReference?: string }> {
+    const change = await this.writeTerminal(
+      operationId,
+      { status: 'failed', ...(error && { error }) },
+      options,
+    );
+    return {
+      operation: change.operation,
+      ...(change.errorReference !== undefined && {
+        errorReference: change.errorReference,
+      }),
+    };
+  }
+
+  /**
+   * The reference stored with an operation's recorded failure, for the call
+   * that replays it (CAN-8606). Internal: no query or stream handler reads it.
+   */
+  async errorReferenceOf(operationId: string): Promise<string | undefined> {
+    return (await this.ready()).errorReferenceOf(operationId);
+  }
+
+  private async writeTerminal(
+    operationId: string,
+    terminal: {
+      status: OperationTerminalStatus;
+      outcome?: CanopyJsonValue;
+      error?: CanopyErrorPayload;
+    },
+    options: OperationFailureWriteOptions = {},
+  ): Promise<OperationChange> {
+    const change = (await this.ready()).finish(operationId, terminal, options);
     this.publish(change.event);
-    return change.operation;
+    return change;
   }
 
   /**

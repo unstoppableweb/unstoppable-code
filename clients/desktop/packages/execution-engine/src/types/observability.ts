@@ -283,6 +283,17 @@ export interface RemotePushSummary {
   other: { pushes: number; bytes: number };
   /** Pushes the forwarder dropped as broadcast duplicates. */
   duplicateDrops: number;
+  /**
+   * The session's transport as the window closed (CAN-8954). Absent from
+   * records written before it was added.
+   */
+  transport?: {
+    state: 'active' | 'suspended' | 'resuming' | 'closed';
+    /** Sealed frames held for a resume plus serialized messages queued. */
+    heldBytes: number;
+    /** Frames the relay connection holds for every peer, socket included. */
+    relayQueuedBytes?: number;
+  };
 }
 
 export interface ObservabilityApi {

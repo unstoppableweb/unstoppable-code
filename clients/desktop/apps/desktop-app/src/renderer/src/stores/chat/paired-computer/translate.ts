@@ -11,13 +11,38 @@ import {
   isDeliveryEditToken,
   type RemoteControlChatTabPluginSelections,
 } from '@canopy/protocol/remote-control/shell';
-import type { ChatPlanReviewApproval } from '@canopy/protocol/canopy-core';
+import {
+  CardStateV2Schema,
+  type CardStateV2,
+  type ChatPlanReviewApproval,
+} from '@canopy/protocol/canopy-core';
 import type { CodexSpeed } from '@canopy/protocol/automations';
 import type { ThinkingLevel } from '@canopy/protocol/thinking';
-import { readAntigravityVerification } from '@canopy/protocol/session-recovery';
+import {
+  readAntigravityVerification,
+  readSessionResumeFailure,
+} from '@canopy/protocol/session-recovery';
+import {
+  isAuthDependencyFailureShape,
+  readCodexAccountModelAccessFailure,
+  type AuthDependencyFailure,
+  type AuthRecoveryMethod,
+} from '@canopy/protocol/auth-recovery';
+import { isClaudeAiCreditsFallbackErrorCode } from '@canopy/protocol/llm-gateway';
 import { approvalSafetyDeniedInfoSchema } from '@canopy/protocol/approvals';
-import { isClaudeModsSkippedBlock } from '@canopy/agent-transcript';
-import { isWorkflowLaunchReceipt } from '@canopy/desktop-shared/lib/workflow-receipt';
+import {
+  delegationBlockId,
+  isClaudeModsSkippedBlock,
+} from '@canopy/agent-transcript';
+import { projectRemoteControlDelegationPart } from '@canopy/agent-transcript/remote-control/delegation-wire-projection';
+import {
+  isAgentDelegationCardData,
+  type AgentDelegationCardData,
+} from '@canopy/protocol/delegation';
+import {
+  isWorkflowLaunchReceipt,
+  parseWorkflowReceipt,
+} from '@canopy/desktop-shared/lib/workflow-receipt';
 import {
   isHostOnlyInputRequest,
   isInputLedger,
@@ -246,10 +271,25 @@ function pickRecordFields(
   return out;
 }
 
+/**
+ * A workflow launch receipt from that computer, rebuilt with only its task
+ * and run ids and summary (CAN-8572): its card reads the run on that
+ * computer by the chat's ids, so no dir or script path crosses. A receipt
+ * with no run id that's a run's stays the placeholder.
+ */
 function sanitizePairedWorkflowReceiptText(text: string): string {
-  return isWorkflowLaunchReceipt(text)
-    ? PAIRED_WORKFLOW_RECEIPT_PLACEHOLDER
-    : text;
+  if (!isWorkflowLaunchReceipt(text)) return text;
+  const { taskId, runId, summary } = parseWorkflowReceipt(text);
+  if (runId === undefined || !/^wf_[A-Za-z0-9_-]{1,128}$/.test(runId))
+    return PAIRED_WORKFLOW_RECEIPT_PLACEHOLDER;
+  return [
+    'Workflow launched in background.',
+    ...(taskId !== undefined && /^[A-Za-z0-9_-]{1,128}$/.test(taskId)
+      ? [`Task ID: ${taskId}`]
+      : []),
+    `Run ID: ${runId}`,
+    ...(summary !== undefined ? [`Summary: ${summary}`] : []),
+  ].join('\n');
 }
 
 function flattenTextContentForReceiptCheck(items: readonly unknown[]): string {
@@ -453,6 +493,68 @@ function mapValues<V, W>(
 const isOptionalString = (value: unknown): boolean =>
   value === undefined || typeof value === 'string';
 
+const MAX_PAIRED_AUTH_FAILURES = 32;
+
+function copyPairedAuthRecovery(
+  recovery: AuthRecoveryMethod,
+): AuthRecoveryMethod {
+  switch (recovery.kind) {
+    case 'provider_terminal':
+      return { kind: recovery.kind, provider: recovery.provider };
+    case 'mcp_oauth':
+      return {
+        kind: recovery.kind,
+        serverId: recovery.serverId,
+        configId: recovery.configId,
+      };
+    case 'settings_deeplink': {
+      const target = recovery.target;
+      return {
+        kind: recovery.kind,
+        target:
+          target.page === 'mcp-servers'
+            ? {
+                page: target.page,
+                ...(target.serverId !== undefined
+                  ? { serverId: target.serverId }
+                  : {}),
+              }
+            : target.page === 'integrations'
+              ? { page: target.page, integration: target.integration }
+              : { page: target.page, provider: target.provider },
+      };
+    }
+    default:
+      return { kind: recovery.kind };
+  }
+}
+
+/**
+ * A block's sign-in failures, each copied field by field (CAN-9186). Every
+ * well-formed one is kept, valid or not, so the card reads the same verdict
+ * as on that computer.
+ */
+function copyPairedAuthFailures(block: {
+  authFailure?: unknown;
+  authFailures?: unknown;
+}): AuthDependencyFailure[] | undefined {
+  // Bounded: a real turn lists a few dependencies.
+  const listed: readonly unknown[] = Array.isArray(block.authFailures)
+    ? block.authFailures.slice(0, MAX_PAIRED_AUTH_FAILURES)
+    : [];
+  const failures = [...listed, block.authFailure]
+    .filter(isAuthDependencyFailureShape)
+    .map((failure) => ({
+      dependencyClass: failure.dependencyClass,
+      dependencyId: failure.dependencyId,
+      displayName: failure.displayName,
+      failureClass: failure.failureClass,
+      recovery: copyPairedAuthRecovery(failure.recovery),
+      ...(failure.detail !== undefined ? { detail: failure.detail } : {}),
+    }));
+  return failures.length > 0 ? failures : undefined;
+}
+
 function sanitizePairedApprovalMode(
   mode: unknown,
 ): 'ask' | 'auto' | 'full-access' | undefined {
@@ -536,6 +638,19 @@ function sanitizePairedBlock(
       if (block.providerErrorDetails !== undefined) {
         sanitized.providerErrorDetails = block.providerErrorDetails;
       }
+      // Failure cards, which say where to act or act on that computer.
+      const authFailures = copyPairedAuthFailures(block);
+      if (authFailures) sanitized.authFailures = authFailures;
+      if (isClaudeAiCreditsFallbackErrorCode(block.errorCode))
+        sanitized.errorCode = block.errorCode;
+      const resumeFailure = readSessionResumeFailure(
+        block.sessionResumeFailure,
+      );
+      if (resumeFailure) sanitized.sessionResumeFailure = resumeFailure;
+      const modelAccess = readCodexAccountModelAccessFailure(
+        block.modelAccessFailure,
+      );
+      if (modelAccess) sanitized.modelAccessFailure = modelAccess;
       return sanitized;
     }
     case 'thinking':
@@ -573,6 +688,8 @@ function sanitizePairedBlock(
       if (block.outputTruncated === true) {
         sanitized.outputTruncated = true;
       }
+      const authFailures = copyPairedAuthFailures(block);
+      if (authFailures) sanitized.authFailures = authFailures;
       return sanitized;
     }
     case 'turn_timer': {
@@ -852,9 +969,140 @@ function sanitizePairedBlock(
             })),
         ),
       };
+    case 'delegated_agent_call':
+      return sanitizePairedDelegatedAgentBlock(deviceId, block);
     default:
       return makeUnsupportedPairedBlock();
   }
+}
+
+/**
+ * A delegated card's state from that computer (CAN-9185), which a loaded
+ * stream card overlays, so it shows when the delegation settles: bounded by
+ * its schema, without host output references, and with its delegation ids
+ * scoped to that computer. One that fails is undefined, and its change
+ * doesn't cross, so the card keeps what it showed.
+ */
+function pairedCardState(
+  deviceId: string,
+  value: unknown,
+): CardStateV2 | undefined {
+  const parsed = CardStateV2Schema.safeParse(value);
+  if (!parsed.success) return undefined;
+  const { canonical, childDelegationIds, stoppedBy, ...draft } = parsed.data;
+  const children = childDelegationIds?.map((id) =>
+    scopedPairedId(deviceId, id),
+  );
+  const stopper =
+    stoppedBy?.kind === 'agent' && stoppedBy.delegationId !== undefined
+      ? scopedPairedId(deviceId, stoppedBy.delegationId)
+      : undefined;
+  if (
+    children?.some((id) => id === undefined) ||
+    (stoppedBy?.kind === 'agent' &&
+      stoppedBy.delegationId !== undefined &&
+      stopper === undefined)
+  )
+    return undefined;
+  let shown: CardStateV2['canonical'];
+  if (canonical !== undefined) {
+    const {
+      finalTextRef: _final,
+      partialTextRef: _partial,
+      ...rest
+    } = canonical;
+    void _final;
+    void _partial;
+    shown = rest;
+  }
+  return {
+    ...draft,
+    ...optional(
+      'childDelegationIds',
+      children?.filter((id): id is string => id !== undefined),
+    ),
+    ...optional(
+      'stoppedBy',
+      stoppedBy?.kind === 'agent'
+        ? { ...stoppedBy, ...optional('delegationId', stopper) }
+        : stoppedBy,
+    ),
+    ...optional('canonical', shown),
+  };
+}
+
+/**
+ * A delegated agent's card from that computer (CAN-9185), through the bounded
+ * projection web Remote Control's cards use, with its delegation ids scoped to
+ * that computer. Host references (`partialTextRef`, `finalTextRef`) never
+ * cross, and tool and turn ids stay as the chat's own blocks carry them.
+ */
+function sanitizePairedDelegatedAgentBlock(
+  deviceId: string,
+  block: Extract<PersistedMessageBlock, { type: 'delegated_agent_call' }>,
+): PersistedMessageBlock {
+  const part = projectRemoteControlDelegationPart({
+    kind: 'agent',
+    data: { delegation: block, subBlocks: [] },
+  });
+  const projected: unknown = isPlainRecord(part?.data)
+    ? part.data.delegation
+    : undefined;
+  if (!isPlainRecord(projected)) return makeUnsupportedPairedBlock();
+  const fields: Record<string, unknown> = projected;
+  if (!isAgentDelegationCardData(projected))
+    return makeUnsupportedPairedBlock();
+  const card: AgentDelegationCardData = projected;
+  const text = (key: string): string =>
+    typeof fields[key] === 'string' ? fields[key] : '';
+  const { runGeneration } = card;
+  const { sequence, createdAt } = fields;
+  // Ids come from the block itself: the projection shortens strings in a large
+  // card, and the card matches its tool call and delegation by the full id.
+  const { parentTurnId, parentToolCallId } = block;
+  const children: unknown = block.childDelegationIds;
+  // Every delegation id is scoped to that computer; one that can't be (such
+  // as one already scoped to another authority) never crosses.
+  const delegationId = scopedPairedId(deviceId, block.delegationId);
+  const parentDelegationId =
+    block.parentDelegationId === undefined
+      ? undefined
+      : scopedPairedId(deviceId, block.parentDelegationId);
+  const childDelegationIds = Array.isArray(children)
+    ? children.map((id) => scopedPairedId(deviceId, id))
+    : undefined;
+  if (
+    (children !== undefined && !Array.isArray(children)) ||
+    runGeneration === undefined ||
+    typeof sequence !== 'number' ||
+    typeof createdAt !== 'number' ||
+    typeof parentTurnId !== 'string' ||
+    typeof parentToolCallId !== 'string' ||
+    delegationId === undefined ||
+    (block.parentDelegationId !== undefined &&
+      parentDelegationId === undefined) ||
+    childDelegationIds?.some((id) => id === undefined)
+  )
+    return makeUnsupportedPairedBlock();
+  return {
+    ...card,
+    type: 'delegated_agent_call',
+    delegationId,
+    agentBlockId: delegationBlockId(delegationId, runGeneration),
+    runGeneration,
+    sequence,
+    parentTurnId,
+    parentToolCallId,
+    createdAt,
+    selectedModelId: text('selectedModelId'),
+    runtimeModelId: text('runtimeModelId'),
+    targetHarnessId: text('targetHarnessId'),
+    ...optional('parentDelegationId', parentDelegationId),
+    ...optional(
+      'childDelegationIds',
+      childDelegationIds?.filter((id): id is string => id !== undefined),
+    ),
+  };
 }
 
 const PAIRED_MESSAGE_OPTIONAL_KEYS = [
@@ -1891,7 +2139,7 @@ export function qualifyChatStateSnapshot(
 export function qualifyChatStateChange(
   deviceId: string,
   change: ChatStateChange,
-): ChatStateChange {
+): ChatStateChange | null {
   switch (change.type) {
     case 'message.upserted':
       return {
@@ -1919,16 +2167,31 @@ export function qualifyChatStateChange(
         chatId: qualifyPairedId(deviceId, change.chatId),
         runtime: sanitizePairedRuntimeState(change.runtime, deviceId),
       };
-    case 'delegation.card_state_updated':
+    case 'delegation.card_state_updated': {
+      // One that can't cross whole is left out, never thrown on, so the rest
+      // of the commit still arrives and the card keeps what it showed.
+      const chatId = scopedPairedId(deviceId, change.chatId);
+      const delegationId = scopedPairedId(deviceId, change.delegationId);
+      const cardState = pairedCardState(deviceId, change.cardState);
+      if (
+        chatId === undefined ||
+        delegationId === undefined ||
+        cardState === undefined ||
+        !isPairedRevision(change.runGeneration) ||
+        !isPairedRevision(change.cardRevision) ||
+        !isPairedRevision(change.streamRevision)
+      )
+        return null;
       return {
         type: 'delegation.card_state_updated',
-        chatId: qualifyPairedId(deviceId, change.chatId),
-        delegationId: qualifyPairedId(deviceId, change.delegationId),
+        chatId,
+        delegationId,
         runGeneration: change.runGeneration,
         cardRevision: change.cardRevision,
         streamRevision: change.streamRevision,
-        cardState: change.cardState,
+        cardState,
       };
+    }
     case 'transcript.updated':
       return {
         type: 'transcript.updated',
@@ -2395,6 +2658,9 @@ function sanitizePairedEventData(deviceId: string, data: unknown): unknown {
         'task_type',
         'last_tool_name',
         'usage',
+        // The stop the host writes at session end, which backs no row
+        // (CAN-9401).
+        'canopy_synthetic',
       ]);
     case 'claude_terminal_transcript_sync': {
       const out = pickRecordFields(data, [
@@ -2457,17 +2723,11 @@ export function qualifyChatStateChangedEvent(
     if (change.type === 'tab.upserted' && !isPairedChatTab(change.tab)) {
       continue;
     }
-    // Paired computers do not expose local delegation transcript/card IPC, so
-    // delegated_agent_call blocks are replaced with placeholders and live card
-    // state deltas are dropped while keeping the commit revision continuous.
-    if (change.type === 'delegation.card_state_updated') {
-      continue;
-    }
     const qualified = qualifyChatStateChange(deviceId, change);
     // Active tab selection on paired computers is window-local; keep the
     // commit revision continuous without letting the paired host steal this
     // controller window's selected chat or panel focus.
-    if (qualified.type === 'tab.active_changed') continue;
+    if (qualified === null || qualified.type === 'tab.active_changed') continue;
     changes.push(qualified);
   }
   return {

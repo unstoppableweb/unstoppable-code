@@ -30,6 +30,7 @@ import {
   CanopyRuntimeDescriptorSchema,
   CONFIG_GRANTS,
   CORE_CONFIG_DOCUMENT_QUERY_DEFINITIONS,
+  CORE_ERROR_REFERENCE_CAPABILITY,
   CORE_WORKSPACE_RECORDS_INSTRUCTION_DEFINITIONS,
   CORE_WORKSPACE_RECORDS_QUERY_DEFINITIONS,
   WORKER_CODE_GRAPH_GENERATION_REPORT_CAPABILITY,
@@ -64,6 +65,7 @@ import type {
   BackgroundServiceLaunchFacts,
 } from '@canopy/desktop-shared/lib/background-service-status';
 import { getDaemonCodeGraphQueue } from './daemon-code-graph-queue';
+import { closeDaemonCodeGraphBuildStatus } from '../code-graph/daemon-code-graph-build-status';
 import { getDaemonExecutionStatus } from './daemon-execution-status';
 import type { WorkspaceCommitEventBinding } from './workspace-commit-events';
 
@@ -473,6 +475,7 @@ export function getElectronDaemonConnections(): ElectronDaemonConnectionService<
       // The resource monitor follows the daemon's status (CAN-5690).
       if (!stopped) getDaemonExecutionStatus().observe(session);
     },
+    onLeaseActive: notifyLeaseActive,
     onReachability: (event) => {
       getElectronDaemonHealth().observe(event);
       // A lease reconnect, as after a respawn, reaches without onSession.
@@ -546,6 +549,30 @@ function notifyReached(): void {
       // A listener never fails the connection or the others.
     }
   }
+}
+
+/** Notified each time an interface session's lease is active on its client. */
+const leaseActiveListeners = new Set<() => void>();
+
+function notifyLeaseActive(): void {
+  for (const listener of Array.from(leaseActiveListeners)) {
+    try {
+      listener();
+    } catch {
+      // A listener never fails the lease or the others.
+    }
+  }
+}
+
+/**
+ * Each time an interface session's lease is active on its adopted client, as
+ * after a reconnect; a reach comes before that. Returns the unsubscribe.
+ */
+export function onElectronDaemonLeaseActive(listener: () => void): () => void {
+  leaseActiveListeners.add(listener);
+  return () => {
+    leaseActiveListeners.delete(listener);
+  };
 }
 
 function settlingFirstAttach(
@@ -697,6 +724,9 @@ async function connectTrusted(
     clientCapabilities: [
       WORKER_CODE_GRAPH_GENERATION_REPORT_CAPABILITY,
       WORKER_CODE_GRAPH_READ_REPORT_CAPABILITY,
+      // Only this verified connection keeps daemon failure references
+      // (CAN-8606); every other client drops them.
+      CORE_ERROR_REFERENCE_CAPABILITY,
     ],
     definitions: ELECTRON_DAEMON_DEFINITIONS,
   });
@@ -1016,5 +1046,6 @@ export async function disposeElectronDaemonConnections(): Promise<void> {
     .catch(() => undefined);
   getDaemonExecutionStatus().close();
   getDaemonCodeGraphQueue().close();
+  closeDaemonCodeGraphBuildStatus();
   await connections?.dispose();
 }

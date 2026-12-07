@@ -22,6 +22,34 @@ import {
   type ElectronDaemonClient,
 } from '../electron-daemon-host';
 import { INTERFACE_RELAY_ALLOWLIST } from '../renderer-relay/interface-allowlist.generated';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { CanopyClientError } from '@canopy/core-client';
+import { ScriptHookSettingsRefusedError } from '@canopy/core-runtime/node/w5/workspace-metadata/settings';
+import type { CoreWorkspaceHooksUpdateParams } from '@canopy/protocol/canopy-core';
+import { SHARED_CONTAINER_VIEWER_PROJECT_ID } from '@canopy/desktop-shared/types';
+import {
+  createDaemonHookSettingsRoute,
+  DAEMON_HOOK_SETTINGS_PLATFORMS,
+  registerDaemonHookSettingsRoute,
+  routeWorkspaceHooksUpdate,
+  type DaemonHookSettingsClient,
+  type DaemonHookSettingsRoute,
+  type DaemonHookSettingsRouteOptions,
+} from '../../lib/daemon-hook-settings-route';
+import { LOCAL_DESKTOP_AUTHORITY_ID } from '../desktop-runtime-identity';
+import { projectedWorkspaceGuardedCommands } from '../workspace-guarded-dispatch';
+import {
+  runWorkspaceMetadataProjection,
+  takeWorkspaceMetadataProjection,
+  WorkspaceMetadataProjectionAnswered,
+} from '../workspace-metadata-dispatch';
+import {
+  bridgeCaller,
+  FakeSender,
+  localCaller,
+} from './daemon-files-route-harness';
 import {
   ELECTRON_DAEMON_OWNER_DEFINITIONS,
   type ElectronDaemonOwnerClient,
@@ -263,6 +291,439 @@ describe('only Electron main imports in process (CAN-7523)', () => {
       await expect(run(caller)).rejects.toMatchObject({
         payload: { kind: 'permission_denied' },
       });
+  });
+});
+
+describe('hook settings saves on the daemon route (CAN-4413)', () => {
+  describe('the route', () => {
+    /**
+     * Electron main sends the local window's own hook saves to the daemon on
+     * macOS and Linux (CAN-4413), with the execution context it captured for
+     * them. Windows, a daemon latched or found unreachable before the send and
+     * one that doesn't offer the operation keep the save in process, as does any
+     * caller but the window's own IPC caller. After the send nothing falls back:
+     * a lost answer is refused as "may have completed" after one send, and a
+     * settings refusal keeps the in-process boundary's type.
+     */
+    const KEY = 'golden-key';
+    const ORG = 'org:11111111-1111-4111-8111-111111111111';
+    const SETS_HOOKS: CoreWorkspaceHooksUpdateParams = {
+      workspaceId: 'golden-ws',
+      change: {
+        kind: 'replace',
+        hooks: { worktree_created: [{ type: 'chat', prompt: 'review' }] },
+      },
+      _meta: { idempotencyKey: KEY },
+    };
+    const CLEARS_HOOKS: CoreWorkspaceHooksUpdateParams = {
+      workspaceId: 'golden-ws',
+      change: { kind: 'replace' },
+      _meta: { idempotencyKey: KEY },
+    };
+
+    interface Harness {
+      readonly run: (
+        params?: CoreWorkspaceHooksUpdateParams,
+      ) => Promise<unknown>;
+      readonly instruction: jest.Mock<
+        Promise<unknown>,
+        [string, unknown, unknown]
+      >;
+      readonly session: jest.Mock;
+      readonly capture: jest.Mock;
+      readonly onFallback: jest.Mock;
+      readonly connection: AbortController;
+    }
+
+    function harness(
+      reply: () => Promise<unknown>,
+      overrides: Partial<DaemonHookSettingsRouteOptions> & {
+        offered?: boolean;
+        context?: string;
+      } = {},
+    ): Harness {
+      const connection = new AbortController();
+      const instruction = jest.fn<Promise<unknown>, [string, unknown, unknown]>(
+        () => reply(),
+      );
+      const client = {
+        instruction,
+        signal: connection.signal,
+        manifest: {
+          has: (kind: string, name: string): boolean =>
+            kind === 'operations' &&
+            name === 'core.workspace.hooks.update' &&
+            overrides.offered !== false,
+        },
+      } as unknown as DaemonHookSettingsClient;
+      const session = jest.fn<Promise<DaemonHookSettingsClient>, []>(() =>
+        Promise.resolve(client),
+      );
+      const capture = jest.fn<Promise<string | undefined>, []>(() =>
+        Promise.resolve(overrides.context),
+      );
+      const onFallback = jest.fn();
+      const route = createDaemonHookSettingsRoute({
+        platform: 'darwin',
+        session,
+        unreachableReason: (error) =>
+          error instanceof Error && error.message === 'unreachable'
+            ? 'connection_lost'
+            : null,
+        onFallback,
+        captureExecutionContext: capture,
+        ...overrides,
+      });
+      return {
+        run: (params = SETS_HOOKS) => route.run(params),
+        instruction,
+        session,
+        capture,
+        onFallback,
+        connection,
+      };
+    }
+
+    const caught = (pending: Promise<unknown>): Promise<unknown> =>
+      pending.then(
+        () => 'answered',
+        (error: unknown) => error,
+      );
+
+    it('R1 selects macOS and Linux, and keeps Windows in process', () => {
+      expect(DAEMON_HOOK_SETTINGS_PLATFORMS).toEqual({
+        darwin: true,
+        linux: true,
+        win32: false,
+      });
+    });
+
+    it('R2 sends a save that sets hooks once, with the context main captured', async () => {
+      const h = harness(() => Promise.resolve({}), { context: ORG });
+      await expect(h.run()).resolves.toBe(true);
+      expect(h.instruction.mock.calls).toEqual([
+        [
+          'core.workspace.hooks.update',
+          {
+            ...SETS_HOOKS,
+            _meta: { idempotencyKey: KEY, hookExecutionContext: ORG },
+          },
+          { signal: h.connection.signal },
+        ],
+      ]);
+    });
+
+    it('R3 sends null while organization projects are off, and no context for a save that sets no hooks', async () => {
+      const off = harness(() => Promise.resolve({}));
+      await off.run();
+      expect(off.instruction.mock.calls[0]?.[1]).toMatchObject({
+        _meta: { idempotencyKey: KEY, hookExecutionContext: null },
+      });
+      const clears = harness(() => Promise.resolve({}), { context: ORG });
+      await clears.run(CLEARS_HOOKS);
+      expect(clears.capture).not.toHaveBeenCalled();
+      expect(clears.instruction.mock.calls[0]?.[1]).toEqual(CLEARS_HOOKS);
+    });
+
+    it('R4 keeps the save in process on Windows, on an unknown platform and while the daemon is latched, never opening a session', async () => {
+      for (const overrides of [
+        { platform: 'win32' as const },
+        { platform: null },
+        { reachable: (): boolean => false },
+      ]) {
+        const h = harness(() => Promise.resolve({}), overrides);
+        await expect(h.run()).resolves.toBe(false);
+        expect(h.session).not.toHaveBeenCalled();
+        expect(h.capture).not.toHaveBeenCalled();
+      }
+    });
+
+    it('R5 keeps the save in process when the daemon is unreachable before the send or does not offer the operation', async () => {
+      const unreachable = harness(() => Promise.resolve({}), {
+        session: () => Promise.reject(new Error('unreachable')),
+      });
+      await expect(unreachable.run()).resolves.toBe(false);
+      expect(unreachable.onFallback.mock.calls).toEqual([['connection_lost']]);
+      const notOffered = harness(() => Promise.resolve({}), { offered: false });
+      await expect(notOffered.run()).resolves.toBe(false);
+      expect(notOffered.instruction).not.toHaveBeenCalled();
+    });
+
+    it('R6 refuses a lost answer as "may have completed" after one send', async () => {
+      for (const reply of [
+        (): Promise<unknown> => Promise.reject(new Error('socket closed')),
+        (): Promise<unknown> =>
+          Promise.reject(
+            new CanopyClientError({
+              kind: 'unavailable',
+              message: 'lost',
+              retry: { kind: 'same_idempotency_key' },
+            }),
+          ),
+      ]) {
+        const h = harness(reply);
+        await expect(caught(h.run())).resolves.toMatchObject({
+          payload: {
+            kind: 'unavailable',
+            details: { idempotencyKey: KEY },
+            retry: { kind: 'same_idempotency_key' },
+          },
+        });
+        expect(h.instruction).toHaveBeenCalledTimes(1);
+      }
+    });
+
+    it('R7 answers a settings refusal as the in-process boundary types it, and any other refusal as typed', async () => {
+      const notFound = harness(() =>
+        Promise.reject(
+          new CanopyClientError({
+            kind: 'not_found',
+            message: 'Repo r not found in project golden-ws',
+            details: { reason: 'not-found' },
+            retry: { kind: 'never' },
+          }),
+        ),
+      );
+      const refused = await caught(notFound.run());
+      expect(refused).toBeInstanceOf(ScriptHookSettingsRefusedError);
+      expect(refused).toMatchObject({ reason: 'not-found' });
+      const denied = harness(() =>
+        Promise.reject(
+          new CanopyClientError({
+            kind: 'permission_denied',
+            message: 'This hook change is unavailable on this host.',
+            retry: { kind: 'never' },
+          }),
+        ),
+      );
+      await expect(caught(denied.run())).resolves.toMatchObject({
+        payload: { kind: 'permission_denied' },
+      });
+    });
+
+    describe('only the local window takes the route (CAN-4413)', () => {
+      let sent: unknown[];
+      let unregister: () => void;
+      const route: DaemonHookSettingsRoute = {
+        run: (params) => {
+          sent.push(params);
+          return Promise.resolve(true);
+        },
+      };
+      beforeEach(() => {
+        sent = [];
+        unregister = registerDaemonHookSettingsRoute(route);
+      });
+      afterEach(() => unregister());
+
+      const request = {
+        workspaceId: 'golden-ws',
+        change: { kind: 'replace' as const, hooks: undefined },
+        source: 'desktop' as const,
+      };
+
+      it('W1 sends the window IPC caller main derived for its window', async () => {
+        const local = localCaller(new FakeSender(7));
+        await expect(routeWorkspaceHooksUpdate(request, local)).resolves.toBe(
+          true,
+        );
+        expect(sent).toHaveLength(1);
+      });
+
+      it('W2 keeps every other caller in process, including the window-client principal rows', async () => {
+        const sender = new FakeSender(7);
+        const local = localCaller(sender);
+        const relay = (surface: string): typeof local => ({
+          ...local,
+          principalId: `local-desktop-renderer:${surface}`,
+          clientInstanceId:
+            'renderer-relay:2f6c1c0e-58a9-4d6b-9a52-6d2f0c1e7b31',
+        });
+        for (const caller of [
+          undefined,
+          bridgeCaller(sender, 'controller'),
+          {
+            ...local,
+            interfaceKind: 'mcp' as const,
+            clientInstanceId: 'agent-action:chat-1',
+          },
+          relay('app-advisor'),
+          relay('main'),
+          { ...local, principalId: 'remote-device:controller' },
+          { ...local, principalId: 'local-desktop-renderer:main' },
+        ])
+          await expect(
+            routeWorkspaceHooksUpdate(request, caller),
+          ).resolves.toBe(false);
+        expect(sent).toEqual([]);
+      });
+
+      it('W3 keeps a read-only or fence-reserved workspace in process', async () => {
+        const local = localCaller(new FakeSender(7));
+        for (const workspaceId of ['shared-container-viewer'])
+          await expect(
+            routeWorkspaceHooksUpdate({ ...request, workspaceId }, local),
+          ).resolves.toBe(false);
+        expect(sent).toEqual([]);
+      });
+    });
+
+    it('S1 main registers the route once at startup and settles routed saves at quit', () => {
+      const index = readFileSync(join(__dirname, '../../index.ts'), 'utf8');
+      expect(
+        index.match(/registerDesktopDaemonHookSettingsRoute\(\);/g),
+      ).toHaveLength(1);
+      expect(index).toContain("'daemon-hook-settings'");
+      expect(index).toContain('settleDaemonHookSettingsSaves');
+    });
+  });
+
+  describe('the window funnel', () => {
+    /**
+     * Every hook settings save reaches main's boundary, `updateWorkspaceHooks`,
+     * through the projected `core.workspace.hooks.update`. With the daemon route
+     * registered, only the local desktop window's own IPC save is sent to the
+     * daemon, writing nothing in process (CAN-4413). Every other caller runs the
+     * core-runtime command in process, over main's manifest editor, so its
+     * refusals are the boundary's own.
+     */
+    const run = jest.fn<
+      ReturnType<DaemonHookSettingsRoute['run']>,
+      Parameters<DaemonHookSettingsRoute['run']>
+    >(() => Promise.resolve(true));
+    let release: () => void = () => undefined;
+    let dataDir = '';
+    let originalDataDir: string | undefined;
+
+    beforeEach(() => {
+      run.mockClear();
+      release = registerDaemonHookSettingsRoute({ run });
+      dataDir = mkdtempSync(join(tmpdir(), 'can4413-funnel-'));
+      originalDataDir = process.env.CANOPY_DATA_DIR;
+      process.env.CANOPY_DATA_DIR = dataDir;
+    });
+    afterEach(() => {
+      release();
+      if (originalDataDir === undefined) delete process.env.CANOPY_DATA_DIR;
+      else process.env.CANOPY_DATA_DIR = originalDataDir;
+      rmSync(dataDir, { recursive: true, force: true });
+    });
+
+    const caught = (pending: Promise<unknown>): Promise<unknown> =>
+      pending.then(
+        () => 'answered',
+        (error: unknown) => error,
+      );
+
+    const WINDOW: CanopyCallerDescriptor = {
+      principalId: 'local-desktop-user',
+      clientInstanceId: 'electron-web-contents:7',
+      authorityId: LOCAL_DESKTOP_AUTHORITY_ID,
+      interfaceKind: 'desktop',
+      grants: ['core.workspace.write'],
+    };
+
+    const ipc = (
+      caller: CanopyCallerDescriptor,
+    ): ReturnType<typeof projectedWorkspaceGuardedCommands> =>
+      projectedWorkspaceGuardedCommands({
+        caller,
+        dispatcher: {
+          instruction: jest.fn(async (): Promise<never> => {
+            const projection = takeWorkspaceMetadataProjection(
+              'core.workspace.hooks.update',
+            );
+            if (projection) await runWorkspaceMetadataProjection(projection);
+            throw new WorkspaceMetadataProjectionAnswered();
+          }),
+          query: jest.fn(),
+        } as never,
+      });
+
+    const save = (
+      workspaceId = 'golden-ws',
+    ): Parameters<
+      ReturnType<typeof projectedWorkspaceGuardedCommands>['updateHooks']
+    >[0] => ({
+      workspaceId,
+      change: {
+        kind: 'replace',
+        hooks: { worktree_created: [{ type: 'chat', prompt: 'review' }] },
+      },
+      source: 'desktop',
+    });
+
+    it("F1 sends the local window's own save to the daemon once, writing nothing in process", async () => {
+      await ipc(WINDOW).updateHooks(save());
+      expect(run).toHaveBeenCalledTimes(1);
+      expect(run.mock.calls[0]?.[0]).toMatchObject({
+        workspaceId: 'golden-ws',
+        change: { kind: 'replace' },
+      });
+    });
+
+    it("F2 runs any other caller's save in process, refused there as the boundary refuses it", async () => {
+      const relay: CanopyCallerDescriptor = {
+        ...WINDOW,
+        principalId: 'local-desktop-renderer:main',
+        clientInstanceId: 'renderer-relay:6f1c2a9e-1d55-4b0a-9c8e-0a1b2c3d4e5f',
+      };
+      const refused = await caught(ipc(relay).updateHooks(save()));
+      expect(run).not.toHaveBeenCalled();
+      expect(refused).toBeInstanceOf(ScriptHookSettingsRefusedError);
+      expect(refused).toMatchObject({ reason: 'configuration-unavailable' });
+    });
+
+    it('F3 keeps a read-only scope in process with its own refusal', async () => {
+      const refused = await caught(
+        ipc(WINDOW).updateHooks(save(SHARED_CONTAINER_VIEWER_PROJECT_ID)),
+      );
+      expect(run).not.toHaveBeenCalled();
+      expect(refused).toMatchObject({ reason: 'read-only-scope' });
+    });
+
+    it("F4 every hook settings channel saves through the window's projected core.workspace.hooks.update", () => {
+      // project:save-hooks, workspace:save-hooks and workspace:save-repo-hooks
+      // each hand their update to guardedCommands(event).updateHooks, which is
+      // the projection F1-F3 drive, so the event's own caller decides the route.
+      const source = readFileSync(
+        join(__dirname, '../../ipc/hooks.ts'),
+        'utf8',
+      );
+      for (const channel of [
+        'projectSaveHooks',
+        'workspaceSaveHooks',
+        'workspaceSaveRepoHooks',
+      ]) {
+        const at = source.indexOf(`IPC_CHANNELS.${channel},`);
+        expect(at).toBeGreaterThan(-1);
+        const handler = source.slice(
+          at,
+          source.indexOf('registerIpcHandler(', at),
+        );
+        expect(handler).toContain('guardedCommands(event).updateHooks(update)');
+      }
+    });
+
+    it('F5 main refuses a hookExecutionContext from any caller, capturing its own', async () => {
+      const { desktopWorkspaceGuardedHost } =
+        await import('../../lib/workspace-guarded-host');
+      for (const hookExecutionContext of ['personal', null]) {
+        const refused = await caught(
+          desktopWorkspaceGuardedHost.updateHooks(
+            {
+              workspaceId: 'golden-ws',
+              change: { kind: 'replace' },
+              hookExecutionContext,
+            },
+            { caller: WINDOW, idempotencyKey: 'golden-key' },
+          ),
+        );
+        expect(refused).toBeInstanceOf(ScriptHookSettingsRefusedError);
+        expect(refused).toMatchObject({ reason: 'invalid-request' });
+      }
+      expect(run).not.toHaveBeenCalled();
+    });
   });
 });
 

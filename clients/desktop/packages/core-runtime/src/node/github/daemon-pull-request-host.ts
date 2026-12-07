@@ -1,4 +1,5 @@
 import { join } from 'node:path';
+import { APP_SCOPE_PROJECT_IDS } from '@canopy/protocol/chat-targets';
 import { WORKSPACE_ROOT_REPO_ID } from '@canopy/protocol/ui-labels';
 import { readNodeW5File } from '../w5/file-store';
 import { createW5RecordImageReaders } from '../w5/record-image-repositories';
@@ -76,10 +77,11 @@ export interface DaemonPullRequestHostOptions {
 }
 
 /**
- * The daemon's `core.pullRequest` read host (CAN-4109): a recorded
- * repository's workspace manifest names its checkout, and that checkout's
- * `origin` names the GitHub repository at call time. Writes stay with the
- * desktop, so write access resolves nothing here.
+ * The daemon's `core.pullRequest` host (CAN-4109): a recorded repository's
+ * workspace manifest names its checkout, and that checkout's `origin` names
+ * the GitHub repository at call time. Write access resolves the same way,
+ * except that the shared-container viewer's read-only scope resolves nothing
+ * for a write, as the desktop refuses it.
  */
 export function createDaemonPullRequestHost(
   options: DaemonPullRequestHostOptions,
@@ -91,7 +93,11 @@ export function createDaemonPullRequestHost(
   return {
     github: options.github,
     async resolveRepository({ workspaceId, repoId }, access) {
-      if (access === 'write') return null;
+      if (
+        access === 'write' &&
+        workspaceId === APP_SCOPE_PROJECT_IDS.sharedContainerViewer
+      )
+        return null;
       const manifest = await manifests.read(workspaceId);
       if (manifest.authority !== 'ok') return null;
       const location = recordedLocation(manifest.document, repoId);

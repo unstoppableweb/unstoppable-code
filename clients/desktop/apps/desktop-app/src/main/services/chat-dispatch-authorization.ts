@@ -119,6 +119,22 @@ export function assertSidebarChangeAuthorized(
     );
 }
 
+/**
+ * A remote controller's Summary Refresh, held to its pairing (CAN-8903): the
+ * run it starts here is a model run on this computer's credits.
+ */
+export function assertSummaryRefreshAuthorized(
+  canCommit: ChatPairingCheck | undefined,
+): void {
+  if (canCommit?.() === false)
+    throw classifyError(
+      new ChatSendAuthorizationRevokedError(
+        SIDEBAR_CHANGE_AUTHORIZATION_REVOKED_MESSAGE,
+      ),
+      'input.remote_summary_refresh_refused',
+    );
+}
+
 /** A remote controller's tracked plan change, held to its pairing (CAN-8632). */
 export function assertPlanChangeAuthorized(
   canCommit: ChatPairingCheck | undefined,

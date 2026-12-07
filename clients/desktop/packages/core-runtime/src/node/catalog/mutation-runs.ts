@@ -9,6 +9,7 @@ import type {
   OperationRecord,
 } from '@canopy/protocol/canopy-core';
 import { isBoundedCanopyJsonValue } from '@canopy/protocol/canopy-core';
+import { createErrorReferenceId } from '@canopy/protocol/app-errors';
 import { stableStringify } from '@canopy/protocol/plans';
 import { CanopyOperationError } from '../../runtime/errors';
 import type { CanopyHandlerContext } from '../../runtime/types';
@@ -64,8 +65,32 @@ export interface CatalogMutationRequest<Result extends CanopyJsonValue> {
 }
 
 type TerminalOutcome =
-  | { status: 'completed'; outcome: CanopyJsonValue; error?: undefined }
-  | { status: 'failed'; error: CanopyErrorPayload; outcome?: undefined };
+  | {
+      status: 'completed';
+      outcome: CanopyJsonValue;
+      error?: undefined;
+      errorReference?: undefined;
+    }
+  | {
+      status: 'failed';
+      error: CanopyErrorPayload;
+      outcome?: undefined;
+      /** Minted when the first write failed, so the deferred one stores it. */
+      errorReference?: string;
+    };
+
+/** `error` as a caller sees it, with the failure's reference (CAN-8606). */
+function withReference(
+  error: CanopyOperationError,
+  errorReference: string | undefined,
+): CanopyOperationError {
+  return errorReference === undefined
+    ? error
+    : new CanopyOperationError(
+        { ...error.payload, referenceId: errorReference },
+        error.runtimeCause,
+      );
+}
 
 const FINISH_RETRY_DELAYS_MS = [250, 1_000, 4_000, 15_000, 60_000] as const;
 
@@ -173,25 +198,35 @@ export class CatalogMutationRuns {
         result = await request.effect();
       } catch (error) {
         const { payload, thrown } = failure(error);
-        await this.finishQuietly(operationId, {
+        const errorReference = await this.finishQuietly(operationId, {
           status: 'failed',
           error: payload,
         });
-        throw thrown;
+        throw withReference(thrown, errorReference);
       }
       const terminal = terminalOf(result);
-      await this.finishQuietly(operationId, terminal);
+      const errorReference = await this.finishQuietly(operationId, terminal);
       if (terminal.status === 'failed')
-        throw new CanopyOperationError(terminal.error);
+        throw withReference(
+          new CanopyOperationError(terminal.error),
+          errorReference,
+        );
       return result;
     }
     if (admitted.status === 'replay-expired') throw finishedError();
     if (admitted.status === 'replay')
-      return replay(admitted.operation, request);
+      return replay(
+        admitted.operation,
+        request,
+        await this.storedReference(operationId),
+      );
     const unrecorded = await this.settleUnrecorded(operationId);
+    const settled =
+      unrecorded ?? (await this.operations.waitForTerminal(operationId));
     return replay(
-      unrecorded ?? (await this.operations.waitForTerminal(operationId)),
+      settled,
       request,
+      unrecorded?.errorReference ?? (await this.storedReference(operationId)),
     );
   }
 
@@ -329,24 +364,69 @@ export class CatalogMutationRuns {
    * process that dies first leaves the record running for restart
    * reconciliation.
    */
+  /**
+   * Records `terminal` and returns the reference a failure was stored with.
+   * A failure's reference is minted before the first write and kept with an
+   * unrecorded terminal, so the reply, the stored row and the deferred write
+   * carry the same one even when a write commits and then throws (CAN-8606).
+   * A process that ends first loses it, and the restart's reconciliation
+   * records a new one.
+   */
   private async finishQuietly(
     operationId: string,
     terminal: TerminalOutcome,
-  ): Promise<void> {
-    if (await this.tryFinish(operationId, terminal)) return;
-    this.unrecorded.set(operationId, terminal);
+  ): Promise<string | undefined> {
+    const pending: TerminalOutcome =
+      terminal.status === 'failed' && terminal.errorReference === undefined
+        ? { ...terminal, errorReference: createErrorReferenceId() }
+        : terminal;
+    const written = await this.tryFinish(operationId, pending);
+    if (written.recorded) return written.errorReference;
+    this.unrecorded.set(operationId, pending);
     this.scheduleRetry(operationId, 0);
+    return pending.status === 'failed' ? pending.errorReference : undefined;
   }
 
   private async tryFinish(
     operationId: string,
     terminal: TerminalOutcome,
-  ): Promise<boolean> {
+  ): Promise<
+    { recorded: true; errorReference?: string } | { recorded: false }
+  > {
     try {
-      await this.operations.finish(operationId, terminal);
-      return true;
+      if (terminal.status === 'failed' && this.operations.finishFailed) {
+        const { errorReference } = await this.operations.finishFailed(
+          operationId,
+          terminal.error,
+          terminal.errorReference === undefined
+            ? {}
+            : { errorReference: terminal.errorReference },
+        );
+        return {
+          recorded: true,
+          ...(errorReference !== undefined && { errorReference }),
+        };
+      }
+      await this.operations.finish(
+        operationId,
+        terminal.status === 'failed'
+          ? { status: 'failed', error: terminal.error }
+          : terminal,
+      );
+      return { recorded: true };
     } catch {
-      return false;
+      return { recorded: false };
+    }
+  }
+
+  /** The reference stored with a recorded failure, for its replay. */
+  private async storedReference(
+    operationId: string,
+  ): Promise<string | undefined> {
+    try {
+      return await this.operations.errorReferenceOf?.(operationId);
+    } catch {
+      return undefined;
     }
   }
 
@@ -356,7 +436,7 @@ export class CatalogMutationRuns {
   ): Promise<TerminalOutcome | null> {
     const terminal = this.unrecorded.get(operationId);
     if (!terminal) return null;
-    if (await this.tryFinish(operationId, terminal))
+    if ((await this.tryFinish(operationId, terminal)).recorded)
       this.unrecorded.delete(operationId);
     return terminal;
   }
@@ -371,7 +451,7 @@ export class CatalogMutationRuns {
       void (async (): Promise<void> => {
         const terminal = this.unrecorded.get(operationId);
         if (!terminal) return;
-        if (await this.tryFinish(operationId, terminal))
+        if ((await this.tryFinish(operationId, terminal)).recorded)
           this.unrecorded.delete(operationId);
         else this.scheduleRetry(operationId, attempt + 1);
       })();
@@ -394,7 +474,14 @@ function replay<Result extends CanopyJsonValue>(
     error?: OperationRecord['error'];
   },
   request: Pick<CatalogMutationRequest<Result>, 'codes' | 'decode'>,
+  errorReference?: string,
 ): Result {
+  const failed = (payload: CanopyErrorPayload): CanopyOperationError =>
+    new CanopyOperationError(
+      errorReference === undefined
+        ? payload
+        : { ...payload, referenceId: errorReference },
+    );
   switch (record.status) {
     case 'completed': {
       const decoded =
@@ -406,15 +493,15 @@ function replay<Result extends CanopyJsonValue>(
     }
     case 'failed': {
       if (record.error?.code === 'core.operation.interrupted')
-        throw new CanopyOperationError({
+        throw failed({
           kind: 'failed_precondition',
           message:
             'A restart interrupted this change. It was not run again; refresh and send a new request.',
           retry: { kind: 'never' },
         });
-      if (!record.error) throw new CanopyOperationError(FAILED_PAYLOAD);
+      if (!record.error) throw failed(FAILED_PAYLOAD);
       const { code, ...rest } = record.error;
-      throw new CanopyOperationError(
+      throw failed(
         code !== undefined && isListedCode(code, request.codes)
           ? { ...rest, code }
           : rest,

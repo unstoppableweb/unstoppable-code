@@ -23,10 +23,8 @@ import {
   isGuestAllowedModelId,
   type ModelLibraryAccess,
 } from '@canopy/protocol/models';
-import {
-  describeLockedProviderReason,
-  isContinuableHarnessPair,
-} from '@/lib/chatProviderLock';
+import { describeLockedProviderReason } from '@/lib/chatProviderLock';
+import { isContinuableHarnessPair } from '@canopy/desktop-shared/lib/chat-continuation';
 import { connectProviderLabel } from '@canopy/ui-shared';
 import { brandText } from '@/lib/brand';
 import { getProviderLabel } from '@/lib/providerLabels';

@@ -35,7 +35,7 @@ import {
 } from '@canopy/agent-transcript/settlement';
 import { isUserTurnBoundary } from '@canopy/agent-transcript/lib/turn-boundary';
 import { isGatewayOnlyModel } from '@canopy/execution-engine/lib/gateway-model-availability';
-import { normalizePersistedUsage } from '@/lib/chatUsageNormalization';
+import { normalizePersistedUsage } from '@canopy/desktop-shared/lib/chat-usage-normalization';
 import type { ChatBlock, ChatMessage, ChatTab, PendingQuestion } from './types';
 import { isRecord } from './utils';
 import { nextMsgId } from './ids';

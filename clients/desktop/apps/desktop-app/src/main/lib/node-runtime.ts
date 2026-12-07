@@ -18,7 +18,11 @@ async function assertExecutable(file: string): Promise<void> {
   await access(file, constants.X_OK);
   const descriptor = await open(file, 'r');
   try {
-    const header = Buffer.alloc(4096);
+    const header = Buffer.alloc(
+      hostOperatingSystem() === 'win32' && process.arch === 'arm64'
+        ? 4122
+        : 4096,
+    );
     const { bytesRead: length } = await descriptor.read(
       header,
       0,
@@ -39,12 +43,22 @@ async function assertExecutable(file: string): Promise<void> {
         header.readUInt16LE(18) === (process.arch === 'arm64' ? 183 : 62);
     else if (hostOperatingSystem() === 'win32' && length >= 64) {
       const offset = header.readUInt32LE(0x3c);
-      valid =
-        offset <= length - 26 &&
-        header.toString('hex', 0, 2) === '4d5a' &&
-        header.toString('hex', offset, offset + 4) === '50450000' &&
-        header.readUInt16LE(offset + 4) === 0x8664 &&
-        header.readUInt16LE(offset + 24) === 0x20b;
+      if (process.arch === 'x64')
+        valid =
+          offset <= length - 26 &&
+          header.toString('hex', 0, 2) === '4d5a' &&
+          header.toString('hex', offset, offset + 4) === '50450000' &&
+          header.readUInt16LE(offset + 4) === 0x8664 &&
+          header.readUInt16LE(offset + 24) === 0x20b;
+      else if (process.arch === 'arm64')
+        valid =
+          offset >= 64 &&
+          offset <= 4096 &&
+          offset <= length - 26 &&
+          header.toString('hex', 0, 2) === '4d5a' &&
+          header.toString('hex', offset, offset + 4) === '50450000' &&
+          header.readUInt16LE(offset + 4) === 0xaa64 &&
+          header.readUInt16LE(offset + 24) === 0x20b;
     }
     if (!valid)
       throw new Error(
@@ -66,6 +80,7 @@ export async function getDesktopNodeRuntime(): Promise<{
       'darwin-arm64',
       'darwin-x64',
       'win32-x64',
+      'win32-arm64',
       'linux-x64',
       'linux-arm64',
     ].includes(target)

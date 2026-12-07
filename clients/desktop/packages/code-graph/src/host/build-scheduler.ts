@@ -596,6 +596,11 @@ export interface CodeGraphBuildScheduler {
   cancelAll(): Promise<void>;
   /** Replaces the single build-status listener; `null` clears it. */
   setBuildStatusListener(listener: CodeGraphBuildStatusListener | null): void;
+  /**
+   * Adds an observer that sees each build status right after that listener,
+   * in the same tick. Returns its removal.
+   */
+  observeBuildStatus(observer: CodeGraphBuildStatusListener): () => void;
   /** Replaces the single queue listener; `null` clears it. */
   setQueueListener(listener: CodeGraphGenerationQueueListener | null): void;
   readonly testHooks: {
@@ -894,6 +899,38 @@ export function createCodeGraphBuildScheduler(
     }
     record.lastBuildStatus = status;
     emitBuildStatus(record.key, status);
+  }
+
+  // Status observers (CAN-9073) ride the single listener slot: while any is
+  // registered the slot holds notifyBuildStatus, which calls the host's own
+  // listener first. setBuildStatusListener still replaces only that listener.
+  const statusObservers = new Set<CodeGraphBuildStatusListener>();
+  let hostStatusListener: CodeGraphBuildStatusListener | null = null;
+
+  function notifyBuildStatus(key: string, status: CodeGraphBuildStatus): void {
+    try {
+      hostStatusListener?.(key, status);
+    } catch {
+      // A misbehaving listener must never take down a code-graph build.
+    }
+    for (const observer of Array.from(statusObservers)) {
+      try {
+        observer(key, status);
+      } catch {
+        // Nor may an observer, and it never stops the others.
+      }
+    }
+  }
+
+  function observeCodeGraphBuildStatus(
+    observer: CodeGraphBuildStatusListener,
+  ): () => void {
+    statusObservers.add(observer);
+    statusListener = notifyBuildStatus;
+    return () => {
+      statusObservers.delete(observer);
+      if (statusObservers.size === 0) statusListener = hostStatusListener;
+    };
   }
 
   // --- Deferred derived analysis (the drain) ----------------------------------
@@ -2740,7 +2777,10 @@ export function createCodeGraphBuildScheduler(
     cancelAll: killAllBuilds,
     setBuildStatusListener(listener): void {
       statusListener = listener;
+      hostStatusListener = listener;
+      if (statusObservers.size > 0) statusListener = notifyBuildStatus;
     },
+    observeBuildStatus: observeCodeGraphBuildStatus,
     setQueueListener(listener): void {
       queueListener = listener;
     },

@@ -32,6 +32,7 @@ import {
   trackedPlanUpdateParams,
 } from '@canopy/desktop-shared/lib/tracked-plan-params';
 import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
+import { isPairedComputerId } from '@canopy/protocol/authority-qualified-id';
 import { isCoworkChatTarget } from '../lib/cowork';
 import { toSourceFileRootId } from '../lib/plans/tracked-plan-sources';
 import {
@@ -84,9 +85,21 @@ async function listOverChannels(
 }
 
 /** A worktree's tracked plans, and how many stored records were left out. */
+/**
+ * A task on another computer reads its plans from that computer, read only
+ * (CAN-7777): no plan read or write here reaches this computer for it.
+ */
+export function refusePairedTask(request: {
+  readonly projectId: string;
+}): void {
+  if (isPairedComputerId(request.projectId))
+    throw new Error('Plans of a task on another computer are read-only here.');
+}
+
 export async function listTrackedPlans(
   request: TrackedPlanListRequest,
 ): Promise<TrackedPlanListWithSkippedResult> {
+  refusePairedTask(request);
   if (isRemoteWindow()) return listOverChannels(request);
   const reply = await query('core.plan.list', { scope: scopeOf(request) });
   if (refusedForSize(reply)) return listOverChannels(request);
@@ -102,6 +115,7 @@ export async function listTrackedPlans(
 export async function getTrackedPlan(
   request: TrackedPlanGetRequest,
 ): Promise<TrackedPlanData | null> {
+  refusePairedTask(request);
   if (isRemoteWindow()) return window.api.activity.plans.get(request);
   const reply = await query('core.plan.get', {
     scope: scopeOf(request),
@@ -116,6 +130,7 @@ export async function getTrackedPlan(
 export async function listDetectedPlans(
   request: DetectedPlansListRequest,
 ): Promise<DetectedPlanEntry[]> {
+  refusePairedTask(request);
   if (isRemoteWindow()) return window.api.activity.detectedPlans.list(request);
   const reply = await query('core.plan.detected.list', {
     scope: scopeOf(request),
@@ -183,6 +198,7 @@ function writtenPlan(record: PlanRecord | null): TrackedPlanData {
 export async function createTrackedPlan(
   request: CreateTrackedPlanRequest,
 ): Promise<TrackedPlanData> {
+  refusePairedTask(request);
   if (isRemoteWindow()) return window.api.activity.plans.create(request);
   // Its own id lets a create whose reply is too large read its plan back. A
   // Cursor proposal without one merges into its chat's pending plan, so it
@@ -222,6 +238,7 @@ export async function createTrackedPlan(
 export async function updateTrackedPlan(
   request: UpdateTrackedPlanRequest,
 ): Promise<TrackedPlanData | null> {
+  refusePairedTask(request);
   if (isRemoteWindow()) return window.api.activity.plans.update(request);
   const reply = await instructOnce(
     'core.plan.update',
@@ -250,6 +267,7 @@ export async function updateTrackedPlan(
 export async function deleteTrackedPlan(
   request: DeleteTrackedPlanRequest,
 ): Promise<void> {
+  refusePairedTask(request);
   if (isRemoteWindow()) return window.api.activity.plans.delete(request);
   // A lost outcome stays unknown: core.plan.get answers null for a record it
   // can't read as well as for one that's gone, so no read confirms a delete.
@@ -273,8 +291,10 @@ export async function importTrackedPlan(
   request: ImportTrackedPlanRequest,
   worktreeRootRepoId?: string,
 ): Promise<TrackedPlanData | null> {
+  refusePairedTask(request);
   const { filePath } = request;
-  if (isRemoteWindow() || !filePath)
+  // The host queues an origin chat's instruction itself (CAN-9225).
+  if (isRemoteWindow() || !filePath || request.originChatId !== undefined)
     return (await window.api.activity.plans.import(request)).plan;
   const params = trackedPlanImportParams(scopeOf(request), {
     ...request,
@@ -310,6 +330,7 @@ export async function importTrackedPlan(
 export async function scanDetectedPlans(
   request: DetectedPlansScanRequest,
 ): Promise<DetectedPlansScanResponse> {
+  refusePairedTask(request);
   if (isRemoteWindow()) return window.api.activity.detectedPlans.scan(request);
   if (isCoworkChatTarget(request.projectId))
     return { entries: [], newlyDetected: [] };
@@ -342,6 +363,7 @@ export async function scanDetectedPlans(
 export async function updateDetectedPlan(
   request: DetectedPlanUpdateRequest,
 ): Promise<DetectedPlanEntry[]> {
+  refusePairedTask(request);
   if (isRemoteWindow())
     return window.api.activity.detectedPlans.update(request);
   const { bannerSeen, status, importedPlanId } = request;

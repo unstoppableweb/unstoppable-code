@@ -121,6 +121,21 @@ import {
 import { resolveRepository } from '../canopy-runtime/worker-git-adapter';
 import { workspaceManifestReadable } from '../lib/worktree-health';
 import { FakeSender } from '../canopy-runtime/__tests__/daemon-files-route-harness';
+import { createReachableDaemonGitRoute } from '../canopy-runtime/daemon-git-reachability';
+import type { DaemonGitQueryClient } from '../canopy-runtime/daemon-git-route';
+import type { ReadRoutePlatform } from '../canopy-runtime/daemon-read-route-guard';
+import {
+  WorkerGitMergeBaseGetParamsSchema,
+  type CanopyHostExecution,
+} from '@canopy/protocol/canopy-core';
+import { createDesktopDaemonGitRoute } from '../canopy-runtime/electron-daemon-git-access';
+import { readWorktreeBranchPublication } from '../canopy-runtime/worker-git-dispatch';
+import { LOCAL_DESKTOP_AUTHORITY_ID } from '../canopy-runtime/desktop-runtime-identity';
+import { registerActivityGoldenHandlers } from './helpers/activity-golden-registration';
+import * as backgroundProcess from '../lib/background-process';
+import { getResolvedGitExecutableForSpawn } from '../lib/git-executable';
+import { resolveWorktreeRepoPath } from '../lib/worktree-repo-path';
+import { setGitExecutableResolver } from '@canopy/desktop-shared/lib/git';
 import * as gitHelpers from '../lib/git';
 import * as processCleanup from '../lib/worktree-process-cleanup';
 import * as sharedCliReads from '@canopy/desktop-shared/node/lib/worktree-cli-reads';
@@ -2046,6 +2061,662 @@ describe('daemon branch-list route equivalence', () => {
     });
   },
 );
+
+// CAN-6803: window merge-base and branch publication reads over the daemon
+// Git read route. The route rows drive the reachability rule over a
+// test-double connection; the bundled-daemon rows read both facts with no
+// matching Git in main. Moved here under the golden budget (#12066).
+describe('CAN-6803 window Git fact route', () => {
+  const caller: CanopyCallerDescriptor = {
+    principalId: 'local-desktop-user',
+    clientInstanceId: 'electron-web-contents:1',
+    authorityId: 'local-desktop',
+    interfaceKind: 'desktop',
+    grants: [],
+  };
+  const APP_VERSION = '1.2.0';
+  const thisBuild = {
+    runtimeId: 'runtime',
+    daemonEpoch: 'epoch-1',
+    buildVersion: APP_VERSION,
+  };
+  const olderBuild = { ...thisBuild, buildVersion: '1.1.0' };
+  const refusedAs = (
+    kind: 'invalid_argument' | 'capability_unavailable' | 'failed_precondition',
+  ): CanopyOperationError =>
+    new CanopyOperationError({
+      kind,
+      message: 'Refused.',
+      retry: { kind: 'never' },
+    });
+  /** Telemetry is recorded after the current task. */
+  const settle = (): Promise<void> =>
+    new Promise((resolve) => setImmediate(resolve));
+  const factDir = mkdtempSync(join(tmpdir(), 'c6803-facts-'));
+  const lifetime = createElectronDaemonCallerLifetime();
+  const routes: DaemonGitRoute[] = [];
+  const spies: jest.SpyInstance[] = [];
+  afterEach(() => {
+    spies.splice(0).forEach((spy) => spy.mockRestore());
+    setGitExecutableResolver(getResolvedGitExecutableForSpawn);
+  });
+  afterAll(() => {
+    routes.splice(0).forEach((route) => route.dispose());
+    lifetime.disposeAll();
+    rmSync(factDir, { recursive: true, force: true });
+  });
+
+  describe('route decisions over a test-double connection', () => {
+    const mergeBaseAnswer = {
+      selectedRef: 'refs/remotes/origin/main',
+      mergeBaseSha: 'a'.repeat(40),
+    };
+    const mergeBaseInProcess = { selectedRef: null, mergeBaseSha: null };
+    const factScope = {
+      workspaceId: 'ws',
+      worktreeId: 'wt',
+      repoId: '__workspace_root__',
+    };
+    function facts(
+      options: {
+        readonly platform?: ReadRoutePlatform;
+        readonly workspaceType?: 'single-repo' | 'multi-repo' | 'cowork';
+        readonly answer?: () => Promise<unknown>;
+        readonly hostContext?: () => Promise<{ authorityId: string }>;
+        readonly admitted?: boolean;
+        readonly identity?: DaemonGitQueryClient['identity'];
+      } = {},
+    ): {
+      readonly route: DaemonGitRoute;
+      readonly query: jest.Mock;
+      readonly get: jest.Mock;
+      readonly record: jest.Mock;
+      readonly noteFallback: jest.Mock;
+    } {
+      const connection = new AbortController();
+      const query = jest.fn(
+        options.answer ??
+          ((): Promise<unknown> => Promise.resolve(mergeBaseAnswer)),
+      );
+      const get = jest.fn(() =>
+        Promise.resolve({
+          client: {
+            signal: connection.signal,
+            query,
+            ...(options.identity && { identity: options.identity }),
+          } satisfies DaemonGitQueryClient,
+        }),
+      );
+      const record = jest.fn();
+      const noteFallback = jest.fn();
+      const route = createReachableDaemonGitRoute({
+        inputs: {
+          repositoryPath: () => Promise.resolve(factDir),
+          hostContext: jest.fn(
+            options.hostContext ??
+              ((): Promise<{ authorityId: string }> =>
+                Promise.resolve({ authorityId: 'authority' })),
+          ),
+          connections: () => ({ get }),
+        },
+        reachability: { isLatched: () => false, noteFallback },
+        createRoute: (inputs): DaemonGitRoute =>
+          createDaemonGitRoute({
+            lifetime,
+            platform: options.platform ?? 'darwin',
+            workspaceType: () => options.workspaceType ?? 'single-repo',
+            resolveWorktreeTargetIds: (projectId, worktreeId) => ({
+              projectId,
+              worktreeId,
+            }),
+            diffRepositoryPath: () => Promise.resolve(factDir),
+            diffScopeAdmitted: () => Promise.resolve(options.admitted ?? true),
+            execution: (): CanopyHostExecution => ({
+              childEnvironment: { GIT_TERMINAL_PROMPT: '0' },
+            }),
+            ...inputs,
+          }),
+        record,
+        appVersion: APP_VERSION,
+      });
+      routes.push(route);
+      return { route, query, get, record, noteFallback };
+    }
+    const mergeBase = (
+      route: DaemonGitRoute,
+      direct: () => Promise<typeof mergeBaseInProcess>,
+      asCaller: CanopyCallerDescriptor = caller,
+      scope:
+        | typeof factScope
+        | { workspaceId: string; worktreeId: string } = factScope,
+    ): Promise<unknown> =>
+      route.mergeBase(
+        { scope, candidates: ['refs/remotes/origin/main', 'refs/heads/main'] },
+        factDir,
+        { caller: asCaller },
+        { sender: new FakeSender(1) },
+        direct,
+      );
+
+    it.each<ReadRoutePlatform>(['darwin', 'linux'])(
+      'sends a window merge base to a reached daemon on %s, with no in-process read',
+      async (platform) => {
+        const f = facts({ platform });
+        const direct = jest.fn(() => Promise.resolve(mergeBaseInProcess));
+        await expect(mergeBase(f.route, direct)).resolves.toEqual(
+          mergeBaseAnswer,
+        );
+        expect(direct).not.toHaveBeenCalled();
+        expect(f.query.mock.calls).toEqual([
+          [
+            'worker.git.mergeBase.get',
+            {
+              scope: { ...factScope, authorityId: 'authority' },
+              candidates: ['refs/remotes/origin/main', 'refs/heads/main'],
+            },
+            expect.objectContaining({
+              execution: { childEnvironment: { GIT_TERMINAL_PROMPT: '0' } },
+            }),
+          ],
+        ]);
+        await settle();
+        expect(f.record.mock.calls).toEqual([['served']]);
+      },
+    );
+
+    it('sends a window branch publication to a reached daemon', async () => {
+      const f = facts({ answer: () => Promise.resolve({ published: true }) });
+      const direct = jest.fn(() => Promise.resolve({ published: false }));
+      await expect(
+        f.route.branchPublication(
+          { scope: factScope },
+          factDir,
+          { caller },
+          { sender: new FakeSender(1) },
+          direct,
+        ),
+      ).resolves.toEqual({ published: true });
+      expect(direct).not.toHaveBeenCalled();
+      expect(f.query).toHaveBeenCalledWith(
+        'worker.git.branch.publication.get',
+        { scope: { ...factScope, authorityId: 'authority' } },
+        expect.anything(),
+      );
+    });
+
+    it('keeps Windows in process, with no daemon contact', async () => {
+      const f = facts({ platform: 'win32' });
+      const direct = jest.fn(() => Promise.resolve(mergeBaseInProcess));
+      await expect(mergeBase(f.route, direct)).resolves.toEqual(
+        mergeBaseInProcess,
+      );
+      expect(direct).toHaveBeenCalledTimes(1);
+      expect(f.get).not.toHaveBeenCalled();
+    });
+
+    it.each<[string, CanopyCallerDescriptor]>([
+      [
+        'a remote-device bridge',
+        { ...caller, principalId: 'remote-device:phone' },
+      ],
+      [
+        'a renderer relay',
+        { ...caller, principalId: 'local-desktop-renderer:1' },
+      ],
+      ['a Portal session', { ...caller, interfaceKind: 'portal' }],
+      ['an agent action', { ...caller, clientInstanceId: 'agent-action:1' }],
+    ])('keeps %s in process, with no daemon contact', async (_, asCaller) => {
+      const f = facts();
+      const direct = jest.fn(() => Promise.resolve(mergeBaseInProcess));
+      await expect(mergeBase(f.route, direct, asCaller)).resolves.toEqual(
+        mergeBaseInProcess,
+      );
+      expect(direct).toHaveBeenCalledTimes(1);
+      expect(f.get).not.toHaveBeenCalled();
+    });
+
+    it('keeps cowork and app-managed workspaces in process', async () => {
+      const cowork = facts({ workspaceType: 'cowork' });
+      const direct = jest.fn(() => Promise.resolve(mergeBaseInProcess));
+      await mergeBase(cowork.route, direct);
+      const managed = facts();
+      await mergeBase(managed.route, direct, caller, {
+        workspaceId: 'code-review-chat',
+        worktreeId: 'wt',
+      });
+      expect(direct).toHaveBeenCalledTimes(2);
+      expect(cowork.get).not.toHaveBeenCalled();
+      expect(managed.get).not.toHaveBeenCalled();
+    });
+
+    it('keeps a checkout the daemon would not resolve to this one in process, with no contact', async () => {
+      const f = facts({ admitted: false });
+      const direct = jest.fn(() => Promise.resolve(mergeBaseInProcess));
+      await expect(mergeBase(f.route, direct)).resolves.toEqual(
+        mergeBaseInProcess,
+      );
+      expect(direct).toHaveBeenCalledTimes(1);
+      expect(f.get).not.toHaveBeenCalled();
+    });
+
+    it('reads in process once when the daemon was never reached', async () => {
+      const f = facts({
+        hostContext: () => Promise.reject(new Error('no data root')),
+      });
+      const direct = jest.fn(() => Promise.resolve(mergeBaseInProcess));
+      await expect(mergeBase(f.route, direct)).resolves.toEqual(
+        mergeBaseInProcess,
+      );
+      expect(direct).toHaveBeenCalledTimes(1);
+      expect(f.get).not.toHaveBeenCalled();
+      expect(f.noteFallback.mock.calls).toEqual([['host_unavailable']]);
+    });
+
+    it('keeps a reached daemon refusal typed, with no in-process read', async () => {
+      const f = facts({
+        answer: () =>
+          Promise.reject(
+            new CanopyOperationError({
+              kind: 'failed_precondition',
+              code: 'worker.git.facts.scopeUnsupported',
+              message: 'The recorded Git checkout is unavailable.',
+              retry: { kind: 'never' },
+            }),
+          ),
+      });
+      const direct = jest.fn(() => Promise.resolve(mergeBaseInProcess));
+      await expect(mergeBase(f.route, direct)).rejects.toMatchObject({
+        payload: {
+          kind: 'failed_precondition',
+          code: 'worker.git.facts.scopeUnsupported',
+        },
+      });
+      expect(direct).not.toHaveBeenCalled();
+    });
+
+    it("reads in process while an earlier build's daemon refuses the fact read, and stops asking it", async () => {
+      const f = facts({
+        identity: olderBuild,
+        answer: () => Promise.reject(refusedAs('invalid_argument')),
+      });
+      const direct = jest.fn(() => Promise.resolve(mergeBaseInProcess));
+      await expect(mergeBase(f.route, direct)).resolves.toEqual(
+        mergeBaseInProcess,
+      );
+      await expect(mergeBase(f.route, direct)).resolves.toEqual(
+        mergeBaseInProcess,
+      );
+      expect(direct).toHaveBeenCalledTimes(2);
+      expect(f.query).toHaveBeenCalledTimes(1);
+      await settle();
+      expect(f.record.mock.calls).toEqual([['version_skew'], ['version_skew']]);
+    });
+
+    it("keeps this build's daemon refusal typed", async () => {
+      const f = facts({
+        identity: thisBuild,
+        answer: () => Promise.reject(refusedAs('invalid_argument')),
+      });
+      const direct = jest.fn(() => Promise.resolve(mergeBaseInProcess));
+      await expect(mergeBase(f.route, direct)).rejects.toMatchObject({
+        payload: { kind: 'invalid_argument' },
+      });
+      expect(direct).not.toHaveBeenCalled();
+    });
+
+    it('refuses an unreadable daemon answer as internal, with no in-process read', async () => {
+      const f = facts({ answer: () => Promise.resolve({ selectedRef: 7 }) });
+      const direct = jest.fn(() => Promise.resolve(mergeBaseInProcess));
+      await expect(mergeBase(f.route, direct)).rejects.toMatchObject({
+        payload: { kind: 'internal' },
+      });
+      expect(direct).not.toHaveBeenCalled();
+    });
+  });
+
+  // The window diff-stats base asks the route for its merge base; the
+  // connection answers from the in-process fact over the same records.
+  it('answers worktree:diff-stats as in process, reading worker.git.mergeBase.get from the daemon', async () => {
+    await runtime?.shutdown();
+    registerHandlers();
+    const plainSingle = mockHandlers.get(IPC_CHANNELS.worktreeDiffStats);
+    const plainBatch = mockHandlers.get(IPC_CHANNELS.worktreeDiffStatsBatch);
+    if (!plainSingle || !plainBatch)
+      throw new Error('diff stats not registered');
+    const asked: string[] = [];
+    const route = createDaemonGitRoute({
+      lifetime,
+      platform: 'linux',
+      workspaceType: () => 'single-repo',
+      resolveWorktreeTargetIds: (projectId, worktreeId) => ({
+        projectId,
+        worktreeId,
+      }),
+      hostContext: () => Promise.resolve({ authorityId: 'local-desktop' }),
+      connections: () => ({
+        get: (): Promise<{ client: DaemonGitQueryClient }> =>
+          Promise.resolve({
+            client: {
+              signal: new AbortController().signal,
+              query: (name: string, params: unknown): Promise<unknown> => {
+                asked.push(name);
+                if (name !== 'worker.git.mergeBase.get' || !runtime)
+                  return Promise.reject(new Error(`unexpected ${name}`));
+                return runtime.query(
+                  'worker.git.mergeBase.get',
+                  WorkerGitMergeBaseGetParamsSchema.parse(params),
+                  { caller: { ...caller, grants: ['worker.git.read'] } },
+                );
+              },
+            },
+          }),
+      }),
+      diffScopeAdmitted: () => Promise.resolve(true),
+    });
+    routes.push(route);
+    const dispatcher = runtime;
+    if (!dispatcher) throw new Error('Desktop runtime missing');
+    registerWorktreeHandlers(() => null, {
+      dispatcher,
+      resolveCaller: (): CanopyCallerDescriptor => caller,
+      daemonGitRoute: (): DaemonGitRoute => route,
+    });
+    try {
+      const routedSingle = mockHandlers.get(IPC_CHANNELS.worktreeDiffStats);
+      const routedBatch = mockHandlers.get(IPC_CHANNELS.worktreeDiffStatsBatch);
+      if (!routedSingle || !routedBatch) throw new Error('not re-registered');
+      const event = { sender: new FakeSender(1) };
+      const outcome = async (
+        handler: (event: unknown, request: unknown) => Promise<unknown>,
+        request: unknown,
+      ): Promise<string> => {
+        try {
+          return scrub(
+            JSON.stringify({ result: await handler(event, request) }),
+          );
+        } catch (error) {
+          return JSON.stringify({ error: describeError(error) });
+        }
+      };
+      const ids = [FRESH_WS, STALE_WS, OFFLINE_WS, NO_ORIGIN_WS, MULTI_WS];
+      for (const projectId of ids) {
+        const request = {
+          projectId,
+          worktreeId: worktreeUuid(projectId, WORKTREE),
+        };
+        expect(await outcome(routedSingle, request)).toBe(
+          await outcome(plainSingle, request),
+        );
+      }
+      const batch = {
+        worktrees: ids.map((projectId) => ({
+          projectId,
+          worktreeId: worktreeUuid(projectId, WORKTREE),
+          mode: 'full' as const,
+        })),
+        skipFetch: true,
+        source: 'user-explicit',
+      };
+      expect(await outcome(routedBatch, batch)).toBe(
+        await outcome(plainBatch, batch),
+      );
+      expect(asked.length).toBeGreaterThan(0);
+      expect(new Set(asked)).toEqual(new Set(['worker.git.mergeBase.get']));
+    } finally {
+      await runtime?.shutdown();
+      registerHandlers();
+    }
+  });
+
+  // Production's route (electron-daemon-git-access.ts) over a bundled daemon
+  // started on this file's data root. Git launched in main is counted at its
+  // two launch points: main's Git helpers prepare every launch through
+  // background-process, and the shared helpers resolve their executable
+  // through the resolver main installs.
+  (process.platform === 'win32' ? describe.skip : describe)(
+    'over the bundled daemon',
+    () => {
+      let daemon: RunningCanopyDaemon | undefined;
+      let client: ElectronDaemonClient | undefined;
+      let authority = '';
+      const record = jest.fn();
+      const noteFallback = jest.fn();
+      const event = { sender: new FakeSender(1) };
+      const connected = (): ElectronDaemonClient => {
+        if (!client) throw new Error('The daemon did not start.');
+        return client;
+      };
+      const routeFor = (): DaemonGitRoute => {
+        const created = createDesktopDaemonGitRoute({
+          hostContext: (): Promise<{ authorityId: string }> =>
+            Promise.resolve({ authorityId: authority }),
+          connections: () => ({
+            get: (): Promise<{ client: ElectronDaemonClient }> =>
+              Promise.resolve({ client: connected() }),
+          }),
+          reachability: { isLatched: (): boolean => false, noteFallback },
+          lifetime,
+          record,
+        });
+        routes.push(created);
+        return created;
+      };
+      /** Main's merge-base launches, as their argv lines. */
+      const mergeBaseLaunches = (): string[] => {
+        const launches: string[] = [];
+        const original = backgroundProcess.prepareBackgroundProcessLaunch;
+        spies.push(
+          jest
+            .spyOn(backgroundProcess, 'prepareBackgroundProcessLaunch')
+            .mockImplementation((command, args, background) => {
+              const line = args.map(String).join(' ');
+              if (/ merge-base /.test(` ${line} `)) launches.push(line);
+              return original(command, args, background);
+            }),
+        );
+        return launches;
+      };
+      /** Shared-helper Git launches (publication's branch and show-ref reads). */
+      const sharedGitLaunches = (): { count: number } => {
+        const counter = { count: 0 };
+        setGitExecutableResolver(() => {
+          counter.count += 1;
+          return getResolvedGitExecutableForSpawn();
+        });
+        return counter;
+      };
+
+      beforeAll(async () => {
+        registerWorkspaceTypes(new Map([[FRESH_WS, 'single-repo']]));
+        chmodSync(dataDir, 0o700);
+        daemon = await startCanopyDaemon({
+          dataRoot: dataDir,
+          runtimeMode: 'dev',
+          buildVersion: 'test',
+          brandId: 'canopy',
+          secureDataRoot: join(dir, 'secure'),
+          coworkManagedDirName: '.canopy',
+          // Main's own PATH, so both read with the same Git.
+          environment: {
+            HOME: dir,
+            TMPDIR: tmpdir(),
+            PATH: process.env.PATH ?? '/usr/bin:/bin',
+          },
+        });
+        const { descriptor } = daemon;
+        client = await connectCanopyClient({
+          endpoint: {
+            kind: 'socket',
+            path: descriptor.endpoint.path,
+            auth: {
+              secret: readFileSync(descriptor.tokenRef, 'utf8'),
+              dataRootHash: createHash('sha256').update(dataDir).digest('hex'),
+            },
+          },
+          clientName: 'git-fact-route',
+          clientVersion: '0',
+          definitions: ELECTRON_DAEMON_DEFINITIONS,
+        });
+        await client.instruction('core.client.lease.acquire', {
+          clientInstanceId: 'git-fact-route',
+          interfaceKind: 'desktop',
+          label: 'Git facts',
+          interactive: true,
+          foreground: true,
+          renewalIntervalMs: 15_000,
+          _meta: { idempotencyKey: 'git-fact-route-lease' },
+        });
+        ({ authorityId: authority } = await deriveLocalAuthorityIdentity(
+          { brandId: 'canopy', dataRoot: dataDir },
+          hostLocalAuthorityObservation(),
+        ));
+      });
+      afterAll(async () => {
+        registerWorkspaceTypes(new Map());
+        await client?.close();
+        await daemon?.stop('test');
+      });
+
+      it('reads the committed list merge base from the daemon, launching no merge-base in main', async () => {
+        const request = {
+          projectId: FRESH_WS,
+          worktreeId: worktreeUuid(FRESH_WS, WORKTREE),
+        };
+        const plain = registerActivityGoldenHandlers();
+        const before = mergeBaseLaunches();
+        const expected = await ipc(
+          IPC_CHANNELS.activityChangedFiles,
+          request,
+        ).finally(() => plain.shutdown());
+        expect(expected).toHaveProperty('result');
+        expect(before.length).toBeGreaterThan(0);
+        spies.splice(0).forEach((spy) => spy.mockRestore());
+        const routed = registerActivityGoldenHandlers(routeFor());
+        const launched = mergeBaseLaunches();
+        const asked = jest.spyOn(connected(), 'query');
+        spies.push(asked);
+        try {
+          const handler = mockHandlers.get(IPC_CHANNELS.activityChangedFiles);
+          if (!handler) throw new Error('activity:changed-files missing');
+          expect({ result: await handler(event, request) }).toEqual(expected);
+          expect(
+            asked.mock.calls.filter(
+              ([name]: unknown[]) => name === 'worker.git.mergeBase.get',
+            ).length,
+          ).toBeGreaterThan(0);
+        } finally {
+          await routed.shutdown();
+        }
+        expect(launched).toEqual([]);
+        expect(noteFallback).not.toHaveBeenCalled();
+      });
+
+      // Pull request creation's publication read itself, narrowed from the
+      // github:create-pr row, over the production route.
+      it('reads branch publication from the daemon, launching no publication Git in main', async () => {
+        const worktreeId = worktreeUuid(FRESH_WS, WORKTREE);
+        const target = {
+          projectId: FRESH_WS,
+          worktreeId,
+          repoId: WORKSPACE_ROOT_REPO_ID,
+          repoPath: resolveWorktreeRepoPath({
+            projectId: FRESH_WS,
+            worktreeId,
+            repoId: WORKSPACE_ROOT_REPO_ID,
+          }),
+        };
+        const inProcess = sharedGitLaunches();
+        const expected = await gitHelpers.readBranchPublication(
+          target.repoPath,
+        );
+        expect(inProcess.count).toBeGreaterThan(0);
+        const launched = sharedGitLaunches();
+        const route = routeFor();
+        const asked = jest.spyOn(connected(), 'query');
+        spies.push(asked);
+        await expect(
+          readWorktreeBranchPublication(
+            {
+              principalId: 'local-desktop-user',
+              interfaceKind: 'desktop',
+              authorityId: LOCAL_DESKTOP_AUTHORITY_ID,
+              clientInstanceId: 'electron-web-contents:1',
+              grants: [],
+            },
+            target,
+            { route, sender: event.sender },
+          ),
+        ).resolves.toBe(expected);
+        expect(
+          asked.mock.calls.filter(
+            ([name]: unknown[]) => name === 'worker.git.branch.publication.get',
+          ),
+        ).toHaveLength(1);
+        expect(launched.count).toBe(0);
+        expect(noteFallback).not.toHaveBeenCalled();
+      });
+
+      // A Git-valid branch whose origin ref is longer than a caller-supplied
+      // ref may be: the daemon reads it as the in-process helper does.
+      it('answers a branch whose origin ref passes the caller ref limit as the publication helper does, with no publication Git in main', async () => {
+        const worktreeId = worktreeUuid(FRESH_WS, WORKTREE);
+        const checkout = worktreeDir(FRESH_WS, WORKTREE);
+        const branch = `${Array.from({ length: 6 }, (_, index) =>
+          `long-${index}-`.padEnd(39, 'x'),
+        ).join('/')}y`;
+        expect(branch).toHaveLength(240);
+        expect(`refs/remotes/origin/${branch}`.length).toBeGreaterThan(256);
+        git(checkout, ['checkout', '-q', '-b', branch]);
+        try {
+          git(checkout, ['push', '-q', origins[FRESH_WS], branch]);
+          git(checkout, ['fetch', '-q', 'origin']);
+          const target = {
+            projectId: FRESH_WS,
+            worktreeId,
+            repoId: WORKSPACE_ROOT_REPO_ID,
+            repoPath: resolveWorktreeRepoPath({
+              projectId: FRESH_WS,
+              worktreeId,
+              repoId: WORKSPACE_ROOT_REPO_ID,
+            }),
+          };
+          const expected = await gitHelpers.readBranchPublication(
+            target.repoPath,
+          );
+          expect(expected).toBe(true);
+          const launched = sharedGitLaunches();
+          const asked = jest.spyOn(connected(), 'query');
+          spies.push(asked);
+          await expect(
+            readWorktreeBranchPublication(
+              {
+                principalId: 'local-desktop-user',
+                interfaceKind: 'desktop',
+                authorityId: LOCAL_DESKTOP_AUTHORITY_ID,
+                clientInstanceId: 'electron-web-contents:1',
+                grants: [],
+              },
+              target,
+              { route: routeFor(), sender: event.sender },
+            ),
+          ).resolves.toBe(expected);
+          expect(
+            asked.mock.calls.filter(
+              ([name]: unknown[]) =>
+                name === 'worker.git.branch.publication.get',
+            ),
+          ).toHaveLength(1);
+          expect(launched.count).toBe(0);
+        } finally {
+          git(checkout, ['checkout', '-q', WORKTREE]);
+          git(checkout, ['branch', '-q', '-D', branch]);
+          git(checkout, ['push', '-q', origins[FRESH_WS], '--delete', branch]);
+          git(checkout, ['update-ref', '-d', `refs/remotes/origin/${branch}`]);
+        }
+      });
+    },
+  );
+});
 
 // CAN-7169: one pure validator decides which remote-derived names may reach
 // Git argv. It accepts exactly what `git check-ref-format --branch` accepts

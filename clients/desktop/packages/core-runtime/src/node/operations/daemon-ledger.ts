@@ -26,7 +26,7 @@ import type {
 } from './ledger/backup';
 import { OperationLedgerError } from './ledger/errors';
 import { operationLedgerPath } from './ledger-path';
-import type { OperationLedger } from './ledger/ledger';
+import type { OperationLedger, OperationLedgerOptions } from './ledger/ledger';
 import { OperationService, type OperationServiceOptions } from './service';
 
 export {
@@ -71,6 +71,8 @@ export interface DaemonOperationServiceOptions {
   /** Trusted composition only; defaults to the compiled ownership rows. */
   readonly ownership?: readonly StorageOwnershipRow[];
   readonly onError?: OperationServiceOptions['onError'];
+  /** Told when the ledger sets a failure reference aside (CAN-8606). */
+  readonly onDiagnostic?: OperationLedgerOptions['onDiagnostic'];
   readonly openBusyTimeoutMs?: number;
   readonly retryAfterMs?: number;
   readonly syncDirectory?: SyncDirectory;
@@ -276,10 +278,15 @@ async function firstOpen(
   ledgerModule: LedgerModule,
   context: OwnershipContext,
   openBusyTimeoutMs: number,
+  onDiagnostic?: OperationLedgerOptions['onDiagnostic'],
 ): Promise<OperationLedger> {
   const ledger = ledgerModule.OperationLedger.open(
     operationLedgerPath(context.dataRoot),
-    { openBusyTimeoutMs, keepSchema: true },
+    {
+      openBusyTimeoutMs,
+      keepSchema: true,
+      ...(onDiagnostic && { onDiagnostic }),
+    },
   );
   try {
     await context.checkpoint('locked');
@@ -367,10 +374,18 @@ export function createDaemonOperationService(
         }
         const ledgerModule = await import('./ledger');
         if (read.kind === 'absent')
-          return await firstOpen(ledgerModule, context, openBusyTimeoutMs);
+          return await firstOpen(
+            ledgerModule,
+            context,
+            openBusyTimeoutMs,
+            options.onDiagnostic,
+          );
         const ledger = ledgerModule.OperationLedger.open(
           operationLedgerPath(options.dataRoot),
-          { openBusyTimeoutMs },
+          {
+            openBusyTimeoutMs,
+            ...(options.onDiagnostic && { onDiagnostic: options.onDiagnostic }),
+          },
         );
         try {
           await reflushRecord(context);

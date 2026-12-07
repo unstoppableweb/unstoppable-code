@@ -1,4 +1,7 @@
-export { isWorkerGitFactRef } from '@canopy/protocol/canopy-core';
+export {
+  isWorkerGitFactRef,
+  isWorkerGitFactRefShape,
+} from '@canopy/protocol/canopy-core';
 import type { GitIgnoreHostFailureCode } from '../filesystem/read-only-directory-inputs';
 import type { GitChangeSetRead } from './change-set';
 import type { GitReviewFingerprintRead } from './review-fingerprint-reads';
@@ -49,6 +52,12 @@ export type GitRepositoryRead =
   | { readonly kind: 'symbolic-head' }
   /** `rev-parse --verify --quiet <ref>^{object}`, for a bounded fact ref (CAN-6803) */
   | { readonly kind: 'ref-object'; readonly ref: string }
+  /**
+   * `rev-parse --verify --quiet refs/remotes/origin/<branch>^{object}` for
+   * HEAD's own `refs/heads/` ref, which may pass a caller ref's length cap;
+   * publication only (CAN-6803)
+   */
+  | { readonly kind: 'origin-ref-object'; readonly branchRef: string }
   /** `merge-base <ref> HEAD`, for a bounded fact ref (CAN-6803) */
   | { readonly kind: 'merge-base'; readonly ref: string }
   /**

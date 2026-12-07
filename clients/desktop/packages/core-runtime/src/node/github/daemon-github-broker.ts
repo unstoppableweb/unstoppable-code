@@ -1,5 +1,5 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import type { GitHubCredentialAudience } from '../git/github-credential-lease';
 import {
   createGitHubBroker,
@@ -22,6 +22,26 @@ export type GitHubReadOperation = Extract<
   `core.pullRequest.${string}`
 >;
 
+/** The pull request writes the daemon's `github-api-write` lease may authorize. */
+export type GitHubWriteOperation = Extract<
+  GitHubReadOperation,
+  | 'core.pullRequest.create'
+  | 'core.pullRequest.update'
+  | 'core.pullRequest.merge'
+>;
+
+const WRITE_OPERATIONS: ReadonlySet<string> = new Set<GitHubWriteOperation>([
+  'core.pullRequest.create',
+  'core.pullRequest.update',
+  'core.pullRequest.merge',
+]);
+
+export function isGitHubWriteOperation(
+  operation: string,
+): operation is GitHubWriteOperation {
+  return WRITE_OPERATIONS.has(operation);
+}
+
 export interface GitHubReadResponse {
   readonly status: number;
   readonly headers: GitHubHeaders;
@@ -39,7 +59,23 @@ export interface GitHubReadClient {
   ): Promise<GitHubReadResponse>;
 }
 
-export type DaemonGitHubReadBroker = GitHubBroker<GitHubReadClient>;
+/** One call a pull request write makes, its path parameters already encoded. */
+export interface GitHubSendRequest {
+  readonly method: 'GET' | 'POST' | 'PATCH' | 'PUT';
+  readonly path: string;
+  readonly body?: Readonly<Record<string, unknown>>;
+}
+
+/**
+ * The daemon's GitHub client: the read queries, and inside a write dispatch
+ * only that write's own calls (CAN-4109, E1). The caller maps a status of 300
+ * or more; `send` returns every response GitHub gives.
+ */
+export interface GitHubDaemonClient extends GitHubReadClient {
+  send(request: GitHubSendRequest): Promise<GitHubReadResponse>;
+}
+
+export type DaemonGitHubReadBroker = GitHubBroker<GitHubDaemonClient>;
 
 /**
  * The host's side of one GraphQL query: it leases the credential for
@@ -48,7 +84,10 @@ export type DaemonGitHubReadBroker = GitHubBroker<GitHubReadClient>;
  */
 export type GitHubReadTransport = (request: {
   readonly audience: GitHubCredentialAudience;
-  readonly body: string;
+  /** With `path`, a write's call; both absent for a GraphQL query. */
+  readonly method?: GitHubSendRequest['method'];
+  readonly path?: string;
+  readonly body?: string;
   readonly signal: AbortSignal;
 }) => Promise<Response>;
 
@@ -68,6 +107,92 @@ export interface DaemonGitHubBroker {
 }
 
 const GRAPHQL_ROUTE = 'POST /graphql';
+
+/**
+ * sha256 of the merge policy's merge queue state query: the only GraphQL
+ * document a write sends (E1, G1). desktop-shared's write client checks the
+ * same text; this is the core's own check of what reaches the transport.
+ */
+export const MERGE_QUEUE_STATE_QUERY_SHA256 =
+  'a68b634ed7c167e100fe4cfbfecbf382c7f9690346095999d5b340e8972ef3ab';
+
+const OWNER = '[A-Za-z0-9][A-Za-z0-9-]{0,38}';
+const REPO = '[A-Za-z0-9._-]{1,100}';
+const SEGMENT = '[A-Za-z0-9._~%-]+';
+const NUMBER = '[1-9][0-9]*';
+const REPOSITORY_PATH = `/repos/${OWNER}/${REPO}`;
+const sendRoute = (
+  method: GitHubSendRequest['method'],
+  path: string,
+): readonly [GitHubSendRequest['method'], RegExp] => [
+  method,
+  new RegExp(`^${path}$`),
+];
+
+/** Each write's calls, as the write client builds them, and nothing else. */
+const SEND_ROUTES: Readonly<
+  Record<
+    GitHubWriteOperation,
+    readonly (readonly [GitHubSendRequest['method'], RegExp])[]
+  >
+> = {
+  'core.pullRequest.create': [
+    sendRoute('GET', `${REPOSITORY_PATH}/branches/${SEGMENT}`),
+    sendRoute('POST', `${REPOSITORY_PATH}/pulls`),
+    sendRoute(
+      'GET',
+      `${REPOSITORY_PATH}/pulls\\?head=${SEGMENT}&state=open&per_page=1`,
+    ),
+  ],
+  'core.pullRequest.update': [
+    sendRoute('PATCH', `${REPOSITORY_PATH}/pulls/${NUMBER}`),
+  ],
+  'core.pullRequest.merge': [
+    sendRoute('GET', REPOSITORY_PATH),
+    sendRoute('GET', `${REPOSITORY_PATH}/pulls/${NUMBER}`),
+    sendRoute('PUT', `${REPOSITORY_PATH}/pulls/${NUMBER}/merge`),
+    sendRoute('POST', '/graphql'),
+  ],
+};
+
+/**
+ * Whether the path before any query names a `.` or `..` segment, literally,
+ * percent-encoded, or once decoded with `/` or `\` inside it. A segment that
+ * does not decode is refused too.
+ */
+function hasDotSegment(path: string): boolean {
+  for (const segment of (path.split('?')[0] ?? '').split('/')) {
+    let decoded: string;
+    try {
+      decoded = decodeURIComponent(segment);
+    } catch {
+      return true;
+    }
+    if (decoded.split(/[/\\]/).some((part) => part === '.' || part === '..'))
+      return true;
+  }
+  return false;
+}
+
+function sendAllowed(
+  operation: GitHubWriteOperation,
+  request: GitHubSendRequest,
+): boolean {
+  if (hasDotSegment(request.path)) return false;
+  if (
+    !SEND_ROUTES[operation].some(
+      ([method, path]) => method === request.method && path.test(request.path),
+    )
+  )
+    return false;
+  if (request.path !== '/graphql') return true;
+  const query = request.body?.query;
+  return (
+    typeof query === 'string' &&
+    createHash('sha256').update(query).digest('hex') ===
+      MERGE_QUEUE_STATE_QUERY_SHA256
+  );
+}
 
 /**
  * True when every operation in a GraphQL document is a query. Strings and
@@ -214,7 +339,44 @@ export function createDaemonGitHubBroker(options: {
     return read;
   }
 
-  const broker = createGitHubBroker<GitHubReadClient>({
+  async function send(
+    hooks: GitHubBrokerClientHooks,
+    request: GitHubSendRequest,
+  ): Promise<GitHubReadResponse> {
+    const attempt = hooks.attempt();
+    if (!attempt) throw outside();
+    const audience = audiences.get(attempt.lease);
+    if (!audience) throw outside();
+    if (
+      !isGitHubWriteOperation(audience.operation) ||
+      !sendAllowed(audience.operation, request)
+    )
+      throw new GitHubBrokerError(
+        'permission_denied',
+        `The daemon does not send this request for ${audience.operation}.`,
+      );
+    attempt.signal.throwIfAborted();
+    if (!attempt.isCurrent())
+      throw new GitHubBrokerCredentialResetError('credential_reset');
+    const response = await options.transport({
+      audience,
+      method: request.method,
+      path: request.path,
+      ...(request.body === undefined
+        ? {}
+        : { body: JSON.stringify(request.body) }),
+      signal: attempt.signal,
+    });
+    const read: GitHubReadResponse = {
+      status: response.status,
+      headers: headersOf(response),
+      data: parsed(await response.text()),
+    };
+    hooks.observe(read.status, read.headers);
+    return read;
+  }
+
+  const broker = createGitHubBroker<GitHubDaemonClient>({
     credentials: {
       defaultLease,
       verify: (lease) =>
@@ -223,8 +385,9 @@ export function createDaemonGitHubBroker(options: {
       isDefault: (lease) => lease === defaultLease,
     },
     client: {
-      create: (hooks): GitHubReadClient => ({
+      create: (hooks): GitHubDaemonClient => ({
         request: (route, parameters) => request(hooks, route, parameters),
+        send: (call) => send(hooks, call),
       }),
     },
     invalidateTokenCache: () => undefined,
@@ -236,7 +399,7 @@ export function createDaemonGitHubBroker(options: {
       getCredentialGeneration: () => broker.getCredentialGeneration(),
       execute<T>(
         run: (
-          client: GitHubReadClient,
+          client: GitHubDaemonClient,
           conditionalHeaders: Record<string, string>,
         ) => Promise<GitHubRawResponse<T>>,
         requestOptions: GitHubBrokerRequestOptions<T>,

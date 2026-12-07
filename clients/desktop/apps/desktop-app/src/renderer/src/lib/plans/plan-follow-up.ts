@@ -6,6 +6,7 @@ import {
   OWNING_CHAT_UNAVAILABLE_MESSAGE,
   resolveOwningWorktreeChatId,
 } from '@/lib/chat/owningWorktreeChat';
+import { isRemoteWindow } from '@/client/relay-call';
 import { reconcileExecutedPlan } from '@/lib/plans/reconcile-tracked-plans';
 import { useChatStore } from '@/stores/chatStore';
 import {
@@ -18,6 +19,45 @@ import {
 /** The chat message that asks the agent to implement a plan. */
 export function buildImplementPlanMessage(content: string): string {
   return `Implement this plan:\n\n${content}`;
+}
+
+/** Shown when no chat a remote Execute could use is free for the plan. */
+export const REMOTE_PLAN_CHAT_UNAVAILABLE_MESSAGE =
+  'No chat in this worktree can run this plan: each follows another plan or is in Plan mode. Start a new chat, then run it again.';
+
+/**
+ * Another computer implements only a chat's own plan (CAN-8727), so a remote
+ * window's Execute goes to the chat that tracks it and is out of Plan mode:
+ * the active one, else the first. A plan no chat tracks goes to the chat the owning-chat policy picks,
+ * or the first chat, when it tracks no plan and is out of Plan mode
+ * (CAN-9264).
+ */
+async function resolveRemotePlanChatId(
+  plan: TrackedPlanData,
+): Promise<string | null> {
+  const owning = await resolveOwningWorktreeChatId(plan);
+  const worktree =
+    useChatStore.getState().worktreeChats[
+      `${plan.projectId}/${plan.worktreeId}`
+    ];
+  const tabs = (worktree?.tabs ?? []).filter(
+    (tab) => tab.kind !== 'file' && !tab.readOnly,
+  );
+  const tracking = tabs.filter((tab) => tab.trackedPlanId === plan.id);
+  if (tracking.length > 0) {
+    // A chat still in Plan mode would plan instead of implementing.
+    const ready = tracking.filter((tab) => !tab.planMode);
+    const chosen =
+      ready.find((tab) => tab.id === worktree?.activeTabId) ?? ready[0];
+    if (!chosen) throw new Error(REMOTE_PLAN_CHAT_UNAVAILABLE_MESSAGE);
+    return chosen.id;
+  }
+  if (owning === null) return null;
+  const free = [...tabs.filter((tab) => tab.id === owning), ...tabs].find(
+    (tab) => !tab.trackedPlanId && !tab.planMode,
+  );
+  if (!free) throw new Error(REMOTE_PLAN_CHAT_UNAVAILABLE_MESSAGE);
+  return free.id;
 }
 
 /** Shown when the plan could not be approved before its linked send. */
@@ -75,7 +115,9 @@ async function implementLinkedPlan(
     plan.id,
     plan.latestRevisionNumber,
   );
-  const chatId = await resolveOwningWorktreeChatId({ projectId, worktreeId });
+  const chatId = isRemoteWindow()
+    ? await resolveRemotePlanChatId(plan)
+    : await resolveOwningWorktreeChatId({ projectId, worktreeId });
   if (!chatId) {
     throw new Error(OWNING_CHAT_UNAVAILABLE_MESSAGE);
   }

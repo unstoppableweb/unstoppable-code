@@ -1,4 +1,6 @@
 import type { DeviceKind, DevicePlatform } from '@canopy/protocol/device-relay';
+import type { MessagingChannelId } from '@canopy/protocol/messaging-channels';
+import type { MessagingThisComputerSetupFailure as ProtocolMessagingThisComputerSetupFailure } from '@canopy/protocol/messaging-channels/desktop-setup';
 import type { CloudProjectBinding } from '@canopy/protocol/memory-sync';
 import type { RemoteHostUpdateStatus } from '@canopy/protocol/remote-control';
 
@@ -286,48 +288,35 @@ export const REMOTE_UPLOAD_TOO_LARGE_MESSAGE =
   'File is too large to send to the other computer.';
 
 /**
+ * Why setting this computer up for a messaging channel
+ * (`messaging:prepare-this-computer`, and the first part of Connect Slack)
+ * did not finish; see `MESSAGING_THIS_COMPUTER_SETUP_FAILURES`. A failure
+ * after the channel's listening and Allow incoming were turned on leaves
+ * both on.
+ */
+export type MessagingThisComputerSetupFailure =
+  ProtocolMessagingThisComputerSetupFailure;
+
+export type MessagingThisComputerSetupResult =
+  | {
+      ok: true;
+      /** This computer's agent remote id, which a channel step names it by. */
+      remoteId: string;
+    }
+  | { ok: false; reason: MessagingThisComputerSetupFailure };
+
+/**
  * Why Connect Slack on this computer (`slack:connect-this-computer`,
- * CAN-7606) did not finish.
+ * CAN-7606) did not finish: the setup's reasons, and Slack's own step's.
  *
- * - `not_enabled`: Slack mentions are off for this app or account (always in
- *   a local-only build); nothing was changed or sent.
- * - `signed_out`: no account (or a guest) is signed in; nothing was sent.
  * - `identity_changed`: the account changed while connecting.
- * - The hosted Remote Control admission refusals, from the web:
- *   `entitlement_denied`, `personal_account_required`, `feature_disabled`,
- *   `hosted_pairing_busy`, `hosted_capacity`, `entitlement_unavailable`,
- *   `device_relay_not_configured`, `forbidden` (this computer's relay device
- *   is not this account's).
- * - Pairing failures: `denied`, `offline`, `host_unsupported`, `timeout`
- *   (also the 2-minute overall deadline), `failed`, `link_failed`.
  * - `too_many_attempts`: too many unfinished connects for this account.
- * - `rate_limited`: too many failed sign-in checks with this computer's key
- *   or from its network (CAN-8220).
  * - `browser_failed`: the signed-in Slack page could not be opened.
- *
- * A failure after Listen for Slack mentions and Allow incoming were turned
- * on leaves both on.
  */
 export type SlackConnectThisComputerFailure =
-  | 'not_enabled'
-  | 'signed_out'
+  | MessagingThisComputerSetupFailure
   | 'identity_changed'
-  | 'entitlement_denied'
-  | 'personal_account_required'
-  | 'feature_disabled'
-  | 'hosted_pairing_busy'
-  | 'hosted_capacity'
-  | 'entitlement_unavailable'
-  | 'device_relay_not_configured'
-  | 'forbidden'
-  | 'denied'
-  | 'offline'
-  | 'host_unsupported'
-  | 'timeout'
-  | 'failed'
-  | 'link_failed'
   | 'too_many_attempts'
-  | 'rate_limited'
   | 'browser_failed';
 
 export type SlackConnectThisComputerResult =
@@ -397,6 +386,17 @@ export interface RemoteControlApi {
    * refusal; resolves to its reason.
    */
   connectSlackThisComputer(): Promise<SlackConnectThisComputerResult>;
+  /**
+   * Sets this computer up for one messaging channel, as Connect Slack does
+   * before its own step: turns on that channel's listening and Allow
+   * incoming, pairs this computer for agents with no prompt when it isn't
+   * yet (or repairs it), and resolves its agent remote id. Runs one at a
+   * time with Connect Slack; a second call for the same channel joins it.
+   * Never throws for a refusal; resolves to its reason.
+   */
+  prepareThisComputerForMessaging(
+    channel: MessagingChannelId,
+  ): Promise<MessagingThisComputerSetupResult>;
 }
 
 /** A computer's remote-control version, as the other computer sees it. */

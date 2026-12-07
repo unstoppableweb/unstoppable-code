@@ -45,10 +45,16 @@ export const BACKGROUND_SERVICE_CONSUMERS = [
   'workspace_instruction_reads',
   // Main's own worktree hook pauses (CAN-8885).
   'worktree_hook_pauses',
+  // Main's own hook settings saves (CAN-4413).
+  'workspace_hook_settings',
   // Eligible local annotation document and thread reads (CAN-4735).
   'annotation_reads',
   // Eligible local archived container lists (CAN-4098).
   'archive_list_reads',
+  // The plugin cache's source list for main's own callers (CAN-9057).
+  'catalog_source_list',
+  // Eligible local hook source reads (CAN-9076).
+  'hook_source_reads',
 ] as const;
 export type BackgroundServiceConsumer =
   (typeof BACKGROUND_SERVICE_CONSUMERS)[number];

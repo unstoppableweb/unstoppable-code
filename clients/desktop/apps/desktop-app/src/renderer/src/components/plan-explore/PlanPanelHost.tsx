@@ -35,6 +35,7 @@ import {
 } from '@canopy/ui-shared/components';
 import type { PlanPanelKind } from '@/lib/panels/plan-panel-identity';
 import { useWorkspaceIsReadOnly } from '@/lib/workspace-access';
+import { isPairedComputerId } from '@canopy/protocol/authority-qualified-id';
 
 /** Props the panel registry passes to both plan panel hosts. */
 export interface PlanPanelHostProps {
@@ -118,11 +119,16 @@ function PlanPanelLoadError({
 }
 
 /**
- * A shared-container recipient's plan panel scope is read-only.
+ * A shared-container recipient's plan panel scope is read-only, and so is a
+ * plan of a task on another computer, read from there (CAN-7777).
  */
 function usePlanPanelReadOnly(projectId: string): boolean {
   const workspaceReadOnly = useWorkspaceIsReadOnly();
-  return workspaceReadOnly || projectId === SHARED_CONTAINER_VIEWER_PROJECT_ID;
+  return (
+    workspaceReadOnly ||
+    projectId === SHARED_CONTAINER_VIEWER_PROJECT_ID ||
+    isPairedComputerId(projectId)
+  );
 }
 
 function PlanPanelHostContent({
@@ -165,6 +171,16 @@ function PlanPanelHostContent({
   }
   if (data.status === 'error') {
     return <PlanPanelLoadError kind={kind} onRetry={data.retry} />;
+  }
+  // A paired plan whose content was too long to cross (CAN-7777).
+  if ('contentOmitted' in data.plan && data.plan.contentOmitted === true) {
+    return (
+      <PlanPanelStatus
+        kind={kind}
+        testId="plan-panel-too-large"
+        label="Too large to show here. Open it on that computer."
+      />
+    );
   }
   return kind === 'plan' ? (
     <PlanPanelView

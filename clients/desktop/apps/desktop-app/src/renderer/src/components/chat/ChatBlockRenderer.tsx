@@ -56,10 +56,13 @@ import {
   type MarkdownOverrides,
   markdownTableCellProps,
   AskUserQuestionPreparingRow,
-  Notice,
   resolveAskUserQuestionPresentation,
   Surface,
-  TranscriptEventMarker,
+  ChatAutomationStartedMarker,
+  ChatPullRequestWorkflowMarker,
+  ChatRebaseResolutionMarker,
+  ChatRevertMarker,
+  ClaudeTerminalSyncWarningNotice,
   TranscriptEventRow,
   TRANSCRIPT_PROSE_CLASS,
   useSmoothStreaming,
@@ -96,11 +99,7 @@ import { useRemoteImagesAllowed } from '@/lib/remote-image';
 import { isAskUserQuestionToolName } from '@/lib/canopy-tool-aliases';
 import { findAskUserQuestionRecordState } from './ask-user-pending-match';
 import { SkillIcon } from '@canopy/ui-shared/icons';
-import {
-  TimeFliesIcon as AppCatalogTimeFliesIcon,
-  InfoIcon as AppCatalogInfoIcon,
-} from '@canopy/ui-shared/icons/AppIcons';
-import { RevertIcon, ShieldIcon } from '@canopy/ui-shared/icons/AppIcons';
+import { ShieldIcon } from '@canopy/ui-shared/icons/AppIcons';
 import {
   LegacyTranscriptSearchContext,
   TranscriptSearchRevealContext,
@@ -848,49 +847,6 @@ export const WaitingDelegationsContext = createContext<ReadonlySet<string>>(
   EMPTY_WAITING_DELEGATIONS,
 );
 
-type BuiltinGhChatKind = Extract<
-  DisplayBlock,
-  { type: 'builtin_gh_chat_info' }
->['kind'];
-
-/**
- * Banner copy for a chat a GitHub action started. A marker persisted by a
- * newer build can carry a kind this build does not know, so the fallback stays
- * neutral instead of claiming a specific cause.
- */
-function builtinGhChatBannerCopy(
-  kind: BuiltinGhChatKind,
-  target: string,
-): { source: string; description: string } {
-  switch (kind) {
-    case 'merge_conflict':
-      return {
-        source: 'Merge conflict resolution',
-        description: `GitHub reported merge conflicts for ${target}. An agent will resolve the conflicts, then commit and push the merge.`,
-      };
-    case 'review_comment_triage':
-      return {
-        source: 'Review comment triage',
-        description: `GitHub reported unresolved review comments on ${target}. An agent will triage them and get your approval before addressing.`,
-      };
-    case 'ci_check_fix':
-      return {
-        source: 'CI check fix',
-        description: `GitHub reported failing CI checks on ${target}. An agent will diagnose the failures and push fixes.`,
-      };
-    case 'merge_queue':
-      return {
-        source: 'Merge queue',
-        description: `The base branch for ${target} uses a merge queue. This chat can add the pull request to the queue, watch it, and help resolve failures.`,
-      };
-    default:
-      return {
-        source: 'GitHub',
-        description: `An agent will work on ${target}.`,
-      };
-  }
-}
-
 /**
  * The compaction marker. In a Bot's chat while Bots is on it also offers
  * "Search history": that Bot's history in the command palette (CAN-7402).
@@ -999,6 +955,13 @@ const DelegatedAgentCallCard = memo(function DelegatedAgentCallCard({
   const block = useDelegatedAgentTranscript(committed);
   const hint = useDelegationStreamHint(block);
   const source = useContext(DelegationTranscriptSourceContext);
+  const chatTarget = useContext(ChatMarkdownFileTargetContext);
+  // A paired chat's card shows as that computer committed it; its messages
+  // aren't read from here yet (CAN-9185).
+  const pairedNotice =
+    chatTarget !== null && isPairedComputerId(chatTarget.projectId)
+      ? 'Its messages are on the other computer.'
+      : undefined;
   const [expanded, setExpanded] = useState(false);
   useExpandedRunInterest(
     source
@@ -1094,10 +1057,16 @@ const DelegatedAgentCallCard = memo(function DelegatedAgentCallCard({
         renderDelegationChildRows(entries, block, renderSubBlock, shown)
       }
       v2Available={true}
+      {...(pairedNotice !== undefined
+        ? { unavailableLabel: pairedNotice }
+        : {})}
       renderBlock={(entry, row) =>
         renderDelegationChildBlock(entry, row, renderSubBlock)
       }
     >
+      {pairedNotice !== undefined && block.subBlocks.length === 0 ? (
+        <p className="px-2.5 py-2 text-xs fg-secondary">{pairedNotice}</p>
+      ) : null}
       {block.subBlocks
         .filter(
           (child) =>
@@ -1521,11 +1490,10 @@ export const ChatBlockRenderer = memo(function ChatBlockRenderer({
       // Structured, validated data stamped from the terminal event (or restored
       // from a Portal part or import), so not gated on `isSystemMessage`; the
       // raw `Error:` text is not rendered for it. The action re-checks live
-      // tab state before it resends.
+      // tab state before it resends. In a chat on another computer, the switch
+      // and the resend go to that computer (CAN-9186).
       if (block.modelAccessFailure) {
-        return isPairedScope ? (
-          <ChatAppNote text={text} />
-        ) : (
+        return (
           <CodexAccountModelNoticeAction
             failure={block.modelAccessFailure}
             originChatTabId={originChatTabId}
@@ -1836,6 +1804,8 @@ export const ChatBlockRenderer = memo(function ChatBlockRenderer({
           runId={block.runId}
           transcriptDir={block.transcriptDir}
           result={block.result}
+          chatId={originChatTabId}
+          markdownOptions={MARKDOWN_OPTIONS}
         />
       );
 
@@ -1895,37 +1865,22 @@ export const ChatBlockRenderer = memo(function ChatBlockRenderer({
         />
       );
 
-    case 'automation_info': {
-      const localTime = new Date(block.timestamp).toLocaleTimeString([], {
-        hour: 'numeric',
-        minute: '2-digit',
-      });
+    case 'automation_info':
       return (
-        <TranscriptEventMarker
-          icon={<AppCatalogTimeFliesIcon size="sm" />}
-          dataTestId="chat-automation-info"
-        >
-          {block.activityName
-            ? `Started by ${block.activityName}`
-            : 'Started by automation'}{' '}
-          · {localTime}
-        </TranscriptEventMarker>
+        <ChatAutomationStartedMarker
+          {...(block.activityName ? { activityName: block.activityName } : {})}
+          timestamp={block.timestamp}
+        />
       );
-    }
 
     case 'voice_turn':
       return <ChatVoiceTurn speaker={block.speaker} text={block.text} />;
 
     case 'claude_terminal_sync_warning':
       return (
-        <Notice
-          role="none"
-          intent="attention"
-          title="Couldn't sync from Claude Code"
-        >
-          {block.message ??
-            'This fork is still usable, but it may be missing the latest terminal output.'}
-        </Notice>
+        <ClaudeTerminalSyncWarningNotice
+          {...(block.message !== undefined ? { message: block.message } : {})}
+        />
       );
 
     case 'account_proxy_switch':
@@ -2010,65 +1965,40 @@ export const ChatBlockRenderer = memo(function ChatBlockRenderer({
       );
     }
 
-    case 'revert_info': {
-      const localTime = new Date(block.timestamp).toLocaleTimeString([], {
-        hour: 'numeric',
-        minute: '2-digit',
-      });
-      const fileCount = block.files.length;
+    case 'revert_info':
       return (
-        <TranscriptEventMarker icon={<RevertIcon size="sm" />}>
-          Rolled back {fileCount} {fileCount === 1 ? 'file' : 'files'} ·{' '}
-          {localTime}
-        </TranscriptEventMarker>
+        <ChatRevertMarker
+          fileCount={block.files.length}
+          timestamp={block.timestamp}
+        />
       );
-    }
 
     // Note: the raw `codex_agent_call` block never reaches this renderer —
     // `mergeToolResults` folds it into the `codex_agent` display variant
     // before grouping. The `case 'codex_agent'` arm above handles it.
 
-    case 'rebase_resolution_info': {
-      const localTime = new Date(block.timestamp).toLocaleTimeString([], {
-        hour: 'numeric',
-        minute: '2-digit',
-      });
-      const context =
-        block.kind === 'rebase_conflict'
-          ? 'rebase conflicts'
-          : 'stash-pop conflicts';
+    case 'rebase_resolution_info':
       return (
-        <TranscriptEventMarker icon={<AppCatalogInfoIcon size="sm" />}>
-          Started to resolve {context} in{' '}
-          <span className={REPLAY_BLOCK_CLASS}>
-            {block.repoName} · {block.branchName}
-          </span>{' '}
-          · {localTime}
-        </TranscriptEventMarker>
+        <ChatRebaseResolutionMarker
+          kind={block.kind}
+          repoName={block.repoName}
+          branchName={block.branchName}
+          timestamp={block.timestamp}
+        />
       );
-    }
 
-    case 'builtin_gh_chat_info': {
-      const localTime = new Date(block.timestamp).toLocaleTimeString([], {
-        hour: 'numeric',
-        minute: '2-digit',
-      });
-      const target =
-        block.repoName && block.branchName
-          ? `${block.repoName} (branch "${block.branchName}")`
-          : (block.repoName ?? 'this pull request');
-      const { source, description } = builtinGhChatBannerCopy(
-        block.kind,
-        target,
-      );
+    case 'builtin_gh_chat_info':
       return (
-        <TranscriptEventMarker icon={<AppCatalogInfoIcon size="sm" />}>
-          <span title={description} className={REPLAY_BLOCK_CLASS}>
-            Started by {source}
-          </span>{' '}
-          · {localTime}
-        </TranscriptEventMarker>
+        <ChatPullRequestWorkflowMarker
+          kind={block.kind}
+          {...(block.repoName !== undefined
+            ? { repoName: block.repoName }
+            : {})}
+          {...(block.branchName !== undefined
+            ? { branchName: block.branchName }
+            : {})}
+          timestamp={block.timestamp}
+        />
       );
-    }
   }
 });

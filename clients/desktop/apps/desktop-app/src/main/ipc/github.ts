@@ -1,3 +1,4 @@
+import { readWorktreeBranchPublication } from '../canopy-runtime/worker-git-dispatch';
 import {
   recordGitCommitTelemetry,
   recordPullRequestOpenedTelemetry,
@@ -584,9 +585,11 @@ interface RemoteBranchDivergence {
 async function readRemoteBranchDivergence(
   repoPath: string,
   branchName: string,
+  readPublication = (): Promise<boolean | null> =>
+    readBranchPublication(repoPath),
 ): Promise<RemoteBranchDivergence | null> {
   if (branchName === 'HEAD') return null;
-  const remoteBranchExists = await readBranchPublication(repoPath);
+  const remoteBranchExists = await readPublication();
   if (remoteBranchExists === null) return null;
   if (!remoteBranchExists) {
     return { remoteBranchExists: false, ahead: 0, behind: 0 };
@@ -1411,6 +1414,7 @@ export function registerGitHubHandlers(
     cancellation: GitActionCancellationScope;
     failedRepos: RepoFailureResult[];
     createPullRequest: PullRequestCreateStep;
+    readPublication?: (repo: RepoEntry) => Promise<boolean | null>;
   }
 
   async function processPrRepos({
@@ -1422,6 +1426,7 @@ export function registerGitHubHandlers(
     cancellation,
     failedRepos,
     createPullRequest,
+    readPublication,
   }: ProcessPrReposArgs): Promise<CreatePrRepoResult[]> {
     const repoCount = gitShippingRepoCount(
       new Set(repoEntries.map((entry) => entry.repoPath)).size,
@@ -1480,6 +1485,7 @@ export function registerGitHubHandlers(
                 () => {
                   pushCompleted.add(repo.repoPath);
                 },
+                readPublication ? () => readPublication(repo) : undefined,
               ),
           ),
         );
@@ -1573,6 +1579,10 @@ export function registerGitHubHandlers(
           () => {
             pushCompleted.add(cwd);
           },
+          readPublication
+            ? (): Promise<boolean | null> =>
+                readPublication({ repoPath: cwd, repoId, repoName })
+            : undefined,
         ),
       );
     } catch (error) {
@@ -1598,6 +1608,7 @@ export function registerGitHubHandlers(
     run: async (
       request: CreatePrRequest,
       createPullRequest: PullRequestCreateStep,
+      readPublication?: (repo: RepoEntry) => Promise<boolean | null>,
     ): Promise<CreatePrResponse> => {
       if (
         request.skipPush &&
@@ -1767,6 +1778,7 @@ export function registerGitHubHandlers(
                 cancellation: scope,
                 failedRepos,
                 createPullRequest,
+                readPublication,
               })),
             );
 
@@ -1844,9 +1856,29 @@ export function registerGitHubHandlers(
       assertWritableScope(request.projectId);
       // Before the flow commits or pushes: an untracked sender changes nothing.
       const caller = runtime.resolveCaller(event);
+      // CAN-6803: publication reads the daemon for this window when selected.
+      const routing = runtime.daemonGitRoute
+        ? { route: runtime.daemonGitRoute(), sender: event.sender }
+        : undefined;
       return createWorktreePr.run(
         request,
         dispatchedPullRequestCreate(runtime.dispatcher, () => caller),
+        (repo) =>
+          readWorktreeBranchPublication(
+            caller,
+            {
+              projectId: request.projectId,
+              worktreeId: request.worktreeId,
+              // A single-repository task's repository is its worktree root.
+              repoId:
+                repo.repoId === undefined ||
+                repo.repoId === SINGLE_REPO_USAGE_REPO_ID
+                  ? WORKSPACE_ROOT_REPO_ID
+                  : repo.repoId,
+              repoPath: repo.repoPath,
+            },
+            routing,
+          ),
       );
     },
   );
@@ -4191,6 +4223,7 @@ async function processRepoForPr(
   onCommitPrepared?: () => void,
   skipPush?: boolean,
   onPushCompleted?: () => void,
+  readPublication?: () => Promise<boolean | null>,
 ): Promise<CreatePrRepoResult> {
   cancellation.checkpoint();
   onProgress?.('gathering_changes');
@@ -4246,7 +4279,11 @@ async function processRepoForPr(
     }
   };
   await assertExpectedIdentity();
-  const divergence = await readRemoteBranchDivergence(repoPath, branchName);
+  const divergence = await readRemoteBranchDivergence(
+    repoPath,
+    branchName,
+    readPublication,
+  );
   if (divergence === null) {
     throw new Error(
       `Unable to verify whether "${branchName}" is current with origin before creating a pull request. Refresh and try again.`,

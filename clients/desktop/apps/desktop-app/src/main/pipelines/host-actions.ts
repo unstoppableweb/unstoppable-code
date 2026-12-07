@@ -49,6 +49,10 @@ import {
   sidebarItemGroupsService,
   SidebarItemGroupRefusalError,
 } from '../services/sidebar-item-groups-service';
+import { randomUUID } from 'node:crypto';
+import { getActiveDesktopRuntime } from '../canopy-runtime/desktop-runtime';
+import { LOCAL_DESKTOP_AUTHORITY_ID } from '../canopy-runtime/desktop-runtime-identity';
+import { preserveRuntimeCauseError } from '../canopy-runtime/runtime-cause-error';
 import {
   BOT_GROUPS_UNAVAILABLE_MESSAGE,
   resolveTask,
@@ -96,6 +100,40 @@ function grouped(
   };
 }
 
+/**
+ * `move-to-group`'s id and remove targets on the desktop dispatcher
+ * (CAN-4727 L7c), rethrowing the service's own refusal so D12 still reads it.
+ */
+async function moveItemThroughRuntime(
+  scope: SidebarItemGroupScope,
+  itemId: string,
+  groupId: string | null,
+): Promise<void> {
+  await preserveRuntimeCauseError(
+    getActiveDesktopRuntime().instruction(
+      'core.sidebar.group.item.move',
+      {
+        scope:
+          scope.appAdvisor === true
+            ? { appAdvisor: true }
+            : { workspaceId: scope.workspaceLocalId },
+        itemId,
+        groupId,
+      },
+      {
+        caller: {
+          principalId: 'local-desktop-user',
+          clientInstanceId: 'desktop-main-pipeline-move-to-group',
+          authorityId: LOCAL_DESKTOP_AUTHORITY_ID,
+          interfaceKind: 'desktop',
+          grants: ['core.sidebar.write'],
+        },
+        metadata: { idempotencyKey: randomUUID() },
+      },
+    ),
+  );
+}
+
 /** Group problems never fail the step (D12): a refusal is a successful `grouped: false`. */
 async function applyGroupTarget(
   scope: SidebarItemGroupScope,
@@ -105,18 +143,10 @@ async function applyGroupTarget(
   try {
     switch (target.kind) {
       case 'remove':
-        await sidebarItemGroupsService.moveItem({
-          scope,
-          itemId: taskId,
-          groupId: null,
-        });
+        await moveItemThroughRuntime(scope, taskId, null);
         return notGrouped('removed');
       case 'id': {
-        await sidebarItemGroupsService.moveItem({
-          scope,
-          itemId: taskId,
-          groupId: target.groupId,
-        });
+        await moveItemThroughRuntime(scope, taskId, target.groupId);
         const groups = await sidebarItemGroupsService.list(scope);
         const group = groups.find(
           (candidate) => candidate.id === target.groupId,

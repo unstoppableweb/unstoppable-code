@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import type { DatabaseSync, SQLInputValue } from 'node:sqlite';
 
 import {
+  CanopyErrorReferenceIdSchema,
   CanopyJsonValueSchema,
   CanopyWorkspaceScopeSchema,
   DelegationLeaseRecordSchema,
@@ -36,6 +37,7 @@ import {
   type OperationStatus,
   type OperationTerminalStatus,
 } from '@canopy/protocol/canopy-core';
+import { createErrorReferenceId } from '@canopy/protocol/app-errors';
 
 import { KEYED_RECEIPT_RETRY_WINDOW_MS } from '../../../kernel/keyed-receipt';
 import {
@@ -44,6 +46,7 @@ import {
 } from '../../w5/worktree-storage-keys';
 import {
   OPERATION_LEDGER_RETENTION_INDEXES,
+  hasErrorReferenceIdColumn,
   migrateOperationLedgerDatabase,
   openOperationLedgerDatabase,
 } from './database';
@@ -117,6 +120,30 @@ export interface OperationChange {
   operation: OperationRecord;
   /** Null when the call changed nothing. */
   event: OperationLedgerEvent | null;
+  /**
+   * The reference this call stored for a failure it recorded (CAN-8606). It
+   * is kept beside the record, never in it, so records, results and events
+   * keep their shape.
+   */
+  errorReference?: string;
+}
+
+/** A problem the ledger noticed and carried on past; never names a value. */
+export interface OperationLedgerDiagnostic {
+  code:
+    | 'operation.errorReference.malformed'
+    | 'operation.errorReference.refused';
+  operationId: string;
+}
+
+/** Ledger-internal options for a write that may record a failure. */
+export interface OperationFailureWriteOptions {
+  /**
+   * The reference to store for this failure instead of a new one: the one a
+   * caller already sent with a reply before the write landed. No handler or
+   * wire field supplies it.
+   */
+  errorReference?: string;
 }
 
 export type OperationReceiptLookup =
@@ -198,6 +225,8 @@ export interface OperationLedgerOptions {
   identityRetentionMs?: number;
   /** Told after a retention batch deletes rows or fails. */
   onIdentityRetention?: (result: OperationLedgerRetentionResult) => void;
+  /** Told when a stored or supplied failure reference is set aside. */
+  onDiagnostic?: (diagnostic: OperationLedgerDiagnostic) => void;
 }
 
 const SCOPE_COLUMNS = [
@@ -359,8 +388,23 @@ interface OperationPatch {
   error?: CanopyErrorPayload | null;
   cancellation?: OperationCancellation | null;
   restart?: OperationRestart | null;
+  /** Stored beside the record, never in it (CAN-8606). */
+  errorReference?: string;
   /** Whether this process now runs the operation. */
   claim?: boolean;
+}
+
+/**
+ * A failure as `error_json` keeps it: without a reference, which has its own
+ * column, so older builds still read the row.
+ */
+function withoutReference(
+  error: CanopyErrorPayload | undefined,
+): CanopyErrorPayload | null {
+  if (!error) return null;
+  const stored: CanopyErrorPayload = { ...error };
+  delete stored.referenceId;
+  return stored;
 }
 
 /**
@@ -386,6 +430,7 @@ export class OperationLedger {
   /** A retention batch asked for inside a transaction, run once it commits. */
   private identityRetentionPending = false;
   private retentionIndexesReady = false;
+  private errorReferenceColumn = false;
 
   private constructor(
     private readonly db: DatabaseSync,
@@ -395,6 +440,9 @@ export class OperationLedger {
     private readonly onIdentityRetention:
       | ((result: OperationLedgerRetentionResult) => void)
       | undefined,
+    private readonly onDiagnostic:
+      | ((diagnostic: OperationLedgerDiagnostic) => void)
+      | undefined = undefined,
   ) {
     this.ledgerId = this.meta('ledger_id');
     this.epoch = randomUUID();
@@ -471,6 +519,7 @@ export class OperationLedger {
       retryWindowMs,
       identityRetentionMs,
       options.onIdentityRetention,
+      options.onDiagnostic,
     );
   }
 
@@ -695,6 +744,7 @@ export class OperationLedger {
       error?: CanopyErrorPayload;
       restart?: OperationRestart;
     },
+    options: OperationFailureWriteOptions = {},
   ): OperationChange {
     return this.write(operationId, undefined, (current) => {
       if (isTerminalOperationStatus(current.status)) {
@@ -710,12 +760,42 @@ export class OperationLedger {
               terminal.status === 'cancelled')
               ? (terminal.outcome ?? null)
               : null,
-          error: terminal.status === 'failed' ? (terminal.error ?? null) : null,
+          error:
+            terminal.status === 'failed'
+              ? withoutReference(terminal.error)
+              : null,
+          ...(terminal.status === 'failed' && {
+            errorReference: this.failureReference(operationId, options),
+          }),
           ...(terminal.restart ? { restart: terminal.restart } : {}),
         },
         event: terminal.status,
       };
     });
+  }
+
+  /**
+   * The reference stored with this operation's recorded failure (CAN-8606),
+   * for the call that replays it. Never part of a record, query result or
+   * event. A malformed stored value is reported once to `onDiagnostic` and
+   * read as none.
+   */
+  errorReferenceOf(operationId: string): string | undefined {
+    if (!this.storesErrorReferences()) return undefined;
+    const row = this.db
+      .prepare(
+        'SELECT error_reference_id FROM operations WHERE operation_id = ?',
+      )
+      .get(operationId);
+    const stored = row?.error_reference_id;
+    if (stored === null || stored === undefined) return undefined;
+    const parsed = CanopyErrorReferenceIdSchema.safeParse(stored);
+    if (parsed.success) return parsed.data;
+    this.onDiagnostic?.({
+      code: 'operation.errorReference.malformed',
+      operationId,
+    });
+    return undefined;
   }
 
   /**
@@ -757,6 +837,7 @@ export class OperationLedger {
           restart: OperationRestart;
           error?: CanopyErrorPayload;
         },
+    options: OperationFailureWriteOptions = {},
   ): OperationChange {
     return this.write(operationId, undefined, (current) => {
       this.requireUnfinished(current);
@@ -773,7 +854,11 @@ export class OperationLedger {
         patch: {
           status: result.status,
           restart: result.restart,
-          error: result.status === 'failed' ? (result.error ?? null) : null,
+          error:
+            result.status === 'failed' ? withoutReference(result.error) : null,
+          ...(result.status === 'failed' && {
+            errorReference: this.failureReference(operationId, options),
+          }),
           outcome: null,
         },
         event: 'reconciled',
@@ -1061,9 +1146,12 @@ export class OperationLedger {
       const delegation = this.requireDelegation(delegationId);
       const { resolution, ...terminal } = settlement;
       const current = this.require(delegation.childOperationId);
-      const change = isTerminalOperationStatus(current.status)
+      // A settlement's change is its result's shape: the failure's
+      // reference stays with the ledger (CAN-8606).
+      const { operation, event } = isTerminalOperationStatus(current.status)
         ? { operation: current, event: null }
         : this.finish(delegation.childOperationId, terminal);
+      const change = { operation, event };
       const status = change.operation.status;
       if (!isTerminalOperationStatus(status))
         throw new OperationLedgerError(
@@ -1645,6 +1733,12 @@ export class OperationLedger {
         sets.push(`${column} = ?`);
         values.push(value === null ? null : JSON.stringify(value));
       }
+      const storesReference =
+        patch.errorReference !== undefined && this.storesErrorReferences();
+      if (storesReference) {
+        sets.push('error_reference_id = ?');
+        values.push(patch.errorReference ?? null);
+      }
       if (patch.claim) {
         sets.push('run_epoch = ?');
         values.push(this.runEpoch);
@@ -1661,6 +1755,9 @@ export class OperationLedger {
           decision.event === null
             ? null
             : this.recordEvent(operation, decision.event, current.status),
+        ...(patch.errorReference !== undefined && {
+          errorReference: patch.errorReference,
+        }),
       };
     });
     if (result.event) this.afterWrite();
@@ -1694,6 +1791,29 @@ export class OperationLedger {
       occurredAt: operation.updatedAt,
       operation,
     };
+  }
+
+  /** The supplied reference when valid, else a new one. */
+  private failureReference(
+    operationId: string,
+    options: OperationFailureWriteOptions,
+  ): string {
+    if (options.errorReference === undefined) return createErrorReferenceId();
+    const parsed = CanopyErrorReferenceIdSchema.safeParse(
+      options.errorReference,
+    );
+    if (parsed.success) return parsed.data;
+    this.onDiagnostic?.({
+      code: 'operation.errorReference.refused',
+      operationId,
+    });
+    return createErrorReferenceId();
+  }
+
+  /** Whether the file has the column yet; a kept schema adds it on migrate. */
+  private storesErrorReferences(): boolean {
+    this.errorReferenceColumn ||= hasErrorReferenceIdColumn(this.db);
+    return this.errorReferenceColumn;
   }
 
   private requireUnfinished(current: OperationRecord): void {

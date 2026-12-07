@@ -62,6 +62,7 @@ import {
   isRemoteBridgeSender,
   remoteBridgeCommitGuard,
   remoteBridgeHoldOwner,
+  remoteBridgeIsFullControl,
   remoteBridgeIsOneWindow,
   remoteBridgeReadsSendRefusal,
   resolveRemoteBridgeSender,
@@ -253,9 +254,10 @@ import {
 } from '../chat-questions/respond';
 import { normalizeAccountMcpSelections } from '../mcp/account-catalog';
 import {
-  getChatStateService,
-  REMOTE_CONTINUATION_REFUSAL,
-} from '../services/chat-state-service';
+  commitGlobalInstructionsSnapshot,
+  globalInstructionsSnapshotSaveFailed,
+} from '../services/chat-instructions-snapshot';
+import { getChatStateService } from '../services/chat-state-service';
 import {
   assertChatPairingAuthorized,
   ChatSendAuthorizationRevokedError,
@@ -384,6 +386,7 @@ import { getCoworkManagedSubdir } from '@canopy/desktop-shared/node/lib/cowork-m
 import { buildWorktreeInjectedToolPrompt } from '../canopy-tools/prompting';
 import { buildCoworkDispatchSystemPromptAppend } from '../lib/cowork-chat-system-prompt';
 import { chatAddressPrompt } from '@canopy/desktop-shared/lib/chat-address-prompt';
+import { resolveClaudeForkResumePoint } from '@canopy/desktop-shared/lib/claude-fork-resume-point';
 import { agentChatAddress } from '../lib/agent-chat-address';
 import {
   composeSubmittedText,
@@ -2275,8 +2278,10 @@ async function changeChatModelLocked(
   // A remote caller's change refused as it published (its pairing went, or
   // the chat moved or started meanwhile) answers false, as any refusal does.
   // So does a chat removed before the write: a chat that still exists
-  // always answers applied, and a remote change never replays.
-  if (options.remote && committed.outcome !== 'applied') return false;
+  // always answers applied, and a remote change never replays. A send's
+  // guarded Auto route never touches the live session either (CAN-9216).
+  if ((options.remote || options.canCommit) && committed.outcome !== 'applied')
+    return false;
   if (options.core) {
     if (committed.outcome === 'conflict' || committed.outcome === 'rejected')
       return false;
@@ -2399,6 +2404,93 @@ function remoteSenderLabelOption(sender: { id: number }): {
 } {
   const remoteSenderLabel = remoteBridgeSenderLabel(sender);
   return remoteSenderLabel ? { remoteSenderLabel } : {};
+}
+
+/**
+ * Another computer's send names the pending system instructions it saw only
+ * by id (CAN-9188): their text comes from this computer's own stored chat,
+ * and an id it doesn't store is dropped. A failed read drops them all.
+ */
+async function withStoredPendingSystemInstructions(
+  req: ChatSendMessageRequest,
+): Promise<ChatSendMessageRequest> {
+  const { pendingSystemInstructions: requested, ...rest } = req;
+  if (!requested?.length) return rest;
+  const named = new Set(requested.map(({ id }) => id));
+  const stored = (
+    await readCanonicalChatTab(req.projectId, req.worktreeId, req.chatId)
+  )?.pendingSystemInstructions?.filter(({ id }) => named.has(id));
+  return stored?.length
+    ? { ...rest, pendingSystemInstructions: structuredClone(stored) }
+    : rest;
+}
+
+/**
+ * Another computer's send resumes only a provider session this computer
+ * stores for the chat, with this computer's instruction snapshot (CAN-9343).
+ * A send that names no session starts fresh, as its window chose, as does
+ * one that would resume an unsent fork's source without forking it.
+ */
+async function withStoredProviderSession(
+  req: ChatSendMessageRequest,
+): Promise<ChatSendMessageRequest> {
+  const next = { ...req };
+  delete next.sdkSessionId;
+  delete next.globalInstructionsSnapshot;
+  if (req.sdkSessionId === undefined) return next;
+  // A failed read refuses the send rather than starting the chat fresh.
+  const stored = await readCanonicalChatTab(
+    req.projectId,
+    req.worktreeId,
+    req.chatId,
+    false,
+    true,
+  );
+  const sdkSessionId =
+    req.sdkSessionId === stored?.claudeTerminal?.sdkSessionId
+      ? req.sdkSessionId
+      : stored?.sdkSessionId;
+  if (sdkSessionId === undefined) return next;
+  const pendingFork =
+    sdkSessionId === stored?.sdkSessionId &&
+    stored?.claudeForkSessionOnNextSend === true;
+  // An unsent fork stores its source's session: resuming it without forking
+  // would continue the source in place, so such a send starts fresh and
+  // discloses the lost context, as the window's own fresh fork does.
+  if (pendingFork && req.claudeForkSession !== true)
+    return { ...next, claudeForkStartsFresh: true };
+  // Fork options apply only to a fork this computer still has pending, and a
+  // point-in-time fork resumes at this computer's own cutoff (CAN-9357).
+  delete next.claudeForkResumeAt;
+  if (!pendingFork) {
+    delete next.claudeForkSession;
+    delete next.claudeForkToolResults;
+  } else if (stored?.forkedFrom?.resumePointRequired === true) {
+    const transcript = await readCanonicalChatTab(
+      req.projectId,
+      req.worktreeId,
+      req.chatId,
+      true,
+      true,
+    );
+    const cutoff =
+      transcript &&
+      resolveClaudeForkResumePoint(
+        transcript.messages,
+        stored.forkedFrom.atMessageId,
+      );
+    if (cutoff === undefined) {
+      delete next.claudeForkSession;
+      delete next.claudeForkToolResults;
+      return { ...next, claudeForkStartsFresh: true };
+    }
+    next.claudeForkResumeAt = cutoff;
+    if (req.claudeForkResumeAt !== cutoff) delete next.claudeForkToolResults;
+  } else delete next.claudeForkToolResults;
+  next.sdkSessionId = sdkSessionId;
+  if (stored?.globalInstructionsSnapshot !== undefined)
+    next.globalInstructionsSnapshot = stored.globalInstructionsSnapshot;
+  return next;
 }
 
 /**
@@ -2677,7 +2769,7 @@ export function registerChatHandlers(
     prepareSendModel(req, getWindow, remote),
   );
   setAutoModelRoutingDispatcher(
-    async (req, origin, fromQueue): Promise<ChatSendMessageRequest> => {
+    async (req, origin, fromQueue, held): Promise<ChatSendMessageRequest> => {
       await assertCoworkChatRootPresent(req.projectId, req.worktreeId);
       if (
         req.modelSelectionMode === 'auto' &&
@@ -2712,7 +2804,10 @@ export function registerChatHandlers(
         if (tab && preferences) {
           const routing = beginChatAutoRouting(req);
           const controller = routing.controller;
+          // A Stop before routing began still ends it (CAN-9216).
+          if (held.isStopped?.()) controller.abort();
           try {
+            controller.signal.throwIfAborted();
             // Bind the session's work owner now, as the turn dispatch will
             // (idempotent: the first capture for a session wins, so a
             // background-created session keeps its run's context), and send
@@ -2765,12 +2860,15 @@ export function registerChatHandlers(
                   {
                     preserveModelSelectionMode,
                     autoRoutedMessageId: req.userMessageId,
+                    canCommit: held.canCommit,
                   },
                 );
                 controller.signal.throwIfAborted();
                 if (!changed) throw new AutoModelRoutingApplyError();
               } catch (error) {
                 controller.signal.throwIfAborted();
+                // A pairing refusal stays typed: the queue restores the row.
+                assertChatPairingAuthorized(held.canCommit);
                 if (isAutoModelRoutingApplyError(error)) throw error;
                 throw new AutoModelRoutingApplyError(error);
               }
@@ -3904,12 +4002,34 @@ export function registerChatHandlers(
           globalInstructionsBlock;
         if (
           req.globalInstructionsSnapshot !==
-          authoritativeGlobalInstructionsSnapshot
+            authoritativeGlobalInstructionsSnapshot ||
+          globalInstructionsSnapshotSaveFailed({
+            projectId,
+            worktreeId,
+            chatId,
+          })
         ) {
-          sendChatEvent(getWindow(), projectId, worktreeId, chatId, {
-            type: GLOBAL_INSTRUCTIONS_SNAPSHOT_EVENT_TYPE,
-            globalInstructionsSnapshot: authoritativeGlobalInstructionsSnapshot,
-          });
+          const current = await commitGlobalInstructionsSnapshot(
+            chatStateService,
+            { projectId, worktreeId, chatId },
+            {
+              sdkSessionId,
+              providerType: req.providerType,
+            },
+            authoritativeGlobalInstructionsSnapshot,
+            () =>
+              getSessionGlobalInstructionsSnapshot(
+                projectId,
+                worktreeId,
+                chatId,
+              ),
+          );
+          if (current)
+            sendChatEvent(getWindow(), projectId, worktreeId, chatId, {
+              type: GLOBAL_INSTRUCTIONS_SNAPSHOT_EVENT_TYPE,
+              globalInstructionsSnapshot:
+                authoritativeGlobalInstructionsSnapshot,
+            });
         }
 
         deferredToolsReloadCoordinator.registerResumeHandler(
@@ -4611,22 +4731,55 @@ export function registerChatHandlers(
           validateId(req.userMessageId, 'userMessageId');
           validateOptionalRepoId(req.selectedRepoId, 'selectedRepoId');
         }
+        if (remoteSender !== null) {
+          // A Bot or pipeline editor send's ids too, before its chat is read.
+          validateId(req.projectId, 'projectId');
+          validateId(req.worktreeId, 'worktreeId');
+          validateId(req.chatId, 'chatId');
+          validateId(req.userMessageId, 'userMessageId');
+        }
+        // A remote worktree send cancels the earlier turn's retry before any
+        // wait, with or without a model, as the send body does, so the retry
+        // can't overtake it during the decision or the stored read. A pairing
+        // revoked during those waits still drops that retry (CAN-9255).
+        if (
+          remoteSender !== null &&
+          !isBotProjectId(req.projectId) &&
+          req.projectId !== PIPELINE_EDITOR_PROJECT_ID &&
+          !isCoworkWorkspace(req.projectId)
+        )
+          cancelTransientRetryForChat(req, 'manual-send');
         if (
           remoteSender !== null &&
           !isBotProjectId(req.projectId) &&
           req.projectId !== PIPELINE_EDITOR_PROJECT_ID &&
           (req.model !== undefined || req.modelSelectionMode === 'auto')
         ) {
-          // A worktree send cancels the earlier turn's retry before any wait,
-          // as the send body does.
-          if (!isCoworkWorkspace(req.projectId))
-            cancelTransientRetryForChat(req, 'manual-send');
           const refusal = await decideRemoteSend(req);
           // That decision awaited: the pairing must still hold before the
           // send changes anything else.
           assertChatPairingAuthorized(canCommit);
           if (refusal !== null) return remoteSendRefusalResult(event, refusal);
           remoteSend = true;
+        }
+        // A full-control desktop writes a chat's instructions itself
+        // (CAN-9213); every other controller, an unknown one included, sends
+        // only those stored here. Read after the earlier turn's retry is
+        // cancelled, which happens before any wait.
+        if (
+          remoteSender !== null &&
+          !(event !== undefined && remoteBridgeIsFullControl(event.sender))
+        ) {
+          req = await withStoredPendingSystemInstructions(req);
+          // That read awaited: the pairing must still hold before the send
+          // changes anything (CAN-9188).
+          assertChatPairingAuthorized(canCommit);
+        }
+        // Every controller, a full-control desktop included, resumes only
+        // this computer's own provider session (CAN-9343).
+        if (remoteSender !== null) {
+          req = await withStoredProviderSession(req);
+          assertChatPairingAuthorized(canCommit);
         }
         getStoppedTurnResumeService().invalidateForNewTurn(
           req,
@@ -5129,19 +5282,14 @@ export function registerChatHandlers(
   registerIpcHandler<
     [GenerateHandoffSummaryRequest],
     GenerateHandoffSummaryResponse
-  >(IPC_CHANNELS.chatGenerateHandoffSummary, async (_event, req) => {
+  >(IPC_CHANNELS.chatGenerateHandoffSummary, async (event, req) => {
+    // Another computer's request runs only while it's still paired.
+    const stillPaired = remoteBridgeCommitGuard(event.sender);
     validateId(req.projectId, 'projectId');
     validateId(req.worktreeId, 'worktreeId');
     if (req.chatId !== undefined) {
       validateId(req.chatId, 'chatId');
     }
-    // Another computer's continuation is refused at its fork (CAN-8827), so
-    // its handoff summary isn't generated either (CAN-9101 replaces both).
-    if (
-      isRemoteBridgeSender(_event.sender) &&
-      readHandoffSummaryKind(req.kind) === 'continue-on-other-harness'
-    )
-      throw new Error(REMOTE_CONTINUATION_REFUSAL);
     let workOwner: ReturnType<typeof resolveSessionWorkOwner> | undefined;
     if (req.chatId) {
       const sourceSession = {
@@ -5171,13 +5319,19 @@ export function registerChatHandlers(
     const cwd = resolveWorktreeCwd(req.projectId, req.worktreeId);
     const kind = readHandoffSummaryKind(req.kind);
     let conversationText = req.conversationText;
-    if (kind === 'continue-on-other-harness' && req.chatId) {
-      conversationText = await getChatStateService().consumeTranscript(
+    const hostBuiltChatId =
+      kind === 'continue-on-other-harness' ? req.chatId : undefined;
+    // One handle for this computer's transcript and its summary memo.
+    const chatState = hostBuiltChatId ? getChatStateService() : undefined;
+    let summaryGeneration = 0;
+    if (hostBuiltChatId && chatState) {
+      conversationText = await chatState.consumeTranscript(
         { projectId: req.projectId, worktreeId: req.worktreeId },
-        req.chatId,
+        hostBuiltChatId,
         false,
         buildHandoffSummaryInputFromTranscript,
       );
+      summaryGeneration = chatState.beginContinuationSummary();
     }
     const taskKey = `helper:handoff-summary:${req.projectId}/${req.worktreeId}/${req.chatId ?? 'unspecified'}:${Date.now()}`;
     startObservedHelperTask({
@@ -5194,6 +5348,8 @@ export function registerChatHandlers(
       linkTarget: buildHandoffSummaryLinkTarget(req),
     });
     try {
+      if (stillPaired?.() === false)
+        throw new Error('This computer is no longer paired with that one.');
       const result = await generateHandoffSummary(conversationText, {
         model,
         thinkingLevel,
@@ -5209,6 +5365,15 @@ export function registerChatHandlers(
         undefined,
         result.usage,
       );
+      // Another computer's continuation forks with this summary (CAN-9101).
+      if (hostBuiltChatId && chatState && stillPaired?.() !== false)
+        chatState.rememberContinuationSummary(
+          { projectId: req.projectId, worktreeId: req.worktreeId },
+          hostBuiltChatId,
+          summaryGeneration,
+          conversationText,
+          result.text,
+        );
       return { summary: result.text };
     } catch (error) {
       // A model-policy refusal is finalized inside the helper before throwing.

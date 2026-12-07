@@ -1,3 +1,4 @@
+import { isRemoteBridgeSender } from '../remote-control/host/bridge-window';
 import { classifyError } from '@canopy/protocol/app-errors/classification';
 import { IdentifierValidationError } from '../lib/identifier-validation-error';
 import type { BrowserWindow } from 'electron';
@@ -260,7 +261,7 @@ export function registerChatPersistenceHandlers(
   registerIpcHandler<
     [ChatForkOpenWorktreeTabsRequest],
     ChatForkOpenWorktreeTabsResponse
-  >(IPC_CHANNELS.chatForkOpenWorktreeTabs, async (_event, req) => {
+  >(IPC_CHANNELS.chatForkOpenWorktreeTabs, async (event, req) => {
     validateId(req.projectId, 'projectId');
     assertWritableScope(req.projectId);
     validateId(req.sourceWorktreeId, 'sourceWorktreeId');
@@ -289,6 +290,7 @@ export function registerChatPersistenceHandlers(
         destinationWorktreeId: req.destinationWorktreeId,
         ...(req.selectedTab ? { selectedTab: req.selectedTab } : {}),
         forkPanelLayout: false,
+        remoteCaller: isRemoteBridgeSender(event.sender),
       });
     } catch (error) {
       if (error instanceof SourceApprovalChangedDuringBranchError) {

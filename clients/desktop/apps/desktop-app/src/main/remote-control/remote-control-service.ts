@@ -24,7 +24,11 @@ import {
 import { wakeLockHolder, wakeLockHolderKey } from '@canopy/core-runtime';
 import { getRemoteChannelDisposition } from '@canopy/desktop-shared/remote-control/channel-dispositions';
 import { IPC_CHANNELS } from '@canopy/desktop-shared/types';
-import type { HostedFirstPartyClient } from '@canopy/protocol/remote-control';
+import {
+  isHostedMessagingFirstPartyClient,
+  type HostedFirstPartyClient,
+  type HostedMessagingFirstPartyClient,
+} from '@canopy/protocol/remote-control';
 import type {
   PairedComputerState,
   PairedComputerUpdateAction,
@@ -272,6 +276,11 @@ export interface RemoteControlServiceDeps {
     readsSendRefusal: boolean,
     /** The session's queued-message edit hold owner, one per session (CAN-8548). */
     holdOwner: string,
+    /**
+     * Whether the controller is a full-control desktop, not one-window: its
+     * sends keep the system instructions they carry (CAN-9188).
+     */
+    fullControl: boolean,
   ) => Promise<HostBridge>;
   /**
    * Releases the queued-message edit holds a closed session took
@@ -334,10 +343,19 @@ export interface RemoteControlServiceDeps {
    * two reads held to that channel's own conversations entries. Without it
    * those channels' sessions read nothing in the Orchestrator.
    */
-  hostedMessagingReads?: (channel: HostedFirstPartyClient) => {
+  hostedMessagingReads?: (channel: HostedMessagingFirstPartyClient) => {
     readsChat(entryId: string, chatId: string): Promise<boolean>;
     turnStatus(request: unknown): Promise<unknown>;
   };
+  /**
+   * The workflow webhook binding authority's calls, served to a session
+   * whose verified delegation names the `webhook-workflow` client. Without
+   * it those sessions are refused every call.
+   */
+  serveWorkflowWebhookCall?: (
+    channel: string,
+    request: unknown,
+  ) => Promise<unknown>;
   /** Hands a controller's account proxy sign-in redirect to the proxy here. */
   completeAccountProxySignIn?: (
     controllerDeviceId: string,
@@ -2186,7 +2204,8 @@ export class RemoteControlService {
       turnStatus(request: unknown): Promise<unknown>;
     };
   } {
-    if (client === undefined) return {};
+    if (client === undefined || !isHostedMessagingFirstPartyClient(client))
+      return {};
     if (client === 'slack')
       return this.deps.hostedOrchestratorReads === undefined
         ? {}
@@ -2334,6 +2353,12 @@ export class RemoteControlService {
           hostSession.isOneWindow,
           hostSession.readsSendRefusal,
           holdOwner,
+          // Only an authenticated, directly paired desktop: a legacy grant
+          // defaults to desktop without proof (CAN-9188).
+          grant.kind === 'desktop' &&
+            grant.kindAuthenticated &&
+            grant.rootDeviceId === null &&
+            !hostSession.isOneWindow,
         ),
       onAppAdvisorWindowState: (state): void => appAdvisor?.applyState(state),
       mainWindowPushes: this.deps.mainWindowPushes,
@@ -2351,6 +2376,7 @@ export class RemoteControlService {
         name: this.deps.deviceName(),
         platform: this.deps.platform,
       }),
+      relayQueuedBytes: (): number | undefined => this.relay?.queuedBytes,
       onClose: (reason): void => {
         // Its holds go with it, however it ends: a disconnect, a crashed
         // window, or a revoked pairing (CAN-8548).
@@ -2416,6 +2442,10 @@ export class RemoteControlService {
                   hostedProfile: { firstPartyClient: grant.firstPartyClient },
                 }),
             ...this.hostedOrchestratorFor(grant.firstPartyClient),
+            ...(grant.firstPartyClient === 'webhook-workflow' &&
+            this.deps.serveWorkflowWebhookCall !== undefined
+              ? { hostedWorkflowWebhooks: this.deps.serveWorkflowWebhookCall }
+              : {}),
           }
         : {}),
     });
@@ -3428,7 +3458,25 @@ export class RemoteControlService {
     args: unknown[],
     stillWanted?: () => boolean,
   ): Promise<unknown> {
-    return this.windowless.invoke(deviceId, channel, args, stillWanted);
+    return this.windowless.invoke(
+      deviceId,
+      channel,
+      args,
+      () => this.relayAccountHolds() && (stillWanted?.() ?? true),
+    );
+  }
+
+  /**
+   * Whether the relay still runs under the signed-in account, in any of its
+   * key forms. Another account's sign-in stops the relay only once
+   * `reconcile` has read the settings, so a call that waited for a
+   * connection meanwhile is refused here, as it goes (CAN-9439).
+   */
+  private relayAccountHolds(): boolean {
+    if (this.relay === null || this.relayAccount === null) return false;
+    return this.signedInAccountKeys().some(
+      (key) => key === this.relayAccount || this.relayAccountKeys.has(key),
+    );
   }
 
   /**
@@ -3450,7 +3498,12 @@ export class RemoteControlService {
     args: unknown[],
     stillWanted?: () => boolean,
   ): void {
-    this.windowless.send(deviceId, channel, args, stillWanted);
+    this.windowless.send(
+      deviceId,
+      channel,
+      args,
+      () => this.relayAccountHolds() && (stillWanted?.() ?? true),
+    );
   }
 
   /**

@@ -1,4 +1,5 @@
 import { isAbsolute } from 'node:path';
+import { isPairedComputerId } from '@canopy/protocol/authority-qualified-id';
 import { z } from 'zod';
 import type {
   SidebarItemGroup,
@@ -11,6 +12,7 @@ import {
   worktreeSummary,
 } from '@canopy/desktop-shared/lib/app-advisor-worktree-summaries';
 import {
+  PAIRED_TRACKED_PLAN_REFUSAL,
   trackedPlanCommentThreadResult,
   trackedPlanCommentThreadsResult,
   trackedPlanGetResult,
@@ -268,6 +270,15 @@ const ID_FIELDS = [
  * The window's IPC handlers validate every id before an owner builds a path
  * from it; an id an owner would join into a path is refused the same way.
  */
+/** A paired task's plans are read-only here, from that computer (CAN-7777). */
+function pairedPlanRefusal(action: AdvisorWorkspaceAction): Outcome | null {
+  return action.type.startsWith('tracked-plan.') &&
+    'projectId' in action &&
+    isPairedComputerId(action.projectId)
+    ? failure(PAIRED_TRACKED_PLAN_REFUSAL)
+    : null;
+}
+
 function invalidIds(action: AdvisorWorkspaceAction): Outcome | null {
   const record: Record<string, unknown> = { ...action };
   for (const field of ID_FIELDS) {
@@ -961,6 +972,7 @@ export async function dispatchAdvisorWorkspaceAction(
   try {
     outcome =
       missingFields(action, REQUIRED_FIELDS[action.type] ?? []) ??
+      pairedPlanRefusal(action) ??
       invalidIds(action) ??
       (await run(action, host));
   } catch (error) {

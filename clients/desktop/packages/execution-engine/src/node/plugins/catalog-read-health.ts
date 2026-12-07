@@ -491,6 +491,14 @@ export function readPluginCatalog(
   filePath: string,
   read: ReadBytes = (file) => fs.readFileSync(file),
 ): PluginReadHealth<PluginsCache, PluginsCacheV1> {
+  return readCatalogDocument(filePath, read, true);
+}
+
+function readCatalogDocument(
+  filePath: string,
+  read: ReadBytes,
+  observe: boolean,
+): PluginReadHealth<PluginsCache, PluginsCacheV1> {
   const raw = readPluginJson(filePath, read);
   if (raw.state === 'absent') {
     noteReadProblem(filePath, undefined);
@@ -504,8 +512,9 @@ export function readPluginCatalog(
   const resolvedPath = path.resolve(filePath);
   const digest = createHash('sha256').update(raw.bytes).digest('hex');
   if (
-    lastObservedCatalog?.filePath !== resolvedPath ||
-    lastObservedCatalog?.digest !== digest
+    observe &&
+    (lastObservedCatalog?.filePath !== resolvedPath ||
+      lastObservedCatalog?.digest !== digest)
   ) {
     observePluginCopyReferences(
       raw.value,
@@ -563,6 +572,18 @@ export function readPluginCatalogAsync(
   filePath: string,
 ): Promise<ReturnType<typeof readPluginCatalog>> {
   return readAsync(filePath, readPluginCatalog);
+}
+
+/**
+ * The catalog read for a host that holds no plugin copies (CAN-9057): it never
+ * observes copy references, so it publishes no reader lease and writes nothing.
+ */
+export function readPluginCatalogUnobservedAsync(
+  filePath: string,
+): Promise<ReturnType<typeof readPluginCatalog>> {
+  return readAsync(filePath, (file, read) =>
+    readCatalogDocument(file, read, false),
+  );
 }
 
 export function readPluginCacheIndexAsync(

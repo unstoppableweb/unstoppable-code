@@ -168,6 +168,16 @@ export function hasActiveExecution(executionId: string): boolean {
   return activeExecutions.has(executionId);
 }
 
+/** Whether this execution runs now, here or in a daemon run main follows. */
+export function isExecutionRunningAnywhere(executionId: string): boolean {
+  return (
+    activeExecutions.has(executionId) ||
+    getFollowedDaemonPipelineExecutionHandles().some(
+      (handle) => handle.id === executionId,
+    )
+  );
+}
+
 export function isExecutionReservedBy(
   executionId: string,
   owner: ReservedExecution['owner'],

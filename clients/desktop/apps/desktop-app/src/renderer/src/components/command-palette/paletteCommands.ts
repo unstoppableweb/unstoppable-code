@@ -40,7 +40,6 @@ import { useActivityStore } from '@/stores/activityStore';
 import { useAppAdvisorStore } from '@/stores/appAdvisorStore';
 import { useChatStore } from '@/stores/chatStore';
 import { activeChatSelection } from '@/stores/chat/active-chat-selection';
-import { isPairedComputerId } from '@canopy/protocol/authority-qualified-id';
 import { createChatFromPress } from '@/stores/chat/paired-create-chat';
 import { useNavigationStore } from '@/stores/navigationStore';
 import { isPageAvailable } from '@/lib/navigation/page-availability';
@@ -598,14 +597,9 @@ export function buildBaseCommands(
               };
         }
         case 'open-current-pr': {
-          // The task shown; a task on another computer has no picker here
-          // (CAN-7778).
+          // The task shown, which may be on another computer (CAN-7778).
           const shown = activeChatSelection(chat);
-          if (
-            !shown ||
-            isCoworkChatTarget(shown.projectId) ||
-            isPairedComputerId(shown.projectId)
-          ) {
+          if (!shown || isCoworkChatTarget(shown.projectId)) {
             return {
               closePalette: false,
               error: getPaletteCommandUnavailableMessage(definition.id),

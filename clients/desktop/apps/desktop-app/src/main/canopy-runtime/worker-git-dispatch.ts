@@ -28,6 +28,7 @@ import {
   WORKER_GIT_GRANTS,
   WorkerGitCheckoutScopeSchema,
   WorkerGitWorktreeHealthScopeSchema,
+  isWorkerGitFactRef,
   type CanopyCallerDescriptor,
   type WorkerGitBranchListParams,
   type WorkerGitBranchListResult,
@@ -49,8 +50,10 @@ import {
   getDiffStats,
   getDiffStatsAgainst,
   getMergeBaseForBranch,
+  getRemoteDefaultBranch,
   getRemoteUrl,
   listBranches,
+  readBranchPublication,
   renameBranch,
   resolveDiffStatsBase,
 } from '../lib/git';
@@ -94,6 +97,28 @@ import { guardBotEntry } from '../bots/bot-entry-guard';
 
 export interface GitReadRouteRequest extends DaemonGitRouteRequest {
   readonly route: DaemonGitRoute;
+}
+
+/**
+ * The routing request a window IPC read passes on (CAN-6803): the sender's
+ * document owner is taken now, so work done first can't pass to a
+ * replacement document. `undefined` without a daemon route.
+ */
+export function windowGitReadRouting(
+  route: DaemonGitRoute | undefined,
+  sender: GitReadRouteRequest['sender'],
+): GitReadRouteRequest | undefined {
+  return route && { route, sender, owner: route.ownerFor(sender) };
+}
+
+/** A fact read the route kept in process: the caller answers with today's direct read, whole. */
+class NotRoutedGitRead extends Error {}
+
+/** A daemon fact read whose Git failed; cancellation, deadlines and lost connections stay typed. */
+function isGitFactFailure(error: unknown): boolean {
+  return (
+    error instanceof CanopyOperationError && error.payload.kind === 'internal'
+  );
 }
 
 function queryBranchList(
@@ -546,6 +571,119 @@ export async function listUncommittedChangedFiles(
 }
 
 /**
+ * The scope a CAN-6803 fact read may route with: the window's own worktree
+ * (not a borrowed code-review or plan-explore scope) whose recorded checkout
+ * is the one the caller resolved. `null` keeps the direct read.
+ */
+function routableScope(
+  target: ChangedFilesTarget,
+  routing: GitReadRouteRequest | undefined,
+): { workspaceId: string; worktreeId: string } | null {
+  if (routing === undefined) return null;
+  const scope = changedFilesScope(target);
+  if (
+    scope === null ||
+    scope.workspaceId !== target.projectId ||
+    scope.worktreeId !== target.worktreeId
+  )
+    return null;
+  return resolveWorktreeRepoPath({
+    projectId: target.projectId,
+    worktreeId: target.worktreeId,
+    repoId: target.repoId,
+  }) === target.repoPath
+    ? scope
+    : null;
+}
+
+/**
+ * Branch publication for pull request creation, through
+ * `worker.git.branch.publication.get` when the route selects it (CAN-6803).
+ * Ahead and behind stay on the direct reads. A read the route keeps in
+ * process, a borrowed scope and another checkout keep the direct helper.
+ */
+export async function readWorktreeBranchPublication(
+  caller: CanopyCallerDescriptor,
+  target: ChangedFilesTarget,
+  routing: GitReadRouteRequest | undefined,
+): Promise<boolean | null> {
+  const scope = routableScope(target, routing);
+  if (scope === null || routing === undefined)
+    return readBranchPublication(target.repoPath);
+  try {
+    const { published } = await routing.route.branchPublication(
+      { scope: { ...scope, repoId: target.repoId } },
+      target.repoPath,
+      { caller: gitReadCaller(caller) },
+      routing,
+      () => Promise.reject(new NotRoutedGitRead()),
+    );
+    return published;
+  } catch (error) {
+    if (error instanceof NotRoutedGitRead)
+      return readBranchPublication(target.repoPath);
+    // The direct helper answers an unverified publication when Git fails.
+    if (isGitFactFailure(error)) return null;
+    throw error;
+  }
+}
+
+/**
+ * `getMergeBaseForBranch` for a recorded checkout, reading the merge base
+ * through `worker.git.mergeBase.get` when the route selects it (CAN-6803):
+ * `origin/<base>` first, then the local branch, as the legacy lookup orders
+ * them. Compatibility debt: a base with neither ref still resolves the
+ * remote default branch in main (`getRemoteDefaultBranch`) before asking
+ * again. A read the route keeps in process, a borrowed scope, another
+ * checkout and a branch name outside the fact ref vocabulary keep the
+ * legacy read whole.
+ */
+async function mergeBaseForBranch(
+  caller: CanopyCallerDescriptor,
+  target: ChangedFilesTarget,
+  baseBranch: string | undefined,
+  routing: GitReadRouteRequest | undefined,
+): Promise<string | null> {
+  const legacy = (): Promise<string | null> =>
+    getMergeBaseForBranch(target.repoPath, baseBranch);
+  const scope = routableScope(target, routing);
+  if (scope === null || routing === undefined) return legacy();
+  const options = { caller: gitReadCaller(caller) };
+  const read = async (branch: string): Promise<string | null | undefined> => {
+    const candidates = [
+      `refs/remotes/origin/${branch}`,
+      `refs/heads/${branch}`,
+    ];
+    if (!candidates.every((ref) => isWorkerGitFactRef(ref)))
+      throw new NotRoutedGitRead();
+    const result = await routing.route.mergeBase(
+      { scope: { ...scope, repoId: target.repoId }, candidates },
+      target.repoPath,
+      options,
+      routing,
+      () => Promise.reject(new NotRoutedGitRead()),
+    );
+    return result.selectedRef === null ? undefined : result.mergeBaseSha;
+  };
+  try {
+    if (baseBranch) {
+      const found = await read(baseBranch);
+      if (found !== undefined) return found;
+    }
+    const defaultBranch = await getRemoteDefaultBranch(target.repoPath).catch(
+      () => null,
+    );
+    if (!defaultBranch) return null;
+    return (await read(defaultBranch)) ?? null;
+  } catch (error) {
+    if (error instanceof NotRoutedGitRead) return legacy();
+    // The direct read answers no merge base when Git fails; so does a routed one.
+    if (isGitFactFailure(error)) return null;
+    throw error;
+  }
+}
+
+/**
  * `getCommittedFilesList` for `activity:changed-files`. The merge base is
  * selected on the host as before, remote-default lookup included; the query
  * gets the resolved object id.
@@ -559,7 +697,12 @@ export async function listCommittedChangedFiles(
 ): Promise<ChangedFileInfo[]> {
   const scope = changedFilesScope(target);
   if (scope === null) return getCommittedFilesList(target.repoPath, baseBranch);
-  const mergeBase = await getMergeBaseForBranch(target.repoPath, baseBranch);
+  const mergeBase = await mergeBaseForBranch(
+    caller,
+    target,
+    baseBranch,
+    routing,
+  );
   if (!mergeBase) return [];
   const sample = await changeSetOf(
     dispatcher,
@@ -583,19 +726,30 @@ export async function listCommittedChangedFiles(
  * legacy totals are rebuilt from that call's reads, Git failures included.
  * Compatibility debt (CAN-4103): unresolved app-managed scopes, over-long ids,
  * another checkout and a call that fails before reading keep the direct read.
- * The caller is resolved once, when a read first dispatches.
+ * The caller is resolved once, when a read first dispatches. With `routing`,
+ * a window read takes its base's merge base from the daemon when the route
+ * selects it (CAN-6803).
  */
 export function createLegacyDiffStatsReader(
   dispatcher: WorkerGitDispatcher,
   resolveCaller: () => CanopyCallerDescriptor,
   worktree: { readonly projectId: string; readonly worktreeId: string },
+  routing?: GitReadRouteRequest,
 ): WorktreeRepoDiffStatsReader {
   let caller: CanopyCallerDescriptor | undefined;
   return async ({ repoId, repoPath }, baseBranch) => {
     const scope = changedFilesScope(worktree);
     if (scope === null) return getDiffStats(repoPath, baseBranch);
     caller ??= gitReadCaller(resolveCaller());
-    const base = await resolveDiffStatsBase(repoPath, baseBranch);
+    const base =
+      routing && baseBranch
+        ? ((await mergeBaseForBranch(
+            caller,
+            { ...worktree, repoId, repoPath },
+            baseBranch,
+            routing,
+          )) ?? 'HEAD')
+        : await resolveDiffStatsBase(repoPath, baseBranch);
     const read = await queryDiffStatsForLegacyIpc(
       dispatcher,
       { scope, repoId, base, head: 'WORKTREE' },

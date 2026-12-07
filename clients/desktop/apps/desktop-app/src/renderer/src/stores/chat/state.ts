@@ -57,6 +57,7 @@ import type {
   TurnFeedbackSummary,
 } from '@canopy/protocol/turn-feedback';
 import type { AgentArtifactCarryReceiptV1 } from '@canopy/desktop-shared/types/agent-artifacts';
+import type { AgentArtifactCarryRecord } from './agent-artifact-carry';
 import type { BillingLane } from '@canopy/desktop-shared/lib/default-model-lane';
 import type { WorkOwner } from '@canopy/protocol/llm-gateway';
 import type { ClaudeTerminalClientState } from '@/stores/claudeTerminalStore';
@@ -539,6 +540,15 @@ export interface ChatTabsSlice {
     target: { projectId: string; worktreeId: string; chatId: string },
     userMessageId: string,
     receipts: readonly AgentArtifactCarryReceiptV1[],
+  ) => void;
+  /**
+   * {@link recordAgentArtifactCarry} for several turns at once: one store
+   * update, one normalize pass and at most one settings patch, however many
+   * turns the records name.
+   */
+  recordAgentArtifactCarryForTurns: (
+    target: { projectId: string; worktreeId: string; chatId: string },
+    records: readonly AgentArtifactCarryRecord[],
   ) => void;
   selectWorktree: (
     projectId: string,
@@ -1313,7 +1323,6 @@ export interface ChatPlanSlice {
    * imported plan document. The instruction is consumed on send (same lifecycle
    * as other `pendingSystemInstructions`). No-op when the tab cannot be found.
    */
-  queuePlanImportInstruction: (chatId: string, sourceFilePath: string) => void;
 }
 
 export interface ChatApprovalsSlice {

@@ -3,7 +3,7 @@ import { sanitizeSystemInstructionText } from './pending-system-instructions';
 import type { ProjectChatAddress } from './project-discovery';
 import type { BotChatAddress } from './bot-discovery';
 
-const CHAT_ADDRESS_CHANGED_INSTRUCTION_ID = 'chat-address-changed';
+export const CHAT_ADDRESS_CHANGED_INSTRUCTION_ID = 'chat-address-changed';
 
 function formatAddress(address: ProjectChatAddress | BotChatAddress): string {
   const owner =

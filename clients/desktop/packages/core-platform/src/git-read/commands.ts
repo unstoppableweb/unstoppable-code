@@ -2,6 +2,7 @@ import path from 'node:path';
 import type { PlatformOperatingSystem } from '@canopy/core-runtime';
 import {
   isWorkerGitFactRef,
+  isWorkerGitFactRefShape,
   GIT_CONVENTIONAL_DEFAULT_BRANCHES,
   GIT_OBJECT_ID_PATTERN,
   gitChangeSetReadArgs,
@@ -30,6 +31,11 @@ export type GitReadCommand =
   | { readonly kind: 'git-symbolic-head'; readonly executable: string }
   | {
       readonly kind: 'git-ref-object';
+      readonly executable: string;
+      readonly ref: string;
+    }
+  | {
+      readonly kind: 'git-origin-ref-object';
       readonly executable: string;
       readonly ref: string;
     }
@@ -124,6 +130,7 @@ type RepositoryCommandKind =
   | 'git-head-commit'
   | 'git-symbolic-head'
   | 'git-ref-object'
+  | 'git-origin-ref-object'
   | 'git-merge-base';
 
 /** The exact E1 repository command manifest Windows runs (CAN-5943). */
@@ -358,6 +365,7 @@ const AVAILABLE: Readonly<
 > = {
   'git-symbolic-head': POSIX,
   'git-ref-object': POSIX,
+  'git-origin-ref-object': POSIX,
   'git-merge-base': POSIX,
   'git-head-commit': POSIX,
   'git-version': ['darwin', 'linux', 'win32'],
@@ -506,6 +514,11 @@ export function gitRepositoryCommandFor(
       available();
       return (file) => ({ kind: command, executable: file, ref });
     }
+    case 'git-origin-ref-object': {
+      const ref = originRef(field('branchRef'));
+      available();
+      return (file) => ({ kind: command, executable: file, ref });
+    }
     case 'git-origin-branch': {
       const branch = conventionalBranch(field('branch'));
       available();
@@ -633,6 +646,32 @@ function factRef(value: unknown): string {
   return value;
 }
 
+/** The longest origin ref the daemon derives from HEAD (CAN-6803). */
+const ORIGIN_REF_MAX = 4096;
+
+/**
+ * HEAD's own `refs/heads/` ref as its origin ref (CAN-6803): the fact-ref
+ * shape without a caller ref's length cap, bounded at {@link ORIGIN_REF_MAX}.
+ */
+function originRef(branchRef: unknown): string {
+  if (typeof branchRef !== 'string' || !branchRef.startsWith('refs/heads/'))
+    throw invalid();
+  return originRefArg(
+    `refs/remotes/origin/${branchRef.slice('refs/heads/'.length)}`,
+  );
+}
+
+/** A derived origin ref, checked again when its argv is built. */
+function originRefArg(ref: string): string {
+  if (
+    !ref.startsWith('refs/remotes/origin/') ||
+    ref.length > ORIGIN_REF_MAX ||
+    !isWorkerGitFactRefShape(ref)
+  )
+    throw invalid();
+  return ref;
+}
+
 /**
  * `HEAD` or a full object id: never a branch, an expression, an option or a
  * path. With no `--`, Git refuses one that also names a root file.
@@ -663,6 +702,7 @@ const REPOSITORY_COMMANDS: ReadonlyMap<string, RepositoryCommandKind> = new Map<
 >([
   ['symbolic-head', 'git-symbolic-head'],
   ['ref-object', 'git-ref-object'],
+  ['origin-ref-object', 'git-origin-ref-object'],
   ['merge-base', 'git-merge-base'],
   ['head-commit', 'git-head-commit'],
   ['branch-refs', 'git-branch-refs'],
@@ -1014,6 +1054,18 @@ export function planGitReadCommand(
           '--quiet',
           '--end-of-options',
           `${factRef(command.ref)}^{object}`,
+        ],
+        { timeoutMs: 5000 },
+      );
+    case 'git-origin-ref-object':
+      return repository(
+        command,
+        [
+          'rev-parse',
+          '--verify',
+          '--quiet',
+          '--end-of-options',
+          `${originRefArg(command.ref)}^{object}`,
         ],
         { timeoutMs: 5000 },
       );

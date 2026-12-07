@@ -52,7 +52,7 @@ export const AGENT_CORE_TOOL_OPERATIONS = {
   baseBranch: {
     'worker.git.branch.list': [WORKER_GIT_GRANTS.read],
     'core.pullRequest.get': [CORE_PULL_REQUEST_GRANTS.read],
-    'core.pullRequest.update': [CORE_PULL_REQUEST_GRANTS.write],
+    'core.pullRequest.update': [CORE_PULL_REQUEST_GRANTS.lifecycleWrite],
   },
   scriptOutput: {
     'worker.script.execution.get': [WORKER_SCRIPT_GRANTS.read],

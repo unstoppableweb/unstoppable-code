@@ -18,6 +18,7 @@ export * from './PipelineRunContextFields';
 export * from './ScheduleRunOnField';
 export * from './pipeline-input-form';
 export * from './PipelineInputField';
+export * from './PipelineProjectSelect';
 export * from './cloud-runs';
 export * from './designer';
 

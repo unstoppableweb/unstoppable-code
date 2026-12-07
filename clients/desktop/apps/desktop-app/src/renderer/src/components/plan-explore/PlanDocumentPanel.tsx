@@ -16,10 +16,9 @@ import type {
   PlanCommentThread,
   TrackedPlanData,
 } from '@canopy/desktop-shared/types';
-import {
-  PLAN_MARKDOWN_OPTIONS,
-  stripPlanTitleLine,
-} from '@canopy/ui-app/plan-markdown';
+import { stripPlanTitleLine } from '@canopy/ui-app/plan-markdown';
+import { planMarkdownOptions } from '@/lib/plans/paired-plan-markdown';
+import { isPairedComputerId } from '@canopy/protocol/authority-qualified-id';
 import { SourcePositionMarkdown } from '@canopy/ui-shared/components/SourcePositionMarkdown';
 import {
   createHighlightContributor,
@@ -785,7 +784,7 @@ function PlanDocumentPanelImpl({
         className="relative min-h-0 flex-1 overflow-auto"
       >
         <DocumentProse variant="editor">
-          <SourcePositionMarkdown options={PLAN_MARKDOWN_OPTIONS}>
+          <SourcePositionMarkdown options={planMarkdownOptions(plan.projectId)}>
             {renderedSource}
           </SourcePositionMarkdown>
         </DocumentProse>
@@ -873,9 +872,12 @@ function PlanDocumentPanelImpl({
         stagedCount={stagedCount}
         onSubmitStaged={onSubmit ? handleSubmit : undefined}
         emptyStateText={
-          readOnly
-            ? 'Switch to the latest revision to add comments.'
-            : 'Select plan text to add a comment, or use “+ Add comment” for a general note.'
+          // A paired plan is read-only on every revision (CAN-7777).
+          readOnly && isPairedComputerId(plan.projectId)
+            ? 'Add comments to this plan on that computer.'
+            : readOnly
+              ? 'Switch to the latest revision to add comments.'
+              : 'Select plan text to add a comment, or use “+ Add comment” for a general note.'
         }
         addNoteTestId="plan-comment-add-note"
         noteInputTestId="plan-comment-note-input"

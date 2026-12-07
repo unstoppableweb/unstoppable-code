@@ -5137,7 +5137,7 @@ const COMMAND_SCENARIOS: CommandScenarios = {
               planMode: false,
               proposalMode: 'optional',
               modelConfig: { thinkingLevel: 'medium' },
-              pendingPlanExit: null,
+              // Never a cleared plan the store doesn't hold (CAN-8981).
             },
           },
         }),
@@ -7761,6 +7761,206 @@ describe('portable CanopyClient adapter (golden)', () => {
     );
     // A host without the announcement port has no member.
     expect(harness().client.archiveScheduleImpact).toBeUndefined();
+  });
+
+  // CAN-9286: a chat's workflow run by the chat's ids, only from a computer
+  // that announces it, the reply validated and a refusal read as unsupported.
+  test("workflowRuns reads a chat's workflow run by its ids only", async () => {
+    const run = { runId: 'wf_1', status: 'running', phases: [], agents: [] };
+    let announced = false;
+    const context = harness(
+      { [C.activityReadChatWorkflowRun]: () => ({ ...run, extra: 'dropped' }) },
+      { chatWorkflowRunsSupported: () => announced },
+    );
+    const runs = context.client.workflowRuns;
+    if (runs === undefined) throw new Error('missing workflowRuns');
+    const scope = {
+      workspaceId: 'project-1',
+      worktreeId: 'task-1',
+      chatId: 'chat-1',
+    };
+    // Read at call time: nothing is sent before the session announces it.
+    expect(runs.supports(scope)).toBe(false);
+    await expect(runs.read(scope, 'wf_1')).resolves.toEqual({
+      kind: 'unsupported',
+    });
+    expect(context.fake.calls).toEqual([]);
+    announced = true;
+    await expect(runs.read(scope, 'wf_1')).resolves.toEqual({
+      kind: 'run',
+      run,
+    });
+    expect(context.fake.calls).toEqual([
+      call(C.activityReadChatWorkflowRun, {
+        projectId: 'project-1',
+        worktreeId: 'task-1',
+        chatId: 'chat-1',
+        runId: 'wf_1',
+      }),
+    ]);
+    expectWithinManifest(
+      REMOTE_MEMBER_CHANNELS.workflowRuns,
+      context.fake.calls.map((entry) => entry.channel),
+      [],
+    );
+    observe(
+      observedInvokes,
+      'member:workflowRuns',
+      context.fake.calls.map((entry) => entry.channel),
+    );
+    // A reply outside the schema reads as no run; a refused channel as
+    // unsupported.
+    const malformed = harness(
+      { [C.activityReadChatWorkflowRun]: () => ({ runId: 1 }) },
+      { chatWorkflowRunsSupported: () => true },
+    );
+    await expect(
+      malformed.client.workflowRuns?.read(scope, 'wf_1'),
+    ).resolves.toEqual({ kind: 'run', run: null });
+    const older = harness(
+      {
+        [C.activityReadChatWorkflowRun]: () => {
+          throw Object.assign(new Error('unavailable'), {
+            code: CHANNEL_UNAVAILABLE_CODE,
+          });
+        },
+      },
+      { chatWorkflowRunsSupported: () => true },
+    );
+    await expect(
+      older.client.workflowRuns?.read(scope, 'wf_1'),
+    ).resolves.toEqual({
+      kind: 'unsupported',
+    });
+    // A host without the announcement port has no member.
+    expect(harness().client.workflowRuns).toBeUndefined();
+  });
+
+  // CAN-8620: voice calls over the phone's call protocol, only with the
+  // capability and the session's announcement port, every reply validated,
+  // and the computer's events delivered only when they parse.
+  test('voiceCalls signals a call and hears its events', async () => {
+    const start = {
+      callId: 'call_0123456789abcdef',
+      answer: { type: 'answer', sdp: 'v=0 answer' },
+      expiresAt: 1_900_000_000_000,
+    };
+    const context = harness(
+      {
+        [C.voiceCallSignal]: (request) => {
+          const op =
+            typeof request === 'object' && request !== null && 'op' in request
+              ? request.op
+              : null;
+          if (op === 'capabilities')
+            return {
+              version: 2,
+              available: true,
+              iceServers: [
+                {
+                  urls: ['turn:turn.example.com:3478'],
+                  username: 'user',
+                  credential: 'secret',
+                },
+              ],
+              relayOnly: false,
+            };
+          return op === 'start' ? start : { ok: true };
+        },
+      },
+      {
+        capabilities: { ...CAPABILITIES, voiceCalls: true },
+        voiceCallsSupported: () => true,
+      },
+    );
+    const calls = context.client.voiceCalls;
+    if (calls === undefined) throw new Error('missing voiceCalls');
+    expect(calls.supported()).toBe(true);
+    const events: unknown[] = [];
+    const off = calls.onEvent((event) => events.push(event));
+    await expect(calls.capabilities()).resolves.toMatchObject({
+      available: true,
+      iceServers: [{ urls: ['turn:turn.example.com:3478'] }],
+    });
+    const target = {
+      projectId: 'project-1',
+      worktreeId: 'task-1',
+      chatId: 'chat-1',
+    };
+    await expect(
+      calls.start({
+        callId: start.callId,
+        offer: { type: 'offer', sdp: 'v=0 offer' },
+        target,
+      }),
+    ).resolves.toEqual(start);
+    const candidate = { candidate: 'candidate:1', sdpMid: '0' };
+    await calls.addIce(start.callId, [candidate]);
+    await calls.control(start.callId, 'mute');
+    await calls.hangup(start.callId);
+    expect(context.fake.calls).toEqual([
+      call(C.voiceCallSignal, { op: 'capabilities' }),
+      call(C.voiceCallSignal, {
+        op: 'start',
+        callId: start.callId,
+        offer: { type: 'offer', sdp: 'v=0 offer' },
+        target,
+      }),
+      call(C.voiceCallSignal, {
+        op: 'ice',
+        callId: start.callId,
+        candidates: [candidate],
+      }),
+      call(C.voiceCallSignal, {
+        op: 'control',
+        callId: start.callId,
+        action: 'mute',
+      }),
+      call(C.voiceCallSignal, { op: 'hangup', callId: start.callId }),
+    ]);
+    const state = {
+      kind: 'state',
+      callId: start.callId,
+      state: 'listening',
+    };
+    context.fake.emit(C.voiceCallEvent, state);
+    context.fake.emit(C.voiceCallEvent, { kind: 'state', callId: 'short' });
+    expect(events).toEqual([state]);
+    off();
+    expectWithinManifest(
+      REMOTE_MEMBER_CHANNELS.voiceCalls,
+      context.fake.calls.map((entry) => entry.channel),
+      context.fake.listened,
+    );
+    observe(
+      observedInvokes,
+      'member:voiceCalls',
+      context.fake.calls.map((entry) => entry.channel),
+    );
+    observe(observedListens, 'member:voiceCalls', context.fake.listened);
+    // A start reply outside the schema rejects.
+    const malformed = harness(
+      { [C.voiceCallSignal]: () => ({ callId: 1 }) },
+      {
+        capabilities: { ...CAPABILITIES, voiceCalls: true },
+        voiceCallsSupported: () => true,
+      },
+    );
+    await expect(
+      malformed.client.voiceCalls?.start({
+        callId: start.callId,
+        offer: { type: 'offer', sdp: 'v=0 offer' },
+        target,
+      }),
+    ).rejects.toThrow();
+    // Without the capability or the announcement port, no member.
+    expect(
+      harness({}, { voiceCallsSupported: () => true }).client.voiceCalls,
+    ).toBeUndefined();
+    expect(
+      harness({}, { capabilities: { ...CAPABILITIES, voiceCalls: true } })
+        .client.voiceCalls,
+    ).toBeUndefined();
   });
 
   // CAN-8318: the paired computer's Bots, read-only over `bots:list` and

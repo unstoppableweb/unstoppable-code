@@ -52,6 +52,7 @@ const FailureSchema = z.object({
     code: z.string().optional(),
     coworkFolderMissing: CoworkFolderMissingSchema.optional(),
     operationFailure: RemoteOperationFailureSchema.optional(),
+    referenceId: z.unknown().optional(),
   }),
 });
 const EventSchema = z.object({
@@ -77,6 +78,8 @@ export class RpcRemoteError extends Error {
     readonly code: string | undefined,
     readonly coworkFolderMissing?: CoworkFolderMissing,
     readonly operationFailure?: RemoteOperationFailure,
+    /** The host's failure reference, unvalidated (CAN-8606). */
+    readonly referenceId?: unknown,
   ) {
     super(message);
     this.name = 'RpcRemoteError';
@@ -93,6 +96,7 @@ export class RpcPublicError extends Error {
   constructor(
     message: string,
     readonly code?: string,
+    readonly referenceId?: string,
   ) {
     super(message);
     this.name = 'RpcPublicError';
@@ -400,6 +404,7 @@ export class RpcPeer {
                 message.error.code,
                 message.error.coworkFolderMissing,
                 message.error.operationFailure,
+                message.error.referenceId,
               ),
               message.error.coworkFolderMissing,
             ),
@@ -442,6 +447,10 @@ export class RpcPeer {
             ...wireError(error),
             ...(coworkFolderMissing ? { coworkFolderMissing } : {}),
             ...(operationFailure ? { operationFailure } : {}),
+            ...(error instanceof RpcPublicError &&
+            error.referenceId !== undefined
+              ? { referenceId: error.referenceId }
+              : {}),
           },
         },
         { keepOnDiscard: true },

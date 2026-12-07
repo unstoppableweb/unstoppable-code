@@ -10,12 +10,24 @@ import { CanopyOperationError } from '../../../runtime/errors';
 import type { CanopyHandlerContext } from '../../../runtime/types';
 import { createCoreOperationHandlers, OperationService } from '..';
 import {
+  backupOperationLedger,
   OPERATION_LEDGER_COMPACTION_BATCH_SIZE,
   OPERATION_LEDGER_COMPACTION_INTERVAL,
   OperationLedger,
+  restoreOperationLedgerBackup,
+  returnOperationLedger,
   type OperationAcceptRequest,
   type OperationLedgerRetentionResult,
 } from '../ledger';
+import { DatabaseSync } from 'node:sqlite';
+import {
+  CoreOperationLedgerSettleDispatchResultSchema,
+  OperationFailureSchema,
+  type OperationRestart,
+} from '@canopy/protocol/canopy-core';
+import { CatalogMutationRuns } from '../../catalog/mutation-runs';
+import type { OperationLedgerDiagnostic } from '../ledger/ledger';
+import { OperationLedgerRefusedError } from '../ledger/errors';
 
 const DAY = 24 * 60 * 60 * 1_000;
 const RETRY_WINDOW = DAY;
@@ -433,5 +445,430 @@ describe('operation ledger identity retention (CAN-5721)', () => {
     expect(
       ledger.list({ kinds: ['worker.agent.helper.run'], limit: 10 }).items,
     ).toEqual([]);
+  });
+});
+
+describe('failure references beside the operation record (CAN-8606)', () => {
+  const REFERENCE = /^ERR-[0-9A-HJKMNP-TV-Z]{8}$/;
+  const FAILURE = {
+    kind: 'unavailable' as const,
+    message: 'The catalog change failed.',
+    retry: { kind: 'never' as const },
+  };
+  /** The failure shape builds before CAN-8606 read from `error_json`. */
+  const PriorFailureSchema = OperationFailureSchema;
+
+  const lost = (): OperationRestart => ({
+    class: 'lost',
+    disposition: 'lost',
+    reconciledAt: new Date(now).toISOString(),
+  });
+
+  let diagnostics: OperationLedgerDiagnostic[];
+  let opened: OperationLedger[];
+
+  beforeEach(() => {
+    diagnostics = [];
+    opened = [];
+  });
+  afterEach(() => {
+    for (const each of opened) each.close();
+  });
+
+  function file(name: string): string {
+    return join(dir, 'references', `${name}.sqlite`);
+  }
+
+  function open(name: string, keepSchema = false): OperationLedger {
+    const each = OperationLedger.open(file(name), {
+      clock: () => now,
+      keepSchema,
+      onDiagnostic: (diagnostic): void => {
+        diagnostics.push(diagnostic);
+      },
+    });
+    opened.push(each);
+    return each;
+  }
+
+  function closeAll(): void {
+    for (const each of opened.splice(0)) each.close();
+  }
+
+  function stored(
+    on: OperationLedger,
+    operationId: string,
+  ): { error_json: unknown; error_reference_id: unknown } | undefined {
+    const row = on.connection
+      .prepare(
+        'SELECT error_json, error_reference_id FROM operations WHERE operation_id = ?',
+      )
+      .get(operationId);
+    return row
+      ? {
+          error_json: row.error_json,
+          error_reference_id: row.error_reference_id,
+        }
+      : undefined;
+  }
+
+  function columns(name: string): number {
+    const db = new DatabaseSync(file(name));
+    try {
+      return db
+        .prepare('PRAGMA table_info(operations)')
+        .all()
+        .filter((column) => column.name === 'error_reference_id').length;
+    } finally {
+      db.close();
+    }
+  }
+
+  function dropReferenceColumn(name: string): void {
+    const db = new DatabaseSync(file(name));
+    try {
+      db.exec('ALTER TABLE operations DROP COLUMN error_reference_id');
+    } finally {
+      db.close();
+    }
+  }
+
+  function admitted(on: OperationLedger): string {
+    const result = on.accept(base());
+    if (result.status !== 'accepted')
+      throw new Error('Expected a new operation');
+    return result.operation.operationId;
+  }
+
+  it('stores one new reference beside a failure, never from the payload, and keeps it out of records, results and events', async () => {
+    const operationId = accepted(base());
+    const supplied = 'ERR-AAAAAAAA';
+    const change = ledger.finish(operationId, {
+      status: 'failed',
+      error: { ...FAILURE, referenceId: supplied },
+    });
+    const reference = change.errorReference;
+    expect(reference).toMatch(REFERENCE);
+    expect(reference).not.toBe(supplied);
+    const row = stored(ledger, operationId);
+    expect(row?.error_reference_id).toBe(reference);
+    const errorJson = JSON.parse(String(row?.error_json)) as unknown;
+    expect(errorJson).toEqual(FAILURE);
+    expect(PriorFailureSchema.safeParse(errorJson).success).toBe(true);
+    expect(ledger.errorReferenceOf(operationId)).toBe(reference);
+    const service = new OperationService({
+      openLedger: (): OperationLedger => ledger,
+    });
+    const handlers = createCoreOperationHandlers(service);
+    const visible = JSON.stringify([
+      change.operation,
+      ledger.get(operationId),
+      ledger.eventsAfter(0),
+      await handlers.queries['core.operation.get']({ operationId }, context),
+      await handlers.queries['core.operation.list']({}, context),
+    ]);
+    expect(visible).not.toContain(String(reference));
+    expect(visible).not.toContain(supplied);
+  });
+
+  it('stores a supplied reference, and sets an invalid one aside for a new one without naming it', () => {
+    const on = open('supplied');
+    const kept = admitted(on);
+    expect(
+      on.finish(
+        kept,
+        { status: 'failed', error: FAILURE },
+        { errorReference: 'ERR-0123ABCD' },
+      ).errorReference,
+    ).toBe('ERR-0123ABCD');
+    expect(on.errorReferenceOf(kept)).toBe('ERR-0123ABCD');
+    const refused = admitted(on);
+    const change = on.finish(
+      refused,
+      { status: 'failed', error: FAILURE },
+      { errorReference: 'req-1234' },
+    );
+    expect(change.errorReference).toMatch(REFERENCE);
+    expect(on.errorReferenceOf(refused)).toBe(change.errorReference);
+    expect(diagnostics).toEqual([
+      { code: 'operation.errorReference.refused', operationId: refused },
+    ]);
+    expect(JSON.stringify(diagnostics)).not.toContain('req-1234');
+  });
+
+  it('never rewrites a recorded failure or its reference: a refinish, reconcile, transition and outcome expiry leave both', () => {
+    const operationId = accepted(base());
+    const { errorReference } = ledger.finish(operationId, {
+      status: 'failed',
+      error: FAILURE,
+    });
+    const before = stored(ledger, operationId);
+    const again = ledger.finish(operationId, {
+      status: 'failed',
+      error: { ...FAILURE, message: 'Another failure.' },
+    });
+    expect(again.event).toBeNull();
+    expect(again.errorReference).toBeUndefined();
+    expect(() =>
+      ledger.finish(operationId, { status: 'completed', outcome: {} }),
+    ).toThrow(OperationLedgerRefusedError);
+    expect(() =>
+      ledger.reconcile(operationId, {
+        status: 'failed',
+        restart: lost(),
+        error: FAILURE,
+      }),
+    ).toThrow(OperationLedgerRefusedError);
+    expect(() => ledger.transition(operationId, 'running')).toThrow(
+      OperationLedgerRefusedError,
+    );
+    now += 4 * DAY;
+    ledger.compact();
+    expect(stored(ledger, operationId)).toEqual(before);
+    expect(ledger.errorReferenceOf(operationId)).toBe(errorReference);
+  });
+
+  it('gives a failure a restart records its own reference', () => {
+    const operationId = accepted(base());
+    const change = ledger.reconcile(operationId, {
+      status: 'failed',
+      restart: lost(),
+      error: FAILURE,
+    });
+    expect(change.errorReference).toMatch(REFERENCE);
+    expect(ledger.errorReferenceOf(operationId)).toBe(change.errorReference);
+  });
+
+  it('adds the column to a new ledger and once to a schema-3 file without it, and writes around it until a kept schema migrates', () => {
+    open('fresh');
+    closeAll();
+    expect(columns('fresh')).toBe(1);
+    dropReferenceColumn('fresh');
+    expect(columns('fresh')).toBe(0);
+    open('fresh');
+    closeAll();
+    open('fresh');
+    closeAll();
+    expect(columns('fresh')).toBe(1);
+
+    dropReferenceColumn('fresh');
+    const kept = open('fresh', true);
+    const early = admitted(kept);
+    const change = kept.finish(early, { status: 'failed', error: FAILURE });
+    expect(change.errorReference).toMatch(REFERENCE);
+    expect(kept.errorReferenceOf(early)).toBeUndefined();
+    expect(kept.get(early)?.error).toEqual(FAILURE);
+    kept.migrateSchema();
+    const late = admitted(kept);
+    const { errorReference } = kept.finish(late, {
+      status: 'failed',
+      error: FAILURE,
+    });
+    expect(kept.errorReferenceOf(late)).toBe(errorReference);
+    closeAll();
+    expect(columns('fresh')).toBe(1);
+  });
+
+  it('reads a malformed stored reference as none, reported once by operation id and code only', () => {
+    const on = open('malformed');
+    const operationId = admitted(on);
+    on.finish(operationId, { status: 'failed', error: FAILURE });
+    on.connection
+      .prepare(
+        'UPDATE operations SET error_reference_id = ? WHERE operation_id = ?',
+      )
+      .run('garbage-reference', operationId);
+    expect(on.errorReferenceOf(operationId)).toBeUndefined();
+    expect(on.get(operationId)?.error).toEqual(FAILURE);
+    expect(diagnostics).toEqual([
+      { code: 'operation.errorReference.malformed', operationId },
+    ]);
+    expect(JSON.stringify(diagnostics)).not.toContain('garbage-reference');
+  });
+
+  it('stores the same row for a failure through finish and through finishFailed, which also returns the reference', async () => {
+    const service = new OperationService({
+      openLedger: (): OperationLedger => ledger,
+    });
+    const viaFinish = accepted(base());
+    const viaFinishFailed = accepted(base());
+    await service.finish(viaFinish, { status: 'failed', error: FAILURE });
+    const failed = await service.finishFailed(viaFinishFailed, FAILURE);
+    const row = (operationId: string): unknown =>
+      ledger.connection
+        .prepare(
+          `SELECT status, error_json, outcome_json, revision,
+                  error_reference_id IS NOT NULL AS referenced
+             FROM operations WHERE operation_id = ?`,
+        )
+        .get(operationId);
+    expect(row(viaFinishFailed)).toEqual(row(viaFinish));
+    expect(failed.errorReference).toBe(
+      ledger.errorReferenceOf(viaFinishFailed),
+    );
+    expect(failed.operation).toEqual(ledger.get(viaFinishFailed));
+  });
+
+  it('keeps one reference when the first ledger write of a catalog failure fails: the reply, the deferred write and the replay carry it', async () => {
+    const service = new OperationService({
+      openLedger: (): OperationLedger => ledger,
+    });
+    const runs = new CatalogMutationRuns({ operations: service });
+    jest
+      .spyOn(service, 'finishFailed')
+      .mockRejectedValueOnce(new Error('The ledger is busy.'));
+    const request = {
+      kind: 'core.catalog.source.delete' as const,
+      context,
+      params: { _meta: { idempotencyKey: randomUUID() } },
+      codes: [],
+      keyReused: (): CanopyOperationError =>
+        new CanopyOperationError({
+          kind: 'invalid_argument',
+          message: 'This key was used for another request.',
+          retry: { kind: 'never' },
+        }),
+      decode: (): null => null,
+      effect: (): Promise<never> =>
+        Promise.reject(new CanopyOperationError(FAILURE)),
+    };
+    const reply = await runs.run(request).catch((error: unknown) => error);
+    expect(reply).toBeInstanceOf(CanopyOperationError);
+    const reference = (reply as CanopyOperationError).payload.referenceId;
+    expect(reference).toMatch(REFERENCE);
+    const operationId = ledger.list({ kinds: [request.kind], limit: 1 })
+      .items[0]?.operationId;
+    expect(ledger.get(String(operationId))?.status).toBe('running');
+    await expect(runs.run(request)).rejects.toMatchObject({
+      payload: { referenceId: reference },
+    });
+    expect(ledger.errorReferenceOf(String(operationId))).toBe(reference);
+    const restarted = new CatalogMutationRuns({
+      operations: new OperationService({
+        openLedger: (): OperationLedger => ledger,
+      }),
+    });
+    await expect(restarted.run(request)).rejects.toMatchObject({
+      payload: { ...FAILURE, referenceId: reference },
+    });
+  });
+
+  it('keeps one reference when a catalog failure write commits and then throws: the reply, the stored row and the replays carry it', async () => {
+    const service = new OperationService({
+      openLedger: (): OperationLedger => ledger,
+    });
+    const runs = new CatalogMutationRuns({ operations: service });
+    const finishFailed = service.finishFailed.bind(service);
+    jest
+      .spyOn(service, 'finishFailed')
+      .mockImplementationOnce(async (...args) => {
+        await finishFailed(...args);
+        throw new Error('Compaction failed after the write.');
+      });
+    const request = {
+      kind: 'core.catalog.source.delete' as const,
+      context,
+      params: { _meta: { idempotencyKey: randomUUID() } },
+      codes: [],
+      keyReused: (): CanopyOperationError =>
+        new CanopyOperationError({
+          kind: 'invalid_argument',
+          message: 'This key was used for another request.',
+          retry: { kind: 'never' },
+        }),
+      decode: (): null => null,
+      effect: (): Promise<never> =>
+        Promise.reject(new CanopyOperationError(FAILURE)),
+    };
+    const reply = await runs.run(request).catch((error: unknown) => error);
+    expect(reply).toBeInstanceOf(CanopyOperationError);
+    const reference = (reply as CanopyOperationError).payload.referenceId;
+    expect(reference).toMatch(REFERENCE);
+    const operationId = String(
+      ledger.list({ kinds: [request.kind], limit: 1 }).items[0]?.operationId,
+    );
+    expect(ledger.get(operationId)?.status).toBe('failed');
+    expect(ledger.errorReferenceOf(operationId)).toBe(reference);
+    await expect(runs.run(request)).rejects.toMatchObject({
+      payload: { referenceId: reference },
+    });
+    const restarted = new CatalogMutationRuns({
+      operations: new OperationService({
+        openLedger: (): OperationLedger => ledger,
+      }),
+    });
+    await expect(restarted.run(request)).rejects.toMatchObject({
+      payload: { ...FAILURE, referenceId: reference },
+    });
+  });
+
+  it('restores a schema-3 backup made before the reference column, rows intact', async () => {
+    const before = open('before');
+    const operationId = admitted(before);
+    before.finish(operationId, { status: 'failed', error: FAILURE });
+    closeAll();
+    dropReferenceColumn('before');
+    const kept = open('before', true);
+    const backedUp = kept.get(operationId);
+    const record = await backupOperationLedger(kept, {
+      dataRoot: dir,
+      backupPath: 'backups/operation-ledger/before.sqlite',
+      isOutsideCheckouts: () => true,
+      syncDirectory: () => Promise.resolve('flushed' as const),
+    });
+    closeAll();
+    open('live');
+    closeAll();
+    restoreOperationLedgerBackup(record, {
+      dataRoot: dir,
+      databasePath: file('live'),
+      isOutsideCheckouts: () => true,
+    });
+    const live = open('live');
+    expect(backedUp?.status).toBe('failed');
+    expect(live.get(operationId)).toEqual(backedUp);
+    expect(live.errorReferenceOf(operationId)).toBeUndefined();
+  });
+
+  it('returns an unchanged schema-3 ledger without the reference column to its backup', async () => {
+    const before = open('unchanged');
+    admitted(before);
+    closeAll();
+    dropReferenceColumn('unchanged');
+    const kept = open('unchanged', true);
+    const record = await backupOperationLedger(kept, {
+      dataRoot: dir,
+      backupPath: 'backups/operation-ledger/unchanged.sqlite',
+      isOutsideCheckouts: () => true,
+      syncDirectory: () => Promise.resolve('flushed' as const),
+    });
+    closeAll();
+    expect(columns('unchanged')).toBe(0);
+    await expect(
+      returnOperationLedger(record, {
+        owner: 'legacy',
+        dataRoot: dir,
+        databasePath: file('unchanged'),
+        isOutsideCheckouts: () => true,
+        syncDirectory: () => Promise.resolve('flushed' as const),
+      }),
+    ).resolves.toBeUndefined();
+  });
+
+  it("settles a delegated failure with a result the settlement's strict schema accepts, the reference kept by the ledger", async () => {
+    const tree = helperTree({ settleChild: false });
+    const service = new OperationService({
+      openLedger: (): OperationLedger => ledger,
+    });
+    const settled = await service.settleDispatch(tree.delegationId, {
+      status: 'failed',
+      error: FAILURE,
+      resolution: 'reply',
+    });
+    expect(settled.change.operation.status).toBe('failed');
+    expect(
+      CoreOperationLedgerSettleDispatchResultSchema.safeParse(settled).success,
+    ).toBe(true);
+    expect(ledger.errorReferenceOf(tree.child)).toMatch(REFERENCE);
   });
 });

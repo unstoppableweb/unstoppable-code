@@ -35,7 +35,7 @@ import {
   deriveCurrentTodosFromMessages,
 } from '@/lib/transcript-parser';
 import { sanitizePersistedChatMessages } from '@/lib/chatMessageSanitization';
-import { normalizePersistedUsage } from '@/lib/chatUsageNormalization';
+import { normalizePersistedUsage } from '@canopy/desktop-shared/lib/chat-usage-normalization';
 import {
   beginTranscriptPerformanceStage,
   recordTranscriptPerformanceCounter,

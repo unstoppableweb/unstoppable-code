@@ -26,6 +26,9 @@ import { sendToAllWindows } from '../lib/window-send';
 import { requestDesktopSessionSnapshotInvalidation } from '../services/desktop-session-snapshot-invalidation';
 import { registerIpcHandler } from './register';
 import { managedDelegationLifetimeStatus } from '../agents/delegation/lifetime-status';
+import { remoteBridgeIsOneWindow } from '../remote-control/host/bridge-window';
+import { getWorkspaceType } from '../lib/workspace-registry';
+import { isWorktreeObservationTarget } from '../lib/worktree-read-availability';
 
 /**
  * Managed delegation is not a migrated `core.*` slice, so its user stop
@@ -144,6 +147,36 @@ function listChatDelegationActivity(): ChatDelegationActivity[] {
   });
 }
 
+/**
+ * Whether a caller may read a delegate's transcript through this chat
+ * (CAN-9185). A one-window paired window reads only through a live chat of
+ * a code task, never an archived one, and an unknown task or chat is refused
+ * before chat state or the delegation service keeps anything for it. This computer's own windows and
+ * every other Remote Control controller read as before.
+ */
+async function pairedDelegationReadAllowed(
+  sender: { id: number },
+  target: ChatTarget,
+): Promise<boolean> {
+  if (!remoteBridgeIsOneWindow(sender)) return true;
+  // Only a code task this computer has: chat state sets up storage for a
+  // scope it doesn't know, so an unknown project is refused before it.
+  const type = getWorkspaceType(target.projectId);
+  if (type !== 'single-repo' && type !== 'multi-repo') return false;
+  // ...and a worktree of it, read from its list, before chat state keeps a
+  // scope entry for one it doesn't have.
+  if (!(await isWorktreeObservationTarget(target.projectId, target.worktreeId)))
+    return false;
+  const { getChatStateService } =
+    await import('../services/chat-state-service');
+  const { tabs } = await getChatStateService().getCompatibilityTabs(
+    { projectId: target.projectId, worktreeId: target.worktreeId },
+    // The live tab list only: no chat's transcript page is read for it.
+    { chatIds: [] },
+  );
+  return tabs.some((tab) => tab.id === target.chatId);
+}
+
 let unsubscribeActivity: (() => void) | null = null;
 let unsubscribeLifetime: (() => void) | null = null;
 
@@ -219,7 +252,7 @@ export function registerManagedDelegationHandlers(): void {
   );
   registerIpcHandler<[unknown], ManagedDelegationTranscriptPageResult>(
     IPC_CHANNELS.managedDelegationTranscriptPage,
-    async (_event, raw): Promise<ManagedDelegationTranscriptPageResult> => {
+    async (event, raw): Promise<ManagedDelegationTranscriptPageResult> => {
       let request: z.infer<typeof transcriptPageSchema>;
       try {
         request = transcriptPageSchema.parse(raw);
@@ -233,9 +266,24 @@ export function registerManagedDelegationHandlers(): void {
         };
       }
       try {
+        if (!(await pairedDelegationReadAllowed(event.sender, request)))
+          return {
+            ok: false,
+            code: 'not_found',
+            error: 'The delegation was not found in this chat.',
+          };
         const { readManagedDelegationTranscriptForUser } =
           await import('../agents/delegation/service');
-        return await readManagedDelegationTranscriptForUser(request);
+        const page = await readManagedDelegationTranscriptForUser(request);
+        // Checked again after the read: a chat archived during it reads
+        // nothing for a one-window window (CAN-9435).
+        if (!(await pairedDelegationReadAllowed(event.sender, request)))
+          return {
+            ok: false,
+            code: 'not_found',
+            error: 'The delegation was not found in this chat.',
+          };
+        return page;
       } catch {
         return {
           ok: false,
@@ -406,7 +454,7 @@ export function registerManagedDelegationHandlers(): void {
 
   registerIpcHandler<[unknown], ManagedDelegationTranscriptResult>(
     IPC_CHANNELS.managedDelegationTranscript,
-    async (_event, raw): Promise<ManagedDelegationTranscriptResult> => {
+    async (event, raw): Promise<ManagedDelegationTranscriptResult> => {
       const target = parseChatTarget(raw);
       const parsed = transcriptSchema.safeParse(raw);
       if (!parsed.success)
@@ -421,6 +469,11 @@ export function registerManagedDelegationHandlers(): void {
       if (archivedContainerId !== undefined)
         validateId(archivedContainerId, 'archivedContainerId');
       try {
+        if (!(await pairedDelegationReadAllowed(event.sender, target)))
+          return {
+            ok: false,
+            error: "Couldn't load the delegated task's transcript.",
+          };
         // Chat state, not the delegation service, owns delegate logs; load it
         // on demand like the other handlers load the service.
         const { getChatStateService } =
@@ -432,6 +485,12 @@ export function registerManagedDelegationHandlers(): void {
           ...(archivedContainerId ? { archivedContainerId } : {}),
           ...(standaloneHistory ? { standaloneHistory } : {}),
         });
+        // Checked again after the read, as for a page (CAN-9435).
+        if (!(await pairedDelegationReadAllowed(event.sender, target)))
+          return {
+            ok: false,
+            error: "Couldn't load the delegated task's transcript.",
+          };
         return { ok: true, items };
       } catch {
         return {

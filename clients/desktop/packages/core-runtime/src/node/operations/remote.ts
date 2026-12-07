@@ -369,6 +369,20 @@ export async function ownerSessionAnswering(
   }
 }
 
+/**
+ * A failure as the ledger's writers take it: a decoded daemon failure may
+ * carry the reference it was shown with, but the ledger gives each failure
+ * its own and refuses one in the payload (CAN-8606).
+ */
+function forLedger<
+  T extends { readonly status: string; readonly error?: CanopyErrorPayload },
+>(value: T): T {
+  if (value.error?.referenceId === undefined) return value;
+  const error: CanopyErrorPayload = { ...value.error };
+  delete error.referenceId;
+  return { ...value, error };
+}
+
 export class RemoteOperationService implements OperationServicePort {
   private readonly domains = new Map<string, OperationDomain>();
   private readonly listeners = new Set<OperationEventListener>();
@@ -595,7 +609,7 @@ export class RemoteOperationService implements OperationServicePort {
       );
     const runs = batch.runs.map((run) => ({
       request: run.request,
-      ...(run.finishAs ? { finishAs: run.finishAs } : {}),
+      ...(run.finishAs ? { finishAs: forLedger(run.finishAs) } : {}),
     }));
     const size = OPERATION_LEDGER_LIMITS.admissionRunsMax;
     const outcomes: Awaited<
@@ -621,7 +635,7 @@ export class RemoteOperationService implements OperationServicePort {
   ): ReturnType<OperationService['admitFinished']> {
     return this.instruct('core.operationLedger.admitFinished', {
       request,
-      terminal,
+      terminal: forLedger(terminal),
     });
   }
 
@@ -683,7 +697,7 @@ export class RemoteOperationService implements OperationServicePort {
   ): ReturnType<OperationService['settleDispatch']> {
     return this.instruct('core.operationLedger.settleDispatch', {
       delegationId,
-      settlement,
+      settlement: forLedger(settlement),
     });
   }
 
@@ -805,7 +819,7 @@ export class RemoteOperationService implements OperationServicePort {
       (
         await this.instruct('core.operationLedger.finish', {
           operationId,
-          terminal,
+          terminal: forLedger(terminal),
         })
       ).operation;
     try {
@@ -830,7 +844,7 @@ export class RemoteOperationService implements OperationServicePort {
         (
           await this.instruct('core.operationLedger.finishOrRecord', {
             operationId,
-            terminal,
+            terminal: forLedger(terminal),
           })
         ).operation;
       try {
@@ -1416,7 +1430,7 @@ export class RemoteOperationService implements OperationServicePort {
           session.transport.instruction('core.operationLedger.recordRecovery', {
             operationId,
             restartClass,
-            recovery,
+            recovery: forLedger(recovery),
             runEpoch: session.runEpoch,
           }),
         ));

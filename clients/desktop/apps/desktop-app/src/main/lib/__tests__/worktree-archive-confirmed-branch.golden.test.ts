@@ -107,7 +107,7 @@ const PROJECT = 'single';
 const LOCAL_USER: CanopyCallerDescriptor = {
   principalId: 'local-desktop-user',
   clientInstanceId: 'renderer',
-  authorityId: 'local',
+  authorityId: 'local-desktop',
   interfaceKind: 'desktop',
   grants: [],
 };
@@ -197,7 +197,7 @@ describe('CAN-4098 worktree discard and archive revision', () => {
   const USER: CanopyCallerDescriptor = {
     principalId: 'local-desktop-user',
     clientInstanceId: 'renderer',
-    authorityId: 'local',
+    authorityId: 'local-desktop',
     interfaceKind: 'desktop',
     grants: [],
   };

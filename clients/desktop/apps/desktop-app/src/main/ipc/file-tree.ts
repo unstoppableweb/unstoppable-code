@@ -28,6 +28,7 @@ import {
 } from '@canopy/desktop-shared/types';
 import type { DesktopCanopyDispatcher } from '../canopy-runtime/desktop-runtime';
 import { toLegacyFileTreeMutationError } from '../canopy-runtime/worker-filesystem-mutation-adapter';
+import { legacyOperationError } from '../canopy-runtime/daemon-error-carrier';
 import { RemoteControlServiceError } from '../services/remote-control-service-error';
 import { registerIpcHandler } from './register';
 import { sendToWebContents } from '../lib/web-contents-send';
@@ -38,7 +39,7 @@ export type DesktopIpcCallerResolver = (
   event: IpcMainInvokeEvent,
 ) => CanopyCallerDescriptor;
 
-function rethrowLegacyFileTreeError(error: unknown): never {
+export function rethrowLegacyFileTreeError(error: unknown): never {
   if (error instanceof CanopyOperationError) {
     if (error.runtimeCause instanceof Error) {
       throw error.runtimeCause;
@@ -49,11 +50,31 @@ function rethrowLegacyFileTreeError(error: unknown): never {
       safeErrorProperty(error.payload.details, 'errno'),
     );
     throw Object.assign(
-      new Error(error.payload.message),
+      legacyOperationError(error),
       errno.success ? { code: errno.data } : {},
     );
   }
   throw error;
+}
+
+/** file-index:get's legacy error: a root or search that changed while it ran. */
+export function rethrowLegacyFileIndexError(error: unknown): never {
+  if (error instanceof CanopyOperationError) {
+    const { code } = error.payload;
+    if (
+      code === 'worker.filesystem.roots.notFound' ||
+      code === 'worker.filesystem.roots.revisionConflict' ||
+      code === 'worker.filesystem.search.notFound' ||
+      code === 'worker.filesystem.search.revisionConflict'
+    ) {
+      const legacy =
+        error.runtimeCause instanceof Error
+          ? error.runtimeCause
+          : legacyOperationError(error);
+      throw classifyError(legacy, 'external.state_changed');
+    }
+  }
+  return rethrowLegacyFileTreeError(error);
 }
 
 const FILE_TREE_CHANGE_DEBOUNCE_MS = 120;
@@ -315,22 +336,7 @@ export function registerFileTreeHandlers(
           { sender: event.sender },
         );
       } catch (error) {
-        if (error instanceof CanopyOperationError) {
-          const { code, message } = error.payload;
-          if (
-            code === 'worker.filesystem.roots.notFound' ||
-            code === 'worker.filesystem.roots.revisionConflict' ||
-            code === 'worker.filesystem.search.notFound' ||
-            code === 'worker.filesystem.search.revisionConflict'
-          ) {
-            const legacy =
-              error.runtimeCause instanceof Error
-                ? error.runtimeCause
-                : new Error(message);
-            throw classifyError(legacy, 'external.state_changed');
-          }
-        }
-        return rethrowLegacyFileTreeError(error);
+        return rethrowLegacyFileIndexError(error);
       }
     },
   );

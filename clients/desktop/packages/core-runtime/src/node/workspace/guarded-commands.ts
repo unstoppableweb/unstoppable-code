@@ -84,9 +84,15 @@ export type CoreWorkspaceHostPluginsChange =
     };
 
 export interface CoreWorkspaceGuardedHost {
-  /** `expectedRevision` is the workspace revision (`workspace:{id}`). */
+  /**
+   * `expectedRevision` is the workspace revision (`workspace:{id}`).
+   * `hookExecutionContext` is the request's host metadata, present only when
+   * the caller sent it; a host that captures its own context refuses it.
+   */
   updateHooks(
-    input: Omit<CoreWorkspaceHooksUpdateParams, '_meta'>,
+    input: Omit<CoreWorkspaceHooksUpdateParams, '_meta'> & {
+      hookExecutionContext?: string | null;
+    },
     call: CoreWorkspaceGuardedCall,
   ): Promise<void>;
   /** `expectedRevision` is the workspace revision (`workspace:{id}`). */
@@ -234,6 +240,9 @@ export function createCoreWorkspaceGuardedHandlers(
             workspaceId: params.workspaceId,
             ...revisioned(params.expectedRevision),
             change: params.change,
+            ...(params._meta.hookExecutionContext !== undefined && {
+              hookExecutionContext: params._meta.hookExecutionContext,
+            }),
           },
           call(context),
         );

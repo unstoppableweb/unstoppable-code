@@ -22,12 +22,16 @@ import {
 import { peekDesktopW5RecoveryForRemote } from '../canopy-runtime/desktop-w5-recovery';
 import { getElectronDaemonHealth } from '../canopy-runtime/electron-daemon-health';
 import { listWorkspaceRemoteControlEntities } from './workspace-remote-control-service';
-import { readAllSidebarItemsSnapshot } from '../lib/sidebar-items';
+import {
+  readAllSidebarItemsSnapshot,
+  type SidebarItemsSnapshot,
+} from '../lib/sidebar-items';
 import {
   runDesktopW5CachedReadView,
   W5_DISCOVER_REQUEST,
 } from '../canopy-runtime/w5-read-cache-server';
 import { workspaceStorageUnavailable } from '../lib/workspace-storage-availability';
+import { createFreshCoalescer } from '../lib/coalesce-fresh';
 import {
   listStandaloneChats,
   projectStandaloneChatSnapshot,
@@ -51,8 +55,81 @@ function isActivityId(value: string): boolean {
   }
 }
 
+/*
+ * Bounds the work a burst of snapshot requests can start (a web Remote
+ * Control tab refreshing every watched worktree, reconnects, several
+ * clients): concurrent identical requests share builds, so each key costs at
+ * most one running and one queued build, and every caller still gets a build
+ * that started after its request. The snapshot depends only on its
+ * arguments and this computer's state, never on the caller, so sharing a
+ * result across callers is safe. Joiners receive the same object: the only
+ * caller returns it to IPC, which copies it per reply.
+ *
+ * Discovery (the full sidebar read) is shared across every key the same way,
+ * so at most one runs and one waits. A request arriving while a read runs
+ * waits for that read and then its own.
+ */
+let coalesceSnapshotBuild =
+  createFreshCoalescer<RemoteControlSessionShellState>();
+let coalesceSidebarDiscovery = createFreshCoalescer<SidebarItemsSnapshot>();
+
+export function __resetDesktopSessionSnapshotCoalescersForTests(): void {
+  coalesceSnapshotBuild = createFreshCoalescer();
+  coalesceSidebarDiscovery = createFreshCoalescer();
+}
+
+/**
+ * The five known arguments only, so the coalescing key and the build are
+ * derived from the same object. `undefined` arguments (the unscoped
+ * overview) stay distinct from `{}`. A remote controller's arguments arrive
+ * as JSON without validation, so `null` can reach here; the build has always
+ * read it as `{}`.
+ */
+function normalizeSnapshotArgs(
+  received: DesktopSessionSnapshotArgs | null | undefined,
+): {
+  key: string;
+  args: DesktopSessionSnapshotArgs | undefined;
+} {
+  if (received === undefined)
+    return { key: JSON.stringify(['none']), args: undefined };
+  const args: DesktopSessionSnapshotArgs = received ?? {};
+  const normalized: DesktopSessionSnapshotArgs = {
+    ...(args.includeChatSummaries === undefined
+      ? {}
+      : { includeChatSummaries: args.includeChatSummaries }),
+    ...(args.workspaceLocalId === undefined
+      ? {}
+      : { workspaceLocalId: args.workspaceLocalId }),
+    ...(args.worktreeLocalId === undefined
+      ? {}
+      : { worktreeLocalId: args.worktreeLocalId }),
+    ...(args.standaloneChatLocalId === undefined
+      ? {}
+      : { standaloneChatLocalId: args.standaloneChatLocalId }),
+    ...(args.noticesOnly === undefined
+      ? {}
+      : { noticesOnly: args.noticesOnly }),
+  };
+  // An absent field encodes as `[]`, so it never merges with an explicit
+  // value such as `null`.
+  const field = (value: unknown): unknown[] =>
+    value === undefined ? [] : [value];
+  return {
+    key: JSON.stringify([
+      'args',
+      field(normalized.includeChatSummaries),
+      field(normalized.workspaceLocalId),
+      field(normalized.worktreeLocalId),
+      field(normalized.standaloneChatLocalId),
+      field(normalized.noticesOnly),
+    ]),
+    args: normalized,
+  };
+}
+
 /** One session snapshot build, counted with its wall time (CAN-6970). */
-export async function buildDesktopSessionSnapshot(
+async function timedSessionSnapshotBuild(
   args?: DesktopSessionSnapshotArgs,
 ): Promise<RemoteControlSessionShellState> {
   const startedAt = performance.now();
@@ -65,6 +142,46 @@ export async function buildDesktopSessionSnapshot(
       Math.round((performance.now() - startedAt) * 1000),
     );
   }
+}
+
+/**
+ * A session snapshot; concurrent identical requests share builds (see
+ * `coalesceSnapshotBuild`). `snapshot.build` still counts builds that ran,
+ * not calls.
+ */
+export async function buildDesktopSessionSnapshot(
+  args?: DesktopSessionSnapshotArgs,
+): Promise<RemoteControlSessionShellState> {
+  const normalized = normalizeSnapshotArgs(args);
+  // Synchronous and read-free: it must answer while discovery fails.
+  if (normalized.args?.noticesOnly === true)
+    return timedSessionSnapshotBuild(normalized.args);
+  return coalesceSnapshotBuild(normalized.key, () =>
+    timedSessionSnapshotBuild(normalized.args),
+  );
+}
+
+/**
+ * The full sidebar read, inside its own read view. Joiners share the result
+ * object, and a rejection reaches them as the same error. Nothing downstream
+ * mutates it: `listWorkspaceRemoteControlEntities` and `listStandaloneChats`
+ * only filter, map and copy its rows. Recheck before adding a consumer.
+ *
+ * One read serves every argument set, with no deadline: a request waits for
+ * the running read and then its own, and a read that never settles stalls
+ * every snapshot, the desktop's own included. Before, each call read on its
+ * own but waited on the same repository locks.
+ */
+function readSessionSidebarSnapshot(): Promise<SidebarItemsSnapshot> {
+  return coalesceSidebarDiscovery('discover', () =>
+    runDesktopW5CachedReadView(W5_DISCOVER_REQUEST, async (view) => {
+      if (view.status === 'uncaptured' && view.error) throw view.error;
+      const sidebarSnapshot = await readAllSidebarItemsSnapshot();
+      if (sidebarSnapshot.indexAuthority === 'unreadable')
+        throw workspaceStorageUnavailable(sidebarSnapshot.indexUnserved);
+      return sidebarSnapshot;
+    }),
+  );
 }
 
 /** Remote Control shows the same notices as this computer (CAN-7061). */
@@ -129,16 +246,7 @@ async function composeDesktopSessionSnapshot(
   const worktrees: RemoteControlSessionShellState['worktrees'] = [];
   // Share discovery, not composition: default-project provisioning and runtime
   // decoration must run after the write-refusing view has closed.
-  const sidebarSnapshot = await runDesktopW5CachedReadView(
-    W5_DISCOVER_REQUEST,
-    async (view) => {
-      if (view.status === 'uncaptured' && view.error) throw view.error;
-      const sidebarSnapshot = await readAllSidebarItemsSnapshot();
-      if (sidebarSnapshot.indexAuthority === 'unreadable')
-        throw workspaceStorageUnavailable(sidebarSnapshot.indexUnserved);
-      return sidebarSnapshot;
-    },
-  );
+  const sidebarSnapshot = await readSessionSidebarSnapshot();
   await listWorkspaceRemoteControlEntities(target, {
     sidebarSnapshot,
     statsSource: 'desktop-session-snapshot',

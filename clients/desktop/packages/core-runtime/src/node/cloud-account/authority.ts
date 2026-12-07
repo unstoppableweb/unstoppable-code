@@ -112,14 +112,14 @@ export interface CloudAccountAuthority {
   /**
    * A client's sign-in becomes this daemon's own record (CAN-6997): created
    * on first use, replaced or cleared after, fenced by the credential digest
-   * and optional generation the client last observed. Known client rejection
+   * and generation the client last observed. Known client rejection
    * is imported, never acceptance. The client's loss handoff stays the client's.
    */
   provision(
     entry: CloudAccountEntryJson | null,
     expectedCredentialDigest: string | null,
-    signal?: AbortSignal,
-    expectedCredentialGeneration?: number,
+    signal: AbortSignal | undefined,
+    expectedCredentialGeneration: number,
     credentialRejected?: boolean,
   ): Promise<CloudAccountProvisionResult>;
   /**
@@ -529,8 +529,8 @@ export function createCloudAccountAuthority(options: {
   function provision(
     entry: CloudAccountEntryJson | null,
     expectedCredentialDigest: string | null,
-    signal?: AbortSignal,
-    expectedCredentialGeneration?: number,
+    signal: AbortSignal | undefined,
+    expectedCredentialGeneration: number,
     credentialRejected = false,
     verified?: VerifiedConnect,
   ): Promise<SignInOutcome> {
@@ -580,13 +580,7 @@ export function createCloudAccountAuthority(options: {
         : null;
       if (digest !== expectedCredentialDigest) return { kind: 'superseded' };
       const generation = held?.document.credentialGeneration ?? 0;
-      // Digest-only CAS preserves version-skewed clients without new refusals.
-      // Generation is required once activation is selected, or once the protocol
-      // version guarantees the fence; until then fenceless requests retain ABA risk.
-      if (
-        expectedCredentialGeneration !== undefined &&
-        generation !== expectedCredentialGeneration
-      )
+      if (generation !== expectedCredentialGeneration)
         return { kind: 'superseded' };
       // The durable generation and the custody pin admit a sign-in; what was
       // observed about another key never refuses one.

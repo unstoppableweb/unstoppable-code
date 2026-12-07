@@ -76,6 +76,7 @@ export function persistedParts(
     includeAccountProxySwitches: true,
     includeClaudeModsSkipped: true,
     includeVoiceTurns: true,
+    includeOriginMarkers: true,
     extractAgentArtifacts: extractDesktopAgentArtifacts,
   });
 }

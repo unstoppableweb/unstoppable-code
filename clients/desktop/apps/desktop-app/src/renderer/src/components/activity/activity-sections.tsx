@@ -450,7 +450,9 @@ export const ACTIVITY_SECTIONS: readonly ActivitySectionDefinition[] = [
     id: 'plans',
     title: 'Plans',
     icon: <PlansIcon />,
-    render: (): JSX.Element => <PlansSection />,
+    render: (props: ActivitySectionRenderProps): JSX.Element => (
+      <PlansSection {...props} />
+    ),
   },
   {
     id: 'pipeline-runs',

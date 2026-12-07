@@ -11,6 +11,7 @@ import {
 import {
   MessagingAppsSlotsProvider,
   type MessagingAppsSlots,
+  type MessagingThisComputerSetupResult,
   type MessagingThisComputerState,
 } from '@canopy/ui-app/settings/messaging';
 import {
@@ -33,9 +34,14 @@ import {
 // CAN-9004).
 //
 // - Slack's host port: Connect runs desktop main's one-click flow
-//   (`slack:connect-this-computer`), which turns on listening for Slack and
-//   Allow incoming, pairs this computer for agents with no prompt when
-//   needed, and opens the browser signed in straight at Slack's sign-in.
+//   (`slack:connect-this-computer`): the setup below, for Slack, then the
+//   browser signed in straight at Slack's sign-in.
+// - This computer's setup for any channel
+//   (`messaging:prepare-this-computer`): turns on listening for that channel
+//   and Allow incoming, pairs this computer for agents with no prompt when
+//   needed (or repairs it), and answers its agent remote id. Telegram's
+//   Connect and the webhook's Create await it when they name this computer;
+//   Connect Slack runs the same setup in main.
 // - This computer for the shared section: its relay device, whether it
 //   listens for each channel's messages, and a way to turn that on, which
 //   the section uses for each channel row's Turn on and when this
@@ -179,6 +185,18 @@ function connectThisComputer(): Promise<SlackConnectThisComputerResult> {
   return api.connectSlackThisComputer();
 }
 
+/**
+ * Sets this computer up for one channel in main. Rejects only when the
+ * bridge fails; the shared section reports that.
+ */
+function prepareThisComputer(
+  channel: MessagingChannelId,
+): Promise<MessagingThisComputerSetupResult> {
+  const api = getRemoteControlApi();
+  if (api === null) return Promise.resolve({ ok: false, reason: 'failed' });
+  return api.prepareThisComputerForMessaging(channel);
+}
+
 const DESKTOP_SLACK_LINK_PORTS: SlackLinkHostPorts = {
   kind: 'thisComputer',
   connectThisComputer,
@@ -217,6 +235,7 @@ function useDesktopThisComputer(): MessagingThisComputerState {
           ? null
           : messagingChannelListening(preferences, channel),
       setListening: saveListening,
+      prepare: prepareThisComputer,
     }),
     [deviceId, offered, preferences],
   );

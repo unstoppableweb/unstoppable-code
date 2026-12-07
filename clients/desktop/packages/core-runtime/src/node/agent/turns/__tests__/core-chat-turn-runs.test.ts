@@ -16,6 +16,8 @@ import { createDirectLocalWorkerTransport } from '../../../../runtime/local-work
 import { createWorkerExecutorReceipts } from '../../../../runtime/worker-executor-receipts';
 import { LocalWorkerExecution, OperationService } from '../../../operations';
 import { OperationLedger } from '../../../operations/ledger';
+import { AGENT_HOST_QUIT_REASON, quitAgentHost } from '../agent-host-quit';
+import { CORE_CHAT_HOST_QUITTING } from '../core-chat-turn-runs';
 import {
   AdmittedTurnApprovals,
   CORE_AGENT_SUBAGENT_RUN_KIND,
@@ -552,6 +554,218 @@ describe('a completed worker result reporting cancelled settles the child cancel
         status: 'cancelled',
         outcome: { subagentRunId: 'sub', status: 'cancelled' },
       });
+    } finally {
+      h.close();
+    }
+  });
+});
+
+describe('CAN-9139 quit order: record every running turn before any stops', () => {
+  const chatScope = (chatId: string): typeof scope => ({ ...scope, chatId });
+  const turnRequest = (
+    chatId: string,
+    turnId: string,
+  ): CoreChatTurnBeginRequest =>
+    request(undefined, {
+      turnRunId: `run-${chatId}`,
+      scope: chatScope(chatId),
+      turnId,
+    });
+  const noAbandon = (): Promise<void> =>
+    Promise.reject(new Error('A recorded quit never abandons a run.'));
+
+  /** Runs until its signal aborts, logging the stop. */
+  function stoppableWorker(log: string[]): {
+    worker: TurnExecutionWorker;
+    started(count: number): Promise<void>;
+  } {
+    let running = 0;
+    const waiters: Array<{ count: number; resolve: () => void }> = [];
+    return {
+      worker: {
+        run: (params, signal) => {
+          running += 1;
+          for (const waiter of waiters.filter((w) => w.count <= running))
+            waiter.resolve();
+          return new Promise<WorkerAgentTurnRunResult>((resolve) => {
+            signal.addEventListener(
+              'abort',
+              () => {
+                log.push(`stopped ${params.scope.chatId}`);
+                resolve({
+                  turnRunId: params.turnRunId,
+                  eventCount: 0,
+                  status: 'cancelled',
+                });
+              },
+              { once: true },
+            );
+          });
+        },
+      },
+      started: (count) =>
+        running >= count
+          ? Promise.resolve()
+          : new Promise<void>((resolve) => waiters.push({ count, resolve })),
+    };
+  }
+
+  it('records each running turn with its user message id before any run stops, then cancels each as desktop_quit', async () => {
+    const log: string[] = [];
+    const control = stoppableWorker(log);
+    const h = compose(join(root, 'ledger.sqlite'), control.worker);
+    try {
+      const one = await h.turns.begin(turnRequest('chat-1', 'user-1'));
+      const two = await h.turns.begin(turnRequest('chat-2', 'user-2'));
+      await control.started(2);
+      const recorded: unknown[] = [];
+      const result = await quitAgentHost({
+        runs: h.turns,
+        operations: h.operations,
+        requestedBy: 'host',
+        abandon: noAbandon,
+        recorder: {
+          record: (turns) => {
+            log.push('recorded');
+            recorded.push([...turns]);
+            return Promise.resolve();
+          },
+        },
+      });
+      expect(result.record).toBe('recorded');
+      expect(recorded).toEqual([
+        [
+          { scope: chatScope('chat-1'), interruptedUserMessageId: 'user-1' },
+          { scope: chatScope('chat-2'), interruptedUserMessageId: 'user-2' },
+        ],
+      ]);
+      expect(await one.settled).toMatchObject({ status: 'cancelled' });
+      expect(await two.settled).toMatchObject({ status: 'cancelled' });
+      expect(log[0]).toBe('recorded');
+      expect(log.slice(1).sort()).toEqual(['stopped chat-1', 'stopped chat-2']);
+      expect(await h.operations.get(one.ref.operationId)).toMatchObject({
+        status: 'cancelled',
+        cancellation: { reason: AGENT_HOST_QUIT_REASON, requestedBy: 'host' },
+      });
+    } finally {
+      h.close();
+    }
+  });
+
+  it('records a turn still being admitted when the quit starts, and refuses a turn begun after it', async () => {
+    const log: string[] = [];
+    const control = stoppableWorker(log);
+    const h = compose(join(root, 'ledger.sqlite'), control.worker);
+    try {
+      const admitting = h.turns.begin(turnRequest('chat-1', 'user-1'));
+      const quit = quitAgentHost({
+        runs: h.turns,
+        operations: h.operations,
+        requestedBy: 'host',
+        abandon: noAbandon,
+        recorder: {
+          record: (turns) => {
+            log.push(`recorded ${turns.length}`);
+            return Promise.resolve();
+          },
+        },
+      });
+      const late = h.turns.begin(turnRequest('chat-2', 'user-2')).then(
+        () => null,
+        (error: unknown) => error,
+      );
+      const run = await admitting;
+      const result = await quit;
+      expect(await late).toMatchObject({
+        payload: { kind: 'unavailable', code: CORE_CHAT_HOST_QUITTING },
+      });
+      expect(result.interrupted).toEqual([
+        { scope: chatScope('chat-1'), interruptedUserMessageId: 'user-1' },
+      ]);
+      expect(await run.settled).toMatchObject({ status: 'cancelled' });
+      expect(log[0]).toBe('recorded 1');
+    } finally {
+      h.close();
+    }
+  });
+
+  it('abandons every run and cancels none when the record fails, so each turn stays running in the ledger for reconciliation', async () => {
+    const log: string[] = [];
+    const control = stoppableWorker(log);
+    const h = compose(join(root, 'ledger.sqlite'), control.worker);
+    try {
+      const run = await h.turns.begin(turnRequest('chat-1', 'user-1'));
+      await control.started(1);
+      const errors: string[] = [];
+      const abandoned: string[] = [];
+      const result = await quitAgentHost({
+        runs: h.turns,
+        operations: h.operations,
+        requestedBy: 'host',
+        abandon: (ref) => {
+          abandoned.push(ref.scope.chatId);
+          return Promise.resolve();
+        },
+        recorder: {
+          record: () => Promise.reject(new Error('owner unavailable')),
+        },
+        onError: (_error, context) => errors.push(context),
+      });
+      expect(result).toMatchObject({ record: 'failed' });
+      expect(errors).toEqual(['agent host quit record']);
+      expect(abandoned).toEqual(['chat-1']);
+      expect(log).toEqual([]);
+      expect(await h.operations.get(run.ref.operationId)).toMatchObject({
+        status: 'running',
+      });
+      await h.operations.cancel(run.ref.operationId, {
+        reason: 'test cleanup',
+        requestedBy: 'test',
+      });
+      await run.settled;
+    } finally {
+      h.close();
+    }
+  });
+
+  it('abandons every run when the record misses its deadline, and its late answer cancels nothing', async () => {
+    const log: string[] = [];
+    const control = stoppableWorker(log);
+    const h = compose(join(root, 'ledger.sqlite'), control.worker);
+    try {
+      const run = await h.turns.begin(turnRequest('chat-1', 'user-1'));
+      await control.started(1);
+      let answer: () => void = () => undefined;
+      const abandoned: string[] = [];
+      const result = await quitAgentHost({
+        runs: h.turns,
+        operations: h.operations,
+        requestedBy: 'host',
+        deadlineMs: 50,
+        abandon: (ref) => {
+          abandoned.push(ref.scope.chatId);
+          return Promise.resolve();
+        },
+        recorder: {
+          record: () =>
+            new Promise<void>((resolve) => {
+              answer = resolve;
+            }),
+        },
+      });
+      expect(result).toMatchObject({ record: 'timed_out' });
+      expect(abandoned).toEqual(['chat-1']);
+      answer();
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(log).toEqual([]);
+      expect(await h.operations.get(run.ref.operationId)).toMatchObject({
+        status: 'running',
+      });
+      await h.operations.cancel(run.ref.operationId, {
+        reason: 'test cleanup',
+        requestedBy: 'test',
+      });
+      await run.settled;
     } finally {
       h.close();
     }

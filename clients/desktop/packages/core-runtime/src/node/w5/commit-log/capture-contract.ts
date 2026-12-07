@@ -222,9 +222,14 @@ function isChainFor(chain: unknown, image: unknown): boolean {
   );
 }
 
-/** Shape and decoded limits only; callers must enforce encoded response size. */
+/**
+ * Shape and decoded limits only; callers must enforce encoded response size.
+ * `canonical` names present images the caller already proved canonical: they
+ * skip the base64 round trip but still count against the byte limit.
+ */
 export function isW5CaptureResultShape(
   value: unknown,
+  options: { readonly canonical?: (image: object) => boolean } = {},
 ): value is W5CaptureResult {
   if (
     !isRecord(value) ||
@@ -249,9 +254,13 @@ export function isW5CaptureResultShape(
         file.base64.length > (W5_CAPTURE_LIMITS.bytes * 4) / 3 + 4
       )
         return false;
-      const decoded = Buffer.from(file.base64, 'base64');
-      if (decoded.toString('base64') !== file.base64) return false;
-      bytes += decoded.length;
+      if (options.canonical?.(file) === true) {
+        bytes += Buffer.byteLength(file.base64, 'base64');
+      } else {
+        const decoded = Buffer.from(file.base64, 'base64');
+        if (decoded.toString('base64') !== file.base64) return false;
+        bytes += decoded.length;
+      }
       if (bytes > W5_CAPTURE_LIMITS.bytes) return false;
     } else if (file.state === 'unreadable') {
       if (

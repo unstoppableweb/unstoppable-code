@@ -18,8 +18,10 @@ import {
   PlanProvenance,
   PlanReviewStatusBadge,
   PlanStatusNote,
+  Skeleton,
 } from '@canopy/ui-shared/components';
 import type { PipelineData } from '@canopy/execution-engine/types/pipeline';
+import { isPairedComputerId } from '@canopy/protocol/authority-qualified-id';
 import { PlanReadyPipelineModal } from '@/components/chat/PlanReadyPipelineModal';
 import type { PipelinePluginCollectionRunContext } from '@/components/activity/PipelineTriggerModal';
 import { PlanActionControls } from '@/components/shared/PlanActionControls';
@@ -41,6 +43,7 @@ import { useTeamOrgShareEntryVisible } from '@/lib/share-targets';
 import { buildPlanReadyExecuteOptions } from '@/lib/planReadyPipelineExecuteOptions';
 import { openTrackedPlan } from '@/lib/plans/open-tracked-plan';
 import { implementTrackedPlan } from '@/lib/plans/plan-follow-up';
+import { planCardMarkdownOptions } from '@/lib/plans/paired-plan-markdown';
 import { PLAN_DISPATCH_BUSY_MESSAGE } from '@/stores/chat/plan-utils';
 import { reconcileExecutedPlan } from '@/lib/plans/reconcile-tracked-plans';
 import { revealWorktreeChatPanel } from '@/lib/panels/plan-panel-open';
@@ -56,6 +59,8 @@ import {
   type CollapsedIconColor,
 } from '@/components/shared/panel-section';
 import { ActivitySection } from './ActivitySection';
+import { PairedActivityUpdateNotice } from './PairedActivityUpdateNotice';
+import { usePairedActivityReads } from './usePairedActivityReads';
 import { PlanSourceMark } from './PlanSourceMark';
 import { useWorkspaceIsReadOnly } from '@/lib/workspace-access';
 import { usePanelWorktreeSelection } from '@/lib/panels/panel-worktree-context';
@@ -71,15 +76,17 @@ import {
   PlanModeIcon,
   PlusIcon,
 } from '@canopy/ui-shared/icons/AppIcons';
-import { Button } from '@canopy/ui-shared/components';
+import { Button, EmptyStateRow } from '@canopy/ui-shared/components';
 
 const EMPTY_TRACKED_PLANS: TrackedPlanData[] = [];
+
 const EMPTY_DETECTED_PLANS: DetectedPlanEntry[] = [];
 
 interface PlanCardProps {
   plan: TrackedPlanData;
   readOnly?: boolean;
-  onOpen: () => void;
+  /** Absent while a paired task's computer serves no plans here. */
+  onOpen?: () => void;
   onToggleHidden: () => void;
   onExplore: () => void;
   onChatFollowUp: () => void;
@@ -134,6 +141,7 @@ function PlanCard({
   };
 
   const titleId = useId();
+  const paired = isPairedComputerId(plan.projectId);
 
   return (
     <ActivityPlanCard
@@ -143,7 +151,9 @@ function PlanCard({
     >
       {/* The native button gives the card a keyboard target. Pointer events
           reach the card from its content, including the imported path title. */}
-      <ControlButton presentation="plan-card" aria-labelledby={titleId} />
+      {onOpen ? (
+        <ControlButton presentation="plan-card" aria-labelledby={titleId} />
+      ) : null}
       {!readOnly && (
         <div className="absolute right-2 top-2 opacity-0 transition-opacity focus-within:opacity-100 group-hover/plan:opacity-100">
           <Button
@@ -169,6 +179,11 @@ function PlanCard({
           content={plan.content}
           titleId={titleId}
           className="min-w-0 flex-1"
+          // A plan from another computer keeps its title as text, so none of
+          // it reaches an attribute (CAN-7777). Its excerpt is Markdown, as a
+          // local card's is, loading nothing it names (CAN-9209).
+          titleAsText={paired}
+          bodyOptions={planCardMarkdownOptions(plan.projectId)}
         />
       </div>
 
@@ -249,6 +264,43 @@ function PlanCard({
   );
 }
 
+/**
+ * Reads a paired task's plans from its computer once that computer serves
+ * them, and again on reconnect (CAN-7777); a local task's load elsewhere.
+ */
+// eslint-disable-next-line react-refresh/only-export-components
+export function usePairedPlansLoad(
+  projectId: string,
+  worktreeId: string,
+): void {
+  const reads = usePairedActivityReads(projectId);
+  const loadTrackedPlans = useActivityStore((state) => state.loadTrackedPlans);
+  useEffect(() => {
+    if (reads === 'served') void loadTrackedPlans(projectId, worktreeId);
+  }, [reads, projectId, worktreeId, loadTrackedPlans]);
+}
+
+/**
+ * A paired task's plans with no read landed yet (CAN-7777): `unread` while
+ * that computer is offline or after its read failed, `reading` while its
+ * first read is out, and null once one has landed or for a local task.
+ */
+// eslint-disable-next-line react-refresh/only-export-components
+export function usePairedPlansRead(scope?: {
+  projectId: string;
+  worktreeId: string;
+}): 'unread' | 'reading' | null {
+  const key = scope ? `${scope.projectId}/${scope.worktreeId}` : '';
+  const reads = usePairedActivityReads(scope?.projectId ?? '');
+  return useActivityStore((state) => {
+    if (key === '' || state.trackedPlanInventoryLoaded[key] === true)
+      return null;
+    if (reads === 'offline') return 'unread';
+    if (reads !== 'served') return null;
+    return state.trackedPlanReadFailed[key] === true ? 'unread' : 'reading';
+  });
+}
+
 // eslint-disable-next-line react-refresh/only-export-components
 export function usePlansHeaderChrome(scope?: {
   projectId: string;
@@ -270,9 +322,19 @@ export function usePlansHeaderChrome(scope?: {
       ? (state.trackedPlans[key] ?? EMPTY_TRACKED_PLANS)
       : EMPTY_TRACKED_PLANS,
   );
+  // An older paired computer serves no plans yet (CAN-7777).
+  const reads = usePairedActivityReads(selectedWorktree?.projectId ?? '');
+  const pairedRead = usePairedPlansRead(selectedWorktree ?? undefined);
   if (!selectedWorktree) {
     return { subtitle: 'No worktree selected', collapsedIconColor: 'muted' };
   }
+  if (reads === 'update')
+    return { subtitle: 'Update needed', collapsedIconColor: 'muted' };
+  // A paired task's plans it couldn't read aren't an empty list.
+  if (plans.length === 0 && pairedRead === 'unread')
+    return { subtitle: 'Not read yet', collapsedIconColor: 'muted' };
+  if (plans.length === 0 && pairedRead === 'reading')
+    return { subtitle: 'Reading…', collapsedIconColor: 'muted' };
   if (plans.length === 0) {
     return { subtitle: 'No tracked plans yet', collapsedIconColor: 'muted' };
   }
@@ -287,14 +349,33 @@ export function usePlansHeaderChrome(scope?: {
   };
 }
 
-export function PlansSection(): JSX.Element {
+export function PlansSection({
+  projectId,
+  worktreeId,
+}: {
+  readonly projectId?: string;
+  readonly worktreeId?: string;
+} = {}): JSX.Element {
   // A read-only scope (the shared-container recipient) is not the chat
   // store's selected worktree, so it reads the panel's owning scope instead.
-  const readOnly = useWorkspaceIsReadOnly();
+  const workspaceReadOnly = useWorkspaceIsReadOnly();
   const panelWorktree = usePanelWorktreeSelection();
   const storedWorktree = useChatStore((state) => state.selectedWorktree);
+  // A card names its task; a paired task's isn't the selected worktree.
+  const cardScope = useMemo(
+    () =>
+      projectId && worktreeId && isPairedComputerId(projectId)
+        ? { projectId, worktreeId }
+        : null,
+    [projectId, worktreeId],
+  );
   const selectedWorktree =
-    readOnly && panelWorktree ? panelWorktree : storedWorktree;
+    cardScope ??
+    (workspaceReadOnly && panelWorktree ? panelWorktree : storedWorktree);
+  // A paired task's plans are read-only here, read from its computer
+  // (CAN-7777): no import, hide, share, follow-up or open.
+  const reads = usePairedActivityReads(selectedWorktree?.projectId ?? '');
+  const readOnly = workspaceReadOnly || reads !== 'local';
   const headerChrome = usePlansHeaderChrome(selectedWorktree ?? undefined);
   const markTrackedPlanExecuted = useChatStore(
     (state) => state.markTrackedPlanExecuted,
@@ -353,7 +434,7 @@ export function PlansSection(): JSX.Element {
   );
 
   useEffect(() => {
-    if (!selectedWorktree) {
+    if (!selectedWorktree || reads === 'update' || reads === 'offline') {
       return;
     }
 
@@ -361,7 +442,7 @@ export function PlansSection(): JSX.Element {
       selectedWorktree.projectId,
       selectedWorktree.worktreeId,
     );
-  }, [loadTrackedPlans, selectedWorktree]);
+  }, [loadTrackedPlans, reads, selectedWorktree]);
 
   // Plan files agents wrote in chats, for the empty state's suggestion chip.
   // A worktree with plans never shows the chip, so the read waits until the
@@ -371,6 +452,7 @@ export function PlansSection(): JSX.Element {
     (state) => key !== '' && state.trackedPlanInventoryLoaded[key] === true,
   );
   const isEmpty = trackedPlansLoaded && plans.length === 0;
+  const pairedRead = usePairedPlansRead(selectedWorktree ?? undefined);
   useEffect(() => {
     if (!selectedWorktree || readOnly || !isEmpty) {
       return;
@@ -612,7 +694,27 @@ export function PlansSection(): JSX.Element {
               className="flex flex-col text-xs fg-secondary gap-2"
             >
               <SkippedPlansNotice count={skippedPlans} />
-              <PlansEmptyMessage canImport={!readOnly} />
+              {reads === 'update' ? (
+                <PairedActivityUpdateNotice
+                  projectId={selectedWorktree.projectId}
+                />
+              ) : pairedRead === 'unread' ? (
+                <EmptyStateRow title="Its plans show here once they're read from that computer." />
+              ) : pairedRead === 'reading' ? (
+                // Its first read is out: a measured plan card, not text.
+                <Skeleton
+                  loading
+                  label="Reading its plans from that computer"
+                  testId="activity-plans-reading"
+                >
+                  <PlanCardPreview
+                    title="Plan"
+                    content="A plan's first lines"
+                  />
+                </Skeleton>
+              ) : (
+                <PlansEmptyMessage canImport={!readOnly} />
+              )}
               {!readOnly && pendingSuggestionCount > 0 && (
                 <Button
                   className="self-start"
@@ -657,6 +759,12 @@ export function PlansSection(): JSX.Element {
             }
           >
             <SkippedPlansNotice count={skippedPlans} />
+            {/* Plans it listed before it went back to an older version. */}
+            {reads === 'update' && (
+              <PairedActivityUpdateNotice
+                projectId={selectedWorktree.projectId}
+              />
+            )}
             <div
               data-testid="plans-primary-list"
               className={
@@ -670,7 +778,11 @@ export function PlansSection(): JSX.Element {
                   key={plan.id}
                   plan={plan}
                   readOnly={readOnly}
-                  onOpen={(): void => handleOpenPlan(plan)}
+                  onOpen={
+                    reads === 'local' || reads === 'served'
+                      ? (): void => handleOpenPlan(plan)
+                      : undefined
+                  }
                   onToggleHidden={(): void => void togglePlanHidden(plan)}
                   onExplore={(): void => handleOpenPlan(plan)}
                   onChatFollowUp={(): void => void handleChatFollowUp(plan)}
@@ -708,7 +820,11 @@ export function PlansSection(): JSX.Element {
                         key={plan.id}
                         plan={plan}
                         readOnly={readOnly}
-                        onOpen={(): void => handleOpenPlan(plan)}
+                        onOpen={
+                          reads === 'local' || reads === 'served'
+                            ? (): void => handleOpenPlan(plan)
+                            : undefined
+                        }
                         onToggleHidden={(): void => void togglePlanHidden(plan)}
                         onExplore={(): void => handleOpenPlan(plan)}
                         onChatFollowUp={(): void =>

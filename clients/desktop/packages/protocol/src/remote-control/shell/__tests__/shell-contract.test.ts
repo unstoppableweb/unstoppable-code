@@ -34,6 +34,7 @@ import {
   parseChatAgentSentInfo,
   parseSteeringCapabilities,
   projectRemoteControlPipelineDispatchInputs,
+  projectRemoteControlPipelineMetadata,
   REMOTE_CONTROL_TARGET_KEYS,
   type RemoteControlAppAdvisorAnswerQuestionPayload,
   type RemoteControlPipelineChatFollowUpPrepareResult,
@@ -2716,6 +2717,40 @@ describe('pipeline dispatch inputs (CAN-3174)', () => {
   it('returns nothing for absent or empty inputs', () => {
     expect(projectRemoteControlPipelineDispatchInputs(undefined)).toEqual({});
     expect(projectRemoteControlPipelineDispatchInputs({})).toEqual({});
+  });
+
+  it('keeps a known picker hint on a string input only', () => {
+    expect(
+      projectRemoteControlPipelineDispatchInputs({
+        project_id: { 'hint-picker': 'project' },
+        task_id: { type: 'string', 'hint-picker': 'task' },
+        later: { 'hint-picker': 'repo' },
+        flag: { type: 'boolean', 'hint-picker': 'bot' },
+      }),
+    ).toEqual({
+      dispatchInputs: {
+        project_id: { 'hint-picker': 'project' },
+        task_id: { type: 'string', 'hint-picker': 'task' },
+        later: {},
+        flag: { type: 'boolean' },
+      },
+    });
+  });
+
+  it('never gives a json task or plan input a picker hint', () => {
+    // These projections drop the json type, after which the field would
+    // read the input as a string.
+    const inputs = {
+      project_id: { 'hint-picker': 'project' },
+      payload: { type: 'json', 'hint-picker': 'project' },
+    };
+    const projected = { project_id: { 'hint-picker': 'project' }, payload: {} };
+    expect(
+      projectRemoteControlPipelineMetadata({
+        taskReadyInputs: inputs,
+        planReadyInputs: inputs,
+      }),
+    ).toEqual({ taskReadyInputs: projected, planReadyInputs: projected });
   });
 });
 

@@ -4,6 +4,7 @@ import { createCanopyClient } from '@canopy/core-client';
 import {
   CORE_TRANSPORT_INSTRUCTION_DEFINITIONS,
   CORE_WORKSPACE_RECORDS_INSTRUCTION_DEFINITIONS,
+  CORE_WORKSPACE_RECORDS_LIMITS,
   CORE_WORKSPACE_RECORDS_QUERY_DEFINITIONS,
 } from '@canopy/protocol/canopy-core';
 import { WorkspaceConfigUnreadableError } from '@canopy/core-runtime/node/w5/file-store';
@@ -115,7 +116,33 @@ import {
   readWorkspaceWorktrees,
   setWorktreeRegistryReconciler,
   updateWorkspaceWorktrees,
+  writeWorkspaceConfig,
+  writeWorkspaceWorktrees,
 } from '../workspace-persistence';
+import * as nodeCrypto from 'node:crypto';
+import type {
+  WorkspaceConfigFile,
+  WorktreeData,
+} from '@canopy/desktop-shared/types';
+import type {
+  W5CaptureFile,
+  W5CaptureRequest,
+  W5CaptureResult,
+  W5FileImage,
+} from '@canopy/core-runtime/node/w5/commit-log/capture-contract';
+import {
+  isW5CaptureLimitRefusal,
+  validateW5RecordCaptureResult,
+} from '@canopy/core-runtime/node/w5/record-port/capture-result';
+import { deriveWorktreeUuid } from '@canopy/core-runtime/node/w5/worktree-identity';
+import {
+  classifyW5FileProvenance,
+  classifyW5RevisionEligibility,
+} from '@canopy/core-runtime/node/w5/commit-log/eligibility';
+import {
+  createW5CommittedProjection,
+  type W5CommittedProjection,
+} from '@canopy/core-runtime/node/w5/committed-projection';
 
 jest.setTimeout(60_000);
 
@@ -236,6 +263,431 @@ afterEach(async () => {
   if (originalDataDir === undefined) delete process.env.CANOPY_DATA_DIR;
   else process.env.CANOPY_DATA_DIR = originalDataDir;
   rmSync(dir, { recursive: true, force: true });
+});
+
+// CAN-6897: a version bump (any own commit) reassembles each served request
+// from the cache's frozen images. An image that did not change must not be
+// serialized, re-encoded or hashed again to serve it, at the retained scale
+// (109 rows of about 3 KB, as the reporting machine stores them). Electron's
+// store feeds the committed projection over this file's real worker.
+describe('an unchanged worktree list across read cache versions (CAN-6897)', () => {
+  const MANIFEST = { kind: 'manifest', workspaceId: 'a' } as const;
+  const WORKSPACE = { kind: 'workspace', workspaceId: 'a' } as const;
+  const CONFIG: WorkspaceConfigFile = {
+    version: 1,
+    type: 'multi-repo',
+    repos: [],
+  };
+  let projection: W5CommittedProjection;
+  let store: ReturnType<typeof createW5DaemonRecordStore>;
+
+  beforeEach(async () => {
+    const client = await harness.connect();
+    projection = createW5CommittedProjection();
+    store = createW5DaemonRecordStore({
+      root,
+      transport: w5RecordPortTransportOver((call) => call.run(client)),
+      projection,
+    });
+    restore = installW5DaemonRecordStoreForTests(store);
+  });
+
+  const WORKTREES = { kind: 'worktrees', workspaceId: 'a' } as const;
+  const FILES: readonly W5CaptureFile[] = [
+    { kind: 'index' },
+    MANIFEST,
+    WORKTREES,
+  ];
+  const LIST: W5CaptureRequest = { files: FILES, discoverWorkspaces: false };
+  const RETAINED_ROWS = 109;
+  const CREATED_AT = '2026-11-01T00:00:00.000Z';
+
+  function retainedRow(ordinal: number): WorktreeData {
+    const id = `retained-${String(ordinal).padStart(3, '0')}`;
+    return {
+      uuid: deriveWorktreeUuid('a', id, CREATED_AT),
+      displayName: id,
+      branchName: `branch-${id}`,
+      createdAt: CREATED_AT,
+      pausedHookKeys: Array.from(
+        { length: 40 },
+        (_, key) => `${id}-paused-hook-${String(key).padStart(16, '0')}`,
+      ),
+    };
+  }
+
+  function isHash(value: unknown): value is nodeCrypto.Hash {
+    return (
+      typeof value === 'object' &&
+      value !== null &&
+      'update' in value &&
+      'digest' in value
+    );
+  }
+
+  async function storeCapture(
+    request: W5CaptureRequest,
+  ): Promise<W5CaptureResult> {
+    if (!store.capture) throw new Error('The daemon-backed store captures');
+    return (await store.capture(request)).capture;
+  }
+
+  /** Serves the list request and classifies each file, as a list query does. */
+  async function serveList(): Promise<W5CaptureResult> {
+    await projection.refill(storeCapture);
+    const served = projection.serve(LIST);
+    if (served.status !== 'served')
+      throw new Error(`The list request was ${served.status}`);
+    for (const file of FILES) classifyW5FileProvenance(served.capture, file);
+    return served.capture;
+  }
+
+  /** A served retained list, then an own commit to another file. */
+  async function seedThenBumpVersion(): Promise<{
+    image: W5FileImage;
+    bytes: number;
+  }> {
+    await writeWorkspaceConfig('a', { ...CONFIG });
+    await writeWorkspaceWorktrees(
+      'a',
+      Array.from({ length: RETAINED_ROWS }, (_, ordinal) =>
+        retainedRow(ordinal),
+      ),
+    );
+    projection.installCapture(await storeCapture(LIST), {
+      ticket: projection.ticket(),
+    });
+    await serveList();
+    const image = projection.image(WORKTREES);
+    if (image?.state !== 'present')
+      throw new Error('The worktree list must be captured');
+    const bytes = Buffer.byteLength(image.base64, 'base64');
+    expect(bytes).toBeGreaterThan(300 * 1024);
+    await writeWorkspaceConfig('a', { ...CONFIG, alwaysShow: true });
+    expect(projection.state(MANIFEST)).toBe('verifying');
+    await projection.refill(storeCapture);
+    expect(projection.state(MANIFEST)).toBe('current');
+    expect(projection.image(WORKTREES)).toBe(image);
+    return { image, bytes };
+  }
+
+  /** Whole-list work done while `serve` runs, counted by call-through spies. */
+  async function listWorkDuring(
+    image: W5FileImage,
+    bytes: number,
+    serve: () => Promise<W5CaptureResult>,
+  ): Promise<{
+    served: W5CaptureResult;
+    work: { serialized: number; reencoded: number; hashed: number };
+  }> {
+    const prototype: unknown = Object.getPrototypeOf(
+      nodeCrypto.createHash('sha256'),
+    );
+    if (!isHash(prototype)) throw new Error('A hash has a Hash prototype');
+    const hashPrototype = prototype;
+    const stringify = jest.spyOn(JSON, 'stringify');
+    const toString = jest.spyOn(Buffer.prototype, 'toString');
+    const update = jest.spyOn(hashPrototype, 'update');
+    const holdsList = (value: unknown): boolean =>
+      value === image ||
+      (typeof value === 'object' &&
+        value !== null &&
+        'files' in value &&
+        Array.isArray(value.files) &&
+        value.files.includes(image));
+    try {
+      const served = await serve();
+      // Counted before the spies are restored: restoring clears their calls.
+      return {
+        served,
+        work: {
+          serialized: stringify.mock.calls.filter(([value]) => holdsList(value))
+            .length,
+          reencoded: toString.mock.calls.filter(([encoding], index) => {
+            const buffer: unknown = toString.mock.contexts[index];
+            return (
+              encoding === 'base64' &&
+              Buffer.isBuffer(buffer) &&
+              buffer.length === bytes
+            );
+          }).length,
+          hashed: update.mock.calls.filter(
+            ([data]) => Buffer.isBuffer(data) && data.length === bytes,
+          ).length,
+        },
+      };
+    } finally {
+      stringify.mockRestore();
+      toString.mockRestore();
+      update.mockRestore();
+    }
+  }
+
+  function expectServedAsFresh(
+    served: W5CaptureResult,
+    fresh: W5CaptureResult,
+  ): void {
+    for (const file of FILES)
+      expect(classifyW5FileProvenance(served, file)).toEqual(
+        classifyW5FileProvenance(fresh, file),
+      );
+    const worktree = {
+      kind: 'worktree',
+      workspaceId: 'a',
+      worktreeId: retainedRow(0).uuid,
+    } as const;
+    for (const resource of [WORKSPACE, worktree])
+      for (const completeness of ['complete', 'partial'] as const)
+        expect(
+          classifyW5RevisionEligibility(served, resource, completeness),
+        ).toEqual(classifyW5RevisionEligibility(fresh, resource, completeness));
+  }
+
+  test('serving it again neither serializes nor hashes the unchanged list', async () => {
+    const { image, bytes } = await seedThenBumpVersion();
+    const { served, work } = await listWorkDuring(image, bytes, serveList);
+    expect({ serialized: work.serialized, hashed: work.hashed }).toEqual({
+      serialized: 0,
+      hashed: 0,
+    });
+    expectServedAsFresh(served, await storeCapture(LIST));
+  });
+
+  test('serving it again does not re-encode the unchanged list', async () => {
+    const { image, bytes } = await seedThenBumpVersion();
+    const { served, work } = await listWorkDuring(image, bytes, serveList);
+    expect(work.reencoded).toBe(0);
+    expectServedAsFresh(served, await storeCapture(LIST));
+  });
+
+  /** A validated capture of the index and manifest, its admitted manifest
+   * image, and the base64 round trips a validation of a capture makes. */
+  async function admittedManifestSetup(): Promise<{
+    withManifest: (image: unknown) => unknown;
+    admitted: W5FileImage & { state: 'present' };
+    roundTrips: (capture: unknown) => number;
+  }> {
+    await writeWorkspaceConfig('a', { ...CONFIG });
+    const base = await storeCapture({
+      files: [{ kind: 'index' }, MANIFEST],
+      discoverWorkspaces: false,
+    });
+    const withManifest = (image: unknown): unknown => ({
+      ...base,
+      files: base.files.map((file) =>
+        file.kind === 'manifest' ? image : file,
+      ),
+    });
+    const baseManifest = base.files.find((file) => file.kind === 'manifest');
+    if (baseManifest?.state !== 'present')
+      throw new Error('The manifest must be captured');
+    const validated = validateW5RecordCaptureResult(
+      withManifest({ ...baseManifest }),
+    );
+    const admitted = validated.files.find((file) => file.kind === 'manifest');
+    if (admitted?.state !== 'present')
+      throw new Error('The manifest must be validated');
+    const bytes = Buffer.byteLength(admitted.base64, 'base64');
+    const roundTrips = (capture: unknown): number => {
+      const toString = jest.spyOn(Buffer.prototype, 'toString');
+      try {
+        validateW5RecordCaptureResult(capture);
+        return toString.mock.calls.filter(([encoding], index) => {
+          const buffer: unknown = toString.mock.contexts[index];
+          return (
+            encoding === 'base64' &&
+            Buffer.isBuffer(buffer) &&
+            buffer.length === bytes
+          );
+        }).length;
+      } finally {
+        toString.mockRestore();
+      }
+    };
+    return { withManifest, admitted, roundTrips };
+  }
+
+  test('only images the validator fully checked and froze skip the base64 round trip', async () => {
+    const { withManifest, admitted, roundTrips } =
+      await admittedManifestSetup();
+
+    expect(Object.isFrozen(admitted)).toBe(true);
+    expect(roundTrips(withManifest(admitted))).toBe(0);
+    // Look-alikes the validator never admitted get the full check.
+    expect(roundTrips(withManifest({ ...admitted }))).toBe(1);
+    expect(roundTrips(withManifest(Object.freeze({ ...admitted })))).toBe(1);
+    // A frozen image with a computed field is checked every time.
+    const computed = Object.freeze(
+      Object.defineProperty({ ...MANIFEST, state: 'present' }, 'base64', {
+        enumerable: true,
+        get: () => admitted.base64,
+      }),
+    );
+    expect(roundTrips(withManifest(computed))).toBe(1);
+    expect(roundTrips(withManifest(computed))).toBe(1);
+    // New objects with changed bytes are round-tripped: 'QR==' decodes as
+    // 'QQ==' does, and only the round trip refuses it.
+    for (const changed of [
+      { ...MANIFEST, state: 'present', base64: 'QR==' },
+      Object.freeze({ ...MANIFEST, state: 'present', base64: 'QR==' }),
+    ])
+      expect(() =>
+        validateW5RecordCaptureResult(withManifest(changed)),
+      ).toThrow('The W5 record port returned a bad capture.');
+  });
+
+  test('an admitted image refuses mutation, and its structured clone gets the full check', async () => {
+    const { withManifest, admitted, roundTrips } =
+      await admittedManifestSetup();
+    const bytes = admitted.base64;
+
+    expect(Reflect.set(admitted, 'base64', 'QR==')).toBe(false);
+    expect(() =>
+      Object.defineProperty(admitted, 'base64', { value: 'QR==' }),
+    ).toThrow(TypeError);
+    expect(admitted.base64).toBe(bytes);
+    expect(roundTrips(withManifest(admitted))).toBe(0);
+
+    // A clone is a new object the validator never checked, frozen or not.
+    expect(roundTrips(withManifest(structuredClone(admitted)))).toBe(1);
+    expect(
+      roundTrips(withManifest(Object.freeze(structuredClone(admitted)))),
+    ).toBe(1);
+  });
+
+  /** A capture of the index and manifest, and a way to put a frozen
+   * image whose bytes come from a getter on its prototype into it. */
+  async function inheritedFieldSetup(): Promise<{
+    base: W5CaptureResult;
+    baseManifest: W5FileImage & { state: 'present' };
+    inheriting: (read: () => string) => W5FileImage;
+    withManifest: (image: W5FileImage) => W5CaptureResult;
+  }> {
+    await writeWorkspaceConfig('a', { ...CONFIG });
+    const base = await storeCapture({
+      files: [{ kind: 'index' }, MANIFEST],
+      discoverWorkspaces: false,
+    });
+    const baseManifest = base.files.find((file) => file.kind === 'manifest');
+    if (baseManifest?.state !== 'present')
+      throw new Error('The manifest must be captured');
+    const isFileImage = (value: unknown): value is W5FileImage =>
+      typeof value === 'object' &&
+      value !== null &&
+      'kind' in value &&
+      'state' in value;
+    /** A frozen image whose bytes come from a getter on its prototype. */
+    const inheriting = (read: () => string): W5FileImage => {
+      const prototype = Object.freeze(
+        Object.defineProperty({}, 'base64', { enumerable: true, get: read }),
+      );
+      const image: unknown = Object.freeze(
+        Object.assign(Object.create(prototype), {
+          ...MANIFEST,
+          state: 'present',
+        }),
+      );
+      if (!isFileImage(image)) throw new Error('A file image');
+      return image;
+    };
+    const withManifest = (image: W5FileImage): W5CaptureResult => ({
+      ...base,
+      files: base.files.map((file) =>
+        file.kind === 'manifest' ? image : file,
+      ),
+    });
+
+    return { base, baseManifest, inheriting, withManifest };
+  }
+
+  test('an inherited field never lets an image skip the round trip', async () => {
+    const { baseManifest, inheriting, withManifest } =
+      await inheritedFieldSetup();
+    let validatorBytes = baseManifest.base64;
+    const validated = inheriting(() => validatorBytes);
+    validateW5RecordCaptureResult(withManifest(validated));
+    validatorBytes = 'QR==';
+    expect(() =>
+      validateW5RecordCaptureResult(withManifest(validated)),
+    ).toThrow('The W5 record port returned a bad capture.');
+  });
+
+  test('an inherited field never lets an image reuse its fingerprint', async () => {
+    const { base, baseManifest, inheriting, withManifest } =
+      await inheritedFieldSetup();
+    const changedBytes = Buffer.from('{"changed":true}').toString('base64');
+    let fingerprintBytes = baseManifest.base64;
+    const classified = inheriting(() => fingerprintBytes);
+    const before = classifyW5FileProvenance(withManifest(classified), MANIFEST);
+    expect(before).toEqual(classifyW5FileProvenance(base, MANIFEST));
+    fingerprintBytes = changedBytes;
+    const fresh = classifyW5FileProvenance(
+      withManifest({ ...MANIFEST, state: 'present', base64: changedBytes }),
+      MANIFEST,
+    );
+    expect(fresh).not.toEqual(before);
+    expect(
+      classifyW5FileProvenance(withManifest(classified), MANIFEST),
+    ).toEqual(fresh);
+  });
+
+  test('the encoded-size limit refuses at exactly the record-port bound, fresh or reassembled', async () => {
+    await writeWorkspaceConfig('a', { ...CONFIG });
+    const base = await storeCapture({
+      files: [{ kind: 'index' }, MANIFEST],
+      discoverWorkspaces: false,
+    });
+    const limit = CORE_WORKSPACE_RECORDS_LIMITS.resultBytes;
+    const sized = (padding: number, key: string): W5CaptureResult => ({
+      files: base.files.map(
+        (file): W5FileImage =>
+          file.kind === 'manifest'
+            ? {
+                ...MANIFEST,
+                state: 'present',
+                base64: Buffer.alloc(padding, 120).toString('base64'),
+              }
+            : { ...file },
+      ),
+      discovery: base.discovery,
+      log: { ...base.log, revisions: { ...base.log.revisions, [key]: 1 } },
+    });
+    const encoded = (value: W5CaptureResult): number =>
+      Buffer.byteLength(JSON.stringify(value));
+    let padding = Math.floor(((limit - encoded(sized(0, 'k'))) * 3) / 4);
+    while (encoded(sized(padding, 'k')) > limit) padding -= 3;
+    const key = 'k'.repeat(1 + limit - encoded(sized(padding, 'k')));
+    expect(encoded(sized(padding, key))).toBe(limit);
+    expect(encoded(sized(padding, `${key}k`))).toBe(limit + 1);
+
+    const refusal = (value: W5CaptureResult): unknown => {
+      try {
+        validateW5RecordCaptureResult(value);
+      } catch (error) {
+        return error;
+      }
+      return undefined;
+    };
+    expect(refusal(sized(padding, key))).toBeUndefined();
+    expect(isW5CaptureLimitRefusal(refusal(sized(padding, `${key}k`)))).toBe(
+      true,
+    );
+
+    // Reassembled from images already validated and frozen, as the cache
+    // serves them, the same bound holds to the byte.
+    const validated = validateW5RecordCaptureResult(sized(padding, key));
+    const reassembled = (revisionKey: string): W5CaptureResult => ({
+      files: validated.files,
+      discovery: validated.discovery,
+      log: {
+        ...validated.log,
+        revisions: { ...base.log.revisions, [revisionKey]: 1 },
+      },
+    });
+    expect(encoded(reassembled(key))).toBe(limit);
+    expect(refusal(reassembled(key))).toBeUndefined();
+    expect(isW5CaptureLimitRefusal(refusal(reassembled(`${key}k`)))).toBe(true);
+  });
 });
 
 const rename = (branchName: string): Promise<unknown> =>

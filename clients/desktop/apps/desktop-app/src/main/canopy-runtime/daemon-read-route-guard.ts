@@ -32,7 +32,10 @@ export type GitReadRouteOperation =
   | 'git.worktree.health.get'
   | 'git.executable.get'
   | 'git.status.get'
-  | 'git.diff.get';
+  | 'git.diff.get'
+  // CAN-6803: the Git facts window callers read.
+  | 'git.mergeBase.get'
+  | 'git.branch.publication.get';
 
 export type ReadRouteOperation =
   | FilesReadRouteOperation
@@ -135,6 +138,8 @@ export const READ_ROUTE_TABLE: Readonly<
     linux: CHANGED_FILES_QUALIFICATION_PENDING,
   },
   'git.diff.get': ELIGIBLE_EXCEPT_WINDOWS,
+  'git.mergeBase.get': ELIGIBLE_EXCEPT_WINDOWS,
+  'git.branch.publication.get': ELIGIBLE_EXCEPT_WINDOWS,
 };
 
 /** Non-platform blockers survive any platform qualification change. */
@@ -152,6 +157,8 @@ export const READ_ROUTE_PREREQUISITES: Readonly<
   'git.executable.get': EXECUTABLE_RETAINED,
   'git.status.get': CHANGED_FILES_PENDING,
   'git.diff.get': ELIGIBLE,
+  'git.mergeBase.get': ELIGIBLE,
+  'git.branch.publication.get': ELIGIBLE,
 };
 
 /**
@@ -176,6 +183,8 @@ export const READ_ROUTE_SCOPE_SHAPES: Readonly<
   'git.executable.get': 'repository',
   'git.status.get': 'repository',
   'git.diff.get': 'repository',
+  'git.mergeBase.get': 'repository',
+  'git.branch.publication.get': 'repository',
 };
 
 /** The trusted ids a plan carries, after alias resolution. */

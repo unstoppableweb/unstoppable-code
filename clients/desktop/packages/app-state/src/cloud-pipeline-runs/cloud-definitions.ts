@@ -6,7 +6,10 @@ import {
   type PipelineDefinitionListResult,
   type PipelineDefinitionSummary,
 } from '@canopy/protocol/canopy-core';
-import type { RemoteControlPipelineInputDefinition } from '@canopy/protocol/remote-control/shell';
+import {
+  isRemoteControlPipelineInputPicker,
+  type RemoteControlPipelineInputDefinition,
+} from '@canopy/protocol/remote-control/shell';
 import type { CoreCoworkInvoker } from '../core-cowork/invoker';
 import { requestCloud } from './request';
 
@@ -74,6 +77,8 @@ const InputDefinitionSchema = z.looseObject({
   min: z.number().optional(),
   max: z.number().optional(),
   'hint-hide-ui-option': z.boolean().optional(),
+  // Unknown here, so a picker this version doesn't know never hides the input.
+  'hint-picker': z.unknown().optional(),
 });
 
 const TriggerInputsSchema = z.looseObject({
@@ -147,6 +152,11 @@ export function cloudRunInputDefinitions(
         ...(input['hint-hide-ui-option'] === undefined
           ? {}
           : { 'hint-hide-ui-option': input['hint-hide-ui-option'] }),
+        // A picker fits only a string input; `json` is typed as text above.
+        ...((input.type === undefined || input.type === 'string') &&
+        isRemoteControlPipelineInputPicker(input['hint-picker'])
+          ? { 'hint-picker': input['hint-picker'] }
+          : {}),
       };
       return [[name, field]];
     }),

@@ -10,3 +10,8 @@ export * from './mcp-removal-handlers';
 export * from './collection-entry-handlers';
 export * from './materializations';
 export * from './worker-handlers';
+export {
+  isLegacyCodexChatPluginMarketplace,
+  marketplaceCatalogSource,
+  type GitHubRepositoryParser,
+} from './plugin-cache-sources';

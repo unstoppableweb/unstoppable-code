@@ -13,6 +13,11 @@ import {
 import { ipcTerminalClient } from './ipc-terminal-client';
 import { publishDirectTerminalOutputProgress } from './terminal-output-progress';
 import { createWindowTerminalRouter } from './window-terminal-router';
+import {
+  createPairedTerminalClient,
+  routePairedTerminals,
+} from './paired-terminal-client';
+import { bindPairedTerminalViews } from './paired-terminal-views';
 
 let windowRouter: TerminalClient | null = null;
 
@@ -40,13 +45,22 @@ export function DesktopTerminalRuntime(): null {
     // Daemon terminals main grants this window stream on its own connection
     // (CAN-8070); every other terminal keeps main's relay.
     const local = localTerminalClient();
+    // A paired computer's terminals go to it, by their qualified ids
+    // (CAN-7779); a rebind retires its reads.
     const bind = (): (() => void) => {
-      if (!cloudTerminals) return bindTerminalClient(local);
-      const cloud = createDesktopCloudTerminalClient(local);
-      const unbind = bindTerminalClient(cloud.client);
+      const cloud = cloudTerminals
+        ? createDesktopCloudTerminalClient(local)
+        : null;
+      const paired = createPairedTerminalClient();
+      const unbindViews = bindPairedTerminalViews(paired);
+      const unbind = bindTerminalClient(
+        routePairedTerminals(cloud?.client ?? local, paired),
+      );
       return (): void => {
         unbind();
-        cloud.dispose();
+        cloud?.dispose();
+        unbindViews();
+        paired.dispose();
       };
     };
     // Local terminals remain available while signed out, offline, or waiting

@@ -263,6 +263,7 @@ import {
   worktreeTabsResult as advisorWorktreeTabsResult,
 } from '@canopy/desktop-shared/lib/app-advisor-chat-reads';
 import {
+  PAIRED_TRACKED_PLAN_REFUSAL,
   TRACKED_PLAN_COMMENT_MAX_LIMIT,
   TRACKED_PLAN_CONTENT_MAX_CHARS,
   TRACKED_PLAN_LIST_MAX_LIMIT,
@@ -404,6 +405,7 @@ import {
   type PipelineTriggerType,
   type SharedPipelineSummary,
 } from '@canopy/execution-engine/types/pipeline';
+import { renderedInputPicker } from '@canopy/execution-engine/pipelines/input-pickers';
 import { advisorJobJson } from './advisorPipelineJson';
 import type {
   MergePrBlockedReason,
@@ -473,6 +475,7 @@ import {
   openPlanDiagramPanel,
   openPlanPanel,
 } from '@/lib/panels/plan-panel-open';
+import { pairedTaskBlocksCommand } from '@/lib/panels/paired-computer-support';
 import {
   openSubagentsPanel,
   type SubagentPanelIntent,
@@ -892,6 +895,8 @@ interface PipelineInputSummary {
   options: AppAdvisorJson;
   min: AppAdvisorJson;
   max: AppAdvisorJson;
+  // Plus `picker` when the Run form shows one (`hint-picker`, declared or
+  // inferred; only `project` renders today), carried by the index signature.
 }
 
 interface PipelineListRow {
@@ -1155,6 +1160,9 @@ function pipelineInputDetails(
     options: input.options ?? null,
     min: input.min ?? null,
     max: input.max ?? null,
+    ...(renderedInputPicker(input)
+      ? { picker: renderedInputPicker(input) }
+      : {}),
   }));
 }
 
@@ -14530,6 +14538,18 @@ async function routeAction(
       if (terminalOpenLockError) {
         return { ok: false, error: terminalOpenLockError };
       }
+      // A task on another computer opens no terminal until its panel does
+      // (CAN-7779), as the open-terminal command.
+      if (pairedTaskBlocksCommand('open-terminal', action.projectId)) {
+        return {
+          ok: false,
+          error: {
+            code: 'surface_unavailable',
+            message:
+              "This task is on another computer, and its terminals aren't available here yet.",
+          },
+        };
+      }
       useChatStore
         .getState()
         .selectWorktree(action.projectId, action.worktreeId);
@@ -15560,9 +15580,13 @@ async function routeAction(
         },
       };
     case 'tracked-plan.import':
-      return importTrackedPlanResult(action);
     case 'tracked-plan.open_explore':
-      return openTrackedPlanPanelResult(action);
+      // A paired task's plans are read-only here, from that computer.
+      if (isPairedComputerId(action.projectId))
+        return { ok: false, error: PAIRED_TRACKED_PLAN_REFUSAL };
+      return action.type === 'tracked-plan.import'
+        ? importTrackedPlanResult(action)
+        : openTrackedPlanPanelResult(action);
     case 'worktree-chat.update_plugin_selection':
     case 'worktree-chat.set_plugin_selections':
     case 'standalone-chat.update_plugin_selection':

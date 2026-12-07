@@ -20,6 +20,7 @@ import { createDesktopSkillCatalogHost } from './core-skill-catalog-host';
 import { createDesktopMcpRemovalHost } from './core-mcp-removal-host';
 import { createDesktopCollectionEntryHost } from './core-collection-entry-host';
 import type { DesktopDomainAdapter } from './desktop-runtime';
+import { withDaemonCatalogSourceList } from '../lib/daemon-catalog-source-route';
 
 /** `core.catalog.*` on the desktop dispatcher (CAN-4123) over Electron main's stores. */
 export function createCoreCatalogAdapter(options: {
@@ -65,8 +66,12 @@ export function createCoreCatalogAdapter(options: {
         handlers.queries['core.catalog.snapshot.get'](params, context),
       'core.catalog.selection.get': (params, context) =>
         handlers.queries['core.catalog.selection.get'](params, context),
-      'core.catalog.source.list': (params, context) =>
-        handlers.queries['core.catalog.source.list'](params, context),
+      // CAN-9057: the production host's source list is read on the daemon where selected.
+      'core.catalog.source.list': options.host
+        ? handlers.queries['core.catalog.source.list']
+        : withDaemonCatalogSourceList(
+            handlers.queries['core.catalog.source.list'],
+          ),
       'core.catalog.skill.list': (params, context) =>
         skillHandlers.queries['core.catalog.skill.list'](params, context),
       'core.catalog.skill.read': (params, context) =>

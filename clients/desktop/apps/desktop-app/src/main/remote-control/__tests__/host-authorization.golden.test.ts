@@ -5,7 +5,36 @@
  * relay does. A break here lets a controller act beyond its profile, pair
  * without consent, or outlive a revocation.
  */
+import {
+  WorkflowWebhookAuthority,
+  WorkflowWebhookStore,
+  workflowWebhookDefinitionRevision,
+  workflowWebhookExecutionId,
+  type WorkflowWebhookExecutionSnapshot,
+  type WorkflowWebhookHostPorts,
+  type WorkflowWebhookHostStart,
+} from '@canopy/core-runtime/node/pipeline/workflow-webhooks';
+import type { Pipeline } from '@canopy/pipeline-interop/document';
+import type {
+  WorkflowWebhookBindingConfig,
+  WorkflowWebhookStartRequest,
+} from '@canopy/protocol/workflow-webhooks';
 import { isMirrored } from '../host/main-window-pushes';
+import type { MessagingChannelId } from '@canopy/protocol/messaging-channels';
+import {
+  MESSAGING_DESKTOP_SETUP_PATH,
+  MESSAGING_DESKTOP_SETUP_PREPARE_PATH,
+} from '@canopy/protocol/messaging-channels/desktop-setup';
+import { SLACK_DESKTOP_CONNECT_PATH } from '@canopy/protocol/slack-link';
+import { CanopyCloudClientError } from '../../canopy-cloud/client';
+import {
+  connectSlackThisComputer,
+  type SlackConnectDeps,
+} from '../slack-connect';
+import {
+  prepareThisComputerForChannel,
+  type ThisComputerSetupDeps,
+} from '../this-computer-setup';
 import { scrubHostPaths } from '../host/browser-host-paths';
 import type { RemoteControlTelemetryEvent } from '@canopy/desktop-instrumentation/pairing';
 import { sign } from 'node:crypto';
@@ -20,6 +49,11 @@ import {
 } from 'node:fs/promises';
 import os, { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
+import type { AgentDelegationTranscriptItem } from '@canopy/protocol/delegation';
+import type { ChatCoreMutation } from '@canopy/desktop-shared/types';
+import { FileDelegationStorage } from '@canopy/desktop-shared/node/delegation/storage';
+import { ChatStateV2Backend } from '../../services/chat-state-v2-backend';
+import { createV2Scope } from '../../__tests__/helpers/chat-delta-journal-harness';
 import type {
   DeviceKind,
   DeviceRelayDeviceInfo,
@@ -145,6 +179,9 @@ import type { PreloadIpcRenderer } from '../../../preload/ipc-router';
 import type { HostBridge } from '../host/bridge-window';
 import { pairingProofFor } from '../host/controller-profile';
 import { setVoiceCallServed } from '../../voice-call/gate';
+import type { WebContents } from 'electron';
+import { ownerFor } from '../../ipc/voice-call';
+import { interceptWebContentsSends } from '../../lib/web-contents-send';
 import {
   APP_ADVISOR_PROJECT_ID,
   STANDALONE_CHAT_PROJECT_ID,
@@ -369,6 +406,7 @@ interface FakeBridgeLog {
   commitGuards: Array<() => boolean>;
   /** Whether each bridge serves a one-window session (CAN-7854). */
   oneWindowFlags: boolean[];
+  fullControlFlags: boolean[];
   emitPush: (channel: string, args: unknown[]) => void;
   /** The edit hold owner each bridge was made with, in order (CAN-8548). */
   holdOwners: string[];
@@ -396,6 +434,8 @@ interface HostedChatLog {
   slackTabs: string[];
   /** Turn status reads a Slack session made. */
   slackStatusReads: unknown[];
+  /** Workflow webhook binding calls a `webhook-workflow` session made. */
+  workflowWebhookCalls: Array<{ channel: string; request: unknown }>;
 }
 
 /** A settings store whose writes can be failed or held. */
@@ -559,6 +599,7 @@ async function createHost(hub: Hub, options: HostOptions = {}): Promise<Host> {
     created: [],
     commitGuards: [],
     oneWindowFlags: [],
+    fullControlFlags: [],
     emitPush: (channel, args): void => {
       for (const listener of Array.from(pushListeners)) listener(channel, args);
     },
@@ -643,6 +684,7 @@ async function createHost(hub: Hub, options: HostOptions = {}): Promise<Host> {
     slackEntries: [],
     slackTabs: [],
     slackStatusReads: [],
+    workflowWebhookCalls: [],
   };
   const slackEntry = (): string => {
     if (hostedChat.slackEntries.length === 0)
@@ -767,6 +809,10 @@ async function createHost(hub: Hub, options: HostOptions = {}): Promise<Host> {
       ? {}
       : { expectedPairingMs: options.expectedPairingMs }),
     ...(options.hostedChat === false ? {} : { dispatchHostedChatCommand }),
+    serveWorkflowWebhookCall: (channel, request): Promise<unknown> => {
+      hostedChat.workflowWebhookCalls.push({ channel, request });
+      return Promise.resolve({ served: channel });
+    },
     hostedOrchestratorReads: {
       readsChat: (entryId, chatId): Promise<boolean> =>
         Promise.resolve(
@@ -806,10 +852,12 @@ async function createHost(hub: Hub, options: HostOptions = {}): Promise<Host> {
       oneWindow: boolean,
       _readsSendRefusal: boolean,
       holdOwner: string,
+      fullControl: boolean,
     ): Promise<HostBridge> => {
       bridge.created.push({ controllerDeviceId, exact });
       bridge.commitGuards.push(isAuthorized);
       bridge.oneWindowFlags.push(oneWindow);
+      bridge.fullControlFlags.push(fullControl);
       bridge.holdOwners.push(holdOwner);
       const closedListeners = new Set<() => void>();
       let closed = false;
@@ -1146,7 +1194,7 @@ function delegate(
   root: DeviceKeyPair,
   sessionKey: string,
   expiresAt: number,
-  firstPartyClient?: 'slack',
+  firstPartyClient?: 'slack' | 'webhook' | 'webhook-workflow',
 ): HostedDelegation {
   return {
     rootPublicKey: root.publicKey,
@@ -1255,6 +1303,8 @@ describe('controller profiles', () => {
       pairRevoke: true,
       bots: true,
       botsArchive: true,
+      // An import's origin chat and already-tracked mode (CAN-9225).
+      planImportInstruction: true,
     });
     expect(await invokeCode(rpc, NOT_A_MOBILE_CHANNEL)).toBe('ok');
     expect(await invokeCode(rpc, 'no-such:channel')).toBe(
@@ -1269,6 +1319,44 @@ describe('controller profiles', () => {
       ]),
     ).toBe('remote_channel_unavailable');
     expect(host.bridge.invokes).toHaveLength(bridged);
+  });
+
+  // A paired spawn carries when its controller stops waiting (CAN-9276).
+  // One that arrives past it, or stamped on a session clock this computer
+  // has since left, is refused before any handler runs.
+  it('refuses a call that expired in transit or on an earlier session clock before any handler runs (CAN-9276)', async () => {
+    const hub = new Hub();
+    const desktop = addController(hub, 'desktop');
+    const host = await createHost(hub, {
+      settings: { pairedControllers: [pinned(desktop)] },
+    });
+    const { rpc } = await control(host, desktop);
+    await hello(rpc);
+    const call = async (expiry?: unknown): Promise<string> => {
+      try {
+        await rpc.request(REMOTE_METHODS.invoke, {
+          channel: NOT_A_MOBILE_CHANNEL,
+          args: [],
+          ...(expiry !== undefined && { expiry }),
+        });
+        return 'ok';
+      } catch (error) {
+        return error instanceof RpcRemoteError
+          ? (error.code ?? error.message)
+          : 'failed';
+      }
+    };
+    const bridged = host.bridge.invokes.length;
+    expect(await call({ generation: 1, at: 0 })).toBe('timeout');
+    expect(await call({ generation: 2, at: Number.MAX_SAFE_INTEGER })).toBe(
+      'timeout',
+    );
+    expect(host.bridge.invokes).toHaveLength(bridged);
+    // A live one runs; a call from a controller that sends none runs as
+    // before.
+    expect(await call({ generation: 1, at: 1_000_000 })).toBe('ok');
+    expect(await call()).toBe('ok');
+    expect(host.bridge.invokes).toHaveLength(bridged + 2);
   });
 
   it("keeps this computer's inventory sync switch out of every controller's reach (CAN-5986)", async () => {
@@ -1466,6 +1554,10 @@ describe('controller profiles', () => {
     for (const channel of [
       IPC_CHANNELS.fileSaveContent,
       IPC_CHANNELS.fileTreeMutate,
+      // A phone opens no terminal on this computer (CAN-7779).
+      IPC_CHANNELS.terminalTaskSpawn,
+      IPC_CHANNELS.terminalTaskWrite,
+      IPC_CHANNELS.terminalTaskReadOutput,
     ]) {
       expect(await invokeCode(rpc, channel)).toBe('remote_channel_unavailable');
     }
@@ -1502,12 +1594,14 @@ describe('controller profiles', () => {
     const phone = addController(hub, 'mobile');
     const browser = addController(hub, 'browser');
     const posing = addController(hub, 'desktop');
+    const legacy = addController(hub, 'desktop');
     const host = await createHost(hub, {
       settings: {
         pairedControllers: [
           pinned(phone),
           pinned(browser, 'mobile'),
           pinned(posing, 'mobile'),
+          pinned(legacy),
         ],
       },
     });
@@ -1527,7 +1621,22 @@ describe('controller profiles', () => {
     hub.authenticatesKind = false;
     await expect(control(host, phone)).rejects.toThrow();
     const pins = (await host.readSettings()).pairedControllers;
-    expect(pins.map((pin) => pin.kind)).toEqual(['mobile', 'mobile', 'mobile']);
+    // The legacy pin names no kind: it is the desktop profile by default.
+    expect(pins.map((pin) => pin.kind)).toEqual([
+      'mobile',
+      'mobile',
+      'mobile',
+      undefined,
+    ]);
+    // A legacy desktop it can't authenticate still connects, but its bridge
+    // isn't full control, so its sends carry only the system instructions
+    // this computer stored (CAN-9188).
+    const unproven = await control(host, legacy);
+    await hello(unproven.rpc);
+    expect(await invokeCode(unproven.rpc, IPC_CHANNELS.chatGetState)).toBe(
+      'ok',
+    );
+    expect(host.bridge.fullControlFlags).toEqual([false]);
   });
 
   it('holds browser controllers to their list and honors a minimum version only for restricted kinds', async () => {
@@ -1576,6 +1685,67 @@ describe('controller profiles', () => {
     expect(host.bridge.invokes).toEqual([]);
   });
 
+  it('refuses a browser chat command that writes pending system instructions (CAN-9213)', async () => {
+    const hub = new Hub();
+    const browser = addController(hub, 'browser');
+    const host = await createHost(hub, {
+      settings: { pairedControllers: [pinned(browser, 'browser')] },
+    });
+    const { rpc } = await control(host, browser);
+    await hello(rpc, {
+      version: VERSION,
+      controller: { kind: 'browser', minVersion: 1 },
+    });
+    const commandOf = (command: Record<string, unknown>): unknown[] => [
+      {
+        schemaVersion: 1,
+        commandId: 'browser-command',
+        projectId: 'proj',
+        worktreeId: 'wt',
+        command,
+      },
+    ];
+    const injected = [{ id: 'stored', text: 'Injected by the browser' }];
+    // Neither a settings patch nor a new tab's seed may carry them: another
+    // device's send delivers only the ones this computer stored (CAN-9188).
+    expect(
+      await invokeCodeWith(
+        rpc,
+        IPC_CHANNELS.chatCommand,
+        commandOf({
+          type: 'chat.patch_tab_settings',
+          tabId: 'chat',
+          patch: { pendingSystemInstructions: injected },
+        }),
+      ),
+    ).toBe('remote_arguments_refused');
+    expect(
+      await invokeCodeWith(
+        rpc,
+        IPC_CHANNELS.chatCommand,
+        commandOf({
+          type: 'chat.create_tab',
+          tabId: 'new-chat',
+          seedTab: { id: 'new-chat', pendingSystemInstructions: injected },
+        }),
+      ),
+    ).toBe('remote_arguments_refused');
+    expect(host.bridge.invokes).toEqual([]);
+    // Any other patch still reaches this computer.
+    expect(
+      await invokeCodeWith(
+        rpc,
+        IPC_CHANNELS.chatCommand,
+        commandOf({
+          type: 'chat.patch_tab_settings',
+          tabId: 'chat',
+          patch: { planMode: false },
+        }),
+      ),
+    ).toBe('ok');
+    expect(host.bridge.invokes).toEqual([IPC_CHANNELS.chatCommand]);
+  });
+
   it('serves the web controller from a host at its floor and refuses one below it', async () => {
     // The web deploys ahead of desktops: a host on an older protocol, down to
     // the web's floor, must stay controllable from the web.
@@ -1604,6 +1774,15 @@ describe('controller profiles', () => {
       assertHostSupportsController(atFloor.answer, web, { pairingProof: true }),
     ).not.toThrow();
     expect(await invokeCode(atFloor.rpc, MOBILE_CHANNEL)).toBe('ok');
+    // Nor does a browser open a terminal here (CAN-7779).
+    for (const channel of [
+      IPC_CHANNELS.terminalTaskSpawn,
+      IPC_CHANNELS.terminalTaskWrite,
+      IPC_CHANNELS.terminalTaskReadOutput,
+    ])
+      expect(await invokeCode(atFloor.rpc, channel)).toBe(
+        'remote_channel_unavailable',
+      );
     expect(atFloor.host.bridge.invokes).toEqual([MOBILE_CHANNEL]);
     // Below the floor the host serves nothing and the web names the update.
     const below = await helloFrom(WEB_CONTROLLER_MIN_PROTOCOL_VERSION - 1);
@@ -1854,6 +2033,9 @@ describe('one-window desktop controllers (CAN-7758)', () => {
       // Its bridge is marked one-window, so its exact Stop ends only the
       // running turn on this computer (CAN-7854).
       expect(host.bridge.oneWindowFlags).toEqual([true]);
+      // It isn't full control, so its sends carry only the system
+      // instructions this computer stored (CAN-9188).
+      expect(host.bridge.fullControlFlags).toEqual([false]);
       // Sends and pushes follow the same list.
       rpc.notify(REMOTE_EVENTS.ipcSend, {
         channel: 'terminal:write',
@@ -2075,6 +2257,7 @@ describe('one-window desktop controllers (CAN-7758)', () => {
       'chat.create_tab',
       'chat.dismiss_attention',
       'chat.edit_queued_message',
+      'chat.force_queued_message',
       'chat.input_delivery_action',
       'chat.mark_read',
       'chat.mark_unread',
@@ -2912,13 +3095,37 @@ describe('one-window desktop controllers (CAN-7758)', () => {
       expect(
         oneWindowInvocationAllowed('chat:command', queueEdit(command), all),
       ).toBe(false);
-    // Run now and cancel are their queue channels, not chat commands.
+    // A queued row's Run now, under `queueRunNow` only (CAN-9145): by the
+    // entry id, at the revision seen, and never releasing a hold.
+    const withoutRunNow = new Set(
+      ONE_WINDOW_CAPABILITIES.filter((c) => c !== 'queueRunNow'),
+    );
     for (const command of [
-      {
-        type: 'chat.force_queued_message',
-        chatId: 'chat-1',
-        queuedMessageId: 'entry-1',
-      },
+      { type: 'chat.force_queued_message' },
+      { type: 'chat.force_queued_message', queuedMessageRevision: 2 },
+    ]) {
+      expect(
+        oneWindowInvocationAllowed('chat:command', queueEdit(command), all),
+      ).toBe(true);
+      expect(
+        oneWindowInvocationAllowed(
+          'chat:command',
+          queueEdit(command),
+          withoutRunNow,
+        ),
+      ).toBe(false);
+    }
+    for (const command of [
+      { type: 'chat.force_queued_message', queuedMessageRevision: 0 },
+      { type: 'chat.force_queued_message', releaseHold: true },
+      { type: 'chat.force_queued_message', entryRevision: 2 },
+      { type: 'chat.force_queued_message', text: 'Edited' },
+    ])
+      expect(
+        oneWindowInvocationAllowed('chat:command', queueEdit(command), all),
+      ).toBe(false);
+    // Cancel is its queue channel, not a chat command.
+    for (const command of [
       {
         type: 'chat.cancel_queued_message',
         chatId: 'chat-1',
@@ -3290,6 +3497,127 @@ describe('one-window desktop controllers (CAN-7758)', () => {
     });
   });
 
+  it("replays a paired task's terminal calls only in their reviewed shapes, and keeps classic terminals, terminal pushes and scripts off (CAN-7779)", async () => {
+    const { host, desktop, rpc, answer } = await oneWindowSession({});
+    expect(answer.features?.oneWindow?.capabilities).toContain('terminal');
+    const task = { projectId: 'shop', worktreeId: 'release' };
+    const terminalId = '4c755ae3-767a-4750-b392-e4461340780d';
+    const target = { ...task, terminalId };
+    const spawn = { ...task, cols: 80, rows: 24 };
+    // Outside their shapes, and the channels that stay off.
+    for (const [channel, args] of [
+      [IPC_CHANNELS.terminalTaskSpawn, [{ ...spawn, initialCommand: 'id' }]],
+      [
+        IPC_CHANNELS.terminalTaskSpawn,
+        [{ ...spawn, managedCommand: { executable: '/bin/sh', args: [] } }],
+      ],
+      [
+        IPC_CHANNELS.terminalTaskSpawn,
+        [{ ...spawn, projectId: 'app-advisor' }],
+      ],
+      [
+        IPC_CHANNELS.terminalTaskSpawn,
+        [{ ...spawn, projectId: 'computer-Mb8kQz3Vh2xN0pRt5LwY7a:shop' }],
+      ],
+      [IPC_CHANNELS.terminalTaskSpawn, [{ ...spawn, cols: 0 }]],
+      [IPC_CHANNELS.terminalTaskReadOutput, [{ ...target, fromSeq: -1 }]],
+      [IPC_CHANNELS.terminalTaskKill, [{ ...target, terminalId: '../x' }]],
+      [IPC_CHANNELS.terminalTaskList, [task, task]],
+      [IPC_CHANNELS.terminalSpawn, [spawn]],
+      [IPC_CHANNELS.terminalWrite, [{ terminalId, data: 'id' }]],
+      [IPC_CHANNELS.terminalAttach, [{ terminalId }]],
+      [IPC_CHANNELS.terminalList, []],
+      [IPC_CHANNELS.terminalOutput, [target]],
+      [IPC_CHANNELS.scriptRun, [{ ...task, scriptKey: 'dev' }]],
+      [IPC_CHANNELS.scriptReadRunLog, [{ ...task, scriptKey: 'dev' }]],
+    ] as const)
+      expect([channel, await invokeCodeWith(rpc, channel, [...args])]).toEqual([
+        channel,
+        'remote_channel_unavailable',
+      ]);
+    expect(host.bridge.invokes).toEqual([]);
+    // A send of a call would get no reply, so it is dropped.
+    rpc.notify(REMOTE_EVENTS.ipcSend, {
+      channel: IPC_CHANNELS.terminalTaskWrite,
+      args: [{ ...target, data: 'id' }],
+    });
+    // In shape, each reaches the host with exactly its arguments.
+    const allowed = [
+      [IPC_CHANNELS.terminalTaskSpawn, { ...spawn, terminalProfileId: 'zsh' }],
+      [IPC_CHANNELS.terminalTaskList, task],
+      [IPC_CHANNELS.terminalTaskWrite, { ...target, data: 'ls\r' }],
+      [IPC_CHANNELS.terminalTaskResize, { ...target, cols: 100, rows: 30 }],
+      [IPC_CHANNELS.terminalTaskReadOutput, { ...target, fromSeq: 0 }],
+      [IPC_CHANNELS.terminalTaskKill, target],
+    ] as const;
+    for (const [channel, request] of allowed)
+      expect(await invokeCodeWith(rpc, channel, [request])).toBe('ok');
+    // No terminal push reaches a one-window controller.
+    for (const channel of [
+      IPC_CHANNELS.terminalOutput,
+      IPC_CHANNELS.terminalSpawned,
+      IPC_CHANNELS.terminalExit,
+    ])
+      host.bridge.emitPush(channel, [target]);
+    await settle(20);
+    expect(host.bridge.posts).toEqual([]);
+    expect(host.bridge.invokes).toEqual(allowed.map(([channel]) => channel));
+    expect(host.bridge.invokeArgs).toEqual(
+      allowed.map(([, request]) => [request]),
+    );
+    expect(desktop.pushes).toEqual([]);
+  });
+
+  it("replays a paired task's Summary Refresh, a write, only as an invoke for its own ids, and never to a phone (CAN-8903)", async () => {
+    const { host, rpc, answer } = await oneWindowSession({});
+    expect(answer.features?.oneWindow?.capabilities).toContain(
+      'summaryRefresh',
+    );
+    const task = { projectId: 'shop', worktreeId: 'release' };
+    // Outside its shape: another computer's ids, a synthetic workspace, a
+    // Bot's home, an extra field, a second argument.
+    for (const args of [
+      [{ ...task, projectId: 'computer-Mb8kQz3Vh2xN0pRt5LwY7a:shop' }],
+      [{ ...task, projectId: 'shared-container-viewer' }],
+      [{ ...task, projectId: 'app-advisor' }],
+      [{ ...task, mode: 'full' }],
+      [task, task],
+    ])
+      expect(
+        await invokeCodeWith(rpc, IPC_CHANNELS.worktreeSummaryRefresh, args),
+      ).toBe('remote_channel_unavailable');
+    // A write is an invoke: sent with no reply, it's dropped.
+    rpc.notify(REMOTE_EVENTS.ipcSend, {
+      channel: IPC_CHANNELS.worktreeSummaryRefresh,
+      args: [task],
+    });
+    await settle(20);
+    expect(host.bridge.posts).toEqual([]);
+    expect(host.bridge.invokes).toEqual([]);
+    // In shape, it reaches that computer once with exactly its arguments,
+    // where the handler holds it to the pairing.
+    expect(
+      await invokeCodeWith(rpc, IPC_CHANNELS.worktreeSummaryRefresh, [task]),
+    ).toBe('ok');
+    expect(host.bridge.invokes).toEqual([IPC_CHANNELS.worktreeSummaryRefresh]);
+    expect(host.bridge.invokeArgs).toEqual([[task]]);
+
+    // A phone's pairing doesn't reach it.
+    const hub = new Hub();
+    const phone = addController(hub, 'mobile');
+    const phoneHost = await createHost(hub, {
+      settings: { pairedControllers: [pinned(phone, 'mobile')] },
+    });
+    const { rpc: phoneRpc } = await control(phoneHost, phone);
+    await hello(phoneRpc);
+    expect(
+      await invokeCodeWith(phoneRpc, IPC_CHANNELS.worktreeSummaryRefresh, [
+        task,
+      ]),
+    ).toBe('remote_channel_unavailable');
+    expect(phoneHost.bridge.invokes).toEqual([]);
+  });
+
   it("replays a paired task's summary, plans and live background work only for its own ids, and forwards their pushes (CAN-7777)", async () => {
     const { host, desktop, rpc, answer } = await oneWindowSession({});
     expect(answer.features?.oneWindow?.capabilities).toContain('activityReads');
@@ -3314,7 +3642,6 @@ describe('one-window desktop controllers (CAN-7758)', () => {
       [IPC_CHANNELS.worktreeSummaryLoad, [task, task]],
       [IPC_CHANNELS.worktreeSummaryUpdated, [task]],
       [IPC_CHANNELS.activityLiveBgTasksChanged, [task]],
-      [IPC_CHANNELS.worktreeSummaryRefresh, [task]],
       [
         IPC_CHANNELS.activityStopBgProcess,
         [{ ...task, chatId: 'chat-1', taskId: 'bg-1' }],
@@ -3560,6 +3887,17 @@ describe('one-window desktop controllers (CAN-7758)', () => {
       ...ONE_WINDOW_CAPABILITY_CHANNELS.changes,
       // And its pull request (CAN-7778).
       ...ONE_WINDOW_CAPABILITY_CHANNELS.pullRequestReads,
+      // And a paired task's own shells (CAN-7779).
+      ...ONE_WINDOW_CAPABILITY_CHANNELS.terminal,
+      // Read only, but only where a host announces it: a paired chat's
+      // workflow run (CAN-8572).
+      ...ONE_WINDOW_CAPABILITY_CHANNELS.workflowRuns,
+      // And, where announced, a workflow agent's transcript (CAN-9219).
+      ...ONE_WINDOW_CAPABILITY_CHANNELS.workflowAgentTranscripts,
+      // And, where announced, a delegated agent's transcript (CAN-9185).
+      ...ONE_WINDOW_CAPABILITY_CHANNELS.delegationReads,
+      // A paired task's Summary Refresh, a write (CAN-8903).
+      ...ONE_WINDOW_CAPABILITY_CHANNELS.summaryRefresh,
     ];
     expect(readOnly).toEqual(
       new Set(
@@ -4062,6 +4400,46 @@ describe("the main window's per-computer API (CAN-7761)", () => {
     await until(async () => (await connectedControllers(host)) === 0);
   });
 
+  it('refuses a call that waited for its connection while another account signed in, before Remote Control read the change (CAN-9439)', async () => {
+    const account: { current: string | null } = {
+      current: `account:${ACCOUNT_USER_ID}`,
+    };
+    const { api, hosts } = await pairedDesktop({ account });
+    const { host, deviceId } = hosts[0] ?? fail('no host');
+    const window = new Window(4);
+    await api.hold(window, deviceId);
+    // Made while the connection opens; another account signs in before
+    // Remote Control has read the change and stopped its relay.
+    const call = api.invoke(window, deviceId, LIST_CHANNEL, [READ]);
+    api.send(window, deviceId, LIST_CHANNEL, [READ]);
+    account.current = 'account:someone-else';
+    await expect(call).rejects.toThrow(
+      'The connection to that computer was closed.',
+    );
+    await settle(20);
+    expect(host.bridge.invokes).toEqual([]);
+    expect(host.bridge.posts).toEqual([]);
+  });
+
+  it('refuses a terminal change made while the session is not open, never carrying it to the next one (CAN-9439)', async () => {
+    const { api, hosts } = await pairedDesktop();
+    const { host, deviceId } = hosts[0] ?? fail('no host');
+    const window = new Window(5);
+    await api.hold(window, deviceId);
+    const write = {
+      projectId: 'shop',
+      worktreeId: 'release',
+      terminalId: '4c755ae3-767a-4750-b392-e4461340780d',
+      data: 'ls\r',
+    };
+    await expect(
+      api.invoke(window, deviceId, IPC_CHANNELS.terminalTaskWrite, [write]),
+    ).rejects.toThrow('The connection to that computer is resuming.');
+    await until(() => api.state(window, deviceId).status === 'connected');
+    await settle(20);
+    expect(host.bridge.invokes).not.toContain(IPC_CHANNELS.terminalTaskWrite);
+  });
+
   it("delivers each computer's updates only to windows holding it, split per computer in the preload", async () => {
     const { api, hosts } = await pairedDesktop({ hosts: [VERSION, VERSION] });
     const [studio, laptop] = hosts;
@@ -4452,6 +4830,51 @@ describe('browser controller channels', () => {
     expect(await invokeCodeWith(rpc, channel, [chat])).toBe('ok');
     expect(await invokeCodeWith(rpc, channel, [task])).toBe('ok');
     expect(host.bridge.invokeArgs).toEqual([[chat], [task]]);
+  });
+
+  it("advertises a chat's workflow run read to a paired browser, by the chat's ids and a run id only (CAN-9286)", async () => {
+    const hub = new Hub();
+    const browser = addController(hub, 'browser');
+    const host = await createHost(hub, {
+      settings: { pairedControllers: [pinned(browser, 'browser')] },
+    });
+    const { rpc } = await control(host, browser);
+    const answer = await hello(rpc, {
+      version: VERSION,
+      controller: { kind: 'browser', minVersion: REMOTE_PROTOCOL_VERSION },
+    });
+    expect(answer.features).toMatchObject({ chatWorkflowRuns: true });
+    const channel = IPC_CHANNELS.activityReadChatWorkflowRun;
+    expect(MOBILE_CONTROLLER_CHANNELS).not.toContain(channel);
+    expect(HOSTED_CONTROLLER_CHANNELS).not.toContain(channel);
+
+    const read = {
+      projectId: 'project-one',
+      worktreeId: 'worktree-one',
+      chatId: 'chat-one',
+      runId: 'wf_abc123',
+    };
+    // No path, and nothing beyond the ids: the computer finds the run in
+    // the chat's own launch receipt.
+    for (const refused of [
+      [{ ...read, transcriptDir: '/Users/me/.canopy/workflows/wf_abc123' }],
+      [{ ...read, runId: '../wf_abc123' }],
+      [{ ...read, runId: 'run-1' }],
+      [{ ...read, chatId: '../chat' }],
+      [
+        {
+          projectId: 'project-one',
+          worktreeId: 'worktree-one',
+          runId: 'wf_abc123',
+        },
+      ],
+      [read, read],
+    ])
+      expect(await invokeCodeWith(rpc, channel, refused)).toBe(
+        ARGUMENTS_REFUSED_CODE,
+      );
+    expect(await invokeCodeWith(rpc, channel, [read])).toBe('ok');
+    expect(host.bridge.invokeArgs).toEqual([[read]]);
   });
 
   it('serves script review to browsers only, and never the found push or a terminal', async () => {
@@ -5089,10 +5512,10 @@ describe('browser controller channels', () => {
     expect(host.bridge.invokes).toEqual([channel, ...archiveChannels, channel]);
   });
 
-  it('announces voice calls and serves their channels to phones only (CAN-8312)', async () => {
-    // A phone is the call's microphone and speaker; no other controller kind
-    // may signal a call or hear its events, and a host that does not serve
-    // calls announces nothing, so the phone offers none.
+  it('announces voice calls and serves their channels to phones and browsers only (CAN-8312, CAN-8620)', async () => {
+    // A phone or web Remote Control is the call's microphone and speaker; no
+    // other controller kind may signal a call or hear its events, and a host
+    // that does not serve calls announces nothing, so neither offers one.
     const channels = [
       IPC_CHANNELS.voiceCallSignal,
       IPC_CHANNELS.voiceCallEvent,
@@ -5100,7 +5523,7 @@ describe('browser controller channels', () => {
     for (const channel of channels) {
       expect(getRemoteChannelDisposition(channel)).toBe('tunnel');
       expect(MOBILE_CONTROLLER_CHANNELS).toContain(channel);
-      expect(BROWSER_CONTROLLER_CHANNELS).not.toContain(channel);
+      expect(BROWSER_CONTROLLER_CHANNELS).toContain(channel);
       expect(HOSTED_CONTROLLER_CHANNELS).not.toContain(channel);
       expect(ONE_WINDOW_CONTROLLER_CHANNELS).not.toContain(channel);
     }
@@ -5124,12 +5547,23 @@ describe('browser controller channels', () => {
         minVersion: REMOTE_PROTOCOL_VERSION,
       },
     };
+    const browserHello = {
+      version: VERSION,
+      controller: {
+        kind: 'browser' as const,
+        minVersion: REMOTE_PROTOCOL_VERSION,
+      },
+    };
     try {
       setVoiceCallServed(() => false);
       const quiet = await control(host, phone);
       expect((await hello(quiet.rpc, mobileHello)).features).not.toHaveProperty(
         'voiceCall',
       );
+      const quietBrowser = await control(host, browser);
+      expect(
+        (await hello(quietBrowser.rpc, browserHello)).features,
+      ).not.toHaveProperty('voiceCall');
       setVoiceCallServed(() => true);
       const fromPhone = await control(host, phone);
       expect((await hello(fromPhone.rpc, mobileHello)).features).toMatchObject({
@@ -5140,26 +5574,20 @@ describe('browser controller channels', () => {
       ).toBe('ok');
       const fromBrowser = await control(host, browser);
       expect(
-        (
-          await hello(fromBrowser.rpc, {
-            version: VERSION,
-            controller: {
-              kind: 'browser',
-              minVersion: REMOTE_PROTOCOL_VERSION,
-            },
-          })
-        ).features,
-      ).not.toHaveProperty('voiceCall');
+        (await hello(fromBrowser.rpc, browserHello)).features,
+      ).toMatchObject({ voiceCall: true });
+      expect(
+        await invokeCode(fromBrowser.rpc, IPC_CHANNELS.voiceCallSignal),
+      ).toBe('ok');
       const fromDesktop = await control(host, desktop);
       expect((await hello(fromDesktop.rpc)).features).not.toHaveProperty(
         'voiceCall',
       );
-      for (const rpc of [fromBrowser.rpc, fromDesktop.rpc])
-        expect(await invokeCode(rpc, IPC_CHANNELS.voiceCallSignal)).toBe(
-          'remote_channel_unavailable',
-        );
+      expect(
+        await invokeCode(fromDesktop.rpc, IPC_CHANNELS.voiceCallSignal),
+      ).toBe('remote_channel_unavailable');
       // Desktop voice mode uses the host's own microphone and speakers and is
-      // never tunneled, not even to a phone.
+      // never tunneled, not even to a phone or a browser.
       for (const channel of [
         IPC_CHANNELS.voiceCallLocal,
         IPC_CHANNELS.voiceCallLocalEvent,
@@ -5167,14 +5595,51 @@ describe('browser controller channels', () => {
         IPC_CHANNELS.voiceCallLocalMediaEvent,
       ])
         expect(getRemoteChannelDisposition(channel)).toBe('local');
-      for (const rpc of [fromPhone.rpc, fromDesktop.rpc])
+      for (const rpc of [fromPhone.rpc, fromBrowser.rpc, fromDesktop.rpc])
         expect(await invokeCode(rpc, IPC_CHANNELS.voiceCallLocal)).toBe(
           'remote_channel_unavailable',
         );
-      expect(host.bridge.invokes).toEqual([IPC_CHANNELS.voiceCallSignal]);
+      expect(host.bridge.invokes).toEqual([
+        IPC_CHANNELS.voiceCallSignal,
+        IPC_CHANNELS.voiceCallSignal,
+      ]);
     } finally {
       setVoiceCallServed(() => false);
     }
+  });
+
+  it("pushes a call's events on the calling bridge's push path (CAN-8620)", () => {
+    // The bridge forwards only what reaches its send interceptor; a raw
+    // `webContents.send` lands on the hidden bridge page, which drops it, so
+    // the phone or browser would never hear ICE, states or captions.
+    const sent: unknown[] = [];
+    const sender = {
+      id: 41,
+      isDestroyed: (): boolean => false,
+      send: (...args: unknown[]): void => {
+        sent.push(args);
+      },
+      getURL: (): string => 'about:blank',
+    };
+    const forwarded: [string, readonly unknown[]][] = [];
+    const stop = interceptWebContentsSends(sender, (channel, args) => {
+      forwarded.push([channel, args]);
+      return true;
+    });
+    const event = {
+      kind: 'state',
+      callId: 'call_0123456789abcdef',
+      state: 'listening',
+    } as const;
+    try {
+      ownerFor(sender as unknown as WebContents, 'browser-1', () => true).push(
+        event,
+      );
+    } finally {
+      stop();
+    }
+    expect(forwarded).toEqual([[IPC_CHANNELS.voiceCallEvent, [event]]]);
+    expect(sent).toEqual([]);
   });
 
   it('serves the archive recovery list, Resolve, Finish and Set aside to browsers and desktops only (CAN-7439, CAN-7444)', async () => {
@@ -8053,6 +8518,345 @@ describe('expected hosted pairing (Connect Slack, CAN-7606)', () => {
 });
 
 // ---------------------------------------------------------------------------
+// This computer's setup for a messaging channel: one runner for Slack,
+// Telegram, the webhook and the next channel (CAN-9002). Main serves it as
+// `messaging:prepare-this-computer` (IPC_CHANNELS.messagingPrepareThisComputer,
+// api.remoteControl.prepareThisComputerForMessaging) and runs it first in
+// Connect Slack, `slack:connect-this-computer`
+// (IPC_CHANNELS.slackConnectThisComputer,
+// api.remoteControl.connectSlackThisComputer).
+// ---------------------------------------------------------------------------
+
+describe('this computer setup for every messaging channel (CAN-9002)', () => {
+  const INSTALL_ID = '00000000-0000-4000-8000-0000000000aa';
+  const REMOTE_ID = '55555555-5555-4555-8555-555555555555';
+  const INTENT = 'i'.repeat(43);
+
+  /** The web the setup talks to, pairing through the real relay. */
+  interface FakeWeb {
+    /** Whether the install's relay device is on record yet. */
+    knownDevice: boolean;
+    /** Whether the web records this computer as paired for agents. */
+    paired: boolean;
+    /** Answers a setup with this refusal (once each), instead of pairing. */
+    setupRefusals: string[];
+    prepareRefusal: string | null;
+    /** Holds every prepare until released, to watch runs queue. */
+    gate: Promise<void> | null;
+  }
+
+  function webRefusal(code: string, status = 409): CanopyCloudClientError {
+    return new CanopyCloudClientError('http-error', code, status, code);
+  }
+
+  function setup(
+    host: Host,
+    root: Controller,
+    options: {
+      enabled?: readonly MessagingChannelId[];
+      signedIn?: boolean;
+    } = {},
+  ): {
+    web: FakeWeb;
+    log: string[];
+    deps: ThisComputerSetupDeps & SlackConnectDeps;
+  } {
+    const log: string[] = [];
+    const web: FakeWeb = {
+      knownDevice: true,
+      paired: false,
+      setupRefusals: [],
+      prepareRefusal: null,
+      gate: null,
+    };
+    const enabled = new Set(
+      options.enabled ?? ['slack', 'telegram', 'webhook'],
+    );
+    const deps: ThisComputerSetupDeps & SlackConnectDeps = {
+      channelEnabled: (channel) => enabled.has(channel),
+      signedInCredentials: () =>
+        Promise.resolve(
+          options.signedIn === false
+            ? null
+            : {
+                baseUrl: 'https://web.test',
+                apiKey: 'csk_test',
+                account: {
+                  id: String(ACCOUNT_USER_ID),
+                  name: 'Person',
+                  email: 'person@example.test',
+                  role: 'DEVELOPER' as const,
+                },
+              },
+        ),
+      relayDeviceId: () => host.service.thisRelayDeviceId(),
+      installId: () => Promise.resolve(INSTALL_ID),
+      rememberRelayInstall: () => {
+        log.push('remember');
+        web.knownDevice = true;
+        return Promise.resolve();
+      },
+      postJson: async (path, body) => {
+        const request = body as Record<string, unknown>;
+        if (path === MESSAGING_DESKTOP_SETUP_PREPARE_PATH) {
+          log.push(`prepare:${String(request.channel)}`);
+          if (web.gate !== null) await web.gate;
+          if (!web.knownDevice) throw webRefusal('device_not_found', 404);
+          if (web.prepareRefusal !== null)
+            throw webRefusal(web.prepareRefusal, 403);
+          return { controllerDeviceId: root.deviceId };
+        }
+        if (path === MESSAGING_DESKTOP_SETUP_PATH) {
+          log.push(
+            `setup:${String(request.channel)}:repair=${String(request.repair)}`,
+          );
+          const refusal = web.setupRefusals.shift();
+          if (refusal !== undefined) throw webRefusal(refusal);
+          if (!web.paired || request.repair === true) {
+            const { approved } = await pairRequest(host, root);
+            if (!approved) throw webRefusal('denied');
+            web.paired = true;
+          }
+          return { remoteId: REMOTE_ID };
+        }
+        if (path === SLACK_DESKTOP_CONNECT_PATH) {
+          log.push(`slack-intent:repair=${String(request.repair)}`);
+          return { intent: INTENT };
+        }
+        throw new Error(`unexpected ${path}`);
+      },
+      armExpectedPairing: (deviceId) => {
+        const armed = host.service.armExpectedPairing(deviceId);
+        if (armed === null) return null;
+        log.push('arm');
+        return {
+          clear: () => {
+            log.push('clear');
+            armed.clear();
+          },
+        };
+      },
+      hasHostedController: () => host.service.hasHostedController(),
+      enableChannelListening: (channel) => {
+        log.push(`listen:${channel}`);
+        return Promise.resolve();
+      },
+      setAllowIncoming: (allow) => {
+        log.push('allow');
+        return host.service.setAllowIncoming(allow);
+      },
+      waitUntilAcceptingRemoteControl: () => {
+        log.push('wait');
+        return Promise.resolve(true);
+      },
+      openStrictCloudPage: (path) => {
+        log.push(`open:${path}`);
+        return Promise.resolve({ ok: true });
+      },
+    };
+    return { web, log, deps };
+  }
+
+  it('sets a fresh computer up for Telegram with no prompt, ready before the channel step, then the webhook without pairing again', async () => {
+    const hub = new Hub();
+    const host = await createHost(hub, { settings: {} });
+    const root = addController(hub, 'hosted');
+    const { web, log, deps } = setup(host, root);
+    // Never started the relay under this account: the web learns it first.
+    web.knownDevice = false;
+
+    const telegram = await prepareThisComputerForChannel('telegram', deps);
+    expect(telegram).toEqual({ ok: true, remoteId: REMOTE_ID });
+    expect(log).toEqual([
+      'prepare:telegram',
+      'remember',
+      'prepare:telegram',
+      'arm',
+      // Listening for this channel alone, then Allow incoming, then the
+      // relay lists this computer, all before the web pairs it.
+      'listen:telegram',
+      'allow',
+      'wait',
+      'setup:telegram:repair=true',
+      'clear',
+    ]);
+    // Paired by the account's hosted root with no prompt.
+    expect(host.events.map((event) => event.type)).toEqual(['paired']);
+    expect(host.events[0]).toEqual(
+      expect.objectContaining({ method: 'expected', kind: 'hosted' }),
+    );
+    expect(host.service.hasHostedController()).toBe(true);
+
+    // Already paired: the same setup only turns the webhook on.
+    log.length = 0;
+    host.events.length = 0;
+    expect(await prepareThisComputerForChannel('webhook', deps)).toEqual({
+      ok: true,
+      remoteId: REMOTE_ID,
+    });
+    expect(log).toEqual([
+      'prepare:webhook',
+      'arm',
+      'listen:webhook',
+      'allow',
+      'wait',
+      'setup:webhook:repair=false',
+      'clear',
+    ]);
+    expect(host.events).toEqual([]);
+    expect((await host.readSettings()).pairedControllers).toHaveLength(1);
+  });
+
+  it('runs the same setup for Connect Slack, then mints its intent and opens the browser, with the expectation held until then', async () => {
+    const hub = new Hub();
+    const host = await createHost(hub, { settings: {} });
+    const root = addController(hub, 'hosted');
+    const { log, deps } = setup(host, root);
+    expect(await connectSlackThisComputer(deps)).toEqual({ ok: true });
+    expect(log).toEqual([
+      'prepare:slack',
+      'arm',
+      'listen:slack',
+      'allow',
+      'wait',
+      'setup:slack:repair=true',
+      'slack-intent:repair=false',
+      `open:/slack/connect?intent=${INTENT}`,
+      'clear',
+    ]);
+    expect(host.service.hasHostedController()).toBe(true);
+  });
+
+  it('repairs a computer the web still records as paired when it holds no hosted controller', async () => {
+    const hub = new Hub();
+    const host = await createHost(hub, { settings: {} });
+    const root = addController(hub, 'hosted');
+    const { web, log, deps } = setup(host, root);
+    web.paired = true;
+    expect(await prepareThisComputerForChannel('webhook', deps)).toEqual({
+      ok: true,
+      remoteId: REMOTE_ID,
+    });
+    expect(log).toContain('setup:webhook:repair=true');
+    expect(host.service.hasHostedController()).toBe(true);
+  });
+
+  it('retries once while the relay comes up, and stops at a refusal with the expectation cleared', async () => {
+    const hub = new Hub();
+    const host = await createHost(hub, { settings: {} });
+    const root = addController(hub, 'hosted');
+    const { web, log, deps } = setup(host, root);
+    web.setupRefusals = ['offline'];
+    expect(await prepareThisComputerForChannel('telegram', deps)).toEqual({
+      ok: true,
+      remoteId: REMOTE_ID,
+    });
+    expect(log.filter((entry) => entry.startsWith('setup:'))).toHaveLength(2);
+    expect(log.filter((entry) => entry === 'wait')).toHaveLength(2);
+
+    // A refusal after arming: the reason, and the expectation is gone, so
+    // the root's next request asks on this computer.
+    const fresh = await createHost(new Hub(), { settings: {} });
+    const freshRoot = addController(fresh.hub, 'hosted');
+    const refusing = setup(fresh, freshRoot);
+    refusing.web.setupRefusals = ['hosted_pairing_busy'];
+    expect(
+      await prepareThisComputerForChannel('webhook', refusing.deps),
+    ).toEqual({ ok: false, reason: 'hosted_pairing_busy' });
+    expect(refusing.log.at(-1)).toBe('clear');
+    const pending = pairRequest(fresh, freshRoot);
+    await until(() => fresh.events.some((event) => event.type === 'request'));
+    const request = fresh.events.find((event) => event.type === 'request');
+    if (request?.type !== 'request') throw new Error('No request.');
+    await fresh.service.respondToPairing({
+      pairingId: request.pairing.pairingId,
+      approve: false,
+    });
+    expect((await pending).approved).toBe(false);
+  });
+
+  it('changes nothing here when the web refuses before setup, the channel is off, or nobody is signed in', async () => {
+    const hub = new Hub();
+    const host = await createHost(hub, { settings: {} });
+    const root = addController(hub, 'hosted');
+    const refused = setup(host, root);
+    refused.web.prepareRefusal = 'entitlement_denied';
+    expect(
+      await prepareThisComputerForChannel('telegram', refused.deps),
+    ).toEqual({
+      ok: false,
+      reason: 'entitlement_denied',
+    });
+    expect(refused.log).toEqual(['prepare:telegram']);
+
+    const off = setup(host, root, { enabled: ['slack'] });
+    expect(await prepareThisComputerForChannel('webhook', off.deps)).toEqual({
+      ok: false,
+      reason: 'not_enabled',
+    });
+    const signedOut = setup(host, root, { signedIn: false });
+    expect(
+      await prepareThisComputerForChannel('telegram', signedOut.deps),
+    ).toEqual({ ok: false, reason: 'signed_out' });
+    expect([...off.log, ...signedOut.log]).toEqual([]);
+    expect((await host.readSettings()).pairedControllers).toEqual([]);
+  });
+
+  it('turns nothing on and arms nothing after its deadline passed', async () => {
+    const hub = new Hub();
+    const host = await createHost(hub, { settings: {} });
+    const root = addController(hub, 'hosted');
+    const { log, deps } = setup(host, root);
+    let release: () => void = () => undefined;
+    const listening = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const result = await prepareThisComputerForChannel('webhook', {
+      ...deps,
+      deadlineMs: 50,
+      enableChannelListening: (channel) => {
+        log.push(`listen:${channel}`);
+        return listening;
+      },
+    });
+    expect(result).toEqual({ ok: false, reason: 'timeout' });
+    release();
+    await settle(30);
+    // The run ended at its deadline: Allow incoming stays as it was, no
+    // pairing starts, and the expectation it armed was cleared.
+    expect(log).toEqual(['prepare:webhook', 'arm', 'listen:webhook', 'clear']);
+    expect((await host.readSettings()).pairedControllers).toEqual([]);
+  });
+
+  it('runs one setup at a time across channels, and a second call for the same channel joins it', async () => {
+    const hub = new Hub();
+    const host = await createHost(hub, { settings: {} });
+    const root = addController(hub, 'hosted');
+    const { web, log, deps } = setup(host, root);
+    let release: () => void = () => undefined;
+    web.gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const first = prepareThisComputerForChannel('telegram', deps);
+    const joined = prepareThisComputerForChannel('telegram', deps);
+    const queued = prepareThisComputerForChannel('webhook', deps);
+    expect(joined).toBe(first);
+    await until(() => log.includes('prepare:telegram'));
+    await settle(20);
+    // The webhook's setup waits for Telegram's, which holds the expectation.
+    expect(log).toEqual(['prepare:telegram']);
+    web.gate = null;
+    release();
+    expect(await first).toEqual({ ok: true, remoteId: REMOTE_ID });
+    expect(await queued).toEqual({ ok: true, remoteId: REMOTE_ID });
+    expect(log.indexOf('prepare:webhook')).toBeGreaterThan(
+      log.indexOf('clear'),
+    );
+    expect(log.filter((entry) => entry === 'prepare:telegram')).toHaveLength(1);
+  });
+});
+
+// ---------------------------------------------------------------------------
 // Hosted delegation
 // ---------------------------------------------------------------------------
 
@@ -8126,7 +8930,7 @@ describe('hosted delegation', () => {
 
   async function delegatedSession(
     options: HostOptions = {},
-    firstPartyClient?: 'slack',
+    firstPartyClient?: 'slack' | 'webhook' | 'webhook-workflow',
   ): Promise<{
     host: Host;
     root: DeviceKeyPair;
@@ -8242,6 +9046,9 @@ describe('hosted delegation', () => {
     const [guard, bystanderGuard] = host.bridge.commitGuards;
     // Separate-window desktop sessions keep the full Stop (CAN-7854).
     expect(host.bridge.oneWindowFlags).toEqual([false, false]);
+    // They are full control: their sends keep their own system instructions
+    // (CAN-9188).
+    expect(host.bridge.fullControlFlags).toEqual([true, true]);
     expect(guard?.()).toBe(true);
     // The pairing goes while the send is still being prepared.
     await host.service.forgetDevice({
@@ -9119,6 +9926,133 @@ describe('hosted delegation', () => {
     agents.host.mainPush('chat:event', [{ chatId: 'other-chat' }]);
     await until(() => agents.child.pushes.length > 0);
     expect(agents.child.pushes).toEqual(['chat:event']);
+  });
+
+  it("serves a workflow webhook session's six binding calls itself, with exactly their shapes, and nothing else (personal webhook workflows)", async () => {
+    const bindingId = '11111111-1111-4111-8111-111111111111';
+    const runId = '22222222-2222-4222-8222-222222222222';
+    const calls: Array<[string, Record<string, unknown>]> = [
+      ['workflow-webhooks:catalog', { schemaVersion: 1 }],
+      [
+        'workflow-webhooks:publish',
+        {
+          schemaVersion: 1,
+          bindingId,
+          publicationKey: '33333333-3333-4333-8333-333333333333',
+          definitionRevision: 'abcdef0123456789abcdef0123456789',
+          config: {
+            name: 'Investigate incidents',
+            workflow: { source: 'user', pipelineId: 'investigate-incident' },
+            destination: { kind: 'project', projectId: 'project-1' },
+            inputs: {
+              exposed: ['incidentUrl'],
+              fixed: { service: 'checkout' },
+            },
+            outputs: {
+              summary: {
+                jobId: 'investigate',
+                output: 'summary',
+                decode: 'string',
+                required: true,
+              },
+            },
+            queue: { busy: 'queue', offline: 'refuse', deadlineMs: 3_600_000 },
+          },
+          retainedFixed: [],
+        },
+      ],
+      ['workflow-webhooks:disable', { schemaVersion: 1, bindingId }],
+      [
+        'workflow-webhooks:health',
+        { schemaVersion: 1, bindingIds: [bindingId] },
+      ],
+      [
+        'workflow-webhooks:start',
+        {
+          schemaVersion: 1,
+          bindingId,
+          revision: 'abcdef0123456789abcdef0123456789',
+          runId,
+          inputs: { service: 'checkout' },
+          bindingName: 'Investigate incidents',
+        },
+      ],
+      ['workflow-webhooks:status', { schemaVersion: 1, bindingId, runId }],
+    ];
+    const startRequest = calls.find(
+      ([channel]) => channel === 'workflow-webhooks:start',
+    )?.[1];
+    const workflow = await delegatedSession({}, 'webhook-workflow');
+    for (const [channel, request] of calls)
+      expect(await workflow.request(channel, [request])).toEqual({
+        served: channel,
+      });
+    expect(workflow.host.hostedChat.workflowWebhookCalls).toEqual(
+      calls.map(([channel, request]) => ({ channel, request })),
+    );
+    // Served here: none reached the bridge.
+    expect(workflow.host.bridge.invokes).toEqual([]);
+    // An extra field, a missing version or a second argument is refused
+    // before anything is served.
+    for (const [channel, args] of [
+      ['workflow-webhooks:catalog', [{ schemaVersion: 1, extra: true }]],
+      ['workflow-webhooks:status', [{ bindingId, runId }]],
+      ['workflow-webhooks:start', [startRequest, {}]],
+      [
+        'workflow-webhooks:start',
+        [{ ...startRequest, workflowId: 'another-workflow' }],
+      ],
+      [
+        'workflow-webhooks:start',
+        [{ ...startRequest, inputs: undefined, cwd: '/tmp' }],
+      ],
+    ] as const)
+      expect(await workflow.invoke(channel, [...args])).toBe(
+        'remote_channel_unavailable',
+      );
+    // The session reaches nothing else: no Orchestrator message, no
+    // transcript, no generic pipeline start or run read.
+    for (const [channel, args] of [
+      ['chat:command', [envelope(send)]],
+      [
+        'chat:get-transcript-page',
+        [
+          {
+            projectId: 'project-1',
+            worktreeId: 'worktree-1',
+            chatId: 'chat-1',
+          },
+        ],
+      ],
+      [
+        'pipelines:list-for-worktree',
+        [{ projectId: 'project-1', worktreeId: 'worktree-1' }],
+      ],
+      [
+        'app-advisor:messaging-turn-status',
+        [{ chatId: 'chat-1', userMessageId: 'message-1' }],
+      ],
+    ] as const)
+      expect(await workflow.invoke(channel, [...args])).toBe(
+        'remote_channel_unavailable',
+      );
+    expect(workflow.host.hostedChat.workflowWebhookCalls).toHaveLength(
+      calls.length,
+    );
+    expect(workflow.host.hostedChat.dispatched).toEqual([]);
+    expect(workflow.host.bridge.invokes).toEqual([]);
+
+    // No other session reaches them: an agents session, a message webhook
+    // session or a Slack session.
+    for (const client of [undefined, 'webhook', 'slack'] as const) {
+      const other = await delegatedSession({}, client);
+      for (const [channel, request] of calls)
+        expect(await other.invoke(channel, [request])).toBe(
+          'remote_channel_unavailable',
+        );
+      expect(other.host.hostedChat.workflowWebhookCalls).toEqual([]);
+      expect(other.host.bridge.invokes).toEqual([]);
+    }
   });
 
   it('refuses a Slack claim the hosted root did not sign (CAN-7604)', async () => {
@@ -11585,5 +12519,966 @@ describe('web preview', () => {
       true,
     );
     expect((await previewSession(fresh, laptop)).features).toEqual(ADVERTISED);
+  });
+});
+
+/*
+ * The computer's workflow webhook binding authority, which a verified
+ * `webhook-workflow` session reaches above: over the real store in a
+ * temporary folder and fake host ports (workflows, destinations, the Manual
+ * start and executions). A break lets a webhook request run something the
+ * person didn't approve, override a fixed input, start a second run for one
+ * request, or lose a binding's one-run-at-a-time slot.
+ */
+describe('workflow webhook binding authority (personal webhook workflows)', () => {
+  const bindingId = '11111111-1111-4111-8111-111111111111';
+  const runA = '22222222-2222-4222-8222-222222222222';
+  const runB = '33333333-3333-4333-8333-333333333333';
+  const publicationKey = '44444444-4444-4444-8444-444444444444';
+
+  function investigate(extraStep = false): Pipeline {
+    return {
+      name: 'Investigate incident',
+      scope: ['global', 'directory', 'worktree'],
+      on: {
+        dispatch: {
+          inputs: {
+            service: {
+              type: 'choice',
+              options: ['checkout', 'search'],
+              required: true,
+            },
+            incidentUrl: { type: 'string', required: true },
+            depth: { type: 'number', min: 1, max: 5, default: 2 },
+            context: { type: 'json' },
+          },
+        },
+      },
+      jobs: {
+        investigate: {
+          outputs: {
+            summary: '${{ steps.look.outputs.summary }}',
+            findings_json: '${{ steps.look.outputs.findings }}',
+            notes: '${{ steps.look.outputs.notes }}',
+          },
+          steps: [
+            { id: 'look', run: 'echo look' },
+            ...(extraStep ? [{ id: 'more', run: 'echo more' }] : []),
+          ],
+        },
+        fanout: {
+          strategy: { matrix: { region: ['east', 'west'] } },
+          outputs: { region: '${{ steps.r.outputs.region }}' },
+          steps: [{ id: 'r', run: 'echo region' }],
+        },
+      },
+    };
+  }
+
+  interface FakeExecution {
+    status: WorkflowWebhookExecutionSnapshot['status'];
+    pauseReasons: WorkflowWebhookExecutionSnapshot['pauseReasons'];
+    outputs: Record<string, Record<string, string>>;
+    revision: number;
+  }
+
+  async function fixture(dir?: string): Promise<{
+    dir: string;
+    authority: WorkflowWebhookAuthority;
+    workflows: Map<string, Pipeline>;
+    executions: Map<string, FakeExecution>;
+    starts: WorkflowWebhookHostStart[];
+    behavior: { start: 'ok' | 'refuse' | 'lose-ack' };
+    available: { value: boolean };
+    reopen: () => WorkflowWebhookAuthority;
+  }> {
+    const root = dir ?? (await mkdtemp(join(tmpdir(), 'workflow-webhooks-')));
+    const workflows = new Map<string, Pipeline>([
+      ['investigate', investigate()],
+      [
+        'scheduled-only',
+        {
+          name: 'Nightly',
+          on: { workflow: {} },
+          jobs: { run: { steps: [{ id: 'a', run: 'echo' }] } },
+        },
+      ],
+      [
+        'folder-only',
+        {
+          name: 'Folder only',
+          on: 'dispatch',
+          jobs: { run: { steps: [{ id: 'a', run: 'echo' }] } },
+        },
+      ],
+    ]);
+    const executions = new Map<string, FakeExecution>();
+    const starts: WorkflowWebhookHostStart[] = [];
+    const behavior: { start: 'ok' | 'refuse' | 'lose-ack' } = { start: 'ok' };
+    const available = { value: true };
+    const host: WorkflowWebhookHostPorts = {
+      now: () => new Date('2026-12-05T15:00:00Z'),
+      available: () => available.value,
+      listWorkflows: () =>
+        Promise.resolve(
+          [...workflows].map(([pipelineId, pipeline]) => ({
+            ref: { source: 'user' as const, pipelineId },
+            name: pipeline.name,
+            pipeline,
+          })),
+        ),
+      readWorkflow: (ref) =>
+        Promise.resolve(workflows.get(ref.pipelineId) ?? null),
+      listProjects: () =>
+        Promise.resolve([
+          {
+            projectId: 'project-1',
+            name: 'Example',
+            kind: 'code' as const,
+            tasks: [{ taskId: 'task-1', name: 'Incident' }],
+          },
+        ]),
+      start: (request) => {
+        starts.push(request);
+        if (behavior.start === 'refuse')
+          return Promise.reject(new Error('Workflow unavailable.'));
+        executions.set(request.executionId, {
+          status: 'running',
+          pauseReasons: [],
+          outputs: {},
+          revision: 1,
+        });
+        if (behavior.start === 'lose-ack')
+          return Promise.reject(new Error('The session closed.'));
+        return Promise.resolve({ projectId: 'project-1', worktreeId: null });
+      },
+      readExecution: (executionId) => {
+        const execution = executions.get(executionId);
+        if (execution === undefined) return Promise.resolve(null);
+        return Promise.resolve({
+          status: execution.status,
+          pauseReasons: execution.pauseReasons,
+          projectId: 'project-1',
+          worktreeId: null,
+          revision: execution.revision,
+          jobOutputs: (jobId) =>
+            jobId === 'fanout'
+              ? { kind: 'matrix' }
+              : execution.outputs[jobId] === undefined
+                ? { kind: 'missing' }
+                : { kind: 'single', outputs: execution.outputs[jobId] },
+        });
+      },
+      isUnsafeOutput: (value) => value.includes('sk-live-secret'),
+      isExecutionLive: () => false,
+    };
+    const open = (): WorkflowWebhookAuthority =>
+      new WorkflowWebhookAuthority(
+        new WorkflowWebhookStore(
+          {
+            path: () => join(root, 'workflow-webhooks', 'bindings.json'),
+            writeFileAtomically: (path, text): Promise<void> =>
+              writeFile(path, text),
+            quarantine: async (path): Promise<void> => {
+              await rm(`${path}.damaged`, { force: true });
+              await writeFile(`${path}.damaged`, await readFile(path));
+              await rm(path);
+            },
+          },
+          () => host.now(),
+        ),
+        host,
+      );
+    return {
+      dir: root,
+      authority: open(),
+      workflows,
+      executions,
+      starts,
+      behavior,
+      available,
+      reopen: open,
+    };
+  }
+
+  const config = (
+    overrides: Partial<WorkflowWebhookBindingConfig> = {},
+  ): WorkflowWebhookBindingConfig => ({
+    name: 'Investigate incidents',
+    workflow: { source: 'user', pipelineId: 'investigate' },
+    destination: { kind: 'project', projectId: 'project-1' },
+    inputs: {
+      exposed: ['incidentUrl', 'depth', 'context'],
+      fixed: { service: 'checkout' },
+    },
+    outputs: {
+      summary: {
+        jobId: 'investigate',
+        output: 'summary',
+        decode: 'string',
+        required: true,
+      },
+      findings: {
+        jobId: 'investigate',
+        output: 'findings_json',
+        decode: 'json',
+        required: true,
+      },
+      notes: {
+        jobId: 'investigate',
+        output: 'notes',
+        decode: 'string',
+        required: false,
+      },
+    },
+    queue: { busy: 'queue', offline: 'refuse', deadlineMs: 3_600_000 },
+    ...overrides,
+  });
+
+  async function enabled(): Promise<
+    Awaited<ReturnType<typeof fixture>> & { revision: string }
+  > {
+    const fx = await fixture();
+    const published = await fx.authority.publish({
+      schemaVersion: 1,
+      bindingId,
+      publicationKey,
+      definitionRevision: workflowWebhookDefinitionRevision(investigate()),
+      config: config(),
+      retainedFixed: [],
+    });
+    if (!published.ok) throw new Error(published.message);
+    return { ...fx, revision: published.revision };
+  }
+
+  const startRequest = (
+    revision: string,
+    runId: string,
+    inputs: Record<string, unknown> = {
+      incidentUrl: 'https://monitoring.example/incidents/4821',
+      depth: 3,
+      context: { region: 'east', tags: ['p1'] },
+    },
+  ): WorkflowWebhookStartRequest => ({
+    schemaVersion: 1,
+    bindingId,
+    revision,
+    runId,
+    inputs: inputs as WorkflowWebhookStartRequest['inputs'],
+    bindingName: 'Investigate incidents',
+  });
+
+  it('lists saved workflows with their Manual inputs and declared outputs, flagging matrix jobs and a missing Manual trigger', async () => {
+    const { authority } = await fixture();
+    const catalog = await authority.catalog();
+    const byId = new Map(
+      catalog.workflows.map((workflow) => [workflow.ref.pipelineId, workflow]),
+    );
+    const listed = byId.get('investigate');
+    expect(listed?.eligible).toBe(true);
+    expect(listed?.key).toBe('user:investigate');
+    expect(Object.keys(listed?.inputs ?? {}).sort()).toEqual([
+      'context',
+      'depth',
+      'incidentUrl',
+      'service',
+    ]);
+    expect(listed?.outputs).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          jobId: 'investigate',
+          output: 'summary',
+          matrix: false,
+        }),
+        expect.objectContaining({
+          jobId: 'fanout',
+          output: 'region',
+          matrix: true,
+        }),
+      ]),
+    );
+    expect(byId.get('scheduled-only')).toMatchObject({
+      eligible: false,
+      ineligibleReason: 'no_manual_trigger',
+    });
+    expect(catalog.projects[0]?.tasks).toEqual([
+      { taskId: 'task-1', name: 'Incident' },
+    ]);
+  });
+
+  it('refuses a configuration that does not match this computer, and records an approved one once per publication', async () => {
+    const fx = await fixture();
+    const definitionRevision = workflowWebhookDefinitionRevision(investigate());
+    const publish = (
+      overrides: Partial<WorkflowWebhookBindingConfig>,
+      revision = definitionRevision,
+    ): ReturnType<WorkflowWebhookAuthority['publish']> =>
+      fx.authority.publish({
+        schemaVersion: 1,
+        bindingId,
+        publicationKey,
+        definitionRevision: revision,
+        config: config(overrides),
+        retainedFixed: [],
+      });
+    const reason = async (
+      overrides: Partial<WorkflowWebhookBindingConfig>,
+      revision?: string,
+    ): Promise<string> => {
+      const result = await publish(overrides, revision);
+      return result.ok ? 'ok' : result.reason;
+    };
+    expect(
+      await reason({ workflow: { source: 'user', pipelineId: 'gone' } }),
+    ).toBe('workflow_missing');
+    expect(await reason({}, 'f'.repeat(32))).toBe('workflow_changed');
+    expect(
+      await reason(
+        {
+          workflow: { source: 'user', pipelineId: 'scheduled-only' },
+          inputs: { exposed: [], fixed: {} },
+          outputs: {},
+        },
+        workflowWebhookDefinitionRevision(
+          fx.workflows.get('scheduled-only') as Pipeline,
+        ),
+      ),
+    ).toBe('workflow_ineligible');
+    expect(
+      await reason({
+        outputs: {
+          region: {
+            jobId: 'fanout',
+            output: 'region',
+            decode: 'string',
+            required: true,
+          },
+        },
+      }),
+    ).toBe('outputs_invalid');
+    expect(
+      await reason({
+        inputs: {
+          exposed: ['incidentUrl', 'undeclared'],
+          fixed: { service: 'checkout' },
+        },
+      }),
+    ).toBe('inputs_invalid');
+    expect(
+      await reason({
+        inputs: { exposed: ['incidentUrl'], fixed: { service: 'billing' } },
+      }),
+    ).toBe('inputs_invalid');
+    expect(
+      await reason(
+        {
+          workflow: { source: 'user', pipelineId: 'folder-only' },
+          destination: { kind: 'global' },
+          inputs: { exposed: [], fixed: {} },
+          outputs: {},
+        },
+        workflowWebhookDefinitionRevision(
+          fx.workflows.get('folder-only') as Pipeline,
+        ),
+      ),
+    ).toBe('destination_invalid');
+    expect(
+      await reason({
+        destination: { kind: 'task', projectId: 'project-1', taskId: 'gone' },
+      }),
+    ).toBe('destination_invalid');
+
+    const first = await publish({});
+    expect(first).toMatchObject({ ok: true });
+    if (!first.ok) return;
+    // The hosted service learns the exposed contract and the fixed names,
+    // never a fixed value.
+    expect(first.manifest.fixedInputNames).toEqual(['service']);
+    expect(JSON.stringify(first.manifest)).not.toContain('checkout');
+    expect(Object.keys(first.manifest.exposedInputs).sort()).toEqual([
+      'context',
+      'depth',
+      'incidentUrl',
+    ]);
+    const raw = await readFile(
+      join(fx.dir, 'workflow-webhooks', 'bindings.json'),
+      'utf8',
+    );
+    // A retried publication answers the recorded revision and writes nothing.
+    expect(await publish({ name: 'Something else' })).toEqual(first);
+    expect(
+      await readFile(
+        join(fx.dir, 'workflow-webhooks', 'bindings.json'),
+        'utf8',
+      ),
+    ).toBe(raw);
+    fx.available.value = false;
+    expect(
+      await fx.authority.publish({
+        schemaVersion: 1,
+        bindingId,
+        publicationKey: '55555555-5555-4555-8555-555555555555',
+        definitionRevision,
+        config: config(),
+        retainedFixed: [],
+      }),
+    ).toMatchObject({ ok: false, reason: 'not_available' });
+  });
+
+  it('validates inputs again before starting: fixed inputs stay fixed, unknown and malformed inputs start nothing, and each value is encoded once', async () => {
+    const fx = await enabled();
+    const refused = async (
+      inputs: Record<string, unknown>,
+    ): Promise<unknown> => {
+      const result = await fx.authority.start(
+        startRequest(fx.revision, runA, inputs),
+      );
+      return result.ok
+        ? 'started'
+        : result.inputErrors?.map((error) => `${error.input}:${error.issue}`);
+    };
+    expect(await refused({ incidentUrl: 'u', service: 'search' })).toEqual([
+      'service:fixed',
+    ]);
+    expect(await refused({ incidentUrl: 'u', cwd: '/tmp' })).toEqual([
+      'cwd:unknown',
+    ]);
+    expect(await refused({})).toEqual(['incidentUrl:required']);
+    expect(await refused({ incidentUrl: 'u', depth: 9 })).toEqual([
+      'depth:range',
+    ]);
+    expect(await refused({ incidentUrl: 'u', depth: '3' })).toEqual([
+      'depth:type',
+    ]);
+    expect(await refused({ incidentUrl: 42 })).toEqual(['incidentUrl:type']);
+    expect(fx.starts).toEqual([]);
+
+    const started = await fx.authority.start(startRequest(fx.revision, runA));
+    expect(started).toMatchObject({ ok: true, replayed: false });
+    expect(fx.starts).toHaveLength(1);
+    // Caller values and the fixed value, as the Manual start's strings; the
+    // undeclared `depth` default is left to the engine.
+    expect(fx.starts[0]?.inputs).toEqual({
+      service: 'checkout',
+      incidentUrl: 'https://monitoring.example/incidents/4821',
+      depth: '3',
+      context: '{"region":"east","tags":["p1"]}',
+    });
+    expect(fx.starts[0]?.executionId).toBe(
+      workflowWebhookExecutionId(bindingId, runA),
+    );
+    expect(fx.starts[0]?.workflow).toEqual({
+      source: 'user',
+      pipelineId: 'investigate',
+    });
+    expect(fx.starts[0]?.destination).toEqual({
+      kind: 'project',
+      projectId: 'project-1',
+    });
+  });
+
+  it('starts one execution per request: a repeat, a lost acknowledgment and a restart replay it', async () => {
+    const fx = await enabled();
+    const first = await fx.authority.start(startRequest(fx.revision, runA));
+    const again = await fx.authority.start(startRequest(fx.revision, runA));
+    expect(again).toEqual({ ...first, replayed: true });
+    expect(fx.starts).toHaveLength(1);
+    // A new authority over the same records (a restart) replays it too.
+    expect(
+      await fx.reopen().start(startRequest(fx.revision, runA)),
+    ).toMatchObject({
+      ok: true,
+      replayed: true,
+    });
+    expect(fx.starts).toHaveLength(1);
+
+    // The start happened but its answer was lost: the execution exists.
+    const lost = await enabled();
+    lost.behavior.start = 'lose-ack';
+    expect(
+      await lost.authority.start(startRequest(lost.revision, runA)),
+    ).toMatchObject({
+      ok: true,
+      replayed: true,
+      executionId: workflowWebhookExecutionId(bindingId, runA),
+    });
+    lost.behavior.start = 'ok';
+    await lost.authority.start(startRequest(lost.revision, runA));
+    expect(lost.starts).toHaveLength(1);
+
+    // Admission recorded, then the process died before the start: a repeat
+    // starts it under the same execution ID, once.
+    const crashed = await enabled();
+    const store = new WorkflowWebhookStore(
+      {
+        path: (): string =>
+          join(crashed.dir, 'workflow-webhooks', 'bindings.json'),
+        writeFileAtomically: (path, text): Promise<void> =>
+          writeFile(path, text),
+        quarantine: (): Promise<void> => Promise.resolve(),
+      },
+      (): Date => new Date('2026-12-05T15:00:00Z'),
+    );
+    await store.update((draft) => {
+      draft.admissions[runA] = {
+        runId: runA,
+        bindingId,
+        revision: crashed.revision,
+        executionId: workflowWebhookExecutionId(bindingId, runA),
+        state: 'starting',
+        outputs: config().outputs,
+        projectId: null,
+        worktreeId: null,
+        createdAt: '2026-12-05T15:00:00Z',
+        updatedAt: '2026-12-05T15:00:00Z',
+        settledAt: null,
+      };
+      return { changed: true, value: undefined };
+    });
+    const resumed = crashed.reopen();
+    // Unfinished, not gone: the hosted side sends the same start again.
+    expect(await resumed.status({ bindingId, runId: runA })).toMatchObject({
+      state: 'admitted',
+      execution: 'starting',
+    });
+    expect(
+      await resumed.start(startRequest(crashed.revision, runA)),
+    ).toMatchObject({
+      ok: true,
+      executionId: workflowWebhookExecutionId(bindingId, runA),
+    });
+    await resumed.start(startRequest(crashed.revision, runA));
+    expect(crashed.starts).toHaveLength(1);
+
+    // A started run whose execution is gone frees the binding's slot.
+    crashed.executions.clear();
+    expect(await resumed.status({ bindingId, runId: runA })).toMatchObject({
+      execution: 'missing',
+    });
+    expect(
+      await resumed.start(startRequest(crashed.revision, runB)),
+    ).toMatchObject({ ok: true });
+
+    // A start the run path refused started nothing and holds no slot.
+    const refused = await enabled();
+    refused.behavior.start = 'refuse';
+    expect(
+      await refused.authority.start(startRequest(refused.revision, runA)),
+    ).toMatchObject({
+      ok: false,
+      reason: 'start_refused',
+    });
+    refused.behavior.start = 'ok';
+    expect(
+      await refused.authority.start(startRequest(refused.revision, runB)),
+    ).toMatchObject({
+      ok: true,
+    });
+  });
+
+  it('holds one run per binding until it settles, and refuses a disabled, superseded or changed binding', async () => {
+    const fx = await enabled();
+    await fx.authority.start(startRequest(fx.revision, runA));
+    expect(
+      await fx.authority.start(startRequest(fx.revision, runB)),
+    ).toMatchObject({
+      ok: false,
+      reason: 'binding_busy',
+    });
+    // Paused for approval still holds the slot.
+    const execution = fx.executions.get(
+      workflowWebhookExecutionId(bindingId, runA),
+    );
+    if (execution === undefined) throw new Error('missing execution');
+    execution.status = 'paused';
+    execution.pauseReasons = ['approval'];
+    expect(
+      await fx.authority.start(startRequest(fx.revision, runB)),
+    ).toMatchObject({
+      reason: 'binding_busy',
+    });
+    execution.status = 'success';
+    expect(
+      await fx.authority.start(startRequest(fx.revision, runB)),
+    ).toMatchObject({
+      ok: true,
+    });
+
+    expect(
+      await fx.authority.start(
+        startRequest('a'.repeat(32), '66666666-6666-4666-8666-666666666666'),
+      ),
+    ).toMatchObject({ ok: false, reason: 'binding_revision_changed' });
+    fx.workflows.set('investigate', investigate(true));
+    const runC = '77777777-7777-4777-8777-777777777777';
+    const second = fx.executions.get(
+      workflowWebhookExecutionId(bindingId, runB),
+    );
+    if (second === undefined) throw new Error('missing execution');
+    second.status = 'success';
+    expect(
+      await fx.authority.start(startRequest(fx.revision, runC)),
+    ).toMatchObject({
+      ok: false,
+      reason: 'binding_needs_review',
+    });
+    expect(await fx.authority.health([bindingId])).toEqual({
+      bindings: [
+        {
+          bindingId,
+          state: 'needs_review',
+          revision: fx.revision,
+          definitionRevision: workflowWebhookDefinitionRevision(
+            investigate(true),
+          ),
+        },
+      ],
+    });
+    fx.workflows.set('investigate', investigate());
+    await fx.authority.disable(bindingId);
+    expect(
+      await fx.authority.start(startRequest(fx.revision, runC)),
+    ).toMatchObject({
+      ok: false,
+      reason: 'binding_disabled',
+    });
+    expect(fx.starts).toHaveLength(2);
+  });
+
+  it("projects pauses, and exports only the selected outputs with the workflow's outcome kept apart from publication", async () => {
+    const fx = await enabled();
+    expect(await fx.authority.status({ bindingId, runId: runA })).toEqual({
+      state: 'not_admitted',
+    });
+    // Still durable for a restarted computer.
+    expect(await fx.reopen().status({ bindingId, runId: runA })).toEqual({
+      state: 'not_admitted',
+    });
+    await fx.authority.start(startRequest(fx.revision, runA));
+    const execution = fx.executions.get(
+      workflowWebhookExecutionId(bindingId, runA),
+    );
+    if (execution === undefined) throw new Error('missing execution');
+    execution.status = 'paused';
+    execution.pauseReasons = ['input'];
+    expect(await fx.authority.status({ bindingId, runId: runA })).toMatchObject(
+      {
+        execution: 'paused',
+        pauseReasons: ['input'],
+      },
+    );
+    const outputsFor = async (
+      outputs: Record<string, string>,
+    ): Promise<unknown> => {
+      execution.status = 'success';
+      execution.outputs = { investigate: outputs };
+      const status = await fx.authority.status({ bindingId, runId: runA });
+      return status.state === 'admitted' ? status.outputs : undefined;
+    };
+    expect(
+      await outputsFor({
+        summary: 'Done',
+        findings_json: '{"severity":"low"}',
+        ignored: 'x',
+      }),
+    ).toEqual({
+      ok: true,
+      values: { summary: 'Done', findings: { severity: 'low' } },
+    });
+    expect(await outputsFor({ summary: 'Done' })).toMatchObject({
+      ok: false,
+      error: { code: 'output_missing' },
+    });
+    expect(
+      await outputsFor({ summary: 'Done', findings_json: 'severity: low' }),
+    ).toMatchObject({ ok: false, error: { code: 'output_invalid_json' } });
+    expect(
+      await outputsFor({ summary: 'x'.repeat(70 * 1024), findings_json: '{}' }),
+    ).toMatchObject({ ok: false, error: { code: 'output_too_large' } });
+    expect(
+      await outputsFor({ summary: 'key sk-live-secret', findings_json: '{}' }),
+    ).toMatchObject({ ok: false, error: { code: 'output_unsafe' } });
+    execution.status = 'failure';
+    const failed = await fx.authority.status({ bindingId, runId: runA });
+    expect(failed).toMatchObject({ execution: 'failure' });
+    expect(failed).not.toHaveProperty('outputs');
+  });
+});
+
+/**
+ * A paired window reads a delegated agent's transcript under
+ * `delegationReads` (CAN-9185), naming a task, a chat and a delegation. The
+ * one-window guard can only hold each id to that computer's own; these pin
+ * that the host's reads return only a delegation of the chat named, so
+ * another chat's delegation in the same task never crosses.
+ */
+describe("a paired window's delegated agent transcript reads (CAN-9185)", () => {
+  let root = '';
+  beforeEach(async () => {
+    root = await mkdtemp(join(tmpdir(), 'paired-delegation-reads-'));
+  });
+  afterEach(async () => {
+    jest.restoreAllMocks();
+    await rm(root, { recursive: true, force: true });
+  });
+
+  it("reads a logged run's snapshot only from the chat named: another chat's delegation reads no items", async () => {
+    const backend = new ChatStateV2Backend(
+      await createV2Scope(join(root, 'v2'), 'scope', [
+        { id: 'chat-a', messages: [] },
+        { id: 'chat-b', messages: [] },
+      ]),
+    );
+    await backend.load();
+    const run = { delegationId: 'del-1', runGeneration: 1 };
+    const item: AgentDelegationTranscriptItem = {
+      id: 'item-1',
+      sequence: 1,
+      occurredAt: 1796437504293,
+      type: 'text',
+      text: 'Checked every step',
+    };
+    await backend.appendDelegationLog('chat-a', [{ run, items: [item] }]);
+    expect(await backend.readDelegationItems('chat-a', run)).toEqual([item]);
+    expect(await backend.readDelegationItems('chat-b', run)).toEqual([]);
+  });
+
+  it("refuses a stream run's page for a delegation of another chat in the same task", async () => {
+    // A retained record of chat-a's delegation, as the page read loads it
+    // when no live broker serves the run.
+    jest.spyOn(FileDelegationStorage.prototype, 'loadOne').mockResolvedValue({
+      parent: { projectId: 'shop', worktreeId: 'release', chatId: 'chat-a' },
+      state: { runGeneration: 1 },
+    } as never);
+    const { readManagedDelegationTranscriptForUser } =
+      await import('../../agents/delegation/service');
+    const read = (
+      chatId: string,
+    ): ReturnType<typeof readManagedDelegationTranscriptForUser> =>
+      readManagedDelegationTranscriptForUser({
+        projectId: 'shop',
+        worktreeId: 'release',
+        chatId,
+        delegationId: 'del-1',
+      });
+    await expect(read('chat-b')).resolves.toEqual({
+      ok: false,
+      code: 'not_found',
+      error: 'The delegation was not found in this chat.',
+    });
+    // Its own chat goes on to read the record (here a stub it can't parse).
+    const own = await read('chat-a').then(
+      (result) => (result.ok ? 'ok' : result.code),
+      () => 'read',
+    );
+    expect(own).not.toBe('not_found');
+  });
+
+  it('serves a paired window only through a live chat of the task: an archived or unknown chat reads nothing and never reaches the delegation service', async () => {
+    const backend = new ChatStateV2Backend(
+      await createV2Scope(join(root, 'v2'), 'scope', [
+        { id: 'chat-a', messages: [] },
+        { id: 'chat-b', messages: [] },
+        { id: 'chat-c', messages: [] },
+        { id: 'chat-d', messages: [] },
+      ]),
+    );
+    await backend.load();
+    const run = { delegationId: 'del-1', runGeneration: 1 };
+    const item: AgentDelegationTranscriptItem = {
+      id: 'item-1',
+      sequence: 1,
+      occurredAt: 1796437504293,
+      type: 'text',
+      text: 'Checked every step',
+    };
+    await backend.appendDelegationLog('chat-a', [{ run, items: [item] }]);
+    await backend.appendDelegationLog('chat-b', [{ run, items: [item] }]);
+    await backend.appendDelegationLog('chat-c', [{ run, items: [item] }]);
+    const archive = (chatId: string): Promise<unknown> =>
+      backend.transact(
+        (current): ChatCoreMutation[] => {
+          const tab = current.tabsFile.tabs.find((each) => each.id === chatId);
+          return tab
+            ? [
+                { type: 'tab.removed', tabId: chatId },
+                {
+                  type: 'archive.upserted',
+                  entry: { tab, archivedAt: '2026-12-06', turnCount: 1 },
+                },
+              ]
+            : [];
+        },
+        {
+          chatIds: [chatId],
+          source: 'automation',
+          mutationId: `archive-${chatId}`,
+        },
+      );
+    await archive('chat-b');
+    // Set to archive a chat while its read runs (CAN-9435).
+    let duringRead: (() => Promise<unknown>) | undefined;
+    // The registered handlers, over this chat scope; the delegation service
+    // only records that a page read reached it.
+    type Handler = (event: unknown, raw: unknown) => Promise<unknown>;
+    const handlers = new Map<string, Handler>();
+    const logReads: string[] = [];
+    const serviceReads: string[] = [];
+    const tabsReads: string[] = [];
+    const tabsScopes: string[] = [];
+    const tabsSelections: (readonly string[])[] = [];
+    jest.doMock('../../ipc/register', () => ({
+      registerIpcHandler: (channel: string, handler: Handler): void => {
+        handlers.set(channel, handler);
+      },
+    }));
+    const chatState = {
+      getCompatibilityTabs: async (
+        scope: { projectId: string; worktreeId: string },
+        selection: { chatIds?: readonly string[] },
+      ): Promise<{
+        readonly tabs: readonly { readonly id: string }[];
+      }> => {
+        tabsReads.push(scope.projectId);
+        tabsScopes.push(`${scope.projectId}/${scope.worktreeId}`);
+        tabsSelections.push(selection.chatIds ?? []);
+        return (await backend.state()).tabsFile;
+      },
+      readDelegationItems: async (request: {
+        chatId: string;
+        delegationId: string;
+        runGeneration: number;
+      }): Promise<AgentDelegationTranscriptItem[]> => {
+        logReads.push(request.chatId);
+        await duringRead?.();
+        return backend.readDelegationItems(request.chatId, {
+          delegationId: request.delegationId,
+          runGeneration: request.runGeneration,
+        });
+      },
+    };
+    const delegationService = {
+      readManagedDelegationTranscriptForUser: async (request: {
+        chatId: string;
+      }): Promise<unknown> => {
+        serviceReads.push(request.chatId);
+        await duringRead?.();
+        return Promise.resolve({ ok: false, code: 'failed', error: 'reached' });
+      },
+    };
+    jest.doMock('../../services/chat-state-service', () => ({
+      getChatStateService: (): typeof chatState => chatState,
+    }));
+    jest.doMock('../../agents/delegation/service', () => delegationService);
+    // Bridge 7 serves a one-window session; any other sender is this
+    // computer's own window or another Remote Control controller's bridge.
+    // 'shop' is this computer's code task; 'ghost' is a task it doesn't have.
+    jest.doMock('../../lib/workspace-registry', () => ({
+      ...jest.requireActual<Record<string, unknown>>(
+        '../../lib/workspace-registry',
+      ),
+      getWorkspaceType: (id: string): string | null =>
+        id === 'shop' ? 'single-repo' : null,
+    }));
+    // 'release' is the code task's one worktree.
+    jest.doMock('../../lib/worktree-read-availability', () => ({
+      ...jest.requireActual<Record<string, unknown>>(
+        '../../lib/worktree-read-availability',
+      ),
+      isWorktreeObservationTarget: (
+        projectId: string,
+        worktreeId: string,
+      ): Promise<boolean> =>
+        Promise.resolve(projectId === 'shop' && worktreeId === 'release'),
+    }));
+    jest.doMock('../../remote-control/host/bridge-window', () => ({
+      remoteBridgeIsOneWindow: (sender: { id: number }): boolean =>
+        sender.id === 7,
+    }));
+    try {
+      await jest.isolateModulesAsync(async () => {
+        const { registerManagedDelegationHandlers } =
+          await import('../../ipc/managed-delegation');
+        registerManagedDelegationHandlers();
+      });
+      const paired = { sender: { id: 7 } };
+      const other = { sender: { id: 8 } };
+      const snapshot = handlers.get('managed-delegation:transcript');
+      const page = handlers.get('managed-delegation:transcript-page');
+      if (!snapshot || !page) throw new Error('handlers not registered');
+      const read = (chatId: string): Record<string, unknown> => ({
+        projectId: 'shop',
+        worktreeId: 'release',
+        chatId,
+        ...run,
+      });
+      // Through the live chat it reads the delegate's log.
+      expect(await snapshot(paired, read('chat-a'))).toEqual({
+        ok: true,
+        items: [item],
+      });
+      // An archived chat reads nothing for it, and its log is never opened.
+      expect(await snapshot(paired, read('chat-b'))).toEqual({
+        ok: false,
+        error: "Couldn't load the delegated task's transcript.",
+      });
+      expect(logReads).toEqual(['chat-a']);
+      // An unknown chat's page is not found before the delegation service,
+      // where a chat root would be kept, is reached at all.
+      for (const chatId of ['chat-b', 'chat-z'])
+        expect(await page(paired, read(chatId))).toEqual({
+          ok: false,
+          code: 'not_found',
+          error: 'The delegation was not found in this chat.',
+        });
+      expect(serviceReads).toEqual([]);
+      // A task this computer doesn't have is refused before chat state, which
+      // would set up storage for it, is touched at all.
+      const ghost = { ...read('chat-a'), projectId: 'ghost' };
+      expect(await page(paired, ghost)).toMatchObject({ code: 'not_found' });
+      expect(await snapshot(paired, ghost)).toMatchObject({ ok: false });
+      expect(tabsReads.every((projectId) => projectId === 'shop')).toBe(true);
+      // ...and so is a worktree the code task doesn't have.
+      const phantom = { ...read('chat-a'), worktreeId: 'phantom' };
+      expect(await page(paired, phantom)).toMatchObject({ code: 'not_found' });
+      expect(await snapshot(paired, phantom)).toMatchObject({ ok: false });
+      expect(tabsScopes.every((scope) => scope === 'shop/release')).toBe(true);
+      // The check reads only the live tab list, never a chat's page.
+      expect(tabsSelections.length).toBeGreaterThan(0);
+      expect(tabsSelections.every((chatIds) => chatIds.length === 0)).toBe(
+        true,
+      );
+      expect(serviceReads).toEqual([]);
+      // A chat archived while its read runs reads nothing either: the check
+      // runs again after the read (CAN-9435).
+      duringRead = (): Promise<unknown> => archive('chat-c');
+      expect(await snapshot(paired, read('chat-c'))).toEqual({
+        ok: false,
+        error: "Couldn't load the delegated task's transcript.",
+      });
+      duringRead = (): Promise<unknown> => archive('chat-d');
+      expect(await page(paired, read('chat-d'))).toEqual({
+        ok: false,
+        code: 'not_found',
+        error: 'The delegation was not found in this chat.',
+      });
+      duringRead = undefined;
+      // Every other caller (this computer's own windows, a full-tunnel
+      // Remote Control controller) reads as before, archived chats included.
+      expect(await snapshot(other, read('chat-b'))).toEqual({
+        ok: true,
+        items: [item],
+      });
+      expect(await page(other, read('chat-z'))).toMatchObject({
+        error: 'reached',
+      });
+    } finally {
+      jest.dontMock('../../ipc/register');
+      jest.dontMock('../../services/chat-state-service');
+      jest.dontMock('../../agents/delegation/service');
+      jest.dontMock('../../remote-control/host/bridge-window');
+      jest.dontMock('../../lib/workspace-registry');
+      jest.dontMock('../../lib/worktree-read-availability');
+    }
   });
 });

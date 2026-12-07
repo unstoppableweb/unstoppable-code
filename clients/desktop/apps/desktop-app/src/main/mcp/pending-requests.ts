@@ -1,4 +1,7 @@
-import type { McpQuestionAnswer } from '@canopy/desktop-shared/types';
+import type {
+  McpQuestionAnswer,
+  PersistedPendingQuestion,
+} from '@canopy/desktop-shared/types';
 import type { ChatWaitSettlement } from '@canopy/core-runtime/node/agent/waits';
 import { getDesktopChatWaits } from '../chat-waits/desktop-chat-waits';
 
@@ -87,6 +90,21 @@ export function createPendingRequest(
 /** False once the request settled, including at open in the lifecycle's fail mode. */
 export function isPendingRequestOpen(requestId: string): boolean {
   return getDesktopChatWaits().isOpen(requestId);
+}
+
+/**
+ * An unanswered secret request that no wait here can answer: its wait is
+ * opened once, before its record is written, and never reopened. Never
+ * shown, and never what keeps a chat waiting on the person (CAN-8754).
+ */
+export function isOrphanedSecretRequest(
+  question: PersistedPendingQuestion,
+): boolean {
+  return (
+    question.answeredAt === undefined &&
+    question.questions.some((entry) => entry.secretRequest !== undefined) &&
+    !isPendingRequestOpen(question.requestId)
+  );
 }
 
 /**

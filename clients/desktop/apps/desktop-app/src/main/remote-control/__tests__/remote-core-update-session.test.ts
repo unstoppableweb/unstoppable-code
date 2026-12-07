@@ -1129,6 +1129,16 @@ interface ControllerFixture {
   restartHost: (version: typeof HOST_VERSION) => { comeBack: () => void };
   /** The version the host's next hello reports, without a restart. */
   setHostVersion: (version: typeof HOST_VERSION) => void;
+  /**
+   * The relay toward this computer. `hold` keeps the host's frames from
+   * arriving; `outage` drops this computer's relay connection, losing what
+   * was held, until the returned `restore`, when the session resumes.
+   */
+  relay: {
+    hold: () => void;
+    held: () => number;
+    outage: () => { restore: () => void };
+  };
   close: () => Promise<void>;
 }
 
@@ -1144,6 +1154,10 @@ async function controllerFixture(
     minIntervalMs?: number;
     /** The host's version until it restarts; the current protocol if absent. */
     hostVersion?: typeof HOST_VERSION;
+    /** How long the host takes on a hello before it reads its clock. */
+    helloDelayMs?: number;
+    /** The host's clocks, which the test moves; the real ones if absent. */
+    hostClock?: HostClocks;
   } = {},
 ): Promise<ControllerFixture> {
   let snapshot: DesktopUpdateSnapshot = {
@@ -1271,12 +1285,18 @@ async function controllerFixture(
         disposition: (): 'tunnel' => 'tunnel',
         isAuthorized: (): boolean => true,
         version: hostVersion,
-        hello: (): { name: string; platform: 'darwin' | 'win32' } => ({
-          name: 'Studio',
-          platform: options.hostPlatform ?? 'darwin',
-        }),
+        hello: (): { name: string; platform: 'darwin' | 'win32' } => {
+          // Spent before the host reads its clock for the reply.
+          const until = performance.now() + (options.helloDelayMs ?? 0);
+          while (performance.now() < until);
+          return {
+            name: 'Studio',
+            platform: options.hostPlatform ?? 'darwin',
+          };
+        },
         onClose: (): void => undefined,
         ...(core ? { core } : {}),
+        ...(options.hostClock ? { clock: options.hostClock } : {}),
       }),
     );
     return initiator;
@@ -1352,6 +1372,18 @@ async function controllerFixture(
     },
     setHostVersion: (version) => {
       hostVersion = version;
+    },
+    relay: {
+      hold: () => hub.hold(laptop.identity.deviceId),
+      held: () => hub.heldCount(laptop.identity.deviceId),
+      outage: () => {
+        laptop.endpoint.dropConnection();
+        hub.release(laptop.identity.deviceId);
+        return {
+          restore: (): void =>
+            laptop.endpoint.restoreConnection([studio.endpoint]),
+        };
+      },
     },
     restartHost: (version) => {
       offline = true;
@@ -1852,6 +1884,263 @@ describe("a paired window's call deadlines (CAN-8536)", () => {
         }),
       ]),
     ).toBeNull();
+  });
+
+  // A paired spawn carries when its controller stops waiting, on the host's
+  // session clock (CAN-9276); the host refuses it before dispatch once that
+  // has passed.
+  describe("a paired spawn's expiry (CAN-9276)", () => {
+    const spawn = { ...scope, cols: 80, rows: 24 };
+    const connected = async (
+      options: Parameters<typeof controllerFixture>[0] = {},
+    ): Promise<ReturnType<ControllerFixture['holdWindowless']>> => {
+      fixture = await controllerFixture(options);
+      const held = fixture.holdWindowless();
+      await waitUntil(
+        () =>
+          held.connections.connectionState(held.deviceId)?.status ===
+          'connected',
+        'connected',
+      );
+      return held;
+    };
+    /** The invoke sent while `act` ran, and the session it went on. */
+    const sentDuring = async (
+      act: () => Promise<unknown>,
+    ): Promise<{ params: Record<string, unknown>; rpc: RpcPeer }> => {
+      const request = jest.spyOn(RpcPeer.prototype, 'request');
+      try {
+        await act();
+        const index = request.mock.calls.findIndex(
+          ([method]) => method === REMOTE_METHODS.invoke,
+        );
+        if (index < 0) throw new Error('never went out');
+        return {
+          params: request.mock.calls[index][1] as Record<string, unknown>,
+          rpc: request.mock.contexts[index] as RpcPeer,
+        };
+      } finally {
+        request.mockRestore();
+      }
+    };
+
+    it('stamps a spawn, and only a spawn, and none to a host without a session clock', async () => {
+      let held = await connected();
+      const stamped = await sentDuring(() =>
+        held.connections.invoke(held.deviceId, 'terminal:task-spawn', [spawn]),
+      );
+      expect(stamped.params.expiry).toEqual({
+        generation: 1,
+        at: expect.any(Number) as number,
+      });
+      // Any other call keeps only this computer's deadline, so a write the
+      // relay held through an outage still runs when it resumes.
+      const read = await sentDuring(() =>
+        held.connections.invoke(held.deviceId, 'chat:get-state', [scope]),
+      );
+      expect(read.params.expiry).toBeUndefined();
+      await fixture?.close();
+      // A host without one, as an older host: nothing is sent.
+      held = await connected({ serveCore: false });
+      const older = await sentDuring(() =>
+        held.connections.invoke(held.deviceId, 'terminal:task-spawn', [spawn]),
+      );
+      expect(older.params.expiry).toBeUndefined();
+    });
+
+    it("errs early, never late: the base is timed from when the host's reading arrived", async () => {
+      // The host spends 300 ms on the hello before it reads its clock.
+      const held = await connected({ helloDelayMs: 300 });
+      const sentAt = performance.now();
+      const { params, rpc } = await sentDuring(() =>
+        held.connections.invoke(held.deviceId, 'terminal:task-spawn', [spawn]),
+      );
+      const readAt = performance.now();
+      const now: unknown = await rpc.request(REMOTE_METHODS.sessionClock, {});
+      const { reading } = now as { reading: number };
+      const expiry = params.expiry as { at: number };
+      // The host's clock when this computer stops waiting, 60 s after the
+      // send: the expiry may come before it, never after.
+      expect(expiry.at).toBeLessThanOrEqual(
+        reading - (readAt - sentAt) + 60_000 + 50,
+      );
+    });
+
+    it("sends none on a base this computer's sleep made stale", async () => {
+      const held = await connected();
+      // The wall clock moves on 10 s the monotonic clock never saw.
+      const slept = jest
+        .spyOn(Date, 'now')
+        .mockReturnValue(Date.now() + 10_000);
+      try {
+        const { params } = await sentDuring(() =>
+          held.connections.invoke(held.deviceId, 'terminal:task-spawn', [
+            spawn,
+          ]),
+        );
+        expect(params.expiry).toBeUndefined();
+      } finally {
+        slept.mockRestore();
+      }
+    });
+
+    // A session.clock reply the relay held through an outage was read
+    // before it (CAN-9335).
+    describe('across a relay outage during a clock read', () => {
+      /**
+       * Starts a clock read whose reply the relay holds, runs `during` while
+       * it is pending, then drops the relay while the host's clock moves on
+       * 70 s, past a spawn's 60 s, and resumes the session.
+       */
+      const outageDuringRead = async (
+        during: (held: Awaited<ReturnType<typeof connected>>) => unknown = () =>
+          undefined,
+      ): Promise<Awaited<ReturnType<typeof connected>>> => {
+        const time = { wall: 1_000_000, monotonic: 5_000, resumes: 0 };
+        const held = await connected({
+          hostClock: {
+            wall: () => time.wall,
+            monotonic: () => time.monotonic,
+            resumes: () => time.resumes,
+          },
+        });
+        const outage = fixture as ControllerFixture;
+        outage.relay.hold();
+        // A base this computer's sleep made stale starts a read; the spawn
+        // goes out without an expiry.
+        const request = jest.spyOn(RpcPeer.prototype, 'request');
+        const slept = jest
+          .spyOn(Date, 'now')
+          .mockReturnValue(Date.now() + 10_000);
+        void held.connections
+          .invoke(held.deviceId, 'terminal:task-spawn', [spawn])
+          .catch(() => undefined);
+        await waitUntil(
+          () =>
+            request.mock.calls.some(
+              ([method]) => method === REMOTE_METHODS.sessionClock,
+            ),
+          'the clock read went out',
+        );
+        slept.mockRestore();
+        request.mockRestore();
+        await during(held);
+        // The host answers; its replies wait at the relay.
+        await waitUntil(() => outage.relay.held() >= 2, 'the host answered');
+        const { restore } = outage.relay.outage();
+        await waitUntil(
+          () =>
+            held.connections.connectionState(held.deviceId)?.status !==
+            'connected',
+          'suspended',
+        );
+        time.wall += 70_000;
+        time.monotonic += 70_000;
+        restore();
+        await waitUntil(
+          () =>
+            held.connections.connectionState(held.deviceId)?.status ===
+            'connected',
+          'resumed',
+        );
+        return held;
+      };
+
+      it('reads the clock again, so a spawn after the resume is stamped on the host clock as it is now', async () => {
+        const held = await outageDuringRead();
+        const outcome = await held.connections
+          .invoke(held.deviceId, 'terminal:task-spawn', [spawn])
+          .then(
+            () => 'ran',
+            (error: unknown) => String(error),
+          );
+        expect(outcome).toBe('ran');
+      });
+
+      it('refuses a spawn whose wait on the read spanned the suspension', async () => {
+        let waited: Promise<unknown> = Promise.resolve();
+        await outageDuringRead((held) => {
+          waited = held.connections
+            .invoke(held.deviceId, 'terminal:task-spawn', [spawn])
+            .then(
+              () => 'ran',
+              (error: unknown) => String(error),
+            );
+        });
+        // Refused here, before it went out, not by the host on a stale clock.
+        expect(await waited).toContain('is resuming');
+      });
+    });
+
+    it('refuses a spawn sent while its session is suspended, as before, and waits on no clock read for other calls', async () => {
+      const held = await connected();
+      const settled = jest.spyOn(
+        RemoteHostConnection.prototype,
+        'clockSettled',
+      );
+      const request = jest.spyOn(RpcPeer.prototype, 'request');
+      const sentInvoke = (): boolean =>
+        request.mock.calls.some(([method]) => method === REMOTE_METHODS.invoke);
+      try {
+        await held.connections.invoke(held.deviceId, 'chat:get-state', [scope]);
+        expect(settled).not.toHaveBeenCalled();
+        request.mockClear();
+        // A clock read is under way when each spawn is made (each replaces the
+        // last, so the second spawn never sees the first, already-finished read).
+        let finish: () => void = () => undefined;
+        const pendingRead = (): void => {
+          settled.mockReturnValue(
+            new Promise<void>((resolve) => {
+              finish = resolve;
+            }),
+          );
+        };
+        const spawnNow = (): Promise<string> =>
+          held.connections
+            .invoke(held.deviceId, 'terminal:task-spawn', [spawn])
+            .then(
+              () => 'sent',
+              () => 'refused',
+            );
+
+        // Made while suspended: refused at once, without waiting on the read,
+        // even though the session resumes as the read finishes.
+        pendingRead();
+        let status = jest
+          .spyOn(RemoteHostConnection.prototype, 'status', 'get')
+          .mockReturnValue('connecting');
+        let answered = false;
+        const whileSuspended = spawnNow().finally(() => {
+          answered = true;
+        });
+        await waitUntil(
+          () => answered || settled.mock.calls.length > 0,
+          'the spawn checked its session or waited on the read',
+        );
+        status.mockRestore();
+        finish();
+        expect(await whileSuspended).toBe('refused');
+        expect(settled).not.toHaveBeenCalled();
+
+        // Suspended while it waited on the read: refused once it settles.
+        pendingRead();
+        const waited = spawnNow();
+        await waitUntil(
+          () => settled.mock.calls.length > 0,
+          'waiting on the read',
+        );
+        status = jest
+          .spyOn(RemoteHostConnection.prototype, 'status', 'get')
+          .mockReturnValue('connecting');
+        finish();
+        expect(await waited).toBe('refused');
+        status.mockRestore();
+        expect(sentInvoke()).toBe(false);
+      } finally {
+        request.mockRestore();
+        settled.mockRestore();
+      }
+    });
   });
 
   it("names a paired call its computer didn't answer in time, and only a paired call", () => {

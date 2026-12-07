@@ -1,16 +1,7 @@
-import type {
-  AiGatewayHarness,
-  AiGatewayModelFamily,
-} from '@canopy/protocol/ai-gateway-models';
+import type { AiGatewayModelFamily } from '@canopy/protocol/ai-gateway-models';
 import type { CodexConfig } from '../lib/codex-model-config';
-
-/** Execution harness selected for a model. Source and harness are independent. */
-export type ModelHarness =
-  | AiGatewayHarness
-  | 'cursor'
-  | 'copilot'
-  | 'opencode'
-  | 'antigravity';
+import type { ModelHarness } from '@canopy/agent-transcript/chat-state/model-harnesses';
+export type { ModelHarness } from '@canopy/agent-transcript/chat-state/model-harnesses';
 
 export type ModelHarnessSource =
   | 'claude-managed'

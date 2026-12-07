@@ -30,6 +30,8 @@ import type {
   ChatInterfaceMode,
 } from '@canopy/agent-transcript';
 import type { ChatTabPluginSelections } from '../types';
+import type { DeferredToolsReloadState } from '@canopy/agent-transcript/chat-state/deferred-tools';
+export type { DeferredToolsReloadState } from '@canopy/agent-transcript/chat-state/deferred-tools';
 
 // ---------------------------------------------------------------------------
 // Shared enums
@@ -302,28 +304,6 @@ export interface DeferredToolsReloadAdditions {
   pluginRefs: ChatTabPluginSelections['pluginRefs'];
   mcpServerRefs: NonNullable<ChatTabPluginSelections['mcpServerRefs']>;
 }
-
-// ---------------------------------------------------------------------------
-// Reload lifecycle types
-// ---------------------------------------------------------------------------
-
-/**
- * Non-terminal progression states plus the successful terminal state
- * (`completed`). See {@link DeferredToolsReloadFailureOutcome} for the
- * unsuccessful terminal outcomes.
- *
- * ```text
- * idle → result_pending → ui_prepared → interrupting → enabling → resuming → completed
- * ```
- */
-export type DeferredToolsReloadState =
-  | 'idle'
-  | 'result_pending'
-  | 'ui_prepared'
-  | 'interrupting'
-  | 'enabling'
-  | 'resuming'
-  | 'completed';
 
 /** Unsuccessful terminal outcomes of the reload lifecycle. */
 export type DeferredToolsReloadFailureOutcome =

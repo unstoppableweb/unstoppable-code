@@ -540,6 +540,11 @@ interface DaemonCoreOptions {
    */
   readonly workspaceInstructions?: RuntimeModule;
   /**
+   * `core.initiatedWork.source.get` over the data root (CAN-9076), bundled or
+   * split; binding an organization's hooks stays with Electron main.
+   */
+  readonly hookSources?: RuntimeModule;
+  /**
    * The annotation document and thread reads over the data root (CAN-4735),
    * bundled or split; the writes stay with Electron main.
    */
@@ -549,6 +554,8 @@ interface DaemonCoreOptions {
    * split; Electron main keeps every archive write.
    */
   readonly archiveReads?: RuntimeModule;
+  /** The plugin cache's source list, read-only (CAN-9057); the writes stay with Electron main. */
+  readonly catalogSourceList?: RuntimeModule;
   readonly identity: CanopyRuntimeIdentity;
   /** Extra core services; tests use one to drive health-change events. */
   readonly services?: readonly RuntimeService[];
@@ -660,8 +667,10 @@ function coreModules(options: DaemonCoreOptions): RuntimeModule[] {
     ...(options.planDetected ? [options.planDetected] : []),
     ...(options.planReads ? [options.planReads] : []),
     ...(options.workspaceInstructions ? [options.workspaceInstructions] : []),
+    ...(options.hookSources ? [options.hookSources] : []),
     ...(options.annotationReads ? [options.annotationReads] : []),
     ...(options.archiveReads ? [options.archiveReads] : []),
+    ...(options.catalogSourceList ? [options.catalogSourceList] : []),
   ];
 }
 

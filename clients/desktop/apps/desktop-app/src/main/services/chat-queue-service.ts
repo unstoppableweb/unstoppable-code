@@ -463,6 +463,16 @@ export type ChatQueuePersistenceMutation =
       outcome: 'cancelled' | 'failed';
     };
 
+/**
+ * A remote controller's Run now authority over one queued row (CAN-9227):
+ * the controller's pairing check, and whether the row was parked before the
+ * first press, which it returns to if that authority goes void.
+ */
+interface RunNowGrant {
+  readonly controllerCheck: ChatPairingCheck;
+  readonly prePress: 'parked' | 'queued';
+}
+
 interface HostQueuedMessage extends PersistedHostQueuedMessage {
   ordinaryOnly?: boolean;
   editLocked?: boolean;
@@ -488,6 +498,12 @@ interface HostQueuedMessage extends PersistedHostQueuedMessage {
    * after a restart has none (CAN-7877).
    */
   canCommit?: ChatPairingCheck;
+  /**
+   * Transient: the Run now grant a remote controller's press attached to this
+   * row when its dequeue committed (CAN-9227). The row's next automatic send
+   * is held to it. Never saved, shown or taken from a request.
+   */
+  runNowGrant?: RunNowGrant;
   /**
    * Host-only: read back from durable storage with #11341's remoteInput mark,
    * so no live pairing check exists for its sender. Never saved or shown.
@@ -1165,6 +1181,7 @@ function mergeableWatcherParts(
         // A remote send's row carries its own pairing check (CAN-7877): it
         // never merges, so no row ever mixes input under different checks.
         row.canCommit !== undefined ||
+        row.runNowGrant !== undefined ||
         isHeldRemoteRow(row),
     ) ||
     previous.origin !== next.origin ||
@@ -4766,6 +4783,9 @@ export class ChatQueueService {
     const restoredAsyncQuestionId = message.request.asyncQuestionId;
     const revision = (message.revision ?? 1) + 1;
     const applyEdit = (row: HostQueuedMessage): void => {
+      // An edit is its own action on the row: no earlier Run now grant
+      // carries over to the edited text (CAN-9227).
+      delete row.runNowGrant;
       const {
         asyncQuestionId: _asyncQuestionId,
         remoteSenderLabel: priorSenderLabel,
@@ -4838,6 +4858,7 @@ export class ChatQueueService {
       const previousWatcherConsolidationBoundary =
         message.watcherConsolidationBoundary;
       const previousRevision = message.revision;
+      const previousRunNowGrant = message.runNowGrant;
       applyEdit(message);
       try {
         const persistence = this.broadcast(
@@ -4869,6 +4890,9 @@ export class ChatQueueService {
             };
         if (previousRevision === undefined) delete message.revision;
         else message.revision = previousRevision;
+        // The edit never happened, so neither did its drop of the grant.
+        if (previousRunNowGrant && message.runNowGrant === undefined)
+          message.runNowGrant = previousRunNowGrant;
         if (previousWatcherParts) message.watcherParts = previousWatcherParts;
         else delete message.watcherParts;
         if (previousWatcherConsolidationBoundary) {
@@ -5344,6 +5368,10 @@ export class ChatQueueService {
       this.clearBackgroundWorkHold(entry, message.id);
       this.committedMessageFallbackRetries.delete(rowKey);
       if (releasesHold) delete message.heldRemote;
+      const earlierGrant = message.runNowGrant;
+      const prePress =
+        earlierGrant?.prePress ??
+        (entry.externalRetryParked === message.id ? 'parked' : 'queued');
       entry.queue.splice(index, 1);
       // A remote Run now clears its row's explicit-retry park only once its
       // dispatch returns, so a refusal leaves the park as a newer send left
@@ -5370,7 +5398,26 @@ export class ChatQueueService {
           },
           { type: 'force', request: message.request },
           commandResult,
-          canCommit ? { canCommit, undo } : undefined,
+          canCommit
+            ? {
+                canCommit,
+                undo: (): void => {
+                  undo();
+                  // A refused press leaves no grant of its own: the row keeps
+                  // whatever grant it had before (CAN-9227).
+                  if (earlierGrant) message.runNowGrant = earlierGrant;
+                  else delete message.runNowGrant;
+                },
+              }
+            : undefined,
+          // A Run now's authority takes effect only once its dequeue commits
+          // (CAN-9227): it replaces an earlier grant then, and this computer's
+          // own Run now ends any.
+          (): void => {
+            if (canCommit)
+              message.runNowGrant = { controllerCheck: canCommit, prePress };
+            else delete message.runNowGrant;
+          },
         );
       } catch (error) {
         controllerRefused = error instanceof ChatSendAuthorizationRevokedError;
@@ -5382,8 +5429,9 @@ export class ChatQueueService {
           canCommit &&
           !controllerRefused &&
           entry.externalRetryParkGeneration === parkGenerationAtDispatch
-        )
+        ) {
           this.clearExternalRetryPark(entry, message.id);
+        }
       }
       if (entry.creditHold === creditHoldAtStart) delete entry.creditHold;
       this.markSteeringEligibility(entry);
@@ -7058,6 +7106,25 @@ export class ChatQueueService {
           return;
         }
       }
+      // The controller whose Run now grant holds this row has unpaired since
+      // (CAN-9227): its grant is void and nothing is sent on its behalf. The
+      // row returns to how it was before the press. A row whose own sender is
+      // revoked too is cancelled below, unsent.
+      const grant = message.runNowGrant;
+      if (
+        grant &&
+        message.canCommit?.() !== false &&
+        !grant.controllerCheck()
+      ) {
+        delete message.runNowGrant;
+        if (grant.prePress === 'parked') {
+          entry.externalRetryParked = message.id;
+          entry.externalRetryParkGeneration =
+            (entry.externalRetryParkGeneration ?? 0) + 1;
+          this.broadcastBestEffort(target, entry);
+          return;
+        }
+      }
       if (this.isEffectivelyLocked(message)) return;
       // A remote change reaches the queue only once its pairing-checked save
       // commits (CAN-7877): dequeue after that save settles, so a row it
@@ -7084,14 +7151,25 @@ export class ChatQueueService {
         this.broadcastBestEffort(target, entry);
         return;
       }
+      const runNowCheck = dequeued.runNowGrant?.controllerCheck;
       try {
-        await this.dispatchDequeued(dequeued, entry, (): void => {
-          let restoreIndex = 0;
-          entry.queue.forEach((row, position) => {
-            if (rowIdsAhead.has(row.id)) restoreIndex = position + 1;
-          });
-          this.insertQueuedMessage(entry, dequeued, restoreIndex);
-        });
+        await this.dispatchDequeued(
+          dequeued,
+          entry,
+          (): void => {
+            let restoreIndex = 0;
+            entry.queue.forEach((row, position) => {
+              if (rowIdsAhead.has(row.id)) restoreIndex = position + 1;
+            });
+            this.insertQueuedMessage(entry, dequeued, restoreIndex);
+          },
+          undefined,
+          undefined,
+          // That controller's check holds through the handoff, as its Run now's did.
+          runNowCheck
+            ? { canCommit: runNowCheck, undo: (): void => undefined }
+            : undefined,
+        );
       } catch {
         // Dispatch failures already reset turnActive in dispatchDequeued();
         // swallow so fire-and-forget drain callers never reject unhandled.
@@ -7165,6 +7243,8 @@ export class ChatQueueService {
       readonly canCommit: ChatPairingCheck;
       readonly undo: () => void;
     },
+    /** Run once the dequeue save has committed (a Run now's grant, CAN-9227). */
+    onDequeueCommit?: () => void,
   ): Promise<ChatQueueDispatchResult> {
     if (entry.reservation) {
       restore();
@@ -7200,14 +7280,17 @@ export class ChatQueueService {
     // paired. The row's check runs first, so a row whose own sender is gone
     // is retired as in the drain.
     let actorRefused = false;
+    const rowCheck = message.canCommit;
     const actorCheck: ChatPairingCheck | undefined = actor
       ? (): boolean => {
+          // A row whose own sender is revoked is retired unsent below,
+          // whatever the actor's state: no actor refusal puts it back (CAN-9227).
+          if (rowCheck?.() === false) return false;
           if (actor.canCommit()) return true;
           actorRefused = true;
           return false;
         }
       : undefined;
-    const rowCheck = message.canCommit;
     const canDispatch: ChatPairingCheck | undefined =
       rowCheck && actorCheck
         ? (): boolean => rowCheck() && actorCheck()
@@ -7293,6 +7376,7 @@ export class ChatQueueService {
         persistence = this.broadcast(message.request, entry, mutation);
       }
       if (persistence) await persistence;
+      onDequeueCommit?.();
       if (
         entry.authenticationPause !== undefined ||
         entry.worktreeSetupHold !== undefined ||
@@ -7730,6 +7814,15 @@ export class ChatQueueService {
           entry,
           message.request.userMessageId,
         );
+        // An agent's accepted input it ended unsent is settled too, so no
+        // sender waits on it as pending (CAN-8900); a deletion freeze keeps
+        // the save for its rollback.
+        if (message.request.agentSenderProvenance)
+          await this.persistStopSaveUntilDurable(message.request, entry, {
+            type: 'settle-agent-input',
+            request: message.request,
+            reason: 'Stopped before it was sent.',
+          });
         this.removeDispatchOwners(message.request, entry, {
           token: dispatchOwner,
         });

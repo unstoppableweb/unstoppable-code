@@ -3,6 +3,7 @@ import {
   type CoreWorkspaceLifecycleHandlers,
   type CoreWorkspaceLifecycleHost,
 } from '@canopy/core-runtime/node/workspace/lifecycle-commands';
+import { LOCAL_DESKTOP_AUTHORITY_ID } from './desktop-runtime-identity';
 
 // Loaded on the first lifecycle command, because the host modules import back
 // into the runtime.
@@ -39,5 +40,9 @@ const desktopWorkspaceLifecycleHost: CoreWorkspaceLifecycleHost = {
 export function createCoreWorkspaceLifecycleAdapter(
   host: CoreWorkspaceLifecycleHost = desktopWorkspaceLifecycleHost,
 ): { instructions: CoreWorkspaceLifecycleHandlers } {
-  return { instructions: createCoreWorkspaceLifecycleHandlers(host) };
+  return {
+    instructions: createCoreWorkspaceLifecycleHandlers(host, {
+      authorityId: LOCAL_DESKTOP_AUTHORITY_ID,
+    }),
+  };
 }

@@ -213,6 +213,7 @@ function answer(world: World, command: GitReadCommand): GitReadOutput {
       throw new Error('ls-files runs through listIgnoredPathsSelected');
     case 'git-symbolic-head':
     case 'git-ref-object':
+    case 'git-origin-ref-object':
     case 'git-merge-base':
     case 'git-head-commit':
     case 'git-branch-refs':

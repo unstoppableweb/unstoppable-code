@@ -72,12 +72,22 @@
 //                                  //   status, attentionReason, linkedAt }
 //       computers: [...],          // as for Slack
 //     },
-//     webhook: {                   // Messaging apps → Webhook (CAN-9006);
+//     webhook: {                   // Webhooks → Message webhooks (CAN-9006);
 //                                  // absent: not offered, read 404
 //       tokens: [...],             // { tokenId, name, computer, lastUsedAt,
 //                                  //   createdAt }
 //       computers: [...],          // as slack.computers
 //     },
+//     workflowWebhooks: {          // Webhooks → Workflow webhooks; absent:
+//                                  // read answers available: false
+//       bindings: [...],           // WorkflowWebhookBindingView shape
+//       computers: [...],          // as slack.computers
+//       catalog: { workflows, projects }, // every online computer's catalog
+//     },
+//     desktopSetup: {              // Messaging desktop setup (Bearer `csk_`):
+//       refusal: null,             // a code both routes answer 409 with;
+//       computerName: 'This Mac',  // the name setup adds this computer as
+//     },                           // to the Telegram and webhook computers
 //     viewer: { id?, name?, email? },
 //     incomingInvitations: [...],  // { id, organization, role, invitedByName, createdAt, expiresAt }
 //     organizations: [...],        // defaultHostedSettingsOrganizations() shape
@@ -173,6 +183,10 @@ export const HOSTED_SETTINGS_SESSION_COOKIE = 'better-auth.session_token';
 export const HOSTED_SETTINGS_TWO_FACTOR_COOKIE = 'canopy.two_factor_verified';
 
 const MINT_PATH = /^\/api\/v1\/([^/]+)\/auth-link$/;
+const DESKTOP_SETUP_PATH = /^\/api\/v1\/messaging\/desktop-setup(\/prepare)?$/;
+/** The account's hosted root and this computer's remote id, as set up. */
+const DESKTOP_SETUP_ROOT_DEVICE = 'mockHostedRootDevice00';
+const DESKTOP_SETUP_REMOTE_ID = '7e57c0de-0000-4000-8000-00000000d5e7';
 const CONSUME_PATH = /^\/api\/v1\/([^/]+)\/auth-link\/consume$/;
 const CONTROL_PATH = /^\/__mock\/hosted-settings\/([^/]+)(\/.*)?$/;
 const UNAUTHENTICATED_LOG_PATH = '/__mock/hosted-settings-unauthenticated';
@@ -343,6 +357,15 @@ function initialState(config, scenario) {
       ? {
           tokens: clone(config.webhook.tokens ?? []),
           computers: clone(config.webhook.computers ?? []),
+        }
+      : null,
+    workflowWebhooks: config.workflowWebhooks
+      ? {
+          bindings: clone(config.workflowWebhooks.bindings ?? []),
+          computers: clone(config.workflowWebhooks.computers ?? []),
+          catalog: clone(
+            config.workflowWebhooks.catalog ?? { workflows: [], projects: [] },
+          ),
         }
       : null,
     slack: config.slack
@@ -546,6 +569,56 @@ function mintBehavior(config, attempt) {
   if (!Array.isArray(mint)) return mint;
   if (mint.length === 0) return 'ok';
   return mint[Math.min(attempt, mint.length - 1)];
+}
+
+/**
+ * The messaging desktop setup routes (Bearer `csk_`): prepare answers the
+ * hosted root; setup "pairs" by adding this computer to the scenario's
+ * Telegram and webhook computers and answers its remote id. No relay runs.
+ */
+async function handleDesktopSetup(request, response, url, prepare) {
+  const key = keyFromBearer(request);
+  if (!key?.startsWith('csk_')) return false;
+  const state = stateForKey(key);
+  if (!state) return false;
+  const ctx = createContext(request, response, url, key, state);
+  recordOperation(
+    ctx,
+    prepare ? 'messaging.desktopSetup.prepare' : 'messaging.desktopSetup',
+  );
+  const body = await readJsonBody(request);
+  if (
+    !isRecord(body) ||
+    typeof body.channel !== 'string' ||
+    typeof body.deviceId !== 'string'
+  ) {
+    respond(ctx, 400, { error: 'invalid_request', code: 'invalid_request' });
+    return true;
+  }
+  ctx.entry.body = { channel: body.channel, repair: body.repair ?? null };
+  const config = configForKey(key);
+  const setup = isRecord(config.desktopSetup) ? config.desktopSetup : {};
+  if (typeof setup.refusal === 'string') {
+    respond(ctx, 409, { error: setup.refusal, code: setup.refusal });
+    return true;
+  }
+  if (prepare) {
+    respond(ctx, 200, { controllerDeviceId: DESKTOP_SETUP_ROOT_DEVICE });
+    return true;
+  }
+  const computer = {
+    remoteId: DESKTOP_SETUP_REMOTE_ID,
+    name: setup.computerName ?? 'This Mac',
+    online: true,
+    deviceId: body.deviceId,
+  };
+  for (const slice of [state.telegram, state.webhook, state.slack]) {
+    if (!slice) continue;
+    if (!slice.computers.some((each) => each.remoteId === computer.remoteId))
+      slice.computers.unshift(clone(computer));
+  }
+  respond(ctx, 200, { remoteId: DESKTOP_SETUP_REMOTE_ID });
+  return true;
 }
 
 async function handleMint(request, response, url, namespace) {
@@ -1226,14 +1299,185 @@ const OPERATION_ROUTES = [
     path: /^\/api\/v1\/settings\/webhook-tokens\/([^/]+)$/,
     handle(ctx, match) {
       const tokenId = decodeURIComponent(match[1]);
+      // Message and workflow tokens share the one revoke.
+      let revoked = false;
+      for (const binding of ctx.state.workflowWebhooks?.bindings ?? []) {
+        const kept = binding.tokens.filter(
+          (token) => token.tokenId !== tokenId,
+        );
+        revoked ||= kept.length !== binding.tokens.length;
+        binding.tokens = kept;
+      }
       const before = ctx.state.webhook?.tokens.length ?? 0;
       if (ctx.state.webhook)
         ctx.state.webhook.tokens = ctx.state.webhook.tokens.filter(
           (token) => token.tokenId !== tokenId,
         );
-      if ((ctx.state.webhook?.tokens.length ?? 0) === before)
-        return respond(ctx, 404, { error: 'Not found' });
+      revoked ||= (ctx.state.webhook?.tokens.length ?? 0) !== before;
+      if (!revoked) return respond(ctx, 404, { error: 'Not found' });
       respond(ctx, 200, { ok: true });
+    },
+  },
+
+  /* Webhooks → Workflow webhooks ---------------------------------------- */
+  {
+    operation: 'account.webhook.workflows.read',
+    method: 'GET',
+    path: /^\/api\/v1\/settings\/workflow-webhooks$/,
+    handle(ctx) {
+      const state = ctx.state.workflowWebhooks;
+      if (!state)
+        return respond(ctx, 200, {
+          available: false,
+          bindings: [],
+          computers: [],
+        });
+      const key = ctx.url.searchParams.get('workflowKey');
+      respond(ctx, 200, {
+        available: true,
+        bindings: clone(
+          state.bindings.filter(
+            (binding) => key === null || binding.workflow.key === key,
+          ),
+        ),
+        computers: clone(state.computers),
+      });
+    },
+  },
+  {
+    operation: 'account.webhook.workflows.catalog.read',
+    method: 'GET',
+    path: /^\/api\/v1\/settings\/workflow-webhooks\/catalog$/,
+    handle(ctx) {
+      const state = ctx.state.workflowWebhooks;
+      const computer = state?.computers.find(
+        (candidate) =>
+          candidate.remoteId === ctx.url.searchParams.get('remoteId'),
+      );
+      if (!state || !computer)
+        return respond(ctx, 200, { ok: false, reason: 'computer_not_paired' });
+      if (!computer.online)
+        return respond(ctx, 200, { ok: false, reason: 'computer_offline' });
+      respond(ctx, 200, { ok: true, catalog: clone(state.catalog) });
+    },
+  },
+  {
+    operation: 'account.webhook.workflows.publish',
+    method: 'POST',
+    path: /^\/api\/v1\/settings\/workflow-webhooks$/,
+    handle(ctx) {
+      const state = ctx.state.workflowWebhooks;
+      const body = isRecord(ctx.body) ? ctx.body : {};
+      const config = isRecord(body.config) ? body.config : null;
+      const computer = state?.computers.find(
+        (candidate) => candidate.remoteId === body.remoteId,
+      );
+      if (!state || !config || !computer)
+        return respond(ctx, 400, { error: 'Invalid request' });
+      const workflow = state.catalog.workflows.find(
+        (candidate) =>
+          JSON.stringify(candidate.ref) === JSON.stringify(config.workflow),
+      );
+      const existing = state.bindings.find(
+        (binding) =>
+          binding.bindingId === body.bindingId ||
+          binding.publicationKey === body.publicationKey,
+      );
+      const bindingId =
+        existing?.bindingId ??
+        `${String(state.bindings.length + 1).padStart(8, '0')}-0000-4000-8000-00000000b1d0`;
+      const exposedInputs = {};
+      for (const name of config.inputs.exposed)
+        exposedInputs[name] = workflow?.inputs[name] ?? {
+          type: 'string',
+          required: false,
+          hasDefault: false,
+        };
+      const now = new Date().toISOString();
+      const binding = {
+        bindingId,
+        name: config.name,
+        state: 'enabled',
+        computer: clone(computer),
+        workflow: {
+          ref: clone(config.workflow),
+          key: workflow?.key ?? 'unknown',
+          name: workflow?.name ?? 'Workflow',
+        },
+        destination: {
+          value: clone(config.destination),
+          label:
+            config.destination.kind === 'global'
+              ? 'No project'
+              : config.destination.kind === 'project'
+                ? 'Project folder'
+                : 'Existing task',
+        },
+        revision: '0123456789abcdef',
+        definitionRevision: body.definitionRevision,
+        currentDefinitionRevision: null,
+        exposedInputs,
+        fixedInputNames: [
+          ...Object.keys(config.inputs.fixed),
+          ...(Array.isArray(body.retainedFixed) ? body.retainedFixed : []),
+        ],
+        outputs: clone(config.outputs),
+        queue: clone(config.queue),
+        tokens: existing ? existing.tokens : [],
+        recentRuns: existing ? existing.recentRuns : [],
+        publicationError: null,
+        publicationKey: body.publicationKey,
+        createdAt: existing?.createdAt ?? now,
+        updatedAt: now,
+      };
+      state.bindings = [
+        binding,
+        ...state.bindings.filter((each) => each.bindingId !== bindingId),
+      ];
+      respond(ctx, 200, { ok: true, binding: clone(binding) });
+    },
+  },
+  {
+    operation: 'account.webhook.workflows.disable',
+    method: 'POST',
+    path: /^\/api\/v1\/settings\/workflow-webhooks\/([^/]+)\/disable$/,
+    handle(ctx, match) {
+      const binding = ctx.state.workflowWebhooks?.bindings.find(
+        (each) => each.bindingId === decodeURIComponent(match[1]),
+      );
+      if (!binding) return respond(ctx, 404, { error: 'Not found' });
+      binding.state = 'disabled';
+      respond(ctx, 200, { binding: clone(binding) });
+    },
+  },
+  {
+    operation: 'account.webhook.workflows.tokens.create',
+    method: 'POST',
+    path: /^\/api\/v1\/settings\/workflow-webhooks\/([^/]+)\/tokens$/,
+    handle(ctx, match) {
+      const binding = ctx.state.workflowWebhooks?.bindings.find(
+        (each) => each.bindingId === decodeURIComponent(match[1]),
+      );
+      const name = isRecord(ctx.body) ? ctx.body.name : undefined;
+      if (!binding)
+        return respond(ctx, 200, { ok: false, reason: 'binding_not_found' });
+      if (binding.state !== 'enabled')
+        return respond(ctx, 200, { ok: false, reason: 'binding_not_enabled' });
+      if (typeof name !== 'string' || name.trim() === '')
+        return respond(ctx, 400, { error: 'Name is required' });
+      const token = {
+        tokenId: `0000000${binding.tokens.length + 1}-0000-4000-8000-00000000c0de`,
+        name: name.trim(),
+        lastUsedAt: null,
+        createdAt: new Date().toISOString(),
+      };
+      binding.tokens.unshift(token);
+      // A fixed fake value: never a real token.
+      respond(ctx, 200, {
+        ok: true,
+        token: clone(token),
+        secret: `cwh_${'MOCKxWORKFLOWxTOKENxNOTxREAL'.padEnd(43, 'x')}`,
+      });
     },
   },
 
@@ -2804,6 +3048,16 @@ export async function handleHostedSettingsRequest(request, response, url) {
   if (control) {
     await handleControl(request, response, control);
     return true;
+  }
+
+  const desktopSetup = DESKTOP_SETUP_PATH.exec(pathname);
+  if (desktopSetup && method === 'POST') {
+    return handleDesktopSetup(
+      request,
+      response,
+      url,
+      desktopSetup[1] !== undefined,
+    );
   }
 
   const mint = MINT_PATH.exec(pathname);

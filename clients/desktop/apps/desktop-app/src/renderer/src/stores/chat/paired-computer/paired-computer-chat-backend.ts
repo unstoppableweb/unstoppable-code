@@ -29,7 +29,10 @@ import type {
   PairedComputerState,
   PairedComputerUpdate,
   PairedComputersApi,
+  TrackedPlanListWithSkippedResult,
   WorktreePrStatus,
+  WorkflowRunState,
+  ActivityReadWorkflowAgentTranscriptResponse,
   WorktreeSummaryData,
   WorktreeSummaryGeneratingEvent,
   WorktreeSummaryUpdatedEvent,
@@ -40,6 +43,7 @@ import type {
 } from '../../liveBackgroundTaskStore';
 import type { ChatInputDeliveryAction } from '@canopy/protocol/remote-control/shell';
 import { pairedComputerAddress } from '@/stores/remoteControlStore';
+import { deliverPairedPlansPush } from './activity-seam';
 import { isPairedSessionOver } from './connection-store';
 import {
   isCapabilityUnavailable,
@@ -94,6 +98,9 @@ import {
   isPairedLocalChatId,
   pairedLiveBgTasks,
   pairedLiveChatState,
+  pairedTrackedPlans,
+  pairedWorkflowRun,
+  pairedWorkflowAgentTranscript,
   pairedWorktreeSummary,
 } from './activity-reads';
 import { pairedWorktreePrStatus } from './pull-request-reads';
@@ -172,10 +179,22 @@ export interface PairedPrStatusPush {
   readonly status: WorktreePrStatus | null;
 }
 
+/**
+ * A paired task whose plans changed there, its ids qualified (CAN-7777): its
+ * bounded list is read again, rather than a pushed plan applied past it.
+ */
+export interface PairedPlansPush {
+  readonly projectId: string;
+  readonly worktreeId: string;
+}
+
 /** A paired task's summary push, its ids qualified (CAN-7777). */
 export type PairedSummaryPush =
   | ({ readonly kind: 'summary' } & WorktreeSummaryUpdatedEvent)
   | ({ readonly kind: 'generating' } & WorktreeSummaryGeneratingEvent);
+
+/** A paired chat by its qualified ids. */
+type PairedChatTarget = Parameters<typeof parsePairedDeviceTarget>[0];
 
 export interface PairedComputerChatBackendCore {
   readonly backend: ChatBackend;
@@ -233,6 +252,30 @@ export interface PairedComputerChatBackendCore {
   ) => Promise<WorktreeSummaryData | null>;
   readonly onSummaryPush: (cb: (push: PairedSummaryPush) => void) => () => void;
   /**
+   * Asks a paired task's computer to regenerate its summary (CAN-8903),
+   * where it announces `summaryRefresh`; the result arrives as its summary
+   * push.
+   */
+  readonly refreshWorktreeSummary: (scope: PairedTaskScope) => Promise<void>;
+  /**
+   * A paired chat's workflow run (CAN-8572), where that computer announces
+   * `workflowRuns`: named by ids only, validated, or null when it has none.
+   */
+  readonly readChatWorkflowRun: (
+    target: PairedChatTarget,
+    runId: string,
+  ) => Promise<WorkflowRunState | null>;
+  /**
+   * One of that run's agents' transcripts (CAN-9219), where that computer
+   * announces `workflowAgentTranscripts`: named by ids only, validated, or
+   * no lines.
+   */
+  readonly readChatWorkflowAgentTranscript: (
+    target: PairedChatTarget,
+    runId: string,
+    agentId: string,
+  ) => Promise<ActivityReadWorkflowAgentTranscriptResponse>;
+  /**
    * Asks a paired task's computer to look up its pull request with its own
    * GitHub credentials (CAN-7778), where it announces `pullRequestReads`;
    * the status arrives as a push, for a declared scope only, validated. A
@@ -245,6 +288,26 @@ export interface PairedComputerChatBackendCore {
   readonly onPrStatusPush: (
     cb: (push: PairedPrStatusPush) => void,
   ) => () => void;
+  /**
+   * A paired task's tracked plans (CAN-7777), where that computer announces
+   * `activityReads`: bounded and qualified, read only. Its pushes, for a
+   * declared scope only, likewise.
+   */
+  readonly readTrackedPlans: (
+    scope: PairedTaskScope,
+  ) => Promise<TrackedPlanListWithSkippedResult>;
+  readonly onPlansPush: (cb: (push: PairedPlansPush) => void) => () => void;
+  /**
+   * One `terminal` call on a paired task's computer (CAN-7779), where it
+   * announces `terminal`, with that computer's own ids: a reply that another
+   * account, a sign-out or an unpairing overtook is retired.
+   */
+  readonly invokeTerminal: (
+    deviceId: string,
+    channel: string,
+    request: Readonly<Record<string, unknown>>,
+    fence?: PairedFenceToken,
+  ) => Promise<unknown>;
   /**
    * Once the account is confirmed the same: replays the pushes held while
    * it was unconfirmed, in order, and reads every computer's approvals.
@@ -386,6 +449,11 @@ export type PairedQueueAction =
       readonly entryId: string;
       readonly text: string;
       readonly revision: number;
+    }
+  | {
+      readonly kind: 'force';
+      readonly entryId: string;
+      readonly revision?: number;
     }
   | {
       readonly kind: 'delivery';
@@ -853,6 +921,7 @@ export function createPairedComputerChatBackendCore(
   const liveTasksPushListeners = new Set<(event: LiveBgTasksPush) => void>();
   const summaryPushListeners = new Set<(push: PairedSummaryPush) => void>();
   const prStatusPushListeners = new Set<(push: PairedPrStatusPush) => void>();
+  const plansPushListeners = new Set<(push: PairedPlansPush) => void>();
 
   function requireApi(): PairedComputersApi {
     const api = options.getApi();
@@ -1365,6 +1434,26 @@ export function createPairedComputerChatBackendCore(
           for (const listener of prStatusPushListeners) listener(push);
           return;
         }
+        case 'tracked-plans:updated': {
+          // Only for a task in a scope this window declared.
+          if (
+            !isRecord(payload) ||
+            typeof payload.projectId !== 'string' ||
+            typeof payload.worktreeId !== 'string' ||
+            !isScopeDeclaredOnDevice(
+              device,
+              payload.projectId,
+              payload.worktreeId,
+            )
+          )
+            return;
+          const push: PairedPlansPush = {
+            projectId: qualifyPairedId(deviceId, payload.projectId),
+            worktreeId: qualifyPairedId(deviceId, payload.worktreeId),
+          };
+          for (const listener of plansPushListeners) listener(push);
+          return;
+        }
         case 'approval:auto-resolved': {
           if (!isApprovalAutoResolvedPayload(payload)) return;
           if (
@@ -1800,13 +1889,22 @@ export function createPairedComputerChatBackendCore(
                     ? {}
                     : { acquisitionId: action.acquisitionId }),
                 }
-              : {
-                  type: 'chat.edit_queued_message',
-                  chatId,
-                  queuedMessageId: action.entryId,
-                  text: action.text,
-                  queuedMessageRevision: action.revision,
-                };
+              : action.kind === 'force'
+                ? {
+                    type: 'chat.force_queued_message',
+                    chatId,
+                    queuedMessageId: action.entryId,
+                    ...(action.revision === undefined
+                      ? {}
+                      : { queuedMessageRevision: action.revision }),
+                  }
+                : {
+                    type: 'chat.edit_queued_message',
+                    chatId,
+                    queuedMessageId: action.entryId,
+                    text: action.text,
+                    queuedMessageRevision: action.revision,
+                  };
     const result = await dispatchToDevice(
       fence,
       deviceId,
@@ -1816,7 +1914,9 @@ export function createPairedComputerChatBackendCore(
           : 'deliveryActions'
         : action.kind === 'hold' || action.kind === 'edit'
           ? 'queueEdit'
-          : 'queue',
+          : action.kind === 'force'
+            ? 'queueRunNow'
+            : 'queue',
       'chat:command',
       [
         {
@@ -1968,12 +2068,22 @@ export function createPairedComputerChatBackendCore(
         return { commandId, reply };
       },
     });
-    return recovery.resolvePlanExit({
-      projectId: target.projectId,
-      worktreeId: target.worktreeId,
-      chatId: target.chatId,
-      approval: pairedPlanApprovalIds(target.deviceId, req.approval),
-    });
+    // Its plan write pushes no tracked-plans:updated there, so once it
+    // settles, applied or not, the task's plans are read again as that push
+    // would: the plans only, so no Summary read still out is retired.
+    return recovery
+      .resolvePlanExit({
+        projectId: target.projectId,
+        worktreeId: target.worktreeId,
+        chatId: target.chatId,
+        approval: pairedPlanApprovalIds(target.deviceId, req.approval),
+      })
+      .finally(() => {
+        deliverPairedPlansPush({
+          projectId: qualifyPairedId(target.deviceId, target.projectId),
+          worktreeId: qualifyPairedId(target.deviceId, target.worktreeId),
+        });
+      });
   }
 
   async function readPluginCatalog(
@@ -2000,7 +2110,11 @@ export function createPairedComputerChatBackendCore(
   function readTaskActivity<T>(
     scope: PairedTaskScope,
     channel: string,
-    parse: (deviceId: string, raw: unknown) => { readonly value: T } | null,
+    parse: (
+      deviceId: string,
+      raw: unknown,
+      task: PairedTaskScope,
+    ) => { readonly value: T } | null,
   ): Promise<T> {
     const task = parsePairedDeviceScope(scope);
     const readFence = pairedReadFence();
@@ -2014,10 +2128,50 @@ export function createPairedComputerChatBackendCore(
         pairedDeviceReadFence(task.deviceId) !== deviceFence
       )
         throw pairedComputerUnavailable('Paired computer activity');
-      const parsed = parse(task.deviceId, raw);
+      const parsed = parse(task.deviceId, raw, task);
       if (parsed === null)
         throw new Error('Unexpected activity from paired computer.');
       return requireConfirmedAccount(parsed.value);
+    });
+  }
+
+  function invokeTerminal(
+    deviceId: string,
+    channel: string,
+    request: Readonly<Record<string, unknown>>,
+    fence?: PairedFenceToken,
+  ): Promise<unknown> {
+    const readFence = pairedReadFence();
+    const deviceFence = pairedDeviceReadFence(deviceId);
+    return withHeldDevice(deviceId, 'terminal', async (device) => {
+      // A change goes out only while its fence holds, the account is
+      // confirmed and the computer is connected now: main never holds one
+      // through a reconnect, when another account could be confirmed.
+      if (
+        fence !== undefined &&
+        (fence.deviceId !== deviceId ||
+          !fence.isCurrent() ||
+          accountUnconfirmed() ||
+          device.state?.status !== 'connected')
+      )
+        throw pairedComputerUnavailable('Paired computer terminal');
+      const raw = await device.api.invoke(deviceId, channel, [request]);
+      if (pairedDeviceReadFence(deviceId) !== deviceFence)
+        throw pairedComputerUnavailable('Paired computer terminal');
+      if (pairedReadFence() !== readFence) {
+        // An account notice moved reads. A spawn keeps its shell once the
+        // check confirms the same account under its own fence, rather than
+        // leave it running there unseen (CAN-9439); anything else is dropped.
+        const keep =
+          channel === 'terminal:task-spawn' &&
+          fence !== undefined &&
+          ((await options.waitForAccountSettled?.()) ??
+            !accountUnconfirmed()) &&
+          fence.isCurrent() &&
+          pairedDeviceReadFence(deviceId) === deviceFence;
+        if (!keep) throw pairedComputerUnavailable('Paired computer terminal');
+      }
+      return requireConfirmedAccount(raw);
     });
   }
 
@@ -2061,6 +2215,21 @@ export function createPairedComputerChatBackendCore(
     ).then((raw) => raw === true);
   }
 
+  function refreshWorktreeSummary(scope: PairedTaskScope): Promise<void> {
+    const task = parsePairedDeviceScope(scope);
+    // A model run on that computer's credits, so it goes as a fenced
+    // dispatch, as its pull request refresh does: only while the pairing and
+    // account still hold.
+    return dispatchToDevice(
+      mintPairedFenceToken(task.deviceId),
+      task.deviceId,
+      'summaryRefresh',
+      IPC_CHANNELS.worktreeSummaryRefresh,
+      [{ projectId: task.projectId, worktreeId: task.worktreeId }],
+      (value): value is undefined => value === undefined,
+    ).then(() => undefined);
+  }
+
   function readWorktreeSummary(
     scope: PairedTaskScope,
   ): Promise<WorktreeSummaryData | null> {
@@ -2069,6 +2238,83 @@ export function createPairedComputerChatBackendCore(
       const value = raw === null ? null : pairedWorktreeSummary(raw);
       return raw !== null && value === null ? null : { value };
     });
+  }
+
+  function readTrackedPlans(
+    scope: PairedTaskScope,
+  ): Promise<TrackedPlanListWithSkippedResult> {
+    return readTaskActivity(scope, 'tracked-plans:list', (id, raw, task) => {
+      const value = pairedTrackedPlans(id, task, raw);
+      return value === null ? null : { value };
+    });
+  }
+
+  function readChatWorkflowRun(
+    target: PairedChatTarget,
+    runId: string,
+  ): Promise<WorkflowRunState | null> {
+    const chat = parsePairedDeviceTarget(target);
+    const readFence = pairedReadFence();
+    const deviceFence = pairedDeviceReadFence(chat.deviceId);
+    return withHeldDevice(chat.deviceId, 'workflowRuns', async (device) => {
+      const raw = await device.api.invoke(
+        chat.deviceId,
+        IPC_CHANNELS.activityReadChatWorkflowRun,
+        [
+          {
+            projectId: chat.projectId,
+            worktreeId: chat.worktreeId,
+            chatId: chat.chatId,
+            runId,
+          },
+        ],
+      );
+      if (
+        pairedReadFence() !== readFence ||
+        pairedDeviceReadFence(chat.deviceId) !== deviceFence
+      )
+        throw pairedComputerUnavailable('Paired computer workflow run');
+      return requireConfirmedAccount(
+        raw === null ? null : pairedWorkflowRun(raw),
+      );
+    });
+  }
+
+  function readChatWorkflowAgentTranscript(
+    target: PairedChatTarget,
+    runId: string,
+    agentId: string,
+  ): Promise<ActivityReadWorkflowAgentTranscriptResponse> {
+    const chat = parsePairedDeviceTarget(target);
+    const readFence = pairedReadFence();
+    const deviceFence = pairedDeviceReadFence(chat.deviceId);
+    return withHeldDevice(
+      chat.deviceId,
+      'workflowAgentTranscripts',
+      async (device) => {
+        const raw = await device.api.invoke(
+          chat.deviceId,
+          IPC_CHANNELS.activityReadChatWorkflowAgentTranscript,
+          [
+            {
+              projectId: chat.projectId,
+              worktreeId: chat.worktreeId,
+              chatId: chat.chatId,
+              runId,
+              agentId,
+            },
+          ],
+        );
+        if (
+          pairedReadFence() !== readFence ||
+          pairedDeviceReadFence(chat.deviceId) !== deviceFence
+        )
+          throw pairedComputerUnavailable(
+            "Paired computer workflow agent's transcript",
+          );
+        return requireConfirmedAccount(pairedWorkflowAgentTranscript(raw));
+      },
+    );
   }
 
   async function readPluginSelections(req: {
@@ -2852,8 +3098,14 @@ export function createPairedComputerChatBackendCore(
     onLiveTasksPush: (cb) => addListener(liveTasksPushListeners, cb),
     readWorktreeSummary,
     onSummaryPush: (cb) => addListener(summaryPushListeners, cb),
+    refreshWorktreeSummary,
+    readChatWorkflowRun,
+    readChatWorkflowAgentTranscript,
     refreshPullRequest,
     onPrStatusPush: (cb) => addListener(prStatusPushListeners, cb),
+    readTrackedPlans,
+    onPlansPush: (cb) => addListener(plansPushListeners, cb),
+    invokeTerminal,
     releaseHeldUpdates,
     setInterest,
     reacquireRemoteControlOffDevices,

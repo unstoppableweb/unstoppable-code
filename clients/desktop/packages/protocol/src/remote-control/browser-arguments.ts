@@ -440,6 +440,24 @@ export function browserSignInStopAllowed(args: readonly unknown[]): boolean {
 }
 
 /**
+ * A browser never writes a chat's pending system instructions, in a settings
+ * patch or a new tab's seed: another device's send carries only the ones
+ * this computer stored (CAN-9188, CAN-9213). Its own web chat never sets them.
+ */
+function browserChatCommandAllowed(args: readonly unknown[]): boolean {
+  const [envelope] = args;
+  const command = isRecord(envelope) ? envelope.command : undefined;
+  if (!isRecord(command)) return true;
+  const written =
+    command.type === 'chat.patch_tab_settings'
+      ? command.patch
+      : command.type === 'chat.create_tab'
+        ? command.seedTab
+        : undefined;
+  return !(isRecord(written) && 'pendingSystemInstructions' in written);
+}
+
+/**
  * Whether a browser controller may invoke `channel` with `args`, beyond the
  * allowlist. Channels without a policy here pass. The installed-item status
  * read takes no argument, and each installed-item change exactly one request,
@@ -458,6 +476,8 @@ export function browserInvocationAllowed(
   args: readonly unknown[],
 ): boolean {
   switch (channel) {
+    case REMOTE_IPC_CHANNELS.chatCommand:
+      return browserChatCommandAllowed(args);
     case REPOSITORY_OWNER_LOOKUP_CHANNEL:
       return browserRepositoryOwnerLookupAllowed(args);
     case REMOTE_IPC_CHANNELS.automationsListArchiveImpact: {
@@ -474,6 +494,21 @@ export function browserInvocationAllowed(
             target.chatIds.length > 0 &&
             target.chatIds.length <= ARCHIVE_SCHEDULE_IMPACT_MAX_CHAT_IDS &&
             target.chatIds.every(isArchiveScheduleScopeId)))
+      );
+    }
+    case REMOTE_IPC_CHANNELS.activityReadChatWorkflowRun: {
+      // A chat's workflow run (CAN-9286): the chat's ids and a `wf_` run id,
+      // which the host looks up in that chat's own launch receipt.
+      const [request] = args;
+      return (
+        args.length === 1 &&
+        isRecord(request) &&
+        hasExactKeys(request, ['projectId', 'worktreeId', 'chatId', 'runId']) &&
+        isArchiveScheduleScopeId(request.projectId) &&
+        isArchiveScheduleScopeId(request.worktreeId) &&
+        isArchiveScheduleScopeId(request.chatId) &&
+        typeof request.runId === 'string' &&
+        /^wf_[A-Za-z0-9_-]{1,128}$/.test(request.runId)
       );
     }
     case REMOTE_IPC_CHANNELS.installedItemsListStatus:

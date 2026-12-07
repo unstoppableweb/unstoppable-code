@@ -9,6 +9,7 @@ import {
   CanopyStreamCursorSchema,
   CanopyStreamEndSchema,
   CORE_CLIENT_LEASE_EVICTED,
+  CORE_ERROR_REFERENCE_CAPABILITY,
   CoreClientLeaseEvictedSchema,
   composeCanopyOperationEnvelopes,
   safeParseCanopySchema,
@@ -510,6 +511,12 @@ class ClientSession {
   private readonly budget = new ByteBudget(CONNECTION_BUDGET_BYTES);
   private closeReason: CanopyClientError | null = null;
   readonly leaseEvictions = new Set<(event: CoreClientLeaseEvicted) => void>();
+  /**
+   * Whether this connection announced it decodes failure references
+   * (CAN-8606). A reference any other connection receives is dropped, so
+   * only a host that asked for references gets them.
+   */
+  errorReferences = false;
 
   constructor(
     private readonly connection: CanopyFramedConnection,
@@ -875,11 +882,18 @@ class ClientSession {
     response: CanopyJsonRpcErrorResponse,
   ): CanopyClientError {
     return isCanopyLostReply(response)
-      ? forDefinition(
-          decodeCanopyClientResponseError(response.error),
-          definition,
-        )
+      ? forDefinition(this.decodeError(response.error), definition)
       : this.operationError(definition, response.error);
+  }
+
+  /** A reply's error, without a reference this connection did not ask for. */
+  private decodeError(error: unknown): CanopyClientError {
+    const decoded = decodeCanopyClientResponseError(error);
+    if (this.errorReferences || decoded.payload.referenceId === undefined)
+      return decoded;
+    const payload: CanopyErrorPayload = { ...decoded.payload };
+    delete payload.referenceId;
+    return new CanopyClientError(payload);
   }
 
   /** Errors outside the operation's declared schema fail closed as `internal`. */
@@ -887,7 +901,7 @@ class ClientSession {
     definition: Definition,
     error: unknown,
   ): CanopyClientError {
-    const decoded = decodeCanopyClientResponseError(error);
+    const decoded = this.decodeError(error);
     return safeParseCanopySchema(definition.error, decoded.payload).success
       ? decoded
       : clientError('internal', 'The core returned an undeclared error.');
@@ -1152,6 +1166,9 @@ export async function createCanopyClient(
       once: true,
       signal: session.signal,
     });
+    session.errorReferences = (options.clientCapabilities ?? []).includes(
+      CORE_ERROR_REFERENCE_CAPABILITY,
+    );
     const params = buildCanopyInitializeParams({
       clientName: options.clientName,
       clientVersion: options.clientVersion,

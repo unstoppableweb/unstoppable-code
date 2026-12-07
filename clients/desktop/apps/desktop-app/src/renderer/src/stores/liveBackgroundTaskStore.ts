@@ -404,7 +404,12 @@ export const useLiveBackgroundTaskStore = create<LiveBackgroundTaskState>(
       let kept = 0;
       let keptTasks = 0;
       for (const [chatId, chatState] of Array.from(merged.entries())) {
-        if (!chatState.sessionActive) continue;
+        if (!chatState.sessionActive) {
+          // A paired read still names a chat that ended, so its rows stop
+          // even when the read was capped (CAN-8927).
+          if (paired) chats[chatId] = { sessionActive: false, liveTasks: [] };
+          continue;
+        }
         // A paired task keeps those bounds once its pushes are merged in too.
         if (
           paired &&

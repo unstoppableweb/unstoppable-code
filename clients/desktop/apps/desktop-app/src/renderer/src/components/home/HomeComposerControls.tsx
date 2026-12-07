@@ -957,7 +957,7 @@ export function HomeComposerControls({
   // computer.
   const voiceMode = useComposerVoiceMode(null, !cloudTarget);
   const voiceModeActive = voiceMode?.active === true && !voiceRecording;
-  const voiceModeClient = voiceMode?.voice.voiceMode;
+  const voiceModeClient = voiceMode?.client;
   useEffect(() => {
     if (!voiceModeClient) return undefined;
     return voiceModeClient.onHomeTurn((text) => {

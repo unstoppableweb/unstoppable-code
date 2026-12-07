@@ -1,7 +1,11 @@
 import type { VaultIoClass, VaultMutationStep } from '../../vault/contracts';
 
 /** Core-internal port. Workers receive leases, never a vault or a writer. */
-export type GitHubCredentialPurpose = 'git-push' | 'git-fetch' | 'github-api';
+export type GitHubCredentialPurpose =
+  | 'git-push'
+  | 'git-fetch'
+  | 'github-api'
+  | 'github-api-write';
 export type GitHubCredentialReason =
   | 'absent'
   | 'stale'
@@ -57,7 +61,10 @@ export interface GitHubCredentialAudience {
     | 'worker.git.pull'
     | 'core.pullRequest.get'
     | 'core.pullRequest.list'
-    | 'core.pullRequest.mergeQueue.get';
+    | 'core.pullRequest.mergeQueue.get'
+    | 'core.pullRequest.create'
+    | 'core.pullRequest.update'
+    | 'core.pullRequest.merge';
   /** One dispatch, matching ExecutionSecretAudience.key. */
   readonly key: string;
 }
@@ -107,10 +114,14 @@ function validPurpose(request: GitHubCredentialLeaseRequest): boolean {
     : request.purpose === 'git-fetch'
       ? request.audience.operation === 'worker.git.fetch' ||
         request.audience.operation === 'worker.git.pull'
-      : request.purpose === 'github-api' &&
-        (request.audience.operation === 'core.pullRequest.get' ||
+      : request.purpose === 'github-api'
+        ? request.audience.operation === 'core.pullRequest.get' ||
           request.audience.operation === 'core.pullRequest.list' ||
-          request.audience.operation === 'core.pullRequest.mergeQueue.get');
+          request.audience.operation === 'core.pullRequest.mergeQueue.get'
+        : request.purpose === 'github-api-write' &&
+          (request.audience.operation === 'core.pullRequest.create' ||
+            request.audience.operation === 'core.pullRequest.update' ||
+            request.audience.operation === 'core.pullRequest.merge');
 }
 
 export function createGitHubCredentialLeasePort(options: {

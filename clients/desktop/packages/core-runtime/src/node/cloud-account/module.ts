@@ -86,14 +86,9 @@ export function cloudAccountCustodyView(
 /**
  * The custody operations name their failures; the CAN-4168 operations keep
  * their published codes, so their busy and unknown outcomes carry none beyond
- * `storageUnavailable`. `publishedUnfenced` is a published call with no
- * observation fence: replaying it would act on whatever is held by then.
+ * `storageUnavailable`.
  */
-type ErrorCodes =
-  | 'custody'
-  | 'published'
-  | 'publishedKeyed'
-  | 'publishedUnfenced';
+type ErrorCodes = 'custody' | 'published' | 'publishedKeyed';
 
 function inactive(): CanopyOperationError {
   return new CanopyOperationError({
@@ -101,6 +96,19 @@ function inactive(): CanopyOperationError {
     code: 'core.integration.cloudAccount.custodyInactive',
     message: 'This background service holds no account.',
     retry: { kind: 'never' },
+  });
+}
+
+/** A custody write without the generation it observed could undo a newer one. */
+function fenceRequired(): CanopyOperationError {
+  return new CanopyOperationError({
+    kind: 'failed_precondition',
+    code: 'core.integration.cloudAccount.fenceRequired',
+    message: 'Read the account and send its credential generation.',
+    retry: {
+      kind: 'after_refresh',
+      resource: 'core.integration.cloudAccount.custody.get',
+    },
   });
 }
 
@@ -117,9 +125,7 @@ function failed(
       retry:
         codes === 'publishedKeyed'
           ? { kind: 'same_idempotency_key', delayMs: 1_000 }
-          : codes === 'publishedUnfenced'
-            ? { kind: 'never' }
-            : { kind: 'same_request', delayMs: 1_000 },
+          : { kind: 'same_request', delayMs: 1_000 },
     });
   if (failure.reason === 'outcome_unknown')
     return new CanopyOperationError({
@@ -330,6 +336,7 @@ export function createCloudAccountModule(
           },
           { signal },
         ) => {
+          if (expectedCredentialGeneration === undefined) throw fenceRequired();
           const status = provisioned(
             endpointAuthority === options.endpointAuthority
               ? await authority.provision(
@@ -454,10 +461,7 @@ export function createCloudAccountModule(
           { expectedCredentialGeneration },
           { signal },
         ) => {
-          const codes =
-            expectedCredentialGeneration === undefined
-              ? 'publishedUnfenced'
-              : 'published';
+          if (expectedCredentialGeneration === undefined) throw fenceRequired();
           const superseded = (): CanopyOperationError =>
             new CanopyOperationError({
               kind: 'conflict',
@@ -469,15 +473,13 @@ export function createCloudAccountModule(
             });
           // Queued: an in-flight write is waited for, not reported unavailable.
           const observed = await authority.read({ settleMutations: true });
-          if (observed.kind === 'unavailable') throw failed(observed, codes);
+          if (observed.kind === 'unavailable')
+            throw failed(observed, 'published');
           const before = observed.kind === 'ok' ? observed.record : null;
           // A guest stays, as in the app; signed out answers signed out. A
           // stale fence still reports the replacement it missed.
           if (observed.kind === 'ok' && before && isGuestCloudAccount(before)) {
-            if (
-              expectedCredentialGeneration !== undefined &&
-              expectedCredentialGeneration !== observed.credentialGeneration
-            )
+            if (expectedCredentialGeneration !== observed.credentialGeneration)
               throw superseded();
             return { account: summary(before) };
           }
@@ -485,11 +487,10 @@ export function createCloudAccountModule(
             null,
             digestOf(before),
             signal,
-            expectedCredentialGeneration ??
-              (observed.kind === 'ok' ? observed.credentialGeneration : 0),
+            expectedCredentialGeneration,
           );
           if (outcome.kind === 'superseded') throw superseded();
-          provisioned(outcome, codes);
+          provisioned(outcome, 'published');
           return { account: summary(null) };
         },
         'core.integration.cloudAccount.resetUnreadable': async (

@@ -74,6 +74,15 @@ export type RemoteTerminalEventsFrame =
  * is current. Each call resolves that session itself, so a reconnect is
  * invisible here; a rejection carries the client's typed error.
  */
+/** A guarded call its caller's authority refused at send time: nothing went. */
+export class RemoteTerminalCallRefused extends Error {}
+
+/** A guarded write refused because its shell already holds this much queued. */
+export class RemoteTerminalBusy extends Error {}
+const MAX_PENDING_WRITE_BYTES = 1024 * 1024;
+/** Calls a guarded caller may hold queued for one shell (CAN-9247). */
+const MAX_PENDING_GUARDED_CALLS = 64;
+
 export interface RemoteTerminalTransport {
   /**
    * Opens `worker.terminal.events` on the current session (CAN-8071), or
@@ -90,9 +99,22 @@ export interface RemoteTerminalTransport {
   restore(
     params: WorkerTerminalRestoreParams,
   ): Promise<WorkerTerminalRestoreResult>;
-  write(params: WorkerTerminalWriteParams): Promise<WorkerTerminalWriteResult>;
-  resize(params: WorkerTerminalResizeParams): Promise<WorkerTerminal>;
-  kill(params: WorkerTerminalKillParams): Promise<WorkerTerminal>;
+  /**
+   * `canSend`, when given, is asked once the session is open, just before the
+   * call goes; a refusal rejects with {@link RemoteTerminalCallRefused}.
+   */
+  write(
+    params: WorkerTerminalWriteParams,
+    canSend?: () => boolean,
+  ): Promise<WorkerTerminalWriteResult>;
+  resize(
+    params: WorkerTerminalResizeParams,
+    canSend?: () => boolean,
+  ): Promise<WorkerTerminal>;
+  kill(
+    params: WorkerTerminalKillParams,
+    canSend?: () => boolean,
+  ): Promise<WorkerTerminal>;
   release(
     params: WorkerTerminalReleaseParams,
   ): Promise<WorkerTerminalReleaseResult>;
@@ -293,6 +315,10 @@ interface LostTerminalRelease {
 
 interface Mirror {
   readonly session: TerminalSession;
+  /** Input queued for the daemon and not yet settled. */
+  pendingWriteBytes: number;
+  /** Guarded calls queued and not yet settled (CAN-9247). */
+  pendingGuarded: number;
   readonly scope: CanopyWorkspaceScope;
   readonly output: OutputMirror;
   /** Output up to here was already replayed or persisted; never re-emitted. */
@@ -427,6 +453,15 @@ function isRetryable(error: unknown): boolean {
   return kind === 'same_request' || kind === 'after_refresh';
 }
 
+/** The daemon refused the call before running it (CAN-9237). */
+function refusedBeforeRun(error: unknown): boolean {
+  return (
+    typeof error === 'object' &&
+    error !== null &&
+    capacityRetryDelay(Reflect.get(error, 'payload')) !== undefined
+  );
+}
+
 function isGone(error: unknown): boolean {
   return errorCode(error) === 'worker.terminal.notFound';
 }
@@ -480,6 +515,8 @@ function withTimeout(promise: Promise<void>, ms: number): Promise<void> {
  */
 export class RemoteTerminals {
   private readonly mirrors = new Map<string, Mirror>();
+  /** The terminal whose exit is being announced, as it ended (CAN-9247). */
+  private ending: TerminalAttachResponse | undefined;
 
   /** Set by an app shutdown's kill-all: no exit after it ends a command. */
   private shuttingDown = false;
@@ -565,6 +602,14 @@ export class RemoteTerminals {
   }
 
   /**
+   * A terminal's record goes before its exit is announced: while it is, an
+   * exit listener reads the session and last window it ended with here.
+   */
+  public endingReplay(terminalId: string): TerminalAttachResponse | null {
+    return this.ending?.session.id === terminalId ? this.ending : null;
+  }
+
+  /**
    * The replay, read from the worker when main dropped its bytes for lack
    * of demand (CAN-8072): an attachment opens for it and is waited on,
    * bounded, until it holds the output the events stream last reported,
@@ -597,6 +642,37 @@ export class RemoteTerminals {
     const replay = this.replay(terminalId);
     this.syncAttachment(mirror);
     return replay;
+  }
+
+  /**
+   * Calls `listener` whenever the terminal's mirror takes bytes, replay
+   * included, which emits no output event, until the returned stop.
+   */
+  public onProgress(terminalId: string, listener: () => void): () => void {
+    const mirror = this.mirrors.get(terminalId);
+    if (!mirror) return () => undefined;
+    mirror.progress.add(listener);
+    return () => {
+      mirror.progress.delete(listener);
+    };
+  }
+
+  /**
+   * Whether main's window holds the output last reported for the terminal:
+   * a replay that could not finish, its attach refused or slow, leaves it
+   * short (CAN-9226).
+   */
+  public holdsReported(terminalId: string): boolean {
+    const mirror = this.mirrors.get(terminalId);
+    if (!mirror) return true;
+    const reported = Math.max(
+      mirror.seededOffset,
+      mirror.quietTo,
+      this.events?.view.get(terminalId)?.outputOffset ?? 0,
+    );
+    return (
+      mirror.attachment !== undefined && mirror.output.endOffset >= reported
+    );
   }
 
   /** Re-asks `wantsOutput` for one terminal, or for every one. */
@@ -836,56 +912,133 @@ export class RemoteTerminals {
     return session;
   }
 
-  public write(terminalId: string, data: string): void {
+  /**
+   * `canCommit`, when given, is asked again just before the call is sent.
+   * `onNotSent` runs when the write is known not to have reached the shell
+   * (CAN-9237); `onSettled` once it leaves the queue, sent or not.
+   */
+  public write(
+    terminalId: string,
+    data: string,
+    canCommit?: () => boolean,
+    onNotSent?: () => void,
+    onSettled?: () => void,
+  ): void {
     const mirror = this.mirrors.get(terminalId);
-    if (!mirror) return;
-    this.enqueue(mirror, 'write', () =>
-      this.options.transport.write({
-        scope: mirror.scope,
-        terminalId,
-        input: data,
-        encoding: 'utf8',
-      }),
+    // An empty write sends nothing, so it takes no place in the queue
+    // (CAN-9247).
+    if (!mirror || data === '') {
+      onSettled?.();
+      return;
+    }
+    // A guarded caller (another computer) may hold only so much input
+    // queued while the daemon is slow; it can send again once it drains.
+    const bytes = Buffer.byteLength(data, 'utf8');
+    if (canCommit && mirror.pendingWriteBytes + bytes > MAX_PENDING_WRITE_BYTES)
+      throw new RemoteTerminalBusy('The terminal is busy.');
+    this.holdGuarded(mirror, canCommit);
+    mirror.pendingWriteBytes += bytes;
+    this.enqueue(
+      mirror,
+      'write',
+      () =>
+        this.options.transport.write(
+          {
+            scope: mirror.scope,
+            terminalId,
+            input: data,
+            encoding: 'utf8',
+          },
+          canCommit,
+        ),
+      undefined,
+      canCommit,
+      onNotSent,
     );
+    mirror.queue = mirror.queue.then(() => {
+      mirror.pendingWriteBytes -= bytes;
+      onSettled?.();
+    });
   }
 
-  public resize(terminalId: string, cols: number, rows: number): void {
+  public resize(
+    terminalId: string,
+    cols: number,
+    rows: number,
+    canCommit?: () => boolean,
+  ): void {
     const mirror = this.mirrors.get(terminalId);
     if (!mirror) return;
-    this.enqueue(mirror, 'resize', () =>
-      this.options.transport.resize({
-        scope: mirror.scope,
-        terminalId,
-        cols,
-        rows,
-      }),
+    this.holdGuarded(mirror, canCommit);
+    this.enqueue(
+      mirror,
+      'resize',
+      () =>
+        this.options.transport.resize(
+          { scope: mirror.scope, terminalId, cols, rows },
+          canCommit,
+        ),
+      undefined,
+      canCommit,
     );
   }
 
   /** Kills the process tree; the exit follows, under `signal` when given. */
-  public kill(terminalId: string, signal?: string | null): void {
+  public kill(
+    terminalId: string,
+    signal?: string | null,
+    canCommit?: () => boolean,
+  ): void {
     const mirror = this.mirrors.get(terminalId);
     if (!mirror) return;
-    if (signal) {
-      mirror.signalOverride = signal;
+    this.holdGuarded(mirror, canCommit);
+    // A close's reason marks how the shell ends only once the close may go:
+    // a guarded one at send time, so a refused or still-queued one never does.
+    let unmark: (() => void) | undefined;
+    const mark = (): void => {
+      if (!signal || unmark) return;
+      const override = mirror.signalOverride;
       const debt = mirror.releaseDebt;
-      if (debt && this.unreleased.get(terminalId) === debt)
-        debt.exit = exitSignalParams(mirror, signal);
-    }
+      const owed = debt && this.unreleased.get(terminalId) === debt;
+      const exit = debt?.exit;
+      const marked = exitSignalParams(mirror, signal);
+      mirror.signalOverride = signal;
+      if (debt && owed) debt.exit = marked;
+      // A close that never reached the shell leaves no reason (CAN-9237),
+      // unless another close has set one since.
+      unmark = (): void => {
+        unmark = undefined;
+        if (mirror.signalOverride === signal) mirror.signalOverride = override;
+        if (debt && owed && exit && debt.exit === marked) debt.exit = exit;
+      };
+    };
+    if (!canCommit) mark();
+    const sendable =
+      canCommit &&
+      ((): boolean => {
+        if (!canCommit()) return false;
+        mark();
+        return true;
+      });
     const endsNoCommand = exitEndsNoCommand(signal ?? null);
     if (endsNoCommand) mirror.noCommandKills += 1;
     this.enqueue(
       mirror,
       'kill',
       () =>
-        this.options.transport.kill({
-          scope: mirror.scope,
-          terminalId,
-          ...exitSignalParams(mirror, signal ?? undefined),
-        }),
+        this.options.transport.kill(
+          {
+            scope: mirror.scope,
+            terminalId,
+            ...exitSignalParams(mirror, signal ?? undefined),
+          },
+          sendable,
+        ),
       () => {
         if (endsNoCommand) this.noCommandKillFailed(mirror);
       },
+      canCommit,
+      canCommit && ((): void => unmark?.()),
     );
   }
 
@@ -1044,19 +1197,49 @@ export class RemoteTerminals {
     );
   }
 
+  /**
+   * A guarded caller may hold only so many calls queued for a shell, by
+   * count as well as bytes: empty or tiny calls must not grow the queue
+   * without bound. `enqueue` releases the place once the call settles.
+   */
+  private holdGuarded(mirror: Mirror, canCommit?: () => boolean): void {
+    if (!canCommit) return;
+    if (mirror.pendingGuarded >= MAX_PENDING_GUARDED_CALLS)
+      throw new RemoteTerminalBusy('The terminal is busy.');
+    mirror.pendingGuarded += 1;
+  }
+
   private enqueue(
     mirror: Mirror,
     operation: string,
     call: () => Promise<unknown>,
     onFailed?: () => void,
+    canCommit?: () => boolean,
+    onNotSent?: () => void,
   ): void {
     mirror.queue = mirror.queue.then(async () => {
       const delays = this.options.reattachDelaysMs ?? REATTACH_DELAYS_MS;
+      // Every attempt so far was refused before it ran (CAN-9237).
+      let unsent = true;
+      const notSent = (): void => {
+        onFailed?.();
+        if (unsent) onNotSent?.();
+      };
       for (let attempt = 0; !mirror.done; attempt += 1) {
+        // A caller whose authority ended while the call waited, or before a
+        // retry, sends nothing; the transport asks again once connected.
+        if (canCommit?.() === false) {
+          notSent();
+          return;
+        }
         try {
           await call();
           return;
         } catch (error) {
+          if (error instanceof RemoteTerminalCallRefused) {
+            notSent();
+            return;
+          }
           if (isGone(error)) {
             this.finish(mirror, null, WORKER_TERMINAL_LOST_SIGNAL);
             return;
@@ -1064,6 +1247,9 @@ export class RemoteTerminals {
           // Only a call the client reports as not applied is sent again, in
           // order: a write has no idempotency key, so one with an unknown
           // outcome is never replayed.
+          // Only the daemon's refusal before running it is known not to have
+          // run: a kill's lost reply is retryable too, yet it may have run.
+          if (!refusedBeforeRun(error)) unsent = false;
           const delay = delays[attempt];
           if (delay === undefined || !isRetryable(error)) {
             this.options.log('Daemon terminal call failed', {
@@ -1071,13 +1257,18 @@ export class RemoteTerminals {
               terminalId: mirror.session.id,
               code: errorCode(error) ?? null,
             });
-            onFailed?.();
+            notSent();
             return;
           }
           await new Promise((resolve) => setTimeout(resolve, delay));
         }
       }
     });
+    // The guarded caller's place, held by `holdGuarded`, frees as it settles.
+    if (canCommit)
+      mirror.queue = mirror.queue.then(() => {
+        mirror.pendingGuarded -= 1;
+      });
   }
 
   private async adopt(
@@ -1117,6 +1308,8 @@ export class RemoteTerminals {
       detached: false,
       quietTo: 0,
       readers: 0,
+      pendingWriteBytes: 0,
+      pendingGuarded: 0,
       progress: new Set(),
       queue: Promise.resolve(),
       exited,
@@ -1905,6 +2098,11 @@ export class RemoteTerminals {
         ? mirror.pendingExit
         : { exitCode, signal };
     const { session } = mirror;
+    const last: TerminalAttachResponse = {
+      session,
+      replay: mirror.output.replay(),
+      seq: mirror.output.endOffset,
+    };
     if (this.mirrors.get(session.id) === mirror)
       this.mirrors.delete(session.id);
     // This lifetime is over here: a recreate under its id must not read the
@@ -1917,17 +2115,25 @@ export class RemoteTerminals {
     mirror.attachment = undefined;
     mirror.resource?.unregister();
     mirror.resource = undefined;
-    const announce = (): void =>
-      this.announceExit(
-        mirror,
-        exit.exitCode,
-        mirror.signalOverride ??
-          (mirror.cleanupPending && exit.signal !== WORKER_TERMINAL_LOST_SIGNAL
-            ? TERMINAL_WORKTREE_CLEANUP_SIGNAL
-            : exit.signal),
-        // `signal`, not the override: an override can outlive a failed kill.
-        this.killEndsNoCommand(mirror) || exitEndsNoCommand(exit.signal),
-      );
+    const announce = (): void => {
+      const outer = this.ending;
+      this.ending = last;
+      try {
+        this.announceExit(
+          mirror,
+          exit.exitCode,
+          mirror.signalOverride ??
+            (mirror.cleanupPending &&
+            exit.signal !== WORKER_TERMINAL_LOST_SIGNAL
+              ? TERMINAL_WORKTREE_CLEANUP_SIGNAL
+              : exit.signal),
+          // `signal`, not the override: an override can outlive a failed kill.
+          this.killEndsNoCommand(mirror) || exitEndsNoCommand(exit.signal),
+        );
+      } finally {
+        this.ending = outer;
+      }
+    };
     if (mirror.adopting) mirror.adopting.exit = announce;
     else announce();
   }

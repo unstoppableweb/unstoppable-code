@@ -11,7 +11,15 @@ import {
   statSync,
   writeFileSync,
 } from 'node:fs';
-import { homedir, hostname, freemem, tmpdir, userInfo } from 'node:os';
+import {
+  availableParallelism,
+  homedir,
+  hostname,
+  freemem,
+  tmpdir,
+  totalmem,
+  userInfo,
+} from 'node:os';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import {
@@ -163,18 +171,25 @@ const MUTATION_LOCK_RETRY_MS = 10;
 const MUTATION_LOCK_TIMEOUT_MS = 5_000;
 export const DEV_SUITE_LEASE_ENV = 'CANOPY_DEV_SUITE_LEASE';
 export const DEV_SUITE_CONCURRENCY_ENV = 'CANOPY_DEV_SUITE_MAX_RUN_CONCURRENCY';
-const HEAVY_SUITE_CONFIG = {
-  concurrencyEnv: DEV_SUITE_CONCURRENCY_ENV,
-  defaultMaxConcurrency: 1,
-  // Reuse the perf/E2E namespace so already-running older guards also exclude us.
-  lockNamespace: 'desktop-runtime',
-};
-const SUITE_CONFIG = Object.fromEntries(
-  ['performance', 'e2e', 'unit', 'lint'].map((suite) => [
-    suite,
-    HEAVY_SUITE_CONFIG,
-  ]),
-);
+export const DEV_SUITE_E2E_CONCURRENCY_ENV =
+  'CANOPY_DEV_SUITE_MAX_E2E_CONCURRENCY';
+// Every lane shares the namespace older guards use, so an older guard counts
+// every newer holder (and waits for all of them) and newer guards see its
+// holders too.
+const LOCK_NAMESPACE = 'desktop-runtime';
+const GUARDED_SUITES = new Set(['performance', 'e2e', 'unit', 'lint']);
+// Small runs take slots without a limit, so slot numbers go past the lane limits.
+const MAX_SLOT_INDEX = 64;
+const CORES_PER_HEAVY_SLOT = 8;
+const MEMORY_GIB_PER_HEAVY_SLOT = 24;
+const MAX_DERIVED_HEAVY_CONCURRENCY = 4;
+// Default Electron E2E runs share the fixed mock-server port and reuse a
+// listener another worktree started, so only one runs at a time by default.
+const DEFAULT_E2E_CONCURRENCY = 1;
+const SMALL_RUN_MAX_TEST_PATHS = 3;
+const TEST_FILE_PATTERN = /\.(?:test|spec)\.[cm]?[jt]sx?$/;
+const SCRATCH_PATH_PATTERN = /(?:^|[\\/])__scratch__(?:[\\/]|$)/;
+const GLOB_CHARACTERS = /[*?[\]{}]/;
 
 class DevScriptGuardBlockedError extends Error {
   constructor(message, guard) {
@@ -339,14 +354,171 @@ function formatHolder(holder) {
   return `  - pid=${holder.pid} parentPid=${holder.parentPid} command=${command} startedAt=${holder.startedAt}`;
 }
 
-function concurrencyLimitError(suite, maxConcurrency, holders) {
-  const config = SUITE_CONFIG[suite];
+/** This host's CPU and memory, which size the default heavy-run limit. */
+function readHostResources() {
+  return {
+    cpuCount: availableParallelism(),
+    totalMemoryMb: Math.floor(totalmem() / 1024 / 1024),
+  };
+}
+
+/**
+ * The heavy-run limits: unit and lint share the machine limit, about one run
+ * per 8 cores and per 24 GiB (at least 1, at most 4), and E2E has its own.
+ * An environment setting replaces either derived value.
+ */
+export function resolveSuiteLimits({
+  env = process.env,
+  hostResources = readHostResources(),
+} = {}) {
+  const override = readPositiveIntegerSetting(
+    env,
+    DEV_SUITE_CONCURRENCY_ENV,
+    null,
+  );
+  const cpuCount = Number(hostResources?.cpuCount);
+  const totalMemoryMb = Number(hostResources?.totalMemoryMb);
+  const derived = Math.max(
+    1,
+    Math.min(
+      MAX_DERIVED_HEAVY_CONCURRENCY,
+      Math.floor(cpuCount / CORES_PER_HEAVY_SLOT),
+      Math.floor(totalMemoryMb / (MEMORY_GIB_PER_HEAVY_SLOT * 1024)),
+    ) || 1,
+  );
+  const e2eOverride = readPositiveIntegerSetting(
+    env,
+    DEV_SUITE_E2E_CONCURRENCY_ENV,
+    null,
+  );
+  return {
+    machine: override ?? derived,
+    machineSource:
+      override === null
+        ? `derived from ${cpuCount} CPU cores and ${Math.round(totalMemoryMb / 1024)} GiB of memory; set ${DEV_SUITE_CONCURRENCY_ENV} to override`
+        : `set by ${DEV_SUITE_CONCURRENCY_ENV}`,
+    e2e: e2eOverride ?? DEFAULT_E2E_CONCURRENCY,
+    e2eSource:
+      e2eOverride === null
+        ? `the default; set ${DEV_SUITE_E2E_CONCURRENCY_ENV} to override`
+        : `set by ${DEV_SUITE_E2E_CONCURRENCY_ENV}`,
+  };
+}
+
+function isExistingFile(path) {
+  try {
+    return statSync(path).isFile();
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * The lane a guarded run waits in. Performance runs alone and E2E has its own
+ * limit. A unit run that names 1 to 3 existing test files or files under
+ * `__scratch__` is small and takes no heavy slot; every other unit or lint run
+ * shares the machine limit. Only existing files count, because Jest reads its
+ * positional arguments as patterns: `.test.ts` alone matches every test.
+ */
+export function guardedRunLane(suite, commandParts = [], cwd = process.cwd()) {
+  if (suite === 'performance' || suite === 'e2e') return suite;
+  if (suite !== 'unit') return 'heavy';
+  const testPaths = commandParts.filter((argument) => {
+    if (
+      typeof argument !== 'string' ||
+      argument.startsWith('-') ||
+      GLOB_CHARACTERS.test(argument)
+    )
+      return false;
+    return (
+      (SCRATCH_PATH_PATTERN.test(argument) ||
+        TEST_FILE_PATTERN.test(argument)) &&
+      isExistingFile(resolve(cwd, argument))
+    );
+  });
+  return testPaths.length >= 1 && testPaths.length <= SMALL_RUN_MAX_TEST_PATHS
+    ? 'small'
+    : 'heavy';
+}
+
+/**
+ * The checkout a run belongs to: the nearest directory with a `.git` entry
+ * (a worktree has a `.git` file), or `cwd` outside any checkout.
+ */
+function checkoutRoot(cwd = process.cwd()) {
+  let current = resolve(cwd);
+  while (true) {
+    if (existsSync(join(current, '.git'))) return canonicalPath(current);
+    const parent = dirname(current);
+    if (parent === current) return canonicalPath(cwd);
+    current = parent;
+  }
+}
+
+/**
+ * A holder's lane. Older guards record no lane: their performance and E2E
+ * holders keep those lanes, and anything else, including a holder still
+ * initializing, counts as a heavy run.
+ */
+function holderLane(holder) {
+  if (['performance', 'e2e', 'heavy', 'small'].includes(holder?.lane))
+    return holder.lane;
+  if (holder?.suite === 'performance' || holder?.suite === 'e2e')
+    return holder.suite;
+  return 'heavy';
+}
+
+function concurrencyBlockedError(suite, blocker, holders) {
   return new DevScriptGuardBlockedError(
-    `Cannot start the ${suite} suite: host-global maximum concurrency ${maxConcurrency} is already in use.\n` +
+    `Cannot start the ${suite} suite: ${blocker.reason}\n` +
       `${holders.map(formatHolder).join('\n')}\n` +
-      `Set ${config.concurrencyEnv} to a larger positive integer only when the host can safely support it, or pass ${CONCURRENCY_SKIP_FLAG} to bypass this safeguard.`,
+      `${blocker.limited ? 'Raise that limit only when the host can safely support it, or pass' : 'Pass'} ${CONCURRENCY_SKIP_FLAG} to bypass this safeguard.`,
     'concurrency',
   );
+}
+
+/** Why `lane` cannot start beside `holders`, or null when it can. */
+function admissionBlocker(lane, holders, limits, checkout) {
+  const lanes = holders.map(holderLane);
+  if (lanes.includes('performance')) {
+    return {
+      reason:
+        'a performance run is active, and nothing else starts until it finishes.',
+    };
+  }
+  if (lane === 'performance') {
+    return holders.length === 0
+      ? null
+      : {
+          reason: `performance runs alone, and ${holders.length} other guarded run(s) are active.`,
+        };
+  }
+  if (lane === 'e2e') {
+    const e2eRuns = lanes.filter((held) => held === 'e2e').length;
+    if (e2eRuns >= limits.e2e) {
+      return {
+        reason: `the E2E maximum concurrency of ${limits.e2e} is in use (${limits.e2eSource}).`,
+        limited: true,
+      };
+    }
+  } else if (lane === 'heavy') {
+    const heavyRuns = lanes.filter((held) => held === 'heavy').length;
+    if (heavyRuns >= limits.machine) {
+      return {
+        reason: `the host-global maximum concurrency of ${limits.machine} unit and lint run(s) is in use (${limits.machineSource}).`,
+        limited: true,
+      };
+    }
+  }
+  // Runs in one checkout share build output (brand resources, generated
+  // clients, `.next`, `out-e2e`), and even a small run's runner can prepare
+  // them, so one checkout runs one guarded run at a time.
+  return holders.some((holder) => holder.checkout === checkout)
+    ? {
+        reason:
+          'another guarded run from this checkout is active, and runs in one checkout share build output.',
+      }
+    : null;
 }
 
 async function acquireMutationLease(suitePath) {
@@ -403,7 +575,8 @@ async function acquireMutationLease(suitePath) {
 async function acquireSlot({
   suite,
   suitePath,
-  maxConcurrency,
+  lane,
+  limits,
   metadata,
   isProcessAlive,
 }) {
@@ -411,10 +584,16 @@ async function acquireSlot({
   const mutationLease = await acquireMutationLease(suitePath);
   try {
     const activeHolders = listActiveHolders(suitePath, isProcessAlive);
-    if (activeHolders.length >= maxConcurrency) {
-      throw concurrencyLimitError(suite, maxConcurrency, activeHolders);
+    const blocker = admissionBlocker(
+      lane,
+      activeHolders,
+      limits,
+      metadata.checkout,
+    );
+    if (blocker) {
+      throw concurrencyBlockedError(suite, blocker, activeHolders);
     }
-    for (let index = 1; index <= maxConcurrency; index += 1) {
+    for (let index = 1; index <= MAX_SLOT_INDEX; index += 1) {
       const slotPath = join(suitePath, `slot-${index}`);
       for (let attempt = 0; attempt < 2; attempt += 1) {
         try {
@@ -438,7 +617,7 @@ async function acquireSlot({
     }
 
     throw new DevScriptGuardBlockedError(
-      `Cannot start the ${suite} suite: no free concurrency slot was found despite ${activeHolders.length} active holder(s) and a limit of ${maxConcurrency}.`,
+      `Cannot start the ${suite} suite: no free concurrency slot was found among ${MAX_SLOT_INDEX} with ${activeHolders.length} active holder(s).`,
       'concurrency',
     );
   } finally {
@@ -448,27 +627,31 @@ async function acquireSlot({
 
 export async function acquireSuiteConcurrencyLease({
   suite,
-  maxConcurrency,
+  lane = guardedRunLane(suite),
+  limits = resolveSuiteLimits(),
   lockRoot = resolveDevSuiteLockRoot(),
   legacyLockRoots = [],
   holder = {},
   isProcessAlive = processIsAlive,
 }) {
-  if (!SUITE_CONFIG[suite]?.concurrencyEnv) {
+  if (!GUARDED_SUITES.has(suite)) {
     throw new Error(
       `Suite ${JSON.stringify(suite)} does not use a concurrency lease.`,
     );
   }
-  if (!Number.isSafeInteger(maxConcurrency) || maxConcurrency < 1) {
-    throw new Error('maxConcurrency must be a positive integer.');
+  for (const limit of [limits?.machine, limits?.e2e]) {
+    if (!Number.isSafeInteger(limit) || limit < 1) {
+      throw new Error('Suite concurrency limits must be positive integers.');
+    }
   }
 
-  const namespace = SUITE_CONFIG[suite].lockNamespace ?? suite;
   const token = randomUUID();
   const bootId = currentBootId();
   const metadata = {
     token,
     suite,
+    lane,
+    checkout: holder.checkout ?? checkoutRoot(),
     pid: holder.pid ?? process.pid,
     parentPid: holder.parentPid ?? process.ppid,
     command: summarizeDevScriptArgv(holder.argv ?? process.argv),
@@ -496,8 +679,9 @@ export async function acquireSuiteConcurrencyLease({
       slotPaths.push(
         await acquireSlot({
           suite,
-          suitePath: join(root, namespace),
-          maxConcurrency,
+          suitePath: join(root, LOCK_NAMESPACE),
+          lane,
+          limits,
           metadata,
           isProcessAlive,
         }),
@@ -579,7 +763,7 @@ export function inheritedSuiteLease({
         typeof name === 'string' && /^slot-[1-9]\d*$/.test(name);
       // A marker forwarded by an older wrapper has no `primarySlot`, so the
       // primary slot is found by its token.
-      const primaryNamespace = join(roots[0], HEAVY_SUITE_CONFIG.lockNamespace);
+      const primaryNamespace = join(roots[0], LOCK_NAMESPACE);
       const primaryCandidates = isSlotName(marker.primarySlot)
         ? [marker.primarySlot]
         : (() => {
@@ -594,9 +778,7 @@ export function inheritedSuiteLease({
         ...(isSlotName(marker.slot)
           ? roots
               .slice(1)
-              .map((root) =>
-                join(root, HEAVY_SUITE_CONFIG.lockNamespace, marker.slot),
-              )
+              .map((root) => join(root, LOCK_NAMESPACE, marker.slot))
           : []),
       ].find((path) => readHolder(path)?.token === marker.token);
       if (slotPath) {
@@ -655,6 +837,10 @@ export function suiteLeaseMarker(lease) {
 
 export async function applyDevScriptSafety({
   suite,
+  command,
+  commandArgs = [],
+  cwd = process.cwd(),
+  hostResources,
   env = process.env,
   forceCiBypass = false,
   skipConcurrencySafetyLock = false,
@@ -666,8 +852,7 @@ export async function applyDevScriptSafety({
   isProcessAlive,
   processTable = readProcessTable,
 } = {}) {
-  const config = SUITE_CONFIG[suite];
-  if (config === undefined) {
+  if (!GUARDED_SUITES.has(suite)) {
     throw new Error(`Unknown guarded suite ${JSON.stringify(suite)}.`);
   }
   if (forceCiBypass || isCiEnvironment(env)) {
@@ -711,17 +896,20 @@ export async function applyDevScriptSafety({
   }
 
   let lease = inheritedLease;
-  if (config && !lease && !skipConcurrencySafetyLock) {
-    const maxConcurrency = readPositiveIntegerSetting(
-      env,
-      config.concurrencyEnv,
-      config.defaultMaxConcurrency,
-    );
+  if (!lease && !skipConcurrencySafetyLock) {
     lease = await acquireSuiteConcurrencyLease({
       suite,
-      maxConcurrency,
+      lane: guardedRunLane(
+        suite,
+        command === undefined ? commandArgs : [command, ...commandArgs],
+        cwd,
+      ),
+      limits: resolveSuiteLimits({
+        env,
+        ...(hostResources ? { hostResources } : {}),
+      }),
       ...roots,
-      holder,
+      holder: { checkout: checkoutRoot(cwd), ...holder },
       ...(isProcessAlive ? { isProcessAlive } : {}),
     });
   }
@@ -792,7 +980,7 @@ export function parseGuardedCommandArgs(argv) {
   const rawCommand = argv.slice(separator + 1);
   const suiteIndex = wrapperArgs.indexOf('--suite');
   const suite = suiteIndex === -1 ? null : wrapperArgs[suiteIndex + 1];
-  if (!suite || SUITE_CONFIG[suite] === undefined) {
+  if (!suite || !GUARDED_SUITES.has(suite)) {
     throw new Error('--suite must be one of: performance, e2e, unit, lint.');
   }
   const skipConcurrencySafetyLock = rawCommand.includes(CONCURRENCY_SKIP_FLAG);

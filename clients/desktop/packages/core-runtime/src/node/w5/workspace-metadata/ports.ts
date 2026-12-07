@@ -1,6 +1,7 @@
 import type { WorkspacePlanDetectionConfig } from '@canopy/protocol/plan-detection';
 import type { ScriptOverrides } from '@canopy/protocol/scripts';
 import type { ProjectStartPage } from '@canopy/protocol/start-page';
+import type { HookOverrides } from '../../workspace/workspace-config-types';
 import type { W5ExpectedRevisionCheck } from '../boundary-operation';
 import type {
   W5CommitRunner,
@@ -19,6 +20,7 @@ export interface W5ManifestRepositoryView {
   source?: 'local' | 'manifest';
   manifestUrl?: string;
   scripts?: ScriptOverrides;
+  hooks?: HookOverrides;
 }
 
 /**
@@ -29,6 +31,7 @@ export interface W5WorkspaceManifestView {
   type: 'single-repo' | 'multi-repo' | 'cowork';
   repos: readonly W5ManifestRepositoryView[];
   scripts?: ScriptOverrides;
+  hooks?: HookOverrides;
   privateMemoryManagedBy?: 'organization';
   /** Organization ownership; absent means Personal. */
   owner?: { readonly type?: string; readonly organizationId?: string };
@@ -48,6 +51,7 @@ export interface W5WorkspaceManifestChange {
   alwaysShow?: boolean;
   startPage?: ProjectStartPage | null;
   scripts?: ScriptOverrides;
+  hooks?: HookOverrides;
   planDetection?: WorkspacePlanDetectionConfig;
   privateMemory?: boolean;
   repos?: W5ManifestRepositoryView[];

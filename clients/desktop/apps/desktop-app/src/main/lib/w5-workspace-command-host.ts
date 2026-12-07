@@ -124,6 +124,9 @@ const MANIFEST_CHANGE_FIELDS: {
   scripts: (config, change) => {
     config.scripts = change.scripts;
   },
+  hooks: (config, change) => {
+    config.hooks = change.hooks;
+  },
   planDetection: (config, change) => {
     config.planDetection = change.planDetection;
   },

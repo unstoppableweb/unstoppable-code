@@ -1020,6 +1020,26 @@ export const REMOTE_MEMBER_CHANNELS = {
       },
     ],
   },
+  /**
+   * A chat's workflow run by the chat's ids (CAN-9286), for the chat's
+   * workflow card. Sent only to a host that announces
+   * `features.chatWorkflowRuns`.
+   */
+  workflowRuns: {
+    requires: ['chatWorkflowRuns'],
+    invoke: [C.activityReadChatWorkflowRun],
+  },
+  /**
+   * Voice calls over the phone's call protocol (CAN-8620): web Remote
+   * Control's voice mode signaling and the computer's call events. Served
+   * only under the `voiceCalls` capability, and sent only to a host that
+   * announces `features.voiceCall`.
+   */
+  voiceCalls: {
+    requires: ['voiceCalls'],
+    invoke: [C.voiceCallSignal],
+    listen: [C.voiceCallEvent],
+  },
   transcripts: {
     requires: ['delegationTranscriptReads'],
     invoke: [C.chatReadDelegationPage, C.chatReadDelegationContent],

@@ -43,6 +43,14 @@ import * as cooperativeJson from '@canopy/core-runtime/node/chat/storage/coopera
 import * as directorySync from '../lib/fsync-directory';
 import { ChatStateV2Backend } from '../services/chat-state-v2-backend';
 import { isErrnoException, isRecord } from '../lib/type-guards';
+import { existsSync } from 'node:fs';
+import {
+  ChatStorageDirectorySyncConflictError,
+  ChatStorageDirectorySyncUnavailableError,
+  fsyncDirectory,
+  installChatStorageDirectorySync,
+} from '@canopy/core-runtime/node/chat/storage/directory-sync';
+import { resetChatStorageDirectorySyncForTests } from '@canopy/core-runtime/node/chat/storage/directory-sync-testing';
 
 const FIXTURE = join(__dirname, 'fixtures', 'chat-storage-commit-golden.json');
 const RECORD = process.env.RECORD_CHAT_STORAGE_GOLDEN === '1';
@@ -562,4 +570,185 @@ describe('chat storage commit golden', () => {
     expect(actual.tree).toEqual(expected.tree);
     expect(actual.steps).toEqual(expected.steps);
   }, 60_000);
+});
+
+describe('CAN-9199: chat storage host ports (S6b-2 Q1)', () => {
+  const REPO = join(__dirname, '..', '..', '..', '..', '..');
+  const DESKTOP_LIB = join(REPO, 'apps/desktop-app/src/main/lib');
+  const CORE_STORE = join(REPO, 'packages/core-runtime/src/node/chat/storage');
+  const CORE_STORE_SPEC = '@canopy/core-runtime/node/chat/storage/';
+  const PORT_MODULES = new Set([
+    'directory-sync',
+    'directory-sync-state',
+    'directory-sync-testing',
+    'transcript-projection',
+    'documents',
+  ]);
+  const SKIPPED_DIRECTORIES = new Set([
+    'node_modules',
+    '__tests__',
+    '__scratch__',
+    'out',
+    'dist',
+    '.next',
+    'generated',
+  ]);
+  // Reading every production source under apps/ and packages/ exceeds Jest's
+  // default 5 s on a loaded CI shard, so this case has its own budget.
+  const REPO_SCAN_TIMEOUT_MS = 60_000;
+  const SOURCE_READ_CONCURRENCY = 16;
+
+  async function sourceFiles(directory: string): Promise<string[]> {
+    const found: string[] = [];
+    for (const entry of await readdir(directory, { withFileTypes: true })) {
+      const path = join(directory, entry.name);
+      if (entry.isDirectory()) {
+        if (!SKIPPED_DIRECTORIES.has(entry.name) && !entry.name.startsWith('.'))
+          found.push(...(await sourceFiles(path)));
+      } else if (
+        entry.isFile() &&
+        /\.tsx?$/.test(entry.name) &&
+        !/\.(d|test)\.tsx?$/.test(entry.name)
+      )
+        found.push(path);
+    }
+    return found;
+  }
+
+  const oneChat = scopeSource([
+    { id: 'chat', messages: [message('m1', 'hello', 'user')] },
+  ]);
+  let root: string;
+
+  beforeEach(async () => {
+    root = await mkdtemp(join(tmpdir(), 'chat-storage-host-ports-'));
+  });
+
+  afterEach(async () => {
+    jest.restoreAllMocks();
+    await rm(root, { recursive: true, force: true });
+  });
+
+  it('flushes through the desktop fsyncDirectory when a store is reached through its old path', async () => {
+    const spy = jest.spyOn(directorySync, 'fsyncDirectory');
+    await new ChatStorageV2(root, 'scope').migrate(oneChat);
+    expect(existsSync(join(root, 'chat-storage-manifests', 'scope.json'))).toBe(
+      true,
+    );
+    expect(spy).toHaveBeenCalledWith(join(root, 'chat-storage-v2'));
+  });
+
+  it('every old-path store module installs the host ports before re-exporting', async () => {
+    const coreModules = (await sourceFiles(CORE_STORE))
+      .map((path) =>
+        relative(CORE_STORE, path).split(sep).join('/').replace(/\.ts$/, ''),
+      )
+      .filter((module) => !PORT_MODULES.has(module))
+      .sort();
+    expect(coreModules.length).toBeGreaterThan(30);
+    for (const module of coreModules) {
+      const shim = join(DESKTOP_LIB, `${module}.ts`);
+      const text = await readFile(shim, 'utf8');
+      const lines = text.trim().split('\n');
+      expect(lines[0]).toMatch(/^import '(\.\.?\/)+chat-storage-host-ports';$/);
+      expect(lines.slice(1)).toEqual([
+        `export * from '${CORE_STORE_SPEC}${module}';`,
+      ]);
+    }
+  });
+
+  it(
+    'no production module reaches the moved store, or the test reset, around the host ports',
+    async () => {
+      const roots = [join(REPO, 'apps'), join(REPO, 'packages')];
+      const paths: string[] = [];
+      for (const top of roots)
+        for (const path of await sourceFiles(top)) {
+          if (path.startsWith(CORE_STORE + sep)) continue;
+          paths.push(path);
+        }
+      const offenders: string[] = [];
+      for (
+        let start = 0;
+        start < paths.length;
+        start += SOURCE_READ_CONCURRENCY
+      ) {
+        const chunk = paths.slice(start, start + SOURCE_READ_CONCURRENCY);
+        const reads = await Promise.all(
+          chunk.map(
+            async (path): Promise<{ path: string; text: string }> => ({
+              path,
+              text: await readFile(path, 'utf8'),
+            }),
+          ),
+        );
+        for (const { path, text } of reads) {
+          const rel = relative(REPO, path).split(sep).join('/');
+          if (text.includes('directory-sync-testing')) offenders.push(rel);
+          if (
+            text.includes(CORE_STORE_SPEC) &&
+            rel !==
+              'apps/desktop-app/src/main/lib/chat-storage-host-ports.ts' &&
+            !text.includes("chat-storage-host-ports';")
+          )
+            offenders.push(rel);
+        }
+      }
+      expect(offenders).toEqual([]);
+    },
+    REPO_SCAN_TIMEOUT_MS,
+  );
+
+  // Stays last: the old-path flush case above must see the production
+  // install, not the test wrapper this describe re-installs.
+  describe('the directory flush port', () => {
+    afterEach(() => {
+      // The desktop installs an anonymous wrapper, so restore an equivalent
+      // one for whatever runs after this file's last case.
+      resetChatStorageDirectorySyncForTests();
+      installChatStorageDirectorySync(
+        (directoryPath: string): Promise<void> =>
+          directorySync.fsyncDirectory(directoryPath),
+      );
+    });
+
+    it('refuses every flush with a typed error while nothing is installed', async () => {
+      resetChatStorageDirectorySyncForTests();
+      await expect(fsyncDirectory(root)).rejects.toBeInstanceOf(
+        ChatStorageDirectorySyncUnavailableError,
+      );
+    });
+
+    it('installs once: the same function again is a no-op, a different one throws', async () => {
+      resetChatStorageDirectorySyncForTests();
+      const flushed: string[] = [];
+      const flush = (path: string): Promise<void> => {
+        flushed.push(path);
+        return Promise.resolve();
+      };
+      installChatStorageDirectorySync(flush);
+      expect(() => installChatStorageDirectorySync(flush)).not.toThrow();
+      expect(() =>
+        installChatStorageDirectorySync(() => Promise.resolve()),
+      ).toThrow(ChatStorageDirectorySyncConflictError);
+      await fsyncDirectory(root);
+      expect(flushed).toEqual([root]);
+    });
+
+    it('promotes nothing and reports no success when no flush is installed', async () => {
+      resetChatStorageDirectorySyncForTests();
+      const store = new ChatStorageV2(root, 'scope');
+      await expect(store.migrate(oneChat)).rejects.toBeInstanceOf(
+        ChatStorageDirectorySyncUnavailableError,
+      );
+      expect(existsSync(join(root, 'chat-storage-v2', 'scope'))).toBe(false);
+      expect(
+        existsSync(join(root, 'chat-storage-manifests', 'scope.json')),
+      ).toBe(false);
+      const left = existsSync(join(root, 'chat-storage-v2'))
+        ? await readdir(join(root, 'chat-storage-v2'))
+        : [];
+      expect(left).toEqual([]);
+    });
+  });
 });

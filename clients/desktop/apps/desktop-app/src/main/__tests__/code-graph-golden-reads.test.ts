@@ -52,6 +52,18 @@ import type {
   CodeGraphReadCall,
   CodeGraphWorkerReadTask,
 } from '../code-graph/read-runner';
+import { EventEmitter } from 'node:events';
+import type * as ElectronModule from 'electron';
+import type { CanopyClientStreamFrame } from '@canopy/core-client';
+import type { WorkerCodeGraphEventsItem } from '@canopy/protocol/canopy-core';
+import {
+  createCodeGraphBuildScheduler,
+  type CodeGraphBuildHostProcess,
+  type CodeGraphBuildScheduler,
+  type CodeGraphBuildSchedulerHost,
+} from '@canopy/code-graph/host/build-scheduler';
+import type * as DaemonBuildStatusModule from '../code-graph/daemon-code-graph-build-status';
+import type * as DaemonBuildStatusHostModule from '../code-graph/daemon-code-graph-build-status-host';
 
 jest.setTimeout(120_000);
 
@@ -389,5 +401,836 @@ describe('code-graph build and read goldens', () => {
     }
     expect(Object.keys(results).length).toBeGreaterThan(20);
     expect(normalize(results)).toEqual(expected);
+  });
+});
+
+describe('CAN-9073: windows show the daemon code graph build status', () => {
+  // CAN-9073: Electron main's windows combine main's own code graph build
+  // status with the daemon's `worker.codeGraph.events`. A worktree shows as
+  // building while either host builds it and idle only when both are idle.
+  // The source and main's host load in an isolated module registry with
+  // main's window send, build runner and daemon access replaced, so the build
+  // and read goldens above are untouched.
+  type DaemonStatusFrame = CanopyClientStreamFrame<
+    WorkerCodeGraphEventsItem,
+    unknown
+  >;
+
+  interface DaemonStatusConnection {
+    emit(frame: DaemonStatusFrame): void;
+    /** Drops the connection, as a closed socket does. */
+    drop(): void;
+    readonly opened: string[];
+  }
+
+  /** What main's scheduler holds for a worktree; drains and hidden repairs are not source builds. */
+  type MainBuild = 'queued' | 'running' | 'drain' | 'hidden-repair';
+
+  /** A daemon session whose lease can reconnect onto a new connection. */
+  interface ReconnectingDaemonSession {
+    readonly connections: DaemonStatusConnection[];
+    /** Drops the connection and leaves the lease reconnecting. */
+    dropAndReconnect(): void;
+    /** The lease adopts a new connection and acquires on it; returns that connection. */
+    adopted(): DaemonStatusConnection;
+    /** The acquire answered: the lease is active on the adopted connection. */
+    activate(): void;
+  }
+
+  interface WindowStatusHarness {
+    readonly mainBuilds: Map<string, MainBuild>;
+    readonly mainObservers: Set<(key: string, status: string) => void>;
+    readonly leaseActiveListeners: Set<() => void>;
+    observeDaemon(options?: {
+      refuse?: boolean;
+      leaseState?: string;
+    }): Promise<DaemonStatusConnection>;
+    observeReconnectingDaemon(): Promise<ReconnectingDaemonSession>;
+    /** Asks the source to follow its sessions again, as on any reach. */
+    reattach(): void;
+    /** A daemon session's lease is active again, as after a re-acquire. */
+    leaseActive(): void;
+    /**
+     * Drives the source over main's real scheduler: the host reads its state
+     * and observers, and its single listener is main's broadcast to windows.
+     */
+    useRealScheduler(scheduler: CodeGraphBuildScheduler): void;
+    status(
+      daemon: DaemonStatusConnection,
+      worktreeId: string,
+      value: 'building' | 'idle',
+    ): void;
+    /**
+     * Main's own build finishing: its scheduler drops the build, its
+     * broadcast sends idle to every window, then its observers see the idle.
+     */
+    mainGoesIdle(worktreeId: string): void;
+    /** What every window was sent, one list per window. */
+    sentToWindows(): unknown[][];
+  }
+
+  async function flushStatusTicks(): Promise<void> {
+    for (let i = 0; i < 5; i += 1) {
+      await new Promise<void>((resolve) => setImmediate(resolve));
+    }
+  }
+
+  /** Main's window sends, builds, status observers and lease-active listeners, as the stubs see them. */
+  const windowStatusMain = {
+    sends: [] as Array<{ window: unknown; channel: string; payload: unknown }>,
+    builds: new Map<string, MainBuild>(),
+    observers: new Set<(key: string, status: string) => void>(),
+    leaseActiveListeners: new Set<() => void>(),
+    /** Main's real build scheduler, when a row drives one instead of the stubs. */
+    scheduler: null as CodeGraphBuildScheduler | null,
+  };
+
+  let windowStatusModules: {
+    electron: typeof ElectronModule;
+    channel: string;
+    sourceModule: typeof DaemonBuildStatusModule;
+    host: typeof DaemonBuildStatusHostModule.desktopDaemonCodeGraphBuildStatusHost;
+  } | null = null;
+
+  /**
+   * Loads the source and main's host once, in an isolated registry with main's
+   * window send, build runner and daemon access stubbed, then drops the stubs
+   * so no other test sees them.
+   */
+  async function loadWindowStatusModules(): Promise<void> {
+    try {
+      await jest.isolateModulesAsync(async () => {
+        jest.doMock('../lib/window-send', () => ({
+          sendToWindow: (
+            window: unknown,
+            channel: string,
+            payload: unknown,
+          ): void => {
+            windowStatusMain.sends.push({ window, channel, payload });
+          },
+        }));
+        jest.doMock('../code-graph/build-runner', () => ({
+          // As main's scheduler: any build is pending, but only a queued or
+          // running source build is the worktree's source build state.
+          isCodeGraphBuildPending: (key: string): boolean =>
+            windowStatusMain.builds.has(key),
+          getCodeGraphSourceBuildState: (key: string): string => {
+            const { scheduler } = windowStatusMain;
+            if (scheduler !== null) return scheduler.sourceBuildState(key);
+            const build = windowStatusMain.builds.get(key);
+            return build === 'queued' || build === 'running' ? build : 'idle';
+          },
+          observeCodeGraphBuildStatus: (
+            observer: (key: string, status: string) => void,
+          ): (() => void) => {
+            const { scheduler } = windowStatusMain;
+            if (scheduler !== null)
+              return scheduler.observeBuildStatus(observer);
+            windowStatusMain.observers.add(observer);
+            return () => {
+              windowStatusMain.observers.delete(observer);
+            };
+          },
+        }));
+        jest.doMock('../canopy-runtime/electron-daemon-access', () => ({
+          onElectronDaemonLeaseActive: (listener: () => void): (() => void) => {
+            windowStatusMain.leaseActiveListeners.add(listener);
+            return () => {
+              windowStatusMain.leaseActiveListeners.delete(listener);
+            };
+          },
+        }));
+        const electron: typeof ElectronModule = await import('electron');
+        const { IPC_CHANNELS } = await import('@canopy/desktop-shared/types');
+        const sourceModule: typeof DaemonBuildStatusModule =
+          await import('../code-graph/daemon-code-graph-build-status');
+        const hostModule: typeof DaemonBuildStatusHostModule =
+          await import('../code-graph/daemon-code-graph-build-status-host');
+        windowStatusModules = {
+          electron,
+          channel: IPC_CHANNELS.codeGraphBuildStatusChanged,
+          sourceModule,
+          host: hostModule.desktopDaemonCodeGraphBuildStatusHost,
+        };
+      });
+    } finally {
+      jest.dontMock('../lib/window-send');
+      jest.dontMock('../code-graph/build-runner');
+      jest.dontMock('../canopy-runtime/electron-daemon-access');
+    }
+  }
+
+  /** A connection the source can open the stream on, and the test's handle on it. */
+  function daemonStatusConnection(options: { refuse?: boolean } = {}): {
+    client: DaemonBuildStatusModule.DaemonCodeGraphBuildStatusSession['client'];
+    connection: DaemonStatusConnection;
+  } {
+    const aborter = new AbortController();
+    let listener: ((frame: DaemonStatusFrame) => void) | null = null;
+    const pending: DaemonStatusFrame[] = [];
+    const opened: string[] = [];
+    return {
+      client: {
+        signal: aborter.signal,
+        openStream: (name) => {
+          opened.push(name);
+          if (options.refuse === true)
+            return Promise.reject(new Error('Unknown stream'));
+          return Promise.resolve({
+            requestId: 'stream',
+            openResult: {
+              subscriptionId: 'subscription',
+              acceptedCursor: null,
+            },
+            frames: {
+              [Symbol.asyncIterator]: (): AsyncIterator<DaemonStatusFrame> => ({
+                next: () => Promise.resolve({ done: true, value: undefined }),
+              }),
+            },
+            onFrame: (
+              next: (frame: DaemonStatusFrame) => void,
+            ): (() => void) => {
+              listener = next;
+              for (const frame of pending.splice(0)) next(frame);
+              return () => {
+                listener = null;
+              };
+            },
+            close: (): void => undefined,
+          });
+        },
+      },
+      connection: {
+        emit: (frame): void => {
+          if (listener) listener(frame);
+          else pending.push(frame);
+        },
+        drop: (): void => aborter.abort(),
+        opened,
+      },
+    };
+  }
+
+  async function withWindowStatusSource(
+    run: (harness: WindowStatusHarness) => Promise<void>,
+  ): Promise<void> {
+    if (windowStatusModules === null)
+      throw new Error('The window status source is not loaded.');
+    const { electron, channel, sourceModule, host } = windowStatusModules;
+    const {
+      sends,
+      builds: mainBuilds,
+      observers: mainObservers,
+      leaseActiveListeners,
+    } = windowStatusMain;
+    sends.length = 0;
+    mainBuilds.clear();
+    mainObservers.clear();
+    leaseActiveListeners.clear();
+    const windows = [
+      new electron.BrowserWindow(),
+      new electron.BrowserWindow(),
+    ];
+    const allWindows = jest
+      .spyOn(electron.BrowserWindow, 'getAllWindows')
+      .mockImplementation(() => windows);
+    const source = sourceModule.createDaemonCodeGraphBuildStatusSource(host);
+    let sequence = 0;
+    const cursor = (): { daemonEpoch: string; sequence: number } => ({
+      daemonEpoch: 'epoch',
+      sequence: (sequence += 1),
+    });
+    try {
+      await run({
+        mainBuilds,
+        mainObservers,
+        leaseActiveListeners,
+        observeDaemon: async (options = {}) => {
+          const { client, connection } = daemonStatusConnection(options);
+          source.observe({
+            lease: { state: options.leaseState ?? 'active' },
+            client,
+          });
+          await flushStatusTicks();
+          return connection;
+        },
+        observeReconnectingDaemon: async () => {
+          let current = daemonStatusConnection();
+          const lease = { state: 'active' };
+          const connections = [current.connection];
+          source.observe({
+            lease,
+            get client() {
+              return current.client;
+            },
+          });
+          await flushStatusTicks();
+          return {
+            connections,
+            dropAndReconnect: (): void => {
+              lease.state = 'reconnecting';
+              current.connection.drop();
+            },
+            adopted: (): DaemonStatusConnection => {
+              current = daemonStatusConnection();
+              connections.push(current.connection);
+              lease.state = 'acquiring';
+              return current.connection;
+            },
+            activate: (): void => {
+              lease.state = 'active';
+              for (const listener of Array.from(leaseActiveListeners))
+                listener();
+            },
+          };
+        },
+        reattach: (): void => source.reattach(),
+        leaseActive: (): void => {
+          for (const listener of Array.from(leaseActiveListeners)) listener();
+        },
+        useRealScheduler: (scheduler): void => {
+          windowStatusMain.scheduler = scheduler;
+          scheduler.setBuildStatusListener((key, status) => {
+            const worktreeId = key.slice(key.indexOf('/') + 1);
+            for (const window of windows) {
+              sends.push({
+                window,
+                channel,
+                payload: { projectId: 'project', worktreeId, status },
+              });
+            }
+          });
+        },
+        status: (daemon, worktreeId, value) => {
+          daemon.emit({
+            kind: 'item',
+            cursor: cursor(),
+            item: { workspaceId: 'project', worktreeId, status: value },
+          });
+        },
+        mainGoesIdle: (worktreeId) => {
+          const key = `project/${worktreeId}`;
+          mainBuilds.delete(key);
+          for (const window of windows) {
+            sends.push({
+              window,
+              channel,
+              payload: { projectId: 'project', worktreeId, status: 'idle' },
+            });
+          }
+          for (const observer of Array.from(mainObservers))
+            observer(key, 'idle');
+        },
+        sentToWindows: () =>
+          windows.map((window) =>
+            sends
+              .filter(
+                (send) => send.window === window && send.channel === channel,
+              )
+              .map((send) => send.payload),
+          ),
+      });
+    } finally {
+      source.close();
+      windowStatusMain.scheduler = null;
+      allWindows.mockRestore();
+    }
+    // Closing the source stops following daemon leases.
+    expect(leaseActiveListeners.size).toBe(0);
+  }
+
+  function statusOf(
+    worktreeId: string,
+    status: 'building' | 'idle',
+  ): { projectId: string; worktreeId: string; status: string } {
+    return { projectId: 'project', worktreeId, status };
+  }
+
+  describe('CAN-9073: daemon code graph build status in windows', () => {
+    beforeAll(loadWindowStatusModules);
+
+    it("shows the daemon's build to every window, building then idle", () =>
+      withWindowStatusSource(async (h) => {
+        const daemon = await h.observeDaemon();
+        expect(daemon.opened).toEqual(['worker.codeGraph.events']);
+        h.status(daemon, 'w1', 'building');
+        h.status(daemon, 'w1', 'idle');
+        const expected = [statusOf('w1', 'building'), statusOf('w1', 'idle')];
+        expect(h.sentToWindows()).toEqual([expected, expected]);
+      }));
+
+    it("never sends a daemon idle while main's own source build of the worktree runs", () =>
+      withWindowStatusSource(async (h) => {
+        const daemon = await h.observeDaemon();
+        h.mainBuilds.set('project/w1', 'running');
+        h.status(daemon, 'w1', 'building');
+        h.status(daemon, 'w1', 'idle');
+        expect(h.sentToWindows()[0]).toEqual([statusOf('w1', 'building')]);
+      }));
+
+    it("shows building again when main's own build goes idle while the daemon still builds", () =>
+      withWindowStatusSource(async (h) => {
+        const daemon = await h.observeDaemon();
+        h.mainBuilds.set('project/w1', 'running');
+        h.status(daemon, 'w1', 'building');
+        h.mainGoesIdle('w1');
+        const windowsSaw = h.sentToWindows();
+        expect(windowsSaw[0]).toEqual(windowsSaw[1]);
+        expect(windowsSaw[0]?.at(-1)).toEqual(statusOf('w1', 'building'));
+      }));
+
+    it("re-sends building on main's idle only for worktrees the daemon builds", () =>
+      withWindowStatusSource(async (h) => {
+        const daemon = await h.observeDaemon();
+        h.status(daemon, 'w1', 'building');
+        h.mainGoesIdle('w2');
+        expect(h.sentToWindows()[0]).toEqual([
+          statusOf('w1', 'building'),
+          statusOf('w2', 'idle'),
+        ]);
+        h.mainGoesIdle('w1');
+        expect(h.sentToWindows()[0]).toEqual([
+          statusOf('w1', 'building'),
+          statusOf('w2', 'idle'),
+          statusOf('w1', 'idle'),
+          statusOf('w1', 'building'),
+        ]);
+      }));
+
+    it('observes main only while the daemon reports a build', () =>
+      withWindowStatusSource(async (h) => {
+        const daemon = await h.observeDaemon();
+        expect(h.mainObservers.size).toBe(0);
+        h.status(daemon, 'w1', 'building');
+        expect(h.mainObservers.size).toBe(1);
+        h.status(daemon, 'w1', 'idle');
+        expect(h.mainObservers.size).toBe(0);
+        h.mainGoesIdle('w1');
+        expect(h.sentToWindows()[0]?.at(-1)).toEqual(statusOf('w1', 'idle'));
+      }));
+
+    it('sets what the daemon left building to idle when its stream ends, unless main builds it', () =>
+      withWindowStatusSource(async (h) => {
+        const daemon = await h.observeDaemon();
+        h.status(daemon, 'w1', 'building');
+        h.status(daemon, 'w2', 'building');
+        h.mainBuilds.set('project/w2', 'running');
+        daemon.emit({
+          kind: 'end',
+          cursor: { daemonEpoch: 'epoch', sequence: 99 },
+          outcome: 'completed',
+          error: null,
+        });
+        await flushStatusTicks();
+        expect(h.sentToWindows()[0]).toEqual([
+          statusOf('w1', 'building'),
+          statusOf('w2', 'building'),
+          statusOf('w1', 'idle'),
+        ]);
+        expect(h.mainObservers.size).toBe(0);
+      }));
+
+    it('sets the daemon half idle when its connection drops', () =>
+      withWindowStatusSource(async (h) => {
+        const daemon = await h.observeDaemon();
+        h.status(daemon, 'w1', 'building');
+        daemon.drop();
+        await flushStatusTicks();
+        expect(h.sentToWindows()[0]).toEqual([
+          statusOf('w1', 'building'),
+          statusOf('w1', 'idle'),
+        ]);
+      }));
+
+    it('asks a refusing daemon once per connection and leaves main alone', () =>
+      withWindowStatusSource(async (h) => {
+        const daemon = await h.observeDaemon({ refuse: true });
+        await flushStatusTicks();
+        expect(daemon.opened).toEqual(['worker.codeGraph.events']);
+        expect(h.sentToWindows()).toEqual([[], []]);
+      }));
+
+    it('opens an ended stream again on the same connection once a lease is next active', () =>
+      withWindowStatusSource(async (h) => {
+        const daemon = await h.observeDaemon();
+        h.status(daemon, 'w1', 'building');
+        // The daemon ends a lease's streams when the lease ends; the client
+        // re-acquires on the same connection.
+        daemon.emit({
+          kind: 'end',
+          cursor: { daemonEpoch: 'epoch', sequence: 99 },
+          outcome: 'completed',
+          error: null,
+        });
+        await flushStatusTicks();
+        h.reattach();
+        await flushStatusTicks();
+        expect(daemon.opened).toEqual(['worker.codeGraph.events']);
+        h.leaseActive();
+        await flushStatusTicks();
+        expect(daemon.opened).toEqual([
+          'worker.codeGraph.events',
+          'worker.codeGraph.events',
+        ]);
+        h.status(daemon, 'w2', 'building');
+        expect(h.sentToWindows()[0]).toEqual([
+          statusOf('w1', 'building'),
+          statusOf('w1', 'idle'),
+          statusOf('w2', 'building'),
+        ]);
+      }));
+
+    it('keeps a refused stream refused on that connection after a lease is next active', () =>
+      withWindowStatusSource(async (h) => {
+        const daemon = await h.observeDaemon({ refuse: true });
+        await flushStatusTicks();
+        h.leaseActive();
+        await flushStatusTicks();
+        expect(daemon.opened).toEqual(['worker.codeGraph.events']);
+        expect(h.sentToWindows()).toEqual([[], []]);
+      }));
+
+    it('opens nothing on a session whose lease is not active', () =>
+      withWindowStatusSource(async (h) => {
+        const daemon = await h.observeDaemon({ leaseState: 'acquiring' });
+        expect(daemon.opened).toEqual([]);
+        expect(h.sentToWindows()).toEqual([[], []]);
+      }));
+
+    it.each([
+      ['a derived-data drain', 'drain'],
+      ['a hidden repair', 'hidden-repair'],
+    ] as const)(
+      "sends the daemon's idle while main runs %s, which sends no idle of its own",
+      (_label, build) =>
+        withWindowStatusSource(async (h) => {
+          const daemon = await h.observeDaemon();
+          h.mainBuilds.set('project/w1', build);
+          h.status(daemon, 'w1', 'building');
+          h.status(daemon, 'w1', 'idle');
+          expect(h.sentToWindows()[0]).toEqual([
+            statusOf('w1', 'building'),
+            statusOf('w1', 'idle'),
+          ]);
+        }),
+    );
+
+    it("sends the daemon's idle at once while main's source build is only queued", () =>
+      withWindowStatusSource(async (h) => {
+        const daemon = await h.observeDaemon();
+        h.mainBuilds.set('project/w1', 'queued');
+        h.status(daemon, 'w1', 'building');
+        h.status(daemon, 'w1', 'idle');
+        expect(h.sentToWindows()[0]).toEqual([
+          statusOf('w1', 'building'),
+          statusOf('w1', 'idle'),
+        ]);
+      }));
+
+    it('leaves windows idle when a queued source request is cancelled before it runs', () =>
+      withWindowStatusSource(async (h) => {
+        const daemon = await h.observeDaemon();
+        h.status(daemon, 'w1', 'building');
+        h.mainBuilds.set('project/w1', 'queued');
+        h.status(daemon, 'w1', 'idle');
+        // Cancelled while waiting: main's scheduler drops it and sends nothing.
+        h.mainBuilds.delete('project/w1');
+        expect(h.sentToWindows()[0]?.at(-1)).toEqual(statusOf('w1', 'idle'));
+      }));
+
+    it("ends idle over main's real scheduler when a source request waiting on a drain is cancelled", () =>
+      withWindowStatusSource(async (h) => {
+        const { scheduler, launched } = createObservedScheduler();
+        h.useRealScheduler(scheduler);
+        const key = 'project/w1';
+        const daemon = await h.observeDaemon();
+        h.status(daemon, 'w1', 'building');
+        // Main builds the worktree, publishes, and keeps its worker draining
+        // derived analysis: building, then idle, on main's broadcast.
+        const published = scheduler.runBuild(key, buildRequestFor(key), {
+          priority: 'agent',
+        });
+        await flushStatusTicks();
+        const drain = launched.at(-1);
+        if (drain === undefined) throw new Error('No build host.');
+        drain.holdExit = true;
+        drain.emit('message', {
+          ok: true,
+          derivedPending: true,
+          result: BUILD_RESULT,
+        });
+        await published;
+        await flushStatusTicks();
+        // A second source build supersedes the drain and waits for its worker
+        // to exit, with no build record of its own yet.
+        const waiting = scheduler.runBuild(key, buildRequestFor(key), {
+          priority: 'agent',
+        });
+        const outcome = waiting.then(
+          () => 'built',
+          () => 'rejected',
+        );
+        await flushStatusTicks();
+        expect(scheduler.sourceBuildState(key)).toBe('queued');
+        h.status(daemon, 'w1', 'idle');
+        const cancelled = scheduler.cancel(key);
+        drain.exit(0);
+        await cancelled;
+        expect(await outcome).toBe('rejected');
+        await flushStatusTicks();
+        expect(scheduler.sourceBuildState(key)).toBe('idle');
+        expect(h.sentToWindows()[0]?.at(-1)).toEqual(statusOf('w1', 'idle'));
+      }));
+
+    it('follows the daemon again on the new connection once its lease is active after a reconnect', () =>
+      withWindowStatusSource(async (h) => {
+        const session = await h.observeReconnectingDaemon();
+        const [first] = session.connections;
+        if (first === undefined) throw new Error('No first connection.');
+        expect(first.opened).toEqual(['worker.codeGraph.events']);
+        h.status(first, 'w1', 'building');
+        session.dropAndReconnect();
+        await flushStatusTicks();
+        // The reach lands while the lease still reconnects on the old client.
+        h.reattach();
+        await flushStatusTicks();
+        const next = session.adopted();
+        // Adopted but still acquiring: nothing opens yet.
+        h.reattach();
+        await flushStatusTicks();
+        expect(next.opened).toEqual([]);
+        session.activate();
+        await flushStatusTicks();
+        expect(next.opened).toEqual(['worker.codeGraph.events']);
+        h.status(next, 'w2', 'building');
+        expect(h.sentToWindows()[0]).toEqual([
+          statusOf('w1', 'building'),
+          statusOf('w1', 'idle'),
+          statusOf('w2', 'building'),
+        ]);
+      }));
+
+    it('installs one source for Electron main, and closing before any install does nothing', () => {
+      if (windowStatusModules === null)
+        throw new Error('The window status source is not loaded.');
+      const { sourceModule, host } = windowStatusModules;
+      windowStatusMain.leaseActiveListeners.clear();
+      expect(() =>
+        sourceModule.closeDaemonCodeGraphBuildStatus(),
+      ).not.toThrow();
+      const source = sourceModule.installDaemonCodeGraphBuildStatusHost(host);
+      expect(sourceModule.installDaemonCodeGraphBuildStatusHost(host)).toBe(
+        source,
+      );
+      expect(windowStatusMain.leaseActiveListeners.size).toBe(1);
+      sourceModule.closeDaemonCodeGraphBuildStatus();
+      expect(windowStatusMain.leaseActiveListeners.size).toBe(0);
+    });
+  });
+
+  /**
+   * A build host that answers when the test says, and exits once killed, or
+   * only when the test says if it holds its exit.
+   */
+  class FakeBuildHostProcess extends EventEmitter {
+    public pid: number | undefined = undefined;
+    public readonly requests: unknown[] = [];
+    public holdExit = false;
+    private exited = false;
+
+    public constructor() {
+      super();
+      void Promise.resolve().then(() => {
+        this.pid = 7_001;
+        this.emit('spawn');
+      });
+    }
+
+    public postMessage(message: unknown): void {
+      this.requests.push(message);
+    }
+
+    public kill(): boolean {
+      if (this.exited) return false;
+      if (!this.holdExit) void Promise.resolve().then(() => this.exit(0));
+      return true;
+    }
+
+    public exit(code: number): void {
+      if (this.exited) return;
+      this.exited = true;
+      this.emit('exit', code);
+    }
+  }
+
+  const BUILD_RESULT = {
+    filesScanned: 1,
+    filesParsed: 1,
+    filesUnchanged: 0,
+    filesSkipped: 0,
+    filesRemoved: 0,
+    parseFailures: 0,
+    symbolCount: 1,
+    edgeCount: 0,
+    durationMs: 1,
+    derived: [],
+    customLanguages: null,
+  };
+
+  function buildRequestFor(key: string): CodeGraphWorkerBuildRequest {
+    return {
+      dbPath: `/golden/${key}/graph.db`,
+      worktreeRootPath: `/golden/${key}`,
+      resourcesDir: '/golden/resources',
+      repositories: [{ repoId: 'golden', rootPath: `/golden/${key}` }],
+      options: {},
+    };
+  }
+
+  function createObservedScheduler(): {
+    scheduler: CodeGraphBuildScheduler;
+    launched: FakeBuildHostProcess[];
+    build: (key: string) => Promise<void>;
+  } {
+    const launched: FakeBuildHostProcess[] = [];
+    const host: CodeGraphBuildSchedulerHost = {
+      launchBuildHost: (): CodeGraphBuildHostProcess => {
+        const child = new FakeBuildHostProcess();
+        launched.push(child);
+        return child;
+      },
+      trackBuildHost: () => undefined,
+      applyProcessPriority: () => undefined,
+      leaveBackgroundPolicy: () => undefined,
+      isWorkspaceAvailable: () => true,
+      generationTimeoutMs: () => 60_000,
+      concurrencyCap: () => 1,
+      worktreeDbPath: (workspaceId, worktreeId) =>
+        `/golden/${workspaceId}/${worktreeId}/graph.db`,
+      withWorktreeClosed: (_workspaceId, _worktreeId, operation) => operation(),
+      resolveSummaryRepairPlace: () =>
+        Promise.reject(new Error('No summary repair in this golden.')),
+      readSummaryProjection: () =>
+        Promise.reject(new Error('No summary projection in this golden.')),
+    };
+    const scheduler = createCodeGraphBuildScheduler(host);
+    scheduler.testHooks.setBackgroundBuildInterTaskDelayMs(0);
+    return {
+      scheduler,
+      launched,
+      build: async (key) => {
+        const settled = scheduler.runBuild(key, buildRequestFor(key), {
+          priority: 'agent',
+        });
+        await flushStatusTicks();
+        const child = launched.at(-1);
+        if (child === undefined) throw new Error(`No build host for ${key}.`);
+        child.emit('message', { ok: true, result: BUILD_RESULT });
+        await settled;
+        await flushStatusTicks();
+      },
+    };
+  }
+
+  describe('CAN-9073: code graph build status observers', () => {
+    it('shows each build status to an observer right after the single listener', async () => {
+      const { scheduler, build } = createObservedScheduler();
+      const calls: string[] = [];
+      scheduler.setBuildStatusListener((key, status) => {
+        calls.push(`listener ${key} ${status}`);
+      });
+      const stop = scheduler.observeBuildStatus((key, status) => {
+        calls.push(`observer ${key} ${status}`);
+      });
+      await build('a');
+      stop();
+      expect(calls).toEqual([
+        'listener a building',
+        'observer a building',
+        'listener a idle',
+        'observer a idle',
+      ]);
+    });
+
+    it('replaces only the host listener while observers are registered, and keeps the observers', async () => {
+      const { scheduler, build } = createObservedScheduler();
+      const calls: string[] = [];
+      scheduler.setBuildStatusListener((key, status) => {
+        calls.push(`first ${key} ${status}`);
+      });
+      const stop = scheduler.observeBuildStatus((key, status) => {
+        calls.push(`observer ${key} ${status}`);
+      });
+      scheduler.setBuildStatusListener((key, status) => {
+        calls.push(`second ${key} ${status}`);
+      });
+      await build('a');
+      scheduler.setBuildStatusListener(null);
+      await build('b');
+      stop();
+      expect(calls).toEqual([
+        'second a building',
+        'observer a building',
+        'second a idle',
+        'observer a idle',
+        'observer b building',
+        'observer b idle',
+      ]);
+    });
+
+    it('gives the slot back to the host listener itself once the last observer is removed', async () => {
+      const { scheduler, build } = createObservedScheduler();
+      const callers: Array<{ status: string; throughObservers: boolean }> = [];
+      scheduler.setBuildStatusListener((_key, status) => {
+        callers.push({
+          status,
+          // Called through the observers' slot, the host listener runs as
+          // hostStatusListener; restored to the slot, it runs as statusListener.
+          throughObservers: (new Error().stack ?? '').includes(
+            'hostStatusListener',
+          ),
+        });
+      });
+      const stackLimit = Error.stackTraceLimit;
+      Error.stackTraceLimit = 100;
+      try {
+        const stop = scheduler.observeBuildStatus(() => undefined);
+        await build('a');
+        stop();
+        await build('b');
+      } finally {
+        Error.stackTraceLimit = stackLimit;
+      }
+      expect(callers).toEqual([
+        { status: 'building', throughObservers: true },
+        { status: 'idle', throughObservers: true },
+        { status: 'building', throughObservers: false },
+        { status: 'idle', throughObservers: false },
+      ]);
+    });
+
+    it('lets neither a throwing listener nor a throwing observer stop the others or the build', async () => {
+      const { scheduler, build } = createObservedScheduler();
+      const calls: string[] = [];
+      scheduler.setBuildStatusListener((key, status) => {
+        calls.push(`listener ${key} ${status}`);
+        throw new Error('a failing listener');
+      });
+      const stopFailing = scheduler.observeBuildStatus(() => {
+        throw new Error('a failing observer');
+      });
+      const stop = scheduler.observeBuildStatus((key, status) => {
+        calls.push(`observer ${key} ${status}`);
+      });
+      await build('a');
+      stopFailing();
+      stop();
+      expect(calls).toEqual([
+        'listener a building',
+        'observer a building',
+        'listener a idle',
+        'observer a idle',
+      ]);
+    });
   });
 });

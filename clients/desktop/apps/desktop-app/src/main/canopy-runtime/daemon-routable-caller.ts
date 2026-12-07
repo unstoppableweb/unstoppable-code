@@ -76,3 +76,18 @@ export function isDaemonRoutableWindowSender(
       `${LOCAL_WINDOW_CLIENT_INSTANCE_PREFIX}${senderId}`
   );
 }
+
+/**
+ * A window IPC caller main derived for one of its windows, never a relay
+ * surface: the window-only rule for writes whose route sees only the caller
+ * main built from the IPC event, not the event's sender (CAN-4413).
+ */
+export function isDaemonRoutableWindowCaller(
+  caller: CanopyCallerDescriptor | undefined,
+): caller is CanopyCallerDescriptor {
+  return (
+    caller !== undefined &&
+    isLocalDesktopShape(caller) &&
+    isWindowIpcCaller(caller)
+  );
+}

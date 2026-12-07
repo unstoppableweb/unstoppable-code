@@ -20,6 +20,7 @@ import {
   CORE_OPERATION_LEDGER_STREAM_DEFINITIONS,
   CORE_ARCHIVE_QUERY_DEFINITIONS,
   CORE_PLAN_QUERY_DEFINITIONS,
+  CORE_CATALOG_SOURCE_QUERY_DEFINITIONS,
   CORE_MUTATION_FENCE_STREAM_DEFINITIONS,
   CORE_W5_RECOVERY_INSTRUCTIONS,
   CORE_TRANSPORT_STREAM_DEFINITIONS,
@@ -87,6 +88,9 @@ const CATALOG = {
     // Admission only: the daemon's archived container list (CAN-4098).
     'core.archive.container.list':
       CORE_ARCHIVE_QUERY_DEFINITIONS['core.archive.container.list'],
+    // Admission only: the daemon's read-only catalog source list (CAN-9057).
+    'core.catalog.source.list':
+      CORE_CATALOG_SOURCE_QUERY_DEFINITIONS['core.catalog.source.list'],
   },
   instruction: {
     ...CANOPY_INSTRUCTION_DEFINITIONS,
@@ -115,6 +119,11 @@ const CATALOG = {
     'core.worktree.hooks.setPaused':
       CORE_GUARDED_SETTINGS_INSTRUCTION_DEFINITIONS[
         'core.worktree.hooks.setPaused'
+      ],
+    // The hook settings save the daemon's W5 host composes (CAN-4413).
+    'core.workspace.hooks.update':
+      CORE_GUARDED_SETTINGS_INSTRUCTION_DEFINITIONS[
+        'core.workspace.hooks.update'
       ],
     // The terminal operations the daemon's terminal module composes
     // (CAN-5088); the web core serves the first set too (CAN-4160).

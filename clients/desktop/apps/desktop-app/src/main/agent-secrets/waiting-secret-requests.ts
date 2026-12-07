@@ -22,11 +22,13 @@ interface WaitingSecretRequest {
   stopping: boolean;
   /** Stop came while an answer was settling; cancel if that answer fails. */
   stopRequested: boolean;
+  /** Declined through its wait's abort: where the person answered from. */
+  declined?: { readonly answeredFrom?: 'browser' | 'mobile' };
 }
 
 const waitingRequests = new Map<string, Set<WaitingSecretRequest>>();
-/** Request ids a submission is settling now: the first answer wins. */
-const settling = new Set<string>();
+/** Request ids an answer is settling now, by kind: the first answer wins. */
+const settling = new Map<string, 'submit' | 'decline'>();
 
 function chatKey(scope: ChatScope): string {
   return JSON.stringify([scope.projectId, scope.worktreeId, scope.chatId]);
@@ -39,7 +41,12 @@ function chatKey(scope: ChatScope): string {
 export function registerWaitingSecretRequest(
   scope: ChatScope,
   wait: AbortController,
-): { identify: (requestId: string) => void; dispose: () => void } {
+): {
+  identify: (requestId: string) => void;
+  /** Set when the person declined it through its wait's abort. */
+  declined: () => { readonly answeredFrom?: 'browser' | 'mobile' } | undefined;
+  dispose: () => void;
+} {
   const key = chatKey(scope);
   const entry: WaitingSecretRequest = {
     wait,
@@ -53,6 +60,7 @@ export function registerWaitingSecretRequest(
     identify: (requestId): void => {
       entry.requestId = requestId;
     },
+    declined: () => entry.declined,
     dispose: (): void => {
       const current = waitingRequests.get(key);
       current?.delete(entry);
@@ -62,17 +70,21 @@ export function registerWaitingSecretRequest(
 }
 
 /**
- * Starts settling an answer: `busy` when one is already settling, `stopping`
- * when a Stop has captured the request (it is about to be cancelled).
+ * Starts settling an answer: `busy` when a submission is already settling,
+ * `declining` when a decline is, `stopping` when a Stop has captured the
+ * request (it is about to be cancelled).
  */
 export function beginSettlingSecretRequest(
   requestId: string,
-): 'started' | 'busy' | 'stopping' {
-  if (settling.has(requestId)) return 'busy';
+  kind: 'submit' | 'decline',
+): 'started' | 'busy' | 'declining' | 'stopping' {
+  const current = settling.get(requestId);
+  if (current !== undefined)
+    return current === 'decline' ? 'declining' : 'busy';
   for (const entries of waitingRequests.values())
     for (const entry of entries)
       if (entry.requestId === requestId && entry.stopping) return 'stopping';
-  settling.add(requestId);
+  settling.set(requestId, kind);
   return 'started';
 }
 
@@ -83,6 +95,26 @@ export function endSettlingSecretRequest(requestId: string): void {
     for (const entry of entries)
       if (entry.requestId === requestId && entry.stopRequested)
         entry.wait.abort();
+}
+
+/**
+ * Declines a request waiting in this process through its wait's own abort,
+ * as Stop cancels one, when its chat state can't settle the answer. The
+ * caller holds the request's settlement. Returns whether it was waiting.
+ */
+export function declineWaitingSecretRequest(
+  requestId: string,
+  answeredFrom?: 'browser' | 'mobile',
+): boolean {
+  for (const entries of waitingRequests.values())
+    for (const entry of entries) {
+      if (entry.requestId !== requestId) continue;
+      if (entry.stopping || entry.wait.signal.aborted) return false;
+      entry.declined = answeredFrom === undefined ? {} : { answeredFrom };
+      entry.wait.abort();
+      return true;
+    }
+  return false;
 }
 
 /**

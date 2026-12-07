@@ -2,6 +2,7 @@ import { saveChatPluginSelections } from '@/lib/chatPluginSelectionSave';
 import { CLIENT_FEATURE_FLAGS } from '@canopy/protocol/feature-flags';
 import { mintFenceTokenFor } from '@/stores/chat/paired-computer/dispatch-fence';
 import { activeChatSelection } from '@/stores/chat/active-chat-selection';
+import { createPairedChat } from '@/stores/chat/paired-create-chat';
 import { resumeFailureUserIndex } from '@canopy/protocol/session-recovery';
 import {
   DictationComposerRow,
@@ -719,9 +720,9 @@ import {
   canContinueOnOtherHarness,
   canSwitchChatProvider,
   describeLockedProviderReason,
-  isContinuableHarnessPair,
   type ContinuableTabLike,
 } from '@/lib/chatProviderLock';
+import { isContinuableHarnessPair } from '@canopy/desktop-shared/lib/chat-continuation';
 import { BOTS_EXPERIMENT_ID } from '@canopy/protocol/experiments';
 import { useLabsExperimentEnabled } from '@/stores/labsExperimentsStore';
 import { nextMsgId } from '@/stores/chat/ids';
@@ -8469,13 +8470,16 @@ function ChatInputContent({
     target: 'worktree',
     capabilities: scopeCapabilities,
   });
+  // Implement and its keyboard shortcut share one check, so the shortcut
+  // never approves a plan the button can't, such as a Cursor plan (CAN-9377).
+  const planImplementEnabled = !planReviewClosed && planImplementationAllowed;
   const planApprovalOptions: readonly PlanApprovalOption[] = [
     {
       label: planImplementationAllowed
         ? 'Yes, implement this plan'
         : 'Implementation unavailable',
       onSelect: handleApprove,
-      disabled: planReviewClosed || !planImplementationAllowed,
+      disabled: !planImplementEnabled,
       testId: 'chat-plan-implement',
     },
     ...(planPipelineAllowed
@@ -8926,6 +8930,7 @@ function ChatInputContent({
     if (
       !isEditingQueued &&
       pendingExit &&
+      planImplementEnabled &&
       isShortcutEvent(
         {
           key: e.key,
@@ -9052,11 +9057,7 @@ function ChatInputContent({
   /* eslint-enable shadcn/require-static-classes */
 
   const resumeFailedMessage = useChatStore((state) => {
-    if (
-      !sessionChatTarget ||
-      isPairedComputerId(sessionChatTarget.projectId) ||
-      effectiveProviderType !== 'antigravity'
-    )
+    if (!sessionChatTarget || effectiveProviderType !== 'antigravity')
       return undefined;
     const messages = state.worktreeChats[
       `${sessionChatTarget.projectId}/${sessionChatTarget.worktreeId}`
@@ -9077,6 +9078,16 @@ function ChatInputContent({
     const text = resumeFailedMessage.blocks
       .flatMap((block) => (block.type === 'text' ? [block.text] : []))
       .join('\n');
+    const saveDraft = (chatId: string): void =>
+      useChatStore
+        .getState()
+        .saveTabDraft(chatId, [{ type: 'paragraph', children: [{ text }] }]);
+    if (isPairedComputerId(target.projectId)) {
+      // That computer creates the chat with its own defaults, as its New chat
+      // does (CAN-8567); the draft lands once the chat arrives (CAN-9186).
+      void createPairedChat(target, (arrived) => saveDraft(arrived.id));
+      return;
+    }
     const id = crypto.randomUUID();
     createTab({
       ...target,
@@ -9088,9 +9099,7 @@ function ChatInputContent({
       pluginSelections: tab.pluginSelections,
       selectedRepoId: tab.selectedRepoId,
     });
-    useChatStore
-      .getState()
-      .saveTabDraft(id, [{ type: 'paragraph', children: [{ text }] }]);
+    saveDraft(id);
   };
 
   const startNewSessionButton = (

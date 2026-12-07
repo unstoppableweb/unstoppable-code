@@ -76,6 +76,12 @@ export interface ElectronDaemonConnectionOptions<C extends Connection> {
   /** Observes reachability across every caller's session. Never throws into a read. */
   readonly onReachability?: (event: ElectronDaemonReachability) => void;
   /**
+   * Each time a session's lease is active on its adopted client, after an
+   * acquire or a reconnect; a reach comes earlier, before the lease adopts the
+   * client. Never throws into a read.
+   */
+  readonly onLeaseActive?: () => void;
+  /**
    * Observes the failure behind each unreachable setup, once per attempt;
    * restart refusals and cancellations stay silent. Never throws into a read.
    */
@@ -458,6 +464,9 @@ export function createElectronDaemonConnectionService<C extends Connection>(
           interactive: options.lease?.interactive ?? true,
           foreground: options.lease?.foreground ?? false,
         }),
+        onActive: () => {
+          if (!disposed) options.onLeaseActive?.();
+        },
         onError: (error) => {
           if (lifetime.signal.aborted) return;
           // A replacement attach the lease retries with backoff ("Core exited

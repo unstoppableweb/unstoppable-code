@@ -4,6 +4,8 @@ import {
   retiredChatScopeReason,
 } from '../lib/retired-chat-scope-guard';
 import { getWorkflowSealedStorage } from '../pipeline-editor/workflow-sealed-storage';
+import { keepRemoteSeedFields } from '../lib/remote-seed-tab-fields';
+import { clearTruncatedForkUsage } from '../lib/historical-fork-usage';
 import { stripPendingBind } from '../lib/remote-turn-pending-bind';
 import type { CapturedTranscriptPreview } from '../lib/chat-transcript-log';
 import type * as PrimaryChatModule from '../bots/primary-chat';
@@ -24,6 +26,7 @@ import {
 } from '../agent-secrets/lifecycle';
 import { TrackedPlanImplementationInputSchema } from '@canopy/protocol/remote-control/shell';
 import { supersedeToolInterruptions } from '@canopy/agent-transcript/settlement';
+import { isPersistedChatMessageVisible } from '@canopy/agent-transcript/lib/message-sanitization';
 import type {
   ChildStreamCompatibilityPageRequest,
   ChildStreamCompatibilityPageReply,
@@ -186,6 +189,10 @@ import type {
 import { readChatInputDeliveryFailure } from '@canopy/protocol/remote-control/shell/input-delivery';
 import { prepareCodexItemFields } from './chat-transcript-field-preparation';
 import { admittedResultCall } from '@canopy/agent-transcript/lib/admitted-result-call';
+import {
+  activeTabCloseSuccessor,
+  isEditableChatTab,
+} from '@canopy/agent-transcript/lib/tab-close-successor';
 import { toolResultNeedsRead } from '../lib/chat-transcript-artifacts';
 import { remoteControlToolOccurrenceId } from '@canopy/protocol/remote-control/shell';
 import {
@@ -206,9 +213,21 @@ import {
   applyCodexTranscriptEvent,
   claudeResultErrorMessage,
   parseAgentTranscriptLines,
+  buildHandoffSummaryInput,
   setTranscriptModelResolver,
   type TranscriptReducerState,
 } from '@canopy/agent-transcript';
+import {
+  CONTINUATION_SUMMARY_STALE_MESSAGE,
+  continuationHandoffText,
+  isContinuableHarnessPair,
+} from '@canopy/desktop-shared/lib/chat-continuation';
+import { createSeededTabUsage } from '@canopy/desktop-shared/lib/chat-usage-normalization';
+import { isGatewayOnlyModel } from '@canopy/execution-engine/lib/gateway-model-availability';
+import {
+  ContinuationSummaryMemo,
+  type ContinuationSummary,
+} from './continuation-summary-memo';
 import {
   hydrateChatTurnState,
   initialChatTurnState,
@@ -358,6 +377,7 @@ import {
   clearAskUserRequestCancellation,
   forgetPendingRequest,
   isAskUserRequestCancelled,
+  isOrphanedSecretRequest,
   isPendingRequestClosed,
   rejectRequest,
   resolveRequest,
@@ -481,7 +501,10 @@ import {
   type VisualStagingTarget,
   type VisualToolIdentityResolver,
 } from '../lib/chat-visual-contracts';
-import { withChatAddressChangedInstruction } from '@canopy/desktop-shared/lib/chat-address-prompt';
+import {
+  CHAT_ADDRESS_CHANGED_INSTRUCTION_ID,
+  withChatAddressChangedInstruction,
+} from '@canopy/desktop-shared/lib/chat-address-prompt';
 import { agentChatAddress } from '../lib/agent-chat-address';
 
 setTranscriptModelResolver({
@@ -662,6 +685,14 @@ export interface ChatStateServiceOptions {
       source: NonNullable<PersistedChatTab['trackedPlanSource']>,
     ) => Promise<T>,
   ) => Promise<{ accepted: false } | { accepted: true; result: T }>;
+  /** Whether the plan was created for this plan exit request. */
+  planHasProposalRequest?: (
+    request: ChatScopeKey & { planId: string; proposalRequestId: string },
+  ) => Promise<boolean>;
+  /** Whether a writer outside any chat (import, scan, pipeline) created it. */
+  planCreatedOutsideChats?: (
+    request: ChatScopeKey & { planId: string },
+  ) => Promise<boolean>;
   approvePlanReview?: (
     request: PlanReviewApprovalRecordRequest,
   ) => Promise<boolean>;
@@ -1053,49 +1084,38 @@ function canonicalModelConfigField(
 }
 
 /**
- * The seeded tab fields another computer may set (CAN-8827): what its create
- * or settings patch can already set, plus the tab's identity and messages.
- * Everything else in a seed is this computer's own record.
+ * Why another computer can't point a chat at another plan, or name a plan
+ * exit this computer didn't record (CAN-8727).
  */
-const REMOTE_SEED_TAB_FIELDS: ReadonlySet<string> = new Set([
-  'id',
-  'createdAt',
-  'messages',
-  'title',
-  'customTitle',
-  'providerType',
-  'model',
-  'defaultStampModel',
-  'modelConfig',
-  'modelSelectionMode',
-  'modelExplicitlyChosen',
-  'billingExplicitlyChosen',
-  'thinkingLevel',
-  'codexFastModeEnabled',
-  'planMode',
-  'proposalMode',
-  'pluginSelections',
-  'deferredToolsAllowed',
-  'interfaceMode',
-  'selectedRepoId',
-  'aiCreditsRouting',
-  'subscriptionBillingOverride',
-  'unread',
-  'pinned',
-  'attentionDismissedAt',
-  'autoArchive',
-  'scheduledSendDraft',
+const REMOTE_PLAN_LINK_REFUSAL =
+  "Another computer can't change this chat's plan proposal or link it to a plan this chat didn't propose.";
+
+/** Why another computer can't point a chat at another provider session. */
+const REMOTE_SESSION_REFUSAL =
+  "Another computer can't change which provider session this chat resumes.";
+
+/** Why another computer can't set a chat's system instructions. */
+const REMOTE_INSTRUCTIONS_REFUSAL =
+  "Another computer can't change this chat's system instructions.";
+
+/** Why another computer can't set the instructions a session started with. */
+const REMOTE_SNAPSHOT_REFUSAL =
+  "Another computer can't change the instructions this chat's session started with.";
+
+/** Why another computer's resolution must name the request it answers. */
+const REMOTE_UNGUARDED_PLAN_REFUSAL =
+  'Approve or dismiss this plan on the computer that runs it.';
+
+/** Plan writers outside any chat, whose plans a chat may claim (CAN-9264). */
+const PLAN_SOURCES_OUTSIDE_CHATS: ReadonlySet<string> = new Set([
+  'imported',
+  'detected',
+  'pipeline',
 ]);
 
-/** Why another computer can't continue a chat on another provider yet. */
-export const REMOTE_CONTINUATION_REFUSAL =
-  "Continuing this chat with another provider isn't available from another computer yet. Do it on the computer that has this chat.";
-
-function keepRemoteSeedFields<T extends object>(seed: T): T {
-  for (const key of Object.keys(seed))
-    if (!REMOTE_SEED_TAB_FIELDS.has(key)) Reflect.deleteProperty(seed, key);
-  return seed;
-}
+/** Why another computer can't implement a plan in a chat it isn't for. */
+const REMOTE_OTHER_PLAN_REFUSAL =
+  'Another computer can implement only the plan this chat tracks.';
 
 function persistedChatTabFromCreateCommand(
   command: CreateChatTabCommand,
@@ -1121,7 +1141,16 @@ function persistedChatTabFromCreateCommand(
     delete seed.fileViewMode;
     delete seed.fileDiffContext;
     delete seed.role;
-    if (remoteCaller) keepRemoteSeedFields(seed);
+    if (remoteCaller) {
+      keepRemoteSeedFields(seed);
+      // No controller seeds a transcript, and a stored one would reach a
+      // model as this computer's history (CAN-8897). Log only the count.
+      if (seed.messages.length > 0)
+        logMainProcessWarn('[chat-state] Dropped a remote seed transcript', {
+          messages: seed.messages.length,
+        });
+      seed.messages = [];
+    }
     return {
       ...seed,
       id: command.tabId,
@@ -1184,6 +1213,17 @@ interface ChatScopeFiles {
   readonly archivesFile: ArchivedChatsFile;
 }
 
+/**
+ * Whether a chat in the scope tracks the plan, an archived one included: its
+ * link comes back when it is restored (CAN-9264).
+ */
+function scopeTracksPlan(state: ChatScopeFiles, planId: string): boolean {
+  return [
+    ...state.tabsFile.tabs,
+    ...state.archivesFile.archived.map(({ tab }) => tab),
+  ].some(({ trackedPlanId }) => trackedPlanId === planId);
+}
+
 function findScopeTab(
   state: ChatScopeFiles,
   tabId: string,
@@ -1199,6 +1239,12 @@ interface PrimaryHandoffRefusal {
   readonly reason: string;
   readonly refusal?: PrimaryChatRefusal;
 }
+
+/** Another computer's continuation: a refusal, or the host-built fields. */
+type RemoteContinuation = (
+  source: PersistedChatTab,
+  atIndex: number,
+) => PrimaryHandoffRefusal | { apply(fork: PersistedChatTab): void };
 
 const PRIMARY_HANDOFF_CHANGED_MESSAGE =
   'The Primary chat changed while it was being handed off.';
@@ -1414,7 +1460,7 @@ export function isInitialChatTitleEligible(tab: {
 function isEditablePersistedChatTab(
   tab: PersistedChatTab | undefined,
 ): boolean {
-  return tab !== undefined && tab.kind !== 'file' && tab.readOnly !== true;
+  return isEditableChatTab(tab);
 }
 
 function rememberedEditableTabAfterClose(
@@ -2592,6 +2638,27 @@ function settleRefusedAgentInput(
       },
     },
   ];
+}
+
+/**
+ * The metadata fields `next` changed from `tab`, as a patch (`null` removes
+ * one), or undefined when it changed a field a patch can't carry.
+ */
+function tabMetadataPatch(
+  tab: PersistedChatTab,
+  next: PersistedChatTab,
+): ChatTabMetadataPatch | undefined {
+  const fixed = ['id', 'messages', 'createdAt', 'kind', 'filePath', 'role'];
+  const patch: ChatTabMetadataPatch = {};
+  for (const key of new Set([...Object.keys(tab), ...Object.keys(next)])) {
+    const before: unknown = Reflect.get(tab, key);
+    const after: unknown = Reflect.get(next, key);
+    // Structural: a caller may hand back a clone of the whole tab.
+    if (isDeepStrictEqual(before, after)) continue;
+    if (fixed.includes(key)) return undefined;
+    Reflect.set(patch, key, after === undefined ? null : after);
+  }
+  return patch;
 }
 
 function awaitingSetupKey(
@@ -4010,6 +4077,12 @@ export class ChatStateService implements ChatStateCommandPort {
   private readonly withPlanImplementationRevision: NonNullable<
     ChatStateServiceOptions['withPlanImplementationRevision']
   >;
+  private readonly planHasProposalRequest: NonNullable<
+    ChatStateServiceOptions['planHasProposalRequest']
+  >;
+  private readonly planCreatedOutsideChats: NonNullable<
+    ChatStateServiceOptions['planCreatedOutsideChats']
+  >;
   private readonly approvePlanReview: (
     request: PlanReviewApprovalRecordRequest,
   ) => Promise<boolean>;
@@ -4147,6 +4220,29 @@ export class ChatStateService implements ChatStateCommandPort {
   }
   /** Accepted sends not yet guaranteed visible in the queue/session hosts. */
   private readonly dispatchesInFlight = new Map<string, number>();
+  private readonly continuationSummaries = new ContinuationSummaryMemo();
+
+  /** Order a continuation summary request as it reads its transcript. */
+  public beginContinuationSummary(): number {
+    return this.continuationSummaries.begin(this.now());
+  }
+
+  /** Remember a continuation summary built from this chat's transcript. */
+  public rememberContinuationSummary(
+    scope: ChatScopeKey,
+    chatId: string,
+    generation: number,
+    conversationText: string,
+    summary: string,
+  ): void {
+    this.continuationSummaries.remember(
+      chatRuntimeHostKey(scope, chatId),
+      generation,
+      conversationText,
+      summary,
+      this.now(),
+    );
+  }
   /** A rerun of a retryable command: its attempt, for distinct mutation ids. */
   private readonly commandAttempts = new WeakMap<ChatCommandEnvelope, number>();
 
@@ -4455,6 +4551,35 @@ export class ChatStateService implements ChatStateCommandPort {
           { ...request, reviewStatus: 'approved' },
           (plan): Promise<T> => commit(plan.source),
         );
+      });
+    this.planHasProposalRequest =
+      options.planHasProposalRequest ??
+      (async (request): Promise<boolean> => {
+        const { getTrackedPlan } = await import('../lib/plan-persistence');
+        const plan = await getTrackedPlan(
+          request.projectId,
+          request.worktreeId,
+          request.planId,
+        );
+        // Revisions only append, so the first one names the request the
+        // plan was created for; a later one any caller can add.
+        return (
+          plan?.revisions[0]?.proposalRequestId === request.proposalRequestId
+        );
+      });
+    this.planCreatedOutsideChats =
+      options.planCreatedOutsideChats ??
+      (async (request): Promise<boolean> => {
+        const { getTrackedPlan } = await import('../lib/plan-persistence');
+        const plan = await getTrackedPlan(
+          request.projectId,
+          request.worktreeId,
+          request.planId,
+        );
+        // Every provider's plan is some chat's proposal, saved before its
+        // chat links it; only these writers work outside any chat.
+        const source = plan?.revisions[0]?.source;
+        return source !== undefined && PLAN_SOURCES_OUTSIDE_CHATS.has(source);
       });
     this.approvePlanReview =
       options.approvePlanReview ??
@@ -5360,6 +5485,30 @@ export class ChatStateService implements ChatStateCommandPort {
           chatIds: [state.tabsFile.activeTabId],
           pageOnly: true,
         });
+      // A secret request is answerable only through the wait this process
+      // opened for it, never reopened: one without that wait (after a
+      // restart, or a cleanup that failed) is dropped and its record removed,
+      // so no form comes back that nobody can answer (CAN-8754).
+      const stale = (state.tabsFile.pendingQuestions ?? []).filter(
+        isOrphanedSecretRequest,
+      );
+      if (stale.length > 0) {
+        state = {
+          ...state,
+          tabsFile: {
+            ...state.tabsFile,
+            pendingQuestions: state.tabsFile.pendingQuestions?.filter(
+              (question) => !stale.includes(question),
+            ),
+          },
+        };
+        for (const question of stale)
+          void this.consumePendingQuestion(
+            request,
+            question.chatId,
+            question.requestId,
+          ).catch(() => undefined);
+      }
       for (const question of state.tabsFile.pendingQuestions ?? []) {
         this.pendingQuestionScopes.set(question.requestId, {
           ...request,
@@ -7932,6 +8081,7 @@ export class ChatStateService implements ChatStateCommandPort {
           envelope,
           envelope.command,
           options.remoteController === true,
+          options.canCommitCreate,
         );
       case 'chat.reset_to_point':
         return this.resetToPoint(scope, envelope, envelope.command);
@@ -10163,32 +10313,46 @@ export class ChatStateService implements ChatStateCommandPort {
         atMs: this.now(),
       });
     }
-    const previousRuntime = state.runtimeByChatId[chatId] ?? {
-      status: 'streaming' as const,
-      queuedMessageIds: [],
-    };
     await this.transactWithTurnHandoff(
       scope,
-      () => [
-        // Answered records are retained: portal answered-question bubbles and
-        // reload idempotence project from the committed `answeredAt` state.
-        // Only an unanswered consume (timeout/cancel/abort) removes the record.
-        ...(question.answeredAt === undefined
-          ? [{ type: 'pending_question.removed', requestId, chatId } as const]
-          : []),
-        {
-          type: 'runtime.patched',
-          chatId,
-          runtime: {
-            ...previousRuntime,
-            status:
-              previousRuntime.status === 'awaiting_input'
-                ? 'streaming'
-                : previousRuntime.status,
-            lastActivityAt: this.now(),
+      (current) => {
+        // Read where it is written: a question that opened since the read
+        // above keeps the chat waiting (CAN-8754).
+        const runtime = current.runtimeByChatId[chatId] ?? {
+          status: 'streaming' as const,
+          queuedMessageIds: [],
+        };
+        const stillWaiting = (current.tabsFile.pendingQuestions ?? []).some(
+          (other) =>
+            other.chatId === chatId &&
+            other.requestId !== requestId &&
+            other.delivery !== 'async' &&
+            other.answeredAt === undefined &&
+            // Never shown, so never what the chat waits on.
+            !isOrphanedSecretRequest(other),
+        );
+        return [
+          // Answered records are retained: portal answered-question bubbles
+          // and reload idempotence project from the committed `answeredAt`
+          // state. Only an unanswered consume (timeout/cancel/abort) removes
+          // the record.
+          ...(question.answeredAt === undefined
+            ? [{ type: 'pending_question.removed', requestId, chatId } as const]
+            : []),
+          {
+            type: 'runtime.patched',
+            chatId,
+            runtime: {
+              ...runtime,
+              status:
+                runtime.status === 'awaiting_input' && !stillWaiting
+                  ? 'streaming'
+                  : runtime.status,
+              lastActivityAt: this.now(),
+            },
           },
-        },
-      ],
+        ];
+      },
       {
         source: 'provider',
         mutationId: `question-consumed:${requestId}`,
@@ -12126,7 +12290,14 @@ export class ChatStateService implements ChatStateCommandPort {
         if (!nextTab) return [];
         await options?.validateCurrent?.();
         updated = true;
-        return [{ type: 'tab.created', tab: nextTab }];
+        // A metadata-only save commits just the fields it changed, so it
+        // neither attaches nor republishes the transcript (CAN-9341).
+        const patch = options?.metadataOnly
+          ? tabMetadataPatch(tab, nextTab)
+          : undefined;
+        return patch
+          ? [{ type: 'tab.metadata_patched', tabId: chatId, patch }]
+          : [{ type: 'tab.created', tab: nextTab }];
       },
       {
         ...{
@@ -13969,9 +14140,19 @@ export class ChatStateService implements ChatStateCommandPort {
   private async patchTabSettings(
     scope: ChatScopeKey,
     envelope: ChatCommandEnvelope,
-    command: Extract<ChatCommand, { type: 'chat.patch_tab_settings' }>,
+    sent: Extract<ChatCommand, { type: 'chat.patch_tab_settings' }>,
     options: TrustedChatCommandExecutionOptions = {},
   ): Promise<ChatCommandResult> {
+    // A shared-client settings save from before CAN-8981 sends
+    // pendingPlanExit: null every time. From another computer, without the
+    // request it answers, that settles no plan: the rest of the save applies.
+    const { pendingPlanExit: sentExit, ...withoutExit } = sent.patch;
+    const command: typeof sent =
+      sentExit === null &&
+      options.remoteController === true &&
+      sent.expectedPendingPlanExitRequestId === undefined
+        ? { ...sent, patch: withoutExit }
+        : sent;
     // Trusted callers bypass IPC validation, and a patch the core schema
     // rejects falls through to this port.
     if (Object.prototype.hasOwnProperty.call(command.patch, 'approvalMode')) {
@@ -14022,6 +14203,27 @@ export class ChatStateService implements ChatStateCommandPort {
       (await import('../integration/claude-terminal-session-service'))
         .getClaudeTerminalSessionService()
         .runsLiveTerminal(scope.projectId, scope.worktreeId, command.tabId);
+    // Another computer links a chat to a plan only by saving that chat's
+    // proposal: the plan must have been created for the request this patch
+    // settles (CAN-8727). A missing plan or a failed read refuses the link.
+    const remotePlanLink =
+      options.remoteController === true &&
+      typeof command.patch.trackedPlanId === 'string'
+        ? command.patch.trackedPlanId
+        : undefined;
+    const remotePlanSaved =
+      remotePlanLink !== undefined &&
+      command.expectedPendingPlanExitRequestId !== undefined &&
+      (await this.planHasProposalRequest({
+        ...scope,
+        planId: remotePlanLink,
+        proposalRequestId: command.expectedPendingPlanExitRequestId,
+      }).catch(() => false));
+    // Another computer's instruction list, taken only with an accepted plan
+    // link (CAN-9346).
+    const remoteInstructions =
+      options.remoteController === true &&
+      command.patch.pendingSystemInstructions !== undefined;
     let outcome: ChatCommandResult['outcome'] = 'applied';
     let reason: string | null = null;
     // A remote controller's selections as written, for its queued prompts.
@@ -14060,6 +14262,30 @@ export class ChatStateService implements ChatStateCommandPort {
               outcome = 'rejected';
               return [];
             }
+          }
+          // Nor the provider session it resumes. Resending the session it
+          // already has, as a Codex fork's backfill does, applies (CAN-8898).
+          const session = command.patch.sdkSessionId;
+          if (
+            options.remoteController === true &&
+            session !== undefined &&
+            (session ?? undefined) !== tab.sdkSessionId
+          ) {
+            reason = REMOTE_SESSION_REFUSAL;
+            outcome = 'rejected';
+            return [];
+          }
+          // Nor the instructions it started with, which this computer saves
+          // (CAN-9225); its window's write-back resends the same value.
+          const snapshot = command.patch.globalInstructionsSnapshot;
+          if (
+            options.remoteController === true &&
+            snapshot !== undefined &&
+            (snapshot ?? undefined) !== tab.globalInstructionsSnapshot
+          ) {
+            reason = REMOTE_SNAPSHOT_REFUSAL;
+            outcome = 'rejected';
+            return [];
           }
           const link = command.patch.trackedPlanImplementation;
           if (link !== undefined && link !== null) {
@@ -14104,6 +14330,68 @@ export class ChatStateService implements ChatStateCommandPort {
           if (remoteResolution && !tab.pendingPlanExit) {
             outcome = 'conflict';
             return [];
+          }
+          // Nor name a plan exit this computer didn't record, which that
+          // link would then settle; clearing one still applies.
+          const pendingExit = command.patch.pendingPlanExit;
+          const pendingRequest = command.patch.pendingPlanExitRequestId;
+          if (
+            (options.remoteController === true &&
+              ((typeof pendingRequest === 'string' &&
+                pendingRequest !== tab.pendingPlanExitRequestId) ||
+                (pendingExit !== undefined &&
+                  pendingExit !== null &&
+                  !isDeepStrictEqual(pendingExit, tab.pendingPlanExit)))) ||
+            (remotePlanLink !== undefined &&
+              remotePlanLink !== tab.trackedPlanId &&
+              !remotePlanSaved)
+          ) {
+            reason = REMOTE_PLAN_LINK_REFUSAL;
+            outcome = 'rejected';
+            return [];
+          }
+          // Another computer resolves a waiting plan only by naming the
+          // request it reviewed, so the read-only, stale-request and
+          // revision checks above run (CAN-8981). A clear that changes
+          // nothing still applies.
+          if (
+            options.remoteController === true &&
+            command.expectedPendingPlanExitRequestId === undefined &&
+            ((pendingRequest !== undefined &&
+              (pendingRequest ?? undefined) !== tab.pendingPlanExitRequestId) ||
+              (pendingExit !== undefined &&
+                !isDeepStrictEqual(
+                  pendingExit ?? undefined,
+                  tab.pendingPlanExit,
+                )))
+          ) {
+            reason = REMOTE_UNGUARDED_PLAN_REFUSAL;
+            outcome = 'rejected';
+            return [];
+          }
+          // A guarded link to this chat's plan, or to the plan its proposal
+          // created, carries that plan's instruction, so its list is taken as
+          // sent; any other change to the list is refused. CAN-9417 builds
+          // that instruction on this computer instead.
+          const acceptedLink =
+            command.expectedPendingPlanExitRequestId !== undefined &&
+            remotePlanLink !== undefined &&
+            (remotePlanLink === tab.trackedPlanId || remotePlanSaved);
+          if (remoteInstructions && !acceptedLink) {
+            const sent = command.patch.pendingSystemInstructions ?? [];
+            const current = tab.pendingSystemInstructions ?? [];
+            if (
+              sent.length !== current.length ||
+              sent.some(
+                (entry, index) =>
+                  entry.id !== current[index]?.id ||
+                  entry.text !== current[index]?.text,
+              )
+            ) {
+              reason = REMOTE_INSTRUCTIONS_REFUSAL;
+              outcome = 'rejected';
+              return [];
+            }
           }
           patchedRequestId = tab.pendingPlanExitRequestId;
           // Only the one-window path this capability opens, after a stale
@@ -15063,6 +15351,40 @@ export class ChatStateService implements ChatStateCommandPort {
     // (CAN-8704).
     const remoteCaller =
       options.canCommitSend !== undefined || options.remoteInput === true;
+    // Another computer implements only the plan the chat tracks (CAN-8727),
+    // checked before authorization and again as the send commits. A replay
+    // of the link the chat holds is answered by the commit.
+    // A plan no chat tracks, written outside any chat, may be claimed by a
+    // chat out of Plan mode that tracks none (CAN-9264); a missing plan or a
+    // failed read refuses it.
+    let unownedPlan = false;
+    if (
+      implementation &&
+      remoteCaller &&
+      tabBeforeAuthorization?.trackedPlanImplementation?.userMessageId !==
+        command.userMessageId &&
+      tabBeforeAuthorization?.trackedPlanId !== implementation.planId
+    ) {
+      unownedPlan =
+        tabBeforeAuthorization !== undefined &&
+        tabBeforeAuthorization.trackedPlanId === undefined &&
+        tabBeforeAuthorization.planMode !== true &&
+        !scopeTracksPlan(
+          await this.repository.getState(scope),
+          implementation.planId,
+        ) &&
+        (await this.planCreatedOutsideChats({
+          ...scope,
+          planId: implementation.planId,
+        }).catch(() => false));
+      if (!unownedPlan)
+        return commandResult(
+          envelope,
+          await this.repository.getRevision(scope),
+          'rejected',
+          { reason: REMOTE_OTHER_PLAN_REFUSAL },
+        );
+    }
     // Settle the model, including one stored on the chat, before authorization
     // judges it and before the prompt is committed. Auto picks its own model,
     // except for a turn whose override names one.
@@ -15363,15 +15685,23 @@ export class ChatStateService implements ChatStateCommandPort {
                   ))
               );
             });
-            // A paired window names only the plan its chat approved at that
-            // revision, out of Plan mode; it can't rewrite the chat's tracked
-            // plan (CAN-8569).
+            // Another computer names only the chat's own plan (CAN-8727), or
+            // claims one still unowned as it commits (CAN-9264); a
+            // paired window, only as its chat approved it at that revision,
+            // out of Plan mode (CAN-8569).
             const otherPlan =
-              options.oneWindowController === true &&
-              (tab.planMode === true ||
-                tab.trackedPlanId !== implementation.planId ||
-                tab.trackedPlanReviewStatus !== 'approved' ||
-                tab.latestRevisionNumber !== implementation.revisionNumber);
+              (remoteCaller &&
+                tab.trackedPlanId !== implementation.planId &&
+                !(
+                  unownedPlan &&
+                  tab.trackedPlanId === undefined &&
+                  tab.planMode !== true &&
+                  !scopeTracksPlan(current, implementation.planId)
+                )) ||
+              (options.oneWindowController === true &&
+                (tab.planMode === true ||
+                  tab.trackedPlanReviewStatus !== 'approved' ||
+                  tab.latestRevisionNumber !== implementation.revisionNumber));
             if (
               busy ||
               anotherAttempt ||
@@ -17943,7 +18273,12 @@ export class ChatStateService implements ChatStateCommandPort {
             const remainingTabs = state.tabsFile.tabs.filter(
               (candidate) => candidate.id !== tabId,
             );
-            const successor = remainingTabs[remainingTabs.length - 1];
+            const successor = activeTabCloseSuccessor(
+              state.tabsFile.tabs.find((candidate) => candidate.id === tabId),
+              remainingTabs,
+              remainingTabs[remainingTabs.length - 1],
+              state.tabsFile.lastActiveEditableChatId,
+            );
             if (successor) {
               const rememberedEditableTab = rememberedEditableTabAfterClose(
                 remainingTabs,
@@ -18199,10 +18534,14 @@ export class ChatStateService implements ChatStateCommandPort {
             const remainingTabs = state.tabsFile.tabs.filter(
               (candidate) => !targetIds.has(candidate.id),
             );
-            const successor =
+            const successor = activeTabCloseSuccessor(
+              state.tabsFile.tabs[previousActiveIndex],
+              remainingTabs,
               remainingTabs[
                 Math.min(previousActiveIndex, remainingTabs.length - 1)
-              ];
+              ],
+              state.tabsFile.lastActiveEditableChatId,
+            );
             if (successor) {
               const rememberedEditableTab = rememberedEditableTabAfterClose(
                 remainingTabs,
@@ -18423,35 +18762,99 @@ export class ChatStateService implements ChatStateCommandPort {
     envelope: ChatCommandEnvelope,
     requested: Extract<ChatCommand, { type: 'chat.fork_tab' }>,
     remoteCaller = false,
+    canCommitCreate?: () => boolean,
   ): Promise<ChatCommandResult> {
-    // Another computer's continuation (Continue on <provider>) would carry
-    // its own handoff text as this chat's system instructions, and every
-    // Primary handoff is one. Refuse it until this computer builds the
-    // handoff itself (CAN-9101).
-    if (remoteCaller && requested.cloneMode === 'continuation')
+    // Another computer's destination keeps only caller-chosen fields. Its
+    // session id counts only as the source chat's live terminal session;
+    // otherwise the source tab's own session is forked (CAN-8896).
+    let command = requested;
+    if (remoteCaller) {
+      const { destinationTab, sourceSdkSessionId, ...rest } = requested;
+      const terminalSessionId =
+        sourceSdkSessionId === undefined
+          ? undefined
+          : (await import('../integration/claude-terminal-session-service'))
+              .getClaudeTerminalSessionService()
+              .getState(scope.projectId, scope.worktreeId, rest.sourceTabId)
+              ?.sdkSessionId;
+      command = {
+        ...rest,
+        ...(destinationTab
+          ? {
+              destinationTab: keepRemoteSeedFields(
+                structuredClone(destinationTab),
+              ),
+            }
+          : {}),
+        ...(sourceSdkSessionId !== undefined &&
+        sourceSdkSessionId === terminalSessionId
+          ? { sourceSdkSessionId }
+          : {}),
+      };
+    }
+    // Another computer's continuation (Continue on <provider>) forks with
+    // the handoff this computer builds from its own summary (CAN-9101).
+    const remote =
+      remoteCaller && command.cloneMode === 'continuation'
+        ? await this.remoteContinuation(
+            scope,
+            command,
+            envelope.commandId,
+            // The caller's draft names its handoff; its first send clears
+            // that id, so the host's handoff takes it (CAN-9101).
+            requested.destinationTab?.pendingSystemInstructions?.slice(-1)[0]
+              ?.id,
+          )
+        : undefined;
+    const commit = async (
+      primaryHandoff?: Parameters<ChatStateService['forkTabCommit']>[3],
+    ): Promise<ChatCommandResult> => {
+      let result: ChatCommandResult;
+      try {
+        result = await this.forkTabCommit(
+          scope,
+          envelope,
+          command,
+          primaryHandoff,
+          remote?.check,
+          chatCreationPublishCheck(canCommitCreate),
+        );
+      } catch (error) {
+        // A throw can follow the fork's durable commit: its summary is used
+        // if the fork exists or can't be read, and free only if it doesn't.
+        const saved =
+          remote !== undefined &&
+          (await this.repository
+            .getState(scope, { chatIds: [command.targetTabId], pageOnly: true })
+            .then(
+              (state) =>
+                state.tabsFile.tabs.some(
+                  ({ id }) => id === command.targetTabId,
+                ),
+              () => true,
+            ));
+        if (saved) remote?.consume();
+        else remote?.release();
+        throw error;
+      }
+      if (result.outcome === 'applied') remote?.consume();
+      else remote?.release();
+      return result;
+    };
+    const handoff = await import('../bots/primary-handoff');
+    // As the preflight does: the caller's marker is stripped from `command`.
+    if (!handoff.isPrimaryHandoffRequest(requested)) return commit();
+    const claim = handoff.readPrimaryHandoffClaim(scope, command.sourceTabId);
+    // Another computer can't hand a Bot's Primary off yet (CAN-9195).
+    if (claim !== null && remoteCaller)
       return commandResult(
         envelope,
         await this.repository.getRevision(scope),
         'rejected',
-        { reason: REMOTE_CONTINUATION_REFUSAL },
+        { reason: "Continue a Bot's Primary on the computer that has it." },
       );
-    // Another computer's destination keeps only caller-chosen fields.
-    const command =
-      remoteCaller && requested.destinationTab
-        ? {
-            ...requested,
-            destinationTab: keepRemoteSeedFields(
-              structuredClone(requested.destinationTab),
-            ),
-          }
-        : requested;
-    const handoff = await import('../bots/primary-handoff');
-    if (!handoff.isPrimaryHandoffRequest(command))
-      return this.forkTabCommit(scope, envelope, command);
-    const claim = handoff.readPrimaryHandoffClaim(scope, command.sourceTabId);
     if (claim === null) {
-      if (!isBotProjectId(scope.projectId))
-        return this.forkTabCommit(scope, envelope, command);
+      if (!isBotProjectId(scope.projectId)) return commit();
       // The preflight skipped the fork protection for a handoff; the claim
       // can be gone since (Bots turned off, the Primary moved), so check it.
       try {
@@ -18468,44 +18871,15 @@ export class ChatStateService implements ChatStateCommandPort {
         if (refusal) return refusal;
         throw error;
       }
-      return this.forkTabCommit(scope, envelope, command);
+      return commit();
     }
     return handoff.runPrimaryHandoffExclusive(claim.botId, async () => {
-      const [
-        { getActiveChatIds },
-        { getChatQueueService },
-        { getClaudeTerminalSessionService },
-        { getE2eInjectedLiveTurnChatIds },
-        { primaryChatProtectedMessage, primaryChatRefusal },
-      ] = await Promise.all([
-        import('../agents/session-manager'),
-        import('./chat-queue-service'),
-        import('../integration/claude-terminal-session-service'),
-        import('../lib/e2e-injected-turns'),
-        import('../bots/primary-chat'),
-      ]);
-      const chatId = command.sourceTabId;
-      const turnIsLive = (): boolean => {
-        const terminal = getClaudeTerminalSessionService().getState(
-          scope.projectId,
-          scope.worktreeId,
-          chatId,
-        );
-        return (
-          getActiveChatIds(scope.projectId, scope.worktreeId).includes(
-            chatId,
-          ) ||
-          getE2eInjectedLiveTurnChatIds(
-            scope.projectId,
-            scope.worktreeId,
-          ).includes(chatId) ||
-          (terminal !== undefined &&
-            !['exited', 'error'].includes(terminal.turnState)) ||
-          getChatQueueService().isTurnActive({ ...scope, chatId }) ||
-          this.dispatchesInFlight.has(chatRuntimeHostKey(scope, chatId))
-        );
-      };
-      const result = await this.forkTabCommit(scope, envelope, command, {
+      const [{ primaryChatProtectedMessage, primaryChatRefusal }, turnIsLive] =
+        await Promise.all([
+          import('../bots/primary-chat'),
+          this.liveTurnProbe(scope, command.sourceTabId),
+        ]);
+      const result = await commit({
         refusal: (source, atIndex): PrimaryHandoffRefusal | null => {
           // Fenced inside the fork's transaction: the claim, the harness
           // change, the whole transcript, and no running turn (a compaction
@@ -18559,6 +18933,143 @@ export class ChatStateService implements ChatStateCommandPort {
     });
   }
 
+  /** Whether the chat runs a turn, readable inside a transaction. */
+  private async liveTurnProbe(
+    scope: ChatScopeKey,
+    chatId: string,
+  ): Promise<() => boolean> {
+    const [
+      { getActiveChatIds },
+      { getChatQueueService },
+      { getClaudeTerminalSessionService },
+      { getE2eInjectedLiveTurnChatIds },
+    ] = await Promise.all([
+      import('../agents/session-manager'),
+      import('./chat-queue-service'),
+      import('../integration/claude-terminal-session-service'),
+      import('../lib/e2e-injected-turns'),
+    ]);
+    return () => {
+      const terminal = getClaudeTerminalSessionService().getState(
+        scope.projectId,
+        scope.worktreeId,
+        chatId,
+      );
+      return (
+        getActiveChatIds(scope.projectId, scope.worktreeId).includes(chatId) ||
+        getE2eInjectedLiveTurnChatIds(
+          scope.projectId,
+          scope.worktreeId,
+        ).includes(chatId) ||
+        (terminal !== undefined &&
+          !['exited', 'error'].includes(terminal.turnState)) ||
+        getChatQueueService().isTurnActive({ ...scope, chatId }) ||
+        this.dispatchesInFlight.has(chatRuntimeHostKey(scope, chatId))
+      );
+    };
+  }
+
+  /** Another computer's Continue names only the target model (CAN-9101). */
+  private async remoteContinuation(
+    scope: ChatScopeKey,
+    command: Extract<ChatCommand, { type: 'chat.fork_tab' }>,
+    holder: string,
+    callerHandoffId: string | undefined,
+  ): Promise<{
+    check: RemoteContinuation;
+    consume(): void;
+    release(): void;
+  }> {
+    const chatKey = chatRuntimeHostKey(scope, command.sourceTabId);
+    let matched: ContinuationSummary | undefined;
+    const turnIsLive = await this.liveTurnProbe(scope, command.sourceTabId);
+    const targetModel = command.destinationTab?.model;
+    const targetProvider = targetModel && getProviderForModel(targetModel);
+    const check: RemoteContinuation = (source, atIndex) => {
+      const sourceProvider =
+        source.providerType ??
+        (source.model ? getProviderForModel(source.model) : 'claude');
+      if (
+        !targetModel ||
+        !sourceProvider ||
+        (targetProvider !== 'claude' && targetProvider !== 'codex') ||
+        !isContinuableHarnessPair(sourceProvider, targetProvider)
+      )
+        return { reason: "This chat can't be continued on that model." };
+      if (turnIsLive())
+        return { reason: 'Wait for this chat to finish its turn.' };
+      if (source.pendingPlanExit)
+        return {
+          reason:
+            'Approve or reject the pending plan before continuing on another provider.',
+        };
+      // The controller anchors on the last row it shows (CAN-9101).
+      const wholeTranscript = source.messages
+        .slice(atIndex + 1)
+        .every(
+          (_, offset) =>
+            !isPersistedChatMessageVisible(
+              source.messages,
+              atIndex + 1 + offset,
+            ),
+        );
+      const entry = wholeTranscript
+        ? this.continuationSummaries.match(
+            chatKey,
+            buildHandoffSummaryInput(source.messages),
+            this.now(),
+            holder,
+          )
+        : undefined;
+      matched = entry;
+      if (entry === undefined)
+        return { reason: CONTINUATION_SUMMARY_STALE_MESSAGE };
+      return {
+        apply: (fork) => {
+          fork.providerType = targetProvider;
+          fork.executionHarness = targetProvider;
+          // The handoff carries the context; no transcript seed on top.
+          delete fork.providerSwitchSeedPending;
+          if (fork.forkedFrom)
+            fork.forkedFrom.continuedFromProvider = sourceProvider;
+          fork.pendingSystemInstructions = [
+            ...(fork.pendingSystemInstructions ?? []),
+            {
+              id:
+                callerHandoffId === undefined ||
+                // The address note replaces its own id after this.
+                callerHandoffId === CHAT_ADDRESS_CHANGED_INSTRUCTION_ID ||
+                fork.pendingSystemInstructions?.some(
+                  ({ id }) => id === callerHandoffId,
+                )
+                  ? randomUUID()
+                  : callerHandoffId,
+              text: continuationHandoffText(sourceProvider, entry.summary),
+            },
+          ];
+          // Seeded from the destination's billing, as this computer's own
+          // continuation is, never the source's routing.
+          const usage = createSeededTabUsage(
+            targetModel,
+            command.destinationTab?.aiCreditsRouting?.active === true ||
+              isGatewayOnlyModel(targetModel),
+          );
+          if (usage) fork.usage = usage;
+          else delete fork.usage;
+        },
+      };
+    };
+    return {
+      check,
+      consume: () => {
+        if (matched) this.continuationSummaries.consume(chatKey, matched);
+      },
+      release: () => {
+        if (matched) this.continuationSummaries.release(matched, holder);
+      },
+    };
+  }
+
   private async forkTabCommit(
     scope: ChatScopeKey,
     envelope: ChatCommandEnvelope,
@@ -18569,6 +19080,8 @@ export class ChatStateService implements ChatStateCommandPort {
         atIndex: number,
       ): PrimaryHandoffRefusal | null;
     },
+    remoteContinuation?: RemoteContinuation,
+    beforePublish?: () => void,
   ): Promise<ChatCommandResult> {
     if (
       command.destinationTab !== undefined &&
@@ -18617,6 +19130,11 @@ export class ChatStateService implements ChatStateCommandPort {
         }
         handoffRefusal = primaryHandoff?.refusal(source, atIndex) ?? null;
         if (handoffRefusal !== null) return [];
+        const continuation = remoteContinuation?.(source, atIndex);
+        if (continuation && 'reason' in continuation) {
+          handoffRefusal = continuation;
+          return [];
+        }
         // Fork construction belongs to this serialized snapshot. Building it
         // before transactWith lets a concurrent source mutation produce a
         // stale fork even though creation itself is journal-atomic.
@@ -18655,6 +19173,9 @@ export class ChatStateService implements ChatStateCommandPort {
               : {}),
           },
         };
+        // A continuation runs on the model it names, not the source's Auto.
+        if (command.cloneMode === 'continuation')
+          delete fork.modelSelectionMode;
         if (command.destinationTab) {
           const canonicalMessages = fork.messages;
           fork = {
@@ -18664,6 +19185,7 @@ export class ChatStateService implements ChatStateCommandPort {
             messages: canonicalMessages,
           };
         }
+        continuation?.apply(fork);
         delete fork.role;
         // A derived creation title does not transfer the user-owned override.
         delete fork.customTitle;
@@ -18681,16 +19203,7 @@ export class ChatStateService implements ChatStateCommandPort {
         // The latest response can be beyond a historical fork's cutoff.
         // Match the optimistic renderer clone in this durable snapshot,
         // including when destination metadata supplied its own usage state.
-        if (truncated && fork.usage) {
-          delete fork.usage.cursorReportedUsage;
-          if (fork.usage.reportedTurnUsage !== undefined)
-            fork.usage.reportedTurnUsage = null;
-          if (fork.usage.opencodeReportedUsage) {
-            delete fork.usage.opencodeReportedUsage;
-            fork.usage.contextTokens = 0;
-            fork.usage.contextWindow = 0;
-          }
-        }
+        if (truncated) clearTruncatedForkUsage(fork.usage);
         const forkSource = structuredClone(source);
         if (truncated && isInputLedger(forkSource.inputDelivery)) {
           const anchorTimestamp = source.messages[atIndex]?.timestamp;
@@ -18837,6 +19350,7 @@ export class ChatStateService implements ChatStateCommandPort {
         },
         chatIds: [command.sourceTabId],
         fullTranscript: true,
+        ...(beforePublish ? { beforePublish } : {}),
       },
     );
     if (tombstonedTarget) {

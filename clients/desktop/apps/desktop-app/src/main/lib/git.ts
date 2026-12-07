@@ -2203,7 +2203,10 @@ export async function isGitRepoOrThrow(dir: string): Promise<boolean> {
   } catch (error) {
     if (
       getErrorExitCode(error) === 128 &&
-      /\bnot a git repository\b/i.test(extractGitErrorStderr(error) ?? '')
+      // git 2.56 words a `.git` file that points nowhere differently.
+      /\b(?:not a git repository|gitfile does not point to a valid repository)\b/i.test(
+        extractGitErrorStderr(error) ?? '',
+      )
     )
       return false;
     throw error;

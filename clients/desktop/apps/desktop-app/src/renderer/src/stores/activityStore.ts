@@ -2,9 +2,9 @@ import { create } from 'zustand';
 import { isPairedComputerId } from '@canopy/protocol/authority-qualified-id';
 import { toAppError } from '@canopy/protocol/app-errors';
 import {
-  pairedSummarySource,
-  setPairedSummaryHandler,
-} from './chat/paired-computer/summary-seam';
+  pairedActivitySources,
+  setPairedActivityHandler,
+} from './chat/paired-computer/activity-seam';
 import { usePairedComputerConnectionStore } from './chat/paired-computer/connection-store';
 import {
   isPairedAccountUnconfirmed,
@@ -17,6 +17,7 @@ import {
   importTrackedPlan,
   listDetectedPlans,
   listTrackedPlans,
+  refusePairedTask,
   scanDetectedPlans,
   updateDetectedPlan,
   updateTrackedPlan,
@@ -59,6 +60,7 @@ import type {
   ShareTrackedPlanRequest,
   TrackedPlanData,
   UnshareRunResponse,
+  TrackedPlanListWithSkippedResult,
   WorktreeSummaryLoadBatchResponse,
   WorktreeSummaryData,
 } from '@canopy/desktop-shared/types';
@@ -66,7 +68,10 @@ import {
   setLiveBackgroundTaskPushHandler,
   useLiveBackgroundTaskStore,
 } from './liveBackgroundTaskStore';
-import type { LiveBackgroundTaskChatEntry } from './liveBackgroundTaskStore';
+import type {
+  LiveBackgroundTaskChatEntry,
+  LiveBgTasksRead,
+} from './liveBackgroundTaskStore';
 import { isWebCoreTaskProcess } from './chat/web-core/agent-task-processes';
 
 const MAX_OUTPUT_LINES = 200;
@@ -96,6 +101,44 @@ interface ToolUseMeta {
  * replica can account for a process the transcript rebuilt as unfinished.
  */
 const UNRESOLVED_TASK_SUMMARY = 'Ended before completion was recorded';
+
+/**
+ * Rows a read created that it stopped or no longer lists, kept per task until
+ * B2's budget (CAN-8928).
+ */
+const READ_STOPPED_ROW_LIMIT = 500;
+
+/**
+ * Drops the oldest rows a read created past the limit, whatever their status,
+ * once the read no longer lists them. A listed row always stays, and a row
+ * its transcript backs is no longer one a read created.
+ */
+function capReadCreatedRows(
+  data: WorktreeActivityData,
+  liveIds: ReadonlyMap<string, ReadonlySet<string>>,
+): boolean {
+  const own = data.bgProcesses.filter(
+    (row) =>
+      row.createdByRead === true &&
+      row.transcriptStarted !== true &&
+      liveIds.get(row.chatId)?.has(row.taskId ?? '') !== true,
+  );
+  if (own.length <= READ_STOPPED_ROW_LIMIT) return false;
+  own.sort((left, right) => left.updatedAt - right.updatedAt);
+  const dropped = new Set(own.slice(0, own.length - READ_STOPPED_ROW_LIMIT));
+  data.bgProcesses = data.bgProcesses.filter((row) => !dropped.has(row));
+  return true;
+}
+
+/**
+ * Clears a read's stop from a fresh row: its mark, and the ending it
+ * inferred (CAN-8927).
+ */
+function dropReadStop(row: BackgroundProcess): void {
+  if (row.stoppedByRead !== true) return;
+  delete row.stoppedByRead;
+  if (row.summary === UNRESOLVED_TASK_SUMMARY) delete row.summary;
+}
 
 interface WorktreeActivityData {
   bgProcesses: BackgroundProcess[];
@@ -184,6 +227,8 @@ interface ActivityState {
    * unflagged list is not evidence of deletion.
    */
   trackedPlanInventoryLoaded: Record<string, true>;
+  /** Worktree keys whose last plan read failed, cleared by a read that lands. */
+  trackedPlanReadFailed: Record<string, true>;
   detectedPlans: Record<string, DetectedPlanEntry[]>;
   summaryGenerating: Record<string, boolean>;
   worktreeSummaryEnabled: boolean;
@@ -354,6 +399,7 @@ interface ActivityState {
     worktreeId: string,
     filePath?: string,
     repoId?: string,
+    originChatId?: string,
   ) => Promise<TrackedPlanData | null>;
   refreshWorktreeSummary: (
     projectId: string,
@@ -1287,7 +1333,9 @@ function mergePreviousProcessState(
   previous: BackgroundProcess[] | undefined,
   process: BackgroundProcess,
 ): BackgroundProcess {
+  // In its own chat: two chats' ids can repeat (CAN-8927).
   const previousIndex = findProcessIndex(previous ?? [], {
+    chatId: process.chatId,
     taskId: process.taskId,
     toolUseId: process.toolUseId,
   });
@@ -1321,11 +1369,20 @@ function mergePreviousProcessState(
   };
 
   if (isTerminalProcessStatus(previousProcess.status)) {
+    // A read's stop gives way to an ending the rebuilt transcript records,
+    // and otherwise stays one a later read can run again (CAN-8927).
+    const readStop = previousProcess.stoppedByRead;
+    if (readStop === true && isTerminalProcessStatus(process.status)) {
+      const ended = { ...merged, stoppedByRead: readStop, canStop: false };
+      dropReadStop(ended);
+      return ended;
+    }
     return {
       ...merged,
       status: previousProcess.status,
       summary: previousProcess.summary ?? merged.summary,
       canStop: false,
+      ...(readStop === true ? { stoppedByRead: readStop } : {}),
     };
   }
 
@@ -1607,6 +1664,34 @@ function toolUseMapsEqual(
   );
 }
 
+/**
+ * A tool use's own record by id. A paired computer's transcripts name these
+ * ids, so none may resolve to a prototype key (CAN-8978).
+ */
+function ownToolUse(
+  toolUses: Record<string, ToolUseMeta> | undefined,
+  id: string,
+): ToolUseMeta | undefined {
+  return toolUses !== undefined &&
+    Object.prototype.hasOwnProperty.call(toolUses, id)
+    ? toolUses[id]
+    : undefined;
+}
+
+/** Records a tool use as its own property, even one named `__proto__`. */
+function setToolUse(
+  toolUses: Record<string, ToolUseMeta>,
+  id: string,
+  meta: ToolUseMeta,
+): void {
+  Object.defineProperty(toolUses, id, {
+    value: meta,
+    enumerable: true,
+    writable: true,
+    configurable: true,
+  });
+}
+
 function applyToolUseToData(
   data: WorktreeActivityData,
   chatId: string,
@@ -1624,10 +1709,14 @@ function applyToolUseToData(
     timestamp,
   };
 
-  data.toolUses[toolUseId] = meta;
+  setToolUse(data.toolUses, toolUseId, meta);
 
   if (isBackgroundTool(toolName, parsedInput)) {
-    const processIndex = findProcessIndex(data.bgProcesses, { toolUseId });
+    // Another chat can hold a row under the same tool-use id.
+    const processIndex = findProcessIndex(data.bgProcesses, {
+      chatId,
+      toolUseId,
+    });
     const nextProcess =
       processIndex >= 0
         ? {
@@ -1661,7 +1750,7 @@ function adoptToolUseIdentity(
     process.toolUseId === process.outputTaskId;
   if (!hasPlaceholderToolUseId) return;
 
-  const meta = data.toolUses[toolUseId];
+  const meta = ownToolUse(data.toolUses, toolUseId);
   const fromToolUse = meta
     ? createBackgroundProcess(meta, meta.timestamp)
     : undefined;
@@ -1745,6 +1834,11 @@ function mergeDuplicateBackgroundProcessesForIdentity(
     updatedAt: Math.max(toolUseProcess.updatedAt, taskProcess.updatedAt),
     ...(terminalProcess
       ? { status: terminalProcess.status, canStop: false }
+      : {}),
+    // A stop the merge takes from a read stays one a later read can revive
+    // (CAN-8927); a transcript's own ending carries no such mark.
+    ...(terminalProcess === taskProcess && taskProcess.stoppedByRead === true
+      ? { stoppedByRead: true as const }
       : {}),
   };
 
@@ -1837,35 +1931,131 @@ function applyLiveTasksToChat(
       continue;
     }
 
-    const knownMeta = task.toolUseId
-      ? data.toolUses[task.toolUseId]
-      : undefined;
-    let restored: BackgroundProcess;
-    if (knownMeta) {
-      restored = createBackgroundProcess(knownMeta, knownMeta.timestamp);
-    } else {
-      const meta: ToolUseMeta = {
-        chatId,
-        toolUseId: task.toolUseId ?? task.taskId,
-        toolName: 'Task',
-        input: {},
-        timestamp,
-      };
-      restored = {
-        ...createBackgroundProcess(meta, timestamp),
-        kind: backgroundProcessKindForTaskType(task.taskType) ?? 'task',
-        description: task.description ?? task.workflowName ?? 'Background task',
-      };
-    }
-
-    data.bgProcesses.push({
-      ...restored,
-      taskId: task.taskId,
-      lastDescription: task.phase ?? task.description,
-      status: 'running',
-      canStop: task.stoppable !== false,
-    });
+    data.bgProcesses.push(liveTaskRow(data, chatId, task, timestamp));
   }
+}
+
+/** A row for a live task its transcript has none for. */
+function liveTaskRow(
+  data: WorktreeActivityData,
+  chatId: string,
+  task: ActivityLiveBgTask,
+  timestamp: number,
+): BackgroundProcess {
+  // Own metadata of this chat only: a paired computer names the id.
+  const knownMeta =
+    task.toolUseId === undefined
+      ? undefined
+      : ownToolUse(data.toolUses, task.toolUseId);
+  let restored: BackgroundProcess;
+  if (knownMeta?.chatId === chatId) {
+    restored = createBackgroundProcess(knownMeta, knownMeta.timestamp);
+  } else {
+    const meta: ToolUseMeta = {
+      chatId,
+      toolUseId: task.toolUseId ?? task.taskId,
+      toolName: 'Task',
+      input: {},
+      timestamp,
+    };
+    restored = {
+      ...createBackgroundProcess(meta, timestamp),
+      kind: backgroundProcessKindForTaskType(task.taskType) ?? 'task',
+      description: task.description ?? task.workflowName ?? 'Background task',
+    };
+  }
+  return {
+    ...restored,
+    taskId: task.taskId,
+    lastDescription: task.phase ?? task.description,
+    status: 'running',
+    canStop: task.stoppable !== false,
+  };
+}
+
+/**
+ * Settles a paired task's rows from one read of that computer's live tasks
+ * (CAN-8927): each live task is adopted into its row, or gets one, and a
+ * running row its chat no longer lists stops. A chat or task list the read
+ * may have cut (CAN-8846) stops nothing. Rows are indexed by chat once, so
+ * a full reply settles in one pass; nothing polls, and Stop stays refused.
+ */
+function settlePairedTask(
+  data: WorktreeActivityData,
+  live: LiveBgTasksRead,
+  timestamp: number,
+): boolean {
+  let changed = false;
+  const index = new Map<string, Map<string, number>>();
+  const indexRow = (row: BackgroundProcess, at: number): void => {
+    let rows = index.get(row.chatId);
+    if (rows === undefined)
+      index.set(row.chatId, (rows = new Map<string, number>()));
+    for (const id of [row.taskId, row.outputTaskId, row.toolUseId])
+      if (id !== undefined && !rows.has(id)) rows.set(id, at);
+  };
+  data.bgProcesses.forEach(indexRow);
+  const liveIds = new Map<string, Set<string>>();
+  for (const [chatId, chat] of Object.entries(live.chats)) {
+    liveIds.set(chatId, new Set(chat.liveTasks.map((task) => task.taskId)));
+    if (!chat.sessionActive) continue;
+    for (const task of chat.liveTasks) {
+      const rows = index.get(chatId);
+      const at =
+        rows?.get(task.taskId) ??
+        (task.toolUseId === undefined ? undefined : rows?.get(task.toolUseId));
+      if (at === undefined) {
+        const row: BackgroundProcess = {
+          ...liveTaskRow(data, chatId, task, timestamp),
+          id: `${chatId}:${task.toolUseId ?? task.taskId}`,
+          canStop: false,
+          createdByRead: true,
+        };
+        indexRow(row, data.bgProcesses.push(row) - 1);
+        changed = true;
+        continue;
+      }
+      // A task its transcript ended keeps that ending, as on this computer;
+      // one only a read stopped runs again.
+      const row = data.bgProcesses[at];
+      const revive =
+        !isTerminalProcessStatus(row.status) ||
+        (row.stoppedByRead === true && row.status === 'stopped');
+      if (revive && (row.status !== 'running' || row.taskId !== task.taskId)) {
+        const revived: BackgroundProcess = {
+          ...row,
+          taskId: task.taskId,
+          status: 'running',
+          updatedAt: timestamp,
+        };
+        dropReadStop(revived);
+        data.bgProcesses[at] = revived;
+        changed = true;
+      }
+    }
+  }
+  data.bgProcesses = data.bgProcesses.map((row): BackgroundProcess => {
+    if (isTerminalProcessStatus(row.status)) return row;
+    const chat = live.chats[row.chatId];
+    const ended =
+      chat === undefined
+        ? live.truncatedChats !== true
+        : !chat.sessionActive ||
+          (chat.truncated !== true &&
+            row.taskId !== undefined &&
+            liveIds.get(row.chatId)?.has(row.taskId) !== true);
+    if (!ended) return row;
+    changed = true;
+    return {
+      ...row,
+      status: 'stopped',
+      summary: row.summary ?? UNRESOLVED_TASK_SUMMARY,
+      updatedAt: timestamp,
+      canStop: false,
+      stoppedByRead: true,
+    };
+  });
+  return capReadCreatedRows(data, liveIds) || changed;
 }
 
 function applyTaskStopResult(
@@ -1918,7 +2108,7 @@ function applyToolResultToData(
   isError: boolean,
   timestamp: number,
 ): ActivityMutationResult {
-  const meta = data.toolUses[toolUseId];
+  const meta = ownToolUse(data.toolUses, toolUseId);
   if (!meta) return {};
 
   if (meta.toolName === 'TaskStop') {
@@ -1939,7 +2129,10 @@ function applyToolResultToData(
   // own tool-use id alone, so a task id parsed out of unrelated output cannot
   // reach another process.
   const launchedInBackground = isBackgroundTool(meta.toolName, meta.input);
-  const ownedProcessIndex = findProcessIndex(data.bgProcesses, { toolUseId });
+  const ownedProcessIndex = findProcessIndex(data.bgProcesses, {
+    chatId,
+    toolUseId,
+  });
   if (
     !launchedInBackground &&
     ownedProcessIndex < 0 &&
@@ -1970,6 +2163,7 @@ function applyToolResultToData(
   }
   const processIndex = resultLaunchedInBackground
     ? findProcessIndex(data.bgProcesses, {
+        chatId,
         taskId: parsedResult.taskId,
         toolUseId,
       })
@@ -2014,6 +2208,9 @@ function applyToolResultToData(
     scriptFile: parsedResult.scriptFile ?? existing.scriptFile,
     canStop: !isTerminalProcessStatus(status) && Boolean(nextTaskId),
   };
+  // Its transcript now backs a row a read created, so the read's cap leaves
+  // it be (CAN-8927).
+  if (resultLaunchedInBackground) delete nextProcess.createdByRead;
 
   if (processIndex >= 0) {
     data.bgProcesses[processIndex] = nextProcess;
@@ -2095,13 +2292,15 @@ function applySystemEventToData(
   mergeDuplicateBackgroundProcessesForIdentity(data, chatId, taskId, toolUseId);
 
   if (taskId && toolUseId) {
-    const correlated = data.toolUses[toolUseId];
+    const correlated = ownToolUse(data.toolUses, toolUseId);
     if (correlated && correlated.taskId !== taskId) {
-      data.toolUses[toolUseId] = { ...correlated, taskId };
+      setToolUse(data.toolUses, toolUseId, { ...correlated, taskId });
     }
   }
 
+  // In its own chat: two chats' ids can repeat (CAN-8927).
   const processIndex = findProcessIndex(data.bgProcesses, {
+    chatId,
     taskId,
     toolUseId,
   });
@@ -2113,7 +2312,9 @@ function applySystemEventToData(
     return {};
   }
 
-  const meta = (toolUseId ? data.toolUses[toolUseId] : undefined) ?? {
+  const meta = (toolUseId
+    ? ownToolUse(data.toolUses, toolUseId)
+    : undefined) ?? {
     chatId,
     toolUseId: toolUseId ?? taskId ?? `${chatId}-${timestamp}`,
     toolName: 'Task',
@@ -2164,6 +2365,20 @@ function applySystemEventToData(
     outputFile: outputFile ?? existing.outputFile,
     canStop: !isTerminalProcessStatus(nextStatus) && Boolean(nextTaskId),
   };
+  // A transcript's ending, or its task running again, replaces a read's
+  // stop (CAN-8927).
+  if (effectiveSubtype === 'task_notification' || nextStatus === 'running')
+    dropReadStop(nextProcess);
+  // Its transcript started or ended it, so the cap on rows a read created no
+  // longer counts it (CAN-9401). It stays one a read created until its launch
+  // is merged, so a rebuild without that launch still keeps it. Not the stop
+  // this computer writes when a session ends, which is no transcript's.
+  const fromTranscript =
+    effectiveSubtype === 'task_started' ||
+    (effectiveSubtype === 'task_notification' &&
+      effectiveEvent.canopy_synthetic !== true);
+  if (fromTranscript && nextProcess.createdByRead === true)
+    nextProcess.transcriptStarted = true;
 
   if (processIndex >= 0) {
     data.bgProcesses[processIndex] = nextProcess;
@@ -2392,34 +2607,52 @@ function applyTabMessagesToData(
   }
 }
 
-/** The paired summaries read here, followed for rereads until a teardown. */
-const pairedSummaryScopes = new Set<string>();
-/** Bumped per summary by a teardown, so a read it overtook writes nothing. */
-const pairedSummaryGenerations = new Map<string, number>();
+/**
+ * One kind of paired task read (CAN-7777): the tasks read here, followed for
+ * rereads until a teardown, and a generation per task that each read, a
+ * push it can't merge and a teardown bump, so a read they overtook writes
+ * nothing.
+ */
+interface PairedReads {
+  readonly scopes: Set<string>;
+  readonly generations: Map<string, number>;
+}
+const pairedSummaryReads: PairedReads = {
+  scopes: new Set(),
+  generations: new Map(),
+};
+const pairedPlanReads: PairedReads = {
+  scopes: new Set(),
+  generations: new Map(),
+};
+
+function retirePairedReads(reads: PairedReads, key: string): void {
+  reads.generations.set(key, (reads.generations.get(key) ?? 0) + 1);
+}
 
 /**
- * A paired task's summary from its own computer (CAN-7777), followed for
- * rereads: undefined when unread, or when a teardown overtook its read.
+ * A paired task's read from its own computer, followed for rereads:
+ * undefined with no source yet, when something overtook it, or when it was
+ * refused or unreachable there (classified only; what shows stays as it is).
  */
-async function readPairedSummary(
+async function readPaired<T>(
+  reads: PairedReads,
   key: string,
-  projectId: string,
-  worktreeId: string,
-): Promise<WorktreeSummaryData | null | undefined> {
-  const source = pairedSummarySource();
-  if (source === null) return undefined;
-  pairedSummaryScopes.add(key);
+  read: (() => Promise<T>) | undefined,
+  /** Told when the latest read fails, not a retired one. */
+  failed?: () => void,
+): Promise<T | undefined> {
+  if (read === undefined) return undefined;
+  reads.scopes.add(key);
   // Each read retires the ones before it, so only the latest one writes.
-  const generation = (pairedSummaryGenerations.get(key) ?? 0) + 1;
-  pairedSummaryGenerations.set(key, generation);
+  retirePairedReads(reads, key);
+  const generation = reads.generations.get(key);
   try {
-    const summary = await source({ projectId, worktreeId });
-    return (pairedSummaryGenerations.get(key) ?? 0) === generation
-      ? summary
-      : undefined;
+    const value = await read();
+    return reads.generations.get(key) === generation ? value : undefined;
   } catch (error) {
-    // Refused or unreachable there: the summary stays as it is. Classified only.
     toAppError(error);
+    if (reads.generations.get(key) === generation) failed?.();
     return undefined;
   }
 }
@@ -2433,6 +2666,7 @@ export const useActivityStore = create<ActivityState>((set, get) => ({
   trackedPlans: {},
   trackedPlanSkipped: {},
   trackedPlanInventoryLoaded: {},
+  trackedPlanReadFailed: {},
   detectedPlans: {},
   summaryGenerating: {},
   worktreeSummaryEnabled: true,
@@ -2661,26 +2895,45 @@ export const useActivityStore = create<ActivityState>((set, get) => ({
 
   loadWorktreeSummary: async (projectId, worktreeId): Promise<void> => {
     const key = worktreeKey(projectId, worktreeId);
+    const sources = pairedActivitySources();
     const summary = isPairedComputerId(projectId)
-      ? await readPairedSummary(key, projectId, worktreeId)
-      : await window.api.activity.loadWorktreeSummary({
+      ? readPaired(
+          pairedSummaryReads,
+          key,
+          sources
+            ? (): Promise<WorktreeSummaryData | null> =>
+                sources.summary({ projectId, worktreeId })
+            : undefined,
+        )
+      : window.api.activity.loadWorktreeSummary({
           projectId,
           worktreeId,
         });
-    if (summary === undefined) return;
+    // A paired read's generation as it starts: a teardown that lands after
+    // the read settled, before this write, still moves it.
+    const pairedGeneration = isPairedComputerId(projectId)
+      ? pairedSummaryReads.generations.get(key)
+      : undefined;
+    const loaded = await summary;
+    if (
+      loaded === undefined ||
+      (pairedGeneration !== undefined &&
+        pairedSummaryReads.generations.get(key) !== pairedGeneration)
+    )
+      return;
 
     set((state) => {
       if (
         worktreeSummaryDataEqual(
           state.worktreeSummaries[key],
-          summary ?? undefined,
+          loaded ?? undefined,
         )
       ) {
         return state;
       }
       const worktreeSummaries = { ...state.worktreeSummaries };
-      if (summary) {
-        worktreeSummaries[key] = summary;
+      if (loaded) {
+        worktreeSummaries[key] = loaded;
       } else {
         delete worktreeSummaries[key];
       }
@@ -2757,15 +3010,47 @@ export const useActivityStore = create<ActivityState>((set, get) => ({
     );
     let listed: TrackedPlanData[];
     let skipped: number;
+    // A paired read's generation as it starts: a teardown or a later read
+    // moves it, even after the read settled, and its list is then dropped.
+    let pairedGeneration: number | undefined;
     try {
-      const read = await listTrackedPlans({ projectId, worktreeId });
+      // A paired task's plans come from its own computer, read only (CAN-7777).
+      const sources = pairedActivitySources();
+      const pending = isPairedComputerId(projectId)
+        ? readPaired(
+            pairedPlanReads,
+            key,
+            sources
+              ? (): Promise<TrackedPlanListWithSkippedResult> =>
+                  sources.plans({ projectId, worktreeId })
+              : undefined,
+            () =>
+              set((state) => ({
+                trackedPlanReadFailed: {
+                  ...state.trackedPlanReadFailed,
+                  [key]: true,
+                },
+              })),
+          )
+        : listTrackedPlans({ projectId, worktreeId });
+      if (isPairedComputerId(projectId))
+        pairedGeneration = pairedPlanReads.generations.get(key);
+      const read = await pending;
+      if (read === undefined) {
+        finishTrackedPlanList(key);
+        return;
+      }
       listed = read.plans;
       skipped = read.skipped ?? 0;
     } catch (error) {
       finishTrackedPlanList(key);
       throw error;
     }
-    if (requestSequence < (trackedPlanListsApplied.get(key) ?? 0)) {
+    if (
+      requestSequence < (trackedPlanListsApplied.get(key) ?? 0) ||
+      (pairedGeneration !== undefined &&
+        pairedPlanReads.generations.get(key) !== pairedGeneration)
+    ) {
       finishTrackedPlanList(key);
       return;
     }
@@ -2784,11 +3069,19 @@ export const useActivityStore = create<ActivityState>((set, get) => ({
       const inventoryFlagChanged =
         state.trackedPlanInventoryLoaded[key] !== true;
       const skippedChanged = (state.trackedPlanSkipped[key] ?? 0) !== skipped;
-      if (!trackedPlansChanged && !inventoryFlagChanged && !skippedChanged) {
+      const { [key]: failed, ...trackedPlanReadFailed } =
+        state.trackedPlanReadFailed;
+      if (
+        !trackedPlansChanged &&
+        !inventoryFlagChanged &&
+        !skippedChanged &&
+        failed === undefined
+      ) {
         return state;
       }
 
       return {
+        ...(failed === undefined ? {} : { trackedPlanReadFailed }),
         ...(trackedPlansChanged
           ? { trackedPlans: { ...state.trackedPlans, [key]: plans } }
           : {}),
@@ -2833,6 +3126,8 @@ export const useActivityStore = create<ActivityState>((set, get) => ({
     if (existing) {
       return Promise.resolve(existing);
     }
+    // A paired task's plans come only from its list, read from that computer.
+    if (isPairedComputerId(projectId)) return Promise.resolve(null);
     const loadKey = JSON.stringify([projectId, worktreeId, planId]);
     const inFlight = trackedPlanLoadsInFlight.get(loadKey);
     if (inFlight) {
@@ -2904,6 +3199,7 @@ export const useActivityStore = create<ActivityState>((set, get) => ({
     planId,
     options,
   ): Promise<TrackedPlanData | null> => {
+    refusePairedTask({ projectId });
     // Thin client: the main-process handler shares to Canopy Cloud, persists
     // the returned `share` metadata on the local plan, and hands it back. We
     // upsert it so the card/Explore button reflects the new sync state
@@ -2932,6 +3228,7 @@ export const useActivityStore = create<ActivityState>((set, get) => ({
     worktreeId,
     planId,
   ): Promise<TrackedPlanData | null> => {
+    refusePairedTask({ projectId });
     // Thin client: main deletes the cloud copy and answers the local plan with
     // `share` cleared. Upsert it so the header and card read "Share" at once.
     const plan = unwrapShareOperationResult(
@@ -2998,6 +3295,7 @@ export const useActivityStore = create<ActivityState>((set, get) => ({
     worktreeId,
     filePath,
     repoId,
+    originChatId,
   ): Promise<TrackedPlanData | null> => {
     const workspace = useProjectsStore
       .getState()
@@ -3008,6 +3306,7 @@ export const useActivityStore = create<ActivityState>((set, get) => ({
         worktreeId,
         ...(filePath ? { filePath } : {}),
         ...(repoId ? { repoId } : {}),
+        ...(originChatId ? { originChatId } : {}),
       },
       // Main stores a single-repo workspace's own id as the root.
       workspace?.type === 'single-repo' ? projectId : undefined,
@@ -3020,8 +3319,12 @@ export const useActivityStore = create<ActivityState>((set, get) => ({
   },
 
   refreshWorktreeSummary: async (projectId, worktreeId): Promise<void> => {
-    // Read-only for a paired task: refreshing writes on its computer (CAN-8903).
-    if (isPairedComputerId(projectId)) return;
+    // A paired task's computer regenerates it, where that computer announces
+    // `summaryRefresh`, and pushes the result back (CAN-8903).
+    if (isPairedComputerId(projectId)) {
+      await pairedActivitySources()?.refreshSummary({ projectId, worktreeId });
+      return;
+    }
     await window.api.activity.refreshWorktreeSummary({
       projectId,
       worktreeId,
@@ -3267,8 +3570,9 @@ export const useActivityStore = create<ActivityState>((set, get) => ({
     // too: without it a later backgrounding patch (which carries no
     // `tool_use_id`) could not find the call it belongs to.
     for (const [toolUseId, meta] of Object.entries(nextData.toolUses)) {
-      const previousTaskId = previousToolUses?.[toolUseId]?.taskId;
+      const previousTaskId = ownToolUse(previousToolUses, toolUseId)?.taskId;
       if (previousTaskId && meta.taskId === undefined) {
+        // An id Object.entries just gave is an own key: no setter runs.
         nextData.toolUses[toolUseId] = { ...meta, taskId: previousTaskId };
       }
     }
@@ -3277,8 +3581,22 @@ export const useActivityStore = create<ActivityState>((set, get) => ({
     // (CAN-6452): the rebuild keeps each one, with its id and no local Stop,
     // in place of any launch it rebuilt for the same task.
     const published = (previousProcesses ?? []).filter(isWebCoreTaskProcess);
+    // A row keeps its id through every rebuild, so an open detail stays
+    // open, and a row a paired read created keeps its refused Stop, adopted
+    // or not (CAN-8927).
     const rebuilt = nextData.bgProcesses
-      .map((process) => mergePreviousProcessState(previousProcesses, process))
+      .map((process) => {
+        const merged = mergePreviousProcessState(previousProcesses, process);
+        const at = findProcessIndex(previousProcesses ?? [], process);
+        const prior = at < 0 ? undefined : previousProcesses?.[at];
+        return prior && prior.id !== merged.id
+          ? {
+              ...merged,
+              id: prior.id,
+              canStop: merged.canStop && prior.canStop !== false,
+            }
+          : merged;
+      })
       .filter(
         (process) =>
           findProcessIndex(published, {
@@ -3287,8 +3605,16 @@ export const useActivityStore = create<ActivityState>((set, get) => ({
             toolUseId: process.toolUseId,
           }) < 0,
       );
+    // A row only a paired read knows of stays with its chat (CAN-8927).
+    const readOnly = (previousProcesses ?? []).filter(
+      (process) =>
+        process.createdByRead === true &&
+        tabs.some((tab) => tab.id === process.chatId) &&
+        findProcessIndex(rebuilt, process) < 0,
+    );
     nextData.bgProcesses = withEndedAt(previousProcesses, [
       ...rebuilt,
+      ...readOnly,
       ...published,
     ]);
 
@@ -3333,29 +3659,34 @@ export const useActivityStore = create<ActivityState>((set, get) => ({
     const key = worktreeKey(projectId, worktreeId);
     const rebuilt: WorktreeActivityData = { bgProcesses: [], toolUses: {} };
     applyTabMessagesToData(rebuilt, projectId, worktreeId, tab);
-    const previousProcesses = get().bgProcesses[key] ?? [];
+    const processes = [...(get().bgProcesses[key] ?? [])];
     const previousToolUses = get().toolUses[key] ?? {};
+    let adopted = false;
     // A launch already known, by its tool use or (from a task event that
-    // carried no tool-use id) by its task, keeps its live entry.
-    const added = rebuilt.bgProcesses.filter(
-      (process) =>
-        findProcessIndex(previousProcesses, {
-          chatId: process.chatId,
-          toolUseId: process.toolUseId,
-          taskId: process.taskId,
-        }) < 0,
-    );
+    // carried no tool-use id) by its task, keeps its live entry. One only a
+    // paired read made takes its transcript's launch and ending, and keeps
+    // its id and refused Stop (CAN-8927).
+    const added = rebuilt.bgProcesses.filter((process) => {
+      const at = findProcessIndex(processes, process);
+      if (at >= 0 && processes[at].createdByRead === true) {
+        processes[at] = {
+          ...mergePreviousProcessState([processes[at]], process),
+          id: processes[at].id,
+          canStop: false,
+        };
+        adopted = true;
+      }
+      return at < 0;
+    });
     const addedToolUses = Object.fromEntries(
       Object.entries(rebuilt.toolUses).filter(
-        ([toolUseId]) => previousToolUses[toolUseId] === undefined,
+        ([toolUseId]) => ownToolUse(previousToolUses, toolUseId) === undefined,
       ),
     );
-    if (added.length === 0 && Object.keys(addedToolUses).length === 0) return;
+    if (!adopted && added.length + Object.keys(addedToolUses).length === 0)
+      return;
     set((state) => ({
-      bgProcesses: {
-        ...state.bgProcesses,
-        [key]: [...(state.bgProcesses[key] ?? []), ...added],
-      },
+      bgProcesses: { ...state.bgProcesses, [key]: [...processes, ...added] },
       toolUses: {
         ...state.toolUses,
         [key]: { ...state.toolUses[key], ...addedToolUses },
@@ -3391,12 +3722,22 @@ export const useActivityStore = create<ActivityState>((set, get) => ({
     worktreeId,
     chatIds,
   ): Promise<void> => {
-    // A paired task's live tasks only feed the live-task mirror (its tab and
-    // sidebar counts); its Activity rows stay its transcript's (CAN-7777).
+    // A paired task settles its whole set of rows from that computer's live
+    // tasks. A read that failed, was fenced off or overrun, or that a
+    // teardown overtook, reads as null and writes nothing (CAN-8927).
     if (isPairedComputerId(projectId)) {
-      await useLiveBackgroundTaskStore
+      const key = worktreeKey(projectId, worktreeId);
+      const live = await useLiveBackgroundTaskStore
         .getState()
         .refreshWorktree(projectId, worktreeId);
+      if (live === null) return;
+      // A read that changes no row publishes nothing.
+      set((state) => {
+        const data = cloneWorktreeActivity(state, key);
+        return settlePairedTask(data, live, Date.now())
+          ? buildPatch(state, key, data)
+          : state;
+      });
       return;
     }
     const key = worktreeKey(projectId, worktreeId);
@@ -3823,15 +4164,14 @@ setLiveBackgroundTaskPushHandler((previous, next) => {
 // A paired computer's Activity leaves with its pairing or account: every
 // per-task map here is keyed by its project and task (CAN-7777, CAN-8307).
 registerPairedTeardown('activity', (drops) => {
-  // Its summaries are no longer followed, and reads still out write nothing.
-  for (const key of pairedSummaryScopes)
-    if (drops(key)) {
-      pairedSummaryScopes.delete(key);
-      pairedSummaryGenerations.set(
-        key,
-        (pairedSummaryGenerations.get(key) ?? 0) + 1,
-      );
-    }
+  // Its summaries and plans are no longer followed, and reads still out
+  // write nothing.
+  for (const reads of [pairedSummaryReads, pairedPlanReads])
+    for (const key of reads.scopes)
+      if (drops(key)) {
+        reads.scopes.delete(key);
+        retirePairedReads(reads, key);
+      }
   const keep = <T>(record: Record<string, T>): Record<string, T> =>
     Object.fromEntries(Object.entries(record).filter(([key]) => !drops(key)));
   const state = useActivityStore.getState();
@@ -3843,14 +4183,16 @@ registerPairedTeardown('activity', (drops) => {
     trackedPlans: keep(state.trackedPlans),
     trackedPlanSkipped: keep(state.trackedPlanSkipped),
     trackedPlanInventoryLoaded: keep(state.trackedPlanInventoryLoaded),
+    trackedPlanReadFailed: keep(state.trackedPlanReadFailed),
     detectedPlans: keep(state.detectedPlans),
     summaryGenerating: keep(state.summaryGenerating),
   });
 });
 
 // A paired computer's live tasks are read again once it's back, so the mirror
-// drops what ended while it was cut off: every task of it that the mirror
-// holds or that shows a running process (CAN-7777).
+// drops what ended while it was cut off and the rows settle (CAN-8927): every
+// task of it that the mirror holds or that shows a running process
+// (CAN-7777).
 function rereadPairedLiveTasks(deviceIds: ReadonlySet<string>): void {
   const live = useLiveBackgroundTaskStore.getState();
   const scopes = new Set(
@@ -3867,23 +4209,18 @@ function rereadPairedLiveTasks(deviceIds: ReadonlySet<string>): void {
     const [projectId = '', worktreeId = ''] = key.split('/');
     const deviceId = pairedComputerAddress(projectId)?.deviceId;
     if (deviceId !== undefined && deviceIds.has(deviceId))
-      void live.refreshWorktree(projectId, worktreeId);
+      void useActivityStore
+        .getState()
+        .resolveBackgroundProcessLiveness(projectId, worktreeId, []);
   }
 }
-/** A paired summary push is newer than any read of it still out. */
-function retirePairedSummaryReads(key: string): void {
-  pairedSummaryGenerations.set(
-    key,
-    (pairedSummaryGenerations.get(key) ?? 0) + 1,
-  );
-}
-
-/** The followed summaries of `deviceIds`' tasks, or only `scope`. */
-function followedPairedSummaries(
+/** The followed tasks of `deviceIds` for one kind of read, or only `scope`. */
+function followedPaired(
+  reads: PairedReads,
   deviceIds: ReadonlySet<string>,
   scope?: string,
 ): readonly (readonly [string, string, string])[] {
-  return [...pairedSummaryScopes].flatMap((key) => {
+  return [...reads.scopes].flatMap((key) => {
     const [projectId = '', worktreeId = ''] = key.split('/');
     const deviceId = pairedComputerAddress(projectId)?.deviceId;
     return (scope === undefined || key === scope) &&
@@ -3894,28 +4231,69 @@ function followedPairedSummaries(
   });
 }
 
-/** Reads the followed summaries of `deviceIds`' tasks again (CAN-7777). */
-function rereadPairedSummaries(
+/** Reads the followed summaries and plans of `deviceIds`' tasks again. */
+function rereadPairedActivity(
   deviceIds: ReadonlySet<string>,
   scope?: string,
 ): void {
-  for (const [, projectId, worktreeId] of followedPairedSummaries(
+  const activity = useActivityStore.getState();
+  for (const [, projectId, worktreeId] of followedPaired(
+    pairedSummaryReads,
     deviceIds,
     scope,
   ))
-    void useActivityStore.getState().loadWorktreeSummary(projectId, worktreeId);
+    void activity.loadWorktreeSummary(projectId, worktreeId);
+  for (const [, projectId, worktreeId] of followedPaired(
+    pairedPlanReads,
+    deviceIds,
+    scope,
+  ))
+    void activity.loadTrackedPlans(projectId, worktreeId);
 }
-// A paired task's summary pushes, and rereads its backend asks for.
-setPairedSummaryHandler({
-  push: (push) => {
+/**
+ * Paired tasks whose plans are being read again for a push: true once
+ * another push came during that read, so one more read follows it.
+ */
+const pushedPlanRereads = new Map<string, boolean>();
+
+/**
+ * A followed paired task's plans changed there (CAN-7777): its bounded list
+ * is read again. A burst of pushes shares the read in flight, and one more
+ * read after it picks up what they changed.
+ */
+function rereadPushedPlans(projectId: string, worktreeId: string): void {
+  const key = `${projectId}/${worktreeId}`;
+  if (!pairedPlanReads.scopes.has(key)) return;
+  if (pushedPlanRereads.has(key)) {
+    // The read still out may hold what this push changed: retire it, so only
+    // the read after it is shown.
+    retirePairedReads(pairedPlanReads, key);
+    pushedPlanRereads.set(key, true);
+    return;
+  }
+  pushedPlanRereads.set(key, false);
+  void useActivityStore
+    .getState()
+    .loadTrackedPlans(projectId, worktreeId)
+    .finally(() => {
+      const again = pushedPlanRereads.get(key) === true;
+      pushedPlanRereads.delete(key);
+      if (again) rereadPushedPlans(projectId, worktreeId);
+    });
+}
+// A paired task's summary and plan pushes, and rereads its backend asks for.
+setPairedActivityHandler({
+  summaryPush: (push) => {
     const key = `${push.projectId}/${push.worktreeId}`;
     const activity = useActivityStore.getState();
     if (push.kind === 'summary') {
-      retirePairedSummaryReads(key);
+      // A newer summary than any read of it still out.
+      retirePairedReads(pairedSummaryReads, key);
       activity.setWorktreeSummary(key, push.summary);
     } else activity.setSummaryGenerating(key, push.generating);
   },
-  reread: rereadPairedSummaries,
+  plansPush: (push) => rereadPushedPlans(push.projectId, push.worktreeId),
+  reread: rereadPairedActivity,
 });
 // A reread during the account check is dropped, so a computer back then is
 // read again once the account is confirmed, if it's still connected.
@@ -3939,7 +4317,7 @@ usePairedComputerConnectionStore.subscribe((state, prior) => {
     for (const deviceId of back) rereadAfterAccountCheck.add(deviceId);
   else if (back.length > 0) {
     rereadPairedLiveTasks(new Set(back));
-    rereadPairedSummaries(new Set(back));
+    rereadPairedActivity(new Set(back));
   }
 });
 subscribePairedAccountConfirmed(() => {
@@ -3953,9 +4331,9 @@ subscribePairedAccountConfirmed(() => {
     );
     rereadAfterAccountCheck.clear();
     if (held.length > 0) rereadPairedLiveTasks(new Set(held));
-    // A summary read refused during the check is read again too, for every
-    // computer still connected.
-    rereadPairedSummaries(
+    // A summary or plan read refused during the check is read again too, for
+    // every computer still connected.
+    rereadPairedActivity(
       new Set(
         Object.keys(byDevice).filter(
           (deviceId) => byDevice[deviceId]?.state.status === 'connected',

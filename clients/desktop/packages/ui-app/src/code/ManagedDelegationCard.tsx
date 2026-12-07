@@ -22,7 +22,12 @@ type HostSlots = Pick<
 
 type ChildPageInputs = Pick<
   DelegationChildPagesProps,
-  'source' | 'hint' | 'renderRows' | 'renderBlock' | 'v2Available'
+  | 'source'
+  | 'hint'
+  | 'renderRows'
+  | 'renderBlock'
+  | 'v2Available'
+  | 'unavailableLabel'
 >;
 
 /** Host-composed managed delegation card shared by desktop and the Portal. */
@@ -47,6 +52,7 @@ export function ManagedDelegationCard(
     renderRows,
     renderBlock,
     v2Available,
+    unavailableLabel,
     children,
   } = props;
   const childPageInputs = {
@@ -55,6 +61,7 @@ export function ManagedDelegationCard(
     ...(renderRows !== undefined ? { renderRows } : {}),
     ...(renderBlock !== undefined ? { renderBlock } : {}),
     ...(v2Available !== undefined ? { v2Available } : {}),
+    ...(unavailableLabel !== undefined ? { unavailableLabel } : {}),
   };
 
   return (

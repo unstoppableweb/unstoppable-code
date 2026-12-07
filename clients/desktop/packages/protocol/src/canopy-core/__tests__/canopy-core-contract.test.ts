@@ -36,6 +36,20 @@ import {
   CORE_CONFIG_INSTRUCTION_DEFINITIONS,
   CORE_CONFIG_QUERY_DEFINITIONS,
 } from '../core/config/operations';
+import {
+  WORKER_AGENT_TURN_CONTROL_ERROR_CODES,
+  WORKER_AGENT_TURN_CONTROL_INSTRUCTION_DEFINITIONS,
+  WorkerAgentTurnControlParamsSchema,
+  WorkerAgentTurnControlResultSchema,
+  WorkerAgentTurnSteerAdmissionSchema,
+  WorkerAgentTurnSteerParamsSchema,
+  WorkerAgentTurnSteerResultSchema,
+} from '../worker/agent-turn-control';
+import { WORKER_AGENT_TURN_LAUNCH_LIMITS } from '../worker/agent-turns';
+import {
+  CHAT_INPUT_DELIVERY_FAILURES,
+  CHAT_INPUT_REFUSALS,
+} from '../../remote-control/shell/input-delivery';
 import { z } from 'zod';
 
 import {
@@ -1607,7 +1621,7 @@ describe('universal Canopy query registry', () => {
       version: 1,
       placement: 'core-only',
       idempotency: 'keyed',
-      requiredGrants: ['core.pullRequest.write'],
+      requiredGrants: ['core.pullRequest.lifecycle.write'],
     });
     expect(Object.keys(WORKER_QUERY_DEFINITIONS)).toEqual([
       'worker.agent.provider.list',
@@ -2355,7 +2369,10 @@ describe('common request and error contracts', () => {
 
     // CAN-4733: the report-only dispatch tag is host-reserved metadata that
     // only instructions carry; queries and streams refuse it.
-    expect(CANOPY_HOST_RESERVED_METADATA).toEqual(['dispatchId']);
+    expect(CANOPY_HOST_RESERVED_METADATA).toEqual([
+      'dispatchId',
+      'hookExecutionContext',
+    ]);
     expect(
       CanopyRequestMetadataSchema.safeParse({ dispatchId: 'tag' }).success,
     ).toBe(true);
@@ -2366,6 +2383,21 @@ describe('common request and error contracts', () => {
     ).toBe(true);
     expect(
       CanopyQueryRequestMetadataSchema.safeParse({ dispatchId: 'tag' }).success,
+    ).toBe(false);
+    // CAN-4413: the hook execution context a desktop peer sends with a hook
+    // save is host-reserved the same way: a string or null on instructions.
+    for (const hookExecutionContext of ['personal', null])
+      expect(
+        CanopyRequestMetadataSchema.safeParse({ hookExecutionContext }).success,
+      ).toBe(true);
+    for (const hookExecutionContext of ['', 'x'.repeat(513), 42])
+      expect(
+        CanopyRequestMetadataSchema.safeParse({ hookExecutionContext }).success,
+      ).toBe(false);
+    expect(
+      CanopyQueryRequestMetadataSchema.safeParse({
+        hookExecutionContext: 'personal',
+      }).success,
     ).toBe(false);
   });
 
@@ -3410,6 +3442,180 @@ describe('worker.git.merge wire contract (CAN-5884)', () => {
       ).toBe(false);
     },
   );
+});
+
+describe('turn steer and turn control (CAN-9115)', () => {
+  it('turn steer and control are keyed worker instructions for a run by its id (CAN-9115)', () => {
+    for (const name of [
+      'worker.agent.turn.steer',
+      'worker.agent.turn.control',
+    ] as const) {
+      const definition =
+        WORKER_AGENT_TURN_CONTROL_INSTRUCTION_DEFINITIONS[name];
+      expect(definition.kind).toBe('instruction');
+      expect(definition.plane).toBe('worker');
+      expect(definition.placement).toBe('target-selectable');
+      expect(definition.idempotency).toBe('keyed');
+      expect(definition.requiredGrants).toEqual(['worker.agent.execute']);
+    }
+    expect(WORKER_AGENT_TURN_CONTROL_ERROR_CODES).toEqual([
+      'worker.agent.runNotFound',
+      'worker.agent.steeringUnavailable',
+      'worker.agent.steeringGenerationStale',
+      'worker.agent.controlRevisionStale',
+      'worker.agent.idempotencyKeyReused',
+    ]);
+  });
+
+  it('a steer is strict and carries its pairing fence only as an opaque id (CAN-9115)', () => {
+    const steer = {
+      turnRunId: 'run',
+      attemptId: 'attempt',
+      userMessageId: 'message',
+      text: 'also check the tests',
+      expected: {
+        generation: 'g1',
+        target: { sessionId: 'session', turnId: 'turn' },
+      },
+      handoff: { expectedTurnId: 'turn', fenceId: 'fence' },
+    };
+    const parse = (value: unknown): boolean =>
+      WorkerAgentTurnSteerParamsSchema.safeParse(value).success;
+    expect(parse(steer)).toBe(true);
+    expect(parse({ ...steer, expected: { generation: 'g1' } })).toBe(true);
+    expect(parse({ ...steer, handoff: undefined })).toBe(true);
+    expect(parse({ ...steer, text: '' })).toBe(false);
+    expect(parse({ ...steer, cwd: '/tmp/x' })).toBe(false);
+    expect(
+      parse({
+        ...steer,
+        handoff: { expectedTurnId: 'turn', fenceId: { canHandoff: true } },
+      }),
+    ).toBe(false);
+    expect(
+      parse({
+        ...steer,
+        text: 'x'.repeat(WORKER_AGENT_TURN_LAUNCH_LIMITS.promptTextChars + 1),
+      }),
+    ).toBe(false);
+  });
+
+  it('a steer answers the delivery admission with only fixed refusal and failure text (CAN-9115)', () => {
+    const result = (value: unknown): boolean =>
+      WorkerAgentTurnSteerResultSchema.safeParse(value).success;
+    const refusal = {
+      code: 'turn-id-mismatch',
+      summary: CHAT_INPUT_REFUSALS['turn-id-mismatch'],
+    };
+    const failure = {
+      class: CHAT_INPUT_DELIVERY_FAILURES['steer-timeout'].class,
+      code: 'steer-timeout',
+      summary: CHAT_INPUT_DELIVERY_FAILURES['steer-timeout'].summary,
+    };
+    expect(
+      result({ kind: 'accepted', attemptId: 'a', providerTurnId: 'turn' }),
+    ).toBe(true);
+    expect(
+      result({
+        kind: 'rejected',
+        attemptId: 'a',
+        reason: 'turn-id-mismatch',
+        fallback: 'ordinary',
+        refusal,
+      }),
+    ).toBe(true);
+    expect(
+      result({ kind: 'unknown', attemptId: 'a', reason: 'timeout', failure }),
+    ).toBe(true);
+    expect(result({ kind: 'pending', attemptId: 'a' })).toBe(true);
+    expect(
+      result({
+        kind: 'rejected',
+        attemptId: 'a',
+        reason: 'x',
+        refusal: { ...refusal, summary: 'provider said: turn 7 is gone' },
+      }),
+    ).toBe(false);
+    expect(
+      result({
+        kind: 'rejected',
+        attemptId: 'a',
+        reason: 'x',
+        refusal: { code: 'made-up', summary: 'x' },
+      }),
+    ).toBe(false);
+    expect(
+      result({
+        kind: 'unknown',
+        attemptId: 'a',
+        reason: 'x',
+        failure: { ...failure, class: 'restart' },
+      }),
+    ).toBe(false);
+    expect(
+      WorkerAgentTurnSteerAdmissionSchema.safeParse({
+        kind: 'pending',
+        attemptId: 'a',
+      }).success,
+    ).toBe(false);
+  });
+
+  it('turn control stops, interrupts, withdraws or changes approval mode, and nothing else (CAN-9115)', () => {
+    const params = (control: unknown): boolean =>
+      WorkerAgentTurnControlParamsSchema.safeParse({
+        turnRunId: 'run',
+        control,
+      }).success;
+    expect(params({ kind: 'stop', userMessageId: 'message' })).toBe(true);
+    expect(
+      params({ kind: 'stop', userMessageId: 'message', fence: 'handle' }),
+    ).toBe(true);
+    expect(
+      params({
+        kind: 'stop',
+        userMessageId: 'message',
+        fence: { turnId: 't', turnEpoch: 2 },
+      }),
+    ).toBe(false);
+    expect(params({ kind: 'interrupt' })).toBe(true);
+    expect(params({ kind: 'withdraw', attemptId: 'attempt' })).toBe(true);
+    expect(
+      params({ kind: 'approvalMode', mode: 'ask', authorityRevision: 3 }),
+    ).toBe(true);
+    expect(
+      params({ kind: 'approvalMode', mode: 'yolo', authorityRevision: 3 }),
+    ).toBe(false);
+    expect(
+      params({ kind: 'approvalMode', mode: 'ask', authorityRevision: -1 }),
+    ).toBe(false);
+    expect(params({ kind: 'setModel', model: 'x' })).toBe(false);
+    expect(params({ kind: 'interrupt', reason: 'x' })).toBe(false);
+
+    const result = (value: unknown): boolean =>
+      WorkerAgentTurnControlResultSchema.safeParse(value).success;
+    expect(result({ kind: 'stop', outcome: 'stop_requested' })).toBe(true);
+    expect(result({ kind: 'stop', outcome: 'turn_not_active' })).toBe(true);
+    expect(result({ kind: 'stop', outcome: 'stopped' })).toBe(false);
+    expect(
+      result({
+        kind: 'withdraw',
+        withdrawal: { kind: 'withdrawn', attemptId: 'a', evidenceId: 'e' },
+      }),
+    ).toBe(true);
+    expect(
+      result({
+        kind: 'withdraw',
+        withdrawal: { kind: 'unconfirmed', attemptId: 'a', reason: 'timeout' },
+      }),
+    ).toBe(true);
+    expect(
+      result({
+        kind: 'withdraw',
+        withdrawal: { kind: 'withdrawn', attemptId: 'a' },
+      }),
+    ).toBe(false);
+    expect(result({ kind: 'approvalMode', mode: 'full-access' })).toBe(true);
+  });
 });
 
 describe('core.pullRequest.list additive title query (CAN-5891)', () => {

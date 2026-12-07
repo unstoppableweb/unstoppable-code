@@ -123,10 +123,24 @@ export class RoutedWorkerTerminal implements WorkerTerminalPort {
     return [...this.engine.list(), ...(this.daemon?.list() ?? [])];
   }
 
+  /** Whether main's own engine runs this terminal, not the daemon. */
+  public inProcess(terminalId: string): boolean {
+    return !this.inDaemon(terminalId) && this.engine.get(terminalId) !== null;
+  }
+
   public get(terminalId: string): TerminalSession | null {
     return (
       this.inDaemon(terminalId)?.get(terminalId) ?? this.engine.get(terminalId)
     );
+  }
+
+  /**
+   * A daemon terminal's session and last window while its exit is
+   * announced, after its record has gone (CAN-9247). An in-process
+   * terminal's record outlives its exit, so `get` and `replay` serve it.
+   */
+  public endingReplay(terminalId: string): TerminalAttachResponse | null {
+    return this.daemon?.endingReplay(terminalId) ?? null;
   }
 
   public replay(terminalId: string): TerminalAttachResponse {
@@ -158,21 +172,44 @@ export class RoutedWorkerTerminal implements WorkerTerminalPort {
       : this.engine.replayText(terminalId);
   }
 
-  public write(terminalId: string, data: string): void {
+  /**
+   * `canCommit` is asked again before a daemon shell's queued call goes;
+   * `onNotSent` runs if that call is known not to have reached the shell,
+   * `onSettled` once the write has left any queue (CAN-9247).
+   */
+  public write(
+    terminalId: string,
+    data: string,
+    canCommit?: () => boolean,
+    onNotSent?: () => void,
+    onSettled?: () => void,
+  ): void {
     const daemon = this.inDaemon(terminalId);
-    if (daemon) daemon.write(terminalId, data);
-    else this.engine.write(terminalId, data);
+    if (daemon) {
+      daemon.write(terminalId, data, canCommit, onNotSent, onSettled);
+      return;
+    }
+    this.engine.write(terminalId, data);
+    onSettled?.();
   }
 
-  public resize(terminalId: string, cols: number, rows: number): void {
+  public resize(
+    terminalId: string,
+    cols: number,
+    rows: number,
+    canCommit?: () => boolean,
+  ): void {
     const daemon = this.inDaemon(terminalId);
-    if (daemon) daemon.resize(terminalId, cols, rows);
+    if (daemon) daemon.resize(terminalId, cols, rows, canCommit);
     else this.engine.resize(terminalId, cols, rows);
   }
 
-  public kill(terminalId: string, options?: { signal?: string | null }): void {
+  public kill(
+    terminalId: string,
+    options?: { signal?: string | null; canCommit?: () => boolean },
+  ): void {
     const daemon = this.inDaemon(terminalId);
-    if (daemon) daemon.kill(terminalId, options?.signal);
+    if (daemon) daemon.kill(terminalId, options?.signal, options?.canCommit);
     else this.engine.kill(terminalId, options);
   }
 

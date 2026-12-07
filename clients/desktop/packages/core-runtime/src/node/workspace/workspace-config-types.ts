@@ -17,6 +17,8 @@ import type {
 import type { ProjectStartPage } from '@canopy/protocol/start-page';
 import type { ThinkingLevel } from '@canopy/protocol/thinking';
 import type { WorkspaceTemplateStarterPrompt } from '@canopy/protocol/workspace-templates';
+import type { WorkspaceType } from '@canopy/protocol/workspace-type';
+export type { WorkspaceType } from '@canopy/protocol/workspace-type';
 
 /*
  * CAN-8809: a workspace's stored config and the hook actions it carries, as
@@ -60,12 +62,6 @@ export interface WorkspaceOwnershipTransfer {
   /** Set when the workspace was moved back to `previousOwner`. */
   movedBackAt?: string;
 }
-
-/**
- * A workspace's kind: a single repository, several repositories, or a Cowork
- * folder. Shared with `@canopy/desktop-shared/types`, which re-exports it.
- */
-export type WorkspaceType = 'single-repo' | 'multi-repo' | 'cowork';
 
 export interface CommandHookAction {
   type: 'command';

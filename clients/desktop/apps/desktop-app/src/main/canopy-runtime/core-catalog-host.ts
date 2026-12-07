@@ -11,6 +11,7 @@ import {
   CatalogSelectionNotFoundError,
   CatalogSelectionUnavailableError,
   catalogContentRevision,
+  marketplaceCatalogSource,
   type CatalogHostRefusal,
   type CatalogSelectionRead,
   type CatalogSelectionScope,
@@ -58,7 +59,6 @@ import type {
 import type { IPCResult } from '@canopy/execution-engine/types/pipeline';
 import type {
   MarketplaceInfo,
-  MarketplaceProviderStatus,
   PluginInfo,
   PluginsCache,
 } from '@canopy/execution-engine/types/plugins';
@@ -219,8 +219,6 @@ const labels = (
     CatalogEntrySchema.shape.description.maxLength,
   ),
 });
-
-const DISPLAY_NAME_MAX = 256;
 
 const sourceLabel = (label: string): Pick<CatalogEntry, 'sourceLabel'> => ({
   sourceLabel: clip(label, CatalogEntrySchema.shape.name.maxLength),
@@ -472,88 +470,6 @@ export async function readDesktopChatSelectionLayers(
     },
     effective,
     preferences,
-  };
-}
-
-function latestCheck(marketplace: MarketplaceInfo): string | null {
-  const stamps = [
-    marketplace.providerStatus.claude.lastCheckedAt,
-    marketplace.providerStatus.codex.lastCheckedAt,
-  ].filter((stamp): stamp is string => Boolean(stamp));
-  return stamps.length === 0 ? null : (stamps.sort().reverse()[0] ?? null);
-}
-
-const pickStatus = ({
-  state,
-  accepted,
-  pluginCount,
-  lastCheckedAt,
-}: MarketplaceProviderStatus): Pick<
-  MarketplaceProviderStatus,
-  'state' | 'accepted' | 'pluginCount' | 'lastCheckedAt'
-> => ({ state, accepted, pluginCount, lastCheckedAt });
-
-/** A marketplace as a catalog source, or null when the contract cannot express its locator (D15). */
-function marketplaceCatalogSource(
-  marketplace: MarketplaceInfo,
-  running: string | null,
-): CatalogSourceRecord | null {
-  const repository =
-    marketplace.sourceType === 'github'
-      ? parseGitHubRepo(marketplace.sourceUrl)
-      : null;
-  const locator: CatalogSourceRecord['locator'] | null =
-    marketplace.builtIn === true
-      ? { kind: 'builtin', builtinId: marketplace.id }
-      : marketplace.curated === true
-        ? { kind: 'curated', catalogId: marketplace.id }
-        : repository
-          ? { kind: 'git', repository, ref: null }
-          : null;
-  if (!locator) return null;
-  const accepted = (['claude', 'codex'] as const).filter(
-    (provider) => marketplace.providerStatus[provider].accepted,
-  );
-  const enabled = marketplace.validProviders.length > 0;
-  const checked = latestCheck(marketplace);
-  const lastRefresh: CatalogSourceRecord['lastRefresh'] =
-    running !== null
-      ? {
-          state: 'running',
-          operationId: running,
-          completedAt: null,
-          errorCode: null,
-        }
-      : checked === null
-        ? { state: 'never' }
-        : {
-            state: enabled ? 'succeeded' : 'failed',
-            operationId: null,
-            completedAt: checked,
-            errorCode: enabled ? null : 'core.catalog.sourceProviderRejected',
-          };
-  return {
-    sourceId: marketplace.id,
-    displayName: clip(marketplace.name || marketplace.id, DISPLAY_NAME_MAX),
-    locator,
-    providers: accepted.length > 0 ? accepted : ['claude', 'codex'],
-    enabled,
-    revision: catalogContentRevision({
-      id: marketplace.id,
-      sourceType: marketplace.sourceType,
-      sourceUrl: marketplace.sourceUrl,
-      builtIn: marketplace.builtIn === true,
-      curated: marketplace.curated === true,
-      lastUpdated: marketplace.lastUpdated ?? null,
-      providers: {
-        claude: pickStatus(marketplace.providerStatus.claude),
-        codex: pickStatus(marketplace.providerStatus.codex),
-      },
-      plugins: marketplace.plugins
-        .map((plugin) => [plugin.name, plugin.version ?? null])
-        .sort(),
-    }),
-    lastRefresh,
   };
 }
 
@@ -923,6 +839,7 @@ export function createDesktopCatalogHost(
           marketplaceCatalogSource(
             marketplace,
             runningCatalogRefresh(marketplace.id),
+            parseGitHubRepo,
           ),
         )
         .filter((source): source is CatalogSourceRecord => source !== null);

@@ -18,7 +18,7 @@ import { isGatewayOnlyModel } from '@canopy/execution-engine/lib/gateway-model-a
 import { normalizePluginSelections } from '@canopy/execution-engine/lib/plugin-selections-normalization';
 import { normalizeAgentArtifactCarryByTurn } from '@canopy/desktop-shared/lib/agent-artifacts';
 import { readCodexSpeedRecord } from '@canopy/execution-engine/lib/codex-speed';
-import { normalizePersistedUsage } from '@/lib/chatUsageNormalization';
+import { normalizePersistedUsage } from '@canopy/desktop-shared/lib/chat-usage-normalization';
 import { sanitizePersistedChatMessages } from '@/lib/chatMessageSanitization';
 import type { ChatTab } from '@/stores/chatStore';
 import {

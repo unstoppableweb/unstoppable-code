@@ -72,6 +72,7 @@ import {
 } from '@canopy/core-runtime/node';
 import type { DesktopCanopyDispatcher } from '../canopy-runtime/desktop-runtime';
 import { toLegacyFileSaveError } from '../canopy-runtime/worker-filesystem-mutation-adapter';
+import { legacyOperationError } from '../canopy-runtime/daemon-error-carrier';
 import { canonicalFileContent } from '@canopy/desktop-shared/file-content-projection';
 import type { DesktopIpcCallerResolver } from './file-tree';
 import { registerIpcHandler } from './register';
@@ -664,10 +665,10 @@ async function readViewerFileContent(
 }
 
 /** The legacy text of a canonical read failure: its runtime cause, as before. */
-function rethrowLegacyFileReadError(error: unknown): never {
+export function rethrowLegacyFileReadError(error: unknown): never {
   if (error instanceof CanopyOperationError) {
     if (error.runtimeCause instanceof Error) throw error.runtimeCause;
-    throw new Error(error.payload.message);
+    throw legacyOperationError(error);
   }
   throw error;
 }

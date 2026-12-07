@@ -12,6 +12,26 @@ import {
 import { CanopyOperationError, createCanopyDispatcher } from '../dispatcher';
 import type { CanopyHandlerContext } from '../types';
 import type { CanopyDispatcher } from '../types';
+import {
+  CanopyErrorPayloadSchema,
+  CanopyStreamCursorSchema,
+  CanopyStreamEndSchema,
+  canopyJsonValueSchemaWithin,
+  type CanopySchema,
+  defineCanopyInstruction,
+  defineCanopyInstructionRegistry,
+  defineCanopyQuery,
+  defineCanopyQueryRegistry,
+  defineCanopyStream,
+  defineCanopyStreamRegistry,
+} from '@canopy/protocol/canopy-core';
+import {
+  ARRAY_BOUNDS_MAX_DEPTH,
+  ARRAY_BOUNDS_MAX_NODES,
+  UNDECLARED_ARRAY_MAX_ITEMS,
+  refuseUnboundedArrays,
+} from '../array-bounds';
+import * as canopyCore from '@canopy/protocol/canopy-core';
 
 const caller: CanopyCallerDescriptor = {
   principalId: 'test-user',
@@ -832,5 +852,380 @@ describe('createCanopyDispatcher', () => {
     await expect(stuckCall).rejects.toMatchObject({
       payload: { kind: 'cancelled', retry: { kind: 'never' } },
     });
+  });
+});
+
+describe('array bounds before the params schema runs (CAN-9223)', () => {
+  const named = CanopyStreamCursorSchema.pick({ daemonEpoch: true });
+  const text = CanopyStreamCursorSchema.shape.daemonEpoch;
+  let itemChecks = 0;
+  const item = text.refine(() => {
+    itemChecks += 1;
+    return true;
+  });
+  const listParams = named.extend({
+    items: item.array().max(4),
+    loose: text.array().optional(),
+    blob: canopyJsonValueSchemaWithin(1_000_000).optional(),
+    cursor: CanopyStreamCursorSchema.nullable().optional(),
+  });
+  interface ListParams {
+    daemonEpoch: string;
+    items: string[];
+    loose?: string[];
+    blob?: { rows: number[] };
+  }
+  const answer = (
+    items: string[],
+  ): { daemonEpoch: string; sequence: number } => ({
+    daemonEpoch: 'maple',
+    sequence: items.length,
+  });
+  const example = {
+    plane: 'core',
+    domain: 'example',
+    version: 1,
+    placement: 'core-only',
+    requiredGrants: [],
+    error: CanopyErrorPayloadSchema,
+  } as const;
+  const definitions = {
+    queries: defineCanopyQueryRegistry('core', {
+      'core.example.list': defineCanopyQuery({
+        ...example,
+        idempotency: 'inherent',
+        params: listParams,
+        result: CanopyStreamCursorSchema,
+      }),
+    }),
+    instructions: defineCanopyInstructionRegistry('core', {
+      'core.example.write': defineCanopyInstruction({
+        ...example,
+        idempotency: 'none',
+        params: listParams,
+        result: CanopyStreamCursorSchema,
+      }),
+    }),
+    streams: defineCanopyStreamRegistry('core', {
+      'core.example.watch': defineCanopyStream({
+        ...example,
+        idempotency: 'inherent',
+        params: listParams,
+        item: CanopyStreamCursorSchema,
+        end: CanopyStreamEndSchema,
+      }),
+    }),
+  };
+  const handled: string[] = [];
+  const listDispatcher = createCanopyDispatcher({
+    profile: 'core',
+    definitions,
+    handlers: {
+      queries: {
+        'core.example.list': ({ items }) => {
+          handled.push('query');
+          return answer(items);
+        },
+      },
+      instructions: {
+        'core.example.write': ({ items }) => {
+          handled.push('instruction');
+          return answer(items);
+        },
+      },
+      streams: {
+        'core.example.watch': () => {
+          handled.push('stream');
+          return Promise.resolve();
+        },
+      },
+    },
+  });
+  const everyKind = (params: ListParams): Array<() => Promise<unknown>> => [
+    () => listDispatcher.query('core.example.list', params, { caller }),
+    () => listDispatcher.instruction('core.example.write', params, { caller }),
+    () => listDispatcher.openStream('core.example.watch', params, { caller }),
+  ];
+  const refusal = async (call: Promise<unknown>): Promise<unknown> =>
+    call.then(
+      () => {
+        throw new Error('The call was admitted.');
+      },
+      (error: unknown) => error,
+    );
+  const expectRefusal = (error: unknown, message: string): void => {
+    expect(error).toBeInstanceOf(CanopyOperationError);
+    expect(error).toMatchObject({
+      payload: {
+        kind: 'invalid_argument',
+        message: `Invalid operation parameters. ${message}.`,
+        retry: { kind: 'never' },
+      },
+    });
+  };
+  const expectRefused = async (
+    params: ListParams,
+    message: string,
+  ): Promise<void> => {
+    for (const call of everyKind(params))
+      expectRefusal(await refusal(call()), message);
+  };
+  const thrown = (run: () => void): CanopyOperationError => {
+    try {
+      run();
+    } catch (error) {
+      if (error instanceof CanopyOperationError) return error;
+      throw error;
+    }
+    throw new Error('The params were admitted.');
+  };
+  const sparse = (length: number): string[] => {
+    const list: string[] = [];
+    list.length = length;
+    list[0] = 'maple';
+    list[length - 1] = 'birch';
+    return list;
+  };
+
+  beforeEach(() => {
+    itemChecks = 0;
+    handled.length = 0;
+  });
+
+  it('refuses a sparse or overlong declared list for every call kind before any item is checked', async () => {
+    const holes = sparse(1_000_000);
+    const heapBefore = process.memoryUsage().heapUsed;
+    const errors: unknown[] = [];
+    for (const call of everyKind({ daemonEpoch: 'maple', items: holes }))
+      errors.push(await refusal(call()));
+    const heapGrowth = process.memoryUsage().heapUsed - heapBefore;
+    expect(itemChecks).toBe(0);
+    expect(handled).toEqual([]);
+    expect(heapGrowth).toBeLessThan(64 * 1024 * 1024);
+    for (const error of errors)
+      expectRefusal(error, 'params.items has more than 4 items');
+    await expectRefused(
+      { daemonEpoch: 'maple', items: sparse(3) },
+      'params.items[1] is a gap in a list',
+    );
+    await expectRefused(
+      {
+        daemonEpoch: 'maple',
+        items: ['maple', 'birch', 'cedar', 'alder', 'aspen'],
+      },
+      'params.items has more than 4 items',
+    );
+    expect(itemChecks).toBe(0);
+    expect(handled).toEqual([]);
+  });
+
+  it('admits a list at its cap and caps an undeclared list at the default', async () => {
+    await expect(
+      listDispatcher.query(
+        'core.example.list',
+        { daemonEpoch: 'maple', items: ['maple', 'birch', 'cedar', 'alder'] },
+        { caller },
+      ),
+    ).resolves.toEqual(answer(['maple', 'birch', 'cedar', 'alder']));
+    await expect(
+      listDispatcher.query(
+        'core.example.list',
+        {
+          daemonEpoch: 'maple',
+          items: [],
+          loose: new Array<string>(UNDECLARED_ARRAY_MAX_ITEMS).fill('oak'),
+        },
+        { caller },
+      ),
+    ).resolves.toEqual(answer([]));
+    await expectRefused(
+      {
+        daemonEpoch: 'maple',
+        items: [],
+        loose: new Array<string>(UNDECLARED_ARRAY_MAX_ITEMS + 1).fill('oak'),
+      },
+      `params.loose has more than ${String(UNDECLARED_ARRAY_MAX_ITEMS)} items`,
+    );
+  });
+
+  it('leaves an opaque value to its own schema', async () => {
+    await expect(
+      listDispatcher.query(
+        'core.example.list',
+        {
+          daemonEpoch: 'maple',
+          items: [],
+          blob: { rows: new Array<number>(20_001).fill(0) },
+        },
+        { caller },
+      ),
+    ).resolves.toEqual(answer([]));
+  });
+
+  it('refuses past the depth limit and the value budget without repeating the request', () => {
+    let deepSchema: CanopySchema = named;
+    let deepValue: Record<string, unknown> = { daemonEpoch: 'private-value' };
+    for (let level = 0; level <= ARRAY_BOUNDS_MAX_DEPTH + 2; level += 1) {
+      deepSchema = named.extend({ inner: deepSchema });
+      deepValue = { daemonEpoch: 'private-value', inner: deepValue };
+    }
+    const deep = thrown(() => refuseUnboundedArrays(deepSchema, deepValue));
+    expect(deep.payload.kind).toBe('invalid_argument');
+    expect(deep.payload.message).toContain(
+      `is nested more than ${String(ARRAY_BOUNDS_MAX_DEPTH)} levels deep`,
+    );
+    expect(deep.payload.message).not.toContain('private');
+
+    const gridSchema = named.extend({
+      grid: named.extend({ tags: text.array() }).array(),
+    });
+    const tags = new Array<string>(100).fill('private-value');
+    const grid = Array.from(
+      { length: Math.ceil(ARRAY_BOUNDS_MAX_NODES / 100) },
+      () => ({ daemonEpoch: 'private-value', tags }),
+    );
+    const wide = thrown(() =>
+      refuseUnboundedArrays(gridSchema, { daemonEpoch: 'maple', grid }),
+    );
+    expect(wide.payload.kind).toBe('invalid_argument');
+    expect(wide.payload.retry).toEqual({ kind: 'never' });
+    expect(wide.payload.message).toMatch(
+      new RegExp(
+        `^Invalid operation parameters\\. params\\.grid\\[\\d+\\]\\.tags\\[\\d+\\] takes the request past ${String(ARRAY_BOUNDS_MAX_NODES)} values\\.$`,
+      ),
+    );
+  });
+
+  it('bounds every list a dispatchable operation declares, and meets no schema type it does not know', () => {
+    const followed = new Set([
+      'array',
+      'tuple',
+      'object',
+      'record',
+      'union',
+      'intersection',
+      'pipe',
+      'lazy',
+      'optional',
+      'nullable',
+      'default',
+      'prefault',
+      'catch',
+      'readonly',
+      'nonoptional',
+    ]);
+    // Leaves whose own parse never visits list items one by one.
+    const opaqueLeaves = new Set([
+      'unknown',
+      'any',
+      'custom',
+      'string',
+      'number',
+      'boolean',
+      'literal',
+      'enum',
+      'never',
+      'null',
+      'transform',
+      'template_literal',
+    ]);
+    const field = (value: unknown, key: string): unknown =>
+      typeof value === 'object' && value !== null
+        ? Reflect.get(value, key)
+        : undefined;
+    const isSchema = (value: unknown): value is CanopySchema =>
+      typeof field(field(field(value, '_zod'), 'def'), 'type') === 'string';
+    const operations = new Map<string, CanopySchema>();
+    for (const registry of Object.values(canopyCore))
+      if (typeof registry === 'object' && registry !== null)
+        for (const [name, definition] of Object.entries(registry)) {
+          const params: unknown = field(definition, 'params');
+          if (typeof field(definition, 'kind') === 'string' && isSchema(params))
+            operations.set(name, params);
+        }
+    expect(operations.size).toBeGreaterThan(500);
+
+    const unknownTypes = new Set<string>();
+    let probes = 0;
+    for (const [name, params] of operations) {
+      const caps = new Map<
+        string,
+        { path: Array<string | number>; cap: number }
+      >();
+      const visiting = new Set<unknown>();
+      const visit = (schema: unknown, path: Array<string | number>): void => {
+        if (visiting.has(schema) || path.length > ARRAY_BOUNDS_MAX_DEPTH)
+          return;
+        const internals = field(schema, '_zod');
+        const definition = field(internals, 'def');
+        const type = field(definition, 'type');
+        if (typeof type !== 'string') return;
+        if (!followed.has(type)) {
+          if (!opaqueLeaves.has(type)) unknownTypes.add(`${name}: ${type}`);
+          return;
+        }
+        visiting.add(schema);
+        const next = (inner: unknown, segment?: string | number): void =>
+          visit(inner, segment === undefined ? path : [...path, segment]);
+        if (type === 'array' || type === 'tuple') {
+          const maximum = field(field(internals, 'bag'), 'maximum');
+          const items = field(definition, 'items');
+          const cap =
+            type === 'tuple' &&
+            Array.isArray(items) &&
+            !field(definition, 'rest')
+              ? items.length
+              : typeof maximum === 'number'
+                ? maximum
+                : UNDECLARED_ARRAY_MAX_ITEMS;
+          const key = JSON.stringify(path);
+          caps.set(key, { path, cap: Math.max(cap, caps.get(key)?.cap ?? 0) });
+          if (type === 'array') next(field(definition, 'element'), 0);
+          else if (Array.isArray(items))
+            for (const item of items) next(item, 0);
+        } else if (type === 'object') {
+          const shape = field(definition, 'shape');
+          if (typeof shape === 'object' && shape !== null)
+            for (const [key, inner] of Object.entries(shape)) next(inner, key);
+          const catchall = field(definition, 'catchall');
+          if (field(field(field(catchall, '_zod'), 'def'), 'type') !== 'never')
+            next(catchall, '*');
+        } else if (type === 'record') next(field(definition, 'valueType'), '*');
+        else if (type === 'union') {
+          const options = field(definition, 'options');
+          if (Array.isArray(options))
+            for (const option of options) next(option);
+        } else if (type === 'intersection') {
+          next(field(definition, 'left'));
+          next(field(definition, 'right'));
+        } else if (type === 'pipe') {
+          const input = field(definition, 'in');
+          next(
+            field(field(field(input, '_zod'), 'def'), 'type') === 'transform'
+              ? field(definition, 'out')
+              : input,
+          );
+        } else if (type === 'lazy') next(field(internals, 'innerType'));
+        else next(field(definition, 'innerType'));
+        visiting.delete(schema);
+      };
+      visit(params, []);
+      for (const { path, cap } of caps.values()) {
+        let value: unknown = new Array<null>(cap + 1).fill(null);
+        for (const segment of [...path].reverse())
+          value =
+            typeof segment === 'number'
+              ? [value]
+              : { [segment === '*' ? 'maple' : segment]: value };
+        const refused = thrown(() => refuseUnboundedArrays(params, value));
+        expect(refused.payload.kind).toBe('invalid_argument');
+        expect(refused.payload.message).toContain(
+          `has more than ${String(cap)} item`,
+        );
+        probes += 1;
+      }
+    }
+    expect([...unknownTypes]).toEqual([]);
+    expect(probes).toBeGreaterThan(150);
   });
 });

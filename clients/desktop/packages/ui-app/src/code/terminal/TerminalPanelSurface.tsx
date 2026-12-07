@@ -8,6 +8,7 @@ import {
   useRef,
   useState,
   type JSX,
+  type ReactNode,
 } from 'react';
 import { useShallow } from 'zustand/react/shallow';
 import { useWorkspaceCapabilities } from '@canopy/app-state';
@@ -147,6 +148,12 @@ export interface TerminalPanelSurfaceProps {
   terminalId?: string;
   /** Only the active terminal panel consumes worktree shortcut requests. */
   active?: boolean;
+  /**
+   * Why the host keeps the terminal from taking input now, shown over the
+   * pane with no Restart. The pane still reports its size while the shell
+   * is live (CAN-7779).
+   */
+  readOnlyReason?: ReactNode;
 }
 
 /**
@@ -176,6 +183,7 @@ export const TerminalPanelSurface = memo(function TerminalPanelSurface({
   panelId,
   terminalId,
   active = false,
+  readOnlyReason = null,
 }: TerminalPanelSurfaceProps): JSX.Element {
   const rootRef = useRef<HTMLDivElement | null>(null);
   const spawnInFlightRef = useRef<{
@@ -807,7 +815,8 @@ export const TerminalPanelSurface = memo(function TerminalPanelSurface({
                 onOpenLink={onOpenLink}
                 // Searchable even once exited: the scrollback stays readable.
                 findTitle={session.title?.trim() || 'Terminal'}
-                live={session.live}
+                live={readOnlyReason === null && session.live}
+                reportResize={session.live}
                 restoreOnMount={
                   (host.restoreOnReveal ?? true) &&
                   active &&
@@ -816,12 +825,15 @@ export const TerminalPanelSurface = memo(function TerminalPanelSurface({
                 // A host that owns recovery UI shows the one restart notice, so
                 // the pane draws no read-only bar or second Restart button.
                 readOnlyMessage={
-                  ownsRecoveryUi
+                  readOnlyReason ??
+                  (ownsRecoveryUi
                     ? null
-                    : getTerminalReadOnlyMessage(session, appName)
+                    : getTerminalReadOnlyMessage(session, appName))
                 }
                 onRestart={
-                  !ownsRecoveryUi && isTerminalRestartableSession(session)
+                  readOnlyReason === null &&
+                  !ownsRecoveryUi &&
+                  isTerminalRestartableSession(session)
                     ? restartFromSurface
                     : undefined
                 }

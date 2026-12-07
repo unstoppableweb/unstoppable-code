@@ -1782,6 +1782,8 @@ describe('real process termination around the real atomic writer', () => {
         point === 'before-record' ? ['a', 'b'] : ['b'],
       );
     },
+    // Real child processes; above the 15 s spawn timeout so a hung child reports itself.
+    20_000,
   );
 });
 it('RF7 duplicate legacy IDs keep first-occurrence restore metadata with its output', async () => {

@@ -191,20 +191,6 @@ export interface PipelinePackageExecutionSnapshot {
   capturedAt: string;
 }
 
-export interface PipelinePackageCapabilityOverlay {
-  packageDigest: string;
-  resources: Array<{
-    installedItemRef?: InstalledItemRef;
-    virtualSourceId: string;
-    resourceId: string;
-    provider: 'claude' | 'codex';
-    rootPath: string;
-    kind: PipelinePackageResource['kind'];
-    displayName: string;
-    invocationKeys: string[];
-  }>;
-}
-
 interface PipelinePackageInstallRecordCommonV1 {
   localPipelineId: string;
   originExternalId?: string;
@@ -1302,7 +1288,18 @@ export type PipelineExecutionInitiator =
       background?: true;
     }
   | { kind: 'app_advisor'; chat?: PipelineAgentChatAddress }
-  | { kind: 'agent'; chat: PipelineAgentChatAddress };
+  | { kind: 'agent'; chat: PipelineAgentChatAddress }
+  /**
+   * A personal workflow webhook's request, admitted by this computer's
+   * binding authority under the binding's reviewed grant. `runId` is the
+   * public webhook request ID; the execution ID is derived from it.
+   */
+  | {
+      kind: 'webhook';
+      bindingId: string;
+      runId: string;
+      bindingName?: string;
+    };
 
 /** Marker for a pipeline or automation an agent wrote. */
 export interface PipelineAgentAuthor {
@@ -2268,7 +2265,7 @@ export interface ListSharedTeamsRequest {
 }
 
 export type ListSharedTeamsResponse = ProtocolListSharedTeamsResponse;
-import type { InstalledItemRef } from '@canopy/protocol/installed-items';
+export type { PipelinePackageCapabilityOverlay } from '@canopy/agent-transcript/chat-state/pipeline';
 
 /** Step identity augments, rather than replaces, the effective model options. */
 export interface PipelineAgentModelConfig extends AgentModelConfig {

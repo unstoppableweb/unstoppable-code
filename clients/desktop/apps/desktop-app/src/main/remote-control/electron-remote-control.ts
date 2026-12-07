@@ -52,6 +52,7 @@ import {
   type RemoteControlRespondToPairingRequest,
   type RemoteControlState,
   type RemotePathPickerResponse,
+  type MessagingThisComputerSetupResult,
   type SlackConnectThisComputerResult,
 } from '@canopy/desktop-shared/types';
 import { setAccountProxyRemoteSignInProvider } from '../account-proxy/remote-sign-in';
@@ -89,9 +90,14 @@ import {
 } from '../canopy-cloud/client';
 import { openStrictAuthenticatedCloudPage } from '../canopy-cloud/authenticated-cloud-page';
 import { saveMessagingChannelListening } from '../lib/messaging-channel-listening';
-import { CLIENT_FEATURE_FLAGS } from '@canopy/protocol/feature-flags';
+import {
+  MESSAGING_CHANNEL_FLAG_KEYS,
+  isMessagingChannelId,
+  type MessagingChannelId,
+} from '@canopy/protocol/messaging-channels';
 import { broadcastPreferencesChanged } from '../lib/preferences-broadcast';
 import type { SlackConnectDeps } from './slack-connect';
+import type { ThisComputerSetupDeps } from './this-computer-setup';
 import { getCanopyCloudBaseUrl } from '../canopy-cloud/config';
 import { getInstallId, readDurableInstallId } from '../lib/install-identity';
 import { readLegacyPortalOptIn } from './legacy-portal-opt-in';
@@ -609,6 +615,7 @@ export function initializeRemoteControl(options: {
       oneWindow,
       readsSendRefusal,
       holdOwner,
+      fullControl,
     ): Promise<HostBridge> => {
       // The first session's projections already know which providers this
       // computer can't run (CAN-6718). Waits only for the pinned-runtime
@@ -624,6 +631,7 @@ export function initializeRemoteControl(options: {
         oneWindow,
         readsSendRefusal,
         holdOwner,
+        fullControl,
       });
     },
     releaseRemoteHolds: async (holdOwner): Promise<void> => {
@@ -734,6 +742,11 @@ export function initializeRemoteControl(options: {
         return hostedMessagingOrchestratorReads(channel).turnStatus(request);
       },
     }),
+    serveWorkflowWebhookCall: async (channel, request): Promise<unknown> => {
+      const { serveDesktopWorkflowWebhookCall } =
+        await import('../workflow-webhooks/desktop-workflow-webhooks');
+      return serveDesktopWorkflowWebhookCall(channel, request);
+    },
     completeAccountProxySignIn: async (
       controllerDeviceId,
       callback,
@@ -1044,13 +1057,16 @@ function localRelease(version: string): LocalRelease {
   };
 }
 
-/** Connect Slack's main-process wiring over this computer's service. */
-function slackConnectDeps(service: RemoteControlService): SlackConnectDeps {
+/**
+ * The messaging setup's main-process wiring over this computer's service,
+ * shared by every channel (Connect Slack, Telegram, the webhook).
+ */
+function thisComputerSetupDeps(
+  service: RemoteControlService,
+): ThisComputerSetupDeps {
   return {
-    slackMentionsEnabled: (): boolean =>
-      getFeatureFlagService().isEnabled(
-        CLIENT_FEATURE_FLAGS.canopyDesktopSlackOrchestratorRequests.key,
-      ),
+    channelEnabled: (channel: MessagingChannelId): boolean =>
+      getFeatureFlagService().isEnabled(MESSAGING_CHANNEL_FLAG_KEYS[channel]),
     signedInCredentials:
       async (): Promise<CanopyCloudCredentialContext | null> => {
         const snapshot = await loadCanopyCloudAccount();
@@ -1073,27 +1089,33 @@ function slackConnectDeps(service: RemoteControlService): SlackConnectDeps {
       await fetchRelayToken(deviceId, 'install');
     },
     postJson: async (path, body, options): Promise<unknown> => {
-      const { postCanopyCloudJson } = await import('./slack-connect');
+      const { postCanopyCloudJson } = await import('./this-computer-setup');
       return postCanopyCloudJson(path, body, options);
     },
     armExpectedPairing: (controllerDeviceId: string) =>
       service.armExpectedPairing(controllerDeviceId),
     hasHostedController: (): boolean => service.hasHostedController(),
-    enableSlackMentions: async (): Promise<void> => {
-      // Slack's old key and the per-channel map together (CAN-9004).
-      await saveMessagingChannelListening({
-        channel: 'slack',
-        listening: true,
-      });
+    enableChannelListening: async (
+      channel: MessagingChannelId,
+    ): Promise<void> => {
+      // The per-channel map, with Slack's old key for Slack (CAN-9004).
+      await saveMessagingChannelListening({ channel, listening: true });
       broadcastPreferencesChanged();
     },
     setAllowIncoming: (allow: true): Promise<RemoteControlState> =>
       service.setAllowIncoming(allow),
     waitUntilAcceptingRemoteControl: (timeoutMs, signal): Promise<boolean> =>
       service.waitUntilAcceptingRemoteControl(timeoutMs, signal),
-    openStrictCloudPage: openStrictAuthenticatedCloudPage,
     log: (message: string, context?: unknown): void =>
       logMainProcessInfo(message, context),
+  };
+}
+
+/** Connect Slack's wiring: the shared setup's, and the signed-in browser. */
+function slackConnectDeps(service: RemoteControlService): SlackConnectDeps {
+  return {
+    ...thisComputerSetupDeps(service),
+    openStrictCloudPage: openStrictAuthenticatedCloudPage,
   };
 }
 
@@ -1276,6 +1298,25 @@ export function registerRemoteControlIpc(
     async (): Promise<SlackConnectThisComputerResult> => {
       const { connectSlackThisComputer } = await import('./slack-connect');
       return connectSlackThisComputer(slackConnectDeps(service));
+    },
+  );
+  // Set this computer up for a messaging channel, as Connect Slack does,
+  // before the channel's own step. Loaded on first use.
+  registerIpcHandler(
+    IPC_CHANNELS.messagingPrepareThisComputer,
+    async (
+      _event,
+      channel: unknown,
+    ): Promise<MessagingThisComputerSetupResult> => {
+      if (!isMessagingChannelId(channel)) {
+        throw new Error('Expected a messaging channel.');
+      }
+      const { prepareThisComputerForChannel } =
+        await import('./this-computer-setup');
+      return prepareThisComputerForChannel(
+        channel,
+        thisComputerSetupDeps(service),
+      );
     },
   );
   registerIpcHandler(

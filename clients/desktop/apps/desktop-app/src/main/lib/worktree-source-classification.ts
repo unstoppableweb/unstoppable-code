@@ -78,7 +78,10 @@ export async function isGitUsable(): Promise<boolean> {
   }
 }
 
-const NOT_A_REPOSITORY = /^fatal: not a git repository/m;
+// git 2.56 reports a `.git` file that points nowhere as "gitfile does not
+// point to a valid repository"; earlier versions say "not a git repository".
+const NOT_A_REPOSITORY =
+  /^fatal: (?:not a git repository|gitfile does not point to a valid repository)/m;
 // `safe.directory` refusals also exit 128; they prove nothing about the source.
 const DUBIOUS_OWNERSHIP = /dubious ownership|safe\.directory/;
 

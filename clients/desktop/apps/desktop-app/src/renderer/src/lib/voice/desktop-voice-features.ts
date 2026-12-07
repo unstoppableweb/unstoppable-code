@@ -2,6 +2,7 @@ import type {
   ReadAloudSnapshot,
   ReadAloudTurnState,
   VoiceFeaturesClient,
+  VoiceModeClient,
   VoicePreferences,
 } from '@canopy/app-core/client';
 import {
@@ -60,8 +61,6 @@ export interface DesktopVoiceFeaturesDeps {
   readonly api: Pick<VoiceApi, 'readAloud' | 'voiceModel' | 'speechModel'>;
   /** Voice mode's calls (`voice-call:local`). */
   readonly voiceCall: VoiceCallApi;
-  /** This computer can run voice mode (not on Linux yet). */
-  readonly voiceModeAvailable: boolean;
   /** This computer's microphones; injected in tests. */
   listMicrophones?(): Promise<readonly MediaDeviceInfo[]>;
   /** The voice flag now, and its changes. */
@@ -262,7 +261,6 @@ export function createDesktopVoiceFeatures(
 
   return {
     enabled: () => deps.enabled(),
-    voiceModeAvailable: deps.voiceModeAvailable,
     subscribeEnabled: (listener) => deps.subscribeEnabled(listener),
     readAloud: {
       snapshot: () => snapshot,
@@ -361,5 +359,22 @@ export function createDesktopVoiceFeatures(
         });
       },
     },
+  };
+}
+
+/**
+ * Desktop's `client.voiceMode` (CAN-8620): the voice features' session,
+ * offered while the voice flag is on and this computer can run voice mode
+ * (`available`: not on Linux yet). Each composer still decides which of its
+ * chats offer it.
+ */
+export function createDesktopVoiceModeClient(
+  features: VoiceFeaturesClient,
+  available: boolean,
+): VoiceModeClient {
+  return {
+    ...features.voiceMode,
+    offers: (): boolean => available && features.enabled(),
+    subscribeOffers: (listener) => features.subscribeEnabled(listener),
   };
 }

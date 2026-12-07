@@ -42,6 +42,7 @@ import {
   type RemoteTerminalFrame,
   type RemoteTerminalRecordAttribution,
   type RemoteTerminalRecreate,
+  RemoteTerminalCallRefused,
   type RemoteTerminalTransport,
 } from '@canopy/core-runtime/node/terminal';
 import { terminalPersistenceStore } from './persistence';
@@ -497,6 +498,15 @@ async function client(): Promise<ElectronDaemonClient> {
   return (await session()).client;
 }
 
+/** The client, once open, for a call its caller may still send (CAN-9030). */
+async function sendable(
+  canSend?: () => boolean,
+): Promise<ElectronDaemonClient> {
+  const opened = await client();
+  if (canSend?.() === false) throw new RemoteTerminalCallRefused();
+  return opened;
+}
+
 /** Main's admission of its own windows to the daemon terminals it mirrors. */
 export const terminalWindowAdmission = createTerminalWindowAdmission({
   session,
@@ -596,13 +606,17 @@ const transport: RemoteTerminalTransport = {
       terminalWindowAdmission.revokeTerminal(params.terminalId);
     return session.instruction('worker.terminal.restore', params);
   },
-  write: async (params) =>
-    (await client()).instruction('worker.terminal.write', params),
-  resize: async (params) =>
-    (await client()).instruction('worker.terminal.resize', params),
-  kill: async (params) => {
-    terminalWindowAdmission.revokeTerminal(params.terminalId);
-    return (await client()).instruction('worker.terminal.kill', params);
+  write: async (params, canSend) =>
+    (await sendable(canSend)).instruction('worker.terminal.write', params),
+  resize: async (params, canSend) =>
+    (await sendable(canSend)).instruction('worker.terminal.resize', params),
+  kill: async (params, canSend) => {
+    // A local close's grant goes at once, even when the client can't open,
+    // as during lease recovery; a paired close's once it may still go.
+    if (!canSend) terminalWindowAdmission.revokeTerminal(params.terminalId);
+    const session = await sendable(canSend);
+    if (canSend) terminalWindowAdmission.revokeTerminal(params.terminalId);
+    return session.instruction('worker.terminal.kill', params);
   },
   release: async (params) => {
     terminalWindowAdmission.revokeTerminal(params.terminalId);

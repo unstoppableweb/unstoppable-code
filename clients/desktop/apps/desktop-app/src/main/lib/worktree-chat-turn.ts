@@ -40,8 +40,12 @@ import {
   retireDelegationDelivery,
 } from '../agents/delegation/lifecycle';
 import { resolveManagedDelegationMode } from '../agents/delegation/gate';
-import { logMainProcessError } from './main-process-logging';
+import {
+  logMainProcessError,
+  logMainProcessWarn,
+} from './main-process-logging';
 import { randomUUID } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import { basename } from 'node:path';
 import type { BrowserWindow } from 'electron';
 import { CHAT_LABEL, type WorkOwner } from '@canopy/protocol';
@@ -170,8 +174,10 @@ import {
 import {
   beginChatTurnRun,
   chatTurnOutcomeOf,
+  type ChatTurnLaunchInput,
   type ChatTurnRunHandle,
 } from '../agent-runs/turn-runs';
+import { chatTurnApprovalRevision } from '../agent-runs/turn-approval-revision';
 import { recordChatEventDropped } from './chat-event-drop-diagnostics';
 import {
   SessionEventCommitPipeline,
@@ -265,6 +271,10 @@ import { resolveOrgMemoryOwner } from '../memory/memory-owner';
 import { isOrganizationTeamsLapsed } from './org-billing-state';
 import { persistOrgMemoryUsedForChat } from './chat-tab-dispatch-utils';
 import { assertChatScopeAcceptsTurns } from './retired-chat-scope-guard';
+import {
+  commitGlobalInstructionsSnapshot,
+  globalInstructionsSnapshotSaveFailed,
+} from '../services/chat-instructions-snapshot';
 import { getChatStateService } from '../services/chat-state-service';
 import {
   normalizeProviderEventIngestResult,
@@ -2061,6 +2071,52 @@ export async function prepareWorktreeTurnSession<
   };
 }
 
+/**
+ * The surface a turn on this path belongs to (CAN-6995): cowork and legacy
+ * standalone chats run here too, and a hook's turn is its own surface.
+ */
+export function worktreeTurnLaunchSurface(
+  options: Pick<
+    DispatchWorktreeChatTurnOptions,
+    'projectId' | 'initiationSource'
+  >,
+): ChatTurnLaunchInput['surface'] {
+  // The legacy standalone sentinel also reads as a cowork workspace.
+  if (options.projectId === STANDALONE_CHAT_PROJECT_ID) return 'standalone';
+  if (isCoworkWorkspace(options.projectId)) return 'cowork';
+  return options.initiationSource === 'hook' ? 'hook' : 'worktree';
+}
+
+/**
+ * A launch's prompt: the person's message, or null when the provider is sent
+ * more than that (a hidden continuation or context, pending instructions,
+ * attachments or file references, or the voice and external-agent
+ * instructions that `submittedText` prepends), so the turn carries no launch.
+ * Memory and provider-switch seeds are composed after begin and stay
+ * host-side.
+ */
+export function worktreeTurnLaunchPrompt(
+  options: Pick<
+    DispatchWorktreeChatTurnOptions,
+    | 'text'
+    | 'hiddenDeferredContinuation'
+    | 'hiddenContext'
+    | 'pendingSystemInstructions'
+    | 'attachmentPaths'
+    | 'fileReferences'
+  >,
+  submittedText: string,
+): string | null {
+  return options.hiddenDeferredContinuation ||
+    options.hiddenContext !== undefined ||
+    (options.pendingSystemInstructions?.length ?? 0) > 0 ||
+    (options.attachmentPaths?.length ?? 0) > 0 ||
+    (options.fileReferences?.length ?? 0) > 0 ||
+    submittedText !== options.text
+    ? null
+    : options.text;
+}
+
 export async function dispatchWorktreeChatTurn<
   TBeforeResult extends boolean | void | ProviderEventIngestResult =
     | boolean
@@ -3454,6 +3510,15 @@ async function dispatchHeldWorktreeChatTurn<
       await eventCommit;
       await derivedCommits;
     };
+    // The turn's portable launch (CAN-6995), checked by the worker against
+    // the run it serves. Its revision is read before its approval, so a change
+    // from here to the turn's admission sends no launch. The session still
+    // reads its own approval after begin (CAN-4469, below); a difference
+    // between the two reads is logged by member name.
+    const launchApprovalRevision = chatTurnApprovalRevision(options);
+    const launchApproval = await resolveChatTurnApprovalAuthority(options, {
+      checkAdmission: false,
+    });
     // One worker execution per dispatched turn (CAN-4115). Begun before the
     // last preparation check, so a Stop meanwhile abandons it unaccepted.
     activeTurnRun = await beginChatTurnRun({
@@ -3469,12 +3534,38 @@ async function dispatchHeldWorktreeChatTurn<
       providerId: preparedSession.effectiveProviderType,
       model: preparedSession.selectedModel ?? null,
       initiationSource: options.initiationSource,
+      launch: {
+        surface: worktreeTurnLaunchSurface(options),
+        options: {
+          ...buildSessionOptions(),
+          approvalMode: launchApproval.approvalMode,
+          sessionApprovalRules: launchApproval.sessionApprovalRules,
+        },
+        approvalRevision: launchApprovalRevision,
+        prompt: worktreeTurnLaunchPrompt(options, visibleSubmittedText),
+      },
     });
     const turnRun = activeTurnRun;
     // The last read before the session exists: what the chat holds now, not
     // what the send carried when it was committed or queued (CAN-4469).
     const turnApprovalAuthority =
       await resolveChatTurnApprovalAuthority(options);
+    const approvalMembersMoved = [
+      ...(launchApproval.approvalMode === turnApprovalAuthority.approvalMode
+        ? []
+        : ['approvalMode']),
+      ...(isDeepStrictEqual(
+        launchApproval.sessionApprovalRules,
+        turnApprovalAuthority.sessionApprovalRules,
+      )
+        ? []
+        : ['sessionApprovalRules']),
+    ];
+    if (approvalMembersMoved.length > 0)
+      logMainProcessWarn('[worktree-chat-turn] launch approval differs', {
+        turnRunId: turnRun.turnRunId,
+        members: approvalMembersMoved,
+      });
     if (preparation.cancelled) return;
     // Until the provider accepts the prompt, the session reads as idle. Hold
     // it from before creation so a passive auth transition observed meanwhile
@@ -3650,18 +3741,35 @@ async function dispatchHeldWorktreeChatTurn<
       ) ?? sessionConfiguration.globalInstructionsBlock;
     if (
       options.globalInstructionsSnapshot !==
-      authoritativeGlobalInstructionsSnapshot
+        authoritativeGlobalInstructionsSnapshot ||
+      globalInstructionsSnapshotSaveFailed(options)
     ) {
-      sendWorktreeChatEvent(
-        options.getWindow,
-        options.projectId,
-        options.worktreeId,
-        options.chatId,
+      const current = await commitGlobalInstructionsSnapshot(
+        getChatStateService(),
+        options,
         {
-          type: GLOBAL_INSTRUCTIONS_SNAPSHOT_EVENT_TYPE,
-          globalInstructionsSnapshot: authoritativeGlobalInstructionsSnapshot,
+          sdkSessionId: options.sdkSessionId,
+          providerType: options.providerType,
         },
+        authoritativeGlobalInstructionsSnapshot,
+        () =>
+          getSessionGlobalInstructionsSnapshot(
+            options.projectId,
+            options.worktreeId,
+            options.chatId,
+          ),
       );
+      if (current)
+        sendWorktreeChatEvent(
+          options.getWindow,
+          options.projectId,
+          options.worktreeId,
+          options.chatId,
+          {
+            type: GLOBAL_INSTRUCTIONS_SNAPSHOT_EVENT_TYPE,
+            globalInstructionsSnapshot: authoritativeGlobalInstructionsSnapshot,
+          },
+        );
     }
 
     deferredToolsReloadCoordinator.registerResumeHandler(

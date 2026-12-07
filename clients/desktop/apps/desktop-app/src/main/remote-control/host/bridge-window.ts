@@ -53,6 +53,8 @@ interface BridgeRecord {
   oneWindow: boolean;
   /** Whether its controller reads `refusedSend` (CAN-8169). */
   readsSendRefusal: boolean;
+  /** Whether its controller is a full-control desktop (CAN-9188). */
+  fullControl: boolean;
   onReady: () => void;
   onResult: (message: unknown) => void;
 }
@@ -133,6 +135,17 @@ export function remoteBridgeIsOneWindow(sender: { id: number }): boolean {
 }
 
 /**
+ * Whether a call comes from a full-control desktop controller's bridge: a
+ * desktop paired outside one-window mode, which drives every tunneled channel
+ * and writes a chat's pending system instructions itself (CAN-9188,
+ * CAN-9213). False for one-window, mobile, browser and hosted controllers,
+ * any unknown one and this computer's own windows.
+ */
+export function remoteBridgeIsFullControl(sender: { id: number }): boolean {
+  return bridgesByWebContentsId.get(sender.id)?.fullControl === true;
+}
+
+/**
  * Whether a bridge's controller reads `refusedSend` in a send's result and
  * hands the draft back (CAN-8169). A controller that doesn't would take the
  * refusal for an accepted send, so it is told by a failed call instead.
@@ -178,6 +191,8 @@ export async function createBridgeWindow(options: {
   readsSendRefusal: boolean;
   /** The owning session's edit hold owner, shared by its windows (CAN-8548). */
   holdOwner: string;
+  /** Whether the owning session's controller is a full-control desktop. */
+  fullControl?: boolean;
 }): Promise<HostBridge> {
   installIpcListeners();
   const window = new BrowserWindow({
@@ -233,6 +248,7 @@ export async function createBridgeWindow(options: {
     isAuthorized: options.isAuthorized,
     oneWindow: options.oneWindow,
     readsSendRefusal: options.readsSendRefusal,
+    fullControl: options.fullControl === true,
     onReady: () => markReady(),
     onResult: (message) => {
       if (!isRecord(message) || typeof message.id !== 'number') return;
@@ -251,6 +267,9 @@ export async function createBridgeWindow(options: {
             : 'Remote call failed.',
           isAppErrorCode(message.appErrorCode)
             ? message.appErrorCode
+            : undefined,
+          typeof message.appErrorReferenceId === 'string'
+            ? message.appErrorReferenceId
             : undefined,
         );
         const operationFailure = readRemoteOperationFailure(message);

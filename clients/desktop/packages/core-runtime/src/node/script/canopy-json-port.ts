@@ -6,6 +6,7 @@
  * readCanopyJson: no file is missing, and a file that fails validation is
  * invalid as a whole.
  */
+import type { HookAction } from '../workspace/workspace-config-types';
 import type { ScriptSourceMap } from './definitions';
 
 export interface CanopyJsonRepoEntryView {
@@ -13,10 +14,14 @@ export interface CanopyJsonRepoEntryView {
   /** The repository's remote, which a source overlay records (CAN-8809). */
   readonly url?: string;
   readonly scripts?: ScriptSourceMap;
+  /** The repository's manifest hooks, a hook source layer (CAN-9076). */
+  readonly hooks?: Readonly<Record<string, HookAction[] | null>>;
 }
 
 export interface CanopyJsonScriptsView {
   readonly scripts?: ScriptSourceMap;
+  /** Source-controlled hooks, a hook source layer (CAN-9076). */
+  readonly hooks?: Readonly<Record<string, HookAction[]>>;
   readonly repos?: readonly CanopyJsonRepoEntryView[];
 }
 

@@ -123,6 +123,12 @@ export function startRenderer(
     initializeChatEnrichmentModes(),
     initializeMarkdownMathPreference(),
   ]).then(() => {
+    if (__CANOPY_E2E__) {
+      if (isMainSurface)
+        window.__CANOPY_REACT_WORK__?.markStartup(
+          'rendererPreferencesReadyAtMs',
+        );
+    }
     const root = createRoot(rootElement);
     import.meta.hot?.dispose(() => root.unmount());
     root.render(

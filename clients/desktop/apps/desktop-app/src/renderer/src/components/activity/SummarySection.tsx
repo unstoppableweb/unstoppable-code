@@ -11,7 +11,10 @@ import { useActivityStore } from '@/stores/activityStore';
 import { useChatStore } from '@/stores/chatStore';
 import { formatRelativeTime } from '@/lib/format';
 import { PairedActivityUpdateNotice } from './PairedActivityUpdateNotice';
-import { usePairedActivityReads } from './usePairedActivityReads';
+import {
+  usePairedActivityReads,
+  usePairedSummaryRefresh,
+} from './usePairedActivityReads';
 
 /**
  * Reads a paired task's summary from its computer once that computer serves
@@ -52,12 +55,15 @@ export function useSummaryHeaderChrome(scope?: {
   );
   // An older paired computer serves no summary yet (CAN-7777).
   const reads = usePairedActivityReads(selectedWorktree?.projectId ?? '');
+  const refreshable = usePairedSummaryRefresh(
+    selectedWorktree?.projectId ?? '',
+  );
   if (reads === 'update')
     return { subtitle: 'Update needed', collapsedIconColor: 'muted' };
   return {
-    // A paired task shows no busy Refresh, so its header says it's generating.
+    // A task with no busy Refresh here says in its header it's generating.
     subtitle:
-      generating && reads !== 'local'
+      generating && !refreshable
         ? 'Generating…'
         : summary
           ? `Updated ${formatRelativeTime(summary.generatedAt)}`
@@ -87,8 +93,12 @@ export function SummarySection({
   const storedWorktree = useChatStore((state) => state.selectedWorktree);
   const selectedWorktree =
     projectId && worktreeId ? { projectId, worktreeId } : storedWorktree;
-  // A paired task's summary is read-only here (CAN-8903), read by its card too.
+  // A paired task's summary is read by its card too; its Refresh runs on its
+  // computer, where that computer announces it (CAN-8903).
   const reads = usePairedActivityReads(selectedWorktree?.projectId ?? '');
+  const refreshable = usePairedSummaryRefresh(
+    selectedWorktree?.projectId ?? '',
+  );
   usePairedSummaryLoad(
     selectedWorktree?.projectId ?? '',
     selectedWorktree?.worktreeId ?? '',
@@ -110,7 +120,9 @@ export function SummarySection({
     summaryKey ? state.summaryGenerating[summaryKey] === true : false,
   );
   const headerChrome = useSummaryHeaderChrome(selectedWorktree ?? undefined);
-  const refreshEnabled = worktreeSummaryEnabled && reads === 'local';
+  // This computer's summary setting governs its own tasks only.
+  const refreshEnabled =
+    refreshable && (reads !== 'local' || worktreeSummaryEnabled);
   if (!selectedWorktree) {
     return (
       <div data-testid={sectionTestId} className={sectionClassName}>
@@ -132,10 +144,10 @@ export function SummarySection({
   };
 
   const headerAction =
-    reads === 'local' && (worktreeSummaryEnabled || generating) ? (
+    refreshable && (refreshEnabled || generating) ? (
       <RefreshButton
         onClick={handleRefresh}
-        disabled={!worktreeSummaryEnabled}
+        disabled={!refreshEnabled}
         busy={generating}
         ariaLabel={generating ? 'Refreshing summary' : 'Refresh summary'}
       />

@@ -16,6 +16,8 @@
     { "path": "../../packages/core-runtime" },
     { "path": "../../packages/desktop-shared" },
     { "path": "../../packages/core-platform" },
+    { "path": "../../packages/execution-engine" },
+    { "path": "../../packages/plugin-interop" },
     { "path": "../../packages/code-graph" },
     { "path": "../../packages/core-transport" }
   ]

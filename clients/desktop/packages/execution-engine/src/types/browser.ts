@@ -36,6 +36,17 @@ import type {
   BrowserSavePdfRequest,
   BrowserTransferStatus,
 } from '@canopy/protocol/browser';
+import type {
+  BrowserHandoffHydration,
+  BrowserJavaScriptDialogType,
+  BrowserHandoffEvent,
+} from '@canopy/agent-transcript/chat-state/browser';
+export type {
+  BrowserHandoff,
+  BrowserHandoffHydration,
+  BrowserJavaScriptDialogType,
+  BrowserHandoffEvent,
+} from '@canopy/agent-transcript/chat-state/browser';
 export * from '@canopy/protocol/browser';
 export type {
   BrowserProfileBinding,
@@ -341,22 +352,6 @@ export interface BrowserGetNetworkRequest {
   limit?: number;
 }
 
-export interface BrowserHandoff {
-  handoffId: string;
-  projectId: string;
-  worktreeId: string;
-  browserId: string;
-  runtimeGeneration?: number;
-  origin: { projectId: string; worktreeId: string; chatTabId: string };
-  requestedAt: number;
-}
-
-export interface BrowserHandoffHydration {
-  /** Monotonic process-local revision; an older hydration must not override live events. */
-  revision: number;
-  handoff: BrowserHandoff | null;
-}
-
 export type LoadWorktreeBrowserStateResponse = BrowserHandoffHydrationEnvelope &
   (
     | {
@@ -527,16 +522,6 @@ export interface BrowserScreenshotResponse {
   attachmentPath?: string;
   dataUrl?: string;
 }
-
-// ---------------------------------------------------------------------------
-// JavaScript dialog types
-// ---------------------------------------------------------------------------
-
-export type BrowserJavaScriptDialogType =
-  | 'alert'
-  | 'confirm'
-  | 'prompt'
-  | 'beforeunload';
 
 /**
  * Ephemeral JavaScript dialog currently blocking an embedded page. Dialogs
@@ -1127,23 +1112,6 @@ export interface DefaultBrowserRegistrationStatus {
   platform: 'darwin' | 'win32' | 'linux';
   failure?: DefaultBrowserRegistrationFailure;
 }
-
-export type BrowserHandoffEvent = (
-  | {
-      type: 'handoff-requested';
-      browserId: string;
-      handoff: BrowserHandoff;
-      revision: number;
-    }
-  | {
-      type: 'handoff-released';
-      browserId: string;
-      handoffId: string;
-      projectId: string;
-      worktreeId: string;
-      revision: number;
-    }
-) & { runtimeGeneration?: number };
 
 /** Server push contract; the frontend handoff step adopts this union. */
 export type BrowserServiceEvent = BrowserEvent | BrowserHandoffEvent;

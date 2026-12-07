@@ -721,6 +721,75 @@ export function aggregateSampleMetrics(result, sampleMetrics) {
 }
 
 /**
+ * Splits click-driven task windows on the renderer clock into `pre_press`
+ * (start to first `pointerdown`) and `post_press` (press to end) for marked
+ * `ok` tasks. Kept off `metrics` so verdicts never read it.
+ */
+function applyTaskPressSplit(scenario) {
+  delete scenario.taskPressSplit;
+  const renderer = scenario.monitoring?.raw?.renderer;
+  if (!Array.isArray(renderer?.inputEvents)) return;
+  if (
+    Number.isFinite(renderer.inputEventsDropped) &&
+    renderer.inputEventsDropped > 0
+  )
+    return;
+  const pointerDowns = renderer.inputEvents
+    .filter((e) => e?.type === 'pointerdown' && Number.isFinite(e.eventAtMs))
+    .map((e) => e.eventAtMs)
+    .sort((left, right) => left - right);
+  if (pointerDowns.length === 0) return;
+  const byKind = new Map();
+  for (const task of scenario.tasks ?? []) {
+    const start = task.rendererStart?.atMs;
+    const end = task.rendererEnd?.atMs;
+    if (
+      task.status !== 'ok' ||
+      !Number.isFinite(start) ||
+      !Number.isFinite(end) ||
+      end < start
+    )
+      continue;
+    const origins = [
+      renderer.timeOrigin,
+      task.rendererStart?.timeOrigin,
+      task.rendererEnd?.timeOrigin,
+    ].filter(Number.isFinite);
+    if (new Set(origins).size > 1) continue;
+    if (!byKind.has(task.kind)) {
+      byKind.set(task.kind, { pre: [], post: [], zero: 0, multiple: 0 });
+    }
+    const bucket = byKind.get(task.kind);
+    const presses = pointerDowns.filter((at) => at >= start && at <= end);
+    if (presses.length === 0) bucket.zero += 1;
+    else {
+      bucket.pre.push(presses[0] - start);
+      bucket.post.push(end - presses[0]);
+      if (presses.length > 1) bucket.multiple += 1;
+    }
+  }
+  const split = {};
+  for (const [kind, bucket] of byKind) {
+    if (bucket.pre.length === 0) continue;
+    const [pre_press, post_press] = [bucket.pre, bucket.post].map((values) => {
+      const { p50, p95, max } = summarize(values);
+      return {
+        p50_ms: roundMetric(p50),
+        p95_ms: roundMetric(p95),
+        max_ms: roundMetric(max),
+      };
+    });
+    split[kind] = {
+      pre_press,
+      post_press,
+      zero_press_windows: bucket.zero,
+      multiple_press_windows: bucket.multiple,
+    };
+  }
+  if (Object.keys(split).length > 0) scenario.taskPressSplit = split;
+}
+
+/**
  * Builds the flat metric map. A repeated run (`--repeat`) tags each scenario
  * record with its `sample` index and aggregates per-sample metrics; a
  * single-sample run keeps the original shape.
@@ -731,6 +800,7 @@ export function finalizeResult(result) {
   const sampleMetrics = [];
   for (const scenario of result.scenarios) {
     applyScalingRatios(scenario);
+    applyTaskPressSplit(scenario);
     const scenarioMetrics = buildScenarioMetrics(scenario);
     if (repeated) {
       const index = scenario.sample ?? 0;

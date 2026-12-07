@@ -69,7 +69,7 @@ import {
  * only its project (CAN-8379), and `changes`, whose reads name a path and
  * are held to their fields (CAN-7777). The `createChat`, `send`,
  * `answerApprovals`, `answerQuestions`, `settings`, `readState`, `modes`,
- * `queue`, `queueEdit` and `planResolution` capabilities change things, and every call in them
+ * `queue`, `queueEdit`, `queueRunNow`, `planResolution` and `summaryRefresh` capabilities change things, and every call in them
  * carries only the fields of its allowlist
  * (`ONE_WINDOW_REQUEST_FIELDS`, `ONE_WINDOW_CHAT_COMMAND_FIELDS`; CAN-7854,
  * CAN-7865, CAN-7866, CAN-8142, CAN-8532); a call that changes anything and has no allowlist is
@@ -238,8 +238,8 @@ export const ONE_WINDOW_CAPABILITY_CHANNELS = {
    * id that computer's own queue gave it. Each commits only while the
    * session's pairing holds (CAN-7877, CAN-7947), and a call that isn't
    * applied, such as one naming a row that's gone, is refused. Editing a
-   * row and its hold are `queueEdit`, Run now (chat:queue-force) comes as
-   * its own capability (CAN-8586), and a delivery row's actions are
+   * row and its hold are `queueEdit` (CAN-8586), Run now is `queueRunNow`
+   * (CAN-9145), and a delivery row's actions are
    * `deliveryActions` (CAN-8457): this one never grows.
    */
   queue: ['chat:command', 'chat:queue-cancel'],
@@ -265,6 +265,14 @@ export const ONE_WINDOW_CAPABILITY_CHANNELS = {
    * capability.
    */
   queueEdit: ['chat:command'],
+  /**
+   * Run a chat's queued message on that computer now (CAN-9145): send it at
+   * once, interrupting the running turn (chat.force_queued_message), by that
+   * computer's own entry id and the revision the controller saw. It never
+   * releases a hold: that computer refuses a row someone is editing, with
+   * its reason (CAN-7947).
+   */
+  queueRunNow: ['chat:command'],
   /**
    * A delivery row's edit session (CAN-8815): the same delivery actions
    * carrying the `editToken` this computer minted at Edit, so that computer
@@ -323,9 +331,10 @@ export const ONE_WINDOW_CAPABILITY_CHANNELS = {
    * summary, its tracked plans and its chats' live background tasks, with
    * their pushes, read only. Each read names exactly the task's own ids
    * (`oneWindowActivityReadAllowed`); its pushes are received, never
-   * called. Refreshing a summary (a model run there), stopping a process,
-   * reading its output and every plan write stay off (CAN-8580), and so
-   * does a plan's own read, which gets its own capability (CAN-8751).
+   * called. Refreshing a summary is a write with its own capability
+   * (`summaryRefresh`, CAN-8903). Stopping a process, reading its output and
+   * every plan write stay off (CAN-8580), and so does a plan's own read,
+   * which gets its own capability (CAN-8751).
    */
   activityReads: [
     'worktree-summary:load',
@@ -364,6 +373,60 @@ export const ONE_WINDOW_CAPABILITY_CHANNELS = {
     'github:request-fast-refresh',
     'github:request-known-pr-fast-refresh',
     'github:pr-status-event',
+  ],
+  /**
+   * A task's own shells on that computer (CAN-7779): open one, type, resize,
+   * end, list and pull its output by offset, each held to its reviewed
+   * fields and the task's own ids (`oneWindowTerminalAllowed`). Never a
+   * command, a path, another task's or a Claude terminal; the host checks
+   * again. The classic terminal channels, every terminal push and scripts
+   * stay off.
+   */
+  terminal: [
+    'terminal:task-spawn',
+    'terminal:task-write',
+    'terminal:task-resize',
+    'terminal:task-kill',
+    'terminal:task-list',
+    'terminal:task-read-output',
+  ],
+  /**
+   * A chat's workflow run, read only (CAN-8572): what its workflow card shows.
+   * Each read names ids only, that computer's own task, chat and `wf_` run
+   * (`oneWindowWorkflowRunReadAllowed`); the host finds the run in that
+   * chat's own launch receipt, so no path crosses. The path-based
+   * `activity:read-workflow-run` and a run agent's transcript stay off.
+   */
+  workflowRuns: ['activity:read-chat-workflow-run'],
+  /**
+   * A chat's workflow agent's transcript, read only (CAN-9219): what the
+   * card's agent row opens. Each read names ids only, as `workflowRuns`
+   * does, plus a safe agent id (`oneWindowWorkflowAgentTranscriptAllowed`);
+   * the host opens the agent's file only inside the run its chat's receipt
+   * names. Its own capability, so a host announcing only `workflowRuns`
+   * leaves the row inert.
+   */
+  workflowAgentTranscripts: ['activity:read-chat-workflow-agent-transcript'],
+  /**
+   * A task's Summary Refresh (CAN-8903): that computer regenerates the
+   * task's summary, a model run there on its own credits, as its own
+   * Refresh does, and the summary push under `activityReads` brings it back.
+   * A write: the call names exactly the task's own ids
+   * (`ONE_WINDOW_REQUEST_FIELDS`), and the host starts the run only while
+   * the pairing holds, checked as the call arrives and again as the run is
+   * scheduled.
+   */
+  summaryRefresh: ['worktree-summary:refresh'],
+  /**
+   * A delegated agent's transcript, read only (CAN-9185): what its card in a
+   * paired chat shows, as the local card reads it. A stream run's pages and a
+   * logged run's snapshot, each naming only that computer's own task, chat
+   * and delegation ids (`oneWindowDelegationReadAllowed`). An archived or
+   * standalone chat's never cross, and nothing is stopped or sent.
+   */
+  delegationReads: [
+    'managed-delegation:transcript-page',
+    'managed-delegation:transcript',
   ],
 } as const satisfies Readonly<Record<string, readonly string[]>>;
 
@@ -457,6 +520,7 @@ function isPlanResolutionPatch(patch: unknown): boolean {
 }
 
 const ONE_WINDOW_PLAN_WRITE_CHANNEL = 'tracked-plans:update';
+const ONE_WINDOW_SUMMARY_REFRESH_CHANNEL = 'worktree-summary:refresh';
 
 /** A source the shared approval serves; OpenCode approves by its own send. */
 function isApprovablePlanSource(value: unknown): boolean {
@@ -583,6 +647,8 @@ const ONE_WINDOW_REQUEST_VALUES: ReadonlyMap<
   // A queued message's cancel (CAN-8532), named by the entry id that
   // computer gave it.
   ['chat:queue-cancel', ONE_WINDOW_QUEUE_ENTRY],
+  // A task's Summary Refresh (CAN-8903), named by the task's own ids.
+  [ONE_WINDOW_SUMMARY_REFRESH_CHANNEL, { projectId: 'id', worktreeId: 'id' }],
 ]);
 
 /**
@@ -630,6 +696,7 @@ const ONE_WINDOW_REQUEST_CAPABILITY: Readonly<
   'chat:model-change': 'settings',
   'chat:queue-cancel': 'queue',
   [ONE_WINDOW_PLAN_WRITE_CHANNEL]: 'planReview',
+  [ONE_WINDOW_SUMMARY_REFRESH_CHANNEL]: 'summaryRefresh',
 };
 
 function fieldValueAllowed(kind: OneWindowFieldValue, value: unknown): boolean {
@@ -683,7 +750,8 @@ export const ONE_WINDOW_APPROVAL_DECISION_FIELDS: ReadonlySet<string> = new Set(
  *   archive, plan review);
  * - a queued message's Run now (`chat.force_queued_message`), cancel and
  *   edit as commands: under `queue` cancel is `chat:queue-cancel` with its
- *   reviewed fields (CAN-8532); Run now and edit wait for CAN-8586;
+ *   reviewed fields (CAN-8532); edit is `queueEdit` (CAN-8586) and Run now
+ *   `queueRunNow` (CAN-9145);
  * - a delivery row's re-queue, cancel or dismissal (under `deliveryActions`
  *   only Resend and the editor's actions are, CAN-8532);
  *
@@ -749,6 +817,11 @@ export const ONE_WINDOW_CHAT_COMMAND_FIELDS: ReadonlyMap<
   [
     'chat.set_queued_message_edit_lock',
     new Set(['type', 'chatId', 'queuedMessageId', 'locked', 'acquisitionId']),
+  ],
+  // A queued message's Run now, at the revision seen (CAN-9145).
+  [
+    'chat.force_queued_message',
+    new Set(['type', 'chatId', 'queuedMessageId', 'queuedMessageRevision']),
   ],
   // A delivery row, by its id and the revision seen (CAN-8532).
   [
@@ -829,6 +902,7 @@ export const ONE_WINDOW_CHAT_COMMAND_CAPABILITY: Readonly<
   'chat.input_delivery_action': 'deliveryActions',
   'chat.edit_queued_message': 'queueEdit',
   'chat.set_queued_message_edit_lock': 'queueEdit',
+  'chat.force_queued_message': 'queueRunNow',
 };
 
 /** The command types of {@link ONE_WINDOW_CHAT_COMMAND_FIELDS}, sorted. */
@@ -1002,6 +1076,14 @@ function oneWindowCommandValuesAllowed(
         isHostedId(command.queuedMessageId) &&
         typeof command.locked === 'boolean' &&
         optionalId(command.acquisitionId)
+      );
+    case 'chat.force_queued_message':
+      return (
+        isHostedId(command.chatId) &&
+        isHostedId(command.queuedMessageId) &&
+        (command.queuedMessageRevision === undefined ||
+          (isRevision(command.queuedMessageRevision) &&
+            Number(command.queuedMessageRevision) >= 1))
       );
     default:
       return false;
@@ -1471,6 +1553,192 @@ function oneWindowChangesReadAllowed(
   }
 }
 
+/** The `terminal` calls, each held to its own fields (CAN-7779). */
+const ONE_WINDOW_TERMINAL_CHANNELS: ReadonlySet<string> = new Set(
+  ONE_WINDOW_CAPABILITY_CHANNELS.terminal,
+);
+/** A terminal's size, as `worker.terminal.create` and `resize` bound it. */
+const isTerminalSize = (value: unknown): boolean =>
+  typeof value === 'number' &&
+  Number.isInteger(value) &&
+  value >= 1 &&
+  value <= 1000;
+const TERMINAL_PROFILES: ReadonlySet<unknown> = new Set([
+  'default',
+  'zsh',
+  'bash',
+  'cmd',
+  'powershell',
+  'git-bash',
+]);
+/** A terminal's id as the host mints it: a plain token, never a path. */
+const ONE_WINDOW_TERMINAL_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
+/** The most a terminal write carries: 64 KiB, so at most 64 Ki code units. */
+const ONE_WINDOW_MAX_TERMINAL_WRITE = 64 * 1024;
+
+/**
+ * One `terminal` call with only its reviewed fields and values (CAN-7779):
+ * a task's own ids, and never a command or a path.
+ */
+function oneWindowTerminalAllowed(
+  channel: string,
+  args: readonly unknown[],
+): boolean {
+  const request = args[0];
+  if (args.length !== 1 || !isRecord(request) || !isOwnWorktree(request))
+    return false;
+  const has = (fields: readonly string[]): boolean =>
+    onlyFields(request, new Set(['projectId', 'worktreeId', ...fields])) &&
+    (!fields.includes('terminalId') ||
+      (typeof request.terminalId === 'string' &&
+        ONE_WINDOW_TERMINAL_ID.test(request.terminalId)));
+  switch (channel) {
+    case 'terminal:task-spawn':
+      return (
+        has([
+          'selectedRepoId',
+          'relativeCwd',
+          'terminalProfileId',
+          'cols',
+          'rows',
+        ]) &&
+        isOptional(request.selectedRepoId, isOwnId) &&
+        isOptional(request.relativeCwd, isRepoRelativePath) &&
+        isOptional(request.terminalProfileId, (profile) =>
+          TERMINAL_PROFILES.has(profile),
+        ) &&
+        isTerminalSize(request.cols) &&
+        isTerminalSize(request.rows)
+      );
+    case 'terminal:task-write':
+      return (
+        has(['terminalId', 'data', 'idempotencyKey']) &&
+        typeof request.data === 'string' &&
+        request.data.length <= ONE_WINDOW_MAX_TERMINAL_WRITE &&
+        isOptional(request.idempotencyKey, isOwnId)
+      );
+    case 'terminal:task-resize':
+      return (
+        has(['terminalId', 'cols', 'rows']) &&
+        isTerminalSize(request.cols) &&
+        isTerminalSize(request.rows)
+      );
+    case 'terminal:task-kill':
+      return has(['terminalId']);
+    case 'terminal:task-list':
+      return has([]);
+    case 'terminal:task-read-output':
+      return (
+        has(['terminalId', 'fromSeq']) &&
+        typeof request.fromSeq === 'number' &&
+        Number.isSafeInteger(request.fromSeq) &&
+        request.fromSeq >= 0
+      );
+    default:
+      return false;
+  }
+}
+
+const ONE_WINDOW_WORKFLOW_RUN_CHANNEL = 'activity:read-chat-workflow-run';
+const ONE_WINDOW_WORKFLOW_RUN_FIELDS: ReadonlySet<string> = new Set([
+  'projectId',
+  'worktreeId',
+  'chatId',
+  'runId',
+]);
+
+/** One chat workflow run read: a task's own ids, its chat's and a `wf_` run id. */
+function oneWindowWorkflowRunReadAllowed(args: readonly unknown[]): boolean {
+  const request = args[0];
+  return (
+    args.length === 1 &&
+    isRecord(request) &&
+    onlyFields(request, ONE_WINDOW_WORKFLOW_RUN_FIELDS) &&
+    isOwnWorktree(request) &&
+    isOwnId(request.chatId) &&
+    typeof request.runId === 'string' &&
+    /^wf_[A-Za-z0-9_-]{1,128}$/.test(request.runId)
+  );
+}
+
+const ONE_WINDOW_WORKFLOW_AGENT_CHANNEL =
+  'activity:read-chat-workflow-agent-transcript';
+const ONE_WINDOW_WORKFLOW_AGENT_FIELDS: ReadonlySet<string> = new Set([
+  ...ONE_WINDOW_WORKFLOW_RUN_FIELDS,
+  'agentId',
+]);
+
+/** One chat workflow agent's transcript: a run read's ids and a safe agent id. */
+function oneWindowWorkflowAgentTranscriptAllowed(
+  args: readonly unknown[],
+): boolean {
+  const request = args[0];
+  if (args.length !== 1 || !isRecord(request)) return false;
+  const { agentId, ...run } = request;
+  return (
+    onlyFields(request, ONE_WINDOW_WORKFLOW_AGENT_FIELDS) &&
+    typeof agentId === 'string' &&
+    /^[A-Za-z0-9_-]{1,128}$/.test(agentId) &&
+    oneWindowWorkflowRunReadAllowed([run])
+  );
+}
+
+const ONE_WINDOW_DELEGATION_PAGE_CHANNEL = 'managed-delegation:transcript-page';
+const ONE_WINDOW_DELEGATION_READ_CHANNELS: ReadonlySet<string> = new Set(
+  ONE_WINDOW_CAPABILITY_CHANNELS.delegationReads,
+);
+const ONE_WINDOW_DELEGATION_READ_FIELDS: ReadonlySet<string> = new Set([
+  'projectId',
+  'worktreeId',
+  'chatId',
+  'delegationId',
+  'runGeneration',
+]);
+const ONE_WINDOW_DELEGATION_PAGE_FIELDS: ReadonlySet<string> = new Set([
+  ...ONE_WINDOW_DELEGATION_READ_FIELDS,
+  'beforeSequence',
+  'limit',
+  'sinceRevision',
+]);
+/** The most items one paired page asks for: the host's own default page. */
+const ONE_WINDOW_DELEGATION_PAGE_LIMIT = 100;
+
+function isPositiveCount(value: unknown): boolean {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 1;
+}
+
+/**
+ * One delegated agent's transcript read (CAN-9185): that computer's own
+ * task, chat and delegation ids, its run, and for a page only its bounds.
+ */
+function oneWindowDelegationReadAllowed(
+  channel: string,
+  args: readonly unknown[],
+): boolean {
+  const request = args[0];
+  if (args.length !== 1 || !isRecord(request)) return false;
+  const page = channel === ONE_WINDOW_DELEGATION_PAGE_CHANNEL;
+  const { runGeneration, limit, beforeSequence, sinceRevision } = request;
+  return (
+    onlyFields(
+      request,
+      page
+        ? ONE_WINDOW_DELEGATION_PAGE_FIELDS
+        : ONE_WINDOW_DELEGATION_READ_FIELDS,
+    ) &&
+    isOwnWorktree(request) &&
+    isOwnId(request.chatId) &&
+    isOwnId(request.delegationId) &&
+    // A page may name no run (its latest); the snapshot names its run.
+    ((page && runGeneration === undefined) || isPositiveCount(runGeneration)) &&
+    (limit === undefined ||
+      (isPositiveCount(limit) &&
+        Number(limit) <= ONE_WINDOW_DELEGATION_PAGE_LIMIT)) &&
+    (beforeSequence === undefined || isRevision(beforeSequence)) &&
+    (sinceRevision === undefined || isRevision(sinceRevision))
+  );
+}
+
 /** The model catalog, read without the options that start discovery. */
 function oneWindowModelRegistryReadAllowed(args: readonly unknown[]): boolean {
   if (args.length === 0) return true;
@@ -1523,12 +1791,38 @@ export function oneWindowInvocationAllowed(
     );
   }
   if (ONE_WINDOW_READ_CHANNELS.has(channel)) return true;
+  // A task's own shells, where announced (CAN-7779).
+  if (ONE_WINDOW_TERMINAL_CHANNELS.has(channel))
+    return (
+      (capabilities === undefined || capabilities.has('terminal')) &&
+      oneWindowTerminalAllowed(channel, args)
+    );
   // A task's changes name a path, so each read is held to its fields, and
   // only where the host announced them (CAN-7777).
   if (ONE_WINDOW_CHANGES_CHANNELS.has(channel))
     return (
       (capabilities === undefined || capabilities.has('changes')) &&
       oneWindowChangesReadAllowed(channel, args)
+    );
+  // A chat's workflow run read names ids only, where the host announced it
+  // (CAN-8572).
+  if (channel === ONE_WINDOW_WORKFLOW_RUN_CHANNEL)
+    return (
+      (capabilities === undefined || capabilities.has('workflowRuns')) &&
+      oneWindowWorkflowRunReadAllowed(args)
+    );
+  if (channel === ONE_WINDOW_WORKFLOW_AGENT_CHANNEL)
+    return (
+      (capabilities === undefined ||
+        capabilities.has('workflowAgentTranscripts')) &&
+      oneWindowWorkflowAgentTranscriptAllowed(args)
+    );
+  // A delegated agent's transcript names ids only, where the host announced
+  // it (CAN-9185).
+  if (ONE_WINDOW_DELEGATION_READ_CHANNELS.has(channel))
+    return (
+      (capabilities === undefined || capabilities.has('delegationReads')) &&
+      oneWindowDelegationReadAllowed(channel, args)
     );
   if (channel === ONE_WINDOW_CHAT_COMMAND_CHANNEL)
     return oneWindowChatCommandAllowed(args, capabilities);
@@ -1560,6 +1854,9 @@ export function oneWindowInvocationAllowed(
     return oneWindowApprovalResponseAllowed(request);
   if (channel === ONE_WINDOW_PLAN_WRITE_CHANNEL)
     return matchesShape(request, PLAN_APPROVAL_WRITE);
+  // That computer's own task: never a synthetic workspace (CAN-8903).
+  if (channel === ONE_WINDOW_SUMMARY_REFRESH_CHANNEL && !isOwnWorktree(request))
+    return false;
   const values = ONE_WINDOW_REQUEST_VALUES.get(channel);
   return (
     values !== undefined &&

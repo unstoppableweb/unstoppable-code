@@ -65,7 +65,7 @@ import {
   resolveTabDefaults,
 } from '../defaults';
 import { setRendererLastResolvedLane } from '@/stores/billingLaneRuntime';
-import { resolveTabUsageForModel } from '@/lib/chatUsageNormalization';
+import { resolveTabUsageForModel } from '@canopy/desktop-shared/lib/chat-usage-normalization';
 import { getPersistedClaudeChatInterfaceMode } from '@/lib/claude-tui-chats';
 import { isClaudeTerminalEligibleChatTab } from '@/lib/chat-provider';
 import { type ChatTab, type WorktreeChatState } from '../types';

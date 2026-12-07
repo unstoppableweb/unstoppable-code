@@ -517,6 +517,19 @@ export interface CanopyCapabilities {
    * renders no speaker button.
    */
   readonly voiceFeatures?: boolean;
+  /**
+   * Voice mode in the chat composers through `client.voiceMode` (CAN-8468,
+   * CAN-8620). Optional and default-deny: the desktop runs it itself; web
+   * Remote Control places a voice call to a paired computer that announces
+   * voice calls. Unset renders no voice mode button.
+   */
+  readonly voiceMode?: boolean;
+  /**
+   * Host places voice calls to a paired computer through
+   * `client.voiceCalls` (CAN-8620): a Remote Control child, under the
+   * computer's `features.voiceCall`. Optional and default-deny.
+   */
+  readonly voiceCalls?: boolean;
   /** Which settings sections the host can render. */
   readonly settingsScope: SettingsScope;
   /** Pipeline affordances the host exposes. */
@@ -888,6 +901,12 @@ export interface CanopyCapabilities {
    * the child activity's unavailable state, never stale inline children.
    */
   readonly delegationTranscriptReads?: boolean;
+  /**
+   * Host reads a chat's workflow run by the chat's ids through
+   * `CanopyClient.workflowRuns` (CAN-9286). Optional and default-deny: unset
+   * keeps a Workflow step as its plain tool row.
+   */
+  readonly chatWorkflowRuns?: boolean;
   /**
    * Host serves the Subagents and subagent chat panels for a scope whose
    * delegates don't run on this computer, from what its chats already hold:

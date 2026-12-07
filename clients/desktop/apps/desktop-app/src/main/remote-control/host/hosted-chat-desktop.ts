@@ -21,6 +21,7 @@ import {
 import { getActiveDesktopRuntime } from '../../canopy-runtime/desktop-runtime';
 import { LOCAL_DESKTOP_AUTHORITY_ID } from '../../canopy-runtime/desktop-runtime-identity';
 import { respondToChatQuestion } from '../../chat-questions/respond';
+import { archiveIdleChat } from '../../services/chat-auto-archive';
 import { isCoworkWorkspace } from '../../lib/workspace-registry';
 import {
   getChatStateCommandPort,
@@ -274,6 +275,7 @@ export const dispatchHostedChatCommandOnDesktop = createHostedChatDispatcher({
   orchestrator: createHostedOrchestratorDesktop({
     chatPort: () => orchestratorChatReads,
     dispatch,
+    archiveIdleTab: archiveIdleChat,
   }),
   sendDelivery: async (target, userMessageId) => {
     const { delivery } = await sendReceiptFields(target, userMessageId);

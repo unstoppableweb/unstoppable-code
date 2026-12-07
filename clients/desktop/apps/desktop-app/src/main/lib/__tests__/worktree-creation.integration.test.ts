@@ -3207,3 +3207,266 @@ describeIdentityHost('desktop creation claim qualification', () => {
     TEST_TIMEOUT_MS,
   );
 });
+describe('launch repair of core.workspace.delete journals flagged only by the skill purge (CAN-4986)', () => {
+  type Journal = {
+    [key: string]: unknown;
+    steps: { phase: string; state: string }[];
+  };
+  const WORKSPACE = 'recreated';
+  const REPAIR_PHASE = 'skill-purge-debt-repair';
+  const REPAIRED_LOG = 'W5 completed journal cleanup debt repaired';
+  const failed = { status: 'failed', error: { name: 'Error' } };
+  let dir: string;
+  let originalDataDir: string | undefined;
+  let restores: (() => void)[];
+
+  function journal(
+    cleanup: Record<string, unknown> = {},
+    removeSkillSuggestions = false,
+  ): Journal {
+    const receipt: Record<string, unknown> = {
+      archivedGitRefs: { status: 'done' },
+      chatSearchRows: { status: 'done' },
+      managedRepository: { status: 'skipped' },
+      skillSuggestions: failed,
+      ...cleanup,
+    };
+    if (removeSkillSuggestions) delete receipt.skillSuggestions;
+    return {
+      version: 1,
+      operationId: '00000000-0000-4000-8000-000000004986',
+      operation: 'workspace-delete',
+      trigger: 'project-deletion',
+      workspaceId: WORKSPACE,
+      createdAt: '2026-10-20T00:00:00.000Z',
+      directoryIdentity: '1:2:3',
+      state: 'completed',
+      cleanupRequired: true,
+      steps: [
+        'canonical-index-removal',
+        'workspace-directory-removal',
+        'archived-git-refs',
+        'chat-search-rows',
+      ].map((phase) => ({ phase, state: 'done' })),
+      outcome: { workspaceId: WORKSPACE, removed: 'code', cleanup: receipt },
+      ownedPaths: [],
+    };
+  }
+
+  async function writeJournal(record: Journal): Promise<string> {
+    const { lifecycleJournalSlotName } =
+      await import('../w5-destructive-recovery');
+    const worktreeId =
+      typeof record.worktreeId === 'string' ? record.worktreeId : undefined;
+    await mkdir(getW5DestructiveLifecycleDir(), { recursive: true });
+    const file = path.join(
+      getW5DestructiveLifecycleDir(),
+      lifecycleJournalSlotName(WORKSPACE, worktreeId),
+    );
+    await writeFile(file, JSON.stringify(record), { mode: 0o600 });
+    return file;
+  }
+
+  async function launch(): Promise<jest.SpyInstance> {
+    const logging = await import('../main-process-logging');
+    const workspaces = await import('../workspace-service');
+    const info = jest
+      .spyOn(logging, 'logMainProcessInfo')
+      .mockImplementation(() => undefined);
+    const listed = jest
+      .spyOn(workspaces, 'listWorkspaceItems')
+      .mockResolvedValue([]);
+    restores.push(
+      () => info.mockRestore(),
+      () => listed.mockRestore(),
+    );
+    const { reconcileGitPendingWorktrees } =
+      await import('../worktree-boot-recovery');
+    await reconcileGitPendingWorktrees();
+    return info;
+  }
+
+  function repairLogs(info: jest.SpyInstance): unknown[] {
+    return info.mock.calls.filter(([message]) => message === REPAIRED_LOG);
+  }
+
+  beforeEach(async () => {
+    restores = [];
+    dir = await mkdtemp(path.join(os.tmpdir(), 'skill-purge-debt-'));
+    originalDataDir = process.env.CANOPY_DATA_DIR;
+    process.env.CANOPY_DATA_DIR = dir;
+  });
+  afterEach(async () => {
+    for (const restore of restores.splice(0)) restore();
+    if (originalDataDir === undefined) delete process.env.CANOPY_DATA_DIR;
+    else process.env.CANOPY_DATA_DIR = originalDataDir;
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  it(
+    'clears the manual-recovery flag of a deletion whose only failed cleanup was the skill purge',
+    async () => {
+      const recovery = await import('../w5-destructive-recovery');
+      const before = journal();
+      const file = await writeJournal(before);
+      await expect(
+        recovery.assertNoDestructiveRecovery(WORKSPACE, undefined, true),
+      ).rejects.toMatchObject({ reason: 'recovery-required' });
+
+      const info = await launch();
+
+      expect(JSON.parse(await readFile(file, 'utf8'))).toEqual({
+        ...before,
+        cleanupRequired: false,
+        steps: [...before.steps, { phase: REPAIR_PHASE, state: 'done' }],
+      });
+      expect(await recovery.reportDestructiveRecovery()).toEqual([]);
+      await expect(
+        recovery.assertNoDestructiveRecovery(WORKSPACE, undefined, true),
+      ).resolves.toBeUndefined();
+      expect(repairLogs(info)).toEqual([
+        [
+          REPAIRED_LOG,
+          {
+            operationId: before.operationId,
+            workspaceId: WORKSPACE,
+            phase: REPAIR_PHASE,
+          },
+        ],
+      ]);
+    },
+    TEST_TIMEOUT_MS,
+  );
+
+  it(
+    'keeps the repair when the same scan transfers the journal terminal retirement',
+    async () => {
+      const { terminalPersistenceStore } =
+        await import('../../terminal/persistence');
+      const replay = jest
+        .spyOn(terminalPersistenceStore, 'replayTerminalRecordRetirement')
+        .mockResolvedValue(true);
+      const reconcile = jest
+        .spyOn(
+          terminalPersistenceStore,
+          'reconcilePreparedTerminalRecordRetirements',
+        )
+        .mockResolvedValue(undefined);
+      restores.push(
+        () => replay.mockRestore(),
+        () => reconcile.mockRestore(),
+      );
+      const retirement = {
+        projectId: WORKSPACE,
+        worktreeIds: ['removed'],
+        requestedAt: 1,
+      };
+      const file = await writeJournal({
+        ...journal(),
+        terminalRecordRetirement: retirement,
+      });
+
+      await launch();
+
+      expect(replay).toHaveBeenCalledWith(retirement);
+      const after: unknown = JSON.parse(await readFile(file, 'utf8'));
+      const steps: unknown = expect.arrayContaining([
+        { phase: REPAIR_PHASE, state: 'done' },
+      ]);
+      expect(after).toMatchObject({ cleanupRequired: false, steps });
+      expect(after).not.toHaveProperty('terminalRecordRetirement');
+    },
+    TEST_TIMEOUT_MS,
+  );
+
+  it.each([
+    ['archived Git ref cleanup failed', journal({ archivedGitRefs: failed })],
+    ['chat search row cleanup failed', journal({ chatSearchRows: failed })],
+    [
+      'managed repository cleanup failed',
+      journal({ managedRepository: failed }),
+    ],
+    [
+      'a cleanup has an unknown status',
+      journal({ chatSearchRows: { status: 'partial' } }),
+    ],
+    ['an unknown cleanup failed', journal({ laterCleanup: failed })],
+    [
+      'the skill purge succeeded',
+      journal({ skillSuggestions: { status: 'done' } }),
+    ],
+    ['the receipt predates the skill purge', journal({}, true)],
+    [
+      'a step failed',
+      ((): Journal => {
+        const record = journal();
+        record.steps[2] = { phase: 'archived-git-refs', state: 'failed' };
+        return record;
+      })(),
+    ],
+    [
+      'a step is pending',
+      ((): Journal => {
+        const record = journal();
+        record.steps[3] = { phase: 'chat-search-rows', state: 'pending' };
+        return record;
+      })(),
+    ],
+    [
+      'the deletion needs recovery',
+      { ...journal(), state: 'recovery-required' },
+    ],
+    [
+      'the journal has no outcome',
+      ((): Journal => {
+        const record = journal();
+        delete record.outcome;
+        return record;
+      })(),
+    ],
+    [
+      'the outcome is not a deletion receipt',
+      { ...journal(), outcome: { deleted: true } },
+    ],
+    [
+      'the journal is a worktree deletion',
+      { ...journal(), operation: 'worktree-delete', worktreeId: 'removed' },
+    ],
+  ])(
+    'leaves a flagged journal untouched when %s',
+    async (_name, record) => {
+      const recovery = await import('../w5-destructive-recovery');
+      const file = await writeJournal(record);
+      const bytes = await readFile(file, 'utf8');
+
+      const info = await launch();
+
+      expect(await readFile(file, 'utf8')).toBe(bytes);
+      expect(
+        (await recovery.reportDestructiveRecovery()).map(
+          (found) => found.operationId,
+        ),
+      ).toEqual([record.operationId]);
+      expect(repairLogs(info)).toEqual([]);
+    },
+    TEST_TIMEOUT_MS,
+  );
+
+  it(
+    'repairs a journal once across launches',
+    async () => {
+      const file = await writeJournal(journal());
+      const first = await launch();
+      const repaired = await readFile(file, 'utf8');
+      expect(repairLogs(first)).toHaveLength(1);
+      for (const restore of restores.splice(0)) restore();
+
+      const second = await launch();
+
+      expect(await readFile(file, 'utf8')).toBe(repaired);
+      expect(repairLogs(second)).toEqual([]);
+      expect(repaired.split(`"phase":"${REPAIR_PHASE}"`)).toHaveLength(2);
+    },
+    TEST_TIMEOUT_MS,
+  );
+});

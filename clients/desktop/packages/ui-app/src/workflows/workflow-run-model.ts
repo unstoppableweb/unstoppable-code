@@ -120,7 +120,8 @@ export type WorkflowRunStarter =
   | 'app-advisor'
   | 'remote-control'
   | 'chat'
-  | 'hook';
+  | 'hook'
+  | 'webhook';
 
 export const WORKFLOW_RUN_STARTERS: readonly WorkflowRunStarter[] = [
   'schedule',
@@ -135,6 +136,7 @@ export const WORKFLOW_RUN_STARTERS: readonly WorkflowRunStarter[] = [
   'remote-control',
   'chat',
   'hook',
+  'webhook',
 ];
 
 export const WORKFLOW_RUN_STARTER_LABELS: Readonly<
@@ -154,6 +156,8 @@ export const WORKFLOW_RUN_STARTER_LABELS: Readonly<
   'remote-control': 'Remote control',
   chat: 'Chat',
   hook: 'Hook',
+  // A workflow webhook binding's request (personal webhook workflows).
+  webhook: 'Webhook',
 };
 
 /**

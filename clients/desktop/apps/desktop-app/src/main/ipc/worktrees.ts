@@ -40,6 +40,7 @@ import {
 import {
   checkWorktreeHealth,
   createLegacyDiffStatsReader,
+  windowGitReadRouting,
   createWorktreeBranch,
   listWorktreeBranches,
   switchWorktreeBranch,
@@ -521,6 +522,7 @@ export function registerWorktreeHandlers(
             runtime.dispatcher,
             () => runtime.resolveCaller(event),
             request,
+            windowGitReadRouting(runtime.daemonGitRoute?.(), event.sender),
           );
 
           if (isMultiRepoWorkspace(request.projectId)) {
@@ -575,6 +577,7 @@ export function registerWorktreeHandlers(
               runtime.dispatcher,
               () => runtime.resolveCaller(event),
               worktree,
+              windowGitReadRouting(runtime.daemonGitRoute?.(), event.sender),
             );
             if (worktree.mode === 'diff_only') {
               const cached = await refreshWorktreeDiffStats(

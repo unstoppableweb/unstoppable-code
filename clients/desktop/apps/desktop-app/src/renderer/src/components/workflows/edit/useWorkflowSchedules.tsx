@@ -25,6 +25,10 @@ import type {
 } from '@canopy/execution-engine/types/pipeline';
 import { getTriggerInputDefs } from '@canopy/execution-engine/types/pipeline';
 import {
+  inferPipelineInputPickers,
+  renderedInputPicker,
+} from '@canopy/execution-engine/pipelines/input-pickers';
+import {
   SCHEDULE_BOT_GROUP_MESSAGE,
   scheduleBotGroupConflict,
 } from '@canopy/desktop-shared/lib/schedule-bot-group';
@@ -67,6 +71,7 @@ import { ScheduleDestinationFields } from './ScheduleDestinationFields';
 import {
   ScheduleInputFields,
   type ScheduleBotInput,
+  type ScheduleProjectInput,
 } from './ScheduleInputFields';
 import {
   inputDefaultText,
@@ -696,6 +701,20 @@ export function useWorkflowSchedules({
     [pipeline],
   );
   const declared = useMemo(() => Object.keys(definitions), [definitions]);
+  const projectInputs = useMemo(() => {
+    const { inputDefs } = resolvePipelineTriggerInputs(
+      pipeline,
+      scheduleInputTrigger(pipeline),
+    );
+    const inferred = inferPipelineInputPickers(pipeline);
+    const inputs = new Map<string, ScheduleProjectInput>();
+    for (const [name, definition] of Object.entries(inputDefs)) {
+      if (renderedInputPicker(definition) === 'project') {
+        inputs.set(name, { projectKind: inferred[name]?.projectKind });
+      }
+    }
+    return inputs;
+  }, [pipeline]);
   // A run resolves a missing input to its declared default.
   const defaults = useMemo(
     () =>
@@ -1384,6 +1403,7 @@ export function useWorkflowSchedules({
           declaredInputs={declared}
           requiredInputs={required}
           botInputs={botInputs}
+          projectInputs={runOnValue === 'cloud' ? undefined : projectInputs}
           error={
             rowError?.key === draft.key
               ? rowError.message
@@ -1468,6 +1488,7 @@ export function useWorkflowSchedules({
       move,
       moves,
       onDeleteWorkflow,
+      projectInputs,
       projects,
       records.length,
       removeSchedule,
@@ -1767,6 +1788,7 @@ interface ScheduleBodyProps {
   readonly requiredInputs: ReadonlySet<string>;
   /** The inputs the workflow's steps take as their Bot (CAN-7401). */
   readonly botInputs: ReadonlyMap<string, ScheduleBotInput>;
+  readonly projectInputs: ReadonlyMap<string, ScheduleProjectInput> | undefined;
   readonly error: string | null;
   /** Offered when a model alias choice blocks the save and has a default. */
   readonly onUseWorkflowDefault?: () => void;
@@ -1794,6 +1816,7 @@ function ScheduleBody({
   declaredInputs,
   requiredInputs,
   botInputs,
+  projectInputs,
   error,
   onUseWorkflowDefault,
   artifactTakeover,
@@ -1899,6 +1922,7 @@ function ScheduleBody({
         values={values}
         requiredInputs={requiredInputs}
         botInputs={botInputs}
+        projectInputs={projectInputs}
         disabled={moving}
         onChange={setInput}
       />

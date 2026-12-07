@@ -37,6 +37,13 @@ jest.mock('../../canopy-tools/session-runtime', () => ({
 jest.mock('../../ipc/chat-state', () => ({
   getChatStateCommandPort: jest.fn(),
 }));
+// A declined request's record is removed through the chat state service,
+// never the real one here (agent-secret-decline-cleanup golden).
+jest.mock('../../services/chat-state-service', () => ({
+  getChatStateService: (): unknown => ({
+    consumePendingQuestion: (): Promise<void> => Promise.resolve(),
+  }),
+}));
 type WaitObserver = {
   settled(wait: { waitId: string; status: string }): void;
 };
@@ -81,12 +88,15 @@ import {
 import {
   declineSecretRequest,
   requestSecrets,
+  SECRET_REQUEST_DECLINE_SETTLE_MS,
   submitSecretRequest,
   type RequestSecretsHost,
 } from '../request-secrets';
 import {
+  beginSettlingSecretRequest,
   cancelWaitingSecretRequests,
   captureWaitingSecretRequests,
+  endSettlingSecretRequest,
 } from '../waiting-secret-requests';
 import { desktopExecutionSecretReader } from '../../execution-secrets/reader';
 import { executeCanopyInjectedTool } from '../../canopy-tools/core';
@@ -1044,6 +1054,171 @@ describe('secretRequest.submit and decline', () => {
         },
       ],
     });
+  });
+
+  // CAN-8754: Decline must end a waiting request even when its chat state
+  // can't settle the answer, or the person is left with Stop as the only way
+  // out. The wait's own abort declines it, as Stop cancels one.
+  it('declines a waiting request through its wait when the chat state cannot settle it', async () => {
+    const store = newStore();
+    setChatSecretStoreForTests(store);
+    let waitSignal: AbortSignal | undefined;
+    let currentId = requestId;
+    jest.mocked(requestAnswersFromRenderer).mockImplementation(
+      (options) =>
+        new Promise((_resolve, reject) => {
+          waitSignal = options.signal;
+          options.signal?.addEventListener('abort', () =>
+            reject(new Error('ask_user_cancelled')),
+          );
+          options.onRequestCreated?.(currentId);
+        }),
+    );
+    // Wrapped: an async function would await the request itself.
+    const start = async (
+      id = requestId,
+    ): Promise<{
+      result: ReturnType<typeof requestSecrets>;
+    }> => {
+      currentId = id;
+      waitSignal = undefined;
+      const result = requestSecrets(
+        { ...host('full-access'), getWindow: () => window },
+        input,
+      );
+      for (let tries = 0; !waitSignal && tries < 200; tries += 1)
+        await new Promise((resolve) => setTimeout(resolve, 5));
+      return { result };
+    };
+
+    // The window that shows the form, told to close it at once.
+    const send = jest.fn<void, [string, ...unknown[]]>();
+    const window = {
+      isDestroyed: (): boolean => false,
+      webContents: {
+        id: 7,
+        isDestroyed: (): boolean => false,
+        isCrashed: (): boolean => false,
+        send,
+        mainFrame: { detached: false, isDestroyed: (): boolean => false },
+      },
+    };
+    const closedForms = (): unknown[] =>
+      send.mock.calls
+        .filter(([channel]) => channel === IPC_CHANNELS.mcpExpireAskUser)
+        .map(([, payload]) => payload);
+
+    // The answer command can't commit.
+    const unsettled = await start();
+    jest
+      .mocked(respondToChatQuestion)
+      .mockResolvedValueOnce({ status: 'unavailable' });
+    expect(await declineSecretRequest(requestId)).toEqual({ accepted: true });
+    const declined = await unsettled.result;
+    expect(declined.status).toBe('declined');
+    expect(declined.secrets.every((s) => s.state === 'skipped')).toBe(true);
+    expect(closedForms()).toEqual([{ requestId }]);
+
+    // A wait that already closed (expired) keeps its own result.
+    const expired = await start();
+    waits.isOpen.mockReturnValue(false);
+    jest
+      .mocked(respondToChatQuestion)
+      .mockResolvedValueOnce({ status: 'unavailable' });
+    expect(await declineSecretRequest(requestId)).toEqual({
+      accepted: false,
+      error: 'This request is no longer waiting.',
+      reason: 'ended',
+    });
+    expect(waitSignal?.aborted).toBe(false);
+    waits.isOpen.mockReturnValue(true);
+    cancelWaitingSecretRequests(scope);
+    expect((await expired.result).status).toBe('cancelled');
+
+    // The chat state can't be read at all.
+    const unread = await start();
+    jest.mocked(getChatStateCommandPort).mockReturnValueOnce({
+      getState: jest.fn(() => Promise.reject(new Error('busy'))),
+      command: jest.fn(),
+    } as never);
+    expect(
+      await declineSecretRequest(requestId, { answeredFrom: 'mobile' }),
+    ).toEqual({ accepted: true });
+    expect((await unread.result).status).toBe('declined');
+
+    // The chat state hangs: a second Decline ends the wait at once, and a
+    // lone one ends it once the settle time runs out. A stuck read keeps its
+    // request settling, so each case has its own request.
+    const hang = (): void => {
+      jest.mocked(getChatStateCommandPort).mockReturnValueOnce({
+        getState: jest.fn(() => new Promise(() => undefined)),
+        command: jest.fn(),
+      } as never);
+    };
+    const retriedId = '8b5d7f1d-6e1f-4a6b-8c8f-1c4b2f3a5d6e';
+    const retried = await start(retriedId);
+    hang();
+    void declineSecretRequest(retriedId);
+    expect(await declineSecretRequest(retriedId)).toEqual({ accepted: true });
+    expect((await retried.result).status).toBe('declined');
+    const timedId = '9c6e8a2e-7f2a-4b7c-9d9a-2d5c3a4b6e7f';
+    const timed = await start(timedId);
+    // This read answers only after the settle time ran out.
+    let lateRead: (state: unknown) => void = () => undefined;
+    jest.mocked(getChatStateCommandPort).mockReturnValueOnce({
+      getState: jest.fn(
+        () =>
+          new Promise((resolve) => {
+            lateRead = resolve;
+          }),
+      ),
+      command: jest.fn(),
+    } as never);
+    jest.useFakeTimers();
+    try {
+      const lone = declineSecretRequest(timedId);
+      await jest.advanceTimersByTimeAsync(SECRET_REQUEST_DECLINE_SETTLE_MS);
+      expect(await lone).toEqual({ accepted: true });
+    } finally {
+      jest.useRealTimers();
+    }
+    expect((await timed.result).status).toBe('declined');
+    // The late read answers nothing: no answer command for the ended attempt.
+    const answers = jest.mocked(respondToChatQuestion).mock.calls.length;
+    lateRead({
+      tabsFile: { pendingQuestions: [{ ...record, requestId: timedId }] },
+    });
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(jest.mocked(respondToChatQuestion).mock.calls).toHaveLength(answers);
+    // The stuck settlement no longer holds the request.
+    expect(beginSettlingSecretRequest(timedId, 'submit')).toBe('started');
+    endSettlingSecretRequest(timedId);
+
+    // Nothing waits here: the refusal says why, and the form stays usable.
+    jest
+      .mocked(respondToChatQuestion)
+      .mockResolvedValueOnce({ status: 'unavailable' });
+    expect(await declineSecretRequest(requestId)).toEqual({
+      accepted: false,
+      error: "Couldn't reach this chat. Try again.",
+    });
+    expect(await store.listNames(scope)).toEqual([]);
+    const auditPath = join(dir, 'audit.jsonl');
+    for (let tries = 0; tries < 100; tries += 1) {
+      if (readFileSyncIfExists(auditPath).includes('"mobile"')) break;
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    const audit = readFileSync(auditPath, 'utf8')
+      .trim()
+      .split('\n')
+      .map((line): unknown => JSON.parse(line));
+    expect(audit).toContainEqual(
+      expect.objectContaining({ event: 'declined', answeredFrom: 'mobile' }),
+    );
+    // Only the Stop of the expired case reads as cancelled.
+    expect(
+      audit.filter((line) => JSON.stringify(line).includes('"cancelled"')),
+    ).toHaveLength(1);
   });
 
   // U7: a paired browser or phone answers through the same settlement, so

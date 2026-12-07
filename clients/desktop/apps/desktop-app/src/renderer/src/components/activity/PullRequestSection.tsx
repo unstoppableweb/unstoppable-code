@@ -69,10 +69,21 @@ import { POSTHOG_REPLAY_BLOCK_CLASS } from '@canopy/desktop-instrumentation/post
 import { PairedActivityUpdateNotice } from './PairedActivityUpdateNotice';
 import { usePairedPullRequestReads } from './usePairedActivityReads';
 
+/** When each paired task's pull request was last asked for. */
+const pairedPullRequestAsked = new Map<string, number>();
+/**
+ * How long one ask covers every surface showing that task: the panel's
+ * header, its section and a standalone tab mount together, and that
+ * computer drops a session's repeat within 15 s anyway (CAN-9210).
+ */
+const PAIRED_PULL_REQUEST_ASK_MS = 2_000;
+
 /**
  * Asks a paired task's computer for its pull request once that computer
  * serves it, and again on reconnect (CAN-7778); the status arrives as a
- * push. A local task's refreshes run elsewhere.
+ * push. Every surface that shows it asks, the standalone tab included, and
+ * surfaces that mount together share one ask (CAN-9210). A local task's
+ * refreshes run elsewhere.
  */
 // eslint-disable-next-line react-refresh/only-export-components
 export function usePairedPullRequestLoad(
@@ -84,7 +95,16 @@ export function usePairedPullRequestLoad(
     (state) => state.requestFastRefresh,
   );
   useEffect(() => {
-    if (reads === 'served') void requestFastRefresh(projectId, worktreeId);
+    if (reads !== 'served') return;
+    const key = worktreeKey(projectId, worktreeId);
+    const now = Date.now();
+    if (
+      now - (pairedPullRequestAsked.get(key) ?? 0) <
+      PAIRED_PULL_REQUEST_ASK_MS
+    )
+      return;
+    pairedPullRequestAsked.set(key, now);
+    void requestFastRefresh(projectId, worktreeId);
   }, [reads, projectId, worktreeId, requestFastRefresh]);
 }
 
@@ -493,6 +513,8 @@ export function PullRequestSection({
   // workflow stays on that computer (CAN-7778, CAN-8997).
   const paired = isPairedComputerTask(projectId);
   const pairedReads = usePairedPullRequestReads(projectId);
+  // A standalone tab has no Activity panel to ask for it (CAN-9210).
+  usePairedPullRequestLoad(projectId, worktreeId);
   const isCreating = useGitHubStore((state) => state.creatingPr.has(key));
   const creationProgress = useGitHubStore(
     (state) => state.creationProgress[key],

@@ -1,4 +1,5 @@
 import { isPlanFileWrite } from '@canopy/protocol/plan-tool-input';
+import { isRemoteControlChatOriginMarkerKind } from '@canopy/protocol/remote-control/shell';
 import { isClaudeAiCreditsFallbackErrorCode } from '@canopy/protocol/llm-gateway';
 import { isCodexAccountModelAccessFailure } from '@canopy/protocol/auth-recovery';
 import {
@@ -550,7 +551,9 @@ function isSystemTextMessage(message: RemoteControlChatMessage): boolean {
         (part) =>
           part.kind === 'account_switch' ||
           part.kind === 'mods_skipped' ||
-          part.kind === 'voice_turn',
+          part.kind === 'voice_turn' ||
+          (isRemoteControlChatOriginMarkerKind(part.kind) &&
+            part.kind !== 'safety_denial'),
       ))
   );
 }
@@ -705,6 +708,9 @@ function groupsEqual(
   if (!arraysEqual(a.expandedMessageIds ?? [], b.expandedMessageIds ?? [])) {
     return false;
   }
+  if (!arraysEqual(a.leadingMessageIds ?? [], b.leadingMessageIds ?? [])) {
+    return false;
+  }
   // Stringify equality is sound here because `summarizeIntermediate` is the only
   // producer of `summary` and always inserts keys in `TOOL_FAMILY_TO_SUMMARY_FIELD`
   // order, so two equal summaries serialize identically. Keep that invariant if
@@ -727,6 +733,8 @@ interface RawTurn {
   timers: RemoteControlChatMessage[];
   complete: boolean;
   wake?: NonNullable<RemoteControlChatTurnGroup['wake']>;
+  /** Origin markers saved before the first prompt (first turn only). */
+  leading?: RemoteControlChatMessage[];
 }
 
 /**
@@ -835,6 +843,7 @@ function partitionTurns(
   // continuation belong to that continuation's turn.
   const continuations = new Map<string, RawTurn>();
   let current: RawTurn | null = null;
+  const leading: RemoteControlChatMessage[] = [];
   for (const message of messages) {
     if (startsRootTurn(message)) {
       if (current) {
@@ -890,9 +899,19 @@ function partitionTurns(
         continuations.set(anchor, current);
       continue;
     }
-    // Assistant/system messages before any user message have no anchor to
-    // attach to; skip them (they do not occur in normal transcripts).
+    // Messages before any user message have no anchor. The origin markers a
+    // chat starts with (its hook or automation, CAN-9201) lead the first
+    // turn; anything else is skipped (it does not occur in normal
+    // transcripts).
     if (!current) {
+      if (
+        message.role === 'system' &&
+        (message.parts ?? []).some((part) =>
+          isRemoteControlChatOriginMarkerKind(part.kind),
+        )
+      ) {
+        leading.push(message);
+      }
       continue;
     }
     // A canonical timer joins its anchor's turn wherever it was appended, as
@@ -920,6 +939,8 @@ function partitionTurns(
       turn.complete = false;
     }
   }
+  const first = turns[0];
+  if (first && leading.length > 0) first.leading = leading;
   return turns;
 }
 
@@ -953,6 +974,9 @@ export function computeIncrementalTurnGroups(
     const group: RemoteControlChatTurnGroup = {
       userMessageId: turn.userMessageId,
       ...(turn.wake === undefined ? {} : { wake: turn.wake }),
+      ...(turn.leading === undefined
+        ? {}
+        : { leadingMessageIds: turn.leading.map((m) => m.messageId) }),
       intermediateMessageIds: visibleIntermediate.map((m) => m.messageId),
       // Timers render after the concluding answer (and outside the collapsed
       // intermediate chip), matching the desktop transcript order.

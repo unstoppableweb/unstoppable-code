@@ -50,6 +50,7 @@ const SCHEMA = [
     cancellation_json TEXT,
     restart_json TEXT,
     attempt_token TEXT,
+    error_reference_id TEXT,
     CHECK ((caller IS NULL) = (idempotency_key IS NULL)),
     CHECK ((idempotency_key IS NULL) = (fingerprint IS NULL))
   ) STRICT`,
@@ -193,7 +194,7 @@ function readMeta(db: DatabaseSync, key: string): string | null {
  * build without it still opens the file, since its inserts name their
  * columns and its reads go by name, and the rows it writes carry no token.
  */
-export function hasAttemptTokenColumn(db: DatabaseSync): boolean {
+function hasAttemptTokenColumn(db: DatabaseSync): boolean {
   return db
     .prepare('PRAGMA table_info(operations)')
     .all()
@@ -207,11 +208,31 @@ function addAttemptTokenColumn(db: DatabaseSync): void {
     });
 }
 
+/**
+ * Whether the operations table keeps the reference of each recorded failure
+ * (CAN-8606), beside `error_json` rather than in it. Additive like the
+ * attempt token: a schema-3 build without it still reads and writes rows.
+ */
+export function hasErrorReferenceIdColumn(db: DatabaseSync): boolean {
+  return db
+    .prepare('PRAGMA table_info(operations)')
+    .all()
+    .some((column) => column.name === 'error_reference_id');
+}
+
+function addErrorReferenceIdColumn(db: DatabaseSync): void {
+  if (!hasErrorReferenceIdColumn(db))
+    upgrade(db, () => {
+      db.exec('ALTER TABLE operations ADD COLUMN error_reference_id TEXT');
+    });
+}
+
 function migrate(db: DatabaseSync): void {
   const stored = readMeta(db, 'schema_version');
   if (stored !== null) {
     if (Number(stored) === OPERATION_LEDGER_SCHEMA_VERSION) {
       addAttemptTokenColumn(db);
+      addErrorReferenceIdColumn(db);
       return;
     }
     if (Number(stored) === 1 || Number(stored) === 2) {
@@ -224,6 +245,7 @@ function migrate(db: DatabaseSync): void {
         ).run(String(OPERATION_LEDGER_SCHEMA_VERSION));
       });
       addAttemptTokenColumn(db);
+      addErrorReferenceIdColumn(db);
       return;
     }
     throw new OperationLedgerError(

@@ -9,6 +9,7 @@ import { APP_ADVISOR_BOT_ID } from '@canopy/protocol/chat-targets';
 import { isPipelineInputValue } from '@canopy/execution-engine/pipelines/json-values';
 import type { NormalizedPipeline } from '@canopy/execution-engine/pipelines/types';
 import { normalizePipeline } from '@canopy/execution-engine/pipelines/normalize-pipeline';
+import { withInferredInputPickers } from '@canopy/execution-engine/pipelines/input-pickers';
 import { getDefaultShellForRenderer } from './default-shell';
 
 export interface TriggerInputResolution {
@@ -77,7 +78,14 @@ export function resolvePipelineTriggerInputs(
       defaultShell: getDefaultShellForRenderer(),
     });
     return {
-      inputDefs: resolveTriggerInputDefs(normalized, triggerType, pipeline.on),
+      // Add the picker each input's steps imply where none is declared. The
+      // raw definitions say what the author declared: normalizing drops an
+      // unknown hint, which must still block inference, as on Remote Control.
+      inputDefs: withInferredInputPickers(
+        resolveTriggerInputDefs(normalized, triggerType, pipeline.on),
+        pipeline,
+        getTriggerInputDefs(pipeline.on, triggerType),
+      ),
       error: null,
     };
   } catch (error: unknown) {

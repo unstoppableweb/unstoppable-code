@@ -87,6 +87,10 @@ export interface CoreCatalogHandlers {
   instructions: CanopyDispatcherInstructionHandlerMap<CatalogInstructionDefinitions>;
 }
 
+type CatalogSourceListQuery = CanopyDispatcherHandlerMap<
+  typeof CORE_CATALOG_SOURCE_QUERY_DEFINITIONS
+>['core.catalog.source.list'];
+
 const NEVER: CanopyRetryDirective = { kind: 'never' };
 
 function fail(
@@ -266,6 +270,39 @@ const exactlyBoth = (providers: readonly string[]): boolean =>
   providers.includes('claude') &&
   providers.includes('codex');
 
+/** `core.catalog.source.list` over any host that lists sources: the desktop dispatcher and the daemon (CAN-9057). */
+export function createCoreCatalogSourceListQuery(
+  host: Pick<CoreCatalogHost, 'listSources'>,
+): CatalogSourceListQuery {
+  return async (params) => {
+    if (
+      params.scope &&
+      presentKeys(params.scope).some(
+        (key) => key !== 'workspaceId' && key !== 'organizationId',
+      )
+    )
+      throw fail('invalid_argument', 'Scope a source read by a workspace.');
+    let sources;
+    try {
+      sources = await host.listSources();
+    } catch (error) {
+      throw fail('unavailable', 'The sources cannot be read right now.', {
+        code: 'core.catalog.sourceUnavailable',
+        retry: { kind: 'same_request' },
+        cause: error,
+      });
+    }
+    const providers = params.providers;
+    const listed = sources.filter(
+      (source) =>
+        (providers === undefined ||
+          source.providers.some((provider) => providers.includes(provider))) &&
+        (params.includeDisabled === true || source.enabled),
+    );
+    return { sources: listed, revision: catalogContentRevision(listed) };
+  };
+}
+
 export function createCoreCatalogHandlers(options: {
   host: CoreCatalogHost;
   runs: CatalogMutationRuns;
@@ -396,35 +433,7 @@ export function createCoreCatalogHandlers(options: {
             : {}),
         };
       },
-      'core.catalog.source.list': async (params) => {
-        if (
-          params.scope &&
-          presentKeys(params.scope).some(
-            (key) => key !== 'workspaceId' && key !== 'organizationId',
-          )
-        )
-          throw fail('invalid_argument', 'Scope a source read by a workspace.');
-        let sources;
-        try {
-          sources = await host.listSources();
-        } catch (error) {
-          throw fail('unavailable', 'The sources cannot be read right now.', {
-            code: 'core.catalog.sourceUnavailable',
-            retry: { kind: 'same_request' },
-            cause: error,
-          });
-        }
-        const providers = params.providers;
-        const listed = sources.filter(
-          (source) =>
-            (providers === undefined ||
-              source.providers.some((provider) =>
-                providers.includes(provider),
-              )) &&
-            (params.includeDisabled === true || source.enabled),
-        );
-        return { sources: listed, revision: catalogContentRevision(listed) };
-      },
+      'core.catalog.source.list': createCoreCatalogSourceListQuery(host),
     },
     instructions: {
       'core.catalog.selection.update': async (params, context) => {

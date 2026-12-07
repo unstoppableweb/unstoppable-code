@@ -29,6 +29,8 @@ import {
   deferredReloadEventNamespace,
   type ChatTurnRunHandle,
 } from '../agent-runs/turn-runs';
+import { chatTurnApprovalRevision } from '../agent-runs/turn-approval-revision';
+import type { AgentSessionOptions } from '../agents/types';
 import type { BrowserWindow } from 'electron';
 import {
   APP_ADVISOR_PROJECT_ID,
@@ -125,6 +127,10 @@ import {
   withBotIdentityTurnBlock,
 } from '../bots/identity-block';
 import { stampBotSilentTurn } from '../bots/silent-turn';
+import {
+  commitGlobalInstructionsSnapshot,
+  globalInstructionsSnapshotSaveFailed,
+} from '../services/chat-instructions-snapshot';
 import { getChatStateService } from '../services/chat-state-service';
 import { buildUserMessage } from '../services/chat-user-prompt-record';
 import type {
@@ -731,6 +737,9 @@ export async function dispatchAppAdvisorChatMessage(
       );
     }
 
+    // Read before the approval below: a change from here to begin moves it,
+    // and the turn then carries no launch (CAN-6995).
+    const approvalRevision = chatTurnApprovalRevision(request);
     const turnApproval = await resolveChatTurnApprovalAuthority(request);
     let toolApprovalMode = turnApproval.approvalMode;
     const toolApprovalContext = {
@@ -915,6 +924,65 @@ export async function dispatchAppAdvisorChatMessage(
       request.chatId,
       turnApproval.chatApprovalMode,
     );
+    const sessionOptions: AgentSessionOptions = {
+      cwd,
+      projectId: request.projectId,
+      worktreeId: request.worktreeId,
+      chatId: request.chatId,
+      planMode: false,
+      approvalMode: turnApproval.approvalMode,
+      sessionApprovalRules: turnApproval.sessionApprovalRules,
+      thinkingLevel: modelConfig.thinkingLevel,
+      modelConfig,
+      model,
+      selectedModel,
+      // A provider's session id is meaningless to the other one, and
+      // `getOrCreateSession` has no provider-change guard — see
+      // `worktree-chat-turn.ts`.
+      ...(laneSubstitutedProviderType || switchesActiveSessionProvider
+        ? {}
+        : {
+            sdkSessionId: request.sdkSessionId,
+            // An independent fork (StartForkedAgent) must branch the source
+            // Claude session rather than resume it, as on the worktree path.
+            ...(request.claudeForkSession ? { claudeForkSession: true } : {}),
+            ...(request.claudeForkSession && request.claudeForkResumeAt
+              ? { claudeForkResumeAt: request.claudeForkResumeAt }
+              : {}),
+            ...(request.claudeForkSession &&
+            request.claudeForkResumeAt &&
+            request.claudeForkToolResults?.length
+              ? { claudeForkToolResults: request.claudeForkToolResults }
+              : {}),
+          }),
+      ...(request.claudeForkStartsFresh ? { claudeForkStartsFresh: true } : {}),
+      pluginSelections,
+      deferredToolsAllowed,
+      systemPromptAppend: runtime.systemPromptAppend ?? appAdvisorSystemPrompt,
+      globalInstructionsBlock,
+      globalInstructionsSnapshot: resumingProviderSession
+        ? globalInstructionsBlock
+        : undefined,
+      providerType,
+      executionHarness,
+      codexAppServerIdleTimeoutMinutes:
+        agentProcessIdleTimeoutMinutes(preferences),
+      codexMultiAgentEnabled: preferences.codexMultiAgentAppAdvisorEnabled,
+      codexMaxConcurrentSubagents: preferences.codexMaxConcurrentSubagents,
+      // Claude and Cursor both rewrite shell commands through the bundled
+      // RTK hook; Codex has no rewrite seam.
+      rtkEnabled:
+        executionHarness === 'claude' ||
+        executionHarness === 'cursor' ||
+        executionHarness === 'copilot' ||
+        executionHarness === 'opencode'
+          ? preferences.rtkEnabled
+          : false,
+      assistantMode: 'app-advisor',
+      toolProfileHash,
+      appAdvisorRuntime,
+      ...(botMemorySession.tools ? { appAdvisorMemoryTools: true } : {}),
+    };
     const turnRun = await beginChatTurnRun({
       scope: {
         workspaceId: request.projectId,
@@ -930,74 +998,23 @@ export async function dispatchAppAdvisorChatMessage(
       initiationSource: request.initiationSource ?? 'user',
       settleOn: 'root-terminal',
       codexRootThreadId,
+      launch: {
+        surface: 'app_advisor',
+        options: sessionOptions,
+        approvalRevision,
+        // Only the person's own message crosses; a turn whose provider is
+        // sent more carries no launch (CAN-6995).
+        prompt:
+          !request.deferredToolsReloadRequestId &&
+          providerSubmittedText === request.text
+            ? request.text
+            : null,
+      },
     });
     advisorTurnRun = turnRun;
     const session = await turnRun.execute(() =>
       getOrCreateRoutedSession(
-        {
-          cwd,
-          projectId: request.projectId,
-          worktreeId: request.worktreeId,
-          chatId: request.chatId,
-          planMode: false,
-          approvalMode: turnApproval.approvalMode,
-          sessionApprovalRules: turnApproval.sessionApprovalRules,
-          thinkingLevel: modelConfig.thinkingLevel,
-          modelConfig,
-          model,
-          selectedModel,
-          // A provider's session id is meaningless to the other one, and
-          // `getOrCreateSession` has no provider-change guard — see
-          // `worktree-chat-turn.ts`.
-          ...(laneSubstitutedProviderType || switchesActiveSessionProvider
-            ? {}
-            : {
-                sdkSessionId: request.sdkSessionId,
-                // An independent fork (StartForkedAgent) must branch the source
-                // Claude session rather than resume it, as on the worktree path.
-                ...(request.claudeForkSession
-                  ? { claudeForkSession: true }
-                  : {}),
-                ...(request.claudeForkSession && request.claudeForkResumeAt
-                  ? { claudeForkResumeAt: request.claudeForkResumeAt }
-                  : {}),
-                ...(request.claudeForkSession &&
-                request.claudeForkResumeAt &&
-                request.claudeForkToolResults?.length
-                  ? { claudeForkToolResults: request.claudeForkToolResults }
-                  : {}),
-              }),
-          ...(request.claudeForkStartsFresh
-            ? { claudeForkStartsFresh: true }
-            : {}),
-          pluginSelections,
-          deferredToolsAllowed,
-          systemPromptAppend:
-            runtime.systemPromptAppend ?? appAdvisorSystemPrompt,
-          globalInstructionsBlock,
-          globalInstructionsSnapshot: resumingProviderSession
-            ? globalInstructionsBlock
-            : undefined,
-          providerType,
-          executionHarness,
-          codexAppServerIdleTimeoutMinutes:
-            agentProcessIdleTimeoutMinutes(preferences),
-          codexMultiAgentEnabled: preferences.codexMultiAgentAppAdvisorEnabled,
-          codexMaxConcurrentSubagents: preferences.codexMaxConcurrentSubagents,
-          // Claude and Cursor both rewrite shell commands through the bundled
-          // RTK hook; Codex has no rewrite seam.
-          rtkEnabled:
-            executionHarness === 'claude' ||
-            executionHarness === 'cursor' ||
-            executionHarness === 'copilot' ||
-            executionHarness === 'opencode'
-              ? preferences.rtkEnabled
-              : false,
-          assistantMode: 'app-advisor',
-          toolProfileHash,
-          appAdvisorRuntime,
-          ...(botMemorySession.tools ? { appAdvisorMemoryTools: true } : {}),
-        },
+        sessionOptions,
         turnRun.observe(
           (
             data: unknown,
@@ -1443,19 +1460,37 @@ export async function dispatchAppAdvisorChatMessage(
       ) ?? globalInstructionsBlock;
     if (
       request.globalInstructionsSnapshot !==
-      authoritativeGlobalInstructionsSnapshot
+        authoritativeGlobalInstructionsSnapshot ||
+      globalInstructionsSnapshotSaveFailed(request)
     ) {
-      sendAppAdvisorChatEvent(
-        options.getMainWindow,
-        options.getAppAdvisorWindow,
-        request.projectId,
-        request.worktreeId,
-        request.chatId,
+      const current = await commitGlobalInstructionsSnapshot(
+        chatStateService,
+        request,
         {
-          type: GLOBAL_INSTRUCTIONS_SNAPSHOT_EVENT_TYPE,
-          globalInstructionsSnapshot: authoritativeGlobalInstructionsSnapshot,
+          sdkSessionId: request.sdkSessionId,
+          // The provider this send saved on the chat, after any lane fallback.
+          providerType,
         },
+        authoritativeGlobalInstructionsSnapshot,
+        () =>
+          getSessionGlobalInstructionsSnapshot(
+            request.projectId,
+            request.worktreeId,
+            request.chatId,
+          ),
       );
+      if (current)
+        sendAppAdvisorChatEvent(
+          options.getMainWindow,
+          options.getAppAdvisorWindow,
+          request.projectId,
+          request.worktreeId,
+          request.chatId,
+          {
+            type: GLOBAL_INSTRUCTIONS_SNAPSHOT_EVENT_TYPE,
+            globalInstructionsSnapshot: authoritativeGlobalInstructionsSnapshot,
+          },
+        );
     }
 
     deferredToolsReloadCoordinator.registerResumeHandler(

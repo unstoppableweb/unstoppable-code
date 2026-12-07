@@ -42,7 +42,7 @@ import { CursorAccountUsage } from './CursorAccountUsage';
 import { PlanAccountUsage, type PlanAccountProvider } from './PlanAccountUsage';
 import { ProxyAccountUsage } from './ProxyAccountUsage';
 import { useWeeklyLimitUsedPercent } from './useWeeklyLimitUsedPercent';
-import { createSeededTabUsage } from '@/lib/chatUsageNormalization';
+import { createSeededTabUsage } from '@canopy/desktop-shared/lib/chat-usage-normalization';
 import {
   useComposerAiCreditsBalance,
   type ComposerAiCreditsTarget,

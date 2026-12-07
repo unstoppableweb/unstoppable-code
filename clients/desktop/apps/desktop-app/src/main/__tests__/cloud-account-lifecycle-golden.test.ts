@@ -22,7 +22,32 @@ import { BRAND } from '@canopy/brand/current';
 import { IPC_CHANNELS } from '@canopy/desktop-shared/types';
 import type * as CloudConfig from '../canopy-cloud/config';
 import type * as Instrumentation from '@canopy/desktop-instrumentation/electron/main';
-import { CanopyOperationError } from '@canopy/core-runtime';
+import {
+  CanopyOperationError,
+  createRuntimeProfileGraph,
+} from '@canopy/core-runtime';
+import { createMemoryVaultRepository } from '@canopy/core-runtime/vault/testing';
+import {
+  CLOUD_ACCOUNT_VAULT_FAMILY,
+  createDaemonCloudAccountServices,
+} from '@canopy/core-runtime/node/cloud-account/daemon';
+import {
+  CLOUD_ACCOUNT_TRUSTED_CONNECTION_GRANT,
+  CloudAccountCustodyViewSchema,
+  CloudAccountEntryJsonSchema,
+  CoreCloudAccountProvisionResultSchema,
+  cloudAccountEndpointAuthority,
+  type CanopyCallerDescriptor,
+  type CanopyJsonValue,
+  type CloudAccountCustodyView,
+  type CoreCloudAccountProvisionParams,
+  type CoreCloudAccountProvisionResult,
+} from '@canopy/protocol/canopy-core';
+import {
+  createDaemonCloudAccountRoute,
+  type DaemonCloudAccountClient,
+  type DaemonCloudAccountSession,
+} from '../canopy-cloud/daemon-account-route';
 import { getFeatureFlagService } from '../feature-flags';
 import { getCanopyCloudAccountFilePath } from '../lib/paths';
 import {
@@ -2013,5 +2038,177 @@ describe('typed validation (CAN-8608)', () => {
         'csk_unconfigured_secret',
       ])
         expect(secretPaths(evidence, key)).toEqual([]);
+  });
+});
+
+describe('daemon account provisioning from the app sign-in (CAN-9094)', () => {
+  const endpoint = {
+    baseUrl: 'https://cloud.example.test',
+    wellKnownNamespace: 'canopy',
+    apiNamespace: 'desktop-app',
+  };
+  const endpointAuthority = cloudAccountEndpointAuthority(endpoint);
+  const caller: CanopyCallerDescriptor = {
+    principalId: 'local-desktop-user',
+    clientInstanceId: 'desktop',
+    authorityId: 'authority-1',
+    interfaceKind: 'desktop',
+    grants: [
+      'core.integration.read',
+      'core.integration.write',
+      CLOUD_ACCOUNT_TRUSTED_CONNECTION_GRANT,
+    ],
+  };
+  const otherClient: CanopyCallerDescriptor = {
+    ...caller,
+    clientInstanceId: 'another-client',
+  };
+  const signedIn = (apiKey: string): { apiKey: string } =>
+    Object.assign(
+      { apiKey },
+      {
+        organizationAccessLossState: { version: 1, pending: [] },
+        createdAt: '2026-11-01T00:00:00.000Z',
+        updatedAt: 'now',
+      },
+    );
+  /** An entry as another client sends it. */
+  const wire = (entry: { apiKey: string }): Record<string, CanopyJsonValue> => {
+    const parsed = CloudAccountEntryJsonSchema.parse(
+      JSON.parse(JSON.stringify(entry)),
+    );
+    if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed))
+      throw new Error('Expected an account fixture object.');
+    return parsed;
+  };
+
+  /** The daemon's real account authority and module, with its Cloud offline. */
+  async function daemonAccount(): Promise<{
+    readonly session: DaemonCloudAccountSession;
+    /** Every provision this app's route delivered, as the daemon received it. */
+    readonly sent: CoreCloudAccountProvisionParams[];
+    held(): Promise<string | null>;
+    provisionElsewhere(entry: { apiKey: string } | null): Promise<void>;
+    recover(): void;
+    stop(): Promise<void>;
+  }> {
+    const memory = createMemoryVaultRepository();
+    const services = createDaemonCloudAccountServices({
+      repository: () => Promise.resolve(memory.repository),
+      writer: () => Promise.resolve(memory.writer(CLOUD_ACCOUNT_VAULT_FAMILY)),
+      cloud: endpoint,
+      fetch: () => Promise.resolve(new Response(null, { status: 503 })),
+    });
+    const graph = createRuntimeProfileGraph({
+      profile: 'core',
+      modules: [services.module],
+      identity: { runtimeId: 'runtime', hostId: 'host', authorityId: null },
+      phaseDeadlineMs: 1000,
+      shutdownTimeoutMs: 50,
+    });
+    await graph.start();
+    const custody = async (
+      by: CanopyCallerDescriptor,
+    ): Promise<CloudAccountCustodyView> =>
+      CloudAccountCustodyViewSchema.parse(
+        await graph.dispatcher.query(
+          'core.integration.cloudAccount.custody.get',
+          { endpointAuthority },
+          { caller: by },
+        ),
+      );
+    const provision = async (
+      params: CoreCloudAccountProvisionParams,
+      by: CanopyCallerDescriptor,
+    ): Promise<CoreCloudAccountProvisionResult> =>
+      CoreCloudAccountProvisionResultSchema.parse(
+        await graph.dispatcher.instruction(
+          'core.integration.cloudAccount.provision',
+          params,
+          { caller: by },
+        ),
+      );
+    const sent: CoreCloudAccountProvisionParams[] = [];
+    const signal = new AbortController().signal;
+    let recoveries = 1;
+    const lease: { state: string; lease: { leaseId: string } } = {
+      state: 'active',
+      lease: { leaseId: 'lease-1' },
+    };
+    const client: DaemonCloudAccountClient = {
+      signal,
+      query: () => custody(caller),
+      instruction: (_name, params) => {
+        sent.push(params);
+        return provision(params, caller);
+      },
+    };
+    return {
+      session: { signal, client, lease },
+      sent,
+      held: async () => {
+        const read = await services.authority.read();
+        return read.kind === 'ok' ? (read.record?.apiKey ?? null) : null;
+      },
+      provisionElsewhere: async (entry) => {
+        const view = await custody(otherClient);
+        await provision(
+          {
+            endpointAuthority,
+            entry: entry && wire(entry),
+            expectedCredentialDigest: view.credentialDigest,
+            expectedCredentialGeneration: view.credentialGeneration ?? 0,
+          },
+          otherClient,
+        );
+      },
+      recover: () => {
+        recoveries += 1;
+        lease.lease = { leaseId: `lease-${recoveries}` };
+      },
+      stop: async () => {
+        await graph.shutdown('test');
+        await services.dispose();
+      },
+    };
+  }
+
+  it('sends a numeric fence with every provision, so the daemon never answers fenceRequired', async () => {
+    let current: { apiKey: string } | null = signedIn('csk-one');
+    const route = createDaemonCloudAccountRoute({
+      endpointAuthority: () => endpointAuthority,
+      selected: true,
+      current: () => Promise.resolve(current),
+    });
+    const daemon = await daemonAccount();
+    try {
+      // A daemon that never held an account, then a replacement.
+      route.observe(daemon.session);
+      await route.idle();
+      current = signedIn('csk-two');
+      route.changed(current);
+      await route.idle();
+      // Another client changed it; the recovered lease reconciles.
+      await daemon.provisionElsewhere(signedIn('csk-from-cli'));
+      daemon.recover();
+      route.observe(daemon.session);
+      await route.idle();
+      // Sign-out clears with a fence too.
+      current = null;
+      route.changed(null);
+      await route.idle();
+      for (const params of daemon.sent)
+        expect(params.expectedCredentialGeneration).toEqual(expect.any(Number));
+      expect(daemon.sent.map((params) => params.entry === null)).toEqual([
+        false,
+        false,
+        false,
+        true,
+      ]);
+      expect(await daemon.held()).toBeNull();
+      expect(route.provisioned()).toBe(false);
+    } finally {
+      await daemon.stop();
+    }
   });
 });

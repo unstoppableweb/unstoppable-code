@@ -1,10 +1,13 @@
 import { stripPendingBind } from './remote-turn-pending-bind';
+import { keepRemoteSeedFields } from './remote-seed-tab-fields';
+import { clearTruncatedForkUsage } from './historical-fork-usage';
 import { prepareOpenCodeVisibleFork } from '@canopy/desktop-shared/lib/opencode-fork-context';
 import type { ModelHarness } from '@canopy/execution-engine/model-harnesses';
 import { randomUUID } from 'node:crypto';
 import { isAbsolute, join, relative, sep } from 'node:path';
 import {
   getExecutionHarnessForModel,
+  getModelSource,
   type ChatTabsFile,
   type PersistedChatTab,
 } from '@canopy/desktop-shared/types';
@@ -44,6 +47,8 @@ export interface ForkOpenWorktreeTabsRequest {
     destinationTab: PersistedChatTab;
     throughMessageId?: string;
   };
+  /** The selected tab comes from another computer (CAN-8896). */
+  remoteCaller?: boolean;
 }
 
 interface ForkOpenWorktreeTabsDependencies {
@@ -357,11 +362,21 @@ async function forkOpenWorktreeTabsLocked(
       createdAt,
     );
     if (!base) continue;
+    // Another computer chooses only settings: lineage, the session fork,
+    // instructions and plan state stay this computer's copy (CAN-8896).
+    const remote = request.remoteCaller === true;
+    const truncated =
+      remote &&
+      selected?.throughMessageId !== undefined &&
+      selected.throughMessageId !== base.forkedFrom?.atMessageId;
+    const callerTab = selected
+      ? stripPendingBind(structuredClone(selected.destinationTab))
+      : undefined;
     const cloned =
-      selected && sourceTab.kind !== 'file'
+      callerTab && sourceTab.kind !== 'file'
         ? {
             ...base,
-            ...stripPendingBind(structuredClone(selected.destinationTab)),
+            ...(remote ? keepRemoteSeedFields(callerTab) : callerTab),
             id,
             messages: [],
           }
@@ -382,7 +397,65 @@ async function forkOpenWorktreeTabsLocked(
       // Optional session fields are omitted from renderer persistence when the
       // selected branch must start fresh. A spread cannot clear the base
       // clone's carried source session, so honor that omission explicitly.
-      if (!selected.destinationTab.sdkSessionId) {
+      if (remote) {
+        if (cloned.forkedFrom && selected.throughMessageId)
+          cloned.forkedFrom.atMessageId = selected.throughMessageId;
+        // A branch moved to another harness can't keep the source's harness
+        // pin: the caller's new model or provider decides it, and a selected
+        // OpenCode provider wins as it does when the session starts.
+        const chosen = { ...cloned };
+        delete chosen.executionHarness;
+        delete chosen.executionHarnessExplicitlyChosen;
+        const sourceHarness = resolvePersistedTabHarness(sourceTab);
+        const chosenHarness =
+          cloned.providerType === 'opencode'
+            ? 'opencode'
+            : resolvePersistedTabHarness(chosen);
+        const providerChanged = cloned.providerType !== sourceTab.providerType;
+        const harnessChanged =
+          (providerChanged || cloned.model !== sourceTab.model) &&
+          chosenHarness !== sourceHarness;
+        if (harnessChanged) {
+          delete cloned.executionHarness;
+          delete cloned.executionHarnessExplicitlyChosen;
+        }
+        // The session resumes only for the same provider and model source,
+        // so a local model's conversation never reaches a hosted one.
+        if (
+          harnessChanged ||
+          providerChanged ||
+          (cloned.model && sourceTab.model
+            ? getModelSource(cloned.model) !== getModelSource(sourceTab.model)
+            : cloned.model !== sourceTab.model)
+        ) {
+          delete cloned.sdkSessionId;
+          delete cloned.claudeForkSessionOnNextSend;
+          if (cloned.forkedFrom) {
+            delete cloned.forkedFrom.resumePointRequired;
+            cloned.forkedFrom.modelContext = 'fresh';
+          }
+        }
+        if (truncated) {
+          // As does usage from the replies it excludes.
+          clearTruncatedForkUsage(cloned.usage);
+          // A pending plan can belong to a dropped turn, as in branchTab.
+          for (const key of [
+            'pendingPlanExit',
+            'pendingPlanExitRequestId',
+            'trackedPlanId',
+            'trackedPlanSource',
+            'trackedPlanReviewStatus',
+            'hasOutstandingProposal',
+          ] as const)
+            delete cloned[key];
+          if (
+            resolvePersistedTabHarness(sourceTab) === 'claude' &&
+            !cloned.sdkSessionId &&
+            cloned.forkedFrom
+          )
+            cloned.forkedFrom.modelContext = 'fresh';
+        }
+      } else if (!selected.destinationTab.sdkSessionId) {
         delete cloned.sdkSessionId;
         delete cloned.claudeForkSessionOnNextSend;
       }
@@ -412,7 +485,9 @@ async function forkOpenWorktreeTabsLocked(
     }
     if (
       sourceTab.kind !== 'file' &&
-      (!selected || resolvePersistedTabHarness(sourceTab) === 'opencode')
+      (!selected ||
+        remote ||
+        resolvePersistedTabHarness(sourceTab) === 'opencode')
     ) {
       const sourceCwd = deps.resolveCwd(
         request.projectId,
@@ -426,16 +501,34 @@ async function forkOpenWorktreeTabsLocked(
       }
       cloned.pendingSystemInstructions = withWorktreeRelocationInstruction(
         resolvePersistedTabHarness(sourceTab) !== 'opencode' &&
+          !truncated &&
           sourceTab.pendingSystemInstructions
           ? structuredClone(sourceTab.pendingSystemInstructions)
           : undefined,
         sourceCwd,
+        // The branch's own repository, which another computer may choose.
         deps.resolveCwd(
           request.projectId,
           request.destinationWorktreeId,
-          sourceTab.selectedRepoId,
+          cloned.selectedRepoId,
         ),
-        { sourceBranch: await sourceBranch },
+        {
+          sourceBranch: await sourceBranch,
+          // Compared as checkouts, so an omitted repository and the
+          // workspace root's id are the same repository.
+          ...(deps.resolveCwd(
+            request.projectId,
+            request.destinationWorktreeId,
+            cloned.selectedRepoId,
+          ) !==
+          deps.resolveCwd(
+            request.projectId,
+            request.destinationWorktreeId,
+            sourceTab.selectedRepoId,
+          )
+            ? { otherRepository: true as const }
+            : {}),
+        },
       );
     }
     if (sourceTab.kind !== 'file') {

@@ -14,6 +14,7 @@ import {
   ONE_WINDOW_CONTROLLER_CHANNELS,
   oneWindowChannelAllowed,
   oneWindowChannelsFor,
+  oneWindowHostChannels,
   oneWindowInvocationAllowed,
   oneWindowSendAllowed,
   ONE_WINDOW_REQUEST_FIELDS,
@@ -481,9 +482,12 @@ it("reads a paired task's summary, plans and live background work only under act
     'tracked-plans:list',
     'worktree-summary:load',
   ]);
-  // Its writes, a plan's own read and output reads stay off the list.
-  for (const channel of [
+  // Its writes, a plan's own read and output reads stay off the list; the
+  // Summary Refresh is summaryRefresh's alone (CAN-8903).
+  expect(ONE_WINDOW_CAPABILITY_CHANNELS.activityReads).not.toContain(
     'worktree-summary:refresh',
+  );
+  for (const channel of [
     'worktree-summary:load-batch',
     'activity:stop-bg-process',
     'tracked-plans:get',
@@ -575,6 +579,44 @@ it("reads a paired task's summary, plans and live background work only under act
   expect(oneWindowPushAllowed('chat:state-changed', [{}])).toBe(true);
 });
 
+it("serves a paired task's Summary Refresh only under summaryRefresh, as an invoke for its own ids (CAN-8903)", () => {
+  expect(ONE_WINDOW_CAPABILITIES).toContain('summaryRefresh');
+  expect([...oneWindowChannelsFor(['summaryRefresh'])]).toEqual([
+    'worktree-summary:refresh',
+  ]);
+  const task = { projectId: 'shop', worktreeId: 'release' };
+  const summaryRefresh = new Set(['summaryRefresh']);
+  expect(
+    oneWindowInvocationAllowed(
+      'worktree-summary:refresh',
+      [task],
+      summaryRefresh,
+    ),
+  ).toBe(true);
+  // Not without its capability, nor for another computer's ids, a Bot's
+  // home or an extra field, nor as a send.
+  expect(
+    oneWindowInvocationAllowed(
+      'worktree-summary:refresh',
+      [task],
+      new Set(['activityReads']),
+    ),
+  ).toBe(false);
+  for (const request of [
+    { ...task, projectId: 'computer-Mb8kQz3Vh2xN0pRt5LwY7a:shop' },
+    { ...task, projectId: 'app-advisor' },
+    { ...task, mode: 'full' },
+  ])
+    expect(
+      oneWindowInvocationAllowed(
+        'worktree-summary:refresh',
+        [request],
+        summaryRefresh,
+      ),
+    ).toBe(false);
+  expect(oneWindowSendAllowed('worktree-summary:refresh', [task])).toBe(false);
+});
+
 it("asks for a paired task's pull request only under pullRequestReads, each refresh and push held to its task's own ids (CAN-7778)", () => {
   expect(ONE_WINDOW_CAPABILITIES).toContain('pullRequestReads');
   expect([...oneWindowChannelsFor(['pullRequestReads'])].sort()).toEqual([
@@ -664,6 +706,209 @@ it("asks for a paired task's pull request only under pullRequestReads, each refr
     [{ ...task, projectId: 'computer-Mb8kQz3Vh2xN0pRt5LwY7a:shop' }],
   ])
     expect(oneWindowPushAllowed(push, args)).toBe(false);
+});
+
+it("opens a paired task's own shells only under terminal, each call held to its fields and the task's ids (CAN-7779)", () => {
+  const channels = [
+    'terminal:task-spawn',
+    'terminal:task-write',
+    'terminal:task-resize',
+    'terminal:task-kill',
+    'terminal:task-list',
+    'terminal:task-read-output',
+  ];
+  expect(ONE_WINDOW_CAPABILITIES).toContain('terminal');
+  expect([...ONE_WINDOW_CAPABILITY_CHANNELS.terminal].sort()).toEqual(
+    [...channels].sort(),
+  );
+  for (const channel of channels) {
+    expect(getRemoteChannelDisposition(channel)).toBe('tunnel');
+    // Never a phone's, a browser's or a hosted controller's.
+    for (const list of [
+      MOBILE_CONTROLLER_CHANNELS,
+      BROWSER_CONTROLLER_CHANNELS,
+      HOSTED_CONTROLLER_CHANNELS,
+    ])
+      expect(list).not.toContain(channel);
+  }
+  // The classic terminal channels, every terminal push and scripts stay off.
+  for (const channel of [
+    'terminal:spawn',
+    'terminal:write',
+    'terminal:resize',
+    'terminal:kill',
+    'terminal:list',
+    'terminal:attach',
+    'terminal:restore',
+    'terminal:load-worktree-state',
+    'terminal:save-worktree-state',
+    'terminal:list-profiles',
+    'terminal:output',
+    'terminal:output-progress',
+    'terminal:spawned',
+    'terminal:exit',
+    'terminal:running-changed',
+    'script:run',
+    'script:stop',
+    'script:output',
+    'script:started',
+    'script:complete',
+    'script:read-run-log',
+    'script:load-worktree-runs',
+  ])
+    expect([channel, oneWindowChannelAllowed(channel)]).toEqual([
+      channel,
+      false,
+    ]);
+  // A host announcing it lets the controller call them; an older one doesn't.
+  const announced = (
+    capabilities: string[],
+  ): ReturnType<typeof HelloResultSchema.parse> =>
+    HelloResultSchema.parse({
+      name: 'Host',
+      platform: 'linux',
+      appVersion: '1',
+      version,
+      features: {
+        controllerProfiles: true,
+        pairingProof: true,
+        hostedDelegation: false,
+        oneWindow: { capabilities },
+      },
+    });
+  for (const channel of channels) {
+    expect(
+      oneWindowHostChannels(announced(['terminal']), version)?.has(channel),
+    ).toBe(true);
+    expect(
+      oneWindowHostChannels(announced(['changes']), version)?.has(channel),
+    ).toBe(false);
+  }
+  const task = { projectId: 'shop', worktreeId: 'release' };
+  const terminalId = '4c755ae3-767a-4750-b392-e4461340780d';
+  const target = { ...task, terminalId };
+  const allowed: [string, Record<string, unknown>][] = [
+    ['terminal:task-spawn', { ...task, cols: 80, rows: 24 }],
+    [
+      'terminal:task-spawn',
+      {
+        ...task,
+        cols: 1000,
+        rows: 1,
+        selectedRepoId: 'api',
+        relativeCwd: 'packages/web',
+        terminalProfileId: 'zsh',
+      },
+    ],
+    ['terminal:task-write', { ...target, data: 'ls\r' }],
+    ['terminal:task-write', { ...target, data: '', idempotencyKey: 'k-1' }],
+    ['terminal:task-resize', { ...target, cols: 120, rows: 40 }],
+    ['terminal:task-kill', target],
+    ['terminal:task-list', task],
+    ['terminal:task-read-output', { ...target, fromSeq: 0 }],
+    ['terminal:task-read-output', { ...target, fromSeq: 2 ** 40 }],
+  ];
+  for (const [channel, request] of allowed) {
+    expect([
+      channel,
+      request,
+      oneWindowInvocationAllowed(channel, [request]),
+    ]).toEqual([channel, request, true]);
+    expect(
+      oneWindowInvocationAllowed(channel, [request], new Set(['terminal'])),
+    ).toBe(true);
+    // Only where the host announced it.
+    expect(
+      oneWindowInvocationAllowed(channel, [request], new Set(['changes'])),
+    ).toBe(false);
+    // Invokes only: a send would get no reply.
+    expect(oneWindowSendAllowed(channel, [request])).toBe(false);
+  }
+  const spawn = { ...task, cols: 80, rows: 24 };
+  const refused: [string, unknown[]][] = [
+    ['terminal:task-spawn', []],
+    ['terminal:task-spawn', [spawn, spawn]],
+    // A command, a path, or any field past its allowlist.
+    ['terminal:task-spawn', [{ ...spawn, initialCommand: 'id' }]],
+    [
+      'terminal:task-spawn',
+      [{ ...spawn, managedCommand: { executable: '/bin/sh', args: [] } }],
+    ],
+    ['terminal:task-spawn', [{ ...spawn, cwd: '/' }]],
+    ['terminal:task-spawn', [{ ...spawn, relativeCwd: '../../etc' }]],
+    ['terminal:task-spawn', [{ ...spawn, relativeCwd: '/etc' }]],
+    ['terminal:task-spawn', [{ ...spawn, terminalProfileId: '/bin/zsh' }]],
+    [
+      'terminal:task-spawn',
+      [{ ...spawn, selectedRepoId: 'computer-Mb8kQz3Vh2xN0pRt5LwY7a:api' }],
+    ],
+    // Sizes the worker refuses.
+    ['terminal:task-spawn', [{ ...spawn, cols: 0 }]],
+    ['terminal:task-spawn', [{ ...spawn, rows: 1001 }]],
+    ['terminal:task-spawn', [{ ...spawn, cols: 1.5 }]],
+    ['terminal:task-spawn', [{ ...spawn, cols: '80' }]],
+    ['terminal:task-spawn', [{ ...task, cols: 80 }]],
+    ['terminal:task-resize', [{ ...target, cols: 80, rows: -1 }]],
+    ['terminal:task-resize', [{ ...target, cols: 80 }]],
+    // Another workspace's, a qualified or a reserved id.
+    ['terminal:task-spawn', [{ ...spawn, projectId: 'app-advisor' }]],
+    [
+      'terminal:task-spawn',
+      [{ ...spawn, projectId: 'bot--01hzy3k5v6w7x8y9z0abcdefgh' }],
+    ],
+    [
+      'terminal:task-spawn',
+      [{ ...spawn, projectId: 'shared-container-viewer' }],
+    ],
+    ['terminal:task-spawn', [{ ...spawn, projectId: 'standalone-chat' }]],
+    [
+      'terminal:task-spawn',
+      [
+        {
+          ...spawn,
+          projectId: 'pipeline-editor',
+          worktreeId: 'pipeline-editor',
+        },
+      ],
+    ],
+    [
+      'terminal:task-list',
+      [{ ...task, projectId: 'computer-Mb8kQz3Vh2xN0pRt5LwY7a:shop' }],
+    ],
+    [
+      'terminal:task-kill',
+      [
+        {
+          ...target,
+          terminalId: `computer-Mb8kQz3Vh2xN0pRt5LwY7a:${terminalId}`,
+        },
+      ],
+    ],
+    ['terminal:task-kill', [{ ...target, terminalId: '../x' }]],
+    ['terminal:task-kill', [task]],
+    ['terminal:task-list', [{ ...task, terminalId }]],
+    // A write's data and key.
+    ['terminal:task-write', [target]],
+    ['terminal:task-write', [{ ...target, data: 7 }]],
+    ['terminal:task-write', [{ ...target, data: 'x'.repeat(64 * 1024 + 1) }]],
+    ['terminal:task-write', [{ ...target, data: 'x', idempotencyKey: '' }]],
+    ['terminal:task-write', [{ ...target, data: 'x', chatId: 'chat-1' }]],
+    // A read's offset.
+    ['terminal:task-read-output', [target]],
+    ['terminal:task-read-output', [{ ...target, fromSeq: -1 }]],
+    ['terminal:task-read-output', [{ ...target, fromSeq: 1.5 }]],
+    ['terminal:task-read-output', [{ ...target, fromSeq: '0' }]],
+    [
+      'terminal:task-read-output',
+      [{ ...target, fromSeq: Number.MAX_SAFE_INTEGER + 1 }],
+    ],
+  ];
+  for (const [channel, args] of refused)
+    expect([channel, args, oneWindowInvocationAllowed(channel, args)]).toEqual([
+      channel,
+      args,
+      false,
+    ]);
 });
 
 it('announces planResolution and planReview, and planResolution admits only the guarded resolution patch (CAN-8569)', () => {
@@ -1019,6 +1264,20 @@ it('holds every one-window call that changes something to a field allowlist (CAN
         ) ||
         // pullRequestReads likewise (CAN-7778).
         new Set<string>(ONE_WINDOW_CAPABILITY_CHANNELS.pullRequestReads).has(
+          channel,
+        ) ||
+        // A task's own shells, each held to its fields (CAN-7779).
+        new Set<string>(ONE_WINDOW_CAPABILITY_CHANNELS.terminal).has(channel) ||
+        // workflowRuns: each read held to its chat's ids and run id (CAN-8572).
+        new Set<string>(ONE_WINDOW_CAPABILITY_CHANNELS.workflowRuns).has(
+          channel,
+        ) ||
+        // workflowAgentTranscripts: the same ids and a safe agent id (CAN-9219).
+        new Set<string>(
+          ONE_WINDOW_CAPABILITY_CHANNELS.workflowAgentTranscripts,
+        ).has(channel) ||
+        // delegationReads: each read held to its delegation's ids (CAN-9185).
+        new Set<string>(ONE_WINDOW_CAPABILITY_CHANNELS.delegationReads).has(
           channel,
         ),
     ).toBe(true);
@@ -1465,4 +1724,195 @@ it('keeps pairing secrets in a canonical fragment and rejects ambiguous inputs',
     buildPairingLink('https://user@example.com', deviceId, key),
   ).toThrow();
   expect(() => buildPairingLink('http://example.com', deviceId, key)).toThrow();
+});
+
+it("reads a chat's workflow agent's transcript only under its own capability, by ids alone (CAN-9219)", () => {
+  const channel = 'activity:read-chat-workflow-agent-transcript';
+  expect([...oneWindowChannelsFor(['workflowAgentTranscripts'])]).toEqual([
+    channel,
+  ]);
+  // A host announcing only workflowRuns serves no agent transcript.
+  const runsOnly = new Set(
+    ONE_WINDOW_CAPABILITIES.filter(
+      (name) => name !== 'workflowAgentTranscripts',
+    ),
+  );
+  const read = {
+    projectId: 'shop',
+    worktreeId: 'release',
+    chatId: 'chat-1',
+    runId: 'wf_9219-run',
+    agentId: 'agent-7_b',
+  };
+  expect(oneWindowInvocationAllowed(channel, [read])).toBe(true);
+  expect(oneWindowInvocationAllowed(channel, [read], runsOnly)).toBe(false);
+  expect(oneWindowSendAllowed(channel, [read])).toBe(false);
+  const refused: unknown[][] = [
+    [],
+    [read, read],
+    [
+      {
+        ...read,
+        transcriptDir:
+          '/Users/demo/.claude/projects/shop/s/subagents/workflows/wf_9219-run',
+      },
+    ],
+    [
+      {
+        projectId: 'shop',
+        worktreeId: 'release',
+        chatId: 'chat-1',
+        runId: 'wf_9219-run',
+      },
+    ],
+    [{ ...read, agentId: '../agent-1' }],
+    [{ ...read, agentId: 'agent/1' }],
+    [{ ...read, agentId: '' }],
+    [{ ...read, agentId: 'a'.repeat(129) }],
+    [{ ...read, agentId: 7 }],
+    [{ ...read, runId: 'task-1' }],
+    [{ ...read, chatId: 'computer-Mb8kQz3Vh2xN0pRt5LwY7a:chat-1' }],
+    [{ ...read, projectId: 'app-advisor' }],
+  ];
+  for (const args of refused)
+    expect(oneWindowInvocationAllowed(channel, args)).toBe(false);
+});
+
+it("reads a chat's workflow run only under its own capability, by ids alone (CAN-8572)", () => {
+  expect([...oneWindowChannelsFor(['workflowRuns'])]).toEqual([
+    'activity:read-chat-workflow-run',
+  ]);
+  // The path-based read and a run agent's transcript stay off.
+  expect(oneWindowChannelAllowed('activity:read-workflow-run')).toBe(false);
+  expect(
+    oneWindowChannelAllowed('activity:read-workflow-agent-transcript'),
+  ).toBe(false);
+  const older = new Set(
+    ONE_WINDOW_CAPABILITIES.filter((name) => name !== 'workflowRuns'),
+  );
+  const read = {
+    projectId: 'shop',
+    worktreeId: 'release',
+    chatId: 'chat-1',
+    runId: 'wf_8572-run',
+  };
+  expect(
+    oneWindowInvocationAllowed('activity:read-chat-workflow-run', [read]),
+  ).toBe(true);
+  expect(
+    oneWindowInvocationAllowed(
+      'activity:read-chat-workflow-run',
+      [read],
+      older,
+    ),
+  ).toBe(false);
+  expect(oneWindowSendAllowed('activity:read-chat-workflow-run', [read])).toBe(
+    false,
+  );
+  const refused: unknown[][] = [
+    [],
+    [read, read],
+    [
+      {
+        ...read,
+        transcriptDir:
+          '/Users/demo/.claude/projects/shop/s/subagents/workflows/wf_8572-run',
+      },
+    ],
+    [{ projectId: 'shop', worktreeId: 'release', runId: 'wf_8572-run' }],
+    [{ ...read, runId: 'task-1' }],
+    [{ ...read, runId: 'wf_../x' }],
+    [{ ...read, chatId: 'computer-Mb8kQz3Vh2xN0pRt5LwY7a:chat-1' }],
+    [{ ...read, projectId: 'computer-Mb8kQz3Vh2xN0pRt5LwY7a:shop' }],
+    [{ ...read, projectId: 'app-advisor' }],
+  ];
+  for (const args of refused)
+    expect(
+      oneWindowInvocationAllowed('activity:read-chat-workflow-run', args),
+    ).toBe(false);
+});
+
+it("reads a delegated agent's transcript only under its own capability, by ids alone (CAN-9185)", () => {
+  expect([...oneWindowChannelsFor(['delegationReads'])]).toEqual([
+    'managed-delegation:transcript-page',
+    'managed-delegation:transcript',
+  ]);
+  // Stopping, messaging and the delegate's changes stay off.
+  for (const channel of [
+    'managed-delegation:stop',
+    'managed-delegation:stop-all',
+    'managed-delegation:message',
+    'managed-delegation:changes',
+  ])
+    expect(oneWindowChannelAllowed(channel)).toBe(false);
+  const older = new Set(
+    ONE_WINDOW_CAPABILITIES.filter((name) => name !== 'delegationReads'),
+  );
+  const read = {
+    projectId: 'shop',
+    worktreeId: 'release',
+    chatId: 'chat-1',
+    delegationId: 'del-1',
+    runGeneration: 2,
+  };
+  const page = { ...read, beforeSequence: 40, limit: 100, sinceRevision: 3 };
+  // A page that names no run reads the latest.
+  const latestPage = {
+    projectId: 'shop',
+    worktreeId: 'release',
+    chatId: 'chat-1',
+    delegationId: 'del-1',
+  };
+  for (const [channel, args] of [
+    ['managed-delegation:transcript', [read]],
+    ['managed-delegation:transcript-page', [read]],
+    ['managed-delegation:transcript-page', [page]],
+    ['managed-delegation:transcript-page', [latestPage]],
+  ] as const) {
+    expect(oneWindowInvocationAllowed(channel, [...args])).toBe(true);
+    expect(oneWindowInvocationAllowed(channel, [...args], older)).toBe(false);
+    expect(oneWindowSendAllowed(channel, [...args])).toBe(false);
+  }
+  const refused: [string, unknown[]][] = [
+    ['managed-delegation:transcript', []],
+    ['managed-delegation:transcript', [read, read]],
+    // No archived or standalone chat's transcript crosses.
+    [
+      'managed-delegation:transcript',
+      [{ ...read, archivedContainerId: 'a-1' }],
+    ],
+    ['managed-delegation:transcript', [{ ...read, standaloneHistory: true }]],
+    // The snapshot names its run; paging fields belong to pages.
+    ['managed-delegation:transcript', [latestPage]],
+    ['managed-delegation:transcript', [{ ...read, limit: 10 }]],
+    ['managed-delegation:transcript-page', [{ ...page, limit: 101 }]],
+    ['managed-delegation:transcript-page', [{ ...page, limit: 0 }]],
+    ['managed-delegation:transcript-page', [{ ...page, beforeSequence: -1 }]],
+    ['managed-delegation:transcript-page', [{ ...page, sinceRevision: 1.5 }]],
+    ['managed-delegation:transcript-page', [{ ...read, runGeneration: 0 }]],
+    ['managed-delegation:transcript-page', [{ ...read, extra: true }]],
+    // Only that computer's own ids, never another's or a Bot's home.
+    [
+      'managed-delegation:transcript-page',
+      [{ ...read, delegationId: 'computer-Mb8kQz3Vh2xN0pRt5LwY7a:del-1' }],
+    ],
+    [
+      'managed-delegation:transcript',
+      [{ ...read, chatId: 'computer-Mb8kQz3Vh2xN0pRt5LwY7a:chat-1' }],
+    ],
+    ['managed-delegation:transcript', [{ ...read, projectId: 'app-advisor' }]],
+    [
+      'managed-delegation:transcript',
+      [
+        {
+          projectId: 'shop',
+          worktreeId: 'release',
+          delegationId: 'del-1',
+          runGeneration: 2,
+        },
+      ],
+    ],
+  ];
+  for (const [channel, args] of refused)
+    expect(oneWindowInvocationAllowed(channel, args)).toBe(false);
 });

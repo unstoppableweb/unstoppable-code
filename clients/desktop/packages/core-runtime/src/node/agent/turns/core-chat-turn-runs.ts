@@ -126,6 +126,17 @@ export interface CoreChatTurnRun {
   readonly settled: Promise<CoreChatTurnRunResult>;
 }
 
+export const CORE_CHAT_HOST_QUITTING = 'core.chat.hostQuitting';
+
+function hostQuittingError(): CanopyOperationError {
+  return new CanopyOperationError({
+    kind: 'unavailable',
+    code: CORE_CHAT_HOST_QUITTING,
+    message: 'The app is quitting, so this chat turn was not started.',
+    retry: { kind: 'never' },
+  });
+}
+
 export class TurnEventOutOfOrderError extends Error {
   constructor() {
     super('A chat turn event arrived out of order.');
@@ -189,6 +200,8 @@ export class CoreChatTurnRuns<Admitted = never> {
   private readonly byTurn = new Map<string, LiveTurnRun>();
   private readonly reserved = new Set<string>();
   private readonly waitObservers = new Set<ChatTurnWaitObserver>();
+  private readonly admitting = new Set<Promise<void>>();
+  private admissionClosed = false;
 
   constructor(
     private readonly options: {
@@ -210,6 +223,36 @@ export class CoreChatTurnRuns<Admitted = never> {
   async begin(
     request: CoreChatTurnBeginRequest<Admitted>,
     runOptions: { signal?: AbortSignal; cancelledBy?: string } = {},
+  ): Promise<CoreChatTurnRun> {
+    if (this.admissionClosed) throw hostQuittingError();
+    let admitted: () => void = () => undefined;
+    const admission = new Promise<void>((resolve) => {
+      admitted = resolve;
+    });
+    this.admitting.add(admission);
+    try {
+      return await this.open(request, runOptions);
+    } finally {
+      this.admitting.delete(admission);
+      admitted();
+    }
+  }
+
+  /**
+   * Refuses every later begin, waits for the begins already admitting, and
+   * returns the runs still live: the set a quit records before it stops any.
+   */
+  async closeAdmission(): Promise<readonly ChatTurnRunRef[]> {
+    this.admissionClosed = true;
+    await Promise.all(Array.from(this.admitting));
+    return Array.from(this.byRunId.values())
+      .filter((live) => !live.settled)
+      .map((live) => live.ref);
+  }
+
+  private async open(
+    request: CoreChatTurnBeginRequest<Admitted>,
+    runOptions: { signal?: AbortSignal; cancelledBy?: string },
   ): Promise<CoreChatTurnRun> {
     const { operations } = this.options;
     const { params } = request;

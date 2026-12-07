@@ -124,6 +124,16 @@ export function runningCatalogRefresh(sourceId: string): string | null {
   return runningRefreshes.get(sourceId) ?? null;
 }
 
+let refreshGeneration = 0;
+
+/** Whether a refresh runs, and a count that moves when one starts or ends (CAN-9057). */
+export function catalogRefreshState(): {
+  running: boolean;
+  generation: number;
+} {
+  return { running: runningRefreshes.size > 0, generation: refreshGeneration };
+}
+
 const MARKETPLACE_NOT_FOUND = /^Marketplace ".*" not found\.$/;
 const UNINSTALL_PENDING =
   'Finish uninstalling this plugin before adding it again.';
@@ -325,6 +335,7 @@ export function createDesktopCatalogMutationHost(
       }),
     refreshSources: async (plan) => {
       const ids = [...plan.updateSourceIds, ...plan.scanOnlySourceIds];
+      refreshGeneration += 1;
       for (const id of ids) runningRefreshes.set(id, plan.operationId);
       const outcome: RefreshSorting = { refreshed: [], failed: [] };
       try {
@@ -365,6 +376,7 @@ export function createDesktopCatalogMutationHost(
           }
         }
       } finally {
+        refreshGeneration += 1;
         for (const id of ids)
           if (runningRefreshes.get(id) === plan.operationId)
             runningRefreshes.delete(id);

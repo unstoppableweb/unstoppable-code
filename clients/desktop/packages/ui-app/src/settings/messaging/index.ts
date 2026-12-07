@@ -6,6 +6,15 @@ export {
   type MessagingThisComputerState,
 } from './messaging-apps-host';
 export {
+  THIS_COMPUTER_SETUP_VALUE,
+  messagingThisComputerSetupFailedText,
+  resolveChannelComputer,
+  withThisComputerOption,
+  type ChannelComputerResolution,
+  type MessagingThisComputerSetupRefusal,
+  type MessagingThisComputerSetupResult,
+} from './this-computer-setup';
+export {
   MessagingAppsSection,
   NO_MESSAGING_CHANNEL,
   type MessagingAppEntry,

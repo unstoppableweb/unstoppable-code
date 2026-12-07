@@ -118,6 +118,26 @@ import {
   type AccountWebhookTokens,
 } from './account-webhook-tokens';
 import {
+  ACCOUNT_WORKFLOW_WEBHOOKS_CATALOG_PATH,
+  ACCOUNT_WORKFLOW_WEBHOOKS_PATH,
+  accountWorkflowWebhookBindingInputSchema,
+  accountWorkflowWebhookCatalogInputSchema,
+  accountWorkflowWebhookCatalogResultSchema,
+  accountWorkflowWebhookDisablePath,
+  accountWorkflowWebhookDisableResultSchema,
+  accountWorkflowWebhookPublishInputSchema,
+  accountWorkflowWebhookPublishResultSchema,
+  accountWorkflowWebhooksReadInputSchema,
+  accountWorkflowWebhooksSchema,
+  accountWorkflowWebhookTokenCreateInputSchema,
+  accountWorkflowWebhookTokenCreateResultSchema,
+  accountWorkflowWebhookTokensPath,
+  type AccountWorkflowWebhookCatalogResult,
+  type AccountWorkflowWebhookPublishResult,
+  type AccountWorkflowWebhooks,
+  type AccountWorkflowWebhookTokenCreateResult,
+} from './account-workflow-webhooks';
+import {
   isGitHubCloudConnectionDto,
   isGitHubCloudConnectResponse,
   GITHUB_CLOUD_CONNECT_INTENTS,
@@ -1194,6 +1214,74 @@ export const ACCOUNT_SETTINGS_OPERATIONS = {
     request: (input) => ({
       method: 'DELETE',
       path: accountWebhookTokenPath(input.tokenId),
+    }),
+  }),
+
+  /* ------------------------------------------------------------------------ */
+  /* Webhooks: workflow webhooks (bindings, setup and their tokens)           */
+  /* ------------------------------------------------------------------------ */
+
+  /** Bindings, newest first; `workflowKey` narrows to one workflow's. */
+  'account.webhook.workflows.read': defineSettingsRead({
+    transport: 'backend',
+    input: accountWorkflowWebhooksReadInputSchema,
+    result: settingsDtoSchema<AccountWorkflowWebhooks>(
+      accountWorkflowWebhooksSchema,
+    ),
+    request: (input) => ({
+      method: 'GET',
+      path:
+        input.workflowKey === undefined
+          ? ACCOUNT_WORKFLOW_WEBHOOKS_PATH
+          : `${ACCOUNT_WORKFLOW_WEBHOOKS_PATH}?workflowKey=${encodeURIComponent(input.workflowKey)}`,
+    }),
+  }),
+  /** One computer's eligible workflows and destinations, read live. */
+  'account.webhook.workflows.catalog.read': defineSettingsRead({
+    transport: 'backend',
+    input: accountWorkflowWebhookCatalogInputSchema,
+    result: settingsDtoSchema<AccountWorkflowWebhookCatalogResult>(
+      accountWorkflowWebhookCatalogResultSchema,
+    ),
+    request: (input) => ({
+      method: 'GET',
+      path: `${ACCOUNT_WORKFLOW_WEBHOOKS_CATALOG_PATH}?remoteId=${encodeURIComponent(input.remoteId)}`,
+    }),
+  }),
+  /** Enable a binding, or approve a new revision of one. Keyed and retryable. */
+  'account.webhook.workflows.publish': defineSettingsWrite({
+    transport: 'backend',
+    input: accountWorkflowWebhookPublishInputSchema,
+    result: settingsDtoSchema<AccountWorkflowWebhookPublishResult>(
+      accountWorkflowWebhookPublishResultSchema,
+    ),
+    request: (input) => ({
+      method: 'POST',
+      path: ACCOUNT_WORKFLOW_WEBHOOKS_PATH,
+      body: input,
+    }),
+  }),
+  /** Disable: new and pending requests never start. */
+  'account.webhook.workflows.disable': defineSettingsWrite({
+    transport: 'backend',
+    input: accountWorkflowWebhookBindingInputSchema,
+    result: accountWorkflowWebhookDisableResultSchema,
+    request: (input) => ({
+      method: 'POST',
+      path: accountWorkflowWebhookDisablePath(input.bindingId),
+    }),
+  }),
+  /** A workflow token for one binding; its value is returned once. */
+  'account.webhook.workflows.tokens.create': defineSettingsWrite({
+    transport: 'backend',
+    input: accountWorkflowWebhookTokenCreateInputSchema,
+    result: settingsDtoSchema<AccountWorkflowWebhookTokenCreateResult>(
+      accountWorkflowWebhookTokenCreateResultSchema,
+    ),
+    request: (input) => ({
+      method: 'POST',
+      path: accountWorkflowWebhookTokensPath(input.bindingId),
+      body: { name: input.name },
     }),
   }),
 

@@ -316,7 +316,8 @@ export function createGitHubCredentialAuthority(
         if (
           purpose !== 'git-push' &&
           purpose !== 'git-fetch' &&
-          purpose !== 'github-api'
+          purpose !== 'github-api' &&
+          purpose !== 'github-api-write'
         )
           return blocked('denied');
         const repository = await options.repository();

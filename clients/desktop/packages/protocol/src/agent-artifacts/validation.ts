@@ -1190,8 +1190,12 @@ export function serializeAgentArtifactReceipts(
   return receipts;
 }
 
-function agentArtifactCarryByteLength(value: AgentArtifactCarryByTurn): number {
-  return new TextEncoder().encode(JSON.stringify(value)).byteLength;
+function utf8ByteLength(text: string): number {
+  return new TextEncoder().encode(text).byteLength;
+}
+
+function jsonByteLength(value: unknown): number {
+  return utf8ByteLength(JSON.stringify(value));
 }
 
 function githubCarrySummary(
@@ -1267,21 +1271,19 @@ export function normalizeAgentArtifactCarryByTurn(
   }
   if (normalizedEntries.length === 0) return undefined;
 
+  // The serialized size of the selection is kept as a running total, so each
+  // step measures one receipt instead of the whole carry (CAN-9294). It
+  // equals the byte length of the result's JSON: `{}`, plus `"turnId":[]`
+  // for each turn with a receipt, the receipts themselves, and the commas
+  // between turns and between one turn's receipts.
   const selected = new Map<string, AgentArtifactCarryReceiptV1[]>();
-  const materializeSelected = (): AgentArtifactCarryByTurn => {
-    const result: AgentArtifactCarryByTurn = {};
-    for (const [turnId] of normalizedEntries) {
-      const receipts = selected.get(turnId);
-      if (receipts?.length) result[turnId] = receipts;
-    }
-    return result;
-  };
-  const selectedFits = (): boolean =>
-    agentArtifactCarryByteLength(materializeSelected()) <=
-    MAX_AGENT_ARTIFACT_CARRY_BYTES;
+  let selectedBytes = jsonByteLength({});
+  let selectedTurns = 0;
   const githubUpgrades: Array<{
-    turnId: string;
-    summary: GitHubWorkflowRunArtifactReceiptV1;
+    selectedReceipts: AgentArtifactCarryReceiptV1[];
+    receiptIndex: number;
+    summaryText: string;
+    summaryBytes: number;
     full: GitHubWorkflowRunArtifactReceiptV1;
   }> = [];
 
@@ -1289,45 +1291,62 @@ export function normalizeAgentArtifactCarryByTurn(
   for (let index = normalizedEntries.length - 1; index >= 0; index -= 1) {
     const [turnId, receipts] = normalizedEntries[index];
     const selectedReceipts: AgentArtifactCarryReceiptV1[] = [];
-    selected.set(turnId, selectedReceipts);
+    const turnBytes = jsonByteLength(turnId) + ':[]'.length;
     for (const receipt of receipts) {
       const summary =
         receipt.kind === 'github_workflow_run'
           ? githubCarrySummary(receipt)
           : undefined;
-      const compact = summary ?? receipt;
-      selectedReceipts.push(compact);
-      if (!selectedFits()) {
-        selectedReceipts.pop();
+      const compactText = JSON.stringify(summary ?? receipt);
+      const compactBytes = utf8ByteLength(compactText);
+      const addedBytes =
+        selectedReceipts.length > 0
+          ? compactBytes + 1
+          : compactBytes + turnBytes + (selectedTurns > 0 ? 1 : 0);
+      if (selectedBytes + addedBytes > MAX_AGENT_ARTIFACT_CARRY_BYTES) {
         continue;
       }
-      if (receipt.kind === 'github_workflow_run' && summary) {
-        githubUpgrades.push({ turnId, summary, full: receipt });
+      if (selectedReceipts.length === 0) selectedTurns += 1;
+      selectedBytes += addedBytes;
+      selectedReceipts.push(summary ?? receipt);
+      if (summary && receipt.kind === 'github_workflow_run') {
+        githubUpgrades.push({
+          selectedReceipts,
+          receiptIndex: selectedReceipts.length - 1,
+          summaryText: compactText,
+          summaryBytes: compactBytes,
+          full: receipt,
+        });
       }
     }
-    if (selectedReceipts.length === 0) selected.delete(turnId);
+    if (selectedReceipts.length > 0) selected.set(turnId, selectedReceipts);
   }
 
   // Spend remaining space on the richest snapshots from the newest turns.
-  for (const { turnId, summary, full } of githubUpgrades) {
-    const selectedReceipts = selected.get(turnId);
-    const receiptIndex = selectedReceipts?.indexOf(summary) ?? -1;
-    if (!selectedReceipts || receiptIndex < 0) continue;
+  for (const upgrade of githubUpgrades) {
     const variants = [
-      full,
-      githubCarryWithoutDefinition(full),
-      githubCarryWithoutJobs(full),
+      upgrade.full,
+      githubCarryWithoutDefinition(upgrade.full),
+      githubCarryWithoutJobs(upgrade.full),
     ];
     for (const variant of variants) {
-      if (JSON.stringify(variant) === JSON.stringify(summary)) continue;
-      selectedReceipts[receiptIndex] = variant;
-      if (selectedFits()) break;
-      selectedReceipts[receiptIndex] = summary;
+      const variantText = JSON.stringify(variant);
+      if (variantText === upgrade.summaryText) continue;
+      const nextBytes =
+        selectedBytes - upgrade.summaryBytes + utf8ByteLength(variantText);
+      if (nextBytes > MAX_AGENT_ARTIFACT_CARRY_BYTES) continue;
+      upgrade.selectedReceipts[upgrade.receiptIndex] = variant;
+      selectedBytes = nextBytes;
+      break;
     }
   }
 
-  const result = materializeSelected();
-  return Object.keys(result).length > 0 ? result : undefined;
+  const result: AgentArtifactCarryByTurn = {};
+  for (const [turnId] of normalizedEntries) {
+    const receipts = selected.get(turnId);
+    if (receipts) result[turnId] = receipts;
+  }
+  return selectedTurns > 0 ? result : undefined;
 }
 
 export function normalizeAgentArtifactNavigationError(

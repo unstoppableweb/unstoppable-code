@@ -169,6 +169,16 @@ export function PipelineSummaryBar({
                   </span>
                 </Fact>
               )}
+              {state.initiator?.kind === 'webhook' && (
+                <Fact label="Started by" dataTestId="pipeline-summary-webhook">
+                  {`Webhook · ${state.initiator.bindingName ?? state.initiator.bindingId}`}
+                </Fact>
+              )}
+              {state.initiator?.kind === 'webhook' && (
+                <Fact label="Webhook request ID" mono>
+                  {state.initiator.runId}
+                </Fact>
+              )}
               {state.pipeline_snapshot.description && (
                 <Fact label="Description">
                   {state.pipeline_snapshot.description}

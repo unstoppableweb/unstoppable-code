@@ -375,7 +375,11 @@ export async function reconcileGitPendingWorktrees(
   getWindow: () => BrowserWindow | null = () => null,
 ): Promise<void> {
   // Replay valid terminal intents even if an unrelated journal is unreadable.
-  await replayJournaledTerminalRetirements();
+  await replayJournaledTerminalRetirements({
+    phase: 'skill-purge-debt-repair',
+    loadQualifies: async () =>
+      (await import('./workspace-deletion')).isSkillPurgeOnlyCleanupDebt,
+  });
   const recovery = await reportDestructiveRecovery();
   for (const record of recovery) {
     if (!record.archiveRecoveryCleanup?.some((entry) => !entry.done)) continue;

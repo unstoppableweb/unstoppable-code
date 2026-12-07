@@ -84,6 +84,17 @@ export const APP_ERROR_CATALOG = {
     },
     summary: 'Remote plan change refused after its pairing ended',
   },
+  // Another device's Summary Refresh whose pairing ended before its run was
+  // scheduled here (CAN-8903).
+  'input.remote_summary_refresh_refused': {
+    kind: 'input',
+    recovery: 'fix_first',
+    copy: {
+      title: 'The paired session no longer authorizes this change.',
+      description: 'Pair with that computer again, then make the change.',
+    },
+    summary: 'Remote summary refresh refused after its pairing ended',
+  },
   // Another device's diff of a file Git ignores on this computer, such as a
   // local .env (CAN-8685). Fixed copy, so the reason survives stable
   // conversion.
@@ -476,6 +487,7 @@ const REMOTE_DISPLAY_APP_ERROR_CODES: ReadonlySet<string> =
     'input.remote_pipeline_editor_refused',
     'input.remote_sidebar_change_refused',
     'input.remote_plan_change_refused',
+    'input.remote_summary_refresh_refused',
     'input.remote_ignored_file_refused',
     'input.remote_delivery_change_refused',
     // About the request; branch rename reads it as a name conflict.

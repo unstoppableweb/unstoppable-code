@@ -228,8 +228,14 @@ export const CORE_WORKSPACE_LIFECYCLE_CALLER_REFUSED_MESSAGE =
 export const CORE_LIFECYCLE_ARCHIVE_CALLER_REFUSED_MESSAGE =
   'This caller cannot archive, restore or delete here.';
 
+/** CAN-9275: the refusal of a caller of another authority, for every command. */
+export const CORE_LIFECYCLE_FOREIGN_AUTHORITY_MESSAGE =
+  'Projects, worktrees and archives here answer only this desktop.';
+
 interface CoreLifecyclePage extends CoreLifecycleWireProfile {
   readonly callerRefusedMessage: string;
+  /** The page's code for a caller of another authority, when it has one. */
+  readonly foreignAuthorityCode?: `core.${string}.${string}`;
   /** Also admits {@link isLocalDesktopAgentActionCaller} (CAN-8697). */
   readonly admitsLocalAgentAction?: true;
 }
@@ -277,6 +283,7 @@ const PAGES: Readonly<
   'core.archive.container.restore': {
     ...ARCHIVES,
     namespace: 'core.archive',
+    foreignAuthorityCode: 'core.archive.foreignAuthority',
     refreshResource: 'core.worktree.list',
   },
 };
@@ -506,9 +513,14 @@ function call(context: CanopyHandlerContext): CoreWorkspaceLifecycleCall {
   return { caller: context.caller, idempotencyKey: key };
 }
 
-/** The lifecycle handlers over `host`; register them only where `host` runs. */
+/**
+ * The lifecycle handlers over `host`; register them only where `host` runs.
+ * `authorityId` is the authority `host` acts for: a caller of any other is
+ * refused before anything runs (CAN-9275).
+ */
 export function createCoreWorkspaceLifecycleHandlers(
   host: CoreWorkspaceLifecycleHost,
+  { authorityId }: { readonly authorityId: string },
 ): CoreWorkspaceLifecycleHandlers {
   const admitted = async <Result>(
     operation: CoreWorkspaceLifecycleCommandName,
@@ -516,6 +528,16 @@ export function createCoreWorkspaceLifecycleHandlers(
     command: () => Promise<Result>,
   ): Promise<Result> => {
     const page = PAGES[operation];
+    if (context.caller.authorityId !== authorityId)
+      throw new CanopyOperationError({
+        kind: 'permission_denied',
+        message: CORE_LIFECYCLE_FOREIGN_AUTHORITY_MESSAGE,
+        ...(page.foreignAuthorityCode !== undefined && {
+          code: page.foreignAuthorityCode,
+        }),
+        details: { reason: 'foreign-authority' },
+        retry: { kind: 'never' },
+      });
     if (
       !isCoreWorkspaceLifecycleCaller(context.caller) &&
       !(

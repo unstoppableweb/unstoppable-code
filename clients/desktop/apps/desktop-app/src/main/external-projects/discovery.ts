@@ -136,7 +136,10 @@ const normalizeDeps: NormalizeDeps = {
       // A definitive negative is distinct from timeout, permission or launch failure.
       if (
         error instanceof Error &&
-        /fatal: not a git repository\b/i.test(error.message)
+        // git 2.56 words a `.git` file that points nowhere differently.
+        /fatal: (?:not a git repository|gitfile does not point to a valid repository)\b/i.test(
+          error.message,
+        )
       ) {
         return null;
       }

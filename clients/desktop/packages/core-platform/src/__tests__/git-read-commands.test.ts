@@ -20,6 +20,10 @@ import {
   planGitReadCommand,
   windowsChildEnvironment,
 } from '../git-read/commands';
+import {
+  isWorkerGitFactRef,
+  isWorkerGitFactRefShape,
+} from '@canopy/protocol/canopy-core';
 
 const ENV = Object.freeze({
   PATH: '/usr/bin',
@@ -130,6 +134,7 @@ const FACT_ROWS: Row<
   [{ kind: 'git-symbolic-head', executable: git }, git, ['symbolic-ref', '--quiet', 'HEAD'], 8 * MiB, 5000, 'graceful', NON_INTERACTIVE], // prettier-ignore
   [{ kind: 'git-ref-object', executable: git, ref: 'refs/heads/topic' }, git, ['rev-parse', '--verify', '--quiet', '--end-of-options', 'refs/heads/topic^{object}'], 8 * MiB, 5000, 'graceful', NON_INTERACTIVE], // prettier-ignore
   [{ kind: 'git-merge-base', executable: git, ref: 'origin/topic' }, git, ['merge-base', '--', 'origin/topic', 'HEAD'], 8 * MiB, 5000, 'graceful', NON_INTERACTIVE], // prettier-ignore
+  [{ kind: 'git-origin-ref-object', executable: git, ref: `refs/remotes/origin/${'t'.repeat(280)}` }, git, ['rev-parse', '--verify', '--quiet', '--end-of-options', `refs/remotes/origin/${'t'.repeat(280)}^{object}`], 8 * MiB, 5000, 'graceful', NON_INTERACTIVE], // prettier-ignore
 ];
 
 const TABLE: Record<'darwin' | 'linux' | 'win32', Row[]> = {
@@ -788,5 +793,76 @@ describe('CAN-6803 bounded fact commands', () => {
         thrown(() => gitRepositoryCommandFor('win32', read)),
       ).toMatchObject({ code: 'unsupported_command' });
     }
+  });
+
+  // CAN-6803: publication derives its origin ref from HEAD, so only that
+  // read drops the caller cap; caller refs keep it.
+  it('keeps the 256-character cap on caller refs and drops only the length rule for the shape check', () => {
+    expect(isWorkerGitFactRef('a'.repeat(256))).toBe(true);
+    expect(isWorkerGitFactRef('a'.repeat(257))).toBe(false);
+    expect(isWorkerGitFactRefShape('a'.repeat(257))).toBe(true);
+  });
+
+  it('reads the origin ref of a branch HEAD names past the caller cap', () => {
+    const branchRef = `refs/heads/${'b'.repeat(250)}`;
+    const command = gitRepositoryCommandFor('linux', {
+      kind: 'origin-ref-object',
+      branchRef,
+    })(git);
+    expect(command).toMatchObject({
+      kind: 'git-origin-ref-object',
+      ref: `refs/remotes/origin/${'b'.repeat(250)}`,
+    });
+    expect(isWorkerGitFactRef(`refs/remotes/origin/${'b'.repeat(250)}`)).toBe(
+      false,
+    );
+    expect(
+      thrown(() =>
+        gitRepositoryCommandFor('win32', {
+          kind: 'origin-ref-object',
+          branchRef,
+        }),
+      ),
+    ).toMatchObject({ code: 'unsupported_command' });
+  });
+
+  it.each([
+    'main',
+    'refs/tags/topic',
+    'refs/remotes/origin/topic',
+    'refs/heads/',
+    'refs/heads/-x/../y',
+    'refs/heads/a..b',
+    'refs/heads/a@{u}',
+    'refs/heads/a~1',
+    'refs/heads/a:b',
+    'refs/heads/a\u0001b',
+    'refs/heads/a//b',
+    'refs/heads/a.lock',
+    'refs/heads/a/',
+    `refs/heads/${'c/'.repeat(2040)}c`,
+  ])(
+    'refuses %s as the branch HEAD names before executable selection',
+    (branchRef) => {
+      expect(
+        thrown(() =>
+          gitRepositoryCommandFor('linux', {
+            kind: 'origin-ref-object',
+            branchRef,
+          }),
+        ),
+      ).toMatchObject({ code: 'invalid_request' });
+    },
+  );
+
+  it('never takes a caller ref as an origin ref', () => {
+    expect(
+      thrown(() =>
+        gitRepositoryCommandFor('linux', {
+          kind: 'origin-ref-object',
+          ref: 'refs/remotes/origin/topic',
+        }),
+      ),
+    ).toMatchObject({ code: 'invalid_request' });
   });
 });

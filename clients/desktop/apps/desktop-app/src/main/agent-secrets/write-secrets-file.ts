@@ -104,7 +104,14 @@ async function gitPlacement(target: string): Promise<GitPlacement | null> {
   const top = await git(dirname(target), ['rev-parse', '--show-toplevel']);
   // Only git saying so proves the file is outside a repository; any other
   // failure (git missing, a damaged config) refuses the write.
-  if (top.code === 128 && /not a git repository/i.test(top.stderr)) return null;
+  // git 2.56 words a `.git` file that points nowhere differently.
+  if (
+    top.code === 128 &&
+    /not a git repository|gitfile does not point to a valid repository/i.test(
+      top.stderr,
+    )
+  )
+    return null;
   if (top.code !== 0 || !top.stdout)
     throw new AgentSecretToolError(
       "git couldn't say whether this path is in a repository, so secrets were not written to it.",

@@ -26,6 +26,26 @@ import type {
   W5WorkspaceManifestEditor,
   W5WorkspaceManifestView,
 } from './ports';
+import type { HookOverrides } from '../../workspace/workspace-config-types';
+
+/**
+ * The host's reader of a stored hook map: the desktop read's own rule, which
+ * drops each action it can't store. Without one, an editor reads no hooks and
+ * its commands change none (every command but the hooks update).
+ */
+export type W5ManifestHookReader = (
+  stored: unknown,
+) => HookOverrides | undefined;
+
+/** A repository's or the workspace's stored hooks, read as the desktop reads them. */
+function readHooks(
+  raw: Readonly<Record<string, unknown>>,
+  readStoredHooks: W5ManifestHookReader | undefined,
+): { hooks?: HookOverrides } {
+  if (!readStoredHooks) return {};
+  const hooks = readStoredHooks(raw.hooks);
+  return hooks === undefined ? {} : { hooks };
+}
 
 /*
  * The daemon's `workspace.json` edit port (W5d1, CAN-5522). The daemon cannot
@@ -103,8 +123,11 @@ function readType(
   return typeof document.repoPath === 'string' ? 'single-repo' : 'multi-repo';
 }
 
-/** The desktop's `normalizeWorkspaceRepo`, without the hooks no command reads. */
-function readRepository(raw: unknown): W5ManifestRepositoryView | null {
+/** The desktop's `normalizeWorkspaceRepo`; hooks only with a normalizer. */
+function readRepository(
+  raw: unknown,
+  readStoredHooks?: W5ManifestHookReader,
+): W5ManifestRepositoryView | null {
   if (!isJsonObject(raw)) return null;
   const { id, name, repoPath, source, manifestUrl } = raw;
   if (
@@ -120,6 +143,7 @@ function readRepository(raw: unknown): W5ManifestRepositoryView | null {
     source: source === 'local' || source === 'manifest' ? source : undefined,
     manifestUrl: typeof manifestUrl === 'string' ? manifestUrl : undefined,
     scripts: readW5ManifestScripts(raw),
+    ...readHooks(raw, readStoredHooks),
   };
 }
 
@@ -133,6 +157,7 @@ interface ParsedManifest {
 /** The fields the commands decide from, as the desktop read normalizes them. */
 export function readW5ManifestView(
   document: Readonly<Record<string, unknown>>,
+  readStoredHooks?: W5ManifestHookReader,
 ): ParsedManifest {
   const stored = new WeakMap<
     W5ManifestRepositoryView,
@@ -142,7 +167,7 @@ export function readW5ManifestView(
   if (Array.isArray(document.repos)) {
     const entries: readonly unknown[] = document.repos;
     for (const entry of entries) {
-      const repo = readRepository(entry);
+      const repo = readRepository(entry, readStoredHooks);
       if (!repo || !isJsonObject(entry)) continue;
       stored.set(repo, entry);
       repos.push(repo);
@@ -163,6 +188,7 @@ export function readW5ManifestView(
       type,
       repos,
       scripts: readW5ManifestScripts(document),
+      ...readHooks(document, readStoredHooks),
       privateMemoryManagedBy:
         privateMemoryManagedBy === 'organization' ? 'organization' : undefined,
       // The desktop read's owner: a malformed binding reads as Personal.
@@ -241,6 +267,7 @@ function writtenRepository(
   repo: W5ManifestRepositoryView,
   parsed: ParsedManifest,
   storedById: ReadonlyMap<string, Record<string, unknown>>,
+  readStoredHooks: W5ManifestHookReader | undefined,
 ): Record<string, unknown> {
   const kept = parsed.stored.get(repo);
   if (kept) return kept;
@@ -257,7 +284,17 @@ function writtenRepository(
     !previousView ||
     JSON.stringify(previousView.scripts ?? null) !==
       JSON.stringify(normalizeScriptInputMap(repo.scripts) ?? null);
-  return scriptsChanged ? withScripts(next, repo.scripts, order) : next;
+  if (scriptsChanged) next = withScripts(next, repo.scripts, order);
+  // Stored hooks keep their bytes unless the change gives the repository new ones.
+  const storedHooks = previous
+    ? readHooks(previous, readStoredHooks).hooks
+    : undefined;
+  if (
+    readStoredHooks &&
+    JSON.stringify(storedHooks ?? null) !== JSON.stringify(repo.hooks ?? null)
+  )
+    next = setKey(next, 'hooks', repo.hooks, order);
+  return next;
 }
 
 /** The stored document with `change`'s keys written as the config write would. */
@@ -265,6 +302,7 @@ export function applyW5ManifestChange(
   document: Readonly<Record<string, unknown>>,
   parsed: ParsedManifest,
   change: W5WorkspaceManifestChange,
+  readStoredHooks?: W5ManifestHookReader,
 ): Record<string, unknown> {
   const order = WORKSPACE_MANIFEST_KEYS;
   let next: Record<string, unknown> = { ...document };
@@ -287,7 +325,9 @@ export function applyW5ManifestChange(
     next = setKey(
       next,
       'repos',
-      change.repos.map((repo) => writtenRepository(repo, parsed, storedById)),
+      change.repos.map((repo) =>
+        writtenRepository(repo, parsed, storedById, readStoredHooks),
+      ),
       order,
     );
   }
@@ -299,6 +339,7 @@ export function applyW5ManifestChange(
       order,
     );
   if (has('scripts')) next = withScripts(next, change.scripts, order);
+  if (has('hooks')) next = setKey(next, 'hooks', change.hooks, order);
   if (has('alwaysShow'))
     next = setKey(next, 'alwaysShow', change.alwaysShow, order);
   if (has('planDetection'))
@@ -333,6 +374,7 @@ export function createW5DaemonManifestEditor(
     WorkspaceManifestRepository,
     'read' | 'serialize' | 'replaceDocument'
   >,
+  readStoredHooks?: W5ManifestHookReader,
 ): W5WorkspaceManifestEditor {
   return {
     async readAuthority(workspaceId) {
@@ -354,7 +396,7 @@ export function createW5DaemonManifestEditor(
             return { status: 'unreadable', message: UNREADABLE_MESSAGE };
           const parsed =
             read.authority === 'ok'
-              ? readW5ManifestView(read.document)
+              ? readW5ManifestView(read.document, readStoredHooks)
               : undefined;
           const decided = await apply(
             parsed?.view ?? DEFAULT_VIEW,
@@ -366,7 +408,12 @@ export function createW5DaemonManifestEditor(
             return { status: 'unreadable', message: UNREADABLE_MESSAGE };
           await repository.replaceDocument(
             workspaceId,
-            applyW5ManifestChange(read.document, parsed, decided.change),
+            applyW5ManifestChange(
+              read.document,
+              parsed,
+              decided.change,
+              readStoredHooks,
+            ),
             read,
           );
           return { status: 'edited', result: decided.result };

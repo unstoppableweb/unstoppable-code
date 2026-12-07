@@ -8,12 +8,14 @@ import {
 } from '@canopy/protocol/messaging-channels';
 import type { SettingsPageProps } from '../pages/page-props';
 import { MessagingAppsSettings } from '../messaging/MessagingAppsSettings';
+import { WebhooksSection } from '../webhook/WebhooksSection';
 import { SlackSectionAbsent } from '../slack/SlackLinkSettings';
 import { GitHubCloudSettings } from './GitHubCloudSettings';
 
 /**
  * `/account/integrations` (Connections): the apps a person messages their
- * computer from, then the accounts agents use. Messaging apps (CAN-9004)
+ * computer from, then Webhooks (message and workflow webhooks, each with its
+ * own Add), then the accounts agents use. Messaging apps (CAN-9004)
  * lists each offered channel under one heading, in two lists: Connected
  * then Available. Accounts holds GitHub for cloud work, driven by the
  * single page-level connection controller, which also handles a GitHub
@@ -35,14 +37,20 @@ export function AccountIntegrationsPage({
   const channels: readonly MessagingChannelId[] =
     messagingChannels?.filter(isMessagingChannelId) ??
     (slack === true ? ['slack'] : []);
+  // The personal webhook is listed under Webhooks, not Messaging apps.
+  const messagingApps = channels.filter((channel) => channel !== 'webhook');
   // Where Slack isn't offered, its absence comes first: arriving from a
   // Slack link, it says why above everything else (and is empty otherwise).
   return (
     <div className="flex flex-col gap-10">
       {channels.includes('slack') ? null : <SlackSectionAbsent />}
-      {channels.length > 0 ? (
-        <MessagingAppsSettings userId={userId} channels={channels} />
+      {messagingApps.length > 0 ? (
+        <MessagingAppsSettings userId={userId} channels={messagingApps} />
       ) : null}
+      <WebhooksSection
+        userId={userId}
+        messageOffered={channels.includes('webhook')}
+      />
       {githubCloud === false ? null : (
         <SettingsRowsSection title="Accounts" dataTestId="connections-accounts">
           <GitHubCloudSettings userId={userId} />

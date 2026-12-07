@@ -432,6 +432,12 @@ importers:
       '@canopy/core-transport':
         specifier: workspace:*
         version: link:../../packages/core-transport
+      '@canopy/execution-engine':
+        specifier: workspace:*
+        version: link:../../packages/execution-engine
+      '@canopy/plugin-interop':
+        specifier: workspace:*
+        version: link:../../packages/plugin-interop
       '@canopy/protocol':
         specifier: workspace:*
         version: link:../../packages/protocol
@@ -641,6 +647,9 @@ importers:
 
   packages/code-graph:
     dependencies:
+      '@canopy/protocol':
+        specifier: workspace:*
+        version: link:../protocol
       js-yaml:
         specifier: ^4.1.1
         version: 4.1.1

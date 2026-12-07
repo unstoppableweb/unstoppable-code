@@ -36,6 +36,8 @@ import type { LifecycleJournalQuarantineRequest } from './lifecycle-journal';
 import type { AutoResumeMetadata } from './transcript-metadata';
 import type { ToolInterruption } from './transcript-metadata';
 export * from './transcript-metadata';
+export * from './transcript-origin-markers';
+import type { RemoteControlChatOriginMarkerKind } from './transcript-origin-markers';
 export * from './worktree-discard';
 export * from './project-deletion-discard';
 import type {
@@ -7130,6 +7132,26 @@ export interface RemoteControlPipelineInputDefinition {
   min?: number;
   max?: number;
   'hint-hide-ui-option'?: boolean;
+  /** Show a picker for this `string` input instead of a text box. */
+  'hint-picker'?: RemoteControlPipelineInputPicker;
+}
+
+/** The pickers a workflow input can ask for (`hint-picker`). */
+export type RemoteControlPipelineInputPicker =
+  | 'project'
+  | 'task'
+  | 'chat'
+  | 'bot';
+
+export function isRemoteControlPipelineInputPicker(
+  value: unknown,
+): value is RemoteControlPipelineInputPicker {
+  return (
+    value === 'project' ||
+    value === 'task' ||
+    value === 'chat' ||
+    value === 'bot'
+  );
 }
 
 /**
@@ -7233,6 +7255,12 @@ function projectRemoteControlPipelineInputs(
           : {}),
         ...(typeof input['hint-hide-ui-option'] === 'boolean'
           ? { 'hint-hide-ui-option': input['hint-hide-ui-option'] }
+          : {}),
+        // Read the source type: the projection drops a `json` type, after
+        // which the field would treat the input as a string.
+        ...((type === undefined || type === 'string') &&
+        isRemoteControlPipelineInputPicker(input['hint-picker'])
+          ? { 'hint-picker': input['hint-picker'] }
           : {}),
         ...(typeof defaultValue === 'string' ||
         typeof defaultValue === 'boolean' ||
@@ -8177,7 +8205,8 @@ export interface RemoteControlChatPart {
     | 'compaction'
     | 'account_switch'
     | 'mods_skipped'
-    | 'voice_turn';
+    | 'voice_turn'
+    | RemoteControlChatOriginMarkerKind;
   /** Free-form per-part data; shape depends on `kind`. */
   data?: unknown;
   /**
@@ -8440,6 +8469,12 @@ export interface RemoteControlChatTurnGroup {
    * collapsed-layout buckets above.
    */
   expandedMessageIds?: string[];
+  /**
+   * Origin markers saved before the chat's first prompt, such as the hook or
+   * automation that started it (CAN-9201). Only the first turn carries them,
+   * and renderers draw them above its prompt.
+   */
+  leadingMessageIds?: string[];
   /** Whether every message in this turn has reached a terminal state. */
   complete?: boolean;
   /** ISO-8601 timestamp set when the user reverted past this turn. */

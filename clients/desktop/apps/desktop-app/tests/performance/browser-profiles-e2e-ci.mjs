@@ -1878,12 +1878,14 @@ export async function withLocalE2ELease(
   operation,
   { env = process.env, signal, acquire = applyDevScriptSafetyWithWait } = {},
 ) {
-  const safety = await acquire({ suite: 'e2e', env, signal });
+  // It measures performance, so it takes the performance lane, which keeps
+  // every other guarded run off the host while it runs.
+  const safety = await acquire({ suite: 'performance', env, signal });
   const owner = { memory: safety.memory, lease: safety.lease?.metadata };
   try {
     assert(
       !safety.ciBypass && !safety.memory.skipped && safety.lease,
-      'Local E2E requires the actual normal e2e lease',
+      'Local E2E requires the actual normal performance lease',
     );
     signal?.throwIfAborted();
     localE2EOwners.add(owner);

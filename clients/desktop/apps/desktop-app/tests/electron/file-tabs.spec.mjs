@@ -395,9 +395,280 @@ async function runIdentityFlow(names, casePair) {
   }
 }
 
+const CHAT_A = 'side-view-chat-a';
+const CHAT_B = 'side-view-chat-b';
+const SIDE_DOCS = [
+  { relativePath: 'docs/doc-one.md', marker: 'side_view_doc_one_marker' },
+  { relativePath: 'docs/doc-two.md', marker: 'side_view_doc_two_marker' },
+];
+
+/**
+ * Two chats, each linking one committed doc. The docs are committed on the
+ * base branch too, so they are not changes that would open the Activity rail.
+ */
+function seedChatScopedDocs() {
+  const userDataDir = mkdtempSync(
+    path.join(os.tmpdir(), 'canopy-file-side-view-'),
+  );
+  let demoSeed;
+  try {
+    demoSeed = seedDemoWorkspaces({ userDataDir, apps: ['ts-pnpm-vite'] });
+    const root = demoSeed.workspaces[0].worktreePath;
+    for (const doc of SIDE_DOCS) {
+      mkdirSync(path.join(root, path.dirname(doc.relativePath)), {
+        recursive: true,
+      });
+      writeFileSync(
+        path.join(root, doc.relativePath),
+        `# ${doc.marker}\n`,
+        'utf8',
+      );
+    }
+    const git = (args, cwd = root) =>
+      execFileSync('git', args, { cwd, stdio: 'pipe' }).toString().trim();
+    git(['add', '--', ...SIDE_DOCS.map((doc) => doc.relativePath)]);
+    git([
+      '-c',
+      'user.name=Canopy E2E',
+      '-c',
+      'user.email=e2e@example.test',
+      'commit',
+      '-q',
+      '-m',
+      'docs',
+    ]);
+    const commonDir = path.resolve(
+      root,
+      git(['rev-parse', '--git-common-dir']),
+    );
+    git(
+      ['merge', '-q', '--ff-only', git(['rev-parse', 'HEAD'])],
+      path.dirname(commonDir),
+    );
+    const linkTo = (doc) =>
+      `[${path.basename(doc.relativePath)}](./${doc.relativePath})`;
+    seedWorktreeChat({
+      userDataDir,
+      workspaceId: PROJECT_ID,
+      worktreeId: WORKTREE_ID,
+      providerType: 'claude',
+      tabs: [
+        {
+          id: CHAT_A,
+          title: 'Chat A',
+          blocks: [{ type: 'text', text: linkTo(SIDE_DOCS[0]) }],
+        },
+        {
+          id: CHAT_B,
+          title: 'Chat B',
+          blocks: [{ type: 'text', text: linkTo(SIDE_DOCS[1]) }],
+        },
+      ],
+      activeTabId: CHAT_A,
+    });
+    const worktreeData = path.join(
+      userDataDir,
+      'workspaces',
+      PROJECT_ID,
+      'worktree-data',
+      WORKTREE_ID,
+    );
+    mkdirSync(worktreeData, { recursive: true });
+    writeFileSync(
+      path.join(worktreeData, 'panel-layout-mode.json'),
+      JSON.stringify({ version: 1, mode: 'advanced' }),
+    );
+    return {
+      userDataDir,
+      demoSeed,
+      layoutPath: path.join(worktreeData, 'panel-layout.json'),
+    };
+  } catch (error) {
+    cleanupDemoWorkspaces(demoSeed);
+    rmSync(userDataDir, { recursive: true, force: true });
+    throw error;
+  }
+}
+
+function serializedLeaves(node) {
+  if (!node) return [];
+  if (node.type === 'leaf') return [node];
+  return node.children.flatMap((child) => serializedLeaves(child));
+}
+
+/** Each group's tabs, active tab and fold, from the live layout store. */
+async function liveGroups(window) {
+  const layout = await window.evaluate(() =>
+    window.__canopyPanelTestApi.getSerializedLayout(),
+  );
+  return serializedLeaves(layout.root).map((leaf) => ({
+    groupId: leaf.groupId,
+    activePanelId: leaf.activePanelId,
+    collapsed: leaf.collapsed,
+    panels: leaf.panels,
+  }));
+}
+
+/** The chat each persisted panel belongs to (`chatScope`), by panel id. */
+function persistedChatScopes(layoutPath) {
+  if (!existsSync(layoutPath)) return {};
+  const file = JSON.parse(readFileSync(layoutPath, 'utf8'));
+  const scopes = {};
+  const visit = (node) => {
+    if (!node) return;
+    if (Array.isArray(node.panels)) {
+      for (const panel of node.panels) {
+        if (panel.chatScope !== undefined) {
+          scopes[panel.panelId] = panel.chatScope;
+        }
+      }
+    }
+    for (const child of node.children ?? []) visit(child);
+  };
+  visit(file.grid?.root);
+  return scopes;
+}
+
+async function selectChat(window, chatTabId) {
+  await window.getByTestId(`panel-tab-panel-chat-${chatTabId}`).click();
+  await expect
+    .poll(async () => {
+      const chat = (await liveGroups(window)).find(
+        (group) => group.groupId === 'group-chat',
+      );
+      return chat?.activePanelId;
+    })
+    .toBe(`panel-chat-${chatTabId}`);
+}
+
+/** Opens a chat's linked doc and returns its file panel id. */
+async function openLinkedDoc(window, chatTabId, doc) {
+  const link = chatPanelLocator(window, chatTabId).getByTestId(
+    'chat-local-file-link',
+  );
+  await expect(link).toBeVisible();
+  await link.click();
+  let panelId = null;
+  await expect
+    .poll(async () => {
+      for (const group of await liveGroups(window)) {
+        const panel = group.panels.find((candidate) =>
+          candidate.instance?.filePath?.endsWith(doc.relativePath),
+        );
+        if (panel) panelId = panel.panelId;
+      }
+      return panelId;
+    })
+    .not.toBeNull();
+  return panelId;
+}
+
 test.describe('file tabs', () => {
   // Each case drives several opening routes and a complete process relaunch.
   test.setTimeout(180_000);
+
+  test("a side group follows the selected chat: it folds when the chat has nothing there and keeps each chat's files", async () => {
+    test.setTimeout(90_000);
+    const { userDataDir, demoSeed, layoutPath } = seedChatScopedDocs();
+    let electronApp;
+    try {
+      ({ electronApp } = await launchCanopy({ userDataDir }));
+      const window = await selectWorktree(electronApp);
+      await expect
+        .poll(() => window.evaluate(() => Boolean(window.__canopyPanelTestApi)))
+        .toBe(true);
+      const sideGroup = async (groupId) =>
+        (await liveGroups(window)).find((group) => group.groupId === groupId);
+      const shownFileTabs = (groupId) =>
+        window
+          .getByTestId(`panel-group-${groupId}`)
+          .locator('[data-testid^="panel-tab-panel-file-"]')
+          .filter({ visible: true });
+
+      // A opens doc 1: it lands in a side group, scoped to A.
+      await selectChat(window, CHAT_A);
+      const docOne = await openLinkedDoc(window, CHAT_A, SIDE_DOCS[0]);
+      const groupId = (await liveGroups(window)).find((group) =>
+        group.panels.some((panel) => panel.panelId === docOne),
+      ).groupId;
+      expect(groupId).not.toBe('group-chat');
+      await expect
+        .poll(async () => (await sideGroup(groupId)).collapsed)
+        .toBe(null);
+      await expectFileContent(window, SIDE_DOCS[0], SIDE_DOCS);
+      await expect
+        .poll(() => persistedChatScopes(layoutPath)[docOne])
+        .toBe(CHAT_A);
+
+      // B has nothing there: the group folds and A's file is not shown.
+      await selectChat(window, CHAT_B);
+      await expect
+        .poll(async () => (await sideGroup(groupId)).collapsed)
+        .not.toBe(null);
+      await expect(
+        window.getByTestId(`panel-tab-${docOne}`).filter({ visible: true }),
+      ).toHaveCount(0);
+
+      // Back to A: the group opens on doc 1.
+      await selectChat(window, CHAT_A);
+      await expect
+        .poll(async () => {
+          const group = await sideGroup(groupId);
+          return [group.collapsed, group.activePanelId];
+        })
+        .toEqual([null, docOne]);
+      await expectFileContent(window, SIDE_DOCS[0], SIDE_DOCS);
+
+      // B opens doc 2: the group opens with only doc 2.
+      await selectChat(window, CHAT_B);
+      const docTwo = await openLinkedDoc(window, CHAT_B, SIDE_DOCS[1]);
+      await expect
+        .poll(async () => {
+          const group = await sideGroup(groupId);
+          return [group.collapsed, group.activePanelId];
+        })
+        .toEqual([null, docTwo]);
+      await expect(shownFileTabs(groupId)).toHaveCount(1);
+      await expect(
+        window.getByTestId(`panel-tab-${docTwo}`).filter({ visible: true }),
+      ).toHaveCount(1);
+      await expectFileContent(window, SIDE_DOCS[1], SIDE_DOCS);
+
+      // B closes doc 2: B stays selected, the group folds, doc 1 stays A's.
+      await window.getByTestId(`panel-tab-close-${docTwo}`).click();
+      await expect
+        .poll(async () => {
+          const groups = await liveGroups(window);
+          const chat = groups.find((group) => group.groupId === 'group-chat');
+          const side = groups.find((group) => group.groupId === groupId);
+          return {
+            selectedChat: chat.activePanelId,
+            folded: side.collapsed !== null,
+            panels: side.panels.map((panel) => panel.panelId),
+          };
+        })
+        .toEqual({
+          selectedChat: `panel-chat-${CHAT_B}`,
+          folded: true,
+          panels: [docOne],
+        });
+      await expect
+        .poll(() => persistedChatScopes(layoutPath)[docOne])
+        .toBe(CHAT_A);
+      await selectChat(window, CHAT_A);
+      await expect
+        .poll(async () => {
+          const group = await sideGroup(groupId);
+          return [group.collapsed, group.activePanelId];
+        })
+        .toEqual([null, docOne]);
+      await expectFileContent(window, SIDE_DOCS[0], SIDE_DOCS);
+    } finally {
+      if (electronApp) await closeCanopy(electronApp, userDataDir);
+      else rmSync(userDataDir, { recursive: true, force: true });
+      cleanupDemoWorkspaces(demoSeed);
+    }
+  });
 
   test('preserves case-sensitive file identity across tree, reveal, diff, links, search and restart', async () => {
     await runIdentityFlow(['A.ts', 'a.ts'], true);

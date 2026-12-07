@@ -2,6 +2,7 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
 import { basename } from 'node:path';
 import {
+  ArchiveContainerUpdateParamsSchema,
   CORE_WORKSPACE_METADATA_GRANTS,
   CoreArchiveContainerRestoreParamsSchema,
   CoreWorkspaceCreateParamsSchema,
@@ -42,6 +43,8 @@ type LifecycleOperation =
   | 'core.worktree.delete'
   | 'core.workspace.delete'
   | 'core.archive.container.restore'
+  // CAN-9252: the window's archive lock.
+  | 'core.archive.container.update'
   | 'core.workspace.sourceRepo.initialize'
   | 'core.workspace.type.convert'
   | 'core.workspace.sourceChanges.apply'
@@ -408,4 +411,38 @@ export function projectedWorkspaceLifecycleCommands(
       );
     },
   };
+}
+
+/**
+ * CAN-9252: the window's archive lock projected as
+ * `core.archive.container.update`, with the write grant for this call only.
+ * The update handler answers it from `run` before it reads the archive list,
+ * so the IPC answer, bytes and announcements stay the direct call's.
+ */
+export function projectArchiveContainerUpdate<T>(
+  target: WorkspaceLifecycleProjectionTarget,
+  request: { workspaceId: string; containerId: string; locked: boolean },
+  run: () => Promise<T>,
+): Promise<T> {
+  const idempotencyKey = randomUUID();
+  const params = ArchiveContainerUpdateParamsSchema.safeParse({
+    workspaceId: request.workspaceId,
+    archiveId: request.containerId,
+    locked: request.locked,
+    _meta: { idempotencyKey },
+  });
+  if (!params.success) return run();
+  return projectWorkspaceLifecycleCommand(
+    'core.archive.container.update',
+    () =>
+      target.dispatcher.instruction(
+        'core.archive.container.update',
+        params.data,
+        {
+          caller: withGrant(target.caller, 'core.archive.write'),
+          metadata: { idempotencyKey },
+        },
+      ),
+    run,
+  );
 }

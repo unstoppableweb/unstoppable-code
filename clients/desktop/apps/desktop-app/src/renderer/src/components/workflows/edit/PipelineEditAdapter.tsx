@@ -92,6 +92,7 @@ import {
   PipelineTriggerSection,
 } from './PipelineEditSections';
 import { replaceSavedDraft } from './replaceSavedDraft';
+import { WorkflowTriggerWebhooks } from './WorkflowTriggerWebhooks';
 import { useWorkflowEditGuard } from './useWorkflowEditGuard';
 import {
   scheduleInputDefaults,
@@ -1418,20 +1419,33 @@ export function PipelineEditAdapter({
           <EmptyState testId="workflow-edit-no-runs" title="No runs yet" />
         )
       ) : id === 'trigger' ? (
-        <PipelineTriggerSection
-          pipeline={info}
-          pipelines={listedPipelines}
-          automations={automations}
-          returnTo={target}
-          triggerTypes={
-            session.pipeline
-              ? getTriggerTypes(session.pipeline.on)
-              : info.triggerTypes
+        <WorkflowTriggerWebhooks
+          info={info}
+          project={
+            worktree === undefined ? null : { projectId: worktree.projectId }
           }
-          {...(onEditTriggers ? { onEditTriggers } : {})}
-          {...(schedules.triggers ? { schedules: schedules.triggers } : {})}
-          {...(workflowApproval ? { workflowApproval } : {})}
-        />
+          manual={(info.triggerTypes ?? []).includes('dispatch')}
+          dirty={session.isDirty}
+          onOpenRun={(): void => setSection('runs')}
+        >
+          {(webhooks) => (
+            <PipelineTriggerSection
+              pipeline={info}
+              pipelines={listedPipelines}
+              automations={automations}
+              returnTo={target}
+              triggerTypes={
+                session.pipeline
+                  ? getTriggerTypes(session.pipeline.on)
+                  : info.triggerTypes
+              }
+              {...(onEditTriggers ? { onEditTriggers } : {})}
+              {...(schedules.triggers ? { schedules: schedules.triggers } : {})}
+              {...(workflowApproval ? { workflowApproval } : {})}
+              {...(webhooks ? { webhooks } : {})}
+            />
+          )}
+        </WorkflowTriggerWebhooks>
       ) : (
         <>
           <PipelineRunsSection

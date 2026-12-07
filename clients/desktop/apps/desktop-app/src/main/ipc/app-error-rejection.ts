@@ -35,6 +35,7 @@ import {
   readIpcOperationFailure,
 } from '@canopy/desktop-shared/ipc/operation-failure';
 import { operationFailurePresentation } from '@canopy/protocol/app-errors/operation-codes';
+import { CanopyErrorReferenceIdSchema } from '@canopy/protocol/canopy-core';
 import {
   RpcClosedError,
   RpcRemoteError,
@@ -43,6 +44,7 @@ import { ProjectsReloadRequiredError } from '../lib/sidebar-save-errors';
 import { W5DaemonHandoffError } from '../lib/w5-handoff-store';
 import { ipcShowsRawErrorDetail } from './app-error-policy';
 import { findInIpcErrorChain } from './error-chain';
+import { carriedDaemonError } from '../canopy-runtime/daemon-error-carrier';
 import { recordIpcRequestFailure } from './ipc-failure-diagnostics';
 import { preservesLegacyErrorText } from './legacy-error-text-contracts';
 import { logMainProcessWarn } from '../lib/main-process-logging';
@@ -238,6 +240,11 @@ export function toIpcRejection(
     let remoteError: AppError | undefined;
     if (thrown instanceof RpcRemoteError && isAppErrorCode(thrown.code)) {
       remoteError = createAppError(thrown.code, { source: ipcSource(channel) });
+      const hostReference = CanopyErrorReferenceIdSchema.safeParse(
+        thrown.referenceId,
+      );
+      if (hostReference.success)
+        remoteError = { ...remoteError, referenceId: hostReference.data };
       try {
         remoteError =
           reportMainAppError(remoteError, {
@@ -246,6 +253,10 @@ export function toIpcRejection(
       } catch {
         /* Reporting is best effort. */
       }
+      // A report merged with a matching one returns that one's reference;
+      // this failure keeps the host's own (CAN-8606).
+      if (hostReference.success)
+        remoteError = { ...remoteError, referenceId: hostReference.data };
     }
     // Only codes safe to show here get this computer's copy (CAN-8365): a
     // code that acts here, such as Restart app, keeps the host's text. The
@@ -325,6 +336,12 @@ export function toIpcRejection(
     // A shape recorded at its origin keeps that origin's identity untouched.
     if (error.recordedBy === undefined)
       error = { ...error, source: error.source ?? ipcSource(channel) };
+    // The daemon's reference for its own failure, so this report, the
+    // renderer and the daemon's record name one failure (CAN-8606).
+    const daemonReference =
+      error.recordedBy === undefined ? daemonErrorReference(thrown) : undefined;
+    if (daemonReference !== undefined)
+      error = { ...error, referenceId: daemonReference };
     // The daemon's dotted code, already grammar-checked by the payload schema;
     // this adds the length cap. Telemetry re-applies its reviewed allowlist.
     // A shape recorded at its origin stays untouched.
@@ -383,6 +400,10 @@ export function toIpcRejection(
     } catch {
       /* Leave shape unrecorded. */
     }
+    // A report merged with a matching one returns that one's reference;
+    // this failure keeps the daemon's own (CAN-8606).
+    if (daemonReference !== undefined)
+      error = { ...error, referenceId: daemonReference };
     // Logged whether or not the report was sent, so local-only and
     // telemetry-off builds still get the line.
     logIpcDefect(error);
@@ -421,4 +442,24 @@ export function toIpcRejection(
       return new Error(raw ? legacy : SAFE_FALLBACK);
     }
   }
+}
+
+/**
+ * The reference the daemon gave a failure it reported (CAN-8606). Only a
+ * daemon client keeps one, and only main's verified daemon connection asks
+ * for them; a reference from anywhere else, or a malformed one, is ignored.
+ * A daemon route or legacy handler that rebuilds the refusal carries the
+ * client error along on its own key, read here and nowhere else.
+ */
+function daemonErrorReference(thrown: unknown): string | undefined {
+  const failure = carriedDaemonError(
+    findInIpcErrorChain(
+      thrown,
+      (value): value is object => carriedDaemonError(value) !== undefined,
+    ),
+  );
+  const parsed = CanopyErrorReferenceIdSchema.safeParse(
+    failure?.payload.referenceId,
+  );
+  return parsed.success ? parsed.data : undefined;
 }

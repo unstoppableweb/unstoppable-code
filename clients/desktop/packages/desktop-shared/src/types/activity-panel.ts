@@ -29,21 +29,13 @@ export const WORKTREE_SUMMARY_BATCH_SIZE_LIMIT = 500;
 import type {
   ChangedFileStatus,
   ChangedFileInfo,
-  TurnDiffTreeRef,
 } from '@canopy/execution-engine/types/changed-files';
+export type { TurnDiffData } from '@canopy/agent-transcript/chat-state/activity-panel';
 export type {
   ChangedFileStatus,
   ChangedFileInfo,
   TurnDiffTreeRef,
 } from '@canopy/execution-engine/types/changed-files';
-
-export interface TurnDiffData {
-  files: ChangedFileInfo[];
-  totalInsertions: number;
-  totalDeletions: number;
-  capturedAt: number;
-  treeRefs?: TurnDiffTreeRef[];
-}
 
 export interface TurnFileDiffRequest {
   projectId: string;
@@ -79,6 +71,19 @@ export type BackgroundProcessKind = 'agent' | 'bash' | 'task' | 'workflow';
 
 export interface BackgroundProcess {
   id: string;
+  /**
+   * Stopped because a read of its paired computer's live tasks no longer
+   * listed it, not by a transcript result: a later read can run it again
+   * (CAN-8927).
+   */
+  stoppedByRead?: true;
+  /** Created by such a read, with no transcript row: the paired cap may drop it. */
+  createdByRead?: true;
+  /**
+   * A read created it and its transcript has since started it: the cap on
+   * rows a read created leaves it (CAN-9401).
+   */
+  transcriptStarted?: true;
   chatId: string;
   toolUseId: string;
   taskId?: string;
@@ -167,6 +172,25 @@ export interface WorkflowRunState {
 export interface ActivityReadWorkflowRunRequest {
   transcriptDir: string;
   runId: string;
+}
+
+/**
+ * A chat's workflow run by ids only (CAN-8572): the host finds its transcript
+ * dir in that chat's own launch receipt, so no path crosses the session.
+ */
+export interface ActivityReadChatWorkflowRunRequest {
+  projectId: string;
+  worktreeId: string;
+  chatId: string;
+  runId: string;
+}
+
+/**
+ * A chat's workflow agent's transcript by ids only (CAN-9219): the run's dir
+ * comes from that chat's own launch receipt, as for its run.
+ */
+export interface ActivityReadChatWorkflowAgentTranscriptRequest extends ActivityReadChatWorkflowRunRequest {
+  agentId: string;
 }
 
 export interface ActivityReadWorkflowAgentTranscriptRequest {

@@ -1,6 +1,18 @@
+import type {
+  CanopySchemaOutput,
+  CoreClientLeaseAcquireParamsSchema,
+} from '@canopy/protocol/canopy-core';
+import {
+  createCanopyLeaseRegistry,
+  type CanopyDaemonClock,
+} from '../../../daemon/leases';
 import { ChatWaitLifecycle, type ChatWaitScope } from '../../waits';
 import {
+  APPROVAL_LEASE_ENDED_REASON,
   CoreApprovalRequests,
+  cancelApprovalsOnLeaseEnd,
+  leaseApprovalPort,
+  leaseChatWaitPresence,
   type ApprovalAuthorityRevisions,
   type ApprovalClientPort,
   type ApprovalDeliveryPresence,
@@ -9,6 +21,7 @@ import {
   type ApprovalRevalidation,
   type ApprovalSettlement,
   type DeliveredApprovalRequest,
+  type LeaseApprovalSink,
   type OpenApprovalRequest,
 } from '..';
 
@@ -745,5 +758,304 @@ describe('CoreApprovalRequests', () => {
       status: 'refused',
       reason: 'not_found',
     });
+  });
+});
+
+type LeaseAcquireParams = CanopySchemaOutput<
+  typeof CoreClientLeaseAcquireParamsSchema
+>;
+
+function leaseClock(): CanopyDaemonClock & { advance(ms: number): void } {
+  let now = 0;
+  const timers = new Set<{ at: number; run: () => void }>();
+  return {
+    now: () => now,
+    setTimer(run, delayMs): { cancel(): void } {
+      const timer = { at: now + delayMs, run };
+      timers.add(timer);
+      return { cancel: () => void timers.delete(timer) };
+    },
+    advance(ms): void {
+      now += ms;
+      for (const timer of Array.from(timers).sort((a, b) => a.at - b.at))
+        if (timer.at <= now && timers.delete(timer)) timer.run();
+    },
+  };
+}
+
+let leaseKey = 0;
+function leaseParams(
+  overrides: Partial<LeaseAcquireParams> = {},
+): LeaseAcquireParams {
+  return {
+    clientInstanceId: 'client-1',
+    interfaceKind: 'desktop',
+    label: 'Desktop',
+    interactive: true,
+    foreground: true,
+    renewalIntervalMs: 15_000,
+    _meta: { idempotencyKey: `key-${(leaseKey += 1)}` },
+    ...overrides,
+  };
+}
+
+interface LeaseSinkDouble extends LeaseApprovalSink<string> {
+  readonly delivered: string[];
+  readonly withdrawn: string[];
+}
+
+function leaseSinkDouble(): LeaseSinkDouble {
+  const sink: LeaseSinkDouble = {
+    delivered: [],
+    withdrawn: [],
+    deliver: (connectionId, request): boolean => {
+      sink.delivered.push(`${connectionId}:${request.requestId}`);
+      return true;
+    },
+    withdraw: (connectionId, requestId): void => {
+      sink.withdrawn.push(`${connectionId}:${requestId}`);
+    },
+  };
+  return sink;
+}
+
+function leaseSetup(
+  options: {
+    revisions?: ApprovalAuthorityRevisions;
+    revalidate?: () => Promise<ApprovalRevalidation>;
+    port?: (port: ApprovalClientPort<string>) => ApprovalClientPort<string>;
+  } = {},
+): {
+  clock: ReturnType<typeof leaseClock>;
+  leases: ReturnType<typeof createCanopyLeaseRegistry>;
+  broker: CoreApprovalRequests<string>;
+  sink: LeaseSinkDouble;
+  chatLease: { id: string | null };
+  open: () => ApprovalRequestHandle;
+} {
+  const clock = leaseClock();
+  const leases = createCanopyLeaseRegistry({}, clock);
+  const chatLease: { id: string | null } = { id: null };
+  const waits = new ChatWaitLifecycle({
+    presence: leaseChatWaitPresence(leases, () => chatLease.id),
+  });
+  let next = 0;
+  const broker = new CoreApprovalRequests<string>({
+    waits,
+    revisions: options.revisions ?? {
+      current: (): number => 1,
+      subscribe: (): (() => void) => (): void => undefined,
+    },
+    newId: (): string => `req-${(next += 1)}`,
+  });
+  cancelApprovalsOnLeaseEnd(leases, broker);
+  const sink = leaseSinkDouble();
+  const open = (): ApprovalRequestHandle => {
+    const leaseId = chatLease.id;
+    if (leaseId === null) throw new Error('No lease serves the chat.');
+    return broker.open({
+      owner: 'session-1',
+      scope: SCOPE,
+      presentation: (requestId): string => `card:${requestId}`,
+      port: (options.port ?? ((port): ApprovalClientPort<string> => port))(
+        leaseApprovalPort(leases, leaseId, sink),
+      ),
+      timeoutMs: null,
+      revalidate:
+        options.revalidate ??
+        ((): Promise<ApprovalRevalidation> => Promise.resolve('prompt')),
+    });
+  };
+  return { clock, leases, broker, sink, chatLease, open };
+}
+
+function leaseAnswer(
+  requestId: string,
+  decision: ApprovalResponse['decision'],
+  connectionId: string,
+): ApprovalResponse {
+  return {
+    requestId,
+    scope: SCOPE,
+    responderId: connectionId,
+    responder: connectionId,
+    policyRevision: 1,
+    decision,
+  };
+}
+
+describe('approvals served through an interface lease (ADR 22a rule 4)', () => {
+  it('an open approval waits through the reconnect grace and is answered by its client after it reconnects', async () => {
+    const { clock, leases, broker, sink, chatLease, open } = leaseSetup();
+    const lease = leases.acquire('conn-1', leaseParams());
+    chatLease.id = lease.leaseId;
+    const handle = open();
+    expect(sink.delivered).toEqual(['conn-1:req-1']);
+
+    leases.detach('conn-1');
+    await flush();
+    clock.advance(9_000);
+    expect(broker.respond(leaseAnswer('req-1', ALLOW_ONCE, 'conn-1'))).toEqual({
+      status: 'refused',
+      reason: 'not_eligible',
+    });
+
+    leases.acquire('conn-2', leaseParams({ previousLeaseId: lease.leaseId }));
+    await flush();
+    expect(sink.delivered).toEqual(['conn-1:req-1', 'conn-2:req-1']);
+    expect(broker.respond(leaseAnswer('req-1', ALLOW_ONCE, 'conn-2'))).toEqual({
+      status: 'accepted',
+    });
+    await expect(handle.settled).resolves.toEqual({
+      state: 'allowed',
+      by: 'client',
+      decision: ALLOW_ONCE,
+    });
+    await flush();
+    expect(sink.withdrawn).toEqual(['conn-1:req-1', 'conn-2:req-1']);
+  });
+
+  it('a lease that moves straight to a new connection shows the open approval there, and only there it may be answered', async () => {
+    const { leases, broker, sink, chatLease, open } = leaseSetup();
+    const lease = leases.acquire('conn-1', leaseParams());
+    chatLease.id = lease.leaseId;
+    const handle = open();
+
+    leases.acquire('conn-2', leaseParams({ previousLeaseId: lease.leaseId }));
+    await flush();
+    expect(sink.delivered).toEqual(['conn-1:req-1', 'conn-2:req-1']);
+    expect(broker.respond(leaseAnswer('req-1', ALLOW_ONCE, 'conn-1'))).toEqual({
+      status: 'refused',
+      reason: 'not_eligible',
+    });
+    expect(broker.respond(leaseAnswer('req-1', ALLOW_ONCE, 'conn-2'))).toEqual({
+      status: 'accepted',
+    });
+    await expect(handle.settled).resolves.toMatchObject({ state: 'allowed' });
+  });
+
+  it('when its lease is evicted after the grace or released, an open approval is denied and taken down where it was shown', async () => {
+    const { clock, leases, sink, chatLease, open } = leaseSetup();
+    const evicted = leases.acquire('conn-1', leaseParams());
+    chatLease.id = evicted.leaseId;
+    const first = open();
+    leases.detach('conn-1');
+    await flush();
+    clock.advance(10_000);
+    await expect(first.settled).resolves.toEqual({
+      state: 'cancelled',
+      reason: APPROVAL_LEASE_ENDED_REASON,
+    });
+    await flush();
+    expect(sink.withdrawn).toEqual(['conn-1:req-1']);
+
+    const released = leases.acquire(
+      'conn-2',
+      leaseParams({ clientInstanceId: 'client-2' }),
+    );
+    chatLease.id = released.leaseId;
+    const second = open();
+    leases.release('conn-2');
+    await expect(second.settled).resolves.toEqual({
+      state: 'cancelled',
+      reason: APPROVAL_LEASE_ENDED_REASON,
+    });
+    await flush();
+    expect(sink.delivered).toEqual(['conn-1:req-1', 'conn-2:req-2']);
+    expect(sink.withdrawn).toEqual(['conn-1:req-1', 'conn-2:req-2']);
+  });
+
+  it('a new approval while its lease is inside the grace fails at once with no client', async () => {
+    const { leases, sink, chatLease, open } = leaseSetup();
+    const lease = leases.acquire('conn-1', leaseParams());
+    chatLease.id = lease.leaseId;
+    leases.detach('conn-1');
+    const handle = open();
+    await expect(handle.settled).resolves.toEqual({
+      state: 'failed',
+      reason: 'no_client',
+    });
+    expect(sink.delivered).toEqual([]);
+  });
+
+  it("an answer from another lease's connection is refused and the request stays open", async () => {
+    const { leases, broker, chatLease, open } = leaseSetup();
+    const lease = leases.acquire('conn-1', leaseParams());
+    leases.acquire('conn-b', leaseParams({ clientInstanceId: 'client-2' }));
+    chatLease.id = lease.leaseId;
+    const handle = open();
+    expect(broker.respond(leaseAnswer('req-1', ALLOW_ONCE, 'conn-b'))).toEqual({
+      status: 'refused',
+      reason: 'not_eligible',
+    });
+    expect(broker.pending().map((request) => request.requestId)).toEqual([
+      'req-1',
+    ]);
+    expect(broker.respond(leaseAnswer('req-1', DENY_ONCE, 'conn-1'))).toEqual({
+      status: 'accepted',
+    });
+    await expect(handle.settled).resolves.toEqual({
+      state: 'denied',
+      by: 'client',
+      decision: DENY_ONCE,
+    });
+  });
+
+  it('a lease that moves while its approval revalidates shows it on the new connection once revalidation settles', async () => {
+    let revision = 1;
+    const onRevision = new Set<(revision: number) => void>();
+    let detachWaits = 0;
+    const { leases, broker, sink, chatLease, open } = leaseSetup({
+      revisions: {
+        current: (): number => revision,
+        subscribe: (listener): (() => void) => {
+          onRevision.add(listener);
+          return (): void => {
+            onRevision.delete(listener);
+          };
+        },
+      },
+      // Revalidation settles on a timer, which only runs if presence yields.
+      revalidate: (): Promise<ApprovalRevalidation> =>
+        new Promise((resolve) => {
+          setTimeout(() => resolve('prompt'), 0);
+        }),
+      port: (port): ApprovalClientPort<string> => ({
+        ...port,
+        presence: {
+          ...port.presence,
+          whenDetached: (signal): Promise<void> => {
+            detachWaits += 1;
+            if (detachWaits > 20) throw new Error('presence never yields');
+            return port.presence.whenDetached(signal);
+          },
+        },
+      }),
+    });
+    const lease = leases.acquire('conn-1', leaseParams());
+    chatLease.id = lease.leaseId;
+    const handle = open();
+    expect(sink.delivered).toEqual(['conn-1:req-1']);
+
+    revision = 2;
+    for (const listener of onRevision) listener(revision);
+    leases.acquire('conn-2', leaseParams({ previousLeaseId: lease.leaseId }));
+    await new Promise((resolve) => {
+      setTimeout(resolve, 10);
+    });
+    await flush();
+
+    expect(detachWaits).toBeLessThanOrEqual(3);
+    expect(sink.delivered).toEqual(['conn-1:req-1', 'conn-2:req-1']);
+    const answer = (responder: string): ApprovalResponse => ({
+      ...leaseAnswer('req-1', ALLOW_ONCE, responder),
+      policyRevision: 2,
+    });
+    expect(broker.respond(answer('conn-1'))).toEqual({
+      status: 'refused',
+      reason: 'not_eligible',
+    });
+    expect(broker.respond(answer('conn-2'))).toEqual({ status: 'accepted' });
+    await expect(handle.settled).resolves.toMatchObject({ state: 'allowed' });
   });
 });

@@ -16,7 +16,11 @@ export function withWorktreeRelocationInstruction(
   instructions: PendingSystemInstruction[] | undefined,
   sourceCwd: string,
   destinationCwd: string,
-  branchContext?: { sourceBranch?: string },
+  branchContext?: {
+    sourceBranch?: string;
+    /** The destination is another repository: its paths don't correspond. */
+    otherRepository?: true;
+  },
 ): PendingSystemInstruction[] {
   const retained = (instructions ?? []).filter(
     (instruction) =>
@@ -42,7 +46,9 @@ export function withWorktreeRelocationInstruction(
             : []),
           `This conversation moved from the working directory at ${JSON.stringify(sourceCwd)} into ${JSON.stringify(destinationCwd)}.`,
           `The current working directory and project root are now ${JSON.stringify(destinationCwd)}.`,
-          `Treat absolute paths under ${JSON.stringify(sourceCwd)} in earlier messages or compacted context as historical references and rewrite them to the equivalent path under ${JSON.stringify(destinationCwd)} before acting.`,
+          branchContext?.otherRepository
+            ? `Absolute paths under ${JSON.stringify(sourceCwd)} in earlier messages or compacted context belong to another repository; treat them as historical references only.`
+            : `Treat absolute paths under ${JSON.stringify(sourceCwd)} in earlier messages or compacted context as historical references and rewrite them to the equivalent path under ${JSON.stringify(destinationCwd)} before acting.`,
           'Do not report or use the source directory as the current working directory.',
         ].join(' '),
       ),

@@ -285,6 +285,29 @@ function settleQueueCommandFailure(
   };
 }
 
+// That computer refuses Run now on a row someone is editing with its busy
+// reason, as it refuses a dispatching row; the row it showed says which
+// (CAN-9145). Any other refusal, such as a row it no longer has, shows as it
+// says.
+const HOST_RUN_NOW_BUSY_REASON =
+  'The queued message is currently being dispatched';
+const PAIRED_RUN_NOW_EDITING =
+  "Couldn't run this message. It's being edited on that computer.";
+function pairedRowEditLocked(
+  sel: { readonly projectId: string; readonly worktreeId: string },
+  chatId: string,
+  entryId: string,
+): boolean {
+  const state = tryChatStoreApi()?.getState();
+  const tab =
+    state && getWorktreeChatContext(state, { ...sel, chatId })?.activeTab;
+  return (
+    tab?.queuedMessages.some(
+      (row) => row.hostQueueEntryId === entryId && row.editLocked === true,
+    ) === true
+  );
+}
+
 /**
  * A paired computer's queued row's Cancel, Steer or move (CAN-8532), under
  * the fence of this press. One that computer didn't answer in time may have
@@ -342,7 +365,16 @@ export async function runPairedQueueAction(
       const { meta, onClick } = getChatToastAttribution({ ...sel, chatId });
       useGitHubStore
         .getState()
-        .addToast(extractIpcErrorMessage(error), 'info', onClick, meta);
+        .addToast(
+          action.kind === 'force' &&
+            extractIpcErrorMessage(error) === HOST_RUN_NOW_BUSY_REASON &&
+            pairedRowEditLocked(sel, chatId, action.entryId)
+            ? PAIRED_RUN_NOW_EDITING
+            : extractIpcErrorMessage(error),
+          'info',
+          onClick,
+          meta,
+        );
     }
   }
 }
@@ -780,6 +812,21 @@ export const createQueueSlice: StateCreator<
         .catch((error: unknown) => {
           // Leave the placeholder intact so the user can retry forcing it.
           reportClientAppError(error);
+        });
+      return;
+    }
+
+    // A paired computer's row runs there, at the revision shown; it never
+    // releases a hold there, which that computer refuses with its reason
+    // (CAN-9145).
+    if (isPairedComputerId(sel.projectId)) {
+      if (targetMessage.hostQueueEntryId)
+        void runPairedQueueAction(sel, chatId, {
+          kind: 'force',
+          entryId: targetMessage.hostQueueEntryId,
+          ...(targetMessage.hostQueueRevision === undefined
+            ? {}
+            : { revision: targetMessage.hostQueueRevision }),
         });
       return;
     }

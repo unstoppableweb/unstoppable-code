@@ -14,6 +14,16 @@ import type {
   ScriptDevServerPattern,
   ScriptLifecyclePhase,
 } from '@canopy/protocol/scripts';
+import type {
+  UsageLimitedChatTarget,
+  TrackedPlanSource,
+  TrackedPlanReviewStatus,
+} from '@canopy/agent-transcript/chat-state/execution-types';
+export type {
+  UsageLimitedChatTarget,
+  TrackedPlanSource,
+  TrackedPlanReviewStatus,
+} from '@canopy/agent-transcript/chat-state/execution-types';
 
 export { normalizeAgentModelConfig } from '@canopy/protocol/agent-model-config';
 export type { AgentModelConfig } from '@canopy/protocol/agent-model-config';
@@ -42,12 +52,6 @@ export type {
 } from '@canopy/core-runtime/node/workspace/workspace-config-types';
 
 export { DEFAULT_CODEX_APP_SERVER_IDLE_TIMEOUT_MINUTES } from '@canopy/protocol/preferences';
-
-export interface UsageLimitedChatTarget {
-  projectId: string;
-  worktreeId: string;
-  chatId: string;
-}
 
 export type AccountChangeResumeReason = Exclude<
   AutoResumeReason,
@@ -151,20 +155,6 @@ export interface CodexSelectedCapabilityRoot {
     path: string;
   };
 }
-
-export type TrackedPlanSource =
-  | 'copilot'
-  | 'antigravity'
-  | 'opencode'
-  | 'cursor'
-  | 'claude'
-  | 'codex'
-  | 'ollama'
-  | 'pipeline'
-  | 'imported'
-  | 'detected';
-
-export type TrackedPlanReviewStatus = 'pending' | 'approved' | 'dismissed';
 
 export type PlanEditSource = 'agent' | 'pipeline';
 

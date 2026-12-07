@@ -962,6 +962,21 @@ export const CLIENT_FEATURE_FLAGS = {
     description:
       "Offers the personal webhook to the Orchestrator (CAN-9006): shows Webhook under Settings → Connections → Messaging apps on web and desktop, lets a person create webhook tokens, and desktop main serves a webhook session's send only while it is on.",
   },
+  canopyDesktopWebhookWorkflows: {
+    key: 'canopy-desktop-webhook-workflows',
+    // Off in every state until workflow webhooks ship: without LaunchDarkly,
+    // when LaunchDarkly is configured but unavailable, and in a local-only
+    // build, since requests reach this computer through the web. It applies
+    // on top of the personal webhook flag: Workflow webhooks shows under
+    // Settings → Connections → Webhooks and on a workflow's Trigger tab only
+    // while both are on.
+    launchDarklyDisabledDefaultValue: false,
+    launchDarklyEnabledUnavailableValue: false,
+    localOnlyDefaultValue: false,
+    ownership: 'both',
+    description:
+      "Offers workflow webhooks: shows Workflow webhooks under Settings → Connections → Webhooks and on a workflow's Trigger tab, lets a person enable a workflow binding and its tokens, accepts the public workflow run and status endpoints, and desktop main serves a workflow webhook session's binding calls only while it is on.",
+  },
   canopySharedAgentSecretRequests: {
     key: 'canopy-shared-agent-secret-requests',
     // On without LaunchDarkly, so development builds and tests can reach the
@@ -1173,6 +1188,7 @@ export type ClientFeatureFlagValues = {
   [CLIENT_FEATURE_FLAGS.canopyDesktopTelegramOrchestratorRequests.key]: boolean;
   [CLIENT_FEATURE_FLAGS.canopyDesktopDiscordOrchestratorRequests.key]: boolean;
   [CLIENT_FEATURE_FLAGS.canopyDesktopWebhookOrchestratorRequests.key]: boolean;
+  [CLIENT_FEATURE_FLAGS.canopyDesktopWebhookWorkflows.key]: boolean;
   [CLIENT_FEATURE_FLAGS.canopyDesktopMemoryLearnFromChats.key]: boolean;
   [CLIENT_FEATURE_FLAGS.canopyDesktopSkillSuggestions.key]: boolean;
   [CLIENT_FEATURE_FLAGS.canopyDesktopDaemonFilesReads.key]: boolean;
@@ -1445,6 +1461,9 @@ export const CLIENT_FEATURE_FLAG_LAUNCHDARKLY_DISABLED_DEFAULTS: ClientFeatureFl
         .launchDarklyDisabledDefaultValue,
     [CLIENT_FEATURE_FLAGS.canopyDesktopWebhookOrchestratorRequests.key]:
       CLIENT_FEATURE_FLAGS.canopyDesktopWebhookOrchestratorRequests
+        .launchDarklyDisabledDefaultValue,
+    [CLIENT_FEATURE_FLAGS.canopyDesktopWebhookWorkflows.key]:
+      CLIENT_FEATURE_FLAGS.canopyDesktopWebhookWorkflows
         .launchDarklyDisabledDefaultValue,
     [CLIENT_FEATURE_FLAGS.canopyDesktopMemoryLearnFromChats.key]:
       CLIENT_FEATURE_FLAGS.canopyDesktopMemoryLearnFromChats
@@ -1719,6 +1738,9 @@ export const CLIENT_FEATURE_FLAG_LAUNCHDARKLY_ENABLED_UNAVAILABLE_DEFAULTS: Clie
     [CLIENT_FEATURE_FLAGS.canopyDesktopWebhookOrchestratorRequests.key]:
       CLIENT_FEATURE_FLAGS.canopyDesktopWebhookOrchestratorRequests
         .launchDarklyEnabledUnavailableValue,
+    [CLIENT_FEATURE_FLAGS.canopyDesktopWebhookWorkflows.key]:
+      CLIENT_FEATURE_FLAGS.canopyDesktopWebhookWorkflows
+        .launchDarklyEnabledUnavailableValue,
     [CLIENT_FEATURE_FLAGS.canopyDesktopMemoryLearnFromChats.key]:
       CLIENT_FEATURE_FLAGS.canopyDesktopMemoryLearnFromChats
         .launchDarklyEnabledUnavailableValue,
@@ -1958,6 +1980,8 @@ export const CLIENT_FEATURE_FLAG_LOCAL_ONLY_DEFAULTS: ClientFeatureFlagValues =
     [CLIENT_FEATURE_FLAGS.canopyDesktopWebhookOrchestratorRequests.key]:
       CLIENT_FEATURE_FLAGS.canopyDesktopWebhookOrchestratorRequests
         .localOnlyDefaultValue,
+    [CLIENT_FEATURE_FLAGS.canopyDesktopWebhookWorkflows.key]:
+      CLIENT_FEATURE_FLAGS.canopyDesktopWebhookWorkflows.localOnlyDefaultValue,
     [CLIENT_FEATURE_FLAGS.canopySharedAgentSecretRequests.key]:
       CLIENT_FEATURE_FLAGS.canopySharedAgentSecretRequests
         .localOnlyDefaultValue,

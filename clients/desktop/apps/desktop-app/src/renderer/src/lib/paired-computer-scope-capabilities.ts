@@ -56,6 +56,7 @@ export const PAIRED_TOKENED_DELIVERY_ROW_ACTIONS: ReadonlySet<ChatInputDeliveryA
  * - `createChat`: New chat, from `+` and ⌘/Ctrl+T (CAN-8567)
  * - `queue`: a queued row's Cancel, Steer and move (CAN-8532)
  * - `queueEdit`: a queued row's Edit (CAN-8586)
+ * - `queueRunNow`: a queued row's Run now (CAN-9145)
  * - `activityReads`: its task's live background tasks, read only (CAN-7777)
  * - `deliveryActions`: a delivery row's Resend and editor (CAN-8532)
  * - `deliveryEditTokens`: with it, the editor's session token and autosave
@@ -79,6 +80,7 @@ export const PAIRED_COMPOSER_CAPABILITIES = [
   'deliveryActions',
   'queueEdit',
   'deliveryEditTokens',
+  'queueRunNow',
 ] as const;
 
 export type PairedComposerCapability =
@@ -106,18 +108,19 @@ export function announcedPairedComputerScopeOptions(
 /**
  * The Activity sections a task on another computer shows (CAN-7777): its
  * agent tasks, from its chats' transcripts; its background processes, whose
- * live status that computer serves under `activityReads`; its summary,
- * read-only, served the same way; and its pull request, read-only, served
- * under `pullRequestReads` (CAN-7778). An older computer shows each as
- * needing an update. Every other section reads this computer's checkout,
- * projects or settings, so it stays off until a capability serves it from
- * that computer.
+ * live status that computer serves under `activityReads`; its summary and
+ * tracked plans, read-only, served the same way; and its pull request,
+ * read-only, served under `pullRequestReads` (CAN-7778). An older computer
+ * shows each as needing an update. Every other section reads this computer's
+ * checkout, projects or settings, so it stays off until a capability serves
+ * it from that computer.
  */
 const PAIRED_ACTIVITY_SECTION_IDS: readonly string[] = [
   'summary',
   'todo',
   'background-processes',
   'pull-request',
+  'plans',
 ];
 
 /**
@@ -145,10 +148,10 @@ const PAIRED_ACTIVITY_SECTION_IDS: readonly string[] = [
  * - New chat (`createChat`, CAN-8567), created by that computer
  * - A queued row's Cancel, Steer and move (`queue`, CAN-8532)
  * - A queued row's Edit (`queueEdit`, CAN-8586)
+ * - A queued row's Run now (`queueRunNow`, CAN-9145)
  *
  * Deferred (explicitly `false` so UI hides them rather than calling local IPC):
  * - Renaming and closing chat tabs: that computer renames and archives them
- * - A queued row's Run now (`CAN-8586`)
  * - Approval-mode settings (`CAN-8345` B2)
  * - Session approval rules (`CAN-8629`), skipping questions and secret entry
  * - Plan mode (`CAN-8360`), attachments, file mentions, files, terminal, browser, etc.
@@ -199,7 +202,7 @@ function buildPairedComputerScopeCapabilities(
     chatPluginSelections:
       options.settings === true && options.pluginCatalog === true,
     chatQueueEdits: options.queueEdit === true,
-    chatQueueRunNow: false,
+    chatQueueRunNow: options.queueRunNow === true,
     chatQueueCancel: options.queue === true,
     chatQueueSteerAndMove: options.queue === true,
     chatDeliveryActions: options.deliveryActions === true,
@@ -276,8 +279,9 @@ export function localComposerPluginControls(chat: {
  * them where that computer's plan write takes it (`planAntigravity`,
  * CAN-8904); it has no proposal mode, as every plan-mode reply but a bare
  * question is a new proposal. An OpenCode plan approves through an atomic
- * send this window doesn't make (CAN-8661). Cursor stays read-only, as
- * desktop doesn't implement it locally either (CAN-8962).
+ * send this window doesn't make (CAN-8661). A Cursor plan isn't approved,
+ * as desktop doesn't implement it locally either (CAN-8962); its card
+ * revises as this computer's does (CAN-9377).
  */
 const PAIRED_APPROVAL_SOURCES: ReadonlySet<string> = new Set([
   'claude',
@@ -353,6 +357,16 @@ export function pairedPlanCard(chat: {
 } {
   if (!chat.paired) return { openPlan: true };
   if (chat.turnActive === true) return { hidden: true, openPlan: false };
+  // A Cursor plan gets this computer's own card: revise it here, with
+  // Implement unavailable, as no computer implements it yet (CAN-8962,
+  // CAN-9377). Its revision is an ordinary send; Cursor has no proposal mode.
+  if (chat.source === 'cursor')
+    return chat.planReview &&
+      chat.tab?.planMode === true &&
+      chat.tab.pendingPlanExit?.source === 'cursor' &&
+      chat.tab.trackedPlanReviewStatus === 'pending'
+      ? { openPlan: false }
+      : { readOnlyHint: 'Revise on the paired computer.', openPlan: false };
   // As the read-only question and approval prompts say it.
   return chat.planReview &&
     // Queued input goes first there, so that computer refuses the

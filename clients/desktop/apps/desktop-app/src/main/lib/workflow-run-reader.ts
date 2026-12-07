@@ -1,5 +1,11 @@
-import { realpathSync } from 'node:fs';
-import { open, readFile, stat } from 'node:fs/promises';
+import { constants as fsConstants, realpathSync } from 'node:fs';
+import {
+  lstat,
+  open,
+  readFile,
+  realpath,
+  type FileHandle,
+} from 'node:fs/promises';
 import { homedir } from 'node:os';
 import {
   basename,
@@ -8,15 +14,23 @@ import {
   join,
   relative,
   resolve,
+  sep,
 } from 'node:path';
+import {
+  isWorkflowLaunchReceipt,
+  parseWorkflowReceipt,
+} from '@canopy/desktop-shared/lib/workflow-receipt';
 import type {
   ActivityReadWorkflowAgentTranscriptResponse,
+  PersistedChatMessage,
   WorkflowAgentProgress,
   WorkflowPhaseInfo,
   WorkflowRunState,
 } from '@canopy/desktop-shared/types';
 
 const SAFE_AGENT_ID_RE = /^[A-Za-z0-9_-]+$/;
+/** An agent id another computer may name: safe and bounded (CAN-9219). */
+export const SAFE_WORKFLOW_AGENT_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
 const MAX_AGENT_TRANSCRIPT_LINES = 20_000;
 const MAX_AGENT_TRANSCRIPT_BYTES = 4 * 1024 * 1024;
 const AGENT_TRANSCRIPT_TAIL_CHUNK_BYTES = 64 * 1024;
@@ -506,16 +520,28 @@ export async function readWorkflowArtifactFile(
   return readFile(validatedPath, 'utf8');
 }
 
+/**
+ * An agent's transcript tail. With `runDir` (a resolved run dir), the file
+ * is opened only inside it (see `openWithinDir`), as another computer's read
+ * is (CAN-9219).
+ */
 export async function readWorkflowAgentTranscript(
   filePath: string,
+  runDir?: string,
 ): Promise<ActivityReadWorkflowAgentTranscriptResponse> {
-  const fileStat = await stat(filePath);
-  if (fileStat.size <= 0) {
-    return { lines: [], truncated: false };
-  }
-
-  const file = await open(filePath, 'r');
+  // Never a blocking open: a FIFO at the path would wait for a writer.
+  const file =
+    runDir === undefined
+      ? await open(
+          filePath,
+          fsConstants.O_RDONLY | (fsConstants.O_NONBLOCK ?? 0),
+        )
+      : await openWithinDir(filePath, runDir);
   try {
+    const fileStat = await file.stat();
+    if (!fileStat.isFile() || fileStat.size <= 0) {
+      return { lines: [], truncated: false };
+    }
     const chunks: Buffer[] = [];
     let position = fileStat.size;
     let bytesBuffered = 0;
@@ -571,6 +597,131 @@ export async function readWorkflowAgentTranscript(
       truncated,
       ...(initialPrompt ? { initialPrompt } : {}),
     };
+  } finally {
+    await file.close();
+  }
+}
+
+/** A workflow run's id: `wf_` and a bounded token, never a path. */
+export const WORKFLOW_RUN_ID_RE = /^wf_[A-Za-z0-9_-]{1,128}$/;
+
+/**
+ * A search of a chat's rows for `runId`'s launch receipt (CAN-8572): the ids
+ * of the chat's Workflow calls, and the dirs receipts name for the run, by
+ * call id. A result names no tool (Claude records it on the call), so a
+ * receipt counts only once its call is known to be the Workflow tool's.
+ */
+export interface WorkflowReceiptSearch {
+  readonly runId: string;
+  readonly calls: Set<string>;
+  readonly dirs: Map<string, string>;
+}
+
+/**
+ * Adds one row's blocks to `search`, and returns the dir once a receipt and
+ * its Workflow call have both been seen: only an absolute dir ending
+ * `subagents/workflows/<runId>`.
+ */
+export function noteWorkflowReceipts(
+  search: WorkflowReceiptSearch,
+  blocks: PersistedChatMessage['blocks'],
+): string | null {
+  for (const block of blocks) {
+    if (block.type === 'tool_use' && block.toolName === 'Workflow')
+      search.calls.add(block.toolUseId);
+    if (block.type !== 'tool_result' || !isWorkflowLaunchReceipt(block.output))
+      continue;
+    const receipt = parseWorkflowReceipt(block.output);
+    const dir = receipt.transcriptDir;
+    if (
+      receipt.runId === search.runId &&
+      dir !== undefined &&
+      isAbsolute(dir) &&
+      resolve(dir).split(sep).slice(-3).join('/') ===
+        `subagents/workflows/${search.runId}`
+    )
+      search.dirs.set(block.toolUseId, resolve(dir));
+  }
+  for (const [call, dir] of search.dirs) if (search.calls.has(call)) return dir;
+  return null;
+}
+
+/**
+ * Opens `filePath` only as a regular file inside `dir` after symlinks
+ * resolve (CAN-8572): the name itself is a regular file, never a link (not
+ * even to a file in the same dir) or a FIFO an open would wait on, and the
+ * opened file must be the one checked (same device and inode).
+ */
+async function openWithinDir(
+  filePath: string,
+  dir: string,
+): Promise<FileHandle> {
+  const checked = await lstat(filePath);
+  if (!checked.isFile())
+    throw new Error('A workflow file must be a regular file.');
+  // `dir` is resolved by the caller. A dir that is a link, or under one,
+  // holds no resolved file, so the check below refuses every file in it.
+  const real = await realpath(filePath);
+  const rel = relative(dir, real);
+  if (rel === '' || rel.startsWith('..') || isAbsolute(rel))
+    throw new Error('A workflow file must stay in its run.');
+  // The name itself is opened, so a link swapped in at it is refused here.
+  const file = await open(
+    filePath,
+    fsConstants.O_RDONLY |
+      (fsConstants.O_NOFOLLOW ?? 0) |
+      (fsConstants.O_NONBLOCK ?? 0),
+  );
+  try {
+    // Checked again once open: the path still resolves to the same name,
+    // that name is the opened file (so a parent swapped for a link before
+    // the open, and still a link, is refused), and it has no other name (a
+    // hard link). A parent swapped to a link and back again between these
+    // checks isn't caught: that takes a local writer racing the read.
+    const opened = await file.stat();
+    const named = await lstat(real);
+    if (
+      !opened.isFile() ||
+      opened.nlink !== 1 ||
+      named.dev !== opened.dev ||
+      named.ino !== opened.ino ||
+      checked.dev !== opened.dev ||
+      checked.ino !== opened.ino ||
+      (await realpath(filePath)) !== real
+    )
+      throw new Error('A workflow file changed while it was opened.');
+    return file;
+  } catch (error) {
+    await file.close();
+    throw error;
+  }
+}
+
+/** A file inside `dir` (see `openWithinDir`), whole or its first bytes. */
+export async function readWithinWorkflowDir(
+  filePath: string,
+  dir: string,
+  maxBytes?: number,
+): Promise<string> {
+  const file = await openWithinDir(filePath, dir);
+  try {
+    if (maxBytes === undefined) return await file.readFile('utf8');
+    const buffer = Buffer.alloc(maxBytes);
+    const { bytesRead } = await file.read(buffer, 0, maxBytes, 0);
+    return buffer.subarray(0, bytesRead).toString('utf8');
+  } finally {
+    await file.close();
+  }
+}
+
+/** A file's modification time, inside `dir` (see `openWithinDir`). */
+export async function modifiedWithinWorkflowDir(
+  filePath: string,
+  dir: string,
+): Promise<number> {
+  const file = await openWithinDir(filePath, dir);
+  try {
+    return (await file.stat()).mtimeMs;
   } finally {
     await file.close();
   }

@@ -7,6 +7,8 @@ import {
   type ReviewCommentThread,
   type ReviewDiffIdentity,
 } from '@canopy/core-runtime/review';
+import type { FileDiffContext } from '@canopy/agent-transcript/chat-state/code-review';
+export type { FileDiffContext } from '@canopy/agent-transcript/chat-state/code-review';
 
 export type {
   CodeReviewAnnotationsArtifact,
@@ -35,17 +37,6 @@ export {
   isReviewCommentThread,
   normalizeCodeReviewFile,
 } from '@canopy/core-runtime/review';
-
-/** A file panel comparison; content is never serialized into tab metadata. */
-export interface FileDiffContext {
-  path: string;
-  repoId?: string;
-  previousPath?: string;
-  source: 'uncommitted' | 'committed' | 'combined' | 'turn';
-  startTree?: string;
-  endTree?: string;
-  turnDiff?: TurnDiffData;
-}
 
 type Assert<T extends true> = T;
 type Equals<A, B> = [A] extends [B] ? ([B] extends [A] ? true : false) : false;

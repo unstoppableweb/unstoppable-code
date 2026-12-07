@@ -212,7 +212,10 @@ export function dispatchedPullRequestCreate(
       !CorePullRequestCreateParamsSchema.safeParse(params).success
     )
       return createPullRequestDirectly(input, binding?.github);
-    const caller = withGrant(resolveCaller(), CORE_PULL_REQUEST_GRANTS.write);
+    const caller = withGrant(
+      resolveCaller(),
+      CORE_PULL_REQUEST_GRANTS.lifecycleWrite,
+    );
     const capture: PullRequestWriteCapture = { kind: 'write' };
     try {
       await runInGitHubProjection(capture, () =>
@@ -318,7 +321,7 @@ export async function updatePullRequestBaseForIpc(
         'core.pullRequest.update',
         { pullRequestId, expectedRevision: current.revision, patch },
         {
-          caller: withGrant(caller, CORE_PULL_REQUEST_GRANTS.write),
+          caller: withGrant(caller, CORE_PULL_REQUEST_GRANTS.lifecycleWrite),
           metadata: { idempotencyKey: randomUUID() },
         },
       ),
@@ -400,7 +403,7 @@ export function dispatchedPullRequestMerge(
             strategy: capture.policy.preferredStrategy,
           },
           {
-            caller: withGrant(caller, CORE_PULL_REQUEST_GRANTS.write),
+            caller: withGrant(caller, CORE_PULL_REQUEST_GRANTS.lifecycleWrite),
             metadata: { idempotencyKey: randomUUID() },
           },
         );

@@ -11,6 +11,7 @@ import {
   PullRequestStateBadge,
 } from '@canopy/ui-shared/components';
 import { pickerKeyHints } from '@canopy/ui-shared/lib/shortcuts';
+import { POSTHOG_REPLAY_BLOCK_CLASS } from '@canopy/desktop-instrumentation/posthog-replay-privacy';
 import { openUrlExternally } from './openUrlExternally';
 import { prPickerOptionMatches } from './prPickerModel';
 
@@ -19,21 +20,28 @@ interface PrPickerProps {
   onClose: () => void;
 }
 
-// Stable across renders: PickerSearchList keys its active-row reset on them.
-function optionKey(option: PrPickerOption): string {
-  return `${option.repoId}-${option.prNumber}`;
-}
-
 function optionLabel(option: PrPickerOption): string {
   return `${option.repoName} #${option.prNumber}`;
 }
 
-function optionTestId(option: PrPickerOption): string {
-  return `pr-picker-option-${optionKey(option)}`;
-}
-
 /** Search the open pull requests, then open one in the browser. */
 export function PrPicker({ options, onClose }: PrPickerProps): JSX.Element {
+  // Stable across renders: PickerSearchList keys its active-row reset on
+  // them, and builds each row's DOM id from them. Another computer's repo
+  // id is its own text, so its rows are keyed by place (CAN-9196).
+  function optionKey(option: PrPickerOption): string {
+    return option.pairedKey === undefined
+      ? `${option.repoId}-${option.prNumber}`
+      : `paired-${options.indexOf(option)}`;
+  }
+  function optionTestId(option: PrPickerOption): string {
+    return `pr-picker-option-${optionKey(option)}`;
+  }
+  // Another computer's repository, number and title stay out of session
+  // replay; the picker's title and controls don't show them (CAN-9196).
+  const content = (option: PrPickerOption): string | undefined =>
+    option.pairedKey === undefined ? undefined : POSTHOG_REPLAY_BLOCK_CLASS;
+
   function chooseOption(option: PrPickerOption): void {
     openUrlExternally(option.prUrl);
     onClose();
@@ -63,12 +71,14 @@ export function PrPicker({ options, onClose }: PrPickerProps): JSX.Element {
               <PickerOptionContent>
                 <PickerOptionLabel
                   // Keep prefix/value text nodes: merging them changes native shaping/clipping.
-                  meta={<>#{option.prNumber}</>}
+                  meta={
+                    <span className={content(option)}>#{option.prNumber}</span>
+                  }
                 >
-                  {option.repoName}
+                  <span className={content(option)}>{option.repoName}</span>
                 </PickerOptionLabel>
                 <PickerOptionDescription>
-                  {option.prTitle}
+                  <span className={content(option)}>{option.prTitle}</span>
                 </PickerOptionDescription>
               </PickerOptionContent>
               <PickerOptionTrailing>

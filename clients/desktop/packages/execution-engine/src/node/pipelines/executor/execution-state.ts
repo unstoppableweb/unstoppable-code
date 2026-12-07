@@ -2364,6 +2364,18 @@ export function normalizeExecutionInitiator(
       const chat = normalizeAgentChatAddress(value.chat);
       return chat ? { kind: 'agent', chat } : undefined;
     }
+    case 'webhook': {
+      const bindingId = nonEmptyString(value.bindingId);
+      const runId = nonEmptyString(value.runId);
+      if (!bindingId || !runId) return undefined;
+      const bindingName = nonEmptyString(value.bindingName);
+      return {
+        kind: 'webhook',
+        bindingId,
+        runId,
+        ...(bindingName ? { bindingName } : {}),
+      };
+    }
     default:
       return undefined;
   }

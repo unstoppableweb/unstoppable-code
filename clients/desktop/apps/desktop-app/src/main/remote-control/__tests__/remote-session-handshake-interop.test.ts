@@ -79,10 +79,24 @@ import {
   RpcPublicError,
 } from '../transport/rpc-peer';
 import { toIpcRejection } from '../../ipc/app-error-rejection';
+import {
+  rethrowLegacyFileIndexError,
+  rethrowLegacyFileTreeError,
+} from '../../ipc/file-tree';
+import { rethrowLegacyFileReadError } from '../../ipc/file-preview';
+import { carriedDaemonError } from '../../canopy-runtime/daemon-error-carrier';
+import { normalizeDaemonFilesError } from '../../canopy-runtime/daemon-files-route';
+import { readIpcOperationFailure } from '@canopy/desktop-shared/ipc/operation-failure';
 import type * as BridgeWindowModule from '../host/bridge-window';
 import * as appErrorRecording from '@canopy/desktop-instrumentation/electron/main';
 import { AppErrorSchema, classifyError } from '@canopy/protocol/app-errors';
 import { ipcResultCorpus } from './helpers/ipc-result-corpus';
+import { CanopyClientError } from '@canopy/core-client';
+import { CanopyOperationError } from '@canopy/core-runtime';
+import type { AppError } from '@canopy/protocol/app-errors';
+import * as preloadAppErrors from '../../../preload/ipc-app-errors';
+import * as rendererAppErrors from '../../../renderer/src/lib/ipc-app-error';
+import type * as RpcPeerModule from '../transport/rpc-peer';
 import {
   ManualScheduler,
   MemoryRelayHub,
@@ -1932,6 +1946,522 @@ describe('controller connection and pairing against a desktop host', () => {
       expect(harness.pairRequests).toHaveLength(0);
       harness.controllerSessions.dispose();
       harness.host.dispose();
+    }
+  });
+});
+
+describe('a daemon failure reference through main, preload and the renderer (CAN-8606)', () => {
+  const REFERENCE = 'ERR-0123ABCD';
+  const CHANNEL = 'mcp-servers:rewrite-refs';
+  const FAILURE = {
+    kind: 'unavailable',
+    message: "Couldn't move every project and chat to the new MCP server.",
+    code: 'core.catalog.mcpServer.rewriteIncomplete',
+    retry: { kind: 'never' },
+  } as const;
+
+  let report: jest.SpiedFunction<typeof appErrorRecording.reportMainAppError>;
+  beforeEach(() => {
+    report = jest.spyOn(appErrorRecording, 'reportMainAppError');
+  });
+  afterEach(() => {
+    report.mockRestore();
+    Reflect.deleteProperty(globalThis, 'window');
+  });
+
+  /** Main's rejection as Electron hands it to preload, then to the renderer. */
+  function presented(thrown: unknown): {
+    reported: AppError | undefined;
+    rendered: AppError | undefined;
+  } {
+    const rejection = toIpcRejection(CHANNEL, thrown);
+    let restored: unknown;
+    try {
+      preloadAppErrors.restoreIpcAppError(
+        new Error(
+          `Error invoking remote method '${CHANNEL}': ${String(rejection)}`,
+        ),
+      );
+    } catch (error) {
+      restored = error;
+    }
+    Reflect.set(globalThis, 'window', {
+      appErrors: {
+        resolve: preloadAppErrors.resolveIpcAppError,
+        resolveOperationFailure: preloadAppErrors.resolveIpcOperationFailure,
+      },
+    });
+    const reported = AppErrorSchema.safeParse(report.mock.calls.at(-1)?.[0]);
+    return {
+      reported: reported.success ? reported.data : undefined,
+      rendered: rendererAppErrors.resolveIpcAppError(restored),
+    };
+  }
+
+  it("keeps the daemon's reference in main's report, preload's appErrors.resolve lookup and the renderer's error", () => {
+    const { reported, rendered } = presented(
+      new CanopyClientError({ ...FAILURE, referenceId: REFERENCE }),
+    );
+    expect(reported?.referenceId).toBe(REFERENCE);
+    expect(rendered?.referenceId).toBe(REFERENCE);
+    expect(rendered?.code).toBe(reported?.code);
+  });
+
+  it('gives a reference from anything but a daemon client, or a malformed one, a new reference of its own', () => {
+    const malformed = new CanopyClientError(FAILURE);
+    Object.defineProperty(malformed, 'payload', {
+      value: { ...FAILURE, referenceId: 'ERR-forged' },
+    });
+    for (const thrown of [
+      new CanopyOperationError({ ...FAILURE, referenceId: REFERENCE }),
+      Object.assign(new Error(FAILURE.message), {
+        payload: { ...FAILURE, referenceId: REFERENCE },
+      }),
+      malformed,
+    ]) {
+      const { reported, rendered } = presented(thrown);
+      expect(reported?.referenceId).toMatch(/^ERR-[0-9A-HJKMNP-TV-Z]{8}$/);
+      expect(reported?.referenceId).not.toBe(REFERENCE);
+      expect(rendered?.referenceId).toBe(reported?.referenceId);
+    }
+  });
+
+  it("keeps each failure's daemon reference when matching failures share one report", () => {
+    // Capture is off in tests, so the report is given the shape the handler
+    // returns for a matching report (handler.ts report(): the first
+    // failure's reference, already recorded).
+    report.mockImplementationOnce((value) => ({
+      error: {
+        ...AppErrorSchema.parse(value),
+        referenceId: 'ERR-AAAAAAAA',
+        recordedBy: 'main' as const,
+      },
+      disposition: 'counted',
+    }));
+    const { rendered } = presented(
+      new CanopyClientError({ ...FAILURE, referenceId: 'ERR-BBBBBBBB' }),
+    );
+    expect(rendered?.referenceId).toBe('ERR-BBBBBBBB');
+    expect(rendered?.recordedBy).toBe('main');
+  });
+
+  describe('a routed Files refusal and the legacy rethrows', () => {
+    const ROUTED = 'ERR-AAAAAAAA';
+    /** The route normalizes once per attempt and again as the read fails. */
+    function routed(
+      daemon: CanopyClientError,
+      operation: 'directory' | 'roots' = 'directory',
+    ): CanopyOperationError {
+      return normalizeDaemonFilesError(
+        operation,
+        normalizeDaemonFilesError(operation, daemon),
+      );
+    }
+    function thrownBy(
+      rethrow: (error: unknown) => never,
+      error: unknown,
+    ): unknown {
+      try {
+        rethrow(error);
+      } catch (thrown) {
+        return thrown;
+      }
+      throw new Error('The rethrow returned');
+    }
+    /** What the renderer shows, less the reference and the time it was made. */
+    function shown(thrown: unknown): Record<string, unknown> {
+      const { rendered } = presented(thrown);
+      const rest: Record<string, unknown> = { ...rendered };
+      Reflect.deleteProperty(rest, 'referenceId');
+      Reflect.deleteProperty(rest, 'occurredAt');
+      return rest;
+    }
+
+    const refused = (): CanopyOperationError =>
+      routed(
+        new CanopyClientError({
+          kind: 'not_found',
+          message: "Couldn't find that folder.",
+          retry: { kind: 'never' },
+          referenceId: ROUTED,
+        }),
+      );
+    const rootChanged = (): CanopyOperationError =>
+      routed(
+        new CanopyClientError({
+          kind: 'not_found',
+          code: 'worker.filesystem.roots.notFound',
+          message: 'That root is gone.',
+          retry: { kind: 'never' },
+          referenceId: ROUTED,
+        }),
+        'roots',
+      );
+
+    it.each([
+      ['the normalized refusal', (): unknown => refused()],
+      [
+        'the file-tree rethrow',
+        (): unknown => thrownBy(rethrowLegacyFileTreeError, refused()),
+      ],
+      [
+        "file-index:get's rethrow of a changed root",
+        (): unknown => thrownBy(rethrowLegacyFileIndexError, rootChanged()),
+      ],
+      [
+        'the file-preview rethrow',
+        (): unknown => thrownBy(rethrowLegacyFileReadError, refused()),
+      ],
+    ])("keeps the daemon's reference on %s", (_path, thrown) => {
+      const { reported, rendered } = presented(thrown());
+      expect(reported?.referenceId).toBe(ROUTED);
+      expect(rendered?.referenceId).toBe(ROUTED);
+    });
+
+    it('presents each legacy rethrow exactly as it did before the reference was carried', () => {
+      const before = classifyError(
+        new Error('That root is gone.'),
+        'external.state_changed',
+      );
+      expect(
+        shown(thrownBy(rethrowLegacyFileIndexError, rootChanged())),
+      ).toEqual(shown(before));
+      expect(shown(before)).toMatchObject({ code: 'external.state_changed' });
+
+      const full = routed(
+        new CanopyClientError({
+          kind: 'resource_exhausted',
+          message: 'The disk is full.',
+          details: { errno: 'ENOSPC' },
+          retry: { kind: 'never' },
+          referenceId: ROUTED,
+        }),
+      );
+      const fullBefore = Object.assign(new Error('The disk is full.'), {
+        code: 'ENOSPC',
+      });
+      const fullAfter = thrownBy(rethrowLegacyFileTreeError, full);
+      expect(fullAfter).toMatchObject({
+        message: 'The disk is full.',
+        code: 'ENOSPC',
+      });
+      expect(shown(fullAfter)).toEqual(shown(fullBefore));
+
+      expect(shown(thrownBy(rethrowLegacyFileReadError, full))).toEqual(
+        shown(new Error('The disk is full.')),
+      );
+    });
+
+    it('never presents a code the operation does not declare', () => {
+      const failure = routed(
+        new CanopyClientError({
+          ...FAILURE,
+          retry: { kind: 'same_request' },
+          referenceId: ROUTED,
+        }),
+      );
+      expect(readIpcOperationFailure(failure)).toEqual({
+        status: 'unavailable',
+        retry: { kind: 'never' },
+      });
+      const legacy = [
+        thrownBy(rethrowLegacyFileTreeError, failure),
+        thrownBy(rethrowLegacyFileIndexError, failure),
+        thrownBy(rethrowLegacyFileReadError, failure),
+      ];
+      for (const thrown of legacy)
+        expect(readIpcOperationFailure(thrown)).toBeUndefined();
+      for (const thrown of [failure, ...legacy]) {
+        const { reported, rendered } = presented(thrown);
+        expect(JSON.stringify([reported, rendered])).not.toContain(
+          FAILURE.code,
+        );
+      }
+    });
+
+    it('ignores a daemon error carried under any other key, the global-registry symbol included', () => {
+      const spoof = new Error("Couldn't find that folder.");
+      Object.defineProperty(spoof, Symbol.for('canopy.daemonClientError'), {
+        value: new CanopyClientError({
+          kind: 'not_found',
+          message: "Couldn't find that folder.",
+          retry: { kind: 'never' },
+          referenceId: ROUTED,
+        }),
+      });
+      expect(carriedDaemonError(spoof)).toBeUndefined();
+      const { reported, rendered } = presented(spoof);
+      expect(reported?.referenceId).toMatch(/^ERR-[0-9A-HJKMNP-TV-Z]{8}$/);
+      expect(reported?.referenceId).not.toBe(ROUTED);
+      expect(rendered?.referenceId).toBe(reported?.referenceId);
+    });
+
+    it("still rethrows an in-process failure's host error, and carries nothing without a daemon error", () => {
+      const host = new Error('ENOENT: no such file or directory');
+      const local = new CanopyOperationError(
+        { kind: 'not_found', message: 'Missing.', retry: { kind: 'never' } },
+        host,
+      );
+      expect(thrownBy(rethrowLegacyFileTreeError, local)).toBe(host);
+      expect(thrownBy(rethrowLegacyFileReadError, local)).toBe(host);
+      const bare = thrownBy(
+        rethrowLegacyFileTreeError,
+        new CanopyOperationError({
+          kind: 'not_found',
+          message: 'Missing.',
+          retry: { kind: 'never' },
+        }),
+      );
+      expect(bare).toBeInstanceOf(Error);
+      expect(carriedDaemonError(bare)).toBeUndefined();
+      expect(bare).not.toHaveProperty('cause');
+    });
+  });
+});
+
+describe("a paired host's failure reference on the controlling desktop (CAN-8606)", () => {
+  const REFERENCE_SHAPE = /^ERR-[0-9A-HJKMNP-TV-Z]{8}$/;
+  let merging:
+    | jest.SpiedFunction<typeof appErrorRecording.reportMainAppError>
+    | undefined;
+  afterEach(() => {
+    merging?.mockRestore();
+    merging = undefined;
+  });
+  const CODE = 'input.remote_pipeline_editor_refused';
+  // A paired window's calls reject on this computer through this channel.
+  const CHANNEL = 'remote-control:invoke';
+
+  /** The app error a rejection carrier holds, as the renderer would read it. */
+  function carriedAppError(rejection: Error): AppError | undefined {
+    const carrier: unknown = JSON.parse(rejection.message);
+    const appError = AppErrorSchema.safeParse(
+      typeof carrier === 'object' && carrier !== null
+        ? Reflect.get(carrier, 'appError')
+        : undefined,
+    );
+    return appError.success ? appError.data : undefined;
+  }
+
+  /** A desktop host and a controlling desktop, paired over a memory relay. */
+  async function pairedDesktops(
+    hostPeerFor: (session: DesktopSecureSession) => DesktopRpcPeer,
+  ): Promise<{ controller: DesktopRpcPeer; close: () => void }> {
+    const hub = new MemoryRelayHub();
+    const hostKey = generateDeviceKeyPair();
+    const controllerKey = generateDeviceKeyPair();
+    const hostPeers: DesktopRpcPeer[] = [];
+    const host = new DesktopSessionManager({
+      transport: hub.endpoint(hostKey.deviceId),
+      identity: (): DeviceKeyPair => hostKey,
+      authorize: ({ initiatorKey }): SessionGrant | null =>
+        initiatorKey === controllerKey.publicKey ? DESKTOP_GRANT : null,
+      onIncomingSession: (session): void => {
+        hostPeers.push(hostPeerFor(session));
+      },
+    });
+    const controllerSessions = new DesktopSessionManager({
+      transport: hub.endpoint(controllerKey.deviceId),
+      identity: (): DeviceKeyPair => controllerKey,
+      authorize: (): null => null,
+      onIncomingSession: (): void => undefined,
+    });
+    const session = await controllerSessions.connect({
+      peerDeviceId: hostKey.deviceId,
+      purpose: 'control',
+      pinnedPeerPublicKey: hostKey.publicKey,
+    });
+    const controller = new DesktopRpcPeer(session, {
+      onRequest: (): Promise<unknown> => Promise.resolve(null),
+      onEvent: (): void => undefined,
+    });
+    return {
+      controller,
+      close: (): void => {
+        controller.close();
+        for (const peer of hostPeers) peer.close();
+        host.dispose();
+        controllerSessions.dispose();
+      },
+    };
+  }
+
+  it("keeps the host's reference from its bridge's refusal to this computer's report", async () => {
+    type Listener = (event: { sender: unknown }, ...args: unknown[]) => void;
+    const mainListeners = new Map<string, Listener>();
+    const pageListeners = new Map<string, Listener>();
+    const handlers = new Map<string, () => Promise<unknown>>();
+    const webContents = {
+      id: 42,
+      on: (): void => undefined,
+      isDestroyed: (): boolean => false,
+      send: (channel: string, ...args: unknown[]): void =>
+        pageListeners.get(channel)?.({ sender: webContents }, ...args),
+    };
+    await jest.isolateModulesAsync(async () => {
+      jest.doMock('electron', () => ({
+        app: { isPackaged: false },
+        ipcMain: {
+          on: (channel: string, listener: Listener): void => {
+            mainListeners.set(channel, listener);
+          },
+        },
+        ipcRenderer: {
+          on: (channel: string, listener: Listener): void => {
+            pageListeners.set(channel, listener);
+          },
+          send: (channel: string, ...args: unknown[]): void =>
+            mainListeners.get(channel)?.({ sender: webContents }, ...args),
+          invoke: (channel: string): Promise<unknown> =>
+            (handlers.get(channel) ?? (() => Promise.resolve()))(),
+        },
+        BrowserWindow: class {
+          readonly webContents = webContents;
+          on(): void {}
+          isDestroyed(): boolean {
+            return false;
+          }
+          destroy(): void {}
+          loadURL(): Promise<void> {
+            jest.requireActual('../../../preload/remote-bridge');
+            return Promise.resolve();
+          }
+        },
+      }));
+      const { createBridgeWindow } = jest.requireActual<
+        typeof BridgeWindowModule
+      >('../host/bridge-window');
+      // The host's peer must share the bridge's RpcPublicError class.
+      const { RpcPeer: HostRpcPeer } = jest.requireActual<typeof RpcPeerModule>(
+        '../transport/rpc-peer',
+      );
+      // The host's own main shapes the refusal and gives it a reference.
+      const hostRejection = toIpcRejection(
+        'pipelines:send',
+        classifyError(new Error('refused'), CODE),
+      );
+      const hostReference = carriedAppError(hostRejection)?.referenceId;
+      handlers.set('pipelines:send', () =>
+        Promise.reject(
+          new Error(
+            `Error invoking remote method 'pipelines:send': ${String(hostRejection)}`,
+          ),
+        ),
+      );
+      const bridge = await createBridgeWindow({
+        controllerDeviceId: 'controller',
+        exactWorktreeBaseBranch: true,
+        preloadPath: 'remote-bridge.js',
+        isAuthorized: () => true,
+        oneWindow: false,
+        readsSendRefusal: true,
+        holdOwner: 'remote-session:test',
+      });
+      const { controller, close } = await pairedDesktops(
+        (session) =>
+          new HostRpcPeer(session, {
+            onRequest: (): Promise<unknown> =>
+              bridge.invoke('pipelines:send', []),
+            onEvent: (): void => undefined,
+          }),
+      );
+      try {
+        const thrown: unknown = await controller
+          .request('ipc.invoke', {})
+          .catch((error: unknown) => error);
+        const shown = carriedAppError(toIpcRejection(CHANNEL, thrown));
+        expect(hostReference).toMatch(REFERENCE_SHAPE);
+        expect(shown?.code).toBe(CODE);
+        expect(shown?.referenceId).toBe(hostReference);
+      } finally {
+        close();
+      }
+    });
+  });
+
+  it('gives a malformed host reference a reference of its own', async () => {
+    const { controller, close } = await pairedDesktops(
+      (session) =>
+        new DesktopRpcPeer(session, {
+          onRequest: (_method, params): Promise<unknown> => {
+            const referenceId: unknown =
+              typeof params === 'object' && params !== null
+                ? Reflect.get(params, 'referenceId')
+                : undefined;
+            return Promise.reject(
+              Object.assign(new RpcPublicError('Open it there.', CODE), {
+                referenceId,
+              }),
+            );
+          },
+          onEvent: (): void => undefined,
+        }),
+    );
+    try {
+      for (const referenceId of [
+        'XYZ-0123ABCD',
+        'ERR-0123abcd',
+        'ERR-0123ABCDE',
+        `ERR-${'A'.repeat(4_096)}`,
+        42,
+        { id: 'ERR-0123ABCD' },
+      ]) {
+        const thrown: unknown = await controller
+          .request('ipc.invoke', { referenceId })
+          .catch((error: unknown) => error);
+        expect(thrown).toHaveProperty('referenceId', referenceId);
+        const shown = carriedAppError(toIpcRejection(CHANNEL, thrown));
+        expect(shown?.code).toBe(CODE);
+        expect(shown?.referenceId).toMatch(REFERENCE_SHAPE);
+        expect(shown?.referenceId).not.toBe(referenceId);
+      }
+    } finally {
+      close();
+    }
+  });
+
+  it("keeps each failure's host reference when matching failures share one report", async () => {
+    // Capture is off in tests, so every report is given the shape the
+    // handler returns for a matching report: the first failure's reference.
+    merging = jest
+      .spyOn(appErrorRecording, 'reportMainAppError')
+      .mockImplementation((value) => ({
+        error: {
+          ...AppErrorSchema.parse(value),
+          referenceId: 'ERR-AAAAAAAA',
+          recordedBy: 'main' as const,
+        },
+        disposition: 'counted',
+      }));
+    const { controller, close } = await pairedDesktops(
+      (session) =>
+        new DesktopRpcPeer(session, {
+          onRequest: (_method, params): Promise<unknown> => {
+            const referenceId: unknown =
+              typeof params === 'object' && params !== null
+                ? Reflect.get(params, 'referenceId')
+                : undefined;
+            return Promise.reject(
+              Object.assign(new RpcPublicError('Open it there.', CODE), {
+                referenceId,
+              }),
+            );
+          },
+          onEvent: (): void => undefined,
+        }),
+    );
+    try {
+      for (const referenceId of ['ERR-CCCCCCCC', 'ERR-BBBBBBBB']) {
+        const thrown: unknown = await controller
+          .request('ipc.invoke', { referenceId })
+          .catch((error: unknown) => error);
+        const shown = carriedAppError(toIpcRejection(CHANNEL, thrown));
+        expect(shown?.code).toBe(CODE);
+        expect(shown?.referenceId).toBe(referenceId);
+        expect(shown?.recordedBy).toBe('main');
+      }
+    } finally {
+      close();
     }
   });
 });

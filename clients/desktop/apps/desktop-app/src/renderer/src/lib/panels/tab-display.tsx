@@ -669,6 +669,9 @@ export function isPanelTabTitlePrivate(
   tab: PanelTabModel,
   terminalNames = useTerminalStore.getState().terminalCustomNames,
 ): boolean {
+  // A plan tab is named after the plan's title, which is document content,
+  // as its card masks it (CAN-7777).
+  if (tab.kind === 'plan' || tab.kind === 'plan-diagram') return true;
   return terminalCustomName(tab, terminalNames) !== undefined;
 }
 
@@ -974,6 +977,14 @@ export function renderPanelTabLabel(tab: PanelTabModel): ReactNode {
         executionId={executionId}
         fallbackTitle={panelTabDisplayTitle(tab)}
       />
+    );
+  }
+  // A plan's title is document content (CAN-7777).
+  if (tab.kind === 'plan' || tab.kind === 'plan-diagram') {
+    return (
+      <span className={POSTHOG_REPLAY_MASK_CLASS}>
+        {panelTabDisplayTitle(tab)}
+      </span>
     );
   }
   return panelTabDisplayTitle(tab);

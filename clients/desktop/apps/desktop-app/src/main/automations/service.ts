@@ -3,6 +3,7 @@ import type {
   ArchiveScheduleTarget,
 } from '@canopy/protocol/automations';
 import { SHARED_ARTIFACT_PUBLISH_REQUEST_SUPERSEDED } from '@canopy/protocol/shared-artifacts';
+import { workflowWebhookDefinitionRevision } from '@canopy/core-runtime/node/pipeline/workflow-webhooks';
 import { workflowAuthorForAgentChat } from '../lib/workflow-provenance-author';
 import { workflowProvenanceLogReader } from '../lib/workflow-provenance-references';
 import {
@@ -1058,6 +1059,27 @@ function projectRootPipelineCwd(
     : { cwd: undefined };
 }
 
+const TRANSIENT_FILE_ERRORS: ReadonlySet<string> = new Set([
+  'EBUSY',
+  'EPERM',
+  'EACCES',
+  'EMFILE',
+  'ENFILE',
+  'EAGAIN',
+  'EIO',
+]);
+
+/** A file system error that may clear up on its own. */
+function isTransientFileError(error: unknown): boolean {
+  return (
+    typeof error === 'object' &&
+    error !== null &&
+    'code' in error &&
+    typeof error.code === 'string' &&
+    TRANSIENT_FILE_ERRORS.has(error.code)
+  );
+}
+
 interface AutomationRunIdentity {
   initiator: PipelineExecutionInitiator;
   agentOrigin?: PipelineAgentChatAddress;
@@ -1075,7 +1097,26 @@ interface AutomationRunIdentity {
     scheduleId: string;
     scheduleAction: AutomationAction;
   };
+  /**
+   * A workflow webhook request's run: always Manual (`dispatch`), under the
+   * execution ID its binding authority derived, so a repeated start finds
+   * the run it already made.
+   */
+  webhook?: {
+    readonly executionId: string;
+    /** The reviewed definition; the start refuses any other. */
+    readonly definitionRevision: string;
+  };
 }
+
+/**
+ * What the execute paths read from the activity they run: its ID (none for
+ * a workflow webhook's run, which has no schedule), its action and its
+ * target requirement.
+ */
+type AutomationRunSource = {
+  readonly id: string | undefined;
+} & Pick<ScheduledActivity, 'action' | 'targetRequirement'>;
 
 /** Who started an automation's pipeline run, recorded on the run. */
 /** Whether two run results name the same fields, whatever their order. */
@@ -4110,7 +4151,10 @@ export class AutomationsService {
   ): void {
     const stop = scheduleTriggerStop(
       getTriggerTypes(pipeline.on),
-      this.requiresDispatch(activityId, identity?.agentScheduled === true),
+      this.requiresDispatch(
+        activityId,
+        identity?.agentScheduled === true || identity?.webhook !== undefined,
+      ),
     );
     if (stop !== undefined)
       throw new ScheduledWorkflowRefusal(scheduleTriggerStopMessage(stop));
@@ -9710,7 +9754,7 @@ export class AutomationsService {
    * project. Nothing is provisioned, so nothing is cleaned up on failure.
    */
   private async executeExistingCheckoutPipelineAction(
-    activity: ScheduledActivity,
+    activity: AutomationRunSource,
     action: PipelineAutomationAction,
     workspace: Exclude<SidebarItem, { type: 'cowork' }>,
     target: Extract<
@@ -9809,7 +9853,7 @@ export class AutomationsService {
    * path authorizes the definition once that folder exists.
    */
   private async executeGlobalPipelineAction(
-    activity: ScheduledActivity,
+    activity: AutomationRunSource,
     action: PipelineAutomationAction,
     automationPipelinePackage:
       | NonNullable<
@@ -9885,12 +9929,26 @@ export class AutomationsService {
       (takeover !== undefined && !takeoverCurrent
         ? takeover.agent.chat
         : undefined);
+    // A webhook's binding approved one definition: the document this start
+    // resolved must be that one, or a change made since its check runs.
+    const webhook = args.identity?.webhook;
+    if (
+      webhook !== undefined &&
+      workflowWebhookDefinitionRevision(selection.pipeline) !==
+        webhook.definitionRevision
+    )
+      throw new Error(
+        'The workflow changed since the binding was reviewed. Review it again.',
+      );
     const result = await startPipelineExecutionFromMain({
       pipeline: selection.pipeline,
       getWindow: this.surfaces.getMainWindow,
       options: {
         ...args.location,
         pipelineId: action.pipelineId,
+        ...(args.identity?.webhook === undefined
+          ? {}
+          : { executionId: args.identity.webhook.executionId }),
         ...(executionContext === undefined ? {} : { executionContext }),
         ...(args.childPipelineAuthorizations === undefined
           ? {}
@@ -9916,7 +9974,8 @@ export class AutomationsService {
         // schedule's event is chosen there, from that definition.
         ...(this.requiresDispatch(
           args.activityId,
-          args.identity?.agentScheduled === true,
+          args.identity?.agentScheduled === true ||
+            args.identity?.webhook !== undefined,
         )
           ? { eventName: 'dispatch' as const }
           : {}),
@@ -9962,6 +10021,162 @@ export class AutomationsService {
       throw new Error(result.error);
     }
     return result.data.id;
+  }
+
+  /**
+   * Where a workflow webhook's run of `action` would start: its working
+   * folder, resolved as the run resolves it. Null when the destination is
+   * gone.
+   */
+  private async webhookRunLocation(action: PipelineAutomationAction): Promise<
+    | { readonly kind: 'global' }
+    | {
+        readonly kind: 'checkout';
+        readonly cwd: string;
+        readonly workspace: Exclude<SidebarItem, { type: 'cowork' }>;
+        readonly target: Extract<
+          ResolvedAutomationPipelineTarget,
+          { kind: 'task' } | { kind: 'project' }
+        >;
+      }
+    | {
+        readonly kind: 'cowork';
+        readonly cwd: string;
+        readonly workspaceId: string;
+        readonly taskId: string | undefined;
+      }
+    | null
+  > {
+    const target = resolveAutomationPipelineTarget(action);
+    if (!target || target.kind === 'new_worktree') return null;
+    if (target.kind === 'global') return { kind: 'global' };
+    const { items } = await readAllSidebarItems();
+    const workspace = items.find((item) => item.id === target.workspaceId);
+    if (!workspace) return null;
+    if (workspace.type === 'cowork')
+      return {
+        kind: 'cowork',
+        cwd: getCoworkWorkspaceRootDir(workspace.id),
+        workspaceId: workspace.id,
+        taskId: target.kind === 'task' ? target.taskId : undefined,
+      };
+    if (target.kind === 'task') {
+      const worktreeId = worktreeIdForSavedReference(
+        target.workspaceId,
+        target.taskId,
+      );
+      if (!workspace.worktrees.some((entry) => entry.uuid === worktreeId))
+        return null;
+      return {
+        kind: 'checkout',
+        cwd: this.resolveWorktreeCwd(
+          target.workspaceId,
+          worktreeId,
+          action.repoId,
+        ),
+        workspace,
+        target,
+      };
+    }
+    const root = projectRootPipelineCwd(workspace, action.repoId);
+    const cwd = 'sourceRepoPath' in root ? root.sourceRepoPath : root.cwd;
+    if (!cwd) return null;
+    return { kind: 'checkout', cwd, workspace, target };
+  }
+
+  /**
+   * The workflow document a workflow webhook's run of `action` would start
+   * now, resolved exactly as the start resolves it, or null when it or its
+   * destination is gone. Throws when it can't be read right now. Used by
+   * the binding authority to review a configuration and to refuse a start
+   * once the workflow changed.
+   */
+  async readWebhookWorkflow(
+    action: PipelineAutomationAction,
+  ): Promise<Pipeline | null> {
+    try {
+      const location = await this.webhookRunLocation(action);
+      if (location === null) return null;
+      const selection = await this.resolvePipelineSelection(
+        action,
+        location.kind === 'global' ? '' : location.cwd,
+      );
+      return selection.sharedPipeline ? null : selection.pipeline;
+    } catch (error) {
+      // A file that can't be read right now (locked, out of handles) isn't
+      // a gone or changed workflow: the binding authority waits it out.
+      if (isTransientFileError(error)) throw error;
+      return null;
+    }
+  }
+
+  /**
+   * Starts a workflow webhook request's run as its Manual (`dispatch`)
+   * trigger, through the same target resolution, authorization and start
+   * path as a schedule's run, under the execution ID the binding authority
+   * derived and the webhook initiator. Throws the start's refusal.
+   */
+  async startWebhookWorkflow(input: {
+    readonly action: PipelineAutomationAction;
+    readonly executionId: string;
+    readonly definitionRevision: string;
+    readonly initiator: Extract<
+      PipelineExecutionInitiator,
+      { kind: 'webhook' }
+    >;
+  }): Promise<{ projectId: string | null; worktreeId: string | null }> {
+    if (!this.surfaces)
+      throw new Error('Automations service is not configured.');
+    const { action } = input;
+    const location = await this.webhookRunLocation(action);
+    if (location === null)
+      throw new Error("The binding's destination isn't on this computer.");
+    const identity: AutomationRunIdentity = {
+      initiator: input.initiator,
+      webhook: {
+        executionId: input.executionId,
+        definitionRevision: input.definitionRevision,
+      },
+    };
+    const source: AutomationRunSource = {
+      id: undefined,
+      action,
+      targetRequirement: undefined,
+    };
+    let result: NonNullable<ScheduledActivityRun['result']>;
+    if (location.kind === 'global')
+      result = await this.executeGlobalPipelineAction(
+        source,
+        action,
+        undefined,
+        undefined,
+        identity,
+      );
+    else if (location.kind === 'cowork')
+      result = await this.executeCoworkPipelineAction(
+        action,
+        location.workspaceId,
+        location.taskId,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        identity,
+      );
+    else
+      result = await this.executeExistingCheckoutPipelineAction(
+        source,
+        action,
+        location.workspace,
+        location.target,
+        undefined,
+        undefined,
+        identity,
+      );
+    return {
+      projectId: result.projectId ?? null,
+      worktreeId: result.worktreeId ?? null,
+    };
   }
 
   private async resolvePipelineSelection(

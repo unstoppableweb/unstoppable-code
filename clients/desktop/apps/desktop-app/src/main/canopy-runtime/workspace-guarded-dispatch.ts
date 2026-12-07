@@ -221,7 +221,8 @@ export function projectedWorkspaceGuardedCommands(
   });
   return {
     updateHooks(request) {
-      const run = (): Promise<void> => updateWorkspaceHooks(request);
+      const run = (): Promise<void> =>
+        updateWorkspaceHooks(request, undefined, caller);
       const idempotencyKey = randomUUID();
       const params = CoreWorkspaceHooksUpdateParamsSchema.safeParse({
         workspaceId: request.workspaceId,

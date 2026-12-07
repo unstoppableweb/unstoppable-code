@@ -1,5 +1,6 @@
 import type { ExplorerTranscriptMessage } from '@canopy/protocol/settings/organization-memory';
 import {
+  REMOTE_CONTROL_CHAT_ORIGIN_MARKER_KINDS,
   remoteControlToolPartOccurrence,
   type RemoteControlChatMessage,
   type RemoteControlChatPart,
@@ -29,6 +30,7 @@ const PART_KINDS: ReadonlySet<string> = new Set<RemoteControlChatPart['kind']>([
   'account_switch',
   'mods_skipped',
   'voice_turn',
+  ...REMOTE_CONTROL_CHAT_ORIGIN_MARKER_KINDS,
 ]);
 
 function isPartKind(value: unknown): value is RemoteControlChatPart['kind'] {

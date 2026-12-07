@@ -1,5 +1,4 @@
 import { brandEnvName } from '@canopy/execution-engine/brand/env';
-import { BRAND } from '@canopy/brand/current';
 
 const RTK_BINARY_PATH_ENV = brandEnvName('RTK_BINARY_PATH');
 const PREF_RTK_ENABLED_ENV = brandEnvName('PREF_RTK_ENABLED');
@@ -88,10 +87,6 @@ async function runRtk(command) {
   process.stdout.write(JSON.stringify({
     hookSpecificOutput: {
       hookEventName: 'PreToolUse',
-      permissionDecision: 'allow',
-      permissionDecisionReason: ${JSON.stringify(
-        `Command rewritten by ${BRAND.displayName} RTK integration`,
-      )},
       updatedInput: { ...toolInput, command: rewritten },
     },
   }));

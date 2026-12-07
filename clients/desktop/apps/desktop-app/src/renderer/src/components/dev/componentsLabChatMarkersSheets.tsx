@@ -9,8 +9,15 @@ import {
   AgentSentMarker,
   ApprovalSafetyDeniedNotice,
   AutoResumeMarker,
+  Button,
   ChatAppNameProvider,
   ChatAppNote,
+  ChatAutomationStartedMarker,
+  ChatHookStartedBanner,
+  ChatPullRequestWorkflowMarker,
+  ChatRebaseResolutionMarker,
+  ChatRevertMarker,
+  ClaudeTerminalSyncWarningNotice,
   DelegatedAgentCapabilities,
   FactList,
   ForkContextNotice,
@@ -410,6 +417,99 @@ export function UserBubbleCancelledNoteSheet(): JSX.Element {
             <p className="break-words">{`Check every link in the changelog. ${LONG_NAME}`}</p>
             <UserBubbleCancelledNote />
           </UserBubble>
+        </div>
+      </SpecimenCell>
+    </SpecimenPanel>
+  );
+}
+
+const MARKER_AT = new Date(2026, 10, 30, 9, 14).getTime();
+
+export function TranscriptOriginMarkersSheet(): JSX.Element {
+  return (
+    <SpecimenPanel title="Where a chat came from, and what changed it">
+      <SpecimenCell label="Hook start, with the host's Hooks link" wide>
+        <div className="w-full">
+          <ChatHookStartedBanner
+            hookName="pr-opened"
+            timestamp={MARKER_AT}
+            hookControl={
+              <Button variant="link" onClick={noop}>
+                pr-opened
+              </Button>
+            }
+          />
+        </div>
+      </SpecimenCell>
+      <SpecimenCell label="Hook start, name as plain text" wide>
+        <div className="w-full">
+          <ChatHookStartedBanner hookName={LONG_NAME} timestamp={MARKER_AT} />
+        </div>
+      </SpecimenCell>
+      <SpecimenCell label="Automation start, named and unnamed" wide>
+        <div className="flex w-full flex-col gap-2">
+          <ChatAutomationStartedMarker
+            activityName="Nightly triage"
+            timestamp={MARKER_AT}
+          />
+          <ChatAutomationStartedMarker timestamp={MARKER_AT} />
+        </div>
+      </SpecimenCell>
+      <SpecimenCell
+        label="Claude Code sync warning, default and given text"
+        wide
+      >
+        <div className="flex w-full flex-col gap-2">
+          <ClaudeTerminalSyncWarningNotice />
+          <ClaudeTerminalSyncWarningNotice message="The terminal session ended before the last turn was saved." />
+        </div>
+      </SpecimenCell>
+      <SpecimenCell label="Rollback, one file and several" wide>
+        <div className="flex w-full flex-col gap-2">
+          <ChatRevertMarker fileCount={1} timestamp={MARKER_AT} />
+          <ChatRevertMarker fileCount={12} timestamp={MARKER_AT} />
+        </div>
+      </SpecimenCell>
+      <SpecimenCell label="Rebase and stash-pop conflict resolution" wide>
+        <div className="flex w-full flex-col gap-2">
+          <ChatRebaseResolutionMarker
+            kind="rebase_conflict"
+            repoName="api"
+            branchName="health-check"
+            timestamp={MARKER_AT}
+          />
+          <ChatRebaseResolutionMarker
+            kind="stash_pop_conflict"
+            repoName={LONG_NAME}
+            branchName={LONG_NAME}
+            timestamp={MARKER_AT}
+          />
+        </div>
+      </SpecimenCell>
+      <SpecimenCell
+        label="Pull request workflows, an unknown kind and no repository"
+        wide
+      >
+        <div className="flex w-full flex-col gap-2">
+          {[
+            'merge_conflict',
+            'review_comment_triage',
+            'ci_check_fix',
+            'merge_queue',
+            'a_future_kind',
+          ].map((kind) => (
+            <ChatPullRequestWorkflowMarker
+              key={kind}
+              kind={kind}
+              repoName="api"
+              branchName="health-check"
+              timestamp={MARKER_AT}
+            />
+          ))}
+          <ChatPullRequestWorkflowMarker
+            kind="ci_check_fix"
+            timestamp={MARKER_AT}
+          />
         </div>
       </SpecimenCell>
     </SpecimenPanel>

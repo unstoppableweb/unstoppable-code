@@ -145,8 +145,8 @@ export function createWorkerGitFactsHandlers<Checkout>(
           published:
             (await optionalFact(
               read(repository, context, {
-                kind: 'ref-object',
-                ref: `refs/remotes/origin/${head.slice(BRANCH_REF_PREFIX.length)}`,
+                kind: 'origin-ref-object',
+                branchRef: head,
               }),
             )) !== null,
         };

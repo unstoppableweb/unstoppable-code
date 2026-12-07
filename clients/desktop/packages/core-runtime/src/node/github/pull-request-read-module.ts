@@ -1,4 +1,6 @@
 import {
+  CORE_PULL_REQUEST_INSTRUCTION_DEFINITIONS,
+  CORE_PULL_REQUEST_MERGE_INSTRUCTION_DEFINITIONS,
   CORE_PULL_REQUEST_MERGE_QUEUE_QUERY_DEFINITIONS,
   CORE_PULL_REQUEST_QUERY_DEFINITIONS,
 } from '@canopy/protocol/canopy-core';
@@ -8,15 +10,19 @@ import {
 } from '../../kernel/runtime-profile-graph';
 import {
   createCorePullRequestHandlers,
+  createCorePullRequestInstructionHandlers,
   type CorePullRequestHost,
 } from './core-pull-request';
 
 /**
- * `core.pullRequest.get`, `.list` and `.mergeQueue.get` for a host that
- * reads GitHub itself (CAN-4109): the daemon composes it over its own
- * request handle. Writes stay with the desktop dispatcher.
+ * `core.pullRequest.get`, `.list` and `.mergeQueue.get`, and `.create`,
+ * `.update` and `.merge`, for a host that reaches GitHub itself (CAN-4109):
+ * the daemon composes it over its own request handle. Refresh, align base
+ * and review publishing stay with the desktop dispatcher, and the three
+ * writes need only `core.pullRequest.lifecycle.write`, which admits nothing
+ * else.
  */
-export function createCorePullRequestReadModule(
+export function createCorePullRequestModule(
   host: CorePullRequestHost,
 ): RuntimeModule {
   return defineRuntimeModule({
@@ -28,12 +34,15 @@ export function createCorePullRequestReadModule(
         ...CORE_PULL_REQUEST_QUERY_DEFINITIONS,
         ...CORE_PULL_REQUEST_MERGE_QUEUE_QUERY_DEFINITIONS,
       },
-      instructions: {},
+      instructions: {
+        ...CORE_PULL_REQUEST_INSTRUCTION_DEFINITIONS,
+        ...CORE_PULL_REQUEST_MERGE_INSTRUCTION_DEFINITIONS,
+      },
       streams: {},
     },
     handlers: {
       queries: createCorePullRequestHandlers(host),
-      instructions: {},
+      instructions: createCorePullRequestInstructionHandlers(host),
       streams: {},
     },
   });

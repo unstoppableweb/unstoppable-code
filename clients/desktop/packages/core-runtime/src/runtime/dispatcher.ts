@@ -34,6 +34,7 @@ import {
   canopyUnauthenticatedError,
   canopyUnavailableError,
 } from './errors';
+import { refuseUnboundedArrays } from './array-bounds';
 import type {
   CanopyDispatcher,
   CanopyHandlerContext,
@@ -328,6 +329,7 @@ export function createCanopyDispatcher(
     )
       throw canopyInvalidArgumentError('An idempotency key is not allowed.');
     const execution = hostExecutionFor(name, callOptions.execution);
+    refuseUnboundedArrays(definition.params, params);
     const parsedParams = safeParseCanopySchema(definition.params, params);
     if (!parsedParams.success)
       throw canopyInvalidArgumentError('Invalid operation parameters.');

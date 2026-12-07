@@ -65,6 +65,13 @@ function projectedChildPartCount(message: PersistedChatMessage): number {
       block.type === 'account_proxy_switch' ||
       block.type === 'claude_mods_skipped' ||
       block.type === 'voice_turn' ||
+      block.type === 'hook_info' ||
+      block.type === 'automation_info' ||
+      block.type === 'claude_terminal_sync_warning' ||
+      block.type === 'revert_info' ||
+      block.type === 'rebase_resolution_info' ||
+      block.type === 'builtin_gh_chat_info' ||
+      block.type === 'approval_safety_denied_info' ||
       block.type === 'delegated_agent_call'
     ) {
       return count + 1;
@@ -210,6 +217,7 @@ export function persistedMessageToRemoteControlWireMessage(
       includeAccountProxySwitches: true,
       includeClaudeModsSkipped: true,
       includeVoiceTurns: true,
+      includeOriginMarkers: true,
       extractAgentArtifacts:
         limits?.extractAgentArtifacts ?? extractCanonicalAgentArtifacts,
     },

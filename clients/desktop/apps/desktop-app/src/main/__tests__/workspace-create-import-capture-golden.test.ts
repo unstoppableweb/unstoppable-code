@@ -64,6 +64,21 @@ jest.mock('../observability', () => ({
 
 import { registerWorkspaceHandlers } from '../ipc/workspaces';
 import { registerCloneJobHandlers } from '../ipc/clone-jobs';
+import type * as LockIpcArchivedContainers from '../ipc/archived-containers';
+import type * as LockArchivedContainers from '../lib/archived-containers';
+import type * as LockPaths from '../lib/paths';
+import type * as LockChatSearch from '../chat-search/service';
+import type * as LockWindowSend from '../lib/window-send';
+import type * as LockSnapshotInvalidation from '../services/desktop-session-snapshot-invalidation';
+import type * as LockDiskUsage from '../lib/archived-container-disk-usage';
+import type * as LockBotsGate from '../bots/gate';
+import type * as LockBotRegistryStore from '../bots/registry-store';
+import type * as LockDispatch from '../canopy-runtime/workspace-lifecycle-dispatch';
+import type * as LockContracts from '@canopy/desktop-shared/lib/archived-container-contracts';
+import type * as LockSharedTypes from '@canopy/desktop-shared/types';
+import type * as LockChatTargets from '@canopy/protocol/chat-targets';
+import type * as LockCanopyCore from '@canopy/protocol/canopy-core';
+import type * as LockCoreRuntime from '@canopy/core-runtime';
 import { toIpcRejection } from '../ipc/app-error-rejection';
 import { shutdownCloneJobs } from '../services/clone-jobs-host';
 import {
@@ -100,6 +115,10 @@ import {
   dispatchAdvisorWorkspaceAction,
   type AdvisorWorkspaceActionHost,
 } from '../app-advisor/advisor-workspace-actions';
+import { qualifyId } from '@canopy/protocol/authority-qualified-id';
+import { dispatchWorktreeAction } from '../canopy-tools/worktree-actions';
+import { windowAgentInterfacePort } from '../agents/agent-interface-port';
+import { PAIRED_TRACKED_PLAN_REFUSAL } from '@canopy/desktop-shared/lib/app-advisor-tracked-plan-results';
 
 jest.setTimeout(120_000);
 
@@ -278,6 +297,691 @@ afterAll(async () => {
 beforeEach(() => {
   gate();
   adds.length = 0;
+});
+
+// CAN-9252: the window's archive lock reaches its owner through
+// `core.archive.container.update`, as restore does (W7b-2a). The IPC answer,
+// the manifest bytes and main's effects stay what the direct call gives.
+describe('archived container lock through core.archive.container.update (CAN-9252)', () => {
+  type ArchivedContainerManifestV1 =
+    LockSharedTypes.ArchivedContainerManifestV1;
+  const { registerArchivedContainerHandlers } = jest.requireActual<
+    typeof LockIpcArchivedContainers
+  >('../ipc/archived-containers');
+  const archives = jest.requireActual<typeof LockArchivedContainers>(
+    '../lib/archived-containers',
+  );
+  const paths = jest.requireActual<typeof LockPaths>('../lib/paths');
+  const dispatch = jest.requireActual<typeof LockDispatch>(
+    '../canopy-runtime/workspace-lifecycle-dispatch',
+  );
+  const { toArchivedContainerSummary } = jest.requireActual<
+    typeof LockContracts
+  >('@canopy/desktop-shared/lib/archived-container-contracts');
+  const { botIdForProjectId } = jest.requireActual<typeof LockChatTargets>(
+    '@canopy/protocol/chat-targets',
+  );
+  const { BotRecordSchema } = jest.requireActual<typeof LockCanopyCore>(
+    '@canopy/protocol/canopy-core',
+  );
+
+  const DAY_MS = 24 * 60 * 60 * 1_000;
+  const NOW = Date.parse('2026-12-01T00:00:00.000Z');
+  const PROJECT = 'archive-lock';
+  const BOT_PROJECT = 'bot--01jqrstvwxyz00000000000042';
+  const APP_PROJECT = 'app-advisor';
+  const windowCaller = (sender: number): CanopyCallerDescriptor => ({
+    ...caller,
+    clientInstanceId: `electron-web-contents:${sender}`,
+    grants: ['core.archive.read'],
+  });
+  const resolved: CanopyCallerDescriptor[] = [];
+  const updated: [string, string][] = [];
+  const sent: string[] = [];
+  const invalidated: string[] = [];
+  const measured: string[] = [];
+
+  beforeAll(() => {
+    registerArchivedContainerHandlers({
+      dispatcher: runtime,
+      resolveCaller: (event): CanopyCallerDescriptor => {
+        const sender =
+          isRecord(event) &&
+          isRecord(event.sender) &&
+          typeof event.sender.id === 'number'
+            ? event.sender.id
+            : 7;
+        const descriptor = windowCaller(sender);
+        resolved.push(descriptor);
+        return descriptor;
+      },
+    });
+  });
+
+  beforeEach(() => {
+    resolved.length = 0;
+    updated.length = 0;
+    sent.length = 0;
+    invalidated.length = 0;
+    measured.length = 0;
+    jest.spyOn(Date, 'now').mockReturnValue(NOW);
+    jest
+      .spyOn(
+        jest
+          .requireActual<typeof LockChatSearch>('../chat-search/service')
+          .getChatSearchService(),
+        'archivedContainerUpdated',
+      )
+      .mockImplementation((projectId: string, containerId: string): void => {
+        updated.push([projectId, containerId]);
+      });
+    jest
+      .spyOn(
+        jest.requireActual<typeof LockWindowSend>('../lib/window-send'),
+        'sendToAllWindows',
+      )
+      .mockImplementation((channel: string): void => {
+        sent.push(channel);
+      });
+    jest
+      .spyOn(
+        jest.requireActual<typeof LockSnapshotInvalidation>(
+          '../services/desktop-session-snapshot-invalidation',
+        ),
+        'requestDesktopSessionSnapshotInvalidation',
+      )
+      .mockImplementation((reason: string): void => {
+        invalidated.push(reason);
+      });
+    jest
+      .spyOn(
+        jest.requireActual<typeof LockDiskUsage>(
+          '../lib/archived-container-disk-usage',
+        ),
+        'scheduleArchivedContainerDiskUsage',
+      )
+      .mockImplementation((_projectId: string, containerId: string): void => {
+        measured.push(containerId);
+      });
+    jest
+      .spyOn(
+        jest.requireActual<typeof LockBotsGate>('../bots/gate'),
+        'isBotsExperimentEnabled',
+      )
+      .mockReturnValue(true);
+    const store = jest
+      .requireActual<typeof LockBotRegistryStore>('../bots/registry-store')
+      .getBotRegistryStore();
+    jest.spyOn(store, 'loadForRead').mockResolvedValue(undefined);
+    jest.spyOn(store, 'snapshot').mockReturnValue([
+      BotRecordSchema.parse({
+        botId: botIdForProjectId(BOT_PROJECT),
+        kind: 'custom',
+        name: 'Archive Bot',
+        description: null,
+        glyph: { kind: 'default' },
+        pins: [],
+        showInSidebar: true,
+        pinnedToTop: false,
+        primaryChatId: null,
+        primaryRevision: 0,
+        createdAt: '2026-11-01T00:00:00.000Z',
+        updatedAt: '2026-11-01T00:00:00.000Z',
+        revision: 0,
+        deletedAt: null,
+      }),
+    ]);
+  });
+
+  afterEach(() => {
+    jest.restoreAllMocks();
+  });
+
+  function manifest(
+    projectId: string,
+    id: string,
+    overrides: Partial<ArchivedContainerManifestV1> = {},
+  ): ArchivedContainerManifestV1 {
+    return {
+      version: 1,
+      kind: 'worktree',
+      id,
+      projectId,
+      name: `Archive ${id}`,
+      createdAt: '2026-11-01T00:00:00.000Z',
+      archivedAt: '2026-11-02T00:00:00.000Z',
+      retentionDays: 30,
+      expiresAt: new Date(NOW + 20 * DAY_MS).toISOString(),
+      chatCount: 2,
+      archivedChatCount: 1,
+      executionCount: 0,
+      branchName: `feature/${id}`,
+      ...overrides,
+    };
+  }
+
+  async function commit(entry: ArchivedContainerManifestV1): Promise<void> {
+    mkdirSync(paths.getArchivedContainerDir(entry.projectId, entry.id), {
+      recursive: true,
+    });
+    await archives.commitArchivedContainer(entry);
+  }
+
+  /** A sealed cost summary, so the answer carries `observedCostUsd`. */
+  function sealCost(entry: ArchivedContainerManifestV1): void {
+    const costDir = paths.getArchivedContainerCostDir(
+      entry.projectId,
+      entry.id,
+    );
+    mkdirSync(costDir, { recursive: true });
+    writeFileSync(
+      join(costDir, 'summary.json'),
+      JSON.stringify({
+        version: 1,
+        incarnation: entry.createdAt,
+        sealedAt: '2026-11-02T00:00:00.000Z',
+        totals: { usd: 1.25 },
+        chats: [{ chatId: 'c1' }],
+      }),
+    );
+  }
+
+  /** A rejection's name, errno code and message, under `<root>`. */
+  function shape(error: Record<string, unknown>): unknown[] {
+    return [
+      error.name,
+      error.code,
+      String(error.message).split(dir).join('<root>'),
+    ];
+  }
+
+  function manifestBytes(projectId: string, id: string): string {
+    return readFileSync(
+      paths.getArchivedContainerManifestPath(projectId, id),
+      'utf8',
+    );
+  }
+
+  function setLocked(
+    projectId: string,
+    containerId: string,
+    locked: unknown,
+    sender = 7,
+  ): Promise<unknown> {
+    const handler = mockHandlers.get(IPC_CHANNELS.archivedContainersSetLocked);
+    if (!handler) throw new Error('set-locked was not registered');
+    return Promise.resolve().then(() =>
+      handler({ sender: { id: sender } }, { projectId, containerId, locked }),
+    );
+  }
+
+  type InstructionSpy = jest.SpyInstance<
+    ReturnType<DesktopCanopyDispatcher['instruction']>,
+    Parameters<DesktopCanopyDispatcher['instruction']>
+  >;
+
+  function updateDispatches(
+    spy: InstructionSpy,
+  ): Parameters<DesktopCanopyDispatcher['instruction']>[] {
+    return spy.mock.calls.filter(
+      ([operation]) => operation === 'core.archive.container.update',
+    );
+  }
+
+  test('a lock, an unlock and a repeat answer, write and announce exactly as the direct call', async () => {
+    const id = 'lock-one';
+    const entry = manifest(PROJECT, id);
+    await commit(entry);
+    sealCost(entry);
+    const expired = manifest(PROJECT, 'lock-expired', {
+      expiresAt: new Date(NOW - DAY_MS).toISOString(),
+    });
+    await commit(expired);
+
+    const lockedAt = new Date(NOW).toISOString();
+    const lockedManifest = { ...entry, lockedAt };
+    const locked = await setLocked(PROJECT, id, true);
+    expect(locked).toEqual({
+      ...toArchivedContainerSummary(lockedManifest),
+      observedCostUsd: 1.25,
+    });
+    expect(manifestBytes(PROJECT, id)).toBe(
+      `${JSON.stringify(lockedManifest, null, 2)}\n`,
+    );
+    expect(updated).toEqual([[PROJECT, id]]);
+    expect(sent).toEqual([IPC_CHANNELS.archivedContainersChanged]);
+    expect(invalidated).toEqual(['archived-containers']);
+
+    // A repeat changes nothing and announces nothing.
+    updated.length = 0;
+    sent.length = 0;
+    invalidated.length = 0;
+    const repeat = await setLocked(PROJECT, id, true);
+    expect(repeat).toEqual(locked);
+    expect(manifestBytes(PROJECT, id)).toBe(
+      `${JSON.stringify(lockedManifest, null, 2)}\n`,
+    );
+    expect([updated, sent, invalidated]).toEqual([[], [], []]);
+
+    // An unlock restarts the full retention window from now.
+    const unlockedManifest = {
+      ...entry,
+      expiresAt: new Date(NOW + entry.retentionDays * DAY_MS).toISOString(),
+    };
+    const unlocked = await setLocked(PROJECT, id, false);
+    expect(unlocked).toEqual({
+      ...toArchivedContainerSummary(unlockedManifest),
+      observedCostUsd: 1.25,
+    });
+    expect(manifestBytes(PROJECT, id)).toBe(
+      `${JSON.stringify(unlockedManifest, null, 2)}\n`,
+    );
+
+    // The lock lists nothing: the expired neighbour is not purged and no
+    // container is measured.
+    expect(existsSync(paths.getArchivedContainerDir(PROJECT, expired.id))).toBe(
+      true,
+    );
+    expect(manifestBytes(PROJECT, expired.id)).toBe(
+      `${JSON.stringify(expired, null, 2)}\n`,
+    );
+    expect(measured).toEqual([]);
+  });
+
+  test('a missing container, an expired one and a non-boolean lock are refused as before, and nothing changes', async () => {
+    const expired = manifest(PROJECT, 'refuse-expired', {
+      expiresAt: new Date(NOW - DAY_MS).toISOString(),
+    });
+    await commit(expired);
+    const before = manifestBytes(PROJECT, expired.id);
+    const missing = await rejection(setLocked(PROJECT, 'refuse-missing', true));
+    const lapsed = await rejection(setLocked(PROJECT, expired.id, true));
+    const notBoolean = await rejection(setLocked(PROJECT, expired.id, 'yes'));
+    expect(shape(missing)).toEqual([
+      'Error',
+      'ENOENT',
+      `ENOENT: no such file or directory, open '<root>/data/workspaces/${PROJECT}/archived-containers/refuse-missing/container.json'`,
+    ]);
+    expect(shape(lapsed)).toEqual([
+      'Error',
+      undefined,
+      `Archived container ${expired.id} was not found`,
+    ]);
+    expect(shape(notBoolean)).toEqual([
+      'Error',
+      undefined,
+      'locked must be a boolean',
+    ]);
+    expect(manifestBytes(PROJECT, expired.id)).toBe(before);
+    expect(
+      existsSync(paths.getArchivedContainerDir(PROJECT, 'refuse-missing')),
+    ).toBe(false);
+    expect([updated, sent, invalidated, measured]).toEqual([[], [], [], []]);
+  });
+
+  test('a custom Bot project lock and an app-managed project lock answer as before, and the Bot guard still refuses a linked folder', async () => {
+    const botEntry = manifest(BOT_PROJECT, 'bot-lock');
+    await commit(botEntry);
+    const appEntry = manifest(APP_PROJECT, 'app-lock');
+    await commit(appEntry);
+    const lockedAt = new Date(NOW).toISOString();
+
+    expect(await setLocked(BOT_PROJECT, botEntry.id, true)).toEqual(
+      toArchivedContainerSummary({ ...botEntry, lockedAt }),
+    );
+    expect(manifestBytes(BOT_PROJECT, botEntry.id)).toBe(
+      `${JSON.stringify({ ...botEntry, lockedAt }, null, 2)}\n`,
+    );
+    expect(await setLocked(APP_PROJECT, appEntry.id, true)).toEqual(
+      toArchivedContainerSummary({ ...appEntry, lockedAt }),
+    );
+
+    // A link in the Bot's folder: the guard inside the commit refuses, and the
+    // manifest keeps its bytes.
+    const botFolder = join(dataDir, 'app-workspaces', BOT_PROJECT);
+    const home = join(botFolder, 'home');
+    rmSync(home, { recursive: true, force: true });
+    mkdirSync(join(dir, 'elsewhere-home'), { recursive: true });
+    symlinkSync(join(dir, 'elsewhere-home'), home);
+    const before = manifestBytes(BOT_PROJECT, botEntry.id);
+    const refused = await rejection(setLocked(BOT_PROJECT, botEntry.id, false));
+    expect(refused.name).toBe('BotHomeUnavailableError');
+    expect(manifestBytes(BOT_PROJECT, botEntry.id)).toBe(before);
+    expect(isRecord(refused) && refused.reason).toBe('not_contained');
+    rmSync(home, { force: true });
+  });
+
+  test('a 513-character id gets the read error it gets today, without a dispatch or a write, and no container can carry one', async () => {
+    const longId = `a${'b'.repeat(512)}`;
+    const dispatched = jest.spyOn(runtime, 'instruction');
+    const rootBefore = existsSync(paths.getArchivedContainersRootDir(PROJECT))
+      ? readdirSync(paths.getArchivedContainersRootDir(PROJECT)).sort()
+      : [];
+    const refused = await rejection(setLocked(PROJECT, longId, true));
+    expect(shape(refused)).toEqual([
+      'Error',
+      'ENAMETOOLONG',
+      `ENAMETOOLONG: name too long, open '<root>/data/workspaces/${PROJECT}/archived-containers/${longId}/container.json'`,
+    ]);
+    expect(updateDispatches(dispatched)).toEqual([]);
+    expect(
+      existsSync(paths.getArchivedContainersRootDir(PROJECT))
+        ? readdirSync(paths.getArchivedContainersRootDir(PROJECT)).sort()
+        : [],
+    ).toEqual(rootBefore);
+    expect([updated, sent, invalidated, measured]).toEqual([[], [], [], []]);
+    // A file system name holds at most 255 bytes, so a capture under that id
+    // cannot start and no committed container can have it.
+    await expect(
+      archives.beginArchivedContainerCapture(PROJECT, longId),
+    ).rejects.toMatchObject({ code: 'ENAMETOOLONG' });
+    expect(existsSync(paths.getArchivedContainerDir(PROJECT, longId))).toBe(
+      false,
+    );
+  });
+
+  test('every id the handler accepts up to 512 characters is dispatched once as core.archive.container.update with the write grant', async () => {
+    const ids = [
+      'a',
+      '0b2f9a3e-1c4d-4e5f-8a6b-7c8d9e0f1a2b',
+      'inner-hyphen-id',
+      '9digit-first',
+      `c${'d'.repeat(511)}`,
+    ];
+    for (const id of ids) {
+      const dispatched = jest.spyOn(runtime, 'instruction');
+      await rejection(setLocked(PROJECT, id, true));
+      const calls = updateDispatches(dispatched);
+      expect(calls).toHaveLength(1);
+      expect(calls[0]?.[1]).toMatchObject({
+        workspaceId: PROJECT,
+        archiveId: id,
+        locked: true,
+      });
+      expect(calls[0]?.[2]).toMatchObject({
+        caller: { grants: ['core.archive.write'] },
+      });
+      dispatched.mockRestore();
+    }
+  });
+
+  test('the projection is taken once, by the update only, and each window call carries its own caller with the grant added for that call', async () => {
+    const entry = manifest(PROJECT, 'lock-take');
+    await commit(entry);
+    const takes: unknown[] = [];
+    await dispatch.projectArchiveContainerUpdate(
+      { dispatcher: runtime, caller: windowCaller(3) },
+      { workspaceId: PROJECT, containerId: entry.id, locked: true },
+      () => {
+        takes.push(
+          dispatch.takeWorkspaceLifecycleProjection(
+            'core.archive.container.update',
+          ),
+          dispatch.takeWorkspaceLifecycleProjection(
+            'core.archive.container.restore',
+          ),
+        );
+        return archives.setArchivedContainerLocked(PROJECT, entry.id, true);
+      },
+    );
+    expect(takes).toEqual([undefined, undefined]);
+
+    const dispatched = jest.spyOn(runtime, 'instruction');
+    resolved.length = 0;
+    await setLocked(PROJECT, entry.id, false, 11);
+    await setLocked(PROJECT, entry.id, true, 12);
+    const callers = updateDispatches(dispatched).map((call) => call[2]);
+    expect(callers).toEqual([
+      expect.objectContaining({
+        caller: { ...windowCaller(11), grants: ['core.archive.write'] },
+      }),
+      expect.objectContaining({
+        caller: { ...windowCaller(12), grants: ['core.archive.write'] },
+      }),
+    ]);
+    // The resolved descriptors are not changed by the dispatch.
+    expect(resolved).toEqual([windowCaller(11), windowCaller(12)]);
+  });
+
+  test('a dispatcher refusal reaches the window in the shape restore projection gives it, and the owner never runs', async () => {
+    const { CanopyOperationError } = jest.requireActual<typeof LockCoreRuntime>(
+      '@canopy/core-runtime',
+    );
+    const refusing = {
+      instruction: (): Promise<never> =>
+        Promise.reject(
+          new CanopyOperationError({
+            kind: 'permission_denied',
+            message: 'The caller is not admitted.',
+            retry: { kind: 'never' },
+          }),
+        ),
+    };
+    const ran: string[] = [];
+    const lock = await rejection(
+      dispatch.projectArchiveContainerUpdate(
+        { dispatcher: refusing, caller: windowCaller(5) },
+        { workspaceId: PROJECT, containerId: 'lock-refused', locked: true },
+        () => {
+          ran.push('lock');
+          return Promise.resolve();
+        },
+      ),
+    );
+    const restore = await rejection(
+      dispatch
+        .projectedWorkspaceLifecycleCommands({
+          dispatcher: refusing,
+          caller: windowCaller(5),
+        })
+        .restoreArchive(
+          { workspaceId: PROJECT, containerId: 'lock-refused' },
+          () => {
+            ran.push('restore');
+            return Promise.resolve();
+          },
+        ),
+    );
+    expect(ran).toEqual([]);
+    expect([lock.name, lock.message]).toEqual([restore.name, restore.message]);
+    expect(readErrorClassification(lock)).toEqual(
+      readErrorClassification(restore),
+    );
+    // Each channel's record names its own channel and reference.
+    const wire = (channel: string, error: Record<string, unknown>): string =>
+      toIpcRejection(channel, error)
+        .message.replace(/"referenceId":\s*"[^"]*"/, '"referenceId":"<ref>"')
+        .replace(/"source":\s*"ipc:[^"]*"/, '"source":"<channel>"');
+    expect(wire(IPC_CHANNELS.archivedContainersSetLocked, lock)).toBe(
+      wire(IPC_CHANNELS.archivedContainersRestore, restore),
+    );
+  });
+
+  test('a lock from another authority is refused by the owner adapter before the lock runs', async () => {
+    const entry = manifest(PROJECT, 'lock-foreign');
+    await commit(entry);
+    const before = manifestBytes(PROJECT, entry.id);
+    const ran: string[] = [];
+    const refused = await rejection(
+      dispatch.projectArchiveContainerUpdate(
+        {
+          dispatcher: runtime,
+          caller: { ...windowCaller(5), authorityId: 'another-desktop' },
+        },
+        { workspaceId: PROJECT, containerId: entry.id, locked: true },
+        () => {
+          ran.push('lock');
+          return archives.setArchivedContainerLocked(PROJECT, entry.id, true);
+        },
+      ),
+    );
+    expect(ran).toEqual([]);
+    expect(refused.payload).toMatchObject({
+      kind: 'permission_denied',
+      code: 'core.archive.foreignAuthority',
+    });
+    expect(manifestBytes(PROJECT, entry.id)).toBe(before);
+    expect([updated, sent, invalidated]).toEqual([[], [], []]);
+  });
+});
+
+// CAN-9275: the desktop lifecycle commands run only for this desktop's own
+// authority. A caller of another authority is refused before the owner runs,
+// whatever its kind; this desktop's window, paired and core callers are not.
+describe('lifecycle commands from another authority (CAN-9275)', () => {
+  const FOREIGN = 'another-desktop';
+  const foreignWindow: CanopyCallerDescriptor = {
+    ...caller,
+    authorityId: FOREIGN,
+  };
+  const pairedCaller = (authorityId: string): CanopyCallerDescriptor => ({
+    principalId: 'remote-device:phone',
+    clientInstanceId: 'remote-session:phone',
+    authorityId,
+    interfaceKind: 'desktop',
+    grants: [],
+  });
+  const coreCaller: CanopyCallerDescriptor = {
+    principalId: 'core',
+    clientInstanceId: 'desktop-core',
+    authorityId: caller.authorityId,
+    interfaceKind: 'desktop',
+    grants: [],
+  };
+
+  type Command = (
+    lifecycle: ReturnType<typeof projectedWorkspaceLifecycleCommands>,
+    run: () => Promise<string>,
+  ) => Promise<string>;
+  const commands: readonly [string, Command][] = [
+    [
+      'core.workspace.create',
+      (lifecycle, run) =>
+        lifecycle.createWorkspace(
+          { name: 'Foreign Project', workspaceKind: 'single_repo' },
+          run,
+        ),
+    ],
+    [
+      'core.workspace.import',
+      (lifecycle, run) =>
+        lifecycle.importFolder(join(dir, 'foreign-import'), run),
+    ],
+    [
+      'core.worktree.create',
+      (lifecycle, run) =>
+        lifecycle.createWorktree(
+          { workspaceId: 'foreign-project', branchName: 'feature' },
+          run,
+        ),
+    ],
+    [
+      'core.worktree.archive',
+      (lifecycle, run) =>
+        lifecycle.archiveWorktree(
+          {
+            workspaceId: 'foreign-project',
+            worktreeId: 'foreign-worktree',
+            lockAfterArchive: true,
+          },
+          run,
+        ),
+    ],
+    [
+      'core.worktree.delete',
+      (lifecycle, run) =>
+        lifecycle.archiveWorktree(
+          { workspaceId: 'foreign-project', worktreeId: 'foreign-worktree' },
+          run,
+        ),
+    ],
+    [
+      'core.workspace.delete',
+      (lifecycle, run) =>
+        lifecycle.deleteWorkspace({ workspaceId: 'foreign-project' }, run),
+    ],
+    [
+      'core.archive.container.restore',
+      (lifecycle, run) =>
+        lifecycle.restoreArchive(
+          { workspaceId: 'foreign-project', containerId: 'foreign-archive' },
+          run,
+        ),
+    ],
+  ];
+
+  /** The refusal's payload, or the name of the request that ran instead. */
+  async function attempt(
+    operation: string,
+    target: CanopyCallerDescriptor,
+  ): Promise<{ ran: string[]; payload: unknown }> {
+    const ran: string[] = [];
+    const command = commands.find(([name]) => name === operation)?.[1];
+    if (!command) throw new Error(`no ${operation} row`);
+    const outcome = await command(
+      projectedWorkspaceLifecycleCommands({
+        dispatcher: runtime,
+        caller: target,
+      }),
+      () => {
+        ran.push(operation);
+        return Promise.resolve(operation);
+      },
+    ).then(
+      () => undefined,
+      (error: unknown) => error,
+    );
+    return {
+      ran,
+      payload: isRecord(outcome) ? outcome.payload : outcome,
+    };
+  }
+
+  test.each(commands.map(([operation]) => operation))(
+    '%s from another authority is refused before the owner runs, and nothing is written',
+    async (operation) => {
+      const before = indexIds();
+      const { ran, payload } = await attempt(operation, foreignWindow);
+      expect(ran).toEqual([]);
+      expect(payload).toMatchObject({
+        kind: 'permission_denied',
+        details: { reason: 'foreign-authority' },
+        retry: { kind: 'never' },
+      });
+      if (operation === 'core.archive.container.restore')
+        expect(payload).toMatchObject({
+          code: 'core.archive.foreignAuthority',
+        });
+      else expect(isRecord(payload) && 'code' in payload).toBe(false);
+      expect(indexIds()).toEqual(before);
+    },
+  );
+
+  test.each(['core.archive.container.restore', 'core.worktree.archive'])(
+    '%s from a paired controller of another authority is refused before the owner runs',
+    async (operation) => {
+      const { ran, payload } = await attempt(operation, pairedCaller(FOREIGN));
+      expect(ran).toEqual([]);
+      expect(payload).toMatchObject({
+        kind: 'permission_denied',
+        details: { reason: 'foreign-authority' },
+      });
+    },
+  );
+
+  test.each(['core.archive.container.restore', 'core.worktree.archive'])(
+    '%s from this desktop window, its paired controller and main core still reaches the owner',
+    async (operation) => {
+      for (const target of [
+        caller,
+        pairedCaller(caller.authorityId),
+        coreCaller,
+      ]) {
+        const { ran } = await attempt(operation, target);
+        expect(ran).toEqual([operation]);
+      }
+    },
+  );
 });
 
 test('CAN-4466: a GitHub credential failure rejects workspace:add-from-remote as GitHubAuthFailureError; its clone job keeps the plain error', async () => {
@@ -770,6 +1474,81 @@ test('external import registers a Git folder without a manifest and a plain fold
     else process.env.CODEX_HOME = savedCodexHome;
     rmSync(fixture, { recursive: true, force: true });
   }
+});
+
+test("CAN-7777: App Advisor's tracked-plan reads refuse a paired task's ids as plans it can't read here, and read nothing", async () => {
+  const real = mainAdvisorWorkspaceActionHost({ chatId: 'bot-chat' });
+  const reads = jest.fn(() => Promise.reject(new Error('read a paired plan')));
+  const advisorHost: AdvisorWorkspaceActionHost = {
+    ...real,
+    listTrackedPlans: reads,
+    readTrackedPlan: reads,
+  };
+  const paired = {
+    kind: 'paired-computer',
+    deviceId: 'Mb8kQz3Vh2xN0pRt5LwY7a',
+  } as const;
+  const scope = {
+    projectId: qualifyId(paired, 'proj-1'),
+    worktreeId: qualifyId(paired, 'wt-1'),
+  };
+  const planId = qualifyId(paired, 'plan-1');
+  for (const action of [
+    { type: 'tracked-plan.list', ...scope },
+    { type: 'tracked-plan.get', ...scope, planId },
+    { type: 'tracked-plan.list_comment_threads', ...scope, planId },
+    {
+      type: 'tracked-plan.get_comment_thread',
+      ...scope,
+      planId,
+      threadId: 'thread-1',
+    },
+  ] as const) {
+    expect(
+      await dispatchAdvisorWorkspaceAction(action, advisorHost, action.type),
+    ).toEqual({
+      ok: false,
+      error: PAIRED_TRACKED_PLAN_REFUSAL,
+      requestId: action.type,
+    });
+  }
+  // Typed and explicit: why it's refused, not an invalid id.
+  expect(PAIRED_TRACKED_PLAN_REFUSAL).toMatchObject({
+    code: 'surface_unavailable',
+    retryable: false,
+  });
+  expect(PAIRED_TRACKED_PLAN_REFUSAL.message).toContain('another computer');
+  expect(reads).not.toHaveBeenCalled();
+});
+
+// App Advisor imports in main through the worktree actions (CAN-5829), as a
+// worktree chat's tool does.
+test("CAN-7777: a plan import for a paired task's ids answers the typed refusal and imports nothing", async () => {
+  const paired = {
+    kind: 'paired-computer',
+    deviceId: 'Mb8kQz3Vh2xN0pRt5LwY7a',
+  } as const;
+  const response = await dispatchWorktreeAction(
+    {
+      action: {
+        type: 'tracked-plan.import',
+        filePath: 'docs/plan.md',
+        repoId: 'repo-1',
+      },
+    },
+    {
+      projectId: qualifyId(paired, 'proj-1'),
+      worktreeId: qualifyId(paired, 'wt-1'),
+      chatId: 'bot-chat',
+      cwd: dir,
+      getWindow: () => null,
+      interfacePort: windowAgentInterfacePort(() => null),
+    },
+  );
+  expect(response).toMatchObject({
+    ok: false,
+    error: PAIRED_TRACKED_PLAN_REFUSAL,
+  });
 });
 
 // Last: quit stops untracked clones for the rest of this process.

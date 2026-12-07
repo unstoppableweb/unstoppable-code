@@ -14,6 +14,7 @@ import type {
   SecretRequestSettleResult,
 } from '@canopy/protocol/remote-control';
 import type { BotsClient } from './bots-client';
+import type { ChatWorkflowRunClient } from './workflow-runs-client';
 import type { RecommendedConnectorsClient } from './recommended-connectors-client';
 import type { WorkflowsPanelClient } from './workflows-panel-client';
 import type { OrchestratorSettingsDraftClient } from './orchestrator-settings';
@@ -40,7 +41,11 @@ import type { FeedbackReportClient } from '@canopy/protocol/feedback-report';
 import type { ProviderKeysClient } from './provider-keys-client';
 import type { SharedArtifactsClient } from './shared-artifacts-client';
 import type { HarnessSetupClient } from './harness-setup-client';
-import type { VoiceFeaturesClient } from './voice-features-client';
+import type {
+  VoiceCallChannelClient,
+  VoiceFeaturesClient,
+  VoiceModeClient,
+} from './voice-features-client';
 import type { SharedMultiRepoClient } from './shared-multi-repo-client';
 import type {
   OnboardingTipsCommandMap,
@@ -1341,6 +1346,12 @@ export interface CanopyClient {
    */
   readonly transcripts?: TranscriptReadClient;
   /**
+   * A chat's workflow run by the chat's ids, for its workflow card. Present
+   * only where the host reads it, together with the `chatWorkflowRuns`
+   * capability.
+   */
+  readonly workflowRuns?: ChatWorkflowRunClient;
+  /**
    * The External agents pages' operations. Absent on hosts that do not
    * offer those pages; shared UI renders nothing for them when absent.
    */
@@ -1376,6 +1387,16 @@ export interface CanopyClient {
    * only when the host reports `capabilities.voiceFeatures`.
    */
   readonly voiceFeatures?: VoiceFeaturesClient;
+  /**
+   * Voice mode in the chat composers (CAN-8468, CAN-8620). Present only
+   * when the host reports `capabilities.voiceMode`.
+   */
+  readonly voiceMode?: VoiceModeClient;
+  /**
+   * A paired computer's voice call signaling (CAN-8620). Present only on a
+   * Remote Control client whose host reports `capabilities.voiceCalls`.
+   */
+  readonly voiceCalls?: VoiceCallChannelClient;
   /**
    * The Bot registry for the shared Bots surfaces. Present only when the
    * host reports `capabilities.bots`.

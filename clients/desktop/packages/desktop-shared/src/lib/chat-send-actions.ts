@@ -47,6 +47,8 @@ import type {
   TrustedChatWatcherRecipient,
 } from './chat-watcher-contracts';
 import type { ProjectChatAddress } from './project-discovery';
+import type { AgentSendAcceptanceFacts } from '@canopy/agent-transcript/chat-state/chat-send-actions';
+export type { AgentSendAcceptanceFacts } from '@canopy/agent-transcript/chat-state/chat-send-actions';
 
 export const CHAT_SEND_ACTION_TYPES = [
   'projects.send_message',
@@ -288,14 +290,6 @@ export type InlineChatWatcherReservationInput = TrustedChatWatcherRecipient & {
 export type InlineChatWatcherReservation = {
   reservationId: string;
   receipts: WatcherReceipt[];
-};
-
-/** The host queue's acceptance decision for one agent send. */
-export type AgentSendAcceptanceFacts = {
-  acceptedInputId: string;
-  disposition: 'started' | 'queued';
-  queuedMessageId?: string;
-  acceptedAt: string;
 };
 
 /** Main-only watcher service port used by the send orchestration. */

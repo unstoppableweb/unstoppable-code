@@ -143,6 +143,22 @@ import { LOCAL_DESKTOP_AUTHORITY_ID } from '../../canopy-runtime/desktop-runtime
 import { preserveRuntimeCauseError } from '../../canopy-runtime/runtime-cause-error';
 import { DESKTOP_WORK_ENTRY_HOST } from '../../canopy-runtime/core-work-entry-adapter';
 import { createRemoteControlCaller } from '../../remote-projection/remote-control-caller';
+import { registerSidebarItemGroupHandlers } from '../../ipc/sidebar-item-groups';
+import { initializeSidebarItemGroups } from '../../services/sidebar-item-groups-service';
+import {
+  SIDEBAR_ITEM_GROUP_COLORS,
+  type SidebarItemGroup,
+} from '@canopy/protocol/sidebar';
+import {
+  DESKTOP_SIDEBAR_GROUP_HOST,
+  runWithSidebarGroupCommitOptions,
+} from '../../canopy-runtime/core-sidebar-group-adapter';
+import { INTERFACE_RELAY_ALLOWLIST } from '../../canopy-runtime/renderer-relay/interface-allowlist.generated';
+import * as BridgeWindow from '../../remote-control/host/bridge-window';
+import { SIDEBAR_CHANGE_AUTHORIZATION_REVOKED_MESSAGE } from '../../services/chat-dispatch-authorization';
+import * as SidebarItemGroupsService from '../../services/sidebar-item-groups-service';
+import { createDesktopPipelineHostActions } from '../../pipelines/host-actions';
+import { W5CommitRefusedError } from '@canopy/core-runtime/node/w5/commit-log/errors';
 
 // Workspace creation for import only: W5 rows on the historical Electron writer.
 jest.mock('@canopy/core-runtime/storage', () =>
@@ -2164,6 +2180,939 @@ describe('CAN-4727: work-entries:delete through the desktop dispatcher', () => {
         code: 'core.workEntry.workspaceNotFound',
         retry: { kind: 'never' },
       });
+    });
+  });
+});
+
+describe('CAN-4727: sidebar group writes through the desktop dispatcher', () => {
+  // Migration golden for the four group-write channels, captured on develop
+  // before they moved onto the desktop dispatcher: each answer, the group
+  // file and registry bytes it leaves, and the refusals they give today.
+  describe('the sidebar-item-groups write channels', () => {
+    type Channel =
+      | typeof IPC_CHANNELS.sidebarItemGroupsCreate
+      | typeof IPC_CHANNELS.sidebarItemGroupsUpdate
+      | typeof IPC_CHANNELS.sidebarItemGroupsUngroup
+      | typeof IPC_CHANNELS.sidebarItemGroupsMoveItem;
+    let runtime: ReturnType<typeof createDesktopRuntime> | undefined;
+
+    function send(channel: Channel, request: unknown): Promise<unknown> {
+      const calls = jest.mocked(registerIpcHandler).mock.calls;
+      for (let index = calls.length - 1; index >= 0; index -= 1) {
+        const [registered, handler] = calls[index];
+        if (registered === channel) {
+          const result: unknown = Reflect.apply(handler, undefined, [
+            { sender: { id: 1 } },
+            request,
+          ]);
+          return Promise.resolve(result);
+        }
+      }
+      throw new Error(`No ${channel} handler`);
+    }
+    async function refusal(
+      promise: Promise<unknown>,
+    ): Promise<{ message: string; code: unknown }> {
+      try {
+        await promise;
+      } catch (error) {
+        if (!(error instanceof Error)) throw error;
+        return {
+          message: error.message,
+          code: 'code' in error ? error.code : undefined,
+        };
+      }
+      throw new Error('Expected a refusal');
+    }
+    const groupsPath = (ws: Workspace): string =>
+      join(ws.root, 'sidebar-item-groups.json');
+    /** The group file with each generated group id replaced by its order. */
+    async function groupFile(ws: Workspace): Promise<string> {
+      const text = await readFile(groupsPath(ws), 'utf8');
+      const ids = [...new Set(text.match(/grp-[0-9a-f-]{36}/g) ?? [])];
+      return ids.reduce(
+        (masked, id, index) => masked.split(id).join(`grp-${String(index)}`),
+        text,
+      );
+    }
+    /** A Cowork project the sidebar service can read, as the UI fixtures seed it. */
+    async function project(kind: 'cowork' | 'app-advisor'): Promise<Workspace> {
+      const ws = workspace(kind);
+      await seed(ws, `${bytes(rows)}\n`);
+      if (kind === 'cowork')
+        await writeFile(
+          join(ws.root, 'workspace.json'),
+          `${JSON.stringify({ version: 1, type: 'cowork', repos: [], cowork: { createdAt: T0, archiveRetentionDays: 7 } }, null, 2)}\n`,
+          'utf8',
+        );
+      return ws;
+    }
+    const groupBytes = (groups: object[]): string =>
+      JSON.stringify({ version: 1, groups }, null, 2);
+    const group = (memberIds: string[]): object => ({
+      id: 'grp-0',
+      name: 'Group 1',
+      color: 'neutral',
+      collapsed: false,
+      labelHidden: true,
+      memberIds,
+    });
+    const review = (memberIds: string[]): object => ({
+      id: 'grp-0',
+      name: 'Review',
+      color: 'categorical-2',
+      collapsed: true,
+      keepWhenEmpty: true,
+      memberIds,
+    });
+    const scopeOf = (ws: Workspace): object =>
+      ws.id === 'app-advisor'
+        ? { appAdvisor: true }
+        : { workspaceLocalId: ws.id };
+    const rows = ['a', 'b', 'c'].map((id) => ({
+      id,
+      title: id,
+      createdAt: T0,
+      summary: MISSING_SUMMARY,
+    }));
+
+    silenceDaemon();
+    beforeAll(() => {
+      initializeSidebarItemGroups();
+    });
+    afterAll(() => {
+      // Back to the recording reconciler the blocks after this one expect.
+      setWorkEntryRegistryReconciler((workspaceId, entries, options) => {
+        reconciler.calls.push({
+          workspaceId,
+          ids: entries.map((entry) => entry.id),
+          options,
+        });
+        return Promise.resolve({ rows: entries, ...reconciler.plan });
+      });
+    });
+    beforeEach(() => {
+      runtime = createDesktopRuntime();
+      registerSidebarItemGroupHandlers();
+    });
+    afterEach(async () => {
+      await runtime?.shutdown();
+      runtime = undefined;
+    });
+
+    test.each(['cowork', 'app-advisor'] as const)(
+      'creates, renames, collapses, moves into and ungroups a %s group',
+      async (kind) => {
+        const ws = await project(kind);
+        const scope = scopeOf(ws);
+        const created = await send(IPC_CHANNELS.sidebarItemGroupsCreate, {
+          scope,
+          itemId: 'c',
+        });
+        const generatedId: unknown =
+          expect.stringMatching(/^grp-[0-9a-f-]{36}$/);
+        expect(created).toEqual({
+          id: generatedId,
+          name: 'Group 1',
+          color: SIDEBAR_ITEM_GROUP_COLORS[0],
+          collapsed: false,
+          labelHidden: true,
+          memberIds: ['c'],
+        });
+        const groupId = (created as { id: string }).id;
+        expect(await groupFile(ws)).toBe(groupBytes([group(['c'])]));
+        expect(await raw(ws)).toBe(bytes(rows));
+
+        await expect(
+          send(IPC_CHANNELS.sidebarItemGroupsUpdate, {
+            scope,
+            groupId,
+            name: '  Review  ',
+            color: SIDEBAR_ITEM_GROUP_COLORS[2],
+            keepWhenEmpty: true,
+          }),
+        ).resolves.toBeUndefined();
+        await expect(
+          send(IPC_CHANNELS.sidebarItemGroupsUpdate, {
+            scope,
+            groupId,
+            collapsed: true,
+          }),
+        ).resolves.toBeUndefined();
+        expect(await groupFile(ws)).toBe(groupBytes([review(['c'])]));
+
+        await expect(
+          send(IPC_CHANNELS.sidebarItemGroupsMoveItem, {
+            scope,
+            itemId: 'a',
+            groupId,
+            after: 'c',
+          }),
+        ).resolves.toBeUndefined();
+        expect(await groupFile(ws)).toBe(groupBytes([review(['c', 'a'])]));
+        expect(await raw(ws)).toBe(bytes([rows[1], rows[2], rows[0]]));
+        await expect(
+          send(IPC_CHANNELS.sidebarItemGroupsMoveItem, {
+            scope,
+            itemId: 'c',
+            groupId: null,
+          }),
+        ).resolves.toBeUndefined();
+        expect(await groupFile(ws)).toBe(groupBytes([review(['a'])]));
+
+        await expect(
+          send(IPC_CHANNELS.sidebarItemGroupsUngroup, { scope, groupId }),
+        ).resolves.toBeUndefined();
+        expect(await groupFile(ws)).toBe(groupBytes([]));
+        expect(await raw(ws)).toBe(bytes([rows[1], rows[2], rows[0]]));
+      },
+    );
+
+    test('refuses what the service refuses today, with its message and code', async () => {
+      const ws = await project('cowork');
+      const scope = scopeOf(ws);
+      expect(
+        await refusal(
+          send(IPC_CHANNELS.sidebarItemGroupsCreate, {
+            scope: { workspaceLocalId: SHARED_CONTAINER_VIEWER_PROJECT_ID },
+            itemId: 'a',
+          }),
+        ),
+      ).toEqual({ message: READ_ONLY_SCOPE_ERROR, code: undefined });
+      expect(
+        await refusal(
+          send(IPC_CHANNELS.sidebarItemGroupsCreate, {
+            scope: { workspaceLocalId: `cowork-missing-${String(serial)}` },
+            itemId: 'a',
+          }),
+        ),
+      ).toEqual({
+        message: 'Sidebar group project is unavailable',
+        code: undefined,
+      });
+      expect(
+        await refusal(
+          send(IPC_CHANNELS.sidebarItemGroupsCreate, { scope, itemId: 'zz' }),
+        ),
+      ).toEqual({
+        message: 'Sidebar item cannot be grouped',
+        code: 'item_not_groupable',
+      });
+      for (const channel of [
+        IPC_CHANNELS.sidebarItemGroupsUpdate,
+        IPC_CHANNELS.sidebarItemGroupsUngroup,
+      ] as const)
+        expect(
+          await refusal(send(channel, { scope, groupId: 'grp-missing' })),
+        ).toEqual({
+          message: 'Sidebar item group no longer exists',
+          code: 'group_not_found',
+        });
+      const created = await send(IPC_CHANNELS.sidebarItemGroupsCreate, {
+        scope,
+        itemId: 'a',
+      });
+      const groupId = (created as { id: string }).id;
+      expect(
+        await refusal(
+          send(IPC_CHANNELS.sidebarItemGroupsMoveItem, {
+            scope,
+            itemId: 'b',
+            groupId,
+            before: 'nope',
+          }),
+        ),
+      ).toEqual({
+        message: 'Invalid sidebar group move anchor',
+        code: undefined,
+      });
+      expect(
+        await refusal(
+          send(IPC_CHANNELS.sidebarItemGroupsCreate, {
+            scope: { workspaceLocalId: 'Bad Id' },
+            itemId: 'a',
+          }),
+        ),
+      ).toEqual({
+        message:
+          'Invalid sidebar id: must be lowercase alphanumeric with hyphens',
+        code: undefined,
+      });
+      expect(await groupFile(ws)).toBe(groupBytes([group(['a'])]));
+    });
+
+    // CAN-4727 slice C: the channels on core.sidebar.group. These rows hold
+    // only once the channels dispatch.
+    const restores: Array<{ mockRestore: () => void }> = [];
+    function track<S extends { mockRestore: () => void }>(spy: S): S {
+      restores.push(spy);
+      return spy;
+    }
+    afterEach(() => {
+      for (const spy of restores.splice(0)) spy.mockRestore();
+    });
+    const desktop = (
+      grants: CanopyCallerDescriptor['grants'],
+    ): CanopyCallerDescriptor => ({
+      principalId: 'local-desktop-user',
+      clientInstanceId: 'sidebar-group-test',
+      authorityId: LOCAL_DESKTOP_AUTHORITY_ID,
+      interfaceKind: 'desktop',
+      grants,
+    });
+    const WRITER = desktop(['core.sidebar.write']);
+    const call = (
+      caller: CanopyCallerDescriptor = WRITER,
+      key: string = randomUUID(),
+    ): {
+      caller: CanopyCallerDescriptor;
+      metadata: { idempotencyKey: string };
+    } => ({
+      caller,
+      metadata: { idempotencyKey: key },
+    });
+    async function typed(
+      promise: Promise<unknown>,
+    ): Promise<{ kind: string; code: string | undefined; retry: unknown }> {
+      try {
+        await promise;
+      } catch (error) {
+        if (!(error instanceof CanopyOperationError)) throw error;
+        const { kind, code, retry } = error.payload;
+        return { kind, code, retry };
+      }
+      throw new Error('Expected a typed refusal');
+    }
+    const NEVER = { kind: 'never' };
+    const SAME_KEY = { kind: 'same_idempotency_key' };
+
+    test('serves the four writes through core.sidebar.group and keeps collapse on the service', async () => {
+      const ws = await project('cowork');
+      const scope = scopeOf(ws);
+      const host = {
+        create: track(jest.spyOn(DESKTOP_SIDEBAR_GROUP_HOST, 'create')),
+        update: track(jest.spyOn(DESKTOP_SIDEBAR_GROUP_HOST, 'update')),
+        ungroup: track(jest.spyOn(DESKTOP_SIDEBAR_GROUP_HOST, 'ungroup')),
+        moveItem: track(jest.spyOn(DESKTOP_SIDEBAR_GROUP_HOST, 'moveItem')),
+      };
+      const created = await send(IPC_CHANNELS.sidebarItemGroupsCreate, {
+        scope,
+        itemId: 'c',
+      });
+      const groupId = (created as { id: string }).id;
+      await send(IPC_CHANNELS.sidebarItemGroupsUpdate, {
+        scope,
+        groupId,
+        name: 'Review',
+      });
+      await send(IPC_CHANNELS.sidebarItemGroupsUpdate, {
+        scope,
+        groupId,
+        collapsed: true,
+      });
+      await send(IPC_CHANNELS.sidebarItemGroupsMoveItem, {
+        scope,
+        itemId: 'a',
+        groupId,
+      });
+      await send(IPC_CHANNELS.sidebarItemGroupsUngroup, { scope, groupId });
+      const operationScope = { workspaceId: ws.id };
+      expect(host.create.mock.calls).toEqual([
+        [{ scope: operationScope, itemId: 'c' }],
+      ]);
+      // The collapse toggle never reaches core.sidebar.group.update.
+      expect(host.update.mock.calls).toEqual([
+        [{ scope: operationScope, groupId, name: 'Review' }],
+      ]);
+      expect(host.moveItem.mock.calls).toEqual([
+        [{ scope: operationScope, itemId: 'a', groupId }],
+      ]);
+      expect(host.ungroup.mock.calls).toEqual([
+        [{ scope: operationScope, groupId }],
+      ]);
+      expect(mockDaemonConnect).not.toHaveBeenCalled();
+    });
+
+    test('a pairing lost before the write refuses it, with no local fallback', async () => {
+      const ws = await project('cowork');
+      const scope = scopeOf(ws);
+      let paired = true;
+      track(
+        jest
+          .spyOn(BridgeWindow, 'remoteBridgeCommitGuard')
+          .mockReturnValue(() => paired),
+      );
+      const served = DESKTOP_SIDEBAR_GROUP_HOST.create.bind(
+        DESKTOP_SIDEBAR_GROUP_HOST,
+      );
+      // The bridge closes after the channel's entry check, before the lock.
+      track(
+        jest
+          .spyOn(DESKTOP_SIDEBAR_GROUP_HOST, 'create')
+          .mockImplementation((params) => {
+            paired = false;
+            return served(params);
+          }),
+      );
+      expect(
+        await rejection(
+          send(IPC_CHANNELS.sidebarItemGroupsCreate, { scope, itemId: 'c' }),
+        ),
+      ).toBe(SIDEBAR_CHANGE_AUTHORIZATION_REVOKED_MESSAGE);
+      await expect(stat(groupsPath(ws))).rejects.toMatchObject({
+        code: 'ENOENT',
+      });
+      expect(await raw(ws)).toBe(`${bytes(rows)}\n`);
+      // Typed for a caller that reads codes.
+      expect(
+        await typed(
+          runWithSidebarGroupCommitOptions({ canCommit: () => false }, () =>
+            getActiveDesktopRuntime().instruction(
+              'core.sidebar.group.create',
+              { scope: { workspaceId: ws.id }, itemId: 'c' },
+              call(),
+            ),
+          ),
+        ),
+      ).toEqual({
+        kind: 'permission_denied',
+        code: 'core.sidebar.callerRefused',
+        retry: NEVER,
+      });
+      await expect(stat(groupsPath(ws))).rejects.toMatchObject({
+        code: 'ENOENT',
+      });
+    });
+
+    test('no window, peer or remote device reaches a group write', async () => {
+      const ws = await project('cowork');
+      const operationScope = { workspaceId: ws.id };
+      for (const mode of Object.values(INTERFACE_RELAY_ALLOWLIST))
+        for (const names of Object.values(mode))
+          expect(
+            names.filter((name) => name.startsWith('core.sidebar.')),
+          ).toEqual([]);
+      const host = [
+        track(jest.spyOn(DESKTOP_SIDEBAR_GROUP_HOST, 'create')),
+        track(jest.spyOn(DESKTOP_SIDEBAR_GROUP_HOST, 'update')),
+        track(jest.spyOn(DESKTOP_SIDEBAR_GROUP_HOST, 'ungroup')),
+        track(jest.spyOn(DESKTOP_SIDEBAR_GROUP_HOST, 'moveItem')),
+      ];
+      const callers: CanopyCallerDescriptor[] = [
+        // A desktop window through the renderer relay.
+        {
+          ...desktop(['core.workspace.read', 'core.worktree.read']),
+          principalId: 'local-desktop-renderer:main',
+          clientInstanceId: 'electron-web-contents:1',
+        },
+        // A paired computer's session over Remote Control.
+        createRemoteControlCaller({ sessionId: 'session-1' }, [
+          'core.worktree.read',
+        ]),
+        // A remote device's core access.
+        {
+          ...desktop(['core.update.read', 'core.update.write']),
+          principalId: 'remote-device:device-1',
+          clientInstanceId: 'remote-session:device-1',
+        },
+      ];
+      const runtime = getActiveDesktopRuntime();
+      for (const caller of callers) {
+        const refusals = [
+          await typed(
+            runtime.instruction(
+              'core.sidebar.group.create',
+              { scope: operationScope, itemId: 'c' },
+              call(caller),
+            ),
+          ),
+          await typed(
+            runtime.instruction(
+              'core.sidebar.group.update',
+              { scope: operationScope, groupId: 'grp-x', name: 'R' },
+              call(caller),
+            ),
+          ),
+          await typed(
+            runtime.instruction(
+              'core.sidebar.group.ungroup',
+              { scope: operationScope, groupId: 'grp-x' },
+              call(caller),
+            ),
+          ),
+          await typed(
+            runtime.instruction(
+              'core.sidebar.group.item.move',
+              { scope: operationScope, itemId: 'a', groupId: null },
+              call(caller),
+            ),
+          ),
+        ];
+        expect(refusals.map((refusal) => refusal.kind)).toEqual([
+          'permission_denied',
+          'permission_denied',
+          'permission_denied',
+          'permission_denied',
+        ]);
+      }
+      for (const spy of host) expect(spy).not.toHaveBeenCalled();
+      await expect(stat(groupsPath(ws))).rejects.toMatchObject({
+        code: 'ENOENT',
+      });
+    });
+
+    test('answers each host refusal with its code, writing nothing', async () => {
+      const ws = await project('cowork');
+      const operationScope = { workspaceId: ws.id };
+      const runtime = getActiveDesktopRuntime();
+      expect(
+        await typed(
+          runtime.instruction(
+            'core.sidebar.group.create',
+            {
+              scope: { workspaceId: SHARED_CONTAINER_VIEWER_PROJECT_ID },
+              itemId: 'a',
+            },
+            call(),
+          ),
+        ),
+      ).toEqual({
+        kind: 'failed_precondition',
+        code: 'core.sidebar.readOnlyScope',
+        retry: NEVER,
+      });
+      expect(
+        await typed(
+          runtime.instruction(
+            'core.sidebar.group.create',
+            {
+              scope: { workspaceId: `cowork-missing-${String(serial)}` },
+              itemId: 'a',
+            },
+            call(),
+          ),
+        ),
+      ).toEqual({
+        kind: 'unavailable',
+        code: 'core.sidebar.workspaceUnavailable',
+        retry: SAME_KEY,
+      });
+      expect(
+        await typed(
+          runtime.instruction(
+            'core.sidebar.group.create',
+            { scope: operationScope, itemId: 'zz' },
+            call(),
+          ),
+        ),
+      ).toEqual({
+        kind: 'failed_precondition',
+        code: 'core.sidebar.itemNotGroupable',
+        retry: NEVER,
+      });
+      expect(
+        await typed(
+          runtime.instruction(
+            'core.sidebar.group.update',
+            { scope: operationScope, groupId: 'grp-missing', name: 'R' },
+            call(),
+          ),
+        ),
+      ).toEqual({
+        kind: 'not_found',
+        code: 'core.sidebar.groupNotFound',
+        retry: NEVER,
+      });
+      const { group } = await runtime.instruction(
+        'core.sidebar.group.create',
+        { scope: operationScope, itemId: 'a' },
+        call(),
+      );
+      const written = await groupFile(ws);
+      expect(
+        await typed(
+          runtime.instruction(
+            'core.sidebar.group.item.move',
+            {
+              scope: operationScope,
+              itemId: 'b',
+              groupId: group.id,
+              before: 'nope',
+            },
+            call(),
+          ),
+        ),
+      ).toEqual({
+        kind: 'conflict',
+        code: 'core.sidebar.invalidAnchor',
+        retry: { kind: 'after_refresh', resource: 'core.sidebar' },
+      });
+      expect(await groupFile(ws)).toBe(written);
+      await writeFile(groupsPath(ws), '{"version":2,"groups":[]}\n', 'utf8');
+      expect(
+        await typed(
+          runtime.instruction(
+            'core.sidebar.group.ungroup',
+            { scope: operationScope, groupId: group.id },
+            call(),
+          ),
+        ),
+      ).toEqual({
+        kind: 'failed_precondition',
+        code: 'core.sidebar.unsupportedVersion',
+        retry: NEVER,
+      });
+    });
+
+    test('a refusal before any write frees the key; a failure after one keeps it', async () => {
+      const runtime = getActiveDesktopRuntime();
+      // The project is not readable yet, then becomes readable: the same key
+      // runs again.
+      const missing = workspace('cowork');
+      const key = randomUUID();
+      const params = { scope: { workspaceId: missing.id }, itemId: 'c' };
+      expect(
+        (
+          await typed(
+            runtime.instruction(
+              'core.sidebar.group.create',
+              params,
+              call(WRITER, key),
+            ),
+          )
+        ).code,
+      ).toBe('core.sidebar.workspaceUnavailable');
+      await seed(missing, `${bytes(rows)}\n`);
+      await writeFile(
+        join(missing.root, 'workspace.json'),
+        `${JSON.stringify({ version: 1, type: 'cowork', repos: [], cowork: { createdAt: T0, archiveRetentionDays: 7 } }, null, 2)}\n`,
+        'utf8',
+      );
+      const { group } = await runtime.instruction(
+        'core.sidebar.group.create',
+        params,
+        call(WRITER, key),
+      );
+      expect(group.memberIds).toEqual(['c']);
+      expect(
+        await typed(
+          runtime.instruction(
+            'core.sidebar.group.create',
+            { ...params, itemId: 'a' },
+            call(WRITER, key),
+          ),
+        ),
+      ).toEqual({
+        kind: 'conflict',
+        code: 'core.sidebar.idempotencyKeyReused',
+        retry: NEVER,
+      });
+
+      // The registry order lands before the group file: a group file failure
+      // is the key's outcome, and a new key recovers.
+      const ws = await project('cowork');
+      const failing = track(
+        jest
+          .spyOn(SidebarItemGroups, 'writeSidebarItemGroups')
+          .mockRejectedValueOnce(new Error('group file write failed')),
+      );
+      const failed = { scope: { workspaceId: ws.id }, itemId: 'a' };
+      const firstKey = randomUUID();
+      for (let attempt = 0; attempt < 2; attempt += 1)
+        expect(
+          await rejection(
+            preserveRuntimeCauseError(
+              runtime.instruction(
+                'core.sidebar.group.create',
+                failed,
+                call(WRITER, firstKey),
+              ),
+            ),
+          ),
+        ).toBe('group file write failed');
+      expect(failing).toHaveBeenCalledTimes(1);
+      const recovered = await runtime.instruction(
+        'core.sidebar.group.create',
+        failed,
+        call(),
+      );
+      expect(recovered.group.memberIds).toEqual(['a']);
+    });
+
+    test('a version refusal after the registry write keeps its key', async () => {
+      // A Work Entry project's registry order is installed before the group
+      // file, whose write re-reads the file first: a newer version installed
+      // in between refuses after the registry write.
+      const ws = await project('cowork');
+      const runtime = getActiveDesktopRuntime();
+      const failing = track(
+        jest
+          .spyOn(SidebarItemGroups, 'writeSidebarItemGroups')
+          .mockRejectedValueOnce(
+            new SidebarItemGroups.SidebarItemGroupsVersionError(2),
+          ),
+      );
+      const params = { scope: { workspaceId: ws.id }, itemId: 'a' };
+      const key = randomUUID();
+      for (let attempt = 0; attempt < 2; attempt += 1)
+        expect(
+          await typed(
+            runtime.instruction(
+              'core.sidebar.group.create',
+              params,
+              call(WRITER, key),
+            ),
+          ),
+        ).toEqual({
+          kind: 'failed_precondition',
+          code: 'core.sidebar.unsupportedVersion',
+          retry: NEVER,
+        });
+      expect(failing).toHaveBeenCalledTimes(1);
+    });
+
+    test('only the inventory pre-check of an unapplied change frees the key', async () => {
+      const ws = await project('cowork');
+      const runtime = getActiveDesktopRuntime();
+      const params = {
+        scope: { workspaceId: ws.id },
+        groupId: 'grp-x',
+        name: 'R',
+      };
+      const update = track(
+        jest
+          .spyOn(SidebarItemGroupsService.sidebarItemGroupsService, 'update')
+          .mockRejectedValueOnce(
+            new W5CommitRefusedError(
+              'unapplied-change',
+              'An earlier change to the worktree list has not finished saving.',
+            ),
+          )
+          .mockResolvedValueOnce(undefined),
+      );
+      const freed = randomUUID();
+      expect(
+        await typed(
+          runtime.instruction(
+            'core.sidebar.group.update',
+            params,
+            call(WRITER, freed),
+          ),
+        ),
+      ).toEqual({
+        kind: 'unavailable',
+        code: 'core.sidebar.unappliedChange',
+        retry: SAME_KEY,
+      });
+      await expect(
+        runtime.instruction(
+          'core.sidebar.group.update',
+          params,
+          call(WRITER, freed),
+        ),
+      ).resolves.toEqual({});
+      expect(update).toHaveBeenCalledTimes(2);
+
+      // The same class from the worktree list commit, after the group file
+      // landed, is the key's outcome.
+      update.mockReset();
+      update.mockRejectedValueOnce(
+        new W5CommitRefusedError(
+          'unapplied-change',
+          'The worktree list changed before this commit applied.',
+        ),
+      );
+      const kept = randomUUID();
+      for (let attempt = 0; attempt < 2; attempt += 1)
+        expect(
+          (
+            await typed(
+              runtime.instruction(
+                'core.sidebar.group.update',
+                params,
+                call(WRITER, kept),
+              ),
+            )
+          ).kind,
+        ).toBe('internal');
+      expect(update).toHaveBeenCalledTimes(1);
+    });
+
+    test('passes a code project scope and its group through unchanged', async () => {
+      // No Electron golden drives a code project's group file and worktree
+      // list writes; this pins only the layer above the unchanged service.
+      const runtime = getActiveDesktopRuntime();
+      const service = SidebarItemGroupsService.sidebarItemGroupsService;
+      const stored: SidebarItemGroup = {
+        id: 'grp-1f0c',
+        name: 'Group 1',
+        color: 'neutral',
+        collapsed: false,
+        labelHidden: true,
+        memberIds: ['wt-a'],
+      };
+      const spies = {
+        create: track(jest.spyOn(service, 'create').mockResolvedValue(stored)),
+        update: track(
+          jest.spyOn(service, 'update').mockResolvedValue(undefined),
+        ),
+        ungroup: track(
+          jest.spyOn(service, 'ungroup').mockResolvedValue(undefined),
+        ),
+        moveItem: track(
+          jest.spyOn(service, 'moveItem').mockResolvedValue(undefined),
+        ),
+      };
+      const scope = { workspaceId: 'code-project' };
+      const created = await runtime.instruction(
+        'core.sidebar.group.create',
+        { scope, itemId: 'wt-a' },
+        call(WRITER, randomUUID()),
+      );
+      expect(JSON.stringify(created)).toBe(JSON.stringify({ group: stored }));
+      await runtime.instruction(
+        'core.sidebar.group.update',
+        { scope, groupId: 'grp-1f0c', name: 'R' },
+        call(WRITER, randomUUID()),
+      );
+      await runtime.instruction(
+        'core.sidebar.group.item.move',
+        { scope, itemId: 'wt-b', groupId: 'grp-1f0c', after: 'wt-a' },
+        call(WRITER, randomUUID()),
+      );
+      await runtime.instruction(
+        'core.sidebar.group.ungroup',
+        { scope, groupId: 'grp-1f0c' },
+        call(WRITER, randomUUID()),
+      );
+      await runtime.instruction(
+        'core.sidebar.group.create',
+        { scope: { appAdvisor: true }, itemId: 'wt-a' },
+        call(WRITER, randomUUID()),
+      );
+      const serviceScope = { workspaceLocalId: 'code-project' };
+      expect(spies.create.mock.calls).toEqual([
+        [{ scope: serviceScope, itemId: 'wt-a' }, {}],
+        [{ scope: { appAdvisor: true }, itemId: 'wt-a' }, {}],
+      ]);
+      expect(spies.update.mock.calls).toEqual([
+        [{ scope: serviceScope, groupId: 'grp-1f0c', name: 'R' }, {}],
+      ]);
+      expect(spies.moveItem.mock.calls).toEqual([
+        [
+          {
+            scope: serviceScope,
+            itemId: 'wt-b',
+            groupId: 'grp-1f0c',
+            after: 'wt-a',
+          },
+          {},
+        ],
+      ]);
+      expect(spies.ungroup.mock.calls).toEqual([
+        [{ scope: serviceScope, groupId: 'grp-1f0c' }, {}],
+      ]);
+
+      // A code project's worktree list commit refusing after the group file
+      // landed is the key's outcome.
+      spies.update.mockReset();
+      spies.update.mockRejectedValueOnce(
+        new W5CommitRefusedError(
+          'unapplied-change',
+          'The worktree list changed before this commit applied.',
+        ),
+      );
+      const kept = randomUUID();
+      for (let attempt = 0; attempt < 2; attempt += 1)
+        expect(
+          (
+            await typed(
+              runtime.instruction(
+                'core.sidebar.group.update',
+                { scope, groupId: 'grp-1f0c', name: 'R' },
+                call(WRITER, kept),
+              ),
+            )
+          ).kind,
+        ).toBe('internal');
+      expect(spies.update.mock.calls).toEqual([
+        [{ scope: serviceScope, groupId: 'grp-1f0c', name: 'R' }, {}],
+      ]);
+    });
+
+    test('the move-to-group action moves by id and removes through core.sidebar.group.item.move', async () => {
+      const ws = await project('cowork');
+      const service = SidebarItemGroupsService.sidebarItemGroupsService;
+      const created = await service.create({
+        scope: { workspaceLocalId: ws.id },
+        itemId: 'c',
+      });
+      const dispatch = track(
+        jest.spyOn(getActiveDesktopRuntime(), 'instruction'),
+      );
+      const actions = createDesktopPipelineHostActions({
+        assertTargetOwner: () => Promise.resolve(),
+      });
+      const step = (
+        target: { kind: 'id'; groupId: string } | { kind: 'remove' },
+      ): Promise<unknown> =>
+        actions.run(
+          {
+            action: 'move-to-group',
+            inputs: {
+              task: { kind: 'project', projectId: ws.id, taskId: 'a' },
+              target,
+            },
+          },
+          {
+            executionId: 'exec-1',
+            jobId: 'job-1',
+            stepId: 'step-1',
+            attempt: 0,
+            iteration: 0,
+            idempotencyKey: 'step-key',
+          },
+          new AbortController().signal,
+        );
+      const outputs = (
+        groupId: string,
+        groupName: string,
+        grouped: boolean,
+        reason: string,
+      ): object => ({
+        status: 'success',
+        outputs: {
+          group_id: groupId,
+          group_name: groupName,
+          group_created: 'false',
+          grouped: String(grouped),
+          not_grouped_reason: reason,
+        },
+      });
+      expect(await step({ kind: 'id', groupId: created.id })).toEqual(
+        outputs(created.id, created.name, true, ''),
+      );
+      expect(await step({ kind: 'remove' })).toEqual(
+        outputs('', '', false, 'removed'),
+      );
+      // A typed refusal is still a successful step that did not group (D12).
+      expect(await step({ kind: 'id', groupId: 'grp-gone' })).toEqual(
+        outputs('', '', false, 'group_not_found'),
+      );
+      const scope = { workspaceId: ws.id };
+      expect(
+        dispatch.mock.calls.map(([name, params]) => [name, params]),
+      ).toEqual([
+        [
+          'core.sidebar.group.item.move',
+          { scope, itemId: 'a', groupId: created.id },
+        ],
+        ['core.sidebar.group.item.move', { scope, itemId: 'a', groupId: null }],
+        [
+          'core.sidebar.group.item.move',
+          { scope, itemId: 'a', groupId: 'grp-gone' },
+        ],
+      ]);
     });
   });
 });

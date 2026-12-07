@@ -21,6 +21,7 @@ import {
   type PipelineTriggerType,
   type ShellType,
   type Step,
+  isPipelineInputPicker,
 } from './document';
 import {
   getPipelinePluginDefaultKey,
@@ -498,6 +499,19 @@ export function normalizePipelineInputs(
         );
       }
 
+      const rawPicker: unknown = rawDefinition['hint-picker'];
+      if (rawPicker !== undefined && typeof rawPicker !== 'string') {
+        throw new Error(
+          `Pipeline input "${inputName}" has invalid hint-picker value: expected a string`,
+        );
+      }
+      // A picker only fits a string input. An unknown value is dropped rather
+      // than refused, so a workflow using a later picker still loads here.
+      const normalizedPicker =
+        resolvedType === 'string' && isPipelineInputPicker(rawPicker)
+          ? rawPicker
+          : undefined;
+
       const normalizedDefault =
         isModelInput && typeof rawDefinition.default === 'string'
           ? resolvePipelineModelAlias(rawDefinition.default)
@@ -524,6 +538,7 @@ export function normalizePipelineInputs(
           min: normalizedMin,
           max: normalizedMax,
           'hint-hide-ui-option': rawDefinition['hint-hide-ui-option'],
+          'hint-picker': normalizedPicker,
         } satisfies PipelineInputDef,
       ];
     }),

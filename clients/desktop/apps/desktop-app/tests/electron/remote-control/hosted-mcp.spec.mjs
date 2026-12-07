@@ -457,6 +457,14 @@ test.beforeAll(async ({ remoteControlServerManager }) => {
   desktop = await launchRemoteControlDesktop({
     relay,
     seeded: userA,
+    // Telegram's and the webhook's sends land in their own conversations
+    // entries beside Slack's.
+    env: {
+      CANOPY_E2E_CLIENT_FEATURE_FLAGS: JSON.stringify({
+        'canopy-desktop-telegram-orchestrator-requests': true,
+        'canopy-desktop-webhook-orchestrator-requests': true,
+      }),
+    },
     seedBeforeLaunch: ({ userDataDir }) => {
       seedWorktreeChat({
         userDataDir,
@@ -1985,7 +1993,7 @@ test('task_chat_archive and task_delete archive chats and tasks on the computer 
   );
 });
 
-test('a Slack session reaches the Orchestrator only behind its gate, in one Slack conversations tab per thread and sender that closes after each turn (CAN-7604)', async () => {
+test('a Slack session reaches the Orchestrator only behind its gate, in one Slack conversations tab per thread and sender that stays open after each turn, and Telegram and webhook sessions land in their own entries (CAN-7604)', async () => {
   test.setTimeout(240_000);
   const root = await loadHostedRootIdentity(userA.userId);
   const open = (firstPartyClient) =>
@@ -2000,6 +2008,7 @@ test('a Slack session reaches the Orchestrator only behind its gate, in one Slac
   const externalId = await externalIdOf(userA.userId);
   const slack = await open('slack');
   const agents = await open();
+  const channelSessions = [];
   // The caller's tab ID is per Slack thread and per sender.
   const slackThread = `slack-thread-${randomBytes(6).toString('hex')}`;
   const thread = `${slackThread}-sender-a`;
@@ -2028,6 +2037,14 @@ test('a Slack session reaches the Orchestrator only behind its gate, in one Slac
     );
     expect(read.ok, read.message).toBe(true);
     return read.value;
+  };
+  // A settled turn in an open tab: no `closed`, and nothing armed or pending.
+  // Watcher facts are reported only where this computer may wake the web.
+  const NO_WATCHERS = { armedThisTurn: false, pending: false };
+  const expectSettledOpen = async (userMessageId, chatId = thread) => {
+    const settled = await status(userMessageId, chatId);
+    expect(settled).not.toHaveProperty('closed');
+    expect(settled.watchers ?? NO_WATCHERS).toEqual(NO_WATCHERS);
   };
   const slackEntries = async () =>
     (
@@ -2071,15 +2088,23 @@ test('a Slack session reaches the Orchestrator only behind its gate, in one Slac
     expect(sent.value).toMatchObject({ outcome: 'applied', entityId: thread });
     const entryId = sent.value.worktreeId;
     expect(entryId).toMatch(/\S/);
-    // The turn completes and its tab closes on its own.
+    // The turn completes and its tab stays open in the Slack conversations
+    // entry, so the person finds the answer there.
     await expect
       .poll(() => status('slack-message-1'), { ...POLL, timeout: 90_000 })
-      .toEqual({
-        state: 'completed',
-        worktreeId: entryId,
-        closed: true,
-        watchers: { armedThisTurn: false, pending: false },
-      });
+      .toMatchObject({ state: 'completed', worktreeId: entryId });
+    const tabOf = async (worktreeId, chatId) =>
+      (
+        await desktop.window.evaluate(
+          (worktreeId) =>
+            window.api.chat.getState({ projectId: 'app-advisor', worktreeId }),
+          worktreeId,
+        )
+      ).tabsFile.tabs.find((tab) => tab.id === chatId);
+    // Open, and carrying no marker that would close it later.
+    expect((await tabOf(entryId, thread))?.autoArchive).not.toBe(true);
+    // Its status reads it open, not closed, with nothing armed or pending.
+    await expectSettledOpen('slack-message-1');
 
     // The Slack sender, verified, on the Orchestrator's own model.
     const page = await settle(
@@ -2100,7 +2125,31 @@ test('a Slack session reaches the Orchestrator only behind its gate, in one Slac
       'Three pull requests merged.',
     );
 
-    // A resend after the tab closed starts nothing and reopens nothing.
+    // A resend to the open tab starts nothing.
+    const resentOpen = await send(
+      slack,
+      'slack-message-1',
+      `[${first}] What changed today?`,
+    );
+    expect(resentOpen.value).toMatchObject({
+      outcome: 'already_applied',
+      worktreeId: entryId,
+    });
+
+    // The person closes the thread's tab. A resend then starts nothing and
+    // reopens nothing; the thread's next message restores the same tab.
+    const closedByPerson = await desktop.window.evaluate(
+      ({ worktreeId, tabId }) =>
+        window.api.chat.command({
+          schemaVersion: 1,
+          commandId: crypto.randomUUID(),
+          projectId: 'app-advisor',
+          worktreeId,
+          command: { type: 'chat.archive_tab', tabId },
+        }),
+      { worktreeId: entryId, tabId: thread },
+    );
+    expect(closedByPerson.outcome).toBe('applied');
     const resent = await send(
       slack,
       'slack-message-1',
@@ -2112,7 +2161,7 @@ test('a Slack session reaches the Orchestrator only behind its gate, in one Slac
     });
     expect(await status('slack-message-1')).toMatchObject({ closed: true });
 
-    // The thread's next message reopens the same tab in the same entry.
+    // The thread's next message restores the same tab in the same entry.
     const second = `Canopy-CSLACK${randomBytes(4).toString('hex')}`;
     await registerScenario(DEFAULT_MOCK_BASE_URL, second, {
       llm: {
@@ -2130,12 +2179,10 @@ test('a Slack session reaches the Orchestrator only behind its gate, in one Slac
     });
     await expect
       .poll(() => status('slack-message-2'), { ...POLL, timeout: 90_000 })
-      .toEqual({
-        state: 'completed',
-        worktreeId: entryId,
-        closed: true,
-        watchers: { armedThisTurn: false, pending: false },
-      });
+      .toMatchObject({ state: 'completed', worktreeId: entryId });
+    await expectSettledOpen('slack-message-2');
+    // Restored open, under the same ID, with no marker carried over.
+    expect((await tabOf(entryId, thread))?.autoArchive).not.toBe(true);
 
     // Another person asking in the same Slack thread gets their own tab.
     const third = `Canopy-CSLACK${randomBytes(4).toString('hex')}`;
@@ -2160,12 +2207,8 @@ test('a Slack session reaches the Orchestrator only behind its gate, in one Slac
         ...POLL,
         timeout: 90_000,
       })
-      .toEqual({
-        state: 'completed',
-        worktreeId: entryId,
-        closed: true,
-        watchers: { armedThisTurn: false, pending: false },
-      });
+      .toMatchObject({ state: 'completed', worktreeId: entryId });
+    await expectSettledOpen('slack-message-3', otherSender);
 
     expect((await slackEntries()).map((entry) => entry.id)).toEqual([entryId]);
     const state = await desktop.window.evaluate(
@@ -2173,8 +2216,8 @@ test('a Slack session reaches the Orchestrator only behind its gate, in one Slac
         window.api.chat.getState({ projectId: 'app-advisor', worktreeId }),
       entryId,
     );
-    // One tab for each person's thread, open or closed. Any other tab is the
-    // empty one the Orchestrator window opens on an entry with none open.
+    // One tab for each person's thread, both still open. Any other tab is
+    // the empty one the Orchestrator window opens on an entry with none open.
     const tabs = [
       ...state.tabsFile.tabs,
       ...state.archives.map((archive) => ({
@@ -2184,10 +2227,20 @@ test('a Slack session reaches the Orchestrator only behind its gate, in one Slac
     ];
     expect(tabs.filter((tab) => tab.id === thread)).toHaveLength(1);
     expect(tabs.filter((tab) => tab.id === otherSender)).toHaveLength(1);
-    // The thread ran on the Orchestrator's own model, not the worktree one.
     expect(
-      state.archives.find((archive) => archive.chatId === thread)?.model,
-    ).toBe('sonnet');
+      state.tabsFile.tabs
+        .filter((tab) => tab.id === thread || tab.id === otherSender)
+        .map((tab) => [tab.id, tab.autoArchive === true]),
+    ).toEqual(
+      expect.arrayContaining([
+        [thread, false],
+        [otherSender, false],
+      ]),
+    );
+    // The thread ran on the Orchestrator's own model, not the worktree one.
+    expect(state.tabsFile.tabs.find((tab) => tab.id === thread)?.model).toBe(
+      'sonnet',
+    );
     for (const tab of tabs.filter(
       (candidate) => candidate.id !== thread && candidate.id !== otherSender,
     )) {
@@ -2222,25 +2275,106 @@ test('a Slack session reaches the Orchestrator only behind its gate, in one Slac
     ]);
     await expect
       .poll(() => status('slack-message-4'), { ...POLL, timeout: 90_000 })
-      .toEqual({
-        state: 'completed',
-        worktreeId: newEntryId,
-        closed: true,
-        watchers: { armedThisTurn: false, pending: false },
-      });
+      .toMatchObject({ state: 'completed', worktreeId: newEntryId });
+    await expectSettledOpen('slack-message-4');
 
     // A Slack session reads no other entry, and no ordinary project.
     const elsewhere = await settle(
       slack.transport.invoke('desktop:session-snapshot'),
     );
     expect(elsewhere.ok).toBe(false);
+
+    // Telegram and the webhook each land in their own conversations entry,
+    // never Slack's, and their tab stays open there after the turn.
+    for (const [client, title] of [
+      ['telegram', 'Telegram conversations'],
+      ['webhook', 'Webhook messages'],
+    ]) {
+      await desktop.window.evaluate(
+        (channel) =>
+          window.api.setMessagingChannelListening({
+            channel,
+            listening: true,
+          }),
+        client,
+      );
+      const session = await open(client);
+      channelSessions.push(session);
+      const chatId = `${client}-conversation-${randomBytes(6).toString('hex')}`;
+      const marker = `Canopy-C${client.toUpperCase()}${randomBytes(4).toString('hex')}`;
+      await registerScenario(DEFAULT_MOCK_BASE_URL, marker, {
+        llm: {
+          steps: [{ text: `Answered on ${client}.`, stopReason: 'end_turn' }],
+        },
+      });
+      const channelSent = await settle(
+        session.transport.invoke('chat:command', {
+          schemaVersion: 1,
+          commandId: randomUUID(),
+          projectId: 'app-advisor',
+          worktreeId: `${client}-conversations`,
+          command: {
+            type: 'chat.send_message',
+            chatId,
+            userMessageId: `${client}-message-1`,
+            text: `[${marker}] Hello`,
+          },
+        }),
+      );
+      expect(channelSent.ok, channelSent.message).toBe(true);
+      expect(channelSent.value).toMatchObject({ outcome: 'applied' });
+      const channelEntryId = channelSent.value.worktreeId;
+      expect(channelEntryId).not.toBe(newEntryId);
+      expect(channelEntryId).not.toBe('home');
+      const channelEntries = (
+        await desktop.window.evaluate(() =>
+          window.api.workEntries.list({ projectId: 'app-advisor' }),
+        )
+      ).entries.filter((entry) => entry.title === title);
+      expect(channelEntries.map((entry) => entry.id)).toEqual([channelEntryId]);
+      await expect
+        .poll(
+          async () => {
+            const read = await settle(
+              session.transport.invoke('app-advisor:messaging-turn-status', {
+                chatId,
+                userMessageId: `${client}-message-1`,
+              }),
+            );
+            return read.ok ? read.value : read.message;
+          },
+          { ...POLL, timeout: 90_000 },
+        )
+        .toMatchObject({ state: 'completed', worktreeId: channelEntryId });
+      const channelState = await desktop.window.evaluate(
+        (worktreeId) =>
+          window.api.chat.getState({ projectId: 'app-advisor', worktreeId }),
+        channelEntryId,
+      );
+      const channelTab = channelState.tabsFile.tabs.find(
+        (tab) => tab.id === chatId,
+      );
+      expect(channelTab).toBeDefined();
+      expect(channelTab?.autoArchive).not.toBe(true);
+    }
   } finally {
     await desktop.window.evaluate(() =>
       window.api.savePreferences({
         slackOrchestratorRequestsEnabled: false,
+        messagingChannelRequestsEnabled: {},
         appAdvisorModel: 'gpt-6.2-sol',
       }),
     );
+    for (const channel of ['telegram', 'webhook'])
+      await desktop.window.evaluate(
+        (channel) =>
+          window.api.setMessagingChannelListening({
+            channel,
+            listening: false,
+          }),
+        channel,
+      );
+    for (const session of channelSessions) session.stop();
     slack.stop();
     agents.stop();
   }

@@ -200,6 +200,7 @@ import type { LedgerService } from '../ledger/service';
 import { createCoreCostAdapter } from './core-cost-adapter';
 import { createCoreBotsAdapter, type CoreBotsHost } from './core-bots-adapter';
 import { createCoreWorkEntryAdapter } from './core-work-entry-adapter';
+import { createCoreSidebarGroupAdapter } from './core-sidebar-group-adapter';
 import { createCoreUpdateAdapter } from './core-update-adapter';
 import type { CoreFeatureFlagHandlers } from '@canopy/core-runtime/feature-flag';
 import { createCoreFeatureFlagAdapter } from './core-feature-flag-adapter';
@@ -1628,6 +1629,7 @@ export function createDesktopRuntime(
     },
   ]);
   const workEntryAdapter = createCoreWorkEntryAdapter();
+  const sidebarGroupAdapter = createCoreSidebarGroupAdapter();
   const summaryAdapter = createCoreSummaryAdapter(
     options.summaryAdapterHost ?? DESKTOP_SUMMARY_ADAPTER_HOST,
     {
@@ -1948,6 +1950,7 @@ export function createDesktopRuntime(
     costAdapter,
     botsAdapter,
     workEntryAdapter,
+    sidebarGroupAdapter,
     {
       queries: updateAdapter.queries,
       instructions: updateAdapter.instructions,
@@ -2157,6 +2160,7 @@ export function createDesktopRuntime(
       ownedAdapter('core.cost', costAdapter),
       ownedAdapter('core.bots', botsAdapter),
       ownedAdapter('core.workEntry', workEntryAdapter),
+      ownedAdapter('core.sidebar', sidebarGroupAdapter),
       owned(
         'core.update',
         updateAdapter.queries,

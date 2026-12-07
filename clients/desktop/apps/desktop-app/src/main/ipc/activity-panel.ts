@@ -12,7 +12,7 @@ import { logMainProcessError } from '../lib/main-process-logging';
 import { realpathSync } from 'node:fs';
 import { open, realpath, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { isAbsolute, join, relative, resolve } from 'node:path';
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import type { BrowserWindow } from 'electron';
 import {
   IPC_CHANNELS,
@@ -28,6 +28,8 @@ import {
   type ActivityReadFullOutputRequest,
   type ActivityReadFullOutputResponse,
   type ActivityReadWorkflowRunRequest,
+  type ActivityReadChatWorkflowRunRequest,
+  type ActivityReadChatWorkflowAgentTranscriptRequest,
   type ActivityReadWorkflowAgentTranscriptRequest,
   type ActivityReadWorkflowAgentTranscriptResponse,
   type ActivityRevertFileRequest,
@@ -67,6 +69,12 @@ import {
   deriveWorkflowJournalPath,
   deriveWorkflowAgentMetaPath,
   assertAllowedWorkflowPath,
+  noteWorkflowReceipts,
+  type WorkflowReceiptSearch,
+  modifiedWithinWorkflowDir,
+  readWithinWorkflowDir,
+  WORKFLOW_RUN_ID_RE,
+  SAFE_WORKFLOW_AGENT_ID_RE,
   parseWorkflowRunState,
   parseWorkflowJournalAgents,
   parseAgentMeta,
@@ -100,6 +108,12 @@ import { getSharedContainerReader } from '../shared-containers/read/reader';
 import { resolveSharedContainerViewerReadRoots } from '../shared-containers/read/viewer-root';
 import { assertWritableScope } from '../lib/read-only-scope';
 import type { CanopyCallerDescriptor } from '@canopy/protocol/canopy-core';
+import { TRANSCRIPT_BLOCK_PAGE_LIMIT } from '@canopy/protocol/canopy-core/core';
+import type {
+  PersistedChatBlock,
+  PersistedChatMessage,
+} from '@canopy/agent-transcript/types';
+import { isPersistedChatBlock } from '../lib/persisted-chat-message-validation';
 import type { WorkerGitDispatcher } from '../canopy-runtime/worker-git-adapter';
 import {
   listCommittedChangedFiles,
@@ -108,6 +122,13 @@ import {
 } from '../canopy-runtime/worker-git-dispatch';
 import type { DaemonGitRoute } from '../canopy-runtime/daemon-git-route';
 import type { DesktopIpcCallerResolver } from './file-tree';
+import type { DesktopCanopyDispatcher } from '../canopy-runtime/desktop-runtime';
+
+/** The chat transcript pages a chat's workflow read searches (CAN-8572). */
+type DesktopCanopyTranscriptPages = Pick<
+  DesktopCanopyDispatcher,
+  'queryChatTranscriptPageForLegacyIpc' | 'query'
+>;
 import { REMOTE_DEVICE_PRINCIPAL_PREFIX } from '../canopy-runtime/desktop-ipc-caller';
 import { guardBotEntry } from '../bots/bot-entry-guard';
 
@@ -155,17 +176,54 @@ function validateTaskId(value: string, label: string): void {
   }
 }
 
-function safeRealpath(p: string): string {
+/**
+ * The real path, or null for a missing file or a link that leads nowhere.
+ * Resolved as the system opens it: the JavaScript resolver collapses `..` in
+ * a link's target as text, past a link before it (CAN-9017).
+ */
+function tryRealpath(p: string): string | null {
   try {
-    return realpathSync(p);
+    return realpathSync.native(p);
   } catch {
-    return p;
+    return null;
   }
 }
 
-function assertAllowedOutputPath(filePath: string): string {
+function safeRealpath(p: string): string {
+  return tryRealpath(p) ?? p;
+}
+
+/**
+ * The folder the Claude CLI writes background output into when a person sets
+ * CLAUDE_CODE_TMPDIR, as on a machine whose /tmp is RAM-backed (CAN-9017):
+ * only its own `claude-<uid>` subfolder of the real folder. An unset or
+ * relative value adds none. The subfolder itself isn't resolved, so a link
+ * there that leads elsewhere matches nothing. Only this computer's own
+ * windows read from it, and only a file that exists there.
+ */
+function claudeTmpdirOutputRoot(): string | null {
+  const configured = process.env.CLAUDE_CODE_TMPDIR;
+  const uid = process.getuid?.();
+  if (!configured || !isAbsolute(configured) || uid === undefined) return null;
+  return join(safeRealpath(configured), `claude-${uid}`);
+}
+
+function isInsideRoot(root: string, real: string): boolean {
+  const rel = relative(root, real);
+  return !rel.startsWith('..') && !isAbsolute(rel);
+}
+
+function assertAllowedOutputPath(filePath: string, local: boolean): string {
   const resolved = resolve(filePath);
   const realResolved = safeRealpath(resolved);
+
+  const claudeRoot = local ? claudeTmpdirOutputRoot() : null;
+  const real = claudeRoot ? tryRealpath(resolved) : null;
+  // The poller opens the path as written, where `..` follows a link's target
+  // rather than the checked path, so the Claude root takes none.
+  const plain = !filePath.split(/[\\/]/).includes('..');
+  if (claudeRoot && plain && real && isInsideRoot(claudeRoot, real))
+    return resolved;
 
   // On macOS /tmp is a symlink to /private/tmp, but os.tmpdir() returns
   // /var/folders/.../T/ — a completely different directory.  Allow both.
@@ -175,10 +233,9 @@ function assertAllowedOutputPath(filePath: string): string {
     safeRealpath('/private/tmp'),
   ];
 
-  const isAllowed = allowedRoots.some((root) => {
-    const rel = relative(root, realResolved);
-    return !rel.startsWith('..') && !isAbsolute(rel);
-  });
+  const isAllowed = allowedRoots.some((root) =>
+    isInsideRoot(root, realResolved),
+  );
 
   if (!isAllowed) {
     throw new Error('outputFile must be under a temp directory');
@@ -193,23 +250,6 @@ const MAX_LIVE_META_BYTES = 64 * 1024;
 
 function truncateText(value: string, maxChars: number): string {
   return value.length > maxChars ? `${value.slice(0, maxChars)}…` : value;
-}
-
-/** Read at most `maxBytes` of a small, best-effort workflow file. */
-async function readWorkflowFile(
-  derivedPath: string,
-  maxBytes: number,
-): Promise<string> {
-  const file = await open(assertAllowedWorkflowPath(derivedPath), 'r');
-  try {
-    const fileStat = await file.stat();
-    const length = Math.min(fileStat.size, maxBytes);
-    const buffer = Buffer.alloc(length);
-    const { bytesRead } = await file.read(buffer, 0, length, 0);
-    return buffer.subarray(0, bytesRead).toString('utf8');
-  } finally {
-    await file.close();
-  }
 }
 
 async function readWorkflowFilePrefix(
@@ -228,20 +268,141 @@ async function readWorkflowFilePrefix(
 }
 
 /** Build live workflow progress from the journal and per-agent files. */
+/** How a live run's files are read: by this computer's own check, or inside the run. */
+interface WorkflowRunFiles {
+  read(path: string, maxBytes?: number): Promise<string>;
+  modified(path: string): Promise<number>;
+}
+
+const localWorkflowRunFiles: WorkflowRunFiles = {
+  read: (path, maxBytes) =>
+    maxBytes === undefined
+      ? readWorkflowArtifactFile(assertAllowedWorkflowPath(path))
+      : readWorkflowFilePrefix(path, maxBytes),
+  modified: async (path) =>
+    (await stat(assertAllowedWorkflowPath(path))).mtimeMs,
+};
+
+/** A run's files read only inside its own transcript dir (CAN-8572). */
+function withinWorkflowRunFiles(transcriptDir: string): WorkflowRunFiles {
+  return {
+    read: (path, maxBytes) =>
+      readWithinWorkflowDir(path, transcriptDir, maxBytes),
+    modified: (path) => modifiedWithinWorkflowDir(path, transcriptDir),
+  };
+}
+
+/**
+ * `transcriptDir` resolved, when it is still `runId`'s own run dir once links
+ * resolve and within this computer's path policy; otherwise null.
+ */
+async function resolvedRunDir(
+  transcriptDir: string,
+  runId: string,
+): Promise<string | null> {
+  const runDir = await realpath(transcriptDir);
+  if (runDir.split(sep).slice(-3).join('/') !== `subagents/workflows/${runId}`)
+    return null;
+  assertAllowedWorkflowPath(runDir);
+  return runDir;
+}
+
+/** The most transcript pages searched for a chat's launch receipt. */
+const MAX_RECEIPT_PAGES = 20;
+/** The most block pages read for one row whose blocks are paged. */
+const MAX_RECEIPT_BLOCK_PAGES = 8;
+
+/**
+ * A row whose blocks live in block pages (`blocksRef`), with its blocks read
+ * as the caller. A failed read, or a row past the cap, throws: the search
+ * then skips the row, so no receipt comes from part of a row.
+ */
+async function withPagedBlocks(
+  dispatcher: DesktopCanopyTranscriptPages,
+  caller: CanopyCallerDescriptor,
+  scope: { workspaceId: string; worktreeId: string; chatId: string },
+  message: PersistedChatMessage,
+): Promise<PersistedChatMessage> {
+  if (message.blocksRef === undefined) return message;
+  const blocks: PersistedChatBlock[] = [];
+  let cursor: string | undefined;
+  for (let pages = 0; pages < MAX_RECEIPT_BLOCK_PAGES; pages += 1) {
+    const page = await dispatcher.query(
+      'core.chat.transcript.blocks.page',
+      {
+        scope,
+        messageId: message.id,
+        limit: TRANSCRIPT_BLOCK_PAGE_LIMIT,
+        cursor,
+      },
+      { caller },
+    );
+    if ('projection' in page) throw new Error('Expected raw block pages.');
+    blocks.push(...page.blocks.filter(isPersistedChatBlock));
+    if (page.cursor === undefined) return { ...message, blocks };
+    cursor = page.cursor;
+  }
+  throw new Error('A paged row has more blocks than a receipt search reads.');
+}
+
+/**
+ * The transcript dir a chat's own launch receipt names for a run (CAN-8572),
+ * read as the caller (so only a chat it may read), newest page first.
+ */
+async function chatWorkflowTranscriptDir(
+  dispatcher: DesktopCanopyTranscriptPages,
+  caller: CanopyCallerDescriptor,
+  request: ActivityReadChatWorkflowRunRequest,
+): Promise<string | null> {
+  const scope = {
+    workspaceId: request.projectId,
+    worktreeId: request.worktreeId,
+    chatId: request.chatId,
+  };
+  let page = (
+    await dispatcher.queryChatTranscriptPageForLegacyIpc({ scope }, { caller })
+  ).legacyResult;
+  // One page at a time, keeping only the calls and this run's receipts.
+  const search: WorkflowReceiptSearch = {
+    runId: request.runId,
+    calls: new Set(),
+    dirs: new Map(),
+  };
+  for (let pages = 1; ; pages += 1) {
+    for (const row of page.messages) {
+      let blocks: PersistedChatMessage['blocks'];
+      try {
+        blocks = (await withPagedBlocks(dispatcher, caller, scope, row)).blocks;
+      } catch {
+        continue; // A row that can't be read whole adds nothing.
+      }
+      const dir = noteWorkflowReceipts(search, blocks);
+      if (dir !== null) return dir;
+    }
+    if (page.before === undefined || pages >= MAX_RECEIPT_PAGES) return null;
+    const before = page.before;
+    page = (
+      await dispatcher.queryChatTranscriptPageForLegacyIpc(
+        { scope, before, transcriptRevision: page.transcriptRevision },
+        { caller },
+      )
+    ).legacyResult;
+    if (page.before === before) return null;
+  }
+}
+
 async function buildLiveWorkflowRun(
   transcriptDir: string,
   runId: string,
+  files: WorkflowRunFiles = localWorkflowRunFiles,
 ): Promise<WorkflowRunState | null> {
   let journalText: string;
   let journalModifiedAt: number | undefined;
   try {
     const journalPath = deriveWorkflowJournalPath(transcriptDir);
-    journalText = await readWorkflowArtifactFile(
-      assertAllowedWorkflowPath(journalPath),
-    );
+    journalText = await files.read(journalPath);
     try {
-      journalModifiedAt = (await stat(assertAllowedWorkflowPath(journalPath)))
-        .mtimeMs;
+      journalModifiedAt = await files.modified(journalPath);
     } catch {
       // The journal may be replaced between its read and stat.
     }
@@ -258,7 +419,7 @@ async function buildLiveWorkflowRun(
   for (const { agentId } of journalAgents) {
     let meta: ReturnType<typeof parseAgentMeta> = {};
     try {
-      const metaText = await readWorkflowFile(
+      const metaText = await files.read(
         deriveWorkflowAgentMetaPath(transcriptDir, agentId),
         MAX_LIVE_META_BYTES,
       );
@@ -275,7 +436,7 @@ async function buildLiveWorkflowRun(
         transcriptDir,
         agentId,
       );
-      const prefix = await readWorkflowFilePrefix(
+      const prefix = await files.read(
         transcriptPath,
         MAX_LIVE_PROMPT_PREFIX_BYTES,
       );
@@ -295,8 +456,7 @@ async function buildLiveWorkflowRun(
         transcriptDir,
         agentId,
       );
-      modifiedAt = (await stat(assertAllowedWorkflowPath(transcriptPath)))
-        .mtimeMs;
+      modifiedAt = await files.modified(transcriptPath);
     } catch {
       // Transcript mtime is best-effort, as the file may not exist yet.
     }
@@ -613,12 +773,30 @@ async function getViewerChangedFiles(
 export function registerActivityPanelHandlers(
   getWindow: () => BrowserWindow | null,
   runtime: {
-    dispatcher: WorkerGitDispatcher & WorkerGitLocalMutationDispatcher;
+    dispatcher: WorkerGitDispatcher &
+      WorkerGitLocalMutationDispatcher &
+      DesktopCanopyTranscriptPages;
     resolveCaller: DesktopIpcCallerResolver;
     /** Changed files through the daemon where it is selected (CAN-4729). */
     daemonGitRoute?: () => DaemonGitRoute;
   },
 ): void {
+  // A paired computer's window reaches these handlers too (CAN-9017).
+  const isLocalCaller = (
+    event: Parameters<DesktopIpcCallerResolver>[0],
+  ): boolean =>
+    !runtime
+      .resolveCaller(event)
+      .principalId.startsWith(REMOTE_DEVICE_PRINCIPAL_PREFIX);
+  // A path names any file under the temp folders, so another computer's
+  // window reads no background output by path (CAN-9010). Its reads come back
+  // by task id from the host's own record (CAN-8752).
+  const assertLocalOutputCaller = (
+    event: Parameters<DesktopIpcCallerResolver>[0],
+  ): void => {
+    if (!isLocalCaller(event))
+      throw new Error('Background output is read only on this computer.');
+  };
   unsubscribeLiveBackgroundTasks?.();
   unsubscribeLiveBackgroundTasks = subscribeLiveBackgroundTasks(
     (sessionKey): void => {
@@ -1143,15 +1321,16 @@ export function registerActivityPanelHandlers(
 
   registerIpcHandler<[ActivityStartOutputPollingRequest], void>(
     IPC_CHANNELS.activityStartOutputPolling,
-    (_event, request) => {
+    (event, request) => {
       // Refused inputs (including a subagent transcript symlinked out of the
       // temp directory) are expected rejections, not unexpected errors.
       try {
+        assertLocalOutputCaller(event);
         validateId(request.projectId, 'projectId');
         validateId(request.worktreeId, 'worktreeId');
         validateId(request.chatId, 'chatId');
         validateTaskId(request.taskId, 'taskId');
-        assertAllowedOutputPath(request.outputFile);
+        assertAllowedOutputPath(request.outputFile, isLocalCaller(event));
       } catch (error) {
         throw classifyError(error, 'input.not_accepted');
       }
@@ -1188,14 +1367,22 @@ export function registerActivityPanelHandlers(
   registerIpcHandler<
     [ActivityReadFullOutputRequest],
     ActivityReadFullOutputResponse
-  >(IPC_CHANNELS.activityReadFullOutput, async (_event, request) => {
+  >(IPC_CHANNELS.activityReadFullOutput, async (event, request) => {
+    try {
+      assertLocalOutputCaller(event);
+    } catch (error) {
+      throw classifyError(error, 'input.not_accepted');
+    }
     if (!request.outputFile || typeof request.outputFile !== 'string') {
       return { lines: [], truncated: false };
     }
 
     let validatedPath: string;
     try {
-      validatedPath = assertAllowedOutputPath(request.outputFile);
+      validatedPath = assertAllowedOutputPath(
+        request.outputFile,
+        isLocalCaller(event),
+      );
     } catch (error) {
       throw classifyError(error, 'input.not_accepted');
     }
@@ -1243,12 +1430,76 @@ export function registerActivityPanelHandlers(
     },
   );
 
+  /**
+   * A chat's run dir by ids (CAN-8572): the dir that chat's own launch
+   * receipt names, read as the caller, then resolved. It must still be the
+   * run's own once links resolve, and within this computer's path policy,
+   * before any read. Null when there is no such run.
+   */
+  async function chatWorkflowRunDir(
+    event: Parameters<DesktopIpcCallerResolver>[0],
+    request: ActivityReadChatWorkflowRunRequest,
+  ): Promise<string | null> {
+    validateId(request.projectId, 'projectId');
+    validateId(request.worktreeId, 'worktreeId');
+    validateId(request.chatId, 'chatId');
+    if (
+      typeof request.runId !== 'string' ||
+      !WORKFLOW_RUN_ID_RE.test(request.runId)
+    )
+      return null;
+    try {
+      const transcriptDir = await chatWorkflowTranscriptDir(
+        runtime.dispatcher,
+        runtime.resolveCaller(event),
+        request,
+      );
+      if (transcriptDir === null) return null;
+      return await resolvedRunDir(transcriptDir, request.runId);
+    } catch {
+      return null;
+    }
+  }
+
+  // A chat's workflow run by ids only (CAN-8572): its dir comes from that
+  // chat's own launch receipt, read as the caller, and its files are read
+  // only inside the run. Another computer's paired window reads runs this
+  // way, never by path.
+  registerIpcHandler<
+    [ActivityReadChatWorkflowRunRequest],
+    WorkflowRunState | null
+  >(IPC_CHANNELS.activityReadChatWorkflowRun, async (event, request) => {
+    const runDir = await chatWorkflowRunDir(event, request);
+    if (runDir === null) return null;
+    // Every read below is held inside the run's dir, or inside its
+    // session's resolved run states.
+    const statePath = deriveWorkflowRunStatePath(runDir, request.runId);
+    try {
+      const parsed = parseWorkflowRunState(
+        await readWithinWorkflowDir(statePath, dirname(statePath)),
+        request.runId,
+      );
+      if (parsed) return parsed;
+    } catch {
+      // No finished snapshot yet: the live journal below.
+    }
+    try {
+      return await buildLiveWorkflowRun(
+        runDir,
+        request.runId,
+        withinWorkflowRunFiles(runDir),
+      );
+    } catch {
+      return null;
+    }
+  });
+
   registerIpcHandler<
     [ActivityReadWorkflowAgentTranscriptRequest],
     ActivityReadWorkflowAgentTranscriptResponse
   >(
     IPC_CHANNELS.activityReadWorkflowAgentTranscript,
-    async (_event, request) => {
+    async (event, request) => {
       if (
         !request.transcriptDir ||
         typeof request.transcriptDir !== 'string' ||
@@ -1256,6 +1507,29 @@ export function registerActivityPanelHandlers(
         typeof request.agentId !== 'string'
       ) {
         return { lines: [] };
+      }
+      // Another computer (web Remote Control's tunnel) reads only inside a
+      // run's own transcript dir (CAN-9219): the dir as written names a
+      // run, it is still that run's once resolved, and the file is opened
+      // only inside it. This computer's own reads keep its path policy.
+      if (!isLocalCaller(event)) {
+        const runId =
+          /[\\/]subagents[\\/]workflows[\\/](wf_[A-Za-z0-9_-]{1,128})$/.exec(
+            request.transcriptDir,
+          )?.[1];
+        try {
+          const runDir =
+            runId === undefined
+              ? null
+              : await resolvedRunDir(request.transcriptDir, runId);
+          if (runDir === null) return { lines: [] };
+          return await readWorkflowAgentTranscript(
+            deriveWorkflowAgentTranscriptPath(runDir, request.agentId),
+            runDir,
+          );
+        } catch {
+          return { lines: [] };
+        }
       }
       const transcriptDir = assertAllowedWorkflowPath(request.transcriptDir);
       let agentPath: string;
@@ -1270,6 +1544,34 @@ export function registerActivityPanelHandlers(
       const validated = assertAllowedWorkflowPath(agentPath);
       try {
         return await readWorkflowAgentTranscript(validated);
+      } catch {
+        return { lines: [] };
+      }
+    },
+  );
+
+  // A chat's workflow agent's transcript by ids only (CAN-9219): the run's
+  // dir comes from that chat's own launch receipt, as the run read's does,
+  // and the agent's file is opened only inside it. Another computer's
+  // paired window reads agents this way, never by path.
+  registerIpcHandler<
+    [ActivityReadChatWorkflowAgentTranscriptRequest],
+    ActivityReadWorkflowAgentTranscriptResponse
+  >(
+    IPC_CHANNELS.activityReadChatWorkflowAgentTranscript,
+    async (event, request) => {
+      if (
+        typeof request.agentId !== 'string' ||
+        !SAFE_WORKFLOW_AGENT_ID_RE.test(request.agentId)
+      )
+        return { lines: [] };
+      const runDir = await chatWorkflowRunDir(event, request);
+      if (runDir === null) return { lines: [] };
+      try {
+        return await readWorkflowAgentTranscript(
+          deriveWorkflowAgentTranscriptPath(runDir, request.agentId),
+          runDir,
+        );
       } catch {
         return { lines: [] };
       }

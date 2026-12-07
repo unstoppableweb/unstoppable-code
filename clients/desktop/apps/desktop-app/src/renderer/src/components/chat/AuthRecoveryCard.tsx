@@ -598,7 +598,11 @@ export const AuthRecoveryCard = memo(function AuthRecoveryCard({
           data-testid="paired-auth-recovery-notice"
           data-blocker-count={rows.length}
           data-chat-notice=""
-          title="Log in on the paired computer"
+          title={
+            rows.some((row) => isRecoverableAuthFailureClass(row.failureClass))
+              ? 'Log in on the paired computer'
+              : 'On the paired computer'
+          }
         >
           <div className="flex flex-col gap-1">
             {rows.map((row) => (
@@ -613,8 +617,19 @@ export const AuthRecoveryCard = memo(function AuthRecoveryCard({
                   className="shrink-0 fg-warning"
                 />
                 <span className="min-w-0 flex-1 break-words">
-                  <strong className="font-medium">{row.displayName}</strong>
-                  {' needs login on the paired computer.'}
+                  {isRecoverableAuthFailureClass(row.failureClass) ? (
+                    <>
+                      <strong className="font-medium">{row.displayName}</strong>
+                      {' needs login on the paired computer.'}
+                    </>
+                  ) : (
+                    // What logging in can't fix reads as it does here.
+                    <>
+                      {failureCopy(row).before}
+                      <strong className="font-medium">{row.displayName}</strong>
+                      {failureCopy(row).after}
+                    </>
+                  )}
                 </span>
               </div>
             ))}

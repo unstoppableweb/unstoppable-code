@@ -62,11 +62,7 @@ import {
   recordCodeReviewOrigin,
   setCodeReviewChatVisibility,
 } from '../code-review-registry';
-import {
-  type PendingSystemInstruction,
-  type TrackedPlanData,
-} from '@canopy/desktop-shared/types';
-import { type WorktreeChatState } from '../types';
+import { type TrackedPlanData } from '@canopy/desktop-shared/types';
 import type { StateCreator } from 'zustand';
 import type { ChatState, ChatPlanSlice } from '../state';
 import { chatBackendFor, localChatBackend } from '../backend';
@@ -1041,73 +1037,5 @@ export const createPlanSlice: StateCreator<ChatState, [], [], ChatPlanSlice> = (
 
   registerCodeReviewOrigin: (scopeKey, projectId, worktreeId): void => {
     recordCodeReviewOrigin(scopeKey, { projectId, worktreeId });
-  },
-
-  queuePlanImportInstruction: (chatId, sourceFilePath): void => {
-    const instruction: PendingSystemInstruction = {
-      id: `plan-import-${sourceFilePath}-${Date.now()}`,
-      text: `The user imported the plan document at ${sourceFilePath} as a tracked plan. Reference this plan when continuing.`,
-    };
-    const durableTargets: Array<{
-      projectId: string;
-      worktreeId: string;
-      pendingSystemInstructions: PendingSystemInstruction[];
-    }> = [];
-    set((state) => {
-      const nextChats: Record<string, WorktreeChatState> = {};
-      let changed = false;
-      for (const [key, wc] of Object.entries(state.worktreeChats)) {
-        const tabIndex = wc.tabs.findIndex((t) => t.id === chatId);
-        if (tabIndex < 0) {
-          nextChats[key] = wc;
-          continue;
-        }
-        const updatedTabs = wc.tabs.map((tab) =>
-          tab.id === chatId
-            ? {
-                ...tab,
-                pendingSystemInstructions: [
-                  ...(tab.pendingSystemInstructions ?? []),
-                  instruction,
-                ],
-              }
-            : tab,
-        );
-        const updatedTab = updatedTabs.find((tab) => tab.id === chatId);
-        if (updatedTab) {
-          const separator = key.indexOf('/');
-          durableTargets.push({
-            projectId: key.slice(0, separator),
-            worktreeId: key.slice(separator + 1),
-            pendingSystemInstructions: updatedTab.pendingSystemInstructions ?? [
-              instruction,
-            ],
-          });
-        }
-        nextChats[key] = { ...wc, tabs: updatedTabs };
-        changed = true;
-      }
-      if (!changed) {
-        return state;
-      }
-      return { worktreeChats: { ...state.worktreeChats, ...nextChats } };
-    });
-    for (const target of durableTargets) {
-      void chatBackendFor(target)
-        .chat.command({
-          schemaVersion: 1,
-          commandId: `renderer-${crypto.randomUUID()}`,
-          projectId: target.projectId,
-          worktreeId: target.worktreeId,
-          command: {
-            type: 'chat.patch_tab_settings',
-            tabId: chatId,
-            patch: {
-              pendingSystemInstructions: target.pendingSystemInstructions,
-            },
-          },
-        })
-        .catch(() => undefined);
-    }
   },
 });

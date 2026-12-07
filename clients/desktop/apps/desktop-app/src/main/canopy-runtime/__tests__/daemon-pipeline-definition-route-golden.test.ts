@@ -8,6 +8,20 @@ import {
 } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import type * as HookSourcePaths from '../../lib/paths';
+import type * as HookSourceWorkspacePersistence from '../../lib/workspace-persistence';
+import type * as HookSourceCoreInitiatedWorkSourceAdapter from '../core-initiated-work-source-adapter';
+import type * as HookSourceHookSourceDispatch from '../hook-source-dispatch';
+import type * as HookSourceCoreRuntime from '@canopy/core-runtime';
+import type * as HookSourceDaemonHookSources from '@canopy/core-runtime/node/initiated-work/daemon-hook-sources';
+import type * as HookSourceHookSources from '@canopy/core-runtime/node/initiated-work/hook-sources';
+import type * as HookSourceCanopyJsonPort from '@canopy/core-runtime/node/script/canopy-json-port';
+import type * as HookSourceCanopyJson from '@canopy/desktop-shared/node/lib/canopy-json';
+import type * as HookSourceDesktopSharedTypes from '@canopy/desktop-shared/types';
+import type * as HookSourceCanopyPaths from '@canopy/execution-engine/canopy-paths';
+import type * as HookSourceProtocol from '@canopy/protocol/canopy-core';
+import type * as HookSourceNodeFs from 'node:fs';
+import type * as HookSourceNodeOs from 'node:os';
 import { connectCanopyClient } from '@canopy/core-client/node';
 import {
   createCanopyDispatcher,
@@ -119,6 +133,531 @@ afterEach(async () => {
   client = undefined;
   await daemon?.stop('test');
   daemon = undefined;
+});
+
+/**
+ * CAN-9076 golden: the daemon's hook source reader answers
+ * `core.initiatedWork.source.get` exactly as Electron main's for the same
+ * files. One data root and one source checkout go through both: a project
+ * and its worktree checkout, a project root from its baseline and from a
+ * worktree, a repository with all three layers from its checkout and from a
+ * worktree, an organization-owned project, an unknown repository, an invalid
+ * repository canopy.json and an invalid target ID. Each answer, or refusal,
+ * is compared whole. Main's window projection reads the daemon's layers back
+ * as the host-typed layers its in-process read captures, so `hook:source-info`
+ * answers a window alike from either host, and the daemon's read changes no
+ * file under the data root.
+ *
+ * This desktop test can't import the daemon's canopy.json filler
+ * (apps/core-daemon), so it passes the same desktop-shared reads, as the
+ * script definition parity golden does.
+ */
+describe('hook source get parity, desktop and daemon (CAN-9076)', () => {
+  type CanopyHandlerContext = HookSourceCoreRuntime.CanopyHandlerContext;
+  type CanopyJsonSourcePort = HookSourceCanopyJsonPort.CanopyJsonSourcePort;
+  type HookSourceInfoRequest =
+    HookSourceDesktopSharedTypes.HookSourceInfoRequest;
+  type CoreHookSourceTarget = HookSourceProtocol.CoreHookSourceTarget;
+  type CoreInitiatedWorkSourceGetParams =
+    HookSourceProtocol.CoreInitiatedWorkSourceGetParams;
+  type CoreInitiatedWorkSourceGetResult =
+    HookSourceProtocol.CoreInitiatedWorkSourceGetResult;
+  type HookSourceDispatcher = HookSourceHookSourceDispatch.HookSourceDispatcher;
+
+  const {
+    mkdirSync,
+    mkdtempSync,
+    readdirSync,
+    realpathSync,
+    renameSync,
+    statSync,
+  } = jest.requireActual<typeof HookSourceNodeFs>('node:fs');
+  const { tmpdir } = jest.requireActual<typeof HookSourceNodeOs>('node:os');
+  const { createCoreInitiatedWorkSourceHandlers } = jest.requireActual<
+    typeof HookSourceHookSources
+  >('@canopy/core-runtime/node/initiated-work/hook-sources');
+  const {
+    createCoreInitiatedWorkSourceReadModule,
+    createDaemonHookSourceHost,
+  } = jest.requireActual<typeof HookSourceDaemonHookSources>(
+    '@canopy/core-runtime/node/initiated-work/daemon-hook-sources',
+  );
+  const {
+    findExistingProjectConfigFile,
+    getProjectConfigFileCandidates,
+    readCanopyJson,
+    validateCanopyJson,
+  } = jest.requireActual<typeof HookSourceCanopyJson>(
+    '@canopy/desktop-shared/node/lib/canopy-json',
+  );
+  const { getCanopyDataDir } = jest.requireActual<typeof HookSourceCanopyPaths>(
+    '@canopy/execution-engine/canopy-paths',
+  );
+  const { getRepoShadowsRootDir, getWorkspaceDir, getWorkspaceWorktreeDir } =
+    jest.requireActual<typeof HookSourcePaths>('../../lib/paths');
+  const { desktopWorkspaceConfigNormalizer } = jest.requireActual<
+    typeof HookSourceWorkspacePersistence
+  >('../../lib/workspace-persistence');
+  const { captureHookSourceProjection, desktopHookSourceHost } =
+    jest.requireActual<typeof HookSourceCoreInitiatedWorkSourceAdapter>(
+      '../core-initiated-work-source-adapter',
+    );
+  const { getHookSourceInfoThroughCore, hostHookSourceLayers } =
+    jest.requireActual<typeof HookSourceHookSourceDispatch>(
+      '../hook-source-dispatch',
+    );
+
+  const TRIGGER = 'pr:create';
+  const ORGANIZATION = '11111111-1111-4111-8111-111111111111';
+  const context = {
+    requestId: 'hook-source-parity-golden',
+    caller: {
+      principalId: 'local-desktop-user',
+      clientInstanceId: 'hook-source-parity-golden',
+      authorityId: 'local',
+      interfaceKind: 'desktop',
+      grants: ['core.initiatedWork.read'],
+    },
+    metadata: {},
+    signal: new AbortController().signal,
+  } as unknown as CanopyHandlerContext;
+
+  const canopyJson: CanopyJsonSourcePort = {
+    candidates: (dirPath) => getProjectConfigFileCandidates(dirPath),
+    async read(dirPath) {
+      const path = (await findExistingProjectConfigFile(dirPath)) ?? '';
+      try {
+        const file = await readCanopyJson(dirPath);
+        return file === null
+          ? { kind: 'missing' }
+          : { kind: 'valid', path, file };
+      } catch (error) {
+        return {
+          kind: 'invalid',
+          path,
+          message: error instanceof Error ? error.message : String(error),
+        };
+      }
+    },
+    async readCandidate(filePath) {
+      let raw: string;
+      try {
+        raw = await readFile(filePath, 'utf8');
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT')
+          return { kind: 'missing' };
+        throw error;
+      }
+      const parsed: unknown = JSON.parse(raw);
+      return { kind: 'present', file: validateCanopyJson(parsed, filePath) };
+    },
+    repoEntry: (rootFile, repoId) =>
+      rootFile.repos?.find((repo) => repo.id === repoId),
+  };
+
+  const command = (text: string): Record<string, unknown> => ({
+    type: 'command',
+    command: text,
+  });
+  const chat = (prompt: string): Record<string, unknown> => ({
+    type: 'chat',
+    prompt,
+  });
+
+  let source = '';
+  const touched: string[] = [];
+
+  /** Writes `contents` to `file` as an editor or the W5 log does: temp, then rename. */
+  function replaceFile(file: string, contents: unknown): void {
+    mkdirSync(join(file, '..'), { recursive: true });
+    const temp = `${file}.${process.pid}.tmp`;
+    writeFileSync(temp, JSON.stringify(contents));
+    renameSync(temp, file);
+  }
+
+  function writeWorkspace(id: string, manifest: Record<string, unknown>): void {
+    touched.push(getWorkspaceDir(id));
+    replaceFile(join(getWorkspaceDir(id), 'workspace.json'), {
+      version: 1,
+      ...manifest,
+    });
+  }
+
+  /** A completed `repo_shadows` baseline for the source checkout. */
+  function writeShadow(file: Record<string, unknown>): void {
+    const key = createHash('sha256').update(source).digest('hex').slice(0, 16);
+    const dir = join(getRepoShadowsRootDir(), key);
+    replaceFile(join(dir, 'checkout', 'canopy.json'), file);
+    replaceFile(join(dir, 'meta.json'), {
+      version: 1,
+      repoPath: source,
+      defaultBranch: 'main',
+      lastSyncAt: new Date().toISOString(),
+    });
+  }
+
+  type Outcome =
+    | { readonly ok: CoreInitiatedWorkSourceGetResult }
+    | { readonly error: { message: string; payload?: unknown } };
+
+  async function outcome(
+    read: () => Promise<CoreInitiatedWorkSourceGetResult>,
+  ): Promise<Outcome> {
+    try {
+      return { ok: await read() };
+    } catch (error) {
+      if (!(error instanceof Error)) throw error;
+      const payload: unknown = Reflect.get(error, 'payload');
+      return {
+        error: {
+          message: error.message,
+          ...(payload !== undefined && { payload }),
+        },
+      };
+    }
+  }
+
+  function daemonGetHandler(): (
+    params: CoreInitiatedWorkSourceGetParams,
+  ) => Promise<CoreInitiatedWorkSourceGetResult> {
+    const get = createCoreInitiatedWorkSourceReadModule(
+      createDaemonHookSourceHost({
+        dataRoot: getCanopyDataDir(),
+        canopyJson,
+        normalizer: desktopWorkspaceConfigNormalizer,
+      }),
+    ).handlers.queries['core.initiatedWork.source.get'];
+    if (!get) throw new Error('the daemon module serves no get');
+    return (params) =>
+      get(params, context) as Promise<CoreInitiatedWorkSourceGetResult>;
+  }
+
+  function daemonGet(): (
+    target: CoreHookSourceTarget,
+  ) => Promise<CoreInitiatedWorkSourceGetResult> {
+    const get = daemonGetHandler();
+    return (target) =>
+      get({ sourceKind: 'hook', target, triggerName: TRIGGER });
+  }
+
+  /** A dispatcher whose `core.initiatedWork.source.get` is `get`. */
+  function dispatcherOf(
+    get: (
+      params: CoreInitiatedWorkSourceGetParams,
+    ) => Promise<CoreInitiatedWorkSourceGetResult>,
+  ): HookSourceDispatcher {
+    return {
+      query: (operation: string, params: CoreInitiatedWorkSourceGetParams) => {
+        if (operation !== 'core.initiatedWork.source.get')
+          throw new Error(operation);
+        return get(params);
+      },
+    } as unknown as HookSourceDispatcher;
+  }
+
+  /** Both answers, and main's capture of the in-process host-typed layers. */
+  async function both(target: CoreHookSourceTarget): Promise<{
+    desktop: Outcome;
+    daemon: Outcome;
+  }> {
+    const get = createCoreInitiatedWorkSourceHandlers(desktopHookSourceHost)
+      .queries['core.initiatedWork.source.get'];
+    let captured: unknown;
+    const desktop = await outcome(async () => {
+      const { result, projection } = await captureHookSourceProjection(
+        async () =>
+          get({ sourceKind: 'hook', target, triggerName: TRIGGER }, context),
+      );
+      captured = projection.layers;
+      return result;
+    });
+    const daemon = await outcome(() => daemonGet()(target));
+    if ('ok' in daemon && 'ok' in desktop)
+      expect(hostHookSourceLayers(daemon.ok.layers)).toEqual(captured);
+    return { desktop, daemon };
+  }
+
+  async function expectSame(target: CoreHookSourceTarget): Promise<Outcome> {
+    const { desktop, daemon } = await both(target);
+    expect(daemon).toEqual(desktop);
+    return daemon;
+  }
+
+  function okOf(result: Outcome): CoreInitiatedWorkSourceGetResult {
+    if (!('ok' in result)) throw new Error(JSON.stringify(result.error));
+    return result.ok;
+  }
+
+  /** Each layer's key and status, most specific first. */
+  function statusesOf(result: Outcome): string[][] {
+    return okOf(result).layers.map(({ sourceKey, status }) => [
+      sourceKey,
+      status,
+    ]);
+  }
+
+  /** Every file under `dir` with its modification time. */
+  function snapshot(dir: string): Record<string, number> {
+    const files: Record<string, number> = {};
+    const walk = (at: string): void => {
+      for (const entry of readdirSync(at, { withFileTypes: true })) {
+        const path = join(at, entry.name);
+        if (entry.isDirectory()) walk(path);
+        else files[path] = statSync(path).mtimeMs;
+      }
+    };
+    walk(dir);
+    return files;
+  }
+
+  beforeEach(() => {
+    source = realpathSync(mkdtempSync(join(tmpdir(), 'can9076-')));
+    mkdirSync(join(source, 'api'), { recursive: true });
+    replaceFile(join(source, 'canopy.json'), {
+      version: 1,
+      hooks: { [TRIGGER]: [command('echo project source')] },
+    });
+    replaceFile(join(source, 'api', 'canopy.json'), {
+      version: 1,
+      hooks: { [TRIGGER]: [chat('Review the API change')] },
+    });
+    writeShadow({
+      version: 1,
+      hooks: { [TRIGGER]: [command('echo root baseline')] },
+      repos: [
+        {
+          id: 'api',
+          name: 'API',
+          url: 'https://example.invalid/api.git',
+          hooks: { [TRIGGER]: [command('echo manifest entry')] },
+        },
+      ],
+    });
+    writeWorkspace('hooks-project', {
+      type: 'single-repo',
+      repoPath: source,
+      repos: [],
+      hooks: { [TRIGGER]: [command('echo project local')] },
+    });
+    writeWorkspace('hooks-multi', {
+      type: 'multi-repo',
+      sourceRepoPath: source,
+      hooks: { 'pr:update:comments': [command('echo root local')] },
+      repos: [
+        {
+          id: 'api',
+          name: 'API',
+          repoPath: join(source, 'api'),
+          hooks: { [TRIGGER]: null },
+        },
+      ],
+    });
+  });
+
+  afterEach(() => {
+    rmSync(source, { recursive: true, force: true });
+    for (const dir of touched.splice(0))
+      rmSync(dir, { recursive: true, force: true });
+    rmSync(getRepoShadowsRootDir(), { recursive: true, force: true });
+  });
+
+  it('P1 a project target from its checkout and local hooks', async () => {
+    expect(
+      statusesOf(
+        await expectSame({ kind: 'project', workspaceId: 'hooks-project' }),
+      ),
+    ).toEqual([
+      ['local-override', 'active'],
+      ['repo-canopy', 'overridden'],
+    ]);
+  });
+
+  it("P2 a project target's worktree checkout", async () => {
+    replaceFile(
+      join(getWorkspaceWorktreeDir('hooks-project', 'wt-1'), 'canopy.json'),
+      { version: 1, hooks: { [TRIGGER]: [command('echo worktree')] } },
+    );
+    await expectSame({
+      kind: 'project',
+      workspaceId: 'hooks-project',
+      worktreeId: 'wt-1',
+    });
+  });
+
+  it('P3 a project root from its baseline', async () => {
+    expect(
+      statusesOf(
+        await expectSame({
+          kind: 'workspace-root',
+          workspaceId: 'hooks-multi',
+        }),
+      ),
+    ).toEqual([['workspace-hook', 'active']]);
+  });
+
+  it("P4 a project root's worktree", async () => {
+    replaceFile(
+      join(getWorkspaceWorktreeDir('hooks-multi', 'wt-2'), 'canopy.json'),
+      { version: 1, hooks: { [TRIGGER]: [command('echo root worktree')] } },
+    );
+    await expectSame({
+      kind: 'workspace-root',
+      workspaceId: 'hooks-multi',
+      worktreeId: 'wt-2',
+    });
+  });
+
+  it('P5 a repository with its checkout, manifest entry and a disabled local layer', async () => {
+    const result = await expectSame({
+      kind: 'workspace-repo',
+      workspaceId: 'hooks-multi',
+      repoId: 'api',
+    });
+    expect(statusesOf(result)).toEqual([
+      ['local-override', 'disabled'],
+      ['workspace-manifest', 'overridden'],
+      ['repo-canopy', 'overridden'],
+    ]);
+  });
+
+  it("P6 a repository's worktree checkout", async () => {
+    const worktree = getWorkspaceWorktreeDir('hooks-multi', 'wt-3');
+    replaceFile(join(worktree, 'canopy.json'), {
+      version: 1,
+      repos: [
+        {
+          id: 'api',
+          name: 'API',
+          url: 'https://example.invalid/api.git',
+          hooks: { [TRIGGER]: [command('echo worktree manifest')] },
+        },
+      ],
+    });
+    replaceFile(join(worktree, 'repos', 'api', 'canopy.json'), {
+      version: 1,
+      hooks: { [TRIGGER]: [chat('Review in the worktree')] },
+    });
+    await expectSame({
+      kind: 'workspace-repo',
+      workspaceId: 'hooks-multi',
+      repoId: 'api',
+      worktreeId: 'wt-3',
+    });
+  });
+
+  it('P7 an organization-owned project, which the read never binds or writes', async () => {
+    writeWorkspace('hooks-owned', {
+      type: 'single-repo',
+      repoPath: source,
+      repos: [],
+      owner: {
+        type: 'organization',
+        organizationId: ORGANIZATION,
+        projectId: '22222222-2222-4222-8222-222222222222',
+        instanceId: '33333333-3333-4333-8333-333333333333',
+        bindingGeneration: 1,
+      },
+      hooks: { [TRIGGER]: [command('echo owned local')] },
+    });
+    const before = snapshot(getCanopyDataDir());
+    await expectSame({ kind: 'project', workspaceId: 'hooks-owned' });
+    expect(snapshot(getCanopyDataDir())).toEqual(before);
+  });
+
+  it('P8 an unknown repository refuses alike', async () => {
+    const result = await expectSame({
+      kind: 'workspace-repo',
+      workspaceId: 'hooks-multi',
+      repoId: 'gone',
+    });
+    expect(result).toEqual({
+      error: { message: 'Repo gone not found in project hooks-multi' },
+    });
+  });
+
+  it("P9 an invalid repository canopy.json refuses with main's message", async () => {
+    writeFileSync(
+      join(source, 'api', 'canopy.json'),
+      '{"version": 1, "hooks": 7}',
+    );
+    const result = await expectSame({
+      kind: 'workspace-repo',
+      workspaceId: 'hooks-multi',
+      repoId: 'api',
+    });
+    expect('error' in result).toBe(true);
+  });
+
+  it('P10 an invalid target ID refuses as an invalid target', async () => {
+    const result = await expectSame({
+      kind: 'workspace-root',
+      workspaceId: '../escape',
+    });
+    expect(result).toMatchObject({
+      error: {
+        payload: {
+          kind: 'invalid_argument',
+          code: 'core.initiatedWork.source.invalidTarget',
+        },
+      },
+    });
+  });
+
+  it.each<[string, HookSourceInfoRequest]>([
+    [
+      'a project',
+      { target: 'project', projectId: 'hooks-project', triggerName: TRIGGER },
+    ],
+    [
+      'a project root',
+      {
+        target: 'workspace-root',
+        workspaceId: 'hooks-multi',
+        triggerName: TRIGGER,
+      },
+    ],
+    [
+      'a repository',
+      {
+        target: 'workspace-repo',
+        workspaceId: 'hooks-multi',
+        repoId: 'api',
+        triggerName: TRIGGER,
+      },
+    ],
+  ])(
+    'P11 hook:source-info answers a window alike for %s from the daemon and in process',
+    async (_label, request) => {
+      const inProcess = createCoreInitiatedWorkSourceHandlers(
+        desktopHookSourceHost,
+      ).queries['core.initiatedWork.source.get'];
+      const fromMain = await getHookSourceInfoThroughCore(
+        dispatcherOf(async (params) => inProcess(params, context)),
+        context.caller,
+        request,
+      );
+      const fromDaemon = await getHookSourceInfoThroughCore(
+        dispatcherOf(daemonGetHandler()),
+        context.caller,
+        request,
+      );
+      expect(fromDaemon).toEqual(fromMain);
+      expect(fromDaemon.layers.length).toBeGreaterThan(0);
+    },
+  );
+
+  it("P12 the daemon's read writes nothing under the data root", async () => {
+    const before = snapshot(getCanopyDataDir());
+    const get = daemonGet();
+    await get({ kind: 'project', workspaceId: 'hooks-project' });
+    await get({ kind: 'workspace-root', workspaceId: 'hooks-multi' });
+    await get({
+      kind: 'workspace-repo',
+      workspaceId: 'hooks-multi',
+      repoId: 'api',
+    });
+    expect(snapshot(getCanopyDataDir())).toEqual(before);
+  });
 });
 
 /** The seeded store and receipts, before any host wrote. */

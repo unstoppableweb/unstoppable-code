@@ -9,6 +9,28 @@ export const PAIRED_WRITE_DEADLINE_MS = 30_000;
 /** Every other paired call, so a new channel can't go without one. */
 export const PAIRED_READ_DEADLINE_MS = 60_000;
 
+/**
+ * Calls that carry their deadline to the host, which refuses one that
+ * expired in transit before any handler runs (CAN-9276). Others keep only
+ * this computer's deadline: a write the relay held through an outage still
+ * runs when it resumes.
+ */
+export const PAIRED_EXPIRY_CHANNELS: ReadonlySet<string> = new Set([
+  'terminal:task-spawn',
+]);
+
+/**
+ * Terminal changes, sent only on a session that is open as they are made:
+ * main never carries one through a reconnect, after which the window's
+ * checks no longer describe the session it would go on (CAN-9439).
+ */
+export const PAIRED_LIVE_ONLY_CHANNELS: ReadonlySet<string> = new Set([
+  'terminal:task-spawn',
+  'terminal:task-write',
+  'terminal:task-resize',
+  'terminal:task-kill',
+]);
+
 const PAIRED_WRITE_CHANNELS: ReadonlySet<string> = new Set([
   'chat:command',
   'chat:cancel',

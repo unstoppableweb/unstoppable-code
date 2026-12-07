@@ -13,10 +13,11 @@ import {
   type DeviceRelayTokenResponse,
 } from '@canopy/protocol/device-relay';
 import { MAX_MESSAGE_BYTES } from './message-codec';
-import type {
-  RelayFrameSendFailure,
-  RelayFrameSendOptions,
-  RelayTransport,
+import {
+  SEND_BACKLOG_BYTES,
+  type RelayFrameSendFailure,
+  type RelayFrameSendOptions,
+  type RelayTransport,
 } from './session-manager';
 
 /** The relay connection as the remote-control service uses it. */
@@ -28,6 +29,11 @@ export interface RemoteRelay extends RelayTransport {
    * connected. `device-kind` means presence kinds are token-authenticated.
    */
   readonly features: ReadonlyArray<string>;
+  /**
+   * Bytes of frames waiting for the socket: this client's queue plus what
+   * the socket itself still buffers. For diagnostics; fakes may omit it.
+   */
+  readonly queuedBytes?: number;
   start(): void;
   stop(): void;
   announce(): void;
@@ -241,8 +247,13 @@ export interface RelayClientOptions {
  * dropped for backpressure: the encrypted sessions do not tolerate gaps.
  */
 const SOCKET_HIGH_WATER_BYTES = 8 * 1024 * 1024;
-/** Room for two of the largest messages in flight. */
-const DEFAULT_MAX_QUEUED_BYTES = 2 * MAX_MESSAGE_BYTES;
+/**
+ * Room for the largest message, whose sealed fragments a session hands over
+ * in one turn, behind the sessions' send backlog (the same bound as their
+ * shared `SEND_CHAIN_BYTES`). Sealing adds well under 1% to a message, which
+ * the backlog absorbs.
+ */
+const DEFAULT_MAX_QUEUED_BYTES = MAX_MESSAGE_BYTES + SEND_BACKLOG_BYTES;
 const DRAIN_POLL_MS = 10;
 const DEFAULT_PING_INTERVAL_MS = 10_000;
 const DEFAULT_READY_TIMEOUT_MS = 15_000;
@@ -458,6 +469,10 @@ export class RelayClient implements RelayTransport {
 
   get features(): ReadonlyArray<string> {
     return this.relayFeatures;
+  }
+
+  get queuedBytes(): number {
+    return this.outboundBytes + (this.socket?.bufferedAmount ?? 0);
   }
 
   getPeer(deviceId: string): DeviceRelayDeviceInfo | null {

@@ -7,7 +7,11 @@ import { useFirstRunEligibility } from '@/hooks/useFirstRunEligibility';
 import { useSplitStepOnboardingEnabled } from '@/components/onboarding/split-steps/onboardingActive';
 
 const HomeSurface = lazy(async () => {
+  if (__CANOPY_E2E__)
+    window.__CANOPY_REACT_WORK__?.markStartup('homeSurfaceImportStartAtMs');
   const mod = await import('../home/HomeSurface');
+  if (__CANOPY_E2E__)
+    window.__CANOPY_REACT_WORK__?.markStartup('homeSurfaceImportDoneAtMs');
   return { default: mod.HomeSurface };
 });
 

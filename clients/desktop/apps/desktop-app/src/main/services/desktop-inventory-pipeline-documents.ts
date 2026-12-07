@@ -23,6 +23,7 @@ import { readAllSidebarItemsSnapshot } from '../lib/sidebar-items';
 import { logMainProcessError } from '../lib/main-process-logging';
 import { fitPipelineListResult } from '../remote-projection/pipeline-list-budget';
 import {
+  createStrictPipelineListPass,
   listPipelinesStrict,
   pipelineListTargetFor,
 } from './pipelines-service';
@@ -80,6 +81,10 @@ async function readInventoryDocuments(): Promise<WorktreePipelineInventoryRead> 
     (!warnings || warnings.length === 0);
   const documents: WorktreePipelineInventoryDocument[] = [];
   const nonPersonalWorkspaceIds: string[] = [];
+  // The stored list and stored definitions are the same for every worktree,
+  // so this pass reads them once. It lives only for this read: it holds the
+  // parsed definitions and would otherwise serve stale ones.
+  const pipelineListPass = createStrictPipelineListPass();
   for (const item of items) {
     if (!('worktrees' in item)) continue;
     const detail = await readThroughDesktopW5Cache(
@@ -105,6 +110,7 @@ async function readInventoryDocuments(): Promise<WorktreePipelineInventoryRead> 
         // item rather than resolved again per worktree.
         const { pipelines, truncated } = await listPipelinesStrict(
           pipelineListTargetFor(item, worktree.uuid),
+          pipelineListPass,
         );
         documents.push({
           scopeKey: buildWorktreeInventoryScopeKey(

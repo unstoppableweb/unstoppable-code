@@ -1,4 +1,7 @@
-import type { HostedFirstPartyClient } from '@canopy/protocol/remote-control';
+import {
+  isHostedMessagingFirstPartyClient,
+  type HostedFirstPartyClient,
+} from '@canopy/protocol/remote-control';
 import {
   HOSTED_MESSAGING_REQUESTS_OFF_REFUSALS,
   HOSTED_MESSAGING_REQUESTS_UNAVAILABLE_REFUSALS,
@@ -114,16 +117,16 @@ export interface HostedOrchestratorDeps {
   slackRequests(): Promise<HostedSlackRequestsState>;
   /**
    * The scope the caller's thread tab `chatId` lives in: the Slack
-   * conversations entry, created or recreated when missing, or, for a thread
-   * that opened while Bots were on, `home` beside the Orchestrator's Primary
-   * (CAN-9023).
+   * conversations entry, created or recreated when missing, whether Bots
+   * are on or off, or `home` beside the Orchestrator's Primary for a thread
+   * an earlier build pinned there (CAN-9023).
    */
   slackConversationsEntry(chatId: string): Promise<string>;
   /**
    * Readies the caller's tab in `entryId` for a new message: reuses it,
    * restores it from the entry's history under the same ID, or creates it on
-   * the Orchestrator's own model, then marks it to close once the next turn
-   * completes, and runs `send` there. Never adds a second tab for a thread.
+   * the Orchestrator's own model, keeps it open after the turn, and runs
+   * `send` there. Never adds a second tab for a thread.
    * The check that the message isn't already sent and the send run under one
    * per-chat lock, so two deliveries of one message start one turn.
    *
@@ -131,8 +134,8 @@ export interface HostedOrchestratorDeps {
    * from the thread and the sender. This computer can't check that
    * derivation: the root-signed Slack delegation is the trust boundary, and
    * the ID only ever names a tab in the Slack conversations entry or, for a
-   * thread that opened while Bots were on, beside the Orchestrator's Primary
-   * (never the Primary itself).
+   * thread an earlier build pinned there, beside the Orchestrator's Primary
+   * (never the Primary itself, in any scope).
    */
   openSlackTab(
     target: {
@@ -516,7 +519,12 @@ function orchestratorRoute(
   orchestrator: HostedOrchestratorDeps | undefined,
   client: HostedFirstPartyClient | undefined,
 ): OrchestratorRoute | null {
-  if (orchestrator === undefined || client === undefined) return null;
+  if (
+    orchestrator === undefined ||
+    client === undefined ||
+    !isHostedMessagingFirstPartyClient(client)
+  )
+    return null;
   if (client === 'slack')
     return {
       requests: () => orchestrator.slackRequests(),
@@ -539,7 +547,8 @@ function orchestratorRoute(
  * A Slack session's message to the Orchestrator (CAN-7604). Only the plain
  * send to the reserved Slack conversations target is served, and only while
  * this computer's Slack gate is on. It lands in the caller's tab of the Slack
- * conversations entry (or beside the Primary, CAN-9023), on the
+ * conversations entry (or, for a thread an earlier build pinned there,
+ * beside the Primary, CAN-9023), on the
  * Orchestrator's own model and approval mode,
  * attributed to the verified Slack sender. Anything else naming a Bot is
  * refused before anything changes.
@@ -555,6 +564,7 @@ async function sendToOrchestrator(
   if (
     route === null ||
     client === undefined ||
+    !isHostedMessagingFirstPartyClient(client) ||
     request.projectId !== APP_ADVISOR_PROJECT_ID ||
     request.worktreeId !== MESSAGING_CHANNELS[client].conversationsTarget ||
     command.type !== 'chat.send_message' ||

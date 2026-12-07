@@ -33,7 +33,10 @@ import {
   PickerSearchHeader,
 } from '../../primitives/PickerParts';
 import { TitlebarIconButton } from '../TitlebarIconButton';
-import { REPLAY_MASK_CLASS } from '../../lib/replay-privacy';
+import {
+  AUTOCAPTURE_IGNORE_CLASS,
+  REPLAY_MASK_CLASS,
+} from '../../lib/replay-privacy';
 
 /** A list longer than this gets a search field. */
 const TAB_LIST_SEARCH_THRESHOLD = 8;
@@ -279,7 +282,13 @@ export function PanelTabListButton({
                   key={tab.panelId}
                   data-index={index}
                   data-highlighted={index === current}
-                  className="canopy-panel-tab-list-row group/model-row relative w-full rounded-md"
+                  // Click autocapture reads a row's text past the title's
+                  // mask, so a private row opts out, as the tab strip does.
+                  className={
+                    privateTitle
+                      ? `canopy-panel-tab-list-row group/model-row relative w-full rounded-md ${AUTOCAPTURE_IGNORE_CLASS}`
+                      : 'canopy-panel-tab-list-row group/model-row relative w-full rounded-md'
+                  }
                   onPointerMove={(): void => setHighlight(index)}
                 >
                   <PickerOption

@@ -69,6 +69,11 @@ export interface CanopyClientLeaseOptions<C extends CanopyLeaseClient> {
   readonly releaseTimeoutMs?: number;
   /** Bounds each acquire, renew, or reconnect with its retries. Default 30 000 ms. */
   readonly deliveryTimeoutMs?: number;
+  /**
+   * Each time an acquire, re-acquire or reconnect makes the lease active on
+   * the adopted client, the same lease id included; renewals do not call it.
+   */
+  readonly onActive?: () => void;
   readonly onError?: (error: CanopyClientError) => void;
 }
 
@@ -461,6 +466,7 @@ class LeaseOwner<C extends CanopyLeaseClient> implements CanopyClientLease<C> {
   }
 
   private adopt(held: Known<C>): void {
+    const acquired = this.phase === 'acquiring';
     if (!this.to('active')) return;
     this.known = held;
     const { lease } = held;
@@ -473,6 +479,15 @@ class LeaseOwner<C extends CanopyLeaseClient> implements CanopyClientLease<C> {
     this.due = { mono, wall: Math.min(wall, byExpiry), step };
     this.arm();
     void this.replay();
+    if (acquired) this.activated();
+  }
+
+  private activated(): void {
+    try {
+      this.options.onActive?.();
+    } catch {
+      // A throwing listener must not break the lifecycle.
+    }
   }
 
   private arm(): void {

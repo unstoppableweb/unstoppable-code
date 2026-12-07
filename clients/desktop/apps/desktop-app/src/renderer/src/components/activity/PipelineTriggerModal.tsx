@@ -94,6 +94,13 @@ import {
   type ReviewApprovalReadinessInput,
 } from '@canopy/protocol/settings/github-review-approvals';
 import { ReviewApprovalLaunchNotice } from '@canopy/ui-app/review-approval-link';
+import {
+  PIPELINE_PROJECT_INPUT_LABEL,
+  PipelineProjectSelect,
+  usePipelineProjectEntries,
+  type PipelineProjectKind,
+} from '@canopy/ui-app/workflows';
+import { inferPipelineInputPickers } from '@canopy/execution-engine/pipelines/input-pickers';
 import { CapabilityPackageReadiness } from '@/components/shared/capability-package/CapabilityPackageReadiness';
 import {
   isPipelinePackageRunBlocked,
@@ -538,6 +545,8 @@ function InputField({
   error,
   onChange,
   disabled,
+  projectKind,
+  projectPickerAllowed,
 }: {
   name: string;
   def: PipelineInputDef;
@@ -545,9 +554,27 @@ function InputField({
   error: string | undefined;
   onChange: (name: string, value: string) => void;
   disabled: boolean;
+  /** The project kind the workflow's creation steps need, when they settle it. */
+  projectKind: PipelineProjectKind | undefined;
+  /**
+   * A run on this computer. A cloud run takes a cloud project id the local
+   * list doesn't hold, so its project inputs stay text boxes.
+   */
+  projectPickerAllowed: boolean;
 }): JSX.Element {
   const inputType = def.type ?? 'string';
-  const label = def.required ? `${name} *` : name;
+  const projectInput =
+    inputType === 'string' && def['hint-picker'] === 'project';
+  const fieldName =
+    projectInput && def.description === undefined
+      ? PIPELINE_PROJECT_INPUT_LABEL
+      : name;
+  const label = def.required ? `${fieldName} *` : fieldName;
+  // `null` (no list, or no project fits) keeps the text box.
+  const projectEntries = usePipelineProjectEntries(
+    projectInput && projectPickerAllowed,
+    { value, required: def.required === true, projectKind },
+  );
   // Structured inputs get an explicit helper line; the declared description
   // still wins when the pipeline author supplied one.
   const hint =
@@ -562,7 +589,17 @@ function InputField({
       hint={hint}
       error={error}
     >
-      {inputType === 'choice' && def.options ? (
+      {projectInput && projectPickerAllowed && projectEntries !== null ? (
+        <PipelineProjectSelect
+          id={`trigger-input-${name}`}
+          data-testid={`trigger-input-project-${name}`}
+          aria-invalid={error ? true : undefined}
+          entries={projectEntries}
+          value={value}
+          onChange={(next) => onChange(name, next)}
+          disabled={disabled}
+        />
+      ) : inputType === 'choice' && def.options ? (
         <SelectField
           id={`trigger-input-${name}`}
           value={value}
@@ -1460,6 +1497,11 @@ export function PipelineTriggerModal({
   const selectedInputDefs = useMemo(
     () => getVisibleTriggerInputDefs(selectedInputState.inputDefs),
     [selectedInputState.inputDefs],
+  );
+  // The project kind each project input's creation steps need.
+  const selectedInputPickers = useMemo(
+    () => inferPipelineInputPickers(selectedPipeline?.content ?? null),
+    [selectedPipeline],
   );
   const selectedBotInputs = useMemo(
     (): ReadonlySet<string> =>
@@ -2484,6 +2526,10 @@ export function PipelineTriggerModal({
                             error={inputErrors[name]}
                             onChange={handleInputChange}
                             disabled={settingsOff}
+                            projectKind={
+                              selectedInputPickers[name]?.projectKind
+                            }
+                            projectPickerAllowed={runsOnThisComputer}
                           />
                         ),
                       )}

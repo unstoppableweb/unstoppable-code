@@ -57,6 +57,7 @@ import {
   WorkspaceRetentionRefusedError,
 } from './workspace-retention';
 import {
+  ScriptHookSettingsRefusedError,
   setWorktreeHooksPaused,
   updateWorkspaceHooks,
   type WorkspaceHooksChange,
@@ -408,6 +409,12 @@ function revisioned(expectedRevision: number | undefined): {
 
 export const desktopWorkspaceGuardedHost: CoreWorkspaceGuardedHost = {
   async updateHooks(input, call) {
+    // Main captures its own context; only the daemon takes one from its peer.
+    if (input.hookExecutionContext !== undefined)
+      throw new ScriptHookSettingsRefusedError(
+        'invalid-request',
+        "Couldn't save these hooks because the change named its own account. Try again.",
+      );
     const projection = takeWorkspaceMetadataProjection(
       'core.workspace.hooks.update',
     );

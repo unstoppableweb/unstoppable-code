@@ -259,6 +259,23 @@ describe('createCanopyClientLease', () => {
   };
   const CANCELLED = { payload: { kind: 'cancelled' } };
 
+  it('reports each activation on the adopted client, a same-id reconnect included, never a renewal', async () => {
+    const { core, owner, activations, advance, holdAttach } = await setup();
+    await owner.acquire();
+    expect(activations).toEqual(['active@0']);
+    await advance(15_000);
+    await until(() => core.callsOf(RENEW).length === 1);
+    expect(activations).toEqual(['active@0']);
+    const late = holdAttach();
+    core.servers[0].close();
+    await until(() => owner.state === 'reconnecting');
+    expect(activations).toEqual(['active@0']);
+    late.open();
+    await until(() => owner.state === 'active');
+    expect(owner.lease?.leaseId).toBe('lease-1');
+    expect(activations).toEqual(['active@0', 'active@1']);
+  });
+
   it('projects every lifecycle phase and ignores events after release', async () => {
     const { core, owner, attach, issued, advance, holdAttach } = await setup();
     const renew = gate();

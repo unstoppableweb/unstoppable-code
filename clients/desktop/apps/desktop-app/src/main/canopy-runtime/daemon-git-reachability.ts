@@ -73,6 +73,8 @@ interface Attempt {
   fellBack: boolean;
   /** The daemon instance that cannot serve this build's diff revision. */
   skewed: string | null;
+  /** The daemon instance and fact read an older build refused (CAN-6803). */
+  factSkewed: string | null;
   /** The daemon would not fetch an object this diff needs. */
   objectMissing: boolean;
   /** A daemon read ended with no exit code: its Git host's request deadline. */
@@ -80,6 +82,12 @@ interface Attempt {
   /** The daemon's answer passed revision 3's 48 MiB cap; main's reads have none. */
   tooLarge: boolean;
 }
+
+/** The CAN-6803 fact reads, which an older daemon build does not serve. */
+const FACT_READS: ReadonlySet<string> = new Set([
+  'worker.git.mergeBase.get',
+  'worker.git.branch.publication.get',
+]);
 
 class DaemonGitBypass extends Error {
   constructor() {
@@ -183,6 +191,8 @@ export function createReachableDaemonGitRoute(
   const attempts = new AsyncLocalStorage<Attempt>();
   // An older daemon build refusing revision 3 lists diffs in process until it restarts (electron-daemon-access.ts:480).
   const skewedInstances = new Set<string>();
+  // An older build that refused a fact read reads it in process until it restarts.
+  const skewedFactReads = new Set<string>();
 
   /** The latch is read once, at a request's first daemon step. */
   const select = (attempt: Attempt): void => {
@@ -242,6 +252,15 @@ export function createReachableDaemonGitRoute(
                   attempt.skewed = instance;
                   throw new DaemonGitBypass();
                 }
+                const factInstance = FACT_READS.has(name)
+                  ? instanceOf(client)
+                  : null;
+                const factSkew =
+                  factInstance === null ? null : `${factInstance}\0${name}`;
+                if (factSkew !== null && skewedFactReads.has(factSkew)) {
+                  attempt.factSkewed = factSkew;
+                  throw new DaemonGitBypass();
+                }
                 try {
                   const result = await client.query(name, params, queryOptions);
                   if (
@@ -260,6 +279,11 @@ export function createReachableDaemonGitRoute(
                     refusesThisRevision(client, error, appVersion)
                   )
                     attempt.skewed = instance;
+                  if (
+                    factSkew !== null &&
+                    refusesThisRevision(client, error, appVersion)
+                  )
+                    attempt.factSkewed = factSkew;
                   if (
                     name === 'worker.git.diff.get' &&
                     codeOf(error) === 'worker.git.diff.objectMissing'
@@ -303,6 +327,7 @@ export function createReachableDaemonGitRoute(
       result: false,
       fellBack: false,
       skewed: null,
+      factSkewed: null,
       objectMissing: false,
       readTimedOut: false,
       tooLarge: false,
@@ -325,6 +350,12 @@ export function createReachableDaemonGitRoute(
         if (!attempt.selected || attempt.fellBack) throw error;
         if (attempt.bypassed) {
           record('latched');
+          return fallback();
+        }
+        if (attempt.factSkewed !== null) {
+          skewedFactReads.add(attempt.factSkewed);
+          attempt.fellBack = true;
+          record('version_skew');
           return fallback();
         }
         if (attempt.skewed !== null) {
@@ -410,6 +441,24 @@ export function createReachableDaemonGitRoute(
         direct,
       );
     },
+    mergeBase: (params, repoPath, context, request, direct) =>
+      guarded(
+        (routedDirect) =>
+          route.mergeBase(params, repoPath, context, request, routedDirect),
+        direct,
+      ),
+    branchPublication: (params, repoPath, context, request, direct) =>
+      guarded(
+        (routedDirect) =>
+          route.branchPublication(
+            params,
+            repoPath,
+            context,
+            request,
+            routedDirect,
+          ),
+        direct,
+      ),
     ownerFor: (sender) => route.ownerFor(sender),
     dispose: () => route.dispose(),
   };

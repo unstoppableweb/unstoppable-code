@@ -21,6 +21,7 @@ import type {
   CoworkWorkEntrySummary,
 } from '@canopy/desktop-shared/types';
 import { getWorkspaceWorkEntriesFilePath } from './paths';
+import { createStatIdentityFileCache } from './stat-identity-file-cache';
 import { isRecord, isErrnoException } from './type-guards';
 
 export const EMPTY_WORK_ENTRIES_FILE: CoworkWorkEntriesFile = {
@@ -285,11 +286,29 @@ export async function readWorkEntriesFile(
   }
 }
 
+/*
+ * The sidebar reads every cowork project's registry on each snapshot, and a
+ * registry can be megabytes. These caches keep only the small projections,
+ * keyed by the file's identity, and concurrent misses share one parse. They
+ * record no work counters: they read no project config. A failure is never
+ * cached; the lenient default is applied below, outside the cache.
+ */
+const workEntryCounts = createStatIdentityFileCache<number>({
+  parse: (raw) => parseWorkEntryCount(raw),
+  joinInFlight: true,
+});
+const workEntrySidebarSummaries =
+  createStatIdentityFileCache<WorkEntrySidebarSummary>({
+    parse: (raw) => parseWorkEntrySidebarSummary(raw),
+    joinInFlight: true,
+  });
+
 /** Lenient count read: any read/validation failure yields zero entries. */
 export async function readWorkEntryCount(workspaceId: string): Promise<number> {
   const filePath = getWorkspaceWorkEntriesFilePath(workspaceId);
   try {
-    return parseWorkEntryCount(await readFile(filePath, 'utf8'));
+    const read = await workEntryCounts.read(filePath);
+    return read.state === 'present' ? read.value : 0;
   } catch {
     return 0;
   }
@@ -301,8 +320,14 @@ export async function readWorkEntrySidebarSummary(
 ): Promise<WorkEntrySidebarSummary> {
   const filePath = getWorkspaceWorkEntriesFilePath(workspaceId);
   try {
-    return parseWorkEntrySidebarSummary(await readFile(filePath, 'utf8'));
+    const read = await workEntrySidebarSummaries.read(filePath);
+    return read.state === 'present' ? read.value : { count: 0 };
   } catch {
     return { count: 0 };
   }
+}
+
+export function __resetWorkEntryFileCachesForTests(): void {
+  workEntryCounts.clear();
+  workEntrySidebarSummaries.clear();
 }

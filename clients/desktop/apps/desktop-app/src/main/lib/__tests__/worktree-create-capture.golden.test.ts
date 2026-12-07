@@ -164,7 +164,7 @@ const WORKTREE_UUID_PATTERN =
 const LOCAL_USER: CanopyCallerDescriptor = {
   principalId: 'local-desktop-user',
   clientInstanceId: 'renderer',
-  authorityId: 'local',
+  authorityId: 'local-desktop',
   interfaceKind: 'desktop',
   grants: [],
 };

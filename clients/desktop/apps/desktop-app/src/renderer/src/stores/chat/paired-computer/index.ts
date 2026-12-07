@@ -82,16 +82,22 @@ import {
   type PairedMarkUnreadRequest,
   type PairedReadStateResult,
 } from './paired-computer-chat-backend';
+import { setPairedTerminalTransport } from '@/client/paired-terminal-client';
 import {
   deliverLiveBackgroundTaskPush,
   setPairedLiveTaskSource,
   useLiveBackgroundTaskStore,
 } from '@/stores/liveBackgroundTaskStore';
 import {
+  deliverPairedPlansPush,
   deliverPairedSummaryPush,
-  rereadPairedSummary,
-  setPairedSummarySource,
-} from './summary-seam';
+  rereadPairedActivity,
+  setPairedActivitySources,
+} from './activity-seam';
+import {
+  setPairedWorkflowAgentTranscriptSource,
+  setPairedWorkflowRunSource,
+} from './workflow-run-seam';
 import {
   deliverPairedPrStatusPush,
   setPairedPullRequestRefresher,
@@ -213,7 +219,7 @@ function handleDeviceReconnectedInStore(
     const parsed = pairedComputerAddress(scope.projectId);
     if (parsed === null || parsed.deviceId !== deviceId) continue;
     recoverPairedChatScope(scope.projectId, scope.worktreeId);
-    // Its live tasks and summary too, for a push dropped while held, while it's
+    // Its live tasks, summary and plans too, for a push dropped while held, while it's
     // connected (CAN-7777).
     if (
       usePairedComputerConnectionStore.getState().byDevice[deviceId]?.state
@@ -222,7 +228,7 @@ function handleDeviceReconnectedInStore(
       void useLiveBackgroundTaskStore
         .getState()
         .refreshWorktree(scope.projectId, scope.worktreeId);
-      rereadPairedSummary(deviceId, `${scope.projectId}/${scope.worktreeId}`);
+      rereadPairedActivity(deviceId, `${scope.projectId}/${scope.worktreeId}`);
     }
   }
   // A Mark as unread the dropped session lost waits for this resync.
@@ -664,8 +670,20 @@ function getCore(): PairedComputerChatBackendCore {
   const created = core;
   setPairedLiveTaskSource((scope) => created.readLiveBackgroundTasks(scope));
   created.onLiveTasksPush(deliverLiveBackgroundTaskPush);
-  // Its summary too, read-only (CAN-7777).
-  setPairedSummarySource((scope) => created.readWorktreeSummary(scope));
+  // Its summary and plans too, read-only (CAN-7777).
+  setPairedActivitySources({
+    summary: (scope) => created.readWorktreeSummary(scope),
+    plans: (scope) => created.readTrackedPlans(scope),
+    refreshSummary: (scope) => created.refreshWorktreeSummary(scope),
+  });
+  // A paired chat's workflow runs, read there by ids (CAN-8572).
+  setPairedWorkflowRunSource((chat, runId) =>
+    created.readChatWorkflowRun(chat, runId),
+  );
+  // And its agents' transcripts (CAN-9219).
+  setPairedWorkflowAgentTranscriptSource((chat, runId, agentId) =>
+    created.readChatWorkflowAgentTranscript(chat, runId, agentId),
+  );
   created.onSummaryPush(deliverPairedSummaryPush);
   // Its pull request, looked up there with that computer's credentials,
   // read-only (CAN-7778).
@@ -673,6 +691,9 @@ function getCore(): PairedComputerChatBackendCore {
     created.refreshPullRequest(scope, refresh),
   );
   created.onPrStatusPush(deliverPairedPrStatusPush);
+  created.onPlansPush(deliverPairedPlansPush);
+  // And its terminals (CAN-7779).
+  setPairedTerminalTransport(created.invokeTerminal);
   return core;
 }
 

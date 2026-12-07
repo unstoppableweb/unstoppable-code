@@ -104,6 +104,10 @@ import {
   settleDaemonHookPauses,
 } from './canopy-runtime/electron-daemon-hook-pause-access';
 import {
+  registerDesktopDaemonHookSettingsRoute,
+  settleDaemonHookSettingsSaves,
+} from './canopy-runtime/electron-daemon-hook-settings-access';
+import {
   disposeElectronDaemonFiles,
   getDesktopDaemonFilesRoute,
 } from './canopy-runtime/electron-daemon-files-access';
@@ -2726,6 +2730,11 @@ async function cleanupRuntimeResources(
     await stages.bestEffort('daemon-git-writes', settleDaemonGitWrites);
     // CAN-8885: so does a routed hook pause.
     await stages.bestEffort('daemon-hook-pauses', settleDaemonHookPauses);
+    // CAN-4413: so does a routed hook settings save.
+    await stages.bestEffort(
+      'daemon-hook-settings',
+      settleDaemonHookSettingsSaves,
+    );
     await stages.bestEffort(
       'electron-daemon-connections',
       async (): Promise<void> => {
@@ -6071,6 +6080,8 @@ void app.whenReady().then(async (): Promise<void> => {
   setDesktopCanopyRuntime(desktopCanopyRuntime);
   // CAN-8885: main's unwired hook pauses go to the daemon where selected.
   registerDesktopDaemonHookPauseRoute();
+  // CAN-4413: the local window's own hook saves go to the daemon where selected.
+  registerDesktopDaemonHookSettingsRoute();
   // CAN-8244 phase 01f2: a workflow assistant scope's chat data leaves main
   // only toward its pinned owner, decided on every outbound message.
   setWorkflowScopeSelectedOwnerReader(
@@ -7688,7 +7699,10 @@ void app.whenReady().then(async (): Promise<void> => {
       logMainProcessError('Remote control failed to start', error);
       reportStartupStepFailure('service.remote_control', error);
     }
-    if (!appIsQuitting) workspaceStartup.complete();
+    if (!appIsQuitting) {
+      workspaceStartup.complete();
+      if (__CANOPY_E2E__) markE2eStartup('workspaceBarrierReleased');
+    }
   }
   startupRecoveryPromise = finishWorkspaceStartup();
   try {

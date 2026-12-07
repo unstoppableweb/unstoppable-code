@@ -268,11 +268,15 @@ const MemoryReportOverlay = lazy(() =>
   ),
 );
 
-const HomePage = lazy(() =>
-  import('./components/pages/HomePage').then((m) => ({
-    default: m.HomePage,
-  })),
-);
+const HomePage = lazy(() => {
+  if (__CANOPY_E2E__)
+    window.__CANOPY_REACT_WORK__?.markStartup('homePageImportStartAtMs');
+  return import('./components/pages/HomePage').then((module) => {
+    if (__CANOPY_E2E__)
+      window.__CANOPY_REACT_WORK__?.markStartup('homePageImportDoneAtMs');
+    return { default: module.HomePage };
+  });
+});
 
 const StandaloneChatPage = lazy(() =>
   import('./components/pages/StandaloneChatPage').then((m) => ({
@@ -1192,6 +1196,8 @@ function App(): JSX.Element {
       });
       setLoadedPreferences(prefs);
       setPreferencesLoaded(true);
+      if (__CANOPY_E2E__)
+        window.__CANOPY_REACT_WORK__?.markStartup('appPreferencesAppliedAtMs');
     });
     // `navigate` is a stable zustand action reference; the startup
     // preference must only apply once at mount.

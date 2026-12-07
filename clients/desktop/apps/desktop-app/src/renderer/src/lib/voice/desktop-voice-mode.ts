@@ -91,7 +91,7 @@ export function voiceModeFailureMessage(reason: string): string {
       return MICROPHONE_OFF;
     case 'voice_call_busy':
     case 'busy':
-      return 'Voice is in use on a paired phone. End it there, then try again.';
+      return 'Voice is in use on another device. End it there, then try again.';
     case 'language_model_unavailable':
       return "Your voice agent model can't answer right now. Check Settings, Voice.";
     case 'speech_models_missing':

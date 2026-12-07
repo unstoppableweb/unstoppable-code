@@ -5,6 +5,11 @@
 // Electron/Node-only imports.
 
 import type {
+  CodeGraphBuildState,
+  CodeGraphReadFailure,
+  CodeGraphSnapshotState,
+} from '@canopy/protocol/code-graph-state';
+import type {
   CodeGraphConfidenceTier,
   CodeGraphDiagnostics,
   CodeGraphDerivedRepoStats,
@@ -13,21 +18,11 @@ import type {
   CodeGraphSymbolKind,
 } from './code-graph';
 
-/** Availability of retained measured data, independent of source work. */
-export type CodeGraphSnapshotState =
-  | 'missing'
-  | 'summary-pending'
-  | 'readable'
-  | 'read-error';
-export type CodeGraphBuildState = 'idle' | 'queued' | 'running';
-export type CodeGraphReadFailure =
-  | 'queue-timeout'
-  | 'execution-timeout'
-  | 'busy'
-  | 'worker-exit'
-  | 'canceled'
-  | 'invalid-response'
-  | 'database-error';
+export type {
+  CodeGraphBuildState,
+  CodeGraphReadFailure,
+  CodeGraphSnapshotState,
+} from '@canopy/protocol/code-graph-state';
 
 export type CodeGraphDetailLevel = 'minimal' | 'standard';
 

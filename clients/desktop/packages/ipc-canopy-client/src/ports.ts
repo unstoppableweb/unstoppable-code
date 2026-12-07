@@ -185,6 +185,20 @@ export interface IpcCanopyClientPorts {
    */
   readonly archiveScheduleImpactSupported?: () => boolean;
   /**
+   * Whether the computer's open session announced a chat's workflow run read
+   * (`features.chatWorkflowRuns`, CAN-9286), read at call time. With the
+   * port, the client serves `workflowRuns`; without it, the member stays
+   * unset.
+   */
+  readonly chatWorkflowRunsSupported?: () => boolean;
+  /**
+   * Whether the computer's open session announced voice calls
+   * (`features.voiceCall`, CAN-8620), read at call time. With the port and
+   * the `voiceCalls` capability, the client serves `voiceCalls`; without
+   * them, the member stays unset.
+   */
+  readonly voiceCallsSupported?: () => boolean;
+  /**
    * Whether the computer's open session checks a delivery row editor's
    * session token (protocol 31, CAN-8815), read at call time.
    */

@@ -151,3 +151,58 @@ describe('the github-api credential purpose (CAN-4109)', () => {
     );
   });
 });
+
+const WRITES = [
+  'core.pullRequest.create',
+  'core.pullRequest.update',
+  'core.pullRequest.merge',
+] as const;
+
+function writeRequest(
+  operation: (typeof WRITES)[number],
+): GitHubCredentialLeaseRequest {
+  return {
+    purpose: 'github-api-write',
+    audience: { operation, key: 'dispatch-one' },
+    expiresAt: performance.now() + 30_000,
+  };
+}
+
+describe('the github-api-write credential purpose (CAN-9259)', () => {
+  it.each(WRITES)('leases the stored token once for %s', async (operation) => {
+    const request = writeRequest(operation);
+    const minted = await leases.mint(request);
+    if (minted.kind !== 'minted') throw new Error(minted.reason);
+    const seen: string[] = [];
+    expect(
+      await minted.lease.deliver(request, (material) => {
+        seen.push(Buffer.from(material).toString());
+        return 'sent';
+      }),
+    ).toEqual({ kind: 'delivered', value: 'sent' });
+    expect(seen).toEqual(['test-only-pat']);
+  });
+
+  it('refuses github-api-write for a read or a Git operation', async () => {
+    for (const operation of [
+      ...READS,
+      'worker.git.push',
+      'worker.git.fetch',
+      'worker.git.pull',
+    ] as const)
+      expect(
+        await leases.mint({
+          ...writeRequest('core.pullRequest.merge'),
+          audience: { operation, key: 'dispatch-one' },
+        }),
+      ).toEqual({ kind: 'refused', reason: 'purpose' });
+  });
+
+  it('refuses a write under github-api or a Git purpose', async () => {
+    for (const purpose of ['github-api', 'git-push', 'git-fetch'] as const)
+      for (const operation of WRITES)
+        expect(
+          await leases.mint({ ...writeRequest(operation), purpose }),
+        ).toEqual({ kind: 'refused', reason: 'purpose' });
+  });
+});

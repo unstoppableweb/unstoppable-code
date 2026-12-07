@@ -12,6 +12,9 @@ import {
 } from '@canopy/protocol/canopy-core/core';
 import { CanopyOperationError } from '@canopy/core-runtime';
 import { getChatStateService } from '../services/chat-state-service';
+
+/** This file's one chat state handle (the core chat boundary). */
+const chatStateService = getChatStateService;
 import {
   IPC_CHANNELS,
   type CreateTrackedPlanRequest,
@@ -56,8 +59,12 @@ import { validateId } from '../lib/validation';
 import { isCoworkWorkspace } from '../lib/workspace-registry';
 import { sendToWindow } from '../lib/window-send';
 import { showOpenDialogForEvent } from '../lib/dialog-window';
+import { reportMainAppError } from '@canopy/desktop-instrumentation/electron/main';
 import { registerIpcHandler } from './register';
-import { remoteBridgeCommitGuard } from '../remote-control/host/bridge-window';
+import {
+  remoteBridgeCommitGuard,
+  remoteBridgeIsOneWindow,
+} from '../remote-control/host/bridge-window';
 import {
   assertPlanChangeAuthorized,
   type ChatPairingCheck,
@@ -115,6 +122,33 @@ export async function listTrackedPlansForIpc(
   });
 }
 
+/**
+ * A plan as a paired one-window controller's plan list reads it (CAN-7777,
+ * CAN-8945): the fields its plan card shows. Its revisions, runs, diagrams,
+ * comments and share state stay on this computer. Other Remote Control
+ * windows open plans from this list, so they still get them whole.
+ */
+function remotePlanCard(plan: TrackedPlanData): TrackedPlanData {
+  return {
+    id: plan.id,
+    projectId: plan.projectId,
+    worktreeId: plan.worktreeId,
+    source: plan.source,
+    title: plan.title,
+    content: plan.content,
+    reviewStatus: plan.reviewStatus,
+    createdAt: plan.createdAt,
+    updatedAt: plan.updatedAt,
+    latestRevisionNumber: plan.latestRevisionNumber,
+    approvedAt: plan.approvedAt,
+    dismissedAt: plan.dismissedAt,
+    hidden: plan.hidden,
+    proposalChatId: plan.proposalChatId,
+    revisions: [],
+    linkedExecutionIds: [],
+  };
+}
+
 export async function getTrackedPlanForIpc(
   dispatcher: PlanDispatcher,
   caller: CanopyCallerDescriptor,
@@ -136,9 +170,25 @@ export async function createTrackedPlanForIpc(
   dispatcher: PlanDispatcher,
   caller: CanopyCallerDescriptor,
   request: CreateTrackedPlanRequest,
+  /** Present for a remote controller's create. */
+  canCommit?: ChatPairingCheck,
 ): Promise<TrackedPlanData> {
   const scope = validateScope(request);
   assertWritableScope(scope.projectId);
+  // Another computer names a plan id only to create a chat's untracked plan
+  // under it. With a proposal request too, it could bind an id another chat
+  // still links to that request, which a remote link trusts (CAN-8727).
+  if (
+    canCommit &&
+    request.id !== undefined &&
+    request.proposalRequestId !== undefined
+  )
+    throw new CanopyOperationError({
+      kind: 'invalid_argument',
+      message:
+        'Another computer can create a plan for a proposal only under a new id.',
+      retry: { kind: 'never' },
+    });
   const params = planCreateParams(scope, request);
   return projected(async () => {
     const idempotencyKey = randomUUID();
@@ -198,7 +248,7 @@ async function assertRemoteApprovalDecided(
   validateId(request.chatId, 'chatId');
   // The chat's committed record only: getState would also recover the
   // worktree's runtime, writing to other chats on a refused approval.
-  const { tabs } = await getChatStateService().getCompatibilityTabs(scope, {
+  const { tabs } = await chatStateService().getCompatibilityTabs(scope, {
     chatIds: [request.chatId],
     pageOnly: true,
   });
@@ -362,9 +412,16 @@ export function registerPlansHandlers(
 ): void {
   registerIpcHandler<[TrackedPlanListRequest], TrackedPlanData[]>(
     IPC_CHANNELS.trackedPlansList,
-    async (event, request) =>
-      (await listTrackedPlansForIpc(dispatcher, resolveCaller(event), request))
-        .plans,
+    async (event, request) => {
+      const { plans } = await listTrackedPlansForIpc(
+        dispatcher,
+        resolveCaller(event),
+        request,
+      );
+      return remoteBridgeIsOneWindow(event.sender)
+        ? plans.map(remotePlanCard)
+        : plans;
+    },
   );
 
   registerIpcHandler<
@@ -383,7 +440,12 @@ export function registerPlansHandlers(
   registerIpcHandler<[CreateTrackedPlanRequest], TrackedPlanData>(
     IPC_CHANNELS.trackedPlansCreate,
     (event, request) =>
-      createTrackedPlanForIpc(dispatcher, resolveCaller(event), request),
+      createTrackedPlanForIpc(
+        dispatcher,
+        resolveCaller(event),
+        request,
+        remoteBridgeCommitGuard(event.sender),
+      ),
   );
 
   registerIpcHandler<[UpdateTrackedPlanRequest], TrackedPlanData | null>(
@@ -453,19 +515,79 @@ export function registerPlansHandlers(
   registerIpcHandler<[ImportTrackedPlanRequest], ImportTrackedPlanResponse>(
     IPC_CHANNELS.trackedPlansImport,
     async (event, request) => {
-      const response = await importTrackedPlanFromFile(
-        dispatcher,
-        resolveCaller(event),
-        request,
-        event,
-      );
-      if (response.plan) {
+      const { projectId, worktreeId, originChatId, alreadyTrackedPlanId } =
+        request;
+      if (originChatId !== undefined) {
+        validateId(originChatId, 'originChatId');
+        assertWritableScope(projectId);
+      }
+      // A paired controller's write commits only while it is still paired.
+      const canCommit = remoteBridgeCommitGuard(event.sender);
+      const response =
+        alreadyTrackedPlanId === undefined
+          ? await importTrackedPlanFromFile(
+              dispatcher,
+              resolveCaller(event),
+              request,
+              event,
+            )
+          : {
+              plan: await getTrackedPlanForIpc(
+                dispatcher,
+                resolveCaller(event),
+                {
+                  projectId,
+                  worktreeId,
+                  planId: alreadyTrackedPlanId,
+                },
+              ),
+              trackedPlanFilePath: resolveTrackedPlansFilePath(
+                projectId,
+                worktreeId,
+              ),
+            };
+      // Only a new import is news, sent as it commits: an upsert that waited
+      // for the chat write, or an already-tracked lookup's, could land after
+      // another window deleted that plan.
+      if (response.plan && alreadyTrackedPlanId === undefined) {
         sendToWindow(getWindow(), IPC_CHANNELS.trackedPlansUpdated, {
           projectId: request.projectId,
           worktreeId: request.worktreeId,
           plan: response.plan,
         });
       }
+      // The host queues the import's instruction for the chat it came from,
+      // before answering, so no window writes it (CAN-9225).
+      // A read-only chat takes none, and a failed write still answers the
+      // committed plan.
+      const { plan } = response;
+      if (plan && originChatId !== undefined)
+        await chatStateService()
+          .updateCompatibilityTab(
+            { projectId, worktreeId },
+            originChatId,
+            (tab) =>
+              tab.readOnly === true || tab.kind === 'file'
+                ? null
+                : {
+                    ...tab,
+                    pendingSystemInstructions: [
+                      ...(tab.pendingSystemInstructions ?? []),
+                      {
+                        id: `plan-import-${plan.id}-${Date.now()}`,
+                        text: `The user imported the plan document at ${plan.sourceFilePath ?? plan.title} as a tracked plan. Reference this plan when continuing.`,
+                      },
+                    ],
+                  },
+            undefined,
+            {
+              metadataOnly: true,
+              beforePublish: () => assertPlanChangeAuthorized(canCommit),
+            },
+          )
+          .catch((error: unknown) => {
+            reportMainAppError(error);
+          });
       return response;
     },
   );

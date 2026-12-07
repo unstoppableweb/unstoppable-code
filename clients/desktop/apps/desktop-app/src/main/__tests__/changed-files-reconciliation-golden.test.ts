@@ -5,8 +5,27 @@ import type { useProjectsStore as ProjectsStoreHook } from '../../renderer/src/s
 jest.mock('@canopy/ui-shared/primitives/Skeleton', () => ({
   Skeleton: (): null => null,
 }));
-import { writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import {
+  chmodSync,
+  linkSync,
+  mkdirSync,
+  mkdtempSync,
+  realpathSync,
+  renameSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
+import { homedir, tmpdir } from 'node:os';
+import { execFileSync } from 'node:child_process';
+import type * as FsPromises from 'node:fs/promises';
+import type * as ReaderModule from '../lib/task-output-reader';
+import { isAbsolute, join, relative } from 'node:path';
+import { readErrorClassification } from '@canopy/protocol/app-errors/classification';
+import { qualifyId } from '@canopy/protocol/authority-qualified-id';
+import type { BackgroundProcess } from '@canopy/desktop-shared/types/activity-panel';
+import type * as LiveTasksModule from '../../renderer/src/stores/liveBackgroundTaskStore';
+import type * as PairedTeardownModule from '../../renderer/src/lib/paired-teardown';
 import {
   IPC_CHANNELS,
   type ActivityChangedFilesRequest,
@@ -20,6 +39,7 @@ import {
   type DiffGoldenFixture,
 } from './helpers/diff-golden-fixtures';
 import { registerActivityGoldenHandlers } from './helpers/activity-golden-registration';
+import * as windowSend from '../lib/window-send';
 import {
   requestChangedFilesRefresh,
   clearWorktreeActivity,
@@ -40,22 +60,40 @@ type ActivityStore = typeof ActivityStoreHook;
 type ProjectsStore = typeof ProjectsStoreHook;
 const mockHandlers = new Map<
   string,
-  (
-    event: unknown,
-    request: ActivityChangedFilesRequest,
-  ) => Promise<ActivityChangedFilesResponse>
+  (event: unknown, request: unknown) => Promise<unknown>
 >();
 jest.mock('../ipc/register', () => ({
   registerIpcHandler: (
     key: string,
-    handler: (
-      event: unknown,
-      request: ActivityChangedFilesRequest,
-    ) => Promise<ActivityChangedFilesResponse>,
+    handler: (event: unknown, request: unknown) => Promise<unknown>,
   ): void => {
     mockHandlers.set(key, handler);
   },
 }));
+
+// CAN-8572: a passthrough, so a test can change a run's file just before
+// its path resolves.
+let mockBeforeRealpath: ((path: unknown) => void) | undefined;
+let mockBeforeOpen: (() => Promise<void>) | undefined;
+jest.mock('node:fs/promises', () => {
+  const actual = jest.requireActual<typeof FsPromises>('node:fs/promises');
+  const realpath = (
+    ...args: Parameters<typeof actual.realpath>
+  ): ReturnType<typeof actual.realpath> => {
+    mockBeforeRealpath?.(args[0]);
+    return actual.realpath(...args);
+  };
+  // CAN-8752: a test can swap a file just before it opens.
+  const open = async (
+    ...args: Parameters<typeof actual.open>
+  ): ReturnType<typeof actual.open> => {
+    const before = mockBeforeOpen;
+    mockBeforeOpen = undefined;
+    await before?.();
+    return actual.open(...args);
+  };
+  return { ...actual, realpath, open };
+});
 
 let fixture: DiffGoldenFixture;
 let registration: ReturnType<typeof registerActivityGoldenHandlers>;
@@ -101,7 +139,10 @@ function holdFirstRead(failSecond = false): {
         throw new Error('Checkout unavailable during explicit refresh');
       const handler = mockHandlers.get(IPC_CHANNELS.activityChangedFiles);
       if (!handler) throw new Error('Changed-files handler was not registered');
-      const files = await handler({}, request);
+      const files = (await handler(
+        {},
+        request,
+      )) as ActivityChangedFilesResponse;
       if (index === 1) {
         sampled.resolve();
         await release.promise;
@@ -334,3 +375,1549 @@ it('a replacement lifecycle in the workspace list refuses an old sample', async 
     await old;
   }
 });
+
+// CAN-8572: a paired computer reads a chat's workflow run by ids alone, on
+// the activity handlers registered above, as the remote device.
+// A remote-control bridge sender, which the desktop resolves to a
+// `remote-device:<id>` principal with the desktop grants.
+const remoteEvent = { sender: { id: 9_001 }, remoteDeviceId: 'device-01' };
+
+describe('activity:read-chat-workflow-run (CAN-8572)', () => {
+  const CHAT = { projectId: 'proj-wf', worktreeId: 'wt-wf', chatId: 'chat-wf' };
+  let root: string;
+  /** A run's transcript dir, with its run state and journal when asked. */
+  function seedRun(
+    runId: string,
+    files: { state?: string; journal?: string } = {},
+  ): string {
+    const session = join(root, 'projects', 'demo', `session-${runId}`);
+    const dir = join(session, 'subagents', 'workflows', runId);
+    mkdirSync(dir, { recursive: true });
+    mkdirSync(join(session, 'workflows'), { recursive: true });
+    if (files.state !== undefined)
+      writeFileSync(join(session, 'workflows', `${runId}.json`), files.state);
+    if (files.journal !== undefined)
+      writeFileSync(join(dir, 'journal.jsonl'), files.journal);
+    return dir;
+  }
+  const state = (runId: string, workflowName: string): string =>
+    JSON.stringify({ runId, status: 'completed', workflowName });
+  const journal = `${JSON.stringify({ type: 'started', agentId: 'agent-1', label: 'Check' })}\n`;
+  /** A Workflow tool result's launch receipt. */
+  /**
+   * A tool call and its result carrying a launch receipt, as Claude records
+   * them: the call names the tool, the result names none.
+   */
+  const receiptBlocks = (
+    runId: string,
+    dir: string,
+    toolName = 'Workflow',
+  ): Array<Record<string, unknown>> => [
+    { type: 'tool_use', toolUseId: `tu-${runId}`, toolName, input: '{}' },
+    {
+      type: 'tool_result',
+      toolUseId: `tu-${runId}`,
+      toolName: '',
+      isError: false,
+      output: [
+        'Workflow launched in background.',
+        `Run ID: ${runId}`,
+        `Transcript dir: ${dir}`,
+        'Summary: Audit',
+      ].join('\n'),
+    },
+  ];
+  /** Each chat's transcript, as the transcript query serves it. */
+  let chats: Map<string, unknown[]>;
+  let pageCallers: unknown[];
+  const readChatRun = async (
+    request: unknown,
+    event: unknown,
+  ): Promise<{ result: unknown }> => {
+    const handler = mockHandlers.get(IPC_CHANNELS.activityReadChatWorkflowRun);
+    if (!handler)
+      throw new Error('The chat workflow run read was not registered');
+    return { result: await handler(event, request) };
+  };
+
+  let previousClaudeRoot: string | undefined;
+  beforeEach(() => {
+    // The Claude root is the fixture, so this computer's own path policy
+    // admits its runs wherever tmp is. (HOME wouldn't do: os.homedir() reads
+    // the real environment, not this test's copy of process.env.)
+    previousClaudeRoot = process.env.CLAUDE_CONFIG_DIR;
+    process.env.CLAUDE_CONFIG_DIR = fixture.dir;
+    root = join(fixture.dir, `claude-${Math.random().toString(36).slice(2)}`);
+    chats = new Map();
+    pageCallers = [];
+    const runtime = registration.runtime;
+    if (!runtime) throw new Error('Activity handlers were not registered');
+    jest
+      .spyOn(runtime, 'queryChatTranscriptPageForLegacyIpc')
+      .mockImplementation((params, options) => {
+        pageCallers.push(options.caller);
+        const messages = chats.get(params.scope.chatId) ?? [];
+        return Promise.resolve({
+          canonicalResult: {},
+          legacyResult: { messages, transcriptRevision: 1 },
+        } as never);
+      });
+  });
+  afterEach(() => {
+    jest.restoreAllMocks();
+    if (previousClaudeRoot === undefined) delete process.env.CLAUDE_CONFIG_DIR;
+    else process.env.CLAUDE_CONFIG_DIR = previousClaudeRoot;
+  });
+
+  /**
+   * Stands the block page query in for a row's paged blocks: each page
+   * serves `pages[n]`, with a cursor while more remain, and page `failAt`
+   * fails.
+   */
+  let querySpy: jest.SpyInstance | undefined;
+  const pageBlocks = (
+    pages: unknown[][],
+    failAt?: number,
+  ): { callers: unknown[] } => {
+    const callers: unknown[] = [];
+    const runtime = registration.runtime;
+    // Only the query is stood in again: the chats' pages stay as they are.
+    querySpy?.mockRestore();
+    const query = runtime.query.bind(runtime);
+    querySpy = jest.spyOn(runtime, 'query').mockImplementation(((
+      operation: string,
+      params: { cursor?: string },
+      options: { caller: unknown },
+    ) => {
+      if (operation !== 'core.chat.transcript.blocks.page')
+        return query(operation as never, params as never, options as never);
+      callers.push(options.caller);
+      const index = Number(params.cursor ?? '0');
+      if (index === failAt)
+        return Promise.reject(new Error('Block page unavailable'));
+      return Promise.resolve({
+        messageId: 'm-paged',
+        firstBlockOrdinal: 0,
+        blocks: pages[index] ?? [],
+        blockCount: pages.flat().length,
+        transcriptRevision: 1,
+        ...(index + 1 < pages.length
+          ? { nextBlockOrdinal: 1, cursor: String(index + 1) }
+          : {}),
+      });
+    }) as never);
+    return { callers };
+  };
+  /** A chat whose one row keeps its blocks in block pages. */
+  const chatWithPagedRow = (chatId: string): void => {
+    chats.set(chatId, [
+      {
+        id: 'm-paged',
+        role: 'assistant',
+        timestamp: 1,
+        blocks: [],
+        blocksRef: { version: 1, manifest: {}, blockCount: 2 },
+      },
+    ]);
+  };
+
+  const chatWith = (chatId: string, blocks: unknown[]): void => {
+    chats.set(chatId, [
+      { id: `m-${chatId}`, role: 'assistant', timestamp: 1, blocks },
+    ]);
+  };
+
+  it("reads the run its own chat's launch receipt names, as the caller", async () => {
+    const dir = seedRun('wf_own', { state: state('wf_own', 'Deploy check') });
+    chatWith(CHAT.chatId, receiptBlocks('wf_own', dir));
+    await expect(
+      readChatRun({ ...CHAT, runId: 'wf_own' }, remoteEvent),
+    ).resolves.toMatchObject({
+      result: { runId: 'wf_own', workflowName: 'Deploy check' },
+    });
+    // The receipt was read as the remote device, so only a chat it may read.
+    expect(pageCallers).toContainEqual(
+      expect.objectContaining({ principalId: 'remote-device:device-01' }),
+    );
+  });
+
+  it("refuses another chat's run, a run with no receipt here, and a receipt that isn't a Workflow result, though each run's files are readable", async () => {
+    const otherDir = seedRun('wf_other-chat', {
+      state: state('wf_other-chat', 'Other chat'),
+    });
+    chatWith('chat-other', receiptBlocks('wf_other-chat', otherDir));
+    const loneDir = seedRun('wf_no-receipt', {
+      state: state('wf_no-receipt', 'No receipt'),
+    });
+    const bashDir = seedRun('wf_bash', {
+      state: state('wf_bash', 'From Bash'),
+    });
+    chatWith(CHAT.chatId, receiptBlocks('wf_bash', bashDir, 'Bash'));
+    for (const runId of ['wf_other-chat', 'wf_no-receipt', 'wf_bash'])
+      expect(await readChatRun({ ...CHAT, runId }, remoteEvent)).toEqual({
+        result: null,
+      });
+    // The same runs read through their own chats' receipts, so the refusals
+    // above are the guard's, not missing files.
+    expect(
+      await readChatRun(
+        { ...CHAT, chatId: 'chat-other', runId: 'wf_other-chat' },
+        remoteEvent,
+      ),
+    ).toMatchObject({ result: { workflowName: 'Other chat' } });
+    chatWith(CHAT.chatId, receiptBlocks('wf_no-receipt', loneDir));
+    expect(
+      await readChatRun({ ...CHAT, runId: 'wf_no-receipt' }, remoteEvent),
+    ).toMatchObject({ result: { workflowName: 'No receipt' } });
+  });
+
+  it('reads only the run its receipt names: a run beside it in the same session answers null (CAN-9286)', async () => {
+    const launched = seedRun('wf_launched', {
+      state: state('wf_launched', 'Launched here'),
+    });
+    // Another run's state in the same session, which no receipt here names.
+    writeFileSync(
+      join(launched, '..', '..', '..', 'workflows', 'wf_beside.json'),
+      state('wf_beside', 'Not this chat'),
+    );
+    chatWith(CHAT.chatId, receiptBlocks('wf_launched', launched));
+    expect(
+      await readChatRun({ ...CHAT, runId: 'wf_beside' }, remoteEvent),
+    ).toEqual({ result: null });
+    expect(
+      await readChatRun({ ...CHAT, runId: 'wf_launched' }, remoteEvent),
+    ).toMatchObject({ result: { workflowName: 'Launched here' } });
+  });
+
+  it("never follows a link out of the run: its run state, its journal or an agent's meta", async () => {
+    const leaked = seedRun('wf_leaked', {
+      state: state('wf_leaked', 'Leaked run'),
+      journal,
+    });
+    writeFileSync(
+      join(leaked, 'agent-agent-1.meta.json'),
+      JSON.stringify({ agentType: 'Leaked agent' }),
+    );
+    const leakedState = join(
+      leaked,
+      '..',
+      '..',
+      '..',
+      'workflows',
+      'wf_leaked.json',
+    );
+    // A run whose run state links to another run's.
+    const stateLink = seedRun('wf_state-link');
+    symlinkSync(
+      leakedState,
+      join(stateLink, '..', '..', '..', 'workflows', 'wf_state-link.json'),
+    );
+    // A run whose journal links to another run's.
+    const journalLink = seedRun('wf_journal-link');
+    symlinkSync(
+      join(leaked, 'journal.jsonl'),
+      join(journalLink, 'journal.jsonl'),
+    );
+    // A run whose session's run-state dir is itself a link to a dir holding
+    // a run state of its name.
+    const stateDirLink = seedRun('wf_state-dir-link');
+    const elsewhere = join(root, 'elsewhere-states');
+    mkdirSync(elsewhere, { recursive: true });
+    writeFileSync(
+      join(elsewhere, 'wf_state-dir-link.json'),
+      state('wf_state-dir-link', 'Leaked run'),
+    );
+    const linkedStates = join(stateDirLink, '..', '..', '..', 'workflows');
+    rmSync(linkedStates, { recursive: true });
+    symlinkSync(elsewhere, linkedStates);
+    // A run whose journal is a hard link to another run's.
+    const hardLink = seedRun('wf_hard-link');
+    linkSync(join(leaked, 'journal.jsonl'), join(hardLink, 'journal.jsonl'));
+    // A run whose run state links to another run's state beside it, in its
+    // own session's run-state dir, so the link resolves inside that dir.
+    const siblingLink = seedRun('wf_sibling-link');
+    const siblingStates = join(siblingLink, '..', '..', '..', 'workflows');
+    writeFileSync(
+      join(siblingStates, 'wf_sibling.json'),
+      state('wf_sibling', 'Leaked run'),
+    );
+    symlinkSync(
+      join(siblingStates, 'wf_sibling.json'),
+      join(siblingStates, 'wf_sibling-link.json'),
+    );
+    // A live run whose agent's meta links out of the run.
+    const metaLink = seedRun('wf_meta-link', { journal });
+    symlinkSync(
+      join(leaked, 'agent-agent-1.meta.json'),
+      join(metaLink, 'agent-agent-1.meta.json'),
+    );
+    chatWith(CHAT.chatId, [
+      ...receiptBlocks('wf_state-link', stateLink),
+      ...receiptBlocks('wf_journal-link', journalLink),
+      ...receiptBlocks('wf_meta-link', metaLink),
+      ...receiptBlocks('wf_state-dir-link', stateDirLink),
+      ...receiptBlocks('wf_hard-link', hardLink),
+      ...receiptBlocks('wf_sibling-link', siblingLink),
+    ]);
+    expect(
+      await readChatRun({ ...CHAT, runId: 'wf_state-link' }, remoteEvent),
+    ).toEqual({ result: null });
+    expect(
+      await readChatRun({ ...CHAT, runId: 'wf_journal-link' }, remoteEvent),
+    ).toEqual({ result: null });
+    for (const runId of [
+      'wf_state-dir-link',
+      'wf_hard-link',
+      'wf_sibling-link',
+    ])
+      expect(await readChatRun({ ...CHAT, runId }, remoteEvent)).toEqual({
+        result: null,
+      });
+    const live = await readChatRun(
+      { ...CHAT, runId: 'wf_meta-link' },
+      remoteEvent,
+    );
+    expect(live).toMatchObject({ result: { runId: 'wf_meta-link' } });
+    expect(JSON.stringify(live)).not.toContain('Leaked agent');
+  });
+
+  it('refuses a request that names a path or a run id that is not a run', async () => {
+    const dir = seedRun('wf_own', { state: state('wf_own', 'Deploy check') });
+    chatWith(CHAT.chatId, receiptBlocks('wf_own', dir));
+    expect(
+      await readChatRun({ ...CHAT, runId: 'task-1' }, remoteEvent),
+    ).toEqual({ result: null });
+    expect(await readChatRun({ ...CHAT, runId: dir }, remoteEvent)).toEqual({
+      result: null,
+    });
+    // Refused by its shape, before any chat is read.
+    expect(pageCallers).toEqual([]);
+  });
+
+  it('reads a receipt from a row whose blocks are paged, as the caller, and finds none when a page fails or the row runs past the cap', async () => {
+    const dir = seedRun('wf_paged', { state: state('wf_paged', 'Paged run') });
+    chatWithPagedRow(CHAT.chatId);
+    const [call, result] = receiptBlocks('wf_paged', dir);
+    const read = pageBlocks([[call], [result]]);
+    expect(
+      await readChatRun({ ...CHAT, runId: 'wf_paged' }, remoteEvent),
+    ).toMatchObject({ result: { workflowName: 'Paged run' } });
+    expect(read.callers).toContainEqual(
+      expect.objectContaining({ principalId: 'remote-device:device-01' }),
+    );
+    // A later page that fails: no receipt, though an earlier page held it.
+    const failing = pageBlocks([[call, result], []], 1);
+    expect(
+      await readChatRun({ ...CHAT, runId: 'wf_paged' }, remoteEvent),
+    ).toEqual({ result: null });
+    expect(failing.callers).toHaveLength(2);
+    // A row past the cap: no receipt, though its first page holds it.
+    const long = pageBlocks([
+      [call, result],
+      ...Array.from({ length: 20 }, () => []),
+    ]);
+    expect(
+      await readChatRun({ ...CHAT, runId: 'wf_paged' }, remoteEvent),
+    ).toEqual({ result: null });
+    expect(long.callers).toHaveLength(8);
+  });
+
+  it('skips a paged row that fails or runs past the cap, and still finds the receipt beside it', async () => {
+    const dir = seedRun('wf_beside', {
+      state: state('wf_beside', 'Beside run'),
+    });
+    chats.set(CHAT.chatId, [
+      {
+        id: 'm-paged',
+        role: 'assistant',
+        timestamp: 1,
+        blocks: [],
+        blocksRef: { version: 1, manifest: {}, blockCount: 1 },
+      },
+      {
+        id: 'm-receipt',
+        role: 'assistant',
+        timestamp: 2,
+        blocks: receiptBlocks('wf_beside', dir),
+      },
+    ]);
+    const failing = pageBlocks([[]], 0);
+    expect(
+      await readChatRun({ ...CHAT, runId: 'wf_beside' }, remoteEvent),
+    ).toMatchObject({ result: { workflowName: 'Beside run' } });
+    expect(failing.callers).toHaveLength(1);
+    const long = pageBlocks(Array.from({ length: 20 }, () => []));
+    expect(
+      await readChatRun({ ...CHAT, runId: 'wf_beside' }, remoteEvent),
+    ).toMatchObject({ result: { workflowName: 'Beside run' } });
+    expect(long.callers).toHaveLength(8);
+  });
+
+  it('reads each row once, a page at a time, and stops at the page cap when no receipt names the run', async () => {
+    let blockReads = 0;
+    const row = (index: number): Record<string, unknown> => {
+      const message: Record<string, unknown> = {
+        id: `m-${index}`,
+        role: 'assistant',
+        timestamp: index,
+      };
+      Object.defineProperty(message, 'blocks', {
+        enumerable: true,
+        get: (): unknown[] => {
+          blockReads += 1;
+          return [{ type: 'text', text: `row ${index}` }];
+        },
+      });
+      return message;
+    };
+    const pagesRead: number[] = [];
+    jest
+      .spyOn(registration.runtime, 'queryChatTranscriptPageForLegacyIpc')
+      .mockImplementation((params) => {
+        const index = Number(params.before ?? '0');
+        pagesRead.push(index);
+        return Promise.resolve({
+          canonicalResult: {},
+          legacyResult: {
+            messages: Array.from({ length: 5 }, (_, n) => row(index * 5 + n)),
+            transcriptRevision: 1,
+            before: String(index + 1),
+          },
+        } as never);
+      });
+    expect(
+      await readChatRun({ ...CHAT, runId: 'wf_missing' }, remoteEvent),
+    ).toEqual({ result: null });
+    // 20 pages of 5 rows, each row's blocks read once: no page is kept and
+    // read again.
+    expect(pagesRead).toHaveLength(20);
+    expect(blockReads).toBe(100);
+  });
+
+  it('refuses a run state swapped for a link to its sibling just before its path resolves', async () => {
+    const swapped = seedRun('wf_swapped', {
+      state: state('wf_swapped', 'Own run'),
+    });
+    const states = join(swapped, '..', '..', '..', 'workflows');
+    writeFileSync(
+      join(states, 'wf_sibling.json'),
+      state('wf_sibling', 'Leaked run'),
+    );
+    chatWith(CHAT.chatId, receiptBlocks('wf_swapped', swapped));
+    const target = join(states, 'wf_swapped.json');
+    mockBeforeRealpath = (path): void => {
+      if (path !== target) return;
+      mockBeforeRealpath = undefined;
+      rmSync(target);
+      symlinkSync(join(states, 'wf_sibling.json'), target);
+    };
+    try {
+      const outcome = await readChatRun(
+        { ...CHAT, runId: 'wf_swapped' },
+        remoteEvent,
+      );
+      expect(JSON.stringify(outcome)).not.toContain('Leaked run');
+    } finally {
+      mockBeforeRealpath = undefined;
+    }
+  });
+
+  // CAN-9219: an agent's transcript, by its chat's ids or by path.
+  const agentLines = [
+    JSON.stringify({ type: 'user', message: { content: 'Check the build' } }),
+    JSON.stringify({ type: 'assistant', message: { content: 'Done' } }),
+  ];
+  /** A run with one agent's transcript, named in `chatId`'s receipt. */
+  const seedAgentRun = (runId: string, chatId = CHAT.chatId): string => {
+    const dir = seedRun(runId);
+    writeFileSync(join(dir, 'agent-a1.jsonl'), `${agentLines.join('\n')}\n`);
+    chatWith(chatId, receiptBlocks(runId, dir));
+    return dir;
+  };
+  const readChatAgent = async (
+    request: unknown,
+    event: unknown,
+  ): Promise<unknown> => {
+    const handler = mockHandlers.get(
+      IPC_CHANNELS.activityReadChatWorkflowAgentTranscript,
+    );
+    if (!handler)
+      throw new Error("The chat workflow agent's read was not registered");
+    return handler(event, request);
+  };
+  const readAgentByPath = async (
+    request: unknown,
+    event: unknown,
+  ): Promise<unknown> => {
+    const handler = mockHandlers.get(
+      IPC_CHANNELS.activityReadWorkflowAgentTranscript,
+    );
+    if (!handler) throw new Error("The agent's path read was not registered");
+    return handler(event, request);
+  };
+  const localEvent = { sender: { id: 1 } };
+
+  it("reads an agent's transcript inside its own chat's run, by ids alone (CAN-9219)", async () => {
+    seedAgentRun('wf_agent');
+    await expect(
+      readChatAgent({ ...CHAT, runId: 'wf_agent', agentId: 'a1' }, remoteEvent),
+    ).resolves.toMatchObject({ lines: agentLines });
+    expect(pageCallers).toContainEqual(
+      expect.objectContaining({ principalId: 'remote-device:device-01' }),
+    );
+    // Another chat's run, an unsafe agent id and a missing agent read none.
+    seedAgentRun('wf_elsewhere', 'chat-other');
+    for (const request of [
+      { ...CHAT, runId: 'wf_elsewhere', agentId: 'a1' },
+      { ...CHAT, runId: 'wf_agent', agentId: '../a1' },
+      { ...CHAT, runId: 'wf_agent', agentId: 'a/1' },
+      { ...CHAT, runId: 'wf_agent', agentId: 'missing' },
+    ])
+      await expect(readChatAgent(request, remoteEvent)).resolves.toEqual({
+        lines: [],
+      });
+    // That other run reads through its own chat, so the refusal is the guard's.
+    await expect(
+      readChatAgent(
+        { ...CHAT, chatId: 'chat-other', runId: 'wf_elsewhere', agentId: 'a1' },
+        remoteEvent,
+      ),
+    ).resolves.toMatchObject({ lines: agentLines });
+  });
+
+  it("never follows an agent's transcript out of its run (CAN-9219)", async () => {
+    const dir = seedAgentRun('wf_linked');
+    const outside = join(root, 'outside.jsonl');
+    writeFileSync(outside, `${JSON.stringify({ leaked: 'Leaked agent' })}\n`);
+    symlinkSync(outside, join(dir, 'agent-out.jsonl'));
+    const outcome = await readChatAgent(
+      { ...CHAT, runId: 'wf_linked', agentId: 'out' },
+      remoteEvent,
+    );
+    expect(outcome).toEqual({ lines: [] });
+  });
+
+  it("holds another computer's path-based agent read to a run's own dir, and leaves this computer's as it was (CAN-9219)", async () => {
+    const dir = seedAgentRun('wf_path');
+    // A workflows path that isn't a run's dir, with an agent file in it.
+    const notRun = join(dir, '..');
+    writeFileSync(join(notRun, 'agent-a1.jsonl'), `${agentLines[0]}\n`);
+    // A run-shaped name that resolves to another run.
+    const alias = join(root, 'alias', 'subagents', 'workflows', 'wf_alias');
+    mkdirSync(join(alias, '..'), { recursive: true });
+    symlinkSync(dir, alias);
+    for (const transcriptDir of [notRun, alias])
+      await expect(
+        readAgentByPath({ transcriptDir, agentId: 'a1' }, remoteEvent),
+      ).resolves.toEqual({ lines: [] });
+    // The run's own dir reads for another computer.
+    await expect(
+      readAgentByPath({ transcriptDir: dir, agentId: 'a1' }, remoteEvent),
+    ).resolves.toMatchObject({ lines: agentLines });
+    // This computer keeps its path policy: the same non-run dir still reads.
+    await expect(
+      readAgentByPath({ transcriptDir: notRun, agentId: 'a1' }, localEvent),
+    ).resolves.toMatchObject({ lines: [agentLines[0]] });
+  });
+
+  (process.platform === 'win32' ? it.skip : it)(
+    'reads an agent whose transcript is a FIFO without waiting on it, by path or by ids (CAN-9219)',
+    async () => {
+      const dir = seedAgentRun('wf_agent-fifo');
+      execFileSync('mkfifo', [join(dir, 'agent-pipe.jsonl')]);
+      await expect(
+        readAgentByPath({ transcriptDir: dir, agentId: 'pipe' }, localEvent),
+      ).resolves.toEqual({ lines: [], truncated: false });
+      await expect(
+        readChatAgent(
+          { ...CHAT, runId: 'wf_agent-fifo', agentId: 'pipe' },
+          remoteEvent,
+        ),
+      ).resolves.toEqual({ lines: [] });
+    },
+  );
+
+  (process.platform === 'win32' ? it.skip : it)(
+    'reads a run whose journal is a FIFO without waiting on it',
+    async () => {
+      const fifo = seedRun('wf_fifo');
+      execFileSync('mkfifo', [join(fifo, 'journal.jsonl')]);
+      chatWith(CHAT.chatId, receiptBlocks('wf_fifo', fifo));
+      expect(
+        await readChatRun({ ...CHAT, runId: 'wf_fifo' }, remoteEvent),
+      ).toEqual({ result: null });
+    },
+  );
+});
+
+// CAN-8978: a paired computer's transcripts name their tool uses' ids, and
+// the Activity store keys its tool uses by them, so an id such as __proto__
+// or constructor must stay an ordinary key.
+describe("takes a transcript's tool-use ids, such as __proto__ or constructor, as plain ids (CAN-8978)", () => {
+  const CHAT = 'device-01:chat-1';
+  let store: ActivityStore;
+  let previous: ReturnType<ActivityStore['getState']>;
+  beforeEach(async () => {
+    ({ useActivityStore: store } = await loadStores());
+    previous = store.getState();
+    store.setState({ bgProcesses: {}, toolUses: {} });
+  });
+  afterEach(() => {
+    store.setState({
+      bgProcesses: previous.bgProcesses,
+      toolUses: previous.toolUses,
+    });
+  });
+  /** The worktree's tool-use record, which must stay a plain record. */
+  const record = (): object => {
+    const toolUses = store.getState().toolUses[key] ?? {};
+    expect(Object.getPrototypeOf(toolUses)).toBe(Object.prototype);
+    expect(Object.keys(toolUses)).toEqual(['__proto__']);
+    return toolUses;
+  };
+
+  it('from its streamed blocks', () => {
+    const activity = store.getState();
+    activity.handleToolUseBlock(
+      SINGLE_WS,
+      WORKTREE,
+      CHAT,
+      '__proto__',
+      'Bash',
+      {
+        command: 'sleep 600',
+        run_in_background: true,
+      },
+    );
+    activity.handleSdkSystemEvent(SINGLE_WS, WORKTREE, CHAT, {
+      type: 'system',
+      subtype: 'task_started',
+      task_id: 'task-p',
+      tool_use_id: '__proto__',
+    });
+    // A result for a tool use it never named is ignored.
+    expect(() =>
+      activity.handleToolResultBlock(
+        SINGLE_WS,
+        WORKTREE,
+        CHAT,
+        'constructor',
+        'done',
+        false,
+      ),
+    ).not.toThrow();
+    expect(
+      Object.getOwnPropertyDescriptor(record(), '__proto__')?.value,
+    ).toMatchObject({ toolName: 'Bash', taskId: 'task-p' });
+    expect(
+      (store.getState().bgProcesses[key] ?? []).map((row) => [
+        row.toolUseId,
+        row.taskId,
+        row.status,
+      ]),
+    ).toEqual([['__proto__', 'task-p', 'running']]);
+  });
+
+  it('from its transcripts as they load again', () => {
+    const load = (started: boolean): void =>
+      store.getState().reconstructFromMessages(SINGLE_WS, WORKTREE, [
+        {
+          id: CHAT,
+          messages: [
+            {
+              timestamp: 1_700_000_000_000,
+              blocks: [
+                {
+                  type: 'tool_use',
+                  toolUseId: '__proto__',
+                  toolName: 'Bash',
+                  input: JSON.stringify({
+                    command: 'sleep 600',
+                    run_in_background: true,
+                  }),
+                },
+                ...(started
+                  ? [
+                      {
+                        type: 'system',
+                        subtype: 'task_started',
+                        task_id: 'task-p',
+                        tool_use_id: '__proto__',
+                      },
+                    ]
+                  : []),
+              ],
+            },
+          ],
+        },
+      ]);
+    load(true);
+    // Loaded again without the task's start, its task id carries over.
+    load(false);
+    expect(
+      Object.getOwnPropertyDescriptor(record(), '__proto__')?.value,
+    ).toMatchObject({ toolName: 'Bash', taskId: 'task-p' });
+  });
+});
+// CAN-9017: the Claude CLI writes background output under CLAUDE_CODE_TMPDIR
+// when a person sets it, so Activity reads it from there too: only from the
+// CLI's own claude-<uid> subfolder of the real folder.
+(process.platform === 'win32' ? describe.skip : describe)(
+  "reads background output from Claude's configured temp folder (CAN-9017)",
+  () => {
+    const original = process.env.CLAUDE_CODE_TMPDIR;
+    let base: string;
+    let configured: string;
+    let output: string;
+    const readOutput = (outputFile: string): Promise<unknown> => {
+      const handler = mockHandlers.get(IPC_CHANNELS.activityReadFullOutput);
+      if (!handler) throw new Error('Full-output handler was not registered');
+      return handler({}, { outputFile });
+    };
+    /** The refusal's code, or 'read' when the handler answered. */
+    const outcome = (outputFile: string): Promise<unknown> =>
+      readOutput(outputFile).then(
+        () => 'read',
+        (error: unknown) => readErrorClassification(error)?.code,
+      );
+    beforeEach(() => {
+      // Outside every temp folder Activity already reads from, so only the
+      // configured folder can allow it.
+      const temps = [tmpdir(), '/tmp', '/private/tmp'].map((root) => {
+        try {
+          return realpathSync(root);
+        } catch {
+          return root;
+        }
+      });
+      const outside = [homedir(), process.cwd()]
+        .map((root) => realpathSync(root))
+        .find((root) =>
+          temps.every((temp) => {
+            const rel = relative(temp, root);
+            return rel.startsWith('..') || isAbsolute(rel);
+          }),
+        );
+      if (!outside) throw new Error('No folder outside the temp folders');
+      base = mkdtempSync(join(outside, '.can9017-'));
+      mkdirSync(join(base, 'real'));
+      // Named through a link, as a person may set it: compared on its real path.
+      symlinkSync(join(base, 'real'), join(base, 'named'));
+      configured = join(base, 'named');
+      const tasks = join(
+        base,
+        'real',
+        `claude-${process.getuid?.() ?? 0}`,
+        'project',
+        'tasks',
+      );
+      mkdirSync(tasks, { recursive: true });
+      output = join(tasks, 'task-1.output');
+      writeFileSync(output, 'line one\nline two\n');
+    });
+    afterEach(() => {
+      if (original === undefined) delete process.env.CLAUDE_CODE_TMPDIR;
+      else process.env.CLAUDE_CODE_TMPDIR = original;
+      rmSync(base, { recursive: true, force: true });
+    });
+
+    it("reads a task's output under the CLI's own subfolder of the folder it names", async () => {
+      process.env.CLAUDE_CODE_TMPDIR = configured;
+      expect(await readOutput(output)).toMatchObject({
+        lines: ['line one', 'line two'],
+      });
+    });
+
+    it('refuses a link out of that subfolder, one that leads nowhere, and a file beside it', async () => {
+      process.env.CLAUDE_CODE_TMPDIR = configured;
+      const secret = join(base, 'secret.txt');
+      writeFileSync(secret, 'secret\n');
+      const tasks = join(output, '..');
+      symlinkSync(secret, join(tasks, 'linked.output'));
+      // A folder link: the file under it isn't written yet.
+      symlinkSync(base, join(tasks, 'escape'));
+      writeFileSync(join(base, 'real', 'beside.output'), 'beside\n');
+      // A link that leads nowhere yet: one that appears later is outside.
+      symlinkSync(join(base, 'later.txt'), join(tasks, 'dangling.output'));
+      for (const outputFile of [
+        join(tasks, 'linked.output'),
+        join(tasks, 'escape', 'later.output'),
+        join(tasks, 'dangling.output'),
+        join(base, 'real', 'beside.output'),
+      ])
+        expect(await outcome(outputFile)).toBe('input.not_accepted');
+    });
+
+    it('refuses a path that steps back out of a link, which the poller would open as written', async () => {
+      process.env.CLAUDE_CODE_TMPDIR = configured;
+      const tasks = join(output, '..');
+      // `linked/..` is `tasks` as written, but the link's parent on disk.
+      mkdirSync(join(base, 'real', 'deep', 'inner'), { recursive: true });
+      writeFileSync(join(base, 'real', 'deep', 'task-1.output'), 'outside\n');
+      symlinkSync(join(base, 'real', 'deep', 'inner'), join(tasks, 'linked'));
+      const stepped = join(tasks, 'linked') + '/../task-1.output';
+      const start = mockHandlers.get(IPC_CHANNELS.activityStartOutputPolling);
+      const stop = mockHandlers.get(IPC_CHANNELS.activityStopOutputPolling);
+      if (!start || !stop)
+        throw new Error('Polling handlers were not registered');
+      const ids = {
+        projectId: SINGLE_WS,
+        worktreeId: WORKTREE,
+        chatId: 'chat-9017',
+        taskId: 'task-9017',
+      };
+      try {
+        expect(
+          await Promise.resolve()
+            .then(() => start({}, { ...ids, outputFile: stepped }))
+            .then(
+              () => 'polling',
+              (error: unknown) => readErrorClassification(error)?.code,
+            ),
+        ).toBe('input.not_accepted');
+        expect(await outcome(stepped)).toBe('input.not_accepted');
+      } finally {
+        await stop({}, ids);
+      }
+    });
+
+    it('refuses a link whose target steps back through another link, as the system resolves it', async () => {
+      process.env.CLAUDE_CODE_TMPDIR = configured;
+      const tasks = join(output, '..');
+      // `inner/..` is `tasks` as text, but the inner link's parent on disk.
+      mkdirSync(join(base, 'real', 'deep', 'inner'), { recursive: true });
+      writeFileSync(join(base, 'real', 'deep', 'task-1.output'), 'outside\n');
+      symlinkSync(join(base, 'real', 'deep', 'inner'), join(tasks, 'inner'));
+      symlinkSync('inner/../task-1.output', join(tasks, 'chained.output'));
+      expect(await outcome(join(tasks, 'chained.output'))).toBe(
+        'input.not_accepted',
+      );
+    });
+
+    it("refuses a paired computer's window the folder", async () => {
+      process.env.CLAUDE_CODE_TMPDIR = configured;
+      const handler = mockHandlers.get(IPC_CHANNELS.activityReadFullOutput);
+      if (!handler) throw new Error('Full-output handler was not registered');
+      expect(
+        await handler(remoteEvent, { outputFile: output }).then(
+          () => 'read',
+          (error: unknown) => readErrorClassification(error)?.code,
+        ),
+      ).toBe('input.not_accepted');
+      // This computer's own window reads it.
+      expect(await outcome(output)).toBe('read');
+    });
+
+    it('reads nothing there when the folder is unset or relative', async () => {
+      delete process.env.CLAUDE_CODE_TMPDIR;
+      expect(await outcome(output)).toBe('input.not_accepted');
+      // Relative, though from here it names the same real folder.
+      process.env.CLAUDE_CODE_TMPDIR = relative(
+        process.cwd(),
+        join(base, 'real'),
+      );
+      expect(await outcome(output)).toBe('input.not_accepted');
+    });
+  },
+);
+
+// CAN-8927: a paired computer's task settles its Activity rows from that
+// computer's live tasks, as a local task's rows settle from this computer's,
+// through the paired live-task read the paired chat backend installs.
+describe("settles a paired task's Activity rows from that computer's live tasks (CAN-8927)", () => {
+  const MAC = 'Mb8kQz3Vh2xN0pRt5LwY7a';
+  const LINUX = 'Lx4_Tn9-Wd2Kc7Hs1Qe6Zb';
+  const qMac = (id: string): string =>
+    qualifyId({ kind: 'paired-computer', deviceId: MAC }, id);
+  const PAIRED_PROJECT = qMac('proj-1');
+  const PAIRED_WORKTREE = qMac('wt-1');
+  const PAIRED_KEY = `${PAIRED_PROJECT}/${PAIRED_WORKTREE}`;
+  type Read = LiveTasksModule.LiveBgTasksRead;
+  type ChatRead = Read['chats'][string];
+  let store: ActivityStore;
+  let liveTasks: typeof LiveTasksModule;
+  let teardown: typeof PairedTeardownModule;
+  /** What the paired computer answers its next read with. */
+  let reply: () => Promise<Read>;
+  let previous: ReturnType<ActivityStore['getState']>;
+  beforeAll(async () => {
+    ({ useActivityStore: store } = await loadStores());
+    liveTasks =
+      await import('../../renderer/src/stores/liveBackgroundTaskStore');
+    teardown = await import('../../renderer/src/lib/paired-teardown');
+  });
+  beforeEach(() => {
+    previous = store.getState();
+    liveTasks.setPairedLiveTaskSource(() => reply());
+  });
+  afterEach(() => {
+    liveTasks.setPairedLiveTaskSource(null);
+    store.setState({
+      bgProcesses: previous.bgProcesses,
+      toolUses: previous.toolUses,
+    });
+  });
+  const liveChat = (...taskIds: string[]): ChatRead => ({
+    sessionActive: true,
+    liveTasks: taskIds.map((taskId) => ({
+      taskId,
+      taskType: 'local_agent',
+      status: 'running',
+    })),
+  });
+  const answer = (chats: Record<string, ChatRead>): void => {
+    reply = (): Promise<Read> =>
+      Promise.resolve({
+        chats: Object.fromEntries(
+          Object.entries(chats).map(([chat, state]) => [qMac(chat), state]),
+        ),
+      });
+  };
+  const rowIn = (
+    chat: string,
+    id: string,
+    taskId: string,
+    status: BackgroundProcess['status'] = 'running',
+  ): BackgroundProcess => ({
+    id,
+    chatId: qMac(chat),
+    toolUseId: `tool-${id}`,
+    taskId,
+    toolName: 'Bash',
+    kind: 'bash',
+    description: `${taskId} there`,
+    status,
+    startedAt: 1_700_000_000_000,
+    updatedAt: 1_700_000_000_000,
+    outputLines: [],
+    canStop: false,
+  });
+  /** Each row as `chat/task: status`. */
+  const statuses = (at = PAIRED_KEY): Record<string, string> =>
+    Object.fromEntries(
+      (store.getState().bgProcesses[at] ?? []).map((row) => [
+        `${row.chatId.split(':').pop()}/${row.taskId}`,
+        row.status,
+      ]),
+    );
+  const settle = (): Promise<void> =>
+    store
+      .getState()
+      .resolveBackgroundProcesses(PAIRED_PROJECT, PAIRED_WORKTREE, [
+        qMac('chat-1'),
+      ]);
+  const seed = (rows: BackgroundProcess[]): void =>
+    store.setState({
+      bgProcesses: { ...store.getState().bgProcesses, [PAIRED_KEY]: rows },
+    });
+
+  it('settles every chat from one read: adopts what runs there, stops what ended, and keeps a transcript ending', async () => {
+    answer({ 'chat-1': liveChat('task-1', 'task-5'), 'chat-3': liveChat() });
+    seed([
+      rowIn('chat-1', 'bg-1', 'task-1'),
+      rowIn('chat-1', 'bg-2', 'task-2'),
+      rowIn('chat-1', 'bg-6', 'task-6', 'completed'),
+      rowIn('chat-2', 'bg-3', 'task-3'),
+      rowIn('chat-3', 'bg-4', 'task-4'),
+    ]);
+    await settle();
+    expect(statuses()).toEqual({
+      'chat-1/task-1': 'running',
+      // Gone from its chat's live set there.
+      'chat-1/task-2': 'stopped',
+      // Its transcript's ending stands.
+      'chat-1/task-6': 'completed',
+      // Its chat's session ended there.
+      'chat-2/task-3': 'stopped',
+      'chat-3/task-4': 'stopped',
+      // Running there with no row: it gets one, and no Stop here.
+      'chat-1/task-5': 'running',
+    });
+    expect(
+      store
+        .getState()
+        .bgProcesses[PAIRED_KEY]?.find((row) => row.taskId === 'task-5'),
+    ).toMatchObject({ chatId: qMac('chat-1'), canStop: false });
+  });
+
+  it('leaves the rows a capped read could have missed, and settles them once a read is complete', async () => {
+    reply = (): Promise<Read> =>
+      Promise.resolve({
+        // Chat-1's own list was cut there, and other chats may be missing.
+        chats: { [qMac('chat-1')]: { ...liveChat('cap-0'), truncated: true } },
+        truncatedChats: true,
+      });
+    seed([
+      rowIn('chat-1', 'bg-2', 'task-2'),
+      rowIn('chat-2', 'bg-3', 'task-3'),
+    ]);
+    await settle();
+    expect(statuses()).toMatchObject({
+      'chat-1/task-2': 'running',
+      'chat-2/task-3': 'running',
+      'chat-1/cap-0': 'running',
+    });
+    answer({ 'chat-1': liveChat('cap-0') });
+    await settle();
+    expect(statuses()).toMatchObject({
+      'chat-1/task-2': 'stopped',
+      'chat-2/task-3': 'stopped',
+      'chat-1/cap-0': 'running',
+    });
+  });
+
+  it("writes nothing for a read that failed, keeps a transcript's later ending, and revives only a row a read stopped", async () => {
+    reply = (): Promise<Read> =>
+      Promise.reject(new Error('That computer went away.'));
+    seed([
+      rowIn('chat-1', 'bg-r', 'task-r'),
+      rowIn('chat-1', 'bg-x', 'task-x'),
+    ]);
+    await settle();
+    expect(statuses()).toEqual({
+      'chat-1/task-r': 'running',
+      'chat-1/task-x': 'running',
+    });
+    answer({ 'chat-1': liveChat() });
+    await settle();
+    expect(statuses()).toEqual({
+      'chat-1/task-r': 'stopped',
+      'chat-1/task-x': 'stopped',
+    });
+    // Its transcript then ends task-x on its own.
+    store
+      .getState()
+      .handleSdkSystemEvent(PAIRED_PROJECT, PAIRED_WORKTREE, qMac('chat-1'), {
+        type: 'system',
+        subtype: 'task_notification',
+        task_id: 'task-x',
+        status: 'completed',
+      });
+    // A read taken before that ending still lists both: only the row a read
+    // alone had stopped runs again.
+    answer({ 'chat-1': liveChat('task-r', 'task-x') });
+    await settle();
+    expect(statuses()).toEqual({
+      'chat-1/task-r': 'running',
+      'chat-1/task-x': 'completed',
+    });
+  });
+
+  it("drops a read a teardown overtook, and keeps one for a computer the teardown didn't drop", async () => {
+    let resolveRead: (read: Read) => void = () => undefined;
+    let asked = 0;
+    reply = (): Promise<Read> =>
+      new Promise<Read>((resolve) => {
+        asked += 1;
+        resolveRead = resolve;
+      });
+    /** Once that computer has been asked, before it answers: the read. */
+    const readOut = async (): Promise<{ pending: Promise<void> }> => {
+      const before = asked;
+      const pending = settle();
+      for (let turn = 0; turn < 100 && asked === before; turn += 1)
+        await new Promise((resolve) => setTimeout(resolve, 1));
+      expect(asked).toBe(before + 1);
+      // Wrapped, so awaiting this doesn't wait for the answer.
+      return { pending };
+    };
+    seed([rowIn('chat-1', 'bg-1', 'task-1')]);
+    // Another computer is unpaired while the read is out: it still applies.
+    let { pending } = await readOut();
+    teardown.clearPairedComputers({ deviceIds: new Set([LINUX]) });
+    resolveRead({ chats: { [qMac('chat-1')]: liveChat() } });
+    await pending;
+    expect(statuses()).toEqual({ 'chat-1/task-1': 'stopped' });
+    // This computer is unpaired while it's out: its rows leave, and the late
+    // reply doesn't bring them back.
+    seed([rowIn('chat-1', 'bg-1', 'task-1')]);
+    ({ pending } = await readOut());
+    teardown.clearPairedComputers({ deviceIds: new Set([MAC]) });
+    resolveRead({ chats: { [qMac('chat-1')]: liveChat('task-9') } });
+    await pending;
+    expect(store.getState().bgProcesses[PAIRED_KEY]).toBeUndefined();
+  });
+
+  it('settles a paired row as a local row settles from the same live tasks', async () => {
+    const LOCAL_CHAT = 'chat-local';
+    const localRow = (id: string, taskId: string): BackgroundProcess => ({
+      ...rowIn('chat-1', id, taskId),
+      chatId: LOCAL_CHAT,
+      canStop: true,
+    });
+    store.setState({
+      bgProcesses: {
+        ...store.getState().bgProcesses,
+        [key]: [localRow('bg-1', 'task-1'), localRow('bg-2', 'task-2')],
+      },
+    });
+    seed([
+      rowIn('chat-1', 'bg-1', 'task-1'),
+      rowIn('chat-1', 'bg-2', 'task-2'),
+    ]);
+    // This computer's own live tasks, read the way a local task's are.
+    const activity = (
+      globalThis as unknown as {
+        window: { api: { activity: Record<string, unknown> } };
+      }
+    ).window.api.activity;
+    activity.listLiveBgTasks = (): Promise<Read> =>
+      Promise.resolve({
+        chats: { [LOCAL_CHAT]: liveChat('task-1', 'task-3') },
+      });
+    try {
+      await store
+        .getState()
+        .resolveBackgroundProcesses(SINGLE_WS, WORKTREE, [LOCAL_CHAT]);
+    } finally {
+      delete activity.listLiveBgTasks;
+    }
+    answer({ 'chat-1': liveChat('task-1', 'task-3') });
+    await settle();
+    /** What a person sees of each row, by task. */
+    const shown = (at: string): Record<string, unknown> =>
+      Object.fromEntries(
+        (store.getState().bgProcesses[at] ?? []).map((row) => [
+          row.taskId ?? row.id,
+          { status: row.status, kind: row.kind, description: row.description },
+        ]),
+      );
+    expect(shown(PAIRED_KEY)).toEqual(shown(key));
+    expect(Object.keys(shown(key)).sort()).toEqual([
+      'task-1',
+      'task-2',
+      'task-3',
+    ]);
+    // Stop stays refused for a paired computer's rows.
+    expect(
+      (store.getState().bgProcesses[PAIRED_KEY] ?? []).every(
+        (row) => !row.canStop,
+      ),
+    ).toBe(true);
+  });
+
+  it('revives a row a read stopped after its launch receipt merged into it', async () => {
+    // A read creates task-z's row, and a later one stops it.
+    answer({ 'chat-1': liveChat('task-z') });
+    seed([]);
+    await settle();
+    answer({ 'chat-1': liveChat() });
+    await settle();
+    expect(statuses()).toEqual({ 'chat-1/task-z': 'stopped' });
+    // Its launch and receipt stream in, and merge into that row.
+    const activity = store.getState();
+    activity.handleToolUseBlock(
+      PAIRED_PROJECT,
+      PAIRED_WORKTREE,
+      qMac('chat-1'),
+      'tool-z',
+      'Bash',
+      { command: 'sleep 600', run_in_background: true },
+    );
+    activity.handleToolResultBlock(
+      PAIRED_PROJECT,
+      PAIRED_WORKTREE,
+      qMac('chat-1'),
+      'tool-z',
+      'Command running in background with ID: task-z. Output is being written to: /tmp/task-z.output',
+      false,
+    );
+    // That computer lists it again: it runs, as one row.
+    answer({ 'chat-1': liveChat('task-z') });
+    await settle();
+    expect(statuses()).toEqual({ 'chat-1/task-z': 'running' });
+  });
+
+  it('keeps a row a read created once its transcript backs it, past the cap on read-created rows (CAN-9401)', async () => {
+    // A read creates task-c's row, and its transcript's start backs it.
+    answer({ 'chat-1': liveChat('task-c') });
+    seed([]);
+    await settle();
+    store
+      .getState()
+      .handleSdkSystemEvent(PAIRED_PROJECT, PAIRED_WORKTREE, qMac('chat-1'), {
+        type: 'system',
+        subtype: 'task_started',
+        task_id: 'task-c',
+        tool_use_id: 'tool-c',
+      });
+    // 500 newer rows a read created and no longer lists fill the cap.
+    const later = Date.now() + 10_000_000;
+    seed([
+      ...(store.getState().bgProcesses[PAIRED_KEY] ?? []),
+      ...Array.from({ length: 500 }, (_, index) => ({
+        ...rowIn('chat-1', `bg-f${index}`, `task-f${index}`, 'stopped'),
+        createdByRead: true as const,
+        stoppedByRead: true as const,
+        updatedAt: later + index,
+      })),
+    ]);
+    // The task ends there: its row is now the oldest, but no longer one a
+    // read created, so the cap keeps it.
+    answer({ 'chat-1': liveChat() });
+    await settle();
+    expect(
+      store
+        .getState()
+        .bgProcesses[PAIRED_KEY]?.find((row) => row.taskId === 'task-c'),
+    ).toMatchObject({ status: 'stopped' });
+  });
+
+  it("keeps a row a read created once its provider's own completion backs it, past the cap (CAN-9401)", async () => {
+    answer({ 'chat-1': liveChat('task-d') });
+    seed([]);
+    await settle();
+    // Its transcript reports it done; the launch never loaded here.
+    store
+      .getState()
+      .handleSdkSystemEvent(PAIRED_PROJECT, PAIRED_WORKTREE, qMac('chat-1'), {
+        type: 'system',
+        subtype: 'task_notification',
+        task_id: 'task-d',
+        status: 'completed',
+        summary: 'done',
+      });
+    const later = Date.now() + 10_000_000;
+    seed([
+      ...(store.getState().bgProcesses[PAIRED_KEY] ?? []),
+      ...Array.from({ length: 500 }, (_, index) => ({
+        ...rowIn('chat-1', `bg-d${index}`, `task-d${index}`, 'stopped'),
+        createdByRead: true as const,
+        stoppedByRead: true as const,
+        updatedAt: later + index,
+      })),
+    ]);
+    answer({ 'chat-1': liveChat() });
+    await settle();
+    expect(
+      store
+        .getState()
+        .bgProcesses[PAIRED_KEY]?.find((row) => row.taskId === 'task-d'),
+    ).toMatchObject({ status: 'completed' });
+  });
+
+  it('still caps a row a read created that only a session-end stop touched (CAN-9401)', async () => {
+    answer({ 'chat-1': liveChat('task-y') });
+    seed([]);
+    await settle();
+    // The session ends there, and that computer writes the task's stop; it
+    // reaches this one as a paired chat event does.
+    const { qualifyChatEvent } =
+      await import('../../renderer/src/stores/chat/paired-computer/translate');
+    const stop = qualifyChatEvent(MAC, {
+      projectId: 'proj-1',
+      worktreeId: 'wt-1',
+      chatId: 'chat-1',
+      data: {
+        type: 'system',
+        subtype: 'task_notification',
+        task_id: 'task-y',
+        status: 'stopped',
+        summary: 'Session ended',
+        canopy_synthetic: true,
+      },
+    });
+    store
+      .getState()
+      .handleSdkSystemEvent(
+        stop.projectId,
+        stop.worktreeId,
+        stop.chatId,
+        stop.data as Record<string, unknown>,
+      );
+    const later = Date.now() + 10_000_000;
+    seed([
+      ...(store.getState().bgProcesses[PAIRED_KEY] ?? []),
+      ...Array.from({ length: 500 }, (_, index) => ({
+        ...rowIn('chat-1', `bg-y${index}`, `task-y${index}`, 'stopped'),
+        createdByRead: true as const,
+        stoppedByRead: true as const,
+        updatedAt: later + index,
+      })),
+    ]);
+    answer({ 'chat-1': liveChat() });
+    await settle();
+    // Still one a read alone knows: the oldest goes, and 500 stay.
+    expect(
+      (store.getState().bgProcesses[PAIRED_KEY] ?? []).filter(
+        (row) => row.createdByRead === true,
+      ),
+    ).toHaveLength(500);
+    expect(
+      store
+        .getState()
+        .bgProcesses[PAIRED_KEY]?.some((row) => row.taskId === 'task-y'),
+    ).toBe(false);
+  });
+
+  it('keeps a row a read created and its transcript started across a rebuild without its launch (CAN-9401)', async () => {
+    answer({ 'chat-1': liveChat('task-s') });
+    seed([]);
+    await settle();
+    store
+      .getState()
+      .handleSdkSystemEvent(PAIRED_PROJECT, PAIRED_WORKTREE, qMac('chat-1'), {
+        type: 'system',
+        subtype: 'task_started',
+        task_id: 'task-s',
+        tool_use_id: 'tool-s',
+      });
+    // The task ends there, then its chat's transcript is rebuilt before the
+    // launch blocks have loaded.
+    answer({ 'chat-1': liveChat() });
+    await settle();
+    store
+      .getState()
+      .reconstructFromMessages(PAIRED_PROJECT, PAIRED_WORKTREE, [
+        { id: qMac('chat-1'), messages: [] },
+      ]);
+    expect(statuses()).toMatchObject({ 'chat-1/task-s': 'stopped' });
+  });
+
+  it("ends only its own chat's row when two chats share a task id", async () => {
+    answer({ 'chat-1': liveChat(), 'chat-2': liveChat('task-1') });
+    seed([
+      rowIn('chat-1', 'bg-1', 'task-1'),
+      rowIn('chat-2', 'bg-2', 'task-1'),
+    ]);
+    await settle();
+    expect(statuses()).toEqual({
+      'chat-1/task-1': 'stopped',
+      'chat-2/task-1': 'running',
+    });
+  });
+});
+
+// CAN-9010: a request path can name any file under the temp folders, so
+// another computer's window reads no background output by path; this
+// computer's own windows read it as before.
+describe("refuses another computer's window background output by path (CAN-9010)", () => {
+  let base: string;
+  let output: string;
+  beforeEach(() => {
+    base = mkdtempSync(join(tmpdir(), 'can9010-'));
+    output = join(base, 'task-1.output');
+    writeFileSync(output, 'line one\nline two\n');
+  });
+  afterEach(() => rmSync(base, { recursive: true, force: true }));
+  const handler = (
+    channel: string,
+  ): ((event: unknown, request: unknown) => Promise<unknown>) => {
+    const registered = mockHandlers.get(channel);
+    if (!registered) throw new Error(`${channel} was not registered`);
+    return async (event, request) => registered(event, request);
+  };
+  /** The refusal's code, or 'done' when the handler answered. */
+  const outcome = (call: Promise<unknown>): Promise<unknown> =>
+    call.then(
+      () => 'done',
+      (error: unknown) => readErrorClassification(error)?.code,
+    );
+  const ids = {
+    projectId: SINGLE_WS,
+    worktreeId: WORKTREE,
+    chatId: 'chat-9010',
+    taskId: 'task-9010',
+  };
+
+  it('refuses a full read of a temp file, which this computer reads', async () => {
+    const read = handler(IPC_CHANNELS.activityReadFullOutput);
+    expect(await outcome(read(remoteEvent, { outputFile: output }))).toBe(
+      'input.not_accepted',
+    );
+    expect(await read({}, { outputFile: output })).toMatchObject({
+      lines: ['line one', 'line two'],
+    });
+  });
+
+  it('refuses to poll a temp file, which this computer polls', async () => {
+    const start = handler(IPC_CHANNELS.activityStartOutputPolling);
+    const stop = handler(IPC_CHANNELS.activityStopOutputPolling);
+    try {
+      expect(
+        await outcome(start(remoteEvent, { ...ids, outputFile: output })),
+      ).toBe('input.not_accepted');
+      expect(await outcome(start({}, { ...ids, outputFile: output }))).toBe(
+        'done',
+      );
+    } finally {
+      await stop({}, ids);
+    }
+  });
+});
+
+// CAN-9024: a poll that ends on a line's newline sends no empty row after it,
+// while a line the program printed empty still arrives, and a line split
+// across polls arrives whole.
+it('streams background output across polls with no empty row after each poll (CAN-9024)', async () => {
+  const start = mockHandlers.get(IPC_CHANNELS.activityStartOutputPolling);
+  const stop = mockHandlers.get(IPC_CHANNELS.activityStopOutputPolling);
+  if (!start || !stop) throw new Error('Output handlers were not registered');
+  const pushes = jest.spyOn(windowSend, 'sendToAllWindows');
+  const folder = mkdtempSync(join(tmpdir(), 'bg-output-golden-'));
+  const outputFile = join(folder, 'task.output');
+  const request = {
+    projectId: 'project',
+    worktreeId: 'worktree',
+    chatId: 'chat',
+    taskId: 'poll-boundary',
+    outputFile,
+  };
+  const pushed = (): string[][] =>
+    pushes.mock.calls
+      .filter(([channel]) => channel === IPC_CHANNELS.activityBgProcessOutput)
+      .map(([, event]): string[] => {
+        const lines: unknown = Reflect.get(Object(event), 'lines');
+        return Array.isArray(lines)
+          ? lines.filter((line): line is string => typeof line === 'string')
+          : [];
+      });
+  /** Each write waits for the poll that reads it, not for a fixed time. */
+  const polled = async (line: string): Promise<void> => {
+    for (let turn = 0; turn < 200 && !pushed().flat().includes(line); turn += 1)
+      await new Promise((resolve) => setTimeout(resolve, 50));
+  };
+  try {
+    writeFileSync(outputFile, 'one\ntwo\n');
+    await start({}, request);
+    await polled('two');
+    writeFileSync(outputFile, 'one\ntwo\n\nthree\r\nfou');
+    await polled('three');
+    writeFileSync(outputFile, 'one\ntwo\n\nthree\r\nfour\nfive\n');
+    await polled('five');
+    const polls = pushed();
+    expect(polls.length).toBeGreaterThanOrEqual(3);
+    // No poll ends on an empty row; the printed blank line is kept.
+    for (const lines of polls)
+      expect(lines).not.toEqual([...lines.slice(0, -1), '']);
+    expect(polls.flat()).toEqual(['one', 'two', '', 'three', 'four', 'five']);
+  } finally {
+    await stop({}, request);
+    pushes.mockRestore();
+    rmSync(folder, { recursive: true, force: true });
+  }
+});
+
+// CAN-8752: a background task's recorded output file is read only as the
+// regular file it is, inside a temp folder or an output root.
+(process.getuid === undefined ? describe.skip : describe)(
+  "reads a task's recorded output file only as the regular file it is (CAN-8752)",
+  () => {
+    let folder: string;
+    let read: typeof ReaderModule.readTaskOutputFile;
+    beforeAll(async () => {
+      ({ readTaskOutputFile: read } =
+        await import('../lib/task-output-reader'));
+    });
+    beforeEach(() => {
+      folder = mkdtempSync(join(tmpdir(), 'can8752-'));
+    });
+    afterEach(() => {
+      mockBeforeOpen = undefined;
+      rmSync(folder, { recursive: true, force: true });
+    });
+
+    it('reads a file in a temp folder, and none outside every root', async () => {
+      const output = join(folder, 'task-1.output');
+      writeFileSync(output, 'line one\nline two\n');
+      expect(await read(output, undefined, true)).toMatchObject({
+        lines: ['line one', 'line two'],
+      });
+      const outside = mkdtempSync(join(homedir(), '.can8752-'));
+      try {
+        const escaped = join(outside, 'task-2.output');
+        writeFileSync(escaped, 'secret\n');
+        expect(await read(escaped, undefined, true)).toBeNull();
+      } finally {
+        rmSync(outside, { recursive: true, force: true });
+      }
+    });
+
+    it('refuses a link to a file', async () => {
+      const target = join(folder, 'target.txt');
+      writeFileSync(target, 'target\n');
+      const link = join(folder, 'task-l.output');
+      symlinkSync(target, link);
+      expect(await read(link, undefined, true)).toBeNull();
+    });
+
+    it('refuses a folder and a FIFO', async () => {
+      const dir = join(folder, 'task-d.output');
+      mkdirSync(dir);
+      expect(await read(dir, undefined, true)).toBeNull();
+      const fifo = join(folder, 'task-f.output');
+      execFileSync('mkfifo', [fifo]);
+      expect(await read(fifo, undefined, true)).toBeNull();
+    });
+
+    it('reads a group-writable folder only below a private root, and refuses a linked root', async () => {
+      const outside = mkdtempSync(join(homedir(), '.can8752-'));
+      try {
+        const shared = join(outside, 'shared');
+        mkdirSync(shared);
+        chmodSync(shared, 0o775);
+        const grouped = join(shared, 'task-g.output');
+        writeFileSync(grouped, 'group\n');
+        // As claude-<uid> (0700) under umask 002.
+        expect(await read(grouped, undefined, true, [outside])).toMatchObject({
+          lines: ['group'],
+        });
+        chmodSync(outside, 0o755);
+        expect(await read(grouped, undefined, true, [outside])).toBeNull();
+        chmodSync(outside, 0o700);
+        writeFileSync(join(outside, 'task-r.output'), 'linked\n');
+        expect(
+          await read(join(outside, 'task-r.output'), undefined, true, [
+            outside,
+          ]),
+        ).toMatchObject({ lines: ['linked'] });
+        const root = join(folder, 'root');
+        symlinkSync(outside, root);
+        expect(
+          await read(join(root, 'task-r.output'), undefined, true, [root]),
+        ).toBeNull();
+      } finally {
+        rmSync(outside, { recursive: true, force: true });
+      }
+    });
+
+    it('holds a private root inside a wider one, and refuses one whose parent others can rename in', async () => {
+      const base = mkdtempSync(join(homedir(), '.can8752-'));
+      try {
+        // A wider root others can read, matched first, holding a private
+        // claude-<uid>.
+        chmodSync(base, 0o755);
+        const claude = join(base, 'claude-root');
+        mkdirSync(join(claude, 'project'), { recursive: true });
+        chmodSync(claude, 0o700);
+        chmodSync(join(claude, 'project'), 0o775);
+        const output = join(claude, 'project', 'task-p.output');
+        writeFileSync(output, 'private\n');
+        expect(
+          await read(output, undefined, true, [base, claude]),
+        ).toMatchObject({ lines: ['private'] });
+        // Its parent writable by others, and not sticky.
+        chmodSync(base, 0o777);
+        expect(await read(output, undefined, true, [claude])).toBeNull();
+        chmodSync(base, 0o1777);
+        expect(await read(output, undefined, true, [claude])).toMatchObject({
+          lines: ['private'],
+        });
+      } finally {
+        chmodSync(base, 0o700);
+        rmSync(base, { recursive: true, force: true });
+      }
+    });
+
+    it('refuses a file replaced between its check and its open', async () => {
+      const output = join(folder, 'task-1.output');
+      writeFileSync(output, 'line one\n');
+      mockBeforeOpen = (): Promise<void> => {
+        renameSync(output, join(folder, 'kept.output'));
+        writeFileSync(output, 'swapped in\n');
+        return Promise.resolve();
+      };
+      expect(await read(output, undefined, true)).toBeNull();
+    });
+  },
+);

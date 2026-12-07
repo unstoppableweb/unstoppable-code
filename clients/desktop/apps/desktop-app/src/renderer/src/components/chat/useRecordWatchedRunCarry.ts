@@ -9,6 +9,7 @@ import {
   useAppAdvisorWatchersStore,
 } from '@/stores/appAdvisorWatchersStore';
 import { useChatStore } from '@/stores/chatStore';
+import type { AgentArtifactCarryRecord } from '@/stores/chat/agent-artifact-carry';
 import { usePipelineRunsStore } from '@/stores/pipelineRunsStore';
 import {
   refreshGitHubWorkflowRunReceipt,
@@ -74,15 +75,9 @@ export function useRecordWatchedRunCarry(
           ),
     [chatTarget, completedWatchers, knownPipelineRuns, summaries, watchers],
   );
-  useEffect(() => {
-    if (!chatTarget || !ownerUserMessageId || carryReceipts.length === 0) {
-      return;
-    }
-    useChatStore
-      .getState()
-      .recordAgentArtifactCarry(chatTarget, ownerUserMessageId, carryReceipts);
-  }, [carryReceipts, chatTarget, ownerUserMessageId]);
-  // Same reference when nothing newer was observed, so this settles.
+  // Same reference when nothing newer was observed. A run that normalize
+  // trimmed to its summary still differs from its watcher's snapshot; the
+  // store recognizes that repeat and skips it.
   const carryRefreshes = useMemo(() => {
     if (chatTarget === undefined || carryByTurn === undefined) return [];
     const known = [...watchers, ...completedWatchers];
@@ -95,14 +90,28 @@ export function useRecordWatchedRunCarry(
       return refreshed.length === 0 ? [] : [{ turnId, refreshed }];
     });
   }, [carryByTurn, chatTarget, completedWatchers, watchers]);
+  // One store update for every turn, so a watcher broadcast normalizes the
+  // tab's carry once rather than once per turn (CAN-9294). The owner turn's
+  // watched runs go last so they win over a refresh of that same turn.
   useEffect(() => {
     if (!chatTarget) return;
-    for (const { turnId, refreshed } of carryRefreshes) {
-      useChatStore
-        .getState()
-        .recordAgentArtifactCarry(chatTarget, turnId, refreshed);
+    const records: AgentArtifactCarryRecord[] = carryRefreshes.map(
+      ({ turnId, refreshed }) => ({
+        userMessageId: turnId,
+        receipts: refreshed,
+      }),
+    );
+    if (ownerUserMessageId && carryReceipts.length > 0) {
+      records.push({
+        userMessageId: ownerUserMessageId,
+        receipts: carryReceipts,
+      });
     }
-  }, [carryRefreshes, chatTarget]);
+    if (records.length === 0) return;
+    useChatStore
+      .getState()
+      .recordAgentArtifactCarryForTurns(chatTarget, records);
+  }, [carryReceipts, carryRefreshes, chatTarget, ownerUserMessageId]);
 }
 
 /**

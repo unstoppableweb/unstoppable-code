@@ -117,17 +117,29 @@ export interface SessionClosedEvent {
  */
 export type SessionState = 'active' | 'suspended' | 'resuming' | 'closed';
 
-/** Bytes of sealed frames a session holds for re-sending after a drop. */
+/**
+ * Bytes of sealed frames a session holds for re-sending after a drop. While
+ * it is not active, messages waiting behind the send chain's head count too,
+ * at their serialized size: one that would take it past this ends the
+ * session at once (CAN-8954).
+ */
 export const RESEND_BUFFER_BYTES = 16 * 1024 * 1024;
 /**
- * Serialized bytes the send chains of all of a session manager's sessions
- * may hold together: what the relay client's own queue, which they share,
- * may already hold (`DEFAULT_MAX_QUEUED_BYTES`). A send that would pass it
- * ends its session, as a full relay queue ends a host session. It is never
- * sent uncompressed instead: sealed that way while suspended, it could
- * overflow the re-send buffer where its deflated size fits.
+ * Backlog the send queues may hold beside one largest message: four re-send
+ * buffers' worth.
  */
-export const SEND_CHAIN_BYTES = 2 * MAX_MESSAGE_BYTES;
+export const SEND_BACKLOG_BYTES = 4 * RESEND_BUFFER_BYTES;
+/**
+ * Serialized bytes the send chains of all of a session manager's sessions
+ * may hold together: room for the largest message (an upload of up to
+ * 240 MiB, deflated as usual, so it always waits here) behind
+ * {@link SEND_BACKLOG_BYTES} of others. The relay client's own queue, which
+ * they share, has the same bound (`DEFAULT_MAX_QUEUED_BYTES`). A send that
+ * would pass it ends its session, as a full relay queue ends a host session.
+ * It is never sent uncompressed instead: sealed that way while suspended, it
+ * could overflow the re-send buffer where its deflated size fits.
+ */
+export const SEND_CHAIN_BYTES = MAX_MESSAGE_BYTES + SEND_BACKLOG_BYTES;
 
 /** Serialized bytes waiting on send chains, shared by a manager's sessions. */
 export interface SendBudget {
@@ -461,8 +473,15 @@ interface RetainedFrame {
  * - Memory. The send chains of a manager's sessions hold at most
  *   {@link SEND_CHAIN_BYTES} together, the bound the relay client's queue
  *   they share already has; a send that would wait past it ends its
- *   session with `transport_error`. One sealed at once is never held, so
- *   it is never refused. Each session runs at most one deflate
+ *   session with `transport_error`. While a session is not active, a send
+ *   that would wait behind the chain's head when its sealed frames plus the
+ *   serialized messages behind that head would pass its re-send buffer ends
+ *   it with `transport_error` too: it could no longer resume, and its peer
+ *   may be gone for minutes (CAN-8954). The head, usually deflating, counts
+ *   only once sealed, so one large message that deflates small is still
+ *   held. One sealed at once is never held, so neither limit refuses it; a
+ *   sealed frame past the re-send buffer still closes a suspended session.
+ *   Each session runs at most one deflate
  *   at a time, and holds its slot until it settles, even when its message
  *   was dropped meanwhile.
  */
@@ -494,6 +513,10 @@ export class SecureSession {
   private ackTimer: ReturnType<typeof setTimeout> | null = null;
   /** Closed while suspended, still holding frames for the peer's resume. */
   private lingering = false;
+  private heldAtOverflowValue: {
+    state: SessionState;
+    heldBytes: number;
+  } | null = null;
   private readonly compressor: MessageCompressor;
   private readonly sendBudget: SendBudget;
   private readonly sendChain = new Fifo<QueuedSend>();
@@ -669,6 +692,17 @@ export class SecureSession {
       : this.retainedBytes;
   }
 
+  /**
+   * What the session held when it closed for overflowing its re-send buffer
+   * while not active; null otherwise. For diagnostics (CAN-8954).
+   */
+  get heldAtOverflow(): {
+    state: SessionState;
+    heldBytes: number;
+  } | null {
+    return this.heldAtOverflowValue;
+  }
+
   /** Whether sealed frames are held for a resume. */
   private get holdsFrames(): boolean {
     return this.retaining || this.resumeNegotiatedValue;
@@ -739,6 +773,22 @@ export class SecureSession {
     ) {
       // Deflate is not keeping up with what main accepts.
       this.close('transport_error');
+      return false;
+    }
+    if (
+      this.stateValue !== 'active' &&
+      this.holdsFrames &&
+      this.sendChain.length > 0 &&
+      this.retainedBytes + this.bytesBehindChainHead() + serialized.byteLength >
+        this.resendBufferBytes
+    ) {
+      // Suspended or resuming, it would wait behind the chain's head with
+      // more held for its peer than the re-send buffer takes, so the session
+      // could no longer resume: end it now rather than queue for a peer that
+      // may be gone for minutes (CAN-8954). Its queue goes with it. The head
+      // itself, usually deflating, is not counted: `retain` checks it at its
+      // sealed size, which deflate may make far smaller.
+      this.closeOnOverflow();
       return false;
     }
     this.sendChain.push({
@@ -814,6 +864,25 @@ export class SecureSession {
       return;
     this.droppedDeflateBytes = running.serialized.byteLength;
     this.sendBudget.used += this.droppedDeflateBytes;
+  }
+
+  /**
+   * Closes a session that is not active once it would hold more than its
+   * re-send buffer, recording what it held first: `close` clears it.
+   */
+  private closeOnOverflow(): void {
+    this.heldAtOverflowValue = {
+      state: this.stateValue,
+      heldBytes: this.heldBytes,
+    };
+    this.close('transport_error');
+  }
+
+  /** Serialized bytes on the send chain behind its head. */
+  private bytesBehindChainHead(): number {
+    return (
+      this.sendChainBytes - (this.sendChain.peek()?.serialized.byteLength ?? 0)
+    );
   }
 
   /** Sets this session's queued bytes, and the shared budget with them. */
@@ -1014,7 +1083,7 @@ export class SecureSession {
     if (this.retainedBytes + envelope.byteLength > this.resendBufferBytes) {
       if (this.stateValue !== 'active') {
         // Held frames were never sent, so they cannot be let go.
-        this.close('transport_error');
+        this.closeOnOverflow();
         return;
       }
       // Discard this batch, but keep later frames in a bounded tail. A drop

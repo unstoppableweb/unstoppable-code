@@ -97,6 +97,8 @@ export function createRemoteControlApi(
       ipc.invoke(IPC_CHANNELS.remoteControlListDirectory, request),
     connectSlackThisComputer: () =>
       ipc.invoke(IPC_CHANNELS.slackConnectThisComputer),
+    prepareThisComputerForMessaging: (channel) =>
+      ipc.invoke(IPC_CHANNELS.messagingPrepareThisComputer, channel),
   };
 }
 

@@ -198,11 +198,28 @@ export function canopyJsonValueSchemaWithin(
   );
 }
 
+/**
+ * The reference a daemon gives a failure it reports (CAN-8606): `ERR-` and
+ * eight Crockford base32 characters, as app errors use. Never a request id,
+ * idempotency key or receipt.
+ */
+export const CanopyErrorReferenceIdSchema = z
+  .string()
+  .regex(/^ERR-[0-9A-HJKMNP-TV-Z]{8}$/);
+
+/**
+ * The `core.runtime.initialize` client capability that asks for failure
+ * references. A client that does not announce it gets refusals without
+ * `referenceId`, which its strict payload schema would refuse.
+ */
+export const CORE_ERROR_REFERENCE_CAPABILITY = 'core.error.reference';
+
 export const CanopyErrorPayloadSchema = z.strictObject({
   kind: CanopyErrorKindSchema,
   message: z.string().min(1).max(4_096),
   code: CanopyOperationCodeSchema.optional(),
   details: CanopyJsonValueSchema.optional(),
+  referenceId: CanopyErrorReferenceIdSchema.optional(),
   retry: CanopyRetryDirectiveSchema,
 });
 

@@ -87,6 +87,7 @@ import {
   WORKER_PIPELINE_STREAM_DEFINITIONS,
   WORKER_CODE_GRAPH_STREAM_DEFINITIONS,
   WORKER_QUERY_DEFINITIONS,
+  WORKER_GIT_FACT_QUERY_DEFINITIONS,
   WORKER_FILESYSTEM_ENTRY_INSTRUCTION_DEFINITIONS,
   WORKER_GIT_BRANCH_REF_INSTRUCTION_DEFINITIONS,
   WORKER_GIT_BRANCH_WRITE_INSTRUCTION_DEFINITIONS,
@@ -100,8 +101,10 @@ import {
   CORE_PULL_REQUEST_QUERY_DEFINITIONS,
   CORE_PULL_REQUEST_MERGE_QUEUE_QUERY_DEFINITIONS,
   CORE_WORKSPACE_INSTRUCTIONS_QUERIES,
+  CORE_INITIATED_WORK_SOURCE_QUERIES,
   ANNOTATION_QUERY_DEFINITIONS,
   CORE_ARCHIVE_QUERY_DEFINITIONS,
+  CORE_CATALOG_SOURCE_QUERY_DEFINITIONS,
   WORKER_SCRIPT_STREAM_DEFINITIONS,
   WORKER_TERMINAL_INSTRUCTION_DEFINITIONS,
   WORKER_TERMINAL_QUERY_DEFINITIONS,
@@ -153,6 +156,8 @@ export const ELECTRON_DAEMON_DEFINITIONS = {
     'worker.git.diff.get': WORKER_QUERY_DEFINITIONS['worker.git.diff.get'],
     // CAN-4729: the GitHub slug's recorded remote read on macOS and Linux.
     'worker.git.remote.get': WORKER_QUERY_DEFINITIONS['worker.git.remote.get'],
+    // CAN-6803: the merge base and branch publication facts on macOS and Linux.
+    ...WORKER_GIT_FACT_QUERY_DEFINITIONS,
     // W6g's record port (CAN-5528): served only by a W5 qualification daemon,
     // so production's manifest refuses each call capability_unavailable.
     ...CORE_WORKSPACE_RECORDS_QUERY_DEFINITIONS,
@@ -224,11 +229,16 @@ export const ELECTRON_DAEMON_DEFINITIONS = {
     // Eligible local workspace instruction reads (CAN-8801).
     'core.workspace.instructions.get':
       CORE_WORKSPACE_INSTRUCTIONS_QUERIES['core.workspace.instructions.get'],
+    // Eligible local hook source reads (CAN-9076).
+    'core.initiatedWork.source.get':
+      CORE_INITIATED_WORK_SOURCE_QUERIES['core.initiatedWork.source.get'],
     // Eligible local annotation document and thread reads (CAN-4735).
     ...ANNOTATION_QUERY_DEFINITIONS,
     // Eligible local archived container lists (CAN-4098).
     'core.archive.container.list':
       CORE_ARCHIVE_QUERY_DEFINITIONS['core.archive.container.list'],
+    // The plugin cache's source list for main's own callers (CAN-9057).
+    ...CORE_CATALOG_SOURCE_QUERY_DEFINITIONS,
   },
   instructions: {
     // CAN-5908: typing only; no production entry route is selected.
@@ -263,6 +273,13 @@ export const ELECTRON_DAEMON_DEFINITIONS = {
     'core.worktree.hooks.setPaused':
       CORE_GUARDED_SETTINGS_INSTRUCTION_DEFINITIONS[
         'core.worktree.hooks.setPaused'
+      ],
+    // Main's own hook settings saves, which the daemon grants this app's
+    // proven peer only (CAN-4413); DAEMON_HOOK_SETTINGS_PLATFORMS decides
+    // where they leave.
+    'core.workspace.hooks.update':
+      CORE_GUARDED_SETTINGS_INSTRUCTION_DEFINITIONS[
+        'core.workspace.hooks.update'
       ],
     // And its renderer worktree builds (CAN-5089).
     'worker.codeGraph.build':
@@ -367,6 +384,9 @@ export const ELECTRON_DAEMON_DEFINITIONS = {
       WORKER_CODE_GRAPH_STREAM_DEFINITIONS[
         'worker.codeGraph.buildQueue.events'
       ],
+    // Worktree build status in main's windows (CAN-9073).
+    'worker.codeGraph.events':
+      WORKER_CODE_GRAPH_STREAM_DEFINITIONS['worker.codeGraph.events'],
     // CAN-5092 S1a: typing only, as the operation record queries.
     ...OPERATION_STREAM_DEFINITIONS,
   },

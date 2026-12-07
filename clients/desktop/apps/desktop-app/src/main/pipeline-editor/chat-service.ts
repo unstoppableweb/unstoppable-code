@@ -14,6 +14,7 @@ import {
   deferredReloadEventNamespace,
   type ChatTurnRunHandle,
 } from '../agent-runs/turn-runs';
+import { chatTurnApprovalRevision } from '../agent-runs/turn-approval-revision';
 import type { BrowserWindow } from 'electron';
 import { mkdir } from 'node:fs/promises';
 import {
@@ -475,6 +476,9 @@ export async function dispatchPipelineEditorChatMessage(
       { thinkingLevel, modelConfig: request.modelConfig },
       preferences.providerModelConfigDefaults,
     );
+    // Read before the approval below: a change from here to begin moves it,
+    // and the turn then carries no launch (CAN-6995).
+    const approvalRevision = chatTurnApprovalRevision(request);
     const turnApproval = await resolveChatTurnApprovalAuthority(request);
     const chatStateService = getChatStateService();
     await chatStateService.ensureChatForTrustedSend({
@@ -615,6 +619,36 @@ export async function dispatchPipelineEditorChatMessage(
     // No live session means the next one starts a new native conversation.
     if (!getSession(request.projectId, request.worktreeId, request.chatId))
       await nativeHistory.forgetNativeConversation();
+    const sessionOptions: AgentSessionOptions = {
+      cwd,
+      projectId: request.projectId,
+      worktreeId: request.worktreeId,
+      chatId: request.chatId,
+      planMode: false,
+      approvalMode: turnApproval.approvalMode,
+      sessionApprovalRules: turnApproval.sessionApprovalRules,
+      thinkingLevel: modelConfig.thinkingLevel,
+      modelConfig,
+      model,
+      selectedModel,
+      // No native session id is ever resumed: earlier turns are replayed
+      // from the Canopy transcript whenever a new conversation starts.
+      nativeHistory,
+      pluginSelections,
+      deferredToolsAllowed:
+        executionHarness !== 'cursor' && request.deferredToolsAllowed !== false,
+      systemPromptAppend: runtimeSystemPromptAppend,
+      providerType,
+      executionHarness,
+      codexAppServerIdleTimeoutMinutes:
+        agentProcessIdleTimeoutMinutes(preferences),
+      codexMultiAgentEnabled: false,
+      rtkEnabled:
+        executionHarness === 'claude' ? preferences.rtkEnabled : false,
+      assistantMode: 'pipeline-editor',
+      toolProfileHash,
+      pipelineEditorRuntime,
+    };
     const turnRun = await beginChatTurnRun({
       scope: {
         workspaceId: request.projectId,
@@ -629,41 +663,23 @@ export async function dispatchPipelineEditorChatMessage(
       model: model ?? null,
       initiationSource: 'user',
       settleOn: 'root-terminal',
+      launch: {
+        surface: 'pipeline_editor',
+        options: sessionOptions,
+        approvalRevision,
+        // Only the person's own message crosses; a turn whose provider is
+        // sent more carries no launch (CAN-6995).
+        prompt:
+          !request.deferredToolsReloadRequestId &&
+          providerSubmittedText === request.text
+            ? request.text
+            : null,
+      },
     });
     editorTurnRun = turnRun;
     const session = await turnRun.execute(() =>
       getOrCreateRoutedSession(
-        {
-          cwd,
-          projectId: request.projectId,
-          worktreeId: request.worktreeId,
-          chatId: request.chatId,
-          planMode: false,
-          approvalMode: turnApproval.approvalMode,
-          sessionApprovalRules: turnApproval.sessionApprovalRules,
-          thinkingLevel: modelConfig.thinkingLevel,
-          modelConfig,
-          model,
-          selectedModel,
-          // No native session id is ever resumed: earlier turns are replayed
-          // from the Canopy transcript whenever a new conversation starts.
-          nativeHistory,
-          pluginSelections,
-          deferredToolsAllowed:
-            executionHarness !== 'cursor' &&
-            request.deferredToolsAllowed !== false,
-          systemPromptAppend: runtimeSystemPromptAppend,
-          providerType,
-          executionHarness,
-          codexAppServerIdleTimeoutMinutes:
-            agentProcessIdleTimeoutMinutes(preferences),
-          codexMultiAgentEnabled: false,
-          rtkEnabled:
-            executionHarness === 'claude' ? preferences.rtkEnabled : false,
-          assistantMode: 'pipeline-editor',
-          toolProfileHash,
-          pipelineEditorRuntime,
-        },
+        sessionOptions,
         turnRun.observe(
           (
             data: unknown,

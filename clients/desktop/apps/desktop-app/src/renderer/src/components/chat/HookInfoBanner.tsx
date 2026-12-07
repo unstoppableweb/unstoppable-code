@@ -8,8 +8,7 @@ import { panelSurfaceForWorktreeKey } from '@/lib/panels/panel-surface';
 import { isActivitySectionAllowedForAccess } from '@/lib/shared-containers/panel-allowlist';
 import { useWorkspaceAccess } from '@/lib/workspace-access';
 import { ChatMarkdownFileTargetContext } from './chat-markdown-file-target';
-import { InfoIcon as AppCatalogInfoIcon } from '@canopy/ui-shared/icons/AppIcons';
-import { Button, Surface } from '@canopy/ui-shared/components';
+import { Button, ChatHookStartedBanner } from '@canopy/ui-shared/components';
 
 const HOOKS_SECTION = {
   id: 'hooks',
@@ -32,10 +31,6 @@ export const HookInfoBanner = memo(function HookInfoBanner({
 }): JSX.Element {
   const target = useContext(ChatMarkdownFileTargetContext);
   const access = useWorkspaceAccess();
-  const localTime = new Date(timestamp).toLocaleTimeString([], {
-    hour: 'numeric',
-    minute: '2-digit',
-  });
   const hookName = getHookTriggerDisplayName(triggerName);
   // Another computer's hooks are that computer's: plain text there (CAN-8572).
   const worktreeKey =
@@ -62,25 +57,22 @@ export const HookInfoBanner = memo(function HookInfoBanner({
       : null;
 
   return (
-    <Surface variant="subtle" data-testid="chat-hook-info-banner">
-      <div className="flex items-center gap-2 px-3 py-1.5 text-xs fg-secondary">
-        <AppCatalogInfoIcon size="sm" className="flex-shrink-0" />
-        <span>
-          Chat initiated by{' '}
-          {openHooks !== null ? (
-            <Button
-              variant="link"
-              data-testid="chat-hook-info-open-hooks"
-              onClick={openHooks}
-            >
-              {hookName}
-            </Button>
-          ) : (
-            <strong>{hookName}</strong>
-          )}{' '}
-          hook at {localTime}
-        </span>
-      </div>
-    </Surface>
+    <ChatHookStartedBanner
+      hookName={hookName}
+      timestamp={timestamp}
+      {...(openHooks !== null
+        ? {
+            hookControl: (
+              <Button
+                variant="link"
+                data-testid="chat-hook-info-open-hooks"
+                onClick={openHooks}
+              >
+                {hookName}
+              </Button>
+            ),
+          }
+        : {})}
+    />
   );
 });

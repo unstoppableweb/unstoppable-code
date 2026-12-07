@@ -16,6 +16,11 @@ import {
   type SelectOption,
 } from '@canopy/ui-shared/components';
 import { REPLAY_BLOCK_CLASS } from '@canopy/ui-shared/lib/replay-privacy';
+import {
+  PIPELINE_PROJECT_INPUT_LABEL,
+  PipelineProjectSelect,
+  usePipelineProjectEntries,
+} from './PipelineProjectSelect';
 
 export interface PipelineInputFieldProps {
   name: string;
@@ -89,14 +94,23 @@ export function PipelineInputField({
 }: PipelineInputFieldProps): JSX.Element {
   const id = useId();
   const errorId = `${id}-error`;
-  const label = definition.description || name;
   const type = definition.type ?? 'string';
+  const projectInput =
+    type === 'string' && definition['hint-picker'] === 'project';
+  const label =
+    definition.description ||
+    (projectInput ? PIPELINE_PROJECT_INPUT_LABEL : name);
   const invalid = error ? true : undefined;
   const describedBy = error ? errorId : undefined;
   const positional = protectAuthored && type === 'choice';
   // An authored label is blocked in replay, so the control is named by the
   // label element rather than a copy of its text.
   const labelId = `${id}-label`;
+  // `null` (no list, or no project fits) keeps the text box.
+  const projectEntries = usePipelineProjectEntries(projectInput, {
+    value,
+    required: definition.required === true,
+  });
   return (
     <FormField
       label={
@@ -122,7 +136,20 @@ export function PipelineInputField({
       }
       errorId={errorId}
     >
-      {type === 'choice' || type === 'boolean' ? (
+      {projectInput && projectEntries !== null ? (
+        <PipelineProjectSelect
+          id={id}
+          aria-label={protectAuthored ? undefined : label}
+          aria-labelledby={protectAuthored ? labelId : undefined}
+          aria-invalid={invalid}
+          aria-describedby={describedBy}
+          entries={projectEntries}
+          value={value}
+          onChange={onChange}
+          disabled={disabled}
+          data-testid={dataTestId}
+        />
+      ) : type === 'choice' || type === 'boolean' ? (
         <Select
           id={id}
           aria-label={protectAuthored ? undefined : label}

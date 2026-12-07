@@ -10,6 +10,7 @@ import {
 import { trackSlowAction } from '../lib/slow-action-tracker';
 import { runRendererDeliveryBarriers } from '../lib/web-contents-send';
 import { refusePairedComputerIds } from './paired-computer-id-guard';
+import { refuseSparseArrays } from '@canopy/core-runtime';
 import {
   runWithWorkflowScopeAccess,
   workflowScopeOfRequest,
@@ -76,6 +77,7 @@ export function registerIpcHandler<Args extends unknown[], Result>(
     recordIpcInvoke(channel);
     let settled: Promise<Result>;
     try {
+      refuseSparseArrays('Invalid request', args);
       refusePairedComputerIds(channel, args);
       // CAN-8244 phase 01f1: a request naming a workflow assistant scope runs
       // only for the scope's pinned owner.
@@ -124,6 +126,7 @@ export function onIpcMessage<Args extends unknown[]>(
 ): () => void {
   const guarded = (event: IpcMainEvent, ...args: Args): void => {
     try {
+      refuseSparseArrays('Invalid request', args);
       refusePairedComputerIds(channel, args);
     } catch {
       return;

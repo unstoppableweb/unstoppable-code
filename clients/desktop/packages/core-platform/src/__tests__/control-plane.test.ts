@@ -32,6 +32,7 @@ import {
   type CanopyRuntime,
   type CanopyRuntimeQueries,
   type CanopyRuntimeStreams,
+  type CanopyStreamHandle,
   type PlatformEndpointListener,
   type PlatformUnixSocketAddress,
 } from '@canopy/core-runtime';
@@ -82,6 +83,8 @@ import {
   type FixtureRelease,
 } from './fixtures/pipe-test-cleanup';
 import { manualClock, echo, HOLD } from './fixtures/control-plane-conformance';
+import { canopyErrorReferenceFit } from '@canopy/core-runtime/node';
+import { CORE_ERROR_REFERENCE_CAPABILITY } from '@canopy/protocol/canopy-core';
 
 function isWorkerOperationName(
   name: string,
@@ -3138,6 +3141,127 @@ posix('request metadata a params schema declares', () => {
   });
 });
 
+posix('declared list caps on the daemon path (CAN-9223)', () => {
+  const example = {
+    plane: 'core',
+    domain: 'example',
+    version: 1,
+    placement: 'core-only',
+    requiredGrants: [],
+    error: CanopyErrorPayloadSchema,
+  } as const;
+  const LIST_INSTRUCTIONS = defineCanopyInstructionRegistry('core', {
+    'core.example.list': defineCanopyInstruction({
+      ...example,
+      idempotency: 'none',
+      params: z.strictObject({ items: z.array(z.string()).max(4) }),
+      result: z.strictObject({ count: z.number() }),
+    }),
+  });
+  const listed = Object.entries(LIST_INSTRUCTIONS);
+
+  it('refuses a list longer than its cap before the handler runs', async () => {
+    const scope = cleanup.fork([files]);
+    const handled: unknown[] = [];
+    const runtime = createCanopyRuntime({
+      profile: 'core',
+      identity: { runtimeId: 'runtime', hostId: 'host', authorityId: 'local' },
+      definitions: {
+        queries: {},
+        instructions: LIST_INSTRUCTIONS,
+        streams: {},
+      },
+      owners: [{ name: 'core.example', operations: ['core.example.list'] }],
+      services: [],
+      principalFor: () => 'interface',
+      phaseDeadlineMs: 1_000,
+      createDispatcher: (input) =>
+        createCanopyDispatcher<
+          typeof input.definitions.queries,
+          typeof input.definitions.instructions,
+          typeof input.definitions.streams
+        >({
+          profile: input.profile,
+          definitions: input.definitions,
+          handlers: {
+            ...input.runtimeHandlers,
+            queries: {
+              ...input.runtimeHandlers.queries,
+              // Test host policy: no profile row installs the test-only
+              // operation, so this manifest advertises it itself.
+              'core.runtime.manifest.get': async (params, context) => {
+                const manifest = await input.runtimeHandlers.queries[
+                  'core.runtime.manifest.get'
+                ](params, context);
+                return {
+                  ...manifest,
+                  operations: [
+                    ...manifest.operations,
+                    ...listed.map(([name, definition]) => ({
+                      name,
+                      kind: definition.kind,
+                      version: definition.version,
+                      placement: definition.placement,
+                      requiredGrants: [...definition.requiredGrants],
+                      available: true,
+                    })),
+                  ],
+                };
+              },
+            },
+            instructions: {
+              'core.example.list': (params) => {
+                handled.push(params);
+                return { count: params.items.length };
+              },
+            },
+          },
+        }),
+    });
+    const started = runtime.start();
+    const shutdown = scope.own(async () => {
+      await started.catch(() => undefined);
+      await requireCompletedPhases(runtime.shutdown('test'));
+    });
+    await scope.initialize(() => started);
+    const daemon = await controlPlane({
+      dispatcher: runtime.dispatcher,
+      operations: runtime.operations,
+    });
+    shutdown.dependsOn(cleanup.own(() => daemon.close()));
+    const { client } = await connect(daemon.path);
+    try {
+      const peer = rpcPeer(client);
+      await peer.request('core.runtime.initialize', {
+        client: {
+          name: 'test',
+          version: '0',
+          protocolVersions: [1],
+          capabilities: [],
+        },
+      });
+      const admitted = await peer.request('core.example.list', {
+        items: ['maple', 'birch', 'cedar', 'alder'],
+      });
+      expect(admitted.result).toEqual({ count: 4 });
+      const refused = await peer.request('core.example.list', {
+        items: ['maple', 'birch', 'cedar', 'alder', 'aspen'],
+      });
+      expect(decodeCanopyError(refused.error)).toMatchObject({
+        kind: 'invalid_argument',
+        message:
+          'Invalid operation parameters. params.items has more than 4 items.',
+        retry: { kind: 'never' },
+      });
+      expect(handled).toHaveLength(1);
+    } finally {
+      client.close();
+      await daemon.close();
+      await shutdown.release();
+    }
+  });
+});
+
 posix('messages larger than one frame (CAN-5630, CAN-5684)', () => {
   const QUERIES = defineCanopyQueryRegistry('core', {
     'core.example.blob': defineCanopyQuery({
@@ -3418,5 +3542,307 @@ posix('messages larger than one frame (CAN-5630, CAN-5684)', () => {
     } finally {
       await daemon.close();
     }
+  });
+});
+
+posix('failure references on refusals (CAN-8606)', () => {
+  const REFERENCE = /^ERR-[0-9A-HJKMNP-TV-Z]{8}$/;
+  /** The payload shape clients built before CAN-8606 decode. */
+  const PriorErrorPayloadSchema = CanopyErrorPayloadSchema.omit({
+    referenceId: true,
+  });
+
+  async function refusals(
+    capabilities: readonly string[],
+  ): Promise<Record<string, unknown>[]> {
+    const daemon = await controlPlane({ errorReferences: true });
+    try {
+      const { client } = await connect(daemon.path);
+      await call(client, {
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'core.runtime.initialize',
+        params: {
+          client: {
+            name: 'test',
+            version: '0',
+            protocolVersions: [1],
+            capabilities,
+          },
+        },
+      });
+      const errors: Record<string, unknown>[] = [];
+      for (const id of [2, 3]) {
+        const reply = await call(client, {
+          jsonrpc: '2.0',
+          id,
+          method: 'core.events.ack',
+          params: { subscriptionId: 'sub-1' },
+        });
+        const data = (reply.error as { data?: Record<string, unknown> }).data;
+        if (!data) throw new Error('Expected a typed refusal.');
+        errors.push(data);
+      }
+      client.close();
+      return errors;
+    } finally {
+      await daemon.close();
+    }
+  }
+
+  it('gives each refusal a new reference for a client that announced it decodes them', async () => {
+    const [first, second] = await refusals([CORE_ERROR_REFERENCE_CAPABILITY]);
+    expect(first?.referenceId).toMatch(REFERENCE);
+    expect(second?.referenceId).toMatch(REFERENCE);
+    expect(second?.referenceId).not.toBe(first?.referenceId);
+    expect(
+      decodeCanopyError({ code: -32602, message: 'x', data: first }),
+    ).toMatchObject({ referenceId: first?.referenceId });
+  });
+
+  it('sends no reference to a client that did not announce it, which still decodes the refusal strictly', async () => {
+    for (const data of await refusals([])) {
+      expect(data).not.toHaveProperty('referenceId');
+      expect(PriorErrorPayloadSchema.safeParse(data).success).toBe(true);
+    }
+  });
+
+  it('keeps the reference a failure was recorded with, and drops it for an older client', () => {
+    const recorded = {
+      kind: 'unavailable' as const,
+      message: 'The catalog change failed.',
+      referenceId: 'ERR-0123ABCD',
+      retry: { kind: 'never' as const },
+    };
+    expect(
+      canopyErrorReferenceFit.error(
+        'core.catalog.source.delete',
+        recorded,
+        new Set([CORE_ERROR_REFERENCE_CAPABILITY]),
+      ),
+    ).toEqual(recorded);
+    const older = {
+      kind: recorded.kind,
+      message: recorded.message,
+      retry: recorded.retry,
+    };
+    expect(
+      canopyErrorReferenceFit.error(
+        'core.catalog.source.delete',
+        recorded,
+        new Set(),
+      ),
+    ).toEqual(older);
+  });
+
+  /** A failure a lower layer already gave a reference. */
+  const LOWER: CanopyErrorPayload = {
+    kind: 'unavailable',
+    message: 'The example refused.',
+    referenceId: 'ERR-0123ABCD',
+    retry: { kind: 'never' },
+  };
+  const REFUSING_CURSOR = { daemonEpoch: 'refuse', sequence: 0 };
+
+  /**
+   * A daemon plane over the test kernel whose `core.events.ack` refuses, and
+   * whose `core.runtime.events` either refuses to open (at
+   * {@link REFUSING_CURSOR}) or opens and ends with an error, each with
+   * {@link LOWER}. `core.runtime.events` is lease-bound.
+   */
+  async function referencingPlane(): Promise<{
+    path: string;
+    close(): Promise<void>;
+  }> {
+    const scope = cleanup.fork([files]);
+    return scope.initialize(async () => {
+      const { listener, release: listenerRelease } = await bindListener(scope);
+      const { runtime, shutdown } = await startedKernel(scope);
+      const real = runtime.dispatcher;
+      const ending: CanopyStreamHandle<unknown, unknown> = {
+        requestId: 'ending',
+        openResult: { subscriptionId: 'ending', acceptedCursor: null },
+        frames: (async function* () {
+          await Promise.resolve();
+          yield {
+            kind: 'end' as const,
+            cursor: { daemonEpoch: 'ending', sequence: 0 },
+            outcome: 'error' as const,
+            error: LOWER,
+          };
+        })(),
+        onFrame: () => () => undefined,
+        close: () => undefined,
+      };
+      const instruction: unknown = Reflect.get(real, 'instruction');
+      if (typeof instruction !== 'function')
+        throw new Error('Expected an instruction dispatcher.');
+      const dispatcher = new Proxy(real, {
+        get(target, key: string | symbol): unknown {
+          if (key === 'instruction')
+            return (method: string, ...rest: unknown[]): Promise<unknown> => {
+              if (method === 'core.events.ack')
+                return Promise.reject(new CanopyOperationError(LOWER));
+              const forwarded: unknown = Reflect.apply(instruction, target, [
+                method,
+                ...rest,
+              ]);
+              return Promise.resolve(forwarded);
+            };
+          if (key === 'openStream')
+            return (method: string, params: unknown): Promise<unknown> =>
+              method !== 'core.runtime.events'
+                ? Promise.reject(new Error('Unexpected stream.'))
+                : JSON.stringify(params).includes(REFUSING_CURSOR.daemonEpoch)
+                  ? Promise.reject(new CanopyOperationError(LOWER))
+                  : Promise.resolve(ending);
+          return Reflect.get(target, key);
+        },
+      });
+      const plane = serveCanopyDaemonControlPlane({
+        binding: { listener, auth: AUTH },
+        dispatcher,
+        operations: runtime.operations,
+        callerFor: ({ connectionId, lease }) => ({
+          principalId: 'local-user',
+          clientInstanceId: lease?.clientInstanceId ?? connectionId,
+          authorityId: 'local',
+          interfaceKind: lease?.interfaceKind ?? 'test',
+          grants: [
+            'core.runtime.read',
+            'core.client.manage',
+            'core.events.read',
+          ],
+        }),
+        buildVersion: '0.0.0-test',
+        idleGrace: { graceMs: GRACE_MS },
+        onIdle: () => undefined,
+        clock: manualClock(),
+        leaseBoundOperations: ['core.runtime.events'],
+        errorReferences: true,
+      });
+      const planeRelease = scope.own(() => plane.close());
+      listenerRelease.dependsOn(planeRelease);
+      shutdown.dependsOn(listenerRelease);
+      return {
+        path: listener.address.path,
+        close: async (): Promise<void> => {
+          const failures = await scope.close();
+          if (failures)
+            throw new Error(`Fixture teardown incomplete (${failures})`);
+        },
+      };
+    });
+  }
+
+  /** The refusal data each path sends, for a client announcing `capabilities`. */
+  async function refused(
+    capabilities: readonly string[],
+  ): Promise<Record<string, Record<string, unknown>>> {
+    const plane = await referencingPlane();
+    try {
+      const open = async (): Promise<CanopyFramedConnection> => {
+        const { client } = await connect(plane.path);
+        await call(client, {
+          ...initialize(1),
+          params: {
+            client: {
+              name: 'test',
+              version: '0',
+              protocolVersions: [1],
+              capabilities,
+            },
+          },
+        });
+        return client;
+      };
+      const data = (reply: { error?: unknown }): Record<string, unknown> => {
+        const payload = (reply.error as { data?: Record<string, unknown> })
+          .data;
+        if (!payload) throw new Error('Expected a typed refusal.');
+        return payload;
+      };
+      const unleased = await open();
+      const dispatched = data(
+        await call(unleased, {
+          jsonrpc: '2.0',
+          id: 2,
+          method: 'core.events.ack',
+          params: { subscriptionId: 'sub-1' },
+        }),
+      );
+      const own = data(
+        await call(unleased, {
+          jsonrpc: '2.0',
+          id: 3,
+          method: 'core.runtime.events',
+          params: { cursor: null },
+        }),
+      );
+      unleased.close();
+      const leased = await open();
+      await call(leased, {
+        jsonrpc: '2.0',
+        id: 4,
+        method: 'core.client.lease.acquire',
+        params: { ...ACQUIRE, _meta: { idempotencyKey: 'references' } },
+      });
+      const opening = data(
+        await call(leased, {
+          jsonrpc: '2.0',
+          id: 5,
+          method: 'core.runtime.events',
+          params: { cursor: REFUSING_CURSOR },
+        }),
+      );
+      await call(leased, {
+        jsonrpc: '2.0',
+        id: 6,
+        method: 'core.runtime.events',
+        params: { cursor: null },
+      });
+      let ended: Record<string, unknown> | undefined;
+      while (!ended) {
+        const frame = await leased.receive();
+        if ('method' in frame && frame.method === 'core.runtime.events.end')
+          ended = (frame.params as { error: Record<string, unknown> }).error;
+      }
+      leased.close();
+      return { dispatched, own, opening, ended };
+    } finally {
+      await plane.close();
+    }
+  }
+
+  it("keeps a lower layer's reference on a dispatch refusal for a capable client, and sends none to any other", async () => {
+    expect(
+      (await refused([CORE_ERROR_REFERENCE_CAPABILITY])).dispatched,
+    ).toMatchObject({ referenceId: LOWER.referenceId });
+    expect((await refused([])).dispatched).not.toHaveProperty('referenceId');
+  });
+
+  it("gives the plane's own refusal a new reference for a capable client, and none to any other", async () => {
+    const capable = (await refused([CORE_ERROR_REFERENCE_CAPABILITY])).own;
+    expect(capable?.referenceId).toMatch(REFERENCE);
+    expect(capable?.message).toBe(
+      'This operation requires a live client lease on this connection.',
+    );
+    expect((await refused([])).own).not.toHaveProperty('referenceId');
+  });
+
+  it("keeps a lower layer's reference on a stream that fails to open for a capable client, and sends none to any other", async () => {
+    expect(
+      (await refused([CORE_ERROR_REFERENCE_CAPABILITY])).opening,
+    ).toMatchObject({ referenceId: LOWER.referenceId });
+    expect((await refused([])).opening).not.toHaveProperty('referenceId');
+  });
+
+  it("keeps a lower layer's reference on a stream's end error for a capable client, and sends none to any other", async () => {
+    expect(
+      (await refused([CORE_ERROR_REFERENCE_CAPABILITY])).ended,
+    ).toMatchObject({ ...LOWER });
+    const older = (await refused([])).ended;
+    expect(older).not.toHaveProperty('referenceId');
+    expect(older).toMatchObject({ kind: LOWER.kind, message: LOWER.message });
   });
 });

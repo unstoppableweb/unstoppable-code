@@ -1,15 +1,26 @@
 import type {
   ChatCommandRequest,
   ChatCommandResult,
+  ChatRuntimeStatus,
   ChatStateChangedEvent,
   ChatStateSnapshot,
 } from '@canopy/desktop-shared/types';
 import { PRIMARY_CHAT_PROTECTED_CODE } from '@canopy/protocol/chat-targets';
+import { isOrphanedSecretRequest } from '../mcp/pending-requests';
 import { hasPendingInputWork } from './chat-input-delivery-state';
 import type {
   ChatTurnStateCommit,
   ChatTurnStateScope,
 } from './chat-turn-state-handoff';
+
+/** How {@link ChatAutoArchiver.archiveIdle} may archive a chat. */
+export interface ArchiveIdleOptions {
+  /**
+   * Also archive an unread chat, keeping it unread in the scope's archived
+   * chats. For a caller over a hard ceiling only; every other hold applies.
+   */
+  readonly allowUnread?: boolean;
+}
 
 /** Archive attempts for one completed turn before the archiver gives up. */
 export const AUTO_ARCHIVE_MAX_ATTEMPTS = 3;
@@ -82,6 +93,23 @@ export function onCommittedArchiveUnblocks(
         listener({ ...scope, chatId: change.tabId });
   });
 }
+
+/**
+ * Whether a runtime state has no turn starting, running or waiting. Every
+ * status is listed, so a new one fails to compile until it is classified.
+ */
+const RUNTIME_STATUS_IDLE = {
+  idle: true,
+  completed: true,
+  failed: true,
+  cancelled: true,
+  interrupted: true,
+  queued: false,
+  starting: false,
+  streaming: false,
+  awaiting_input: false,
+  completing: false,
+} as const satisfies Record<ChatRuntimeStatus, boolean>;
 
 function applied(result: ChatCommandResult): boolean {
   return result.outcome === 'applied' || result.outcome === 'already_applied';
@@ -199,13 +227,95 @@ export class ChatAutoArchiver {
         (question) =>
           question.chatId === target.chatId &&
           question.answeredAt === undefined &&
-          question.dismissedAt === undefined,
+          question.dismissedAt === undefined &&
+          !isOrphanedSecretRequest(question),
       ) ||
       Boolean(tab.pendingPlanExit) ||
       this.host.locked(target) ||
       this.host.dispatchInFlight(target) ||
       this.host.closeBlocked(target)
     );
+  }
+
+  /**
+   * Archives a chat now if it is read and idle, with its session kept, for a
+   * caller that bounds its open chats (CAN-9283). Held like a marked chat:
+   * never an unread chat (unless `allowUnread`, which keeps it unread), a
+   * file tab, the scope's active tab (or its last
+   * active chat), a chat with a staged scheduled send, a chat with a turn
+   * starting, running or waiting on the person, or one any hold above or an
+   * active watcher keeps open. Resolves whether the chat was archived; serialized with this
+   * chat's auto-archive evaluations.
+   */
+  public archiveIdle(
+    target: ChatTurnStateScope,
+    options: ArchiveIdleOptions = {},
+  ): Promise<boolean> {
+    const scope = { ...target };
+    return new Promise((resolve) => {
+      this.enqueue(scope, async () => {
+        let archived = false;
+        try {
+          archived = await this.archiveIdleNow(scope, options);
+        } finally {
+          resolve(archived);
+        }
+      });
+    });
+  }
+
+  private async archiveIdleNow(
+    target: ChatTurnStateScope,
+    options: ArchiveIdleOptions,
+  ): Promise<boolean> {
+    // Another commit in the scope (a busy entry's other chats) can land
+    // between the read and the archive: read again and recheck, bounded.
+    for (
+      let conflicts = 0;
+      conflicts < AUTO_ARCHIVE_MAX_CONFLICTS;
+      conflicts += 1
+    ) {
+      const snapshot = await this.host.readSnapshot(target);
+      const tab = snapshot.tabsFile.tabs.find(
+        (candidate) => candidate.id === target.chatId,
+      );
+      if (!tab || tab.kind === 'file') return false;
+      const unread = tab.unread === true;
+      if (unread && options.allowUnread !== true) return false;
+      // Never the tab the person has open in that scope, nor one holding a
+      // staged scheduled send: archiving either would take it from under them.
+      if (
+        snapshot.tabsFile.activeTabId === target.chatId ||
+        snapshot.tabsFile.lastActiveEditableChatId === target.chatId ||
+        tab.scheduledSendDraft !== undefined
+      )
+        return false;
+      if (this.blocked(target, snapshot, tab)) return false;
+      const runtime = snapshot.runtimeByChatId[target.chatId];
+      if (
+        runtime !== undefined &&
+        (!RUNTIME_STATUS_IDLE[runtime.status] ||
+          runtime.activeTurn !== undefined ||
+          runtime.turn?.current !== undefined)
+      )
+        return false;
+      if (await this.host.awaitsWatcher(target)) return false;
+      const result = await this.host.dispatch({
+        schemaVersion: 1,
+        commandId: `archive-idle:${target.chatId}:${String(snapshot.revision)}`,
+        projectId: target.projectId,
+        worktreeId: target.worktreeId,
+        expectedRevision: snapshot.revision,
+        command: {
+          type: 'chat.archive_tab',
+          tabId: target.chatId,
+          unread,
+          keepSession: true,
+        },
+      });
+      if (result.outcome !== 'conflict') return applied(result);
+    }
+    return false;
   }
 
   private async archiveIfEligible(
@@ -304,6 +414,17 @@ export class ChatAutoArchiver {
 }
 
 let installed: ChatAutoArchiver | null = null;
+
+/**
+ * Archives a read, idle chat now through main's auto-archiver; false when
+ * none is installed or the chat is held. See {@link ChatAutoArchiver.archiveIdle}.
+ */
+export function archiveIdleChat(
+  target: ChatTurnStateScope,
+  options?: ArchiveIdleOptions,
+): Promise<boolean> {
+  return installed?.archiveIdle(target, options) ?? Promise.resolve(false);
+}
 
 /** Starts main's auto-archiver over the given host; replaces an earlier one. */
 export function installChatAutoArchiver(

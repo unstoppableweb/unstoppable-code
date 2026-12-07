@@ -16,6 +16,7 @@ jest.mock('../../code-graph/daemon-code-graph-route', () => ({
 }));
 
 import { DESKTOP_OPERATIONS } from '@canopy/desktop-instrumentation/operations';
+import type * as CoreRuntimeTerminal from '@canopy/core-runtime/node/terminal';
 import {
   onDaemonCodeGraphRoute,
   withDaemonCodeGraphRoute,
@@ -40,6 +41,483 @@ function contexts(): unknown[] {
 beforeEach(() => {
   startDesktopOperation.mockClear();
   succeedDesktopOperation.mockClear();
+});
+
+import type * as HookSourceDesktopEnvironmentPort from '../../agent-actions/desktop-environment-port';
+import type * as HookSourceDaemonHookSourceRoute from '../../lib/daemon-hook-source-route';
+import type * as HookSourceDesktopIpcCaller from '../desktop-ipc-caller';
+import type * as HookSourceDesktopRuntimeIdentity from '../desktop-runtime-identity';
+import type * as HookSourceElectronDaemonConnection from '../electron-daemon-connection';
+import type * as HookSourceElectronDaemonHealth from '../electron-daemon-health';
+import type * as HookSourceMainProcessLogging from '../../lib/main-process-logging';
+import type * as HookSourceHookSourceDispatch from '../hook-source-dispatch';
+import type * as HookSourceCoreClient from '@canopy/core-client';
+import type * as HookSourceCorePlatform from '@canopy/core-platform';
+import type * as HookSourceCoreRuntime from '@canopy/core-runtime';
+import type * as HookSourceHookSources from '@canopy/core-runtime/node/initiated-work/hook-sources';
+import type * as HookSourceProtocol from '@canopy/protocol/canopy-core';
+
+/**
+ * Electron main reads a target's hook source layers on its daemon session on
+ * macOS and Linux (CAN-9076). A host that isn't listed (Windows), a daemon
+ * latched unreachable, a daemon host that can't be set up, an unreachable
+ * daemon, a session that closes under the read, a read refused for a lapsed
+ * lease, a read the daemon failed without a typed refusal and an answer with
+ * an action main can't read back all read in process, and each such fallback
+ * logs one line with its reason and code only. A refused target is the
+ * answer and reads nothing in process. Only main's own windows are routed:
+ * a remote device's bridge, an agent action, main's own readers and a missing
+ * caller read in process (CAN-8983). The list is never routed.
+ */
+describe('daemon hook source get route (CAN-9076)', () => {
+  type CoreInitiatedWorkSourceGetParams =
+    HookSourceProtocol.CoreInitiatedWorkSourceGetParams;
+  type CoreInitiatedWorkSourceGetResult =
+    HookSourceProtocol.CoreInitiatedWorkSourceGetResult;
+  type CanopyHandlerContext = HookSourceCoreRuntime.CanopyHandlerContext;
+  type CoreInitiatedWorkSourceHandlers =
+    HookSourceHookSources.CoreInitiatedWorkSourceHandlers;
+  type RouteModule = typeof HookSourceDaemonHookSourceRoute;
+
+  // Not mocked, and read while the cases are collected.
+  // They load in their own registry, so the file's other suites find none of
+  // these modules, or what they import, already cached.
+  let agentActionCaller!: typeof HookSourceDesktopEnvironmentPort.agentActionCaller;
+  let remoteBridgeCaller!: typeof HookSourceDesktopIpcCaller.remoteBridgeCaller;
+  let LOCAL_DESKTOP_AUTHORITY_ID!: typeof HookSourceDesktopRuntimeIdentity.LOCAL_DESKTOP_AUTHORITY_ID;
+  let HOOK_SOURCE_HOST_CALLER!: typeof HookSourceHookSourceDispatch.HOOK_SOURCE_HOST_CALLER;
+  jest.isolateModules(() => {
+    ({ agentActionCaller } = jest.requireActual<
+      typeof HookSourceDesktopEnvironmentPort
+    >('../../agent-actions/desktop-environment-port'));
+    ({ remoteBridgeCaller } = jest.requireActual<
+      typeof HookSourceDesktopIpcCaller
+    >('../desktop-ipc-caller'));
+    ({ LOCAL_DESKTOP_AUTHORITY_ID } = jest.requireActual<
+      typeof HookSourceDesktopRuntimeIdentity
+    >('../desktop-runtime-identity'));
+    ({ HOOK_SOURCE_HOST_CALLER } = jest.requireActual<
+      typeof HookSourceHookSourceDispatch
+    >('../hook-source-dispatch'));
+  });
+
+  const mockGet = jest.fn<Promise<{ client: unknown }>, [unknown, unknown]>();
+  const mockFilesContext = jest.fn<Promise<unknown>, []>();
+  const mockNoteFallback = jest.fn();
+  let mockLatched = false;
+  const mockLogWarn = jest.fn();
+  let mockPlatform = 'darwin';
+
+  // The route and the classes it checks come from one registry with these
+  // doubles, so nothing outside this describe sees them.
+  let CanopyClientError: typeof HookSourceCoreClient.CanopyClientError;
+  let markUnreachable: typeof HookSourceElectronDaemonConnection.markUnreachable;
+  let DAEMON_HOOK_SOURCE_READ_PLATFORMS: RouteModule['DAEMON_HOOK_SOURCE_READ_PLATFORMS'];
+  let getHookSourceInDaemon: RouteModule['getHookSourceInDaemon'];
+  let withDaemonHookSourceRead: RouteModule['withDaemonHookSourceRead'];
+  // A cast-free double of the full daemon connection service isn't written,
+  // so daemon access is doubled with jest.doMock for this registry only.
+  const MOCKED = ['../electron-daemon-access'] as const;
+  let health: typeof HookSourceElectronDaemonHealth;
+  let logging: typeof HookSourceMainProcessLogging;
+  let platform: typeof HookSourceCorePlatform;
+  const spies: jest.SpyInstance[] = [];
+
+  beforeAll(async () => {
+    jest.doMock('../electron-daemon-access', () => ({
+      getElectronDaemonConnections: (): unknown => ({
+        get: (caller: unknown, signal: unknown) => mockGet(caller, signal),
+      }),
+      getElectronDaemonFilesContext: (): Promise<unknown> => mockFilesContext(),
+    }));
+    await jest.isolateModulesAsync(async () => {
+      health = await import('../electron-daemon-health');
+      logging = await import('../../lib/main-process-logging');
+      platform = await import('@canopy/core-platform');
+      ({ CanopyClientError } = await import('@canopy/core-client'));
+      ({ markUnreachable } = await import('../electron-daemon-connection'));
+      ({
+        DAEMON_HOOK_SOURCE_READ_PLATFORMS,
+        getHookSourceInDaemon,
+        withDaemonHookSourceRead,
+      } = await import('../../lib/daemon-hook-source-route'));
+    });
+  });
+
+  beforeEach(() => {
+    spies.push(
+      jest.spyOn(health, 'getElectronDaemonHealth').mockReturnValue({
+        setConsumerEnabled: (): void => undefined,
+        isLatched: (): boolean => mockLatched,
+        noteFallback: (...args: unknown[]): void => {
+          mockNoteFallback(...args);
+        },
+      } as unknown as ReturnType<typeof health.getElectronDaemonHealth>),
+      jest
+        .spyOn(platform, 'hostPlatformOperatingSystem')
+        .mockImplementation(
+          () =>
+            mockPlatform as ReturnType<
+              typeof platform.hostPlatformOperatingSystem
+            >,
+        ),
+      jest
+        .spyOn(logging, 'logMainProcessWarn')
+        .mockImplementation((...args: unknown[]): void => {
+          mockLogWarn(...args);
+        }),
+    );
+  });
+
+  afterEach(() => {
+    for (const spy of spies.splice(0)) spy.mockRestore();
+  });
+
+  afterAll(() => {
+    for (const name of MOCKED) jest.dontMock(name);
+  });
+
+  const PARAMS: CoreInitiatedWorkSourceGetParams = {
+    sourceKind: 'hook',
+    target: { kind: 'workspace-root', workspaceId: 'golden-ws' },
+    triggerName: 'onWorktreeCreated',
+  };
+
+  function answer(command: string): CoreInitiatedWorkSourceGetResult {
+    return {
+      sourceKind: 'hook',
+      triggerName: 'onWorktreeCreated',
+      effectiveActions: [{ type: 'command', command }],
+      layers: [
+        { sourceKey: 'local-override', status: 'absent', actions: null },
+        {
+          sourceKey: 'workspace-hook',
+          status: 'active',
+          actions: [{ type: 'command', command }],
+        },
+      ],
+    };
+  }
+  const IN_PROCESS = answer('echo in-process');
+  const ON_DAEMON = answer('echo daemon');
+
+  const mockReadInProcess = jest.fn<
+    Promise<CoreInitiatedWorkSourceGetResult>,
+    []
+  >();
+  const read = (): Promise<CoreInitiatedWorkSourceGetResult> =>
+    getHookSourceInDaemon(PARAMS, () => mockReadInProcess());
+
+  /** A daemon session double; `query` answers with `answer`. */
+  function session(
+    answerWith: () => Promise<unknown>,
+    signal: AbortSignal = new AbortController().signal,
+  ): { client: unknown; query: jest.Mock } {
+    const query = jest.fn<Promise<unknown>, [string, unknown]>(() =>
+      answerWith(),
+    );
+    return { client: { query, signal }, query };
+  }
+
+  function refusedWith(kind: string, code?: string): () => Promise<never> {
+    return () =>
+      Promise.reject(
+        new CanopyClientError({
+          kind,
+          ...(code === undefined ? {} : { code }),
+          message: `refused: ${kind}`,
+          retry: { kind: 'never' },
+        } as ConstructorParameters<typeof CanopyClientError>[0]),
+      );
+  }
+
+  const FALLBACK_LOG = '[hook-source-reads] read in process';
+
+  /** The one fallback log line: its reason and code, never a message. */
+  function expectFallbackLog(fields: Record<string, string>): void {
+    expect(mockLogWarn.mock.calls).toEqual([[FALLBACK_LOG, fields]]);
+  }
+
+  beforeEach(() => {
+    mockGet.mockReset();
+    mockFilesContext
+      .mockReset()
+      .mockResolvedValue({ authorityId: 'local', canonicalDataRoot: '/data' });
+    mockNoteFallback.mockReset();
+    mockLogWarn.mockReset();
+    mockReadInProcess.mockReset().mockResolvedValue(IN_PROCESS);
+    mockLatched = false;
+    mockPlatform = 'darwin';
+  });
+
+  it('selects macOS and Linux, and keeps Windows in process', () => {
+    expect(DAEMON_HOOK_SOURCE_READ_PLATFORMS).toEqual({
+      darwin: true,
+      linux: true,
+      win32: false,
+    });
+  });
+
+  it.each(['darwin', 'linux'])(
+    'reads on the daemon session on %s, with only the hook source read grant',
+    async (platform) => {
+      mockPlatform = platform;
+      const daemon = session(() => Promise.resolve(ON_DAEMON));
+      mockGet.mockResolvedValue({ client: daemon.client });
+
+      await expect(read()).resolves.toEqual(ON_DAEMON);
+      expect(daemon.query).toHaveBeenCalledWith(
+        'core.initiatedWork.source.get',
+        PARAMS,
+      );
+      expect(mockGet.mock.calls[0]?.[0]).toEqual({
+        principalId: 'local-desktop-user',
+        clientInstanceId: 'electron-main:hook-source-reads',
+        authorityId: 'local',
+        interfaceKind: 'desktop',
+        grants: ['core.initiatedWork.read'],
+      });
+      expect(mockReadInProcess).not.toHaveBeenCalled();
+      expect(mockLogWarn).not.toHaveBeenCalled();
+    },
+  );
+
+  it('reads in process on Windows, where the route is not selected, without asking the daemon', async () => {
+    mockPlatform = 'win32';
+    await expect(read()).resolves.toEqual(IN_PROCESS);
+    expect(mockGet).not.toHaveBeenCalled();
+  });
+
+  it('reads in process on a host the table does not list', async () => {
+    mockPlatform = 'freebsd';
+    await expect(read()).resolves.toEqual(IN_PROCESS);
+    expect(mockGet).not.toHaveBeenCalled();
+  });
+
+  it('reads in process while the daemon is latched unreachable, without asking it', async () => {
+    mockLatched = true;
+    await expect(read()).resolves.toEqual(IN_PROCESS);
+    expect(mockGet).not.toHaveBeenCalled();
+  });
+
+  it('reads in process when the daemon is unreachable, and notes the fallback', async () => {
+    mockGet.mockRejectedValue(
+      markUnreachable(new Error('down'), 'connection_lost'),
+    );
+    await expect(read()).resolves.toEqual(IN_PROCESS);
+    expect(mockNoteFallback).toHaveBeenCalledWith(
+      'hook_source_reads',
+      'connection_lost',
+    );
+    expectFallbackLog({ reason: 'connection_lost' });
+  });
+
+  it('reads in process when the daemon host cannot be set up, and notes the fallback', async () => {
+    mockFilesContext.mockRejectedValue(new Error('no prepared data root'));
+    await expect(read()).resolves.toEqual(IN_PROCESS);
+    expect(mockGet).not.toHaveBeenCalled();
+    expect(mockNoteFallback).toHaveBeenCalledWith(
+      'hook_source_reads',
+      'host_unavailable',
+    );
+    expectFallbackLog({ reason: 'host_unavailable' });
+  });
+
+  it('reads in process when the session closes under the read', async () => {
+    const closed = new AbortController();
+    const daemon = session(() => {
+      closed.abort();
+      return Promise.reject(new Error('session closed'));
+    }, closed.signal);
+    mockGet.mockResolvedValue({ client: daemon.client });
+    await expect(read()).resolves.toEqual(IN_PROCESS);
+    expect(mockNoteFallback).toHaveBeenCalledWith(
+      'hook_source_reads',
+      'connection_lost',
+    );
+    expectFallbackLog({ reason: 'connection_lost' });
+  });
+
+  it.each<[string, string, string | undefined, string, string]>([
+    ['a lapsed lease', 'not_found', undefined, 'lease_lapsed', 'not_found'],
+    [
+      'a failure with no typed refusal',
+      'internal',
+      undefined,
+      'untyped_failure',
+      'internal',
+    ],
+    [
+      'a coded failure with no typed refusal',
+      'internal',
+      'core.runtime.internal',
+      'untyped_failure',
+      'core.runtime.internal',
+    ],
+  ])(
+    'reads in process when the daemon refuses the read for %s, and logs it',
+    async (_label, kind, code, reason, logged) => {
+      const daemon = session(refusedWith(kind, code));
+      mockGet.mockResolvedValue({ client: daemon.client });
+      await expect(read()).resolves.toEqual(IN_PROCESS);
+      expect(daemon.query).toHaveBeenCalledTimes(1);
+      expect(mockReadInProcess).toHaveBeenCalledTimes(1);
+      expect(mockNoteFallback).not.toHaveBeenCalled();
+      expectFallbackLog({ reason, code: logged });
+      expect(JSON.stringify(mockLogWarn.mock.calls)).not.toContain('refused:');
+    },
+  );
+
+  it('answers a refused target and reads nothing in process', async () => {
+    const daemon = session(
+      refusedWith(
+        'invalid_argument',
+        'core.initiatedWork.source.invalidTarget',
+      ),
+    );
+    mockGet.mockResolvedValue({ client: daemon.client });
+    await expect(read()).rejects.toMatchObject({
+      payload: {
+        kind: 'invalid_argument',
+        code: 'core.initiatedWork.source.invalidTarget',
+      },
+    });
+    expect(mockReadInProcess).not.toHaveBeenCalled();
+    expect(mockNoteFallback).not.toHaveBeenCalled();
+    expect(mockLogWarn).not.toHaveBeenCalled();
+  });
+
+  it('reads in process when the daemon answers an action main cannot read back as stored, and logs it as a normalizer mismatch', async () => {
+    const unreadable: CoreInitiatedWorkSourceGetResult = {
+      ...ON_DAEMON,
+      layers: [
+        {
+          sourceKey: 'workspace-hook',
+          status: 'active',
+          actions: [{ type: 'command' }],
+        },
+      ],
+    };
+    mockGet.mockResolvedValue({
+      client: session(() => Promise.resolve(unreadable)).client,
+    });
+    await expect(read()).resolves.toEqual(IN_PROCESS);
+    expect(mockReadInProcess).toHaveBeenCalledTimes(1);
+    expect(mockLogWarn.mock.calls).toEqual([
+      [
+        '[hook-source-reads] daemon and main normalizers disagree; read in process',
+        { reason: 'normalizer_mismatch' },
+      ],
+    ]);
+  });
+
+  const LOCAL_WINDOW = {
+    principalId: 'local-desktop-user',
+    clientInstanceId: 'electron-web-contents:1',
+    authorityId: LOCAL_DESKTOP_AUTHORITY_ID,
+    interfaceKind: 'desktop',
+    grants: ['core.initiatedWork.read'],
+  } as const;
+  /** The renderer relay's caller for the main window, as the relay dispatches it. */
+  const RELAY_MAIN = {
+    ...LOCAL_WINDOW,
+    principalId: 'local-desktop-renderer:main',
+    clientInstanceId: 'renderer-relay:00000000-0000-4000-8000-000000000003',
+  } as const;
+
+  function routedHandlers(
+    get: jest.Mock,
+    list: jest.Mock = jest.fn(),
+  ): CoreInitiatedWorkSourceHandlers {
+    return withDaemonHookSourceRead({
+      queries: {
+        'core.initiatedWork.source.get': get,
+        'core.initiatedWork.source.list': list,
+      },
+    });
+  }
+
+  it.each([
+    [
+      "a remote device's bridge",
+      {
+        caller: remoteBridgeCaller(
+          { controllerDeviceId: 'phone-1', bridgeId: 7 },
+          ['core.initiatedWork.read'],
+        ),
+      },
+    ],
+    [
+      'an agent action',
+      {
+        caller: agentActionCaller(
+          { scope: { chatId: 'chat-1' } } as Parameters<
+            typeof agentActionCaller
+          >[0],
+          ['core.initiatedWork.read'],
+        ),
+      },
+    ],
+    ["main's own hook source readers", { caller: HOOK_SOURCE_HOST_CALLER }],
+    [
+      'the local principal on another authority',
+      { caller: { ...LOCAL_WINDOW, authorityId: 'another-authority' } },
+    ],
+    [
+      'a relay surface of no main window',
+      {
+        caller: { ...RELAY_MAIN, principalId: 'local-desktop-renderer:other' },
+      },
+    ],
+    ['a context without a caller', {}],
+  ])(
+    'reads the layers of %s in process, never opening a daemon session',
+    async (_label, context) => {
+      const get = jest.fn(() => Promise.resolve(IN_PROCESS));
+      const routed = routedHandlers(get);
+      mockGet.mockResolvedValue({
+        client: session(() => Promise.resolve(ON_DAEMON)).client,
+      });
+      const handlerContext = context as CanopyHandlerContext;
+
+      await expect(
+        routed.queries['core.initiatedWork.source.get'](PARAMS, handlerContext),
+      ).resolves.toEqual(IN_PROCESS);
+      expect(get).toHaveBeenCalledWith(PARAMS, handlerContext);
+      expect(mockFilesContext).not.toHaveBeenCalled();
+      expect(mockGet).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([
+    ['a main window', LOCAL_WINDOW],
+    ["the main window's relay", RELAY_MAIN],
+    [
+      "the App Advisor window's relay",
+      { ...RELAY_MAIN, principalId: 'local-desktop-renderer:app-advisor' },
+    ],
+  ])('reads the layers of %s on the daemon', async (_label, caller) => {
+    const get = jest.fn(() => Promise.resolve(IN_PROCESS));
+    const routed = routedHandlers(get);
+    mockGet.mockResolvedValue({
+      client: session(() => Promise.resolve(ON_DAEMON)).client,
+    });
+
+    await expect(
+      routed.queries['core.initiatedWork.source.get'](PARAMS, {
+        caller,
+      } as unknown as CanopyHandlerContext),
+    ).resolves.toEqual(ON_DAEMON);
+    expect(get).not.toHaveBeenCalled();
+  });
+
+  it("routes only a window's get: the list runs in process unchanged", () => {
+    const get = jest.fn();
+    const list = jest.fn();
+    const routed = routedHandlers(get, list);
+    expect(routed.queries['core.initiatedWork.source.list']).toBe(list);
+    expect(routed.queries['core.initiatedWork.source.get']).not.toBe(get);
+  });
 });
 
 describe('daemon route outcome telemetry (CAN-5093)', () => {
@@ -709,6 +1187,835 @@ describe('one route decision is recorded exactly once (CAN-5093)', () => {
   });
 });
 
+// CAN-9057: types for the catalog source list blocks below, which load their
+// modules in beforeAll with their own module mocks.
+import type * as CatalogClientModule from '@canopy/core-client';
+import type * as CatalogConnectionModule from '../electron-daemon-connection';
+import type * as CatalogCustomizeModule from '../../lib/customize-discovery-enabled';
+import type * as CatalogDaemonModule from '../../../../../core-daemon/src/catalog-source-list';
+import type * as CatalogE2eGateModule from '../../lib/e2e-gate';
+import type * as CatalogFsModule from 'node:fs';
+import type * as CatalogHostModule from '../core-catalog-host';
+import type * as CatalogIdentityModule from '../desktop-runtime-identity';
+import type * as CatalogIpcCallerModule from '../desktop-ipc-caller';
+import type * as CatalogLoggingModule from '../../lib/main-process-logging';
+import type * as CatalogMutationHostModule from '../core-catalog-mutation-host';
+import type * as CatalogOsModule from 'node:os';
+import type * as CatalogPathModule from 'node:path';
+import type * as CatalogPathsModule from '../../lib/paths';
+import type * as CatalogPluginServiceModule from '../../plugins/plugin-service';
+import type * as CatalogPlatformModule from '@canopy/core-platform';
+import type * as CatalogPreferenceDefaultsModule from '@canopy/desktop-shared/node/preferences/defaults';
+import type * as CatalogPreferencesModule from '../../lib/preferences-store';
+import type * as CatalogReadHealthModule from '@canopy/execution-engine/node/plugins/catalog-read-health';
+import type * as CatalogRouteModule from '../../lib/daemon-catalog-source-route';
+import type * as CatalogRuntimeCatalogModule from '@canopy/core-runtime/node/catalog';
+import type * as CatalogRuntimeModule from '@canopy/core-runtime';
+
+describe('core.catalog.source.list daemon route (CAN-9057)', () => {
+  type CanopyHandlerContext = CatalogRuntimeModule.CanopyHandlerContext;
+
+  // Plain values the case tables use while the file is collected.
+  const { LOCAL_DESKTOP_AUTHORITY_ID } = jest.requireActual<
+    typeof CatalogIdentityModule
+  >('../desktop-runtime-identity');
+  const { remoteBridgeCaller } = jest.requireActual<
+    typeof CatalogIpcCallerModule
+  >('../desktop-ipc-caller');
+
+  const mockGet = jest.fn<Promise<{ client: unknown }>, [unknown, unknown]>();
+  const mockFilesContext = jest.fn<Promise<unknown>, []>();
+  const mockNoteFallback = jest.fn();
+  let mockLatched = false;
+  let mockPlatform: string | undefined;
+  let mockDataDir = '/data';
+  const mockRefreshStates: { running: boolean; generation: number }[] = [];
+  const mockWarn = jest.fn<void, [string, unknown]>();
+  // Daemon access and health have no cast-free typed double, and the
+  // unlisted-host row needs a platform outside PlatformOperatingSystem, so
+  // these three stay module mocks for this block.
+  const MOCKED = [
+    '../electron-daemon-access',
+    '../electron-daemon-health',
+    '@canopy/core-platform',
+  ];
+
+  let paths: typeof CatalogPathsModule;
+  let mutationHost: typeof CatalogMutationHostModule;
+  let logging: typeof CatalogLoggingModule;
+  const spies: jest.SpyInstance[] = [];
+  let CanopyClientError: typeof CatalogClientModule.CanopyClientError;
+  let CanopyOperationError: typeof CatalogRuntimeModule.CanopyOperationError;
+  let markUnreachable: typeof CatalogConnectionModule.markUnreachable;
+  let DAEMON_CATALOG_SOURCE_PLATFORMS: typeof CatalogRouteModule.DAEMON_CATALOG_SOURCE_PLATFORMS;
+  let readCatalogSourcesInDaemon: typeof CatalogRouteModule.readCatalogSourcesInDaemon;
+  let withDaemonCatalogSourceList: typeof CatalogRouteModule.withDaemonCatalogSourceList;
+
+  beforeAll(async () => {
+    jest.doMock('../electron-daemon-access', () => ({
+      getElectronDaemonConnections: (): unknown => ({
+        get: (caller: unknown, signal: unknown) => mockGet(caller, signal),
+      }),
+      getElectronDaemonFilesContext: (): Promise<unknown> => mockFilesContext(),
+    }));
+    jest.doMock('../electron-daemon-health', () => ({
+      getElectronDaemonHealth: (): unknown => ({
+        setConsumerEnabled: (): void => undefined,
+        isLatched: (): boolean => mockLatched,
+        noteFallback: (...args: unknown[]): void => {
+          mockNoteFallback(...args);
+        },
+      }),
+    }));
+    jest.doMock('@canopy/core-platform', () => {
+      const actual = jest.requireActual<typeof CatalogPlatformModule>(
+        '@canopy/core-platform',
+      );
+      return {
+        ...actual,
+        hostPlatformOperatingSystem: (): string =>
+          mockPlatform ?? actual.hostPlatformOperatingSystem(),
+      };
+    });
+    await jest.isolateModulesAsync(async () => {
+      paths = await import('../../lib/paths');
+      mutationHost = await import('../core-catalog-mutation-host');
+      logging = await import('../../lib/main-process-logging');
+      ({ CanopyClientError } = await import('@canopy/core-client'));
+      ({ CanopyOperationError } = await import('@canopy/core-runtime'));
+      ({ markUnreachable } = await import('../electron-daemon-connection'));
+      ({
+        DAEMON_CATALOG_SOURCE_PLATFORMS,
+        readCatalogSourcesInDaemon,
+        withDaemonCatalogSourceList,
+      } = await import('../../lib/daemon-catalog-source-route'));
+    });
+  });
+
+  afterAll(() => {
+    for (const name of MOCKED) jest.dontMock(name);
+  });
+
+  const PARAMS = { includeDisabled: true };
+  const IN_PROCESS = { sources: [], revision: 1 };
+  const ON_DAEMON = { sources: [], revision: 2 };
+  const mockReadInProcess = jest.fn<Promise<typeof IN_PROCESS>, []>();
+
+  const read = (): Promise<unknown> =>
+    readCatalogSourcesInDaemon(PARAMS, () => mockReadInProcess());
+
+  /** A daemon session double; `query` answers with `answer`. */
+  function session(
+    answer: () => Promise<unknown>,
+    signal: AbortSignal = new AbortController().signal,
+  ): { client: unknown; query: jest.Mock } {
+    const query = jest.fn<Promise<unknown>, [string, unknown]>(() => answer());
+    return { client: { query, signal }, query };
+  }
+
+  function context(
+    caller: CanopyHandlerContext['caller'],
+  ): CanopyHandlerContext {
+    return {
+      requestId: 'catalog-source-route',
+      metadata: {},
+      signal: new AbortController().signal,
+      caller,
+    };
+  }
+
+  const WINDOW_CALLER = {
+    principalId: 'local-desktop-user',
+    clientInstanceId: 'electron-web-contents:7',
+    authorityId: LOCAL_DESKTOP_AUTHORITY_ID,
+    interfaceKind: 'desktop',
+    grants: ['core.catalog.read'],
+  } satisfies CanopyHandlerContext['caller'];
+
+  /** The codes and reasons logged for in-process fallbacks. */
+  const logged = (): unknown[] => mockWarn.mock.calls.map((call) => call[1]);
+
+  beforeEach(() => {
+    mockGet.mockReset();
+    mockFilesContext.mockReset();
+    mockFilesContext.mockResolvedValue({
+      authorityId: 'local',
+      canonicalDataRoot: '/data',
+    });
+    mockNoteFallback.mockReset();
+    mockWarn.mockReset();
+    mockReadInProcess.mockReset();
+    mockReadInProcess.mockResolvedValue(IN_PROCESS);
+    mockRefreshStates.length = 0;
+    mockLatched = false;
+    mockPlatform = 'darwin';
+    mockDataDir = '/data';
+    spies.push(
+      jest
+        .spyOn(paths, 'getDataDir')
+        .mockImplementation((): string => mockDataDir),
+      jest
+        .spyOn(mutationHost, 'catalogRefreshState')
+        .mockImplementation(
+          (): { running: boolean; generation: number } =>
+            mockRefreshStates.shift() ?? { running: false, generation: 0 },
+        ),
+      jest
+        .spyOn(logging, 'logMainProcessWarn')
+        .mockImplementation((message: string, detail?: unknown): void => {
+          mockWarn(message, detail);
+        }),
+    );
+  });
+
+  afterEach(() => {
+    for (const spy of spies.splice(0)) spy.mockRestore();
+    mockPlatform = undefined;
+    mockDataDir = '/data';
+    mockRefreshStates.length = 0;
+  });
+
+  it('selects macOS and Linux only', () => {
+    expect(DAEMON_CATALOG_SOURCE_PLATFORMS).toEqual({
+      darwin: true,
+      linux: true,
+      win32: false,
+    });
+  });
+
+  it.each(['darwin', 'linux'])(
+    "answers with the daemon's sources on %s, on main's catalog read session",
+    async (platform) => {
+      mockPlatform = platform;
+      const daemon = session(() => Promise.resolve(ON_DAEMON));
+      mockGet.mockResolvedValue({ client: daemon.client });
+
+      await expect(read()).resolves.toEqual(ON_DAEMON);
+      expect(daemon.query).toHaveBeenCalledWith(
+        'core.catalog.source.list',
+        PARAMS,
+      );
+      expect(mockGet.mock.calls[0]?.[0]).toMatchObject({
+        principalId: 'local-desktop-user',
+        clientInstanceId: 'electron-main:catalog-source-list',
+        authorityId: 'local',
+        interfaceKind: 'desktop',
+        grants: ['core.catalog.read'],
+      });
+      expect(mockReadInProcess).not.toHaveBeenCalled();
+      expect(mockWarn).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(['win32', 'freebsd'])(
+    'reads in process on %s without asking the daemon',
+    async (platform) => {
+      mockPlatform = platform;
+      await expect(read()).resolves.toEqual(IN_PROCESS);
+      expect(mockGet).not.toHaveBeenCalled();
+    },
+  );
+
+  it('reads in process while the daemon is latched unreachable, without asking it', async () => {
+    mockLatched = true;
+    await expect(read()).resolves.toEqual(IN_PROCESS);
+    expect(mockGet).not.toHaveBeenCalled();
+  });
+
+  it('reads in process while a refresh runs, without asking the daemon, and logs it', async () => {
+    mockRefreshStates.push({ running: true, generation: 4 });
+    await expect(read()).resolves.toEqual(IN_PROCESS);
+    expect(mockGet).not.toHaveBeenCalled();
+    expect(logged()).toEqual([
+      { code: 'refresh_running', reason: 'a catalog refresh is running' },
+    ]);
+  });
+
+  it('drops an answer a refresh started or ended under and reads in process', async () => {
+    mockRefreshStates.push(
+      { running: false, generation: 4 },
+      { running: true, generation: 5 },
+    );
+    const daemon = session(() => Promise.resolve(ON_DAEMON));
+    mockGet.mockResolvedValue({ client: daemon.client });
+
+    await expect(read()).resolves.toEqual(IN_PROCESS);
+    expect(daemon.query).toHaveBeenCalled();
+    expect(logged()).toEqual([
+      { code: 'refresh_changed', reason: 'a catalog refresh started or ended' },
+    ]);
+  });
+
+  it('reads in process for a data root main spells differently', async () => {
+    mockDataDir = '/other-spelling/data';
+    await expect(read()).resolves.toEqual(IN_PROCESS);
+    expect(mockGet).not.toHaveBeenCalled();
+    expect(logged()).toEqual([
+      { code: 'data_root_mismatch', reason: 'another data root spelling' },
+    ]);
+  });
+
+  it('reads in process when the daemon host cannot be set up, and notes the fallback', async () => {
+    mockFilesContext.mockRejectedValue(new Error('no trusted host'));
+    await expect(read()).resolves.toEqual(IN_PROCESS);
+    expect(mockNoteFallback).toHaveBeenCalledWith(
+      'catalog_source_list',
+      'host_unavailable',
+    );
+    expect(logged()).toEqual([
+      { code: 'daemon_unreachable', reason: 'host_unavailable' },
+    ]);
+  });
+
+  it('reads in process when the daemon is found unreachable', async () => {
+    mockGet.mockRejectedValue(
+      markUnreachable(new Error('refused'), 'connect_timeout'),
+    );
+    await expect(read()).resolves.toEqual(IN_PROCESS);
+    expect(mockNoteFallback).toHaveBeenCalledWith(
+      'catalog_source_list',
+      'connect_timeout',
+    );
+  });
+
+  it('reads in process when the session closes under the read', async () => {
+    const closed = new AbortController();
+    const daemon = session(() => {
+      closed.abort();
+      return Promise.reject(new Error('socket closed'));
+    }, closed.signal);
+    mockGet.mockResolvedValue({ client: daemon.client });
+    await expect(read()).resolves.toEqual(IN_PROCESS);
+    expect(mockNoteFallback).toHaveBeenCalledWith(
+      'catalog_source_list',
+      'connection_lost',
+    );
+  });
+
+  it.each(['not_found', 'capability_unavailable'] as const)(
+    'reads in process on a %s refusal and logs it',
+    async (kind) => {
+      const daemon = session(() =>
+        Promise.reject(
+          new CanopyClientError({
+            kind,
+            message: 'declined',
+            retry: { kind: 'never' },
+          }),
+        ),
+      );
+      mockGet.mockResolvedValue({ client: daemon.client });
+      await expect(read()).resolves.toEqual(IN_PROCESS);
+      expect(logged()).toEqual([{ code: 'daemon_declined', reason: kind }]);
+    },
+  );
+
+  it('answers any other refusal without reading in process', async () => {
+    const daemon = session(() =>
+      Promise.reject(
+        new CanopyClientError({
+          kind: 'unavailable',
+          code: 'core.catalog.sourceUnavailable',
+          message: 'The sources cannot be read right now.',
+          retry: { kind: 'same_request' },
+        }),
+      ),
+    );
+    mockGet.mockResolvedValue({ client: daemon.client });
+    const refusal: unknown = await read().catch((error: unknown) => error);
+    expect(refusal).toBeInstanceOf(CanopyOperationError);
+    expect(refusal).toMatchObject({
+      payload: { kind: 'unavailable', code: 'core.catalog.sourceUnavailable' },
+    });
+    expect(mockReadInProcess).not.toHaveBeenCalled();
+  });
+
+  it('logs a fallback with its code and reason only, never the request or a path', async () => {
+    mockDataDir = '/secret/data';
+    await read();
+    expect(mockWarn).toHaveBeenCalledTimes(1);
+    const [message, detail] = mockWarn.mock.calls[0] ?? [];
+    expect(message).toBe('Catalog source list read in process');
+    expect(detail).toEqual({
+      code: 'data_root_mismatch',
+      reason: 'another data root spelling',
+    });
+    expect(JSON.stringify(mockWarn.mock.calls)).not.toContain('/secret');
+    expect(JSON.stringify(mockWarn.mock.calls)).not.toContain(
+      'includeDisabled',
+    );
+  });
+
+  describe('withDaemonCatalogSourceList', () => {
+    const inProcess = jest.fn(
+      (): Promise<typeof IN_PROCESS> => Promise.resolve(IN_PROCESS),
+    );
+    beforeEach(() => inProcess.mockClear());
+
+    it("routes main's window caller to the daemon", async () => {
+      const daemon = session(() => Promise.resolve(ON_DAEMON));
+      mockGet.mockResolvedValue({ client: daemon.client });
+      await expect(
+        withDaemonCatalogSourceList(inProcess)(PARAMS, context(WINDOW_CALLER)),
+      ).resolves.toEqual(ON_DAEMON);
+      expect(inProcess).not.toHaveBeenCalled();
+    });
+
+    it.each<[string, CanopyHandlerContext['caller']]>([
+      [
+        "a remote device's bridge",
+        remoteBridgeCaller({ controllerDeviceId: 'phone-1', bridgeId: 7 }, [
+          'core.catalog.read',
+        ]),
+      ],
+      [
+        "the agent tools' principal",
+        {
+          ...WINDOW_CALLER,
+          principalId: 'desktop-file-comment-tools',
+          clientInstanceId: 'desktop-main',
+        },
+      ],
+      [
+        'the local principal on another authority',
+        { ...WINDOW_CALLER, authorityId: 'another-authority' },
+      ],
+    ])(
+      'reads in process for %s, without asking the daemon',
+      async (_name, caller) => {
+        await expect(
+          withDaemonCatalogSourceList(inProcess)(PARAMS, context(caller)),
+        ).resolves.toEqual(IN_PROCESS);
+        expect(mockGet).not.toHaveBeenCalled();
+        expect(inProcess).toHaveBeenCalled();
+      },
+    );
+  });
+});
+
+describe('catalog source list parity with Electron main (CAN-9057)', () => {
+  type SourceListQuery = ReturnType<
+    typeof CatalogRuntimeCatalogModule.createCoreCatalogSourceListQuery
+  >;
+  const fs = jest.requireActual<typeof CatalogFsModule>('node:fs');
+  const os = jest.requireActual<typeof CatalogOsModule>('node:os');
+  const path = jest.requireActual<typeof CatalogPathModule>('node:path');
+
+  let root: string;
+  let previousDataDir: string | undefined;
+  // These stand in for what Electron main's plugin service reaches beyond the
+  // plugin cache, while this block loads it.
+  const MOCKED = [
+    '../electron-daemon-access',
+    '../electron-daemon-health',
+    '../../ipc/register',
+    '../../lib/git',
+    '../../plugins/invocable-inventory-service',
+    '../../agents/claude-process-host-runner',
+    '../../plugins/codex-plugin-materialization-runner',
+    '../../plugins/codex-marketplace-service',
+    '../../plugins/plugin-service',
+  ];
+
+  let logging: typeof CatalogLoggingModule;
+  let e2eGate: typeof CatalogE2eGateModule;
+  let customize: typeof CatalogCustomizeModule;
+  let preferencesStore: typeof CatalogPreferencesModule;
+  const spies: jest.SpyInstance[] = [];
+  let pluginService: typeof CatalogPluginServiceModule;
+  let createCoreCatalogSourceListQuery: typeof CatalogRuntimeCatalogModule.createCoreCatalogSourceListQuery;
+  let createDesktopCatalogHost: typeof CatalogHostModule.createDesktopCatalogHost;
+  let listDaemonCatalogSources: typeof CatalogDaemonModule.listDaemonCatalogSources;
+  let readPluginCatalogAsync: typeof CatalogReadHealthModule.readPluginCatalogAsync;
+  let DEFAULT_PREFERENCES: typeof CatalogPreferenceDefaultsModule.DEFAULT_PREFERENCES;
+
+  // Electron main's host loads the plugin service lazily; load it once up front.
+  beforeAll(async () => {
+    jest.doMock('../electron-daemon-access', () => ({
+      getElectronDaemonConnections: jest.fn(),
+      getElectronDaemonFilesContext: jest.fn(),
+    }));
+    jest.doMock('../electron-daemon-health', () => ({
+      getElectronDaemonHealth: (): unknown => ({
+        setConsumerEnabled: (): void => undefined,
+        isLatched: (): boolean => false,
+        noteFallback: (): void => undefined,
+      }),
+    }));
+    jest.doMock('../../ipc/register', () => ({
+      registerIpcHandler: jest.fn(),
+    }));
+    jest.doMock('../../lib/git', () => ({
+      cloneRepo: jest.fn(),
+      getHeadCommitSha: jest.fn(),
+      getRemoteHeadCommitSha: jest.fn(),
+    }));
+    jest.doMock('../../plugins/invocable-inventory-service', () => ({
+      refreshInvocableInventoryAfterMutation: jest.fn(),
+    }));
+    jest.doMock('../../agents/claude-process-host-runner', () => ({
+      runClaudeCliProcessOffMain: jest.fn(),
+    }));
+    jest.doMock('../../plugins/codex-plugin-materialization-runner', () => ({
+      materializeCodexPluginsOffMain: jest.fn(),
+    }));
+    jest.doMock('../../plugins/codex-marketplace-service', () => ({
+      isStructuralCodexMarketplaceFailure: jest.fn(),
+      addCodexMarketplace: jest.fn(),
+      removeCodexMarketplace: jest.fn(),
+      resolveCodexPluginInstallRoots: jest.fn(),
+      upgradeCodexMarketplace: jest.fn(),
+      installCodexPlugin: jest.fn(),
+      uninstallCodexPlugin: jest.fn(),
+      readCodexMarketplaceInstallMetadata: jest.fn(),
+      listCodexPlugins: jest.fn(),
+      refreshCuratedCodexPlugins: jest.fn(),
+    }));
+    await jest.isolateModulesAsync(async () => {
+      logging = await import('../../lib/main-process-logging');
+      e2eGate = await import('../../lib/e2e-gate');
+      customize = await import('../../lib/customize-discovery-enabled');
+      preferencesStore = await import('../../lib/preferences-store');
+      pluginService = await import('../../plugins/plugin-service');
+      ({ createCoreCatalogSourceListQuery } =
+        await import('@canopy/core-runtime/node/catalog'));
+      ({ createDesktopCatalogHost } = await import('../core-catalog-host'));
+      ({ listDaemonCatalogSources } =
+        await import('../../../../../core-daemon/src/catalog-source-list'));
+      ({ readPluginCatalogAsync } =
+        await import('@canopy/execution-engine/node/plugins/catalog-read-health'));
+      ({ DEFAULT_PREFERENCES } =
+        await import('@canopy/desktop-shared/node/preferences/defaults'));
+    });
+    // The host imports the plugin service when it lists sources, after the
+    // isolated load; hand it this block's copy.
+    jest.doMock('../../plugins/plugin-service', () => pluginService);
+  }, 60_000);
+
+  afterAll(() => {
+    for (const name of MOCKED) jest.dontMock(name);
+  });
+
+  beforeEach(() => {
+    root = fs.realpathSync(
+      fs.mkdtempSync(path.join(os.tmpdir(), 'catalog-sources-')),
+    );
+    previousDataDir = process.env.CANOPY_DATA_DIR;
+    process.env.CANOPY_DATA_DIR = root;
+    spies.push(
+      jest
+        .spyOn(logging, 'logMainProcessWarn')
+        .mockImplementation((): void => undefined),
+      jest.spyOn(e2eGate, 'isE2eBuild').mockReturnValue(true),
+      jest
+        .spyOn(customize, 'isCustomizeDiscoveryEnabledInMain')
+        .mockResolvedValue(false),
+      jest
+        .spyOn(preferencesStore, 'readPreferencesFile')
+        .mockResolvedValue({ ...DEFAULT_PREFERENCES }),
+    );
+  });
+
+  afterEach(() => {
+    for (const spy of spies.splice(0)) spy.mockRestore();
+    if (previousDataDir === undefined) delete process.env.CANOPY_DATA_DIR;
+    else process.env.CANOPY_DATA_DIR = previousDataDir;
+    fs.rmSync(root, {
+      recursive: true,
+      force: true,
+      maxRetries: 5,
+      retryDelay: 100,
+    });
+  });
+
+  const CHECKED = '2026-12-01T00:00:00.000Z';
+
+  function status(
+    provider: 'claude' | 'codex',
+    accepted: boolean,
+    lastCheckedAt: string,
+  ): Record<string, unknown> {
+    return {
+      provider,
+      state: accepted ? 'valid' : 'invalid',
+      accepted,
+      pluginCount: accepted ? 1 : 0,
+      lastCheckedAt,
+    };
+  }
+
+  function plugin(marketplaceId: string, version: string): unknown {
+    const sourcePath = path.join(root, 'plugin-cache', marketplaceId, 'p');
+    return {
+      name: 'p',
+      marketplaceId,
+      sourcePath,
+      version,
+      providerSupport: { claude: 'native', codex: 'none' },
+      facets: {
+        claude: {
+          name: 'p',
+          sourcePath,
+          installLocation: sourcePath,
+          provider: 'claude',
+          mode: 'native',
+        },
+      },
+    };
+  }
+
+  function marketplace(
+    id: string,
+    fields: Record<string, unknown> = {},
+  ): Record<string, unknown> {
+    return {
+      id,
+      name: `${id} name`,
+      sourceType: 'github',
+      sourceUrl: `https://github.com/owner/${id}`,
+      installLocation: path.join(root, 'marketplaces', id),
+      pluginCount: 1,
+      validProviders: ['claude'],
+      providerStatus: {
+        claude: status('claude', true, CHECKED),
+        codex: status('codex', false, ''),
+      },
+      plugins: [plugin(id, '1.0.0')],
+      ...fields,
+    };
+  }
+
+  const marketplaces = (): unknown[] => [
+    marketplace('builtin', { builtIn: true, sourceType: 'builtin' }),
+    marketplace('curated', { curated: true, sourceType: 'curated' }),
+    marketplace('url'),
+    marketplace('git-suffix', {
+      sourceUrl: 'https://www.github.com/owner/two.git/tree/main',
+    }),
+    marketplace('shorthand', { sourceUrl: 'owner/three' }),
+    marketplace('dot-git', { sourceUrl: 'https://github.com/owner/five.git' }),
+    marketplace('http', { sourceUrl: 'http://github.com/owner/six' }),
+    marketplace('trailing-path', {
+      sourceUrl: 'https://github.com/owner/seven/tree/main',
+    }),
+    marketplace('padded', { sourceUrl: '  https://github.com/owner/eight  ' }),
+    marketplace('upper-host', { sourceUrl: 'HTTPS://GitHub.com/owner/nine' }),
+    marketplace('deep-shorthand', { sourceUrl: 'owner/ten/extra' }),
+    marketplace('other-host', { sourceUrl: 'https://gitlab.com/owner/four' }),
+    marketplace('directory', {
+      sourceType: 'directory',
+      sourceUrl: '/plugins',
+    }),
+    marketplace('canopy-chat-plugins'),
+    marketplace('disabled', {
+      validProviders: [],
+      providerStatus: {
+        claude: status('claude', false, CHECKED),
+        codex: status('codex', false, '2026-12-02T00:00:00.000Z'),
+      },
+    }),
+    marketplace('codex-only', {
+      validProviders: ['codex'],
+      providerStatus: {
+        claude: status('claude', false, ''),
+        codex: status('codex', true, ''),
+      },
+    }),
+  ];
+
+  function writeCache(value: unknown): void {
+    fs.writeFileSync(
+      path.join(root, 'plugins-cache.json'),
+      typeof value === 'string' ? value : JSON.stringify(value),
+    );
+  }
+
+  const inProcess = (): SourceListQuery =>
+    createCoreCatalogSourceListQuery(createDesktopCatalogHost());
+  const daemon = (): SourceListQuery =>
+    createCoreCatalogSourceListQuery({
+      listSources: () => listDaemonCatalogSources(root),
+    });
+
+  type Params = Parameters<SourceListQuery>[0];
+  type Context = Parameters<SourceListQuery>[1];
+  const CONTEXT: Context = {
+    requestId: 'catalog-source-golden',
+    metadata: {},
+    signal: new AbortController().signal,
+    caller: {
+      principalId: 'local-desktop-user',
+      clientInstanceId: 'catalog-source-golden',
+      authorityId: 'authority',
+      interfaceKind: 'desktop',
+      grants: ['core.catalog.read'],
+    },
+  };
+
+  async function answer(
+    query: SourceListQuery,
+    params: Params,
+  ): Promise<unknown> {
+    return Promise.resolve(query(params, CONTEXT)).then(
+      (result) => ({ result }),
+      (error: unknown) => {
+        const refused: unknown = Reflect.get(Object(error), 'payload');
+        return { refused };
+      },
+    );
+  }
+
+  /** Every file under `dir` with its size and modification time. */
+  function tree(dir: string): string[] {
+    if (!fs.existsSync(dir)) return [];
+    return fs
+      .readdirSync(dir, { recursive: true, encoding: 'utf8' })
+      .map((relative) => {
+        const stat = fs.statSync(path.join(dir, relative));
+        return `${relative} ${stat.isDirectory() ? 'dir' : stat.size} ${stat.mtimeMs}`;
+      })
+      .sort();
+  }
+
+  const settleLeaseFlush = (): Promise<void> =>
+    new Promise((done) => setTimeout(done, 300));
+
+  describe('core.catalog.source.list on the daemon matches Electron main (CAN-9057)', () => {
+    it.each<[string, Params]>([
+      ['no filter', {}],
+      ['disabled sources too', { includeDisabled: true }],
+      ['codex sources', { providers: ['codex'] }],
+      [
+        'claude sources with disabled',
+        { providers: ['claude'], includeDisabled: true },
+      ],
+      ['a workspace scope', { scope: { workspaceId: 'workspace' } }],
+      ['a worktree scope (refused)', { scope: { worktreeId: 'worktree' } }],
+    ])('answers the same rows and revision: %s', async (_name, params) => {
+      writeCache({
+        version: 2,
+        lastRefreshed: CHECKED,
+        marketplaces: marketplaces(),
+      });
+      const main = await answer(inProcess(), params);
+      expect(await answer(daemon(), params)).toEqual(main);
+    });
+
+    it('lists each expressible GitHub locator through the shared parser, and omits the legacy chat marketplace, unparsable and non-GitHub sources', async () => {
+      writeCache({
+        version: 2,
+        lastRefreshed: CHECKED,
+        marketplaces: marketplaces(),
+      });
+      const { sources } = await daemon()({ includeDisabled: true }, CONTEXT);
+      expect(
+        sources.map((source) => [source.sourceId, source.locator]),
+      ).toEqual([
+        ['builtin', { kind: 'builtin', builtinId: 'builtin' }],
+        ['curated', { kind: 'curated', catalogId: 'curated' }],
+        ['url', { kind: 'git', repository: 'owner/url', ref: null }],
+        ['git-suffix', { kind: 'git', repository: 'owner/two', ref: null }],
+        ['shorthand', { kind: 'git', repository: 'owner/three', ref: null }],
+        ['dot-git', { kind: 'git', repository: 'owner/five', ref: null }],
+        ['http', { kind: 'git', repository: 'owner/six', ref: null }],
+        [
+          'trailing-path',
+          { kind: 'git', repository: 'owner/seven', ref: null },
+        ],
+        ['padded', { kind: 'git', repository: 'owner/eight', ref: null }],
+        ['upper-host', { kind: 'git', repository: 'owner/nine', ref: null }],
+        ['disabled', { kind: 'git', repository: 'owner/disabled', ref: null }],
+        [
+          'codex-only',
+          { kind: 'git', repository: 'owner/codex-only', ref: null },
+        ],
+      ]);
+      expect(
+        sources.every((source) => source.lastRefresh.state !== 'running'),
+      ).toBe(true);
+    });
+
+    it.each<[string, unknown]>([
+      ['an absent cache', undefined],
+      ['a damaged cache', '{"version": 2, "marketplaces": ['],
+      [
+        'a newer cache',
+        { version: 3, lastRefreshed: CHECKED, marketplaces: [] },
+      ],
+    ])('answers alike for %s', async (_name, value) => {
+      if (value !== undefined) writeCache(value);
+      const main = await answer(inProcess(), {});
+      expect(await answer(daemon(), {})).toEqual(main);
+    });
+
+    it('refuses a legacy cache alike, as unavailable, naming no path', async () => {
+      writeCache({
+        version: 1,
+        lastRefreshed: CHECKED,
+        marketplaces: [
+          {
+            id: 'm',
+            name: 'm',
+            description: '',
+            sourceType: 'github',
+            sourceUrl: 'https://github.com/owner/m',
+            installLocation: path.join(root, 'm'),
+            lastUpdated: CHECKED,
+            pluginCount: 0,
+            plugins: [],
+          },
+        ],
+      });
+      const main = await answer(inProcess(), {});
+      expect(main).toMatchObject({
+        refused: {
+          kind: 'unavailable',
+          code: 'core.catalog.sourceUnavailable',
+        },
+      });
+      const refused = await answer(daemon(), {});
+      expect(refused).toEqual(main);
+      expect(JSON.stringify(refused)).not.toContain(root);
+    });
+
+    it('writes nothing under the data root and publishes no reader lease', async () => {
+      writeCache({
+        version: 2,
+        lastRefreshed: CHECKED,
+        marketplaces: marketplaces(),
+      });
+      const before = tree(root);
+      for (let read = 0; read < 3; read += 1) await daemon()({}, CONTEXT);
+      writeCache({
+        version: 2,
+        lastRefreshed: '2026-12-03T00:00:00.000Z',
+        marketplaces: marketplaces(),
+      });
+      const rewritten = tree(root);
+      await daemon()({}, CONTEXT);
+      await settleLeaseFlush();
+      expect(tree(root)).toEqual(rewritten);
+      expect(
+        before.some((entry) => entry.startsWith('plugin-copy-readers')),
+      ).toBe(false);
+      expect(fs.existsSync(path.join(root, 'plugin-copy-readers'))).toBe(false);
+    });
+
+    it("publishes a reader lease for the same cache through Electron main's observing read", async () => {
+      writeCache({
+        version: 2,
+        lastRefreshed: '2026-12-04T00:00:00.000Z',
+        marketplaces: marketplaces(),
+      });
+      await readPluginCatalogAsync(path.join(root, 'plugins-cache.json'));
+      await settleLeaseFlush();
+      expect(
+        fs.readdirSync(path.join(root, 'plugin-copy-readers')).length,
+      ).toBeGreaterThan(0);
+    });
+  });
+});
+
 describe('code-graph build route outcomes (CAN-5093)', () => {
   async function settle(
     selected: boolean,
@@ -772,5 +2079,66 @@ describe('code-graph build route outcomes (CAN-5093)', () => {
       (outcome) => outcomes.push(outcome),
     );
     expect(outcomes).toEqual(['not_dispatched']);
+  });
+});
+
+// A window's direct grant to a daemon terminal goes with a local close even
+// when the daemon client can't open, as during lease recovery; a paired
+// close's waits for its send-time check (CAN-9030).
+describe('daemon terminal closes revoke window grants (CAN-9030)', () => {
+  it('revokes the grant on a local close whose daemon client fails to open, and not on a paired one', async () => {
+    const failed = new Error('lease recovery');
+    let transport: CoreRuntimeTerminal.RemoteTerminalTransport | undefined;
+    let revoke: jest.SpyInstance | undefined;
+    await jest.isolateModulesAsync(async () => {
+      jest.doMock('../electron-daemon-access', () => ({
+        getElectronDaemonConnections: (): unknown => ({
+          get: (): Promise<never> => Promise.reject(failed),
+        }),
+        getElectronDaemonFilesContext: (): Promise<unknown> =>
+          Promise.resolve({ authorityId: 'golden-authority' }),
+      }));
+      jest.doMock('../electron-daemon-health', () => ({
+        getElectronDaemonHealth: (): unknown => ({
+          setConsumerEnabled: (): void => undefined,
+          isLatched: (): boolean => false,
+          noteFallback: (): void => undefined,
+        }),
+      }));
+      // The route's own transport, as it hands it to the daemon terminals.
+      jest.doMock('@canopy/core-runtime/node/terminal', () => ({
+        ...jest.requireActual<typeof CoreRuntimeTerminal>(
+          '@canopy/core-runtime/node/terminal',
+        ),
+        RemoteTerminals: class {
+          public constructor(options: {
+            transport: CoreRuntimeTerminal.RemoteTerminalTransport;
+          }) {
+            transport = options.transport;
+          }
+          public outputDemandChanged(): void {}
+        },
+      }));
+      const route = await import('../../terminal/daemon-terminal-route');
+      revoke = jest.spyOn(route.terminalWindowAdmission, 'revokeTerminal');
+      route.getDaemonTerminals();
+    });
+    try {
+      if (!transport || !revoke) throw new Error('route not composed');
+      await expect(transport.kill({ terminalId: 'local-shell' })).rejects.toBe(
+        failed,
+      );
+      expect(revoke.mock.calls).toEqual([['local-shell']]);
+      revoke.mockClear();
+      await expect(
+        transport.kill({ terminalId: 'paired-shell' }, (): boolean => true),
+      ).rejects.toBe(failed);
+      expect(revoke).not.toHaveBeenCalled();
+    } finally {
+      revoke?.mockRestore();
+      jest.dontMock('../electron-daemon-access');
+      jest.dontMock('../electron-daemon-health');
+      jest.dontMock('@canopy/core-runtime/node/terminal');
+    }
   });
 });

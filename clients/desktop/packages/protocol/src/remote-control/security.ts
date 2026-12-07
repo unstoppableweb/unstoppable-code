@@ -58,15 +58,34 @@ export const HOSTED_DELEGATION_MAX_MS = 10 * 60_000;
  * handshake (the web reads that as "update your app"). Each client is held
  * to its own reviewed call profile in `hosted-channels.ts`; a client without
  * one makes no call at all.
+ *
+ * `webhook-workflow` is not a messaging channel: it is the web's workflow
+ * webhook worker, which may only reach the computer's workflow binding
+ * authority (catalog, publish, disable, health, start and status), never the
+ * Orchestrator. An older desktop refuses it at the handshake, which reads as
+ * "update your app" for a computer that predates workflow webhooks.
  */
 export const HOSTED_FIRST_PARTY_CLIENTS = [
   'slack',
   'telegram',
   'discord',
   'webhook',
+  'webhook-workflow',
 ] as const;
 export type HostedFirstPartyClient =
   (typeof HOSTED_FIRST_PARTY_CLIENTS)[number];
+
+/** The first-party clients that are messaging channels to the Orchestrator. */
+export type HostedMessagingFirstPartyClient = Exclude<
+  HostedFirstPartyClient,
+  'webhook-workflow'
+>;
+
+export function isHostedMessagingFirstPartyClient(
+  client: HostedFirstPartyClient,
+): client is HostedMessagingFirstPartyClient {
+  return client !== 'webhook-workflow';
+}
 export const HostedDelegationSchema = z.object({
   rootPublicKey: canonicalBase64urlSchema(32),
   sessionPublicKey: canonicalBase64urlSchema(32),

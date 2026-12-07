@@ -58,7 +58,10 @@ import {
 } from '../lib/archived-containers';
 import { restoreArchivedContainer } from '../lib/archived-container-restore';
 import type { DesktopCanopyDispatcher } from '../canopy-runtime/desktop-runtime';
-import { projectedWorkspaceLifecycleCommands } from '../canopy-runtime/workspace-lifecycle-dispatch';
+import {
+  projectArchiveContainerUpdate,
+  projectedWorkspaceLifecycleCommands,
+} from '../canopy-runtime/workspace-lifecycle-dispatch';
 import type { DesktopIpcCallerResolver } from './file-tree';
 import { listAttachmentsInDir } from '../lib/agent-attachments';
 import { toArchivedChatSummary } from '../lib/chat-archives';
@@ -765,15 +768,24 @@ export function registerArchivedContainerHandlers(
   registerIpcHandler<
     [ArchivedContainerSetLockedRequest],
     ArchivedContainerSetLockedResponse
-  >(IPC_CHANNELS.archivedContainersSetLocked, async (_event, request) => {
+  >(IPC_CHANNELS.archivedContainersSetLocked, async (event, request) => {
     validateIdentity(request);
     if (typeof request.locked !== 'boolean') {
       throw new Error('locked must be a boolean');
     }
-    return setArchivedContainerLocked(
-      request.projectId,
-      request.containerId,
-      request.locked,
+    return projectArchiveContainerUpdate(
+      { dispatcher: runtime.dispatcher, caller: runtime.resolveCaller(event) },
+      {
+        workspaceId: request.projectId,
+        containerId: request.containerId,
+        locked: request.locked,
+      },
+      () =>
+        setArchivedContainerLocked(
+          request.projectId,
+          request.containerId,
+          request.locked,
+        ),
     );
   });
 

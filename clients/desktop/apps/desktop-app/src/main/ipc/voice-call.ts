@@ -61,6 +61,7 @@ import { subscribeCanopyCloudAccountChanges } from '../lib/canopy-cloud-account-
 import { VoiceCallService, type ReplyModel } from '../voice-call/service';
 import { startSpeechEngines } from '../voice-call/speech-host';
 import { requestMicrophoneAccess } from '../voice/preload-bridge';
+import { sendToWebContents } from '../lib/web-contents-send';
 import { registerIpcHandler } from './register';
 
 /** URL-safe random IDs for calls and phrases. */
@@ -325,7 +326,12 @@ function onceDestroyed(sender: WebContents, listener: () => void): () => void {
   };
 }
 
-function ownerFor(
+/**
+ * A paired phone's or browser's call owner: the Remote Control bridge that
+ * placed the call. Exported for the host authorization golden, which pins
+ * that its events take the bridge's push path.
+ */
+export function ownerFor(
   sender: WebContents,
   controllerDeviceId: string,
   isAuthorized: () => boolean,
@@ -333,10 +339,13 @@ function ownerFor(
   return {
     controllerDeviceId,
     bridgeId: sender.id,
-    // The bridge forwards what main sends it to its own session only.
+    // The bridge forwards what main sends it to its own session only. Only
+    // `sendToWebContents` reaches the bridge's push path: a raw `send` goes to
+    // the hidden bridge page, which listens for none of it, so the phone or
+    // browser would never hear the call's ICE, states or captions.
     push: (event: VoiceCallEvent): void => {
       if (!sender.isDestroyed())
-        sender.send(IPC_CHANNELS.voiceCallEvent, event);
+        sendToWebContents(sender, IPC_CHANNELS.voiceCallEvent, event);
     },
     isAuthorized,
     onGone: (listener): (() => void) => onceDestroyed(sender, listener),
@@ -358,9 +367,10 @@ function localOwnerFor(sender: WebContents): CallOwner {
 }
 
 /**
- * `voice-call:signal`: a paired phone's call signaling. Only a Remote
- * Control bridge reaches it (the host already refuses every controller kind
- * but mobile); this computer's own windows are refused.
+ * `voice-call:signal`: a paired phone's or web Remote Control's call
+ * signaling (CAN-8620). Only a Remote Control bridge reaches it (the host
+ * refuses every controller kind but mobile and browser); this computer's own
+ * windows are refused.
  *
  * `voice-call:local`: desktop voice mode, for this computer's own windows
  * only (never tunneled, and refused to a controller's bridge).
@@ -377,7 +387,9 @@ export function registerVoiceCallHandlers(): void {
         isAuthorized === undefined ||
         !isAuthorized()
       )
-        throw new Error('Voice calls come only from a paired phone.');
+        throw new Error(
+          'Voice calls come only from a paired phone or web Remote Control.',
+        );
       return voiceCalls().handle(
         ownerFor(event.sender, controllerDeviceId, isAuthorized),
         request,

@@ -86,6 +86,7 @@ const classificationCodes: Record<AppErrorCode, true> = {
   'input.remote_edit_refused': true,
   'input.remote_sidebar_change_refused': true,
   'input.remote_plan_change_refused': true,
+  'input.remote_summary_refresh_refused': true,
   'input.remote_ignored_file_refused': true,
   'input.remote_delivery_change_refused': true,
   'external.ai_credits_required': true,

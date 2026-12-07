@@ -36,7 +36,7 @@ import {
   deriveCurrentTodosFromMessages,
 } from '@/lib/transcript-parser';
 import { sanitizePersistedChatMessages } from '@/lib/chatMessageSanitization';
-import { normalizePersistedUsage } from '@/lib/chatUsageNormalization';
+import { normalizePersistedUsage } from '@canopy/desktop-shared/lib/chat-usage-normalization';
 import { isClaudeTerminalEligibleChatTab } from '@/lib/chat-provider';
 import { isGatewayOnlyModel } from '@canopy/execution-engine/lib/gateway-model-availability';
 import { normalizePluginSelections } from '@canopy/execution-engine/lib/plugin-selections-normalization';

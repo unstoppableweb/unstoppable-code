@@ -5,6 +5,12 @@ import {
 } from '@canopy/app-state/bots';
 import type { WorkflowBotInput } from '@canopy/desktop-shared/lib/shared-workflow-inputs';
 import { ORCHESTRATOR_LABEL } from '@canopy/protocol';
+import {
+  PIPELINE_PROJECT_INPUT_LABEL,
+  PipelineProjectSelect,
+  usePipelineProjectEntries,
+  type PipelineProjectKind,
+} from '@canopy/ui-app/workflows';
 import { FormField, TextInput } from '@canopy/ui-shared/components';
 import { BotPickerField } from '../../automations/form/AutomationFormBotField';
 import {
@@ -14,6 +20,64 @@ import {
 
 /** A workflow input a step takes as its Bot, as `workflowBotInputs` reads it. */
 export type ScheduleBotInput = WorkflowBotInput;
+
+export interface ScheduleProjectInput {
+  readonly projectKind: PipelineProjectKind | undefined;
+}
+
+function ScheduleValueField({
+  name,
+  value,
+  required,
+  disabled,
+  project,
+  onChange,
+}: {
+  readonly name: string;
+  readonly value: string;
+  readonly required: boolean;
+  readonly disabled: boolean;
+  readonly project: ScheduleProjectInput | undefined;
+  readonly onChange: (value: string) => void;
+}): JSX.Element {
+  const entries = usePipelineProjectEntries(project !== undefined, {
+    value,
+    required,
+    projectKind: project?.projectKind,
+  });
+  const testId = `workflow-schedule-input-${name}`;
+  const showPicker = project !== undefined && entries !== null;
+  const label = showPicker
+    ? `${name === 'project_id' ? PIPELINE_PROJECT_INPUT_LABEL : name}${required ? '' : ' (optional)'}`
+    : required
+      ? `${name} (required)`
+      : name;
+  return (
+    <FormField label={label}>
+      {(control) =>
+        showPicker ? (
+          <PipelineProjectSelect
+            {...control}
+            data-testid={testId}
+            entries={entries}
+            value={value}
+            onChange={onChange}
+            disabled={disabled}
+            required={required}
+          />
+        ) : (
+          <TextInput
+            {...control}
+            data-testid={testId}
+            value={value}
+            disabled={disabled}
+            onChange={(event): void => onChange(event.target.value)}
+          />
+        )
+      }
+    </FormField>
+  );
+}
 
 /**
  * Why a schedule's Bot can't change here, or undefined when it can. A
@@ -50,6 +114,7 @@ export function ScheduleInputFields({
   values,
   requiredInputs,
   botInputs,
+  projectInputs,
   disabled,
   ownerDocument,
   onChange,
@@ -58,6 +123,7 @@ export function ScheduleInputFields({
   readonly values: ReadonlyMap<string, string>;
   readonly requiredInputs: ReadonlySet<string>;
   readonly botInputs: ReadonlyMap<string, ScheduleBotInput>;
+  readonly projectInputs: ReadonlyMap<string, ScheduleProjectInput> | undefined;
   readonly disabled: boolean;
   readonly ownerDocument?: Document;
   readonly onChange: (key: string, value: string) => void;
@@ -91,20 +157,15 @@ export function ScheduleInputFields({
           );
         }
         return (
-          <FormField
+          <ScheduleValueField
             key={key}
-            label={requiredInputs.has(key) ? `${key} (required)` : key}
-          >
-            {(control) => (
-              <TextInput
-                {...control}
-                value={values.get(key) ?? ''}
-                disabled={disabled}
-                onChange={(event): void => onChange(key, event.target.value)}
-                data-testid={`workflow-schedule-input-${key}`}
-              />
-            )}
-          </FormField>
+            name={key}
+            value={values.get(key) ?? ''}
+            required={requiredInputs.has(key)}
+            disabled={disabled}
+            project={projectInputs?.get(key)}
+            onChange={(value): void => onChange(key, value)}
+          />
         );
       })}
     </div>

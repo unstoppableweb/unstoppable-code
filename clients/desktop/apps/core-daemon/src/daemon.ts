@@ -130,11 +130,17 @@ import {
   W5_HOSTED_HOOK_PAUSE_OPERATIONS,
 } from '@canopy/core-runtime/node/w5/workspace-metadata/hook-pause-module';
 import {
+  createW5HostedHookSettingsModule,
+  DAEMON_HOOK_SETTINGS_CALLER_GRANTS,
+  W5_HOSTED_HOOK_SETTINGS_OPERATIONS,
+} from '@canopy/core-runtime/node/w5/workspace-metadata/hook-settings-module';
+import {
   createCanopyStartupClaimPort,
   type CanopyStartupClaimPort,
 } from '@canopy/core-transport/node';
 import {
   CANOPY_IN_PROCESS_WORKER_TARGET_ID,
+  CATALOG_GRANTS,
   CLOUD_ACCOUNT_TRUSTED_CONNECTION_GRANT,
   CORE_CLIENT_WINDOW_GRANTS,
   CORE_CLIENT_WINDOW_INSTRUCTION_DEFINITIONS,
@@ -195,6 +201,7 @@ import {
 import type { CoreWorkspaceMetadataHost } from '@canopy/core-runtime/node/workspace/metadata-commands';
 import {
   desktopSharedCanopyJsonSource,
+  desktopSharedHookNormalizer,
   desktopSharedWorkspaceConfigNormalizer,
 } from './canopy-json-source';
 import {
@@ -209,10 +216,16 @@ import {
 } from '@canopy/core-runtime/node/archive/daemon-archive-reads';
 import { createDaemonArchiveListHost } from './archive-reads-source';
 import {
+  CORE_INITIATED_WORK_SOURCE_CALLER_GRANTS,
+  createCoreInitiatedWorkSourceReadModule,
+  createDaemonHookSourceHost,
+} from '@canopy/core-runtime/node/initiated-work/daemon-hook-sources';
+import {
   CORE_ANNOTATION_READ_CALLER_GRANTS,
   createCoreAnnotationReadModule,
   createDaemonAnnotationReadHost,
 } from '@canopy/core-runtime/node/annotations/daemon-annotation-reads';
+import { createDaemonCatalogSourceList } from './catalog-source-list';
 import { createDaemonTerminalModule } from './terminals';
 import { createDaemonPipelineModule } from './pipelines';
 import { productionPipelineDefinitions } from './pipeline-definition-production';
@@ -326,7 +339,7 @@ const REPOSITORY_PROBE_TIMEOUT_MS = 30_000;
  * Every peer gets `core.client.window.issue` (CAN-8039): a ticket admits a
  * window narrower than the peer that issued it, so it escalates nothing.
  */
-function connectionCaller(
+export function connectionCaller(
   { connectionId, lease, peer, window }: CanopyControlConnectionIdentity,
   authorityId: string,
   /**
@@ -356,6 +369,8 @@ function connectionCaller(
   preferenceGrants: Readonly<CanopyCallerDescriptor['grants']>,
   /** Where the W5 host serves the worktree hook pause (CAN-8885). */
   hookPauseGrants: Readonly<CanopyCallerDescriptor['grants']>,
+  /** Where the W5 host serves the hook settings save (CAN-4413). */
+  hookSettingsGrants: Readonly<CanopyCallerDescriptor['grants']>,
 ): CanopyCallerDescriptor {
   return {
     principalId: 'local-user',
@@ -386,24 +401,39 @@ function connectionCaller(
       // for the launching desktop's proven peer. The instruction guard keeps
       // the grant to DAEMON_PEER_WORKTREE_WRITE_OPERATIONS.
       ...(peer && window === null ? hookPauseGrants : []),
+      // CAN-4413: the hook settings save takes a context main captured, so
+      // only the launching desktop's proven peer gets the marker the hosted
+      // module requires; core.workspace.write alone does not reach it.
+      ...(peer && window === null ? hookSettingsGrants : []),
       // Detected-plan list reads, served from this root's files.
       ...CORE_PLAN_DETECTED_CALLER_GRANTS,
       // CAN-4109: pull request get, list and mergeQueue.get, read from GitHub
       // under the daemon's own github-api lease, limited to those reads'
       // documents. Unlike the file reads, this lets a same-user peer use the
-      // stored GitHub credential for those reads (SWAN security read).
+      // stored GitHub credential for those reads (security read).
       CORE_PULL_REQUEST_GRANTS.read,
+      // CAN-4109 E1: pull request create, update and merge under the
+      // daemon's github-api-write lease, only for the launching desktop's
+      // proven peer, as the Git writes above. The narrow grant admits only
+      // those three; review publishing keeps core.pullRequest.write.
+      ...(peer && window === null
+        ? [CORE_PULL_REQUEST_GRANTS.lifecycleWrite]
+        : []),
       ...terminalGrants,
       ...codeGraphGrants,
       ...scriptGrants,
       // Workspace instruction reads, served from this root's files (CAN-8801).
       ...CORE_WORKSPACE_INSTRUCTIONS_CALLER_GRANTS,
+      // Hook source reads, served from this root's files (CAN-9076).
+      ...CORE_INITIATED_WORK_SOURCE_CALLER_GRANTS,
       // Annotation reads, served from this root's files (CAN-4735).
       ...CORE_ANNOTATION_READ_CALLER_GRANTS,
       // CAN-4098: archived container lists, served from this root's files,
       // only for the launching desktop's proven peer, as Electron main routes
       // them; other peers, windows included, are refused.
       ...(peer && window === null ? CORE_ARCHIVE_LIST_CALLER_GRANTS : []),
+      // The plugin cache's source list, read without a reader lease (CAN-9057).
+      CATALOG_GRANTS.read,
       ...pipelineGrants,
       ...executionGrants,
       ...operationGrants,
@@ -587,6 +617,19 @@ function daemonW5Modules(
             getReceiptStore: w5.getReceiptStore,
             pathFlavor: os === 'win32' ? 'win32' : 'posix',
             guard,
+          }),
+          createW5HostedHookSettingsModule({
+            host: events.port(),
+            getReceiptStore: w5.getReceiptStore,
+            pathFlavor: os === 'win32' ? 'win32' : 'posix',
+            guard,
+            // The desktop read's hook normalizer and stored hook reader, under
+            // canopy-json-source's exception.
+            normalizeHookInputMap: desktopSharedHookNormalizer,
+            readStoredHooks:
+              desktopSharedWorkspaceConfigNormalizer.readStoredHooks,
+            isStoredHookAction:
+              desktopSharedWorkspaceConfigNormalizer.isStoredHookAction,
           }),
           createCoreWorkspaceReadModule({
             events,
@@ -1530,6 +1573,8 @@ async function startOwnedDaemon(
     const archiveReads = createCoreArchiveListReadModule(
       createDaemonArchiveListHost({ dataRoot: canonicalDataRoot }),
     );
+    // CAN-9076: hook source reads with the daemon's Git reader.
+    let hookSources: RuntimeModule | undefined;
     // CAN-4735: the annotation reads, for scopes this root tracks.
     const annotationReads = createCoreAnnotationReadModule(
       createDaemonAnnotationReadHost({
@@ -1537,6 +1582,10 @@ async function startOwnedDaemon(
         resolveScope,
       }),
     );
+    // CAN-9057: the plugin cache's source list, read-only.
+    const catalogSourceList = createDaemonCatalogSourceList({
+      dataRoot: canonicalDataRoot,
+    });
     // CAN-5086: the bundled composition's workflows; split serves none yet.
     let pipelines: RuntimeModule | undefined;
     const pipelineObligations: {
@@ -1603,8 +1652,16 @@ async function startOwnedDaemon(
             dataRoot: canonicalDataRoot,
           }),
         ),
+        hookSources: createCoreInitiatedWorkSourceReadModule(
+          createDaemonHookSourceHost({
+            dataRoot: canonicalDataRoot,
+            canopyJson: desktopSharedCanopyJsonSource,
+            normalizer: desktopSharedWorkspaceConfigNormalizer,
+          }),
+        ),
         annotationReads,
         archiveReads,
+        catalogSourceList,
         services: [...services, supervisor.service],
       });
     } else {
@@ -1748,6 +1805,13 @@ async function startOwnedDaemon(
             syncDirectory: (folder) => flushDirectory(folder, { os }),
             ...operationLedger,
             onError: failures.record,
+            // CAN-8606: a set-aside failure reference, by operation id and a
+            // fixed code, never the stored value.
+            onDiagnostic: (diagnostic): void => {
+              process.stderr.write(
+                `${JSON.stringify({ level: 'warn', message: 'operation ledger diagnostic', details: diagnostic })}\n`,
+              );
+            },
           }),
           { health: failures.health },
         );
@@ -1811,6 +1875,15 @@ async function startOwnedDaemon(
       workspaceInstructions = createCoreWorkspaceInstructionsReadModule(
         createDaemonWorkspaceInstructionsHost({
           dataRoot: canonicalDataRoot,
+          repoRoot: gitReferenceRepoRoot(inputs.git, GIT_PROBE_TIMEOUT_MS),
+        }),
+      );
+      // CAN-9076: the hook source read, layered as Electron main layers it.
+      hookSources = createCoreInitiatedWorkSourceReadModule(
+        createDaemonHookSourceHost({
+          dataRoot: canonicalDataRoot,
+          canopyJson: desktopSharedCanopyJsonSource,
+          normalizer: desktopSharedWorkspaceConfigNormalizer,
           repoRoot: gitReferenceRepoRoot(inputs.git, GIT_PROBE_TIMEOUT_MS),
         }),
       );
@@ -1917,8 +1990,10 @@ async function startOwnedDaemon(
         ...(scriptDefinitions && { scriptDefinitions }),
         ...(pullRequestReads && { pullRequestReads: pullRequestReads.module }),
         ...(workspaceInstructions && { workspaceInstructions }),
+        ...(hookSources && { hookSources }),
         annotationReads,
         archiveReads,
+        catalogSourceList,
         ...(pipelines && { pipelines }),
         ...(execution && { execution }),
         ...(operations && { operations }),
@@ -2118,6 +2193,7 @@ async function startOwnedDaemon(
           cloudAccountGrants,
           preferenceDocument ? DAEMON_PREFERENCE_CALLER_GRANTS : [],
           w5?.events ? DAEMON_HOOK_PAUSE_CALLER_GRANTS : [],
+          w5?.events ? DAEMON_HOOK_SETTINGS_CALLER_GRANTS : [],
         );
         return identity.window
           ? windowConnectionCaller(caller, identity.window)
@@ -2139,6 +2215,9 @@ async function startOwnedDaemon(
         codeGraphGenerationReportFit,
         codeGraphReadReportFit,
       ),
+      // Failure references on every refusal, for clients that decode them
+      // (CAN-8606).
+      errorReferences: true,
       // The bundled worker sees one fixed trusted caller, so the interface
       // lease is enforced here, at the outer boundary, for every worker read.
       // The W5 record port (W6g), the metadata commands, the workspace and
@@ -2151,9 +2230,11 @@ async function startOwnedDaemon(
             name === 'core.worktree.residue.get' ||
             name === 'core.workspace.instructions.get' ||
             name === 'core.archive.container.list' ||
+            name === 'core.initiatedWork.source.get' ||
             name === 'core.annotation.document.get' ||
             name === 'core.annotation.thread.get' ||
             name === 'core.annotation.thread.list' ||
+            name === 'core.catalog.source.list' ||
             name === 'core.plan.detected.list' ||
             name === 'core.plan.list' ||
             name === 'core.plan.get' ||
@@ -2162,6 +2243,7 @@ async function startOwnedDaemon(
             W5_RECORD_PORT_OPERATIONS.includes(name) ||
             W5_HOSTED_METADATA_OPERATIONS.includes(name) ||
             W5_HOSTED_HOOK_PAUSE_OPERATIONS.includes(name) ||
+            W5_HOSTED_HOOK_SETTINGS_OPERATIONS.includes(name) ||
             CORE_WORKSPACE_READ_OPERATIONS.includes(name) ||
             CORE_OPERATION_OPERATIONS.includes(name) ||
             // CAN-4730 E2-G: each fence set belongs to its publishing lease.
@@ -2184,6 +2266,7 @@ async function startOwnedDaemon(
           ({ name }) =>
             W5_HOSTED_METADATA_OPERATIONS.includes(name) ||
             W5_HOSTED_HOOK_PAUSE_OPERATIONS.includes(name) ||
+            W5_HOSTED_HOOK_SETTINGS_OPERATIONS.includes(name) ||
             name === 'core.script.definition.upsert' ||
             name === 'core.script.definition.delete' ||
             Object.prototype.hasOwnProperty.call(

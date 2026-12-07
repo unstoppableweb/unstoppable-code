@@ -78,6 +78,7 @@ import {
 } from '@canopy/ui-shared/components';
 import { stripOpaqueAgentCitationMarkers } from '@canopy/ui-shared/lib';
 import { REPLAY_BLOCK_CLASS } from '@canopy/ui-shared/lib/replay-privacy';
+import { OriginMarkerPart } from './OriginMarkerPart';
 import { DotIcon, WrenchIcon } from '@canopy/ui-shared/icons';
 import { ChatAssetImage } from './ChatMessageAttachments';
 import { ManagedDelegationCard } from './ManagedDelegationCard';
@@ -89,6 +90,7 @@ import {
   type ToolOutputIdentity,
 } from './DeferredToolOutput';
 import { TranscriptReadHostContext } from './transcript-read-host-context';
+import { ChatWorkflowStep } from './workflow-run/ChatWorkflowStep';
 import {
   AgentCardTaskStopAction,
   agentPartTaskStoppable,
@@ -480,6 +482,16 @@ export const CHAT_PART_REPLAY_POLICY = {
   mods_skipped: 'blocked',
   // The turn's text takes the replay block class; its copy button stays.
   voice_turn: 'content-blocked',
+  // Origin and change markers (CAN-9201). A hook or automation name and a
+  // sync warning's text are blocked whole; the others block their own repo,
+  // branch and command text, as on desktop.
+  hook_start: 'blocked',
+  automation_start: 'blocked',
+  terminal_sync_warning: 'blocked',
+  revert: 'content-blocked',
+  rebase_resolution: 'content-blocked',
+  pull_request_workflow: 'content-blocked',
+  safety_denial: 'content-blocked',
 } as const satisfies Record<
   RemoteControlChatPart['kind'],
   'blocked' | 'content-blocked'
@@ -846,6 +858,7 @@ function ChatPartContent({
   const data = partData(part);
   const askUserInteraction = useAskUserQuestionInteraction();
   const composerQuestions = useContext(ComposerAskUserQuestionsContext);
+  const transcriptHost = useContext(TranscriptReadHostContext);
   const composerAsks = useContext(ComposerAsksQuestionsContext);
   const outputReader = useContext(ToolOutputReaderContext);
   const turnSettled = useContext(ToolTurnSettledContext);
@@ -1045,21 +1058,36 @@ function ChatPartContent({
         }
       }
 
-      return (
+      const toolUseId =
+        readString(data, 'toolUseId') ?? readString(data, 'tool_use_id');
+      const settledResult =
+        result ?? (turnSettled ? interruptedToolCallResult() : null);
+      const toolRow = (
         <ToolCallCard
           toolFamily={family}
           toolName={toolName}
           appIcon={appIcon}
           label={label}
           input={getToolRowInput(toolName, input, toolScope)}
-          result={result ?? (turnSettled ? interruptedToolCallResult() : null)}
+          result={settledResult}
           expandedSlot={outputSlot}
           dataTestId="chat-tool-call"
-          toolUseId={
-            readString(data, 'toolUseId') ?? readString(data, 'tool_use_id')
-          }
+          toolUseId={toolUseId}
         />
       );
+      // A Workflow step shows the workflow card where the chat's computer
+      // serves its run (CAN-9286), and this row anywhere else.
+      if (toolName === 'Workflow')
+        return (
+          <ChatWorkflowStep
+            scope={transcriptHost?.source.scope}
+            toolUseId={toolUseId}
+            input={input}
+            result={settledResult}
+            fallback={toolRow}
+          />
+        );
+      return toolRow;
     }
 
     case 'tool_result': {
@@ -1388,6 +1416,15 @@ function ChatPartContent({
         <ChatVoiceTurn speaker={turn.speaker} text={turn.text} />
       ) : null;
     }
+
+    case 'hook_start':
+    case 'automation_start':
+    case 'terminal_sync_warning':
+    case 'revert':
+    case 'rebase_resolution':
+    case 'pull_request_workflow':
+    case 'safety_denial':
+      return <OriginMarkerPart kind={part.kind} data={data} />;
 
     default: {
       // Exhaustiveness guard: a new part kind must be handled explicitly here

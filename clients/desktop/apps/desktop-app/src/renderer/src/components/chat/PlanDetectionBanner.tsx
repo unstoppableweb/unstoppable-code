@@ -6,10 +6,10 @@ import type {
   TrackedPlanData,
 } from '@canopy/desktop-shared/types';
 import { useActivityStore } from '@/stores/activityStore';
-import { useChatStore } from '@/stores/chatStore';
 import { useGitHubStore } from '@/stores/githubStore';
 import { getBaseName } from '@/lib/format';
 import { importDetectedPlan } from '@/lib/plans/import-detected-plan';
+import { importTrackedPlan } from '@/client/desktop-plan-client';
 import { openTrackedPlan } from '@/lib/plans/open-tracked-plan';
 import { createTrackedPlanSourceLookup } from '@/lib/plans/tracked-plan-sources';
 import { useWorkspaceIsReadOnly } from '@/lib/workspace-access';
@@ -106,15 +106,19 @@ export function PlanDetectionBanner({
         latest.detectedPlans[key] ?? EMPTY_DETECTED_PLANS,
       )(entry);
       if (existingPlanId) {
+        // Same outcome as a fresh import: the host tells this chat the plan
+        // is tracked (CAN-9225), before the banner counts it imported.
+        await importTrackedPlan({
+          projectId,
+          worktreeId,
+          alreadyTrackedPlanId: existingPlanId,
+          originChatId: chatId,
+        });
         setImportedIds((current) => new Set(current).add(entry.id));
         void updateDetectedPlan(projectId, worktreeId, entry.id, {
           status: 'imported',
           importedPlanId: existingPlanId,
         }).catch((): void => undefined);
-        // Same outcome as a fresh import: this chat learns the plan is tracked.
-        useChatStore
-          .getState()
-          .queuePlanImportInstruction(chatId, entry.sourceFilePath);
         void openTrackedPlan(
           { projectId, worktreeId, planId: existingPlanId },
           { navigate: false, origin: { chatTabId: chatId } },

@@ -6,6 +6,7 @@ import type {
 import {
   EMPTY_WORKFLOW_RUN_FILTERS,
   PipelineTriggers,
+  type PipelineTriggerWebhooks,
   type PipelineTriggerSchedules,
   type PipelineTriggerWorkflowApproval,
   type WorkflowRunFilters,
@@ -117,6 +118,8 @@ export interface PipelineTriggerSectionProps {
   readonly schedules?: PipelineTriggerSchedules;
   /** A Workflow-only page's approval for its schedules (CAN-5782). */
   readonly workflowApproval?: PipelineTriggerWorkflowApproval;
+  /** A saved workflow page's webhooks, beside its schedules. */
+  readonly webhooks?: PipelineTriggerWebhooks;
 }
 
 /**
@@ -134,6 +137,7 @@ export function PipelineTriggerSection({
   onEditTriggers,
   schedules,
   workflowApproval,
+  webhooks,
 }: PipelineTriggerSectionProps): JSX.Element {
   const projects = useProjectsStore((state) => state.projects);
   const hooks = useMemo(
@@ -194,6 +198,7 @@ export function PipelineTriggerSection({
       {...(onEditTriggers ? { onEditStarts: onEditTriggers } : {})}
       {...(scheduleRows ? { schedules: scheduleRows } : {})}
       {...(workflowApproval ? { workflowApproval } : {})}
+      {...(webhooks ? { webhooks } : {})}
     />
   );
 }

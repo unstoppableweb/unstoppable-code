@@ -9,7 +9,11 @@ import {
 } from 'react';
 import type { CodexAccountModelAccessFailure } from '@canopy/protocol/auth-recovery';
 import { computeUsageLimitResumePrompt } from '@canopy/execution-engine/lib/usage-limit-resume-prompt';
-import { CodexAccountModelNotice } from '@canopy/ui-shared/components';
+import {
+  ChatAppNote,
+  CodexAccountModelNotice,
+} from '@canopy/ui-shared/components';
+import { isPairedComputerId } from '@canopy/protocol/authority-qualified-id';
 import {
   useChatStore,
   useChatTabRenderState,
@@ -105,7 +109,11 @@ export const CodexAccountModelNoticeAction = memo(
           const switched = await useChatStore
             .getState()
             .setModelAndWait(fallbackModel, resolved.target);
-          if (!switched) return;
+          // A chat on another computer switches only: its prompt's files and
+          // stored copy are that computer's, so it's sent again there
+          // (CAN-9186).
+          if (!switched || isPairedComputerId(resolved.target.projectId))
+            return;
           const prompt = computeUsageLimitResumePrompt(resolved.messages);
           await useChatStore
             .getState()
@@ -135,12 +143,19 @@ export const CodexAccountModelNoticeAction = memo(
     }, [fallbackModel, originChatTabId, sourceText]);
 
     return (
-      <CodexAccountModelNotice
-        failure={failure}
-        {...(target !== null ? { onUseFallback: handleUseFallback } : {})}
-        busy={busy}
-        disabled={!isLatest || isStreaming}
-      />
+      <>
+        <CodexAccountModelNotice
+          failure={failure}
+          {...(target !== null ? { onUseFallback: handleUseFallback } : {})}
+          busy={busy}
+          disabled={!isLatest || isStreaming}
+        />
+        {target !== null &&
+          isPairedComputerId(target.projectId) &&
+          isLatest && (
+            <ChatAppNote text="After switching, send your message again on the paired computer." />
+          )}
+      </>
     );
   },
 );

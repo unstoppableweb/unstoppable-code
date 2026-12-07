@@ -505,6 +505,8 @@ export interface TerminalStoreController {
   reset: () => void;
   purgeWorktree: (projectId: string, worktreeId: string) => void;
   purgeWorktrees: (worktreeIds: readonly string[]) => void;
+  /** Purges each worktree whose `projectId/worktreeId` key `matches`. */
+  purgeMatchingWorktrees: (matches: (key: string) => boolean) => void;
   observeHistory: (projectId: string, worktreeId: string) => () => void;
 }
 
@@ -1701,6 +1703,7 @@ export function createTerminalStore(
     reset,
     purgeWorktree,
     purgeWorktrees,
+    purgeMatchingWorktrees,
     observeHistory,
   };
 }
@@ -1710,6 +1713,8 @@ export const useTerminalStore = terminalStore.store;
 export const ensureTerminalWorktreeHydrated = terminalStore.ensureHydrated;
 export const purgeTerminalWorktree = terminalStore.purgeWorktree;
 export const purgeTerminalWorktrees = terminalStore.purgeWorktrees;
+export const purgeMatchingTerminalWorktrees =
+  terminalStore.purgeMatchingWorktrees;
 export const observeTerminalHistory = terminalStore.observeHistory;
 registerTerminalClientReset(terminalStore.reset);
 export {

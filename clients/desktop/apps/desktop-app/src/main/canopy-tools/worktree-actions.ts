@@ -1,4 +1,6 @@
 import { isSavedReferenceOfWorktreeRow } from '@canopy/desktop-shared/lib/worktree-saved-references';
+import { PAIRED_TRACKED_PLAN_REFUSAL } from '@canopy/desktop-shared/lib/app-advisor-tracked-plan-results';
+import { isPairedComputerId } from '@canopy/protocol/authority-qualified-id';
 import {
   deriveWorkflowTarget,
   workflowTargetsBot,
@@ -95,6 +97,7 @@ import {
   getTriggerTypes,
   type ExecutionState,
   type ExecutionSummary,
+  type Pipeline,
   type PipelineData,
   type PipelineInfo,
   type PipelineExecutionInitiator,
@@ -102,6 +105,13 @@ import {
   type PipelinePreferenceLocator,
   type PipelineTriggerType,
 } from '@canopy/execution-engine/types/pipeline';
+import {
+  renderedInputPicker,
+  withInferredInputPickers,
+} from '@canopy/execution-engine/pipelines/input-pickers';
+import { normalizePipeline } from '@canopy/execution-engine/pipelines/normalize-pipeline';
+import type { NormalizedPipeline } from '@canopy/execution-engine/pipelines/types';
+import { getDefaultShellTypeForCurrentProcess } from '@canopy/execution-engine/node/pipelines/default-shell';
 import type {
   PipelineExecutionScope,
   WorkflowCreatedByFilter,
@@ -847,18 +857,40 @@ function pipelineRunModes(pipeline: PipelineData): PipelineRunModeRow[] {
 }
 
 function pipelineInputDetails(
-  inputDefs: Record<string, PipelineInputDef> | undefined,
+  inputDefs: Record<string, PipelineInputDef>,
+  validated: Record<string, PipelineInputDef> | undefined,
 ): AppAdvisorJson {
-  return Object.entries(inputDefs ?? {}).map(([name, input]) => ({
-    name,
-    type: input.type ?? 'string',
-    required: input.required === true,
-    description: input.description ?? '',
-    default: input.default ?? null,
-    options: input.options ?? null,
-    min: input.min ?? null,
-    max: input.max ?? null,
-  }));
+  return Object.entries(inputDefs).map(([name, input]) => {
+    const definition = validated?.[name];
+    const picker = definition && renderedInputPicker(definition);
+    return {
+      name,
+      type: input.type ?? 'string',
+      required: input.required === true,
+      description: input.description ?? '',
+      default: input.default ?? null,
+      options: input.options ?? null,
+      min: input.min ?? null,
+      max: input.max ?? null,
+      // The picker the Run form shows, declared or inferred from the steps;
+      // only `project` renders one today. Absent otherwise, so inputs without
+      // a picker keep their existing shape.
+      ...(picker ? { picker } : {}),
+    };
+  });
+}
+
+function validatedPipelineInputs(
+  pipeline: Pipeline,
+): NormalizedPipeline['trigger_inputs'] {
+  try {
+    return normalizePipeline(pipeline, {
+      defaultShell: getDefaultShellTypeForCurrentProcess(),
+    }).trigger_inputs;
+  } catch {
+    // Keep invalid saved definitions inspectable without advertising a picker.
+    return undefined;
+  }
 }
 
 interface PipelineListRow {
@@ -1854,6 +1886,15 @@ async function getPipeline(
   if (!pipeline) {
     return error('not_found', `Pipeline ${action.pipelineId} was not found.`);
   }
+  const modes = portablePipelineTriggerTypes(
+    getTriggerTypes(pipeline.content.on),
+  ).map((mode) => ({
+    mode,
+    inputs: getTriggerInputDefs(pipeline.content.on, mode) ?? {},
+  }));
+  const validatedInputs = modes.some(({ inputs }) => Object.keys(inputs).length)
+    ? validatedPipelineInputs(pipeline.content)
+    : undefined;
   const result = {
     pipeline: pipelineListRow(pipeline, runtime.projectId),
     version: pipeline.content.version ?? '',
@@ -1865,14 +1906,17 @@ async function getPipeline(
       (total, job) => total + job.steps.length,
       0,
     ),
-    runModes: portablePipelineTriggerTypes(
-      getTriggerTypes(pipeline.content.on),
-    ).map((mode) => ({
-      mode,
-      inputs: pipelineInputDetails(
-        getTriggerInputDefs(pipeline.content.on, mode),
-      ),
-    })),
+    runModes: modes.map(({ mode, inputs }) => {
+      const validated = validatedInputs?.[mode];
+      return {
+        mode,
+        inputs: pipelineInputDetails(
+          inputs,
+          validated &&
+            withInferredInputPickers(validated, pipeline.content, inputs),
+        ),
+      };
+    }),
     ...(action.includeYaml
       ? {
           yamlDefinition: yaml.dump(
@@ -3116,6 +3160,9 @@ async function importTrackedPlanAction(
   action: Extract<ScopedAction, { type: 'tracked-plan.import' }>,
   runtime: WorktreeActionRuntime,
 ): Promise<AppAdvisorActionResponse> {
+  // A paired task's plans are read-only here, from that computer (CAN-7777).
+  if (isPairedComputerId(runtime.projectId))
+    return { requestId: '', ok: false, error: PAIRED_TRACKED_PLAN_REFUSAL };
   if (!action.filePath.trim()) {
     return error('invalid_target', 'A non-empty filePath is required.');
   }

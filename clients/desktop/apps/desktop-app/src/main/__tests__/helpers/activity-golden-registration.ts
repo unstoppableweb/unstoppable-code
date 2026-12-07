@@ -30,6 +30,8 @@ export function registerActivityGoldenHandlers(
   daemonGitRoute?: DaemonGitRoute,
 ): {
   shutdown(this: void): Promise<void>;
+  /** The runtime the handlers query, for a golden to stand in a chat's pages. */
+  runtime: ReturnType<typeof createDesktopRuntime>;
 } {
   const runtime = createDesktopRuntime();
   registerActivityPanelHandlers(() => null, {
@@ -42,5 +44,5 @@ export function registerActivityGoldenHandlers(
       daemonGitRoute: (): DaemonGitRoute => daemonGitRoute,
     }),
   });
-  return { shutdown: () => runtime.shutdown() };
+  return { shutdown: () => runtime.shutdown(), runtime };
 }

@@ -1,5 +1,11 @@
+import { z } from 'zod';
+import { parseWorkflowRunReply } from '@canopy/protocol/remote-control/workflow-run-reply';
 import type {
   ActivityLiveBgTasksChatState,
+  ActivityReadWorkflowAgentTranscriptResponse,
+  TrackedPlanData,
+  TrackedPlanListWithSkippedResult,
+  WorkflowRunState,
   WorktreeSummaryData,
 } from '@canopy/desktop-shared/types';
 import type {
@@ -131,6 +137,123 @@ export function pairedWorktreeSummary(
   return summary;
 }
 
+/** As many of a task's plans as one read carries; the rest count as skipped. */
+const PLAN_LIMIT = 50;
+/** A plan's content crosses at most this long, or not at all. */
+const PLAN_CONTENT_LIMIT = 64_000;
+const PLAN_SOURCES: ReadonlySet<unknown> = new Set<TrackedPlanData['source']>([
+  'copilot',
+  'antigravity',
+  'opencode',
+  'cursor',
+  'claude',
+  'codex',
+  'ollama',
+  'pipeline',
+  'imported',
+  'detected',
+]);
+const PLAN_REVIEW_STATUSES: ReadonlySet<unknown> = new Set<
+  TrackedPlanData['reviewStatus']
+>(['pending', 'approved', 'dismissed']);
+const isPlanSource = (value: unknown): value is TrackedPlanData['source'] =>
+  PLAN_SOURCES.has(value);
+const isPlanReviewStatus = (
+  value: unknown,
+): value is TrackedPlanData['reviewStatus'] => PLAN_REVIEW_STATUSES.has(value);
+
+/**
+ * A paired task's tracked plan: its content is dropped, not cut, when it
+ * passes the limit, so the plan still lists (CAN-7777).
+ */
+export type PairedTrackedPlan = TrackedPlanData & {
+  readonly contentOmitted?: true;
+};
+
+/**
+ * One of that computer's tracked plans for its task `scope` (its own ids),
+ * read only: a fresh record of the fields a plan card shows, its ids
+ * qualified, or null when malformed or another task's. Its revisions,
+ * diagrams, comments, share state and runs stay on that computer.
+ */
+function pairedTrackedPlan(
+  deviceId: string,
+  scope: { readonly projectId: string; readonly worktreeId: string },
+  value: unknown,
+): PairedTrackedPlan | null {
+  if (
+    !isRecord(value) ||
+    value.projectId !== scope.projectId ||
+    value.worktreeId !== scope.worktreeId ||
+    typeof value.id !== 'string' ||
+    !isPairedLocalChatId(value.id) ||
+    typeof value.content !== 'string' ||
+    !isPlanSource(value.source) ||
+    !isPlanReviewStatus(value.reviewStatus)
+  )
+    return null;
+  const title = text(value.title);
+  const createdAt = text(value.createdAt);
+  const updatedAt = text(value.updatedAt);
+  const latestRevisionNumber = count(value.latestRevisionNumber);
+  if (
+    title === null ||
+    createdAt === null ||
+    updatedAt === null ||
+    latestRevisionNumber === null
+  )
+    return null;
+  const omitted = value.content.length > PLAN_CONTENT_LIMIT;
+  const plan: PairedTrackedPlan = {
+    id: qualifyPairedId(deviceId, value.id),
+    projectId: qualifyPairedId(deviceId, scope.projectId),
+    worktreeId: qualifyPairedId(deviceId, scope.worktreeId),
+    source: value.source,
+    title,
+    content: omitted ? '' : value.content,
+    reviewStatus: value.reviewStatus,
+    createdAt,
+    updatedAt,
+    latestRevisionNumber,
+    revisions: [],
+    linkedExecutionIds: [],
+    ...(omitted ? { contentOmitted: true as const } : {}),
+  };
+  const approvedAt = text(value.approvedAt);
+  if (approvedAt !== null) plan.approvedAt = approvedAt;
+  const dismissedAt = text(value.dismissedAt);
+  if (dismissedAt !== null) plan.dismissedAt = dismissedAt;
+  if (value.hidden === true) plan.hidden = true;
+  // Where that computer keeps the plan file stays there (CAN-7777).
+  if (
+    typeof value.proposalChatId === 'string' &&
+    isPairedLocalChatId(value.proposalChatId)
+  )
+    plan.proposalChatId = qualifyPairedId(deviceId, value.proposalChatId);
+  return plan;
+}
+
+/**
+ * A task's tracked plans from that computer (CAN-7777), or null when the
+ * reply isn't a list. A malformed plan, or one past the limit, is left out
+ * and counted, as this computer's own list counts the records it skips.
+ */
+export function pairedTrackedPlans(
+  deviceId: string,
+  scope: { readonly projectId: string; readonly worktreeId: string },
+  value: unknown,
+): TrackedPlanListWithSkippedResult | null {
+  if (!Array.isArray(value)) return null;
+  const plans: PairedTrackedPlan[] = [];
+  for (const entry of value) {
+    if (plans.length === PLAN_LIMIT) break;
+    const plan = pairedTrackedPlan(deviceId, scope, entry);
+    if (plan !== null) plans.push(plan);
+  }
+  const skipped = value.length - plans.length;
+  return skipped > 0 ? { plans, skipped } : { plans };
+}
+
 /**
  * A task's live background tasks by chat, its chat ids qualified; a chat
  * that is malformed or names another authority is dropped. Marked
@@ -153,4 +276,32 @@ export function pairedLiveBgTasks(
     chats,
     ...(entries.length >= LIST_LIMIT ? { truncatedChats: true } : {}),
   };
+}
+
+// The host sends at most its tail of 20,000 lines in 4 MiB. Each line is a
+// transcript record, kept whole: cut, it would no longer parse.
+const AGENT_TRANSCRIPT_LINE_LIMIT = 20_000;
+const pairedAgentTranscriptSchema = z.object({
+  lines: z.array(z.string()).max(AGENT_TRANSCRIPT_LINE_LIMIT),
+  truncated: z.boolean().optional(),
+  initialPrompt: z
+    .string()
+    .transform((value) => value.slice(0, SUMMARY_TEXT_LIMIT))
+    .optional(),
+});
+
+/**
+ * A workflow agent's transcript from that computer (CAN-9219), or no lines
+ * outside its schema.
+ */
+export function pairedWorkflowAgentTranscript(
+  value: unknown,
+): ActivityReadWorkflowAgentTranscriptResponse {
+  const parsed = pairedAgentTranscriptSchema.safeParse(value);
+  return parsed.success ? parsed.data : { lines: [] };
+}
+
+/** A chat's workflow run from that computer (CAN-8572), or null. */
+export function pairedWorkflowRun(value: unknown): WorkflowRunState | null {
+  return parseWorkflowRunReply(value);
 }

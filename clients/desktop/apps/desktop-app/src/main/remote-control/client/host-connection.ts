@@ -10,6 +10,7 @@ import { IPC_CHANNELS } from '@canopy/desktop-shared/types';
 import { FileSaveConflictError } from '@canopy/protocol/file-save-conflict';
 import { restoreFileImageSaveError } from '@canopy/protocol/file-image-save';
 import { assertLegacyWorktreeBaseRequest } from '../worktree-base-capability';
+import { planImportForLegacyHost } from '../plan-import-capability';
 import {
   compatibleRemoteVersions,
   describeHostVersionMismatch,
@@ -24,6 +25,7 @@ import {
   FileReadResultSchema,
   PreviewHtmlFileResultSchema,
   HelloResultSchema,
+  SessionClockReadingSchema,
   InvokeParamsSchema,
   isRemoteChannelUnavailableError,
   REMOTE_PROTOCOL_MISMATCH_CODE,
@@ -50,6 +52,10 @@ import {
   type RemoteSessionEndReason,
 } from '../remote-protocol';
 import { RpcClosedError, RpcPeer, RpcRemoteError } from '../transport/rpc-peer';
+import { PAIRED_EXPIRY_CHANNELS } from './paired-invoke-deadlines';
+
+/** Wall and monotonic clocks apart by more than this since a clock base mean a sleep. */
+const CLOCK_BASE_DRIFT_MS = 2_000;
 import { TunnelStreamMux } from '../tunnel/stream-mux';
 import {
   RemoteHostUpdateTracker,
@@ -181,6 +187,19 @@ export class RemoteHostConnection {
   private errorValue: string | null = null;
   private helloValue: HelloResult | null = null;
   /**
+   * The host's session clock as of a reading, and when this computer took
+   * it: the base a paired call's deadline is stamped from (CAN-9276).
+   */
+  private clockBase: {
+    reading: number;
+    generation: number;
+    at: number;
+    /** The wall clock then, to tell when this computer's monotonic clock paused. */
+    wall: number;
+  } | null = null;
+  private clockRefresh: Promise<void> | null = null;
+  private suspensionCount = 0;
+  /**
    * The answer of the last host this computer could not use for its
    * version, until a compatible hello or release. One of the two needs an
    * update; the answer says which and on what version.
@@ -202,6 +221,11 @@ export class RemoteHostConnection {
   private tunnelMux: { rpc: RpcPeer; mux: TunnelStreamMux } | null = null;
 
   constructor(private readonly options: HostConnectionOptions) {}
+
+  /** How many times the open session has suspended; a resume never lowers it. */
+  get suspensions(): number {
+    return this.suspensionCount;
+  }
 
   get status(): RemoteHostConnectionStatus {
     return this.statusValue;
@@ -416,12 +440,44 @@ export class RemoteHostConnection {
   ): Promise<unknown> {
     const exact = this.helloValue?.features?.exactWorktreeBaseBranch === true;
     if (!exact) assertLegacyWorktreeBaseRequest(channel, args[0]);
+    let sent = args;
+    if (
+      channel === IPC_CHANNELS.trackedPlansImport &&
+      this.helloValue?.features?.planImportInstruction !== true
+    ) {
+      const legacy = planImportForLegacyHost(args[0]);
+      if ('reply' in legacy) return legacy.reply;
+      sent = [legacy.forward, ...args.slice(1)];
+    }
     // No deadline by default: local IPC has none, and a dropped session
-    // rejects. A paired window's calls pass one (CAN-8536).
+    // rejects. A paired window's calls pass one (CAN-8536), and it travels on
+    // the host's session clock where the host keeps one (CAN-9276): its
+    // reading plus the time since, so the two wall clocks needn't agree.
+    const base = PAIRED_EXPIRY_CHANNELS.has(channel) ? this.clockBase : null;
+    // This computer's monotonic clock pauses while it sleeps, so a base the
+    // wall clock has moved away from is stale: the call goes without an
+    // expiry, as before, and the clock is read again.
+    const fresh =
+      base !== null &&
+      Math.abs(Date.now() - base.wall - (performance.now() - base.at)) <=
+        CLOCK_BASE_DRIFT_MS;
+    if (base && !fresh) this.refreshClock(rpc);
+    const expiry =
+      timeoutMs !== null && base && fresh
+        ? {
+            generation: base.generation,
+            at: base.reading + (performance.now() - base.at) + timeoutMs,
+          }
+        : undefined;
     try {
       const result = await rpc.request(
         REMOTE_METHODS.invoke,
-        surface === 'main' ? { channel, args } : { channel, args, surface },
+        {
+          channel,
+          args: sent,
+          ...(surface !== 'main' && { surface }),
+          ...(expiry && { expiry }),
+        },
         { timeoutMs },
       );
       if (
@@ -434,6 +490,10 @@ export class RemoteHostConnection {
         return { ...result, exactWorktreeBaseBranch: true };
       return result;
     } catch (error) {
+      // A refused expiry may be on a clock generation the host left: read
+      // its clock again for the next call.
+      if (expiry && error instanceof RpcRemoteError && error.code === 'timeout')
+        this.refreshClock(rpc);
       // The host bridge already carries Electron's named rejection in the
       // existing RPC message. Restore that identity before this computer's
       // IPC wraps it again; no wire change or message-copy matching is needed.
@@ -462,6 +522,38 @@ export class RemoteHostConnection {
       }
       throw error;
     }
+  }
+
+  private refreshClock(rpc: RpcPeer): void {
+    if (this.clockRefresh) return;
+    const read = (): Promise<void> => {
+      const since = this.suspensionCount;
+      return rpc.request(REMOTE_METHODS.sessionClock, {}).then(
+        (reading) => {
+          if (this.rpc !== rpc) return;
+          // A reply that waited out a suspension was read before it: timed
+          // from its late arrival, it would put the host's clock behind by
+          // the outage. It is read again instead (CAN-9335).
+          if (this.suspensionCount !== since) return read();
+          const parsed = SessionClockReadingSchema.safeParse(reading);
+          if (parsed.success)
+            this.clockBase = {
+              ...parsed.data,
+              at: performance.now(),
+              wall: Date.now(),
+            };
+        },
+        () => undefined,
+      );
+    };
+    this.clockRefresh = read().finally(() => {
+      this.clockRefresh = null;
+    });
+  }
+
+  /** Settles once a clock read under way has, so a call stamps the new one. */
+  clockSettled(): Promise<void> {
+    return this.clockRefresh ?? Promise.resolve();
   }
 
   post(
@@ -621,6 +713,7 @@ export class RemoteHostConnection {
     // meanwhile, and keep the window, since nothing was lost.
     session.onStateChange((state) => {
       if (this.rpc !== rpc) return;
+      if (state !== 'active') this.suspensionCount += 1;
       this.setStatus(state === 'active' ? 'connected' : 'connecting', null);
     });
     this.pendingRpc = rpc;
@@ -693,6 +786,12 @@ export class RemoteHostConnection {
       if (this.pendingRpc === rpc) this.pendingRpc = null;
     }
     this.helloValue = hello;
+    // Timed from when the hello arrived: the host read its clock before it
+    // answered, so the estimate trails the host's clock by the reply's trip
+    // and an error only shortens a budget.
+    this.clockBase = hello.clock
+      ? { ...hello.clock, at: performance.now(), wall: Date.now() }
+      : null;
     this.incompatibleHelloValue = null;
     this.rpc = rpc;
     this.attempt = 0;

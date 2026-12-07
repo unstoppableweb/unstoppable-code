@@ -26,6 +26,37 @@ export function usePairedPullRequestReads(
   return usePairedComputerReads(projectId, 'pullRequestReads');
 }
 
+/**
+ * Whether a task's Summary Refresh is offered here (CAN-8903): always for
+ * this computer's tasks; for a paired task, only while its computer is
+ * connected and announces `summaryRefresh`, since the run is that
+ * computer's. An older one keeps its summary read-only.
+ */
+export function usePairedSummaryRefresh(projectId: string): boolean {
+  const reads = usePairedComputerReads(projectId, 'summaryRefresh');
+  return reads === 'local' || reads === 'served';
+}
+
+/**
+ * Where a paired chat's workflow runs are read from (CAN-8572): its computer
+ * serves them under `workflowRuns`.
+ */
+export function usePairedWorkflowRunReads(
+  projectId: string,
+): PairedActivityReads {
+  return usePairedComputerReads(projectId, 'workflowRuns');
+}
+
+/**
+ * Where a paired chat's workflow agents' transcripts are read from
+ * (CAN-9219): its computer serves them under `workflowAgentTranscripts`.
+ */
+export function usePairedWorkflowAgentTranscriptReads(
+  projectId: string,
+): PairedActivityReads {
+  return usePairedComputerReads(projectId, 'workflowAgentTranscripts');
+}
+
 function usePairedComputerReads(
   projectId: string,
   capability: string,

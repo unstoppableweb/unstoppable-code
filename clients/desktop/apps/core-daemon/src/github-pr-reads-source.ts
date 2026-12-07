@@ -1,6 +1,7 @@
 import {
   GitHubRequestError,
   type GitHubCredentialDescription,
+  type GitHubMergeResult,
   type GitHubPullRequestRecord,
   type GitHubRepositoryRef,
   type GitHubRequestErrorCode,
@@ -13,7 +14,7 @@ import {
   createDaemonPullRequestHost,
   createRecordedGitHubRepositories,
 } from '@canopy/core-runtime/node/github/daemon-pull-request-host';
-import { createCorePullRequestReadModule } from '@canopy/core-runtime/node/github/pull-request-read-module';
+import { createCorePullRequestModule } from '@canopy/core-runtime/node/github/pull-request-read-module';
 import {
   createDaemonGitHubBroker,
   type DaemonGitHubBroker,
@@ -21,6 +22,7 @@ import {
   type GitHubReadOperation,
   type GitHubReadTransport,
 } from '@canopy/core-runtime/node/github/daemon-github-broker';
+import { normalizeGitHubHeaders } from '@canopy/core-runtime/node/github/broker/rate-limit';
 import {
   GitHubBrokerCredentialResetError,
   isGitHubBrokerError,
@@ -28,6 +30,7 @@ import {
 } from '@canopy/desktop-shared/node/github/broker-host';
 import {
   GITHUB_PULL_REQUEST_READ_DOCUMENTS,
+  invalidateGitHubPullRequest,
   listGitHubPullRequestProjections,
   readGitHubPullRequestProjection,
   resetGitHubPullRequestReadModel,
@@ -38,11 +41,33 @@ import {
   getGitHubMergeQueue,
   resetGitHubMergeQueueReadModel,
 } from '@canopy/desktop-shared/node/github/merge-queue-read-model';
+import type { GitHubClient } from '@canopy/desktop-shared/node/github/pull-request-client';
+import {
+  classifyPrMergeError,
+  mergePrForRemote,
+  readGitHubPullRequestMergePolicy,
+} from '@canopy/desktop-shared/node/github/pull-request-merge';
+import {
+  isDuplicatePrError,
+  isPrBaseBranchCreationError,
+} from '@canopy/desktop-shared/node/github/pull-request-rejections';
+import {
+  createGitHubPullRequestWriteClient,
+  type GitHubPullRequestWriteOperation,
+} from '@canopy/desktop-shared/node/github/pull-request-write-client';
+import {
+  createGitHubPullRequest,
+  findOpenGitHubPullRequestForBranch,
+  readGitHubBranchHead,
+  updateGitHubPullRequest,
+} from '@canopy/desktop-shared/node/github/pull-request-writes';
 import { createDaemonGitHubReadTransport } from './github-read-transport';
 
 /**
- * The GitHub queries the daemon's read lease serves, by operation: the
- * documents pull request get, list and mergeQueue get send, and no other.
+ * The GitHub queries the daemon's leases serve, by operation: the documents
+ * pull request get, list and mergeQueue get send, the verification read a
+ * merge makes, and no other. Create and update read nothing in GraphQL: their
+ * fresh reads are pull request gets of their own.
  */
 export const DAEMON_GITHUB_READ_DOCUMENTS: GitHubReadDocuments = Object.freeze({
   'core.pullRequest.get': GITHUB_PULL_REQUEST_READ_DOCUMENTS.get,
@@ -50,6 +75,9 @@ export const DAEMON_GITHUB_READ_DOCUMENTS: GitHubReadDocuments = Object.freeze({
   'core.pullRequest.mergeQueue.get': Object.freeze([
     GITHUB_MERGE_QUEUE_READ_DOCUMENT,
   ]),
+  'core.pullRequest.create': Object.freeze([]),
+  'core.pullRequest.update': Object.freeze([]),
+  'core.pullRequest.merge': GITHUB_PULL_REQUEST_READ_DOCUMENTS.get,
 });
 
 /** The daemon's GitHub read broker, bound to the documents above. */
@@ -131,6 +159,32 @@ function toRecord(
 /** Exactly `owner/repo`: the one shape the merge queue's repository may take. */
 const REPOSITORY = /^([A-Za-z0-9-]+)\/([A-Za-z0-9._-]+)$/;
 
+/** A GitHub refusal of a write, typed; the GitHub error stays its cause. */
+function writeRejection(error: unknown, duplicate: boolean): unknown {
+  if (duplicate && isDuplicatePrError(error))
+    return new GitHubRequestError(
+      'duplicate',
+      'GitHub reports an open pull request for the head branch.',
+      { cause: error },
+    );
+  if (isPrBaseBranchCreationError(error))
+    return new GitHubRequestError(
+      'base_rejected',
+      'GitHub refused the base branch.',
+      { cause: error },
+    );
+  return error;
+}
+
+function responseStatus(value: unknown): number {
+  return typeof value === 'object' &&
+    value !== null &&
+    'status' in value &&
+    typeof value.status === 'number'
+    ? value.status
+    : 200;
+}
+
 function readsOnly(): Promise<never> {
   return Promise.reject(
     new GitHubRequestError(
@@ -143,7 +197,9 @@ function readsOnly(): Promise<never> {
 /**
  * CAN-4109: the daemon answers pull request reads with desktop-shared's read
  * model and merge queue read, under the scoped lint exception for this file
- * and the daemon-desktop-shared-closure ratchet. Writes stay in Electron main.
+ * and the daemon-desktop-shared-closure ratchet. It serves create, update and
+ * merge through desktop-shared's writer over the write client (E1); refresh,
+ * alignBase and the review writes stay in Electron main.
  */
 export function createDaemonGitHubRequestHandle(options: {
   broker: DaemonGitHubBroker;
@@ -180,6 +236,46 @@ export function createDaemonGitHubRequestHandle(options: {
     await forgetOtherCredentials();
     return translated(() => options.broker.dispatch(operation, read));
   };
+  /**
+   * The shared writer's client for one write (E1): each call it makes is one
+   * of the write client's fixed requests, sent through this dispatch's broker
+   * under the dispatch's own `github-api-write` lease.
+   */
+  const writeClient = (
+    operation: GitHubPullRequestWriteOperation,
+  ): GitHubClient => ({
+    async enqueue(fn, priority = 'normal', call = {}) {
+      const result = await options.broker.current().execute(
+        async (client) => {
+          const value = await fn(
+            createGitHubPullRequestWriteClient({
+              operation,
+              send: async (request) => {
+                const response = await client.send(request);
+                return {
+                  status: response.status,
+                  headers: normalizeGitHubHeaders(response.headers),
+                  data: response.data,
+                };
+              },
+            }),
+          );
+          return { status: responseStatus(value), data: value };
+        },
+        {
+          priority: priority === 'high' ? 'interactive' : 'background',
+          // Fail closed: a call that names neither is a write, never retried.
+          operation: call.operation ?? 'mutation',
+          idempotency: call.idempotency ?? 'unsafe',
+          timeoutMs: 30_000,
+          caller: operation,
+          ...(call.signal ? { signal: call.signal } : {}),
+          ...(call.resource ? { resource: call.resource } : {}),
+        },
+      );
+      return result.data;
+    },
+  });
   return {
     describe: options.describe,
     // The merge queue names its repository itself: the daemon reads only one
@@ -225,13 +321,133 @@ export function createDaemonGitHubRequestHandle(options: {
           endCursor: listed.endCursor,
         };
       }),
-    getMergePolicy: readsOnly,
-    mergePullRequest: readsOnly,
+    getMergePolicy: (ref) =>
+      dispatched('core.pullRequest.merge', () =>
+        readGitHubPullRequestMergePolicy(
+          ref,
+          writeClient('core.pullRequest.merge'),
+        ),
+      ),
+    mergePullRequest: (ref, input, policy) =>
+      dispatched(
+        'core.pullRequest.merge',
+        async (): Promise<GitHubMergeResult> => {
+          let projection: GitHubPullRequestRecord | null | undefined;
+          try {
+            const result = await mergePrForRemote(
+              ref,
+              ref.number,
+              input.expectedHeadSha,
+              {
+                strategy: input.strategy,
+                allowEnqueue: false,
+                policy,
+                verify: async () => {
+                  invalidateGitHubPullRequest(ref);
+                  try {
+                    projection = toRecord(
+                      await readGitHubPullRequestProjection(ref, {
+                        refresh: true,
+                        caller: 'daemon-pull-request-merge',
+                      }),
+                    );
+                    return projection.state === 'merged' ? true : null;
+                  } catch {
+                    // As Electron main does: the writer's own verification read decides.
+                    projection = null;
+                    return null;
+                  }
+                },
+              },
+              writeClient('core.pullRequest.merge'),
+            );
+            return {
+              ...result,
+              ...(projection === undefined ? {} : { projection }),
+            };
+          } catch (error) {
+            if (
+              error instanceof Error &&
+              error.message ===
+                'Cannot retry the pull request merge because the PR head commit changed.'
+            )
+              throw new GitHubRequestError(
+                'head_mismatch',
+                'The pull request head changed.',
+                { cause: error },
+              );
+            if (classifyPrMergeError(error) !== null)
+              throw new GitHubRequestError(
+                'not_mergeable',
+                'GitHub refused the merge.',
+                { cause: error },
+              );
+            throw error;
+          } finally {
+            invalidateGitHubPullRequest(ref);
+          }
+        },
+      ),
     listRepositories: readsOnly,
-    getBranchHead: readsOnly,
-    createPullRequest: readsOnly,
-    findOpenPullRequest: readsOnly,
-    updatePullRequest: readsOnly,
+    getBranchHead: (repository, branch, callOptions) =>
+      dispatched('core.pullRequest.create', async () => {
+        const sha = await readGitHubBranchHead(
+          repository,
+          branch,
+          writeClient('core.pullRequest.create'),
+          callOptions.signal,
+        );
+        return sha === null ? null : { sha };
+      }),
+    // The writes take no signal: a sent GitHub mutation is never aborted.
+    createPullRequest: (repository, input) =>
+      dispatched('core.pullRequest.create', async () => {
+        try {
+          return await createGitHubPullRequest(
+            repository,
+            {
+              title: input.title,
+              body: input.body,
+              head: input.headBranch,
+              base: input.baseBranch,
+              draft: input.draft,
+            },
+            writeClient('core.pullRequest.create'),
+          );
+        } catch (error) {
+          throw writeRejection(error, true);
+        }
+      }),
+    findOpenPullRequest: (repository, headBranch, callOptions) =>
+      dispatched('core.pullRequest.create', () =>
+        findOpenGitHubPullRequestForBranch(
+          repository,
+          headBranch,
+          writeClient('core.pullRequest.create'),
+          callOptions.signal,
+        ),
+      ),
+    updatePullRequest: (ref, input) =>
+      dispatched('core.pullRequest.update', async () => {
+        try {
+          return await updateGitHubPullRequest(
+            ref,
+            {
+              ...(input.title === undefined ? {} : { title: input.title }),
+              ...(input.body === undefined ? {} : { body: input.body }),
+              ...(input.baseBranch === undefined
+                ? {}
+                : { base: input.baseBranch }),
+            },
+            writeClient('core.pullRequest.update'),
+          );
+        } catch (error) {
+          throw writeRejection(error, false);
+        } finally {
+          // Sent or not, no read cached before the write is served after it.
+          invalidateGitHubPullRequest(ref);
+        }
+      }),
   };
 }
 
@@ -305,7 +521,7 @@ export function createDaemonPullRequestReads(options: {
     }),
   });
   return {
-    module: createCorePullRequestReadModule(
+    module: createCorePullRequestModule(
       createDaemonPullRequestHost({
         github,
         dataRoot: options.dataRoot,

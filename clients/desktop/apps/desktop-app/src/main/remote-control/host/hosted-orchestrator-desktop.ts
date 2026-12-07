@@ -69,7 +69,10 @@ import {
  * sender); a closed tab is restored under the same ID, so that person's
  * conversation never gets a second tab. The ID is opaque here: two people in
  * one conversation are two tabs, like any other two.
- * With Bots enabled, new Slack threads open beside the Primary (CAN-9023).
+ * Every channel, Slack included, lands in its own entry whether Bots are on
+ * or off, and a tab stays open after its turn, so the person finds each
+ * answer in its channel's entry. Only Slack threads an earlier build pinned
+ * beside the Primary (CAN-9023) stay there.
  */
 
 /**
@@ -85,6 +88,27 @@ const MAX_RECORDED_ENTRY_IDS = 50;
  * next message.
  */
 const MAX_RECORDED_CHATS = 2000;
+
+/**
+ * `chats` trimmed to {@link MAX_RECORDED_CHATS}, oldest first, keeping every
+ * thread a CAN-9023 build pinned beside the Primary: dropping one would move
+ * that thread to the Slack conversations entry with a second tab under its
+ * chat ID. No build writes new `home` rows, so they can't grow, and they
+ * never come near the cap; if they did, only the row just written would be
+ * kept beside them.
+ */
+function trimRecordedChats(
+  chats: readonly ConversationChat[],
+): ConversationChat[] {
+  const pinned = chats.filter((chat) => chat.entryId === BOT_PRIMARY_SCOPE_ID);
+  // At least one, so the row just written always survives.
+  const room = Math.max(MAX_RECORDED_CHATS - pinned.length, 1);
+  const others = chats.filter((chat) => chat.entryId !== BOT_PRIMARY_SCOPE_ID);
+  const kept = new Set(others.slice(Math.max(others.length - room, 0)));
+  return chats.filter(
+    (chat) => chat.entryId === BOT_PRIMARY_SCOPE_ID || kept.has(chat),
+  );
+}
 
 /** Older transcript pages read to find a resent message in a closed tab. */
 const MAX_CLOSED_TAB_PAGES = 40;
@@ -603,30 +627,21 @@ async function resolveEntry(
   return entryId;
 }
 
-/** Keep Slack threads in their original scope; new Bots threads join the Primary. */
+/**
+ * The scope a Slack thread's tab lives in: the Slack conversations entry,
+ * like every other channel's, whether Bots are on or off, so a person finds
+ * every Slack answer in one place. A thread that an earlier build pinned
+ * beside the Orchestrator's Primary (CAN-9023, `home` in the record) keeps
+ * its tab there: moving it would open a second tab under the same chat ID,
+ * split its dedupe and lose the conversation the tab holds. While Bots are
+ * off such a thread is refused (`openTab`).
+ */
 export function resolveSlackThreadScope(chatId: string): Promise<string> {
   return serialized(async () => {
     const record = await readSlackRecord();
     const last = record.chats.find((chat) => chat.chatId === chatId);
     if (last?.entryId === BOT_PRIMARY_SCOPE_ID) return BOT_PRIMARY_SCOPE_ID;
-    const primaryChatId =
-      last === undefined ? await readOpenPrimaryChatId() : null;
-    if (primaryChatId === chatId) return BOT_PRIMARY_SCOPE_ID;
-    const entryId =
-      primaryChatId !== null
-        ? BOT_PRIMARY_SCOPE_ID
-        : await resolveEntry(slackPart(record), 'slack');
-    if (last?.entryId !== entryId) {
-      const current = await readSlackRecord();
-      await writeSlackRecord({
-        ...current,
-        chats: [
-          ...current.chats.filter((chat) => chat.chatId !== chatId),
-          { chatId, entryId },
-        ].slice(-MAX_RECORDED_CHATS),
-      });
-    }
-    return entryId;
+    return resolveEntry(slackPart(record), 'slack');
   });
 }
 
@@ -648,10 +663,10 @@ function recordConversationChat(
     if (last?.entryId === entryId) return;
     await part.write({
       ...own,
-      chats: [
+      chats: trimRecordedChats([
         ...own.chats.filter((chat) => chat.chatId !== chatId),
         { chatId, entryId },
-      ].slice(-MAX_RECORDED_CHATS),
+      ]),
     });
   });
 }
@@ -867,7 +882,62 @@ export interface HostedOrchestratorDesktopDeps {
     request: ChatCommandRequest,
     attribution: HostedChatAttribution,
   ) => Promise<ChatCommandResult>;
+  /**
+   * Archives a read, idle chat now, with its session kept, and says whether
+   * it did (main's auto-archiver: `archiveIdleChat`). Without it, channel
+   * tabs are never capped.
+   */
+  readonly archiveIdleTab?: (
+    target: {
+      readonly projectId: string;
+      readonly worktreeId: string;
+      readonly chatId: string;
+    },
+    options?: { readonly allowUnread?: boolean },
+  ) => Promise<boolean>;
 }
+
+/**
+ * The auto-close marker a send writes on a channel tab before it sends, or
+ * `undefined` to write nothing.
+ */
+function markerPatchFor(tab: {
+  /** The tab is a thread pinned beside the Primary (CAN-9023). */
+  readonly beside: boolean;
+  /** The tab was just restored from the entry's archive. */
+  readonly restored: boolean;
+  /** The tab was already open and carries the marker. */
+  readonly openMarked: boolean;
+}): true | null | undefined {
+  // Beside the Primary the tab still closes after each turn.
+  if (tab.beside) return true;
+  // The marker survives an archive: a restored tab may carry one.
+  if (tab.restored) return null;
+  // An open tab still marked by an earlier build, the person or the agent.
+  if (tab.openMarked) return null;
+  // A new tab, or an open one without the marker: nothing to write.
+  return undefined;
+}
+
+/** The Orchestrator's open Primary chat, or a Bot registry that couldn't be read. */
+type PrimaryRead =
+  | { readonly kind: 'read'; readonly primaryChatId: string | null }
+  | { readonly kind: 'unreadable' };
+
+/**
+ * Open channel tabs one conversations entry keeps (CAN-9283). Opening a tab
+ * past it archives the channel's oldest read, idle tabs there; an unread or
+ * busy tab is never archived, so the entry can hold more until they are read.
+ */
+const MAX_OPEN_CONVERSATION_TABS = 20;
+
+/**
+ * The hard ceiling on open channel tabs in one conversations entry. Past it
+ * the oldest idle tabs are archived even if unread, keeping their unread
+ * mark in the entry's archived chats, so a channel nobody reads (a webhook,
+ * say) can't grow the entry without limit.
+ */
+const MAX_OPEN_CONVERSATION_TABS_UNREAD = 50;
 
 /**
  * The desktop wiring of a messaging channel session's Orchestrator send:
@@ -911,6 +981,69 @@ export function createHostedOrchestratorDesktop(
       : 'off';
   };
 
+  /** Sends that opened a tab and still owe a trim, by channel, entry and chat. */
+  const trimAfter = new Set<string>();
+
+  /**
+   * Bounds the open channel tabs in one conversations entry to
+   * MAX_OPEN_CONVERSATION_TABS after `keepChatId` opened (CAN-9283): the
+   * channel's open tabs there, in tab-strip order (roughly the order they
+   * opened; a reorder or restore moves a tab), are archived through main's
+   * auto-archiver, each under its own chat lock so a send to it waits.
+   * Unread tabs are left open until the entry passes
+   * MAX_OPEN_CONVERSATION_TABS_UNREAD, then archived unread too; the
+   * archiver still skips a busy or active tab, and a later message restores
+   * an archived one under the same ID. Only tabs the channel's record names count: one whose row
+   * left the 2,000-row record is the person's to close. One trim per entry
+   * at a time, re-reading the open tabs before each archive, so trims that
+   * overlap never archive past the cap. Best effort: the send already landed.
+   */
+  const trimConversationTabs = (
+    channel: MessagingChannelId,
+    entryId: string,
+    keepChatId: string,
+  ): Promise<void> =>
+    serializedForChat(`trim\u0000${channel}\u0000${entryId}`, async () => {
+      const archiveIdleTab = deps.archiveIdleTab;
+      if (archiveIdleTab === undefined) return;
+      const own = await readChannelForReads(channel);
+      const channelChats = new Set(
+        own.chats
+          .filter((chat) => chat.entryId === entryId)
+          .map((chat) => chat.chatId),
+      );
+      const held = new Set([keepChatId]);
+      for (;;) {
+        const state = await deps.chatPort().getState({
+          projectId: APP_ADVISOR_PROJECT_ID,
+          worktreeId: entryId,
+        });
+        const open = state.tabsFile.tabs.filter((tab) =>
+          channelChats.has(tab.id),
+        );
+        if (open.length <= MAX_OPEN_CONVERSATION_TABS) return;
+        const allowUnread = open.length > MAX_OPEN_CONVERSATION_TABS_UNREAD;
+        const next = open.find(
+          (tab) =>
+            !held.has(tab.id) &&
+            tab.kind !== 'file' &&
+            (allowUnread || tab.unread !== true),
+        );
+        if (next === undefined) return;
+        held.add(next.id);
+        await serializedForChat(`${entryId}\u0000${next.id}`, () =>
+          archiveIdleTab(
+            {
+              projectId: APP_ADVISOR_PROJECT_ID,
+              worktreeId: entryId,
+              chatId: next.id,
+            },
+            { allowUnread },
+          ),
+        );
+      }
+    });
+
   const openTab = (
     channel: MessagingChannelId,
     {
@@ -922,139 +1055,201 @@ export function createHostedOrchestratorDesktop(
     attribution: HostedChatAttribution,
     send: () => Promise<ChatCommandResult>,
   ): Promise<HostedSlackTabOutcome> =>
-    serializedForChat(`${entryId}\u0000${chatId}`, async () => {
-      if (entryId === BOT_PRIMARY_SCOPE_ID) {
-        if (channel !== 'slack')
+    serializedForChat(
+      `${entryId}\u0000${chatId}`,
+      async (): Promise<HostedSlackTabOutcome> => {
+        const primary = await readOpenPrimaryChatId().then(
+          (primaryChatId): PrimaryRead => ({ kind: 'read', primaryChatId }),
+          (error: unknown): PrimaryRead => {
+            logMainProcessWarn(
+              'Orchestrator Primary unreadable for a channel send',
+              {
+                error: error instanceof Error ? error.name : 'unknown',
+              },
+            );
+            return { kind: 'unreadable' };
+          },
+        );
+        // Never a channel tab under the Primary's own chat ID, in any scope,
+        // while the Bot registry reads. An unreadable registry refuses only a
+        // thread beside the Primary: a conversations entry's chat ID is
+        // derived by the hosted channel from its own conversation, so those
+        // sends don't wait on the registry. That gap is accepted: it needs a
+        // forged chat ID from the root-signed channel and a broken registry,
+        // and before CAN-9023 no scope checked the Primary at all.
+        if (primary.kind === 'read' && primary.primaryChatId === chatId)
           return { status: 'refused', reason: SLACK_THREAD_REMOVED_REFUSAL };
-        const primaryChatId = await readOpenPrimaryChatId();
-        if (primaryChatId === null)
-          return {
-            status: 'refused',
-            reason: SLACK_THREAD_PRIMARY_UNAVAILABLE_REFUSAL,
-          };
-        if (primaryChatId === chatId)
-          return { status: 'refused', reason: SLACK_THREAD_REMOVED_REFUSAL };
-      }
-      const port = deps.chatPort();
-      const target = {
-        projectId: APP_ADVISOR_PROJECT_ID,
-        worktreeId: entryId,
-        chatId,
-      };
-      const state = await port.getState({
-        projectId: APP_ADVISOR_PROJECT_ID,
-        worktreeId: entryId,
-      });
-      const wasOpen = state.tabsFile.tabs.some((tab) => tab.id === chatId);
-      if (!wasOpen) {
-        if (state.archives.some((archive) => archive.chatId === chatId)) {
-          // A resent message never reopens its closed tab.
-          const sent = await transcriptHasMessage(port, target, userMessageId);
-          if (sent === 'unknown')
+        // Only a Slack thread an earlier build pinned beside the Primary
+        // (CAN-9023) names its scope; it waits there while Bots are off.
+        if (entryId === BOT_PRIMARY_SCOPE_ID) {
+          if (channel !== 'slack')
+            return { status: 'refused', reason: SLACK_THREAD_REMOVED_REFUSAL };
+          if (primary.kind === 'unreadable' || primary.primaryChatId === null)
             return {
               status: 'refused',
-              reason: SLACK_THREAD_TOO_LONG_REFUSAL,
-            };
-          if (sent) return { status: 'sent' };
-          const restored = await deps.dispatch(
-            command(entryId, stepCommandId(commandId, 'restore'), {
-              type: 'chat.restore_archive',
-              archiveEntryId: chatId,
-            }),
-            attribution,
-          );
-          if (!succeeded(restored))
-            return {
-              status: 'refused',
-              reason: restored.reason ?? SLACK_THREAD_REMOVED_REFUSAL,
-            };
-        } else {
-          // The Orchestrator's own model, never the generic worktree default.
-          const { model } = await resolveBotChatStartSelection(
-            await readPreferencesFile(),
-            APP_ADVISOR_PROJECT_ID,
-          );
-          const seed = await resolveRemoteCreateTabSeed(
-            APP_ADVISOR_PROJECT_ID,
-            { model },
-          );
-          if ('noDispatchableModel' in seed)
-            return {
-              status: 'refused',
-              reason: remoteCreateTabNoModelMessage(seed.noDispatchableModel),
-            };
-          const created = await deps.dispatch(
-            command(entryId, stepCommandId(commandId, 'create'), {
-              ...seed,
-              type: 'chat.create_tab',
-              tabId: chatId,
-            }),
-            attribution,
-          );
-          // A tombstoned ID whose archive is gone: the thread can't reopen.
-          if (created.outcome === 'not_found')
-            return {
-              status: 'refused',
-              reason: SLACK_THREAD_REMOVED_REFUSAL,
-            };
-          if (!succeeded(created))
-            return {
-              status: 'refused',
-              reason: created.reason ?? SLACK_THREAD_REMOVED_REFUSAL,
+              reason: SLACK_THREAD_PRIMARY_UNAVAILABLE_REFUSAL,
             };
         }
-      } else {
-        // A resent message never starts a second turn: it is queued, running
-        // or already in the open tab's transcript, whatever its command ID.
-        const runtime = state.runtimeByChatId[chatId];
-        if (
-          runtimeQueues(runtime, userMessageId) ||
-          runtime?.activeTurn?.userMessageId === userMessageId
-        )
-          return { status: 'sent' };
-        const sent = await transcriptHasMessage(port, target, userMessageId);
-        if (sent === 'unknown')
-          return { status: 'refused', reason: SLACK_THREAD_TOO_LONG_REFUSAL };
-        if (sent) return { status: 'sent' };
-      }
-      // The tab closes once the turn this message starts completes. If the
-      // send then fails, the empty tab stays open for the thread's next
-      // message; closing it would tombstone the thread with nothing to
-      // restore.
-      const marked = await deps.dispatch(
-        command(entryId, stepCommandId(commandId, 'close'), {
-          type: 'chat.patch_tab_settings',
-          tabId: chatId,
-          patch: { autoArchive: true },
-        }),
-        attribution,
+        const port = deps.chatPort();
+        const target = {
+          projectId: APP_ADVISOR_PROJECT_ID,
+          worktreeId: entryId,
+          chatId,
+        };
+        const state = await port.getState({
+          projectId: APP_ADVISOR_PROJECT_ID,
+          worktreeId: entryId,
+        });
+        const wasOpen = state.tabsFile.tabs.some((tab) => tab.id === chatId);
+        const restored =
+          !wasOpen &&
+          state.archives.some((archive) => archive.chatId === chatId);
+        if (!wasOpen) {
+          if (restored) {
+            // A resent message never reopens its closed tab.
+            const sent = await transcriptHasMessage(
+              port,
+              target,
+              userMessageId,
+            );
+            if (sent === 'unknown')
+              return {
+                status: 'refused',
+                reason: SLACK_THREAD_TOO_LONG_REFUSAL,
+              };
+            if (sent) return { status: 'sent' };
+            const restoreResult = await deps.dispatch(
+              command(entryId, stepCommandId(commandId, 'restore'), {
+                type: 'chat.restore_archive',
+                archiveEntryId: chatId,
+              }),
+              attribution,
+            );
+            if (!succeeded(restoreResult))
+              return {
+                status: 'refused',
+                reason: restoreResult.reason ?? SLACK_THREAD_REMOVED_REFUSAL,
+              };
+          } else {
+            // The Orchestrator's own model, never the generic worktree default.
+            const { model } = await resolveBotChatStartSelection(
+              await readPreferencesFile(),
+              APP_ADVISOR_PROJECT_ID,
+            );
+            const seed = await resolveRemoteCreateTabSeed(
+              APP_ADVISOR_PROJECT_ID,
+              { model },
+            );
+            if ('noDispatchableModel' in seed)
+              return {
+                status: 'refused',
+                reason: remoteCreateTabNoModelMessage(seed.noDispatchableModel),
+              };
+            const created = await deps.dispatch(
+              command(entryId, stepCommandId(commandId, 'create'), {
+                ...seed,
+                type: 'chat.create_tab',
+                tabId: chatId,
+              }),
+              attribution,
+            );
+            // A tombstoned ID whose archive is gone: the thread can't reopen.
+            if (created.outcome === 'not_found')
+              return {
+                status: 'refused',
+                reason: SLACK_THREAD_REMOVED_REFUSAL,
+              };
+            if (!succeeded(created))
+              return {
+                status: 'refused',
+                reason: created.reason ?? SLACK_THREAD_REMOVED_REFUSAL,
+              };
+          }
+        } else {
+          // A resent message never starts a second turn: it is queued, running
+          // or already in the open tab's transcript, whatever its command ID.
+          const runtime = state.runtimeByChatId[chatId];
+          if (
+            runtimeQueues(runtime, userMessageId) ||
+            runtime?.activeTurn?.userMessageId === userMessageId
+          )
+            return { status: 'sent' };
+          const sent = await transcriptHasMessage(port, target, userMessageId);
+          if (sent === 'unknown')
+            return { status: 'refused', reason: SLACK_THREAD_TOO_LONG_REFUSAL };
+          if (sent) return { status: 'sent' };
+        }
+        // In a channel's conversations entry the tab stays open once its turn
+        // completes, unread, so the person finds the answer where the
+        // channel's work lands; MAX_OPEN_CONVERSATION_TABS bounds the entry.
+        // Earlier builds marked each channel tab to close after its turn, and
+        // the marker survives an archive, so a restored tab, or an open one
+        // still carrying it, has it cleared: the channel decides, even over a
+        // marker the person or the agent set. A new tab has none. A thread
+        // pinned beside the Primary (CAN-9023) still closes after each turn,
+        // so it never crowds the tabs beside the Primary.
+        const beside = entryId === BOT_PRIMARY_SCOPE_ID;
+        const marker = markerPatchFor({
+          beside,
+          restored,
+          openMarked:
+            state.tabsFile.tabs.find((tab) => tab.id === chatId)
+              ?.autoArchive === true,
+        });
+        // An open tab the person closes before this patch or the send lands
+        // is still restorable; the thread's sender sends again.
+        const closedMeanwhile = (result: ChatCommandResult): boolean =>
+          wasOpen && result.outcome === 'not_found';
+        if (marker !== undefined) {
+          const kept = await deps.dispatch(
+            command(
+              entryId,
+              stepCommandId(commandId, beside ? 'close' : 'keep-open'),
+              {
+                type: 'chat.patch_tab_settings',
+                tabId: chatId,
+                patch: { autoArchive: marker },
+              },
+            ),
+            attribution,
+          );
+          if (closedMeanwhile(kept))
+            return {
+              status: 'refused',
+              reason: SLACK_THREAD_JUST_CLOSED_REFUSAL,
+            };
+          if (!succeeded(kept))
+            return {
+              status: 'refused',
+              reason: kept.reason ?? SLACK_THREAD_REMOVED_REFUSAL,
+            };
+        }
+        // Before the send, so a Slack session can read the chat it sends to.
+        await recordConversationChat(channel, entryId, chatId);
+        // Still under this chat's lock: a second delivery of this message
+        // waits here, then finds it queued or sent. The lock relies on the
+        // send settling once the message is admitted, not when its turn ends.
+        const result = await send();
+        if (closedMeanwhile(result))
+          return {
+            status: 'refused',
+            reason: SLACK_THREAD_JUST_CLOSED_REFUSAL,
+          };
+        if (!wasOpen && !beside && succeeded(result))
+          trimAfter.add(`${channel}\u0000${entryId}\u0000${chatId}`);
+        return { status: 'dispatched', result };
+      },
+    ).finally(() => {
+      const key = `${channel}\u0000${entryId}\u0000${chatId}`;
+      if (!trimAfter.delete(key)) return;
+      // Outside this chat's lock, so two trims never wait on each other.
+      void trimConversationTabs(channel, entryId, chatId).catch(
+        (error: unknown) => {
+          logMainProcessWarn('Channel conversation tabs could not be capped', {
+            error: error instanceof Error ? error.name : 'unknown',
+          });
+        },
       );
-      // An open tab whose previous turn just ended can auto-close before
-      // this mark or the send lands; the thread is still restorable.
-      const closedMeanwhile = (result: ChatCommandResult): boolean =>
-        wasOpen && result.outcome === 'not_found';
-      if (closedMeanwhile(marked))
-        return {
-          status: 'refused',
-          reason: SLACK_THREAD_JUST_CLOSED_REFUSAL,
-        };
-      if (!succeeded(marked))
-        return {
-          status: 'refused',
-          reason: marked.reason ?? SLACK_THREAD_REMOVED_REFUSAL,
-        };
-      // Before the send, so a Slack session can read the chat it sends to.
-      await recordConversationChat(channel, entryId, chatId);
-      // Still under this chat's lock: a second delivery of this message
-      // waits here, then finds it queued or sent. The lock relies on the
-      // send settling once the message is admitted, not when its turn ends.
-      const result = await send();
-      if (closedMeanwhile(result))
-        return {
-          status: 'refused',
-          reason: SLACK_THREAD_JUST_CLOSED_REFUSAL,
-        };
-      return { status: 'dispatched', result };
     });
 
   return {

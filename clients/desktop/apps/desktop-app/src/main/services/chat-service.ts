@@ -250,6 +250,8 @@ export interface ChatServiceOptions {
   queueDispatch?: { authorization?: AuthorizedChatDispatch; dequeued?: true };
   /** Host-only live pairing check for remote sends; never a DTO or persisted. */
   canCommit?: ChatPairingCheck;
+  /** Host-only: the queue chose terminal delivery from its own tab read. */
+  expectTerminalDelivery?: true;
   /** Host-only: the queue's Stop state, checked right before a terminal send. */
   isStopped?: ChatQueueDispatchOptions['isStopped'];
   /** Host-only: a Run now receipt that commits with this send's acceptance. */
@@ -280,6 +282,7 @@ let autoModelRoutingDispatcher:
       request: ChatSendMessageRequest,
       origin: 'desktop' | 'portal',
       fromQueue: boolean,
+      routing: AutoModelRoutingOptions,
     ) => Promise<ChatSendMessageRequest>)
   | undefined;
 let sendModelPreparer:
@@ -308,6 +311,12 @@ export function getRegisteredAppAdvisorSurfaces(): ChatServiceOptions['appAdviso
   return queuedAppAdvisorSurfaces;
 }
 
+/** The send's pairing check and Stop, which Auto routing honors (CAN-9216). */
+export interface AutoModelRoutingOptions {
+  canCommit?: ChatPairingCheck;
+  isStopped?: () => boolean;
+}
+
 /**
  * Register the host-owned Auto resolver at the queue's dispatch boundary.
  * The callback lives in `ipc/chat.ts` so it can reuse the canonical model
@@ -318,6 +327,7 @@ export function setAutoModelRoutingDispatcher(
     request: ChatSendMessageRequest,
     origin: 'desktop' | 'portal',
     fromQueue: boolean,
+    routing: AutoModelRoutingOptions,
   ) => Promise<ChatSendMessageRequest>,
 ): void {
   autoModelRoutingDispatcher = dispatch;
@@ -1416,22 +1426,23 @@ async function dispatchHostQueuedWorktreeChatMessageNow(
   let dispatchRequest: ChatSendMessageRequest = usesLiveSessionSettings
     ? { ...request, useLiveSessionSettings: true }
     : routes && autoModelRoutingDispatcher
-      ? await autoModelRoutingDispatcher(request, origin, fromQueue).catch(
-          (error: unknown) => {
-            // A Stop that aborted routing settles as stopped, not failed.
-            if (queueOptions.isStopped?.())
-              throw new AutoModelRoutingInProgressError();
-            // Routing asks to retry later: generated input sent at once is
-            // kept as a held row, not lost (CAN-8768).
-            if (
-              !fromQueue &&
-              generatedOnCommitted &&
-              isAutoModelRoutingInProgressError(error)
-            )
-              throw new TurnHeldForBackgroundWorkError();
-            throw error;
-          },
-        )
+      ? await autoModelRoutingDispatcher(request, origin, fromQueue, {
+          canCommit,
+          isStopped: queueOptions.isStopped,
+        }).catch((error: unknown) => {
+          // A Stop that aborted routing settles as stopped, not failed.
+          if (queueOptions.isStopped?.())
+            throw new AutoModelRoutingInProgressError();
+          // Routing asks to retry later: generated input sent at once is
+          // kept as a held row, not lost (CAN-8768).
+          if (
+            !fromQueue &&
+            generatedOnCommitted &&
+            isAutoModelRoutingInProgressError(error)
+          )
+            throw new TurnHeldForBackgroundWorkError();
+          throw error;
+        })
       : request;
   // Routing awaits: a plugin the chat removed meanwhile is neither sent nor
   // written back to the tab (CAN-8630), for generated input sent at once too.
@@ -1504,6 +1515,7 @@ async function dispatchHostQueuedWorktreeChatMessageNow(
     isTerminalBackedInterfaceMode(
       getEffectiveClaudeChatInterfaceMode(dispatchRequest.interfaceMode),
     );
+  let liveTerminal = true;
   if (
     (dispatchRequest.agentSent || terminalPlanImplementation) &&
     isTerminalBackedInterfaceMode(
@@ -1512,20 +1524,27 @@ async function dispatchHostQueuedWorktreeChatMessageNow(
   ) {
     // The tab may have left terminal mode after this input was queued. Deliver
     // through the live mode, or the terminal send re-enqueues it forever.
-    const liveMode = (
+    // This is the same check delivery makes, so a terminal-mode chat on a
+    // gateway model goes native here instead of retrying forever there.
+    const liveTab = (
       await readChatTabsFile(
         dispatchRequest.projectId,
         dispatchRequest.worktreeId,
       )
-    ).tabs.find((tab) => tab.id === dispatchRequest.chatId)?.interfaceMode;
+    ).tabs.find((tab) => tab.id === dispatchRequest.chatId);
+    liveTerminal = !liveTab || isTerminalBackedClaudeTab(liveTab);
     if (
       !isTerminalBackedInterfaceMode(
-        getEffectiveClaudeChatInterfaceMode(liveMode),
+        getEffectiveClaudeChatInterfaceMode(liveTab?.interfaceMode),
       )
     )
-      dispatchRequest = { ...dispatchRequest, interfaceMode: liveMode };
+      dispatchRequest = {
+        ...dispatchRequest,
+        interfaceMode: liveTab?.interfaceMode,
+      };
   }
   if (
+    liveTerminal &&
     (dispatchRequest.agentSent || terminalPlanImplementation) &&
     isTerminalBackedInterfaceMode(
       getEffectiveClaudeChatInterfaceMode(dispatchRequest.interfaceMode),
@@ -1539,6 +1558,9 @@ async function dispatchHostQueuedWorktreeChatMessageNow(
       preserveActiveTab: true,
       appAdvisorSurfaces: queuedAppAdvisorSurfaces,
       ...(canCommit ? { canCommit } : {}),
+      // Only a queued send has a row to drain again; an immediate one that
+      // finds the chat no longer terminal is delivered natively below it.
+      ...(fromQueue ? { expectTerminalDelivery: true as const } : {}),
       ...(queueOptions.isStopped ? { isStopped: queueOptions.isStopped } : {}),
     });
     // The terminal session reports no acceptance; it took the prompt.
@@ -3394,6 +3416,17 @@ async function sendWorktreeChatMessageNow(
   const implementsPlan =
     planImplementation?.userMessageId === userMessageId &&
     !planImplementation.outcome;
+  // The queue picked terminal delivery from an earlier read. If the chat has
+  // left terminal mode since, send nothing: the queue keeps the row and
+  // drains it again through the live mode, so no second row (CAN-8900). A
+  // controller that unpaired during the read is refused, not retried.
+  if (
+    options.expectTerminalDelivery &&
+    !(existingTab && isTerminalBackedClaudeTab(existingTab))
+  ) {
+    assertChatPairingAuthorized(canCommit);
+    throw new AutoModelRoutingInProgressError();
+  }
   if (
     existingTab &&
     isTerminalBackedClaudeTab(existingTab) &&
@@ -3419,10 +3452,23 @@ async function sendWorktreeChatMessageNow(
     // automation while the terminal executes with its old model, permissions,
     // or plugins. Refuse it before delivery; a trusted user can apply the
     // settings in the chat and then schedule the prompt again.
-    if (terminalChatSettingsDiffer(existingTab, request))
+    // A queued send still matches when the chat moved between two
+    // terminal-backed modes since it was queued.
+    if (
+      terminalChatSettingsDiffer(
+        existingTab,
+        options.expectTerminalDelivery
+          ? { ...request, interfaceMode: existingTab.interfaceMode }
+          : request,
+      )
+    )
       throw new Error(TERMINAL_CHAT_SETTINGS_DIFFER_MESSAGE);
     const nativeAutomationInput =
       request.nativeAutomationRunInputId === userMessageId;
+    // A Stop on the queued send: retain and type nothing; the queue settles
+    // the row as stopped. An immediate send withdraws its own prompt.
+    if (options.expectTerminalDelivery && options.isStopped?.())
+      throw new AutoModelRoutingInProgressError();
     if (trustedAgentRequest && !nativeAutomationInput) {
       await getChatStateService().retainTrustedTerminalInput(
         trustedAgentRequest,
@@ -3430,8 +3476,16 @@ async function sendWorktreeChatMessageNow(
       );
     }
     // A terminal chat's prompt is typed by the App Advisor window's terminal,
-    // so that window is a precondition here, not just a presentation.
-    await appAdvisorSurfaces?.ensureAppAdvisorWindow();
+    // so that window is a precondition here, not just a presentation. A Stop
+    // that landed while it was set up wins over its failure, so the queue
+    // settles the retained input as stopped.
+    try {
+      await appAdvisorSurfaces?.ensureAppAdvisorWindow();
+    } catch (error) {
+      if (options.isStopped?.())
+        throw new AutoModelRoutingInProgressError(undefined, error);
+      throw error;
+    }
     assertChatPairingAuthorized(canCommit);
     const target = {
       projectId: request.projectId,

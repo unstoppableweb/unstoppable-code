@@ -5,7 +5,7 @@ import type {
   WorktreeRowProps,
 } from '@canopy/ui-shared/components';
 import type { QueuedChatMessage } from '@/stores/chatStore';
-import { createSeededTabUsage } from '@/lib/chatUsageNormalization';
+import { createSeededTabUsage } from '@canopy/desktop-shared/lib/chat-usage-normalization';
 import type { DisplayMessage } from '../chat/types';
 
 /**

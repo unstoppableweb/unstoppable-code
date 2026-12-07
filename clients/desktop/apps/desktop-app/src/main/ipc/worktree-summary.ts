@@ -15,6 +15,8 @@ import { readWorktreeSummary } from '../lib/worktree-summary-persistence';
 import { validateId } from '../lib/validation';
 import { registerIpcHandler } from './register';
 import { refreshWorktreeSummary } from '../services/worktree-summary-service';
+import { assertSummaryRefreshAuthorized } from '../services/chat-dispatch-authorization';
+import { remoteBridgeCommitGuard } from '../remote-control/host/bridge-window';
 
 const SUMMARY_BATCH_CONCURRENCY = 8;
 
@@ -119,10 +121,20 @@ export function registerWorktreeSummaryHandlers(
 
   registerIpcHandler<[WorktreeSummaryRefreshRequest], void>(
     IPC_CHANNELS.worktreeSummaryRefresh,
-    (_event, request) => {
+    (event, request) => {
+      // Another computer's Refresh starts a model run here, so it goes only
+      // while its pairing holds: checked as it is scheduled, and again as the
+      // schedule admits it, which can wait behind another request (CAN-8903).
+      const canCommit = remoteBridgeCommitGuard(event.sender);
       validateId(request.projectId, 'projectId');
       validateId(request.worktreeId, 'worktreeId');
-      refreshWorktreeSummary(request.projectId, request.worktreeId, getWindow);
+      assertSummaryRefreshAuthorized(canCommit);
+      refreshWorktreeSummary(
+        request.projectId,
+        request.worktreeId,
+        getWindow,
+        canCommit && ((): void => assertSummaryRefreshAuthorized(canCommit)),
+      );
     },
   );
 }

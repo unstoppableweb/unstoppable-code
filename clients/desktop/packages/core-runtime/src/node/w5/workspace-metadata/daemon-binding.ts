@@ -41,13 +41,20 @@ import {
   type WorktreeListRead,
 } from '../worktree-list-repository';
 import { decodeW5WorktreeHooksPausedOutcome } from '../worktree-outcome';
+import type {
+  HookInputMap,
+  HookOverrides,
+} from '../../workspace/workspace-config-types';
 import {
   createWorktreeHookPauseCommand,
   type WorktreeHookPauseListEditor,
   type WorktreeHookPauseResult,
   type WorktreeHooksSetPausedRequest,
 } from './hook-pause';
-import { createW5DaemonManifestEditor } from './manifest-edit';
+import {
+  createW5DaemonManifestEditor,
+  type W5ManifestHookReader,
+} from './manifest-edit';
 import {
   WORKSPACE_MANIFEST_KEYS,
   WORKSPACE_MANIFEST_REPOSITORY_KEYS,
@@ -73,6 +80,7 @@ import { w5DaemonReceiptCaller } from './receipt-caller';
 import { createW5DecisionOnlyRetry, type W5DecisionOnlyRetry } from './retry';
 import {
   createWorkspaceSettingsCommands,
+  ScriptHookSettingsRefusedError,
   type WorkspaceSettingsCommands,
 } from './settings';
 
@@ -98,6 +106,9 @@ export const W5_SHARED_CONTAINER_VIEWER_WORKSPACE_ID =
 /** Matches desktop main's `READ_ONLY_SCOPE_ERROR`. */
 const READ_ONLY_SCOPE_MESSAGE =
   'Shared-container recipient workspaces are read-only';
+const HOOKS_UNSERVED_MESSAGE = "Couldn't save these hooks here. Try again.";
+const HOOK_CONTEXT_MISSING_MESSAGE =
+  "Couldn't save these hooks because the change didn't say which account they run as. Try again.";
 
 const ACTIVITY_SECTION_IDS: readonly string[] =
   CORE_WORKSPACE_ACTIVITY_SECTION_IDS;
@@ -172,6 +183,15 @@ export interface W5DaemonMetadataBindingOptions {
   readonly pathFlavor: W5HostPathFlavor;
   /** Trusted owner-qualified lookup adapter; reservations retain the actual request. */
   readonly getReceiptStore?: (store: W5ReceiptStore) => W5ReceiptStore;
+  /**
+   * The desktop read's hook normalizer and its stored hook reader (CAN-4413).
+   * Without both the hooks update is refused, since its read and write would
+   * not match Electron's.
+   */
+  readonly normalizeHookInputMap?: (
+    hooks: HookInputMap | HookOverrides | undefined,
+  ) => HookOverrides | undefined;
+  readonly readStoredHooks?: W5ManifestHookReader;
 }
 
 /** The seven commands, bound to one authenticated principal's receipts. */
@@ -282,6 +302,11 @@ export function createW5DaemonMetadataBinding(
     knownRepoFields: new Set(WORKSPACE_MANIFEST_REPOSITORY_KEYS),
   });
   const manifest = createW5DaemonManifestEditor(manifestRepository);
+  // Only the settings commands read hooks; every other command keeps them as stored.
+  const settingsManifest = createW5DaemonManifestEditor(
+    manifestRepository,
+    options.readStoredHooks,
+  );
   const runKeyed = createW5KeyedOperationRunner({
     getReceiptStore: () => options.getReceiptStore?.(store) ?? store,
   });
@@ -398,10 +423,28 @@ export function createW5DaemonMetadataBinding(
         }),
         settings: createWorkspaceSettingsCommands({
           ...commandHost(principalId, call),
-          manifest,
+          manifest: settingsManifest,
           isWritableScope: (workspaceId) =>
             workspaceId !== W5_SHARED_CONTAINER_VIEWER_WORKSPACE_ID,
           readOnlyScopeMessage: READ_ONLY_SCOPE_MESSAGE,
+          normalizeHookInputMap: (hooks) => {
+            if (!options.normalizeHookInputMap || !options.readStoredHooks)
+              throw new ScriptHookSettingsRefusedError(
+                'configuration-unavailable',
+                HOOKS_UNSERVED_MESSAGE,
+              );
+            return options.normalizeHookInputMap(hooks);
+          },
+          // The desktop peer captured it before the send (CAN-4413).
+          captureHookExecutionContext: (request) => {
+            const context = request.hostExecutionContext;
+            if (context === undefined)
+              throw new ScriptHookSettingsRefusedError(
+                'invalid-request',
+                HOOK_CONTEXT_MISSING_MESSAGE,
+              );
+            return Promise.resolve(context ?? undefined);
+          },
         }),
         updatePrivateMemory: createWorkspacePrivateMemoryCommand({
           ...commandHost(principalId, call),

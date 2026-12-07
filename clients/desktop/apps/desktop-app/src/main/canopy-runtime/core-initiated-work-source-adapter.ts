@@ -14,6 +14,7 @@ import {
   type HookLayerRead,
   type ResolvedHookMap,
 } from '../lib/hook-resolver';
+import { withDaemonHookSourceRead } from '../lib/daemon-hook-source-route';
 import { IdentifierValidationError } from '../lib/identifier-validation-error';
 import { validateId } from '../lib/validation';
 import {
@@ -120,5 +121,10 @@ export const desktopHookSourceHost: CoreHookSourceHost<HookAction> = {
 export function createCoreInitiatedWorkSourceAdapter(
   host: CoreHookSourceHost<HookAction> = desktopHookSourceHost,
 ): CoreInitiatedWorkSourceHandlers {
+  // CAN-9076: the desktop host's get is routed to the daemon where selected.
+  if (host === desktopHookSourceHost)
+    return withDaemonHookSourceRead(
+      createCoreInitiatedWorkSourceHandlers(host),
+    );
   return createCoreInitiatedWorkSourceHandlers(host);
 }

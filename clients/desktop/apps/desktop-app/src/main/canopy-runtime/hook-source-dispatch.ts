@@ -1,3 +1,4 @@
+import type { HookAction } from '@canopy/desktop-shared/hooks';
 import {
   getHookTriggerDisplayName,
   type HookSourceInfoRequest,
@@ -6,14 +7,20 @@ import {
 import {
   CORE_INITIATED_WORK_SOURCE_GRANTS,
   type CanopyCallerDescriptor,
+  type CoreHookAction,
+  type CoreHookSourceLayer,
   type CoreHookSourceTarget,
 } from '@canopy/protocol/canopy-core';
-import { effectiveHookSourceActions } from '@canopy/core-runtime/node/initiated-work/hook-sources';
+import {
+  effectiveHookSourceActions,
+  type HookSourceLayer,
+} from '@canopy/core-runtime/node/initiated-work/hook-sources';
 import {
   labelHookSourceLayers,
   type ResolvedHookMap,
 } from '../lib/hook-resolver';
 import { validateId } from '../lib/validation';
+import { isStoredHookAction } from '../lib/workspace-persistence';
 import { captureHookSourceProjection } from './core-initiated-work-source-adapter';
 import { LOCAL_DESKTOP_AUTHORITY_ID } from './desktop-runtime-identity';
 import type { DesktopCanopyDispatcher } from './desktop-runtime';
@@ -45,6 +52,27 @@ function hookSourceReadCaller(
 
 function projectionMissing(): never {
   throw new Error('Hook source projection was not captured.');
+}
+
+function hostHookAction(action: CoreHookAction): HookAction {
+  if (!isStoredHookAction(action))
+    throw new Error('A hook source action is not a stored hook action.');
+  return action;
+}
+
+/**
+ * The daemon's layers in host types (CAN-9076). Its actions are main's own
+ * stored records, read from the same files and sent as JSON; the route reads
+ * in process instead when one isn't.
+ */
+export function hostHookSourceLayers(
+  layers: readonly CoreHookSourceLayer[],
+): HookSourceLayer<HookAction>[] {
+  return layers.map((layer) => ({
+    sourceKey: layer.sourceKey,
+    status: layer.status,
+    actions: layer.actions === null ? null : layer.actions.map(hostHookAction),
+  }));
 }
 
 // Legacy readers treated an empty worktree ID as absent.
@@ -90,7 +118,7 @@ export async function getHookSourceInfoThroughCore(
 ): Promise<HookSourceInfoResponse> {
   const target = hookSourceTarget(request);
   const triggerName = request.triggerName;
-  const { projection } = await captureHookSourceProjection(() =>
+  const { result, projection } = await captureHookSourceProjection(() =>
     preserveRuntimeCauseError(
       dispatcher.query(
         'core.initiatedWork.source.get',
@@ -99,7 +127,8 @@ export async function getHookSourceInfoThroughCore(
       ),
     ),
   );
-  const layers = projection.layers ?? projectionMissing();
+  // A window's read the daemon answered captures nothing in process.
+  const layers = projection.layers ?? hostHookSourceLayers(result.layers);
   return {
     triggerName,
     triggerDisplayName: getHookTriggerDisplayName(triggerName),

@@ -86,8 +86,9 @@ export const VOICE_CALL_ERRORS = {
 } as const;
 
 /**
- * Serves `voice-call:signal` for paired phones. One call at a time on this
- * computer, owned by the phone session that started it: every later
+ * Serves `voice-call:signal` for paired phones and web Remote Control
+ * (CAN-8620), which place the same calls. One call at a time on this
+ * computer, owned by the session that started it: every later
  * operation must come from that same session, and the call ends when that
  * session ends or loses its pairing. A second start from the same session
  * replaces its call; another session is told the computer is busy.

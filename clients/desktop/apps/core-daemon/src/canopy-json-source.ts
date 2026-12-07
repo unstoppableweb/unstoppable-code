@@ -71,3 +71,9 @@ export const desktopSharedWorkspaceConfigNormalizer: WorkspaceConfigNormalizer =
     normalizePluginSelections,
     isChatTabPluginSelections,
   });
+
+/**
+ * CAN-4413: the hook normalizer the hosted hook settings save reads and binds
+ * with, the same desktop-shared function under this file's exception.
+ */
+export const desktopSharedHookNormalizer = normalizeHookInputMap;

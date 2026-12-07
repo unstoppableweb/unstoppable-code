@@ -3,22 +3,18 @@ import {
   resolveClientAppError,
 } from '@canopy/desktop-instrumentation/client';
 import { toAppError } from '@canopy/protocol/app-errors';
+import { activeTabCloseSuccessor } from '@canopy/agent-transcript/lib/tab-close-successor';
 import { inlineFailureText } from '@/lib/inline-app-error';
 import { prepareOpenCodeVisibleFork } from '@canopy/desktop-shared/lib/opencode-fork-context';
 import { chatStoreApi } from '../store-ref';
 import { announceFilePanelOpen } from '@/lib/panels/file-panel-open-intent';
 import { newChatPluginDefaultsStamp } from '@canopy/desktop-shared/lib/effective-plugin-selections';
-import {
-  agentArtifactCarryIdentity,
-  isSameAgentArtifactCarryReceipt,
-  normalizeAgentArtifactCarryByTurn,
-} from '@canopy/desktop-shared/lib/agent-artifacts';
+import { mergeAgentArtifactCarryRecords } from '../agent-artifact-carry';
 import {
   canNavigateToWorktreeFromSidebarItems,
   isPairedChatScope,
 } from '@/lib/worktreeNavigation';
 import { canOpenPairedComputerTask } from '../../oneWindowStore';
-import { refreshCarriedGitHubWorkflowRun } from '@/components/chat/agent-artifact-projection';
 import { useProjectsStore } from '../../projectsStore';
 import {
   type ArchivedChatSummary,
@@ -38,7 +34,6 @@ import {
 import { isBotProjectId } from '@canopy/protocol/chat-targets';
 import { BOTS_EXPERIMENT_ID } from '@canopy/protocol/experiments';
 import { resolveClaudeForkResumePoint } from '@canopy/desktop-shared/lib/claude-fork-resume-point';
-import { sanitizeSystemInstructionText } from '@canopy/desktop-shared/lib/pending-system-instructions';
 import {
   canContinueOnOtherHarness,
   type BotPrimaryHandoffScope,
@@ -121,7 +116,8 @@ import {
   selectMessagesForForkOrBranch,
   usesStampedChatDefault,
 } from '../tab-utils';
-import { createSeededTabUsage } from '@/lib/chatUsageNormalization';
+import { createSeededTabUsage } from '@canopy/desktop-shared/lib/chat-usage-normalization';
+import { continuationHandoffText } from '@canopy/desktop-shared/lib/chat-continuation';
 import { sanitizePersistedChatMessages } from '@/lib/chatMessageSanitization';
 import {
   DEFAULT_CODEX_SPEED,
@@ -861,7 +857,13 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
   },
 
   recordAgentArtifactCarry: (target, userMessageId, receipts): void => {
-    if (receipts.length === 0) return;
+    get().recordAgentArtifactCarryForTurns(target, [
+      { userMessageId, receipts },
+    ]);
+  },
+
+  recordAgentArtifactCarryForTurns: (target, records): void => {
+    if (records.every((record) => record.receipts.length === 0)) return;
     const key = `${target.projectId}/${target.worktreeId}`;
     let nextCarry: ChatTab['agentArtifactCarryByTurn'];
     set((state) => {
@@ -870,59 +872,8 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
       let changed = false;
       const tabs = current.tabs.map((tab) => {
         if (tab.id !== target.chatId || tab.kind === 'file') return tab;
-        const validOwner = tab.messages.some(
-          (message) => message.role === 'user' && message.id === userMessageId,
-        );
-        if (!validOwner) return tab;
-        const existing = tab.agentArtifactCarryByTurn?.[userMessageId] ?? [];
-        const byIdentity = new Map(
-          existing.map((receipt) => [
-            agentArtifactCarryIdentity(receipt),
-            receipt,
-          ]),
-        );
-        for (const receipt of receipts) {
-          const identity = agentArtifactCarryIdentity(receipt);
-          const currentReceipt = byIdentity.get(identity);
-          if (
-            currentReceipt &&
-            isSameAgentArtifactCarryReceipt(currentReceipt, receipt)
-          ) {
-            continue;
-          }
-          byIdentity.set(identity, receipt);
-        }
-        // Other turns carrying the same GitHub run follow it to the newest
-        // snapshot, so each turn's persisted card reaches the final state.
-        const mergedCarry = Object.fromEntries(
-          Object.entries({
-            ...(tab.agentArtifactCarryByTurn ?? {}),
-            [userMessageId]: Array.from(byIdentity.values()),
-          }).map(([turnId, turnReceipts]) => [
-            turnId,
-            turnId === userMessageId
-              ? turnReceipts
-              : turnReceipts.map((carried) =>
-                  refreshCarriedGitHubWorkflowRun(carried, receipts),
-                ),
-          ]),
-        );
-        const owningUserMessageIds = new Set(
-          tab.messages
-            .filter((message) => message.role === 'user')
-            .map((message) => message.id),
-        );
-        const compactedCarry = normalizeAgentArtifactCarryByTurn(
-          mergedCarry,
-          owningUserMessageIds,
-        );
-        if (
-          !compactedCarry ||
-          JSON.stringify(compactedCarry) ===
-            JSON.stringify(tab.agentArtifactCarryByTurn)
-        ) {
-          return tab;
-        }
+        const compactedCarry = mergeAgentArtifactCarryRecords(tab, records);
+        if (!compactedCarry) return tab;
         changed = true;
         nextCarry = compactedCarry;
         return {
@@ -3773,14 +3724,6 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
       isTabAiCreditsRouted({ model: targetModel, ...seededBilling }),
     );
 
-    const handoffText = `[SESSION HANDOFF]
-
-This chat was continued from a ${getProviderLabel(sourceProviderType)} session that cannot be resumed here. Below is a summary of that conversation. Use this context to continue seamlessly.
-
----
-${summary}
----`;
-
     if (isStillWanted?.() === false) return stale();
     const continued: ChatTab = {
       id: nextTabId(),
@@ -3821,7 +3764,7 @@ ${summary}
       // Delivered as a system prefix on the user's next real turn rather than
       // an auto-sent message, so continuing costs no wasted turn.
       // Carried instructions FIRST, handoff last. `pendingSystemInstructions` is
-      // not provider-session state: `queuePlanImportInstruction` stages
+      // not provider-session state: the host's plan import stages
       // provider-neutral plan context here ("the user imported the plan at X,
       // reference it"), and it never appears in the transcript, so it is
       // invisible to the summarizer. Replacing the array would silently drop
@@ -3836,7 +3779,10 @@ ${summary}
       // prompt formatting can produce it.
       pendingSystemInstructions: [
         ...(currentSource.pendingSystemInstructions ?? []),
-        { id: nextMsgId(), text: sanitizeSystemInstructionText(handoffText) },
+        {
+          id: nextMsgId(),
+          text: continuationHandoffText(sourceProviderType, summary),
+        },
       ],
       ...(targetProviderType === 'codex'
         ? { codexFastModeEnabled: nextModelConfig.fastMode }
@@ -3889,7 +3835,9 @@ ${summary}
 
     const continuationMetadata = toPersistedTab(continued);
     continuationMetadata.messages = [];
-    // The caller reports the refused or failed continuation itself.
+    // The caller reports the refused or failed continuation itself, with the
+    // host's reason, such as a summary that expired (CAN-9101).
+    let refusalReason: string | undefined;
     const canonicalCreation = await get().dispatchChatCommand(
       sel,
       {
@@ -3900,13 +3848,19 @@ ${summary}
         cloneMode: 'continuation',
         destinationTab: continuationMetadata,
       },
-      { callerReportsFailure: true },
+      {
+        callerReportsFailure: true,
+        onResult: (result) => {
+          if (result.outcome === 'rejected') refusalReason = result.reason;
+        },
+      },
     );
     if (canonicalCreation !== 'accepted') {
       // The dispatch drops the error behind its answer: a transport failure is
       // an IPC rejection main already recorded, and a conflict or rejection is
       // a refusal.
-      const message = 'The continued transcript could not be saved.';
+      const message =
+        refusalReason ?? 'The continued transcript could not be saved.';
       return canonicalCreation === 'transport_failed'
         ? { status: 'failed', message, recorded: true }
         : { status: 'refused', message };
@@ -5251,7 +5205,12 @@ ${summary}
           // Pick new active tab if the closed one was active
           const newActiveId =
             wc.activeTabId === tabId
-              ? remaining[remaining.length - 1].id
+              ? activeTabCloseSuccessor(
+                  closedTab,
+                  remaining,
+                  remaining[remaining.length - 1],
+                  wc.lastActiveEditableChatId,
+                ).id
               : wc.activeTabId;
           // Clear unread and stamp attentionDismissedAt on the newly-active
           // tab (mirrors switchTab behaviour) so overview dismissal persists
@@ -5681,8 +5640,12 @@ ${summary}
             const previousActiveIndex = current.tabs.findIndex(
               (t) => t.id === current.activeTabId,
             );
-            const nextActive =
-              remaining[Math.min(previousActiveIndex, remaining.length - 1)];
+            const nextActive = activeTabCloseSuccessor(
+              current.tabs[previousActiveIndex],
+              remaining,
+              remaining[Math.min(previousActiveIndex, remaining.length - 1)],
+              current.lastActiveEditableChatId,
+            );
             if (!nextActive) {
               return state;
             }

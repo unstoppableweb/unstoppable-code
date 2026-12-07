@@ -17,10 +17,13 @@ import {
   WORKER_GIT_BRANCH_LIST_ERROR_CODES,
   WORKER_GIT_DIFF_ERROR_CODES,
   WORKER_GIT_DIFF_READS_REVISION,
+  WORKER_GIT_FACT_ERROR_CODES,
   WORKER_GIT_REMOTE_GET_ERROR_CODES,
   WORKER_GIT_WORKTREE_HEALTH_ERROR_CODES,
   WorkerGitBranchListResultSchema,
   WorkerGitDiffGetResultSchema,
+  WorkerGitMergeBaseGetResultSchema,
+  WorkerGitBranchPublicationGetResultSchema,
   WorkerGitRemoteGetResultSchema,
   WorkerGitWorktreeHealthGetResultSchema,
   type CanopyCallerDescriptor,
@@ -31,6 +34,11 @@ import {
   type WorkerGitDiffGetParams,
   type WorkerGitDiffRead,
   type WorkerGitDiffReads,
+  type WorkerGitFactScope,
+  type WorkerGitMergeBaseGetParams,
+  type WorkerGitMergeBaseGetResult,
+  type WorkerGitBranchPublicationGetParams,
+  type WorkerGitBranchPublicationGetResult,
   type WorkerGitRemoteGetParams,
   type WorkerGitRemoteGetResult,
   type WorkerGitWorktreeHealthGetParams,
@@ -40,6 +48,7 @@ import {
   CODE_REVIEW_CHAT_PROJECT_ID,
   PLAN_EXPLORE_CHAT_PROJECT_ID,
   SHARED_CONTAINER_VIEWER_PROJECT_ID,
+  WORKSPACE_ROOT_REPO_ID,
   type WorkspaceType,
 } from '@canopy/desktop-shared/types';
 import { assertWorkingDirectoryAvailable } from '@canopy/desktop-shared/node/lib/working-directory';
@@ -75,11 +84,15 @@ export interface DaemonGitQueryClient {
       | 'worker.git.branch.list'
       | 'worker.git.worktree.health.get'
       | 'worker.git.diff.get'
+      | 'worker.git.mergeBase.get'
+      | 'worker.git.branch.publication.get'
       | 'worker.git.remote.get',
     params:
       | WorkerGitBranchListParams
       | WorkerGitWorktreeHealthGetParams
       | WorkerGitDiffGetParams
+      | WorkerGitMergeBaseGetParams
+      | WorkerGitBranchPublicationGetParams
       | WorkerGitRemoteGetParams,
     options?: CanopyClientQueryOptions,
   ): Promise<unknown>;
@@ -90,6 +103,8 @@ export type DaemonGitRouteOperation =
   | 'git.branch.list'
   | 'git.worktree.health.get'
   | 'git.diff.get'
+  | 'git.mergeBase.get'
+  | 'git.branch.publication.get'
   | 'git.remote.get';
 
 /** One comparison of `activity:changed-files`, with its base resolved. */
@@ -194,6 +209,28 @@ export interface DaemonGitRoute {
     request: DaemonGitRouteRequest,
     direct: () => Promise<T>,
   ): Promise<WorkerGitRemoteGetResult | T>;
+  /**
+   * A recorded checkout's merge base with HEAD for the first existing
+   * candidate (CAN-6803): committed changed files and the window diff-stats
+   * base. Which candidates to send, and any default-branch fallback, stay
+   * with the caller. Admitted as changed files are: a worktree scope main
+   * resolves to `repoPath`, which the daemon's own resolver names too.
+   */
+  mergeBase(
+    params: WorkerGitMergeBaseGetParams,
+    repoPath: string,
+    options: CanopyQueryOptions,
+    request: DaemonGitRouteRequest,
+    direct: () => Promise<WorkerGitMergeBaseGetResult>,
+  ): Promise<WorkerGitMergeBaseGetResult>;
+  /** Whether the current branch has a local `origin` tracking ref (CAN-6803), for pull request creation. */
+  branchPublication(
+    params: WorkerGitBranchPublicationGetParams,
+    repoPath: string,
+    options: CanopyQueryOptions,
+    request: DaemonGitRouteRequest,
+    direct: () => Promise<WorkerGitBranchPublicationGetResult>,
+  ): Promise<WorkerGitBranchPublicationGetResult>;
   /** The sender's current document owner, for `DaemonGitRouteRequest.owner`. */
   ownerFor(sender: DaemonGitRouteRequest['sender']): AbortSignal;
   dispose(): void;
@@ -226,6 +263,8 @@ export const DAEMON_GIT_PRODUCTION_SELECTION: Readonly<
     'git.worktree.health.get',
     'git.diff.get',
     'git.remote.get',
+    'git.mergeBase.get',
+    'git.branch.publication.get',
   ]),
   win32: new Set(),
   linux: new Set([
@@ -233,6 +272,8 @@ export const DAEMON_GIT_PRODUCTION_SELECTION: Readonly<
     'git.worktree.health.get',
     'git.diff.get',
     'git.remote.get',
+    'git.mergeBase.get',
+    'git.branch.publication.get',
   ]),
 };
 const NO_SELECTION: ReadonlySet<DaemonGitRouteOperation> = new Set();
@@ -240,6 +281,8 @@ const BRANCH_LIST = "Couldn't list branches.";
 const WORKTREE_HEALTH = "Couldn't check the worktree.";
 export const CHANGED_FILES = "Couldn't list changed files.";
 const REMOTE = "Couldn't read the repository's remote.";
+const MERGE_BASE = "Couldn't compare the branch with its base.";
+const PUBLICATION = "Couldn't check whether the branch is published.";
 
 function failure(kind: CanopyErrorKind, message: string): CanopyOperationError {
   return new CanopyOperationError({ kind, message, retry: { kind: 'never' } });
@@ -364,6 +407,153 @@ export function createDaemonGitRoute(
       ? NO_SELECTION
       : DAEMON_GIT_PRODUCTION_SELECTION[platform]);
   const lifetime = new AbortController();
+  /** One CAN-6803 fact read: the guard decides once, then the daemon answers or the read fails typed. */
+  async function factRead<R>(
+    operation: 'git.mergeBase.get' | 'git.branch.publication.get',
+    action: string,
+    scope: WorkerGitFactScope,
+    repoPath: string,
+    context: CanopyQueryOptions,
+    request: DaemonGitRouteRequest,
+    direct: () => Promise<R>,
+    send: (
+      client: DaemonGitQueryClient,
+      scope: WorkerGitFactScope & { readonly authorityId: string },
+      queryOptions: CanopyClientQueryOptions,
+    ) => Promise<unknown>,
+    parse: (result: unknown) => R | null,
+  ): Promise<R> {
+    const target =
+      !lifetime.signal.aborted && selectable.has(operation)
+        ? evaluateReadRoute({
+            operation,
+            platform,
+            caller: context.caller,
+            senderId: request.sender.id,
+            scope,
+            lookups: {
+              workspaceType: options.workspaceType,
+              resolveWorktreeTargetIds: options.resolveWorktreeTargetIds,
+              excludedWorkspaceIds: EXCLUDED_WORKSPACES,
+              routedWorkspaceTypes: ROUTED_WORKSPACE_TYPES,
+            },
+          })
+        : null;
+    const { diffScopeAdmitted } = options;
+    if (
+      target?.shape !== 'repository' ||
+      target.worktreeId === undefined ||
+      diffScopeAdmitted === undefined
+    )
+      return direct();
+    const routedScope = {
+      workspaceId: target.workspaceId,
+      worktreeId: target.worktreeId,
+      repoId: target.repoId ?? WORKSPACE_ROOT_REPO_ID,
+    };
+    const deadlineMs = options.queryDeadlineMs ?? 60_000;
+    const deadlineAt = new Date(Date.now() + deadlineMs).toISOString();
+    const owner = request.owner ?? options.lifetime.ownerFor(request.sender);
+    const deadline = AbortSignal.timeout(deadlineMs);
+    const signal = AbortSignal.any([
+      owner,
+      lifetime.signal,
+      deadline,
+      ...(context.signal ? [context.signal] : []),
+    ]);
+    // The changed-files admission: the checkout main and the daemon both name.
+    const checkout: DaemonChangeSetParams = {
+      scope: { workspaceId: target.workspaceId, worktreeId: target.worktreeId },
+      repoId: routedScope.repoId,
+      base: 'HEAD',
+      head: 'HEAD',
+    };
+    const admission = (async (): Promise<boolean> => {
+      const resolved = await (
+        options.diffRepositoryPath ?? resolveDiffRepository
+      )(checkout).catch(() => null);
+      return (
+        resolved === repoPath &&
+        (await diffScopeAdmitted(checkout, repoPath, {
+          requestId: randomUUID(),
+          caller: context.caller,
+          metadata: {},
+          signal,
+        }).catch(() => false))
+      );
+    })();
+    const admitted = await untilAborted(admission, signal, action).catch(
+      (error: unknown): never => {
+        throw deadline.aborted
+          ? failure(
+              'deadline_exceeded',
+              `${action} The background service took too long to respond.`,
+            )
+          : error;
+      },
+    );
+    if (!admitted) return direct();
+    const disconnected = (): CanopyOperationError =>
+      failure('unavailable', `${action} The background service disconnected.`);
+    const read = async (): Promise<R> => {
+      signal.throwIfAborted();
+      const host = await options.hostContext();
+      signal.throwIfAborted();
+      const { client } = await options
+        .connections()
+        .get({ ...context.caller, authorityId: host.authorityId }, owner);
+      signal.throwIfAborted();
+      if (client.signal.aborted) throw disconnected();
+      // A folder being retired fails its reads, as Git in process would.
+      await assertWorkingDirectoryAvailable(repoPath);
+      signal.throwIfAborted();
+      const querySignal = AbortSignal.any([signal, client.signal]);
+      let result: unknown;
+      try {
+        result = await untilAborted(
+          send(
+            client,
+            { ...routedScope, authorityId: host.authorityId },
+            {
+              signal: querySignal,
+              metadata: { deadlineAt },
+              execution:
+                options.execution?.() ??
+                daemonGitRequestExecution('repository-read'),
+            },
+          ),
+          querySignal,
+          action,
+        );
+      } catch (error) {
+        if (client.signal.aborted && !signal.aborted) throw disconnected();
+        throw error;
+      }
+      signal.throwIfAborted();
+      if (client.signal.aborted) throw disconnected();
+      const parsed = parse(result);
+      if (parsed === null)
+        throw failure(
+          'internal',
+          `${action} The background service returned an unreadable response.`,
+        );
+      return parsed;
+    };
+    try {
+      const result = await untilAborted(read(), signal, action);
+      signal.throwIfAborted();
+      return result;
+    } catch (error) {
+      if (deadline.aborted)
+        throw failure(
+          'deadline_exceeded',
+          `${action} The background service took too long to respond.`,
+        );
+      if (signal.aborted)
+        throw failure('cancelled', `${action} The request was cancelled.`);
+      throw typedFailure(error, WORKER_GIT_FACT_ERROR_CODES, action);
+    }
+  }
   return {
     async branchList(
       params,
@@ -917,6 +1107,47 @@ export function createDaemonGitRoute(
         throw typedFailure(error, WORKER_GIT_REMOTE_GET_ERROR_CODES, REMOTE);
       }
     },
+    mergeBase: (params, repoPath, context, request, direct) =>
+      factRead(
+        'git.mergeBase.get',
+        MERGE_BASE,
+        params.scope,
+        repoPath,
+        context,
+        request,
+        direct,
+        (client, scope, queryOptions) =>
+          client.query(
+            'worker.git.mergeBase.get',
+            { scope, candidates: params.candidates },
+            queryOptions,
+          ),
+        (result) => {
+          const parsed = WorkerGitMergeBaseGetResultSchema.safeParse(result);
+          return parsed.success ? parsed.data : null;
+        },
+      ),
+    branchPublication: (params, repoPath, context, request, direct) =>
+      factRead(
+        'git.branch.publication.get',
+        PUBLICATION,
+        params.scope,
+        repoPath,
+        context,
+        request,
+        direct,
+        (client, scope, queryOptions) =>
+          client.query(
+            'worker.git.branch.publication.get',
+            { scope },
+            queryOptions,
+          ),
+        (result) => {
+          const parsed =
+            WorkerGitBranchPublicationGetResultSchema.safeParse(result);
+          return parsed.success ? parsed.data : null;
+        },
+      ),
     ownerFor: (sender) => options.lifetime.ownerFor(sender),
     dispose: (): void => lifetime.abort(),
   };

@@ -1,6 +1,4 @@
-import { createHash } from 'node:crypto';
 import { isBotProjectId } from '@canopy/protocol/chat-targets';
-import { stableStringify } from '@canopy/protocol/plans';
 import type {
   CoreWorkEntryDeleteParams,
   CoreWorkEntryDeleteResult,
@@ -9,7 +7,7 @@ import type {
 } from '@canopy/protocol/canopy-core';
 import { CanopyOperationError } from '../../runtime/errors';
 import type { CanopyHandlerContext } from '../../runtime/types';
-import { KeyedOutcomes } from '../operations/keyed-outcomes';
+import { CoreKeyedReplay } from '../operations/keyed-replay';
 import {
   WorkEntryRegistryRevisionConflictError,
   WorkEntryReorderMismatchError,
@@ -101,76 +99,10 @@ function workEntryError(
   return new CanopyOperationError(payload, cause);
 }
 
-/**
- * Keyed replay for the `core.workEntry` writes, kept in memory for the
- * process lifetime: a same-key repeat with the same params gets the first
- * outcome, other params `idempotencyKeyReused`, and a repeat while the first
- * attempt runs `requestInProgress`. A failure before any persisted change
- * records nothing, so the same key runs again.
- */
-export class WorkEntryKeyedReplay<T> {
-  private readonly unrecorded = new WeakSet<object>();
-  private readonly running = new Map<string, string>();
-  private readonly outcomes = new KeyedOutcomes<T>({
-    reusedError: (): CanopyOperationError => this.reusedError(),
-    forget: (error): boolean =>
-      typeof error === 'object' && error !== null && this.unrecorded.has(error),
-  });
-
-  run(
-    context: CanopyHandlerContext,
-    params: unknown,
-    start: (markPersisted: () => void) => Promise<T>,
-  ): Promise<T> {
-    let persisted = false;
-    const attempt = (): Promise<T> =>
-      start(() => {
-        persisted = true;
-      }).catch((error: unknown) => {
-        if (!persisted && typeof error === 'object' && error !== null)
-          this.unrecorded.add(error);
-        throw error;
-      });
-    const key = context.metadata.idempotencyKey;
-    if (key === undefined) return attempt();
-    const id = `${context.caller.principalId}\0${key}`;
-    const fingerprint = createHash('sha256')
-      .update(stableStringify(params) ?? 'null')
-      .digest('hex');
-    const inFlight = this.running.get(id);
-    if (inFlight !== undefined)
-      return Promise.reject(
-        inFlight === fingerprint
-          ? workEntryError(
-              {
-                kind: 'unavailable',
-                code: 'core.workEntry.requestInProgress',
-                message: 'Another attempt with this key is still running.',
-                retry: { kind: 'same_idempotency_key' },
-              },
-              undefined,
-            )
-          : this.reusedError(),
-      );
-    this.running.set(id, fingerprint);
-    const outcome = this.outcomes.run(context, params, attempt);
-    const settle = (): void => {
-      this.running.delete(id);
-    };
-    outcome.then(settle, settle);
-    return outcome;
-  }
-
-  private reusedError(): CanopyOperationError {
-    return workEntryError(
-      {
-        kind: 'conflict',
-        code: 'core.workEntry.idempotencyKeyReused',
-        message: 'This idempotency key was used with different params.',
-        retry: { kind: 'never' },
-      },
-      undefined,
-    );
+/** Keyed replay for the `core.workEntry` writes. */
+export class WorkEntryKeyedReplay<T> extends CoreKeyedReplay<T> {
+  public constructor() {
+    super('core.workEntry');
   }
 }
 

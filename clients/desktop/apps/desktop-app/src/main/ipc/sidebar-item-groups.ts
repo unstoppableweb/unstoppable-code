@@ -10,6 +10,17 @@ import {
 } from '../services/sidebar-item-groups-service';
 import { assertSidebarChangeAuthorized } from '../services/chat-dispatch-authorization';
 import { remoteBridgeCommitGuard } from '../remote-control/host/bridge-window';
+import { randomUUID } from 'node:crypto';
+import { CORE_SIDEBAR_GROUP_INSTRUCTION_DEFINITIONS } from '@canopy/protocol/canopy-core';
+import {
+  CanopyOperationError,
+  type CanopyInstructionOptions,
+} from '@canopy/core-runtime';
+import { validateId } from '../lib/validation';
+import { getActiveDesktopRuntime } from '../canopy-runtime/desktop-runtime';
+import { LOCAL_DESKTOP_AUTHORITY_ID } from '../canopy-runtime/desktop-runtime-identity';
+import { preserveRuntimeCauseError } from '../canopy-runtime/runtime-cause-error';
+import { runWithSidebarGroupCommitOptions } from '../canopy-runtime/core-sidebar-group-adapter';
 import { onSidebarItemGroupsChanged } from '../lib/sidebar-item-groups';
 import { sendToAllWindows } from '../lib/window-send';
 import { scheduleDesktopSessionSnapshotInvalidation } from '../services/desktop-session-snapshot-invalidation';
@@ -30,6 +41,180 @@ function commitOptions(event: {
   return canCommit === undefined ? {} : { canCommit };
 }
 
+/** The ids a group request names, read without trusting its shape. */
+function requestIds(request: unknown): {
+  workspaceLocalId?: unknown;
+  ids: unknown[];
+  groupId?: unknown;
+} {
+  if (typeof request !== 'object' || request === null) return { ids: [] };
+  const scope = 'scope' in request ? request.scope : undefined;
+  return {
+    workspaceLocalId:
+      typeof scope === 'object' && scope !== null && 'workspaceLocalId' in scope
+        ? scope.workspaceLocalId
+        : undefined,
+    ids: [
+      'itemId' in request ? request.itemId : undefined,
+      'before' in request ? request.before : undefined,
+      'after' in request ? request.after : undefined,
+    ],
+    groupId: 'groupId' in request ? request.groupId : undefined,
+  };
+}
+
+/**
+ * The service's own id checks with its labels, so a malformed id keeps
+ * today's message rather than the operation schema's.
+ */
+function assertGroupIds(request: unknown): void {
+  const { workspaceLocalId, ids, groupId } = requestIds(request);
+  if (typeof workspaceLocalId === 'string')
+    validateId(workspaceLocalId, 'sidebar id');
+  const [itemId, before, after] = ids;
+  if (typeof itemId === 'string') validateId(itemId, 'sidebar id');
+  if (typeof groupId === 'string') {
+    if (!groupId.startsWith('grp-')) throw new Error('Invalid group id prefix');
+    validateId(groupId.slice(4), 'group id');
+  }
+  for (const anchor of [before, after])
+    if (typeof anchor === 'string') validateId(anchor, 'sidebar id');
+}
+
+/** The request with the channel's `workspaceLocalId` scope as `workspaceId`. */
+function groupParams(request: unknown): unknown {
+  if (typeof request !== 'object' || request === null) return request;
+  const { workspaceLocalId } = requestIds(request);
+  const scope = 'scope' in request ? request.scope : undefined;
+  return {
+    ...request,
+    scope:
+      typeof workspaceLocalId === 'string' &&
+      typeof scope === 'object' &&
+      scope !== null &&
+      Object.keys(scope).length === 1
+        ? { workspaceId: workspaceLocalId }
+        : scope,
+  };
+}
+
+function schemaRefusal(name: string): CanopyOperationError {
+  return new CanopyOperationError({
+    kind: 'invalid_argument',
+    message: `The ${name} request does not match its schema.`,
+    retry: { kind: 'never' },
+  });
+}
+
+const DESKTOP_SIDEBAR_CALL: Pick<CanopyInstructionOptions, 'caller'> = {
+  caller: {
+    principalId: 'local-desktop-user',
+    clientInstanceId: 'desktop-main-sidebar-item-groups',
+    authorityId: LOCAL_DESKTOP_AUTHORITY_ID,
+    interfaceKind: 'desktop',
+    grants: ['core.sidebar.write'],
+  },
+};
+
+/**
+ * The group writes on the desktop dispatcher (CAN-4727 L7c). Each captures
+ * the pairing at entry, checks ids as the service does, then runs its
+ * operation inside that capture and rethrows the host's own error.
+ */
+const groupWrites = {
+  async create(
+    event: { readonly sender: { readonly id: number } },
+    request: unknown,
+  ): Promise<SidebarItemGroup> {
+    const options = commitOptions(event);
+    assertGroupIds(request);
+    const name = 'core.sidebar.group.create';
+    const parsed = CORE_SIDEBAR_GROUP_INSTRUCTION_DEFINITIONS[
+      name
+    ].params.safeParse(groupParams(request));
+    if (!parsed.success) throw schemaRefusal(name);
+    const { group } = await runWithSidebarGroupCommitOptions(options, () =>
+      preserveRuntimeCauseError(
+        getActiveDesktopRuntime().instruction(name, parsed.data, {
+          ...DESKTOP_SIDEBAR_CALL,
+          metadata: { idempotencyKey: randomUUID() },
+        }),
+      ),
+    );
+    return group;
+  },
+  async update(
+    event: { readonly sender: { readonly id: number } },
+    request: unknown,
+  ): Promise<void> {
+    const options = commitOptions(event);
+    assertGroupIds(request);
+    const name = 'core.sidebar.group.update';
+    const parsed = CORE_SIDEBAR_GROUP_INSTRUCTION_DEFINITIONS[
+      name
+    ].params.safeParse(groupParams(request));
+    if (!parsed.success) throw schemaRefusal(name);
+    await runWithSidebarGroupCommitOptions(options, () =>
+      preserveRuntimeCauseError(
+        getActiveDesktopRuntime().instruction(name, parsed.data, {
+          ...DESKTOP_SIDEBAR_CALL,
+          metadata: { idempotencyKey: randomUUID() },
+        }),
+      ),
+    );
+  },
+  async ungroup(
+    event: { readonly sender: { readonly id: number } },
+    request: unknown,
+  ): Promise<void> {
+    const options = commitOptions(event);
+    assertGroupIds(request);
+    const name = 'core.sidebar.group.ungroup';
+    const parsed = CORE_SIDEBAR_GROUP_INSTRUCTION_DEFINITIONS[
+      name
+    ].params.safeParse(groupParams(request));
+    if (!parsed.success) throw schemaRefusal(name);
+    await runWithSidebarGroupCommitOptions(options, () =>
+      preserveRuntimeCauseError(
+        getActiveDesktopRuntime().instruction(name, parsed.data, {
+          ...DESKTOP_SIDEBAR_CALL,
+          metadata: { idempotencyKey: randomUUID() },
+        }),
+      ),
+    );
+  },
+  async moveItem(
+    event: { readonly sender: { readonly id: number } },
+    request: unknown,
+  ): Promise<void> {
+    const options = commitOptions(event);
+    assertGroupIds(request);
+    const name = 'core.sidebar.group.item.move';
+    const parsed = CORE_SIDEBAR_GROUP_INSTRUCTION_DEFINITIONS[
+      name
+    ].params.safeParse(groupParams(request));
+    if (!parsed.success) throw schemaRefusal(name);
+    await runWithSidebarGroupCommitOptions(options, () =>
+      preserveRuntimeCauseError(
+        getActiveDesktopRuntime().instruction(name, parsed.data, {
+          ...DESKTOP_SIDEBAR_CALL,
+          metadata: { idempotencyKey: randomUUID() },
+        }),
+      ),
+    );
+  },
+};
+
+/** Group collapse is not part of core.sidebar.group.update; it stays here. */
+function carriesCollapsed(request: unknown): boolean {
+  return (
+    typeof request === 'object' &&
+    request !== null &&
+    'collapsed' in request &&
+    request.collapsed !== undefined
+  );
+}
+
 /** Additive, unmigrated core-owned host IPC; the canonical registry writers stay in place. */
 export function registerSidebarItemGroupHandlers(): void {
   stopProjection?.();
@@ -48,23 +233,22 @@ export function registerSidebarItemGroupHandlers(): void {
   );
   registerIpcHandler<[unknown], SidebarItemGroup>(
     IPC_CHANNELS.sidebarItemGroupsCreate,
-    (event, request) =>
-      sidebarItemGroupsService.create(request, commitOptions(event)),
+    (event, request) => groupWrites.create(event, request),
   );
   registerIpcHandler<[unknown], void>(
     IPC_CHANNELS.sidebarItemGroupsUpdate,
     (event, request) =>
-      sidebarItemGroupsService.update(request, commitOptions(event)),
+      carriesCollapsed(request)
+        ? sidebarItemGroupsService.update(request, commitOptions(event))
+        : groupWrites.update(event, request),
   );
   registerIpcHandler<[unknown], void>(
     IPC_CHANNELS.sidebarItemGroupsUngroup,
-    (event, request) =>
-      sidebarItemGroupsService.ungroup(request, commitOptions(event)),
+    (event, request) => groupWrites.ungroup(event, request),
   );
   registerIpcHandler<[unknown], void>(
     IPC_CHANNELS.sidebarItemGroupsMoveItem,
-    (event, request) =>
-      sidebarItemGroupsService.moveItem(request, commitOptions(event)),
+    (event, request) => groupWrites.moveItem(event, request),
   );
   registerIpcHandler<[unknown], void>(
     IPC_CHANNELS.sidebarItemGroupsMoveGroup,

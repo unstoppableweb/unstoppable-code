@@ -17,6 +17,7 @@ import { isE2eBuild } from './e2e-gate';
 
 export type E2eStartupMarkName =
   | 'mainReady'
+  | 'workspaceBarrierReleased'
   | 'w5StoreReady'
   | 'w5FirstReadServed';
 

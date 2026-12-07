@@ -15,7 +15,11 @@ import {
 } from '../remote-protocol';
 import type { SecureSession } from '../transport/session-manager';
 import { RemoteHostConnection } from './host-connection';
-import { pairedInvokeDeadlineMs } from './paired-invoke-deadlines';
+import {
+  PAIRED_EXPIRY_CHANNELS,
+  PAIRED_LIVE_ONLY_CHANNELS,
+  pairedInvokeDeadlineMs,
+} from './paired-invoke-deadlines';
 import type { HostUpdateAllowed, LocalRelease } from './host-update';
 
 /** The controller profile a hello carries. */
@@ -269,17 +273,35 @@ export class PairedComputerConnections {
     stillWanted: () => boolean = () => true,
   ): Promise<unknown> {
     const { connection, policy } = this.usable(deviceId, channel);
+    if (
+      PAIRED_LIVE_ONLY_CHANNELS.has(channel) &&
+      (connection.status !== 'connected' || !connection.hasOpenSession)
+    )
+      throw resumingError();
     await connection.ensure();
-    // Released while it connected: dispatching now would open a session
-    // that no hold keeps. Checked in the same turn as the dispatch below.
-    if (!this.isCurrent(deviceId, connection) || !stillWanted())
-      throw closedError();
-    // The session the hello came from must still be the open one, or the
-    // dispatch would go out on a replacement the policy never checked.
-    if (!connection.hasOpenSession) throw closedError();
-    // A suspended session would hold the call until it resumes, past the
-    // check above: refused instead, so the caller asks again once active.
-    if (connection.status !== 'connected') throw resumingError();
+    const usable = (): void => {
+      // Released while it connected: dispatching now would open a session
+      // that no hold keeps. Checked in the same turn as the dispatch below.
+      if (!this.isCurrent(deviceId, connection) || !stillWanted())
+        throw closedError();
+      // The session the hello came from must still be the open one, or the
+      // dispatch would go out on a replacement the policy never checked.
+      if (!connection.hasOpenSession) throw closedError();
+      // A suspended session would hold the call until it resumes, past the
+      // check above: refused instead, so the caller asks again once active.
+      if (connection.status !== 'connected') throw resumingError();
+    };
+    usable();
+    // A spawn stamps the host's clock: a read under way settles first, and
+    // the checks run again after it (CAN-9276). No other call waits.
+    if (PAIRED_EXPIRY_CHANNELS.has(channel)) {
+      const suspensions = connection.suspensions;
+      await connection.clockSettled();
+      usable();
+      // A session that suspended during the wait is refused even once it is
+      // back, as a call made while it was suspended is (CAN-9335).
+      if (connection.suspensions !== suspensions) throw resumingError();
+    }
     const hello = connection.hostInfo;
     if (!hello || !policy.allowsInvocation(channel, args, hello)) {
       throw unavailable(channel);

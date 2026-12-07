@@ -17,6 +17,10 @@ import { LOCAL_DESKTOP_AUTHORITY_ID } from './desktop-runtime-identity';
 import type { DesktopDomainAdapter } from './desktop-runtime';
 import { withDaemonArchiveListRead } from '../lib/daemon-archive-list-route';
 import {
+  answerWorkspaceLifecycleProjection,
+  takeWorkspaceLifecycleProjection,
+} from './workspace-lifecycle-dispatch';
+import {
   createCoreArchiveListQueries,
   nameOf,
   notServed,
@@ -174,6 +178,12 @@ export function createCoreArchiveAdapter(
     instructions: {
       'core.archive.container.update': (params, context) => {
         ownAuthority(context);
+        // CAN-9252: the window's lock answers from its own request, before
+        // the archive list below (which can purge and measure) is read.
+        const projection = takeWorkspaceLifecycleProjection(
+          'core.archive.container.update',
+        );
+        if (projection) return answerWorkspaceLifecycleProjection(projection);
         if (params.expectedRevision !== undefined)
           throw notServed(
             'expectedRevision',

@@ -18,6 +18,7 @@ import {
   sha256File,
 } from './binary-staging-utils.mjs';
 import { assertCliExecutable } from './cli-executable.mjs';
+import { isPeImageForArch } from './pe-signature.mjs';
 
 const LINUX_TARGETS = new Set(['linux-x64', 'linux-arm64']);
 const SHA256_PATTERN = /^[a-f0-9]{64}$/;
@@ -26,6 +27,7 @@ const NODE_DISTRIBUTIONS = Object.freeze({
   'darwin-arm64': 'darwin-arm64',
   'darwin-x64': 'darwin-x64',
   'win32-x64': 'win-x64',
+  'win32-arm64': 'win-arm64',
   'linux-x64': 'linux-x64',
   'linux-arm64': 'linux-arm64',
 });
@@ -58,7 +60,7 @@ export function getPinnedNodeDistribution(packageJson, target) {
   }
 
   const version = `v${pin.version}`;
-  const archiveName = `node-${version}-${nodeDist}.${target === 'win32-x64' ? 'zip' : 'tar.gz'}`;
+  const archiveName = `node-${version}-${nodeDist}.${target.startsWith('win32-') ? 'zip' : 'tar.gz'}`;
   return {
     version,
     nodeDist: target,
@@ -151,7 +153,7 @@ export async function ensurePinnedNodeBinary({
 }) {
   validateDistribution(distribution);
   const target = distribution.nodeDist;
-  const windows = target === 'win32-x64';
+  const windows = target.startsWith('win32-');
   const targetDir = join(nodeCacheRoot, distribution.version, target);
   const nodePath = join(targetDir, windows ? 'node.exe' : 'node');
   const receiptPath = join(targetDir, '.node-distribution.json');
@@ -253,7 +255,7 @@ export async function ensurePinnedNodeBinary({
   }
 }
 
-/** Plain upstream Node is thin Mach-O or PE x64, never a universal SEA. */
+/** Plain upstream Node is thin Mach-O or PE32+ (x64/ARM64), never a universal SEA. */
 export function assertPinnedNodeExecutable(target, bytes, label) {
   assertCliExecutable(target, bytes, label);
   if (target.startsWith('darwin-')) {
@@ -272,6 +274,9 @@ export function assertPinnedNodeExecutable(target, bytes, label) {
       bytes.readUInt16LE(offset + 4) !== 0x8664 ||
       bytes.readUInt16LE(offset + 24) !== 0x20b
     )
+      throw new Error(`Wrong Node PE architecture at ${label} (${target})`);
+  } else if (target === 'win32-arm64') {
+    if (!isPeImageForArch(bytes, 'arm64'))
       throw new Error(`Wrong Node PE architecture at ${label} (${target})`);
   }
 }

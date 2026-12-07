@@ -148,6 +148,8 @@ export function triggerManualRefresh(
   projectId: string,
   worktreeId: string,
   getWindow: () => BrowserWindow | null,
+  /** Checked again as the run is admitted; a throw admits nothing (CAN-8903). */
+  beforeAdmit?: () => void,
 ): void {
   void getWindow;
   const runtime = getActiveDesktopRuntimeIfAccepting();
@@ -165,6 +167,11 @@ export function triggerManualRefresh(
         sourceId: 'local-desktop-user',
         context: { mode: 'full' },
       },
+      beforeAdmit &&
+        ((): Promise<void> => {
+          beforeAdmit();
+          return Promise.resolve();
+        }),
     )
     .catch((error: unknown) =>
       logMainProcessWarn('[summary-schedule] refresh failed', error),

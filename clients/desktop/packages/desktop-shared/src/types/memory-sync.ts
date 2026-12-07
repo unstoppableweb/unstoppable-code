@@ -1,3 +1,12 @@
+import type {
+  MemorySyncMode,
+  MemorySyncScopeState,
+} from '@canopy/agent-transcript/chat-state/memory-sync';
+export type {
+  MemorySyncMode,
+  MemorySyncScopeState,
+} from '@canopy/agent-transcript/chat-state/memory-sync';
+
 /**
  * The desktop's memory sync controls as the renderer sees them (design
  * docs/planning/2026-10-27-cloud-memory-sync §14, §17): whether sync is
@@ -26,8 +35,6 @@ export type MemorySyncConnection =
   | 'update_required'
   | 'stopped';
 
-export type MemorySyncMode = 'sync' | 'device_only';
-
 export interface MemorySyncSettingsView {
   enabled: boolean;
   userScope: MemorySyncMode;
@@ -43,19 +50,6 @@ export type MemorySyncSettingsPatch = Partial<
     'enabled' | 'userScope' | 'defaultProjectScope' | 'serverConsolidation'
   >
 >;
-
-export type MemorySyncScopeState =
-  | 'syncing'
-  | 'paused'
-  | 'device_only'
-  | 'repair_needed'
-  | 'deleted_in_cloud'
-  /** This computer holds memory the cloud does not have yet. */
-  | 'needs_first_enable'
-  /** A first enable started and has not finished. */
-  | 'merging'
-  /** Nothing to sync yet. */
-  | 'not_started';
 
 /**
  * Why two versions of a memory were not merged line by line: `overlap`, the

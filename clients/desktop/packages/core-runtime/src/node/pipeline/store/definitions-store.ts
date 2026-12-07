@@ -768,9 +768,11 @@ export function createPipelineDefinitionStore(
   }
 
   // CAN-7087: inside withStoredPipelineIndexSnapshot, user id lookups share
-  // one read of the index. Any write through the store drops it.
+  // one read of the index. Any write through the store drops it. The bundled
+  // index is read once per snapshot too; the store never writes it.
   let indexSnapshotDepth = 0;
   let indexSnapshot: ReadonlyMap<string, PipelineIndexEntry> | undefined;
+  let bundledIndexSnapshot: PipelineIndex | undefined;
 
   function withStoredPipelineIndexSnapshot<T>(run: () => T): T {
     indexSnapshotDepth += 1;
@@ -778,7 +780,10 @@ export function createPipelineDefinitionStore(
       return run();
     } finally {
       indexSnapshotDepth -= 1;
-      if (indexSnapshotDepth === 0) indexSnapshot = undefined;
+      if (indexSnapshotDepth === 0) {
+        indexSnapshot = undefined;
+        bundledIndexSnapshot = undefined;
+      }
     }
   }
 
@@ -1020,7 +1025,24 @@ export function createPipelineDefinitionStore(
       : { success: false, error: result.message };
   }
 
+  /**
+   * Inside an index snapshot the parsed bundled index is shared by every
+   * reader, so callers must not mutate it. `findBundledEntry` hands out copies.
+   */
   function readBundledIndex(): PipelineIndex {
+    if (indexSnapshotDepth === 0) return readBundledIndexFromDisk();
+    bundledIndexSnapshot ??= readBundledIndexFromDisk();
+    return bundledIndexSnapshot;
+  }
+
+  function findBundledEntry(id: string): PipelineIndexEntry | undefined {
+    const entry = readBundledIndex().pipelines.find((p) => p.id === id);
+    if (entry === undefined || indexSnapshotDepth === 0) return entry;
+    // A copy, as a fresh read gives each caller.
+    return structuredClone(entry);
+  }
+
+  function readBundledIndexFromDisk(): PipelineIndex {
     const raw = safeReadFile(
       path.join(env.bundledPipelinesDir(), 'index.json'),
     );
@@ -1048,8 +1070,7 @@ export function createPipelineDefinitionStore(
       };
     }
 
-    const bundledIndex = readBundledIndex();
-    const bundledEntry = bundledIndex.pipelines.find((p) => p.id === id);
+    const bundledEntry = findBundledEntry(id);
     if (bundledEntry) {
       return {
         entry: bundledEntry,
@@ -1081,7 +1102,7 @@ export function createPipelineDefinitionStore(
       };
     }
 
-    const bundledEntry = readBundledIndex().pipelines.find((p) => p.id === id);
+    const bundledEntry = findBundledEntry(id);
     if (!bundledEntry) {
       return null;
     }

@@ -33,6 +33,18 @@ export function trackedPlanNotFound(planId: string): TrackedPlanResult {
   };
 }
 
+/**
+ * App Advisor's answer for a task on another computer (CAN-7777): its plans
+ * are read-only here, from that computer, and its plan actions don't reach
+ * them yet (CAN-9270).
+ */
+export const PAIRED_TRACKED_PLAN_REFUSAL: AppAdvisorActionError = {
+  code: 'surface_unavailable',
+  message:
+    "This task's plans are on another computer. Its Activity lists them here, read-only, but plan actions can't read or change them from this computer yet.",
+  retryable: false,
+};
+
 export const TRACKED_PLAN_LIST_DEFAULT_LIMIT = 50;
 export const TRACKED_PLAN_LIST_MAX_LIMIT = 200;
 export const TRACKED_PLAN_CONTENT_DEFAULT_MAX_CHARS = 20_000;

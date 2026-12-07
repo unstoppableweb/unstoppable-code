@@ -36,6 +36,7 @@ import type {
 } from '@canopy/ui-shared/components/panels';
 import { PlansIcon } from '@canopy/ui-shared/icons/AppIcons';
 import { getActivitySectionsForSurface } from '@/components/activity/activity-sections';
+import { usePairedActivityReads } from '@/components/activity/usePairedActivityReads';
 import { panelSurfaceForWorktreeKey } from '@/lib/panels/panel-surface';
 import { revealPanel } from '@/lib/panels/panel-reveal';
 import {
@@ -190,6 +191,9 @@ export function usePlansAddMenuSection({
     cardTitle === undefined ? undefined : projectId,
     worktreeId,
   );
+  // A paired task's plans open only while that computer serves them, as its
+  // Activity card opens them (CAN-7777).
+  const reads = usePairedActivityReads(projectId ?? '');
 
   return useMemo((): PanelAddTabMenuViewSection | null => {
     if (cardTitle === undefined) return null;
@@ -220,7 +224,8 @@ export function usePlansAddMenuSection({
     if (
       projectId === undefined ||
       worktreeId === undefined ||
-      plans.length === 0
+      plans.length === 0 ||
+      (reads !== 'local' && reads !== 'served')
     ) {
       return rowSection(cardEntry(cardTitle));
     }
@@ -230,6 +235,7 @@ export function usePlansAddMenuSection({
         key: plan.id,
         testId: `panel-add-menu-item-plan-${plan.id}`,
         label: planPanelTitle(plan),
+        labelPrivate: true,
         icon: <PlansIcon />,
         onActivate: (): void => {
           void openPlanPanel(planScope, plan.id, {
@@ -252,6 +258,7 @@ export function usePlansAddMenuSection({
     projectId,
     worktreeId,
     plans,
+    reads,
     groupId,
     worktreeKey,
     onSelect,

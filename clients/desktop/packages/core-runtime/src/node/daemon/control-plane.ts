@@ -11,9 +11,11 @@ import {
 } from '@canopy/core-transport';
 import type { CanopyFramedConnection } from '@canopy/core-transport/types';
 import type { CanopyConnectionPeer } from '@canopy/core-transport/types';
+import { createErrorReferenceId } from '@canopy/protocol/app-errors';
 import {
   CANOPY_HOST_EXECUTION_MEMBER,
   CANOPY_JSON_RPC_PROTOCOL_ERROR_CODES,
+  CORE_ERROR_REFERENCE_CAPABILITY,
   CORE_TRANSPORT_INSTRUCTION_DEFINITIONS,
   CoreRuntimeHealthGetResultSchema,
   CoreRuntimeInitializeParamsSchema,
@@ -201,6 +203,13 @@ export interface CanopyDaemonControlPlaneOptions {
    * additive field reaches only clients that understand it.
    */
   readonly fitReply?: CanopyControlReplyFit;
+  /**
+   * Fits every refusal this plane sends, from a dispatched operation, the
+   * plane itself or a stream's end, with {@link fitErrorReference} for the
+   * connection's announced capabilities (CAN-8606). Errors sent before a
+   * request is parsed, when no capabilities exist yet, are left as they are.
+   */
+  readonly errorReferences?: boolean;
   readonly clock?: CanopyDaemonClock;
 }
 
@@ -236,6 +245,33 @@ export function composeCanopyControlReplyFits(
   };
 }
 
+/**
+ * Failure references on refusals (CAN-8606): a client that announced
+ * {@link CORE_ERROR_REFERENCE_CAPABILITY} gets the reference the failure was
+ * recorded with, or a new one when nothing recorded it, so every reply
+ * carries exactly one. Any other client gets none.
+ */
+function fitErrorReference(
+  error: CanopyErrorPayload,
+  capabilities: ReadonlySet<string>,
+): CanopyErrorPayload {
+  if (capabilities.has(CORE_ERROR_REFERENCE_CAPABILITY))
+    return error.referenceId === undefined
+      ? { ...error, referenceId: createErrorReferenceId() }
+      : error;
+  if (error.referenceId === undefined) return error;
+  const fitted: CanopyErrorPayload = { ...error };
+  delete fitted.referenceId;
+  return fitted;
+}
+
+/** {@link fitErrorReference} as a reply fit. */
+export const canopyErrorReferenceFit: CanopyControlReplyFit = {
+  result: (_method, result) => result,
+  error: (_method, error, capabilities) =>
+    fitErrorReference(error, capabilities),
+};
+
 export interface CanopyDaemonControlPlane {
   readonly leases: CanopyLeaseRegistry;
   readonly obligations: CanopyObligationRegistry;
@@ -262,6 +298,7 @@ type CanopyControlServingOptions = Pick<
   | 'leaseBoundOperations'
   | 'sameKeyFencedOperations'
   | 'fitReply'
+  | 'errorReferences'
   | 'clock'
 >;
 
@@ -576,6 +613,10 @@ function serveControlConnection(
   /** This connection's negotiated manifest; nothing outside it is served. */
   let advertised: ReadonlySet<string> = new Set();
   let clientCapabilities: ReadonlySet<string> = new Set();
+  const referenced = (error: CanopyErrorPayload): CanopyErrorPayload =>
+    options.errorReferences
+      ? fitErrorReference(error, clientCapabilities)
+      : error;
   let advertisedChannelKinds: ReadonlySet<string> = new Set();
   let owner = false;
   let peer = false;
@@ -618,7 +659,11 @@ function serveControlConnection(
         .catch(() => undefined);
     });
   const fail = (id: CanopyJsonRpcId, error: unknown): Promise<void> =>
-    send({ jsonrpc: '2.0', id, error: encodeCanopyError(errorPayload(error)) });
+    send({
+      jsonrpc: '2.0',
+      id,
+      error: encodeCanopyError(referenced(errorPayload(error))),
+    });
   const offEvicted = registrations.onEvicted((event) => {
     if (event.leaseId === ownedLeaseId)
       void send({
@@ -969,14 +1014,18 @@ function serveControlConnection(
                 handle.openResult.acceptedCursor,
               ),
               outcome: 'error',
-              error: refusal,
+              error: referenced(refusal),
             },
           });
         } else
           await connection.send({
             jsonrpc: '2.0',
             method: `${method}.end`,
-            params: { subscriptionId, ...without(frame, 'kind') },
+            params: {
+              subscriptionId,
+              ...without(frame, 'kind'),
+              ...(frame.error && { error: referenced(frame.error) }),
+            },
           });
       }
     } finally {

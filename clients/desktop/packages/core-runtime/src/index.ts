@@ -1,5 +1,6 @@
 export * from './runtime/dispatcher';
 export * from './runtime/errors';
+export * from './runtime/array-bounds';
 export * from './runtime/in-process-client';
 export * from './runtime/types';
 export * from './kernel/event-journal';

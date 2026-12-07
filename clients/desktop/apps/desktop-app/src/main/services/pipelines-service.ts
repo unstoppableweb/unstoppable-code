@@ -93,6 +93,7 @@ import {
   getStoredPipeline,
   getStoredPipelinePath,
   listStoredPipelines,
+  withStoredPipelineIndexSnapshot,
 } from '@canopy/execution-engine/pipelines/store-read';
 import {
   isPathInsideExecutionsDir,
@@ -140,8 +141,10 @@ import {
   getTriggerTypes,
   setTriggerTypes,
   type Pipeline,
+  type PipelineInputDef,
   type StepLogLocator,
 } from '@canopy/execution-engine/types/pipeline';
+import { withInferredInputPickers } from '@canopy/execution-engine/pipelines/input-pickers';
 import {
   REMOTE_CONTROL_EVENT_BATCH_MAX_BYTES,
   projectRemoteControlPipelineDispatchInputs,
@@ -224,6 +227,19 @@ function serializeRemoteControlPipelineMutation<T>(
     executionId,
     operation,
   );
+}
+
+/**
+ * A trigger's input definitions for Remote Control, with the picker each
+ * input's steps imply added where the author declared none, so web shows
+ * the same pickers the desktop Run dialog does.
+ */
+function remoteControlInputDefs(
+  pipeline: Pipeline,
+  triggerType: 'dispatch' | 'plan_ready' | 'task_ready',
+): Record<string, PipelineInputDef> | undefined {
+  const defs = getTriggerInputDefs(pipeline.on, triggerType);
+  return defs ? withInferredInputPickers(defs, pipeline) : undefined;
 }
 
 function projectRemoteControlPipelineRun(
@@ -619,13 +635,17 @@ async function listRemoteControlPipelineInfos(scope: {
   const rows = await list(['bundled', 'user', 'project']).catch(() =>
     list(['project']).catch((): PipelineInfo[] => []),
   );
-  const stored: PipelineInfo[] = [];
-  for (const info of rows) {
-    if (info.source !== 'bundled' && info.source !== 'user') continue;
-    const resolved = getStoredPipelinePath(info.id);
-    if (resolved.success && resolved.data)
-      stored.push({ ...info, filePath: resolved.data });
-  }
+  // One read of each index for every lookup, not one per stored row.
+  const stored = withStoredPipelineIndexSnapshot(() => {
+    const resolvedRows: PipelineInfo[] = [];
+    for (const info of rows) {
+      if (info.source !== 'bundled' && info.source !== 'user') continue;
+      const resolved = getStoredPipelinePath(info.id);
+      if (resolved.success && resolved.data)
+        resolvedRows.push({ ...info, filePath: resolved.data });
+    }
+    return resolvedRows;
+  });
   return mergeRemoteControlPipelineInfos(
     stored,
     rows.filter((info) => info.source === 'project'),
@@ -653,27 +673,37 @@ async function listStoredPipelineInfos(options: {
   projectId: string;
   personalOnly?: boolean;
 }): Promise<PipelineInfo[]> {
-  const stored = listStoredPipelines();
-  if (!stored.success || !stored.data) {
+  // The listing and every path lookup share one read of each index; a lookup
+  // per row used to re-read and re-parse the whole user index.
+  const listing = withStoredPipelineIndexSnapshot(
+    (): { infos: PipelineInfo[] } | { error: string | undefined } => {
+      const stored = listStoredPipelines();
+      if (!stored.success || !stored.data) return { error: stored.error };
+      const resolvedInfos: PipelineInfo[] = [];
+      for (const info of stored.data) {
+        const resolved = getStoredPipelinePath(info.id);
+        // A single unresolvable file is dropped on both paths: it is a real,
+        // specific absence (the YAML is gone), not a failure to read the
+        // store.
+        if (!resolved.success || !resolved.data) continue;
+        resolvedInfos.push({ ...info, filePath: resolved.data });
+      }
+      return { infos: resolvedInfos };
+    },
+  );
+  if ('error' in listing) {
     // The unattended sync turns absence into removals, so an unreadable store
     // must propagate there rather than publish an inventory that silently
     // dropped every bundled and user pipeline. The live command answers a
     // user's own request and degrades to the project pipelines instead.
     if (options.strict) {
       throw new Error(
-        stored.error ?? 'Could not read the local pipeline store.',
+        listing.error ?? 'Could not read the local pipeline store.',
       );
     }
     return [];
   }
-  const infos: PipelineInfo[] = [];
-  for (const info of stored.data) {
-    const resolved = getStoredPipelinePath(info.id);
-    // A single unresolvable file is dropped on both paths: it is a real,
-    // specific absence (the YAML is gone), not a failure to read the store.
-    if (!resolved.success || !resolved.data) continue;
-    infos.push({ ...info, filePath: resolved.data });
-  }
+  const infos = listing.infos;
   return options.personalOnly
     ? filterPersonalStoredPipelines(infos)
     : filterStoredPipelineContexts(infos, options.projectId);
@@ -1190,6 +1220,60 @@ export interface StrictPipelineList {
   truncated: boolean;
 }
 
+export interface StrictPipelineListPass {
+  /** The personal stored list; throws exactly as the strict read does today. */
+  storedInfos(): Promise<PipelineInfo[]>;
+  /** Parses each stored YAML at most once per pass. */
+  loadStoredDefinition(
+    pipeline: PipelineInfo,
+  ): Promise<{ pipeline: Pipeline } | null>;
+}
+
+/**
+ * State one inventory pass shares across its worktrees: the personal stored
+ * list and the parsed stored definitions, which do not depend on the
+ * worktree. Each used to be re-read and re-parsed once per worktree.
+ *
+ * A pass must not outlive one inventory read: it holds every parsed stored
+ * definition and would serve stale ones. A definition that fails to read is
+ * `null` for the rest of the pass, so a transient failure affects every
+ * worktree of that pass instead of one. A failed stored list is not kept, so
+ * the next worktree retries it.
+ */
+export function createStrictPipelineListPass(): StrictPipelineListPass {
+  let stored: Promise<PipelineInfo[]> | undefined;
+  const definitions = new Map<string, Promise<{ pipeline: Pipeline } | null>>();
+  return {
+    storedInfos() {
+      if (stored) return stored;
+      // The personal list never depends on the project (CAN-3019).
+      const read = listStoredPipelineInfos({
+        strict: true,
+        projectId: '',
+        personalOnly: true,
+      });
+      stored = read;
+      read.catch(() => {
+        if (stored === read) stored = undefined;
+      });
+      return read;
+    },
+    loadStoredDefinition(pipeline) {
+      const filePath = pipeline.filePath;
+      if (!filePath) return Promise.resolve(null);
+      let loaded = definitions.get(filePath);
+      if (!loaded) {
+        loaded = loadProjectPipelineFromDisk(filePath).then(
+          (definition) => ({ pipeline: definition }),
+          (): null => null,
+        );
+        definitions.set(filePath, loaded);
+      }
+      return loaded;
+    },
+  };
+}
+
 /**
  * The cloud inventory sync's list for one already-resolved target (see
  * {@link pipelineListTargetFor}): a discovery failure or a missing or
@@ -1200,6 +1284,7 @@ export interface StrictPipelineList {
  */
 export async function listPipelinesStrict(
   target: PipelineListTarget,
+  pass?: StrictPipelineListPass,
 ): Promise<StrictPipelineList> {
   // An absent or unreadable checkout must surface as a failure: discovery
   // itself treats missing pipeline directories as an empty result, which
@@ -1215,11 +1300,13 @@ export async function listPipelinesStrict(
   // above, but every summary still passes the same redaction and size budget
   // below.
   const merged = mergeRemoteControlPipelineInfos(
-    await listStoredPipelineInfos({
-      strict: true,
-      projectId: target.workspaceLocalId,
-      personalOnly: true,
-    }),
+    await (pass
+      ? pass.storedInfos()
+      : listStoredPipelineInfos({
+          strict: true,
+          projectId: target.workspaceLocalId,
+          personalOnly: true,
+        })),
     await filterProjectPipelineContexts(
       discovered.pipelines,
       target.cwd,
@@ -1236,6 +1323,19 @@ export async function listPipelinesStrict(
     definitionBudget: {
       remainingBytes: STRICT_DISCOVERY_LIMITS.maxSerializedBytes,
     },
+    // Stored definitions are parsed once per pass and shared read-only;
+    // a project row (including one shadowing a stored id) reads its own
+    // checkout file. The budget is still charged per worktree.
+    ...(pass
+      ? {
+          loadDefinition: (
+            pipeline: PipelineInfo,
+          ): Promise<{ pipeline: Pipeline } | null> =>
+            pipeline.source === 'user' || pipeline.source === 'bundled'
+              ? pass.loadStoredDefinition(pipeline)
+              : loadDefinitionFromDisk(pipeline),
+        }
+      : {}),
   });
   const pipelines: RemoteControlPipelineSummary[] = [];
   for (const summary of summaries) {
@@ -1353,6 +1453,18 @@ function rereadMatchesDiscovery(
   }
 }
 
+/** A listed definition read from its file; a failed read is `null`. */
+function loadDefinitionFromDisk(
+  pipeline: PipelineInfo,
+): Promise<{ pipeline: Pipeline } | null> {
+  return pipeline.filePath
+    ? loadProjectPipelineFromDisk(pipeline.filePath).then(
+        (loaded) => ({ pipeline: loaded }),
+        (): null => null,
+      )
+    : Promise.resolve(null);
+}
+
 async function summarizePipelines(
   { workspaceLocalId, worktreeLocalId }: PipelineListTarget,
   pipelines: PipelineInfo[],
@@ -1377,14 +1489,7 @@ async function summarizePipelines(
   const load: (
     pipeline: PipelineInfo,
   ) => Promise<{ pipeline: Pipeline; document?: string } | null> =
-    options.loadDefinition ??
-    ((pipeline: PipelineInfo): Promise<{ pipeline: Pipeline } | null> =>
-      pipeline.filePath
-        ? loadProjectPipelineFromDisk(pipeline.filePath).then(
-            (loaded) => ({ pipeline: loaded }),
-            (): null => null,
-          )
-        : Promise.resolve(null));
+    options.loadDefinition ?? loadDefinitionFromDisk;
   const owned = await ownedByAutomations();
   // The Portal never sees `workflow` (CAN-5782): a pipeline that can only
   // start from the Workflows page is left out, and the others report only
@@ -1426,10 +1531,10 @@ async function summarizePipelines(
           if (measured.exceeded) return null;
         }
         const taskReadyInputs = definition
-          ? getTriggerInputDefs(definition.on, 'task_ready')
+          ? remoteControlInputDefs(definition, 'task_ready')
           : undefined;
         const planReadyInputs = definition
-          ? getTriggerInputDefs(definition.on, 'plan_ready')
+          ? remoteControlInputDefs(definition, 'plan_ready')
           : undefined;
         // CAN-5239: only a stored user pipeline is an installed copy, dated
         // by its store entry's first save. An unknown or invalid date is
@@ -1589,7 +1694,7 @@ export async function getPipeline(
     if (!getTriggerTypes(pipeline.on).includes('plan_ready')) {
       throw new RemoteControlServiceError('not_found', 'Workflow not found.');
     }
-    const planReadyInputs = getTriggerInputDefs(pipeline.on, 'plan_ready');
+    const planReadyInputs = remoteControlInputDefs(pipeline, 'plan_ready');
     return {
       definition: toPipelineDefinitionViewModelWithoutCanonicalYaml(pipeline),
       // `PipelineInputDef.default` is wider than the browser-safe portal
@@ -1643,7 +1748,7 @@ export async function getPipeline(
     // snapshot never re-reads every pipeline's YAML (CAN-3174).
     ...(getTriggerTypes(pipeline.on).includes('dispatch')
       ? projectRemoteControlPipelineDispatchInputs(
-          getTriggerInputDefs(pipeline.on, 'dispatch'),
+          remoteControlInputDefs(pipeline, 'dispatch'),
         )
       : {}),
   };

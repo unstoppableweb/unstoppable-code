@@ -33,7 +33,6 @@ import {
 } from '../../storage-records';
 import {
   OPERATION_LEDGER_SCHEMA_VERSION,
-  hasAttemptTokenColumn,
   openOperationLedgerDatabase,
   openOperationLedgerDatabaseReadOnly,
 } from './database';
@@ -258,20 +257,30 @@ export const RESTORED_TABLES = [
   'sqlite_sequence',
 ] as const;
 
+/**
+ * Whether a schema-3 `operations` table lacks a column this build adds on
+ * open, so the file must be migrated before it is compared or copied by name.
+ */
+function lacksCurrentColumns(
+  columns: readonly Record<string, SQLOutputValue>[],
+): boolean {
+  const names = new Set(columns.map((column) => column.name));
+  return !names.has('attempt_token') || !names.has('error_reference_id');
+}
+
 function migrateStagedCopy(db: DatabaseSync, staging: string): void {
   db.prepare('ATTACH DATABASE ? AS staged').run(staging);
   let version: unknown;
-  let tokens = true;
+  let stale = false;
   try {
     version = db
       .prepare(
         `SELECT value FROM staged.operation_meta WHERE key = 'schema_version'`,
       )
       .get()?.value;
-    tokens = db
-      .prepare('PRAGMA staged.table_info(operations)')
-      .all()
-      .some((column) => column.name === 'attempt_token');
+    stale = lacksCurrentColumns(
+      db.prepare('PRAGMA staged.table_info(operations)').all(),
+    );
   } catch {
     version = undefined;
   } finally {
@@ -280,7 +289,7 @@ function migrateStagedCopy(db: DatabaseSync, staging: string): void {
   if (
     version === '1' ||
     version === '2' ||
-    (version === String(OPERATION_LEDGER_SCHEMA_VERSION) && !tokens)
+    (version === String(OPERATION_LEDGER_SCHEMA_VERSION) && stale)
   )
     openOperationLedgerDatabase(staging, 0).close();
 }
@@ -489,7 +498,9 @@ async function sameContents(
         version === '1' ||
         version === '2' ||
         (version === String(OPERATION_LEDGER_SCHEMA_VERSION) &&
-          !hasAttemptTokenColumn(live))
+          lacksCurrentColumns(
+            live.prepare('PRAGMA table_info(operations)').all(),
+          ))
       ) {
         live.prepare('VACUUM INTO ?').run(staged);
         live.close();

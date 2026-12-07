@@ -30,6 +30,8 @@ import { getElectronDaemonHealth } from '../canopy-runtime/electron-daemon-healt
 import { recordDaemonRoute } from '../canopy-runtime/daemon-route-telemetry';
 import type { DaemonCodeGraphRouteOutcome } from './daemon-code-graph-route-context';
 import { getDaemonCodeGraphQueue } from '../canopy-runtime/daemon-code-graph-queue';
+import { installDaemonCodeGraphBuildStatusHost } from './daemon-code-graph-build-status';
+import { desktopDaemonCodeGraphBuildStatusHost } from './daemon-code-graph-build-status-host';
 import { logMainProcessWarn } from '../lib/main-process-logging';
 import { isCodeGraphAvailableForWorkspace } from '../lib/code-graph-availability';
 import { recordCodeGraphGenerationReport } from '../lib/code-graph-generation-report';
@@ -221,6 +223,9 @@ async function client(): Promise<ElectronDaemonClient> {
     owner.signal,
   );
   getDaemonCodeGraphQueue().observe(session);
+  installDaemonCodeGraphBuildStatusHost(
+    desktopDaemonCodeGraphBuildStatusHost,
+  ).observe(session);
   return session.client;
 }
 

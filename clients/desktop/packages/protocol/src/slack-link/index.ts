@@ -12,13 +12,22 @@
  *   page the desktop opens redeems through the link start route.
  *
  * Both answer `{ error: <refusal>, code: <refusal> }` on any refusal; the
- * codes are below.
+ * codes are below. The checks and the pairing are the messaging desktop
+ * setup's (`../messaging-channels/desktop-setup`), which current desktops
+ * call first for every channel; these routes stay for older desktops, and
+ * desktop-connect is how a current one mints Slack's intent once set up.
  */
 import { z } from 'zod';
 import {
   DEVICE_ID_PATTERN,
   DEVICE_RELAY_INSTALL_ID_PATTERN,
 } from '../device-relay';
+import {
+  MESSAGING_DESKTOP_SETUP_ADMISSION_REFUSALS,
+  MESSAGING_DESKTOP_SETUP_PAIRING_REFUSALS,
+  MESSAGING_DESKTOP_SETUP_PAIRING_TIMEOUT_MS,
+  MESSAGING_DESKTOP_SETUP_REQUEST_REFUSALS,
+} from '../messaging-channels/desktop-setup';
 
 export const SLACK_DESKTOP_CONNECT_PREPARE_PATH =
   '/api/v1/slack/link/desktop-connect/prepare';
@@ -28,7 +37,8 @@ export const SLACK_DESKTOP_CONNECT_PATH = '/api/v1/slack/link/desktop-connect';
  * The longest desktop-connect waits for a pairing before it answers
  * `timeout` and cancels it. A prompt-free pairing finishes in seconds.
  */
-export const SLACK_DESKTOP_CONNECT_PAIRING_TIMEOUT_MS = 60_000;
+export const SLACK_DESKTOP_CONNECT_PAIRING_TIMEOUT_MS =
+  MESSAGING_DESKTOP_SETUP_PAIRING_TIMEOUT_MS;
 
 /** This computer: its relay device and its install id. */
 export const slackDesktopConnectPrepareRequestSchema = z.strictObject({
@@ -68,45 +78,20 @@ export type SlackDesktopConnectResponse = z.infer<
   typeof slackDesktopConnectResponseSchema
 >;
 
-/** Request and account refusals both routes share. */
-export const SLACK_DESKTOP_CONNECT_REQUEST_REFUSALS = [
-  /** Missing, invalid or revoked key (401). */
-  'unauthorized',
-  /** Guest or service-account key, or an account that isn't active (403). */
-  'forbidden',
-  /** The Slack mentions flag is off for this account (404). */
-  'not_enabled',
-  /** Malformed body (400). */
-  'invalid_request',
-  /** The relay device or install isn't this account's (404). */
-  'device_not_found',
-  /**
-   * Too many failed attempts with this key or from this client, refused
-   * before the key lookup (429, CAN-8220). Retry after `Retry-After`.
-   */
-  'rate_limited',
-] as const;
+/**
+ * Request and account refusals both routes share: the messaging desktop
+ * setup's, where `not_enabled` is the Slack mentions flag.
+ */
+export const SLACK_DESKTOP_CONNECT_REQUEST_REFUSALS =
+  MESSAGING_DESKTOP_SETUP_REQUEST_REFUSALS;
 
 /** Hosted admission refusals, as `/api/v1/mcp/remotes/pair` answers them. */
-export const SLACK_DESKTOP_CONNECT_ADMISSION_REFUSALS = [
-  'entitlement_denied',
-  'personal_account_required',
-  'feature_disabled',
-  'hosted_pairing_busy',
-  'hosted_capacity',
-  'entitlement_unavailable',
-  'device_relay_not_configured',
-] as const;
+export const SLACK_DESKTOP_CONNECT_ADMISSION_REFUSALS =
+  MESSAGING_DESKTOP_SETUP_ADMISSION_REFUSALS;
 
 /** Pairing outcomes other than success (desktop-connect only). */
-export const SLACK_DESKTOP_CONNECT_PAIRING_REFUSALS = [
-  'denied',
-  'offline',
-  'host_unsupported',
-  'timeout',
-  'failed',
-  'link_failed',
-] as const;
+export const SLACK_DESKTOP_CONNECT_PAIRING_REFUSALS =
+  MESSAGING_DESKTOP_SETUP_PAIRING_REFUSALS;
 
 export const SLACK_DESKTOP_CONNECT_REFUSALS = [
   ...SLACK_DESKTOP_CONNECT_REQUEST_REFUSALS,

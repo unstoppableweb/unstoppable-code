@@ -16,8 +16,14 @@ import { createW5CompositionLocks } from '../composition-operation';
 import { createW5SingleDecisionOperation } from '../single-decision-operation';
 import { WorkspaceConfigUnreadableError } from '../workspace-manifest-repository';
 import type {
+  HookInputMap,
+  HookOverrides,
+} from '../../workspace/workspace-config-types';
+import { bindHookExecutionContexts } from './hook-bindings';
+import type {
   W5ManifestEdit,
   W5ManifestEditOutcome,
+  W5ManifestEditRead,
   W5ManifestRepositoryView,
   W5WorkspaceCommandHost,
   W5WorkspaceManifestEditor,
@@ -75,6 +81,34 @@ export interface WorkspacePlanDetectionUpdateRequest extends W5BoundaryOptions {
   source: ScriptHookSettingsSource;
 }
 
+/**
+ * A change to a workspace's persisted hook overrides
+ * (`core.workspace.hooks.update`). `replace` sets the workspace-level hooks;
+ * `repositories` replaces each named member repository's hooks and refuses
+ * a repository the workspace does not have. An enabled pipeline or chat
+ * action keeps the execution context it was bound to; a new one is bound to
+ * the context the host captured.
+ */
+export type WorkspaceHooksChange =
+  | { kind: 'replace'; hooks: HookInputMap | undefined }
+  | {
+      kind: 'repositories';
+      repos: ReadonlyArray<{ repoId: string; hooks: HookInputMap | undefined }>;
+    };
+
+/** `expectedRevision` is the workspace revision (`workspace:{id}`). */
+export interface WorkspaceHooksUpdateRequest extends W5BoundaryOptions {
+  workspaceId: string;
+  change: WorkspaceHooksChange;
+  source: ScriptHookSettingsSource;
+  /**
+   * The execution context a host captured for this change, for a host whose
+   * capture happened before the call (the daemon, from its desktop peer);
+   * `null` binds nothing. Never part of the request a key fingerprints.
+   */
+  hostExecutionContext?: string | null;
+}
+
 export type ScriptHookSettingsRefusal =
   | 'read-only-scope'
   | 'invalid-request'
@@ -98,10 +132,22 @@ export interface WorkspaceSettingsCommandHost extends W5WorkspaceCommandHost<Scr
   /** Whether a caller-selected scope may reach a settings writer. */
   isWritableScope: (workspaceId: string) => boolean;
   readOnlyScopeMessage: string;
+  /** The host's hook normalizer (`WorkspaceConfigNormalizerPort`'s). */
+  normalizeHookInputMap: (
+    hooks: HookInputMap | HookOverrides | undefined,
+  ) => HookOverrides | undefined;
+  /**
+   * The execution context new chat and pipeline actions are bound to, read
+   * once in admission when the change sets hooks; undefined binds nothing.
+   */
+  captureHookExecutionContext: (
+    request: WorkspaceHooksUpdateRequest,
+  ) => Promise<string | undefined>;
 }
 
 export interface WorkspaceSettingsCommands {
   updateScripts(request: WorkspaceScriptsUpdateRequest): Promise<void>;
+  updateHooks(request: WorkspaceHooksUpdateRequest): Promise<void>;
   updatePlanDetection(
     request: WorkspacePlanDetectionUpdateRequest,
   ): Promise<void>;
@@ -292,7 +338,10 @@ export function createWorkspaceSettingsCommands(
     expectedRevision: number | undefined,
     options: W5CommitOptions,
     save: (result: undefined) => undefined,
-    apply: (view: W5WorkspaceManifestView) => W5ManifestEdit<undefined>,
+    apply: (
+      view: W5WorkspaceManifestView,
+      read: W5ManifestEditRead,
+    ) => W5ManifestEdit<undefined>,
   ): Promise<undefined> {
     const resource = { kind: 'workspace', workspaceId } as const;
     return host.withCommit(
@@ -304,7 +353,9 @@ export function createWorkspaceSettingsCommands(
       async () => {
         await host.checkExpectedRevision(resource, expectedRevision);
         refuseUnreadable(
-          await host.manifest.edit(workspaceId, (view) => apply(view)),
+          await host.manifest.edit(workspaceId, (view, read) =>
+            apply(view, read),
+          ),
         );
         return save(undefined);
       },
@@ -362,6 +413,141 @@ export function createWorkspaceSettingsCommands(
     );
   }
 
+  /**
+   * The hooks a change names, normalized and without execution contexts: a
+   * caller's context is never stored, and the bound one is host state, so
+   * neither belongs to the request a key fingerprints.
+   */
+  function admittedHooks(
+    hooks: HookInputMap | undefined,
+  ): HookOverrides | undefined {
+    return bindHookExecutionContexts(
+      host.normalizeHookInputMap(hooks),
+      undefined,
+      undefined,
+    );
+  }
+
+  function admittedHooksChange(change: WorkspaceHooksChange): unknown {
+    return change.kind === 'replace'
+      ? { kind: change.kind, hooks: admittedHooks(change.hooks) }
+      : {
+          kind: change.kind,
+          repos: change.repos.map((repo) => ({
+            repoId: repo.repoId,
+            hooks: admittedHooks(repo.hooks),
+          })),
+        };
+  }
+
+  function setsHooks(change: WorkspaceHooksChange): boolean {
+    return change.kind === 'replace'
+      ? change.hooks !== undefined
+      : change.repos.some((repo) => repo.hooks !== undefined);
+  }
+
+  /**
+   * Each action is bound inside the manifest write queue, from the stored
+   * hooks, so a binding is never taken from a stale read.
+   */
+  function applyHooksChange(
+    view: W5WorkspaceManifestView,
+    read: W5ManifestEditRead,
+    workspaceId: string,
+    change: WorkspaceHooksChange,
+    context: string | undefined,
+  ): W5ManifestEdit<undefined> {
+    if (read.authority === 'absent') {
+      refuse(
+        'configuration-unavailable',
+        new WorkspaceConfigUnreadableError().message,
+      );
+    }
+    if (change.kind === 'replace') {
+      return {
+        result: undefined,
+        change: {
+          hooks: bindHookExecutionContexts(
+            host.normalizeHookInputMap(change.hooks),
+            view.hooks,
+            context,
+          ),
+        },
+      };
+    }
+    const repos = [...view.repos];
+    for (const update of change.repos) {
+      const at = repos.findIndex((candidate) => candidate.id === update.repoId);
+      if (at < 0) {
+        refuse(
+          'not-found',
+          `Repo ${update.repoId} not found in project ${workspaceId}`,
+        );
+      }
+      const repo = repos[at];
+      repos[at] = {
+        ...repo,
+        hooks: bindHookExecutionContexts(
+          host.normalizeHookInputMap(update.hooks),
+          repo.hooks,
+          context,
+        ),
+      };
+    }
+    return { result: undefined, change: { repos } };
+  }
+
+  /**
+   * `core.workspace.hooks.update`: the renderer's `project:save-hooks`,
+   * `workspace:save-hooks` and `workspace:save-repo-hooks`. Inherited
+   * organization hook bindings are recorded by the hook resolver in the same
+   * queue (`internal.workspace.ownership.record`); scheduling and running
+   * hooks stay with the hooks service. A keyed replay never captures the
+   * context again.
+   */
+  async function updateHooks(
+    request: WorkspaceHooksUpdateRequest,
+  ): Promise<void> {
+    const { workspaceId, expectedRevision } = request;
+    admitScope(workspaceId);
+    const change = request.change;
+    if (change.kind === 'repositories') {
+      const repos: unknown = change.repos;
+      if (!Array.isArray(repos)) {
+        refuse('invalid-request', 'Invalid repository hooks.');
+      }
+      for (const update of change.repos)
+        host.validateId(update.repoId, 'repoId');
+    }
+    return run(
+      {
+        operation: 'core.workspace.hooks.update',
+        source: request.source,
+        idempotencyKey: request.idempotencyKey,
+        parameters: () => ({
+          workspaceId,
+          change: admittedHooksChange(change),
+        }),
+      },
+      async () => {
+        await admitManifest(workspaceId);
+        return setsHooks(change)
+          ? host.captureHookExecutionContext(request)
+          : undefined;
+      },
+      () => undefined,
+      (context, options, save) =>
+        commitManifestEdit(
+          workspaceId,
+          expectedRevision,
+          options,
+          save,
+          (view, read) =>
+            applyHooksChange(view, read, workspaceId, change, context),
+        ),
+    );
+  }
+
   async function updatePlanDetection(
     request: WorkspacePlanDetectionUpdateRequest,
   ): Promise<void> {
@@ -398,5 +584,5 @@ export function createWorkspaceSettingsCommands(
     );
   }
 
-  return { updateScripts, updatePlanDetection };
+  return { updateScripts, updateHooks, updatePlanDetection };
 }

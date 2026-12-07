@@ -107,9 +107,9 @@ async function readAndEmitOutput(state: PollerState): Promise<boolean> {
     for (const chunk of chunks) {
       const normalized = (state.partialLine + chunk).replace(/\r\n/g, '\n');
       const parts = normalized.split('\n');
-      const endsWithNewline = normalized.endsWith('\n');
-
-      state.partialLine = endsWithNewline ? '' : (parts.pop() ?? '');
+      // The piece after the last newline is the unfinished line: empty when
+      // the chunk ends on a newline, never a row of its own (CAN-9024).
+      state.partialLine = parts.pop() ?? '';
 
       if (parts.length === 0) {
         continue;

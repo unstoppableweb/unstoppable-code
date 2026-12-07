@@ -416,6 +416,16 @@ export type RemoteSessionEndReason = z.infer<
 export const RemoteSurfaceSchema = z.enum(REMOTE_SURFACES);
 
 /**
+ * When the controller stops waiting for a call, as an absolute time on the
+ * host's session clock (CAN-4182). Required on every call or stream beyond
+ * `REMOTE_CORE_OPERATIONS`, which run with no forwarded deadline.
+ */
+export const CoreCallExpirySchema = z.object({
+  at: z.number().finite().nonnegative(),
+  generation: z.number().int().positive(),
+});
+
+/**
  * A tunneled call or send, and a push. `surface` names the controller's
  * window: a call's sender, a push's only recipient. A call without one comes
  * from the main window; a push without one goes to every window.
@@ -440,6 +450,12 @@ export type PluginInstallRefreshNotice = z.infer<
 export const InvokeRequestParamsSchema = InvokeParamsSchema.extend({
   installRefreshToken:
     PluginInstallRefreshTokenSchema.optional().catch(undefined),
+  /**
+   * A paired window's call deadline on the host's session clock, as on a
+   * core call (CAN-9276). Hosts that predate it strip it and run the call
+   * as before.
+   */
+  expiry: CoreCallExpirySchema.optional().catch(undefined),
 });
 
 export const AppAdvisorWindowParamsSchema = z.object({
@@ -582,6 +598,11 @@ export const HelloResultSchema = z.object({
       pairRevoke: z.boolean().optional(),
       archiveScheduleImpact: z.boolean().optional(),
       /**
+       * The host serves a browser `activity:read-chat-workflow-run`, a chat's
+       * workflow run by its ids (CAN-9286). Absent means unsupported.
+       */
+      chatWorkflowRuns: z.boolean().optional(),
+      /**
        * The host serves `secret-request.settle` to this controller. Absent
        * means unsupported.
        */
@@ -608,15 +629,23 @@ export const HelloResultSchema = z.object({
        */
       botsArchive: z.boolean().optional(),
       /**
+       * The host queues an imported plan's instruction for the chat named by
+       * `tracked-plans:import`'s `originChatId`, and serves its
+       * `alreadyTrackedPlanId` (CAN-9225). Absent means the controller sends
+       * neither.
+       */
+      planImportInstruction: z.boolean().optional(),
+      /**
        * The host carries web preview tunnel streams for this controller.
        * Absent means unsupported.
        */
       webPreview: WebPreviewHostFeatureSchema.optional(),
       /**
-       * The host serves conversational voice calls to this mobile controller
-       * (`voice-call:signal`, `voice-call:event`). Sent to mobile controllers
-       * only, and only while the host has calls turned on. Absent means
-       * unsupported.
+       * The host serves conversational voice calls to this controller
+       * (`voice-call:signal`, `voice-call:event`): a phone's calls (CAN-8470)
+       * and web Remote Control's voice mode (CAN-8620). Sent to mobile and
+       * browser controllers only, and only while the host has calls turned
+       * on. Absent means unsupported.
        */
       voiceCall: z.boolean().optional(),
       /**
@@ -642,16 +671,6 @@ export type HelloResult = z.infer<typeof HelloResultSchema>;
 const CoreOperationRefSchema = z.object({
   operation: z.string().min(1).max(256),
   version: z.number().int().positive(),
-});
-
-/**
- * When the controller stops waiting for a call, as an absolute time on the
- * host's session clock (CAN-4182). Required on every call or stream beyond
- * `REMOTE_CORE_OPERATIONS`, which run with no forwarded deadline.
- */
-export const CoreCallExpirySchema = z.object({
-  at: z.number().finite().nonnegative(),
-  generation: z.number().int().positive(),
 });
 
 export const CoreCallParamsSchema = CoreOperationRefSchema.extend({

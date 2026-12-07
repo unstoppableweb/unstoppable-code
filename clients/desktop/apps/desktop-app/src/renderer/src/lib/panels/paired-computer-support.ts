@@ -74,13 +74,15 @@ export const PAIRED_COMPUTER_FEATURES: Readonly<
     ticket: 'CAN-7777',
   },
   // Its pull request shows read-only in Activity where that computer
-  // announces `pullRequestReads` (CAN-7778). Open current PR stays on this
-  // computer's tasks until CAN-9196; its Git and GitHub actions come later.
+  // announces `pullRequestReads` (CAN-7778); so does Open current PR, whose
+  // link this window validated (CAN-9196). Its Git and GitHub actions come
+  // later.
   pullRequest: {
     supported: false,
     panelKinds: [],
     commands: ['open-current-pr'],
     ticket: 'CAN-7778',
+    servedWhenAnnounced: 'pullRequestReads',
   },
   terminal: {
     supported: false,

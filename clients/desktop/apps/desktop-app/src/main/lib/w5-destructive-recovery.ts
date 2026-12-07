@@ -45,7 +45,7 @@ import {
   getWorkspaceWorktreeDir,
   getWorktreeDataDir,
 } from './paths';
-import { logMainProcessWarn } from './main-process-logging';
+import { logMainProcessInfo, logMainProcessWarn } from './main-process-logging';
 import { archivedContainerIdOfWorktree } from './archived-container-of-worktree';
 import { createSerialQueue } from './w5-file-store';
 import { validateId } from './validation';
@@ -2503,8 +2503,22 @@ export function journalTerminalRecordRetirement(
   lifecycle.record.terminalRecordRetirement = retirement;
 }
 
-/** Transfers journaled-applied deletion intents; nothing else retires records. */
-export async function replayJournaledTerminalRetirements(): Promise<void> {
+type CleanupDebtQualifier = (record: DestructiveRecoveryRecord) => boolean;
+
+/** A launch repair of completed journals' cleanup debt (CAN-4986). */
+export type CleanupDebtRepair = {
+  phase: string;
+  /** Loaded only when a journal could qualify. */
+  loadQualifies: () => Promise<CleanupDebtQualifier>;
+};
+
+/**
+ * Transfers journaled-applied deletion intents; nothing else retires records.
+ * The same scan runs `cleanupDebtRepair` on each journal it reads.
+ */
+export async function replayJournaledTerminalRetirements(
+  cleanupDebtRepair?: CleanupDebtRepair,
+): Promise<void> {
   await withExclusiveLifecycleJournalAccess(async () => {
     let names: string[];
     try {
@@ -2525,13 +2539,20 @@ export async function replayJournaledTerminalRetirements(): Promise<void> {
       DestructiveRecoveryRecord['terminalRecordRetirement']
     >[] = [];
     let complete = true;
+    let qualifies: Promise<CleanupDebtQualifier> | undefined;
     for (const name of names) {
       if (!LIFECYCLE_JOURNAL_ENTRY_NAME_PATTERN.test(name)) continue;
       const path = join(journalDirectory(), name);
       try {
-        const record = journalSchema.parse(
-          JSON.parse(await readFile(path, 'utf8')),
-        );
+        const stored: unknown = JSON.parse(await readFile(path, 'utf8'));
+        const record = journalSchema.parse(stored);
+        if (cleanupDebtRepair)
+          await repairCleanupDebt(
+            { name, path, stored },
+            record,
+            cleanupDebtRepair,
+            () => (qualifies ??= cleanupDebtRepair.loadQualifies()),
+          );
         const retirement = record.terminalRecordRetirement;
         if (!retirement) continue;
         if (
@@ -2583,6 +2604,51 @@ export async function replayJournaledTerminalRetirements(): Promise<void> {
         unresolved,
       );
   });
+}
+
+/**
+ * Clears the cleanup debt of a completed journal `qualifies` proves settled
+ * (CAN-4986). It rewrites the stored object, so fields this build doesn't parse
+ * survive. A failure keeps the debt, and an untouched journal keeps its bytes.
+ */
+async function repairCleanupDebt(
+  journal: { name: string; path: string; stored: unknown },
+  record: DestructiveRecoveryRecord,
+  repair: CleanupDebtRepair,
+  loadQualifies: () => Promise<CleanupDebtQualifier>,
+): Promise<void> {
+  if (
+    record.state !== 'completed' ||
+    record.cleanupRequired !== true ||
+    record.steps.some((step) => step.state !== 'done') ||
+    isInFlight(record)
+  )
+    return;
+  try {
+    if (!(await loadQualifies())(record)) return;
+    const repaired = z
+      .object({ steps: z.array(z.unknown()) })
+      .passthrough()
+      .parse(journal.stored);
+    repaired.steps.push({ phase: repair.phase, state: 'done' });
+    repaired.cleanupRequired = false;
+    await writeFileAtomically(journal.path, JSON.stringify(repaired), {
+      durable: true,
+      mode: 0o600,
+    });
+    record.steps.push({ phase: repair.phase, state: 'done' });
+    record.cleanupRequired = false;
+    logMainProcessInfo('W5 completed journal cleanup debt repaired', {
+      operationId: record.operationId,
+      workspaceId: record.workspaceId,
+      phase: repair.phase,
+    });
+  } catch (error) {
+    logMainProcessWarn('Could not repair journal cleanup debt; keeping it', {
+      name: journal.name,
+      code: destructiveFailureCode(error),
+    });
+  }
 }
 
 /** Write intent before resolving an effect's target, and completion only after it returns. */

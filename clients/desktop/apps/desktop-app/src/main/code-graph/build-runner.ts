@@ -182,6 +182,16 @@ export function getCodeGraphBuildQueueStatus(): CodeGraphBuildQueueStatus {
 }
 
 /**
+ * Adds a build-status observer that sees each status right after the single
+ * listener, in the same tick (CAN-9073). Returns its removal.
+ */
+export function observeCodeGraphBuildStatus(
+  observer: CodeGraphBuildStatusListener,
+): () => void {
+  return scheduler.observeBuildStatus(observer);
+}
+
+/**
  * Cancels one queued or running queue entry, resolving with the state it was
  * in once its build host has exited; `null` for an unknown entry.
  */

@@ -267,6 +267,8 @@ export interface WorkspaceConfigNormalizer {
     manifest: WorkspaceManifestRead,
   ) => WorkspaceConfigDetail;
   readonly isStoredHookAction: (action: unknown) => action is HookAction;
+  /** A stored hook map as this read takes it, each unstorable action dropped. */
+  readonly readStoredHooks: (value: unknown) => HookOverrides | undefined;
 }
 
 export function createWorkspaceConfigNormalizer(
@@ -551,7 +553,11 @@ export function createWorkspaceConfigNormalizer(
     };
   }
 
-  return { normalizeWorkspaceConfig, isStoredHookAction };
+  return {
+    normalizeWorkspaceConfig,
+    isStoredHookAction,
+    readStoredHooks: normalizeUnknownHookMap,
+  };
 }
 
 export {

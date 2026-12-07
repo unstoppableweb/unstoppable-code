@@ -1,6 +1,9 @@
 import type { GitHubCredentialLeasePort } from '@canopy/core-runtime/node/git';
 import { GitHubBrokerError } from '@canopy/core-runtime/node/github/broker/errors';
-import type { GitHubReadTransport } from '@canopy/core-runtime/node/github/daemon-github-broker';
+import {
+  isGitHubWriteOperation,
+  type GitHubReadTransport,
+} from '@canopy/core-runtime/node/github/daemon-github-broker';
 
 const LEASE_TTL_MS = 30_000;
 
@@ -13,11 +16,13 @@ function authorizationFor(material: Uint8Array): string {
 }
 
 /**
- * The daemon's GitHub read transport (CAN-4109): each request mints its own
- * single-use `github-api` lease for the dispatch's audience, delivers the
+ * The daemon's GitHub transport (CAN-4109): each request mints its own
+ * single-use lease for the dispatch's audience, `github-api` for a read and
+ * `github-api-write` for a pull request write's calls, delivers the
  * credential into that one request's `authorization` header while the lease
  * admits it, and revokes the lease when GitHub's response arrives. Nothing
- * keeps the credential, and a refused lease sends nothing.
+ * keeps the credential, a refused lease sends nothing, and no redirect is
+ * followed: a write's call returns the 3xx as its answer, a read fails on it.
  */
 export function createDaemonGitHubReadTransport(options: {
   readonly leases: GitHubCredentialLeasePort;
@@ -25,14 +30,19 @@ export function createDaemonGitHubReadTransport(options: {
   readonly apiUrl?: string;
 }): GitHubReadTransport {
   const send = options.fetch ?? fetch;
-  const endpoint = `${options.apiUrl ?? 'https://api.github.com'}/graphql`;
+  const apiUrl = options.apiUrl ?? 'https://api.github.com';
   const refused = (reason: string): GitHubBrokerError =>
     new GitHubBrokerError(
       'not_authenticated',
       `The daemon has no GitHub credential to read with (${reason}).`,
     );
-  return async ({ audience, body, signal }) => {
-    const lease = { purpose: 'github-api', audience } as const;
+  return async ({ audience, method, path, body, signal }) => {
+    const lease = {
+      purpose: isGitHubWriteOperation(audience.operation)
+        ? 'github-api-write'
+        : 'github-api',
+      audience,
+    } as const;
     const minted = await options.leases.mint({
       ...lease,
       expiresAt: performance.now() + LEASE_TTL_MS,
@@ -41,16 +51,21 @@ export function createDaemonGitHubReadTransport(options: {
     try {
       signal.throwIfAborted();
       const delivered = await minted.lease.deliver(lease, (material) =>
-        send(endpoint, {
-          method: 'POST',
+        send(`${apiUrl}${path ?? '/graphql'}`, {
+          method: method ?? 'POST',
           headers: {
             accept: 'application/vnd.github+json',
-            'content-type': 'application/json; charset=utf-8',
+            ...(body === undefined
+              ? {}
+              : { 'content-type': 'application/json; charset=utf-8' }),
             'user-agent': 'core-daemon',
             authorization: authorizationFor(material),
           },
-          body,
-          redirect: 'error',
+          ...(body === undefined ? {} : { body }),
+          // A write's call answers a redirect as itself, followed nowhere, so
+          // the write client refuses it (or the branch read takes it as no
+          // branch) and nothing retries it. A read still fails on one.
+          redirect: path === undefined ? 'error' : 'manual',
           signal,
         }),
       );

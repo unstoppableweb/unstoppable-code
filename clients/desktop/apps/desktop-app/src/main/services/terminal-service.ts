@@ -66,14 +66,30 @@ import { guardBotEntry, isCustomBotProject } from '../bots/bot-entry-guard';
 
 export const MAX_TERMINAL_WRITE_BYTES = 64 * 1024;
 const MAX_TERMINAL_WRITE_RECEIPTS = 4096;
-const terminalWriteReceipts = new Map<string, true>();
+/**
+ * Each write's key, whether its caller's authority refused it, and how many
+ * of its writes still wait in a queue.
+ */
+interface TerminalWriteReceipt {
+  refused: boolean;
+  pending: number;
+}
+const terminalWriteReceipts = new Map<string, TerminalWriteReceipt>();
+/**
+ * Receipts whose writes have all settled, oldest first. Only these count
+ * toward the limit and are evicted: one whose write still waits would let a
+ * retry under its key be taken as new and sent twice (CAN-9247), and however
+ * many wait, a settled one keeps its place among the newest settled.
+ */
+const settledTerminalWriteReceipts = new Set<string>();
 
-function rememberTerminalWriteReceipt(receiptKey: string): void {
-  terminalWriteReceipts.set(receiptKey, true);
-  while (terminalWriteReceipts.size > MAX_TERMINAL_WRITE_RECEIPTS) {
-    const oldestKey = terminalWriteReceipts.keys().next().value;
-    if (typeof oldestKey !== 'string') break;
-    terminalWriteReceipts.delete(oldestKey);
+function settleTerminalWriteReceipt(receiptKey: string): void {
+  settledTerminalWriteReceipts.delete(receiptKey);
+  settledTerminalWriteReceipts.add(receiptKey);
+  for (const oldest of settledTerminalWriteReceipts) {
+    if (settledTerminalWriteReceipts.size <= MAX_TERMINAL_WRITE_RECEIPTS) break;
+    settledTerminalWriteReceipts.delete(oldest);
+    terminalWriteReceipts.delete(oldest);
   }
 }
 
@@ -91,7 +107,9 @@ export function rememberTerminalInitialPrompt(
     );
   }
   for (const suffix of ['clear-0', 'clear-1', 'clear-2', 'paste', 'submit']) {
-    rememberTerminalWriteReceipt(`${terminalId}:${idempotencyKey}-${suffix}`);
+    const receiptKey = `${terminalId}:${idempotencyKey}-${suffix}`;
+    terminalWriteReceipts.set(receiptKey, { refused: false, pending: 0 });
+    settleTerminalWriteReceipt(receiptKey);
   }
 }
 
@@ -689,9 +707,10 @@ async function restoreDaemonTerminal(
 export async function spawnTerminalForRenderer(
   request: TerminalSpawnRequest,
   route?: DaemonTerminalRouteContext,
+  canStart?: () => boolean,
 ): Promise<TerminalSession> {
   if (request.projectId !== SHARED_CONTAINER_VIEWER_PROJECT_ID) {
-    return spawnTerminalAfterShellPrewarm(request, route);
+    return spawnTerminalAfterShellPrewarm(request, route, canStart);
   }
   if (request.relativeCwd !== undefined && request.relativeCwd !== '') {
     throw new TerminalServiceError(
@@ -1099,6 +1118,7 @@ export function hasTerminalWriteReceipt(
 
 export function writeTerminal(
   request: TerminalWriteRequest & TerminalOperationScope,
+  canCommit?: () => boolean,
 ): TerminalWriteDisposition {
   validateTerminalId(request.terminalId);
   validateTerminalOperationScope(request);
@@ -1122,35 +1142,98 @@ export function writeTerminal(
   const receiptKey = request.idempotencyKey
     ? `${request.terminalId}:${request.idempotencyKey}`
     : undefined;
-  if (receiptKey && terminalWriteReceipts.has(receiptKey)) {
+  const receipt = receiptKey
+    ? terminalWriteReceipts.get(receiptKey)
+    : undefined;
+  // A guarded daemon write waits in its shell's queue, where its caller's
+  // authority is asked again. A retry under its key goes behind it and is
+  // sent, under its own caller's authority, only if every earlier one was
+  // refused: never twice, and never lost to a refusal.
+  if (
+    receipt &&
+    !(canCommit && workerTerminal.daemonTerminals?.has(request.terminalId))
+  )
     return 'already_written';
-  }
-  workerTerminal.write(request.terminalId, request.data);
+  const state = receipt ?? { refused: false, pending: 0 };
+  let passed = false;
+  const guard =
+    canCommit &&
+    ((): boolean => {
+      if (!passed && receipt && !state.refused) return false;
+      if (!canCommit()) {
+        state.refused = true;
+        return false;
+      }
+      passed = true;
+      state.refused = false;
+      return true;
+    });
+  // A write the daemon refused before running it was not sent: its key's
+  // next write goes (CAN-9237). Its receipt is kept while it waits.
+  state.pending += 1;
   if (receiptKey) {
-    rememberTerminalWriteReceipt(receiptKey);
+    settledTerminalWriteReceipts.delete(receiptKey);
+    if (!receipt) terminalWriteReceipts.set(receiptKey, state);
   }
-  return 'written';
+  const settled = (): void => {
+    state.pending -= 1;
+    if (
+      receiptKey &&
+      state.pending === 0 &&
+      terminalWriteReceipts.get(receiptKey) === state
+    )
+      settleTerminalWriteReceipt(receiptKey);
+  };
+  try {
+    workerTerminal.write(
+      request.terminalId,
+      request.data,
+      guard,
+      guard &&
+        ((): void => {
+          if (!passed) return;
+          passed = false;
+          state.refused = true;
+        }),
+      settled,
+    );
+  } catch (error) {
+    // Refused before it was queued: a new key leaves no receipt.
+    if (receiptKey && !receipt) terminalWriteReceipts.delete(receiptKey);
+    settled();
+    throw error;
+  }
+  // A retry after its key's write was refused is the one that goes.
+  return receipt && !state.refused ? 'already_written' : 'written';
 }
 
 export function resizeTerminal(
   request: TerminalResizeRequest & TerminalOperationScope,
+  canCommit?: () => boolean,
 ): void {
   validateTerminalId(request.terminalId);
   validateTerminalOperationScope(request);
   validateTerminalDimension(request.cols, 'cols');
   validateTerminalDimension(request.rows, 'rows');
   assertTerminalAuthorized(request.terminalId, request);
-  workerTerminal.resize(request.terminalId, request.cols, request.rows);
+  workerTerminal.resize(
+    request.terminalId,
+    request.cols,
+    request.rows,
+    canCommit,
+  );
 }
 
 export function closeTerminal(
   request: TerminalKillRequest & TerminalOperationScope,
+  canCommit?: () => boolean,
 ): void {
   validateTerminalId(request.terminalId);
   validateTerminalOperationScope(request);
   assertTerminalAuthorized(request.terminalId, request);
   workerTerminal.kill(request.terminalId, {
     signal: TERMINAL_USER_CLOSE_SIGNAL,
+    canCommit,
   });
 }
 

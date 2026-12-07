@@ -35,6 +35,7 @@ import {
 } from '../lib/file-system-listing';
 import { readPreferencesFile } from '../lib/preferences-store';
 import { validateId, validateOptionalRepoId } from '../lib/validation';
+import { createFreshCoalescer } from '../lib/coalesce-fresh';
 import { normalizeFileTreeRelativePath as normalizeRelativePath } from './file-tree-relative-path';
 import { assertWritableScope } from '../lib/read-only-scope';
 import { RemoteControlServiceError } from './remote-control-service-error';
@@ -444,11 +445,6 @@ export function fileIndexEntriesPerRoot(
   return Math.max(1, Math.floor(cap / Math.max(1, rootCount)));
 }
 
-interface FileIndexBuildSlot {
-  running: Promise<FileIndexResponse>;
-  next: Promise<FileIndexResponse> | null;
-}
-
 /**
  * Index walks in progress, by request. A worktree walk can take seconds and
  * Home, the explorer, and mentions often ask for the same index together. A
@@ -456,33 +452,7 @@ interface FileIndexBuildSlot {
  * burst costs at most two walks and every caller still gets a walk that
  * started after its request (a file created just before it is included).
  */
-const fileIndexBuilds = new Map<string, FileIndexBuildSlot>();
-
-function startFileIndexBuild(
-  key: string,
-  build: () => Promise<FileIndexResponse>,
-): Promise<FileIndexResponse> {
-  const slot: FileIndexBuildSlot = { running: build(), next: null };
-  fileIndexBuilds.set(key, slot);
-  const settle = (): void => {
-    if (fileIndexBuilds.get(key) === slot) fileIndexBuilds.delete(key);
-  };
-  void slot.running.then(settle, settle);
-  return slot.running;
-}
-
-function buildFileIndexFresh(
-  key: string,
-  build: () => Promise<FileIndexResponse>,
-): Promise<FileIndexResponse> {
-  const slot = fileIndexBuilds.get(key);
-  if (!slot) return startFileIndexBuild(key, build);
-  slot.next ??= slot.running.then(
-    () => startFileIndexBuild(key, build),
-    () => startFileIndexBuild(key, build),
-  );
-  return slot.next;
-}
+const buildFileIndexFresh = createFreshCoalescer<FileIndexResponse>();
 
 /**
  * Joins `build` to the index coalescer every index caller shares, so the

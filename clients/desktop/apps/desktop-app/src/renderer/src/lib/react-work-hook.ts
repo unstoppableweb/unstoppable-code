@@ -33,6 +33,12 @@ export interface ReactWorkMilestones {
    * mount milestone. Page-lifetime, so a counter reset keeps it.
    */
   firstCommitAtMs?: number;
+  rendererPreferencesReadyAtMs?: number;
+  appPreferencesAppliedAtMs?: number;
+  homePageImportStartAtMs?: number;
+  homePageImportDoneAtMs?: number;
+  homeSurfaceImportStartAtMs?: number;
+  homeSurfaceImportDoneAtMs?: number;
 }
 
 export interface ReactWorkSnapshot {
@@ -43,8 +49,17 @@ export interface ReactWorkSnapshot {
 }
 
 export interface ReactWorkQuery {
+  markStartup(
+    name: Exclude<keyof ReactWorkMilestones, 'firstCommitAtMs'>,
+  ): void;
   snapshot(): ReactWorkSnapshot;
   reset(): ReactWorkSnapshot;
+}
+
+declare global {
+  interface Window {
+    __CANOPY_REACT_WORK__?: ReactWorkQuery;
+  }
 }
 
 export interface ReactWorkDevtoolsHook {
@@ -114,11 +129,11 @@ export function createReactWorkHook(
   let commits = 0;
   let performedWorkFibers = 0;
   let renderers = 0;
-  let firstCommitAtMs: number | undefined;
+  const milestones: ReactWorkMilestones = {};
   const snapshot = (): ReactWorkSnapshot => ({
     generation: `${installation}:${resets}`,
     counters: { commits, performedWorkFibers },
-    milestones: firstCommitAtMs === undefined ? {} : { firstCommitAtMs },
+    milestones: { ...milestones },
   });
   return {
     hook: {
@@ -129,12 +144,15 @@ export function createReactWorkHook(
         return renderers;
       },
       onCommitFiberRoot: (...args: unknown[]): void => {
-        firstCommitAtMs ??= now();
+        milestones.firstCommitAtMs ??= now();
         commits += 1;
         performedWorkFibers += countPerformedWorkFibers(args[1]);
       },
     },
     query: {
+      markStartup: (name): void => {
+        milestones[name] ??= now();
+      },
       snapshot,
       reset: (): ReactWorkSnapshot => {
         resets += 1;

@@ -423,6 +423,14 @@ export function getHookQueueDir(): string {
   return join(getDataDir(), 'initiated-work', 'hook-queue');
 }
 
+/**
+ * The workflow webhook binding authority's records: approved binding
+ * revisions (fixed input values included) and one admission per request.
+ */
+export function getWorkflowWebhookBindingsPath(): string {
+  return join(getDataDir(), 'workflow-webhooks', 'bindings.json');
+}
+
 /** The flip launch's record of its one W5 backup (CAN-5543). */
 export function getW5FlipBackupMarkerPath(): string {
   return join(getDataDir(), 'w5', 'flip-backup.json');

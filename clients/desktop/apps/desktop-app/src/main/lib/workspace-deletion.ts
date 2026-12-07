@@ -273,6 +273,36 @@ export interface WorkspaceDeletionOutcome {
 const UNJOURNALED_CLEANUP: keyof WorkspaceDeletionOutcome['cleanup'] =
   'skillSuggestions';
 
+/** A receipt naming a cleanup this build doesn't know proves nothing. */
+const repairableReceiptSchema = workspaceDeletionReceiptSchema.extend({
+  cleanup: workspaceDeletionReceiptSchema.shape.cleanup.strict(),
+});
+
+/**
+ * A completed deletion flagged before CAN-4962 only because the unjournaled
+ * purge failed, as its stored receipt proves (CAN-4986).
+ */
+export function isSkillPurgeOnlyCleanupDebt(
+  record: DestructiveRecoveryRecord,
+): boolean {
+  if (
+    record.operation !== 'workspace-delete' ||
+    record.state !== 'completed' ||
+    record.cleanupRequired !== true ||
+    record.steps.some((step) => step.state !== 'done')
+  )
+    return false;
+  const receipt = repairableReceiptSchema.safeParse(record.outcome);
+  return (
+    receipt.success &&
+    Object.entries(receipt.data.cleanup).every(([name, cleanup]) =>
+      name === UNJOURNALED_CLEANUP
+        ? cleanup.status === 'failed'
+        : cleanup.status === 'done' || cleanup.status === 'skipped',
+    )
+  );
+}
+
 /** The deletion removes every archive with its retained files (CAN-5011). */
 const DISCARDING_ARCHIVE = { discardingArchive: true } as const;
 

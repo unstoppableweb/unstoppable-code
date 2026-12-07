@@ -97,6 +97,7 @@ import {
 } from './activity-sections';
 import { useBackgroundProcessesSectionHostModel } from './BackgroundProcessesSection';
 import { usePairedSummaryLoad } from './SummarySection';
+import { usePairedPlansLoad, usePairedPlansRead } from './PlansSection';
 import { useChangedFilesSectionHostModel } from './ChangedFilesSection';
 import { useChatPluginsHasContent } from './ChatPluginsSection';
 import { CostActivityScopeContext } from './cost/CostActivityScopeContext';
@@ -114,6 +115,7 @@ import { useActivitySectionOrder } from './useActivitySectionOrder';
 import {
   usePairedActivityReads,
   usePairedPullRequestReads,
+  usePairedSummaryRefresh,
 } from './usePairedActivityReads';
 import { PairedActivityUpdateNotice } from './PairedActivityUpdateNotice';
 import { usePairedPullRequestLoad } from './PullRequestSection';
@@ -444,15 +446,27 @@ function SharedActivityPanelAdapterContents({
   // or summary yet shows those sections as needing an update (CAN-7777).
   const pairedReads = usePairedActivityReads(chromeScope.projectId);
   const pairedNeedsUpdate = pairedReads === 'update';
+  // A paired task whose plans were all dropped still shows that count.
+  const plansSkipped = useActivityStore(
+    (state) =>
+      (state.trackedPlanSkipped[
+        `${chromeScope.projectId}/${chromeScope.worktreeId}`
+      ] ?? 0) > 0,
+  );
+  // And one whose plans couldn't be read says so, rather than hiding Plans.
+  const plansUnread = usePairedPlansRead(chromeScope) === 'unread';
   const worktreeSummaryEnabled = useActivityStore(
     (state) => state.worktreeSummaryEnabled,
   );
-  // A paired task's summary is read-only here (CAN-8903).
+  // A paired task's Refresh runs on its computer, where that computer
+  // announces it, whatever this computer's own summary setting (CAN-8903).
+  const summaryRefreshable = usePairedSummaryRefresh(chromeScope.projectId);
   const summaryRefreshEnabled =
-    worktreeSummaryEnabled && pairedReads === 'local';
+    pairedReads === 'local' ? worktreeSummaryEnabled : summaryRefreshable;
   usePairedSummaryLoad(chromeScope.projectId, chromeScope.worktreeId);
   // Its pull request, read-only from that computer (CAN-7778).
   usePairedPullRequestLoad(chromeScope.projectId, chromeScope.worktreeId);
+  usePairedPlansLoad(chromeScope.projectId, chromeScope.worktreeId);
   const refreshWorktreeSummary = useActivityStore(
     (state) => state.refreshWorktreeSummary,
   );
@@ -513,8 +527,9 @@ function SharedActivityPanelAdapterContents({
   }, [activeChat, selectedWorktree]);
   const hostActions = useMemo<ActivityPanelHostActions>(
     () =>
-      // Read-only for a paired task: no Refresh, idle or busy (CAN-8903).
-      pairedReads !== 'local'
+      // A paired task's computer that doesn't announce `summaryRefresh`
+      // keeps it read-only: no Refresh, idle or busy (CAN-8903).
+      !summaryRefreshable
         ? {}
         : {
             onRefreshSummary: (): void => {
@@ -525,7 +540,7 @@ function SharedActivityPanelAdapterContents({
               );
             },
           },
-    [pairedReads, refreshWorktreeSummary, selectedWorktree],
+    [summaryRefreshable, refreshWorktreeSummary, selectedWorktree],
   );
   const processes = useActivityStore(
     (state) => state.bgProcesses[worktreeKey] ?? EMPTY_PROCESSES,
@@ -665,7 +680,11 @@ function SharedActivityPanelAdapterContents({
     'pull-request': headerChrome['pull-request'].hasContent,
     'background-processes': processes.length > 0 || pairedNeedsUpdate,
     'mcp-servers': mcpHasContent,
-    plans: headerChrome.plans.collapsedIconColor !== 'muted',
+    plans:
+      headerChrome.plans.collapsedIconColor !== 'muted' ||
+      pairedNeedsUpdate ||
+      plansSkipped ||
+      plansUnread,
     'pipeline-runs': headerChrome['pipeline-runs'].hasContent,
     cost: costActivity?.hasContent === true,
     scripts: headerChrome.scripts.collapsedIconColor !== 'muted',
@@ -686,7 +705,8 @@ function SharedActivityPanelAdapterContents({
     summary:
       summaryRefreshEnabled || (summaryGenerating && pairedReads === 'local'),
     'mcp-servers': true,
-    plans: true,
+    // A paired task's plans are read-only here: no Import (CAN-7777).
+    plans: pairedReads === 'local',
     'pipeline-runs': true,
     cost: true,
     scripts: scriptsHeaderAction != null,
@@ -712,8 +732,16 @@ function SharedActivityPanelAdapterContents({
   // CAN-2836: a code worktree's rail that Canopy seeded collapsed reopens
   // itself the first time the worktree produces work; a Cowork rail stays
   // collapsed until the user opens it (CAN-4793). Consumes `sectionHasContent`
-  // verbatim so the signal and the rendered rail cannot drift.
-  useAutoExpandActivityRail({ surface, sectionHasContent });
+  // so the signal and the rendered rail cannot drift, except that a paired
+  // task's Plans notices (update needed, plans skipped, not read yet) show in
+  // the rail without counting as work (CAN-7777).
+  useAutoExpandActivityRail({
+    surface,
+    sectionHasContent: {
+      ...sectionHasContent,
+      plans: headerChrome.plans.collapsedIconColor !== 'muted',
+    },
+  });
   const sectionOrder = useProjectsStore(
     useShallow((state): ActivitySectionId[] => {
       if (!projectId) return DEFAULT_ACTIVITY_SECTION_ORDER;

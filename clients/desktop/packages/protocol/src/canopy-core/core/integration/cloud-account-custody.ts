@@ -103,7 +103,10 @@ export const CoreCloudAccountProvisionParamsSchema = z.strictObject({
    * `superseded` with the current view and the client decides again.
    */
   expectedCredentialDigest: DigestSchema.nullable(),
-  /** Custody observation fence, including clears; omitted by older clients. */
+  /**
+   * Custody observation fence, including clears. Optional on the wire so a
+   * client that omits it is answered `fenceRequired`, not a params error.
+   */
   expectedCredentialGeneration: z.number().int().nonnegative().optional(),
   /** A known client 401 is never imported as accepted verification. */
   credentialRejected: z.boolean().optional(),
@@ -148,6 +151,11 @@ export const CORE_CLOUD_ACCOUNT_CUSTODY_ERROR_CODES = [
   'core.integration.cloudAccount.outcomeUnknown',
 ] as const;
 
+export const CORE_CLOUD_ACCOUNT_PROVISION_ERROR_CODES = [
+  ...CORE_CLOUD_ACCOUNT_CUSTODY_ERROR_CODES,
+  'core.integration.cloudAccount.fenceRequired',
+] as const;
+
 export type CoreCloudAccountProvisionParams = z.output<
   typeof CoreCloudAccountProvisionParamsSchema
 >;
@@ -189,7 +197,7 @@ export const CORE_CLOUD_ACCOUNT_CUSTODY_INSTRUCTION_DEFINITIONS =
       params: CoreCloudAccountProvisionParamsSchema,
       result: CoreCloudAccountProvisionResultSchema,
       error: inherentOperationErrorSchema(
-        CORE_CLOUD_ACCOUNT_CUSTODY_ERROR_CODES,
+        CORE_CLOUD_ACCOUNT_PROVISION_ERROR_CODES,
       ),
       // A provision that may have committed is never replayed: a digest-only
       // replay is not ABA-proof and could undo a later clear or replacement.

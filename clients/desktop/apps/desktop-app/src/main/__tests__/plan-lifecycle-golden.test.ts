@@ -5,6 +5,7 @@
 // registration and window sends are replaced. A change here is a behaviour
 // change: re-record deliberately with
 // `pnpm test <this file> -u` and review the snapshot diff.
+import { planImportForLegacyHost } from '../remote-control/plan-import-capability';
 import {
   chmodSync,
   existsSync,
@@ -135,7 +136,17 @@ jest.mock('../remote-control/host/bridge-window', () => ({
   remoteBridgeCommitGuard: (sender: {
     id: number;
   }): (() => boolean) | undefined =>
-    sender.id === 7 ? (): boolean => true : undefined,
+    sender.id === 7
+      ? (): boolean => true
+      : // Sender 9's pairing was revoked (CAN-9225).
+        sender.id === 9
+        ? (): boolean => false
+        : undefined,
+  // Sender 8 is another Remote Control window's bridge, not a one-window
+  // session's.
+  isRemoteBridgeSender: (sender: { id: number }): boolean =>
+    sender.id === 7 || sender.id === 8,
+  remoteBridgeIsOneWindow: (sender: { id: number }): boolean => sender.id === 7,
 }));
 
 // The proposal-mode writer reads its chat through chat state; one plan-mode
@@ -143,8 +154,38 @@ jest.mock('../remote-control/host/bridge-window', () => ({
 const mockProposalTabs: Record<string, unknown>[] = [];
 // Which chat-state reads ran: getState also recovers the worktree's runtime.
 const mockChatStateReads: string[] = [];
+// The chats a plan import can tell, by id, and how many window sends had
+// gone out at each write (CAN-9225).
+const mockSendsAtChatWrite: number[] = [];
+const mockOriginChats: Record<
+  string,
+  {
+    readOnly?: boolean;
+    pendingSystemInstructions?: { id: string; text: string }[];
+  }
+> = {};
 jest.mock('../services/chat-state-service', () => ({
   getChatStateService: (): unknown => ({
+    // Async, as the real one: a refusal before publishing rejects.
+    updateCompatibilityTab: async (
+      _scope: unknown,
+      chatId: string,
+      update: (tab: Record<string, unknown>) => Record<string, unknown> | null,
+      _mutationId?: string,
+      options?: { beforePublish?: () => void },
+    ): Promise<{ updated: boolean }> => {
+      await Promise.resolve();
+      if (chatId === 'failing-chat')
+        throw new Error('The chat store is closed.');
+      const tab = mockOriginChats[chatId];
+      const next = tab ? update({ id: chatId, ...tab }) : null;
+      if (next) {
+        options?.beforePublish?.();
+        mockOriginChats[chatId] = next;
+        mockSendsAtChatWrite.push(windowSends.length);
+      }
+      return { updated: next !== null };
+    },
     getState: (): Promise<unknown> => {
       mockChatStateReads.push('getState');
       return Promise.resolve({ tabsFile: { tabs: mockProposalTabs } });
@@ -524,6 +565,65 @@ describe('tracked plan lifecycle (CAN-4165 golden)', () => {
     });
   });
 
+  // A paired one-window controller's plan cards read a few fields; the rest
+  // of a plan stays on this computer (CAN-7777, CAN-8945). Another Remote
+  // Control window opens plans from the same list, so it gets them whole.
+  it("lists a paired one-window controller only a plan's card fields, and another Remote Control window and the main window the whole plan", async () => {
+    // Imported, so the stored plan names the file it came from.
+    writeFileSync(
+      join(worktreePath, 'CARD.md'),
+      '# Card fields\n\nFirst draft.',
+    );
+    const imported = await invoke<{ plan: TrackedPlanData | null }>(
+      IPC_CHANNELS.trackedPlansImport,
+      { ...scope, filePath: 'CARD.md', repoId: WORKSPACE_ID },
+    );
+    const created = must(imported.plan);
+    await invoke(IPC_CHANNELS.trackedPlansUpdate, {
+      ...scope,
+      planId: created.id,
+      content: '# Card fields\n\nSecond draft.',
+    });
+    const list = async (senderId: number): Promise<TrackedPlanData> => {
+      const handler = must(handlers.get(IPC_CHANNELS.trackedPlansList));
+      const plans = (await handler(
+        { sender: { id: senderId } },
+        scope,
+      )) as TrackedPlanData[];
+      return must(plans.find((plan) => plan.id === created.id));
+    };
+    try {
+      const whole = await list(1);
+      const card = await list(7);
+      expect(whole.revisions.length).toBeGreaterThan(0);
+      expect(whole.sourceFilePath).toBeTruthy();
+      expect(card).toEqual({
+        id: whole.id,
+        projectId: whole.projectId,
+        worktreeId: whole.worktreeId,
+        source: whole.source,
+        title: whole.title,
+        content: whole.content,
+        reviewStatus: whole.reviewStatus,
+        createdAt: whole.createdAt,
+        updatedAt: whole.updatedAt,
+        latestRevisionNumber: whole.latestRevisionNumber,
+        revisions: [],
+        linkedExecutionIds: [],
+      });
+      // No earlier revision's text, and no file path, leaves this computer.
+      expect(JSON.stringify(card)).not.toContain('First draft.');
+      expect(card).not.toHaveProperty('sourceFilePath');
+      expect(await list(8)).toEqual(whole);
+    } finally {
+      rmSync(join(worktreePath, 'CARD.md'), { force: true });
+      await invoke(IPC_CHANNELS.trackedPlansDelete, {
+        ...scope,
+        planId: created.id,
+      });
+    }
+  });
+
   it('sends no renderer event for a direct persistence write', async () => {
     await persistence.createTrackedPlan({
       ...scope,
@@ -573,6 +673,123 @@ describe('tracked plan lifecycle (CAN-4165 golden)', () => {
     ).rejects.toThrow();
   });
 
+  it("queues an import's instruction for the chat it came from, built on the host (CAN-9225)", async () => {
+    writeFileSync(join(worktreePath, 'PLAN.md'), '# Imported plan');
+    mockOriginChats['origin-chat'] = {};
+    const imported = await invoke<{ plan: TrackedPlanData | null }>(
+      IPC_CHANNELS.trackedPlansImport,
+      {
+        ...scope,
+        filePath: 'PLAN.md',
+        repoId: WORKSPACE_ID,
+        originChatId: 'origin-chat',
+      },
+    );
+    const plan = must(imported.plan);
+    const told = (): string[] =>
+      (mockOriginChats['origin-chat']?.pendingSystemInstructions ?? []).map(
+        ({ text }) => text,
+      );
+    const listPlans = (): Promise<TrackedPlanData[]> =>
+      invoke<TrackedPlanData[]>(IPC_CHANNELS.trackedPlansList, scope);
+    const instruction = `The user imported the plan document at ${must(plan.sourceFilePath)} as a tracked plan. Reference this plan when continuing.`;
+    // Saved before the import answered, by the host: no window wrote it.
+    expect(told()).toEqual([instruction]);
+    // The plan's upsert went out as it committed, before the chat write.
+    expect(windowSends.at(-1)?.channel).toBe(IPC_CHANNELS.trackedPlansUpdated);
+    expect(mockSendsAtChatWrite.at(-1)).toBe(windowSends.length);
+
+    // A file already tracked: the host returns that plan, imports nothing new
+    // and tells the chat, from the plan's own source rather than the request.
+    const before = (await listPlans()).length;
+    const sendsBefore = windowSends.length;
+    const existing = await invoke<{ plan: TrackedPlanData | null }>(
+      IPC_CHANNELS.trackedPlansImport,
+      { ...scope, alreadyTrackedPlanId: plan.id, originChatId: 'origin-chat' },
+    );
+    expect(must(existing.plan).id).toBe(plan.id);
+    // A lookup sends no upsert, which could revive a plan deleted meanwhile.
+    expect(windowSends.length).toBe(sendsBefore);
+    expect((await listPlans()).length).toBe(before);
+    expect(told()).toEqual([instruction, instruction]);
+
+    // A chat id that isn't one is refused before anything is imported.
+    await expect(
+      invoke(IPC_CHANNELS.trackedPlansImport, {
+        ...scope,
+        filePath: 'PLAN.md',
+        repoId: WORKSPACE_ID,
+        originChatId: '../origin-chat',
+      }),
+    ).rejects.toThrow();
+    expect((await listPlans()).length).toBe(before);
+
+    // A read-only chat takes no instruction; a failed write, or a controller
+    // unpaired before it commits, still answers the committed plan.
+    mockOriginChats['read-only-chat'] = { readOnly: true };
+    const tracked = { ...scope, alreadyTrackedPlanId: plan.id };
+    const answered = async (
+      originChatId: string,
+      senderId = 1,
+    ): Promise<string | undefined> => {
+      const handler = must(handlers.get(IPC_CHANNELS.trackedPlansImport));
+      const reply = (await handler(
+        { sender: { id: senderId } },
+        { ...tracked, originChatId },
+      )) as { plan: TrackedPlanData | null };
+      return reply.plan?.id;
+    };
+    expect(await answered('read-only-chat')).toBe(plan.id);
+    expect(mockOriginChats['read-only-chat']).toEqual({ readOnly: true });
+    expect(await answered('failing-chat')).toBe(plan.id);
+    expect(await answered('origin-chat', 9)).toBe(plan.id);
+    expect(told()).toEqual([instruction, instruction]);
+    delete mockOriginChats['read-only-chat'];
+    delete mockOriginChats['origin-chat'];
+  });
+
+  it('sends an older host only the import it can serve (CAN-9225)', async () => {
+    // A host that doesn't announce planImportInstruction ignores the origin
+    // chat; with no file path it would open its file dialog.
+    writeFileSync(join(worktreePath, 'PLAN.md'), '# Older host plan');
+    mockOriginChats['origin-chat'] = {};
+    const listPlans = (): Promise<TrackedPlanData[]> =>
+      invoke<TrackedPlanData[]>(IPC_CHANNELS.trackedPlansList, scope);
+    const hostCalls: unknown[] = [];
+    const send = async (
+      request: unknown,
+    ): Promise<{ plan: TrackedPlanData | null }> => {
+      const legacy = planImportForLegacyHost(request);
+      if ('reply' in legacy) return legacy.reply;
+      hostCalls.push(legacy.forward);
+      return invoke(IPC_CHANNELS.trackedPlansImport, legacy.forward);
+    };
+    const before = (await listPlans()).length;
+    const imported = await send({
+      ...scope,
+      filePath: 'PLAN.md',
+      repoId: WORKSPACE_ID,
+      originChatId: 'origin-chat',
+    });
+    const plan = must(imported.plan);
+    expect(hostCalls).toEqual([
+      { ...scope, filePath: 'PLAN.md', repoId: WORKSPACE_ID },
+    ]);
+    // Already tracked: nothing is sent, so no dialog and no second plan.
+    expect(
+      await send({
+        ...scope,
+        alreadyTrackedPlanId: plan.id,
+        originChatId: 'origin-chat',
+      }),
+    ).toEqual({ plan: null, trackedPlanFilePath: '' });
+    expect(hostCalls).toHaveLength(1);
+    expect((await listPlans()).length).toBe(before + 1);
+    // The known limit: an older host's chat gets no instruction.
+    expect(mockOriginChats['origin-chat']).toEqual({});
+    delete mockOriginChats['origin-chat'];
+  });
+
   it('refuses writes in a shared-container recipient scope', async () => {
     const viewer = {
       projectId: SHARED_CONTAINER_VIEWER_PROJECT_ID,
@@ -585,6 +802,15 @@ describe('tracked plan lifecycle (CAN-4165 golden)', () => {
       ],
       [IPC_CHANNELS.trackedPlansUpdate, { ...viewer, planId, content: 'x' }],
       [IPC_CHANNELS.trackedPlansDelete, { ...viewer, planId }],
+      // An import's instruction for a published chat (CAN-9225).
+      [
+        IPC_CHANNELS.trackedPlansImport,
+        {
+          ...viewer,
+          alreadyTrackedPlanId: planId,
+          originChatId: 'origin-chat',
+        },
+      ],
     ] as const)
       await expect(invoke(channel, request)).rejects.toThrow(
         'Shared-container recipient workspaces are read-only',
@@ -2787,6 +3013,53 @@ describe('Remote Control access to tracked plans (CAN-4165 equivalence)', () => 
         IPC_CHANNELS.trackedPlansDelete,
       ])
         expect(allowed(kind)).not.toContain(channel);
+  });
+});
+
+describe("a remote controller's plan create (CAN-8727)", () => {
+  const create = (sender: number, request: object): Promise<unknown> =>
+    Promise.resolve(
+      handlers.get(IPC_CHANNELS.trackedPlansCreate)?.(
+        { sender: { id: sender } },
+        { ...scope, source: 'claude', content: '# Plan', ...request },
+      ),
+    );
+  const stored = (planId: string): Promise<TrackedPlanData | null> =>
+    invoke<TrackedPlanData | null>(IPC_CHANNELS.trackedPlansGet, {
+      ...scope,
+      planId,
+    });
+
+  it("refuses an id with a proposal request, so a reused id is never bound to another chat's request", async () => {
+    await expect(
+      create(7, { id: 'can-8727-forged', proposalRequestId: 'review-8727' }),
+    ).rejects.toThrow(
+      'Another computer can create a plan for a proposal only under a new id.',
+    );
+    await expect(stored('can-8727-forged')).resolves.toBeNull();
+  });
+
+  it("still creates a chat's untracked plan under its id (Explore) and a proposal's plan under a new id", async () => {
+    await create(7, { id: 'can-8727-explore' });
+    expect(
+      must(await stored('can-8727-explore')).revisions[0],
+    ).not.toHaveProperty('proposalRequestId');
+    const saved = await create(7, { proposalRequestId: 'review-8727-save' });
+    const savedId =
+      typeof saved === 'object' && saved !== null && 'id' in saved
+        ? String(saved.id)
+        : '';
+    expect(must(await stored(savedId)).revisions[0]?.proposalRequestId).toBe(
+      'review-8727-save',
+    );
+    // This computer's own create is unchanged.
+    await create(1, {
+      id: 'can-8727-local',
+      proposalRequestId: 'review-8727-local',
+    });
+    expect(
+      must(await stored('can-8727-local')).revisions[0]?.proposalRequestId,
+    ).toBe('review-8727-local');
   });
 });
 

@@ -1,3 +1,4 @@
+import { WORKFLOW_WEBHOOK_COMPUTER_CHANNELS } from '@canopy/protocol/workflow-webhooks';
 import { assertLegacyWorktreeBaseRequest } from '../worktree-base-capability';
 import {
   pairedPullRequestRefreshThrottled,
@@ -24,6 +25,7 @@ import { APP_ADVISOR_PROJECT_ID } from '@canopy/protocol/chat-targets';
 import { ChatEventInterestFilter } from '../../ipc/chat-event-interest';
 import { shouldDropObservabilityEvent } from '../../ipc/observability-event-interest';
 import { getObservabilityService } from '../../observability';
+import type { RemotePushSummary } from '@canopy/execution-engine/types/observability';
 import {
   learnControllerBotMemoryPush,
   projectControllerBotMemoryPush,
@@ -202,10 +204,25 @@ export interface HostSessionOptions {
     /** The turn status read, already admitted by the policy. */
     turnStatus(request: unknown): Promise<unknown>;
   };
+  /**
+   * The computer's workflow webhook binding authority, served on this
+   * computer to a session whose verified delegation names the
+   * `webhook-workflow` client. Without it, or for any other session, its
+   * six `workflow-webhooks:*` calls are refused.
+   */
+  hostedWorkflowWebhooks?: (
+    channel: string,
+    request: unknown,
+  ) => Promise<unknown>;
   /** This computer's version; a controller on another protocol is refused. */
   version: RemoteVersion;
   hello: () => Pick<HelloResult, 'name' | 'platform'>;
   onClose: (reason: SessionCloseReason) => void;
+  /**
+   * Bytes the relay connection still holds for its peers, recorded with each
+   * push summary (CAN-8954). Absent in tests.
+   */
+  relayQueuedBytes?: () => number | undefined;
   /** The bridge warmed after hello could not start. */
   onBridgeError?: (error: unknown) => void;
   /** The controller's App Advisor window for this computer changed. */
@@ -259,6 +276,11 @@ export interface HostSessionOptions {
     allowed(): boolean;
   };
 }
+
+/** The six workflow webhook binding calls, served only on this computer. */
+const WORKFLOW_WEBHOOK_CHANNEL_SET: ReadonlySet<string> = new Set(
+  Object.values(WORKFLOW_WEBHOOK_COMPUTER_CHANNELS),
+);
 
 /** The local form's settlement, which this session reaches for a person. */
 export interface RemoteSecretRequestPort {
@@ -365,13 +387,33 @@ export class RemoteHostSession {
   private closed = false;
   private readonly pushSummary = new RemotePushSummaryAccumulator(
     () => this.startedBridges.get('main')?.getChatInterest(),
-    (remotePushSummary) => {
+    (summary) => {
       try {
+        const { session } = this.options;
+        const relayQueuedBytes = this.options.relayQueuedBytes?.();
+        // What this session and the process hold, beside what it forwarded,
+        // so a later out-of-memory crash shows where the bytes were (CAN-8954).
+        const memory = process.memoryUsage();
+        const remotePushSummary: RemotePushSummary = {
+          ...summary,
+          transport: {
+            // A session the re-send cap closed reports what it held then.
+            ...(session.heldAtOverflow ?? {
+              state: session.state,
+              heldBytes: session.heldBytes,
+            }),
+            ...(relayQueuedBytes === undefined ? {} : { relayQueuedBytes }),
+          },
+        };
         getObservabilityService().recordAppDiagnostic({
           version: 1,
           timestamp: new Date().toISOString(),
           kind: 'remote_push_summary',
           remotePushSummary,
+          mainHeapUsedBytes: memory.heapUsed,
+          mainRssBytes: memory.rss,
+          mainExternalBytes: memory.external,
+          mainArrayBufferBytes: memory.arrayBuffers,
         });
       } catch {
         // A best-effort local diagnostic cannot hold a remote session open.
@@ -973,7 +1015,7 @@ export class RemoteHostSession {
         return this.handleHello(params);
       case REMOTE_METHODS.invoke: {
         if (!this.compatible) throw this.mismatchError();
-        const { channel, args, surface, installRefreshToken } =
+        const { channel, args, surface, installRefreshToken, expiry } =
           InvokeRequestParamsSchema.parse(params);
         if (!this.allowsSurface(surface))
           throw new RemoteChannelUnavailableError(channel);
@@ -987,6 +1029,7 @@ export class RemoteHostSession {
         const refusal = controllerInvokeRefusal(channel, args);
         if (refusal !== undefined)
           throw new RemoteControllerRefusedError(refusal);
+        this.gateInvokeExpiry(expiry);
         if (this.servesHostedChat(channel)) {
           return this.dispatchHostedChat(channel, args[0]);
         }
@@ -997,6 +1040,15 @@ export class RemoteHostSession {
               : undefined;
           if (!orchestrator) throw new RemoteChannelUnavailableError(channel);
           return orchestrator.turnStatus(args[0]);
+        }
+        if (this.servesWorkflowWebhook(channel)) {
+          const serve =
+            this.options.kind === 'hosted' &&
+            this.options.hostedProfile?.firstPartyClient === 'webhook-workflow'
+              ? this.options.hostedWorkflowWebhooks
+              : undefined;
+          if (!serve) throw new RemoteChannelUnavailableError(channel);
+          return serve(channel, args[0]);
         }
         if (await this.refusesOrchestratorRead(channel, args))
           throw new RemoteChannelUnavailableError(channel);
@@ -1258,6 +1310,23 @@ export class RemoteHostSession {
    * dispatched, so a refused call is safe to resend. A call that passes runs
    * until its expiry or the host default deadline, whichever comes first.
    */
+  /**
+   * A paired window's call expiry (CAN-9276): one already past on the
+   * session clock, or stamped on an earlier clock generation, is refused as a
+   * timeout before any handler runs, so the controller may resend it.
+   */
+  private gateInvokeExpiry(
+    expiry: { at: number; generation: number } | undefined,
+  ): void {
+    if (!expiry) return;
+    const clock = this.clock.read();
+    if (expiry.generation !== clock.generation || expiry.at <= clock.reading)
+      throw new RpcPublicError(
+        'The call expired before this computer could run it.',
+        'timeout',
+      );
+  }
+
   private gateCore(
     request: CoreCallParams,
   ): Extract<CoreCallResult, { ok: false }> | { deadlineAt?: string } {
@@ -1406,7 +1475,7 @@ export class RemoteHostSession {
       features: {
         ...HOST_FEATURES,
         ...(this.options.kind === 'browser'
-          ? { archiveScheduleImpact: true }
+          ? { archiveScheduleImpact: true, chatWorkflowRuns: true }
           : {}),
         ...(this.options.secretRequests &&
         servesSecretRequests(this.options.kind)
@@ -1500,9 +1569,19 @@ export class RemoteHostSession {
       hello.features.bots = true;
       hello.features.botsArchive = true;
     }
-    // Voice calls need a phone as the microphone and speaker, so only mobile
-    // sessions hear about them, and only while this computer serves them.
-    if (this.options.kind === 'mobile' && hello.features && voiceCallServed())
+    // An import's origin chat and already-tracked mode (CAN-9225), on the
+    // full tunnel: a one-window session has no tracked-plans:import.
+    if (this.options.kind === 'desktop' && !this.oneWindow && hello.features)
+      hello.features.planImportInstruction = true;
+    // Voice calls need the controller's device as the microphone and
+    // speaker: a phone's call (CAN-8470) or web Remote Control's voice mode
+    // (CAN-8620). Only mobile and browser sessions hear about them, and only
+    // while this computer serves them.
+    if (
+      (this.options.kind === 'mobile' || this.options.kind === 'browser') &&
+      hello.features &&
+      voiceCallServed()
+    )
       hello.features.voiceCall = true;
     this.webPreviewNegotiated = this.offersWebPreview(parsed.data);
     if (this.webPreviewNegotiated && hello.features) {
@@ -1557,6 +1636,14 @@ export class RemoteHostSession {
       channel === IPC_CHANNELS.appAdvisorSlackTurnStatus ||
       channel === IPC_CHANNELS.appAdvisorMessagingTurnStatus
     );
+  }
+
+  /**
+   * A workflow webhook binding call. This computer serves it itself, only
+   * for a `webhook-workflow` session, and it never reaches the bridge.
+   */
+  private servesWorkflowWebhook(channel: string): boolean {
+    return WORKFLOW_WEBHOOK_CHANNEL_SET.has(channel);
   }
 
   /** A hosted transcript read in the Orchestrator project. */
@@ -1736,8 +1823,13 @@ export class RemoteHostSession {
       this.dispatchHostedChat(channel, args[0]).catch(() => undefined);
       return;
     }
-    // Reads have no effect as sends; an Orchestrator one never reaches the bridge.
-    if (this.servesTurnStatus(channel) || this.namesOrchestrator(channel, args))
+    // Reads have no effect as sends; an Orchestrator one never reaches the
+    // bridge, nor does a workflow webhook call, which is invoke-only.
+    if (
+      this.servesTurnStatus(channel) ||
+      this.servesWorkflowWebhook(channel) ||
+      this.namesOrchestrator(channel, args)
+    )
       return;
     void this.bridgeFor(surface ?? 'main').then(
       (bridge) => bridge.post(channel, args),

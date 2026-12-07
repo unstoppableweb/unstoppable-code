@@ -2,10 +2,11 @@
 
 import { CompositeListRow } from '@canopy/ui-shared/components';
 import { Badge } from '@canopy/ui-shared/primitives/Badge';
-import { useState, type JSX } from 'react';
+import { useRef, useState, type FocusEvent, type JSX } from 'react';
 import type { BackgroundTaskStopRequest } from '@canopy/app-core';
 import type { BackgroundTask } from '@canopy/protocol/background-tasks';
 import { Stack, AnsiOutput, Disclosure } from '@canopy/ui-shared/components';
+import { Button } from '@canopy/ui-shared/components';
 import {
   backgroundProcessStatusBadgeTone,
   isTerminalBackgroundProcessStatus as isTerminalStatus,
@@ -67,6 +68,61 @@ function RowStop({
   );
 }
 
+/**
+ * Rows a list shows at first, and how many more each Show more reveals: a
+ * paired task's 1,000 tasks would otherwise build every row in one renderer
+ * task (CAN-8994).
+ */
+const INITIAL_ROWS = 50;
+const REVEAL_STEP = 100;
+const countFormat = new Intl.NumberFormat();
+
+/**
+ * A list's window, plus its focused row when a live re-sort moved it past
+ * the window, so focus isn't dropped and the window doesn't grow.
+ */
+function windowRows(
+  list: readonly BackgroundTask[],
+  limit: number,
+  focusedId: string | null,
+): readonly BackgroundTask[] {
+  return list.filter((task, index) => index < limit || task.id === focusedId);
+}
+
+function ShowMoreRows({
+  group,
+  remaining,
+  onReveal,
+}: {
+  readonly group: 'active' | 'stopped';
+  readonly remaining: number;
+  readonly onReveal: () => void;
+}): JSX.Element | null {
+  if (remaining <= 0) return null;
+  const moreCount = Math.min(REVEAL_STEP, remaining);
+  const noun = moreCount === 1 ? 'process' : 'processes';
+  return (
+    <div className="flex flex-col items-start">
+      <Button
+        type="button"
+        variant="ghost"
+        size="sm"
+        data-testid="activity-bg-show-more"
+        data-group={group}
+        aria-label={`Show ${countFormat.format(moreCount)} more ${group} ${noun}`}
+        onClick={onReveal}
+      >
+        <span className="flex flex-col items-start">
+          <span>Show {countFormat.format(moreCount)} more</span>
+          <span className="text-2xs fg-tertiary">
+            {countFormat.format(remaining)} not shown
+          </span>
+        </span>
+      </Button>
+    </div>
+  );
+}
+
 export function BackgroundProcessesSectionBody({
   tasks,
   stopTarget,
@@ -74,6 +130,34 @@ export function BackgroundProcessesSectionBody({
   onOpenDetail,
 }: BackgroundProcessesSectionBodyProps): JSX.Element | null {
   const [stoppedExpanded, setStoppedExpanded] = useState(false);
+  const [activeLimit, setActiveLimit] = useState(INITIAL_ROWS);
+  const [stoppedLimit, setStoppedLimit] = useState(INITIAL_ROWS);
+  // A reveal hands focus to its first new row, as Changed files does, so
+  // the last one, which removes its control, drops no keyboard user.
+  const revealedRef = useRef<{ group: string; index: number } | null>(null);
+  const focusIfRevealed =
+    (group: string, index: number) =>
+    (row: HTMLElement | null): void => {
+      const revealed = revealedRef.current;
+      if (row === null || revealed?.group !== group) return;
+      if (revealed.index !== index) return;
+      revealedRef.current = null;
+      row.focus();
+    };
+  const [focusedId, setFocusedId] = useState<string | null>(null);
+  const trackFocus = (
+    id: string,
+  ): {
+    onFocus: () => void;
+    onBlur: (event: FocusEvent<HTMLElement>) => void;
+  } => ({
+    onFocus: (): void => setFocusedId(id),
+    onBlur: (event: FocusEvent<HTMLElement>): void => {
+      const next = event.relatedTarget;
+      if (!(next instanceof Node && event.currentTarget.contains(next)))
+        setFocusedId(null);
+    },
+  });
   const sortedProcesses = [...tasks].sort(
     (left, right) => right.updatedAt - left.updatedAt,
   );
@@ -84,6 +168,8 @@ export function BackgroundProcessesSectionBody({
     isTerminalStatus(process.status),
   );
   const totalCount = activeProcesses.length + stoppedProcesses.length;
+  const activeShown = windowRows(activeProcesses, activeLimit, focusedId);
+  const stoppedShown = windowRows(stoppedProcesses, stoppedLimit, focusedId);
 
   if (totalCount === 0) {
     return null;
@@ -92,8 +178,10 @@ export function BackgroundProcessesSectionBody({
   return (
     <Stack gap="inline" data-testid="activity-bg-body">
       {/* Active processes */}
-      {activeProcesses.map((process) => (
+      {activeShown.map((process, index) => (
         <Surface
+          ref={focusIfRevealed('active', index)}
+          {...trackFocus(process.id)}
           variant="subtle"
           interactive
           padding="compact"
@@ -160,6 +248,14 @@ export function BackgroundProcessesSectionBody({
           </div>
         </Surface>
       ))}
+      <ShowMoreRows
+        group="active"
+        remaining={activeProcesses.length - activeShown.length}
+        onReveal={(): void => {
+          revealedRef.current = { group: 'active', index: activeLimit };
+          setActiveLimit((limit) => limit + REVEAL_STEP);
+        }}
+      />
 
       {/* Stopped processes (collapsible) */}
       {stoppedProcesses.length > 0 && (
@@ -172,8 +268,10 @@ export function BackgroundProcessesSectionBody({
             toggleTestId="activity-bg-stopped-toggle"
           >
             <div className="flex flex-col gap-1.5">
-              {stoppedProcesses.map((process) => (
+              {stoppedShown.map((process, index) => (
                 <Surface
+                  ref={focusIfRevealed('stopped', index)}
+                  {...trackFocus(process.id)}
                   variant="subtle"
                   interactive
                   className="cursor-pointer overflow-hidden"
@@ -209,6 +307,17 @@ export function BackgroundProcessesSectionBody({
                   </div>
                 </Surface>
               ))}
+              <ShowMoreRows
+                group="stopped"
+                remaining={stoppedProcesses.length - stoppedShown.length}
+                onReveal={(): void => {
+                  revealedRef.current = {
+                    group: 'stopped',
+                    index: stoppedLimit,
+                  };
+                  setStoppedLimit((limit) => limit + REVEAL_STEP);
+                }}
+              />
             </div>
           </Disclosure>
         </div>

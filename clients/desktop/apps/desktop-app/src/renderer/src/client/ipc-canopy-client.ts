@@ -35,7 +35,6 @@ import type {
   CreditsHandoffClient,
   MarketplaceSourcesClient,
   RecommendedConnectorsClient,
-  VoiceFeaturesClient,
 } from '@canopy/app-core/client';
 import type { AccountOrganizationSettingsClient } from '@canopy/app-core/settings';
 import type {
@@ -85,7 +84,10 @@ import {
 } from '@/lib/web-core-served-operations';
 import { recordTerminalOutputApplied } from '@/lib/renderer-diagnostics/recorder';
 import { useFeatureFlagsStore } from '@/stores/featureFlagsStore';
-import { createDesktopVoiceFeatures } from '@/lib/voice/desktop-voice-features';
+import {
+  createDesktopVoiceFeatures,
+  createDesktopVoiceModeClient,
+} from '@/lib/voice/desktop-voice-features';
 import { CLIENT_FEATURE_FLAGS } from '@canopy/protocol/feature-flags';
 import { useStandaloneChatStore } from '@/stores/standaloneChatStore';
 import { useWorkspaceContextStore } from '@/stores/workspaceContextStore';
@@ -276,8 +278,10 @@ function createNormalDesktopCapabilities(
     fileSystemAccess: 'read-write',
     voice: isVoiceDictationPlatform(platform),
     // Read aloud, voice mode and the Voice tab (CAN-8467, CAN-8468);
-    // `client.voiceFeatures` follows the voice flag while the app runs.
+    // `client.voiceFeatures` and `client.voiceMode` follow the voice flag
+    // while the app runs.
     voiceFeatures: true,
+    voiceMode: true,
     settingsScope: 'full',
     pipelines: 'execute',
     routing: 'in-memory',
@@ -941,12 +945,7 @@ export function createDesktopCanopyClient(
     typeof window !== 'undefined' &&
     window.api?.voice?.readAloud !== undefined &&
     window.api.voiceCall !== undefined
-      ? {
-          voiceFeatures: createDesktopVoiceFeaturesClient(
-            window.api.voiceCall,
-            resolveDesktopPlatform(),
-          ),
-        }
+      ? desktopVoiceClients(window.api.voiceCall, resolveDesktopPlatform())
       : {}),
     // Registry reads (BOTS-10, BOTS-08). Writes stay refused until the
     // placement operations land.
@@ -1009,6 +1008,7 @@ export function createDesktopCanopyClient(
     CanopyClient,
     | 'workflowsPanel'
     | 'voiceFeatures'
+    | 'voiceMode'
     | 'bots'
     | 'creditsHandoff'
     | 'orchestratorSettingsDraft'
@@ -1061,28 +1061,35 @@ function pairedScopeCapabilities(
 
 /**
  * Read aloud, voice mode and the voices over `window.api.voice` and
- * `window.api.voiceCall`, gated by the voice flag.
+ * `window.api.voiceCall`, gated by the voice flag. Voice mode is also
+ * `client.voiceMode`, the composers' view of the same session.
  */
-function createDesktopVoiceFeaturesClient(
+function desktopVoiceClients(
   voiceCall: VoiceCallApi,
   platform: NodeJS.Platform,
-): VoiceFeaturesClient {
+): Pick<CanopyClient, 'voiceFeatures' | 'voiceMode'> {
   const enabled = (): boolean =>
     useFeatureFlagsStore
       .getState()
       .isEnabled(CLIENT_FEATURE_FLAGS.canopyVoiceFeatures.key);
-  return createDesktopVoiceFeatures({
+  const voiceFeatures = createDesktopVoiceFeatures({
     api: window.api.voice,
     voiceCall,
-    // Linux's recognition model serves its dictation helper, which voice
-    // mode's speech engine can't read yet.
-    voiceModeAvailable: platform !== 'linux',
     enabled,
     subscribeEnabled: (listener) => useFeatureFlagsStore.subscribe(listener),
     loadPreferences: () => window.api.loadPreferences(),
     savePreferences: (patch) => window.api.savePreferences(patch),
     newSessionId: () => crypto.randomUUID(),
   });
+  return {
+    voiceFeatures,
+    // Linux's recognition model serves its dictation helper, which voice
+    // mode's speech engine can't read yet.
+    voiceMode: createDesktopVoiceModeClient(
+      voiceFeatures,
+      platform !== 'linux',
+    ),
+  };
 }
 
 /** Singleton desktop client injected into the renderer `CanopyClientProvider`. */

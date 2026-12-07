@@ -1,4 +1,3 @@
-import { BRAND } from '@canopy/brand/current';
 import type {
   HookCallbackMatcher,
   HookEvent,
@@ -70,8 +69,6 @@ export function buildRtkClaudeHooks(
               hookSpecificOutput: {
                 hookEventName: 'PreToolUse',
                 updatedInput,
-                permissionDecision: 'allow',
-                permissionDecisionReason: `Command rewritten by ${BRAND.displayName} RTK integration`,
               },
             };
           },

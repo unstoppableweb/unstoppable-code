@@ -64,11 +64,13 @@ export const HOST_FEATURES: NonNullable<HelloResult['features']> = {
 };
 
 /**
- * Tunneled channels only a phone may use: a voice call needs the phone as
- * microphone and speaker. Desktop controllers, which otherwise keep every
- * `tunnel` channel, are refused them; no other list names them.
+ * Tunneled channels a desktop controller may not use: a voice call needs
+ * the controller's device as microphone and speaker, so only phones and
+ * browsers place calls (CAN-8620), through their own lists. Desktop
+ * controllers, which otherwise keep every `tunnel` channel, are refused
+ * them; hosted controllers never list them.
  */
-const MOBILE_ONLY_CHANNELS: ReadonlySet<string> = new Set([
+const CALL_CLIENT_CHANNELS: ReadonlySet<string> = new Set([
   VOICE_CALL_SIGNAL_CHANNEL,
   VOICE_CALL_EVENT_CHANNEL,
 ]);
@@ -91,7 +93,7 @@ export function controllerMayUseChannel(
   disposition: (channel: string) => RemoteChannelDisposition,
 ): boolean {
   if (disposition(channel) !== 'tunnel') return false;
-  if (kind === 'desktop') return !MOBILE_ONLY_CHANNELS.has(channel);
+  if (kind === 'desktop') return !CALL_CLIENT_CHANNELS.has(channel);
   return RESTRICTED_CHANNELS[kind].has(channel);
 }
 
@@ -136,6 +138,8 @@ const ARGUMENT_CHECKED_INVOKES: ReadonlySet<string> = new Set([
   ...REMOTE_MEMBER_CHANNELS.harnessSetup.invoke,
   REMOTE_IPC_CHANNELS.installedItemsListStatus,
   REMOTE_IPC_CHANNELS.automationsListArchiveImpact,
+  REMOTE_IPC_CHANNELS.activityReadChatWorkflowRun,
+  REMOTE_IPC_CHANNELS.chatCommand,
 ]);
 
 /**
@@ -306,6 +310,7 @@ const FIRST_PARTY_CLIENT_NAMES: Readonly<
   telegram: 'Telegram',
   discord: 'Discord',
   webhook: 'Webhook',
+  'webhook-workflow': 'Workflow webhook',
 };
 
 /** Domain label for the hosted agent attribution's connection identifier. */

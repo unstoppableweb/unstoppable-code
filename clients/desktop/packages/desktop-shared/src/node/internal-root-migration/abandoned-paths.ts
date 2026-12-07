@@ -176,7 +176,10 @@ export async function assertAbandonedCheckouts(
         error.code === 128 &&
         'stderr' in error &&
         typeof error.stderr === 'string' &&
-        /^fatal: (?:not a git repository|invalid gitfile format)/m.test(
+        // git 2.56 reports a `.git` file that points nowhere as "gitfile does
+        // not point to a valid repository"; earlier versions say "not a git
+        // repository".
+        /^fatal: (?:not a git repository|invalid gitfile format|gitfile does not point to a valid repository)/m.test(
           error.stderr,
         )
       )
