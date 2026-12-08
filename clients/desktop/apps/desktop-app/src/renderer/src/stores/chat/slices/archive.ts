@@ -3,12 +3,31 @@ import { type ChatTab, type WorktreeChatState } from '../types';
 import { fromPersistedTab, relabelFileTabs } from '../persisted-tabs';
 import { buildHandoffConversationText } from '../messages';
 import { type Descendant } from 'slate';
-import { type PersistedChatTab } from '@canopy/desktop-shared/types';
+import {
+  PIPELINE_EDITOR_PROJECT_ID,
+  type PersistedChatTab,
+} from '@canopy/desktop-shared/types';
 import type { StateCreator } from 'zustand';
 import type { ChatState, ChatArchiveSlice } from '../state';
 import { chatBackendFor } from '../backend';
 import { CHAT_AUTO_ARCHIVE_FAILED_TITLE } from '../revisioned-copy';
 import { HandoffModelUnavailableError } from '@/lib/handoff-model-repair';
+import {
+  isChatScopeCommandBlocked,
+  trackWorkflowRestoreSelection,
+  waitForChatScopeLive,
+} from './revisioned';
+
+function reconcileWorkflowArchiveAction(
+  state: ChatState,
+  projectId: string,
+  worktreeId: string,
+): void {
+  if (isChatScopeCommandBlocked(state, projectId, worktreeId)) {
+    // Recovery may have missed the commit or read an older snapshot.
+    state.recoverChatScopeAfterReconnect(projectId, worktreeId);
+  }
+}
 
 export const createArchiveSlice: StateCreator<
   ChatState,
@@ -19,6 +38,9 @@ export const createArchiveSlice: StateCreator<
   archivedChats: {},
 
   loadArchivedChats: async (projectId, worktreeId): Promise<void> => {
+    // Workflow archives arrive with the revisioned snapshot and deltas.
+    if (projectId === PIPELINE_EDITOR_PROJECT_ID) return;
+
     // Best-effort: the archive transport may not be wired in every host (tests,
     // or before the backend handlers ship). A missing method or a rejected call
     // simply leaves the current list untouched, so the icon stays hidden.
@@ -42,8 +64,33 @@ export const createArchiveSlice: StateCreator<
 
   restoreArchivedChat: async (projectId, worktreeId, chatId): Promise<void> => {
     const key = `${projectId}/${worktreeId}`;
-    // Main owns the archive/live-state transaction. Hydrate the returned
-    // canonical tab only after that transaction has durably committed.
+    const workflow = projectId === PIPELINE_EDITOR_PROJECT_ID;
+    if (workflow && isChatScopeCommandBlocked(get(), projectId, worktreeId)) {
+      return;
+    }
+    if (workflow) {
+      const settleSelection = trackWorkflowRestoreSelection(
+        projectId,
+        worktreeId,
+        chatId,
+      );
+      try {
+        await chatBackendFor({ projectId }).chat.restoreArchive({
+          projectId,
+          worktreeId,
+          chatId,
+        });
+      } catch (error: unknown) {
+        settleSelection(false);
+        throw error;
+      }
+      if (isChatScopeCommandBlocked(get(), projectId, worktreeId)) {
+        reconcileWorkflowArchiveAction(get(), projectId, worktreeId);
+        await waitForChatScopeLive(projectId, worktreeId);
+      }
+      settleSelection(true);
+      return;
+    }
     const { tab: persisted } = await chatBackendFor({
       projectId,
     }).chat.restoreArchive({
@@ -282,6 +329,10 @@ ${trimmedSummary}
         worktreeId,
         chatId,
       });
+      if (projectId === PIPELINE_EDITOR_PROJECT_ID) {
+        reconcileWorkflowArchiveAction(get(), projectId, worktreeId);
+        return;
+      }
       set((state) => ({
         archivedChats: { ...state.archivedChats, [key]: summaries },
       }));
@@ -306,6 +357,10 @@ ${trimmedSummary}
         projectId,
         worktreeId,
       });
+      if (projectId === PIPELINE_EDITOR_PROJECT_ID) {
+        reconcileWorkflowArchiveAction(get(), projectId, worktreeId);
+        return;
+      }
       set((state) => ({
         archivedChats: { ...state.archivedChats, [key]: summaries },
       }));

@@ -93,6 +93,12 @@ export interface WorkspaceContextService {
   /** Resolves once every queued switch and account transition has settled. */
   whenIdle(): Promise<void>;
   /**
+   * Runs `run` serialized against workspace context switches, account
+   * changes, and rollout updates so callers can check selection and publish
+   * state without a selection change landing mid-write.
+   */
+  withSelectionLock<T>(run: () => Promise<T>): Promise<T>;
+  /**
    * Monotonic counter bumped on EVERY account event, including a sign-out and
    * sign-in that lands back on the same account id. A long operation captures
    * it once and re-checks before each side effect; the account id alone cannot
@@ -535,6 +541,9 @@ export function createWorkspaceContextService(): WorkspaceContextService {
     },
     whenIdle(): Promise<void> {
       return chain.then(() => undefined);
+    },
+    withSelectionLock<T>(run: () => Promise<T>): Promise<T> {
+      return enqueue(run);
     },
     accountEpoch(): number {
       return accountGeneration;

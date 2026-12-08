@@ -33,6 +33,9 @@ import { mkdir, writeFile } from 'node:fs/promises';
 import { EventEmitter } from 'node:events';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { symlink } from 'node:fs/promises';
+import * as filePreview from '../../ipc/file-preview';
+import * as codexRuntimeService from '../../codex/runtime-service';
 import { ChatStorageV2 } from '../../lib/chat-storage-v2';
 import * as senderContext from '../../agent-messaging/sender-context';
 import { readErrorClassification } from '@canopy/protocol/app-errors/classification';
@@ -85,6 +88,8 @@ import type * as Crypto from 'node:crypto';
 import type * as TerminalRuntime from '@canopy/core-runtime/node/terminal';
 import { isBotProjectId } from '@canopy/protocol/chat-targets';
 import type { IpcMainInvokeEvent } from 'electron';
+import * as chatTabsReader from '../../lib/chat-tabs-reader';
+import * as viewRedaction from '../../agent-secrets/view-redaction';
 
 type RegisteredIpcHandler = (
   event: IpcMainInvokeEvent,
@@ -9263,5 +9268,382 @@ describe("another computer's worktree branch (CAN-8896)", () => {
       spy.mockRestore();
       commitGuardBySender.delete(remoteSender.sender.id);
     }
+  });
+});
+
+describe("another computer's read of an archived chat's tool output (CAN-9186)", () => {
+  const sha = 'a'.repeat(64);
+  const request = (chatId: string): Record<string, unknown> => ({
+    projectId: 'shop',
+    worktreeId: 'release',
+    chatId,
+    messageId: 'message-1',
+    toolUseId: 'tool-1',
+    requestId: `read-${chatId}`,
+    reference: {
+      version: 1,
+      artifactId: `sha256-v1-${sha}`,
+      byteLength: 100_000,
+      sha256: sha,
+      encoding: 'utf-8',
+      mediaType: 'text/plain',
+    },
+    offset: 0,
+    limit: 4096,
+  });
+  const page = { text: 'page', byteLength: 100_000, nextOffset: 4 };
+  const query = jest.fn(() => Promise.resolve({ legacyResult: page }));
+  let unregister: () => void;
+  function read(senderId: number, chatId: string): Promise<unknown> {
+    const handler = registeredHandlers.get(IPC_CHANNELS.chatReadToolOutput);
+    if (!handler) throw new Error('chat:read-tool-output is not registered');
+    return Promise.resolve(
+      handler(
+        { sender: { id: senderId } } as unknown as IpcMainInvokeEvent,
+        request(chatId),
+      ),
+    );
+  }
+
+  beforeEach(() => {
+    registeredHandlers.clear();
+    oneWindowSenders.clear();
+    query.mockClear();
+    unregister = registerChatStateHandlers(
+      {} as unknown as Parameters<typeof registerChatStateHandlers>[0],
+      () => [],
+      {
+        dispatcher: {
+          queryChatToolOutputForLegacyIpc: query,
+          closeChatEventsForLegacyIpc: () => undefined,
+        } as unknown as Parameters<
+          typeof registerChatStateHandlers
+        >[2]['dispatcher'],
+        resolveCaller: () => CALLER,
+      },
+    );
+    // chat-1 is live; chat-2 has been archived.
+    jest.spyOn(chatTabsReader, 'readChatTabsFile').mockResolvedValue({
+      version: 1,
+      tabs: [{ id: 'chat-1', title: 'chat-1', createdAt: '', messages: [] }],
+      activeTabId: 'chat-1',
+    } as unknown as ChatTabsFile);
+  });
+
+  afterEach(() => {
+    unregister();
+    jest.restoreAllMocks();
+    oneWindowSenders.clear();
+  });
+
+  it('serves a paired window a live chat, refuses it an archived one, and keeps archived reads local', async () => {
+    oneWindowSenders.add(2);
+    await expect(read(2, 'chat-1')).resolves.toEqual(page);
+    query.mockClear();
+    await expect(read(2, 'chat-2')).rejects.toThrow(
+      'Tool output is unavailable',
+    );
+    expect(query).not.toHaveBeenCalled();
+    // This computer's own window still reads an archived chat's output.
+    await expect(read(1, 'chat-2')).resolves.toEqual(page);
+  });
+
+  it('refuses a paired window a page whose chat was archived during the read', async () => {
+    oneWindowSenders.add(2);
+    // The chat is live when the read starts and archived before it ends.
+    query.mockImplementationOnce(() => {
+      jest.spyOn(chatTabsReader, 'readChatTabsFile').mockResolvedValue({
+        version: 1,
+        tabs: [],
+        activeTabId: null,
+      } as unknown as ChatTabsFile);
+      return Promise.resolve({ legacyResult: page });
+    });
+    await expect(read(2, 'chat-1')).rejects.toThrow(
+      'Tool output is unavailable',
+    );
+    expect(query).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("another computer's read of a chat's saved image (CAN-9186)", () => {
+  // Real files: one image inside the generated-image root, one outside it,
+  // a link inside pointing out, and one over 5 MiB.
+  let home: string;
+  let outside: string;
+  const png = Buffer.from(
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==',
+    'base64',
+  );
+  const scope = { projectId: 'shop', worktreeId: 'release' };
+  let blocks: Record<string, unknown>[];
+  let liveChats: string[];
+  // The stored chat, read through the real runtime and its portable blocks
+  // projection, which drops each image's path: only chat-1's messages exist.
+  const messages = ['message-1', 'codex-item_1'];
+  const port = {
+    getTranscriptBlocks: jest.fn(
+      (request: {
+        chatId: string;
+        messageId: string;
+        firstBlockOrdinal?: number;
+      }) => {
+        if (
+          request.chatId !== 'chat-1' ||
+          !messages.includes(request.messageId)
+        )
+          return Promise.reject(new Error('Message not found'));
+        const first = request.firstBlockOrdinal ?? 0;
+        return Promise.resolve({
+          messageId: request.messageId,
+          firstBlockOrdinal: first,
+          blocks: blocks.slice(first, first + 1),
+          blockCount: blocks.length,
+          transcriptRevision: 1,
+        });
+      },
+    ),
+  };
+  function read(
+    chatId: string,
+    blockOrdinal: number,
+    messageId = 'message-1',
+  ): Promise<unknown> {
+    const handler = registeredHandlers.get(IPC_CHANNELS.chatReadImageBlock);
+    if (!handler) throw new Error('chat:read-image-block is not registered');
+    return Promise.resolve(
+      handler({ sender: { id: 1 } } as unknown as IpcMainInvokeEvent, {
+        ...scope,
+        chatId,
+        messageId,
+        blockOrdinal,
+      }),
+    );
+  }
+
+  beforeEach(async () => {
+    const base = mkdtempSync(join(tmpdir(), 'can9186-images-'));
+    home = join(base, 'codex');
+    outside = join(base, 'outside');
+    const root = join(home, 'generated_images');
+    await mkdir(root, { recursive: true });
+    await mkdir(outside, { recursive: true });
+    await writeFile(join(root, 'inside.png'), png);
+    await writeFile(join(outside, 'outside.png'), png);
+    await symlink(join(outside, 'outside.png'), join(root, 'link.png'));
+    // A link inside the root to a file there that isn't an image.
+    await writeFile(join(root, 'notes.txt'), 'not an image');
+    await symlink(join(root, 'notes.txt'), join(root, 'notes.png'));
+    await writeFile(join(root, 'big.png'), Buffer.alloc(5 * 1024 * 1024 + 1));
+    blocks = [
+      { type: 'image', path: join(root, 'inside.png'), alt: 'inside' },
+      { type: 'text', text: 'not an image' },
+      { type: 'image', path: join(outside, 'outside.png'), alt: 'outside' },
+      { type: 'image', path: join(root, 'link.png'), alt: 'link' },
+      { type: 'image', path: join(root, 'big.png'), alt: 'big' },
+      { type: 'image', path: join(root, 'notes.png'), alt: 'notes' },
+    ];
+    liveChats = ['chat-1'];
+    jest.spyOn(codexRuntimeService, 'getCodexRuntimeService').mockReturnValue({
+      getCanonicalState: () => Promise.resolve({ codexHome: home }),
+    } as unknown as ReturnType<
+      typeof codexRuntimeService.getCodexRuntimeService
+    >);
+    jest.spyOn(chatTabsReader, 'readChatTabsFile').mockImplementation(() =>
+      Promise.resolve({
+        version: 1,
+        tabs: liveChats.map((id) => ({
+          id,
+          title: id,
+          createdAt: '',
+          messages: [],
+        })),
+        activeTabId: liveChats[0] ?? null,
+      } as unknown as ChatTabsFile),
+    );
+    const chatPort = port as unknown as ChatStateService;
+    setChatStateCommandPort(chatPort);
+    filePreview.registerFilePreviewHandlers(
+      createDesktopRuntime({
+        chatCommandPort: chatPort,
+        getChatStatePort: () => chatPort,
+      }),
+      () => CALLER,
+    );
+  });
+  afterEach(() => {
+    jest.restoreAllMocks();
+  });
+
+  it("answers the image a live chat's block names, as a data URL", async () => {
+    const reply = await read('chat-1', 0);
+    expect(reply).toEqual({
+      dataUrl: `data:image/png;base64,${png.toString('base64')}`,
+    });
+    // The path is used here only: no part of it crosses to the paired window.
+    expect(reply).not.toHaveProperty('path');
+    expect(JSON.stringify(reply)).not.toContain(home);
+    expect(JSON.stringify(reply)).not.toContain('inside.png');
+  });
+
+  it("reads a Codex message's image, whose anchor has an underscore", async () => {
+    await expect(read('chat-1', 0, 'codex-item_1')).resolves.toEqual({
+      dataUrl: `data:image/png;base64,${png.toString('base64')}`,
+    });
+  });
+
+  it("answers null for another live chat's block", async () => {
+    liveChats = ['chat-1', 'chat-2'];
+    await expect(read('chat-2', 0)).resolves.toBeNull();
+  });
+
+  it('answers null for a block that is not an image, a path outside the root and a link that points out', async () => {
+    await expect(read('chat-1', 1)).resolves.toBeNull();
+    await expect(read('chat-1', 2)).resolves.toBeNull();
+    await expect(read('chat-1', 3)).resolves.toBeNull();
+  });
+
+  it('answers null for an archived chat, never its history', async () => {
+    liveChats = [];
+    await expect(read('chat-1', 0)).resolves.toBeNull();
+  });
+
+  it('answers null for a chat archived while its image is read', async () => {
+    port.getTranscriptBlocks.mockImplementationOnce((request) => {
+      liveChats = [];
+      return Promise.resolve({
+        messageId: request.messageId,
+        firstBlockOrdinal: 0,
+        blocks: blocks.slice(0, 1),
+        blockCount: blocks.length,
+        transcriptRevision: 1,
+      });
+    });
+    await expect(read('chat-1', 0)).resolves.toBeNull();
+  });
+
+  it('answers null for an image holding a recorded secret, as the local view refuses it', async () => {
+    const screen = jest
+      .spyOn(viewRedaction, 'secretSafeView')
+      .mockRejectedValue(new viewRedaction.SecretViewHiddenError());
+    await expect(read('chat-1', 0)).resolves.toBeNull();
+    expect(screen).toHaveBeenCalledWith(
+      expect.objectContaining({ kind: 'bytes' }),
+    );
+  });
+
+  it('answers null for a link in the root to a file there that is not an image', async () => {
+    await expect(read('chat-1', 5)).resolves.toBeNull();
+  });
+
+  it('answers null for an image over 5 MiB, never a truncated data URL', async () => {
+    await expect(read('chat-1', 4)).resolves.toBeNull();
+  });
+});
+
+describe("another computer's read of an archived chat's visual (CAN-9383)", () => {
+  const sha = 'b'.repeat(64);
+  const request = (chatId: string): Record<string, unknown> => ({
+    projectId: 'shop',
+    worktreeId: 'release',
+    chatId,
+    messageId: 'message-1',
+    toolUseId: 'tool-1',
+    reference: {
+      version: 1,
+      visualId: 'vis_0f8a3c1e-5b2d-4e6f-9a7b-1c2d3e4f5a6b',
+      artifactId: `sha256-v1-${sha}`,
+      byteLength: 4096,
+      sha256: sha,
+      mediaType: 'text/html',
+      title: 'Latency by region',
+      maxHeight: 480,
+    },
+    offset: 0,
+    limit: 4096,
+  });
+  const range = {
+    data: 'PGgxPg==',
+    offset: 0,
+    length: 4,
+    byteLength: 4096,
+    sha256: sha,
+  };
+  const query = jest.fn(() => Promise.resolve(range));
+  let unregister: () => void;
+  function read(senderId: number, chatId: string): Promise<unknown> {
+    const handler = registeredHandlers.get(IPC_CHANNELS.chatReadVisual);
+    if (!handler) throw new Error('chat:read-visual is not registered');
+    return Promise.resolve(
+      handler(
+        { sender: { id: senderId } } as unknown as IpcMainInvokeEvent,
+        request(chatId),
+      ),
+    );
+  }
+
+  beforeEach(() => {
+    registeredHandlers.clear();
+    oneWindowSenders.clear();
+    query.mockClear();
+    unregister = registerChatStateHandlers(
+      {} as unknown as Parameters<typeof registerChatStateHandlers>[0],
+      () => [],
+      {
+        dispatcher: {
+          query,
+          closeChatEventsForLegacyIpc: () => undefined,
+        } as unknown as Parameters<
+          typeof registerChatStateHandlers
+        >[2]['dispatcher'],
+        resolveCaller: () => CALLER,
+      },
+    );
+    // chat-1 is live; chat-2 has been archived.
+    jest.spyOn(chatTabsReader, 'readChatTabsFile').mockResolvedValue({
+      version: 1,
+      tabs: [{ id: 'chat-1', title: 'chat-1', createdAt: '', messages: [] }],
+      activeTabId: 'chat-1',
+    } as unknown as ChatTabsFile);
+  });
+
+  afterEach(() => {
+    unregister();
+    jest.restoreAllMocks();
+    oneWindowSenders.clear();
+  });
+
+  it('serves a paired window a live chat, refuses it an archived one, and keeps archived reads local', async () => {
+    oneWindowSenders.add(2);
+    await expect(read(2, 'chat-1')).resolves.toEqual(range);
+    expect(query).toHaveBeenCalledWith(
+      'core.chat.visual.read',
+      expect.objectContaining({
+        scope: { workspaceId: 'shop', worktreeId: 'release', chatId: 'chat-1' },
+        messageId: 'message-1',
+        toolUseId: 'tool-1',
+      }),
+      expect.anything(),
+    );
+    query.mockClear();
+    await expect(read(2, 'chat-2')).rejects.toThrow();
+    expect(query).not.toHaveBeenCalled();
+    // This computer's own window still reads an archived chat's visual.
+    await expect(read(1, 'chat-2')).resolves.toEqual(range);
+  });
+
+  it('refuses a paired window a range whose chat was archived during the read', async () => {
+    oneWindowSenders.add(2);
+    // The chat is live when the read starts and archived before it ends.
+    query.mockImplementationOnce(() => {
+      jest.spyOn(chatTabsReader, 'readChatTabsFile').mockResolvedValue({
+        version: 1,
+        tabs: [],
+        activeTabId: null,
+      } as unknown as ChatTabsFile);
+      return Promise.resolve(range);
+    });
+    await expect(read(2, 'chat-1')).rejects.toThrow();
+    expect(query).toHaveBeenCalledTimes(1);
   });
 });

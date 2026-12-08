@@ -62,3 +62,15 @@ export {
   backupPreferences,
   restorePreferencesBackup,
 } from './preferences-backup';
+export {
+  PRE_FORMAT_V2_COPY,
+  backUpBeforeFormatV2,
+  isPreFormatV2CopyPath,
+  type PreFormatV2BackupOptions,
+  type PreFormatV2BackupOutcome,
+} from './pre-format-backup';
+export {
+  createDowngradeResetRestore,
+  type DowngradeResetRestore,
+  type DowngradeResetRestoreOptions,
+} from './reset-restore';

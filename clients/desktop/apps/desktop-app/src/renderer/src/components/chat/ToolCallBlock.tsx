@@ -7,6 +7,7 @@ import {
   type ToolOutputIdentity,
   type ChatVisualOwner,
 } from '@canopy/ui-app';
+import { useServedFullOutputRef } from './use-served-full-output-ref';
 import { SHOW_VISUAL_TOOL_ALIASES } from '@/lib/canopy-tool-aliases';
 import {
   agentSecretToolRowLabel,
@@ -107,6 +108,7 @@ export const ToolCallBlock = memo(function ToolCallBlock({
   status?: ToolCallStatus;
 }): JSX.Element {
   const forceExpanded = useContext(TranscriptSearchRevealContext);
+  const fullOutputRef = useServedFullOutputRef(result?.fullOutputRef);
   const botsEnabled = useLabsExperimentEnabled(BOTS_EXPERIMENT_ID);
   // Work a Bot started (a Task, chat, worktree or workflow run) shows as an
   // inline work card in place of the tool row.
@@ -201,15 +203,15 @@ export const ToolCallBlock = memo(function ToolCallBlock({
 
   const outputIdentity: ToolOutputIdentity | undefined =
     result?.outputIdentity ??
-    (result?.fullOutputRef && result.messageId && result.toolUseId
+    (fullOutputRef && result?.messageId && result.toolUseId
       ? {
           kind: 'reference',
-          reference: result.fullOutputRef,
+          reference: fullOutputRef,
           messageId: result.messageId,
           toolUseId: result.toolUseId,
         }
       : undefined);
-  if (result && (result.fullOutputRef || outputIdentity)) {
+  if (result && (fullOutputRef || outputIdentity)) {
     return (
       <>
         <ToolCallCard

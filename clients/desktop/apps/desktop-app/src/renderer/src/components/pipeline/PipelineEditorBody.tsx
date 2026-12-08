@@ -109,6 +109,7 @@ const ROUTER_LOCK =
 import { PipelineFlowDiagram } from '@/components/pipeline/flow/PipelineFlowDiagram';
 import type { PipelineEditorSession } from './usePipelineEditorSession';
 import { useDesignerEdits } from './useDesignerEdits';
+import type { PipelineDraftReconciliation } from '@canopy/execution-engine/types/pipeline';
 import type { Selection } from '../../hooks/usePipelineEditor';
 import { workflowJobStructure } from '@canopy/pipeline-interop/workflow-designer-job-edits';
 import {
@@ -155,6 +156,21 @@ function clampSettingsWidth(w: number): number {
  */
 const EDITOR_NOTICE_PLACEMENT = 'shrink-0';
 
+function workflowReconciliationCopy(
+  reason: PipelineDraftReconciliation['reason'],
+): string {
+  switch (reason) {
+    case 'import_unreconciled':
+      return 'This draft was already imported as a saved workflow. Reload the saved workflow before saving more changes.';
+    case 'receipt_mismatch':
+      return 'This draft was already saved, and the saved workflow changed on disk. Reload the saved workflow before saving more changes.';
+    case 'revision_conflict':
+      return 'This draft was already saved at a newer revision. Reload the saved workflow before saving more changes.';
+    case 'registry_unavailable':
+      return 'You can view this workflow while its recovery data is unavailable. Check again to resume saving.';
+  }
+}
+
 /** One notice per validation severity, listing every issue at `path: message`. */
 function ValidationIssuesNotice({
   intent,
@@ -184,7 +200,58 @@ function ValidationIssuesNotice({
   );
 }
 
+export function PipelineReconciliationNotices({
+  session,
+}: {
+  readonly session: PipelineEditorSession;
+}): JSX.Element {
+  const unavailable =
+    session.reconciliationRequired?.reason === 'registry_unavailable';
+  const reconciliationNotice = session.reconciliationRequired !== null && (
+    <Notice
+      intent="attention"
+      title={
+        unavailable ? 'Saving unavailable' : 'Reload required before saving'
+      }
+      className={EDITOR_NOTICE_PLACEMENT}
+      data-testid="pipeline-editor-reconciliation-notice"
+      actions={
+        <NoticeButton
+          variant="primary"
+          disabled={session.reconciling}
+          aria-busy={session.reconciling}
+          data-testid="pipeline-editor-reconciliation-reload"
+          onClick={(): void => {
+            void session.reloadReconciled();
+          }}
+        >
+          {unavailable ? 'Check again' : 'Reload saved workflow'}
+        </NoticeButton>
+      }
+    >
+      {workflowReconciliationCopy(session.reconciliationRequired.reason)}
+    </Notice>
+  );
+  const reconciliationErrorNotice = session.reconciliationError !== null && (
+    <Notice
+      errorSource="pipeline-editor-reconciliation-error"
+      intent="destructive"
+      className={EDITOR_NOTICE_PLACEMENT}
+      data-testid="pipeline-editor-reconciliation-error"
+    >
+      {session.reconciliationError}
+    </Notice>
+  );
+  return (
+    <>
+      {reconciliationNotice}
+      {reconciliationErrorNotice}
+    </>
+  );
+}
+
 export interface PipelineEditorNoticesProps {
+  readonly showReconciliation?: boolean;
   readonly session: PipelineEditorSession;
   /** Editor region whose separation from the notices this group owns. */
   readonly children: ReactNode;
@@ -219,6 +286,7 @@ export function PipelineEditorNotices({
   session,
   children,
   showDuplicateAction = true,
+  showReconciliation = true,
   sharedUserCount = 0,
   offerSharedDuplicate = false,
   pageDirty = session.isDirty,
@@ -285,6 +353,9 @@ export function PipelineEditorNotices({
 
   return (
     <div className="flex min-h-0 flex-1 flex-col gap-2">
+      {showReconciliation && (
+        <PipelineReconciliationNotices session={session} />
+      )}
       {errorNotice}
       {duplicateErrorNotice}
       <SharedPipelineNotice
@@ -375,6 +446,8 @@ export interface DesignerTriggerHost {
   readonly onQueueScheduleAfterSave?: (
     kind: 'schedule' | 'once' | null,
   ) => void;
+  /** The host saved the definition and still owns the queued navigation. */
+  readonly isQueuedScheduleAwaitingNavigation?: () => boolean;
   readonly addBlockedReason?: string;
   /** Worktree hooks start the pipeline, which needs Run to stay on. */
   readonly startedByHooks: boolean;
@@ -1450,7 +1523,7 @@ export function PipelineEditorBody({
             value={session.rawYamlText}
             onChange={session.setRawYamlText}
             error={session.rawYamlError}
-            readonly={editor.readonly}
+            readonly={editor.readonly || editor.reloading}
           />
         ) : (
           <>

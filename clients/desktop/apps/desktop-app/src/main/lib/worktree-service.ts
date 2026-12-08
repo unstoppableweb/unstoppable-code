@@ -67,6 +67,7 @@ import {
   canResumeFailedChildArchive,
   canResumeInterruptedArchive,
   type DestructivePhase,
+  ambientDestructiveSteps,
 } from './w5-destructive-recovery';
 import { currentW5CommitScope } from './w5-commit-scope';
 import { WorktreeRegistryUnreadableError } from './worktree-list-repository';
@@ -225,6 +226,14 @@ import {
   type WorktreeSelectionFields,
 } from './worktree-creation-selection';
 import { WORKTREE_LIST_STORAGE, withStorageAdmission } from './w5-storage';
+import { electronLiveResourcePort } from './worktree-live-cleanup';
+import {
+  finalizeWorktreeRemoval,
+  withRemovalEnvelope,
+  type W5FinalizeHost,
+  type W5RemovalEnvelopeHost,
+  type W5RemovalEnvelopeOptions,
+} from '@canopy/core-runtime/node/w5/worktree-removal';
 import {
   WorkspaceTargetAutoArchiveExcludedError,
   markWorkspaceTargetRemovalPending,
@@ -364,7 +373,6 @@ import {
 } from '@canopy/desktop-shared/node/lib/detached-work';
 import { publishWorktreeGitReady } from './worktree-git-ready-hooks';
 import { publishWorktreeLifecycleChange } from './worktree-lifecycle-signals';
-import { runAsLocalFenceHolder } from '../app-advisor/local-fence-holder';
 
 /**
  * The worktree create service request. Its branch and base fields resolve to
@@ -691,9 +699,9 @@ const DEFERRED_BROWSER_RETIREMENT_WARNING =
 async function retireDeferredArchiveBrowserProfile(
   workspaceId: string,
   worktreeId: string,
-): Promise<string[]> {
+): Promise<{ warnings: string[]; cleanupRequired: boolean }> {
   if (!archiveDiagnosticContext.getStore()?.browserRetirementDeferred)
-    return [];
+    return { warnings: [], cleanupRequired: false };
   try {
     // Deferred like commitArchiveBrowserRetirement: only a deferred retirement
     // reaches this point, so ordinary archives never initialize the browser
@@ -705,11 +713,8 @@ async function retireDeferredArchiveBrowserProfile(
     await withBrowserRetirementDeadline(() =>
       retireRemovedBrowserTask(workspaceId, worktreeId),
     );
-    return [];
+    return { warnings: [], cleanupRequired: false };
   } catch (error) {
-    // The deferred retirement is the archive's last chance to retire the
-    // profile; until it does, the archive keeps its cleanup marker.
-    markDestructiveCleanupRequired();
     logMainProcessWarn('Worktree archive could not retire browser profile', {
       operation: 'worktree_archive',
       operationId: archiveDiagnosticContext.getStore()?.operationId,
@@ -724,8 +729,15 @@ async function retireDeferredArchiveBrowserProfile(
     // one sits behind an earlier abandoned call, whose late prepare is settled
     // and whose late commit retires the profile. Startup reconciliation
     // retires profiles whose owner no longer exists, whatever is left.
-    if (error instanceof BrowserRetirementTimeoutError) return [];
-    return [DEFERRED_BROWSER_RETIREMENT_WARNING];
+    // The deferred retirement is the archive's last chance to retire the
+    // profile; until it does, the archive keeps its cleanup marker.
+    return {
+      warnings:
+        error instanceof BrowserRetirementTimeoutError
+          ? []
+          : [DEFERRED_BROWSER_RETIREMENT_WARNING],
+      cleanupRequired: true,
+    };
   }
 }
 
@@ -2020,18 +2032,6 @@ async function recordCreationPhase(
     phase,
     recoveryRequired,
     healthIssue,
-  });
-}
-
-async function removeReservedWorktreeRecordIfCurrent(
-  ref: WorktreeSetupCancellationRef,
-  remainingWorktreeOrder?: readonly string[],
-  expectedRemainingWorktreeOrder?: readonly string[],
-): Promise<boolean> {
-  return applyReservedWorktreeRemoval(ref, {
-    kind: 'worktree.create.reservation.remove',
-    remainingWorktreeOrder,
-    expectedRemainingWorktreeOrder,
   });
 }
 
@@ -4890,7 +4890,7 @@ async function updateArchiveJournalRow(
   return result;
 }
 
-async function finalizeArchiveCleanup(options: {
+interface FinalizeArchiveCleanupOptions {
   /** Canonical row-removal decision only; never holds locks across teardown. */
   w5Commit?: W5CommitOptions;
   workspaceId: string;
@@ -4912,7 +4912,163 @@ async function finalizeArchiveCleanup(options: {
   archiveContainer?: PreparedWorktreeArchiveContainer;
   archiveAlreadyCommitted?: boolean;
   onArchiveDeletionCommitted?: () => void;
-}): Promise<{
+}
+
+/** Finalize's per-removal state, which core passes back to the host. */
+export interface ElectronFinalizeContext {
+  w5Commit?: W5CommitOptions;
+  workspaceId: string;
+  worktreeId: string;
+  containerId: string;
+  mode: 'persisted-only' | 'live-service';
+  liveServices?: WorktreeArchiveLiveServices;
+  setupRef: WorktreeSetupCancellationRef | null;
+  persistedWorktree: WorktreeData | null;
+  captured?: CapturedWorktreeKeys;
+  archiveContainer?: PreparedWorktreeArchiveContainer;
+}
+
+function archiveContainerOf(
+  context: ElectronFinalizeContext,
+): PreparedWorktreeArchiveContainer {
+  if (!context.archiveContainer)
+    throw new Error('This removal keeps no archive container.');
+  return context.archiveContainer;
+}
+
+/** Finalize's host members (CAN-4098 L6b-1); core orders and journals them. */
+export const electronFinalizeHost: W5FinalizeHost<ElectronFinalizeContext> = {
+  setPhase: (_context, phase) => {
+    setArchivePhase(phase);
+  },
+  countArchivedExecutions: (context) =>
+    countArchivedContainerExecutions(context.workspaceId, context.containerId),
+  assertSourceGeneration: (context) =>
+    assertArchivedContainerSourceGeneration(
+      context.workspaceId,
+      context.worktreeId,
+      archiveContainerOf(context).manifest.createdAt,
+    ),
+  commitManifest: (context, executionCount) =>
+    commitArchivedContainer({
+      ...archiveContainerOf(context).manifest,
+      executionCount,
+    }),
+  notifyArchived: (context) => {
+    notifyLedgerOfWorktreeArchive(
+      context.workspaceId,
+      context.worktreeId,
+      archiveContainerOf(context).manifest,
+      true,
+    );
+  },
+  commitBrowserRetirement: (context, kind) =>
+    commitArchiveBrowserRetirement(
+      context.workspaceId,
+      context.worktreeId,
+      kind,
+    ),
+  cleanupPersistedData: (context, chatSearchDisposition) =>
+    cleanupPersistedWorktreeData(context.workspaceId, context.worktreeId, {
+      observabilityMode: context.mode,
+      purgeObservabilityData: context.liveServices?.purgeObservabilityData,
+      chatSearchDisposition,
+      deferLocalWatcherCancellationCommit: true,
+      ...(context.captured ? { captured: context.captured } : {}),
+    }),
+  cleanupCompatibilitySymlinks: (context) =>
+    context.persistedWorktree
+      ? cleanupCompatibilitySymlinks(context.persistedWorktree)
+      : Promise.resolve([]),
+  async publishArchivedContainer(context) {
+    const warnings: string[] = [];
+    // Break the worktree-service ↔ chat-search initialization cycle; archive
+    // indexing is needed only after the container commit point.
+    const { getChatSearchService } = await import('../chat-search/service');
+    try {
+      await getChatSearchService().worktreeContainerArchived(
+        context.workspaceId,
+        context.worktreeId,
+      );
+    } catch (error) {
+      const warning =
+        'Failed to update the chat search index for this archive.';
+      warnings.push(warning);
+      logMainProcessWarn(warning, {
+        workspaceId: context.workspaceId,
+        worktreeId: context.worktreeId,
+        error,
+      });
+    }
+    broadcastArchivedContainersChanged(context.workspaceId);
+    // Every payload (chats, executions, attachments, workspace-root files)
+    // and the Git snapshot are in place; measure the footprint off the
+    // removal path so the caller never waits on a directory walk.
+    scheduleArchivedContainerDiskUsage(
+      context.workspaceId,
+      context.containerId,
+    );
+    return warnings;
+  },
+  async refuseUnlessListAuthoritative(context) {
+    // This read shares the row-removal list lock, so an unreadable sibling
+    // cannot be lost between recovery validation and the canonical write.
+    const list = await readWorkspaceWorktreesDetailed(context.workspaceId, {
+      persistRemovalCleanup: false,
+    });
+    if (list.authority !== 'ok')
+      await refuseInterruptedArchiveJournal(
+        context.workspaceId,
+        context.worktreeId,
+        'row-list-not-authoritative',
+      );
+  },
+  withCommitScope(context, work) {
+    const commit = context.w5Commit;
+    if (!commit) throw new Error('This removal has no commit scope.');
+    return withW5Commit(
+      {
+        ...commit,
+        locks: [
+          {
+            kind: 'list',
+            path: w5RecordReadPaths.worktrees(context.workspaceId),
+          },
+        ],
+      },
+      work,
+    );
+  },
+  consumeSetupCancellation: (context) => {
+    if (context.setupRef) consumeWorktreeSetupCancellation(context.setupRef);
+  },
+  endSetups: (context) => {
+    endWorktreeGitSetup(context.workspaceId, context.worktreeId);
+    endWorktreePostCreateSetup(context.workspaceId, context.worktreeId);
+  },
+  notifyRemovalCommitted: (context) => {
+    notifyLedgerOfWorktreeArchive(
+      context.workspaceId,
+      context.worktreeId,
+      context.setupRef,
+      false,
+    );
+  },
+  retireDeferredBrowserProfile: (context) =>
+    retireDeferredArchiveBrowserProfile(
+      context.workspaceId,
+      context.worktreeId,
+    ),
+  retryTemporaryWorkspaceDeletion: (workspaceId) =>
+    retryDeferredTemporaryWorkspaceDeletion(workspaceId),
+  warningRequiresCleanup: (warning) =>
+    warningRequiresDestructiveCleanup(warning),
+};
+
+/** Core's finalize (CAN-4098 L6b-1) over this process's ports. */
+async function finalizeArchiveCleanup(
+  options: FinalizeArchiveCleanupOptions,
+): Promise<{
   warnings: string[];
   removedTemporaryWorkspaceId?: string;
   removedTemporaryWorkspaceName?: string;
@@ -4923,293 +5079,63 @@ async function finalizeArchiveCleanup(options: {
       ? captureWorktreeKeys(options.workspaceId, options.persistedWorktree)
       : undefined);
   const containerId = options.containerId ?? options.worktreeId;
-  let worktreeRecordRemoved = false;
-  setArchivePhase('commit-cleanup');
-  try {
-    const warnings =
-      options.cleanupResult.status === 'fulfilled'
-        ? [...options.cleanupResult.value.warnings]
-        : [];
-    warnings.push(...(options.archiveContainer?.warnings ?? []));
-
-    if (
-      options.archiveContainer &&
-      options.cleanupResult.status === 'rejected'
-    ) {
-      throw options.cleanupResult.reason instanceof Error
-        ? options.cleanupResult.reason
-        : new Error(String(options.cleanupResult.reason));
-    }
-
-    if (
-      options.archiveContainer &&
-      options.cleanupResult.status === 'fulfilled' &&
-      options.cleanupResult.value.failedRelocationIds.length > 0
-    ) {
-      throw new Error(
-        `Failed to archive workflow execution artifacts: ${options.cleanupResult.value.failedRelocationIds.join(
-          ', ',
-        )}`,
-      );
-    }
-
-    // Git teardown has already crossed its verified quarantine commit point.
-    // Publish the manifest before destroying auxiliary live metadata; a commit
-    // failure preserves the staged descriptor and refs for an idempotent retry.
-    if (options.archiveContainer) {
-      if (!options.archiveAlreadyCommitted) {
-        const executionCount = await countArchivedContainerExecutions(
-          options.workspaceId,
-          containerId,
-        );
-        await assertArchivedContainerSourceGeneration(
-          options.workspaceId,
-          options.worktreeId,
-          options.archiveContainer.manifest.createdAt,
-        );
-        await destructiveCall(
-          'retained-manifest-commit',
-          commitArchivedContainer,
-          {
-            ...options.archiveContainer.manifest,
-            executionCount,
-          },
-        );
-      }
-      // The archive has committed, so its scope becomes read-only now and a
-      // restore can rebind it even if the cleanup below fails.
-      notifyLedgerOfWorktreeArchive(
-        options.workspaceId,
-        options.worktreeId,
-        options.archiveContainer.manifest,
-        true,
-      );
-      // Git quarantine has crossed its commit point; browser profile metadata
-      // can no longer fail the archive.
-      warnings.push(
-        ...(await destructiveCall(
-          'browser-retirement',
-          commitArchiveBrowserRetirement,
-          options.workspaceId,
-          options.worktreeId,
-          'git_quarantine',
-        )),
-      );
-      if (
-        !options.archiveAlreadyCommitted &&
-        options.archiveContainer.manifest.version === 2
-      ) {
-        await destructiveCall(
-          'git-capture-completion',
-          completeArchivedContainerGitCapture,
-          options.workspaceId,
-          containerId,
-        );
-      }
-    }
-
-    warnings.push(
-      ...(await destructiveCall(
-        'sidecar-cleanup',
-        cleanupPersistedWorktreeData,
-        options.workspaceId,
-        options.worktreeId,
-        {
-          observabilityMode: options.mode,
-          purgeObservabilityData: options.liveServices?.purgeObservabilityData,
-          chatSearchDisposition: options.archiveContainer
-            ? 'container-archived'
-            : 'delete',
-          deferLocalWatcherCancellationCommit: true,
-          ...(captured ? { captured } : {}),
-        },
-      )),
-    );
-    if (options.turnDiffCleanupResult.status === 'rejected') {
-      warnings.push(
-        'Failed to remove persisted turn diff tree refs for this worktree.',
-      );
-    }
-    if (options.teardownResult.status === 'fulfilled') {
-      warnings.push(...options.teardownResult.value);
-    }
-    if (options.persistedWorktree) {
-      warnings.push(
-        ...(await destructiveCall(
-          'compatibility-symlinks',
-          cleanupCompatibilitySymlinks,
-          options.persistedWorktree,
-        )),
-      );
-    }
-
-    if (options.archiveContainer) {
-      // Break the worktree-service ↔ chat-search initialization cycle; archive
-      // indexing is needed only after the container commit point.
-      const { getChatSearchService } = await import('../chat-search/service');
-      try {
-        await getChatSearchService().worktreeContainerArchived(
-          options.workspaceId,
-          options.worktreeId,
-        );
-      } catch (error) {
-        const warning =
-          'Failed to update the chat search index for this archive.';
-        warnings.push(warning);
-        logMainProcessWarn(warning, {
-          workspaceId: options.workspaceId,
-          worktreeId: options.worktreeId,
-          error,
-        });
-      }
-      broadcastArchivedContainersChanged(options.workspaceId);
-      // Every payload (chats, executions, attachments, workspace-root files)
-      // and the Git snapshot are in place; measure the footprint off the
-      // removal path so the caller never waits on a directory walk.
-      scheduleArchivedContainerDiskUsage(options.workspaceId, containerId);
-    }
-
-    let setupRecordRemoved = true;
-    const removeCanonicalRow = async (): Promise<void> => {
-      if (options.archiveAlreadyCommitted) {
-        // This read shares the row-removal list lock, so an unreadable sibling
-        // cannot be lost between recovery validation and the canonical write.
-        const list = await readWorkspaceWorktreesDetailed(options.workspaceId, {
-          persistRemovalCleanup: false,
-        });
-        if (list.authority !== 'ok')
-          await refuseInterruptedArchiveJournal(
-            options.workspaceId,
-            options.worktreeId,
-            'row-list-not-authoritative',
-          );
-      }
-      if (options.setupRef) {
-        setupRecordRemoved = await removeReservedWorktreeRecordIfCurrent(
-          options.setupRef,
-          options.remainingWorktreeOrder,
-          options.expectedRemainingWorktreeOrder,
-        );
-      } else {
-        await applyArchivedWorktreeRowRemoval(
-          { workspaceId: options.workspaceId, worktreeId: options.worktreeId },
-          {
-            kind: 'worktree.archive.row.remove',
-            remainingWorktreeOrder: options.remainingWorktreeOrder,
-            expectedRemainingWorktreeOrder:
-              options.expectedRemainingWorktreeOrder,
-          },
-        );
-      }
-    };
-    const commit = options.w5Commit;
-    if (commit) {
-      await destructiveStep(
-        'canonical-row-removal',
-        () =>
-          withW5Commit(
-            {
-              ...commit,
-              locks: [
-                {
-                  kind: 'list',
-                  path: w5RecordReadPaths.worktrees(options.workspaceId),
-                },
-              ],
-            },
-            removeCanonicalRow,
-          ),
-        true,
-      );
-    } else
-      await destructiveStep('canonical-row-removal', removeCanonicalRow, true);
-    if (options.setupRef) {
-      if (!setupRecordRemoved) {
-        await applyArchiveCleanupTombstone(
-          { workspaceId: options.workspaceId, worktreeId: options.worktreeId },
-          {
-            kind: 'worktree.archive.cleanup.tombstone',
-            createdAt: options.setupRef.createdAt,
-          },
-        );
-      }
-      consumeWorktreeSetupCancellation(options.setupRef);
-    }
-    worktreeRecordRemoved = true;
-    endWorktreeGitSetup(options.workspaceId, options.worktreeId);
-    endWorktreePostCreateSetup(options.workspaceId, options.worktreeId);
-    if (!options.archiveContainer) {
-      // The deletion has committed: the worktree record is gone.
-      notifyLedgerOfWorktreeArchive(
-        options.workspaceId,
-        options.worktreeId,
-        options.setupRef,
-        false,
-      );
-      // Commit only after the worktree record is irreversibly removed; earlier
-      // deletion phases must remain side-effect free.
-      warnings.push(
-        ...(await destructiveCall(
-          'browser-retirement',
-          commitArchiveBrowserRetirement,
-          options.workspaceId,
-          options.worktreeId,
-        )),
-      );
-    }
-    warnings.push(
-      ...(await destructiveCall(
-        'deferred-browser-retirement',
-        retireDeferredArchiveBrowserProfile,
-        options.workspaceId,
-        options.worktreeId,
-      )),
-    );
-
-    // Persisted chat state and the worktree record are now irreversibly gone.
-    // Discard frozen prompts before optional temporary-workspace bookkeeping so
-    // a later failure cannot restart work against the deleted scope.
-    // Defer the scheduler-backed service until the deletion commit point.
-    const { getAppAdvisorWatcherService } =
-      await import('../app-advisor/watchers');
-    await destructiveStep('watcher-commit', () =>
-      getAppAdvisorWatcherService().commitLocalScopeCancellation(
-        options.workspaceId,
-        options.worktreeId,
-      ),
-    );
-    options.onArchiveDeletionCommitted?.();
-
-    const removedTemporaryWorkspace = await destructiveCall(
-      'temporary-workspace-cleanup',
-      retryDeferredTemporaryWorkspaceDeletion,
-      options.workspaceId,
-    );
-
-    if (warnings.some(warningRequiresDestructiveCleanup)) {
-      markDestructiveCleanupRequired();
-    }
-    return {
-      warnings,
-      ...(removedTemporaryWorkspace
+  const { archiveContainer } = options;
+  return finalizeWorktreeRemoval(
+    {
+      host: electronFinalizeHost,
+      steps: ambientDestructiveSteps,
+      live: electronLiveResourcePort,
+      decisions: {
+        applyReservedWorktreeRemoval,
+        applyArchivedWorktreeRowRemoval,
+        applyArchiveCleanupTombstone,
+      },
+      completeGitCapture: (target) =>
+        completeArchivedContainerGitCapture(
+          target.workspaceId,
+          target.containerId,
+        ),
+    },
+    { workspaceId: options.workspaceId, worktreeId: options.worktreeId },
+    {
+      containerId,
+      ...(options.setupRef ? { setupRef: options.setupRef } : {}),
+      hasPersistedRow: options.persistedWorktree !== null,
+      hasCommitScope: options.w5Commit !== undefined,
+      remainingWorktreeOrder: options.remainingWorktreeOrder,
+      expectedRemainingWorktreeOrder: options.expectedRemainingWorktreeOrder,
+      pipelineCleanup: options.cleanupResult,
+      turnDiffCleanupFailed:
+        options.turnDiffCleanupResult.status === 'rejected',
+      teardownWarnings:
+        options.teardownResult.status === 'fulfilled'
+          ? options.teardownResult.value
+          : [],
+      ...(archiveContainer
         ? {
-            removedTemporaryWorkspaceId: removedTemporaryWorkspace.id,
-            removedTemporaryWorkspaceName: removedTemporaryWorkspace.name,
+            archive: {
+              manifestVersion: archiveContainer.manifest.version,
+              createdAt: archiveContainer.manifest.createdAt,
+              warnings: archiveContainer.warnings ?? [],
+              alreadyCommitted: options.archiveAlreadyCommitted === true,
+            },
           }
         : {}),
-    };
-  } catch (error) {
-    if (!worktreeRecordRemoved) {
-      // Defer the scheduler-backed service until rollback is necessary.
-      const { getAppAdvisorWatcherService } =
-        await import('../app-advisor/watchers');
-      await getAppAdvisorWatcherService().releaseLocalScopeFence(
-        options.workspaceId,
-        options.worktreeId,
-      );
-    }
-    throw error;
-  }
+    },
+    {
+      ...(options.w5Commit ? { w5Commit: options.w5Commit } : {}),
+      workspaceId: options.workspaceId,
+      worktreeId: options.worktreeId,
+      containerId,
+      mode: options.mode,
+      ...(options.liveServices ? { liveServices: options.liveServices } : {}),
+      setupRef: options.setupRef,
+      persistedWorktree: options.persistedWorktree,
+      ...(captured ? { captured } : {}),
+      ...(archiveContainer ? { archiveContainer } : {}),
+    },
+    options.onArchiveDeletionCommitted,
+  );
 }
 
 export async function retryDeferredTemporaryWorkspaceDeletion(
@@ -6219,117 +6145,53 @@ export async function findWorktreeArchiveSourceRefusal(
 }
 
 /**
- * CAN-5334: a confirmed discard's effects, inside its discard lifecycle,
- * the deletion envelope and the archive lock. Live state goes first, then
- * `removeTargets` (the discard's own steps), then the existing no-retention
- * tail through its owners: best-effort pipeline and turn diff cleanup, the
- * sidecar cleanup with chat search `delete`, compatibility symlinks and the
- * canonical row removal with its cleanup tombstone. A resumed discard whose
- * row is gone passes a null `persistedWorktree`.
+ * The worktree discard tail's host members that need this file's state
+ * (CAN-4098 L6b-1): the archive phase, the setup cancellation and the
+ * pipeline runtime. Core orders, journals and fences them.
  */
-export async function runWorktreeDiscardTail(
-  options: {
-    workspaceId: string;
-    worktreeId: string;
-    createdAt: string;
-    persistedWorktree: WorktreeData | null;
-    turnDiffRepoPaths: readonly string[];
-    liveServices: WorktreeArchiveLiveServices;
-    onLiveSessionsDestroyed: () => void;
-    onArchiveDeletionCommitted: () => void;
-    removeTargets: () => Promise<string[]>;
+export const electronDiscardTailHost = {
+  setPhase(phase: 'resource-drain' | 'teardown'): void {
+    setArchivePhase(phase);
   },
-  captured?: CapturedWorktreeKeys,
-): Promise<ArchiveWorktreeResponse> {
-  const { workspaceId, worktreeId } = options;
-  const capturedKeys =
-    captured ??
-    (options.persistedWorktree
-      ? captureWorktreeKeys(workspaceId, options.persistedWorktree)
-      : undefined);
-  const setupRef: WorktreeSetupCancellationRef = {
+  markSetupCancellation(
+    { workspaceId, worktreeId }: { workspaceId: string; worktreeId: string },
+    createdAt: string,
+  ): void {
+    markWorktreeSetupCancellation({ workspaceId, worktreeId, createdAt });
+  },
+  failRemoval(
+    { workspaceId, worktreeId }: { workspaceId: string; worktreeId: string },
+    createdAt: string,
+    error: unknown,
+  ): never {
+    return consumeSetupCancellationOnError(
+      { workspaceId, worktreeId, createdAt },
+      error,
+    );
+  },
+  withRemovalVerification<R>(
+    { workspaceId, worktreeId }: { workspaceId: string; worktreeId: string },
+    work: () => Promise<R>,
+  ): Promise<R> {
+    return withLinuxWorktreeRemovalVerification(
+      getWorktreeDir(workspaceId, worktreeId),
+      work,
+    );
+  },
+  cleanupPipelines: ({
     workspaceId,
     worktreeId,
-    createdAt: options.createdAt,
-  };
-  markWorktreeSetupCancellation(setupRef);
-  try {
-    setArchivePhase('resource-drain');
-    await destructiveCall(
-      'live-state-teardown',
-      cleanupLiveStateIfNeeded,
+  }: {
+    workspaceId: string;
+    worktreeId: string;
+  }): ReturnType<typeof cleanupWorktreePipelines> =>
+    cleanupWorktreePipelines(
       workspaceId,
       worktreeId,
-      'live-service',
-      options.liveServices,
-      options.onLiveSessionsDestroyed,
-    );
-  } catch (error) {
-    consumeSetupCancellationOnError(setupRef, error);
-  }
-  // Defer scheduler initialization until deletion admission is fenced.
-  const { getAppAdvisorWatcherService } =
-    await import('../app-advisor/watchers');
-  let warnings: string[];
-  try {
-    // The fence is held before its fallible store and scheduler steps.
-    await getAppAdvisorWatcherService().cancelLocalScope(
-      workspaceId,
-      worktreeId,
-    );
-    setArchivePhase('teardown');
-    warnings = await withLinuxWorktreeRemovalVerification(
-      getWorktreeDir(workspaceId, worktreeId),
-      options.removeTargets,
-    );
-  } catch (error) {
-    await getAppAdvisorWatcherService().releaseLocalScopeFence(
-      workspaceId,
-      worktreeId,
-    );
-    consumeSetupCancellationOnError(setupRef, error);
-  }
-  const runtime = runtimeForMode('live-service');
-  const runTail = async (): Promise<ArchiveWorktreeResponse> => {
-    const [cleanupResult, turnDiffCleanupResult] = await settleEach([
-      destructiveStep(
-        'pipeline-cleanup',
-        () => cleanupWorktreePipelines(workspaceId, worktreeId, runtime, {}),
-        { bestEffort: true },
-      ),
-      settleAll(
-        options.turnDiffRepoPaths.map((repoPath) =>
-          destructiveStep(
-            'turn-diff-cleanup',
-            () =>
-              cleanupPersistedTurnDiffTreeRefs(
-                repoPath,
-                workspaceId,
-                worktreeId,
-              ),
-            { bestEffort: true },
-          ),
-        ),
-      ).then(() => undefined),
-    ]);
-    const cleanup = await finalizeArchiveCleanup({
-      w5Commit: { operation: 'core.worktree.discard' },
-      workspaceId,
-      worktreeId,
-      mode: 'live-service',
-      liveServices: options.liveServices,
-      setupRef,
-      persistedWorktree: options.persistedWorktree,
-      captured: capturedKeys,
-      cleanupResult,
-      turnDiffCleanupResult,
-      teardownResult: { status: 'fulfilled', value: warnings },
-      onArchiveDeletionCommitted: options.onArchiveDeletionCommitted,
-    });
-    return { success: true, ...cleanup };
-  };
-  return runWithCapturedWorktreeKeys(capturedKeys, runTail);
-}
+      runtimeForMode('live-service'),
+      {},
+    ),
+};
 
 /** Read-only source checks, after restore finishes are retried and before teardown. */
 async function admitWorktreeArchiveSource(
@@ -6570,192 +6432,183 @@ export function runWithWorktreeArchiveDeletionLifecycle<T>(
 ): Promise<T> {
   // Admitted before teardown: archive ends by publishing the worktree list.
   // Admission starts the lifecycle synchronously unless ownership is changing.
-  const { telemetryParent, ...lifecycleOptions } = options;
-  return withArchiveFailureTelemetry(
+  return withRemovalEnvelope(
+    electronRemovalEnvelopeHost,
+    electronLiveResourcePort,
     { workspaceId, worktreeId },
-    () =>
-      withStorageAdmission([WORKTREE_LIST_STORAGE], () =>
-        runAsLocalFenceHolder(() =>
-          runAdmittedArchiveDeletionLifecycle(
-            workspaceId,
-            worktreeId,
-            archiveOperation,
-            lifecycleOptions,
-          ),
-        ),
+    options,
+    archiveOperation,
+  );
+}
+
+/**
+ * The removal envelope's members (CAN-4098 L6b-1), which core composes in
+ * order inside the fence holder: archive, delete and the CAN-5334 discard
+ * share them.
+ */
+/** What the removal envelope's members read of their options. */
+export type ElectronRemovalEnvelopeOptions = W5RemovalEnvelopeOptions &
+  Partial<ArchiveFailureTelemetryOptions>;
+
+export const electronRemovalEnvelopeHost: W5RemovalEnvelopeHost<ElectronRemovalEnvelopeOptions> =
+  {
+    withFailureTelemetry: ({ workspaceId, worktreeId }, options, work) => {
+      const { telemetryParent } = options;
+      return withArchiveFailureTelemetry(
+        { workspaceId, worktreeId },
+        work,
+        telemetryParent ? { telemetryParent } : undefined,
+      );
+    },
+    withWorktreeListStorageAdmission: (work) =>
+      withStorageAdmission([WORKTREE_LIST_STORAGE], work),
+    async withRemovalPending({ workspaceId, worktreeId }, work) {
+      // Before any await, so the row leaves every projection before the archive
+      // waits on anything, admission included: an Auto Delete that is then refused
+      // hides the row until the release below. Persistence only syncs once the row
+      // is written out.
+      const releaseRemovalPending = markWorkspaceTargetRemovalPending(
+        workspaceId,
+        worktreeId,
+      );
+      try {
+        scheduleDesktopStructureChanged('structural.worktree-service');
+        return await work();
+      } finally {
+        // Release before the sync: a failed or rejected archive shows the row
+        // again, and a finished one already removed it from the persisted list.
+        releaseRemovalPending();
+        scheduleDesktopStructureChanged('structural.worktree-service');
+        publishWorktreeLifecycleChange('worktree-removal-settled');
+        trackDetachedWork(async () => {
+          const { queueTrackedGitHubWorktreeSync } =
+            await import('./post-archive-sync');
+          queueTrackedGitHubWorktreeSync();
+        });
+      }
+    },
+    withWriterTracking: ({ workspaceId, worktreeId }, work) =>
+      withLinuxWorktreeWriterTracking(
+        work,
+        JSON.stringify([workspaceId, worktreeId]),
       ),
-    telemetryParent ? { telemetryParent } : undefined,
-  );
-}
-
-async function runAdmittedArchiveDeletionLifecycle<T>(
-  workspaceId: string,
-  worktreeId: string,
-  archiveOperation: (
-    onLiveSessionsDestroyed: () => void,
-    onArchiveDeletionCommitted: () => void,
-    prepareBrowserRetirement: () => Promise<void>,
-  ) => Promise<T>,
-  options: { deferBrowserRetirementPreparation?: boolean },
-): Promise<T> {
-  // Before any await, so the row leaves every projection before the archive
-  // waits on anything, admission included: an Auto Delete that is then refused
-  // hides the row until the release below. Persistence only syncs once the row
-  // is written out.
-  const releaseRemovalPending = markWorkspaceTargetRemovalPending(
-    workspaceId,
-    worktreeId,
-  );
-  try {
-    scheduleDesktopStructureChanged('structural.worktree-service');
-    return await withLinuxWorktreeWriterTracking(
-      () =>
-        runMarkedWorktreeArchiveDeletionLifecycle(
-          workspaceId,
-          worktreeId,
-          archiveOperation,
-          options,
-        ),
-      JSON.stringify([workspaceId, worktreeId]),
-    );
-  } finally {
-    // Release before the sync: a failed or rejected archive shows the row
-    // again, and a finished one already removed it from the persisted list.
-    releaseRemovalPending();
-    scheduleDesktopStructureChanged('structural.worktree-service');
-    publishWorktreeLifecycleChange('worktree-removal-settled');
-    trackDetachedWork(async () => {
-      const { queueTrackedGitHubWorktreeSync } =
-        await import('./post-archive-sync');
-      queueTrackedGitHubWorktreeSync();
-    });
-  }
-}
-
-async function runMarkedWorktreeArchiveDeletionLifecycle<T>(
-  workspaceId: string,
-  worktreeId: string,
-  archiveOperation: (
-    onLiveSessionsDestroyed: () => void,
-    onArchiveDeletionCommitted: () => void,
-    prepareBrowserRetirement: () => Promise<void>,
-  ) => Promise<T>,
-  options: { deferBrowserRetirementPreparation?: boolean },
-): Promise<T> {
-  const diagnostic: ArchiveDiagnosticContext = {
-    operationId: randomUUID(),
-    phase: 'admission',
-  };
-  return archiveDiagnosticContext.run(diagnostic, async () => {
-    return runWithBrowserRetirementDeadlineScope(() =>
+    withDiagnosticScope: (work) => {
+      const diagnostic: ArchiveDiagnosticContext = {
+        operationId: randomUUID(),
+        phase: 'admission',
+      };
+      return archiveDiagnosticContext.run(diagnostic, async () => {
+        return runWithBrowserRetirementDeadlineScope(work);
+      });
+    },
+    withScopeDeletion: ({ workspaceId, worktreeId }, work) =>
       getChatStateService().runWithScopeDeletionLifecycle(
         { projectId: workspaceId, worktreeId },
         () =>
-          runWithWorkspaceTargetActivityDeletion(
-            workspaceId,
-            worktreeId,
-            async () => {
-              const queueDeletion = getChatQueueService().beginWorktreeDeletion(
+          runWithWorkspaceTargetActivityDeletion(workspaceId, worktreeId, work),
+      ),
+    async withQueueDeletion({ workspaceId, worktreeId }, work) {
+      const queueDeletion = getChatQueueService().beginWorktreeDeletion(
+        workspaceId,
+        worktreeId,
+      );
+      let queueDeletionCommitted = false;
+      let sessionsDestroyed = false;
+      const commitQueueDeletion = (): void => {
+        if (queueDeletionCommitted) return;
+        queueDeletion.commit();
+        queueDeletionCommitted = true;
+      };
+      try {
+        const result = await work({
+          markSessionsDestroyed: () => {
+            sessionsDestroyed = true;
+          },
+          commit: commitQueueDeletion,
+        });
+        commitQueueDeletion();
+        return result;
+      } finally {
+        if (!queueDeletionCommitted) {
+          queueDeletion.rollback({ sessionsDestroyed });
+        }
+      }
+    },
+    async withBrowserRetirementPrepared(
+      { workspaceId, worktreeId },
+      deferPreparation,
+      work,
+    ) {
+      // Defer browser lifecycle/session loading until the fenced deletion
+      // transaction starts; ordinary worktree-service startup must not initialize it.
+      const {
+        prepareTaskBrowserRetirement,
+        settleFailedTaskBrowserRetirement,
+      } = await import('../browser/browser-profile-lifecycle');
+      let browserRetirement: string | null = null;
+      let browserRetirementPrepared = false;
+      const prepareBrowserRetirement = async (): Promise<void> => {
+        if (browserRetirementPrepared) return;
+        browserRetirementPrepared = true;
+        try {
+          browserRetirement = await withBrowserRetirementDeadline(
+            () => prepareTaskBrowserRetirement(workspaceId, worktreeId),
+            // This archive stopped waiting, so it will not commit or
+            // abort a fence prepared after the deadline.
+            (operationId) =>
+              settleLatePreparedBrowserRetirement(
                 workspaceId,
                 worktreeId,
-              );
-              let queueDeletionCommitted = false;
-              let sessionsDestroyed = false;
-              const commitQueueDeletion = (): void => {
-                if (queueDeletionCommitted) return;
-                queueDeletion.commit();
-                queueDeletionCommitted = true;
-              };
-              // Defer browser lifecycle/session loading until the fenced deletion
-              // transaction starts; ordinary worktree-service startup must not initialize it.
-              const {
-                prepareTaskBrowserRetirement,
-                settleFailedTaskBrowserRetirement,
-              } = await import('../browser/browser-profile-lifecycle');
-              let browserRetirement: string | null = null;
-              let browserRetirementPrepared = false;
-              const prepareBrowserRetirement = async (): Promise<void> => {
-                if (browserRetirementPrepared) return;
-                browserRetirementPrepared = true;
-                try {
-                  browserRetirement = await withBrowserRetirementDeadline(
-                    () => prepareTaskBrowserRetirement(workspaceId, worktreeId),
-                    // This archive stopped waiting, so it will not commit or
-                    // abort a fence prepared after the deadline.
-                    (operationId) =>
-                      settleLatePreparedBrowserRetirement(
-                        workspaceId,
-                        worktreeId,
-                        operationId,
-                      ),
-                  );
-                } catch (error) {
-                  // Profile metadata must never hold a worktree archive, by
-                  // failing or by not answering. Without a fence the profile
-                  // stays usable until the archive removes its owner, then it
-                  // is retired as an owner-removed task.
-                  deferArchiveBrowserRetirement(error, 'prepare');
-                }
-              };
-              try {
-                if (!options.deferBrowserRetirementPreparation)
-                  await prepareBrowserRetirement();
-                const result = await withWorkspaceTargetArchiveDrain(
-                  workspaceId,
-                  worktreeId,
-                  () =>
-                    archiveOperation(
-                      () => {
-                        sessionsDestroyed = true;
-                      },
-                      commitQueueDeletion,
-                      prepareBrowserRetirement,
-                    ),
-                );
-                commitQueueDeletion();
-                return result;
-              } catch (error) {
-                // Report the archive failure, not a secondary settle failure;
-                // an unsettled fence stays for this owner's next archive.
-                if (!browserRetirementPrepared) throw error;
-                if (hasBrowserRetirementDeadlineExpired()) {
-                  // This archive skips its remaining profile calls, but a
-                  // fence prepared in time still sits on a worktree that is
-                  // staying. Settle it once the archive has ended, as for a
-                  // late prepare: its own lock is often what expired.
-                  deferArchiveBrowserRetirement(
-                    new BrowserRetirementTimeoutError(),
-                    'settle',
-                  );
-                  // Settles after the archive, outside its admission.
-                  detachedWorkCallback(() =>
-                    settleLatePreparedBrowserRetirement(
-                      workspaceId,
-                      worktreeId,
-                      browserRetirement,
-                    ).catch((settleError: unknown) => {
-                      deferArchiveBrowserRetirement(settleError, 'settle');
-                    }),
-                  )();
-                } else {
-                  await withBrowserRetirementDeadline(() =>
-                    settleFailedTaskBrowserRetirement(browserRetirement),
-                  ).catch((settleError: unknown) => {
-                    deferArchiveBrowserRetirement(settleError, 'settle');
-                  });
-                }
-                throw error;
-              } finally {
-                if (!queueDeletionCommitted) {
-                  queueDeletion.rollback({ sessionsDestroyed });
-                }
-              }
-            },
-          ),
-      ),
-    );
-  });
-}
+                operationId,
+              ),
+          );
+        } catch (error) {
+          // Profile metadata must never hold a worktree archive, by
+          // failing or by not answering. Without a fence the profile
+          // stays usable until the archive removes its owner, then it
+          // is retired as an owner-removed task.
+          deferArchiveBrowserRetirement(error, 'prepare');
+        }
+      };
+      try {
+        if (!deferPreparation) await prepareBrowserRetirement();
+        return await work(prepareBrowserRetirement);
+      } catch (error) {
+        // Report the archive failure, not a secondary settle failure;
+        // an unsettled fence stays for this owner's next archive.
+        if (!browserRetirementPrepared) throw error;
+        if (hasBrowserRetirementDeadlineExpired()) {
+          // This archive skips its remaining profile calls, but a
+          // fence prepared in time still sits on a worktree that is
+          // staying. Settle it once the archive has ended, as for a
+          // late prepare: its own lock is often what expired.
+          deferArchiveBrowserRetirement(
+            new BrowserRetirementTimeoutError(),
+            'settle',
+          );
+          // Settles after the archive, outside its admission.
+          detachedWorkCallback(() =>
+            settleLatePreparedBrowserRetirement(
+              workspaceId,
+              worktreeId,
+              browserRetirement,
+            ).catch((settleError: unknown) => {
+              deferArchiveBrowserRetirement(settleError, 'settle');
+            }),
+          )();
+        } else {
+          await withBrowserRetirementDeadline(() =>
+            settleFailedTaskBrowserRetirement(browserRetirement),
+          ).catch((settleError: unknown) => {
+            deferArchiveBrowserRetirement(settleError, 'settle');
+          });
+        }
+        throw error;
+      }
+    },
+    withArchiveDrain: ({ workspaceId, worktreeId }, work) =>
+      withWorkspaceTargetArchiveDrain(workspaceId, worktreeId, work),
+  };
 
 async function listWorkspaceTurnDiffRepoPaths(
   workspaceId: string,

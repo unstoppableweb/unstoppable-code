@@ -7426,7 +7426,7 @@ export const APP_ADVISOR_ACTION_CATALOG: readonly AppAdvisorActionCatalogEntry[]
       type: 'pipeline-assistant-chat.list_tabs',
       category: 'pipeline-assistant-chat',
       summary:
-        'List embedded Pipeline Assistant chat tabs on the Pipelines page.',
+        'List Pipeline Assistant tabs for the open workflow or the Library.',
       fields: [],
       example: { type: 'pipeline-assistant-chat.list_tabs' },
       keywords: [
@@ -7441,8 +7441,7 @@ export const APP_ADVISOR_ACTION_CATALOG: readonly AppAdvisorActionCatalogEntry[]
     {
       type: 'pipeline-assistant-chat.create_tab',
       category: 'pipeline-assistant-chat',
-      summary:
-        'Create a new Pipeline Assistant chat tab and open the assistant drawer on the Pipelines page.',
+      summary: 'Create a Pipeline Assistant tab in the open workflow editor.',
       fields: [
         field(
           'initialMessage',
@@ -7467,7 +7466,7 @@ export const APP_ADVISOR_ACTION_CATALOG: readonly AppAdvisorActionCatalogEntry[]
       type: 'pipeline-assistant-chat.switch_tab',
       category: 'pipeline-assistant-chat',
       summary:
-        'Switch the active Pipeline Assistant chat tab and open the assistant drawer on the Pipelines page.',
+        'Switch the active Pipeline Assistant tab for the open workflow or the Library.',
       fields: [
         field('tabId', 'string', true, 'Pipeline Assistant chat tab id.'),
       ],
@@ -7567,7 +7566,7 @@ export const APP_ADVISOR_ACTION_CATALOG: readonly AppAdvisorActionCatalogEntry[]
       type: 'pipeline-assistant-chat.send_message',
       category: 'pipeline-assistant-chat',
       summary:
-        'Send a user message to an existing Pipeline Assistant chat tab and open the assistant drawer on the Pipelines page.',
+        'Send a message to a Pipeline Assistant tab for the open workflow or the Library.',
       fields: [
         field('chatId', 'string', true, 'Pipeline Assistant chat tab id.'),
         field('text', 'string', true, 'Message text to send.'),

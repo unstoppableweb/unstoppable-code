@@ -29,7 +29,10 @@ import {
   invokePipelineEditorTool,
   type PipelineEditorInterfaceToolName,
 } from './editor-tools';
-import { savePipelineEditorSnapshot } from './editor-save';
+import {
+  savePipelineEditorSnapshot,
+  type PipelineEditorSaveOutcome,
+} from './editor-save';
 import { isPersonWorkflowAssistantTurn } from './turn-initiator';
 import { getChatTurnOwnership } from '../services/chat-turn-ownership';
 import { logMainProcessWarn } from '../lib/main-process-logging';
@@ -319,21 +322,31 @@ async function saveFromWindow(
       ok: false,
       error: INVALID_RESULT,
     });
-  // A new draft is saved for the turn's owner, never the one selected when
-  // the save commits.
-  const turn = identity.getTurn?.();
-  const outcome = await savePipelineEditorSnapshot(
-    snapshot,
-    identity,
-    personTurn,
-    turn ? serializeWorkspaceContext(turn.originOwner) : undefined,
-  );
+  let outcome: PipelineEditorSaveOutcome;
+  try {
+    // A new draft is saved for the owner of the initiating turn.
+    const turn = identity.getTurn?.();
+    outcome = await savePipelineEditorSnapshot(
+      snapshot,
+      identity,
+      personTurn,
+      turn ? serializeWorkspaceContext(turn.originOwner) : undefined,
+    );
+  } catch (error: unknown) {
+    outcome = {
+      ok: false,
+      error: error instanceof Error ? error.message : 'Failed to save workflow',
+    };
+  }
   // Reported whatever happened, so the editor frees its save guard. An
   // editor that cannot adopt keeps showing unsaved edits; its next save
   // is refused as stale rather than overwriting this one.
   const adopted = await call('ui.pipeline_editor.adopt_saved', {
     snapshotId: snapshot.id,
     ...(outcome.ok && outcome.saved ? { saved: outcome.saved } : {}),
+    ...(!outcome.ok && outcome.reconciliationRequired
+      ? { reconciliationRequired: outcome.reconciliationRequired }
+      : {}),
   });
   if (!adopted.ok)
     logMainProcessWarn(

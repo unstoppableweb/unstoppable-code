@@ -1,7 +1,19 @@
 import { isCodexSpeed } from '../automations';
+import { PersistedToolOutputReferenceSchema } from '../canopy-core/core/chat/transcript';
+import { CoreChatVisualReferenceSchema } from '../canopy-core/core/chat/visual';
 import { isThinkingLevel } from '../thinking';
 import { isAuthorityQualifiedId } from '../authority-qualified-id';
-import { isBotProjectId, STANDALONE_CHAT_PROJECT_ID } from '../chat-targets';
+import {
+  RemoteControlDelegationBlocksRequestSchema,
+  RemoteControlDelegationContentRequestSchema,
+  RemoteControlDelegationPageRequestSchema,
+} from './delegation-reads';
+import {
+  isBotProjectId,
+  isLegacyWorkflowArchiveScopeId,
+  isWorkflowAssistantScopeId,
+  STANDALONE_CHAT_PROJECT_ID,
+} from '../chat-targets';
 import { MUTATION_FENCE_RESERVED_WORKSPACE_IDS } from '../canopy-core/core/mutationFence/registry';
 import {
   PLAN_EXIT_APPROVAL_MESSAGE,
@@ -408,6 +420,28 @@ export const ONE_WINDOW_CAPABILITY_CHANNELS = {
    */
   workflowAgentTranscripts: ['activity:read-chat-workflow-agent-transcript'],
   /**
+   * A tool result's full output, read only (CAN-9186): what its Show full
+   * output opens. Each read names ids only, that computer's own task, chat,
+   * message and tool call, and the reference that tool result carries
+   * (`oneWindowToolOutputAllowed`); the host reads it only when that tool
+   * result in that chat owns the reference. Archived and standalone history
+   * stay off.
+   */
+  toolOutput: ['chat:read-tool-output', 'chat:cancel-tool-output'],
+  /**
+   * A tool result's visual, read only (CAN-9383): what its card renders.
+   * Each read names ids only, as `toolOutput` does, plus the visual's
+   * reference and a byte range (`oneWindowVisualReadAllowed`); the host reads
+   * it only when that tool result in that chat owns the reference. Archived
+   * and standalone history stay off.
+   */
+  chatVisuals: ['chat:read-visual'],
+  /**
+   * A chat's saved image, read only by ids and a block position (CAN-9186,
+   * `oneWindowImageBlockReadAllowed`). No path crosses.
+   */
+  images: ['chat:read-image-block'],
+  /**
    * A task's Summary Refresh (CAN-8903): that computer regenerates the
    * task's summary, a model run there on its own credits, as its own
    * Refresh does, and the summary push under `activityReads` brings it back.
@@ -427,6 +461,18 @@ export const ONE_WINDOW_CAPABILITY_CHANNELS = {
   delegationReads: [
     'managed-delegation:transcript-page',
     'managed-delegation:transcript',
+  ],
+  /**
+   * A delegated agent's child transcript, read only (CAN-9185): the pages,
+   * bodies and block pages its card in a paired chat opens, as web Remote
+   * Control reads them (bounded, CAN-7432). Each read names that computer's
+   * own task and chat and a delegation of that chat
+   * (`oneWindowDelegationPageAllowed`); an archived container never crosses.
+   */
+  delegationPages: [
+    'chat:read-delegation-page',
+    'chat:read-delegation-content',
+    'chat:read-delegation-blocks',
   ],
 } as const satisfies Readonly<Record<string, readonly string[]>>;
 
@@ -1274,9 +1320,15 @@ export function isOwnWorktree(request: Record<string, unknown>): boolean {
     isOwnId(worktreeId) &&
     typeof projectId === 'string' &&
     !MUTATION_FENCE_RESERVED_WORKSPACE_IDS.has(projectId) &&
+    // The Pipeline Editor's sentinel scope, and a workflow assistant's
+    // sealed one under it, current or legacy, are not tasks (CAN-9469). A
+    // real project slugged like the sentinel keeps its own worktrees.
     !(
       projectId === PIPELINE_EDITOR_SENTINEL_ID &&
-      worktreeId === PIPELINE_EDITOR_SENTINEL_ID
+      typeof worktreeId === 'string' &&
+      (worktreeId === PIPELINE_EDITOR_SENTINEL_ID ||
+        isWorkflowAssistantScopeId(worktreeId) ||
+        isLegacyWorkflowArchiveScopeId(worktreeId))
     ) &&
     projectId !== STANDALONE_CHAT_PROJECT_ID &&
     !isBotProjectId(projectId)
@@ -1739,6 +1791,196 @@ function oneWindowDelegationReadAllowed(
   );
 }
 
+interface DelegationPageSchema {
+  readonly safeParse: (
+    value: unknown,
+  ) =>
+    | { readonly success: true; readonly data: DelegationPageRead }
+    | { readonly success: false };
+}
+
+const ONE_WINDOW_DELEGATION_PAGE_SCHEMAS: ReadonlyMap<
+  string,
+  DelegationPageSchema
+> = new Map<string, DelegationPageSchema>([
+  ['chat:read-delegation-page', RemoteControlDelegationPageRequestSchema],
+  ['chat:read-delegation-content', RemoteControlDelegationContentRequestSchema],
+  ['chat:read-delegation-blocks', RemoteControlDelegationBlocksRequestSchema],
+]);
+
+interface DelegationPageRead {
+  readonly projectId: string;
+  readonly worktreeId: string;
+  readonly chatId: string;
+  readonly archivedContainerId?: string | undefined;
+  readonly messageId?: string;
+  readonly target: { readonly delegationId: string };
+}
+
+/**
+ * One delegated agent's child transcript read (CAN-9185): its channel's own
+ * request shape, naming that computer's own task, chat, delegation and child
+ * row, and no archived container.
+ */
+function oneWindowDelegationPageAllowed(
+  channel: string,
+  args: readonly unknown[],
+): boolean {
+  const schema = ONE_WINDOW_DELEGATION_PAGE_SCHEMAS.get(channel);
+  if (schema === undefined || args.length !== 1) return false;
+  const parsed = schema.safeParse(args[0]);
+  if (!parsed.success) return false;
+  const read = parsed.data;
+  return (
+    read.archivedContainerId === undefined &&
+    isOwnWorktree({ projectId: read.projectId, worktreeId: read.worktreeId }) &&
+    isOwnId(read.chatId) &&
+    isOwnId(read.target.delegationId) &&
+    (read.messageId === undefined || isOwnId(read.messageId))
+  );
+}
+
+const ONE_WINDOW_TOOL_OUTPUT_READ_CHANNEL = 'chat:read-tool-output';
+const ONE_WINDOW_TOOL_OUTPUT_CANCEL_CHANNEL = 'chat:cancel-tool-output';
+const ONE_WINDOW_TOOL_OUTPUT_READ_FIELDS: ReadonlySet<string> = new Set([
+  'projectId',
+  'worktreeId',
+  'chatId',
+  'messageId',
+  'toolUseId',
+  'requestId',
+  'reference',
+  'offset',
+  'limit',
+]);
+
+/**
+ * A read of one tool result's content: that computer's own task, chat,
+ * message and tool call, the reference that tool result carries, and a byte
+ * range the host also checks. Never a path, an archive or history.
+ */
+function isToolResultRead(
+  request: Record<string, unknown>,
+  isReference: (value: unknown) => boolean,
+  maxLimit: number,
+  minLimit: number,
+): boolean {
+  return (
+    isOwnWorktree(request) &&
+    isOwnId(request.chatId) &&
+    isOwnId(request.messageId) &&
+    isOwnId(request.toolUseId) &&
+    isReference(request.reference) &&
+    typeof request.offset === 'number' &&
+    Number.isSafeInteger(request.offset) &&
+    request.offset >= 0 &&
+    typeof request.limit === 'number' &&
+    Number.isSafeInteger(request.limit) &&
+    request.limit >= minLimit &&
+    request.limit <= maxLimit
+  );
+}
+
+/**
+ * A tool output read names a task's own ids, its chat, message and tool
+ * call, and a reference; a cancel names its request only (CAN-9186).
+ */
+function oneWindowToolOutputAllowed(
+  channel: string,
+  args: readonly unknown[],
+): boolean {
+  const request = args[0];
+  if (args.length !== 1 || !isRecord(request)) return false;
+  if (channel === ONE_WINDOW_TOOL_OUTPUT_CANCEL_CHANNEL)
+    return (
+      onlyFields(request, new Set(['requestId'])) &&
+      typeof request.requestId === 'string'
+    );
+  return (
+    onlyFields(request, ONE_WINDOW_TOOL_OUTPUT_READ_FIELDS) &&
+    typeof request.requestId === 'string' &&
+    // The page range the host reads (`validateChatToolOutputRequest`).
+    isToolResultRead(
+      request,
+      (value) => PersistedToolOutputReferenceSchema.safeParse(value).success,
+      65_536,
+      4,
+    )
+  );
+}
+
+const ONE_WINDOW_VISUAL_READ_CHANNEL = 'chat:read-visual';
+const ONE_WINDOW_VISUAL_READ_FIELDS: ReadonlySet<string> = new Set([
+  'projectId',
+  'worktreeId',
+  'chatId',
+  'messageId',
+  'toolUseId',
+  'reference',
+  'offset',
+  'limit',
+]);
+
+/**
+ * A visual read names a task's own ids, its chat, message and tool call, the
+ * visual's reference and a byte range, and nothing else (CAN-9383).
+ */
+function oneWindowVisualReadAllowed(args: readonly unknown[]): boolean {
+  const request = args[0];
+  return (
+    args.length === 1 &&
+    isRecord(request) &&
+    onlyFields(request, ONE_WINDOW_VISUAL_READ_FIELDS) &&
+    // The reference and range the host reads (`validateChatVisualReadRequest`).
+    isToolResultRead(request, isVisualReference, 1_048_576, 1) &&
+    isWithinVisual(request)
+  );
+}
+
+/** A visual reference whose artifact id is the one its digest names. */
+function isVisualReference(value: unknown): boolean {
+  const reference = CoreChatVisualReferenceSchema.safeParse(value);
+  return (
+    reference.success &&
+    reference.data.artifactId === `sha256-v1-${reference.data.sha256}`
+  );
+}
+
+/** A read that starts within the visual it names. */
+function isWithinVisual(request: Record<string, unknown>): boolean {
+  const reference = CoreChatVisualReferenceSchema.safeParse(request.reference);
+  return (
+    reference.success &&
+    typeof request.offset === 'number' &&
+    request.offset <= reference.data.byteLength
+  );
+}
+
+const ONE_WINDOW_IMAGE_BLOCK_CHANNEL = 'chat:read-image-block';
+const ONE_WINDOW_IMAGE_BLOCK_FIELDS: ReadonlySet<string> = new Set([
+  'projectId',
+  'worktreeId',
+  'chatId',
+  'messageId',
+  'blockOrdinal',
+]);
+
+/** One image block read: a task's own ids, its chat, message and position. */
+function oneWindowImageBlockReadAllowed(args: readonly unknown[]): boolean {
+  const request = args[0];
+  return (
+    args.length === 1 &&
+    isRecord(request) &&
+    onlyFields(request, ONE_WINDOW_IMAGE_BLOCK_FIELDS) &&
+    isOwnWorktree(request) &&
+    isOwnId(request.chatId) &&
+    isOwnId(request.messageId) &&
+    typeof request.blockOrdinal === 'number' &&
+    Number.isSafeInteger(request.blockOrdinal) &&
+    request.blockOrdinal >= 0
+  );
+}
+
 /** The model catalog, read without the options that start discovery. */
 function oneWindowModelRegistryReadAllowed(args: readonly unknown[]): boolean {
   if (args.length === 0) return true;
@@ -1823,6 +2065,36 @@ export function oneWindowInvocationAllowed(
     return (
       (capabilities === undefined || capabilities.has('delegationReads')) &&
       oneWindowDelegationReadAllowed(channel, args)
+    );
+  // A delegated agent's child transcript, where the host announced it
+  // (CAN-9185).
+  if (ONE_WINDOW_DELEGATION_PAGE_SCHEMAS.has(channel))
+    return (
+      (capabilities === undefined || capabilities.has('delegationPages')) &&
+      oneWindowDelegationPageAllowed(channel, args)
+    );
+  // A tool result's full output names ids and its reference only, where
+  // the host announced it (CAN-9186).
+  if (
+    channel === ONE_WINDOW_TOOL_OUTPUT_READ_CHANNEL ||
+    channel === ONE_WINDOW_TOOL_OUTPUT_CANCEL_CHANNEL
+  )
+    return (
+      (capabilities === undefined || capabilities.has('toolOutput')) &&
+      oneWindowToolOutputAllowed(channel, args)
+    );
+  // A tool result's visual names ids and its reference only, where the host
+  // announced it (CAN-9383).
+  if (channel === ONE_WINDOW_VISUAL_READ_CHANNEL)
+    return (
+      (capabilities === undefined || capabilities.has('chatVisuals')) &&
+      oneWindowVisualReadAllowed(args)
+    );
+  // A chat's saved image, where the host announced it (CAN-9186).
+  if (channel === ONE_WINDOW_IMAGE_BLOCK_CHANNEL)
+    return (
+      (capabilities === undefined || capabilities.has('images')) &&
+      oneWindowImageBlockReadAllowed(args)
     );
   if (channel === ONE_WINDOW_CHAT_COMMAND_CHANNEL)
     return oneWindowChatCommandAllowed(args, capabilities);

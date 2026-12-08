@@ -104,6 +104,7 @@ import {
 } from '../lib/main-process-logging';
 import { isUsageInitiationSource } from '@canopy/desktop-shared/lib/turn-utils';
 import * as service from './pipeline-service';
+import { saveDraftEditorPipeline } from './pipeline-draft-save';
 import { getStoredPipelineIndexEntry } from '@canopy/execution-engine/pipelines/store-read';
 import {
   createSharedPipeline,
@@ -183,6 +184,15 @@ import {
   getTriggerTypes,
 } from '@canopy/execution-engine/types/pipeline';
 import { withPipelineScheduleGuard } from './pipeline-schedule-guard';
+import {
+  INTERRUPTED_DRAFT_SAVE_MESSAGE,
+  readPendingWorkflowDraftReconciliation,
+} from '../pipeline-editor/workflow-draft-reconciliation';
+import {
+  isSameWorkspaceContext,
+  selectedWorkflowOwnerNow,
+  selectedWorkflowSelectionRevisionNow,
+} from '../pipeline-editor/workflow-scope-access';
 import { isPersonApprovedUserPipeline } from './pipeline-person-approval';
 import type { ScheduledActivity } from '@canopy/desktop-shared/types';
 import { isRecord } from '../lib/type-guards';
@@ -910,7 +920,7 @@ function pipelineLookupDefinition(
     return {
       definitionId: request.id,
       stored: true,
-      source: request.source === 'bundled' ? 'bundled' : 'user',
+      source: request.source === 'curated' ? undefined : request.source,
     };
   return undefined;
 }
@@ -950,10 +960,13 @@ function isStoredPipelineLookupRequest(
   return (
     typeof request === 'object' &&
     request !== null &&
-    'source' in request &&
     'id' in request &&
     typeof request.id === 'string' &&
-    (request.source === 'bundled' || request.source === 'user')
+    (('source' in request &&
+      (request.source === 'bundled' || request.source === 'user')) ||
+      ('includeDraftReconciliation' in request &&
+        request.includeDraftReconciliation === true &&
+        (!('source' in request) || request.source === undefined)))
   );
 }
 
@@ -968,7 +981,7 @@ function getPipelineLookupTelemetrySource(
     return 'project';
   }
   if (isStoredPipelineLookupRequest(request)) {
-    return request.source;
+    return request.source ?? 'unknown';
   }
   return 'unknown';
 }
@@ -1336,6 +1349,74 @@ export async function saveEditorPipeline(
    */
   newPipelineOwner?: string,
 ): Promise<IPCResultWithOutcome<PipelineInfo>> {
+  if (input.draftKey !== undefined) {
+    return saveDraftEditorPipeline({
+      input: { ...input, draftKey: input.draftKey },
+      provenance,
+      restoreProvenance,
+      newPipelineOwner,
+      callbacks: {
+        recordUserSave: async (
+          saved,
+          draftOwnerContext,
+          existingUserPipelineId,
+        ): Promise<void> => {
+          if (existingUserPipelineId === undefined)
+            recordUserPipelineOwner(saved.id, draftOwnerContext);
+          if (writer === 'person') {
+            if (saved.revision !== undefined)
+              stampPersonAuthored(saved.id, saved.revision);
+          } else clearUserPipelinePersonAuthored(saved.id);
+          const { revision } = saved;
+          if (revision !== undefined)
+            await withPipelineScheduleGuard(saved.id, () =>
+              stampPersonApproval(saved.id, revision),
+            );
+        },
+        checkScheduleRefusal: async (
+          pipelineId,
+          saveInput,
+        ): Promise<IPCResultWithOutcome<PipelineInfo> | null> => {
+          const refusal = await scheduleSaveRefusalFor(
+            pipelineId,
+            saveInput.content,
+            Array.isArray(saveInput.confirmAgentSchedulesStop)
+              ? saveInput.confirmAgentSchedulesStop.filter(
+                  (id): id is string => typeof id === 'string',
+                )
+              : undefined,
+            pendingScheduleInputsOf(saveInput.pendingScheduleInputs),
+          );
+          if (!refusal) return null;
+          return {
+            success: false,
+            error: refusal.message,
+            scheduleRefusal: refusal.kind,
+            ...(refusal.kind === 'needs_confirmation'
+              ? { stoppingScheduleIds: [...refusal.scheduleIds] }
+              : {}),
+          };
+        },
+        afterExistingPipelineSaved: async (
+          saved,
+          name,
+          saveProvenance,
+        ): Promise<void> => {
+          await copyWorkflowNameToSchedules(saved.id, name, saveProvenance);
+          const { getAutomationsService } =
+            await import('../automations/service');
+          await getAutomationsService()
+            .syncCloudSchedulesAfterPipelineSave(saved.id, name)
+            .catch(() => undefined);
+        },
+        withCrudTelemetry: (action, hasPipelineId, run) =>
+          withPipelineCrudTelemetry(
+            { action, source: 'user', hasPipelineId },
+            run,
+          ),
+      },
+    });
+  }
   if (pipelineResourceContextEnabled() && input.id) {
     try {
       await assertStoredPipelineContext(input.id);
@@ -1374,8 +1455,33 @@ export async function saveEditorPipeline(
   };
   // An existing pipeline's write and stamp hold its guard together, so a
   // timed fire never checks the approval between them.
-  const guardedWrite = <T>(write: () => Promise<T>): Promise<T> =>
-    input.id ? withPipelineScheduleGuard(input.id, write) : write();
+  const guardedWrite = (
+    write: () => Promise<IPCResultWithOutcome<PipelineInfo>>,
+  ): Promise<IPCResultWithOutcome<PipelineInfo>> => {
+    if (!input.id) return write();
+    return withPipelineScheduleGuard(input.id, async () => {
+      if (existingUserPipelineId !== undefined) {
+        try {
+          const owner = parseWorkspaceContext(ownerContext);
+          if (!owner)
+            return { success: false, error: 'Invalid workflow owner.' };
+          const pending = await readPendingWorkflowDraftReconciliation(
+            existingUserPipelineId,
+            owner,
+          );
+          if (pending)
+            return {
+              success: false,
+              error: INTERRUPTED_DRAFT_SAVE_MESSAGE,
+              promotedPipeline: pending,
+            };
+        } catch (error) {
+          return { success: false, error: pipelineWriteErrorMessage(error) };
+        }
+      }
+      return write();
+    });
+  };
   const newOwner =
     existingUserPipelineId === undefined
       ? { owner: ownerContext, agentAuthor: null }
@@ -1396,7 +1502,7 @@ export async function saveEditorPipeline(
           const install = (): Promise<PipelineInfo> =>
             importRemotePipeline({
               remoteDefinitionId,
-              expectedRemoteVersion: null,
+              expectedRemoteVersion: input.expectedRemoteVersion ?? null,
               nameOverride: input.name,
               ...(input.id ? { definitionId: input.id } : {}),
               ...(newOwner && { owner: newOwner }),
@@ -1636,6 +1742,15 @@ export async function getPipelineForCaller(
         (typeof request === 'object' && request !== null && 'id' in request),
     },
     async () => {
+      const includeDraftReconciliation =
+        isStoredPipelineLookupRequest(request) &&
+        request.includeDraftReconciliation === true;
+      const selectedOwner = includeDraftReconciliation
+        ? selectedWorkflowOwnerNow()
+        : null;
+      const selectionRevision = includeDraftReconciliation
+        ? selectedWorkflowSelectionRevisionNow()
+        : null;
       if (pipelineResourceContextEnabled()) {
         const localId =
           typeof request === 'string'
@@ -1692,6 +1807,36 @@ export async function getPipelineForCaller(
           success: false,
           error: `Workflow not found: ${lookup.definitionId}`,
         };
+      if (includeDraftReconciliation && data.info.source === 'user') {
+        const owner =
+          selectedOwner ??
+          (await selectedOwnerContext().then(
+            parseWorkspaceContext,
+            () => null,
+          ));
+        if (!owner)
+          return { success: false, error: 'No workspace owner is selected.' };
+        const pending = await readPendingWorkflowDraftReconciliation(
+          data.info.id,
+          owner,
+          data.info.revision,
+        ).catch(
+          (): NonNullable<PipelineData['draftReconciliation']> => ({
+            id: data.info.id,
+            reason: 'registry_unavailable',
+          }),
+        );
+        const currentOwner = selectedWorkflowOwnerNow();
+        if (
+          (currentOwner && !isSameWorkspaceContext(owner, currentOwner)) ||
+          selectedWorkflowSelectionRevisionNow() !== selectionRevision
+        )
+          return {
+            success: false,
+            error: 'Workspace changed while loading the workflow.',
+          };
+        if (pending) data = { ...data, draftReconciliation: pending };
+      }
       return withLocalRunOwner({ success: true, data });
     },
   );

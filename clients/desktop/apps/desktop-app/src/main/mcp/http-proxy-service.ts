@@ -847,8 +847,10 @@ export class McpHttpProxyService {
     }
 
     if (requestUrl.pathname === '/oauth/callback') {
-      const result =
-        await getMcpOAuthCoordinator().completeCallback(requestUrl);
+      const result = await getMcpOAuthCoordinator().completeCallback(
+        requestUrl,
+        req.method,
+      );
       writeMcpOAuthCallbackPage(res, result.success ? 200 : 400, result);
       return;
     }

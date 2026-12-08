@@ -7,7 +7,10 @@ import type {
 } from '@canopy/protocol/canopy-core';
 import { stableStringify } from '@canopy/protocol/plans';
 import { OperationLedgerRefusedError } from '../../operations/ledger/errors';
-import type { OperationAcceptResult } from '../../operations/ledger/ledger';
+import type {
+  OperationAcceptResult,
+  OperationReceiptInput,
+} from '../../operations/ledger/ledger';
 import {
   OperationCancelRefusedError,
   type OperationServicePort,
@@ -40,7 +43,7 @@ export interface AdvisorActionRunRequest<Result extends CanopyJsonValue> {
 
 export type AdvisorActionRunOutcome<Result> =
   | { readonly status: 'ran'; readonly result: Result }
-  | { readonly status: 'replayed'; readonly result: Result }
+  | { readonly status: 'replayed' | 'joined'; readonly result: Result }
   | { readonly status: 'conflict' }
   | { readonly status: 'interrupted' }
   | { readonly status: 'expired' }
@@ -60,6 +63,19 @@ const FAILED_PAYLOAD: CanopyErrorPayload = {
 
 const sha256Hex = (text: string): string =>
   createHash('sha256').update(text, 'utf8').digest('hex');
+
+function actionReceipt(
+  request: Pick<
+    AdvisorActionRunRequest<CanopyJsonValue>,
+    'caller' | 'idempotencyKey' | 'fingerprintInput'
+  >,
+): OperationReceiptInput {
+  return {
+    caller: `${CORE_APP_ADVISOR_ACTION_DOMAIN}:${request.caller.principalId}`,
+    idempotencyKey: request.idempotencyKey,
+    fingerprint: sha256Hex(stableStringify(request.fingerprintInput)),
+  };
+}
 
 export class AdvisorActionRuns {
   private readonly operations: OperationServicePort;
@@ -86,6 +102,33 @@ export class AdvisorActionRuns {
     });
   }
 
+  /** Read or join an admitted attempt without starting a new effect. */
+  async lookup<Result extends CanopyJsonValue>(
+    request: AdvisorActionRunRequest<Result>,
+  ): Promise<AdvisorActionRunOutcome<Result> | null> {
+    try {
+      const receipt = await this.operations.lookupReceipt(
+        CORE_APP_ADVISOR_ACTION_RUN,
+        actionReceipt(request),
+      );
+      switch (receipt.status) {
+        case 'none':
+          return null;
+        case 'key-reused':
+          return { status: 'conflict' };
+        case 'replay-expired':
+          return { status: 'expired' };
+        case 'replay':
+          return replay(receipt.operation, request.decode);
+        case 'in-progress':
+          return await this.join(receipt.operation.operationId, request.decode);
+      }
+    } catch (error) {
+      this.onError(error, 'advisor action receipt lookup');
+      return { status: 'unavailable' };
+    }
+  }
+
   /** Never rejects except when `effect` throws, after the failure is recorded. */
   async run<Result extends CanopyJsonValue>(
     request: AdvisorActionRunRequest<Result>,
@@ -95,11 +138,7 @@ export class AdvisorActionRuns {
       admitted = await this.operations.admit({
         kind: CORE_APP_ADVISOR_ACTION_RUN,
         status: 'running',
-        receipt: {
-          caller: `${CORE_APP_ADVISOR_ACTION_DOMAIN}:${request.caller.principalId}`,
-          idempotencyKey: request.idempotencyKey,
-          fingerprint: sha256Hex(stableStringify(request.fingerprintInput)),
-        },
+        receipt: actionReceipt(request),
         origin: {
           kind: 'client',
           sourceId: request.caller.clientInstanceId,
@@ -140,14 +179,21 @@ export class AdvisorActionRuns {
         return { status: 'expired' };
       case 'replay':
         return replay(admitted.operation, request.decode);
-      case 'in-progress': {
-        const unrecorded = await this.settleUnrecorded(operationId);
-        return replay(
-          unrecorded ?? (await this.operations.waitForTerminal(operationId)),
-          request.decode,
-        );
-      }
+      case 'in-progress':
+        return this.join(operationId, request.decode);
     }
+  }
+
+  private async join<Result>(
+    operationId: string,
+    decode: (outcome: unknown) => Result | null,
+  ): Promise<AdvisorActionRunOutcome<Result>> {
+    const unrecorded = await this.settleUnrecorded(operationId);
+    return replay(
+      unrecorded ?? (await this.operations.waitForTerminal(operationId)),
+      decode,
+      'joined',
+    );
   }
 
   /**
@@ -213,15 +259,14 @@ function replay<Result>(
     outcome?: OperationRecord['outcome'];
   },
   decode: (outcome: unknown) => Result | null,
+  status: 'replayed' | 'joined' = 'replayed',
 ): AdvisorActionRunOutcome<Result> {
   if (record.status === 'completed') {
     const result =
       record.outcome === null || record.outcome === undefined
         ? null
         : decode(record.outcome);
-    return result === null
-      ? { status: 'expired' }
-      : { status: 'replayed', result };
+    return result === null ? { status: 'expired' } : { status, result };
   }
   if (record.status === 'failed' || record.status === 'cancelled')
     return { status: 'interrupted' };

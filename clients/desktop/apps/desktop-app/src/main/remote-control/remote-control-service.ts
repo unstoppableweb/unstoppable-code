@@ -126,6 +126,9 @@ import {
   type AppAdvisorWindowStateParams,
   type AccountProxySignInCallbackParams,
   type AccountProxySignInOpenParams,
+  type McpSignInCallbackParams,
+  type McpSignInCallbackResult,
+  type McpSignInOpenParams,
   type DialogOpenResult,
   type HelloResult,
   type PairRequestParams,
@@ -155,6 +158,13 @@ export type { RemoteControlWindows, RemoteRelay };
 /** The part of `RemoteAccountProxySignIns` a host connection drives. */
 export interface AccountProxySignInListener {
   open(params: AccountProxySignInOpenParams): Promise<void>;
+  end(state: string): void;
+  closeAll(): void;
+}
+
+/** The part of `RemoteMcpSignIns` a host connection drives (CAN-7788). */
+export interface McpSignInListener {
+  open(params: McpSignInOpenParams): Promise<void>;
   end(state: string): void;
   closeAll(): void;
 }
@@ -368,6 +378,23 @@ export interface RemoteControlServiceDeps {
   createAccountProxySignIns?: (options: {
     forward: (callback: AccountProxySignInCallbackParams) => Promise<void>;
   }) => AccountProxySignInListener;
+  /**
+   * Hands an MCP sign-in redirect a controller caught to the sign-in that
+   * controller's session started here (CAN-7788).
+   */
+  completeMcpSignIn?: (
+    from: { controllerDeviceId: string; session: object },
+    callback: McpSignInCallbackParams,
+  ) => Promise<McpSignInCallbackResult>;
+  /**
+   * MCP sign-ins a controlled computer opens in this computer's browser,
+   * one set per controlled computer (CAN-7788).
+   */
+  createMcpSignIns?: (options: {
+    forward: (
+      callback: McpSignInCallbackParams,
+    ) => Promise<McpSignInCallbackResult>;
+  }) => McpSignInListener;
   windows: RemoteControlWindows;
   /**
    * The hello profile and channel list of the main process's own session
@@ -2421,6 +2448,9 @@ export class RemoteControlService {
       ...(this.deps.completeAccountProxySignIn
         ? { completeAccountProxySignIn: this.deps.completeAccountProxySignIn }
         : {}),
+      ...(this.deps.completeMcpSignIn
+        ? { completeMcpSignIn: this.deps.completeMcpSignIn }
+        : {}),
       ...(this.deps.core ? { core: this.deps.core } : {}),
       // The session serves it to browser and mobile people only.
       ...(this.deps.secretRequests
@@ -3341,6 +3371,11 @@ export class RemoteControlService {
         forward: (callback): Promise<void> =>
           connection.sendAccountProxySignInCallback(callback),
       }) ?? null;
+    const mcpSignIns =
+      this.deps.createMcpSignIns?.({
+        forward: (callback): Promise<McpSignInCallbackResult> =>
+          connection.sendMcpSignInCallback(callback),
+      }) ?? null;
     const connection: RemoteHostConnection = new RemoteHostConnection({
       version: this.deps.version,
       ...(this.deps.release ? { release: this.deps.release } : {}),
@@ -3367,8 +3402,15 @@ export class RemoteControlService {
               signIns.end(state),
           }
         : {}),
+      ...(mcpSignIns
+        ? {
+            onMcpSignInOpen: (params): Promise<void> => mcpSignIns.open(params),
+            onMcpSignInEnded: (state: string): void => mcpSignIns.end(state),
+          }
+        : {}),
       onSessionEnded: (reason): void => {
         signIns?.closeAll();
+        mcpSignIns?.closeAll();
         if (reason === 'released') this.webPreviews?.close(host.deviceId);
         this.deps.log?.('Remote control host connection ended', { reason });
       },

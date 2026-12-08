@@ -83,10 +83,7 @@ import {
   steeringTurnApproval,
   type SteeringApprovalRead,
 } from '../lib/chat-turn-approval-authority';
-import {
-  resolveActivePlanSystemInstruction,
-  withActivePlanInstruction,
-} from '../lib/active-plan-instruction';
+import { resolveTurnPlanInstructions } from '../lib/active-plan-instruction';
 import { resolveAgentAttachmentsDir } from '../lib/agent-attachments';
 import { guardBotEntry } from '../bots/bot-entry-guard';
 import { isModelBlockedByStoredPolicy } from '../lib/model-policy-state';
@@ -1385,17 +1382,18 @@ export class ChatInputDeliveryCoordinator {
     await guardBotEntry(request.projectId, [attachmentBaseDir]);
     // A steered input bypasses the dispatch funnel, so it resolves the active
     // plan captured with it here. Resolution never throws.
-    const activePlanInstruction = await resolveActivePlanSystemInstruction({
-      projectId: request.projectId,
-      worktreeId: request.worktreeId,
-      activePlan: request.activePlan,
-    });
     const text = buildSubmittedMessageText({
       ...request,
-      pendingSystemInstructions: withActivePlanInstruction(
-        request.pendingSystemInstructions,
-        activePlanInstruction,
-      ),
+      pendingSystemInstructions: await resolveTurnPlanInstructions({
+        projectId: request.projectId,
+        worktreeId: request.worktreeId,
+        chatId: request.chatId,
+        userMessageId: request.userMessageId,
+        activePlan: request.activePlan,
+        pendingSystemInstructions: request.pendingSystemInstructions,
+        // No pairing check reaches here, so a steer never writes plan.md.
+        canWrite: () => false,
+      }),
       attachmentBaseDir,
       cwd: session?.getSteeringWorkingDirectory?.(),
     });

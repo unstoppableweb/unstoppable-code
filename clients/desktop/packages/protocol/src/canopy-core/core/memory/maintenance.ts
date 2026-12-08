@@ -139,8 +139,9 @@ const BASE = {
 const TARGET_CODES = ['core.memory.workspace.notFound'] as const;
 
 // Served by the desktop dispatcher over Electron main's local memory store
-// (CAN-6005), with the core.memory reads and saves; the daemon and the web
-// core do not serve them.
+// (CAN-6005), with the core.memory reads and saves. On macOS and Linux the
+// daemon also serves core.memory.snapshot.list to main's own windows for
+// memory stored on this device (CAN-9056); the web core serves none of them.
 export const CORE_MEMORY_MAINTENANCE_QUERY_DEFINITIONS =
   defineCanopyQueryRegistry('core', {
     'core.memory.snapshot.list': defineCanopyQuery({

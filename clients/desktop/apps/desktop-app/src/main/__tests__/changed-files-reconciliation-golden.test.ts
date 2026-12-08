@@ -41,6 +41,13 @@ import {
 import { registerActivityGoldenHandlers } from './helpers/activity-golden-registration';
 import * as windowSend from '../lib/window-send';
 import {
+  buildSessionKey,
+  destroyAllSessions,
+  recordSessionEvent,
+  registerSession,
+} from '../agents/session-manager';
+import type { AgentSession } from '../agents/types';
+import {
   requestChangedFilesRefresh,
   clearWorktreeActivity,
 } from '../../renderer/src/stores/changedFilesRefreshRuntime';
@@ -1918,6 +1925,183 @@ it('streams background output across polls with no empty row after each poll (CA
         return Promise.resolve();
       };
       expect(await read(output, undefined, true)).toBeNull();
+    });
+  },
+);
+
+// CAN-8752: a background task's output by its ids alone, from the file this
+// computer's own provider reported for exactly that task.
+(process.getuid === undefined ? describe.skip : describe)(
+  "reads a task's output by its ids, from the host's own record (CAN-8752)",
+  () => {
+    const CHAT = { projectId: 'shop', worktreeId: 'release', chatId: 'chat-1' };
+    let folder: string;
+    beforeEach(() => {
+      folder = mkdtempSync(join(tmpdir(), 'can8752-'));
+    });
+    afterEach(async () => {
+      mockBeforeOpen = undefined;
+      await destroyAllSessions();
+      rmSync(folder, { recursive: true, force: true });
+    });
+    /** A session for that chat, and a background Bash launch in it. */
+    const launch = (
+      chat: typeof CHAT,
+      taskId: string,
+      outputFile: string,
+    ): void => {
+      const key = buildSessionKey(chat.projectId, chat.worktreeId, chat.chatId);
+      const session: Partial<AgentSession> = {
+        isDisposed: (): boolean => false,
+        destroy: (): Promise<void> => Promise.resolve(),
+      };
+      registerSession(
+        key,
+        session as AgentSession,
+        new AbortController(),
+        'claude',
+      );
+      const toolUseId = `toolu_${taskId}`;
+      recordSessionEvent(key, {
+        type: 'system',
+        subtype: 'task_started',
+        task_id: taskId,
+        tool_use_id: toolUseId,
+        task_type: 'local_bash',
+        is_backgrounded: true,
+        description: 'npm test',
+      });
+      recordSessionEvent(key, {
+        type: 'user',
+        message: {
+          role: 'user',
+          content: [
+            {
+              type: 'tool_result',
+              tool_use_id: toolUseId,
+              content: `Command running in background with ID: ${taskId}. Output is being written to: ${outputFile}. You will be notified automatically when it completes.`,
+            },
+          ],
+        },
+      });
+    };
+    const read = (
+      request: Record<string, unknown>,
+      event: unknown = {},
+    ): Promise<unknown> => {
+      const handler = mockHandlers.get(IPC_CHANNELS.activityReadTaskOutput);
+      if (!handler) throw new Error('activity:read-task-output not registered');
+      return handler(event, request);
+    };
+    const notFound = { status: 'not_found' };
+
+    it('serves the recorded file to this computer and to the separate Remote Control window, by ids alone', async () => {
+      const output = join(folder, 'task-1.output');
+      writeFileSync(output, 'line one\nline two\n');
+      launch(CHAT, 'task-1', output);
+      const answer = { status: 'ok', lines: ['line one', 'line two'] };
+      expect(await read({ ...CHAT, taskId: 'task-1' })).toMatchObject(answer);
+      expect(
+        await read({ ...CHAT, taskId: 'task-1' }, remoteEvent),
+      ).toMatchObject(answer);
+    });
+
+    it('serves the file a task_updated patch reports, over the receipt', async () => {
+      const output = join(folder, 'task-u.output');
+      writeFileSync(output, 'updated\n');
+      launch(CHAT, 'task-u', join(folder, 'missing.output'));
+      recordSessionEvent(
+        buildSessionKey(CHAT.projectId, CHAT.worktreeId, CHAT.chatId),
+        {
+          type: 'system',
+          subtype: 'task_updated',
+          task_id: 'task-u',
+          patch: { status: 'completed', output_file: output },
+        },
+      );
+      expect(await read({ ...CHAT, taskId: 'task-u' })).toMatchObject({
+        status: 'ok',
+        lines: ['updated'],
+      });
+    });
+
+    it('keeps a running task readable past 64 later launches that finished', async () => {
+      const output = join(folder, 'task-run.output');
+      writeFileSync(output, 'still running\n');
+      launch(CHAT, 'task-run', output);
+      const key = buildSessionKey(CHAT.projectId, CHAT.worktreeId, CHAT.chatId);
+      for (let i = 0; i < 64; i += 1) {
+        const taskId = `task-done-${i}`;
+        const file = join(folder, `${taskId}.output`);
+        recordSessionEvent(key, {
+          type: 'system',
+          subtype: 'task_started',
+          task_id: taskId,
+          tool_use_id: `toolu_${taskId}`,
+          task_type: 'local_bash',
+          is_backgrounded: true,
+          description: 'npm test',
+        });
+        recordSessionEvent(key, {
+          type: 'system',
+          subtype: 'task_notification',
+          task_id: taskId,
+          status: 'completed',
+          output_file: file,
+        });
+      }
+      expect(await read({ ...CHAT, taskId: 'task-run' })).toMatchObject({
+        status: 'ok',
+        lines: ['still running'],
+      });
+    });
+
+    it("keeps 64 running tasks' records when a finished task reports its first file", async () => {
+      const first = join(folder, 'task-live-0.output');
+      writeFileSync(first, 'first running\n');
+      launch(CHAT, 'task-live-0', first);
+      const key = buildSessionKey(CHAT.projectId, CHAT.worktreeId, CHAT.chatId);
+      const start = (taskId: string): void =>
+        recordSessionEvent(key, {
+          type: 'system',
+          subtype: 'task_started',
+          task_id: taskId,
+          tool_use_id: `toolu_${taskId}`,
+          task_type: 'local_bash',
+          is_backgrounded: true,
+          description: 'npm test',
+        });
+      for (let i = 1; i < 64; i += 1) {
+        const taskId = `task-live-${i}`;
+        start(taskId);
+        recordSessionEvent(key, {
+          type: 'system',
+          subtype: 'task_updated',
+          task_id: taskId,
+          patch: { output_file: join(folder, `${taskId}.output`) },
+        });
+      }
+      start('task-finished');
+      recordSessionEvent(key, {
+        type: 'system',
+        subtype: 'task_notification',
+        task_id: 'task-finished',
+        status: 'completed',
+        output_file: join(folder, 'task-finished.output'),
+      });
+      expect(await read({ ...CHAT, taskId: 'task-live-0' })).toMatchObject({
+        status: 'ok',
+        lines: ['first running'],
+      });
+    });
+
+    it("refuses another chat's task id", async () => {
+      const output = join(folder, 'task-1.output');
+      writeFileSync(output, 'line one\n');
+      launch(CHAT, 'task-1', output);
+      expect(
+        await read({ ...CHAT, chatId: 'chat-2', taskId: 'task-1' }),
+      ).toEqual(notFound);
     });
   },
 );

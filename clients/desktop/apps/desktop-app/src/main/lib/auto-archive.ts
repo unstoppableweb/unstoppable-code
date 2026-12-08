@@ -124,7 +124,6 @@ import { touchWorkspaceTarget } from './workspace-activity';
 import {
   WorkspaceTargetAutoArchiveExcludedError,
   withWorkspaceTargetAutoArchiveLease,
-  withWorkspaceTargetAutoArchiveTeardown,
   isWorkspaceTargetAutoArchiveTeardown,
 } from './workspace-target-exclusion';
 
@@ -1070,32 +1069,21 @@ export async function removeWorkspaceTarget(
           deleteBranch:
             policy.branch.kind === 'keep' ? false : candidate.deleteBranch,
           revalidateAutoArchivePolicy,
-          runAutoArchiveTeardown: () =>
-            withWorkspaceTargetAutoArchiveTeardown(
-              candidate.workspaceId,
-              candidate.targetId,
-              async () => {
-                const { runAutoArchiveTeardown } =
-                  await import('./auto-archive-teardown');
-                try {
-                  await runAutoArchiveTeardown(
-                    candidate.workspaceId,
-                    candidate.targetId,
-                    candidate.surface === 'multi-repo',
-                  );
-                } catch (error) {
-                  const { AutoArchiveTeardownFailedError } =
-                    await import('./auto-archive-teardown');
-                  if (
-                    policy.teardown !== 'force' ||
-                    !(error instanceof AutoArchiveTeardownFailedError)
-                  )
-                    throw error;
-                  // Continue the admitted removal without repeating a failed script.
-                  warnings.push(error.message.slice(-4000));
-                }
-              },
-            ),
+          runAutoArchiveTeardown: async () => {
+            // Through core-runtime's teardown port (CAN-4098 L6b-1); with
+            // `force`, a failed script becomes a warning and the admitted
+            // removal continues without repeating it.
+            const { electronTeardownPort } =
+              await import('./auto-archive-teardown');
+            const teardown = await electronTeardownPort.runTeardown({
+              workspaceId: candidate.workspaceId,
+              worktreeId: candidate.targetId,
+              multiRepo: candidate.surface === 'multi-repo',
+              operation: 'Auto Delete',
+              tolerateFailure: policy.teardown === 'force',
+            });
+            warnings.push(...teardown.warnings);
+          },
           requireArchivedContainer: true,
           lockAfterArchive: policy.mode === 'archive',
           observabilityMode: 'live-service',

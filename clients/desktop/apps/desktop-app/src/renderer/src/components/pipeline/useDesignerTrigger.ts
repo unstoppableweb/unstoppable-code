@@ -94,13 +94,27 @@ export function useDesignerTrigger(
   // the notice goes once a save brings new info.
   const onAddSchedule = host?.onAddSchedule;
   const queueAfterSave = host?.onQueueScheduleAfterSave;
+  const isQueuedScheduleAwaitingNavigation =
+    host?.isQueuedScheduleAwaitingNavigation;
   // The notice and the host's queue go together: a save the host doesn't
   // see, such as the assistant's, must not leave a request nothing shows.
   useEffect(() => {
-    if (pending === null || !saved || pipelineInfo === pending.before) return;
+    if (
+      pending === null ||
+      !saved ||
+      pipelineInfo === pending.before ||
+      isQueuedScheduleAwaitingNavigation?.()
+    )
+      return;
     queueAfterSave?.(null);
     setPending(null);
-  }, [pending, pipelineInfo, queueAfterSave, saved]);
+  }, [
+    isQueuedScheduleAwaitingNavigation,
+    pending,
+    pipelineInfo,
+    queueAfterSave,
+    saved,
+  ]);
 
   // Selecting a card, from the stack, a "+" or another view, closes the
   // trigger's panel, so closing that card's panel never brings it back.

@@ -26,6 +26,7 @@ import {
   type ChatQueueUpdatedEvent,
   getExecutionHarnessForModel,
   getProviderForModel,
+  isPipelineEditorTurnTarget,
   isTerminalBackedInterfaceMode,
   resolveProviderModelConfig,
   SHARED_CONTAINER_VIEWER_PROJECT_ID,
@@ -196,6 +197,7 @@ import {
 import { appendNewTab, applyFallbackWorktreeChatState } from '../tab-lifecycle';
 import {
   pendingTabCreation,
+  pendingTabCreationDetails,
   registerPendingTabCreation,
 } from '../pending-tab-creation';
 import {
@@ -260,6 +262,7 @@ import type { StateCreator } from 'zustand';
 import type {
   BranchTabResult,
   ChatState,
+  ChatTabDropTarget,
   ChatTabsSlice,
   ContinueTabOnProviderResult,
   HandoffSummaryRunOptions,
@@ -269,12 +272,15 @@ import {
   beginOptimisticTabClose,
   confirmOptimisticActiveTabSelection,
   confirmOptimisticTabClose,
+  isChatScopeCommandBlocked,
   isScopeRevisionedLive,
   revisionedChatStateSupported,
   rollbackOptimisticActiveTabSelection,
   rollbackOptimisticTabClose,
+  settleOptimisticTabClose,
   refreshChatScopeRevisioned,
   waitForChatScopeLive,
+  workflowRestoreRevisionDuringClose,
 } from './revisioned';
 import type { ChatCommandDisposition } from '../revisioned-commands';
 import {
@@ -443,6 +449,149 @@ async function createPersistedReplacementTab(
     approvalMode,
   };
 }
+
+function pinnedFirst(tabs: readonly ChatTab[]): ChatTab[] {
+  return [
+    ...tabs.filter((tab) => tab.pinned === true),
+    ...tabs.filter((tab) => tab.pinned !== true),
+  ];
+}
+
+function workflowTabRestoredAfterClose(
+  state: ChatState,
+  target: ChatActionTarget,
+  tabId: string,
+  closeToken: number,
+  closeRevision: number | undefined,
+): boolean {
+  if (
+    closeRevision === undefined ||
+    !isPipelineEditorTurnTarget(target.projectId, target.worktreeId)
+  ) {
+    return false;
+  }
+  // A newer pending Close can hide the restored tab from the projection.
+  const restoredRevision = workflowRestoreRevisionDuringClose(
+    closeToken,
+    tabId,
+  );
+  if (restoredRevision != null && restoredRevision > closeRevision) return true;
+  const key = worktreeKey(target);
+  const projectedRevision = state.chatStateSync[key]?.revision;
+  return (
+    projectedRevision != null &&
+    projectedRevision > closeRevision &&
+    state.worktreeChats[key]?.tabs.some((tab) => tab.id === tabId) === true
+  );
+}
+
+async function waitForWorkflowReorderCreations(
+  get: () => ChatState,
+  target: ChatActionTarget,
+): Promise<boolean> {
+  const { projectId, worktreeId } = target;
+  const key = worktreeKey(target);
+  while (await waitForChatScopeLive(projectId, worktreeId)) {
+    const tabs = get().worktreeChats[key]?.tabs ?? [];
+    const eagerCreations = tabs.flatMap(({ id, pendingInitialCreation }) => {
+      if (!pendingInitialCreation) return [];
+      const creation = pendingEagerChatCreation({
+        projectId,
+        worktreeId,
+        chatId: id,
+      });
+      return creation ? [creation] : [];
+    });
+    if (eagerCreations.length > 0) {
+      if ((await Promise.all(eagerCreations)).includes(false)) return false;
+      continue;
+    }
+    const creations = tabs.flatMap(({ id }) => {
+      const creation = pendingTabCreationDetails(projectId, worktreeId, id);
+      return creation ? [creation] : [];
+    });
+    if (creations.length === 0) return true;
+    const outcomes = await Promise.all(creations.map(({ promise }) => promise));
+    if (outcomes.some((outcome) => outcome !== 'accepted')) return false;
+    const projectedRevision = get().chatStateSync[key]?.revision;
+    if (
+      projectedRevision != null &&
+      creations.some((creation) => {
+        const revision = creation.getRevision();
+        return revision !== undefined && revision > projectedRevision;
+      })
+    ) {
+      refreshChatScopeRevisioned(projectId, worktreeId);
+    }
+  }
+  return false;
+}
+
+function orderAfterTabMove(
+  tabs: readonly ChatTab[],
+  fromTabId: string,
+  dropTarget: ChatTabDropTarget | null,
+): ChatTab[] | undefined {
+  if (dropTarget?.tabId === fromTabId) return;
+  // Archive restore can append a pinned tab after unpinned tabs.
+  const next = pinnedFirst(tabs);
+  const fromIndex = next.findIndex((tab) => tab.id === fromTabId);
+  if (fromIndex === -1) return;
+
+  const [moved] = next.splice(fromIndex, 1);
+  if (!moved) return;
+
+  let insertIndex = next.length;
+  if (dropTarget !== null) {
+    const anchorIndex = next.findIndex((tab) => tab.id === dropTarget.tabId);
+    if (anchorIndex === -1) return;
+    insertIndex = anchorIndex + (dropTarget.side === 'after' ? 1 : 0);
+  }
+
+  // Clamp the insertion to the dragged tab's pinned or unpinned section.
+  const pinnedCount = next.filter((tab) => tab.pinned === true).length;
+  insertIndex = moved.pinned
+    ? Math.min(insertIndex, pinnedCount)
+    : Math.max(insertIndex, pinnedCount);
+  if (insertIndex === fromIndex) return;
+
+  next.splice(insertIndex, 0, moved);
+  return next;
+}
+
+async function dispatchWorkflowTabChange(
+  get: () => ChatState,
+  target: ChatActionTarget,
+  command: Extract<
+    ChatCommand,
+    { type: 'chat.reorder_tabs' | 'chat.patch_tab_settings' }
+  >,
+  expectedRevision?: number,
+): Promise<boolean> {
+  let committedRevision: number | undefined;
+  const disposition = await get().dispatchChatCommand(target, command, {
+    ...(expectedRevision !== undefined ? { expectedRevision } : {}),
+    failureNotice: TAB_ORDER_FAILURE_NOTICE,
+    onResult: (result): void => {
+      committedRevision = result.revision;
+    },
+  });
+  if (disposition !== 'accepted' || committedRevision === undefined)
+    return true;
+  const { projectId, worktreeId } = target;
+  const key = worktreeKey(target);
+  const projected = get().chatStateSync[key];
+  if (!projected || projected.phase === 'hydrating') return false;
+  if (projected.revision != null && projected.revision >= committedRevision)
+    return true;
+
+  get().recoverChatScopeAfterReconnect(projectId, worktreeId);
+  return waitForChatScopeLive(projectId, worktreeId, {
+    minimumRevision: committedRevision,
+  });
+}
+
+const workflowTabReorders = new Map<string, Promise<boolean | void>>();
 
 /**
  * Remembers the last non-diff view mode of file tabs whose close succeeded.
@@ -635,13 +784,21 @@ function dispatchRevisionedTabActivation(
             sel.worktreeId,
             activationToken,
           ),
-        reconcile: (result): void =>
+        onResult: (result): void => {
+          // A Restore snapshot can keep a newer selection after replacing
+          // the command tracker. Its activation reply still settles it.
+          if (
+            result.outcome !== 'applied' &&
+            result.outcome !== 'already_applied'
+          )
+            return;
           confirmOptimisticActiveTabSelection(
             sel.projectId,
             sel.worktreeId,
             activationToken,
             result.revision,
-          ),
+          );
+        },
       },
     )
     .then((disposition) => {
@@ -5091,12 +5248,11 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
         tab.transcript?.committedMessageCount ??
         tab.messages.length) > 0;
 
+    const closeRequest = Symbol();
     const markClosePending = (): void => {
       set((state) => {
-        const current = state.closingChatTabs[key] ?? new Set<string>();
-        if (current.has(tabId)) return state;
-        const pending = new Set(current);
-        pending.add(tabId);
+        const pending = new Map(state.closingChatTabs[key]);
+        pending.set(tabId, closeRequest);
         return {
           closingChatTabs: {
             ...state.closingChatTabs,
@@ -5109,8 +5265,8 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
     const clearClosePending = (): void => {
       set((state) => {
         const current = state.closingChatTabs[key];
-        if (!current?.has(tabId)) return state;
-        const remaining = new Set(current);
+        if (current?.get(tabId) !== closeRequest) return state;
+        const remaining = new Map(current);
         remaining.delete(tabId);
         const closingChatTabs = { ...state.closingChatTabs };
         if (remaining.size === 0) {
@@ -5122,7 +5278,10 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
       });
     };
 
-    const finalizeClose = (resolvedReplacementTab?: ChatTab): void => {
+    const finalizeClose = (
+      resolvedReplacementTab?: ChatTab,
+      useCommittedProjection = false,
+    ): void => {
       const currentTab = get().worktreeChats[key]?.tabs.find(
         (t) => t.id === tabId,
       );
@@ -5149,6 +5308,22 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
         const wc = state.worktreeChats[key];
         if (!wc) return state;
 
+        const pending = {
+          pendingQuestions: removePendingQuestionsForChats(
+            state.pendingQuestions,
+            projectId,
+            worktreeId,
+            [tabId],
+          ),
+          pendingApprovals: removePendingApprovalsForChats(
+            state.pendingApprovals,
+            projectId,
+            worktreeId,
+            [tabId],
+          ),
+        };
+        if (useCommittedProjection) return pending;
+
         const remaining = wc.tabs.filter((t) => t.id !== tabId);
 
         let updated: WorktreeChatState | null = null;
@@ -5156,19 +5331,6 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
           if (!hydratedKeys.has(key)) {
             const nextChats = { ...state.worktreeChats };
             delete nextChats[key];
-            const nextPendingQuestions = removePendingQuestionsForChats(
-              state.pendingQuestions,
-              projectId,
-              worktreeId,
-              [tabId],
-            );
-            const nextPendingApprovals = removePendingApprovalsForChats(
-              state.pendingApprovals,
-              projectId,
-              worktreeId,
-              [tabId],
-            );
-
             let nextUnread = state.unreadWorktreeKeys;
             if (nextUnread.has(key)) {
               nextUnread = new Set(
@@ -5179,8 +5341,7 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
             return {
               worktreeChats: nextChats,
               unreadWorktreeKeys: nextUnread,
-              pendingQuestions: nextPendingQuestions,
-              pendingApprovals: nextPendingApprovals,
+              ...pending,
             };
           }
 
@@ -5236,18 +5397,7 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
         return {
           worktreeChats: { ...state.worktreeChats, [key]: updated },
           unreadWorktreeKeys: nextUnread,
-          pendingQuestions: removePendingQuestionsForChats(
-            state.pendingQuestions,
-            projectId,
-            worktreeId,
-            [tabId],
-          ),
-          pendingApprovals: removePendingApprovalsForChats(
-            state.pendingApprovals,
-            projectId,
-            worktreeId,
-            [tabId],
-          ),
+          ...pending,
         };
       });
       get().clearTabDraft(tabId);
@@ -5301,6 +5451,7 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
       const closeToken = beginOptimisticTabClose(projectId, worktreeId, [
         tabId,
       ]);
+      let closeRevision: number | undefined;
       void (async (): Promise<{
         disposition: ChatCommandDisposition;
         resolvedReplacementTab: ChatTab | undefined;
@@ -5327,6 +5478,9 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
               : {}),
           },
           {
+            onResult: (result): void => {
+              closeRevision = result.revision;
+            },
             rollback: (): void =>
               rollbackOptimisticTabClose(projectId, worktreeId, closeToken),
             reconcile: (result): void =>
@@ -5345,13 +5499,35 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
         return { disposition, resolvedReplacementTab };
       })()
         .then(({ disposition, resolvedReplacementTab }) => {
-          if (disposition === 'accepted') {
-            finalizeClose(resolvedReplacementTab);
+          const useCommittedProjection = isPipelineEditorTurnTarget(
+            projectId,
+            worktreeId,
+          );
+          if (
+            disposition === 'accepted' &&
+            !workflowTabRestoredAfterClose(
+              get(),
+              { projectId, worktreeId },
+              tabId,
+              closeToken,
+              closeRevision,
+            )
+          ) {
+            finalizeClose(resolvedReplacementTab, useCommittedProjection);
           }
+          if (
+            disposition === 'accepted' &&
+            useCommittedProjection &&
+            isChatScopeCommandBlocked(get(), projectId, worktreeId)
+          ) {
+            get().recoverChatScopeAfterReconnect(projectId, worktreeId);
+          }
+          settleOptimisticTabClose(closeToken, disposition === 'accepted');
           clearClosePending();
         })
         .catch((error: unknown) => {
           rollbackOptimisticTabClose(projectId, worktreeId, closeToken);
+          settleOptimisticTabClose(closeToken, false);
           clearClosePending();
           reportRendererConsoleError('Failed to prepare chat tab close', {
             error,
@@ -5553,6 +5729,7 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
       closeIds: string[],
       summaries: ArchivedChatSummary[] | null,
       resolvedReplacementTab?: ChatTab,
+      useCommittedProjection = false,
     ): void => {
       const closeIdSet = new Set(closeIds);
       const currentTabs = get().worktreeChats[key]?.tabs ?? [];
@@ -5577,6 +5754,24 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
         const current = state.worktreeChats[key];
         if (!current) return state;
 
+        const pending = {
+          pendingQuestions: removePendingQuestionsForChats(
+            state.pendingQuestions,
+            sel.projectId,
+            sel.worktreeId,
+            closeIdSet,
+          ),
+          pendingApprovals: removePendingApprovalsForChats(
+            state.pendingApprovals,
+            sel.projectId,
+            sel.worktreeId,
+            closeIdSet,
+          ),
+        };
+        // A newer Close can temporarily hide the last tab. Only the
+        // committed projection can decide whether it needs a replacement.
+        if (useCommittedProjection) return pending;
+
         const remaining = current.tabs.filter((t) => !closeIdSet.has(t.id));
 
         let updated: WorktreeChatState | null = null;
@@ -5584,19 +5779,6 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
           if (!hydratedKeys.has(key)) {
             const nextChats = { ...state.worktreeChats };
             delete nextChats[key];
-            const nextPendingQuestions = removePendingQuestionsForChats(
-              state.pendingQuestions,
-              sel.projectId,
-              sel.worktreeId,
-              closeIdSet,
-            );
-            const nextPendingApprovals = removePendingApprovalsForChats(
-              state.pendingApprovals,
-              sel.projectId,
-              sel.worktreeId,
-              closeIdSet,
-            );
-
             let nextUnread = state.unreadWorktreeKeys;
             if (nextUnread.has(key)) {
               nextUnread = new Set(
@@ -5607,8 +5789,7 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
             return {
               worktreeChats: nextChats,
               unreadWorktreeKeys: nextUnread,
-              pendingQuestions: nextPendingQuestions,
-              pendingApprovals: nextPendingApprovals,
+              ...pending,
               ...(summaries
                 ? {
                     archivedChats: { ...state.archivedChats, [key]: summaries },
@@ -5669,18 +5850,7 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
         return {
           worktreeChats: { ...state.worktreeChats, [key]: updated },
           unreadWorktreeKeys: nextUnread,
-          pendingQuestions: removePendingQuestionsForChats(
-            state.pendingQuestions,
-            sel.projectId,
-            sel.worktreeId,
-            closeIdSet,
-          ),
-          pendingApprovals: removePendingApprovalsForChats(
-            state.pendingApprovals,
-            sel.projectId,
-            sel.worktreeId,
-            closeIdSet,
-          ),
+          ...pending,
           ...(summaries
             ? { archivedChats: { ...state.archivedChats, [key]: summaries } }
             : {}),
@@ -5783,6 +5953,7 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
             targets.map((target) => target.tabId),
           );
           closeToken = activeCloseToken;
+          let closeRevision: number | undefined;
           const disposition = await get().dispatchChatCommand(
             { projectId: sel.projectId, worktreeId: sel.worktreeId },
             {
@@ -5798,6 +5969,9 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
                 : {}),
             },
             {
+              onResult: (result): void => {
+                closeRevision = result.revision;
+              },
               rollback: (): void =>
                 rollbackOptimisticTabClose(
                   sel.projectId,
@@ -5822,8 +5996,43 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
             );
           }
           if (disposition === 'accepted') {
-            finalizeClose(closeIds, null, resolvedReplacementTab);
+            const current = get();
+            const useCommittedProjection = isPipelineEditorTurnTarget(
+              sel.projectId,
+              sel.worktreeId,
+            );
+            const stillClosed = closeIds.filter(
+              (tabId) =>
+                !workflowTabRestoredAfterClose(
+                  current,
+                  sel,
+                  tabId,
+                  activeCloseToken,
+                  closeRevision,
+                ),
+            );
+            if (stillClosed.length > 0) {
+              finalizeClose(
+                stillClosed,
+                null,
+                resolvedReplacementTab,
+                useCommittedProjection,
+              );
+            }
+            if (
+              useCommittedProjection &&
+              isChatScopeCommandBlocked(get(), sel.projectId, sel.worktreeId)
+            ) {
+              get().recoverChatScopeAfterReconnect(
+                sel.projectId,
+                sel.worktreeId,
+              );
+            }
           }
+          settleOptimisticTabClose(
+            activeCloseToken,
+            disposition === 'accepted',
+          );
         })
         .catch((error: unknown) => {
           if (closeToken !== undefined) {
@@ -5832,6 +6041,7 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
               sel.worktreeId,
               closeToken,
             );
+            settleOptimisticTabClose(closeToken, false);
           }
           reportRendererConsoleError('Failed to prepare bulk chat tab close', {
             error,
@@ -6009,61 +6219,62 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
     }
   },
 
-  reorderTabs: (fromTabId, beforeTabId, target): void => {
-    const sel = target ?? get().selectedWorktree;
-    if (!sel) return;
-    if (beforeTabId === fromTabId) return;
+  reorderTabs: (fromTabId, dropTarget, target): void => {
+    const state = get();
+    const sel = target ?? state.selectedWorktree;
+    if (!sel || dropTarget?.tabId === fromTabId) return;
+    const { projectId, worktreeId } = sel;
+    if (isChatScopeCommandBlocked(state, projectId, worktreeId)) return;
 
     const key = worktreeKey(sel);
-    set((state) => {
-      const wc = state.worktreeChats[key];
-      if (!wc) return state;
+    const revisioned = isScopeRevisionedLive(state, projectId, worktreeId);
+    if (revisioned && isPipelineEditorTurnTarget(projectId, worktreeId)) {
+      // Keep only the gesture until earlier writes have been projected.
+      const predecessor = workflowTabReorders.get(key) ?? Promise.resolve();
+      const pending = predecessor
+        .then(async (previous) => {
+          // A queued gesture must not use the order before an earlier commit.
+          if (previous === false) return false;
+          if (!(await waitForWorkflowReorderCreations(get, sel))) return;
+          const current = get();
+          const scope = current.chatStateSync[key];
+          const chat = current.worktreeChats[key];
+          if (scope?.phase !== 'live' || scope.revision === null || !chat)
+            return;
+          const next = orderAfterTabMove(chat.tabs, fromTabId, dropTarget);
+          if (!next) return;
+          return dispatchWorkflowTabChange(
+            get,
+            sel,
+            { type: 'chat.reorder_tabs', tabIds: next.map(({ id }) => id) },
+            scope.revision,
+          );
+        })
+        .catch((error: unknown) => {
+          reportClientAppError(error, { source: 'chat_tabs.reorder_workflow' });
+          return false;
+        })
+        .finally(() => {
+          if (workflowTabReorders.get(key) === pending)
+            workflowTabReorders.delete(key);
+        });
+      workflowTabReorders.set(key, pending);
+      return;
+    }
 
-      const fromIndex = wc.tabs.findIndex((t) => t.id === fromTabId);
-      if (fromIndex === -1) return state;
-
-      const next = wc.tabs.slice();
-      const [moved] = next.splice(fromIndex, 1);
-      if (!moved) return state;
-
-      let insertIndex: number;
-      if (beforeTabId === null) {
-        insertIndex = next.length;
-      } else {
-        const idx = next.findIndex((t) => t.id === beforeTabId);
-        if (idx === -1) return state;
-        insertIndex = idx;
-      }
-
-      // Pinned tabs occupy positions [0, pinnedCount); unpinned tabs occupy
-      // [pinnedCount, end). Clamp the insertion so a drag never crosses the
-      // boundary in the array sense.
-      const pinnedCount = next.filter((t) => t.pinned === true).length;
-      if (moved.pinned === true) {
-        insertIndex = Math.min(insertIndex, pinnedCount);
-      } else {
-        insertIndex = Math.max(insertIndex, pinnedCount);
-      }
-
-      if (insertIndex === fromIndex) return state;
-
-      next.splice(insertIndex, 0, moved);
-      const updated = { ...wc, tabs: next };
-      return {
-        worktreeChats: { ...state.worktreeChats, [key]: updated },
-      };
+    const wc = state.worktreeChats[key];
+    if (!wc) return;
+    const next = orderAfterTabMove(wc.tabs, fromTabId, dropTarget);
+    if (!next) return;
+    set({
+      worktreeChats: { ...state.worktreeChats, [key]: { ...wc, tabs: next } },
     });
-    // Durable ordering is main-owned; commit the full resulting order.
-    if (isScopeRevisionedLive(get(), sel.projectId, sel.worktreeId)) {
-      const orderedIds =
-        get().worktreeChats[key]?.tabs.map((tab) => tab.id) ?? [];
-      if (orderedIds.length > 0) {
-        void get().dispatchChatCommand(
-          { projectId: sel.projectId, worktreeId: sel.worktreeId },
-          { type: 'chat.reorder_tabs', tabIds: orderedIds },
-          { failureNotice: TAB_ORDER_FAILURE_NOTICE },
-        );
-      }
+    if (revisioned) {
+      void state.dispatchChatCommand(
+        sel,
+        { type: 'chat.reorder_tabs', tabIds: next.map(({ id }) => id) },
+        { failureNotice: TAB_ORDER_FAILURE_NOTICE },
+      );
     }
   },
 
@@ -6071,19 +6282,34 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
     const sel = target ?? get().selectedWorktree;
     if (!sel) return;
     const key = worktreeKey(sel);
+    const state = get();
+    if (isChatScopeCommandBlocked(state, sel.projectId, sel.worktreeId)) return;
+    if (
+      isPipelineEditorTurnTarget(sel.projectId, sel.worktreeId) &&
+      isScopeRevisionedLive(state, sel.projectId, sel.worktreeId)
+    ) {
+      const tab = state.worktreeChats[key]?.tabs.find(({ id }) => id === tabId);
+      if (!tab || (tab.pinned === true) === pinned) return;
+      void dispatchWorkflowTabChange(get, sel, {
+        type: 'chat.patch_tab_settings',
+        tabId,
+        patch: { pinned },
+      }).catch((error: unknown) => {
+        reportClientAppError(error, { source: 'chat_tabs.pin_workflow' });
+      });
+      return;
+    }
     let changed = false;
     set((state) => {
       const wc = state.worktreeChats[key];
       if (!wc) return state;
-      const fromIndex = wc.tabs.findIndex((t) => t.id === tabId);
-      if (fromIndex === -1) return state;
-      const current = wc.tabs[fromIndex];
+      const current = wc.tabs.find((tab) => tab.id === tabId);
+      if (!current) return state;
       const currentPinned = current.pinned === true;
       if (currentPinned === pinned) return state;
       changed = true;
 
-      const remaining = wc.tabs.slice();
-      remaining.splice(fromIndex, 1);
+      const next = pinnedFirst(wc.tabs.filter((tab) => tab.id !== tabId));
       const updatedTab: ChatTab = pinned
         ? { ...current, pinned: true }
         : ((): ChatTab => {
@@ -6095,8 +6321,7 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
       // Boundary between pinned and unpinned tabs in the remaining list.
       // Pinning lands at the end of the pinned section; unpinning lands at
       // the start of the unpinned section. Both resolve to the same index.
-      const insertIndex = remaining.filter((t) => t.pinned === true).length;
-      const next = remaining.slice();
+      const insertIndex = next.filter((tab) => tab.pinned === true).length;
       next.splice(insertIndex, 0, updatedTab);
 
       const updated = { ...wc, tabs: next };

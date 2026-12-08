@@ -1591,6 +1591,8 @@ export interface PersistedCommandReceipt {
   reason?: string;
   /** The `archivedAt` of the archive entries an archiving command wrote. */
   archivedAt?: string;
+  /** Host-only revocation intent for the workflow chats removed by this close. */
+  workflowClosedChatIds?: string[];
   portalSend?: RemoteControlChatSendIdentity;
   /**
    * Host-only acceptance facts for a trusted agent send, so a replayed or

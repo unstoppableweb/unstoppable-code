@@ -3974,7 +3974,6 @@ export class ChatDeltaJournalWriter {
           undefined,
         );
         const { frame } = prepared.encoded;
-        await input.preparePublish?.();
         const handle = await open(this.journalPath, 'r+');
         try {
           if (
@@ -3984,8 +3983,9 @@ export class ChatDeltaJournalWriter {
             )
           )
             await this.boundary('receipt-effect');
-          // Keep the authorization decision at the exact publication
-          // boundary, as version 2 transactions do before their rename.
+          // Finish file setup before checking publication authority. After the
+          // async check, start the append with only synchronous guards.
+          await input.preparePublish?.();
           input.beforePublish?.();
           wrote = true;
           await writeAt(handle, frame, state.journalBytes);

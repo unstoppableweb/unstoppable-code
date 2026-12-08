@@ -1,7 +1,6 @@
 import {
   CORE_GUARDED_SETTINGS_INSTRUCTION_DEFINITIONS,
   type CanopyCallerDescriptor,
-  type CoreWorkspaceHooksUpdateParams,
 } from '@canopy/protocol/canopy-core';
 import { parseWorkspaceContext } from '@canopy/protocol/workspace-context';
 import {
@@ -20,14 +19,8 @@ import {
   type W5DaemonMetadataBinding,
   type W5DaemonMetadataBindingOptions,
 } from './daemon-binding';
-import type {
-  HookAction,
-  HookInputMap,
-} from '../../workspace/workspace-config-types';
-import {
-  ScriptHookSettingsRefusedError,
-  type WorkspaceHooksChange,
-} from './settings';
+import { hooksChange, type StoredHookActionGuard } from './hook-change';
+import { ScriptHookSettingsRefusedError } from './settings';
 
 /** The workspace writes the daemon hosts for its desktop peer (CAN-4413). */
 export const W5_HOSTED_HOOK_SETTINGS_OPERATIONS: readonly string[] = [
@@ -88,59 +81,6 @@ async function admitWorkspace(
       'not-found',
       `Project ${workspaceId} not found.`,
     );
-}
-
-type WireHookMap = NonNullable<
-  Extract<
-    CoreWorkspaceHooksUpdateParams['change'],
-    { kind: 'replace' }
-  >['hooks']
->;
-
-type StoredHookActionGuard = (action: unknown) => action is HookAction;
-
-/**
- * A wire hook map as the desktop stores it. An action the stored read would
- * drop is refused before any key is used, as Electron main's host refuses it.
- */
-function hookMap(
-  map: WireHookMap | undefined,
-  isStoredHookAction: StoredHookActionGuard,
-): HookInputMap | undefined {
-  if (map === undefined) return undefined;
-  const hooks: HookInputMap = {};
-  for (const [trigger, actions] of Object.entries(map)) {
-    if (actions === null) {
-      hooks[trigger] = null;
-      continue;
-    }
-    const stored: HookAction[] = [];
-    for (const action of actions) {
-      if (!isStoredHookAction(action))
-        throw new ScriptHookSettingsRefusedError(
-          'invalid-request',
-          'A hook action is not valid.',
-        );
-      stored.push(action);
-    }
-    hooks[trigger] = stored;
-  }
-  return hooks;
-}
-
-function hooksChange(
-  change: CoreWorkspaceHooksUpdateParams['change'],
-  isStoredHookAction: StoredHookActionGuard,
-): WorkspaceHooksChange {
-  return change.kind === 'replace'
-    ? { kind: 'replace', hooks: hookMap(change.hooks, isStoredHookAction) }
-    : {
-        kind: 'repositories',
-        repos: change.repos.map((repo) => ({
-          repoId: repo.repoId,
-          hooks: hookMap(repo.hooks, isStoredHookAction),
-        })),
-      };
 }
 
 /** A peer-supplied context: a serialized workspace context or `null`. */

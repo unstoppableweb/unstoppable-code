@@ -52,7 +52,10 @@ import {
   noteTerminalRecordSession,
 } from './record-client';
 import { terminalOutputDemand } from './output-demand';
-import { createTerminalWindowAdmission } from './window-admission';
+import {
+  createTerminalWindowAdmission,
+  wireTerminalOutputDemand,
+} from './window-admission';
 import { createDesktopTerminalHost, workerTerminal } from './worker-terminal';
 
 /**
@@ -507,6 +510,11 @@ async function sendable(
   return opened;
 }
 
+const outputDemandWiring = wireTerminalOutputDemand(
+  () => terminalWindowAdmission,
+  terminalOutputDemand,
+);
+
 /** Main's admission of its own windows to the daemon terminals it mirrors. */
 export const terminalWindowAdmission = createTerminalWindowAdmission({
   session,
@@ -520,6 +528,7 @@ export const terminalWindowAdmission = createTerminalWindowAdmission({
   },
   createId: randomUUID,
   log: (message, details): void => logMainProcessWarn(message, details),
+  granting: outputDemandWiring.granting,
 });
 
 /**
@@ -689,9 +698,7 @@ const transport: RemoteTerminalTransport = {
  */
 export const daemonTerminalOutputDemand = {
   wantsOutput: (terminalId: string): boolean =>
-    terminalOutputDemand.wants(terminalId, (target, id) =>
-      terminalWindowAdmission.reads(target, id),
-    ),
+    terminalOutputDemand.wants(terminalId, outputDemandWiring.readsDirectly),
   connect: (daemon: RemoteTerminals): (() => void) =>
     terminalOutputDemand.onChange((terminalId) => {
       daemon.outputDemandChanged(terminalId);

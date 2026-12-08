@@ -88,7 +88,6 @@ export function WorkflowsPage({ tab }: WorkflowsPageProps): JSX.Element {
       <div ref={pageRef} className="h-full w-full" data-testid="page-workflows">
         <Suspense fallback={null}>
           <PipelinesPage
-            assistantEnabled={tab === 'workflows-library'}
             renderList={(pipelines) => (
               <AutomationsPage
                 renderBody={(automations) =>

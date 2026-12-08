@@ -467,8 +467,8 @@ export function createWindowTerminalRouter(
       return;
     }
     if (!granted) {
-      route.phase = 'relay';
-      flushHeld(route);
+      // Main read none of its bytes while granting (CAN-7051).
+      await toRelay(route);
       return;
     }
     route.grant = granted;

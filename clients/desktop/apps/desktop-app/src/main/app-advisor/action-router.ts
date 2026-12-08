@@ -1,11 +1,19 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { BRAND } from '@canopy/brand/current';
 import { z } from 'zod';
 import { scriptPreferencesActionSchema } from '@canopy/agent-actions/families/settings/script-preferences';
-import type { AdvisorActionRuns } from '@canopy/core-runtime/node/agent/advisor';
+import type {
+  AdvisorActionRunOutcome,
+  AdvisorActionRunRequest,
+  AdvisorActionRuns,
+} from '@canopy/core-runtime/node/agent/advisor';
 import { appAdvisorActionDisposition } from '@canopy/desktop-shared/lib/app-advisor-action-dispositions';
+import { PIPELINE_ASSISTANT_CREATION_UNCONFIRMED_MESSAGE } from '@canopy/desktop-shared/lib/app-advisor-replay';
 import type { CanopyJsonValue } from '@canopy/protocol/canopy-core';
-import type { AppAdvisorActionResponse } from '@canopy/desktop-shared/types';
+import type {
+  AppAdvisorActionResponse,
+  AppAdvisorWorkflowAssistantRoute,
+} from '@canopy/desktop-shared/types';
 import { executeDesktopAgentActionTool } from '../agent-actions/desktop-surface';
 import { dispatchDesktopEditorSetupReview } from '../agent-actions/desktop-editor-setup-port';
 import { dispatchDesktopCloudChats } from '../agent-actions/desktop-cloud-chats-port';
@@ -22,7 +30,13 @@ import type {
   AgentResourceActionRuntime,
 } from '../canopy-tools/resource-actions';
 import { readLocalFileContent } from '../ipc/file-preview';
-import { routeRendererToolRequest } from '../ipc/app-advisor';
+import {
+  APP_ADVISOR_CANCELLED_MESSAGE,
+  readCompletedAppAdvisorRendererTool,
+  routeRendererToolRequest,
+  type AppAdvisorPipelineAssistantContext,
+  type ReadAppAdvisorPipelineAssistantContext,
+} from '../ipc/app-advisor';
 import { localMainWindowServes } from '../agents/interface-tool-binding';
 import { resolveWorktreeCwd } from '../lib/resolve-worktree';
 import { validateAbsolutePath, validateId } from '../lib/validation';
@@ -95,11 +109,75 @@ function respond(
   return { text: jsonText(response), isError: response.ok !== true };
 }
 
+const TAB_CREATION_ID = z.object({ chatId: z.string().max(256) });
+
+function respondToTabCreation(
+  response: AppAdvisorActionResponse,
+): CanopyInjectedToolTextResult {
+  const result = respond(response);
+  if (result.text.length <= REPLAY_TEXT_LIMIT) return result;
+  const tab = TAB_CREATION_ID.safeParse(response.result);
+  // Keep the creation and first-send receipts when the tab list or UI
+  // envelope would take the result over the ledger's replay limit.
+  return respond({
+    requestId: response.requestId,
+    ok: response.ok,
+    ...(tab.success ? { result: { chatId: tab.data.chatId, tabs: null } } : {}),
+    ...(response.error
+      ? {
+          error: {
+            code: response.error.code,
+            message: response.error.message.slice(0, 4096),
+            retryable: response.error.retryable,
+          },
+        }
+      : {}),
+  });
+}
+
+const RETRYABLE_TAB_CREATION = z.object({
+  ok: z.literal(false),
+  error: z.object({ retryable: z.literal(true) }),
+});
+const INTERRUPTED_TAB_CREATION = z.object({
+  ok: z.literal(false),
+  error: z.union([
+    z.object({ code: z.literal('timeout') }),
+    z.object({
+      code: z.literal('execution_failed'),
+      message: z.enum([
+        APP_ADVISOR_CANCELLED_MESSAGE,
+        PIPELINE_ASSISTANT_CREATION_UNCONFIRMED_MESSAGE,
+      ]),
+      retryable: z.literal(false).optional(),
+    }),
+  ]),
+});
+
+/** A canonical chat ID that can be found from the original attempt after a lost reply. */
+function workflowAssistantCreationTabId(key: string): string {
+  const hash = createHash('sha256')
+    .update('workflow-assistant-tab\0')
+    .update(key)
+    .digest('hex');
+  return `${hash.slice(0, 8)}-${hash.slice(8, 12)}-8${hash.slice(13, 16)}-a${hash.slice(17, 20)}-${hash.slice(20, 32)}`;
+}
+
 function recorded(result: CanopyInjectedToolTextResult): RecordedText {
   return {
     text: result.text,
     ...(result.isError !== undefined ? { isError: result.isError } : {}),
   };
+}
+
+function settledActionText(
+  outcome: AdvisorActionRunOutcome<RecordedText> | null,
+): RecordedText | undefined {
+  return outcome?.status === 'ran' ||
+    outcome?.status === 'replayed' ||
+    outcome?.status === 'joined'
+    ? outcome.result
+    : undefined;
 }
 
 function decodeTextResult(outcome: unknown): RecordedText | null {
@@ -224,6 +302,61 @@ function remoteRouted(
   );
 }
 
+async function readRecoveredWorkflowAssistantCreation(
+  route: AppAdvisorWorkflowAssistantRoute | undefined,
+  readContext: ReadAppAdvisorPipelineAssistantContext | undefined,
+  originChatId: string,
+  chatId: string,
+  requestId: string,
+  hasInitialMessage: boolean,
+): Promise<AppAdvisorActionResponse | undefined> {
+  if (!route || !readContext) return undefined;
+  try {
+    const { mainAdvisorChatReadHost } =
+      await import('./advisor-chat-read-host');
+    const reads = mainAdvisorChatReadHost({
+      chatId: originChatId,
+      readUiState: () => Promise.resolve(null),
+      readPipelineAssistantContext: async () => {
+        const context = await readContext();
+        if (
+          context?.ownerKey === route.ownerKey &&
+          context.selectionRevision === route.selectionRevision &&
+          context.routeKey === route.routeKey &&
+          context.displayedScopeId === route.displayedScopeId
+        )
+          return context;
+        return undefined;
+      },
+    });
+    const target = await reads.pipelineAssistantScope();
+    const state = await reads.readTabs(target.projectId, target.worktreeId);
+    if (
+      !state?.tabs.some((tab) => tab.id === chatId) ||
+      !target.isCurrent?.() ||
+      (target.isRouteCurrent && !(await target.isRouteCurrent()))
+    )
+      return undefined;
+    if (!hasInitialMessage)
+      return { requestId, ok: true, result: { chatId, tabs: null } };
+    // The canonical tab proves creation, but cannot prove send delivery.
+    return {
+      requestId,
+      ok: false,
+      error: {
+        code: 'execution_failed',
+        message:
+          'The chat was created. Check it before resending the initial message.',
+        retryable: false,
+      },
+      result: { chatId },
+    };
+  } catch {
+    // A failed canonical read leaves the original creation outcome uncertain.
+    return undefined;
+  }
+}
+
 function defaultRuns(): AdvisorActionRuns | null {
   return getActiveDesktopRuntimeIfAccepting()?.appAdvisorActions ?? null;
 }
@@ -281,6 +414,49 @@ export async function routeAppAdvisorAction(
       });
   }
 
+  let workflowAssistantRoute: AppAdvisorWorkflowAssistantRoute | undefined;
+  let readWorkflowAssistantContext:
+    | ReadAppAdvisorPipelineAssistantContext
+    | undefined;
+  if (action.type === 'pipeline-assistant-chat.create_tab') {
+    const bound = (
+      call.context?.interfaceTools ?? (await runtime.boundInterfaceTools())
+    ).includes('ui.get_current_ui_state');
+    readWorkflowAssistantContext = async (): Promise<
+      AppAdvisorPipelineAssistantContext | undefined
+    > =>
+      (
+        await runtime.requestUiStateForTool({
+          bound,
+          ...(signal ? { signal } : {}),
+        })
+      ).pipelineAssistantContext;
+    const context = await readWorkflowAssistantContext();
+    if (
+      !context?.routeKey ||
+      !context.displayedScopeId ||
+      context.routeKey === 'library'
+    )
+      return respond({
+        requestId,
+        ok: false,
+        error: {
+          code: 'surface_unavailable',
+          message:
+            'Open a workflow in the editor before creating an assistant tab.',
+          retryable: true,
+        },
+      });
+    workflowAssistantRoute = {
+      ownerKey: context.ownerKey,
+      selectionRevision: context.selectionRevision,
+      routeKey: context.routeKey,
+      ...(context.displayedScopeId
+        ? { displayedScopeId: context.displayedScopeId }
+        : {}),
+    };
+  }
+
   // CAN-6008 (CAN-4133 N2): credential and remote-access actions run in main
   // only while this session binds the presentation tool and this computer's
   // own main window serves it. A headless turn, a chat a connected computer
@@ -301,7 +477,11 @@ export async function routeAppAdvisorAction(
       });
   }
 
-  const execute = async (): Promise<CanopyInjectedToolTextResult> => {
+  const execute = async (
+    rendererRequestId = requestId,
+    creationTabId?: string,
+    onLateResponse?: (response: AppAdvisorActionResponse) => Promise<void>,
+  ): Promise<CanopyInjectedToolTextResult> => {
     if (
       action.type === 'cloud_chats.list' ||
       action.type === 'cloud_chats.open'
@@ -544,14 +724,33 @@ export async function routeAppAdvisorAction(
             ),
         ),
       );
-    return respond(
-      await runtime.dispatchRendererAction(
-        action,
-        call.expectedUiRevision,
-        requestId,
-        signal,
-      ),
+    const workflowRouteArgs: [
+      AppAdvisorWorkflowAssistantRoute?,
+      ((response: AppAdvisorActionResponse) => Promise<void>)?,
+    ] = workflowAssistantRoute
+      ? [{ ...workflowAssistantRoute, creationTabId }, onLateResponse]
+      : [];
+    const response = await runtime.dispatchRendererAction(
+      action,
+      call.expectedUiRevision,
+      rendererRequestId,
+      signal,
+      ...workflowRouteArgs,
     );
+    if (action.type === 'pipeline-assistant-chat.create_tab') {
+      if (!response.ok && response.error?.code === 'timeout')
+        return respondToTabCreation({
+          ...response,
+          requestId,
+          error: {
+            code: 'timeout',
+            message: PIPELINE_ASSISTANT_CREATION_UNCONFIRMED_MESSAGE,
+            retryable: false,
+          },
+        });
+      return respondToTabCreation({ ...response, requestId });
+    }
+    return respond({ ...response, requestId });
   };
 
   if (
@@ -583,15 +782,27 @@ export async function routeAppAdvisorAction(
   });
   const runs = (deps?.runs ?? defaultRuns)();
   if (!runs) return unrecordedResponse;
-  const outcome = await runs.run<RecordedText>({
+  const idempotencyKey = call.toolUseId
+    ? `app-advisor-action:${destination.chatId}:${call.toolUseId}`
+    : `app-advisor-action:${destination.chatId}:untracked:${randomUUID()}`;
+  const runRequest = (
+    key: string,
+    rendererRequestId: string,
+  ): AdvisorActionRunRequest<RecordedText> => ({
     caller,
-    idempotencyKey: call.toolUseId
-      ? `app-advisor-action:${destination.chatId}:${call.toolUseId}`
-      : `app-advisor-action:${destination.chatId}:untracked:${randomUUID()}`,
+    idempotencyKey: key,
     fingerprintInput: {
       type: action.type,
       action: z.json().parse(JSON.parse(JSON.stringify(action))),
       expectedUiRevision: call.expectedUiRevision ?? null,
+      ...(workflowAssistantRoute
+        ? {
+            workflowAssistantScope: {
+              ownerKey: workflowAssistantRoute.ownerKey,
+              scopeId: workflowAssistantRoute.displayedScopeId ?? 'library',
+            },
+          }
+        : {}),
     },
     scope: {
       workspaceId: destination.projectId,
@@ -600,7 +811,20 @@ export async function routeAppAdvisorAction(
     },
     actionType: action.type,
     decode: decodeTextResult,
-    effect: async () => recorded(await execute()),
+    effect: async () => {
+      if (!workflowAssistantRoute)
+        return recorded(await execute(rendererRequestId));
+      const tabId = workflowAssistantCreationTabId(key);
+      return recorded(
+        await execute(rendererRequestId, tabId, async (response) => {
+          if (!INTERRUPTED_TAB_CREATION.safeParse(response).success)
+            await recordCreationReceipt(
+              definitiveRequest(tabId, rendererRequestId),
+              response,
+            );
+        }),
+      );
+    },
     storeAs: (result) =>
       result.text.length <= REPLAY_TEXT_LIMIT
         ? result
@@ -609,9 +833,123 @@ export async function routeAppAdvisorAction(
             ...(result.isError === true ? { isError: true } : {}),
           },
   });
+  const definitiveRequest = (
+    tabId: string,
+    rendererRequestId: string,
+  ): AdvisorActionRunRequest<RecordedText> =>
+    runRequest(`app-advisor-tab-create-definitive:${tabId}`, rendererRequestId);
+  const recordCreationReceipt = async (
+    request: AdvisorActionRunRequest<RecordedText>,
+    response: AppAdvisorActionResponse,
+  ): Promise<RecordedText | undefined> => {
+    const receipt = recorded(
+      respondToTabCreation({
+        requestId,
+        ok: response.ok,
+        result: response.result,
+        error: response.error,
+      }),
+    );
+    return settledActionText(
+      await runs.run({ ...request, effect: () => Promise.resolve(receipt) }),
+    );
+  };
+  const reconcileCreation = async (
+    key: string,
+    rendererRequestId: string,
+  ): Promise<RecordedText | undefined> => {
+    // A snapshot proves tab creation alone. Keep its receipt as a fallback
+    // so a later renderer reply can durably settle the first send.
+    const tabId = workflowAssistantCreationTabId(key);
+    const definitive = definitiveRequest(tabId, rendererRequestId);
+    const finalReceipt = settledActionText(await runs.lookup(definitive));
+    if (finalReceipt) return finalReceipt;
+
+    const readLate = (): AppAdvisorActionResponse | undefined => {
+      const response = readCompletedAppAdvisorRendererTool(
+        rendererRequestId,
+        destination.chatId,
+      );
+      return response && !INTERRUPTED_TAB_CREATION.safeParse(response).success
+        ? response
+        : undefined;
+    };
+    const late = readLate();
+    if (late) return recordCreationReceipt(definitive, late);
+
+    // This key also holds the reconciliation receipts from earlier builds.
+    const provisional = runRequest(
+      `app-advisor-tab-create-reconciled:${tabId}`,
+      rendererRequestId,
+    );
+    const prior = settledActionText(await runs.lookup(provisional));
+    const recovered = prior
+      ? undefined
+      : await readRecoveredWorkflowAssistantCreation(
+          workflowAssistantRoute,
+          readWorkflowAssistantContext,
+          destination.chatId,
+          tabId,
+          requestId,
+          action.type === 'pipeline-assistant-chat.create_tab' &&
+            Boolean(action.initialMessage?.trim()),
+        );
+    const completedDuringRead = readLate();
+    if (completedDuringRead)
+      return recordCreationReceipt(definitive, completedDuringRead);
+
+    const fallback = recovered
+      ? await recordCreationReceipt(provisional, recovered)
+      : prior;
+    // A concurrent replay can have recorded the definitive reply and its
+    // cache entry can already be gone by the time the snapshot is recorded.
+    return settledActionText(await runs.lookup(definitive)) ?? fallback;
+  };
+
+  let rendererRequestId = requestId;
+  let attemptKey = idempotencyKey;
+  let outcome = await runs.run(runRequest(attemptKey, rendererRequestId));
+  // Recover a committed tab before returning an interrupted attempt, even
+  // on its first call. Only a replay can start a retry.
+  for (
+    let attempt = 1;
+    action.type === 'pipeline-assistant-chat.create_tab' &&
+    signal?.aborted !== true &&
+    (outcome.status === 'ran' ||
+      outcome.status === 'joined' ||
+      outcome.status === 'replayed') &&
+    outcome.result.text.startsWith('{');
+    attempt++
+  ) {
+    const response: unknown = JSON.parse(outcome.result.text);
+    const interrupted = INTERRUPTED_TAB_CREATION.safeParse(response).success;
+    const reconciled = interrupted
+      ? await reconcileCreation(attemptKey, rendererRequestId)
+      : undefined;
+    const canRetry = RETRYABLE_TAB_CREATION.safeParse(
+      reconciled?.text.startsWith('{') ? JSON.parse(reconciled.text) : response,
+    ).success;
+    if (reconciled && (!canRetry || outcome.status !== 'replayed'))
+      return toolResult(reconciled);
+    if (outcome.status !== 'replayed' || (!canRetry && !interrupted)) break;
+
+    attemptKey = `app-advisor-tab-create-retry:${destination.chatId}:${requestId}:${attempt}`;
+    rendererRequestId = createHash('sha256').update(attemptKey).digest('hex');
+    const next = runRequest(attemptKey, rendererRequestId);
+    // An already-admitted retry remains readable even if the previous
+    // attempt's receipt was never reconciled.
+    const admitRetry = canRetry && !signal?.aborted;
+    const nextOutcome = admitRetry
+      ? await runs.run(next)
+      : await runs.lookup(next);
+    if (!nextOutcome || (!admitRetry && nextOutcome.status === 'unavailable'))
+      break;
+    outcome = nextOutcome;
+  }
   switch (outcome.status) {
     case 'ran':
     case 'replayed':
+    case 'joined':
       return toolResult(outcome.result);
     case 'conflict':
       return respond({

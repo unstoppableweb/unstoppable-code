@@ -33,7 +33,8 @@ export interface PanelAddTabMenuViewEntry {
   /** Optional React key when multiple rows intentionally share one test id. */
   readonly key?: string;
   readonly testId: string;
-  readonly label: string;
+  /** Text, or text with a replay-blocked name in it. */
+  readonly label: ReactNode;
   /** The label is user content (a plan's title): session replay masks it. */
   readonly labelPrivate?: boolean;
   readonly icon: ReactNode;

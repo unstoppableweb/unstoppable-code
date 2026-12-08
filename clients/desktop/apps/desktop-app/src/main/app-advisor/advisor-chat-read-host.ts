@@ -6,6 +6,7 @@ import {
   type ChatStateSnapshot,
   type PersistedChatMessage,
 } from '@canopy/desktop-shared/types';
+import type { ReadAppAdvisorPipelineAssistantContext } from '../ipc/app-advisor';
 import { getActiveDesktopRuntime } from '../canopy-runtime/desktop-runtime';
 import { LOCAL_DESKTOP_AUTHORITY_ID } from '../canopy-runtime/desktop-runtime-identity';
 import { listAttachmentsForIpc } from '../canopy-runtime/workspace-item-attachments-dispatch';
@@ -15,7 +16,16 @@ import {
 } from '../canopy-runtime/workspace-item-notes-dispatch';
 import { readCollectionIndex } from '../collections/collection-store';
 import { getActiveChatIds } from '../agents/session-manager';
-import { resolveWorkflowChatScopeForRenderer } from '../pipeline-editor/workflow-scope-resolution';
+import {
+  locateWorkflowAssistantChat,
+  parseWorkflowChatLocator,
+  resolveWorkflowChatScopeForRenderer,
+} from '../pipeline-editor/workflow-scope-resolution';
+import {
+  selectedWorkflowOwnerNow,
+  selectedWorkflowSelectionRevisionNow,
+} from '../pipeline-editor/workflow-scope-access';
+import { serializeWorkspaceContext } from '@canopy/protocol/workspace-context';
 import { toArchivedChatSummary } from '../lib/chat-archives';
 import { serializeChatProjectOperation } from '../lib/chat-project-operation-queue';
 import { listWorkEntries } from '../lib/cowork-work-entries';
@@ -43,13 +53,90 @@ import {
   filterStoredSkillContexts,
 } from '../skills/skill-install-context';
 import { loadSkills } from '../skills/skill-service';
-import type {
-  AdvisorChatReadHost,
-  AdvisorStoredChatTab,
+import {
+  PipelineAssistantWorkflowRequiredError,
+  type AdvisorChatReadHost,
+  type AdvisorStoredChatTab,
+  type ScopeTarget,
 } from './advisor-chat-reads';
 
 /** Pages before a transcript read stops; each page holds at most 100 rows. */
 const MAX_TRANSCRIPT_PAGES = 1_000;
+
+export async function resolvePipelineAssistantTarget(
+  readContext?: ReadAppAdvisorPipelineAssistantContext,
+  chatId?: string,
+): Promise<ScopeTarget> {
+  const owner = selectedWorkflowOwnerNow();
+  if (owner === null) throw new Error('No workflow owner selected.');
+  const ownerKey = serializeWorkspaceContext(owner);
+  const revision = selectedWorkflowSelectionRevisionNow();
+  const isCurrent = (): boolean => {
+    const current = selectedWorkflowOwnerNow();
+    return (
+      current !== null &&
+      serializeWorkspaceContext(current) === ownerKey &&
+      selectedWorkflowSelectionRevisionNow() === revision
+    );
+  };
+  if (chatId !== undefined) {
+    const match = await locateWorkflowAssistantChat(owner, chatId, (): void => {
+      if (!isCurrent())
+        throw new Error('The workflow assistant selection changed.');
+    });
+    if (!match) {
+      throw new PipelineAssistantWorkflowRequiredError(
+        'The workflow assistant chat could not be uniquely identified.',
+      );
+    }
+    return {
+      projectId: PIPELINE_EDITOR_PROJECT_ID,
+      worktreeId: match.scopeId,
+      isCurrent,
+    };
+  }
+  const context = await readContext?.();
+  const matchesSelection = (candidate: typeof context): boolean =>
+    isCurrent() &&
+    candidate !== undefined &&
+    candidate.ownerKey === ownerKey &&
+    (revision === null || candidate.selectionRevision === revision);
+  if (context === undefined) {
+    throw new PipelineAssistantWorkflowRequiredError();
+  }
+  if (!matchesSelection(context))
+    throw new Error('The workflow assistant selection changed.');
+  const locator = parseWorkflowChatLocator(context.locator);
+  if (locator.kind === 'library')
+    throw new PipelineAssistantWorkflowRequiredError();
+  const { scopeId } = await resolveWorkflowChatScopeForRenderer({
+    locator,
+    expectedOwner: ownerKey,
+  });
+  if (
+    !isCurrent() ||
+    (context?.displayedScopeId !== undefined &&
+      scopeId !== context.displayedScopeId)
+  )
+    throw new Error('The workflow assistant selection changed.');
+  return {
+    projectId: PIPELINE_EDITOR_PROJECT_ID,
+    worktreeId: scopeId,
+    isCurrent,
+    ...(readContext && context
+      ? {
+          // The window reports its mounted binding without looking up the document.
+          isRouteCurrent: () =>
+            readContext().then(
+              (current) =>
+                matchesSelection(current) &&
+                current?.routeKey === context.routeKey,
+              () => false,
+            ),
+        }
+      : {}),
+  };
+}
 
 /**
  * App Advisor's identity for the core reads its chat reads make, carrying
@@ -88,17 +175,17 @@ function tabStatus(
 export function mainAdvisorChatReadHost(options: {
   chatId: string;
   readUiState: () => Promise<AppAdvisorUiStateSnapshot | null>;
+  readPipelineAssistantContext?: ReadAppAdvisorPipelineAssistantContext;
 }): AdvisorChatReadHost {
   const chatCaller = advisorReadCaller(options.chatId, 'core.chat.read');
   const itemCaller = advisorReadCaller(options.chatId, 'core.workspace.read');
   return {
     readUiState: options.readUiState,
-    pipelineAssistantScope: async () => {
-      const { scopeId } = await resolveWorkflowChatScopeForRenderer({
-        locator: { kind: 'library' },
-      });
-      return { projectId: PIPELINE_EDITOR_PROJECT_ID, worktreeId: scopeId };
-    },
+    pipelineAssistantScope: (chatId) =>
+      resolvePipelineAssistantTarget(
+        options.readPipelineAssistantContext,
+        chatId,
+      ),
     readTabs: async (projectId, worktreeId) => {
       const { legacyResult: snapshot } =
         await getActiveDesktopRuntime().queryChatStateForLegacyIpc(

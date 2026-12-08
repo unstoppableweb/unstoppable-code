@@ -1,6 +1,7 @@
 import { join } from 'node:path';
 import {
   ANNOTATION_GRANTS,
+  ANNOTATION_INSTRUCTION_DEFINITIONS,
   ANNOTATION_QUERY_DEFINITIONS,
   type AnnotationScope,
 } from '@canopy/protocol/canopy-core';
@@ -11,6 +12,12 @@ import {
   type RuntimeModule,
 } from '../../kernel/runtime-profile-graph';
 import { CanopyOperationError } from '../../runtime/errors';
+import {
+  assertStorageWriteAllowed,
+  evaluateStorageWrite,
+  STORAGE_OWNERSHIP,
+  type StorageOwnershipRow,
+} from '../../storage';
 import {
   readFilesystemScope,
   type FilesystemScopeCatalog,
@@ -33,7 +40,9 @@ import {
  * only a scope it finds in this data root's tracking records: the workspace
  * in `workspaces/index.json`, the worktree in its catalog, with file roots.
  * Anything else is refused before the state file path is built, never read
- * from a guessed or broader directory. Writes stay with Electron main.
+ * from a guessed or broader directory. Writes stay with Electron main
+ * unless the ownership rows name the daemon file_annotations' writer, which
+ * no build's compiled rows do yet (7b-1); then the same host also writes.
  */
 
 /** The grants a daemon client needs for the annotation reads. */
@@ -41,11 +50,28 @@ export const CORE_ANNOTATION_READ_CALLER_GRANTS = [
   ANNOTATION_GRANTS.read,
 ] as const;
 
+/** The grant a daemon client needs for the annotation writes. */
+export const CORE_ANNOTATION_WRITE_CALLER_GRANTS = [
+  ANNOTATION_GRANTS.write,
+] as const;
+
+/** Whether `ownership` makes the daemon file_annotations' writer. */
+export function isDaemonAnnotationsWriter(
+  ownership: readonly StorageOwnershipRow[] = STORAGE_OWNERSHIP,
+): boolean {
+  return evaluateStorageWrite('file_annotations', 'daemon', ownership).allowed;
+}
+
 export interface DaemonAnnotationReadHostOptions {
   /** The canonical data root the daemon serves. */
   dataRoot: string;
   /** The daemon's filesystem scope resolver, as the Files reads use it. */
   resolveScope: FilesystemScopeResolver;
+  /**
+   * The rows each write is admitted against. Given only where they name the
+   * daemon the writer; without them the host is read-only.
+   */
+  writeOwnership?: readonly StorageOwnershipRow[];
 }
 
 /** A scope's read-only operations host, resolved from trusted records. */
@@ -69,11 +95,11 @@ function unavailable(
   );
 }
 
-/** Builds each call's host only once its scope resolves; reads only. */
+/** Builds each call's host only once its scope resolves. */
 export function createDaemonAnnotationReadHost(
   options: DaemonAnnotationReadHostOptions,
 ): DaemonAnnotationReadHost {
-  const { dataRoot, resolveScope } = options;
+  const { dataRoot, resolveScope, writeOwnership } = options;
   return async (scope) => {
     // As Electron main's hostScope: no unvalidated ID reaches a path.
     if (!isValidId(scope.projectId) || !isValidId(scope.worktreeId))
@@ -129,9 +155,18 @@ export function createDaemonAnnotationReadHost(
       engine: createFileAnnotationEngine({
         statePath: () => statePath,
         dataRoot: () => dataRoot,
+        // Admitted per write, before the state file is touched.
+        ...(writeOwnership && {
+          admitWrite: () =>
+            assertStorageWriteAllowed(
+              'file_annotations',
+              'daemon',
+              writeOwnership,
+            ),
+        }),
       }),
       roots: () => Promise.resolve(roots),
-      isWritable: () => false,
+      isWritable: () => writeOwnership !== undefined,
     };
   };
 }
@@ -162,6 +197,39 @@ export function createCoreAnnotationReadModule(
           (await operations(params.scope)).listThreads(params),
       },
       instructions: {},
+      streams: {},
+    },
+  });
+}
+
+/** The four annotation writes over a host built with `writeOwnership`. */
+export function createCoreAnnotationWriteModule(
+  host: DaemonAnnotationReadHost,
+): RuntimeModule {
+  const operations = async (
+    scope: AnnotationScope,
+  ): Promise<ReturnType<typeof createAnnotationOperations>> =>
+    createAnnotationOperations(await host(scope));
+  return defineRuntimeModule({
+    name: 'core.annotation.write',
+    plane: 'core',
+    definitions: {
+      queries: {},
+      instructions: ANNOTATION_INSTRUCTION_DEFINITIONS,
+      streams: {},
+    },
+    handlers: {
+      queries: {},
+      instructions: {
+        'core.annotation.document.save': async (params) =>
+          (await operations(params.scope)).saveDocument(params),
+        'core.annotation.document.append': async (params) =>
+          (await operations(params.scope)).appendAnnotations(params),
+        'core.annotation.document.dismiss': async (params) =>
+          (await operations(params.scope)).dismissAnnotation(params),
+        'core.annotation.thread.reply': async (params) =>
+          (await operations(params.scope)).replyToThread(params),
+      },
       streams: {},
     },
   });

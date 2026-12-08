@@ -21,6 +21,11 @@ export * from './PipelineInputField';
 export * from './PipelineProjectSelect';
 export * from './cloud-runs';
 export * from './designer';
+export { PipelineAssistantStarters } from './assistant/PipelineAssistantStarters';
+export type {
+  PipelineAssistantContext,
+  PipelineAssistantSelection,
+} from './assistant/pipelineAssistantSuggestions';
 
 export {
   AutomationsPanel,

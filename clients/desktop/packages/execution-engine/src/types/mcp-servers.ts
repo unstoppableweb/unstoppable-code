@@ -408,6 +408,8 @@ export interface StartMcpOAuthLoginRequest {
   force?: boolean;
   /** Return the validated sign-in URL for the marketplace's browser panel. */
   browser?: 'external' | 'embedded';
+  /** A paired computer's id for this start, echoed on its sign-in page. */
+  mcpSignInStartId?: string;
 }
 
 /**

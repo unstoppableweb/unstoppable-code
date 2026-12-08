@@ -40,7 +40,6 @@ import {
 import { peekDesktopCanopyRuntime } from '../canopy-runtime/desktop-runtime-access';
 import {
   getWorkflowChatRegistry,
-  WorkflowDraftPromotionError,
   type WorkflowChatRegistry,
 } from '../pipeline-editor/workflow-chat-registry';
 import {
@@ -300,37 +299,33 @@ async function finalizeDesktopCommittedImportReceipt(
     const ownerCtx = parseWorkspaceContext(payload.owner);
     if (!ownerCtx) throw new Error('Invalid workflow owner context.');
     const registry = receiptDependencies.registry();
-    try {
-      await registry.promoteDraftWorkflowChatScope({
-        draftKey: payload.draftKey,
-        owner: ownerCtx,
-        receipt: {
-          definitionId: payload.definitionId,
-          revision: payload.revision,
-          checksum: payload.checksum,
-          enabled: payload.enabled,
-          kind: 'import',
-        },
-        stagedCreate: {
-          createIdempotencyKey: payload.createIdempotencyKey,
-          callerKey: payload.callerKey,
-          kind: 'import',
-          stagedPayload: {
-            remoteDefinitionId: payload.remoteDefinitionId,
-            expectedRemoteVersion: payload.remoteVersion,
-          },
-          requestFingerprint: payload.requestFingerprint,
+    await registry.promoteDraftWorkflowChatScope({
+      draftKey: payload.draftKey,
+      owner: ownerCtx,
+      receipt: {
+        definitionId: payload.definitionId,
+        revision: payload.revision,
+        checksum: payload.checksum,
+        enabled: payload.enabled,
+        kind: 'import',
+      },
+      stagedCreate: {
+        createIdempotencyKey: payload.createIdempotencyKey,
+        callerKey: payload.callerKey,
+        kind: 'import',
+        stagedPayload: {
+          remoteDefinitionId: payload.remoteDefinitionId,
           expectedRemoteVersion: payload.remoteVersion,
         },
-      });
-      if (replays) {
-        await replays.unpinPromotedReceipt(
-          'core.pipeline.definition.import',
-          payload.callerKey,
-        );
-      }
-    } catch (error) {
-      if (!(error instanceof WorkflowDraftPromotionError)) throw error;
+        requestFingerprint: payload.requestFingerprint,
+        expectedRemoteVersion: payload.remoteVersion,
+      },
+    });
+    if (replays) {
+      await replays.unpinPromotedReceipt(
+        'core.pipeline.definition.import',
+        payload.callerKey,
+      );
     }
   }
 }
@@ -465,6 +460,8 @@ export const settleLiveCommittedImportIntent =
 export async function findUnresolvedCommittedImport(filter: {
   readonly draftKey?: string;
   readonly callerKey?: string;
+  readonly definitionId?: string;
+  readonly owner?: string;
 }): Promise<{
   readonly intentId: string;
   readonly payload: CommittedImportReceiptPayload | null;
@@ -478,6 +475,11 @@ export async function findUnresolvedCommittedImport(filter: {
     readonly unreadable: true;
   } | null = null;
   for (const item of pending) {
+    if (
+      filter.definitionId !== undefined &&
+      !item.definitionIds.includes(filter.definitionId)
+    )
+      continue;
     try {
       const payload = await openCommittedImportReceipt(
         item.intentId,
@@ -485,6 +487,16 @@ export async function findUnresolvedCommittedImport(filter: {
         receiptDependencies.storage(),
       );
       if (
+        (filter.owner !== undefined && payload.owner !== filter.owner) ||
+        (filter.definitionId !== undefined &&
+          payload.definitionId !== filter.definitionId)
+      ) {
+        continue;
+      }
+      if (
+        (filter.definitionId !== undefined &&
+          filter.draftKey === undefined &&
+          filter.callerKey === undefined) ||
         (filter.draftKey !== undefined &&
           payload.draftKey === filter.draftKey) ||
         (filter.callerKey !== undefined &&

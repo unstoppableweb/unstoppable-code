@@ -20,6 +20,8 @@ import { panelErrorBoundaryHost } from '@/lib/desktop-error-boundary-host';
 import { copyTextToClipboard } from '@/lib/clipboard';
 import { formatFileReferencePath } from '@/lib/file-reference-paths';
 import { addChatPanelToGroup } from '@/lib/panels/addChatPanel';
+import { pairedTaskHidesPanelKind } from '@/lib/panels/paired-computer-support';
+import { usePairedComputerConnectionStore } from '@/stores/chat/paired-computer/connection-store';
 import {
   activateBoundBrowserPanel,
   initBrowserPanelActivation,
@@ -507,6 +509,11 @@ export function PanelGridSurface({
   );
   // A shared-container viewer is not the selected worktree, so it has no card.
   const activityIsCard = !isSharedContainerViewerLayout(worktreeKey);
+  // An offline paired computer keeps its terminal tabs; nothing adds one,
+  // quick-add included, until it serves terminals again (CAN-7779).
+  const pairedTerminalHidden = usePairedComputerConnectionStore(() =>
+    pairedTaskHidesPanelKind(worktreeKey, 'terminal'),
+  );
   const effectiveAddMenuExcludeKinds = useMemo(():
     | readonly PanelKind[]
     | undefined => {
@@ -516,10 +523,12 @@ export function PanelGridSurface({
     const unavailable: PanelKind[] = [...unavailableForScope];
     if (!canCreateChatTab) unavailable.push('chat');
     if (!isInAppBrowserAvailable()) unavailable.push('browser');
+    if (pairedTerminalHidden) unavailable.push('terminal');
     return unavailable.length > 0 ? [...(kinds ?? []), ...unavailable] : kinds;
   }, [
     addMenuExcludeKinds,
     canCreateChatTab,
+    pairedTerminalHidden,
     readOnly,
     readOnlyRunAllowed,
     unavailableForScope,

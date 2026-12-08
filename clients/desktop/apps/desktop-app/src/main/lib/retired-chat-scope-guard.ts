@@ -1,3 +1,4 @@
+import { isLegacyWorkflowArchiveScopeId } from '@canopy/protocol/chat-targets';
 import { classifyError } from '@canopy/protocol/app-errors/classification';
 import {
   isRetiredPlanChatScope,
@@ -35,6 +36,19 @@ export function isLegacyPipelineEditorScope(
   );
 }
 
+export function isReadOnlyWorkflowArchiveScope(
+  projectId: string,
+  worktreeId: string,
+): boolean {
+  return (
+    projectId === PIPELINE_EDITOR_PROJECT_ID &&
+    isLegacyWorkflowArchiveScopeId(worktreeId)
+  );
+}
+
+export const WORKFLOW_ARCHIVE_READ_ONLY_MESSAGE =
+  'Archived workflow assistant chats are read-only.';
+
 /**
  * A write to the legacy Pipeline Editor scope. A retired scope's refusal, so
  * a queued message there is dropped rather than retried.
@@ -58,6 +72,8 @@ export function retiredChatScopeReason(
   if (isRetiredPlanChatScope(projectId)) return RETIRED_PLAN_CHAT_MESSAGE;
   if (isLegacyPipelineEditorScope(projectId, worktreeId))
     return LEGACY_PIPELINE_EDITOR_READ_ONLY_MESSAGE;
+  if (isReadOnlyWorkflowArchiveScope(projectId, worktreeId))
+    return WORKFLOW_ARCHIVE_READ_ONLY_MESSAGE;
   return null;
 }
 
@@ -82,4 +98,6 @@ export function assertChatScopeAcceptsTurns(
 ): void {
   if (isRetiredPlanChatScope(projectId)) throw new RetiredChatScopeError();
   assertNotLegacyPipelineEditorScope(projectId, worktreeId);
+  if (isReadOnlyWorkflowArchiveScope(projectId, worktreeId))
+    throw new RetiredChatScopeError(WORKFLOW_ARCHIVE_READ_ONLY_MESSAGE);
 }

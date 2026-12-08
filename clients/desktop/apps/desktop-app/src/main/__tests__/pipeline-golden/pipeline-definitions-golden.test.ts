@@ -1981,6 +1981,17 @@ describe('workflow chat scope resolution channel (CAN-8244 phase 01g1)', () => {
         locator: { kind: 'user', pipelineId: '../escape' },
       }),
     ).rejects.toThrow('Invalid pipelineId');
+
+    // Phase 02a: acknowledgeWorkflowDraftReconciliation IPC refuses malformed input cleanly.
+    const badReconcile = await invokeIpc(
+      IPC_CHANNELS.pipelineEditorAcknowledgeWorkflowDraftReconciliation,
+      { draftKey: '../escape', definitionId: 'wf-1', reconciledRevision: 1 },
+    ).catch((error: unknown) => error);
+    expect(badReconcile).toBeInstanceOf(Error);
+    expect(String(badReconcile)).toContain('Invalid draftKey');
+    expect(readErrorClassification(badReconcile)).toMatchObject({
+      code: 'input.not_accepted',
+    });
   });
 });
 
@@ -9042,5 +9053,1756 @@ describe("an agent's writes and a rollback on a daemon route (CAN-7507)", () => 
     expect(await invokeIpc(PIPELINE_CHANNELS.DELETE, id)).toEqual({
       success: true,
     });
+  });
+});
+
+describe('draft save promotion, interruptedUpsertConflict reconciliation, and shared import guards (CAN-8244 phase 02a)', () => {
+  const createdIds: string[] = [];
+
+  beforeEach(async () => {
+    const { setWorkflowScopeSelectedOwnerReader } =
+      await import('../../pipeline-editor/workflow-scope-access');
+    setWorkflowScopeSelectedOwnerReader(
+      () => ({ kind: 'personal' }),
+      () => 1,
+    );
+  });
+
+  afterEach(async () => {
+    const { setWorkflowScopeSelectedOwnerReader } =
+      await import('../../pipeline-editor/workflow-scope-access');
+    setWorkflowScopeSelectedOwnerReader(null);
+    for (const id of createdIds.splice(0)) {
+      deleteStoredPipeline(id);
+    }
+  });
+
+  function makeDraftYaml(name: string, cmd: string): string {
+    return [
+      'pipeline:',
+      `  name: ${name}`,
+      '  on: dispatch',
+      '  jobs:',
+      '    run:',
+      '      steps:',
+      `        - run: ${cmd}`,
+      '',
+    ].join('\n');
+  }
+
+  /** Records the operations the desktop runtime dispatches until restored. */
+  function observeDispatch(): { names: string[]; restore: () => void } {
+    const names: string[] = [];
+    setDesktopCanopyRuntime(
+      new Proxy(runtime, {
+        get: (target, property, receiver): unknown => {
+          const value: unknown = Reflect.get(target, property, receiver);
+          if (
+            (property !== 'query' && property !== 'instruction') ||
+            typeof value !== 'function'
+          )
+            return value;
+          return (name: unknown, ...rest: unknown[]): unknown => {
+            if (typeof name === 'string') names.push(name);
+            return Reflect.apply(value, target, [name, ...rest]);
+          };
+        },
+      }),
+    );
+    return { names, restore: () => setDesktopCanopyRuntime(runtime) };
+  }
+
+  async function registerDraftScope(draftKey: string): Promise<string> {
+    (
+      await import('../../ipc/pipeline-editor')
+    ).registerPipelineEditorHandlers();
+    const resolved = (await invokeIpc(
+      IPC_CHANNELS.pipelineEditorResolveWorkflowChatScope,
+      { locator: { kind: 'draft', draftKey } },
+    )) as { scopeId: string };
+    return resolved.scopeId;
+  }
+
+  it('holds core.pipeline.definition.upsert, core.pipeline.definition.import and core.pipeline.definition.delete for one definition behind its schedule guard', async () => {
+    const { saveUserPipeline, importRemotePipeline, deleteUserPipeline } =
+      await import('../../canopy-runtime/pipeline-definition-dispatch');
+    const { buildSharedPipelineId } =
+      await import('@canopy/desktop-shared/pipelines/shared-pipeline-id');
+    const { CANOPY_CLOUD_SERVER_ID } =
+      await import('@canopy/desktop-shared/constants/canopy-cloud');
+    const { withPipelineScheduleGuard } =
+      await import('../../pipelines/pipeline-schedule-guard');
+    const yaml = makeDraftYaml('Guarded workflow', 'echo v1');
+    const created = await saveUserPipeline({
+      name: 'Guarded workflow',
+      description: '',
+      icon: '',
+      content: parsePipelineText(yaml),
+      rawContent: yaml,
+    });
+    const id = created.data?.id;
+    if (!created.success || !id) throw new Error('Expected a created workflow');
+    createdIds.push(id);
+    // Another holder of this definition's guard, such as an approval stamp.
+    const holdGuard = async (): Promise<() => Promise<void>> => {
+      let release!: () => void;
+      let entered!: () => void;
+      const holding = new Promise<void>((resolve) => {
+        entered = resolve;
+      });
+      const held = withPipelineScheduleGuard(id, async () => {
+        entered();
+        await new Promise<void>((resolve) => {
+          release = resolve;
+        });
+      });
+      await holding;
+      return async () => {
+        release();
+        await held;
+      };
+    };
+    const settle = async (): Promise<void> => {
+      for (let turn = 0; turn < 20; turn += 1)
+        await new Promise<void>((resolve) => setImmediate(resolve));
+    };
+    const writes = [
+      {
+        operation: 'core.pipeline.definition.upsert',
+        start: (): Promise<{ success: boolean }> => {
+          const next = makeDraftYaml('Guarded workflow', 'echo v2');
+          return saveUserPipeline({
+            id,
+            name: 'Guarded workflow',
+            description: '',
+            icon: '',
+            content: parsePipelineText(next),
+            rawContent: next,
+          });
+        },
+      },
+      {
+        operation: 'core.pipeline.definition.import',
+        start: (): Promise<{ success: boolean }> =>
+          importRemotePipeline({
+            remoteDefinitionId: buildSharedPipelineId(
+              CANOPY_CLOUD_SERVER_ID,
+              GOLDEN_SHARED_REMOTE_ID,
+            ),
+            expectedRemoteVersion: null,
+            nameOverride: 'Guarded workflow',
+            definitionId: id,
+          }).then(() => ({ success: true })),
+      },
+      {
+        operation: 'core.pipeline.definition.delete',
+        start: (): Promise<{ success: boolean }> =>
+          deleteUserPipeline(id, null),
+      },
+    ];
+    for (const { operation, start } of writes) {
+      const release = await holdGuard();
+      const dispatched = observeDispatch();
+      try {
+        const write = start();
+        await settle();
+        // Nothing reaches core while another holder has the guard.
+        expect(dispatched.names).not.toContain(operation);
+        await release();
+        expect(await write).toMatchObject({ success: true });
+        expect(dispatched.names).toContain(operation);
+      } finally {
+        dispatched.restore();
+      }
+    }
+    expect(
+      listStoredPipelines().data?.some((pipeline) => pipeline.id === id),
+    ).toBe(false);
+  });
+
+  it('promotes draft:<draftKey> to user:<id> on first save, replays identical retries without duplicating, refuses invalid/unregistered draftKeys, and reconciles Case 3 amended staged creates', async () => {
+    const { getWorkflowChatRegistry } =
+      await import('../../pipeline-editor/workflow-chat-registry');
+    const { saveEditorPipeline } =
+      await import('../../pipelines/pipeline-handlers');
+    const registry = getWorkflowChatRegistry();
+
+    // Unregistered draftKey fails closed without creating a definition.
+    const unregistered = await saveEditorPipeline({
+      draftKey: 'draft-unregistered-02a',
+      name: 'Unregistered',
+      description: '',
+      icon: '',
+      content: parsePipelineText(makeDraftYaml('Unregistered', 'echo nope')),
+    });
+    expect(unregistered.success).toBe(false);
+    expect(unregistered.error).toContain('no longer active');
+
+    // Invalid draftKey fails closed.
+    const invalid = await saveEditorPipeline({
+      draftKey: '../bad-draft',
+      name: 'Bad',
+      description: '',
+      icon: '',
+      content: parsePipelineText(makeDraftYaml('Bad', 'echo bad')),
+    });
+    expect(invalid.success).toBe(false);
+
+    // First draft save stages, commits, and promotes keeping the same scopeId.
+    const draftKey = 'draft-promote-02a';
+    const draftScopeId = await registerDraftScope(draftKey);
+    const v1Yaml = makeDraftYaml('Draft Promote V1', 'echo v1');
+    const v1Content = parsePipelineText(v1Yaml);
+
+    const first = await saveEditorPipeline({
+      draftKey,
+      name: v1Content.name,
+      description: '',
+      icon: '',
+      content: v1Content,
+      rawContent: v1Yaml,
+    });
+    expect(first.success).toBe(true);
+    expect(first.data?.id).toBeTruthy();
+    const id = first.data?.id ?? '';
+    createdIds.push(id);
+
+    const userScope = (await invokeIpc(
+      IPC_CHANNELS.pipelineEditorResolveWorkflowChatScope,
+      { locator: { kind: 'user', pipelineId: id } },
+    )) as { scopeId: string };
+    expect(userScope.scopeId).toBe(draftScopeId);
+
+    const promotedState = await registry.getDraftWorkflowState(draftKey, {
+      kind: 'personal',
+    });
+    expect(promotedState.kind).toBe('promoted');
+    if (promotedState.kind !== 'promoted') throw new Error('Expected promoted');
+    expect(promotedState.promotedDefinitionId).toBe(id);
+    const originalPromotedRev = promotedState.promotedRevision;
+
+    // Identical retry of original create replays cleanly without bumping revision.
+    const retry = await saveEditorPipeline({
+      draftKey,
+      name: v1Content.name,
+      description: '',
+      icon: '',
+      content: v1Content,
+      rawContent: v1Yaml,
+    });
+    expect(retry.success).toBe(true);
+    expect(retry.data?.id).toBe(id);
+    expect(retry.data?.revision).toBe(originalPromotedRev);
+
+    // The editor must load the saved revision before changing a promoted draft.
+    const v2Yaml = makeDraftYaml('Draft Promote V2', 'echo v2');
+    const v2Content = parsePipelineText(v2Yaml);
+    const updated = await saveEditorPipeline({
+      draftKey,
+      expectedRevision: originalPromotedRev,
+      name: v2Content.name,
+      description: '',
+      icon: '',
+      content: v2Content,
+      rawContent: v2Yaml,
+    });
+    expect(updated.success).toBe(true);
+    expect(updated.data?.id).toBe(id);
+    expect(updated.data?.revision).toBe(originalPromotedRev + 1);
+
+    const afterUpdateState = await registry.getDraftWorkflowState(draftKey, {
+      kind: 'personal',
+    });
+    expect(afterUpdateState.kind).toBe('promoted');
+    if (afterUpdateState.kind !== 'promoted')
+      throw new Error('Expected promoted');
+    expect(afterUpdateState.promotedRevision).toBe(originalPromotedRev);
+
+    // Identical retry of the post-promotion update replays from postPromotionReceipts.
+    const retryUpdated = await saveEditorPipeline({
+      draftKey,
+      name: v2Content.name,
+      description: '',
+      icon: '',
+      content: v2Content,
+      rawContent: v2Yaml,
+    });
+    expect(retryUpdated.success).toBe(true);
+    expect(retryUpdated.data?.revision).toBe(originalPromotedRev + 1);
+
+    // Case 3: Unpromoted draft with staged non-committed key mints fresh key on amended payload.
+    const case3Key = 'draft-case3-amend-02a';
+    await registerDraftScope(case3Key);
+    await registry.stageDraftWorkflowCreate(
+      case3Key,
+      { kind: 'personal' },
+      {
+        createIdempotencyKey: 'staged-never-committed-key',
+        callerKey: 'b'.repeat(64),
+        kind: 'upsert',
+        stagedPayload: { name: 'Old Draft' },
+        requestFingerprint: 'c'.repeat(64),
+      },
+    );
+    const amendedYaml = makeDraftYaml('Case 3 Amended', 'echo amended');
+    const amendedContent = parsePipelineText(amendedYaml);
+    const amendedSave = await saveEditorPipeline({
+      draftKey: case3Key,
+      name: amendedContent.name,
+      description: '',
+      icon: '',
+      content: amendedContent,
+      rawContent: amendedYaml,
+    });
+    expect(amendedSave.success).toBe(true);
+    if (amendedSave.data?.id) createdIds.push(amendedSave.data.id);
+    const case3Promoted = await registry.getDraftWorkflowState(case3Key, {
+      kind: 'personal',
+    });
+    expect(case3Promoted.kind).toBe('promoted');
+    if (case3Promoted.kind === 'promoted') {
+      expect(case3Promoted.stagedCreate.createIdempotencyKey).not.toBe(
+        'staged-never-committed-key',
+      );
+    }
+  });
+
+  it('reloads the newer saved workflow after a staged first save conflicts', async () => {
+    const { saveEditorPipeline } =
+      await import('../../pipelines/pipeline-handlers');
+    const { getWorkflowChatRegistry } =
+      await import('../../pipeline-editor/workflow-chat-registry');
+    const { getPipelineUpsertIntentStore } =
+      await import('../../pipelines/pipeline-upsert-intents');
+    const draftKey = 'draft-staged-reload-round11';
+    const scopeId = await registerDraftScope(draftKey);
+    const draft = parsePipelineText(makeDraftYaml('First save', 'echo first'));
+    const other = parsePipelineText(makeDraftYaml('Newer save', 'echo newer'));
+    const intents = getPipelineUpsertIntentStore();
+    const recoverIntent = intents.recoverIntent.bind(intents);
+    const advanceBeforeSettlement = jest
+      .spyOn(intents, 'recoverIntent')
+      .mockImplementationOnce(async (callerKey) => {
+        const intent = await intents.readIntent(callerKey);
+        if (!intent) throw new Error('Expected create intent');
+        createdIds.push(intent.definitionId);
+        const advanced = saveStoredPipeline({
+          id: intent.definitionId,
+          name: other.name,
+          description: '',
+          icon: '',
+          content: other,
+        });
+        if (!advanced.success)
+          throw new Error(advanced.error ?? 'Competing save failed');
+        return recoverIntent(callerKey);
+      });
+    try {
+      const result = await saveEditorPipeline({
+        draftKey,
+        name: draft.name,
+        description: '',
+        icon: '',
+        content: draft,
+      });
+      expect(result).toMatchObject({
+        success: false,
+        promotedPipeline: { latestRevision: 2, reason: 'revision_conflict' },
+      });
+      const id = result.promotedPipeline?.id;
+      if (!id) throw new Error('Expected saved definition ID');
+      const registry = getWorkflowChatRegistry();
+      expect(
+        await registry.getDraftWorkflowState(draftKey, { kind: 'personal' }),
+      ).toMatchObject({ kind: 'staged', scopeId });
+      // The saved-ID opener has no copy of the first save's renderer result.
+      await expect(
+        invokeIpc(IPC_CHANNELS.pipelineEditorResolveWorkflowChatScope, {
+          locator: { kind: 'user', pipelineId: id },
+          expectedOwner: 'personal',
+        }),
+      ).resolves.toMatchObject({ scopeId });
+      const { getPipelineForCaller } =
+        await import('../../pipelines/pipeline-handlers');
+      expect(
+        await getPipelineForCaller({ id, includeDraftReconciliation: true }),
+      ).toMatchObject({
+        success: true,
+        data: {
+          draftReconciliation: {
+            id,
+            draftKey,
+            baseRevision: 1,
+            latestRevision: 2,
+            reconciliationRequired: true,
+          },
+        },
+      });
+      await expect(
+        invokeIpc(
+          IPC_CHANNELS.pipelineEditorAcknowledgeWorkflowDraftReconciliation,
+          {
+            draftKey,
+            definitionId: id,
+            reconciledRevision: 1,
+          },
+        ),
+      ).rejects.toThrow('Stored workflow revision changed');
+      expect(
+        await registry.getDraftWorkflowState(draftKey, { kind: 'personal' }),
+      ).toMatchObject({ kind: 'staged', scopeId });
+      await expect(
+        invokeIpc(
+          IPC_CHANNELS.pipelineEditorAcknowledgeWorkflowDraftReconciliation,
+          {
+            draftKey,
+            definitionId: id,
+            reconciledRevision: 2,
+          },
+        ),
+      ).resolves.toMatchObject({ definitionId: id, promotedRevision: 1 });
+      expect(
+        await registry.getDraftWorkflowState(draftKey, { kind: 'personal' }),
+      ).toMatchObject({ kind: 'promoted', scopeId, promotedDefinitionId: id });
+      expect(getStoredPipeline(id).data?.info.name).toBe('Newer save');
+    } finally {
+      advanceBeforeSettlement.mockRestore();
+    }
+  });
+
+  it.each([false, true])(
+    'reconciles the first save through a later edit when create intent removal fails: %s',
+    async (cleanupInterrupted) => {
+      const { saveEditorPipeline } =
+        await import('../../pipelines/pipeline-handlers');
+      const { getWorkflowChatRegistry } =
+        await import('../../pipeline-editor/workflow-chat-registry');
+      const { getPipelineUpsertIntentStore } =
+        await import('../../pipelines/pipeline-upsert-intents');
+      const registry = getWorkflowChatRegistry();
+      const intents = getPipelineUpsertIntentStore();
+      const owner = { kind: 'personal' } as const;
+      const draftKey = `draft-first-save-reconcile-${cleanupInterrupted}`;
+      await registerDraftScope(draftKey);
+      const failPromotion = jest
+        .spyOn(intents, 'recoverIntent')
+        .mockImplementationOnce(async (callerKey) => {
+          const pending = await intents.readIntent(callerKey);
+          if (!pending) throw new Error('Expected a committed create intent');
+          return {
+            kind: 'unresolved',
+            callerKey,
+            reason: 'registry_failed',
+            intent: pending,
+          };
+        });
+      const draft = parsePipelineText(
+        makeDraftYaml('First save', 'echo first'),
+      );
+      try {
+        expect(
+          await saveEditorPipeline({
+            draftKey,
+            name: draft.name,
+            description: '',
+            icon: '',
+            content: draft,
+          }),
+        ).toMatchObject({ success: false, outcome: 'unknown' });
+      } finally {
+        failPromotion.mockRestore();
+      }
+      const staged = await registry.getDraftWorkflowState(draftKey, owner);
+      if (staged.kind !== 'staged') throw new Error('Expected a staged save');
+      const { callerKey } = staged.stagedCreate;
+      const intent = await intents.readIntent(callerKey);
+      if (!intent) throw new Error('Expected its create intent');
+      const id = intent.definitionId;
+      createdIds.push(id);
+      const savedLocator = { kind: 'user', pipelineId: id } as const;
+      const { getDesktopCanopyRuntime } =
+        await import('../../canopy-runtime/desktop-runtime-access');
+      const unsettled = jest
+        .spyOn(
+          getDesktopCanopyRuntime().pipelineDefinitionReplays,
+          'isReceiptStored',
+        )
+        .mockReturnValue(false);
+      try {
+        await expect(
+          invokeIpc(IPC_CHANNELS.pipelineEditorResolveWorkflowChatScope, {
+            locator: savedLocator,
+            expectedOwner: 'personal',
+          }),
+        ).resolves.toMatchObject({ scopeId: staged.scopeId });
+      } finally {
+        unsettled.mockRestore();
+      }
+      // Simulate a saved-ID chat created by a build without the intent check.
+      const duplicate = await registry.resolveOrCreateWorkflowChatScope(
+        savedLocator,
+        owner,
+      );
+      expect(duplicate.scopeId).not.toBe(staged.scopeId);
+      const remove = jest.spyOn(intents, 'removeIntent');
+      if (cleanupInterrupted)
+        remove.mockRejectedValueOnce(new Error('Cleanup interrupted'));
+      try {
+        await expect(
+          invokeIpc(
+            IPC_CHANNELS.pipelineEditorAcknowledgeWorkflowDraftReconciliation,
+            {
+              draftKey,
+              definitionId: id,
+              reconciledRevision: intent.targetRevision,
+            },
+          ),
+        ).resolves.toMatchObject({ definitionId: id });
+      } finally {
+        remove.mockRestore();
+      }
+      if (!cleanupInterrupted)
+        expect(await intents.readIntent(callerKey)).toBeNull();
+      await expect(
+        registry.resolveOrCreateWorkflowChatScope(savedLocator, owner),
+      ).resolves.toMatchObject({ scopeId: staged.scopeId, created: false });
+      await expect(
+        registry.getWorkflowChatScope(duplicate.scopeId),
+      ).resolves.toMatchObject({
+        scopeId: duplicate.scopeId,
+        owner,
+        locator: savedLocator,
+      });
+
+      // A later writer can commit before recovery gets another turn to clean up.
+      const next = parsePipelineText(makeDraftYaml('Later save', 'echo later'));
+      expect(
+        saveStoredPipeline({
+          id,
+          name: next.name,
+          description: '',
+          icon: '',
+          content: next,
+        }).success,
+      ).toBe(true);
+      await intents.recoverIntent(callerKey);
+      expect(await intents.readIntent(callerKey)).toBeNull();
+      expect(
+        await registry.getDraftWorkflowState(draftKey, owner),
+      ).toMatchObject({
+        kind: 'promoted',
+        promotedDefinitionId: id,
+      });
+      expect(
+        await registry.getDraftReconciliationCandidates(id, owner),
+      ).toMatchObject({ kind: 'staged' });
+    },
+  );
+
+  it('unconditionally rejects every save while interruptedUpsertConflict is latched until acknowledgeWorkflowDraftReconciliation clears it, keeping promotedRevision immutable', async () => {
+    const { getWorkflowChatRegistry } =
+      await import('../../pipeline-editor/workflow-chat-registry');
+    const { getPipelineForCaller, saveEditorPipeline } =
+      await import('../../pipelines/pipeline-handlers');
+    const registry = getWorkflowChatRegistry();
+
+    const draftKey = 'draft-conflict-02a';
+    await registerDraftScope(draftKey);
+    const v1Yaml = makeDraftYaml('Conflict Draft V1', 'echo v1');
+    const first = await saveEditorPipeline({
+      draftKey,
+      name: 'Conflict Draft V1',
+      description: '',
+      icon: '',
+      content: parsePipelineText(v1Yaml),
+      rawContent: v1Yaml,
+    });
+    expect(first.success).toBe(true);
+    const id = first.data?.id ?? '';
+    createdIds.push(id);
+    const promotedRev = first.data?.revision ?? 0;
+
+    // Simulate an older build writing different YAML at promotedRev + 1 and
+    // recovery latching interruptedUpsertConflict on draft:<draftKey>.
+    const olderBuildYaml = makeDraftYaml('Older Build Edit', 'echo older');
+    const externalWrite = saveStoredPipeline({
+      id,
+      name: 'Older Build Edit',
+      description: '',
+      icon: '',
+      content: parsePipelineText(olderBuildYaml),
+      rawContent: olderBuildYaml,
+    });
+    expect(externalWrite.success).toBe(true);
+    const observedRevision = externalWrite.data?.revision ?? promotedRev + 1;
+
+    await registry.recordDraftInterruptedUpsertConflict(
+      draftKey,
+      { kind: 'personal' },
+      {
+        requestFingerprint: 'd'.repeat(64),
+        baseRevision: promotedRev,
+        observedRevision,
+      },
+    );
+
+    const lookup = { id, includeDraftReconciliation: true } as const;
+    const pendingById = {
+      id,
+      draftKey,
+      kind: 'upsert',
+      baseRevision: promotedRev,
+      latestRevision: observedRevision,
+      reconciliationRequired: true,
+      reason: 'revision_conflict',
+    };
+    // The editor's opted-in read goes through core.pipeline.definition.get.
+    const editorRead = observeDispatch();
+    try {
+      expect(await getPipelineForCaller(lookup)).toMatchObject({
+        success: true,
+        data: { draftReconciliation: pendingById },
+      });
+    } finally {
+      editorRead.restore();
+    }
+    expect(editorRead.names).toContain('core.pipeline.definition.get');
+    expect(
+      (await getPipelineForCaller(id)).data?.draftReconciliation,
+    ).toBeUndefined();
+    for (const writer of ['person', 'agent'] as const) {
+      const blocked = await saveEditorPipeline(
+        {
+          id,
+          expectedRevision: observedRevision,
+          name: 'Attempted overwrite',
+          description: '',
+          icon: '',
+          content: parsePipelineText(v1Yaml),
+        },
+        writer,
+      );
+      expect(blocked).toMatchObject({
+        success: false,
+        promotedPipeline: pendingById,
+      });
+    }
+
+    // 1. Unchanged retry is rejected with promotedPipeline reconciliationRequired.
+    const unchangedRetry = await saveEditorPipeline({
+      draftKey,
+      name: 'Conflict Draft V1',
+      description: '',
+      icon: '',
+      content: parsePipelineText(v1Yaml),
+      rawContent: v1Yaml,
+    });
+    expect(unchangedRetry.success).toBe(false);
+    expect(unchangedRetry.promotedPipeline).toEqual({
+      id,
+      kind: 'upsert',
+      baseRevision: promotedRev,
+      latestRevision: observedRevision,
+      reconciliationRequired: true,
+      reason: 'revision_conflict',
+    });
+
+    // 2. Even a mutating save passing expectedRevision === observedRevision is
+    // unconditionally rejected while interruptedUpsertConflict exists.
+    const reconciledYaml = makeDraftYaml('Reconciled Edit', 'echo reconciled');
+    const blockedBeforeAck = await saveEditorPipeline({
+      draftKey,
+      expectedRevision: observedRevision,
+      name: 'Reconciled Edit',
+      description: '',
+      icon: '',
+      content: parsePipelineText(reconciledYaml),
+      rawContent: reconciledYaml,
+    });
+    expect(blockedBeforeAck.success).toBe(false);
+    expect(blockedBeforeAck.promotedPipeline).toEqual({
+      id,
+      kind: 'upsert',
+      baseRevision: promotedRev,
+      latestRevision: observedRevision,
+      reconciliationRequired: true,
+      reason: 'revision_conflict',
+    });
+    // Older build YAML was not overwritten.
+    expect(getStoredPipeline(id).data?.info.name).toBe('Older Build Edit');
+
+    // 3. Stale reconciledRevision is refused by IPC handler.
+    await expect(
+      invokeIpc(
+        IPC_CHANNELS.pipelineEditorAcknowledgeWorkflowDraftReconciliation,
+        {
+          draftKey,
+          definitionId: id,
+          reconciledRevision: promotedRev,
+        },
+      ),
+    ).rejects.toThrow();
+
+    // 4. Main-verified acknowledgement clears interruptedUpsertConflict while
+    // keeping promotedRevision strictly immutable.
+    const ack = (await invokeIpc(
+      IPC_CHANNELS.pipelineEditorAcknowledgeWorkflowDraftReconciliation,
+      {
+        draftKey,
+        definitionId: id,
+        reconciledRevision: observedRevision,
+      },
+    )) as { cleared: boolean; definitionId: string; promotedRevision: number };
+    expect(ack).toEqual({
+      cleared: true,
+      definitionId: id,
+      promotedRevision: promotedRev,
+    });
+    const reloaded = await getPipelineForCaller(lookup);
+    expect(reloaded.success).toBe(true);
+    expect(reloaded.data?.draftReconciliation).toBeUndefined();
+
+    // 5. A stale caller omitting expectedRevision STILL conflicts against
+    // immutable promotedRevision!
+    const staleCallerYaml = makeDraftYaml('Stale Caller', 'echo stale');
+    const staleAttempt = await saveEditorPipeline({
+      draftKey,
+      name: 'Stale Caller',
+      description: '',
+      icon: '',
+      content: parsePipelineText(staleCallerYaml),
+      rawContent: staleCallerYaml,
+    });
+    expect(staleAttempt.success).toBe(false);
+    expect(staleAttempt.promotedPipeline).toEqual({
+      id,
+      kind: 'upsert',
+      baseRevision: promotedRev,
+      latestRevision: observedRevision,
+      reconciliationRequired: true,
+      reason: 'revision_conflict',
+    });
+
+    // 6. A reconciled save carrying draftKey + expectedRevision === observedRevision
+    // succeeds cleanly!
+    const reconciledSave = await saveEditorPipeline({
+      draftKey,
+      expectedRevision: observedRevision,
+      name: 'Reconciled Edit',
+      description: '',
+      icon: '',
+      content: parsePipelineText(reconciledYaml),
+      rawContent: reconciledYaml,
+    });
+    expect(reconciledSave.success).toBe(true);
+    expect(reconciledSave.data?.id).toBe(id);
+    expect(reconciledSave.data?.revision).toBe(observedRevision + 1);
+  });
+
+  it('returns receipt_mismatch on identical retry when workflow was disabled via preferences, and enforces expectedRemoteVersion + import_unreconciled on shared-to-local draft imports', async () => {
+    const { saveEditorPipeline } =
+      await import('../../pipelines/pipeline-handlers');
+    const { recordPipelineEnabled } =
+      await import('../../pipelines/pipeline-enablement-commit');
+
+    // 1. Receipt mismatch when workflow is disabled after promotion.
+    const disableDraftKey = 'draft-disable-mismatch-02a';
+    await registerDraftScope(disableDraftKey);
+    const yaml = makeDraftYaml('Disable Check', 'echo check');
+    const created = await saveEditorPipeline({
+      draftKey: disableDraftKey,
+      name: 'Disable Check',
+      description: '',
+      icon: '',
+      content: parsePipelineText(yaml),
+      rawContent: yaml,
+    });
+    expect(created.success).toBe(true);
+    const id = created.data?.id ?? '';
+    createdIds.push(id);
+
+    await recordPipelineEnabled(id, false);
+    const retryAfterDisable = await saveEditorPipeline({
+      draftKey: disableDraftKey,
+      name: 'Disable Check',
+      description: '',
+      icon: '',
+      content: parsePipelineText(yaml),
+      rawContent: yaml,
+    });
+    expect(retryAfterDisable.success).toBe(false);
+    expect(retryAfterDisable.promotedPipeline).toEqual({
+      id,
+      kind: 'upsert',
+      baseRevision: created.data?.revision ?? 0,
+      latestRevision: created.data?.revision ?? 0,
+      reconciliationRequired: true,
+      reason: 'receipt_mismatch',
+    });
+    // Preserves enabled === false without re-enabling.
+    expect((await readPreferencesFile()).disabledPipelineIds).toContain(id);
+
+    // 2. Shared-to-local draft import enforces expectedRemoteVersion and
+    // refuses unreconciled post-import edits with import_unreconciled.
+    const importDraftKey = 'draft-shared-import-02a';
+    await registerDraftScope(importDraftKey);
+    const sharedContent = parsePipelineText(GOLDEN_SHARED_YAML);
+    const wrongHash = await saveEditorPipeline({
+      draftKey: importDraftKey,
+      sourceRemoteId: GOLDEN_SHARED_REMOTE_ID,
+      expectedRemoteVersion: '0'.repeat(64),
+      name: sharedContent.name,
+      description: sharedContent.description ?? '',
+      icon: sharedContent.icon ?? '',
+      content: sharedContent,
+    });
+    expect(wrongHash.success).toBe(false);
+    expect(wrongHash.error).not.toContain('Workflow not found');
+
+    const exactHash = createHash('sha256')
+      .update(GOLDEN_SHARED_YAML, 'utf8')
+      .digest('hex');
+    const imported = await saveEditorPipeline({
+      draftKey: importDraftKey,
+      sourceRemoteId: GOLDEN_SHARED_REMOTE_ID,
+      expectedRemoteVersion: exactHash,
+      name: sharedContent.name,
+      description: sharedContent.description ?? '',
+      icon: sharedContent.icon ?? '',
+      content: sharedContent,
+    });
+    expect(imported.success).toBe(true);
+    const importedId = imported.data?.id ?? '';
+    createdIds.push(importedId);
+
+    // Identical retry of the import succeeds without creating a duplicate.
+    const retryImport = await saveEditorPipeline({
+      draftKey: importDraftKey,
+      sourceRemoteId: GOLDEN_SHARED_REMOTE_ID,
+      expectedRemoteVersion: exactHash,
+      name: sharedContent.name,
+      description: sharedContent.description ?? '',
+      icon: sharedContent.icon ?? '',
+      content: sharedContent,
+    });
+    expect(retryImport.success).toBe(true);
+    expect(retryImport.data?.id).toBe(importedId);
+
+    // Unreconciled post-import payload without expectedRevision returns
+    // import_unreconciled without overwriting the imported workflow.
+    const editedYaml = makeDraftYaml('Unreconciled Edit', 'echo edited');
+    const unreconciled = await saveEditorPipeline({
+      draftKey: importDraftKey,
+      name: 'Unreconciled Edit',
+      description: '',
+      icon: '',
+      content: parsePipelineText(editedYaml),
+      rawContent: editedYaml,
+    });
+    expect(unreconciled.success).toBe(false);
+    expect(unreconciled.promotedPipeline).toEqual({
+      id: importedId,
+      kind: 'import',
+      baseRevision: imported.data?.revision ?? 0,
+      latestRevision: imported.data?.revision ?? 0,
+      reconciliationRequired: true,
+      reason: 'import_unreconciled',
+    });
+    expect(getStoredPipeline(importedId).data?.info.name).toBe(
+      sharedContent.name,
+    );
+  });
+
+  it('opens a saved workflow assistant after a live import releases its claim', async () => {
+    const journal = await import('../../pipelines/pipeline-install-intents');
+    const { registerPipelineEditorHandlers } =
+      await import('../../ipc/pipeline-editor');
+    registerPipelineEditorHandlers();
+    const yaml = makeDraftYaml('Assistant waits for install', 'echo ready');
+    const saved = saveStoredPipeline({
+      name: 'Assistant waits for install',
+      description: '',
+      icon: '',
+      content: parsePipelineText(yaml),
+      rawContent: yaml,
+    });
+    const id = saved.data?.id;
+    if (!id) throw new Error('Expected saved workflow');
+    createdIds.push(id);
+    const intent = await journal.beginPipelineInstallIntent('shared');
+    const claimed = journal.isPipelineDefinitionClaimed;
+    let checked: () => void = () => undefined;
+    const claimChecked = new Promise<void>((resolve) => {
+      checked = resolve;
+    });
+    const checkSpy = jest
+      .spyOn(journal, 'isPipelineDefinitionClaimed')
+      .mockImplementation((definitionId) => {
+        if (definitionId === id) checked();
+        return claimed(definitionId);
+      });
+    let result: Promise<unknown>;
+    try {
+      await intent.noteDefinition({
+        definitionId: id,
+        change: 'linked',
+        contentHash: hashPipelinePackageYaml(yaml),
+      });
+      result = invokeIpc(IPC_CHANNELS.pipelineEditorResolveWorkflowChatScope, {
+        locator: { kind: 'user', pipelineId: id },
+        expectedOwner: 'personal',
+      }).catch((error: unknown) => error);
+      await Promise.race([claimChecked, result]);
+    } finally {
+      checkSpy.mockRestore();
+      await intent.finish();
+    }
+    const resolved = await result;
+    if (resolved instanceof Error) throw resolved;
+    if (
+      typeof resolved !== 'object' ||
+      resolved === null ||
+      !('scopeId' in resolved)
+    ) {
+      throw new Error('Expected a resolved workflow scope');
+    }
+    expect(resolved.scopeId).toMatch(/^wf-/);
+  });
+
+  it('retries an imported draft reconciliation until the install claim is released', async () => {
+    const { getPipelineForCaller, saveEditorPipeline } =
+      await import('../../pipelines/pipeline-handlers');
+    const { getWorkflowChatRegistry } =
+      await import('../../pipeline-editor/workflow-chat-registry');
+    const {
+      findUnresolvedCommittedImport,
+      isPipelineDefinitionClaimed,
+      recoverInterruptedPipelineInstalls,
+      setCommittedImportReceiptRecoveryDependencies,
+    } = await import('../../pipelines/pipeline-install-intents');
+    const draftKey = 'draft-import-reconciliation-claim';
+    const scopeId = await registerDraftScope(draftKey);
+    const registry = getWorkflowChatRegistry();
+    const sharedContent = parsePipelineText(GOLDEN_SHARED_YAML);
+    setCommittedImportReceiptRecoveryDependencies({
+      registry: () => ({
+        ...registry,
+        promoteDraftWorkflowChatScope: (): Promise<never> =>
+          Promise.reject(new Error('Import finalization interrupted')),
+      }),
+    });
+    try {
+      await saveEditorPipeline({
+        draftKey,
+        sourceRemoteId: GOLDEN_SHARED_REMOTE_ID,
+        expectedRemoteVersion: createHash('sha256')
+          .update(GOLDEN_SHARED_YAML, 'utf8')
+          .digest('hex'),
+        name: sharedContent.name,
+        description: '',
+        icon: '',
+        content: sharedContent,
+      });
+      const pending = await findUnresolvedCommittedImport({
+        draftKey,
+        owner: 'personal',
+      });
+      if (!pending?.payload)
+        throw new Error('Expected a committed import intent');
+      const { definitionId: id, revision } = pending.payload;
+      createdIds.push(id);
+      await recoverInterruptedPipelineInstalls();
+      expect(isPipelineDefinitionClaimed(id)).toBe(true);
+      const acknowledge = (): Promise<unknown> =>
+        invokeIpc(
+          IPC_CHANNELS.pipelineEditorAcknowledgeWorkflowDraftReconciliation,
+          { draftKey, definitionId: id, reconciledRevision: revision },
+        );
+      await expect(acknowledge()).rejects.toThrow();
+      expect(
+        await registry.getDraftWorkflowState(draftKey, { kind: 'personal' }),
+      ).toMatchObject({
+        kind: 'promoted',
+        scopeId,
+      });
+      expect(
+        (await getPipelineForCaller({ id, includeDraftReconciliation: true }))
+          .data?.draftReconciliation,
+      ).toMatchObject({ draftKey, reason: 'import_unreconciled' });
+      setCommittedImportReceiptRecoveryDependencies(null);
+      await expect(acknowledge()).resolves.toMatchObject({ definitionId: id });
+      expect(isPipelineDefinitionClaimed(id)).toBe(false);
+      expect(
+        await findUnresolvedCommittedImport({ draftKey, owner: 'personal' }),
+      ).toBeNull();
+      const edited = parsePipelineText(
+        makeDraftYaml('Edited imported workflow', 'echo later'),
+      );
+      await expect(
+        saveEditorPipeline({
+          id,
+          expectedRevision: revision,
+          name: edited.name,
+          description: '',
+          icon: '',
+          content: edited,
+        }),
+      ).resolves.toMatchObject({ success: true });
+    } finally {
+      setCommittedImportReceiptRecoveryDependencies(null);
+    }
+  });
+
+  it('refuses unpromoted draft imports targeting an existing id, serializes concurrent draft saves, retains sealed intents when post-promotion receipt fails, and keeps conflict latch intact when owner changes before reconciliation commit (CAN-8244 phase 02a)', async () => {
+    const { saveEditorPipeline } =
+      await import('../../pipelines/pipeline-handlers');
+    const workflowChatRegistry =
+      await import('../../pipeline-editor/workflow-chat-registry');
+    const { getPipelineUpsertIntentStore } =
+      await import('../../pipelines/pipeline-upsert-intents');
+    const { acknowledgeWorkflowDraftReconciliationForRenderer } =
+      await import('../../pipeline-editor/workflow-draft-reconciliation');
+    const { setWorkflowScopeSelectedOwnerReader } =
+      await import('../../pipeline-editor/workflow-scope-access');
+    const { WorkflowChatScopeOwnerChangedError } =
+      await import('../../pipeline-editor/workflow-scope-resolution');
+    const { recordUserPipelineOwner } =
+      await import('../../pipelines/pipeline-local-metadata-store');
+
+    // 1. Unpromoted draft import with an existing destination id is refused
+    // without touching the existing workflow or its owner.
+    const existingId = await world.saveUserPipeline(
+      makeDraftYaml('Other Owner Workflow', 'echo original'),
+      'other-owner-existing',
+    );
+    createdIds.push(existingId);
+    recordUserPipelineOwner(existingId, 'org:other-org');
+    const badImportDraftKey = 'draft-existing-id-import-02a';
+    await registerDraftScope(badImportDraftKey);
+    const sharedContent = parsePipelineText(GOLDEN_SHARED_YAML);
+    const rejectedImport = await saveEditorPipeline({
+      draftKey: badImportDraftKey,
+      id: existingId,
+      sourceRemoteId: GOLDEN_SHARED_REMOTE_ID,
+      name: sharedContent.name,
+      description: sharedContent.description ?? '',
+      icon: sharedContent.icon ?? '',
+      content: sharedContent,
+    });
+    expect(rejectedImport.success).toBe(false);
+    expect(rejectedImport.error).toContain('cannot target an existing');
+    expect(getStoredPipeline(existingId).data?.info.name).toBe(
+      'Other Owner Workflow',
+    );
+    expect(
+      readPipelineLocalMetadata({
+        type: 'stored',
+        source: 'user',
+        value: existingId,
+      }).owner,
+    ).toBe('org:other-org');
+
+    // 2. Concurrent first saves through the same draft create one workflow.
+    // The other editor did not load the resulting revision.
+    const concurrentDraftKey = 'draft-concurrent-save-02a';
+    await registerDraftScope(concurrentDraftKey);
+    const beforeIds = new Set(
+      (listStoredPipelines().data ?? []).map((row) => row.id),
+    );
+    const firstYaml = makeDraftYaml('Concurrent First', 'echo first');
+    const secondYaml = makeDraftYaml('Concurrent Second', 'echo second');
+    const [resA, resB] = await Promise.all([
+      saveEditorPipeline({
+        draftKey: concurrentDraftKey,
+        name: 'Concurrent First',
+        description: '',
+        icon: '',
+        content: parsePipelineText(firstYaml),
+        rawContent: firstYaml,
+      }),
+      saveEditorPipeline({
+        draftKey: concurrentDraftKey,
+        name: 'Concurrent Second',
+        description: '',
+        icon: '',
+        content: parsePipelineText(secondYaml),
+        rawContent: secondYaml,
+      }),
+    ]);
+    const committed = resA.success ? resA : resB;
+    const stale = resA.success ? resB : resA;
+    expect(committed.success).toBe(true);
+    const committedId = committed.data?.id ?? '';
+    expect(committedId).toBeTruthy();
+    expect(stale).toMatchObject({
+      success: false,
+      promotedPipeline: { id: committedId, reconciliationRequired: true },
+    });
+    expect(getStoredPipeline(committedId).data?.info.name).toBe(
+      committed.data?.name,
+    );
+    const addedIds = (listStoredPipelines().data ?? [])
+      .map((row) => row.id)
+      .filter((candidate) => !beforeIds.has(candidate));
+    expect(addedIds).toEqual([committedId]);
+    createdIds.push(committedId);
+
+    // 3. When post-promotion receipt persistence fails after a committed
+    // update, the sealed upsert intent stays on disk, save returns
+    // outcome: 'unknown', and the next identical retry recovers and succeeds.
+    const intentDraftKey = 'draft-post-promo-intent-02a';
+    await registerDraftScope(intentDraftKey);
+    const baseYaml = makeDraftYaml('Intent Base', 'echo base');
+    const baseCreated = await saveEditorPipeline({
+      draftKey: intentDraftKey,
+      name: 'Intent Base',
+      description: '',
+      icon: '',
+      content: parsePipelineText(baseYaml),
+      rawContent: baseYaml,
+    });
+    expect(baseCreated.success).toBe(true);
+    const intentWorkflowId = baseCreated.data?.id ?? '';
+    createdIds.push(intentWorkflowId);
+
+    const realRegistry = workflowChatRegistry.getWorkflowChatRegistry();
+    let failOnce = true;
+    const registrySpy = jest
+      .spyOn(workflowChatRegistry, 'getWorkflowChatRegistry')
+      .mockImplementation(() => ({
+        ...realRegistry,
+        recordDraftPostPromotionReceipt: (
+          ...args
+        ): ReturnType<typeof realRegistry.recordDraftPostPromotionReceipt> => {
+          if (failOnce) {
+            failOnce = false;
+            return Promise.reject(
+              new Error('simulated post-promotion receipt write failure'),
+            );
+          }
+          return realRegistry.recordDraftPostPromotionReceipt(...args);
+        },
+      }));
+    const updatedYaml = makeDraftYaml('Intent Updated', 'echo updated');
+    try {
+      const unknownOutcome = await saveEditorPipeline({
+        draftKey: intentDraftKey,
+        expectedRevision: baseCreated.data?.revision,
+        name: 'Intent Updated',
+        description: '',
+        icon: '',
+        content: parsePipelineText(updatedYaml),
+        rawContent: updatedYaml,
+      });
+      expect(unknownOutcome.success).toBe(false);
+      expect(unknownOutcome.outcome).toBe('unknown');
+      // Sealed upsert intent remains on disk until registry receipt commits.
+      const remainingKeys =
+        await getPipelineUpsertIntentStore().listCallerKeys();
+      expect(remainingKeys.length).toBeGreaterThan(0);
+    } finally {
+      registrySpy.mockRestore();
+    }
+
+    // Identical retry recovers the retained sealed intent, records the
+    // post-promotion receipt, clears the intent, and returns success (not a
+    // false revision_conflict).
+    const recoveredRetry = await saveEditorPipeline({
+      draftKey: intentDraftKey,
+      name: 'Intent Updated',
+      description: '',
+      icon: '',
+      content: parsePipelineText(updatedYaml),
+      rawContent: updatedYaml,
+    });
+    expect(recoveredRetry.success).toBe(true);
+    expect(recoveredRetry.data?.id).toBe(intentWorkflowId);
+    expect(await getPipelineUpsertIntentStore().listCallerKeys()).toEqual([]);
+
+    // 4. If workspace selection changes before the reconciliation commit
+    // installs, the acknowledgment rejects and leaves interruptedUpsertConflict
+    // intact on disk.
+    const raceDraftKey = 'draft-reconcile-commit-race-02a';
+    await registerDraftScope(raceDraftKey);
+    const raceYaml = makeDraftYaml('Race Initial', 'echo race');
+    const raceCreated = await saveEditorPipeline({
+      draftKey: raceDraftKey,
+      name: 'Race Initial',
+      description: '',
+      icon: '',
+      content: parsePipelineText(raceYaml),
+      rawContent: raceYaml,
+    });
+    expect(raceCreated.success).toBe(true);
+    const raceId = raceCreated.data?.id ?? '';
+    const raceRev = raceCreated.data?.revision ?? 0;
+    createdIds.push(raceId);
+
+    const raceOtherYaml = makeDraftYaml('Race External', 'echo external');
+    const raceExternal = saveStoredPipeline({
+      id: raceId,
+      name: 'Race External',
+      description: '',
+      icon: '',
+      content: parsePipelineText(raceOtherYaml),
+      rawContent: raceOtherYaml,
+    });
+    expect(raceExternal.success).toBe(true);
+    const raceObservedRev = raceExternal.data?.revision ?? raceRev + 1;
+    await realRegistry.recordDraftInterruptedUpsertConflict(
+      raceDraftKey,
+      { kind: 'personal' },
+      {
+        requestFingerprint: 'f'.repeat(64),
+        baseRevision: raceRev,
+        observedRevision: raceObservedRev,
+      },
+    );
+
+    let selectionRev = 1;
+    setWorkflowScopeSelectedOwnerReader(
+      () => ({ kind: 'personal' }),
+      () => selectionRev,
+    );
+    await expect(
+      acknowledgeWorkflowDraftReconciliationForRenderer(
+        {
+          draftKey: raceDraftKey,
+          definitionId: raceId,
+          reconciledRevision: raceObservedRev,
+        },
+        {
+          readStoredRevision: (): number => {
+            // Simulate workspace selection changing right before commit.
+            selectionRev += 1;
+            return raceObservedRev;
+          },
+        },
+      ),
+    ).rejects.toBeInstanceOf(WorkflowChatScopeOwnerChangedError);
+
+    // Conflict latch must still be intact on disk and continue blocking saves.
+    const stateAfterRejectedAck = await realRegistry.getDraftWorkflowState(
+      raceDraftKey,
+      { kind: 'personal' },
+    );
+    expect(stateAfterRejectedAck.kind).toBe('promoted');
+    if (stateAfterRejectedAck.kind === 'promoted') {
+      expect(stateAfterRejectedAck.interruptedUpsertConflict).toEqual({
+        requestFingerprint: 'f'.repeat(64),
+        baseRevision: raceRev,
+        observedRevision: raceObservedRev,
+      });
+    }
+    const stillBlocked = await saveEditorPipeline({
+      draftKey: raceDraftKey,
+      expectedRevision: raceObservedRev,
+      name: 'Race After Rejected Ack',
+      description: '',
+      icon: '',
+      content: parsePipelineText(raceOtherYaml),
+      rawContent: raceOtherYaml,
+    });
+    expect(stillBlocked.success).toBe(false);
+    expect(stillBlocked.promotedPipeline?.reason).toBe('revision_conflict');
+  });
+
+  it('preserves live concurrent imports during draft saves, enforces core share reauthorization and revision-guarded replay, syncs cloud schedules on recovered updates, and aborts reconciliation if stored revision advances before commit (CAN-8244 phase 02a round 2)', async () => {
+    const { saveEditorPipeline } =
+      await import('../../pipelines/pipeline-handlers');
+    const workflowChatRegistry =
+      await import('../../pipeline-editor/workflow-chat-registry');
+    const { beginPipelineInstallIntent } =
+      await import('../../pipelines/pipeline-install-intents');
+    const { acknowledgeWorkflowDraftReconciliationForRenderer } =
+      await import('../../pipeline-editor/workflow-draft-reconciliation');
+    const { setWorkflowScopeSelectedOwnerReader } =
+      await import('../../pipeline-editor/workflow-scope-access');
+    const preferencesStore = await import('../../lib/preferences-store');
+    const { inspectStoredPipelineDocument } =
+      await import('@canopy/execution-engine/pipelines/store');
+    const { saveUserPipeline } =
+      await import('../../canopy-runtime/pipeline-definition-dispatch');
+    const { getPipelineUpsertIntentStore } =
+      await import('../../pipelines/pipeline-upsert-intents');
+
+    // 1. Draft save recovery must NOT roll back a live concurrent import.
+    const liveImportIntent = await beginPipelineInstallIntent('shared');
+    const liveImportYaml = makeDraftYaml('Live Concurrent Import', 'echo live');
+    const liveImportSaved = saveStoredPipeline({
+      name: 'Live Concurrent Import',
+      description: '',
+      icon: '',
+      content: parsePipelineText(liveImportYaml),
+      rawContent: liveImportYaml,
+    });
+    expect(liveImportSaved.success).toBe(true);
+    const liveImportId = liveImportSaved.data?.id ?? '';
+    createdIds.push(liveImportId);
+    try {
+      await liveImportIntent.noteDefinition({
+        definitionId: liveImportId,
+        change: 'created',
+        contentHash: hashPipelinePackageYaml(liveImportYaml),
+      });
+      const concurrentDraftKey = 'draft-live-import-safe-02a';
+      await registerDraftScope(concurrentDraftKey);
+      const otherYaml = makeDraftYaml('Unrelated Draft Save', 'echo other');
+      const otherSaved = await saveEditorPipeline({
+        draftKey: concurrentDraftKey,
+        name: 'Unrelated Draft Save',
+        description: '',
+        icon: '',
+        content: parsePipelineText(otherYaml),
+        rawContent: otherYaml,
+      });
+      expect(otherSaved.success).toBe(true);
+      createdIds.push(otherSaved.data?.id ?? '');
+      // Live concurrent import must still be intact on disk!
+      expect(getStoredPipeline(liveImportId).success).toBe(true);
+      expect(getStoredPipeline(liveImportId).data?.info.name).toBe(
+        'Live Concurrent Import',
+      );
+    } finally {
+      await liveImportIntent.finish();
+    }
+
+    // 2. Identical replay of a shared-to-local draft import reauthorizes
+    // through core and refuses when share access has been revoked.
+    const contextsSpy = jest
+      .spyOn(resourceLanes, 'pipelineResourceContextEnabled')
+      .mockReturnValue(true);
+    const revokedDraftKey = 'draft-revoked-share-replay-02a';
+    await registerDraftScope(revokedDraftKey);
+    const sharedContent = parsePipelineText(GOLDEN_SHARED_YAML);
+    const exactHash = createHash('sha256')
+      .update(GOLDEN_SHARED_YAML, 'utf8')
+      .digest('hex');
+    const origFetch = global.fetch;
+    try {
+      const imported = await saveEditorPipeline({
+        draftKey: revokedDraftKey,
+        sourceRemoteId: GOLDEN_SHARED_REMOTE_ID,
+        expectedRemoteVersion: exactHash,
+        name: sharedContent.name,
+        description: sharedContent.description ?? '',
+        icon: sharedContent.icon ?? '',
+        content: sharedContent,
+      });
+      expect(imported.success).toBe(true);
+      const importedId = imported.data?.id ?? '';
+      createdIds.push(importedId);
+
+      // Revoke access to the remote share.
+      global.fetch = (input, init): Promise<Response> => {
+        const href =
+          typeof input === 'string'
+            ? input
+            : input instanceof URL
+              ? input.href
+              : input.url;
+        if (href.includes(GOLDEN_SHARED_REMOTE_ID)) {
+          return Promise.resolve(
+            new Response(JSON.stringify({ error: 'Not found' }), {
+              status: 404,
+              headers: { 'content-type': 'application/json' },
+            }),
+          );
+        }
+        return origFetch(input, init);
+      };
+
+      const revokedRetry = await saveEditorPipeline({
+        draftKey: revokedDraftKey,
+        sourceRemoteId: GOLDEN_SHARED_REMOTE_ID,
+        expectedRemoteVersion: exactHash,
+        name: sharedContent.name,
+        description: sharedContent.description ?? '',
+        icon: sharedContent.icon ?? '',
+        content: sharedContent,
+      });
+      expect(revokedRetry.success).toBe(false);
+      expect(revokedRetry.data).toBeUndefined();
+    } finally {
+      global.fetch = origFetch;
+      contextsSpy.mockRestore();
+    }
+
+    // 3. Replay detects an intervening revision during async preferences read
+    // and refuses to approve the newer revision with the older receipt.
+    const raceReplayDraftKey = 'draft-replay-revision-race-02a';
+    await registerDraftScope(raceReplayDraftKey);
+    const v1Yaml = makeDraftYaml('Replay V1', 'echo v1');
+    const v1Created = await saveEditorPipeline({
+      draftKey: raceReplayDraftKey,
+      name: 'Replay V1',
+      description: '',
+      icon: '',
+      content: parsePipelineText(v1Yaml),
+      rawContent: v1Yaml,
+    });
+    expect(v1Created.success).toBe(true);
+    const raceReplayId = v1Created.data?.id ?? '';
+    createdIds.push(raceReplayId);
+    const v1PersonAuthoredContentHash = readPipelineLocalMetadata({
+      type: 'stored',
+      source: 'user',
+      value: raceReplayId,
+    }).personAuthoredContentHash;
+
+    const realReadPrefs = preferencesStore.readPreferencesFile;
+    let injectEditDuringReplayPrefs = false;
+    let readPrefsCount = 0;
+    const prefsSpy = jest
+      .spyOn(preferencesStore, 'readPreferencesFile')
+      .mockImplementation(async () => {
+        const prefs = await realReadPrefs();
+        readPrefsCount += 1;
+        // Inject an intervening write during the replay helper's prefs await
+        // (2nd call inside saveEditorPipeline after handlePromotedDraftSave's initial live read).
+        if (injectEditDuringReplayPrefs && readPrefsCount >= 2) {
+          injectEditDuringReplayPrefs = false;
+          const v2Yaml = makeDraftYaml('Intervening Agent Edit', 'echo agent');
+          saveStoredPipeline({
+            id: raceReplayId,
+            name: 'Intervening Agent Edit',
+            description: '',
+            icon: '',
+            content: parsePipelineText(v2Yaml),
+            rawContent: v2Yaml,
+          });
+        }
+        return prefs;
+      });
+    try {
+      injectEditDuringReplayPrefs = true;
+      const raceRetry = await saveEditorPipeline({
+        draftKey: raceReplayDraftKey,
+        name: 'Replay V1',
+        description: '',
+        icon: '',
+        content: parsePipelineText(v1Yaml),
+        rawContent: v1Yaml,
+      });
+      expect(raceRetry.success).toBe(false);
+      expect(raceRetry.promotedPipeline?.reason).toBe('receipt_mismatch');
+      // Must NOT have stamped personAuthoredContentHash for the intervening revision 2.
+      expect(
+        readPipelineLocalMetadata({
+          type: 'stored',
+          source: 'user',
+          value: raceReplayId,
+        }).personAuthoredContentHash,
+      ).toBe(v1PersonAuthoredContentHash);
+    } finally {
+      prefsSpy.mockRestore();
+    }
+
+    // 4. Recovered post-promotion update replay invokes cloud schedule sync.
+    const syncDraftKey = 'draft-recovered-sync-02a';
+    await registerDraftScope(syncDraftKey);
+    const syncV1Yaml = makeDraftYaml('Sync V1', 'echo sync1');
+    const syncCreated = await saveEditorPipeline({
+      draftKey: syncDraftKey,
+      name: 'Sync V1',
+      description: '',
+      icon: '',
+      content: parsePipelineText(syncV1Yaml),
+      rawContent: syncV1Yaml,
+    });
+    expect(syncCreated.success).toBe(true);
+    const syncId = syncCreated.data?.id ?? '';
+    createdIds.push(syncId);
+
+    const realRegistry = workflowChatRegistry.getWorkflowChatRegistry();
+    let failReceiptOnce = true;
+    const registrySpy = jest
+      .spyOn(workflowChatRegistry, 'getWorkflowChatRegistry')
+      .mockImplementation(() => ({
+        ...realRegistry,
+        recordDraftPostPromotionReceipt: (
+          ...args
+        ): ReturnType<typeof realRegistry.recordDraftPostPromotionReceipt> => {
+          if (failReceiptOnce) {
+            failReceiptOnce = false;
+            return Promise.reject(new Error('transient registry failure'));
+          }
+          return realRegistry.recordDraftPostPromotionReceipt(...args);
+        },
+      }));
+    const syncCloudSpy = jest
+      .spyOn(getAutomationsService(), 'syncCloudSchedulesAfterPipelineSave')
+      .mockResolvedValue(undefined);
+    const syncV2Yaml = makeDraftYaml('Sync V2', 'echo sync2');
+    try {
+      const unknownSave = await saveEditorPipeline({
+        draftKey: syncDraftKey,
+        expectedRevision: syncCreated.data?.revision,
+        name: 'Sync V2',
+        description: '',
+        icon: '',
+        content: parsePipelineText(syncV2Yaml),
+        rawContent: syncV2Yaml,
+      });
+      expect(unknownSave.success).toBe(false);
+      expect(unknownSave.outcome).toBe('unknown');
+      expect(syncCloudSpy).not.toHaveBeenCalledWith(syncId, 'Sync V2');
+    } finally {
+      registrySpy.mockRestore();
+    }
+
+    try {
+      const recoveredReplay = await saveEditorPipeline({
+        draftKey: syncDraftKey,
+        name: 'Sync V2',
+        description: '',
+        icon: '',
+        content: parsePipelineText(syncV2Yaml),
+        rawContent: syncV2Yaml,
+      });
+      expect(recoveredReplay.success).toBe(true);
+      expect(syncCloudSpy).toHaveBeenCalledWith(syncId, 'Sync V2');
+    } finally {
+      syncCloudSpy.mockRestore();
+    }
+
+    // 5. Reconciliation aborts before commit if stored revision advances
+    // between the initial check and registry install, keeping the latch intact.
+    const revRaceDraftKey = 'draft-reconcile-rev-race-02a';
+    await registerDraftScope(revRaceDraftKey);
+    const revInitialYaml = makeDraftYaml('Rev Race Initial', 'echo r1');
+    const revCreated = await saveEditorPipeline({
+      draftKey: revRaceDraftKey,
+      name: 'Rev Race Initial',
+      description: '',
+      icon: '',
+      content: parsePipelineText(revInitialYaml),
+      rawContent: revInitialYaml,
+    });
+    expect(revCreated.success).toBe(true);
+    const revId = revCreated.data?.id ?? '';
+    const revBase = revCreated.data?.revision ?? 0;
+    createdIds.push(revId);
+
+    const revExternalYaml = makeDraftYaml('Rev Race External', 'echo r2');
+    const revExternal = saveStoredPipeline({
+      id: revId,
+      name: 'Rev Race External',
+      description: '',
+      icon: '',
+      content: parsePipelineText(revExternalYaml),
+      rawContent: revExternalYaml,
+    });
+    expect(revExternal.success).toBe(true);
+    const observedRev = revExternal.data?.revision ?? revBase + 1;
+    await realRegistry.recordDraftInterruptedUpsertConflict(
+      revRaceDraftKey,
+      { kind: 'personal' },
+      {
+        requestFingerprint: 'e'.repeat(64),
+        baseRevision: revBase,
+        observedRevision: observedRev,
+      },
+    );
+
+    setWorkflowScopeSelectedOwnerReader(
+      () => ({ kind: 'personal' }),
+      () => 1,
+    );
+    let revisionReads = 0;
+    await expect(
+      acknowledgeWorkflowDraftReconciliationForRenderer(
+        {
+          draftKey: revRaceDraftKey,
+          definitionId: revId,
+          reconciledRevision: observedRev,
+        },
+        {
+          readStoredRevision: (): number => {
+            revisionReads += 1;
+            // First read matches observedRev; commit-point recheck observes a newer revision.
+            return revisionReads === 1 ? observedRev : observedRev + 1;
+          },
+        },
+      ),
+    ).rejects.toThrow(
+      'Stored workflow revision changed before reconciliation committed.',
+    );
+
+    const afterRevRace = await realRegistry.getDraftWorkflowState(
+      revRaceDraftKey,
+      { kind: 'personal' },
+    );
+    expect(afterRevRace.kind).toBe('promoted');
+    if (afterRevRace.kind === 'promoted') {
+      expect(afterRevRace.interruptedUpsertConflict).toEqual({
+        requestFingerprint: 'e'.repeat(64),
+        baseRevision: revBase,
+        observedRevision: observedRev,
+      });
+    }
+
+    // 6. Recovered draft save keeps its sealed intent and returns recoverable
+    // outcome: unknown when another window created a conflicting user:<id>
+    // chat scope before promotion; retrying after retirement preserves draft
+    // chat history and removes the intent.
+    const conflictScopeDraftKey = 'draft-conflict-scope-02a';
+    const conflictDraftScope = await registerDraftScope(conflictScopeDraftKey);
+    const conflictYaml = makeDraftYaml('Conflict Scope Save', 'echo scope');
+    const conflictIntentStore = getPipelineUpsertIntentStore();
+    let competingScopeId = '';
+    let conflictDefId = '';
+    let injectedConflict = false;
+    const competeOnceSpy = jest
+      .spyOn(workflowChatRegistry, 'getWorkflowChatRegistry')
+      .mockImplementation(() => ({
+        ...realRegistry,
+        promoteDraftWorkflowChatScope: async (
+          args,
+        ): ReturnType<typeof realRegistry.promoteDraftWorkflowChatScope> => {
+          if (!injectedConflict) {
+            injectedConflict = true;
+            conflictDefId = args.receipt.definitionId;
+            const competing =
+              await realRegistry.resolveOrCreateWorkflowChatScope(
+                { kind: 'user', pipelineId: args.receipt.definitionId },
+                { kind: 'personal' },
+              );
+            competingScopeId = competing.scopeId;
+          }
+          return realRegistry.promoteDraftWorkflowChatScope(args);
+        },
+      }));
+    try {
+      const refusedRecoverySave = await saveEditorPipeline({
+        draftKey: conflictScopeDraftKey,
+        name: 'Conflict Scope Save',
+        description: '',
+        icon: '',
+        content: parsePipelineText(conflictYaml),
+        rawContent: conflictYaml,
+      });
+      expect(refusedRecoverySave.success).toBe(false);
+      expect(refusedRecoverySave.outcome).toBe('unknown');
+      expect(conflictDefId).not.toBe('');
+      createdIds.push(conflictDefId);
+      expect(competingScopeId).not.toBe('');
+      expect(competingScopeId).not.toBe(conflictDraftScope);
+      expect(
+        await conflictIntentStore.findUnresolvedIntent({
+          draftKey: conflictScopeDraftKey,
+          owner: 'personal',
+        }),
+      ).not.toBeNull();
+    } finally {
+      competeOnceSpy.mockRestore();
+    }
+
+    // Once the conflicting scope is retired, retrying recovery promotes the
+    // draft scope cleanly, preserving draft chat history and removing the intent.
+    await realRegistry.retireWorkflowChatScope(competingScopeId);
+    const recoveredSave = await saveEditorPipeline({
+      draftKey: conflictScopeDraftKey,
+      name: 'Conflict Scope Save',
+      description: '',
+      icon: '',
+      content: parsePipelineText(conflictYaml),
+      rawContent: conflictYaml,
+    });
+    expect(recoveredSave.success).toBe(true);
+    expect(recoveredSave.data?.id).toBe(conflictDefId);
+    expect(
+      await conflictIntentStore.findUnresolvedIntent({
+        draftKey: conflictScopeDraftKey,
+        owner: 'personal',
+      }),
+    ).toBeNull();
+    const resolvedUserScope =
+      await realRegistry.resolveOrCreateWorkflowChatScope(
+        { kind: 'user', pipelineId: conflictDefId },
+        { kind: 'personal' },
+      );
+    expect(resolvedUserScope.scopeId).toBe(conflictDraftScope);
+
+    // 7. Reconciliation serializes its final check and registry publication
+    // against both workspace selection changes (selection lock) and core
+    // workflow writes (schedule guard).
+    const order: string[] = [];
+    let selectionChain: Promise<void> = Promise.resolve();
+    let activeSelectionRev = 1;
+    const runSerializedSelection = <T>(fn: () => Promise<T>): Promise<T> => {
+      const next = selectionChain.then(fn);
+      selectionChain = next.then(
+        () => undefined,
+        () => undefined,
+      );
+      return next;
+    };
+    setWorkflowScopeSelectedOwnerReader(
+      () => ({ kind: 'personal' }),
+      () => activeSelectionRev,
+      runSerializedSelection,
+    );
+    const revWriteYaml = makeDraftYaml('Rev Race Serialized Write', 'echo r3');
+    let releaseAckHook: (() => void) | null = null;
+    const ackInsideLock = new Promise<void>((resolve) => {
+      releaseAckHook = resolve;
+    });
+    let ackReads = 0;
+    let selectionRevAtCommit = -1;
+    const ackPromise = acknowledgeWorkflowDraftReconciliationForRenderer(
+      {
+        draftKey: revRaceDraftKey,
+        definitionId: revId,
+        reconciledRevision: observedRev,
+      },
+      {
+        readStoredRevision: async (id: string): Promise<number | null> => {
+          ackReads += 1;
+          if (ackReads === 1) {
+            order.push('ack-check');
+            releaseAckHook?.();
+            await new Promise((r) => setTimeout(r, 25));
+          } else {
+            selectionRevAtCommit = activeSelectionRev;
+            order.push('ack-before-commit');
+          }
+          const doc = inspectStoredPipelineDocument(id);
+          return doc.kind === 'stored' ? doc.revision : null;
+        },
+      },
+    );
+    await ackInsideLock;
+    const queuedSelectionSwitch = runSerializedSelection((): Promise<void> => {
+      activeSelectionRev += 1;
+      order.push('selection-switched');
+      return Promise.resolve();
+    });
+    const queuedCoreWrite = saveUserPipeline({
+      id: revId,
+      expectedRevision: observedRev,
+      name: 'Rev Race Serialized Write',
+      description: '',
+      icon: '',
+      content: parsePipelineText(revWriteYaml),
+      rawContent: revWriteYaml,
+    }).then((res) => {
+      order.push('core-write-done');
+      return res;
+    });
+    const [ackResult, , writeResult] = await Promise.all([
+      ackPromise,
+      queuedSelectionSwitch,
+      queuedCoreWrite,
+    ]);
+    expect(ackResult.cleared).toBe(true);
+    expect(writeResult.success).toBe(true);
+    expect(selectionRevAtCommit).toBe(1);
+    expect(order.lastIndexOf('ack-before-commit')).toBeLessThan(
+      order.indexOf('selection-switched'),
+    );
+    expect(order.lastIndexOf('ack-before-commit')).toBeLessThan(
+      order.indexOf('core-write-done'),
+    );
   });
 });

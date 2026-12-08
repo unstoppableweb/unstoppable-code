@@ -1,3 +1,7 @@
+import {
+  isWorkflowChatScope,
+  WorkflowChatScopeAccessError,
+} from '../pipeline-editor/workflow-scope-access';
 import { stripPendingBind } from './remote-turn-pending-bind';
 import { keepRemoteSeedFields } from './remote-seed-tab-fields';
 import { clearTruncatedForkUsage } from './historical-fork-usage';
@@ -293,6 +297,12 @@ export async function forkOpenWorktreeTabs(
   request: ForkOpenWorktreeTabsRequest,
   dependencies: Partial<ForkOpenWorktreeTabsDependencies> = {},
 ): Promise<ReadonlyMap<string, ForkedPanelTabBinding>> {
+  if (
+    isWorkflowChatScope(request.projectId, request.sourceWorktreeId) ||
+    isWorkflowChatScope(request.projectId, request.destinationWorktreeId)
+  ) {
+    throw new WorkflowChatScopeAccessError();
+  }
   const deps = { ...DEFAULT_DEPENDENCIES, ...dependencies };
   return forkOpenWorktreeTabsLocked(request, deps);
 }

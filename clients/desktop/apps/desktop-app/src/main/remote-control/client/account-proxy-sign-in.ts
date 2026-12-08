@@ -153,7 +153,7 @@ function answers(host: string, port: number): Promise<boolean> {
  * bound to every address, and take its connections. Probing first leaves a
  * port that anything answers on to its owner.
  */
-async function loopbackPortInUse(port: number): Promise<boolean> {
+export async function loopbackPortInUse(port: number): Promise<boolean> {
   const [ipv4, ipv6] = await Promise.all([
     answers('127.0.0.1', port),
     answers('::1', port),
@@ -161,7 +161,7 @@ async function loopbackPortInUse(port: number): Promise<boolean> {
   return ipv4 || ipv6;
 }
 
-function errorCode(error: unknown): string | null {
+export function errorCode(error: unknown): string | null {
   return typeof error === 'object' &&
     error !== null &&
     'code' in error &&
@@ -170,7 +170,11 @@ function errorCode(error: unknown): string | null {
     : null;
 }
 
-function listen(server: Server, host: string, port: number): Promise<void> {
+export function listen(
+  server: Server,
+  host: string,
+  port: number,
+): Promise<void> {
   return new Promise((resolve, reject) => {
     const onError = (error: Error): void => reject(error);
     server.once('error', onError);

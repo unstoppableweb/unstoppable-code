@@ -1,3 +1,4 @@
+import { AgentModelSelectionError } from '@canopy/execution-engine/lib/agent-model-selection';
 import { isDirectChatTurn } from '@canopy/desktop-shared/lib/input-request-kind';
 import { agentProcessIdleTimeoutMinutes } from '@canopy/desktop-shared/lib/agent-idle-timeout';
 import { getChatQueueService } from '../services/chat-queue-service';
@@ -50,7 +51,11 @@ import { getWorkflowAttachmentStore } from './workflow-attachments';
 import {
   assertWorkflowChatScopeAccess,
   isWorkflowScopeTurn,
+  WorkflowChatScopeAccessError,
+  WorkflowTurnOwnerChangedError,
+  type WorkflowTurnIdentity,
 } from './workflow-scope-access';
+import { WorkflowChatSendRefusedError } from './workflow-send-refusal';
 import {
   assertPipelineEditorTurnCurrent,
   bindPipelineEditorTurn,
@@ -63,7 +68,10 @@ import {
 import { readPreferencesFile } from '../lib/preferences-store';
 import { assertTurnModelGatewayRoute } from '../lib/model-gateway-turn';
 import { resolveAiCreditsScopeOwner } from '../agents/work-owner';
-import { requireLaneAwareDefaultSelection } from '../lib/default-model-lane-resolver';
+import {
+  NoDispatchableModelError,
+  requireLaneAwareDefaultSelection,
+} from '../lib/default-model-lane-resolver';
 import { resolveLaneSubstitutedProviderType } from '../lib/lane-substituted-provider';
 import { scheduleChatSummary } from '../lib/worktree-chat-turn';
 import {
@@ -185,6 +193,23 @@ function buildDeferredToolsReloadMetadata(
   };
 }
 
+async function checkWorkflowSendAdmission<T>(
+  check: () => Promise<T>,
+): Promise<T> {
+  try {
+    return await check();
+  } catch (error) {
+    if (
+      error instanceof WorkflowChatScopeAccessError ||
+      error instanceof WorkflowTurnOwnerChangedError ||
+      error instanceof NoDispatchableModelError ||
+      error instanceof AgentModelSelectionError
+    )
+      throw new WorkflowChatSendRefusedError(error.message);
+    throw error;
+  }
+}
+
 export async function dispatchPipelineEditorChatMessage(
   request: ChatSendMessageRequest & { deferredToolsReloadRequestId?: string },
   options: {
@@ -205,23 +230,28 @@ export async function dispatchPipelineEditorChatMessage(
 
   validateId(request.chatId, 'chatId');
   validateId(request.userMessageId, 'userMessageId');
-  // CAN-8244 phase 01f1: a workflow scope only for its pinned owner.
-  await assertWorkflowChatScopeAccess(request.projectId, request.worktreeId);
-  // Phase 01f3: the workflow and owner this turn's tools act for. A turn
-  // resumed after a deferred tool reload keeps the identity it started with.
   const editorChat = {
     projectId: request.projectId,
     worktreeId: request.worktreeId,
     chatId: request.chatId,
   };
-  const turnIdentity = await bindPipelineEditorTurn(
-    editorChat,
-    request.userMessageId,
-    request.deferredToolsReloadRequestId !== undefined
-      ? 'resume'
-      : options.retryOfFailedTurn === true
-        ? 'retry'
-        : 'new',
+  const turnIdentity = await checkWorkflowSendAdmission(
+    async (): Promise<WorkflowTurnIdentity> => {
+      await assertWorkflowChatScopeAccess(
+        request.projectId,
+        request.worktreeId,
+      );
+      // A resumed turn keeps the workflow and owner it started with.
+      return bindPipelineEditorTurn(
+        editorChat,
+        request.userMessageId,
+        request.deferredToolsReloadRequestId !== undefined
+          ? 'resume'
+          : options.retryOfFailedTurn === true
+            ? 'retry'
+            : 'new',
+      );
+    },
   );
   // Whether the turn this message roots is the person's decides whose its
   // edits are; the editor's save and schedule tools read it.
@@ -240,26 +270,31 @@ export async function dispatchPipelineEditorChatMessage(
     const preferences = await readPreferencesFile();
     const defaultProviderSelection =
       request.model === undefined
-        ? await requireLaneAwareDefaultSelection(
-            preferences,
-            'chat',
-            // Same id the session spawn resolves its environment for, so a
-            // Canopy Environments provider credential is judged against the
-            // environment this turn will really run in.
-            { workspaceId: request.projectId },
-            request.providerType,
-            // Forced to this tab's provider, so it answers "what should THIS
-            // turn run?" rather than "what is the user's default model?" —
-            // `stampProjection` must be false or it writes
-            // `lastProjectedDefaultModel`, the sole source of `isDefault: true`
-            // in the Portal catalog. Every other forced-provider caller passes
-            // false; this one was the outlier.
-            false,
+        ? await checkWorkflowSendAdmission(
+            (): ReturnType<typeof requireLaneAwareDefaultSelection> =>
+              requireLaneAwareDefaultSelection(
+                preferences,
+                'chat',
+                // Same id the session spawn resolves its environment for, so a
+                // Canopy Environments provider credential is judged against the
+                // environment this turn will really run in.
+                { workspaceId: request.projectId },
+                request.providerType,
+                // Forced to this tab's provider, so it answers "what should THIS
+                // turn run?" rather than "what is the user's default model?" —
+                // `stampProjection` must be false or it writes
+                // `lastProjectedDefaultModel`, the sole source of `isDefault: true`
+                // in the Portal catalog. Every other forced-provider caller passes
+                // false; this one was the outlier.
+                false,
+              ),
           )
         : undefined;
     const selectedModel = request.model ?? defaultProviderSelection?.model;
     if (!selectedModel) {
-      throw new Error('No dispatchable Pipeline Editor model is available.');
+      throw new WorkflowChatSendRefusedError(
+        'No dispatchable Pipeline Editor model is available.',
+      );
     }
     // Lane resolution can return a native model from a DIFFERENT lane than the
     // forced `providerType` — see `resolveLaneSubstitutedProviderType`. Pinning
@@ -322,16 +357,21 @@ export async function dispatchPipelineEditorChatMessage(
         : undefined) ??
       getExecutionHarnessForModel(selectedModel);
     if (!executionHarness)
-      throw new Error('The selected model has no execution harness.');
+      throw new WorkflowChatSendRefusedError(
+        'The selected model has no execution harness.',
+      );
 
-    const runtime = await resolveAgentModelRuntime({
-      projectId: request.projectId,
-      model: selectedModel,
-      systemPromptAppend,
-      pluginSelections: selectedPluginSelections,
-      providerType: selectedProviderType,
-      executionHarness,
-    });
+    const runtime = await checkWorkflowSendAdmission(
+      (): ReturnType<typeof resolveAgentModelRuntime> =>
+        resolveAgentModelRuntime({
+          projectId: request.projectId,
+          model: selectedModel,
+          systemPromptAppend,
+          pluginSelections: selectedPluginSelections,
+          providerType: selectedProviderType,
+          executionHarness,
+        }),
+    );
     const model = runtime.runtimeModel;
     const providerType = runtime.providerType;
     // Workflow chats keep no native provider history on disk. Only Claude
@@ -341,7 +381,9 @@ export async function dispatchPipelineEditorChatMessage(
     if (
       !isWorkflowAssistantHarness(runtime.executionHarness ?? executionHarness)
     )
-      throw new Error(WORKFLOW_ASSISTANT_HARNESS_REFUSAL);
+      throw new WorkflowChatSendRefusedError(
+        WORKFLOW_ASSISTANT_HARNESS_REFUSAL,
+      );
     if (
       request.executionHarness !== undefined &&
       request.executionHarness !== executionHarness &&
@@ -350,7 +392,7 @@ export async function dispatchPipelineEditorChatMessage(
       // dead end the substitution removes.
       laneSubstitutedProviderType === undefined
     ) {
-      throw new Error(
+      throw new WorkflowChatSendRefusedError(
         'Pipeline Editor execution harness does not match host-owned routing',
       );
     }
@@ -481,14 +523,17 @@ export async function dispatchPipelineEditorChatMessage(
     const approvalRevision = chatTurnApprovalRevision(request);
     const turnApproval = await resolveChatTurnApprovalAuthority(request);
     const chatStateService = getChatStateService();
-    await chatStateService.ensureChatForTrustedSend({
-      ...request,
-      approvalMode: turnApproval.chatApprovalMode,
-      providerType,
-      model: selectedModel,
-      modelConfig,
-      pluginSelections,
-    });
+    await checkWorkflowSendAdmission(
+      (): Promise<boolean> =>
+        chatStateService.ensureChatForTrustedSend({
+          ...request,
+          approvalMode: turnApproval.chatApprovalMode,
+          providerType,
+          model: selectedModel,
+          modelConfig,
+          pluginSelections,
+        }),
+    );
     if (deferredToolsReloadEnabledResources === undefined) {
       const promptCommitted = await chatStateService.ingestProviderEvent({
         projectId: request.projectId,

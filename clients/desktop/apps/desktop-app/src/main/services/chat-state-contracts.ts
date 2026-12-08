@@ -221,6 +221,7 @@ export interface ChatStateStorageDiagnostic {
 }
 
 export interface ChatStateTransactionContext {
+  readonly activeTabRevision: number;
   getRemoteControlSendReceipt(
     userMessageId: string,
   ): PersistedCommandReceipt | undefined;

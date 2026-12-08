@@ -42,6 +42,7 @@ import { CanopyOperationError } from '@canopy/core-runtime';
 import { PLAN_ERROR_CODES } from '@canopy/protocol/canopy-core';
 import { isUsageInitiationSource } from '@canopy/desktop-shared/lib/turn-utils';
 import { resolveTrackedPlansFilePath } from './resolve-worktree';
+import { isMissingFileError } from './fs-utils';
 import { getPlanExplorePlanFilePath } from './paths';
 import { isRecord } from './type-guards';
 import { logMainProcessWarn } from './main-process-logging';
@@ -759,10 +760,14 @@ export async function withTrackedPlanRevision<T>(
     ) {
       return { accepted: false as const };
     }
-    if (plan.source === 'opencode' && request.reviewStatus === 'approved') {
+    if (request.reviewStatus === 'approved') {
       // The implementation instruction reads this working copy. Its edits can
       // still be waiting for the sync debounce or another worktree turn, so
       // checking only the stored revision does not validate the reviewed bytes.
+      // Other sources (CAN-9449): a copy matching a stored revision is stale,
+      // not edited (the plan editor saves revisions without writing it), and
+      // a missing one was never edited; materializing writes the revision.
+      const strict = plan.source === 'opencode';
       try {
         const content = await readFile(
           getPlanExplorePlanFilePath(
@@ -772,10 +777,15 @@ export async function withTrackedPlanRevision<T>(
           ),
           'utf8',
         );
-        if (content !== plan.content) return { accepted: false as const };
-      } catch {
+        if (
+          content !== plan.content &&
+          (strict || !plan.revisions.some((entry) => entry.content === content))
+        )
+          return { accepted: false as const };
+      } catch (error) {
         // Missing or unreadable content cannot authorize implementation.
-        return { accepted: false as const };
+        if (strict || !isMissingFileError(error))
+          return { accepted: false as const };
       }
     }
     return { accepted: true as const, result: await commit(plan) };

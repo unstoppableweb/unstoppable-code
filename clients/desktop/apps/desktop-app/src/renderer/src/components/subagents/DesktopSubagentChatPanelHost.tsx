@@ -7,6 +7,9 @@ import {
   type JSX,
 } from 'react';
 import { useShallow } from 'zustand/shallow';
+import { isPairedComputerId } from '@canopy/protocol/authority-qualified-id';
+import { usePairedToolOutputReads } from '@/components/activity/usePairedActivityReads';
+import { pairedToolOutputReader } from '@/stores/chat/paired-computer/tool-output-seam';
 import type {
   SubagentKind,
   SubagentNode,
@@ -359,41 +362,7 @@ function DesktopSubagentChatContent({
       ? { kind: 'project', projectId: scope.projectId }
       : { kind: 'bot', botId };
   }, [scope.projectId]);
-  const readToolOutput = useMemo<ToolOutputReader>(
-    () =>
-      async (identity, offset, signal): Promise<ChatToolOutputResponse> => {
-        // A cloud chat's tool output isn't on this computer (CAN-7133).
-        if (identity.kind !== 'reference' || cloud)
-          throw new Error("Couldn't load full output in this view.");
-        const { messageId, toolUseId, reference } = identity;
-        signal.throwIfAborted();
-        const requestId = globalThis.crypto.randomUUID();
-        const cancel = (): void => {
-          void window.api.chat
-            .cancelToolOutput({ requestId })
-            .catch((): void => undefined);
-        };
-        signal.addEventListener('abort', cancel, { once: true });
-        try {
-          return await window.api.chat.readToolOutput({
-            projectId: scope.projectId,
-            worktreeId: scope.worktreeId,
-            chatId: rootChatId,
-            messageId,
-            toolUseId,
-            requestId,
-            archivedContainerId: undefined,
-            standaloneHistory: false,
-            reference,
-            offset,
-            limit: 65536,
-          });
-        } finally {
-          signal.removeEventListener('abort', cancel);
-        }
-      },
-    [cloud, rootChatId, scope.projectId, scope.worktreeId],
-  );
+  const readToolOutput = useSubagentToolOutputReader(scope, rootChatId, cloud);
   const stopTarget = useMemo<ManagedDelegationChatTarget>(
     () => ({ ...scope, chatId: rootChatId }),
     [rootChatId, scope],
@@ -592,6 +561,73 @@ function DesktopSubagentChatContent({
       </ToolOutputReaderContext.Provider>
     </ChatMarkdownFileTargetContext.Provider>
   );
+}
+
+/**
+ * The panel's full output reader: this computer's own for its chats, and for
+ * a paired root its computer's, or none where it doesn't serve it (CAN-9186).
+ */
+export function useSubagentToolOutputReader(
+  scope: { projectId: string; worktreeId: string },
+  rootChatId: string,
+  cloud: boolean,
+): ToolOutputReader | null {
+  const pairedToolOutputServed =
+    usePairedToolOutputReads(scope.projectId) === 'served';
+  const localReadToolOutput = useMemo<ToolOutputReader>(
+    () =>
+      async (identity, offset, signal): Promise<ChatToolOutputResponse> => {
+        // A cloud chat's tool output isn't on this computer (CAN-7133).
+        if (identity.kind !== 'reference' || cloud)
+          throw new Error("Couldn't load full output in this view.");
+        const { messageId, toolUseId, reference } = identity;
+        signal.throwIfAborted();
+        const requestId = globalThis.crypto.randomUUID();
+        const cancel = (): void => {
+          void window.api.chat
+            .cancelToolOutput({ requestId })
+            .catch((): void => undefined);
+        };
+        signal.addEventListener('abort', cancel, { once: true });
+        try {
+          return await window.api.chat.readToolOutput({
+            projectId: scope.projectId,
+            worktreeId: scope.worktreeId,
+            chatId: rootChatId,
+            messageId,
+            toolUseId,
+            requestId,
+            archivedContainerId: undefined,
+            standaloneHistory: false,
+            reference,
+            offset,
+            limit: 65536,
+          });
+        } finally {
+          signal.removeEventListener('abort', cancel);
+        }
+      },
+    [cloud, rootChatId, scope.projectId, scope.worktreeId],
+  );
+  // A paired root reads from its computer, or not at all (CAN-9186).
+  const readToolOutput = useMemo<ToolOutputReader | null>(
+    () =>
+      isPairedComputerId(scope.projectId)
+        ? pairedToolOutputReader(pairedToolOutputServed, {
+            projectId: scope.projectId,
+            worktreeId: scope.worktreeId,
+            chatId: rootChatId,
+          })
+        : localReadToolOutput,
+    [
+      localReadToolOutput,
+      pairedToolOutputServed,
+      rootChatId,
+      scope.projectId,
+      scope.worktreeId,
+    ],
+  );
+  return readToolOutput;
 }
 
 /**

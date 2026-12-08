@@ -18,6 +18,7 @@ import {
   providerConnectorSettingsUrl,
 } from '@canopy/protocol/mcp-servers';
 import { normalizeInstalledAt } from '@canopy/protocol/installed-items';
+import { McpSignInStateSchema } from '@canopy/protocol/remote-control';
 import {
   isSameWorkspaceContext,
   type WorkspaceContext,
@@ -155,6 +156,10 @@ import {
   setMcpOAuthSettledListener,
 } from '../mcp/oauth-client';
 import { getMcpOAuthCoordinator } from '../mcp/oauth-coordinator';
+import {
+  mcpRemoteSignInFor,
+  type McpRemoteSignInTarget,
+} from '../mcp/remote-sign-in';
 import { McpOAuthAttempts, type McpOAuthAttempt } from '../mcp/oauth-attempts';
 import { McpVerificationAttempts } from '../mcp/verification-attempts';
 import {
@@ -320,6 +325,25 @@ const keyedDeviceStart = deviceOAuthTarget
 function assertLocalOAuthCaller(event: IpcMainInvokeEvent): void {
   if (resolveRemoteBridgeSender(event.sender) !== null)
     throw new Error('Open this sign-in on the desktop.');
+}
+
+/**
+ * The paired computer behind a remote window's sign-in start (CAN-7788):
+ * the page opens in its browser and its redirect comes back over the
+ * session. Undefined for this computer's own windows.
+ */
+function remoteOAuthSignIn(
+  event: IpcMainInvokeEvent,
+  request: Pick<StartMcpOAuthLoginRequest, 'browser' | 'mcpSignInStartId'>,
+): McpRemoteSignInTarget | undefined {
+  if (resolveRemoteBridgeSender(event.sender) === null) return undefined;
+  const startId = McpSignInStateSchema.safeParse(request.mcpSignInStartId);
+  if (!startId.success) throw new Error('Invalid MCP sign-in start.');
+  const target = mcpRemoteSignInFor(event.sender, startId.data);
+  if (!target) throw new Error('The connection to the other computer closed.');
+  if (request.browser === 'embedded')
+    throw new Error('Open this sign-in in your browser.');
+  return target;
 }
 
 // One Add for every harness (CAN-6815): records beside the index.
@@ -1712,6 +1736,17 @@ async function ensureMcpProxyStartedForOAuth(): Promise<number> {
   const proxy = getMcpHttpProxyService();
   await proxy.ensureStarted(preferences.mcpProxyPort);
   return proxy.getPort() ?? preferences.mcpProxyPort;
+}
+
+/**
+ * The callback port of a sign-in: a remote one is caught on the controller
+ * (CAN-7788), so this computer's proxy is not started for it; its running
+ * or configured port still names the redirect.
+ */
+async function mcpOAuthCallbackPort(remote: boolean): Promise<number> {
+  if (!remote) return ensureMcpProxyStartedForOAuth();
+  const preferences = await readPreferencesFile();
+  return getMcpHttpProxyService().getPort() ?? preferences.mcpProxyPort;
 }
 
 async function testCommandConnection(
@@ -3660,6 +3695,8 @@ export function registerMcpServerHandlers(
     if (!request.configId || !SAFE_ID_RE.test(request.configId)) {
       throw new Error(`Invalid MCP server config id: ${request.configId}`);
     }
+    // Keyed attempts are local-only (assertLocalOAuthCaller).
+    const remote = attempt ? undefined : remoteOAuthSignIn(event, request);
 
     const file = await readServer(request.serverId);
     const handler = await resolveStandaloneHttpHandler(file.server.definition);
@@ -3723,7 +3760,7 @@ export function registerMcpServerHandlers(
     ) {
       return { status: 'completed' };
     }
-    const proxyPort = await ensureMcpProxyStartedForOAuth();
+    const proxyPort = await mcpOAuthCallbackPort(remote !== undefined);
     const definitionForOAuth: McpServerDefinitionData = definition.oauth
       ? definition
       : {
@@ -3752,6 +3789,7 @@ export function registerMcpServerHandlers(
       force: request.force,
       browser: request.browser,
       presenterWebContentsId: event.sender.id,
+      ...(remote ? { remote } : {}),
     });
     if (result.status === 'completed') {
       attempt?.assertStarting();
@@ -3811,6 +3849,7 @@ export function registerMcpServerHandlers(
       )
         throw new Error('A sign-in attempt is required.');
       if (request.plugin) {
+        const remote = remoteOAuthSignIn(event, request);
         const pluginServer = await resolvePluginOAuthTarget(request.plugin);
         const probeInputs = pluginMcpOAuthProbeInputs(
           pluginServer.identity,
@@ -3825,7 +3864,7 @@ export function registerMcpServerHandlers(
         ) {
           return { status: 'completed' };
         }
-        const proxyPort = await ensureMcpProxyStartedForOAuth();
+        const proxyPort = await mcpOAuthCallbackPort(remote !== undefined);
         const result = await getMcpOAuthCoordinator().start({
           definition: pluginServer.definition,
           config: pluginServer.config,
@@ -3833,6 +3872,7 @@ export function registerMcpServerHandlers(
           force: request.force,
           browser: request.browser,
           presenterWebContentsId: event.sender.id,
+          ...(remote ? { remote } : {}),
         });
         if (result.status === 'completed') {
           await refreshCodexSessionsAfterMcpOAuth({

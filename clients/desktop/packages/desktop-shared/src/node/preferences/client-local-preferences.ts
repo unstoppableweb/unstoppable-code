@@ -48,6 +48,7 @@ export function normalizeClientLocalPreferences(
   data: Partial<PreferencesData> | Record<string, unknown> | undefined,
 ): ClientLocalPreferences {
   const layout = normalizeLayoutPreferences(data);
+  const workflowEditChatWidthPercent = data?.workflowEditChatWidthPercent;
   return {
     windowBounds: normalizeWindowBounds(data?.windowBounds),
     windowMaximized:
@@ -133,6 +134,16 @@ export function normalizeClientLocalPreferences(
       20,
       65,
     ),
+    ...(typeof workflowEditChatWidthPercent === 'number' &&
+    Number.isFinite(workflowEditChatWidthPercent)
+      ? {
+          workflowEditChatWidthPercent: clampNumber(
+            workflowEditChatWidthPercent,
+            20,
+            65,
+          ),
+        }
+      : {}),
     terminalDrawerCollapsed:
       typeof data?.terminalDrawerCollapsed === 'boolean'
         ? data.terminalDrawerCollapsed

@@ -1,4 +1,5 @@
 import { DeferredToolOutput } from '@canopy/ui-app';
+import { useServedFullOutputRef } from './use-served-full-output-ref';
 import { WorkflowRunCard } from '@canopy/ui-app/workflow-run';
 import { useContext, useMemo, type ComponentProps, type JSX } from 'react';
 import { isPairedComputerId } from '@canopy/protocol/authority-qualified-id';
@@ -38,6 +39,7 @@ export function WorkflowBlock({
   /** The chat's Markdown, whose image and link checks a paired run's result gets. */
   markdownOptions?: ComponentProps<typeof WorkflowRunView>['markdownOptions'];
 }): JSX.Element {
+  const fullOutputRef = useServedFullOutputRef(result?.fullOutputRef);
   // The chat card has no Canopy process-status signal, so derive terminality
   // from the run-state itself (passed false here; the hook still stops when the
   // run JSON reports a terminal status).
@@ -100,8 +102,8 @@ export function WorkflowBlock({
         />
       )}
       footer={
-        result?.fullOutputRef &&
-        result.messageId &&
+        fullOutputRef &&
+        result?.messageId &&
         result.toolUseId && (
           // The run view above owns the visible output; the viewer only adds the
           // full-output control, so it gets an empty preview.
@@ -109,7 +111,7 @@ export function WorkflowBlock({
             <DeferredToolOutput
               identity={{
                 kind: 'reference',
-                reference: result.fullOutputRef,
+                reference: fullOutputRef,
                 messageId: result.messageId,
                 toolUseId: result.toolUseId,
               }}

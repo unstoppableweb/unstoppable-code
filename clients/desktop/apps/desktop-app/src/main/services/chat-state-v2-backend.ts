@@ -407,6 +407,8 @@ export interface ChatStorageImportOptions {
   mutationId?: string;
   sourceChatIds?: Readonly<Record<string, string>>;
   settleFork?: boolean;
+  /** Archive committed history and leave undispatched inputs in the source. */
+  readOnlyArchive?: boolean;
   /** Destination chat id to inclusive canonical source-message anchor. */
   throughMessageIds?: Readonly<Record<string, string>>;
   transformMessage?: (
@@ -1061,6 +1063,8 @@ async function journalMtimeNs(path: string): Promise<string | undefined> {
 }
 
 export interface ChatStateV2BackendOptions {
+  /** Workflow Restore fences its selection against intervening writes. */
+  trackActiveTabRevision?: boolean;
   /** An absent worktree scope has a read-only empty projection, not a store. */
   readOnlyEmpty?: boolean;
   /** Throws when the import would remove a protected Primary; supplied by the repository. */
@@ -4010,9 +4014,14 @@ export class ChatStateV2Backend {
       const captured = await source.indexes();
       if (
         !options.settleFork &&
-        Object.values(captured.live.runtimeByChatId).some(
-          (runtime) =>
-            ACTIVE.has(runtime.status) || runtime.queuedMessageIds.length,
+        Object.values(captured.live.runtimeByChatId).some((runtime) =>
+          options.readOnlyArchive
+            ? (runtime.status !== 'queued' && ACTIVE.has(runtime.status)) ||
+              runtime.activeTurn !== undefined ||
+              runtime.queuedMessages?.some(
+                (row) => row.admitting === true || row.dispatching === true,
+              )
+            : ACTIVE.has(runtime.status) || runtime.queuedMessageIds.length,
         )
       )
         throw new Error('Restore source requires all active turns to settle');
@@ -6038,6 +6047,7 @@ export class ChatStateV2Backend {
       let mutations: ChatCoreMutation[];
       try {
         mutations = await build(view, baseRevision, {
+          activeTabRevision: current.recovery.activeTabRevision ?? 0,
           getRemoteControlSendReceipt: (userMessageId) =>
             current.recovery.receipts.find(
               (receipt) => receipt.portalSend?.userMessageId === userMessageId,
@@ -6439,6 +6449,12 @@ export class ChatStateV2Backend {
           4096,
         );
         for (const mutation of mutations) {
+          if (
+            this.options.trackActiveTabRevision &&
+            mutation.type === 'tab.active_changed'
+          ) {
+            indexes.recovery.activeTabRevision = revision;
+          }
           const removedIds =
             mutation.type === 'message.removed'
               ? [mutation.messageId]

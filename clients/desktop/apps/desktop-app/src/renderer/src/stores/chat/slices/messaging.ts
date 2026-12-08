@@ -45,6 +45,7 @@ import type {
   ChatSendAuthRefusal,
   ChatSendMessageRequest,
   ChatSendMessageResult,
+  ChatSendRefusal,
   PendingSystemInstruction,
 } from '@canopy/desktop-shared/types';
 import { isBotProjectId } from '@canopy/protocol/chat-targets';
@@ -614,12 +615,25 @@ export const createMessagingSlice: StateCreator<
     inputMode,
     options,
   ): Promise<void> => {
-    // Accepted agent input is exactly the payload main retained; it must not
-    // take or clear the user's staged composer attachments (first send or a
-    // queued drain alike).
-    if (options?.acceptedInputId && !options.composerAttachmentsReserved) {
+    // Queued copies keep the origin. Agent sends only use their own payload
+    // even if the user stages new attachments before the queue drains.
+    if (
+      options &&
+      (options.acceptedInputId || options.initiationSource === 'app_advisor') &&
+      !options.composerAttachmentsReserved
+    ) {
       options = { ...options, composerAttachmentsReserved: true };
     }
+    const cannotSubmit = (): boolean => options?.canSubmit?.() === false;
+    const rejectIfObsolete = (beforeReject?: () => void): boolean => {
+      if (!cannotSubmit()) return false;
+      beforeReject?.();
+      options?.onPreDispatchRejected?.();
+      if (options?.throwOnDispatchFailure === true)
+        throw new Error('Message stopped before it was sent.');
+      return true;
+    };
+    if (rejectIfObsolete()) return;
     const sel = target
       ? { projectId: target.projectId, worktreeId: target.worktreeId }
       : activeChatSelection(get());
@@ -781,6 +795,7 @@ export const createMessagingSlice: StateCreator<
       }
     }
 
+    if (rejectIfObsolete()) return;
     if (eagerTab?.pendingInitialCreation) {
       const userMessageId = options?.userMessageId ?? nextMsgId();
       options = { ...options, userMessageId };
@@ -932,10 +947,10 @@ export const createMessagingSlice: StateCreator<
             // A host-queue send that never reached main has no queued row and
             // no transcript entry, so the provisional echo would otherwise sit
             // there claiming a message the user never sent.
-            onDispatchRejected: () => {
+            onDispatchRejected: (refusal) => {
               dispatched = false;
               withdrawProvisionalEcho();
-              originalOptions.onDispatchRejected?.();
+              originalOptions.onDispatchRejected?.(refusal);
             },
           },
         );
@@ -1140,6 +1155,7 @@ export const createMessagingSlice: StateCreator<
         (candidate) => candidate.id === chatId,
       ) ?? tab;
 
+    if (rejectIfObsolete()) return;
     if (tab.readOnly) {
       options?.onPreDispatchRejected?.();
       return;
@@ -1338,6 +1354,7 @@ export const createMessagingSlice: StateCreator<
       const activePlanInstruction = activePlan
         ? await prepareTerminalActivePlanInstruction(sel, activePlan)
         : undefined;
+      if (rejectIfObsolete()) return;
       const unmarkedTerminalPromptText = buildClaudeTerminalPromptText(
         text,
         fileReferences,
@@ -1504,6 +1521,10 @@ export const createMessagingSlice: StateCreator<
               return;
             }
           }
+          if (cannotSubmit()) {
+            options?.onPreDispatchRejected?.();
+            return;
+          }
           if (
             canSendToClaudeTerminalState(terminalState) &&
             (options?.initiationSource === 'automation' ||
@@ -1580,6 +1601,10 @@ export const createMessagingSlice: StateCreator<
                 options?.onPreDispatchRejected?.();
                 return;
               }
+            }
+            if (cannotSubmit()) {
+              options?.onPreDispatchRejected?.();
+              return;
             }
             if (presentedSubmission) {
               set((state) =>
@@ -2364,6 +2389,7 @@ export const createMessagingSlice: StateCreator<
         options?.onPreDispatchRejected?.();
         return;
       }
+      if (rejectIfObsolete(clearPendingQueuePresentation)) return;
       const latestTabForSend =
         get().worktreeChats[key]?.tabs.find(
           (candidate) => candidate.id === chatId,
@@ -2547,7 +2573,7 @@ export const createMessagingSlice: StateCreator<
               refusedAuthDependencies,
               { failTab: false },
             );
-            options?.onDispatchRejected?.();
+            options?.onDispatchRejected?.(refusedAuthDependencies);
             if (options?.throwOnDispatchFailure === true)
               authDependencyRefusalError = new Error(
                 refusedAuthDependencies.message,
@@ -2563,7 +2589,7 @@ export const createMessagingSlice: StateCreator<
             const restored = options?.onPreDispatchRejected?.() === true;
             if (restored) clearPendingQueuePresentation();
             restoreReservedSystemInstructions();
-            options?.onDispatchRejected?.();
+            options?.onDispatchRejected?.(refusedSend);
             set((state) =>
               updateChatTab(state, key, chatId, (entry) => ({
                 ...entry,
@@ -3055,6 +3081,7 @@ export const createMessagingSlice: StateCreator<
       });
     };
     let refusedAuthDependencies: ChatSendAuthRefusal | undefined;
+    let refusedSend: ChatSendRefusal | undefined;
     let watcherDeliveryHeld = false;
     let sendRefused = false;
     const preparationKey = nativeSendKey({ ...sel, chatId });
@@ -3094,13 +3121,10 @@ export const createMessagingSlice: StateCreator<
       });
     };
     /**
-     * A paired send that never reached its computer (CAN-8042): its user and
-     * timer rows, the status it set and the title it made go, and so does a
-     * Stop marker no remote turn will clear, unless another send or turn in
-     * the chat is still going. Its draft is not handed back here.
+     * Undo the presentation of a send stopped before it reached its host.
+     * Leave any newer turn's Stop marker and title alone.
      */
-    const rollBackUnsentPairedSend = (refusal?: string): void => {
-      if (pairedFence === undefined) return;
+    const rollBackUnsentSend = (refusal?: string): void => {
       set((state) =>
         updateChatTab(state, key, chatId, (entry) => ({
           ...entry,
@@ -3127,17 +3151,26 @@ export const createMessagingSlice: StateCreator<
         ),
       );
     };
-    const rejectCancelledSend = async (): Promise<void> => {
+    const rejectCancelledSend = async (
+      withdrawUnsent = false,
+      hostFailure?: { error: unknown },
+    ): Promise<void> => {
       clearRoutingMarker();
-      rollBackUnsentPairedSend();
+      if (pairedFence !== undefined || withdrawUnsent) rollBackUnsentSend();
       clearPendingUserPresentation(!hostDispatchStarted);
       await reconcileRejectedPlanExit();
-      if (!cancelledSendNotified) {
+      if (
+        !cancelledSendNotified &&
+        !refusedAuthDependencies &&
+        !watcherDeliveryHeld &&
+        !sendRefused
+      ) {
         cancelledSendNotified = true;
-        options?.onPreDispatchRejected?.();
-        options?.onDispatchRejected?.();
+        if (!hostDispatchStarted) options?.onPreDispatchRejected?.();
+        options?.onDispatchRejected?.(refusedSend);
       }
       if (options?.throwOnDispatchFailure === true) {
+        if (hostFailure) throw hostFailure.error;
         throw new Error('Message stopped before it was sent.');
       }
     };
@@ -3251,8 +3284,9 @@ export const createMessagingSlice: StateCreator<
       currentTab = get().worktreeChats[key]?.tabs.find(
         (candidate) => candidate.id === chatId,
       );
-      if (preparation.cancelled) {
-        await rejectCancelledSend();
+      const obsolete = cannotSubmit();
+      if (preparation.cancelled || obsolete) {
+        await rejectCancelledSend(obsolete);
         return;
       }
       approvalModeForSend =
@@ -3314,7 +3348,7 @@ export const createMessagingSlice: StateCreator<
       }
 
       if (pairedFenceMoved()) {
-        rollBackUnsentPairedSend();
+        rollBackUnsentSend();
         return;
       }
       hostDispatchStarted = true;
@@ -3442,7 +3476,7 @@ export const createMessagingSlice: StateCreator<
           failTab: true,
           startsNewTrackedChat,
         });
-        options?.onDispatchRejected?.();
+        options?.onDispatchRejected?.(refusedAuthDependencies);
         // A refusal IS a delivery failure for callers that asked to hear about
         // one (App Advisor watcher delivery acks the outcome upstream), so
         // honour `throwOnDispatchFailure`. The catch below rethrows it
@@ -3460,12 +3494,13 @@ export const createMessagingSlice: StateCreator<
       // its attachments back and say why, as a refused cloud send does. A
       // composer that moved on can't take it back; then the send fails like
       // any other, so the message is never lost.
-      const refusedSend = sendResult?.refusedSend;
+      refusedSend = sendResult?.refusedSend;
       if (refusedSend) {
+        const message = refusedSend.message;
         const restored = options?.onPreDispatchRejected?.() === true;
-        if (!restored) throw new Error(refusedSend.message);
+        if (!restored) throw new Error(message);
         sendRefused = true;
-        options?.onDispatchRejected?.();
+        options?.onDispatchRejected?.(refusedSend);
         clearPendingUserPresentation(true);
         await reconcileRejectedPlanExit();
         set((state) =>
@@ -3476,11 +3511,10 @@ export const createMessagingSlice: StateCreator<
               (message) =>
                 message.id !== userMsg.id && message.id !== timerMsg.id,
             ),
-            sendRefusal: refusedSend.message,
+            sendRefusal: message,
           })),
         );
-        if (options?.throwOnDispatchFailure === true)
-          throw new Error(refusedSend.message);
+        if (options?.throwOnDispatchFailure === true) throw new Error(message);
         return;
       }
       if (sendResult?.modelRoutingNotice) {
@@ -3556,7 +3590,7 @@ export const createMessagingSlice: StateCreator<
       // Pressed under another account or pairing, or before One Window was
       // turned off: nothing was sent, and its text goes back to no composer.
       if (pairedFenceMoved()) {
-        rollBackUnsentPairedSend();
+        rollBackUnsentSend();
         return;
       }
       // A paired send whose account check didn't settle in time
@@ -3565,7 +3599,7 @@ export const createMessagingSlice: StateCreator<
       // notice.
       if (err instanceof PairedAccountCheckTimeoutError) {
         hostDispatchStarted = false;
-        rollBackUnsentPairedSend(err.message);
+        rollBackUnsentSend(err.message);
         await reconcileRejectedPlanExit();
         return;
       }
@@ -3591,11 +3625,15 @@ export const createMessagingSlice: StateCreator<
         await rejectCancelledSend();
         return;
       }
+      if (cancelledSendNotified && !hostDispatchStarted) throw err;
       if (
         preparation.cancelled &&
         (!adoptedFirstSend || !hostDispatchStarted)
       ) {
-        await rejectCancelledSend();
+        await rejectCancelledSend(
+          false,
+          hostDispatchStarted ? { error: err } : undefined,
+        );
         return;
       }
       clearRoutingMarker();
@@ -3799,7 +3837,7 @@ export const createMessagingSlice: StateCreator<
         };
       });
       // A refusal the composer could not take back has already told it.
-      if (!cancelledSendNotified) options?.onDispatchRejected?.();
+      if (!cancelledSendNotified) options?.onDispatchRejected?.(refusedSend);
       if (options?.throwOnDispatchFailure === true) {
         throw err;
       }

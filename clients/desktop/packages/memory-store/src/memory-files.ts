@@ -162,9 +162,9 @@ export class MemoryFolderCommitUnavailableError extends Error {
  */
 export async function assertBotMemoryScopePathContained(
   scopeDir: string,
+  dataDir: string | null = registeredMemoryDataDir(),
 ): Promise<void> {
-  const botId = botIdForMemoryScopeDir(scopeDir);
-  const dataDir = registeredMemoryDataDir();
+  const botId = botIdForMemoryScopeDir(scopeDir, dataDir);
   if (botId === null || dataDir === null) return;
   const projectedScopeDir = resolve(botMemoryDirUnder(dataDir, botId));
   if (resolve(scopeDir) !== projectedScopeDir) {
@@ -304,8 +304,9 @@ export async function assertMemoryPathContained(
 export async function assertMemoryAccessContained(
   scopeDir: string,
   path: string,
+  dataDir?: string,
 ): Promise<void> {
-  await checkedMemoryPath(scopeDir, path, false);
+  await checkedMemoryPath(scopeDir, path, false, dataDir);
 }
 
 /** Whether {@link assertMemoryAccessContained} admits `path`. */
@@ -355,14 +356,16 @@ async function checkedMemoryPath(
   scopeDir: string,
   path: string,
   refuseLinksBelowScope: boolean,
+  explicitDataDir?: string,
 ): Promise<string> {
   const root = resolve(scopeDir);
   const target = resolve(path);
   if (root !== target && !isPathInside(root, target)) {
     throw new MemoryPathNotContainedError(path);
   }
-  const dataDir = registeredMemoryDataDir();
-  if (dataDir === null || !isBotMemoryScopeDir(scopeDir)) {
+  const dataDir = explicitDataDir ?? registeredMemoryDataDir();
+  if (dataDir === null) throw new MemoryPathNotContainedError(path);
+  if (!isBotMemoryScopeDir(scopeDir, dataDir)) {
     if (refuseLinksBelowScope) await assertNoLinkBelowScope(root, target);
     // Outside a Bot scope a link whose target is missing, or a path that
     // cannot be resolved, is the caller's missing or unreadable file, as
@@ -372,7 +375,6 @@ async function checkedMemoryPath(
       root === target
         ? rootReal
         : await resolveExistingMemoryPath(target, false);
-    if (dataDir === null) return targetReal;
     const botsRoot = join(
       await resolveExistingMemoryPath(resolve(dataDir), false),
       'bots',
@@ -391,7 +393,7 @@ async function checkedMemoryPath(
     await resolveExistingMemoryPath(dataRoot, true),
     'bots',
   );
-  await assertBotMemoryScopePathContained(scopeDir);
+  await assertBotMemoryScopePathContained(scopeDir, dataDir);
   if (target !== root) {
     let component = root;
     for (const segment of relative(root, target).split(sep)) {
@@ -424,10 +426,16 @@ async function checkedMemoryPath(
 export async function openContainedMemoryFile(
   scopeDir: string,
   path: string,
+  dataDir?: string,
 ): Promise<FileHandle> {
-  const bot = isBotMemoryScopeDir(scopeDir);
+  const bot = isBotMemoryScopeDir(
+    scopeDir,
+    dataDir ?? registeredMemoryDataDir(),
+  );
   const identity = async (): Promise<BigIntStats> =>
-    stat(await checkedMemoryPath(scopeDir, path, false), { bigint: true });
+    stat(await checkedMemoryPath(scopeDir, path, false, dataDir), {
+      bigint: true,
+    });
   const expected = await identity();
   if (bot && !expected.isFile()) throw new MemoryPathNotContainedError(path);
   let handle: FileHandle;
@@ -1155,9 +1163,10 @@ async function retireName(
 export async function readMemoryFileBytes(
   path: string,
   scopeDir = botMemoryScopeForPath(path) ?? dirname(path),
+  dataDir?: string,
 ): Promise<Buffer | null> {
   try {
-    const handle = await openContainedMemoryFile(scopeDir, path);
+    const handle = await openContainedMemoryFile(scopeDir, path, dataDir);
     try {
       return await handle.readFile();
     } finally {
@@ -1191,8 +1200,9 @@ export interface MemoryFileContent {
 export async function readMemoryFile(
   path: string,
   scopeDir?: string,
+  dataDir?: string,
 ): Promise<MemoryFileContent | null> {
-  const bytes = await readMemoryFileBytes(path, scopeDir);
+  const bytes = await readMemoryFileBytes(path, scopeDir, dataDir);
   if (bytes === null) return null;
   try {
     return { bytes, text: UTF8.decode(bytes) };
@@ -1208,8 +1218,9 @@ export async function readMemoryFile(
 export async function readMemoryText(
   path: string,
   scopeDir?: string,
+  dataDir?: string,
 ): Promise<string | null> {
-  const content = await readMemoryFile(path, scopeDir);
+  const content = await readMemoryFile(path, scopeDir, dataDir);
   if (content !== null && content.text === null) {
     throw new Error('Memory file is not UTF-8 text');
   }

@@ -121,11 +121,10 @@ export interface AdvisorChatReadHost {
     chatId: string,
   ): Promise<PersistedChatMessage[]>;
   /**
-   * The Pipeline Assistant's chats: the selected owner's Library workflow
-   * assistant scope (phase 01g2), resolved now. Rejects when no owner is
-   * selected or the selection changes while it resolves.
+   * The Pipeline Assistant's chats for the open workflow, or the owner's
+   * Library scope. Rejects when the owner changes during resolution.
    */
-  pipelineAssistantScope(): Promise<ScopeTarget>;
+  pipelineAssistantScope(chatId?: string): Promise<ScopeTarget>;
   readPluginInventories(): Promise<AdvisorPluginInventories>;
   listChatProjects(): Promise<ChatProjectData[]>;
   /** Prepares a Cowork project for reads, as the window's init does. */
@@ -169,6 +168,8 @@ type Outcome = Omit<AppAdvisorActionResponse, 'requestId'>;
 export interface ScopeTarget {
   projectId: string;
   worktreeId: string;
+  isCurrent?: () => boolean;
+  isRouteCurrent?: () => Promise<boolean>;
 }
 
 export type ChatTarget = ScopeTarget & {
@@ -423,21 +424,33 @@ async function worktreePluginList(
   );
 }
 
-const PIPELINE_ASSISTANT_UNAVAILABLE: AppAdvisorActionError = {
+export const PIPELINE_ASSISTANT_UNAVAILABLE: AppAdvisorActionError = {
   code: 'surface_unavailable',
   message:
     'The Pipeline Assistant chats for the selected owner could not be found. Try again.',
   retryable: true,
 };
 
+export class PipelineAssistantWorkflowRequiredError extends Error {
+  constructor(message = 'Open a workflow to use its assistant.') {
+    super(message);
+  }
+}
+
 /** The selected owner's Pipeline Assistant scope, or why it has none. */
 export async function pipelineAssistantScope(
   host: Pick<AdvisorChatReadHost, 'pipelineAssistantScope'>,
+  chatId?: string,
 ): Promise<ScopeTarget | { error: AppAdvisorActionError }> {
   try {
-    return await host.pipelineAssistantScope();
-  } catch {
-    return { error: PIPELINE_ASSISTANT_UNAVAILABLE };
+    return await host.pipelineAssistantScope(chatId);
+  } catch (error) {
+    return {
+      error:
+        error instanceof PipelineAssistantWorkflowRequiredError
+          ? { code: 'not_found', message: error.message }
+          : PIPELINE_ASSISTANT_UNAVAILABLE,
+    };
   }
 }
 
@@ -469,8 +482,26 @@ async function pipelineAssistantRead(
   >,
   host: AdvisorChatReadHost,
 ): Promise<Outcome> {
-  const scope = await pipelineAssistantScope(host);
+  const scope = await pipelineAssistantScope(
+    host,
+    action.type === 'pipeline-assistant-chat.list_tabs'
+      ? undefined
+      : action.chatId,
+  );
   if ('error' in scope) return failure(scope.error);
+  const outcome = await readResolvedPipelineAssistant(action, scope, host);
+  if (scope.isRouteCurrent && !(await scope.isRouteCurrent()))
+    return failure(PIPELINE_ASSISTANT_UNAVAILABLE);
+  return scope.isCurrent?.() === false
+    ? failure(PIPELINE_ASSISTANT_UNAVAILABLE)
+    : outcome;
+}
+
+async function readResolvedPipelineAssistant(
+  action: Parameters<typeof pipelineAssistantRead>[0],
+  scope: ScopeTarget,
+  host: AdvisorChatReadHost,
+): Promise<Outcome> {
   const loaded = await readPipelineAssistantTabs(scope, host);
   if ('error' in loaded) return failure(loaded.error);
   if (action.type === 'pipeline-assistant-chat.list_tabs')

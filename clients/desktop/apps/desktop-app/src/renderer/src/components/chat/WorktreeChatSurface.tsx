@@ -1,5 +1,6 @@
 import { TerminalChatControls } from '@canopy/ui-shared/components/chat';
 import { mintFenceTokenFor } from '@/stores/chat/paired-computer/dispatch-fence';
+import { isPairedComputerTask } from '@/lib/panels/paired-computer-support';
 import { ComposerNoticeScope } from '@canopy/ui-shared/components';
 import { ComposerWorkDrawerProvider } from './composer-work-drawer-context';
 import { useScopeCapabilities } from '@/hooks/useScopeCapabilities';
@@ -170,7 +171,12 @@ export const WorktreeChatSurface = memo(function WorktreeChatSurface({
   } = useScopeCapabilities({
     projectId: selectedProjectId ?? '',
   });
-  const terminalMode = isClaudeCodeChatMode && !readOnly && terminalPty;
+  // A paired task's Claude terminal would run here, not on its computer.
+  const terminalMode =
+    isClaudeCodeChatMode &&
+    !readOnly &&
+    terminalPty &&
+    !isPairedComputerTask(selectedProjectId);
   const allowCursor = useProjectsStore(
     (state) =>
       (selectedProjectId !== undefined && isBotProjectId(selectedProjectId)) ||

@@ -423,8 +423,6 @@ export interface WorktreeRowProps {
   runtimeState?: WorktreeRowRuntimeState;
   /** Label for the done runtime state. Defaults to `"Done"`. */
   doneLabel?: string;
-  /** Whether the row is rendered in list mode (default) or kanban mode. */
-  displayMode?: 'list' | 'kanban';
   /** Restrict visible rail typography to the sidebar's sm/xs scale. */
   textScale?: 'default' | 'sidebar';
   /** Collapse an empty subtitle track in quiet cloud sidebar rows. */
@@ -1470,9 +1468,6 @@ export function worktreeRowActionButtonClass(hoverRevealed: boolean): string {
 }
 
 export interface WorktreeRowActionChipProps {
-  /** Row display mode. `list` floats the chip over the row tail; `kanban`
-   * renders it as an inline full-width strip at the card bottom. */
-  displayMode?: 'list' | 'kanban';
   /** True while the host's actions dropdown is open: lifts the chip above
    * sibling rows and keeps its surface visible. */
   menuOpen?: boolean;
@@ -1491,10 +1486,10 @@ export interface WorktreeRowActionChipProps {
 }
 
 /**
- * Shared action host mounted into {@link WorktreeRow}'s `actionChipSlot`. In
- * list mode it is an absolutely-positioned overlay at the row's right edge, so
- * it consumes no layout width. Individual actions own their hover treatment;
- * the host deliberately adds no surface, border, or shadow.
+ * Shared action host mounted into {@link WorktreeRow}'s `actionChipSlot`. It is
+ * an absolutely-positioned overlay at the row's right edge, so it consumes no
+ * layout width. Individual actions own their hover treatment; the host
+ * deliberately adds no surface, border, or shadow.
  */
 /**
  * True when the row draws its auto-delete badge at the chip's usual end
@@ -1503,7 +1498,6 @@ export interface WorktreeRowActionChipProps {
 const WorktreeRowChipBesideBadge = createContext(false);
 
 export function WorktreeRowActionChip({
-  displayMode = 'list',
   menuOpen = false,
   marksRowWhileOpen = false,
   alwaysVisible = false,
@@ -1518,33 +1512,31 @@ export function WorktreeRowActionChip({
       data-row-menu-active={menuOpen ? 'true' : undefined}
       data-always-visible={alwaysVisible || undefined}
       className={
-        displayMode === 'list'
-          ? // The controls sit as far from the row's right edge as from its
-            // top: 2px beside the label line, 4px centered in a one-line row.
-            // Fine-pointer controls align with the label line: the subtitle
-            // block below it is a fixed mt-0.5 + h-4 = 1.125rem. Coarse
-            // pointers instead center the 44px hitbox in the 44px row; lifting
-            // that full hitbox overlaps the workspace-header actions above it.
-            `absolute top-[calc(50%-0.5625rem)] flex -translate-y-1/2 items-center justify-end group-data-[worktree-single-line=true]:top-1/2 pointer-coarse:top-1/2 ${
-              besideBadge
-                ? // One-line rows hold the badge 4px in, so the chip sits 32px in
-                  // (48px on touch, beside the 44px badge); each pointer gets
-                  // its own one-line offset, since the group rule outranks a
-                  // bare pointer one.
-                  'right-7.5 pointer-fine:group-data-[worktree-single-line=true]:right-8 pointer-coarse:right-11.5 pointer-coarse:group-data-[worktree-single-line=true]:right-12'
-                : 'right-0.5 group-data-[worktree-single-line=true]:right-1'
-            } ${
-              // While the row's own menu is open the actions are hidden: the
-              // menu already identifies its row, and its trigger holds focus,
-              // so `group-focus-within` would otherwise keep the whole cluster
-              // lit for as long as the menu is up. Opacity on the chip beats
-              // the children's own reveal classes, and every control stays
-              // mounted and focusable — the trigger is the menu's anchor.
-              // The old z-40 lift (so a hovered sibling row could not paint
-              // over these) is redundant once they are invisible.
-              menuOpen ? 'opacity-0' : ''
-            }`
-          : `flex w-full items-center ${menuOpen ? 'opacity-0' : ''}`
+        // The controls sit as far from the row's right edge as from its
+        // top: 2px beside the label line, 4px centered in a one-line row.
+        // Fine-pointer controls align with the label line: the subtitle
+        // block below it is a fixed mt-0.5 + h-4 = 1.125rem. Coarse
+        // pointers instead center the 44px hitbox in the 44px row; lifting
+        // that full hitbox overlaps the workspace-header actions above it.
+        `absolute top-[calc(50%-0.5625rem)] flex -translate-y-1/2 items-center justify-end group-data-[worktree-single-line=true]:top-1/2 pointer-coarse:top-1/2 ${
+          besideBadge
+            ? // One-line rows hold the badge 4px in, so the chip sits 32px in
+              // (48px on touch, beside the 44px badge); each pointer gets
+              // its own one-line offset, since the group rule outranks a
+              // bare pointer one.
+              'right-7.5 pointer-fine:group-data-[worktree-single-line=true]:right-8 pointer-coarse:right-11.5 pointer-coarse:group-data-[worktree-single-line=true]:right-12'
+            : 'right-0.5 group-data-[worktree-single-line=true]:right-1'
+        } ${
+          // While the row's own menu is open the actions are hidden: the
+          // menu already identifies its row, and its trigger holds focus,
+          // so `group-focus-within` would otherwise keep the whole cluster
+          // lit for as long as the menu is up. Opacity on the chip beats
+          // the children's own reveal classes, and every control stays
+          // mounted and focusable — the trigger is the menu's anchor.
+          // The old z-40 lift (so a hovered sibling row could not paint
+          // over these) is redundant once they are invisible.
+          menuOpen ? 'opacity-0' : ''
+        }`
       }
     >
       {children}
@@ -1822,7 +1814,6 @@ function WorktreeRowImpl(
     diffStatsStyle = 'short',
     runtimeState,
     doneLabel = 'Done',
-    displayMode = 'list',
     textScale = 'default',
     compact = false,
     nested = false,
@@ -1931,10 +1922,9 @@ function WorktreeRowImpl(
     : undefined;
   const [isRightStatusFocused, setIsRightStatusFocused] = useState(false);
   const isDone = runtimeState === 'done';
-  const isListMode = displayMode === 'list';
-  // Sidebar list rows always use the classic hierarchy; the second render
-  // path below serves kanban cards and default-text-scale rows.
-  const isClassicSidebar = isListMode && textScale === 'sidebar';
+  // Sidebar rows use the classic hierarchy; the second render path below
+  // serves default-text-scale rows.
+  const isClassicSidebar = textScale === 'sidebar';
   const multiSelected = multiSelect?.selected === true;
   const highlightClassName = rowHighlightClassName(selected, multiSelected);
   // The focused model keeps housekeeping subjects out of the row entirely, so
@@ -2363,7 +2353,7 @@ function WorktreeRowImpl(
     ) : null;
   const hasRightStatusIndicator = rightStatusIndicator !== null;
   const hasAlwaysVisibleActionChip =
-    isListMode && actionChipAlwaysVisible && actionChipSlot !== undefined;
+    actionChipAlwaysVisible && actionChipSlot !== undefined;
   const renderRightStatusIndicator =
     hasRightStatusIndicator && !hasAlwaysVisibleActionChip;
 
@@ -2450,9 +2440,9 @@ function WorktreeRowImpl(
   // Two placements, one component. The classic sidebar row puts it at the
   // trailing edge of the title line — the same slot the Cowork row uses, so
   // the two row types read alike — and fades it out while that row reveals
-  // its hover actions over those pixels. The kanban/card path has different
-  // rail geometry and keeps it on the subtitle line beside the PR badge,
-  // where nothing is revealed on top of it.
+  // its hover actions over those pixels. The default-text-scale path has
+  // different rail geometry and keeps it on the subtitle line beside the PR
+  // badge, where nothing is revealed on top of it.
   const sharedTitleBadge = sharedWithTeammates ? (
     <SharedWithTeammatesBadge fadeOnRowHover testIdSuffix={testIdSuffix} />
   ) : null;
@@ -2504,7 +2494,6 @@ function WorktreeRowImpl(
       </>
     ) : null;
   const trailingDiffMetadata =
-    isListMode &&
     hasLineChanges &&
     !isDone &&
     (!showPrBadge || isClassicSidebar) &&
@@ -2567,8 +2556,7 @@ function WorktreeRowImpl(
       : (worktreeIdSlot ?? (worktreeId !== undefined ? worktreeId : null));
   const subtitleBody =
     specialStatusLabel === 'Question waiting' ? (
-      // Kanban cards (and other non-list rows) have no indicator rail, so the
-      // pending-question state carries its orange dot inline with the label.
+      // The pending-question state carries its orange dot inline with the label.
       <span
         className="inline-flex items-center gap-1"
         data-testid={withTestIdSuffix(
@@ -3201,7 +3189,6 @@ function WorktreeRowImpl(
         data-worktree-name={dataWorktreeName}
         data-project-id={dataProjectId}
         data-branch={dataBranch}
-        data-display-mode={displayMode}
         data-multiselected={multiSelected || undefined}
         data-worktree-layout="classic"
         data-unavailable={unavailable || undefined}
@@ -4136,160 +4123,128 @@ function WorktreeRowImpl(
       data-worktree-name={dataWorktreeName}
       data-project-id={dataProjectId}
       data-branch={dataBranch}
-      data-display-mode={displayMode}
       data-multiselected={multiSelected || undefined}
       style={style}
       onClick={onClick}
       {...intentHandlers}
       onContextMenu={onContextMenu}
       onPointerDown={onDragPointerDown}
-      className={`group group/sidebar-item relative ${showsDragCursor ? (rowIsDragging ? 'pointer-fine:cursor-grabbing' : 'cursor-default pointer-fine:hover:cursor-grab') : onDragPointerDown ? 'cursor-default touch-none select-none' : nonSortableInteraction ? 'cursor-default select-none' : onClick ? 'cursor-pointer' : 'cursor-default'} ${textScale === 'sidebar' ? 'rounded-row' : 'rounded-md transition-colors'} ${
-        textScale === 'sidebar'
-          ? nested
-            ? 'py-1.5 pl-4.5 pr-1.5'
-            : 'px-1.5 py-1.5'
-          : 'px-2 py-1.5'
-      } ${
-        isListMode
-          ? textScale === 'sidebar'
-            ? 'flex items-center gap-1.5'
-            : 'flex items-start gap-2'
-          : 'flex flex-col gap-1'
-      } ${isListMode ? 'w-full min-w-0' : ''} ${touchTarget ? 'min-h-11' : ''} ${rowIsDragging ? 'opacity-60' : ''} ${isTearingDownVisual ? 'pointer-events-none' : ''} ${highlightClassName !== null ? highlightClassName : textScale === 'sidebar' ? 'fg-secondary hover:bg-subtle has-[[data-row-menu-open]]:bg-subtle' : 'fg-primary/80 hover:bg-subtle has-[[data-row-menu-open]]:bg-subtle'}`}
+      className={`group group/sidebar-item relative ${showsDragCursor ? (rowIsDragging ? 'pointer-fine:cursor-grabbing' : 'cursor-default pointer-fine:hover:cursor-grab') : onDragPointerDown ? 'cursor-default touch-none select-none' : nonSortableInteraction ? 'cursor-default select-none' : onClick ? 'cursor-pointer' : 'cursor-default'} rounded-md transition-colors px-2 py-1.5 flex items-start gap-2 w-full min-w-0 ${touchTarget ? 'min-h-11' : ''} ${rowIsDragging ? 'opacity-60' : ''} ${isTearingDownVisual ? 'pointer-events-none' : ''} ${highlightClassName !== null ? highlightClassName : 'fg-primary/80 hover:bg-subtle has-[[data-row-menu-open]]:bg-subtle'}`}
     >
       <div
-        className={displayMode === 'kanban' ? 'flex items-start' : 'contents'}
-      >
-        {isListMode && (
-          <div
-            // -translate-y centers the indicator on the label line instead of
-            // the two-line block: half the subtitle block (mt-0.5 + h-4) / 2.
-            className={`flex shrink-0 self-center -translate-y-2.25 items-center justify-center ${
-              textScale === 'sidebar' ? 'h-5 w-5' : 'h-4 w-4'
-            } ${nested ? '-translate-x-3' : ''} ${
-              isTearingDownVisual ? 'opacity-50' : ''
-            }`}
-            data-testid={withTestIdSuffix(
-              'worktree-row-leading-slot',
-              testIdSuffix,
-            )}
-          >
-            {multiSelect?.selectMode ? (
-              <ChoiceMark
-                kind="checkbox"
-                checked={multiSelected}
-                disabled={multiSelect.selectable === false}
-              />
-            ) : (
-              (leadingMetadataIndicator ?? dragHandleSlot)
-            )}
-          </div>
+        // -translate-y centers the indicator on the label line instead of
+        // the two-line block: half the subtitle block (mt-0.5 + h-4) / 2.
+        className={`flex shrink-0 self-center -translate-y-2.25 items-center justify-center h-4 w-4 ${nested ? '-translate-x-3' : ''} ${
+          isTearingDownVisual ? 'opacity-50' : ''
+        }`}
+        data-testid={withTestIdSuffix(
+          'worktree-row-leading-slot',
+          testIdSuffix,
         )}
+      >
+        {multiSelect?.selectMode ? (
+          <ChoiceMark
+            kind="checkbox"
+            checked={multiSelected}
+            disabled={multiSelect.selectable === false}
+          />
+        ) : (
+          (leadingMetadataIndicator ?? dragHandleSlot)
+        )}
+      </div>
 
-        <div
-          className={`min-w-0 flex-1 ${textScale === 'sidebar' ? 'self-center' : ''} ${isTearingDownVisual ? 'opacity-50' : ''} ${
-            // Reserve the 28px status footprint only when the right rail has a
-            // visible dot, loader, or control. Idle rows use the full resting
-            // width. Persistent actions keep their footprint; hover-revealed
-            // actions reserve it only while revealed.
-            // Coarse pointers always reserve 48px when an action exists:
-            // 4px right inset + 44px action target.
-            isListMode
-              ? actionChipSlot !== undefined
-                ? `${
-                    hasAlwaysVisibleActionChip
-                      ? actionChipRestingPadding
-                      : `${renderRightStatusIndicator ? 'pr-7 ' : ''}${actionChipHoverPadding}`
-                  } pointer-coarse:pr-12`
-                : renderRightStatusIndicator
-                  ? 'pr-7'
-                  : ''
+      <div
+        className={`min-w-0 flex-1 ${isTearingDownVisual ? 'opacity-50' : ''} ${
+          // Reserve the 28px status footprint only when the right rail has a
+          // visible dot, loader, or control. Idle rows use the full resting
+          // width. Persistent actions keep their footprint; hover-revealed
+          // actions reserve it only while revealed.
+          // Coarse pointers always reserve 48px when an action exists:
+          // 4px right inset + 44px action target.
+          actionChipSlot !== undefined
+            ? `${
+                hasAlwaysVisibleActionChip
+                  ? actionChipRestingPadding
+                  : `${renderRightStatusIndicator ? 'pr-7 ' : ''}${actionChipHoverPadding}`
+              } pointer-coarse:pr-12`
+            : renderRightStatusIndicator
+              ? 'pr-7'
               : ''
-          }`}
-        >
-          <div className="flex items-center gap-1">
-            <p
-              title={nativeTitles ? branchName || undefined : undefined}
-              data-testid="worktree-row-title"
-              className={`${REPLAY_MASK_CLASS} min-w-0 flex-1 truncate-fade text-s leading-snug ${
-                textScale === 'sidebar'
-                  ? isDone
-                    ? 'font-normal opacity-70'
+        }`}
+      >
+        <div className="flex items-center gap-1">
+          <p
+            title={nativeTitles ? branchName || undefined : undefined}
+            data-testid="worktree-row-title"
+            className={`${REPLAY_MASK_CLASS} min-w-0 flex-1 truncate-fade text-s leading-snug ${
+              // Selection changes ink, never weight: weight would
+              // re-wrap the title (DESIGN typography).
+              `${
+                isDone
+                  ? 'font-medium'
+                  : hasUnread || awaitingApproval
+                    ? 'font-semibold'
                     : 'font-normal'
-                  : // Selection changes ink, never weight: weight would
-                    // re-wrap the title (DESIGN typography).
-                    `${
-                      isDone
-                        ? 'font-medium'
-                        : hasUnread || awaitingApproval
-                          ? 'font-semibold'
-                          : 'font-normal'
-                    } ${
-                      selected
-                        ? 'fg-primary'
-                        : isDone
-                          ? 'fg-primary/80 opacity-70'
-                          : hasUnread || awaitingApproval
-                            ? 'fg-primary'
-                            : 'fg-primary/80'
-                    }`
-              }`}
-            >
-              {branchLabel}
-            </p>
-            {creatorSlot != null && (
-              <span
-                className="inline-flex shrink-0"
-                data-testid={withTestIdSuffix(
-                  'worktree-row-creator',
-                  testIdSuffix,
-                )}
-              >
-                {creatorSlot}
-              </span>
-            )}
-          </div>
-          <div
-            data-testid={withTestIdSuffix(
-              'worktree-row-subtitle',
-              testIdSuffix,
-            )}
-            className={`relative mt-0.5 flex h-4 min-w-0 items-center gap-1.5 ${
-              textScale === 'sidebar' ? 'text-2xs' : 'text-3xs'
-            } font-normal leading-4 fg-tertiary`}
+              } ${
+                selected
+                  ? 'fg-primary'
+                  : isDone
+                    ? 'fg-primary/80 opacity-70'
+                    : hasUnread || awaitingApproval
+                      ? 'fg-primary'
+                      : 'fg-primary/80'
+              }`
+            }`}
           >
-            <span className="flex min-w-0 flex-1 items-center gap-1.5">
-              <span
-                className="block min-w-0 truncate-fade"
-                title={nativeTitles ? nativeSubtitleTitle : undefined}
-              >
-                {subtitleContent}
-              </span>
-              {subtitleMetadata && (
-                <span className="pointer-events-auto inline-flex shrink-0 items-center gap-1">
-                  {subtitleContent && (
-                    <span
-                      className="fg-quaternary"
-                      data-testid={withTestIdSuffix(
-                        'worktree-row-subtitle-separator',
-                        testIdSuffix,
-                      )}
-                      aria-hidden="true"
-                    >
-                      ·
-                    </span>
-                  )}
-                  {subtitleMetadata}
-                </span>
+            {branchLabel}
+          </p>
+          {creatorSlot != null && (
+            <span
+              className="inline-flex shrink-0"
+              data-testid={withTestIdSuffix(
+                'worktree-row-creator',
+                testIdSuffix,
               )}
+            >
+              {creatorSlot}
             </span>
-            {trailingDiffMetadata}
-            {popoverSlots}
-          </div>
+          )}
+        </div>
+        <div
+          data-testid={withTestIdSuffix('worktree-row-subtitle', testIdSuffix)}
+          className="relative mt-0.5 flex h-4 min-w-0 items-center gap-1.5 text-3xs font-normal leading-4 fg-tertiary"
+        >
+          <span className="flex min-w-0 flex-1 items-center gap-1.5">
+            <span
+              className="block min-w-0 truncate-fade"
+              title={nativeTitles ? nativeSubtitleTitle : undefined}
+            >
+              {subtitleContent}
+            </span>
+            {subtitleMetadata && (
+              <span className="pointer-events-auto inline-flex shrink-0 items-center gap-1">
+                {subtitleContent && (
+                  <span
+                    className="fg-quaternary"
+                    data-testid={withTestIdSuffix(
+                      'worktree-row-subtitle-separator',
+                      testIdSuffix,
+                    )}
+                    aria-hidden="true"
+                  >
+                    ·
+                  </span>
+                )}
+                {subtitleMetadata}
+              </span>
+            )}
+          </span>
+          {trailingDiffMetadata}
+          {popoverSlots}
         </div>
       </div>
 
-      {isListMode && renderRightStatusIndicator && (
+      {renderRightStatusIndicator && (
         <span
           // top-[calc(...)] centers the rail on the label line: the label's
           // center sits half the subtitle block (0.5625rem) above row center.

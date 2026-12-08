@@ -158,6 +158,29 @@ export interface W5DestructiveSteps {
 }
 
 /**
+ * What opens a user-confirmed worktree discard (CAN-5334). The caller verified
+ * every target first, so nothing is withdrawn: a failure leaves the journal
+ * recovery-required, and an explicit retry passes it back as `resume`.
+ */
+export interface W5DiscardLifecycleAdmission<R> {
+  workspaceId: string;
+  worktreeId: string;
+  createdAt: string;
+  /** The stranded record this discard replaces; copied aside before the claim. */
+  supersede?: DestructiveRecoveryRecord;
+  /** This discard's own unfinished journal, for a retry. */
+  resume?: DestructiveRecoveryRecord;
+  /** The confirmed targets plus the protected paths (`identity: null` must stay absent). */
+  ownedPaths: DestructiveRecoveryRecord['ownedPaths'];
+  /** Keys captured from the row at admission; a resume keeps its journal's. */
+  capturedKeys?: { storageKey: string; checkoutName: string };
+  /** Authoritative row read; null once the row is removed. */
+  readCreatedAt: () => Promise<string | null>;
+  /** What the completed journal stores as its outcome. */
+  projectOutcome: (result: R) => unknown;
+}
+
+/**
  * Runs core orchestration's destructive work under a journaled lifecycle,
  * in process by contract (see the co-location contract above).
  */
@@ -169,6 +192,14 @@ export interface W5DestructiveStepRunner {
    */
   run<R>(
     admission: W5DestructiveLifecycleAdmission<R>,
+    work: (steps: W5DestructiveSteps) => Promise<R>,
+  ): Promise<R>;
+  /**
+   * Opens a worktree discard's lifecycle (CAN-5334) under the worktree
+   * deletion envelope, then runs `work` with steps bound to it.
+   */
+  runDiscard<R>(
+    admission: W5DiscardLifecycleAdmission<R>,
     work: (steps: W5DestructiveSteps) => Promise<R>,
   ): Promise<R>;
   /** A failure that left its lifecycle without a journal (CAN-4993, CAN-5011). */

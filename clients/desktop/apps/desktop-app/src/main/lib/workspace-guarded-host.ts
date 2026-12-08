@@ -4,7 +4,6 @@ import {
   CoreWorktreeHooksSetPausedResultSchema,
   type CanopyCallerDescriptor,
   type CanopyWorkspaceScope,
-  type CoreWorkspaceHooksUpdateParams,
   type CoreWorkspacePluginsUpdateResult,
   type CoreWorktreeCommandResult,
   type CoreWorktreeHooksSetPausedResult,
@@ -20,8 +19,8 @@ import {
   CoreGuardedRefusedError,
   type CoreGuardedRefusal,
 } from '@canopy/core-runtime/node/workspace/guarded-wire-errors';
+import { hooksChange } from '@canopy/core-runtime/node/w5/workspace-metadata/hook-change';
 import type { ScriptHookSettingsSource } from '@canopy/core-runtime/node/w5/workspace-metadata/settings';
-import type { HookAction, HookInputMap } from '@canopy/desktop-shared/hooks';
 import type { WorktreeData } from '@canopy/desktop-shared/types';
 import { fingerprintW5File } from '@canopy/core-runtime/node/w5/commit-log/fingerprint';
 import {
@@ -60,7 +59,6 @@ import {
   ScriptHookSettingsRefusedError,
   setWorktreeHooksPaused,
   updateWorkspaceHooks,
-  type WorkspaceHooksChange,
 } from './workspace-script-hook-settings';
 import {
   moveWorktree,
@@ -130,55 +128,6 @@ async function wireRefusals<T>(command: () => Promise<T>): Promise<T> {
       throw new CoreGuardedRefusedError(reason, error.message, error);
     throw error;
   }
-}
-
-type WireHookMap = NonNullable<
-  Extract<
-    CoreWorkspaceHooksUpdateParams['change'],
-    { kind: 'replace' }
-  >['hooks']
->;
-
-/**
- * A page hook map as the desktop stores it. An action the stored read would
- * drop (a blank prompt, a non-string model) is refused before any key is
- * used, rather than saved as success without it.
- */
-function hookMap(map: WireHookMap | undefined): HookInputMap | undefined {
-  if (map === undefined) return undefined;
-  const hooks: HookInputMap = {};
-  for (const [trigger, actions] of Object.entries(map)) {
-    if (actions === null) {
-      hooks[trigger] = null;
-      continue;
-    }
-    const stored: HookAction[] = [];
-    for (const action of actions) {
-      if (!isStoredHookAction(action))
-        throw new CoreGuardedRefusedError(
-          'invalid-request',
-          'A hook action is not valid.',
-        );
-      stored.push(action);
-    }
-    hooks[trigger] = stored;
-  }
-  return hooks;
-}
-
-/** The page's hook maps, as the desktop stores them. */
-function hooksChange(
-  change: CoreWorkspaceHooksUpdateParams['change'],
-): WorkspaceHooksChange {
-  return change.kind === 'replace'
-    ? { kind: 'replace', hooks: hookMap(change.hooks) }
-    : {
-        kind: 'repositories',
-        repos: change.repos.map((repo) => ({
-          repoId: repo.repoId,
-          hooks: hookMap(repo.hooks),
-        })),
-      };
 }
 
 function resultUnavailable(
@@ -426,7 +375,7 @@ export const desktopWorkspaceGuardedHost: CoreWorkspaceGuardedHost = {
       {
         workspaceId: input.workspaceId,
         ...revisioned(input.expectedRevision),
-        change: hooksChange(input.change),
+        change: hooksChange(input.change, isStoredHookAction),
         source: settingsSource(call.caller),
         idempotencyKey: call.idempotencyKey,
       },

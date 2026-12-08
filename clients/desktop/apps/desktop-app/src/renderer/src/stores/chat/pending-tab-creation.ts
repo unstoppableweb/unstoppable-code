@@ -1,9 +1,15 @@
+import type {
+  ChatCommandRequest,
+  ChatCommandResult,
+} from '@canopy/desktop-shared/types';
 import { noteChatCreationOutcomeInSession } from './created-in-session';
 import type { ChatCommandDisposition } from './revisioned-commands';
 
 export interface PendingTabCreationDetails {
   promise: Promise<ChatCommandDisposition>;
   getRevision: () => number | undefined;
+  getSubmittedCommand: () => ChatCommandRequest | undefined;
+  acceptRecoveredResult?: (result: ChatCommandResult) => void;
 }
 
 const pendingTabCreations = new Map<string, PendingTabCreationDetails>();
@@ -22,6 +28,8 @@ export function registerPendingTabCreation(
   chatId: string,
   creation: Promise<ChatCommandDisposition>,
   getRevision: () => number | undefined = () => undefined,
+  getSubmittedCommand: () => ChatCommandRequest | undefined = () => undefined,
+  acceptRecoveredResult?: PendingTabCreationDetails['acceptRecoveredResult'],
 ): void {
   noteChatCreationOutcomeInSession({
     projectId,
@@ -33,7 +41,12 @@ export function registerPendingTabCreation(
     ),
   });
   const key = pendingTabCreationKey(projectId, worktreeId, chatId);
-  const details = { promise: creation, getRevision };
+  const details = {
+    promise: creation,
+    getRevision,
+    getSubmittedCommand,
+    acceptRecoveredResult,
+  };
   pendingTabCreations.set(key, details);
   void creation.finally(() => {
     if (pendingTabCreations.get(key) === details) {

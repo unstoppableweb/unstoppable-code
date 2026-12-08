@@ -6,6 +6,7 @@ import type {
 import { DELEGATION_COMPATIBILITY_PAGE_LIMITS } from '../agents/delegation/record-reader-contract';
 import type { DelegationReadMetadataSource } from '@canopy/desktop-shared/node/delegation/record-read-metadata';
 import { isChatScopeSecureStorageUnavailable } from '../lib/chat-scope-file-codec';
+import { isReadOnlyWorkflowArchiveScope } from '../lib/retired-chat-scope-guard';
 import { DelegationRegistryOperationError } from '../lib/chat-delta-journal/delegation-registry-error';
 import type {
   DelegationRegistryOperations,
@@ -201,6 +202,8 @@ function noteReviewNamespaceEffect(
 
 /** Options of one repository transaction. */
 export type ChatStateTransactionOptions = V2MutationOptions & {
+  /** Wait for pending journal writes before the builder observes scope state. */
+  requireDurableState?: boolean;
   /** Only trusted Primary-role helpers may set or clear the mirror role. */
   trustedPrimaryRoleChange?: true;
   /** Only whole-scope deletion may remove protected Primary chats. */
@@ -1622,6 +1625,7 @@ export class ChatStateV2Repository {
     const format4Promotion = this.options.format4Promotion;
     return new ChatStateV2Backend(store, {
       enableFormat4: this.options.enableFormat4,
+      trackActiveTabRevision: scope.projectId === PIPELINE_EDITOR_PROJECT_ID,
       assertImportKeepsPrimary: (entries, incomingIds, merge): void => {
         const protectedTab = entries.find(
           (tab) =>
@@ -2597,6 +2601,7 @@ export class ChatStateV2Repository {
   ): Promise<ChatStateCommit> {
     const {
       onQueued,
+      requireDurableState,
       trustedPrimaryRoleChange,
       allowPrimaryScopeDeletion,
       terminalPrompt,
@@ -2837,10 +2842,11 @@ export class ChatStateV2Repository {
     };
     // A commit whose publish hooks must run at the exact write boundary is
     // written alone, after every commit admitted before it is durable.
-    const admitted =
-      options.beforePublish || options.preparePublish
-        ? this.serialized(entry, turn)
-        : this.admission(entry, turn);
+    const admitted = this.leaseTurn(
+      entry,
+      !requireDurableState && !options.beforePublish && !options.preparePublish,
+      turn,
+    );
     // Its turn of the lease is queued: a caller may now submit the commit
     // that follows it in the caller's own order.
     onQueued?.();
@@ -4376,6 +4382,14 @@ export class ChatStateV2Repository {
             mutationId,
             sourceChatIds,
             settleFork: sourceChatIds !== undefined,
+            readOnlyArchive:
+              sourceScope.projectId === PIPELINE_EDITOR_PROJECT_ID &&
+              isReadOnlyWorkflowArchiveScope(
+                destinationScope.projectId,
+                destinationScope.worktreeId,
+              ) &&
+              metadata.tabsFile.tabs.length === 0 &&
+              metadata.archivesFile.archived.every(({ tab }) => tab.readOnly),
             transformMessage,
             throughMessageIds,
             preparePublish,

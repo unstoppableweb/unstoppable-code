@@ -1,3 +1,8 @@
+import {
+  PIPELINE_EDITOR_PROJECT_ID,
+  type ChatCommandRequest,
+  type ChatCommandResult,
+} from '@canopy/desktop-shared/types';
 import { noteChatCreatedInSession } from './created-in-session';
 // Tab creation/fork lifecycle helpers that need chat-store state types.
 import {
@@ -408,6 +413,14 @@ export function appendNewTab(
   if (isScopeRevisionedLive(get(), sel.projectId, sel.worktreeId)) {
     const scope = { projectId: sel.projectId, worktreeId: sel.worktreeId };
     let creationRevision: number | undefined;
+    let submittedCommand: ChatCommandRequest | undefined;
+    let recoverCreation: ((result: ChatCommandResult) => void) | undefined;
+    const recovered =
+      sel.projectId === PIPELINE_EDITOR_PROJECT_ID
+        ? new Promise<ChatCommandResult>((resolve) => {
+            recoverCreation = resolve;
+          })
+        : undefined;
     const creation = (async (): Promise<ChatCommandDisposition> => {
       const approvalMode = await approvalModePromise;
       const latestTab = get().worktreeChats[key]?.tabs.find(
@@ -498,6 +511,14 @@ export function appendNewTab(
       return get().dispatchChatCommand(scope, createCommand, {
         ...(expectedRevision === undefined ? {} : { expectedRevision }),
         failureNotice: CREATE_FAILURE_NOTICE,
+        ...(recovered && {
+          onSubmit: (
+            command: ChatCommandRequest,
+          ): Promise<ChatCommandResult> => {
+            submittedCommand = command;
+            return recovered;
+          },
+        }),
         onResult: (result): void => {
           creationRevision = result.revision;
         },
@@ -536,6 +557,8 @@ export function appendNewTab(
       tab.id,
       creation,
       () => creationRevision,
+      () => submittedCommand,
+      recoverCreation,
     );
   } else {
     // The default still needs to stamp the local draft while hydration is in

@@ -39,6 +39,7 @@ import { SessionClock, type HostClocks } from './session-clock';
 import {
   AppAdvisorWindowStateParamsSchema,
   AccountProxySignInCallbackParamsSchema,
+  McpSignInCallbackParamsSchema,
   CoreCallParamsSchema,
   CoreSubscribeParamsSchema,
   CoreUnsubscribeParamsSchema,
@@ -74,6 +75,9 @@ import {
   type AppAdvisorWindowStateParams,
   type AccountProxySignInCallbackParams,
   type AccountProxySignInOpenParams,
+  type McpSignInCallbackParams,
+  type McpSignInCallbackResult,
+  type McpSignInOpenParams,
   type CoreCallParams,
   type CoreCallResult,
   type DialogOpenParams,
@@ -236,6 +240,15 @@ export interface HostSessionOptions {
     callback: AccountProxySignInCallbackParams,
   ) => Promise<void>;
   /**
+   * Hands an MCP sign-in redirect this controller caught to the sign-in it
+   * started from this session (CAN-7788). Without it hello does not offer
+   * `features.mcpSignIn` and the method is unknown.
+   */
+  completeMcpSignIn?: (
+    from: { controllerDeviceId: string; session: object },
+    callback: McpSignInCallbackParams,
+  ) => Promise<McpSignInCallbackResult>;
+  /**
    * Core operations served to this controller whatever its protocol, listed
    * in hello. Without it the host answers that it does not serve them.
    */
@@ -321,6 +334,8 @@ function isEndFrame(frame: unknown): boolean {
 }
 
 const APP_ADVISOR_WINDOW_TIMEOUT_MS = 15_000;
+/** How long the controller may take to start catching an MCP sign-in. */
+const MCP_SIGN_IN_OPEN_TIMEOUT_MS = 30_000;
 
 /** Deployed mobile usage readers accept only the original account states. */
 function projectControllerAccountProxyStatus(value: unknown): unknown {
@@ -976,6 +991,37 @@ export class RemoteHostSession {
     this.rpc.notify(REMOTE_EVENTS.accountProxySignInEnded, { state });
   }
 
+  /**
+   * Opens an MCP sign-in page in the controller's browser, which catches the
+   * redirect and sends it back with `mcp.oauth.sign-in.callback` on this
+   * session (CAN-7788).
+   */
+  async openMcpSignIn(params: McpSignInOpenParams): Promise<void> {
+    if (!this.compatible) throw this.mismatchError();
+    if (!this.servesMcpSignIn)
+      throw new RpcPublicError(
+        'That computer can’t open this sign-in. Update it and try again.',
+      );
+    await this.rpc.request(REMOTE_METHODS.mcpSignInOpen, params, {
+      timeoutMs: MCP_SIGN_IN_OPEN_TIMEOUT_MS,
+    });
+  }
+
+  /** Tells the controller to stop catching that MCP sign-in's redirect. */
+  endMcpSignIn(state: string): void {
+    if (this.closed) return;
+    this.rpc.notify(REMOTE_EVENTS.mcpSignInEnded, { state });
+  }
+
+  /** Whether this session's controller may start MCP sign-ins here. */
+  private get servesMcpSignIn(): boolean {
+    return (
+      this.options.completeMcpSignIn !== undefined &&
+      this.options.kind === 'desktop' &&
+      !this.oneWindow
+    );
+  }
+
   /** Called once when the session closes; at once if it already has. */
   onClosed(listener: () => void): () => void {
     if (this.closed) {
@@ -1121,6 +1167,26 @@ export class RemoteHostSession {
           this.carriedAttachmentPreview = true;
           return new RpcDiscardableReply(result);
         }
+        if (
+          channel === IPC_CHANNELS.chatReadVisual ||
+          channel === IPC_CHANNELS.chatReadToolOutput ||
+          channel === IPC_CHANNELS.chatReadImageBlock ||
+          channel === IPC_CHANNELS.chatReadDelegationPage ||
+          channel === IPC_CHANNELS.chatReadDelegationContent ||
+          channel === IPC_CHANNELS.chatReadDelegationBlocks ||
+          channel === IPC_CHANNELS.managedDelegationTranscript ||
+          channel === IPC_CHANNELS.managedDelegationTranscriptPage
+        ) {
+          // A chat visual's bytes (CAN-9383), a tool result's full output
+          // page (CAN-9497), a chat's saved image (CAN-9186) and a delegated
+          // agent's transcript (CAN-9185) are revocable as a picture's are:
+          // once this session's pairing started to be removed, none is
+          // handed over, and one waiting to be sealed is dropped.
+          if (this.attachmentPreviewsStopped)
+            throw new RemoteChannelUnavailableError(channel);
+          this.carriedAttachmentPreview = true;
+          return new RpcDiscardableReply(result);
+        }
         return this.options.kind !== 'desktop' &&
           channel === IPC_CHANNELS.accountProxyStatus
           ? projectControllerAccountProxyStatus(result)
@@ -1179,6 +1245,19 @@ export class RemoteHostSession {
           AccountProxySignInCallbackParamsSchema.parse(params),
         );
         return { accepted: true };
+      }
+      case REMOTE_METHODS.mcpSignInCallback: {
+        const complete = this.options.completeMcpSignIn;
+        if (!complete) throw new UnknownRemoteMethodError(method);
+        if (!this.compatible) throw this.mismatchError();
+        if (!this.servesMcpSignIn)
+          throw new RemoteControllerRefusedError(
+            `"${method}" is not available to this controller.`,
+          );
+        return complete(
+          { controllerDeviceId: this.controllerDeviceId, session: this },
+          McpSignInCallbackParamsSchema.parse(params),
+        );
       }
       case REMOTE_METHODS.coreCall: {
         const core = this.requireCore(method);
@@ -1569,6 +1648,9 @@ export class RemoteHostSession {
       hello.features.bots = true;
       hello.features.botsArchive = true;
     }
+    // A desktop window may start MCP sign-ins here, which open in its own
+    // browser (CAN-7788); a one-window session has no window for them.
+    if (this.servesMcpSignIn && hello.features) hello.features.mcpSignIn = true;
     // An import's origin chat and already-tracked mode (CAN-9225), on the
     // full tunnel: a one-window session has no tracked-plans:import.
     if (this.options.kind === 'desktop' && !this.oneWindow && hello.features)

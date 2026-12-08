@@ -1,4 +1,4 @@
-import { useMemo, type JSX } from 'react';
+import { useMemo, type JSX, type ReactNode } from 'react';
 import type { ArchivedChatSummary } from '@canopy/desktop-shared/types';
 import { CHAT_UNIT_LABEL, CHAT_UNIT_LABEL_PLURAL } from '@canopy/protocol';
 import { ArchivedChatsList, DialogModal } from '@canopy/ui-shared/components';
@@ -10,7 +10,9 @@ export interface ArchivedChatsModalProps {
   /** Open the read-only transcript viewer for a chat (row click). */
   onOpenChat: (chatId: string) => void;
   onRestore: (chatId: string) => void;
-  onSummarize: (chatId: string) => void;
+  restoreDisabled?: boolean;
+  restoreError?: ReactNode;
+  onSummarize?: (chatId: string) => void;
   onMarkAllRead: () => void;
   onClose: () => void;
   summarizingIds: ReadonlySet<string>;
@@ -36,6 +38,8 @@ export function ArchivedChatsModal({
   summaries,
   onOpenChat,
   onRestore,
+  restoreDisabled = false,
+  restoreError,
   onSummarize,
   onMarkAllRead,
   onClose,
@@ -69,12 +73,14 @@ export function ArchivedChatsModal({
       maxWidth="lg"
       dataTestId="archived-chats-modal"
     >
+      {restoreError}
       <ArchivedChatsList
         items={items}
         sort={sort}
         onSortChange={setSort}
         onOpen={onOpenChat}
         onRestore={onRestore}
+        restoreDisabled={restoreDisabled}
         onSummarize={onSummarize}
         onMarkAllRead={onMarkAllRead}
       />

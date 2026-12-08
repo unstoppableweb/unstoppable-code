@@ -117,10 +117,10 @@ import {
   readLocalMemoryState,
   runVerifiedLocalMemoryWrite,
   saveLocalMemorySnapshot,
-  type LocalMemoryState,
   type LocalMemoryWriteGuard,
   type StagedLocalMemoryFile,
 } from './snapshots';
+import type { LocalMemoryState } from '@canopy/memory-store/memory-snapshots';
 import {
   flushPendingMemoryUsageForScope,
   readUsage,

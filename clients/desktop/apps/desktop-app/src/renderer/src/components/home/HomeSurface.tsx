@@ -195,6 +195,10 @@ import { TaskReadyPipelineModal } from '@/components/worktree/TaskReadyPipelineM
 import type { TaskReadyPipelineInsertion } from '@/components/worktree/useTaskReadyPipelineLauncher';
 import type { PipelineTriggerModalProps } from '@/components/activity/PipelineTriggerModal';
 import { requestPipelineAssistantNewChat } from '@/lib/pipelineAssistantEvents';
+import {
+  withWorkflowDraftKey,
+  workflowEditKey,
+} from '@/lib/workflows/edit-target';
 import { useWatcherRecipientGroups } from '@/components/watchers/useWatcherRecipientGroups';
 import { useCanopyDesktopSuggestedPromptsEnabled } from '@/hooks/useCanopyDesktopSuggestedPromptsEnabled';
 import { useCurrentUiStateReporter } from '@/hooks/useCurrentUiStateReporter';
@@ -314,10 +318,9 @@ function reviewRunSettings(
 }
 
 function openNewWorkflowDraft(): void {
-  requestPipelineAssistantNewChat();
-  useNavigationStore
-    .getState()
-    .openWorkflowEdit({ kind: 'pipeline', pipelineId: null });
+  const draft = withWorkflowDraftKey({ kind: 'pipeline', pipelineId: null });
+  requestPipelineAssistantNewChat(workflowEditKey(draft));
+  useNavigationStore.getState().openWorkflowEdit(draft);
 }
 
 /**

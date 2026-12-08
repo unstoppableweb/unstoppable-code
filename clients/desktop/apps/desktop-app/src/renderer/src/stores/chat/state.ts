@@ -35,6 +35,7 @@ import type {
   McpAskUserEvent,
   McpQuestionAnswer,
   ChatCommand,
+  ChatCommandRequest,
   ChatCommandResult,
   ChatRuntimeState,
   ChatStateChangedEvent,
@@ -150,6 +151,8 @@ export type ChatCommandDispatchOptions = {
   /** Stable id for replay-safe commands such as watcher deliveries. */
   commandId?: string;
   onResult?: (result: ChatCommandResult) => void;
+  /** Captures the envelope and optionally supplies its recovered canonical result. */
+  onSubmit?: (request: ChatCommandRequest) => Promise<ChatCommandResult> | void;
   /** Treat an idempotent command's not-found result as success. */
   acceptNotFound?: boolean;
   /**
@@ -186,7 +189,7 @@ export interface ChatRevisionedSlice {
     worktreeId: string,
     /** `speculative` (prefetch): no starter chat and no snapshot auto-archive
      * until the scope is loaded. */
-    options?: { speculative?: boolean },
+    options?: { speculative?: boolean; stillCurrent?: () => boolean },
   ) => Promise<'installed' | 'unavailable' | 'failed'>;
   /** Manual retry for the inline refresh-error treatment. */
   retryChatStateRefresh: (projectId: string, worktreeId: string) => void;
@@ -495,6 +498,11 @@ export interface HandoffSummaryRunOptions {
   readonly useDefaultModel?: boolean;
 }
 
+export type ChatTabDropTarget = {
+  readonly tabId: string;
+  readonly side: 'before' | 'after';
+};
+
 export interface ChatTabsSlice {
   selectedWorktree: WorktreeSelection | null;
   /**
@@ -516,11 +524,11 @@ export interface ChatTabsSlice {
   pairedChatSelection: WorktreeSelection | null;
   worktreeChats: Record<string, WorktreeChatState>;
   /**
-   * Chat tabs whose close is waiting on an asynchronous archive/cancel write.
+   * Request tokens for chat tabs with an asynchronous close in flight.
    * The panel sync bridge uses this to avoid recreating a panel that the user
    * just closed while the authoritative chat mutation is still in flight.
    */
-  closingChatTabs: Readonly<Record<string, ReadonlySet<string>>>;
+  closingChatTabs: Readonly<Record<string, ReadonlyMap<string, symbol>>>;
   /**
    * Chat tab IDs whose panel is currently COLLAPSED (icon-only bar), fed by
    * the chat⇄panel sync bridge. A collapsed chat is not on screen, so it is
@@ -802,14 +810,14 @@ export interface ChatTabsSlice {
   ) => void;
   /**
    * Move a tab to a new position within the active worktree's tab list
-   * (or the worktree named by `target` when provided). `beforeTabId === null`
-   * appends to the end; otherwise inserts immediately before the named tab.
+   * (or the worktree named by `target` when provided). A null drop target
+   * appends to its section. Otherwise, place the tab beside the named anchor.
    * No-op when ids are missing or unchanged. Insertion is clamped to the
    * dragged tab's section (pinned tabs stay before unpinned tabs).
    */
   reorderTabs: (
     fromTabId: string,
-    beforeTabId: string | null,
+    dropTarget: ChatTabDropTarget | null,
     target?: { projectId: string; worktreeId: string },
   ) => void;
   /**

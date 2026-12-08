@@ -67,7 +67,6 @@ import { validateId } from './validation';
 import {
   WorkspaceTargetAutoArchiveExcludedError,
   withWorkspaceTargetAutoArchiveLease,
-  withWorkspaceTargetAutoArchiveTeardown,
 } from './workspace-target-exclusion';
 import {
   isWorkspaceWorktreeRecentlyRemoved,
@@ -215,23 +214,18 @@ async function archiveWithTeardown(
       workspaceId,
       worktreeId,
       () =>
-        archive(() =>
-          withWorkspaceTargetAutoArchiveTeardown(
+        archive(async () => {
+          // Loaded on use, as Auto Delete does: the script runner is heavy.
+          const { electronTeardownPort } =
+            await import('./auto-archive-teardown');
+          await electronTeardownPort.runTeardown({
             workspaceId,
             worktreeId,
-            async () => {
-              // Loaded on use, as Auto Delete does: the script runner is heavy.
-              const { runAutoArchiveTeardown } =
-                await import('./auto-archive-teardown');
-              await runAutoArchiveTeardown(
-                workspaceId,
-                worktreeId,
-                multiRepo,
-                operation,
-              );
-            },
-          ),
-        ),
+            multiRepo,
+            operation,
+            tolerateFailure: false,
+          });
+        }),
     );
   } catch (error) {
     if (error instanceof WorkspaceTargetAutoArchiveExcludedError) {

@@ -58,7 +58,8 @@ export interface ArchivedChatsListProps {
   /** Open the chat's read-only transcript (the row itself). */
   readonly onOpen: (id: string) => void;
   readonly onRestore: (id: string) => void;
-  readonly onSummarize: (id: string) => void;
+  readonly restoreDisabled?: boolean;
+  readonly onSummarize?: (id: string) => void;
   readonly onMarkAllRead: () => void;
 }
 
@@ -81,7 +82,8 @@ interface ArchivedChatsListRowProps {
   readonly timeTooltip: string;
   readonly onOpen: (id: string) => void;
   readonly onRestore: (id: string) => void;
-  readonly onSummarize: (id: string) => void;
+  readonly restoreDisabled: boolean;
+  readonly onSummarize?: (id: string) => void;
 }
 
 /**
@@ -97,6 +99,7 @@ const ArchivedChatsListRow = memo(function ArchivedChatsListRow({
   timeTooltip,
   onOpen,
   onRestore,
+  restoreDisabled,
   onSummarize,
 }: ArchivedChatsListRowProps): JSX.Element {
   const busy = item.restoring === true || item.summarizing === true;
@@ -126,6 +129,7 @@ const ArchivedChatsListRow = memo(function ArchivedChatsListRow({
   return (
     <ListRow
       size="md"
+      excludeFromAutocapture
       onClick={(): void => onOpen(item.id)}
       icon={
         <span
@@ -151,7 +155,7 @@ const ArchivedChatsListRow = memo(function ArchivedChatsListRow({
             <RowActionButton
               label={RESTORE_LABEL}
               testId="archived-chat-restore"
-              disabled={busy}
+              disabled={busy || restoreDisabled}
               onClick={(): void => onRestore(item.id)}
             >
               {item.restoring === true ? (
@@ -161,18 +165,20 @@ const ArchivedChatsListRow = memo(function ArchivedChatsListRow({
               )}
             </RowActionButton>
           ) : null}
-          <RowActionButton
-            label="Summarize"
-            testId="archived-chat-summarize"
-            disabled={busy}
-            onClick={(): void => onSummarize(item.id)}
-          >
-            {item.summarizing === true ? (
-              <LoadingSpinner />
-            ) : (
-              <SummaryIcon size="sm" />
-            )}
-          </RowActionButton>
+          {onSummarize ? (
+            <RowActionButton
+              label="Summarize"
+              testId="archived-chat-summarize"
+              disabled={busy}
+              onClick={(): void => onSummarize(item.id)}
+            >
+              {item.summarizing === true ? (
+                <LoadingSpinner />
+              ) : (
+                <SummaryIcon size="sm" />
+              )}
+            </RowActionButton>
+          ) : null}
         </>
       }
       rowProps={{
@@ -226,6 +232,7 @@ export function ArchivedChatsList({
   onSortChange,
   onOpen,
   onRestore,
+  restoreDisabled = false,
   onSummarize,
   onMarkAllRead,
 }: ArchivedChatsListProps): JSX.Element {
@@ -250,7 +257,7 @@ export function ArchivedChatsList({
     handlersRef.current.onRestore(id);
   }, []);
   const handleSummarize = useCallback((id: string): void => {
-    handlersRef.current.onSummarize(id);
+    handlersRef.current.onSummarize?.(id);
   }, []);
 
   const counts = useMemo(() => countArchivedChats(items), [items]);
@@ -377,7 +384,8 @@ export function ArchivedChatsList({
                   timeTooltip={archivedChatTimeTooltip(item)}
                   onOpen={handleOpen}
                   onRestore={handleRestore}
-                  onSummarize={handleSummarize}
+                  restoreDisabled={restoreDisabled}
+                  onSummarize={onSummarize ? handleSummarize : undefined}
                 />
               ))}
             </div>

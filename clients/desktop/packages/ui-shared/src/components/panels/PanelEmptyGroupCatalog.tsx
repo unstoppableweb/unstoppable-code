@@ -6,7 +6,8 @@ import { Heading } from '../../primitives/Heading';
 
 export interface PanelEmptyGroupCatalogEntry {
   readonly key: string;
-  readonly label: string;
+  /** Text, or text with a replay-blocked name in it. */
+  readonly label: ReactNode;
   readonly icon: ReactNode;
   readonly onActivate: () => void;
   readonly testId?: string;

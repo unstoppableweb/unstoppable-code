@@ -719,21 +719,22 @@ async function runAppAdvisorTool(
         ),
         ...(context?.signal ? { signal: context.signal } : {}),
       });
-      return { text: jsonText(state) };
+      const visibleState = { ...state };
+      delete visibleState.pipelineAssistantContext;
+      return { text: jsonText(visibleState) };
     }
     case 'search_actions': {
       const parsed = searchActionsSchema.safeParse(rawArgs);
       if (!parsed.success) {
         return invalidArguments('SearchActions');
       }
+      const interfaceTools =
+        context?.interfaceTools ?? (await runtime.boundInterfaceTools());
       // A disconnected renderer must not suppress unrelated catalog results or
       // let stale main-process flag data imply page availability.
       const state = await runtime
         .requestUiStateForTool({
-          bound: hasInterfaceTool(
-            context?.interfaceTools,
-            'ui.get_current_ui_state',
-          ),
+          bound: hasInterfaceTool(interfaceTools, 'ui.get_current_ui_state'),
           ...(context?.signal ? { signal: context.signal } : {}),
         })
         .catch(() => undefined);
@@ -745,9 +746,10 @@ async function runAppAdvisorTool(
       const localWindow = localMainWindowServes(
         runtime.watcherDestination.chatId,
       );
-      const windowBound = (
-        context?.interfaceTools ?? (await runtime.boundInterfaceTools())
-      ).includes('ui.app_advisor.present');
+      const windowBound = interfaceTools.includes('ui.app_advisor.present');
+      const workflowRoute = state?.pipelineAssistantContext;
+      const workflowRouteAvailable =
+        workflowRoute !== undefined && workflowRoute.locator !== null;
       const searchInput = { ...parsed.data, limit: 50 };
       const sharedActions = searchAgentActionCatalog(
         sharedEngineActionCatalog(),
@@ -806,6 +808,21 @@ async function runAppAdvisorTool(
         )
         .filter((action) => {
           const disposition = appAdvisorActionDisposition(action.type);
+          if (
+            action.type === 'pipeline-assistant-chat.create_tab' &&
+            (!workflowRouteAvailable ||
+              !workflowRoute?.displayedScopeId ||
+              workflowRoute.routeKey === 'library')
+          )
+            return false;
+          if (
+            disposition?.kind === 'core' &&
+            action.type.startsWith('pipeline-assistant-chat.') &&
+            action.type !== 'pipeline-assistant-chat.read_history' &&
+            action.type !== 'pipeline-assistant-chat.set_model' &&
+            !workflowRouteAvailable
+          )
+            return false;
           if (disposition?.kind === 'core' && disposition.requiresInterface)
             return windowBound && localWindow;
           if (windowBound) return true;

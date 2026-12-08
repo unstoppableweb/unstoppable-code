@@ -1,5 +1,10 @@
 import type { JSX, ReactNode } from 'react';
-import { Button, EmptyState, Heading, SuggestionRow } from '@canopy/ui-shared';
+import {
+  Button,
+  EmptyState,
+  Heading,
+  SuggestionRow,
+} from '@canopy/ui-shared/components';
 import {
   CopyIcon,
   PencilIcon,
@@ -9,19 +14,14 @@ import {
 } from '@canopy/ui-shared/icons/AppIcons';
 import { REPLAY_MASK_CLASS } from '@canopy/ui-shared/lib/replay-privacy';
 import {
-  INSERT_CHAT_TEXT_EVENT,
-  type InsertChatTextDetail,
-} from '@/lib/editorSelectionContext';
-import {
   PIPELINE_STARTERS,
   pipelineAssistantSuggestions,
   type PipelineAssistantContext,
   type PipelineAssistantSuggestion,
 } from './pipelineAssistantSuggestions';
 
-export interface PipelineAssistantStartersProps {
-  /** The assistant tab whose composer a suggestion fills. */
-  readonly tabId: string;
+interface PipelineAssistantStartersProps {
+  readonly onSelectPrompt: (prompt: string) => void;
   /** The open saved workflow; absent for a new one. */
   readonly context?: PipelineAssistantContext;
 }
@@ -100,7 +100,7 @@ function emptyStateCopy(
  * in the composer for the person to edit and send; it never sends.
  */
 export function PipelineAssistantStarters({
-  tabId,
+  onSelectPrompt,
   context,
 }: PipelineAssistantStartersProps): JSX.Element {
   const copy = emptyStateCopy(context);
@@ -153,15 +153,7 @@ export function PipelineAssistantStarters({
             multiline
             data-testid="pipeline-assistant-starter"
             data-starter-id={suggestion.id}
-            onClick={(): void => {
-              const detail: InsertChatTextDetail = {
-                text: suggestion.prompt,
-                targetTabId: tabId,
-              };
-              document.dispatchEvent(
-                new CustomEvent(INSERT_CHAT_TEXT_EVENT, { detail }),
-              );
-            }}
+            onClick={(): void => onSelectPrompt(suggestion.prompt)}
           >
             {suggestion.label}
           </SuggestionRow>

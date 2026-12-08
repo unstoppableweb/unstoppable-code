@@ -4,9 +4,11 @@ import type { WorkflowChatLocator } from '@canopy/desktop-shared/types';
 import { loadPipelineDocument } from '@/lib/pipelineDocument';
 import { useChatStore } from '@/stores/chatStore';
 import {
+  findWorkflowDraftReconciliation,
   workflowEditKey,
   type WorkflowEditTarget,
 } from '@/lib/workflows/edit-target';
+import { selectedOwnerKey } from './pipelineAssistantScope';
 
 /** FNV-1a over UTF-16 code units, as 8 lowercase hex digits. */
 function fnv1a(text: string, seed: number): string {
@@ -28,7 +30,10 @@ function itemDraftKey(target: WorkflowEditTarget): string {
 }
 
 /** The project-relative path of a file inside `cwd`, or null. */
-function relativeWorkflowPath(cwd: string, filePath: string): string | null {
+export function relativeWorkflowPath(
+  cwd: string,
+  filePath: string,
+): string | null {
   const root = cwd.replace(/\\/g, '/').replace(/\/+$/, '');
   const file = filePath.replace(/\\/g, '/');
   if (!file.startsWith(`${root}/`)) return null;
@@ -94,19 +99,27 @@ export async function resolveWorkflowChatLocatorForEditTarget(
       target.worktree ?? useChatStore.getState().selectedWorktree;
     return worktreeRootProjectLocator(worktree, target.filePath);
   }
-  if (
-    locator?.kind !== 'user' ||
-    target?.kind !== 'pipeline' ||
-    target.source !== undefined
-  )
-    return locator;
-  const loaded = await loadPipelineDocument({
-    pipelineId: locator.pipelineId,
-  });
-  const source = loaded.data?.info.source;
-  return source === 'bundled' || source === 'curated'
-    ? { kind: source, pipelineId: locator.pipelineId }
-    : locator;
+  if (locator?.kind !== 'user' || target?.kind !== 'pipeline') return locator;
+  const ownerKey = selectedOwnerKey();
+  if (target.source === undefined) {
+    const loaded = await loadPipelineDocument({
+      pipelineId: locator.pipelineId,
+    });
+    const source = loaded.data?.info.source;
+    if (source === 'bundled' || source === 'curated')
+      return { kind: source, pipelineId: locator.pipelineId };
+  }
+  // A staged save has a saved document, but its chat still belongs to the
+  // draft until main commits promotion. Resolving the user locator early
+  // would create a second scope and prevent that promotion.
+  const pending = findWorkflowDraftReconciliation(
+    ownerKey,
+    undefined,
+    locator.pipelineId,
+  );
+  return pending === null
+    ? locator
+    : { kind: 'draft', draftKey: pending.draftKey };
 }
 
 /**

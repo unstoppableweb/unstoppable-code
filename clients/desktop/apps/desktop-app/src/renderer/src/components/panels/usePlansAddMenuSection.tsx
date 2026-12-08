@@ -227,7 +227,7 @@ export function usePlansAddMenuSection({
       plans.length === 0 ||
       (reads !== 'local' && reads !== 'served')
     ) {
-      return rowSection(cardEntry(cardTitle));
+      return rowSection(cardEntry(cardTitle), cardTitle);
     }
     const planScope: PlanPanelScope = { projectId, worktreeId };
     const entries = plans.map(
@@ -269,10 +269,11 @@ export function usePlansAddMenuSection({
 /** The plain one-row Plans section (no visible plan to nest). */
 function rowSection(
   entry: PanelAddTabMenuViewEntry,
+  label: string,
 ): PanelAddTabMenuViewSection {
   return {
     id: PLANS_SECTION_ID,
-    label: entry.label,
+    label,
     presentation: 'row',
     entries: [entry],
   };

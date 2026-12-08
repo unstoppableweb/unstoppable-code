@@ -126,6 +126,18 @@ const plainContracts: readonly { channel: RegExp; text: RegExp }[] = [
     channel: /^cursor-connection:(?:connect|change-account)$/,
     text: /^Error: Update the app on the computer you are using to sign in to Cursor from it\.$/,
   },
+  // mcp/remote-sign-in.ts: a sign-in this computer won't send to the paired
+  // computer that started it says where to sign in instead (CAN-7788).
+  {
+    channel: /^mcp-servers:start-oauth-login$/,
+    text: /^Error: (?:This server's address includes credentials; sign in on that computer|This server is already signed in on that computer\. To sign in again, clear its sign-in first or do it on that computer)\.$/,
+  },
+  // remote-control/client/host-connection.ts: an MCP sign-in started in a
+  // window showing a computer too old to serve it says what to do (CAN-7788).
+  {
+    channel: /^remote-control:invoke$/,
+    text: /^Error: Update that computer to sign in from here\.$/,
+  },
   // ipc/auth-terminal.ts and ipc/opencode-connection.ts: a controller's
   // sign-in start, or an OpenCode setup that would end a sign-in, waits for
   // someone else's sign-in; the dialogs show what to wait for (CAN-6718).

@@ -68,6 +68,13 @@ export interface WorktreeHooksSetPausedOutcome {
   changed: boolean;
 }
 
+/** Main's selected navigation context, read once its switches settle. */
+export function captureDesktopHookExecutionContext(): Promise<
+  string | undefined
+> {
+  return captureBackgroundExecutionContext();
+}
+
 /** The desktop's settings commands, under `host`'s decisions and receipts. */
 export function createDesktopWorkspaceSettingsCommands(
   host: W5WorkspaceCommandHost<ScriptHookSettingsSource>,
@@ -78,8 +85,7 @@ export function createDesktopWorkspaceSettingsCommands(
     isWritableScope: (workspaceId) => isWritableScope(workspaceId),
     readOnlyScopeMessage: READ_ONLY_SCOPE_ERROR,
     normalizeHookInputMap,
-    // Main's selected navigation context, read once its switches settle.
-    captureHookExecutionContext: () => captureBackgroundExecutionContext(),
+    captureHookExecutionContext: captureDesktopHookExecutionContext,
   });
 }
 

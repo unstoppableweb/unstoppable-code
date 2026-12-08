@@ -13,6 +13,7 @@
     "@canopy/core-runtime": "workspace:*",
     "@canopy/core-transport": "workspace:*",
     "@canopy/execution-engine": "workspace:*",
+    "@canopy/memory-store": "workspace:*",
     "@canopy/plugin-interop": "workspace:*",
     "@canopy/protocol": "workspace:*"
   }

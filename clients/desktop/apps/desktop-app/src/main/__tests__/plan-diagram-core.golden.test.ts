@@ -24,6 +24,7 @@ import {
 import { CanopyOperationError } from '@canopy/core-runtime';
 import type { CanopyCallerDescriptor } from '@canopy/protocol/canopy-core';
 import type { DesktopCanopyDispatcher } from '../canopy-runtime/desktop-runtime';
+import type * as ChatTabsReader from '../lib/chat-tabs-reader';
 import type * as Host from '../canopy-runtime/plan-diagram-host';
 import type * as PlanPersistence from '../lib/plan-persistence';
 import type * as Preferences from '../lib/preferences-store';
@@ -51,6 +52,29 @@ jest.mock('../lib/daemon-plan-read-route', () => ({
     inProcess: () => Promise<unknown>,
   ): Promise<unknown> => inProcess(),
 }));
+
+// A plan implementation turn's tab is set per case (CAN-9449); otherwise real.
+const tabsOverride: { tabs: unknown[] | null; fail?: boolean } = {
+  tabs: null,
+};
+jest.mock('../lib/chat-tabs-reader', () => {
+  const actual = jest.requireActual<typeof ChatTabsReader>(
+    '../lib/chat-tabs-reader',
+  );
+  return {
+    ...actual,
+    readChatTabsFile: (
+      ...args: Parameters<typeof actual.readChatTabsFile>
+    ): ReturnType<typeof actual.readChatTabsFile> =>
+      tabsOverride.fail
+        ? Promise.reject(new Error('chat state unreadable'))
+        : tabsOverride.tabs
+          ? Promise.resolve({
+              tabs: tabsOverride.tabs,
+            } as unknown as Awaited<ReturnType<typeof actual.readChatTabsFile>>)
+          : actual.readChatTabsFile(...args),
+  };
+});
 
 jest.mock('../ipc/register', () => ({
   registerIpcHandler: (channel: string, handler: Handler): void => {
@@ -828,5 +852,325 @@ describe('core.plan.diagram.generate on the desktop dispatcher (CAN-4167 PR 3b)'
       calls: [],
       finished: [],
     });
+  });
+});
+
+// A paired computer's plan link builds its instruction on this computer, which
+// materializes plan.md (CAN-9417). The build checks the pairing again right
+// before each write, after any wait on the plan's lock (CAN-9406).
+describe('plan file materialization stops writing once its caller may not (CAN-9406)', () => {
+  it('neither saves an edited plan file nor rewrites a stale one when the guard has closed', async () => {
+    const { PlanFileSyncService } = await import('../lib/plan-file-sync');
+    const own = await persistence.createTrackedPlan({
+      ...scope,
+      source: 'codex',
+      content: '# Guarded plan\n\nStep one.',
+    });
+    const sync = new PlanFileSyncService();
+    const ref = { ...scope, planId: own.id };
+    const first = await sync.materializePlanFile(ref, { flush: false });
+    if (!first) throw new Error('expected the plan file');
+    const revision = async (): Promise<number | undefined> =>
+      (await persistence.getTrackedPlan(WORKSPACE_ID, WORKTREE_ID, own.id))
+        ?.latestRevisionNumber;
+    const closed = (): boolean => false;
+
+    // An edit the plan store doesn't have yet is not saved as a revision.
+    writeFileSync(first.filePath, '# Guarded plan\n\nStep one, edited.');
+    await expect(
+      sync.materializePlanFile(ref, { flush: true, canWrite: closed }),
+    ).resolves.toBeNull();
+    expect(await revision()).toBe(first.latestRevisionNumber);
+
+    // A stale copy of a newer revision is not rewritten.
+    writeFileSync(first.filePath, '# Guarded plan\n\nStep one.');
+    await sync.materializePlanFile(ref, { flush: false });
+    await persistence.updateTrackedPlan({
+      ...scope,
+      planId: own.id,
+      content: '# Guarded plan\n\nStep two.',
+    });
+    await expect(
+      sync.materializePlanFile(ref, { flush: true, canWrite: closed }),
+    ).resolves.toBeNull();
+    expect(readFileSync(first.filePath, 'utf8')).toBe(
+      '# Guarded plan\n\nStep one.',
+    );
+  });
+});
+
+// Another computer's plan link builds its instruction from the plan as saved
+// (CAN-9417): a remote build must not save this computer's plan.md edits as a
+// revision, the edits stay in the file, and the agent isn't pointed at them.
+describe("a remote plan link's build leaves an edited plan file as it is (CAN-9417)", () => {
+  it('neither saves nor discards the edit, and points the agent at no unsaved plan', async () => {
+    const { getPlanFileSyncService } = await import('../lib/plan-file-sync');
+    const { buildRemotePlanLinkInstruction } =
+      await import('../lib/plan-system-instructions');
+    const own = await persistence.createTrackedPlan({
+      ...scope,
+      source: 'codex',
+      content: '# Linked plan\n\nStep one.',
+    });
+    const ref = { ...scope, planId: own.id };
+    const first = await getPlanFileSyncService().materializePlanFile(ref, {
+      flush: false,
+    });
+    if (!first) throw new Error('expected the plan file');
+    const edited = '# Linked plan\n\nStep one, edited in the editor.';
+    writeFileSync(first.filePath, edited);
+
+    const instruction = await buildRemotePlanLinkInstruction({
+      ...ref,
+      canWrite: () => true,
+    });
+
+    // plan.md isn't the saved revision an approval runs, so no instruction.
+    expect(instruction).toBeNull();
+    expect(readFileSync(first.filePath, 'utf8')).toBe(edited);
+    expect(
+      (await persistence.getTrackedPlan(WORKSPACE_ID, WORKTREE_ID, own.id))
+        ?.latestRevisionNumber,
+    ).toBe(first.latestRevisionNumber);
+  });
+});
+
+// The bytes an approval admits and an implementation turn points at are the
+// approved revision's, for every plan source (CAN-9449).
+describe('a plan implementation runs only the approved bytes (CAN-9449)', () => {
+  const approvedPlan = async (
+    content: string,
+  ): Promise<{ id: string; filePath: string; revisionNumber: number }> => {
+    const { getPlanFileSyncService } = await import('../lib/plan-file-sync');
+    const own = await persistence.createTrackedPlan({
+      ...scope,
+      source: 'claude',
+      content,
+    });
+    const approved = await persistence.updateTrackedPlan({
+      ...scope,
+      planId: own.id,
+      reviewStatus: 'approved',
+    });
+    const materialized = await getPlanFileSyncService().materializePlanFile(
+      { ...scope, planId: own.id },
+      { flush: false },
+    );
+    if (!approved || !materialized) throw new Error('expected the plan file');
+    return {
+      id: own.id,
+      filePath: materialized.filePath,
+      revisionNumber: approved.latestRevisionNumber,
+    };
+  };
+  const admit = (
+    planId: string,
+    revisionNumber: number,
+  ): Promise<{ accepted: boolean }> =>
+    persistence.withTrackedPlanRevision(
+      { ...scope, planId, revisionNumber, reviewStatus: 'approved' },
+      () => Promise.resolve(true),
+    );
+  // The turn's instruction for the plan: from the active plan captured with
+  // the send, or the pointer staged when the chat linked the plan (the
+  // canonical approval send captures no active plan).
+  type Via = 'active plan' | 'staged pointer';
+  const implementationTurn = async (
+    planId: string,
+    revisionNumber: number,
+    via: Via = 'active plan',
+    canWrite: () => boolean = () => true,
+  ): Promise<{ id: string; text: string } | null> => {
+    const { resolveTurnPlanInstructions } =
+      await import('../lib/active-plan-instruction');
+    tabsOverride.tabs = [
+      {
+        id: 'impl-chat',
+        trackedPlanImplementation: {
+          planId,
+          revisionNumber,
+          userMessageId: 'impl-message',
+          startedAt: new Date().toISOString(),
+        },
+      },
+    ];
+    try {
+      const instructions = await resolveTurnPlanInstructions({
+        ...scope,
+        chatId: 'impl-chat',
+        userMessageId: 'impl-message',
+        activePlan:
+          via === 'active plan'
+            ? { planId, viewedRevisionNumber: revisionNumber }
+            : undefined,
+        pendingSystemInstructions:
+          via === 'staged pointer'
+            ? [{ id: `plan-file-location:${planId}`, text: 'staged pointer' }]
+            : undefined,
+        canWrite,
+      });
+      return (
+        instructions?.find((entry) => entry.id.endsWith(`:${planId}`)) ?? null
+      );
+    } finally {
+      tabsOverride.tabs = null;
+    }
+  };
+
+  it('refuses a local plan approval while plan.md holds an unsaved edit', async () => {
+    const own = await approvedPlan('# Local plan\n\nStep one.');
+    writeFileSync(own.filePath, '# Local plan\n\nStep one, edited.');
+    await expect(admit(own.id, own.revisionNumber)).resolves.toEqual({
+      accepted: false,
+    });
+  });
+
+  it('admits a plan edited in the plan editor, whose plan.md is stale or missing', async () => {
+    const own = await approvedPlan('# Editor plan\n\nStep one.');
+    // The plan editor saves a revision without writing plan.md.
+    const edited = await persistence.updateTrackedPlan({
+      ...scope,
+      planId: own.id,
+      content: '# Editor plan\n\nStep two.',
+      reviewStatus: 'approved',
+    });
+    if (!edited) throw new Error('expected the edited plan');
+    expect(readFileSync(own.filePath, 'utf8')).toBe(
+      '# Editor plan\n\nStep one.',
+    );
+    await expect(admit(own.id, edited.latestRevisionNumber)).resolves.toEqual({
+      accepted: true,
+      result: true,
+    });
+    rmSync(own.filePath);
+    await expect(admit(own.id, edited.latestRevisionNumber)).resolves.toEqual({
+      accepted: true,
+      result: true,
+    });
+  });
+
+  it.each<Via>(['active plan', 'staged pointer'])(
+    'points the implementation turn at no plan when plan.md was edited after approval, and saves no revision (%s)',
+    async (via) => {
+      const own = await approvedPlan('# Dispatch plan\n\nStep one.');
+      const edit = '# Dispatch plan\n\nStep one, edited after approval.';
+      writeFileSync(own.filePath, edit);
+      await expect(
+        implementationTurn(own.id, own.revisionNumber, via),
+      ).resolves.toBe(null);
+      expect(readFileSync(own.filePath, 'utf8')).toBe(edit);
+      expect(
+        (await persistence.getTrackedPlan(WORKSPACE_ID, WORKTREE_ID, own.id))
+          ?.latestRevisionNumber,
+      ).toBe(own.revisionNumber);
+    },
+  );
+
+  it('stages no plan link instruction while plan.md holds an edit parked by a running turn', async () => {
+    const { getPlanFileSyncService } = await import('../lib/plan-file-sync');
+    const { buildPlanFileSystemInstruction } =
+      await import('../lib/plan-system-instructions');
+    const own = await approvedPlan('# Linked local plan\n\nStep one.');
+    const edit = '# Linked local plan\n\nStep one, parked.';
+    const lease = getPlanFileSyncService().beginTurn('golden-turn', scope);
+    try {
+      writeFileSync(own.filePath, edit);
+      await expect(
+        buildPlanFileSystemInstruction({ ...scope, planId: own.id }),
+      ).resolves.toBeNull();
+      expect(readFileSync(own.filePath, 'utf8')).toBe(edit);
+    } finally {
+      lease.end();
+    }
+  });
+
+  it.each<Via>(['active plan', 'staged pointer'])(
+    'points an unedited implementation turn at the approved revision, and at none once the plan moved on (%s)',
+    async (via) => {
+      const own = await approvedPlan('# Clean plan\n\nStep one.');
+      const instruction = await implementationTurn(
+        own.id,
+        own.revisionNumber,
+        via,
+      );
+      expect(instruction?.text).toContain(
+        via === 'active plan'
+          ? `now at revision ${String(own.revisionNumber)}`
+          : 'staged pointer',
+      );
+      if (via === 'active plan')
+        expect(instruction?.text).toContain(own.filePath);
+      await persistence.updateTrackedPlan({
+        ...scope,
+        planId: own.id,
+        content: '# Clean plan\n\nStep two.',
+      });
+      await expect(
+        implementationTurn(own.id, own.revisionNumber, via),
+      ).resolves.toBe(null);
+      // The newer revision isn't written over the approved bytes.
+      expect(readFileSync(own.filePath, 'utf8')).toBe(
+        '# Clean plan\n\nStep one.',
+      );
+    },
+  );
+
+  it.each<Via>(['active plan', 'staged pointer'])(
+    'refreshes a stale plan.md to the approved revision only while the send may write (%s)',
+    async (via) => {
+      const own = await approvedPlan('# Editor approval\n\nStep one.');
+      // Edited in the plan editor, then approved: plan.md is a revision behind.
+      const edited = await persistence.updateTrackedPlan({
+        ...scope,
+        planId: own.id,
+        content: '# Editor approval\n\nStep two.',
+        reviewStatus: 'approved',
+      });
+      if (!edited) throw new Error('expected the edited plan');
+      const revoked = (): boolean => false;
+      await expect(
+        implementationTurn(own.id, edited.latestRevisionNumber, via, revoked),
+      ).resolves.toBe(null);
+      expect(readFileSync(own.filePath, 'utf8')).toBe(
+        '# Editor approval\n\nStep one.',
+      );
+      await expect(
+        implementationTurn(own.id, edited.latestRevisionNumber, via),
+      ).resolves.not.toBe(null);
+      expect(readFileSync(own.filePath, 'utf8')).toBe(
+        '# Editor approval\n\nStep two.',
+      );
+    },
+  );
+
+  it('gives a turn no plan pointer when its chat state cannot be read', async () => {
+    const { resolveTurnPlanInstructions } =
+      await import('../lib/active-plan-instruction');
+    const own = await approvedPlan('# Unreadable chat\n\nStep one.');
+    writeFileSync(own.filePath, '# Unreadable chat\n\nStep one, edited.');
+    const other = { id: 'other-instruction', text: 'Kept.' };
+    tabsOverride.fail = true;
+    try {
+      await expect(
+        resolveTurnPlanInstructions({
+          ...scope,
+          chatId: 'impl-chat',
+          userMessageId: 'impl-message',
+          activePlan: { planId: own.id },
+          pendingSystemInstructions: [
+            { id: `plan-file-location:${own.id}`, text: 'staged pointer' },
+            other,
+          ],
+          canWrite: () => true,
+        }),
+      ).resolves.toEqual([other]);
+    } finally {
+      tabsOverride.fail = false;
+    }
+    // Nothing was saved from the edit either.
+    expect(
+      (await persistence.getTrackedPlan(WORKSPACE_ID, WORKTREE_ID, own.id))
+        ?.latestRevisionNumber,
+    ).toBe(own.revisionNumber);
   });
 });

@@ -2,6 +2,7 @@ import { isReplayableAppAdvisorResponse } from '@canopy/desktop-shared/lib/app-a
 import { isSidebarItemGroupId } from '@canopy/protocol/sidebar';
 import type { BrowserWindow, WebContents } from 'electron';
 import { randomUUID, createHash } from 'node:crypto';
+import { logMainProcessWarn } from '../lib/main-process-logging';
 import { BRAND } from '@canopy/brand/current';
 import {
   APP_ADVISOR_WORKTREE_ID,
@@ -99,7 +100,7 @@ type PendingRequest = {
   request: AppAdvisorRendererToolRequest;
   resolve: (response: AppAdvisorRendererToolResponse) => void;
   timer: ReturnType<typeof setTimeout> | null;
-  /** The renderer window the request was sent to, once it was. */
+  /** Assigned just before attempting to send to this renderer window. */
   target: BrowserWindow | null;
   /**
    * The windows that answer it: this computer's, or a controlling computer's.
@@ -258,15 +259,42 @@ export function sendInterfaceToolCancellation(
 type TimedOutRequest = {
   waiters: Set<(response: AppAdvisorRendererToolResponse) => void>;
   release: () => void;
+  workflowTabCreation: boolean;
+  onLateResponse?: (response: AppAdvisorRendererToolResponse) => Promise<void>;
+  senderId?: number;
 };
 
 const TIMED_OUT_FENCE_MS = 10 * 60_000;
+const CREATE_ONLY_CANCEL_WAIT_MS = 2_000;
 
 // Keyed by origin chat plus request ID: request IDs are only unique within a
 // chat, so another chat's response must never settle or replay this one.
 const pending = new Map<string, PendingRequest>();
 const timedOut = new Map<string, TimedOutRequest>();
 const completed = new Map<string, AppAdvisorRendererToolResponse>();
+// Workflow recovery cannot read the shared cache of unsolicited renderer replies.
+const verifiedWorkflowTabReplies = new Map<
+  string,
+  AppAdvisorRendererToolResponse
+>();
+
+/** Read a sender-verified workflow tab reply without redelivering the action. */
+export function readCompletedAppAdvisorRendererTool(
+  requestId: string,
+  originChatId: string,
+): AppAdvisorRendererToolResponse | undefined {
+  const key = getRendererToolRequestScopeKey(requestId, originChatId);
+  return verifiedWorkflowTabReplies.get(key);
+}
+
+function isWorkflowTabCreation(
+  request: AppAdvisorRendererToolRequest | undefined,
+): boolean {
+  return (
+    request?.kind === 'dispatch_action' &&
+    request.action.type === 'pipeline-assistant-chat.create_tab'
+  );
+}
 
 function requestKey(request: AppAdvisorRendererToolRequest): string {
   return getRendererToolRequestScopeKey(
@@ -595,13 +623,18 @@ function rememberCompletedResponse(
     completed.delete(key);
     return;
   }
-  completed.set(key, response);
-  if (completed.size > COMPLETED_RESPONSE_CACHE_LIMIT) {
-    const firstKey = completed.keys().next().value;
-    if (firstKey !== undefined) {
-      completed.delete(firstKey);
-    }
-  }
+  rememberBoundedResponse(completed, key, response);
+}
+
+function rememberBoundedResponse(
+  cache: Map<string, AppAdvisorRendererToolResponse>,
+  key: string,
+  response: AppAdvisorRendererToolResponse,
+): void {
+  cache.set(key, response);
+  if (cache.size <= COMPLETED_RESPONSE_CACHE_LIMIT) return;
+  const firstKey = cache.keys().next().value;
+  if (firstKey !== undefined) cache.delete(firstKey);
 }
 
 /**
@@ -853,8 +886,11 @@ export function surfaceUnavailableResponse(
   };
 }
 
+export const APP_ADVISOR_CANCELLED_MESSAGE = 'ask_user_cancelled';
+
 export function cancelledResponse(
   requestId: string,
+  retryable = false,
 ): AppAdvisorRendererToolResponse {
   return {
     requestId,
@@ -862,8 +898,8 @@ export function cancelledResponse(
     uiState: latestUiState ?? undefined,
     error: {
       code: 'execution_failed',
-      message: 'ask_user_cancelled',
-      retryable: false,
+      message: APP_ADVISOR_CANCELLED_MESSAGE,
+      retryable,
     },
   };
 }
@@ -1046,7 +1082,9 @@ function fenceTimedOutRequest(
   key: string,
   requestId: string,
   target: BrowserWindow | null,
-): void {
+  workflowTabCreation: boolean,
+  onLateResponse?: TimedOutRequest['onLateResponse'],
+): TimedOutRequest {
   const waiters = new Set<(response: AppAdvisorRendererToolResponse) => void>();
   const release = (): void => {
     clearTimeout(expiry);
@@ -1070,7 +1108,16 @@ function fenceTimedOutRequest(
     target.webContents.once('destroyed', reset);
   }
   timedOut.get(key)?.release();
-  timedOut.set(key, { waiters, release });
+  const fence: TimedOutRequest = {
+    waiters,
+    release,
+    workflowTabCreation,
+    onLateResponse,
+    senderId:
+      target && !target.isDestroyed() ? target.webContents.id : undefined,
+  };
+  timedOut.set(key, fence);
+  return fence;
 }
 
 function settleTimedOutRequest(
@@ -1083,10 +1130,11 @@ function settleTimedOutRequest(
   fence.waiters.forEach((waiter) => waiter(response));
 }
 
-/** A retry of a fenced request waits for its late result, up to a timeout. */
+/** Wait for a verified late reply up to the caller's deadline. */
 function joinTimedOutRequest(
   fence: TimedOutRequest,
   request: AppAdvisorRendererToolRequest,
+  waitMs = timeoutMsForRequest(request),
 ): Promise<AppAdvisorRendererToolResponse> {
   return new Promise((resolve) => {
     const finish = (response: AppAdvisorRendererToolResponse): void => {
@@ -1096,27 +1144,36 @@ function joinTimedOutRequest(
     };
     const timer = setTimeout(
       () => finish(timeoutResponse(request.requestId)),
-      timeoutMsForRequest(request),
+      waitMs,
     );
     fence.waiters.add(finish);
   });
 }
 
+function takePendingRequest(key: string): PendingRequest | undefined {
+  const request = pending.get(key);
+  if (!request) return undefined;
+  if (request.timer !== null) clearTimeout(request.timer);
+  pending.delete(key);
+  return request;
+}
+
 function settlePendingRequest(
   key: string,
   response: AppAdvisorRendererToolResponse,
+  cacheResponse = true,
 ): void {
-  const request = pending.get(key);
+  const request = takePendingRequest(key);
   if (!request) {
+    if (timedOut.get(key)?.workflowTabCreation) {
+      settleTimedOutRequest(key, response);
+      return;
+    }
     rememberCompletedResponseIfAbsent(key, response);
     settleTimedOutRequest(key, completed.get(key) ?? response);
     return;
   }
-  if (request.timer !== null) {
-    clearTimeout(request.timer);
-  }
-  pending.delete(key);
-  rememberCompletedResponse(key, response);
+  if (cacheResponse) rememberCompletedResponse(key, response);
   request.resolve(response);
   if (request.request.kind === 'ask_user_question') {
     // An answer on another view also retires the original renderer card.
@@ -1152,6 +1209,7 @@ export async function requestAppAdvisorRendererTool(
   surfaces: AppAdvisorRendererToolSurfaces,
   options?: {
     signal?: AbortSignal;
+    onLateResponse?: TimedOutRequest['onLateResponse'];
     /**
      * False for a user's own action in a known window: it runs in `surfaces`
      * even when the chat is driven from another computer.
@@ -1160,8 +1218,14 @@ export async function requestAppAdvisorRendererTool(
   },
 ): Promise<AppAdvisorRendererToolResponse> {
   const key = requestKey(request);
-  const cached = completed.get(key);
-  if (cached) {
+  const workflowTabCreation = isWorkflowTabCreation(request);
+  const cached = (
+    workflowTabCreation ? verifiedWorkflowTabReplies : completed
+  ).get(key);
+  if (
+    cached &&
+    (!workflowTabCreation || isReplayableAppAdvisorResponse(cached))
+  ) {
     return Promise.resolve(cached);
   }
 
@@ -1185,7 +1249,7 @@ export async function requestAppAdvisorRendererTool(
 
   if (options?.signal?.aborted) {
     cancelBrowserAutomationForRequest(request);
-    return cancelledResponse(request.requestId);
+    return cancelledResponse(request.requestId, workflowTabCreation);
   }
 
   const routed =
@@ -1202,9 +1266,40 @@ export async function requestAppAdvisorRendererTool(
       if (!isPendingRequest()) {
         return;
       }
+      const target = pending.get(key)?.target ?? null;
+      const createWithoutDelivery = workflowTabCreation && target === null;
       cancelBrowserAutomationForRequest(request);
-      notifyRendererToolCancellation(request, currentSurfaces());
-      settlePendingRequest(key, cancelledResponse(request.requestId));
+      if (!createWithoutDelivery)
+        notifyRendererToolCancellation(request, currentSurfaces());
+      if (
+        target &&
+        request.kind === 'dispatch_action' &&
+        request.action.type === 'pipeline-assistant-chat.create_tab'
+      ) {
+        const fence = fenceTimedOutRequest(
+          key,
+          request.requestId,
+          target,
+          true,
+          options?.onLateResponse,
+        );
+        // The create may already be committed even though its reply is pending.
+        if (!request.action.initialMessage?.trim()) {
+          const caller = takePendingRequest(key);
+          if (caller)
+            void joinTimedOutRequest(
+              fence,
+              request,
+              CREATE_ONLY_CANCEL_WAIT_MS,
+            ).then(caller.resolve);
+          return;
+        }
+      }
+      settlePendingRequest(
+        key,
+        cancelledResponse(request.requestId, createWithoutDelivery),
+        !workflowTabCreation,
+      );
     };
     const timer = setTimeout(() => {
       if (!isPendingRequest()) {
@@ -1218,6 +1313,8 @@ export async function requestAppAdvisorRendererTool(
           key,
           request.requestId,
           pending.get(key)?.target ?? null,
+          workflowTabCreation,
+          workflowTabCreation ? options?.onLateResponse : undefined,
         );
       }
       settlePendingRequest(key, timeoutResponse(request.requestId));
@@ -1242,6 +1339,10 @@ export async function requestAppAdvisorRendererTool(
     options?.signal?.addEventListener('abort', abortPendingRequest, {
       once: true,
     });
+    if (workflowTabCreation && options?.signal?.aborted) {
+      abortPendingRequest();
+      return;
+    }
     const notDelivered = (): void => {
       if (pending.has(key) || timedOut.has(key)) {
         settlePendingRequest(key, surfaceUnavailableResponse(request));
@@ -1310,12 +1411,29 @@ export async function requestCurrentAppAdvisorUiState(
  * that computer's window lease (CAN-5823); an unbound session gets the
  * fallback state without a call.
  */
+/** A locator is decoded by the workflow scope resolver before use. */
+export interface AppAdvisorPipelineAssistantContext {
+  locator: unknown;
+  ownerKey: string;
+  selectionRevision: number;
+  routeKey: string;
+  displayedScopeId?: string;
+}
+
+export type ReadAppAdvisorPipelineAssistantContext = () => Promise<
+  AppAdvisorPipelineAssistantContext | undefined
+>;
+
+export type AppAdvisorUiStateWithRouting = AppAdvisorUiStateEnvelope & {
+  pipelineAssistantContext?: AppAdvisorPipelineAssistantContext;
+};
+
 export async function requestCurrentAppAdvisorUiStateThroughLease(input: {
   scope: { workspaceId: string; worktreeId: string; chatId: string };
   originChatTabId: string;
   bound: boolean;
   signal?: AbortSignal;
-}): Promise<AppAdvisorUiStateEnvelope> {
+}): Promise<AppAdvisorUiStateWithRouting> {
   const request: AppAdvisorRendererToolRequest = {
     kind: 'get_current_ui_state',
     requestId: randomUUID(),
@@ -1337,6 +1455,28 @@ export async function requestCurrentAppAdvisorUiStateThroughLease(input: {
     // computer's screen.
     if (audience.audience === undefined)
       setLatestAppAdvisorUiState(response.uiState);
+    const context = isRecord(response.result)
+      ? response.result.pipelineAssistantContext
+      : undefined;
+    if (
+      isRecord(context) &&
+      typeof context.routeKey === 'string' &&
+      typeof context.ownerKey === 'string' &&
+      typeof context.selectionRevision === 'number'
+    ) {
+      return {
+        ...response.uiState,
+        pipelineAssistantContext: {
+          locator: context.locator ?? null,
+          ownerKey: context.ownerKey,
+          selectionRevision: context.selectionRevision,
+          routeKey: context.routeKey,
+          ...(typeof context.displayedScopeId === 'string'
+            ? { displayedScopeId: context.displayedScopeId }
+            : {}),
+        },
+      };
+    }
     return response.uiState;
   }
   return createFallbackUiState();
@@ -1546,6 +1686,29 @@ export function registerAppAdvisorHandlers(
           resolveRemoteBridgeSender(event.sender) !== null
         )
           askUserRemoteAnswers.add(response.requestId);
+      }
+      const late = timedOut.get(key);
+      const active = pending.get(key);
+      if (late?.workflowTabCreation || isWorkflowTabCreation(active?.request)) {
+        const target = active?.target;
+        const senderId = late
+          ? late.senderId
+          : target && !target.isDestroyed()
+            ? target.webContents.id
+            : undefined;
+        if (senderId === undefined || senderId !== event.sender.id) return;
+        if (late || isReplayableAppAdvisorResponse(response))
+          rememberBoundedResponse(verifiedWorkflowTabReplies, key, response);
+        if (late?.onLateResponse) {
+          void late.onLateResponse(response).catch((error: unknown) => {
+            logMainProcessWarn(
+              'Could not record a late App Advisor response',
+              error,
+            );
+          });
+        }
+        settlePendingRequest(key, response, false);
+        return;
       }
       settlePendingRequest(key, response);
     },

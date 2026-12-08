@@ -14,6 +14,7 @@ import { refuseSparseArrays } from '@canopy/core-runtime';
 import {
   runWithWorkflowScopeAccess,
   workflowScopeOfRequest,
+  type WorkflowChatScopeAccessError,
 } from '../pipeline-editor/workflow-scope-access';
 
 const SLOW_ACTION_LABELS: Record<string, string> = {
@@ -70,6 +71,11 @@ export function registerIpcHandler<Args extends unknown[], Result>(
     event: IpcMainInvokeEvent,
     ...args: Args
   ) => Result | Promise<Result>,
+  options?: {
+    onWorkflowScopeAccessDenied?: (
+      error: WorkflowChatScopeAccessError,
+    ) => Result;
+  },
 ): void {
   ipcMain.removeHandler(channel);
   ipcMain.handle(channel, (event, ...args: Args): Promise<Result> => {
@@ -83,8 +89,10 @@ export function registerIpcHandler<Args extends unknown[], Result>(
       // only for the scope's pinned owner.
       const workflowScope = workflowScopeOfRequest(args[0]);
       settled = workflowScope
-        ? runWithWorkflowScopeAccess(workflowScope, () =>
-            runWithW5Caller(channel, () => handler(event, ...args)),
+        ? runWithWorkflowScopeAccess(
+            workflowScope,
+            () => runWithW5Caller(channel, () => handler(event, ...args)),
+            options?.onWorkflowScopeAccessDenied,
           )
         : Promise.resolve(
             runWithW5Caller(channel, () => handler(event, ...args)),

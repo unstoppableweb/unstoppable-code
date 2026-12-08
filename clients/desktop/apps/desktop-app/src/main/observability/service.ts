@@ -1,5 +1,11 @@
 import { isErrnoException } from '../lib/type-guards';
-import { assertWorkflowChatScopeAccess } from '../pipeline-editor/workflow-scope-access';
+import {
+  assertRetainedLibraryAuditAccess,
+  assertWorkflowChatScopeAccess,
+  isWorkflowChatScope,
+  selectedWorkflowSelectionRevisionNow,
+  WorkflowChatScopeAccessError,
+} from '../pipeline-editor/workflow-scope-access';
 import { yieldToEventLoop } from '../lib/chat-transcript-field-spool';
 import {
   chatSummaryProjectFromId,
@@ -3656,6 +3662,30 @@ export function sanitizeTurnDispatchSlowDiagnostic(
 /** Bounded history re-reads when a worktree purge races the probe. */
 const HISTORY_PURGE_RETRIES = 3;
 
+/**
+ * A workflow scope's transcript leaves main only for its pinned owner, under
+ * the selection the request was admitted with: a switch away and back during
+ * the read changes the revision even though the owner matches again. Other
+ * projects' transcripts do not depend on the selection.
+ */
+async function assertWorkflowAuditTranscriptAccess(
+  projectId: string,
+  worktreeId: string | undefined,
+  admittedRevision: number | null,
+): Promise<void> {
+  try {
+    await assertWorkflowChatScopeAccess(projectId, worktreeId);
+  } catch (error) {
+    if (!(error instanceof WorkflowChatScopeAccessError)) throw error;
+    await assertRetainedLibraryAuditAccess(projectId, worktreeId);
+  }
+  if (
+    isWorkflowChatScope(projectId, worktreeId) &&
+    selectedWorkflowSelectionRevisionNow() !== admittedRevision
+  )
+    throw new WorkflowChatScopeAccessError();
+}
+
 export class ObservabilityService {
   private readonly listeners = new Set<
     (event: AgentObservabilityUpdateEvent) => void
@@ -5034,6 +5064,7 @@ export class ObservabilityService {
   async loadTranscript(
     request: AgentAuditTranscriptRequest,
   ): Promise<AgentAuditTranscriptResponse> {
+    const admittedRevision = selectedWorkflowSelectionRevisionNow();
     for (const openTranscript of Array.from(this.transcriptStates.values())) {
       if (
         openTranscript.request.id === request.id &&
@@ -5105,9 +5136,10 @@ export class ObservabilityService {
           projectId: retained.projectId,
           worktreeId: retained.worktreeId,
         };
-        await assertWorkflowChatScopeAccess(
+        await assertWorkflowAuditTranscriptAccess(
           retainedScope.projectId,
           retainedScope.worktreeId,
+          admittedRevision,
         );
       }
       if (identity) sealedPath = workflowTranscriptPath(identity);
@@ -5129,9 +5161,10 @@ export class ObservabilityService {
     }
     try {
       if (retainedScope)
-        await assertWorkflowChatScopeAccess(
+        await assertWorkflowAuditTranscriptAccess(
           retainedScope.projectId,
           retainedScope.worktreeId,
+          admittedRevision,
         );
     } catch {
       return { type: 'not_available' };

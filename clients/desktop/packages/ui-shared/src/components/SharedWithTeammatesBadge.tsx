@@ -25,7 +25,7 @@ export interface SharedWithTeammatesBadgeProps {
    * jumps when the pointer arrives or leaves.
    *
    * Opt-in because only the classic sidebar rows put the badge in that slot.
-   * The kanban/card path has a different rail geometry and keeps its badge on
+   * The default-text-scale row path has a different rail geometry and keeps its badge on
    * the subtitle line, where nothing is revealed over it.
    */
   fadeOnRowHover?: boolean;

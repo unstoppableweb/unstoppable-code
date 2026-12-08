@@ -1,3 +1,5 @@
+import { toAppError } from '@canopy/protocol/app-errors';
+import { ErrorBanner } from '@canopy/ui-shared/components';
 import {
   useCallback,
   useEffect,
@@ -7,7 +9,10 @@ import {
   useState,
   type JSX,
 } from 'react';
-import type { ScheduledActivityRun } from '@canopy/desktop-shared/types';
+import {
+  PIPELINE_EDITOR_PROJECT_ID,
+  type ScheduledActivityRun,
+} from '@canopy/desktop-shared/types';
 import { NewWorkflowMenu } from '@canopy/ui-app/workflows';
 import { OnboardingTipSlot } from '@canopy/ui-app/onboarding-tips';
 import type { OnboardingTipId } from '@canopy/protocol/onboarding-tips';
@@ -18,6 +23,9 @@ import { useExecutionFeedStore } from '@/lib/workflows/execution-feed';
 import { useChatStore } from '@/stores/chatStore';
 import { useGitHubStore } from '@/stores/githubStore';
 import { useNavigationStore } from '@/stores/navigationStore';
+import { useWorkspaceContextStore } from '@/stores/workspaceContextStore';
+import { captureWorkflowOwnerSelection } from '../pipeline/pipelineAssistantScope';
+import { ArchivedChatsControl } from '../chat/ArchivedChatsControl';
 import { useWorkflowsViewStore } from '@/stores/workflowsViewStore';
 import { useDispatchPipelineModal } from '../activity/useDispatchPipelineModal';
 import {
@@ -38,6 +46,105 @@ import { WorkflowsRunsTab } from './runs/WorkflowsRunsTab';
 import { WorkflowsScheduleTab } from './schedule/WorkflowsScheduleTab';
 import { WorkflowsPageHeader } from './WorkflowsPageHeader';
 import { WorkflowsTabPanel } from './WorkflowsTabPanel';
+
+function WorkflowLibraryArchive(): JSX.Element | null {
+  const revision = useWorkspaceContextStore((store) => store.state.revision);
+  const accountEpoch = useWorkspaceContextStore((store) => store.accountEpoch);
+  const [attempt, setAttempt] = useState(0);
+  const [archive, setArchive] = useState<{
+    scopeId: string | null;
+    error?: string;
+    revision: number;
+    accountEpoch: number;
+  } | null>(null);
+
+  useEffect(() => {
+    const pipelineEditor = window.api?.pipelineEditor;
+    if (!pipelineEditor?.resolveWorkflowChatScope) return;
+    const selection = captureWorkflowOwnerSelection();
+    let mounted = true;
+    const stillCurrent = (): boolean => mounted && selection.isCurrent();
+    void (async (): Promise<void> => {
+      try {
+        const { scopeId, archiveMissing, archiveMigrationFailed } =
+          await pipelineEditor.resolveWorkflowChatScope({
+            locator: { kind: 'legacy_archive' },
+            expectedOwner: selection.ownerKey,
+          });
+        if (!stillCurrent()) return;
+        if (archiveMissing) {
+          setArchive(null);
+          return;
+        }
+        const hydrated = await useChatStore
+          .getState()
+          .hydrateChatScopeRevisioned(PIPELINE_EDITOR_PROJECT_ID, scopeId, {
+            speculative: true,
+            stillCurrent,
+          });
+        if (!stillCurrent()) return;
+        setArchive({
+          scopeId: hydrated === 'installed' ? scopeId : null,
+          revision,
+          accountEpoch,
+          ...(archiveMigrationFailed && hydrated === 'installed'
+            ? { error: 'Some workflow assistant chats couldn’t be archived.' }
+            : {}),
+        });
+      } catch (error) {
+        const unavailable = toAppError(error)?.kind === 'external';
+        if (stillCurrent()) {
+          setArchive({
+            scopeId: null,
+            revision,
+            accountEpoch,
+            ...(unavailable
+              ? { error: 'The workflow assistant archive is unavailable.' }
+              : {}),
+          });
+        }
+      }
+    })();
+    return (): void => {
+      mounted = false;
+    };
+  }, [revision, accountEpoch, attempt]);
+
+  if (archive?.revision !== revision || archive.accountEpoch !== accountEpoch)
+    return null;
+  if (archive.scopeId === null) {
+    return (
+      <ErrorBanner
+        error={
+          archive.error ?? 'Couldn’t load archived workflow assistant chats.'
+        }
+        errorSource="workflows.library.archive"
+        onRetry={() => {
+          setArchive(null);
+          setAttempt((value) => value + 1);
+        }}
+      />
+    );
+  }
+  return (
+    <>
+      {archive.error && (
+        <ErrorBanner
+          error={archive.error}
+          errorSource="workflows.library.archive"
+          onRetry={() => setAttempt((value) => value + 1)}
+        />
+      )}
+      <ArchivedChatsControl
+        key={archive.scopeId}
+        scope={{
+          projectId: PIPELINE_EDITOR_PROJECT_ID,
+          worktreeId: archive.scopeId,
+        }}
+      />
+    </>
+  );
+}
 
 export interface WorkflowsTabsProps {
   readonly tab: WorkflowsTabId;
@@ -292,7 +399,7 @@ export function WorkflowsTabs({
       newWorkflowButton
     ) : tab === 'workflows-library' ? (
       <>
-        {pipelines.headerAction}
+        <WorkflowLibraryArchive />
         <Tooltip label="Refresh workflows">
           <Button
             variant="secondary"

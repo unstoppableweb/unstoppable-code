@@ -1,8 +1,14 @@
+import { getWorkflowChatRegistry } from '../pipeline-editor/workflow-chat-registry';
+import {
+  serializeWorkspaceContext,
+  type WorkspaceContext,
+} from '@canopy/protocol/workspace-context';
 import type { WebContents } from 'electron';
 import { BRAND } from '@canopy/brand/current';
 import type { InterfaceToolOutcome } from '@canopy/core-runtime/node/client';
 import {
   IPC_CHANNELS,
+  type AcknowledgeWorkflowDraftReconciliationResult,
   type PipelineEditorRendererToolRequest,
   type PipelineEditorRendererToolResponse,
   type PipelineEditorSaveSnapshot,
@@ -13,6 +19,7 @@ import { parsePipelineText } from '@canopy/execution-engine/pipelines/parse-pipe
 import { validateId } from '../lib/validation';
 import { registerIpcHandler } from './register';
 import { resolveWorkflowChatScopeForRenderer } from '../pipeline-editor/workflow-scope-resolution';
+import { acknowledgeWorkflowDraftReconciliationForRenderer } from '../pipeline-editor/workflow-draft-reconciliation';
 
 /*
  * The Pipeline Editor's renderer tools reach the main window only through its
@@ -87,9 +94,11 @@ function isValidId(value: unknown): value is string {
 
 function parseTarget(value: unknown): PipelineEditorSaveTarget | null {
   if (!isRecord(value)) return null;
-  const { persistedId, source, revision, sharedRemoteId } = value;
+  const { persistedId, draftKey, source, revision, sharedRemoteId } = value;
   if (
     (persistedId !== undefined && typeof persistedId !== 'string') ||
+    (draftKey !== undefined &&
+      (!isValidId(draftKey) || draftKey.length > 128)) ||
     (revision !== undefined &&
       (!Number.isSafeInteger(revision) ||
         typeof revision !== 'number' ||
@@ -103,6 +112,7 @@ function parseTarget(value: unknown): PipelineEditorSaveTarget | null {
     return null;
   const target: PipelineEditorSaveTarget = {};
   if (persistedId !== undefined) target.persistedId = persistedId;
+  if (draftKey !== undefined) target.draftKey = draftKey;
   if (source !== undefined) {
     if (!isPipelineSource(source)) return null;
     target.source = source;
@@ -201,6 +211,29 @@ export function pipelineEditorOutcomeToResponse(
   }
 }
 
+const libraryArchiveCopies = new Map<string, Promise<void>>();
+
+async function migrateLibraryArchive(owner: WorkspaceContext): Promise<void> {
+  const ownerKey = serializeWorkspaceContext(owner);
+  const previous = libraryArchiveCopies.get(ownerKey);
+  if (previous) return previous;
+  const copy = (async (): Promise<void> => {
+    const registry = getWorkflowChatRegistry();
+    const source = await registry.getActiveLibraryScope(owner);
+    if (!source) return;
+    const { getChatStateService } =
+      await import('../services/chat-state-service');
+    await getChatStateService().copyWorkflowLibraryArchive(source.scopeId);
+    await registry.retireWorkflowChatScope(source.scopeId);
+  })();
+  libraryArchiveCopies.set(ownerKey, copy);
+  try {
+    await copy;
+  } finally {
+    libraryArchiveCopies.delete(ownerKey);
+  }
+}
+
 export function registerPipelineEditorHandlers(): void {
   registerIpcHandler<[unknown], void>(
     IPC_CHANNELS.pipelineEditorToolResponse,
@@ -211,6 +244,16 @@ export function registerPipelineEditorHandlers(): void {
   );
   registerIpcHandler<[unknown], ResolveWorkflowChatScopeResult>(
     IPC_CHANNELS.pipelineEditorResolveWorkflowChatScope,
-    (_event, value) => resolveWorkflowChatScopeForRenderer(value),
+    (_event, value) =>
+      resolveWorkflowChatScopeForRenderer(
+        value,
+        undefined,
+        undefined,
+        migrateLibraryArchive,
+      ),
+  );
+  registerIpcHandler<[unknown], AcknowledgeWorkflowDraftReconciliationResult>(
+    IPC_CHANNELS.pipelineEditorAcknowledgeWorkflowDraftReconciliation,
+    (_event, value) => acknowledgeWorkflowDraftReconciliationForRenderer(value),
   );
 }

@@ -1633,9 +1633,7 @@ export function ActivityPanel({
           const { supplementaryContent, ...bodyProps } = scriptsSection;
           return (
             <>
-              {scriptsSection.entries.length > 0 && (
-                <ScriptsSectionBody {...bodyProps} />
-              )}
+              <ScriptsSectionBody {...bodyProps} />
               {supplementaryContent}
             </>
           );

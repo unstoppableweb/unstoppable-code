@@ -326,6 +326,32 @@ export interface ActivityReadFullOutputResponse {
   truncated: boolean;
 }
 
+/**
+ * A task's output by its ids alone, from the file the host's provider
+ * recorded (CAN-8752): the tail, or the complete lines after `fromOffset`.
+ */
+export interface ActivityReadTaskOutputRequest {
+  projectId: string;
+  worktreeId: string;
+  chatId: string;
+  taskId: string;
+  fromOffset?: number;
+}
+
+export type ActivityReadTaskOutputResponse =
+  | {
+      status: 'ok';
+      lines: string[];
+      nextOffset: number;
+      /** The file is shorter than `fromOffset`; `lines` is its tail. */
+      reset: boolean;
+      /** Output was left out before the tail, or waits past `nextOffset`. */
+      truncated: boolean;
+      /** The task ended and this reply reaches the end of its output. */
+      done: boolean;
+    }
+  | { status: 'not_found' };
+
 export interface WorktreeSummaryLoadRequest {
   projectId: string;
   worktreeId: string;
@@ -414,6 +440,10 @@ export interface ActivityPanelApi {
   readFullOutput(
     request: ActivityReadFullOutputRequest,
   ): Promise<ActivityReadFullOutputResponse>;
+  /** A task's output by its ids, from the host's own record (CAN-8752). */
+  readTaskOutput(
+    request: ActivityReadTaskOutputRequest,
+  ): Promise<ActivityReadTaskOutputResponse>;
   listLiveBgTasks(
     request: ActivityLiveBgTasksRequest,
   ): Promise<ActivityLiveBgTasksResponse>;

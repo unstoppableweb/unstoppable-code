@@ -31,6 +31,7 @@ export const CLIENT_LOCAL_PREFERENCE_KEYS = [
   'kanbanChatPanelVisible',
   'pipelineChatPanelVisible',
   'pipelineChatPanelWidthPercent',
+  'workflowEditChatWidthPercent',
   'terminalDrawerCollapsed',
   'terminalDrawerHeight',
 ] as const;

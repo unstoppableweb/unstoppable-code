@@ -45,7 +45,15 @@ import {
   WorkerAgentTurnSteerParamsSchema,
   WorkerAgentTurnSteerResultSchema,
 } from '../worker/agent-turn-control';
-import { WORKER_AGENT_TURN_LAUNCH_LIMITS } from '../worker/agent-turns';
+import {
+  WORKER_AGENT_HARNESSES,
+  WORKER_AGENT_RUN_STREAM_DEFINITIONS,
+  WORKER_AGENT_TURN_LAUNCH_LIMITS,
+  WorkerAgentSubagentEventSchema,
+  WorkerAgentSubagentEventsParamsSchema,
+  WorkerAgentSubagentLaunchSchema,
+  WorkerAgentSubagentRunParamsSchema,
+} from '../worker/agent-turns';
 import {
   CHAT_INPUT_DELIVERY_FAILURES,
   CHAT_INPUT_REFUSALS,
@@ -2337,6 +2345,282 @@ describe('universal Canopy query registry', () => {
     expect(() => composeCanopyQueryRegistries(first, duplicate)).toThrow(
       /duplicate/i,
     );
+  });
+});
+
+describe('worker.agent.subagent.run portable launch and subagent events (CAN-9114)', () => {
+  const launch = {
+    format: 'canopy.agent-subagent-launch.v1',
+    cwdRootId: 'root-1',
+    repoId: null,
+    surface: 'worktree-chat',
+    executionHarness: WORKER_AGENT_HARNESSES[0],
+    delegation: {
+      delegationId: 'delegation-1',
+      runGeneration: 1,
+      launchKey: 'launch-1',
+      depth: 0,
+      parentTurnId: 'message-1',
+      parentDelegationId: null,
+      parentRunGeneration: null,
+      toolCallId: 'call-1',
+    },
+    task: {
+      description: 'Check the failing tests',
+      name: null,
+      executionMode: 'background',
+      contextPolicy: 'task_only',
+      isolation: 'shared_worktree',
+      writePaths: ['src/a.ts', 'docs'],
+      allowNestedDelegation: false,
+    },
+    model: {
+      selectedModelId: 'model-a',
+      runtimeModelId: 'model-a',
+      thinkingLevel: null,
+      fastMode: null,
+    },
+    route: {
+      routeId: 'route-1',
+      runnerRegistrationId: 'registration-1',
+      runtimeKind: 'local',
+      runtimeVersion: '1',
+      adapterVersion: '1',
+      assignmentRevision: 'assignment-1',
+      policyRevision: 'policy-1',
+      capabilitySnapshotHash: 'snapshot-1',
+      capabilityGeneration: 0,
+    },
+    agent: {
+      artifactId: 'artifact-1',
+      formatVersion: 2,
+      manifestHash: 'manifest-1',
+    },
+    approval: { mode: 'auto', policyRevision: 2, admissionId: 'admission-1' },
+    session: { providerSessionId: null },
+    executionContext: null,
+    billing: { routes: [{ kind: 'ai_credits', routeId: 'billing-1' }] },
+    effectivePermission: 'read-only',
+    prompt: { blocks: [{ type: 'text', text: 'Run the tests and report.' }] },
+  };
+  const parses = (value: unknown): boolean =>
+    WorkerAgentSubagentLaunchSchema.safeParse(value).success;
+  const without = (record: object, key: string): Record<string, unknown> =>
+    Object.fromEntries(
+      Object.entries(record).filter(([member]) => member !== key),
+    );
+  const params = {
+    subagentRunId: 'subagent-run-1',
+    delegationId: 'delegation-1',
+    runGeneration: 1,
+    harnessId: 'local-harness',
+    scope: { workspaceId: 'w', worktreeId: 't', chatId: 'c' },
+  };
+
+  it('parses a full launch, unset members as null, and params with or without it', () => {
+    expect(parses(launch)).toBe(true);
+    expect(WorkerAgentSubagentRunParamsSchema.safeParse(params).success).toBe(
+      true,
+    );
+    expect(
+      WorkerAgentSubagentRunParamsSchema.safeParse({
+        ...params,
+        materializationId: null,
+        launch,
+      }).success,
+    ).toBe(true);
+    expect(
+      parses({ ...launch, model: without(launch.model, 'fastMode') }),
+    ).toBe(false);
+  });
+
+  it("names the run's own delegation id and generation, which start at 1", () => {
+    const runParams = (value: object): boolean =>
+      WorkerAgentSubagentRunParamsSchema.safeParse(value).success;
+    expect(
+      runParams({
+        ...params,
+        launch: {
+          ...launch,
+          delegation: { ...launch.delegation, delegationId: 'delegation-2' },
+        },
+      }),
+    ).toBe(false);
+    expect(
+      runParams({
+        ...params,
+        launch: {
+          ...launch,
+          delegation: { ...launch.delegation, runGeneration: 2 },
+        },
+      }),
+    ).toBe(false);
+    expect(runParams({ ...params, runGeneration: 0 })).toBe(false);
+  });
+
+  it('refuses write paths that start at home or carry a control character', () => {
+    for (const writePath of ['~/notes', '~', 'a\u0001b', 'a\tb', 'a\u007fb']) {
+      expect(
+        parses({
+          ...launch,
+          task: { ...launch.task, writePaths: [writePath] },
+        }),
+      ).toBe(false);
+    }
+  });
+
+  it('is data only: it survives structuredClone, and a function-valued member fails', () => {
+    expect(parses(structuredClone(launch))).toBe(true);
+    expect(
+      parses({
+        ...launch,
+        approval: { ...launch.approval, admissionId: () => 'admission-1' },
+      }),
+    ).toBe(false);
+  });
+
+  it('refuses host paths, keys, locators and inline approval rules', () => {
+    expect(parses({ ...launch, cwd: '/Users/someone/repo' })).toBe(false);
+    for (const writePath of [
+      '/etc/passwd',
+      'C:/x',
+      'a/../../b',
+      'a\\b',
+      '..',
+    ]) {
+      expect(
+        parses({
+          ...launch,
+          task: { ...launch.task, writePaths: [writePath] },
+        }),
+      ).toBe(false);
+    }
+    expect(
+      parses({ ...launch, agent: { ...launch.agent, artifactId: '/a/b' } }),
+    ).toBe(false);
+    expect(
+      parses({ ...launch, agent: { ...launch.agent, path: '/a/b' } }),
+    ).toBe(false);
+    expect(parses({ ...launch, agent: null })).toBe(true);
+    expect(
+      parses({
+        ...launch,
+        route: { ...launch.route, authAccountKey: 'account-key' },
+      }),
+    ).toBe(false);
+    expect(
+      parses({
+        ...launch,
+        billing: { routes: [{ kind: 'ai_credits', routeId: 'b', url: 'x' }] },
+      }),
+    ).toBe(false);
+    expect(
+      parses({ ...launch, approval: { ...launch.approval, rules: [] } }),
+    ).toBe(false);
+    expect(
+      parses({ ...launch, approval: without(launch.approval, 'mode') }),
+    ).toBe(false);
+    expect(parses({ ...launch, effectivePermission: 'write' })).toBe(false);
+  });
+
+  it('crosses capabilities only as materializationId, never beside the Agent', () => {
+    const capability = {
+      artifactId: 'artifact-2',
+      formatVersion: 3,
+      manifestHash: 'manifest-2',
+    };
+    expect(parses({ ...launch, capabilityOverlay: capability })).toBe(false);
+    expect(
+      parses({
+        ...launch,
+        agent: { ...launch.agent, capabilities: ['plugin-a'] },
+      }),
+    ).toBe(false);
+    expect(
+      parses({ ...launch, agent: { ...launch.agent, formatVersion: 3 } }),
+    ).toBe(false);
+  });
+
+  it('names a delegated parent exactly when the lineage is nested', () => {
+    expect(
+      parses({ ...launch, delegation: { ...launch.delegation, depth: 1 } }),
+    ).toBe(false);
+    expect(
+      parses({
+        ...launch,
+        delegation: {
+          ...launch.delegation,
+          parentDelegationId: 'parent-1',
+          parentRunGeneration: 2,
+        },
+      }),
+    ).toBe(false);
+    expect(
+      parses({
+        ...launch,
+        delegation: {
+          ...launch.delegation,
+          depth: 1,
+          parentTurnId: null,
+          parentDelegationId: 'parent-1',
+          parentRunGeneration: 2,
+        },
+      }),
+    ).toBe(true);
+    const nested = (depth: number): boolean =>
+      parses({
+        ...launch,
+        delegation: {
+          ...launch.delegation,
+          depth,
+          parentTurnId: null,
+          parentDelegationId: 'parent-1',
+          parentRunGeneration: 2,
+        },
+      });
+    expect(nested(9)).toBe(true);
+    expect(nested(10)).toBe(false);
+  });
+
+  it('streams delegation events with bounded opaque payloads', () => {
+    expect(Object.keys(WORKER_AGENT_RUN_STREAM_DEFINITIONS).sort()).toEqual([
+      'worker.agent.subagent.events',
+      'worker.agent.turn.events',
+    ]);
+    expect(
+      WorkerAgentSubagentEventsParamsSchema.safeParse({
+        subagentRunId: 'subagent-run-1',
+        cursor: null,
+      }).success,
+    ).toBe(true);
+    expect(
+      WorkerAgentSubagentEventsParamsSchema.safeParse({
+        subagentRunId: 'subagent-run-1',
+        turnRunId: 'turn-run-1',
+      }).success,
+    ).toBe(false);
+    const event = {
+      subagentRunId: 'subagent-run-1',
+      sequence: 0,
+      kind: 'delegation',
+      format: 'canopy.delegation-event.v1',
+      payload: { event: { type: 'started' } },
+    };
+    expect(WorkerAgentSubagentEventSchema.safeParse(event).success).toBe(true);
+    expect(
+      WorkerAgentSubagentEventSchema.safeParse({
+        ...event,
+        payload: { text: 'x'.repeat(1_048_577) },
+      }).success,
+    ).toBe(false);
+    expect(
+      WorkerAgentSubagentEventSchema.safeParse({
+        subagentRunId: 'subagent-run-1',
+        sequence: 1,
+        kind: 'terminal',
+        outcome: 'completed',
+      }).success,
+    ).toBe(true);
   });
 });
 

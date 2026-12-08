@@ -25,18 +25,12 @@ export type GitRefEvidence =
  * where the source is now, but the unreadable descriptor could not name its
  * refs or say whether it recorded another repository.
  */
-export type GitCleanupOutcome =
-  | 'cleaned'
-  | 'refs-unlisted'
-  | 'skipped'
-  | 'failed';
+import {
+  GIT_CLEANUP_OUTCOMES,
+  type GitCleanupOutcome,
+} from '@canopy/core-runtime/node/w5/worktree-discard-journal';
 
-export const GIT_CLEANUP_OUTCOMES: readonly GitCleanupOutcome[] = [
-  'cleaned',
-  'refs-unlisted',
-  'skipped',
-  'failed',
-];
+export { GIT_CLEANUP_OUTCOMES, type GitCleanupOutcome };
 
 export type GitResidue = WorktreeDiscardDescription['mayRemain'][number];
 

@@ -1,6 +1,7 @@
 import { create } from 'zustand';
 import type { PairedComputerState } from '@canopy/desktop-shared/types';
 import { pairedComputerAddress } from '@/stores/remoteControlStore';
+import { registerPairedTeardown } from '@/lib/paired-teardown';
 
 export interface PairedComputerConnectionEntry {
   readonly state: PairedComputerState;
@@ -19,6 +20,13 @@ export interface PairedComputerConnectionStoreState {
 }
 
 const lastEpochByDevice = new Map<string, number>();
+/**
+ * Each device's capabilities as it last announced them while connected
+ * (CAN-7779): an offline computer keeps them, so its terminal tabs stay
+ * until it returns. Only teardown (sign-out, another account, unpairing)
+ * clears them.
+ */
+const lastAnnouncedByDevice = new Map<string, readonly string[]>();
 
 function nextConnectionEpoch(deviceId: string): number {
   const next = (lastEpochByDevice.get(deviceId) ?? 0) + 1;
@@ -35,6 +43,8 @@ export function publishPairedComputerConnectionState(
   deviceId: string,
   state: PairedComputerState,
 ): void {
+  if (state.status === 'connected')
+    lastAnnouncedByDevice.set(deviceId, state.capabilities);
   usePairedComputerConnectionStore.setState((current) => {
     const previous = current.byDevice[deviceId];
     const everConnected =
@@ -142,3 +152,21 @@ export function pairedComputerHasCapability(
   if (entry === undefined || entry.state.status !== 'connected') return false;
   return entry.state.capabilities.includes(capability);
 }
+
+/** Whether the computer behind `projectId` last announced `capability`. */
+export function pairedComputerLastAnnounced(
+  projectId: string,
+  capability: string,
+): boolean {
+  const deviceId = pairedComputerAddress(projectId)?.deviceId;
+  return (
+    deviceId !== undefined &&
+    lastAnnouncedByDevice.get(deviceId)?.includes(capability) === true
+  );
+}
+
+registerPairedTeardown('last-announced paired capabilities', (drops) => {
+  for (const deviceId of [...lastAnnouncedByDevice.keys()])
+    if (drops(`computer-${deviceId}:announced`))
+      lastAnnouncedByDevice.delete(deviceId);
+});

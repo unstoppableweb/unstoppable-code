@@ -1,4 +1,4 @@
-import { access, lstat, readdir, stat, unlink } from 'node:fs/promises';
+import { access, stat, unlink } from 'node:fs/promises';
 import { basename, isAbsolute, join } from 'node:path';
 import type { LocalMemoryScopeRequest } from '@canopy/desktop-shared/types';
 import {
@@ -15,26 +15,29 @@ import {
   type ImportStateStagedEntry,
 } from '@canopy/memory-store/import/ledger';
 import { listPendingInboxNotes, listPendingSources } from './pending-sources';
-import {
-  listTopicFilenames,
-  type LocalMemoryState,
-  type LocalMemoryWriteGuard,
-} from './snapshots';
+import type { LocalMemoryWriteGuard } from './snapshots';
 import {
   assertMemoryPathContained,
   assertMemoryScopeLockHeld,
   ensureOwnerOnlyMemoryDir,
-  isMemoryMarkdownFileName,
   moveWithoutReplacing,
   readMemoryText,
   assertMemoryAccessContained,
 } from '@canopy/memory-store/memory-files';
+import {
+  ARCHIVE_DIRNAME,
+  isNodeError,
+  listMarkdownFiles,
+} from '@canopy/memory-store/memory-replacement-files';
+import {
+  listTopicFilenames,
+  type LocalMemoryState,
+} from '@canopy/memory-store/memory-snapshots';
 import { memoryNoteId } from '@canopy/memory-store/note-identity';
 
 /** Upper bound on consolidation runs one rebuild performs. */
 export const MAX_REBUILD_CONSOLIDATION_RUNS = 100;
 
-const ARCHIVE_DIRNAME = '.consolidated';
 const PRUNED_TOPIC_ARCHIVE_PREFIX = 'topic-';
 
 // Why a rebuild refused before changing anything. Each is a fragment shown
@@ -67,15 +70,6 @@ export interface RestoredConsolidatedSources {
   imports: number;
 }
 
-function isNodeError(error: unknown, code: string): boolean {
-  return (
-    typeof error === 'object' &&
-    error !== null &&
-    'code' in error &&
-    error.code === code
-  );
-}
-
 async function exists(filePath: string): Promise<boolean> {
   try {
     await access(filePath);
@@ -84,73 +78,6 @@ async function exists(filePath: string): Promise<boolean> {
     if (isNodeError(error, 'ENOENT')) return false;
     throw error;
   }
-}
-
-async function listMarkdownFiles(
-  scopeDir: string,
-  directory: string,
-): Promise<string[]> {
-  await assertMemoryAccessContained(scopeDir, directory);
-  try {
-    const entries = await readdir(directory, { withFileTypes: true });
-    return entries
-      .filter((entry) => entry.isFile() && isMemoryMarkdownFileName(entry.name))
-      .map((entry) => entry.name)
-      .sort();
-  } catch (error) {
-    if (isNodeError(error, 'ENOENT')) return [];
-    throw error;
-  }
-}
-
-/** A file a restore or rebuild replaces, deletes or moves, as a revision sees it. */
-export interface MemoryReplacementFile {
-  fileKey: string;
-  modifiedAt: string;
-  sizeBytes: number;
-}
-
-/**
- * Every file a restore or rebuild of the scope replaces, deletes or moves:
- * the index, each topic a snapshot keeps and the inbox and import notes,
- * pending or consolidated. By name and file status only, with no lock and no
- * backfill, so a caller holding the scope's write lock can read it (CAN-6005).
- */
-export async function listMemoryReplacementFiles(
-  scopeDir: string,
-): Promise<MemoryReplacementFile[]> {
-  const fileKeys = [
-    'MEMORY.md',
-    ...(await listTopicFilenames(scopeDir)).map((name) => `topics/${name}`),
-  ];
-  for (const folder of [
-    'inbox',
-    `inbox/${ARCHIVE_DIRNAME}`,
-    'imported',
-    `imported/${ARCHIVE_DIRNAME}`,
-  ])
-    for (const name of await listMarkdownFiles(
-      scopeDir,
-      join(scopeDir, folder),
-    ))
-      fileKeys.push(`${folder}/${name}`);
-  const files: MemoryReplacementFile[] = [];
-  for (const fileKey of fileKeys.sort()) {
-    try {
-      const path = join(scopeDir, fileKey);
-      await assertMemoryAccessContained(scopeDir, path);
-      const entry = await lstat(path);
-      if (entry.isFile())
-        files.push({
-          fileKey,
-          modifiedAt: entry.mtime.toISOString(),
-          sizeBytes: entry.size,
-        });
-    } catch (error) {
-      if (!isNodeError(error, 'ENOENT')) throw error;
-    }
-  }
-  return files;
 }
 
 function markdownStem(filename: string): string {

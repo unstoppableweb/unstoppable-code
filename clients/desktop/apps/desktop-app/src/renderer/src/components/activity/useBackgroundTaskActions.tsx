@@ -9,9 +9,14 @@ import type {
 import type { BackgroundProcess } from '@canopy/desktop-shared/types';
 import { useWorkflowRun } from '@/hooks/useWorkflowRun';
 import { reportNativeTaskStopFailure } from '../chat/native-task-stop';
-import { WorkflowRunView } from './WorkflowRunView';
+import { PairedWorkflowRunView, WorkflowRunView } from './WorkflowRunView';
+import { usePairedWorkflowRunReads } from './usePairedActivityReads';
+import { pairedWorkflowRunSource } from '@/stores/chat/paired-computer/workflow-run-seam';
+import { CHAT_MARKDOWN_OPTIONS } from '../chat/ChatBlockRenderer';
 import { isTerminalStatus } from './utils';
 import { subscribeWorkflowRunProgress } from './workflow-progress';
+import { collectWorkflowLaunches } from '../subagents/workflow-run-launches';
+import { useChatStore } from '@/stores/chatStore';
 
 function backgroundProcessDetail(
   process: BackgroundProcess,
@@ -22,10 +27,11 @@ function backgroundProcessDetail(
     toolName: process.toolName,
     command: process.command,
     prompt: process.prompt,
+    // A `wf_` id, which a paired task's run is read by on its computer.
+    runId: process.runId,
     ...(paired
       ? {}
       : {
-          runId: process.runId,
           outputLocationLabel: process.outputFile,
           outputSource: process.outputFile,
           outputGeneration: process.outputTaskId,
@@ -55,6 +61,24 @@ function DesktopWorkflowRunBody({
   );
 }
 
+/**
+ * A paired row's run id from its chat's launch receipts: by its tool-use id,
+ * else by its provider task id, which names a row read from that computer's
+ * live tasks without a tool-use id.
+ */
+function launchRunId(
+  launches: ReturnType<typeof collectWorkflowLaunches>,
+  process: BackgroundProcess,
+): string | undefined {
+  const byToolUse = launches.find(
+    (launch) => launch.toolUseId === process.toolUseId,
+  );
+  if (byToolUse?.runId) return byToolUse.runId;
+  return process.taskId
+    ? launches.find((launch) => launch.taskId === process.taskId)?.runId
+    : undefined;
+}
+
 export function useBackgroundTaskActions({
   projectId,
   worktreeId,
@@ -67,11 +91,34 @@ export function useBackgroundTaskActions({
   /** Receives the provider task id of the process whose modal opened, or null. */
   readonly onSelectedTaskIdChange?: (taskId: string | null) => void;
 }): BackgroundTaskHostActions {
+  // A paired task's workflow runs are read on its computer, by its chat's
+  // ids, where that computer serves them (CAN-9219).
+  const pairedRunsServed = usePairedWorkflowRunReads(projectId) === 'served';
+  // A paired row read from its computer's live tasks before its chat's
+  // transcript loaded has no run id yet; its chat's launch receipt names it
+  // once that arrives.
+  const pairedTabs = useChatStore((state) =>
+    isPairedComputerId(projectId)
+      ? state.worktreeChats[`${projectId}/${worktreeId}`]?.tabs
+      : undefined,
+  );
   return useMemo((): BackgroundTaskHostActions => {
     const paired =
       isPairedComputerId(projectId) || isPairedComputerId(worktreeId);
-    const findProcess = (task: BackgroundTask): BackgroundProcess | undefined =>
-      processes.find((process) => process.id === task.id);
+    const findProcess = (
+      task: BackgroundTask,
+    ): BackgroundProcess | undefined => {
+      const process = processes.find((row) => row.id === task.id);
+      if (!process || process.runId || !pairedTabs) return process;
+      const tab = pairedTabs.find(
+        (candidate) => candidate.id === process.chatId,
+      );
+      const runId =
+        tab && tab.kind !== 'file'
+          ? launchRunId(collectWorkflowLaunches(tab.messages), process)
+          : undefined;
+      return runId ? { ...process, runId } : process;
+    };
     const baseActions: BackgroundTaskHostActions = {
       onSelectedTaskChange: onSelectedTaskIdChange
         ? (task): void =>
@@ -85,7 +132,34 @@ export function useBackgroundTaskActions({
       },
     };
     if (paired) {
-      return baseActions;
+      if (!pairedRunsServed) return baseActions;
+      return {
+        ...baseActions,
+        renderWorkflowRun: (task): ReactNode => {
+          const process = findProcess(task);
+          return process?.runId ? (
+            <PairedWorkflowRunView
+              projectId={projectId}
+              worktreeId={worktreeId}
+              chatId={process.chatId}
+              runId={process.runId}
+              processStatusTerminal={isTerminalStatus(process.status)}
+              markdownOptions={CHAT_MARKDOWN_OPTIONS}
+            />
+          ) : null;
+        },
+        subscribeWorkflowProgress: (task, onProgress): (() => void) => {
+          const process = findProcess(task);
+          const runId = process?.runId;
+          const read = pairedWorkflowRunSource();
+          if (!process || !runId || !read) return (): void => {};
+          const chat = { projectId, worktreeId, chatId: process.chatId };
+          return subscribeWorkflowRunProgress(
+            () => read(chat, runId),
+            onProgress,
+          );
+        },
+      };
     }
     return {
       ...baseActions,
@@ -104,8 +178,33 @@ export function useBackgroundTaskActions({
       },
       onStopError: (error): void =>
         reportNativeTaskStopFailure({ projectId, worktreeId }, error),
-      readFullOutput: (outputSource) =>
-        window.api.activity.readFullOutput({ outputFile: outputSource }),
+      readFullOutput: async (outputSource) => {
+        try {
+          return await window.api.activity.readFullOutput({
+            outputFile: outputSource,
+          });
+        } catch (error) {
+          // The separate Remote Control window reads by task id (CAN-9010).
+          const process = processes.find(
+            (row) => row.outputFile === outputSource,
+          );
+          // The record is keyed by the provider's task id; a launch
+          // receipt's own id is the fallback.
+          const ids = new Set([process?.taskId, process?.outputTaskId]);
+          for (const taskId of ids) {
+            if (!process || !taskId) continue;
+            const read = await window.api.activity.readTaskOutput({
+              projectId,
+              worktreeId,
+              chatId: process.chatId,
+              taskId,
+            });
+            if (read.status === 'ok')
+              return { lines: read.lines, truncated: read.truncated };
+          }
+          throw error;
+        }
+      },
       subscribeOutput: (streamKey, onLines) =>
         window.api.activity.onBgProcessOutput((event) => {
           if (event.taskId !== streamKey) return;
@@ -117,14 +216,23 @@ export function useBackgroundTaskActions({
       },
       subscribeWorkflowProgress: (task, onProgress): (() => void) => {
         const process = findProcess(task);
-        return process?.transcriptDir && process.runId
+        const transcriptDir = process?.transcriptDir;
+        const runId = process?.runId;
+        return transcriptDir && runId
           ? subscribeWorkflowRunProgress(
-              process.transcriptDir,
-              process.runId,
+              () =>
+                window.api.activity.readWorkflowRun({ transcriptDir, runId }),
               onProgress,
             )
           : (): void => {};
       },
     };
-  }, [onSelectedTaskIdChange, processes, projectId, worktreeId]);
+  }, [
+    onSelectedTaskIdChange,
+    pairedRunsServed,
+    pairedTabs,
+    processes,
+    projectId,
+    worktreeId,
+  ]);
 }

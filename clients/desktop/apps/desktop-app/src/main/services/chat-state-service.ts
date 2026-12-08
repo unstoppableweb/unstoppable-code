@@ -1,9 +1,23 @@
+import { basename, isAbsolute, resolve } from 'node:path';
+import {
+  WorkflowSettingsPublicationConflictError,
+  workflowSettingsPublishGuard,
+} from '../pipeline-editor/workflow-settings-commit';
 import { setChatScopeSealedStorageProvider } from '../lib/chat-scope-file-codec';
 import {
   isLegacyPipelineEditorScope,
+  isReadOnlyWorkflowArchiveScope,
   retiredChatScopeReason,
 } from '../lib/retired-chat-scope-guard';
 import { getWorkflowSealedStorage } from '../pipeline-editor/workflow-sealed-storage';
+import {
+  assertWorkflowChatScopeAccess,
+  isWorkflowChatScope,
+  isWorkflowScopeVisibleNow,
+  selectedWorkflowSelectionRevisionNow,
+  withWorkflowScopeSelectionLock,
+  WorkflowChatScopeAccessError,
+} from '../pipeline-editor/workflow-scope-access';
 import { keepRemoteSeedFields } from '../lib/remote-seed-tab-fields';
 import { clearTruncatedForkUsage } from '../lib/historical-fork-usage';
 import { stripPendingBind } from '../lib/remote-turn-pending-bind';
@@ -22,6 +36,7 @@ import { remoteAnswerTurn } from '../lib/remote-turn-input';
 import { noteCodeReviewNamespaceEffect } from '../lib/code-review-storage-admission';
 import {
   revokeClosedChatSecrets,
+  revokeClosedChatSecretsDurably,
   revokeScopeChatSecrets,
 } from '../agent-secrets/lifecycle';
 import { TrackedPlanImplementationInputSchema } from '@canopy/protocol/remote-control/shell';
@@ -288,6 +303,7 @@ import type {
   PersistedHostQueuedMessage,
   PersistedChatTab,
   PersistedPendingQuestion,
+  PendingSystemInstruction,
   PlanExitRequestEvent,
   TurnDiffTreeRef,
 } from '@canopy/desktop-shared/types';
@@ -318,6 +334,7 @@ import {
   getModelContextWindow,
   getModelDisplayName,
   getProviderForModel,
+  isPipelineEditorTurnTarget,
   isSetAutoArchiveRequestedEventData,
   isTerminalBackedInterfaceMode,
   normalizeAgentModelConfig,
@@ -689,6 +706,14 @@ export interface ChatStateServiceOptions {
   planHasProposalRequest?: (
     request: ChatScopeKey & { planId: string; proposalRequestId: string },
   ) => Promise<boolean>;
+  /** The plan file instruction this computer builds for a remote link. */
+  planFileInstruction?: (
+    request: ChatScopeKey & { planId: string; canWrite: () => boolean },
+  ) => Promise<PendingSystemInstruction | null>;
+  /** A tracked plan's latest saved revision. */
+  planLatestRevision?: (
+    request: ChatScopeKey & { planId: string },
+  ) => Promise<number | undefined>;
   /** Whether a writer outside any chat (import, scan, pipeline) created it. */
   planCreatedOutsideChats?: (
     request: ChatScopeKey & { planId: string },
@@ -771,9 +796,15 @@ export interface ChatHostRuntimeRecovery {
   runtimeByChatId: Record<string, ChatRuntimeState>;
 }
 
+interface WorkflowRestoreStart {
+  ownerSelectionRevision: number | null;
+  storageRevision: number;
+}
+
 /** Trusted host-only execution metadata that must never come from renderer input. */
 export interface TrustedChatCommandExecutionOptions extends ChatCommandExecutionOptions {
   agentSent?: AgentSentInfo;
+  workflowRestoreStart?: WorkflowRestoreStart;
   /**
    * Set only by the entry points where a person answers: the window's
    * question card and a Portal session of the signed-in user. Every other
@@ -4083,6 +4114,12 @@ export class ChatStateService implements ChatStateCommandPort {
   private readonly planCreatedOutsideChats: NonNullable<
     ChatStateServiceOptions['planCreatedOutsideChats']
   >;
+  private readonly planFileInstruction: NonNullable<
+    ChatStateServiceOptions['planFileInstruction']
+  >;
+  private readonly planLatestRevision: NonNullable<
+    ChatStateServiceOptions['planLatestRevision']
+  >;
   private readonly approvePlanReview: (
     request: PlanReviewApprovalRecordRequest,
   ) => Promise<boolean>;
@@ -4105,6 +4142,10 @@ export class ChatStateService implements ChatStateCommandPort {
   private readonly cleanupSession: (
     target: ChatScopeKey & { chatId: string },
   ) => Promise<void>;
+  private readonly workflowCloseTeardowns = new Map<
+    string,
+    Set<Promise<void>>
+  >();
   private readonly beforeProposalWaitClears: (() => Promise<void>) | undefined;
   private readonly schedule: (
     callback: () => void,
@@ -4566,6 +4607,25 @@ export class ChatStateService implements ChatStateCommandPort {
         return (
           plan?.revisions[0]?.proposalRequestId === request.proposalRequestId
         );
+      });
+    this.planFileInstruction =
+      options.planFileInstruction ??
+      (async (request): Promise<PendingSystemInstruction | null> => {
+        const { buildRemotePlanLinkInstruction } =
+          await import('../lib/plan-system-instructions');
+        return buildRemotePlanLinkInstruction(request);
+      });
+    this.planLatestRevision =
+      options.planLatestRevision ??
+      (async (request): Promise<number | undefined> => {
+        const { getTrackedPlan } = await import('../lib/plan-persistence');
+        return (
+          await getTrackedPlan(
+            request.projectId,
+            request.worktreeId,
+            request.planId,
+          )
+        )?.latestRevisionNumber;
       });
     this.planCreatedOutsideChats =
       options.planCreatedOutsideChats ??
@@ -6846,6 +6906,7 @@ export class ChatStateService implements ChatStateCommandPort {
   private async reconcileRuntimeHosts(
     scope: ChatScopeKey,
     state: CanonicalChatState,
+    settleWithoutQueueRecovery = false,
   ): Promise<CanonicalChatState> {
     // Both host registries depend on the installed chat-state port. Resolve
     // them after repository startup to avoid a circular module initializer.
@@ -6873,7 +6934,7 @@ export class ChatStateService implements ChatStateCommandPort {
       string,
       ChatScopeKey & { chatId: string }
     >();
-    for (const tab of state.tabsFile.tabs) {
+    for (const tab of settleWithoutQueueRecovery ? [] : state.tabsFile.tabs) {
       if (tab.kind === 'file') continue;
       const runtime = state.runtimeByChatId[tab.id];
       const durableQueueIds = new Set(runtime?.queuedMessageIds ?? []);
@@ -7238,13 +7299,19 @@ export class ChatStateService implements ChatStateCommandPort {
             );
             const reducerTurnNeedsRestart =
               reducerTurn?.current !== undefined || openTurnPauseOwner;
+            const hasArchiveHandoff =
+              settleWithoutQueueRecovery &&
+              runtime.queuedMessages?.some(
+                (row) => row.admitting === true || row.dispatching === true,
+              ) === true;
             if (
               !unfinished &&
               !terminalActive &&
               !(
                 openTimer && ['idle', 'interrupted'].includes(runtime.status)
               ) &&
-              !reducerTurnNeedsRestart
+              !reducerTurnNeedsRestart &&
+              !hasArchiveHandoff
             )
               continue;
             const liveIds = hostQueueIds.get(chatId) ?? [];
@@ -7252,15 +7319,22 @@ export class ChatStateService implements ChatStateCommandPort {
             // live until its commit settles: keep its id, never add one
             // (CAN-8526).
             const arriving = arrivingIds.get(chatId);
-            const queuedMessageIds = arriving
-              ? [
-                  ...liveIds,
-                  ...runtime.queuedMessageIds.filter(
-                    (id) => arriving.has(id) && !liveIds.includes(id),
-                  ),
-                ]
-              : liveIds;
-            if (runtime.status === 'queued' && queuedMessageIds.length > 0) {
+            const queuedMessageIds = settleWithoutQueueRecovery
+              ? runtime.queuedMessageIds
+              : arriving
+                ? [
+                    ...liveIds,
+                    ...runtime.queuedMessageIds.filter(
+                      (id) => arriving.has(id) && !liveIds.includes(id),
+                    ),
+                  ]
+                : liveIds;
+            if (
+              runtime.status === 'queued' &&
+              queuedMessageIds.length > 0 &&
+              !hasArchiveHandoff &&
+              (!settleWithoutQueueRecovery || runtime.activeTurn === undefined)
+            ) {
               if (
                 JSON.stringify(queuedMessageIds) !==
                 JSON.stringify(runtime.queuedMessageIds)
@@ -7283,6 +7357,8 @@ export class ChatStateService implements ChatStateCommandPort {
               activeChatIds.has(chatId) ||
               (terminal && !['exited', 'error'].includes(terminal.turnState)) ||
               queueService.isTurnActive(target) ||
+              (hasArchiveHandoff &&
+                (liveIds.length > 0 || (arriving?.size ?? 0) > 0)) ||
               this.dispatchesInFlight.has(chatRuntimeHostKey(scope, chatId))
             ) {
               continue;
@@ -7291,6 +7367,43 @@ export class ChatStateService implements ChatStateCommandPort {
             // first, and reconcile the chat from the committed result later.
             if (this.hasUncommittedTurnState(target, runtime.turn)) {
               deferredChatIds.add(chatId);
+              continue;
+            }
+            const runtimeForSettlement = hasArchiveHandoff
+              ? {
+                  ...runtime,
+                  queuedMessageIds: [
+                    ...new Set([
+                      ...queuedMessageIds,
+                      ...(runtime.queuedMessages ?? [])
+                        .filter(
+                          (row) =>
+                            row.admitting === true || row.dispatching === true,
+                        )
+                        .map((row) => row.id),
+                    ]),
+                  ],
+                  queuedMessages: runtime.queuedMessages?.map((row) => {
+                    const held = { ...row };
+                    delete held.admitting;
+                    delete held.dispatching;
+                    return held;
+                  }),
+                }
+              : runtime;
+            if (
+              hasArchiveHandoff &&
+              (!unfinished || runtime.status === 'queued') &&
+              !runtime.activeTurn &&
+              !terminalActive &&
+              !openTimer &&
+              !reducerTurnNeedsRestart
+            ) {
+              mutations.push({
+                type: 'runtime.patched',
+                chatId,
+                runtime: runtimeForSettlement,
+              });
               continue;
             }
             this.reconcileTurnCommitFailures.delete(
@@ -7308,9 +7421,11 @@ export class ChatStateService implements ChatStateCommandPort {
             const settlement = await buildPersistedTurnSettlement(
               chatId,
               tab.messages,
-              runtime,
+              runtimeForSettlement,
               now,
-              queuedMessageIds,
+              hasArchiveHandoff
+                ? runtimeForSettlement.queuedMessageIds
+                : queuedMessageIds,
               tab,
               {
                 pendingQuestion: (current.tabsFile.pendingQuestions ?? []).some(
@@ -7512,7 +7627,11 @@ export class ChatStateService implements ChatStateCommandPort {
     );
     if (
       retiredReason !== null &&
-      isRetiredScopeRefusedCommand(requested.command, requested)
+      (isReadOnlyWorkflowArchiveScope(
+        requested.projectId,
+        requested.worktreeId,
+      ) ||
+        isRetiredScopeRefusedCommand(requested.command, requested))
     ) {
       // Canonical command hosts (the chat-command IPC, the portal) reach this
       // service directly: refuse a retired scope's command (a legacy plan
@@ -7528,6 +7647,11 @@ export class ChatStateService implements ChatStateCommandPort {
     // replaces the last one with a new chat there.
     const envelope =
       retiredReason !== null ? withoutReplacementTab(requested) : requested;
+    const workflowRestoreStart =
+      envelope.command.type === 'chat.restore_archive'
+        ? (options.workflowRestoreStart ??
+          (await this.captureWorkflowRestoreStart(envelope)))
+        : undefined;
     if (
       envelope.command.type === 'chat.patch_tab_settings' &&
       Object.prototype.hasOwnProperty.call(envelope.command.patch, 'role')
@@ -7556,7 +7680,10 @@ export class ChatStateService implements ChatStateCommandPort {
         this.commandWithinScopeActivity(envelope, options),
       );
     }
-    return this.commandWithinScopeActivity(envelope, options);
+    return this.commandWithinScopeActivity(
+      envelope,
+      workflowRestoreStart ? { ...options, workflowRestoreStart } : options,
+    );
   }
 
   /**
@@ -7657,19 +7784,27 @@ export class ChatStateService implements ChatStateCommandPort {
     const claimed = this.commandsInFlight.get(claimKey);
     if (claimed) {
       const result = await claimed;
-      if (
-        options.portalSend &&
-        (result.outcome === 'applied' || result.outcome === 'already_applied')
-      ) {
+      const applied =
+        result.outcome === 'applied' || result.outcome === 'already_applied';
+      if (options.portalSend && applied) {
         return this.executeCommandWithDiagnostics(envelope, options);
       }
-      if (options.onAgentSendAccepted) {
+      const reconcileClose =
+        applied && isWorkflowChatScope(envelope.projectId, envelope.worktreeId);
+      if (options.onAgentSendAccepted || reconcileClose) {
+        const scope = {
+          projectId: envelope.projectId,
+          worktreeId: envelope.worktreeId,
+        };
         const receipt = await this.repository.getReceipt(
-          envelope,
+          scope,
           envelope.commandId,
         );
+        if (reconcileClose) {
+          await this.reconcileWorkflowCloseSecrets(scope, receipt);
+        }
         if (receipt?.agentSendAcceptance)
-          options.onAgentSendAccepted(receipt.agentSendAcceptance);
+          options.onAgentSendAccepted?.(receipt.agentSendAcceptance);
       }
       return result.outcome === 'applied'
         ? { ...result, outcome: 'already_applied' }
@@ -7901,6 +8036,7 @@ export class ChatStateService implements ChatStateCommandPort {
       }
     }
     if (receipt && receipt.retryAttempt === undefined) {
+      await this.reconcileWorkflowCloseSecrets(scope, receipt);
       if (receipt.agentSendAcceptance)
         options.onAgentSendAccepted?.(receipt.agentSendAcceptance);
       return commandResult(envelope, receipt.revision, 'already_applied', {
@@ -8040,30 +8176,42 @@ export class ChatStateService implements ChatStateCommandPort {
       case 'chat.dismiss_question':
         return this.answerQuestion(scope, envelope, true, options);
       case 'chat.close_tab':
-        return this.closeTab(
-          scope,
-          envelope,
-          envelope.command.tabId,
-          envelope.command.mode,
-          options.canCommitCreate,
-          options.remoteController === true,
+      case 'chat.archive_tab': {
+        const command = envelope.command;
+        return this.trackWorkflowCloseTeardown(scope, [command.tabId], () =>
+          command.type === 'chat.close_tab'
+            ? this.closeTab(
+                scope,
+                envelope,
+                command.tabId,
+                command.mode,
+                options.canCommitCreate,
+                options.remoteController === true,
+              )
+            : this.closeTab(scope, envelope, command.tabId, 'archive'),
         );
-      case 'chat.close_tabs':
-        return this.closeTabs(
+      }
+      case 'chat.close_tabs': {
+        const command = envelope.command;
+        return this.trackWorkflowCloseTeardown(
+          scope,
+          command.targets.map((target) => target.tabId),
+          () =>
+            this.closeTabs(
+              scope,
+              envelope,
+              command,
+              options.remoteController === true,
+            ),
+        );
+      }
+      case 'chat.restore_archive':
+        return this.restoreArchive(
           scope,
           envelope,
           envelope.command,
-          options.remoteController === true,
+          options.workflowRestoreStart,
         );
-      case 'chat.archive_tab':
-        return this.closeTab(
-          scope,
-          envelope,
-          envelope.command.tabId,
-          'archive',
-        );
-      case 'chat.restore_archive':
-        return this.restoreArchive(scope, envelope, envelope.command);
       case 'chat.mark_archive_read':
         return this.commit(scope, envelope, [
           {
@@ -13358,6 +13506,15 @@ export class ChatStateService implements ChatStateCommandPort {
     return commit.state.archivesFile;
   }
 
+  public async captureWorkflowRestoreStart(
+    scope: ChatScopeKey,
+  ): Promise<WorkflowRestoreStart | undefined> {
+    if (!isWorkflowChatScope(scope.projectId, scope.worktreeId)) return;
+    const ownerSelectionRevision = selectedWorkflowSelectionRevisionNow();
+    const storageRevision = await this.repository.getRevision(scope);
+    return { ownerSelectionRevision, storageRevision };
+  }
+
   public async readCompatibilityArchive(
     scope: ChatScopeKey,
     chatId: string,
@@ -13372,6 +13529,42 @@ export class ChatStateService implements ChatStateCommandPort {
       state.archivesFile.archived.find((entry) => entry.tab.id === chatId) ??
       null
     );
+  }
+
+  public async readWorkflowArchiveAttachment(
+    scope: ChatScopeKey,
+    chatId: string,
+    messageId: string,
+    path: string,
+  ): Promise<{ bytes: Buffer; filename: string } | null> {
+    if (!isReadOnlyWorkflowArchiveScope(scope.projectId, scope.worktreeId))
+      throw new WorkflowChatScopeAccessError();
+    const revision = selectedWorkflowSelectionRevisionNow();
+    await assertWorkflowChatScopeAccess(scope.projectId, scope.worktreeId);
+    const { archivesFile } = await this.repository.getState(scope, {
+      chatIds: [],
+    });
+    if (!archivesFile.archived.some(({ tab }) => tab.id === chatId))
+      return null;
+    const message = await this.repository.readStoredParentMessage(
+      scope,
+      chatId,
+      messageId,
+    );
+    if (message?.role !== 'user' || !message.attachmentPaths?.includes(path))
+      return null;
+    const { getWorkflowAttachmentStore } =
+      await import('../pipeline-editor/workflow-attachments');
+    const store = getWorkflowAttachmentStore();
+    const name = basename(path);
+    if (store.blobPath(scope.worktreeId, name) !== path) return null;
+    const blob = await store.read(scope.worktreeId, name);
+    await assertWorkflowChatScopeAccess(scope.projectId, scope.worktreeId);
+    if (selectedWorkflowSelectionRevisionNow() !== revision)
+      throw new WorkflowChatScopeAccessError();
+    return blob
+      ? { bytes: blob.bytes, filename: blob.metadata.originalFilename }
+      : null;
   }
 
   public async removeCompatibilityArchive(
@@ -13401,7 +13594,208 @@ export class ChatStateService implements ChatStateCommandPort {
     return removed;
   }
 
+  /**
+   * Copies a quiesced Library scope into the legacy archive of its pinned
+   * owner. The cutover caller owns source admission and retirement.
+   */
+  public async copyWorkflowLibraryArchive(
+    sourceScopeId: string,
+  ): Promise<void> {
+    const [
+      { getWorkflowChatRegistry },
+      { getWorkflowAttachmentStore, WorkflowSourceAttachmentUnavailableError },
+    ] = await Promise.all([
+      import('../pipeline-editor/workflow-chat-registry'),
+      import('../pipeline-editor/workflow-attachments'),
+    ]);
+    const registry = getWorkflowChatRegistry();
+    const sourceBinding = await registry.getWorkflowChatScope(sourceScopeId);
+    if (sourceBinding?.locator?.kind !== 'library')
+      throw new WorkflowChatScopeAccessError();
+
+    const source = {
+      projectId: PIPELINE_EDITOR_PROJECT_ID,
+      worktreeId: sourceScopeId,
+    };
+    const snapshot = await this.repository.getState(source, {
+      chatIds: [],
+    });
+    // The old Library cannot accept turns. Settle interrupted providers
+    // without hydrating any of its held inputs into the live queue.
+    const { tabsFile, archivesFile } = await this.reconcileRuntimeHosts(
+      source,
+      snapshot,
+      true,
+    );
+    const readOnlyTab = (tab: PersistedChatTab): PersistedChatTab => {
+      const archived = { ...tab, readOnly: true };
+      delete archived.inputDelivery;
+      return archived;
+    };
+    const archivedAt = new Date().toISOString();
+    const archived: ArchivedChatsFile['archived'] = [
+      ...archivesFile.archived
+        .filter(({ tab }) => tab.kind !== 'file')
+        .map(({ tab, archivedAt, turnCount, unread }) => ({
+          tab: readOnlyTab(tab),
+          archivedAt,
+          turnCount,
+          ...(unread === undefined ? {} : { unread }),
+        })),
+      ...tabsFile.tabs
+        .filter((tab) => tab.kind !== 'file')
+        .map((tab) => ({
+          tab: readOnlyTab(tab),
+          archivedAt,
+          turnCount: countTurns(tab),
+          ...(tab.unread === undefined ? {} : { unread: tab.unread }),
+        })),
+    ];
+    if (archived.length === 0) return;
+
+    const { scopeId: archiveScopeId } =
+      await registry.resolveOrCreateLegacyWorkflowArchiveScope(
+        sourceBinding.owner,
+      );
+    const destination = {
+      projectId: PIPELINE_EDITOR_PROJECT_ID,
+      worktreeId: archiveScopeId,
+    };
+    const attachments = getWorkflowAttachmentStore();
+    const paths = new Map<string, string>();
+    let unavailable: Error | undefined;
+    for (const { tab } of archived) {
+      let before: number | undefined;
+      let revision: number | undefined;
+      do {
+        const page = await this.repository.page(
+          source,
+          tab.id,
+          before,
+          revision,
+        );
+        for (const message of page.messages) {
+          const references = [
+            ...(message.attachmentPaths ?? []),
+            ...(message.attachmentPromptContexts ?? []).map(
+              (context) => context.attachmentPath,
+            ),
+          ];
+          for (const path of references) {
+            if (paths.has(path)) continue;
+            const name = basename(path);
+            if (
+              !isAbsolute(path) ||
+              resolve(attachments.blobPath(sourceScopeId, name)) !==
+                resolve(path)
+            )
+              throw new Error(
+                'A Library chat attachment is outside its original scope.',
+              );
+            try {
+              await attachments.copyToScope(
+                sourceScopeId,
+                archiveScopeId,
+                name,
+              );
+            } catch (error) {
+              if (!(error instanceof WorkflowSourceAttachmentUnavailableError))
+                throw error;
+              unavailable = error;
+            }
+            paths.set(path, attachments.blobPath(archiveScopeId, name));
+          }
+        }
+        before = page.before;
+        revision = page.transcriptRevision;
+      } while (before !== undefined);
+    }
+    const archivePath = (path: string): string => {
+      const destinationPath = paths.get(path);
+      if (destinationPath === undefined)
+        throw new Error(
+          'A Library chat attachment could not be copied into its archive.',
+        );
+      return destinationPath;
+    };
+
+    await this.copyStorageChatsInternal(
+      source,
+      destination,
+      { version: 1, activeTabId: '', tabs: [] },
+      { version: 1, archived },
+      undefined,
+      (message) => ({
+        ...message,
+        ...(message.attachmentPaths
+          ? { attachmentPaths: message.attachmentPaths.map(archivePath) }
+          : {}),
+        ...(message.attachmentPromptContexts
+          ? {
+              attachmentPromptContexts: message.attachmentPromptContexts.map(
+                (context) => ({
+                  ...context,
+                  attachmentPath: archivePath(context.attachmentPath),
+                }),
+              ),
+            }
+          : {}),
+      }),
+    );
+    // The archived transcript points at the destination even while its blob
+    // is unavailable. Keep the source registered so a retry can fill it in.
+    if (unavailable) throw unavailable;
+  }
+
   public async copyStorageChats(
+    ...args: Parameters<ChatStateService['copyStorageChatsInternal']>
+  ): Promise<void> {
+    const [source, destination] = args;
+    if (
+      isReadOnlyWorkflowArchiveScope(
+        destination.projectId,
+        destination.worktreeId,
+      )
+    ) {
+      throw new WorkflowChatScopeAccessError();
+    }
+    const revision = selectedWorkflowSelectionRevisionNow();
+    const assertAccess = async (): Promise<void> => {
+      await assertWorkflowChatScopeAccess(source.projectId, source.worktreeId);
+      await assertWorkflowChatScopeAccess(
+        destination.projectId,
+        destination.worktreeId,
+      );
+    };
+    const beforePublish = args[7];
+    const preparePublish = args[8];
+    const protectedScope =
+      isWorkflowChatScope(source.projectId, source.worktreeId) ||
+      isWorkflowChatScope(destination.projectId, destination.worktreeId);
+    if (protectedScope) {
+      await assertAccess();
+      args[7] = (): void => {
+        beforePublish?.();
+        if (
+          selectedWorkflowSelectionRevisionNow() !== revision ||
+          !isWorkflowScopeVisibleNow(source.projectId, source.worktreeId) ||
+          !isWorkflowScopeVisibleNow(
+            destination.projectId,
+            destination.worktreeId,
+          )
+        ) {
+          throw new WorkflowChatScopeAccessError();
+        }
+      };
+      args[8] = async (): Promise<void> => {
+        await preparePublish?.();
+        await assertAccess();
+      };
+    }
+    await this.copyStorageChatsInternal(...args);
+  }
+
+  private async copyStorageChatsInternal(
     source: ChatScopeKey,
     destination: ChatScopeKey,
     tabsFile: ChatTabsFile,
@@ -13472,6 +13866,9 @@ export class ChatStateService implements ChatStateCommandPort {
     archivesFile: ArchivedChatsFile,
     options: ChatStorageImportOptions = {},
   ): Promise<void> {
+    if (isReadOnlyWorkflowArchiveScope(scope.projectId, scope.worktreeId)) {
+      throw new WorkflowChatScopeAccessError();
+    }
     const current = await this.repository.getState(scope);
     const importedTabIds = [
       ...tabsFile.tabs.map((tab) => tab.id),
@@ -14219,11 +14616,33 @@ export class ChatStateService implements ChatStateCommandPort {
         planId: remotePlanLink,
         proposalRequestId: command.expectedPendingPlanExitRequestId,
       }).catch(() => false));
-    // Another computer's instruction list, taken only with an accepted plan
-    // link (CAN-9346).
+    // Another computer's instruction list is never taken (CAN-9346, CAN-9417).
     const remoteInstructions =
       options.remoteController === true &&
       command.patch.pendingSystemInstructions !== undefined;
+    let hostInstructions: PendingSystemInstruction[] | undefined;
+    // An accepted remote plan link, whose instruction is built after commit.
+    let linkedPlan: string | undefined;
+    // A proposal link names the revision its caller read; the plan file's
+    // flush may have saved a newer one since, which an approval must name
+    // for the plan store to take it (CAN-9417).
+    const linkPlan = command.patch.trackedPlanId;
+    const sentRevision = command.patch.latestRevisionNumber;
+    const savedRevision =
+      typeof linkPlan === 'string' &&
+      typeof sentRevision === 'number' &&
+      command.expectedPendingPlanExitRequestId !== undefined &&
+      command.patch.trackedPlanReviewStatus === 'pending'
+        ? await this.planLatestRevision({ ...scope, planId: linkPlan }).catch(
+            () => undefined,
+          )
+        : undefined;
+    const linkedRevision =
+      savedRevision !== undefined &&
+      typeof sentRevision === 'number' &&
+      savedRevision > sentRevision
+        ? savedRevision
+        : undefined;
     let outcome: ChatCommandResult['outcome'] = 'applied';
     let reason: string | null = null;
     // A remote controller's selections as written, for its queued prompts.
@@ -14370,14 +14789,17 @@ export class ChatStateService implements ChatStateCommandPort {
             return [];
           }
           // A guarded link to this chat's plan, or to the plan its proposal
-          // created, carries that plan's instruction, so its list is taken as
-          // sent; any other change to the list is refused. CAN-9417 builds
-          // that instruction on this computer instead.
+          // created, gets its plan instruction from this computer once it
+          // commits, and keeps the chat's list (CAN-9417). Any other change
+          // to the list is refused.
           const acceptedLink =
             command.expectedPendingPlanExitRequestId !== undefined &&
             remotePlanLink !== undefined &&
             (remotePlanLink === tab.trackedPlanId || remotePlanSaved);
-          if (remoteInstructions && !acceptedLink) {
+          if (acceptedLink) linkedPlan = remotePlanLink;
+          if (remoteInstructions && acceptedLink)
+            hostInstructions = tab.pendingSystemInstructions ?? [];
+          else if (remoteInstructions) {
             const sent = command.patch.pendingSystemInstructions ?? [];
             const current = tab.pendingSystemInstructions ?? [];
             if (
@@ -14429,6 +14851,17 @@ export class ChatStateService implements ChatStateCommandPort {
             outcome = 'conflict';
             return [];
           }
+          // Nor a revision the chat no longer links: the review stays open
+          // for the one it does (CAN-9448).
+          const reviewed = command.expectedTrackedPlanRevision;
+          if (
+            reviewed !== undefined &&
+            (reviewed.planId !== tab.trackedPlanId ||
+              reviewed.revisionNumber !== tab.latestRevisionNumber)
+          ) {
+            outcome = 'conflict';
+            return [];
+          }
           if (
             command.expectedPendingPlanExitRequestId !== undefined &&
             (command.patch.pendingPlanExit === null ||
@@ -14457,12 +14890,18 @@ export class ChatStateService implements ChatStateCommandPort {
             outcome = 'conflict';
             return [];
           }
-          return [
+          const mutations: ChatCoreMutation[] = [
             {
               type: 'tab.metadata_patched',
               tabId: command.tabId,
               patch: {
                 ...command.patch,
+                ...(hostInstructions
+                  ? { pendingSystemInstructions: hostInstructions }
+                  : {}),
+                ...(linkedRevision === undefined
+                  ? {}
+                  : { latestRevisionNumber: linkedRevision }),
                 // A remote controller's selections can't carry this
                 // computer's MCP auth routes, ref owners or pending Try-it
                 // entries, so its patch keeps them. This computer's own
@@ -14489,6 +14928,28 @@ export class ChatStateService implements ChatStateCommandPort {
               },
             },
           ];
+          if (
+            isPipelineEditorTurnTarget(scope.projectId, scope.worktreeId) &&
+            command.patch.pinned !== undefined &&
+            command.patch.pinned !== (tab.pinned === true)
+          ) {
+            const otherTabs = current.tabsFile.tabs.filter(
+              ({ id }) => id !== tab.id,
+            );
+            mutations.push({
+              type: 'tab.order_changed',
+              tabIds: [
+                ...otherTabs
+                  .filter(({ pinned }) => pinned === true)
+                  .map(({ id }) => id),
+                tab.id,
+                ...otherTabs
+                  .filter(({ pinned }) => pinned !== true)
+                  .map(({ id }) => id),
+              ],
+            });
+          }
+          return mutations;
         },
         {
           source: 'renderer-command',
@@ -14498,12 +14959,66 @@ export class ChatStateService implements ChatStateCommandPort {
             outcome: 'applied',
             entityId: command.tabId,
           },
-          ...settingsCommitGuard(options),
+          ...workflowSettingsPublishGuard(
+            envelope,
+            settingsCommitGuard(options),
+          ),
           ...expectedRevisionOption(envelope),
         },
       );
       if (!commit.applied && outcome === 'applied') {
         outcome = 'already_applied';
+      }
+      // Built only once the link is accepted, from the plan as saved (no
+      // flush: an edited plan.md keeps its edits, no revision is saved, and
+      // the link gets no instruction pointing at unsaved edits),
+      // then added while the chat still links that plan and request. Before
+      // the revision wait clears, so an approval can't start the
+      // implementation without it (CAN-8890).
+      if (outcome === 'applied' && linkedPlan !== undefined) {
+        const planId = linkedPlan;
+        // A failed build or a link that changed meanwhile leaves the chat
+        // with no instruction, logged, and is not retried. Building can still
+        // write a missing or stale plan.md, so it stops when the session is no
+        // longer paired, also right before that write (CAN-9406).
+        const canWrite = (): boolean => options.canCommitSettings?.() !== false;
+        const built = canWrite()
+          ? await this.planFileInstruction({
+              ...scope,
+              planId,
+              canWrite,
+            }).catch(() => null)
+          : null;
+        const added =
+          built !== null &&
+          (await this.updateCompatibilityTab(
+            scope,
+            command.tabId,
+            (tab) =>
+              tab.trackedPlanId === planId &&
+              tab.pendingPlanExitRequestId ===
+                command.expectedPendingPlanExitRequestId
+                ? {
+                    ...tab,
+                    pendingSystemInstructions: [
+                      ...(tab.pendingSystemInstructions ?? []).filter(
+                        (entry) => entry.id !== built.id,
+                      ),
+                      built,
+                    ],
+                  }
+                : null,
+            undefined,
+            { metadataOnly: true, ...settingsCommitGuard(options) },
+          ).then(
+            ({ updated }) => updated,
+            () => false,
+          ));
+        if (!added)
+          logMainProcessWarn(
+            '[chat-state] A remote plan link has no plan instruction',
+            { built: built !== null },
+          );
       }
       // Its revision was saved, or its review settled (CAN-8890): clear only
       // that request's wait, never a newer proposal's, and have open Remote
@@ -14543,7 +15058,8 @@ export class ChatStateService implements ChatStateCommandPort {
       return commandResult(
         envelope,
         revision,
-        error instanceof ChatStateRevisionConflictError
+        error instanceof ChatStateRevisionConflictError ||
+          error instanceof WorkflowSettingsPublicationConflictError
           ? 'conflict'
           : 'rejected',
         { reason: error instanceof Error ? error.message : String(error) },
@@ -14611,7 +15127,10 @@ export class ChatStateService implements ChatStateCommandPort {
       tab: PersistedChatTab,
       runtime?: ChatRuntimeState,
     ) => PersistedChatTab,
-    publishGuard: { beforePublish?: () => void } = {},
+    publishGuard: {
+      preparePublish?: () => Promise<void>;
+      beforePublish?: () => void;
+    } = {},
   ): Promise<ChatCommandResult> {
     try {
       const commit = await this.repository.transactWith(
@@ -14661,7 +15180,8 @@ export class ChatStateService implements ChatStateCommandPort {
       return commandResult(
         envelope,
         revision,
-        error instanceof ChatStateRevisionConflictError
+        error instanceof ChatStateRevisionConflictError ||
+          error instanceof WorkflowSettingsPublicationConflictError
           ? 'conflict'
           : 'rejected',
         { reason: error instanceof Error ? error.message : String(error) },
@@ -14964,7 +15484,7 @@ export class ChatStateService implements ChatStateCommandPort {
         }
         return next;
       },
-      modelChangePublishGuard(options),
+      workflowSettingsPublishGuard(envelope, modelChangePublishGuard(options)),
     );
   }
 
@@ -18147,6 +18667,122 @@ export class ChatStateService implements ChatStateCommandPort {
     }
   }
 
+  private async revokeWorkflowChatSecrets(
+    scope: ChatScopeKey,
+    chatIds: readonly string[],
+  ): Promise<void> {
+    const results = await Promise.allSettled(
+      chatIds.map((chatId) =>
+        revokeClosedChatSecretsDurably({ ...scope, chatId }),
+      ),
+    );
+    if (results.some((result) => result.status === 'rejected')) {
+      throw new Error('Could not revoke the closed workflow chat secrets.');
+    }
+  }
+
+  private async reconcileWorkflowCloseSecrets(
+    scope: ChatScopeKey,
+    receipt: PersistedCommandReceipt | undefined,
+  ): Promise<void> {
+    if (
+      !receipt ||
+      receipt.retryAttempt !== undefined ||
+      !(receipt.workflowClosedChatIds || receipt.archivedAt) ||
+      !isWorkflowChatScope(scope.projectId, scope.worktreeId)
+    ) {
+      return;
+    }
+    // Keep the live-tab check and revocation under the same lease as Restore.
+    await this.repository.transactWith(
+      scope,
+      async (current) => {
+        const liveIds = new Set(current.tabsFile.tabs.map((tab) => tab.id));
+        const closedIds =
+          receipt.workflowClosedChatIds ??
+          current.archivesFile.archived
+            .filter((entry) => entry.archivedAt === receipt.archivedAt)
+            .map((entry) => entry.tab.id);
+        await this.revokeWorkflowChatSecrets(
+          scope,
+          closedIds.filter((id) => !liveIds.has(id)),
+        );
+        return [];
+      },
+      { source: 'renderer-command', requireDurableState: true },
+    );
+  }
+
+  private async trackWorkflowCloseTeardown(
+    scope: ChatScopeKey,
+    tabIds: readonly string[],
+    close: () => Promise<ChatCommandResult>,
+  ): Promise<ChatCommandResult> {
+    if (!isPipelineEditorTurnTarget(scope.projectId, scope.worktreeId)) {
+      return close();
+    }
+    // Register before the archive commit can publish. Restore waits outside
+    // the repository lock because session teardown can write chat state.
+    let releaseBarrier = (): void => undefined;
+    const barrier = new Promise<void>((resolve) => {
+      releaseBarrier = resolve;
+    });
+    const keys = new Set(tabIds.map((id) => chatRuntimeHostKey(scope, id)));
+    for (const key of keys) {
+      const pending =
+        this.workflowCloseTeardowns.get(key) ?? new Set<Promise<void>>();
+      pending.add(barrier);
+      this.workflowCloseTeardowns.set(key, pending);
+    }
+    try {
+      return await close();
+    } finally {
+      for (const key of keys) {
+        const pending = this.workflowCloseTeardowns.get(key);
+        pending?.delete(barrier);
+        if (pending?.size === 0) this.workflowCloseTeardowns.delete(key);
+      }
+      releaseBarrier();
+    }
+  }
+
+  private async cleanupClosedChatSession(
+    target: ChatScopeKey & { chatId: string },
+  ): Promise<void> {
+    const { projectId, worktreeId, chatId } = target;
+    try {
+      await this.cleanupSession(target);
+    } catch (error) {
+      const retry = async (): Promise<void> => {
+        try {
+          await this.cleanupSession(target);
+        } catch (retryError: unknown) {
+          logMainProcessWarn(
+            `[chat-state] Provider cleanup retry failed for ${projectId}/${worktreeId}/${chatId}:`,
+            retryError,
+          );
+        }
+      };
+      logMainProcessWarn(
+        `[chat-state] Provider cleanup failed; scheduled retry for ${projectId}/${worktreeId}/${chatId}:`,
+        error,
+      );
+      if (isPipelineEditorTurnTarget(projectId, worktreeId)) {
+        // Keep Restore waiting through the retry as well as the first attempt.
+        await new Promise<void>((resolve) => {
+          this.schedule(() => {
+            void retry().finally(resolve);
+          }, 1_000);
+        });
+      } else {
+        const timer = this.schedule(() => {
+          void retry();
+        }, 1_000);
+        timer.unref?.();
+      }
+    }
+  }
+
   private async closeTab(
     scope: ChatScopeKey,
     envelope: ChatCommandEnvelope,
@@ -18156,6 +18792,7 @@ export class ChatStateService implements ChatStateCommandPort {
     remoteCaller = false,
   ): Promise<ChatCommandResult> {
     const beforePublish = chatCreationPublishCheck(canCommitCreate);
+    const workflow = isWorkflowChatScope(scope.projectId, scope.worktreeId);
     let outcome: ChatCommandResult['outcome'] = 'applied';
     let reason: string | undefined;
     let result: ChatCommandResult;
@@ -18320,6 +18957,7 @@ export class ChatStateService implements ChatStateCommandPort {
               outcome: 'applied',
               entityId: tabId,
               ...(archivedAtIso ? { archivedAt: archivedAtIso } : {}),
+              ...(workflow ? { workflowClosedChatIds: [tabId] } : {}),
             },
             ...expectedRevisionOption(envelope),
           },
@@ -18327,6 +18965,8 @@ export class ChatStateService implements ChatStateCommandPort {
           ...(beforePublish ? { beforePublish } : {}),
         },
       );
+      if (workflow && !commit.applied && outcome === 'applied')
+        outcome = 'already_applied';
       result = commandResult(envelope, commit.revision, outcome, {
         ...(reason ? { reason } : {}),
         ...(outcome === 'applied' ? { entityId: tabId } : {}),
@@ -18350,44 +18990,35 @@ export class ChatStateService implements ChatStateCommandPort {
       }
     }
     if (result.outcome === 'applied') {
-      await this.settleHeldSendsOfChat(scope, tabId);
-      const keepSession =
-        envelope.command.type === 'chat.archive_tab' &&
-        envelope.command.keepSession === true;
-      if (keepSession) {
-        // session-manager owns provider sessions that call back into this
-        // service, so resolve it only after the archive commit is complete.
-        const [
-          { markChatSessionIdle },
-          { releaseArchivedChatSessionWhenIdle },
-        ] = await Promise.all([
-          import('../agents/session-manager'),
-          import('../lib/archived-chat-session-release'),
-        ]);
-        markChatSessionIdle(scope.projectId, scope.worktreeId, tabId);
-        releaseArchivedChatSessionWhenIdle({ ...scope, chatId: tabId }, this);
-      } else {
-        const target = { ...scope, chatId: tabId };
-        try {
-          await this.cleanupSession(target);
-        } catch (error) {
-          const retry = this.schedule(() => {
-            void this.cleanupSession(target).catch((retryError: unknown) => {
-              logMainProcessWarn(
-                `[chat-state] Provider cleanup retry failed for ${scope.projectId}/${scope.worktreeId}/${tabId}:`,
-                retryError,
-              );
-            });
-          }, 1_000);
-          retry.unref?.();
-          logMainProcessWarn(
-            `[chat-state] Provider cleanup failed; scheduled retry for ${scope.projectId}/${scope.worktreeId}/${tabId}:`,
-            error,
-          );
-        }
-      }
+      // The close and revocation intent are durable. Preserve the applied
+      // reply on a vault error so the archive caller still runs bookkeeping.
+      if (workflow) await revokeClosedChatSecrets({ ...scope, chatId: tabId });
+      await this.teardownClosedTab(scope, envelope, tabId);
     }
     return result;
+  }
+
+  private async teardownClosedTab(
+    scope: ChatScopeKey,
+    envelope: ChatCommandEnvelope,
+    tabId: string,
+  ): Promise<void> {
+    await this.settleHeldSendsOfChat(scope, tabId);
+    if (
+      envelope.command.type !== 'chat.archive_tab' ||
+      envelope.command.keepSession !== true
+    ) {
+      await this.cleanupClosedChatSession({ ...scope, chatId: tabId });
+      return;
+    }
+    // session-manager owns provider sessions that call back into this service.
+    const [{ markChatSessionIdle }, { releaseArchivedChatSessionWhenIdle }] =
+      await Promise.all([
+        import('../agents/session-manager'),
+        import('../lib/archived-chat-session-release'),
+      ]);
+    markChatSessionIdle(scope.projectId, scope.worktreeId, tabId);
+    releaseArchivedChatSessionWhenIdle({ ...scope, chatId: tabId }, this);
   }
 
   private async closeTabs(
@@ -18396,6 +19027,7 @@ export class ChatStateService implements ChatStateCommandPort {
     command: Extract<ChatCommand, { type: 'chat.close_tabs' }>,
     remoteCaller = false,
   ): Promise<ChatCommandResult> {
+    const workflow = isWorkflowChatScope(scope.projectId, scope.worktreeId);
     const cleanupIds: string[] = [];
     let outcome: ChatCommandResult['outcome'] = 'applied';
     let reason: string | undefined;
@@ -18580,12 +19212,21 @@ export class ChatStateService implements ChatStateCommandPort {
                 ? { entityId: command.targets[0].tabId }
                 : {}),
               ...(archivedAtIso ? { archivedAt: archivedAtIso } : {}),
+              ...(workflow
+                ? {
+                    workflowClosedChatIds: command.targets.map(
+                      (target) => target.tabId,
+                    ),
+                  }
+                : {}),
             },
             ...expectedRevisionOption(envelope),
           },
           chatIds: command.targets.map((target) => target.tabId),
         },
       );
+      if (workflow && !commit.applied && outcome === 'applied')
+        outcome = 'already_applied';
       result = commandResult(envelope, commit.revision, outcome, {
         ...(reason ? { reason } : {}),
         ...(resultEntityId ? { entityId: resultEntityId } : {}),
@@ -18609,28 +19250,16 @@ export class ChatStateService implements ChatStateCommandPort {
       }
     }
     if (result.outcome === 'applied') {
+      if (workflow) {
+        await Promise.all(
+          cleanupIds.map((chatId) =>
+            revokeClosedChatSecrets({ ...scope, chatId }),
+          ),
+        );
+      }
       for (const chatId of cleanupIds) {
         await this.settleHeldSendsOfChat(scope, chatId);
-        const cleanupTarget = { ...scope, chatId };
-        try {
-          await this.cleanupSession(cleanupTarget);
-        } catch (error) {
-          const retry = this.schedule(() => {
-            void this.cleanupSession(cleanupTarget).catch(
-              (retryError: unknown) => {
-                logMainProcessWarn(
-                  `[chat-state] Provider cleanup retry failed for ${scope.projectId}/${scope.worktreeId}/${chatId}:`,
-                  retryError,
-                );
-              },
-            );
-          }, 1_000);
-          retry.unref?.();
-          logMainProcessWarn(
-            `[chat-state] Provider cleanup failed; scheduled retry for ${scope.projectId}/${scope.worktreeId}/${chatId}:`,
-            error,
-          );
-        }
+        await this.cleanupClosedChatSession({ ...scope, chatId });
       }
     }
     return result;
@@ -18640,15 +19269,67 @@ export class ChatStateService implements ChatStateCommandPort {
     scope: ChatScopeKey,
     envelope: ChatCommandEnvelope,
     command: Extract<ChatCommand, { type: 'chat.restore_archive' }>,
+    start: WorkflowRestoreStart | undefined,
+  ): Promise<ChatCommandResult> {
+    if (!start) {
+      return this.commitArchiveRestore(scope, envelope, command);
+    }
+    const sourceKey = chatRuntimeHostKey(scope, command.archiveEntryId);
+    const targetKey = chatRuntimeHostKey(
+      scope,
+      command.targetTabId ?? command.archiveEntryId,
+    );
+    const pendingTeardowns = (): Promise<void>[] => [
+      ...(this.workflowCloseTeardowns.get(sourceKey) ?? []),
+      ...(targetKey === sourceKey
+        ? []
+        : (this.workflowCloseTeardowns.get(targetKey) ?? [])),
+    ];
+    try {
+      for (;;) {
+        await Promise.all(pendingTeardowns());
+        // The async owner check can wait for the selection queue to drain.
+        await assertWorkflowChatScopeAccess(scope.projectId, scope.worktreeId);
+        const result = await withWorkflowScopeSelectionLock(() => {
+          if (
+            selectedWorkflowSelectionRevisionNow() !==
+              start.ownerSelectionRevision ||
+            !isWorkflowScopeVisibleNow(scope.projectId, scope.worktreeId)
+          ) {
+            throw new WorkflowChatScopeAccessError();
+          }
+          // A close may have entered during the owner check.
+          if (pendingTeardowns().length > 0) return Promise.resolve(null);
+          return this.commitArchiveRestore(
+            scope,
+            envelope,
+            command,
+            start.storageRevision,
+          );
+        });
+        if (result) return result;
+      }
+    } catch (error) {
+      if (!(error instanceof WorkflowChatScopeAccessError)) throw error;
+      return commandResult(envelope, 0, 'rejected', { reason: error.message });
+    }
+  }
+
+  private async commitArchiveRestore(
+    scope: ChatScopeKey,
+    envelope: ChatCommandEnvelope,
+    command: Extract<ChatCommand, { type: 'chat.restore_archive' }>,
+    restoreStartRevision?: number,
   ): Promise<ChatCommandResult> {
     let outcome: ChatCommandResult['outcome'] = 'applied';
     const targetTabId = command.targetTabId ?? command.archiveEntryId;
+    const workflow = isWorkflowChatScope(scope.projectId, scope.worktreeId);
     this.turnHandoff.invalidate({ ...scope, chatId: command.archiveEntryId });
     this.turnHandoff.invalidate({ ...scope, chatId: targetTabId });
     try {
       const commit = await this.repository.transactWith(
         scope,
-        (current) => {
+        async (current, _revision, context) => {
           const entry = current.archivesFile.archived.find(
             (candidate) => candidate.tab.id === command.archiveEntryId,
           );
@@ -18664,6 +19345,16 @@ export class ChatStateService implements ChatStateCommandPort {
             outcome = 'conflict';
             return [];
           }
+          if (workflow) {
+            const chatIds = [targetTabId];
+            if (
+              targetTabId !== entry.tab.id &&
+              !current.tabsFile.tabs.some((tab) => tab.id === entry.tab.id)
+            ) {
+              chatIds.push(entry.tab.id);
+            }
+            await this.revokeWorkflowChatSecrets(scope, chatIds);
+          }
           const {
             autoArchive: _autoArchive,
             autoArchiveTurnId: _autoArchiveTurnId,
@@ -18673,6 +19364,12 @@ export class ChatStateService implements ChatStateCommandPort {
           void _autoArchive;
           void _autoArchiveTurnId;
           void _role;
+          const preserveSelection =
+            restoreStartRevision !== undefined &&
+            context.activeTabRevision > restoreStartRevision &&
+            current.tabsFile.tabs.some(
+              (tab) => tab.id === current.tabsFile.activeTabId,
+            );
           return [
             {
               type: 'archive.removed',
@@ -18695,7 +19392,14 @@ export class ChatStateService implements ChatStateCommandPort {
                 turn: serializeChatTurnState(initialChatTurnState()),
               },
             },
-            { type: 'tab.active_changed', activeTabId: targetTabId },
+            ...(preserveSelection
+              ? []
+              : [
+                  {
+                    type: 'tab.active_changed' as const,
+                    activeTabId: targetTabId,
+                  },
+                ]),
           ];
         },
         {
@@ -18711,6 +19415,7 @@ export class ChatStateService implements ChatStateCommandPort {
           },
           chatIds: [command.archiveEntryId],
           fullTranscript: targetTabId !== command.archiveEntryId,
+          requireDurableState: workflow,
         },
       );
       if (!commit.applied && outcome === 'applied') {

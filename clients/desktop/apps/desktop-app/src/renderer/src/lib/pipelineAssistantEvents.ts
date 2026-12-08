@@ -1,34 +1,8 @@
-export const PIPELINE_ASSISTANT_OPEN_EVENT = 'canopy:pipelines-open-assistant';
-
-let pendingOpenRequest = false;
-
-/**
- * Asks the Pipelines page to show the Pipeline Assistant drawer. A mounted
- * page handles the event; a page that mounts later (the caller usually
- * navigates there first) consumes the pending request instead, so an explicit
- * open never depends on the drawer's conversation-based default (CAN-3980).
- */
-export function requestPipelineAssistantOpen(): void {
-  pendingOpenRequest = true;
-  window.dispatchEvent(new CustomEvent(PIPELINE_ASSISTANT_OPEN_EVENT));
-}
-
-/** Takes the pending open request, if any. */
-export function consumePipelineAssistantOpenRequest(): boolean {
-  const pending = pendingOpenRequest;
-  pendingOpenRequest = false;
-  return pending;
-}
-
 export const PIPELINE_ASSISTANT_NEW_CHAT_EVENT =
   'canopy:pipelines-new-assistant-chat';
 
-/**
- * The pending new-chat request: the `workflowEditKey` of the item it was made
- * for, or `null` for whichever item opens next (a new draft, whose key is not
- * known when it asks).
- */
-let pendingNewChatRequest: { readonly itemKey: string | null } | null = null;
+/** The `workflowEditKey` of the item that asked for a new chat. */
+let pendingNewChatItemKey: string | null = null;
 
 /**
  * Asks the Pipeline Assistant to start a new chat, for a new workflow
@@ -42,28 +16,26 @@ let pendingNewChatRequest: { readonly itemKey: string | null } | null = null;
  * left behind (its edit view failed to load or closed first) never moves a
  * later item's chat.
  */
-export function requestPipelineAssistantNewChat(
-  itemKey: string | null = null,
-): void {
-  pendingNewChatRequest = { itemKey };
+export function requestPipelineAssistantNewChat(itemKey: string): void {
+  pendingNewChatItemKey = itemKey;
   window.dispatchEvent(new CustomEvent(PIPELINE_ASSISTANT_NEW_CHAT_EVENT));
 }
 
 /**
- * Takes the pending new-chat request, if any. With `shownItemKey`, a request
- * made for another item is dropped and answers false.
+ * Takes the pending new-chat request for the shown item, or clears the slot
+ * when no item is specified. The previous editor can still be mounted when
+ * a request for the next editor is queued.
  */
 export function consumePipelineAssistantNewChatRequest(
   shownItemKey?: string,
 ): boolean {
-  const pending = pendingNewChatRequest;
-  pendingNewChatRequest = null;
-  if (pending === null) return false;
-  return (
-    pending.itemKey === null ||
-    shownItemKey === undefined ||
-    pending.itemKey === shownItemKey
-  );
+  if (
+    pendingNewChatItemKey === null ||
+    (shownItemKey !== undefined && pendingNewChatItemKey !== shownItemKey)
+  )
+    return false;
+  pendingNewChatItemKey = null;
+  return true;
 }
 
 /**

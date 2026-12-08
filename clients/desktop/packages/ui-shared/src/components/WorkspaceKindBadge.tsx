@@ -19,7 +19,7 @@ export interface WorkspaceKindBadgeProps {
   color?: string;
   /**
    * Badge size. Both variants use the canonical 16px badge footprint; `'sm'`
-   * reduces the glyph for dense chips such as kanban cards.
+   * reduces the glyph for dense chips.
    */
   size?: 'sm' | 'md';
   /** Optional extra classes merged onto the badge wrapper. */
@@ -89,7 +89,7 @@ export function resolveWorkspaceBadgeBackgroundColor(
  * Shared workspace identity. Single-repo and cowork projects use a compact
  * filled white folder inside their colored badge. Multi-repo projects retain
  * their solid or temporary badge.
- * The 16px slot keeps sidebar, picker, and kanban labels aligned.
+ * The 16px slot keeps sidebar and picker labels aligned.
  */
 export function WorkspaceKindBadge({
   kind,

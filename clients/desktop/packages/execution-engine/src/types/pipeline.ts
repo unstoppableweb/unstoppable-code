@@ -66,7 +66,10 @@ export type {
   IPCResultWithAppError,
   IPCResultWithOutcome,
   PipelineData,
+  PipelineDraftReconciliation,
   PipelineIndex,
+  PipelinePromotedReconciliation,
+  PipelinePromotedReconciliationReason,
   PipelineSaveInput,
   PipelineScheduleApproval,
 } from '@canopy/pipeline-interop/stored-pipelines';
@@ -2107,10 +2110,16 @@ export interface SharedPipelineRequest {
   remoteId: string;
 }
 
-export interface StoredPipelineLookupRequest {
-  id: string;
-  source: 'bundled' | 'user' | 'curated';
-}
+export type StoredPipelineLookupRequest = { id: string } & (
+  | {
+      source: 'bundled' | 'user' | 'curated';
+      includeDraftReconciliation?: never;
+    }
+  | {
+      source?: 'bundled' | 'user' | 'curated';
+      includeDraftReconciliation: true;
+    }
+);
 
 export type PipelineLookupRequest =
   | string

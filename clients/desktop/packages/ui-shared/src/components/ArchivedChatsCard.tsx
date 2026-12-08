@@ -43,7 +43,8 @@ export interface ArchivedChatsCardProps {
   /** Open the chat's read-only transcript (the row itself). */
   readonly onOpen: (id: string) => void;
   readonly onRestore: (id: string) => void;
-  readonly onSummarize: (id: string) => void;
+  readonly restoreDisabled?: boolean;
+  readonly onSummarize?: (id: string) => void;
   /** Open the full archived chats list. */
   readonly onShowAll: () => void;
   readonly className?: string;
@@ -54,12 +55,14 @@ function ArchivedChatsCardRow({
   item,
   onOpen,
   onRestore,
+  restoreDisabled,
   onSummarize,
 }: {
   item: ArchivedChatsCardItem;
   onOpen: () => void;
   onRestore: () => void;
-  onSummarize: () => void;
+  restoreDisabled: boolean;
+  onSummarize?: () => void;
 }): JSX.Element {
   // While either request runs, both actions read as busy: `aria-disabled`
   // keeps them focusable and announced, dimmed, without the filled disabled
@@ -77,6 +80,7 @@ function ArchivedChatsCardRow({
     >
       <ControlButton
         type="button"
+        excludeFromAutocapture
         onClick={onOpen}
         presentation="archived-chat-row"
       >
@@ -111,8 +115,8 @@ function ArchivedChatsCardRow({
               iconOnly
               aria-label={restoreLabel}
               data-testid="archived-chat-restore"
-              aria-disabled={busy || undefined}
-              onClick={busy ? undefined : onRestore}
+              aria-disabled={busy || restoreDisabled || undefined}
+              onClick={busy || restoreDisabled ? undefined : onRestore}
             >
               {item.restoring === true ? (
                 <LoadingSpinner />
@@ -125,23 +129,25 @@ function ArchivedChatsCardRow({
             </Button>
           </Tooltip>
         ) : null}
-        <Tooltip label="Summarize">
-          <Button
-            variant="ghost"
-            size="sm"
-            iconOnly
-            aria-label="Summarize"
-            data-testid="archived-chat-summarize"
-            aria-disabled={busy || undefined}
-            onClick={busy ? undefined : onSummarize}
-          >
-            {item.summarizing === true ? (
-              <LoadingSpinner />
-            ) : (
-              <SummaryIcon size={14} drawnStrokeWidth={CARD_ICON_STROKE_PX} />
-            )}
-          </Button>
-        </Tooltip>
+        {onSummarize ? (
+          <Tooltip label="Summarize">
+            <Button
+              variant="ghost"
+              size="sm"
+              iconOnly
+              aria-label="Summarize"
+              data-testid="archived-chat-summarize"
+              aria-disabled={busy || undefined}
+              onClick={busy ? undefined : onSummarize}
+            >
+              {item.summarizing === true ? (
+                <LoadingSpinner />
+              ) : (
+                <SummaryIcon size={14} drawnStrokeWidth={CARD_ICON_STROKE_PX} />
+              )}
+            </Button>
+          </Tooltip>
+        ) : null}
       </span>
     </ListRowFrame>
   );
@@ -160,6 +166,7 @@ export function ArchivedChatsCard({
   overflowCount,
   onOpen,
   onRestore,
+  restoreDisabled = false,
   onSummarize,
   onShowAll,
   className = '',
@@ -181,7 +188,8 @@ export function ArchivedChatsCard({
               item={item}
               onOpen={() => onOpen(item.id)}
               onRestore={() => onRestore(item.id)}
-              onSummarize={() => onSummarize(item.id)}
+              restoreDisabled={restoreDisabled}
+              onSummarize={onSummarize ? () => onSummarize(item.id) : undefined}
             />
           ))}
         </div>

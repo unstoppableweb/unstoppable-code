@@ -174,12 +174,13 @@ export function createCoreAnnotationAdapter({
   const resolve = (): AnnotationOperations =>
     typeof operations === 'function' ? operations() : operations;
   // The one publication point for every binding: a write is announced only
-  // after the engine committed it, and a refused or failed write never is.
+  // after its owner, this engine or the daemon, committed it, and a refused
+  // or failed write never is.
   const committed = async <
     Result extends { document: CanonicalFileAnnotationDocument },
   >(
     scope: AnnotationScope,
-    write: Promise<Result>,
+    write: Result | Promise<Result>,
   ): Promise<Result> => {
     const result = await write;
     try {
@@ -189,7 +190,7 @@ export function createCoreAnnotationAdapter({
     }
     return result;
   };
-  const adapter: CoreAnnotationAdapter = {
+  const store: CoreAnnotationAdapter = {
     queries: {
       'core.annotation.document.get': (params) => resolve().getDocument(params),
       'core.annotation.thread.get': (params) => resolve().getThread(params),
@@ -197,17 +198,45 @@ export function createCoreAnnotationAdapter({
     },
     instructions: {
       'core.annotation.document.save': (params) =>
-        committed(params.scope, resolve().saveDocument(params)),
+        resolve().saveDocument(params),
       'core.annotation.document.append': (params) =>
-        committed(params.scope, resolve().appendAnnotations(params)),
+        resolve().appendAnnotations(params),
       'core.annotation.document.dismiss': (params) =>
-        committed(params.scope, resolve().dismissAnnotation(params)),
+        resolve().dismissAnnotation(params),
       'core.annotation.thread.reply': (params) =>
-        committed(params.scope, resolve().replyToThread(params)),
+        resolve().replyToThread(params),
     },
   };
-  // CAN-4735: the desktop store's reads are routed to the daemon where selected.
-  return operations === getDesktopAnnotationOperations
-    ? withDaemonAnnotationReads(adapter, readAnnotationFileRoots)
-    : adapter;
+  // CAN-4735: the desktop store's reads are routed to the daemon where
+  // selected, and its writes where the daemon owns them.
+  const routed =
+    operations === getDesktopAnnotationOperations
+      ? withDaemonAnnotationReads(store, readAnnotationFileRoots)
+      : store;
+  const writes = routed.instructions;
+  return {
+    queries: routed.queries,
+    instructions: {
+      'core.annotation.document.save': (params, context) =>
+        committed(
+          params.scope,
+          writes['core.annotation.document.save'](params, context),
+        ),
+      'core.annotation.document.append': (params, context) =>
+        committed(
+          params.scope,
+          writes['core.annotation.document.append'](params, context),
+        ),
+      'core.annotation.document.dismiss': (params, context) =>
+        committed(
+          params.scope,
+          writes['core.annotation.document.dismiss'](params, context),
+        ),
+      'core.annotation.thread.reply': (params, context) =>
+        committed(
+          params.scope,
+          writes['core.annotation.thread.reply'](params, context),
+        ),
+    },
+  };
 }

@@ -17,6 +17,14 @@ export interface BuildPlanFileSystemInstructionOptions {
   purpose?: PlanFileInstructionPurpose;
   /** An older revision on screen (`active-plan` only). */
   viewedRevisionNumber?: number;
+  /** Save an edited plan.md as a revision first. Defaults to true. */
+  flush?: boolean;
+  /** Whether the caller may still write the plan file (CAN-9406). */
+  canWrite?: () => boolean;
+  /** No instruction when plan.md holds an unsaved edit (CAN-9417). */
+  skipEdited?: boolean;
+  /** No instruction unless the plan's latest revision is this one (CAN-9449). */
+  revisionNumber?: number;
 }
 
 /** Collapse embedded newlines and neutralize the reserved instruction delimiter. */
@@ -61,7 +69,7 @@ function buildAuthoredPlanInstructionText(
 /**
  * Build the pending system instruction that points a turn at a tracked
  * plan's materialized `plan.md`, or `null` when the scope has no tracked
- * plans or the plan does not exist. Always flushes: an edited working copy
+ * plans or the plan does not exist. Flushes unless `flush` is false: an edited working copy
  * becomes a new revision first, unless a turn is already running in the
  * plan's scope, in which case the working copy is left for that scope's
  * next check.
@@ -82,9 +90,22 @@ export async function buildPlanFileSystemInstruction(
       worktreeId: options.worktreeId,
       planId: options.planId,
     },
-    { flush: true },
+    {
+      flush: options.flush ?? true,
+      canWrite: options.canWrite,
+      // A plan link's instruction never pairs the saved revision with a
+      // plan.md holding a parked edit (CAN-9449): the link stages none.
+      skipEdited:
+        options.skipEdited ??
+        (options.purpose ?? 'authored-plan') === 'authored-plan',
+      revisionNumber: options.revisionNumber,
+    },
   );
-  if (!materialized) {
+  if (
+    !materialized ||
+    (options.revisionNumber !== undefined &&
+      materialized.latestRevisionNumber !== options.revisionNumber)
+  ) {
     return null;
   }
 
@@ -105,4 +126,24 @@ export async function buildPlanFileSystemInstruction(
     id: `plan-file-location:${options.planId}`,
     text: buildAuthoredPlanInstructionText(materialized),
   };
+}
+
+/**
+ * The instruction this computer builds for another computer's plan link
+ * (CAN-9417). It never flushes: a remote link must not save this computer's
+ * plan.md edits as a revision, and an edited file keeps its edits. Nor does
+ * it point the agent at a plan.md holding such an edit, which isn't the
+ * revision an approval runs: that link gets no instruction.
+ */
+export function buildRemotePlanLinkInstruction(
+  options: Omit<
+    BuildPlanFileSystemInstructionOptions,
+    'flush' | 'purpose' | 'skipEdited'
+  >,
+): Promise<PendingSystemInstruction | null> {
+  return buildPlanFileSystemInstruction({
+    ...options,
+    flush: false,
+    skipEdited: true,
+  });
 }

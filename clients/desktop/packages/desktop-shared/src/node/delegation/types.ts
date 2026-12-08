@@ -7,6 +7,7 @@ import type {
   PersistedAgentOverlaySummary,
   PersistedAgentRouteSnapshot,
 } from '@canopy/protocol/delegation';
+import { AGENT_DELEGATION_LINEAGE_DEPTH_LIMIT } from '@canopy/protocol/delegation';
 import type { ChatInputAdmission } from '@canopy/protocol/remote-control/shell/input-delivery';
 import type { DelegationCapabilityGrant } from './capability-grant';
 import type { DelegationTranscriptTarget } from './transcript-port';
@@ -52,7 +53,7 @@ export function hasValidDelegationLineage(
   return (
     Number.isInteger(parent.depth) &&
     parent.depth >= 0 &&
-    parent.depth < 10 &&
+    parent.depth < AGENT_DELEGATION_LINEAGE_DEPTH_LIMIT &&
     (parent.depth === 0
       ? parent.parentDelegationId === undefined &&
         parent.parentRunGeneration === undefined

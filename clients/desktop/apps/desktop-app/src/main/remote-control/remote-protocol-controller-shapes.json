@@ -16,7 +16,7 @@
     "app-advisor:settings-changed": "a6acea2f56761e521c52e486926c4ddf",
     "app-advisor:settings-patch": "8cdb3e4dad2b6167f689eee6bf754508",
     "app-advisor:settings-view": "40718d003d8f5ec5b7e9fba369f7d02c",
-    "app-advisor:tool-request": "1de886693b3c7b5dc23d21b714eeb09a",
+    "app-advisor:tool-request": "f19131955310496a84f11132b8865450",
     "app-advisor:tool-request-cancelled": "eb6d99c177f13dd318ab7d48daf81ee3",
     "app-advisor:tool-response": "112f672a38637c51ed33e2b9311d39c3",
     "app-advisor:watcher-delete": "0bd4c99f5b87e1d0543266030099b9d9",
@@ -54,7 +54,7 @@
     "chat:read-delegation-content": "c03b7f76cd15b395bf9c5b577b4e6a74",
     "chat:read-delegation-page": "c03b7f76cd15b395bf9c5b577b4e6a74",
     "chat:read-visual": "23e58d7a12b51ce12639d64678c68028",
-    "chat:send-message": "9ca1d98860b64c83f9ca283fd4cf0579",
+    "chat:send-message": "7a19ca9f76d74d4096a038a723d31df1",
     "chat:set-interest": "ed3f4e9c7ceaefb2d01241be6f7c614a",
     "chat:set-state-scopes": "ed3f4e9c7ceaefb2d01241be6f7c614a",
     "chat:state-changed": "873433ffe38109f3910be4c48aebdf22",
@@ -150,7 +150,7 @@
     "pipelines:discover-project": "8ca0565a33b151fa9a9ed5bdb1143ec1",
     "pipelines:execute": "7648f152503081bc824b619f049a5b1a",
     "pipelines:execution-event": "ebb9bb7d82464e6a9f99f32e6543ab0b",
-    "pipelines:get": "12a8cdfd338e0b9a85c57fa37b4ade02",
+    "pipelines:get": "c8bf47fbc1aaeb651bf27e616a2d206f",
     "pipelines:get-execution": "cf4a2d5e49739ba21209928b7218e28f",
     "pipelines:get-for-worktree": "3e21e4c9d2533be8aa87cd91a9f02ba0",
     "pipelines:get-worktree-execution": "6ca33bedd588e6760f70033b10722e94",
@@ -170,7 +170,7 @@
     "plugins:install-plugin": "e67d61c99ddc895de9d68fe2c748aec2",
     "plugins:loadCacheOnly": "21a9deee2d87e6e8408b350801b36213",
     "preferences:changed": "3279b2989130ee7aeea331eebc0201da",
-    "preferences:load": "662130a843e5a7e74f8b2f0677489a4b",
+    "preferences:load": "22185155de35c642f12b2bd54832b7fc",
     "preferences:load-onboarding-tips": "090205308dde0d3d44e0dfef7200dcc8",
     "preferences:load-suggestions": "b79fb61e074398e58b9c7f92631abead",
     "preferences:update-onboarding-tips": "a7c8004eeaa46ec3edf4e418a46f4895",
@@ -368,6 +368,11 @@
         "shape": "c58fe62e00cb82b567c81d8028dcd164",
         "fingerprint": "5443c37aeda7a5a3945f27e18dd7baa2"
       },
+      "chat:cancel-tool-output": {
+        "capability": "toolOutput",
+        "shape": "ed3f4e9c7ceaefb2d01241be6f7c614a",
+        "fingerprint": "580729ae422972ae94ffaa7e27f7b115"
+      },
       "chat:event": {
         "capability": "chats",
         "shape": "98c6f0df241b2d8b3a291c1b42eb0c0f",
@@ -418,6 +423,36 @@
         "capability": "chats",
         "shape": "44dd06fa92516f008ce5e2020ee2866e",
         "fingerprint": "142a44e7e26a8d0c389b2a8e41163390"
+      },
+      "chat:read-delegation-blocks": {
+        "capability": "delegationPages",
+        "shape": "c03b7f76cd15b395bf9c5b577b4e6a74",
+        "fingerprint": "685f1ab811f5080c1fc3fe231600df3c"
+      },
+      "chat:read-delegation-content": {
+        "capability": "delegationPages",
+        "shape": "c03b7f76cd15b395bf9c5b577b4e6a74",
+        "fingerprint": "685f1ab811f5080c1fc3fe231600df3c"
+      },
+      "chat:read-delegation-page": {
+        "capability": "delegationPages",
+        "shape": "c03b7f76cd15b395bf9c5b577b4e6a74",
+        "fingerprint": "685f1ab811f5080c1fc3fe231600df3c"
+      },
+      "chat:read-image-block": {
+        "capability": "images",
+        "shape": "edd0d6ef0dd1ebcf0419de9235debb73",
+        "fingerprint": "db432d0ef0e80d4893845e7fe3dd805f"
+      },
+      "chat:read-tool-output": {
+        "capability": "toolOutput",
+        "shape": "b6f0088ab82ea5792757486e27b6a406",
+        "fingerprint": "6a75af98bf7fe7b81db941148087aa2b"
+      },
+      "chat:read-visual": {
+        "capability": "chatVisuals",
+        "shape": "23e58d7a12b51ce12639d64678c68028",
+        "fingerprint": "728c95c71f23aa0ab7bf48e4163792bc"
       },
       "chat:set-interest": {
         "capability": "chats",
@@ -756,8 +791,8 @@
           "schemaVersion",
           "worktreeId"
         ],
-        "shape": "816ea5d2121724874db0e50d4112a9e2",
-        "fingerprint": "5fbcd6f05cd8ec9761702215ec09ad78"
+        "shape": "dfa213eec191e035083fa5265b98ed49",
+        "fingerprint": "d1af535931f6643fb3eac5e0c37c710e"
       },
       "chat:command#chat.send_message": {
         "capability": "send",
@@ -814,11 +849,6 @@
         "channel": "chat:command#chat.answer_question",
         "fingerprint": "4e9961178f38c270d8bcb07d3abdadeb",
         "reason": "CAN-7722 (BOTS-04): the reply gains the optional refusal (code primary_chat_protected and the refused operation), set only beside outcome \"rejected\" and its reason. Older desktops read the outcome and reason and ignore the extra field; an older host never sends it."
-      },
-      {
-        "channel": "chat:command#chat.patch_tab_settings",
-        "fingerprint": "5fbcd6f05cd8ec9761702215ec09ad78",
-        "reason": "CAN-8569 allows the command-level expectedPendingPlanExitRequestId, and only beside the exact plan resolution patch, which needs the new planResolution capability. This computer sends it only to hosts that announce planResolution; an older host doesn't announce it and refuses such a patch by its own allowlist. Every patch an older computer sends (Auto, plugin selections, thinking, speed) is unchanged and still refuses the guard, and the guard isn't required."
       },
       {
         "channel": "chat:queue-get-snapshot",
@@ -884,6 +914,11 @@
         "channel": "desktop:session-snapshot",
         "fingerprint": "6e1732d1f79071a6d4594275c88881bf",
         "reason": "Workflow inputs add optional hint-picker metadata. Older desktop controllers ignore the hint and continue using text inputs; request values and required reply fields are unchanged. Additive (CAN-9201): chat parts gain seven origin-marker kinds (hook_start, automation_start, terminal_sync_warning, revert, rebase_resolution, pull_request_workflow, safety_denial), and a turn group gains an optional leadingMessageIds, the markers saved before the chat's first prompt. Older web controllers drop part kinds they don't know and ignore the unknown field, so they show the chat without the markers, as before; older desktops rebuild paired data from their allowlists and ignore both. Requests and required fields are unchanged."
+      },
+      {
+        "channel": "chat:command#chat.patch_tab_settings",
+        "fingerprint": "d1af535931f6643fb3eac5e0c37c710e",
+        "reason": "CAN-9448 adds an optional expectedTrackedPlanRevision guard that only this computer's own windows send to their own main. A one-window controller never sends it (the one-window key allowlist refuses it), so no older host receives it; CAN-9483 adds it for browsers behind a host capability."
       }
     ]
   },

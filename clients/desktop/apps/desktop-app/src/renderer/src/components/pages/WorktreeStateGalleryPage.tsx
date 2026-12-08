@@ -213,7 +213,6 @@ function GalleryStateRow({
             branchLabel={state.label}
             branchName={`demo/${state.id}`}
             worktreeId={state.id}
-            displayMode="list"
             textScale="sidebar"
             statusModel={statusModel}
             selected={selected}

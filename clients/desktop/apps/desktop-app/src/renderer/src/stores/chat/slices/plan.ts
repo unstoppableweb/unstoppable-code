@@ -87,6 +87,8 @@ function commitPlanExitResolution(
   getState: () => ChatState,
   target: Pick<PlanExitTarget, 'projectId' | 'worktreeId' | 'targetChatId'> & {
     expectedPendingPlanExitRequestId?: string;
+    /** The revision an approval reviewed (CAN-9448). */
+    expectedTrackedPlanRevision?: { planId: string; revisionNumber: number };
   },
   keepPlanMode = false,
   reviewStatus?: 'approved' | 'dismissed',
@@ -117,6 +119,9 @@ function commitPlanExitResolution(
               expectedPendingPlanExitRequestId:
                 target.expectedPendingPlanExitRequestId,
             }
+          : {}),
+        ...(target.expectedTrackedPlanRevision
+          ? { expectedTrackedPlanRevision: target.expectedTrackedPlanRevision }
           : {}),
       },
     })
@@ -295,12 +300,24 @@ async function approveResolvedPlanExit(
       ?.reviewMode,
     source,
   });
+  const reviewedPlanId = target.tab.trackedPlanId;
+  const reviewedRevision = target.tab.latestRevisionNumber;
   const applied = await commitPlanExitResolution(
     get,
     {
       ...target,
       expectedPendingPlanExitRequestId:
         target.pending?.requestId ?? target.tab.pendingPlanExitRequestId,
+      // The revision on screen: one the chat no longer links answers
+      // conflict and leaves the review open (CAN-9448).
+      ...(reviewedPlanId && reviewedRevision !== undefined
+        ? {
+            expectedTrackedPlanRevision: {
+              planId: reviewedPlanId,
+              revisionNumber: reviewedRevision,
+            },
+          }
+        : {}),
     },
     false,
     target.tab.trackedPlanId ? 'approved' : undefined,

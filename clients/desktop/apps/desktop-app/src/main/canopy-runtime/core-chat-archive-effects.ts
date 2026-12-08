@@ -9,6 +9,7 @@ import {
 import type { ChatArchiveTarget } from '../lib/chat-archive-bookkeeping';
 import { logMainProcessError } from '../lib/main-process-logging';
 import { revokeClosedChatSecrets } from '../agent-secrets/lifecycle';
+import { isWorkflowChatScope } from '../pipeline-editor/workflow-scope-access';
 import type { createCoreChatCommandAdapter } from './core-chat-command-adapter';
 
 /** Bookkeeping after a committed core archive or restore (CAN-4113 D4). */
@@ -134,15 +135,20 @@ export function withChatArchiveEffects(
       const port = getPort();
       if (!port) return;
       const { projectId, worktreeId } = parsed;
+      const workflow = isWorkflowChatScope(projectId, worktreeId);
       const snapshot = await port.getState({ projectId, worktreeId });
       const isOpen = (chatId: string): boolean =>
         snapshot.tabsFile.tabs.some((candidate) => candidate.id === chatId);
       // A discarded or archived chat's agent secrets go with it, whatever the
       // archive keeps (CONTRACTS.md §8). Like the bookkeeping below, a chat
       // open again (restored after a replayed command) keeps its secrets.
-      for (const chatId of discarded)
-        if (!isOpen(chatId))
-          await revokeClosedChatSecrets({ projectId, worktreeId, chatId });
+      // Workflow Close revokes secrets before provider teardown can delay this
+      // selected-owner check. A later Restore can already have new secrets.
+      if (!workflow) {
+        for (const chatId of discarded)
+          if (!isOpen(chatId))
+            await revokeClosedChatSecrets({ projectId, worktreeId, chatId });
+      }
       for (const { chatId, keepSession } of archived) {
         const entry = snapshot.archives.find(
           (archive) => archive.chatId === chatId,
@@ -160,7 +166,8 @@ export function withChatArchiveEffects(
           entry.archivedAt !== result.archivedAt
         )
           continue;
-        await revokeClosedChatSecrets({ projectId, worktreeId, chatId });
+        if (!workflow)
+          await revokeClosedChatSecrets({ projectId, worktreeId, chatId });
         // A replay may follow a restore and a newer archive with other
         // settings, so it reruns only the keyed handback and the index.
         await effects.archived(

@@ -154,9 +154,9 @@ function listChatDelegationActivity(): ChatDelegationActivity[] {
  * before chat state or the delegation service keeps anything for it. This computer's own windows and
  * every other Remote Control controller read as before.
  */
-async function pairedDelegationReadAllowed(
+export async function pairedDelegationReadAllowed(
   sender: { id: number },
-  target: ChatTarget,
+  target: { projectId: string; worktreeId: string; chatId: string },
 ): Promise<boolean> {
   if (!remoteBridgeIsOneWindow(sender)) return true;
   // Only a code task this computer has: chat state sets up storage for a

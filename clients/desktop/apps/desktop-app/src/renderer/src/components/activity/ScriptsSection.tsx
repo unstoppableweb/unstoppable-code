@@ -420,7 +420,7 @@ export function ScriptsSection({
       collapsedIconColor={headerChrome.collapsedIconColor}
       headerAction={gearAction}
     >
-      {bodyProps.entries.length > 0 && <ScriptsSectionBody {...bodyProps} />}
+      <ScriptsSectionBody {...bodyProps} />
       {supplementaryContent}
     </ActivitySection>
   );

@@ -1,7 +1,8 @@
 /**
  * Each background task's output file in one chat's session, as its own
  * provider reported it (CAN-8752), so a read names only the task. The file
- * comes from the launch receipt or the final `task_notification`; a receipt
+ * comes from the launch receipt, a `task_updated` patch or the final
+ * `task_notification`, the last two being the task's own report; a receipt
  * counts only for the task the provider started for that tool use and only
  * when it names that task.
  */
@@ -24,17 +25,23 @@ const text = (value: unknown, key: string): string | undefined => {
   return typeof field === 'string' && field !== '' ? field : undefined;
 };
 
-/** The first value for a key wins, unless `replace` (a task's own report). */
+/**
+ * The first value for a key wins, unless `replace` (a task's own report).
+ * Past the cap, the oldest key that isn't `live` goes first, even the one
+ * just added, so a finished task never displaces a running one.
+ */
 function remember<T>(
   map: Map<string, T>,
   key: string,
   value: T,
   replace = false,
+  live: (key: string) => boolean = () => false,
 ): void {
   if (map.has(key) && !replace) return;
   map.set(key, value);
-  const oldest = map.keys().next().value;
-  if (map.size > MAX_RECORDS && oldest !== undefined) map.delete(oldest);
+  if (map.size <= MAX_RECORDS) return;
+  const keys = Array.from(map.keys());
+  map.delete(keys.find((old) => !live(old)) ?? keys[0]);
 }
 
 /** The last launch receipt in a tool result: its task id and output file. */
@@ -65,7 +72,10 @@ export class TaskOutputRecords {
   note(
     data: unknown,
     backgroundTaskOf: (toolUseId: string) => string | undefined,
+    running: (taskId: string) => boolean = () => false,
   ): void {
+    const keep = (taskId: string, outputFile: string, replace = false): void =>
+      remember(this.byTask, taskId, outputFile, replace, running);
     if (!record(data)) return;
     const taskId = text(data, 'task_id');
     if (data.type === 'system' && taskId !== undefined) {
@@ -73,11 +83,16 @@ export class TaskOutputRecords {
       const pending = toolUseId ? this.byToolUse.get(toolUseId) : undefined;
       if (toolUseId && pending && backgroundTaskOf(toolUseId) === taskId) {
         this.byToolUse.delete(toolUseId);
-        if (pending[0] === taskId) remember(this.byTask, taskId, pending[1]);
+        if (pending[0] === taskId) keep(taskId, pending[1]);
       }
-      const outputFile = text(data, 'output_file');
-      if (data.subtype === 'task_notification' && outputFile)
-        remember(this.byTask, taskId, outputFile, true);
+      const patch = record(data.patch) ? data.patch : undefined;
+      const outputFile =
+        text(data, 'output_file') ??
+        text(patch, 'output_file') ??
+        text(patch, 'outputFile');
+      const own =
+        data.subtype === 'task_notification' || data.subtype === 'task_updated';
+      if (own && outputFile) keep(taskId, outputFile, true);
       return;
     }
     const message = record(data.message) ? data.message : undefined;
@@ -90,7 +105,7 @@ export class TaskOutputRecords {
       if (!receipt) continue;
       const task = backgroundTaskOf(toolUseId);
       if (task === undefined) remember(this.byToolUse, toolUseId, receipt);
-      else if (task === receipt[0]) remember(this.byTask, task, receipt[1]);
+      else if (task === receipt[0]) keep(task, receipt[1]);
     }
   }
 }

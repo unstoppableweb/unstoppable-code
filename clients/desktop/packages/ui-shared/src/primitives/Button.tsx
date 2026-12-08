@@ -25,6 +25,7 @@ import {
   SECONDARY_SURFACE_OPEN_CLASS,
 } from '../lib/row-chips';
 import { KbdChip } from './KbdChip';
+import { AUTOCAPTURE_EXCLUDE_CLASSES } from '../lib/replay-privacy';
 import { ButtonHrefAnchor, type ButtonLinkProps } from './button-href';
 import { BusyLayers, type BusyLayersPresentation } from './busy-layers';
 import { QuietAwareActionButton } from './quiet-secondary-buttons';
@@ -664,8 +665,7 @@ const controlRecipes: {
 export type ControlButtonPresentation = keyof ControlAppearance;
 
 export type ControlButtonProps = ButtonHTMLAttributes<HTMLButtonElement> &
-  ButtonLoadingProps &
-  {
+  ButtonLoadingProps & { readonly excludeFromAutocapture?: boolean } & {
     [Name in ControlButtonPresentation]: {
       readonly presentation: Name;
     } & (ControlAppearance[Name] extends undefined
@@ -689,6 +689,7 @@ export const ControlButton = forwardRef<HTMLButtonElement, ControlButtonProps>(
       presentation,
       appearance,
       className,
+      excludeFromAutocapture,
       type = 'button',
       loading,
       loadingLabel,
@@ -700,6 +701,13 @@ export const ControlButton = forwardRef<HTMLButtonElement, ControlButtonProps>(
     ref,
   ): JSX.Element {
     const recipe = controlButtonClasses(presentation, appearance);
+    const classes = [
+      recipe,
+      className,
+      excludeFromAutocapture && AUTOCAPTURE_EXCLUDE_CLASSES,
+    ]
+      .filter(Boolean)
+      .join(' ');
     if (loading === undefined) {
       return (
         <button
@@ -707,7 +715,7 @@ export const ControlButton = forwardRef<HTMLButtonElement, ControlButtonProps>(
           ref={ref}
           type={type}
           data-control={presentation}
-          className={className ? `${recipe} ${className}` : recipe}
+          className={classes}
         >
           {children}
         </button>
@@ -726,7 +734,7 @@ export const ControlButton = forwardRef<HTMLButtonElement, ControlButtonProps>(
         ref={ref}
         type={type}
         data-control={presentation}
-        className={className ? `${recipe} ${className}` : recipe}
+        className={classes}
       >
         <BusyLayers
           busy={loading}

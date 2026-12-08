@@ -38,8 +38,30 @@ import {
   WATCHER_AUTHORIZATION_RETRY_DELAYS_MS,
 } from '../background-authorization-retry';
 import { bindHookExecutionContexts } from '@canopy/core-runtime/node/w5/workspace-metadata/hook-bindings';
-import type { HookOverrides } from '@canopy/desktop-shared/hooks';
-import { bindHookContextsWithCapturedContext } from '../background-execution-context';
+import type { HookInputMap, HookOverrides } from '@canopy/desktop-shared/hooks';
+import type * as WorkspaceContextServiceModule from '../../lib/workspace-context-service';
+import { isStoredHookAction } from '../../lib/workspace-persistence';
+import { captureDesktopHookExecutionContext } from '../../lib/workspace-script-hook-settings';
+import { captureDaemonHookExecutionContext } from '@canopy/core-runtime/node/w5/workspace-metadata/daemon-binding';
+import { hooksChange } from '@canopy/core-runtime/node/w5/workspace-metadata/hook-change';
+import type {
+  W5ManifestEdit,
+  W5ManifestEditRead,
+  W5WorkspaceManifestChange,
+  W5WorkspaceManifestEditor,
+  W5WorkspaceManifestView,
+} from '@canopy/core-runtime/node/w5/workspace-metadata/ports';
+import {
+  createWorkspaceSettingsCommands,
+  type WorkspaceHooksUpdateRequest,
+  type WorkspaceSettingsCommandHost,
+} from '@canopy/core-runtime/node/w5/workspace-metadata/settings';
+import { createWorkspaceConfigNormalizer } from '@canopy/core-runtime/node/workspace/workspace-config-normalizer';
+import {
+  isChatTabPluginSelections,
+  normalizeHookInputMap as desktopNormalizeHookInputMap,
+  normalizePluginSelections,
+} from '@canopy/desktop-shared/node/lib/canopy-json';
 
 const grant = (): Promise<ResourceContextDecision> =>
   Promise.resolve({ allow: true });
@@ -367,8 +389,100 @@ describe('hook contexts bound by a daemon save (CAN-4413)', () => {
     });
   });
 
-  describe("core-runtime's binder binds as main's does (CAN-4413)", () => {
-    const previous: HookOverrides = {
+  describe('one hook binding, two hosts (CAN-9242)', () => {
+    /*
+     * CAN-9242: Electron main and the daemon run the same core-runtime
+     * settings command and differ only in how each captures the execution
+     * context. The same saves go through both captures and must store the same
+     * hooks; neither host keeps its own binder or hook-map converter.
+     */
+    const CONTEXT = `org:${ORG_A}`;
+
+    const normalizeHookInputMap = (
+      hooks: HookInputMap | HookOverrides | undefined,
+    ): HookOverrides | undefined => {
+      if (hooks === undefined) return undefined;
+      const out: HookOverrides = {};
+      for (const [trigger, actions] of Object.entries(hooks)) {
+        if (actions === undefined) continue;
+        out[trigger] =
+          actions === null ? null : actions.map((action) => ({ ...action }));
+      }
+      return Object.keys(out).length > 0 ? out : undefined;
+    };
+
+    async function save(
+      capture: WorkspaceSettingsCommandHost['captureHookExecutionContext'],
+      view: W5WorkspaceManifestView,
+      request: Pick<
+        WorkspaceHooksUpdateRequest,
+        'change' | 'hostExecutionContext'
+      >,
+    ): Promise<W5WorkspaceManifestChange[]> {
+      const edits: W5WorkspaceManifestChange[] = [];
+      const manifest: W5WorkspaceManifestEditor = {
+        readAuthority: () => Promise.resolve('ok'),
+        async edit<T>(
+          _workspaceId: string,
+          apply: (
+            view: W5WorkspaceManifestView,
+            read: W5ManifestEditRead,
+          ) => W5ManifestEdit<T> | Promise<W5ManifestEdit<T>>,
+        ) {
+          const decided = await apply(view, {
+            authority: 'ok',
+            memoryMalformed: false,
+          });
+          if (decided.change) edits.push(decided.change);
+          return { status: 'edited' as const, result: decided.result };
+        },
+      };
+      await createWorkspaceSettingsCommands({
+        decision: {
+          runKeyed: () => Promise.reject(new Error('unkeyed save')),
+          admitStorage: (_targets, operation) => operation(),
+          caller: (source) => `test:${source}`,
+          isHostRefusal: () => false,
+        },
+        checkExpectedRevision: () => Promise.resolve(),
+        withCommit: (_options, work) => work(),
+        paths: {
+          workspaceIndex: () => '/data/workspaces.json',
+          workspaceManifest: (id) => `/data/${id}/workspace.json`,
+          worktreeList: (id) => `/data/${id}/worktrees.json`,
+        },
+        validateId: () => undefined,
+        manifest,
+        isWritableScope: () => true,
+        readOnlyScopeMessage: 'read-only',
+        normalizeHookInputMap,
+        captureHookExecutionContext: capture,
+      }).updateHooks({ workspaceId: 'ws', source: 'desktop', ...request });
+      return edits;
+    }
+
+    let workspaceContextService: jest.SpyInstance;
+    beforeEach(() => {
+      workspaceContextService = jest
+        .spyOn(
+          jest.requireActual<typeof WorkspaceContextServiceModule>(
+            '../../lib/workspace-context-service',
+          ),
+          'getWorkspaceContextService',
+        )
+        .mockReturnValue({
+          initialize: () => Promise.resolve(),
+          whenIdle: () => Promise.resolve(),
+          getState: () => ({
+            context: { kind: 'organization', organizationId: ORG_A },
+          }),
+        } as unknown as WorkspaceContextServiceModule.WorkspaceContextService);
+    });
+    afterEach(() => {
+      workspaceContextService.mockRestore();
+    });
+
+    const enabled: HookOverrides = {
       worktree_created: [
         {
           type: 'pipeline',
@@ -379,7 +493,7 @@ describe('hook contexts bound by a daemon save (CAN-4413)', () => {
         { type: 'chat', prompt: ' same prompt ', executionContext: 'personal' },
       ],
     };
-    const next = (): HookOverrides => ({
+    const next = (): HookInputMap => ({
       worktree_created: [
         { type: 'pipeline', source: 'local', id: 'kept' },
         { type: 'pipeline', source: 'project', id: 'kept' },
@@ -393,41 +507,143 @@ describe('hook contexts bound by a daemon save (CAN-4413)', () => {
       ],
       pull_request_opened: null,
     });
+    const bound: HookOverrides = {
+      worktree_created: [
+        {
+          type: 'pipeline',
+          source: 'local',
+          id: 'kept',
+          executionContext: 'personal',
+        },
+        {
+          type: 'pipeline',
+          source: 'project',
+          id: 'kept',
+          executionContext: CONTEXT,
+        },
+        { type: 'chat', prompt: 'same prompt', executionContext: 'personal' },
+        { type: 'chat', prompt: 'new prompt', executionContext: CONTEXT },
+        { type: 'command', command: 'echo' },
+      ],
+      pull_request_opened: null,
+    };
 
-    it("B1 gives the same result for every context, the caller's context dropped", () => {
-      for (const context of [undefined, 'personal', `org:${ORG_A}`])
-        expect(bindHookExecutionContexts(next(), previous, context)).toEqual(
-          bindHookContextsWithCapturedContext(next(), previous, context),
-        );
+    it("B1 stores the same bindings through main's capture and the daemon's", async () => {
+      const replaceView: W5WorkspaceManifestView = {
+        type: 'single-repo',
+        repos: [],
+        hooks: enabled,
+      };
+      const repo = { id: 'a', name: 'a', repoPath: '/a', hooks: enabled };
+      const reposView: W5WorkspaceManifestView = {
+        type: 'multi-repo',
+        repos: [repo],
+      };
+      const changes = [
+        {
+          view: replaceView,
+          change: { kind: 'replace' as const, hooks: next() },
+          stored: [{ hooks: bound }],
+        },
+        {
+          view: reposView,
+          change: {
+            kind: 'repositories' as const,
+            repos: [{ repoId: 'a', hooks: next() }],
+          },
+          stored: [{ repos: [{ ...repo, hooks: bound }] }],
+        },
+      ];
+      for (const { view, change, stored } of changes) {
+        const main = await save(captureDesktopHookExecutionContext, view, {
+          change,
+        });
+        const daemon = await save(captureDaemonHookExecutionContext, view, {
+          change,
+          hostExecutionContext: CONTEXT,
+        });
+        expect(main).toEqual(stored);
+        expect(daemon).toEqual(main);
+      }
     });
 
     it('B2 keeps an enabled action bound and binds only new ones', () => {
       expect(
-        bindHookExecutionContexts(next(), previous, `org:${ORG_A}`),
-      ).toEqual({
-        worktree_created: [
-          {
-            type: 'pipeline',
-            source: 'local',
-            id: 'kept',
-            executionContext: 'personal',
-          },
-          {
-            type: 'pipeline',
-            source: 'project',
-            id: 'kept',
-            executionContext: `org:${ORG_A}`,
-          },
-          { type: 'chat', prompt: 'same prompt', executionContext: 'personal' },
-          {
-            type: 'chat',
-            prompt: 'new prompt',
-            executionContext: `org:${ORG_A}`,
-          },
-          { type: 'command', command: 'echo' },
-        ],
-        pull_request_opened: null,
-      });
+        bindHookExecutionContexts(
+          normalizeHookInputMap(next()),
+          enabled,
+          CONTEXT,
+        ),
+      ).toEqual(bound);
+    });
+
+    it('B3 refuses the same unstorable hook actions on both hosts', () => {
+      // The daemon's guard, composed as apps/core-daemon/src/canopy-json-source.ts composes it.
+      const daemonGuard = createWorkspaceConfigNormalizer({
+        normalizeHookInputMap: desktopNormalizeHookInputMap,
+        normalizePluginSelections,
+        isChatTabPluginSelections,
+      }).isStoredHookAction;
+      const unstorable = [
+        { type: 'chat', prompt: '   ' },
+        { type: 'chat', prompt: 'p', model: 7 },
+      ];
+      const refusal = (save: () => unknown): unknown => {
+        try {
+          save();
+        } catch (error) {
+          return error;
+        }
+        return undefined;
+      };
+      for (const guard of [isStoredHookAction, daemonGuard]) {
+        for (const action of unstorable)
+          expect(
+            refusal(() =>
+              hooksChange(
+                {
+                  kind: 'replace',
+                  hooks: { worktree_created: [action as never] },
+                },
+                guard,
+              ),
+            ),
+          ).toMatchObject({
+            reason: 'invalid-request',
+            message: 'A hook action is not valid.',
+          });
+        expect(
+          hooksChange({ kind: 'replace', hooks: next() as never }, guard),
+        ).toEqual({ kind: 'replace', hooks: next() });
+      }
+    });
+
+    it('R1 main keeps no hook binder or hook-map converter of its own', () => {
+      const mainRoot = path.join(__dirname, '..', '..');
+      const sources: string[] = [];
+      const walk = (dir: string): void => {
+        for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+          const file = path.join(dir, entry.name);
+          if (entry.isDirectory()) {
+            if (entry.name !== '__tests__') walk(file);
+          } else if (/\.tsx?$/.test(entry.name)) sources.push(file);
+        }
+      };
+      walk(mainRoot);
+      const copies = sources.filter((file) =>
+        /function\s+(bindHook\w*|bindEnabledHookContexts|hookMap|hooksChange)\b/.test(
+          fs.readFileSync(file, 'utf8'),
+        ),
+      );
+      expect(copies.map((file) => path.relative(mainRoot, file))).toEqual([]);
+      expect(
+        fs.readFileSync(
+          path.join(mainRoot, 'lib', 'workspace-guarded-host.ts'),
+          'utf8',
+        ),
+      ).toContain(
+        "from '@canopy/core-runtime/node/w5/workspace-metadata/hook-change'",
+      );
     });
   });
 });

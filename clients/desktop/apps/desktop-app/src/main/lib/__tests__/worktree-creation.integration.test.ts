@@ -148,6 +148,12 @@ import {
 } from '../worktree-creation';
 import { archiveMultiRepoWorktree } from '../worktree-service';
 import { validateWorktreeHealth } from '../worktree-health';
+import { IdentifierValidationError } from '../validation';
+import {
+  moveWorktree,
+  updateWorktree,
+  type WorktreeUpdateRequest,
+} from '../worktree-update';
 import {
   flushPreferencesWrites,
   writePreferencesFile,
@@ -2374,6 +2380,379 @@ exec git "$@"
         reason: 'read-only-scope',
         message: 'Shared-container recipient workspaces are read-only',
       });
+    });
+  });
+
+  // CAN-4097: worktree update and move (core.worktree.update and
+  // core.worktree.reorder), captured on unchanged develop before
+  // their policy moves into core-runtime. Patch admission, the patch's effect
+  // on the persisted row, the move's hidden-slot rule and keyed replay must
+  // stay identical across the move.
+  describe('worktree metadata update and move (CAN-4097)', () => {
+    function row(fields: Partial<WorktreeData> = {}): WorktreeData {
+      const uuid = randomUUID();
+      return {
+        uuid,
+        displayName: `row-${uuid.slice(0, 8)}`,
+        branchName: `feature/${uuid.slice(0, 8)}`,
+        createdAt: '2026-12-01T00:00:00.000Z',
+        ...fields,
+      };
+    }
+    const listBytes = (): Promise<string> =>
+      readFile(getWorkspaceWorktreesFilePath(SINGLE), 'utf8');
+    const order = async (): Promise<string[]> =>
+      (await readWorkspaceWorktrees(SINGLE)).map((entry) => entry.uuid);
+
+    it.each<[string, Record<string, unknown>, string]>([
+      [
+        'an unknown patch field',
+        { patch: { status: 'done' } },
+        'Unknown worktree patch field',
+      ],
+      [
+        'an unknown request field',
+        { patch: { pinned: true }, chatId: 'chat' },
+        'Invalid worktree update request',
+      ],
+      [
+        'a label that is not text',
+        { patch: { label: 5 } },
+        'Invalid worktree label',
+      ],
+      [
+        'a hidden state that is not a boolean',
+        { patch: { hidden: 'yes' } },
+        'Invalid worktree hidden state',
+      ],
+      [
+        'a pinned state that is not a boolean',
+        { patch: { pinned: 1 } },
+        'Invalid worktree pinned state',
+      ],
+      [
+        'an unknown grouping override',
+        { patch: { branchGroupingOverride: 'stack' } },
+        'Invalid worktree branch grouping override',
+      ],
+      [
+        'a blank base branch',
+        { patch: { trackedBaseBranch: '  ' } },
+        'baseBranch is required.',
+      ],
+      [
+        'a blank per-repository base',
+        { patch: { trackedRepoBaseBranches: { app: '' } } },
+        'baseBranch is required.',
+      ],
+      [
+        'per-repository bases that are not a record',
+        { patch: { trackedRepoBaseBranches: ['main'] } },
+        'Invalid per-repository base branches',
+      ],
+      [
+        'an empty patch',
+        { patch: {} },
+        'A worktree update needs at least one field',
+      ],
+    ])(
+      'refuses %s before writing anything',
+      async (_case, request, message) => {
+        const target = row();
+        await writeWorkspaceWorktrees(SINGLE, [target]);
+        const before = await listBytes();
+        await expect(
+          updateWorktree({
+            workspaceId: SINGLE,
+            worktreeId: target.uuid,
+            ...request,
+          } as never),
+        ).rejects.toMatchObject({ reason: 'invalid-patch', message });
+        expect(await listBytes()).toBe(before);
+      },
+    );
+
+    it.each<[string, Record<string, unknown>]>([
+      ['a worktree id', { worktreeId: 'Bad Id', patch: { pinned: true } }],
+      [
+        'a per-repository base key',
+        { patch: { trackedRepoBaseBranches: { 'Bad Id': 'main' } } },
+      ],
+      [
+        'a worktree order entry',
+        { patch: { pinned: true }, worktreeOrder: ['Bad Id'] },
+      ],
+    ])(
+      'refuses an invalid identifier in %s before writing anything',
+      async (_case, request) => {
+        const target = row();
+        await writeWorkspaceWorktrees(SINGLE, [target]);
+        const before = await listBytes();
+        await expect(
+          updateWorktree({
+            workspaceId: SINGLE,
+            worktreeId: target.uuid,
+            ...request,
+          } as never),
+        ).rejects.toBeInstanceOf(IdentifierValidationError);
+        expect(await listBytes()).toBe(before);
+      },
+    );
+
+    it('denies the read-only shared-container scope for update and move', async () => {
+      await expect(
+        updateWorktree({
+          workspaceId: SHARED_CONTAINER_VIEWER_PROJECT_ID,
+          worktreeId: 'any-row',
+          patch: { pinned: true },
+        }),
+      ).rejects.toMatchObject({ reason: 'read-only-scope' });
+      await expect(
+        moveWorktree({
+          workspaceId: SHARED_CONTAINER_VIEWER_PROJECT_ID,
+          activeWorktreeId: 'any-row',
+          overWorktreeId: 'other-row',
+        }),
+      ).rejects.toMatchObject({ reason: 'read-only-scope' });
+    });
+
+    it.each<
+      [
+        string,
+        Partial<WorktreeData>,
+        Record<string, unknown>,
+        Partial<WorktreeData>,
+        (keyof WorktreeData)[],
+      ]
+    >([
+      [
+        'sets a trimmed label and ends automatic naming',
+        { label: 'old', labelSource: 'generated', labelProvisional: true },
+        { label: '  Docs  ' },
+        { label: 'Docs' },
+        ['labelSource', 'labelProvisional'],
+      ],
+      [
+        'clears a label and records the manual choice',
+        { label: 'Docs' },
+        { label: null },
+        { labelSource: 'manual' },
+        ['label'],
+      ],
+      [
+        'clears a generated name and stops automatic naming',
+        { labelSource: 'generated', labelProvisional: true },
+        { label: '' },
+        { labelSource: 'manual' },
+        ['labelProvisional'],
+      ],
+      [
+        'shows a hidden row by dropping the key',
+        { hidden: true },
+        { hidden: false },
+        {},
+        ['hidden'],
+      ],
+      ['pins a row', {}, { pinned: true }, { pinned: true }, []],
+      [
+        'clears the grouping override',
+        { branchGroupingOverride: 'group' },
+        { branchGroupingOverride: null },
+        {},
+        ['branchGroupingOverride'],
+      ],
+      [
+        'keeps a cleared base as null',
+        { trackedBaseBranch: 'main' },
+        { trackedBaseBranch: null },
+        { trackedBaseBranch: null },
+        [],
+      ],
+      [
+        'sets a trimmed base and drops the merge-retarget parent',
+        { branchGroupingParentWorktreeId: 'parent-row' },
+        { trackedBaseBranch: ' develop ' },
+        { trackedBaseBranch: 'develop' },
+        ['branchGroupingParentWorktreeId'],
+      ],
+      [
+        'drops the per-repository map when its last base clears',
+        { trackedRepoBaseBranches: { app: 'main' } },
+        { trackedRepoBaseBranches: { app: null } },
+        {},
+        ['trackedRepoBaseBranches'],
+      ],
+    ])('%s', async (_case, seed, patch, set, unset) => {
+      const target = row(seed);
+      await writeWorkspaceWorktrees(SINGLE, [target]);
+      const before = await persistedRow(SINGLE, target.uuid);
+      const outcome = await updateWorktree({
+        workspaceId: SINGLE,
+        worktreeId: target.uuid,
+        patch,
+      });
+      const want: Partial<WorktreeData> = { ...before, ...set };
+      for (const key of unset) delete want[key];
+      const after = await persistedRow(SINGLE, target.uuid);
+      expect(after).toEqual(want);
+      expect(outcome).toEqual({ worktree: after, changed: true });
+    });
+
+    it.each<[string, Partial<WorktreeData>, Record<string, unknown>]>([
+      [
+        'a patch that matches the row',
+        { label: 'Docs', pinned: true },
+        { label: 'Docs', pinned: true },
+      ],
+      ['clearing a label the row never had', {}, { label: null }],
+      ['unpinning a row that is not pinned', {}, { pinned: false }],
+    ])(
+      'reports no change and writes nothing for %s',
+      async (_case, seed, patch) => {
+        const target = row(seed);
+        await writeWorkspaceWorktrees(SINGLE, [target]);
+        const before = await listBytes();
+        const outcome = await updateWorktree({
+          workspaceId: SINGLE,
+          worktreeId: target.uuid,
+          patch,
+        });
+        expect(outcome.changed).toBe(false);
+        expect(outcome.worktree).toEqual(
+          await persistedRow(SINGLE, target.uuid),
+        );
+        expect(await listBytes()).toBe(before);
+      },
+    );
+
+    it('applies the grouping order in the same write, ignoring unknown ids', async () => {
+      const [a, b, c] = [row(), row(), row()];
+      await writeWorkspaceWorktrees(SINGLE, [a, b, c]);
+      await updateWorktree({
+        workspaceId: SINGLE,
+        worktreeId: b.uuid,
+        patch: { branchGroupingOverride: 'ungroup' },
+        worktreeOrder: [c.uuid, 'gone-row', b.uuid, a.uuid],
+      });
+      expect(await order()).toEqual([c.uuid, b.uuid, a.uuid]);
+      expect((await persistedRow(SINGLE, b.uuid)).branchGroupingOverride).toBe(
+        'ungroup',
+      );
+    });
+
+    it.each<[string, Partial<WorktreeUpdateRequest>]>([
+      ['an unknown worktree', { worktreeId: 'gone-row' }],
+      [
+        'another incarnation of the row',
+        { expectedCreatedAt: '2026-11-30T00:00:00.000Z' },
+      ],
+    ])('refuses %s as not found, writing nothing', async (_case, fields) => {
+      const target = row();
+      await writeWorkspaceWorktrees(SINGLE, [target]);
+      const before = await listBytes();
+      await expect(
+        updateWorktree({
+          workspaceId: SINGLE,
+          worktreeId: target.uuid,
+          patch: { pinned: true },
+          ...fields,
+        }),
+      ).rejects.toMatchObject({ reason: 'not-found' });
+      expect(await listBytes()).toBe(before);
+    });
+
+    it('replays a keyed update without writing, keyed by the admitted patch', async () => {
+      const target = row();
+      await writeWorkspaceWorktrees(SINGLE, [target]);
+      const request = {
+        workspaceId: SINGLE,
+        worktreeId: target.uuid,
+        patch: { trackedBaseBranch: ' develop ' },
+        idempotencyKey: 'u0-update',
+      };
+      const first = await updateWorktree(request);
+      await updateWorktree({
+        workspaceId: SINGLE,
+        worktreeId: target.uuid,
+        patch: { trackedBaseBranch: 'main' },
+      });
+      const before = await listBytes();
+      // The receipt's parameters hold the trimmed base, so this is the same request.
+      await expect(
+        updateWorktree({ ...request, patch: { trackedBaseBranch: 'develop' } }),
+      ).resolves.toEqual(first);
+      expect(await listBytes()).toBe(before);
+      expect((await persistedRow(SINGLE, target.uuid)).trackedBaseBranch).toBe(
+        'main',
+      );
+      await expect(
+        updateWorktree({ ...request, patch: { trackedBaseBranch: 'release' } }),
+      ).rejects.toMatchObject({ reason: 'key-reused' });
+      expect(await listBytes()).toBe(before);
+    });
+
+    it('moves a visible row and keeps hidden rows in their slots', async () => {
+      const [a, hidden, b, c] = [row(), row({ hidden: true }), row(), row()];
+      await writeWorkspaceWorktrees(SINGLE, [a, hidden, b, c]);
+      await moveWorktree({
+        workspaceId: SINGLE,
+        activeWorktreeId: a.uuid,
+        overWorktreeId: c.uuid,
+        idempotencyKey: 'u0-move',
+      });
+      expect(await order()).toEqual([b.uuid, hidden.uuid, c.uuid, a.uuid]);
+      const before = await listBytes();
+      // A replayed key never moves the row again.
+      await moveWorktree({
+        workspaceId: SINGLE,
+        activeWorktreeId: a.uuid,
+        overWorktreeId: c.uuid,
+        idempotencyKey: 'u0-move',
+      });
+      expect(await listBytes()).toBe(before);
+    });
+
+    it.each<
+      [
+        string,
+        (
+          rows: [WorktreeData, WorktreeData, WorktreeData],
+        ) => Record<string, unknown>,
+        Record<string, unknown>,
+      ]
+    >([
+      [
+        'onto a hidden row as not found',
+        ([a, hidden]): Record<string, unknown> => ({
+          activeWorktreeId: a.uuid,
+          overWorktreeId: hidden.uuid,
+        }),
+        { reason: 'not-found', message: 'Worktree to reorder was not found.' },
+      ],
+      [
+        'with a group membership field',
+        ([a, , b]): Record<string, unknown> => ({
+          activeWorktreeId: a.uuid,
+          overWorktreeId: b.uuid,
+          sidebarItemGroupId: 'group-1',
+        }),
+        {
+          reason: 'invalid-patch',
+          message: 'Invalid worktree reorder request',
+        },
+      ],
+    ])('refuses a move %s, writing nothing', async (_case, fields, refusal) => {
+      const rows: [WorktreeData, WorktreeData, WorktreeData] = [
+        row(),
+        row({ hidden: true }),
+        row(),
+      ];
+      await writeWorkspaceWorktrees(SINGLE, rows);
+      const before = await listBytes();
+      await expect(
+        moveWorktree({ workspaceId: SINGLE, ...fields(rows) } as never),
+      ).rejects.toMatchObject(refusal);
+      expect(await listBytes()).toBe(before);
     });
   });
 

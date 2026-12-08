@@ -579,6 +579,76 @@ it("reads a paired task's summary, plans and live background work only under act
   expect(oneWindowPushAllowed('chat:state-changed', [{}])).toBe(true);
 });
 
+it("refuses a workflow assistant's sealed scope on every guard that names a task, and keeps a real project slugged like the Pipeline Editor (CAN-9469)", () => {
+  // A workflow assistant's chat scope, current or legacy, under the Pipeline
+  // Editor's project, and a real project that merely took its slug.
+  const sealed = [
+    'wf-0f8a3c1e-5b2d-4e6f-9a7b-1c2d3e4f5a6b',
+    'wf-legacy-0f8a3c1e-5b2d-4e6f-9a7b-1c2d3e4f5a6b',
+    'wf-legacy-quarantine-v1',
+  ].map((worktreeId) => ({ projectId: 'pipeline-editor', worktreeId }));
+  const real = { projectId: 'pipeline-editor', worktreeId: 'release' };
+  const terminalId = '4c755ae3-767a-4750-b392-e4461340780d';
+  const invokes: [string, Record<string, unknown>][] = [
+    ['worktree-summary:load', {}],
+    ['tracked-plans:list', {}],
+    ['activity:list-live-bg-tasks', {}],
+    ['github:request-refresh', {}],
+    ['activity:changed-files', {}],
+    ['activity:file-diff', { filePath: 'src/app.ts', source: 'combined' }],
+    ['terminal:task-list', {}],
+    ['terminal:task-write', { terminalId, data: 'ls\r' }],
+    [
+      'activity:read-chat-workflow-run',
+      { chatId: 'chat-1', runId: 'wf_9469-run' },
+    ],
+    [
+      'activity:read-chat-workflow-agent-transcript',
+      { chatId: 'chat-1', runId: 'wf_9469-run', agentId: 'agent-7_b' },
+    ],
+  ];
+  for (const [channel, rest] of invokes) {
+    for (const scope of sealed)
+      expect(oneWindowInvocationAllowed(channel, [{ ...scope, ...rest }])).toBe(
+        false,
+      );
+    expect(oneWindowInvocationAllowed(channel, [{ ...real, ...rest }])).toBe(
+      true,
+    );
+  }
+  const summaryRefresh = new Set(['summaryRefresh']);
+  for (const scope of sealed)
+    expect(
+      oneWindowInvocationAllowed(
+        'worktree-summary:refresh',
+        [scope],
+        summaryRefresh,
+      ),
+    ).toBe(false);
+  expect(
+    oneWindowInvocationAllowed(
+      'worktree-summary:refresh',
+      [real],
+      summaryRefresh,
+    ),
+  ).toBe(true);
+  for (const channel of [
+    'worktree-summary:updated',
+    'tracked-plans:updated',
+    'activity:live-bg-tasks-changed',
+  ]) {
+    for (const scope of sealed)
+      expect(
+        oneWindowPushAllowed(channel, [
+          { ...scope, chatId: 'c', liveTasks: [] },
+        ]),
+      ).toBe(false);
+    expect(
+      oneWindowPushAllowed(channel, [{ ...real, chatId: 'c', liveTasks: [] }]),
+    ).toBe(true);
+  }
+});
+
 it("serves a paired task's Summary Refresh only under summaryRefresh, as an invoke for its own ids (CAN-8903)", () => {
   expect(ONE_WINDOW_CAPABILITIES).toContain('summaryRefresh');
   expect([...oneWindowChannelsFor(['summaryRefresh'])]).toEqual([
@@ -1279,7 +1349,21 @@ it('holds every one-window call that changes something to a field allowlist (CAN
         // delegationReads: each read held to its delegation's ids (CAN-9185).
         new Set<string>(ONE_WINDOW_CAPABILITY_CHANNELS.delegationReads).has(
           channel,
-        ),
+        ) ||
+        // delegationPages: each read its channel's own schema (CAN-9185).
+        new Set<string>(ONE_WINDOW_CAPABILITY_CHANNELS.delegationPages).has(
+          channel,
+        ) ||
+        // toolOutput: each read held to its tool result's ids (CAN-9186).
+        new Set<string>(ONE_WINDOW_CAPABILITY_CHANNELS.toolOutput).has(
+          channel,
+        ) ||
+        // chatVisuals: each read held to its tool result's ids (CAN-9383).
+        new Set<string>(ONE_WINDOW_CAPABILITY_CHANNELS.chatVisuals).has(
+          channel,
+        ) ||
+        // images: each read held to its block's ids (CAN-9186).
+        new Set<string>(ONE_WINDOW_CAPABILITY_CHANNELS.images).has(channel),
     ).toBe(true);
   }
   // Every allowlist names a channel on the list, so none is dead.
@@ -1915,4 +1999,314 @@ it("reads a delegated agent's transcript only under its own capability, by ids a
   ];
   for (const [channel, args] of refused)
     expect(oneWindowInvocationAllowed(channel, args)).toBe(false);
+});
+
+it("reads a delegated agent's child pages only under their own capability, as that computer's own bounded reads (CAN-9185)", () => {
+  expect([...oneWindowChannelsFor(['delegationPages'])]).toEqual([
+    'chat:read-delegation-page',
+    'chat:read-delegation-content',
+    'chat:read-delegation-blocks',
+  ]);
+  const older = new Set(
+    ONE_WINDOW_CAPABILITIES.filter((name) => name !== 'delegationPages'),
+  );
+  const scope = { projectId: 'shop', worktreeId: 'release', chatId: 'chat-1' };
+  const target = {
+    kind: 'delegation',
+    chatId: 'chat-1',
+    delegationId: 'del-1',
+    runGeneration: 2,
+  };
+  const page = { ...scope, target };
+  const content = {
+    ...page,
+    messageId: 'message-1',
+    blockOrdinal: 0,
+    field: 'output',
+    fieldSource: 'logical',
+    offset: 0,
+    limit: 4096,
+  };
+  const blocks = { ...page, messageId: 'message-1', limit: 16 };
+  const allowed: [string, unknown][] = [
+    ['chat:read-delegation-page', page],
+    ['chat:read-delegation-page', { ...page, cursor: 'c-1' }],
+    ['chat:read-delegation-content', content],
+    ['chat:read-delegation-blocks', blocks],
+    ['chat:read-delegation-blocks', { ...blocks, firstBlockOrdinal: 4 }],
+  ];
+  for (const [channel, read] of allowed) {
+    expect(oneWindowInvocationAllowed(channel, [read])).toBe(true);
+    expect(oneWindowInvocationAllowed(channel, [read], older)).toBe(false);
+    expect(oneWindowSendAllowed(channel, [read])).toBe(false);
+  }
+  const qualified = (id: string): string =>
+    `computer-Mb8kQz3Vh2xN0pRt5LwY7a:${id}`;
+  const sealed = {
+    projectId: 'pipeline-editor',
+    worktreeId: 'wf-0f8a3c1e-5b2d-4e6f-9a7b-1c2d3e4f5a6b',
+  };
+  const refused: [string, unknown[]][] = [
+    ['chat:read-delegation-page', []],
+    ['chat:read-delegation-page', [page, page]],
+    // No archived chat's delegate crosses.
+    [
+      'chat:read-delegation-page',
+      [{ ...page, archivedContainerId: 'release' }],
+    ],
+    // Only that computer's own task, chat, delegation and child row.
+    ['chat:read-delegation-page', [{ ...page, projectId: 'app-advisor' }]],
+    ['chat:read-delegation-page', [{ ...page, ...sealed }]],
+    [
+      'chat:read-delegation-page',
+      [
+        {
+          ...page,
+          chatId: qualified('chat-1'),
+          target: { ...target, chatId: qualified('chat-1') },
+        },
+      ],
+    ],
+    [
+      'chat:read-delegation-page',
+      [{ ...page, target: { ...target, delegationId: qualified('del-1') } }],
+    ],
+    [
+      'chat:read-delegation-content',
+      [{ ...content, messageId: qualified('message-1') }],
+    ],
+    // Each channel's own schema: its target is the chat's, its fields its own.
+    [
+      'chat:read-delegation-page',
+      [{ ...page, target: { ...target, chatId: 'chat-2' } }],
+    ],
+    [
+      'chat:read-delegation-page',
+      [{ ...page, target: { kind: 'primary', chatId: 'chat-1' } }],
+    ],
+    ['chat:read-delegation-page', [{ ...page, messageId: 'message-1' }]],
+    ['chat:read-delegation-content', [{ ...content, limit: 65_537 }]],
+    ['chat:read-delegation-content', [{ ...content, fieldSource: 'stored' }]],
+    ['chat:read-delegation-blocks', [{ ...blocks, limit: 0 }]],
+    [
+      'chat:read-delegation-blocks',
+      [{ ...blocks, cursor: 'c-1', firstBlockOrdinal: 4 }],
+    ],
+    ['chat:read-delegation-blocks', [{ ...blocks, projection: 'full' }]],
+  ];
+  for (const [channel, args] of refused)
+    expect(oneWindowInvocationAllowed(channel, args)).toBe(false);
+});
+
+it("reads a tool result's full output only under its own capability, by ids and its reference (CAN-9186)", () => {
+  expect([...oneWindowChannelsFor(['toolOutput'])].sort()).toEqual([
+    'chat:cancel-tool-output',
+    'chat:read-tool-output',
+  ]);
+  const older = new Set(
+    ONE_WINDOW_CAPABILITIES.filter((name) => name !== 'toolOutput'),
+  );
+  const read = {
+    projectId: 'shop',
+    worktreeId: 'release',
+    chatId: 'chat-1',
+    messageId: 'message-1',
+    toolUseId: 'tool-1',
+    requestId: 'request-1',
+    reference: {
+      version: 1,
+      artifactId: `sha256-v1-${'a'.repeat(64)}`,
+      byteLength: 100_000,
+      sha256: 'a'.repeat(64),
+      encoding: 'utf-8',
+      mediaType: 'text/plain',
+    },
+    offset: 0,
+    limit: 65536,
+  };
+  expect(oneWindowInvocationAllowed('chat:read-tool-output', [read])).toBe(
+    true,
+  );
+  expect(
+    oneWindowInvocationAllowed('chat:cancel-tool-output', [
+      { requestId: 'request-1' },
+    ]),
+  ).toBe(true);
+  for (const [channel, args] of [
+    ['chat:read-tool-output', [read]],
+    ['chat:cancel-tool-output', [{ requestId: 'request-1' }]],
+  ] as const) {
+    expect(oneWindowInvocationAllowed(channel, args, older)).toBe(false);
+    expect(oneWindowSendAllowed(channel, args)).toBe(false);
+  }
+  const refused: unknown[][] = [
+    [],
+    [read, read],
+    // Archived and standalone history stay off.
+    [{ ...read, archivedContainerId: 'archive-1' }],
+    [{ ...read, standaloneHistory: true }],
+    [{ ...read, path: '/Users/demo/.canopy/output.txt' }],
+    [{ ...read, reference: 'sha256-v1-a' }],
+    // A reference or page range the host would refuse is refused here too.
+    [{ ...read, reference: { ...read.reference, path: '/Users/demo/out' } }],
+    [{ ...read, reference: { version: 1, artifactId: 'sha256-v1-a' } }],
+    [{ ...read, offset: -1 }],
+    [{ ...read, offset: 1.5 }],
+    [{ ...read, limit: 3 }],
+    [{ ...read, limit: 65_537 }],
+    [{ ...read, limit: '65536' }],
+    [{ ...read, messageId: 'computer-Mb8kQz3Vh2xN0pRt5LwY7a:message-1' }],
+    [{ ...read, chatId: 'computer-Mb8kQz3Vh2xN0pRt5LwY7a:chat-1' }],
+    [{ ...read, projectId: 'app-advisor' }],
+    [{ projectId: 'shop', worktreeId: 'release', chatId: 'chat-1' }],
+    // A workflow assistant's sealed scope, current or legacy, isn't a task.
+    [
+      {
+        ...read,
+        projectId: 'pipeline-editor',
+        worktreeId: 'wf-0f8a3c1e-5b2d-4e6f-9a7b-1c2d3e4f5a6b',
+      },
+    ],
+    [
+      {
+        ...read,
+        projectId: 'pipeline-editor',
+        worktreeId: 'wf-legacy-0f8a3c1e-5b2d-4e6f-9a7b-1c2d3e4f5a6b',
+      },
+    ],
+    [
+      {
+        ...read,
+        projectId: 'pipeline-editor',
+        worktreeId: 'wf-legacy-quarantine-v1',
+      },
+    ],
+  ];
+  for (const args of refused)
+    expect(oneWindowInvocationAllowed('chat:read-tool-output', args)).toBe(
+      false,
+    );
+  // A real project named like the sentinel, with its own worktree, reads.
+  expect(
+    oneWindowInvocationAllowed('chat:read-tool-output', [
+      { ...read, projectId: 'pipeline-editor' },
+    ]),
+  ).toBe(true);
+  expect(
+    oneWindowInvocationAllowed('chat:cancel-tool-output', [
+      { requestId: 'request-1', chatId: 'chat-1' },
+    ]),
+  ).toBe(false);
+});
+
+it("reads a tool result's visual only under its own capability, by ids and its reference (CAN-9383)", () => {
+  expect([...oneWindowChannelsFor(['chatVisuals'])]).toEqual([
+    'chat:read-visual',
+  ]);
+  const older = new Set(
+    ONE_WINDOW_CAPABILITIES.filter((name) => name !== 'chatVisuals'),
+  );
+  const read = {
+    projectId: 'shop',
+    worktreeId: 'release',
+    chatId: 'chat-1',
+    messageId: 'message-1',
+    toolUseId: 'tool-1',
+    reference: {
+      version: 1,
+      visualId: 'vis_0f8a3c1e-5b2d-4e6f-9a7b-1c2d3e4f5a6b',
+      artifactId: `sha256-v1-${'b'.repeat(64)}`,
+      byteLength: 4096,
+      sha256: 'b'.repeat(64),
+      mediaType: 'text/html',
+      title: 'Latency by region',
+      maxHeight: 480,
+      heights: [[720, 360]],
+    },
+    offset: 0,
+    limit: 1_048_576,
+  };
+  expect(oneWindowInvocationAllowed('chat:read-visual', [read])).toBe(true);
+  // A host that didn't announce it isn't asked, and it's never a send.
+  expect(oneWindowInvocationAllowed('chat:read-visual', [read], older)).toBe(
+    false,
+  );
+  expect(oneWindowSendAllowed('chat:read-visual', [read])).toBe(false);
+  const refused: unknown[][] = [
+    [],
+    [read, read],
+    // Archived and standalone history stay off.
+    [{ ...read, archivedContainerId: 'archive-1' }],
+    [{ ...read, standaloneHistory: true }],
+    [{ ...read, path: '/Users/demo/.canopy/visual.html' }],
+    // A reference or range the host would refuse is refused here too.
+    [{ ...read, reference: { ...read.reference, path: '/Users/demo/v' } }],
+    [{ ...read, reference: { ...read.reference, mediaType: 'image/svg' } }],
+    [{ ...read, reference: { ...read.reference, visualId: '../v' } }],
+    // An artifact id its digest doesn't name, or a range past the visual.
+    [{ ...read, reference: { ...read.reference, artifactId: 'sha256-v1-c' } }],
+    [{ ...read, offset: 4097 }],
+    [{ ...read, offset: -1 }],
+    [{ ...read, limit: 0 }],
+    [{ ...read, limit: 1_048_577 }],
+    [{ ...read, toolUseId: 'computer-Mb8kQz3Vh2xN0pRt5LwY7a:tool-1' }],
+    [{ ...read, projectId: 'app-advisor' }],
+    // A workflow assistant's sealed scope isn't a task (CAN-9469).
+    [
+      {
+        ...read,
+        projectId: 'pipeline-editor',
+        worktreeId: 'wf-0f8a3c1e-5b2d-4e6f-9a7b-1c2d3e4f5a6b',
+      },
+    ],
+  ];
+  for (const args of refused)
+    expect(oneWindowInvocationAllowed('chat:read-visual', args)).toBe(false);
+});
+
+it("reads a chat's saved image only under its own capability, by ids alone (CAN-9186)", () => {
+  expect([...oneWindowChannelsFor(['images'])]).toEqual([
+    'chat:read-image-block',
+  ]);
+  const older = new Set(
+    ONE_WINDOW_CAPABILITIES.filter((name) => name !== 'images'),
+  );
+  const read = {
+    projectId: 'shop',
+    worktreeId: 'release',
+    chatId: 'chat-1',
+    messageId: 'message-1',
+    blockOrdinal: 0,
+  };
+  expect(oneWindowInvocationAllowed('chat:read-image-block', [read])).toBe(
+    true,
+  );
+  expect(
+    oneWindowInvocationAllowed('chat:read-image-block', [read], older),
+  ).toBe(false);
+  expect(oneWindowSendAllowed('chat:read-image-block', [read])).toBe(false);
+  const refused: unknown[][] = [
+    [],
+    [read, read],
+    [{ ...read, path: '/Users/demo/.codex/generated_images/a.png' }],
+    [{ ...read, blockOrdinal: -1 }],
+    [{ ...read, blockOrdinal: 1.5 }],
+    [{ ...read, blockOrdinal: '0' }],
+    [{ ...read, messageId: 'computer-Mb8kQz3Vh2xN0pRt5LwY7a:message-1' }],
+    [{ ...read, chatId: 'computer-Mb8kQz3Vh2xN0pRt5LwY7a:chat-1' }],
+    [{ ...read, projectId: 'app-advisor' }],
+    [{ projectId: 'shop', worktreeId: 'release', chatId: 'chat-1' }],
+    // A workflow assistant's sealed scope isn't a task (CAN-9469).
+    [
+      {
+        ...read,
+        projectId: 'pipeline-editor',
+        worktreeId: 'wf-0f8a3c1e-5b2d-4e6f-9a7b-1c2d3e4f5a6b',
+      },
+    ],
+  ];
+  for (const args of refused)
+    expect(oneWindowInvocationAllowed('chat:read-image-block', args)).toBe(
+      false,
+    );
 });

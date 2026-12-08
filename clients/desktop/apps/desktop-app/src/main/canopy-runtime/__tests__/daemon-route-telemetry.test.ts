@@ -28,6 +28,22 @@ import {
   recordDaemonRoute,
   recordDaemonRouteDecision,
 } from '../daemon-route-telemetry';
+import type * as MemoryReadsAccessModule from '../electron-daemon-access';
+import type * as MemoryReadsAdapterModule from '../core-memory-maintenance-adapter';
+import type * as MemoryReadsClientModule from '@canopy/core-client';
+import type * as MemoryReadsConnectionModule from '../electron-daemon-connection';
+import type * as MemoryReadsDaemonModule from '../../../../../core-daemon/src/memory-maintenance-reads';
+import type * as MemoryReadsFsModule from 'node:fs';
+import type * as MemoryReadsHealthModule from '../electron-daemon-health';
+import type * as MemoryReadsIdentityModule from '../desktop-runtime-identity';
+import type * as MemoryReadsIpcCallerModule from '../desktop-ipc-caller';
+import type * as MemoryReadsPathModule from 'node:path';
+import type * as MemoryReadsPlatformModule from '@canopy/core-platform';
+import type * as MemoryReadsProtocolModule from '@canopy/protocol/canopy-core';
+import type * as MemoryReadsRouteModule from '../../lib/daemon-memory-maintenance-read-route';
+import type * as MemoryReadsRuntimeModule from '@canopy/core-runtime';
+import type * as MemoryReadsScopeModule from '../../memory/local/scope-resolver';
+import type * as MemoryReadsSidebarModule from '../../lib/sidebar-items';
 
 const settle = (): Promise<void> =>
   new Promise((resolve) => setImmediate(resolve));
@@ -597,6 +613,878 @@ describe('daemon route outcome telemetry (CAN-5093)', () => {
         route_reason: 'other',
       },
     ]);
+  });
+
+  /**
+   * Electron main lists a memory scope's snapshots on its daemon session on
+   * macOS and Linux (CAN-9056). Memory an account replica holds stays in
+   * process, without asking the daemon. A host that isn't listed (Windows), a
+   * daemon latched unreachable, a daemon host that can't be set up, an
+   * unreachable daemon, a session that closes under the read and a read refused
+   * for a lapsed lease or by a daemon that doesn't serve it all read in process;
+   * any other refusal is the answer and reads nothing in process.
+   */
+  // The CAN-9056 cases load the route and everything it reaches in their own
+  // module registry and spy on its collaborators there, restoring the spies
+  // after each case, so no module mock leaks into the other rows of this file.
+  describe('memory snapshot list on the daemon route (CAN-9056)', () => {
+    type CanopyErrorPayload = MemoryReadsProtocolModule.CanopyErrorPayload;
+    type CanopyHandlerContext = MemoryReadsRuntimeModule.CanopyHandlerContext;
+    type CoreMemoryMaintenanceHost =
+      MemoryReadsAdapterModule.CoreMemoryMaintenanceHost;
+    type MemorySnapshotListResult =
+      MemoryReadsProtocolModule.MemorySnapshotListResult;
+    type MemoryTarget = MemoryReadsProtocolModule.MemoryTarget;
+
+    // Plain values the case tables use while the file is collected.
+    const { mkdirSync, rmSync, symlinkSync, writeFileSync } =
+      jest.requireActual<typeof MemoryReadsFsModule>('node:fs');
+    const nodePath =
+      jest.requireActual<typeof MemoryReadsPathModule>('node:path');
+    const join = (...parts: string[]): string => nodePath.join(...parts);
+    const { LOCAL_DESKTOP_AUTHORITY_ID } = jest.requireActual<
+      typeof MemoryReadsIdentityModule
+    >('../desktop-runtime-identity');
+    const { remoteBridgeCaller } = jest.requireActual<
+      typeof MemoryReadsIpcCallerModule
+    >('../desktop-ipc-caller');
+
+    let access: typeof MemoryReadsAccessModule;
+    let health: typeof MemoryReadsHealthModule;
+    let platform: typeof MemoryReadsPlatformModule;
+    let sidebar: typeof MemoryReadsSidebarModule;
+    // main's project check imports the sidebar when it runs, from the file's
+    // own registry, so that copy is spied on too.
+    let sidebarAtCall: typeof MemoryReadsSidebarModule;
+    let CanopyClientError: typeof MemoryReadsClientModule.CanopyClientError;
+    let canopyPermissionDeniedError: typeof MemoryReadsRuntimeModule.canopyPermissionDeniedError;
+    let MemorySnapshotListResultSchema: typeof MemoryReadsProtocolModule.MemorySnapshotListResultSchema;
+    let createDaemonMemoryMaintenanceReadModule: typeof MemoryReadsDaemonModule.createDaemonMemoryMaintenanceReadModule;
+    let DAEMON_MEMORY_MAINTENANCE_READ_PLATFORMS: typeof MemoryReadsRouteModule.DAEMON_MEMORY_MAINTENANCE_READ_PLATFORMS;
+    let listMemorySnapshotsInDaemon: typeof MemoryReadsRouteModule.listMemorySnapshotsInDaemon;
+    let resolveLocalMemoryScope: typeof MemoryReadsScopeModule.resolveLocalMemoryScope;
+    let setLocalMemoryReplicaLocator: typeof MemoryReadsScopeModule.setLocalMemoryReplicaLocator;
+    let createCoreMemoryMaintenanceAdapter: typeof MemoryReadsAdapterModule.createCoreMemoryMaintenanceAdapter;
+    let markUnreachable: typeof MemoryReadsConnectionModule.markUnreachable;
+
+    beforeAll(async () => {
+      sidebarAtCall = await import('../../lib/sidebar-items');
+      await jest.isolateModulesAsync(async () => {
+        access = await import('../electron-daemon-access');
+        health = await import('../electron-daemon-health');
+        platform = await import('@canopy/core-platform');
+        sidebar = await import('../../lib/sidebar-items');
+        ({ CanopyClientError } = await import('@canopy/core-client'));
+        ({ canopyPermissionDeniedError } =
+          await import('@canopy/core-runtime'));
+        ({ MemorySnapshotListResultSchema } =
+          await import('@canopy/protocol/canopy-core'));
+        ({ createDaemonMemoryMaintenanceReadModule } =
+          await import('../../../../../core-daemon/src/memory-maintenance-reads'));
+        ({
+          DAEMON_MEMORY_MAINTENANCE_READ_PLATFORMS,
+          listMemorySnapshotsInDaemon,
+        } = await import('../../lib/daemon-memory-maintenance-read-route'));
+        ({ resolveLocalMemoryScope, setLocalMemoryReplicaLocator } =
+          await import('../../memory/local/scope-resolver'));
+        ({ createCoreMemoryMaintenanceAdapter } =
+          await import('../core-memory-maintenance-adapter'));
+        ({ markUnreachable } = await import('../electron-daemon-connection'));
+      });
+    });
+
+    const mockGet = jest.fn<Promise<{ client: unknown }>, [unknown, unknown]>();
+    const mockFilesContext = jest.fn<Promise<unknown>, []>();
+    const mockNoteFallback = jest.fn();
+    let mockLatched = false;
+    let mockPlatform = 'darwin';
+    const mockReadAllSidebarItems = jest.fn<
+      Promise<{ items: Array<{ id: string }> }>,
+      unknown[]
+    >();
+    const spies: jest.SpyInstance[] = [];
+
+    beforeEach(() => {
+      spies.push(
+        jest.spyOn(access, 'getElectronDaemonConnections').mockImplementation(
+          () =>
+            ({
+              get: (caller: unknown, signal: unknown) =>
+                mockGet(caller, signal),
+            }) as unknown as ReturnType<
+              typeof access.getElectronDaemonConnections
+            >,
+        ),
+        jest
+          .spyOn(access, 'getElectronDaemonFilesContext')
+          .mockImplementation(
+            () =>
+              mockFilesContext() as ReturnType<
+                typeof access.getElectronDaemonFilesContext
+              >,
+          ),
+        jest.spyOn(health, 'getElectronDaemonHealth').mockImplementation(
+          () =>
+            ({
+              setConsumerEnabled: (): void => undefined,
+              isLatched: (): boolean => mockLatched,
+              noteFallback: (...args: unknown[]): void => {
+                mockNoteFallback(...args);
+              },
+            }) as unknown as ReturnType<typeof health.getElectronDaemonHealth>,
+        ),
+        jest
+          .spyOn(platform, 'hostPlatformOperatingSystem')
+          .mockImplementation(
+            () =>
+              mockPlatform as ReturnType<
+                typeof platform.hostPlatformOperatingSystem
+              >,
+          ),
+        jest
+          .spyOn(sidebar, 'readAllSidebarItems')
+          .mockImplementation(
+            (...args: unknown[]) =>
+              mockReadAllSidebarItems(...args) as unknown as ReturnType<
+                typeof sidebar.readAllSidebarItems
+              >,
+          ),
+        jest
+          .spyOn(sidebarAtCall, 'readAllSidebarItems')
+          .mockImplementation(
+            (...args: unknown[]) =>
+              mockReadAllSidebarItems(...args) as unknown as ReturnType<
+                typeof sidebarAtCall.readAllSidebarItems
+              >,
+          ),
+      );
+    });
+
+    afterEach(() => {
+      for (const spy of spies.splice(0)) spy.mockRestore();
+    });
+
+    const USER: MemoryTarget = { scope: 'user' };
+    const WORKSPACE: MemoryTarget = { scope: 'workspace', workspaceId: 'ws' };
+
+    const IN_PROCESS: MemorySnapshotListResult = {
+      revision: '0'.repeat(32),
+      snapshots: [],
+    };
+    const ON_DAEMON: MemorySnapshotListResult = {
+      revision: '1'.repeat(32),
+      snapshots: [
+        {
+          snapshotId: '2026-12-04T10-00-00-000Z-0123abcd',
+          createdAt: '2026-12-04T10:00:00.000Z',
+          reason: 'rebuild',
+          topicCount: 2,
+        },
+      ],
+    };
+
+    const mockListInProcess = jest.fn<Promise<MemorySnapshotListResult>, []>();
+    const list = (target: MemoryTarget = USER): Promise<unknown> =>
+      listMemorySnapshotsInDaemon(target, () => mockListInProcess());
+
+    /** A daemon session double; `query` answers with `answer`. */
+    function session(
+      answer: () => Promise<unknown>,
+      signal: AbortSignal = new AbortController().signal,
+    ): { client: unknown; query: jest.Mock } {
+      const query = jest.fn<Promise<unknown>, [string, unknown]>(() =>
+        answer(),
+      );
+      return { client: { query, signal }, query };
+    }
+
+    beforeEach(() => {
+      mockGet.mockReset();
+      mockFilesContext.mockReset().mockResolvedValue({
+        authorityId: 'local',
+        canonicalDataRoot: '/data',
+      });
+      mockNoteFallback.mockReset();
+      mockListInProcess.mockReset().mockResolvedValue(IN_PROCESS);
+      mockLatched = false;
+      mockPlatform = 'darwin';
+    });
+
+    afterEach(() => {
+      setLocalMemoryReplicaLocator(null);
+    });
+
+    it('selects macOS and Linux, and keeps Windows in process', () => {
+      expect(DAEMON_MEMORY_MAINTENANCE_READ_PLATFORMS).toEqual({
+        darwin: true,
+        linux: true,
+        win32: false,
+      });
+    });
+
+    it.each([
+      ['darwin', USER],
+      ['linux', USER],
+      ['darwin', WORKSPACE],
+      ['linux', WORKSPACE],
+    ])(
+      'lists on the daemon session on %s for %o, with only the memory read grant',
+      async (platform, target) => {
+        mockPlatform = platform;
+        const daemon = session(() => Promise.resolve(ON_DAEMON));
+        mockGet.mockResolvedValue({ client: daemon.client });
+
+        await expect(list(target)).resolves.toEqual(ON_DAEMON);
+        expect(daemon.query).toHaveBeenCalledWith('core.memory.snapshot.list', {
+          target,
+        });
+        expect(mockGet.mock.calls[0]?.[0]).toEqual({
+          principalId: 'local-desktop-user',
+          clientInstanceId: 'electron-main:memory-reads',
+          authorityId: 'local',
+          interfaceKind: 'desktop',
+          grants: ['core.memory.read'],
+        });
+        expect(mockListInProcess).not.toHaveBeenCalled();
+      },
+    );
+
+    it('reads in process on Windows, where the route is not selected, without asking the daemon', async () => {
+      mockPlatform = 'win32';
+      await expect(list()).resolves.toEqual(IN_PROCESS);
+      expect(mockListInProcess).toHaveBeenCalledTimes(1);
+      expect(mockGet).not.toHaveBeenCalled();
+    });
+
+    it('reads in process on a host the table does not list', async () => {
+      mockPlatform = 'freebsd';
+      await expect(list()).resolves.toEqual(IN_PROCESS);
+      expect(mockGet).not.toHaveBeenCalled();
+    });
+
+    it('reads in process while the daemon is latched unreachable, without asking it', async () => {
+      mockLatched = true;
+      await expect(list()).resolves.toEqual(IN_PROCESS);
+      expect(mockGet).not.toHaveBeenCalled();
+    });
+
+    it('reads in process when the daemon is unreachable, and notes the fallback', async () => {
+      mockGet.mockRejectedValue(
+        markUnreachable(new Error('down'), 'connection_lost'),
+      );
+      await expect(list()).resolves.toEqual(IN_PROCESS);
+      expect(mockNoteFallback).toHaveBeenCalledWith(
+        'memory_reads',
+        'connection_lost',
+      );
+    });
+
+    it('reads in process when the daemon host cannot be set up, and notes the fallback', async () => {
+      mockFilesContext.mockRejectedValue(new Error('no prepared data root'));
+      await expect(list()).resolves.toEqual(IN_PROCESS);
+      expect(mockGet).not.toHaveBeenCalled();
+      expect(mockNoteFallback).toHaveBeenCalledWith(
+        'memory_reads',
+        'host_unavailable',
+      );
+    });
+
+    it('reads in process when the session closes under the read', async () => {
+      const closed = new AbortController();
+      const daemon = session(() => {
+        closed.abort();
+        return Promise.reject(new Error('session closed'));
+      }, closed.signal);
+      mockGet.mockResolvedValue({ client: daemon.client });
+      await expect(list()).resolves.toEqual(IN_PROCESS);
+      expect(mockNoteFallback).toHaveBeenCalledWith(
+        'memory_reads',
+        'connection_lost',
+      );
+    });
+
+    it.each<[string, CanopyErrorPayload]>([
+      [
+        'a lapsed lease',
+        {
+          kind: 'not_found',
+          message:
+            'This operation requires a live client lease on this connection.',
+          retry: { kind: 'never' },
+        },
+      ],
+      [
+        'a daemon that does not read project memory',
+        {
+          kind: 'capability_unavailable',
+          message: 'This service does not read project memory.',
+          retry: { kind: 'never' },
+        },
+      ],
+    ])(
+      'reads in process when the daemon refuses for %s',
+      async (_label, payload) => {
+        const daemon = session(() =>
+          Promise.reject(new CanopyClientError(payload)),
+        );
+        mockGet.mockResolvedValue({ client: daemon.client });
+        await expect(list(WORKSPACE)).resolves.toEqual(IN_PROCESS);
+        expect(daemon.query).toHaveBeenCalledTimes(1);
+        expect(mockListInProcess).toHaveBeenCalledTimes(1);
+      },
+    );
+
+    it("answers the daemon's permission_denied refusal and reads nothing in process", async () => {
+      const daemon = session(() =>
+        Promise.reject(
+          new CanopyClientError(
+            canopyPermissionDeniedError('core.memory.read is required.')
+              .payload,
+          ),
+        ),
+      );
+      mockGet.mockResolvedValue({ client: daemon.client });
+      await expect(list()).rejects.toMatchObject({
+        payload: { kind: 'permission_denied' },
+      });
+      expect(mockListInProcess).not.toHaveBeenCalled();
+      expect(mockNoteFallback).not.toHaveBeenCalled();
+    });
+
+    describe('account replicas', () => {
+      const WINDOW_CALLER = {
+        principalId: 'local-desktop-user',
+        clientInstanceId: 'electron-web-contents:1',
+        authorityId: LOCAL_DESKTOP_AUTHORITY_ID,
+        interfaceKind: 'desktop',
+        grants: ['core.memory.read'],
+      } as const;
+
+      /** The adapter over main's own scope resolution, with fixed answers. */
+      function adapter(): {
+        queries: ReturnType<
+          typeof createCoreMemoryMaintenanceAdapter
+        >['queries'];
+        listSnapshots: jest.Mock;
+      } {
+        const listSnapshots = jest.fn(() => Promise.resolve([]));
+        const host: Pick<
+          CoreMemoryMaintenanceHost,
+          | 'workspaceExists'
+          | 'isDeviceLocal'
+          | 'replaceableFiles'
+          | 'listSnapshots'
+        > = {
+          workspaceExists: (workspaceId) =>
+            Promise.resolve(workspaceId === 'ws'),
+          isDeviceLocal: (scope) =>
+            Promise.resolve(
+              resolveLocalMemoryScope(scope).location === 'device-local',
+            ),
+          replaceableFiles: () => Promise.resolve([]),
+          listSnapshots,
+        };
+        const { queries } = createCoreMemoryMaintenanceAdapter({
+          ...host,
+          consolidateNow: () => Promise.reject(new Error('unused')),
+          rebuild: () => Promise.reject(new Error('unused')),
+          restoreSnapshot: () => Promise.reject(new Error('unused')),
+          importSources: () => Promise.reject(new Error('unused')),
+          importExternal: () => Promise.reject(new Error('unused')),
+        });
+        return { queries, listSnapshots };
+      }
+
+      it.each([USER, WORKSPACE])(
+        'reads %o in process when an account replica holds it, never asking the daemon',
+        async (target) => {
+          setLocalMemoryReplicaLocator({
+            signedInAccountId: () => 'account-1',
+            replicaDir: () => '/replicas/account-1/scope',
+          });
+          const daemon = session(() => Promise.resolve(ON_DAEMON));
+          mockGet.mockResolvedValue({ client: daemon.client });
+          const { queries, listSnapshots } = adapter();
+
+          await queries?.['core.memory.snapshot.list']?.({ target }, {
+            caller: WINDOW_CALLER,
+          } as unknown as CanopyHandlerContext);
+
+          expect(listSnapshots).toHaveBeenCalledTimes(1);
+          expect(mockGet).not.toHaveBeenCalled();
+          expect(daemon.query).not.toHaveBeenCalled();
+        },
+      );
+
+      it.each([USER, WORKSPACE])(
+        "routes %o to the daemon when it is in this device's folder",
+        async (target) => {
+          const daemon = session(() => Promise.resolve(ON_DAEMON));
+          mockGet.mockResolvedValue({ client: daemon.client });
+          const { queries, listSnapshots } = adapter();
+
+          await expect(
+            queries?.['core.memory.snapshot.list']?.({ target }, {
+              caller: WINDOW_CALLER,
+            } as unknown as CanopyHandlerContext),
+          ).resolves.toEqual(ON_DAEMON);
+
+          expect(daemon.query).toHaveBeenCalledWith(
+            'core.memory.snapshot.list',
+            {
+              target,
+            },
+          );
+          expect(listSnapshots).not.toHaveBeenCalled();
+        },
+      );
+    });
+
+    /**
+     * Only Electron main's own windows take the daemon route for the memory
+     * snapshot list (CAN-9056): the window IPC caller and the main and App
+     * Advisor windows' renderer relay. A remote device's bridge, an agent action
+     * (the Orchestrator's memory actions among them), any other client,
+     * interface, principal or authority and a missing caller are answered in
+     * process, and the daemon is never asked.
+     */
+    describe('only main windows take the route', () => {
+      const TARGET: MemoryTarget = { scope: 'user' };
+
+      const LOCAL_CALLER = {
+        principalId: 'local-desktop-user',
+        clientInstanceId: 'electron-web-contents:1',
+        authorityId: LOCAL_DESKTOP_AUTHORITY_ID,
+        interfaceKind: 'desktop',
+        grants: ['core.memory.read'],
+      } as const;
+      /** The renderer relay's caller for the main window, as the relay dispatches it. */
+      const RELAY_MAIN = {
+        ...LOCAL_CALLER,
+        principalId: 'local-desktop-renderer:main',
+        clientInstanceId: 'renderer-relay:00000000-0000-4000-8000-000000000003',
+      } as const;
+
+      const listSnapshots = jest.fn(() => Promise.resolve([]));
+
+      function snapshotList(): (
+        context: CanopyHandlerContext,
+      ) => Promise<unknown> | undefined {
+        const { queries } = createCoreMemoryMaintenanceAdapter({
+          workspaceExists: () => Promise.resolve(true),
+          isDeviceLocal: () => Promise.resolve(true),
+          replaceableFiles: () => Promise.resolve([]),
+          listSnapshots,
+          consolidateNow: () => Promise.reject(new Error('unused')),
+          rebuild: () => Promise.reject(new Error('unused')),
+          restoreSnapshot: () => Promise.reject(new Error('unused')),
+          importSources: () => Promise.reject(new Error('unused')),
+          importExternal: () => Promise.reject(new Error('unused')),
+        });
+        return (context) =>
+          Promise.resolve(
+            queries?.['core.memory.snapshot.list']?.(
+              { target: TARGET },
+              context,
+            ),
+          );
+      }
+
+      /** A daemon session that would answer, so a routed read reaches it. */
+      function daemonAnswers(): jest.Mock {
+        const query = jest.fn(() =>
+          Promise.resolve({ revision: '0'.repeat(32), snapshots: [] }),
+        );
+        mockGet.mockResolvedValue({
+          client: { query, signal: new AbortController().signal },
+        });
+        return query;
+      }
+
+      beforeEach(() => {
+        mockGet.mockReset();
+        mockFilesContext.mockReset().mockResolvedValue({
+          authorityId: 'local',
+          canonicalDataRoot: '/data',
+        });
+        listSnapshots.mockClear();
+      });
+
+      it.each([
+        [
+          "a remote device's bridge",
+          {
+            caller: remoteBridgeCaller(
+              { controllerDeviceId: 'phone-1', bridgeId: 7 },
+              ['core.memory.read'],
+            ),
+          },
+        ],
+        [
+          'another principal',
+          { caller: { ...LOCAL_CALLER, principalId: 'another-principal' } },
+        ],
+        [
+          'the local principal on another authority',
+          { caller: { ...LOCAL_CALLER, authorityId: 'another-authority' } },
+        ],
+        [
+          // The shape agentActionCaller presents for every agent action, the
+          // Orchestrator's memory actions included.
+          'an agent action',
+          {
+            caller: {
+              principalId: 'local-desktop-user',
+              clientInstanceId: 'agent-action:chat-1',
+              authorityId: LOCAL_DESKTOP_AUTHORITY_ID,
+              interfaceKind: 'mcp',
+              grants: ['core.memory.read'],
+            },
+          },
+        ],
+        [
+          'a non-window client of the local principal',
+          {
+            caller: {
+              ...LOCAL_CALLER,
+              clientInstanceId: 'electron-main:other',
+            },
+          },
+        ],
+        [
+          'a window client on another interface',
+          { caller: { ...LOCAL_CALLER, interfaceKind: 'mcp' } },
+        ],
+        [
+          'a relay surface of no main window',
+          {
+            caller: {
+              ...RELAY_MAIN,
+              principalId: 'local-desktop-renderer:other',
+            },
+          },
+        ],
+        ['a context without a caller', {}],
+      ])(
+        'lists the snapshots of %s in process, never asking the daemon',
+        async (_label, context) => {
+          const query = daemonAnswers();
+
+          await snapshotList()(context as CanopyHandlerContext);
+
+          expect(listSnapshots).toHaveBeenCalledTimes(1);
+          expect(mockGet).not.toHaveBeenCalled();
+          expect(query).not.toHaveBeenCalled();
+        },
+      );
+
+      it.each([
+        ["the main window's IPC caller", LOCAL_CALLER],
+        ["the main window's relay", RELAY_MAIN],
+        [
+          "the App Advisor window's relay",
+          { ...RELAY_MAIN, principalId: 'local-desktop-renderer:app-advisor' },
+        ],
+      ])(
+        'routes the snapshot list of %s to the daemon',
+        async (_label, caller) => {
+          const query = daemonAnswers();
+
+          await snapshotList()({ caller } as unknown as CanopyHandlerContext);
+
+          expect(query).toHaveBeenCalledWith('core.memory.snapshot.list', {
+            target: TARGET,
+          });
+          expect(listSnapshots).not.toHaveBeenCalled();
+        },
+      );
+    });
+
+    /**
+     * CAN-9056: the daemon lists a memory scope's snapshots from the same
+     * device-local folder Electron main reads, and answers what main answers.
+     * Over one real data root with an index, a topic, pending and consolidated
+     * inbox notes, an import, two readable snapshots and two damaged ones, main's
+     * `core.memory.snapshot.list` and the daemon's read module return the same
+     * revision and snapshots, newest first. Main's own project check still reads
+     * the sidebar with its removal cleanup: it never asks to skip it.
+     */
+    describe('main and the daemon answer the same', () => {
+      const dataRoot = (): string => {
+        const root = process.env.CANOPY_DATA_DIR?.trim();
+        if (!root) throw new Error('CANOPY_DATA_DIR is not set');
+        return root;
+      };
+
+      const context = {
+        requestId: 'memory-maintenance-daemon-golden',
+        caller: {
+          principalId: 'local-desktop-user',
+          clientInstanceId: 'memory-maintenance-daemon-golden',
+          authorityId: 'local',
+          interfaceKind: 'desktop',
+          grants: ['core.memory.read'],
+        },
+        metadata: {},
+        signal: new AbortController().signal,
+      } as unknown as CanopyHandlerContext;
+
+      const NEWER = '2026-12-04T10-00-00-000Z-0123abcd';
+      const OLDER = '2026-12-03T10-00-00-000Z-4567cdef';
+      const DAMAGED = '2026-12-02T10-00-00-000Z-89abcdef';
+      const MISSING_TOPIC = '2026-12-01T10-00-00-000Z-fedcba98';
+
+      function write(path: string, content: string): void {
+        mkdirSync(join(path, '..'), { recursive: true });
+        writeFileSync(path, content);
+      }
+
+      function snapshot(
+        memory: string,
+        id: string,
+        manifest: unknown,
+        topics: string[],
+      ): void {
+        const dir = join(memory, '.snapshots', id);
+        write(join(dir, 'MEMORY.md'), '# Memory\n');
+        for (const topic of topics)
+          write(join(dir, 'topics', topic), `# ${topic}\n`);
+        write(join(dir, 'snapshot.json'), JSON.stringify(manifest));
+      }
+
+      function seed(memory: string): void {
+        write(join(memory, 'MEMORY.md'), '# Memory\n');
+        write(join(memory, 'topics', 'a.md'), '# A\n');
+        write(join(memory, 'topics', '.hidden.md'), 'not a topic\n');
+        write(join(memory, 'inbox', 'note.md'), 'note\n');
+        write(join(memory, 'inbox', '.consolidated', 'old.md'), 'old\n');
+        write(join(memory, 'imported', 'import.md'), 'import\n');
+        write(join(memory, 'imported', '.consolidated', 'done.md'), 'done\n');
+        const manifest = (
+          createdAt: string,
+          reason: string,
+          topics: string[],
+        ): Record<string, unknown> => ({
+          version: 1,
+          createdAt,
+          reason,
+          hasIndex: true,
+          topics,
+        });
+        snapshot(
+          memory,
+          NEWER,
+          manifest('2026-12-04T10:00:00.000Z', 'rebuild', ['a.md', 'b.md']),
+          ['a.md', 'b.md'],
+        );
+        snapshot(
+          memory,
+          OLDER,
+          manifest('2026-12-03T10:00:00.000Z', 'consolidation', ['a.md']),
+          ['a.md'],
+        );
+        // An unreadable manifest, and one that lists a topic it lacks.
+        snapshot(memory, DAMAGED, { version: 2 }, []);
+        snapshot(
+          memory,
+          MISSING_TOPIC,
+          manifest('2026-12-01T10:00:00.000Z', 'sync', ['gone.md']),
+          [],
+        );
+        mkdirSync(join(memory, '.snapshots', 'not-a-snapshot'), {
+          recursive: true,
+        });
+      }
+
+      /** Both sides list the projects main's sidebar lists: here, only `ws`. */
+      async function bothSides(
+        target: MemoryTarget,
+      ): Promise<{ main: unknown; daemon: unknown }> {
+        mockReadAllSidebarItems.mockResolvedValue({ items: [{ id: 'ws' }] });
+        const main = await createCoreMemoryMaintenanceAdapter().queries?.[
+          'core.memory.snapshot.list'
+        ]?.({ target }, context);
+        const daemon = await createDaemonMemoryMaintenanceReadModule({
+          dataRoot: dataRoot(),
+          workspaceKnown: (workspaceId) =>
+            Promise.resolve(workspaceId === 'ws'),
+        }).handlers.queries['core.memory.snapshot.list']?.({ target }, context);
+        return { main, daemon };
+      }
+
+      /** Both sides' refusal, as a comparable payload. */
+      async function bothRefuse(
+        target: MemoryTarget,
+      ): Promise<{ main: unknown; daemon: unknown }> {
+        const payload = (read: unknown): Promise<unknown> =>
+          Promise.resolve(read).then(
+            () => 'answered',
+            (error: { payload?: unknown }) => error.payload,
+          );
+        mockReadAllSidebarItems.mockResolvedValue({ items: [{ id: 'ws' }] });
+        return {
+          main: await payload(
+            createCoreMemoryMaintenanceAdapter().queries?.[
+              'core.memory.snapshot.list'
+            ]?.({ target }, context),
+          ),
+          daemon: await payload(
+            createDaemonMemoryMaintenanceReadModule({
+              dataRoot: dataRoot(),
+              workspaceKnown: (workspaceId) =>
+                Promise.resolve(workspaceId === 'ws'),
+            }).handlers.queries['core.memory.snapshot.list']?.(
+              { target },
+              context,
+            ),
+          ),
+        };
+      }
+
+      beforeEach(() => {
+        // The daemon route keeps Windows in process, so main's read stays local.
+        mockPlatform = 'win32';
+        mockReadAllSidebarItems.mockReset().mockResolvedValue({ items: [] });
+      });
+
+      afterEach(() => {
+        rmSync(join(dataRoot(), 'memory'), { recursive: true, force: true });
+        rmSync(join(dataRoot(), 'workspaces', 'ws', 'memory'), {
+          recursive: true,
+          force: true,
+        });
+      });
+
+      it("answers main's revision and readable snapshots for user memory, newest first", async () => {
+        seed(join(dataRoot(), 'memory'));
+
+        const { main, daemon } = await bothSides({ scope: 'user' });
+
+        expect(daemon).toEqual(main);
+        const answer = MemorySnapshotListResultSchema.parse(main);
+        expect(answer.revision).toMatch(/^[0-9a-f]{32}$/);
+        expect(answer).toMatchObject({
+          snapshots: [
+            {
+              snapshotId: NEWER,
+              createdAt: '2026-12-04T10:00:00.000Z',
+              reason: 'rebuild',
+              topicCount: 2,
+            },
+            {
+              snapshotId: OLDER,
+              createdAt: '2026-12-03T10:00:00.000Z',
+              reason: 'consolidation',
+              topicCount: 1,
+            },
+          ],
+        });
+      });
+
+      it("answers main's empty list and revision for user memory with no folder", async () => {
+        const { main, daemon } = await bothSides({ scope: 'user' });
+
+        expect(daemon).toEqual(main);
+        expect(main).toMatchObject({ snapshots: [] });
+      });
+
+      it('changes the revision on both sides when a replaceable file changes', async () => {
+        const memory = join(dataRoot(), 'memory');
+        seed(memory);
+        const before = await bothSides({ scope: 'user' });
+        write(join(memory, 'inbox', 'later.md'), 'later\n');
+
+        const after = await bothSides({ scope: 'user' });
+
+        expect(after.daemon).toEqual(after.main);
+        expect(after.main).not.toEqual(before.main);
+      });
+
+      it("answers main's revision and snapshots for a listed project's memory", async () => {
+        seed(join(dataRoot(), 'workspaces', 'ws', 'memory'));
+
+        const { main, daemon } = await bothSides({
+          scope: 'workspace',
+          workspaceId: 'ws',
+        });
+
+        expect(daemon).toEqual(main);
+        expect(main).toMatchObject({
+          snapshots: [{ snapshotId: NEWER }, { snapshotId: OLDER }],
+        });
+      });
+
+      it("refuses a project main's sidebar doesn't list exactly as main does", async () => {
+        seed(join(dataRoot(), 'workspaces', 'gone', 'memory'));
+
+        const { main, daemon } = await bothRefuse({
+          scope: 'workspace',
+          workspaceId: 'gone',
+        });
+
+        expect(daemon).toEqual(main);
+        expect(main).toMatchObject({
+          kind: 'not_found',
+          code: 'core.memory.workspace.notFound',
+        });
+        rmSync(join(dataRoot(), 'workspaces', 'gone'), {
+          recursive: true,
+          force: true,
+        });
+      });
+
+      it("checks a project against main's sidebar with its removal cleanup", async () => {
+        mockReadAllSidebarItems.mockResolvedValue({ items: [{ id: 'ws' }] });
+
+        await createCoreMemoryMaintenanceAdapter().queries?.[
+          'core.memory.snapshot.list'
+        ]?.({ target: { scope: 'workspace', workspaceId: 'ws' } }, context);
+
+        expect(mockReadAllSidebarItems).toHaveBeenCalledTimes(1);
+        expect(mockReadAllSidebarItems).toHaveBeenCalledWith();
+      });
+
+      it('refuses user memory linked into Bot storage exactly as main does', async () => {
+        const botMemory = join(
+          dataRoot(),
+          'bots',
+          'bot_0123456789abcdefghjkmnpqrs',
+          'memory',
+        );
+        seed(botMemory);
+        symlinkSync(botMemory, join(dataRoot(), 'memory'), 'dir');
+        const refusal = (read: unknown): Promise<unknown> =>
+          Promise.resolve(read).then(
+            () => 'answered',
+            (error: { name?: unknown; payload?: unknown }) => ({
+              name: error.name,
+              payload: error.payload,
+            }),
+          );
+        mockReadAllSidebarItems.mockResolvedValue({ items: [{ id: 'ws' }] });
+        const target: MemoryTarget = { scope: 'user' };
+
+        const main = await refusal(
+          createCoreMemoryMaintenanceAdapter().queries?.[
+            'core.memory.snapshot.list'
+          ]?.({ target }, context),
+        );
+        const daemon = await refusal(
+          createDaemonMemoryMaintenanceReadModule({
+            dataRoot: dataRoot(),
+            workspaceKnown: (workspaceId) =>
+              Promise.resolve(workspaceId === 'ws'),
+          }).handlers.queries['core.memory.snapshot.list']?.(
+            { target },
+            context,
+          ),
+        );
+
+        expect(daemon).toEqual(main);
+        expect(main).toMatchObject({ name: 'MemoryPathNotContainedError' });
+        rmSync(join(dataRoot(), 'bots'), { recursive: true, force: true });
+      });
+    });
   });
 
   it('sends only fixed labels for any input', () => {

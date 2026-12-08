@@ -14,10 +14,12 @@ import {
   useRef,
   useState,
   type JSX,
+  type ReactNode,
 } from 'react';
-import type {
-  ArchivedChatSummary,
-  PersistedChatTab,
+import {
+  PIPELINE_EDITOR_PROJECT_ID,
+  type ArchivedChatSummary,
+  type PersistedChatTab,
 } from '@canopy/desktop-shared/types';
 import { useTeamOrgShareEntryVisible } from '@/lib/share-targets';
 import { DialogModal } from '@canopy/ui-shared/components';
@@ -47,8 +49,10 @@ export interface ArchivedChatTranscriptModalProps {
   summary: ArchivedChatSummary;
   /** Restore the archived chat into the live tabs. */
   onRestore: () => void;
+  restoreDisabled?: boolean;
+  restoreError?: ReactNode;
   /** Summarize the archived chat into a fresh tab draft. */
-  onSummarize: () => void;
+  onSummarize?: () => void;
   /** True while this chat's Restore request is in flight. */
   restoring: boolean;
   /** True while this chat's Summarize request is in flight. */
@@ -76,6 +80,8 @@ export function ArchivedChatTranscriptModal({
   worktreeId,
   summary,
   onRestore,
+  restoreDisabled = false,
+  restoreError,
   onSummarize,
   restoring,
   summarizing,
@@ -89,6 +95,7 @@ export function ArchivedChatTranscriptModal({
   const shareEntryVisible = useTeamOrgShareEntryVisible(
     tab?.sharedRun !== undefined && tab.sharedRun.shareScope !== 'private',
   );
+  const canShareTranscript = projectId !== PIPELINE_EDITOR_PROJECT_ID;
 
   const shareRun = useActivityStore((s) => s.shareRun);
   const checkShareEligibility = useActivityStore(
@@ -313,23 +320,25 @@ export function ArchivedChatTranscriptModal({
               variant="primary"
               size="compact"
               onClick={onRestore}
-              disabled={busy}
+              disabled={busy || restoreDisabled}
               data-testid="archived-chat-transcript-restore"
             >
               {restoring ? <LoadingSpinner /> : <UnarchiveIcon size="md" />}
               <span>Restore</span>
             </Button>
           )}
-          <Button
-            size="compact"
-            onClick={onSummarize}
-            disabled={busy}
-            data-testid="archived-chat-transcript-summarize"
-          >
-            {summarizing ? <LoadingSpinner /> : <SummaryIcon size="md" />}
-            <span>Summarize</span>
-          </Button>
-          {shareEntryVisible ? (
+          {onSummarize ? (
+            <Button
+              size="compact"
+              onClick={onSummarize}
+              disabled={busy}
+              data-testid="archived-chat-transcript-summarize"
+            >
+              {summarizing ? <LoadingSpinner /> : <SummaryIcon size="md" />}
+              <span>Summarize</span>
+            </Button>
+          ) : null}
+          {canShareTranscript && shareEntryVisible ? (
             <Button
               size="compact"
               onClick={(): void => setShareRunOpen(true)}
@@ -344,6 +353,7 @@ export function ArchivedChatTranscriptModal({
       }
     >
       <div className="flex min-h-0 flex-1 flex-col">
+        {restoreError}
         <Surface
           variant="section"
           boundary="bottom"
@@ -417,7 +427,7 @@ export function ArchivedChatTranscriptModal({
           </div>
         )}
       </div>
-      {shareRunOpen && (
+      {canShareTranscript && shareRunOpen && (
         <ShareRunModal
           chatId={summary.chatId}
           runTitle={summary.title}

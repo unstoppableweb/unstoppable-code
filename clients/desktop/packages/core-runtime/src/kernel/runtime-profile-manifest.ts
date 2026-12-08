@@ -19,6 +19,7 @@ import {
   CORE_OPERATION_LEDGER_QUERY_DEFINITIONS,
   CORE_OPERATION_LEDGER_STREAM_DEFINITIONS,
   CORE_ARCHIVE_QUERY_DEFINITIONS,
+  CORE_MEMORY_MAINTENANCE_QUERY_DEFINITIONS,
   CORE_PLAN_QUERY_DEFINITIONS,
   CORE_CATALOG_SOURCE_QUERY_DEFINITIONS,
   CORE_MUTATION_FENCE_STREAM_DEFINITIONS,
@@ -91,6 +92,9 @@ const CATALOG = {
     // Admission only: the daemon's read-only catalog source list (CAN-9057).
     'core.catalog.source.list':
       CORE_CATALOG_SOURCE_QUERY_DEFINITIONS['core.catalog.source.list'],
+    // Admission only: the daemon's memory snapshot list (CAN-9056).
+    'core.memory.snapshot.list':
+      CORE_MEMORY_MAINTENANCE_QUERY_DEFINITIONS['core.memory.snapshot.list'],
   },
   instruction: {
     ...CANOPY_INSTRUCTION_DEFINITIONS,

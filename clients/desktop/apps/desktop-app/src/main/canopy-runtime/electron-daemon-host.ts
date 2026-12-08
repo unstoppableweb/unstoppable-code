@@ -65,6 +65,7 @@ import {
   CORE_CONFIG_DOCUMENT_QUERY_DEFINITIONS,
   CORE_EXECUTION_STREAMS,
   CORE_INTEGRATION_CREDENTIAL_INSTRUCTIONS,
+  CORE_MEMORY_MAINTENANCE_QUERY_DEFINITIONS,
   CORE_PLAN_QUERY_DEFINITIONS,
   CORE_QUERY_DEFINITIONS,
   CORE_RUNTIME_CLAIM_OWNER_CODES,
@@ -102,6 +103,7 @@ import {
   CORE_PULL_REQUEST_MERGE_QUEUE_QUERY_DEFINITIONS,
   CORE_WORKSPACE_INSTRUCTIONS_QUERIES,
   CORE_INITIATED_WORK_SOURCE_QUERIES,
+  ANNOTATION_INSTRUCTION_DEFINITIONS,
   ANNOTATION_QUERY_DEFINITIONS,
   CORE_ARCHIVE_QUERY_DEFINITIONS,
   CORE_CATALOG_SOURCE_QUERY_DEFINITIONS,
@@ -226,6 +228,9 @@ export const ELECTRON_DAEMON_DEFINITIONS = {
     // Eligible local tracked plan reads.
     'core.plan.list': CORE_PLAN_QUERY_DEFINITIONS['core.plan.list'],
     'core.plan.get': CORE_PLAN_QUERY_DEFINITIONS['core.plan.get'],
+    // Eligible local memory snapshot list reads (CAN-9056).
+    'core.memory.snapshot.list':
+      CORE_MEMORY_MAINTENANCE_QUERY_DEFINITIONS['core.memory.snapshot.list'],
     // Eligible local workspace instruction reads (CAN-8801).
     'core.workspace.instructions.get':
       CORE_WORKSPACE_INSTRUCTIONS_QUERIES['core.workspace.instructions.get'],
@@ -268,6 +273,9 @@ export const ELECTRON_DAEMON_DEFINITIONS = {
     // Window tickets and terminal grants for this app's own windows
     // (CAN-8068); a daemon without them keeps every window on main's relay.
     ...CORE_CLIENT_WINDOW_INSTRUCTION_DEFINITIONS,
+    // Annotation writes, which only a daemon the rows make file_annotations'
+    // writer serves; no build's rows do yet (CAN-4735).
+    ...ANNOTATION_INSTRUCTION_DEFINITIONS,
     // Main's own hook pauses, which the daemon grants this app's proven peer
     // only (CAN-8885); DAEMON_HOOK_PAUSE_PLATFORMS decides where they leave.
     'core.worktree.hooks.setPaused':

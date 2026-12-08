@@ -1,14 +1,20 @@
-import { ControlButton } from '@canopy/ui-shared/components';
+import { isReadableLegacyWorkflowArchiveScopeId } from '@canopy/protocol/chat-targets';
+import { ControlButton, ErrorBanner } from '@canopy/ui-shared/components';
 import {
   lazy,
   memo,
   Suspense,
   useCallback,
   useEffect,
+  useMemo,
+  useRef,
   useState,
   type JSX,
 } from 'react';
-import type { ArchivedChatSummary } from '@canopy/desktop-shared/types';
+import {
+  PIPELINE_EDITOR_PROJECT_ID,
+  type ArchivedChatSummary,
+} from '@canopy/desktop-shared/types';
 import { CHAT_UNIT_LABEL } from '@canopy/protocol';
 import { Count } from '@canopy/ui-shared';
 import { ArchiveIcon, CheckIcon } from '@canopy/ui-shared/icons/AppIcons';
@@ -21,6 +27,7 @@ import type { WorktreeChatOpenArchiveTranscriptDetail } from '@/stores/chatStore
 import { useCurrentUiStateReporter } from '@/hooks/useCurrentUiStateReporter';
 import { getArchivedChatDisplayLabel } from '@/components/standalone-chat/chat-label';
 import { ArchivedChatsPopover } from './ArchivedChatsPopover';
+import { isChatScopeCommandBlocked } from '@/stores/chat/slices/revisioned';
 
 const ArchivedChatsModal = lazy(() =>
   import('./ArchivedChatsModal').then((m) => ({
@@ -140,7 +147,7 @@ export const ArchivedChatsControl = memo(function ArchivedChatsControl({
     if (!sel) return '';
     return `${sel.projectId}/${sel.worktreeId}`;
   });
-  const archivedSummaries = useChatStore((s) => {
+  const storedSummaries = useChatStore((s) => {
     const sel = scope ?? s.selectedWorktree;
     if (!sel) return EMPTY_ARCHIVES;
     const key = `${sel.projectId}/${sel.worktreeId}`;
@@ -160,11 +167,39 @@ export const ArchivedChatsControl = memo(function ArchivedChatsControl({
     (s) => s.markAllArchivedChatsRead,
   );
   const selectedWorktree = useChatStore((s) => s.selectedWorktree);
+  const archiveTarget = scope ?? selectedWorktree;
+  const readOnlyArchive =
+    archiveTarget?.projectId === PIPELINE_EDITOR_PROJECT_ID &&
+    isReadableLegacyWorkflowArchiveScopeId(archiveTarget.worktreeId);
+  const archivedSummaries = useMemo(
+    () =>
+      readOnlyArchive
+        ? storedSummaries.map((summary) => ({ ...summary, unread: false }))
+        : storedSummaries,
+    [readOnlyArchive, storedSummaries],
+  );
+  const restoreBlocked = useChatStore((state) => {
+    const target = scope ?? state.selectedWorktree;
+    return (
+      target?.projectId === PIPELINE_EDITOR_PROJECT_ID &&
+      isChatScopeCommandBlocked(state, target.projectId, target.worktreeId)
+    );
+  });
+  const restoreDisabled = readOnlyArchive || restoreBlocked;
+  // The handoff helper uses a worktree checkout and an unsealed audit transcript.
+  const canSummarize =
+    (scope ?? selectedWorktree)?.projectId !== PIPELINE_EDITOR_PROJECT_ID;
   // Archive surfacing: hover popover + full modal, plus per-chat in-flight
   // tracking so the row actions can show spinners and disable while the async
   // restore/summarize calls run.
   const [archivePopoverOpen, setArchivePopoverOpen] = useState(false);
   const [archiveModalOpen, setArchiveModalOpen] = useState(false);
+  const archiveViewVersion = useRef(0);
+  const openArchiveModal = useCallback((): void => {
+    archiveViewVersion.current += 1;
+    setArchivePopoverOpen(false);
+    setArchiveModalOpen(true);
+  }, []);
   // Right-click menu on the archive icon ("Mark all as read").
   const [archiveMenu, setArchiveMenu] = useState<{
     x: number;
@@ -181,6 +216,11 @@ export const ArchivedChatsControl = memo(function ArchivedChatsControl({
   const [restoringIds, setRestoringIds] = useState<ReadonlySet<string>>(
     () => new Set(),
   );
+  const [restoreFailure, setRestoreFailure] = useState<{
+    chatId: string;
+    worktreeKey: string;
+    version: number;
+  } | null>(null);
 
   // Ensure the worktree's archive list is loaded when the control mounts or
   // changes worktrees (eager hydration covers startup; this covers later
@@ -250,8 +290,7 @@ export const ArchivedChatsControl = memo(function ArchivedChatsControl({
             `${sel.projectId}/${sel.worktreeId}`
           ] ?? EMPTY_ARCHIVES;
         if (nextSummaries.length === 0) return;
-        setArchivePopoverOpen(false);
-        setArchiveModalOpen(true);
+        openArchiveModal();
       });
     };
 
@@ -265,7 +304,7 @@ export const ArchivedChatsControl = memo(function ArchivedChatsControl({
         handleOpenArchives,
       );
     };
-  }, [scope, primarySurface, loadArchivedChats]);
+  }, [scope, primarySurface, loadArchivedChats, openArchiveModal]);
 
   const archivedViewerSel = scope ?? selectedWorktree;
   const archivedViewerSummary =
@@ -319,32 +358,78 @@ export const ArchivedChatsControl = memo(function ArchivedChatsControl({
     [],
   );
 
+  const dismissArchiveView = useCallback((version: number): void => {
+    if (version !== archiveViewVersion.current) return;
+    setArchivePopoverOpen(false);
+    setArchiveModalOpen(false);
+    setViewerChatId(null);
+  }, []);
+
   const handleRestoreArchived = useCallback(
     (chatId: string): void => {
-      const sel = scope ?? useChatStore.getState().selectedWorktree;
+      const state = useChatStore.getState();
+      const sel = scope ?? state.selectedWorktree;
       if (!sel) return;
+      if (
+        sel.projectId === PIPELINE_EDITOR_PROJECT_ID &&
+        isChatScopeCommandBlocked(state, sel.projectId, sel.worktreeId)
+      )
+        return;
+      const version = ++archiveViewVersion.current;
+      const targetKey = `${sel.projectId}/${sel.worktreeId}`;
+      setRestoreFailure((previous) =>
+        previous?.chatId === chatId && previous.worktreeKey === targetKey
+          ? { ...previous, version }
+          : null,
+      );
       withInFlight(setRestoringIds, chatId, async () => {
-        await restoreArchivedChat(sel.projectId, sel.worktreeId, chatId);
-        setArchivePopoverOpen(false);
-        setArchiveModalOpen(false);
-        setViewerChatId(null);
+        try {
+          await restoreArchivedChat(sel.projectId, sel.worktreeId, chatId);
+        } catch (error: unknown) {
+          if (version === archiveViewVersion.current) {
+            setRestoreFailure({ chatId, worktreeKey: targetKey, version });
+          }
+          throw error;
+        }
+        if (version === archiveViewVersion.current) setRestoreFailure(null);
+        dismissArchiveView(version);
       });
     },
-    [scope, restoreArchivedChat, withInFlight],
+    [scope, restoreArchivedChat, withInFlight, dismissArchiveView],
+  );
+  const failedRestoreId =
+    restoreFailure?.worktreeKey === worktreeKey &&
+    restoreFailure.version === archiveViewVersion.current &&
+    archivedSummaries.some(
+      (summary) => summary.chatId === restoreFailure.chatId,
+    )
+      ? restoreFailure.chatId
+      : undefined;
+  const restoreError = failedRestoreId && (
+    <ErrorBanner
+      error={`Couldn't restore this ${CHAT_UNIT_LABEL.toLowerCase()}.`}
+      errorSource="chat.archive.restore"
+      testId="archive-restore-error"
+      onRetry={
+        restoreDisabled
+          ? undefined
+          : (): void => handleRestoreArchived(failedRestoreId)
+      }
+      retrying={restoringIds.has(failedRestoreId)}
+    />
   );
 
   const handleSummarizeArchived = useCallback(
     (chatId: string): void => {
       const sel = scope ?? useChatStore.getState().selectedWorktree;
-      if (!sel) return;
+      if (!sel || sel.projectId === PIPELINE_EDITOR_PROJECT_ID) return;
+      const version = ++archiveViewVersion.current;
       withInFlight(setSummarizingIds, chatId, async () => {
         await summarizeArchivedChat(sel.projectId, sel.worktreeId, chatId);
-        setArchivePopoverOpen(false);
-        setArchiveModalOpen(false);
-        setViewerChatId(null);
+        dismissArchiveView(version);
       });
     },
-    [scope, summarizeArchivedChat, withInFlight],
+    [scope, summarizeArchivedChat, withInFlight, dismissArchiveView],
   );
 
   // Open the read-only transcript viewer for an archived chat. Remember whether
@@ -352,18 +437,20 @@ export const ArchivedChatsControl = memo(function ArchivedChatsControl({
   // viewer counts as reading the chat, so clear its unread flag.
   const handleOpenArchivedChat = useCallback(
     (chatId: string): void => {
+      archiveViewVersion.current += 1;
       setViewerFromModal(archiveModalOpen);
       setArchivePopoverOpen(false);
       setViewerChatId(chatId);
       const sel = scope ?? useChatStore.getState().selectedWorktree;
-      if (sel) {
+      if (sel && !readOnlyArchive) {
         void markArchivedChatRead(sel.projectId, sel.worktreeId, chatId);
       }
     },
-    [archiveModalOpen, scope, markArchivedChatRead],
+    [archiveModalOpen, scope, markArchivedChatRead, readOnlyArchive],
   );
 
   const handleCloseViewer = useCallback((): void => {
+    archiveViewVersion.current += 1;
     setViewerChatId(null);
     // When the viewer was launched from the list modal, returning means simply
     // revealing the still-open modal underneath; otherwise nothing else to do.
@@ -413,9 +500,9 @@ export const ArchivedChatsControl = memo(function ArchivedChatsControl({
   const handleMarkAllArchivedRead = useCallback((): void => {
     setArchiveMenu(null);
     const sel = scope ?? useChatStore.getState().selectedWorktree;
-    if (!sel) return;
+    if (!sel || readOnlyArchive) return;
     void markAllArchivedChatsRead(sel.projectId, sel.worktreeId);
-  }, [scope, markAllArchivedChatsRead]);
+  }, [scope, markAllArchivedChatsRead, readOnlyArchive]);
 
   if (archivedSummaries.length === 0) {
     return null;
@@ -430,12 +517,13 @@ export const ArchivedChatsControl = memo(function ArchivedChatsControl({
         type="button"
         data-testid="chat-tab-archive"
         data-unread={hasUnreadArchived ? 'true' : undefined}
-        onPointerEnter={() => setArchivePopoverOpen(true)}
-        onClick={() => {
-          setArchivePopoverOpen(false);
-          setArchiveModalOpen(true);
+        onPointerEnter={() => {
+          archiveViewVersion.current += 1;
+          setArchivePopoverOpen(true);
         }}
+        onClick={openArchiveModal}
         onContextMenu={(e): void => {
+          if (readOnlyArchive) return;
           e.preventDefault();
           setArchivePopoverOpen(false);
           setArchiveMenu({ x: e.clientX, y: e.clientY });
@@ -462,11 +550,10 @@ export const ArchivedChatsControl = memo(function ArchivedChatsControl({
           summaries={archivedSummaries}
           onOpenChat={handleOpenArchivedChat}
           onRestore={handleRestoreArchived}
-          onSummarize={handleSummarizeArchived}
-          onOpenModal={() => {
-            setArchivePopoverOpen(false);
-            setArchiveModalOpen(true);
-          }}
+          restoreDisabled={restoreDisabled}
+          restoreError={restoreError}
+          onSummarize={canSummarize ? handleSummarizeArchived : undefined}
+          onOpenModal={openArchiveModal}
           summarizingIds={summarizingIds}
           restoringIds={restoringIds}
           align={popoverAlign}
@@ -496,7 +583,9 @@ export const ArchivedChatsControl = memo(function ArchivedChatsControl({
             summaries={archivedSummaries}
             onOpenChat={handleOpenArchivedChat}
             onRestore={handleRestoreArchived}
-            onSummarize={handleSummarizeArchived}
+            restoreDisabled={restoreDisabled}
+            restoreError={restoreError}
+            onSummarize={canSummarize ? handleSummarizeArchived : undefined}
             onClose={() => setArchiveModalOpen(false)}
             onMarkAllRead={handleMarkAllArchivedRead}
             summarizingIds={summarizingIds}
@@ -511,7 +600,15 @@ export const ArchivedChatsControl = memo(function ArchivedChatsControl({
             worktreeId={archivedViewerSel.worktreeId}
             summary={archivedViewerSummary}
             onRestore={() => handleRestoreArchived(viewerChatId)}
-            onSummarize={() => handleSummarizeArchived(viewerChatId)}
+            restoreDisabled={restoreDisabled}
+            restoreError={
+              viewerChatId === failedRestoreId ? restoreError : undefined
+            }
+            onSummarize={
+              canSummarize
+                ? () => handleSummarizeArchived(viewerChatId)
+                : undefined
+            }
             restoring={restoringIds.has(viewerChatId)}
             summarizing={summarizingIds.has(viewerChatId)}
             onClose={handleCloseViewer}

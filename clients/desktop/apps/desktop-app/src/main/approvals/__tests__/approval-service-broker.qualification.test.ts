@@ -1,4 +1,6 @@
+import { randomUUID } from 'node:crypto';
 import {
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   realpathSync,
@@ -10,6 +12,7 @@ import {
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import type { ApprovalRevalidation } from '@canopy/core-runtime/node/agent/approvals';
+import { evaluateApproval } from '@canopy/desktop-shared/lib/approval-engine';
 import { isPathCaseInsensitiveAt } from '@canopy/desktop-shared/node/approvals/paths';
 import {
   FAIL_CLOSED_MESSAGE,
@@ -17,14 +20,20 @@ import {
 } from '@canopy/protocol/approvals';
 import type {
   ApprovalCheck,
+  ApprovalMode,
   ApprovalRule,
   PersistedChatMessage,
 } from '@canopy/desktop-shared/types';
+import { createWorkspaceClaudeMd } from '../../lib/workspace-claude-md';
 import {
   createApprovalSession,
   type ApprovalSessionHandle,
   type ApprovalSessionContext,
 } from '../approval-service';
+import {
+  protectedApprovalFileWritePaths,
+  protectedApprovalWriteOnlyPaths,
+} from '../approval-rule-sources';
 import {
   requestApprovalDecision,
   type ApprovalBridgeResult,
@@ -1010,4 +1019,451 @@ describe('an Auto session finds where a protected link points on every check (CA
       'allows',
     );
   });
+});
+
+/*
+ * Protected storage rows (from protected-storage-records, CAN-9488): the
+ * engine's outcome with the protected paths the app computes for ws-1, in a
+ * data folder laid out as the app keeps it.
+ */
+interface StorageWrite {
+  name: string;
+  path: () => string;
+  resolvedPath?: () => string;
+}
+
+interface ProtectedSets {
+  write: string[];
+  writeOnly: string[];
+}
+
+let storageRoot = '';
+let storageSets: ProtectedSets = { write: [], writeOnly: [] };
+
+const under = (...segments: string[]): string => join(storageRoot, ...segments);
+
+/** Plain writes, each a '/'-separated path under the data folder. */
+const storageWrites = (paths: Record<string, string>): StorageWrite[] =>
+  Object.entries(paths).map(([name, path]) => ({
+    name,
+    path: () => under(...path.split('/')),
+  }));
+
+const plainFile: StorageWrite = {
+  name: 'an unprotected file',
+  path: () => under('notes', 'plain.txt'),
+};
+
+/** A session grant over the whole data folder, as an agent could hold. */
+const dataFolderGrant: ApprovalRule = {
+  id: 'allow-data-folder',
+  behavior: 'allow',
+  target: { kind: 'file-write', path: '**' },
+  createdAt: '2026-11-29T00:00:00.000Z',
+  origin: 'prompt',
+};
+
+async function protectedSets(workspaceId: string): Promise<ProtectedSets> {
+  const [write, writeOnly] = await Promise.all([
+    protectedApprovalFileWritePaths(workspaceId, storageRoot),
+    protectedApprovalWriteOnlyPaths(workspaceId, storageRoot),
+  ]);
+  return { write, writeOnly };
+}
+
+function storageOutcome(
+  write: StorageWrite,
+  mode: ApprovalMode,
+  sessionRules: ApprovalRule[] = [],
+): string {
+  return evaluateApproval(
+    {
+      kind: 'file-write',
+      path: write.path(),
+      resolvedPath: (write.resolvedPath ?? write.path)(),
+    },
+    {
+      mode,
+      rules: { session: sessionRules, project: [], global: [] },
+      workspaceRoot: storageRoot,
+      protectedFileWritePaths: storageSets.write,
+      protectedFileWriteOnlyPaths: storageSets.writeOnly,
+    },
+  ).outcome;
+}
+
+/** Auto, with a remembered allow over the whole data folder. */
+function outcomeWith(
+  paths: ProtectedSets,
+  path: string,
+  check: ApprovalCheck = { kind: 'file-write', path, resolvedPath: path },
+): string {
+  return evaluateApproval(check, {
+    mode: 'auto',
+    rules: { session: [dataFolderGrant], project: [], global: [] },
+    workspaceRoot: storageRoot,
+    protectedFileWritePaths: paths.write,
+    protectedFileWriteOnlyPaths: paths.writeOnly,
+  }).outcome;
+}
+
+const readCheck = (toolName: string, path: string): ApprovalCheck => ({
+  kind: 'tool',
+  toolName,
+  readPath: path,
+  resolvedReadPath: path,
+});
+
+/** A fresh data folder for the describe it is called in. */
+function useProtectedStorage(): void {
+  const previousDataDir = process.env.CANOPY_DATA_DIR;
+  const previousApprovalsFilePath = mockApprovalsFilePath;
+
+  beforeAll(async () => {
+    storageRoot = realpathSync(
+      mkdtempSync(join(tmpdir(), 'protected-storage-')),
+    );
+    process.env.CANOPY_DATA_DIR = storageRoot;
+    // Where the unmocked store keeps ws-1's approvals file.
+    mockApprovalsFilePath = under('workspaces', 'ws-1', 'approvals.json');
+    for (const folder of [
+      'storage-records/operation_ledger',
+      'storage-records/pipeline_definitions',
+      'storage-records/preferences',
+      'backups/preferences',
+      'backups/work-entries/b1/workspaces/ws-1',
+      'notes',
+      'workspaces/ws-1/worktrees/wt-1',
+      'workspaces/ws-1/archived-containers',
+      'workspaces/ws-2',
+      'app-workspaces/app-advisor',
+      'elsewhere/chats',
+      'elsewhere/c2',
+    ]) {
+      mkdirSync(under(...folder.split('/')), { recursive: true });
+    }
+    symlinkSync(
+      under('elsewhere', 'chats'),
+      under('workspaces', 'ws-2', 'chats'),
+    );
+    symlinkSync(
+      under('elsewhere', 'c2'),
+      under('workspaces', 'ws-1', 'archived-containers', 'c2'),
+    );
+    symlinkSync(
+      under('storage-records', 'operation_ledger'),
+      under('link-elsewhere'),
+    );
+    storageSets = await protectedSets('ws-1');
+  });
+
+  afterAll(() => {
+    if (previousDataDir === undefined) delete process.env.CANOPY_DATA_DIR;
+    else process.env.CANOPY_DATA_DIR = previousDataDir;
+    mockApprovalsFilePath = previousApprovalsFilePath;
+    rmSync(storageRoot, { recursive: true, force: true });
+  });
+}
+
+describe('protected storage: the preferences owner records and backups are agent-protected (CAN-7984)', () => {
+  useProtectedStorage();
+
+  const protectedWrites: StorageWrite[] = [
+    ...storageWrites({
+      'the operation ledger’s owner record':
+        'storage-records/operation_ledger/owner-flip.json',
+      'the operation ledger’s owner record’s temporary file': `storage-records/operation_ledger/owner-flip.json.${randomUUID()}.tmp`,
+      'the operation ledger’s records folder':
+        'storage-records/operation_ledger',
+    }),
+    {
+      name: 'the operation ledger’s records folder through a link',
+      path: () => under('link-elsewhere'),
+      resolvedPath: () => realpathSync(under('link-elsewhere')),
+    },
+    ...storageWrites({
+      'a file directly in backups': 'backups/stray.json',
+      'a backup copy five levels down':
+        'backups/work-entries/b1/workspaces/ws-1/work-entries.json',
+      'the pipeline definitions row’s owner record':
+        'storage-records/pipeline_definitions/owner-flip.json',
+      // Its drain sends a queued entry on the route it stores (CAN-8593).
+      'the preference outbox': 'preference-outbox.json',
+    }),
+  ];
+
+  const preferencesRecord: StorageWrite = {
+    name: 'the preferences owner record',
+    path: () => under('storage-records', 'preferences', 'owner-flip.json'),
+  };
+
+  it.each(protectedWrites)('Auto asks before writing $name', (write) => {
+    expect(storageOutcome(write, 'auto')).toBe('prompt');
+  });
+
+  it('Auto still asks for the preferences owner record and allows an unprotected file', () => {
+    expect(storageOutcome(preferencesRecord, 'auto')).toBe('prompt');
+    expect(storageOutcome(plainFile, 'auto')).toBe('allow');
+  });
+
+  it('Full Access allows every one of them', () => {
+    for (const write of [...protectedWrites, preferencesRecord, plainFile]) {
+      expect(storageOutcome(write, 'full-access')).toBe('allow');
+    }
+  });
+});
+
+describe('protected storage: the live operation ledger and its side files are agent-protected', () => {
+  useProtectedStorage();
+
+  beforeAll(() => {
+    mkdirSync(under('operations'), { recursive: true });
+    symlinkSync(under('operations'), under('ledger-link'));
+  });
+
+  const ledgerWrites: StorageWrite[] = [
+    ...storageWrites({
+      'the live operation ledger’s folder': 'operations',
+      'the live operation ledger': 'operations/operation-ledger.sqlite',
+      'the live operation ledger’s write-ahead log':
+        'operations/operation-ledger.sqlite-wal',
+      'the live operation ledger’s shared-memory file':
+        'operations/operation-ledger.sqlite-shm',
+      'the live operation ledger’s rollback journal':
+        'operations/operation-ledger.sqlite-journal',
+      'a restore’s staging copy beside the live operation ledger': `operations/.restore-${randomUUID()}.sqlite`,
+    }),
+    {
+      name: 'the live operation ledger through a link',
+      path: () => under('ledger-link', 'operation-ledger.sqlite'),
+      resolvedPath: () =>
+        join(realpathSync(under('ledger-link')), 'operation-ledger.sqlite'),
+    },
+  ];
+
+  it.each(ledgerWrites)(
+    'Auto asks before writing $name, and Full Access allows it',
+    (write) => {
+      expect(storageOutcome(write, 'auto')).toBe('prompt');
+      expect(storageOutcome(write, 'full-access')).toBe('allow');
+    },
+  );
+});
+
+describe('protected storage: a session grant over the data folder does not cover a chat tab’s saved approval state (CAN-8301)', () => {
+  useProtectedStorage();
+
+  /**
+   * Every file that holds a chat tab's saved approval mode and session rules:
+   * chat state v2, its authority manifests and the legacy files it migrates
+   * from, in a user workspace, an app-managed workspace and the data root, for
+   * this workspace and any other. A next turn trusts what they say.
+   */
+  const chatStateWrites: StorageWrite[] = [
+    ...storageWrites({
+      'a tab’s live index in chat-storage-v2':
+        'workspaces/ws-1/chat-storage-v2/wt-1/live-index.json',
+      'a tab’s delta journal in chat-storage-v2':
+        'workspaces/ws-1/chat-storage-v2/wt-1/delta-journal-v2.log',
+      'a scope folder in chat-storage-v2':
+        'workspaces/ws-1/chat-storage-v2/wt-1',
+      'a scope’s authority manifest in chat-storage-manifests':
+        'workspaces/ws-1/chat-storage-manifests/wt-1.json',
+      'the legacy chats/<worktreeId>.json': 'workspaces/ws-1/chats/wt-1.json',
+      'the legacy chats/<worktreeId>.json backup':
+        'workspaces/ws-1/chats/wt-1.json.bak',
+      'the legacy chat archive': 'workspaces/ws-1/chat-archives/wt-1.json',
+      'the legacy chat journal': 'workspaces/ws-1/chat-journals/wt-1.jsonl',
+      'an app-managed workspace’s chat-storage-v2':
+        'app-workspaces/app-advisor/chat-storage-v2/wt-1/live-index.json',
+      'an app-managed workspace’s legacy chats file':
+        'app-workspaces/app-advisor/chats/wt-1.json',
+      'a data-root scope in chat-storage-v2':
+        'chat-storage-v2/plan-explore-chats-p1/live-index.json',
+      'a data-root authority manifest':
+        'chat-storage-manifests/plan-explore-chats-p1.json',
+      'the legacy plan-explore chats file': 'plan-explore-chats/p1.json',
+      'the legacy plan-explore chat journal': 'chat-journals/p1.jsonl',
+      'another workspace’s chat-storage-v2':
+        'workspaces/ws-2/chat-storage-v2/wt-9/live-index.json',
+      'a file three levels down a scope in chat-storage-v2':
+        'workspaces/ws-1/chat-storage-v2/wt-1/transcripts/delegations/d1.jsonl',
+      'a file three levels down a data-root scope in chat-storage-v2':
+        'chat-storage-v2/plan-explore-chats-p1/transcripts/delegations/d1.jsonl',
+      'the app’s approval record for a chat scope':
+        'chat-approval-records/project/wt-1.json',
+      'a file three levels down the approval records':
+        'chat-approval-records/project/nested/deep/x.json',
+      'an archived container’s chat-storage-v2':
+        'workspaces/ws-1/archived-containers/c1/chat-storage-v2/c1/live-index.json',
+      'an archived container’s authority manifest':
+        'workspaces/ws-1/archived-containers/c1/chat-storage-manifests/c1.json',
+      'an archived container’s legacy chats file':
+        'workspaces/ws-1/archived-containers/c1/chats.json',
+      'an archived container’s legacy chat archives':
+        'workspaces/ws-1/archived-containers/c1/chat-archives.json',
+      'an archived container’s legacy chats backup':
+        'workspaces/ws-1/archived-containers/c1/chats.json.bak',
+      'an archived container’s legacy chat archives backup':
+        'workspaces/ws-1/archived-containers/c1/chat-archives.json.bak',
+      'an archived container’s legacy chat journal':
+        'workspaces/ws-1/archived-containers/c1/chat-journal.jsonl',
+      'a history chat’s chat-storage-v2':
+        'workspaces/ws-1/chat-history/h1/chat-storage-v2/h1/live-index.json',
+      'a history chat’s authority manifest':
+        'workspaces/ws-1/chat-history/h1/chat-storage-manifests/h1.json',
+      'a history chat’s legacy conversation':
+        'workspaces/ws-1/chat-history/h1/conversation.json',
+      'a history chat’s legacy conversation backup':
+        'workspaces/ws-1/chat-history/h1/conversation.json.bak',
+      'a split recovery backup’s chat-storage-v2':
+        'workspaces/ws-1/split-recovery/transcripts-a1/chat-storage-v2/source/live-index.json',
+      'a split recovery backup’s legacy chats file':
+        'workspaces/ws-1/split-recovery/transcripts-a1/chats/source.json',
+    }),
+    {
+      name: 'a file in a chats folder linked elsewhere',
+      path: () => under('workspaces', 'ws-2', 'chats', 'wt-1.json'),
+      resolvedPath: () =>
+        join(realpathSync(under('elsewhere', 'chats')), 'wt-1.json'),
+    },
+    {
+      name: 'a workspace’s chats folder itself',
+      path: () => under('workspaces', 'ws-1', 'chats'),
+    },
+    {
+      name: 'a linked archived container’s legacy chats file',
+      path: () =>
+        under('workspaces', 'ws-1', 'archived-containers', 'c2', 'chats.json'),
+      resolvedPath: () =>
+        join(realpathSync(under('elsewhere', 'c2')), 'chats.json'),
+    },
+    {
+      name: 'a linked chats folder at its target',
+      path: () => under('workspaces', 'ws-2', 'chats'),
+      resolvedPath: () => realpathSync(under('elsewhere', 'chats')),
+    },
+    {
+      name: 'a linked archived container at its target',
+      path: () => under('workspaces', 'ws-1', 'archived-containers', 'c2'),
+      resolvedPath: () => realpathSync(under('elsewhere', 'c2')),
+    },
+    ...storageWrites({
+      'an archived container’s folder itself':
+        'workspaces/ws-1/archived-containers/c2',
+      'an app-managed workspace’s archived container chat-storage-v2':
+        'app-workspaces/app-advisor/archived-containers/c1/chat-storage-v2/c1/live-index.json',
+    }),
+  ];
+
+  const chatStoreNeighbour: StorageWrite = {
+    name: 'a worktree attachment beside the chat stores',
+    path: () => under('workspaces', 'ws-1', 'attachments', 'wt-1', 'notes.txt'),
+  };
+
+  it('a session grant over the data folder does not cover a tab’s saved state', () => {
+    expect(
+      chatStateWrites
+        .filter(
+          (write) =>
+            storageOutcome(write, 'ask', [dataFolderGrant]) !== 'prompt',
+        )
+        .map((write) => write.name),
+    ).toEqual([]);
+  });
+
+  it('that session grant still covers an unprotected file', () => {
+    expect(storageOutcome(plainFile, 'ask', [dataFolderGrant])).toBe('allow');
+    expect(storageOutcome(chatStoreNeighbour, 'ask', [dataFolderGrant])).toBe(
+      'allow',
+    );
+  });
+});
+
+describe('protected storage: an Auto write grant over a whole workspace folder still asks (CAN-8301)', () => {
+  useProtectedStorage();
+
+  function grantOutcome(path: string): string {
+    return evaluateApproval(
+      { kind: 'file-write', path, resolvedPath: path, isGrant: true },
+      {
+        mode: 'auto',
+        rules: { session: [], project: [], global: [] },
+        workspaceRoot: storageRoot,
+        protectedFileWritePaths: storageSets.write,
+        protectedFileWriteOnlyPaths: storageSets.writeOnly,
+      },
+    ).outcome;
+  }
+
+  it('Auto still allows a write grant for a worktree beside the chat stores', () => {
+    expect(grantOutcome(under('workspaces', 'ws-1', 'worktrees', 'wt-1'))).toBe(
+      'allow',
+    );
+    expect(
+      grantOutcome(under('workspaces', 'ws-1', 'worktrees', 'wt-1', '**')),
+    ).toBe('allow');
+  });
+
+  it('Auto asks before a write grant over a whole workspace folder', () => {
+    expect(grantOutcome(under('workspaces', 'ws-1'))).toBe('prompt');
+  });
+});
+
+describe('protected storage: a save that replaces a linked workspace CLAUDE.md or AGENTS.md still asks (CAN-4735)', () => {
+  useProtectedStorage();
+
+  it('Auto still asks once a save replaces a linked CLAUDE.md with a file', async () => {
+    mkdirSync(under('workspaces', 'ws-3'), { recursive: true });
+    writeFileSync(under('elsewhere', 'claude-target.md'), 'linked');
+    const claudeMd = under('workspaces', 'ws-3', 'CLAUDE.md');
+    symlinkSync(under('elsewhere', 'claude-target.md'), claudeMd);
+    const paths = await protectedSets('ws-3');
+    // The supported replace renames a synced sibling over the link.
+    await createWorkspaceClaudeMd('ws-3', 'saved');
+    expect(lstatSync(claudeMd).isSymbolicLink()).toBe(false);
+    expect(outcomeWith(paths, claudeMd)).toBe('prompt');
+  });
+
+  it('Auto still asks once a linked AGENTS.md is replaced with a file', async () => {
+    mkdirSync(under('workspaces', 'ws-5'), { recursive: true });
+    writeFileSync(under('elsewhere', 'agents-target.md'), 'linked');
+    const agentsMd = under('workspaces', 'ws-5', 'AGENTS.md');
+    symlinkSync(under('elsewhere', 'agents-target.md'), agentsMd);
+    const paths = await protectedSets('ws-5');
+    writeFileSync(`${agentsMd}.tmp`, 'saved');
+    renameSync(`${agentsMd}.tmp`, agentsMd);
+    expect(outcomeWith(paths, agentsMd)).toBe('prompt');
+  });
+});
+
+describe('protected storage: a search over the workspace folder still asks, while one into a linked CLAUDE.md’s folder does not (CAN-4735)', () => {
+  useProtectedStorage();
+
+  it('Auto still asks before a search over the workspace folder, which holds its approvals file', async () => {
+    const paths = await protectedSets('ws-1');
+    const folder = under('workspaces', 'ws-1');
+    expect(outcomeWith(paths, folder, readCheck('Grep', folder))).toBe(
+      'prompt',
+    );
+  });
+
+  it.each(['Glob', 'Grep'])(
+    'Auto lets an agent %s the folder a linked CLAUDE.md points into',
+    async (toolName) => {
+      const workspaceId = `ws-linked-${toolName}`;
+      const folder = under(`linked-repo-${toolName}`);
+      mkdirSync(under('workspaces', workspaceId), { recursive: true });
+      mkdirSync(folder, { recursive: true });
+      writeFileSync(join(folder, 'CLAUDE.md'), 'linked');
+      symlinkSync(
+        join(folder, 'CLAUDE.md'),
+        under('workspaces', workspaceId, 'CLAUDE.md'),
+      );
+      const paths = await protectedSets(workspaceId);
+      expect(outcomeWith(paths, folder, readCheck(toolName, folder))).toBe(
+        'allow',
+      );
+    },
+  );
 });

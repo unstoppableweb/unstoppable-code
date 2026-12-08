@@ -24,9 +24,16 @@ export const CORE_WORKSPACE_READ_OPERATIONS: readonly string[] = [
   'core.worktree.get',
 ];
 
-export function createCoreWorkspaceReadModule(
+/** The read model and projection, loaded once on first use and shared. */
+export interface CoreWorkspaceReadsLoader {
+  readonly load: () => Promise<CoreWorkspaceReads>;
+  /** Teardown: stops the reads if they loaded, and any that load later. */
+  readonly stop: () => Promise<void>;
+}
+
+export function createCoreWorkspaceReadsLoader(
   options: CoreWorkspaceReadsOptions,
-): RuntimeModule {
+): CoreWorkspaceReadsLoader {
   let reads: Promise<CoreWorkspaceReads> | undefined;
   let stopped = false;
   const load = (): Promise<CoreWorkspaceReads> => {
@@ -38,6 +45,20 @@ export function createCoreWorkspaceReadModule(
     });
     return reads;
   };
+  return {
+    load,
+    stop: async (): Promise<void> => {
+      stopped = true;
+      if (reads) (await reads).stop();
+    },
+  };
+}
+
+export function createCoreWorkspaceReadModule(
+  options: CoreWorkspaceReadsOptions,
+  loader: CoreWorkspaceReadsLoader = createCoreWorkspaceReadsLoader(options),
+): RuntimeModule {
+  const { load } = loader;
   return defineRuntimeModule({
     name: 'core.workspace.reads',
     plane: 'core',
@@ -46,12 +67,7 @@ export function createCoreWorkspaceReadModule(
         name: 'core.workspace.reads',
         plane: 'core',
         // Before the W5 host stops (phase 7): no refill outlives its worker.
-        stop: {
-          4: async (): Promise<void> => {
-            stopped = true;
-            if (reads) (await reads).stop();
-          },
-        },
+        stop: { 4: loader.stop },
       },
     ],
     definitions: {

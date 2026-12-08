@@ -3850,14 +3850,40 @@ function boundDestructiveSteps(bound: Lifecycle): W5DestructiveSteps {
   };
 }
 
-/** {@link withDestructiveLifecycle}, with its steps bound to the lifecycle it opens. */
+/**
+ * Steps that journal into whichever lifecycle is running, and run unjournaled
+ * outside one, as the free functions do: for orchestration still entered from
+ * main's own lifecycles.
+ */
+export const ambientDestructiveSteps: W5DestructiveSteps = {
+  step: (phase, work, options) =>
+    destructiveStep(phase, work, options ?? false),
+  canonicalRemoval: (phase, work) => destructiveStep(phase, work, true),
+  cleanup: (phase, work) => destructiveCleanup(phase, work),
+  resumable: (phase, work) => resumableDestructiveStep(phase, work),
+  stepFreeChildren: (work) => runStepFreeChildLifecycles(work),
+  markCleanupRequired: markDestructiveCleanupRequired,
+  acknowledgeCaptureRefusal: acknowledgeArchiveCaptureRefusal,
+};
+
+/** The running lifecycle's steps, for work that a lifecycle just opened. */
+function stepsOfOpenedLifecycle(): W5DestructiveSteps {
+  const bound = current();
+  if (!bound) throw recoveryRequired(undefined, 'destructive-step-binding');
+  return boundDestructiveSteps(bound);
+}
+
+/**
+ * {@link withDestructiveLifecycle} and {@link withWorktreeDiscardLifecycle},
+ * with their steps bound to the lifecycle each opens.
+ */
 export const electronDestructiveStepRunner: W5DestructiveStepRunner = {
   run: (admission, work) =>
-    withDestructiveLifecycle(admission, () => {
-      const bound = current();
-      if (!bound) throw recoveryRequired(undefined, 'destructive-step-binding');
-      return work(boundDestructiveSteps(bound));
-    }),
+    withDestructiveLifecycle(admission, () => work(stepsOfOpenedLifecycle())),
+  runDiscard: (admission, work) =>
+    withWorktreeDiscardLifecycle(admission, () =>
+      work(stepsOfOpenedLifecycle()),
+    ),
   isStepFreeFailure: isStepFreeDestructiveFailure,
 };
 
@@ -3875,6 +3901,8 @@ export const electronLifecycleJournalPort: W5LifecycleJournalPort = {
     withSharedJournalAccess(() =>
       inspectDestructiveJournals(getCanopyDataDir()),
     ),
+  retireSuperseded: ({ workspaceId, worktreeId }, operationId) =>
+    retireSupersededDestructiveRecord(workspaceId, worktreeId, operationId),
 };
 
 export const electronDestructiveAdmissionPort: W5DestructiveAdmissionPort = {

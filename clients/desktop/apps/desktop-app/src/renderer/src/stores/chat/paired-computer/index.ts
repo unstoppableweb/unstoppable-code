@@ -98,6 +98,7 @@ import {
   setPairedWorkflowAgentTranscriptSource,
   setPairedWorkflowRunSource,
 } from './workflow-run-seam';
+import { setPairedToolOutputSource } from './tool-output-seam';
 import {
   deliverPairedPrStatusPush,
   setPairedPullRequestRefresher,
@@ -684,6 +685,12 @@ function getCore(): PairedComputerChatBackendCore {
   setPairedWorkflowAgentTranscriptSource((chat, runId, agentId) =>
     created.readChatWorkflowAgentTranscript(chat, runId, agentId),
   );
+  // A paired tool result's full output, read there by ids (CAN-9186).
+  setPairedToolOutputSource({
+    read: (chat, request) => created.readToolOutput(chat, request),
+    cancel: (chat, requestId) => created.cancelToolOutput(chat, requestId),
+    readVisual: (chat, request) => created.readVisual(chat, request),
+  });
   created.onSummaryPush(deliverPairedSummaryPush);
   // Its pull request, looked up there with that computer's credentials,
   // read-only (CAN-7778).

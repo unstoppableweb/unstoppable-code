@@ -52,6 +52,7 @@ import {
   MarkdownCodeBlock,
   MarkdownImage,
   MarkdownImageUnavailable,
+  isRemoteContentImageSource,
   markdownOptions,
   type MarkdownOverrides,
   markdownTableCellProps,
@@ -156,6 +157,7 @@ import {
   type LinearDecoration,
 } from './referencePreviewDecoration';
 import { isSafeCodexInlineImage } from '@canopy/agent-transcript/lib/codex-tool-images';
+import { useServedFullOutputRef } from './use-served-full-output-ref';
 import { AuthRecoveryCard } from './AuthRecoveryCard';
 import { CanopyProxyErrorNotice } from './CanopyProxyErrorNotice';
 import { CanopyProxyErrorSummary } from '@canopy/ui-shared/components';
@@ -288,8 +290,10 @@ const ChatMarkdownImage = memo(function ChatMarkdownImage({
   }, [rawSrc, shouldResolve, target]);
 
   const trimmedSrc = rawSrc.trimStart();
-  const isAllowedPairedImageSource =
-    /^https?:\/\//i.test(trimmedSrc) || /^data:image\//i.test(trimmedSrc);
+  // A paired computer's images load only over HTTPS or inline, never in
+  // plain HTTP that anyone on the network path can read or swap: the rule
+  // web Remote Control applies too (CAN-9485).
+  const isAllowedPairedImageSource = isRemoteContentImageSource(rawSrc);
   if (
     isNetworkPathImageSource(rawSrc) ||
     (isPairedScope && !isAllowedPairedImageSource) ||
@@ -838,6 +842,16 @@ const MARKDOWN_OPTIONS = markdownOptions(MARKDOWN_COMPONENTS, {
   allowLocalFileLinks: true,
 });
 
+/**
+ * A chat's Markdown options, whose images obey the chat's file target: a
+ * paired computer's images load only from `https:` or `data:image/`, and a
+ * network path never loads. Text shown outside a chat that came from a paired
+ * computer, such as its workflow run's result, renders with these under its
+ * target (CAN-9219).
+ */
+// eslint-disable-next-line react-refresh/only-export-components -- Shared with surfaces that show a paired computer's run.
+export const CHAT_MARKDOWN_OPTIONS = MARKDOWN_OPTIONS;
+
 const EMPTY_PENDING: PendingQuestion[] = [];
 const EMPTY_WAITING_DELEGATIONS: ReadonlySet<string> = new Set();
 
@@ -1335,6 +1349,10 @@ export const ChatBlockRenderer = memo(function ChatBlockRenderer({
     ? MENTION_MARKDOWN_OPTIONS_WITH_LINE_BREAKS
     : MENTION_MARKDOWN_OPTIONS;
   const chatTarget = useContext(ChatMarkdownFileTargetContext);
+  // Only a reference this chat can read routes to the tool row (CAN-9186).
+  const fullOutputRef = useServedFullOutputRef(
+    block.type === 'tool_use' ? block.result?.fullOutputRef : undefined,
+  );
   const isPairedScope =
     (chatTarget !== null && isPairedComputerId(chatTarget.projectId)) ||
     (originChatTabId !== undefined && isPairedComputerId(originChatTabId));
@@ -1378,7 +1396,7 @@ export const ChatBlockRenderer = memo(function ChatBlockRenderer({
     />
   );
 
-  if (block.type === 'tool_use' && block.result?.fullOutputRef) {
+  if (block.type === 'tool_use' && fullOutputRef) {
     return (
       <>
         <ToolCallBlock

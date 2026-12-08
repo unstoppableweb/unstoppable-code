@@ -1031,6 +1031,7 @@ import type {
   ExecutionSummary,
   Pipeline,
   PipelineInfo,
+  PipelinePromotedReconciliation,
   SharedPipelineDetail,
   PipelineAgentAuthor,
   PipelineAssetInstallMode,
@@ -8324,12 +8325,14 @@ export interface ChatSendRefusal {
    * `model_gateway_refused`: an enforced organization gateway excludes the
    * model's route. `remote_provider_move_refused`: another device's send
    * would move a started chat to another provider (CAN-8169).
+   * `workflow_chat_send_refused`: workflow admission refused the prompt.
    * `background_service_unavailable`: no background service admitted the
    * send's turn, so nothing was sent (CAN-6986).
    */
   code:
     | 'model_gateway_refused'
     | 'remote_provider_move_refused'
+    | 'workflow_chat_send_refused'
     | 'background_service_unavailable';
   /** Host-authored sentence for the composer notice. */
   message: string;
@@ -9774,6 +9777,8 @@ export type ChatCommand =
       patch: ChatTabSettingsPatch;
       /** Rejects a stale plan-resolution patch aimed at an older proposal. */
       expectedPendingPlanExitRequestId?: string;
+      /** Rejects an approval of a revision the chat no longer links (CAN-9448). */
+      expectedTrackedPlanRevision?: { planId: string; revisionNumber: number };
       /**
        * Rejects a selection patch computed from selections that changed
        * since the caller read them, so the patch cannot drop a newer edit.
@@ -13635,6 +13640,8 @@ export interface FileDocumentBytesRequest {
   absolutePath: string;
   /** Required: reads are realpath-contained to the worktree roots. */
   workspaceTarget: ShowFilesWorkspaceTarget;
+  /** Read the attachment named by a committed workflow archive message. */
+  workflowArchiveAttachment?: { chatId: string; messageId: string };
 }
 
 export type FileDocumentBytesResponse =
@@ -13654,6 +13661,15 @@ export type FileDocumentBytesResponse =
  * (`MAX_TEXT_BYTES_FULL = 5 * 1024 * 1024`) so file-tab consumers can render
  * full file contents rather than a small preview slice.
  */
+/** A chat's saved image block, named by ids only; no path crosses (CAN-9186). */
+export interface ChatImageBlockReadRequest {
+  projectId: string;
+  worktreeId: string;
+  chatId: string;
+  messageId: string;
+  blockOrdinal: number;
+}
+
 export interface FileContentRequest {
   absolutePath: string;
   /**
@@ -21375,6 +21391,16 @@ export interface AppAdvisorActionError extends AgentActionError<AppAdvisorAction
   details?: BrowserActionReceipt | BrowserReadFailureDetails;
 }
 
+// Captured by main from the live assistant before admitting a create request.
+export interface AppAdvisorWorkflowAssistantRoute {
+  ownerKey: string;
+  selectionRevision: number;
+  routeKey: string;
+  displayedScopeId?: string;
+  /** Stable tab ID assigned by the host for this creation attempt. */
+  creationTabId?: string;
+}
+
 /**
  * Renderer → main request to dispatch a single {@link AppAdvisorAction}.
  * `expectedUiRevision` lets the caller require that the action be applied
@@ -21385,6 +21411,7 @@ export interface AppAdvisorActionRequest {
   requestId: string;
   action: AppAdvisorAction;
   expectedUiRevision?: number;
+  expectedWorkflowAssistantRoute?: AppAdvisorWorkflowAssistantRoute;
   /** Chat panel to preserve beside UI opened by the action, when applicable. */
   originChatTabId?: string;
   /**
@@ -21474,6 +21501,7 @@ export type AppAdvisorRendererToolRequest =
       /** Project of the chat that made the call, when it is not App Advisor's. */
       originProjectId?: string;
       expectedUiRevision?: number;
+      expectedWorkflowAssistantRoute?: AppAdvisorWorkflowAssistantRoute;
       originChatTabId?: string;
       hostSend?: 'start_branched_agent';
       /**
@@ -21728,6 +21756,8 @@ export type PipelineEditorRendererToolRequest =
       snapshotId: string;
       /** What core saved; absent when the save failed. */
       saved?: PipelineEditorSavedRecord;
+      /** Set when the save hit a promoted-draft reconciliation barrier (CAN-8244). */
+      reconciliationRequired?: PipelinePromotedReconciliation;
     }
   | {
       kind: 'to_list';
@@ -21741,6 +21771,8 @@ export type PipelineEditorRendererToolRequest =
 export interface PipelineEditorSaveTarget {
   /** The saved pipeline's id; absent for a draft that was never saved. */
   persistedId?: string;
+  /** Draft key for an unsaved workflow draft (CAN-8244). */
+  draftKey?: string;
   /** The loaded row's source; absent for a new draft. */
   source?: PipelineInfo['source'];
   /** The revision the editor loaded: the save's precondition. */
@@ -21765,6 +21797,29 @@ export interface PipelineEditorSaveSnapshot {
 export type PipelineEditorSavedRecord =
   | { kind: 'stored'; info: PipelineInfo }
   | { kind: 'shared'; detail: Omit<SharedPipelineDetail, 'rawPipeline'> };
+
+function isPipelinePromotedReconciliation(
+  value: unknown,
+): value is PipelinePromotedReconciliation {
+  if (!isRecord(value)) return false;
+  return (
+    typeof value.id === 'string' &&
+    value.id.length > 0 &&
+    (value.draftKey === undefined ||
+      (typeof value.draftKey === 'string' && value.draftKey.length > 0)) &&
+    (value.kind === 'upsert' || value.kind === 'import') &&
+    typeof value.baseRevision === 'number' &&
+    Number.isSafeInteger(value.baseRevision) &&
+    value.baseRevision >= 0 &&
+    typeof value.latestRevision === 'number' &&
+    Number.isSafeInteger(value.latestRevision) &&
+    value.latestRevision >= 0 &&
+    value.reconciliationRequired === true &&
+    (value.reason === 'import_unreconciled' ||
+      value.reason === 'revision_conflict' ||
+      value.reason === 'receipt_mismatch')
+  );
+}
 
 function isPipelineEditorOpenLocator(
   value: unknown,
@@ -21808,7 +21863,10 @@ export function isPipelineEditorRendererToolRequest(
         (value.saved === undefined ||
           (isRecord(value.saved) &&
             ((value.saved.kind === 'stored' && isRecord(value.saved.info)) ||
-              (value.saved.kind === 'shared' && isRecord(value.saved.detail)))))
+              (value.saved.kind === 'shared' &&
+                isRecord(value.saved.detail))))) &&
+        (value.reconciliationRequired === undefined ||
+          isPipelinePromotedReconciliation(value.reconciliationRequired))
       );
     case 'set_yaml':
       return typeof value.yaml === 'string';
@@ -23350,11 +23408,21 @@ export interface PipelineEditorApi {
   resolveWorkflowChatScope(
     request: ResolveWorkflowChatScopeRequest,
   ): Promise<ResolveWorkflowChatScopeResult>;
+  /**
+   * Clears an interrupted-save conflict on a promoted workflow draft after
+   * the editor reloads the live stored workflow (CAN-8244 phase 02a).
+   */
+  acknowledgeWorkflowDraftReconciliation(
+    request: AcknowledgeWorkflowDraftReconciliationRequest,
+  ): Promise<AcknowledgeWorkflowDraftReconciliationResult>;
 }
 
-/** Names the workflow or draft whose assistant chat scope to resolve. */
+/** Names the workflow, draft or existing archive whose chat scope to resolve. */
 export interface ResolveWorkflowChatScopeRequest {
-  locator: WorkflowChatLocator;
+  locator:
+    | WorkflowChatLocator
+    | { kind: 'legacy_archive' }
+    | { kind: 'chat'; chatId: string };
   /**
    * The owner the window asks for (`serializeWorkspaceContext`). Main refuses
    * the request when another owner is selected, so a request that waited
@@ -23364,8 +23432,28 @@ export interface ResolveWorkflowChatScopeRequest {
 }
 
 export interface ResolveWorkflowChatScopeResult {
-  /** `wf-<uuid>`, pinned to the owner selected when it resolved. */
+  /** Opaque scope ID, pinned to the owner selected when it resolved. */
   scopeId: string;
+  /** An archive lookup finished successfully but this owner has no archive. */
+  archiveMissing?: true;
+  /** An existing archive is readable, but the latest Library copy failed. */
+  archiveMigrationFailed?: true;
+  /** Present when resolving a named chat to the workflow that owns it. */
+  workflowLocator?: WorkflowChatLocator;
+  /** Main's committed selection when it admitted the scope. */
+  selectionRevision?: number;
+}
+
+export interface AcknowledgeWorkflowDraftReconciliationRequest {
+  draftKey: string;
+  definitionId: string;
+  reconciledRevision: number;
+}
+
+export interface AcknowledgeWorkflowDraftReconciliationResult {
+  cleared: boolean;
+  definitionId: string;
+  promotedRevision: number;
 }
 
 // ---------------------------------------------------------------------------
@@ -24039,6 +24127,8 @@ export const IPC_CHANNELS = {
   activityStartOutputPolling: 'activity:start-output-polling',
   activityStopOutputPolling: 'activity:stop-output-polling',
   activityReadFullOutput: 'activity:read-full-output',
+  /** A task's output by its ids only, from the host's record (CAN-8752). */
+  activityReadTaskOutput: 'activity:read-task-output',
   activityListLiveBgTasks: 'activity:list-live-bg-tasks',
   /** Main → renderer: one chat's live provider task set changed. */
   activityLiveBgTasksChanged: 'activity:live-bg-tasks-changed',
@@ -24252,6 +24342,8 @@ export const IPC_CHANNELS = {
   chatCancelTranscriptSearch: 'chat:cancel-transcript-search',
   chatGetTranscriptPage: REMOTE_IPC_CHANNELS.chatGetTranscriptPage,
   chatReadToolOutput: 'chat:read-tool-output',
+  /** A chat's saved image, named by ids only (CAN-9186). */
+  chatReadImageBlock: 'chat:read-image-block',
   chatCancelToolOutput: 'chat:cancel-tool-output',
   chatReadVisual: REMOTE_IPC_CHANNELS.chatReadVisual,
   // A paired phone's attachment pictures (PM 262): a compatibility
@@ -25149,6 +25241,9 @@ export const IPC_CHANNELS = {
   // Phase 01g1: the open workflow's or draft's assistant chat scope.
   pipelineEditorResolveWorkflowChatScope:
     'pipeline-editor:resolve-workflow-chat-scope',
+  // Phase 02a: acknowledge reconciled revision for a promoted workflow draft.
+  pipelineEditorAcknowledgeWorkflowDraftReconciliation:
+    'pipeline-editor:acknowledge-workflow-draft-reconciliation',
   // Automations (triggered activities).
   //  - `automationsList` (renderer → main `invoke`) returns the persisted
   //    {@link AutomationsListResponse} snapshot.
@@ -25336,6 +25431,8 @@ export type {
   ActivityPanelApi,
   ActivityReadFullOutputRequest,
   ActivityReadFullOutputResponse,
+  ActivityReadTaskOutputRequest,
+  ActivityReadTaskOutputResponse,
   ActivityReadWorkflowRunRequest,
   ActivityReadChatWorkflowRunRequest,
   ActivityReadChatWorkflowAgentTranscriptRequest,

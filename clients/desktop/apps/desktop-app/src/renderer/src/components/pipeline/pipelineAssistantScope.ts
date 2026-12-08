@@ -1,7 +1,6 @@
 // The workflow assistant chat scope the Pipeline Assistant shows (workflow
-// assistant history plan, phase 01g2): the open workflow's or draft's
-// `wf-<uuid>` scope in an edit view, the owner's Library scope in the
-// Workflows drawer. Main resolves each for the owner selected now.
+// assistant history plan): main resolves the open workflow's or draft's
+// `wf-<uuid>` scope for the owner selected now.
 
 import { create } from 'zustand';
 import {
@@ -20,6 +19,15 @@ export interface PipelineAssistantTarget {
   readonly worktreeId: string;
 }
 
+export interface WorkflowAssistantBinding {
+  readonly scopeId: string;
+  readonly locator: WorkflowChatLocator;
+  readonly routeKey: string;
+  readonly ownerKey: string;
+  readonly selectionRevision: number;
+  readonly accountEpoch: number;
+}
+
 interface PipelineAssistantScopeState {
   /** The scope the mounted assistant shows; null until it resolves. */
   readonly scopeId: string | null;
@@ -28,15 +36,81 @@ interface PipelineAssistantScopeState {
    * {@link workflowEditAssistantItemKey}, or {@link LIBRARY_ASSISTANT_ITEM_KEY}.
    */
   readonly itemKey: string | null;
-  readonly setScope: (scopeId: string | null, itemKey: string | null) => void;
+  readonly binding: WorkflowAssistantBinding | null;
+  /** Bumped when a draft save recovers scope registration after an earlier failure. */
+  readonly retryVersion: number;
+  readonly setScope: (
+    scopeId: string | null,
+    itemKey: string | null,
+    binding?: WorkflowAssistantBinding,
+  ) => void;
+  readonly requestRetry: () => void;
 }
 
 export const usePipelineAssistantScopeStore =
   create<PipelineAssistantScopeState>((set) => ({
     scopeId: null,
     itemKey: null,
-    setScope: (scopeId, itemKey): void => set({ scopeId, itemKey }),
+    binding: null,
+    retryVersion: 0,
+    setScope: (scopeId, itemKey, binding): void =>
+      set({ scopeId, itemKey, binding: binding ?? null }),
+    requestRetry: (): void =>
+      set((state) => ({ retryVersion: state.retryVersion + 1 })),
   }));
+
+interface PromotedWorkflowScopeHandoff {
+  readonly fromItemKey: string;
+  readonly toItemKey: string;
+  readonly ownerKey: string;
+}
+
+let pendingPromotedScopeHandoff: PromotedWorkflowScopeHandoff | null = null;
+
+/**
+ * Records an in-flight draft-to-saved swap (CAN-8244 phase 02b) so the edit
+ * view's assistant keeps its resolved `wf-<uuid>` scope mounted continuously
+ * while confirming the promoted locator with main under the same owner.
+ */
+export function notePromotedWorkflowScopeHandoff(
+  fromItemKey: string,
+  toItemKey: string,
+  ownerKey: string = selectedOwnerKey(),
+): void {
+  if (fromItemKey === toItemKey) return;
+  pendingPromotedScopeHandoff = { fromItemKey, toItemKey, ownerKey };
+}
+
+export function isPromotedWorkflowScopeHandoff(
+  fromItemKey: string | null,
+  toItemKey: string | null,
+  ownerKey: string,
+): boolean {
+  return (
+    pendingPromotedScopeHandoff !== null &&
+    fromItemKey !== null &&
+    toItemKey !== null &&
+    pendingPromotedScopeHandoff.fromItemKey === fromItemKey &&
+    pendingPromotedScopeHandoff.toItemKey === toItemKey &&
+    pendingPromotedScopeHandoff.ownerKey === ownerKey
+  );
+}
+
+export function consumePromotedWorkflowScopeHandoff(
+  fromItemKey: string | null,
+  toItemKey: string | null,
+  ownerKey: string,
+): boolean {
+  if (!isPromotedWorkflowScopeHandoff(fromItemKey, toItemKey, ownerKey)) {
+    return false;
+  }
+  pendingPromotedScopeHandoff = null;
+  return true;
+}
+
+export function clearPromotedWorkflowScopeHandoff(): void {
+  pendingPromotedScopeHandoff = null;
+}
 
 /** The Library drawer's item key. */
 export const LIBRARY_ASSISTANT_ITEM_KEY = 'library';
@@ -48,10 +122,19 @@ export function workflowEditAssistantItemKey(
   return `edit:${workflowEditKey(target)}`;
 }
 
-/** The owner's Library drawer chat, bound to no one workflow. */
-export const LIBRARY_ASSISTANT_LOCATOR: WorkflowChatLocator = {
-  kind: 'library',
-};
+/** The resolved binding the editor's mounted assistant actually displays. */
+export function mountedWorkflowAssistantBinding(
+  target: WorkflowEditTarget,
+): WorkflowAssistantBinding | null {
+  const { itemKey, binding } = usePipelineAssistantScopeStore.getState();
+  const selection = captureWorkflowOwnerSelection();
+  return itemKey === workflowEditAssistantItemKey(target) &&
+    binding?.ownerKey === selection.ownerKey &&
+    binding.selectionRevision === selection.revision &&
+    binding.accountEpoch === selection.accountEpoch
+    ? binding
+    : null;
+}
 
 export function pipelineAssistantTarget(
   scopeId: string,
@@ -65,9 +148,12 @@ export function pipelineAssistantChatKey(scopeId: string): string {
 }
 
 /** The target the mounted assistant shows, or null before it resolves. */
-export function currentPipelineAssistantTarget(): PipelineAssistantTarget | null {
-  const { scopeId } = usePipelineAssistantScopeStore.getState();
-  return scopeId === null ? null : pipelineAssistantTarget(scopeId);
+export function currentPipelineAssistantTarget(
+  edit: WorkflowEditTarget | undefined,
+): PipelineAssistantTarget | null {
+  const binding =
+    edit?.kind === 'pipeline' ? mountedWorkflowAssistantBinding(edit) : null;
+  return binding === null ? null : pipelineAssistantTarget(binding.scopeId);
 }
 
 /** The scope main resolves for a locator and the owner selected now. */
@@ -89,17 +175,27 @@ export function selectedOwnerKey(): string {
   );
 }
 
-/**
- * The Library drawer's target: the shown one when the drawer has resolved
- * it, otherwise resolved now, for callers that open the drawer themselves.
- */
-export async function ensureLibraryAssistantTarget(): Promise<PipelineAssistantTarget> {
-  const shown = usePipelineAssistantScopeStore.getState();
-  if (shown.scopeId !== null && shown.itemKey === LIBRARY_ASSISTANT_ITEM_KEY)
-    return pipelineAssistantTarget(shown.scopeId);
-  return pipelineAssistantTarget(
-    await resolvePipelineAssistantScope(LIBRARY_ASSISTANT_LOCATOR),
-  );
+export function captureWorkflowOwnerSelection(): {
+  ownerKey: string;
+  revision: number;
+  accountEpoch: number;
+  isCurrent: () => boolean;
+} {
+  const { state, accountEpoch } = useWorkspaceContextStore.getState();
+  const ownerKey = serializeWorkspaceContext(state.context);
+  return {
+    ownerKey,
+    revision: state.revision,
+    accountEpoch,
+    isCurrent: () => {
+      const current = useWorkspaceContextStore.getState();
+      return (
+        current.accountEpoch === accountEpoch &&
+        current.state.revision === state.revision &&
+        serializeWorkspaceContext(current.state.context) === ownerKey
+      );
+    },
+  };
 }
 
 /**

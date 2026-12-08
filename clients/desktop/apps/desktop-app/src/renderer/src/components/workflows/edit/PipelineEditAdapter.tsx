@@ -17,7 +17,7 @@ import {
   type ReactNode,
 } from 'react';
 import { useCapabilities } from '@canopy/app-state';
-import { pipelineAssistantSelection } from '@/components/pipeline/pipelineAssistantSuggestions';
+import { pipelineAssistantSelection } from '@/components/pipeline/pipelineAssistantSelection';
 import type { WorkflowEditSection } from '@canopy/desktop-shared/types';
 import {
   getTriggerTypes,
@@ -71,6 +71,7 @@ import type { PipelinesPageListApi } from '../../pages/PipelinesPage';
 import {
   PipelineEditorBody,
   PipelineEditorNotices,
+  PipelineReconciliationNotices,
   type DesignerTriggerHost,
 } from '../../pipeline/PipelineEditorBody';
 import { automationsRunningPipeline } from '@/lib/workflows/pipeline-automations';
@@ -80,8 +81,10 @@ import {
   PipelineSettingsToggle,
   PipelineViewModeControls,
 } from '../../pipeline/PipelineToolbar';
+import { WORKFLOW_RECONCILIATION_REQUIRED_MESSAGE } from '@/hooks/usePipelineEditor';
 import { usePipelineEditorSession } from '../../pipeline/usePipelineEditorSession';
 import {
+  captureWorkflowOwnerSelection,
   shownWorkflowScopeIdForItem,
   workflowEditAssistantItemKey,
 } from '../../pipeline/pipelineAssistantScope';
@@ -91,7 +94,7 @@ import {
   PipelineRunsSection,
   PipelineTriggerSection,
 } from './PipelineEditSections';
-import { replaceSavedDraft } from './replaceSavedDraft';
+import { prepareSavedDraftReplacement } from './replaceSavedDraft';
 import { WorkflowTriggerWebhooks } from './WorkflowTriggerWebhooks';
 import { useWorkflowEditGuard } from './useWorkflowEditGuard';
 import {
@@ -239,52 +242,95 @@ export function PipelineEditAdapter({
   // The pipeline the last save stored, read by a related-row link right
   // after its save, before the session's own info has rendered.
   const savedInfoRef = useRef<PipelineInfo | null>(null);
+  const schedulePromotionState = useRef<{
+    pending: boolean;
+    captureScheduleCheck: () => () => boolean;
+    captureSendAsCheck: () => () => boolean;
+  } | null>(null);
   // A schedule the Designer's trigger card queued for after the next save
   // (CAN-4224). It lives here, not in the card, because a draft's first save
   // swaps the editor for the saved target, remounting the card.
-  const scheduleAfterSaveRef = useRef<'schedule' | 'once' | null>(null);
+  const scheduleAfterSaveRef = useRef<{
+    kind: 'schedule' | 'once';
+    definitionSaved: boolean;
+  } | null>(null);
+  const deferredDraftReplacement = useRef<(() => void) | null>(null);
+  const [relatedWritesFinished, setRelatedWritesFinished] = useState(false);
   const handleSaved = useCallback(
     (saved: PipelineInfo, { wasDraft }: { wasDraft: boolean }): void => {
       savedInfoRef.current = saved;
       const queued = scheduleAfterSaveRef.current;
-      scheduleAfterSaveRef.current = null;
+      if (queued !== null) queued.definitionSaved = true;
+      const selection = captureWorkflowOwnerSelection();
+      const openQueuedSchedule = (shown: WorkflowEditTarget): void => {
+        if (queued === null || scheduleAfterSaveRef.current !== queued) return;
+        scheduleAfterSaveRef.current = null;
+        if (!(saved.triggerTypes ?? []).includes('dispatch')) return;
+        useNavigationStore.getState().openAutomationDraft(
+          {
+            name: saved.name,
+            trigger: queued.kind === 'once' ? 'one_time' : 'cron',
+          },
+          shown,
+        );
+      };
+      if (!wasDraft) {
+        if (queued === null) return;
+        setTimeout(() => {
+          if (!selection.isCurrent()) return;
+          const shown = useNavigationStore.getState().workflowEdit;
+          if (shown !== undefined && workflowEditKey(shown) === targetKey)
+            openQueuedSchedule(shown);
+        }, 0);
+        return;
+      }
       const savedTarget: WorkflowEditTarget = {
         kind: 'pipeline',
         ...pipelineEditLinkFromLocator(
           pipelineInfoToDocumentLocator(saved, target.cwd),
         ),
       };
-      if (wasDraft) {
-        const savedViewKey = workflowViewPreferenceKey(saved);
-        if (savedViewKey !== null) {
-          copyDesignerViewChoice(
-            targetKey,
-            savedViewKey,
-            desktopDesignerViewPersistence,
-          );
+      const savedViewKey = workflowViewPreferenceKey(saved);
+      if (savedViewKey !== null) {
+        copyDesignerViewChoice(
+          targetKey,
+          savedViewKey,
+          desktopDesignerViewPersistence,
+        );
+      }
+      const scheduleState = schedulePromotionState.current;
+      if (scheduleState === null) return;
+      const schedulesUnchanged = scheduleState.captureScheduleCheck();
+      const sendAsUnchanged = scheduleState.captureSendAsCheck();
+      const replace = prepareSavedDraftReplacement(
+        targetKey,
+        savedTarget,
+        (): boolean =>
+          schedulePromotionState.current?.pending === false &&
+          schedulesUnchanged() &&
+          sendAsUnchanged(),
+        (promoted): void => {
+          setTimeout(() => {
+            const shown = useNavigationStore.getState().workflowEdit;
+            if (
+              selection.isCurrent() &&
+              shown !== undefined &&
+              workflowEditKey(shown) === workflowEditKey(promoted)
+            ) {
+              openQueuedSchedule(shown);
+            }
+          }, 0);
+        },
+      );
+      if (scheduleState.pending) {
+        if (queued !== null) {
+          deferredDraftReplacement.current = replace;
+          setRelatedWritesFinished(false);
         }
-        replaceSavedDraft(targetKey, savedTarget);
+        return;
       }
-      // After the swap, and only while the saved workflow is still shown: a
-      // save from the unsaved-changes prompt goes where the person chose,
-      // and the queued schedule is dropped. A schedule starts the workflow
-      // as a run, which the saved workflow must allow.
-      if (queued !== null && (saved.triggerTypes ?? []).includes('dispatch')) {
-        const expected = wasDraft ? workflowEditKey(savedTarget) : targetKey;
-        setTimeout(() => {
-          const navigation = useNavigationStore.getState();
-          const shown = navigation.workflowEdit;
-          if (shown === undefined || workflowEditKey(shown) !== expected)
-            return;
-          navigation.openAutomationDraft(
-            {
-              name: saved.name,
-              trigger: queued === 'once' ? 'one_time' : 'cron',
-            },
-            shown,
-          );
-        }, 0);
-      }
+      deferredDraftReplacement.current = null;
+      replace();
     },
     [target.cwd, targetKey],
   );
@@ -516,6 +562,13 @@ export function PipelineEditAdapter({
       agentPipelineId?: string;
     } = {}): Promise<PipelineHostSaveResult> => {
       setSaveFailure(null);
+      if (session.editor.hasReconciliationRequired()) {
+        const shown = useNavigationStore.getState().workflowEdit;
+        if (shown !== undefined && workflowEditKey(shown) === targetKey) {
+          setSection('definition');
+        }
+        return { ok: false, message: WORKFLOW_RECONCILIATION_REQUIRED_MESSAGE };
+      }
       // A schedule's generated cron still being written is dropped, not
       // applied after this save: it keeps what was typed.
       if (withSchedules) cancelFieldRequests();
@@ -573,7 +626,7 @@ export function PipelineEditAdapter({
       let pendingSent = false;
       // CAN-8148: whether this save stored the definition, so a later
       // failure tells the pipeline.save command what was written.
-      let definitionSaved = false;
+      let committedDefinition: PipelineInfo | undefined;
       if (sessionDirty) {
         if (agentGranted) {
           const choice = await askGrant();
@@ -595,7 +648,9 @@ export function PipelineEditAdapter({
         }).finally(() => setPendingScheduleInputs(null));
         if (!result.ok) {
           if (result.message !== undefined) {
-            setSaveFailure(result.message);
+            if (!session.editor.hasReconciliationRequired()) {
+              setSaveFailure(result.message);
+            }
             const shown = useNavigationStore.getState().workflowEdit;
             if (shown !== undefined && workflowEditKey(shown) === targetKey) {
               setSection('definition');
@@ -603,7 +658,7 @@ export function PipelineEditAdapter({
           }
           return result;
         }
-        definitionSaved = true;
+        committedDefinition = result.saved;
       }
       // CAN-5782: a failure after the workflow saved on the schedules'
       // edited inputs says the schedules weren't written yet.
@@ -612,18 +667,24 @@ export function PipelineEditAdapter({
           ? `${failure} The workflow is saved, but its schedules aren't yet: save again before they run, or they keep their old inputs.`
           : failure;
         setSaveFailure(message);
-        return definitionSaved
+        return committedDefinition
           ? { ok: false, message, definitionSaved: true }
           : { ok: false, message };
       };
       // The pipeline first, then its send steps' accounts on this machine,
       // which need its saved identity, then each changed schedule, under the
       // name the pipeline save stored.
-      const sentAs = await saveSendAs(savedInfoRef.current ?? sessionInfo);
+      const sentAs = await saveSendAs(
+        committedDefinition ?? savedInfoRef.current ?? sessionInfo,
+      );
       if (!sentAs.ok) return unwritten(sentAs.message);
       // CAN-8148: the command is told whether this save wrote anything.
       if (!withSchedules) {
-        return { ok: true, changes: definitionSaved || sentAs.written };
+        if (deferredDraftReplacement.current) setRelatedWritesFinished(true);
+        return {
+          ok: true,
+          changes: committedDefinition !== undefined || sentAs.written,
+        };
       }
       // Checked again right before each schedule is written, since a
       // schedule can still change while the save reads preferences.
@@ -632,7 +693,7 @@ export function PipelineEditAdapter({
           ? null
           : { ok: false, message: SEND_AS_TARGET_CHANGED };
       if (targetChanged()) return unwritten(SEND_AS_TARGET_CHANGED);
-      const savedName = sessionDirty ? savedInfoRef.current?.name : undefined;
+      const savedName = committedDefinition?.name;
       const savedPipeline = sessionDirty ? getSavedPipeline() : null;
       const scheduled = await saveSchedules({
         ...(savedName !== undefined ? { savedName } : {}),
@@ -656,6 +717,9 @@ export function PipelineEditAdapter({
         if (shown !== undefined && workflowEditKey(shown) === targetKey) {
           setSection('trigger');
         }
+      }
+      if (scheduled.ok && deferredDraftReplacement.current) {
+        setRelatedWritesFinished(true);
       }
       return scheduled;
     },
@@ -682,6 +746,7 @@ export function PipelineEditAdapter({
       setMainView,
       setSelection,
       sessionDuplicate,
+      session.editor,
       sessionInfo,
       sessionSave,
       targetKey,
@@ -726,6 +791,18 @@ export function PipelineEditAdapter({
   // page: it saves the way Save does, the grant question and the schedules
   // included, before it goes.
   const schedulesDirty = schedules.dirty || sendAs.dirty;
+  const relatedWritesPending = schedulesDirty || schedules.saving;
+  schedulePromotionState.current = {
+    pending: relatedWritesPending,
+    captureScheduleCheck: schedules.captureDiscardCheck,
+    captureSendAsCheck: sendAs.captureDiscardCheck,
+  };
+  useEffect(() => {
+    if (!relatedWritesFinished || relatedWritesPending) return;
+    const replace = deferredDraftReplacement.current;
+    deferredDraftReplacement.current = null;
+    replace?.();
+  }, [relatedWritesFinished, relatedWritesPending]);
   const pipelineInfoRef = useRef(session.pipelineInfo);
   pipelineInfoRef.current = session.pipelineInfo;
   const relatedNavigate = useCallback(
@@ -813,6 +890,8 @@ export function PipelineEditAdapter({
   const discardOtherEdits = useCallback((): void => {
     cancelFieldRequests();
     scheduleAfterSaveRef.current = null;
+    deferredDraftReplacement.current = null;
+    setRelatedWritesFinished(false);
     discardSchedules();
     discardSendAs();
     setSaveFailure(null);
@@ -1072,8 +1151,11 @@ export function PipelineEditAdapter({
         );
       },
       onQueueScheduleAfterSave: (kind): void => {
-        scheduleAfterSaveRef.current = kind;
+        scheduleAfterSaveRef.current =
+          kind === null ? null : { kind, definitionSaved: false };
       },
+      isQueuedScheduleAwaitingNavigation: (): boolean =>
+        scheduleAfterSaveRef.current?.definitionSaved === true,
     };
   }, [
     addPageSchedule,
@@ -1098,10 +1180,17 @@ export function PipelineEditAdapter({
     kind: 'pipeline',
     readOnly: session.readOnly,
     dirty: sessionIsDirty,
-    saving: pendingSaves > 0 || session.saving || schedules.saving || deleting,
+    saving:
+      pendingSaves > 0 ||
+      session.saving ||
+      session.reconciling ||
+      schedules.saving ||
+      deleting,
     draft,
     // A schedule-only change saves without the pipeline's own checks.
     canSubmit:
+      session.reconciliationRequired === null &&
+      !session.reconciling &&
       !sendAsChecking &&
       (sendAsUnchosen.length === 0 || session.isRawMode) &&
       (session.canSave ||
@@ -1362,6 +1451,7 @@ export function PipelineEditAdapter({
           <PipelineEditorNotices
             session={session}
             showDuplicateAction={false}
+            showReconciliation={false}
             sharedUserCount={sharedUserCount}
             offerSharedDuplicate={offerSharedDuplicate}
             pageDirty={sessionIsDirty}
@@ -1467,6 +1557,26 @@ export function PipelineEditAdapter({
     return <div className="min-h-0 flex-1 overflow-auto pb-8">{content}</div>;
   };
 
+  // Definition has its own load, save and Raw errors.
+  const saveNotice =
+    saveFailure !== null &&
+    session.reconciliationRequired === null &&
+    session.error === null &&
+    session.rawYamlError === null ? (
+      <Notice
+        errorSource="pipeline-editor-save-error"
+        intent="destructive"
+        data-testid="pipeline-editor-save-error"
+      >
+        {saveFailure}
+      </Notice>
+    ) : !sendAsChecking && sendAsUnchosen.length > 0 ? (
+      <Notice data-testid="workflow-send-as-needed">{SEND_AS_REQUIRED}</Notice>
+    ) : null;
+  const hasRecoveryNotice =
+    session.reconciliationRequired !== null ||
+    session.reconciliationError !== null;
+
   return (
     <>
       <WorkflowEditShell
@@ -1508,22 +1618,14 @@ export function PipelineEditAdapter({
           ) : undefined
         }
         notices={
-          // The editor shows its own load, save and Raw errors on Definition.
-          saveFailure !== null &&
-          session.error === null &&
-          session.rawYamlError === null ? (
-            <Notice
-              errorSource="pipeline-editor-save-error"
-              intent="destructive"
-              data-testid="pipeline-editor-save-error"
-            >
-              {saveFailure}
-            </Notice>
-          ) : !sendAsChecking && sendAsUnchosen.length > 0 ? (
-            <Notice data-testid="workflow-send-as-needed">
-              {SEND_AS_REQUIRED}
-            </Notice>
-          ) : undefined
+          hasRecoveryNotice ? (
+            <>
+              <PipelineReconciliationNotices session={session} />
+              {saveNotice}
+            </>
+          ) : (
+            saveNotice
+          )
         }
         onSave={requestSave}
         onDiscard={discardWorkflowEdits}

@@ -57,6 +57,10 @@ import {
 } from '@canopy/desktop-shared/types';
 import { setAccountProxyRemoteSignInProvider } from '../account-proxy/remote-sign-in';
 import {
+  completeRemoteMcpSignIn,
+  setMcpRemoteSignInProvider,
+} from '../mcp/remote-sign-in';
+import {
   getDesktopCanopyRuntime,
   peekDesktopCanopyRuntime,
 } from '../canopy-runtime/desktop-runtime-access';
@@ -152,6 +156,7 @@ import {
   RemoteAccountProxySignIns,
   accountProxySignInCallbackPorts,
 } from './client/account-proxy-sign-in';
+import { RemoteMcpSignIns } from './client/mcp-sign-in';
 import { markAsDownloaded } from './client/downloaded-files';
 import { answerPreviewProxyLogin } from './client/web-preview/preview-session';
 import { getBrowserService } from '../browser/browser-service-registry';
@@ -184,6 +189,7 @@ import { setRemoteControllerNameResolver } from './host/remote-sender-label';
 import { RemoteAppAdvisorSurface } from './host/app-advisor-surface';
 import { chatDriver } from './host/chat-drivers';
 import { accountProxyRemoteSignInTarget } from './host/account-proxy-sign-in-target';
+import { mcpRemoteSignInTarget } from './host/mcp-sign-in-target';
 import { createHostFileReader } from './host/file-reads';
 import { readStoredStartPages } from './host/stored-start-pages';
 import { listRemoteDirectory } from './host/list-directory';
@@ -761,6 +767,17 @@ export function initializeRemoteControl(options: {
         forward,
         ports: accountProxySignInCallbackPorts(),
       }),
+    completeMcpSignIn: completeRemoteMcpSignIn,
+    createMcpSignIns: ({ forward }): RemoteMcpSignIns =>
+      new RemoteMcpSignIns({
+        openExternal: openExternalGuarded,
+        forward,
+        proxyPort: async (): Promise<number | null> => {
+          const { getMcpHttpProxyService } =
+            await import('../mcp/http-proxy-service');
+          return getMcpHttpProxyService().getPort();
+        },
+      }),
     windows,
     broadcastState: (state: RemoteControlState): void => {
       sendToAllWindows(IPC_CHANNELS.remoteControlStateChanged, state);
@@ -871,6 +888,16 @@ export function initializeRemoteControl(options: {
       controllerDeviceId,
       session: activeService.hostSessionForBridge(sender),
       outdatedControllerMessage: `Update ${BRAND.displayName} on this computer to add accounts from here, or add the account on ${deviceName()}.`,
+    });
+  });
+
+  setMcpRemoteSignInProvider((sender, startId) => {
+    const controllerDeviceId = resolveRemoteBridgeSender(sender);
+    if (!controllerDeviceId) return null;
+    return mcpRemoteSignInTarget({
+      controllerDeviceId,
+      session: activeService.hostSessionForBridge(sender),
+      startId,
     });
   });
 

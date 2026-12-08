@@ -130,6 +130,8 @@ export interface ChatArchiveIndex {
 /** Retained command/replay fences are metadata; never carry v1 message rows. */
 export interface ChatRecoveryIndex {
   version: 2;
+  /** Revision of the last committed active-tab choice in a workflow scope. */
+  activeTabRevision?: number;
   receipts: PersistedCommandReceipt[];
   mutationIds: string[];
   removedTabIds: string[];
@@ -178,6 +180,10 @@ function isChatRecoveryIndex(value: unknown): value is ChatRecoveryIndex {
     isRecord(value) &&
     value.version === 2 &&
     Array.isArray(value.receipts) &&
+    (value.activeTabRevision === undefined ||
+      (typeof value.activeTabRevision === 'number' &&
+        Number.isSafeInteger(value.activeTabRevision) &&
+        value.activeTabRevision >= 0)) &&
     (value.removedMessageKeys === undefined ||
       (Array.isArray(value.removedMessageKeys) &&
         value.removedMessageKeys.every((key) => typeof key === 'string'))) &&

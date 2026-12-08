@@ -1,7 +1,10 @@
 import { createHash } from 'node:crypto';
 import { CanopyOperationError } from '@canopy/core-runtime';
 import { KeyedOutcomes } from '@canopy/core-runtime/node/operations';
-import type { MemoryTarget } from '@canopy/protocol/canopy-core';
+import type {
+  MemorySnapshotListResult,
+  MemoryTarget,
+} from '@canopy/protocol/canopy-core';
 import { isLocalMemoryWorkspaceId } from '@canopy/desktop-shared/lib/local-memory-scope';
 import type {
   LocalMemoryConsolidationStatus,
@@ -12,13 +15,23 @@ import type {
   LocalMemorySnapshotSummary,
 } from '@canopy/desktop-shared/types';
 import type { LocalMemoryImportSource } from '../memory/local/import/import-job';
-import type { MemoryReplacementFile } from '../memory/local/rebuild';
+import { listMemorySnapshotsInDaemon } from '../lib/daemon-memory-maintenance-read-route';
+import { isDaemonRoutableCaller } from './daemon-routable-caller';
+import {
+  memoryReplacementRevision,
+  type MemoryReplacementFile,
+} from '@canopy/memory-store/memory-replacement-files';
 import type { DesktopDomainAdapter } from './desktop-runtime';
 
 /** The owners Settings' memory section calls; tests inject them. */
 export interface CoreMemoryMaintenanceHost {
   /** Whether the project is one this desktop lists. */
   workspaceExists(workspaceId: string): Promise<boolean>;
+  /**
+   * Whether the scope's memory is this device's own folder rather than an
+   * account replica; only that memory is read on the daemon.
+   */
+  isDeviceLocal(scope: LocalMemoryScopeRequest): Promise<boolean>;
   /**
    * The files a restore or rebuild replaces; takes no lock, so it is also
    * read under the scope's write lock.
@@ -58,10 +71,14 @@ const desktopMaintenanceHost: CoreMemoryMaintenanceHost = {
     (
       await (await import('../lib/sidebar-items')).readAllSidebarItems()
     ).items.some((item) => item.id === workspaceId),
+  isDeviceLocal: async (scope) =>
+    (await import('../memory/local/scope-resolver')).resolveLocalMemoryScope(
+      scope,
+    ).location === 'device-local',
   replaceableFiles: async (scope) => {
     const [{ listMemoryReplacementFiles }, { localMemoryScopeDir }] =
       await Promise.all([
-        import('../memory/local/rebuild'),
+        import('@canopy/memory-store/memory-replacement-files'),
         import('../memory/local/scope-resolver'),
       ]);
     return listMemoryReplacementFiles(localMemoryScopeDir(scope));
@@ -123,20 +140,12 @@ function tag(value: unknown): string {
     .slice(0, 32);
 }
 
-/**
- * The scope's memory as a rebuild or restore would replace it: every file
- * either changes and when each last changed. Usage counts are not files, so a
- * read never changes it.
- */
+/** The scope's memory as a rebuild or restore would replace it. */
 async function memoryRevision(
   host: CoreMemoryMaintenanceHost,
   scope: LocalMemoryScopeRequest,
 ): Promise<string> {
-  return tag(
-    (await host.replaceableFiles(scope))
-      .map((file) => [file.fileKey, file.modifiedAt, file.sizeBytes])
-      .sort((left, right) => String(left[0]).localeCompare(String(right[0]))),
-  );
+  return memoryReplacementRevision(await host.replaceableFiles(scope));
 }
 
 /**
@@ -184,6 +193,13 @@ async function knownWorkspace(
   )
     throw workspaceNotFound(workspaceId);
   return workspaceId;
+}
+
+/** The scope a target names, before main checks that its project exists. */
+function targetScope(target: MemoryTarget): LocalMemoryScopeRequest {
+  return target.scope === 'user'
+    ? { scope: 'user' }
+    : { scope: 'workspace', workspaceId: target.workspaceId };
 }
 
 async function scopeOf(
@@ -277,21 +293,28 @@ export function createCoreMemoryMaintenanceAdapter(
   });
   return {
     queries: {
-      'core.memory.snapshot.list': async (params) => {
-        const scope = await scopeOf(host, params.target);
-        const [revision, snapshots] = await Promise.all([
-          memoryRevision(host, scope),
-          host.listSnapshots(scope),
-        ]);
-        return {
-          revision,
-          snapshots: snapshots.map((snapshot) => ({
-            snapshotId: snapshot.id,
-            createdAt: snapshot.createdAt,
-            reason: snapshot.reason,
-            topicCount: snapshot.topicCount,
-          })),
+      'core.memory.snapshot.list': async (params, context) => {
+        const inProcess = async (): Promise<MemorySnapshotListResult> => {
+          const scope = await scopeOf(host, params.target);
+          const [revision, snapshots] = await Promise.all([
+            memoryRevision(host, scope),
+            host.listSnapshots(scope),
+          ]);
+          return {
+            revision,
+            snapshots: snapshots.map((snapshot) => ({
+              snapshotId: snapshot.id,
+              createdAt: snapshot.createdAt,
+              reason: snapshot.reason,
+              topicCount: snapshot.topicCount,
+            })),
+          };
         };
+        // Only main's own windows, for memory in this device's folders.
+        return isDaemonRoutableCaller(context?.caller) &&
+          (await host.isDeviceLocal(targetScope(params.target)))
+          ? listMemorySnapshotsInDaemon(params.target, inProcess)
+          : inProcess();
       },
       'core.memory.import.sources.list': async (params) => {
         const workspaceId =

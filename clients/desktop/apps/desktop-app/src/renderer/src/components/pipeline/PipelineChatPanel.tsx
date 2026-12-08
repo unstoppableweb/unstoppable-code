@@ -13,22 +13,25 @@ import {
   toActiveComposerView,
   toActiveTranscriptView,
 } from '@/components/chat/types';
-import { TitlebarIconButton } from '@canopy/ui-shared/components';
-import { ChevronRightMediumIcon as AppCatalogChevronRightMediumIcon } from '@canopy/ui-shared/icons/AppIcons';
-import { PipelineAssistantStarters } from './PipelineAssistantStarters';
-import { PipelineAssistantTabStrip } from './PipelineAssistantTabStrip';
-import type { PipelineAssistantContext } from './pipelineAssistantSuggestions';
 import {
-  LIBRARY_ASSISTANT_ITEM_KEY,
-  LIBRARY_ASSISTANT_LOCATOR,
+  PipelineAssistantStarters,
+  type PipelineAssistantContext,
+} from '@canopy/ui-app/workflows';
+import {
+  INSERT_CHAT_TEXT_EVENT,
+  type InsertChatTextDetail,
+} from '@/lib/editorSelectionContext';
+import {
   pipelineAssistantChatKey,
   pipelineAssistantTarget,
+  shownWorkflowScopeIdForItem,
   workflowEditAssistantItemKey,
 } from './pipelineAssistantScope';
 import { useWorkflowChatScope } from './useWorkflowChatScope';
 import { resolveWorkflowChatLocatorForEditTarget } from './workflowChatLocator';
 import { useWorkspaceItemsStore } from '@/stores/workspaceItemsStore';
 import { useNavigationStore } from '@/stores/navigationStore';
+import { workflowEditKey } from '@/lib/workflows/edit-target';
 import { openPipelineAssistantChat } from './pipelineAssistantConversation';
 import {
   PIPELINE_ASSISTANT_NEW_CHAT_EVENT,
@@ -45,17 +48,6 @@ import {
 const REQUIRED_PIPELINE_SKILL_REFS = [PIPELINE_EDITOR_REQUIRED_SKILL_REF];
 
 interface PipelineChatPanelProps {
-  /**
-   * Collapse the list's drawer (owned by the page so width/visibility
-   * persist). The edit view's assistant always shows, so it has none.
-   */
-  onCollapse?: () => void;
-  /**
-   * The edge the panel sits on: `end` beside the Workflows list, `start` in
-   * an open workflow's edit view (CAN-4319), where the chat leads in its own
-   * card.
-   */
-  placement?: 'start' | 'end';
   /** A new workflow: an empty chat offers starters. */
   creating?: boolean;
   /**
@@ -68,8 +60,7 @@ interface PipelineChatPanelProps {
 /**
  * Embedded pipeline-editor chat. Reuses the proven `ChatContent` surface bound
  * to the shown item's workflow assistant scope (phase 01g2): the open
- * workflow's or draft's `wf-<uuid>` scope in an edit view, the owner's
- * Library scope beside the list. Multi-tab support comes from
+ * workflow's or draft's `wf-<uuid>` scope. Multi-tab support comes from
  * `chatStore.worktreeChats` keyed by that scope, and main routes its sends to
  * the pipeline-editor runtime by its project, so the renderer never sets
  * `assistantMode`.
@@ -80,8 +71,6 @@ interface PipelineChatPanelProps {
  * without a mirror store.
  */
 export function PipelineChatPanel({
-  onCollapse,
-  placement = 'end',
   creating = false,
   assistantContext,
 }: PipelineChatPanelProps): JSX.Element {
@@ -94,26 +83,17 @@ export function PipelineChatPanel({
     (s) => s.saveEditedQueuedMessage,
   );
 
-  // Phase 01g2: the shown workflow's or draft's own scope in an edit view,
-  // the owner's Library scope beside the list. Nothing shows until main
-  // resolves it for the owner selected now.
   const workflowEdit = useNavigationStore((state) => state.workflowEdit);
   const scopeRequest = useMemo(
     () =>
-      placement === 'start'
-        ? workflowEdit === undefined
-          ? null
-          : {
-              itemKey: workflowEditAssistantItemKey(workflowEdit),
-              locator: (): Promise<WorkflowChatLocator | null> =>
-                resolveWorkflowChatLocatorForEditTarget(workflowEdit),
-            }
+      workflowEdit === undefined
+        ? null
         : {
-            itemKey: LIBRARY_ASSISTANT_ITEM_KEY,
+            itemKey: workflowEditAssistantItemKey(workflowEdit),
             locator: (): Promise<WorkflowChatLocator | null> =>
-              Promise.resolve(LIBRARY_ASSISTANT_LOCATOR),
+              resolveWorkflowChatLocatorForEditTarget(workflowEdit),
           },
-    [placement, workflowEdit],
+    [workflowEdit],
   );
   const { scopeId, failed } = useWorkflowChatScope(scopeRequest);
   const scopeTarget = useMemo(
@@ -129,10 +109,8 @@ export function PipelineChatPanel({
   // Hydrate the scope's persisted tabs, then pick the composer's chat: a new
   // one when a new or opened workflow asked for it (CAN-4319), else the one
   // it had. `loadTabsForTarget` short-circuits once the slice is hydrated,
-  // so re-mounting the drawer is cheap and idempotent.
+  // so remounting the editor is cheap and idempotent.
   const loadedRef = useRef<string | null>(null);
-  // Placement remounts the panel, so this stays what it mounted with.
-  const editViewRef = useRef(placement === 'start');
   // No chat shows until one is picked in the resolved scope: a starter or a
   // keystroke must not land in a chat that is about to be replaced.
   const [pickedScopeId, setPickedScopeId] = useState<string | null>(null);
@@ -160,18 +138,25 @@ export function PipelineChatPanel({
       } catch {
         // Show whatever chat there is rather than none, and drop a new-chat
         // request this edit view can no longer take.
-        if (editViewRef.current) consumePipelineAssistantNewChatRequest();
-        if (!cancelled) setPickedScopeId(scopeTarget.worktreeId);
+        if (cancelled) return;
+        const shown = useNavigationStore.getState().workflowEdit;
+        if (
+          shown !== undefined &&
+          shownWorkflowScopeIdForItem(workflowEditAssistantItemKey(shown)) ===
+            scopeTarget.worktreeId
+        )
+          consumePipelineAssistantNewChatRequest(workflowEditKey(shown));
+        setPickedScopeId(scopeTarget.worktreeId);
         return;
       }
       if (cancelled) return;
       loadedRef.current = scopeTarget.worktreeId;
-      openPipelineAssistantChat(editViewRef.current, scopeTarget);
+      openPipelineAssistantChat(true, scopeTarget);
       setPickedScopeId(scopeTarget.worktreeId);
     })();
     // A workflow opened while the loaded edit view stays mounted.
     const handleNewChat = (): void => {
-      if (loadedRef.current === scopeTarget.worktreeId && editViewRef.current) {
+      if (loadedRef.current === scopeTarget.worktreeId) {
         openPipelineAssistantChat(true, scopeTarget);
       }
     };
@@ -241,73 +226,28 @@ export function PipelineChatPanel({
       ? { ...scopeTarget, chatId: activeTab.id }
       : undefined;
 
-  const inEditView = placement === 'start';
   return (
     <Surface
       as="section"
-      variant={inEditView ? 'worktree-panel-group' : 'panel'}
-      boundary={inEditView ? 'none' : 'left'}
-      extent={inEditView ? 'content' : 'parent'}
+      variant="worktree-panel-group"
+      boundary="none"
+      extent="content"
       aria-label="Workflow assistant"
       data-testid="pipeline-chat-panel"
-      // In the edit view the assistant is a panel card like a worktree's
-      // (CAN-4319): the panel group frame, its tab row on top. Beside the
-      // list it is a bordered drawer with a titled header.
-      className={inEditView ? undefined : 'flex min-h-0 w-full flex-col'}
-      data-placement={placement}
-      // The tab row reads as part of the card, as a worktree chat's does
-      // above a conversation's start.
-      {...(inEditView ? { 'data-title-edge': 'top' } : {})}
+      data-placement="start"
+      data-title-edge="top"
     >
-      {inEditView ? (
-        <PipelineAssistantTabStrip scopeId={scopeId} />
-      ) : (
-        <>
-          {/* This header sits in the top 40px band that `App.tsx` paints as
-              an OS window-drag rect (`app-main-titlebar-drag-region`, which
-              spans the whole main shell including this drawer column).
-              app-region hit testing ignores z-order, so `electron-no-drag` on
-              the button is load-bearing (`TitlebarIconButton` carries it):
-              without it the collapse control receives a window drag instead
-              of a click for real mice. Playwright's synthetic clicks bypass
-              app-region, so only a computed-region assertion catches this.
-              The title keeps dragging the window, matching the band beside
-              it. */}
-          <Surface
-            variant="section"
-            boundary="bottom"
-            extent="portal-toolbar"
-            padding="toolbar-compact"
-            className="flex shrink-0 items-center justify-between"
-          >
-            <span className="select-none text-s font-semibold fg-primary">
-              Workflow Assistant
-            </span>
-            {onCollapse ? (
-              <TitlebarIconButton
-                icon={AppCatalogChevronRightMediumIcon}
-                iconSize={14}
-                onClick={onCollapse}
-                aria-label="Hide workflow assistant"
-                data-testid="pipeline-chat-collapse"
-              />
-            ) : null}
-          </Surface>
-
-          {/* Reuse the shared chat tab bar (provider icons, right-click
-              context menu with pin / close-others, drag-reorder, and
-              close-last-tab → new-empty-tab) bound to the pipeline-editor
-              sentinel scope. `dragRegion={false}` keeps the embedded strip
-              from acting as a window-drag handle. */}
-          {scopeTarget ? (
-            <ChatTabBar
-              scope={scopeTarget}
-              dragRegion={false}
-              dataTestId="pipeline-chat-tabs"
-            />
-          ) : null}
-        </>
-      )}
+      <div className="canopy-panel-group-title">
+        {scopeTarget && chatPicked ? (
+          <ChatTabBar
+            key={scopeTarget.worktreeId}
+            scope={scopeTarget}
+            panelTitle
+            dragRegion={false}
+            dataTestId="pipeline-chat-tabs"
+          />
+        ) : null}
+      </div>
 
       {/* The whole chat takes dropped files (see ChatDropOverlay). */}
       <div
@@ -325,7 +265,15 @@ export function PipelineChatPanel({
               ? {
                   emptyStateCenter: (
                     <PipelineAssistantStarters
-                      tabId={activeTab.id}
+                      onSelectPrompt={(text): void => {
+                        const detail: InsertChatTextDetail = {
+                          text,
+                          targetTabId: activeTab.id,
+                        };
+                        document.dispatchEvent(
+                          new CustomEvent(INSERT_CHAT_TEXT_EVENT, { detail }),
+                        );
+                      }}
                       {...(!creating && assistantContext
                         ? { context: assistantContext }
                         : {})}
@@ -389,13 +337,10 @@ export function PipelineChatPanel({
             <EmptyState
               testId="workflow-assistant-unavailable"
               title="Workflow assistant unavailable"
-              subtitle={
-                inEditView
-                  ? // A refused scope can also be missing. Main deliberately
-                    // gives both cases the same answer.
-                    'The assistant opens in the workspace that owns this workflow. Switch to that workspace and reopen it. Choose Personal for your own workflows.'
-                  : 'Reopen the workflow assistant to try again.'
-              }
+              // The assistant only opens in the workflow editor. A refused
+              // scope can also be missing; main deliberately gives both cases
+              // the same answer.
+              subtitle="The assistant opens in the workspace that owns this workflow. Switch to that workspace and reopen it. Choose Personal for your own workflows."
             />
           </div>
         ) : scopeId !== null && chatPicked ? (

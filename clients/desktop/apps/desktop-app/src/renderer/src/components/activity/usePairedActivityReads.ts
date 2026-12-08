@@ -57,6 +57,26 @@ export function usePairedWorkflowAgentTranscriptReads(
   return usePairedComputerReads(projectId, 'workflowAgentTranscripts');
 }
 
+/**
+ * Where a paired chat's full tool output is read from (CAN-9186): its
+ * computer serves it under `toolOutput`.
+ */
+export function usePairedToolOutputReads(
+  projectId: string,
+): PairedActivityReads {
+  return usePairedComputerReads(projectId, 'toolOutput');
+}
+
+/**
+ * Where a paired chat's visuals are read from (CAN-9383): its computer
+ * serves them under `chatVisuals`.
+ */
+export function usePairedChatVisualReads(
+  projectId: string,
+): PairedActivityReads {
+  return usePairedComputerReads(projectId, 'chatVisuals');
+}
+
 function usePairedComputerReads(
   projectId: string,
   capability: string,

@@ -1,4 +1,3 @@
-import { ensureLibraryAssistantTarget } from '@/components/pipeline/pipelineAssistantScope';
 import { CodeBlock } from '@canopy/ui-shared/components';
 import { type BadgeTone } from '@canopy/ui-shared/primitives/Badge';
 import {
@@ -67,7 +66,6 @@ import { useObservabilityStore } from '@/stores/observabilityStore';
 import { useObservabilityEntriesInterest } from '@/lib/chat-interest';
 import { useStandaloneChatStore } from '@/stores/standaloneChatStore';
 import { brandText } from '@/lib/brand';
-import { requestPipelineAssistantOpen } from '@/lib/pipelineAssistantEvents';
 import { openTrackedPlan } from '@/lib/plans/open-tracked-plan';
 import { useContextScopedWorkspaces } from '@/hooks/useContextScopedWorkspaces';
 import { switchContextForWorkspace } from '@/lib/contextScope';
@@ -432,16 +430,17 @@ function AuditEntryCard({
                 Transcript
               </Button>
             )}
-            {entry.linkTarget && (
-              <Button
-                size="compact"
-                onClick={onInspect}
-                data-testid={`audit-inspect-button-${entry.id}`}
-              >
-                <AppCatalogExternalIcon size="sm" />
-                Inspect
-              </Button>
-            )}
+            {entry.linkTarget &&
+              entry.linkTarget.kind !== 'pipeline-editor' && (
+                <Button
+                  size="compact"
+                  onClick={onInspect}
+                  data-testid={`audit-inspect-button-${entry.id}`}
+                >
+                  <AppCatalogExternalIcon size="sm" />
+                  Inspect
+                </Button>
+              )}
           </div>
         </div>
 
@@ -752,44 +751,6 @@ export function AuditTrailPage(): JSX.Element {
         await useStandaloneChatStore.getState().selectChat(linkTarget.chatId);
       }
       useNavigationStore.getState().navigate('chat');
-      return;
-    }
-
-    if (linkTarget.kind === 'pipeline-editor') {
-      // The pipeline-editor chat lives in the drawer on the Pipelines page,
-      // keyed by the pipeline-editor sentinel target. Navigate there and
-      // best-effort focus the originating chat tab once its tabs are loaded.
-      const chatStore = useChatStore.getState();
-      useNavigationStore.getState().navigate('workflows-library');
-      requestPipelineAssistantOpen();
-      void window.api
-        .savePreferences({ pipelineChatPanelVisible: true })
-        .catch(() => {
-          // The immediate renderer event still opens the drawer for this
-          // session when the Pipelines page is already mounted.
-        });
-      if (linkTarget.chatId) {
-        try {
-          // The Library drawer's scope (phase 01g2). Only a chat recorded in
-          // that scope is selected there: one from a workflow's own scope or
-          // the legacy editor chat stays where it is, and the drawer opens
-          // on its own chat. Opening a workflow's chat from here waits for
-          // the run lineage of phase 04.
-          const target = await ensureLibraryAssistantTarget();
-          // Summary links stored before phase 01g2 name no scope; the entry
-          // records the one its chat ran in.
-          const recordedScope = linkTarget.worktreeId ?? entry.worktreeId;
-          if (recordedScope !== target.worktreeId) return;
-          await chatStore.loadTabsForTarget(
-            target.projectId,
-            target.worktreeId,
-          );
-          chatStore.switchTab(linkTarget.chatId, target);
-        } catch {
-          // Stay on Pipelines; the drawer will fall back to its persisted tab
-          // if the sentinel chat target cannot be hydrated.
-        }
-      }
       return;
     }
 

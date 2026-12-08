@@ -5,6 +5,7 @@ import {
   startMcpOAuthFlow,
   type StartMcpOAuthFlowInput,
 } from './oauth-client';
+import { takeRelayedMcpSignInCallback } from './relayed-sign-in-callbacks';
 
 /** How the coordinator sees CAN-4131's desktop interface leases. */
 export interface McpSignInPresenterLeases {
@@ -25,7 +26,10 @@ export interface StartMcpSignInInput extends Omit<
 export interface McpOAuthCoordinator {
   start(input: StartMcpSignInInput): Promise<StartMcpOAuthLoginResponse>;
   cancel(flowId: string): Promise<void>;
-  completeCallback(url: URL): Promise<{ success: boolean; message: string }>;
+  completeCallback(
+    url: URL,
+    httpMethod?: string,
+  ): Promise<{ success: boolean; message: string }>;
 }
 
 export const EMBEDDED_SIGN_IN_NEEDS_LEASE_MESSAGE =
@@ -63,8 +67,17 @@ export function createMcpOAuthCoordinator(
       });
     },
     cancel: (flowId): Promise<void> => cancelFlow(flowId),
-    completeCallback: (url): Promise<{ success: boolean; message: string }> =>
-      completeFlow(url),
+    completeCallback: (
+      url,
+      httpMethod = 'GET',
+    ): Promise<{ success: boolean; message: string }> =>
+      // A paired computer's sign-in redirected here goes back to it (CAN-7788).
+      httpMethod !== 'GET'
+        ? Promise.resolve({
+            success: false,
+            message: 'OAuth callback must use GET.',
+          })
+        : (takeRelayedMcpSignInCallback(url)?.() ?? completeFlow(url)),
   };
 }
 

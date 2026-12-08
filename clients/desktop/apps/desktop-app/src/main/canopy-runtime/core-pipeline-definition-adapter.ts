@@ -7,6 +7,7 @@ import {
 } from '@canopy/core-runtime/node/pipeline';
 import type { CanopyCallerDescriptor } from '@canopy/protocol/canopy-core';
 import { createPipelineDefinitionReplayStore } from '../pipelines/pipeline-definition-replay-store';
+import { withPipelineScheduleGuard } from '../pipelines/pipeline-schedule-guard';
 import { consumeAgentPlace, type AgentPlace } from './agent-place';
 import { LOCAL_DESKTOP_AUTHORITY_ID } from './desktop-runtime-identity';
 
@@ -87,8 +88,30 @@ export function createCorePipelineDefinitionAdapter(
   const handlers = createCorePipelineDefinitionHandlers(host);
   const list = handlers.queries['core.pipeline.definition.list'];
   const get = handlers.queries['core.pipeline.definition.get'];
+  const upsert = handlers.instructions['core.pipeline.definition.upsert'];
+  const remove = handlers.instructions['core.pipeline.definition.delete'];
+  const importDef = handlers.instructions['core.pipeline.definition.import'];
   return {
     ...handlers,
+    instructions: {
+      ...handlers.instructions,
+      'core.pipeline.definition.upsert': (params, context) =>
+        params.definitionId !== null && params.definitionId !== undefined
+          ? withPipelineScheduleGuard(params.definitionId, () =>
+              Promise.resolve(upsert(params, context)),
+            )
+          : upsert(params, context),
+      'core.pipeline.definition.delete': (params, context) =>
+        withPipelineScheduleGuard(params.definitionId, () =>
+          Promise.resolve(remove(params, context)),
+        ),
+      'core.pipeline.definition.import': (params, context) =>
+        params.definitionId !== null && params.definitionId !== undefined
+          ? withPipelineScheduleGuard(params.definitionId, () =>
+              Promise.resolve(importDef(params, context)),
+            )
+          : importDef(params, context),
+    },
     queries: {
       ...handlers.queries,
       'core.pipeline.definition.get': async (params, context) => {

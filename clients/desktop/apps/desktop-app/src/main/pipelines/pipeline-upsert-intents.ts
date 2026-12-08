@@ -46,7 +46,6 @@ import {
 import { isErrnoException, isRecord } from '../lib/type-guards';
 import {
   getWorkflowChatRegistry,
-  WorkflowDraftPromotionError,
   type WorkflowChatRegistry,
 } from '../pipeline-editor/workflow-chat-registry';
 import {
@@ -55,6 +54,7 @@ import {
   type WorkflowSealedStorage,
 } from '../pipeline-editor/workflow-sealed-storage';
 import { recordPipelineEnabledIfUnbroken } from './pipeline-enablement-commit';
+import { withPipelineScheduleGuard } from './pipeline-schedule-guard';
 import {
   confirmCommittedUserPipelineOwnerDurable,
   type ConfirmCommittedUserPipelineOwnerResult,
@@ -285,6 +285,7 @@ export interface PipelineUpsertIntentStore {
   findUnresolvedIntent(filter: {
     readonly draftKey?: string;
     readonly callerKey?: string;
+    readonly owner?: string;
   }): Promise<{
     readonly callerKey: string;
     readonly intent: PipelineUpsertIntent | null;
@@ -482,58 +483,60 @@ export function createPipelineUpsertIntentStore(
       try {
         const registry = deps.registry();
         if (intent.kind === 'create') {
-          try {
-            await registry.promoteDraftWorkflowChatScope({
-              draftKey: intent.draftKey,
-              owner: ownerCtx,
-              receipt: {
-                definitionId: intent.definitionId,
-                revision: intent.targetRevision,
-                checksum: intent.checksum,
-                enabled: receiptEnabled,
-                kind: 'upsert',
-              },
-              stagedCreate: {
-                createIdempotencyKey: intent.idempotencyKey,
-                callerKey: intent.callerKey,
-                kind: 'upsert',
-                stagedPayload: { definitionId: intent.definitionId },
-                requestFingerprint: intent.requestFingerprint,
-              },
-            });
-            await replays.unpinPromotedReceipt(
-              'core.pipeline.definition.upsert',
-              intent.callerKey,
-            );
-          } catch (error) {
-            if (!(error instanceof WorkflowDraftPromotionError)) throw error;
-          }
+          await registry.promoteDraftWorkflowChatScope({
+            draftKey: intent.draftKey,
+            owner: ownerCtx,
+            receipt: {
+              definitionId: intent.definitionId,
+              revision: intent.targetRevision,
+              checksum: intent.checksum,
+              enabled: receiptEnabled,
+              kind: 'upsert',
+            },
+            stagedCreate: {
+              createIdempotencyKey: intent.idempotencyKey,
+              callerKey: intent.callerKey,
+              kind: 'upsert',
+              stagedPayload: { definitionId: intent.definitionId },
+              requestFingerprint: intent.requestFingerprint,
+            },
+          });
+          await replays.unpinPromotedReceipt(
+            'core.pipeline.definition.upsert',
+            intent.callerKey,
+          );
         } else {
           const draftState = await registry.getDraftWorkflowState(
             intent.draftKey,
             ownerCtx,
           );
           if (
-            draftState.kind === 'promoted' &&
-            draftState.promotedDefinitionId === intent.definitionId
+            draftState.kind !== 'promoted' ||
+            draftState.promotedDefinitionId !== intent.definitionId
           ) {
-            await registry.recordDraftPostPromotionReceipt(
-              intent.draftKey,
-              ownerCtx,
-              {
-                definitionId: intent.definitionId,
-                revision: intent.targetRevision,
-                checksum: intent.checksum,
-                enabled: receiptEnabled,
-                requestFingerprint: intent.requestFingerprint,
-                callerKey: intent.callerKey,
-              },
-            );
-            await replays.unpinPromotedReceipt(
-              'core.pipeline.definition.upsert',
-              intent.callerKey,
-            );
+            return {
+              kind: 'unresolved',
+              callerKey,
+              reason: 'registry_failed',
+              intent,
+            };
           }
+          await registry.recordDraftPostPromotionReceipt(
+            intent.draftKey,
+            ownerCtx,
+            {
+              definitionId: intent.definitionId,
+              revision: intent.targetRevision,
+              checksum: intent.checksum,
+              enabled: receiptEnabled,
+              requestFingerprint: intent.requestFingerprint,
+              callerKey: intent.callerKey,
+            },
+          );
+          await replays.unpinPromotedReceipt(
+            'core.pipeline.definition.upsert',
+            intent.callerKey,
+          );
         }
       } catch {
         return {
@@ -569,6 +572,8 @@ export function createPipelineUpsertIntentStore(
 
   async function recoverPhaseAUnlocked(
     callerKey: string,
+    definitionId: string,
+    prefsSnapshot: PreferencesEnablementSnapshot,
   ): Promise<RecoveryPhaseAResult> {
     const read = await readSealedIntent(callerKey);
     if (read.kind === 'absent') return { done: true, outcome: null };
@@ -579,6 +584,17 @@ export function createPipelineUpsertIntentStore(
       };
     }
     const { intent } = read;
+    if (intent.definitionId !== definitionId) {
+      return {
+        done: true,
+        outcome: {
+          kind: 'unresolved',
+          callerKey,
+          reason: 'intent_changed',
+          intent,
+        },
+      };
+    }
     const stored = deps.inspectDocument(intent.definitionId);
     if (stored.kind === 'unreadable') {
       return {
@@ -624,6 +640,37 @@ export function createPipelineUpsertIntentStore(
               draftState.kind === 'promoted' &&
               draftState.promotedDefinitionId === intent.definitionId
             ) {
+              // Recovery can find a create whose promotion committed
+              // before its intent was retired.
+              if (
+                intent.kind === 'create' &&
+                draftState.stagedCreate.kind === 'upsert' &&
+                draftState.stagedCreate.callerKey === callerKey &&
+                draftState.stagedCreate.requestFingerprint ===
+                  intent.requestFingerprint &&
+                draftState.promotedRevision === intent.targetRevision &&
+                draftState.promotedChecksum === intent.checksum
+              ) {
+                await removeSealedIntent(callerKey);
+                await deps
+                  .replays()
+                  ?.unpinPromotedReceipt(
+                    'core.pipeline.definition.upsert',
+                    callerKey,
+                  )
+                  .catch(() => undefined);
+                return {
+                  done: true,
+                  outcome: {
+                    kind: 'committed',
+                    definitionId: intent.definitionId,
+                    revision: intent.targetRevision,
+                    checksum: intent.checksum,
+                    enabled: draftState.promotedEnabled,
+                    intent,
+                  },
+                };
+              }
               await deps
                 .registry()
                 .recordDraftInterruptedUpsertConflict(
@@ -678,7 +725,6 @@ export function createPipelineUpsertIntentStore(
         };
       }
 
-      const prefsSnapshot = await deps.readPreferencesSnapshot();
       if (prefsSnapshot.status === 'unreadable') {
         return {
           done: true,
@@ -785,13 +831,19 @@ export function createPipelineUpsertIntentStore(
     };
   }
 
-  function recoverIntent(
+  function recoverIntentInGuard(
     callerKey: string,
+    definitionId: string,
   ): Promise<PipelineUpsertRecoveryOutcome | null> {
     const existing = inFlightRecoveries.get(callerKey);
     if (existing) return existing;
     const run = (async (): Promise<PipelineUpsertRecoveryOutcome | null> => {
-      const phaseA = await serialize(() => recoverPhaseAUnlocked(callerKey));
+      // The preference queue may be waiting for an enablement observer that
+      // takes the intent queue. Let that observer finish before taking it.
+      const prefsSnapshot = await deps.readPreferencesSnapshot();
+      const phaseA = await serialize(() =>
+        recoverPhaseAUnlocked(callerKey, definitionId, prefsSnapshot),
+      );
       if (phaseA.done) return phaseA.outcome;
       try {
         await deps.applyEnabledIfUnbroken(
@@ -843,6 +895,23 @@ export function createPipelineUpsertIntentStore(
       }
     });
     return run;
+  }
+
+  async function recoverIntent(
+    callerKey: string,
+  ): Promise<PipelineUpsertRecoveryOutcome | null> {
+    const route = await serialize(() => readSealedIntent(callerKey));
+    if (route.kind === 'absent') return null;
+    if (route.kind === 'unreadable') {
+      return { kind: 'unresolved', callerKey, reason: 'unreadable_intent' };
+    }
+    // Release the intent queue before taking the definition guard. A live
+    // save already holding that guard must be able to settle its own intent
+    // before a queued recovery can claim it or publish a conflict.
+    const { definitionId } = route.intent;
+    return withPipelineScheduleGuard(definitionId, () =>
+      recoverIntentInGuard(callerKey, definitionId),
+    );
   }
 
   async function recoverAllIntents(): Promise<
@@ -908,6 +977,12 @@ export function createPipelineUpsertIntentStore(
               intent: null,
               unreadable: true,
             };
+            continue;
+          }
+          if (
+            filter.owner !== undefined &&
+            read.intent.owner !== filter.owner
+          ) {
             continue;
           }
           if (

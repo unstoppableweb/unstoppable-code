@@ -3,6 +3,7 @@
 import {
   useCallback,
   useEffect,
+  useId,
   useRef,
   useState,
   useSyncExternalStore,
@@ -30,7 +31,10 @@ import {
   type AgentVisualNetworkAccess,
   type AgentVisualTheme,
 } from '../../lib/agent-visual-html';
-import { REPLAY_BLOCK_CLASS } from '../../lib/replay-privacy';
+import {
+  REPLAY_BLOCK_CLASS,
+  REPLAY_MASK_CLASS,
+} from '../../lib/replay-privacy';
 import { DownloadIcon, ExternalIcon, ShareIcon } from '../../icons/AppIcons';
 import { BUBBLE_ACTION_GLYPH_PX } from '../bubble-badge';
 import { ShareStateGlyph, type ShareActionState } from '../ShareActionButton';
@@ -196,6 +200,7 @@ export function AgentVisualFrame(
   const [intersecting, setIntersecting] = useState(false);
   const [allowed, setAllowed] = useState(false);
   const [activated, setActivated] = useState(false);
+  const interactLabelId = useId();
   /** Opened by the host control (a click, tap or key), not the pointer. */
   const [explicitOpen, setExplicitOpen] = useState(false);
   const [status, setStatus] = useState<AgentVisualFrameStatus>('loading');
@@ -957,16 +962,26 @@ export function AgentVisualFrame(
               // the control a keyboard, a tap, or a visual that needs a click
               // opens the visual with. Over one that opens at rest it is for
               // the keyboard only, and touches pass through to the visual.
-              <ControlButton
-                type="button"
-                data-testid={props.testIds.interactButton}
-                aria-label={`Interact with ${props.title}`}
-                onPointerMove={letPointerIn}
-                onWheel={letRestingPointerIn}
-                onClick={activate}
-                presentation="agent-frame-activate"
-                appearance={{ needsClick, passThrough: opensAtRest }}
-              />
+              <>
+                <ControlButton
+                  type="button"
+                  data-testid={props.testIds.interactButton}
+                  aria-labelledby={interactLabelId}
+                  onPointerMove={letPointerIn}
+                  onWheel={letRestingPointerIn}
+                  onClick={activate}
+                  presentation="agent-frame-activate"
+                  appearance={{ needsClick, passThrough: opensAtRest }}
+                />
+                {/* The agent's title names the control from a masked text
+                    element, so session replay records neither (CAN-9383). */}
+                <span
+                  id={interactLabelId}
+                  className={`${REPLAY_MASK_CLASS} sr-only`}
+                >
+                  Interact with {props.title}
+                </span>
+              </>
             ) : null}
           </>
         ) : null}

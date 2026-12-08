@@ -51,6 +51,7 @@ import { resolveWorkflowEditBack } from '@/lib/workflows/edit-back';
 import {
   isSameWorkflowEditItem,
   newWorkflowDraftKey,
+  resolvePromotedWorkflowDraftTarget,
   withWorkflowDraftKey,
   workflowEditKey,
   type AutomationDraftSeed,
@@ -58,10 +59,10 @@ import {
   type WorkflowEditTargetCommon,
 } from '@/lib/workflows/edit-target';
 import { useWorkflowsViewStore } from './workflowsViewStore';
+import { serializeWorkspaceContext } from '@canopy/protocol/workspace-context';
 import { useWorkspaceContextStore } from './workspaceContextStore';
 import { CANOPY_CLOUD_ACCOUNT_CHANGED_EVENT } from '@canopy/desktop-shared/constants/canopy-cloud';
 import type { InstalledSharedSkillTarget } from '@/lib/sharedSkillImport';
-import { requestPipelineAssistantNewChat } from '@/lib/pipelineAssistantEvents';
 import { registerPairedTeardown } from '@/lib/paired-teardown';
 import {
   createSidebarSectionRootRegistry,
@@ -1129,18 +1130,26 @@ function withWorkflowEditClearing(
 /**
  * Opens the Workflows edit shell on `requested`: the shared body of
  * {@link NavigationState.openWorkflowEdit} and
- * {@link NavigationState.openPipelineEdit}. `onOpened` runs only when the
- * shell moves to another item, right after it does, with the item it shows:
- * never for the item already shown, nor when the guard keeps the person where
- * they are.
+ * {@link NavigationState.openPipelineEdit}.
  */
+function normalizeWorkflowEditTarget(
+  requested: WorkflowEditTarget,
+): WorkflowEditTarget {
+  const ownerKey = serializeWorkspaceContext(
+    useWorkspaceContextStore.getState().state.context,
+  );
+  return resolvePromotedWorkflowDraftTarget(
+    withWorkflowDraftKey(requested),
+    ownerKey,
+  );
+}
+
 function openWorkflowEditTarget(
   set: (update: NavigationUpdate) => void,
   get: () => NavigationState,
   requested: WorkflowEditTarget,
-  onOpened?: (opened: WorkflowEditTarget) => void,
 ): void {
-  const target = withWorkflowDraftKey(requested);
+  const target = normalizeWorkflowEditTarget(requested);
   const state = get();
   const current = state.workflowEdit;
   if (
@@ -1160,7 +1169,6 @@ function openWorkflowEditTarget(
       workflowEdit: target,
       pendingAutomationReveal: undefined,
     });
-    onOpened?.(target);
   });
 }
 
@@ -1656,7 +1664,7 @@ export const useNavigationStore = create<NavigationState>(
               // brought back.
               set({
                 activePage: 'workflows-library',
-                workflowEdit: withWorkflowDraftKey(back.target),
+                workflowEdit: normalizeWorkflowEditTarget(back.target),
               });
               return;
             case 'library':
@@ -1679,7 +1687,7 @@ export const useNavigationStore = create<NavigationState>(
           ? { workflowEdit: undefined }
           : {
               activePage: 'workflows-library',
-              workflowEdit: withWorkflowDraftKey(target),
+              workflowEdit: normalizeWorkflowEditTarget(target),
             }),
         workflowEditReplaceCount: state.workflowEditReplaceCount + 1,
       }));
@@ -1690,29 +1698,16 @@ export const useNavigationStore = create<NavigationState>(
       set({ workflowEdit: { ...current, section } });
     },
     openPipelineEdit: (link, options): void => {
-      // A workflow opened this way gets a new, empty assistant chat, as a new
-      // workflow does (CAN-4319); the conversation it had stays in its tab.
-      // That covers every link, including the `pipeline.open_editor` action
-      // an agent in another chat runs. The assistant's own tools open
-      // workflows through `openWorkflowEdit`, so the chat that asked keeps
-      // showing. The request names the opened item, so one its edit view
-      // never takes cannot move a later item's chat.
-      openWorkflowEditTarget(
-        set,
-        get,
-        {
-          ...link,
-          kind: 'pipeline',
-          ...(options?.section !== undefined
-            ? { section: options.section }
-            : {}),
-          ...(options?.returnTo !== undefined
-            ? { returnTo: options.returnTo }
-            : {}),
-        },
-        (opened): void =>
-          requestPipelineAssistantNewChat(workflowEditKey(opened)),
-      );
+      // Revisiting a saved workflow restores its active encrypted assistant
+      // conversation rather than resetting to a blank tab (CAN-8244 phase 02b).
+      openWorkflowEditTarget(set, get, {
+        ...link,
+        kind: 'pipeline',
+        ...(options?.section !== undefined ? { section: options.section } : {}),
+        ...(options?.returnTo !== undefined
+          ? { returnTo: options.returnTo }
+          : {}),
+      });
     },
     openCuratedPipelinePreview: (key): void => {
       // Curated starters live in Marketplace, which shows the preview.

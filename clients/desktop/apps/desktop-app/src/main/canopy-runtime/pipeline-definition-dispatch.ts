@@ -101,6 +101,7 @@ import {
 } from '../pipelines/pipeline-definition-presentation';
 import { buildSharedPipelineInfo } from '../pipelines/shared-pipeline-info';
 import { getDesktopCanopyRuntime } from './desktop-runtime-access';
+import { withPipelineScheduleGuard } from '../pipelines/pipeline-schedule-guard';
 import { withAgentPlace, type AgentPlace } from './agent-place';
 import { LOCAL_DESKTOP_AUTHORITY_ID } from './desktop-runtime-identity';
 
@@ -726,8 +727,8 @@ export async function saveUserPipeline(
             : { desiredEnabled: write.enabled }),
         }
       : undefined;
-  try {
-    const { definition } = await sendDefinitionWrite(
+  const executeUpsert = (): Promise<PipelineDefinitionUpsertResult> =>
+    sendDefinitionWrite(
       'upsert',
       idempotencyKey,
       () => {
@@ -749,6 +750,10 @@ export async function saveUserPipeline(
         saved: ({ definition }): PipelineDefinition => definition,
       },
     );
+  try {
+    const { definition } = await (write.id !== undefined
+      ? withPipelineScheduleGuard(write.id, executeUpsert)
+      : executeUpsert());
     if (upsertBoundary?.intentWritten) {
       const receiptStored =
         getDesktopCanopyRuntime().pipelineDefinitionReplays.isReceiptStored(
@@ -756,9 +761,14 @@ export async function saveUserPipeline(
           upsertBoundary.callerKey,
         );
       if (receiptStored) {
-        await getPipelineUpsertIntentStore()
-          .removeIntent(upsertBoundary.callerKey)
-          .catch(() => undefined);
+        // Draft-keyed upserts retain their sealed intent until the unified
+        // finalizer durably records the workflow chat registry promotion or
+        // post-promotion receipt (CAN-8244 phase 02a).
+        if (upsertBoundary.draftKey === undefined) {
+          await getPipelineUpsertIntentStore()
+            .removeIntent(upsertBoundary.callerKey)
+            .catch(() => undefined);
+        }
       } else {
         logMainProcessWarn(
           '[pipelines] Replay receipt not durable after workflow upsert; retaining sealed upsert intent for recovery',
@@ -880,23 +890,27 @@ export async function importRemotePipeline(
             : {}),
         }
       : undefined;
-  const { definition } = await sendDefinitionWrite(
-    'import',
-    idempotencyKey,
-    () => {
-      const dispatch = (): Promise<PipelineDefinitionImportResult> =>
-        getDesktopCanopyRuntime().instruction(
-          'core.pipeline.definition.import',
-          params,
-          { caller, metadata: { idempotencyKey } },
-        );
-      return importBoundary
-        ? withPipelineImportBoundaryContext(importBoundary, dispatch)
-        : dispatch();
-    },
-    (route, options) => route.import(params, options),
-    { owner: input.owner },
-  );
+  const executeImport = (): Promise<PipelineDefinitionImportResult> =>
+    sendDefinitionWrite(
+      'import',
+      idempotencyKey,
+      () => {
+        const dispatch = (): Promise<PipelineDefinitionImportResult> =>
+          getDesktopCanopyRuntime().instruction(
+            'core.pipeline.definition.import',
+            params,
+            { caller, metadata: { idempotencyKey } },
+          );
+        return importBoundary
+          ? withPipelineImportBoundaryContext(importBoundary, dispatch)
+          : dispatch();
+      },
+      (route, options) => route.import(params, options),
+      { owner: input.owner },
+    );
+  const { definition } = await (input.definitionId !== undefined
+    ? withPipelineScheduleGuard(input.definitionId, executeImport)
+    : executeImport());
   if (importBoundary?.committedIntentId !== undefined) {
     const receiptStored =
       importBoundary.receipt !== undefined &&
@@ -958,16 +972,18 @@ export async function deleteUserPipeline(
     _meta: { idempotencyKey },
   };
   try {
-    await sendDefinitionWrite(
-      'delete',
-      idempotencyKey,
-      () =>
-        getDesktopCanopyRuntime().instruction(
-          'core.pipeline.definition.delete',
-          params,
-          { caller, metadata: { idempotencyKey } },
-        ),
-      (route, options) => route.delete(params, options),
+    await withPipelineScheduleGuard(id, () =>
+      sendDefinitionWrite(
+        'delete',
+        idempotencyKey,
+        () =>
+          getDesktopCanopyRuntime().instruction(
+            'core.pipeline.definition.delete',
+            params,
+            { caller, metadata: { idempotencyKey } },
+          ),
+        (route, options) => route.delete(params, options),
+      ),
     );
     return { success: true };
   } catch (error) {

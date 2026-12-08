@@ -42,8 +42,9 @@ export interface PairedComputerFeatureSupport {
   /** The stage-2 ticket that turns it on, when there is one. */
   readonly ticket?: string;
   /**
-   * The one-window capability that turns the row on for a computer that
-   * announces it: `newChat`'s and `pullRequest`'s.
+   * The one-window capability that turns the row on for a computer that is
+   * connected and announces it: `newChat`'s, `pullRequest`'s and
+   * `terminal`'s.
    */
   readonly servedWhenAnnounced?: string;
 }
@@ -84,11 +85,15 @@ export const PAIRED_COMPUTER_FEATURES: Readonly<
     ticket: 'CAN-7778',
     servedWhenAnnounced: 'pullRequestReads',
   },
+  // A task's shells on its computer (CAN-7779). An offline computer keeps
+  // its open terminal tabs, read-only, through the scope's `terminalPty`;
+  // nothing opens a new one until it is back.
   terminal: {
     supported: false,
     panelKinds: ['terminal'],
     commands: ['new-terminal-tab', 'open-terminal'],
     ticket: 'CAN-7779',
+    servedWhenAnnounced: 'terminal',
   },
   scripts: {
     supported: false,
@@ -105,7 +110,7 @@ export const PAIRED_COMPUTER_FEATURES: Readonly<
       'browser-history-forward',
     ],
   },
-  // The table's one capability-conditional row: New chat. The computer that
+  // A capability-conditional row: New chat. The computer that
   // runs the task creates the chat (CAN-8567, over CAN-7907's `createChat`),
   // so ⌘/Ctrl+T and the palette's New chat work for a task whose computer
   // announces `createChat`. An older computer doesn't, and keeps the row off.
@@ -154,7 +159,14 @@ const unsupported = Object.values(PAIRED_COMPUTER_FEATURES).filter(
 
 /** Panel kinds a task on another computer never shows yet. */
 export const PAIRED_COMPUTER_HIDDEN_PANEL_KINDS: ReadonlySet<PanelKind> =
-  new Set(unsupported.flatMap((feature) => feature.panelKinds));
+  new Set(
+    unsupported
+      .filter((feature) => feature.servedWhenAnnounced === undefined)
+      .flatMap((feature) => feature.panelKinds),
+  );
+
+/** The capability that serves each capability-conditional panel kind. */
+const PAIRED_COMPUTER_KIND_CAPABILITY = new Map<PanelKind, string>();
 
 /**
  * Commands that do nothing for a task on another computer yet, unless that
@@ -167,12 +179,27 @@ export const PAIRED_COMPUTER_BLOCKED_COMMANDS: ReadonlySet<CommandId> = new Set(
 /** The capability that serves each capability-conditional command. */
 const PAIRED_COMPUTER_COMMAND_CAPABILITY = new Map<CommandId, string>();
 for (const feature of unsupported)
-  if (feature.servedWhenAnnounced !== undefined)
+  if (feature.servedWhenAnnounced !== undefined) {
     for (const command of feature.commands)
       PAIRED_COMPUTER_COMMAND_CAPABILITY.set(
         command,
         feature.servedWhenAnnounced,
       );
+    for (const kind of feature.panelKinds)
+      PAIRED_COMPUTER_KIND_CAPABILITY.set(kind, feature.servedWhenAnnounced);
+  }
+
+/** Whether the task's computer is connected and announces `capability`. */
+function pairedComputerServes(projectId: string, capability: string): boolean {
+  return (
+    isOneWindowEnabled() &&
+    pairedComputerHasCapability(
+      usePairedComputerConnectionStore.getState(),
+      projectId,
+      capability,
+    )
+  );
+}
 
 /** Whether a task's project id names another computer. */
 export function isPairedComputerTask(
@@ -181,16 +208,21 @@ export function isPairedComputerTask(
   return typeof projectId === 'string' && isPairedComputerId(projectId);
 }
 
-/** Whether a layout's task is on another computer and hides `kind`. */
+/**
+ * Whether a layout's task is on another computer and hides `kind` from its
+ * pickers: a kind it never shows yet, or one its computer serves only while
+ * connected and announcing it.
+ */
 export function pairedTaskHidesPanelKind(
   worktreeKey: string,
   kind: PanelKind,
 ): boolean {
-  const [projectId] = worktreeKey.split('/', 1);
-  return (
-    isPairedComputerTask(projectId) &&
-    PAIRED_COMPUTER_HIDDEN_PANEL_KINDS.has(kind)
-  );
+  const [projectId = ''] = worktreeKey.split('/', 1);
+  if (!isPairedComputerTask(projectId)) return false;
+  const capability = PAIRED_COMPUTER_KIND_CAPABILITY.get(kind);
+  return capability === undefined
+    ? PAIRED_COMPUTER_HIDDEN_PANEL_KINDS.has(kind)
+    : !pairedComputerServes(projectId, capability);
 }
 
 /**
@@ -211,12 +243,7 @@ export function pairedTaskBlocksCommand(
   return (
     capability === undefined ||
     typeof projectId !== 'string' ||
-    !isOneWindowEnabled() ||
-    !pairedComputerHasCapability(
-      usePairedComputerConnectionStore.getState(),
-      projectId,
-      capability,
-    )
+    !pairedComputerServes(projectId, capability)
   );
 }
 

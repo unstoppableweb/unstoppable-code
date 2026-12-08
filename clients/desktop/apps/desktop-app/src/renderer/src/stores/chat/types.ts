@@ -10,7 +10,9 @@ import type {
   ChatAttachmentPromptContext,
   ChatInterfaceMode,
   ChatModel,
+  ChatSendAuthRefusal,
   ChatSendMessageRequest,
+  ChatSendRefusal,
   ChatTabPluginSelections,
   ChatTurnPhase,
   ChatWatcherFiredInfo,
@@ -325,6 +327,8 @@ export interface SendMessageDispatchOptions {
   /** One-shot revert summary claimed by the composer before async dispatch. */
   reservedRevertAttachmentPath?: string;
   throwOnDispatchFailure?: boolean;
+  /** Rechecks the immediate caller's target and cancellation before admission. */
+  canSubmit?: () => boolean;
   /** The immediate caller owns error feedback and recording for this send. */
   suppressDispatchErrorToast?: boolean;
   /**
@@ -333,7 +337,10 @@ export interface SendMessageDispatchOptions {
    */
   onTargetResolved?: (target: ChatActionTarget & { chatId: string }) => void;
   onDispatchAccepted?: () => void;
-  onDispatchRejected?: () => void;
+  /** The host's refusal, when it confirms the message was never saved. */
+  onDispatchRejected?: (
+    refusal?: ChatSendAuthRefusal | ChatSendRefusal,
+  ) => void;
   /**
    * Called only when dispatch is rejected before the message is queued or
    * committed, so a composer can safely restore its submitted draft. Returns
@@ -368,6 +375,7 @@ export type QueuedChatDispatchOptions = Omit<
   | 'composerAttachmentsReserved'
   | 'reservedRevertAttachmentPath'
   | 'throwOnDispatchFailure'
+  | 'canSubmit'
   | 'suppressDispatchErrorToast'
   | 'onTargetResolved'
   | 'onPreDispatchRejected'

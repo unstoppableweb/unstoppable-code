@@ -9,6 +9,11 @@ import {
   type AnnotationFileRoot,
 } from '@canopy/core-runtime/node/annotations';
 import {
+  evaluateStorageWrite,
+  STORAGE_OWNERSHIP,
+} from '@canopy/core-runtime/storage';
+import {
+  ANNOTATION_ERROR_CODES,
   ANNOTATION_GRANTS,
   AnnotationFileRefSchema,
   type AnnotationScope,
@@ -45,7 +50,11 @@ import { getWorkspaceType } from './workspace-registry';
  * doesn't serve. So does an answer naming a file main's own roots can't
  * resolve, since the caller decodes it with them. Any other refusal is the
  * answer.
- * The writes always run in process.
+ * The writes follow the file_annotations row. While it names Electron main
+ * (every build today) they run in process, as before. Where it names the
+ * daemon, the window and main's own relay write on the daemon through main's
+ * writer session, and every other caller is refused before anything is
+ * written; nothing falls back to an in-process write.
  */
 
 /** Which hosts read annotations from the daemon. Windows stays in process. */
@@ -201,14 +210,134 @@ export async function readAnnotationsInDaemon<T>(
     : answer;
 }
 
-/** The annotation handlers with the three reads routed to the daemon where selected. */
+/** Whether the rows name the daemon file_annotations' writer; no build's do yet. */
+function daemonOwnsAnnotations(): boolean {
+  return evaluateStorageWrite('file_annotations', 'daemon', STORAGE_OWNERSHIP)
+    .allowed;
+}
+
+/** The daemon owns the store and this caller can't write through it. */
+function daemonOwnedRefusal(): CanopyOperationError {
+  return new CanopyOperationError({
+    kind: 'failed_precondition',
+    code: ANNOTATION_ERROR_CODES.DAEMON_OWNED,
+    message: 'Only the desktop app can change annotations.',
+    details: { reason: 'DAEMON_OWNED' },
+    retry: { kind: 'never' },
+  });
+}
+
+/**
+ * Whether a write goes to the daemon: only where the row names it, and only
+ * for a routable caller; any other caller is refused there. The row is read
+ * per call, so a flip needs no new adapter.
+ */
+function writesInDaemon(caller: CanopyCallerDescriptor | undefined): boolean {
+  if (!daemonOwnsAnnotations()) return false;
+  if (!isDaemonRoutableCaller(caller)) throw daemonOwnedRefusal();
+  return true;
+}
+
+/** An annotation write on the daemon, through main's writer session; never in process. */
+async function writeAnnotationsInDaemon<T>(
+  ask: (client: ElectronDaemonClient) => Promise<T>,
+): Promise<T> {
+  let context: { authorityId: string; canonicalDataRoot: string };
+  try {
+    context = await getElectronDaemonFilesContext();
+  } catch (error) {
+    throw unwritten(error);
+  }
+  // The daemon would record its own spelling of each path.
+  if (context.canonicalDataRoot !== getDataDir()) throw daemonOwnedRefusal();
+  const caller: CanopyCallerDescriptor = {
+    principalId: 'local-desktop-user',
+    clientInstanceId: 'electron-main:annotation-writes',
+    authorityId: context.authorityId,
+    interfaceKind: 'desktop',
+    grants: [ANNOTATION_GRANTS.write],
+  };
+  let session: ElectronDaemonClient;
+  try {
+    session = (await getElectronDaemonConnections().get(caller, owner.signal))
+      .client;
+  } catch (error) {
+    throw unwritten(error);
+  }
+  try {
+    return await ask(session);
+  } catch (error) {
+    // Once sent, a write may have committed: a closed session or an untyped
+    // failure is never reported as unwritten, which a retry would duplicate.
+    if (session.signal.aborted && !owner.signal.aborted)
+      throw outcomeUnknown(error);
+    if (error instanceof CanopyClientError)
+      throw new CanopyOperationError(error.payload, error);
+    throw error instanceof CanopyOperationError ? error : outcomeUnknown(error);
+  }
+}
+
+/** A sent write whose answer was lost: the engine's own outcome-unknown shape. */
+function outcomeUnknown(cause: unknown): CanopyOperationError {
+  return new CanopyOperationError(
+    {
+      kind: 'internal',
+      code: ANNOTATION_ERROR_CODES.OUTCOME_UNKNOWN,
+      message:
+        "This worktree's file comments may not have been saved. Reload them before trying again.",
+      details: { reason: 'OUTCOME_UNKNOWN', effects: 'unknown' },
+      retry: { kind: 'never' },
+    },
+    cause,
+  );
+}
+
+/** No daemon session to write through, so nothing was sent: a typed failure, never an in-process write. */
+function unwritten(cause: unknown): CanopyOperationError {
+  return new CanopyOperationError(
+    {
+      kind: 'unavailable',
+      message: 'The annotation change could not be saved.',
+      retry: { kind: 'never' },
+    },
+    cause,
+  );
+}
+
+/** The annotation handlers with the reads routed to the daemon where selected, and the writes where it owns them. */
 export function withDaemonAnnotationReads(
   adapter: CoreAnnotationAdapter,
   roots: AnnotationRootsReader,
 ): CoreAnnotationAdapter {
   const inProcess = adapter.queries;
+  const writes = adapter.instructions;
   return {
-    ...adapter,
+    instructions: {
+      'core.annotation.document.save': async (params, context) =>
+        writesInDaemon(context?.caller)
+          ? writeAnnotationsInDaemon((client) =>
+              client.instruction('core.annotation.document.save', params),
+            )
+          : writes['core.annotation.document.save'](params, context),
+      'core.annotation.document.append': async (params, context) =>
+        writesInDaemon(context?.caller)
+          ? writeAnnotationsInDaemon((client) =>
+              client.instruction('core.annotation.document.append', params),
+            )
+          : writes['core.annotation.document.append'](params, context),
+      'core.annotation.document.dismiss': async (params, context) =>
+        writesInDaemon(context?.caller)
+          ? writeAnnotationsInDaemon((client) =>
+              client.instruction('core.annotation.document.dismiss', params),
+            )
+          : writes['core.annotation.document.dismiss'](params, context),
+      'core.annotation.thread.reply': async (params, context) =>
+        writesInDaemon(context?.caller)
+          ? writeAnnotationsInDaemon((client) =>
+              client.instruction('core.annotation.thread.reply', params),
+            )
+          : writes['core.annotation.thread.reply'](params, context),
+    },
     queries: {
       'core.annotation.document.get': (params, context) =>
         isDaemonRoutableCaller(context?.caller)

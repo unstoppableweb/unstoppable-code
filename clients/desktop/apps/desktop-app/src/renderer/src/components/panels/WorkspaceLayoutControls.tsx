@@ -1,6 +1,7 @@
 import { Dot } from '@canopy/ui-shared/components';
 import { saveCurrentLayoutAsDefault } from '@/lib/panels/default-layout-save';
 import { useScopeCapabilities } from '@/hooks/useScopeCapabilities';
+import { pairedTaskBlocksCommand } from '@/lib/panels/paired-computer-support';
 import {
   DEFAULT_EXTRAS_GROUP_ID,
   DEFAULT_TERMINAL_GROUP_ID,
@@ -74,8 +75,12 @@ export function WorkspaceLayoutControls({
   const layout = usePanelLayoutStore(
     useShallow((state) => state.layouts[worktreeKey]),
   );
-  // The drawer's toggle starts a terminal, which a scope without one hides.
+  // The drawer's toggle starts a terminal, which a scope without one hides,
+  // as does a paired task whose computer is offline (CAN-7779).
   const { terminalPty } = useScopeCapabilities({ projectId });
+  const opensTerminal =
+    terminalPty === true &&
+    !pairedTaskBlocksCommand('open-terminal', projectId);
   const [menuOpen, setMenuOpen] = useState(false);
   const [conversionBusy, setConversionBusy] = useState(false);
   const [chatWidth, setChatWidth] = useState<'default' | 'full'>(
@@ -324,7 +329,7 @@ export function WorkspaceLayoutControls({
           data-highlight-pressed={true}
         >
           {null}
-          {terminalPty === true && (
+          {opensTerminal && (
             <span className="relative inline-flex">
               <TitlebarIconButton
                 data-testid="workspace-layout-terminal-toggle"

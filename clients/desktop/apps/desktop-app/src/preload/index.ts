@@ -239,6 +239,7 @@ import {
   type AppAdvisorRendererToolCancellation,
   type AppAdvisorRendererToolResponse,
   type PipelineEditorRendererToolResponse,
+  type AcknowledgeWorkflowDraftReconciliationRequest,
   type ResolveWorkflowChatScopeRequest,
   type AppAdvisorUiStateEnvelope,
   type AppAdvisorSettingsLoadResponse,
@@ -3759,6 +3760,8 @@ const canopyApi: CanopyApi = {
       ipcRenderer.invoke(IPC_CHANNELS.activityStopOutputPolling, request),
     readFullOutput: (request) =>
       ipcRenderer.invoke(IPC_CHANNELS.activityReadFullOutput, request),
+    readTaskOutput: (request) =>
+      ipcRenderer.invoke(IPC_CHANNELS.activityReadTaskOutput, request),
     listLiveBgTasks: (request) =>
       ipcRenderer.invoke(IPC_CHANNELS.activityListLiveBgTasks, request),
     onLiveBgTasksChanged: (callback) => {
@@ -6033,6 +6036,13 @@ const canopyApi: CanopyApi = {
     resolveWorkflowChatScope: (request: ResolveWorkflowChatScopeRequest) =>
       ipcRenderer.invoke(
         IPC_CHANNELS.pipelineEditorResolveWorkflowChatScope,
+        request,
+      ),
+    acknowledgeWorkflowDraftReconciliation: (
+      request: AcknowledgeWorkflowDraftReconciliationRequest,
+    ) =>
+      ipcRenderer.invoke(
+        IPC_CHANNELS.pipelineEditorAcknowledgeWorkflowDraftReconciliation,
         request,
       ),
   },

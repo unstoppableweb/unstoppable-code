@@ -84,12 +84,12 @@ export function workflowProgressFromRun(
 }
 
 /**
- * Polls a workflow run's state (the same reader the detail modal's
- * `useWorkflowRun` uses) until it ends or the caller unsubscribes.
+ * Polls a workflow run's state through `readRun` (this computer's file read,
+ * or a paired chat's read on its computer, as the detail modal's
+ * `useWorkflowRun` reads it) until it ends or the caller unsubscribes.
  */
 export function subscribeWorkflowRunProgress(
-  transcriptDir: string,
-  runId: string,
+  readRun: () => Promise<WorkflowRunState | null>,
   onProgress: (progress: BackgroundWorkflowProgress) => void,
 ): () => void {
   let cancelled = false;
@@ -97,10 +97,7 @@ export function subscribeWorkflowRunProgress(
   const tick = async (): Promise<void> => {
     let done = false;
     try {
-      const run = await window.api.activity.readWorkflowRun({
-        transcriptDir,
-        runId,
-      });
+      const run = await readRun();
       if (cancelled) return;
       if (run) {
         onProgress(workflowProgressFromRun(run));

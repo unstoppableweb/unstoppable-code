@@ -1820,7 +1820,10 @@ export function usePublicShareLanding(
             }
             const result = await window.pipelines.save({
               ...(snapshot.sourceRemoteId
-                ? { sourceRemoteId: snapshot.sourceRemoteId }
+                ? {
+                    sourceRemoteId: snapshot.sourceRemoteId,
+                    expectedRemoteVersion: snapshot.contentHash,
+                  }
                 : {}),
               name: parsed.pipeline.name,
               description: parsed.pipeline.description ?? snapshot.description,

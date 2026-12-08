@@ -27,6 +27,7 @@ import {
   type ChatSettingsGuard,
 } from '../lib/chat-settings-route';
 import {
+  PIPELINE_ASSISTANT_UNAVAILABLE,
   pipelineAssistantScope,
   resolveChatTarget,
   resolveScope,
@@ -131,6 +132,8 @@ export interface AdvisorChatSettingsHost extends Pick<
     worktreeId: string;
     action: unknown;
     idempotencyKey: string;
+    isCurrent?: () => boolean;
+    isRouteCurrent?: () => Promise<boolean>;
   }): Promise<{ outcome: ChatUpdateOutcome; reason?: string }>;
   /**
    * Applies committed plugin selections to the chat's live provider session
@@ -219,7 +222,7 @@ async function resolveTarget(
     action.type === 'pipeline-assistant-chat.update_plugin_selection' ||
     action.type === 'pipeline-assistant-chat.set_plugin_selections'
   ) {
-    const scope = await pipelineAssistantScope(host);
+    const scope = await pipelineAssistantScope(host, action.chatId);
     if ('error' in scope) return scope;
     return resolveChatTarget(scope, action.chatId, host);
   }
@@ -412,6 +415,7 @@ async function present(
   action: ValueSetterAction,
   guard: ChatSettingsGuard,
   host: AdvisorChatSettingsHost,
+  target: ChatTarget,
 ): Promise<Outcome> {
   const guarded =
     action.type !== 'worktree-chat.set_fast_mode' &&
@@ -420,6 +424,11 @@ async function present(
     return failure(GUARD_REASONS[guard]);
   if (!(await host.hasPresentationLease()))
     return failure(GUARD_REASONS[guard]);
+  if (
+    (target.isRouteCurrent && !(await target.isRouteCurrent())) ||
+    target.isCurrent?.() === false
+  )
+    return failure(PIPELINE_ASSISTANT_UNAVAILABLE);
   const presented = await host.presentInMainWindow(action);
   if (!presented.ok)
     return {
@@ -447,6 +456,8 @@ async function run(
   if (refused) return refused;
   const target = await resolveTarget(action, host);
   if ('error' in target) return failure(target.error);
+  if (target.isCurrent?.() === false)
+    return failure(PIPELINE_ASSISTANT_UNAVAILABLE);
   // Every setter refuses these tabs before any route, the window included.
   if (target.tab.kind === 'file') return failure(GUARD_REASONS.file_tab);
   if (target.tab.readOnly === true) return failure(GUARD_REASONS.read_only);
@@ -459,13 +470,23 @@ async function run(
     target.tab,
     host.isMainWindowOpen(),
   );
-  if (route.route === 'window')
-    return present(pinnedAction(action, target), route.guard, host);
+  // Use the guarded main-process write for Pipeline Assistant model changes.
+  // The composer observes the canonical update through the chat state stream.
+  if (
+    route.route === 'window' &&
+    !(
+      action.type === 'pipeline-assistant-chat.set_model' &&
+      route.guard === 'model_with_window'
+    )
+  )
+    return present(pinnedAction(action, target), route.guard, host, target);
   const updated = await host.updateChat({
     projectId: target.projectId,
     worktreeId: target.worktreeId,
     action: coreAction(action, target.chatId),
     idempotencyKey: call.idempotencyKey,
+    ...(target.isCurrent ? { isCurrent: target.isCurrent } : {}),
+    ...(target.isRouteCurrent ? { isRouteCurrent: target.isRouteCurrent } : {}),
   });
   if (updated.outcome !== 'applied' && updated.outcome !== 'already_applied')
     return failure({
@@ -545,6 +566,8 @@ async function runPluginSetter(
       ),
     },
     idempotencyKey: call.idempotencyKey,
+    ...(target.isCurrent ? { isCurrent: target.isCurrent } : {}),
+    ...(target.isRouteCurrent ? { isRouteCurrent: target.isRouteCurrent } : {}),
   });
   if (updated.outcome !== 'applied' && updated.outcome !== 'already_applied')
     return failure({
@@ -555,9 +578,10 @@ async function runPluginSetter(
             ? 'stale_ui_state'
             : 'invalid_target',
       message:
-        updated.outcome === 'conflict'
+        updated.reason ??
+        (updated.outcome === 'conflict'
           ? "The chat's plugins changed while this change was being made. Read them again and retry."
-          : (updated.reason ?? 'The plugin selection change was not accepted.'),
+          : 'The plugin selection change was not accepted.'),
       ...(updated.outcome === 'conflict' ? { retryable: true } : {}),
     });
   const liveSessionUpdated = await host.applyLivePluginSelections({

@@ -13,20 +13,27 @@ export async function revokeClosedChatSecrets(
   scope: ChatSecretScope,
 ): Promise<void> {
   try {
-    const store = getChatSecretStore();
-    const removed = await store.endChat(scope);
-    if (removed.length)
-      await store.audit({
-        event: 'revoked',
-        scope,
-        names: removed,
-        reason: 'chat_closed',
-      });
+    await revokeClosedChatSecretsDurably(scope);
   } catch {
     logMainProcessWarn(
       "[agent-secrets] Couldn't delete a closed chat's secrets",
     );
   }
+}
+
+/** Completes the vault write before a caller can acknowledge or reopen a chat. */
+export async function revokeClosedChatSecretsDurably(
+  scope: ChatSecretScope,
+): Promise<void> {
+  const store = getChatSecretStore();
+  const removed = await store.endChat(scope);
+  if (removed.length)
+    await store.audit({
+      event: 'revoked',
+      scope,
+      names: removed,
+      reason: 'chat_closed',
+    });
 }
 
 /** Deletes every chat secret of a worktree or work entry being removed. Never throws. */

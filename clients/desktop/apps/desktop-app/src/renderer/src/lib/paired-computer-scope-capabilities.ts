@@ -61,6 +61,8 @@ export const PAIRED_TOKENED_DELIVERY_ROW_ACTIONS: ReadonlySet<ChatInputDeliveryA
  * - `deliveryActions`: a delivery row's Resend and editor (CAN-8532)
  * - `deliveryEditTokens`: with it, the editor's session token and autosave
  *   (CAN-8815)
+ * - `terminal`: the task's shells there, in this window's terminal panel
+ *   (CAN-7779)
  */
 export const PAIRED_COMPOSER_CAPABILITIES = [
   'composer',
@@ -81,6 +83,7 @@ export const PAIRED_COMPOSER_CAPABILITIES = [
   'queueEdit',
   'deliveryEditTokens',
   'queueRunNow',
+  'terminal',
 ] as const;
 
 export type PairedComposerCapability =
@@ -154,7 +157,7 @@ const PAIRED_ACTIVITY_SECTION_IDS: readonly string[] = [
  * - Renaming and closing chat tabs: that computer renames and archives them
  * - Approval-mode settings (`CAN-8345` B2)
  * - Session approval rules (`CAN-8629`), skipping questions and secret entry
- * - Plan mode (`CAN-8360`), attachments, file mentions, files, terminal, browser, etc.
+ * - Plan mode (`CAN-8360`), attachments, file mentions, files, browser, etc.
  */
 function buildPairedComputerScopeCapabilities(
   host: CanopyCapabilities,
@@ -168,7 +171,8 @@ function buildPairedComputerScopeCapabilities(
       ? { accountOrganizationSettings: true }
       : {}),
     localExecution: false,
-    terminalPty: false,
+    // Its shells run there (CAN-7779); nothing here runs one for it.
+    terminalPty: options.terminal === true,
     fileSystemAccess: 'none',
     pipelines: 'read-only',
     overviewNotifications: false,

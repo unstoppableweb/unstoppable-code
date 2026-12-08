@@ -232,6 +232,7 @@
         "chat:hook-tab-started",
         "chat:load-tabs",
         "chat:read-archive",
+        "chat:read-image-block",
         "chat:reset-to-point",
         "chat:restore-archive",
         "chat:session-imported",
@@ -445,6 +446,11 @@
       "field": "authorizationUrl",
       "reason": "OAuth authorization endpoint published in the curated MCP catalog; the client secret and tokens travel separately.",
       "channels": ["mcp-servers:list-curated", "mcp-servers:refresh-curated"]
+    },
+    {
+      "field": "authorizationUrl",
+      "reason": "The provider sign-in page for a sign-in a desktop controller started (CAN-7788), which that controller opens in its own browser after checking it is https and redirects with the sign-in's state to a loopback callback on the controller. It carries the PKCE challenge and state, never the verifier, a code or a token; the code is useless without the verifier this computer keeps, and only the session that started the sign-in may send it back.",
+      "channels": ["mcp-servers:start-oauth-login"]
     },
     {
       "field": "tokenUrl",

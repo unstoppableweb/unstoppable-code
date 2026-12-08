@@ -10,6 +10,7 @@ import {
   useState,
   type DragEvent,
   type JSX,
+  type KeyboardEvent as ReactKeyboardEvent,
   type ReactNode,
 } from 'react';
 import { isPairedComputerId } from '@canopy/protocol/authority-qualified-id';
@@ -26,6 +27,11 @@ import {
   closeBlockedTooltip,
   getChatTabCloseBlocker,
 } from '@/stores/chat/close-guard';
+import type { ChatTabDropTarget } from '@/stores/chat/state';
+import {
+  isChatScopeCommandBlocked,
+  observeOptimisticTabClose,
+} from '@/stores/chat/slices/revisioned';
 import {
   chatDelegationKey,
   useDelegationActivityStore,
@@ -98,14 +104,13 @@ interface ChatTabBarProps {
    * (e.g. the pipeline-editor drawer) so the strip is not a window-drag handle.
    */
   dragRegion?: boolean;
+  /** Fit the bar into an existing panel group title row. */
+  panelTitle?: boolean;
   /** Override the bar's root `data-testid` (defaults to `chat-tab-bar`). */
   dataTestId?: string;
 }
 
-function scrollTabIntoView(
-  container: HTMLDivElement,
-  tab: HTMLDivElement,
-): void {
+function scrollTabIntoView(container: HTMLDivElement, tab: Element): void {
   const containerRect = container.getBoundingClientRect();
   const tabRect = tab.getBoundingClientRect();
   const tabLeft = tabRect.left - containerRect.left + container.scrollLeft;
@@ -148,6 +153,7 @@ function tabInsideTrigger(trigger: HTMLElement): Element | null {
 export const ChatTabBar = memo(function ChatTabBar({
   scope,
   dragRegion = true,
+  panelTitle = false,
   dataTestId = 'chat-tab-bar',
 }: ChatTabBarProps = {}): JSX.Element {
   const worktreeKey = useChatStore((s) => {
@@ -158,6 +164,11 @@ export const ChatTabBar = memo(function ChatTabBar({
   // The strip projection: it keeps its identity while only transcript state
   // (streamed content) changes, so a streaming reply does not re-render it.
   const tabs = useChatTabStrip(worktreeKey === '' ? null : worktreeKey);
+  const scopePhase = useChatStore(
+    (state) => state.chatStateSync[worktreeKey]?.phase,
+  );
+  const scopeCommandsBlocked =
+    scopePhase === 'refreshing' || scopePhase === 'refresh_error';
   const activeTabId = useWorktreeChatRenderState(
     worktreeKey === '' ? null : worktreeKey,
     (chatState) => chatState?.activeTabId ?? '',
@@ -202,7 +213,13 @@ export const ChatTabBar = memo(function ChatTabBar({
   );
   const closeTab = useCallback(
     (tabId: string): void => {
-      const target = scope ?? useChatStore.getState().selectedWorktree;
+      const state = useChatStore.getState();
+      const target = scope ?? state.selectedWorktree;
+      if (
+        target &&
+        isChatScopeCommandBlocked(state, target.projectId, target.worktreeId)
+      )
+        return;
       const tab =
         target &&
         useChatStore
@@ -224,11 +241,14 @@ export const ChatTabBar = memo(function ChatTabBar({
   );
   const closeTabs = useCallback(
     (targetIds: string[]): void => {
-      const target = scope ?? useChatStore.getState().selectedWorktree;
+      const state = useChatStore.getState();
+      const target = scope ?? state.selectedWorktree;
       if (!target) {
         closeTabsAction(targetIds, scope);
         return;
       }
+      if (isChatScopeCommandBlocked(state, target.projectId, target.worktreeId))
+        return;
       const tabs =
         useChatStore.getState().worktreeChats[
           `${target.projectId}/${target.worktreeId}`
@@ -271,8 +291,8 @@ export const ChatTabBar = memo(function ChatTabBar({
     [createTabAction, scope],
   );
   const reorderTabs = useCallback(
-    (fromTabId: string, beforeTabId: string | null): void =>
-      reorderTabsAction(fromTabId, beforeTabId, scope),
+    (fromTabId: string, dropTarget: ChatTabDropTarget | null): void =>
+      reorderTabsAction(fromTabId, dropTarget, scope),
     [reorderTabsAction, scope],
   );
   const setTabPinned = useCallback(
@@ -344,8 +364,6 @@ export const ChatTabBar = memo(function ChatTabBar({
   const pinnedListRef = useRef<HTMLDivElement>(null);
   const tabListRef = useRef<HTMLDivElement>(null);
   const activeTabRef = useRef<HTMLDivElement>(null);
-  const prevTabCountRef = useRef(0);
-  const prevWorktreeKeyRef = useRef<string | null>(null);
 
   // Pinned tabs render in a left-anchored container that may grow until it
   // hits 40% of the bar's width, after which it gains its own horizontal
@@ -360,27 +378,148 @@ export const ChatTabBar = memo(function ChatTabBar({
     (): ChatTabStripTab[] => tabs.filter((t) => t.pinned !== true),
     [tabs],
   );
+  const visibleTabs = useMemo(
+    () => [...pinnedTabs, ...unpinnedTabs],
+    [pinnedTabs, unpinnedTabs],
+  );
   const tabIndexById = useMemo((): Map<string, number> => {
     const indexes = new Map<string, number>();
-    tabs.forEach((tab, index) => {
+    visibleTabs.forEach((tab, index) => {
       indexes.set(tab.id, index);
     });
     return indexes;
-  }, [tabs]);
+  }, [visibleTabs]);
   const firstUnpinnedId: string | null = unpinnedTabs[0]?.id ?? null;
   const activeTabIndex = tabIndexById.get(activeTabId) ?? -1;
-  const activeTabIsPinned = tabs[activeTabIndex]?.pinned === true;
+  const activeTabIsPinned = visibleTabs[activeTabIndex]?.pinned === true;
+  const [focusedTabId, setFocusedTabId] = useState<string | null>(null);
+  const pendingPinFocus = useRef<{
+    tabId: string;
+    focusOwner: HTMLElement;
+    worktreeKey: string;
+  } | null>(null);
+  const newTabButtonRef = useRef<HTMLButtonElement>(null);
+  const [closeFocusRevision, updateCloseFocus] = useState(0);
+  const pendingCloseFocus = useRef<{
+    anchor: HTMLElement;
+    focusOwner: HTMLElement;
+    tabId: string;
+    neighborIds: string[];
+    worktreeKey: string;
+    outcome?: 'pending' | 'accepted' | 'rejected';
+  } | null>(null);
+  const tabStopId =
+    focusedTabId !== null && tabIndexById.has(focusedTabId)
+      ? focusedTabId
+      : (visibleTabs[activeTabIndex] ?? visibleTabs[0])?.id;
 
-  // Drag-and-drop reordering. `dropBeforeId` is the id of the tab that the
-  // dragged tab will be inserted before; `null` means "drop at the end".
-  // `undefined` means no active drop target (no indicator shown).
+  const focusBeforeKeyboardClose = (
+    elements: HTMLElement[],
+    index: number,
+    ids: string[],
+  ): void => {
+    const anchor = elements[index];
+    const tabId = anchor?.dataset.chatId;
+    if (!anchor || tabId === undefined) return;
+    pendingPinFocus.current = null;
+    anchor.focus({ preventScroll: true });
+    // Keep the invoking tab focused while the close can still fail.
+    pendingCloseFocus.current = ids.includes(tabId)
+      ? {
+          anchor,
+          focusOwner: anchor,
+          tabId,
+          // A bulk close can leave requested tabs open. Choose among the
+          // rendered survivors after the command settles.
+          neighborIds: elements
+            .slice(index + 1)
+            .concat(elements.slice(0, index).reverse())
+            .map((element) => element.dataset.chatId)
+            .filter((id): id is string => id !== undefined),
+          worktreeKey,
+        }
+      : null;
+  };
+
+  const handlePanelTitleTabKeyDown = (
+    event: ReactKeyboardEvent<HTMLDivElement>,
+  ): void => {
+    const { key, currentTarget, target } = event;
+    const opensMenu =
+      key === 'ContextMenu' ||
+      (key === 'F10' && event.shiftKey && !event.altKey && !event.ctrlKey);
+    if (
+      event.defaultPrevented ||
+      (!opensMenu &&
+        key !== 'ArrowLeft' &&
+        key !== 'ArrowRight' &&
+        key !== 'Home' &&
+        key !== 'End' &&
+        key !== 'Delete')
+    ) {
+      return;
+    }
+    const elements = Array.from(
+      currentTarget.querySelectorAll<HTMLElement>('[role="tab"]'),
+    );
+    const index = elements.findIndex((element) => element === target);
+    const tabElement = elements[index];
+    const tabId = tabElement?.dataset.chatId;
+    if (!tabElement || tabId === undefined) return;
+
+    event.preventDefault();
+    if (opensMenu) {
+      openTabContextMenu(tabId, tabElement);
+      return;
+    }
+    if (key === 'Delete') {
+      const tab = visibleTabs[tabIndexById.get(tabId) ?? -1];
+      if (scopeCommandsBlocked || !tab || tab.pinned || !effectiveScope) return;
+      if (
+        getChatTabCloseBlocker(
+          tab,
+          effectiveScope.projectId,
+          effectiveScope.worktreeId,
+        ) === null
+      ) {
+        focusBeforeKeyboardClose(elements, index, [tabId]);
+      }
+      closeTab(tabId);
+      return;
+    }
+
+    const offset = key === 'ArrowLeft' ? elements.length - 1 : 1;
+    const next =
+      key === 'Home'
+        ? 0
+        : key === 'End'
+          ? elements.length - 1
+          : (index + offset) % elements.length;
+    elements[next]?.focus();
+  };
+
+  // A null target means the end of the dragged tab's section, and undefined
+  // means no target. Keep the anchor and side for dispatch, even when the
+  // current visual indicator is a no-op.
   const [draggingId, setDraggingId] = useState<string | null>(null);
-  const [dropBeforeId, setDropBeforeId] = useState<string | null | undefined>(
-    undefined,
-  );
+  const [dropTarget, setDropTarget] = useState<
+    ChatTabDropTarget | null | undefined
+  >(undefined);
   const draggedIsPinned: boolean =
     draggingId !== null &&
     tabs.find((t) => t.id === draggingId)?.pinned === true;
+  let dropBeforeId: string | null | undefined;
+  if (dropTarget === null) {
+    dropBeforeId = draggedIsPinned ? firstUnpinnedId : null;
+  } else if (dropTarget !== undefined) {
+    const anchorIndex = tabIndexById.get(dropTarget.tabId);
+    if (anchorIndex !== undefined) {
+      const indicatorIndex =
+        anchorIndex + (dropTarget.side === 'after' ? 1 : 0);
+      const beforeId = visibleTabs[indicatorIndex]?.id ?? null;
+      if (beforeId !== draggingId) dropBeforeId = beforeId;
+    }
+  }
 
   // Worktree root path for the bar's scope, resolved once per scope so file-tab
   // hover tooltips can show a path relative to the workspace root (falling back
@@ -419,15 +558,30 @@ export const ChatTabBar = memo(function ChatTabBar({
     };
   }, [scopeProjectId, scopeWorktreeId]);
 
-  // Right-click context menu state. `tabId` identifies which tab was clicked;
-  // `x` / `y` are viewport coordinates for the menu anchor.
   const [contextMenu, setContextMenu] = useState<{
     tabId: string;
     x: number;
     y: number;
     ownerDocument: Document;
     anchor: HTMLElement;
+    focusOnOpen: boolean;
   } | null>(null);
+
+  function openTabContextMenu(
+    tabId: string,
+    anchor: HTMLElement,
+    pointer?: { x: number; y: number },
+  ): void {
+    const rect = anchor.getBoundingClientRect();
+    setContextMenu({
+      tabId,
+      x: pointer?.x ?? Math.max(0, rect.left),
+      y: pointer?.y ?? Math.max(0, rect.bottom),
+      ownerDocument: anchor.ownerDocument,
+      anchor,
+      focusOnOpen: pointer === undefined,
+    });
+  }
 
   const closeContextMenu = useCallback((): void => {
     setContextMenu(null);
@@ -442,92 +596,77 @@ export const ChatTabBar = memo(function ChatTabBar({
 
   useEffect(() => {
     setContextMenu(null);
+    return (): void => {
+      pendingCloseFocus.current = null;
+      pendingPinFocus.current = null;
+    };
   }, [worktreeKey]);
 
   const handleTabDragStart = useCallback(
     (e: DragEvent<HTMLDivElement>, tabId: string): void => {
+      if (scopeCommandsBlocked) {
+        e.preventDefault();
+        return;
+      }
       setDraggingId(tabId);
-      setDropBeforeId(undefined);
+      setDropTarget(undefined);
       e.dataTransfer.effectAllowed = 'move';
       // Some browsers require data on the transfer object for drag to start.
       e.dataTransfer.setData('text/plain', tabId);
     },
-    [],
+    [scopeCommandsBlocked],
   );
 
   const handleTabDragOver = useCallback(
-    (e: DragEvent<HTMLDivElement>, tabId: string, tabIndex: number): void => {
+    (e: DragEvent<HTMLDivElement>, tabId: string): void => {
       if (draggingId === null) return;
       e.preventDefault();
       e.dataTransfer.dropEffect = 'move';
       const rect = e.currentTarget.getBoundingClientRect();
       const isLeftHalf = e.clientX < rect.left + rect.width / 2;
-      let target: string | null | undefined;
-      if (isLeftHalf) {
-        target = tabId;
-      } else {
-        target = tabs[tabIndex + 1]?.id ?? null;
-      }
-      // Avoid showing an indicator that would be a no-op.
-      if (target === draggingId) {
-        target = undefined;
-      }
-      setDropBeforeId(target);
+      setDropTarget(
+        tabId === draggingId
+          ? undefined
+          : {
+              tabId,
+              side: isLeftHalf ? 'before' : 'after',
+            },
+      );
     },
-    [draggingId, tabs],
+    [draggingId],
   );
 
-  const handlePinnedListDragOver = useCallback(
+  const handleTabListDragOver = useCallback(
     (e: DragEvent<HTMLDivElement>): void => {
       if (draggingId === null) return;
       e.preventDefault();
       e.dataTransfer.dropEffect = 'move';
-      // Empty space inside the pinned strip implies "drop at end of pinned
-      // section". The boundary id between pinned and unpinned tabs is the
-      // first unpinned tab id, or `null` when there are no unpinned tabs.
       if (!(e.target instanceof Element)) return;
       if (e.target.closest('[role="tab"]') !== null) return;
-      if (!draggedIsPinned) return;
-      setDropBeforeId(firstUnpinnedId);
+      setDropTarget(null);
     },
-    [draggingId, draggedIsPinned, firstUnpinnedId],
+    [draggingId],
   );
 
-  const handleUnpinnedListDragOver = useCallback(
-    (e: DragEvent<HTMLDivElement>): void => {
-      if (draggingId === null) return;
-      e.preventDefault();
-      e.dataTransfer.dropEffect = 'move';
-      // Empty space inside the unpinned strip implies "drop at end of all
-      // tabs". The store's section clamp guarantees a pinned tab dragged
-      // into the unpinned strip just lands at the end of pinned, but we
-      // still avoid drawing a misleading visual indicator for that case.
-      if (!(e.target instanceof Element)) return;
-      if (e.target.closest('[role="tab"]') !== null) return;
-      if (draggedIsPinned) return;
-      setDropBeforeId(null);
-    },
-    [draggingId, draggedIsPinned],
-  );
+  const handleDragEnd = useCallback((): void => {
+    setDraggingId(null);
+    setDropTarget(undefined);
+  }, []);
+
+  useLayoutEffect(() => {
+    if (scopeCommandsBlocked) handleDragEnd();
+  }, [scopeCommandsBlocked, handleDragEnd]);
 
   const handleDrop = useCallback(
     (e: DragEvent<HTMLDivElement>): void => {
       if (draggingId === null) return;
       e.preventDefault();
-      const target = dropBeforeId;
-      const dragged = draggingId;
-      setDraggingId(null);
-      setDropBeforeId(undefined);
-      if (target === undefined) return;
-      reorderTabs(dragged, target);
+      handleDragEnd();
+      if (scopeCommandsBlocked || dropTarget === undefined) return;
+      reorderTabs(draggingId, dropTarget);
     },
-    [draggingId, dropBeforeId, reorderTabs],
+    [draggingId, dropTarget, handleDragEnd, reorderTabs, scopeCommandsBlocked],
   );
-
-  const handleDragEnd = useCallback((): void => {
-    setDraggingId(null);
-    setDropBeforeId(undefined);
-  }, []);
 
   // Translate vertical wheel deltas into horizontal scrolling on either
   // tab strip so a regular mouse wheel can pan its tabs. React's synthetic
@@ -563,39 +702,131 @@ export const ChatTabBar = memo(function ChatTabBar({
   }, [pinnedTabs.length]);
 
   useLayoutEffect(() => {
-    const activeTab = activeTabRef.current;
-    const activeContainer = activeTabIsPinned
-      ? pinnedListRef.current
-      : tabListRef.current;
-    const worktreeChanged = prevWorktreeKeyRef.current !== worktreeKey;
-
-    if (worktreeChanged) {
-      prevWorktreeKeyRef.current = worktreeKey;
-      prevTabCountRef.current = tabs.length;
-      if (activeContainer && activeTab) {
-        scrollTabIntoView(activeContainer, activeTab);
+    const closeFocus = pendingCloseFocus.current;
+    if (!closeFocus) return;
+    if (closeFocus.worktreeKey !== worktreeKey) {
+      pendingCloseFocus.current = null;
+      return;
+    }
+    if (closeFocus.anchor.isConnected) return;
+    const doc = closeFocus.anchor.ownerDocument;
+    if (
+      doc.activeElement !== doc.body &&
+      doc.activeElement !== closeFocus.focusOwner
+    ) {
+      pendingCloseFocus.current = null;
+      return;
+    }
+    const tablist =
+      tabListRef.current?.closest<HTMLElement>('[role="tablist"]');
+    if (closeFocus.outcome === undefined) {
+      const settlement = observeOptimisticTabClose(
+        worktreeKey,
+        closeFocus.tabId,
+      );
+      if (settlement) {
+        closeFocus.outcome = 'pending';
+        void settlement.then((accepted) => {
+          if (pendingCloseFocus.current !== closeFocus) return;
+          closeFocus.outcome = accepted ? 'accepted' : 'rejected';
+          updateCloseFocus((revision) => revision + 1);
+        });
+      }
+    }
+    const survivingById = new Map(
+      Array.from(
+        tablist?.querySelectorAll<HTMLElement>('[role="tab"]') ?? [],
+      ).map((tab) => [tab.dataset.chatId, tab]),
+    );
+    const original = survivingById.get(closeFocus.tabId);
+    if (
+      closeFocus.outcome === 'pending' ||
+      (!original && scopePhase === 'refreshing')
+    ) {
+      if (tablist && doc.activeElement !== tablist) {
+        closeFocus.focusOwner = tablist;
+        tablist.focus({ preventScroll: true });
       }
       return;
     }
+    pendingCloseFocus.current = null;
+    const neighborId = closeFocus.neighborIds.find((id) =>
+      survivingById.has(id),
+    );
+    const neighbor = survivingById.get(neighborId);
+    const destination =
+      original ?? neighbor ?? activeTabRef.current ?? newTabButtonRef.current;
+    if (!destination) return;
+    destination.focus({ preventScroll: true });
+    const container = [pinnedListRef.current, tabListRef.current].find((list) =>
+      list?.contains(destination),
+    );
+    if (container) scrollTabIntoView(container, destination);
+  }, [closeFocusRevision, scopePhase, tabs, worktreeKey]);
 
-    // New tabs can be appended via the "+" button or inserted near the source
-    // tab by fork actions. Reveal the active tab itself so middle insertions
-    // don't jump the strip to the end.
-    if (activeContainer && activeTab) {
-      scrollTabIntoView(activeContainer, activeTab);
+  useLayoutEffect(() => {
+    const pinnedList = pinnedListRef.current;
+    const tabList = tabListRef.current;
+    const pinFocus = pendingPinFocus.current;
+    if (pinFocus && !pinFocus.focusOwner.isConnected) {
+      const doc = pinFocus.focusOwner.ownerDocument;
+      const relocatedTab = Array.from(
+        tabList
+          ?.closest('[role="tablist"]')
+          ?.querySelectorAll<HTMLElement>('[role="tab"]') ?? [],
+      ).find((element) => element.dataset.chatId === pinFocus.tabId);
+      if (
+        relocatedTab &&
+        pinFocus.worktreeKey === worktreeKey &&
+        doc.activeElement === doc.body
+      ) {
+        pinFocus.focusOwner = relocatedTab;
+        relocatedTab.focus({ preventScroll: true });
+      } else {
+        pendingPinFocus.current = null;
+      }
     }
+    const revealTab = (): void => {
+      // Keyboard navigation can focus a tab independently of selection.
+      if (panelTitle) {
+        for (const container of [pinnedList, tabList]) {
+          const focusedTab = container?.ownerDocument.activeElement;
+          if (
+            container &&
+            focusedTab?.getAttribute('role') === 'tab' &&
+            container.contains(focusedTab)
+          ) {
+            scrollTabIntoView(container, focusedTab);
+            return;
+          }
+        }
+      }
 
-    prevTabCountRef.current = tabs.length;
+      const activeTab = activeTabRef.current;
+      const activeContainer = activeTabIsPinned ? pinnedList : tabList;
+      if (activeContainer && activeTab) {
+        scrollTabIntoView(activeContainer, activeTab);
+      }
+    };
+    revealTab();
+
+    const Observer = tabList?.ownerDocument.defaultView?.ResizeObserver;
+    if (!panelTitle || !tabList || !Observer) return undefined;
+    const observer = new Observer(revealTab);
+    observer.observe(tabList);
+    if (pinnedList) observer.observe(pinnedList);
+    return (): void => observer.disconnect();
   }, [
     activeTabId,
     activeTabIndex,
     activeTabIsPinned,
+    panelTitle,
     pinnedTabs.length,
     tabs.length,
     worktreeKey,
   ]);
 
-  const renderTab = (tab: ChatTabStripTab, tabIndex: number): JSX.Element => {
+  const renderTab = (tab: ChatTabStripTab): JSX.Element => {
     const isActive = tab.id === activeTabId;
     const isFileTab = tab.kind === 'file';
     const isPinned = tab.pinned === true;
@@ -727,14 +958,17 @@ export const ChatTabBar = memo(function ChatTabBar({
     const chatTab = (
       <SharedChatTab
         dataTestId={`chat-tab-${tab.id}`}
+        dataChatId={panelTitle ? tab.id : undefined}
         label={tabLabel}
         maskLabel={!isFileTab}
         active={isActive}
+        tabIndex={panelTitle && tab.id !== tabStopId ? -1 : 0}
+        closeButtonTabIndex={panelTitle ? -1 : undefined}
         busy={isWorking || backgroundTasks > 0}
         // A busy chat cannot close. Delegates and provider background work
         // are not visible from the tab, so their reason is spelled out on an
         // always-visible disabled ×; a chat's own turn already shows its spinner.
-        closeDisabled={closeBlocker !== null}
+        closeDisabled={scopeCommandsBlocked || closeBlocker !== null}
         closeDisabledReason={closeBlockedTooltip(closeBlocker)}
         unread={tab.kind === 'file' ? false : tab.unread}
         readOnly={tab.readOnly}
@@ -745,19 +979,18 @@ export const ChatTabBar = memo(function ChatTabBar({
         dropBefore={showDropBefore}
         dropAfter={showDropAfter}
         pinned={isPinned}
-        draggable
+        draggable={!scopeCommandsBlocked}
         onDragStart={(e): void => handleTabDragStart(e, tab.id)}
-        onDragOver={(e): void => handleTabDragOver(e, tab.id, tabIndex)}
+        onDragOver={(e): void => handleTabDragOver(e, tab.id)}
         onDragEnd={handleDragEnd}
         onContextMenu={(e): void => {
           e.preventDefault();
-          setContextMenu({
-            tabId: tab.id,
-            x: e.clientX,
-            y: e.clientY,
-            ownerDocument: e.currentTarget.ownerDocument,
-            anchor: e.currentTarget,
-          });
+          const fromKeyboard = e.clientX === 0 && e.clientY === 0;
+          openTabContextMenu(
+            tab.id,
+            e.currentTarget,
+            fromKeyboard ? undefined : { x: e.clientX, y: e.clientY },
+          );
         }}
         onSelect={(): void => switchTab(tab.id)}
         onClose={(): void => closeTab(tab.id)}
@@ -831,14 +1064,8 @@ export const ChatTabBar = memo(function ChatTabBar({
     );
   };
 
-  return (
-    <Surface
-      data-testid={dataTestId}
-      variant="quiet-panel"
-      boundary="bottom"
-      dragRegion={dragRegion}
-      className="flex items-center"
-    >
+  const tabLists = (
+    <>
       {pinnedTabs.length > 0 && (
         <Surface
           ref={pinnedListRef}
@@ -846,28 +1073,74 @@ export const ChatTabBar = memo(function ChatTabBar({
           boundary="right"
           dragRegion={false}
           className="flex max-w-2/5 shrink-0 overflow-x-auto"
-          onDragOver={handlePinnedListDragOver}
+          onDragOver={handleTabListDragOver}
           onDrop={handleDrop}
         >
-          {pinnedTabs.map((tab) => {
-            const tabIndex = tabIndexById.get(tab.id) ?? -1;
-            return renderTab(tab, tabIndex);
-          })}
+          {pinnedTabs.map(renderTab)}
         </Surface>
       )}
       <div
         ref={tabListRef}
         className="electron-no-drag flex min-w-0 flex-1 overflow-x-auto"
-        onDragOver={handleUnpinnedListDragOver}
+        onDragOver={handleTabListDragOver}
         onDrop={handleDrop}
       >
-        {unpinnedTabs.map((tab) => {
-          const tabIndex = tabIndexById.get(tab.id) ?? -1;
-          return renderTab(tab, tabIndex);
-        })}
+        {unpinnedTabs.map(renderTab)}
       </div>
+    </>
+  );
+
+  return (
+    <Surface
+      data-testid={dataTestId}
+      variant={panelTitle ? 'section' : 'quiet-panel'}
+      boundary={panelTitle ? 'none' : 'bottom'}
+      dragRegion={dragRegion}
+      className={
+        panelTitle ? 'flex min-w-0 flex-1 items-center' : 'flex items-center'
+      }
+    >
+      {panelTitle ? (
+        <div
+          aria-label={`${CHAT_UNIT_LABEL} tabs`}
+          className="flex min-w-0 flex-1"
+          onFocus={(event): void => {
+            const tabId = event.target.getAttribute('data-chat-id');
+            if (tabId !== null) setFocusedTabId(tabId);
+          }}
+          onBlur={(event): void => {
+            for (const request of [pendingCloseFocus, pendingPinFocus]) {
+              const transfer = request.current;
+              if (transfer?.focusOwner !== event.target) continue;
+              const focusOwner = transfer.focusOwner;
+              if (event.relatedTarget) {
+                request.current = null;
+              } else {
+                queueMicrotask(() => {
+                  if (
+                    request.current === transfer &&
+                    transfer.focusOwner === focusOwner &&
+                    focusOwner.isConnected &&
+                    focusOwner.ownerDocument.activeElement !== focusOwner
+                  ) {
+                    request.current = null;
+                  }
+                });
+              }
+            }
+          }}
+          onKeyDown={handlePanelTitleTabKeyDown}
+          role="tablist"
+          tabIndex={-1}
+        >
+          {tabLists}
+        </div>
+      ) : (
+        tabLists
+      )}
       <ArchivedChatsControl scope={scope} />
       <TitlebarIconButton
+        ref={newTabButtonRef}
         data-testid="chat-tab-new"
         // A tab row chrome control, like the archive control beside it.
         surface="panelChrome"
@@ -947,7 +1220,6 @@ export const ChatTabBar = memo(function ChatTabBar({
         ((): JSX.Element | null => {
           const tab = tabs.find((t) => t.id === contextMenu.tabId);
           if (!tab) return null;
-          const tabIndex = tabIndexById.get(tab.id) ?? -1;
           const isFileTab = tab.kind === 'file';
           // The same busy predicate `closeTab` enforces (active turn,
           // delegates, or provider background agents/workflows).
@@ -963,12 +1235,13 @@ export const ChatTabBar = memo(function ChatTabBar({
           // Chrome-like semantics: bulk "Close *" actions never touch pinned
           // tabs. Individual "Close" on the clicked tab itself still works
           // regardless of its pinned state.
-          const idsToTheLeft = tabs
-            .slice(0, tabIndex)
+          const visibleIndex = tabIndexById.get(tab.id) ?? -1;
+          const idsToTheLeft = visibleTabs
+            .slice(0, visibleIndex)
             .filter((t) => t.pinned !== true)
             .map((t) => t.id);
-          const idsToTheRight = tabs
-            .slice(tabIndex + 1)
+          const idsToTheRight = visibleTabs
+            .slice(visibleIndex + 1)
             .filter((t) => t.pinned !== true)
             .map((t) => t.id);
           const idsExcept = tabs
@@ -976,6 +1249,19 @@ export const ChatTabBar = memo(function ChatTabBar({
             .map((t) => t.id);
           const idsAll = tabs.filter((t) => t.pinned !== true).map((t) => t.id);
           const isPinned = tab.pinned === true;
+          const closeFromMenu = (ids: string[], close: () => void): void => {
+            if (panelTitle && contextMenu.focusOnOpen) {
+              const anchor = contextMenu.anchor;
+              const elements = Array.from(
+                anchor
+                  .closest('[role="tablist"]')
+                  ?.querySelectorAll<HTMLElement>('[role="tab"]') ?? [],
+              );
+              const index = elements.indexOf(anchor);
+              if (index !== -1) focusBeforeKeyboardClose(elements, index, ids);
+            }
+            close();
+          };
           // Close rows sit in the last group, in the same ink as the
           // sidebar menus' Archive and Delete.
           const closeTone: TabContextMenuItem['tone'] = 'default';
@@ -984,7 +1270,19 @@ export const ChatTabBar = memo(function ChatTabBar({
               key: 'pin',
               label: isPinned ? 'Unpin tab' : 'Pin tab',
               icon: <PinIcon />,
-              onSelect: () => setTabPinned(tab.id, !isPinned),
+              disabled: scopeCommandsBlocked,
+              onSelect: (): void => {
+                if (panelTitle && contextMenu.focusOnOpen) {
+                  pendingCloseFocus.current = null;
+                  contextMenu.anchor.focus({ preventScroll: true });
+                  pendingPinFocus.current = {
+                    tabId: tab.id,
+                    focusOwner: contextMenu.anchor,
+                    worktreeKey,
+                  };
+                }
+                setTabPinned(tab.id, !isPinned);
+              },
             },
           ];
           if (!isFileTab && !readOnlyWorkspace && effectiveScope) {
@@ -993,6 +1291,7 @@ export const ChatTabBar = memo(function ChatTabBar({
               label: 'Rename…',
               icon: <PencilIcon />,
               testId: 'chat-tab-context-rename',
+              disabled: scopePhase !== undefined && scopePhase !== 'live',
               onSelect: (): void =>
                 chatTabRename.open({
                   projectId: effectiveScope.projectId,
@@ -1090,39 +1389,43 @@ export const ChatTabBar = memo(function ChatTabBar({
               icon: <CloseIcon />,
               tone: closeTone,
               separatorBefore: true,
-              disabled: isChatTabBusy,
-              onSelect: () => closeTab(tab.id),
+              disabled: scopeCommandsBlocked || isChatTabBusy,
+              onSelect: () => closeFromMenu([tab.id], () => closeTab(tab.id)),
             },
             {
               key: 'close-others',
               label: 'Close others',
               icon: <CloseIcon />,
               tone: closeTone,
-              disabled: idsExcept.length === 0,
-              onSelect: () => closeTabs(idsExcept),
+              disabled: scopeCommandsBlocked || idsExcept.length === 0,
+              onSelect: () =>
+                closeFromMenu(idsExcept, () => closeTabs(idsExcept)),
             },
             {
               key: 'close-right',
               label: 'Close to the right',
               icon: <CloseIcon />,
               tone: closeTone,
-              disabled: idsToTheRight.length === 0,
-              onSelect: () => closeTabs(idsToTheRight),
+              disabled: scopeCommandsBlocked || idsToTheRight.length === 0,
+              onSelect: () =>
+                closeFromMenu(idsToTheRight, () => closeTabs(idsToTheRight)),
             },
             {
               key: 'close-left',
               label: 'Close to the left',
               icon: <CloseIcon />,
               tone: closeTone,
-              disabled: idsToTheLeft.length === 0,
-              onSelect: () => closeTabs(idsToTheLeft),
+              disabled: scopeCommandsBlocked || idsToTheLeft.length === 0,
+              onSelect: () =>
+                closeFromMenu(idsToTheLeft, () => closeTabs(idsToTheLeft)),
             },
             {
               key: 'close-all',
               label: 'Close all',
               icon: <CloseIcon />,
               tone: closeTone,
-              onSelect: () => closeTabs(idsAll),
+              disabled: scopeCommandsBlocked,
+              onSelect: () => closeFromMenu(idsAll, () => closeTabs(idsAll)),
             },
           );
           return (
@@ -1132,6 +1435,7 @@ export const ChatTabBar = memo(function ChatTabBar({
               items={items}
               onClose={closeContextMenu}
               ownerDocument={contextMenu.ownerDocument}
+              focusOnOpen={contextMenu.focusOnOpen}
             />
           );
         })()}

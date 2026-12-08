@@ -69,6 +69,7 @@ import {
   type AppAdvisorInlineWatcherSetup,
   type AppAdvisorJson,
   type AppAdvisorRendererToolRequest,
+  type AppAdvisorWorkflowAssistantRoute,
   type AppAdvisorUiStateEnvelope,
   type AppAdvisorWatcherTarget,
   type AppAdvisorWatcherDestination,
@@ -120,6 +121,7 @@ import {
   takeAppAdvisorAnswerProvenance,
   takeAppAdvisorRemoteAnswer,
   requestCurrentAppAdvisorUiStateThroughLease,
+  type AppAdvisorUiStateWithRouting,
 } from '../ipc/app-advisor';
 import { AskUserDismissedError } from '../lib/ask-user-outcomes';
 import { isRecord } from '../lib/type-guards';
@@ -396,7 +398,7 @@ export interface AppAdvisorToolRuntime extends CanopyInjectedToolRuntime {
     followUpInstruction: string,
     signal?: AbortSignal,
   ): Promise<unknown>;
-  requestUiState(): Promise<AppAdvisorUiStateEnvelope>;
+  requestUiState(signal?: AbortSignal): Promise<AppAdvisorUiStateWithRouting>;
   /**
    * CAN-4131: the GetCurrentUiState tool's own read, through the interface
    * lease. `bound` says whether the calling session or route bound the tool.
@@ -414,12 +416,14 @@ export interface AppAdvisorToolRuntime extends CanopyInjectedToolRuntime {
   requestUiStateForTool(options: {
     bound: boolean;
     signal?: AbortSignal;
-  }): Promise<AppAdvisorUiStateEnvelope>;
+  }): Promise<AppAdvisorUiStateWithRouting>;
   dispatchRendererAction(
     action: AppAdvisorDispatchAction,
     expectedUiRevision?: number,
     requestId?: string,
     signal?: AbortSignal,
+    expectedWorkflowAssistantRoute?: AppAdvisorWorkflowAssistantRoute,
+    onLateResponse?: (response: AppAdvisorActionResponse) => Promise<void>,
   ): Promise<AppAdvisorActionResponse>;
   getPipelineDebugContext(executionId: string): Promise<{
     prompt: string;
@@ -869,11 +873,12 @@ export function createAppAdvisorToolRuntime(
       rememberedInterfaceTools = tools;
     },
     boundInterfaceTools,
-    requestUiState: async () =>
+    requestUiState: async (signal) =>
       runtime.requestUiStateForTool({
         bound: (await boundInterfaceTools()).includes(
           'ui.get_current_ui_state',
         ),
+        ...(signal ? { signal } : {}),
       }),
     requestUiStateForTool: ({ bound, signal }) =>
       requestCurrentAppAdvisorUiStateThroughLease({
@@ -958,6 +963,8 @@ export function createAppAdvisorToolRuntime(
       expectedUiRevision?: number,
       requestId = randomUUID(),
       signal?: AbortSignal,
+      expectedWorkflowAssistantRoute?: AppAdvisorWorkflowAssistantRoute,
+      onLateResponse?: (response: AppAdvisorActionResponse) => Promise<void>,
     ): Promise<AppAdvisorActionResponse> => {
       const pairs = ACTION_WORKTREE_FIELDS[inputAction.type];
       const targetedAction = pairs
@@ -1973,10 +1980,13 @@ export function createAppAdvisorToolRuntime(
           action,
           mainAdvisorChatSettingsHost({
             chatId: destination.chatId,
+            readPipelineAssistantContext: async () =>
+              (await runtime.requestUiState(signal)).pipelineAssistantContext,
             readUiState: async () => {
-              const envelope = await runtime.requestUiState();
+              const envelope = await runtime.requestUiState(signal);
               return envelope.revision === 0 ? null : envelope.snapshot;
             },
+            ...(signal ? { signal } : {}),
             getMainWindow: surfaces.getMainWindow,
             hasPresentationLease: async () =>
               (await boundInterfaceTools()).includes('ui.app_advisor.present'),
@@ -2006,8 +2016,10 @@ export function createAppAdvisorToolRuntime(
           action,
           mainAdvisorChatReadHost({
             chatId: destination.chatId,
+            readPipelineAssistantContext: async () =>
+              (await runtime.requestUiState(signal)).pipelineAssistantContext,
             readUiState: async () => {
-              const envelope = await runtime.requestUiState();
+              const envelope = await runtime.requestUiState(signal);
               // Revision 0 is the fallback state: no window answered.
               return envelope.revision === 0 ? null : envelope.snapshot;
             },
@@ -2236,6 +2248,9 @@ export function createAppAdvisorToolRuntime(
         originWorktreeId: destination.worktreeId,
         originProjectId: destination.projectId,
         expectedUiRevision,
+        ...(expectedWorkflowAssistantRoute
+          ? { expectedWorkflowAssistantRoute }
+          : {}),
         originChatTabId: destination.chatId,
       };
       const actionSurfaces = mainWindowOnlyToolSurfaces(surfaces.getMainWindow);
@@ -2301,11 +2316,11 @@ export function createAppAdvisorToolRuntime(
         };
       const rawResponse = action.type.startsWith('automation.')
         ? await dispatchAutomation(rendererAction)
-        : signal
+        : signal || onLateResponse
           ? await requestAppAdvisorRendererTool(
               rendererRequest,
               actionSurfaces,
-              { signal },
+              { signal, onLateResponse },
             )
           : await requestAppAdvisorRendererTool(
               rendererRequest,

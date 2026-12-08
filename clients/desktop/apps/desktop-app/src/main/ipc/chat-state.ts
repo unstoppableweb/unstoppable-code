@@ -97,6 +97,7 @@ import {
   resolveRemoteBridgeSender,
 } from '../remote-control/host/bridge-window';
 import { remoteBridgeSenderLabel } from '../remote-control/host/remote-sender-label';
+import { pairedDelegationReadAllowed } from './managed-delegation';
 import {
   isOneWindowCreateTargetActive,
   isOneWindowCreateTargetRegistered,
@@ -104,7 +105,7 @@ import {
   prepareOneWindowCreateTab,
 } from '../remote-control/host/remote-chat-create';
 import type { DesktopCanopyDispatcher } from '../canopy-runtime/desktop-runtime';
-import { isPersistedChatTab } from '../lib/chat-tabs-reader';
+import { isPersistedChatTab, readChatTabsFile } from '../lib/chat-tabs-reader';
 import { validateId, validateMessageAnchorId } from '../lib/validation';
 import { LOCAL_DESKTOP_AUTHORITY_ID } from '../canopy-runtime/desktop-runtime-identity';
 import {
@@ -627,6 +628,9 @@ const COMMAND_KEYS: Record<ChatCommand['type'], ReadonlySet<string>> = {
     'tabId',
     'patch',
     'expectedPendingPlanExitRequestId',
+    // The revision a plan approval reviewed (CAN-9448). It can only refuse;
+    // remote shapes don't carry it.
+    'expectedTrackedPlanRevision',
     // The plugin-selections compare-and-set (CAN-7221). Any caller may send
     // it: it can only refuse, since the service answers conflict on a
     // mismatch (CAN-7431).
@@ -1900,6 +1904,21 @@ function validateCommand(
       !isChatTabPluginSelections(command.expectedPluginSelections)
     ) {
       failInvalidRequest('command.expectedPluginSelections is malformed.');
+    }
+    const reviewed = command.expectedTrackedPlanRevision;
+    if (reviewed !== undefined) {
+      if (!isRecord(reviewed))
+        failInvalidRequest('command.expectedTrackedPlanRevision is malformed.');
+      assertExactKeys(
+        reviewed,
+        new Set(['planId', 'revisionNumber']),
+        'command.expectedTrackedPlanRevision',
+      );
+      readId(reviewed.planId, 'command.expectedTrackedPlanRevision.planId');
+      readRevision(
+        reviewed.revisionNumber,
+        'command.expectedTrackedPlanRevision.revisionNumber',
+      );
     }
     if (
       command.patch.selectedRepoId !== undefined &&
@@ -3180,6 +3199,19 @@ function delegationCoreRead(
   }
 }
 
+/** The chat a delegate read names, or null when it names none (CAN-9185). */
+function delegationReadChat(
+  value: unknown,
+): { projectId: string; worktreeId: string; chatId: string } | null {
+  if (!isRecord(value)) return null;
+  const { projectId, worktreeId, chatId } = value;
+  return typeof projectId === 'string' &&
+    typeof worktreeId === 'string' &&
+    typeof chatId === 'string'
+    ? { projectId, worktreeId, chatId }
+    : null;
+}
+
 /**
  * Serves one `chat:read-delegation-*` request (CAN-7432): a compatibility
  * projection over the core transcript reads, narrowed to delegation targets
@@ -3275,6 +3307,23 @@ async function botTabCreateAdmission(
       }
     },
   };
+}
+
+/**
+ * Whether a paired window's read names a chat that isn't a live tab of its
+ * task, such as one archived (CAN-9186, CAN-9383). Readers check it before
+ * and after the read, so an archive in between is refused too.
+ */
+async function chatClosedForPairedWindow(
+  sender: { id: number },
+  scope: { projectId: string; worktreeId: string; chatId: string },
+): Promise<boolean> {
+  return (
+    remoteBridgeIsOneWindow(sender) &&
+    !(await readChatTabsFile(scope.projectId, scope.worktreeId)).tabs.some(
+      (tab) => tab.id === scope.chatId,
+    )
+  );
 }
 
 /**
@@ -3406,7 +3455,13 @@ export function registerChatStateHandlers(
         throw new Error('Duplicate tool output request');
       const controller = new AbortController();
       activeToolOutputReads.set(key, controller);
+      // A paired window reads only a live chat's output (CAN-9186).
+      const archivedForPairedWindow = (): Promise<boolean> =>
+        chatClosedForPairedWindow(event.sender, request);
       try {
+        if (await archivedForPairedWindow())
+          throw new Error('Tool output is unavailable');
+        let page: ChatToolOutputResponse;
         try {
           const { legacyResult } =
             await runtime.dispatcher.queryChatToolOutputForLegacyIpc(
@@ -3431,10 +3486,13 @@ export function registerChatStateHandlers(
               },
               request.requestId,
             );
-          return legacyResult;
+          page = legacyResult;
         } catch (error) {
           return rethrowLegacyError(error);
         }
+        if (await archivedForPairedWindow())
+          throw new Error('Tool output is unavailable');
+        return page;
       } finally {
         activeToolOutputReads.delete(key);
       }
@@ -3468,7 +3526,10 @@ export function registerChatStateHandlers(
       const controller = new AbortController();
       activeVisualReads.add(controller);
       try {
-        return await runtime.dispatcher.query(
+        // A paired window reads only a live chat's visuals (CAN-9383).
+        if (await chatClosedForPairedWindow(event.sender, request))
+          throw new Error('Chat visual is unavailable.');
+        const result = await runtime.dispatcher.query(
           'core.chat.visual.read',
           {
             scope: {
@@ -3497,6 +3558,9 @@ export function registerChatStateHandlers(
           },
           { caller: runtime.resolveCaller(event), signal: controller.signal },
         );
+        if (await chatClosedForPairedWindow(event.sender, request))
+          throw new Error('Chat visual is unavailable.');
+        return result;
       } catch (error) {
         return rethrowVisualError(error);
       } finally {
@@ -3520,7 +3584,24 @@ export function registerChatStateHandlers(
           caller: runtime.resolveCaller(event),
           signal: controller.signal,
         };
-        return await serveChatDelegationRead(kind, value, (request) => {
+        // A one-window window reads a delegate's pages only through a live
+        // chat of a code task, checked again once read (CAN-9185).
+        const chat = delegationReadChat(value);
+        // A check that throws refuses: its error stays in this process.
+        const allowed = (): Promise<boolean> =>
+          chat === null
+            ? Promise.resolve(!remoteBridgeIsOneWindow(event.sender))
+            : pairedDelegationReadAllowed(event.sender, chat).catch(
+                (error: unknown) => {
+                  logMainProcessError(
+                    '[chat-state] delegate read check',
+                    error,
+                  );
+                  return false;
+                },
+              );
+        if (!(await allowed())) return { ok: false, reason: 'unavailable' };
+        const reply = await serveChatDelegationRead(kind, value, (request) => {
           switch (request.operation) {
             case 'core.chat.transcript.page':
               return runtime.dispatcher.query(
@@ -3542,6 +3623,7 @@ export function registerChatStateHandlers(
               );
           }
         });
+        return (await allowed()) ? reply : { ok: false, reason: 'unavailable' };
       } finally {
         activeDelegationReads.delete(controller);
       }

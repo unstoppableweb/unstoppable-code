@@ -3285,6 +3285,18 @@ describe('chat:send-message IPC qualification (CAN-5897)', () => {
         ),
       ).rejects.toThrow('Earlier workflow assistant chats are read-only.');
       expect(mockDispatchPipelineEditorChatMessage).not.toHaveBeenCalled();
+      // So is a workflow's archive of its old Library history.
+      await expect(
+        sendMessage(
+          { sender: { id: 1 } },
+          {
+            ...editorSend,
+            worktreeId: 'wf-legacy-00000000-0000-4000-8000-000000000002',
+            userMessageId: 'local-archive-send',
+          },
+        ),
+      ).rejects.toThrow('Archived workflow assistant chats are read-only.');
+      expect(mockDispatchPipelineEditorChatMessage).not.toHaveBeenCalled();
       await expect(
         sendMessage(
           { sender: { id: 1 } },
@@ -3296,6 +3308,22 @@ describe('chat:send-message IPC qualification (CAN-5897)', () => {
         ),
       ).resolves.toEqual({ disposition: 'dispatched' });
       expect(mockDispatchPipelineEditorChatMessage).toHaveBeenCalledTimes(1);
+      await expect(
+        sendMessage(
+          { sender: { id: 1 } },
+          {
+            ...editorSend,
+            worktreeId: 'wf-00000000-0000-4000-8000-000000000001',
+            chatId: 'advisor-editor-target',
+            userMessageId: 'local-advisor-editor-send',
+            initiationSource: 'app_advisor',
+          },
+        ),
+      ).resolves.toEqual({ disposition: 'dispatched' });
+      expect(mockDispatchPipelineEditorChatMessage).toHaveBeenLastCalledWith(
+        expect.objectContaining({ initiationSource: 'app_advisor' }),
+        expect.anything(),
+      );
     } finally {
       invalidate.mockRestore();
       resetChatDriversForTests();

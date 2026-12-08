@@ -15,6 +15,7 @@ import type {
 import type { ElectronDaemonSession } from '../canopy-runtime/electron-daemon-connection';
 import type { ElectronDaemonClient } from '../canopy-runtime/electron-daemon-host';
 import { keepsTerminalRecords } from './record-client';
+import type { TerminalOutputDemand } from './output-demand';
 
 /**
  * Main's admission of its own windows to the daemon's terminals (CAN-8068):
@@ -96,6 +97,11 @@ export interface TerminalWindowAdmissionPort {
   readonly terminal: (terminalId: string) => TerminalWindowTarget | null;
   readonly createId: () => string;
   readonly log: (message: string, details: Record<string, unknown>) => void;
+  /**
+   * A grant to a window started (CAN-7051): main may stop reading the
+   * terminal's bytes for that window before the grant lands.
+   */
+  readonly granting?: (terminalId: string) => void;
 }
 
 interface AdmittedWindow {
@@ -154,8 +160,35 @@ export interface TerminalWindowAdmission {
    * its release or a revoke; never for a route answered `null`.
    */
   reads(target: object, terminalId: string): boolean;
+  /**
+   * Whether `target` reads this terminal on its own connection, or will once
+   * a grant main is sending lands (CAN-7051). Main need not read its bytes
+   * for that window meanwhile: a landed grant streams the daemon's replay
+   * from main's `seq`, and a failed one hands the terminal back to main's
+   * relay with a replay that holds the gap.
+   */
+  takesOver(target: object, terminalId: string): boolean;
   /** The terminal exited, was killed, released or is being recreated. */
   revokeTerminal(terminalId: string): void;
+}
+
+/**
+ * How main's output demand follows its window admission (CAN-7051): a window
+ * that takes a terminal over reads it on its own connection, and a grant
+ * main starts asks the demand again.
+ */
+export function wireTerminalOutputDemand(
+  admission: () => Pick<TerminalWindowAdmission, 'takesOver'>,
+  demand: Pick<TerminalOutputDemand, 'changed'>,
+): {
+  readonly granting: (terminalId: string) => void;
+  readonly readsDirectly: (target: object, terminalId: string) => boolean;
+} {
+  return {
+    granting: (terminalId) => demand.changed(terminalId),
+    readsDirectly: (target, terminalId) =>
+      admission().takesOver(target, terminalId),
+  };
 }
 
 const REGISTRATION = 'terminal-windows';
@@ -448,6 +481,7 @@ export function createTerminalWindowAdmission(
       // Recorded before the call, so an exit meanwhile revokes it too.
       window.grants.set(terminalId, rights);
       window.granting.add(terminalId);
+      port.granting?.(terminalId);
       try {
         await client.instruction('core.client.window.grant', {
           windowInstanceId: instanceId,
@@ -493,6 +527,10 @@ export function createTerminalWindowAdmission(
         window.grants.has(terminalId) &&
         !window.granting.has(terminalId)
       );
+    },
+
+    takesOver(target, terminalId) {
+      return windows.get(target)?.grants.has(terminalId) === true;
     },
 
     revokeTerminal(terminalId) {

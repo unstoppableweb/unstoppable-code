@@ -33,6 +33,15 @@ export interface MaterializePlanFileOptions {
    * no turn is running in the plan's scope. `false` never creates a revision.
    */
   readonly flush: boolean;
+  /**
+   * Checked right before plan.md is written or an edit is saved, after any
+   * wait: a paired computer's build stops once it is unpaired (CAN-9406).
+   */
+  readonly canWrite?: () => boolean;
+  /** Null instead of the saved plan when plan.md holds an unsaved edit. */
+  readonly skipEdited?: boolean;
+  /** Null, writing nothing, unless the latest revision is this (CAN-9449). */
+  readonly revisionNumber?: number;
 }
 
 export interface MaterializedPlanFile {
@@ -294,7 +303,14 @@ export class PlanFileSyncService {
     }
     try {
       return await this.withPlanLock(planFileKey(ref), () =>
-        this.materializeLocked(ref, filePath, options.flush),
+        this.materializeLocked(
+          ref,
+          filePath,
+          options.flush,
+          options.canWrite ?? ((): boolean => true),
+          options.skipEdited === true,
+          options.revisionNumber,
+        ),
       );
     } catch (error) {
       if (error instanceof PlanFileReadError) {
@@ -455,29 +471,37 @@ export class PlanFileSyncService {
     ref: PlanFileRef,
     filePath: string,
     flush: boolean,
+    canWrite: () => boolean,
+    skipEdited: boolean,
+    revisionNumber: number | undefined,
   ): Promise<MaterializedPlanFile | null> {
     const plan = await getTrackedPlan(
       ref.projectId,
       ref.worktreeId,
       ref.planId,
     );
-    if (!plan) {
+    if (
+      !plan ||
+      (revisionNumber !== undefined &&
+        plan.latestRevisionNumber !== revisionNumber)
+    ) {
       return null;
     }
     const state = this.stateFor(ref);
     const fileText = await readPlanFile(filePath);
     if (isEditedWorkingCopy(state.baselineHash, plan, fileText)) {
       const applied = flush
-        ? await this.applyEditUnlessTurnRunning(ref, state, fileText)
+        ? await this.applyEditUnlessTurnRunning(ref, state, fileText, canWrite)
         : PARKED;
       if (applied === PARKED) {
         // The working copy keeps the edit until the scope's next check.
-        return describePlanFile(filePath, plan);
+        return skipEdited ? null : describePlanFile(filePath, plan);
       }
       return applied ? describePlanFile(filePath, applied) : null;
     }
     if (fileText !== plan.content) {
       await mkdir(dirname(filePath), { recursive: true });
+      if (!canWrite()) return null;
       await writeFile(filePath, plan.content, 'utf8');
     }
     state.baselineHash = hash(plan.content);
@@ -529,10 +553,12 @@ export class PlanFileSyncService {
     ref: PlanFileRef,
     state: PlanFileState,
     content: string,
+    canWrite: () => boolean = (): boolean => true,
   ): Promise<TrackedPlanData | null | typeof PARKED> {
     if (this.isScopeActive(ref)) {
       return PARKED;
     }
+    if (!canWrite()) return null;
     const updated = await updateTrackedPlan({
       projectId: ref.projectId,
       worktreeId: ref.worktreeId,

@@ -65,7 +65,6 @@ import {
   type StagedImportOriginals,
 } from './rebuild';
 import {
-  isLocalMemorySnapshotId,
   LocalMemoryScopeChangedError,
   localMemorySnapshotHoldsState,
   readLocalMemoryState,
@@ -73,8 +72,11 @@ import {
   runVerifiedLocalMemoryWrite,
   saveLocalMemorySnapshot,
   writeLocalMemoryStateExactly,
-  type LocalMemoryState,
 } from './snapshots';
+import {
+  isLocalMemorySnapshotId,
+  type LocalMemoryState,
+} from '@canopy/memory-store/memory-snapshots';
 
 // Rebuild failures after the source checks, shown after "Couldn't finish
 // rebuilding memories: " (docs/ux-writing.md).

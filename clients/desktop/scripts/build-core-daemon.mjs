@@ -100,6 +100,7 @@ import {
   CODE_GRAPH_RUNTIME_MODULES,
   DAEMON_EXECUTION_HOST_ENTRIES,
   DAEMON_PIPELINE_HOST_ENTRY,
+  DAEMON_AGENT_HOST_ENTRY,
   DAEMON_SECRET_PROTECTION_FILE,
   DAEMON_SECRET_PROTECTION_MEMBERS,
 } from '../packages/core-platform/src/execution-host/daemon-payload.ts';
@@ -580,6 +581,9 @@ try {
     console.log('Bundling execution host entries…');
     for (const name of names) {
       const pipelineHost = name === DAEMON_PIPELINE_HOST_ENTRY;
+      // CAN-6995 S5b: the agent host builds from the execution engine, as the
+      // pipeline host does.
+      const agentHost = name === DAEMON_AGENT_HOST_ENTRY;
       const brandModule = join(
         root,
         '.cache',
@@ -602,14 +606,25 @@ try {
                 'daemon-host',
                 'entry.ts',
               )
-            : join(
-                root,
-                'apps',
-                'core-daemon',
-                'src',
-                'host-entries',
-                name.replace(/\.js$/, '.ts'),
-              ),
+            : agentHost
+              ? join(
+                  root,
+                  'packages',
+                  'execution-engine',
+                  'src',
+                  'node',
+                  'agent-host',
+                  'daemon-host',
+                  'entry.ts',
+                )
+              : join(
+                  root,
+                  'apps',
+                  'core-daemon',
+                  'src',
+                  'host-entries',
+                  name.replace(/\.js$/, '.ts'),
+                ),
         ],
         bundle: true,
         platform: 'node',
@@ -627,20 +642,20 @@ try {
             'src',
           ),
           '@canopy/code-graph': join(root, 'packages', 'code-graph', 'src'),
-          ...(pipelineHost && {
+          ...((pipelineHost || agentHost) && {
             '@canopy/execution-engine': join(
               root,
               'packages',
               'execution-engine',
               'src',
             ),
-            '@canopy/brand/current': brandModule,
           }),
+          ...(pipelineHost && { '@canopy/brand/current': brandModule }),
         },
-        ...(pipelineHost && {
+        ...((pipelineHost || agentHost) && {
           tsconfig: join(root, 'tsconfig.base.json'),
-          define: pipelineHostDefines(),
         }),
+        ...(pipelineHost && { define: pipelineHostDefines() }),
       });
       // The host builds from the execution engine alone (CAN-6173): a
       // desktop-shared module in its bundle is a boundary regression.

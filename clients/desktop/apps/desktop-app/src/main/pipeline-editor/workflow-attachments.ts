@@ -14,6 +14,7 @@ import { remoteControlAttachmentMediaTypeForFilename } from '@canopy/protocol/cl
 import { serializeWorkspaceContext } from '@canopy/protocol/workspace-context';
 import {
   createDirectoryDurably,
+  syncDirectory,
   writeFileAtomically,
 } from '../lib/atomic-file';
 import { getChatScopeSealedStorage } from '../lib/chat-scope-file-codec';
@@ -78,6 +79,13 @@ export class WorkflowAttachmentTooLargeError extends Error {
   }
 }
 
+export class WorkflowSourceAttachmentUnavailableError extends Error {
+  override readonly name = 'WorkflowSourceAttachmentUnavailableError';
+  constructor() {
+    super('The source workflow attachment is unavailable.');
+  }
+}
+
 /** A source that is not a regular file, with the errno a copy would report. */
 class AttachmentSourceNotFileError extends Error {
   readonly code = 'EISDIR';
@@ -97,6 +105,12 @@ export interface WorkflowAttachmentStore {
     source: WorkflowAttachmentSource,
   ): Promise<WorkflowAttachmentEntry>;
   importFile(scopeId: string, path: string): Promise<WorkflowAttachmentEntry>;
+  /** Reseals an existing blob for another scope pinned to the same owner. */
+  copyToScope(
+    sourceScopeId: string,
+    destinationScopeId: string,
+    name: string,
+  ): Promise<void>;
   /** Newest first; a record that fails to open is left out. */
   list(scopeId: string): Promise<WorkflowAttachmentEntry[]>;
   /** `null` for an unknown name or a record that fails to open. */
@@ -228,22 +242,14 @@ export function createWorkflowAttachmentStore(
     return owner;
   };
 
-  const importBytes = async (
+  const writeBlob = async (
     scopeId: string,
-    source: WorkflowAttachmentSource,
-  ): Promise<WorkflowAttachmentEntry> => {
-    if (source.bytes.byteLength > WORKFLOW_ATTACHMENT_MAX_BYTES)
-      throw new WorkflowAttachmentTooLargeError();
-    const owner = await requireOwner(scopeId);
+    owner: string,
+    blobId: string,
+    metadata: WorkflowAttachmentMetadata,
+    bytes: Uint8Array,
+  ): Promise<void> => {
     const vault = await options.vault();
-    const blobId = randomUUID();
-    const filename = originalFilename(source.filename);
-    const metadata: WorkflowAttachmentMetadata = {
-      originalFilename: filename,
-      mimeType: remoteControlAttachmentMediaTypeForFilename(filename),
-      createdAt: new Date().toISOString(),
-      sizeBytes: source.bytes.byteLength,
-    };
     const metadataEnvelope = await vault.seal(
       'attachment',
       aad(scopeId, owner, blobId, 'metadata'),
@@ -252,7 +258,7 @@ export function createWorkflowAttachmentStore(
     const contentEnvelope = await vault.seal(
       'attachment',
       aad(scopeId, owner, blobId, 'content'),
-      source.bytes,
+      bytes,
     );
     const prefix = Buffer.alloc(LENGTH_PREFIX_BYTES);
     prefix.writeUInt32BE(metadataEnvelope.byteLength);
@@ -267,8 +273,26 @@ export function createWorkflowAttachmentStore(
       Buffer.concat([prefix, metadataEnvelope, contentEnvelope]),
       { mode: 0o600, overwrite: false, durable: true },
     );
+  };
+
+  const importBytes = async (
+    scopeId: string,
+    source: WorkflowAttachmentSource,
+  ): Promise<WorkflowAttachmentEntry> => {
+    if (source.bytes.byteLength > WORKFLOW_ATTACHMENT_MAX_BYTES)
+      throw new WorkflowAttachmentTooLargeError();
+    const owner = await requireOwner(scopeId);
+    const blobId = randomUUID();
+    const filename = originalFilename(source.filename);
+    const metadata: WorkflowAttachmentMetadata = {
+      originalFilename: filename,
+      mimeType: remoteControlAttachmentMediaTypeForFilename(filename),
+      createdAt: new Date().toISOString(),
+      sizeBytes: source.bytes.byteLength,
+    };
+    await writeBlob(scopeId, owner, blobId, metadata, source.bytes);
     return {
-      name,
+      name: `${blobId}${BLOB_EXTENSION}`,
       sizeBytes: metadata.sizeBytes,
       createdAt: metadata.createdAt,
     };
@@ -324,7 +348,7 @@ export function createWorkflowAttachmentStore(
     }
   };
 
-  return {
+  const store: WorkflowAttachmentStore = {
     scopeDir,
     blobPath(scopeId, name) {
       if (!BLOB_NAME.test(name))
@@ -335,6 +359,52 @@ export function createWorkflowAttachmentStore(
     async importFile(scopeId, path) {
       const bytes = await readBoundedFile(path, WORKFLOW_ATTACHMENT_MAX_BYTES);
       return importBytes(scopeId, { filename: path, bytes });
+    },
+    async copyToScope(sourceScopeId, destinationScopeId, name) {
+      const sourceOwner = await requireOwner(sourceScopeId);
+      const destinationOwner = await requireOwner(destinationScopeId);
+      if (sourceOwner !== destinationOwner)
+        throw new WorkflowAttachmentScopeUnavailableError();
+
+      // A source that is missing, unreadable or not a file is unavailable,
+      // so a migration keeps its history and can retry the copy.
+      const source = await store
+        .read(sourceScopeId, name)
+        .catch((error: unknown) => {
+          if (
+            error instanceof AttachmentSourceNotFileError ||
+            (isRecord(error) &&
+              (error.code === 'EACCES' || error.code === 'EPERM'))
+          )
+            return null;
+          throw error;
+        });
+      if (!source) throw new WorkflowSourceAttachmentUnavailableError();
+
+      try {
+        await writeBlob(
+          destinationScopeId,
+          destinationOwner,
+          name.slice(0, -BLOB_EXTENSION.length),
+          source.metadata,
+          source.bytes,
+        );
+      } catch (error) {
+        if (!isRecord(error) || error.code !== 'EEXIST') throw error;
+        const existing = await store.read(destinationScopeId, name);
+        if (
+          !existing ||
+          JSON.stringify(existing.metadata) !==
+            JSON.stringify(source.metadata) ||
+          !existing.bytes.equals(source.bytes)
+        ) {
+          throw new Error(
+            'The destination workflow attachment differs from its source.',
+          );
+        }
+        // A previous write can be installed but still need a directory flush.
+        await syncDirectory(scopeDir(destinationScopeId));
+      }
     },
     async list(scopeId) {
       let names: string[];
@@ -415,6 +485,7 @@ export function createWorkflowAttachmentStore(
       }
     },
   };
+  return store;
 }
 
 let ownerResolverForTesting:

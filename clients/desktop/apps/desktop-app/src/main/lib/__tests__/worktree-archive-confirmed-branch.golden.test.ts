@@ -63,9 +63,21 @@ import { settleDetachedWork } from '@canopy/desktop-shared/node/lib/detached-wor
 import { installRoutedW5GoldenStore } from './fixtures/w5-routed-golden-store';
 import { access } from 'node:fs/promises';
 import type * as ArchiveIoRunner from '../../archive/archive-io-runner';
+import type * as ArchiveIoEngine from '../../archive/archive-io-engine';
 import * as liveCleanup from '../worktree-live-cleanup';
 import * as scriptExecution from '../script-execution';
-import { CoreWorktreeArchiveParamsSchema } from '@canopy/protocol/canopy-core';
+import * as scriptsService from '../../services/scripts-service';
+import {
+  CoreWorktreeArchiveParamsSchema,
+  CoreWorktreeDeleteParamsSchema,
+} from '@canopy/protocol/canopy-core';
+import { registerProjectHandlers } from '../../ipc/projects';
+import { registerWorkspaceHandlers } from '../../ipc/workspaces';
+import { removeWorkspaceTarget } from '../auto-archive';
+import { withWorkspaceTargetAutoArchiveLease } from '../workspace-target-exclusion';
+import * as browserLifecycle from '../../browser/browser-profile-lifecycle';
+import { BrowserRetirementTimeoutError } from '../browser-retirement-deadline';
+import { warningRequiresDestructiveCleanup } from '../worktree-service';
 import { SHARED_CONTAINER_VIEWER_PROJECT_ID } from '@canopy/desktop-shared/types';
 import { registerWorktreeDiscardHandlers } from '../../ipc/worktree-discard';
 import { READ_ONLY_SCOPE_ERROR } from '../read-only-scope';
@@ -100,6 +112,8 @@ import { existsSync } from 'node:fs';
 import type { ArchiveIoOperationRequest } from '../../archive/archive-io-protocol';
 import type { ArchiveWorktreeResponse } from '@canopy/desktop-shared/types';
 import type { DestructiveRecoveryRecord } from '../w5-destructive-recovery';
+import { getWorktreeItemStore } from '../worktree-item-store';
+import { getWorkspaceDir } from '../paths';
 
 const TEST_TIMEOUT_MS = 60_000;
 const PROJECT = 'single';
@@ -221,6 +235,8 @@ describe('CAN-4098 worktree discard and archive revision', () => {
   let closeW5Store: (() => Promise<void>) | undefined;
   let runtime: DesktopCanopyDispatcher;
   const effects: string[] = [];
+  /** Scripts, named as recorded, whose process exits 1. */
+  const failing = new Set<string>();
   const spies: { mockRestore: () => void }[] = [];
 
   beforeAll(() => {
@@ -233,6 +249,7 @@ describe('CAN-4098 worktree discard and archive revision', () => {
 
   beforeEach(async () => {
     effects.length = 0;
+    failing.clear();
     root = await mkdtemp(path.join(os.tmpdir(), 'canopy-removal-'));
     await mkdir(path.join(root, 'repos'), { recursive: true });
     repo = createRepository(path.join(root, 'repos'));
@@ -272,20 +289,33 @@ describe('CAN-4098 worktree discard and archive revision', () => {
           (
             run: scriptExecution.DesktopScriptRun,
           ): Promise<scriptExecution.DesktopScriptRunOutcome> => {
-            effects.push(`run ${run.script.scriptName}`);
+            const name =
+              run.context.kind === 'workspace-repo'
+                ? `${run.script.scriptName} ${run.context.repoId}`
+                : run.script.scriptName;
+            effects.push(`run ${name}`);
+            const failed = failing.has(name);
             return Promise.resolve({
               runId: run.runId ?? 'run',
               logRef: null,
               response: {
-                success: true,
-                exitCode: 0,
-                output: '',
+                success: !failed,
+                exitCode: failed ? 1 : 0,
+                output: failed ? `${name} exploded` : '',
                 timedOut: false,
                 durationMs: 0,
               },
             });
           },
         ),
+    );
+    spies.push(
+      jest
+        .spyOn(scriptsService, 'cancelWorktreeSetup')
+        .mockImplementation((): Promise<void> => {
+          effects.push('cancel setup');
+          return Promise.resolve();
+        }),
     );
     const drain = liveCleanup.cleanupLiveWorktreeState;
     spies.push(
@@ -296,7 +326,26 @@ describe('CAN-4098 worktree discard and archive revision', () => {
           return drain(...args);
         }),
     );
+    // Core's discard drains through the live-resource port, which calls the
+    // drain inside its own module.
+    const port = liveCleanup.electronLiveResourcePort;
+    const portDrain = port.drainWorktree.bind(port);
+    spies.push(
+      jest.spyOn(port, 'drainWorktree').mockImplementation((...args) => {
+        effects.push('drain live state');
+        return portDrain(...args);
+      }),
+    );
     runtime = createDesktopRuntime({ shutdownTimeoutMs: 25 });
+    registerProjectHandlers(
+      () => null,
+      runtime,
+      (): CanopyCallerDescriptor => USER,
+    );
+    registerWorkspaceHandlers(() => null, {
+      dispatcher: runtime,
+      resolveCaller: (): CanopyCallerDescriptor => USER,
+    });
     registerWorktreeHandlers(() => null, {
       dispatcher: runtime,
       resolveCaller: (): CanopyCallerDescriptor => USER,
@@ -431,14 +480,15 @@ describe('CAN-4098 worktree discard and archive revision', () => {
   }
 
   /**
-   * An app archive that stops at one archive IO step: before it runs
-   * (`fails`), or right after it (`stops-after`), as a crash there would
-   * leave it.
+   * An app archive, or the project deletion that archives the worktree, that
+   * stops at one archive IO step: before it runs (`fails`), or right after it
+   * (`stops-after`), as a crash there would leave it.
    */
   async function interruptedArchive(
     row: WorktreeData,
     step: 'prepare-teardown',
     how: 'fails' | 'stops-after',
+    removal: 'archive' | 'project-deletion' = 'archive',
   ): Promise<void> {
     const real = jest.requireMock<typeof ArchiveIoRunner>(
       '../../archive/archive-io-runner',
@@ -451,13 +501,52 @@ describe('CAN-4098 worktree discard and archive revision', () => {
       return result;
     });
     await rejectionOf(
-      invoke(IPC_CHANNELS.worktreeArchive, {
-        projectId: PROJECT_ID,
-        worktreeId: row.uuid,
-        expectedCreatedAt: row.createdAt,
-      }),
+      removal === 'archive'
+        ? invoke(IPC_CHANNELS.worktreeArchive, {
+            projectId: PROJECT_ID,
+            worktreeId: row.uuid,
+            expectedCreatedAt: row.createdAt,
+          })
+        : invoke(IPC_CHANNELS.projectDelete, { projectId: PROJECT_ID }),
     );
     setArchivedContainerGitIoExecutorForTests();
+  }
+
+  /** The archived Git snapshots a verify reads are lost, as a prune leaves them. */
+  function loseArchivedSnapshots(): void {
+    const refs = git(repo, [
+      'for-each-ref',
+      '--format=%(refname)',
+      `refs/app/archived-containers/${PROJECT_ID}/`,
+    ]).split('\n');
+    for (const ref of refs.filter(Boolean))
+      git(repo, ['update-ref', '-d', ref]);
+    git(repo, ['reflog', 'expire', '--expire=now', '--all']);
+    git(repo, ['gc', '--quiet', '--prune=now']);
+  }
+
+  /**
+   * The archive's Git checkout removal fails once, after its quarantine move,
+   * as a file Git can't remove would leave it. Every archive IO request runs
+   * through the engine the runner mock above calls.
+   */
+  function failCheckoutRemovalOnce(): void {
+    const engine = jest.requireActual<typeof ArchiveIoEngine>(
+      '../../archive/archive-io-engine',
+    );
+    const execute = engine.executeArchiveIoRequest;
+    let failed = false;
+    spies.push(
+      jest
+        .spyOn(engine, 'executeArchiveIoRequest')
+        .mockImplementation((request, signal, hooks) => {
+          if (request.type === 'remove-worktree' && !failed) {
+            failed = true;
+            return Promise.reject(new Error('remove-worktree failed'));
+          }
+          return execute(request, signal, hooks);
+        }),
+    );
   }
 
   async function readForWire(
@@ -488,6 +577,55 @@ describe('CAN-4098 worktree discard and archive revision', () => {
       }),
       { caller: WIRE },
     );
+  }
+
+  async function deleteOnTheWire(row: WorktreeData): Promise<unknown> {
+    const meta = { idempotencyKey: `removal-delete-${row.uuid}` };
+    return runtime.instruction(
+      'core.worktree.delete',
+      CoreWorktreeDeleteParamsSchema.parse({
+        scope: { workspaceId: PROJECT_ID },
+        worktreeId: row.uuid,
+        ...(await readForWire(row)),
+        _meta: meta,
+      }),
+      { caller: WIRE, metadata: meta },
+    );
+  }
+
+  /** Auto Delete inside the target's lease, as the sweep and an armed deletion call it. */
+  function autoDelete(
+    row: WorktreeData,
+    teardown: 'error' | 'force',
+  ): ReturnType<typeof removeWorkspaceTarget> {
+    return withWorkspaceTargetAutoArchiveLease(PROJECT_ID, row.uuid, () =>
+      removeWorkspaceTarget(
+        {
+          surface: 'single-repo',
+          workspaceId: PROJECT_ID,
+          workspaceName: 'Removal',
+          targetId: row.uuid,
+          targetName: row.displayName,
+          createdAt: row.createdAt,
+          inactivityDays: 7,
+          worktree: row,
+        },
+        { mode: 'delete', teardown, branch: { kind: 'keep' } },
+        'auto-delete',
+      ),
+    );
+  }
+
+  async function withSplitClaim<T>(
+    row: WorktreeData,
+    work: () => Promise<T>,
+  ): Promise<T> {
+    acquireSplitDestinationWorktreeClaim(PROJECT_ID, row.uuid);
+    try {
+      return await work();
+    } finally {
+      releaseSplitDestinationWorktreeClaim(PROJECT_ID, row.uuid);
+    }
   }
 
   describe('discard', () => {
@@ -634,6 +772,103 @@ describe('CAN-4098 worktree discard and archive revision', () => {
       },
       TEST_TIMEOUT_MS,
     );
+
+    it(
+      'an archive whose checkout removal failed is refused as retry-available while it can resume, touching nothing',
+      async () => {
+        const row = await createWorktree('removal/resume');
+        failCheckoutRemovalOnce();
+        await rejectionOf(
+          invoke(IPC_CHANNELS.worktreeArchive, {
+            projectId: PROJECT_ID,
+            worktreeId: row.uuid,
+            expectedCreatedAt: row.createdAt,
+          }),
+        );
+        const journal = await journalOf(row);
+        effects.length = 0;
+
+        expect(await describeDiscard(row)).toMatchObject({
+          status: 'refused',
+          refusal: { reason: 'retry-available', retry: 'remove-worktree' },
+        });
+        expect(await discard(row, 'any')).toMatchObject({
+          status: 'refused',
+          reason: 'retry-available',
+        });
+        expect(effects).toEqual([]);
+        expect(journal).toMatchObject({ state: 'recovery-required' });
+        expect(await journalOf(row)).toEqual(journal);
+        expect(await rowIds()).toContain(row.uuid);
+      },
+      TEST_TIMEOUT_MS,
+    );
+
+    describe('a project deletion stopped right after its quarantine move is verified at discard, before any journal write', () => {
+      /** `edited`: the checkout has an uncommitted change, so its snapshot is a commit of its own. */
+      async function stoppedProjectDeletion(edited = false): Promise<{
+        row: WorktreeData;
+        described: Record<string, unknown>;
+        journal: Record<string, unknown> | null;
+      }> {
+        const row = await createWorktree('removal/verify');
+        if (edited)
+          await writeFile(path.join(checkoutOf(row), 'README.md'), 'edited\n');
+        await interruptedArchive(
+          row,
+          'prepare-teardown',
+          'stops-after',
+          'project-deletion',
+        );
+        const described = await describeDiscard(row);
+        expect(described).toMatchObject({
+          status: 'discardable',
+          verifyAtDiscard: 'quarantine-against-snapshots',
+        });
+        const journal = await journalOf(row);
+        effects.length = 0;
+        return { row, described, journal };
+      }
+
+      it(
+        'snapshots that still match refuse it as retry-available, to retry the project deletion',
+        async () => {
+          const { row, described, journal } = await stoppedProjectDeletion();
+
+          expect(await discard(row, confirmationOf(described))).toMatchObject({
+            status: 'refused',
+            reason: 'retry-available',
+            description: {
+              refusal: { reason: 'retry-available', retry: 'delete-project' },
+            },
+          });
+          expect(effects).toEqual([]);
+          expect(await journalOf(row)).toEqual(journal);
+        },
+        TEST_TIMEOUT_MS,
+      );
+
+      it(
+        'snapshots it cannot read refuse it as source-unverified',
+        async () => {
+          const { row, journal } = await stoppedProjectDeletion(true);
+          loseArchivedSnapshots();
+          const described = await describeDiscard(row);
+          expect(described).toMatchObject({
+            status: 'discardable',
+            verifyAtDiscard: 'quarantine-against-snapshots',
+          });
+
+          expect(await discard(row, confirmationOf(described))).toMatchObject({
+            status: 'refused',
+            reason: 'source-unverified',
+          });
+          expect(effects).toEqual([]);
+          expect(await journalOf(row)).toEqual(journal);
+        },
+        TEST_TIMEOUT_MS,
+      );
+    });
   });
 
   describe('discard of a retained archive', () => {
@@ -784,6 +1019,245 @@ describe('CAN-4098 worktree discard and archive revision', () => {
         await expect(archiveOnTheWire(row, read)).resolves.toBeDefined();
         expect(effects).toEqual([]);
         expect(await archivedIds()).toEqual([row.uuid]);
+      },
+      TEST_TIMEOUT_MS,
+    );
+
+    it(
+      'does not compare the revision on a cleanup recovery of an interrupted archive',
+      async () => {
+        const row = await createWorktree('removal/recovery');
+        failCheckoutRemovalOnce();
+        await rejectionOf(
+          invoke(IPC_CHANNELS.worktreeArchive, {
+            projectId: PROJECT_ID,
+            worktreeId: row.uuid,
+            expectedCreatedAt: row.createdAt,
+          }),
+        );
+        const read = await readForWire(row);
+
+        await expect(
+          archiveOnTheWire(row, {
+            ...read,
+            expectedRevision: read.expectedRevision + 1,
+          }),
+        ).resolves.toBeDefined();
+        expect(await exists(checkoutOf(row))).toBe(false);
+        expect(await archivedIds()).toEqual([row.uuid]);
+      },
+      TEST_TIMEOUT_MS,
+    );
+  });
+
+  describe('T3a: Auto Delete', () => {
+    it(
+      'a failed teardown keeps the worktree untouched and asks for attention at the teardown',
+      async () => {
+        const row = await createWorktree('removal/auto-failed');
+        failing.add('teardown');
+
+        expect(await autoDelete(row, 'error')).toMatchObject({
+          status: 'attention',
+          recovery: {
+            intent: 'delete',
+            stoppingPoint: { phase: 'teardown-script' },
+            subject: { workspaceId: PROJECT_ID, worktreeId: row.uuid },
+          },
+        });
+        expect(effects).toEqual(['cancel setup', 'run teardown']);
+        await expectUntouched(row);
+      },
+      TEST_TIMEOUT_MS,
+    );
+
+    it(
+      'a target refused before the archive runs no teardown',
+      async () => {
+        const row = await createWorktree('removal/auto-refused');
+
+        await expect(
+          withSplitClaim(row, () => autoDelete(row, 'error')),
+        ).rejects.toThrow('reserved by an active project split');
+        expect(effects).toEqual([]);
+        await expectUntouched(row);
+      },
+      TEST_TIMEOUT_MS,
+    );
+  });
+
+  describe('T3b: project deletion archives each worktree with its teardown', () => {
+    beforeEach(() => {
+      // This host has no browser task registry, and its worktrees have no browser tasks.
+      spies.push(
+        jest
+          .spyOn(browserLifecycle, 'prepareWorkspaceBrowserRetirement')
+          .mockResolvedValue([]),
+      );
+    });
+
+    it(
+      'a failed teardown refuses the deletion step-free: nothing removed, no recovery owed, and a retry succeeds',
+      async () => {
+        const row = await createWorktree('removal/project-failed');
+        failing.add('teardown');
+
+        expect(
+          await rejectionOf(
+            invoke(IPC_CHANNELS.projectDelete, { projectId: PROJECT_ID }),
+          ),
+        ).toContain('Project deletion teardown failed: teardown exploded');
+        expect(effects).toEqual(['cancel setup', 'run teardown']);
+        await expectUntouched(row);
+
+        failing.clear();
+        effects.length = 0;
+        await invoke(IPC_CHANNELS.projectDelete, { projectId: PROJECT_ID });
+        expect(effects).toEqual([
+          'cancel setup',
+          'run teardown',
+          'drain live state',
+        ]);
+        expect(await exists(checkoutOf(row))).toBe(false);
+      },
+      TEST_TIMEOUT_MS,
+    );
+
+    it(
+      'a failing member teardown still runs the others, then refuses before the root teardown and removes nothing',
+      async () => {
+        const MEMBERS = 'members';
+        await mkdir(path.join(root, 'api'));
+        await mkdir(path.join(root, 'web'));
+        const api = createRepository(path.join(root, 'api'));
+        const web = createRepository(path.join(root, 'web'));
+        const teardown = { teardown: 'echo down' };
+        await writeJson(getWorkspaceIndexFilePath(), {
+          version: 1,
+          workspaces: [
+            {
+              id: MEMBERS,
+              name: 'Members',
+              type: 'multi-repo',
+              color: 'blue',
+              collapsed: false,
+              order: 0,
+            },
+          ],
+        });
+        await writeJson(getWorkspaceConfigPath(MEMBERS), {
+          version: 1,
+          type: 'multi-repo',
+          repos: [
+            { id: 'api', name: 'api', repoPath: api, scripts: teardown },
+            { id: 'web', name: 'web', repoPath: web, scripts: teardown },
+          ],
+          scripts: {
+            'before-teardown': 'echo before',
+            'after-teardown': 'echo after',
+          },
+        });
+        const created = recordOf(
+          await invoke(IPC_CHANNELS.workspaceCreateWorktree, {
+            workspaceId: MEMBERS,
+            branchName: 'topic',
+          }),
+        );
+        await settleDetachedWork();
+        const worktreeId = String(created.id);
+        const memberRows = async (): Promise<string[]> =>
+          (await readWorkspaceWorktrees(MEMBERS)).map((entry) => entry.uuid);
+        expect(await memberRows()).toEqual([worktreeId]);
+        effects.length = 0;
+        failing.add('teardown api');
+
+        expect(
+          await rejectionOf(
+            invoke(IPC_CHANNELS.workspaceDelete, { workspaceId: MEMBERS }),
+          ),
+        ).toContain('Project deletion teardown failed: teardown api exploded');
+        expect(effects.slice(0, 2)).toEqual([
+          'cancel setup',
+          'run before-teardown',
+        ]);
+        expect(effects.slice(2).sort()).toEqual([
+          'run teardown api',
+          'run teardown web',
+        ]);
+        expect(await exists(getWorktreeDir(MEMBERS, worktreeId))).toBe(true);
+        expect(await memberRows()).toEqual([worktreeId]);
+      },
+      TEST_TIMEOUT_MS,
+    );
+  });
+
+  describe('archive and delete from the app or the wire run no teardown (D-4(a))', () => {
+    it(
+      "the app's archive and core.worktree.delete each drain live state, then remove the checkout and keep an archive",
+      async () => {
+        const archived = await createWorktree('removal/app-archive');
+        const deleted = await createWorktree('removal/wire-delete');
+
+        await invoke(IPC_CHANNELS.worktreeArchive, {
+          projectId: PROJECT_ID,
+          worktreeId: archived.uuid,
+          expectedCreatedAt: archived.createdAt,
+          lockAfterArchive: true,
+        });
+        const archiveEffects = [...effects];
+        effects.length = 0;
+        await deleteOnTheWire(deleted);
+        const deleteEffects = [...effects];
+
+        expect({ archive: archiveEffects, delete: deleteEffects }).toEqual({
+          archive: ['drain live state'],
+          delete: ['drain live state'],
+        });
+        expect(await exists(checkoutOf(archived))).toBe(false);
+        expect(await exists(checkoutOf(deleted))).toBe(false);
+        expect((await archivedIds()).sort()).toEqual(
+          [archived.uuid, deleted.uuid].sort(),
+        );
+      },
+      TEST_TIMEOUT_MS,
+    );
+  });
+
+  describe('a deferred browser retirement after the archive commits', () => {
+    it(
+      'that times out keeps the archive journal cleanup required and adds no warning',
+      async () => {
+        const row = await createWorktree('removal/deferred-browser');
+        spies.push(
+          jest
+            .spyOn(browserLifecycle, 'prepareTaskBrowserRetirement')
+            .mockRejectedValue(new Error('profile metadata unavailable')),
+          jest
+            .spyOn(browserLifecycle, 'retireRemovedBrowserTask')
+            .mockRejectedValue(new BrowserRetirementTimeoutError()),
+        );
+
+        const response = await invoke(IPC_CHANNELS.worktreeArchive, {
+          projectId: PROJECT_ID,
+          worktreeId: row.uuid,
+          expectedCreatedAt: row.createdAt,
+          lockAfterArchive: true,
+        });
+
+        expect(response).toMatchObject({ success: true });
+        // The timeout adds no warning, and none of this host's own warnings
+        // marks cleanup, so only the retirement's report can mark it.
+        const warnings =
+          (response as { warnings?: readonly string[] }).warnings ?? [];
+        expect(warnings).not.toContain(
+          'Browser data for this worktree will be cleared the next time the app starts.',
+        );
+        expect(warnings.filter(warningRequiresDestructiveCleanup)).toEqual([]);
+        expect(await archivedIds()).toEqual([row.uuid]);
+        expect(await journalOf(row)).toMatchObject({
+          state: 'completed',
+          cleanupRequired: true,
+        });
       },
       TEST_TIMEOUT_MS,
     );
@@ -1157,5 +1631,35 @@ describe('archive confirmed for a branch (CAN-9079)', () => {
       },
       TEST_TIMEOUT_MS,
     );
+  });
+});
+
+describe('item store purge: refuses an unsafe worktree id and removes nothing (CAN-7909)', () => {
+  let dataDir: string;
+  let originalDataDir: string | undefined;
+
+  beforeEach(async () => {
+    originalDataDir = process.env.CANOPY_DATA_DIR;
+    dataDir = await mkdtemp(path.join(os.tmpdir(), 'item-store-'));
+    process.env.CANOPY_DATA_DIR = dataDir;
+  });
+
+  afterEach(async () => {
+    if (originalDataDir === undefined) delete process.env.CANOPY_DATA_DIR;
+    else process.env.CANOPY_DATA_DIR = originalDataDir;
+    await rm(dataDir, { recursive: true, force: true });
+  });
+
+  it('refuses an unsafe worktree id and removes nothing', async () => {
+    const data = path.join(getWorkspaceDir('item-store-ws'), 'worktree-data');
+    await writeJson(path.join(data, 'keep.json'), {});
+    await expect(
+      getWorktreeItemStore().purge({
+        scope: 'worktree',
+        workspaceId: 'item-store-ws',
+        worktreeId: '..',
+      }),
+    ).rejects.toThrow();
+    expect(existsSync(path.join(data, 'keep.json'))).toBe(true);
   });
 });

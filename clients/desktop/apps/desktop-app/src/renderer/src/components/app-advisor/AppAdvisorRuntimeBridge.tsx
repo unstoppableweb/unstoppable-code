@@ -15,6 +15,11 @@ import {
 import { isBotProjectId } from '@canopy/protocol/chat-targets';
 import { isReplayableAppAdvisorResponse } from '@canopy/desktop-shared/lib/app-advisor-replay';
 import { dispatchAppAction } from '@/lib/app-actions/dispatcher';
+import {
+  captureWorkflowOwnerSelection,
+  mountedWorkflowAssistantBinding,
+} from '@/components/pipeline/pipelineAssistantScope';
+import { useNavigationStore } from '@/stores/navigationStore';
 import { useAppAdvisorStore } from '@/stores/appAdvisorStore';
 import { useCurrentUiStateStore } from '@/stores/currentUiStateStore';
 import { showFilesInRenderer } from '@/lib/show-files';
@@ -206,14 +211,31 @@ function RuntimeBridge({
           'get_current_ui_state must be handled by the main window.',
         );
       }
-      // Page visibility can change without changing a composer's model slice.
+      const { activePage, workflowEdit: target } =
+        useNavigationStore.getState();
+      const selection = captureWorkflowOwnerSelection();
+      const inEditor =
+        activePage === 'workflows-library' && target?.kind === 'pipeline';
+      const binding = inEditor ? mountedWorkflowAssistantBinding(target) : null;
       // Re-read mounted controls before handing their transient ids to an agent.
       useCurrentUiStateStore.getState().recomputeEnvelope();
-      const envelope = useCurrentUiStateStore.getState().getEnvelope();
       return {
         requestId: request.requestId,
         ok: true,
-        uiState: envelope,
+        uiState: useCurrentUiStateStore.getState().getEnvelope(),
+        ...(binding
+          ? {
+              result: {
+                pipelineAssistantContext: {
+                  locator: binding.locator,
+                  routeKey: binding.routeKey,
+                  ownerKey: selection.ownerKey,
+                  selectionRevision: selection.revision,
+                  displayedScopeId: binding.scopeId,
+                },
+              },
+            }
+          : {}),
       };
     }
     if (request.kind === 'dispatch_action') {
@@ -291,6 +313,12 @@ function RuntimeBridge({
           : {}),
         ...(request.originChatTabId
           ? { originChatTabId: request.originChatTabId }
+          : {}),
+        ...(request.expectedWorkflowAssistantRoute
+          ? {
+              expectedWorkflowAssistantRoute:
+                request.expectedWorkflowAssistantRoute,
+            }
           : {}),
         ...(request.hostSend ? { hostSend: request.hostSend } : {}),
         ...(request.originChatTabId && request.originWorktreeId

@@ -1,4 +1,5 @@
 import { useEffect, useRef, type JSX } from 'react';
+import { hasPendingWorkflowFieldEdits } from '@canopy/ui-app/workflows';
 import type { InterfaceToolName } from '@canopy/protocol/canopy-core';
 import {
   getRendererToolRequestScopeKey,
@@ -13,6 +14,7 @@ import type {
 } from '@canopy/execution-engine/types/pipeline';
 import { contributeInterfaceTools } from '@/client/interface-tools-client';
 import { retitleChatAutomationEntry } from '@canopy/desktop-shared/lib/chat-automation-conversion';
+import { WORKFLOW_RECONCILIATION_REQUIRED_MESSAGE } from '@/hooks/usePipelineEditor';
 import { sharedDetailToPipelineInfo } from '@/lib/pipelineDocument';
 import {
   retitleRawYaml,
@@ -30,6 +32,15 @@ import {
 import { useNavigationStore } from '@/stores/navigationStore';
 import { useWorkspaceContextStore } from '@/stores/workspaceContextStore';
 import { serializeWorkspaceContext } from '@canopy/protocol/workspace-context';
+import {
+  captureWorkflowOwnerSelection,
+  resolvePipelineAssistantScope,
+  usePipelineAssistantScopeStore,
+} from './pipelineAssistantScope';
+import {
+  recordPromotedWorkflowDraft,
+  rememberWorkflowDraftReconciliation,
+} from '@/lib/workflows/edit-target';
 
 const READONLY_MESSAGE =
   'This pipeline is read-only — duplicate it to make changes before editing.';
@@ -64,29 +75,32 @@ const PIPELINE_EDITOR_INTERFACE_TOOLS: readonly InterfaceToolName[] = [
   'ui.pipeline_editor.to_list',
 ];
 
-/** A draft handed to main for saving, kept until main reports what it saved. */
-interface RememberedSnapshot {
+interface SnapshotRoute {
+  target: PipelineEditorControllerTarget;
+  ownerKey: string;
+  accountEpoch: number;
+  scopeId: string | undefined;
+}
+
+/** An active save hold can still apply its snapshot to the originating editor. */
+interface HeldSnapshot extends SnapshotRoute {
+  kind: 'held';
   /** The editor that handed over the draft; only it may adopt the save. */
   controller: PipelineEditorControllerAdapter;
-  target: PipelineEditorControllerTarget;
+  owner: ReturnType<typeof captureWorkflowOwnerSelection>;
   /** The loaded row the draft saves over, absent for a new draft. */
   loaded?: { id: string; source: PipelineInfo['source'] };
   pipeline: Pipeline;
   rawYamlText?: string;
-  /**
-   * The draft as the editor showed it when `pipeline` adds an Orchestrator
-   * entry's new title (CAN-5782): adoption shows `pipeline` instead, while
-   * the editor still shows this draft.
-   */
-  retitledFrom?: {
-    draft: Pipeline;
-    /** The names the draft's entry title followed the rename from. */
-    previousNames: readonly string[];
-    rawYamlText?: string;
-  };
+  draftRevision: number;
+  rawRevision: number;
+  /** Names from which the saved Orchestrator entry was retitled. */
+  retitledFrom?: readonly string[];
   /** Frees the editor's save guard, held until main reports the save. */
   release: () => void;
 }
+
+type RememberedSnapshot = HeldSnapshot | (SnapshotRoute & { kind: 'expired' });
 
 function toValidationIssues(
   pipeline: Pipeline,
@@ -211,12 +225,7 @@ export function PipelineEditorRuntimeBridge(): JSX.Element {
         if (!opened) {
           return { requestId, ok: false, error: KEPT_EDITING_MESSAGE };
         }
-        pendingEditorTargetRef.current = {
-          pipelineId: request.locator.pipelineId ?? null,
-          cwd: request.locator.cwd,
-          pipelineFilePath: request.locator.pipelineFilePath,
-          sharedRemoteId: request.locator.sharedRemoteId,
-        };
+        pendingEditorTargetRef.current = opened;
         return { requestId, ok: true };
       }
 
@@ -368,6 +377,7 @@ export function PipelineEditorRuntimeBridge(): JSX.Element {
     ) =>
       | PipelineEditorRendererToolResponse
       | Promise<PipelineEditorRendererToolResponse>,
+    options?: { registerDraft: true },
   ): Promise<PipelineEditorRendererToolResponse> {
     const ready = await waitForReadyEditorController(requestId);
     if (!ready.ok) {
@@ -378,11 +388,65 @@ export function PipelineEditorRuntimeBridge(): JSX.Element {
     if (isOtherOwner(origin.originOwner)) {
       return { requestId, ok: false, error: OTHER_OWNER_MESSAGE };
     }
+    const controller = ready.editorController;
+    const target = controller.getTarget();
+    const draftKey = options?.registerDraft ? target.draftKey : undefined;
+    const canRegisterDraft =
+      draftKey !== undefined &&
+      window.api?.pipelineEditor?.resolveWorkflowChatScope !== undefined;
+    const originScopeId = origin.originScopeId;
+    const boundScopeId = controller.getWorkflowScopeId?.();
     if (
-      origin.originScopeId !== undefined &&
-      ready.editorController.getWorkflowScopeId?.() !== origin.originScopeId
+      originScopeId !== undefined &&
+      boundScopeId !== originScopeId &&
+      (!canRegisterDraft || boundScopeId !== undefined)
     ) {
       return { requestId, ok: false, error: OTHER_WORKFLOW_EDITOR_MESSAGE };
+    }
+    if (canRegisterDraft) {
+      const selection = captureWorkflowOwnerSelection();
+      const scopeId = await resolvePipelineAssistantScope(
+        { kind: 'draft', draftKey },
+        selection.ownerKey,
+      );
+      const sameEditor = (): boolean =>
+        usePipelineEditorBridgeStore.getState().editorController ===
+          controller && targetsMatch(controller.getTarget(), target);
+      if (
+        selection.isCurrent() &&
+        sameEditor() &&
+        controller.getWorkflowScopeId?.() === undefined &&
+        (originScopeId === undefined || originScopeId === scopeId)
+      ) {
+        usePipelineAssistantScopeStore.getState().requestRetry();
+        if (originScopeId !== undefined) {
+          await waitForBridgeCondition(() => {
+            const currentScope = controller.getWorkflowScopeId?.();
+            return !selection.isCurrent() ||
+              !sameEditor() ||
+              currentScope !== undefined
+              ? true
+              : null;
+          }, EDITOR_CONTROLLER_TIMEOUT_MS);
+        }
+      }
+      if (!selection.isCurrent()) {
+        return { requestId, ok: false, error: OTHER_OWNER_MESSAGE };
+      }
+      const current = getReadyEditorController(
+        requestId,
+        usePipelineEditorBridgeStore.getState().editorController,
+      );
+      if (!current.ok) return current.response;
+      if (
+        current.editorController !== controller ||
+        !targetsMatch(controller.getTarget(), target) ||
+        (originScopeId !== undefined &&
+          (originScopeId !== scopeId ||
+            controller.getWorkflowScopeId?.() !== originScopeId))
+      ) {
+        return { requestId, ok: false, error: OTHER_WORKFLOW_EDITOR_MESSAGE };
+      }
     }
     return handleReady(ready.editorController);
   }
@@ -394,32 +458,46 @@ export function PipelineEditorRuntimeBridge(): JSX.Element {
   function forgetSnapshot(id: string): RememberedSnapshot | undefined {
     const remembered = snapshotsRef.current.get(id);
     snapshotsRef.current.delete(id);
-    remembered?.release();
+    if (remembered?.kind === 'held') remembered.release();
     return remembered;
   }
 
   /**
-   * Holds the editor's save guard and keeps the draft main will save, so no
-   * other save overlaps it. Null when a save is already running.
+   * Keeps the draft and its acquired save hold until main settles the save.
    */
   function rememberSnapshot(
     editorController: PipelineEditorControllerAdapter,
     pipeline: Pipeline,
+    releaseHold: () => void,
     rawYamlText?: string,
-    retitledFrom?: RememberedSnapshot['retitledFrom'],
-  ): PipelineEditorSaveSnapshot | null {
+    retitledFrom?: HeldSnapshot['retitledFrom'],
+  ): PipelineEditorSaveSnapshot {
     const editor = editorController.getEditor();
-    const releaseHold = editor.holdSave();
-    if (!releaseHold) return null;
     const id = crypto.randomUUID();
     const target = editorController.getTarget();
     const info = editor.pipelineInfo;
-    const timer = setTimeout(() => forgetSnapshot(id), SAVE_HOLD_TIMEOUT_MS);
-    snapshotsRef.current.set(id, {
-      controller: editorController,
+    const owner = captureWorkflowOwnerSelection();
+    const route: SnapshotRoute = {
       target,
+      ownerKey: owner.ownerKey,
+      accountEpoch: useWorkspaceContextStore.getState().accountEpoch,
+      scopeId: editorController.getWorkflowScopeId?.(),
+    };
+    const timer = setTimeout(() => {
+      // A late result can still record the promotion or conflict. It no
+      // longer owns the editor and cannot apply the captured document.
+      snapshotsRef.current.set(id, { ...route, kind: 'expired' });
+      releaseHold();
+    }, SAVE_HOLD_TIMEOUT_MS);
+    snapshotsRef.current.set(id, {
+      ...route,
+      kind: 'held',
+      controller: editorController,
+      owner,
       ...(info ? { loaded: { id: info.id, source: info.source } } : {}),
       pipeline,
+      draftRevision: editor.getDraftRevision(),
+      rawRevision: editorController.getRawYamlEditRevision(),
       ...(rawYamlText === undefined ? {} : { rawYamlText }),
       ...(retitledFrom === undefined ? {} : { retitledFrom }),
       release: (): void => {
@@ -438,6 +516,7 @@ export function PipelineEditorRuntimeBridge(): JSX.Element {
         ...(info?.id ? { persistedId: info.id } : {}),
         ...(info?.source ? { source: info.source } : {}),
         ...(info?.revision === undefined ? {} : { revision: info.revision }),
+        ...(target.draftKey ? { draftKey: target.draftKey } : {}),
         ...(target.sharedRemoteId
           ? { sharedRemoteId: target.sharedRemoteId }
           : {}),
@@ -476,37 +555,44 @@ export function PipelineEditorRuntimeBridge(): JSX.Element {
       (editorController.isRawMode()
         ? editorController.getRawYamlText()
         : undefined);
-    const snapshot = retitled
-      ? rememberSnapshot(editorController, pipeline, undefined, {
-          draft,
-          previousNames: editor.retitleFromNames(),
-          ...(shownYamlText === undefined
-            ? {}
-            : { rawYamlText: shownYamlText }),
-        })
-      : rememberSnapshot(editorController, pipeline, draftYamlText);
-    if (!snapshot)
+    const releaseHold = editor.holdSave();
+    if (!releaseHold)
       return {
         ...state,
         ok: false,
-        error: editor.error ?? SAVE_BUSY_MESSAGE,
+        error: editor.lastSaveError() ?? editor.error ?? SAVE_BUSY_MESSAGE,
         readonly: false,
       };
-    return {
-      ...state,
-      ...(retitled
-        ? {
-            pipelineYaml: serializePipelineToYaml(pipeline),
-            validation: toValidationIssues(pipeline),
-          }
-        : {}),
-      ok: true,
-      readonly: false,
-      snapshot,
-    };
+    let snapshot: PipelineEditorSaveSnapshot | undefined;
+    try {
+      snapshot = rememberSnapshot(
+        editorController,
+        pipeline,
+        releaseHold,
+        shownYamlText,
+        retitled ? editor.retitleFromNames() : undefined,
+      );
+      const response = {
+        ...state,
+        ...(retitled
+          ? {
+              pipelineYaml: serializePipelineToYaml(pipeline),
+              validation: toValidationIssues(pipeline),
+            }
+          : {}),
+        ok: true,
+        readonly: false,
+        snapshot,
+      };
+      return response;
+    } catch (error) {
+      if (snapshot === undefined) releaseHold();
+      else forgetSnapshot(snapshot.id);
+      throw error;
+    }
   }
 
-  /** Applies the agent's YAML to the editor. Main saves it (CAN-5822). */
+  /** Validates the agent's YAML and stages it for main to save (CAN-5822). */
   async function handleApplyYaml(
     requestId: string,
     yamlText: string,
@@ -525,6 +611,15 @@ export function PipelineEditorRuntimeBridge(): JSX.Element {
             readonly: true,
           };
         }
+        if (editor.hasReconciliationRequired()) {
+          return {
+            requestId,
+            ok: false,
+            error: WORKFLOW_RECONCILIATION_REQUIRED_MESSAGE,
+            isDirty: editor.isDirty,
+            readonly: false,
+          };
+        }
 
         const result = tryParseAndValidateYaml(yamlText);
         if (!result.success) {
@@ -537,17 +632,6 @@ export function PipelineEditorRuntimeBridge(): JSX.Element {
           };
         }
 
-        editor.replaceEntirePipeline(result.pipeline);
-        // Keep the visible raw textarea in sync so a later view-switch does not
-        // clobber the agent's change with a stale competing edit.
-        if (readyEditorController.isRawMode()) {
-          readyEditorController.setRawYamlText(yamlText);
-          readyEditorController.clearRawYamlError();
-          readyEditorController.resetRawYamlBaseline(yamlText);
-        }
-
-        // The parsed pipeline, not the editor's: React has not re-rendered
-        // the replacement yet.
         return toSave(
           {
             requestId,
@@ -560,10 +644,11 @@ export function PipelineEditorRuntimeBridge(): JSX.Element {
           readyEditorController.isRawMode() ? yamlText : undefined,
         );
       },
+      { registerDraft: true },
     );
   }
 
-  /** Hands main the draft to save, applying a dirty raw buffer first. */
+  /** Hands main a snapshot of the draft, including any valid raw buffer. */
   async function handlePrepareSave(
     requestId: string,
     origin: RequestOrigin,
@@ -581,6 +666,15 @@ export function PipelineEditorRuntimeBridge(): JSX.Element {
             readonly: true,
           };
         }
+        if (editor.hasReconciliationRequired()) {
+          return {
+            requestId,
+            ok: false,
+            error: WORKFLOW_RECONCILIATION_REQUIRED_MESSAGE,
+            isDirty: editor.isDirty,
+            readonly: false,
+          };
+        }
         if (editor.saving) {
           return {
             requestId,
@@ -591,24 +685,16 @@ export function PipelineEditorRuntimeBridge(): JSX.Element {
           };
         }
 
-        // Raw mode with unsaved buffer edits: validate and apply the buffer
-        // first (mirrors the editor session's save).
+        // Raw mode validates the proposed buffer without applying it before
+        // main accepts the save.
         if (
           readyEditorController.isRawMode() &&
           readyEditorController.isRawYamlDirty()
         ) {
           const rawText = readyEditorController.getRawYamlText();
-          if (!readyEditorController.applyRawYaml()) {
-            return {
-              requestId,
-              ok: false,
-              error:
-                readyEditorController.getRawYamlError() ??
-                'Failed to apply raw pipeline YAML.',
-            };
-          }
           const result = tryParseAndValidateYaml(rawText);
           if (!result.success) {
+            readyEditorController.applyRawYaml();
             return { requestId, ok: false, error: result.error };
           }
           return toSave(
@@ -639,6 +725,7 @@ export function PipelineEditorRuntimeBridge(): JSX.Element {
           pipeline,
         );
       },
+      { registerDraft: true },
     );
   }
 
@@ -655,87 +742,114 @@ export function PipelineEditorRuntimeBridge(): JSX.Element {
     const { requestId, saved } = request;
     // Main reports every save it ran, so the save guard is freed either way.
     const remembered = forgetSnapshot(request.snapshotId);
-    const editorController =
-      usePipelineEditorBridgeStore.getState().editorController;
-    // A save reported after another owner, or another workflow's editor,
-    // came into view is not adopted there: its guard is freed above.
     if (
-      isOtherOwner(request.originOwner) ||
+      !remembered ||
+      remembered.accountEpoch !==
+        useWorkspaceContextStore.getState().accountEpoch ||
+      (request.originOwner !== undefined &&
+        request.originOwner !== remembered.ownerKey) ||
       (request.originScopeId !== undefined &&
-        editorController?.getWorkflowScopeId?.() !== request.originScopeId)
+        request.originScopeId !== remembered.scopeId)
     ) {
       return { requestId, ok: true };
     }
-    // Only the editor that handed over the draft, still showing the same
-    // pipeline from the same source, adopts what core saved for it.
+    const editorController =
+      usePipelineEditorBridgeStore.getState().editorController;
     const shown = editorController?.getEditor().pipelineInfo;
     if (
-      !saved ||
-      !remembered ||
+      remembered.kind === 'expired' ||
+      !remembered.owner.isCurrent() ||
       editorController !== remembered.controller ||
+      (request.originScopeId !== undefined &&
+        editorController.getWorkflowScopeId?.() !== request.originScopeId) ||
       !targetsMatch(editorController.getTarget(), remembered.target) ||
       shown?.id !== remembered.loaded?.id ||
       shown?.source !== remembered.loaded?.source
     ) {
+      // A different editor cannot adopt the save, but a later visit can
+      // recover the conflict or load the promoted definition.
+      const { draftKey, pipelineId, sharedRemoteId } = remembered.target;
+      const pending = request.reconciliationRequired;
+      const { ownerKey } = remembered;
+      if (pending?.draftKey !== undefined) {
+        rememberWorkflowDraftReconciliation(
+          pending.draftKey,
+          ownerKey,
+          pending,
+        );
+      } else if (
+        draftKey !== undefined &&
+        pipelineId === null &&
+        sharedRemoteId === undefined
+      ) {
+        if (pending !== undefined) {
+          rememberWorkflowDraftReconciliation(draftKey, ownerKey, pending);
+        } else if (saved?.kind === 'stored' && saved.info.source === 'user') {
+          recordPromotedWorkflowDraft(
+            draftKey,
+            { kind: 'pipeline', pipelineId: saved.info.id, source: 'user' },
+            ownerKey,
+          );
+        }
+      }
+      return { requestId, ok: true };
+    }
+    if (request.reconciliationRequired !== undefined) {
+      editorController
+        .getEditor()
+        .latchReconciliation(request.reconciliationRequired);
+      return { requestId, ok: true };
+    }
+    if (!saved) {
       return { requestId, ok: true };
     }
     const info =
       saved.kind === 'stored'
         ? saved.info
         : sharedDetailToPipelineInfo(saved.detail);
-    // A retitled save shows its new title in the editor: all of the saved
-    // draft while the editor still holds it, else only the entry title, so
-    // edits made since stay unsaved but can't write the old title back.
     const { retitledFrom } = remembered;
     const editor = editorController.getEditor();
-    let deferRetitleFrom: readonly string[] | null = null;
-    let retitledDraft: Pipeline | undefined;
-    const current = editor.pipeline;
-    if (retitledFrom !== undefined && current !== null) {
-      const unchanged =
-        JSON.stringify(current) === JSON.stringify(retitledFrom.draft);
-      const next = unchanged
-        ? remembered.pipeline
-        : // The title the save stored, even if the draft was renamed since.
-          retitleChatAutomationEntry(
-            current,
-            retitledFrom.previousNames,
-            info.name,
-          );
-      if (next !== current) retitledDraft = next;
-      // The raw text as it was handed over, or as Raw view first showed the
-      // draft when it opened during the save, becomes the retitled text.
-      // Text typed since keeps every edit, with only the title line moved.
-      const rawText = editorController.getRawYamlText();
+    const unchanged =
+      editor.getDraftRevision() === remembered.draftRevision &&
+      editorController.getRawYamlEditRevision() === remembered.rawRevision &&
+      !hasPendingWorkflowFieldEdits();
+    let shownDraft = unchanged ? remembered.pipeline : undefined;
+    let deferRetitle = false;
+    const rawAdopted = unchanged && editorController.isRawMode();
+    if (rawAdopted) {
+      const text =
+        retitledFrom === undefined && remembered.rawYamlText !== undefined
+          ? remembered.rawYamlText
+          : serializePipelineToYaml(remembered.pipeline);
+      editorController.setRawYamlText(text);
+      editorController.resetRawYamlBaseline(text);
+      editorController.clearRawYamlError();
+    } else if (!unchanged && retitledFrom !== undefined) {
+      if (editor.pipeline !== null) {
+        shownDraft = retitleChatAutomationEntry(
+          editor.pipeline,
+          retitledFrom,
+          info.name,
+        );
+      }
       if (editorController.isRawMode()) {
-        if (
-          rawText === retitledFrom.rawYamlText ||
-          rawText === serializePipelineToYaml(current)
-        ) {
-          const text = serializePipelineToYaml(next);
-          editorController.setRawYamlText(text);
-          if (unchanged) editorController.resetRawYamlBaseline(text);
-        } else {
-          const typed = retitleRawYaml(
-            rawText,
-            retitledFrom.previousNames,
-            info.name,
-          );
-          // Text that can't be retitled now is retitled by its next save.
-          if (typed === null) deferRetitleFrom = retitledFrom.previousNames;
-          else editorController.setRawYamlText(typed);
-        }
+        const typed = retitleRawYaml(
+          editorController.getRawYamlText(),
+          retitledFrom,
+          info.name,
+        );
+        if (typed === null) deferRetitle = true;
+        else editorController.setRawYamlText(typed);
       }
     }
-    editorController.adoptSaved(remembered.pipeline, info, retitledDraft);
-    if (deferRetitleFrom !== null) editor.deferRetitleFrom(deferRetitleFrom);
-    if (
-      remembered.rawYamlText !== undefined &&
-      editorController.isRawMode() &&
-      editorController.getRawYamlText() === remembered.rawYamlText
-    ) {
-      editorController.resetRawYamlBaseline(remembered.rawYamlText);
-    }
+    editorController.adoptSaved(
+      remembered.pipeline,
+      info,
+      shownDraft,
+      rawAdopted,
+    );
+    if (deferRetitle && retitledFrom !== undefined)
+      editor.deferRetitleFrom(retitledFrom);
     return { requestId, ok: true };
   }
 

@@ -324,7 +324,13 @@ export function MarkdownTableBlock({
   );
 }
 
-export { MarkdownImage, MarkdownImageUnavailable } from './MarkdownImage';
+export {
+  MarkdownImage,
+  MarkdownImageSourcePolicyProvider,
+  MarkdownImageUnavailable,
+  isRemoteContentImageSource,
+  type MarkdownImageSourcePolicy,
+} from './MarkdownImage';
 
 export { TRANSCRIPT_PROSE_CLASS } from './transcript-prose';
 

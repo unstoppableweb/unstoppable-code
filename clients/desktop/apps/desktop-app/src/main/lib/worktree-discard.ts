@@ -3,6 +3,12 @@ import {
   directoryStatIdentity,
 } from '@canopy/core-runtime/node/w5/recorded-directory-identity';
 import { hostOperatingSystem } from '@canopy/core-platform/host-platform';
+import { discardWorktreeInCore } from '@canopy/core-runtime/node/w5/worktree-removal';
+import {
+  REMOVAL_ORDER,
+  missingRowSourceScope,
+  recordedGitCleanup,
+} from '@canopy/core-runtime/node/w5/worktree-discard-journal';
 import {
   captureAutoDeleteAttention,
   resolveAutoDeleteAttention,
@@ -36,7 +42,6 @@ import type {
   WorktreeArchiveTypedRefusal,
   WorktreeDiscardCause,
   WorktreeDiscardDescription,
-  WorktreeDiscardGitCleanup,
   WorktreeDiscardRefusal,
   WorktreeDiscardResult,
   WorktreeDiscardRetry,
@@ -54,13 +59,11 @@ import { archivedContainerIdOfWorktree } from './archived-container-of-worktree'
 import { W5CommitRefusedError } from '@canopy/desktop-shared/node/w5-commit-log/errors';
 import { isSavedReferenceOfWorktreeRow } from '@canopy/desktop-shared/lib/worktree-saved-references';
 import { runArchiveIoRequest } from '../archive/archive-io-runner';
-import { assertWorktreeDiscardAdmitted } from './worktree-discard-admission';
 import {
   areOwnedPathsUnreplaced,
   canFinishArchiveCleanup,
   canResumeInterruptedArchive,
   isInterruptedArchiveGitCapture,
-  destructiveStep,
   hasUnfinishedWorkspaceDeletion,
   isDestructiveRecoveryOwnerless,
   isResumableChildArchiveFailure,
@@ -70,11 +73,8 @@ import {
   readDestructiveRecovery,
   readDirectoryStatIdentity,
   readWorkspaceDestructiveRecoveries,
-  retireSupersededDestructiveRecord,
   statIdentityOf,
   matchesDiscardDirectoryIdentity,
-  supersededDiscardOperationId,
-  withWorktreeDiscardLifecycle,
   type DestructiveRecoveryRecord,
 } from './w5-destructive-recovery';
 import { destructiveFailureRecord } from './destructive-failure-context';
@@ -83,7 +83,6 @@ import {
   deleteArchivedContainerSnapshotRef,
   inspectArchivedContainerSnapshotRef,
   readArchivedGitStagedDescriptor,
-  verifyArchivedGitQuarantineSnapshots,
   type ArchivedGitStagedDescriptor,
 } from './archived-container-git';
 import {
@@ -91,12 +90,7 @@ import {
   readArchivedContainerRecoveryJournal,
   readConfiguredWorktreeSourceCandidates,
 } from './archived-container-recovery';
-import { notifyLedgerOfArchivedContainerDeletion } from './archived-container-ledger';
-import {
-  readArchivedContainerManifestIncludingExpired,
-  withArchivedContainerOperationLock,
-  withArchivedWorkspaceOperationLock,
-} from './archived-containers';
+import { readArchivedContainerManifestIncludingExpired } from './archived-containers';
 import { getGitCommonDir } from './git';
 import {
   getArchivedContainerDir,
@@ -116,37 +110,24 @@ import {
 } from './workspace-persistence';
 import { WorktreeArchiveRefusedError } from './worktree-archive-refusal';
 import {
-  GIT_CLEANUP_OUTCOMES,
   gitCleanupFactsBefore,
   gitCleanupOutcomeOf,
   gitCleanupRuns,
-  gitCleanupWarning,
   gitResidueOf,
   predictedGitCleanupFacts,
-  publicGitCleanupStatus,
   type GitCleanupFacts,
   type GitCleanupOutcome,
   type GitRefEvidence,
   type GitSourceObservation,
 } from './worktree-discard-git-residue';
 import {
-  cleanupLiveWorktreeState,
-  purgeLiveWorktreeObservabilityData,
-} from './worktree-live-cleanup';
-import {
   hasWorktreeRegistration,
   removeAbsentWorktreeRegistrations,
 } from './worktree-registration-removal';
 import {
-  executeRetainedArchiveDiscard,
   inspectRetainedArchiveDiscard,
   type RetainedArchivePlan,
 } from './retained-archive-discard';
-import {
-  retryDeferredTemporaryWorkspaceDeletion,
-  runWithWorktreeArchiveDeletionLifecycle,
-  runWorktreeDiscardTail,
-} from './worktree-service';
 import {
   classifyWorktreeSource,
   isGitUsable,
@@ -347,7 +328,7 @@ function gitRefEvidenceOf(
     : { state: 'absent' };
 }
 
-interface DiscardPlan {
+export interface DiscardPlan {
   createdAt: string;
   row: WorktreeData | null;
   captured: CapturedWorktreeKeys;
@@ -365,18 +346,11 @@ interface DiscardPlan {
   containerId: string;
 }
 
-interface Inspection {
+export interface Inspection {
   description: WorktreeDiscardDescription;
   plan?: DiscardPlan;
   /** CAN-5338: a retained archive's discard, described only on opt-in. */
   retained?: RetainedArchivePlan;
-}
-
-class DiscardRefused extends Error {
-  constructor(readonly result: WorktreeDiscardResult & { status: 'refused' }) {
-    super('The worktree discard was refused.');
-    this.name = 'DiscardRefused';
-  }
 }
 
 function quarantinePathOf(canonicalPath: string): string {
@@ -414,7 +388,7 @@ function parseStatIdentity(
     : null;
 }
 
-async function lstatOrNull(path: string): Promise<Stats | null> {
+export async function lstatOrNull(path: string): Promise<Stats | null> {
   try {
     return await lstat(path);
   } catch (error) {
@@ -453,7 +427,7 @@ function confirmationOf(
     .digest('hex');
 }
 
-function finish(
+export function finish(
   description: Omit<WorktreeDiscardDescription, 'confirmation'>,
   plan?: DiscardPlan,
 ): Inspection {
@@ -635,7 +609,7 @@ function discardContainerIdOf(
 }
 
 /** The read-only description, also the discard's binding (CAN-5334 §2). */
-async function inspectWorktreeDiscard(
+export async function inspectWorktreeDiscard(
   workspaceId: string,
   worktreeId: string,
   options: WorktreeDiscardDescribeOptions = {},
@@ -1230,66 +1204,13 @@ export async function describeWorktreeDiscard(
   };
 }
 
-function refusedWith(
-  inspection: Inspection,
-  reason: WorktreeDiscardRefusal,
-  retry?: WorktreeDiscardRetry,
-): DiscardRefused {
-  const { confirmation: _confirmation, ...rest } = inspection.description;
-  void _confirmation;
-  return new DiscardRefused({
-    status: 'refused',
-    reason,
-    description: finish({
-      ...rest,
-      status: 'refused',
-      refusal: { reason, ...(retry ? { retry } : {}) },
-    }).description,
-  });
-}
-
-/** The split, live-delegate and background-work safeguards archive applies. */
-function admissionRefusal(inspection: Inspection): DiscardRefused | null {
-  const { workspaceId, worktreeId } = inspection.description;
-  try {
-    assertWorktreeDiscardAdmitted(workspaceId, worktreeId);
-    return null;
-  } catch {
-    return refusedWith(inspection, 'busy');
-  }
-}
-
-/** The refusal for a description that no longer matches the confirmation. */
-function bindingRefusal(
-  inspection: Inspection,
-  confirmation: string,
-): DiscardRefused | null {
-  const { description } = inspection;
-  if (
-    description.status !== 'discardable' ||
-    (!inspection.plan && !inspection.retained)
-  )
-    return new DiscardRefused({
-      status: 'refused',
-      reason: description.refusal?.reason ?? 'no-broken-removal',
-      description,
-    });
-  if (description.confirmation !== confirmation)
-    return new DiscardRefused({
-      status: 'refused',
-      reason: 'changed',
-      description,
-    });
-  return null;
-}
-
 /**
  * The worker moves the target to its aside before removing it, so a directory
  * that reoccupies the path during the walk is never reached (review r1
  * finding 1). A retry after a crash between the move and the removal finds the
  * target at its aside and finishes it there.
  */
-async function removeTarget(
+export async function removeTarget(
   workspaceId: string,
   worktreeId: string,
   createdAt: string,
@@ -1358,7 +1279,7 @@ interface GitCleanupResult {
  * name (`recordedRefsOf`); never branches, `prune` or `worktree remove
  * --force`. Each source's outcome comes from its facts alone.
  */
-async function cleanUpGitMetadata(
+export async function cleanUpGitMetadata(
   workspaceId: string,
   worktreeId: string,
   plan: DiscardPlan,
@@ -1429,314 +1350,11 @@ async function cleanUpGitMetadata(
   return results;
 }
 
-interface DiscardOutcome extends ArchiveWorktreeResponse {
-  removed: WorktreeDiscardTargetKind[];
-  gitCleanup: WorktreeDiscardGitCleanup[];
-}
-
-const TARGET_PHASE_PREFIX = 'discard:target:';
-/** One per repository, recorded inside `discard:git-cleanup` (phase strings only). */
-const GIT_RESULT_PHASE_PREFIX = 'discard:git-result:';
-/** The repository ids an attempt with the row used, as a JSON array; the last wins. */
-const SOURCE_SET_PHASE_PREFIX = 'discard:source-set:';
-
-function sourceSetPhaseOf(
-  sources: readonly PlannedSource[],
-): `discard:${string}` {
-  return `${SOURCE_SET_PHASE_PREFIX}${JSON.stringify(
-    sources.map((source) => source.repoId),
-  )}`;
-}
-
-function lastSourceSetPhase(
-  record: DestructiveRecoveryRecord | undefined,
-): string | undefined {
-  let last: string | undefined;
-  for (const step of record?.steps ?? [])
-    if (step.state === 'done' && step.phase.startsWith(SOURCE_SET_PHASE_PREFIX))
-      last = step.phase;
-  return last;
-}
-
-function recordedSourceSet(
-  record: DestructiveRecoveryRecord,
-): Set<string> | null {
-  const phase = lastSourceSetPhase(record);
-  if (phase === undefined) return null;
-  try {
-    const ids: unknown = JSON.parse(
-      phase.slice(SOURCE_SET_PHASE_PREFIX.length),
-    );
-    return Array.isArray(ids) &&
-      ids.every((id): id is string => typeof id === 'string')
-      ? new Set(ids)
-      : null;
-  } catch {
-    return null;
-  }
-}
-
 /**
- * The sources a resume without its row reports. A journal from before the
- * source set was recorded falls back to the repositories its Git cleanup
- * recorded, which the row removal always follows: never the configuration,
- * which a placeholder row reads as every repository (review r5 finding 1).
- */
-function missingRowSourceScope(
-  record: DestructiveRecoveryRecord,
-): ReadonlySet<string> {
-  return (
-    recordedSourceSet(record) ?? new Set(recordedGitCleanup(record).keys())
-  );
-}
-const REMOVAL_ORDER: readonly WorktreeDiscardTargetKind[] = [
-  'recreated-checkout-path',
-  'live-checkout',
-  'git-quarantine',
-  'files-only-recovery',
-];
-
-/**
- * What an interrupted discard already removed: each target an earlier
- * attempt started on that is now gone, so the plan no longer lists it.
- */
-function removedByEarlierAttempts(
-  resume: DestructiveRecoveryRecord,
-  remaining: readonly PlannedTarget[],
-): WorktreeDiscardTargetKind[] {
-  return REMOVAL_ORDER.filter(
-    (kind) =>
-      resume.steps.some(
-        (step) => step.phase === `${TARGET_PHASE_PREFIX}${kind}`,
-      ) && !remaining.some((target) => target.kind === kind),
-  );
-}
-
-/** The finished Git cleanup's outcomes by repository; a rerun's later entry wins. */
-function recordedGitCleanup(
-  resume: DestructiveRecoveryRecord,
-): Map<string, GitCleanupOutcome> {
-  const byRepo = new Map<string, GitCleanupOutcome>();
-  for (const step of resume.steps) {
-    if (
-      step.state !== 'done' ||
-      !step.phase.startsWith(GIT_RESULT_PHASE_PREFIX)
-    )
-      continue;
-    const rest = step.phase.slice(GIT_RESULT_PHASE_PREFIX.length);
-    const separator = rest.indexOf(':');
-    const outcome = GIT_CLEANUP_OUTCOMES.find(
-      (candidate) => candidate === rest.slice(0, separator),
-    );
-    if (separator < 0 || !outcome) continue;
-    byRepo.set(rest.slice(separator + 1), outcome);
-  }
-  return byRepo;
-}
-
-/**
- * A finished cleanup's results for a retry, in source order. As the
- * description counts it, a source it did not record did not finish.
- */
-function resumedGitCleanup(
-  resume: DestructiveRecoveryRecord,
-  sources: readonly PlannedSource[],
-): GitCleanupResult[] {
-  const recorded = recordedGitCleanup(resume);
-  return [
-    ...sources.map((source) => ({
-      repoId: source.repoId,
-      outcome: recorded.get(source.repoId) ?? ('failed' as const),
-    })),
-    ...Array.from(recorded)
-      .filter(([repoId]) => sources.every((source) => source.repoId !== repoId))
-      .map(([repoId, outcome]) => ({ repoId, outcome })),
-  ];
-}
-
-async function executeDiscard(
-  workspaceId: string,
-  worktreeId: string,
-  plan: DiscardPlan,
-  onLiveSessionsDestroyed: () => void,
-  onArchiveDeletionCommitted: () => void,
-): Promise<DiscardOutcome> {
-  // A retry reports the whole discard: earlier attempts' journaled effects too.
-  const removed = new Set<WorktreeDiscardTargetKind>(
-    plan.resume ? removedByEarlierAttempts(plan.resume, plan.targets) : [],
-  );
-  let gitCleanup: GitCleanupResult[] = [];
-  const readCreatedAt = async (): Promise<string | null> => {
-    const list = await readWorkspaceWorktreesDetailed(workspaceId, {
-      persistRemovalCleanup: false,
-    });
-    if (list.authority !== 'ok' && list.authority !== 'absent')
-      throw new W5CommitRefusedError(
-        'recovery-required',
-        list.unserved
-          ? `${list.unserved.message} The discard stopped.`
-          : 'The worktree list is unreadable; the discard stopped.',
-        { workspaceId, worktreeId, phase: 'discard-row' },
-      );
-    return (
-      list.worktrees.find((worktree) => worktree.uuid === worktreeId)
-        ?.createdAt ?? null
-    );
-  };
-  const removedInOrder = (): WorktreeDiscardTargetKind[] =>
-    REMOVAL_ORDER.filter((kind) => removed.has(kind));
-  const supersedes =
-    plan.supersede?.operationId ??
-    (plan.resume ? supersededDiscardOperationId(plan.resume) : undefined);
-  const stepDone = (phase: string): boolean =>
-    plan.resume?.steps.some(
-      (step) => step.phase === phase && step.state === 'done',
-    ) === true;
-  return withWorktreeDiscardLifecycle(
-    {
-      workspaceId,
-      worktreeId,
-      createdAt: plan.createdAt,
-      capturedKeys: {
-        storageKey: plan.captured.storageKey,
-        checkoutName: plan.captured.checkoutName,
-      },
-      ...(plan.supersede ? { supersede: plan.supersede } : {}),
-      ...(plan.resume ? { resume: plan.resume } : {}),
-      ownedPaths: [
-        ...plan.targets.map((target) => ({
-          path: target.path,
-          identity: target.identity,
-        })),
-        ...plan.protectedPaths,
-      ],
-      readCreatedAt,
-      projectOutcome: (outcome: DiscardOutcome) => ({
-        success: outcome.success,
-        warnings: outcome.warnings,
-        ...(outcome.removedTemporaryWorkspaceId
-          ? {
-              removedTemporaryWorkspaceId: outcome.removedTemporaryWorkspaceId,
-              removedTemporaryWorkspaceName:
-                outcome.removedTemporaryWorkspaceName,
-            }
-          : {}),
-        // Zod strips this from every archive outcome parse (§1.1).
-        discard: { removed: outcome.removed, gitCleanup: outcome.gitCleanup },
-      }),
-    },
-    async () => {
-      const sourceSet = sourceSetPhaseOf(plan.sources);
-      if (plan.row && lastSourceSetPhase(plan.resume) !== sourceSet)
-        await destructiveStep(sourceSet, () => Promise.resolve());
-      const response = await runWorktreeDiscardTail(
-        {
-          workspaceId,
-          worktreeId,
-          createdAt: plan.createdAt,
-          persistedWorktree: plan.row,
-          turnDiffRepoPaths: plan.sources
-            .filter((source) => source.state === 'available')
-            .map((source) => source.path),
-          liveServices: {
-            cleanupLiveState: cleanupLiveWorktreeState,
-            purgeObservabilityData: purgeLiveWorktreeObservabilityData,
-          },
-          onLiveSessionsDestroyed,
-          onArchiveDeletionCommitted,
-          removeTargets: async () => {
-            for (const kind of REMOVAL_ORDER.filter(
-              (candidate) => candidate !== 'files-only-recovery',
-            ))
-              for (const target of plan.targets.filter(
-                (candidate) => candidate.kind === kind,
-              )) {
-                await destructiveStep(`${TARGET_PHASE_PREFIX}${kind}`, () =>
-                  removeTarget(workspaceId, worktreeId, plan.createdAt, target),
-                );
-                removed.add(kind);
-              }
-            if (plan.resume && stepDone('discard:git-cleanup'))
-              gitCleanup = resumedGitCleanup(plan.resume, plan.sources);
-            else
-              gitCleanup = await destructiveStep(
-                'discard:git-cleanup',
-                async () => {
-                  const results = await cleanUpGitMetadata(
-                    workspaceId,
-                    worktreeId,
-                    plan,
-                  );
-                  // Journaled before the step is done, so a retry reports them.
-                  for (const result of results)
-                    await destructiveStep(
-                      `${GIT_RESULT_PHASE_PREFIX}${result.outcome}:${result.repoId}`,
-                      () => Promise.resolve(),
-                      { error: result.error },
-                    );
-                  return results;
-                },
-              );
-            for (const target of plan.targets.filter(
-              (candidate) => candidate.kind === 'files-only-recovery',
-            )) {
-              await destructiveStep(
-                'discard:target:files-only-recovery',
-                async () => {
-                  // A manifest committed since describe makes it a retained archive.
-                  if (
-                    await lstatOrNull(
-                      getArchivedContainerManifestPath(
-                        workspaceId,
-                        plan.containerId,
-                      ),
-                    )
-                  )
-                    throw new Error(
-                      'A retained archive appeared; its files were preserved.',
-                    );
-                  await removeTarget(
-                    workspaceId,
-                    worktreeId,
-                    plan.createdAt,
-                    target,
-                  );
-                },
-              );
-              removed.add(target.kind);
-            }
-            if (supersedes && !stepDone('discard:retire-superseded'))
-              await destructiveStep('discard:retire-superseded', () =>
-                retireSupersededDestructiveRecord(
-                  workspaceId,
-                  worktreeId,
-                  supersedes,
-                ),
-              );
-            return gitCleanup.flatMap(
-              (result) =>
-                gitCleanupWarning(result.outcome, result.repoId) ?? [],
-            );
-          },
-        },
-        plan.captured,
-      );
-      return {
-        ...response,
-        removed: removedInOrder(),
-        gitCleanup: gitCleanup.map((result) => ({
-          repoId: result.repoId,
-          status: publicGitCleanupStatus(result.outcome),
-        })),
-      };
-    },
-  );
-}
-
-/**
- * The user-only discard (CAN-5334). Resolves with a typed refusal instead of
- * throwing one; an unexpected failure still rejects. `source` records which
- * user interface asked.
+ * The user-only discard (CAN-5334), orchestrated by core-runtime (CAN-4098
+ * L6b-1). Resolves with a typed refusal instead of throwing one; an
+ * unexpected failure still rejects. `source` records which user interface
+ * asked.
  */
 export async function discardWorktree(request: {
   workspaceId: string;
@@ -1749,133 +1367,13 @@ export async function discardWorktree(request: {
   const { workspaceId, worktreeId, confirmation } = request;
   validateId(workspaceId, 'workspaceId');
   validateId(worktreeId, 'worktreeId');
-  const options: WorktreeDiscardDescribeOptions =
-    request.retainedArchives === true ? { retainedArchives: true } : {};
-  const attentionGenerations = await captureAutoDeleteAttention(
+  const { electronDiscardPorts } = await import('./worktree-removal-host');
+  return discardWorktreeInCore(electronDiscardPorts(), {
     workspaceId,
-  ).catch((error: unknown) => {
-    logMainProcessWarn('Could not read Auto Delete attention', error);
-    return [];
+    worktreeId,
+    confirmation,
+    ...(request.retainedArchives === true ? { retainedArchives: true } : {}),
   });
-  // Refuse before the envelope when nothing could match; a refusal inside it
-  // is reported as an archive failure, so only a race reaches one there.
-  const first = await inspectWorktreeDiscard(workspaceId, worktreeId, options);
-  if (first.retained) {
-    const unbound = bindingRefusal(first, confirmation);
-    if (unbound) return unbound.result;
-    const result = await discardRetainedArchive(
-      workspaceId,
-      worktreeId,
-      confirmation,
-    );
-    if (result.status === 'discarded')
-      await resolveAutoDeleteAttention(
-        workspaceId,
-        worktreeId,
-        first.description.createdAt,
-        false,
-        attentionGenerations,
-      ).catch((error: unknown) =>
-        logMainProcessWarn('Could not resolve Auto Delete attention', error),
-      );
-    return result;
-  }
-  const early = bindingRefusal(first, confirmation) ?? admissionRefusal(first);
-  if (early) return early.result;
-  try {
-    const outcome = await runWithWorktreeArchiveDeletionLifecycle(
-      workspaceId,
-      worktreeId,
-      (onLiveSessionsDestroyed, onArchiveDeletionCommitted) =>
-        withArchivedWorkspaceOperationLock(workspaceId, async () => {
-          const fresh = await inspectWorktreeDiscard(workspaceId, worktreeId);
-          const refusal =
-            bindingRefusal(fresh, confirmation) ?? admissionRefusal(fresh);
-          if (refusal) throw refusal;
-          const plan = fresh.plan;
-          if (!plan) throw refusedWith(fresh, 'no-broken-removal');
-          if (fresh.description.verifyAtDiscard) {
-            // Verify before any journal write; repair is the redo's own step.
-            const verdict = await verifyArchivedGitQuarantineSnapshots(
-              workspaceId,
-              worktreeId,
-              plan.captured,
-            );
-            if (verdict === 'match')
-              throw refusedWith(fresh, 'retry-available', 'delete-project');
-            if (verdict === 'error')
-              throw refusedWith(fresh, 'source-unverified');
-          }
-          return executeDiscard(
-            workspaceId,
-            worktreeId,
-            plan,
-            onLiveSessionsDestroyed,
-            onArchiveDeletionCommitted,
-          );
-        }),
-    );
-    await resolveAutoDeleteAttention(
-      workspaceId,
-      worktreeId,
-      first.description.createdAt,
-      false,
-      attentionGenerations,
-    ).catch((error: unknown) =>
-      logMainProcessWarn('Could not resolve Auto Delete attention', error),
-    );
-    return {
-      status: 'discarded',
-      removed: outcome.removed,
-      gitCleanup: outcome.gitCleanup,
-      warnings: outcome.warnings,
-      ...(outcome.removedTemporaryWorkspaceId
-        ? { removedTemporaryWorkspaceId: outcome.removedTemporaryWorkspaceId }
-        : {}),
-    };
-  } catch (error) {
-    if (error instanceof DiscardRefused) return error.result;
-    throw error;
-  }
-}
-
-/**
- * CAN-5338: the retained archive's discard. No row, so no deletion envelope:
- * the container operation lock (inside the workspace archive lock, the
- * order the ordinary deletion takes) serializes it with restore, retention
- * and the ordinary deletion. It re-describes and binds under that lock.
- */
-async function discardRetainedArchive(
-  workspaceId: string,
-  worktreeId: string,
-  confirmation: string,
-): Promise<WorktreeDiscardResult> {
-  let committed: RetainedArchivePlan | undefined;
-  try {
-    const outcome = await withArchivedContainerOperationLock(
-      workspaceId,
-      worktreeId,
-      async () => {
-        const fresh = await inspectWorktreeDiscard(workspaceId, worktreeId, {
-          retainedArchives: true,
-        });
-        const refusal = bindingRefusal(fresh, confirmation);
-        if (refusal) throw refusal;
-        if (!fresh.retained) throw refusedWith(fresh, 'no-broken-removal');
-        const result = await executeRetainedArchiveDiscard(fresh.retained);
-        committed = fresh.retained;
-        return result;
-      },
-    );
-    if (committed) notifyLedgerOfArchivedContainerDeletion(committed.manifest);
-    await retryDeferredTemporaryWorkspaceDeletion(workspaceId).catch(
-      () => null,
-    );
-    return { status: 'discarded', ...outcome };
-  } catch (error) {
-    if (error instanceof DiscardRefused) return error.result;
-    throw error;
-  }
 }
 
 /** A refusal of an archive or delete that the discard description travels with. */

@@ -161,7 +161,8 @@ export function runNewTabShortcut(
     activePanelKind: getActivePanelKind(panelKey),
   });
   // A window that shows another computer cannot open a Browser tab, and a
-  // task on another computer has no terminal or Browser here yet (CAN-7769):
+  // task on another computer has no Browser here yet (CAN-7769), nor a new
+  // terminal unless its computer is connected and serves one (CAN-7779):
   // the chord falls back to the surface's primary tab type, as elsewhere.
   const surface =
     (resolved === 'browser' &&

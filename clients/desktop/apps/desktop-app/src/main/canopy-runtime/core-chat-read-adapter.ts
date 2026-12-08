@@ -23,6 +23,7 @@ import {
 import type {
   ChatStateCommandPort,
   ChatStateLoadError,
+  ChatTranscriptBlocksPage,
   ChatTranscriptSearchResult,
   ChatToolOutputResponse,
 } from '@canopy/desktop-shared/types';
@@ -81,6 +82,8 @@ export interface CoreChatReadCapture {
   search(result: ChatTranscriptSearchResult): void;
   toolOutput(result: ChatToolOutputResponse): void;
   toolOutputPending(read: Promise<ChatToolOutputResponse>): void;
+  /** A blocks page as stored, before its host paths are removed. */
+  blocks?(result: ChatTranscriptBlocksPage): void;
 }
 
 type ChatReadHandlers = Pick<
@@ -779,6 +782,7 @@ export function createCoreChatReadAdapter(
           return await fitBoundedBlockPage(request, read, context.signal);
         }
         const result = await read(request, context.signal);
+        capture?.blocks?.(result);
         return CoreChatTranscriptBlocksPageResultSchema.parse({
           ...result,
           blocks: portableBlocks(result.blocks),

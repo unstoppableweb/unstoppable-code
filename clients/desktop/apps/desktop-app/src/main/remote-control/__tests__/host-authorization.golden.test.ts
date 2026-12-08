@@ -38,6 +38,7 @@ import {
 import { scrubHostPaths } from '../host/browser-host-paths';
 import type { RemoteControlTelemetryEvent } from '@canopy/desktop-instrumentation/pairing';
 import { sign } from 'node:crypto';
+import log from 'electron-log/main.js';
 import {
   chmod,
   mkdir,
@@ -178,6 +179,27 @@ import { createPairedComputersApi } from '../../../preload/api/paired-computers-
 import type { PreloadIpcRenderer } from '../../../preload/ipc-router';
 import type { HostBridge } from '../host/bridge-window';
 import { pairingProofFor } from '../host/controller-profile';
+import { mcpRemoteSignInTarget } from '../host/mcp-sign-in-target';
+import { RemoteHostConnection } from '../client/host-connection';
+import { cancelMcpOAuthFlow, startMcpOAuthFlow } from '../../mcp/oauth-client';
+import {
+  clearMcpOAuthToken,
+  getMcpOAuthAuthStatusForDefinition,
+  getMcpOAuthToken,
+  saveMcpOAuthToken,
+} from '../../mcp/oauth-token-store';
+import { preservesLegacyErrorText } from '../../ipc/legacy-error-text-contracts';
+import { RemoteMcpSignIns } from '../client/mcp-sign-in';
+import { getMcpOAuthCoordinator } from '../../mcp/oauth-coordinator';
+import { createServer as createNetServer } from 'node:net';
+import { MCP_SERVER_CHANNELS } from '@canopy/desktop-shared/constants/mcp-server-channels';
+import {
+  MCP_REMOTE_SIGN_IN_FAILED,
+  MCP_REMOTE_SIGN_IN_NOT_WAITING,
+  completeRemoteMcpSignIn,
+  registerRemoteMcpSignIn,
+  signInPageCarriesCredentials,
+} from '../../mcp/remote-sign-in';
 import { setVoiceCallServed } from '../../voice-call/gate';
 import type { WebContents } from 'electron';
 import { ownerFor } from '../../ipc/voice-call';
@@ -228,6 +250,28 @@ import {
   type RelayTransport,
   type SecureSession,
 } from '../transport/session-manager';
+import type { ApprovalRevalidation } from '@canopy/core-runtime/node/agent/approvals';
+import type {
+  ApprovalRequestEvent,
+  ApprovalRuleTarget,
+  McpQuestion,
+  McpQuestionAnswer,
+} from '@canopy/desktop-shared/types';
+import type * as ApprovalBrokerModule from '../../approvals/approval-broker';
+import type * as PendingApprovalsModule from '../../approvals/pending-approvals';
+import type * as PromptBridgeModule from '../../approvals/prompt-bridge';
+import type * as ChatWaitsModule from '../../chat-waits/desktop-chat-waits';
+import type * as RemoteAnswersModule from '../../chat-questions/remote-answers';
+import type * as QuestionRespondModule from '../../chat-questions/respond';
+import type * as ApprovalIpcModule from '../../ipc/approvals';
+import type * as IpcRejectionModule from '../../ipc/app-error-rejection';
+import type * as ChatStateIpcModule from '../../ipc/chat-state';
+import type * as PendingRequestsModule from '../../mcp/pending-requests';
+import type * as ChatStateFixtureModule from '../../__tests__/helpers/chat-state-service-fixture';
+import { RemoteHostSession } from '../host/host-session';
+import { createRemoteCoreAccess } from '../host/remote-core-access';
+import { InMemoryRelayHub } from './in-memory-relay';
+import { createTestDevice, openControlSession } from './session-pair';
 
 jest.setTimeout(20_000);
 
@@ -835,6 +879,7 @@ async function createHost(hub: Hub, options: HostOptions = {}): Promise<Host> {
     deviceName: (): string => 'Host',
     platform: 'darwin',
     version: options.version ?? VERSION,
+    completeMcpSignIn: completeRemoteMcpSignIn,
     secretRequests: {
       submit: (request, from): ReturnType<typeof settleSecret> =>
         settleSecret(request.requestId, request, from),
@@ -1303,6 +1348,7 @@ describe('controller profiles', () => {
       pairRevoke: true,
       bots: true,
       botsArchive: true,
+      mcpSignIn: true,
       // An import's origin chat and already-tracked mode (CAN-9225).
       planImportInstruction: true,
     });
@@ -1836,6 +1882,193 @@ describe('one-window desktop controllers (CAN-7758)', () => {
     );
     return { host, desktop, rpc, answer };
   }
+
+  const revocableSha = 'c'.repeat(64);
+  const revocableTarget = {
+    projectId: 'shop',
+    worktreeId: 'release',
+    chatId: 'chat-1',
+    messageId: 'message-1',
+    toolUseId: 'tool-1',
+  };
+  // A delegated agent's transcript reads (CAN-9185), each by its own ids.
+  const delegateRead = {
+    projectId: 'shop',
+    worktreeId: 'release',
+    chatId: 'chat-1',
+    delegationId: 'del-1',
+    runGeneration: 1,
+  };
+  const delegatePageRead = {
+    projectId: 'shop',
+    worktreeId: 'release',
+    chatId: 'chat-1',
+    target: {
+      kind: 'delegation',
+      chatId: 'chat-1',
+      delegationId: 'del-1',
+      runGeneration: 1,
+    },
+  };
+  it.each([
+    {
+      what: "a visual's bytes (CAN-9383)",
+      channel: IPC_CHANNELS.chatReadVisual,
+      read: {
+        ...revocableTarget,
+        reference: {
+          version: 1,
+          visualId: 'vis_0f8a3c1e-5b2d-4e6f-9a7b-1c2d3e4f5a6b',
+          artifactId: `sha256-v1-${revocableSha}`,
+          byteLength: 4,
+          sha256: revocableSha,
+          mediaType: 'text/html',
+          title: 'Latency by region',
+          maxHeight: 480,
+        },
+        offset: 0,
+        limit: 4,
+      },
+      reply: {
+        data: 'PGgxPg==',
+        offset: 0,
+        length: 4,
+        byteLength: 4,
+        sha256: revocableSha,
+      },
+    },
+    {
+      what: "a tool result's full output page (CAN-9497)",
+      channel: IPC_CHANNELS.chatReadToolOutput,
+      read: {
+        ...revocableTarget,
+        requestId: 'request-1',
+        reference: {
+          version: 1,
+          artifactId: `sha256-v1-${revocableSha}`,
+          byteLength: 100_000,
+          sha256: revocableSha,
+          encoding: 'utf-8',
+          mediaType: 'text/plain',
+        },
+        offset: 0,
+        limit: 4096,
+      },
+      reply: { text: 'page', byteLength: 100_000, nextOffset: 4 },
+    },
+    {
+      what: "a chat's saved image (CAN-9186)",
+      channel: IPC_CHANNELS.chatReadImageBlock,
+      read: {
+        projectId: revocableTarget.projectId,
+        worktreeId: revocableTarget.worktreeId,
+        chatId: revocableTarget.chatId,
+        messageId: revocableTarget.messageId,
+        blockOrdinal: 0,
+      },
+      reply: { dataUrl: 'data:image/png;base64,iVBORw0KGgo=' },
+    },
+    {
+      what: "a delegated agent's child page (CAN-9185)",
+      channel: IPC_CHANNELS.chatReadDelegationPage,
+      read: delegatePageRead,
+      reply: {
+        ok: true,
+        value: { messages: [], totalMessages: 0, transcriptRevision: 1 },
+      },
+    },
+    {
+      what: "a delegated agent's field body (CAN-9185)",
+      channel: IPC_CHANNELS.chatReadDelegationContent,
+      read: {
+        ...delegatePageRead,
+        messageId: 'message-1',
+        blockOrdinal: 0,
+        field: 'output',
+        offset: 0,
+        limit: 4096,
+      },
+      reply: { ok: true, value: { text: 'page', offset: 0, byteLength: 4 } },
+    },
+    {
+      what: "a delegated agent's block page (CAN-9185)",
+      channel: IPC_CHANNELS.chatReadDelegationBlocks,
+      read: { ...delegatePageRead, messageId: 'message-1', limit: 8 },
+      reply: { ok: true, value: { messageId: 'message-1', entries: [] } },
+    },
+    {
+      what: "a delegated agent's transcript snapshot (CAN-9185)",
+      channel: IPC_CHANNELS.managedDelegationTranscript,
+      read: delegateRead,
+      reply: { ok: true, items: [] },
+    },
+    {
+      what: "a delegated agent's transcript page (CAN-9185)",
+      channel: IPC_CHANNELS.managedDelegationTranscriptPage,
+      read: { ...delegateRead, limit: 100 },
+      reply: { ok: true, items: [], hasMore: false },
+    },
+  ])(
+    'hands a paired window none of $what once its pairing starts to be removed, however small the reply',
+    async ({ channel: readChannel, read, reply }) => {
+      const hub = new Hub();
+      const desktop = addController(hub, 'desktop');
+      const held: Array<() => void> = [];
+      const host = await createHost(hub, {
+        settings: { pairedControllers: [pinned(desktop)] },
+        invokeResultFor: (channel) =>
+          channel === readChannel
+            ? new Promise((resolve) => held.push(() => resolve(reply)))
+            : 'ok',
+      });
+      const { session, rpc } = await control(host, desktop);
+      await hello(rpc, { version: VERSION, controller: oneWindow });
+      // One read while paired gets its bytes.
+      const first = rpc.request(REMOTE_METHODS.invoke, {
+        channel: readChannel,
+        args: [read],
+      });
+      await until(() => held.length === 1);
+      held[0]?.();
+      await expect(first).resolves.toEqual(reply);
+      // One still being read when the pairing starts to be removed never
+      // hands its bytes over, though the reply is small and the session is
+      // still open.
+      const inFlight = rpc.request(REMOTE_METHODS.invoke, {
+        channel: readChannel,
+        args: [read],
+      });
+      const settled = inFlight.then(
+        (value: unknown) => ({ value }),
+        () => ({ refused: true }),
+      );
+      await until(() => held.length === 2);
+      const revocable = jest.spyOn(
+        SecureSessionClass.prototype,
+        'revokeRevocable',
+      );
+      // The removal's save waits, so the session is still open when the read
+      // answers: only the revocable reply keeps its bytes from the window.
+      let save = (): void => undefined;
+      host.store.gate = new Promise<void>((resolve) => {
+        save = resolve;
+      });
+      try {
+        // The window revokes its own pairing: its revoke is still answered,
+        // so its session stays open until the removal is saved.
+        const revoke = rpc.request(REMOTE_METHODS.pairRevoke, {});
+        await until(() => revocable.mock.calls.length > 0);
+        expect(session.isClosed).toBe(false);
+        held[1]?.();
+        await expect(settled).resolves.toEqual({ refused: true });
+        save();
+        await expect(revoke).resolves.toEqual({ revoked: true });
+      } finally {
+        host.store.gate = null;
+        revocable.mockRestore();
+      }
+    },
+  );
 
   it('keeps main reading every daemon terminal only for a classic desktop session, the one that gets terminal:output (CAN-9033)', async () => {
     // A classic desktop session forwards terminal:output; this computer's
@@ -3896,6 +4129,14 @@ describe('one-window desktop controllers (CAN-7758)', () => {
       ...ONE_WINDOW_CAPABILITY_CHANNELS.workflowAgentTranscripts,
       // And, where announced, a delegated agent's transcript (CAN-9185).
       ...ONE_WINDOW_CAPABILITY_CHANNELS.delegationReads,
+      // And its child pages, the bounded reads web Remote Control makes.
+      ...ONE_WINDOW_CAPABILITY_CHANNELS.delegationPages,
+      // And a paired tool result's full output (CAN-9186).
+      ...ONE_WINDOW_CAPABILITY_CHANNELS.toolOutput,
+      // And a paired tool result's visual (CAN-9383).
+      ...ONE_WINDOW_CAPABILITY_CHANNELS.chatVisuals,
+      // And a chat's saved image (CAN-9186).
+      ...ONE_WINDOW_CAPABILITY_CHANNELS.images,
       // A paired task's Summary Refresh, a write (CAN-8903).
       ...ONE_WINDOW_CAPABILITY_CHANNELS.summaryRefresh,
     ];
@@ -7866,6 +8107,1656 @@ describe('browser controller channels', () => {
       branchTargets,
       branchTargets,
     ]);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// MCP sign-in from a paired computer (CAN-7788)
+// ---------------------------------------------------------------------------
+
+describe('MCP sign-in from a paired computer (CAN-7788)', () => {
+  const START = MCP_SERVER_CHANNELS.START_OAUTH_LOGIN;
+  const STATE = 'AbCdEfGhIjKlMnOpQrStUv';
+  const PAGE = {
+    serverId: 'linear',
+    authorizeUrl: `https://auth.example.com/authorize?redirect_uri=${encodeURIComponent('http://127.0.0.1:37645/oauth/callback')}&state=${STATE}`,
+    redirectUri: 'http://127.0.0.1:37645/oauth/callback',
+    state: STATE,
+  };
+  /** A start id no start of this controller's carries. */
+  const START_ID = 'StArTiDsTaRtIdStArTiD0';
+  /** The start id the controller sent with a start, as the host reads it. */
+  const startIdOf = (request: unknown): string =>
+    typeof request === 'object' &&
+    request !== null &&
+    'mcpSignInStartId' in request &&
+    typeof request.mcpSignInStartId === 'string'
+      ? request.mcpSignInStartId
+      : START_ID;
+
+  /** A desktop controller that answers the host's sign-in open and hears its end. */
+  async function signInWindow(
+    host: Host,
+    controller: Controller,
+  ): Promise<{
+    rpc: RpcPeer;
+    session: SecureSession;
+    opened: unknown[];
+    ended: unknown[];
+  }> {
+    const session = await controller.sessions.connect({
+      peerDeviceId: host.identity.deviceId,
+      purpose: 'control',
+      pinnedPeerPublicKey: host.identity.publicKey,
+    });
+    const opened: unknown[] = [];
+    const ended: unknown[] = [];
+    const rpc = new RpcPeer(session, {
+      onRequest: (method, params): Promise<unknown> => {
+        if (method !== REMOTE_METHODS.mcpSignInOpen)
+          return Promise.reject(new Error('Not served.'));
+        opened.push(params);
+        return Promise.resolve({ opened: true });
+      },
+      onEvent: (name, payload): void => {
+        if (name === REMOTE_EVENTS.mcpSignInEnded) ended.push(payload);
+      },
+    });
+    await hello(rpc);
+    return { rpc, session, opened, ended };
+  }
+
+  function callback(rpc: RpcPeer, state: string = STATE): Promise<unknown> {
+    return rpc.request(REMOTE_METHODS.mcpSignInCallback, {
+      state,
+      code: 'code-1',
+      error: null,
+      errorDescription: null,
+      iss: 'https://auth.example.com',
+    });
+  }
+
+  function hostSessionOf(host: Host, controller: Controller): object {
+    const session = host.service.hostSessionForController(controller.deviceId);
+    if (!session) throw new Error('No session.');
+    return session;
+  }
+
+  it('tunnels the start from a desktop window and announces the relay to full desktop sessions only', async () => {
+    expect(START).toBe('mcp-servers:start-oauth-login');
+    expect(getRemoteChannelDisposition(START)).toBe('tunnel');
+    expect(BROWSER_CONTROLLER_CHANNELS).not.toContain(START);
+    expect(MOBILE_CONTROLLER_CHANNELS).not.toContain(START);
+    expect(HOSTED_CONTROLLER_CHANNELS).not.toContain(START);
+    expect(ONE_WINDOW_CONTROLLER_CHANNELS).not.toContain(START);
+    const hub = new Hub();
+    const desktop = addController(hub, 'desktop');
+    const browser = addController(hub, 'browser');
+    const phone = addController(hub, 'mobile');
+    const host = await createHost(hub, {
+      settings: {
+        pairedControllers: [
+          pinned(desktop),
+          pinned(browser, 'browser'),
+          pinned(phone, 'mobile'),
+        ],
+      },
+    });
+    const fromBrowser = await control(host, browser);
+    const browserHello = await hello(fromBrowser.rpc, {
+      version: VERSION,
+      controller: { kind: 'browser', minVersion: REMOTE_PROTOCOL_VERSION },
+    });
+    expect(browserHello.features).not.toHaveProperty('mcpSignIn');
+    expect(
+      await invokeCodeWith(fromBrowser.rpc, START, [
+        { serverId: 'linear', configId: 'default' },
+      ]),
+    ).toBe('remote_channel_unavailable');
+    const fromPhone = await control(host, phone);
+    const phoneHello = await hello(fromPhone.rpc, {
+      version: VERSION,
+      controller: { kind: 'mobile', minVersion: REMOTE_PROTOCOL_VERSION },
+    });
+    expect(phoneHello.features).not.toHaveProperty('mcpSignIn');
+    expect(
+      await invokeCodeWith(fromPhone.rpc, START, [
+        { serverId: 'linear', configId: 'default' },
+      ]),
+    ).toBe('remote_channel_unavailable');
+    // Neither may send a callback either.
+    await expect(callback(fromBrowser.rpc)).rejects.toThrow(
+      'is not available to this controller',
+    );
+    expect(host.bridge.invokes).toEqual([]);
+    const fromDesktop = await control(host, desktop);
+    expect((await hello(fromDesktop.rpc)).features).toMatchObject({
+      mcpSignIn: true,
+    });
+    expect(
+      await invokeCodeWith(fromDesktop.rpc, START, [
+        { serverId: 'linear', configId: 'default' },
+      ]),
+    ).toBe('ok');
+    expect(host.bridge.invokes).toEqual([START]);
+  });
+
+  it('opens the page on the session that started it and takes the code from that session only, once', async () => {
+    const hub = new Hub();
+    const started = addController(hub, 'desktop');
+    const other = addController(hub, 'desktop');
+    const host = await createHost(hub, {
+      settings: { pairedControllers: [pinned(started), pinned(other)] },
+    });
+    const window = await signInWindow(host, started);
+    const target = mcpRemoteSignInTarget({
+      controllerDeviceId: started.deviceId,
+      session: host.service.hostSessionForController(started.deviceId),
+      startId: START_ID,
+    });
+    if (!target) throw new Error('No target.');
+    expect(target.session).toBe(hostSessionOf(host, started));
+    const completed: string[] = [];
+    let ended = 0;
+    registerRemoteMcpSignIn(STATE, target, {
+      complete: (url): Promise<{ success: boolean; message: string }> => {
+        completed.push(url.search);
+        return Promise.resolve({
+          success: true,
+          message: 'OAuth login completed.',
+        });
+      },
+      onEnded: (): void => {
+        ended += 1;
+      },
+    });
+    await target.open(PAGE);
+    // The page carries the id of the start it answers.
+    expect(window.opened).toEqual([{ ...PAGE, startId: START_ID }]);
+    const refused = { success: false, message: MCP_REMOTE_SIGN_IN_NOT_WAITING };
+    // Another paired computer, holding the state, is refused.
+    const fromOther = await signInWindow(host, other);
+    expect(await callback(fromOther.rpc)).toEqual(refused);
+    // So is another session of the same computer.
+    const secondSession = await signInWindow(host, started);
+    expect(await callback(secondSession.rpc)).toEqual(refused);
+    // And a state this computer is not waiting for.
+    expect(await callback(window.rpc, 'ZzZzZzZzZzZzZzZzZzZzZz')).toEqual(
+      refused,
+    );
+    expect(completed).toEqual([]);
+    expect(await callback(window.rpc)).toEqual({
+      success: true,
+      message: 'OAuth login completed.',
+    });
+    expect(completed).toHaveLength(1);
+    const params = new URLSearchParams(completed[0]);
+    expect(params.get('state')).toBe(STATE);
+    expect(params.get('code')).toBe('code-1');
+    expect(params.get('iss')).toBe('https://auth.example.com');
+    // A replayed callback finds nothing.
+    expect(await callback(window.rpc)).toEqual(refused);
+    expect(completed).toHaveLength(1);
+    // A malformed callback is refused before anything runs.
+    await expect(
+      window.rpc.request(REMOTE_METHODS.mcpSignInCallback, {
+        state: STATE,
+        code: null,
+        error: null,
+        errorDescription: null,
+        iss: null,
+      }),
+    ).rejects.toThrow();
+    target.end(STATE);
+    await until(() => window.ended.length === 1);
+    expect(window.ended).toEqual([{ state: STATE }]);
+    expect(ended).toBe(0);
+  });
+
+  it('ends an attempt when it expires or its session closes, and then refuses its code', async () => {
+    const hub = new Hub();
+    const desktop = addController(hub, 'desktop');
+    const host = await createHost(hub, {
+      settings: { pairedControllers: [pinned(desktop)] },
+    });
+    const window = await signInWindow(host, desktop);
+    const target = mcpRemoteSignInTarget({
+      controllerDeviceId: desktop.deviceId,
+      session: host.service.hostSessionForController(desktop.deviceId),
+      startId: START_ID,
+    });
+    if (!target) throw new Error('No target.');
+    const complete = (): Promise<{ success: boolean; message: string }> =>
+      Promise.resolve({ success: true, message: 'OAuth login completed.' });
+    let expired = 0;
+    registerRemoteMcpSignIn(
+      STATE,
+      target,
+      {
+        complete,
+        onEnded: (): void => {
+          expired += 1;
+        },
+      },
+      20,
+    );
+    await until(() => expired === 1);
+    expect(await callback(window.rpc)).toEqual({
+      success: false,
+      message: MCP_REMOTE_SIGN_IN_NOT_WAITING,
+    });
+    let closed = 0;
+    registerRemoteMcpSignIn(STATE, target, {
+      complete,
+      onEnded: (): void => {
+        closed += 1;
+      },
+    });
+    window.session.close('closed');
+    await until(() => closed === 1);
+    const reconnected = await signInWindow(host, desktop);
+    expect(await callback(reconnected.rpc)).toEqual({
+      success: false,
+      message: MCP_REMOTE_SIGN_IN_NOT_WAITING,
+    });
+    // A session that is gone gives no target, so a start fails.
+    expect(
+      mcpRemoteSignInTarget({
+        controllerDeviceId: desktop.deviceId,
+        session: null,
+        startId: START_ID,
+      }),
+    ).toBeNull();
+  });
+
+  it('aborts the exchange when the session closes while it is in flight, so no token is saved', async () => {
+    const hub = new Hub();
+    const desktop = addController(hub, 'desktop');
+    const host = await createHost(hub, {
+      settings: { pairedControllers: [pinned(desktop)] },
+    });
+    const window = await signInWindow(host, desktop);
+    const target = mcpRemoteSignInTarget({
+      controllerDeviceId: desktop.deviceId,
+      session: host.service.hostSessionForController(desktop.deviceId),
+      startId: START_ID,
+    });
+    if (!target) throw new Error('No target.');
+    // The exchange holds until released, then saves only while the sign-in
+    // is still current, as oauth-client's guarded save does.
+    let cancelled = false;
+    let saved = 0;
+    let exchanging = (): void => undefined;
+    const inFlight = new Promise<void>((resolve) => {
+      exchanging = resolve;
+    });
+    let release = (): void => undefined;
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    registerRemoteMcpSignIn(STATE, target, {
+      complete: async (): Promise<{ success: boolean; message: string }> => {
+        exchanging();
+        await held;
+        if (cancelled)
+          return { success: false, message: 'Login was canceled.' };
+        saved += 1;
+        return { success: true, message: 'OAuth login completed.' };
+      },
+      onEnded: (): void => {
+        cancelled = true;
+      },
+    });
+    const first = callback(window.rpc).catch((error: unknown) => error);
+    await inFlight;
+    // A second callback while the first is exchanging is refused.
+    const other = await signInWindow(host, desktop);
+    expect(await callback(other.rpc)).toEqual({
+      success: false,
+      message: MCP_REMOTE_SIGN_IN_NOT_WAITING,
+    });
+    window.session.close('closed');
+    await until(() => cancelled);
+    release();
+    await first;
+    expect(saved).toBe(0);
+  });
+
+  it('ties each open to its own start: overlapping plugin starts on one session both open when the second opens first, and a reused id is refused', async () => {
+    const hub = new Hub();
+    const desktop = addController(hub, 'desktop');
+    let hostRef: Host | null = null;
+    const openWith = (startId: string): Promise<unknown> => {
+      const target = mcpRemoteSignInTarget({
+        controllerDeviceId: desktop.deviceId,
+        session:
+          hostRef?.service.hostSessionForController(desktop.deviceId) ?? null,
+        startId,
+      });
+      if (!target) throw new Error('No target.');
+      return target.open({ ...PAGE, serverId: 'plugin-server' }).then(
+        () => 'opened',
+        (error: unknown) =>
+          error instanceof Error ? error.message : String(error),
+      );
+    };
+    const results: Record<string, unknown> = {};
+    let secondSettled = (): void => undefined;
+    const afterSecond = new Promise<void>((resolve) => {
+      secondSettled = resolve;
+    });
+    let starts = 0;
+    const host = await createHost(hub, {
+      settings: { pairedControllers: [pinned(desktop)] },
+      invokeResultFor: (channel) => {
+        if (channel !== START) return 'ok';
+        const startId = startIdOf(hostRef?.bridge.invokeArgs.at(-1)?.[0]);
+        starts += 1;
+        const first = starts === 1;
+        return (async (): Promise<unknown> => {
+          if (first) {
+            // The first start's page arrives after the second has finished.
+            await afterSecond;
+            results.first = await openWith(startId);
+            results.reused = await openWith(startId);
+          } else {
+            results.second = await openWith(startId);
+          }
+          return { status: 'started', flowId: STATE };
+        })();
+      },
+    });
+    hostRef = host;
+    const opened: unknown[] = [];
+    const connection = new RemoteHostConnection({
+      version: VERSION,
+      connect: (): Promise<SecureSession> =>
+        desktop.sessions.connect({
+          peerDeviceId: host.identity.deviceId,
+          purpose: 'control',
+          pinnedPeerPublicKey: host.identity.publicKey,
+        }),
+      onPush: (): void => undefined,
+      onDialogOpen: (): Promise<never> => Promise.reject(new Error('unused')),
+      onAppAdvisorWindow: (): Promise<never> =>
+        Promise.reject(new Error('unused')),
+      onStatusChange: (): void => undefined,
+      onReconnected: (): void => undefined,
+      onMcpSignInOpen: (params): Promise<void> => {
+        opened.push(params);
+        return Promise.resolve();
+      },
+      onMcpSignInEnded: (): void => undefined,
+      minRetryDelayMs: 1,
+      maxRetryDelayMs: 5,
+    });
+    cleanups.push((): void => connection.release());
+    expect(await connection.invoke(NOT_A_MOBILE_CHANNEL, [])).toBe('ok');
+    const plugin = {
+      plugin: { marketplaceId: 'm', pluginName: 'p', serverName: 's' },
+    };
+    const firstStart = connection.invoke(START, [plugin]);
+    await until(
+      () =>
+        host.bridge.invokes.filter((channel) => channel === START).length === 1,
+    );
+    await connection.invoke(START, [plugin]);
+    secondSettled();
+    await firstStart;
+    expect(results).toMatchObject({ first: 'opened', second: 'opened' });
+    expect(String(results.reused)).toMatch(/did not start that sign-in/);
+    expect(opened).toHaveLength(2);
+  });
+
+  it('reads a sign-in address as carrying credentials by key family, userinfo and fragment, never by an OAuth or vendor parameter', () => {
+    const resource = (query: string): string =>
+      `https://mcp.example.invalid/mcp${query}`;
+    const page = (extra: string, resourceUrl = resource('')): URL => {
+      const url = new URL(`https://auth.example.invalid/authorize${extra}`);
+      url.searchParams.set('client_id', 'client');
+      url.searchParams.set('state', 'AbCdEfGhIjKlMnOpQrStUv');
+      url.searchParams.set('resource', resourceUrl);
+      return url;
+    };
+    const refused: Array<[string, URL]> = [
+      ['secret', page('?client_secret=v')],
+      ['token', page('', resource('?refresh_token=v'))],
+      ['password', page('?Pass_Word=v')],
+      ['passwd', page('', resource('?db_passwd=v'))],
+      ['passwd', page('?passwd=v')],
+      ['pwd', page('?PWD=v')],
+      ['pwd', page('', resource('?pwd=v'))],
+      ['session_id', page('?session_id=v')],
+      ['session_id', page('', resource('?Session-Id=v'))],
+      ['sid', page('?sid=v')],
+      ['sid', page('', resource('?SID=v'))],
+      // From the repo's credential-name vocabulary (sync-safe pipeline
+      // summaries), not our own rules.
+      ['passphrase', page('?passphrase=v')],
+      ['passphrase', page('', resource('?db_PassPhrase=v'))],
+      ['passcode', page('', resource('?passcode=v'))],
+      ['otp', page('?otp=v')],
+      ['access_code', page('', resource('?access_code=v'))],
+      // A per-user secret in the path (/s/<key>/) or a long token-shaped segment.
+      ['secret path', page('', resource('/s/aB3dE5gH7jK9/mcp'))],
+      // Decoded once per segment; an escape left after that, or a malformed
+      // one, is refused.
+      [
+        'encoded secret path',
+        page('', resource('/api/mcp%2Fs%2FaB3dE5gH7jK9%2Fmcp')),
+      ],
+      [
+        'encoded long segment',
+        page('', resource(`/${'%61bcdef0123456789'.repeat(2)}/mcp`)),
+      ],
+      ['malformed escape', page('', resource('/%zz/mcp'))],
+      ['double encoded', page('', resource('/api%252Fmcp'))],
+      [
+        'long segment',
+        new URL(
+          `https://auth.example.invalid/${'0123456789abcdef'.repeat(2)}01234567/authorize`,
+        ),
+      ],
+      ['apikey', page('?X-Api-Key=v')],
+      ['credential', page('?credentials=v')],
+      ['privatekey', page('', resource('?private-key=v'))],
+      ['key', page('?KEY=v')],
+      ['sig', page('', resource('?sig=v'))],
+      ['signature', page('?Signature=v')],
+      ['auth', page('?auth=v')],
+      ['authorization', page('', resource('?Authorization=v'))],
+      ['key suffix', page('', resource('?subscription-key=v'))],
+      ['key suffix', page('?access_key=v')],
+      ['jwt', page('', resource('?JWT=v'))],
+      ['bearer', page('?bearer=v')],
+      // An Azure Functions key; code_challenge below still relays.
+      ['code', page('', resource('?code=v'))],
+      ['code', page('?code=v')],
+      // It carries an ID token: refused, fail closed.
+      ['id_token_hint', page('?id_token_hint=v')],
+      ['fragment', page('#v')],
+      ['resource fragment', page('', resource('#v'))],
+      ['userinfo', new URL('https://user:pass@auth.example.invalid/authorize')],
+      ['resource userinfo', page('', 'https://user@mcp.example.invalid/mcp')],
+    ];
+    for (const [name, url] of refused)
+      expect([name, signInPageCarriesCredentials(url)]).toEqual([name, true]);
+    // Standard OAuth parameters and vendor parameters (Slack user_scope,
+    // Google access_type, include_granted_scopes) still relay.
+    // `pwd` is an exact key, not a family: `pwdx` still relays.
+    const allowed = page('', resource('?workspace=docs&pwdx=v'));
+    for (const name of [
+      'code_challenge',
+      'code_challenge_method',
+      'redirect_uri',
+      'response_type',
+      'scope',
+      'prompt',
+      'login_hint',
+      'nonce',
+      'audience',
+      'user_scope',
+      'access_type',
+      'include_granted_scopes',
+      // OIDC's session_state is not a session id.
+      'session_state',
+    ])
+      allowed.searchParams.set(name, 'value');
+    expect(signInPageCarriesCredentials(allowed)).toBe(false);
+    // A workspace UUID, a short tenant slug and ordinary transport paths.
+    for (const path of [
+      '/workspaces/3f2b1c4d-5e6f-4a7b-8c9d-0e1f2a3b4c5d/mcp',
+      '/acme/mcp',
+      '/team%20one/mcp',
+      '/sse',
+      '/v1/mcp',
+    ])
+      expect([
+        path,
+        signInPageCarriesCredentials(page('', resource(path))),
+      ]).toEqual([path, false]);
+  });
+
+  it('catches an http redirect on port 80, which its URL leaves without a port, and checks that port', async () => {
+    const probed: number[] = [];
+    const signIns = new RemoteMcpSignIns({
+      openExternal: (): Promise<void> => Promise.resolve(),
+      forward: (): Promise<never> => Promise.reject(new Error('unused')),
+      proxyPort: (): Promise<number | null> => Promise.resolve(null),
+      portInUse: (port: number): Promise<boolean> => {
+        probed.push(port);
+        return Promise.resolve(true);
+      },
+    });
+    cleanups.push((): void => signIns.closeAll());
+    const redirectUri = 'http://127.0.0.1:80/oauth/callback';
+    const authorize = new URL('https://auth.example.com/authorize');
+    authorize.searchParams.set('redirect_uri', redirectUri);
+    authorize.searchParams.set('state', STATE);
+    await expect(
+      signIns.open({
+        serverId: 'linear',
+        authorizeUrl: authorize.toString(),
+        redirectUri,
+        state: STATE,
+        startId: START_ID,
+      }),
+    ).rejects.toThrow('Port 80 on this computer is in use');
+    expect(probed).toEqual([80]);
+  });
+
+  it('refuses to relay a sign-in whose address carries credentials, sending the controller nothing', async () => {
+    const hub = new Hub();
+    const desktop = addController(hub, 'desktop');
+    const message =
+      "This server's address includes credentials; sign in on that computer.";
+    const now = new Date(0).toISOString();
+    const config = {
+      id: 'default',
+      name: 'Default',
+      description: '',
+      enabled: true,
+      envVars: {},
+      extraArgs: [],
+      extraHeaders: {},
+      createdAt: now,
+      updatedAt: now,
+    };
+    const definitionWith = (
+      url: string,
+      authorizationUrl: string,
+      tokenUrl = 'https://auth.example.invalid/token',
+    ): Parameters<typeof startMcpOAuthFlow>[0]['definition'] => ({
+      id: 'linear',
+      name: 'Linear',
+      description: '',
+      type: 'http',
+      url,
+      oauth: {
+        clientId: 'client',
+        authorizationUrl,
+        tokenUrl,
+      },
+      createdAt: now,
+      updatedAt: now,
+    });
+    const credentialed = [
+      // A credential in the server address travels as the nested resource.
+      definitionWith(
+        'https://mcp.example.invalid/mcp?API_Key=s3cret',
+        'https://auth.example.invalid/authorize',
+      ),
+      definitionWith(
+        'https://mcp.example.invalid/mcp',
+        'https://auth.example.invalid/authorize?access_token=s3cret',
+      ),
+      definitionWith(
+        'https://mcp.example.invalid/mcp',
+        'https://user:pa55@auth.example.invalid/authorize',
+      ),
+      // Families, not just exact keys (review r3).
+      definitionWith(
+        'https://mcp.example.invalid/mcp',
+        'https://auth.example.invalid/authorize?client_secret=s3cret',
+      ),
+      definitionWith(
+        'https://mcp.example.invalid/mcp?refresh_token=s3cret',
+        'https://auth.example.invalid/authorize',
+      ),
+      definitionWith(
+        'https://mcp.example.invalid/mcp',
+        'https://auth.example.invalid/authorize?X-Api-Key=s3cret',
+      ),
+      definitionWith(
+        'https://mcp.example.invalid/mcp',
+        'https://auth.example.invalid/authorize#s3cret',
+      ),
+      // The token endpoint stays on this computer, but its failure would not.
+      definitionWith(
+        'https://mcp.example.invalid/mcp',
+        'https://auth.example.invalid/authorize',
+        'https://user:pa55@auth.example.invalid/token',
+      ),
+      definitionWith(
+        'https://mcp.example.invalid/mcp',
+        'https://auth.example.invalid/authorize',
+        'https://auth.example.invalid/token?client_secret=s3cret',
+      ),
+    ];
+    let current = credentialed[0];
+    let hostRef: Host | null = null;
+    const host = await createHost(hub, {
+      settings: { pairedControllers: [pinned(desktop)] },
+      invokeResultFor: (channel) => {
+        if (channel !== START) return 'ok';
+        const remote = mcpRemoteSignInTarget({
+          controllerDeviceId: desktop.deviceId,
+          session:
+            hostRef?.service.hostSessionForController(desktop.deviceId) ?? null,
+          startId: startIdOf(hostRef?.bridge.invokeArgs.at(-1)?.[0]),
+        });
+        if (!remote || !current) throw new Error('No target.');
+        // As the bridge window relays a handler's failure: its text.
+        return startMcpOAuthFlow({
+          definition: current,
+          config,
+          proxyPort: 37645,
+          remote,
+        }).catch((error: unknown) => {
+          throw new RpcPublicError(
+            error instanceof Error ? error.message : String(error),
+          );
+        });
+      },
+    });
+    hostRef = host;
+    // No network: discovery falls back to the configured endpoints.
+    const realFetch = global.fetch;
+    const requested: string[] = [];
+    global.fetch = (input: string | URL | Request): Promise<Response> => {
+      requested.push(input instanceof Request ? input.url : input.toString());
+      return Promise.reject(new TypeError('offline'));
+    };
+    cleanups.push((): void => {
+      global.fetch = realFetch;
+    });
+    const window = await signInWindow(host, desktop);
+    for (const definition of credentialed) {
+      current = definition;
+      await expect(
+        window.rpc.request(REMOTE_METHODS.invoke, {
+          channel: START,
+          args: [{ serverId: 'linear', configId: 'default' }],
+        }),
+      ).rejects.toThrow(message);
+    }
+    await settle(50);
+    expect(window.opened).toEqual([]);
+    expect(window.ended).toEqual([]);
+    expect(requested.filter((url) => url.includes('/authorize'))).toEqual([]);
+    // A normal address relays: client_id, state, code_challenge,
+    // redirect_uri and a resource without secrets are not credentials.
+    current = definitionWith(
+      'https://mcp.example.invalid/mcp?workspace=docs',
+      'https://auth.example.invalid/authorize?tenant=acme&prompt=consent&login_hint=dev%40example.invalid&nonce=n1',
+    );
+    await expect(
+      window.rpc.request(REMOTE_METHODS.invoke, {
+        channel: START,
+        args: [{ serverId: 'linear', configId: 'default' }],
+      }),
+    ).resolves.toMatchObject({ status: 'started' });
+    expect(window.opened).toHaveLength(1);
+    const relayed: unknown = Reflect.get(
+      Object(window.opened[0]),
+      'authorizeUrl',
+    );
+    const page = new URL(String(relayed));
+    for (const name of [
+      'client_id',
+      'state',
+      'code_challenge',
+      'redirect_uri',
+      'resource',
+      'prompt',
+      'login_hint',
+      'nonce',
+    ])
+      expect(page.searchParams.get(name)).toBeTruthy();
+  });
+
+  it("keeps a failed exchange's detail off the controller, in the reply and in the status its window reads, even when cancelled mid-exchange", async () => {
+    const now = new Date(0).toISOString();
+    const config = {
+      id: 'default',
+      name: 'Default',
+      description: '',
+      enabled: true,
+      envVars: {},
+      extraArgs: [],
+      extraHeaders: {},
+      createdAt: now,
+      updatedAt: now,
+    };
+    // The token response is not JSON: its parse error quotes it.
+    let holdToken = false;
+    let heldTokenCalls = 0;
+    const realFetch = global.fetch;
+    global.fetch = (
+      input: string | URL | Request,
+      init?: RequestInit,
+    ): Promise<Response> => {
+      const url = input instanceof Request ? input.url : input.toString();
+      if (!url.endsWith('/token'))
+        return Promise.reject(new TypeError('offline'));
+      if (holdToken) {
+        heldTokenCalls += 1;
+        return new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener('abort', () =>
+            reject(
+              new DOMException('This operation was aborted', 'AbortError'),
+            ),
+          );
+        });
+      }
+      // A 200 whose body won't parse; the parse error quotes it.
+      const response = new Response('SEKRET-not-json', { status: 200 });
+      Object.defineProperty(response, 'json', {
+        value: (): Promise<never> =>
+          Promise.reject(
+            new SyntaxError('Unexpected token \'S\', "SEKRET-not-json"'),
+          ),
+      });
+      return Promise.resolve(response);
+    };
+    const warned: unknown[][] = [];
+    const warn = jest
+      .spyOn(log, 'warn')
+      .mockImplementation((...args: unknown[]): void => {
+        warned.push(args);
+      });
+    cleanups.push((): void => warn.mockRestore());
+    cleanups.push((): void => {
+      global.fetch = realFetch;
+    });
+    const free = createNetServer();
+    await new Promise<void>((resolve) => free.listen(0, '127.0.0.1', resolve));
+    const address = free.address();
+    const port = typeof address === 'object' && address ? address.port : 0;
+    await new Promise<void>((resolve) => free.close(() => resolve()));
+    const pages: Array<{ redirectUri: string; state: string }> = [];
+    const session = {};
+    const results: unknown[] = [];
+    const signIns = new RemoteMcpSignIns({
+      openExternal: (): Promise<void> => Promise.resolve(),
+      forward: async (
+        callback,
+      ): Promise<{ success: boolean; message: string }> => {
+        const result = await completeRemoteMcpSignIn(
+          { controllerDeviceId: 'controller', session },
+          callback,
+        );
+        results.push(result);
+        return result;
+      },
+      proxyPort: (): Promise<number | null> => Promise.resolve(null),
+      portInUse: (): Promise<boolean> => Promise.resolve(false),
+    });
+    cleanups.push((): void => signIns.closeAll());
+    const definition: Parameters<typeof startMcpOAuthFlow>[0]['definition'] = {
+      id: 'failing',
+      name: 'Failing',
+      description: '',
+      type: 'http',
+      url: 'https://mcp.example.invalid/mcp',
+      oauth: {
+        clientId: 'client',
+        authorizationUrl: 'https://auth.example.invalid/authorize',
+        tokenUrl: 'https://auth.example.invalid/token',
+      },
+      createdAt: now,
+      updatedAt: now,
+    };
+    const start = (): ReturnType<typeof startMcpOAuthFlow> =>
+      startMcpOAuthFlow({
+        definition,
+        config,
+        proxyPort: port,
+        remote: {
+          controllerDeviceId: 'controller',
+          session,
+          open: (page): Promise<void> => {
+            pages.push(page);
+            return signIns.open({ ...page, startId: START_ID });
+          },
+          end: (state: string): void => signIns.end(state),
+          onClosed: (): (() => void) => (): void => undefined,
+        },
+      });
+    const callback = (state: string): Promise<Response> => {
+      const page = pages.find((each) => each.state === state);
+      if (!page) throw new Error('No page.');
+      const url = new URL(page.redirectUri);
+      url.searchParams.set('code', 'the-code');
+      url.searchParams.set('state', page.state);
+      return realFetch(url);
+    };
+    const fixed =
+      "Sign-in didn't finish. Check this server's sign-in on that computer.";
+    const first = await start();
+    const body = await (await callback(first.flowId ?? '')).text();
+    expect(results).toEqual([{ success: false, message: fixed }]);
+    expect(body).toContain('sign-in on that computer.');
+    // The status LIST_STATUS projects (lastError, authStatusLabel) for the
+    // controller's window has only the fixed text.
+    const auth = await getMcpOAuthAuthStatusForDefinition(definition, config);
+    expect(auth).toMatchObject({ status: 'error', lastError: fixed });
+    expect(JSON.stringify([results, body, auth])).not.toContain('SEKRET');
+    // This computer's log has fixed text and the failure's category only.
+    expect(JSON.stringify(warned)).not.toContain('SEKRET');
+    expect(
+      warned.filter(([text]) => text === 'Remote MCP sign-in exchange failed'),
+    ).toEqual([
+      ['Remote MCP sign-in exchange failed', { category: 'unclassified' }],
+    ]);
+    // Cancelled while the exchange is held: still the fixed text, never the
+    // abort's.
+    holdToken = true;
+    results.length = 0;
+    const second = await start();
+    const held = callback(second.flowId ?? '');
+    await until(() => heldTokenCalls === 1);
+    await cancelMcpOAuthFlow(second.flowId ?? '');
+    await held;
+    expect(results).toEqual([{ success: false, message: fixed }]);
+  });
+
+  it("completes a remote sign-in through the controller's listener: the browser gets the success page, then the listener is released", async () => {
+    const hub = new Hub();
+    const desktop = addController(hub, 'desktop');
+    const probe = createNetServer();
+    await new Promise<void>((resolve) => probe.listen(0, '127.0.0.1', resolve));
+    const address = probe.address();
+    const port = typeof address === 'object' && address ? address.port : 0;
+    await new Promise<void>((resolve) => probe.close(() => resolve()));
+    const now = new Date(0).toISOString();
+    const config = {
+      id: 'default',
+      name: 'Default',
+      description: '',
+      enabled: true,
+      envVars: {},
+      extraArgs: [],
+      extraHeaders: {},
+      createdAt: now,
+      updatedAt: now,
+    };
+    const definition: Parameters<typeof startMcpOAuthFlow>[0]['definition'] = {
+      id: 'completes',
+      name: 'Completes',
+      description: '',
+      type: 'http',
+      url: 'https://mcp.example.invalid/mcp',
+      oauth: {
+        clientId: 'client',
+        authorizationUrl: 'https://auth.example.invalid/authorize',
+        tokenUrl: 'https://auth.example.invalid/token',
+        callbackPort: port,
+        vendorRegisteredRedirect: true,
+      },
+      createdAt: now,
+      updatedAt: now,
+    };
+    const realFetch = global.fetch;
+    let tokenRequests = 0;
+    const releases: Array<() => void> = [];
+    const answer = (): void => releases.shift()?.();
+    global.fetch = async (input: string | URL | Request): Promise<Response> => {
+      const url = input instanceof Request ? input.url : input.toString();
+      if (!url.endsWith('/token')) throw new TypeError('offline');
+      tokenRequests += 1;
+      await new Promise<void>((resolve) => releases.push(resolve));
+      return new Response(
+        JSON.stringify({
+          access_token: 'new-at',
+          token_type: 'Bearer',
+          expires_in: 3600,
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      );
+    };
+    cleanups.push((): void => {
+      global.fetch = realFetch;
+    });
+    let hostRef: Host | null = null;
+    const host = await createHost(hub, {
+      settings: { pairedControllers: [pinned(desktop)] },
+      invokeResultFor: (channel) => {
+        if (channel !== START) return 'ok';
+        const remote = mcpRemoteSignInTarget({
+          controllerDeviceId: desktop.deviceId,
+          session:
+            hostRef?.service.hostSessionForController(desktop.deviceId) ?? null,
+          startId: startIdOf(hostRef?.bridge.invokeArgs.at(-1)?.[0]),
+        });
+        if (!remote) throw new Error('No target.');
+        return startMcpOAuthFlow({ definition, config, proxyPort: 1, remote });
+      },
+    });
+    hostRef = host;
+    const browserOpened: string[] = [];
+    let connection: RemoteHostConnection | null = null;
+    const signIns = new RemoteMcpSignIns({
+      openExternal: (url): Promise<void> => {
+        browserOpened.push(url);
+        return Promise.resolve();
+      },
+      forward: (
+        callback,
+      ): ReturnType<RemoteHostConnection['sendMcpSignInCallback']> => {
+        if (!connection) throw new Error('No connection.');
+        return connection.sendMcpSignInCallback(callback);
+      },
+      proxyPort: (): Promise<null> => Promise.resolve(null),
+    });
+    connection = new RemoteHostConnection({
+      version: VERSION,
+      connect: (): Promise<SecureSession> =>
+        desktop.sessions.connect({
+          peerDeviceId: host.identity.deviceId,
+          purpose: 'control',
+          pinnedPeerPublicKey: host.identity.publicKey,
+        }),
+      onPush: (): void => undefined,
+      onDialogOpen: (): Promise<never> => Promise.reject(new Error('unused')),
+      onAppAdvisorWindow: (): Promise<never> =>
+        Promise.reject(new Error('unused')),
+      onStatusChange: (): void => undefined,
+      onReconnected: (): void => undefined,
+      onMcpSignInOpen: (params): Promise<void> => signIns.open(params),
+      onMcpSignInEnded: (state): void => signIns.end(state),
+      onSessionEnded: (): void => signIns.closeAll(),
+      minRetryDelayMs: 1,
+      maxRetryDelayMs: 5,
+    });
+    const controller = connection;
+    cleanups.push((): void => {
+      signIns.closeAll();
+      controller.release();
+    });
+    expect(await controller.invoke(NOT_A_MOBILE_CHANNEL, [])).toBe('ok');
+    await expect(
+      controller.invoke(START, [
+        { serverId: 'completes', configId: 'default' },
+      ]),
+    ).resolves.toMatchObject({ status: 'started' });
+    const callbackUrl = new URL(`http://127.0.0.1:${String(port)}/callback`);
+    callbackUrl.searchParams.set('code', 'the-code');
+    callbackUrl.searchParams.set(
+      'state',
+      new URL(browserOpened[0] ?? '').searchParams.get('state') ?? '',
+    );
+    const browse = (): Promise<{ status: number; body: string }> =>
+      realFetch(callbackUrl).then(
+        async (response) => ({
+          status: response.status,
+          body: await response.text(),
+        }),
+        () => ({ status: 0, body: 'closed' }),
+      );
+    const first = browse();
+    await until(() => tokenRequests === 1);
+    // A refresh while the exchange is slow is refused and must not stop
+    // the listener the first request is waiting on.
+    expect((await browse()).status).toBe(400);
+    answer();
+    const page = await first;
+    expect(page.status).toBe(200);
+    expect(page.body).toContain('Connected');
+    const portFree = (): Promise<boolean> =>
+      new Promise<boolean>((resolve) => {
+        const free = createNetServer();
+        free.once('error', () => resolve(false));
+        free.listen(port, '127.0.0.1', () => free.close(() => resolve(true)));
+      });
+    await until(portFree);
+    expect((await getMcpOAuthToken('completes', 'default'))?.accessToken).toBe(
+      'new-at',
+    );
+    // A browser that disconnects while its callback's exchange is held still
+    // releases the listener and leaves nothing waiting (review r5).
+    await clearMcpOAuthToken('completes', 'default');
+    await expect(
+      controller.invoke(START, [
+        { serverId: 'completes', configId: 'default' },
+      ]),
+    ).resolves.toMatchObject({ status: 'started' });
+    callbackUrl.searchParams.set(
+      'state',
+      new URL(browserOpened[1] ?? '').searchParams.get('state') ?? '',
+    );
+    const drop = new AbortController();
+    const dropped = realFetch(callbackUrl, { signal: drop.signal }).catch(
+      () => undefined,
+    );
+    await until(() => tokenRequests === 2);
+    drop.abort();
+    await dropped;
+    await until(portFree);
+    expect(signIns.catching).toEqual([]);
+    answer();
+  });
+
+  describe('a forced re-sign-in from the controller (CAN-9385)', () => {
+    const now = new Date().toISOString();
+    const config = {
+      id: 'default',
+      name: 'Default',
+      description: '',
+      enabled: true,
+      envVars: {},
+      extraArgs: [],
+      extraHeaders: {},
+      createdAt: now,
+      updatedAt: now,
+    };
+    const definition: Parameters<typeof startMcpOAuthFlow>[0]['definition'] = {
+      id: 'reconnect',
+      name: 'Reconnect',
+      description: '',
+      type: 'http',
+      url: 'https://mcp.example.invalid/mcp',
+      oauth: {
+        clientId: 'client',
+        authorizationUrl: 'https://auth.example.invalid/authorize',
+        tokenUrl: 'https://auth.example.invalid/token',
+      },
+      createdAt: now,
+      updatedAt: now,
+    };
+    const target = (
+      opened: string[],
+    ): Parameters<typeof startMcpOAuthFlow>[0]['remote'] & object => ({
+      controllerDeviceId: 'controller',
+      session: {},
+      open: (page: { state: string }): Promise<void> => {
+        opened.push(page.state);
+        return Promise.resolve();
+      },
+      end: (): void => undefined,
+      onClosed: (): (() => void) => (): void => undefined,
+    });
+    const stubTokenEndpoint = (): void => {
+      const realFetch = global.fetch;
+      global.fetch = (input: string | URL | Request): Promise<Response> => {
+        const url = input instanceof Request ? input.url : input.toString();
+        if (!url.endsWith('/token'))
+          return Promise.reject(new TypeError('offline'));
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              access_token: 'new-at',
+              token_type: 'Bearer',
+              expires_in: 3600,
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          ),
+        );
+      };
+      cleanups.push((): void => {
+        global.fetch = realFetch;
+      });
+    };
+
+    it('Reconnect on an errored server from the controller succeeds', async () => {
+      stubTokenEndpoint();
+      await saveMcpOAuthToken({
+        serverId: 'reconnect',
+        configId: 'default',
+        accessToken: 'old-at',
+        upstreamUrl: 'https://mcp.example.invalid/mcp',
+        tokenType: 'Bearer',
+        updatedAt: now,
+        lastError: 'invalid_grant',
+      });
+      const opened: string[] = [];
+      const remote = target(opened);
+      await expect(
+        startMcpOAuthFlow({
+          definition,
+          config,
+          proxyPort: 37645,
+          force: true,
+          remote,
+        }),
+      ).resolves.toMatchObject({ status: 'started' });
+      expect(opened).toHaveLength(1);
+      await expect(
+        completeRemoteMcpSignIn(
+          { controllerDeviceId: 'controller', session: remote.session },
+          {
+            state: opened[0] ?? '',
+            code: 'the-code',
+            error: null,
+            errorDescription: null,
+            iss: null,
+          },
+        ),
+      ).resolves.toMatchObject({ success: true });
+      const stored = await getMcpOAuthToken('reconnect', 'default');
+      expect(stored?.accessToken).toBe('new-at');
+      expect(stored?.lastError).toBeUndefined();
+      expect(
+        (await getMcpOAuthAuthStatusForDefinition(definition, config)).status,
+      ).toBe('connected');
+    });
+
+    it('refuses a forced re-sign-in on a connected server with the message', async () => {
+      stubTokenEndpoint();
+      const message =
+        'This server is already signed in on that computer. To sign in again, clear its sign-in first or do it on that computer.';
+      await saveMcpOAuthToken({
+        serverId: 'reconnect',
+        configId: 'default',
+        accessToken: 'old-at',
+        upstreamUrl: 'https://mcp.example.invalid/mcp',
+        tokenType: 'Bearer',
+        expiresAt: new Date(Date.now() + 3_600_000).toISOString(),
+        updatedAt: now,
+      });
+      const before = await getMcpOAuthToken('reconnect', 'default');
+      const opened: string[] = [];
+      await expect(
+        startMcpOAuthFlow({
+          definition,
+          config,
+          proxyPort: 37645,
+          force: true,
+          remote: target(opened),
+        }),
+      ).rejects.toThrow(message);
+      expect(opened).toEqual([]);
+      expect(await getMcpOAuthToken('reconnect', 'default')).toEqual(before);
+      // Stable builds show it verbatim.
+      expect(
+        preservesLegacyErrorText(
+          'mcp-servers:start-oauth-login',
+          `Error: ${message}`,
+        ),
+      ).toBe(true);
+    });
+  });
+
+  it("ends a start normally when the provider's error or a failed exchange arrives before the open is acknowledged, leaving that failure in the status", async () => {
+    const now = new Date(0).toISOString();
+    const config = {
+      id: 'default',
+      name: 'Default',
+      description: '',
+      enabled: true,
+      envVars: {},
+      extraArgs: [],
+      extraHeaders: {},
+      createdAt: now,
+      updatedAt: now,
+    };
+    const definitionFor = (
+      id: string,
+    ): Parameters<typeof startMcpOAuthFlow>[0]['definition'] => ({
+      id,
+      name: 'Early error',
+      description: '',
+      type: 'http',
+      url: 'https://mcp.example.invalid/mcp',
+      oauth: {
+        clientId: 'client',
+        authorizationUrl: 'https://auth.example.invalid/authorize',
+        tokenUrl: 'https://auth.example.invalid/token',
+      },
+      createdAt: now,
+      updatedAt: now,
+    });
+    const realFetch = global.fetch;
+    global.fetch = (): Promise<Response> =>
+      Promise.reject(new TypeError('offline'));
+    cleanups.push((): void => {
+      global.fetch = realFetch;
+    });
+    // The token request fails too, so a code ends in a failed exchange.
+    for (const [id, code, error, lastError] of [
+      ['early-error', null, 'login_required', 'login_required'],
+      ['early-exchange', 'the-code', null, MCP_REMOTE_SIGN_IN_FAILED],
+    ] as const) {
+      const definition = definitionFor(id);
+      const session = {};
+      let release = (): void => undefined;
+      const started = startMcpOAuthFlow({
+        definition,
+        config,
+        proxyPort: 37645,
+        remote: {
+          controllerDeviceId: 'controller',
+          session,
+          // The browser answers before the controller acknowledges the open.
+          open: async (page): Promise<void> => {
+            await completeRemoteMcpSignIn(
+              { controllerDeviceId: 'controller', session },
+              {
+                state: page.state,
+                code,
+                error,
+                errorDescription: null,
+                iss: null,
+              },
+            );
+            await new Promise<void>((resolve) => {
+              release = resolve;
+            });
+          },
+          end: (): void => undefined,
+          onClosed: (): (() => void) => (): void => undefined,
+        },
+      });
+      await until(
+        async () =>
+          (await getMcpOAuthAuthStatusForDefinition(definition, config))
+            .status === 'error',
+      );
+      release();
+      await expect(started).resolves.toMatchObject({ status: 'started' });
+      expect(
+        await getMcpOAuthAuthStatusForDefinition(definition, config),
+      ).toMatchObject({ status: 'error', lastError });
+    }
+    // Superseded by a newer start mid-exchange: still a cancellation.
+    let heldTokenCalls = 0;
+    global.fetch = (
+      input: string | URL | Request,
+      init?: RequestInit,
+    ): Promise<Response> => {
+      const url = input instanceof Request ? input.url : input.toString();
+      if (!url.endsWith('/token'))
+        return Promise.reject(new TypeError('offline'));
+      heldTokenCalls += 1;
+      return new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener('abort', () =>
+          reject(new DOMException('This operation was aborted', 'AbortError')),
+        );
+      });
+    };
+    const definition = definitionFor('superseded');
+    const olderSession = {};
+    const remoteWith = (
+      open: (page: { state: string }) => Promise<void>,
+      session: object = {},
+    ): Parameters<typeof startMcpOAuthFlow>[0]['remote'] => ({
+      controllerDeviceId: 'controller',
+      session,
+      open,
+      end: (): void => undefined,
+      onClosed: (): (() => void) => (): void => undefined,
+    });
+    let release = (): void => undefined;
+    let exchange: Promise<unknown> = Promise.resolve();
+    const older = startMcpOAuthFlow({
+      definition,
+      config,
+      proxyPort: 37645,
+      remote: remoteWith(async (page): Promise<void> => {
+        exchange = completeRemoteMcpSignIn(
+          { controllerDeviceId: 'controller', session: olderSession },
+          {
+            state: page.state,
+            code: 'the-code',
+            error: null,
+            errorDescription: null,
+            iss: null,
+          },
+        );
+        await new Promise<void>((resolve) => {
+          release = resolve;
+        });
+      }, olderSession),
+    });
+    const olderResult = older.then(
+      (value) => value,
+      (failure: unknown) => failure,
+    );
+    await until(() => heldTokenCalls === 1);
+    const newer = await startMcpOAuthFlow({
+      definition,
+      config,
+      proxyPort: 37645,
+      remote: remoteWith((): Promise<void> => Promise.resolve()),
+    });
+    expect(newer).toMatchObject({ status: 'started' });
+    await exchange;
+    release();
+    expect(String(await olderResult)).toMatch(/Sign-in was canceled/);
+  });
+
+  it("relays a callback through this computer's MCP proxy only for a GET, so a HEAD can't use it up", async () => {
+    const forwarded: unknown[] = [];
+    const signIns = new RemoteMcpSignIns({
+      openExternal: (): Promise<void> => Promise.resolve(),
+      forward: (callback): Promise<{ success: boolean; message: string }> => {
+        forwarded.push(callback);
+        return Promise.resolve({
+          success: true,
+          message: 'OAuth login completed.',
+        });
+      },
+      proxyPort: (): Promise<number | null> => Promise.resolve(37645),
+    });
+    cleanups.push((): void => signIns.closeAll());
+    await signIns.open({ ...PAGE, startId: START_ID });
+    const url = new URL(PAGE.redirectUri);
+    url.searchParams.set('code', 'the-code');
+    url.searchParams.set('state', STATE);
+    const coordinator = getMcpOAuthCoordinator();
+    await expect(
+      coordinator.completeCallback(url, 'HEAD'),
+    ).resolves.toMatchObject({ success: false });
+    expect(forwarded).toEqual([]);
+    await expect(
+      coordinator.completeCallback(url, 'GET'),
+    ).resolves.toMatchObject({ success: true });
+    expect(forwarded).toHaveLength(1);
+  });
+
+  it('leaves a remote sign-in pending when this computer starts a local one for another server on the same declared port', async () => {
+    const probe = createNetServer();
+    await new Promise<void>((resolve) => probe.listen(0, '127.0.0.1', resolve));
+    const address = probe.address();
+    const port = typeof address === 'object' && address ? address.port : 0;
+    await new Promise<void>((resolve) => probe.close(() => resolve()));
+    const now = new Date().toISOString();
+    const config = {
+      id: 'default',
+      name: 'Default',
+      description: '',
+      enabled: true,
+      envVars: {},
+      extraArgs: [],
+      extraHeaders: {},
+      createdAt: now,
+      updatedAt: now,
+    };
+    const definition = (
+      id: string,
+    ): Parameters<typeof startMcpOAuthFlow>[0]['definition'] => ({
+      id,
+      name: id,
+      description: '',
+      type: 'http',
+      url: `https://${id}.example.invalid/mcp`,
+      oauth: {
+        clientId: 'client',
+        authorizationUrl: 'https://auth.example.invalid/authorize',
+        tokenUrl: 'https://auth.example.invalid/token',
+        callbackPort: port,
+        vendorRegisteredRedirect: true,
+      },
+      createdAt: now,
+      updatedAt: now,
+    });
+    const realFetch = global.fetch;
+    global.fetch = (): Promise<Response> =>
+      Promise.reject(new TypeError('offline'));
+    cleanups.push((): void => {
+      global.fetch = realFetch;
+    });
+    const opened: string[] = [];
+    const ended: string[] = [];
+    const target = {
+      controllerDeviceId: 'controller',
+      session: {},
+      open: (page: { state: string }): Promise<void> => {
+        opened.push(page.state);
+        return Promise.resolve();
+      },
+      end: (state: string): void => {
+        ended.push(state);
+      },
+      onClosed: (): (() => void) => (): void => undefined,
+    };
+    await startMcpOAuthFlow({
+      definition: definition('remote-one'),
+      config,
+      proxyPort: 1,
+      remote: target,
+    });
+    const local = await startMcpOAuthFlow({
+      definition: definition('local-two'),
+      config,
+      proxyPort: 1,
+      browser: 'embedded',
+    });
+    cleanups.push(() => cancelMcpOAuthFlow(local.flowId ?? ''));
+    expect(ended).toEqual([]);
+    // Still waiting: its callback reaches the exchange, not "not waiting".
+    const result = await completeRemoteMcpSignIn(
+      { controllerDeviceId: 'controller', session: target.session },
+      {
+        state: opened[0] ?? '',
+        code: null,
+        error: 'access_denied',
+        errorDescription: null,
+        iss: null,
+      },
+    );
+    expect(result.message).not.toBe(MCP_REMOTE_SIGN_IN_NOT_WAITING);
+    expect(result.message).toContain('access_denied');
+  });
+
+  it("aborts a stalled token exchange when the session closes: no token is written and the controller's listener is released", async () => {
+    const hub = new Hub();
+    const desktop = addController(hub, 'desktop');
+    const probe = createNetServer();
+    await new Promise<void>((resolve) => probe.listen(0, '127.0.0.1', resolve));
+    const address = probe.address();
+    const port = typeof address === 'object' && address ? address.port : 0;
+    await new Promise<void>((resolve) => probe.close(() => resolve()));
+    const now = new Date(0).toISOString();
+    const config = {
+      id: 'default',
+      name: 'Default',
+      description: '',
+      enabled: true,
+      envVars: {},
+      extraArgs: [],
+      extraHeaders: {},
+      createdAt: now,
+      updatedAt: now,
+    };
+    const definition: Parameters<typeof startMcpOAuthFlow>[0]['definition'] = {
+      id: 'stalled',
+      name: 'Stalled',
+      description: '',
+      type: 'http',
+      url: 'https://mcp.example.invalid/mcp',
+      oauth: {
+        clientId: 'client',
+        authorizationUrl: 'https://auth.example.invalid/authorize',
+        tokenUrl: 'https://auth.example.invalid/token',
+        callbackPort: port,
+        vendorRegisteredRedirect: true,
+      },
+      createdAt: now,
+      updatedAt: now,
+    };
+    // The token endpoint never answers; it only ends when aborted.
+    const realFetch = global.fetch;
+    let tokenRequested = false;
+    let tokenSignal: AbortSignal | undefined;
+    global.fetch = (
+      input: string | URL | Request,
+      init?: RequestInit,
+    ): Promise<Response> => {
+      const url = input instanceof Request ? input.url : input.toString();
+      if (!url.endsWith('/token'))
+        return Promise.reject(new TypeError('offline'));
+      tokenRequested = true;
+      tokenSignal = init?.signal ?? undefined;
+      return new Promise((_resolve, reject) => {
+        tokenSignal?.addEventListener('abort', () =>
+          reject(new Error('aborted')),
+        );
+      });
+    };
+    cleanups.push((): void => {
+      global.fetch = realFetch;
+    });
+    let hostRef: Host | null = null;
+    const host = await createHost(hub, {
+      settings: { pairedControllers: [pinned(desktop)] },
+      invokeResultFor: (channel) => {
+        if (channel !== START) return 'ok';
+        const remote = mcpRemoteSignInTarget({
+          controllerDeviceId: desktop.deviceId,
+          session:
+            hostRef?.service.hostSessionForController(desktop.deviceId) ?? null,
+          startId: startIdOf(hostRef?.bridge.invokeArgs.at(-1)?.[0]),
+        });
+        if (!remote) throw new Error('No target.');
+        return startMcpOAuthFlow({ definition, config, proxyPort: 1, remote });
+      },
+    });
+    hostRef = host;
+    const browserOpened: string[] = [];
+    let connection: RemoteHostConnection | null = null;
+    const signIns = new RemoteMcpSignIns({
+      openExternal: (url): Promise<void> => {
+        browserOpened.push(url);
+        return Promise.resolve();
+      },
+      forward: (
+        callback,
+      ): ReturnType<RemoteHostConnection['sendMcpSignInCallback']> => {
+        if (!connection) throw new Error('No connection.');
+        return connection.sendMcpSignInCallback(callback);
+      },
+      proxyPort: (): Promise<null> => Promise.resolve(null),
+    });
+    connection = new RemoteHostConnection({
+      version: VERSION,
+      connect: (): Promise<SecureSession> =>
+        desktop.sessions.connect({
+          peerDeviceId: host.identity.deviceId,
+          purpose: 'control',
+          pinnedPeerPublicKey: host.identity.publicKey,
+        }),
+      onPush: (): void => undefined,
+      onDialogOpen: (): Promise<never> => Promise.reject(new Error('unused')),
+      onAppAdvisorWindow: (): Promise<never> =>
+        Promise.reject(new Error('unused')),
+      onStatusChange: (): void => undefined,
+      onReconnected: (): void => undefined,
+      onMcpSignInOpen: (params): Promise<void> => signIns.open(params),
+      onMcpSignInEnded: (state): void => signIns.end(state),
+      onSessionEnded: (): void => signIns.closeAll(),
+      minRetryDelayMs: 1,
+      maxRetryDelayMs: 5,
+    });
+    const controller = connection;
+    cleanups.push((): void => {
+      signIns.closeAll();
+      controller.release();
+    });
+    expect(await controller.invoke(NOT_A_MOBILE_CHANNEL, [])).toBe('ok');
+    await expect(
+      controller.invoke(START, [{ serverId: 'stalled', configId: 'default' }]),
+    ).resolves.toMatchObject({ status: 'started' });
+    expect(browserOpened).toHaveLength(1);
+    const callbackUrl = new URL(`http://127.0.0.1:${String(port)}/callback`);
+    callbackUrl.searchParams.set('code', 'the-code');
+    callbackUrl.searchParams.set(
+      'state',
+      new URL(browserOpened[0] ?? '').searchParams.get('state') ?? '',
+    );
+    // The browser comes back with a code; the host's exchange stalls.
+    const browser = realFetch(callbackUrl).then(
+      (response) => response.status,
+      () => 'closed',
+    );
+    await until(() => tokenRequested);
+    controller.release();
+    await until(() => tokenSignal?.aborted === true);
+    await browser;
+    await until(
+      () =>
+        new Promise<boolean>((resolve) => {
+          const free = createNetServer();
+          free.once('error', () => resolve(false));
+          free.listen(port, '127.0.0.1', () => free.close(() => resolve(true)));
+        }),
+    );
+    expect(await getMcpOAuthToken('stalled', 'default')).toBeNull();
+  });
+
+  it("refuses an open the controller didn't start: no browser, no port probe, no listener", async () => {
+    const hub = new Hub();
+    const desktop = addController(hub, 'desktop');
+    let hostRef: Host | null = null;
+    const pageFor = (serverId: string): typeof PAGE => ({ ...PAGE, serverId });
+    const openFromHost = async (
+      serverId: string,
+      startId = START_ID,
+    ): Promise<unknown> => {
+      const session = hostRef?.service.hostSessionForController(
+        desktop.deviceId,
+      );
+      const target = mcpRemoteSignInTarget({
+        controllerDeviceId: desktop.deviceId,
+        session: session ?? null,
+        startId,
+      });
+      if (!target) throw new Error('No target.');
+      return target.open(pageFor(serverId)).then(
+        () => 'opened',
+        (error: unknown) =>
+          error instanceof Error ? error.message : String(error),
+      );
+    };
+    const startOpens: unknown[] = [];
+    const host = await createHost(hub, {
+      settings: { pairedControllers: [pinned(desktop)] },
+      invokeResultFor: (channel) =>
+        channel === START
+          ? (async (): Promise<unknown> => {
+              const startId = startIdOf(hostRef?.bridge.invokeArgs.at(-1)?.[0]);
+              // An id no start of this controller's carries is refused.
+              startOpens.push(await openFromHost('linear', START_ID));
+              startOpens.push(await openFromHost('linear', startId));
+              // The host tries again for the same start: single use.
+              startOpens.push(await openFromHost('linear', startId));
+              return { status: 'started', flowId: STATE };
+            })()
+          : 'ok',
+    });
+    hostRef = host;
+    const opened: unknown[] = [];
+    const connection = new RemoteHostConnection({
+      version: VERSION,
+      connect: (): Promise<SecureSession> =>
+        desktop.sessions.connect({
+          peerDeviceId: host.identity.deviceId,
+          purpose: 'control',
+          pinnedPeerPublicKey: host.identity.publicKey,
+        }),
+      onPush: (): void => undefined,
+      onDialogOpen: (): Promise<never> => Promise.reject(new Error('unused')),
+      onAppAdvisorWindow: (): Promise<never> =>
+        Promise.reject(new Error('unused')),
+      onStatusChange: (): void => undefined,
+      onReconnected: (): void => undefined,
+      onMcpSignInOpen: (params): Promise<void> => {
+        opened.push(params);
+        return Promise.resolve();
+      },
+      onMcpSignInEnded: (): void => undefined,
+      minRetryDelayMs: 1,
+      maxRetryDelayMs: 5,
+    });
+    cleanups.push((): void => connection.release());
+    expect(await connection.invoke(NOT_A_MOBILE_CHANNEL, [])).toBe('ok');
+    // Unsolicited: the controller started nothing.
+    expect(await openFromHost('linear')).toMatch(/did not start that sign-in/);
+    expect(opened).toEqual([]);
+    // A start admits exactly one open, carrying its own id, while it is in
+    // flight; an unknown or reused id is refused.
+    await expect(
+      connection.invoke(START, [{ serverId: 'linear', configId: 'default' }]),
+    ).resolves.toMatchObject({ status: 'started' });
+    expect(startOpens).toEqual([
+      expect.stringMatching(/did not start that sign-in/),
+      'opened',
+      expect.stringMatching(/did not start that sign-in/),
+    ]);
+    expect(opened).toEqual([expect.objectContaining(pageFor('linear'))]);
+    // After the start settled, nothing is admitted.
+    expect(await openFromHost('linear')).toMatch(/did not start that sign-in/);
+    expect(opened).toHaveLength(1);
   });
 });
 
@@ -13479,6 +15370,1208 @@ describe("a paired window's delegated agent transcript reads (CAN-9185)", () => 
       jest.dontMock('../../remote-control/host/bridge-window');
       jest.dontMock('../../lib/workspace-registry');
       jest.dontMock('../../lib/worktree-read-availability');
+    }
+  });
+  it("serves a paired window's delegate child pages only through a live chat of the task, the core read never reached otherwise", async () => {
+    const backend = new ChatStateV2Backend(
+      await createV2Scope(join(root, 'v2'), 'scope', [
+        { id: 'chat-a', messages: [] },
+        { id: 'chat-b', messages: [] },
+        { id: 'chat-c', messages: [] },
+      ]),
+    );
+    await backend.load();
+    const archive = (chatId: string): Promise<unknown> =>
+      backend.transact(
+        (current): ChatCoreMutation[] => {
+          const tab = current.tabsFile.tabs.find((each) => each.id === chatId);
+          return tab
+            ? [
+                { type: 'tab.removed', tabId: chatId },
+                {
+                  type: 'archive.upserted',
+                  entry: { tab, archivedAt: '2026-12-07', turnCount: 1 },
+                },
+              ]
+            : [];
+        },
+        {
+          chatIds: [chatId],
+          source: 'automation',
+          mutationId: `archive-${chatId}`,
+        },
+      );
+    await archive('chat-b');
+    let duringRead: (() => Promise<unknown>) | undefined;
+    type Handler = (event: unknown, raw: unknown) => Promise<unknown>;
+    const handlers = new Map<string, Handler>();
+    const coreReads: string[] = [];
+    jest.doMock('../../ipc/register', () => ({
+      registerIpcHandler: (channel: string, handler: Handler): void => {
+        handlers.set(channel, handler);
+      },
+    }));
+    // Set when the tab list fails to load, as a storage error does.
+    let tabsFail = false;
+    const chatState = {
+      getCompatibilityTabs: async (): Promise<{
+        readonly tabs: readonly { readonly id: string }[];
+      }> => {
+        if (tabsFail) throw new Error('EIO: /home/host/chat-storage/tabs');
+        return (await backend.state()).tabsFile;
+      },
+      // Swapping the service in and out disposes the one it replaces.
+      disposeTurnHandoff: (): void => undefined,
+    };
+    // The live-chat check reads this scope's tab list through the service.
+    const services: {
+      readonly resetChatStateServiceForTests: (next?: never) => void;
+    }[] = [await import('../../services/chat-state-service')];
+    jest.doMock('../../lib/workspace-registry', () => ({
+      ...jest.requireActual<Record<string, unknown>>(
+        '../../lib/workspace-registry',
+      ),
+      getWorkspaceType: (id: string): string | null =>
+        id === 'shop' ? 'single-repo' : null,
+    }));
+    jest.doMock('../../lib/worktree-read-availability', () => ({
+      ...jest.requireActual<Record<string, unknown>>(
+        '../../lib/worktree-read-availability',
+      ),
+      isWorktreeObservationTarget: (
+        projectId: string,
+        worktreeId: string,
+      ): Promise<boolean> =>
+        Promise.resolve(projectId === 'shop' && worktreeId === 'release'),
+    }));
+    jest.doMock('../../remote-control/host/bridge-window', () => ({
+      ...jest.requireActual<Record<string, unknown>>(
+        '../../remote-control/host/bridge-window',
+      ),
+      remoteBridgeIsOneWindow: (sender: { id: number }): boolean =>
+        sender.id === 7,
+    }));
+    try {
+      await jest.isolateModulesAsync(async () => {
+        const { registerChatStateHandlers } =
+          await import('../../ipc/chat-state');
+        registerChatStateHandlers({} as never, () => [], {
+          dispatcher: {
+            query: async (
+              operation: string,
+              params: { scope: { chatId: string }; projection?: string },
+            ): Promise<unknown> => {
+              coreReads.push(`${operation} ${params.scope.chatId}`);
+              await duringRead?.();
+              return { served: params.projection ?? 'unbounded' };
+            },
+          } as never,
+          resolveCaller: (() => ({})) as never,
+        });
+        services.push(await import('../../services/chat-state-service'));
+      });
+      for (const service of services)
+        service.resetChatStateServiceForTests(chatState as never);
+      const paired = { sender: { id: 7 } };
+      const other = { sender: { id: 8 } };
+      const page = handlers.get('chat:read-delegation-page');
+      const blocks = handlers.get('chat:read-delegation-blocks');
+      if (!page || !blocks) throw new Error('handlers not registered');
+      const read = (chatId: string): Record<string, unknown> => ({
+        projectId: 'shop',
+        worktreeId: 'release',
+        chatId,
+        target: {
+          kind: 'delegation',
+          chatId,
+          delegationId: 'del-1',
+          runGeneration: 1,
+        },
+      });
+      const unavailable = { ok: false, reason: 'unavailable' };
+      // Through the live chat it reads, bounded.
+      expect(await page(paired, read('chat-a'))).toMatchObject({ ok: true });
+      expect(
+        await blocks(paired, { ...read('chat-a'), messageId: 'm-1', limit: 8 }),
+      ).toEqual({ ok: true, value: { served: 'bounded-v1' } });
+      expect(coreReads).toEqual([
+        'core.chat.transcript.page chat-a',
+        'core.chat.transcript.blocks.page chat-a',
+      ]);
+      // An archived or unknown chat, or a task or worktree this computer
+      // doesn't have, reads nothing and never reaches the core read.
+      for (const request of [
+        read('chat-b'),
+        read('chat-z'),
+        { ...read('chat-a'), projectId: 'ghost' },
+        { ...read('chat-a'), worktreeId: 'phantom' },
+      ])
+        expect(await page(paired, request)).toEqual(unavailable);
+      expect(coreReads).toHaveLength(2);
+      // A chat archived while its read runs reads nothing either: the read
+      // ran, and the check after it refuses the reply.
+      duringRead = (): Promise<unknown> => archive('chat-c');
+      expect(await page(paired, read('chat-c'))).toEqual(unavailable);
+      expect(coreReads).toHaveLength(3);
+      duringRead = undefined;
+      // A check that fails answers unavailable, its error text never sent.
+      tabsFail = true;
+      expect(await page(paired, read('chat-a'))).toEqual(unavailable);
+      expect(coreReads).toHaveLength(3);
+      tabsFail = false;
+      // Every other caller reads as before, archived chats included.
+      expect(await page(other, read('chat-b'))).toMatchObject({ ok: true });
+    } finally {
+      for (const service of services) service.resetChatStateServiceForTests();
+      jest.dontMock('../../ipc/register');
+      jest.dontMock('../../remote-control/host/bridge-window');
+      jest.dontMock('../../lib/workspace-registry');
+      jest.dontMock('../../lib/worktree-read-availability');
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Remote answer settlement (CAN-7865)
+// ---------------------------------------------------------------------------
+
+/*
+ * What this computer agrees to settle when another device answers an
+ * approval or a question here, whatever kind of controller it is. Approvals
+ * go through the real `approval:respond` and `approval:dismiss` handlers, the
+ * desktop approval broker and its prompt bridge, from a remote controller's
+ * bridge (which acts as the main window) and from the main window itself.
+ * Questions go through the real chat state service (`chat.answer_question`
+ * and `chat.dismiss_question` with `remoteController`) and the legacy
+ * `mcp:answer-user` / `mcp:dismiss-user` settlement.
+ */
+const SETTLEMENT_SESSION = 'session-1';
+const SETTLEMENT_SCOPE = { projectId: 'project-1', worktreeId: 'worktree-1' };
+const SETTLEMENT_CHAT = { ...SETTLEMENT_SCOPE, chatId: 'chat-1' };
+const SETTLEMENT_SUGGESTED: ApprovalRuleTarget = {
+  kind: 'command',
+  pattern: 'ls *',
+};
+type SettlementHandler = (
+  event: { sender: object },
+  request: unknown,
+) => unknown;
+const settlementHandlers = new Map<string, SettlementHandler>();
+/** The web contents IDs of remote controllers' bridges. */
+const settlementBridgeIds = new Set<number>();
+/** Whether each bridge's session still holds its pairing. */
+const settlementPairingHolds = { value: true };
+
+interface SettlementModules {
+  broker: typeof ApprovalBrokerModule;
+  pending: typeof PendingApprovalsModule;
+  prompt: typeof PromptBridgeModule;
+  waits: typeof ChatWaitsModule;
+  remoteAnswers: typeof RemoteAnswersModule;
+  respond: typeof QuestionRespondModule;
+  approvalIpc: typeof ApprovalIpcModule;
+  rejection: typeof IpcRejectionModule;
+  chatState: typeof ChatStateIpcModule;
+  requests: typeof PendingRequestsModule;
+  fixture: typeof ChatStateFixtureModule;
+}
+let settlementModules: Promise<SettlementModules> | undefined;
+
+/**
+ * The settlement modules, loaded once on their own registry with the IPC
+ * registry, the bridge lookup and observability replaced; the rest of this
+ * file keeps the real ones.
+ */
+function loadSettlementModules(): Promise<SettlementModules> {
+  settlementModules ??= (async (): Promise<SettlementModules> => {
+    const replaced = [
+      '../../ipc/register',
+      '../host/bridge-window',
+      '../../observability',
+      '../../observability/ingest',
+      '../../services/attention-tracker',
+    ];
+    jest.doMock('../../ipc/register', () => ({
+      registerIpcHandler: (
+        channel: string,
+        handler: SettlementHandler,
+      ): void => {
+        settlementHandlers.set(channel, handler);
+      },
+    }));
+    jest.doMock('../host/bridge-window', () => ({
+      isRemoteBridgeSender: (sender: { id: number }): boolean =>
+        settlementBridgeIds.has(sender.id),
+      remoteBridgeCommitGuard: (sender: {
+        id: number;
+      }): (() => boolean) | undefined =>
+        settlementBridgeIds.has(sender.id)
+          ? (): boolean => settlementPairingHolds.value
+          : undefined,
+    }));
+    jest.doMock('../../observability', () => ({
+      getObservabilityService: (): unknown => ({
+        observeSteeringInput: jest.fn(),
+        recordUsageMetricEvent: jest.fn(),
+      }),
+    }));
+    jest.doMock('../../observability/ingest', () => ({
+      getExecutionObservabilityIngest: (): unknown => ({
+        pauseChatTurn: jest.fn(),
+        resumeChatTurn: jest.fn(),
+        recordSessionDiagnostic: jest.fn(),
+      }),
+    }));
+    jest.doMock('../../services/attention-tracker', () => ({
+      getAttentionTracker: (): unknown => ({
+        mark: jest.fn(),
+        clear: jest.fn(),
+      }),
+    }));
+    try {
+      const loaded: SettlementModules[] = [];
+      await jest.isolateModulesAsync(async () => {
+        loaded.push({
+          broker: await import('../../approvals/approval-broker'),
+          pending: await import('../../approvals/pending-approvals'),
+          prompt: await import('../../approvals/prompt-bridge'),
+          waits: await import('../../chat-waits/desktop-chat-waits'),
+          remoteAnswers: await import('../../chat-questions/remote-answers'),
+          respond: await import('../../chat-questions/respond'),
+          approvalIpc: await import('../../ipc/approvals'),
+          rejection: await import('../../ipc/app-error-rejection'),
+          chatState: await import('../../ipc/chat-state'),
+          requests: await import('../../mcp/pending-requests'),
+          fixture:
+            await import('../../__tests__/helpers/chat-state-service-fixture'),
+        });
+      });
+      const [modules] = loaded;
+      if (!modules) throw new Error('The settlement modules did not load.');
+      modules.approvalIpc.registerApprovalHandlers();
+      return modules;
+    } finally {
+      for (const path of replaced) jest.dontMock(path);
+    }
+  })();
+  return settlementModules;
+}
+
+function settlementHandler(channel: string): SettlementHandler {
+  const registered = settlementHandlers.get(channel);
+  if (!registered) throw new Error(`${channel} is not registered`);
+  return registered;
+}
+
+const settlementMain = {
+  isDestroyed: (): boolean => false,
+  webContents: {
+    id: 1,
+    isDestroyed: (): boolean => false,
+    isCrashed: (): boolean => false,
+    send: jest.fn<void, [string, ...unknown[]]>(),
+    mainFrame: { detached: false, isDestroyed: (): boolean => false },
+    once: (): void => undefined,
+    removeListener: (): void => undefined,
+  },
+};
+/** A paired computer's bridge, which acts as the main window it mirrors. */
+const settlementBridge = { id: 500 };
+
+type ApprovalSettled = ReturnType<
+  typeof PromptBridgeModule.requestApprovalDecision
+>;
+
+interface ApprovalSettlement {
+  /** Opens an approval in the main window and returns its delivered card. */
+  open: (event?: Partial<Omit<ApprovalRequestEvent, 'requestId'>>) => {
+    settled: ApprovalSettled;
+    card: ApprovalRequestEvent;
+  };
+  respond: (
+    sender: object,
+    card: ApprovalRequestEvent,
+    decision: unknown,
+  ) => unknown;
+  dismiss: (sender: object, card: ApprovalRequestEvent) => unknown;
+  /** The request is still waiting; this computer's window then ends it. */
+  stillOpen: (
+    card: ApprovalRequestEvent,
+    settled: ApprovalSettled,
+  ) => Promise<void>;
+  modules: () => SettlementModules;
+}
+
+/** The approval settlement hooks and helpers, for one describe block. */
+function approvalSettlement(): ApprovalSettlement {
+  let loaded: SettlementModules | null = null;
+  const modules = (): SettlementModules => {
+    if (!loaded) throw new Error('The settlement modules are not loaded.');
+    return loaded;
+  };
+  beforeAll(async () => {
+    loaded = await loadSettlementModules();
+  });
+  beforeEach(() => {
+    const { waits, approvalIpc } = modules();
+    settlementBridgeIds.clear();
+    settlementBridgeIds.add(settlementBridge.id);
+    settlementPairingHolds.value = true;
+    settlementMain.webContents.send.mockClear();
+    waits.resetDesktopChatWaitsForTest();
+    waits.setDesktopChatWaitPresence({
+      getMainWindow: () => settlementMain,
+      remoteControllerAttached: () => false,
+    });
+    approvalIpc.setApprovalOwnerResolver((sender) =>
+      sender === settlementBridge ? settlementMain.webContents : sender,
+    );
+  });
+  afterEach(() => {
+    const { pending, broker, waits, approvalIpc } = modules();
+    pending.rejectAllApprovalsForSession(SETTLEMENT_SESSION);
+    broker.resetDesktopApprovalBrokerForTests();
+    waits.setDesktopChatWaitPresence(null);
+    approvalIpc.setApprovalOwnerResolver(null);
+  });
+  const respond = (
+    sender: object,
+    card: ApprovalRequestEvent,
+    decision: unknown,
+  ): unknown =>
+    settlementHandler(IPC_CHANNELS.approvalRespond)(
+      { sender },
+      {
+        requestId: card.requestId,
+        projectId: card.projectId,
+        worktreeId: card.worktreeId,
+        chatId: card.chatId,
+        decision,
+        policyRevision: card.policyRevision,
+      },
+    );
+  return {
+    modules,
+    open: (event = {}) => {
+      const settled = modules().prompt.requestApprovalDecision({
+        sessionKey: SETTLEMENT_SESSION,
+        event: {
+          ...SETTLEMENT_CHAT,
+          provider: 'claude',
+          title: 'Run ls',
+          details: { kind: 'tool', toolName: 'Bash' },
+          suggestedTarget: SETTLEMENT_SUGGESTED,
+          ...event,
+        },
+        getWindow: () => settlementMain,
+        revalidate: (): Promise<ApprovalRevalidation> =>
+          Promise.resolve('prompt'),
+      });
+      settled.catch(() => undefined);
+      const cards = settlementMain.webContents.send.mock.calls
+        .filter(([channel]) => channel === IPC_CHANNELS.approvalRequest)
+        .map(([, payload]) => payload as ApprovalRequestEvent);
+      const card = cards[cards.length - 1];
+      if (!card) throw new Error('no card delivered');
+      return { settled, card };
+    },
+    respond,
+    dismiss: (sender, card) =>
+      settlementHandler(IPC_CHANNELS.approvalDismiss)(
+        { sender },
+        {
+          requestId: card.requestId,
+          projectId: card.projectId,
+          worktreeId: card.worktreeId,
+          chatId: card.chatId,
+        },
+      ),
+    stillOpen: async (card, settled) => {
+      expect(modules().waits.getDesktopChatWaits().isOpen(card.requestId)).toBe(
+        true,
+      );
+      expect(
+        respond(settlementMain.webContents, card, {
+          behavior: 'deny',
+          scope: 'once',
+        }),
+      ).toBe(true);
+      await expect(settled).resolves.toMatchObject({
+        decision: { behavior: 'deny', scope: 'once' },
+      });
+    },
+  };
+}
+
+describe("remote answer settlement: answers a chat's approval once from another device, and dismisses one (CAN-7865)", () => {
+  const { open, respond, dismiss } = approvalSettlement();
+
+  it("answers a chat's approval once from another device, and dismisses one", async () => {
+    const allowed = open();
+    expect(
+      respond(settlementBridge, allowed.card, {
+        behavior: 'allow',
+        scope: 'once',
+      }),
+    ).toBe(true);
+    await expect(allowed.settled).resolves.toEqual({
+      kind: 'decision',
+      decision: { behavior: 'allow', scope: 'once' },
+      by: 'client',
+    });
+    const dismissed = open();
+    expect(dismiss(settlementBridge, dismissed.card)).toBe(true);
+    await expect(dismissed.settled).resolves.toMatchObject({
+      decision: { behavior: 'deny', scope: 'once' },
+    });
+  });
+});
+
+describe('remote answer settlement: saves a session rule built from the request, never the one the caller sends (CAN-7865)', () => {
+  const { open, respond, stillOpen } = approvalSettlement();
+
+  it('saves a session rule built from the request, never the one the caller sends', async () => {
+    const built = open();
+    expect(
+      respond(settlementBridge, built.card, {
+        behavior: 'allow',
+        scope: 'session',
+      }),
+    ).toBe(true);
+    await expect(built.settled).resolves.toMatchObject({
+      decision: {
+        behavior: 'allow',
+        scope: 'session',
+        target: SETTLEMENT_SUGGESTED,
+      },
+    });
+
+    const same = open();
+    expect(
+      respond(settlementBridge, same.card, {
+        behavior: 'deny',
+        scope: 'session',
+        target: { ...SETTLEMENT_SUGGESTED },
+      }),
+    ).toBe(true);
+    await expect(same.settled).resolves.toMatchObject({
+      decision: {
+        behavior: 'deny',
+        scope: 'session',
+        target: SETTLEMENT_SUGGESTED,
+      },
+    });
+
+    const other = open();
+    expect(
+      respond(settlementBridge, other.card, {
+        behavior: 'allow',
+        scope: 'session',
+        target: { kind: 'command', pattern: '*' },
+      }),
+    ).toBe(false);
+    await stillOpen(other.card, other.settled);
+
+    // No rule to offer: a session answer is refused.
+    const ruleless = open({ suggestedTarget: undefined });
+    expect(
+      respond(settlementBridge, ruleless.card, {
+        behavior: 'allow',
+        scope: 'session',
+      }),
+    ).toBe(false);
+    await stillOpen(ruleless.card, ruleless.settled);
+  });
+});
+
+describe("remote answer settlement: never cancels an approval through a question dismissal from another device, such as a cloud MCP reach-back's (CAN-7865)", () => {
+  const { open, stillOpen, modules } = approvalSettlement();
+
+  it("never cancels an approval through a question dismissal from another device, such as a cloud MCP reach-back's", async () => {
+    const { settled, card } = open({
+      projectId: 'cloud-reach-back',
+      worktreeId: 'cloud-reach-back',
+      chatId: 'cloud-reach-back',
+      surface: 'non-chat',
+    });
+    // Whatever the question settlement answers, the approval's wait is not
+    // cancelled.
+    await modules()
+      .respond.dismissChatQuestionFromRenderer(card.requestId, {
+        remoteController: true,
+      })
+      .catch(() => undefined);
+    await stillOpen(card, settled);
+  });
+});
+
+describe('remote answer settlement: settles nothing once the pairing is gone, while the answer was in flight (CAN-7865)', () => {
+  const { open, respond, dismiss, stillOpen } = approvalSettlement();
+
+  it('settles nothing once the pairing is gone, while the answer was in flight', async () => {
+    const { settled, card } = open();
+    settlementPairingHolds.value = false;
+    expect(
+      respond(settlementBridge, card, { behavior: 'allow', scope: 'once' }),
+    ).toBe(false);
+    expect(dismiss(settlementBridge, card)).toBe(false);
+    await stillOpen(card, settled);
+  });
+});
+
+describe('remote answer settlement: refuses project and global rules from another device (CAN-7865)', () => {
+  const { open, respond, stillOpen } = approvalSettlement();
+
+  it('refuses project and global rules from another device', async () => {
+    for (const scope of ['project', 'global'] as const) {
+      const { settled, card } = open();
+      expect(
+        respond(settlementBridge, card, {
+          behavior: 'allow',
+          scope,
+          target: SETTLEMENT_SUGGESTED,
+        }),
+      ).toBe(false);
+      await stillOpen(card, settled);
+    }
+  });
+});
+
+describe('remote answer settlement: refuses an answer or dismissal of an approval that belongs to no chat, such as a cloud MCP reach-back (CAN-7865)', () => {
+  const { open, respond, dismiss, stillOpen } = approvalSettlement();
+
+  it('refuses an answer or dismissal of an approval that belongs to no chat, such as a cloud MCP reach-back', async () => {
+    const reachBack = {
+      projectId: 'cloud-reach-back',
+      worktreeId: 'cloud-reach-back',
+      chatId: 'cloud-reach-back',
+      surface: 'non-chat' as const,
+    };
+    for (const answer of [
+      (card: ApprovalRequestEvent): unknown =>
+        respond(settlementBridge, card, { behavior: 'allow', scope: 'once' }),
+      (card: ApprovalRequestEvent): unknown =>
+        respond(settlementBridge, card, { behavior: 'deny', scope: 'once' }),
+      (card: ApprovalRequestEvent): unknown => dismiss(settlementBridge, card),
+    ]) {
+      const { settled, card } = open(reachBack);
+      expect(answer(card)).toBe(false);
+      await stillOpen(card, settled);
+    }
+  });
+});
+
+describe('remote answer settlement: takes only a Deny once of a secret prompt from another device, and a dismissal is one (CAN-7865)', () => {
+  const { open, respond, dismiss, stillOpen } = approvalSettlement();
+
+  it('takes only a Deny once of a secret prompt from another device, and a dismissal is one', async () => {
+    const secretInput = {
+      kind: 'secret-input' as const,
+      bindingId: '6f0d1a8e-4c3b-4b7e-9a51-2f8c2d0b7c11',
+      label: 'API key' as const,
+    };
+    for (const decision of [
+      { behavior: 'allow', scope: 'once' },
+      { behavior: 'allow', scope: 'session' },
+      { behavior: 'deny', scope: 'session' },
+    ]) {
+      const { settled, card } = open({ secretInput });
+      expect(respond(settlementBridge, card, decision)).toBe(false);
+      await stillOpen(card, settled);
+    }
+    const denied = open({ secretInput });
+    expect(
+      respond(settlementBridge, denied.card, {
+        behavior: 'deny',
+        scope: 'once',
+      }),
+    ).toBe(true);
+    await expect(denied.settled).resolves.toMatchObject({
+      decision: { behavior: 'deny', scope: 'once' },
+    });
+    const dismissed = open({ secretInput });
+    expect(dismiss(settlementBridge, dismissed.card)).toBe(true);
+    await expect(dismissed.settled).resolves.toMatchObject({
+      decision: { behavior: 'deny', scope: 'once' },
+    });
+  });
+});
+
+describe("remote answer settlement: leaves this computer's own window as it was: its rule target and wider scopes stand (CAN-7865)", () => {
+  const { open, respond, stillOpen } = approvalSettlement();
+
+  it("leaves this computer's own window as it was: its rule target and wider scopes stand", async () => {
+    const own: ApprovalRuleTarget = { kind: 'command', pattern: 'ls -la' };
+    const session = open();
+    expect(
+      respond(settlementMain.webContents, session.card, {
+        behavior: 'allow',
+        scope: 'session',
+        target: own,
+      }),
+    ).toBe(true);
+    await expect(session.settled).resolves.toMatchObject({
+      decision: { scope: 'session', target: own },
+    });
+    const project = open();
+    expect(
+      respond(settlementMain.webContents, project.card, {
+        behavior: 'allow',
+        scope: 'project',
+        target: own,
+      }),
+    ).toBe(true);
+    await expect(project.settled).resolves.toMatchObject({
+      decision: { scope: 'project', target: own },
+    });
+    // This computer's window still names the rule it saves.
+    const missing = open();
+    expect(() =>
+      respond(settlementMain.webContents, missing.card, {
+        behavior: 'allow',
+        scope: 'session',
+      }),
+    ).toThrow('Invalid approval decision');
+    await stillOpen(missing.card, missing.settled);
+  });
+});
+
+const SETTLEMENT_QUESTION: McpQuestion = {
+  id: 'colour',
+  question: 'Pick a colour',
+  options: ['Red', 'Blue'],
+};
+const SETTLEMENT_ANSWERS: McpQuestionAnswer[] = [
+  {
+    questionId: 'colour',
+    question: 'Pick a colour',
+    selectedOptions: ['Red'],
+  },
+];
+
+interface QuestionSettlement {
+  ask: (
+    requestId: string,
+    question?: McpQuestion,
+  ) => Promise<{ settled: jest.Mock }>;
+  /** A remote controller's `chat.answer_question` or `chat.dismiss_question`. */
+  command: (requestId: string, dismiss: boolean) => Promise<unknown>;
+  expectOpen: (requestId: string, settled: jest.Mock) => Promise<void>;
+  fixture: () => ChatStateFixtureModule.ChatStateServiceFixture;
+  modules: () => SettlementModules;
+}
+
+/** The question settlement hooks and helpers, for one describe block. */
+function questionSettlement(): QuestionSettlement {
+  let loaded: SettlementModules | null = null;
+  let current: ChatStateFixtureModule.ChatStateServiceFixture | null = null;
+  const modules = (): SettlementModules => {
+    if (!loaded) throw new Error('The settlement modules are not loaded.');
+    return loaded;
+  };
+  const fixture = (): ChatStateFixtureModule.ChatStateServiceFixture => {
+    if (!current) throw new Error('The chat state fixture is not set up.');
+    return current;
+  };
+  beforeAll(async () => {
+    loaded = await loadSettlementModules();
+  });
+  beforeEach(async () => {
+    const { waits, respond, chatState, fixture: helpers } = modules();
+    waits.resetDesktopChatWaitsForTest({ noClientMode: 'wait' });
+    respond.trackSettledChatQuestions();
+    current = helpers.createChatStateServiceFixture();
+    chatState.setChatStateCommandPort(current.service);
+    await current.createChat(SETTLEMENT_SCOPE);
+  });
+  afterEach(async () => {
+    modules().chatState.setChatStateCommandPort(null);
+    await fixture().dispose();
+    current = null;
+  });
+  const answeredAt = async (requestId: string): Promise<unknown> =>
+    (
+      await fixture().service.getState(SETTLEMENT_SCOPE)
+    ).tabsFile.pendingQuestions?.find(
+      (question) => question.requestId === requestId,
+    )?.answeredAt;
+  return {
+    modules,
+    fixture,
+    ask: async (requestId, question = SETTLEMENT_QUESTION) => {
+      const settled = jest.fn();
+      modules()
+        .requests.createPendingRequest(requestId, SETTLEMENT_SESSION, {
+          scope: SETTLEMENT_CHAT,
+        })
+        .then(settled, () => undefined);
+      await fixture().service.upsertPendingQuestion(SETTLEMENT_SCOPE, {
+        requestId,
+        chatId: SETTLEMENT_CHAT.chatId,
+        questions: [question],
+      });
+      return { settled };
+    },
+    command: (requestId, dismiss) =>
+      fixture().service.command(
+        {
+          schemaVersion: 1,
+          commandId: `${dismiss ? 'dismiss' : 'answer'}-${requestId}`,
+          ...SETTLEMENT_SCOPE,
+          command: dismiss
+            ? {
+                type: 'chat.dismiss_question',
+                chatId: SETTLEMENT_CHAT.chatId,
+                questionId: requestId,
+              }
+            : {
+                type: 'chat.answer_question',
+                chatId: SETTLEMENT_CHAT.chatId,
+                questionId: requestId,
+                answers: SETTLEMENT_ANSWERS,
+              },
+        },
+        { remoteController: true },
+      ),
+    expectOpen: async (requestId, settled) => {
+      await Promise.resolve();
+      expect(settled).not.toHaveBeenCalled();
+      expect(modules().waits.getDesktopChatWaits().isOpen(requestId)).toBe(
+        true,
+      );
+      expect(await answeredAt(requestId)).toBeUndefined();
+    },
+  };
+}
+
+/** The questions another device may not settle, each with its setup. */
+function refusedSettlementQuestions(
+  settlement: QuestionSettlement,
+): Array<[string, string, (requestId: string) => McpQuestion]> {
+  return [
+    [
+      "a provider's secret prompt",
+      'secret',
+      () => ({
+        ...SETTLEMENT_QUESTION,
+        secret: true,
+      }),
+    ],
+    [
+      'a question only a person here may answer, such as consent to load a Mod',
+      'person',
+      (requestId) => {
+        settlement
+          .modules()
+          .remoteAnswers.markPersonOnlyChatQuestion(requestId);
+        return SETTLEMENT_QUESTION;
+      },
+    ],
+    [
+      'a RequestSecrets form',
+      'form',
+      () => ({
+        ...SETTLEMENT_QUESTION,
+        secretRequest: {
+          reason: 'Deploy',
+          agentName: 'Claude',
+          accessMode: 'ask',
+          storage: 'encrypted',
+          secrets: [{ name: 'API_KEY' }],
+        },
+      }),
+    ],
+  ];
+}
+
+describe('remote answer settlement: refuses a remote chat.answer_question and chat.dismiss_question of a secret or person-only question (CAN-7865)', () => {
+  const settlement = questionSettlement();
+  const { ask, command, expectOpen, modules } = settlement;
+
+  it.each(refusedSettlementQuestions(settlement))(
+    'refuses a remote chat.answer_question and chat.dismiss_question of %s',
+    async (_label, key, question) => {
+      for (const dismiss of [false, true]) {
+        const requestId = `q-command-${key}-${dismiss ? 'dismiss' : 'answer'}`;
+        const { settled } = await ask(requestId, question(requestId));
+        await expect(command(requestId, dismiss)).resolves.toMatchObject({
+          outcome: 'rejected',
+          reason: modules().remoteAnswers.REMOTE_QUESTION_ANSWER_REFUSAL,
+        });
+        await expectOpen(requestId, settled);
+      }
+    },
+  );
+});
+
+describe('remote answer settlement: refuses a remote mcp:answer-user and mcp:dismiss-user of a secret or person-only question, and says why (CAN-7865)', () => {
+  const settlement = questionSettlement();
+  const { ask, expectOpen, modules } = settlement;
+
+  it.each(refusedSettlementQuestions(settlement))(
+    'refuses a remote mcp:answer-user and mcp:dismiss-user of %s, and says why',
+    async (_label, key, question) => {
+      const { respond, rejection, remoteAnswers } = modules();
+      const answered = `q-card-${key}-answer`;
+      const answer = await ask(answered, question(answered));
+      const refusal: unknown = await respond
+        .answerChatQuestionFromRenderer(answered, SETTLEMENT_ANSWERS, {
+          remoteController: true,
+        })
+        .then(
+          () => undefined,
+          (error: unknown) => error,
+        );
+      // The IPC error policy passes the refusal through as is, so the
+      // controlling window says why instead of showing reload copy.
+      expect(
+        rejection.toIpcRejection(IPC_CHANNELS.mcpAnswerUser, refusal),
+      ).toBe(refusal);
+      expect(String(Reflect.get(Object(refusal), 'message'))).toContain(
+        remoteAnswers.REMOTE_QUESTION_ANSWER_REFUSAL,
+      );
+      await expectOpen(answered, answer.settled);
+
+      const dismissed = `q-card-${key}-dismiss`;
+      const dismiss = await ask(dismissed, question(dismissed));
+      await expect(
+        respond.respondToLiveChatQuestion(
+          dismissed,
+          { kind: 'dismiss' },
+          { remoteController: true },
+        ),
+      ).resolves.toEqual({
+        status: 'invalid',
+        message: remoteAnswers.REMOTE_QUESTION_ANSWER_REFUSAL,
+      });
+      await expectOpen(dismissed, dismiss.settled);
+    },
+  );
+});
+
+describe("remote answer settlement: never cancels a secret question from another device when its chat state can't be read (CAN-7865)", () => {
+  const { ask, expectOpen, fixture, modules } = questionSettlement();
+
+  it("never cancels a secret question from another device when its chat state can't be read", async () => {
+    const { respond, chatState } = modules();
+    const { settled } = await ask('q-unreadable', {
+      ...SETTLEMENT_QUESTION,
+      secret: true,
+    });
+    chatState.setChatStateCommandPort(null);
+    await expect(
+      respond.dismissChatQuestionFromRenderer('q-unreadable', {
+        remoteController: true,
+      }),
+    ).rejects.toThrow('The chat state service is temporarily unavailable.');
+    chatState.setChatStateCommandPort(fixture().service);
+    await expectOpen('q-unreadable', settled);
+  });
+});
+
+describe('remote answer settlement: answers an ordinary question from another device on both paths (CAN-7865)', () => {
+  const { ask, command, modules } = questionSettlement();
+
+  it('answers an ordinary question from another device on both paths', async () => {
+    const viaCommand = await ask('q-ordinary-command');
+    await expect(command('q-ordinary-command', false)).resolves.toMatchObject({
+      outcome: 'applied',
+    });
+    await Promise.resolve();
+    expect(viaCommand.settled).toHaveBeenCalledTimes(1);
+
+    const viaCard = await ask('q-ordinary-card');
+    await expect(
+      modules().respond.answerChatQuestionFromRenderer(
+        'q-ordinary-card',
+        SETTLEMENT_ANSWERS,
+        { remoteController: true },
+      ),
+    ).resolves.toEqual({ accepted: true });
+    await Promise.resolve();
+    expect(viaCard.settled).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('remote answer settlement: tells another device an ordinary answer was not accepted, without the host-only refusal, so it can correct it (CAN-7865)', () => {
+  const { ask, expectOpen, modules } = questionSettlement();
+
+  it('tells another device an ordinary answer was not accepted, without the host-only refusal, so it can correct it', async () => {
+    const { respond } = modules();
+    // A required question answered with nothing fails ordinary validation.
+    const { settled } = await ask('q-remote-invalid', {
+      ...SETTLEMENT_QUESTION,
+      required: true,
+    });
+    await expect(
+      respond.answerChatQuestionFromRenderer(
+        'q-remote-invalid',
+        [{ ...SETTLEMENT_ANSWERS[0], selectedOptions: [] }],
+        { remoteController: true },
+      ),
+    ).resolves.toEqual({ accepted: false });
+    await expectOpen('q-remote-invalid', settled);
+    await expect(
+      respond.answerChatQuestionFromRenderer(
+        'q-remote-invalid',
+        SETTLEMENT_ANSWERS,
+        { remoteController: true },
+      ),
+    ).resolves.toEqual({ accepted: true });
+  });
+});
+
+describe("remote answer settlement: leaves this computer's own question card as it was: a person here answers a person-only question (CAN-7865)", () => {
+  const { ask, modules } = questionSettlement();
+
+  it("leaves this computer's own question card as it was: a person here answers a person-only question", async () => {
+    const { respond, remoteAnswers } = modules();
+    remoteAnswers.markPersonOnlyChatQuestion('q-local-person');
+    const { settled } = await ask('q-local-person');
+    await expect(
+      respond.answerChatQuestionFromRenderer(
+        'q-local-person',
+        SETTLEMENT_ANSWERS,
+      ),
+    ).resolves.toEqual({ accepted: true });
+    await Promise.resolve();
+    expect(settled).toHaveBeenCalledWith([
+      { ...SETTLEMENT_ANSWERS[0], answeredBy: 'person' },
+    ]);
+  });
+});
+
+describe('remote answer settlement: refuses a hosted controller, which answers as an agent, a person-only question (CAN-7865)', () => {
+  const { ask, expectOpen, fixture, modules } = questionSettlement();
+
+  it('refuses a hosted controller, which answers as an agent, a person-only question', async () => {
+    const { respond, remoteAnswers } = modules();
+    remoteAnswers.markPersonOnlyChatQuestion('q-hosted-person');
+    const { settled } = await ask('q-hosted-person');
+    await expect(
+      respond.respondToChatQuestion({
+        scope: SETTLEMENT_SCOPE,
+        chatId: SETTLEMENT_CHAT.chatId,
+        questionId: 'q-hosted-person',
+        response: { kind: 'answer', answers: SETTLEMENT_ANSWERS },
+        commandId: 'hosted-answer',
+        origin: 'portal',
+        port: fixture().service,
+        executionOptions: {
+          agentSent: { kind: 'agent', agentId: 'portal' } as never,
+        },
+      }),
+    ).resolves.toEqual({
+      status: 'invalid',
+      message: 'Only a person can answer this question.',
+    });
+    await expectOpen('q-hosted-person', settled);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Plan publication over a remote session (CAN-4166)
+// ---------------------------------------------------------------------------
+
+interface PublicationControllerSession {
+  controller: RpcPeer;
+  /** The channels the host replayed through its bridge window. */
+  bridgeCalls: string[];
+  /** The core operations that reached this computer's dispatcher. */
+  dispatcherCalls: string[];
+  hello: HelloResult;
+}
+
+/**
+ * One paired controller of `kind` on a real host session. The bridge window
+ * only records what reached it, and the dispatcher behind the session's core
+ * access only records what reached it.
+ */
+async function withPublicationController(
+  kind: DeviceKind,
+  run: (session: PublicationControllerSession) => Promise<void>,
+): Promise<void> {
+  const hub = new InMemoryRelayHub();
+  const controllerDevice = createTestDevice(hub, 'Controller');
+  const hostDevice = createTestDevice(hub, 'Host');
+  const { initiator, responder } = await openControlSession(
+    controllerDevice,
+    hostDevice,
+  );
+  const noop = (): void => undefined;
+  const bridgeCalls: string[] = [];
+  const dispatcherCalls: string[] = [];
+  const dispatch = (operation: string): Promise<never> => {
+    dispatcherCalls.push(operation);
+    return Promise.reject(new Error('Not served.'));
+  };
+  const bridge: HostBridge = {
+    window: null,
+    getChatInterest: (): undefined => undefined,
+    invoke: (channel: string): Promise<unknown> => {
+      bridgeCalls.push(channel);
+      return Promise.resolve('ok');
+    },
+    post: noop,
+    onPush: () => noop,
+    onClosed: () => noop,
+    destroy: noop,
+  };
+  const version = {
+    protocolVersion: REMOTE_PROTOCOL_VERSION,
+    appVersion: '2.0.0',
+  };
+  const host = new RemoteHostSession({
+    session: responder,
+    kind,
+    attributedDeviceId: controllerDevice.identity.deviceId,
+    createBridge: (): Promise<HostBridge> => Promise.resolve(bridge),
+    mainWindowPushes: { subscribe: (): (() => void) => noop },
+    uploads: new RemoteUploadStore(join(tmpdir(), 'plan-publication-uploads')),
+    readFile: (): Promise<never> =>
+      Promise.reject(new Error('Unexpected file read')),
+    disposition: getRemoteChannelDisposition,
+    isAuthorized: (): boolean => true,
+    version,
+    hello: (): { name: string; platform: 'darwin' } => ({
+      name: 'Host',
+      platform: 'darwin',
+    }),
+    onClose: noop,
+    core: createRemoteCoreAccess(() => ({
+      query: dispatch,
+      instruction: dispatch,
+      openStream: dispatch,
+    })),
+  });
+  const controller = new RpcPeer(initiator, {
+    onRequest: (): Promise<never> =>
+      Promise.reject(new Error('Unexpected host request')),
+    onEvent: noop,
+  });
+  try {
+    const hello = HelloResultSchema.parse(
+      // Announces expiries, so a core call beyond updates passes the
+      // per-call gate (CAN-4182) and meets the served check.
+      await controller.request(REMOTE_METHODS.hello, {
+        version,
+        expiries: true,
+      }),
+    );
+    await run({ controller, bridgeCalls, dispatcherCalls, hello });
+  } finally {
+    controller.close('closed');
+    host.close('closed');
+    for (const device of [controllerDevice, hostDevice]) {
+      device.manager.dispose();
+      device.endpoint.stop();
+    }
+  }
+}
+
+const PUBLICATION_SCOPE = {
+  projectId: 'plan-publication-golden',
+  worktreeId: 'golden-wt',
+};
+
+describe('plan publication: refuses tracked-plans:share from mobile, browser and hosted controllers before the bridge, with no hosted request or local write (CAN-4166)', () => {
+  it('refuses tracked-plans:share from mobile, browser and hosted controllers before the bridge, with no hosted request or local write', async () => {
+    const hosted = jest
+      .spyOn(globalThis, 'fetch')
+      .mockRejectedValue(new Error('No hosted request is expected.'));
+    try {
+      for (const kind of ['mobile', 'browser', 'hosted'] as const) {
+        await withPublicationController(kind, async (session) => {
+          await expect(
+            session.controller.request(REMOTE_METHODS.invoke, {
+              channel: IPC_CHANNELS.trackedPlansShare,
+              args: [
+                {
+                  ...PUBLICATION_SCOPE,
+                  planId: 'plan-1',
+                  shareScope: 'team',
+                  teamId: 'team-golden',
+                },
+              ],
+            }),
+          ).rejects.toMatchObject({
+            code: 'remote_channel_unavailable',
+            message:
+              '"tracked-plans:share" is not available while controlling another computer.',
+          });
+          // The plan handler, its hosted requests and its local writes are
+          // all behind the bridge, so no bridge, dispatcher or fetch call
+          // stands in for the original window, principal and plans-file checks.
+          expect({ kind, bridgeCalls: session.bridgeCalls }).toEqual({
+            kind,
+            bridgeCalls: [],
+          });
+          expect(session.dispatcherCalls).toEqual([]);
+        });
+      }
+      expect(hosted).not.toHaveBeenCalled();
+    } finally {
+      hosted.mockRestore();
+    }
+  });
+});
+
+describe('plan publication: serves no core.publication operation over the remote core session (CAN-4166)', () => {
+  it('serves no core.publication operation over the remote core session', async () => {
+    const hosted = jest
+      .spyOn(globalThis, 'fetch')
+      .mockRejectedValue(new Error('No hosted request is expected.'));
+    try {
+      const operations = [
+        'core.publication.get',
+        'core.publication.list',
+        'core.publication.create',
+        'core.publication.update',
+        'core.publication.delete',
+      ];
+      await withPublicationController('desktop', async (session) => {
+        expect(
+          Object.keys(session.hello.coreOperations ?? {}).filter((operation) =>
+            operation.startsWith('core.publication.'),
+          ),
+        ).toEqual([]);
+        const clock = session.hello.clock;
+        if (!clock) throw new Error('The host sent no session clock.');
+        const expiry = {
+          at: clock.reading + 60_000,
+          generation: clock.generation,
+        };
+        for (const operation of operations) {
+          await expect(
+            session.controller.request(REMOTE_METHODS.coreCall, {
+              operation,
+              version: 1,
+              expiry,
+              params: {
+                resource: {
+                  kind: 'plan',
+                  id: 'plan-1',
+                  scope: PUBLICATION_SCOPE,
+                },
+                scope: 'team',
+                audienceIds: ['team-golden'],
+              },
+            }),
+          ).resolves.toEqual({
+            ok: false,
+            error: {
+              kind: 'capability_unavailable',
+              message: `This computer does not serve ${operation} version 1.`,
+              retry: { kind: 'never' },
+            },
+          });
+        }
+        expect(session.bridgeCalls).toEqual([]);
+        expect(session.dispatcherCalls).toEqual([]);
+      });
+      expect(hosted).not.toHaveBeenCalled();
+    } finally {
+      hosted.mockRestore();
     }
   });
 });

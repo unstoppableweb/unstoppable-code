@@ -81,6 +81,7 @@ import { createW5DecisionOnlyRetry, type W5DecisionOnlyRetry } from './retry';
 import {
   createWorkspaceSettingsCommands,
   ScriptHookSettingsRefusedError,
+  type WorkspaceHooksUpdateRequest,
   type WorkspaceSettingsCommands,
 } from './settings';
 
@@ -109,6 +110,19 @@ const READ_ONLY_SCOPE_MESSAGE =
 const HOOKS_UNSERVED_MESSAGE = "Couldn't save these hooks here. Try again.";
 const HOOK_CONTEXT_MISSING_MESSAGE =
   "Couldn't save these hooks because the change didn't say which account they run as. Try again.";
+
+/** The desktop peer captured it before the send (CAN-4413). */
+export function captureDaemonHookExecutionContext(
+  request: WorkspaceHooksUpdateRequest,
+): Promise<string | undefined> {
+  const context = request.hostExecutionContext;
+  if (context === undefined)
+    throw new ScriptHookSettingsRefusedError(
+      'invalid-request',
+      HOOK_CONTEXT_MISSING_MESSAGE,
+    );
+  return Promise.resolve(context ?? undefined);
+}
 
 const ACTIVITY_SECTION_IDS: readonly string[] =
   CORE_WORKSPACE_ACTIVITY_SECTION_IDS;
@@ -435,16 +449,7 @@ export function createW5DaemonMetadataBinding(
               );
             return options.normalizeHookInputMap(hooks);
           },
-          // The desktop peer captured it before the send (CAN-4413).
-          captureHookExecutionContext: (request) => {
-            const context = request.hostExecutionContext;
-            if (context === undefined)
-              throw new ScriptHookSettingsRefusedError(
-                'invalid-request',
-                HOOK_CONTEXT_MISSING_MESSAGE,
-              );
-            return Promise.resolve(context ?? undefined);
-          },
+          captureHookExecutionContext: captureDaemonHookExecutionContext,
         }),
         updatePrivateMemory: createWorkspacePrivateMemoryCommand({
           ...commandHost(principalId, call),

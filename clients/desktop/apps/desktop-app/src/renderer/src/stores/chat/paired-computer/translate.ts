@@ -39,6 +39,8 @@ import {
   isAgentDelegationCardData,
   type AgentDelegationCardData,
 } from '@canopy/protocol/delegation';
+import { isPersistedToolOutputReference } from '@canopy/agent-transcript/transcript-storage';
+import { CoreChatVisualReferenceSchema } from '@canopy/protocol/canopy-core/core';
 import {
   isWorkflowLaunchReceipt,
   parseWorkflowReceipt,
@@ -690,6 +692,13 @@ function sanitizePairedBlock(
       }
       const authFailures = copyPairedAuthFailures(block);
       if (authFailures) sanitized.authFailures = authFailures;
+      // Its full output, read from that computer by ids (CAN-9186).
+      if (isPersistedToolOutputReference(block.fullOutputRef)) {
+        sanitized.fullOutputRef = { ...block.fullOutputRef };
+      }
+      // Its visual, read from that computer by ids (CAN-9383).
+      const visual = CoreChatVisualReferenceSchema.safeParse(block.visualRef);
+      if (visual.success) sanitized.visualRef = visual.data;
       return sanitized;
     }
     case 'turn_timer': {

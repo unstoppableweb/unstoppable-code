@@ -61,6 +61,7 @@ import {
 } from '@/lib/paired-computer-scope-capabilities';
 import {
   pairedComputerHasCapability,
+  pairedComputerLastAnnounced,
   usePairedComputerConnectionStore,
 } from '@/stores/chat/paired-computer/connection-store';
 import { isOneWindowEnabled } from '@/stores/oneWindowStore';
@@ -1053,8 +1054,13 @@ function pairedScopeCapabilities(
   const connection = usePairedComputerConnectionStore.getState();
   return pairedComputerScopeCapabilities(
     host,
-    announcedPairedComputerScopeOptions((capability) =>
-      pairedComputerHasCapability(connection, projectId, capability),
+    announcedPairedComputerScopeOptions(
+      (capability) =>
+        pairedComputerHasCapability(connection, projectId, capability) ||
+        // An offline computer keeps its open terminals, read-only, until
+        // teardown (CAN-7779); every other capability is connected-only.
+        (capability === 'terminal' &&
+          pairedComputerLastAnnounced(projectId, 'terminal')),
     ),
   );
 }

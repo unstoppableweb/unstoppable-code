@@ -111,8 +111,10 @@ function takeLines(
 /**
  * A task's recorded output file (CAN-8752): its folder must resolve inside a
  * root, and the file opens `O_NOFOLLOW | O_NONBLOCK` and is read only as the
- * regular file checked (device and inode). Anything else reads as `null`.
- * `final` (the task ended) also returns a last unfinished line.
+ * regular file checked (device and inode). Anything else reads as `null`,
+ * and a file or folder that's gone or a link (ENOENT, ENOTDIR, ELOOP)
+ * rejects, which the by-id handler answers as `not_found` too. `final` (the
+ * task ended) also returns a last unfinished line.
  */
 export async function readTaskOutputFile(
   outputFile: string,

@@ -3,7 +3,10 @@ import type {
   PipelineEditorSavedRecord,
   PipelineEditorSaveSnapshot,
 } from '@canopy/desktop-shared/types';
-import type { SharedPipelineDetail } from '@canopy/execution-engine/types/pipeline';
+import type {
+  PipelinePromotedReconciliation,
+  SharedPipelineDetail,
+} from '@canopy/execution-engine/types/pipeline';
 import type { WorkflowProvenanceChat } from '@canopy/protocol/pipelines';
 import { workflowAuthorForAgentChat } from '../lib/workflow-provenance-author';
 
@@ -18,7 +21,11 @@ function withoutDocument(
 
 export type PipelineEditorSaveOutcome =
   | { ok: true; saved?: PipelineEditorSavedRecord }
-  | { ok: false; error: string };
+  | {
+      ok: false;
+      error: string;
+      reconciliationRequired?: PipelinePromotedReconciliation;
+    };
 
 /**
  * An unattended turn's save would be an agent's write with no agent marker
@@ -70,6 +77,7 @@ export async function savePipelineEditorSnapshot(
   const result = await saveEditorPipeline(
     {
       ...(target.persistedId ? { id: target.persistedId } : {}),
+      ...(target.draftKey ? { draftKey: target.draftKey } : {}),
       ...(expectedRevision === undefined ? {} : { expectedRevision }),
       name: pipeline.name,
       description: pipeline.description ?? '',
@@ -89,6 +97,9 @@ export async function savePipelineEditorSnapshot(
         result.scheduleRefusal === 'needs_confirmation'
           ? `${result.error ?? ''} Ask the person to make this change from the workflow's page, where they can confirm it.`
           : (result.error ?? 'Failed to save workflow'),
+      ...(result.promotedPipeline
+        ? { reconciliationRequired: result.promotedPipeline }
+        : {}),
     };
   return result.data
     ? { ok: true, saved: { kind: 'stored', info: result.data } }

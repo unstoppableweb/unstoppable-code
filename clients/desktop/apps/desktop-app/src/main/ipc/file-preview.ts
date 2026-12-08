@@ -10,6 +10,8 @@ import { basename, extname, isAbsolute, join, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { nativeImage, shell, type IpcMainInvokeEvent } from 'electron';
 import { IPC_CHANNELS } from '@canopy/desktop-shared/types';
+import type { ChatImageBlockReadRequest } from '@canopy/desktop-shared/types';
+import { readChatTabsFile } from '../lib/chat-tabs-reader';
 import {
   PIPELINE_EDITOR_PROJECT_ID,
   SHARED_CONTAINER_VIEWER_PROJECT_ID,
@@ -47,12 +49,19 @@ import {
 } from '../lib/paths';
 import { resolveWorktreeCwd } from '../lib/resolve-worktree';
 import {
+  assertWorkflowChatScopeAccess,
   assertWorkflowDataPathReadable,
   isWorkflowChatScope,
+  selectedWorkflowSelectionRevisionNow,
   WorkflowChatScopeAccessError,
 } from '../pipeline-editor/workflow-scope-access';
+import { resolveRemoteBridgeSender } from '../remote-control/host/bridge-window';
 import { isDaemonRoutableWindowSender } from '../canopy-runtime/daemon-routable-caller';
-import { validateAbsolutePath, validateId } from '../lib/validation';
+import {
+  validateAbsolutePath,
+  validateId,
+  validateMessageAnchorId,
+} from '../lib/validation';
 import {
   assertPathOutsideSharedContainerReplicas,
   assertWritableScope,
@@ -475,6 +484,68 @@ async function openCodexGeneratedImage(absolutePath: string): Promise<{
   }
 }
 
+/** A live chat's saved image block, read as the caller; else null (CAN-9186). */
+async function readChatImageBlock(
+  dispatcher: FilePreviewDispatcher,
+  caller: ReturnType<DesktopIpcCallerResolver>,
+  request: ChatImageBlockReadRequest,
+): Promise<{ dataUrl: string } | null> {
+  // An archived chat's history isn't served here, checked again once the
+  // image is read so an archive during the read is refused too.
+  const live = async (): Promise<boolean> =>
+    (await readChatTabsFile(request.projectId, request.worktreeId)).tabs.some(
+      (tab) => tab.id === request.chatId,
+    );
+  if (!(await live())) return null;
+  // Read as the caller; the portable page drops the path, so the stored
+  // block it was projected from is read for it.
+  const { legacyResult: page } =
+    await dispatcher.queryChatTranscriptBlocksForLegacyIpc(
+      {
+        scope: {
+          workspaceId: request.projectId,
+          worktreeId: request.worktreeId,
+          chatId: request.chatId,
+        },
+        messageId: request.messageId,
+        firstBlockOrdinal: request.blockOrdinal,
+        limit: 1,
+      },
+      { caller },
+    );
+  const block = page.blocks[0];
+  if (
+    page.firstBlockOrdinal !== request.blockOrdinal ||
+    block?.type !== 'image' ||
+    block.path === ''
+  )
+    return null;
+  // The root check resolves links first (openCodexGeneratedImage).
+  const opened = await openCodexGeneratedImage(block.path);
+  try {
+    // Only an image file is read, as the local view reads it.
+    if (classifyExtension(opened.absolutePath) !== 'image') return null;
+    // Over MAX_IMAGE_BYTES this is unsupported, never truncated.
+    const content = await readImageContent(
+      opened.absolutePath,
+      basename(opened.absolutePath),
+      opened.fileStat.size,
+      opened.fileStat.mtimeMs,
+      opened.fileHandle,
+    );
+    if (content.kind !== 'image') return null;
+    // Screened as the local view is; a recorded secret refuses the read.
+    await secretSafeView({
+      kind: 'bytes',
+      bytes: content.content,
+      paths: [block.path, opened.absolutePath],
+    });
+    return (await live()) ? { dataUrl: content.content } : null;
+  } finally {
+    await opened.fileHandle.close();
+  }
+}
+
 async function buildAllowedSaveRoots(
   projectId: string,
   worktreeId: string,
@@ -679,6 +750,7 @@ type FilePreviewDispatcher = Pick<
   | 'queryFileContentForLegacyIpc'
   | 'queryLinkResolveForLegacyIpc'
   | 'saveTextFileForLegacyIpc'
+  | 'queryChatTranscriptBlocksForLegacyIpc'
 >;
 
 /**
@@ -985,9 +1057,52 @@ export function registerFilePreviewHandlers(
   registerIpcHandler(
     IPC_CHANNELS.fileReadDocumentBytes,
     async (
-      _event,
+      event,
       request: FileDocumentBytesRequest,
     ): Promise<FileDocumentBytesResponse> => {
+      if (request.workflowArchiveAttachment !== undefined) {
+        if (resolveRemoteBridgeSender(event.sender) !== null)
+          throw new WorkflowChatScopeAccessError();
+        const { chatId, messageId } = request.workflowArchiveAttachment;
+        const scope = request.workspaceTarget;
+        validateId(scope.projectId, 'projectId');
+        validateId(scope.worktreeId, 'worktreeId');
+        validateId(chatId, 'chatId');
+        if (
+          typeof messageId !== 'string' ||
+          !messageId ||
+          messageId.length > 512
+        )
+          throw new WorkflowChatScopeAccessError();
+        validateAbsolutePath(request.absolutePath, 'absolutePath');
+        const revision = selectedWorkflowSelectionRevisionNow();
+        const { getChatStateService } =
+          await import('../services/chat-state-service');
+        const attachment =
+          await getChatStateService().readWorkflowArchiveAttachment(
+            scope,
+            chatId,
+            messageId,
+            request.absolutePath,
+          );
+        if (!attachment) return { status: 'missing' };
+        const { bytes, filename } = attachment;
+        await secretSafeView({
+          kind: 'bytes',
+          bytes,
+          paths: [request.absolutePath],
+        });
+        await assertWorkflowChatScopeAccess(scope.projectId, scope.worktreeId);
+        if (selectedWorkflowSelectionRevisionNow() !== revision)
+          throw new WorkflowChatScopeAccessError();
+        return {
+          status: 'ready',
+          bytes: Uint8Array.from(bytes),
+          filename,
+          sizeBytes: bytes.byteLength,
+          modifiedAtMs: 0,
+        };
+      }
       const maxBytes = documentPreviewMaxBytes(request.absolutePath);
       if (
         request.workspaceTarget?.projectId ===
@@ -1317,6 +1432,31 @@ export function registerFilePreviewHandlers(
           };
         },
       );
+    },
+  );
+
+  // A chat's saved image by ids only, for a paired window (CAN-9186).
+  registerIpcHandler<[ChatImageBlockReadRequest], { dataUrl: string } | null>(
+    IPC_CHANNELS.chatReadImageBlock,
+    async (event, request) => {
+      validateId(request.projectId, 'projectId');
+      validateId(request.worktreeId, 'worktreeId');
+      validateId(request.chatId, 'chatId');
+      validateMessageAnchorId(request.messageId, 'messageId');
+      if (
+        !Number.isSafeInteger(request.blockOrdinal) ||
+        request.blockOrdinal < 0
+      )
+        return null;
+      try {
+        return await readChatImageBlock(
+          dispatcher,
+          resolveCaller(event),
+          request,
+        );
+      } catch {
+        return null;
+      }
     },
   );
 }

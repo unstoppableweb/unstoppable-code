@@ -1,10 +1,19 @@
-import { useState, useEffect, useCallback, useMemo, useRef } from 'react';
+import {
+  useState,
+  useEffect,
+  useCallback,
+  useMemo,
+  useRef,
+  useSyncExternalStore,
+} from 'react';
 import * as yaml from 'js-yaml';
 import type {
   Pipeline,
   PipelineData,
   PipelineDefaults,
   PipelineInfo,
+  PipelinePromotedReconciliation,
+  PipelineDraftReconciliation,
   PipelineScalar,
   Step,
   Job,
@@ -26,8 +35,25 @@ import {
 import {
   loadPipelineDocument,
   sharedDetailToPipelineData,
+  type PipelineDocumentLocator,
 } from '../lib/pipelineDocument';
+import { toAppError } from '@canopy/protocol/app-errors';
+import {
+  captureWorkflowOwnerSelection,
+  selectedOwnerKey,
+  usePipelineAssistantScopeStore,
+} from '../components/pipeline/pipelineAssistantScope';
+import {
+  acknowledgeRememberedWorkflowDraftReconciliation,
+  findWorkflowDraftReconciliation,
+  recordPromotedWorkflowDraft,
+  rememberWorkflowDraftReconciliation,
+  resolvePromotedWorkflowDraftTarget,
+  subscribeWorkflowDraftReconciliation,
+} from '../lib/workflows/edit-target';
 import { retitleChatAutomationEntry } from '@canopy/desktop-shared/lib/chat-automation-conversion';
+import { serializeWorkspaceContext } from '@canopy/protocol/workspace-context';
+import { useWorkspaceContextStore } from '../stores/workspaceContextStore';
 
 export type ActivePanel = 'steps' | 'settings';
 export type MainView = 'designer' | 'map' | 'list' | 'raw';
@@ -38,6 +64,12 @@ export type ReadView = 'designer' | 'map' | 'details';
 export type Selection = PipelineEditorSelection;
 
 const MAX_HISTORY = 50;
+// A draft reopened during a save has a new controller but the same draft key.
+const heldWorkflowDrafts = new Set<string>();
+export const WORKFLOW_RECONCILIATION_REQUIRED_MESSAGE =
+  'This workflow was already saved on disk. Reload the saved workflow before saving more changes.';
+export const WORKFLOW_DRAFT_ALREADY_SAVED_MESSAGE =
+  'This draft was already saved. Reopen the workflow before saving changes.';
 
 interface PipelineSaveOptions {
   readonly agentPipelineId?: string;
@@ -159,11 +191,27 @@ export interface UsePipelineEditorReturn {
    * (CAN-5822), so no other save overlaps it. Returns its release, or null
    * when a save is already running.
    */
-  holdSave: () => (() => void) | null;
+  holdSave: (operation?: 'save' | 'discard') => (() => void) | null;
+  /**
+   * CAN-8244 phase 02b: latched when a draft save hits a promoted-workflow
+   * reconciliation barrier (from person Save or agent adopt_saved). Blocks all
+   * saves and agent YAML mutations until reloaded and acknowledged.
+   */
+  reconciliationRequired: PipelineDraftReconciliation | null;
+  /** Synchronous read of the reconciliation latch for bridge/command guards. */
+  hasReconciliationRequired: () => boolean;
+  /** Whether an in-flight reload is going to replace editor buffers. */
+  isReloading: () => boolean;
+  reconciling: boolean;
+  reloading: boolean;
+  reconciliationError: string | null;
+  latchReconciliation: (reconciliation: PipelinePromotedReconciliation) => void;
+  reloadReconciled: () => Promise<PipelineInfo | null>;
 }
 
 export interface PipelineEditorRequest {
   pipelineId: string | null;
+  draftKey?: string;
   cwd?: string;
   pipelineFilePath?: string;
   /**
@@ -183,6 +231,7 @@ export interface PipelineEditorRequest {
 
 export function usePipelineEditor({
   pipelineId,
+  draftKey,
   cwd,
   pipelineFilePath,
   pipelineSource,
@@ -195,6 +244,20 @@ export function usePipelineEditor({
   const [saving, setSaving] = useState<boolean>(false);
   // Set synchronously so a save started before the next render is refused.
   const savingRef = useRef(false);
+  const [localReconciliation, setReconciliationRequired] =
+    useState<PipelineDraftReconciliation | null>(null);
+  const reconciliationRequiredRef = useRef<PipelineDraftReconciliation | null>(
+    null,
+  );
+  const [reconciliationMode, setReconciliationMode] = useState<
+    'check' | 'reload' | null
+  >(null);
+  const reconciliationModeRef = useRef<typeof reconciliationMode>(null);
+  const reconciling = reconciliationMode !== null;
+  const [reconciliationError, setReconciliationError] = useState<string | null>(
+    null,
+  );
+  const targetEpochRef = useRef(0);
   const lastSaveErrorRef = useRef<string | null>(null);
   const lastSaveError = useCallback(
     (): string | null => lastSaveErrorRef.current,
@@ -231,10 +294,41 @@ export function usePipelineEditor({
   const persistedIdRef = useRef<string | undefined>(pipelineId ?? undefined);
 
   const isReadonly: boolean = pipelineInfo?.readonly ?? false;
+  const ownerKey = useWorkspaceContextStore((store) =>
+    serializeWorkspaceContext(store.state.context),
+  );
+  const definitionId = pipelineInfo
+    ? pipelineInfo.source === 'user'
+      ? pipelineInfo.id
+      : undefined
+    : !sharedRemoteId && !(cwd && pipelineFilePath) && pipelineSource === 'user'
+      ? (pipelineId ?? undefined)
+      : undefined;
+  const rememberedReconciliation = useSyncExternalStore(
+    subscribeWorkflowDraftReconciliation,
+    () => findWorkflowDraftReconciliation(ownerKey, draftKey, definitionId),
+  );
+  const reconciliationRequired =
+    rememberedReconciliation?.reconciliation ?? localReconciliation;
+  const readRememberedReconciliation = useCallback(
+    () =>
+      findWorkflowDraftReconciliation(
+        selectedOwnerKey(),
+        draftKey,
+        definitionId,
+      ),
+    [draftKey, definitionId],
+  );
 
   // Load pipeline on mount
   useEffect(() => {
     let cancelled = false;
+    targetEpochRef.current += 1;
+    reconciliationRequiredRef.current = null;
+    setReconciliationRequired(null);
+    setReconciliationError(null);
+    reconciliationModeRef.current = null;
+    setReconciliationMode(null);
 
     async function load(): Promise<void> {
       setLoading(true);
@@ -256,16 +350,37 @@ export function usePipelineEditor({
       }
 
       try {
+        const startingOwner = selectedOwnerKey();
+        const { accountEpoch } = useWorkspaceContextStore.getState();
         // Source dispatch lives in `lib/pipelineDocument` so the editor and the
         // Pipelines-page row Share flow load definitions identically.
-        const loaded = await loadPipelineDocument({
+        const locator: PipelineDocumentLocator = {
           pipelineId,
           cwd,
           pipelineFilePath,
           pipelineSource,
           sharedRemoteId,
-        });
+          includeDraftReconciliation: true,
+        };
+        let ownerSelection = captureWorkflowOwnerSelection();
+        let loaded = await loadPipelineDocument(locator);
+        while (
+          !cancelled &&
+          !ownerSelection.isCurrent() &&
+          selectedOwnerKey() === startingOwner &&
+          useWorkspaceContextStore.getState().accountEpoch === accountEpoch
+        ) {
+          ownerSelection = captureWorkflowOwnerSelection();
+          loaded = await loadPipelineDocument(locator);
+        }
         if (cancelled) return;
+        if (!ownerSelection.isCurrent()) {
+          setPipeline(null);
+          setPipelineInfo(null);
+          setError('Workspace changed while loading the workflow.');
+          setLoading(false);
+          return;
+        }
 
         if (loaded.error !== undefined || !loaded.data) {
           setError(loaded.error ?? 'Failed to load workflow');
@@ -273,6 +388,17 @@ export function usePipelineEditor({
           return;
         }
         const pipelineData: PipelineData = loaded.data;
+        const pending = pipelineData.draftReconciliation;
+        if (pending?.reason === 'registry_unavailable') {
+          reconciliationRequiredRef.current = pending;
+          setReconciliationRequired(pending);
+        } else if (pending?.draftKey !== undefined) {
+          rememberWorkflowDraftReconciliation(
+            pending.draftKey,
+            ownerSelection.ownerKey,
+            pending,
+          );
+        }
 
         const content: Pipeline = { ...pipelineData.content };
         // Normalize: editable pipelines should not carry readonly in their content
@@ -299,8 +425,16 @@ export function usePipelineEditor({
     void load();
     return (): void => {
       cancelled = true;
+      targetEpochRef.current += 1;
     };
-  }, [cwd, pipelineFilePath, pipelineId, pipelineSource, sharedRemoteId]);
+  }, [
+    cwd,
+    draftKey,
+    pipelineFilePath,
+    pipelineId,
+    pipelineSource,
+    sharedRemoteId,
+  ]);
 
   // Derived: validation
   const validation: ValidationIssue[] = useMemo(
@@ -327,7 +461,13 @@ export function usePipelineEditor({
   const hasErrors: boolean = validation.some(
     (v: ValidationIssue): boolean => v.type === 'error',
   );
-  const canSave: boolean = !isReadonly && !hasErrors && isDirty && !saving;
+  const canSave: boolean =
+    !isReadonly &&
+    !hasErrors &&
+    isDirty &&
+    !saving &&
+    !reconciling &&
+    reconciliationRequired === null;
 
   // Push to history before making a change
   const pushHistory = useCallback((current: Pipeline): void => {
@@ -338,6 +478,7 @@ export function usePipelineEditor({
   // Apply a mutation to the pipeline
   const applyMutation = useCallback(
     (mutator: (p: Pipeline) => Pipeline): void => {
+      if (reconciliationModeRef.current === 'reload') return;
       draftRevisionRef.current += 1;
       setPipeline((prev: Pipeline | null): Pipeline | null => {
         if (!prev) return prev;
@@ -592,6 +733,7 @@ export function usePipelineEditor({
   // Replace entire pipeline (used by raw YAML view)
   const replaceEntirePipeline = useCallback(
     (newPipeline: Pipeline): void => {
+      if (reconciliationModeRef.current === 'reload') return;
       applyMutation((): Pipeline => newPipeline);
     },
     [applyMutation],
@@ -602,6 +744,7 @@ export function usePipelineEditor({
   const canRedo: boolean = futureRef.current.length > 0;
 
   const undo = useCallback((): void => {
+    if (reconciliationModeRef.current === 'reload') return;
     draftRevisionRef.current += 1;
     setPipeline((current: Pipeline | null): Pipeline | null => {
       if (!current || pastRef.current.length === 0) return current;
@@ -614,6 +757,7 @@ export function usePipelineEditor({
   }, []);
 
   const redo = useCallback((): void => {
+    if (reconciliationModeRef.current === 'reload') return;
     draftRevisionRef.current += 1;
     setPipeline((current: Pipeline | null): Pipeline | null => {
       if (!current || futureRef.current.length === 0) return current;
@@ -691,19 +835,225 @@ export function usePipelineEditor({
     },
     [clearScheduleRefusal],
   );
-  // Save
+  const hasReconciliationRequired = useCallback(
+    (): boolean =>
+      reconciliationRequiredRef.current !== null ||
+      readRememberedReconciliation() !== null,
+    [readRememberedReconciliation],
+  );
+
+  const isReloading = useCallback(
+    (): boolean => reconciliationModeRef.current === 'reload',
+    [],
+  );
+
+  const latchReconciliation = useCallback(
+    (reconciliation: PipelinePromotedReconciliation): void => {
+      const pendingDraftKey = reconciliation.draftKey ?? draftKey;
+      if (pendingDraftKey !== undefined) {
+        rememberWorkflowDraftReconciliation(
+          pendingDraftKey,
+          selectedOwnerKey(),
+          reconciliation,
+        );
+      } else {
+        reconciliationRequiredRef.current = reconciliation;
+        setReconciliationRequired(reconciliation);
+      }
+      setReconciliationError(null);
+      lastSaveErrorRef.current = WORKFLOW_RECONCILIATION_REQUIRED_MESSAGE;
+      setError(null);
+    },
+    [draftKey],
+  );
+
+  const reloadReconciled =
+    useCallback(async (): Promise<PipelineInfo | null> => {
+      const remembered = readRememberedReconciliation();
+      const pending =
+        remembered?.reconciliation ?? reconciliationRequiredRef.current;
+      if (
+        !pending ||
+        reconciliationModeRef.current !== null ||
+        savingRef.current
+      )
+        return null;
+      const epoch = targetEpochRef.current;
+      const ownerSelection = captureWorkflowOwnerSelection();
+      reconciliationModeRef.current =
+        pending.reason === 'registry_unavailable' ? 'check' : 'reload';
+      setReconciliationMode(reconciliationModeRef.current);
+      setReconciliationError(null);
+      try {
+        const loaded = await loadPipelineDocument({
+          pipelineId: pending.id,
+          pipelineSource: 'user',
+          includeDraftReconciliation: true,
+        });
+        if (epoch !== targetEpochRef.current || !ownerSelection.isCurrent())
+          return null;
+        if (loaded.error !== undefined || !loaded.data) {
+          setReconciliationError(
+            loaded.error ?? 'Could not reload the saved workflow.',
+          );
+          return null;
+        }
+        const liveRevision = loaded.data.info.revision ?? 0;
+        const checked = loaded.data.draftReconciliation;
+        if (checked?.reason === 'registry_unavailable') {
+          setReconciliationError(
+            'Could not verify the saved workflow. Try again.',
+          );
+          return null;
+        }
+        if (pending.reason === 'registry_unavailable') {
+          // Checking availability leaves the editor's buffers intact. An
+          // actual conflict or newer revision still needs an explicit reload.
+          const loadedRevision = pipelineInfo?.revision ?? 0;
+          const next: PipelineDraftReconciliation | null =
+            checked ??
+            (liveRevision !== loadedRevision
+              ? {
+                  id: pending.id,
+                  kind: 'upsert',
+                  reason: 'revision_conflict',
+                  baseRevision: loadedRevision,
+                  latestRevision: liveRevision,
+                  reconciliationRequired: true,
+                }
+              : null);
+          reconciliationRequiredRef.current = next;
+          setReconciliationRequired(next);
+          lastSaveErrorRef.current = null;
+          const assistant = usePipelineAssistantScopeStore.getState();
+          if (assistant.scopeId === null) assistant.requestRetry();
+          return null;
+        }
+        const pendingDraftKey =
+          checked?.draftKey ??
+          pending.draftKey ??
+          remembered?.draftKey ??
+          draftKey;
+        if (checked !== undefined || pendingDraftKey !== undefined) {
+          const pipelineEditorApi = window.api?.pipelineEditor;
+          if (
+            pendingDraftKey === undefined ||
+            !pipelineEditorApi?.acknowledgeWorkflowDraftReconciliation
+          ) {
+            setReconciliationError(
+              'Could not acknowledge workflow reconciliation.',
+            );
+            return null;
+          }
+          await pipelineEditorApi.acknowledgeWorkflowDraftReconciliation({
+            draftKey: pendingDraftKey,
+            definitionId: pending.id,
+            reconciledRevision: liveRevision,
+          });
+          acknowledgeRememberedWorkflowDraftReconciliation(
+            pendingDraftKey,
+            ownerSelection.ownerKey,
+            pending,
+          );
+          if (epoch !== targetEpochRef.current || !ownerSelection.isCurrent())
+            return null;
+        }
+        const content: Pipeline = { ...loaded.data.content };
+        if (!loaded.data.info.readonly) {
+          delete content.readonly;
+        }
+        reconciliationRequiredRef.current = null;
+        setReconciliationRequired(null);
+        setReconciliationError(null);
+        setError(null);
+        lastSaveErrorRef.current = null;
+        setPipeline(content);
+        setPipelineInfo(loaded.data.info);
+        persistedIdRef.current = loaded.data.info.id;
+        baselineRef.current = JSON.stringify(content);
+        savedPipelineRef.current = content;
+        deferredRetitleRef.current = [];
+        setBaselineRevision((revision) => revision + 1);
+        pastRef.current = [];
+        futureRef.current = [];
+        return loaded.data.info;
+      } catch (err: unknown) {
+        const failure = toAppError(err);
+        if (epoch === targetEpochRef.current) {
+          setReconciliationError(
+            failure?.detail.message.trim() ||
+              (err instanceof Error ? err.message : String(err)),
+          );
+        }
+        return null;
+      } finally {
+        if (epoch === targetEpochRef.current) {
+          reconciliationModeRef.current = null;
+          setReconciliationMode(null);
+        }
+      }
+    }, [draftKey, pipelineInfo?.revision, readRememberedReconciliation]);
+
+  const holdSave = useCallback(
+    (operation: 'save' | 'discard' = 'save'): (() => void) | null => {
+      const ownerKey = selectedOwnerKey();
+      const lockKey =
+        draftKey === undefined
+          ? undefined
+          : JSON.stringify([ownerKey, draftKey]);
+      if (
+        savingRef.current ||
+        reconciliationModeRef.current !== null ||
+        (lockKey !== undefined && heldWorkflowDrafts.has(lockKey)) ||
+        (operation === 'save' && hasReconciliationRequired())
+      )
+        return null;
+
+      if (
+        operation === 'save' &&
+        draftKey !== undefined &&
+        persistedIdRef.current === undefined
+      ) {
+        const target = resolvePromotedWorkflowDraftTarget(
+          { kind: 'pipeline', pipelineId: null, draftKey },
+          ownerKey,
+        );
+        if (target.kind === 'pipeline' && target.pipelineId !== null) {
+          lastSaveErrorRef.current = WORKFLOW_DRAFT_ALREADY_SAVED_MESSAGE;
+          return null;
+        }
+      }
+
+      if (lockKey !== undefined) heldWorkflowDrafts.add(lockKey);
+      savingRef.current = true;
+      lastSaveErrorRef.current = null;
+      setSaving(true);
+      let held = true;
+      return (): void => {
+        if (!held) return;
+        held = false;
+        if (lockKey !== undefined) heldWorkflowDrafts.delete(lockKey);
+        savingRef.current = false;
+        setSaving(false);
+      };
+    },
+    [draftKey, hasReconciliationRequired],
+  );
+
   const save = useCallback(
     async (
       pipelineOverride?: Pipeline,
       options?: PipelineSaveOptions,
     ): Promise<PipelineInfo | null> => {
-      const pipelineToSave = pipelineOverride ?? pipeline;
-      if (!pipelineToSave || isReadonly || saving || savingRef.current)
+      if (hasReconciliationRequired()) {
+        lastSaveErrorRef.current = WORKFLOW_RECONCILIATION_REQUIRED_MESSAGE;
         return null;
-
-      savingRef.current = true;
-      lastSaveErrorRef.current = null;
-      setSaving(true);
+      }
+      const pipelineToSave = pipelineOverride ?? pipeline;
+      if (!pipelineToSave || isReadonly) return null;
+      const release = holdSave();
+      if (release === null) return null;
+      const draftRevision = draftRevisionRef.current;
       try {
         // Shared pipeline path: serialize the in-memory pipeline back to YAML
         // (wrapped as `{ pipeline }` to mirror the canonical document shape)
@@ -755,8 +1105,42 @@ export function usePipelineEditor({
         const agentRequestedSave =
           options?.agentPipelineId !== undefined &&
           options.agentPipelineId === persistedIdRef.current;
+        const ownerSelection = captureWorkflowOwnerSelection();
+        const saveOwnerKey = ownerSelection.ownerKey;
+        let selectionRevision = ownerSelection.revision;
+        // CAN-8244 phase 02b: ensure the owner-matched draft scope is
+        // registered before forwarding `draftKey`, so retries recover cleanly
+        // after a transient initial scope registration failure while keeping
+        // the same draft key and current edits.
+        if (
+          draftKey !== undefined &&
+          window.api?.pipelineEditor?.resolveWorkflowChatScope !== undefined
+        ) {
+          const resolved =
+            await window.api.pipelineEditor.resolveWorkflowChatScope({
+              locator: { kind: 'draft', draftKey },
+              expectedOwner: saveOwnerKey,
+            });
+          selectionRevision = resolved.selectionRevision ?? selectionRevision;
+          if (!ownerSelection.isCurrent()) {
+            failSave('Workspace changed while saving.');
+            return null;
+          }
+          if (usePipelineAssistantScopeStore.getState().scopeId === null) {
+            usePipelineAssistantScopeStore.getState().requestRetry();
+          }
+        }
         const result = await window.pipelines.save({
           id: persistedIdRef.current,
+          ...(draftKey !== undefined
+            ? {
+                draftKey,
+                expectedDraftSelection: {
+                  owner: saveOwnerKey,
+                  revision: selectionRevision,
+                },
+              }
+            : {}),
           ...(expectedRevision === undefined ? {} : { expectedRevision }),
           name: toStore.name,
           description: toStore.description ?? '',
@@ -772,6 +1156,28 @@ export function usePipelineEditor({
         });
 
         if (!result.success) {
+          if (result.promotedPipeline?.reconciliationRequired) {
+            const pendingDraftKey =
+              result.promotedPipeline.draftKey ?? draftKey;
+            if (pendingDraftKey !== undefined) {
+              rememberWorkflowDraftReconciliation(
+                pendingDraftKey,
+                saveOwnerKey,
+                result.promotedPipeline,
+              );
+            }
+            if (!ownerSelection.isCurrent()) return null;
+            if (pendingDraftKey === undefined) {
+              reconciliationRequiredRef.current = result.promotedPipeline;
+              setReconciliationRequired(result.promotedPipeline);
+            }
+            setReconciliationError(null);
+            lastSaveErrorRef.current =
+              result.error ?? WORKFLOW_RECONCILIATION_REQUIRED_MESSAGE;
+            setError(null);
+            return null;
+          }
+          if (!ownerSelection.isCurrent()) return null;
           scheduleRefusalRef.current = result.scheduleRefusal
             ? {
                 kind: result.scheduleRefusal,
@@ -785,8 +1191,17 @@ export function usePipelineEditor({
           return null;
         }
 
+        if (draftKey !== undefined && result.data?.source === 'user') {
+          recordPromotedWorkflowDraft(
+            draftKey,
+            { kind: 'pipeline', pipelineId: result.data.id, source: 'user' },
+            saveOwnerKey,
+          );
+        }
+        if (!ownerSelection.isCurrent()) return null;
+        const editedWhileSaving = draftRevisionRef.current !== draftRevision;
         setError(null);
-        setPipeline(toStore);
+        if (!editedWhileSaving) setPipeline(toStore);
         if (result.data) {
           setPipelineInfo(result.data);
           persistedIdRef.current = result.data.id;
@@ -794,7 +1209,10 @@ export function usePipelineEditor({
 
         baselineRef.current = JSON.stringify(toStore);
         savedPipelineRef.current = toStore;
-        deferredRetitleRef.current = [];
+        deferredRetitleRef.current =
+          editedWhileSaving && stored && pipelineInfo.name !== toStore.name
+            ? [...deferredRetitleRef.current, pipelineInfo.name]
+            : [];
         setBaselineRevision((revision) => revision + 1);
         pastRef.current = [];
         futureRef.current = [];
@@ -803,11 +1221,19 @@ export function usePipelineEditor({
         failSave(err instanceof Error ? err.message : String(err));
         return null;
       } finally {
-        savingRef.current = false;
-        setSaving(false);
+        release();
       }
     },
-    [failSave, isReadonly, pipeline, pipelineInfo, saving, sharedRemoteId],
+    [
+      draftKey,
+      failSave,
+      hasReconciliationRequired,
+      holdSave,
+      isReadonly,
+      pipeline,
+      pipelineInfo,
+      sharedRemoteId,
+    ],
   );
 
   const adoptSaved = useCallback(
@@ -847,19 +1273,6 @@ export function usePipelineEditor({
     ],
     [pipelineInfo],
   );
-
-  const holdSave = useCallback((): (() => void) | null => {
-    if (savingRef.current) return null;
-    savingRef.current = true;
-    setSaving(true);
-    let held = true;
-    return (): void => {
-      if (!held) return;
-      held = false;
-      savingRef.current = false;
-      setSaving(false);
-    };
-  }, []);
 
   return {
     pipeline,
@@ -917,5 +1330,13 @@ export function usePipelineEditor({
     deferRetitleFrom,
     retitleFromNames,
     holdSave,
+    reconciliationRequired,
+    hasReconciliationRequired,
+    isReloading,
+    reconciling,
+    reloading: reconciliationMode === 'reload',
+    reconciliationError,
+    latchReconciliation,
+    reloadReconciled,
   };
 }

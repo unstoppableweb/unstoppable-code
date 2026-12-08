@@ -47,6 +47,7 @@ import { MessageImages } from './MessageImages';
 import { WorkflowMessageAttachments } from './WorkflowMessageAttachments';
 import { ChatMarkdownFileTargetContext } from './chat-markdown-file-target';
 import { PIPELINE_EDITOR_PROJECT_ID } from '@canopy/desktop-shared/types';
+import { isLegacyWorkflowArchiveScopeId } from '@canopy/protocol/chat-targets';
 import { CloudMessageMedia } from './CloudMessageMedia';
 import { hasCloudAttachments } from '@/cloud-chats/cloud-message-attachments';
 import { MutedUserBubblesContext } from './muted-user-bubbles-context';
@@ -107,9 +108,12 @@ export const UserBubble = memo(function UserBubble({
   // chat's attachments are the shared message media's (CAN-6775).
   const cloudAttachments = hasCloudAttachments(message.attachmentPaths);
   const fileTarget = useContext(ChatMarkdownFileTargetContext);
+  // A legacy workflow archive's attachments stay on MessageImages, which
+  // downloads them through the archived message reference.
   const isWorkflow =
     fileTarget?.projectId === PIPELINE_EDITOR_PROJECT_ID &&
-    fileTarget.worktreeId.startsWith('wf-');
+    fileTarget.worktreeId.startsWith('wf-') &&
+    !isLegacyWorkflowArchiveScopeId(fileTarget.worktreeId);
   const attachments = useSentAttachments(
     cloudAttachments || isWorkflow ? undefined : message.attachmentPaths,
   );
@@ -268,7 +272,12 @@ export const UserBubble = memo(function UserBubble({
             alone={!hasBody}
           />
         ) : attachments.length > 0 ? (
-          <MessageImages attachments={attachments} alone={!hasBody} />
+          <MessageImages
+            attachments={attachments}
+            alone={!hasBody}
+            chatId={originChatTabId}
+            messageId={message.id}
+          />
         ) : null
       }
     >

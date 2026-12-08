@@ -16,6 +16,14 @@ import { findBotSilentRuns, type BotSilentRun } from '@/lib/bots/bot-workspace';
 import { usePrimaryPresentationBot } from '@/components/bots/useBotWorkspace';
 import { isCreditHeldQueuedMessage } from '@canopy/ui-shared/lib/queued-message-force';
 import { isPairedComputerId } from '@canopy/protocol/authority-qualified-id';
+import {
+  usePairedChatVisualReads,
+  usePairedToolOutputReads,
+} from '@/components/activity/usePairedActivityReads';
+import {
+  pairedToolOutputReader,
+  pairedVisualRangeReader,
+} from '@/stores/chat/paired-computer/tool-output-seam';
 import { isWebCoreScope } from '@/lib/chat-authority';
 import {
   chatsOwnDelegationIds,
@@ -1032,7 +1040,9 @@ export function ChatMessageList({
     () => new Set(waitingDelegationIds),
     [waitingDelegationIds],
   );
-  const readToolOutput = useMemo<ToolOutputReader | null>(
+  const pairedToolOutputServed =
+    usePairedToolOutputReads(outputProjectId ?? '') === 'served';
+  const localReadToolOutput = useMemo<ToolOutputReader | null>(
     () =>
       outputProjectId &&
       outputWorktreeId &&
@@ -1077,6 +1087,34 @@ export function ChatMessageList({
       standaloneHistory,
     ],
   );
+  // A paired chat's full output is read from its computer (CAN-9186).
+  const readToolOutput = useMemo<ToolOutputReader | null>(
+    () =>
+      outputProjectId &&
+      outputWorktreeId &&
+      chatId &&
+      isPairedComputerId(outputProjectId)
+        ? pairedToolOutputReader(
+            pairedToolOutputServed &&
+              !archivedContainerId &&
+              !standaloneHistory,
+            {
+              projectId: outputProjectId,
+              worktreeId: outputWorktreeId,
+              chatId,
+            },
+          )
+        : localReadToolOutput,
+    [
+      outputProjectId,
+      outputWorktreeId,
+      chatId,
+      archivedContainerId,
+      standaloneHistory,
+      pairedToolOutputServed,
+      localReadToolOutput,
+    ],
+  );
   // A live chat can show its visuals in the worktree's Chat visuals panel; an
   // archived or history transcript has no panel beside it and keeps the dialog.
   const chatVisualsKey =
@@ -1095,39 +1133,42 @@ export function ChatMessageList({
       : null;
   // Share as artifact needs this window's share dialog host (CAN-8018).
   const shareHostAvailable = useArtifactShareHostAvailable();
-  const chatVisualHost = useMemo(
-    () =>
-      outputProjectId &&
-      !isBotProjectId(outputProjectId) &&
-      !isPairedComputerId(outputProjectId) &&
-      outputWorktreeId &&
-      chatId
-        ? createDesktopChatVisualHost(
-            {
-              projectId: outputProjectId,
-              worktreeId: outputWorktreeId,
-              chatId,
-              archivedContainerId,
-              standaloneHistory,
-            },
-            undefined,
-            undefined,
-            {
-              expandInPanel: chatVisualsKey !== null,
-              share: shareHostAvailable,
-            },
-          )
-        : null,
-    [
-      outputProjectId,
-      outputWorktreeId,
+  const pairedChatVisualsServed =
+    usePairedChatVisualReads(outputProjectId ?? '') === 'served';
+  const chatVisualHost = useMemo(() => {
+    if (!outputProjectId || !outputWorktreeId || !chatId) return null;
+    const scope = {
+      projectId: outputProjectId,
+      worktreeId: outputWorktreeId,
       chatId,
-      archivedContainerId,
-      standaloneHistory,
-      chatVisualsKey,
-      shareHostAvailable,
-    ],
-  );
+    };
+    // A paired chat's visuals are read from its computer (CAN-9383). They open
+    // in the dialog: the Chat visuals panel and Share need a chat here.
+    if (isPairedComputerId(outputProjectId)) {
+      const readRange = pairedVisualRangeReader(
+        pairedChatVisualsServed && !archivedContainerId && !standaloneHistory,
+        scope,
+      );
+      return readRange ? createDesktopChatVisualHost(scope, readRange) : null;
+    }
+    return isBotProjectId(outputProjectId)
+      ? null
+      : createDesktopChatVisualHost(
+          { ...scope, archivedContainerId, standaloneHistory },
+          undefined,
+          undefined,
+          { expandInPanel: chatVisualsKey !== null, share: shareHostAvailable },
+        );
+  }, [
+    outputProjectId,
+    outputWorktreeId,
+    chatId,
+    archivedContainerId,
+    standaloneHistory,
+    chatVisualsKey,
+    shareHostAvailable,
+    pairedChatVisualsServed,
+  ]);
   const chatVisualOwners = useMemo(
     () =>
       chatVisualsKey === null ? [] : collectDesktopChatVisualOwners(messages),

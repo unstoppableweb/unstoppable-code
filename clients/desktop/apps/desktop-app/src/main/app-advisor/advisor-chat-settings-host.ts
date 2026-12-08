@@ -7,11 +7,13 @@ import type {
   AppAdvisorActionResponse,
   AppAdvisorUiStateSnapshot,
 } from '@canopy/desktop-shared/types';
+import type { ReadAppAdvisorPipelineAssistantContext } from '../ipc/app-advisor';
 import { getActiveDesktopRuntime } from '../canopy-runtime/desktop-runtime';
 import { LOCAL_DESKTOP_AUTHORITY_ID } from '../canopy-runtime/desktop-runtime-identity';
 import { getClaudeTerminalSessionService } from '../integration/claude-terminal-session-service';
 import { logMainProcessWarn } from '../lib/main-process-logging';
 import { advisorChatCommandId } from './advisor-chat-command-id';
+import { withWorkflowSettingsSelection } from '../pipeline-editor/workflow-settings-commit';
 import { mainAdvisorChatReadHost } from './advisor-chat-read-host';
 import type {
   AdvisorChatSettingAction,
@@ -28,6 +30,8 @@ import type {
 export function mainAdvisorChatSettingsHost(options: {
   chatId: string;
   readUiState: () => Promise<AppAdvisorUiStateSnapshot | null>;
+  readPipelineAssistantContext?: ReadAppAdvisorPipelineAssistantContext;
+  signal?: AbortSignal;
   getMainWindow: () => BrowserWindow | null;
   hasPresentationLease: () => Promise<boolean>;
   presentInMainWindow: (
@@ -37,11 +41,14 @@ export function mainAdvisorChatSettingsHost(options: {
   const reads = mainAdvisorChatReadHost({
     chatId: options.chatId,
     readUiState: options.readUiState,
+    ...(options.readPipelineAssistantContext
+      ? { readPipelineAssistantContext: options.readPipelineAssistantContext }
+      : {}),
   });
   return {
     readUiState: () => reads.readUiState(),
     readTabs: (projectId, worktreeId) => reads.readTabs(projectId, worktreeId),
-    pipelineAssistantScope: () => reads.pipelineAssistantScope(),
+    pipelineAssistantScope: (chatId) => reads.pipelineAssistantScope(chatId),
     locateCoworkChat: (projectId, chatId) =>
       reads.locateCoworkChat(projectId, chatId),
     isMainWindowOpen: () => {
@@ -50,36 +57,60 @@ export function mainAdvisorChatSettingsHost(options: {
     },
     hasPresentationLease: options.hasPresentationLease,
     presentInMainWindow: options.presentInMainWindow,
-    updateChat: async (request) => {
-      // The adapter requires the command id and both keys to match.
+    updateChat: (request) => {
       const commandId = advisorChatCommandId(request.idempotencyKey);
-      const result = CoreChatLifecycleResultSchema.parse(
-        await getActiveDesktopRuntime().instruction(
-          'core.chat.update',
-          CoreChatUpdateParamsSchema.parse({
-            projectId: request.projectId,
-            worktreeId: request.worktreeId,
-            commandId,
-            origin: 'desktop',
-            action: request.action,
-            _meta: { idempotencyKey: commandId },
-          }),
-          {
-            caller: {
-              principalId: 'local-desktop-user',
-              clientInstanceId: `agent-action:${options.chatId}`,
-              authorityId: LOCAL_DESKTOP_AUTHORITY_ID,
-              interfaceKind: 'mcp',
-              grants: ['core.chat.write'],
+      const apply = async (): ReturnType<
+        AdvisorChatSettingsHost['updateChat']
+      > => {
+        if (options.signal?.aborted)
+          return {
+            outcome: 'conflict',
+            reason: 'The settings action was cancelled.',
+          };
+        if (request.isCurrent?.() === false)
+          return {
+            outcome: 'conflict',
+            reason: 'The selected workflow owner changed.',
+          };
+        // The adapter requires the command id and both keys to match.
+        const result = CoreChatLifecycleResultSchema.parse(
+          await getActiveDesktopRuntime().instruction(
+            'core.chat.update',
+            CoreChatUpdateParamsSchema.parse({
+              projectId: request.projectId,
+              worktreeId: request.worktreeId,
+              commandId,
+              origin: 'desktop',
+              action: request.action,
+              _meta: { idempotencyKey: commandId },
+            }),
+            {
+              caller: {
+                principalId: 'local-desktop-user',
+                clientInstanceId: `agent-action:${options.chatId}`,
+                authorityId: LOCAL_DESKTOP_AUTHORITY_ID,
+                interfaceKind: 'mcp',
+                grants: ['core.chat.write'],
+              },
+              metadata: { idempotencyKey: commandId },
             },
-            metadata: { idempotencyKey: commandId },
-          },
-        ),
-      );
-      return {
-        outcome: result.outcome,
-        ...(result.reason ? { reason: result.reason } : {}),
+          ),
+        );
+        return {
+          outcome: result.outcome,
+          ...(result.reason ? { reason: result.reason } : {}),
+        };
       };
+      return request.isCurrent || request.isRouteCurrent
+        ? withWorkflowSettingsSelection(
+            {
+              ...request,
+              commandId,
+              ...(options.signal ? { signal: options.signal } : {}),
+            },
+            apply,
+          )
+        : apply();
     },
     applyLivePluginSelections: async (request) => {
       try {

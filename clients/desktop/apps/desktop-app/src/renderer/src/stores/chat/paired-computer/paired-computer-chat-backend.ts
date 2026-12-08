@@ -1,5 +1,8 @@
 import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
-import { IPC_CHANNELS } from '@canopy/desktop-shared/types';
+import {
+  IPC_CHANNELS,
+  type ChatVisualReadResult,
+} from '@canopy/desktop-shared/types';
 import type {
   ApprovalAutoResolvedEvent,
   ApprovalMode,
@@ -44,6 +47,11 @@ import type {
 import type { ChatInputDeliveryAction } from '@canopy/protocol/remote-control/shell';
 import { pairedComputerAddress } from '@/stores/remoteControlStore';
 import { deliverPairedPlansPush } from './activity-seam';
+import type {
+  PairedToolOutputRead,
+  PairedToolOutputSource,
+  PairedVisualRead,
+} from './tool-output-seam';
 import { isPairedSessionOver } from './connection-store';
 import {
   isCapabilityUnavailable,
@@ -114,7 +122,10 @@ import {
 import type { ChatResolvePlanExitResult } from '@canopy/app-core';
 import { resolveIpcOperationFailure } from '@/lib/ipc-operation-failure';
 import { createChatRecoveryHandlers } from '@canopy/ipc-canopy-client';
-import type { ChatPlanReviewApproval } from '@canopy/protocol/canopy-core';
+import {
+  CoreChatVisualReadResultSchema,
+  type ChatPlanReviewApproval,
+} from '@canopy/protocol/canopy-core';
 import {
   pluginCatalogFromResult,
   type RemoteControlChatTabPluginSelections,
@@ -275,6 +286,18 @@ export interface PairedComputerChatBackendCore {
     runId: string,
     agentId: string,
   ) => Promise<ActivityReadWorkflowAgentTranscriptResponse>;
+  /**
+   * One page of a paired tool result's full output (CAN-9186), where that
+   * computer announces `toolOutput`: named by ids and its reference only.
+   */
+  readonly readToolOutput: PairedToolOutputSource['read'];
+  /** Stops a paired tool output read; a request already settled ignores it. */
+  readonly cancelToolOutput: PairedToolOutputSource['cancel'];
+  /**
+   * One byte range of a paired tool result's visual (CAN-9383), where that
+   * computer announces `chatVisuals`: named by ids and its reference only.
+   */
+  readonly readVisual: PairedToolOutputSource['readVisual'];
   /**
    * Asks a paired task's computer to look up its pull request with its own
    * GitHub credentials (CAN-7778), where it announces `pullRequestReads`;
@@ -614,6 +637,10 @@ const ACTIVE_TURN_STATUSES: ReadonlySet<ChatRuntimeStatus> = new Set([
   'awaiting_input',
   'completing',
 ]);
+
+function isByteCount(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
+}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -2317,6 +2344,99 @@ export function createPairedComputerChatBackendCore(
     );
   }
 
+  function readToolOutput(
+    target: PairedChatTarget,
+    request: PairedToolOutputRead,
+  ): Promise<{ text: string; nextOffset?: number; byteLength: number }> {
+    const chat = parsePairedDeviceTarget(target);
+    const readFence = pairedReadFence();
+    const deviceFence = pairedDeviceReadFence(chat.deviceId);
+    return withHeldDevice(chat.deviceId, 'toolOutput', async (device) => {
+      let raw: unknown;
+      try {
+        raw = await device.api.invoke(
+          chat.deviceId,
+          IPC_CHANNELS.chatReadToolOutput,
+          [
+            {
+              projectId: chat.projectId,
+              worktreeId: chat.worktreeId,
+              chatId: chat.chatId,
+              ...request,
+            },
+          ],
+        );
+      } catch (error) {
+        // A read this side stopped waiting for, such as on its deadline,
+        // stops there too rather than holding the chat's turn.
+        cancelToolOutput(target, request.requestId);
+        throw error;
+      }
+      if (
+        pairedReadFence() !== readFence ||
+        pairedDeviceReadFence(chat.deviceId) !== deviceFence ||
+        !isRecord(raw) ||
+        typeof raw.text !== 'string' ||
+        !isByteCount(raw.byteLength) ||
+        (raw.nextOffset !== undefined &&
+          (!isByteCount(raw.nextOffset) || raw.nextOffset <= request.offset))
+      )
+        throw pairedComputerUnavailable('Paired computer tool output');
+      return requireConfirmedAccount({
+        text: raw.text,
+        byteLength: raw.byteLength,
+        ...(raw.nextOffset !== undefined ? { nextOffset: raw.nextOffset } : {}),
+      });
+    });
+  }
+
+  function readVisual(
+    target: PairedChatTarget,
+    request: PairedVisualRead,
+  ): Promise<ChatVisualReadResult> {
+    const chat = parsePairedDeviceTarget(target);
+    const readFence = pairedReadFence();
+    const deviceFence = pairedDeviceReadFence(chat.deviceId);
+    return withHeldDevice(chat.deviceId, 'chatVisuals', async (device) => {
+      const raw = await device.api.invoke(
+        chat.deviceId,
+        IPC_CHANNELS.chatReadVisual,
+        [
+          {
+            projectId: chat.projectId,
+            worktreeId: chat.worktreeId,
+            chatId: chat.chatId,
+            ...request,
+          },
+        ],
+      );
+      const reply = CoreChatVisualReadResultSchema.safeParse(raw);
+      if (
+        pairedReadFence() !== readFence ||
+        pairedDeviceReadFence(chat.deviceId) !== deviceFence ||
+        !reply.success ||
+        reply.data.length > request.limit
+      )
+        throw pairedComputerUnavailable('Paired computer chat visual');
+      return requireConfirmedAccount(reply.data);
+    });
+  }
+
+  function cancelToolOutput(
+    target: { readonly projectId: string },
+    requestId: string,
+  ): void {
+    const { deviceId } = parsePairedDeviceProject(target.projectId);
+    void withHeldDevice(deviceId, 'toolOutput', (device) =>
+      device.api.invoke(deviceId, IPC_CHANNELS.chatCancelToolOutput, [
+        { requestId },
+      ]),
+    ).catch((error: unknown) => {
+      // A cancel only stops a read early; the read settles either way.
+      reportClientAppError(error, { source: 'chat_tool_output.paired_cancel' });
+    });
+  }
+
   async function readPluginSelections(req: {
     readonly projectId: string;
     readonly worktreeId: string;
@@ -3101,6 +3221,9 @@ export function createPairedComputerChatBackendCore(
     refreshWorktreeSummary,
     readChatWorkflowRun,
     readChatWorkflowAgentTranscript,
+    readToolOutput,
+    cancelToolOutput,
+    readVisual,
     refreshPullRequest,
     onPrStatusPush: (cb) => addListener(prStatusPushListeners, cb),
     readTrackedPlans,

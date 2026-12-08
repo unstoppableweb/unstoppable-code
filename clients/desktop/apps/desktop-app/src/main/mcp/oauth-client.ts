@@ -5,7 +5,10 @@ import {
 } from './oauth-attempts';
 import { reportMainAppError } from '@canopy/desktop-instrumentation/electron/main';
 import { classifyFetchFailure } from '@canopy/desktop-shared/node/lib/app-error-classification';
-import { classifyError } from '@canopy/protocol/app-errors/classification';
+import {
+  classifyError,
+  readErrorClassification,
+} from '@canopy/protocol/app-errors/classification';
 import {
   createPkceChallenge,
   parseHttpUrl,
@@ -78,7 +81,16 @@ import { isNonPublicIpAddress } from './network-address';
 import { writeMcpOAuthCallbackPage } from './oauth-callback-page';
 import { getCanopyCloudBaseUrl } from '../canopy-cloud/config';
 import { noteMcpEgressHost } from '../local-only/mcp-egress-hosts';
+import { logMainProcessWarn } from '../lib/main-process-logging';
 import { reserveServerPort } from '../lib/loopback-listeners';
+import {
+  MCP_REMOTE_SIGN_IN_CREDENTIALS,
+  MCP_REMOTE_SIGN_IN_FAILED,
+  MCP_REMOTE_FORCED_SIGN_IN_REFUSED,
+  registerRemoteMcpSignIn,
+  signInPageCarriesCredentials,
+  type McpRemoteSignInTarget,
+} from './remote-sign-in';
 
 const OAUTH_STATE_TTL_MS = MCP_OAUTH_CALLBACK_TTL_MS;
 
@@ -189,6 +201,12 @@ export interface StartMcpOAuthFlowInput {
    * callback is refused, and nothing is saved, once `isLive()` is false.
    */
   presentation?: { isLive(): boolean };
+  /**
+   * CAN-7788: the paired computer whose window started this sign-in. Its
+   * browser opens the page and its loopback port catches the redirect; only
+   * its session may send the callback back. Nothing opens or listens here.
+   */
+  remote?: McpRemoteSignInTarget;
 }
 
 interface PendingMcpOAuthState {
@@ -207,6 +225,13 @@ interface PendingMcpOAuthState {
   callbackServer?: Server;
   callbackTimeout?: ReturnType<typeof setTimeout>;
   presentation?: { isLive(): boolean };
+  remote?: { target: McpRemoteSignInTarget; unregister: () => void };
+  /** Its callback saved a token. */
+  saved?: boolean;
+  /** Its callback ended in an error, recorded in its status. */
+  failed?: boolean;
+  /** A remote sign-in's token exchange; cancelling the sign-in aborts it. */
+  exchange?: AbortController;
 }
 
 interface ResolvedMcpOAuthConfig extends TokenRequestConfig {
@@ -253,12 +278,23 @@ function attemptKey(serverId: string, configId: string): string {
 export async function cancelMcpOAuthFlow(flowId: string): Promise<void> {
   const pending = pendingStates.get(flowId);
   pending?.attempt?.settle('cancelled');
+  pending?.exchange?.abort();
   pendingStates.delete(flowId);
   if (pending?.callbackTimeout) clearTimeout(pending.callbackTimeout);
+  endRemoteSignIn(pending);
   for (const [key, state] of Array.from(latestAttempts.entries())) {
     if (state === flowId) latestAttempts.delete(key);
   }
   await closeCallbackServer(pending?.callbackServer);
+}
+
+/** Tells the controller catching a remote sign-in's redirect to stop. */
+function endRemoteSignIn(pending: PendingMcpOAuthState | undefined): void {
+  const remote = pending?.remote;
+  if (!pending || !remote) return;
+  pending.remote = undefined;
+  remote.unregister();
+  remote.target.end(pending.state);
 }
 
 function isCurrentAttempt(pending: PendingMcpOAuthState): boolean {
@@ -387,7 +423,8 @@ async function cancelPendingFixedPortFlows(port: number): Promise<void> {
     buildProxyRedirectUri(port),
   ]);
   for (const [state, pending] of Array.from(pendingStates.entries())) {
-    if (!redirectUris.has(pending.redirectUri)) continue;
+    // A remote sign-in's redirect is caught on the other computer.
+    if (pending.remote || !redirectUris.has(pending.redirectUri)) continue;
     await cancelMcpOAuthFlow(state);
   }
 }
@@ -963,6 +1000,9 @@ async function recordOAuthCallbackError(
   pending: PendingMcpOAuthState,
   message: string,
 ): Promise<void> {
+  // A remote start whose open is still unacknowledged ends normally on it,
+  // unless a newer start or a cancel already replaced it.
+  pending.failed = isCurrentAttempt(pending);
   try {
     // Keyed attempts report their own failures; do not poison a previously usable grant.
     if (pending.attempt) return;
@@ -1360,7 +1400,18 @@ export async function startMcpOAuthFlow(
           oauth: { usePkce: true },
         };
 
-    if (input.force) {
+    // Another computer can't replace a working sign-in (CAN-9385); over an
+    // errored or expired one, its forced start is an ordinary sign-in.
+    if (
+      input.force &&
+      input.remote &&
+      usableSnapshot(
+        await getMcpOAuthToken(definition.id, input.config.id),
+        definition,
+      )
+    )
+      throw new Error(MCP_REMOTE_FORCED_SIGN_IN_REFUSED);
+    if (input.force && !input.remote) {
       await clearMcpOAuthToken(definition.id, input.config.id);
     } else if (input.rejectedOAuthTokenRevision === undefined) {
       let existingToken: string | null = null;
@@ -1456,6 +1507,15 @@ export async function startMcpOAuthFlow(
       'code_challenge',
       await createPkceChallenge(codeVerifier),
     );
+    // The page goes to another computer: never with this server's secrets,
+    // nor a token endpoint whose failure would carry them there.
+    if (
+      input.remote &&
+      [authorizationUrl, new URL(oauth.tokenUrl)].some(
+        signInPageCarriesCredentials,
+      )
+    )
+      throw new Error(MCP_REMOTE_SIGN_IN_CREDENTIALS);
 
     if (latestAttempts.get(key) !== state)
       throw new Error('Sign-in was canceled.');
@@ -1496,7 +1556,23 @@ export async function startMcpOAuthFlow(
     };
     try {
       assertStarting();
-      if (declaredCallbackPort !== undefined) {
+      if (input.remote) {
+        // The controller catches the redirect, on whichever port it names.
+        const remote = input.remote;
+        pending.remote = {
+          target: remote,
+          unregister: registerRemoteMcpSignIn(state, remote, {
+            complete: (
+              callbackUrl,
+            ): Promise<{ success: boolean; message: string }> =>
+              handleMcpOAuthCallback(callbackUrl, remote),
+            onEnded: (): void => {
+              void cancelMcpOAuthFlow(state);
+            },
+          }),
+        };
+        pendingStates.set(state, pending);
+      } else if (declaredCallbackPort !== undefined) {
         await replaceFixedCallbackServer(
           callbackPort,
           pending,
@@ -1515,7 +1591,19 @@ export async function startMcpOAuthFlow(
         );
       }
       if (!isCurrentAttempt(pending)) throw new Error('Sign-in was canceled.');
-      if (input.attempt) {
+      if (input.remote) {
+        await input.remote.open({
+          serverId: definition.id,
+          authorizeUrl: url,
+          redirectUri,
+          state,
+        });
+        // Its callback may already have saved the token (silent sign-in).
+        if (pending.saved) return { status: 'completed', flowId: state };
+        // Or its callback failed first: the status poll shows why.
+        if (!isCurrentAttempt(pending) && !pending.failed)
+          throw new Error('Sign-in was canceled.');
+      } else if (input.attempt) {
         const { openExternalGuarded } = await import('../lib/open-external');
         await assertCurrentBinding();
         if (!isCurrentAttempt(pending))
@@ -1525,9 +1613,10 @@ export async function startMcpOAuthFlow(
       } else if (input.browser !== 'embedded') await openExternalUrl(url);
       return { status: 'started', authorizationUrl: url, flowId: state };
     } catch (error) {
-      pendingStates.delete(state);
+      if (pendingStates.get(state) === pending) pendingStates.delete(state);
       pending.callbackServer?.close();
       if (pending.callbackTimeout) clearTimeout(pending.callbackTimeout);
+      endRemoteSignIn(pending);
       throw error;
     }
   } finally {
@@ -1552,14 +1641,20 @@ export function setMcpOAuthSettledListener(
   oauthSettledListener = listener;
 }
 
+/**
+ * Completes a sign-in from its redirect. A sign-in a paired computer started
+ * completes only from that computer's callback (`via`), and a local one only
+ * from this computer's own listeners.
+ */
 export async function handleMcpOAuthCallback(
   url: URL,
+  via?: McpRemoteSignInTarget,
 ): Promise<{ success: boolean; message: string }> {
   const state = url.searchParams.get('state');
   const target = state ? pendingStates.get(state) : undefined;
   let result: { success: boolean; message: string } | undefined;
   try {
-    result = await handleMcpOAuthCallbackInternal(url);
+    result = await handleMcpOAuthCallbackInternal(url, via);
     return result;
   } finally {
     oauthSettledListener?.({
@@ -1573,6 +1668,7 @@ export async function handleMcpOAuthCallback(
 
 async function handleMcpOAuthCallbackInternal(
   url: URL,
+  via: McpRemoteSignInTarget | undefined,
 ): Promise<{ success: boolean; message: string }> {
   pruneExpiredStates();
   const state = url.searchParams.get('state');
@@ -1581,7 +1677,12 @@ async function handleMcpOAuthCallbackInternal(
   }
 
   const pending = pendingStates.get(state);
-  if (!pending || pending.processing || !isCurrentAttempt(pending)) {
+  if (
+    !pending ||
+    pending.processing ||
+    !isCurrentAttempt(pending) ||
+    pending.remote?.target !== via
+  ) {
     return {
       success: false,
       message: 'OAuth login state expired or invalid.',
@@ -1639,7 +1740,17 @@ async function handleMcpOAuthCallbackInternal(
         body.set('code_verifier', pending.codeVerifier);
       }
 
-      const token = await requestToken(pending.oauth, body);
+      // A remote exchange ends when its sign-in does, and within the timeout.
+      if (via) pending.exchange = new AbortController();
+      const token = await requestToken(
+        pending.oauth,
+        body,
+        pending.exchange &&
+          AbortSignal.any([
+            pending.exchange.signal,
+            AbortSignal.timeout(OAUTH_HTTP_TIMEOUT_MS),
+          ]),
+      );
       // An authorization-code exchange can represent a different principal.
       // Never pair its access token with a refresh grant from the previous
       // authorization when the provider omits a new refresh token. Google is
@@ -1676,6 +1787,7 @@ async function handleMcpOAuthCallbackInternal(
       if (!saved || !isCurrentAttempt(pending))
         return { success: false, message: 'Login was canceled.' };
       status = 'completed';
+      pending.saved = true;
       return { success: true, message: 'OAuth login completed.' };
     } catch (callbackError: unknown) {
       reportTokenFailure(callbackError, 'mcp.oauth.exchange');
@@ -1683,11 +1795,16 @@ async function handleMcpOAuthCallbackInternal(
         callbackError instanceof Error
           ? callbackError.message
           : 'OAuth token exchange failed.';
-      await recordOAuthCallbackError(pending, message);
-      return {
-        success: false,
-        message,
-      };
+      // Another computer reads the reply and this status: it gets fixed copy.
+      // The provider's text goes nowhere; the log keeps its category.
+      const shown = via ? MCP_REMOTE_SIGN_IN_FAILED : message;
+      if (via)
+        logMainProcessWarn('Remote MCP sign-in exchange failed', {
+          category:
+            readErrorClassification(callbackError)?.code ?? 'unclassified',
+        });
+      await recordOAuthCallbackError(pending, shown);
+      return { success: false, message: shown };
     }
   } finally {
     pending.attempt?.settle(status);

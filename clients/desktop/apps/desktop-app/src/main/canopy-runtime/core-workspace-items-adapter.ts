@@ -5,6 +5,10 @@ import {
   LegacyPipelineEditorScopeReadOnlyError,
   isLegacyPipelineEditorScope,
 } from '../lib/legacy-pipeline-editor-scope';
+import {
+  isReadOnlyWorkflowArchiveScope,
+  WORKFLOW_ARCHIVE_READ_ONLY_MESSAGE,
+} from '../lib/retired-chat-scope-guard';
 import { randomBytes } from 'node:crypto';
 import { join } from 'node:path';
 import {
@@ -324,6 +328,17 @@ export const desktopWorkspaceAttachmentsHost: CoreWorkspaceAttachmentsHost = {
         },
         new LegacyPipelineEditorScopeReadOnlyError(),
       );
+    if (
+      scope.worktreeId !== null &&
+      isReadOnlyWorkflowArchiveScope(scope.workspaceId, scope.worktreeId)
+    ) {
+      throw new CanopyOperationError({
+        kind: 'failed_precondition',
+        code: 'core.workspace.item.readOnlyScope',
+        message: WORKFLOW_ARCHIVE_READ_ONLY_MESSAGE,
+        retry: { kind: 'never' },
+      });
+    }
     // CAN-8244 phase 01f2: checked before the import's idempotency replay,
     // so a replayed receipt reaches only the pinned owner too.
     const workflowScopeId = workflowAttachmentScopeId(scope);

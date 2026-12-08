@@ -92,6 +92,7 @@ export interface PipelineDocumentLocator {
   pipelineFilePath?: string;
   pipelineSource?: StoredPipelineSource;
   sharedRemoteId?: string;
+  includeDraftReconciliation?: true;
 }
 
 /**
@@ -393,8 +394,14 @@ async function invokePipelineDocumentLoad(
   port: PipelineReadPort,
   locator: PipelineDocumentLocator,
 ): Promise<PipelineDocumentResult> {
-  const { pipelineId, cwd, pipelineFilePath, pipelineSource, sharedRemoteId } =
-    locator;
+  const {
+    pipelineId,
+    cwd,
+    pipelineFilePath,
+    pipelineSource,
+    sharedRemoteId,
+    includeDraftReconciliation,
+  } = locator;
 
   if (sharedRemoteId) {
     // Load via the dedicated shared-get IPC. The handler will return a typed
@@ -420,12 +427,18 @@ async function invokePipelineDocumentLoad(
           cwd,
           filePath: pipelineFilePath,
         })
-      : pipelineSource
+      : includeDraftReconciliation
         ? await port.pipelines.get({
             id: pipelineId,
-            source: pipelineSource,
+            ...(pipelineSource === undefined ? {} : { source: pipelineSource }),
+            includeDraftReconciliation,
           })
-        : await port.pipelines.get(pipelineId);
+        : pipelineSource
+          ? await port.pipelines.get({
+              id: pipelineId,
+              source: pipelineSource,
+            })
+          : await port.pipelines.get(pipelineId);
 
   if (!result.success || !result.data) {
     return { error: result.error ?? DEFAULT_LOAD_ERROR };

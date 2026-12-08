@@ -351,6 +351,7 @@ import { chatCloseBlockReason } from '../agents/background-work';
 import { dispatchAppAdvisorChatMessage } from '../app-advisor/chat-service';
 
 import { dispatchPipelineEditorChatMessage } from '../pipeline-editor/chat-service';
+import { WorkflowChatSendRefusedError } from '../pipeline-editor/workflow-send-refusal';
 import { resetChatToPoint } from '../lib/chat-reset-to-point';
 import { assertWritableScope } from '../lib/read-only-scope';
 import { assertChatScopeAcceptsTurns } from '../lib/retired-chat-scope-guard';
@@ -1854,7 +1855,11 @@ async function normalizeCanonicalModelSelection(
       ? options.interfaceModeOverride
       : (previousTab.interfaceMode ?? null);
   if (options.interfaceModeOverride === undefined) {
-    if (providerType !== 'claude' || executionHarness !== 'claude') {
+    if (
+      providerType !== 'claude' ||
+      executionHarness !== 'claude' ||
+      req.projectId === PIPELINE_EDITOR_PROJECT_ID
+    ) {
       interfaceMode = null;
     } else if (
       providerChanged &&
@@ -1904,7 +1909,14 @@ async function prepareSendModel(
         await readCanonicalChatTab(req.projectId, req.worktreeId, req.chatId),
         remote,
       ),
-  );
+  ).catch((error: unknown): never => {
+    if (
+      isPipelineEditorTurnTarget(req.projectId, req.worktreeId) &&
+      error instanceof AgentModelSelectionError
+    )
+      throw new WorkflowChatSendRefusedError(error.message);
+    throw error;
+  });
 }
 
 /**
@@ -4880,9 +4892,10 @@ export function registerChatHandlers(
               reason: error.reason,
             },
           };
-        // Cowork, App Advisor and Pipeline Editor sends all refuse before
-        // saving (CAN-6701), so this answer hands the draft back for each.
-        if (isModelGatewayRefusal(error))
+        if (
+          error instanceof WorkflowChatSendRefusedError ||
+          isModelGatewayRefusal(error)
+        )
           return {
             refusedSend: { code: error.code, message: error.message },
           };
@@ -4893,6 +4906,14 @@ export function registerChatHandlers(
         throw error;
       }
     }),
+    {
+      onWorkflowScopeAccessDenied: (error) => {
+        const refusal = new WorkflowChatSendRefusedError(error.message);
+        return {
+          refusedSend: { code: refusal.code, message: refusal.message },
+        };
+      },
+    },
   );
 
   // The composer's usage popover asks for the live session's context

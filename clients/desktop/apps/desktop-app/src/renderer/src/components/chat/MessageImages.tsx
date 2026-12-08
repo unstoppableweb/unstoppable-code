@@ -13,6 +13,9 @@ import { isCloudAttachmentPath } from '@/cloud-chats/cloud-chat-attachments';
 import { useWorkspaceAccess } from '@/lib/workspace-access';
 import { useGitHubStore } from '@/stores/githubStore';
 import { isPairedComputerId } from '@canopy/protocol/authority-qualified-id';
+import { isLegacyWorkflowArchiveScopeId } from '@canopy/protocol/chat-targets';
+import { PIPELINE_EDITOR_PROJECT_ID } from '@canopy/desktop-shared/types';
+import { captureWorkflowOwnerSelection } from '@/components/pipeline/pipelineAssistantScope';
 import { ChatMarkdownFileTargetContext } from './chat-markdown-file-target';
 
 /**
@@ -28,10 +31,14 @@ import { ChatMarkdownFileTargetContext } from './chat-markdown-file-target';
 export function MessageImages({
   attachments,
   alone = false,
+  chatId,
+  messageId,
 }: {
   readonly attachments: readonly SentAttachment[];
   /** The message has no text under the row. */
   readonly alone?: boolean;
+  readonly chatId?: string;
+  readonly messageId?: string;
 }): JSX.Element | null {
   const addToast = useGitHubStore((state) => state.addToast);
   const {
@@ -45,10 +52,40 @@ export function MessageImages({
   const chatTarget = useContext(ChatMarkdownFileTargetContext);
   const isPairedScope =
     chatTarget !== null && isPairedComputerId(chatTarget.projectId);
+  const workflowArchive =
+    chatTarget !== null &&
+    chatTarget.projectId === PIPELINE_EDITOR_PROJECT_ID &&
+    isLegacyWorkflowArchiveScopeId(chatTarget.worktreeId);
   const open = useCallback(
     (absolutePath: string): void => {
       if (isPairedScope) return;
-      void window.api.openExternalFile({ absolutePath }).catch(() => {
+      void (async (): Promise<void> => {
+        if (!workflowArchive || !chatTarget) {
+          await window.api.openExternalFile({ absolutePath });
+          return;
+        }
+        if (!chatId || !messageId) return;
+        const selection = captureWorkflowOwnerSelection();
+        const result = await window.api.readFileDocumentBytes({
+          absolutePath,
+          workspaceTarget: chatTarget,
+          workflowArchiveAttachment: { chatId, messageId },
+        });
+        if (!selection.isCurrent()) return;
+        if (result.status !== 'ready')
+          throw new Error('Attachment unavailable');
+        // Download inert bytes. The archive viewer never executes a document.
+        const url = URL.createObjectURL(
+          new Blob([Uint8Array.from(result.bytes)], {
+            type: 'application/octet-stream',
+          }),
+        );
+        const link = document.createElement('a');
+        link.href = url;
+        link.download = result.filename;
+        link.click();
+        URL.revokeObjectURL(url);
+      })().catch(() => {
         addToast(
           `Couldn't open ${getFilenameFromPath(absolutePath)}.`,
           'error',
@@ -57,7 +94,7 @@ export function MessageImages({
         );
       });
     },
-    [addToast, isPairedScope],
+    [addToast, chatId, chatTarget, isPairedScope, messageId, workflowArchive],
   );
   // The message's images and videos, in attach order: the viewer's set. A
   // cloud chat's attachment has no file on this computer to show. A video is
@@ -129,7 +166,7 @@ export function MessageImages({
                 key: absolutePath,
                 name,
                 ...(onOpen === undefined ? {} : { onOpen }),
-                ...(isPairedScope
+                ...(isPairedScope || workflowArchive
                   ? {}
                   : {
                       onHoverStart: (anchor): void =>

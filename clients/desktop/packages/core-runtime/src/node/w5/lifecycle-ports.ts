@@ -874,4 +874,12 @@ export interface W5LifecycleJournalPort {
   save(record: DestructiveRecoveryRecord): Promise<void>;
   /** Reads every journal without following aliases or changing evidence. */
   inspect(): Promise<DestructiveJournalInspection>;
+  /**
+   * Removes the copy of the stranded record a worktree discard superseded
+   * (CAN-5334), once every target is gone; only that worktree's copy.
+   */
+  retireSuperseded(
+    target: WorktreeRecordTarget,
+    operationId: string,
+  ): Promise<void>;
 }

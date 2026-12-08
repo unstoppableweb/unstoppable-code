@@ -79,7 +79,7 @@ async function registryPinnedOwner(
   // Deferred: the registry pulls in the vault and its OS secure storage.
   const { getWorkflowChatRegistry } = await import('./workflow-chat-registry');
   const scope = await getWorkflowChatRegistry().getWorkflowChatScope(scopeId);
-  return scope?.owner ?? null;
+  return scope?.locator?.kind === 'library' ? null : (scope?.owner ?? null);
 }
 
 /**
@@ -148,6 +148,8 @@ let lastSelectedOwner: WorkspaceContext | null = null;
 let selectedOwnerReader: (() => WorkspaceContext | null) | null = null;
 /** The selection's revision, bumped by every switch, even back to an owner. */
 let selectionRevisionReader: (() => number) | null = null;
+let selectionLockRunner: (<T>(run: () => Promise<T>) => Promise<T>) | null =
+  null;
 
 function currentScopeInvalidationGeneration(scopeId: string): number {
   return Math.max(
@@ -236,13 +238,25 @@ export function selectedWorkflowSelectionRevisionNow(): number | null {
   return selectionRevisionReader?.() ?? null;
 }
 
+/**
+ * Runs `run` serialized against workspace selection changes when main has
+ * installed a selection lock, so a check-and-commit cannot race a switch.
+ */
+export function withWorkflowScopeSelectionLock<T>(
+  run: () => Promise<T>,
+): Promise<T> {
+  return selectionLockRunner ? selectionLockRunner(run) : run();
+}
+
 /** Main installs a synchronous reader of the selected owner at startup. */
 export function setWorkflowScopeSelectedOwnerReader(
   reader: (() => WorkspaceContext | null) | null,
   revisionReader: (() => number) | null = null,
+  selectionLock: (<T>(run: () => Promise<T>) => Promise<T>) | null = null,
 ): void {
   selectedOwnerReader = reader;
   selectionRevisionReader = reader ? revisionReader : null;
+  selectionLockRunner = reader ? selectionLock : null;
 }
 
 /**
@@ -317,6 +331,36 @@ export async function resolveWorkflowScopeOwners(
   );
 }
 
+/** The Library's sealed audit sidecars outlive the retired chat scope. */
+export async function assertRetainedLibraryAuditAccess(
+  projectId: string,
+  worktreeId: string | undefined,
+): Promise<void> {
+  if (!isWorkflowChatScope(projectId, worktreeId))
+    throw new WorkflowChatScopeAccessError();
+  const revision = selectedWorkflowSelectionRevisionNow();
+  const before = await lookupSelectedOwner();
+  const { getWorkflowChatRegistry } = await import('./workflow-chat-registry');
+  let pinned: WorkspaceContext | null;
+  try {
+    pinned = await getWorkflowChatRegistry().getLibraryAuditOwner(worktreeId);
+  } catch {
+    // A registry that cannot be read cannot authorize a Library audit row.
+    throw new WorkflowChatScopeAccessError();
+  }
+  const selected = await lookupSelectedOwner();
+  if (
+    !before ||
+    !pinned ||
+    !selected ||
+    !isSameWorkspaceContext(before, selected) ||
+    !isSameWorkspaceContext(pinned, selected) ||
+    selectedWorkflowSelectionRevisionNow() !== revision
+  ) {
+    throw new WorkflowChatScopeAccessError();
+  }
+}
+
 /**
  * The entries the selected owner may see, after every workflow scope they
  * name has been looked up, so none is hidden only because it was not yet.
@@ -339,7 +383,34 @@ export async function visibleWorkflowEntries<
     );
     await lookupSelectedOwner().catch(() => null);
   }
-  return withoutHiddenWorkflowEntries(entries);
+  const owner = selectedWorkflowOwnerKeyNow();
+  const revision = selectedWorkflowSelectionRevisionNow();
+  const retained = new Set<string>();
+  for (const scopeId of scopes) {
+    if (isWorkflowScopeVisibleNow(PIPELINE_EDITOR_PROJECT_ID, scopeId))
+      continue;
+    try {
+      await assertRetainedLibraryAuditAccess(
+        PIPELINE_EDITOR_PROJECT_ID,
+        scopeId,
+      );
+      retained.add(scopeId);
+    } catch (error) {
+      if (!(error instanceof WorkflowChatScopeAccessError)) throw error;
+    }
+  }
+  if (
+    selectedWorkflowOwnerKeyNow() !== owner ||
+    selectedWorkflowSelectionRevisionNow() !== revision
+  )
+    throw new WorkflowChatScopeAccessError();
+  return entries.filter(
+    (entry) =>
+      entry.projectId === undefined ||
+      isWorkflowScopeVisibleNow(entry.projectId, entry.worktreeId) ||
+      (isWorkflowChatScope(entry.projectId, entry.worktreeId) &&
+        retained.has(entry.worktreeId)),
+  );
 }
 
 /**
@@ -733,8 +804,15 @@ export async function runWithWorkflowTurnOwner<Result>(
 export async function runWithWorkflowScopeAccess<Result>(
   scope: { projectId: string; worktreeId: string },
   run: () => Result | Promise<Result>,
+  onEntryDenied?: (error: WorkflowChatScopeAccessError) => Result,
 ): Promise<Result> {
-  await assertWorkflowChatScopeAccess(scope.projectId, scope.worktreeId);
+  try {
+    await assertWorkflowChatScopeAccess(scope.projectId, scope.worktreeId);
+  } catch (error: unknown) {
+    if (onEntryDenied && error instanceof WorkflowChatScopeAccessError)
+      return onEntryDenied(error);
+    throw error;
+  }
   const result = await run();
   await assertWorkflowChatScopeAccess(scope.projectId, scope.worktreeId);
   return result;

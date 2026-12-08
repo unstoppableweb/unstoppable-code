@@ -83,7 +83,10 @@ import {
   recordChatRestored,
   removeArchivedChatDelegateWatchers,
 } from '../lib/chat-archive-bookkeeping';
-import { getChatStateService } from '../services/chat-state-service';
+import {
+  getChatStateService,
+  type TrustedChatCommandExecutionOptions,
+} from '../services/chat-state-service';
 import { registerLedgerChatArchivedSource } from '../ledger/session-end-sweep-ports';
 import {
   ACCOUNT_MCP_REF_LOADER_WAIT,
@@ -548,8 +551,15 @@ export function registerChatPersistenceHandlers(
       validateWorktreeChatScope(req.projectId, req.worktreeId);
       validateId(req.chatId, 'chatId');
 
-      const entry = await getChatStateService().readCompatibilityArchive(
-        { projectId: req.projectId, worktreeId: req.worktreeId },
+      const port = getChatStateService();
+      const scope = { projectId: req.projectId, worktreeId: req.worktreeId };
+      const workflowRestoreStart =
+        await port.captureWorkflowRestoreStart(scope);
+      const executionOptions: TrustedChatCommandExecutionOptions = {
+        workflowRestoreStart,
+      };
+      const entry = await port.readCompatibilityArchive(
+        scope,
         req.chatId,
         false,
       );
@@ -557,7 +567,6 @@ export function registerChatPersistenceHandlers(
         throw new Error('Archived chat not found');
       }
 
-      const port = getChatStateService();
       const request: ChatCommandRequest = {
         schemaVersion: 1,
         commandId: randomUUID(),
@@ -569,15 +578,15 @@ export function registerChatPersistenceHandlers(
         },
       };
       const result = runtime
-        ? await dispatchTrustedChatCommand(
-            request,
-            createChatCommandDispatchOptions(
+        ? await dispatchTrustedChatCommand(request, {
+            ...createChatCommandDispatchOptions(
               port,
               runtime.dispatcher,
               runtime.resolveCaller(event),
             ),
-          )
-        : await port.command(request);
+            executionOptions,
+          })
+        : await port.command(request, executionOptions);
       if (
         result.outcome !== 'applied' &&
         result.outcome !== 'already_applied'

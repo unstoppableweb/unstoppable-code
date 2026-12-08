@@ -175,7 +175,7 @@ let testStorage: ChatScopeSealedStorage | null = null;
 
 /** Called once by Electron main with the app's sealed storage. */
 export function setChatScopeSealedStorageProvider(
-  next: SealedStorageProvider,
+  next: SealedStorageProvider | null,
 ): void {
   mainProvider = next;
 }

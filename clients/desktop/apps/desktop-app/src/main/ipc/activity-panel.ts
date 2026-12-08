@@ -27,6 +27,8 @@ import {
   type ActivityLiveBgTasksResponse,
   type ActivityReadFullOutputRequest,
   type ActivityReadFullOutputResponse,
+  type ActivityReadTaskOutputRequest,
+  type ActivityReadTaskOutputResponse,
   type ActivityReadWorkflowRunRequest,
   type ActivityReadChatWorkflowRunRequest,
   type ActivityReadChatWorkflowAgentTranscriptRequest,
@@ -63,6 +65,7 @@ import {
   type FileDiffContent,
 } from '../lib/git';
 import { startOutputPolling, stopOutputPolling } from '../lib/bg-output-poller';
+import { readTaskOutputFile } from '../lib/task-output-reader';
 import {
   deriveWorkflowRunStatePath,
   deriveWorkflowAgentTranscriptPath,
@@ -88,6 +91,7 @@ import {
 import {
   getLiveBackgroundTasksForChat,
   getLiveBackgroundTaskSnapshot,
+  getRecordedTaskOutput,
   isSessionUnavailableForTaskStopError,
   subscribeLiveBackgroundTasks,
   stopTaskForSession,
@@ -1392,6 +1396,48 @@ export function registerActivityPanelHandlers(
     } catch {
       return { lines: [], truncated: false };
     }
+  });
+
+  // A task's output by its ids alone, from its provider's record (CAN-8752).
+  registerIpcHandler<
+    [ActivityReadTaskOutputRequest],
+    ActivityReadTaskOutputResponse
+  >(IPC_CHANNELS.activityReadTaskOutput, async (_event, request) => {
+    try {
+      validateId(request.projectId, 'projectId');
+      validateId(request.worktreeId, 'worktreeId');
+      validateId(request.chatId, 'chatId');
+      validateTaskId(request.taskId, 'taskId');
+      if (
+        request.fromOffset !== undefined &&
+        !(Number.isSafeInteger(request.fromOffset) && request.fromOffset >= 0)
+      )
+        throw new Error('Invalid fromOffset');
+    } catch (error) {
+      throw classifyError(error, 'input.not_accepted');
+    }
+    const recorded = getRecordedTaskOutput(
+      request.projectId,
+      request.worktreeId,
+      request.chatId,
+      request.taskId,
+    );
+    const claudeRoot = claudeTmpdirOutputRoot();
+    const slice = recorded
+      ? await readTaskOutputFile(
+          recorded.outputFile,
+          request.fromOffset,
+          !recorded.live,
+          claudeRoot ? [claudeRoot] : [],
+        ).catch(() => null)
+      : null;
+    if (!recorded || !slice) return { status: 'not_found' };
+    const { atEnd, ...read } = slice;
+    return {
+      status: 'ok',
+      ...read,
+      done: !recorded.live && atEnd,
+    };
   });
 
   registerIpcHandler<[ActivityReadWorkflowRunRequest], WorkflowRunState | null>(

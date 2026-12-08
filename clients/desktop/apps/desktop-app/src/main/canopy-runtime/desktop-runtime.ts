@@ -62,6 +62,8 @@ import {
   type WorkerFilesystemRootsListResult,
   type WorkerFilesystemSearchResult,
   type WorkerFilesystemWatchParams,
+  type CoreChatTranscriptBlocksPageParams,
+  type CoreChatTranscriptBlocksPageResult,
   type CoreChatTranscriptPageParams,
   type CoreChatTranscriptPageResult,
   type CoreChatTranscriptSearchParams,
@@ -119,6 +121,7 @@ import type {
   SidebarItemsFile,
   WorktreeData,
   WorkspaceConfigFile,
+  ChatTranscriptBlocksPage,
   ChatTranscriptSearchResult,
   ChatToolOutputResponse,
   WorktreeSummaryData,
@@ -890,7 +893,8 @@ interface ChatReadProjectionContext {
   legacyResult?:
     | TranscriptPage
     | ChatTranscriptSearchResult
-    | ChatToolOutputResponse;
+    | ChatToolOutputResponse
+    | ChatTranscriptBlocksPage;
 }
 
 export interface DesktopCanopyDispatcher extends CanopyDispatcher<
@@ -1135,6 +1139,14 @@ export interface DesktopCanopyDispatcher extends CanopyDispatcher<
     canonicalResult: CoreChatTranscriptPageResult;
     legacyResult: TranscriptPage;
   }>;
+  /** A blocks page read as the caller, with its stored host paths kept. */
+  queryChatTranscriptBlocksForLegacyIpc(
+    params: CoreChatTranscriptBlocksPageParams,
+    options: CanopyQueryOptions,
+  ): Promise<{
+    canonicalResult: CoreChatTranscriptBlocksPageResult;
+    legacyResult: ChatTranscriptBlocksPage;
+  }>;
   queryChatTranscriptSearchForLegacyIpc(
     params: CoreChatTranscriptSearchParams,
     options: CanopyQueryOptions,
@@ -1330,6 +1342,10 @@ export function createDesktopRuntime(
     toolOutputPending: (read): void => {
       const context = chatReadProjectionContext.getStore();
       if (context) context.toolOutputRead = read;
+    },
+    blocks: (result): void => {
+      const context = chatReadProjectionContext.getStore();
+      if (context) context.legacyResult = result;
     },
   });
   // Frames reach the legacy consumer in emit order, so captures form a FIFO.
@@ -3369,6 +3385,32 @@ export function createDesktopRuntime(
         const legacyResult = context.legacyResult;
         if (!legacyResult || !('messages' in legacyResult))
           throw new Error('Chat transcript page projection was not captured.');
+        return { canonicalResult, legacyResult };
+      },
+    ),
+    queryChatTranscriptBlocksForLegacyIpc: refuseOnceShuttingDown(
+      async (
+        params: CoreChatTranscriptBlocksPageParams,
+        queryOptions: CanopyQueryOptions,
+      ): Promise<{
+        canonicalResult: CoreChatTranscriptBlocksPageResult;
+        legacyResult: ChatTranscriptBlocksPage;
+      }> => {
+        const context: ChatReadProjectionContext = {};
+        const canonicalResult = await chatReadProjectionContext.run(
+          context,
+          () =>
+            dispatcher.query(
+              'core.chat.transcript.blocks.page',
+              params,
+              queryOptions,
+            ),
+        );
+        const legacyResult = context.legacyResult;
+        if (!legacyResult || !('blocks' in legacyResult))
+          throw new Error(
+            'Chat transcript blocks projection was not captured.',
+          );
         return { canonicalResult, legacyResult };
       },
     ),

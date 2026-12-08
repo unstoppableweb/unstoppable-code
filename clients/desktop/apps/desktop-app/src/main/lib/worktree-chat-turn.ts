@@ -215,10 +215,7 @@ import {
   buildSubmittedMessageText,
   prependPendingSystemInstructions,
 } from './chat-submitted-message';
-import {
-  resolveActivePlanSystemInstruction,
-  withActivePlanInstruction,
-} from './active-plan-instruction';
+import { resolveTurnPlanInstructions } from './active-plan-instruction';
 import {
   readPersistedChatDispatchMetadata,
   readPersistedChatExecutionContext,
@@ -2257,14 +2254,21 @@ async function dispatchHeldWorktreeChatTurn<
   // preparation; it is prepended only when the turn is composed. A hidden
   // continuation belongs to a turn that already carried it. Resolution never
   // blocks the send.
-  const activePlanInstructionPromise: Promise<PendingSystemInstruction | null> =
-    options.hiddenDeferredContinuation
-      ? Promise.resolve(null)
-      : resolveActivePlanSystemInstruction({
-          projectId: options.projectId,
-          worktreeId: options.worktreeId,
-          activePlan: options.activePlan,
-        }).catch((): null => null);
+  const planInstructionsPromise: Promise<
+    PendingSystemInstruction[] | undefined
+  > = options.hiddenDeferredContinuation
+    ? Promise.resolve(undefined)
+    : resolveTurnPlanInstructions({
+        projectId: options.projectId,
+        worktreeId: options.worktreeId,
+        chatId: options.chatId,
+        userMessageId: options.userMessageId,
+        activePlan: options.activePlan,
+        pendingSystemInstructions: options.pendingSystemInstructions,
+        canWrite: () =>
+          (options.canCommit ?? options.authorization?.canDispatch)?.() !==
+          false,
+      });
 
   try {
     resourceGuard = await turnDispatchTiming.measure('scope_lease', () =>
@@ -3892,9 +3896,9 @@ async function dispatchHeldWorktreeChatTurn<
       memoryDeliveryTracker.noteRaceLoss();
       memoryAbortController.abort();
     }
-    const activePlanInstruction = await turnDispatchTiming.measure(
+    const planInstructions = await turnDispatchTiming.measure(
       'active_plan',
-      () => activePlanInstructionPromise,
+      () => planInstructionsPromise,
     );
     if (preparation.cancelled) return;
     // A hidden continuation never carries one-shot instructions; they belonged
@@ -3917,10 +3921,7 @@ async function dispatchHeldWorktreeChatTurn<
       ? visibleSubmittedText
       : prependPendingSystemInstructions(
           visibleSubmittedText,
-          withActivePlanInstruction(
-            options.pendingSystemInstructions,
-            activePlanInstruction,
-          ),
+          planInstructions,
         );
     // The first turn on a provider the chat switched to starts a fresh
     // session; it carries the conversation so far, ahead of everything else

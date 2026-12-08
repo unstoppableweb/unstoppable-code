@@ -33,7 +33,10 @@ import type {
   ChatStateScopesDeclaration,
   ChatStateSnapshot,
 } from '@canopy/desktop-shared/types';
-import { getProviderForModel } from '@canopy/desktop-shared/types';
+import {
+  getProviderForModel,
+  PIPELINE_EDITOR_PROJECT_ID,
+} from '@canopy/desktop-shared/types';
 import { MAX_DECLARED_CHAT_STATE_SCOPES } from '@canopy/desktop-shared/lib/chat-state-cadence';
 import { chatStoreApi } from '../store-ref';
 import { requestTabDiscovery } from '../discovery';
@@ -154,6 +157,7 @@ const optimisticActiveTabByScope = new Map<
 >();
 const canonicalActiveTabByScope = new Map<string, string>();
 let optimisticActiveTabToken = 0;
+const workflowRestoreSelections = new Map<string, Map<string, number>>();
 interface OptimisticClosedTab {
   token: number;
   confirmedRevision?: number;
@@ -161,6 +165,15 @@ interface OptimisticClosedTab {
 const optimisticClosedTabsByScope = new Map<
   string,
   Map<string, OptimisticClosedTab>
+>();
+// A refreshed snapshot can replace the projection before the request replies.
+const optimisticTabCloseObservers = new Map<
+  number,
+  Array<(accepted: boolean) => void>
+>();
+const workflowCloseRestores = new Map<
+  number,
+  { scopeKey: string; revisions: Map<string, number | null> }
 >();
 let optimisticTabCloseToken = 0;
 const initialHydrations = new Map<
@@ -204,6 +217,41 @@ export function beginOptimisticActiveTabSelection(
   return token;
 }
 
+export function trackWorkflowRestoreSelection(
+  projectId: string,
+  worktreeId: string,
+  chatId: string,
+): (committed: boolean) => void {
+  const key = chatScopeKey(projectId, worktreeId);
+  const token = ++optimisticActiveTabToken;
+  const restores =
+    workflowRestoreSelections.get(key) ?? new Map<string, number>();
+  restores.set(chatId, token);
+  workflowRestoreSelections.set(key, restores);
+  return (committed): void => {
+    if (workflowRestoreSelections.get(key)?.get(chatId) !== token) return;
+    const retired = retireWorkflowRestoreSelection(key, chatId);
+    // The app can acknowledge Restore before its event reaches this window.
+    if (committed && retired !== undefined) {
+      finishOptimisticActiveTabSelection(key, retired);
+    }
+  };
+}
+
+function retireWorkflowRestoreSelection(
+  key: string,
+  chatId: string,
+): number | undefined {
+  const restores = workflowRestoreSelections.get(key);
+  const token = restores?.get(chatId);
+  restores?.delete(chatId);
+  if (restores?.size === 0) workflowRestoreSelections.delete(key);
+  const selection = optimisticActiveTabByScope.get(key);
+  return token !== undefined && selection && selection.token < token
+    ? selection.token
+    : undefined;
+}
+
 export function confirmOptimisticActiveTabSelection(
   projectId: string,
   worktreeId: string,
@@ -216,8 +264,22 @@ export function confirmOptimisticActiveTabSelection(
   selection.confirmedRevision = revision;
   const appliedRevision =
     chatStoreApi().getState().chatStateSync[key]?.revision;
-  if (appliedRevision !== null && appliedRevision !== undefined) {
-    if (appliedRevision >= revision) optimisticActiveTabByScope.delete(key);
+  if (appliedRevision != null && appliedRevision >= revision) {
+    settleConfirmedActiveTabSelection(projectId, key, token);
+  }
+}
+
+function settleConfirmedActiveTabSelection(
+  projectId: string,
+  key: string,
+  token: number,
+): void {
+  // Workflow Restore can supersede an activation. Paired and cloud
+  // activations are window-local and have no canonical selection to apply.
+  if (projectId === PIPELINE_EDITOR_PROJECT_ID) {
+    finishOptimisticActiveTabSelection(key, token);
+  } else {
+    optimisticActiveTabByScope.delete(key);
   }
 }
 
@@ -227,28 +289,40 @@ export function rollbackOptimisticActiveTabSelection(
   token: number,
 ): void {
   const key = chatScopeKey(projectId, worktreeId);
+  finishOptimisticActiveTabSelection(key, token, true);
+}
+
+function finishOptimisticActiveTabSelection(
+  key: string,
+  token: number,
+  useRollbackTab = false,
+): void {
   const selection = optimisticActiveTabByScope.get(key);
   if (!selection || selection.token !== token) return;
   optimisticActiveTabByScope.delete(key);
   chatStoreApi().setState((state) => {
     const chatState = state.worktreeChats[key];
     const canonicalActiveTabId = canonicalActiveTabByScope.get(key);
-    const rollbackTabId =
+    const nextTabId =
       canonicalActiveTabId &&
       chatState?.tabs.some((tab) => tab.id === canonicalActiveTabId)
         ? canonicalActiveTabId
-        : selection.rollbackTabId;
+        : useRollbackTab
+          ? selection.rollbackTabId
+          : undefined;
     if (
       !chatState ||
+      !nextTabId ||
       chatState.activeTabId !== selection.tabId ||
-      !chatState.tabs.some((tab) => tab.id === rollbackTabId)
+      chatState.activeTabId === nextTabId ||
+      !chatState.tabs.some((tab) => tab.id === nextTabId)
     ) {
       return {};
     }
     return {
       worktreeChats: {
         ...state.worktreeChats,
-        [key]: { ...chatState, activeTabId: rollbackTabId },
+        [key]: { ...chatState, activeTabId: nextTabId },
       },
     };
   });
@@ -267,7 +341,57 @@ export function beginOptimisticTabClose(
     new Map<string, OptimisticClosedTab>();
   for (const tabId of tabIds) tabs.set(tabId, { token });
   optimisticClosedTabsByScope.set(key, tabs);
+  if (projectId === PIPELINE_EDITOR_PROJECT_ID) {
+    const revisions = new Map<string, number | null>();
+    for (const tabId of tabIds) revisions.set(tabId, null);
+    workflowCloseRestores.set(token, { scopeKey: key, revisions });
+  }
   return token;
+}
+
+function recordWorkflowTabRestores(
+  scopeKey: string,
+  revision: number,
+  tabIds: readonly string[],
+): void {
+  if (tabIds.length === 0) return;
+  for (const close of workflowCloseRestores.values()) {
+    if (close.scopeKey !== scopeKey) continue;
+    for (const tabId of tabIds) {
+      if (close.revisions.has(tabId)) close.revisions.set(tabId, revision);
+    }
+  }
+}
+
+export function workflowRestoreRevisionDuringClose(
+  token: number,
+  tabId: string,
+): number | null | undefined {
+  return workflowCloseRestores.get(token)?.revisions.get(tabId);
+}
+
+/** Observe an unresolved optimistic removal without starting a new close. */
+export function observeOptimisticTabClose(
+  worktreeKey: string,
+  tabId: string,
+): Promise<boolean> | undefined {
+  const close = optimisticClosedTabsByScope.get(worktreeKey)?.get(tabId);
+  if (!close || close.confirmedRevision !== undefined) return undefined;
+  return new Promise((resolve) => {
+    const observers = optimisticTabCloseObservers.get(close.token) ?? [];
+    observers.push(resolve);
+    optimisticTabCloseObservers.set(close.token, observers);
+  });
+}
+
+export function settleOptimisticTabClose(
+  token: number,
+  accepted: boolean,
+): void {
+  const observers = optimisticTabCloseObservers.get(token) ?? [];
+  optimisticTabCloseObservers.delete(token);
+  workflowCloseRestores.delete(token);
+  for (const settle of observers) settle(accepted);
 }
 
 export function confirmOptimisticTabClose(
@@ -313,6 +437,21 @@ export function rollbackOptimisticTabClose(
   }
   if (tabs.size === 0) optimisticClosedTabsByScope.delete(key);
   if (removed) getController().forceRefresh(projectId, worktreeId);
+}
+
+function retireCloseRequests(
+  closingTabs: ChatState['closingChatTabs'],
+  key: string,
+  removedIds: readonly string[],
+): ChatState['closingChatTabs'] {
+  const pending = closingTabs[key];
+  if (!pending || !removedIds.some((id) => pending.has(id))) return closingTabs;
+  const remaining = new Map(pending);
+  for (const id of removedIds) remaining.delete(id);
+  const next = { ...closingTabs };
+  if (remaining.size > 0) next[key] = remaining;
+  else delete next[key];
+  return next;
 }
 
 /**
@@ -579,7 +718,7 @@ function publishScopeStatus(
       status.revision !== null &&
       status.revision >= selection.confirmedRevision
     ) {
-      optimisticActiveTabByScope.delete(key);
+      settleConfirmedActiveTabSelection(projectId, key, selection.token);
     }
     const closingTabs = optimisticClosedTabsByScope.get(key);
     if (closingTabs && status.revision !== null) {
@@ -754,9 +893,48 @@ function installSnapshotIntoStore(
   );
 
   const previous = state.worktreeChats[key];
+  if (
+    projectId === PIPELINE_EDITOR_PROJECT_ID &&
+    workflowCloseRestores.size > 0
+  ) {
+    const archivedIds = new Set(
+      state.archivedChats[key]?.map((archive) => archive.chatId),
+    );
+    recordWorkflowTabRestores(
+      key,
+      snapshot.revision,
+      snapshot.tabsFile.tabs
+        .filter((tab) => archivedIds.has(tab.id))
+        .map((tab) => tab.id),
+    );
+  }
   if (reason === 'refresh') {
     commandTracker.dropScope(projectId, worktreeId);
-    optimisticActiveTabByScope.delete(key);
+    const selection = optimisticActiveTabByScope.get(key);
+    const restores = workflowRestoreSelections.get(key);
+    let restoredToken = 0;
+    let earliestPendingRestore = Infinity;
+    if (restores) {
+      for (const [chatId, token] of restores) {
+        if (
+          chatState.tabs.some((tab) => tab.id === chatId) &&
+          !snapshot.archives.some((archive) => archive.chatId === chatId)
+        ) {
+          restoredToken = Math.max(restoredToken, token);
+          retireWorkflowRestoreSelection(key, chatId);
+        } else {
+          earliestPendingRestore = Math.min(earliestPendingRestore, token);
+        }
+      }
+    }
+    const newerSelection =
+      selection &&
+      selection.token > (restoredToken || earliestPendingRestore) &&
+      chatState.tabs.some((tab) => tab.id === selection.tabId)
+        ? selection
+        : undefined;
+    if (newerSelection) chatState.activeTabId = newerSelection.tabId;
+    else optimisticActiveTabByScope.delete(key);
     optimisticClosedTabsByScope.delete(key);
   }
   if (previous) {
@@ -899,6 +1077,16 @@ function installSnapshotIntoStore(
         chatState.tabs,
       ),
       worktreeChats: { ...current.worktreeChats, [key]: chatState },
+      closingChatTabs:
+        projectId === PIPELINE_EDITOR_PROJECT_ID
+          ? retireCloseRequests(
+              current.closingChatTabs,
+              key,
+              Array.from(current.closingChatTabs[key]?.keys() ?? []).filter(
+                (id) => !snapshot.tabsFile.tabs.some((tab) => tab.id === id),
+              ),
+            )
+          : current.closingChatTabs,
       archivedChats: {
         ...current.archivedChats,
         [key]: snapshot.archives,
@@ -937,6 +1125,25 @@ function applyCommittedEventToStore(event: ChatStateChangedEvent): void {
   const stateBeforeEvent = api.getState();
   const { projectId, worktreeId } = event;
   const key = chatScopeKey(projectId, worktreeId);
+  if (
+    projectId === PIPELINE_EDITOR_PROJECT_ID &&
+    workflowCloseRestores.size > 0
+  ) {
+    const removedArchiveIds = new Set(
+      event.changes.flatMap((change) =>
+        change.type === 'archive.removed' ? [change.chatId] : [],
+      ),
+    );
+    recordWorkflowTabRestores(
+      key,
+      event.revision,
+      event.changes.flatMap((change) =>
+        change.type === 'tab.upserted' && removedArchiveIds.has(change.tab.id)
+          ? [change.tab.id]
+          : [],
+      ),
+    );
+  }
   const correlationId = `${key}:${event.revision}`;
   recordTranscriptPerformanceCounter('canonical_revision_receipts');
   const commitChatIds = new Set<string>();
@@ -1017,9 +1224,38 @@ function applyCommittedEventToStore(event: ChatStateChangedEvent): void {
         canonicalActiveTabByScope.set(key, change.activeTabId);
       }
     }
+    if (workflowRestoreSelections.has(key)) {
+      const activeId = next.chatState.activeTabId;
+      if (
+        event.changes.some(
+          (change) =>
+            change.type === 'tab.active_changed' &&
+            change.activeTabId === activeId,
+        ) &&
+        event.changes.some(
+          (change) =>
+            change.type === 'archive.removed' && change.chatId === activeId,
+        ) &&
+        retireWorkflowRestoreSelection(key, activeId) !== undefined
+      ) {
+        optimisticActiveTabByScope.delete(key);
+      }
+    }
     recordStaleChatCatchUpChanges(event);
     const optimisticallyClosedTabs = optimisticClosedTabsByScope.get(key);
+    const removedWorkflowTabIds =
+      projectId === PIPELINE_EDITOR_PROJECT_ID
+        ? event.changes.flatMap((change) =>
+            change.type === 'tab.removed' ? [change.tabId] : [],
+          )
+        : [];
     if (optimisticallyClosedTabs?.size) {
+      // The archive can be restored before the old close reply arrives.
+      for (const id of removedWorkflowTabIds)
+        optimisticallyClosedTabs.delete(id);
+      if (optimisticallyClosedTabs.size === 0) {
+        optimisticClosedTabsByScope.delete(key);
+      }
       const tabs = next.chatState.tabs.filter(
         (tab) => !optimisticallyClosedTabs.has(tab.id),
       );
@@ -1069,6 +1305,11 @@ function applyCommittedEventToStore(event: ChatStateChangedEvent): void {
         next.chatState.tabs,
       ),
       worktreeChats: { ...current.worktreeChats, [key]: next.chatState },
+      closingChatTabs: retireCloseRequests(
+        current.closingChatTabs,
+        key,
+        removedWorkflowTabIds,
+      ),
       // Unchanged archives keep the map's identity, so a selector of the
       // whole map (the Cowork page) does not re-render for every commit. A
       // scope without an entry still gets one, as before.
@@ -1143,6 +1384,7 @@ export const createRevisionedSlice: StateCreator<
     worktreeId,
     options,
   ): Promise<'installed' | 'unavailable' | 'failed'> => {
+    if (options?.stillCurrent?.() === false) return 'failed';
     if (availability === 'unavailable') return 'unavailable';
     if (isCloudTaskDeleted({ projectId, worktreeId }))
       return get().worktreeChats[chatScopeKey(projectId, worktreeId)]
@@ -1155,7 +1397,13 @@ export const createRevisionedSlice: StateCreator<
     const sync = getController();
     const key = chatScopeKey(projectId, worktreeId);
     const pendingHydration = initialHydrations.get(key);
-    if (pendingHydration) return pendingHydration;
+    if (pendingHydration) {
+      const result = await pendingHydration;
+      if (result === 'failed' && options?.stillCurrent?.() === true) {
+        return get().hydrateChatScopeRevisioned(projectId, worktreeId, options);
+      }
+      return result;
+    }
     if (sync.getStatus(projectId, worktreeId)?.phase === 'live') {
       return 'installed';
     }
@@ -1173,10 +1421,11 @@ export const createRevisionedSlice: StateCreator<
     const deviceFence =
       deviceId === undefined ? 0 : pairedDeviceReadFence(deviceId);
     const fenced = (): boolean =>
-      paired &&
-      (pairedReadFence() !== readFence ||
-        (deviceId !== undefined &&
-          pairedDeviceReadFence(deviceId) !== deviceFence));
+      options?.stillCurrent?.() === false ||
+      (paired &&
+        (pairedReadFence() !== readFence ||
+          (deviceId !== undefined &&
+            pairedDeviceReadFence(deviceId) !== deviceFence)));
 
     const hydration = (async (): Promise<
       'installed' | 'unavailable' | 'failed'
@@ -1305,6 +1554,7 @@ export const createRevisionedSlice: StateCreator<
     pendingUnreadByScope.delete(key);
     optimisticActiveTabByScope.delete(key);
     canonicalActiveTabByScope.delete(key);
+    workflowRestoreSelections.delete(key);
     optimisticClosedTabsByScope.delete(key);
     set((state) => {
       const chatStateSync = { ...state.chatStateSync };
@@ -1463,12 +1713,18 @@ export const createRevisionedSlice: StateCreator<
     };
 
     try {
-      if (typeof chatBackendFor(envelope).chat.command !== 'function') {
+      const { chat } = chatBackendFor(envelope);
+      if (typeof chat.command !== 'function') {
         throw Object.assign(new Error('Chat commands are unavailable.'), {
           code: 'unavailable',
         });
       }
-      const result = await chatBackendFor(envelope).chat.command(envelope);
+      const recovered = options?.onSubmit?.(envelope);
+      const submitted = chat.command(envelope);
+      // Apply the first canonical reply through the normal command tracker.
+      const result = await (recovered
+        ? Promise.race([submitted, recovered])
+        : submitted);
       try {
         options?.onResult?.(result);
       } catch {
@@ -1552,13 +1808,31 @@ export function isScopeRevisionedLive(
 export function waitForChatScopeLive(
   projectId: string,
   worktreeId: string,
-  timeoutMs = 15_000,
+  {
+    minimumRevision,
+    timeoutMs = 15_000,
+  }: {
+    minimumRevision?: number;
+    timeoutMs?: number;
+  } = {},
 ): Promise<boolean> {
   const api = chatStoreApi();
   const key = chatScopeKey(projectId, worktreeId);
-  const initialPhase = api.getState().chatStateSync[key]?.phase;
-  if (initialPhase === 'live') return Promise.resolve(true);
-  if (initialPhase !== 'refreshing') return Promise.resolve(false);
+  const ready = (
+    state: Pick<ChatState, 'chatStateSync'>,
+  ): boolean | undefined => {
+    const sync = state.chatStateSync[key];
+    if (sync?.phase === 'refreshing') return undefined;
+    if (sync?.phase !== 'live') return false;
+    if (
+      minimumRevision !== undefined &&
+      (sync.revision == null || sync.revision < minimumRevision)
+    )
+      return undefined;
+    return true;
+  };
+  const initial = ready(api.getState());
+  if (initial !== undefined) return Promise.resolve(initial);
 
   return new Promise((resolve) => {
     let settled = false;
@@ -1571,15 +1845,12 @@ export function waitForChatScopeLive(
       resolve(live);
     };
     const timer = setTimeout(() => finish(false), timeoutMs);
-    unsubscribe = api.subscribe((state) => {
-      const phase = state.chatStateSync[key]?.phase;
-      if (phase === 'live') finish(true);
-      else if (phase !== 'refreshing') finish(false);
-    });
-
-    const currentPhase = api.getState().chatStateSync[key]?.phase;
-    if (currentPhase === 'live') finish(true);
-    else if (currentPhase !== 'refreshing') finish(false);
+    const observe = (state: ChatState): void => {
+      const result = ready(state);
+      if (result !== undefined) finish(result);
+    };
+    unsubscribe = api.subscribe(observe);
+    observe(api.getState());
   });
 }
 

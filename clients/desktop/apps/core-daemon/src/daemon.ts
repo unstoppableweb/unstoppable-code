@@ -116,6 +116,9 @@ import {
 import {
   CORE_WORKSPACE_READ_OPERATIONS,
   createCoreWorkspaceReadModule,
+  createCoreWorkspaceReadsLoader,
+  type CoreWorkspaceReadsLoader,
+  type CoreWorkspaceReadsOptions,
 } from '@canopy/core-runtime/node/workspace/core-workspace-read-module';
 import { isW5DaemonHostingRequired } from '@canopy/core-runtime/node/w5/storage-binding';
 import { W5CommitLogError } from '@canopy/core-runtime/node/w5/commit-log/errors';
@@ -191,6 +194,11 @@ import {
   createGitHubCredentialEpoch,
 } from './github-pr-reads-source';
 import { daemonOwnedChildAddon } from './companion-paths';
+import {
+  CORE_MEMORY_MAINTENANCE_READ_CALLER_GRANTS,
+  createDaemonMemoryMaintenanceReadModule,
+  workspaceListedBy,
+} from './memory-maintenance-reads';
 import { daemonSocketPeerAddon, loadDaemonSocketPeer } from './socket-peer';
 import { createDaemonScriptProcessServices } from './script-processes';
 import { createDaemonScriptModule } from './scripts';
@@ -222,8 +230,11 @@ import {
 } from '@canopy/core-runtime/node/initiated-work/daemon-hook-sources';
 import {
   CORE_ANNOTATION_READ_CALLER_GRANTS,
+  CORE_ANNOTATION_WRITE_CALLER_GRANTS,
   createCoreAnnotationReadModule,
+  createCoreAnnotationWriteModule,
   createDaemonAnnotationReadHost,
+  isDaemonAnnotationsWriter,
 } from '@canopy/core-runtime/node/annotations/daemon-annotation-reads';
 import { createDaemonCatalogSourceList } from './catalog-source-list';
 import { createDaemonTerminalModule } from './terminals';
@@ -287,6 +298,7 @@ import {
 } from './w5-host-health';
 import { unavailableDaemonAgentHostService } from './agent-host-health';
 import type { CreateDaemonAgentHost, DaemonAgentHost } from './agent-host';
+import { createDaemonAgentWorker } from './agent-host-worker';
 import { createDaemonOperationLedgerFailures } from './operation-ledger-health';
 import { createDaemonExecutionSampleFailures } from './execution-health';
 
@@ -371,6 +383,8 @@ export function connectionCaller(
   hookPauseGrants: Readonly<CanopyCallerDescriptor['grants']>,
   /** Where the W5 host serves the hook settings save (CAN-4413). */
   hookSettingsGrants: Readonly<CanopyCallerDescriptor['grants']>,
+  /** Where the rows make this daemon file_annotations' writer (CAN-4735). */
+  annotationWriteGrants: Readonly<CanopyCallerDescriptor['grants']> = [],
 ): CanopyCallerDescriptor {
   return {
     principalId: 'local-user',
@@ -432,8 +446,17 @@ export function connectionCaller(
       // only for the launching desktop's proven peer, as Electron main routes
       // them; other peers, windows included, are refused.
       ...(peer && window === null ? CORE_ARCHIVE_LIST_CALLER_GRANTS : []),
+      // CAN-4735: annotation writes, likewise only for that proven peer,
+      // which Electron main writes through.
+      ...(peer && window === null ? annotationWriteGrants : []),
       // The plugin cache's source list, read without a reader lease (CAN-9057).
       CATALOG_GRANTS.read,
+      // CAN-9056: the memory snapshot list, from this root's device-local
+      // memory, only for the launching desktop's proven peer. core.memory.read
+      // admits only that one operation here; windows never get it.
+      ...(peer && window === null
+        ? [...CORE_MEMORY_MAINTENANCE_READ_CALLER_GRANTS]
+        : []),
       ...pipelineGrants,
       ...executionGrants,
       ...operationGrants,
@@ -556,6 +579,43 @@ function w5Grants(
     : [...W5_RECORD_PORT_GRANTS, 'core.worktree.read'];
 }
 
+/** The workspace reads' options and the one loader every reader shares. */
+interface DaemonWorkspaceReads {
+  readonly options: CoreWorkspaceReadsOptions;
+  readonly loader: CoreWorkspaceReadsLoader;
+}
+
+/**
+ * The workspace and worktree list and get's W5 read model (CAN-8350), built
+ * once: the memory snapshot list checks a project against the same listing
+ * (CAN-9056), so no second read model runs.
+ */
+function daemonWorkspaceReads(
+  events: NonNullable<DaemonW5Host['events']>,
+  authorityId: string,
+  dataRoot: string,
+  git: GitRepositoryReader,
+): DaemonWorkspaceReads {
+  const options: CoreWorkspaceReadsOptions = {
+    events,
+    authorityId,
+    normalizer: desktopSharedWorkspaceConfigNormalizer,
+    // CAN-8809: the source overlay and checkout reads the desktop
+    // makes for a listing, read-only.
+    checkout: {
+      dataRoot,
+      canopyJson: desktopSharedCanopyJsonSource,
+      repoRoot: gitReferenceRepoRoot(git, GIT_PROBE_TIMEOUT_MS),
+    },
+    log: (message, { reason }): void => {
+      process.stderr.write(
+        `${JSON.stringify({ level: 'warn', message, reason })}\n`,
+      );
+    },
+  };
+  return { options, loader: createCoreWorkspaceReadsLoader(options) };
+}
+
 /**
  * W6g's record port over the W5 host, then the host's own modules. With W5e
  * events, each caller's commits carry its client instance as `publishedBy`,
@@ -580,6 +640,7 @@ function daemonW5Modules(
   /** The core's instruction guard; the hook pause runs it itself (CAN-8885). */
   guard: RuntimeInstructionGuard,
   onUpdateScripts?: W5HostedMetadataModuleOptions['onUpdateScripts'],
+  workspaceReads?: DaemonWorkspaceReads,
 ): RuntimeModule[] {
   const { events } = w5;
   return [
@@ -631,23 +692,14 @@ function daemonW5Modules(
             isStoredHookAction:
               desktopSharedWorkspaceConfigNormalizer.isStoredHookAction,
           }),
-          createCoreWorkspaceReadModule({
-            events,
-            authorityId,
-            normalizer: desktopSharedWorkspaceConfigNormalizer,
-            // CAN-8809: the source overlay and checkout reads the desktop
-            // makes for a listing, read-only.
-            checkout: {
-              dataRoot,
-              canopyJson: desktopSharedCanopyJsonSource,
-              repoRoot: gitReferenceRepoRoot(git, GIT_PROBE_TIMEOUT_MS),
-            },
-            log: (message, { reason }): void => {
-              process.stderr.write(
-                `${JSON.stringify({ level: 'warn', message, reason })}\n`,
-              );
-            },
-          }),
+          ...(workspaceReads
+            ? [
+                createCoreWorkspaceReadModule(
+                  workspaceReads.options,
+                  workspaceReads.loader,
+                ),
+              ]
+            : []),
         ]
       : []),
     ...(w5.modules ?? []),
@@ -780,6 +832,26 @@ export interface StartCanopyDaemonOptions extends CanopyDaemonArguments {
    * own yet, so a selection without one stays `not_composed`.
    */
   readonly createAgentHost?: CreateDaemonAgentHost;
+  /**
+   * Trusted test composition only (CAN-6995 S5b): the agent worker, whose
+   * host reaps at start, composed only when the ownership rows hand the
+   * daemon every agent namespace. `shell` relaunches the host as
+   * `terminals.shell` does. No build supplies it yet.
+   */
+  readonly agentWorker?: {
+    readonly shell?: ExecutionHostShellCommand;
+    readonly reapTimeoutMs?: number;
+  };
+  /**
+   * Trusted test composition only (CAN-4735 7b-1): ownership rows that
+   * replace the compiled ones for the file_annotations gate and every
+   * annotation write. Main never supplies them, so production keeps the
+   * compiled rows, which leave file_annotations with Electron main, and
+   * composes no annotation write.
+   */
+  readonly annotations?: {
+    readonly ownership: readonly StorageOwnershipRow[];
+  };
   /**
    * Trusted test composition only (CAN-8106): ownership rows that replace the
    * compiled ones for the preferences row's gate and every write, and a
@@ -1575,13 +1647,20 @@ async function startOwnedDaemon(
     );
     // CAN-9076: hook source reads with the daemon's Git reader.
     let hookSources: RuntimeModule | undefined;
-    // CAN-4735: the annotation reads, for scopes this root tracks.
-    const annotationReads = createCoreAnnotationReadModule(
-      createDaemonAnnotationReadHost({
-        dataRoot: canonicalDataRoot,
-        resolveScope,
-      }),
-    );
+    // CAN-4735: the annotation reads, for scopes this root tracks, and the
+    // writes only where the rows name the daemon file_annotations' writer.
+    const annotationOwnership =
+      options.annotations?.ownership ?? STORAGE_OWNERSHIP;
+    const annotationWriter = isDaemonAnnotationsWriter(annotationOwnership);
+    const annotationHost = createDaemonAnnotationReadHost({
+      dataRoot: canonicalDataRoot,
+      resolveScope,
+      ...(annotationWriter && { writeOwnership: annotationOwnership }),
+    });
+    const annotationReads = createCoreAnnotationReadModule(annotationHost);
+    const annotationWrites = annotationWriter
+      ? createCoreAnnotationWriteModule(annotationHost)
+      : undefined;
     // CAN-9057: the plugin cache's source list, read-only.
     const catalogSourceList = createDaemonCatalogSourceList({
       dataRoot: canonicalDataRoot,
@@ -1602,6 +1681,8 @@ async function startOwnedDaemon(
     const agentHostSelection = selectAgentHost(options);
     // CAN-6995 S6c: only where the rows hand the daemon every agent namespace.
     let agentHost: DaemonAgentHost | undefined;
+    // CAN-6995 S5b: the same selection, composed only through its trusted seam.
+    let agentWorker: RuntimeService | undefined;
     const services = [
       ...(options.services ?? []),
       ...(w5Unavailable ? [unavailableDaemonW5HostService(w5Unavailable)] : []),
@@ -1645,6 +1726,9 @@ async function startOwnedDaemon(
           dataRoot: options.dataRoot,
         }),
         planReads: createCorePlanReadModule({ dataRoot: options.dataRoot }),
+        memoryMaintenanceReads: createDaemonMemoryMaintenanceReadModule({
+          dataRoot: options.dataRoot,
+        }),
         // CAN-8801: the split daemon has no Git reader of its own, so a
         // source path is read as configured.
         workspaceInstructions: createCoreWorkspaceInstructionsReadModule(
@@ -1660,6 +1744,7 @@ async function startOwnedDaemon(
           }),
         ),
         annotationReads,
+        ...(annotationWrites && { annotationWrites }),
         archiveReads,
         catalogSourceList,
         services: [...services, supervisor.service],
@@ -1939,6 +2024,33 @@ async function startOwnedDaemon(
           canonicalDataRoot,
           ownership: agentHostSelection.ownership,
         });
+      if (agentHostSelection && options.agentWorker) {
+        const processes = executionServices();
+        agentWorker = createDaemonAgentWorker({
+          hosts: createDaemonExecutionHostPort({
+            services: processes,
+            cwd: canonicalDataRoot,
+            environment: () => options.environment,
+            ...(options.agentWorker.shell && {
+              shell: options.agentWorker.shell,
+            }),
+          }),
+          dataRoot: canonicalDataRoot,
+          ownership: options.agentHost?.ownership ?? STORAGE_OWNERSHIP,
+          ...(options.agentWorker.reapTimeoutMs !== undefined && {
+            reapTimeoutMs: options.agentWorker.reapTimeoutMs,
+          }),
+          shutdown: () => processes.shutdown(),
+        });
+      }
+      const workspaceReads = w5?.events
+        ? daemonWorkspaceReads(
+            w5.events,
+            authorityId,
+            canonicalDataRoot,
+            inputs.git,
+          )
+        : undefined;
       runtime = await createCanopyDaemonGraph({
         identity,
         vault: vaultModule,
@@ -1977,6 +2089,7 @@ async function startOwnedDaemon(
               authorityId,
               instructionGuard,
               receiveHostedUpdateScripts,
+              workspaceReads,
             ),
           },
           daemonEpoch,
@@ -1992,6 +2105,7 @@ async function startOwnedDaemon(
         ...(workspaceInstructions && { workspaceInstructions }),
         ...(hookSources && { hookSources }),
         annotationReads,
+        ...(annotationWrites && { annotationWrites }),
         archiveReads,
         catalogSourceList,
         ...(pipelines && { pipelines }),
@@ -2002,6 +2116,12 @@ async function startOwnedDaemon(
           dataRoot: options.dataRoot,
         }),
         planReads: createCorePlanReadModule({ dataRoot: options.dataRoot }),
+        memoryMaintenanceReads: createDaemonMemoryMaintenanceReadModule({
+          dataRoot: options.dataRoot,
+          ...(workspaceReads && {
+            workspaceKnown: workspaceListedBy(workspaceReads.loader),
+          }),
+        }),
         ...(preferenceDocument && {
           preferences: [
             preferenceDocument.module,
@@ -2009,6 +2129,7 @@ async function startOwnedDaemon(
           ],
           daemonEpoch,
         }),
+        ...(agentWorker && { agentWorker }),
         ...(agentHost && {
           agentHost: {
             service: agentHost.service,
@@ -2194,6 +2315,7 @@ async function startOwnedDaemon(
           preferenceDocument ? DAEMON_PREFERENCE_CALLER_GRANTS : [],
           w5?.events ? DAEMON_HOOK_PAUSE_CALLER_GRANTS : [],
           w5?.events ? DAEMON_HOOK_SETTINGS_CALLER_GRANTS : [],
+          annotationWrites ? CORE_ANNOTATION_WRITE_CALLER_GRANTS : [],
         );
         return identity.window
           ? windowConnectionCaller(caller, identity.window)
@@ -2234,10 +2356,15 @@ async function startOwnedDaemon(
             name === 'core.annotation.document.get' ||
             name === 'core.annotation.thread.get' ||
             name === 'core.annotation.thread.list' ||
+            name === 'core.annotation.document.save' ||
+            name === 'core.annotation.document.append' ||
+            name === 'core.annotation.document.dismiss' ||
+            name === 'core.annotation.thread.reply' ||
             name === 'core.catalog.source.list' ||
             name === 'core.plan.detected.list' ||
             name === 'core.plan.list' ||
             name === 'core.plan.get' ||
+            name === 'core.memory.snapshot.list' ||
             name === 'core.script.definition.upsert' ||
             name === 'core.script.definition.delete' ||
             W5_RECORD_PORT_OPERATIONS.includes(name) ||

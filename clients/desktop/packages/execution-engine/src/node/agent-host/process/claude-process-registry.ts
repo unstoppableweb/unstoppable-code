@@ -377,3 +377,5 @@ export function resetClaudeProcessRegistryForTests(): void {
 export function flushClaudeProcessPidPersistenceForTests(): Promise<void> {
   return persistQueue;
 }
+
+export { defaultReadProcessIdentity as readObservedProcessIdentity };

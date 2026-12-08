@@ -47,6 +47,7 @@ export interface PipelineEditorControllerAdapter {
   isRawMode: () => boolean;
   /** The visible raw-YAML buffer (only meaningful while `isRawMode`). */
   getRawYamlText: () => string;
+  getRawYamlEditRevision: () => number;
   /** The current raw-YAML parse/validation error, if any. */
   getRawYamlError: () => string | null;
   /** Whether the visible raw buffer diverges from its applied baseline. */
@@ -74,6 +75,7 @@ export interface PipelineEditorControllerAdapter {
     savedPipeline: Pipeline,
     info: PipelineInfo,
     shown?: Pipeline,
+    rawAdopted?: boolean,
   ) => void;
 }
 
@@ -86,9 +88,11 @@ export interface PipelineEditorControllerAdapter {
 export interface PipelineEditorPageController {
   /**
    * Open the pipeline identified by the source-aware locator in the editor.
-   * Resolves `false` when the person kept editing unsaved changes instead.
+   * Returns the opened editor's target, or null if the person kept editing.
    */
-  openEditor: (locator: PipelineEditorOpenLocator) => Promise<boolean>;
+  openEditor: (
+    locator: PipelineEditorOpenLocator,
+  ) => Promise<PipelineEditorControllerTarget | null>;
   /**
    * Open a brand-new draft pipeline in the editor. Resolves null when the
    * person kept editing unsaved changes instead.

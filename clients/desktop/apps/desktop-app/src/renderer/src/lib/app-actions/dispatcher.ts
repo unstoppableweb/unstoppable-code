@@ -1,9 +1,19 @@
+import type {
+  AppAdvisorWorkflowAssistantRoute,
+  ChatCommandRequest,
+  ChatCommandResult,
+  WorkflowChatLocator,
+} from '@canopy/desktop-shared/types';
 import { toAppError } from '@canopy/protocol/app-errors';
 import {
-  ensureLibraryAssistantTarget,
-  selectedOwnerKey,
+  captureWorkflowOwnerSelection,
+  mountedWorkflowAssistantBinding,
+  pipelineAssistantTarget,
+  resolvePipelineAssistantScope,
+  usePipelineAssistantScopeStore,
   type PipelineAssistantTarget,
 } from '@/components/pipeline/pipelineAssistantScope';
+import type { WorkflowEditTarget } from '@/lib/workflows/edit-target';
 import {
   deriveWorkflowTarget,
   workflowTargetsBot,
@@ -201,7 +211,6 @@ import {
   FILE_PREVIEW_SEARCH_EVENT,
   type FilePreviewSearchEventDetail,
 } from '@/lib/filePreviewSearchEvents';
-import { requestPipelineAssistantOpen } from '@/lib/pipelineAssistantEvents';
 import { useFeatureFlagsStore } from '@/stores/featureFlagsStore';
 import { useSkillSuggestionStore } from '@/stores/skillSuggestionStore';
 import {
@@ -210,7 +219,12 @@ import {
   type GitShippingSource,
 } from '@/stores/githubStore';
 import { useNavigationHistoryStore } from '@/stores/navigationHistoryStore';
-import { useNavigationStore } from '@/stores/navigationStore';
+import {
+  askNavigationGuard,
+  runWithoutNavigationGuard,
+  useNavigationStore,
+} from '@/stores/navigationStore';
+import { relativeWorkflowPath } from '@/components/pipeline/workflowChatLocator';
 import {
   formatPageUnavailableMessage,
   getPageAvailability,
@@ -500,6 +514,9 @@ import { cloudExecutionAnswer, withCloudRuns } from './cloud-run-actions';
 import { isWebCoreScope, webCoreScopeId } from '@/lib/chat-authority';
 import { forkCloudChat } from '@/stores/chat/web-core/cloud-forks';
 import { chatStateNoticeShowsInChat } from '@/stores/chat/chat-state-notices';
+import { PIPELINE_ASSISTANT_CREATION_UNCONFIRMED_MESSAGE } from '@canopy/desktop-shared/lib/app-advisor-replay';
+import { pendingTabCreationDetails } from '@/stores/chat/pending-tab-creation';
+import { chatBackendFor } from '@/stores/chat/backend';
 
 /**
  * A worktree failure as an agent reads it: the reason behind our sentence,
@@ -5868,9 +5885,7 @@ async function openTrackedPlanPanelResult(
 }
 
 /**
- * Loads the Pipeline Assistant's tabs in the Library drawer's chat scope
- * (phase 01g2), resolved for the selected owner once per action so every
- * step of one action addresses the same scope.
+ * Resolves the open workflow's assistant for the same owner throughout the action.
  */
 const PIPELINE_ASSISTANT_HIDDEN: AppAdvisorActionError = {
   code: 'surface_unavailable',
@@ -5885,21 +5900,201 @@ const PIPELINE_ASSISTANT_OWNER_CHANGED: AppAdvisorActionError = {
   retryable: true,
 };
 
-async function ensurePipelineAssistantTabsLoaded(): Promise<
+const PIPELINE_ASSISTANT_CANCELLED: AppAdvisorActionError = {
+  code: 'execution_failed',
+  message: 'The Pipeline Assistant action was cancelled.',
+};
+
+async function workflowEditorForChat(
+  locator: WorkflowChatLocator,
+): Promise<Extract<WorkflowEditTarget, { kind: 'pipeline' }> | null> {
+  switch (locator.kind) {
+    case 'library':
+      return null;
+    case 'draft':
+      return { kind: 'pipeline', pipelineId: null, draftKey: locator.draftKey };
+    case 'shared':
+      return {
+        kind: 'pipeline',
+        pipelineId: null,
+        sharedRemoteId: locator.remoteId,
+      };
+    case 'project': {
+      const worktree = {
+        projectId: locator.projectId,
+        worktreeId: locator.worktreeId,
+      };
+      const root = await window.api.getWorktreePath(worktree);
+      const entries = await window.api.listWorktreeRepoEntries(worktree);
+      let cwd = root;
+      let relativePath = locator.relativePath;
+      for (const { repoPath: checkout } of entries) {
+        const part = relativeWorkflowPath(root, checkout);
+        if (!part || !locator.relativePath.startsWith(`${part}/`)) continue;
+        const candidate = locator.relativePath.slice(part.length + 1);
+        if (candidate.length >= relativePath.length) continue;
+        cwd = checkout;
+        relativePath = candidate;
+      }
+      const result = await window.pipelines.discoverProject(cwd);
+      const pipeline = result.data?.find(
+        ({ filePath }) =>
+          filePath && relativeWorkflowPath(cwd, filePath) === relativePath,
+      );
+      if (!result.success || !pipeline?.filePath) return null;
+      return {
+        kind: 'pipeline',
+        pipelineId: pipeline.id,
+        cwd,
+        filePath: pipeline.filePath,
+        worktree,
+      };
+    }
+    default:
+      return {
+        kind: 'pipeline',
+        pipelineId: locator.pipelineId,
+        source: locator.kind,
+      };
+  }
+}
+
+async function revealNamedWorkflowAssistant(
+  chatId: string,
+  signal?: AbortSignal,
+): Promise<string | AppAdvisorActionError> {
+  const selection = captureWorkflowOwnerSelection();
+  const original = useNavigationStore.getState();
+  const stillCurrent = (): boolean => {
+    const shown = useNavigationStore.getState();
+    return (
+      !signal?.aborted &&
+      selection.isCurrent() &&
+      shown.activePage === original.activePage &&
+      shown.workflowEdit === original.workflowEdit
+    );
+  };
+  try {
+    const { scopeId, workflowLocator } =
+      await window.api.pipelineEditor.resolveWorkflowChatScope({
+        locator: { kind: 'chat', chatId },
+        expectedOwner: selection.ownerKey,
+      });
+    if (!stillCurrent()) return PIPELINE_ASSISTANT_HIDDEN;
+    const current = currentPipelineAssistantEdit();
+    if (
+      current &&
+      mountedWorkflowAssistantBinding(current)?.scopeId === scopeId
+    )
+      return scopeId;
+    // A file fallback identifies the chat, but cannot reconstruct its editor.
+    if (
+      workflowLocator?.kind === 'draft' &&
+      /^file-[0-9a-f]{16}$/.test(workflowLocator.draftKey)
+    )
+      return {
+        code: 'surface_unavailable',
+        message: 'Open the workflow file in the editor and try again.',
+        retryable: true,
+      };
+    const target = workflowLocator
+      ? await workflowEditorForChat(workflowLocator)
+      : null;
+    if (!target || !stillCurrent()) return PIPELINE_ASSISTANT_HIDDEN;
+    if (!(await askNavigationGuard('workflows-library')) || !stillCurrent())
+      return PIPELINE_ASSISTANT_HIDDEN;
+    runWithoutNavigationGuard((): void =>
+      useNavigationStore.getState().openWorkflowEdit(target),
+    );
+    const requested = currentPipelineAssistantEdit();
+    if (!requested) return PIPELINE_ASSISTANT_HIDDEN;
+    const ready = await waitForStoreState(
+      usePipelineAssistantScopeStore,
+      (): boolean =>
+        mountedWorkflowAssistantBinding(requested)?.scopeId === scopeId,
+      Date.now() + 10_000,
+      signal,
+    );
+    if (
+      !ready ||
+      !selection.isCurrent() ||
+      currentPipelineAssistantEdit() !== requested
+    )
+      return PIPELINE_ASSISTANT_HIDDEN;
+    return scopeId;
+  } catch (error) {
+    const unavailable = toAppError(error)?.kind === 'external';
+    return {
+      code: unavailable ? 'not_found' : 'execution_failed',
+      message: 'The workflow assistant chat could not be opened.',
+    };
+  }
+}
+
+async function ensurePipelineAssistantTabsLoaded(
+  signal?: AbortSignal,
+  expectedRoute?: AppAdvisorWorkflowAssistantRoute,
+  chatId?: string,
+): Promise<
   | {
       target: PipelineAssistantTarget;
-      /** The owner `target` belongs to (`selectedOwnerKey`). */
-      ownerKey: string;
+      checkTarget: () => AppAdvisorActionError | null;
       worktreeChat: WorktreeChatState;
     }
   | { error: AppAdvisorActionError }
 > {
-  const ownerKey = selectedOwnerKey();
+  if (signal?.aborted) return { error: PIPELINE_ASSISTANT_CANCELLED };
+  const revealed =
+    chatId === undefined
+      ? undefined
+      : await revealNamedWorkflowAssistant(chatId, signal);
+  if (revealed !== undefined && typeof revealed !== 'string')
+    return { error: revealed };
+  const selection = captureWorkflowOwnerSelection();
+  const edit = currentPipelineAssistantEdit();
+  if (edit === undefined) {
+    return {
+      error: {
+        code: 'not_found',
+        message: 'Open a workflow to use its assistant.',
+      },
+    };
+  }
+  const binding = mountedWorkflowAssistantBinding(edit);
+  if (
+    binding === null ||
+    (revealed !== undefined && binding.scopeId !== revealed)
+  )
+    return { error: PIPELINE_ASSISTANT_HIDDEN };
+  if (
+    expectedRoute &&
+    (expectedRoute.ownerKey !== selection.ownerKey ||
+      expectedRoute.selectionRevision !== selection.revision ||
+      expectedRoute.routeKey !== binding.routeKey ||
+      expectedRoute.displayedScopeId !== binding.scopeId)
+  )
+    return { error: { ...PIPELINE_ASSISTANT_HIDDEN, retryable: true } };
+  const checkTarget = (): AppAdvisorActionError | null => {
+    if (signal?.aborted) return PIPELINE_ASSISTANT_CANCELLED;
+    if (!selection.isCurrent()) return PIPELINE_ASSISTANT_OWNER_CHANGED;
+    const shown = currentPipelineAssistantEdit();
+    return shown !== undefined &&
+      mountedWorkflowAssistantBinding(shown) === binding
+      ? null
+      : PIPELINE_ASSISTANT_HIDDEN;
+  };
   let target: PipelineAssistantTarget;
   try {
-    target = await ensureLibraryAssistantTarget();
+    const scopeId = await resolvePipelineAssistantScope(
+      binding.locator,
+      selection.ownerKey,
+    );
+    if (scopeId !== binding.scopeId)
+      return { error: PIPELINE_ASSISTANT_HIDDEN };
+    target = pipelineAssistantTarget(scopeId);
   } catch (error: unknown) {
     // Another owner was selected while it resolved, or none is selected.
+    if (signal?.aborted) return { error: PIPELINE_ASSISTANT_CANCELLED };
     const ownerChanged = toAppError(error)?.kind === 'external';
     return {
       error: ownerChanged
@@ -5911,6 +6106,8 @@ async function ensurePipelineAssistantTabsLoaded(): Promise<
           },
     };
   }
+  const stale = checkTarget();
+  if (stale) return { error: stale };
   const key = worktreeKey(target.projectId, target.worktreeId);
   if (!useChatStore.getState().worktreeChats[key]) {
     let pluginSelections;
@@ -5920,6 +6117,8 @@ async function ensurePipelineAssistantTabsLoaded(): Promise<
     } catch {
       pluginSelections = undefined;
     }
+    const stale = checkTarget();
+    if (stale) return { error: stale };
     await useChatStore
       .getState()
       .loadTabsForTarget(
@@ -5928,7 +6127,8 @@ async function ensurePipelineAssistantTabsLoaded(): Promise<
         pluginSelections ? { pluginSelections } : undefined,
       );
   }
-  void useChatStore.getState().ensureWorktreeHasChatTab(target);
+  const changed = checkTarget();
+  if (changed) return { error: changed };
   const worktreeChat = useChatStore.getState().worktreeChats[key];
   if (!worktreeChat) {
     return {
@@ -5938,105 +6138,267 @@ async function ensurePipelineAssistantTabsLoaded(): Promise<
       },
     };
   }
-  return { target, ownerKey, worktreeChat };
+  return { target, checkTarget, worktreeChat };
 }
 
-async function resolvePipelineAssistantChatHistoryTarget(action: {
-  chatId?: string;
-}): Promise<ChatHistoryTarget | { error: AppAdvisorActionError }> {
-  const loaded = await ensurePipelineAssistantTabsLoaded();
+function currentPipelineAssistantEdit(): WorkflowEditTarget | undefined {
+  const { activePage, workflowEdit } = useNavigationStore.getState();
+  return activePage === 'workflows-library' && workflowEdit?.kind === 'pipeline'
+    ? workflowEdit
+    : undefined;
+}
+
+async function resolvePipelineAssistantChatHistoryTarget(
+  action: { chatId?: string },
+  signal?: AbortSignal,
+): Promise<ChatHistoryTarget | { error: AppAdvisorActionError }> {
+  const loaded = await ensurePipelineAssistantTabsLoaded(
+    signal,
+    undefined,
+    action.chatId,
+  );
   if ('error' in loaded) return loaded;
-  return resolveChatHistoryTarget({
+  const target = await resolveChatHistoryTarget({
     ...loaded.target,
     ...(action.chatId ? { chatId: action.chatId } : {}),
   });
+  const changed = loaded.checkTarget();
+  return changed ? { error: changed } : target;
 }
 
-/**
- * Shows the Library drawer, or says why it can't: an open workflow's edit
- * view hides it (phase 01g2), so that view is left first through its
- * unsaved-changes guard, and a guard still waiting on the person refuses.
- */
-async function openPipelineAssistantSurface(
-  ownerKey: string,
+async function sendPipelineAssistantMessage(
+  target: PipelineAssistantTarget & { chatId: string },
+  text: string,
+  checkTarget: () => AppAdvisorActionError | null,
 ): Promise<AppAdvisorActionError | null> {
-  const navigation = useNavigationStore.getState();
-  // Only a workflow's edit view hides the drawer; an automation's keeps it.
-  if (navigation.workflowEdit?.kind === 'pipeline') {
-    navigation.returnToSectionRoot('workflows-library');
-    if (useNavigationStore.getState().workflowEdit?.kind === 'pipeline') {
-      return {
-        code: 'surface_unavailable',
-        message:
-          'An open workflow hides the Pipeline Assistant. Save or discard its changes, then try again.',
-        retryable: true,
-      };
-    }
-  } else {
-    navigation.navigate('workflows-library');
+  const worktreeChat =
+    useChatStore.getState().worktreeChats[
+      worktreeKey(target.projectId, target.worktreeId)
+    ];
+  const tab = worktreeChat?.tabs.find(
+    (candidate) => candidate.id === target.chatId,
+  );
+  if (!tab || tab.kind === 'file' || tab.readOnly)
+    return {
+      code: 'invalid_target',
+      message: 'The Pipeline Assistant chat is no longer writable.',
+    };
+  let refused: AppAdvisorActionError | null = null;
+  try {
+    await useChatStore
+      .getState()
+      .sendMessage(text, undefined, target, undefined, {
+        throwOnDispatchFailure: true,
+        initiationSource: 'app_advisor',
+        composerAttachmentsReserved: true,
+        onDispatchRejected: (refusal) => {
+          if (refusal)
+            refused = { code: 'execution_failed', message: refusal.message };
+        },
+        onPreDispatchRejected: () => {
+          refused ??= {
+            code: 'execution_failed',
+            message: 'The message was not submitted to the Pipeline Assistant.',
+          };
+        },
+        canSubmit: () => {
+          refused ??= checkTarget();
+          return refused === null;
+        },
+      });
+  } catch (error: unknown) {
+    if (refused === null) throw error;
   }
-  requestPipelineAssistantOpen();
-  await window.api
-    .savePreferences({ pipelineChatPanelVisible: true })
-    .catch(() => {
-      // The immediate renderer event still opens the drawer for this session.
-    });
-  // The drawer now shows the owner selected after that wait: a target
-  // resolved for another owner is never switched to or sent to there.
-  if (selectedOwnerKey() !== ownerKey) return PIPELINE_ASSISTANT_OWNER_CHANGED;
-  // Nor is a Library chat acted on once a workflow opened over the drawer.
-  const shown = useNavigationStore.getState();
-  if (
-    shown.activePage !== 'workflows-library' ||
-    shown.workflowEdit?.kind === 'pipeline'
-  )
-    return PIPELINE_ASSISTANT_HIDDEN;
-  return null;
+  return refused;
 }
+
+// An unanswered creation may still reach main. Keep its ID until the
+// canonical state can confirm it, even if a caller brings a new tool-use ID.
+type PipelineAssistantCreation = {
+  chatId: string;
+  getSubmittedCommand: () => ChatCommandRequest | undefined;
+  confirm: (result: ChatCommandResult) => void;
+  confirmed: boolean;
+  settled: boolean;
+};
+const pipelineAssistantCreations = new Map<string, PipelineAssistantCreation>();
+
+const PIPELINE_ASSISTANT_CREATION_UNCONFIRMED: AppAdvisorActionError = {
+  code: 'execution_failed',
+  retryable: false,
+  message: PIPELINE_ASSISTANT_CREATION_UNCONFIRMED_MESSAGE,
+};
+
+const PIPELINE_ASSISTANT_CREATION_BUSY: AppAdvisorActionError = {
+  code: 'execution_failed',
+  retryable: true,
+  message: 'The previous chat is still being created. Try again.',
+};
 
 async function createPipelineAssistantChatTabResult(
   action: Extract<
     AppAdvisorAction,
     { type: 'pipeline-assistant-chat.create_tab' }
   >,
+  signal?: AbortSignal,
+  expectedRoute?: AppAdvisorWorkflowAssistantRoute,
 ): Promise<{
   ok: boolean;
   result?: AppAdvisorJson;
   error?: AppAdvisorActionError;
 }> {
-  const loaded = await ensurePipelineAssistantTabsLoaded();
-  if ('error' in loaded) return { ok: false, error: loaded.error };
-  const { target } = loaded;
-  const hidden = await openPipelineAssistantSurface(loaded.ownerKey);
-  if (hidden) return { ok: false, error: hidden };
-  useChatStore.getState().createTab(target);
-  const key = worktreeKey(target.projectId, target.worktreeId);
-  const worktreeChat = useChatStore.getState().worktreeChats[key];
-  const chatId = worktreeChat?.activeTabId;
-  const createdTab = chatId
-    ? worktreeChat?.tabs.find((tab) => tab.id === chatId)
-    : undefined;
-  if (!chatId || !createdTab || createdTab.kind === 'file') {
+  const loaded = await ensurePipelineAssistantTabsLoaded(signal, expectedRoute);
+  if ('error' in loaded)
     return {
       ok: false,
-      error: {
-        code: 'not_found',
-        message: 'No new Pipeline Assistant chat tab was created.',
-      },
+      error:
+        loaded.error === PIPELINE_ASSISTANT_CANCELLED
+          ? { ...loaded.error, retryable: true }
+          : loaded.error,
     };
-  }
+  const { target } = loaded;
   const initialMessage = action.initialMessage?.trim();
-  if (initialMessage) {
-    await useChatStore
-      .getState()
-      .sendMessage(
-        initialMessage,
-        undefined,
-        { ...target, chatId },
-        undefined,
-        { throwOnDispatchFailure: true },
-      );
+  const hidden = loaded.checkTarget();
+  if (hidden)
+    return {
+      ok: false,
+      error:
+        hidden === PIPELINE_ASSISTANT_CANCELLED
+          ? { ...hidden, retryable: true }
+          : hidden,
+    };
+  const key = worktreeKey(target.projectId, target.worktreeId);
+  const creationFailed: AppAdvisorActionError = {
+    code: 'execution_failed',
+    message: 'Could not create the new Pipeline Assistant chat. Try again.',
+    retryable: true,
+  };
+  const id = expectedRoute?.creationTabId;
+  const pending = pipelineAssistantCreations.get(key);
+  if (pending) {
+    if (!pending.confirmed) {
+      // This attempt has submitted no write of its own.
+      const command = pending.getSubmittedCommand();
+      if (!command)
+        return { ok: false, error: PIPELINE_ASSISTANT_CREATION_BUSY };
+      // An unanswered write can be reconciled with the original command ID.
+      const outcome = await chatBackendFor(target)
+        .chat.command(command)
+        .catch((error: unknown) => {
+          reportClientAppError(error);
+          return undefined;
+        });
+      if (!outcome)
+        return { ok: false, error: PIPELINE_ASSISTANT_CREATION_BUSY };
+      if (
+        outcome.commandId === command.commandId &&
+        (outcome.outcome === 'applied' || outcome.outcome === 'already_applied')
+      )
+        pending.confirm(outcome);
+    }
+    if (!pending.confirmed && !pending.settled)
+      return { ok: false, error: PIPELINE_ASSISTANT_CREATION_BUSY };
+    if (pipelineAssistantCreations.get(key) === pending)
+      pipelineAssistantCreations.delete(key);
+    if (id === pending.chatId && pending.confirmed && !initialMessage)
+      return { ok: true, result: { chatId: id, tabs: null } };
+    const refused = loaded.checkTarget();
+    if (refused)
+      return {
+        ok: false,
+        error:
+          id === pending.chatId && pending.confirmed
+            ? PIPELINE_ASSISTANT_CREATION_UNCONFIRMED
+            : { ...refused, retryable: true },
+      };
+    if (!pending.confirmed) return { ok: false, error: creationFailed };
+    // Redelivery of the same attempt confirms only the existing tab.
+    if (id === pending.chatId) {
+      return {
+        ok: false,
+        error: {
+          code: 'execution_failed',
+          message:
+            'The chat was created. Check it before resending the initial message.',
+          retryable: false,
+        },
+        result: { chatId: pending.chatId },
+      };
+    }
+    // Another request may have recovered the same command and started a
+    // new creation while this request was waiting.
+    if (pipelineAssistantCreations.has(key))
+      return { ok: false, error: PIPELINE_ASSISTANT_CREATION_BUSY };
   }
+  const store = useChatStore.getState();
+  if (store.chatStateSync[key]?.phase !== 'live')
+    return { ok: false, error: creationFailed };
+  const existingTabs = store.worktreeChats[key]?.tabs;
+  if (id && existingTabs?.some((tab) => tab.id === id))
+    return { ok: false, error: PIPELINE_ASSISTANT_CREATION_UNCONFIRMED };
+  store.createTab(id === undefined ? target : { ...target, id });
+  const chatId = id ?? useChatStore.getState().worktreeChats[key]?.activeTabId;
+  if (!chatId || existingTabs?.some((tab) => tab.id === chatId))
+    return { ok: false, error: creationFailed };
+  const creation = pendingTabCreationDetails(
+    target.projectId,
+    target.worktreeId,
+    chatId,
+  );
+  const tracked: PipelineAssistantCreation = {
+    chatId,
+    getSubmittedCommand: () => creation?.getSubmittedCommand(),
+    confirm: (result) => {
+      tracked.confirmed = true;
+      creation?.acceptRecoveredResult?.(result);
+    },
+    confirmed: false,
+    settled: false,
+  };
+  pipelineAssistantCreations.set(key, tracked);
+  const outcome = await creation?.promise.catch((error: unknown) => {
+    reportClientAppError(error);
+    return undefined;
+  });
+  tracked.settled = true;
+  const confirmed = tracked.confirmed || outcome === 'accepted';
+  if (
+    !confirmed &&
+    tracked.getSubmittedCommand() &&
+    (outcome === undefined || outcome === 'transport_failed')
+  )
+    return { ok: false, error: PIPELINE_ASSISTANT_CREATION_UNCONFIRMED };
+
+  if (pipelineAssistantCreations.get(key) === tracked)
+    pipelineAssistantCreations.delete(key);
+  if (!confirmed) return { ok: false, error: creationFailed };
+
+  if (initialMessage) {
+    const refused =
+      loaded.checkTarget() ??
+      (await sendPipelineAssistantMessage(
+        { ...target, chatId },
+        initialMessage,
+        loaded.checkTarget,
+      ).catch((error: unknown): AppAdvisorActionError => {
+        reportClientAppError(error);
+        return {
+          code: 'execution_failed',
+          message:
+            'The chat was created, but the initial message could not be confirmed.',
+        };
+      }));
+    if (refused)
+      return {
+        ok: false,
+        error: { ...refused, retryable: false },
+        result: { chatId },
+      };
+  }
+
+  const worktreeChat = loaded.checkTarget()
+    ? undefined
+    : useChatStore.getState().worktreeChats[key];
   return {
     ok: true,
     result: {
@@ -6053,12 +6415,17 @@ async function pipelineAssistantChatSwitchTabResult(
     AppAdvisorAction,
     { type: 'pipeline-assistant-chat.switch_tab' }
   >,
+  signal?: AbortSignal,
 ): Promise<{
   ok: boolean;
   result?: AppAdvisorJson;
   error?: AppAdvisorActionError;
 }> {
-  const loaded = await ensurePipelineAssistantTabsLoaded();
+  const loaded = await ensurePipelineAssistantTabsLoaded(
+    signal,
+    undefined,
+    action.tabId,
+  );
   if ('error' in loaded) return { ok: false, error: loaded.error };
   const tab = loaded.worktreeChat.tabs.find(
     (candidate) => candidate.id === action.tabId,
@@ -6073,7 +6440,7 @@ async function pipelineAssistantChatSwitchTabResult(
     };
   }
   const { target } = loaded;
-  const hidden = await openPipelineAssistantSurface(loaded.ownerKey);
+  const hidden = loaded.checkTarget();
   if (hidden) return { ok: false, error: hidden };
   useChatStore.getState().switchTab(action.tabId, target);
   const updated =
@@ -6094,31 +6461,49 @@ async function sendPipelineAssistantChatMessageResult(
     AppAdvisorAction,
     { type: 'pipeline-assistant-chat.send_message' }
   >,
+  signal?: AbortSignal,
 ): Promise<{
   ok: boolean;
   result?: AppAdvisorJson;
   error?: AppAdvisorActionError;
 }> {
-  const loaded = await ensurePipelineAssistantTabsLoaded();
+  const loaded = await ensurePipelineAssistantTabsLoaded(
+    signal,
+    undefined,
+    action.chatId,
+  );
   if ('error' in loaded) return { ok: false, error: loaded.error };
   const target = await resolveChatHistoryTarget({
     ...loaded.target,
     chatId: action.chatId,
   });
   if ('error' in target) return { ok: false, error: target.error };
-  const hidden = await openPipelineAssistantSurface(loaded.ownerKey);
+  const hidden = loaded.checkTarget();
   if (hidden) return { ok: false, error: hidden };
   const scope = { projectId: target.projectId, worktreeId: target.worktreeId };
   useChatStore.getState().switchTab(action.chatId, scope);
-  await useChatStore
-    .getState()
-    .sendMessage(
-      action.text,
-      undefined,
+  const stale = loaded.checkTarget();
+  if (stale) return { ok: false, error: stale };
+  try {
+    const refused = await sendPipelineAssistantMessage(
       { ...scope, chatId: action.chatId },
-      undefined,
-      { throwOnDispatchFailure: true },
+      action.text,
+      loaded.checkTarget,
     );
+    if (refused) return { ok: false, error: refused };
+  } catch (error: unknown) {
+    reportClientAppError(error);
+    return {
+      ok: false,
+      result: { chatId: target.chatId },
+      error: {
+        code: 'execution_failed',
+        retryable: false,
+        // A lost reply might follow a successful write.
+        message: "Couldn't confirm delivery. Check the chat before resending.",
+      },
+    };
+  }
   return {
     ok: true,
     result: {
@@ -13538,11 +13923,15 @@ async function routeAction(
       };
     }
     case 'pipeline-assistant-chat.create_tab':
-      return createPipelineAssistantChatTabResult(action);
+      return createPipelineAssistantChatTabResult(
+        action,
+        signal,
+        request.expectedWorkflowAssistantRoute,
+      );
     case 'pipeline-assistant-chat.switch_tab':
-      return pipelineAssistantChatSwitchTabResult(action);
+      return pipelineAssistantChatSwitchTabResult(action, signal);
     case 'pipeline-assistant-chat.send_message':
-      return sendPipelineAssistantChatMessageResult(action);
+      return sendPipelineAssistantChatMessageResult(action, signal);
     case 'pipeline-assistant-chat.set_model': {
       if (getProviderForModel(action.model) === 'cursor') {
         return {
@@ -13553,13 +13942,32 @@ async function routeAction(
           },
         };
       }
-      const target = await resolvePipelineAssistantChatHistoryTarget(action);
+      const target = await resolvePipelineAssistantChatHistoryTarget(
+        action,
+        signal,
+      );
       if ('error' in target) return { ok: false, error: target.error };
-      useChatStore.getState().setModel(action.model, {
-        projectId: target.projectId,
-        worktreeId: target.worktreeId,
-        chatId: target.chatId,
-      });
+      const applied = await useChatStore.getState().setModelAndWait(
+        action.model,
+        {
+          projectId: target.projectId,
+          worktreeId: target.worktreeId,
+          chatId: target.chatId,
+        },
+        undefined,
+        undefined,
+        { isStillWanted: () => signal?.aborted !== true },
+      );
+      if (!applied)
+        return {
+          ok: false,
+          error: signal?.aborted
+            ? PIPELINE_ASSISTANT_CANCELLED
+            : {
+                code: 'invalid_target',
+                message: 'The model change was not accepted.',
+              },
+        };
       return {
         ok: true,
         result: {
@@ -13569,7 +13977,10 @@ async function routeAction(
       };
     }
     case 'pipeline-assistant-chat.set_thinking_level': {
-      const target = await resolvePipelineAssistantChatHistoryTarget(action);
+      const target = await resolvePipelineAssistantChatHistoryTarget(
+        action,
+        signal,
+      );
       if ('error' in target) return { ok: false, error: target.error };
       await useChatStore.getState().setThinkingLevel(action.level, {
         projectId: target.projectId,

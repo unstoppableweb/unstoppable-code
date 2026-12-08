@@ -55,6 +55,8 @@ export const BACKGROUND_SERVICE_CONSUMERS = [
   'catalog_source_list',
   // Eligible local hook source reads (CAN-9076).
   'hook_source_reads',
+  // Eligible local memory snapshot list reads (CAN-9056).
+  'memory_reads',
 ] as const;
 export type BackgroundServiceConsumer =
   (typeof BACKGROUND_SERVICE_CONSUMERS)[number];

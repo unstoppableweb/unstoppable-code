@@ -676,7 +676,6 @@ function DemoSidebarRow({
         branchLabel={fixture.label}
         branchName={`demo/${fixture.id}`}
         worktreeId={fixture.id}
-        displayMode="list"
         textScale="sidebar"
         {...fixture.props}
         {...unreadPreview}

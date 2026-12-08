@@ -2,7 +2,7 @@ import { CLIENT_FEATURE_FLAGS } from '@canopy/protocol/feature-flags';
 import { useFeatureFlagsStore } from '../../stores/featureFlagsStore';
 import {
   type JSX,
-  type MouseEvent as ReactMouseEvent,
+  type PointerEvent as ReactPointerEvent,
   type ReactNode,
   useCallback,
   useEffect,
@@ -14,16 +14,13 @@ import type {
   PipelineEditorRow,
 } from '@canopy/desktop-shared/types';
 import type { PipelineInfo } from '@canopy/execution-engine/types/pipeline';
-import { ChatIcon } from '@canopy/ui-shared/icons';
 import {
   usePipelineList,
   type SharedCloudListState,
 } from '../../hooks/usePipelineList';
 import { PipelineListView } from '../pipeline/PipelineListView';
 import { useClearWorkflowsKeyboardTarget } from '../workflows/workflowsTabContext';
-import { pipelineAssistantHasConversation } from '../pipeline/pipelineAssistantConversation';
 import { PipelineChatPanel } from '../pipeline/PipelineChatPanel';
-import type { PipelineAssistantContext } from '../pipeline/pipelineAssistantSuggestions';
 import { useCurrentUiStateReporter } from '../../hooks/useCurrentUiStateReporter';
 import { useChatStore } from '../../stores/chatStore';
 import {
@@ -33,6 +30,7 @@ import {
 } from '../../stores/navigationStore';
 import {
   pipelineEditLinkFromLocator,
+  withWorkflowDraftKey,
   workflowEditKey,
   type WorkflowEditTarget,
 } from '@/lib/workflows/edit-target';
@@ -42,18 +40,17 @@ import {
   type PipelineEditorPageController,
 } from '../../stores/pipelineEditorBridgeStore';
 import {
-  PIPELINE_ASSISTANT_OPEN_EVENT,
   consumePipelineAssistantNewChatRequest,
-  consumePipelineAssistantOpenRequest,
   requestPipelineAssistantNewChat,
 } from '@/lib/pipelineAssistantEvents';
 import { startPipelineInterviewChat } from '@/lib/pipelineInterview';
-import { WorkflowEditToolbar } from '@canopy/ui-app/workflows';
-import { Button, Tooltip } from '@canopy/ui-shared';
+import {
+  WorkflowEditToolbar,
+  type PipelineAssistantContext,
+} from '@canopy/ui-app/workflows';
 import { useWorkflowEditView } from './useWorkflowEditView';
 import { workflowEditBackLabel } from '@/lib/workflows/edit-back';
 import { WORKFLOW_ITEM_LABEL } from '@canopy/ui-shared/lib/workflow-labels';
-import { ResizeRailIndicator } from '@canopy/ui-shared/components';
 import { SharePipelineModal } from '../pipeline/SharePipelineModal';
 import { useShareAccess } from '../../hooks/useShareAccess';
 import { SHARE_PIPELINE_GATE_CONTEXT } from '@/lib/share-gate-context';
@@ -101,6 +98,21 @@ async function openGuardedWorkflowEdit(
   return useNavigationStore.getState().workflowEdit ?? null;
 }
 
+async function openPipelineEditor(
+  target: Extract<WorkflowEditTarget, { kind: 'pipeline' }>,
+): Promise<PipelineEditorControllerTarget | null> {
+  const opened = await openGuardedWorkflowEdit(target);
+  return opened?.kind === 'pipeline'
+    ? {
+        pipelineId: opened.pipelineId,
+        draftKey: opened.draftKey,
+        cwd: opened.cwd,
+        pipelineFilePath: opened.filePath,
+        sharedRemoteId: opened.sharedRemoteId,
+      }
+    : null;
+}
+
 /** Closes the edit shell onto the Library list, asking first when dirty. */
 async function leaveWorkflowEditForList(): Promise<boolean> {
   const navigation = useNavigationStore.getState();
@@ -116,19 +128,18 @@ async function leaveWorkflowEditForList(): Promise<boolean> {
 
 const MIN_PANEL_PERCENT = 20;
 const MAX_PANEL_PERCENT = 65;
-const DEFAULT_PANEL_PERCENT = 30;
+let panelWidthSave: Promise<void> | undefined;
+
 /**
  * Opens a new pipeline draft with a new assistant chat for it (CAN-4319).
  * A person who keeps the open item keeps its chat too.
  */
 async function openNewPipelineDraft(): Promise<void> {
-  // Asked first, so the edit view's assistant opens on it.
-  requestPipelineAssistantNewChat();
-  const opened = await openGuardedWorkflowEdit({
-    kind: 'pipeline',
-    pipelineId: null,
-  });
-  if (opened === null) consumePipelineAssistantNewChatRequest();
+  const draft = withWorkflowDraftKey({ kind: 'pipeline', pipelineId: null });
+  const itemKey = workflowEditKey(draft);
+  requestPipelineAssistantNewChat(itemKey);
+  const opened = await openGuardedWorkflowEdit(draft);
+  if (opened === null) consumePipelineAssistantNewChatRequest(itemKey);
 }
 
 /** What the edit shell reports about the open pipeline. */
@@ -148,49 +159,30 @@ function workflowEditCrumbLabel(target: WorkflowEditTarget): string {
   return label === 'Library' ? 'Workflows' : label;
 }
 
-interface PipelineAssistantDrawerProps {
-  /**
-   * `start` leads an open pipeline's edit view (CAN-4319), as its own card;
-   * `end` sits beside the Workflows list.
-   */
-  readonly placement: 'start' | 'end';
+interface WorkflowEditorAssistantProps {
   /** A new workflow: its empty chat offers starters. */
   readonly creating: boolean;
   /** The open saved workflow, for what its empty chat offers. */
   readonly assistantContext: PipelineAssistantContext | undefined;
   readonly widthPercent: number;
-  /** Hides the list's drawer; the edit view's assistant always shows. */
-  readonly onCollapse?: () => void;
 }
 
-/** The Pipeline Assistant beside the list or leading an edit view. */
-function PipelineAssistantDrawer({
-  placement,
+function WorkflowEditorAssistant({
   creating,
   assistantContext,
   widthPercent,
-  onCollapse,
-}: PipelineAssistantDrawerProps): JSX.Element {
-  const inEditView = placement === 'start';
+}: WorkflowEditorAssistantProps): JSX.Element {
   return (
     <div
-      // The edit view keeps its chat at every width: it is where a workflow
-      // is described and changed. The list's drawer folds away below `lg`.
-      className={
-        inEditView ? 'min-h-0 shrink-0' : 'hidden min-h-0 shrink-0 lg:block'
-      }
+      className="min-h-0 shrink-0"
       style={{ width: `${widthPercent}%` }}
       data-testid="pipeline-chat-drawer"
-      data-placement={placement}
-      {...(inEditView ? { 'data-workflow-edit-card': '' } : {})}
+      data-placement="start"
+      data-workflow-edit-card=""
     >
-      {/* This full-height assistant has no terminal strip below its
-          composer. Keep its controls above the shell's bottom status chip
-          even while the chip appears or disappears during a turn. */}
+      {/* Keep the full-height composer's controls above the shell status chip. */}
       <div className="flex h-full min-h-0 flex-col pb-12">
         <PipelineChatPanel
-          {...(onCollapse ? { onCollapse } : {})}
-          placement={placement}
           creating={creating}
           {...(assistantContext ? { assistantContext } : {})}
         />
@@ -268,13 +260,6 @@ export interface PipelinesPageListApi {
   /** Source-qualified `<source>:<id>` of the row whose Share is loading. */
   readonly sharePendingId: string | null;
   readonly shareError: string | null;
-  /** The Pipeline Assistant toggle, when its drawer is closed. */
-  readonly headerAction: ReactNode;
-  /** The Pipeline Assistant drawer beside the list. */
-  readonly assistant: {
-    readonly open: boolean;
-    readonly toggle: () => void;
-  };
   /**
    * The open pipeline as the edit shell has loaded it, or `null` to clear
    * it: its name for the page's bar, so a rename shows there before it is
@@ -305,20 +290,14 @@ export interface PipelinesPageListApi {
 export interface PipelinesPageProps {
   /**
    * Draws the list view. Omit for the page's own `PipelineListView`. The
-   * editor, the Pipeline Assistant drawer and the Share dialog stay with the
+   * editor and the Share dialog stay with the
    * page either way.
    */
   readonly renderList?: (api: PipelinesPageListApi) => ReactNode;
-  /**
-   * `false` keeps the Pipeline Assistant drawer and its toggle away, except
-   * while a pipeline is open in the edit shell.
-   */
-  readonly assistantEnabled?: boolean;
 }
 
 export function PipelinesPage({
   renderList,
-  assistantEnabled = true,
 }: PipelinesPageProps = {}): JSX.Element {
   const contextEnabled = useFeatureFlagsStore((state) =>
     state.isEnabled(CLIENT_FEATURE_FLAGS.canopyOrgProjectsEnabled.key),
@@ -344,26 +323,16 @@ export function PipelinesPage({
     projectContextResolution?.selectionKey !== selectedWorktreeKey;
   const cwd = projectContext?.cwd;
 
-  // ---------------------------------------------------------------------------
-  // Chat drawer visibility + width (persisted via preferences). The drawer is
-  // anchored to the right edge and reserves its width so the Pipelines page is
-  // centered within the visible region to its left. The saved preference only
-  // allows the drawer: it opens by default when the assistant already holds a
-  // conversation, so an empty assistant stays closed until the user opens it
-  // (CAN-3980). Width falls back to 30% if the field is absent.
-  // ---------------------------------------------------------------------------
-  const [chatPanelVisible, setChatPanelVisible] = useState(false);
-  // An explicit open or toggle before the default resolves wins over it.
-  const chatPanelChosenRef = useRef(false);
-  const [chatPanelWidthPercent, setChatPanelWidthPercent] = useState(
-    DEFAULT_PANEL_PERCENT,
-  );
   const [isResizing, setIsResizing] = useState(false);
+  const [panelWidthReady, setPanelWidthReady] = useState(false);
   const containerRef = useRef<HTMLDivElement>(null);
-  const latestWidthRef = useRef(chatPanelWidthPercent);
-  useEffect(() => {
-    latestWidthRef.current = chatPanelWidthPercent;
-  }, [chatPanelWidthPercent]);
+  const resizeRef = useRef<{
+    divider: HTMLDivElement;
+    pointerId: number;
+    startX: number;
+    startPercent: number;
+    percent: number | null;
+  } | null>(null);
   const {
     pipelines,
     loading,
@@ -384,8 +353,12 @@ export function PipelinesPage({
   // Where the edit shell puts its actions, in the edit view's bar.
   const [editActionsTarget, setEditActionsTarget] =
     useState<HTMLDivElement | null>(null);
-  const editView = useWorkflowEditView(pipelineEditorOpen);
-  const editViewOpen = editView.open;
+  const {
+    open: editViewOpen,
+    openRef: editViewOpenRef,
+    chatPercent: editChatPercent,
+    setChatPercent: setEditChatPercent,
+  } = useWorkflowEditView(pipelineEditorOpen);
   // CAN-3487: the main "New pipeline" action starts an AI interview in
   // a new Cowork chat. The flag stops a double click from opening two chats.
   const [interviewPending, setInterviewPending] = useState(false);
@@ -404,121 +377,130 @@ export function PipelinesPage({
     let cancelled = false;
     void (async (): Promise<void> => {
       try {
+        // The page can remount while the preceding drag is still saving.
+        await panelWidthSave;
+        if (cancelled) return;
         const prefs = await window.api.loadPreferences();
         if (cancelled) return;
-        setChatPanelWidthPercent(
-          clampPanelPercent(
-            prefs.pipelineChatPanelWidthPercent ?? DEFAULT_PANEL_PERCENT,
-          ),
-        );
-        if (prefs.pipelineChatPanelVisible === false) return;
-        const hasConversation = await pipelineAssistantHasConversation(
-          prefs.pipelineEditorPluginSelections,
-        );
-        if (cancelled || chatPanelChosenRef.current) return;
-        setChatPanelVisible(hasConversation);
+        if (prefs.workflowEditChatWidthPercent !== undefined) {
+          setEditChatPercent(prefs.workflowEditChatWidthPercent);
+        }
+        setPanelWidthReady(true);
       } catch {
-        // Keep the drawer closed and the default width on load failure.
+        // Keep the current layout when preferences cannot be read.
+        if (!cancelled) setPanelWidthReady(true);
       }
     })();
     return (): void => {
       cancelled = true;
     };
-  }, []);
+  }, [setEditChatPercent]);
 
-  const handleToggleChatPanel = useCallback((): void => {
-    chatPanelChosenRef.current = true;
-    setChatPanelVisible((prev) => {
-      const next = !prev;
-      void window.api
-        .savePreferences({ pipelineChatPanelVisible: next })
-        .catch(() => {
-          // Local state still applies even if the save fails.
-        });
-      return next;
-    });
-  }, []);
-
-  useEffect(() => {
-    const handleOpenAssistant = (): void => {
-      consumePipelineAssistantOpenRequest();
-      chatPanelChosenRef.current = true;
-      setChatPanelVisible(true);
-      void window.api
-        .savePreferences({ pipelineChatPanelVisible: true })
-        .catch(() => {
-          // Local state still applies even if the save fails.
-        });
-    };
-    // A request made before this page mounted (the caller navigated here).
-    if (consumePipelineAssistantOpenRequest()) handleOpenAssistant();
-    window.addEventListener(PIPELINE_ASSISTANT_OPEN_EVENT, handleOpenAssistant);
-    return (): void => {
-      window.removeEventListener(
-        PIPELINE_ASSISTANT_OPEN_EVENT,
-        handleOpenAssistant,
+  const updateWidthFromPointer = useCallback(
+    (clientX: number): void => {
+      const resize = resizeRef.current;
+      const container = containerRef.current;
+      if (!resize || !container) return;
+      if (!editViewOpenRef.current) return;
+      const bounds = container.getBoundingClientRect();
+      if (bounds.width <= 0) return;
+      const deltaX = clientX - resize.startX;
+      const percent = clampPanelPercent(
+        resize.startPercent + (deltaX / bounds.width) * 100,
       );
-    };
-  }, []);
+      if (percent === (resize.percent ?? resize.startPercent)) return;
+      resize.percent = percent;
+      setEditChatPercent(percent);
+    },
+    [editViewOpenRef, setEditChatPercent],
+  );
 
-  const updateWidthFromPointer = useCallback((clientX: number): void => {
-    const container = containerRef.current;
-    if (!container) return;
-    const bounds = container.getBoundingClientRect();
-    if (bounds.width <= 0) return;
-    // The edit view's chat is on the left edge, so its width is
-    // pointer − left edge; the drawer is on the right, right edge − pointer.
-    if (editView.openRef.current) {
-      const percent = ((clientX - bounds.left) / bounds.width) * 100;
-      editView.setChatPercent(clampPanelPercent(percent));
+  const handleResizePointerDown = useCallback(
+    (event: ReactPointerEvent<HTMLDivElement>): void => {
+      if (event.button !== 0 || !panelWidthReady || resizeRef.current) return;
+      event.preventDefault();
+      const divider = event.currentTarget;
+      divider.setPointerCapture(event.pointerId);
+      resizeRef.current = {
+        divider,
+        pointerId: event.pointerId,
+        startX: event.clientX,
+        startPercent: editChatPercent,
+        percent: null,
+      };
+      setIsResizing(true);
+    },
+    [editChatPercent, panelWidthReady],
+  );
+
+  const finishResize = useCallback(
+    (commit: boolean): void => {
+      const resize = resizeRef.current;
+      if (!resize) return;
+      resizeRef.current = null;
+      setIsResizing(false);
+      if (resize.divider.hasPointerCapture(resize.pointerId)) {
+        resize.divider.releasePointerCapture(resize.pointerId);
+      }
+      if (resize.percent === null || resize.percent === resize.startPercent)
+        return;
+      if (!commit) {
+        setEditChatPercent(resize.startPercent);
+        return;
+      }
+      panelWidthSave = window.api
+        .savePreferences({ workflowEditChatWidthPercent: resize.percent })
+        .then((): undefined => undefined)
+        .catch(() => {
+          // The current drag still applies to this view when saving fails.
+        });
+    },
+    [setEditChatPercent],
+  );
+
+  const handleResizePointerMove = (
+    event: ReactPointerEvent<HTMLDivElement>,
+  ): void => {
+    const resize = resizeRef.current;
+    if (resize?.pointerId !== event.pointerId) return;
+    if ((event.buttons & 1) === 0 || !editViewOpen) {
+      finishResize(false);
       return;
     }
-    const percent = ((bounds.right - clientX) / bounds.width) * 100;
-    setChatPanelWidthPercent(clampPanelPercent(percent));
-  }, []);
+    updateWidthFromPointer(event.clientX);
+  };
 
-  const handleResizeMouseDown = useCallback(
-    (event: ReactMouseEvent<HTMLDivElement>): void => {
-      event.preventDefault();
-      setIsResizing(true);
-      updateWidthFromPointer(event.clientX);
-    },
-    [updateWidthFromPointer],
-  );
+  const handleResizePointerUp = (
+    event: ReactPointerEvent<HTMLDivElement>,
+  ): void => {
+    const resize = resizeRef.current;
+    if (resize?.pointerId !== event.pointerId || (event.buttons & 1) !== 0)
+      return;
+    finishResize(event.button === 0 && editViewOpen);
+  };
+
+  const handleResizePointerCancel = (
+    event: ReactPointerEvent<HTMLDivElement>,
+  ): void => {
+    if (resizeRef.current?.pointerId === event.pointerId) finishResize(false);
+  };
 
   useEffect((): (() => void) | undefined => {
     if (!isResizing) return undefined;
 
-    const handleMouseMove = (event: globalThis.MouseEvent): void => {
-      updateWidthFromPointer(event.clientX);
-    };
-    const handleMouseUp = (): void => {
-      setIsResizing(false);
-      // The edit view's split is not the drawer's saved width.
-      if (editView.openRef.current) return;
-      void window.api
-        .savePreferences({
-          pipelineChatPanelWidthPercent: latestWidthRef.current,
-        })
-        .catch(() => {
-          // Local state still applies even if the save fails.
-        });
-    };
-
+    const handleBlur = (): void => finishResize(false);
     const originalCursor = document.body.style.cursor;
     const originalUserSelect = document.body.style.userSelect;
     document.body.style.cursor = 'col-resize';
     document.body.style.userSelect = 'none';
-    window.addEventListener('mousemove', handleMouseMove);
-    window.addEventListener('mouseup', handleMouseUp);
+    window.addEventListener('blur', handleBlur);
 
     return (): void => {
-      window.removeEventListener('mousemove', handleMouseMove);
-      window.removeEventListener('mouseup', handleMouseUp);
+      window.removeEventListener('blur', handleBlur);
       document.body.style.cursor = originalCursor;
       document.body.style.userSelect = originalUserSelect;
     };
-  }, [isResizing, updateWidthFromPointer]);
+  }, [finishResize, isResizing]);
 
   useEffect(() => {
     let cancelled = false;
@@ -677,8 +659,10 @@ export function PipelinesPage({
 
   useEffect(() => {
     const controller: PipelineEditorPageController = {
-      openEditor: (locator: PipelineEditorOpenLocator): Promise<boolean> =>
-        openGuardedWorkflowEdit({
+      openEditor: (
+        locator: PipelineEditorOpenLocator,
+      ): Promise<PipelineEditorControllerTarget | null> =>
+        openPipelineEditor({
           kind: 'pipeline',
           pipelineId: locator.pipelineId ?? null,
           ...(locator.cwd !== undefined ? { cwd: locator.cwd } : {}),
@@ -694,22 +678,12 @@ export function PipelinesPage({
           locator.cwd === projectContextRef.current?.cwd
             ? { worktree: projectContextRef.current.worktree }
             : {}),
-        }).then((opened) => opened !== null),
-      openNewDraft:
-        async (): Promise<PipelineEditorControllerTarget | null> => {
-          const opened = await openGuardedWorkflowEdit({
-            kind: 'pipeline',
-            pipelineId: null,
-          });
-          return opened?.kind === 'pipeline'
-            ? {
-                pipelineId: null,
-                ...(opened.draftKey !== undefined
-                  ? { draftKey: opened.draftKey }
-                  : {}),
-              }
-            : null;
-        },
+        }),
+      openNewDraft: (): Promise<PipelineEditorControllerTarget | null> =>
+        openPipelineEditor({
+          kind: 'pipeline',
+          pipelineId: null,
+        }),
       goToList: async (): Promise<boolean> => {
         const left = await leaveWorkflowEditForList();
         if (left) void refreshRef.current();
@@ -736,51 +710,12 @@ export function PipelinesPage({
     };
   }, [registerPageController, unregisterPageController]);
 
-  // `electron-no-drag` on the button is load-bearing: the list view scrolls
-  // under the main shell's top-40px OS window-drag rect
-  // (`app-main-titlebar-drag-region` in App.tsx), and app-region hit testing
-  // ignores z-order, so this control can end up inside a drag region and
-  // receive a window drag instead of a click. See PipelineChatPanel, whose
-  // header sits in that band unconditionally.
-  const chatToggle = (
-    <span className="electron-no-drag inline-flex">
-      <Tooltip
-        label={
-          chatPanelVisible
-            ? 'Hide workflow assistant'
-            : 'Show workflow assistant'
-        }
-      >
-        <Button
-          variant={chatPanelVisible ? 'ghost' : 'secondary'}
-          size="compact"
-          iconOnly
-          onClick={handleToggleChatPanel}
-          aria-label={
-            chatPanelVisible
-              ? 'Hide workflow assistant'
-              : 'Show workflow assistant'
-          }
-          aria-pressed={chatPanelVisible}
-          data-testid="pipeline-chat-toggle"
-        >
-          <ChatIcon size="sm" aria-hidden="true" />
-        </Button>
-      </Tooltip>
-    </span>
-  );
-
-  // An open pipeline always shows its assistant; the list shows the drawer
-  // when it is chosen.
-  const assistantVisible =
-    editViewOpen || (chatPanelVisible && assistantEnabled);
-  const headerAction = assistantVisible ? undefined : chatToggle;
-  // What is on screen, not the drawer's saved choice: an edit view shows its
-  // chat whatever that choice is, and focused-chat interest reads this to
-  // keep the visible assistant streaming.
+  useEffect(() => {
+    if (!editViewOpen) finishResize(false);
+  }, [editViewOpen, finishResize]);
   useCurrentUiStateReporter('pipelines.chatPanel', {
-    visible: assistantVisible,
-    widthPercent: Math.round(chatPanelWidthPercent),
+    visible: editViewOpen,
+    widthPercent: Math.round(editChatPercent),
   });
   // Throws when nothing was deleted, so the caller's dialog stays open.
   const handleRowDelete = async (
@@ -858,11 +793,6 @@ export function PipelinesPage({
       share: handleRowShare,
       sharePendingId,
       shareError,
-      headerAction,
-      assistant: {
-        open: assistantVisible,
-        toggle: handleToggleChatPanel,
-      },
       reportEdit,
       editActionsTarget,
       projectId: projectContext?.worktree.projectId,
@@ -907,55 +837,40 @@ export function PipelinesPage({
         await deleteSharedPipeline(remoteId);
       }}
       onOpenAccountSettings={() => openCloudAccountSettings()}
-      headerAction={headerAction}
     />
   );
 
-  const drawerWidthPercent = editViewOpen
-    ? editView.chatPercent
-    : chatPanelWidthPercent;
-  const drawer = assistantVisible ? (
-    <PipelineAssistantDrawer
-      placement={editViewOpen ? 'start' : 'end'}
+  const editorAssistant = editViewOpen ? (
+    <WorkflowEditorAssistant
       creating={
         workflowEdit?.kind === 'pipeline' && workflowEdit.pipelineId === null
       }
-      assistantContext={editViewOpen ? editDetails?.assistant : undefined}
-      widthPercent={drawerWidthPercent}
-      {...(editViewOpen ? {} : { onCollapse: handleToggleChatPanel })}
+      assistantContext={editDetails?.assistant}
+      widthPercent={editChatPercent}
     />
   ) : null;
-  const resizeRail = !assistantVisible ? null : editViewOpen ? (
+  const resizeRail = editViewOpen ? (
     // The gap between the edit view's cards resizes them the way a
     // worktree's panel gaps do: the same sash, whose handle shows on hover.
     <div
       className={`canopy-sash vertical -translate-x-1/2 [--canopy-sash-size:8px] ${isResizing ? 'active' : ''}`}
       style={{
-        left: `calc(${drawerWidthPercent}% + var(--inset-card-gap, 0px) / 2)`,
+        left: `calc(${editChatPercent}% + var(--inset-card-gap, 0px) / 2)`,
       }}
-      onMouseDown={handleResizeMouseDown}
+      onPointerDown={handleResizePointerDown}
+      onPointerMove={handleResizePointerMove}
+      onPointerUp={handleResizePointerUp}
+      onPointerCancel={handleResizePointerCancel}
+      onLostPointerCapture={handleResizePointerCancel}
       role="separator"
       aria-orientation="vertical"
       aria-label="Resize workflow assistant"
+      aria-disabled={!panelWidthReady}
       aria-valuemin={MIN_PANEL_PERCENT}
       aria-valuemax={MAX_PANEL_PERCENT}
-      aria-valuenow={Math.round(drawerWidthPercent)}
+      aria-valuenow={Math.round(editChatPercent)}
     />
-  ) : (
-    <div
-      className="group absolute inset-y-0 z-30 hidden w-2 translate-x-1/2 cursor-col-resize items-stretch justify-center lg:flex"
-      style={{ right: `${drawerWidthPercent}%` }}
-      onMouseDown={handleResizeMouseDown}
-      role="separator"
-      aria-orientation="vertical"
-      aria-label="Resize workflow assistant"
-      aria-valuemin={MIN_PANEL_PERCENT}
-      aria-valuemax={MAX_PANEL_PERCENT}
-      aria-valuenow={Math.round(drawerWidthPercent)}
-    >
-      <ResizeRailIndicator active={isResizing} />
-    </div>
-  );
+  ) : null;
   const main = (
     <div
       className="relative flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden"
@@ -996,10 +911,9 @@ export function PipelinesPage({
         className="relative flex min-h-0 flex-1"
         {...(editViewOpen ? { 'data-testid': 'workflow-edit-cards' } : {})}
       >
-        {editViewOpen ? drawer : null}
+        {editorAssistant}
         {main}
         {resizeRail}
-        {editViewOpen ? null : drawer}
       </div>
 
       {shareGateModal}

@@ -1,4 +1,5 @@
 import { DeferredToolOutput } from '@canopy/ui-app';
+import { useServedFullOutputRef } from './use-served-full-output-ref';
 import { useContext, type JSX } from 'react';
 import { useActivityStore } from '@/stores/activityStore';
 import { ChatMarkdownFileTargetContext } from './chat-markdown-file-target';
@@ -118,6 +119,7 @@ export function AgentBlock({
         }
       : undefined;
   const displayResult = taskOutputResult ?? processResult ?? result;
+  const fullOutputRef = useServedFullOutputRef(displayResult?.fullOutputRef);
   const isRunning =
     isRunningOverride ??
     isClaudeAgentRunning(
@@ -167,24 +169,22 @@ export function AgentBlock({
             : undefined
         }
       />
-      {displayResult?.fullOutputRef &&
-        displayResult.messageId &&
-        displayResult.toolUseId && (
-          // The card already shows the bounded output above; the viewer only
-          // contributes the full-output control, so it gets an empty preview.
-          <div data-testid="chat-deferred-output-host">
-            <DeferredToolOutput
-              identity={{
-                kind: 'reference',
-                reference: displayResult.fullOutputRef,
-                messageId: displayResult.messageId,
-                toolUseId: displayResult.toolUseId,
-              }}
-              preview=""
-              isError={displayResult.isError}
-            />
-          </div>
-        )}
+      {fullOutputRef && displayResult?.messageId && displayResult.toolUseId && (
+        // The card already shows the bounded output above; the viewer only
+        // contributes the full-output control, so it gets an empty preview.
+        <div data-testid="chat-deferred-output-host">
+          <DeferredToolOutput
+            identity={{
+              kind: 'reference',
+              reference: fullOutputRef,
+              messageId: displayResult.messageId,
+              toolUseId: displayResult.toolUseId,
+            }}
+            preview=""
+            isError={displayResult.isError}
+          />
+        </div>
+      )}
     </>
   );
 }

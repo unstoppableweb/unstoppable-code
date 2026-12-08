@@ -106,6 +106,16 @@ export interface RecordRecoveredReplayReceiptInput {
   readonly pinnedUntilPromoted?: boolean;
 }
 
+export type CorePipelineDefinitionReplayLookup =
+  | {
+      readonly status: 'found';
+      readonly fingerprint: string;
+      readonly receipt: PipelineDefinitionReplayReceipt;
+    }
+  | { readonly status: 'in_flight'; readonly fingerprint: string }
+  | { readonly status: 'expired' }
+  | { readonly status: 'missing' };
+
 export interface CorePipelineDefinitionReplayControls {
   recordRecoveredReceipt(
     input: RecordRecoveredReplayReceiptInput,
@@ -119,6 +129,11 @@ export interface CorePipelineDefinitionReplayControls {
     operation: PipelineDefinitionWriteOperation,
     key: string,
   ): boolean;
+  /** Reads the persisted/cached replay state for `(operation, key)` without running a write. */
+  getReceipt(
+    operation: PipelineDefinitionWriteOperation,
+    key: string,
+  ): Promise<CorePipelineDefinitionReplayLookup>;
 }
 
 export interface CorePipelineDefinitionHost {
@@ -373,6 +388,7 @@ interface ReplaySection {
     persistMutation: PersistReplayMutation,
   ): Promise<boolean>;
   isReceiptStored(key: string): boolean;
+  getReceipt(key: string): CorePipelineDefinitionReplayLookup;
 }
 
 function sameReceipt(
@@ -605,6 +621,10 @@ function createReplayLedger(
     operation: PipelineDefinitionWriteOperation,
     key: string,
   ): boolean;
+  getReceipt(
+    operation: PipelineDefinitionWriteOperation,
+    key: string,
+  ): Promise<CorePipelineDefinitionReplayLookup>;
 } {
   const sections: ReplaySection[] = [];
   let loaded: Promise<void> | undefined;
@@ -759,6 +779,17 @@ function createReplayLedger(
         (candidate) => candidate.operation === operation,
       );
       return section ? section.isReceiptStored(key) : false;
+    },
+    async getReceipt(
+      operation,
+      key,
+    ): Promise<CorePipelineDefinitionReplayLookup> {
+      if (!REPLAY_DIGEST.test(key)) return { status: 'missing' };
+      await load();
+      const section = sections.find(
+        (candidate) => candidate.operation === operation,
+      );
+      return section ? section.getReceipt(key) : { status: 'missing' };
     },
     cache<T, P extends object = object>(
       operation: PipelineDefinitionWriteOperation,
@@ -1019,6 +1050,24 @@ function createReplayLedger(
             entry.receipt.kind !== 'superseded' &&
             (store === undefined || entry.stored === true)
           );
+        },
+        getReceipt: (key: string): CorePipelineDefinitionReplayLookup => {
+          const entry = replays.get(key);
+          if (entry?.receipt !== undefined && entry.receipt.kind !== 'intent') {
+            return {
+              status: 'found',
+              fingerprint: entry.fingerprint,
+              receipt: { ...entry.receipt },
+            };
+          }
+          if (entry !== undefined) {
+            return {
+              status: 'in_flight',
+              fingerprint: entry.fingerprint,
+            };
+          }
+          if (expired.has(key)) return { status: 'expired' };
+          return { status: 'missing' };
         },
         supersedeIntents: (targets, current): void => {
           for (const [key, replay] of Array.from(replays)) {
@@ -1979,6 +2028,7 @@ export function createCorePipelineDefinitionHandlers(
         ledger.unpinPromotedReceipt(operation, key),
       isReceiptStored: (operation, key) =>
         ledger.isReceiptStored(operation, key),
+      getReceipt: (operation, key) => ledger.getReceipt(operation, key),
     },
   };
 }

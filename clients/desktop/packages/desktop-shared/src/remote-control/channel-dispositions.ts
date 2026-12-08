@@ -327,6 +327,9 @@ export const IPC_REMOTE_DISPOSITIONS: RemoteDispositions<typeof IPC_CHANNELS> =
     activityStartOutputPolling: 'tunnel',
     activityStopOutputPolling: 'tunnel',
     activityReadFullOutput: 'tunnel',
+    // By task id from the host's own record, so the separate Remote Control
+    // window reads it (CAN-8752); a path read is refused there (CAN-9010).
+    activityReadTaskOutput: 'tunnel',
     activityListLiveBgTasks: 'tunnel',
     activityLiveBgTasksChanged: 'tunnel',
     activityBgProcessOutput: 'tunnel',
@@ -531,6 +534,7 @@ export const IPC_REMOTE_DISPOSITIONS: RemoteDispositions<typeof IPC_CHANNELS> =
     chatCancelTranscriptSearch: 'tunnel',
     chatGetTranscriptPage: 'tunnel',
     chatReadToolOutput: 'tunnel',
+    chatReadImageBlock: 'tunnel',
     chatCancelToolOutput: 'tunnel',
     chatReadVisual: 'tunnel',
     // A paired phone's attachment pictures (PM 262): a compatibility
@@ -1428,6 +1432,9 @@ export const IPC_REMOTE_DISPOSITIONS: RemoteDispositions<typeof IPC_CHANNELS> =
     // A workflow chat scope is created in this computer's sealed registry for
     // the owner selected here; a controller's editor resolves its own.
     pipelineEditorResolveWorkflowChatScope: 'blocked',
+    // Promoted draft reconciliation checks this computer's sealed registry and
+    // local workflow store for the owner selected here.
+    pipelineEditorAcknowledgeWorkflowDraftReconciliation: 'blocked',
     automationsList: 'tunnel',
     // A paired desktop controller already reads every schedule through
     // `automationsList`; this narrower projection adds nothing it can't see.
@@ -1699,8 +1706,10 @@ export const MCP_SERVER_REMOTE_DISPOSITIONS: RemoteDispositions<
   TEST_CONNECTION: 'tunnel',
   LIST_DETECTED: 'tunnel',
   CANCEL_OAUTH_LOGIN: 'tunnel',
-  // OAuth browser and callback would open on B
-  START_OAUTH_LOGIN: 'blocked',
+  // CAN-7788: a desktop window's sign-in opens in A's browser, and A sends
+  // the redirect back over the session; B keeps the verifier and the tokens.
+  // A host without `features.mcpSignIn` is never sent it.
+  START_OAUTH_LOGIN: 'tunnel',
   CLEAR_OAUTH_TOKEN: 'tunnel',
   GET_PROXY_STATE: 'tunnel',
   APPLY_PROXY_PORT: 'tunnel',

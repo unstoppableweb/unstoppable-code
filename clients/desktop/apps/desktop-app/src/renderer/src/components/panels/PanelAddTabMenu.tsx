@@ -58,6 +58,11 @@ import {
   isAuxPanelLayoutKey,
 } from '@/stores/panelLayoutStore';
 import {
+  isPairedComputerTask,
+  pairedTaskHidesPanelKind,
+} from '@/lib/panels/paired-computer-support';
+import { usePairedTerminalUpdateLabel } from '@/components/terminal/usePairedTerminalStatus';
+import {
   listAddablePanels,
   type AddablePanelEntry,
 } from '@/lib/panels/registry';
@@ -117,6 +122,13 @@ export interface PanelAddTabMenuProps {
  * Singleton entries keep the bare
  * `panel-add-menu-item-${kind}` id.
  */
+/** A paired computer's own default shell (CAN-7779). */
+const PAIRED_SHELL: TerminalShellProfile = {
+  id: 'default',
+  label: 'Terminal',
+  isDefault: true,
+};
+
 function entryTestId(entry: AddablePanelEntry): string {
   const suffix =
     entry.instance?.sectionId ??
@@ -213,7 +225,16 @@ export function PanelAddTabMenu({
     };
   }, []);
 
+  // A task on another computer opens its default shell there: this
+  // computer's profiles and presets don't apply to it (CAN-7779).
+  const ownerKey = getAuxPanelLayoutOwnerKey(worktreeKey) ?? worktreeKey;
+  const pairedTask = isPairedComputerTask(ownerKey.split('/', 1)[0]);
+  const terminalUpdate = usePairedTerminalUpdateLabel(ownerKey);
+  const offersTerminal =
+    !excludeKinds?.includes('terminal') &&
+    !pairedTaskHidesPanelKind(ownerKey, 'terminal');
   const terminalShellRows = useMemo(() => {
+    if (pairedTask) return [{ profile: PAIRED_SHELL, label: 'Terminal' }];
     return terminalProfiles
       .map((profile) => ({
         profile,
@@ -225,12 +246,20 @@ export function PanelAddTabMenu({
             profile.id,
           ),
       );
-  }, [terminalPreferences.disabledTerminalShellProfileIds, terminalProfiles]);
+  }, [
+    pairedTask,
+    terminalPreferences.disabledTerminalShellProfileIds,
+    terminalProfiles,
+  ]);
 
   const enabledTerminalPresets = useMemo(
     () =>
-      terminalPreferences.terminalPresets.filter((preset) => preset.enabled),
-    [terminalPreferences.terminalPresets],
+      pairedTask
+        ? []
+        : terminalPreferences.terminalPresets.filter(
+            (preset) => preset.enabled,
+          ),
+    [pairedTask, terminalPreferences.terminalPresets],
   );
 
   const handleAddTerminal = (
@@ -455,7 +484,26 @@ export function PanelAddTabMenu({
             ...primaryEntries.map(toViewEntry),
           ]}
           sections={[
-            ...(!excludeKinds?.includes('terminal')
+            ...(terminalUpdate !== null
+              ? [
+                  {
+                    id: 'terminal',
+                    label: 'Terminal',
+                    presentation: 'submenu' as const,
+                    icon: <TerminalIcon />,
+                    entries: [
+                      {
+                        testId: 'panel-add-menu-item-terminal-update',
+                        label: terminalUpdate,
+                        icon: <TerminalIcon />,
+                        onActivate: (): void => undefined,
+                        disabled: true,
+                      },
+                    ],
+                  },
+                ]
+              : []),
+            ...(offersTerminal
               ? [
                   {
                     id: 'terminal',
@@ -473,12 +521,14 @@ export function PanelAddTabMenu({
                               ? 'panel-add-menu-item-terminal'
                               : `panel-add-menu-item-terminal-${profile.id}`,
                             label,
-                            accessory: profile.isDefault ? (
-                              <TerminalDefaultShellNote testId="panel-add-menu-item-terminal-default-badge" />
-                            ) : undefined,
-                            tooltip: profile.isDefault
-                              ? TERMINAL_DEFAULT_SHELL_TOOLTIP
-                              : undefined,
+                            accessory:
+                              profile.isDefault && !pairedTask ? (
+                                <TerminalDefaultShellNote testId="panel-add-menu-item-terminal-default-badge" />
+                              ) : undefined,
+                            tooltip:
+                              profile.isDefault && !pairedTask
+                                ? TERMINAL_DEFAULT_SHELL_TOOLTIP
+                                : undefined,
                             icon:
                               terminalAddBusy === `shell:${profile.id}` ? (
                                 <LoadingSpinner />
@@ -525,6 +575,7 @@ export function PanelAddTabMenu({
                         })),
                       },
                     ],
+                    // This computer's terminal settings don't apply there.
                     footerEntries: [
                       {
                         testId: 'panel-add-menu-terminal-settings',
@@ -537,7 +588,7 @@ export function PanelAddTabMenu({
                             .openSettings('terminal');
                         },
                       },
-                    ],
+                    ].filter(() => !pairedTask),
                   },
                 ]
               : []),

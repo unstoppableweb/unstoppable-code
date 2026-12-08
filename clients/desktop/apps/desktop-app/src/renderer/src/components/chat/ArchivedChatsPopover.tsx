@@ -1,4 +1,4 @@
-import { useLayoutEffect, useRef, useState, type JSX } from 'react';
+import { useLayoutEffect, useRef, type JSX, type ReactNode } from 'react';
 import type { ArchivedChatSummary } from '@canopy/desktop-shared/types';
 import { ArchivedChatsCard } from '@canopy/ui-shared/components';
 import { useMinuteClock } from '@canopy/ui-shared/lib';
@@ -16,7 +16,9 @@ export interface ArchivedChatsPopoverProps {
   /** Open the read-only transcript viewer for a chat (row click). */
   onOpenChat: (chatId: string) => void;
   onRestore: (chatId: string) => void;
-  onSummarize: (chatId: string) => void;
+  restoreDisabled?: boolean;
+  restoreError?: ReactNode;
+  onSummarize?: (chatId: string) => void;
   /** Open the full modal (also used by the "N more…" row). */
   onOpenModal: () => void;
   summarizingIds: ReadonlySet<string>;
@@ -38,6 +40,8 @@ export function ArchivedChatsPopover({
   summaries,
   onOpenChat,
   onRestore,
+  restoreDisabled = false,
+  restoreError,
   onSummarize,
   onOpenModal,
   summarizingIds,
@@ -48,8 +52,6 @@ export function ArchivedChatsPopover({
   const overflow = summaries.length - visible.length;
   const now = useMinuteClock();
   const cardRef = useRef<HTMLDivElement | null>(null);
-  const [shiftX, setShiftX] = useState(0);
-  const [maxWidth, setMaxWidth] = useState<number | null>(null);
 
   // Measure after layout, then keep the card inside whatever would clip it.
   // The anchor sits wherever the header cluster lands, so a narrow content
@@ -67,15 +69,11 @@ export function ArchivedChatsPopover({
       const boundary = findPopoverBoundary(card);
       const available =
         boundary.right - boundary.left - ANCHORED_POPOVER_PADDING * 2;
-      setMaxWidth(available > 0 ? available : null);
-      const rect = card.getBoundingClientRect();
-      setShiftX((previous) =>
-        computePopoverViewportShift({
-          left: rect.left - previous,
-          right: rect.right - previous,
-          boundary,
-        }),
-      );
+      card.style.maxWidth = available > 0 ? `${available}px` : '';
+      card.style.transform = '';
+      const { left, right } = card.getBoundingClientRect();
+      const shift = computePopoverViewportShift({ left, right, boundary });
+      if (shift !== 0) card.style.transform = `translateX(${shift}px)`;
     };
 
     apply();
@@ -101,11 +99,8 @@ export function ArchivedChatsPopover({
       // measured `maxWidth` caps it to the clipping ancestor so shifting is
       // enough to fit; without it, no shift could reveal both edges.
       className={`electron-no-drag ${positionClassName} w-80`}
-      style={{
-        ...(shiftX === 0 ? {} : { transform: `translateX(${shiftX}px)` }),
-        ...(maxWidth === null ? {} : { maxWidth: `${maxWidth}px` }),
-      }}
     >
+      {restoreError}
       <ArchivedChatsCard
         items={visible.map((summary) =>
           toCardItem(summary, summarizingIds, restoringIds, now),
@@ -113,6 +108,7 @@ export function ArchivedChatsPopover({
         overflowCount={overflow}
         onOpen={onOpenChat}
         onRestore={onRestore}
+        restoreDisabled={restoreDisabled}
         onSummarize={onSummarize}
         onShowAll={onOpenModal}
         className="w-full"

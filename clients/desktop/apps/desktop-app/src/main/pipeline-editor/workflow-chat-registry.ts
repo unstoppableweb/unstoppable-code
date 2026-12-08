@@ -1,3 +1,4 @@
+import { isReadableLegacyWorkflowArchiveScopeId } from '@canopy/protocol/chat-targets';
 // Sealed registry of workflow assistant chat scopes (workflow assistant
 // history plan, phase 01a and phase 01h1). Each workflow, or unsaved draft,
 // maps to an opaque `wf-<uuid>` scope whose owner is pinned when the scope is
@@ -133,6 +134,20 @@ export type DraftWorkflowState =
     }
   | ({ readonly kind: 'promoted' } & PromotedDraftWorkflowRecord);
 
+type DraftReconciliationCandidates =
+  | {
+      readonly kind: 'conflict';
+      readonly draftKey: string;
+      readonly conflict: DraftInterruptedUpsertConflict;
+    }
+  | {
+      readonly kind: 'staged';
+      readonly drafts: readonly Extract<
+        DraftWorkflowState,
+        { kind: 'staged' }
+      >[];
+    };
+
 export interface PromoteDraftWorkflowChatScopeInput {
   readonly draftKey: string;
   readonly owner: WorkspaceContext;
@@ -145,6 +160,9 @@ export interface PromoteDraftWorkflowChatScopeInput {
   };
   /** Used when promotion runs directly from a recovered receipt without prior staging. */
   readonly stagedCreate?: StagedDraftWorkflowCreate;
+  /** Reconciliation must still be adopting the staged save it verified. */
+  readonly expectedStagedScopeId?: string;
+  readonly beforeCommit?: () => void | Promise<void>;
 }
 
 export interface AcknowledgeWorkflowDraftReconciliationInput {
@@ -160,6 +178,12 @@ export interface AcknowledgeWorkflowDraftReconciliationInput {
   readonly readStoredRevision: (
     definitionId: string,
   ) => Promise<number | null> | number | null;
+  /**
+   * Optional commit-point guard checked right before the atomic registry
+   * install (and before each rename retry). A throw aborts the commit and
+   * leaves the on-disk conflict latch intact.
+   */
+  readonly beforeCommit?: () => void | Promise<void>;
 }
 
 export interface AcknowledgeWorkflowDraftReconciliationResult {
@@ -193,6 +217,16 @@ export interface WorkflowChatRegistry {
   resolveOrCreateLegacyWorkflowArchiveScope(
     owner: WorkspaceContext,
   ): Promise<WorkflowChatScope>;
+  getLibraryAuditOwner(scopeId: string): Promise<WorkspaceContext | null>;
+  listActiveWorkflowScopes(
+    owner: WorkspaceContext,
+  ): Promise<WorkflowChatScope[]>;
+  getActiveLibraryScope(
+    owner: WorkspaceContext,
+  ): Promise<WorkflowChatScope | null>;
+  getLegacyWorkflowArchiveScope(
+    owner: WorkspaceContext,
+  ): Promise<WorkflowChatScope | null>;
   /** `null` for an unknown or retired scope. */
   getWorkflowChatScope(scopeId: string): Promise<WorkflowChatScope | null>;
   retireWorkflowChatScope(scopeId: string): Promise<void>;
@@ -205,11 +239,20 @@ export interface WorkflowChatRegistry {
     projectId: string,
     worktreeId: string,
   ): Promise<void>;
+  /** Returns the active scope bound to `draft:<draftKey>` for `owner`, or `null`. */
+  getActiveDraftScope(
+    draftKey: string,
+    owner: WorkspaceContext,
+  ): Promise<WorkflowChatScope | null>;
   /** Reads the staged create or promoted draft record for `draftKey`, owner-checked. */
   getDraftWorkflowState(
     draftKey: string,
     owner: WorkspaceContext,
   ): Promise<DraftWorkflowState>;
+  getDraftReconciliationCandidates(
+    definitionId: string,
+    owner: WorkspaceContext,
+  ): Promise<DraftReconciliationCandidates>;
   /** Stages a draft's first save/import before sending it to the definition writer. */
   stageDraftWorkflowCreate(
     draftKey: string,
@@ -234,7 +277,7 @@ export interface WorkflowChatRegistry {
     owner: WorkspaceContext,
     receipt: DraftPostPromotionReceipt,
   ): Promise<PromotedDraftWorkflowRecord>;
-  /** Latches an interrupted-save conflict on a promoted draft without changing `promotedRevision`. */
+  /** Called under the promoted definition's write guard. Leaves `promotedRevision` intact. */
   recordDraftInterruptedUpsertConflict(
     draftKey: string,
     owner: WorkspaceContext,
@@ -723,6 +766,7 @@ type MutationOutcome<T> = {
   result: T;
   changed: boolean;
   retiredScopeIds?: readonly string[];
+  beforeCommit?: () => void | Promise<void>;
 };
 type Mutation<T> = (
   file: RegistryFile,
@@ -804,8 +848,10 @@ export function createWorkflowChatRegistry(options: {
     const operation = mutationQueue.then(async () => {
       const current = await read();
       const file = current ?? emptyRegistry();
-      const { result, changed, retiredScopeIds } = await update(file);
+      const { result, changed, retiredScopeIds, beforeCommit } =
+        await update(file);
       if (!changed) {
+        await beforeCommit?.();
         if (unconfirmedWrite && current !== null) {
           await flushRegistryDirectory(dirname(filePath));
           unconfirmedWrite = false;
@@ -819,6 +865,7 @@ export function createWorkflowChatRegistry(options: {
         serializeRegistry(file),
       );
       await mkdir(dirname(filePath), { recursive: true });
+      await beforeCommit?.();
       unconfirmedWrite = true;
       if (retiredScopeIds) {
         for (const scopeId of retiredScopeIds)
@@ -828,6 +875,13 @@ export function createWorkflowChatRegistry(options: {
         await writeRegistryFile(filePath, envelope, {
           durable: true,
           mode: 0o600,
+          ...(beforeCommit
+            ? {
+                beforeInstall: async (): Promise<void> => {
+                  await beforeCommit();
+                },
+              }
+            : {}),
         });
       } catch (error) {
         await evictInstalledRetirementsAfterWriteFailure();
@@ -915,6 +969,65 @@ export function createWorkflowChatRegistry(options: {
       });
     },
 
+    async getLibraryAuditOwner(scopeId) {
+      const file = await read();
+      const entry = file ? ownEntry(file, scopeId) : null;
+      return entry?.locator?.kind === 'library' ? toScope(entry).owner : null;
+    },
+
+    async listActiveWorkflowScopes(owner) {
+      const ownerKey = serializeWorkspaceContext(owner);
+      const file = await read();
+      if (!file) return [];
+      return Object.values(file.scopes)
+        .filter(
+          (entry) =>
+            entry.owner === ownerKey &&
+            entry.state === 'active' &&
+            entry.locator !== null &&
+            entry.locator.kind !== 'library',
+        )
+        .map(toScope);
+    },
+
+    getActiveLibraryScope(owner) {
+      const pinnedOwner = serializeWorkspaceContext(owner);
+      return mutate((file) => {
+        const scopeId = ownValue(
+          file.scopeIdByLocatorKey,
+          locatorKey({ kind: 'library' }, pinnedOwner),
+        );
+        const entry = scopeId ? ownEntry(file, scopeId) : null;
+        return {
+          changed: false,
+          result:
+            entry?.state === 'active' &&
+            entry.owner === pinnedOwner &&
+            entry.locator?.kind === 'library'
+              ? toScope(entry)
+              : null,
+        };
+      });
+    },
+
+    getLegacyWorkflowArchiveScope(owner) {
+      const pinnedOwner = serializeWorkspaceContext(owner);
+      return mutate((file) => {
+        const scopeId = ownValue(file.legacyArchiveScopeIdByOwner, pinnedOwner);
+        const entry = scopeId ? ownEntry(file, scopeId) : null;
+        return {
+          changed: false,
+          result:
+            entry?.state === 'active' &&
+            entry.owner === pinnedOwner &&
+            entry.locator === null &&
+            isReadableLegacyWorkflowArchiveScopeId(entry.scopeId)
+              ? toScope(entry)
+              : null,
+        };
+      });
+    },
+
     async getWorkflowChatScope(scopeId) {
       const file = await read();
       const entry = file ? ownEntry(file, scopeId) : null;
@@ -974,6 +1087,63 @@ export function createWorkflowChatRegistry(options: {
           changed: retiredScopeIds.length > 0,
           retiredScopeIds,
         };
+      });
+    },
+
+    getActiveDraftScope(draftKey, owner) {
+      if (!isString(draftKey))
+        return Promise.reject(
+          new WorkflowDraftPromotionError('Invalid draftKey.'),
+        );
+      const pinnedOwner = serializeWorkspaceContext(owner);
+      const stateKey = draftStateKey(draftKey, pinnedOwner);
+      return mutate<WorkflowChatScope | null>((file) => {
+        const scopeId = ownValue(file.scopeIdByLocatorKey, stateKey);
+        const entry = scopeId ? ownEntry(file, scopeId) : null;
+        if (entry?.state !== 'active' || entry.owner !== pinnedOwner)
+          return { result: null, changed: false };
+        return { result: toScope(entry), changed: false };
+      });
+    },
+
+    getDraftReconciliationCandidates(definitionId, owner) {
+      const ownerKey = serializeWorkspaceContext(owner);
+      return mutate<DraftReconciliationCandidates>((file) => {
+        for (const record of Object.values(file.promotedDrafts)) {
+          if (
+            record.owner === ownerKey &&
+            record.promotedDefinitionId === definitionId &&
+            record.interruptedUpsertConflict &&
+            ownEntry(file, record.scopeId)?.state === 'active'
+          ) {
+            return {
+              result: {
+                kind: 'conflict',
+                draftKey: record.draftKey,
+                conflict: { ...record.interruptedUpsertConflict },
+              },
+              changed: false,
+            };
+          }
+        }
+        const drafts: Extract<DraftWorkflowState, { kind: 'staged' }>[] = [];
+        for (const staged of Object.values(file.stagedDraftCreates)) {
+          const scope = ownEntry(file, staged.scopeId);
+          if (
+            staged.owner === ownerKey &&
+            scope?.state === 'active' &&
+            scope.owner === ownerKey
+          ) {
+            drafts.push({
+              kind: 'staged',
+              draftKey: staged.draftKey,
+              scopeId: staged.scopeId,
+              owner,
+              stagedCreate: cloneStagedCreate(staged.stagedCreate),
+            });
+          }
+        }
+        return { result: { kind: 'staged', drafts }, changed: false };
       });
     },
 
@@ -1130,6 +1300,20 @@ export function createWorkflowChatRegistry(options: {
           file.stagedDraftCreates,
           stateKey,
         );
+        if (
+          input.expectedStagedScopeId !== undefined &&
+          (!existingStaged ||
+            !fallbackStaged ||
+            existingStaged.scopeId !== input.expectedStagedScopeId ||
+            existingStaged.stagedCreate.callerKey !==
+              fallbackStaged.callerKey ||
+            existingStaged.stagedCreate.requestFingerprint !==
+              fallbackStaged.requestFingerprint)
+        ) {
+          throw new WorkflowDraftPromotionError(
+            'The staged save changed before the workflow was reloaded.',
+          );
+        }
         const stagedCreate = existingStaged?.stagedCreate ?? fallbackStaged;
         if (!stagedCreate) {
           throw new WorkflowDraftPromotionError(
@@ -1165,9 +1349,12 @@ export function createWorkflowChatRegistry(options: {
         ) {
           if (existingUserScope.owner !== pinnedOwner)
             throw new WorkflowChatScopeOwnerError();
-          throw new WorkflowDraftPromotionError(
-            'Target workflow already has a different active chat scope.',
-          );
+          if (input.expectedStagedScopeId === undefined)
+            throw new WorkflowDraftPromotionError(
+              'Target workflow already has a different active chat scope.',
+            );
+          // Verified reconciliation redirects the saved locator to the
+          // original draft. The other scope keeps its ID and history.
         }
         // Re-bind the live draft scope to the saved user workflow while
         // keeping the draft locator alias pointing at the same scopeId.
@@ -1187,7 +1374,11 @@ export function createWorkflowChatRegistry(options: {
           postPromotionReceipts: {},
         };
         setOwn(file.promotedDrafts, stateKey, promoted);
-        return { result: toPromotedRecord(promoted), changed: true };
+        return {
+          result: toPromotedRecord(promoted),
+          changed: true,
+          ...(input.beforeCommit ? { beforeCommit: input.beforeCommit } : {}),
+        };
       });
     },
 
@@ -1280,6 +1471,7 @@ export function createWorkflowChatRegistry(options: {
         definitionId,
         reconciledRevision,
         readStoredRevision,
+        beforeCommit,
       } = input;
       if (
         !isString(draftKey) ||
@@ -1324,6 +1516,7 @@ export function createWorkflowChatRegistry(options: {
             return {
               result: { cleared: false, record: toPromotedRecord(promoted) },
               changed: false,
+              ...(beforeCommit ? { beforeCommit } : {}),
             };
           }
           if (reconciledRevision < conflict.observedRevision) {
@@ -1336,6 +1529,7 @@ export function createWorkflowChatRegistry(options: {
           return {
             result: { cleared: true, record: toPromotedRecord(promoted) },
             changed: true,
+            ...(beforeCommit ? { beforeCommit } : {}),
           };
         },
       );

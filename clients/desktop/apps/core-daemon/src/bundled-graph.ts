@@ -534,6 +534,8 @@ interface DaemonCoreOptions {
   readonly planDetected?: RuntimeModule;
   /** `core.plan.list` and `core.plan.get` over the data root, bundled or split. */
   readonly planReads?: RuntimeModule;
+  /** `core.memory.snapshot.list` over the data root's device-local memory. */
+  readonly memoryMaintenanceReads?: RuntimeModule;
   /**
    * `core.workspace.instructions.get` over the data root (CAN-8801), bundled
    * or split; the update stays with Electron main.
@@ -546,9 +548,14 @@ interface DaemonCoreOptions {
   readonly hookSources?: RuntimeModule;
   /**
    * The annotation document and thread reads over the data root (CAN-4735),
-   * bundled or split; the writes stay with Electron main.
+   * bundled or split.
    */
   readonly annotationReads?: RuntimeModule;
+  /**
+   * The annotation writes (CAN-4735), composed only where the ownership rows
+   * name the daemon file_annotations' writer; no production build's do.
+   */
+  readonly annotationWrites?: RuntimeModule;
   /**
    * `core.archive.container.list` over the data root (CAN-4098), bundled or
    * split; Electron main keeps every archive write.
@@ -641,6 +648,12 @@ export interface CanopyDaemonGraphOptions extends DaemonCoreOptions {
     readonly service: RuntimeService;
     readonly modules: readonly RuntimeModule[];
   };
+  /**
+   * The agent worker (CAN-6995 S5b), only where the ownership rows hand the
+   * daemon every agent namespace and the trusted seam composes it. The
+   * bundled composition only; production composes none.
+   */
+  readonly agentWorker?: RuntimeService;
 }
 
 function authorityOf({ authorityId }: CanopyRuntimeIdentity): string {
@@ -666,9 +679,11 @@ function coreModules(options: DaemonCoreOptions): RuntimeModule[] {
     ...(options.cloudAccount ? [options.cloudAccount] : []),
     ...(options.planDetected ? [options.planDetected] : []),
     ...(options.planReads ? [options.planReads] : []),
+    ...(options.memoryMaintenanceReads ? [options.memoryMaintenanceReads] : []),
     ...(options.workspaceInstructions ? [options.workspaceInstructions] : []),
     ...(options.hookSources ? [options.hookSources] : []),
     ...(options.annotationReads ? [options.annotationReads] : []),
+    ...(options.annotationWrites ? [options.annotationWrites] : []),
     ...(options.archiveReads ? [options.archiveReads] : []),
     ...(options.catalogSourceList ? [options.catalogSourceList] : []),
   ];
@@ -718,6 +733,17 @@ export async function createCanopyDaemonGraph(
               handlers: NONE,
             },
             ...options.agentHost.modules,
+          ]
+        : []),
+      ...(options.agentWorker
+        ? [
+            {
+              name: 'worker.daemon.agent-host',
+              plane: 'worker' as const,
+              services: [options.agentWorker],
+              definitions: NONE,
+              handlers: NONE,
+            },
           ]
         : []),
       ...coreModules(options),

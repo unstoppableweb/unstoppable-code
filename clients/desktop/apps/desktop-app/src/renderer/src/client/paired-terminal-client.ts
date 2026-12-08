@@ -456,6 +456,32 @@ export function createPairedTerminalClient(
     worktreeId: entry.scope.worktreeId,
     terminalId: entry.hostId,
   });
+  /**
+   * Kills a shell there, then lists the task again. A refusal counts as
+   * closed only when that computer no longer lists the shell (CAN-9478):
+   * one it still lists, or a list it can't give, keeps the refusal, so the
+   * close keeps its tab to retry.
+   */
+  const killThere = async (scope: Scope, hostId: string): Promise<void> => {
+    try {
+      await invoke(
+        scope.deviceId,
+        'terminal:task-kill',
+        {
+          projectId: scope.projectId,
+          worktreeId: scope.worktreeId,
+          terminalId: hostId,
+        },
+        mintPairedFenceToken(scope.deviceId),
+      );
+    } catch (error: unknown) {
+      if (!isNotAccepted(error)) throw error;
+      const listed = await list(scope);
+      if (listed === null || listed.has(hostId)) throw error;
+      return;
+    }
+    void list(scope);
+  };
   /** One change in flight; a refusal lists the task again. Never retried. */
   const send = (
     entry: Entry,
@@ -615,21 +641,20 @@ export function createPairedTerminalClient(
         entry.size = { cols: clamp(cols), rows: clamp(rows) };
         flushResize(entry);
       }),
-    'terminal.kill': async ({ terminalId }) => {
+    'terminal.kill': async ({ terminalId, scope: asked }) => {
       const entry = entries.get(terminalId);
-      if (!entry) return;
-      await invoke(
-        entry.scope.deviceId,
-        'terminal:task-kill',
-        ids(entry),
-        mintPairedFenceToken(entry.scope.deviceId),
-      ).catch((error: unknown) => {
-        // Already gone there: closed all the same.
-        if (!isNotAccepted(error)) throw error;
-      });
+      if (!entry) {
+        // Not read here yet (CAN-9478): it is killed there by the ids the
+        // close gives, or refused, so the close keeps its tab to retry.
+        const scope = asked ? scopeOf(asked.projectId, asked.worktreeId) : null;
+        const shell = pairedComputerAddress(terminalId);
+        if (scope === null || shell?.deviceId !== scope.deviceId)
+          throw new Error("This terminal isn't known on that computer.");
+        return killThere(scope, shell.localId);
+      }
+      await killThere(entry.scope, entry.hostId);
       end(entry, TERMINAL_USER_CLOSE_SIGNAL);
       forget(entry);
-      void list(entry.scope);
     },
     // No restart for now (CAN-9045): an ended one stays read-only.
     'terminal.restore': () =>

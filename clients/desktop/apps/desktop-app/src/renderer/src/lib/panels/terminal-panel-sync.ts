@@ -14,7 +14,10 @@ import { ensureTerminalWorktreeHydrated } from '@/stores/terminalStore';
 import { useTerminalActivityStore } from '@/stores/terminalActivityStore';
 import { disposeInstance } from '@/lib/terminal-instances';
 import { isWebCoreScope } from '@/lib/chat-authority';
+import { isPairedComputerId } from '@canopy/protocol/authority-qualified-id';
+import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
 import { layoutScopeServesPanelKind } from './scope-panel-kinds';
+import { ensureTerminalPanelVisible } from './terminal-panel-activation';
 
 let installed = false;
 let pending = false;
@@ -80,9 +83,24 @@ async function closeTerminalBinding(
   const live = session === undefined || session.live;
   if (live)
     useTerminalActivityStore.getState().markUserInitiatedClose(terminalId);
-  // A cloud terminal is closed on its client even after its shell ended, so
-  // its reattach record goes with the tab (CAN-6939).
-  if (live || cloud) {
+  // A paired computer's shell is killed there, through its client
+  // (CAN-7779). One it can't be told about keeps running there, so its tab
+  // comes back, saying why it takes no input; closing it again retries.
+  if (live && isPairedComputerId(terminalId)) {
+    try {
+      await requireTerminalClient().command('terminal.kill', {
+        terminalId,
+        scope: { projectId, worktreeId },
+      });
+    } catch (error: unknown) {
+      reportClientAppError(error);
+      const title = session?.title?.trim() || 'Terminal';
+      ensureTerminalPanelVisible(ownerKey, null, { terminalId, title });
+      return;
+    }
+  } else if (live || cloud) {
+    // A cloud terminal is closed on its client even after its shell ended,
+    // so its reattach record goes with the tab (CAN-6939).
     void (
       cloud
         ? requireTerminalClient().command('terminal.kill', {

@@ -8,11 +8,6 @@ type ChatTabLabelSource = Pick<
 
 export { getChatTabLabel } from '@canopy/desktop-shared/lib/app-advisor-chat-reads';
 
-/** The generated name a chat tab shows when it has no custom title. */
-export function generatedChatTabLabel(tab: ChatTabLabelSource): string {
-  return tab.description ?? tab.title;
-}
-
 /** The name a chat tab shows in the tab strips and their tooltips. */
 export function chatTabStripLabel(tab: ChatTabLabelSource): string {
   return chatTabLabel(tab);

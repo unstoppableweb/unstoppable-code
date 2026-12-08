@@ -32,10 +32,6 @@ import {
 import { getWorkspaceContextService } from '../lib/workspace-context-service';
 import { createResourceInstallReceiptsStore } from '../lib/resource-install-receipts';
 import { readCanopyCloudAccountWithStatus } from '../lib/canopy-cloud-account-store';
-import {
-  getChatHookActionOverlayKey,
-  type HookOverrides,
-} from '@canopy/desktop-shared/hooks';
 import type {
   ResourceContextDecision,
   ResourceContextInput,
@@ -426,49 +422,6 @@ async function decideBackgroundAccess(
       ? { allow: false, reason: 'unknown-provenance', transient: true }
       : { allow: false, reason: 'unknown-provenance' };
   }
-}
-
-/** Persist host-captured bindings and ignore binding values supplied by callers. */
-export async function bindEnabledHookContexts(
-  next: HookOverrides | undefined,
-  previous: HookOverrides | undefined,
-): Promise<HookOverrides | undefined> {
-  if (next === undefined) return next;
-  return bindHookContextsWithCapturedContext(
-    next,
-    previous,
-    await captureBackgroundExecutionContext(),
-  );
-}
-
-/** Bind against a host context captured before entering canonical repository locks. */
-export function bindHookContextsWithCapturedContext(
-  next: HookOverrides | undefined,
-  previous: HookOverrides | undefined,
-  context: string | undefined,
-): HookOverrides | undefined {
-  if (next === undefined) return next;
-  for (const [trigger, actions] of Object.entries(next)) {
-    for (const action of actions ?? []) {
-      if (action.type !== 'pipeline' && action.type !== 'chat') continue;
-      const old = previous?.[trigger]?.find((candidate) => {
-        if (candidate.type !== action.type) return false;
-        return action.type === 'pipeline'
-          ? candidate.type === 'pipeline' &&
-              candidate.id === action.id &&
-              candidate.source === action.source
-          : candidate.type === 'chat' &&
-              getChatHookActionOverlayKey(candidate) ===
-                getChatHookActionOverlayKey(action);
-      });
-      delete action.executionContext;
-      if (old?.type === action.type) {
-        if (old.executionContext !== undefined)
-          action.executionContext = old.executionContext;
-      } else if (context !== undefined) action.executionContext = context;
-    }
-  }
-  return next;
 }
 
 // Moved with the hook context rebind decision (W5c2).

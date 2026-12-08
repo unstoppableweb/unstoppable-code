@@ -1,4 +1,7 @@
-import type { PipelineInfo } from '@canopy/execution-engine/types/pipeline';
+import type {
+  PipelineInfo,
+  PipelinePromotedReconciliation,
+} from '@canopy/execution-engine/types/pipeline';
 import type {
   ScheduledActivity,
   WorkflowEditSection,
@@ -94,10 +97,181 @@ export function isWorkflowEditDraft(target: WorkflowEditTarget): boolean {
   return target.kind === 'pipeline' && isNewPipelineDraft(target);
 }
 
+const MAX_PROMOTED_WORKFLOW_DRAFTS = 200;
+const promotedWorkflowDrafts = new Map<
+  string,
+  Extract<WorkflowEditTarget, { kind: 'pipeline' }>
+>();
+interface WorkflowDraftReconciliation {
+  readonly draftKey: string;
+  readonly ownerKey: string;
+  readonly reconciliation: PipelinePromotedReconciliation;
+}
+
+const workflowDraftReconciliations = new Map<
+  string,
+  WorkflowDraftReconciliation
+>();
+const reconciliationListeners = new Set<() => void>();
+
+export function subscribeWorkflowDraftReconciliation(
+  listener: () => void,
+): () => void {
+  reconciliationListeners.add(listener);
+  return (): void => {
+    reconciliationListeners.delete(listener);
+  };
+}
+
+function notifyWorkflowDraftReconciliation(): void {
+  for (const listener of reconciliationListeners) listener();
+}
+
+function promotedDraftMapKey(ownerKey: string, draftKey: string): string {
+  return JSON.stringify([ownerKey, draftKey]);
+}
+
+export function rememberWorkflowDraftReconciliation(
+  draftKey: string,
+  ownerKey: string,
+  reconciliation: PipelinePromotedReconciliation,
+): void {
+  workflowDraftReconciliations.set(promotedDraftMapKey(ownerKey, draftKey), {
+    draftKey,
+    ownerKey,
+    reconciliation,
+  });
+  notifyWorkflowDraftReconciliation();
+}
+
+export function findWorkflowDraftReconciliation(
+  ownerKey: string,
+  draftKey?: string,
+  definitionId?: string,
+): WorkflowDraftReconciliation | null {
+  if (draftKey !== undefined) {
+    const pending = workflowDraftReconciliations.get(
+      promotedDraftMapKey(ownerKey, draftKey),
+    );
+    if (pending) return pending;
+  }
+  if (definitionId !== undefined) {
+    for (const pending of workflowDraftReconciliations.values()) {
+      if (
+        pending.ownerKey === ownerKey &&
+        pending.reconciliation.id === definitionId
+      )
+        return pending;
+    }
+  }
+  return null;
+}
+
+export function acknowledgeRememberedWorkflowDraftReconciliation(
+  draftKey: string,
+  ownerKey: string,
+  reconciliation: PipelinePromotedReconciliation,
+): void {
+  const key = promotedDraftMapKey(ownerKey, draftKey);
+  if (
+    workflowDraftReconciliations.get(key)?.reconciliation === reconciliation
+  ) {
+    workflowDraftReconciliations.delete(key);
+    recordPromotedWorkflowDraft(
+      draftKey,
+      { kind: 'pipeline', pipelineId: reconciliation.id, source: 'user' },
+      ownerKey,
+    );
+    notifyWorkflowDraftReconciliation();
+  }
+}
+
 /**
- * Gives a new pipeline draft a draft key when it arrives without one, so it
- * never shares a key with another draft. Every other target is returned as is.
+ * Records that a draft key has been promoted to a saved workflow under
+ * `ownerKey` (CAN-8244 phase 02b), so restoring that draft key from
+ * navigation history or `returnTo` opens the saved workflow rather than a
+ * blank draft editor.
  */
+export function recordPromotedWorkflowDraft(
+  draftKey: string,
+  savedTarget: Extract<WorkflowEditTarget, { kind: 'pipeline' }>,
+  ownerKey: string,
+): void {
+  if (isNewPipelineDraft(savedTarget)) return;
+  const key = promotedDraftMapKey(ownerKey, draftKey);
+  const {
+    draftKey: _ignoredDraftKey,
+    section: _ignoredSection,
+    returnTo: _ignoredReturnTo,
+    ...identity
+  } = savedTarget;
+  void _ignoredDraftKey;
+  void _ignoredSection;
+  void _ignoredReturnTo;
+  promotedWorkflowDrafts.delete(key);
+  promotedWorkflowDrafts.set(key, identity);
+  while (promotedWorkflowDrafts.size > MAX_PROMOTED_WORKFLOW_DRAFTS) {
+    const oldest = promotedWorkflowDrafts.keys().next().value;
+    if (oldest === undefined) break;
+    promotedWorkflowDrafts.delete(oldest);
+  }
+}
+
+/**
+ * Resolves a previously promoted draft target (and its `returnTo` chain) back
+ * to its saved workflow identity for `ownerKey`.
+ */
+export function resolvePromotedWorkflowDraftTarget(
+  target: WorkflowEditTarget,
+  ownerKey: string,
+): WorkflowEditTarget {
+  const resolvedReturnTo =
+    target.returnTo !== undefined
+      ? resolvePromotedWorkflowDraftTarget(target.returnTo, ownerKey)
+      : undefined;
+  if (
+    target.kind === 'pipeline' &&
+    !target.sharedRemoteId &&
+    target.draftKey !== undefined
+  ) {
+    const pending = findWorkflowDraftReconciliation(ownerKey, target.draftKey);
+    // Reopen the saved document while the receipt keeps its chat and
+    // acknowledgement bound to the original draft key.
+    const promoted:
+      | Extract<WorkflowEditTarget, { kind: 'pipeline' }>
+      | undefined = pending
+      ? {
+          kind: 'pipeline',
+          pipelineId: pending.reconciliation.id,
+          source: 'user',
+        }
+      : promotedWorkflowDrafts.get(
+          promotedDraftMapKey(ownerKey, target.draftKey),
+        );
+    if (promoted !== undefined) {
+      return {
+        ...target,
+        ...promoted,
+        draftKey: undefined,
+        cwd: promoted.cwd,
+        filePath: promoted.filePath,
+        returnTo: resolvedReturnTo,
+      };
+    }
+  }
+  if (resolvedReturnTo !== target.returnTo) {
+    return { ...target, returnTo: resolvedReturnTo };
+  }
+  return target;
+}
+
+export function clearPromotedWorkflowDrafts(): void {
+  promotedWorkflowDrafts.clear();
+  workflowDraftReconciliations.clear();
+  notifyWorkflowDraftReconciliation();
+}
+
+/** Gives unkeyed new pipeline drafts a unique key. */
 export function withWorkflowDraftKey(
   target: WorkflowEditTarget,
 ): WorkflowEditTarget {

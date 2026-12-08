@@ -16,6 +16,8 @@ import { isRecord } from '../lib/type-guards';
 import { validateId } from '../lib/validation';
 import {
   getWorkflowChatRegistry,
+  WorkflowDraftReconciliationError,
+  type ResolvedWorkflowChatScope,
   type WorkflowChatRegistry,
 } from './workflow-chat-registry';
 import {
@@ -25,7 +27,15 @@ import {
   selectedWorkflowSelectionRevisionNow,
   WorkflowChatScopeAccessError,
 } from './workflow-scope-access';
-import { serializeWorkspaceContext } from '@canopy/protocol/workspace-context';
+import {
+  serializeWorkspaceContext,
+  type WorkspaceContext,
+} from '@canopy/protocol/workspace-context';
+import { withPipelineScheduleGuard } from '../pipelines/pipeline-schedule-guard';
+import {
+  isPipelineDefinitionClaimed,
+  whenPipelineDefinitionRecovered,
+} from '../pipelines/pipeline-install-intents';
 
 /** A resolution that spanned an owner switch, or ran with none selected. */
 export class WorkflowChatScopeOwnerChangedError extends Error {
@@ -202,6 +212,40 @@ async function loadStoredUserPipelineOwners(): Promise<UserPipelineOwners> {
  */
 const provisionalScopes = new Map<string, Promise<boolean>>();
 
+export async function locateWorkflowAssistantChat(
+  owner: WorkspaceContext,
+  chatId: string,
+  stillSelected: () => void,
+  registry: WorkflowChatRegistry = getWorkflowChatRegistry(),
+): Promise<{ scopeId: string; locator: WorkflowChatLocator } | null> {
+  const { getChatStateService } =
+    await import('../services/chat-state-service');
+  const scopes = await registry.listActiveWorkflowScopes(owner);
+  let match: { scopeId: string; locator: WorkflowChatLocator } | null = null;
+  for (const scope of scopes) {
+    if (!scope.locator) continue;
+    stillSelected();
+    await assertWorkflowChatScopeAccess(
+      PIPELINE_EDITOR_PROJECT_ID,
+      scope.scopeId,
+    );
+    const { tabs } = await getChatStateService().getCompatibilityTabs(
+      { projectId: PIPELINE_EDITOR_PROJECT_ID, worktreeId: scope.scopeId },
+      { chatIds: [] },
+    );
+    if (!tabs.some((tab) => tab.id === chatId && tab.kind !== 'file')) continue;
+    if (match) return null;
+    match = { scopeId: scope.scopeId, locator: scope.locator };
+  }
+  if (match)
+    await assertWorkflowChatScopeAccess(
+      PIPELINE_EDITOR_PROJECT_ID,
+      match.scopeId,
+    );
+  stillSelected();
+  return match;
+}
+
 /**
  * The scope of the workflow or draft a renderer request names, for the owner
  * selected when the request starts (read synchronously, so a switch still
@@ -215,10 +259,21 @@ export async function resolveWorkflowChatScopeForRenderer(
   value: unknown,
   registry: WorkflowChatRegistry = getWorkflowChatRegistry(),
   loadUserPipelines: UserPipelineOwnersLoader = loadStoredUserPipelineOwners,
+  migrateLibraryArchive?: (owner: WorkspaceContext) => Promise<void>,
 ): Promise<ResolveWorkflowChatScopeResult> {
-  const locator = parseWorkflowChatLocator(
-    isRecord(value) ? value.locator : undefined,
-  );
+  const rawLocator = isRecord(value) ? value.locator : undefined;
+  const archiveRequested =
+    isRecord(rawLocator) && rawLocator.kind === 'legacy_archive';
+  // Every locator is validated before the owner or the registry is read, so
+  // a malformed one is an input error rather than an owner change.
+  const chatId =
+    isRecord(rawLocator) && rawLocator.kind === 'chat'
+      ? opaqueId(rawLocator.chatId, 'chatId')
+      : undefined;
+  const locator =
+    chatId === undefined && !archiveRequested
+      ? parseWorkflowChatLocator(rawLocator)
+      : undefined;
   const expectedOwner = isRecord(value) ? value.expectedOwner : undefined;
   if (expectedOwner !== undefined && typeof expectedOwner !== 'string')
     throw invalidLocator('expectedOwner');
@@ -241,29 +296,149 @@ export async function resolveWorkflowChatScopeForRenderer(
     )
       throw new WorkflowChatScopeOwnerChangedError();
   };
+  if (chatId !== undefined) {
+    const match = await locateWorkflowAssistantChat(
+      owner,
+      chatId,
+      stillSelected,
+      registry,
+    );
+    if (!match) throw new WorkflowChatScopeAccessError();
+    let workflowLocator = match.locator;
+    if (workflowLocator.kind === 'draft') {
+      const draft = await registry.getDraftWorkflowState(
+        workflowLocator.draftKey,
+        owner,
+      );
+      if (draft.kind !== 'none') {
+        const {
+          INTERRUPTED_DRAFT_SAVE_MESSAGE,
+          resolveStagedWorkflowEditorId,
+        } = await import('./workflow-draft-reconciliation');
+        if (draft.scopeId !== match.scopeId)
+          throw new WorkflowChatScopeAccessError();
+        const pipelineId =
+          draft.kind === 'promoted'
+            ? draft.promotedDefinitionId
+            : await resolveStagedWorkflowEditorId(draft);
+        if (!pipelineId)
+          throw new WorkflowDraftReconciliationError(
+            INTERRUPTED_DRAFT_SAVE_MESSAGE,
+          );
+        workflowLocator = { kind: 'user', pipelineId };
+      }
+      await assertWorkflowChatScopeAccess(
+        PIPELINE_EDITOR_PROJECT_ID,
+        match.scopeId,
+      );
+    }
+    stillSelected();
+    return {
+      scopeId: match.scopeId,
+      workflowLocator,
+      ...(revision === null ? {} : { selectionRevision: revision }),
+    };
+  }
+  if (archiveRequested) {
+    try {
+      await migrateLibraryArchive?.(owner);
+    } catch (error) {
+      stillSelected();
+      const existing = await registry.getLegacyWorkflowArchiveScope(owner);
+      stillSelected();
+      if (!existing) throw error;
+      return {
+        scopeId: existing.scopeId,
+        archiveMigrationFailed: true,
+        ...(revision === null ? {} : { selectionRevision: revision }),
+      };
+    }
+    stillSelected();
+    const archive = await registry.getLegacyWorkflowArchiveScope(owner);
+    stillSelected();
+    if (!archive) return { scopeId: '', archiveMissing: true };
+    return {
+      scopeId: archive.scopeId,
+      ...(revision === null ? {} : { selectionRevision: revision }),
+    };
+  }
+  if (!locator) throw invalidLocator('locator');
+  if (locator.kind === 'library') throw new WorkflowChatScopeAccessError();
   let userPipelines: UserPipelineOwners | undefined;
   let unownedPipeline = false;
-  if (locator.kind === 'user') {
-    userPipelines = await loadUserPipelines();
+  const readUserPipeline = (
+    owners: UserPipelineOwners,
+    id: string,
+  ): { readonly owner: string | undefined } => {
     stillSelected();
-    const stored = userPipelines.read(locator.pipelineId);
-    // Unknown, unreadable or another owner's: nothing is pinned.
+    const stored = owners.read(id);
     if (
       typeof stored !== 'object' ||
       (stored.owner !== undefined && stored.owner !== ownerKey)
     )
       throw new WorkflowChatScopeAccessError();
+    return stored;
+  };
+  if (locator.kind === 'user') {
+    userPipelines = await loadUserPipelines();
+    const stored = readUserPipeline(userPipelines, locator.pipelineId);
     unownedPipeline = stored.owner === undefined;
   }
 
   // The pipeline is this owner's, so a user scope pinned to another owner is
   // a stale one from before the pipeline was bound: it is replaced in the
   // same write that finds it.
-  const scope = await registry.resolveOrCreateWorkflowChatScope(
-    locator,
-    owner,
-    { admit: stillSelected, replaceOtherOwner: locator.kind === 'user' },
-  );
+  const options = {
+    admit: stillSelected,
+    replaceOtherOwner: locator.kind === 'user',
+  };
+  const resolveUserScope = async (
+    userLocator: Extract<WorkflowChatLocator, { kind: 'user' }>,
+    owners: UserPipelineOwners,
+  ): Promise<ResolvedWorkflowChatScope> => {
+    const resolveUnderGuard = (): Promise<ResolvedWorkflowChatScope | null> =>
+      withPipelineScheduleGuard(userLocator.pipelineId, async () => {
+        const { findWorkflowDraftChatKeyForSavedId } =
+          await import('./workflow-draft-reconciliation');
+        stillSelected();
+        const draftKey = await findWorkflowDraftChatKeyForSavedId(
+          userLocator.pipelineId,
+          owner,
+          registry,
+        );
+        stillSelected();
+        if (draftKey !== null) {
+          const original = await registry.getActiveDraftScope(draftKey, owner);
+          if (!original) throw new WorkflowChatScopeAccessError();
+          return { ...original, created: false };
+        }
+        if (isPipelineDefinitionClaimed(userLocator.pipelineId)) return null;
+        return registry.resolveOrCreateWorkflowChatScope(
+          userLocator,
+          owner,
+          options,
+        );
+      });
+    const first = await resolveUnderGuard();
+    if (first !== null) return first;
+    // Install finalization can need the same definition guard.
+    const recovery = await whenPipelineDefinitionRecovered(
+      userLocator.pipelineId,
+    );
+    readUserPipeline(owners, userLocator.pipelineId);
+    if (recovery !== 'ready') throw new WorkflowChatScopeAccessError();
+    const settled = await resolveUnderGuard();
+    if (settled === null) throw new WorkflowChatScopeAccessError();
+    return settled;
+  };
+  const scope =
+    locator.kind === 'user' && userPipelines !== undefined
+      ? await resolveUserScope(locator, userPipelines)
+      : await registry.resolveOrCreateWorkflowChatScope(
+          locator,
+          owner,
+          options,
+        );
 
   let settle: (kept: boolean) => void = (): void => undefined;
   if (scope.created) {
@@ -337,5 +512,8 @@ export async function resolveWorkflowChatScopeForRenderer(
     settle(true);
     provisionalScopes.delete(scope.scopeId);
   }
-  return { scopeId: scope.scopeId };
+  return {
+    scopeId: scope.scopeId,
+    ...(revision === null ? {} : { selectionRevision: revision }),
+  };
 }

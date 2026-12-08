@@ -12,6 +12,7 @@ import {
 import type { PanelEmptyGroupActions } from '@canopy/ui-app/panel-grid-surface';
 import { addEmptyFileTabPanelToGroup } from '@/lib/panels/addChatPanel';
 import { pairedTaskHidesPanelKind } from '@/lib/panels/paired-computer-support';
+import { usePairedTerminalUpdateLabel } from '@/components/terminal/usePairedTerminalStatus';
 import {
   listAddablePanels,
   type AddablePanelEntry,
@@ -52,6 +53,7 @@ export function PanelSurfacePicker({
   // Re-read the catalog when the layout changes: a surface already open
   // elsewhere in the worktree drops out of the list.
   usePanelLayoutStore((state) => state.layouts[worktreeKey]);
+  const terminalUpdate = usePairedTerminalUpdateLabel(worktreeKey);
   const [busy, setBusy] = useState<PanelKind | null>(null);
 
   const create = (kind: PanelKind, run: () => Promise<boolean>): void => {
@@ -150,6 +152,15 @@ export function PanelSurfacePicker({
       busy: busy === 'terminal',
       onActivate: (): void =>
         create('terminal', () => createTerminalPanel(worktreeKey, groupId)),
+    });
+  } else if (terminalUpdate !== null) {
+    entries.push({
+      key: 'terminal-update',
+      label: terminalUpdate,
+      icon: <TerminalIcon />,
+      testId: 'side-panel-empty-item-terminal-update',
+      disabled: true,
+      onActivate: (): void => undefined,
     });
   }
   const plans = section('plans');

@@ -730,6 +730,39 @@ function hookPauseNotFound(scope: CanopyWorkspaceScope): CanopyOperationError {
   });
 }
 
+/** Each worktree Git write's declared code for a scope the records lack (CAN-9499). */
+type GitScopeUnsupportedCode = `worker.git.${string}.scopeUnsupported`;
+
+const GIT_SCOPE_UNSUPPORTED_CODES: ReadonlyMap<
+  string,
+  GitScopeUnsupportedCode
+> = new Map([
+  ['worker.git.checkout', 'worker.git.checkout.scopeUnsupported'],
+  ['worker.git.branch.create', 'worker.git.branch.scopeUnsupported'],
+  ['worker.git.branch.rename', 'worker.git.branch.scopeUnsupported'],
+  ['worker.git.fetch', 'worker.git.fetch.scopeUnsupported'],
+  ['worker.git.pull', 'worker.git.pull.scopeUnsupported'],
+  ['worker.git.commit', 'worker.git.commit.scopeUnsupported'],
+  ['worker.git.push', 'worker.git.push.scopeUnsupported'],
+]);
+
+/** A Git write for a missing worktree, refused as the daemon's Git host refuses it. */
+function gitScopeUnsupported(
+  code: GitScopeUnsupportedCode,
+  cause: unknown,
+): CanopyOperationError {
+  return new CanopyOperationError(
+    {
+      kind: 'failed_precondition',
+      code,
+      message:
+        'The selected scope cannot be resolved from trusted workspace records.',
+      retry: { kind: 'never' },
+    },
+    cause,
+  );
+}
+
 /**
  * The core's guard on every forwarded `worker.filesystem.*` and `worker.git.*`
  * instruction (CAN-4730 E2-G, CAN-4731), and on the hosted worktree hook pause
@@ -889,6 +922,9 @@ export function createMutationFenceGuard(options: {
       );
     } catch (error) {
       if (hookPause && namesNoWorktree(error)) throw hookPauseNotFound(scope);
+      const gitCode = GIT_SCOPE_UNSUPPORTED_CODES.get(operation);
+      if (gitCode && namesNoWorktree(error))
+        throw gitScopeUnsupported(gitCode, error);
       throw error;
     }
     return options.registry.admit(key, scope);

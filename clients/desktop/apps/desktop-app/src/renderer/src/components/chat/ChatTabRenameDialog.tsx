@@ -15,10 +15,7 @@ import { useShallow } from 'zustand/react/shallow';
 import { RenameDialog } from '@canopy/ui-shared/components';
 import { useChatStore } from '@/stores/chatStore';
 import { useWorkspaceIsReadOnly } from '@/lib/workspace-access';
-import {
-  generatedChatTabLabel,
-  normalizeChatCustomTitle,
-} from '@/lib/chatTabLabel';
+import { normalizeChatCustomTitle } from '@/lib/chatTabLabel';
 
 /** The chat a rename dialog edits, captured when the dialog opens. */
 export interface ChatTabRenameTarget {
@@ -87,8 +84,6 @@ function ChatTabRenameDialog({
         found.kind === 'file'
         ? null
         : {
-            title: found.title,
-            description: found.description,
             customTitle: found.customTitle,
           };
     }),
@@ -96,8 +91,7 @@ function ChatTabRenameDialog({
   const renameTab = useChatStore((state) => state.renameTab);
   const [busy, setBusy] = useState(false);
   const submittingRef = useRef(false);
-  // The draft is read once on open; later title updates only refresh the
-  // placeholder.
+  // Keep the draft stable if the chat title changes while the dialog is open.
   const [initialValue] = useState(() => tab?.customTitle ?? '');
   const restoreFocusRef = useMemo(() => tabFocusFallback(target), [target]);
   const available = tab !== null;
@@ -132,7 +126,6 @@ function ChatTabRenameDialog({
       title={`Rename ${CHAT_UNIT_LABEL.toLowerCase()}`}
       label="Name"
       initialValue={initialValue}
-      placeholder={generatedChatTabLabel(tab)}
       helperText="Leave empty to use the generated name."
       maxLength={CHAT_CUSTOM_TITLE_MAX_LENGTH}
       busy={busy}

@@ -8,7 +8,6 @@ import {
 } from './pipeline-editor/workflow-scope-access';
 import { setChatRunningTurnReader } from './pipeline-editor/editor-turns';
 import { setOutboundMessageGate } from './lib/web-contents-send';
-import { backgroundExecutionContextEnabled } from './services/background-execution-context';
 import { prepareCanopySecureStorage } from '@canopy/desktop-shared/node/build-storage-startup';
 import { startWorkEntryAutoDeleteScheduler } from './lib/work-entry-auto-delete';
 import { windowAgentInterfacePort } from './agents/agent-interface-port';
@@ -6085,15 +6084,10 @@ void app.whenReady().then(async (): Promise<void> => {
   // CAN-8244 phase 01f2: a workflow assistant scope's chat data leaves main
   // only toward its pinned owner, decided on every outbound message.
   setWorkflowScopeSelectedOwnerReader(
-    () =>
-      backgroundExecutionContextEnabled()
-        ? getWorkspaceContextService().getState().context
-        : { kind: 'personal' },
-    // Phase 01g1: a switch away and back still moves the revision.
-    () =>
-      backgroundExecutionContextEnabled()
-        ? getWorkspaceContextService().getState().revision
-        : 0,
+    () => getWorkspaceContextService().getState().context,
+    // The renderer receives this same revision even in the Personal projection.
+    () => getWorkspaceContextService().getState().revision,
+    (run) => getWorkspaceContextService().withSelectionLock(run),
   );
   setOutboundMessageGate(isWorkflowScopedMessageBlocked);
   // Phase 01f3b: a question a Pipeline Editor turn asks is its owner's.

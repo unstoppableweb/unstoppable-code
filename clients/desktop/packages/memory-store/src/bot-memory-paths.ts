@@ -30,8 +30,10 @@ export function botMemoryDirUnder(dataDir: string, botId: BotId): string {
  * The Bot ID when `scopeDir` is a Bot's canonical local memory folder under
  * the registered data root; null for any other folder or without a root.
  */
-export function botIdForMemoryScopeDir(scopeDir: string): BotId | null {
-  const dataDir = registeredMemoryDataDir();
+export function botIdForMemoryScopeDir(
+  scopeDir: string,
+  dataDir: string | null = registeredMemoryDataDir(),
+): BotId | null {
   if (dataDir === null) return null;
   const absolute = resolve(scopeDir);
   const [botsDirectory, candidate, memoryDirectory] = absolute
@@ -51,6 +53,9 @@ export function botIdForMemoryScopeDir(scopeDir: string): BotId | null {
 }
 
 /** Whether `scopeDir` is the canonical local memory folder of one Bot. */
-export function isBotMemoryScopeDir(scopeDir: string): boolean {
-  return botIdForMemoryScopeDir(scopeDir) !== null;
+export function isBotMemoryScopeDir(
+  scopeDir: string,
+  dataDir: string | null = registeredMemoryDataDir(),
+): boolean {
+  return botIdForMemoryScopeDir(scopeDir, dataDir) !== null;
 }

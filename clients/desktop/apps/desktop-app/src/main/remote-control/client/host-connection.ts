@@ -1,3 +1,4 @@
+import { randomBytes } from 'node:crypto';
 import { classifyError } from '@canopy/protocol/app-errors/classification';
 import type { RemoteSurface } from '@canopy/desktop-shared/remote-control/surfaces';
 import type {
@@ -7,6 +8,7 @@ import type {
   RemoteHostUpdateStatus,
 } from '@canopy/desktop-shared/types';
 import { IPC_CHANNELS } from '@canopy/desktop-shared/types';
+import { MCP_SERVER_CHANNELS } from '@canopy/desktop-shared/constants/mcp-server-channels';
 import { FileSaveConflictError } from '@canopy/protocol/file-save-conflict';
 import { restoreFileImageSaveError } from '@canopy/protocol/file-image-save';
 import { assertLegacyWorktreeBaseRequest } from '../worktree-base-capability';
@@ -20,6 +22,9 @@ import {
   AppAdvisorWindowParamsSchema,
   AccountProxySignInEndedParamsSchema,
   AccountProxySignInOpenParamsSchema,
+  McpSignInCallbackResultSchema,
+  McpSignInEndedParamsSchema,
+  McpSignInOpenParamsSchema,
   DESKTOP_ONE_WINDOW_MODE,
   DialogOpenParamsSchema,
   FileReadResultSchema,
@@ -40,6 +45,9 @@ import {
   type AppAdvisorWindowStateParams,
   type AccountProxySignInCallbackParams,
   type AccountProxySignInOpenParams,
+  type McpSignInCallbackParams,
+  type McpSignInCallbackResult,
+  type McpSignInOpenParams,
   type DialogOpenParams,
   type DialogOpenResult,
   type HelloParams,
@@ -51,7 +59,12 @@ import {
   type RemoteVersion,
   type RemoteSessionEndReason,
 } from '../remote-protocol';
-import { RpcClosedError, RpcPeer, RpcRemoteError } from '../transport/rpc-peer';
+import {
+  RpcClosedError,
+  RpcPeer,
+  RpcPublicError,
+  RpcRemoteError,
+} from '../transport/rpc-peer';
 import { PAIRED_EXPIRY_CHANNELS } from './paired-invoke-deadlines';
 
 /** Wall and monotonic clocks apart by more than this since a clock base mean a sleep. */
@@ -117,6 +130,14 @@ export interface HostConnectionOptions {
   /** The host stopped waiting for that sign-in. */
   onAccountProxySignInEnded?: (state: string) => void;
   /**
+   * Opens an MCP sign-in page the host asked for and catches its redirect
+   * here (CAN-7788). Without it this computer answers that it does not
+   * serve the method.
+   */
+  onMcpSignInOpen?: (params: McpSignInOpenParams) => Promise<void>;
+  /** The host stopped waiting for that MCP sign-in. */
+  onMcpSignInEnded?: (state: string) => void;
+  /**
    * The open session closed, with its close reason, or the connection was
    * released (`released`).
    */
@@ -137,6 +158,19 @@ export interface HostConnectionOptions {
   minRetryDelayMs?: number;
   maxRetryDelayMs?: number;
 }
+
+/** An MCP sign-in start this computer sent, while it is in flight. */
+interface McpSignInStart {
+  readonly rpc: RpcPeer;
+  readonly expiresAt: number;
+}
+
+/** The longest a start admits its open: the window's own sign-in wait. */
+const MCP_SIGN_IN_START_TTL_MS = 120_000;
+
+/** Shown when the host predates MCP sign-in from a paired computer. */
+export const MCP_SIGN_IN_HOST_OUTDATED_MESSAGE =
+  'Update that computer to sign in from here.';
 
 const ENDED_MESSAGES: Record<RemoteSessionEndReason, string> = {
   disconnected: 'The other computer ended this session.',
@@ -186,6 +220,9 @@ export class RemoteHostConnection {
   private statusValue: RemoteHostConnectionStatus = 'idle';
   private errorValue: string | null = null;
   private helloValue: HelloResult | null = null;
+  /** MCP sign-in starts in flight, each admitting one open (CAN-7788). */
+  /** Keyed by the id each start sends and its open echoes. */
+  private readonly mcpSignInStarts = new Map<string, McpSignInStart>();
   /**
    * The host's session clock as of a reading, and when this computer took
    * it: the base a paired call's deadline is stamped from (CAN-9276).
@@ -438,9 +475,25 @@ export class RemoteHostConnection {
     surface: RemoteSurface,
     timeoutMs: number | null = null,
   ): Promise<unknown> {
+    // A host released before CAN-7788 refuses MCP sign-ins from here.
+    if (
+      channel === MCP_SERVER_CHANNELS.START_OAUTH_LOGIN &&
+      this.helloValue?.features?.mcpSignIn !== true
+    )
+      throw classifyError(
+        new Error(MCP_SIGN_IN_HOST_OUTDATED_MESSAGE),
+        'external.state_changed',
+      );
     const exact = this.helloValue?.features?.exactWorktreeBaseBranch === true;
     if (!exact) assertLegacyWorktreeBaseRequest(channel, args[0]);
-    let sent = args;
+    const signIn =
+      channel === MCP_SERVER_CHANNELS.START_OAUTH_LOGIN
+        ? this.expectMcpSignIn(rpc)
+        : null;
+    let sent =
+      signIn && typeof args[0] === 'object' && args[0] !== null
+        ? [{ ...args[0], mcpSignInStartId: signIn }, ...args.slice(1)]
+        : args;
     if (
       channel === IPC_CHANNELS.trackedPlansImport &&
       this.helloValue?.features?.planImportInstruction !== true
@@ -521,7 +574,29 @@ export class RemoteHostConnection {
         return unchecked;
       }
       throw error;
+    } finally {
+      if (signIn) this.mcpSignInStarts.delete(signIn);
     }
+  }
+
+  /**
+   * Admits one `mcp.oauth.sign-in.open` on `rpc` carrying the returned id,
+   * while this sign-in start is in flight there (CAN-7788).
+   */
+  private expectMcpSignIn(rpc: RpcPeer): string {
+    const id = randomBytes(16).toString('base64url');
+    this.mcpSignInStarts.set(id, {
+      rpc,
+      expiresAt: Date.now() + MCP_SIGN_IN_START_TTL_MS,
+    });
+    return id;
+  }
+
+  /** Takes the start an open from the host answers, once. */
+  private takeMcpSignInStart(rpc: RpcPeer, id: string): boolean {
+    const start = this.mcpSignInStarts.get(id);
+    if (start?.rpc !== rpc || Date.now() > start.expiresAt) return false;
+    return this.mcpSignInStarts.delete(id);
   }
 
   private refreshClock(rpc: RpcPeer): void {
@@ -588,6 +663,21 @@ export class RemoteHostConnection {
     const rpc = this.rpc;
     if (!rpc || rpc.isClosed) throw new RpcClosedError('closed');
     await rpc.request(REMOTE_METHODS.accountProxySignInCallback, callback);
+  }
+
+  /**
+   * Sends the redirect an MCP sign-in caught here to the host, on the
+   * session that is open now (CAN-7788); it never reconnects for it, since
+   * only the session that started the sign-in may finish it.
+   */
+  async sendMcpSignInCallback(
+    callback: McpSignInCallbackParams,
+  ): Promise<McpSignInCallbackResult> {
+    const rpc = this.rpc;
+    if (!rpc || rpc.isClosed) throw new RpcClosedError('closed');
+    return McpSignInCallbackResultSchema.parse(
+      await rpc.request(REMOTE_METHODS.mcpSignInCallback, callback),
+    );
   }
 
   /** Stores a file on the host; returns its path there. */
@@ -667,6 +757,16 @@ export class RemoteHostConnection {
             AccountProxySignInOpenParamsSchema.parse(params),
           ).then(() => ({ opened: true }));
         }
+        const openMcpSignIn = this.options.onMcpSignInOpen;
+        if (method === REMOTE_METHODS.mcpSignInOpen && openMcpSignIn) {
+          const page = McpSignInOpenParamsSchema.parse(params);
+          // Only a sign-in this computer started on this session opens.
+          if (!this.takeMcpSignInStart(rpc, page.startId))
+            return Promise.reject(
+              new RpcPublicError('This computer did not start that sign-in.'),
+            );
+          return openMcpSignIn(page).then(() => ({ opened: true }));
+        }
         return Promise.reject(new UnknownRemoteMethodError(method));
       },
       onEvent: (name: string, payload: unknown): void => {
@@ -687,6 +787,11 @@ export class RemoteHostConnection {
         }
         if (name === REMOTE_EVENTS.coreEvent) {
           if (this.updateRpc === rpc) this.updateTracker?.handleEvent(payload);
+          return;
+        }
+        if (name === REMOTE_EVENTS.mcpSignInEnded) {
+          const ended = McpSignInEndedParamsSchema.safeParse(payload);
+          if (ended.success) this.options.onMcpSignInEnded?.(ended.data.state);
           return;
         }
         if (name === REMOTE_EVENTS.accountProxySignInEnded) {

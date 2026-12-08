@@ -406,10 +406,12 @@ export const localMemoryStore: LocalMemoryStore = {
   listSnapshots: async (scope) => {
     if (scope.scope === 'bot') {
       const target = await resolveContainedBotScope(scope);
-      const { listLocalMemorySnapshots } = await import('./snapshots');
+      const { listLocalMemorySnapshots } =
+        await import('@canopy/memory-store/memory-snapshots');
       return admittedBotRead(scope, listLocalMemorySnapshots(target.dir));
     }
-    const { listLocalMemorySnapshots } = await import('./snapshots');
+    const { listLocalMemorySnapshots } =
+      await import('@canopy/memory-store/memory-snapshots');
     return listLocalMemorySnapshots(dir(scope));
   },
   restoreSnapshot: async (scope, snapshotId, precondition) => {

@@ -125,6 +125,7 @@ import {
   type ProviderRunDescriptor,
 } from '../lib/provider-run-reconciliation';
 import { isE2eBuild } from '../lib/e2e-gate';
+import { TaskOutputRecords } from './task-output-record';
 import { notifySteeringEligibilityChanged } from './steering-eligibility-events';
 import { setAppliedApprovalReader } from '../approvals/live-approval-modes';
 import { shouldReloadForClaudeModChange } from './claude-mod-admission-session';
@@ -451,6 +452,8 @@ interface ActiveSession {
    * `background_tasks_changed` emits nothing at startup.
    */
   liveBackgroundTasks: Map<string, LiveBackgroundTask>;
+  /** Each background task's provider-reported output file (CAN-8752). */
+  taskOutputs: TaskOutputRecords;
   /** Current Codex snapshot producer; identity gates delayed updates. */
   codexBackgroundOwnerToken?: CodexBackgroundOwnerToken;
   /** Last snapshot revision accepted from the current Codex owner. */
@@ -3988,6 +3991,7 @@ export function registerSession(
     continuationToolUseIds: new Set<string>(),
     nonBusyBackgroundToolUseIds: new Set<string>(),
     liveBackgroundTasks: new Map<string, LiveBackgroundTask>(),
+    taskOutputs: new TaskOutputRecords(),
     codexBackgroundTaskIds: new Set<string>(),
     foregroundTaskMetadata: new Map<string, LiveBackgroundTask>(),
     unknownTaskTypesLogged: new Set<string>(),
@@ -4707,6 +4711,14 @@ export function recordSessionEvent(key: string, data: unknown): void {
   const backgroundTaskActivityChanged = updateBackgroundTaskState(entry, data);
   const liveBackgroundTasksChanged = updateLiveBackgroundTaskState(entry, data);
   if (liveBackgroundTasksChanged) notifyLiveBackgroundTasksListeners(key);
+  entry.taskOutputs.note(
+    data,
+    (toolUseId) =>
+      Array.from(entry.liveBackgroundTasks).find(
+        ([, task]) => task.toolUseId === toolUseId,
+      )?.[0],
+    (taskId) => entry.liveBackgroundTasks.has(taskId),
+  );
   const providerBackgroundBusyChanged =
     wasBackgroundBusy !== hasBusyBackgroundWork(entry);
   const providerOwnedStart =
@@ -5749,6 +5761,20 @@ export function listLiveBackgroundTaskOwners(): LiveBackgroundTaskOwner[] {
   }
 
   return owners;
+}
+
+/** One task's recorded output file, and whether it still runs (CAN-8752). */
+export function getRecordedTaskOutput(
+  projectId: string,
+  worktreeId: string,
+  chatId: string,
+  taskId: string,
+): { outputFile: string; live: boolean } | undefined {
+  const entry = sessions.get(sessionKey(projectId, worktreeId, chatId));
+  const outputFile = entry?.taskOutputs.get(taskId);
+  return entry && outputFile !== undefined
+    ? { outputFile, live: entry.liveBackgroundTasks.has(taskId) }
+    : undefined;
 }
 
 /** Live provider or E2E tasks for one chat; absent owners return undefined. */

@@ -420,6 +420,62 @@ describe('delta journal replay equivalence', () => {
     await rm(root, { recursive: true, force: true });
   });
 
+  it('checks the live publication guard after waiting for the journal file', async () => {
+    const v2 = await createV2Scope(join(root, 'v2'), 'scope', [
+      { id: 'c0', messages: [message('m0', 'hello', 'user')] },
+    ]);
+    const journal = await cloneScope(v2, join(root, 'journal'), 'scope');
+    await promoteToDeltaJournal(journal);
+    const writer = await ChatDeltaJournalWriter.open(journal);
+    const backend = new ChatStateV2Backend(v2);
+    await backend.load();
+    const recorder = recordV2Commits(backend.storage, []);
+    const opened = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    try {
+      await backend.transact(
+        () => [
+          {
+            type: 'tab.metadata_patched',
+            tabId: 'c0',
+            patch: { planMode: true },
+          },
+        ],
+        { source: 'automation', mutationId: 'guarded-setting' },
+      );
+      const [commit] = recorder.commits;
+      if (!commit) throw new Error('Expected a settings commit.');
+      await publishArtifacts(v2, journal);
+      const journalPath = join(journal.directory, DELTA_JOURNAL_FILE_NAME);
+      const originalSize = (await stat(journalPath)).size;
+      const open = jest.mocked(fs.open).getMockImplementation();
+      if (!open) throw new Error('Expected the journal file spy.');
+      jest.mocked(fs.open).mockImplementation(async (path, flags, mode) => {
+        if (path === journalPath && flags === 'r+') {
+          opened.resolve();
+          await release.promise;
+        }
+        return open(path, flags, mode);
+      });
+      let routeCurrent = true;
+      const pending = writer.commit({
+        ...commit,
+        preparePublish: (): Promise<void> =>
+          routeCurrent
+            ? Promise.resolve()
+            : Promise.reject(new Error('The editor changed.')),
+      });
+      await opened.promise;
+      routeCurrent = false;
+      release.resolve();
+      await expect(pending).rejects.toThrow('The editor changed.');
+      expect((await stat(journalPath)).size).toBe(originalSize);
+    } finally {
+      release.resolve();
+      recorder.stop();
+    }
+  });
+
   it.each(SEEDS)(
     'checkpoint + replay equals the v2 files for seed %i',
     async (seed) => {

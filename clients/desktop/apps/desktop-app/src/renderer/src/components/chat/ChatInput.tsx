@@ -243,6 +243,7 @@ import { useNewChatModelReplacement } from './useNewChatModelReplacement';
 import { inheritedDefaultLayers } from '@/lib/chatPluginEditing';
 import { brandText, getBrandSourceRepository } from '@/lib/brand';
 import { isCoworkChatTarget } from '@/lib/cowork';
+import { isPairedComputerTask } from '@/lib/panels/paired-computer-support';
 import { canRetryChatAntigravityDefault } from '@/stores/chat/context';
 import { isPairedComputerId } from '@canopy/protocol/authority-qualified-id';
 import {
@@ -4087,6 +4088,8 @@ function ChatInputContent({
     selectedWorktree !== null &&
     selectedWorktree !== undefined &&
     !isCoworkChatTarget(selectedWorktree.projectId) &&
+    // A paired task's shell isn't this computer's terminal drawer.
+    !isPairedComputerTask(composerProjectId) &&
     !readOnly;
   const runTerminalCommandRef = useRef<(command: string) => Promise<void>>(() =>
     Promise.reject(new Error('Terminal mode is not ready')),
