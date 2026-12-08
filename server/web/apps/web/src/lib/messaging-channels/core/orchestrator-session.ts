@@ -23,7 +23,7 @@ import type { CanopyClient } from '@canopy/app-core';
 import { createIpcCanopyClient } from '@canopy/ipc-canopy-client';
 import { APP_ADVISOR_PROJECT_ID } from '@canopy/protocol/chat-targets';
 import type {
-  HostedFirstPartyClient,
+  HostedMessagingFirstPartyClient,
   RemoteIpcTransport,
 } from '@canopy/protocol/remote-control';
 import { MESSAGING_CHANNELS } from '@canopy/protocol/messaging-channels';
@@ -61,14 +61,16 @@ import type {
 /** A channel's reviewed route to the Orchestrator. */
 export interface ChannelOrchestratorRoute {
   /** The first-party client the delegation and the call profile name. */
-  readonly profile: { readonly firstPartyClient: HostedFirstPartyClient };
+  readonly profile: {
+    readonly firstPartyClient: HostedMessagingFirstPartyClient;
+  };
   /** The reserved work entry the channel's tabs live in. */
   readonly conversationsTarget: string;
 }
 
 /** A first-party channel's reviewed route, from its protocol definition. */
 export function channelOrchestratorRoute(
-  client: HostedFirstPartyClient,
+  client: HostedMessagingFirstPartyClient,
 ): ChannelOrchestratorRoute {
   return {
     profile: { firstPartyClient: client },
@@ -81,7 +83,7 @@ export function channelOrchestratorRoute(
  * Slack desktop serves, or the neutral one, the only name a later channel's
  * profile admits.
  */
-function turnStatusChannelFor(client: HostedFirstPartyClient): string {
+function turnStatusChannelFor(client: HostedMessagingFirstPartyClient): string {
   return client === 'slack'
     ? HOSTED_SLACK_TURN_STATUS_CHANNEL
     : HOSTED_MESSAGING_TURN_STATUS_CHANNEL;

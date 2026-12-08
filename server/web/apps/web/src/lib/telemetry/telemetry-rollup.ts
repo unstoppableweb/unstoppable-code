@@ -13,6 +13,7 @@
 
 import { prisma } from '@/lib/prisma';
 import { loggerFor } from '@/lib/logger';
+import { hourlyRollupsReady, hourlyRollupsServe } from './hourly-rollups';
 import {
   Prisma,
   type PullRequestCheckStatus,
@@ -305,12 +306,21 @@ export interface ToolCategoryTotal {
   total: number;
 }
 
-function queryToolCategoryTotals(
+async function queryToolCategoryTotals(
   scope: TelemetryRollupScope,
   startInclusive: Date,
   endExclusive: Date,
   filter?: TelemetryRollupFilter,
 ): Promise<ToolCategoryTotalRaw[]> {
+  if (await hourlyRollupsServe(startInclusive, endExclusive)) {
+    return prisma.$queryRaw<ToolCategoryTotalRaw[]>(Prisma.sql`
+      SELECT r.tool_category AS tool_category, COALESCE(SUM(r.tool_count), 0)::bigint AS total
+      FROM telemetry_tool_hourly_rollups r
+      WHERE ${ownerPredicate(scope, 'r')} ${attributionPredicate('r', filter)}
+        AND r.hour >= ${startInclusive} AND r.hour < ${endExclusive}
+      GROUP BY r.tool_category
+      ORDER BY r.tool_category`);
+  }
   return prisma.$queryRaw<ToolCategoryTotalRaw[]>(Prisma.sql`
     SELECT tc.tool_category AS tool_category, COALESCE(SUM(tc.count), 0)::bigint AS total
     FROM transcript_turn_tool_counts tc
@@ -349,6 +359,22 @@ export async function getTurnEventStatusCounts(
   endExclusive: Date,
   filter?: TelemetryRollupFilter,
 ): Promise<Array<{ eventType: string; status: string; count: number }>> {
+  if (await hourlyRollupsServe(startInclusive, endExclusive)) {
+    const rows = await prisma.$queryRaw<
+      Array<{ event_type: string; status: string; count: bigint }>
+    >(Prisma.sql`
+      SELECT r.event_type::text AS event_type, r.status::text AS status,
+        SUM(r.turn_count)::bigint AS count
+      FROM telemetry_turn_hourly_rollups r
+      WHERE ${ownerPredicate(scope, 'r')} ${attributionPredicate('r', filter)}
+        AND r.hour >= ${startInclusive} AND r.hour < ${endExclusive}
+      GROUP BY r.event_type, r.status`);
+    return rows.map((row) => ({
+      eventType: row.event_type,
+      status: row.status,
+      count: toSafeInteger(row.count, 'eventTypeStatusCount'),
+    }));
+  }
   const groups = await prisma.transcriptTurn.groupBy({
     by: ['eventType', 'status'],
     where: {
@@ -720,14 +746,44 @@ export interface TokenKeyBucket {
   cacheCreationInputTokens: number;
 }
 
-function queryTokensByKeyByBucket(
+/** The chart key: the turn's provider, or its model with NULL as 'unknown'. */
+type BucketKey = 'provider' | 'model';
+
+function rawBucketKey(key: BucketKey): Prisma.Sql {
+  return key === 'provider'
+    ? Prisma.sql`t.provider`
+    : Prisma.sql`COALESCE(t.model, 'unknown')`;
+}
+
+/** The rollup stores the model key already coalesced to 'unknown'. */
+function rollupBucketKey(key: BucketKey): Prisma.Sql {
+  return key === 'provider' ? Prisma.sql`r.provider` : Prisma.sql`r.model_key`;
+}
+
+async function queryTokensByKeyByBucket(
   scope: TelemetryRollupScope,
   startInclusive: Date,
   endExclusive: Date,
   granularity: TelemetryTimeGranularity,
-  keyExpr: Prisma.Sql,
+  key: BucketKey,
   filter?: TelemetryRollupFilter,
 ): Promise<TokenKeyBucketRaw[]> {
+  if (await hourlyRollupsServe(startInclusive, endExclusive)) {
+    return prisma.$queryRaw<TokenKeyBucketRaw[]>(Prisma.sql`
+      SELECT
+        date_trunc(${assertGranularity(granularity)}, r.hour) AS bucket,
+        ${rollupBucketKey(key)} AS key,
+        COALESCE(SUM(r.input_tokens), 0)::bigint AS input_tokens,
+        COALESCE(SUM(r.output_tokens), 0)::bigint AS output_tokens,
+        COALESCE(SUM(r.cache_read_input_tokens), 0)::bigint AS cache_read_input_tokens,
+        COALESCE(SUM(r.cache_creation_input_tokens), 0)::bigint AS cache_creation_input_tokens
+      FROM telemetry_turn_hourly_rollups r
+      WHERE ${ownerPredicate(scope, 'r')} ${attributionPredicate('r', filter)}
+        AND r.hour >= ${startInclusive} AND r.hour < ${endExclusive}
+      GROUP BY bucket, key
+      ORDER BY bucket, key`);
+  }
+  const keyExpr = rawBucketKey(key);
   return prisma.$queryRaw<TokenKeyBucketRaw[]>(Prisma.sql`
     SELECT
       date_trunc(${assertGranularity(granularity)}, t.started_at) AS bucket,
@@ -772,7 +828,7 @@ export async function getTokensByProviderByBucket(
     startInclusive,
     endExclusive,
     granularity,
-    Prisma.sql`t.provider`,
+    'provider',
     filter,
   );
   return mapTokenBuckets(rows);
@@ -790,7 +846,7 @@ export async function getTokensByModelByBucket(
     startInclusive,
     endExclusive,
     granularity,
-    Prisma.sql`COALESCE(t.model, 'unknown')`,
+    'model',
     filter,
   );
   return mapTokenBuckets(rows);
@@ -812,14 +868,27 @@ export interface CostKeyBucket {
   totalCostUsd: number;
 }
 
-function queryCostByKeyByBucket(
+async function queryCostByKeyByBucket(
   scope: TelemetryRollupScope,
   startInclusive: Date,
   endExclusive: Date,
   granularity: TelemetryTimeGranularity,
-  keyExpr: Prisma.Sql,
+  key: BucketKey,
   filter?: TelemetryRollupFilter,
 ): Promise<CostKeyBucketRaw[]> {
+  if (await hourlyRollupsServe(startInclusive, endExclusive)) {
+    return prisma.$queryRaw<CostKeyBucketRaw[]>(Prisma.sql`
+      SELECT
+        date_trunc(${assertGranularity(granularity)}, r.hour) AS bucket,
+        ${rollupBucketKey(key)} AS key,
+        COALESCE(SUM(r.total_cost_usd), 0)::numeric AS total_cost_usd
+      FROM telemetry_turn_hourly_rollups r
+      WHERE ${ownerPredicate(scope, 'r')} ${attributionPredicate('r', filter)}
+        AND r.hour >= ${startInclusive} AND r.hour < ${endExclusive}
+      GROUP BY bucket, key
+      ORDER BY bucket, key`);
+  }
+  const keyExpr = rawBucketKey(key);
   return prisma.$queryRaw<CostKeyBucketRaw[]>(Prisma.sql`
     SELECT
       date_trunc(${assertGranularity(granularity)}, t.started_at) AS bucket,
@@ -852,7 +921,7 @@ export async function getCostByProviderByBucket(
     startInclusive,
     endExclusive,
     granularity,
-    Prisma.sql`t.provider`,
+    'provider',
     filter,
   );
   return mapCostBuckets(rows);
@@ -870,7 +939,7 @@ export async function getCostByModelByBucket(
     startInclusive,
     endExclusive,
     granularity,
-    Prisma.sql`COALESCE(t.model, 'unknown')`,
+    'model',
     filter,
   );
   return mapCostBuckets(rows);
@@ -916,7 +985,32 @@ export async function getActiveSubscriptionAccountMonths(
   endExclusive: Date,
   filter?: TelemetryRollupFilter,
 ): Promise<SubscriptionAccountMonth[]> {
-  const rows = await prisma.$queryRaw<SubscriptionAccountMonthRaw[]>(Prisma.sql`
+  // The window is widened to whole months, which are whole hours.
+  const rows = (await hourlyRollupsReady())
+    ? await prisma.$queryRaw<SubscriptionAccountMonthRaw[]>(Prisma.sql`
+    WITH bounds AS (
+      SELECT
+        date_trunc('month', ${startInclusive}::timestamp) AS start_month,
+        date_trunc('month', ${endExclusive}::timestamp - interval '1 microsecond')
+          + interval '1 month' AS end_exclusive
+    )
+    SELECT
+      date_trunc('month', r.hour) AS month,
+      r.provider_account_key AS account_key,
+      r.provider::text AS provider,
+      -- Each row's latest turn start picks the latest plan type, as the raw
+      -- query's ORDER BY started_at DESC does.
+      (array_agg(r.provider_plan_type ORDER BY r.account_last_started_at DESC NULLS LAST)
+        FILTER (WHERE r.has_provider_plan_type))[1] AS plan_type
+    FROM telemetry_turn_hourly_rollups r, bounds
+    WHERE ${ownerPredicate(scope, 'r')} ${attributionPredicate('r', filter)}
+      AND r.has_provider_account_key
+      AND NOT r.ai_credits_routed
+      AND r.hour >= bounds.start_month
+      AND r.hour < bounds.end_exclusive
+    GROUP BY month, account_key, provider
+    ORDER BY month, account_key`)
+    : await prisma.$queryRaw<SubscriptionAccountMonthRaw[]>(Prisma.sql`
     WITH bounds AS (
       SELECT
         date_trunc('month', ${startInclusive}::timestamp) AS start_month,
@@ -973,7 +1067,19 @@ export async function getTurnTotals(
   endExclusive: Date,
   filter?: TelemetryRollupFilter,
 ): Promise<TurnTotals> {
-  const rows = await prisma.$queryRaw<TurnTotalsRaw[]>(Prisma.sql`
+  const rows = (await hourlyRollupsServe(startInclusive, endExclusive))
+    ? await prisma.$queryRaw<TurnTotalsRaw[]>(Prisma.sql`
+    SELECT
+      COALESCE(SUM(r.total_cost_usd), 0)::numeric AS total_cost_usd,
+      COALESCE(SUM(r.input_tokens), 0)::bigint AS input_tokens,
+      COALESCE(SUM(r.output_tokens), 0)::bigint AS output_tokens,
+      COALESCE(SUM(r.cache_read_input_tokens), 0)::bigint AS cache_read_input_tokens,
+      COALESCE(SUM(r.cache_creation_input_tokens), 0)::bigint AS cache_creation_input_tokens,
+      COALESCE(SUM(r.turn_count), 0)::bigint AS turn_count
+    FROM telemetry_turn_hourly_rollups r
+    WHERE ${ownerPredicate(scope, 'r')} ${attributionPredicate('r', filter)}
+      AND r.hour >= ${startInclusive} AND r.hour < ${endExclusive}`)
+    : await prisma.$queryRaw<TurnTotalsRaw[]>(Prisma.sql`
     SELECT
       COALESCE(SUM(t.total_cost_usd), 0)::numeric AS total_cost_usd,
       COALESCE(SUM(t.input_tokens), 0)::bigint AS input_tokens,
@@ -1042,7 +1148,26 @@ export async function getAutoRoutingSavings(
   endExclusive: Date,
   filter?: TelemetryRollupFilter,
 ): Promise<AutoRoutingSavingsRollup> {
-  const rows = await prisma.$queryRaw<AutoRoutingSavingsRaw[]>(Prisma.sql`
+  const rows = (await hourlyRollupsServe(startInclusive, endExclusive))
+    ? await prisma.$queryRaw<AutoRoutingSavingsRaw[]>(Prisma.sql`
+    SELECT
+      COALESCE(SUM(r.auto_turn_count), 0)::bigint AS auto_turn_count,
+      COALESCE(SUM(r.comparable_turn_count), 0)::bigint AS comparable_turn_count,
+      -- NULL, like the raw SUM, when no comparable turn had the field.
+      CASE WHEN SUM(r.benchmark_cost_count) > 0 THEN SUM(r.benchmark_cost_usd) END
+        AS benchmark_estimated_execution_cost_usd,
+      CASE WHEN SUM(r.selected_cost_count) > 0 THEN SUM(r.selected_cost_usd) END
+        AS selected_execution_cost_usd,
+      CASE WHEN SUM(r.routing_cost_count) > 0 THEN SUM(r.routing_cost_usd) END
+        AS routing_cost_usd,
+      CASE WHEN SUM(r.actual_with_auto_cost_count) > 0 THEN SUM(r.actual_with_auto_cost_usd) END
+        AS actual_with_auto_cost_usd,
+      CASE WHEN SUM(r.net_savings_count) > 0 THEN SUM(r.net_savings_usd) END
+        AS net_estimated_savings_usd
+    FROM telemetry_turn_hourly_rollups r
+    WHERE ${ownerPredicate(scope, 'r')} ${attributionPredicate('r', filter)}
+      AND r.hour >= ${startInclusive} AND r.hour < ${endExclusive}`)
+    : await prisma.$queryRaw<AutoRoutingSavingsRaw[]>(Prisma.sql`
     SELECT
       COUNT(*) FILTER (
         WHERE t.model_routing_json->>'selectionMode' = 'auto'
@@ -1167,7 +1292,25 @@ export async function getUsageByUser(
   endExclusive: Date,
   filter?: TelemetryRollupFilter,
 ): Promise<UserUsage[]> {
-  const rows = await prisma.$queryRaw<UserUsageRaw[]>(Prisma.sql`
+  const rows = (await hourlyRollupsServe(startInclusive, endExclusive))
+    ? await prisma.$queryRaw<UserUsageRaw[]>(Prisma.sql`
+    SELECT
+      u.external_id AS user_external_id,
+      u.name AS user_name,
+      COALESCE(SUM(r.total_cost_usd), 0)::numeric AS total_cost_usd,
+      COALESCE(SUM(r.input_tokens), 0)::bigint AS input_tokens,
+      COALESCE(SUM(r.output_tokens), 0)::bigint AS output_tokens,
+      COALESCE(SUM(r.cache_read_input_tokens), 0)::bigint AS cache_read_input_tokens,
+      COALESCE(SUM(r.cache_creation_input_tokens), 0)::bigint AS cache_creation_input_tokens,
+      COALESCE(SUM(r.turn_count), 0)::bigint AS turn_count,
+      COALESCE(SUM(r.tool_use_count), 0)::bigint AS tool_use_count
+    FROM telemetry_turn_hourly_rollups r
+    JOIN users u ON u.id = r.created_by_user_id
+    WHERE ${ownerPredicate(scope, 'r')} ${attributionPredicate('r', filter)}
+      AND r.hour >= ${startInclusive} AND r.hour < ${endExclusive}
+    GROUP BY u.external_id, u.name
+    ORDER BY total_cost_usd DESC`)
+    : await prisma.$queryRaw<UserUsageRaw[]>(Prisma.sql`
     SELECT
       u.external_id AS user_external_id,
       u.name AS user_name,
@@ -1957,7 +2100,49 @@ export async function getAgentWorkByUser(
   endExclusive: Date,
   filter?: TelemetryRollupFilter,
 ): Promise<LeaderboardAgentWorkRow[]> {
-  const rows = await prisma.$queryRaw<AgentWorkByUserRaw[]>(Prisma.sql`
+  const rows = (await hourlyRollupsServe(startInclusive, endExclusive))
+    ? await prisma.$queryRaw<AgentWorkByUserRaw[]>(Prisma.sql`
+    WITH turn_counts AS (
+      SELECT
+        r.created_by_user_id AS created_by_user_id,
+        SUM(r.turn_count)::bigint AS agent_turns
+      FROM telemetry_turn_hourly_rollups r
+      WHERE ${ownerPredicate(scope, 'r')} ${attributionPredicate('r', filter)}
+        AND r.event_type IN (${PRIMARY_WORK_EVENT_TYPE_LITERALS})
+        AND r.status <> 'RUNNING'
+        AND r.hour >= ${startInclusive} AND r.hour < ${endExclusive}
+      GROUP BY r.created_by_user_id
+    ),
+    turn_tools AS (
+      SELECT
+        r.created_by_user_id AS created_by_user_id,
+        COALESCE(SUM(r.tool_count) FILTER (
+          WHERE r.tool_category IN ${AGENT_WORK_MUTATING_TOOL_CATEGORIES}
+        ), 0)::bigint AS mutating_actions,
+        COALESCE(SUM(r.tool_count) FILTER (
+          WHERE r.tool_category IN ${AGENT_WORK_ORCHESTRATION_TOOL_CATEGORIES}
+        ), 0)::bigint AS orchestration_actions,
+        COALESCE(SUM(r.tool_count) FILTER (
+          WHERE r.tool_category IN ${AGENT_WORK_READ_TOOL_CATEGORIES}
+        ), 0)::bigint AS read_actions
+      FROM telemetry_tool_hourly_rollups r
+      WHERE ${ownerPredicate(scope, 'r')} ${attributionPredicate('r', filter)}
+        AND r.event_type IN (${PRIMARY_WORK_EVENT_TYPE_LITERALS})
+        AND r.status <> 'RUNNING'
+        AND r.hour >= ${startInclusive} AND r.hour < ${endExclusive}
+      GROUP BY r.created_by_user_id
+    )
+    SELECT
+      u.external_id AS user_external_id,
+      u.name AS user_name,
+      c.agent_turns AS agent_turns,
+      COALESCE(tt.mutating_actions, 0)::bigint AS mutating_actions,
+      COALESCE(tt.orchestration_actions, 0)::bigint AS orchestration_actions,
+      COALESCE(tt.read_actions, 0)::bigint AS read_actions
+    FROM turn_counts c
+    JOIN users u ON u.id = c.created_by_user_id
+    LEFT JOIN turn_tools tt ON tt.created_by_user_id = c.created_by_user_id`)
+    : await prisma.$queryRaw<AgentWorkByUserRaw[]>(Prisma.sql`
     WITH scoped_turns AS (
       SELECT t.id AS turn_id, t.created_by_user_id AS created_by_user_id
       FROM transcript_turns t
@@ -2131,6 +2316,140 @@ export interface ExpensiveRun {
 }
 
 /**
+ * {@link getMostExpensiveRuns} from the session rollup, with the same result.
+ *
+ * A session rollup row covers all of a session's turns for one owner and
+ * author. A session qualifies only if one of its rows has a turn in the
+ * window, so candidates are rows with `last >= start` and `first < end`.
+ * When the session's latest turn is before `end`, its rolled-up totals are
+ * exactly the raw "turns before end" totals. A session with turns on both
+ * sides of `end` (none when the range ends now) is summed from its raw turns.
+ */
+function queryMostExpensiveRunsFromRollups(
+  scope: TelemetryRollupScope,
+  startInclusive: Date,
+  endExclusive: Date,
+  limit: number,
+  filter?: TelemetryRollupFilter,
+): Promise<ExpensiveRunRaw[]> {
+  return prisma.$queryRaw<ExpensiveRunRaw[]>(Prisma.sql`
+    WITH candidates AS (
+      SELECT r.*
+      FROM telemetry_session_rollups r
+      WHERE ${ownerPredicate(scope, 'r')} ${attributionPredicate('r', filter)}
+        AND r.last_started_at >= ${startInclusive}
+        AND r.first_started_at < ${endExclusive}
+    ),
+    sessions AS (
+      -- A row alone in its session is the whole session.
+      SELECT
+        c.worktree_id AS worktree_id,
+        c.session_key AS session_key,
+        c.turn_count AS turn_count,
+        c.total_cost_usd::numeric AS total_cost_usd,
+        c.input_tokens AS input_tokens,
+        c.output_tokens AS output_tokens,
+        CASE WHEN c.duration_ms_count > 0 THEN c.duration_ms_sum END AS duration_ms,
+        c.last_started_at AS started_at,
+        c.created_by_user_id AS created_by_user_id
+      FROM candidates c
+      WHERE c.session_rows = 1
+      UNION ALL
+      -- A session shared by owners or authors sums its rows in scope,
+      -- including rows with no turn in the window.
+      SELECT
+        r.worktree_id,
+        r.session_key,
+        SUM(r.turn_count)::bigint,
+        SUM(r.total_cost_usd)::numeric,
+        SUM(r.input_tokens)::bigint,
+        SUM(r.output_tokens)::bigint,
+        CASE WHEN SUM(r.duration_ms_count) > 0 THEN SUM(r.duration_ms_sum) END::bigint,
+        MAX(r.last_started_at),
+        MIN(r.created_by_user_id)
+      FROM telemetry_session_rollups r
+      JOIN (
+        SELECT DISTINCT c.worktree_id, c.session_key
+        FROM candidates c WHERE c.session_rows > 1
+      ) m ON m.worktree_id = r.worktree_id AND m.session_key = r.session_key
+      WHERE ${ownerPredicate(scope, 'r')} ${attributionPredicate('r', filter)}
+      GROUP BY r.worktree_id, r.session_key
+    ),
+    straddling AS (
+      SELECT
+        t.worktree_id AS worktree_id,
+        COALESCE(t.client_chat_id, t.external_id::text) AS session_key,
+        COUNT(*)::bigint AS turn_count,
+        COALESCE(SUM(t.total_cost_usd), 0)::numeric AS total_cost_usd,
+        COALESCE(SUM(t.input_tokens), 0)::bigint AS input_tokens,
+        COALESCE(SUM(t.output_tokens), 0)::bigint AS output_tokens,
+        SUM(t.duration_ms)::bigint AS duration_ms,
+        MAX(t.started_at) AS started_at,
+        MIN(t.created_by_user_id) AS created_by_user_id
+      FROM sessions s
+      JOIN transcript_turns t
+        ON t.worktree_id = s.worktree_id
+        AND COALESCE(t.client_chat_id, t.external_id::text) = s.session_key
+      WHERE s.started_at >= ${endExclusive}
+        AND ${ownerPredicate(scope, 't')} ${attributionPredicate('t', filter)}
+        AND t.started_at < ${endExclusive}
+      GROUP BY t.worktree_id, COALESCE(t.client_chat_id, t.external_id::text)
+      HAVING bool_or(t.started_at >= ${startInclusive})
+    ),
+    agg AS (
+      SELECT * FROM (
+        SELECT * FROM sessions WHERE started_at < ${endExclusive}
+        UNION ALL
+        SELECT * FROM straddling
+      ) a
+      WHERE a.total_cost_usd > 0
+      ORDER BY a.total_cost_usd DESC, a.session_key
+      LIMIT ${limit}
+    )
+    SELECT
+      w.external_id AS worktree_external_id,
+      agg.session_key AS session_key,
+      agg.turn_count AS turn_count,
+      agg.total_cost_usd AS total_cost_usd,
+      agg.input_tokens AS input_tokens,
+      agg.output_tokens AS output_tokens,
+      agg.duration_ms AS duration_ms,
+      agg.started_at AS started_at,
+      w.branch_name AS branch_name,
+      pr.pr_url AS pr_url,
+      u.name AS author_name,
+      latest.label AS label,
+      latest.status AS status,
+      latest.event_type AS event_type,
+      latest.provider AS provider,
+      latest.model AS model
+    FROM agg
+    JOIN worktrees w ON w.id = agg.worktree_id
+    JOIN users u ON u.id = agg.created_by_user_id
+    -- Display metadata from the session's latest turn before the range end,
+    -- as the raw query takes it. agg.started_at is that turn's start, so the
+    -- (worktree_id, started_at) index finds it directly.
+    JOIN LATERAL (
+      SELECT t.label, t.status, t.event_type, t.provider, t.model
+      FROM transcript_turns t
+      WHERE t.worktree_id = agg.worktree_id
+        AND t.started_at = agg.started_at
+        AND COALESCE(t.client_chat_id, t.external_id::text) = agg.session_key
+        AND ${ownerPredicate(scope, 't')} ${attributionPredicate('t', filter)}
+      ORDER BY t.id DESC
+      LIMIT 1
+    ) latest ON true
+    LEFT JOIN LATERAL (
+      SELECT wpr.pr_url
+      FROM worktree_pull_requests wpr
+      WHERE wpr.worktree_id = agg.worktree_id
+      ORDER BY wpr.updated_at DESC
+      LIMIT 1
+    ) pr ON true
+    ORDER BY agg.total_cost_usd DESC, agg.session_key`);
+}
+
+/**
  * Top-N most-expensive *sessions* (not individual turns) for the click-through
  * panel, matching the activity feed's "agent session" grain.
  *
@@ -2158,7 +2477,15 @@ export async function getMostExpensiveRuns(
   filter?: TelemetryRollupFilter,
 ): Promise<ExpensiveRun[]> {
   const boundedLimit = Math.max(1, Math.min(100, Math.trunc(limit)));
-  const rows = await prisma.$queryRaw<ExpensiveRunRaw[]>(Prisma.sql`
+  const rows = (await hourlyRollupsServe(startInclusive, endExclusive))
+    ? await queryMostExpensiveRunsFromRollups(
+        scope,
+        startInclusive,
+        endExclusive,
+        boundedLimit,
+        filter,
+      )
+    : await prisma.$queryRaw<ExpensiveRunRaw[]>(Prisma.sql`
     WITH scoped_all AS (
       SELECT
         t.worktree_id AS worktree_id,

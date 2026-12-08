@@ -27,7 +27,7 @@ import {
 import { ChevronIcon } from '@canopy/ui-shared/icons';
 import { REPLAY_BLOCK_CLASS } from '@canopy/ui-shared/lib/replay-privacy';
 import { ScriptOutputModal } from './ScriptOutputModal';
-import { Divider, Surface } from '@canopy/ui-shared/components';
+import { Divider, EmptyStateRow, Surface } from '@canopy/ui-shared/components';
 import { Notice } from '@canopy/ui-shared/primitives/Notice';
 
 export type ScriptsSectionLifecycle = 'setup' | 'launch' | 'teardown';
@@ -825,6 +825,12 @@ export function ScriptsSectionBody({
       className="flex flex-col gap-3"
       data-testid="activity-scripts-body"
     >
+      {rows.length === 0 && completedRuns.length === 0 && (
+        <EmptyStateRow
+          testId="activity-scripts-empty"
+          title="No scripts to show."
+        />
+      )}
       <div
         className={compact ? 'flex flex-col gap-0' : 'flex flex-col gap-1.5'}
       >

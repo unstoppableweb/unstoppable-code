@@ -38,6 +38,7 @@ export const ANNOTATION_ERROR_REASONS = [
   'READ_ONLY_SCOPE',
   'DAMAGED_STATE',
   'OUTCOME_UNKNOWN',
+  'DAEMON_OWNED',
 ] as const;
 export type AnnotationErrorReason = (typeof ANNOTATION_ERROR_REASONS)[number];
 
@@ -56,6 +57,11 @@ export const ANNOTATION_ERROR_CODES = {
    * acknowledged: re-read before deciding whether to repeat it.
    */
   OUTCOME_UNKNOWN: 'core.annotation.outcomeUnknown',
+  /**
+   * The daemon owns the annotation store and this caller can't write through
+   * it, so nothing was written (CAN-4735). No build sends it before the flip.
+   */
+  DAEMON_OWNED: 'core.annotation.daemonOwned',
 } as const satisfies Record<AnnotationErrorReason, string>;
 
 export const AnnotationOperationErrorDetailsSchema = z.strictObject({
@@ -77,6 +83,7 @@ export const AnnotationOperationErrorSchema = CanopyErrorPayloadSchema.extend({
       ANNOTATION_ERROR_CODES.READ_ONLY_SCOPE,
       ANNOTATION_ERROR_CODES.DAMAGED_STATE,
       ANNOTATION_ERROR_CODES.OUTCOME_UNKNOWN,
+      ANNOTATION_ERROR_CODES.DAEMON_OWNED,
     ])
     .optional(),
   details: AnnotationOperationErrorDetailsSchema.optional(),

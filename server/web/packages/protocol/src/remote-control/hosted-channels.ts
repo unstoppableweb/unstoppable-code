@@ -32,7 +32,15 @@ import {
   MESSAGING_CHANNEL_IDS,
   MESSAGING_CHANNELS,
 } from '../messaging-channels/index';
-import type { HostedFirstPartyClient } from './security';
+import {
+  WORKFLOW_WEBHOOK_COMPUTER_CHANNELS,
+  WORKFLOW_WEBHOOK_COMPUTER_REQUEST_SCHEMAS,
+  type WorkflowWebhookComputerChannel,
+} from '../workflow-webhooks/index';
+import type {
+  HostedFirstPartyClient,
+  HostedMessagingFirstPartyClient,
+} from './security';
 import type {
   RemoteCapabilityValues,
   RemoteOperationSelection,
@@ -241,6 +249,7 @@ export const HOSTED_DIRECT_CHANNELS: readonly string[] = [
   ...Object.values(HOSTED_ARCHIVE_CHANNELS),
   HOSTED_SLACK_TURN_STATUS_CHANNEL,
   HOSTED_MESSAGING_TURN_STATUS_CHANNEL,
+  ...Object.values(WORKFLOW_WEBHOOK_COMPUTER_CHANNELS),
 ];
 
 /** `chat:command` envelope fields a hosted controller may set. */
@@ -1064,7 +1073,7 @@ const RESERVED_CONVERSATIONS_TARGETS: ReadonlySet<string> = new Set(
  * channel's gate is off.
  */
 function messagingOrchestratorCallAllowed(
-  client: HostedFirstPartyClient,
+  client: HostedMessagingFirstPartyClient,
   turnStatusChannels: ReadonlySet<string>,
   channel: string,
   args: readonly unknown[],
@@ -1126,6 +1135,33 @@ function messagingOrchestratorCallAllowed(
   }
 }
 
+const WORKFLOW_WEBHOOK_CHANNEL_SET: ReadonlySet<string> = new Set(
+  Object.values(WORKFLOW_WEBHOOK_COMPUTER_CHANNELS),
+);
+
+function isWorkflowWebhookComputerChannel(
+  channel: string,
+): channel is WorkflowWebhookComputerChannel {
+  return WORKFLOW_WEBHOOK_CHANNEL_SET.has(channel);
+}
+
+/**
+ * The calls the workflow webhook worker's session may make: the six binding
+ * authority calls, each with exactly its versioned request shape, and
+ * nothing else: no Orchestrator message, transcript, terminal, approval
+ * answer, file or generic pipeline call. The computer serves them from its
+ * binding authority, which holds every start to an approved revision.
+ */
+function workflowWebhookCallAllowed(
+  channel: string,
+  args: readonly unknown[],
+): boolean {
+  if (args.length !== 1 || !isWorkflowWebhookComputerChannel(channel))
+    return false;
+  return WORKFLOW_WEBHOOK_COMPUTER_REQUEST_SCHEMAS[channel].safeParse(args[0])
+    .success;
+}
+
 /** Slack keeps the turn status name it shipped with, beside the neutral one. */
 const SLACK_TURN_STATUS_CHANNELS: ReadonlySet<string> = new Set([
   HOSTED_SLACK_TURN_STATUS_CHANNEL,
@@ -1171,6 +1207,8 @@ function firstPartyCallAllowed(
         channel,
         args,
       );
+    case 'webhook-workflow':
+      return workflowWebhookCallAllowed(channel, args);
     default: {
       // A new client fails to compile here until it has a reviewed profile,
       // and makes no calls if one ever arrives unchecked.
@@ -1207,6 +1245,7 @@ export function hostedInvocationAllowed(
   if (profile.firstPartyClient !== undefined)
     return firstPartyCallAllowed(profile.firstPartyClient, channel, args);
   if (namesBotProject(args, 0)) return false;
+  if (isWorkflowWebhookComputerChannel(channel)) return false;
   switch (channel) {
     case HOSTED_SLACK_TURN_STATUS_CHANNEL:
     case HOSTED_MESSAGING_TURN_STATUS_CHANNEL:
@@ -1302,7 +1341,7 @@ export const HOSTED_SLACK_REQUESTS_UNAVAILABLE_REFUSAL =
  * one, only add new ones.
  */
 export const HOSTED_MESSAGING_REQUESTS_OFF_REFUSALS: Readonly<
-  Record<HostedFirstPartyClient, string>
+  Record<HostedMessagingFirstPartyClient, string>
 > = {
   slack: HOSTED_SLACK_REQUESTS_OFF_REFUSAL,
   telegram:
@@ -1315,7 +1354,7 @@ export const HOSTED_MESSAGING_REQUESTS_OFF_REFUSALS: Readonly<
 
 /** The channel's flag is off on the computer: no setting to point at. */
 export const HOSTED_MESSAGING_REQUESTS_UNAVAILABLE_REFUSALS: Readonly<
-  Record<HostedFirstPartyClient, string>
+  Record<HostedMessagingFirstPartyClient, string>
 > = {
   slack: HOSTED_SLACK_REQUESTS_UNAVAILABLE_REFUSAL,
   telegram: "This computer isn't listening for Telegram messages yet.",
@@ -1328,8 +1367,9 @@ export const SLACK_THREAD_REMOVED_REFUSAL =
   "This Slack thread's chat was removed from this computer.";
 
 /**
- * The Slack thread's chat is a tab beside the Primary chat, which this
- * computer has turned off (CAN-9023).
+ * The Slack thread's chat is a tab a CAN-9023 build opened beside the
+ * Primary chat, which this computer has turned off. New threads land in the
+ * Slack conversations entry.
  */
 export const SLACK_THREAD_PRIMARY_UNAVAILABLE_REFUSAL =
   "This Slack thread's chat is in the Primary chat, which isn't available on this computer now.";

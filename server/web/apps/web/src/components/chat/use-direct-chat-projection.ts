@@ -12,7 +12,10 @@
 // - a worktree's chats from a scoped `session.snapshot` with
 //   `includeChatSummaries` (the desktop lists the worktree's tabs), re-read
 //   when the snapshot goes stale or the worktree's chats stream (at most
-//   twice a second), so chats the desktop already had appear, not a new one;
+//   twice a second), so chats the desktop already had appear, not a new one.
+//   Each worktree has at most one read in flight and one queued behind it
+//   (CAN-9460): a full snapshot is costly on the computer, and unbounded
+//   re-reads during a long stream ran its main process out of memory;
 // - a chat's transcript from `chat.history`, for worktree and standalone
 //   chats.
 //
@@ -32,6 +35,26 @@ import type {
 } from '@/components/remote-control/remote-control-types';
 
 const STREAM_REFRESH_MS = 500;
+/**
+ * How long a worktree read may hold its slot. The transport rejects pending
+ * reads when the session closes but sets no deadline of its own, so a read
+ * stuck on the computer would otherwise block that worktree's refreshes for
+ * the rest of the session. Well above a normal read; a late result is
+ * dropped, and the computer may briefly run the old read and the next one.
+ */
+const WORKTREE_READ_TIMEOUT_MS = 30_000;
+
+/** Rejects after `ms`; the read keeps running and its result is dropped. */
+function withReadTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(
+      () => reject(new Error('The worktree chat read timed out.')),
+      ms,
+    );
+  });
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+}
 
 interface ChatProjection {
   readonly child: CanopyClient;
@@ -82,7 +105,8 @@ function messageView(
 }
 
 interface ChatReader {
-  readonly worktree: (worktree: WorktreeKey) => Promise<void>;
+  /** Refreshes a worktree's chat rows through its read slot. */
+  readonly worktree: (worktree: WorktreeKey) => void;
   readonly history: (
     target: Readonly<Record<string, string | undefined>>,
   ) => Promise<void>;
@@ -137,25 +161,52 @@ export function useDirectChatProjection(input: {
         ),
       );
     };
-    const worktree = async (target: WorktreeKey): Promise<void> => {
-      watched.set(keyOf(target), target);
+    const readRows = async (
+      target: WorktreeKey,
+    ): Promise<RemoteControlChatSummaryEntity[]> => {
       const snapshot = await child.query('session.snapshot', {
         includeChatSummaries: true,
         workspaceLocalId: target.workspaceLocalId,
         worktreeLocalId: target.worktreeLocalId,
       });
-      const rows: RemoteControlChatSummaryEntity[] =
-        snapshot.chatSummaries.flatMap((summary) =>
-          summary.scope === 'worktree' &&
-          summary.workspaceLocalId === target.workspaceLocalId &&
-          summary.worktreeLocalId === target.worktreeLocalId
-            ? [{ ...summary, scope: 'worktree' }]
-            : [],
-        );
-      update((current) => ({
-        ...current,
-        summaries: { ...current.summaries, [keyOf(target)]: rows },
-      }));
+      return snapshot.chatSummaries.flatMap((summary) =>
+        summary.scope === 'worktree' &&
+        summary.workspaceLocalId === target.workspaceLocalId &&
+        summary.worktreeLocalId === target.worktreeLocalId
+          ? [{ ...summary, scope: 'worktree' }]
+          : [],
+      );
+    };
+    // One read slot per worktree, present while its read runs. A refresh
+    // while one runs sets `again`, and one more read starts once it settles
+    // either way, so every refresh gets a read that began after it, reads
+    // land in request order, and a burst costs at most two reads. A failed
+    // read frees the slot without retrying. The slots live in this effect,
+    // which re-runs only with a new session or epoch; `cancelled` stops a
+    // previous run's reads from landing or queueing another.
+    const slots = new Map<string, { again: boolean }>();
+    const worktree = (target: WorktreeKey): void => {
+      const key = keyOf(target);
+      watched.set(key, target);
+      const running = slots.get(key);
+      if (running !== undefined) {
+        running.again = true;
+        return;
+      }
+      const slot = { again: false };
+      slots.set(key, slot);
+      void withReadTimeout(readRows(target), WORKTREE_READ_TIMEOUT_MS)
+        .then((rows) => {
+          update((current) => ({
+            ...current,
+            summaries: { ...current.summaries, [key]: rows },
+          }));
+        })
+        .catch(() => undefined)
+        .finally(() => {
+          if (slots.get(key) === slot) slots.delete(key);
+          if (slot.again && !cancelled) worktree(target);
+        });
     };
     const history = async (
       target: Readonly<Record<string, string | undefined>>,
@@ -197,9 +248,12 @@ export function useDirectChatProjection(input: {
       }));
     };
     const refreshWatched = (): void => {
-      for (const target of watched.values())
-        void worktree(target).catch(() => undefined);
+      for (const target of watched.values()) worktree(target);
     };
+    // A stream refreshes only the worktrees that streamed in the window. A
+    // change it causes elsewhere (a chat registered, a turn ending, a chat
+    // moved) arrives as a stale push, which refreshes every watched worktree.
+    const streamed = new Set<string>();
     let timer: ReturnType<typeof setTimeout> | null = null;
     const stopStale = child.subscribe('session.snapshot-stale', refreshWatched);
     const stopStreaming = child.subscribe('chat.message', (event) => {
@@ -212,9 +266,15 @@ export function useDirectChatProjection(input: {
               worktreeLocalId: event.worktreeLocalId,
             });
       if (key === null || !watched.has(key)) return;
+      streamed.add(key);
       timer ??= setTimeout(() => {
         timer = null;
-        refreshWatched();
+        const keys = [...streamed];
+        streamed.clear();
+        for (const streamedKey of keys) {
+          const target = watched.get(streamedKey);
+          if (target !== undefined) worktree(target);
+        }
       }, STREAM_REFRESH_MS);
     });
     readerRef.current = { worktree, history };
@@ -224,6 +284,8 @@ export function useDirectChatProjection(input: {
       stopStale();
       stopStreaming();
       if (timer !== null) clearTimeout(timer);
+      streamed.clear();
+      slots.clear();
     };
   }, [served, child, epoch]);
 
@@ -239,12 +301,10 @@ export function useDirectChatProjection(input: {
         target.workspaceLocalId !== undefined &&
         target.worktreeLocalId !== undefined
       ) {
-        void reader
-          .worktree({
-            workspaceLocalId: target.workspaceLocalId,
-            worktreeLocalId: target.worktreeLocalId,
-          })
-          .catch(() => undefined);
+        reader.worktree({
+          workspaceLocalId: target.workspaceLocalId,
+          worktreeLocalId: target.worktreeLocalId,
+        });
         return true;
       }
       if (scope === 'chat') {

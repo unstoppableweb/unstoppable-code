@@ -19,9 +19,11 @@ export const REPLAY_BLOCK_CLASS = 'ph-no-capture';
  * placeholder is conversation content. */
 export const REPLAY_MASK_CLASS = 'ph-mask';
 
-/** Autocapture opt-out. PostHog's click autocapture skips an element carrying
- * this class, and everything inside it, so its text (`$el_text`) and
- * attributes are never sent; session replay ignores the class. Put it on a
- * container whose buttons hold user-authored names, where `REPLAY_MASK_CLASS`
- * on the name hides it from recordings but not from the click it is in. */
+/** Sensitive element marker for click capture. The SDK may still capture the
+ * click and attributes on ancestors. */
 export const AUTOCAPTURE_IGNORE_CLASS = 'ph-sensitive';
+
+/** PostHog evaluates separate selectors for ordinary, dead, and rage clicks.
+ * Session replay is controlled separately by the markers above. */
+export const AUTOCAPTURE_EXCLUDE_CLASSES =
+  'ph-no-autocapture ph-no-deadclick ph-no-rageclick';

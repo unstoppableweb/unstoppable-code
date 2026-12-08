@@ -427,10 +427,23 @@ export const MOBILE_CONTROLLER_CHANNELS = [
  *   archive's steps (`bots:archive`, `bots:unarchive`,
  *   `bots:archive-progress`, CAN-8299), sent only to a host that announces
  *   `features.botsArchive`; the archive stops all of the Bot's activity first.
+ * - A chat's workflow run (CAN-9286): `activity:read-chat-workflow-run`,
+ *   read only and by the chat's own ids plus a `wf_*` run id, sent only to a
+ *   host that announces `features.chatWorkflowRuns`. The host finds the run in
+ *   that chat's own launch receipt; no path crosses the session.
+ * - Voice mode (CAN-8620): `voice-call:signal` and `voice-call:event`, the
+ *   phone's call protocol (version 2), sent only to a host that announces
+ *   `features.voiceCall`. The browser is the microphone and speaker; the
+ *   computer runs the conversation with its own voice agent and the chat's
+ *   grants, under the bridge's principal as for a phone. Audio travels on a
+ *   WebRTC peer connection, never over the session, with TURN credentials
+ *   the computer obtained for the call. A call belongs to the bridge that
+ *   started it and ends when that session does.
  * - Terminals: none. Remote Control on the web is terminal-free.
  */
 export const BROWSER_CONTROLLER_CHANNELS: readonly string[] = [
   'activity:file-diff',
+  'activity:read-chat-workflow-run',
   'antigravity-runtime:cancel',
   'antigravity-runtime:install',
   'antigravity-runtime:progress',
@@ -575,6 +588,8 @@ export const BROWSER_CONTROLLER_CHANNELS: readonly string[] = [
   'tracked-plans:get',
   'tracked-plans:update',
   'tracked-plans:updated',
+  'voice-call:event',
+  'voice-call:signal',
   'work-entries:create',
   'work-entries:delete',
   'work-entries:list',
@@ -678,6 +693,12 @@ export const HOSTED_CONTROLLER_CHANNELS: readonly string[] = [
   'work-entries:create',
   'work-entries:delete',
   'work-entries:update',
+  'workflow-webhooks:catalog',
+  'workflow-webhooks:disable',
+  'workflow-webhooks:health',
+  'workflow-webhooks:publish',
+  'workflow-webhooks:start',
+  'workflow-webhooks:status',
   'workspace:archive-worktree',
   'workspace:create-worktree',
   'worktree:activity-entities',

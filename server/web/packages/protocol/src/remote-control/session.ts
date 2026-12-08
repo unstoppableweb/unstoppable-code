@@ -51,6 +51,15 @@ export const REMOTE_METHODS = {
   accountProxySignInOpen: 'account-proxy.sign-in.open',
   /** Controller → host: the redirect caught for that sign-in. */
   accountProxySignInCallback: 'account-proxy.sign-in.callback',
+  /**
+   * Host → controller, desktop sessions whose hello carried
+   * `features.mcpSignIn`: open an MCP server's sign-in page in the
+   * controller's browser and catch its redirect on the controller's loopback
+   * port (CAN-7788). The host keeps the PKCE verifier and the tokens.
+   */
+  mcpSignInOpen: 'mcp.oauth.sign-in.open',
+  /** Controller → host: the redirect caught for that MCP sign-in. */
+  mcpSignInCallback: 'mcp.oauth.sign-in.callback',
   /** Controller → host, pairing sessions only: ask to be allowed in. */
   pairRequest: 'pair.request',
   /**
@@ -97,6 +106,8 @@ export const REMOTE_METHODS = {
 export const REMOTE_EVENTS = {
   /** Host → controller: stop listening for an account proxy sign-in. */
   accountProxySignInEnded: 'account-proxy.sign-in.ended',
+  /** Host → controller: stop catching the redirect for that MCP sign-in. */
+  mcpSignInEnded: 'mcp.oauth.sign-in.ended',
   /** Controller → host: fire-and-forget IPC send. */
   ipcSend: 'ipc.send',
   /** Host → controller: a push the host's main sent toward its renderers. */
@@ -416,6 +427,16 @@ export type RemoteSessionEndReason = z.infer<
 export const RemoteSurfaceSchema = z.enum(REMOTE_SURFACES);
 
 /**
+ * When the controller stops waiting for a call, as an absolute time on the
+ * host's session clock (CAN-4182). Required on every call or stream beyond
+ * `REMOTE_CORE_OPERATIONS`, which run with no forwarded deadline.
+ */
+export const CoreCallExpirySchema = z.object({
+  at: z.number().finite().nonnegative(),
+  generation: z.number().int().positive(),
+});
+
+/**
  * A tunneled call or send, and a push. `surface` names the controller's
  * window: a call's sender, a push's only recipient. A call without one comes
  * from the main window; a push without one goes to every window.
@@ -440,6 +461,12 @@ export type PluginInstallRefreshNotice = z.infer<
 export const InvokeRequestParamsSchema = InvokeParamsSchema.extend({
   installRefreshToken:
     PluginInstallRefreshTokenSchema.optional().catch(undefined),
+  /**
+   * A paired window's call deadline on the host's session clock, as on a
+   * core call (CAN-9276). Hosts that predate it strip it and run the call
+   * as before.
+   */
+  expiry: CoreCallExpirySchema.optional().catch(undefined),
 });
 
 export const AppAdvisorWindowParamsSchema = z.object({
@@ -582,6 +609,11 @@ export const HelloResultSchema = z.object({
       pairRevoke: z.boolean().optional(),
       archiveScheduleImpact: z.boolean().optional(),
       /**
+       * The host serves a browser `activity:read-chat-workflow-run`, a chat's
+       * workflow run by its ids (CAN-9286). Absent means unsupported.
+       */
+      chatWorkflowRuns: z.boolean().optional(),
+      /**
        * The host serves `secret-request.settle` to this controller. Absent
        * means unsupported.
        */
@@ -608,15 +640,23 @@ export const HelloResultSchema = z.object({
        */
       botsArchive: z.boolean().optional(),
       /**
+       * The host queues an imported plan's instruction for the chat named by
+       * `tracked-plans:import`'s `originChatId`, and serves its
+       * `alreadyTrackedPlanId` (CAN-9225). Absent means the controller sends
+       * neither.
+       */
+      planImportInstruction: z.boolean().optional(),
+      /**
        * The host carries web preview tunnel streams for this controller.
        * Absent means unsupported.
        */
       webPreview: WebPreviewHostFeatureSchema.optional(),
       /**
-       * The host serves conversational voice calls to this mobile controller
-       * (`voice-call:signal`, `voice-call:event`). Sent to mobile controllers
-       * only, and only while the host has calls turned on. Absent means
-       * unsupported.
+       * The host serves conversational voice calls to this controller
+       * (`voice-call:signal`, `voice-call:event`): a phone's calls (CAN-8470)
+       * and web Remote Control's voice mode (CAN-8620). Sent to mobile and
+       * browser controllers only, and only while the host has calls turned
+       * on. Absent means unsupported.
        */
       voiceCall: z.boolean().optional(),
       /**
@@ -630,6 +670,13 @@ export const HelloResultSchema = z.object({
           capabilities: z.array(z.string().min(1).max(64)).max(256),
         })
         .optional(),
+      /**
+       * A desktop controller may start an MCP server's sign-in here
+       * (CAN-7788): the host opens the page in the controller's browser
+       * with `mcp.oauth.sign-in.open`. Absent means the host refuses the
+       * start, and the controller asks for the host to be updated.
+       */
+      mcpSignIn: z.boolean().optional(),
     })
     .optional(),
   /** The transport features the host accepted from the hello's offer. */
@@ -642,16 +689,6 @@ export type HelloResult = z.infer<typeof HelloResultSchema>;
 const CoreOperationRefSchema = z.object({
   operation: z.string().min(1).max(256),
   version: z.number().int().positive(),
-});
-
-/**
- * When the controller stops waiting for a call, as an absolute time on the
- * host's session clock (CAN-4182). Required on every call or stream beyond
- * `REMOTE_CORE_OPERATIONS`, which run with no forwarded deadline.
- */
-export const CoreCallExpirySchema = z.object({
-  at: z.number().finite().nonnegative(),
-  generation: z.number().int().positive(),
 });
 
 export const CoreCallParamsSchema = CoreOperationRefSchema.extend({
@@ -735,6 +772,46 @@ export type AccountProxySignInCallbackParams = z.infer<
 
 export const AccountProxySignInEndedParamsSchema = z.object({
   state: AccountProxySignInStateSchema,
+});
+
+/** An MCP sign-in's OAuth `state`: 16 random bytes, base64url. */
+/** A sign-in's state, or the id of the start that asked for it. */
+export const McpSignInStateSchema = z.string().regex(/^[A-Za-z0-9_-]{22}$/);
+
+export const McpSignInOpenParamsSchema = z.object({
+  serverId: z.string().min(1).max(256),
+  authorizeUrl: z.string().min(1).max(8192),
+  redirectUri: z.string().min(1).max(512),
+  state: McpSignInStateSchema,
+  /** The controller's id for the start this page answers. */
+  startId: McpSignInStateSchema,
+});
+export type McpSignInOpenParams = z.infer<typeof McpSignInOpenParamsSchema>;
+
+export const McpSignInCallbackParamsSchema = z
+  .object({
+    state: McpSignInStateSchema,
+    code: z.string().min(1).max(4096).nullable(),
+    error: z.string().min(1).max(256).nullable(),
+    errorDescription: z.string().min(1).max(1024).nullable(),
+    iss: z.string().min(1).max(2048).nullable(),
+  })
+  .refine((value) => value.code !== null || value.error !== null);
+export type McpSignInCallbackParams = z.infer<
+  typeof McpSignInCallbackParamsSchema
+>;
+
+/** The host's answer, shown on the controller's callback page. */
+export const McpSignInCallbackResultSchema = z.object({
+  success: z.boolean(),
+  message: z.string().max(1024),
+});
+export type McpSignInCallbackResult = z.infer<
+  typeof McpSignInCallbackResultSchema
+>;
+
+export const McpSignInEndedParamsSchema = z.object({
+  state: McpSignInStateSchema,
 });
 
 export const PairRequestParamsSchema = z.object({

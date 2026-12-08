@@ -18,6 +18,13 @@ interface PlanCardPreviewProps {
   readonly titleId?: string;
   /** A host's own Markdown policy for this plan, such as a paired one's. */
   readonly titleOptions?: MarkdownOptions;
+  /**
+   * Show the title as its text, not Markdown, so nothing in it reaches an
+   * attribute session replay keeps (a paired computer's plan, CAN-7777).
+   */
+  readonly titleAsText?: boolean;
+  /** Show the excerpt as its text, for the same reason as the title. */
+  readonly bodyAsText?: boolean;
   readonly bodyOptions?: MarkdownOptions;
   readonly bodyTestId?: string;
   readonly className?: string;
@@ -33,27 +40,37 @@ export function PlanCardPreview({
   content,
   titleId,
   titleOptions = INLINE_PLAN_MARKDOWN_OPTIONS,
+  titleAsText = false,
+  bodyAsText = false,
   bodyOptions = PLAN_MARKDOWN_OPTIONS,
   bodyTestId,
   className,
 }: PlanCardPreviewProps): JSX.Element {
-  const body = stripPlanTitleLine(content);
+  const body = stripPlanTitleLine(content, { keepIndent: bodyAsText });
   return (
     <Stack gap="tight" className={className}>
       <div
         className={`${REPLAY_MASK_CLASS} truncate text-s font-semibold fg-primary`}
         id={titleId}
       >
-        <Markdown options={titleOptions}>{title}</Markdown>
+        {titleAsText ? (
+          title
+        ) : (
+          <Markdown options={titleOptions}>{title}</Markdown>
+        )}
       </div>
       {body && (
         <div
-          className={`${REPLAY_BLOCK_CLASS} prose prose-sm [--tw-prose-body:var(--fg-primary)] dark:prose-invert line-clamp-3 max-w-none text-xs leading-5 fg-secondary prose-p:my-0 prose-pre:my-0 prose-code:fg-success prose-code:before:content-none prose-code:after:content-none prose-headings:text-xs prose-headings:fg-primary/80 prose-strong:fg-primary/80 prose-li:my-0`}
+          className={`${REPLAY_BLOCK_CLASS} ${bodyAsText ? 'whitespace-pre-wrap ' : ''}prose prose-sm [--tw-prose-body:var(--fg-primary)] dark:prose-invert line-clamp-3 max-w-none text-xs leading-5 fg-secondary prose-p:my-0 prose-pre:my-0 prose-code:fg-success prose-code:before:content-none prose-code:after:content-none prose-headings:text-xs prose-headings:fg-primary/80 prose-strong:fg-primary/80 prose-li:my-0`}
           // Datadog replays web Remote Control and ignores the class above.
           data-dd-privacy="hidden"
           data-testid={bodyTestId}
         >
-          <Markdown options={bodyOptions}>{body}</Markdown>
+          {bodyAsText ? (
+            body
+          ) : (
+            <Markdown options={bodyOptions}>{body}</Markdown>
+          )}
         </div>
       )}
     </Stack>

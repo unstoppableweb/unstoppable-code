@@ -5,7 +5,6 @@ import {
   randomUUID,
   timingSafeEqual,
 } from 'node:crypto';
-import { once } from 'node:events';
 import type { Duplex } from 'node:stream';
 import {
   CANOPY_JSON_RPC_PROTOCOL_ERROR_CODES,
@@ -451,6 +450,9 @@ class FramedChannel implements CanopyByteChannel {
     const reason = error ?? CONNECTION_CLOSED;
     this.terminalPayload = reason;
     this.connection.forgetChannel(this.channelId);
+    // Directly, not through the abort event, which a consumer's own listener
+    // on this public signal can stop from reaching the waiter.
+    this.connection.rejectDrainWaiters(this.signal, reason);
     this.chunks.end(reason);
     for (const waiter of this.creditWaiters.splice(0))
       waiter.reject(new CanopyTransportError(reason));
@@ -531,6 +533,12 @@ class FramedConnection implements CanopyFramedConnection {
   private authenticated = false;
   private awaitingAuthOutcome = false;
   private repliesAwaitingDrain = 0;
+  /**
+   * Writes waiting for the duplex to drain. They share the connection's own
+   * `drain` and `close` handling, so concurrent writes under backpressure add
+   * no listener to the duplex each (CAN-8954).
+   */
+  private readonly drainWaiters = new Map<Waiter<void>, AbortSignal>();
   private peerMessageBytes: number;
   private closeReason: CanopyErrorPayload = CONNECTION_CLOSED;
   connectionId = '';
@@ -548,6 +556,9 @@ class FramedConnection implements CanopyFramedConnection {
     duplex.on('data', (chunk: Buffer) => this.onData(chunk));
     duplex.on('drain', () => {
       this.repliesAwaitingDrain = 0;
+      const waiters = Array.from(this.drainWaiters.keys());
+      this.drainWaiters.clear();
+      for (const waiter of waiters) waiter.resolve();
     });
     duplex.on('end', () => this.finish(CONNECTION_CLOSED));
     duplex.on('close', () => this.finish(CONNECTION_CLOSED));
@@ -745,9 +756,36 @@ class FramedConnection implements CanopyFramedConnection {
     if (signal.aborted) throw new CanopyTransportError(failureReason());
     if (this.duplex.write(frame)) return;
     try {
-      await once(this.duplex, 'drain', { signal });
+      await this.waitForDrain(signal);
     } catch {
       throw new CanopyTransportError(failureReason());
+    }
+  }
+
+  /**
+   * Resolves on the duplex's next `drain`. Waiters share the connection's
+   * own `drain` listener and are resolved together; the connection's end
+   * rejects them all, and a channel's end rejects its own
+   * ({@link rejectDrainWaiters}). So writes waiting under backpressure add
+   * no listener to the duplex, or to any signal, each.
+   */
+  private waitForDrain(signal: AbortSignal): Promise<void> {
+    return new Promise<void>((resolve, reject) => {
+      if (this.signal.aborted || signal.aborted) {
+        reject(new CanopyTransportError(this.closeReason));
+        return;
+      }
+      const waiter: Waiter<void> = { resolve, reject };
+      this.drainWaiters.set(waiter, signal);
+    });
+  }
+
+  /** Rejects the writes waiting for a drain on behalf of `signal`'s owner. */
+  rejectDrainWaiters(signal: AbortSignal, reason: CanopyErrorPayload): void {
+    for (const [waiter, owner] of Array.from(this.drainWaiters)) {
+      if (owner !== signal) continue;
+      this.drainWaiters.delete(waiter);
+      waiter.reject(new CanopyTransportError(reason));
     }
   }
 
@@ -1015,6 +1053,10 @@ class FramedConnection implements CanopyFramedConnection {
     if (this.signal.aborted) return;
     this.closeReason = reason;
     this.controller.abort(new CanopyTransportError(reason));
+    const waiters = Array.from(this.drainWaiters.keys());
+    this.drainWaiters.clear();
+    for (const waiter of waiters)
+      waiter.reject(new CanopyTransportError(reason));
     this.messages.end(reason);
     this.handshakeFrames.end(reason);
     this.pendingOpens.forEach((pending) =>

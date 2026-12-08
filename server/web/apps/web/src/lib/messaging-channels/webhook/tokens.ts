@@ -180,8 +180,9 @@ export async function loadWebhookTokenByBearer(
   bearer: string,
 ): Promise<WebhookTokenForEvaluation | null> {
   if (!isWebhookTokenShape(bearer)) return null;
+  // A workflow token is never a message token: it reads as unknown here.
   return prisma.channelWebhookToken.findUnique({
-    where: { tokenHash: hashWebhookToken(bearer) },
+    where: { tokenHash: hashWebhookToken(bearer), purpose: 'message' },
     select: WEBHOOK_TOKEN_EVALUATION_SELECT,
   });
 }
@@ -195,7 +196,7 @@ export async function loadWebhookTokenByRealm(
 ): Promise<WebhookTokenForEvaluation | null> {
   if (!UUID_PATTERN.test(realm)) return null;
   return prisma.channelWebhookToken.findUnique({
-    where: { externalId: realm },
+    where: { externalId: realm, purpose: 'message' },
     select: WEBHOOK_TOKEN_EVALUATION_SELECT,
   });
 }
@@ -275,6 +276,15 @@ function callbackKeyAad(tokenExternalId: string): string {
   );
 }
 
+/** A new token's callback signing key, sealed to its external id. */
+export function sealWebhookCallbackKey(
+  tokenExternalId: string,
+  keyHex: string,
+): { readonly enc: string; readonly keyVersion: string } {
+  const sealed = encryptSecret(keyHex, callbackKeyAad(tokenExternalId));
+  return { enc: sealed.envelope, keyVersion: sealed.keyVersion };
+}
+
 /** A token's callback signing key, decrypted in memory, hex. */
 export function readWebhookCallbackKey(token: {
   readonly externalId: string;
@@ -292,7 +302,8 @@ export function readWebhookCallbackKey(token: {
 // Settings
 // ---------------------------------------------------------------------------
 
-async function pairedComputers(
+/** The account's computers paired for agents, with their presence. */
+export async function pairedWebhookComputers(
   userId: number,
 ): Promise<readonly WebhookTokenComputer[]> {
   const admissionUser = await loadHostedAdmissionUser(userId);
@@ -356,9 +367,10 @@ export async function readAccountWebhookTokens(
   userId: number,
 ): Promise<AccountWebhookTokens> {
   const [computers, rows] = await Promise.all([
-    pairedComputers(userId),
+    pairedWebhookComputers(userId),
     prisma.channelWebhookToken.findMany({
-      where: { userId, revokedAt: null },
+      // Workflow tokens are listed under their binding, not here.
+      where: { userId, revokedAt: null, purpose: 'message' },
       orderBy: { createdAt: 'desc' },
       select: TOKEN_LIST_SELECT,
     }),
@@ -401,7 +413,7 @@ export async function createAccountWebhookToken(
     // One create at a time per account, so two can't pass the cap together.
     await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${`channel-webhook-tokens:${userId}`}, 0))`;
     const active = await tx.channelWebhookToken.count({
-      where: { userId, revokedAt: null },
+      where: { userId, revokedAt: null, purpose: 'message' },
     });
     if (active >= WEBHOOK_TOKENS_PER_ACCOUNT_MAX) return null;
     return tx.channelWebhookToken.create({
@@ -418,13 +430,14 @@ export async function createAccountWebhookToken(
     });
   });
   if (created === null) return { ok: false, reason: 'too_many_tokens' };
-  const computers = await pairedComputers(userId).catch(() => []);
+  const computers = await pairedWebhookComputers(userId).catch(() => []);
   return { ok: true, token: tokenView(created, computers), secret };
 }
 
 /**
  * `account.webhook.tokens.revoke`: stops the caller's own active token at
- * once. Answers false when there is no such active token.
+ * once. Answers false when there is no such active token. Deliberately not
+ * filtered by `purpose`: this is also how a workflow token is revoked.
  */
 export async function revokeAccountWebhookToken(
   userId: number,

@@ -41,13 +41,13 @@
 // ---------------------------------------------------------------------------
 
 import 'server-only';
-import type { Prisma } from '../../../../generated/client';
 import { isSlackMentionsEnabledFor } from '@/lib/feature-flags/slack-mentions';
 import {
   evaluateChannelLink,
   resolveLinkTarget,
   type ChannelLinkEvaluation,
   type ChannelLinkEvaluationDeps,
+  type ChannelLinkEvaluationInput,
   type ChannelLinkRefusalReason,
 } from '@/lib/messaging-channels/core/link-evaluation';
 import {
@@ -56,7 +56,6 @@ import {
 } from '@/lib/slack/bot-installs';
 import { readSlackLinkConfig } from '@/lib/slack/config';
 import { loadActiveChannelSlackLink } from '../channel-tables/links';
-import type { SlackTableMode } from '../channel-tables/mode';
 import { SLACK_UNNAMED_COMPUTER } from './computer-name';
 import { SLACK_FIRST_PARTY_CLIENT_ID } from './first-party-client';
 
@@ -110,76 +109,22 @@ export type SlackMentionTarget =
       readonly connectionExternalId: string;
     };
 
-/** Everything `evaluateSlackLink` reads, loaded with the link in one query. */
-export const SLACK_LINK_EVALUATION_SELECT = {
-  id: true,
-  externalId: true,
-  userId: true,
-  slackInstallTeamId: true,
-  slackUserTeamId: true,
-  slackUserId: true,
-  slackEnterpriseId: true,
-  slackAppId: true,
-  slackTeamName: true,
-  linkedAt: true,
-  user: {
-    select: {
-      id: true,
-      externalId: true,
-      email: true,
-      name: true,
-      role: true,
-      status: true,
-      isAnonymous: true,
-      isServiceAccount: true,
-      // personal-org-memberships: authorization -- the Slack gate targets flags with the same membership projection API authentication uses.
-      organizationUsers: {
-        orderBy: { organizationId: 'asc' },
-        include: {
-          organization: {
-            select: { externalId: true, personalOwnerUserId: true },
-          },
-        },
-      },
-      organizationTeamUsers: {
-        include: {
-          organizationTeam: {
-            select: { id: true, organizationId: true, externalId: true },
-          },
-        },
-      },
-    },
-  },
-  agentConnection: {
-    select: {
-      id: true,
-      externalId: true,
-      userId: true,
-      server: true,
-      status: true,
-      expiresAt: true,
-      policy: true,
-      oauthClient: {
-        select: { clientId: true, kind: true, isEnabled: true },
-      },
-    },
-  },
-  agentRemoteIdentity: {
-    select: {
-      externalId: true,
-      userId: true,
-      relayDeviceId: true,
-      hostedPairedAt: true,
-      hostedRemovalRequestedAt: true,
-      hostedDeviceName: true,
-      hostedHostPublicKey: true,
-    },
-  },
-} satisfies Prisma.SlackAccountLinkSelect;
-
-export type SlackLinkForEvaluation = Prisma.SlackAccountLinkGetPayload<{
-  select: typeof SLACK_LINK_EVALUATION_SELECT;
-}>;
+/**
+ * A Slack link as the resolver, Settings and the thread-context route read
+ * it: the `channel_account_links` row's Slack keys
+ * (`channel-tables/links.ts`) and the relations `evaluateSlackLink` reads.
+ */
+export type SlackLinkForEvaluation = ChannelLinkEvaluationInput & {
+  readonly id: number;
+  readonly externalId: string;
+  readonly slackInstallTeamId: string;
+  readonly slackAppId: string;
+  readonly slackUserTeamId: string;
+  readonly slackUserId: string;
+  readonly slackEnterpriseId: string | null;
+  readonly slackTeamName: string;
+  readonly linkedAt: Date;
+};
 
 export type SlackLinkEvaluation = ChannelLinkEvaluation;
 
@@ -237,23 +182,6 @@ export interface SlackMentionResolverDeps extends SlackLinkEvaluationDeps {
   ) => Promise<readonly { readonly deviceId: string; readonly name: string }[]>;
 }
 
-async function loadActiveLinkFromPrisma(key: {
-  readonly appId: string;
-  readonly userTeamId: string;
-  readonly slackUserId: string;
-}): Promise<SlackLinkForEvaluation | null> {
-  const { prisma } = await import('@/lib/prisma');
-  return prisma.slackAccountLink.findFirst({
-    where: {
-      slackAppId: key.appId,
-      slackUserTeamId: key.userTeamId,
-      slackUserId: key.slackUserId,
-      unlinkedAt: null,
-    },
-    select: SLACK_LINK_EVALUATION_SELECT,
-  });
-}
-
 async function readPresenceFromRelay(
   userId: number,
   timeoutMs: number,
@@ -267,28 +195,13 @@ async function readPresenceFromRelay(
   }
 }
 
-const PRISMA_RESOLVER_DEPS: SlackMentionResolverDeps = {
+const RESOLVER_DEPS: SlackMentionResolverDeps = {
   ...DEFAULT_EVALUATION_DEPS,
   readConfig: readSlackLinkConfig,
   isInstallEnabled: isSlackInstallEnabled,
-  loadActiveLink: loadActiveLinkFromPrisma,
+  loadActiveLink: loadActiveChannelSlackLink,
   readPresence: readPresenceFromRelay,
 };
-
-const CHANNEL_RESOLVER_DEPS: SlackMentionResolverDeps = {
-  ...PRISMA_RESOLVER_DEPS,
-  loadActiveLink: loadActiveChannelSlackLink,
-};
-
-/**
- * The resolver's reads for one job's table set (CAN-9008): the link it
- * answers with carries that set's link id, which the job then writes.
- */
-export function slackResolverDepsFor(
-  mode: SlackTableMode,
-): SlackMentionResolverDeps {
-  return mode === 'channel' ? CHANNEL_RESOLVER_DEPS : PRISMA_RESOLVER_DEPS;
-}
 
 function nonEmptySlackId(value: string | null): string | null {
   return value !== null && isSlackId(value) ? value : null;
@@ -325,7 +238,7 @@ export async function resolveSlackMentionTarget(
   } = {},
 ): Promise<SlackMentionTarget> {
   const now = options.now ?? new Date();
-  const deps = options.deps ?? PRISMA_RESOLVER_DEPS;
+  const deps = options.deps ?? RESOLVER_DEPS;
   const timeoutMs =
     options.presenceTimeoutMs ?? SLACK_MENTION_PRESENCE_TIMEOUT_MS;
 

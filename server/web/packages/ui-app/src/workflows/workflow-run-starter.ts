@@ -7,7 +7,13 @@ import type { WorkflowRunStarter } from './workflow-run-model';
  */
 export type WorkflowRunInitiator =
   | { readonly kind: 'user' | 'hook' | 'portal' | 'automation' }
-  | { readonly kind: 'app_advisor' | 'agent' };
+  | { readonly kind: 'app_advisor' | 'agent' }
+  | {
+      readonly kind: 'webhook';
+      readonly bindingId: string;
+      readonly runId: string;
+      readonly bindingName?: string;
+    };
 
 export interface WorkflowRunStarterSource {
   readonly initiator?: WorkflowRunInitiator | null;
@@ -26,8 +32,8 @@ export interface WorkflowRunStarterSource {
 /**
  * What the Runs feed says started a pipeline run (CAN-3981). A hook or a
  * plan, task or workflow trigger names itself; otherwise the recorded
- * initiator does, so a run App Advisor, Remote Control, an agent or an
- * automation started no longer reads as Manual. A run that recorded no
+ * initiator does, so a run App Advisor, Remote Control, an agent, an
+ * automation or a workflow webhook started no longer reads as Manual. A run that recorded no
  * initiator was started by hand.
  */
 export function workflowRunStarterOf({
@@ -54,6 +60,8 @@ export function workflowRunStarterOf({
       return 'app-advisor';
     case 'agent':
       return 'chat';
+    case 'webhook':
+      return 'webhook';
     case 'automation':
       return automationsAreScheduled ? 'schedule' : 'automation';
     default:

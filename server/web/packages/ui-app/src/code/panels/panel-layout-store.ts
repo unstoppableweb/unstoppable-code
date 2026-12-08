@@ -335,9 +335,13 @@ export interface PanelLayoutState {
   ): void;
   /**
    * Closes a group and its tabs. Returns false when the mutation is rejected.
-   * Other chats' hidden tabs move to a remaining group with their owners kept.
-   * Tabs the host's {@link PanelTabCloseGuard} protects stay open: the other
-   * tabs close, the group remains, and the call returns false.
+   * Other chats' hidden tabs move to a remaining group with their owners kept;
+   * when only chat groups remain, the group keeps them instead and folds,
+   * and the call returns true with the group still present, so true means
+   * this chat's tabs closed, not that the group is gone. A group holding a
+   * chat tab hides nothing, so it is always removed. Tabs the host's
+   * {@link PanelTabCloseGuard} protects stay open: the other tabs close, the
+   * group remains, and the call returns false.
    */
   closeGroup(worktreeKey: string, groupId: string): boolean;
   /**
@@ -2814,10 +2818,70 @@ export const usePanelLayoutStore = create<PanelLayoutState>((set, get) => {
       const remainingGroupIds = collectLeafOrder(work.grid).filter(
         (id) => id !== groupId,
       );
-      const receivingGroupId =
-        remainingGroupIds.find(
-          (id) => !work.groups[id].tabs.some((tab) => tab.kind === 'chat'),
-        ) ?? remainingGroupIds[0];
+      const contentGroupId = remainingGroupIds.find(
+        (id) => !work.groups[id].tabs.some((tab) => tab.kind === 'chat'),
+      );
+      if (
+        group &&
+        hiddenTabs.length > 0 &&
+        remainingGroupIds.length > 0 &&
+        contentGroupId === undefined
+      ) {
+        // Only chat groups remain, where another chat's tabs would show as
+        // peers of every chat. Close this chat's tabs and keep the others
+        // here, folded; the group opens again for the chat they belong to.
+        if (layout.maximizedGroupId !== null) {
+          // A maximized grid refuses to fold, and its geometry can't tell
+          // whether the group could: leave it first. A group that then can't
+          // fold is removed, which leaves maximize too, as before.
+          get().maximizeGroup(worktreeKey, layout.maximizedGroupId, false);
+          if (get().layouts[worktreeKey]?.maximizedGroupId === null) {
+            return get().closeGroup(worktreeKey, groupId);
+          }
+        }
+        // `layout` and `group` are current from here: a successful exit
+        // returned above with a fresh close, and a refused one changed
+        // nothing, so `foldable` below is false and the group is removed.
+        const snapshot = buildLayoutCollapseSnapshot(
+          layout.grid,
+          layout.groups,
+        );
+        const foldable =
+          layout.maximizedGroupId === null &&
+          (group.collapsed !== undefined ||
+            (snapshot !== null &&
+              getCollapseAffordance(snapshot, groupId).state === 'enabled'));
+        if (foldable) {
+          // The chat-scoped side view hook folds the group as the tabs close,
+          // without taking the fold for the chat's own choice; fold it here
+          // when no hook did.
+          let detached = false;
+          for (const tab of group.tabs) {
+            if (isHidden(tab)) continue;
+            workDetachTab(
+              work,
+              groupId,
+              tab.panelId,
+              keepsEmptyGroups(worktreeKey),
+            );
+            detached = true;
+          }
+          if (detached) commitWork(worktreeKey, work);
+          if (
+            get().layouts[worktreeKey]?.groups[groupId]?.collapsed === undefined
+          ) {
+            // Foldable a moment ago, so a refusal here is unexpected. The
+            // tabs are already closed, so the close still succeeded: the
+            // hook's retry, or its fold on the next chat switch, folds it.
+            get().collapseGroup(worktreeKey, groupId);
+          }
+          return true;
+        }
+        // A group that can't fold (one that touches no window edge along its
+        // split, between chat groups) is removed below, as before, so Close
+        // group always closes; other chats' tabs then join a chat group.
+      }
+      const receivingGroupId = contentGroupId ?? remainingGroupIds[0];
       if (hiddenTabs.length > 0 && receivingGroupId !== undefined) {
         // Closing a group closes this chat's tabs, not another chat's work.
         // Prefer a content group so the retained tabs stay hidden; keep their

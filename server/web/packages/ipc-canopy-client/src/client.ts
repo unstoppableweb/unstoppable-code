@@ -147,6 +147,8 @@ import { readChatHistory } from './chat-history';
 import { isDefaultBotTarget } from './orchestrator';
 import { readChatVisual } from './chat-visual';
 import { createChannelTranscriptReadClient } from './transcript-reads';
+import { createChannelWorkflowRunClient } from './workflow-runs';
+import { createChannelVoiceCallClient } from './voice-calls';
 import { createChatEventSource, subscribeChatMessages } from './chat-messages';
 import { subscribeTransientRetry } from './chat-recovery';
 import { createWorktreeActivityHandlers } from './worktree-activity';
@@ -476,6 +478,10 @@ class PortableIpcCanopyClient implements CanopyClient {
   readonly bots?: BotsClient;
   /** The paired computer's archive schedule impact read, when announced. */
   readonly archiveScheduleImpact?: CanopyClient['archiveScheduleImpact'];
+  /** The computer's chat workflow run read, when announced (CAN-9286). */
+  readonly workflowRuns?: CanopyClient['workflowRuns'];
+  /** The computer's voice call signaling, when announced (CAN-8620). */
+  readonly voiceCalls?: CanopyClient['voiceCalls'];
   /**
    * This computer's capabilities, with `chatDeliveryEditTokens` while its
    * open session checks a delivery editor's session (CAN-8815).
@@ -570,6 +576,19 @@ class PortableIpcCanopyClient implements CanopyClient {
             ),
           ),
       };
+    if (ports.chatWorkflowRunsSupported !== undefined)
+      this.workflowRuns = createChannelWorkflowRunClient(
+        channels,
+        ports.chatWorkflowRunsSupported,
+      );
+    if (
+      ports.capabilities.voiceCalls === true &&
+      ports.voiceCallsSupported !== undefined
+    )
+      this.voiceCalls = createChannelVoiceCallClient(
+        channels,
+        ports.voiceCallsSupported,
+      );
     // Only under the capability (gap 1 of CAN-6718): a host without it has
     // no harness setup rows to drive.
     if (ports.capabilities.harnessSetup === true)
@@ -1587,7 +1606,11 @@ class PortableIpcCanopyClient implements CanopyClient {
                 modelConfig: {
                   thinkingLevel: args.settings.thinkingLevel,
                 },
-                pendingPlanExit: args.settings.pendingPlanExit ?? null,
+                // The store never holds the host's waiting plan, so sending
+                // its absence would clear that plan (CAN-8981).
+                ...(args.settings.pendingPlanExit
+                  ? { pendingPlanExit: args.settings.pendingPlanExit }
+                  : {}),
               },
             },
           },

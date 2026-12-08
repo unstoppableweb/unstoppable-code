@@ -15,6 +15,7 @@ import {
   DialogModal,
   ErrorBanner,
   FormField,
+  Notice,
   SettingsAddRow,
   SettingsListItemRow,
   SettingsRowsGroup,
@@ -31,6 +32,7 @@ import {
 } from '@canopy/protocol/settings/account-webhook-tokens';
 import {
   SettingsConfirmDialog,
+  useSettingsBrand,
   useSettingsHost,
   useSettingsPrivacy,
 } from '../host';
@@ -40,18 +42,29 @@ import {
   firstOnlineComputer,
   type MessagingComputerOption,
 } from '../messaging/MessagingAppDialogs';
-import { MessagingAppRow } from '../messaging/MessagingAppRow';
-import {
-  NO_MESSAGING_CHANNEL,
-  type MessagingChannelContribution,
-} from '../messaging/MessagingAppsSection';
 import {
   MESSAGING_THIS_COMPUTER_OPTION_LABEL,
   MESSAGING_TURN_ON_LABEL,
   messagingListenSaveFailedText,
   messagingNotListeningHereText,
 } from '../messaging/messaging-apps-copy';
+import {
+  WebhookAddButton,
+  WebhookItemRow,
+  WebhookItems,
+  WebhookTypeRow,
+} from './webhook-rows';
+import {
+  MESSAGE_WEBHOOKS_TEXT,
+  MESSAGE_WEBHOOKS_TITLE,
+} from './workflow-webhook-copy';
 import { useMessagingThisComputer } from '../messaging/messaging-apps-host';
+import {
+  messagingThisComputerSetupFailedText,
+  resolveChannelComputer,
+  withThisComputerOption,
+} from '../messaging/this-computer-setup';
+import { useChannelSetupAttempts } from '../messaging/use-channel-setup-attempts';
 import {
   useWebhookTokens,
   type WebhookTokensController,
@@ -67,30 +80,28 @@ import {
   WEBHOOK_EXAMPLE_LABEL,
   WEBHOOK_MANAGE_TEXT,
   WEBHOOK_MANAGE_TITLE,
-  WEBHOOK_MANAGE_TOKENS_LABEL,
   WEBHOOK_NAME_LABEL,
-  WEBHOOK_NOT_CONNECTED_TEXT,
   WEBHOOK_NO_COMPUTER_TEXT,
   WEBHOOK_REVOKE_LABEL,
   WEBHOOK_REVOKE_TEXT,
-  WEBHOOK_TITLE,
+  WEBHOOK_TURN_ON_TEXT,
   webhookCreateRefusalText,
   webhookCurlExample,
   webhookLastUsedText,
   webhookRevokeTitle,
-  webhookTokensStateText,
 } from './webhook-copy';
 
 // ---------------------------------------------------------------------------
-// The Webhook row in Settings → Connections → Messaging apps (CAN-9006),
-// shared by desktop and web (mockups A1, A2, C1–C3, D4 and E3):
-// - Available: "Webhook", what it's for, and Create token.
-// - Connected (one or more active tokens): "Webhook", the token count and
-//   the latest use, and Manage tokens.
-// Manage tokens, Create, the token shown once and Revoke are dialogs. A
+// Message webhooks in Settings → Connections → Webhooks (CAN-9006, moved out
+// of Messaging apps by personal webhook workflows), shared by desktop and
+// web. Manage tokens, Create, the token shown once and Revoke are dialogs. A
 // created token's value lives only in the shown-once dialog's state and is
 // dropped when it closes. Where the webhook isn't offered (its flag is off)
-// it has no row.
+// it has no rows.
+// On a desktop, this computer is always a choice in Create, set up for
+// agents or not: choosing it runs the setup every channel shares (listening
+// for the webhook, Allow incoming, and a prompt-free pairing for agents) and
+// waits for it before the token is made, as Connect Slack does.
 // ---------------------------------------------------------------------------
 
 type Dialog =
@@ -104,26 +115,25 @@ type Dialog =
     }
   | { readonly kind: 'revoke'; readonly token: WebhookToken };
 
-function latestUse(tokens: readonly WebhookToken[]): string | null {
-  let latest: string | null = null;
-  for (const token of tokens) {
-    if (token.lastUsedAt === null) continue;
-    if (latest === null || token.lastUsedAt > latest) latest = token.lastUsedAt;
-  }
-  return latest;
+function isHereComputer(
+  computer: WebhookTokenComputer,
+  thisDeviceId: string | null,
+): boolean {
+  return (
+    thisDeviceId !== null &&
+    computer.deviceId !== undefined &&
+    computer.deviceId === thisDeviceId
+  );
 }
 
-function computerOptions(
+function listedComputerOptions(
   computers: readonly WebhookTokenComputer[],
   thisDeviceId: string | null,
 ): readonly MessagingComputerOption[] {
   return [...computers]
     .sort((a, b) => Number(b.online) - Number(a.online))
     .map((computer) => {
-      const here =
-        thisDeviceId !== null &&
-        computer.deviceId !== undefined &&
-        computer.deviceId === thisDeviceId;
+      const here = isHereComputer(computer, thisDeviceId);
       const name = here
         ? `${MESSAGING_THIS_COMPUTER_OPTION_LABEL} (${computer.name})`
         : computer.name;
@@ -244,33 +254,88 @@ function CreateTokenDialog({
 }: {
   readonly controller: WebhookTokensController;
   readonly computers: readonly WebhookTokenComputer[];
-  readonly onCreated: (name: string, secret: string, remoteId: string) => void;
+  /** `setUp`: this computer was set up for the webhook just now. */
+  readonly onCreated: (
+    name: string,
+    secret: string,
+    remoteId: string,
+    setUp: boolean,
+  ) => void;
   readonly onCancel: () => void;
 }): JSX.Element {
   const formId = useId();
   const nameId = useId();
+  const brand = useSettingsBrand();
   const thisComputer = useMessagingThisComputer();
-  const options = computerOptions(computers, thisComputer.deviceId);
+  // On a desktop, this computer first, even before it is set up for agents.
+  const options = withThisComputerOption(
+    listedComputerOptions(computers, thisComputer.deviceId),
+    thisComputer,
+    computers.some((computer) =>
+      isHereComputer(computer, thisComputer.deviceId),
+    ),
+  );
   const [name, setName] = useState('');
   const [remoteId, setRemoteId] = useState(() =>
     defaultComputer(options, computers, thisComputer.deviceId),
   );
   const [refusal, setRefusal] = useState<string | null>(null);
+  const [preparing, setPreparing] = useState(false);
+  const attempts = useChannelSetupAttempts();
+  const cancel = (): void => {
+    attempts.cancel();
+    onCancel();
+  };
+  const busy = preparing || controller.creating;
   const canCreate = name.trim() !== '' && remoteId !== null;
+  /**
+   * This computer is set up for agents first, and the token made only once
+   * it is ready; any other computer is used as it is.
+   */
+  const createFor = async (tokenName: string, value: string): Promise<void> => {
+    const wanted = attempts.begin();
+    setRefusal(null);
+    setPreparing(true);
+    const target = await resolveChannelComputer(
+      'webhook',
+      value,
+      computers.some(
+        (computer) =>
+          computer.remoteId === value &&
+          isHereComputer(computer, thisComputer.deviceId),
+      ),
+      thisComputer,
+    ).finally(() => setPreparing(false));
+    // Closed while this computer was being set up: make no token.
+    if (!wanted()) return;
+    if (!target.ok) {
+      setRefusal(
+        messagingThisComputerSetupFailedText(
+          target.reason,
+          'webhook',
+          brand.displayName,
+        ),
+      );
+      return;
+    }
+    const result = await controller.create({
+      name: tokenName,
+      remoteId: target.remoteId,
+    });
+    if (result === null) return;
+    if (result.ok)
+      onCreated(
+        result.token.name,
+        result.secret,
+        result.token.computer.remoteId,
+        target.setUp,
+      );
+    else setRefusal(webhookCreateRefusalText(result.reason));
+  };
   const submit = (event: FormEvent<HTMLFormElement>): void => {
     event.preventDefault();
-    if (!canCreate || controller.creating) return;
-    setRefusal(null);
-    void controller.create({ name: name.trim(), remoteId }).then((result) => {
-      if (result === null) return;
-      if (result.ok)
-        onCreated(
-          result.token.name,
-          result.secret,
-          result.token.computer.remoteId,
-        );
-      else setRefusal(webhookCreateRefusalText(result.reason));
-    });
+    if (!canCreate || busy) return;
+    void createFor(name.trim(), remoteId);
   };
   const error = refusal ?? controller.actionError?.copy ?? null;
   return (
@@ -278,13 +343,13 @@ function CreateTokenDialog({
       title={WEBHOOK_CREATE_TITLE}
       subtitle={WEBHOOK_CREATE_TEXT}
       maxWidth="sm"
-      onClose={onCancel}
+      onClose={cancel}
       dataTestId="webhook-create-dialog"
       footer={
         <>
           <Button
             size="compact"
-            onClick={onCancel}
+            onClick={cancel}
             data-testid="webhook-create-cancel"
           >
             Cancel
@@ -295,7 +360,7 @@ function CreateTokenDialog({
             size="compact"
             variant="primary"
             disabled={!canCreate}
-            loading={controller.creating}
+            loading={busy}
             loadingLabel="Creating…"
             loadingSpinnerOnly
             data-testid="webhook-create-submit"
@@ -439,37 +504,60 @@ function TokenCreatedDialog({
   );
 }
 
-export interface WebhookMessagingAppProps {
-  /** The signed-in session user; a change drops pending work and reloads. */
-  readonly userId: string;
-  /** Whether the page offers the webhook (its flag is on for this person). */
+/** What the message webhook contributes to the Webhooks section. */
+export interface MessageWebhooksPart {
+  /** False where the message webhook isn't offered (its flag is off). */
   readonly offered: boolean;
-  readonly children: (webhook: MessagingChannelContribution) => ReactNode;
+  readonly loading: boolean;
+  /** The parent row and its token rows. */
+  readonly rows: ReactNode;
+  readonly overlays: ReactNode;
 }
 
-/** The webhook's contribution to the Messaging apps section. */
-export function WebhookMessagingApp({
+export interface MessageWebhooksProps {
+  /** The signed-in session user; a change drops pending work and reloads. */
+  readonly userId: string;
+  /** Whether the page offers the message webhook (its flag is on). */
+  readonly offered: boolean;
+  readonly children: (part: MessageWebhooksPart) => ReactNode;
+}
+
+const NOT_OFFERED: MessageWebhooksPart = {
+  offered: false,
+  loading: false,
+  rows: null,
+  overlays: null,
+};
+
+/**
+ * Message webhooks in Settings → Connections → Webhooks: the parent row (the
+ * messaging mark, what it does, Add) and one compact child row per token,
+ * each with Manage. Add opens Create token over the page; Manage opens the
+ * token list with Revoke. Message tokens still message the Orchestrator and
+ * nothing else.
+ */
+export function MessageWebhooks({
   userId,
   offered,
   children,
-}: WebhookMessagingAppProps): JSX.Element {
-  if (!offered) return <>{children(NO_MESSAGING_CHANNEL)}</>;
+}: MessageWebhooksProps): JSX.Element {
+  if (!offered) return <>{children(NOT_OFFERED)}</>;
   return (
-    <OfferedWebhookMessagingApp userId={userId}>
-      {children}
-    </OfferedWebhookMessagingApp>
+    <OfferedMessageWebhooks userId={userId}>{children}</OfferedMessageWebhooks>
   );
 }
 
-function OfferedWebhookMessagingApp({
+function OfferedMessageWebhooks({
   userId,
   children,
 }: {
   readonly userId: string;
-  readonly children: (webhook: MessagingChannelContribution) => ReactNode;
+  readonly children: (part: MessageWebhooksPart) => ReactNode;
 }): JSX.Element {
   const controller = useWebhookTokens({ userId });
   const thisComputer = useMessagingThisComputer();
+  const privacy = useSettingsPrivacy();
+  const addRef = useRef<HTMLButtonElement | null>(null);
   const [dialog, setDialog] = useState<Dialog>({ kind: 'none' });
   const [turningOn, setTurningOn] = useState(false);
   const [listenFailed, setListenFailed] = useState(false);
@@ -481,9 +569,8 @@ function OfferedWebhookMessagingApp({
     computer.deviceId !== undefined &&
     computer.deviceId === thisComputer.deviceId;
   // Desktop only: whether this computer listens for webhook messages, and
-  // the one control that changes it (the design review: Turn on in the
-  // channel's row). A token for this computer turns it on, as Connect does
-  // for the other channels, and revoking its last token here turns it off.
+  // the one control that changes it. A token for this computer turns it on,
+  // and revoking its last token here turns it off.
   const changeListening = (listening: boolean): Promise<void> => {
     const { setListening } = thisComputer;
     if (setListening === undefined) return Promise.resolve();
@@ -515,8 +602,10 @@ function OfferedWebhookMessagingApp({
         <CreateTokenDialog
           controller={controller}
           computers={computers}
-          onCreated={(name, secret, remoteId) => {
+          onCreated={(name, secret, remoteId, setUp) => {
             setDialog({ kind: 'created', name, secret });
+            // The setup already turned listening on for the webhook.
+            if (setUp) return;
             const computer = computers.find(
               (each) => each.remoteId === remoteId,
             );
@@ -573,133 +662,94 @@ function OfferedWebhookMessagingApp({
     </>
   );
 
-  if (data === null) {
-    if (controller.loadError === null)
-      return <>{children({ entries: [], overlays, loading: true })}</>;
-    return (
-      <>
-        {children({
-          loading: false,
-          overlays,
-          entries: [
-            {
-              key: 'webhook',
-              connected: false,
-              row: (
-                <MessagingAppRow
-                  channel="webhook"
-                  title={WEBHOOK_TITLE}
-                  state={WEBHOOK_NOT_CONNECTED_TEXT}
-                  testIdPrefix="webhook"
-                >
-                  <ErrorBanner
-                    errorSource="webhook-load"
-                    className=""
-                    error={controller.loadError.copy}
-                    details={controller.loadError.details}
-                    onRetry={() => controller.refresh()}
-                  />
-                </MessagingAppRow>
-              ),
-            },
-          ],
-        })}
-      </>
-    );
-  }
-
-  const connected = tokens.length > 0;
   const notListeningHere =
+    data !== null &&
     thisComputer.listening('webhook') === false &&
     thisComputer.setListening !== undefined &&
     tokens.some((each) => isHere(each.computer));
-  const listenError = listenFailed ? (
-    <ErrorBanner
-      errorSource="webhook-listen"
-      className=""
-      error={messagingListenSaveFailedText('webhook')}
+  const add = (
+    <WebhookAddButton
+      ref={addRef}
+      onClick={() => setDialog({ kind: 'create', from: 'row' })}
+      testId="webhook-create"
     />
-  ) : null;
-  // Web, with no computer set up for agents and no token: the section says
-  // how to get one instead.
-  const noComputer =
-    !connected && computers.length === 0 && thisComputer.deviceId === null;
+  );
+  const rows = (
+    <WebhookTypeRow
+      kind="message"
+      title={MESSAGE_WEBHOOKS_TITLE}
+      description={MESSAGE_WEBHOOKS_TEXT}
+      action={add}
+      testIdPrefix="message-webhooks"
+    >
+      {data === null && controller.loadError !== null ? (
+        <ErrorBanner
+          errorSource="webhook-load"
+          className=""
+          error={controller.loadError.copy}
+          details={controller.loadError.details}
+          onRetry={() => controller.refresh()}
+        />
+      ) : null}
+      {tokens.length > 0 || notListeningHere ? (
+        <WebhookItems testId="message-webhook-items">
+          {tokens.map((each) => (
+            <WebhookItemRow
+              key={each.tokenId}
+              kind="token"
+              title={each.name}
+              privateTitle
+              meta={`${isHere(each.computer) ? MESSAGING_THIS_COMPUTER_OPTION_LABEL : each.computer.name} · ${webhookLastUsedText(each.lastUsedAt)}`}
+              onManage={() => setDialog({ kind: 'manage' })}
+              testIdPrefix={`webhook-token-row-${each.tokenId}`}
+              privacy={privacy}
+            />
+          ))}
+          {notListeningHere ? (
+            <Notice
+              intent="attention"
+              title={messagingNotListeningHereText('webhook')}
+              data-testid="webhook-not-listening"
+              actions={
+                <Button
+                  size="compact"
+                  variant="secondary"
+                  aria-disabled={turningOn}
+                  aria-busy={turningOn}
+                  onClick={() => {
+                    if (turningOn) return;
+                    setTurningOn(true);
+                    void changeListening(true).finally(() =>
+                      setTurningOn(false),
+                    );
+                  }}
+                  data-testid="webhook-turn-on"
+                >
+                  {MESSAGING_TURN_ON_LABEL}
+                </Button>
+              }
+            >
+              {WEBHOOK_TURN_ON_TEXT}
+            </Notice>
+          ) : null}
+        </WebhookItems>
+      ) : null}
+      {listenFailed ? (
+        <ErrorBanner
+          errorSource="webhook-listen"
+          className=""
+          error={messagingListenSaveFailedText('webhook')}
+        />
+      ) : null}
+    </WebhookTypeRow>
+  );
   return (
     <>
       {children({
-        loading: false,
+        offered: true,
+        loading: data === null && controller.loadError === null,
+        rows,
         overlays,
-        noComputer,
-        entries: [
-          {
-            key: 'webhook',
-            connected,
-            row: (
-              <MessagingAppRow
-                channel="webhook"
-                title={WEBHOOK_TITLE}
-                state={
-                  notListeningHere
-                    ? messagingNotListeningHereText('webhook')
-                    : connected
-                      ? webhookTokensStateText(tokens.length, latestUse(tokens))
-                      : WEBHOOK_NOT_CONNECTED_TEXT
-                }
-                attention={notListeningHere}
-                working={
-                  connected &&
-                  !notListeningHere &&
-                  tokens.some(
-                    (each) => isHere(each.computer) || each.computer.online,
-                  )
-                }
-                testIdPrefix="webhook"
-                status={connected ? 'connected' : 'not_connected'}
-                fix={
-                  notListeningHere ? (
-                    <Button
-                      size="compact"
-                      variant="secondary"
-                      aria-disabled={turningOn}
-                      aria-busy={turningOn}
-                      onClick={() => {
-                        if (turningOn) return;
-                        setTurningOn(true);
-                        void changeListening(true).finally(() =>
-                          setTurningOn(false),
-                        );
-                      }}
-                      data-testid="webhook-turn-on"
-                    >
-                      {MESSAGING_TURN_ON_LABEL}
-                    </Button>
-                  ) : (
-                    <Button
-                      size="compact"
-                      variant="secondary"
-                      onClick={() =>
-                        setDialog(
-                          connected
-                            ? { kind: 'manage' }
-                            : { kind: 'create', from: 'row' },
-                        )
-                      }
-                      data-testid={
-                        connected ? 'webhook-manage' : 'webhook-create'
-                      }
-                    >
-                      {connected
-                        ? WEBHOOK_MANAGE_TOKENS_LABEL
-                        : WEBHOOK_CREATE_TOKEN_LABEL}
-                    </Button>
-                  )
-                }
-              >
-                {listenError}
-              </MessagingAppRow>
-            ),
-          },
-        ],
       })}
     </>
   );

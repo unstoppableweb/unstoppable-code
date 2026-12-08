@@ -337,6 +337,7 @@ export function webCoreGrants(
           // Each call rechecks the worktree's owner (pull-requests.ts).
           'core.pullRequest.read',
           'core.pullRequest.write',
+          'core.pullRequest.lifecycle.write',
           'core.events.read',
           'core.artifact.read',
           // The caller's own chats' attachments and workspaces' files only,

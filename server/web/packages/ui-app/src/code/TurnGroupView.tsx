@@ -344,6 +344,7 @@ function TurnGroupViewImpl({
   const workingStatus = useTurnWorkingStatus();
 
   const user = messagesById[turnGroup.userMessageId];
+  const leading = lookup(turnGroup.leadingMessageIds ?? [], messagesById);
   const spawningUserMessageId = turnGroup.wake?.spawningUserMessageId;
   const spawningToolUseId = turnGroup.wake?.spawningToolUseId;
   const intermediates = lookup(turnGroup.intermediateMessageIds, messagesById);
@@ -699,6 +700,13 @@ function TurnGroupViewImpl({
           className="group/turn flex flex-col gap-2"
           data-testid="chat-turn-group"
         >
+          {leading.map((message) => (
+            <ChatMessageView
+              key={message.messageId}
+              message={message}
+              appIcon={appIcon}
+            />
+          ))}
           {turnGroup.wake ? (
             <WakeTurnBoundary
               taskLabel={turnGroup.wake.taskLabel}

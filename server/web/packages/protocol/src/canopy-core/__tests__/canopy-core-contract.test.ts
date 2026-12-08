@@ -36,6 +36,28 @@ import {
   CORE_CONFIG_INSTRUCTION_DEFINITIONS,
   CORE_CONFIG_QUERY_DEFINITIONS,
 } from '../core/config/operations';
+import {
+  WORKER_AGENT_TURN_CONTROL_ERROR_CODES,
+  WORKER_AGENT_TURN_CONTROL_INSTRUCTION_DEFINITIONS,
+  WorkerAgentTurnControlParamsSchema,
+  WorkerAgentTurnControlResultSchema,
+  WorkerAgentTurnSteerAdmissionSchema,
+  WorkerAgentTurnSteerParamsSchema,
+  WorkerAgentTurnSteerResultSchema,
+} from '../worker/agent-turn-control';
+import {
+  WORKER_AGENT_HARNESSES,
+  WORKER_AGENT_RUN_STREAM_DEFINITIONS,
+  WORKER_AGENT_TURN_LAUNCH_LIMITS,
+  WorkerAgentSubagentEventSchema,
+  WorkerAgentSubagentEventsParamsSchema,
+  WorkerAgentSubagentLaunchSchema,
+  WorkerAgentSubagentRunParamsSchema,
+} from '../worker/agent-turns';
+import {
+  CHAT_INPUT_DELIVERY_FAILURES,
+  CHAT_INPUT_REFUSALS,
+} from '../../remote-control/shell/input-delivery';
 import { z } from 'zod';
 
 import {
@@ -1607,7 +1629,7 @@ describe('universal Canopy query registry', () => {
       version: 1,
       placement: 'core-only',
       idempotency: 'keyed',
-      requiredGrants: ['core.pullRequest.write'],
+      requiredGrants: ['core.pullRequest.lifecycle.write'],
     });
     expect(Object.keys(WORKER_QUERY_DEFINITIONS)).toEqual([
       'worker.agent.provider.list',
@@ -2326,6 +2348,282 @@ describe('universal Canopy query registry', () => {
   });
 });
 
+describe('worker.agent.subagent.run portable launch and subagent events (CAN-9114)', () => {
+  const launch = {
+    format: 'canopy.agent-subagent-launch.v1',
+    cwdRootId: 'root-1',
+    repoId: null,
+    surface: 'worktree-chat',
+    executionHarness: WORKER_AGENT_HARNESSES[0],
+    delegation: {
+      delegationId: 'delegation-1',
+      runGeneration: 1,
+      launchKey: 'launch-1',
+      depth: 0,
+      parentTurnId: 'message-1',
+      parentDelegationId: null,
+      parentRunGeneration: null,
+      toolCallId: 'call-1',
+    },
+    task: {
+      description: 'Check the failing tests',
+      name: null,
+      executionMode: 'background',
+      contextPolicy: 'task_only',
+      isolation: 'shared_worktree',
+      writePaths: ['src/a.ts', 'docs'],
+      allowNestedDelegation: false,
+    },
+    model: {
+      selectedModelId: 'model-a',
+      runtimeModelId: 'model-a',
+      thinkingLevel: null,
+      fastMode: null,
+    },
+    route: {
+      routeId: 'route-1',
+      runnerRegistrationId: 'registration-1',
+      runtimeKind: 'local',
+      runtimeVersion: '1',
+      adapterVersion: '1',
+      assignmentRevision: 'assignment-1',
+      policyRevision: 'policy-1',
+      capabilitySnapshotHash: 'snapshot-1',
+      capabilityGeneration: 0,
+    },
+    agent: {
+      artifactId: 'artifact-1',
+      formatVersion: 2,
+      manifestHash: 'manifest-1',
+    },
+    approval: { mode: 'auto', policyRevision: 2, admissionId: 'admission-1' },
+    session: { providerSessionId: null },
+    executionContext: null,
+    billing: { routes: [{ kind: 'ai_credits', routeId: 'billing-1' }] },
+    effectivePermission: 'read-only',
+    prompt: { blocks: [{ type: 'text', text: 'Run the tests and report.' }] },
+  };
+  const parses = (value: unknown): boolean =>
+    WorkerAgentSubagentLaunchSchema.safeParse(value).success;
+  const without = (record: object, key: string): Record<string, unknown> =>
+    Object.fromEntries(
+      Object.entries(record).filter(([member]) => member !== key),
+    );
+  const params = {
+    subagentRunId: 'subagent-run-1',
+    delegationId: 'delegation-1',
+    runGeneration: 1,
+    harnessId: 'local-harness',
+    scope: { workspaceId: 'w', worktreeId: 't', chatId: 'c' },
+  };
+
+  it('parses a full launch, unset members as null, and params with or without it', () => {
+    expect(parses(launch)).toBe(true);
+    expect(WorkerAgentSubagentRunParamsSchema.safeParse(params).success).toBe(
+      true,
+    );
+    expect(
+      WorkerAgentSubagentRunParamsSchema.safeParse({
+        ...params,
+        materializationId: null,
+        launch,
+      }).success,
+    ).toBe(true);
+    expect(
+      parses({ ...launch, model: without(launch.model, 'fastMode') }),
+    ).toBe(false);
+  });
+
+  it("names the run's own delegation id and generation, which start at 1", () => {
+    const runParams = (value: object): boolean =>
+      WorkerAgentSubagentRunParamsSchema.safeParse(value).success;
+    expect(
+      runParams({
+        ...params,
+        launch: {
+          ...launch,
+          delegation: { ...launch.delegation, delegationId: 'delegation-2' },
+        },
+      }),
+    ).toBe(false);
+    expect(
+      runParams({
+        ...params,
+        launch: {
+          ...launch,
+          delegation: { ...launch.delegation, runGeneration: 2 },
+        },
+      }),
+    ).toBe(false);
+    expect(runParams({ ...params, runGeneration: 0 })).toBe(false);
+  });
+
+  it('refuses write paths that start at home or carry a control character', () => {
+    for (const writePath of ['~/notes', '~', 'a\u0001b', 'a\tb', 'a\u007fb']) {
+      expect(
+        parses({
+          ...launch,
+          task: { ...launch.task, writePaths: [writePath] },
+        }),
+      ).toBe(false);
+    }
+  });
+
+  it('is data only: it survives structuredClone, and a function-valued member fails', () => {
+    expect(parses(structuredClone(launch))).toBe(true);
+    expect(
+      parses({
+        ...launch,
+        approval: { ...launch.approval, admissionId: () => 'admission-1' },
+      }),
+    ).toBe(false);
+  });
+
+  it('refuses host paths, keys, locators and inline approval rules', () => {
+    expect(parses({ ...launch, cwd: '/Users/someone/repo' })).toBe(false);
+    for (const writePath of [
+      '/etc/passwd',
+      'C:/x',
+      'a/../../b',
+      'a\\b',
+      '..',
+    ]) {
+      expect(
+        parses({
+          ...launch,
+          task: { ...launch.task, writePaths: [writePath] },
+        }),
+      ).toBe(false);
+    }
+    expect(
+      parses({ ...launch, agent: { ...launch.agent, artifactId: '/a/b' } }),
+    ).toBe(false);
+    expect(
+      parses({ ...launch, agent: { ...launch.agent, path: '/a/b' } }),
+    ).toBe(false);
+    expect(parses({ ...launch, agent: null })).toBe(true);
+    expect(
+      parses({
+        ...launch,
+        route: { ...launch.route, authAccountKey: 'account-key' },
+      }),
+    ).toBe(false);
+    expect(
+      parses({
+        ...launch,
+        billing: { routes: [{ kind: 'ai_credits', routeId: 'b', url: 'x' }] },
+      }),
+    ).toBe(false);
+    expect(
+      parses({ ...launch, approval: { ...launch.approval, rules: [] } }),
+    ).toBe(false);
+    expect(
+      parses({ ...launch, approval: without(launch.approval, 'mode') }),
+    ).toBe(false);
+    expect(parses({ ...launch, effectivePermission: 'write' })).toBe(false);
+  });
+
+  it('crosses capabilities only as materializationId, never beside the Agent', () => {
+    const capability = {
+      artifactId: 'artifact-2',
+      formatVersion: 3,
+      manifestHash: 'manifest-2',
+    };
+    expect(parses({ ...launch, capabilityOverlay: capability })).toBe(false);
+    expect(
+      parses({
+        ...launch,
+        agent: { ...launch.agent, capabilities: ['plugin-a'] },
+      }),
+    ).toBe(false);
+    expect(
+      parses({ ...launch, agent: { ...launch.agent, formatVersion: 3 } }),
+    ).toBe(false);
+  });
+
+  it('names a delegated parent exactly when the lineage is nested', () => {
+    expect(
+      parses({ ...launch, delegation: { ...launch.delegation, depth: 1 } }),
+    ).toBe(false);
+    expect(
+      parses({
+        ...launch,
+        delegation: {
+          ...launch.delegation,
+          parentDelegationId: 'parent-1',
+          parentRunGeneration: 2,
+        },
+      }),
+    ).toBe(false);
+    expect(
+      parses({
+        ...launch,
+        delegation: {
+          ...launch.delegation,
+          depth: 1,
+          parentTurnId: null,
+          parentDelegationId: 'parent-1',
+          parentRunGeneration: 2,
+        },
+      }),
+    ).toBe(true);
+    const nested = (depth: number): boolean =>
+      parses({
+        ...launch,
+        delegation: {
+          ...launch.delegation,
+          depth,
+          parentTurnId: null,
+          parentDelegationId: 'parent-1',
+          parentRunGeneration: 2,
+        },
+      });
+    expect(nested(9)).toBe(true);
+    expect(nested(10)).toBe(false);
+  });
+
+  it('streams delegation events with bounded opaque payloads', () => {
+    expect(Object.keys(WORKER_AGENT_RUN_STREAM_DEFINITIONS).sort()).toEqual([
+      'worker.agent.subagent.events',
+      'worker.agent.turn.events',
+    ]);
+    expect(
+      WorkerAgentSubagentEventsParamsSchema.safeParse({
+        subagentRunId: 'subagent-run-1',
+        cursor: null,
+      }).success,
+    ).toBe(true);
+    expect(
+      WorkerAgentSubagentEventsParamsSchema.safeParse({
+        subagentRunId: 'subagent-run-1',
+        turnRunId: 'turn-run-1',
+      }).success,
+    ).toBe(false);
+    const event = {
+      subagentRunId: 'subagent-run-1',
+      sequence: 0,
+      kind: 'delegation',
+      format: 'canopy.delegation-event.v1',
+      payload: { event: { type: 'started' } },
+    };
+    expect(WorkerAgentSubagentEventSchema.safeParse(event).success).toBe(true);
+    expect(
+      WorkerAgentSubagentEventSchema.safeParse({
+        ...event,
+        payload: { text: 'x'.repeat(1_048_577) },
+      }).success,
+    ).toBe(false);
+    expect(
+      WorkerAgentSubagentEventSchema.safeParse({
+        subagentRunId: 'subagent-run-1',
+        sequence: 1,
+        kind: 'terminal',
+        outcome: 'completed',
+      }).success,
+    ).toBe(true);
+  });
+});
+
 describe('common request and error contracts', () => {
   it('keeps trusted caller data separate and strict', () => {
     const caller = {
@@ -2355,7 +2653,10 @@ describe('common request and error contracts', () => {
 
     // CAN-4733: the report-only dispatch tag is host-reserved metadata that
     // only instructions carry; queries and streams refuse it.
-    expect(CANOPY_HOST_RESERVED_METADATA).toEqual(['dispatchId']);
+    expect(CANOPY_HOST_RESERVED_METADATA).toEqual([
+      'dispatchId',
+      'hookExecutionContext',
+    ]);
     expect(
       CanopyRequestMetadataSchema.safeParse({ dispatchId: 'tag' }).success,
     ).toBe(true);
@@ -2366,6 +2667,21 @@ describe('common request and error contracts', () => {
     ).toBe(true);
     expect(
       CanopyQueryRequestMetadataSchema.safeParse({ dispatchId: 'tag' }).success,
+    ).toBe(false);
+    // CAN-4413: the hook execution context a desktop peer sends with a hook
+    // save is host-reserved the same way: a string or null on instructions.
+    for (const hookExecutionContext of ['personal', null])
+      expect(
+        CanopyRequestMetadataSchema.safeParse({ hookExecutionContext }).success,
+      ).toBe(true);
+    for (const hookExecutionContext of ['', 'x'.repeat(513), 42])
+      expect(
+        CanopyRequestMetadataSchema.safeParse({ hookExecutionContext }).success,
+      ).toBe(false);
+    expect(
+      CanopyQueryRequestMetadataSchema.safeParse({
+        hookExecutionContext: 'personal',
+      }).success,
     ).toBe(false);
   });
 
@@ -3410,6 +3726,180 @@ describe('worker.git.merge wire contract (CAN-5884)', () => {
       ).toBe(false);
     },
   );
+});
+
+describe('turn steer and turn control (CAN-9115)', () => {
+  it('turn steer and control are keyed worker instructions for a run by its id (CAN-9115)', () => {
+    for (const name of [
+      'worker.agent.turn.steer',
+      'worker.agent.turn.control',
+    ] as const) {
+      const definition =
+        WORKER_AGENT_TURN_CONTROL_INSTRUCTION_DEFINITIONS[name];
+      expect(definition.kind).toBe('instruction');
+      expect(definition.plane).toBe('worker');
+      expect(definition.placement).toBe('target-selectable');
+      expect(definition.idempotency).toBe('keyed');
+      expect(definition.requiredGrants).toEqual(['worker.agent.execute']);
+    }
+    expect(WORKER_AGENT_TURN_CONTROL_ERROR_CODES).toEqual([
+      'worker.agent.runNotFound',
+      'worker.agent.steeringUnavailable',
+      'worker.agent.steeringGenerationStale',
+      'worker.agent.controlRevisionStale',
+      'worker.agent.idempotencyKeyReused',
+    ]);
+  });
+
+  it('a steer is strict and carries its pairing fence only as an opaque id (CAN-9115)', () => {
+    const steer = {
+      turnRunId: 'run',
+      attemptId: 'attempt',
+      userMessageId: 'message',
+      text: 'also check the tests',
+      expected: {
+        generation: 'g1',
+        target: { sessionId: 'session', turnId: 'turn' },
+      },
+      handoff: { expectedTurnId: 'turn', fenceId: 'fence' },
+    };
+    const parse = (value: unknown): boolean =>
+      WorkerAgentTurnSteerParamsSchema.safeParse(value).success;
+    expect(parse(steer)).toBe(true);
+    expect(parse({ ...steer, expected: { generation: 'g1' } })).toBe(true);
+    expect(parse({ ...steer, handoff: undefined })).toBe(true);
+    expect(parse({ ...steer, text: '' })).toBe(false);
+    expect(parse({ ...steer, cwd: '/tmp/x' })).toBe(false);
+    expect(
+      parse({
+        ...steer,
+        handoff: { expectedTurnId: 'turn', fenceId: { canHandoff: true } },
+      }),
+    ).toBe(false);
+    expect(
+      parse({
+        ...steer,
+        text: 'x'.repeat(WORKER_AGENT_TURN_LAUNCH_LIMITS.promptTextChars + 1),
+      }),
+    ).toBe(false);
+  });
+
+  it('a steer answers the delivery admission with only fixed refusal and failure text (CAN-9115)', () => {
+    const result = (value: unknown): boolean =>
+      WorkerAgentTurnSteerResultSchema.safeParse(value).success;
+    const refusal = {
+      code: 'turn-id-mismatch',
+      summary: CHAT_INPUT_REFUSALS['turn-id-mismatch'],
+    };
+    const failure = {
+      class: CHAT_INPUT_DELIVERY_FAILURES['steer-timeout'].class,
+      code: 'steer-timeout',
+      summary: CHAT_INPUT_DELIVERY_FAILURES['steer-timeout'].summary,
+    };
+    expect(
+      result({ kind: 'accepted', attemptId: 'a', providerTurnId: 'turn' }),
+    ).toBe(true);
+    expect(
+      result({
+        kind: 'rejected',
+        attemptId: 'a',
+        reason: 'turn-id-mismatch',
+        fallback: 'ordinary',
+        refusal,
+      }),
+    ).toBe(true);
+    expect(
+      result({ kind: 'unknown', attemptId: 'a', reason: 'timeout', failure }),
+    ).toBe(true);
+    expect(result({ kind: 'pending', attemptId: 'a' })).toBe(true);
+    expect(
+      result({
+        kind: 'rejected',
+        attemptId: 'a',
+        reason: 'x',
+        refusal: { ...refusal, summary: 'provider said: turn 7 is gone' },
+      }),
+    ).toBe(false);
+    expect(
+      result({
+        kind: 'rejected',
+        attemptId: 'a',
+        reason: 'x',
+        refusal: { code: 'made-up', summary: 'x' },
+      }),
+    ).toBe(false);
+    expect(
+      result({
+        kind: 'unknown',
+        attemptId: 'a',
+        reason: 'x',
+        failure: { ...failure, class: 'restart' },
+      }),
+    ).toBe(false);
+    expect(
+      WorkerAgentTurnSteerAdmissionSchema.safeParse({
+        kind: 'pending',
+        attemptId: 'a',
+      }).success,
+    ).toBe(false);
+  });
+
+  it('turn control stops, interrupts, withdraws or changes approval mode, and nothing else (CAN-9115)', () => {
+    const params = (control: unknown): boolean =>
+      WorkerAgentTurnControlParamsSchema.safeParse({
+        turnRunId: 'run',
+        control,
+      }).success;
+    expect(params({ kind: 'stop', userMessageId: 'message' })).toBe(true);
+    expect(
+      params({ kind: 'stop', userMessageId: 'message', fence: 'handle' }),
+    ).toBe(true);
+    expect(
+      params({
+        kind: 'stop',
+        userMessageId: 'message',
+        fence: { turnId: 't', turnEpoch: 2 },
+      }),
+    ).toBe(false);
+    expect(params({ kind: 'interrupt' })).toBe(true);
+    expect(params({ kind: 'withdraw', attemptId: 'attempt' })).toBe(true);
+    expect(
+      params({ kind: 'approvalMode', mode: 'ask', authorityRevision: 3 }),
+    ).toBe(true);
+    expect(
+      params({ kind: 'approvalMode', mode: 'yolo', authorityRevision: 3 }),
+    ).toBe(false);
+    expect(
+      params({ kind: 'approvalMode', mode: 'ask', authorityRevision: -1 }),
+    ).toBe(false);
+    expect(params({ kind: 'setModel', model: 'x' })).toBe(false);
+    expect(params({ kind: 'interrupt', reason: 'x' })).toBe(false);
+
+    const result = (value: unknown): boolean =>
+      WorkerAgentTurnControlResultSchema.safeParse(value).success;
+    expect(result({ kind: 'stop', outcome: 'stop_requested' })).toBe(true);
+    expect(result({ kind: 'stop', outcome: 'turn_not_active' })).toBe(true);
+    expect(result({ kind: 'stop', outcome: 'stopped' })).toBe(false);
+    expect(
+      result({
+        kind: 'withdraw',
+        withdrawal: { kind: 'withdrawn', attemptId: 'a', evidenceId: 'e' },
+      }),
+    ).toBe(true);
+    expect(
+      result({
+        kind: 'withdraw',
+        withdrawal: { kind: 'unconfirmed', attemptId: 'a', reason: 'timeout' },
+      }),
+    ).toBe(true);
+    expect(
+      result({
+        kind: 'withdraw',
+        withdrawal: { kind: 'withdrawn', attemptId: 'a' },
+      }),
+    ).toBe(false);
+    expect(result({ kind: 'approvalMode', mode: 'full-access' })).toBe(true);
+  });
 });
 
 describe('core.pullRequest.list additive title query (CAN-5891)', () => {

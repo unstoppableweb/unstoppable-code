@@ -33,6 +33,8 @@ import type { LoadedOrchestratorRemoteSettings } from '@canopy/app-state';
 import type {
   CanopyCapabilities,
   CanopyClient,
+  ChatWorkflowRunClient,
+  ChatWorkflowRunScope,
   ClaudeModSurfaceEvent,
   CommandMap,
   CommandName,
@@ -47,7 +49,19 @@ import type {
   Unsubscribe,
   TranscriptReadClient,
   TranscriptReadSource,
+  VoiceCallChannelClient,
+  VoiceModeClient,
 } from '@canopy/app-core';
+import type { VoiceChatTarget } from '@canopy/protocol/canopy-core';
+import {
+  createRemoteVoiceMode,
+  type RemoteVoiceMode,
+} from '@/lib/voice-mode/remote-voice-mode';
+import type {
+  VoiceCallPeer,
+  VoiceCallPeerEvents,
+} from '@/lib/voice-mode/voice-call-peer';
+import { createWebRtcVoicePeer } from '@/lib/voice-mode/webrtc-voice-peer';
 import type { RemoteControlConnectionStatus } from '@canopy/protocol/remote-control/shell';
 import {
   CanopyClientError,
@@ -208,6 +222,16 @@ export interface WorkspacesCanopyClientInput {
    * works before a cloud child has bootstrapped and with no desktop paired.
    */
   readonly feedback?: FeedbackReportClient;
+  /**
+   * Voice mode's media side for each call (CAN-8620). Default: the
+   * browser's WebRTC; tests substitute a fake.
+   */
+  readonly createVoicePeer?: (events: VoiceCallPeerEvents) => VoiceCallPeer;
+  /**
+   * Reports a voice mode failure the composer already explains. Optional
+   * for the same reason as `onAuthorityAvailability`.
+   */
+  readonly onVoiceModeError?: (error: unknown) => void;
 }
 
 type QueryHandlers = {
@@ -543,6 +567,77 @@ class WorkspacesCanopyClientImpl implements WorkspacesCanopyClient {
     },
   };
 
+  /**
+   * A chat's workflow run (CAN-9286): read from the controlled computer, for
+   * that computer's chats only. A cloud chat's run, or a scope that mixes
+   * cloud and computer ids, reads as unsupported.
+   */
+  readonly workflowRuns: ChatWorkflowRunClient = {
+    supports: (scope) => this.workflowRunOwner(scope)?.supports(scope) === true,
+    read: async (scope, runId) => {
+      const owner = this.workflowRunOwner(scope);
+      const entry = this.remoteEntry;
+      if (!owner || !entry) return { kind: 'unsupported' };
+      const generation = this.remoteInventoryGeneration;
+      const result = await owner.read(scope, runId);
+      // A reply from a computer since detached or reconnected isn't this
+      // selection's run, as for the snapshot read.
+      return entry.signal.aborted ||
+        generation !== this.remoteInventoryGeneration
+        ? { kind: 'failed' }
+        : result;
+    },
+  };
+
+  /**
+   * Voice mode (CAN-8620): a voice call to the controlled computer, which
+   * runs the conversation in the composer's chat. Offered only in that
+   * computer's chats, while its session is live, may take commands and
+   * announces voice calls; never in a cloud chat.
+   */
+  private readonly voiceModeOfferListeners = new Set<() => void>();
+  private readonly voiceModeSession: RemoteVoiceMode;
+  readonly voiceMode: VoiceModeClient;
+
+  private voiceModeOffered(target: VoiceChatTarget | null): boolean {
+    if (target === null) return false;
+    if (
+      [target.projectId, target.worktreeId, target.chatId].some(isCloudLocalId)
+    )
+      return false;
+    // A composer whose session runs, or just ended with a failure, keeps its
+    // controls while the link is down, so the person sees why or can stop.
+    return (
+      this.remoteVoiceCalls() !== null || this.voiceModeSession.concerns(target)
+    );
+  }
+
+  /** The controlled computer's call signaling while it may take a call. */
+  private remoteVoiceCalls(): VoiceCallChannelClient | null {
+    const remote = this.destination('remote');
+    const calls =
+      remote?.capabilities.voiceCalls === true ? remote.voiceCalls : undefined;
+    return calls !== undefined &&
+      calls.supported() &&
+      this.remoteConnectionStatus === 'active' &&
+      this.isRemoteCommandEligible()
+      ? calls
+      : null;
+  }
+
+  private notifyVoiceModeOffers(): void {
+    for (const listener of this.voiceModeOfferListeners) listener();
+  }
+
+  private workflowRunOwner(
+    scope: ChatWorkflowRunScope,
+  ): ChatWorkflowRunClient | undefined {
+    if (Object.values(scope).some(isCloudLocalId)) return undefined;
+    if (this.capabilitiesFor(scope.worktreeId).chatWorkflowRuns !== true)
+      return undefined;
+    return this.destination('remote')?.workflowRuns;
+  }
+
   private transcriptOwner(
     source: TranscriptReadSource,
     capability:
@@ -700,6 +795,7 @@ class WorkspacesCanopyClientImpl implements WorkspacesCanopyClient {
       remote?.appAdvisorChats !== true &&
       remote?.worktreeActivityRows !== true &&
       remote?.archivedWorkEntries !== true &&
+      remote?.voiceCalls !== true &&
       cloud?.providerApiKeys !== true &&
       !scriptActions &&
       !cloneJobs &&
@@ -813,6 +909,9 @@ class WorkspacesCanopyClientImpl implements WorkspacesCanopyClient {
       ...(remote?.archivedWorkEntries === true
         ? { archivedWorkEntries: true }
         : {}),
+      // Voice mode calls the controlled computer (CAN-8620); each composer
+      // asks `voiceMode.offers` whether its chat can take one now.
+      ...(remote?.voiceCalls === true ? { voiceMode: true } : {}),
       ...(scriptActions ? { scriptActions: true } : {}),
       ...(cloneJobs ? { cloneJobs: true } : {}),
       // Own provider keys are the cloud account's (CAN-7502); a paired
@@ -952,6 +1051,35 @@ class WorkspacesCanopyClientImpl implements WorkspacesCanopyClient {
     this.onRemoteStatusChange = input.onRemoteStatusChange;
     this.externalAgents = input.externalAgents;
     this.accountFeedback = input.feedback;
+    const reportVoiceModeError = input.onVoiceModeError ?? ((): void => {});
+    this.voiceModeSession = createRemoteVoiceMode({
+      calls: () => this.remoteVoiceCalls(),
+      createPeer: input.createVoicePeer ?? createWebRtcVoicePeer,
+      newCallId: newVoiceCallId,
+      reportError: reportVoiceModeError,
+    });
+    const session = this.voiceModeSession;
+    // Only the shared voice mode members; the session's link hooks stay here.
+    this.voiceMode = {
+      snapshot: () => session.snapshot(),
+      subscribe: (listener) => session.subscribe(listener),
+      level: () => session.level(),
+      attach: (composer) => session.attach(composer),
+      start: (composer) => session.start(composer),
+      stop: () => session.stop(),
+      setMuted: (muted) => session.setMuted(muted),
+      interrupt: () => session.interrupt(),
+      onHomeTurn: (listener) => session.onHomeTurn(listener),
+      continueInNextChat: () => session.continueInNextChat(),
+      reportHomeSend: (outcome) => session.reportHomeSend(outcome),
+      offers: (target) => this.voiceModeOffered(target),
+      subscribeOffers: (listener) => {
+        this.voiceModeOfferListeners.add(listener);
+        return (): void => {
+          this.voiceModeOfferListeners.delete(listener);
+        };
+      },
+    };
     if (input.remote) this.attachRemote(input.remote);
   }
 
@@ -1010,6 +1138,15 @@ class WorkspacesCanopyClientImpl implements WorkspacesCanopyClient {
         if (changed) this.remoteInventoryGeneration++;
         this.remoteConnectionStatus = event.status;
         this.onRemoteStatusChange?.(event.status);
+        if (changed) {
+          // A session that ended has no call left on the computer (CAN-8620).
+          // A reconnecting one keeps the call: the call's media has its own
+          // connection, and the computer's end event or the peer's failure
+          // ends it if the session doesn't come back.
+          if (event.status === 'inactive' || event.status === 'ended')
+            this.voiceModeSession.connectionLost();
+          this.notifyVoiceModeOffers();
+        }
         // Remote link status stays off the shared connection stream. Recover
         // preference commits missed offline through the narrow invalidation.
         if (changed && event.status === 'active') {
@@ -1026,6 +1163,9 @@ class WorkspacesCanopyClientImpl implements WorkspacesCanopyClient {
     this.remoteStatusUnsubscribe?.();
     this.remoteStatusUnsubscribe = null;
     this.remoteConnectionStatus = null;
+    // Detaching (another computer, or the page closing): hang up, so the
+    // computer doesn't hold the call until its media times out.
+    this.voiceModeSession.stop();
   }
 
   // -------------------------------------------------------------------------
@@ -2201,6 +2341,7 @@ class WorkspacesCanopyClientImpl implements WorkspacesCanopyClient {
     }
     for (const listener of this.onboardingTipsSourceListeners) listener();
     for (const listener of this.suggestionsSourceListeners) listener();
+    this.notifyVoiceModeOffers();
     // What the last desktop drew of a chat's Mod surface is no longer
     // current: each chat's views forget it and ask the new desktop.
     const occurredAt = new Date().toISOString();
@@ -2296,6 +2437,7 @@ class WorkspacesCanopyClientImpl implements WorkspacesCanopyClient {
     this.onboardingTipsSourceListeners.clear();
     this.onboardingTipsChangeHandlers.clear();
     this.suggestionsSourceListeners.clear();
+    this.voiceModeOfferListeners.clear();
     this.unwatchRemoteStatus();
     this.unwatchRemoteSurface();
     this.surfaceHandlers.clear();
@@ -2306,6 +2448,17 @@ class WorkspacesCanopyClientImpl implements WorkspacesCanopyClient {
     if (this.cloud) disposeChild(this.cloud);
     if (this.remote) disposeChild(this.remote);
   }
+}
+
+/** A voice call's id: 16 random bytes, URL-safe base64 (22 characters). */
+function newVoiceCallId(): string {
+  const bytes = crypto.getRandomValues(new Uint8Array(16));
+  let binary = '';
+  for (const byte of bytes) binary += String.fromCharCode(byte);
+  return btoa(binary)
+    .replace(/\+/gu, '-')
+    .replace(/\//gu, '_')
+    .replace(/=+$/u, '');
 }
 
 export function createWorkspacesCanopyClient(

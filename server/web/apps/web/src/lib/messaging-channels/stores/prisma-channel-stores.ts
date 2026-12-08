@@ -129,9 +129,9 @@ const ClaimedRowsSchema = z.array(
 );
 
 /**
- * Slack's rows on these tables (CAN-9008) are swept by Slack's own sweeper
- * (`lib/slack/event-sweep.ts`), which writes both table sets in one
- * transaction. A sweep here would change one copy of a Slack row alone.
+ * Slack's rows on these tables are swept by Slack's own sweeper
+ * (`lib/slack/event-sweep.ts`), with Slack's own cutoffs and batches, so
+ * the channel sweeper leaves them alone.
  */
 const NOT_SLACK = { channel: { not: 'slack' } } as const;
 

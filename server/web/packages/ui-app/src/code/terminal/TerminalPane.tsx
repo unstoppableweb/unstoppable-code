@@ -14,6 +14,7 @@ import {
   type JSX,
   type KeyboardEvent as ReactKeyboardEvent,
   type DragEvent as ReactDragEvent,
+  type ReactNode,
 } from 'react';
 import {
   registerTerminalClientLifecycle,
@@ -60,7 +61,8 @@ export interface TerminalPaneProps {
    * pointless.
    */
   reportResize?: boolean;
-  readOnlyMessage: string | null;
+  /** Why the pane takes no input, shown over it; `null` for none. */
+  readOnlyMessage: ReactNode;
   /** Restarts a read-only shell while retaining its persisted scrollback. */
   onRestart?: () => void;
   /**
@@ -1458,7 +1460,7 @@ function TerminalPaneImpl({
           onAddToChat={addToChatAvailable ? dispatchSelectionToChat : undefined}
         />
       )}
-      {readOnlyMessage !== null && (
+      {readOnlyMessage !== null && readOnlyMessage !== undefined && (
         <div className="pointer-events-none absolute inset-x-3 bottom-3 z-10 flex justify-center">
           <TerminalReadOnlyNotice>
             <span>{readOnlyMessage}</span>

@@ -7,6 +7,7 @@ import { ModelSelectionNotice } from '@canopy/ui-shared/components';
 import { useSuggestionsClaimApi } from '@canopy/ui-app/suggestions';
 import {
   ComposerVoiceModeButton,
+  ComposerVoiceModeRow,
   useComposerVoiceMode,
 } from '@canopy/ui-app/voice';
 import { composerHasSendableContent } from '@canopy/ui-app/code/composer/composer-send-content';
@@ -1091,14 +1092,17 @@ function ChatInputContent({
     setPlanApprovalErrorScope({ chatId, turnInFlight });
     setPlanApprovalError(undefined);
   }
-  // Voice mode (CAN-8468) is the shared composer control. Web hosts don't
-  // report `voiceFeatures` in v1, so it renders nothing here.
+  // Voice mode (CAN-8468) is the shared composer control. On the web it
+  // calls the paired computer, which runs the conversation (CAN-8620); the
+  // composite offers it only in that computer's chats. While it runs it owns
+  // the box, as on desktop: its row replaces the text row and the toolbar.
   const voiceMode = useComposerVoiceMode(
     workspaceLocalId && worktreeLocalId && chatId
       ? { projectId: workspaceLocalId, worktreeId: worktreeLocalId, chatId }
       : null,
     Boolean(workspaceLocalId && worktreeLocalId && chatId),
   );
+  const voiceModeActive = voiceMode?.active === true;
   const planReviewAvailable = planReview != null && onApprovePlan !== undefined;
   // Copy plan reads this exact proposal's revision in full: the transcript's
   // copy may be truncated, and the plan may have a newer revision (CAN-5354).
@@ -3681,6 +3685,8 @@ function ChatInputContent({
     sideContentKey: `${effectivePlanMode}:${plusCompact}`,
     allowed:
       !planReviewAvailable &&
+      // Voice mode's row spans the box and its live words wrap.
+      !voiceModeActive &&
       pendingAttachments.length === 0 &&
       currentFileReferences.length === 0 &&
       !attachmentIngestionError &&
@@ -4035,7 +4041,19 @@ function ChatInputContent({
                   ]}
                   onClose={() => setClosedPlanReviewId(planReview?.requestId)}
                 >
-                  <div key="editor" className="min-w-0 flex-1">
+                  {/* Voice mode's row takes the editor's place, as on
+                      desktop, so a question or plan approval still shows
+                      above it. The editor stays mounted, only hidden, so
+                      ending voice mode never drops the draft. */}
+                  {voiceModeActive && voiceMode !== null ? (
+                    <div key="voice-mode" className="min-w-0 flex-1">
+                      <ComposerVoiceModeRow voiceMode={voiceMode} />
+                    </div>
+                  ) : null}
+                  <div
+                    key="editor"
+                    className={voiceModeActive ? 'hidden' : 'min-w-0 flex-1'}
+                  >
                     {composerEditor}
                   </div>
                 </PlanApprovalPrompt>
@@ -4083,135 +4101,141 @@ function ChatInputContent({
                 </div>
               )}
             </div>
-            <ChatComposerToolbar
-              capsuleLayout
-              // In the question's text row the controls sit on its one line.
-              inline={composerInline || questionPromptOpen}
-              measureInline
-              dataTestId="remote-control-chat-composer-toolbar"
-              voiceSlot={
-                voiceMode !== null ? (
-                  <ComposerVoiceModeButton voiceMode={voiceMode} />
-                ) : undefined
-              }
-              leadingSlot={
-                plusVisible ? (
-                  <div
-                    data-composer-inline-fixed
-                    data-testid="remote-control-chat-plus-controls"
-                    data-plugin-count={pluginCount}
-                    // The question shows no +, but + stays mounted out of view:
-                    // its menu is the popup @ and / open over the box.
-                    className={
-                      questionPromptOpen
-                        ? 'sr-only'
-                        : composerInline
-                          ? 'relative shrink-0 order-1'
-                          : 'relative shrink-0'
-                    }
-                    inert={questionPromptOpen}
-                  >
-                    <input
-                      ref={fileInputRef}
-                      type="file"
-                      multiple
-                      className="hidden"
-                      data-testid="remote-control-chat-attachment-input"
-                      onChange={(event): void => {
-                        addAttachmentFiles(
-                          Array.from(event.currentTarget.files ?? []),
-                        );
-                        event.currentTarget.value = '';
-                      }}
-                    />
-                    {composerMenu}
-                  </div>
-                ) : undefined
-              }
-              planMode={
-                questionPromptOpen
-                  ? undefined
-                  : questionReady
-                    ? buildQuestionReadyChip({
-                        compact: plusCompact,
-                        onOpen: reopenQuestionPrompt,
-                      })
-                    : chatControlsVisible && canUsePlanMode && effectivePlanMode
-                      ? buildPlanModeChip({
-                          presentation: 'dismissible',
-                          readOnly: false,
-                          disabled: commandsDisabled,
-                          onDisable: togglePlanMode,
-                          compact: plusCompact,
-                          dataTestId: 'remote-control-chat-plan-mode',
-                        })
-                      : workflowChip
-              }
-              // ONE BUTTON IN THIS SLOT, ALWAYS: send when idle, stop while the
-              // turn is running. It used to render both side by side whenever the
-              // host allowed a mid-turn send, which put a second control in the
-              // row at the exact moment the composer was busiest and made Send
-              // look like it had shifted sideways rather than changed meaning.
-              // This is the desktop renderer's trailing-button contract (see
-              // `ChatInput.tsx`'s priority list) and the pattern every consumer
-              // chat surface uses.
-              //
-              // WHAT THIS COSTS, stated rather than discovered: the mid-turn
-              // follow-up queue (CAN-1433) keeps its Enter path, which is how
-              // desktop has always reached it — but `RemoteControlSlateEditor` leaves
-              // Enter on `insertBreak` for a coarse pointer (CAN-1987), so on a
-              // touch device the queue has no affordance while a turn is running.
-              // The draft is untouched and sends the moment the turn ends.
-              trailingSlot={
-                // The desktop composer's own control (`ComposerSendButton`), with
-                // a 44px tap target below `lg`.
-                hideSubmitControl ? undefined : questionPromptOpen &&
-                  question !== null &&
-                  (questionPrompt.skips(composerText) ||
-                    answersQuestion(composerText)) ? (
-                  // An open question owns this slot, even mid-turn: Skip until
-                  // something is answered, then send. Stop returns once the
-                  // question is closed (x or Escape).
-                  questionPrompt.skips(composerText) ? (
-                    <QuestionSkipButton
-                      busy={question.busy}
-                      disabled={
-                        question.locked || question.readOnlyHint !== undefined
+            {/* Voice mode's row holds its own controls (mute, Stop). */}
+            <div className={voiceModeActive ? 'hidden' : 'contents'}>
+              <ChatComposerToolbar
+                capsuleLayout
+                // In the question's text row the controls sit on its one line.
+                inline={composerInline || questionPromptOpen}
+                measureInline
+                dataTestId="remote-control-chat-composer-toolbar"
+                voiceSlot={
+                  voiceMode !== null ? (
+                    <ComposerVoiceModeButton voiceMode={voiceMode} />
+                  ) : undefined
+                }
+                leadingSlot={
+                  plusVisible ? (
+                    <div
+                      data-composer-inline-fixed
+                      data-testid="remote-control-chat-plus-controls"
+                      data-plugin-count={pluginCount}
+                      // The question shows no +, but + stays mounted out of view:
+                      // its menu is the popup @ and / open over the box.
+                      className={
+                        questionPromptOpen
+                          ? 'sr-only'
+                          : composerInline
+                            ? 'relative shrink-0 order-1'
+                            : 'relative shrink-0'
                       }
-                      onSkip={skipQuestion}
+                      inert={questionPromptOpen}
+                    >
+                      <input
+                        ref={fileInputRef}
+                        type="file"
+                        multiple
+                        className="hidden"
+                        data-testid="remote-control-chat-attachment-input"
+                        onChange={(event): void => {
+                          addAttachmentFiles(
+                            Array.from(event.currentTarget.files ?? []),
+                          );
+                          event.currentTarget.value = '';
+                        }}
+                      />
+                      {composerMenu}
+                    </div>
+                  ) : undefined
+                }
+                planMode={
+                  questionPromptOpen
+                    ? undefined
+                    : questionReady
+                      ? buildQuestionReadyChip({
+                          compact: plusCompact,
+                          onOpen: reopenQuestionPrompt,
+                        })
+                      : chatControlsVisible &&
+                          canUsePlanMode &&
+                          effectivePlanMode
+                        ? buildPlanModeChip({
+                            presentation: 'dismissible',
+                            readOnly: false,
+                            disabled: commandsDisabled,
+                            onDisable: togglePlanMode,
+                            compact: plusCompact,
+                            dataTestId: 'remote-control-chat-plan-mode',
+                          })
+                        : workflowChip
+                }
+                // ONE BUTTON IN THIS SLOT, ALWAYS: send when idle, stop while the
+                // turn is running. It used to render both side by side whenever the
+                // host allowed a mid-turn send, which put a second control in the
+                // row at the exact moment the composer was busiest and made Send
+                // look like it had shifted sideways rather than changed meaning.
+                // This is the desktop renderer's trailing-button contract (see
+                // `ChatInput.tsx`'s priority list) and the pattern every consumer
+                // chat surface uses.
+                //
+                // WHAT THIS COSTS, stated rather than discovered: the mid-turn
+                // follow-up queue (CAN-1433) keeps its Enter path, which is how
+                // desktop has always reached it — but `RemoteControlSlateEditor` leaves
+                // Enter on `insertBreak` for a coarse pointer (CAN-1987), so on a
+                // touch device the queue has no affordance while a turn is running.
+                // The draft is untouched and sends the moment the turn ends.
+                trailingSlot={
+                  // The desktop composer's own control (`ComposerSendButton`), with
+                  // a 44px tap target below `lg`.
+                  hideSubmitControl ? undefined : questionPromptOpen &&
+                    question !== null &&
+                    (questionPrompt.skips(composerText) ||
+                      answersQuestion(composerText)) ? (
+                    // An open question owns this slot, even mid-turn: Skip until
+                    // something is answered, then send. Stop returns once the
+                    // question is closed (x or Escape).
+                    questionPrompt.skips(composerText) ? (
+                      <QuestionSkipButton
+                        busy={question.busy}
+                        disabled={
+                          question.locked || question.readOnlyHint !== undefined
+                        }
+                        onSkip={skipQuestion}
+                      />
+                    ) : (
+                      <ComposerSendButton
+                        kind="send"
+                        onSend={() => void handleSendClick()}
+                        disabled={
+                          questionLocked ||
+                          !questionPrompt.canSend(composerText)
+                        }
+                        pending={false}
+                        dataTestId="chat-question-send"
+                        tapTarget="touch"
+                      />
+                    )
+                  ) : turnInFlight ? (
+                    <ComposerSendButton
+                      kind="stop"
+                      onStop={() => void onStop?.()}
+                      disabled={commandsDisabled || onStop === undefined}
+                      dataTestId="remote-control-chat-stop"
+                      tapTarget="touch"
                     />
                   ) : (
                     <ComposerSendButton
                       kind="send"
                       onSend={() => void handleSendClick()}
-                      disabled={
-                        questionLocked || !questionPrompt.canSend(composerText)
-                      }
+                      disabled={sendDisabled}
                       pending={false}
-                      dataTestId="chat-question-send"
+                      dataTestId="remote-control-chat-send"
                       tapTarget="touch"
                     />
                   )
-                ) : turnInFlight ? (
-                  <ComposerSendButton
-                    kind="stop"
-                    onStop={() => void onStop?.()}
-                    disabled={commandsDisabled || onStop === undefined}
-                    dataTestId="remote-control-chat-stop"
-                    tapTarget="touch"
-                  />
-                ) : (
-                  <ComposerSendButton
-                    kind="send"
-                    onSend={() => void handleSendClick()}
-                    disabled={sendDisabled}
-                    pending={false}
-                    dataTestId="remote-control-chat-send"
-                    tapTarget="touch"
-                  />
-                )
-              }
-            />
+                }
+              />
+            </div>
             {/* Without the toolbar's +, `/` and `@` in the draft still open
                 the menu (Workflow mode keeps the editor session). */}
             {plusVisible ? null : composerMenu}

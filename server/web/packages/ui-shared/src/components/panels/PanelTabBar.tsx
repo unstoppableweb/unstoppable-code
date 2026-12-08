@@ -45,7 +45,10 @@ import {
   startPanelTabDrag,
 } from './panel-dnd';
 import { PanelTabLiveReorderContext } from './panel-tab-live-reorder-context';
-import { REPLAY_MASK_CLASS } from '../../lib/replay-privacy';
+import {
+  AUTOCAPTURE_IGNORE_CLASS,
+  REPLAY_MASK_CLASS,
+} from '../../lib/replay-privacy';
 
 /**
  * The optional add-tab affordance of a group's tab bar. The shared layer is
@@ -1198,6 +1201,8 @@ function PanelTabBarComponent({
       isActive || tabIsPinned ? null : (renderTabHoverCard?.(tab) ?? null);
 
     const classNames = ['canopy-panel-tab'];
+    // Click autocapture reads a tab's text past a mask on its children.
+    if (privateTitle) classNames.push(AUTOCAPTURE_IGNORE_CLASS);
 
     // Pinned tabs render in the compact "collapsed" style: icon only, no label
     // or close button, with the full title surfaced in a rich hover tooltip.

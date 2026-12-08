@@ -34,13 +34,7 @@ export const SLACK_TRACKING_WAKE_INTERVAL_MS = 15_000;
 export const SLACK_TRACKING_WAKE_BATCH = 25;
 
 export interface SlackTrackingWakerDeps {
-  /**
-   * The store for one tick: a tick claims rows and clears some by id, so it
-   * uses one table set throughout (CAN-9008).
-   */
-  readonly store: () => Promise<
-    Pick<SlackTrackingWakeStore, 'claimDueWakes' | 'clearWake'>
-  >;
+  readonly store: Pick<SlackTrackingWakeStore, 'claimDueWakes' | 'clearWake'>;
   publish(job: SlackReplyJob): Promise<PublishResult>;
   readonly logger: {
     info(message: string, meta?: Record<string, unknown>): void;
@@ -71,7 +65,7 @@ export function createSlackTrackingWaker(
     let failed = 0;
     let clearFailed = 0;
     try {
-      const store = await deps.store();
+      const { store } = deps;
       const due = await store.claimDueWakes(
         SLACK_TRACKING_WAKE_BATCH,
         SLACK_TRACKING_BACKSTOP_MS,

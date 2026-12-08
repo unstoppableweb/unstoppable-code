@@ -1,14 +1,12 @@
 // ---------------------------------------------------------------------------
-// Slack's reply store on the channel tables (CAN-9008): `reply-store.ts`,
-// statement for statement, over `channel_dispatches` and
-// `channel_dispatch_updates`, for when `canopy-web-slack-channel-tables` is
-// on. The claim, the replay-safe post slots, the result claim and work
-// tracking (CAN-8985) keep their guarantees; every write mirrors the row
-// and its updates back onto the `slack_*` tables in the same transaction.
+// Slack's reply store: the `SlackReplyStore` interface of `reply-store.ts`
+// over `channel_dispatches` and `channel_dispatch_updates`. The claim, the
+// replay-safe post slots, the result claim and work tracking (CAN-8985) keep
+// their guarantees.
 //
-// A message claim takes the same advisory lock (`messageLockKey`) in both
-// modes, so a legacy result claim and a tracked update claim of one message
-// serialize however the flag reads for each.
+// Both message claims take the same advisory lock (`messageLockKey`), so a
+// single-result row's result claim and a tracked update claim of one message
+// serialize.
 // ---------------------------------------------------------------------------
 
 import 'server-only';
@@ -34,21 +32,8 @@ import {
   type SlackUpdateClaim,
   type SlackUpdateReservation,
 } from '../reply-store';
-import { channelEventFilter } from './filters';
 import { SLACK_CHANNEL, slackChannelEventKey, slackEventKeyOf } from './keys';
-import { mirrorDispatches, mirrorUpdatedDispatches } from './mirror-sql';
-import { inSlackWrite, slackEventLock, type SlackTx } from './mode';
-
-function replyWrite<T>(
-  key: SlackEventKey,
-  write: (prisma: SlackTx) => Promise<T>,
-): Promise<T> {
-  return inSlackWrite(slackEventLock(key), async (prisma) => {
-    const result = await write(prisma);
-    await mirrorDispatches(prisma, 'channel', channelEventFilter(key));
-    return result;
-  });
-}
+import { inSlackWrite, type SlackTx } from './write';
 
 const where = slackChannelEventKey;
 
@@ -133,7 +118,7 @@ function guardedWrite(
   extraWhere: Prisma.ChannelDispatchWhereInput,
   data: Prisma.ChannelDispatchUpdateManyMutationInput,
 ): Promise<SlackReplyWrite> {
-  return replyWrite(key, async (prisma) => {
+  return inSlackWrite(async (prisma) => {
     const { count } = await prisma.channelDispatch.updateMany({
       where: { ...where(key), replyClaimToken: token, ...extraWhere },
       data,
@@ -165,7 +150,7 @@ function updateWrite(
   extraWhere: Prisma.ChannelDispatchUpdateWhereInput,
   data: Prisma.ChannelDispatchUpdateUpdateManyMutationInput,
 ): Promise<SlackReplyWrite> {
-  return replyWrite(key, (prisma) =>
+  return inSlackWrite((prisma) =>
     updateWriteIn(prisma, key, token, updateId, extraWhere, data),
   );
 }
@@ -235,7 +220,7 @@ export const CHANNEL_SLACK_REPLY_STORE: SlackReplyStore = {
       messageTs: row.messageId,
       senderUserId: row.senderId,
       userId: row.userId,
-      // A `channel_account_links` id; this job reads links from there too.
+      // A `channel_account_links` id.
       slackAccountLinkId: row.channelAccountLinkId,
       remoteId: row.remoteId,
       relayDeviceId: row.relayDeviceId,
@@ -269,7 +254,7 @@ export const CHANNEL_SLACK_REPLY_STORE: SlackReplyStore = {
     };
   },
   claim: (key, token, leaseMs) =>
-    replyWrite(key, async (prisma): Promise<SlackReplyClaimResult> => {
+    inSlackWrite(async (prisma): Promise<SlackReplyClaimResult> => {
       const claimed = ClaimRowsSchema.parse(
         await prisma.$queryRaw(Prisma.sql`
           UPDATE "channel_dispatches"
@@ -300,14 +285,14 @@ export const CHANNEL_SLACK_REPLY_STORE: SlackReplyStore = {
       };
     }),
   release: (key, token) =>
-    replyWrite(key, async (prisma) => {
+    inSlackWrite(async (prisma) => {
       await prisma.channelDispatch.updateMany({
         where: { ...where(key), replyClaimToken: token },
         data: { replyClaimToken: null, replyClaimedAt: null },
       });
     }),
   reserveFinal: (key, token, kind, now) =>
-    replyWrite(key, async (prisma): Promise<SlackReplyFinalReservation> => {
+    inSlackWrite(async (prisma): Promise<SlackReplyFinalReservation> => {
       const { count } = await prisma.channelDispatch.updateMany({
         where: { ...where(key), replyClaimToken: token, finalKind: null },
         data: { finalKind: kind, finalReservedAt: now },
@@ -355,7 +340,7 @@ export const CHANNEL_SLACK_REPLY_STORE: SlackReplyStore = {
       { finalKind: null, finalReservedAt: null },
     ),
   reserveApproval: (key, token, now) =>
-    replyWrite(key, async (prisma): Promise<SlackReplyApprovalReservation> => {
+    inSlackWrite(async (prisma): Promise<SlackReplyApprovalReservation> => {
       const { count } = await prisma.channelDispatch.updateMany({
         where: {
           ...where(key),
@@ -385,41 +370,37 @@ export const CHANNEL_SLACK_REPLY_STORE: SlackReplyStore = {
     guardedWrite(key, token, {}, { resultExpectedAt: now }),
   claimResultMessage: async (key, token, messageId) => {
     try {
-      return await replyWrite(
-        key,
-        async (tx): Promise<SlackReplyResultClaim> => {
-          const row = await tx.channelDispatch.findUnique({
-            where: keyed(key),
-            select: {
-              chatId: true,
-              replyClaimToken: true,
-              resultMessageId: true,
-            },
-          });
-          if (row === null || row.replyClaimToken !== token)
-            return 'claim_lost';
-          if (row.resultMessageId !== null) {
-            return row.resultMessageId === messageId ? 'claimed' : 'taken';
-          }
-          await tx.$executeRaw(
-            Prisma.sql`SELECT pg_advisory_xact_lock(hashtextextended(${messageLockKey(row.chatId, messageId)}, 0))`,
-          );
-          const update = await tx.channelDispatchUpdate.findUnique({
-            where: { chatId_messageId: { chatId: row.chatId, messageId } },
-            select: { id: true },
-          });
-          if (update !== null) return 'taken';
-          const { count } = await tx.channelDispatch.updateMany({
-            where: {
-              ...where(key),
-              replyClaimToken: token,
-              resultMessageId: null,
-            },
-            data: { resultMessageId: messageId },
-          });
-          return count === 1 ? 'claimed' : 'claim_lost';
-        },
-      );
+      return await inSlackWrite(async (tx): Promise<SlackReplyResultClaim> => {
+        const row = await tx.channelDispatch.findUnique({
+          where: keyed(key),
+          select: {
+            chatId: true,
+            replyClaimToken: true,
+            resultMessageId: true,
+          },
+        });
+        if (row === null || row.replyClaimToken !== token) return 'claim_lost';
+        if (row.resultMessageId !== null) {
+          return row.resultMessageId === messageId ? 'claimed' : 'taken';
+        }
+        await tx.$executeRaw(
+          Prisma.sql`SELECT pg_advisory_xact_lock(hashtextextended(${messageLockKey(row.chatId, messageId)}, 0))`,
+        );
+        const update = await tx.channelDispatchUpdate.findUnique({
+          where: { chatId_messageId: { chatId: row.chatId, messageId } },
+          select: { id: true },
+        });
+        if (update !== null) return 'taken';
+        const { count } = await tx.channelDispatch.updateMany({
+          where: {
+            ...where(key),
+            replyClaimToken: token,
+            resultMessageId: null,
+          },
+          data: { resultMessageId: messageId },
+        });
+        return count === 1 ? 'claimed' : 'claim_lost';
+      });
     } catch (error) {
       if (
         error instanceof Prisma.PrismaClientKnownRequestError &&
@@ -430,7 +411,7 @@ export const CHANNEL_SLACK_REPLY_STORE: SlackReplyStore = {
     }
   },
   reserveResult: (key, token, kind, now) =>
-    replyWrite(key, async (prisma): Promise<SlackReplyApprovalReservation> => {
+    inSlackWrite(async (prisma): Promise<SlackReplyApprovalReservation> => {
       const { count } = await prisma.channelDispatch.updateMany({
         where: { ...where(key), replyClaimToken: token, resultKind: null },
         data: { resultKind: kind, resultReservedAt: now },
@@ -487,7 +468,7 @@ export const CHANNEL_SLACK_REPLY_STORE: SlackReplyStore = {
     return holder !== null;
   },
   complete: (key, token, outcome, now, trackingEnd) =>
-    replyWrite(key, async (prisma): Promise<SlackReplyWrite> => {
+    inSlackWrite(async (prisma): Promise<SlackReplyWrite> => {
       const end = trackingEnd ?? null;
       const rows = IdRowsSchema.parse(
         await prisma.$queryRaw(Prisma.sql`
@@ -512,7 +493,7 @@ export const CHANNEL_SLACK_REPLY_STORE: SlackReplyStore = {
       return rows.length === 1 ? 'ok' : 'claim_lost';
     }),
   startTracking: (key, token, now) =>
-    inSlackWrite(slackEventLock(key), async (tx): Promise<SlackReplyWrite> => {
+    inSlackWrite(async (tx): Promise<SlackReplyWrite> => {
       const { count } = await tx.channelDispatch.updateMany({
         where: { ...where(key), replyClaimToken: token, trackingState: null },
         data: {
@@ -523,8 +504,7 @@ export const CHANNEL_SLACK_REPLY_STORE: SlackReplyStore = {
       });
       if (count !== 1) return 'claim_lost';
       const channelKey = slackChannelEventKey(key);
-      const woken = IdRowsSchema.parse(
-        await tx.$queryRaw(Prisma.sql`
+      await tx.$executeRaw(Prisma.sql`
         UPDATE "channel_dispatches" AS older
            SET "tracking_wake_requested_at" = now()
           FROM "channel_dispatches" AS self
@@ -537,21 +517,11 @@ export const CHANNEL_SLACK_REPLY_STORE: SlackReplyStore = {
            AND older."sent_at" < self."sent_at"
            AND older."tracking_state" = 'active'
            AND older."reply_completed_at" IS NULL
-        RETURNING older."id"
-      `),
-      );
-      await mirrorDispatches(tx, 'channel', channelEventFilter(key), {
-        updates: false,
-      });
-      await mirrorUpdatedDispatches(
-        tx,
-        'channel',
-        woken.map((row) => row.id),
-      );
+      `);
       return 'ok';
     }),
   park: (key, token) =>
-    replyWrite(key, async (prisma): Promise<SlackReplyWrite> => {
+    inSlackWrite(async (prisma): Promise<SlackReplyWrite> => {
       const rows = IdRowsSchema.parse(
         await prisma.$queryRaw(Prisma.sql`
           UPDATE "channel_dispatches"
@@ -569,7 +539,7 @@ export const CHANNEL_SLACK_REPLY_STORE: SlackReplyStore = {
     }),
   claimUpdate: async (key, token, row, messageId) => {
     try {
-      return await replyWrite(key, async (tx): Promise<SlackUpdateClaim> => {
+      return await inSlackWrite(async (tx): Promise<SlackUpdateClaim> => {
         await tx.$executeRaw(
           Prisma.sql`SELECT pg_advisory_xact_lock(hashtextextended(${messageLockKey(row.chatId, messageId)}, 0))`,
         );
@@ -577,14 +547,14 @@ export const CHANNEL_SLACK_REPLY_STORE: SlackReplyStore = {
           where: { ...where(key), replyClaimToken: token },
         });
         if (mine !== 1) return { result: 'claim_lost' };
-        const legacy = await tx.channelDispatch.count({
+        const resultHolders = await tx.channelDispatch.count({
           where: {
             channel: SLACK_CHANNEL,
             chatId: row.chatId,
             resultMessageId: messageId,
           },
         });
-        if (legacy > 0) return { result: 'taken' };
+        if (resultHolders > 0) return { result: 'taken' };
         const existing = await tx.channelDispatchUpdate.findUnique({
           where: { chatId_messageId: { chatId: row.chatId, messageId } },
           select: { ...UPDATE_ROW_SELECT, channelDispatchId: true },
@@ -627,7 +597,7 @@ export const CHANNEL_SLACK_REPLY_STORE: SlackReplyStore = {
     }
   },
   reserveUpdate: (key, token, updateId, now, anyState = false) =>
-    replyWrite(key, async (prisma): Promise<SlackUpdateReservation> => {
+    inSlackWrite(async (prisma): Promise<SlackUpdateReservation> => {
       const { count } = await prisma.channelDispatchUpdate.updateMany({
         where: {
           id: updateId,
@@ -660,7 +630,7 @@ export const CHANNEL_SLACK_REPLY_STORE: SlackReplyStore = {
       { reservedAt: now },
     ),
   confirmUpdate: (key, token, updateId, messageTs, now) =>
-    replyWrite(key, async (tx): Promise<SlackReplyWrite> => {
+    inSlackWrite(async (tx): Promise<SlackReplyWrite> => {
       const { count } = await tx.channelDispatchUpdate.updateMany({
         where: {
           ...updateWhere(key, token, updateId),
@@ -692,7 +662,7 @@ export const CHANNEL_SLACK_REPLY_STORE: SlackReplyStore = {
   setUpdateKind: (key, token, updateId, kind, statusKind) =>
     updateWrite(key, token, updateId, {}, { kind, statusKind }),
   markCardEdited: (key, token, updateId, now) =>
-    replyWrite(key, async (tx): Promise<SlackReplyWrite> => {
+    inSlackWrite(async (tx): Promise<SlackReplyWrite> => {
       const { count } = await tx.channelDispatch.updateMany({
         where: { ...where(key), replyClaimToken: token },
         data: { trackingCardEditedAt: now },
@@ -707,7 +677,7 @@ export const CHANNEL_SLACK_REPLY_STORE: SlackReplyStore = {
       return 'ok';
     }),
   bumpUpdateAttempts: (key, token, updateId) =>
-    replyWrite(key, async (prisma): Promise<number | 'claim_lost'> => {
+    inSlackWrite(async (prisma): Promise<number | 'claim_lost'> => {
       const { count } = await prisma.channelDispatchUpdate.updateMany({
         where: updateWhere(key, token, updateId),
         data: { attempts: { increment: 1 } },
@@ -720,7 +690,7 @@ export const CHANNEL_SLACK_REPLY_STORE: SlackReplyStore = {
       return update === null ? 'claim_lost' : update.attempts;
     }),
   finishUpdate: (key, token, updateId, kind, now) =>
-    replyWrite(key, async (prisma): Promise<SlackReplyWrite> => {
+    inSlackWrite(async (prisma): Promise<SlackReplyWrite> => {
       const { count } = await prisma.channelDispatchUpdate.updateMany({
         where: { ...updateWhere(key, token, updateId), kind: null },
         data: { kind, completedAt: now },
@@ -765,9 +735,8 @@ export const CHANNEL_SLACK_REPLY_STORE: SlackReplyStore = {
 
 export const CHANNEL_SLACK_TRACKING_WAKE_STORE: SlackTrackingWakeStore = {
   requestWake: (userId, chatId) =>
-    inSlackWrite(null, async (prisma) => {
-      const woken = IdRowsSchema.parse(
-        await prisma.$queryRaw(Prisma.sql`
+    inSlackWrite(async (prisma) => {
+      await prisma.$executeRaw(Prisma.sql`
         UPDATE "channel_dispatches"
            SET "tracking_wake_requested_at" = now()
          WHERE "channel" = ${SLACK_CHANNEL}
@@ -780,17 +749,10 @@ export const CHANNEL_SLACK_TRACKING_WAKE_STORE: SlackTrackingWakeStore = {
              AND ("tracking_woken_at" IS NULL
                   OR "tracking_woken_at" < "tracking_wake_requested_at")
            )
-        RETURNING "id"
-      `),
-      );
-      await mirrorUpdatedDispatches(
-        prisma,
-        'channel',
-        woken.map((row) => row.id),
-      );
+      `);
     }),
   claimDueWakes: (limit, backstopMs) =>
-    inSlackWrite(null, async (prisma) => {
+    inSlackWrite(async (prisma) => {
       const rows = WakeRowsSchema.parse(
         await prisma.$queryRaw(Prisma.sql`
           UPDATE "channel_dispatches"
@@ -817,13 +779,6 @@ export const CHANNEL_SLACK_TRACKING_WAKE_STORE: SlackTrackingWakeStore = {
           RETURNING "id", "realm", "event_key", "tracking_woken_at"
         `),
       );
-      if (rows.length > 0) {
-        await mirrorUpdatedDispatches(
-          prisma,
-          'channel',
-          rows.map((row) => row.id),
-        );
-      }
       return rows.flatMap((row) => {
         const key = slackEventKeyOf({
           channel: SLACK_CHANNEL,
@@ -836,11 +791,10 @@ export const CHANNEL_SLACK_TRACKING_WAKE_STORE: SlackTrackingWakeStore = {
       });
     }),
   clearWake: (id, stamp) =>
-    inSlackWrite(null, async (prisma) => {
+    inSlackWrite(async (prisma) => {
       await prisma.channelDispatch.updateMany({
         where: { id, channel: SLACK_CHANNEL, trackingWokenAt: stamp },
         data: { trackingWokenAt: null },
       });
-      await mirrorUpdatedDispatches(prisma, 'channel', [id]);
     }),
 };

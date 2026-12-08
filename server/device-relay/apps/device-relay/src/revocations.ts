@@ -59,7 +59,34 @@ export interface RevocationPullOptions {
   fetch?: typeof fetch;
   intervalMs?: number;
   cycleBudgetMs?: number;
+  /** Injected in tests; the system's monotonic clock and timers otherwise. */
+  timers?: RevocationTimers;
 }
+
+/**
+ * The clock and timers for the cycle budget, the startup budget and the
+ * interval. These are local durations, never compared with a remote
+ * timestamp, so they run on a monotonic clock that wall-clock changes
+ * can't stretch or cut.
+ */
+export interface RevocationTimers {
+  now(): number;
+  /** A signal that aborts after `ms`. */
+  timeout(ms: number): AbortSignal;
+  /** Runs `run` after `ms`; the returned function cancels it. */
+  schedule(run: () => void, ms: number): () => void;
+}
+
+const SYSTEM_TIMERS: RevocationTimers = {
+  now: () => performance.now(),
+  // The monotonic clock reads fractions of a millisecond, and this timeout
+  // takes whole ones: rounding up never cuts a page before its budget.
+  timeout: (ms) => AbortSignal.timeout(Math.ceil(ms)),
+  schedule: (run, ms) => {
+    const timer = setTimeout(run, ms);
+    return () => clearTimeout(timer);
+  },
+};
 
 /** Whether a token for these claims was minted at or before a revocation. */
 export type RevocationMatch = (claims: DeviceRelayTokenClaims) => boolean;
@@ -130,10 +157,11 @@ export function createRevocationList(
   const fetchList = options.fetch ?? fetch;
   const intervalMs = options.intervalMs ?? DEFAULT_REVOCATION_PULL_INTERVAL_MS;
   const cycleBudgetMs = options.cycleBudgetMs ?? REVOCATION_CYCLE_BUDGET_MS;
+  const timers = options.timers ?? SYSTEM_TIMERS;
   const held = new Map<string, number>();
   let cursor = 0;
   let lastCompletedAt: number | null = null;
-  let timer: NodeJS.Timeout | null = null;
+  let cancelTick: (() => void) | null = null;
   let stopped = false;
   const stopping = new AbortController();
   // The newest cutoff evicted over the bound: upgrades minted at or before it
@@ -141,7 +169,7 @@ export function createRevocationList(
   let evictedFloor = Number.NEGATIVE_INFINITY;
 
   const pullPage = async (
-    timeoutMs: number,
+    timeout: AbortSignal,
   ): Promise<{
     entries: Map<string, number>;
     nextAfter: number | null;
@@ -155,10 +183,7 @@ export function createRevocationList(
       const response = await fetchList(url, {
         headers: { authorization: `Bearer ${options.secret}` },
         redirect: 'error',
-        signal: AbortSignal.any([
-          stopping.signal,
-          AbortSignal.timeout(timeoutMs),
-        ]),
+        signal: AbortSignal.any([stopping.signal, timeout]),
       });
       if (!response.ok) {
         logger.warn('device relay revocation pull refused', {
@@ -241,25 +266,32 @@ export function createRevocationList(
   const runCycle = async (
     onPage: (match: RevocationMatch) => void,
   ): Promise<'done' | 'paused' | 'failed'> => {
-    const deadline = Date.now() + cycleBudgetMs;
+    const deadline = timers.now() + cycleBudgetMs;
     const liveAfter = now() - DEVICE_RELAY_TOKEN_TTL_MS;
     for (const [entryKey, revokedAt] of held) {
       if (revokedAt <= liveAfter) held.delete(entryKey);
     }
     for (let first = true; ; first = false) {
       // The first page always runs, so a zero budget still makes progress.
-      const left = first ? REVOCATION_PULL_TIMEOUT_MS : deadline - Date.now();
+      const left = first ? REVOCATION_PULL_TIMEOUT_MS : deadline - timers.now();
       if (left <= 0) {
         logger.warn('device relay revocation cycle did not finish', {
           resumesAfter: cursor,
         });
         return 'paused';
       }
-      const page = await pullPage(Math.min(REVOCATION_PULL_TIMEOUT_MS, left));
+      const timeout = timers.timeout(
+        Math.min(REVOCATION_PULL_TIMEOUT_MS, left),
+      );
+      const page = await pullPage(timeout);
       if (stopped) return 'paused';
       if (page === null) {
         if (!first) {
-          if (Date.now() >= deadline) {
+          // A page cut at what was left of the budget ran out of it, even
+          // when its timer fires a moment before the clock reads the
+          // deadline.
+          const cut = left < REVOCATION_PULL_TIMEOUT_MS && timeout.aborted;
+          if (cut || timers.now() >= deadline) {
             logger.warn('device relay revocation cycle did not finish', {
               resumesAfter: cursor,
             });
@@ -290,7 +322,7 @@ export function createRevocationList(
     size: () => held.size,
     async start(onPage) {
       const tick = async (beforeListening: boolean): Promise<void> => {
-        const startedAt = Date.now();
+        const startedAt = timers.now();
         let status = await runCycle(onPage);
         // Before listening, every page is read: a paused cycle continues,
         // and only a failed first page or the startup budget lets the relay
@@ -303,7 +335,7 @@ export function createRevocationList(
           beforeListening &&
           status === 'paused' &&
           !stopped &&
-          Date.now() < startupDeadline
+          timers.now() < startupDeadline
         )
           status = await runCycle(onPage);
         const age = ageMs();
@@ -314,8 +346,8 @@ export function createRevocationList(
         }
         if (stopped) return;
         // Start to start: a slow cycle shortens the wait, never stacks.
-        const elapsed = Date.now() - startedAt;
-        timer = setTimeout(
+        const elapsed = timers.now() - startedAt;
+        cancelTick = timers.schedule(
           () => void tick(false),
           Math.max(0, intervalMs - elapsed),
         );
@@ -325,8 +357,8 @@ export function createRevocationList(
     stop() {
       stopped = true;
       stopping.abort();
-      if (timer !== null) clearTimeout(timer);
-      timer = null;
+      cancelTick?.();
+      cancelTick = null;
     },
   };
 }

@@ -1,4 +1,5 @@
 import type { SlackLinkAttentionReason } from '@canopy/protocol/settings/account-slack-link';
+import { messagingThisComputerSetupFailedText } from '../messaging/this-computer-setup';
 import type {
   SlackConnectThisComputerRefusal,
   SlackLinkStartRefusal,
@@ -262,49 +263,23 @@ export function slackStartRefusalText(
   }
 }
 
-/** Desktop Connect Slack refusals, after "Connecting didn't finish." */
+/**
+ * Desktop Connect Slack refusals, after "Connecting didn't finish.": the
+ * shared setup's, and Slack's own step's.
+ */
 export function slackConnectRefusalText(
   reason: SlackConnectThisComputerRefusal,
   appName: string,
 ): string {
   switch (reason) {
-    case 'not_enabled':
-      return SLACK_UNAVAILABLE_TEXT;
-    case 'signed_out':
-      return `Log in to ${appName} to connect Slack.`;
     case 'identity_changed':
       return 'Your account changed while connecting. Try again.';
-    case 'personal_account_required':
-      return 'Pairing a computer for agents needs a personal account.';
-    case 'entitlement_denied':
-    case 'feature_disabled':
-    case 'device_relay_not_configured':
-      return "Your account can't pair computers for agents.";
-    case 'entitlement_unavailable':
-      return "Couldn't check your account. Try again.";
-    case 'hosted_pairing_busy':
-      return 'Another pairing is in progress. Try again in a moment.';
-    case 'hosted_capacity':
-      return 'Pairing is busy right now. Try again in a few minutes.';
-    case 'forbidden':
-      return "This computer isn't signed in to this account. Log in again, then try again.";
-    case 'denied':
-      return 'Pairing was declined on this computer.';
-    case 'offline':
-      return "This computer couldn't be reached for pairing. Check your connection and try again.";
-    case 'host_unsupported':
-      return `Update ${appName} to connect Slack.`;
-    case 'timeout':
-      return 'Pairing took too long. Try again.';
-    case 'failed':
-    case 'link_failed':
-      return "Couldn't pair this computer. Try again.";
     case 'too_many_attempts':
       return 'Too many unfinished Slack connections. Wait a few minutes and try again.';
-    case 'rate_limited':
-      return "Couldn't check this computer's login right now. Wait a minute and try again.";
     case 'browser_failed':
       return "Couldn't open your browser. Try again.";
+    default:
+      return messagingThisComputerSetupFailedText(reason, 'slack', appName);
   }
 }
 

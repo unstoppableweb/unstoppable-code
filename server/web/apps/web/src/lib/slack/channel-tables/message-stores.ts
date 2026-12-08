@@ -1,15 +1,11 @@
 // ---------------------------------------------------------------------------
-// Slack's message stores on the channel tables (CAN-9008): the same
-// interfaces as `event-store.ts`, `dispatch-store.ts` and
-// `follow-up-store.ts`, statement for statement, over `channel_events`,
+// Slack's message stores: the interfaces of `event-store.ts`,
+// `dispatch-store.ts` and `follow-up-store.ts` over `channel_events`,
 // `channel_dispatches`, `channel_dispatch_updates` and
-// `channel_setup_notices`, for when `canopy-web-slack-channel-tables` is on.
-// Every write mirrors what it touched back onto the `slack_*` tables in the
-// same transaction, so turning the flag off again loses nothing.
+// `channel_setup_notices`.
 //
 // Rows are addressed by Slack's keys (`keys.ts`); the numeric ids these
-// stores hand out are `channel_*` ids, so a job pins one table set for its
-// whole run (`mode.ts`).
+// stores hand out are `channel_*` ids.
 // ---------------------------------------------------------------------------
 
 import 'server-only';
@@ -38,11 +34,7 @@ import {
   slackReactionTsBound,
   type SlackFollowUpStore,
 } from '../follow-up-store';
-import {
-  channelConversationFilter,
-  channelEventFilter,
-  channelEventsFilter,
-} from './filters';
+import { channelConversationFilter } from './filters';
 import {
   channelEventTypeOfSlack,
   SLACK_CHANNEL,
@@ -51,32 +43,7 @@ import {
   slackEventTypeOfChannel,
   slackRealm,
 } from './keys';
-import {
-  deleteMirroredEventsGone,
-  deleteMirroredNoticesGone,
-  mirrorDispatches,
-  mirrorEvents,
-  mirrorNotice,
-  mirrorUpdatedDispatches,
-} from './mirror-sql';
-import {
-  inSlackWrite,
-  slackEventLock,
-  slackNoticeLock,
-  type SlackTx,
-} from './mode';
-
-/** One write to a `channel_events` row and its mirror, under the event's lock. */
-function eventWrite<T>(
-  key: SlackEventKey,
-  write: (prisma: SlackTx) => Promise<T>,
-): Promise<T> {
-  return inSlackWrite(slackEventLock(key), async (prisma) => {
-    const result = await write(prisma);
-    await mirrorEvents(prisma, 'channel', channelEventFilter(key));
-    return result;
-  });
-}
+import { inSlackWrite, type SlackTx } from './write';
 
 /** The unique-key lookup of a Slack event's channel row. */
 function keyed(key: SlackEventKey) {
@@ -92,6 +59,8 @@ function where(key: SlackEventKey) {
 // Ingress and the sweeper
 // ---------------------------------------------------------------------------
 
+const IdRowsSchema = z.array(z.object({ id: z.bigint() }));
+
 const ClaimedRowsSchema = z.array(
   z.object({
     channel: z.string(),
@@ -103,7 +72,7 @@ const ClaimedRowsSchema = z.array(
 
 export const CHANNEL_SLACK_EVENT_STORE: SlackEventStore = {
   insert: (record) =>
-    eventWrite(record, async (prisma): Promise<'inserted' | 'duplicate'> => {
+    inSlackWrite(async (prisma): Promise<'inserted' | 'duplicate'> => {
       const { count } = await prisma.channelEvent.createMany({
         data: [
           {
@@ -128,7 +97,7 @@ export const CHANNEL_SLACK_EVENT_STORE: SlackEventStore = {
       return count === 1 ? 'inserted' : 'duplicate';
     }),
   markPublished: (key, publishedAt) =>
-    eventWrite(key, async (prisma) => {
+    inSlackWrite(async (prisma) => {
       await prisma.channelEvent.updateMany({
         where: { ...where(key), publishedAt: null },
         data: { publishedAt },
@@ -136,7 +105,7 @@ export const CHANNEL_SLACK_EVENT_STORE: SlackEventStore = {
     }),
   claimPending: async (options) => {
     if (options.limit <= 0) return [];
-    return inSlackWrite(null, async (prisma) => {
+    return inSlackWrite(async (prisma) => {
       const rows = ClaimedRowsSchema.parse(
         await prisma.$queryRaw(Prisma.sql`
           UPDATE "channel_events"
@@ -159,7 +128,7 @@ export const CHANNEL_SLACK_EVENT_STORE: SlackEventStore = {
           RETURNING "channel", "realm", "event_key", "event_type"
         `),
       );
-      const claimed = rows.flatMap((row) => {
+      return rows.flatMap((row) => {
         const key = slackEventKeyOf({
           channel: row.channel,
           realm: row.realm,
@@ -169,37 +138,36 @@ export const CHANNEL_SLACK_EVENT_STORE: SlackEventStore = {
           ? []
           : [{ ...key, eventType: slackEventTypeOfChannel(row.event_type) }];
       });
-      if (claimed.length > 0) {
-        await mirrorEvents(prisma, 'channel', channelEventsFilter(claimed));
-      }
-      return claimed;
     });
   },
-  abandonStale: (createdBefore, now, limit) =>
-    inSlackWrite(null, async (prisma) => {
-      const { count } = await prisma.channelEvent.updateMany({
-        where: {
-          channel: SLACK_CHANNEL,
-          publishedAt: null,
-          abandonedAt: null,
-          createdAt: { lt: createdBefore },
-        },
-        data: { abandonedAt: now },
-        limit,
-      });
-      if (count > 0) {
-        await mirrorEvents(
-          prisma,
-          'channel',
-          Prisma.sql`s."abandoned_at" = ${now} AND s."created_at" < ${createdBefore}`,
-        );
-      }
-      return count;
-    }),
+  abandonStale: async (createdBefore, now, limit) => {
+    if (limit <= 0) return 0;
+    // Oldest first, skipping rows a publisher holds; raw SQL skips Prisma's
+    // `@updatedAt`, so the statement sets it.
+    return inSlackWrite(async (prisma) => {
+      const abandoned = IdRowsSchema.parse(
+        await prisma.$queryRaw(Prisma.sql`
+          UPDATE "channel_events"
+             SET "abandoned_at" = ${now},
+                 "updated_at" = ${now}
+           WHERE "id" IN (
+             SELECT "id" FROM "channel_events"
+              WHERE "channel" = ${SLACK_CHANNEL}
+                AND "published_at" IS NULL
+                AND "abandoned_at" IS NULL
+                AND "created_at" < ${createdBefore}
+              ORDER BY "created_at" ASC
+              LIMIT ${limit}
+              FOR UPDATE SKIP LOCKED
+           )
+          RETURNING "id"
+        `),
+      );
+      return abandoned.length;
+    });
+  },
   clearText: (createdBefore, limit) =>
-    inSlackWrite(null, async (prisma) => {
-      // One statement that names the rows it cleared, so the copy takes only
-      // those.
+    inSlackWrite(async (prisma) => {
       const cleared = ClaimedRowsSchema.parse(
         await prisma.$queryRaw(Prisma.sql`
           UPDATE "channel_events"
@@ -216,28 +184,14 @@ export const CHANNEL_SLACK_EVENT_STORE: SlackEventStore = {
           RETURNING "channel", "realm", "event_key", "event_type"
         `),
       );
-      const keys = cleared.flatMap((row) => {
-        const key = slackEventKeyOf({
-          channel: row.channel,
-          realm: row.realm,
-          eventKey: row.event_key,
-        });
-        return key === null ? [] : [key];
-      });
-      if (keys.length > 0) {
-        await mirrorEvents(prisma, 'channel', channelEventsFilter(keys));
-      }
       return cleared.length;
     }),
   deleteExpired: (createdBefore, limit) =>
-    inSlackWrite(null, async (prisma) => {
+    inSlackWrite(async (prisma) => {
       const { count } = await prisma.channelEvent.deleteMany({
         where: { channel: SLACK_CHANNEL, createdAt: { lt: createdBefore } },
         limit,
       });
-      if (count > 0) {
-        await deleteMirroredEventsGone(prisma, 'channel', createdBefore, limit);
-      }
       return count;
     }),
 };
@@ -300,9 +254,9 @@ export const CHANNEL_SLACK_DISPATCH_EVENT_STORE: SlackDispatchEventStore = {
     };
   },
   claim: (key, token, leaseMs) =>
-    eventWrite(key, async (prisma): Promise<SlackDispatchClaimResult> => {
+    inSlackWrite(async (prisma): Promise<SlackDispatchClaimResult> => {
       const realm = slackRealm(key.teamId, key.appId);
-      // The columns are UTC `timestamp`, as on `slack_events`.
+      // The columns are UTC `timestamp`.
       const claimed = ClaimRowsSchema.parse(
         await prisma.$queryRaw(Prisma.sql`
           UPDATE "channel_events"
@@ -345,14 +299,14 @@ export const CHANNEL_SLACK_DISPATCH_EVENT_STORE: SlackDispatchEventStore = {
       return { ok: false, reason: 'held', remainingMs: miss.remaining_ms };
     }),
   release: (key, token) =>
-    eventWrite(key, async (prisma) => {
+    inSlackWrite(async (prisma) => {
       await prisma.channelEvent.updateMany({
         where: { ...where(key), dispatchClaimToken: token },
         data: { dispatchClaimedAt: null, dispatchClaimToken: null },
       });
     }),
   markSendStarted: (key, token, now) =>
-    eventWrite(key, async (prisma): Promise<SlackClaimedWrite> => {
+    inSlackWrite(async (prisma): Promise<SlackClaimedWrite> => {
       const { count } = await prisma.channelEvent.updateMany({
         where: {
           ...where(key),
@@ -368,8 +322,7 @@ export const CHANNEL_SLACK_DISPATCH_EVENT_STORE: SlackDispatchEventStore = {
       return held === 1 ? 'ok' : 'claim_lost';
     }),
   reserveStatusPost: (key, token, now) =>
-    eventWrite(
-      key,
+    inSlackWrite(
       async (prisma): Promise<'reserved' | 'already_posted' | 'claim_lost'> => {
         const { count } = await prisma.channelEvent.updateMany({
           where: {
@@ -387,7 +340,7 @@ export const CHANNEL_SLACK_DISPATCH_EVENT_STORE: SlackDispatchEventStore = {
       },
     ),
   clearStatusPost: (key, token, stampedAt) =>
-    eventWrite(key, async (prisma) => {
+    inSlackWrite(async (prisma) => {
       await prisma.channelEvent.updateMany({
         where: {
           ...where(key),
@@ -398,7 +351,7 @@ export const CHANNEL_SLACK_DISPATCH_EVENT_STORE: SlackDispatchEventStore = {
       });
     }),
   complete: (key, token, outcome, now) =>
-    eventWrite(key, async (prisma): Promise<SlackClaimedWrite> => {
+    inSlackWrite(async (prisma): Promise<SlackClaimedWrite> => {
       const { count } = await prisma.channelEvent.updateMany({
         where: {
           ...where(key),
@@ -452,8 +405,7 @@ export const CHANNEL_SLACK_DISPATCH_STORE: SlackDispatchStore = {
       messageTs: row.messageId,
       senderUserId: row.senderId,
       userId: row.userId,
-      // A `channel_account_links` id: this store's whole job reads links
-      // from that table too.
+      // A `channel_account_links` id.
       slackAccountLinkId: row.channelAccountLinkId,
       remoteId: row.remoteId,
       relayDeviceId: row.relayDeviceId,
@@ -466,11 +418,7 @@ export const CHANNEL_SLACK_DISPATCH_STORE: SlackDispatchStore = {
     };
   },
   insertMapping: (key, claimToken, insert) =>
-    inSlackWrite(slackEventLock(key), async (prisma) => {
-      const result = await insertMappingIn(prisma, key, claimToken, insert);
-      await mirrorDispatches(prisma, 'channel', channelEventFilter(key));
-      return result;
-    }),
+    inSlackWrite((prisma) => insertMappingIn(prisma, key, claimToken, insert)),
 };
 
 async function insertMappingIn(
@@ -533,13 +481,9 @@ function noticeWhere(key: SlackSetupNoticeKey) {
 
 export const CHANNEL_SLACK_SETUP_NOTICE_STORE: SlackSetupNoticeStore = {
   reserve: (key, reason, now) =>
-    inSlackWrite(slackNoticeLock(key), async (prisma) => {
-      const reservation = await reserveNoticeIn(prisma, key, reason, now);
-      await mirrorNotice(prisma, 'channel', key);
-      return reservation;
-    }),
+    inSlackWrite((prisma) => reserveNoticeIn(prisma, key, reason, now)),
   revert: (key, sentAt, previous) =>
-    inSlackWrite(slackNoticeLock(key), async (prisma) => {
+    inSlackWrite(async (prisma) => {
       const noticeKey = { ...noticeWhere(key), lastSentAt: sentAt };
       if (previous === null) {
         await prisma.channelSetupNotice.deleteMany({ where: noticeKey });
@@ -549,17 +493,13 @@ export const CHANNEL_SLACK_SETUP_NOTICE_STORE: SlackSetupNoticeStore = {
           data: { lastSentAt: previous.sentAt, lastReason: previous.reason },
         });
       }
-      await mirrorNotice(prisma, 'channel', key);
     }),
   prune: (before, limit) =>
-    inSlackWrite(null, async (prisma) => {
+    inSlackWrite(async (prisma) => {
       const { count } = await prisma.channelSetupNotice.deleteMany({
         where: { channel: SLACK_CHANNEL, lastSentAt: { lt: before } },
         limit,
       });
-      if (count > 0) {
-        await deleteMirroredNoticesGone(prisma, 'channel', before, limit);
-      }
       return count;
     }),
 };
@@ -621,8 +561,6 @@ function tsNumeric(column: string): Prisma.Sql {
   );
 }
 
-const IdRowsSchema = z.array(z.object({ id: z.bigint() }));
-
 const WindowRowsSchema = z.array(
   z.object({ open: z.boolean().nullable(), anchor: z.date().nullable() }),
 );
@@ -661,9 +599,8 @@ export const CHANNEL_SLACK_FOLLOW_UP_STORE: SlackFollowUpStore = {
     return row !== undefined && isSlackFollowUpEligible(row, message.eventTime);
   },
   stopConversation: (key, beforeMessageTs, now) =>
-    inSlackWrite(null, async (prisma) => {
-      const stopped = IdRowsSchema.parse(
-        await prisma.$queryRaw(Prisma.sql`
+    inSlackWrite(async (prisma) => {
+      await prisma.$executeRaw(Prisma.sql`
         UPDATE "channel_dispatches"
            SET "follow_ups_stopped_at" = COALESCE("follow_ups_stopped_at", ${now}),
                "updated_at" = now()
@@ -676,14 +613,7 @@ export const CHANNEL_SLACK_FOLLOW_UP_STORE: SlackFollowUpStore = {
             ORDER BY ${tsNumeric('s."message_id"')} DESC
             LIMIT 1
          )
-        RETURNING "id"
-      `),
-      );
-      await mirrorUpdatedDispatches(
-        prisma,
-        'channel',
-        stopped.map((row) => row.id),
-      );
+      `);
     }),
   stopByReaction: async (input) => {
     const bound = slackReactionTsBound(input.eventTime);
@@ -699,9 +629,8 @@ export const CHANNEL_SLACK_FOLLOW_UP_STORE: SlackFollowUpStore = {
                           WHERE u."message_ref" = ${input.replyTs}))
       AND r."sender_id" = ${input.reactorUserId}
     `;
-    await inSlackWrite(null, async (prisma) => {
-      const stopped = IdRowsSchema.parse(
-        await prisma.$queryRaw(Prisma.sql`
+    await inSlackWrite(async (prisma) => {
+      await prisma.$executeRaw(Prisma.sql`
         UPDATE "channel_dispatches"
            SET "follow_ups_stopped_at" = COALESCE("follow_ups_stopped_at", ${input.now}),
                "updated_at" = now()
@@ -720,11 +649,8 @@ export const CHANNEL_SLACK_FOLLOW_UP_STORE: SlackFollowUpStore = {
             ORDER BY ${tsNumeric('m."message_id"')} DESC
             LIMIT 1
          )
-        RETURNING "id"
-      `),
-      );
-      const tracked = IdRowsSchema.parse(
-        await prisma.$queryRaw(Prisma.sql`
+      `);
+      await prisma.$executeRaw(Prisma.sql`
         UPDATE "channel_dispatches" t
            SET "tracking_state" = 'stopped',
                "tracking_wake_requested_at" = now(),
@@ -744,13 +670,7 @@ export const CHANNEL_SLACK_FOLLOW_UP_STORE: SlackFollowUpStore = {
            AND t."sender_id" = c."sender_id"
            AND t."tracking_state" = 'active'
            AND t."reply_completed_at" IS NULL
-        RETURNING t."id"
-      `),
-      );
-      await mirrorUpdatedDispatches(prisma, 'channel', [
-        ...stopped.map((row) => row.id),
-        ...tracked.map((row) => row.id),
-      ]);
+      `);
     });
   },
 };

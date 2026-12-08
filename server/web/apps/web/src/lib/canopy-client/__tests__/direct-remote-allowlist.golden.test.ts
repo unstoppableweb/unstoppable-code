@@ -75,6 +75,10 @@ import {
   directRemoteCapabilities,
 } from '../direct-remote-child';
 import { createWorkspacesCanopyClient } from '../workspaces-canopy-client';
+import type {
+  VoiceCallPeer,
+  VoiceCallPeerEvents,
+} from '@/lib/voice-mode/voice-call-peer';
 import { effectiveDirectCapabilities } from '../direct-capabilities';
 import { WEB_CAPABILITIES } from '../web-capabilities';
 import { cloudCapabilitiesFor } from '../cloud-canopy-client';
@@ -214,8 +218,33 @@ const BRANCH_TARGETS = {
 /** A custom Bot the computer shows (CAN-7400). */
 const CUSTOM_BOT_ID = 'bot_01hzx3k7q8m2v4c6b9n0p1r5st';
 
+/** A voice call's id, as the browser picks it (CAN-8620). */
+const VOICE_CALL_ID = 'call_demo_0123456789';
+
+/** A voice call request's `op`, or null. */
+function voiceCallOp(request: unknown): unknown {
+  return typeof request === 'object' && request !== null && 'op' in request
+    ? request.op
+    : null;
+}
+
+/** The computer's answers on the voice call channel (CAN-8620). */
+function voiceCallReply(request: unknown): unknown {
+  const op = voiceCallOp(request);
+  if (op === 'capabilities')
+    return { version: 2, available: true, iceServers: [], relayOnly: false };
+  if (op === 'start')
+    return {
+      callId: VOICE_CALL_ID,
+      answer: { type: 'answer', sdp: 'v=0 answer' },
+      expiresAt: Date.parse(NOW) + 60_000,
+    };
+  return { ok: true };
+}
+
 /** Replies that let each multi-step branch reach its last channel. */
 const REPLIES: Replies = {
+  [C.voiceCallSignal]: voiceCallReply,
   [C.botsList]: () => ({
     bots: [
       {
@@ -448,6 +477,10 @@ function directComposite(
     botsArchiveSupport: () => 'supported',
     // ...and the schedule impact read a chat close checks first.
     archiveScheduleImpactSupported: () => true,
+    // ...and a chat's workflow run, for its workflow card (CAN-9286).
+    chatWorkflowRunsSupported: () => true,
+    // ...and voice calls from this browser, for voice mode (CAN-8620).
+    voiceCallsSupported: () => true,
     ...(deliveryEditTokensSupported ? { deliveryEditTokensSupported } : {}),
     subscribeConnectionStatus: (handler) => {
       handler({ status: 'active', occurredAt: NOW });
@@ -459,8 +492,28 @@ function directComposite(
     cloud: null,
     remote: { authorityId: directAuthorityId('device-1'), client: child },
     isRemoteCommandEligible: () => true,
+    createVoicePeer: fakeVoicePeer,
   });
   return { child, composite };
+}
+
+/** Voice mode's media side without WebRTC: one candidate, then the offer. */
+function fakeVoicePeer(events: VoiceCallPeerEvents): VoiceCallPeer {
+  return {
+    offer: () => {
+      events.onLocalCandidate({
+        candidate: 'candidate:1 1 udp 1 192.0.2.1 5000 typ host',
+        sdpMid: '0',
+        sdpMLineIndex: 0,
+      });
+      return Promise.resolve('v=0 offer');
+    },
+    accept: () => Promise.resolve(),
+    addRemoteCandidates: () => Promise.resolve(),
+    setMicrophoneEnabled: () => undefined,
+    level: () => 0,
+    close: () => undefined,
+  };
 }
 
 /** An argument whose shape the composite and adapter route on loosely. */
@@ -1289,6 +1342,40 @@ async function runEverything(): Promise<Recorder> {
   await archiveImpact
     .list({ projectId: 'demo-project', worktreeId: 'demo-main' })
     .catch(() => undefined);
+  // A chat's workflow run, by the chat's ids, as its workflow card reads it
+  // (CAN-9286).
+  recorder.current = 'workflowRuns';
+  const scope = {
+    workspaceId: 'demo-project',
+    worktreeId: 'demo-main',
+    chatId: 'chat-1',
+  };
+  if (!composite.workflowRuns?.supports(scope))
+    throw new Error('missing workflowRuns');
+  await composite.workflowRuns.read(scope, 'wf_demo');
+  // Voice mode, as a chat's composer starts, mutes and stops it (CAN-8620):
+  // the call's signaling and the computer's events on the call channels.
+  recorder.current = 'voiceCalls';
+  const voiceTarget = {
+    projectId: 'demo-project',
+    worktreeId: 'demo-main',
+    chatId: 'chat-1',
+  };
+  const voiceMode = composite.voiceMode;
+  if (!voiceMode?.offers(voiceTarget)) throw new Error('missing voiceMode');
+  voiceMode.start({ key: 'voice', target: voiceTarget });
+  // Until the call has started and this side's candidate went out.
+  const iceSent = (): boolean =>
+    recorder.observations.some(
+      (entry) =>
+        entry.channel === C.voiceCallSignal &&
+        voiceCallOp(entry.args?.[0]) === 'ice',
+    );
+  for (let tick = 0; tick < 200 && !iceSent(); tick += 1)
+    await Promise.resolve();
+  if (!iceSent()) throw new Error('voice mode never started its call');
+  voiceMode.setMuted(true);
+  voiceMode.stop();
   // Gap 1 of CAN-6718: every harness setup call and push, through the
   // composite. Replies are not the shapes the readers take, so the calls
   // reject after the transport; only the channel and arguments matter here.

@@ -2,7 +2,8 @@
 // The Slack event sweeper (CAN-7605), run every minute by the
 // `slack-event-sweep` CronJob through `POST /api/internal/slack/events/sweep`.
 //
-// It is the only thing that recovers, clears and deletes `slack_events` rows.
+// It is the only thing that recovers, clears and deletes Slack's
+// `channel_events` rows.
 // One pass:
 //
 // 1. abandons pending rows older than 1 hour (a mention answered that late is
@@ -13,7 +14,7 @@
 //    is disabled;
 // 3. clears the text of rows older than 24 hours and deletes rows older than
 //    7 days, one batch each;
-// 4. deletes setup notice rows (`slack_setup_notices`, CAN-7607) last sent
+// 4. deletes setup notice rows (`channel_setup_notices`, CAN-7607) last sent
 //    more than 2 days ago, one batch.
 //
 // A deleted event takes its dispatch mapping with it (cascade).
@@ -23,9 +24,9 @@ import 'server-only';
 import { loggerFor } from '@/lib/logger';
 import { SLACK_DISPATCH_PUBLISH_TIMEOUT_MS } from './dispatch-publisher';
 import {
-  MODE_SLACK_EVENT_STORE,
-  MODE_SLACK_SETUP_NOTICE_PRUNE,
-} from './channel-tables/stores';
+  CHANNEL_SLACK_EVENT_STORE,
+  CHANNEL_SLACK_SETUP_NOTICE_STORE,
+} from './channel-tables/message-stores';
 import type { SlackSetupNoticeStore } from './dispatch-store';
 import { publishAndStamp, type PublishSlackDispatchJob } from './event-publish';
 import type { ClaimedSlackEvent, SlackEventStore } from './event-store';
@@ -62,9 +63,8 @@ const log = loggerFor('slack/event-sweep');
 
 function defaultDeps(): SlackEventSweepDeps {
   return {
-    // Keyed and bulk calls, so the table set is read per call (CAN-9008).
-    store: MODE_SLACK_EVENT_STORE,
-    notices: MODE_SLACK_SETUP_NOTICE_PRUNE,
+    store: CHANNEL_SLACK_EVENT_STORE,
+    notices: CHANNEL_SLACK_SETUP_NOTICE_STORE,
     publish: async (job) => {
       const { publishSlackDispatchJob } =
         await import('./dispatch-publisher-composition');

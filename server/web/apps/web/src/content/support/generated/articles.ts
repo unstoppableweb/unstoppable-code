@@ -114,6 +114,25 @@ export const SUPPORT_ARTICLES = [
     "body": "When a custom MCP server changes address, update its URL in Unstoppable Code. You can edit the server you already use and check whether the new address responds.\n\n## Before you start\n\n- **Desktop app only.** Use the app on the computer where you saved the server.\n- Start with a custom HTTP MCP server saved on this device. Have the full replacement URL from the service or the person who runs the server.\n\n## Update the saved address\n\n1. Select **Customize** in the sidebar.\n2. Open **MCP servers**.\n3. Open the custom HTTP server whose address you want to change.\n4. From the server details, select **Advanced configuration** (shown as **Edit** in some layouts). The **Edit MCP server** dialog opens with the saved settings.\n5. Replace the address in **URL**. Copy the whole address, including any path after the host name.\n6. Select **Save**. The dialog closes once the app saves the change.\n\n## Test the new address\n\n1. Reopen the same server’s configuration editor.\n2. Under **Config to validate**, select the name of the configuration you want to test.\n3. Select **Test connection**. The dialog shows **Connected** or **Couldn't connect**.\n\nIf you run the connection test while the new URL is still in the form, the app checks the address it has on file for that server. Save the new URL first.\n\n## If the test fails\n\nRead the message in the test result. If the server is unreachable, compare the saved address with the one you received. Correct any differences and select **Save** before testing again.\n\n## Next steps\n\n- [Connect an MCP server](/support/agents-and-models/connect-an-mcp-server)"
   },
   {
+    "slug": "change-desktop-notification-sound",
+    "title": "Change the desktop notification sound",
+    "description": "Choose a sound for desktop notifications in Unstoppable Code, or keep the alerts visible and silence their sound.",
+    "date": "2026-12-05",
+    "author": "mike-standing",
+    "category": "getting-started",
+    "keywords": [
+      "change desktop notification sound",
+      "mute notification sounds",
+      "silent desktop notifications",
+      "Unstoppable Code notification sound",
+      "use the system notification sound",
+      "turn off notification sounds"
+    ],
+    "heroImage": "/support/getting-started/change-desktop-notification-sound/hero.png",
+    "draft": false,
+    "body": "Change the default sound for desktop notifications in Unstoppable Code. Choose **None** to silence alerts that use this setting. A workflow can still send its own audible notification.\n\n## Before you start\n\n- **Desktop app only.** Open the Unstoppable Code desktop app on the computer where you receive the notifications. If you need the desktop app, see [Install the desktop app](/support/getting-started/install-the-app).\n\n## Choose a sound\n\n1. Open **Settings**.\n2. Select **Notifications**.\n3. Under **Show notifications**, turn on **On this computer** if it's off.\n4. Open the **Sound** menu beside **On this computer**.\n5. Choose a sound. The app saves your selection when you choose it.\n\nThe menu offers these choices:\n\n- **System** uses your operating system's default notification sound.\n- **None** keeps eligible desktop alerts visible and sends them silently.\n- Named sounds vary by operating system. Windows shows choices such as **Mail** and **Reminder**.\n\nTo check the result, switch to another app and wait for an event that normally sends you a desktop notification. For example, if you already receive an alert when an agent finishes a task, leave the agent running while you switch to another app and wait for the alert there.\n\n## If the setting doesn't work\n\nIf the sound menu is missing, check **On this computer** under **Show notifications**.\n\nIf you see **Couldn't save this setting. Try again.** after choosing a sound, select your sound again. The app returns to the saved choice when a change fails. If a sound you saved on another operating system is unavailable on this computer, the menu shows **System**. To replace the saved sound, choose a different option.\n\n## Next steps\n\nIf your settings look different, see [Update the app](/support/troubleshooting/update-the-app)."
+  },
+  {
     "slug": "change-interface-scale",
     "title": "Change the interface scale",
     "description": "Make the Unstoppable Code desktop app larger or smaller and restore the standard 100% size from Settings or with a keyboard shortcut.",
@@ -264,6 +283,25 @@ export const SUPPORT_ARTICLES = [
     "heroImage": "/support/agents-and-models/choose-which-harness-runs-a-model/hero.png",
     "draft": false,
     "body": "A harness is the agent program that runs a model and its tools: Claude, Codex, or Cursor. Some models can run on more than one harness. For example, many hosted models that run on AI credits can run on Claude or on Codex. You choose the harness for each model, and you can carry a Claude chat over to Codex, or a Codex chat over to Claude.\n\n## Before you start\n\n- To use the Cursor harness, connect Cursor first. See [Connect your AI models](/support/agents-and-models/connect-claude-codex-or-a-local-model).\n\n## Change the harness from the model picker\n\n1. In the composer, open the model picker. See [Choose a model and effort level](/support/agents-and-models/choose-a-model-and-effort).\n2. Hover over the model. The harness icon at the right of its row turns into **•••**. Select it.\n3. Under **Harness**, choose the harness that should run the model.\n\nThe choice is saved for that model, so new chats that use it start on the harness you picked. The same menu can also show **Usage billing**, where you choose whether this chat runs on your subscription or on **AI Credits**.\n\n## Set the default harness for each model\n\n1. Open **Settings** and go to **Default harness**, in the **Agents** group.\n2. Each column is a harness: **Claude**, **Codex**, and **Cursor**. Each model sits in the column of the harness that runs it.\n3. Drag a model to another column. Or hover over it, select **•••**, and choose **Move to Claude**, **Move to Codex**, or **Move to Cursor**.\n\nTo go back to the recommended harness, choose **Reset to recommended** in the same menu. A model with a lock beside it can run on one harness only, and its tooltip says which one, such as **Managed by Claude**.\n\nChats you've already started keep the harness they started with. Your change applies to new chats.\n\n## Switch a chat that has already started\n\nBefore a chat's first message, you can pick any model. After that, the chat is tied to its harness, so a different harness means a new chat.\n\n**Between Claude and Codex.** When you pick a model that needs the other harness, the app asks whether to start a new chat with the model you picked. Select **Start new chat**. The new chat gets a summary of what you've done so far. Your files aren't changed, and the old chat stays open.\n\nWait for the agent to finish its turn and for any queued messages to send before you switch. If the agent is still working, the picker explains what to finish first.\n\n**Cursor and local models.** A summary can't be carried to or from Cursor or Ollama. When you pick a model that needs a different harness, the app asks, for example, **Start a new chat with the Claude harness?** Select **Start a new chat** to begin fresh. The old chat stays as it is.\n\n## Next steps\n\n- [Choose a model and effort level](/support/agents-and-models/choose-a-model-and-effort)\n- [Set default models](/support/agents-and-models/set-default-models)\n- [Connect your AI models](/support/agents-and-models/connect-claude-codex-or-a-local-model)"
+  },
+  {
+    "slug": "choose-which-shells-appear-in-the-terminal-menu",
+    "title": "Choose which shells appear in the terminal menu",
+    "description": "Show or hide detected shells in Unstoppable Code so the menu for opening a new terminal lists the shells you use.",
+    "date": "2026-12-07",
+    "author": "mike-standing",
+    "category": "projects-and-repos",
+    "keywords": [
+      "show shells in the terminal menu",
+      "hide a terminal shell",
+      "choose a shell for a new terminal",
+      "Unstoppable Code terminal settings",
+      "show Git Bash in the terminal menu",
+      "restore a missing shell"
+    ],
+    "heroImage": "/support/projects-and-repos/choose-which-shells-appear-in-the-terminal-menu/hero.png",
+    "draft": false,
+    "body": "Choose which shells Unstoppable Code offers when you open a terminal. On Windows, you can keep **PowerShell** in the menu and hide **Command Prompt** if it is a shell you rarely need when opening a new terminal.\n\n## Before you start\n\n- **Desktop app only.** Use the [desktop app](/download) on the computer where you want to open the terminal.\n- Open a local project in Unstoppable Code. To add one, see [Start your first project](/support/getting-started/start-your-first-project).\n\n## Show or hide a shell\n\n1. Open **Settings** using the gear beside your name.\n2. Select **Terminal** in the settings sidebar.\n3. Under **Shells**, find the shell you want to show or hide. The rows come from the shell profiles Unstoppable Code detects on your computer.\n4. Turn the switch beside the shell on to show it or off to hide it. The change saves automatically.\n\n## Check the terminal menu\n\n1. Return to your project and select **Add panel** in the main panel bar. If the bar shows **New tab** in place of **Add panel**, select **New tab** (+).\n2. Open **Terminal** and look under **Shells**. A shell you turned on appears by name. Turning every shell off hides the **Shells** section.\n3. When your shell appears in the menu, select it to open a terminal.\n\n## If a shell is missing\n\n- Check the switch first. A shell can still appear under **Shells** in **Settings** when its switch is off, so turn the switch on and reopen the project's **Terminal** menu to check the list again.\n- If the shell is absent from **Shells** in **Settings**, the app did not list it as a detected profile. On Windows, for example, **Git Bash** appears only when the app finds Git Bash on your computer.\n\n## Next steps\n\nTo add a saved command to the same terminal menu, see [Create a terminal preset](/support/projects-and-repos/create-a-terminal-preset)."
   },
   {
     "slug": "comment-on-a-plan",
@@ -799,6 +837,24 @@ export const SUPPORT_ARTICLES = [
     "body": "Open a worktree in your editor when you want to read or edit the same files your agent is working on. A worktree is a checkout of a repository in its own folder, so you can open the files for one task while keeping another task's files separate.\n\n## Before you start\n\n- Use the [Unstoppable Code desktop app](/download) in [Code mode](/support/getting-started/choose-code-or-work-mode).\n- Have a local Code project ready. See [Start your first project](/support/getting-started/start-your-first-project) if you still need to add the project that contains the worktree.\n- Install your editor locally.\n\n## Open the worktree\n\n1. Find your worktrees under **Projects** in the sidebar. If you see your project name instead of its worktrees, expand the project.\n2. Select the worktree. Check its name if you have several worktrees under the same project.\n3. At the top of the worktree, select the downward arrow in the **Open in…** control. In a narrow window, the arrow can sit beside an app icon without a text label.\n4. Select your editor from the menu, such as **VS Code** or **Cursor** if it appears. The editor opens the folder for the selected worktree.\n\nFor a project with more than one repository, the editor opens the worktree folder that contains the repository folders. To work in just one of them, open that repository folder from your editor.\n\nThe app icon is a shortcut. When it shows the editor you last selected, you can open the current worktree there by selecting the icon.\n\n## If you can't open the worktree in your editor\n\nCan't see the control? Try widening the window. When the menu shows **Detecting applications…**, wait for the list to load.\n\nIf your editor is missing from the list or doesn't open, use the worktree's path to open it yourself.\n\n1. Select **Copy path** from the **Open in…** menu.\n2. Open your editor separately.\n3. Paste the path when your editor asks which folder to open.\n\n## Next steps\n\n[Review changes with Changed files](/support/planning-and-review/review-changes-with-changed-files) to see what the agent edited in the worktree."
   },
   {
+    "slug": "open-app-links-in-the-built-in-browser",
+    "title": "Open app links in the built-in browser",
+    "description": "Open web links from a Code worktree in the built-in browser, and check why a link might open in your system browser.",
+    "date": "2026-12-07",
+    "author": "michael-campagnolo",
+    "category": "projects-and-repos",
+    "keywords": [
+      "where app links open",
+      "open web links inside the desktop app",
+      "browser opens outside unstoppable code",
+      "worktree browser panel",
+      "links open in chrome"
+    ],
+    "heroImage": "/support/projects-and-repos/open-app-links-in-the-built-in-browser/hero.png",
+    "draft": false,
+    "body": "Use the built-in browser to open web links from a Code worktree in the Unstoppable Code desktop app. This keeps the page alongside the chat where you found the link.\n\n## Before you start\n\n- [Install the desktop app](/support/getting-started/install-the-app).\n- Use [Code mode](/support/getting-started/choose-code-or-work-mode) and select a worktree on this computer. A worktree is the checkout where you and your agent work on a task.\n\n## Open links from a worktree\n\n1. Select the **Settings** gear in the sidebar.\n2. Select **Browser**.\n3. Enable **Open links in the built-in browser**. For a public website, check that **Only allow local sites** is off.\n4. Select **Back**.\n5. Click a website link in the worktree chat without holding Command or Ctrl, then look for the page in the worktree's **Browser** panel.\n\nTo send website links from your worktree chat to your system browser again, return to **Browser** in **Settings** and turn off **Open links in the built-in browser**.\n\n## If a link opens in your system browser\n\nFirst, return to **Browser** in **Settings** and check that the switch is still on. If the switch is off, turn it on again. Still seeing the link open outside the app? Check the cases below.\n\n- Return to the worktree and try the link from its chat. The app can hand a link to the system browser when there is no selected worktree or when **Settings** is open.\n- GitHub pull request links selected inside the app go to the system browser even with **Open links in the built-in browser** turned on.\n- If **Only allow local sites** is on under **Browser**, links to public sites open in your system browser. Try a page served on this computer, such as your project's running site at `http://localhost:3000` if it uses port 3000.\n\n## Next steps\n\nTo choose where searches from the browser address bar go, see [Change the built-in browser search engine](/support/projects-and-repos/change-the-built-in-browser-search-engine)."
+  },
+  {
     "slug": "organize-a-work-project",
     "title": "Organize a Work project",
     "description": "Keep notes, reusable prompts, files, and standing instructions in a Work project, mark tasks done, and choose how long deleted chats are kept.",
@@ -856,6 +912,24 @@ export const SUPPORT_ARTICLES = [
     "body": "Have the agent write a plan first, so you can agree on the approach before it changes any code. You review the plan in its own panel, ask for changes, and act on it when it's right.\n\n## Before you start\n\n- **Code projects only.** Plans belong to a worktree, so Plan mode is not in Work projects.\n\n## Ask for a plan\n\n1. In a chat in a Code project, select **+** and choose **Plan mode**. You can also type `/plan`. A **Plan** chip appears beside **+** while Plan mode is on.\n2. Describe the change you want, then send.\n\nIf you type a long, multi-step request first, the composer may show **Plan first?** Select **Plan first** to turn on Plan mode and keep your draft.\n\nThe agent works out the approach and writes a plan. When the plan is ready, the composer asks **Implement this plan?**\n\n## Review the plan\n\n1. Select **Open** to read the plan in a panel beside the chat. **Copy**, beside it, copies the plan's Markdown.\n2. Decide what to do:\n   - To ask for changes, type what to change in the row that reads \"No, explain what to do differently\", then send. The agent revises the plan and asks **Implement the revised plan?**\n   - When the plan is right, choose **Yes, implement this plan** or **Run it as a workflow**. See [Implement a plan](/support/planning-and-review/implement-a-plan).\n\nIf you close the prompt, the plan keeps waiting. Select the **Plan ready** chip beside **+** to bring the prompt back.\n\n## Read the plan panel\n\n![The plan panel for a plan titled Add CSV export, with the Document and Diagram tabs, the Latest revision picker, Share, Copy, and Execute, and the Diagram tab showing the Sequence view](/support/planning-and-review/plan-a-change-with-plan-mode/plan-panel.png)\n\n- **Document** shows the plan text.\n- **Diagram** draws the plan as **Sequence** (its steps) and **Current/Planned/Diff** (the code before and after). A **Data model** view appears when the plan changes a data model. If the plan has no diagrams yet, select **Generate diagrams**. Use **Refresh** to redraw them.\n- **Split** opens the diagram in its own panel, so you can read the document and the diagram side by side.\n- Press ⌘F (Ctrl+F on Windows) to find text in the plan or in the diagram.\n\nEach change to the plan is saved as a new revision. To look back, choose a revision in the picker that shows **Latest**. Older revisions are read-only.\n\nEvery plan in the worktree is listed in the **Plans** card in the **Activity** panel, with its revision number and status. Select a plan to open it again.\n\n## Import a plan you already have\n\nYou can track a plan written elsewhere, such as a Markdown file in your repository.\n\n1. In the **Plans** card, select **Import plan**. Once the card lists plans, it's the **+** in the card's header.\n2. In the **Import plan** dialog, find the file. Plans the agent wrote in your chats are under **From your chats**, and other files are under **All files**. You can search, or select **Browse…** to pick any file.\n3. Select a file to preview the title the plan will get.\n4. Select **Import plan**. If the file is already tracked, the button reads **Open plan** instead.\n\nImporting saves a copy, so later edits to the file don't update the plan.\n\nWhen an agent writes a plan file in a chat, a notice above the composer may offer to track it. Select **Track plan** to import it.\n\n## Next steps\n\n- [Comment on a plan](/support/planning-and-review/comment-on-a-plan)\n- [Implement a plan](/support/planning-and-review/implement-a-plan)\n- [What is Plan mode?](/support/planning-and-review/what-is-plan-mode)"
   },
   {
+    "slug": "rename-a-chat-tab",
+    "title": "Rename a chat tab",
+    "description": "Give a chat tab in a local Code project a name you recognize, or clear the custom name to restore the generated one.",
+    "date": "2026-12-07",
+    "author": "michael-campagnolo",
+    "category": "projects-and-repos",
+    "keywords": [
+      "change chat title",
+      "label agent conversations",
+      "name a conversation",
+      "reset chat name",
+      "distinguish parallel chats"
+    ],
+    "heroImage": "/support/projects-and-repos/rename-a-chat-tab/hero.png",
+    "draft": false,
+    "body": "Give a chat tab a name you can recognize when you switch between chats in Unstoppable Code. When one chat is investigating a test failure and another is reviewing a pull request, give each tab a title that describes the result you need.\n\n## Before you start\n\n- Open the desktop app on the computer where your Code project is stored.\n- Select the task that contains your chat in the project sidebar. A task groups the conversations about one piece of work. To open a chat in a new task, see [Start your first task](/support/getting-started/start-your-first-task).\n\n## Rename the tab\n\n1. Open the context menu on the chat tab above the conversation with the right mouse button.\n2. Choose **Rename…**.\n3. Enter the new title in **Name**.\n4. Select **Rename**. The new title appears on the tab.\n\nUse a detail that will help you tell similar chats apart. For example, if two chats investigate failed tests, try \"Payment retry tests\" and \"Sign-in timeout tests\". Put the distinguishing words first so you can recognize the tab even when space is tight.\n\nThe **Name** field accepts up to 256 characters. To keep the current title, select **Cancel**.\n\n## Restore the generated name\n\n1. Open the context menu on the renamed chat tab.\n2. Choose **Rename…**.\n3. Clear **Name**. The generated name appears as a hint in the empty field.\n4. Select **Rename** to use the generated name on the tab again.\n\n## If you don't see the rename option\n\nCheck that you opened the menu on the tab above the conversation and that the tab contains a chat. The sidebar entry has its own menu. The **Rename…** action is unavailable in read-only views.\n\n## Next steps\n\nTo send a follow-up in the chat you just named, see [Use the composer](/support/agents-and-models/use-the-composer)."
+  },
+  {
     "slug": "rename-a-terminal-tab",
     "title": "Rename a terminal tab",
     "description": "Give a terminal tab in your Unstoppable Code task a name you can recognize later.",
@@ -865,6 +939,43 @@ export const SUPPORT_ARTICLES = [
     "heroImage": "/support/projects-and-repos/rename-a-terminal-tab/hero.png",
     "draft": false,
     "body": "Give a terminal a name such as `API server` or `Test watcher` so you can recognize it alongside the other terminals in your task.\n\n## Before you start\n\nOpen a task with a terminal tab in the Unstoppable Code desktop app. Terminal tab renaming is available from version 1.25.0.\n\n## Rename the tab\n\n1. Open the context menu on the terminal tab.\n2. Select **Rename…**.\n3. Enter a new **Terminal name**.\n4. Select **Rename**. Check the tab for the new name.\n\nThe name can also appear when you view the terminal on the web.\n\n## If you don’t see Rename\n\nThe menu offers **Rename…** on terminals grouped under the task, so check that you opened the tab inside that task before looking for the command. If you get an error after the terminal closes, reopen a terminal in the task and name the new tab.\n\n[Unstoppable Code release notes](/changelog)"
+  },
+  {
+    "slug": "resize-two-adjacent-panels",
+    "title": "Resize two adjacent panels",
+    "description": "Drag the divider between two panels in Unstoppable Code to give one more room while keeping both visible.",
+    "date": "2026-12-05",
+    "author": "mike-standing",
+    "category": "projects-and-repos",
+    "keywords": [
+      "resize panels in Unstoppable Code",
+      "drag the panel divider",
+      "resize a split view",
+      "make the terminal panel taller",
+      "make a panel wider",
+      "adjust panel sizes"
+    ],
+    "heroImage": "/support/projects-and-repos/resize-two-adjacent-panels/hero.png",
+    "draft": false,
+    "body": "Drag the divider between two panels to give one more room while keeping both visible. A taller terminal shows more output, so you can keep a test run in view while following the chat above it.\n\n## Before you start\n\n- Open your project in the Unstoppable Code desktop app.\n- Make sure the two panels share an edge. Tabs in the same bar share one area. Look for two separate areas where you can see both panels' contents at once.\n\n## Resize the panels\n\n1. Find the divider. It's the vertical line between side-by-side panels or the horizontal line between stacked panels, and the pointer changes to a resize cursor when you move over it.\n2. Press and hold on the divider.\n3. Drag the divider toward the panel that can spare the space. Drag up to give a terminal below the chat more height, or drag right to give the left panel more width. Watch both panels as you drag.\n4. Release the divider. You can grab the same divider and drag it again after checking how much room each panel has.\n\n## If the divider is missing or stops moving\n\nIf only one panel fills the area because you opened it in full screen, choose **Exit full screen** at the right end of the panel’s tab bar to bring the other panels back into view. Then look for the divider between the two panels you want to resize.\n\nA divider can stop moving when a panel reaches its size limit. If you still need more room, try making the app window wider for panels that sit side by side or taller for panels that are stacked. Then try the same divider again.\n\n## Next steps\n\nOnce you have room to read the output, [search a terminal](/support/projects-and-repos/search-the-terminal) for a command or an error message."
+  },
+  {
+    "slug": "reveal-a-worktree-file-in-finder",
+    "title": "Reveal a worktree file in Finder",
+    "description": "Use Open in Finder from a file row in Unstoppable Code to show the file in its containing folder on your Mac.",
+    "date": "2026-12-05",
+    "author": "michael-campagnolo",
+    "category": "projects-and-repos",
+    "keywords": [
+      "show a repository file in finder",
+      "open containing folder on mac",
+      "locate a local git file",
+      "find a file from a code project",
+      "open in finder from file explorer"
+    ],
+    "heroImage": "/support/projects-and-repos/reveal-a-worktree-file-in-finder/hero.png",
+    "draft": false,
+    "body": "Reveal a file in Finder when you want to see where it lives on your Mac or look at the other files in its folder. A worktree is a separate working copy of a repository, so two worktrees can have files with the same name in different folders.\n\n## Before you start\n\n- **Desktop app only.** Use the [Unstoppable Code desktop app](/download).\n- **macOS only.** These steps use Finder.\n- If you need to add the repository, see [Start your first project](/support/getting-started/start-your-first-project).\n\n## Reveal the file\n\n1. Select the worktree for your task in the project sidebar. Check the name before you look for the file when a project has several worktrees.\n2. Open **File explorer** in the worktree. Use **+** on the main tab strip to add **File explorer**.\n3. Expand the folders until you see the file. Select **Search files** to filter the list by name. Type part of the filename in the filter field.\n4. Open the file row's context menu with a right-click.\n5. Select **Open in Finder**. Finder shows the file in its containing folder.\n\n## If you can't reveal the file\n\nClear the file filter if the file is missing from the list, then check which worktree you selected. For a file that was moved or renamed, select the **Refresh files** arrow above the list. Look for the file in its current folder."
   },
   {
     "slug": "review-changes-with-changed-files",

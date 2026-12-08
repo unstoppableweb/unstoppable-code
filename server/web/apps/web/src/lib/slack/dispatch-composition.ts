@@ -1,5 +1,5 @@
 // ---------------------------------------------------------------------------
-// The Slack dispatch consumer's production wiring (CAN-7607): Prisma stores,
+// The Slack dispatch consumer's production wiring (CAN-7607): the channel stores,
 // the mention resolver, the worker's shared session pool (owned by
 // `worker-composition.ts`, CAN-7608), the bot token read,
 // the Slack Web API client and the reply publisher. The Slack worker loads
@@ -30,13 +30,14 @@ import {
   createPrismaSlackRepliesBudget,
   createSlackRepliesNoteBinding,
 } from './replies-budget';
-import { readSlackTableMode, type SlackTableMode } from './channel-tables/mode';
-import { slackDispatchStoresFor } from './channel-tables/stores';
-import { decryptSlackEventText } from './event-store';
 import {
-  resolveSlackMentionTarget,
-  slackResolverDepsFor,
-} from './link/resolve';
+  CHANNEL_SLACK_DISPATCH_EVENT_STORE,
+  CHANNEL_SLACK_DISPATCH_STORE,
+  CHANNEL_SLACK_FOLLOW_UP_STORE,
+  CHANNEL_SLACK_SETUP_NOTICE_STORE,
+} from './channel-tables/message-stores';
+import { decryptSlackEventText } from './event-store';
+import { resolveSlackMentionTarget } from './link/resolve';
 import {
   closeSlackReplyPublisher,
   publishSlackReplyJob,
@@ -98,12 +99,12 @@ export function createSlackDispatchConsumer(
   const repliesNotes = createSlackRepliesNoteBinding(
     createPrismaSlackRepliesBudget(),
   );
-  // One table set per job (CAN-9008): the resolver's link id is the one the
-  // job's mapping row records.
-  const depsFor = (mode: SlackTableMode): SlackDispatchDeps => ({
-    ...slackDispatchStoresFor(mode),
-    resolve: (input) =>
-      resolveSlackMentionTarget(input, { deps: slackResolverDepsFor(mode) }),
+  const deps: SlackDispatchDeps = {
+    events: CHANNEL_SLACK_DISPATCH_EVENT_STORE,
+    dispatches: CHANNEL_SLACK_DISPATCH_STORE,
+    notices: CHANNEL_SLACK_SETUP_NOTICE_STORE,
+    followUps: CHANNEL_SLACK_FOLLOW_UP_STORE,
+    resolve: (input) => resolveSlackMentionTarget(input),
     markConnectionUsed: (connectionId) => touchConnectionLastUsed(connectionId),
     openSession: (input) =>
       openSlackOrchestratorSession(input, {
@@ -136,11 +137,9 @@ export function createSlackDispatchConsumer(
     now: () => new Date(),
     sleep: abortableSleep,
     newToken: randomUUID,
-  });
-  const deps = { slack: depsFor('slack'), channel: depsFor('channel') };
+  };
   return {
-    handle: async (job, context) =>
-      handleSlackDispatchJob(job, context, deps[await readSlackTableMode()]),
+    handle: (job, context) => handleSlackDispatchJob(job, context, deps),
     closePublisher: closeSlackReplyPublisher,
   };
 }

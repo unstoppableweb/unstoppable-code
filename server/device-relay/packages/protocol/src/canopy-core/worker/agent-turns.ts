@@ -1,5 +1,9 @@
 import { z } from 'zod';
 import { CODEX_SPEEDS } from '../../automations';
+import {
+  AGENT_DELEGATION_INPUT_LIMITS,
+  AGENT_DELEGATION_LINEAGE_DEPTH_LIMIT,
+} from '../../delegation/limits';
 import { THINKING_LEVELS } from '../../thinking';
 import { CanopyQueryRequestMetadataSchema } from '../common';
 import {
@@ -376,13 +380,202 @@ export const WorkerAgentTurnEventSchema = z.discriminatedUnion('kind', [
 export type WorkerAgentTurnEvent = z.output<typeof WorkerAgentTurnEventSchema>;
 export type WorkerAgentTurnEventKind = WorkerAgentTurnEvent['kind'];
 
-export const WorkerAgentSubagentRunParamsSchema = z.strictObject({
-  subagentRunId: id,
-  delegationId: id,
-  runGeneration: count,
-  harnessId: z.string().min(1).max(64),
-  scope: WorkerAgentTurnScopeSchema,
+/*
+ * The portable subagent launch (CAN-9114): what a worker needs to start one
+ * managed subagent run generation without the runner request the owning core
+ * staged in its own process. It follows the turn launch's rules: ids,
+ * references, hashes and bounded text only. The working directory crosses as
+ * a worker root id, the route as a reference with its fingerprint, the Agent's
+ * identity as an artifact id with its manifest hash, capabilities only as the
+ * run's `materializationId`, billing routes by reference, and approval as the
+ * core's admitted decision. The task's
+ * lineage is the trusted parent context, never model arguments.
+ */
+export const WORKER_AGENT_SUBAGENT_LAUNCH_FORMAT =
+  'canopy.agent-subagent-launch.v1';
+export const WORKER_AGENT_SUBAGENT_EXECUTION_MODES = [
+  'background',
+  'foreground',
+] as const;
+export const WORKER_AGENT_SUBAGENT_ISOLATIONS = [
+  'shared_worktree',
+  'worktree',
+] as const;
+export const WORKER_AGENT_SUBAGENT_LAUNCH_LIMITS = Object.freeze({
+  promptBlocks: 64,
+  promptTextChars: AGENT_DELEGATION_INPUT_LIMITS.promptCharacters,
+  descriptionChars: AGENT_DELEGATION_INPUT_LIMITS.descriptionCharacters,
+  nameChars: AGENT_DELEGATION_INPUT_LIMITS.nameCharacters,
+  writePaths: 64,
+  writePathChars: 4_095,
+  maxDepth: AGENT_DELEGATION_LINEAGE_DEPTH_LIMIT - 1,
 });
+
+const subagentText = (max: number): z.ZodString => z.string().min(1).max(max);
+// An opaque artifact id: never a path or a locator.
+const artifactId = id.regex(/^[^/\\\0]+$/);
+// A worktree-relative path: no root, drive, home ('~'), backslash, control
+// character or '..' segment.
+const writePath = z
+  .string()
+  .min(1)
+  .max(WORKER_AGENT_SUBAGENT_LAUNCH_LIMITS.writePathChars)
+  .refine(
+    (path) =>
+      !/^(?:\/|~|[A-Za-z]:)/.test(path) &&
+      !path.includes('\\') &&
+      ![...path].some((char) => char <= '\u001f' || char === '\u007f') &&
+      !path.split('/').includes('..'),
+    { message: 'A write path must be relative to the worktree.' },
+  );
+
+export const WorkerAgentSubagentLaunchSchema = z.strictObject({
+  format: z.literal(WORKER_AGENT_SUBAGENT_LAUNCH_FORMAT),
+  /** The worker root of the child's working directory, never a path. */
+  cwdRootId: id,
+  repoId: id.nullable(),
+  surface: z.enum(WORKER_AGENT_DELEGATION_SURFACES),
+  executionHarness: z.enum(WORKER_AGENT_HARNESSES),
+  delegation: z
+    .strictObject({
+      delegationId: id,
+      runGeneration: positive,
+      launchKey: id,
+      depth: z
+        .number()
+        .int()
+        .min(0)
+        .max(WORKER_AGENT_SUBAGENT_LAUNCH_LIMITS.maxDepth),
+      /** The parent chat turn's user message id; null under a delegated parent. */
+      parentTurnId: id.nullable(),
+      parentDelegationId: id.nullable(),
+      parentRunGeneration: positive.nullable(),
+      toolCallId: id,
+    })
+    .refine(
+      ({ depth, parentDelegationId, parentRunGeneration }) =>
+        depth === 0
+          ? parentDelegationId === null && parentRunGeneration === null
+          : parentDelegationId !== null && parentRunGeneration !== null,
+      {
+        message:
+          'A delegated parent is named exactly when the lineage is nested.',
+      },
+    ),
+  task: z.strictObject({
+    description: subagentText(
+      WORKER_AGENT_SUBAGENT_LAUNCH_LIMITS.descriptionChars,
+    ),
+    name: subagentText(
+      WORKER_AGENT_SUBAGENT_LAUNCH_LIMITS.nameChars,
+    ).nullable(),
+    executionMode: z.enum(WORKER_AGENT_SUBAGENT_EXECUTION_MODES),
+    contextPolicy: z.literal('task_only'),
+    isolation: z.enum(WORKER_AGENT_SUBAGENT_ISOLATIONS),
+    writePaths: z
+      .array(writePath)
+      .max(WORKER_AGENT_SUBAGENT_LAUNCH_LIMITS.writePaths),
+    allowNestedDelegation: z.boolean(),
+  }),
+  model: z.strictObject({
+    selectedModelId: z.string().min(1).max(256),
+    runtimeModelId: z.string().min(1).max(256),
+    /** The route's effective thinking level; null when the model has none. */
+    thinkingLevel: z.enum(THINKING_LEVELS).nullable(),
+    fastMode: z.boolean().nullable(),
+  }),
+  /** The route captured at spawn, by reference; the worker refuses a drifted one. */
+  route: z.strictObject({
+    routeId: id.nullable(),
+    runnerRegistrationId: id,
+    runtimeKind: id,
+    runtimeVersion: id,
+    adapterVersion: id,
+    assignmentRevision: id,
+    policyRevision: id,
+    capabilitySnapshotHash: id,
+    capabilityGeneration: count,
+  }),
+  /**
+   * The configured Agent's identity and system prompt, by artifact id. A
+   * serving worker never reads capabilities from it: capabilities, including a
+   * legacy Agent artifact's, cross only as the run's `materializationId`.
+   */
+  agent: z
+    .strictObject({
+      artifactId,
+      formatVersion: z.union([z.literal(1), z.literal(2)]),
+      manifestHash: id,
+    })
+    .nullable(),
+  approval: z.strictObject({
+    mode: z.enum(WORKER_AGENT_APPROVAL_MODES),
+    /** The approval authority revision the core evaluated against. */
+    policyRevision: count,
+    /** The core's admitted approval decision; rules are read through the core. */
+    admissionId: id,
+  }),
+  session: z.strictObject({
+    /** The child's provider conversation to resume, or null for a fresh one. */
+    providerSessionId: z.string().min(1).max(512).nullable(),
+  }),
+  /** The work owner bound when the parent was admitted; null for the live context. */
+  executionContext: executionContext.nullable(),
+  billing: z.strictObject({
+    routes: z
+      .array(
+        z.strictObject({
+          kind: z.enum(WORKER_AGENT_ROUTE_KINDS),
+          routeId: id,
+        }),
+      )
+      .max(WORKER_AGENT_TURN_LAUNCH_LIMITS.routes),
+  }),
+  effectivePermission: z.literal('read-only'),
+  prompt: z.strictObject({
+    blocks: z
+      .array(
+        z.strictObject({
+          type: z.literal('text'),
+          text: subagentText(
+            WORKER_AGENT_SUBAGENT_LAUNCH_LIMITS.promptTextChars,
+          ),
+        }),
+      )
+      .min(1)
+      .max(WORKER_AGENT_SUBAGENT_LAUNCH_LIMITS.promptBlocks),
+  }),
+});
+export type WorkerAgentSubagentLaunch = z.output<
+  typeof WorkerAgentSubagentLaunchSchema
+>;
+
+export const WorkerAgentSubagentRunParamsSchema = z
+  .strictObject({
+    subagentRunId: id,
+    delegationId: id,
+    /** Generations start at 1 when the broker spawns a delegate. */
+    runGeneration: positive,
+    harnessId: z.string().min(1).max(64),
+    scope: WorkerAgentTurnScopeSchema,
+    /** A `worker.catalog.materialize` result (CAN-4123) for the child's overlay; null or absent until a launch carries one. */
+    materializationId: id.nullable().optional(),
+    /**
+     * The portable launch (CAN-9114). Absent, the worker serves only a run its
+     * own process staged, and refuses any other with `worker.agent.runLaunchUnavailable`.
+     */
+    launch: WorkerAgentSubagentLaunchSchema.optional(),
+  })
+  .refine(
+    ({ delegationId, runGeneration, launch }) =>
+      !launch ||
+      (launch.delegation.delegationId === delegationId &&
+        launch.delegation.runGeneration === runGeneration),
+    {
+      message:
+        "A launch must name the run's own delegation id and run generation.",
+    },
+  );
 export type WorkerAgentSubagentRunParams = z.output<
   typeof WorkerAgentSubagentRunParamsSchema
 >;
@@ -480,10 +673,64 @@ export const WorkerAgentTurnEventsEndSchema = CanopyStreamEndSchema.extend({
   error: WorkerAgentTurnEventsErrorSchema.nullable(),
 });
 
+/*
+ * `worker.agent.subagent.events` (CAN-9114): a subagent run generation's
+ * delegation events for an owning core in another process. In process, the
+ * runner hands each event to the broker directly; across a binding, the core
+ * opens this stream for the run it dispatched and receives the same events,
+ * in order, each as the JSON of one `AgentDelegationEvent`.
+ */
+export const WORKER_AGENT_SUBAGENT_EVENT_PAYLOAD_FORMAT =
+  'canopy.delegation-event.v1';
+
+export const WorkerAgentSubagentEventsParamsSchema = z.strictObject({
+  subagentRunId: id,
+  /**
+   * The last cursor the core received, to resume after it; the same rules as
+   * `worker.agent.turn.events`.
+   */
+  cursor: CanopyStreamCursorSchema.nullable().optional(),
+  _meta: CanopyQueryRequestMetadataSchema.optional(),
+});
+export type WorkerAgentSubagentEventsParams = z.output<
+  typeof WorkerAgentSubagentEventsParamsSchema
+>;
+
+const subagentEventBase = { subagentRunId: id, sequence: count };
+export const WorkerAgentSubagentEventSchema = z.discriminatedUnion('kind', [
+  z.strictObject({
+    ...subagentEventBase,
+    kind: z.literal('delegation'),
+    format: z.literal(WORKER_AGENT_SUBAGENT_EVENT_PAYLOAD_FORMAT),
+    payload: transcriptPayload,
+  }),
+  z.strictObject({
+    ...subagentEventBase,
+    kind: z.literal('terminal'),
+    outcome: z.enum(WORKER_AGENT_TURN_OUTCOMES),
+  }),
+]);
+export type WorkerAgentSubagentEvent = z.output<
+  typeof WorkerAgentSubagentEventSchema
+>;
+
 /** Exported for explicit composition; no host registers it yet (CAN-6995 S1b, S5). */
 export const WORKER_AGENT_RUN_STREAM_DEFINITIONS = defineCanopyStreamRegistry(
   'worker',
   {
+    'worker.agent.subagent.events': defineCanopyStream({
+      plane: 'worker',
+      domain: 'agent',
+      version: 1,
+      placement: 'target-selectable',
+      idempotency: 'inherent',
+      requiredGrants: [WORKER_AGENT_GRANTS.execute],
+      params: WorkerAgentSubagentEventsParamsSchema,
+      openResult: WorkerAgentTurnEventsOpenResultSchema,
+      item: WorkerAgentSubagentEventSchema,
+      end: WorkerAgentTurnEventsEndSchema,
+      error: WorkerAgentTurnEventsErrorSchema,
+    }),
     'worker.agent.turn.events': defineCanopyStream({
       plane: 'worker',
       domain: 'agent',

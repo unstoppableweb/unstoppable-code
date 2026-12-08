@@ -96,6 +96,7 @@ import {
 import { notificationSpaceProvenanceSchema } from '@canopy/protocol/space-notifications';
 import { isDeviceId } from '@canopy/protocol/device-relay';
 import { prisma } from '@/lib/prisma';
+import { isWriteConflict } from '@/lib/prisma-serializable';
 import { resolveTrackedWorkspaceAccess } from '@/lib/tracked-workspaces/tracked-workspace-authorizer';
 import { loggerFor } from '@/lib/logger';
 import {
@@ -3166,6 +3167,17 @@ export async function assertTargetMatchesSourceOrganization(
   return true;
 }
 
+/** Ingest transaction attempts, counting the first. */
+const INGEST_MAX_ATTEMPTS = 3;
+
+/** 50–100 ms after the first abort, 100–150 ms after the second. */
+function delayBeforeIngestRetry(attempt: number): Promise<void> {
+  const ms = 50 * attempt + Math.floor(Math.random() * 50);
+  return new Promise((resolve) => {
+    setTimeout(resolve, ms);
+  });
+}
+
 export async function ingestTelemetry(
   user: CurrentCanopyApiUser,
   bodyText: string,
@@ -3223,6 +3235,13 @@ export async function ingestTelemetry(
   // from a fresh boundary, where the lookups observe the winner. One retry:
   // the second attempt cannot lose the same race to a row that now exists,
   // and any other failure surfaces unchanged.
+  //
+  // A deadlock or serialization abort is replayed too, up to
+  // INGEST_MAX_ATTEMPTS in all with a short jittered wait. The Statistics
+  // rollup triggers (docs/telemetry-rollups.md) make concurrent ingests by one
+  // author share rollup rows, and each turn is its own statement, so two
+  // ingests can lock them in opposite orders. Postgres aborts one and rolls it
+  // back whole, so it replays like the conflict retry above.
   const runIngestTransaction = async (): Promise<{
     result: TelemetryIngestResponse;
     touchedWorktreeIds: number[];
@@ -3441,22 +3460,26 @@ export async function ingestTelemetry(
     };
   };
 
-  let ingest: Awaited<ReturnType<typeof runIngestTransaction>>;
-  try {
-    ingest = await runIngestTransaction();
-  } catch (error) {
-    if (
-      !isPullRequestIdentityConflict(error) &&
-      !isPullRequestStorageKeyConflict(error)
-    ) {
-      rememberPermanentWriteField(error, request);
-      throw error;
-    }
+  let ingest: Awaited<ReturnType<typeof runIngestTransaction>> | undefined;
+  let pullRequestRaceRetried = false;
+  for (let attempt = 1; ingest === undefined; attempt += 1) {
     try {
       ingest = await runIngestTransaction();
-    } catch (retryError) {
-      rememberPermanentWriteField(retryError, request);
-      throw retryError;
+    } catch (error) {
+      const pullRequestRace =
+        !pullRequestRaceRetried &&
+        (isPullRequestIdentityConflict(error) ||
+          isPullRequestStorageKeyConflict(error));
+      const writeConflict = isWriteConflict(error);
+      if (
+        attempt >= INGEST_MAX_ATTEMPTS ||
+        (!pullRequestRace && !writeConflict)
+      ) {
+        rememberPermanentWriteField(error, request);
+        throw error;
+      }
+      if (pullRequestRace) pullRequestRaceRetried = true;
+      if (writeConflict) await delayBeforeIngestRetry(attempt);
     }
   }
   const {

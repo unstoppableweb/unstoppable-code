@@ -9,6 +9,13 @@ import {
   toCanopyInitializeError,
 } from '../handshake';
 import { canonicalInitializeResult } from './fixtures/canonical-core';
+import { createInMemoryFramedPair } from '@canopy/core-transport';
+import {
+  CORE_ERROR_REFERENCE_CAPABILITY,
+  CORE_TRANSPORT_INSTRUCTION_DEFINITIONS,
+} from '@canopy/protocol/canopy-core';
+import { createCanopyClient } from '../index';
+import { FakeLeaseCore } from './fixtures/lease-core';
 
 const accept = { protocolVersions: [1], connectionId: 'conn-1' } as const;
 
@@ -313,5 +320,63 @@ describe('client errors', () => {
     const cancelled = toCanopyClientError(longAbort);
     expect(cancelled.payload.kind).toBe('cancelled');
     expect(cancelled.message).toHaveLength(4_096);
+  });
+});
+
+describe('failure references a connection asked for (CAN-8606)', () => {
+  const REFUSAL = {
+    kind: 'unavailable',
+    message: 'The lease is busy.',
+    referenceId: 'ERR-0123ABCD',
+    retry: { kind: 'never' },
+  } as const;
+
+  async function refused(capabilities: readonly string[]): Promise<unknown> {
+    const core = new FakeLeaseCore();
+    core.script('core.client.lease.acquire', REFUSAL);
+    const { client: connection, server } = await createInMemoryFramedPair();
+    core.serve(server);
+    const client = await createCanopyClient({
+      connection,
+      clientName: 'reference-test',
+      clientVersion: '1.0.0',
+      clientCapabilities: capabilities,
+      definitions: {
+        queries: {},
+        instructions: CORE_TRANSPORT_INSTRUCTION_DEFINITIONS,
+        streams: {},
+      },
+    });
+    try {
+      return await client
+        .instruction('core.client.lease.acquire', {
+          clientInstanceId: 'reference-test:1',
+          interfaceKind: 'desktop',
+          label: 'Reference test',
+          interactive: false,
+          foreground: false,
+          renewalIntervalMs: 15_000,
+          _meta: { idempotencyKey: 'acquire-1' },
+        })
+        .then(
+          () => undefined,
+          (error: unknown) => error,
+        );
+    } finally {
+      await client.close();
+    }
+  }
+
+  it('keeps a refusal reference only on a connection that announced it decodes them', async () => {
+    const asked = await refused([CORE_ERROR_REFERENCE_CAPABILITY]);
+    expect(asked).toBeInstanceOf(CanopyClientError);
+    expect((asked as CanopyClientError).payload).toEqual(REFUSAL);
+    const unasked = await refused([]);
+    expect(unasked).toBeInstanceOf(CanopyClientError);
+    expect((unasked as CanopyClientError).payload).toEqual({
+      kind: REFUSAL.kind,
+      message: REFUSAL.message,
+      retry: REFUSAL.retry,
+    });
   });
 });

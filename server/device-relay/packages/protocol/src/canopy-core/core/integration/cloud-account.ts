@@ -73,7 +73,7 @@ export const CoreCloudAccountConnectWithKeyResultSchema = z.strictObject({
 });
 
 export const CoreCloudAccountDisconnectParamsSchema = z.strictObject({
-  /** From custody.get; omitted by older clients. */
+  /** From custody.get; a disconnect without it is answered `fenceRequired`. */
   expectedCredentialGeneration: z.number().int().nonnegative().optional(),
 });
 export const CoreCloudAccountDisconnectResultSchema = z.strictObject({
@@ -122,6 +122,7 @@ export const CORE_CLOUD_ACCOUNT_CONNECT_WITH_KEY_ERROR_CODES = [
 export const CORE_CLOUD_ACCOUNT_DISCONNECT_ERROR_CODES = [
   'core.integration.cloudAccount.localOnly',
   'core.integration.cloudAccount.storageUnavailable',
+  'core.integration.cloudAccount.fenceRequired',
 ] as const;
 
 export const CORE_CLOUD_ACCOUNT_RESET_UNREADABLE_ERROR_CODES = [

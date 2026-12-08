@@ -11,9 +11,16 @@ import {
 
 /** A ref name or full object id; never a revision expression or command option. */
 export function isWorkerGitFactRef(value: string): boolean {
+  return value.length <= 256 && isWorkerGitFactRefShape(value);
+}
+
+/**
+ * The shape rules of {@link isWorkerGitFactRef} without its length cap, for a
+ * ref the daemon derives from HEAD rather than one a caller supplies.
+ */
+export function isWorkerGitFactRefShape(value: string): boolean {
   return (
     value.length > 0 &&
-    value.length <= 256 &&
     !value.startsWith('-') &&
     !value.startsWith('/') &&
     !value.endsWith('/') &&
@@ -49,13 +56,12 @@ export const WorkerGitFactScopeSchema = WorkerGitCheckoutScopeSchema.partial({
 });
 export type WorkerGitFactScope = z.output<typeof WorkerGitFactScopeSchema>;
 const repositoryParams = z.strictObject({ scope: WorkerGitFactScopeSchema });
+export const WORKER_GIT_FACT_ERROR_CODES = [
+  'worker.git.facts.invalidScope',
+  'worker.git.facts.scopeUnsupported',
+] as const;
 const queryError = CanopyErrorPayloadSchema.extend({
-  code: z
-    .enum([
-      'worker.git.facts.invalidScope',
-      'worker.git.facts.scopeUnsupported',
-    ])
-    .optional(),
+  code: z.enum(WORKER_GIT_FACT_ERROR_CODES).optional(),
   retry: CanopyQueryRetryDirectiveSchema,
 });
 

@@ -317,6 +317,9 @@ a watchdog every quarter `renewAfterMs` renew at once after a wall-clock jump.
   registrations. A new id, `notifyEvicted` for the current lease, or a renew
   `notFound`/`invalidState` replays them; evictions omit `previousLeaseId`.
   One `revisionConflict` renews again; a second re-acquires.
+- `onActive` runs each time an acquire, re-acquire or reconnect makes the
+  lease active on the adopted client, the same id included; renewals do not
+  call it. A host that follows streams on the client re-opens them there.
 - Acquire, renew and reconnect each run as one delivery under the shared
   policy, bounded by `deliveryTimeoutMs` (default 30 s). Only fitting
   directives replay: acquire on `same_idempotency_key` with its key, renew

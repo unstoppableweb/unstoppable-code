@@ -27,6 +27,13 @@ const PART_KIND_FLAGS: Record<RemoteControlChatPart['kind'], true> = {
   account_switch: true,
   mods_skipped: true,
   voice_turn: true,
+  hook_start: true,
+  automation_start: true,
+  terminal_sync_warning: true,
+  revert: true,
+  rebase_resolution: true,
+  pull_request_workflow: true,
+  safety_denial: true,
 };
 const PART_KINDS: ReadonlySet<string> = new Set(Object.keys(PART_KIND_FLAGS));
 

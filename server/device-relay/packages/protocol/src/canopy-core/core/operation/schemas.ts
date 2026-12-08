@@ -35,7 +35,9 @@ export const OperationKindSchema = z
   .regex(PLANE_QUALIFIED_NAME);
 
 /** How finished work failed, in the shape of an operation error payload. */
-export const OperationFailureSchema = CanopyErrorPayloadSchema.extend({
+export const OperationFailureSchema = CanopyErrorPayloadSchema.omit({
+  referenceId: true,
+}).extend({
   code: z.string().max(512).regex(PLANE_QUALIFIED_NAME).optional(),
 });
 export type OperationFailure = z.output<typeof OperationFailureSchema>;

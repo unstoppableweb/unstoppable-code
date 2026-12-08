@@ -194,7 +194,7 @@ export const CORE_CATALOG_SOURCE_CODES = {
   ],
 } as const;
 
-/** Served by the desktop dispatcher only (CAN-4123); kept out of the composed registries. */
+/** Served by the desktop dispatcher (CAN-4123) and the daemon's read-only host (CAN-9057); kept out of the composed registries. */
 export const CORE_CATALOG_SOURCE_QUERY_DEFINITIONS = defineCanopyQueryRegistry(
   'core',
   {

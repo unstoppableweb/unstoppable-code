@@ -24,6 +24,7 @@ import { SCRIPT_ACTIONS_CHANNELS } from '../script-actions';
 export const REMOTE_IPC_CHANNELS = {
   homeListBranchTargets: 'home:list-branch-targets',
   activityFileDiff: 'activity:file-diff',
+  activityReadChatWorkflowRun: 'activity:read-chat-workflow-run',
   activityStopBgProcess: 'activity:stop-bg-process',
   // Harness setup (gap 1 of CAN-6718): the managed Antigravity CLI.
   antigravityRuntimeCancel: 'antigravity-runtime:cancel',
@@ -281,6 +282,10 @@ export const REMOTE_IPC_CHANNELS = {
   worktreeSummaryGenerating: 'worktree-summary:generating',
   worktreeSummaryRefresh: 'worktree-summary:refresh',
   worktreeSummaryUpdated: 'worktree-summary:updated',
+  // Voice calls from a phone or a browser (CAN-8470, CAN-8620); values match
+  // `VOICE_CALL_*_CHANNEL` in ./voice-call.
+  voiceCallSignal: 'voice-call:signal',
+  voiceCallEvent: 'voice-call:event',
 } as const;
 
 export type RemoteIpcChannelKey = keyof typeof REMOTE_IPC_CHANNELS;

@@ -14,8 +14,9 @@
  * message, so it starts one turn, and answers the same message ID; a token is
  * held to its rate limit; a token reads only its own messages; the answer the
  * core posts is returned once as the reply and is delivered to the callback
- * signed with a key the token's holder derives; and a failed delivery is
- * retried with backoff and given up after its last attempt.
+ * signed with a key the token's holder derives; a failed delivery is
+ * retried with backoff and given up after its last attempt; and a workflow
+ * token (a workflow webhook's) is refused at these message endpoints.
  *
  * What it does not prove: the Prisma SQL (the claim query runs against a
  * fake), the channel core's dispatch and reply (the channel core golden pins
@@ -43,6 +44,8 @@ interface TokenRow {
   lastUsedAt: Date | null;
   revokedAt: Date | null;
   createdAt: Date;
+  /** Absent for the tokens settings creates: the column defaults to `message`. */
+  purpose?: string;
 }
 
 interface MessageRow {
@@ -138,10 +141,13 @@ const fakePrisma = {
   channelWebhookToken: {
     findUnique: async ({ where }: { where: Record<string, string> }) =>
       tokenView(
-        db.tokens.find((row) =>
-          where.tokenHash !== undefined
-            ? row.tokenHash === where.tokenHash
-            : row.externalId === where.externalId,
+        db.tokens.find(
+          (row) =>
+            (where.tokenHash !== undefined
+              ? row.tokenHash === where.tokenHash
+              : row.externalId === where.externalId) &&
+            (where.purpose === undefined ||
+              (row.purpose ?? 'message') === where.purpose),
         ),
       ),
     findMany: async () => [],
@@ -572,6 +578,24 @@ describe('tokens', () => {
       },
     });
     nothingRecorded();
+  });
+
+  it('refuses a workflow token at the message endpoints, recording nothing', async () => {
+    const { secret } = await newToken();
+    const row = db.tokens[0];
+    if (row === undefined) throw new Error('no token');
+    row.purpose = 'workflow';
+    const sent = await sendWebhookMessage(
+      { bearer: secret, idempotencyKey: null, body: { text: 'hello' } },
+      sendDeps,
+    );
+    expect(sent.status).toBe(401);
+    nothingRecorded();
+    const status = await readWebhookMessageStatus({
+      bearer: secret,
+      messageId: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+    });
+    expect(status.status).toBe(401);
   });
 
   it("refuses another person's revoke", async () => {

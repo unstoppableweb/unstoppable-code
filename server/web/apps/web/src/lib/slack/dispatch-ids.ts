@@ -31,7 +31,7 @@ function derivedUuid(purpose: string, ...parts: readonly string[]): string {
 
 /** The sender's tab for one Slack thread. */
 export function slackTabChatId(input: {
-  /** The install workspace (`slack_events.team_id`). */
+  /** The install workspace the event arrived through. */
   readonly teamId: string;
   readonly channelId: string;
   /** The root of the thread. */

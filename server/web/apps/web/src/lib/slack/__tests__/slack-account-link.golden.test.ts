@@ -483,14 +483,20 @@ class MemoryLinkStore implements SlackLinkStore {
           return row ? { ...row } : null;
         },
       },
-      slackAccountLink: {
+      channelAccountLink: {
         findFirst: async ({
           where,
         }: {
-          where: { externalId: string; userId: number; unlinkedAt: null };
+          where: {
+            channel: 'slack';
+            externalId: string;
+            userId: number;
+            unlinkedAt: null;
+          };
         }) => {
           const link = this.state.links.find(
             (l) =>
+              where.channel === 'slack' &&
               linkExternalId(l) === where.externalId &&
               l.userId === where.userId &&
               l.unlinkedAt === null,
@@ -503,11 +509,14 @@ class MemoryLinkStore implements SlackLinkStore {
           where,
           data,
         }: {
-          where: { id: number; unlinkedAt: null };
+          where: { id: number; channel: 'slack'; unlinkedAt: null };
           data: { agentRemoteIdentityId: number };
         }) => {
           const link = this.state.links.find(
-            (l) => l.id === where.id && l.unlinkedAt === null,
+            (l) =>
+              where.channel === 'slack' &&
+              l.id === where.id &&
+              l.unlinkedAt === null,
           );
           if (!link) return { count: 0 };
           link.agentRemoteIdentityId = data.agentRemoteIdentityId;

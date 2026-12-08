@@ -356,6 +356,7 @@ export function SecretRequestPrompt({
   const helperId = useId();
   const appName = useChatAppName();
   const rootRef = useRef<HTMLDivElement | null>(null);
+  const scrollRef = useRef<HTMLDivElement | null>(null);
   const firstFieldRef = useRef<HTMLInputElement | HTMLTextAreaElement | null>(
     null,
   );
@@ -655,7 +656,14 @@ export function SecretRequestPrompt({
 
   useEffect(() => {
     // Focusing on touch would open the keyboard before the user asks.
-    if (!isCoarsePointerNow()) firstFieldRef.current?.focus();
+    // Only a field already in view, without scrolling: the reason stays at
+    // the top on open, and focus is never on a field scrolled out of sight.
+    const field = firstFieldRef.current;
+    const view = scrollRef.current?.getBoundingClientRect();
+    const rect = field?.getBoundingClientRect();
+    if (isCoarsePointerNow() || !field || !view || !rect) return;
+    if (rect.top >= view.top && rect.bottom <= view.bottom)
+      field.focus({ preventScroll: true });
   }, []);
 
   const notice = settled
@@ -682,7 +690,10 @@ export function SecretRequestPrompt({
             : errorKind === 'decline'
               ? {
                   intent: 'destructive' as const,
-                  message: "Couldn't decline. The request is still waiting.",
+                  // The host's own refusal says why, as submit's does.
+                  message:
+                    errorMessage ??
+                    "Couldn't decline. The request is still waiting.",
                 }
               : null;
 
@@ -748,20 +759,17 @@ export function SecretRequestPrompt({
       <ComposerPromptHeader
         close={{ onClose: close, testId: 'chat-secret-request-close' }}
       >
-        <div className="flex min-w-0 flex-1 flex-col gap-0.5 py-1">
-          <div id={titleId} className="text-s font-medium fg-primary">
-            <span className={REPLAY_BLOCK_CLASS}>{title}</span>
-          </div>
-          <div
-            className={`${REPLAY_BLOCK_CLASS} text-s fg-secondary break-words`}
-          >
-            {reason}
-          </div>
+        <div
+          id={titleId}
+          className="min-w-0 flex-1 py-1 text-s font-medium fg-primary"
+        >
+          <span className={REPLAY_BLOCK_CLASS}>{title}</span>
         </div>
       </ComposerPromptHeader>
 
       <form
-        className="flex flex-col gap-3 px-3"
+        // -mt-2 keeps the reason under the title, where it sat in the header.
+        className="-mt-2 flex flex-col gap-3 px-3"
         autoComplete="off"
         noValidate
         onSubmit={(event): void => {
@@ -769,21 +777,35 @@ export function SecretRequestPrompt({
           requestSubmit();
         }}
       >
-        {pasteResult !== null && (
-          <div className="text-xs fg-secondary" role="status">
-            {pasteResult}
-          </div>
-        )}
-
-        {/* Many secrets scroll within the box; the actions stay in view.
-            The list's 4px keeps focus rings unclipped; -mx-1 takes it back
-            so fields line up with the title and notes. */}
+        {/* Everything between the title and the actions scrolls within the
+            box: a long reason, many secrets or a short window never push
+            Decline, Provide or x out of view. The 4px keeps focus rings
+            unclipped; -mx-1 takes it back so fields line up with the title.
+            The fades say there is more above or below. */}
         <OverlayScrollArea
+          viewportRef={scrollRef}
           className="-mx-1"
-          // dvh: with a phone's keyboard open, 40vh runs past the screen.
-          viewportClassName="max-h-[min(40dvh,24rem)]"
+          edgeFadeSize={8}
+          // dvh: with a phone's keyboard open, vh runs past the screen. A
+          // third of the window leaves the transcript, the composer's status
+          // row and this form's own title, notice and actions room on a short
+          // one.
+          viewportClassName="max-h-[min(30dvh,24rem)]"
         >
           <div className="flex flex-col gap-3 p-1">
+            <div
+              className={`${REPLAY_BLOCK_CLASS} text-s fg-secondary break-words`}
+              data-testid="chat-secret-request-reason"
+            >
+              {reason}
+            </div>
+
+            {pasteResult !== null && (
+              <div className="text-xs fg-secondary" role="status">
+                {pasteResult}
+              </div>
+            )}
+
             {items.map((item) => {
               const mode = modeOf(item);
               const value = values[item.name] ?? '';
@@ -996,8 +1018,9 @@ export function SecretRequestPrompt({
           </div>
         </OverlayScrollArea>
 
-        {/* One paragraph of notes above the actions, wrapping as it needs:
-            where the value goes, then the password warning a step stronger
+        {/* One paragraph of notes above the actions, outside the scroll so
+            it shows whenever Provide does, wrapping as it needs: where the
+            value goes, then the password warning a step stronger
             than the fine print. Every field points at the warning.
             "Account" password, since a database password can belong here
             and a sign-in password can't. */}
@@ -1035,6 +1058,8 @@ export function SecretRequestPrompt({
           {mismatchAnnouncement}
         </div>
 
+        {/* Outside the scroll, beside the actions it is about: a refusal
+            is never scrolled out of view. */}
         {notice && (
           <Notice
             errorSource="chat-secret-request-notice"

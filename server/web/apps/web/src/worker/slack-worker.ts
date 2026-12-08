@@ -822,19 +822,15 @@ export async function runSlackWorker(
       const [
         { createSlackTrackingWaker },
         publisher,
-        { slackTrackingWakeStoreFor },
-        { readSlackTableMode },
+        { CHANNEL_SLACK_TRACKING_WAKE_STORE },
       ] = await Promise.all([
         import('@/lib/slack/tracking-waker'),
         import('@/lib/slack/reply-publisher-composition'),
-        import('@/lib/slack/channel-tables/stores'),
-        import('@/lib/slack/channel-tables/mode'),
+        import('@/lib/slack/channel-tables/reply-store'),
       ]);
       closeReplyPublisher = publisher.closeSlackReplyPublisher;
       return createSlackTrackingWaker({
-        // One table set per tick (CAN-9008).
-        store: async () =>
-          slackTrackingWakeStoreFor(await readSlackTableMode()),
+        store: CHANNEL_SLACK_TRACKING_WAKE_STORE,
         publish: publisher.publishSlackReplyJob,
         logger,
       });
@@ -999,6 +995,7 @@ export async function runSlackWorker(
               open(client, 'channel_dispatch'),
               channels.registry,
               channels.parseDispatch,
+              channels.dispatchJobs,
             ),
         ),
         createConsumerLoop(

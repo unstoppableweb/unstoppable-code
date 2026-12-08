@@ -2,9 +2,9 @@
 // The Slack dispatch worker's binding to the channel core (CAN-9003).
 //
 // Maps the Slack worker's injected dependencies (`SlackDispatchDeps`: the
-// stores over `slack_events`, `slack_mention_dispatches` and
-// `slack_setup_notices`, the resolver, the bot token and the Slack Web API)
-// onto the core's `ChannelDispatchBinding`. Slack keeps its own tables, tab
+// stores over `channel_events`, `channel_dispatches` and
+// `channel_setup_notices`, the resolver, the bot token and the Slack Web API)
+// onto the core's `ChannelDispatchBinding`. Slack keeps its own stores, tab
 // IDs, log names and copy; the core decides everything else. Nothing here
 // touches Prisma, Pub/Sub or Remote Control: those arrive inside the deps.
 // ---------------------------------------------------------------------------

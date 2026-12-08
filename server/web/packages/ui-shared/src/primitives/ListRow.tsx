@@ -12,6 +12,7 @@ import {
   type Ref,
 } from 'react';
 import { RowActionTray } from './RowActions';
+import { AUTOCAPTURE_EXCLUDE_CLASSES } from '../lib/replay-privacy';
 import {
   SIDEBAR_ITEM_IDLE_CLASSNAME,
   SIDEBAR_ITEM_SELECTED_CLASSNAME,
@@ -71,6 +72,7 @@ export interface ListRowProps
    * `actions`, gives the row its wrapper. The other props stay on the press.
    */
   readonly rowProps?: ListRowRootProps;
+  readonly excludeFromAutocapture?: boolean;
   /** Keep the 44px hit area in a touch layout even with a fine pointer. */
   readonly touchTarget?: boolean;
   /**
@@ -340,6 +342,7 @@ export const ListRow = forwardRef<HTMLButtonElement, ListRowProps>(
       actions,
       actionsReveal = size !== 'lg',
       rowProps,
+      excludeFromAutocapture,
       touchTarget = false,
       focusInset = false,
       className = '',
@@ -376,6 +379,7 @@ export const ListRow = forwardRef<HTMLButtonElement, ListRowProps>(
             focusInset,
           }),
           touchTarget ? 'min-h-11' : '',
+          excludeFromAutocapture ? AUTOCAPTURE_EXCLUDE_CLASSES : '',
         )}
       >
         <ListRowContent

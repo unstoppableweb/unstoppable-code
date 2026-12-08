@@ -5,6 +5,7 @@
  * errors. A break lets agents reach a channel the computer's owner never
  * reviewed, miss a task completion, duplicate a task, or fall back to Portal.
  */
+import { createWorkflowWebhookComputer } from '@/lib/workflow-webhooks/computer';
 import { createHash, randomUUID } from 'node:crypto';
 import {
   HOSTED_ARCHIVE_CHANNELS,
@@ -2397,6 +2398,42 @@ describe('direct tool paths', () => {
       chatId: 'telegram-chat-1-sender-a',
       userMessageId: 'telegram-message-1',
     });
+    // The workflow webhook worker's six binding calls, in a
+    // `webhook-workflow` session only. The fake answers nothing they parse,
+    // so each call rejects after reaching the computer.
+    computer.profile = { firstPartyClient: 'webhook-workflow' };
+    const workflowComputer = createWorkflowWebhookComputer(computer, 1_000);
+    const webhookBindingId = '11111111-1111-4111-8111-111111111111';
+    const webhookRunId = '22222222-2222-4222-8222-222222222222';
+    await Promise.allSettled([
+      workflowComputer.catalog(),
+      workflowComputer.publish({
+        schemaVersion: 1,
+        bindingId: webhookBindingId,
+        publicationKey: '33333333-3333-4333-8333-333333333333',
+        definitionRevision: 'abcdef0123456789abcdef0123456789',
+        config: {
+          name: 'Investigate incidents',
+          workflow: { source: 'user', pipelineId: 'investigate-incident' },
+          destination: { kind: 'global' },
+          inputs: { exposed: ['incidentUrl'], fixed: {} },
+          outputs: {},
+          queue: { busy: 'queue', offline: 'refuse', deadlineMs: 3_600_000 },
+        },
+        retainedFixed: [],
+      }),
+      workflowComputer.disable(webhookBindingId),
+      workflowComputer.health([webhookBindingId]),
+      workflowComputer.start({
+        schemaVersion: 1,
+        bindingId: webhookBindingId,
+        revision: 'abcdef0123456789abcdef0123456789',
+        runId: webhookRunId,
+        inputs: { incidentUrl: 'https://monitoring.example/incidents/1' },
+        bindingName: 'Investigate incidents',
+      }),
+      workflowComputer.status({ bindingId: webhookBindingId, runId }),
+    ]);
     computer.profile = {};
 
     // The archive channels (CAN-7446), last because they remove the task:

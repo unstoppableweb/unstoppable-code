@@ -25,17 +25,16 @@ import {
 } from '@/lib/oauth-server/connections';
 import type { OAuthDb, PolicyToolCatalog } from '@/lib/oauth-server/contract';
 import { loggerFor } from '@/lib/logger';
-import { AgentConnectionStatus, Prisma } from '../../../../generated/client';
+import { AgentConnectionStatus } from '../../../../generated/client';
 import {
   findActiveChannelSlackLink,
   moveChannelSlackLinkInTx,
 } from '../channel-tables/links';
-import { mirrorLinks } from '../channel-tables/mirror-sql';
-import { readSlackTableMode } from '../channel-tables/mode';
+import { retrySlackWrite } from '../channel-tables/write';
 import { buildSlackConnectionPolicy } from './connection-policy';
 import {
   LINK_TRANSACTION,
-  PRISMA_SLACK_LINK_STORE,
+  SLACK_LINK_HOST_READS,
   type SlackLinkStore,
 } from './link-store';
 
@@ -61,82 +60,19 @@ export interface SlackLinkMoveDeps {
   readonly transaction: <T>(fn: (tx: OAuthDb) => Promise<T>) => Promise<T>;
   readonly catalog: PolicyToolCatalog;
   readonly now?: () => Date;
-  /** The link rows the move reads and writes; `slack_account_links` when absent. */
-  readonly links?: SlackLinkMoveRows;
 }
-
-/** The two link statements of a move, on one table set (CAN-9008). */
-export interface SlackLinkMoveRows {
-  findActive(
-    tx: OAuthDb,
-    userId: number,
-    linkExternalId: string,
-  ): Promise<{
-    readonly id: number;
-    readonly agentConnectionId: number;
-  } | null>;
-  /** Points the active link at the computer; false when it isn't active. */
-  move(
-    tx: OAuthDb,
-    linkId: number,
-    agentRemoteIdentityId: number,
-  ): Promise<boolean>;
-}
-
-const SLACK_LINK_ROWS: SlackLinkMoveRows = {
-  findActive: (tx, userId, linkExternalId) =>
-    tx.slackAccountLink.findFirst({
-      where: { externalId: linkExternalId, userId, unlinkedAt: null },
-      select: { id: true, agentConnectionId: true },
-    }),
-  move: async (tx, linkId, agentRemoteIdentityId) => {
-    const moved = await tx.slackAccountLink.updateMany({
-      where: { id: linkId, unlinkedAt: null },
-      data: { agentRemoteIdentityId },
-    });
-    return moved.count === 1;
-  },
-};
-
-const CHANNEL_LINK_ROWS: SlackLinkMoveRows = {
-  findActive: (tx, userId, linkExternalId) =>
-    findActiveChannelSlackLink(tx, userId, linkExternalId),
-  move: moveChannelSlackLinkInTx,
-};
 
 async function prismaTransaction<T>(
   fn: (tx: OAuthDb) => Promise<T>,
 ): Promise<T> {
   const { prisma } = await import('@/lib/prisma');
-  return prisma.$transaction(fn, LINK_TRANSACTION);
+  return retrySlackWrite(() => prisma.$transaction(fn, LINK_TRANSACTION));
 }
 
-/**
- * The production deps for one move, on the table set the flag names
- * (CAN-9008). On `slack_account_links` the transaction mirrors the moved link
- * before it commits; the channel rows mirror their own writes.
- */
-async function defaultDeps(linkExternalId: string): Promise<SlackLinkMoveDeps> {
-  if ((await readSlackTableMode()) === 'channel') {
-    return {
-      store: PRISMA_SLACK_LINK_STORE,
-      transaction: prismaTransaction,
-      catalog: MCP_POLICY_CATALOG,
-      links: CHANNEL_LINK_ROWS,
-    };
-  }
+function defaultDeps(): SlackLinkMoveDeps {
   return {
-    store: PRISMA_SLACK_LINK_STORE,
-    transaction: (fn) =>
-      prismaTransaction(async (tx) => {
-        const result = await fn(tx);
-        await mirrorLinks(
-          tx,
-          'slack',
-          Prisma.sql`s."external_id" = ${linkExternalId}::uuid`,
-        );
-        return result;
-      }),
+    store: SLACK_LINK_HOST_READS,
+    transaction: prismaTransaction,
     catalog: MCP_POLICY_CATALOG,
   };
 }
@@ -151,8 +87,7 @@ export async function moveAccountSlackLink(
   remoteId: string,
   given?: SlackLinkMoveDeps,
 ): Promise<SlackLinkMoveOutcome> {
-  const deps = given ?? (await defaultDeps(linkExternalId));
-  const links = deps.links ?? SLACK_LINK_ROWS;
+  const deps = given ?? defaultDeps();
   // Read before the transaction. A computer unpaired before the commit
   // leaves a link the resolver refuses as desktop_unpaired at the next
   // mention, which Change computer then fixes.
@@ -164,7 +99,7 @@ export async function moveAccountSlackLink(
   const now = deps.now?.() ?? new Date();
   try {
     await deps.transaction(async (tx) => {
-      const link = await links.findActive(tx, userId, linkExternalId);
+      const link = await findActiveChannelSlackLink(tx, userId, linkExternalId);
       if (link === null) throw new MoveRefused('not_found');
       const connection = await lockAndLoadAgentConnection(
         tx,
@@ -186,7 +121,7 @@ export async function moveAccountSlackLink(
         throw replaced.error === 'failed_precondition'
           ? new MoveRefused('not_found')
           : new MoveRefused('failed', 'policy_refused');
-      const moved = await links.move(
+      const moved = await moveChannelSlackLinkInTx(
         tx,
         link.id,
         computer.agentRemoteIdentityId,

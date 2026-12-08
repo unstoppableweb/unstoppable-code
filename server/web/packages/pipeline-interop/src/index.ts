@@ -8,3 +8,5 @@ export * from './assets';
 export * from './portability';
 export * from './sandbox-size';
 export * from './agent-alias-model';
+export * from './scope';
+export * from './workflow-webhook';

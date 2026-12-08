@@ -10,6 +10,7 @@ import {
   Heading,
   Notice,
   NoticeButton,
+  SettingsRowsGroup,
   Surface,
   ToggleSwitch,
 } from '@canopy/ui-shared/components';
@@ -137,6 +138,21 @@ export interface PipelineTriggersProps {
   readonly schedules?: PipelineTriggerSchedules;
   /** Present when the Workflow trigger's schedules wait for an approval. */
   readonly workflowApproval?: PipelineTriggerWorkflowApproval;
+  /**
+   * A workflow page's webhooks (personal webhook workflows): the shared
+   * Workflow webhooks rows for this exact workflow, beside its schedules.
+   * Webhooks start it through its Manual trigger; neither adds to nor
+   * changes the other.
+   */
+  readonly webhooks?: PipelineTriggerWebhooks;
+}
+
+/** The Webhooks section of a workflow page. */
+export interface PipelineTriggerWebhooks {
+  /** The shared webhook rows (type row with Add, then each binding). */
+  readonly rows: ReactNode;
+  /** Why this workflow can't take a webhook now, shown under the rows. */
+  readonly blockedReason?: string;
 }
 
 function WorkflowApprovalNotice({
@@ -409,6 +425,7 @@ export function PipelineTriggers({
   onEditStarts,
   schedules,
   workflowApproval,
+  webhooks,
 }: PipelineTriggersProps): JSX.Element {
   const manual = starts.includes('manual');
   // CAN-5782: a workflow page's schedules belong to its Workflow row when it
@@ -519,6 +536,22 @@ export function PipelineTriggers({
       </Section>
 
       {schedules ? <SchedulesSection schedules={schedules} /> : null}
+
+      {webhooks ? (
+        <Section id="webhooks" title="Webhooks">
+          <SettingsRowsGroup dataTestId="pipeline-trigger-webhooks">
+            {webhooks.rows}
+          </SettingsRowsGroup>
+          {webhooks.blockedReason ? (
+            <p
+              className="text-xs fg-tertiary"
+              data-testid="pipeline-trigger-webhooks-blocked"
+            >
+              {webhooks.blockedReason}
+            </p>
+          ) : null}
+        </Section>
+      ) : null}
 
       {schedules ? null : (
         <Section id="automations" title="Automations">

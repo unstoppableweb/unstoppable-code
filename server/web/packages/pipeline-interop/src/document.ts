@@ -679,6 +679,25 @@ export type PauseInputType = 'string' | 'boolean' | 'number' | 'choice';
  */
 export type PipelineInputType = PauseInputType | 'json';
 
+/**
+ * The picker a run form shows for a `string` input that holds a Canopy id,
+ * declared as `hint-picker`. A UI hint only: the value stays an id string.
+ */
+export const PIPELINE_INPUT_PICKERS = [
+  'project',
+  'task',
+  'chat',
+  'bot',
+] as const;
+
+export type PipelineInputPicker = (typeof PIPELINE_INPUT_PICKERS)[number];
+
+export function isPipelineInputPicker(
+  value: unknown,
+): value is PipelineInputPicker {
+  return PIPELINE_INPUT_PICKERS.some((picker) => picker === value);
+}
+
 export interface PipelineInputDef {
   description?: string;
   required?: boolean;
@@ -693,6 +712,11 @@ export interface PipelineInputDef {
   min?: number;
   max?: number;
   'hint-hide-ui-option'?: boolean;
+  /**
+   * Show a picker instead of a text box. Kept only on `string` inputs; a
+   * value this version doesn't know is dropped, so later values stay loadable.
+   */
+  'hint-picker'?: PipelineInputPicker;
 }
 
 export function normalizeNeeds(needs?: string | string[]): string[] {

@@ -1030,6 +1030,8 @@ export interface PreferencesData extends TerminalDrawerPreferences {
    * {@link pipelineChatPanelVisible}.
    */
   pipelineChatPanelWidthPercent?: number;
+  /** The workflow editor's assistant width as a percentage of the split. */
+  workflowEditChatWidthPercent?: number;
   /**
    * Plugin selections applied when sending a message from the pipeline-editor
    * chat drawer. Mirrors {@link ChatTabPluginSelections}; the

@@ -2,17 +2,18 @@ import { z } from 'zod';
 import { VoiceChatTargetSchema } from '../canopy-core/core/voice/conversation';
 
 /**
- * Conversational voice calls from a paired phone (mobile controllers only).
+ * Conversational voice calls from a paired phone or from web Remote Control
+ * (mobile and browser controllers only; CAN-8620 added browsers).
  *
- * The phone is the microphone and speaker; the desktop runs the
- * conversation with voice mode's voice agent, tied to the chat the phone
- * names when it starts the call. Media flows on a WebRTC peer connection (Opus over
+ * The phone (or browser; "phone" below means either) is the microphone and
+ * speaker; the desktop runs the conversation with voice mode's voice agent,
+ * tied to the chat the phone names when it starts the call. Media flows on a WebRTC peer connection (Opus over
  * DTLS-SRTP, direct ICE first, TURN when configured). The Remote Control
  * session carries only the signaling below, on one request channel and one
  * push channel. Audio never travels over the session.
  *
- * A host announces `HelloResult.features.voiceCall` to mobile controllers
- * when it serves these channels. An older host announces nothing and
+ * A host announces `HelloResult.features.voiceCall` to mobile and browser
+ * controllers when it serves these channels. An older host announces nothing and
  * refuses the channel, so the phone offers no call there.
  *
  * Version 2 (CAN-8781): `start` names the call's chat, and the voice agent
@@ -28,9 +29,9 @@ import { VoiceChatTargetSchema } from '../canopy-core/core/voice/conversation';
  * them shows its generic unavailable text and drops the event.
  */
 
-/** Mobile → desktop: every call operation (`ipc.invoke`). */
+/** Phone or browser → desktop: every call operation (`ipc.invoke`). */
 export const VOICE_CALL_SIGNAL_CHANNEL = 'voice-call:signal';
-/** Desktop → the calling phone's session only (`ipc.push`). */
+/** Desktop → the calling session only (`ipc.push`). */
 export const VOICE_CALL_EVENT_CHANNEL = 'voice-call:event';
 
 export const VOICE_CALL_PROTOCOL_VERSION = 2;

@@ -27,6 +27,7 @@ import {
 import { isHumanAuthoredUserMessage } from '../transcript-storage';
 import {
   isVisiblePersistedChatMessage,
+  type PersistedChatBlock,
   type PersistedChatMessage,
 } from '../types';
 import type { SharedContainerPublishedChat } from '@canopy/protocol/shared-containers';
@@ -135,6 +136,14 @@ export interface RemoteControlChatProjectionLimits {
    * it off, so sharing a chat publishes what it did before voice mode.
    */
   includeVoiceTurns?: boolean;
+  /**
+   * Also project the transcript's origin and change markers (CAN-9201): a
+   * hook, automation, rebase or pull request workflow start, files rolled
+   * back, a Claude Code sync warning, a command the safety rules refused.
+   * The owner's wire and a host's own transcript set it; publishing leaves it
+   * off, as it did before.
+   */
+  includeOriginMarkers?: boolean;
 }
 
 /**
@@ -242,6 +251,84 @@ export function limitRemoteControlChatTranscriptForSeed(
 
 export function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null;
+}
+
+/** A desktop origin or change marker block as its chat part (CAN-9201). */
+function originMarkerPart(
+  block: PersistedChatBlock,
+  maxChars: number,
+): RemoteControlChatPart | undefined {
+  const text = (value: string): string => truncateText(value, maxChars);
+  switch (block.type) {
+    case 'hook_info':
+      return {
+        kind: 'hook_start',
+        data: {
+          hookName: text(block.triggerName),
+          occurredAt: block.timestamp,
+        },
+      };
+    case 'automation_info':
+      return {
+        kind: 'automation_start',
+        data: {
+          occurredAt: block.timestamp,
+          ...(block.activityName === undefined
+            ? {}
+            : { activityName: text(block.activityName) }),
+        },
+      };
+    case 'claude_terminal_sync_warning':
+      return {
+        kind: 'terminal_sync_warning',
+        data: {
+          occurredAt: block.timestamp,
+          ...(block.message === undefined
+            ? {}
+            : { message: text(block.message) }),
+        },
+      };
+    case 'revert_info':
+      return {
+        kind: 'revert',
+        data: { fileCount: block.files.length, occurredAt: block.timestamp },
+      };
+    case 'rebase_resolution_info':
+      return {
+        kind: 'rebase_resolution',
+        data: {
+          conflict: block.kind,
+          repoName: text(block.repoName),
+          branchName: text(block.branchName),
+          occurredAt: block.timestamp,
+        },
+      };
+    case 'builtin_gh_chat_info':
+      return {
+        kind: 'pull_request_workflow',
+        data: {
+          workflow: block.kind,
+          occurredAt: block.timestamp,
+          ...(block.repoName === undefined
+            ? {}
+            : { repoName: text(block.repoName) }),
+          ...(block.branchName === undefined
+            ? {}
+            : { branchName: text(block.branchName) }),
+        },
+      };
+    case 'approval_safety_denied_info':
+      return {
+        kind: 'safety_denial',
+        data: {
+          reason: block.reason,
+          command: text(block.command),
+          occurredAt: block.timestamp,
+        },
+      };
+    default:
+      return undefined;
+  }
 }
 
 export function truncateText(value: string, maxChars: number): string {
@@ -883,6 +970,10 @@ export function persistedParts(
             },
           },
         ];
+      }
+      if (limits.includeOriginMarkers === true) {
+        const marker = originMarkerPart(block, partTextMaxChars);
+        if (marker) return [marker];
       }
       if (block.type === 'voice_turn') {
         if (limits.includeVoiceTurns !== true) return [];

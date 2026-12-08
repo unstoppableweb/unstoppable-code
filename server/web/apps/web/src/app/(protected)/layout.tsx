@@ -1,4 +1,5 @@
 import { Surface } from '@canopy/ui-shared/primitives/Surface';
+import { RemoteContentImagePolicy } from '@/components/remote-content-image-policy';
 import { WorkspaceContextOrganizationsProvider } from '@/components/WorkspaceContextOrganizationsProvider';
 import { WebPendingInvitationsProvider } from '@/components/remote-control/sidebar/use-web-pending-invitations';
 import { WebSettingsHostProvider } from '@/components/settings-host/WebSettingsHostProvider';
@@ -66,10 +67,13 @@ function GuestSurfaceFrame({
 }
 
 export default async function ProtectedLayout({
-  children,
+  children: page,
 }: {
   children: React.ReactNode;
 }) {
+  // Every transcript here is Markdown another computer or an agent wrote: its
+  // images never request this origin or another Canopy site (CAN-9440).
+  const children = <RemoteContentImagePolicy>{page}</RemoteContentImagePolicy>;
   const currentHeaders = await headers();
   const currentPath = currentHeaders.get('x-canopy-pathname');
   // Started first: it resolves its own session, so its reads overlap the gate

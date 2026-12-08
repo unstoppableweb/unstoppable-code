@@ -6,7 +6,6 @@ import type { MessagingChannelId } from '@canopy/protocol/messaging-channels';
 import { DiscordMessagingApp } from '../discord/DiscordMessagingApp';
 import { SlackMessagingApp } from '../slack/SlackLinkSettings';
 import { TelegramMessagingApp } from '../telegram/TelegramMessagingApp';
-import { WebhookMessagingApp } from '../webhook/WebhookMessagingApp';
 import { MessagingAppsSection } from './MessagingAppsSection';
 import { MESSAGING_APPS_TITLE } from './messaging-apps-copy';
 
@@ -23,8 +22,10 @@ export interface MessagingAppsSettingsProps {
 /**
  * Settings → Connections → Messaging apps (CAN-9004), shared by desktop and
  * web. Each channel contributes its rows; the section lists them. A channel
- * ticket adds its contribution here (CAN-9005 Telegram, CAN-9006 webhook,
- * CAN-9007 Discord), nested like Slack's so no hook runs conditionally.
+ * ticket adds its contribution here (CAN-9005 Telegram, CAN-9007 Discord),
+ * nested like Slack's so no hook runs conditionally. The personal webhook
+ * (CAN-9006) lives in its own Webhooks section (`../webhook/WebhooksSection`)
+ * beside workflow webhooks, so it is never listed here.
  */
 export function MessagingAppsSettings({
   userId,
@@ -42,30 +43,23 @@ export function MessagingAppsSettings({
             offered={channels.includes('telegram')}
           >
             {(telegram) => (
-              <WebhookMessagingApp
+              <DiscordMessagingApp
                 userId={userId}
-                offered={channels.includes('webhook')}
+                offered={channels.includes('discord')}
               >
-                {(webhook) => (
-                  <DiscordMessagingApp
-                    userId={userId}
-                    offered={channels.includes('discord')}
-                  >
-                    {(discord) => (
-                      <MessagingAppsSection
-                        channels={[slack, telegram, webhook, discord]}
-                        loadingFallback={
-                          <DelayedLoadingPlaceholder>
-                            <span data-testid="messaging-apps-loading">
-                              Loading messaging apps…
-                            </span>
-                          </DelayedLoadingPlaceholder>
-                        }
-                      />
-                    )}
-                  </DiscordMessagingApp>
+                {(discord) => (
+                  <MessagingAppsSection
+                    channels={[slack, telegram, discord]}
+                    loadingFallback={
+                      <DelayedLoadingPlaceholder>
+                        <span data-testid="messaging-apps-loading">
+                          Loading messaging apps…
+                        </span>
+                      </DelayedLoadingPlaceholder>
+                    }
+                  />
                 )}
-              </WebhookMessagingApp>
+              </DiscordMessagingApp>
             )}
           </TelegramMessagingApp>
         )}

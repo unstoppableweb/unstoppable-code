@@ -57,6 +57,8 @@ export interface DelegationChildPagesProps {
   readonly delegationId: string;
   readonly runGeneration: number;
   readonly hint?: { readonly epoch: number; readonly streamRevision?: number };
+  /** What a view that can't read the messages says instead. */
+  readonly unavailableLabel?: string;
   /** The card's result, which the rows do not repeat. */
   readonly finalText?: string;
   /** Return one keyed element per entry, in order (including empty rows). */
@@ -69,6 +71,7 @@ export interface DelegationChildPagesProps {
 function Unavailable({
   delegationId,
   runGeneration,
+  unavailableLabel,
 }: DelegationChildPagesProps): JSX.Element {
   return (
     <p
@@ -77,7 +80,7 @@ function Unavailable({
       data-target-delegation-id={delegationId}
       data-target-run-generation={runGeneration}
     >
-      Couldn't load messages in this view.
+      {unavailableLabel ?? "Couldn't load messages in this view."}
     </p>
   );
 }

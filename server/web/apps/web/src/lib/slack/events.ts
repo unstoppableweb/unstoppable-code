@@ -105,9 +105,9 @@ import {
 } from './event-forward';
 import { publishAndStamp, type PublishSlackDispatchJob } from './event-publish';
 import {
-  MODE_SLACK_EVENT_STORE,
-  MODE_SLACK_FOLLOW_UP_STORE,
-} from './channel-tables/stores';
+  CHANNEL_SLACK_EVENT_STORE,
+  CHANNEL_SLACK_FOLLOW_UP_STORE,
+} from './channel-tables/message-stores';
 import { encryptSlackEventText, type SlackEventStore } from './event-store';
 import type { SlackFollowUpIngressStore } from './follow-up-store';
 import { errorLogFields } from './response';
@@ -446,15 +446,14 @@ async function withDeadline<T>(
 
 function defaultDeps(): SlackEventDeps {
   return {
-    // Keyed calls, so the table set is read per call (CAN-9008).
-    events: MODE_SLACK_EVENT_STORE,
+    events: CHANNEL_SLACK_EVENT_STORE,
     installs: PRISMA_SLACK_BOT_INSTALL_STORE,
     publish: async (job) => {
       const { publishSlackDispatchJob } =
         await import('./dispatch-publisher-composition');
       return publishSlackDispatchJob(job);
     },
-    followUps: MODE_SLACK_FOLLOW_UP_STORE,
+    followUps: CHANNEL_SLACK_FOLLOW_UP_STORE,
     isMentionIngressEnabled: async (teamId) => {
       const { isSlackMentionIngressEnabled } =
         await import('@/lib/feature-flags/slack-mentions');

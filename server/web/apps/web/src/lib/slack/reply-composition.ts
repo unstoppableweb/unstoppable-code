@@ -1,5 +1,5 @@
 // ---------------------------------------------------------------------------
-// The Slack reply consumer's production wiring (CAN-7608): the Prisma reply
+// The Slack reply consumer's production wiring (CAN-7608): the channel reply
 // store, the mention resolver, the worker's shared session pool, the bot token
 // read and the Slack Web API client. The Slack worker loads this with a
 // dynamic import after its secrets are mounted.
@@ -14,12 +14,8 @@ import type { HostedSessionPool } from '@/lib/mcp-server/remotes/direct/session-
 import { openSlackOrchestratorSession } from '@/lib/mcp-server/remotes/direct/slack-orchestrator';
 import { getSlackBotToken } from './bot-token';
 import type { SlackCopyContext } from './dispatch-copy';
-import { readSlackTableMode, type SlackTableMode } from './channel-tables/mode';
-import { slackReplyStoreFor } from './channel-tables/stores';
-import {
-  resolveSlackMentionTarget,
-  slackResolverDepsFor,
-} from './link/resolve';
+import { CHANNEL_SLACK_REPLY_STORE } from './channel-tables/reply-store';
+import { resolveSlackMentionTarget } from './link/resolve';
 import {
   handleSlackReplyJob,
   SLACK_REPLY_READBACK_MAX_PAGES,
@@ -75,12 +71,9 @@ export function createSlackReplyConsumer(
   const repliesNotes = createSlackRepliesNoteBinding(
     createPrismaSlackRepliesBudget(),
   );
-  // One table set per job (CAN-9008): the row's ids and its link id are
-  // that set's.
-  const depsFor = (mode: SlackTableMode): SlackReplyDeps => ({
-    store: slackReplyStoreFor(mode),
-    resolve: (input) =>
-      resolveSlackMentionTarget(input, { deps: slackResolverDepsFor(mode) }),
+  const deps: SlackReplyDeps = {
+    store: CHANNEL_SLACK_REPLY_STORE,
+    resolve: (input) => resolveSlackMentionTarget(input),
     openSession: (input) =>
       openSlackOrchestratorSession(input, {
         loadUser: loadHostedAdmissionUser,
@@ -117,10 +110,8 @@ export function createSlackReplyConsumer(
     now: () => new Date(),
     sleep: abortableSleep,
     newToken: randomUUID,
-  });
-  const deps = { slack: depsFor('slack'), channel: depsFor('channel') };
+  };
   return {
-    handle: async (job, context) =>
-      handleSlackReplyJob(job, context, deps[await readSlackTableMode()]),
+    handle: (job, context) => handleSlackReplyJob(job, context, deps),
   };
 }

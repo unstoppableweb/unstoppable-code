@@ -191,6 +191,10 @@ const updateAction = z.discriminatedUnion('type', [
     patch: settingsPatch,
     fileRef: CoreChatFileRefSchema.optional(),
     expectedPendingPlanExitRequestId: id.optional(),
+    /** The revision a plan approval reviewed; a mismatch refuses (CAN-9448). */
+    expectedTrackedPlanRevision: z
+      .strictObject({ planId: id, revisionNumber: revision })
+      .optional(),
     expectedPluginSelections: json.optional(),
   }),
   z.strictObject({

@@ -13,7 +13,11 @@ import { createRoot, type Root } from 'react-dom/client';
 import type { CanopyCapabilities, CanopyClient } from '@canopy/app-core';
 import { CanopyClientProvider } from '@canopy/app-state/CanopyClientProvider';
 import { useChatStoreApi } from '@canopy/app-state';
-import type { ChatInputDeliveryView } from '@canopy/protocol/remote-control/shell';
+import type {
+  ChatInputDeliveryView,
+  RemoteControlChatMessage,
+} from '@canopy/protocol/remote-control/shell';
+import { RemoteContentImagePolicy } from '@/components/remote-content-image-policy';
 import { ChatPanel } from '@canopy/ui-app';
 import { RemoteControlDeliveryList } from '../remote-control-delivery-list';
 import { dispatchReceiptlessRemoteCommand } from '@/lib/canopy-client/remote-shell-commands';
@@ -63,9 +67,15 @@ const EDITING: ChatInputDeliveryView = {
   canWithdraw: false,
 };
 
-function Seed({ rows }: { rows: readonly ChatInputDeliveryView[] }): null {
+function Seed({
+  rows,
+  messages = [],
+}: {
+  rows: readonly ChatInputDeliveryView[];
+  messages?: readonly RemoteControlChatMessage[];
+}): null {
   const store = useChatStoreApi();
-  store.getState().hydrate(CHAT_ID, [], {
+  store.getState().hydrate(CHAT_ID, messages, {
     route: {
       scope: 'worktree',
       workspaceLocalId: 'project',
@@ -122,6 +132,72 @@ function editor(): HTMLTextAreaElement {
     throw new Error('The delivery editor is not a text area');
   return element;
 }
+
+it("loads a paired computer's transcript images only from https: off Canopy sites on web, so nothing it names requests this origin or another host (CAN-9440)", async () => {
+  const sources: Record<string, string> = {
+    https: 'https://images.example/a.png',
+    data: 'data:image/png;base64,iVBORw0KGgo=',
+    network: '//evil.example/b.png',
+    unc: '\\\\\\\\evil.example\\\\c.png',
+    relative: 'pic.png',
+    root: '/invite/abc/accept',
+    http: 'http://images.example/d.png',
+    file: 'file:///etc/passwd',
+    sameSite: `https://${window.location.host}/auth/consume?code=1`,
+  };
+  const text = Object.entries(sources)
+    .map(([name, src]) => `![${name}](${src})`)
+    .join('\n\n');
+  act(() =>
+    root.render(
+      <RemoteContentImagePolicy>
+        <CanopyClientProvider client={fakeClient()}>
+          <Seed
+            rows={[]}
+            messages={[
+              {
+                messageId: 'm-0',
+                chatId: CHAT_ID,
+                role: 'user',
+                status: 'complete',
+                text: 'Show me the pictures',
+                createdAtMs: 1_699_999_999_000,
+              },
+              {
+                messageId: 'm-1',
+                chatId: CHAT_ID,
+                role: 'assistant',
+                status: 'complete',
+                text,
+                createdAtMs: 1_700_000_000_000,
+              },
+            ]}
+          />
+          <ChatPanel chatId={CHAT_ID} />
+        </CanopyClientProvider>
+      </RemoteContentImagePolicy>,
+    ),
+  );
+  // The transcript loads lazily.
+  for (let i = 0; i < 50 && !container.querySelector('img'); i += 1)
+    await wait(20);
+  const loaded = [...container.querySelectorAll('img')].map((img) =>
+    img.getAttribute('alt'),
+  );
+  // The URL sanitizer already drops `data:` (and `file:`) in a transcript.
+  expect(loaded).toEqual(['https']);
+  const unavailable = [
+    ...container.querySelectorAll('[data-testid="markdown-image-unavailable"]'),
+  ].map((span) => span.textContent);
+  expect(unavailable.sort()).toEqual(
+    ['data', 'file', 'http', 'network', 'relative', 'root', 'sameSite', 'unc']
+      .map((name) => `${name} (image unavailable)`)
+      .sort(),
+  );
+  expect(container.innerHTML).not.toContain('evil.example');
+  expect(container.innerHTML).not.toContain('/invite/abc/accept');
+  expect(container.innerHTML).not.toContain('/auth/consume');
+});
 
 it('gives a row the desktop opened for editing neither focus nor a draft in a worktree chat until Edit is pressed in the browser (CAN-8779)', async () => {
   act(() => root.render(<Panel requireLocalEdit />));

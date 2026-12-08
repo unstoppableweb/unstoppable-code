@@ -1,6 +1,6 @@
 // ---------------------------------------------------------------------------
 // The Slack reply consumer (CAN-7608). One job names one dispatched mention by
-// its Slack triple (`slack_mention_dispatches`, written by CAN-7607 once the
+// its Slack triple (`channel_dispatches`, written by CAN-7607 once the
 // computer acknowledged the send). Each delivery is one bounded attempt: it
 // waits a short while for the dispatched Orchestrator turn, reads its final
 // answer (from a tab the desktop auto-closed too) and posts at most one reply

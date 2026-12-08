@@ -415,12 +415,16 @@ const statusReads = new Map<
 >();
 
 /**
- * A coarse per-instance backstop for polling, counted after a cheap lookup
+ * A coarse per-instance backstop for polling, shared by the message and
+ * workflow status endpoints, counted after a cheap lookup
  * of the token by hash and before the full checks, so a read over the limit
  * costs one indexed query and no flag evaluation. Keyed by real token ids,
  * so made-up bearers can't grow or reset it; in memory, per web pod.
  */
-function consumeStatusRead(tokenId: number, now: number): boolean {
+export function consumeWebhookStatusRead(
+  tokenId: number,
+  now: number,
+): boolean {
   if (statusReads.size > 10_000)
     for (const [id, bucket] of statusReads)
       if (now - bucket.windowStartedAt >= MINUTE_MS) statusReads.delete(id);
@@ -462,11 +466,11 @@ export async function readWebhookMessageStatus(
   if (request.bearer === null || !isWebhookTokenShape(request.bearer))
     return INVALID_TOKEN;
   const known = await prisma.channelWebhookToken.findUnique({
-    where: { tokenHash: hashWebhookToken(request.bearer) },
+    where: { tokenHash: hashWebhookToken(request.bearer), purpose: 'message' },
     select: { id: true },
   });
   if (known === null) return INVALID_TOKEN;
-  if (!consumeStatusRead(known.id, now.getTime()))
+  if (!consumeWebhookStatusRead(known.id, now.getTime()))
     return refusal(
       429,
       'rate_limited',

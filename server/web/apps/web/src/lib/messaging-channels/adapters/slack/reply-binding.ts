@@ -2,9 +2,9 @@
 // The Slack reply worker's binding to the channel core (CAN-9003).
 //
 // Maps the Slack worker's injected dependencies (`SlackReplyDeps`: the store
-// over `slack_mention_dispatches` and its tracked updates, the resolver, the
+// over `channel_dispatches` and its tracked updates, the resolver, the
 // bot token and the Slack Web API) onto the core's `ChannelReplyBinding`.
-// Slack keeps its own tables, post keys, log names and copy, and tracks its
+// Slack keeps its own stores, post keys, log names and copy, and tracks its
 // work while its waker runs. Nothing here touches Prisma, Pub/Sub or Remote
 // Control: those arrive inside the deps.
 // ---------------------------------------------------------------------------

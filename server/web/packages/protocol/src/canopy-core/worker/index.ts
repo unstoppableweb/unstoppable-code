@@ -1,6 +1,7 @@
 export * from './agent-helpers';
 export * from './agent-sign-in';
 export * from './agent-turns';
+export * from './agent-turn-control';
 export * from './agent-providers';
 export * from './agent-usage-limits';
 export * from './catalog';

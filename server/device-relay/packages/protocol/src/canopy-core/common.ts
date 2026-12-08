@@ -36,10 +36,21 @@ export const CanopyRequestMetadataSchema = z.strictObject({
    * (`CANOPY_HOST_RESERVED_METADATA`); `_meta` is never fingerprinted.
    */
   dispatchId: z.string().min(1).max(512).optional(),
+  /**
+   * The execution context Electron main captured for a hook settings save it
+   * sends to the daemon (CAN-4413): a serialized workspace context, or `null`
+   * while organization projects are off. Host-reserved: only
+   * `core.workspace.hooks.update` reads it, only the daemon accepts it, and
+   * only from the launching desktop's proven peer.
+   */
+  hookExecutionContext: z.string().min(1).max(512).nullable().optional(),
 });
 
 /** `_meta` members every instruction admits that catalog pages leave out (CAN-4733). */
-export const CANOPY_HOST_RESERVED_METADATA = ['dispatchId'] as const;
+export const CANOPY_HOST_RESERVED_METADATA = [
+  'dispatchId',
+  'hookExecutionContext',
+] as const;
 
 // Read queries do not negotiate keyed replay or carry a dispatch tag; the
 // operation catalog omits both.
@@ -47,6 +58,7 @@ export const CanopyQueryRequestMetadataSchema =
   CanopyRequestMetadataSchema.omit({
     idempotencyKey: true,
     dispatchId: true,
+    hookExecutionContext: true,
   });
 
 /** An unkeyed instruction's metadata: no idempotency key, but a dispatch tag. */

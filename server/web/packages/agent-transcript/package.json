@@ -20,7 +20,9 @@
     "./lib/delegation-card-state": "./src/lib/delegation-card-state.ts",
     "./lib/message-agent-activity": "./src/lib/message-agent-activity.ts",
     "./lib/turn-boundary": "./src/lib/turn-boundary.ts",
-    "./lib/visual-ref": "./src/lib/visual-ref.ts"
+    "./lib/tab-close-successor": "./src/lib/tab-close-successor.ts",
+    "./lib/visual-ref": "./src/lib/visual-ref.ts",
+    "./lib/workflow-receipt": "./src/lib/workflow-receipt.ts"
   },
   "dependencies": {
     "@canopy/protocol": "workspace:*"

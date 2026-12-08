@@ -67,6 +67,8 @@ export const CoreArchiveContainerRestoreErrorSchema =
         'core.archive.destinationConflict',
         'core.archive.expired',
         'core.archive.incomplete',
+        // CAN-9275: a caller of another authority, refused before restore runs.
+        'core.archive.foreignAuthority',
         // The keyed W5 codes, additively (A7, q-14 D2(a)).
         'core.archive.idempotencyKeyReused',
         'core.archive.requestInProgress',

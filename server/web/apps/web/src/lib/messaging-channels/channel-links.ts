@@ -14,7 +14,8 @@
 //   one link per channel and realm (CAN-9002 decision);
 // - unlink: revoke the connection, then end the link, in the lock order
 //   External agents' Remove takes (connection row, then link row).
-// Slack keeps its own link table and helpers until CAN-9008 moves it.
+// Slack's links are rows here too; its stricter link commit lives in
+// `lib/slack/channel-tables/links.ts`.
 // ---------------------------------------------------------------------------
 
 import 'server-only';

@@ -2,8 +2,8 @@
 // The channel core's workers for a channel on the channel-neutral tables
 // (CAN-9003): one adapter plus the store ports give its webhook endpoint,
 // its dispatch worker and its reply worker. Telegram, the personal webhook
-// and Discord compose this; Slack keeps its own tables and binds the same
-// engines through `adapters/slack/*-binding.ts` until CAN-9008 moves it.
+// and Discord compose this; Slack keeps its own stores over the same tables
+// and binds the same engines through `adapters/slack/*-binding.ts`.
 //
 // The stores, the Orchestrator session, the publishers and the resolver
 // arrive injected, so the core holds the policy and nothing here imports a

@@ -6,6 +6,7 @@ import { main } from '../main';
 import {
   MAX_HELD_REVOCATIONS,
   REVOCATION_PAGE_MAX_BYTES,
+  type RevocationTimers,
 } from '../revocations';
 import {
   PRESENCE_NOTICE_BYTES,
@@ -1316,6 +1317,64 @@ describe('device relay revoked tokens', () => {
   const SECRET = 's'.repeat(40);
   const URL_ = 'https://web.example.test/api/internal/device-relay/revocations';
 
+  type ManualTimers = RevocationTimers & {
+    /** Moves the clock on and runs what falls due, in order. */
+    advance(ms: number): void;
+    /** Resolves after `ms` of this clock; rejects when `signal` aborts. */
+    wait(ms: number, signal?: AbortSignal | null): Promise<void>;
+    /** When each pending timer falls due. */
+    pending(): number[];
+  };
+
+  /**
+   * A clock the test moves. `timeoutSkewMs` fires timeouts that much early,
+   * as Node's do under load: they run on the loop's cached time, so a timer
+   * armed late in a busy turn fires before the clock reads its deadline.
+   */
+  function manualTimers(timeoutSkewMs = 0): ManualTimers {
+    let time = 0;
+    let due: { at: number; run: () => void }[] = [];
+    const at = (ms: number, run: () => void): (() => void) => {
+      const entry = { at: time + ms, run };
+      due.push(entry);
+      return () => {
+        due = due.filter((other) => other !== entry);
+      };
+    };
+    return {
+      now: () => time,
+      timeout(ms) {
+        const controller = new AbortController();
+        at(ms - timeoutSkewMs, () =>
+          controller.abort(new DOMException('timed out', 'TimeoutError')),
+        );
+        return controller.signal;
+      },
+      schedule: (run, ms) => at(ms, run),
+      wait: (ms, signal) =>
+        new Promise((resolve, reject) => {
+          const cancel = at(ms, resolve);
+          signal?.addEventListener(
+            'abort',
+            () => {
+              cancel();
+              reject(new Error('aborted'));
+            },
+            { once: true },
+          );
+        }),
+      pending: () => due.map((entry) => entry.at),
+      advance(ms) {
+        time += ms;
+        const ready = due
+          .filter((entry) => entry.at <= time)
+          .sort((a, b) => a.at - b.at);
+        due = due.filter((entry) => entry.at > time);
+        for (const entry of ready) entry.run();
+      },
+    };
+  }
+
   /** A web app whose list the test edits; `failing` makes pulls fail. */
   function revocationSource(): {
     revoke(userId: string, deviceId: string, revokedAt?: number): void;
@@ -1329,6 +1388,8 @@ describe('device relay revoked tokens', () => {
     pageSize: number;
     /** Delay before each answer. */
     latencyMs: number;
+    /** Runs the delay and stamps requests on this clock, not the wall clock. */
+    clock: ManualTimers | null;
     /** A cursor whose page always fails. */
     failingAfter: string | null;
     /** The `after` cursor of each pull, and when it started. */
@@ -1341,6 +1402,7 @@ describe('device relay revoked tokens', () => {
       pulls: 0,
       pageSize: 1000,
       latencyMs: 0,
+      clock: null as ManualTimers | null,
       failingAfter: null as string | null,
       requests: [] as { after: string | null; at: number }[],
       revoke(userId: string, deviceId: string, revokedAt = Date.now()): void {
@@ -1368,8 +1430,13 @@ describe('device relay revoked tokens', () => {
           `Bearer ${SECRET}`,
         );
         const after = url.searchParams.get('after');
-        source.requests.push({ after, at: Date.now() });
-        if (source.latencyMs > 0) {
+        source.requests.push({
+          after,
+          at: source.clock?.now() ?? Date.now(),
+        });
+        if (source.latencyMs > 0 && source.clock) {
+          await source.clock.wait(source.latencyMs, init?.signal);
+        } else if (source.latencyMs > 0) {
           const { signal } = init ?? {};
           await new Promise<void>((resolve, reject) => {
             const timer = setTimeout(resolve, source.latencyMs);
@@ -1689,6 +1756,10 @@ describe('device relay revoked tokens', () => {
 
   it('cuts a recurring page off at what is left of its cycle budget, and retries it first', async () => {
     const source = revocationSource();
+    // The cut lands a moment before the clock reads the deadline, as a
+    // timer does on a loaded host (CAN-9269).
+    const timers = manualTimers(1);
+    source.clock = timers;
     source.pageSize = 1;
     source.revoke('user-1', createTestDevice().deviceId);
     source.revoke('user-1', createTestDevice().deviceId);
@@ -1699,28 +1770,39 @@ describe('device relay revoked tokens', () => {
         fetch: source.fetch,
         intervalMs: 400,
         cycleBudgetMs: 350,
+        timers,
       },
     });
+    // Startup read both pages at once; the next cycle starts at 400.
+    await waitFor(() => timers.pending().includes(400));
     source.latencyMs = 300;
     const from = source.requests.length;
-    await waitFor(() => source.requests.length >= from + 3);
-    const [first, second, third] = source.requests.slice(from);
-    // Page 2 starts at 300 ms with 50 ms left; uncut, it would end at 600.
-    expect([first?.after, second?.after, third?.after]).toEqual([
-      '0',
-      '1',
-      '1',
+    const pulls = (count: number): Promise<void> =>
+      waitFor(() => source.requests.length >= from + count);
+    timers.advance(400);
+    await pulls(1);
+    timers.advance(300);
+    // Page 2 starts at 700 with 50 left of the budget; uncut, it would end
+    // at 1000.
+    await pulls(2);
+    timers.advance(49);
+    // The next cycle starts 400 after this one, at 800.
+    await waitFor(() => timers.pending().includes(800));
+    timers.advance(51);
+    await pulls(3);
+    expect(source.requests.slice(from)).toEqual([
+      { after: '0', at: 400 },
+      { after: '1', at: 700 },
+      { after: '1', at: 800 },
     ]);
-    expect((third?.at ?? 0) - (first?.at ?? 0)).toBeLessThan(500);
     // The cut-off page ran out of budget, not a failed pull: it says where
     // the next cycle resumes.
     expect(
-      relay.logger.entries.some(
+      relay.logger.entries.filter(
         (entry) =>
-          entry.message === 'device relay revocation cycle did not finish' &&
-          entry.meta?.['resumesAfter'] === 1,
+          entry.message === 'device relay revocation cycle did not finish',
       ),
-    ).toBe(true);
+    ).toEqual([expect.objectContaining({ meta: { resumesAfter: 1 } })]);
   });
 
   it('holds back connection memory for the list when it reads one', async () => {

@@ -22,7 +22,6 @@ import {
 } from '@/lib/oauth-server/connections';
 import { getCurrentSessionUser, jsonError } from '@/lib/session-user';
 import { findActiveChannelSlackLink } from '@/lib/slack/channel-tables/links';
-import { readSlackTableMode } from '@/lib/slack/channel-tables/mode';
 import { slackOffered } from '@/lib/slack/link/offered';
 import { parseJsonBody } from '@/lib/teams/route-support';
 import { AgentConnectionStatus } from '../../../generated/client';
@@ -52,24 +51,7 @@ export async function setAccountSlackLinkPaused(
   linkExternalId: string,
   paused: boolean,
 ): Promise<SlackLinkPauseResult> {
-  // The link is read from the table set the flag names (CAN-9008); the
-  // write is to its connection, which both sets share.
-  const link =
-    (await readSlackTableMode()) === 'channel'
-      ? await findActiveChannelSlackLink(prisma, userId, linkExternalId)
-      : await prisma.slackAccountLink.findFirst({
-          where: { externalId: linkExternalId, userId, unlinkedAt: null },
-          select: {
-            agentConnection: {
-              select: {
-                externalId: true,
-                userId: true,
-                status: true,
-                revision: true,
-              },
-            },
-          },
-        });
+  const link = await findActiveChannelSlackLink(prisma, userId, linkExternalId);
   if (link === null || link.agentConnection.userId !== userId)
     return { ok: false, error: 'not_found' };
   const connection = link.agentConnection;

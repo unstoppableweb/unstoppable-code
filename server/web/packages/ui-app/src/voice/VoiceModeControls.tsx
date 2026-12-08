@@ -8,7 +8,7 @@ import {
   type JSX,
 } from 'react';
 import type {
-  VoiceFeaturesClient,
+  VoiceModeClient,
   VoiceModeComposer,
   VoiceModeSnapshot,
 } from '@canopy/app-core/client';
@@ -18,7 +18,7 @@ import {
   VoiceModeComposerRow,
   useOverlayEscape,
 } from '@canopy/ui-shared/components';
-import { useVoiceFeatures } from './use-voice-features';
+import { useOptionalCanopyClient } from '@canopy/app-state/CanopyClientProvider';
 
 const IDLE_SNAPSHOT: VoiceModeSnapshot = {
   key: null,
@@ -39,7 +39,7 @@ export function voiceModeComposerKey(target: VoiceChatTarget | null): string {
 
 /** Voice mode's state, as one composer sees it. */
 export interface ComposerVoiceMode {
-  readonly voice: VoiceFeaturesClient;
+  readonly client: VoiceModeClient;
   readonly composer: VoiceModeComposer;
   /** Voice mode runs in this composer now. */
   readonly active: boolean;
@@ -49,9 +49,36 @@ export interface ComposerVoiceMode {
 }
 
 /**
- * Voice mode for one composer (CAN-8468), or null where voice features are
- * unavailable or off, the host can't run voice mode, or the composer doesn't
- * offer it (`offered`: false).
+ * The host's voice mode while it offers it in a composer for `target`, or
+ * null: a host without the `voiceMode` capability, one that doesn't offer it
+ * there now (its flag is off, or the chat's computer can't take a call), or
+ * a composer that doesn't offer it (`offered`: false). Follows the host as
+ * that changes.
+ */
+function useOfferedVoiceMode(
+  target: VoiceChatTarget | null,
+  offered: boolean,
+): VoiceModeClient | null {
+  const canopy = useOptionalCanopyClient();
+  const client =
+    canopy?.capabilities.voiceMode === true ? (canopy.voiceMode ?? null) : null;
+  const subscribe = useCallback(
+    (listener: () => void) =>
+      client ? client.subscribeOffers(listener) : noSubscription(),
+    [client],
+  );
+  const offers = useSyncExternalStore(
+    subscribe,
+    () => offered && client?.offers(target) === true,
+    () => false,
+  );
+  return offers ? client : null;
+}
+
+/**
+ * Voice mode for one composer (CAN-8468), or null where the host doesn't
+ * offer it (see `useOfferedVoiceMode`) or the composer doesn't
+ * (`offered`: false).
  * `target` is the composer's chat, or null on Home. Keeps the composer's
  * session alive while it shows, and ends it on Esc.
  */
@@ -59,9 +86,6 @@ export function useComposerVoiceMode(
   target: VoiceChatTarget | null,
   offered = true,
 ): ComposerVoiceMode | null {
-  const features = useVoiceFeatures();
-  const voice =
-    offered && features?.voiceModeAvailable === true ? features : null;
   const projectId = target?.projectId;
   const worktreeId = target?.worktreeId;
   const chatId = target?.chatId;
@@ -74,33 +98,34 @@ export function useComposerVoiceMode(
         : { projectId, worktreeId, chatId };
     return { key: voiceModeComposerKey(chat), target: chat };
   }, [projectId, worktreeId, chatId]);
+  const client = useOfferedVoiceMode(composer.target, offered);
   const subscribe = useCallback(
     (listener: () => void) =>
-      voice ? voice.voiceMode.subscribe(listener) : noSubscription(),
-    [voice],
+      client ? client.subscribe(listener) : noSubscription(),
+    [client],
   );
   const snapshot = useSyncExternalStore(
     subscribe,
-    () => voice?.voiceMode.snapshot() ?? IDLE_SNAPSHOT,
+    () => client?.snapshot() ?? IDLE_SNAPSHOT,
     () => IDLE_SNAPSHOT,
   );
   useEffect(
-    () => (voice ? voice.voiceMode.attach(composer) : undefined),
-    [voice, composer],
+    () => (client ? client.attach(composer) : undefined),
+    [client, composer],
   );
-  const active = voice !== null && snapshot.key === composer.key;
+  const active = client !== null && snapshot.key === composer.key;
   // Esc ends voice mode from anywhere in the window. It joins the shared
   // Escape stack on the page layer, below any dialog, sheet or drawer, so
   // those still take Esc first; and Esc-Esc cancelling the chat's turn waits
   // until voice mode has ended. Like any page-level Escape, starting or
   // stopping voice mode counts as an Escape-stack change for surfaces that
   // watch it.
-  useOverlayEscape(active, () => voice?.voiceMode.stop(), undefined, {
+  useOverlayEscape(active, () => client?.stop(), undefined, {
     layer: 'page',
   });
-  if (voice === null) return null;
+  if (client === null) return null;
   return {
-    voice,
+    client,
     composer,
     active,
     snapshot,
@@ -119,15 +144,15 @@ export function ComposerVoiceModeButton({
   readonly voiceMode: ComposerVoiceMode;
   readonly disabled?: boolean;
 }): JSX.Element {
-  const { voice, composer, active, failure } = voiceMode;
+  const { client, composer, active, failure } = voiceMode;
   return (
     <VoiceModeButton
       active={active}
       failure={failure}
       disabled={disabled}
       onToggle={() => {
-        if (active) voice.voiceMode.stop();
-        else voice.voiceMode.start(composer);
+        if (active) client.stop();
+        else client.start(composer);
       }}
     />
   );
@@ -139,17 +164,17 @@ export function ComposerVoiceModeRow({
 }: {
   readonly voiceMode: ComposerVoiceMode;
 }): JSX.Element {
-  const { voice, snapshot } = voiceMode;
-  const readLevel = useCallback(() => voice.voiceMode.level(), [voice]);
+  const { client, snapshot } = voiceMode;
+  const readLevel = useCallback(() => client.level(), [client]);
   return (
     <VoiceModeComposerRow
       phase={snapshot.phase === 'idle' ? 'listening' : snapshot.phase}
       percent={snapshot.percent}
       liveText={snapshot.liveText}
       readLevel={readLevel}
-      onInterrupt={() => voice.voiceMode.interrupt()}
-      onMutedChange={(muted) => voice.voiceMode.setMuted(muted)}
-      onStop={() => voice.voiceMode.stop()}
+      onInterrupt={() => client.interrupt()}
+      onMutedChange={(muted) => client.setMuted(muted)}
+      onStop={() => client.stop()}
     />
   );
 }

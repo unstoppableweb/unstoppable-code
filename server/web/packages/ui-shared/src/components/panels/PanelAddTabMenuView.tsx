@@ -19,6 +19,10 @@ import {
   type ReactNode,
   type RefObject,
 } from 'react';
+import {
+  AUTOCAPTURE_IGNORE_CLASS,
+  REPLAY_MASK_CLASS,
+} from '../../lib/replay-privacy';
 import { ActionMenuRowStyle } from '../../primitives/ActionMenuItems';
 import { MenuDivider, MenuItem, MenuItemIcon } from '../../primitives/MenuItem';
 import { Menu } from '../../primitives/Menu';
@@ -29,7 +33,10 @@ export interface PanelAddTabMenuViewEntry {
   /** Optional React key when multiple rows intentionally share one test id. */
   readonly key?: string;
   readonly testId: string;
-  readonly label: string;
+  /** Text, or text with a replay-blocked name in it. */
+  readonly label: ReactNode;
+  /** The label is user content (a plan's title): session replay masks it. */
+  readonly labelPrivate?: boolean;
   readonly icon: ReactNode;
   /** Optional content rendered after the label, such as a compact badge. */
   readonly accessory?: ReactNode;
@@ -96,7 +103,7 @@ function MenuEntry({
 }: {
   readonly entry: PanelAddTabMenuViewEntry;
 }): JSX.Element {
-  const item = (
+  const menuItem = (
     <MenuItem
       className="min-w-0"
       data-testid={entry.testId}
@@ -112,13 +119,23 @@ function MenuEntry({
       </MenuItemIcon>
       <span
         data-testid={`${entry.testId}-label`}
-        className="min-w-0 flex-1 overflow-hidden text-ellipsis whitespace-nowrap"
+        className={`min-w-0 flex-1 overflow-hidden text-ellipsis whitespace-nowrap${entry.labelPrivate === true ? ` ${REPLAY_MASK_CLASS}` : ''}`}
       >
         {entry.label}
       </span>
       {entry.accessory}
     </MenuItem>
   );
+  // Click autocapture reads a row's text past the label's mask, so a
+  // private row sits in an ignored wrapper, as user-authored menu rows do.
+  const item =
+    entry.labelPrivate === true ? (
+      <div role="none" className={`contents ${AUTOCAPTURE_IGNORE_CLASS}`}>
+        {menuItem}
+      </div>
+    ) : (
+      menuItem
+    );
   return entry.tooltip ? (
     <Tooltip label={entry.tooltip} className="w-full">
       {item}

@@ -5,7 +5,7 @@
 // one place that decides whether a mention may run on a paired computer: it
 // claims the row, resolves the sender's link, sends the mention text to the
 // linked computer's Orchestrator, records where it went
-// (`slack_mention_dispatches`) and hands off to the reply worker (CAN-7608)
+// (`channel_dispatches`) and hands off to the reply worker (CAN-7608)
 // with an IDs-only reply job.
 //
 // Trust boundary (CAN-7604 accepted risks):

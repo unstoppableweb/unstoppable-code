@@ -15,6 +15,12 @@ import {
 export const CORE_PULL_REQUEST_GRANTS = {
   read: 'core.pullRequest.read',
   write: 'core.pullRequest.write',
+  /**
+   * `core.pullRequest.{create,update,merge}` only, apart from `write` so that
+   * holding it never admits refresh, align base, split or review publishing
+   * (CAN-4109 E1). The daemon grants it to the launching desktop's peer.
+   */
+  lifecycleWrite: 'core.pullRequest.lifecycle.write',
 } as const;
 
 const OpaqueIdSchema = z
@@ -489,7 +495,7 @@ export const CORE_PULL_REQUEST_INSTRUCTION_DEFINITIONS =
       result: CorePullRequestSchema,
       error: keyedOperationErrorSchema(CORE_PULL_REQUEST_CREATE_ERROR_CODES),
       idempotency: 'keyed',
-      requiredGrants: ['core.pullRequest.write'],
+      requiredGrants: ['core.pullRequest.lifecycle.write'],
     }),
     'core.pullRequest.update': defineCanopyInstruction({
       plane: 'core',
@@ -500,7 +506,7 @@ export const CORE_PULL_REQUEST_INSTRUCTION_DEFINITIONS =
       result: CorePullRequestSchema,
       error: keyedOperationErrorSchema(CORE_PULL_REQUEST_UPDATE_ERROR_CODES),
       idempotency: 'keyed',
-      requiredGrants: ['core.pullRequest.write'],
+      requiredGrants: ['core.pullRequest.lifecycle.write'],
     }),
   });
 
@@ -519,7 +525,7 @@ export const CORE_PULL_REQUEST_MERGE_INSTRUCTION_DEFINITIONS =
       result: CorePullRequestSchema,
       error: keyedOperationErrorSchema(CORE_PULL_REQUEST_MERGE_ERROR_CODES),
       idempotency: 'keyed',
-      requiredGrants: ['core.pullRequest.write'],
+      requiredGrants: ['core.pullRequest.lifecycle.write'],
     }),
   });
 

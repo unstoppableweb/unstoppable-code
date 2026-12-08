@@ -1,9 +1,13 @@
 import type { JSX, ReactNode } from 'react';
+import { useId } from 'react';
 import { Tooltip } from '../primitives/Tooltip';
 import { REPLAY_MASK_CLASS } from '../lib/replay-privacy';
 import { CloseIcon as AppCatalogCloseIcon } from '../icons/AppIcons';
 
 export interface ChatTabProps {
+  tabIndex?: 0 | -1;
+  /** Use -1 when the tablist handles closing via the keyboard. */
+  closeButtonTabIndex?: -1;
   /** Visible tab label. Truncated when the pill is narrower than the
    * label. */
   label: string;
@@ -96,6 +100,8 @@ export interface ChatTabProps {
  */
 export function ChatTab({
   label,
+  tabIndex = 0,
+  closeButtonTabIndex,
   active = false,
   busy = false,
   unread = false,
@@ -126,6 +132,8 @@ export function ChatTab({
   onPointerEnter,
   onPointerLeave,
 }: ChatTabProps): JSX.Element {
+  const pinnedLabelId = useId();
+  const maskPinnedLabel = pinned && maskLabel;
   const isCloseable = !pinned && (closable ?? typeof onClose === 'function');
   const closeTestId = dataTestId ? `${dataTestId}-close` : undefined;
   const closeGlyph = <AppCatalogCloseIcon size="sm" aria-hidden="true" />;
@@ -134,6 +142,7 @@ export function ChatTab({
   const disabledCloseButton = (
     <button
       type="button"
+      tabIndex={closeButtonTabIndex}
       aria-disabled="true"
       aria-label={closeButtonAriaLabel}
       data-testid={closeTestId}
@@ -166,9 +175,10 @@ export function ChatTab({
   return (
     <div
       role={staticPlaceholder ? undefined : 'tab'}
-      tabIndex={staticPlaceholder ? undefined : 0}
+      tabIndex={staticPlaceholder ? undefined : tabIndex}
       aria-selected={staticPlaceholder ? undefined : active}
-      aria-label={pinned ? (tooltip ?? label) : undefined}
+      aria-label={pinned && !maskPinnedLabel ? (tooltip ?? label) : undefined}
+      aria-labelledby={maskPinnedLabel ? pinnedLabelId : undefined}
       data-testid={dataTestId}
       data-chat-id={dataChatId}
       data-pinned={pinned || undefined}
@@ -215,6 +225,11 @@ export function ChatTab({
         <div className="absolute bottom-0 left-0 right-0 h-0.5 bg-accent" />
       )}
       {leading}
+      {maskPinnedLabel && (
+        <span id={pinnedLabelId} className={REPLAY_MASK_CLASS} hidden>
+          {tooltip ?? label}
+        </span>
+      )}
       {!pinned && (
         <span className={labelClass} title={tooltip ?? label}>
           {label}
@@ -233,6 +248,7 @@ export function ChatTab({
         ) : (
           <button
             type="button"
+            tabIndex={closeButtonTabIndex}
             data-testid={closeTestId}
             onClick={(e): void => {
               e.stopPropagation();

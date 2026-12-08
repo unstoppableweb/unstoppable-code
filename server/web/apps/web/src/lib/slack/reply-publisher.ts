@@ -2,7 +2,7 @@
 // The Slack reply job (CAN-7607 → CAN-7608): an IDs-only Pub/Sub message the
 // dispatch worker publishes after a mention's mapping row commits, telling
 // the reply worker to wait for the turn and answer in the thread. The reply
-// worker reads `slack_mention_dispatches` by the triple. No text or user IDs
+// worker reads `channel_dispatches` by the triple. No text or user IDs
 // travel through Pub/Sub. The same job can arrive more than once (a dispatch
 // retry republishes it), so the reply worker dedupes on the triple.
 // `publish` never throws (`AsyncPublisher`).

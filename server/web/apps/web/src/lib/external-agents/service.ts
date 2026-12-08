@@ -32,7 +32,6 @@ import {
   revokeConnectionInTx,
   updateConnectionPolicy as storeUpdateConnectionPolicy,
 } from '@/lib/oauth-server/connections';
-import { unlinkSlackLinkForConnectionInTx } from '@/lib/slack/link/unlink';
 import { unlinkChannelLinkForConnectionInTx } from '@/lib/messaging-channels/channel-links';
 import { listOrganizationsForUser } from '@/lib/teams/team-service';
 import { readExternalAgentAccess } from '@/lib/oauth-server/organization-inclusions';
@@ -580,16 +579,10 @@ export async function removeExternalAgentConnection(input: {
       ownerUserId: input.user.id,
       now,
     });
-    // Removing the Slack connection here also disconnects Slack, so the two
-    // surfaces agree (CAN-7606); a channel-table channel's link ends the same
-    // way (CAN-9005). Each finds no link for another channel's connection.
+    // Removing a channel's connection here (Slack's included) also ends its
+    // link, so the two surfaces agree (CAN-7606, CAN-9005). It finds no link
+    // for a connection no channel link owns.
     if (revoked.ok && firstParty) {
-      await unlinkSlackLinkForConnectionInTx(tx, {
-        agentConnectionId: connection.id,
-        reason: 'connection_removed',
-        now,
-        revokeConnection: false,
-      });
       await unlinkChannelLinkForConnectionInTx(tx, {
         agentConnectionId: connection.id,
         reason: 'connection_removed',

@@ -4,7 +4,7 @@
 // The Orchestrator in a person's Slack tab asks their own desktop to read the
 // thread behind the request; the desktop calls two routes with its `csk_`
 // key. Neither takes a channel, thread or Slack id: every Slack call is
-// pinned to the `slack_mention_dispatches` row recorded for the caller's own
+// pinned to the Slack `channel_dispatches` row recorded for the caller's own
 // tab, and bounded by that row's message (`latest = message_ts`, inclusive).
 // Cursors and handles are this service's own signed tokens, pinned to the
 // row that minted them; channel and `ts` are never read from them.
@@ -75,12 +75,10 @@ import { loggerFor } from '@/lib/logger';
 import { getSlackBotToken, type SlackBotToken } from './bot-token';
 import { slackEventKeyOf } from './channel-tables/keys';
 import { loadChannelSlackLinkById } from './channel-tables/links';
-import { readSlackTableMode, type SlackTableMode } from './channel-tables/mode';
 import { readSlackLinkConfig } from './config';
 import {
   evaluateSlackLink,
   isSlackInstallEnabled,
-  SLACK_LINK_EVALUATION_SELECT,
   type SlackLinkEvaluation,
 } from './link/resolve';
 import {
@@ -224,6 +222,7 @@ export interface SlackThreadContextRow {
   readonly messageTs: string;
   readonly senderUserId: string;
   readonly userId: number;
+  /** A `channel_account_links` id; the name predates the channel tables. */
   readonly slackAccountLinkId: number;
   readonly remoteId: string;
   readonly chatId: string;
@@ -310,23 +309,6 @@ export interface SlackThreadContextDeps {
 // Production wiring
 // ---------------------------------------------------------------------------
 
-const ROW_SELECT = {
-  id: true,
-  teamId: true,
-  appId: true,
-  eventId: true,
-  channelId: true,
-  threadTs: true,
-  messageTs: true,
-  senderUserId: true,
-  userId: true,
-  slackAccountLinkId: true,
-  remoteId: true,
-  chatId: true,
-  userMessageId: true,
-  sentAt: true,
-} as const;
-
 function defaultSleep(ms: number, signal: AbortSignal): Promise<void> {
   return new Promise((resolve) => {
     if (signal.aborted) {
@@ -404,80 +386,32 @@ function threadRowOfChannel(
   };
 }
 
-/**
- * The reads that differ by table set (CAN-9008): a request reads its row and
- * the row's link from one set, since the row names the link by that set's
- * id. A cursor or file handle names its row by id too; one minted before the
- * flag flipped finds no row of the caller's in the other set (or another
- * row of the same tab, which is the same Slack thread) and is refused as
- * `not_available`, as an expired one is.
- */
-const CHANNEL_READS: Pick<
-  SlackThreadContextDeps,
-  'findLatestRow' | 'findRow' | 'loadLink'
-> = {
-  findLatestRow: async (userId, chatId) => {
-    const { prisma } = await import('@/lib/prisma');
-    return threadRowOfChannel(
-      await prisma.channelDispatch.findFirst({
-        where: { userId, chatId, channel: 'slack' },
-        orderBy: [{ sentAt: 'desc' }, { id: 'desc' }],
-        select: CHANNEL_ROW_SELECT,
-      }),
-    );
-  },
-  findRow: async (id) => {
-    const { prisma } = await import('@/lib/prisma');
-    return threadRowOfChannel(
-      await prisma.channelDispatch.findUnique({
-        where: { id },
-        select: CHANNEL_ROW_SELECT,
-      }),
-    );
-  },
-  loadLink: async (linkId) => {
-    const link = await loadChannelSlackLinkById(linkId);
-    if (link === null) return null;
-    return {
-      unlinkedAt: link.unlinkedAt,
-      userId: link.userId,
-      slackUserId: link.slackUserId,
-      evaluate: (now) => evaluateSlackLink(link, { now }),
-    };
-  },
-};
+let productionDepsValue: SlackThreadContextDeps | null = null;
 
-let prismaDeps: SlackThreadContextDeps | null = null;
-let channelDeps: SlackThreadContextDeps | null = null;
-
-function productionDeps(mode: SlackTableMode): SlackThreadContextDeps {
-  if (mode === 'channel') {
-    channelDeps ??= { ...productionDeps('slack'), ...CHANNEL_READS };
-    return channelDeps;
-  }
-  prismaDeps ??= {
+function productionDeps(): SlackThreadContextDeps {
+  productionDepsValue ??= {
     authenticate: (request) => getCurrentCanopyApiUser(request),
     findLatestRow: async (userId, chatId) => {
       const { prisma } = await import('@/lib/prisma');
-      return prisma.slackMentionDispatch.findFirst({
-        where: { userId, chatId },
-        orderBy: [{ sentAt: 'desc' }, { id: 'desc' }],
-        select: ROW_SELECT,
-      });
+      return threadRowOfChannel(
+        await prisma.channelDispatch.findFirst({
+          where: { userId, chatId, channel: 'slack' },
+          orderBy: [{ sentAt: 'desc' }, { id: 'desc' }],
+          select: CHANNEL_ROW_SELECT,
+        }),
+      );
     },
     findRow: async (id) => {
       const { prisma } = await import('@/lib/prisma');
-      return prisma.slackMentionDispatch.findUnique({
-        where: { id },
-        select: ROW_SELECT,
-      });
+      return threadRowOfChannel(
+        await prisma.channelDispatch.findUnique({
+          where: { id },
+          select: CHANNEL_ROW_SELECT,
+        }),
+      );
     },
     loadLink: async (linkId) => {
-      const { prisma } = await import('@/lib/prisma');
-      const link = await prisma.slackAccountLink.findUnique({
-        where: { id: linkId },
-        select: { ...SLACK_LINK_EVALUATION_SELECT, unlinkedAt: true },
-      });
+      const link = await loadChannelSlackLinkById(linkId);
       if (link === null) return null;
       return {
         unlinkedAt: link.unlinkedAt,
@@ -521,7 +455,7 @@ function productionDeps(mode: SlackTableMode): SlackThreadContextDeps {
     readDeadlineMs: SLACK_THREAD_READ_DEADLINE_MS,
     fileDeadlineMs: SLACK_THREAD_FILE_DEADLINE_MS,
   };
-  return prismaDeps;
+  return productionDepsValue;
 }
 
 // ---------------------------------------------------------------------------
@@ -1338,7 +1272,7 @@ export async function readSlackThreadContext(
   body: SlackThreadContextBody,
   given?: SlackThreadContextDeps,
 ): Promise<SlackThreadContextOutcome<SlackThreadReadResponse>> {
-  const deps = given ?? productionDeps(await readSlackTableMode());
+  const deps = given ?? productionDeps();
   try {
     const result = await withDeadline(deps.readDeadlineMs, async (signal) => {
       // 1. The caller.
@@ -1641,7 +1575,7 @@ export async function openSlackThreadFile(
   body: SlackThreadContextBody,
   given?: SlackThreadContextDeps,
 ): Promise<SlackThreadContextOutcome<SlackThreadFileResponse>> {
-  const deps = given ?? productionDeps(await readSlackTableMode());
+  const deps = given ?? productionDeps();
   try {
     const result = await withDeadline(deps.fileDeadlineMs, async (signal) => {
       const auth = await authenticate(request, deps);

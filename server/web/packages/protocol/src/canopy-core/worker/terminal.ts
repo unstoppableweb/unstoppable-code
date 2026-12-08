@@ -588,10 +588,13 @@ export const WorkerTerminalErrorSchema = CanopyErrorPayloadSchema.extend({
 });
 
 // Write is idempotency `none`: an unknown outcome is never replayed blindly.
+// A refusal before the write ran, such as a busy connection, may be sent again
+// as is (CAN-9237).
 export const WorkerTerminalWriteErrorSchema = CanopyErrorPayloadSchema.extend({
   code: CODE,
   retry: z.discriminatedUnion('kind', [
     CanopyRetryDirectiveSchema.options[0],
+    CanopyRetryDirectiveSchema.options[1],
     CanopyRetryDirectiveSchema.options[3],
   ]),
 });

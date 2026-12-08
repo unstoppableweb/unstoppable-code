@@ -44,6 +44,13 @@ import {
   type MessagingThisComputerState,
 } from '../messaging/messaging-apps-host';
 import {
+  messagingThisComputerSetupFailedText,
+  resolveChannelComputer,
+  withThisComputerOption,
+  type MessagingThisComputerSetupRefusal,
+} from '../messaging/this-computer-setup';
+import { useChannelSetupAttempts } from '../messaging/use-channel-setup-attempts';
+import {
   TELEGRAM_CARD_TITLE,
   TELEGRAM_CONNECTED_ANNOUNCEMENT,
   TELEGRAM_CONNECT_AGAIN_LABEL,
@@ -90,9 +97,11 @@ import {
 // One Telegram account reaches one computer, and an account holds one
 // Telegram link, so a connected Telegram has no Connect row. Where Telegram
 // is unavailable for the account and nothing is linked, it has no rows.
-// Connecting this desktop turns listening for Telegram on (and with it
-// Allow incoming), silently, as Slack does; disconnecting its link turns it
-// off again.
+// On a desktop, this computer is always a choice, set up for agents or not:
+// choosing it runs the setup every channel shares (listening for Telegram,
+// Allow incoming, and a prompt-free pairing for agents) and waits for it
+// before the deep link is made, as Connect Slack does. Disconnecting this
+// desktop's link turns listening off again.
 // ---------------------------------------------------------------------------
 
 function isThisComputer(
@@ -112,7 +121,7 @@ function accountLabel(link: TelegramAccountLink, unnamed: string): string {
 }
 
 /** The person's computers as a picker lists them: here first, then online. */
-function computerOptions(
+function listedComputerOptions(
   computers: readonly TelegramLinkComputer[],
   deviceId: string | null,
   exceptRemoteId: string | null,
@@ -139,6 +148,40 @@ function computerOptions(
         Number(b.option.online) - Number(a.option.online),
     )
     .map((entry) => entry.option);
+}
+
+/**
+ * The picker's options: on a desktop, this computer first even before it is
+ * set up for agents, unless `exceptHere` (it already holds the link).
+ */
+function computerOptions(
+  computers: readonly TelegramLinkComputer[],
+  thisComputer: MessagingThisComputerState,
+  exceptRemoteId: string | null,
+  exceptHere = false,
+): readonly MessagingComputerOption[] {
+  const options = listedComputerOptions(
+    computers,
+    thisComputer.deviceId,
+    exceptRemoteId,
+  );
+  if (exceptHere) return options;
+  const listed = computers.some((computer) =>
+    isThisComputer(computer, thisComputer.deviceId),
+  );
+  return withThisComputerOption(options, thisComputer, listed);
+}
+
+/** Whether a picker value is a listed computer that is this desktop. */
+function isHereValue(
+  value: string,
+  computers: readonly TelegramLinkComputer[],
+  deviceId: string | null,
+): boolean {
+  return computers.some(
+    (computer) =>
+      computer.remoteId === value && isThisComputer(computer, deviceId),
+  );
 }
 
 /** Turns listening on when the computer picked is this desktop. */
@@ -187,8 +230,9 @@ function LinkRow({
   const here = isThisComputer(link.computer, thisComputer.deviceId);
   const options = computerOptions(
     computers,
-    thisComputer.deviceId,
+    thisComputer,
     link.computer.remoteId,
+    here,
   );
   const unpaired =
     link.status === 'needs_attention' &&
@@ -333,14 +377,56 @@ function ConnectDialog({
 }): JSX.Element {
   const brand = useSettingsBrand();
   const navigation = useSettingsHost().useNavigation();
-  const options = computerOptions(computers, thisComputer.deviceId, null);
+  const options = computerOptions(computers, thisComputer, null);
   const [picked, setPicked] = useState<string | null>(() =>
     firstOnlineComputer(options),
   );
+  const [preparing, setPreparing] = useState(false);
+  const [setupError, setSetupError] =
+    useState<MessagingThisComputerSetupRefusal | null>(null);
+  const attempts = useChannelSetupAttempts();
   const close = (): void => {
+    attempts.cancel();
     controller.cancelPending();
     controller.clearStartError();
     onClose();
+  };
+  /**
+   * This computer is set up for agents first, and the deep link made only
+   * once it is ready; any other computer is used as it is.
+   */
+  const connect = async (value: string): Promise<void> => {
+    const wanted = attempts.begin();
+    setSetupError(null);
+    controller.clearStartError();
+    setPreparing(true);
+    const target = await resolveChannelComputer(
+      'telegram',
+      value,
+      isHereValue(value, computers, thisComputer.deviceId),
+      thisComputer,
+    ).finally(() => setPreparing(false));
+    // Closed while this computer was being set up: make no link.
+    if (!wanted()) return;
+    if (!target.ok) {
+      setSetupError(target.reason);
+      return;
+    }
+    const url = await controller.start(target.remoteId);
+    if (url === null) return;
+    if (!wanted()) {
+      controller.cancelPending();
+      return;
+    }
+    navigation.openExternal(url);
+    // The setup already turned listening on; otherwise turn it on here.
+    if (!target.setUp)
+      void listenIfHere(
+        target.remoteId,
+        computers,
+        thisComputer,
+        changeListening,
+      );
   };
   const { pending } = controller;
   if (pending !== null)
@@ -382,11 +468,17 @@ function ConnectDialog({
       </DialogModal>
     );
   const error =
-    controller.startError !== null
-      ? telegramStartRefusalText(controller.startError)
-      : controller.expired
-        ? TELEGRAM_LINK_EXPIRED_TEXT
-        : null;
+    setupError !== null
+      ? messagingThisComputerSetupFailedText(
+          setupError,
+          'telegram',
+          brand.displayName,
+        )
+      : controller.startError !== null
+        ? telegramStartRefusalText(controller.startError)
+        : controller.expired
+          ? TELEGRAM_LINK_EXPIRED_TEXT
+          : null;
   return (
     <MessagingConnectDialog
       title={TELEGRAM_CONNECT_DIALOG_TITLE}
@@ -402,16 +494,11 @@ function ConnectDialog({
         controller.expired ? TELEGRAM_START_AGAIN_LABEL : TELEGRAM_OPEN_LABEL
       }
       confirmDisabled={picked === null}
-      busy={controller.starting}
+      busy={preparing || controller.starting}
       busyLabel="Connecting…"
       onConfirm={() => {
-        if (picked === null || controller.starting) return;
-        void controller.start(picked).then((url) => {
-          if (url === null) return;
-          navigation.openExternal(url);
-          // Connecting this desktop turns listening on, silently.
-          void listenIfHere(picked, computers, thisComputer, changeListening);
-        });
+        if (picked === null || preparing || controller.starting) return;
+        void connect(picked);
       }}
       onCancel={close}
       error={error}
@@ -493,7 +580,13 @@ function ChangeComputerDialog({
   readonly changeListening: (listening: boolean) => Promise<void>;
   readonly onClose: () => void;
 }): JSX.Element {
+  const brand = useSettingsBrand();
+  const [preparing, setPreparing] = useState(false);
+  const [setupError, setSetupError] =
+    useState<MessagingThisComputerSetupRefusal | null>(null);
+  const attempts = useChannelSetupAttempts();
   const close = (): void => {
+    attempts.cancel();
     controller.clearMoveError();
     onClose();
   };
@@ -504,25 +597,53 @@ function ChangeComputerDialog({
       )}
       options={computerOptions(
         computers,
-        thisComputer.deviceId,
+        thisComputer,
         link.computer.remoteId,
+        isThisComputer(link.computer, thisComputer.deviceId),
       )}
-      saving={controller.movingLinkId === link.linkId}
+      saving={preparing || controller.movingLinkId === link.linkId}
       onSave={async (value) => {
-        const outcome = await controller.move(link.linkId, value);
+        const wanted = attempts.begin();
+        setSetupError(null);
+        controller.clearMoveError();
+        setPreparing(true);
+        const target = await resolveChannelComputer(
+          'telegram',
+          value,
+          isHereValue(value, computers, thisComputer.deviceId),
+          thisComputer,
+        ).finally(() => setPreparing(false));
+        // Closed while this computer was being set up: move nothing.
+        if (!wanted()) return false;
+        if (!target.ok) {
+          setSetupError(target.reason);
+          return false;
+        }
+        const outcome = await controller.move(link.linkId, target.remoteId);
         if (outcome === 'refused') return false;
-        if (outcome === 'moved')
-          await listenIfHere(value, computers, thisComputer, changeListening);
+        if (outcome === 'moved' && !target.setUp)
+          await listenIfHere(
+            target.remoteId,
+            computers,
+            thisComputer,
+            changeListening,
+          );
         close();
         return true;
       }}
       onCancel={close}
       error={
-        controller.moveError === null
-          ? null
-          : controller.moveError === 'computer_not_paired'
-            ? TELEGRAM_MOVE_UNPAIRED_TEXT
-            : TELEGRAM_MOVE_FAILED_TEXT
+        setupError !== null
+          ? messagingThisComputerSetupFailedText(
+              setupError,
+              'telegram',
+              brand.displayName,
+            )
+          : controller.moveError === null
+            ? null
+            : controller.moveError === 'computer_not_paired'
+              ? TELEGRAM_MOVE_UNPAIRED_TEXT
+              : TELEGRAM_MOVE_FAILED_TEXT
       }
       errorSource="telegram-link-move"
       testIdPrefix="telegram-link"

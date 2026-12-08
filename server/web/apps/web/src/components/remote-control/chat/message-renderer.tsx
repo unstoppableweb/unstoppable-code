@@ -4,11 +4,12 @@ import { autoResumeIsMarkerOnly } from '@canopy/ui-shared/components/chat';
 import { CodeBlock } from '@canopy/ui-shared/primitives/CodeBlock';
 import { isAgentDelegationCardData } from '@canopy/protocol/delegation';
 import { APP_ADVISOR_BOT_ID } from '@canopy/protocol/chat-targets';
+import { isRemoteControlChatOriginMarkerKind } from '@canopy/protocol/remote-control/shell';
 import { isClaudeAiCreditsFallbackErrorCode } from '@canopy/protocol/llm-gateway';
 import { readCodexAccountModelAccessFailure } from '@canopy/protocol/auth-recovery';
 import { readAntigravityVerification } from '@canopy/protocol/session-recovery';
 
-import { useContext, useMemo, type ReactNode } from 'react';
+import { createContext, useContext, useMemo, type ReactNode } from 'react';
 import { useRouter } from 'next/navigation';
 import type {
   ClaudeModPluginDetailsTarget,
@@ -65,6 +66,7 @@ import {
   parseAskUserQuestionTexts,
   remoteControlAskUserQuestionRecordState,
   readToolCallResult,
+  interruptedToolCallResult,
   resolveAskUserQuestionPresentation,
   type ToolCallResult,
   type MarkdownOptions,
@@ -107,6 +109,12 @@ import { useBrandOptional } from '@/components/brand-provider';
 import { useRetainedSubagentChatActions } from './retained-subagent-chat-actions';
 import { pluginDetailPath } from '../plugins/plugin-browse-paths';
 import type { RemoteControlChatMessageView } from '../remote-control-types';
+import type { ChatWorkflowRunScope } from '@canopy/app-core';
+import { ChatWorkflowStep } from '@canopy/ui-app/workflow-run';
+
+/** The chat a message's parts belong to, for reads by the chat's ids. */
+const RemoteControlChatScopeContext =
+  createContext<ChatWorkflowRunScope | null>(null);
 import { Notice } from '@canopy/ui-shared/primitives/Notice';
 
 /**
@@ -472,18 +480,22 @@ function AssistantMessage({
       {hasParts &&
         (() => {
           const partList = (
-            <div data-testid="remote-control-chat-message-parts">
-              {parts.map((part, i) => (
-                <PartRenderer
-                  key={i}
-                  part={part}
-                  messageId={message.localMessageId}
-                  live={isStreaming}
-                  interaction={interaction}
-                  waitingDelegationIds={waitingDelegationIds}
-                />
-              ))}
-            </div>
+            <RemoteControlChatScopeContext.Provider
+              value={messageChatScope(message)}
+            >
+              <div data-testid="remote-control-chat-message-parts">
+                {parts.map((part, i) => (
+                  <PartRenderer
+                    key={i}
+                    part={part}
+                    messageId={message.localMessageId}
+                    live={isStreaming}
+                    interaction={interaction}
+                    waitingDelegationIds={waitingDelegationIds}
+                  />
+                ))}
+              </div>
+            </RemoteControlChatScopeContext.Provider>
           );
           return hasModsSkippedPart(parts) ? (
             <RemoteControlModsSkippedHost
@@ -723,6 +735,7 @@ function PartRenderer({
   const brand = useBrandOptional();
   const { onOpenSubagentChat } = useRetainedSubagentChatActions();
   const transcriptHost = useContext(TranscriptReadHostContext);
+  const chatScope = useContext(RemoteControlChatScopeContext);
   const modsSkippedHost = useClaudeModsSkippedHost();
   if (!part || typeof part !== 'object') return null;
   const obj = part as Record<string, unknown>;
@@ -1056,7 +1069,7 @@ function PartRenderer({
         />
       );
     }
-    return (
+    const toolRow = (
       <ToolCallCard
         toolFamily={family}
         toolName={toolName}
@@ -1068,6 +1081,20 @@ function PartRenderer({
         dataTestId="remote-control-chat-tool-call"
       />
     );
+    // A Workflow step shows the desktop's workflow card where the computer
+    // serves its run (CAN-9286), and this row anywhere else.
+    if (toolName === 'Workflow')
+      return (
+        <ChatWorkflowStep
+          scope={chatScope ?? undefined}
+          toolUseId={pickToolUseId(obj, data)}
+          input={input}
+          // A settled message's step with no result was interrupted.
+          result={result ?? (live ? null : interruptedToolCallResult())}
+          fallback={toolRow}
+        />
+      );
+    return toolRow;
   }
 
   if (kind === 'tool_result') {
@@ -1098,6 +1125,11 @@ function PartRenderer({
   if (kind === 'voice_turn') {
     // A saved voice mode turn (CAN-8468), drawn by the shared part view.
     return <ChatPartView part={{ kind: 'voice_turn', data: obj.data }} />;
+  }
+
+  if (isRemoteControlChatOriginMarkerKind(kind)) {
+    // An origin or change marker (CAN-9201), drawn by the shared part view.
+    return <ChatPartView part={{ kind, data: obj.data }} />;
   }
 
   if (kind === 'mods_skipped') {
@@ -1239,6 +1271,32 @@ function extractWebFetchPrompt(input: string): string {
     // ignore parse failure; fall back to raw input
   }
   return input;
+}
+
+/** A tool part's `toolUseId`, on the part or in its data. */
+function pickToolUseId(
+  part: Record<string, unknown>,
+  data: Record<string, unknown> | undefined,
+): string | undefined {
+  for (const value of [
+    part.toolUseId,
+    part.tool_use_id,
+    data?.toolUseId,
+    data?.tool_use_id,
+  ])
+    if (typeof value === 'string') return value;
+  return undefined;
+}
+
+/** The chat a message belongs to, when the message names all its ids. */
+function messageChatScope(
+  message: RemoteControlChatMessageView,
+): ChatWorkflowRunScope | null {
+  const workspaceId = message.workspaceLocalId;
+  const worktreeId = message.worktreeLocalId;
+  return workspaceId && worktreeId && message.localChatId
+    ? { workspaceId, worktreeId, chatId: message.localChatId }
+    : null;
 }
 
 function pickPartResult(part: Record<string, unknown>): ToolCallResult | null {

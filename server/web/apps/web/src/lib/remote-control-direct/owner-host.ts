@@ -634,6 +634,12 @@ export function createDirectOwnerHost(
       archiveScheduleImpact:
         account.computers.get(deviceId)?.connection?.hostInfo?.features
           ?.archiveScheduleImpact === true,
+      chatWorkflowRuns:
+        account.computers.get(deviceId)?.connection?.hostInfo?.features
+          ?.chatWorkflowRuns === true,
+      voiceCall:
+        account.computers.get(deviceId)?.connection?.hostInfo?.features
+          ?.voiceCall === true,
       deliveryEditTokens: deliveryEditTokenSupport(account, deviceId),
     });
     for (const peer of peers) {

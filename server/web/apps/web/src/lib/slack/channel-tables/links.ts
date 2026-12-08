@@ -1,25 +1,22 @@
 // ---------------------------------------------------------------------------
 // Slack's account links, link attempts and connect intents on the channel
-// tables (CAN-9008), for when `canopy-web-slack-channel-tables` is on: the
-// reads the resolver, Settings and the thread-context route make, and the
-// writes of the link flows, each mirrored back onto the `slack_*` tables in
-// the same transaction.
+// tables: the reads the resolver, Settings and the thread-context route make,
+// and the writes of the link flows.
 //
 // A Slack link is a `channel_account_links` row with `channel` `slack`,
 // `realm` `<install team>:<app>` and `external_user_id`
 // `<user team>:<user>` (`keys.ts`). The link commit applies Slack's own
 // rules, which are stricter than the channel table's partial indexes: one
 // active link per app, user team and user, across install teams, and one per
-// account and install team. So the mirrored `slack_account_links` row never
-// meets a conflict the channel row didn't, and the two advisory locks are
-// the ones the `slack_*` commit takes, so commits in either mode serialize.
-//
-// A link's numeric id is the `channel_account_links` id here; a unit of work
-// that reads links from this module writes them through it too (`mode.ts`).
+// account and install team. No index holds those two rules; the link
+// commit's two advisory locks (`link/link-store.ts`) serialize every writer
+// that creates an active Slack link or changes the keys those rules use, so
+// the commit's read of the active links it supersedes stays true until it
+// commits.
 // ---------------------------------------------------------------------------
 
 import 'server-only';
-import { Prisma } from '../../../../generated/client';
+import type { Prisma } from '../../../../generated/client';
 import { CHANNEL_LINK_EVALUATION_SELECT } from '@/lib/messaging-channels/core/link-evaluation';
 import { unlinkChannelLinkInTx } from '@/lib/messaging-channels/channel-links';
 import type { OAuthDb } from '@/lib/oauth-server/contract';
@@ -29,6 +26,7 @@ import type {
   SlackLinkAttemptRecord,
 } from '../link/attempts';
 import {
+  SLACK_CONNECT_INTENT_TTL_MS,
   SLACK_INTENT_TRANSACTION,
   type MintSlackConnectIntentResult,
   type SlackConnectIntentDb,
@@ -38,8 +36,8 @@ import {
   LINK_TRANSACTION,
   lockSlackAccountTeamKey,
   lockSlackUserKey,
-  PRISMA_SLACK_LINK_STORE,
   readSlackFirstPartyClient,
+  SLACK_LINK_HOST_READS,
   type SlackLinkStore,
   type SlackLinkTx,
 } from '../link/link-store';
@@ -59,8 +57,7 @@ import {
   slackRealm,
   slackRealmParts,
 } from './keys';
-import { mirrorLinks, mirrorUserLinkAttempts } from './mirror-sql';
-import type { SlackTableMode } from './mode';
+import { retrySlackWrite } from './write';
 
 // ---------------------------------------------------------------------------
 // Reads
@@ -185,21 +182,7 @@ export function findActiveChannelSlackLink(
 // Writes
 // ---------------------------------------------------------------------------
 
-/** Ends a Slack link and revokes its connection, mirroring the end. */
-export async function unlinkChannelSlackLinkInTx(
-  tx: OAuthDb,
-  input: {
-    readonly linkId: number;
-    readonly reason: 'unlinked' | 'superseded' | 'connection_removed';
-    readonly now: Date;
-  },
-): Promise<boolean> {
-  const ended = await unlinkChannelLinkInTx(tx, input);
-  await mirrorLinks(tx, 'channel', Prisma.sql`s."id" = ${input.linkId}`);
-  return ended;
-}
-
-/** Points a Slack link at another computer, mirroring the move. */
+/** Points a Slack link at another computer. */
 export async function moveChannelSlackLinkInTx(
   tx: OAuthDb,
   linkId: number,
@@ -209,7 +192,6 @@ export async function moveChannelSlackLinkInTx(
     where: { id: linkId, channel: SLACK_CHANNEL, unlinkedAt: null },
     data: { agentRemoteIdentityId },
   });
-  await mirrorLinks(tx, 'channel', Prisma.sql`s."id" = ${linkId}`);
   return moved.count === 1;
 }
 
@@ -221,9 +203,8 @@ function channelLinkTx(tx: OAuthDb): SlackLinkTx {
       lockSlackAccountTeamKey(tx, userId, installTeamId),
     readFirstPartyClient: () => readSlackFirstPartyClient(tx),
     findActiveLinks: (keys) =>
-      // Slack's two rules, as `slack_account_links`' partial indexes hold
-      // them: the Slack user across install teams, and the account in the
-      // install team whatever the app.
+      // Slack's two rules: the Slack user across install teams, and the
+      // account in the install team whatever the app.
       tx.channelAccountLink.findMany({
         where: {
           channel: SLACK_CHANNEL,
@@ -246,7 +227,7 @@ function channelLinkTx(tx: OAuthDb): SlackLinkTx {
         orderBy: { id: 'asc' },
       }),
     supersede: async (linkId, now) => {
-      await unlinkChannelSlackLinkInTx(tx, {
+      await unlinkChannelLinkInTx(tx, {
         linkId,
         reason: 'superseded',
         now,
@@ -270,9 +251,8 @@ function channelLinkTx(tx: OAuthDb): SlackLinkTx {
           agentConnectionId,
           linkedAt: commit.now,
         },
-        select: { id: true, externalId: true },
+        select: { externalId: true },
       });
-      await mirrorLinks(tx, 'channel', Prisma.sql`s."id" = ${link.id}`);
       return { externalId: link.externalId };
     },
   };
@@ -304,7 +284,6 @@ async function createChannelSlackLinkAttempt(
   });
   const pending = await tx.channelLinkAttempt.count({ where: scope });
   if (pending >= SLACK_LINK_PENDING_CAP) {
-    await mirrorUserLinkAttempts(tx, 'channel', attempt.userId);
     return { ok: false, reason: 'too_many_attempts' };
   }
   await tx.channelLinkAttempt.create({
@@ -321,7 +300,6 @@ async function createChannelSlackLinkAttempt(
       redirectUri: attempt.redirectUri,
     },
   });
-  await mirrorUserLinkAttempts(tx, 'channel', attempt.userId);
   return { ok: true };
 }
 
@@ -366,43 +344,42 @@ export async function mintChannelSlackConnectIntent(
     readonly agentRemoteIdentityId: number;
     readonly now?: Date;
   },
-  ttlMs: number,
 ): Promise<MintSlackConnectIntentResult> {
   const now = input.now ?? new Date();
   const intent = mintLinkSecret();
-  const expiresAt = new Date(now.getTime() + ttlMs);
+  const expiresAt = new Date(now.getTime() + SLACK_CONNECT_INTENT_TTL_MS);
   const scope = {
     userId: input.userId,
     channel: SLACK_CHANNEL,
     flow: SLACK_CONNECT_INTENT_FLOW,
   };
-  return db.$transaction(async (tx) => {
-    await tx.channelLinkAttempt.deleteMany({
-      where: {
-        ...scope,
-        OR: [
-          { expiresAt: { lte: now } },
-          { consumedAt: { not: null } },
-          { agentRemoteIdentityId: input.agentRemoteIdentityId },
-        ],
-      },
-    });
-    const pending = await tx.channelLinkAttempt.count({ where: scope });
-    if (pending >= SLACK_LINK_PENDING_CAP) {
-      await mirrorUserLinkAttempts(tx, 'channel', input.userId);
-      return { ok: false, reason: 'too_many_attempts' } as const;
-    }
-    await tx.channelLinkAttempt.create({
-      data: {
-        ...scope,
-        stateHash: hashLinkSecret(intent),
-        agentRemoteIdentityId: input.agentRemoteIdentityId,
-        expiresAt,
-      },
-    });
-    await mirrorUserLinkAttempts(tx, 'channel', input.userId);
-    return { ok: true, intent, expiresAt } as const;
-  }, SLACK_INTENT_TRANSACTION);
+  return retrySlackWrite(() =>
+    db.$transaction(async (tx) => {
+      await tx.channelLinkAttempt.deleteMany({
+        where: {
+          ...scope,
+          OR: [
+            { expiresAt: { lte: now } },
+            { consumedAt: { not: null } },
+            { agentRemoteIdentityId: input.agentRemoteIdentityId },
+          ],
+        },
+      });
+      const pending = await tx.channelLinkAttempt.count({ where: scope });
+      if (pending >= SLACK_LINK_PENDING_CAP) {
+        return { ok: false, reason: 'too_many_attempts' } as const;
+      }
+      await tx.channelLinkAttempt.create({
+        data: {
+          ...scope,
+          stateHash: hashLinkSecret(intent),
+          agentRemoteIdentityId: input.agentRemoteIdentityId,
+          expiresAt,
+        },
+      });
+      return { ok: true, intent, expiresAt } as const;
+    }, SLACK_INTENT_TRANSACTION),
+  );
 }
 
 async function redeemChannelSlackConnectIntent(
@@ -424,7 +401,6 @@ async function redeemChannelSlackConnectIntent(
     },
     data: { consumedAt: now },
   });
-  await mirrorUserLinkAttempts(tx, 'channel', userId);
   if (consumed.count !== 1) return { ok: false };
   const row = await tx.channelLinkAttempt.findUnique({
     where: { stateHash },
@@ -446,55 +422,49 @@ async function loadPrisma(): Promise<typeof import('@/lib/prisma').prisma> {
 
 /** Sign in with Slack's store on the channel tables. */
 export const CHANNEL_SLACK_LINK_STORE: SlackLinkStore = {
-  createAttempt: async (attempt, now) =>
-    (await loadPrisma()).$transaction(
-      (tx) => createChannelSlackLinkAttempt(tx, attempt, now),
-      LINK_TRANSACTION,
-    ),
+  createAttempt: async (attempt, now) => {
+    const prisma = await loadPrisma();
+    return retrySlackWrite(() =>
+      prisma.$transaction(
+        (tx) => createChannelSlackLinkAttempt(tx, attempt, now),
+        LINK_TRANSACTION,
+      ),
+    );
+  },
   findAttempt: async (stateHash) =>
     findChannelSlackLinkAttempt(await loadPrisma(), stateHash),
-  consumeAttempt: async (id, now) =>
-    (await loadPrisma()).$transaction(async (tx) => {
-      const consumed = await tx.channelLinkAttempt.updateMany({
-        where: {
-          id,
-          channel: SLACK_CHANNEL,
-          flow: SLACK_OIDC_FLOW,
-          consumedAt: null,
-          expiresAt: { gt: now },
-        },
-        data: { consumedAt: now },
-      });
-      const attempt = await tx.channelLinkAttempt.findUnique({
-        where: { id },
-        select: { userId: true },
-      });
-      if (attempt !== null) {
-        await mirrorUserLinkAttempts(tx, 'channel', attempt.userId);
-      }
-      return consumed.count === 1;
-    }, LINK_TRANSACTION),
-  redeemIntent: async (userId, intent, now) =>
-    (await loadPrisma()).$transaction(
-      (tx) => redeemChannelSlackConnectIntent(tx, userId, intent, now),
-      LINK_TRANSACTION,
-    ),
-  findComputer: (userId, lookup) =>
-    PRISMA_SLACK_LINK_STORE.findComputer(userId, lookup),
-  isInstallEnabled: (teamId, appId) =>
-    PRISMA_SLACK_LINK_STORE.isInstallEnabled(teamId, appId),
-  ensureFirstPartyClient: () =>
-    PRISMA_SLACK_LINK_STORE.ensureFirstPartyClient(),
-  transaction: async (fn) =>
-    (await loadPrisma()).$transaction(
-      (tx) => fn(channelLinkTx(tx)),
-      LINK_TRANSACTION,
-    ),
+  consumeAttempt: async (id, now) => {
+    const prisma = await loadPrisma();
+    return retrySlackWrite(() =>
+      prisma.$transaction(async (tx) => {
+        const consumed = await tx.channelLinkAttempt.updateMany({
+          where: {
+            id,
+            channel: SLACK_CHANNEL,
+            flow: SLACK_OIDC_FLOW,
+            consumedAt: null,
+            expiresAt: { gt: now },
+          },
+          data: { consumedAt: now },
+        });
+        return consumed.count === 1;
+      }, LINK_TRANSACTION),
+    );
+  },
+  redeemIntent: async (userId, intent, now) => {
+    const prisma = await loadPrisma();
+    return retrySlackWrite(() =>
+      prisma.$transaction(
+        (tx) => redeemChannelSlackConnectIntent(tx, userId, intent, now),
+        LINK_TRANSACTION,
+      ),
+    );
+  },
+  ...SLACK_LINK_HOST_READS,
+  transaction: async (fn) => {
+    const prisma = await loadPrisma();
+    return retrySlackWrite(() =>
+      prisma.$transaction((tx) => fn(channelLinkTx(tx)), LINK_TRANSACTION),
+    );
+  },
 };
-
-/** Sign in with Slack's store for one request's table set. */
-export function slackLinkStoreFor(mode: SlackTableMode): SlackLinkStore {
-  return mode === 'channel'
-    ? CHANNEL_SLACK_LINK_STORE
-    : PRISMA_SLACK_LINK_STORE;
-}

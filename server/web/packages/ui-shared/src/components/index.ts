@@ -117,6 +117,7 @@ export * from '../primitives/FormField';
 export * from './OneTimeCodeInput';
 export * from '../primitives/InlineTextInput';
 export * from './chat/ChatEmptyState';
+export * from './chat/TranscriptOriginMarkers';
 export * from './chat/InputDeliveryList';
 export * from './chat/SteeringTitle';
 export * from './chat/SteeringRequestTitle';

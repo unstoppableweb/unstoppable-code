@@ -324,13 +324,29 @@ export function MarkdownTableBlock({
   );
 }
 
-export { MarkdownImage, MarkdownImageUnavailable } from './MarkdownImage';
+export {
+  MarkdownImage,
+  MarkdownImageSourcePolicyProvider,
+  MarkdownImageUnavailable,
+  isRemoteContentImageSource,
+  type MarkdownImageSourcePolicy,
+} from './MarkdownImage';
 
 export { TRANSCRIPT_PROSE_CLASS } from './transcript-prose';
 
 export const DEFAULT_MARKDOWN_OVERRIDES: MarkdownToJSX.Overrides = {
   a: sanitizedAnchorOverride(),
   pre: MarkdownCodeBlock,
+  // CAN-9208: a fence's info string can carry attributes (```js style="…"),
+  // which the parser puts on its `<code>`. Only the language class and the
+  // text pass through: a string `style` makes React throw, and nothing else
+  // a document names belongs on the element.
+  code: ({
+    children,
+    className,
+  }: ComponentPropsWithoutRef<'code'>): JSX.Element => (
+    <code className={className}>{children}</code>
+  ),
   table: MarkdownTableBlock,
   // CAN-4785: one image for all default markdown (every transcript host and
   // any caller without its own `img` override), so a failed load reads as
@@ -407,6 +423,12 @@ export type MarkdownOptions = MarkdownToJSX.Options & {
    * its own Markdown links). Fixed for the life of the anchor override.
    */
   keepLinkTarget?: (href: string) => boolean;
+  /**
+   * `false` shows math and diagrams as written: no renderer and none of its
+   * Copy or Save controls, for text from another computer (CAN-9209). Math
+   * keeps its source exactly; fenced math and diagrams stay code blocks.
+   */
+  richBlocks?: boolean;
 };
 export type MarkdownOverrides = MarkdownToJSX.Overrides;
 
@@ -536,7 +558,8 @@ export function prepareMarkdownRender(
   const preparedOptions = markdownOptions(undefined, options);
   // Keep ordinary prose on the existing fast path, but Mermaid-only documents
   // must still install the code-block rule when there is no math.
-  const hasMermaid = /mermaid/i.test(markdown);
+  const richBlocks = options?.richBlocks !== false;
+  const hasMermaid = richBlocks && /mermaid/i.test(markdown);
   if (!preparedMath.hasMath && !hasMermaid) {
     return { markdown, options: preparedOptions };
   }
@@ -560,6 +583,7 @@ export function prepareMarkdownRender(
       },
       renderRule(next, node, renderChildren, state): ReactNode {
         if (
+          richBlocks &&
           node.type === RuleType.codeBlock &&
           node.lang?.toLowerCase() === 'mermaid' &&
           renderedMermaidCount < MAX_MERMAID_BLOCKS
@@ -583,6 +607,7 @@ export function prepareMarkdownRender(
               fallbackDelimitedMathSource(expression);
           }
         } else if (
+          richBlocks &&
           node.type === RuleType.codeBlock &&
           typeof node.lang === 'string' &&
           ['latex', 'math', 'tex'].includes(node.lang.toLowerCase()) &&
@@ -595,6 +620,9 @@ export function prepareMarkdownRender(
           renderedExpressionCount += 1;
         }
 
+        if (expression && source !== undefined && !richBlocks) {
+          return <Fragment key={state.key}>{source}</Fragment>;
+        }
         if (expression && source !== undefined) {
           return (
             <DeferredMarkdownMath

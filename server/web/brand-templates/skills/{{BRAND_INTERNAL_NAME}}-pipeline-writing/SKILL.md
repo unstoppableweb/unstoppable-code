@@ -71,6 +71,10 @@ pipeline:
           type: string
           required: false
           hint-hide-ui-option: true
+        project_id:
+          type: string
+          required: true
+          hint-picker: project # show a project picker instead of a text box
 
   env: # optional — env vars available to all jobs
     APP_NAME: my-app
@@ -120,6 +124,8 @@ pipeline:
 | `jobs`                           | map              | yes      | Job definitions keyed by ID                                                                                                                                                               |
 
 Set `hint-hide-ui-option: true` on a trigger input to hide it from UI input pickers when the input is optional or has a default.
+
+Set `hint-picker: project` on a `string` trigger input that holds a {{BRAND_DISPLAY_NAME}} project id, so the Run form shows a dropdown of the user's projects instead of a text box. The value is still the project's id. Accepted values are `project`, `task`, `chat` and `bot`; only `project` shows a picker today, and the others keep the text box. An input you pass whole to a builtin step's `project_id` (as `project_id: ${{ inputs.project_id }}`) gets the project picker even without the hint, so add it mainly for an input that a builtin step doesn't consume directly. On any other input type the hint is ignored.
 
 ### Plugin collections
 

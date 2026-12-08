@@ -11,6 +11,7 @@ import {
 import { settingsRouteToPath } from '@canopy/protocol/settings/route-paths';
 import { useSettingsHost } from '../host/settings-host';
 import { useMessagingThisComputer } from '../messaging/messaging-apps-host';
+import type { MessagingThisComputerSetupRefusal } from '../messaging/this-computer-setup';
 
 // ---------------------------------------------------------------------------
 // Slack-local host ports for Settings → Connections → Messaging apps → Slack
@@ -23,10 +24,10 @@ import { useMessagingThisComputer } from '../messaging/messaging-apps-host';
 // - `inline` (web): Connect calls the link start route with the session and
 //   follows Slack's authorize URL in this tab. It also hands over a connect
 //   intent the desktop put in the page address, already removed from it.
-// - `thisComputer` (desktop): Connect runs desktop main's one-click flow,
-//   which turns on listening for Slack mentions and Allow incoming, pairs
-//   this computer for agents when needed, and opens the browser straight at
-//   Slack's sign-in. The section then says to finish in the browser and
+// - `thisComputer` (desktop): Connect runs desktop main's one-click flow:
+//   the setup every channel shares (listening for Slack, Allow incoming, and
+//   pairing this computer for agents when needed), then the browser straight
+//   at Slack's sign-in. The section then says to finish in the browser and
 //   reads again until the link lands.
 //
 // Without a provider, Connect opens the web Connections page in the browser.
@@ -82,28 +83,13 @@ export interface SlackLinkInlinePorts {
 
 /**
  * Why Connect Slack on this computer did not finish, as desktop main
- * reports it. Mirrors the desktop's `SlackConnectThisComputerFailure`.
+ * reports it: the shared setup's reasons, and Slack's own step's. Mirrors
+ * the desktop's `SlackConnectThisComputerFailure`.
  */
 export type SlackConnectThisComputerRefusal =
-  | 'not_enabled'
-  | 'signed_out'
+  | MessagingThisComputerSetupRefusal
   | 'identity_changed'
-  | 'entitlement_denied'
-  | 'personal_account_required'
-  | 'feature_disabled'
-  | 'hosted_pairing_busy'
-  | 'hosted_capacity'
-  | 'entitlement_unavailable'
-  | 'device_relay_not_configured'
-  | 'forbidden'
-  | 'denied'
-  | 'offline'
-  | 'host_unsupported'
-  | 'timeout'
-  | 'failed'
-  | 'link_failed'
   | 'too_many_attempts'
-  | 'rate_limited'
   | 'browser_failed';
 
 export type SlackConnectThisComputerResult =

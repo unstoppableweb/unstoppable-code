@@ -1,11 +1,10 @@
 // ---------------------------------------------------------------------------
-// How Slack's keys read on the channel-neutral tables (CAN-9008). The one
-// place that encodes them; the mirror SQL (`mirror-sql.ts`) spells the same
-// mapping in SQL.
+// How Slack's keys read on the channel-neutral tables. The one place that
+// encodes them.
 //
 // - `channel` is `slack` on every row.
 // - `realm` is the install workspace and the app: `<team id>:<app id>`. On a
-//   message it is the team the event arrived through (`slack_events.team_id`);
+//   message it is the team the event arrived through;
 //   on a link, the install team that authorized it.
 // - On a message, `event_key` is Slack's event id, the address columns are
 //   the channel, thread, message and sender ids, and `sender_realm` is the
@@ -14,8 +13,8 @@
 //   is one person only within their own team. With the realm, the two
 //   channel uniqueness rules (one active link per identity in a realm, one
 //   per account in a realm) are each implied by Slack's own (one per app,
-//   user team and user; one per account and install team), so a write Slack
-//   accepts is never refused on the channel tables.
+//   user team and user; one per account and install team), which the
+//   link-commit locks (`link/link-store.ts`) hold.
 // - Event types use the channel vocabulary: `app_mention` is `mention` and a
 //   thread `message` is `follow_up`; `direct_message` is the same.
 //

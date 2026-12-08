@@ -289,6 +289,69 @@ describe('SecretRequestPrompt', () => {
     ).toContain('Reconnect to continue.');
   });
 
+  // CAN-8754: a failed Decline says why and stays usable, and however long
+  // the reason or the list, only the middle scrolls: the title, x, the
+  // notes, the notice and the actions stay in view.
+  it('keeps Decline, its refusal and x in view, and scrolls only the middle', () => {
+    const focus = jest.spyOn(HTMLElement.prototype, 'focus');
+    render({
+      reason: 'A long reason. '.repeat(80),
+      errorKind: 'decline',
+      errorMessage: "Couldn't reach this chat. Try again.",
+    });
+    expect(harness.byTestId('chat-secret-request-notice').textContent).toBe(
+      "Couldn't reach this chat. Try again.",
+    );
+    // Focusing the first field doesn't scroll the reason away.
+    expect(focus).toHaveBeenCalledWith({ preventScroll: true });
+    // A first field the reason pushed below the scroll isn't focused at all.
+    focus.mockClear();
+    const rects = jest
+      .spyOn(HTMLElement.prototype, 'getBoundingClientRect')
+      .mockImplementation(function (this: HTMLElement): DOMRect {
+        const top = this instanceof HTMLInputElement ? 400 : 0;
+        return DOMRect.fromRect({ x: 0, y: top, width: 300, height: 200 });
+      });
+    harness.cleanup();
+    harness = createDomHarness();
+    render({ reason: 'A long reason. '.repeat(80) });
+    expect(focus).not.toHaveBeenCalled();
+    rects.mockRestore();
+    focus.mockRestore();
+    render({
+      reason: 'A long reason. '.repeat(80),
+      errorKind: 'decline',
+      errorMessage: "Couldn't reach this chat. Try again.",
+    });
+    const decline = harness.byTestId('chat-secret-request-decline');
+    expect(decline).toHaveProperty('disabled', false);
+    harness.click(decline);
+    expect(declined).toBe(1);
+    const viewport = harness
+      .byTestId('chat-secret-request-reason')
+      .closest('[class*="max-h-"]');
+    expect(viewport).not.toBeNull();
+    for (const inside of [
+      'chat-secret-request-reason',
+      'chat-secret-request-field-STRIPE_SECRET_KEY',
+    ])
+      expect(viewport?.contains(harness.byTestId(inside))).toBe(true);
+    // Where values go and the password warning show whenever Provide does.
+    for (const outside of [
+      'chat-secret-request-footer',
+      'chat-secret-request-login-helper',
+      'chat-secret-request-close',
+      'chat-secret-request-notice',
+      'chat-secret-request-decline',
+      'chat-secret-request-provide',
+    ])
+      expect(viewport?.contains(harness.byTestId(outside))).toBe(false);
+    render({ errorKind: 'decline' });
+    expect(harness.byTestId('chat-secret-request-notice').textContent).toBe(
+      "Couldn't decline. The request is still waiting.",
+    );
+  });
+
   // A request that ended or was already answered can't take any answer: the
   // form locks with a neutral notice, never the red "enter them again".
   it.each([

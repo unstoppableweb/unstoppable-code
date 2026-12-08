@@ -74,6 +74,9 @@ export const DELEGATION_APPLY_FAILURE_REASONS = [
 export type DelegationApplyFailureReason =
   (typeof DELEGATION_APPLY_FAILURE_REASONS)[number];
 
+/** A delegation lineage's depth stays below this; the root child is depth 0. */
+export const AGENT_DELEGATION_LINEAGE_DEPTH_LIMIT = 10;
+
 export const AGENT_DELEGATION_INPUT_LIMITS = Object.freeze({
   idCharacters: 256,
   descriptionCharacters: 200,

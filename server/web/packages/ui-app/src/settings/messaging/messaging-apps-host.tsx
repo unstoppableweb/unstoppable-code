@@ -2,6 +2,7 @@
 
 import { createContext, useContext, type JSX, type ReactNode } from 'react';
 import type { MessagingChannelId } from '@canopy/protocol/messaging-channels';
+import type { MessagingThisComputerSetupResult } from './this-computer-setup';
 
 // ---------------------------------------------------------------------------
 // Host slots for Settings → Connections → Messaging apps (CAN-9004).
@@ -11,7 +12,9 @@ import type { MessagingChannelId } from '@canopy/protocol/messaging-channels';
 // against each link's computer, and whether it listens for each channel's
 // messages, with a way to turn that on. That is the only listening control
 // (the design review, 2026-12-03): a per-channel Turn on in the channel's
-// row. Web reports nothing and says where to turn it on instead.
+// row. It also sets this computer up for a channel before that channel's
+// step (`this-computer-setup.ts`). Web reports nothing and says where to
+// turn it on instead.
 //
 // Without a provider the section knows no computer, which is web's view.
 // ---------------------------------------------------------------------------
@@ -35,6 +38,18 @@ export interface MessagingThisComputerState {
     channel: MessagingChannelId,
     listening: boolean,
   ) => Promise<void>;
+  /**
+   * Sets this computer up for one channel, the same way for every channel
+   * (Connect Slack runs it too): turns on listening for that channel and
+   * Allow incoming, pairs it for agents with no prompt when it isn't yet (or
+   * repairs it), and resolves its agent remote id once it is ready. A
+   * channel step that names this computer awaits it first. Resolves a
+   * refusal with its reason; rejects only when unanswered. Absent where the
+   * host doesn't run on a computer.
+   */
+  readonly prepare?: (
+    channel: MessagingChannelId,
+  ) => Promise<MessagingThisComputerSetupResult>;
 }
 
 /** Host-supplied pieces of the Messaging apps section. */

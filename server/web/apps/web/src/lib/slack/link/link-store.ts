@@ -1,8 +1,10 @@
 // ---------------------------------------------------------------------------
-// Where Sign in with Slack keeps its state (CAN-7606): Postgres outside
-// tests. The link service only sees these two ports, so its golden runs over
-// an in-memory store; the Prisma adapter below is outside jest's reach (the
-// generated client is mocked).
+// The ports Sign in with Slack keeps its state behind (CAN-7606), and the
+// pieces of the Postgres adapter its link commit shares: the two advisory
+// locks, the connection a commit creates and the host reads. The adapter
+// itself is `CHANNEL_SLACK_LINK_STORE` (`channel-tables/links.ts`), over the
+// channel tables. The link service only sees these ports, so its golden runs
+// over an in-memory store.
 // ---------------------------------------------------------------------------
 
 import { Prisma } from '../../../../generated/client';
@@ -13,24 +15,15 @@ import type {
   PolicyToolCatalog,
 } from '@/lib/oauth-server/contract';
 import { listHostedPairingLinks } from '@/lib/mcp-server/remotes/direct/hosted-linkage';
-import {
-  consumeSlackLinkAttempt,
-  createSlackLinkAttempt,
-  findSlackLinkAttempt,
-  type CreateSlackLinkAttemptResult,
-  type NewSlackLinkAttempt,
-  type SlackLinkAttemptRecord,
+import type {
+  CreateSlackLinkAttemptResult,
+  NewSlackLinkAttempt,
+  SlackLinkAttemptRecord,
 } from './attempts';
 import {
   SLACK_FIRST_PARTY_CLIENT_ID,
   ensureSlackFirstPartyClient,
 } from './first-party-client';
-import { redeemSlackConnectIntent } from './intents';
-import { unlinkSlackLinkInTx } from './unlink';
-import {
-  mirrorLinks,
-  mirrorUserLinkAttempts,
-} from '../channel-tables/mirror-sql';
 
 /** One of the account's computers, as Connect Slack needs it. */
 export interface SlackLinkComputer {
@@ -144,8 +137,11 @@ const LOCK_CLASS_ACCOUNT_TEAM = 760_602;
 export const LINK_TRANSACTION = { maxWait: 5_000, timeout: 15_000 } as const;
 
 /**
- * The link transaction's two advisory locks, shared by both table sets
- * (CAN-9008), so link commits serialize however the table flag reads.
+ * The link transaction's two advisory locks. Slack's two link rules (one
+ * active link per app and Slack user, one per account and install team) have
+ * no unique index on `channel_account_links`, so every writer that creates an
+ * active Slack link or changes the keys those rules use takes them. A move to
+ * another computer changes neither key, so it doesn't.
  */
 export async function lockSlackUserKey(
   tx: OAuthDb,
@@ -180,7 +176,7 @@ export function readSlackFirstPartyClient(
   });
 }
 
-/** The "Slack" connection a link commit creates, in either table set. */
+/** The "Slack" connection a link commit creates. */
 export async function createSlackLinkConnection(
   tx: OAuthDb,
   oauthClientId: number,
@@ -214,100 +210,16 @@ export async function createSlackLinkConnection(
     : { ok: false, error: created.error };
 }
 
-function prismaLinkTx(tx: OAuthDb): SlackLinkTx {
-  return {
-    lockSlackUser: (appId, userTeamId, slackUserId) =>
-      lockSlackUserKey(tx, appId, userTeamId, slackUserId),
-    lockAccountTeam: (userId, installTeamId) =>
-      lockSlackAccountTeamKey(tx, userId, installTeamId),
-    readFirstPartyClient: () => readSlackFirstPartyClient(tx),
-    findActiveLinks: (keys) =>
-      tx.slackAccountLink.findMany({
-        where: {
-          unlinkedAt: null,
-          OR: [
-            {
-              slackAppId: keys.appId,
-              slackUserTeamId: keys.userTeamId,
-              slackUserId: keys.slackUserId,
-            },
-            { userId: keys.userId, slackInstallTeamId: keys.installTeamId },
-          ],
-        },
-        select: { id: true },
-        orderBy: { id: 'asc' },
-      }),
-    supersede: async (linkId, now) => {
-      await unlinkSlackLinkInTx(tx, { linkId, reason: 'superseded', now });
-    },
-    createConnection: ({ oauthClientId, commit }) =>
-      createSlackLinkConnection(tx, oauthClientId, commit),
-    createLink: async ({ agentConnectionId, commit }) => {
-      const link = await tx.slackAccountLink.create({
-        data: {
-          userId: commit.userId,
-          slackInstallTeamId: commit.installTeamId,
-          slackUserTeamId: commit.userTeamId,
-          slackUserId: commit.slackUserId,
-          slackEnterpriseId: commit.enterpriseId,
-          slackAppId: commit.appId,
-          slackTeamName: commit.teamName,
-          agentRemoteIdentityId: commit.computer.agentRemoteIdentityId,
-          agentConnectionId,
-          linkedAt: commit.now,
-        },
-        select: { externalId: true },
-      });
-      // The link's copy on the channel tables (CAN-9008).
-      await mirrorLinks(
-        tx,
-        'slack',
-        Prisma.sql`s."external_id" = ${link.externalId}::uuid`,
-      );
-      return link;
-    },
-  };
-}
-
 async function loadPrisma(): Promise<typeof import('@/lib/prisma').prisma> {
   const { prisma } = await import('@/lib/prisma');
   return prisma;
 }
 
-export const PRISMA_SLACK_LINK_STORE: SlackLinkStore = {
-  createAttempt: async (attempt, now) =>
-    createSlackLinkAttempt(await loadPrisma(), attempt, now),
-  findAttempt: async (stateHash) =>
-    findSlackLinkAttempt(await loadPrisma(), stateHash),
-  consumeAttempt: async (id, now) => {
-    const prisma = await loadPrisma();
-    return prisma.$transaction(async (tx) => {
-      const consumed = await consumeSlackLinkAttempt(tx, id, now);
-      const attempt = await tx.slackLinkAttempt.findUnique({
-        where: { id },
-        select: { userId: true },
-      });
-      if (attempt !== null) {
-        await mirrorUserLinkAttempts(tx, 'slack', attempt.userId);
-      }
-      return consumed;
-    }, LINK_TRANSACTION);
-  },
-  redeemIntent: async (userId, intent, now) => {
-    const prisma = await loadPrisma();
-    const redeemed = await prisma.$transaction(async (tx) => {
-      const result = await redeemSlackConnectIntent(tx, {
-        userId,
-        intent,
-        now,
-      });
-      await mirrorUserLinkAttempts(tx, 'slack', userId);
-      return result;
-    }, LINK_TRANSACTION);
-    return redeemed.ok
-      ? { ok: true, agentRemoteIdentityId: redeemed.agentRemoteIdentityId }
-      : { ok: false };
-  },
+/** The link store's reads of hosted rows outside the link tables. */
+export const SLACK_LINK_HOST_READS: Pick<
+  SlackLinkStore,
+  'findComputer' | 'isInstallEnabled' | 'ensureFirstPartyClient'
+> = {
   findComputer: async (userId, lookup) => {
     const prisma = await loadPrisma();
     const row = await prisma.agentRemoteIdentity.findFirst({
@@ -337,8 +249,4 @@ export const PRISMA_SLACK_LINK_STORE: SlackLinkStore = {
   },
   ensureFirstPartyClient: async () =>
     ensureSlackFirstPartyClient(await loadPrisma()),
-  transaction: async (fn) => {
-    const prisma = await loadPrisma();
-    return prisma.$transaction((tx) => fn(prismaLinkTx(tx)), LINK_TRANSACTION);
-  },
 };

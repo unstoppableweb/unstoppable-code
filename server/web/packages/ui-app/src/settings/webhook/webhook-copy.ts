@@ -1,14 +1,11 @@
 import type { WebhookTokenCreateRefusal } from '@canopy/protocol/settings/account-webhook-tokens';
 
-// The Webhook row and its dialogs in Settings → Connections → Messaging apps
-// (CAN-9006), as the design review approved them on 2026-12-03 (mockups
-// A1, A2, C1–C3, D4 and E3).
+// Message webhook dialogs in Settings → Connections → Webhooks (CAN-9006,
+// design review 2026-12-03; rows moved to Webhooks on 2026-12-05).
 
-export const WEBHOOK_TITLE = 'Webhook';
-export const WEBHOOK_NOT_CONNECTED_TEXT =
-  'Send messages from Shortcuts, n8n, Zapier or scripts';
 export const WEBHOOK_CREATE_TOKEN_LABEL = 'Create token';
-export const WEBHOOK_MANAGE_TOKENS_LABEL = 'Manage tokens';
+export const WEBHOOK_TURN_ON_TEXT =
+  'Messages sent with a token for this computer wait until it listens.';
 
 export const WEBHOOK_MANAGE_TITLE = 'Webhook tokens';
 export const WEBHOOK_MANAGE_TEXT =
@@ -56,15 +53,6 @@ export function webhookLastUsedText(
   if (days === 1) return 'last used yesterday';
   if (days < 31) return `last used ${ago(days, 'day')}`;
   return `last used ${new Date(lastUsedAt).toLocaleDateString()}`;
-}
-
-/** The row's one line: "2 tokens · last used 3 hours ago". */
-export function webhookTokensStateText(
-  count: number,
-  lastUsedAt: string | null,
-  now?: number,
-): string {
-  return `${count} ${count === 1 ? 'token' : 'tokens'} · ${webhookLastUsedText(lastUsedAt, now)}`;
 }
 
 export function webhookCreateRefusalText(

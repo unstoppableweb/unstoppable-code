@@ -182,6 +182,17 @@ export function useDirectComputerChild({
           .getState()
           ?.computers.find((listed) => listed.deviceId === deviceId)
           ?.archiveScheduleImpact === true,
+      chatWorkflowRunsSupported: () =>
+        client
+          .getState()
+          ?.computers.find((listed) => listed.deviceId === deviceId)
+          ?.chatWorkflowRuns === true,
+      // ...and whether it takes voice calls from this browser (CAN-8620).
+      voiceCallsSupported: () =>
+        client
+          .getState()
+          ?.computers.find((listed) => listed.deviceId === deviceId)
+          ?.voiceCall === true,
       // ...and whether it checks a delivery editor's session (CAN-8815).
       deliveryEditTokensSupported: () =>
         client

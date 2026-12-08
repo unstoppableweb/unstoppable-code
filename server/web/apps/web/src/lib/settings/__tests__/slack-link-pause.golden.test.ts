@@ -54,12 +54,18 @@ jest.mock('@/lib/logger', () => {
 });
 jest.mock('@/lib/prisma', () => ({
   prisma: {
-    slackAccountLink: {
+    channelAccountLink: {
       findFirst: async (args: {
-        where: { externalId: string; userId: number; unlinkedAt: null };
+        where: {
+          channel: 'slack';
+          externalId: string;
+          userId: number;
+          unlinkedAt: null;
+        };
       }) =>
         mockLinks.find(
           (link) =>
+            args.where.channel === 'slack' &&
             link.externalId === args.where.externalId &&
             link.userId === args.where.userId &&
             link.unlinkedAt === null,

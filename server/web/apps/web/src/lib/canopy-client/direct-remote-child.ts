@@ -224,6 +224,8 @@ export const WEB_DIRECT_REMOTE_OPERATIONS: {
     'harnessSetup',
     'sharedMultiRepo',
     'transcripts',
+    'voiceCalls',
+    'workflowRuns',
   ],
 };
 
@@ -271,6 +273,12 @@ export const BROWSER_CONTROLLER_CHANNEL_SET: ReadonlySet<string> = new Set(
  * field bodies and block pages over the narrow delegation channels
  * (CAN-7432). `primaryContentReads` stays off, so primary tool outputs keep
  * their preview.
+ * `voiceCalls` is on: the child signals voice calls to a computer that
+ * announces `features.voiceCall` (CAN-8620); the composite runs voice mode
+ * over it, and offers none for any other computer.
+ * `chatWorkflowRuns` is on: the child reads a chat's workflow run by the
+ * chat's ids from a computer that announces `features.chatWorkflowRuns`
+ * (CAN-9286); against any other computer the read reports unsupported.
  * `cloneJobs` is on: the child lists the computer's Add project clones and
  * cancels or dismisses them (CAN-7433). `providerQuotas` is on: the child
  * reads the computer's curated quota projection and refreshes it (CAN-7433).
@@ -371,6 +379,8 @@ export const DIRECT_REMOTE_BASE_CAPABILITIES: CanopyCapabilities = {
   chatVisuals: true,
   delegationTranscriptReads: true,
   delegationBlockReads: true,
+  chatWorkflowRuns: true,
+  voiceCalls: true,
   cloneJobs: true,
   providerQuotas: true,
   sidebarActivityMode: true,
@@ -438,6 +448,16 @@ export interface DirectRemoteChildInput {
    */
   readonly archiveScheduleImpactSupported?: () => boolean;
   /**
+   * Whether the computer's open session serves a chat's workflow run by its
+   * ids (`features.chatWorkflowRuns`, CAN-9286), read at call time.
+   */
+  readonly chatWorkflowRunsSupported?: () => boolean;
+  /**
+   * Whether the computer's open session takes voice calls from this browser
+   * (`features.voiceCall`, CAN-8620), read at call time.
+   */
+  readonly voiceCallsSupported?: () => boolean;
+  /**
    * Whether the computer's open session checks a delivery row editor's
    * session token (protocol 31, CAN-8815), read at call time.
    */
@@ -483,6 +503,12 @@ export function createDirectRemoteChild(
       : {
           archiveScheduleImpactSupported: input.archiveScheduleImpactSupported,
         }),
+    ...(input.chatWorkflowRunsSupported === undefined
+      ? {}
+      : { chatWorkflowRunsSupported: input.chatWorkflowRunsSupported }),
+    ...(input.voiceCallsSupported === undefined
+      ? {}
+      : { voiceCallsSupported: input.voiceCallsSupported }),
   });
   return client;
 }

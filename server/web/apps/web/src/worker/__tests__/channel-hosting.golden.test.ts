@@ -135,6 +135,22 @@ jest.mock('@/lib/messaging-channels/runtime/jobs', () => ({
     return Promise.resolve({ status: 'published' });
   },
   isChannelDispatchPublishingEnabled: (): boolean => true,
+  parseWorkflowWebhookWakeJob: (
+    data: string,
+    attributes: Readonly<Record<string, string>>,
+  ): unknown =>
+    attributes.jobKind === 'workflow_webhook_wake' ? JSON.parse(data) : null,
+}));
+const mockWorkflowWakes: string[] = [];
+jest.mock('@/lib/workflow-webhooks/hosting', () => ({
+  createWorkflowWebhookHost: (): unknown => ({
+    tick: (): Promise<void> => Promise.resolve(),
+    deliver: (): Promise<void> => Promise.resolve(),
+    wake: (bindingId: string): Promise<void> => {
+      mockWorkflowWakes.push(bindingId);
+      return Promise.resolve();
+    },
+  }),
 }));
 
 // The Discord worker's own modules.
@@ -275,6 +291,17 @@ describe("the Slack worker's channel host", () => {
     ]);
     expect(mockSharedPublishes).toHaveLength(2);
     expect(mockDiscordPublishes).toHaveLength(0);
+    // Workflow webhook wakes ride the shared dispatch topic, by their own
+    // attribute; a channel job never reads as one.
+    const wake = consumers.dispatchJobs?.parse(
+      JSON.stringify({ bindingId: 'b1' }),
+      { jobKind: 'workflow_webhook_wake' },
+    );
+    expect(wake).toEqual({ bindingId: 'b1' });
+    expect(consumers.dispatchJobs?.parse('{}', {})).toBeNull();
+    if (wake)
+      await consumers.dispatchJobs?.handle(wake, new AbortController().signal);
+    expect(mockWorkflowWakes).toEqual(['b1']);
   });
 
   it('gives each hosted channel its own sweep budget', async () => {

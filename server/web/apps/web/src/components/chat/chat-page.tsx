@@ -1,5 +1,6 @@
 'use client';
 
+import { reportWebAppError } from '@/lib/web-app-error';
 import { remoteControlRepositoryCloneErrorMessage } from '@canopy/protocol/remote-control/shell';
 import { RemoteControlClientProvider } from '@/components/remote-control/remote-control-client-provider';
 import {
@@ -1323,6 +1324,10 @@ export function ChatPage({
         });
       },
       onRemoteStatusChange: setRemoteLinkStatus,
+      // The composer explains a voice mode failure; this records it.
+      onVoiceModeError: (error: unknown) => {
+        reportWebAppError(error);
+      },
       externalAgents: externalAgentsClient,
       ...(accountFeedbackClient ? { feedback: accountFeedbackClient } : {}),
     });

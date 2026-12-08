@@ -42,8 +42,7 @@ import {
   type SlackLinkCallbackResult,
   type SlackLinkSession,
 } from './link-service';
-import { slackLinkStoreFor } from '../channel-tables/links';
-import { readSlackTableMode } from '../channel-tables/mode';
+import { CHANNEL_SLACK_LINK_STORE } from '../channel-tables/links';
 import { defaultSlackOidcDeps } from './oidc';
 import {
   SLACK_LINK_CALLBACK_ROUTE_SUFFIX,
@@ -106,8 +105,7 @@ export async function startSlackLinkForRequest(
       brand: resolveBrandForCurrentHeaders(request.headers)?.id ?? null,
     },
     {
-      // One table set per request (CAN-9008).
-      store: slackLinkStoreFor(await readSlackTableMode()),
+      store: CHANNEL_SLACK_LINK_STORE,
       config: readSlackLinkConfig,
       gateEnabled: () => isSlackMentionsEnabledFor(input.user),
       brandLinkable: (brand) => linkIdentityFor(brand) !== null,
@@ -188,9 +186,7 @@ export async function completeSlackLinkForRequest(
       session: input.session,
     },
     {
-      // One table set per request (CAN-9008): the attempt it finds is the
-      // one it consumes, by that set's id.
-      store: slackLinkStoreFor(await readSlackTableMode()),
+      store: CHANNEL_SLACK_LINK_STORE,
       oidc: defaultSlackOidcDeps(),
       config: readSlackLinkConfig,
       gateEnabled: async () =>

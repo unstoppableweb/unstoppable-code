@@ -41,6 +41,7 @@ import {
   computeUserLeaderboard,
 } from '@/lib/telemetry/impact-score';
 import { loadLeaderboardInput } from '@/lib/telemetry/leaderboard-input';
+import { widenToWholeHours } from '@/lib/telemetry/hourly-rollups';
 import {
   createConcurrencyGate,
   defaultQueryConcurrency,
@@ -236,15 +237,18 @@ export async function getTeamUsage(
         })
       : false;
 
-  const start = new Date(params.startIso);
-  const end = new Date(params.endIso);
+  const requestedStart = new Date(params.startIso);
+  const requestedEnd = new Date(params.endIso);
   if (
-    Number.isNaN(start.getTime()) ||
-    Number.isNaN(end.getTime()) ||
-    start.getTime() >= end.getTime()
+    Number.isNaN(requestedStart.getTime()) ||
+    Number.isNaN(requestedEnd.getTime()) ||
+    requestedStart.getTime() >= requestedEnd.getTime()
   ) {
     throw new TeamServiceError(400, 'Invalid time range');
   }
+  // Whole hours let the hourly rollups answer instead of every turn in the
+  // range. The response's `range` reports the widened window.
+  const { start, end } = widenToWholeHours(requestedStart, requestedEnd);
 
   // Build the owner-scoped rollup scope.
   let scope: TelemetryRollupScope;

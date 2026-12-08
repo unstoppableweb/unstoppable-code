@@ -22,6 +22,8 @@ export interface PipelineData {
   content: Pipeline;
   /** Exact stored document bytes, when the backing source exposes them. */
   rawContent?: string;
+  /** Recovery status checked when an editor opens a saved workflow. */
+  draftReconciliation?: PipelineDraftReconciliation;
   /**
    * Saved local owner of a user pipeline (`personal` / `org:<uuid>`), set on
    * the single-pipeline read. Absent for unowned or non-local definitions.
@@ -55,6 +57,34 @@ export type IPCResultWithAppError<T = void> = IPCResult<T> & {
 };
 
 /**
+ * Why a promoted draft save cannot commit until the editor reloads and
+ * reconciles against the live stored workflow (CAN-8244 phase 02a).
+ */
+export type PipelinePromotedReconciliationReason =
+  | 'import_unreconciled'
+  | 'revision_conflict'
+  | 'receipt_mismatch';
+
+/**
+ * Typed reconciliation state returned when a workflow draft was already
+ * promoted or conflicted on disk, requiring reload + acknowledgement before
+ * any further save.
+ */
+export interface PipelinePromotedReconciliation {
+  readonly id: string;
+  readonly draftKey?: string;
+  readonly kind: 'upsert' | 'import';
+  readonly baseRevision: number;
+  readonly latestRevision: number;
+  readonly reconciliationRequired: true;
+  readonly reason: PipelinePromotedReconciliationReason;
+}
+
+export type PipelineDraftReconciliation =
+  | PipelinePromotedReconciliation
+  | { readonly id: string; readonly reason: 'registry_unavailable' };
+
+/**
  * The result of a pipeline definition write. `outcome` is `unknown` when the
  * write was sent but its answer never came, so it may have landed: a caller
  * shows that it couldn't be confirmed, never that it failed, and never sends
@@ -73,6 +103,12 @@ export type IPCResultWithOutcome<T = void> = IPCResult<T> & {
    * person's confirmation names back.
    */
   stoppingScheduleIds?: string[];
+  /**
+   * CAN-8244: returned when a draft save hit an interrupted-save conflict,
+   * receipt mismatch, unreconciled import, or revision conflict on an already
+   * promoted draft.
+   */
+  promotedPipeline?: PipelinePromotedReconciliation;
 };
 
 /**
@@ -116,6 +152,18 @@ export type ApprovePipelineForSchedulesResult =
 export interface PipelineSaveInput {
   /** Shared source resolved again in main before a local install. */
   sourceRemoteId?: string;
+  /**
+   * Reviewed remote content hash when installing a shared workflow locally
+   * (`sourceRemoteId` set); omitted or `null` installs the current remote.
+   */
+  expectedRemoteVersion?: string | null;
+  /**
+   * Opaque draft key for a newly authored workflow draft (CAN-8244). Main
+   * stages, promotes, and guards retries/conflicts on `draft:<draftKey>`.
+   */
+  draftKey?: string;
+  /** The selection used to resolve this draft by the editor window. */
+  expectedDraftSelection?: { owner: string; revision: number };
   curatedOrigin?: CuratedPipelineOrigin;
   id?: string;
   name: string;

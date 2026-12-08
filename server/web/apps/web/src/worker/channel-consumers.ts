@@ -49,6 +49,7 @@ import type {
   ChannelDispatchJobBody,
   ChannelReplyJobBody,
 } from '@/lib/messaging-channels/core/ingress';
+import type { WorkflowWebhookWakeJob } from '@/lib/messaging-channels/runtime/jobs';
 
 type Env = Record<string, string | undefined>;
 type Logger = Pick<WebLogger, 'info' | 'warn' | 'error'>;
@@ -124,8 +125,31 @@ export function channelRegistry(
   return new Map(channels.map((channel) => [channel.id, channel.workers]));
 }
 
+/**
+ * A typed job that shares the dispatch topic without being a channel event:
+ * today the workflow webhook's wake signal. `parse` claims a message by its
+ * own attribute and returns null for anything else.
+ */
+export interface DispatchTopicJobs<J> {
+  parse(data: string, attributes: Readonly<Record<string, string>>): J | null;
+  handle(job: J, signal: AbortSignal): Promise<void>;
+}
+
+type DispatchDelivery<J> =
+  | ChannelDispatchJobBody
+  | null
+  | { readonly typed: J };
+
+function isTyped<J>(
+  delivery: DispatchDelivery<J>,
+): delivery is { readonly typed: J } {
+  return delivery !== null && 'typed' in delivery;
+}
+
 /** The dispatch subscription's consumer over each channel's workers. */
-export class ChannelDispatchSubscriber extends AsyncSubscriber<ChannelDispatchJobBody | null> {
+export class ChannelDispatchSubscriber<J = never> extends AsyncSubscriber<
+  DispatchDelivery<J>
+> {
   protected readonly subscriptionName: string;
   protected readonly enabled = true;
   protected readonly logger: TransportLogger;
@@ -141,6 +165,7 @@ export class ChannelDispatchSubscriber extends AsyncSubscriber<ChannelDispatchJo
       data: string,
       attributes: Readonly<Record<string, string>>,
     ) => ChannelDispatchJobBody | null,
+    private readonly typedJobs?: DispatchTopicJobs<J>,
   ) {
     super();
     this.subscriptionName = subscriptionName;
@@ -162,14 +187,26 @@ export class ChannelDispatchSubscriber extends AsyncSubscriber<ChannelDispatchJo
     return true;
   }
 
-  protected decode(message: IncomingMessage): ChannelDispatchJobBody | null {
-    return this.parse(message.data.toString('utf8'), message.attributes);
+  protected decode(message: IncomingMessage): DispatchDelivery<J> {
+    const data = message.data.toString('utf8');
+    const typed = this.typedJobs?.parse(data, message.attributes) ?? null;
+    if (typed !== null) return { typed };
+    return this.parse(data, message.attributes);
   }
 
   protected async handle(
-    job: ChannelDispatchJobBody | null,
+    delivery: DispatchDelivery<J>,
     context: MessageContext,
   ): Promise<void> {
+    if (isTyped(delivery)) {
+      // A wake only signals; the queue state is in the database and the
+      // sweep recovers a lost one, so it is acked whatever happens.
+      await this.typedJobs
+        ?.handle(delivery.typed, context.signal)
+        .catch(() => undefined);
+      return;
+    }
+    const job = delivery;
     // A channel this process has no workers for (its configuration is
     // missing here) waits for a process that has them, never dropped.
     if (job !== null && !this.registry.has(job.channel)) {
@@ -278,6 +315,8 @@ export interface LoadedChannelConsumers {
   ) => ChannelDispatchJobBody | null;
   readonly parseReply: (data: string) => ChannelReplyJobBody | null;
   readonly sweep: ChannelSweep;
+  /** Typed jobs on the dispatch topic (the workflow webhook's wakes). */
+  readonly dispatchJobs?: DispatchTopicJobs<WorkflowWebhookWakeJob>;
 }
 
 /** A channel's own periodic work; never throws. */
@@ -360,17 +399,31 @@ export async function loadChannelConsumers(
     // The personal webhook (CAN-9006) needs no configuration of its own;
     // its flag gates each token's messages.
     channels.push(shared('webhook', webhook.createWebhookWorkers(pool)));
-    return hostChannelConsumers({
-      channels,
-      dispatchSubscription:
-        env.MESSAGING_CHANNEL_DISPATCH_PUBSUB_SUBSCRIPTION?.trim() ?? '',
-      replySubscription:
-        env.MESSAGING_CHANNEL_REPLY_PUBSUB_SUBSCRIPTION?.trim() ?? '',
-      parseDispatch: jobs.parseChannelDispatchJob,
-      parseReply: jobs.parseChannelReplyJob,
-      logger,
-      ticks: [() => webhook.runWebhookTick(logger)],
-    });
+    // Workflow webhooks ride the same process and topics: their queue
+    // advances on wake jobs and on the webhook tick, over this pool.
+    const workflows = await import('@/lib/workflow-webhooks/hosting');
+    const workflowHost = workflows.createWorkflowWebhookHost(pool, logger);
+    return {
+      ...hostChannelConsumers({
+        channels,
+        dispatchSubscription:
+          env.MESSAGING_CHANNEL_DISPATCH_PUBSUB_SUBSCRIPTION?.trim() ?? '',
+        replySubscription:
+          env.MESSAGING_CHANNEL_REPLY_PUBSUB_SUBSCRIPTION?.trim() ?? '',
+        parseDispatch: jobs.parseChannelDispatchJob,
+        parseReply: jobs.parseChannelReplyJob,
+        logger,
+        ticks: [
+          () => webhook.runWebhookTick(logger),
+          () => workflowHost.tick(),
+          () => workflowHost.deliver(),
+        ],
+      }),
+      dispatchJobs: {
+        parse: jobs.parseWorkflowWebhookWakeJob,
+        handle: (job) => workflowHost.wake(job.bindingId),
+      },
+    };
   } catch (error) {
     logger.error('slack_worker.channel_load_failed', safeErrorMeta(error));
     return undefined;
@@ -437,7 +490,8 @@ export interface ChannelSweep {
 /**
  * The channel-table sweeper on a timer, over the host's own channels' rows
  * only, and each channel's own `ticks` on a faster one; one run of each at
- * a time. Each channel gets its own share of the run's budget, starting when
+ * a time, each tick on its own, so a slow tick (the workflow webhook pass
+ * waiting on computers) never delays another (message webhook delivery). Each channel gets its own share of the run's budget, starting when
  * its turn comes, and claims in up to several passes while rows remain.
  */
 export function createChannelSweep(
@@ -449,7 +503,7 @@ export function createChannelSweep(
   let timer: ReturnType<typeof setInterval> | undefined;
   let tickTimer: ReturnType<typeof setInterval> | undefined;
   let running: Promise<void> | undefined;
-  let ticking: Promise<void> | undefined;
+  const ticking: (Promise<void> | undefined)[] = ticks.map(() => undefined);
   let stopped = false;
   const channelBudgetMs = Math.max(
     CHANNEL_SWEEP_MIN_CHANNEL_BUDGET_MS,
@@ -524,12 +578,17 @@ export function createChannelSweep(
   };
 
   const channelTick = (): void => {
-    if (stopped || ticking || ticks.length === 0) return;
-    ticking = Promise.all(ticks.map((each) => each()))
-      .then(() => undefined)
-      .finally(() => {
-        ticking = undefined;
-      });
+    if (stopped) return;
+    ticks.forEach((each, index) => {
+      if (ticking[index] !== undefined) return;
+      ticking[index] = each()
+        .catch((error: unknown) => {
+          logger.error(events.failed, safeErrorMeta(error));
+        })
+        .finally(() => {
+          ticking[index] = undefined;
+        });
+    });
   };
 
   return {
@@ -548,9 +607,13 @@ export function createChannelSweep(
       timer = undefined;
       tickTimer = undefined;
     },
-    inFlight: () =>
-      running === undefined && ticking === undefined
+    inFlight: () => {
+      const pending = [running, ...ticking].filter(
+        (each): each is Promise<void> => each !== undefined,
+      );
+      return pending.length === 0
         ? undefined
-        : Promise.all([running, ticking]).then(() => undefined),
+        : Promise.all(pending).then(() => undefined);
+    },
   };
 }

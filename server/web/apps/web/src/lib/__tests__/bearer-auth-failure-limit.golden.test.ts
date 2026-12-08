@@ -817,14 +817,14 @@ test('Slack desktop-connect answers a throttled key with its own 429 refusal', a
   };
   const deps: DesktopConnectDeps = {
     authenticate: (request) => getCurrentCanopyApiUser(request),
-    slackEnabled: unreachable,
+    channelOffered: unreachable,
     loadAdmissionUser: unreachable,
     resolveRelayDeviceIds: unreachable,
     admission: unreachable,
     getRoot: unreachable,
     admitPairing: unreachable,
     findPairedIdentity: unreachable,
-    identityIdForRemote: unreachable,
+    identityForRemote: unreachable,
     mintIntent: unreachable,
     pairingTimeoutMs: 1_000,
   };

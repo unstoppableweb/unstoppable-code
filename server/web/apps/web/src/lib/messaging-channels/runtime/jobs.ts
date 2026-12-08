@@ -177,6 +177,101 @@ export function publishChannelReplyJob(
   return reply(process.env).publish(job);
 }
 
+// ---------------------------------------------------------------------------
+// The workflow webhook's wake job: an IDs-only signal on the same dispatch
+// topic that a binding's queue has work. Queue state lives in the database;
+// a lost or duplicate wake only delays or repeats a pass, which the
+// worker's every-few-seconds sweep recovers. It carries its own
+// `jobKind` attribute, so the channel dispatch parser never mistakes it for
+// a channel event.
+// ---------------------------------------------------------------------------
+
+export const WORKFLOW_WEBHOOK_WAKE_JOB_KIND = 'workflow_webhook_wake';
+
+export interface WorkflowWebhookWakeJob {
+  readonly schemaVersion: 1;
+  readonly kind: typeof WORKFLOW_WEBHOOK_WAKE_JOB_KIND;
+  readonly bindingId: string;
+}
+
+const WakeSchema = z.object({
+  schemaVersion: z.literal(1),
+  kind: z.literal(WORKFLOW_WEBHOOK_WAKE_JOB_KIND),
+  bindingId: z.string().uuid(),
+});
+
+/** A wake job, or null when the message is not one. */
+export function parseWorkflowWebhookWakeJob(
+  data: string,
+  attributes: Readonly<Record<string, string>>,
+): WorkflowWebhookWakeJob | null {
+  if (attributes.jobKind !== WORKFLOW_WEBHOOK_WAKE_JOB_KIND) return null;
+  let body: unknown;
+  try {
+    body = JSON.parse(data);
+  } catch {
+    return null;
+  }
+  const parsed = WakeSchema.safeParse(body);
+  return parsed.success ? parsed.data : null;
+}
+
+class WorkflowWakePublisher extends AsyncPublisher<WorkflowWebhookWakeJob> {
+  protected readonly enabled: boolean;
+  protected readonly topicName: string;
+  protected readonly logger: TransportLogger;
+  private client: TopicClient | undefined;
+
+  constructor(
+    private readonly projectId: string,
+    topicName: string,
+    logger: TransportLogger,
+  ) {
+    super();
+    this.enabled = projectId !== '' && topicName !== '';
+    this.topicName = topicName;
+    this.logger = logger;
+  }
+
+  protected createTopic(): Promise<TopicPublishHandle> {
+    this.client ??= new PubSub({ projectId: this.projectId });
+    return Promise.resolve(
+      this.client.topic(this.topicName, {
+        gaxOpts: { retry: null, timeout: CHANNEL_INGRESS_PUBLISH_TIMEOUT_MS },
+      }),
+    );
+  }
+
+  protected encode(job: WorkflowWebhookWakeJob): EncodedMessage {
+    return {
+      data: Buffer.from(JSON.stringify(job), 'utf8'),
+      attributes: { schemaVersion: '1', jobKind: job.kind },
+    };
+  }
+
+  protected eventId(job: WorkflowWebhookWakeJob): string {
+    return [job.kind, job.bindingId].join('/');
+  }
+}
+
+let wakePublisher: WorkflowWakePublisher | undefined;
+
+/** Signals the workflow webhook worker that a binding has work. */
+export function publishWorkflowWebhookWake(
+  bindingId: string,
+): Promise<PublishResult> {
+  wakePublisher ??= new WorkflowWakePublisher(
+    read(process.env.GOOGLE_CLOUD_PROJECT),
+    read(process.env.MESSAGING_CHANNEL_DISPATCH_PUBSUB_TOPIC),
+    loggerFor('workflow-webhooks/wake-publisher'),
+  );
+  return wakePublisher.publish({
+    schemaVersion: 1,
+    kind: WORKFLOW_WEBHOOK_WAKE_JOB_KIND,
+    bindingId,
+  });
+}
+
 /** Whether a dispatch publish would reach Pub/Sub; the sweeper skips otherwise. */
 export function isChannelDispatchPublishingEnabled(): boolean {
   return dispatch(process.env).isEnabled;
