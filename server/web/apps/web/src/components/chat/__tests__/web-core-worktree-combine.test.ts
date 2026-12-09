@@ -29,9 +29,9 @@ jest.mock('server-only', () => ({}));
 jest.mock('@/lib/prisma', () => ({ prisma: {} }));
 jest.mock('@/lib/auth', () => ({}));
 
-// Add repository's combine over the web core (CAN-6093): with a connection
-// (canopy-web-core-client on), the dialog's start, read, retry and cancel go
-// as core.workspace.composition.combine, core.operation.get,
+// Add repository's combine over the web core (CAN-6093): with a connection,
+// the dialog's start, read, retry and cancel go as
+// core.workspace.composition.combine, core.operation.get,
 // core.workspace.composition.retry and core.operation.cancel on the real
 // browser connection against a test web core that answers with the web
 // core's own projections (combineResult, combineOperationRecord), and each

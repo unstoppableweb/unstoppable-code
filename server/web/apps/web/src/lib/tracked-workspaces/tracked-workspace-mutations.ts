@@ -977,7 +977,6 @@ export async function replaceGrants(
   trackedWorkspaceExternalId: string,
   request: ReplaceOrgProjectGrantsRequest,
   expectedOrganizationExternalId?: string,
-  allowPrincipalGrowth = true,
   options: TrackedWorkspaceMutationOptions = {},
 ): Promise<OrgProjectDetail> {
   if (
@@ -1070,12 +1069,6 @@ export async function replaceGrants(
         );
       }
     }
-    const currentUsers = new Set(
-      current.userGrants.map((grant): number => grant.userId),
-    );
-    const currentTeams = new Set(
-      current.teamGrants.map((grant): number => grant.teamId),
-    );
     const hadOrganizationGrant = current.organizationGrants.length > 0;
     const sharesPrivateProject =
       current.visibility === 'PRIVATE' &&
@@ -1088,20 +1081,6 @@ export async function replaceGrants(
         'Confirm sharing this private project',
         'share_confirmation_required',
       );
-    }
-    if (
-      grants.users.some(
-        (grant): boolean => currentUsers.has(grant.userId) === false,
-      ) ||
-      grants.teams.some(
-        (grant): boolean => currentTeams.has(grant.teamId) === false,
-      ) ||
-      // Adding the organization-wide grant is growth like any new principal.
-      (grants.organization && !hadOrganizationGrant)
-    ) {
-      if (!allowPrincipalGrowth) {
-        throw trackedWorkspaceNotFound();
-      }
     }
     const repository = current.repositories[0];
     if (sharesPrivateProject && current.kind === 'CODE' && repository) {

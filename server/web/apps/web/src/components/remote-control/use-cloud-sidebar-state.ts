@@ -115,12 +115,12 @@ async function fetchCloudSidebarState(
 /**
  * Poll the cloud workspace read and project it into shell state.
  *
- * A mode other than `off` is the caller's cloud entitlement: `canopy-cloud-agents`
- * (resolved server-side by `isCloudAgentsEnabledForBrowserUser`) for a
- * signed-in principal. A guest never polls: the cloud routes answer a guest
+ * A mode other than `off` is the caller's cloud entitlement: the deployment
+ * serves cloud agents (resolved server-side by
+ * `isCloudAgentsEnabledForBrowserUser`) for a signed-in principal. A guest never polls: the cloud routes answer a guest
  * as no session (CAN-6924). NOT the retired Portal flag —
  * reading it as that flag is the mistake that produced the bug fixed in
- * `1e14ac8597`. `/api/cloud/*` 404s when `canopy-cloud-agents` is off and
+ * `1e14ac8597`. `/api/cloud/*` 404s when cloud agents are not served and
  * rejects a visitor with no session, so the hook must issue no request at all
  * in either case.
  *

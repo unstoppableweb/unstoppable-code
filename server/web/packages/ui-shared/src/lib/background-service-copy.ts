@@ -25,6 +25,16 @@ export const SETTINGS_HELD_NOTICE_TITLE = 'Waiting for the background service';
 export const SETTINGS_HELD_NOTICE_MESSAGE = `${SETTINGS_HELD_MESSAGE} No action is needed.`;
 export const SETTINGS_HELD_NOTICE_DISMISS_LABEL =
   'Dismiss settings changes notice';
+// CAN-9518: the operation ledger's event stream is recovering on its own. The
+// impact, not a claim that the service is offline or every call fails.
+export const OPERATION_TRACKING_LOST_MESSAGE =
+  'Scheduled automations and new runs may not start while the app reconnects.';
+export const OPERATION_TRACKING_LOST_NOTICE_TITLE =
+  'Restoring operation tracking';
+// No Try again: the app retries with backoff by itself.
+export const OPERATION_TRACKING_LOST_NOTICE_MESSAGE = `${OPERATION_TRACKING_LOST_MESSAGE} It will keep trying automatically.`;
+export const OPERATION_TRACKING_LOST_NOTICE_DISMISS_LABEL =
+  'Dismiss operation tracking notice';
 
 /** The CLI command that moves an earlier run's endpoint files aside (CAN-5957). */
 export function backgroundServiceRepairCommand(cliName: string): string {
@@ -174,6 +184,7 @@ export function backgroundServiceDiagnostics(input: {
         ? [`Startup backup warning: ${status.backupWarning}`]
         : []),
       ...(status.settingsHeld ? ['Settings changes kept: yes'] : []),
+      ...(status.operationTrackingLost ? ['Operation tracking lost: yes'] : []),
       `Status sequence: ${status.sequence}`,
     );
   }

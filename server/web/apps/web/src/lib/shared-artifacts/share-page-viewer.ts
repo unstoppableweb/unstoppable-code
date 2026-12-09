@@ -1,9 +1,5 @@
 import 'server-only';
-import { CLIENT_FEATURE_FLAGS } from '@canopy/protocol/feature-flags';
 import { safeErrorMeta } from '@canopy/backend-logging';
-import { buildApiUserFeatureFlagContext } from '@/lib/feature-flags/context';
-import { variation } from '@/lib/feature-flags/server';
-import { isSharedArtifactsEnabledForAnonymousVisitor } from '@/lib/feature-flags/shared-artifacts';
 import { loggerFor } from '@/lib/logger';
 import { getCanopyApiUserForWebSession } from '@/lib/plans/plan-web-session';
 import { prisma } from '@/lib/prisma';
@@ -25,8 +21,6 @@ export interface SharedArtifactPageViewer {
 }
 
 export interface SharedArtifactPageAccess {
-  /** `canopySharedArtifacts` for this visitor; false when it can't be evaluated. */
-  readonly enabled: boolean;
   readonly viewer: SharedArtifactPageViewer;
   /**
    * The signed-in visitor's internal user id, for the page's server read
@@ -41,33 +35,22 @@ const SIGNED_OUT: SharedArtifactPageViewer = {
 };
 
 /**
- * Evaluates the rollout flag for this visitor (an anonymous context when
- * signed out or a guest, as the operations route does) and reads the viewer
- * facts. Auth or flag failures answer disabled, never another visitor's
- * verdict, and are logged.
+ * Reads the viewer facts for this visitor; a signed-out visitor or a guest
+ * reads as signed out. `null` when they cannot be read: the page answers
+ * 404 then, never another visitor's verdict, and the failure is logged.
  */
 export async function readSharedArtifactPageAccess(
   requestHeaders: Headers,
-): Promise<SharedArtifactPageAccess> {
-  const key = CLIENT_FEATURE_FLAGS.canopySharedArtifacts.key;
+): Promise<SharedArtifactPageAccess | null> {
   try {
     const user = await getCanopyApiUserForWebSession(requestHeaders);
     // Guests resolve to null here, so they read as signed out.
-    if (user === null) {
-      return {
-        enabled: await isSharedArtifactsEnabledForAnonymousVisitor(),
-        viewer: SIGNED_OUT,
-      };
-    }
-    const [enabled, memberships] = await Promise.all([
-      variation(key, buildApiUserFeatureFlagContext(user)),
-      prisma.organizationUser.findMany({
-        where: visibleMembershipWhere(user.id),
-        select: { organization: { select: { externalId: true } } },
-      }),
-    ]);
+    if (user === null) return { viewer: SIGNED_OUT };
+    const memberships = await prisma.organizationUser.findMany({
+      where: visibleMembershipWhere(user.id),
+      select: { organization: { select: { externalId: true } } },
+    });
     return {
-      enabled: enabled === true,
       viewer: {
         signedIn: true,
         userId: user.externalId,
@@ -84,6 +67,6 @@ export async function readSharedArtifactPageAccess(
       'Shared artifact page access could not be evaluated',
       safeErrorMeta(error),
     );
-    return { enabled: false, viewer: SIGNED_OUT };
+    return null;
   }
 }

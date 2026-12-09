@@ -14,7 +14,11 @@
  * | Selected computer offline while the relay is up        | D1                |
  * | Selected, paired, host supported or not yet known      | direct            |
  * | Nothing selected                                       | pairing           |
+ *
+ * `resolveDirectSidebarNotice` turns a mode and the selected computer's link
+ * into what the sidebar says while the computer's rows are missing.
  */
+import type { RemoteControlConnectionStatus } from '@canopy/protocol/remote-control/shell';
 import type {
   DirectComputer,
   DirectFailureCode,
@@ -168,4 +172,105 @@ export function resolveRemoteControlMode(
       ? accountFailure(input, refused.code)
       : { kind: 'notice', notice: { kind: 'failure', code: refused.code } };
   return { kind: 'direct', computer };
+}
+
+/**
+ * What the sidebar says while a computer's rows are missing, beyond the
+ * mode's own notices (D1–D5). Never a silent empty Projects list:
+ *
+ * - Nothing selected while the account has a computer online: pair it (or
+ *   connect to it, when this browser is already paired with it). A browser
+ *   the account never paired lists no projects otherwise, with its computer
+ *   one dialog away.
+ * - A selected computer whose session is opening, dropped, or whose rows are
+ *   still being read: connecting, or reconnecting.
+ * - An open session whose overview read failed with nothing explaining it:
+ *   the rows are unavailable, and Try again reads them once more.
+ */
+export type DirectSidebarNotice =
+  | DirectNotice
+  | {
+      readonly kind: 'pair_computer';
+      /** Null when several computers are online. */
+      readonly computerName: string | null;
+      /** This browser is already paired with that computer. */
+      readonly paired: boolean;
+    }
+  | {
+      readonly kind: 'connecting';
+      readonly computerName: string;
+      readonly reconnecting: boolean;
+      /**
+       * Still connecting after the slow-load delay; set by the page, which
+       * owns the clock. The notice then offers Try again.
+       */
+      readonly stalled?: boolean;
+    }
+  | { readonly kind: 'rows_unavailable'; readonly computerName: string };
+
+export interface DirectSidebarNoticeInput {
+  readonly mode: RemoteControlMode;
+  readonly state: DirectState | null;
+  readonly selection: DirectSelection | null;
+  /** The selected computer's link, as the session reports it. */
+  readonly linkStatus: RemoteControlConnectionStatus;
+  /**
+   * The computer's leg is on screen: its rows, or notices of its own that
+   * explain why there are none.
+   */
+  readonly shellShown: boolean;
+  /** The current open session's overview read failed with no rows. */
+  readonly rowsFailed: boolean;
+}
+
+/** A computer's name for the rail's copy; one with none is "your computer". */
+function nameOf(name: string): string {
+  return name.trim() === '' ? 'your computer' : name;
+}
+
+export function resolveDirectSidebarNotice(
+  input: DirectSidebarNoticeInput,
+): DirectSidebarNotice | null {
+  const { mode } = input;
+  switch (mode.kind) {
+    case 'none':
+      return null;
+    case 'notice':
+      return mode.notice;
+    case 'pairing': {
+      // A computer whose host refuses browser controllers can't be paired.
+      const online =
+        input.state?.computers.filter(
+          (computer) => computer.online && computer.host !== 'unsupported',
+        ) ?? [];
+      const [only] = online;
+      if (only === undefined) return null;
+      return {
+        kind: 'pair_computer',
+        computerName: online.length === 1 ? nameOf(only.name) : null,
+        paired: online.every((computer) => computer.paired === 'paired'),
+      };
+    }
+    case 'checking':
+      return input.selection === null
+        ? null
+        : {
+            kind: 'connecting',
+            computerName: nameOf(input.selection.name),
+            reconnecting: false,
+          };
+    case 'direct': {
+      if (input.shellShown) return null;
+      const computerName = nameOf(
+        mode.computer.name || input.selection?.name || '',
+      );
+      if (input.linkStatus === 'active' && input.rowsFailed)
+        return { kind: 'rows_unavailable', computerName };
+      return {
+        kind: 'connecting',
+        computerName,
+        reconnecting: input.linkStatus === 'reconnecting',
+      };
+    }
+  }
 }

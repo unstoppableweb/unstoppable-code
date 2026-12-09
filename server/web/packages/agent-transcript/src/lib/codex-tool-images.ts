@@ -40,10 +40,20 @@ export function withCodexImagePreviewNotices(content: unknown): unknown {
   });
 }
 
-export function isSafeCodexInlineImage(value: unknown): value is string {
+/**
+ * A saved image a paired computer reads for its chat (CAN-9186): the data URL
+ * of a file up to that host's 5 MiB image limit, base64-encoded.
+ */
+export const PAIRED_SAVED_IMAGE_MAX_CHARS =
+  Math.ceil((5 * 1024 * 1024) / 3) * 4 + 64;
+
+export function isSafeCodexInlineImage(
+  value: unknown,
+  maxChars = CODEX_INLINE_IMAGE_MAX_CHARS,
+): value is string {
   return (
     typeof value === 'string' &&
-    value.length <= CODEX_INLINE_IMAGE_MAX_CHARS &&
+    value.length <= maxChars &&
     /^data:image\/(?:png|jpeg|webp|gif);base64,[A-Za-z0-9+/]+={0,2}$/.test(
       value,
     )

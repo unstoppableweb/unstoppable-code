@@ -1,4 +1,7 @@
-import { REPLAY_BLOCK_CLASS } from '../../../../lib/replay-privacy';
+import {
+  REPLAY_BLOCK_CLASS,
+  REPLAY_MASK_CLASS,
+} from '../../../../lib/replay-privacy';
 import type { JSX } from 'react';
 import {
   isVisiblePartShown,
@@ -45,9 +48,12 @@ function PartBubble({
             ) : (
               <span className="flex items-center gap-1.5 text-2xs fg-secondary">
                 <SubagentIcon size={12} />
-                {part.kind === 'steering_request' && part.requestedBy
-                  ? subagentSteeringRequestFromLabel(part.requestedBy)
-                  : label}
+                {/* It names the parent: a chat, workflow or agent title. */}
+                <span className={REPLAY_MASK_CLASS}>
+                  {part.kind === 'steering_request' && part.requestedBy
+                    ? subagentSteeringRequestFromLabel(part.requestedBy)
+                    : label}
+                </span>
               </span>
             )
           }

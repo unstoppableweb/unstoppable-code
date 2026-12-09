@@ -25,7 +25,7 @@ import {
 } from '../web-core-worktree-create';
 
 // A repository project's New task worktree create over the web core
-// (CAN-6093): with a connection (canopy-web-core-client on), the body the
+// (CAN-6093): with a connection, the body the
 // page sends to POST /api/cloud/workspaces/<id>/worktrees goes as
 // core.worktree.create on the real browser connection against a test web
 // core, with the same claims, first-chat defaults and first message, and is

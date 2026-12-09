@@ -4,11 +4,7 @@ import { createToolCursor, readToolCursor } from '../../tool-cursors';
 import { toolError, type ToolError } from '../../tool-errors';
 import { organizationOwnerFilter } from '../../organization-target';
 import { canonicalUuidSchema } from '../org/common';
-import {
-  libraryApiUser,
-  libraryKindSchema,
-  requireAgentCapability,
-} from './common';
+import { libraryApiUser, libraryKindSchema } from './common';
 import {
   libraryCursorPayloadSchema,
   libraryItemSummarySchema,
@@ -124,16 +120,6 @@ export const libraryList = defineTool({
         ok: false,
         error: toolError('not_found', 'The library item was not found.'),
       };
-    }
-
-    if (input.kind === 'agent') {
-      const capabilityError = await requireAgentCapability(
-        context,
-        'read',
-        apiUser,
-      );
-      if (capabilityError !== null)
-        return { ok: false, error: capabilityError };
     }
 
     // Keep one live connection-policy resolver for the complete MCP request,

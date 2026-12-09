@@ -81,7 +81,13 @@ export * from './ClaudeModsSkippedNotice';
 export * from './SteeringTitle';
 export * from './SteeringRequestTitle';
 export { normalizeCommandReadToolBlock } from '@canopy/agent-transcript/lib/command-read-display';
-export { readWorkflowLaunch } from './workflow-launch';
+export {
+  readWorkflowLaunch,
+  workflowLaunches,
+  WORKFLOW_RUN_FALLBACK_NAME,
+  type WorkflowLaunch,
+  type WorkflowLaunchCall,
+} from './workflow-launch';
 export * from './subagents';
 
 export { QuestionOptionText } from './QuestionOptionText';

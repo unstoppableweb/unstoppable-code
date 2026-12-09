@@ -587,6 +587,24 @@ class WorkspacesCanopyClientImpl implements WorkspacesCanopyClient {
         ? { kind: 'failed' }
         : result;
     },
+    agentTranscripts: {
+      supports: (scope) =>
+        this.workflowRunOwner(scope)?.agentTranscripts?.supports(scope) ===
+        true,
+      read: async (scope, runId, agentId) => {
+        const agents = this.workflowRunOwner(scope)?.agentTranscripts;
+        const entry = this.remoteEntry;
+        if (!agents || !entry) return { kind: 'unsupported' };
+        const generation = this.remoteInventoryGeneration;
+        const result = await agents.read(scope, runId, agentId);
+        // As for the run: a reply from a computer since detached or
+        // reconnected isn't this selection's agent.
+        return entry.signal.aborted ||
+          generation !== this.remoteInventoryGeneration
+          ? { kind: 'failed' }
+          : result;
+      },
+    },
   };
 
   /**

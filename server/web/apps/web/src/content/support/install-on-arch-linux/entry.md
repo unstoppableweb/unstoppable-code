@@ -2,7 +2,7 @@
 title: 'Install on Arch Linux'
 description: 'Install Unstoppable Code on Arch Linux from the signed pacman repository, keep it updated with pacman, and set up a keyring for your login.'
 date: 2026-10-26
-updated: 2026-11-05
+updated: 2026-12-04
 author: nick-shatilo
 category: getting-started
 keywords:
@@ -82,13 +82,19 @@ Open Unstoppable Code from your app launcher, or run `unstoppable-code-desktop`.
 
 ## Update the app
 
-Update the app with the rest of your system:
+Update the app with the rest of your system. Arch Linux doesn't support updating one package alone. This updates `unstoppable-code-desktop` and `unstoppable-code-keyring` with your other packages:
 
 ```sh
-sudo pacman -Syu
+sudo -k && sudo -k pacman -Syu
 ```
 
-When a new version is available, the app shows **Update available** and tells you to run this command. It never updates itself.
+When a new version is available, the app shows **Update available**. Select it to open Pamac if it's installed, or to type the command in a new terminal tab in the app. In **Settings**, you can select **Open Pamac** if it's offered, select **Open in terminal**, or copy the command. The app types the command without pressing Enter. Press Enter, then enter your password at the sudo prompt if asked. The app doesn't ask for your password.
+
+A paired computer with full control can type into the app's terminal, so use Pamac or your own terminal if you're paired.
+
+If the package is replaced while the app is running, the app shows **Relaunch to finish**. You can relaunch now or when the app is idle.
+
+The app never installs updates or requests administrator access. Pamac may ask for your password; the app itself never does.
 
 ## Uninstall the app
 
@@ -156,8 +162,59 @@ Use `--ozone-platform=x11` to run through XWayland instead. Flags that turn off 
 
 ## Fix common problems
 
-- **`unknown trust`, `unknown public key` or `invalid or corrupted package (PGP signature)` for unstoppable-code:** pacman does not trust the key that signed the repository. Repeat step 2 with the fingerprint on this page, then run `sudo pacman -Syu`. If the error names an official Arch package instead, run `sudo pacman -Sy archlinux-keyring && sudo pacman -Su`.
-- **`invalid or corrupted database` right after a new version came out:** the update was being published. Wait a minute and run `sudo pacman -Syu` again. If it keeps failing, run `sudo pacman -Syyu`.
+### The keyring package is missing
+
+If `unstoppable-code-keyring` or its files are missing, pacman can't check new signing keys. Reinstall the keyring package as part of a full system update:
+
+```sh
+sudo -k && sudo -k pacman -Syu unstoppable-code-keyring
+```
+
+If pacman reports an unknown or untrusted signature, repeat [step 2: Trust the signing key](#2-trust-the-signing-key).
+
+### Database lock left behind
+
+1. Don't remove the lock while anything might be using it. Removing a lock
+   that a running update holds can corrupt pacman's database. The lock's age
+   alone doesn't show that it was left behind.
+2. Close Pamac and other package tools, and pause any scheduled update
+   services or timers. If you can't be sure no new package transaction will
+   start, [contact support](https://unstoppable.ai/support/troubleshooting/contact-support)
+   instead of removing the lock.
+3. Wait for any running package transaction to finish. Don't stop it to free
+   the lock.
+4. As an administrator, use `fuser` (from `psmisc`) immediately before removing the lock
+   to check who holds it. Run it as root so it can see every user's processes:
+
+   ```sh
+   sudo -k && sudo -k fuser -v /var/lib/pacman/db.lck
+   ```
+
+   Check the result before doing anything else:
+   - If `fuser` lists a process, wait for it to finish. Don't remove the lock
+     or stop the process. Repeat the holder check after it finishes.
+   - If `fuser` prints nothing and exits with status 1, nothing holds the
+     lock. Only then remove it with the command below. If any package activity
+     starts before removal, stop and repeat the steps above.
+   - If `fuser` is missing, the command fails, or you can't interpret its
+     output, stop. Restart the computer, start no updates, and check again.
+     If you still can't check, [contact support](https://unstoppable.ai/support/troubleshooting/contact-support)
+     instead of removing the lock.
+
+   ```sh
+   sudo -k && sudo -k rm /var/lib/pacman/db.lck
+   ```
+
+   Run the update again after removing the unused lock.
+
+Never kill a running pacman, Pamac or other package process to free the lock.
+The app shows the diagnostic and links to this guide. It never removes,
+ignores or expires the lock.
+
+### Other problems
+
+- **`unknown trust`, `unknown public key` or `invalid or corrupted package (PGP signature)` for unstoppable-code:** pacman does not trust the key that signed the repository. Repeat [step 2](#2-trust-the-signing-key) with the fingerprint on this page, then run the [update command](#update-the-app). If the error names an official Arch package instead, run `sudo pacman -Sy archlinux-keyring && sudo pacman -Su`.
+- **`invalid or corrupted database` right after a new version came out:** the update was being published. Wait a minute and run the [update command](#update-the-app) again. If it keeps failing, run `sudo pacman -Syyu`.
 - **The app does not start:** run `unstoppable-code-desktop` in a terminal to see why. If you changed to a kernel that turns off user namespaces, such as `linux-hardened`, reinstall the app with `sudo pacman -S unstoppable-code-desktop`.
 
 The app's log is `~/.config/Unstoppable Code/logs/main.log`. Include it when you [contact support](/support/troubleshooting/contact-support).

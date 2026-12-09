@@ -581,7 +581,7 @@ export const WEB_CORE_TERMINAL_ATTACH_OPERATIONS: Readonly<
     () => isRealtimeStreamEnabled(),
   ),
   // No `available` below: these open nothing beyond what the connection
-  // route already gates behind canopy-cloud-agents (CAN-6924).
+  // route already gates behind the cloud surface (CAN-6924).
   'worker.terminal.write': defineWebCoreOperation(
     'worker.terminal.write',
     WRITE,

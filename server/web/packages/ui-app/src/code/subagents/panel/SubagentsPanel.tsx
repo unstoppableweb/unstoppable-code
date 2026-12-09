@@ -864,6 +864,8 @@ export function SubagentsPanel({
             stubsByParentId,
           ),
           testId: canvasNodeTestId(layoutNode.target),
+          // Its labels carry chat and workflow titles (CAN-9507).
+          className: REPLAY_MASK_CLASS,
         },
       ];
     });

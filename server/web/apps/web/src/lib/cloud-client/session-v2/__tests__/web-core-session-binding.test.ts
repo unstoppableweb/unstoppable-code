@@ -1216,10 +1216,13 @@ describe("an open cloud chat's store bound from its web core thread (CAN-6509)",
     h.name({ sessionId: 'session-1', runtimeStatus: 'idle' });
     await h.resource.open();
     await flush();
+    // Core moved the chat: its reads answer for the session the thread names.
+    h.core.sessionId = 'session-2';
     h.name({ sessionId: 'session-2', runtimeStatus: 'idle' });
     await flush();
     expect(h.calls).toEqual(['snapshot', 'snapshot']);
     expect(h.resource.getSnapshot().binding?.coreSessionId).toBe('session-2');
+    expect(h.resource.getSnapshot().snapshotError).toBeNull();
     // A thread that closes leaves the binding detached, not rediscovered.
     h.name(null);
     await flush();

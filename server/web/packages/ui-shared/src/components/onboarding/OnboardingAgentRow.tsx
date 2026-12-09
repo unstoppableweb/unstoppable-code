@@ -54,6 +54,11 @@ export interface OnboardingAgentProgress {
   readonly cancel?: () => void;
   /** What cannot sit in a line, opened under the row (a terminal, a form). */
   readonly expanded?: ReactNode;
+  /**
+   * A press on the row's header folds it back, as Cancel does. Only for a
+   * form: a stray click must not stop a sign-in that is running.
+   */
+  readonly collapsible?: boolean | undefined;
 }
 
 /**
@@ -73,6 +78,8 @@ export type OnboardingAgentRowState =
   | {
       readonly kind: 'idle';
       readonly onConnect: () => void;
+      /** What a press does first, said before it starts (a download). */
+      readonly line?: string | undefined;
       /**
        * Why it can't connect yet (another sign-in has to finish first): the
        * row is disabled and says so.
@@ -251,8 +258,8 @@ export function OnboardingAgentList({
 }: {
   readonly 'aria-label': string;
   /**
-   * A list after the first: set apart by this subtitle, which also names the
-   * group (the parent's gap gives it room).
+   * The group's subtitle, which also names it; lists after the first are
+   * set apart by the parent's gap.
    */
   readonly title?: string;
   readonly children: ReactNode;
@@ -430,11 +437,12 @@ export function OnboardingAgentRow({
                   </InlineMeasuredSkeleton>
                 </span>
               )}
-              {state.kind === 'idle' && state.waiting !== undefined && (
-                <span className="block truncate pt-0.5 text-xs fg-tertiary">
-                  {state.waiting}
-                </span>
-              )}
+              {state.kind === 'idle' &&
+                (state.waiting ?? state.line) !== undefined && (
+                  <span className="block truncate pt-0.5 text-xs fg-tertiary">
+                    {state.waiting ?? state.line}
+                  </span>
+                )}
             </span>
             {state.kind === 'idle' && state.waiting === undefined && (
               // What a press does, shown only on hover and focus, in the
@@ -721,6 +729,11 @@ function ConnectingRow({
     ? { label: 'Try again', run: state.retry }
     : progress?.action;
   const line = failed ? state.message : (progress?.status ?? '');
+  // A step the app runs by itself (a download) has nothing else on the row
+  // to press, so its Cancel stays in sight instead of under ⋯.
+  const shownCancel = !failed && !asks ? state.cancel : undefined;
+  const collapse =
+    progress?.collapsible === true && !closing ? state.cancel : undefined;
   return (
     <div
       ref={cardRef}
@@ -736,7 +749,25 @@ function ConnectingRow({
       />
       {/* Top-aligned, so the first two lines stay put as the row grows; the
           mark's 2px offset puts it where centring puts it in a 68px row. */}
-      <div className="relative flex min-h-17 items-start gap-4 px-4 py-3.5">
+      <div
+        className={`relative flex min-h-17 items-start gap-4 px-4 py-3.5 ${collapse === undefined ? '' : 'cursor-pointer'}`}
+        // A pointer shortcut: Cancel in the ⋯ menu does the same from the
+        // keyboard. Presses on the row's own controls are theirs, and a
+        // click that ends a text selection is a selection, not a fold.
+        onClick={
+          collapse === undefined
+            ? undefined
+            : (event): void => {
+                if (
+                  (event.target instanceof Element &&
+                    event.target.closest('button, a, input, [role="menu"]')) ||
+                  window.getSelection()?.isCollapsed === false
+                )
+                  return;
+                collapse();
+              }
+        }
+      >
         {/* The ring is drawn, not announced: the line under the name says
             where the connection stands, and is read out as it changes. */}
         <span className={`${MARK_CLASS} mt-0.5 bg-subtle fg-primary`}>
@@ -832,10 +863,15 @@ function ConnectingRow({
                   </Button>
                 </span>
               )}
+              {shownCancel !== undefined && (
+                <Button size="compact" onClick={shownCancel}>
+                  Cancel
+                </Button>
+              )}
               <ConnectingMenu
                 name={name}
                 more={progress?.more}
-                cancel={state.cancel}
+                cancel={shownCancel === undefined ? state.cancel : undefined}
               />
             </span>
           </div>

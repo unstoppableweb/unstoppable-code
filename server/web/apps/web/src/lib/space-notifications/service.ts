@@ -16,7 +16,6 @@ import {
 import { loggerFor } from '@/lib/logger';
 import { prisma } from '@/lib/prisma';
 import { isUuid } from '@/lib/uuid';
-import { spaceNotificationWritesEnabled } from './readiness';
 import { SPACE_NOTIFICATION_CLAIM_LEASE_MS } from './claim-lease';
 import type { CurrentAccountUser } from '@/lib/account/auth-gate-service';
 import type { Prisma } from '../../../generated/client';
@@ -272,7 +271,6 @@ export function transitionDto(row: {
 async function snapshot(
   tx: Prisma.TransactionClient,
   id: number,
-  writesEnabled: boolean,
   afterRevision = 0,
 ): Promise<SpaceNotificationSnapshot> {
   const space = await tx.notificationSpace.findUniqueOrThrow({
@@ -296,7 +294,8 @@ async function snapshot(
     revision: space.revision,
     override,
     effectiveLevel: override ?? 'all',
-    writesEnabled,
+    // compat: always true; mobile treats an absent field as false.
+    writesEnabled: true,
     transitions: page.map(transitionDto),
     nextRevision: rows.length > 500 ? (page.at(-1)?.revision ?? null) : null,
   };
@@ -306,13 +305,12 @@ export async function getSpaceNotificationPolicy(
   externalId: string,
   afterRevision = 0,
 ): Promise<SpaceNotificationSnapshot> {
-  const writesEnabled = await spaceNotificationWritesEnabled(user);
   // One snapshot of the preference and its transitions, without queueing
   // behind delivery claims or saves on the space lock.
   return prisma.$transaction(
     async (tx) => {
       const id = await requireSpace(tx, user, externalId);
-      return snapshot(tx, id, writesEnabled, afterRevision);
+      return snapshot(tx, id, afterRevision);
     },
     { isolationLevel: 'RepeatableRead' },
   );
@@ -344,7 +342,6 @@ export async function registerNotificationSpace(
 ): Promise<SpaceNotificationSnapshot> {
   if (!isUuid(worktreeExternalId))
     throw new SpaceNotificationError(404, 'Notification space not found');
-  const writesEnabled = await spaceNotificationWritesEnabled(user);
   return prisma.$transaction(async (tx) => {
     const worktree = await tx.worktree.findFirst({
       where: { ...visibleWorktree(user), externalId: worktreeExternalId },
@@ -436,7 +433,7 @@ export async function registerNotificationSpace(
       },
     });
     await lockNotificationSpace(tx, own.id);
-    return snapshot(tx, own.id, writesEnabled);
+    return snapshot(tx, own.id);
   });
 }
 export async function setSpaceNotificationPreference(
@@ -444,7 +441,6 @@ export async function setSpaceNotificationPreference(
   externalId: string,
   input: SetSpaceNotificationPreference,
 ): Promise<SpaceNotificationSnapshot> {
-  const writesEnabled = await spaceNotificationWritesEnabled(user);
   // All activity is what no override delivers, so it is stored as no
   // override: every client saves it that way, and one meaning keeps one row.
   const override = input.override === 'all' ? null : input.override;
@@ -452,13 +448,7 @@ export async function setSpaceNotificationPreference(
     const id = await requireSpace(tx, user, externalId);
     await lockNotificationRecipient(tx, user.id);
     await lockNotificationSpace(tx, id);
-    const current = await snapshot(tx, id, writesEnabled);
-    if (!writesEnabled)
-      throw new SpaceNotificationError(
-        503,
-        'Space notification settings are not ready',
-        current,
-      );
+    const current = await snapshot(tx, id);
     if (current.revision !== input.expectedRevision)
       throw new SpaceNotificationError(
         409,
@@ -507,7 +497,7 @@ export async function setSpaceNotificationPreference(
       throw new SpaceNotificationError(
         409,
         'Notification preference changed',
-        await snapshot(tx, id, writesEnabled),
+        await snapshot(tx, id),
       );
     if (override === null) {
       await tx.spaceNotificationPreference.deleteMany({
@@ -549,7 +539,7 @@ export async function setSpaceNotificationPreference(
       },
       data: { outcome: 'cancelled' },
     });
-    return snapshot(tx, id, writesEnabled);
+    return snapshot(tx, id);
   });
 }
 
@@ -573,7 +563,6 @@ export async function syncProducerNotificationSpaces(
 ): Promise<SpaceNotificationProducerSyncResult> {
   const producer =
     notificationSpaceProvenanceSchema.shape.producerId.parse(producerId);
-  const writesEnabled = await spaceNotificationWritesEnabled(user);
   const sources = new Map<
     string,
     { identity: string; workspaceId: string; spaceId: string }
@@ -598,7 +587,8 @@ export async function syncProducerNotificationSpaces(
   const result = (spaces: SpaceNotificationProducerSyncResult['spaces']) => ({
     serverTime: clock.now.toISOString(),
     transitionsSince: since.toISOString(),
-    writesEnabled,
+    // compat: always true; mobile treats an absent field as false.
+    writesEnabled: true,
     spaces,
   });
   if (keys.length === 0) return result([]);
@@ -697,7 +687,7 @@ export async function syncProducerNotificationSpaces(
             revision: row.revision,
             override,
             effectiveLevel: override ?? 'all',
-            writesEnabled,
+            writesEnabled: true,
             transitions: [...row.transitions].reverse().map(transitionDto),
             nextRevision: null,
           },

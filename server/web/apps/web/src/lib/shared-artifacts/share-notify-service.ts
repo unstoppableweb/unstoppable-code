@@ -1,6 +1,5 @@
 import 'server-only';
 import { after } from 'next/server';
-import { isSharedArtifactsEnabledForPublisher } from '@/lib/feature-flags/shared-artifacts';
 import { loggerFor } from '@/lib/logger';
 import { prisma } from '@/lib/prisma';
 import {
@@ -141,7 +140,6 @@ export interface ShareDeliveryCounts {
   skippedNoViewer: number;
   skippedNoAccess: number;
   skippedHadAccess: number;
-  skippedFlagOff: number;
 }
 
 /** Trims, collapses whitespace and caps at the worker's limit. */
@@ -263,7 +261,6 @@ export async function deliverSharedArtifactShared(
     skippedNoViewer: 0,
     skippedNoAccess: 0,
     skippedHadAccess: 0,
-    skippedFlagOff: 0,
   };
   const meta = { artifactId: notice.artifactId };
   if (!isShareNotifiableOwner(notice.newOwner)) return counts;
@@ -329,12 +326,6 @@ export async function deliverSharedArtifactShared(
         }
         if (previous !== null && canReachOwner(viewer, previous)) {
           counts.skippedHadAccess += 1;
-          continue;
-        }
-        // Despite its name, this evaluates the flag in the context of any
-        // account id, as the session check does for that person.
-        if (!(await isSharedArtifactsEnabledForPublisher(recipient.id))) {
-          counts.skippedFlagOff += 1;
           continue;
         }
         await sendSharedArtifactSharedEmail({

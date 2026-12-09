@@ -10,7 +10,10 @@ import {
 import { useRouter } from 'next/navigation';
 import { customizeManagementPath } from '@/lib/marketplace/marketplace-params';
 import type { CanopyClient } from '@canopy/app-core';
-import { ClaudeConnectorNotice } from '@canopy/ui-app/chat-panel';
+import {
+  ChatTranscriptSkeleton,
+  ClaudeConnectorNotice,
+} from '@canopy/ui-app/chat-panel';
 import {
   conversationV2SendRefusals,
   withRefusedSends,
@@ -146,8 +149,6 @@ import {
   ComposerNoticeRank,
   ComposerNoticeScope,
   ComposerNoticeStack,
-  CenteredLoadingSpinner,
-  DelayedLoadingPlaceholder,
   Notice,
   OlderFormatChatNotice,
   TurnWorkHeader,
@@ -522,6 +523,12 @@ export interface RemoteControlSharedChatPanelProps {
    */
   readonly historyLoading?: boolean;
   /**
+   * Shown in place of an empty transcript when the chat itself can't be
+   * shown, such as a worktree whose chats couldn't load. `historyLoading`
+   * takes precedence.
+   */
+  readonly emptyState?: ReactNode;
+  /**
    * Copy for the {@link historyLoading} placeholder. Defaults to the
    * history-fetch wording. A chat whose first send is still in flight uses
    * {@link firstSendInFlight} instead.
@@ -742,6 +749,7 @@ export function RemoteControlSharedChatPanel({
   onStop,
   onCancelQueuedMessage,
   historyLoading = false,
+  emptyState: hostEmptyState,
   historyLoadingLabel = 'Loading conversation…',
   firstSendInFlight = false,
   worktreeSetup,
@@ -2075,6 +2083,15 @@ export function RemoteControlSharedChatPanel({
         dataTestId="remote-control-chat-first-send-pending"
       />
     ) : undefined;
+  // The transcript has not arrived: the measured message rows stand in for
+  // it, so the conversation lands where the bars were.
+  const transcriptEmptyState = historyLoading ? (
+    <div data-testid="remote-control-chat-history-loading" className="h-full">
+      <ChatTranscriptSkeleton slowNote={historyLoadingLabel} />
+    </div>
+  ) : (
+    hostEmptyState
+  );
 
   // An ended cloud chat's continuation (`continuing`) keeps the ordinary
   // working label: the resume is silent.
@@ -2206,21 +2223,7 @@ export function RemoteControlSharedChatPanel({
                         ) : undefined
                       }
                       transcriptInitialized={!historyLoading}
-                      emptyState={
-                        historyLoading ? (
-                          <div
-                            data-testid="remote-control-chat-history-loading"
-                            className="h-full"
-                          >
-                            <DelayedLoadingPlaceholder
-                              slowNote={historyLoadingLabel}
-                            >
-                              {/* The remote transcript and attachment shapes have not arrived. */}
-                              <CenteredLoadingSpinner />
-                            </DelayedLoadingPlaceholder>
-                          </div>
-                        ) : undefined
-                      }
+                      emptyState={transcriptEmptyState}
                       footerStatus={firstSendStatus}
                       worktreeSetup={transcriptWorktreeSetup}
                       foldSilentRuns={foldSilentRuns}
@@ -2294,21 +2297,7 @@ export function RemoteControlSharedChatPanel({
                                       />
                                     ) : undefined
                                   }
-                                  emptyState={
-                                    historyLoading ? (
-                                      <div
-                                        data-testid="remote-control-chat-history-loading"
-                                        className="h-full"
-                                      >
-                                        <DelayedLoadingPlaceholder
-                                          slowNote={historyLoadingLabel}
-                                        >
-                                          {/* The remote transcript and attachment shapes have not arrived. */}
-                                          <CenteredLoadingSpinner />
-                                        </DelayedLoadingPlaceholder>
-                                      </div>
-                                    ) : undefined
-                                  }
+                                  emptyState={transcriptEmptyState}
                                 />
                               );
                             }

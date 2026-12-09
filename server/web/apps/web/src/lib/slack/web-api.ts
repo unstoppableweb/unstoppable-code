@@ -177,6 +177,30 @@ export function slackDispatchMetadata(key: string): SlackDispatchMetadata {
   };
 }
 
+/** A mrkdwn text object; `verbatim` keeps Slack from linking names. */
+export interface SlackMrkdwnText {
+  readonly type: 'mrkdwn';
+  readonly text: string;
+  readonly verbatim: boolean;
+}
+
+/** One element of a context block: a small image or mrkdwn text. */
+export type SlackContextElement =
+  | {
+      readonly type: 'image';
+      readonly image_url: string;
+      readonly alt_text: string;
+    }
+  | SlackMrkdwnText;
+
+/** The blocks a bot worker posts (CAN-9800): a context line and sections. */
+export type SlackMessageBlock =
+  | {
+      readonly type: 'context';
+      readonly elements: readonly SlackContextElement[];
+    }
+  | { readonly type: 'section'; readonly text: SlackMrkdwnText };
+
 export function postMessage(
   token: string,
   message: {
@@ -184,6 +208,8 @@ export function postMessage(
     readonly text: string;
     readonly threadTs?: string;
     readonly metadata?: SlackDispatchMetadata;
+    /** With blocks, `text` is the notification and search fallback. */
+    readonly blocks?: readonly SlackMessageBlock[];
   },
   options?: SlackApiOptions,
 ): Promise<SlackApiResult> {
@@ -193,6 +219,7 @@ export function postMessage(
     {
       channel: message.channel,
       text: message.text,
+      blocks: message.blocks,
       thread_ts: message.threadTs,
       metadata: message.metadata,
       unfurl_links: false,
@@ -206,7 +233,7 @@ export function postMessage(
  * Edits one of the bot's own messages (`chat.update`; `chat:write` covers
  * them). It sends no `metadata`, so the message keeps its keyed metadata and
  * a later keyed read still finds it. Repeating an edit with the same text is
- * safe.
+ * safe. Slack keeps a message's old blocks unless the edit sends new ones.
  */
 export function updateMessage(
   token: string,
@@ -214,13 +241,19 @@ export function updateMessage(
     readonly channel: string;
     readonly ts: string;
     readonly text: string;
+    readonly blocks?: readonly SlackMessageBlock[];
   },
   options?: SlackApiOptions,
 ): Promise<SlackApiResult> {
   return callSlackApi(
     token,
     'chat.update',
-    { channel: message.channel, ts: message.ts, text: message.text },
+    {
+      channel: message.channel,
+      ts: message.ts,
+      text: message.text,
+      blocks: message.blocks,
+    },
     options,
   );
 }
@@ -403,6 +436,8 @@ export type SlackKeyedMessageResult =
       readonly ts: string | null;
       /** The message's current text as Slack returns it (escaped mrkdwn). */
       readonly text?: string;
+      /** Its blocks as Slack returns them, when it has any. */
+      readonly blocks?: readonly unknown[];
     }
   | { readonly found: false }
   | { readonly incomplete: true }
@@ -466,7 +501,16 @@ export async function findKeyedBotMessage(
           isRecord(match) && typeof match.text === 'string'
             ? match.text
             : undefined;
-        return { found: true, ts, ...(text === undefined ? {} : { text }) };
+        const blocks =
+          isRecord(match) && Array.isArray(match.blocks)
+            ? match.blocks
+            : undefined;
+        return {
+          found: true,
+          ts,
+          ...(text === undefined ? {} : { text }),
+          ...(blocks === undefined ? {} : { blocks }),
+        };
       }
     }
     const metadata = result.body.response_metadata;

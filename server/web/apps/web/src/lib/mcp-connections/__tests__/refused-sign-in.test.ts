@@ -151,9 +151,6 @@ jest.mock('@/lib/brand', () => ({ requireBrandForRequest: async () => null }));
 jest.mock('@/lib/feature-flags/context', () => ({
   buildBrowserUserFeatureFlagContext: async () => ({}),
 }));
-jest.mock('@/lib/feature-flags/mcp-account-connections', () => ({
-  isMcpAccountConnectionsEnabledFor: async () => true,
-}));
 jest.mock('@/lib/request-origin', () => ({
   getRequestOrigin: async () => new URL('https://canopy.test'),
 }));

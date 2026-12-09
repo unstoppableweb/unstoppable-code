@@ -1,13 +1,8 @@
 import { AgentConnectionStatus, UserStatus } from '../../../generated/client';
-import { buildBrowserUserFeatureFlagContext } from '@/lib/feature-flags/context';
 import {
   evaluateOpenFeatureGates,
   registryFeatureGates,
 } from './feature-gates';
-import {
-  isMcpServerEnabledFor,
-  isMcpServerEnabledForEnvironment,
-} from '@/lib/feature-flags/mcp-server';
 import { prisma } from '@/lib/prisma';
 import {
   fromPrismaMcpServer,
@@ -86,18 +81,6 @@ export async function loadMcpConnectionContext(
     name: connection.user.name,
     role: connection.user.role,
   };
-
-  let enabled = false;
-  try {
-    const environmentEnabled = await isMcpServerEnabledForEnvironment();
-    const userEnabled = await isMcpServerEnabledFor(
-      await buildBrowserUserFeatureFlagContext(flagUser),
-    );
-    enabled = environmentEnabled && userEnabled;
-  } catch {
-    enabled = false;
-  }
-  if (!enabled) return null;
 
   const openFeatureGates = await evaluateOpenFeatureGates(
     flagUser,

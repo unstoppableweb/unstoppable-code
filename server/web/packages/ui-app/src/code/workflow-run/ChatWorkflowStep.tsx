@@ -1,6 +1,11 @@
 'use client';
 
-import type { ComponentPropsWithoutRef, JSX, ReactNode } from 'react';
+import {
+  useContext,
+  type ComponentPropsWithoutRef,
+  type JSX,
+  type ReactNode,
+} from 'react';
 import type { ChatWorkflowRunScope } from '@canopy/app-core';
 import {
   TRANSCRIPT_MARKDOWN_OPTIONS,
@@ -13,6 +18,7 @@ import {
   type MarkdownOptions,
 } from '@canopy/ui-shared/components/Markdown';
 import { useTranscriptProseOptions } from '../TranscriptFileLinks';
+import { WorkflowAgentTranscriptViewContext } from './agent-transcript-view';
 import { useChatWorkflowRun } from './use-chat-workflow-run';
 import { WorkflowRunCard } from './WorkflowRunCard';
 
@@ -54,6 +60,7 @@ export function ChatWorkflowStep({
 }): ReactNode {
   const proseOptions = useTranscriptProseOptions();
   const approvalWait = useToolApprovalWait();
+  const AgentTranscript = useContext(WorkflowAgentTranscriptViewContext);
   const launch = readWorkflowLaunch(
     input,
     result?.kind === 'text' ? result.content : undefined,
@@ -84,6 +91,23 @@ export function ChatWorkflowStep({
       run={run}
       loading={loading}
       markdownOptions={resultOptions(proseOptions)}
+      {...(AgentTranscript !== null &&
+      scope !== undefined &&
+      runId !== undefined
+        ? {
+            renderAgentTranscript: (
+              agentId: string,
+              resultPreview: string | undefined,
+            ): ReactNode => (
+              <AgentTranscript
+                scope={scope}
+                runId={runId}
+                agentId={agentId}
+                resultPreview={resultPreview}
+              />
+            ),
+          }
+        : {})}
     />
   );
 }

@@ -1,6 +1,5 @@
 'use client';
 
-import { ORCHESTRATOR_LABEL } from '@canopy/protocol';
 import { ModelPickerTriggerControl } from './ModelPickerTriggerControl';
 
 import {
@@ -43,7 +42,6 @@ import {
   CloseMediumIcon,
   DotIcon,
   MoreHorizontalIcon,
-  ExperimentIcon,
   Network as GatewayIcon,
   WarningIcon,
   PeopleIdCardIcon,
@@ -342,8 +340,6 @@ export interface ModelPickerMenuProps {
    * `vendor:unclaimed`. A key in the host's own casing silently no-ops.
    */
   readonly vendorLabels?: Readonly<Record<string, string>>;
-  /** The host controls Cursor rollout; omitted preserves experimental presentation. */
-  readonly cursorExperimental?: boolean;
   /**
    * What this control governs, shown as the trigger's tooltip (CAN-2701).
    * Hosts that configure something other than the current chat — an
@@ -1014,7 +1010,6 @@ export function ModelPickerMenu({
   getOptionState,
   getOptionPresentation,
   vendorLabels,
-  cursorExperimental = true,
   triggerTooltip: triggerTooltipProp = 'Model for this chat',
   currentModelUnavailableReason,
   variant = 'capsule',
@@ -2367,45 +2362,6 @@ export function ModelPickerMenu({
     <ModelGroupHeader
       label={section.label}
       variant={pickerChrome ? 'picker' : 'default'}
-      trailing={
-        section.key === 'provider:cursor' && cursorExperimental ? (
-          <Tooltip
-            openDelay={100}
-            label={
-              <span className="block w-64 whitespace-normal">
-                Experimental Cursor integration for Code chats, Cowork,{' '}
-                {ORCHESTRATOR_LABEL}, and workflows. Chats support plugin MCP
-                servers, skills, and commands. Enable managed subagents for Code
-                worktree chats in desktop Settings &gt; Labs.
-              </span>
-            }
-          >
-            <MenuControl
-              type="button"
-              tabIndex={-1}
-              hidden={hidden}
-              aria-label="Cursor experimental features"
-              onClick={(event): void => event.preventDefault()}
-              onMouseEnter={(): void =>
-                setOptionDetail('cursor-experimental', 'hover', true)
-              }
-              onMouseLeave={(): void =>
-                setOptionDetail('cursor-experimental', 'hover', false)
-              }
-              onFocus={(): void =>
-                setOptionDetail('cursor-experimental', 'focus', true)
-              }
-              onBlur={(): void =>
-                setOptionDetail('cursor-experimental', 'focus', false)
-              }
-              data-testid={`${testIdPrefix}-experimental-cursor`}
-              presentation="model-picker-experimental"
-            >
-              <ExperimentIcon size="sm" aria-hidden="true" />
-            </MenuControl>
-          </Tooltip>
-        ) : undefined
-      }
       icon={
         pickerChrome ? (
           harnessTabs?.leadingFavorites &&

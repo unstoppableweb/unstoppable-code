@@ -1,7 +1,7 @@
 // The cloud project settings dialog's read over the web core (CAN-6093):
 // `core.workspace.get` at revision 2 answers `cloudSettings`, exactly what
 // `GET /api/cloud/workspaces/[id]/settings` sends, and with
-// canopy-web-core-client on the dialog loads it over the real browser
+// the dialog loads it over the real browser
 // connection with no REST GET. Revision 1 is unchanged, and without a
 // connection (or without revision 2) the dialog keeps the REST GET.
 jest.mock('@/lib/prisma', () => ({ prisma: {} }));

@@ -5,8 +5,7 @@ import { readBooleanSetting } from '@/lib/config/env';
  * Each reads the environment on every call and accepts every true value the
  * env schema validates (`1`, `true`, `yes`, `on`, any case), so a value that
  * passes `web:env:check` never leaves a switch silently off. Flipping one is a
- * Helm values rollout with no image build. The release flag
- * `canopy-shared-artifacts` is the lever that needs no rollout at all.
+ * Helm values rollout with no image build.
  */
 
 /**

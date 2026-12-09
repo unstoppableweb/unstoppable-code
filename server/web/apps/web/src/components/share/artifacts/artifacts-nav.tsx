@@ -6,8 +6,8 @@ const ArtifactsNavContext = createContext(false);
 
 /**
  * Whether the signed-in rail serves the Artifacts row (`/portal/artifacts`,
- * CAN-8227): `canopy-shared-artifacts` is on for the account. The page and
- * the operations route check the same flag themselves.
+ * CAN-8227): a signed-in account. The page and the operations route check
+ * the same account gate themselves.
  */
 export function ArtifactsNavProvider({
   enabled,

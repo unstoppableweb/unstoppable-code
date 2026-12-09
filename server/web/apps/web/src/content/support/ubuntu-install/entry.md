@@ -254,6 +254,8 @@ sudo apt update && sudo apt install --only-upgrade unstoppable-code-desktop
 After the package is upgraded while the app runs, select **Relaunch to finish**.
 You can relaunch now or wait until your agents are idle. Save or discard any
 workflow edits and wait for updates running in an app terminal to finish first.
+When **On this computer** notifications are on and no app window is focused, a
+desktop notification also says the app was updated.
 
 Releases before 1.19.0 did not register the repository. If you installed an older
 `.deb`, download and verify the current stable `.deb` for your architecture,

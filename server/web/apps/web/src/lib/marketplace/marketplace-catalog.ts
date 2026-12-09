@@ -5,7 +5,6 @@ import { listActiveCuratedPlugins } from '@/lib/curated-plugins/catalog-service'
 import { listActiveCuratedServers } from '@/lib/curated-mcp/catalog-service';
 import { listCuratedAutomations } from '@/lib/curated-automations/catalog-service';
 import { listCuratedPipelines } from '@/lib/curated-pipelines/catalog-service';
-import { isCuratedPluginCatalogEnabled } from '@/lib/feature-flags/curated-plugins';
 import { listSystemMarketplaceCatalog } from '@/lib/plugin-marketplaces/marketplace-catalog';
 import { getCanopyApiUserForWebSession } from '@/lib/plans/plan-web-session';
 import { getRecommendationProfile } from '@/lib/account/onboarding-profile-service';
@@ -87,9 +86,7 @@ export async function loadRemoteControlRelatedCatalog(
 ): Promise<RemoteControlRelatedCatalog> {
   const [systemMarketplaces, curatedPlugins] = await Promise.allSettled([
     listSystemMarketplaceCatalog(brandExternalId),
-    isCuratedPluginCatalogEnabled().then((enabled) =>
-      enabled ? listActiveCuratedPlugins(brandExternalId) : [],
-    ),
+    listActiveCuratedPlugins(brandExternalId),
   ]);
   const failed = [systemMarketplaces, curatedPlugins].some(
     (lane) => lane.status === 'rejected',
@@ -204,7 +201,6 @@ export async function loadMarketplaceCatalog(
     lane(
       'curatedPlugins',
       async () => {
-        if (!(await isCuratedPluginCatalogEnabled())) return [];
         const user = await account;
         const profileRoles = user
           ? (await getRecommendationProfile(user.id)).profileRoles

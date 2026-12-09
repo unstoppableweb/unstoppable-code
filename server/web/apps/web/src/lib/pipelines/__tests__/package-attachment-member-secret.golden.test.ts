@@ -72,9 +72,6 @@ jest.mock('@/lib/canopy-api-auth', () => ({
   getCurrentCanopyApiUser: () =>
     Promise.resolve({ ok: true, user: mockUser() }),
 }));
-jest.mock('@/lib/feature-flags/agents', () => ({
-  isCanopySharedCustomAgentsEnabledForApiUser: () => Promise.resolve(true),
-}));
 jest.mock('@/lib/pipelines/pipeline-package-auth', () => ({
   readPipelinePackageClientVersion: () => null,
 }));

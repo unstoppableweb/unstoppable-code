@@ -1565,7 +1565,7 @@ const receipt = defineWebCoreOperation(
  * on, so sending its text again never runs it twice. See
  * `cloud-chat-command-fence.ts` for why no send applies after `superseded`.
  * No `available` predicate: it opens nothing beyond the chat send surface
- * the connection's `canopy-cloud-agents` gate already covers, and a Core
+ * the connection's cloud surface gate already covers, and a Core
  * without fences answers `capability_unavailable` itself.
  */
 const supersede = defineWebCoreOperation(
@@ -2599,7 +2599,7 @@ const CLOSE_FIELDS = new Set(['type', 'tabId', 'mode', 'scope']);
  * to the Trash, restorable until its retention ends, as that route's
  * mode=delete does. Cloud chats keep no emptiness test for discard_empty and
  * no replacement starter. No `available` predicate: like the REST route, it
- * is gated only by canopy-cloud-agents, which the connection route checks.
+ * is gated only by the cloud surface, which the connection route checks.
  */
 const remove = defineWebCoreOperation(
   'core.chat.delete',

@@ -1,10 +1,7 @@
 import { accountRoute } from '@/lib/observability/api-route';
 import { getCurrentSessionUser } from '@/lib/session-user';
 import { listOrganizationRepositories } from '@/lib/tracked-workspaces/organization-repository-admin';
-import {
-  organizationGitHubErrorResponse,
-  requireOrgProjectsApiEnabled,
-} from '@/lib/tracked-workspaces/route-support';
+import { organizationGitHubErrorResponse } from '@/lib/tracked-workspaces/route-support';
 
 interface RouteContext {
   params: Promise<{ orgId: string }>;
@@ -13,7 +10,7 @@ interface RouteContext {
 /**
  * Admin Repositories list (CAN-3414): the GitHub App installation's
  * repositories with their hidden state and existing project. OWNER/ADMIN only
- * (the service answers 404 to anyone else) and gated on the org-projects flag.
+ * (the service answers 404 to anyone else).
  */
 export const GET = accountRoute(
   'organizations/[orgId]/projects/repositories',
@@ -21,10 +18,6 @@ export const GET = accountRoute(
     const authResult = await getCurrentSessionUser(request);
     if (!authResult.ok) {
       return authResult.response;
-    }
-    const disabled = await requireOrgProjectsApiEnabled(authResult.user);
-    if (disabled) {
-      return disabled;
     }
     const search = new URL(request.url).searchParams;
     const cursor = search.get('cursor');

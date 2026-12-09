@@ -1,7 +1,6 @@
 import { NextResponse } from 'next/server';
 import { auth } from '@/lib/auth';
 import { chatOrganizationHandoffPath } from '@/lib/chat-organization-handoff';
-import { isInviteLinksEnabledForBrowserUser } from '@/lib/feature-flags/invites';
 import {
   InviteServiceError,
   type InviteRedeemOutcome,
@@ -82,11 +81,6 @@ export const GET = publicRoute(
     }
 
     const { user } = authResult;
-    const enabled = await isInviteLinksEnabledForBrowserUser(user);
-
-    if (!enabled) {
-      return redirectRelative(landerPath);
-    }
 
     // Joining no longer depends on a paid plan, so there is no billing gate
     // here. Resolve the organization the invitation joins, which `/chat`

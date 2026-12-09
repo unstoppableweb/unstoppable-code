@@ -33,17 +33,6 @@ function accountHosts(): ConnectionPolicy['hosts'] {
   };
 }
 
-function widensConnectedHosts(
-  next: ConnectionPolicy['hosts']['connected'],
-  current: ConnectionPolicy['hosts']['connected'],
-): boolean {
-  if (current.mode === 'all') return false;
-  if (next.mode === 'all') return true;
-  return next.remoteIds.some(
-    (remoteId) => !current.remoteIds.includes(remoteId),
-  );
-}
-
 /**
  * Project only the editable phase-07 fields onto the revision-matched policy.
  * Non-editor settings remain owned by the server, not by the browser payload.
@@ -54,18 +43,8 @@ export function replaceExternalAgentPolicy(input: {
   access: ExternalAgentAccess;
   confirmation?: ExternalAgentConfirmationChange;
   expiresAt: string | null;
-  remoteControlEnabled: boolean;
 }): ConnectionPolicy | null {
   const { current, server, access } = input;
-  // Without Remote Control a person can't add devices, but a selection made
-  // earlier must stay editable: the page always sends it back unchanged.
-  if (
-    server === 'tasks' &&
-    !input.remoteControlEnabled &&
-    widensConnectedHosts(access.hosts.connected, current.hosts.connected)
-  ) {
-    return null;
-  }
 
   const groups: ConnectionPolicy['groups'] = { account: 'read' };
   const destructiveGroups = new Set(

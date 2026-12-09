@@ -716,8 +716,8 @@ export function RemoteControlCodeViewerPanel({
   );
   // Share as artifact (CAN-8018): the shared control's capability gate
   // decides. Creation is desktop-only; `/chat` mounts a view-only host port
-  // while `canopy-shared-artifacts` is on, so the control renders disabled
-  // with its reason, and with the flag off nothing is added to the header.
+  // for a signed-in account, so the control renders disabled with its
+  // reason, and without that host nothing is added to the header.
   const sharedArtifactsHost = useSharedArtifactsHost();
   const selectedRequestKey =
     selection.kind === 'file'

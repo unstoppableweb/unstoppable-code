@@ -28,7 +28,10 @@
  */
 
 import { generateKeyPairSync, sign, type KeyObject } from 'node:crypto';
-import type { InboundMessage } from '@/lib/messaging-channels/core/contract';
+import type {
+  ChannelPostAuthor,
+  InboundMessage,
+} from '@/lib/messaging-channels/core/contract';
 import {
   discordBotPermissions,
   discordInstallUrl,
@@ -70,12 +73,13 @@ import type { DiscordGuildInstallStore } from '@/lib/discord/guild-installs';
 import type { DiscordConfig } from '@/lib/discord/config';
 import { createDiscordWorkers } from '@/lib/discord/workers';
 
+/** Whose agent a post speaks for (CAN-9800); this adapter shows none. */
+const AUTHOR: ChannelPostAuthor = {
+  userId: 7,
+  agent: { kind: 'orchestrator' },
+};
+
 jest.mock('@/lib/prisma', () => ({ prisma: {} }));
-const ingressFlag = { on: true };
-jest.mock('@/lib/feature-flags/discord-requests', () => ({
-  isDiscordIngressEnabled: async () => ingressFlag.on,
-  isDiscordRequestsEnabledFor: async () => ingressFlag.on,
-}));
 jest.mock('@/lib/mcp-server/remotes/direct/runtime', () => ({
   getHostedRemoteRuntime: () => ({ pool: {} }),
 }));
@@ -1076,6 +1080,7 @@ describe('replies', () => {
       MENTION_TARGET,
       `<@${SENDER}> done`,
       'key-1',
+      AUTHOR,
     );
     expect(result).toEqual({ ok: true, ref: '1' });
     expect(calls.map((call) => `${call.method} ${call.url}`)).toEqual([
@@ -1096,7 +1101,13 @@ describe('replies', () => {
         : new Response(JSON.stringify({ id: '2' }), { status: 200 }),
     );
     expect(
-      await egress.reply.postKeyed(credential, MENTION_TARGET, 'x', 'k'),
+      await egress.reply.postKeyed(
+        credential,
+        MENTION_TARGET,
+        'x',
+        'k',
+        AUTHOR,
+      ),
     ).toEqual({
       ok: true,
       ref: '2',
@@ -1106,9 +1117,21 @@ describe('replies', () => {
 
   it('opens the thread again for each post, so a deleted thread comes back', async () => {
     const { calls, egress, credential } = egressHarness();
-    await egress.reply.postKeyed(credential, MENTION_TARGET, 'first', 'k1');
+    await egress.reply.postKeyed(
+      credential,
+      MENTION_TARGET,
+      'first',
+      'k1',
+      AUTHOR,
+    );
     // A moderator deleted the thread in between: opening it makes it again.
-    await egress.reply.postKeyed(credential, MENTION_TARGET, 'second', 'k2');
+    await egress.reply.postKeyed(
+      credential,
+      MENTION_TARGET,
+      'second',
+      'k2',
+      AUTHOR,
+    );
     expect(calls.filter((call) => call.url.endsWith('/threads'))).toHaveLength(
       2,
     );
@@ -1116,7 +1139,7 @@ describe('replies', () => {
 
   it('keeps a DM reply in the DM, as a reply to the message', async () => {
     const { calls, egress, credential } = egressHarness();
-    await egress.reply.postKeyed(credential, DM_TARGET, 'answer', 'k');
+    await egress.reply.postKeyed(credential, DM_TARGET, 'answer', 'k', AUTHOR);
     expect(calls).toHaveLength(1);
     expect(calls[0]?.url).toBe(`/channels/${DM}/messages`);
     expect(calls[0]?.body).toMatchObject({
@@ -1130,7 +1153,7 @@ describe('replies', () => {
         ? new Response(JSON.stringify({ id: '9', flags: 128 }), { status: 200 })
         : new Response(JSON.stringify({ id: '9' }), { status: 200 }),
     );
-    await egress.reply.postKeyed(credential, ASK_TARGET, 'answer', 'k');
+    await egress.reply.postKeyed(credential, ASK_TARGET, 'answer', 'k', AUTHOR);
     expect(calls.map((call) => `${call.method} ${call.url}`)).toEqual([
       `GET /webhooks/${APP}/interaction-token/messages/@original`,
       `PATCH /webhooks/${APP}/interaction-token/messages/@original`,
@@ -1150,10 +1173,24 @@ describe('replies', () => {
       return Response.json({ id: '10' });
     });
     expect(
-      (await egress.reply.postKeyed(credential, ASK_TARGET, 'answer', 'k')).ok,
+      (
+        await egress.reply.postKeyed(
+          credential,
+          ASK_TARGET,
+          'answer',
+          'k',
+          AUTHOR,
+        )
+      ).ok,
     ).toBe(false);
     expect(
-      await egress.reply.postKeyed(credential, ASK_TARGET, 'answer', 'k'),
+      await egress.reply.postKeyed(
+        credential,
+        ASK_TARGET,
+        'answer',
+        'k',
+        AUTHOR,
+      ),
     ).toEqual({ ok: true, ref: '9' });
     expect(calls.map((call) => call.method)).toEqual(['GET', 'PATCH', 'GET']);
   });
@@ -1169,10 +1206,24 @@ describe('replies', () => {
         : Response.json({ id: '11' });
     });
     expect(
-      (await egress.reply.postKeyed(credential, ASK_TARGET, 'answer', 'k')).ok,
+      (
+        await egress.reply.postKeyed(
+          credential,
+          ASK_TARGET,
+          'answer',
+          'k',
+          AUTHOR,
+        )
+      ).ok,
     ).toBe(false);
     expect(
-      await egress.reply.postKeyed(credential, ASK_TARGET, 'answer', 'k'),
+      await egress.reply.postKeyed(
+        credential,
+        ASK_TARGET,
+        'answer',
+        'k',
+        AUTHOR,
+      ),
     ).toEqual({ ok: true, ref: '11' });
     expect(calls.at(-1)?.url).toBe(`/channels/${CHANNEL}/messages`);
   });
@@ -1185,9 +1236,15 @@ describe('replies', () => {
       if (call.method === 'PATCH') filled = true;
       return Response.json({ id: call.method === 'PATCH' ? '9' : '11' });
     });
-    await egress.reply.postKeyed(credential, ASK_TARGET, 'same', 'k1');
+    await egress.reply.postKeyed(credential, ASK_TARGET, 'same', 'k1', AUTHOR);
     expect(
-      await egress.reply.postKeyed(credential, ASK_TARGET, 'same', 'k2'),
+      await egress.reply.postKeyed(
+        credential,
+        ASK_TARGET,
+        'same',
+        'k2',
+        AUTHOR,
+      ),
     ).toEqual({ ok: true, ref: '11' });
     expect(calls.map((call) => `${call.method} ${call.url}`)).toEqual([
       `GET /webhooks/${APP}/interaction-token/messages/@original`,
@@ -1198,7 +1255,13 @@ describe('replies', () => {
 
   it('posts a /ask answer as a bot message once the token is past', async () => {
     const { calls, egress, credential } = egressHarness(undefined, null);
-    await egress.reply.postKeyed(credential, ASK_TARGET, 'late answer', 'k');
+    await egress.reply.postKeyed(
+      credential,
+      ASK_TARGET,
+      'late answer',
+      'k',
+      AUTHOR,
+    );
     expect(calls.map((call) => `${call.method} ${call.url}`)).toEqual([
       `POST /channels/${CHANNEL}/messages`,
     ]);
@@ -1235,7 +1298,13 @@ describe('replies', () => {
       return new Response(JSON.stringify({ id: '4' }), { status: 200 });
     });
     expect(
-      await egress.reply.postKeyed(credential, MENTION_TARGET, 'x', 'k'),
+      await egress.reply.postKeyed(
+        credential,
+        MENTION_TARGET,
+        'x',
+        'k',
+        AUTHOR,
+      ),
     ).toEqual({
       ok: true,
       ref: '4',
@@ -1375,10 +1444,6 @@ describe('server removal', () => {
     return workers;
   }
 
-  afterEach(() => {
-    ingressFlag.on = true;
-  });
-
   it('takes nothing from a server the bot was removed from, or never joined', async () => {
     const installs = memoryInstalls();
     const workers = discordWorkers(installs);
@@ -1386,15 +1451,6 @@ describe('server removal', () => {
     installs.rows.set(GUILD, true);
     installs.rows.set(GUILD, false);
     expect(await workers.receiveTrustedEvent(mention(GUILD))).toBe('disabled');
-  });
-
-  it('takes nothing while the Discord flag is off for the realm', async () => {
-    const installs = memoryInstalls();
-    installs.rows.set(GUILD, true);
-    ingressFlag.on = false;
-    const workers = discordWorkers(installs);
-    expect(await workers.receiveTrustedEvent(mention(GUILD))).toBe('disabled');
-    expect(await workers.receiveTrustedEvent(mention('dm'))).toBe('disabled');
   });
 
   it('refuses another channel’s message at the trusted entry point', async () => {

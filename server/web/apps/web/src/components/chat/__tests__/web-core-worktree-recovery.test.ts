@@ -30,7 +30,7 @@ import {
 } from '../web-core-requests';
 
 // The browser's cloud worktree recovery, retries and archive lifecycle
-// (CAN-6110): with a web core connection (canopy-web-core-client on) each
+// (CAN-6110): with a web core connection each
 // goes over core.worktree.recover, .retry, .archive's lifecycle params,
 // .delete, core.workspace.repository.retry and core.worktree.get on the real
 // browser connection (its default fetch) against a test web core, answering

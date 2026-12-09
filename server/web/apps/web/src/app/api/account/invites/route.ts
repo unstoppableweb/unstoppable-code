@@ -1,6 +1,5 @@
 import type { NextRequest } from 'next/server';
 import { accountRoute } from '@/lib/observability/api-route';
-import { isInviteLinksEnabledForBrowserUser } from '@/lib/feature-flags/invites';
 import { billingErrorResponse } from '@/lib/billing/route-support';
 import { BillingServiceError } from '@/lib/billing/billing-errors';
 import { NO_SAVED_CARD_CODE } from '@/lib/billing-api-contracts';
@@ -52,18 +51,6 @@ export const GET = accountRoute(
       return authResult.response;
     }
 
-    const enabled = await isInviteLinksEnabledForBrowserUser(authResult.user);
-
-    if (!enabled) {
-      return Response.json({
-        invites: [],
-        inviteLimit: 0,
-        remaining: 0,
-        organizations: [],
-        enabled: false,
-      });
-    }
-
     const url = new URL(request.url);
     const organizationId = url.searchParams.get('organizationId');
     const email = url.searchParams.get('email');
@@ -102,12 +89,6 @@ export const POST = accountRoute(
 
     if (!authResult.ok) {
       return authResult.response;
-    }
-
-    const enabled = await isInviteLinksEnabledForBrowserUser(authResult.user);
-
-    if (!enabled) {
-      return jsonError(403, 'Invite links are disabled');
     }
 
     let body: unknown = null;

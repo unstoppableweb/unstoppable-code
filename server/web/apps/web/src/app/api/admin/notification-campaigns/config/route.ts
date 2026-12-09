@@ -21,10 +21,6 @@ export const dynamic = 'force-dynamic';
  * that proxy -- whose path matching is the security boundary between a
  * browser session and a service-account key -- is the wrong side to change.
  *
- * Deliberately NOT gated on `canopy-notification-campaign-config-enabled`,
- * matching the curated plugin catalog: the hub has to be able to stage and
- * review content while the public endpoint is still dark.
- *
  * The body is only shape-checked here. `publishCampaignConfig` runs the same
  * parser desktop does, so authoring cannot store a document that desktop would
  * silently reject — the author gets a 422 instead of a config that looks

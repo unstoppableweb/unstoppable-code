@@ -22,7 +22,7 @@ export const dynamic = 'force-dynamic';
 export const GET = v1Route(
   'projects/catalog',
   async (request: Request): Promise<Response> => {
-    const auth = await requireOrgProjectsApiUser(request, { growth: false });
+    const auth = await requireOrgProjectsApiUser(request);
     if (!auth.ok) return auth.response;
 
     const searchParams = new URL(request.url).searchParams;

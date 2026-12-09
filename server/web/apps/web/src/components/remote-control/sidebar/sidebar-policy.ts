@@ -81,6 +81,8 @@ export interface SidebarLiveQueries {
   readonly isAddRepositoryResumable?: SidebarSurfaceProps['isAddRepositoryResumable'];
   readonly isLaunchAvailable?: SidebarSurfaceProps['isLaunchAvailable'];
   readonly isLaunchRunning?: SidebarSurfaceProps['isLaunchRunning'];
+  /** Reads a row's scripts when its menu opens, for its Launch item. */
+  readonly onWorktreeMenuOpened?: SidebarSurfaceProps['onWorktreeMenuOpened'];
   readonly hasRunningScripts?: SidebarSurfaceProps['hasRunningScripts'];
   readonly getPipelinePopoverEntries?: SidebarSurfaceProps['getPipelinePopoverEntries'];
   readonly getTerminalPopoverRows?: SidebarSurfaceProps['getTerminalPopoverRows'];
@@ -229,6 +231,7 @@ const QUERY_KEYS: Record<keyof SidebarLiveQueries, true> = {
   isAddRepositoryResumable: true,
   isLaunchAvailable: true,
   isLaunchRunning: true,
+  onWorktreeMenuOpened: true,
   hasRunningScripts: true,
   getPipelinePopoverEntries: true,
   getTerminalPopoverRows: true,

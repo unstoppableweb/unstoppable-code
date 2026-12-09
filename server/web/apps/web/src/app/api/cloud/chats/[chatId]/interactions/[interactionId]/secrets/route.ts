@@ -57,8 +57,6 @@ export const POST = cloudRoute(
         return refusal(403, 'Log in to provide secrets.', {
           code: 'SIGN_IN_REQUIRED',
         });
-      case 'unavailable':
-        return refusal(404, 'secret requests are not available');
       case 'allowed':
         break;
     }

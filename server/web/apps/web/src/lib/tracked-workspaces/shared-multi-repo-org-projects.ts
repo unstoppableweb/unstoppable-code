@@ -47,8 +47,6 @@ export interface SharedMultiRepoCreationOptions {
   /** Trusted composition/tests only; URLs are never authorization inputs. */
   verifyRepository?: RepositoryVerifier;
   verifyByName?: typeof verifyRepositoryByName;
-  /** Recovery replays remain available while growth is disabled. */
-  allowCreation?: boolean;
 }
 
 function refuse(
@@ -300,7 +298,6 @@ export async function createSharedMultiRepoOrgProject(
   const digest = sha256(JSON.stringify({ version: 1, ...input }));
   const existing = await replay(prisma, actor, input, key, digest);
   if (existing) return existing;
-  if (options.allowCreation === false) throw trackedWorkspaceNotFound();
   const prepared = await runSerializableWrite(async (tx) => {
     const org = await requireCreation(tx, actor, input.organizationId);
     return {

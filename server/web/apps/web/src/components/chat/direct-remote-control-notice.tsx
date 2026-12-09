@@ -5,7 +5,10 @@
 // the computer's rows would be. The copy is the approved web copy; D5 shows
 // only when billing is on (the token route answers `entitlement_denied` only
 // then). D5 names no plan: the code means the account may not use Remote
-// Control, and there is no plan that adds it (CAN-7493).
+// Control, and there is no plan that adds it (CAN-7493). The sidebar also
+// says when an online computer waits to be paired or connected, while the
+// computer is connecting, and when its rows could not be read, so the
+// Projects list is never silently empty (`resolveDirectSidebarNotice`).
 
 import type { JSX } from 'react';
 import { REMOTE_CONTROL_LABEL } from '@canopy/protocol';
@@ -14,7 +17,13 @@ import {
   type RemoteControlComputerNoticeProps,
 } from '@canopy/ui-app/remote-control';
 import { useBrandOptional } from '@/components/brand-provider';
-import type { DirectNotice } from '@/lib/remote-control-direct/remote-control-mode';
+import type { DirectSidebarNotice } from '@/lib/remote-control-direct/remote-control-mode';
+
+/**
+ * How long a computer may take to connect before the rail says so. Under it,
+ * a quick connection shows its rows without a notice flashing first.
+ */
+export const DIRECT_CONNECTING_NOTICE_DELAY_MS = 1_500;
 
 export interface DirectNoticeActions {
   /** D2 and refusals: forget the failure and connect again. */
@@ -23,14 +32,64 @@ export interface DirectNoticeActions {
   readonly onPairAgain: () => void;
   /** A newer deployment took over: reload this page. */
   readonly onReload: () => void;
+  /** The computer's rows failed to read: read them again. */
+  readonly onRetryRows: () => void;
+  /** Connecting is taking too long: open the session and read again. */
+  readonly onReconnect: () => void;
 }
 
 export function directNoticeProps(
-  notice: DirectNotice,
+  notice: DirectSidebarNotice,
   productName: string,
   actions: DirectNoticeActions,
 ): RemoteControlComputerNoticeProps {
   switch (notice.kind) {
+    case 'pair_computer':
+      // The account's computer is online, but this browser controls none:
+      // the connect dialog pairs it, or connects to it when already paired.
+      if (notice.computerName === null)
+        return {
+          state: 'pair-computer',
+          title: 'Connect a computer to this browser',
+          body: 'Its projects show here once it’s connected.',
+          action: { label: 'Connect', onSelect: actions.onPairAgain },
+        };
+      return notice.paired
+        ? {
+            state: 'pair-computer',
+            title: `Connect to ${notice.computerName}`,
+            body: 'Its projects show here once it’s connected.',
+            action: { label: 'Connect', onSelect: actions.onPairAgain },
+          }
+        : {
+            state: 'pair-computer',
+            title: `Pair ${notice.computerName} with this browser`,
+            body: 'Its projects show here once it’s paired.',
+            action: { label: 'Pair', onSelect: actions.onPairAgain },
+          };
+    case 'connecting': {
+      // No action at first: the connection retries on its own, and another
+      // read would only add work to a computer that is already slow to
+      // answer. Once it has taken longer than a slow load, Try again.
+      const title = notice.reconnecting
+        ? `Reconnecting to ${notice.computerName}…`
+        : `Connecting to ${notice.computerName}…`;
+      const state = notice.reconnecting ? 'reconnecting' : 'connecting';
+      return notice.stalled === true
+        ? {
+            state,
+            title,
+            body: 'This is taking longer than usual.',
+            action: { label: 'Try again', onSelect: actions.onReconnect },
+          }
+        : { state, title };
+    }
+    case 'rows_unavailable':
+      return {
+        state: 'rows-unavailable',
+        title: `Couldn’t load projects from ${notice.computerName}`,
+        action: { label: 'Try again', onSelect: actions.onRetryRows },
+      };
     case 'offline':
       return {
         state: 'offline',
@@ -100,7 +159,7 @@ export function DirectRemoteControlNotice({
   notice,
   actions,
 }: {
-  readonly notice: DirectNotice;
+  readonly notice: DirectSidebarNotice;
   readonly actions: DirectNoticeActions;
 }): JSX.Element {
   const productName = useBrandOptional()?.displayName ?? 'the app';

@@ -22,10 +22,6 @@
 import 'server-only';
 import { randomUUID } from 'node:crypto';
 import { resolveBrandById } from '@/lib/brand';
-import {
-  isDiscordIngressEnabled,
-  isDiscordRequestsEnabledFor,
-} from '@/lib/feature-flags/discord-requests';
 import { loggerFor } from '@/lib/logger';
 import { loadHostedAdmissionUser } from '@/lib/mcp-server/remotes/direct/admission-user';
 import type { HostedSessionPool } from '@/lib/mcp-server/remotes/direct/session-pool';
@@ -38,7 +34,10 @@ import {
   type ChannelWorkerDeps,
   type ChannelWorkers,
 } from '@/lib/messaging-channels/core/channel-workers';
-import { resolveLinkTarget } from '@/lib/messaging-channels/core/link-evaluation';
+import {
+  resolveLinkTarget,
+  signedInChannelGate,
+} from '@/lib/messaging-channels/core/link-evaluation';
 import {
   channelOrchestratorRoute,
   openChannelOrchestratorSession,
@@ -115,8 +114,8 @@ export interface DiscordWorkersOptions {
 }
 
 /**
- * Whether Discord takes messages from `realm` now: configured, the flag on
- * for the realm, and the bot still in that server.
+ * Whether Discord takes messages from `realm` now: configured, and the bot
+ * still in that server.
  */
 export async function isDiscordRealmEnabled(
   realm: string,
@@ -124,7 +123,6 @@ export async function isDiscordRealmEnabled(
   installs: DiscordGuildInstallStore = PRISMA_DISCORD_GUILD_INSTALL_STORE,
 ): Promise<boolean> {
   if (config === null) return false;
-  if (!(await isDiscordIngressEnabled(realm))) return false;
   return installs.isInstalled(config.applicationId, realm);
 }
 
@@ -161,7 +159,7 @@ export function createDiscordWorkers(
       return resolveLinkTarget(link, {
         firstPartyClientId: DISCORD_FIRST_PARTY_CLIENT_ID,
         deps: {
-          isGateOnFor: isDiscordRequestsEnabledFor,
+          isGateOnFor: signedInChannelGate,
           readPresence: async (userId, timeoutMs) => {
             try {
               const { readComputerPresence } =

@@ -4,7 +4,6 @@ import { canAccessAiGatewaySettings } from '@canopy/protocol/settings/organizati
 import { OrganizationSettingsPage } from '@canopy/ui-app/settings/organization/OrganizationSettingsPage';
 import { toOrganizationTeamPageDto } from '@/lib/settings/organization-team-page-data';
 import { loadTeamPageData } from '../team-page-data';
-import { loadExternalAgentsEnabled } from './external-agents-enabled';
 import { loadAiGatewayEnabled } from './ai-gateway-enabled';
 
 interface TeamSettingsPageProps {
@@ -21,9 +20,8 @@ export default async function TeamSettingsPage({
   params,
 }: TeamSettingsPageProps): Promise<JSX.Element> {
   const { orgId } = await params;
-  const [data, externalAgentsEnabled, aiGatewayEnabled] = await Promise.all([
+  const [data, aiGatewayEnabled] = await Promise.all([
     loadTeamPageData(orgId, { allowPersonal: true }),
-    loadExternalAgentsEnabled(),
     loadAiGatewayEnabled(),
   ]);
   // Personal's only Settings page is AI gateway.
@@ -43,7 +41,7 @@ export default async function TeamSettingsPage({
         kind: 'organization.settings',
         data: {
           ...toOrganizationTeamPageDto(data),
-          externalAgentsEnabled,
+          externalAgentsEnabled: true,
           aiGatewayEnabled,
         },
       }}

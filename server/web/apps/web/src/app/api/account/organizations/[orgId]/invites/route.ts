@@ -1,5 +1,4 @@
 import { accountRoute } from '@/lib/observability/api-route';
-import { isInviteLinksEnabledForBrowserUser } from '@/lib/feature-flags/invites';
 import {
   InviteServiceError,
   listOpenOrganizationInvites,
@@ -16,10 +15,6 @@ export const GET = accountRoute(
   ): Promise<Response> => {
     const authResult = await getCurrentSessionUser(request);
     if (!authResult.ok) return authResult.response;
-
-    if (!(await isInviteLinksEnabledForBrowserUser(authResult.user))) {
-      return Response.json({ items: [], nextCursor: null, enabled: false });
-    }
 
     const { orgId } = await params;
     const query = new URL(request.url).searchParams;

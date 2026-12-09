@@ -775,7 +775,10 @@ export function FeedbackReportDialog({
               >
                 {diagnostics.state.status === 'expired'
                   ? 'The diagnostics preview expired or your report context changed. Prepare it again before sending. Nothing was sent.'
-                  : 'Couldn’t prepare diagnostics. Nothing was sent.'}
+                  : diagnostics.state.status === 'failed' &&
+                      diagnostics.state.reason === 'too-large'
+                    ? 'Diagnostics are too large to attach. Continue without them to send your report. Nothing was sent.'
+                    : 'Couldn’t prepare diagnostics. Nothing was sent.'}
               </Notice>
             ) : null}
             {!offersDiagnostics && error === undefined ? null : (

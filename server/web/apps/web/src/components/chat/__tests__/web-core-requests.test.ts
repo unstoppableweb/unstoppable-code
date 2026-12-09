@@ -104,7 +104,7 @@ import {
 } from '@/lib/cloud-client/session-v2/reducer';
 
 // The cloud project and worktree actions /chat sends over the web core
-// connection with canopy-web-core-client on (CAN-6093): the real browser
+// connection (CAN-6093): the real browser
 // connection (WEB_CORE_CLIENT_DEFINITIONS, connectCanopyHttp, the client
 // lease) against a test web core. The worktree each reads back comes over
 // core.worktree.get too, so none calls GET /cloud/worktrees/<id>.
@@ -777,6 +777,27 @@ describe('cloud project actions over the web core (CAN-6093)', () => {
     expect(calls[0]?.params.patch).toEqual({ trackedBaseBranch: 'main' });
   });
 
+  it("keeps the cloud's code from a patch refused with the desktop's reason (CAN-9498)", async () => {
+    const owner = open();
+    await reach(owner, 'online');
+    refusal = {
+      kind: 'invalid_argument',
+      message: 'That branch name is not valid.',
+      details: {
+        reason: 'invalid-patch',
+        cloudCode: 'cloud-worktree-branch-invalid',
+      },
+      retry: { kind: 'never' },
+    };
+    await expect(
+      updateWorktreeOverWebCore(owner, WORKTREE, { baseBranch: 'bad..branch' }),
+    ).rejects.toMatchObject({
+      status: 400,
+      code: 'cloud-worktree-branch-invalid',
+      message: 'That branch name is not valid.',
+    });
+  });
+
   it('archives at the aggregate revision and answers pending while the job runs', async () => {
     const owner = open();
     await reach(owner, 'online');
@@ -1023,7 +1044,7 @@ describe('cloud project actions over the web core (CAN-6093)', () => {
   });
 });
 
-// The Archived and deleted page with canopy-web-core-client on (CAN-6109):
+// The Archived and deleted page over the web core (CAN-6109):
 // the real browser connection sends its list and each change.
 describe('archived items over the web core (CAN-6109)', () => {
   it('lists an item by its scope and sends each change at its listed revision', async () => {

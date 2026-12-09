@@ -129,9 +129,8 @@ function isAccountMcpConnection(value: unknown): value is AccountMcpConnection {
 }
 
 /**
- * The signed-in account's MCP connections. A 404 is the route's answer while
- * `canopy-shared-mcp-account-connections` is off for this user, which is
- * "no connections", not a failure.
+ * The signed-in account's MCP connections. A 404 (from an older server
+ * whose rollout was off for this user) is "no connections", not a failure.
  */
 export async function fetchAccountMcpConnections(
   options: CloudMcpFetchOptions = {},

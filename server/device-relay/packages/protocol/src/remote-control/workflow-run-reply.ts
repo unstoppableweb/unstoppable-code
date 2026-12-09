@@ -64,3 +64,11 @@ export function parseWorkflowRunReply(value: unknown): WorkflowRunReply | null {
   const parsed = workflowRunReplySchema.safeParse(value);
   return parsed.success ? parsed.data : null;
 }
+
+/**
+ * The most a paired window takes of a workflow agent's transcript, in
+ * characters, and of a background task's output, in UTF-8 bytes. The host
+ * sends no more once it has redacted them (CAN-9791).
+ */
+export const PAIRED_AGENT_TRANSCRIPT_CHAR_LIMIT = 8 * 1024 * 1024;
+export const PAIRED_TASK_OUTPUT_BYTE_LIMIT = 1024 * 1024;

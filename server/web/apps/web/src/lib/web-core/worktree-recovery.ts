@@ -188,8 +188,8 @@ async function settledOnce<Result extends ZodType>(
 }
 
 // Recover and the worktree retry have no `available` predicate: they open
-// nothing beyond the cloud worktrees the connection's canopy-cloud-agents
-// gate already serves, and their routes work with Cloud Git off.
+// nothing beyond the cloud worktrees the connection's cloud surface gate
+// already serves, and their routes work with Cloud Git off.
 export const WEB_CORE_WORKTREE_RECOVERY_OPERATIONS = {
   'core.worktree.recover': defineWebCoreOperation(
     'core.worktree.recover',

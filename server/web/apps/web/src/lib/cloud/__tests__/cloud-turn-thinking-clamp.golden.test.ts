@@ -57,9 +57,6 @@ jest.mock('@/lib/agentic-core/config', () => ({
 jest.mock('@/lib/cloud/cloud-workspace-files', () => ({
   adoptCloudChatAttachments: async () => undefined,
 }));
-jest.mock('@/lib/feature-flags/org-projects', () => ({
-  isCanopyOrgProjectsEnabledForBrowserUser: async () => false,
-}));
 jest.mock('@/lib/feature-flags/cloud-agent-tasks', () => ({
   isCloudAgentTasksEnabledForChat: async () => false,
 }));

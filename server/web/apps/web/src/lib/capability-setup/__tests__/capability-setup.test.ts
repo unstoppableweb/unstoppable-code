@@ -27,10 +27,6 @@
  * here shares a connection with the wrong project or silently unshares it.
  */
 jest.mock('server-only', () => ({}));
-let mockAccountConnectionsEnabled = true;
-jest.mock('@/lib/feature-flags/mcp-account-connections', () => ({
-  isMcpAccountConnectionsEnabledFor: async () => mockAccountConnectionsEnabled,
-}));
 jest.mock('@/lib/feature-flags/context', () => ({
   buildBrowserUserFeatureFlagContext: async () => ({
     kind: 'user',
@@ -396,6 +392,11 @@ function session(userId: number): WebCoreSession {
     principalId: `user:${userId}`,
     user: { id: userId, isAnonymous: false },
   } as unknown as WebCoreSession;
+}
+
+function guestSession(userId: number): WebCoreSession {
+  const signedIn = session(userId);
+  return { ...signedIn, user: { ...signedIn.user, isAnonymous: true } };
 }
 
 type Name =
@@ -878,18 +879,13 @@ describe('member recommended connectors (CAN-8460)', () => {
     expect(item?.hasUsableAccount).toBe(true);
   });
 
-  it('follows the account connections rollout', async () => {
+  it('is available to a signed-in person, not a guest', async () => {
     const operation =
       WEB_CORE_RECOMMENDED_CONNECTORS_HANDLERS[
         'core.catalog.recommendedConnectors.list'
       ];
     expect(await operation?.available?.(session(MEMBER))).toBe(true);
-    mockAccountConnectionsEnabled = false;
-    try {
-      expect(await operation?.available?.(session(MEMBER))).toBe(false);
-    } finally {
-      mockAccountConnectionsEnabled = true;
-    }
+    expect(await operation?.available?.(guestSession(MEMBER))).toBe(false);
   });
 
   it('decides which dismissals a setup write clears', () => {
@@ -2171,14 +2167,9 @@ describe('recommended connector candidates', () => {
     );
   });
 
-  test('advertises candidates only when account connections are available', async () => {
+  test('advertises candidates only to a signed-in person', async () => {
     expect(await operation?.available?.(session(ADMIN))).toBe(true);
-    mockAccountConnectionsEnabled = false;
-    try {
-      expect(await operation?.available?.(session(ADMIN))).toBe(false);
-    } finally {
-      mockAccountConnectionsEnabled = true;
-    }
+    expect(await operation?.available?.(guestSession(ADMIN))).toBe(false);
   });
 });
 
@@ -2675,13 +2666,8 @@ describe('organization recommended connectors management', () => {
 
     expect(await listOp?.available?.(session(ADMIN))).toBe(true);
     expect(await updateOp?.available?.(session(ADMIN))).toBe(true);
-    mockAccountConnectionsEnabled = false;
-    try {
-      expect(await listOp?.available?.(session(ADMIN))).toBe(false);
-      expect(await updateOp?.available?.(session(ADMIN))).toBe(false);
-    } finally {
-      mockAccountConnectionsEnabled = true;
-    }
+    expect(await listOp?.available?.(guestSession(ADMIN))).toBe(false);
+    expect(await updateOp?.available?.(guestSession(ADMIN))).toBe(false);
   });
 
   test('paginates complete active project membership via serverKey/projectsCursor and guards removeEverywhere under the write lock', async () => {

@@ -187,6 +187,16 @@ export function useDirectComputerChild({
           .getState()
           ?.computers.find((listed) => listed.deviceId === deviceId)
           ?.chatWorkflowRuns === true,
+      chatWorkflowAgentTranscriptsSupported: () =>
+        client
+          .getState()
+          ?.computers.find((listed) => listed.deviceId === deviceId)
+          ?.chatWorkflowAgentTranscripts === true,
+      planApprovalRevisionSupported: () =>
+        client
+          .getState()
+          ?.computers.find((listed) => listed.deviceId === deviceId)
+          ?.planApprovalRevision === true,
       // ...and whether it takes voice calls from this browser (CAN-8620).
       voiceCallsSupported: () =>
         client

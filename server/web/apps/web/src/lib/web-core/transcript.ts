@@ -1619,8 +1619,8 @@ export const WEB_CORE_TRANSCRIPT_PAGE_DETAILS: readonly 'delegation'[] = [
 
 /**
  * No `available` gate, as for every chat read: the connection route serves
- * the whole web core behind `canopy-cloud-agents` (`cloudRoute`), and these
- * reads add no surface beyond the chat transcript that flag already opens.
+ * the whole web core behind the cloud surface gate (`cloudRoute`), and these
+ * reads add no surface beyond the chat transcript that gate already opens.
  */
 export const WEB_CORE_TRANSCRIPT_OPERATIONS: Readonly<
   Record<string, WebCoreDomainOperation>

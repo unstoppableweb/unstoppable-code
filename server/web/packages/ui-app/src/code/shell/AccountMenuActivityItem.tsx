@@ -157,18 +157,30 @@ export function SidebarInviteTeamMenuItem({
  */
 export function SidebarCreateOrganizationMenuItem({
   onClick,
+  hint,
 }: {
   readonly onClick: () => void;
+  /** What has to happen first, under the label (signed out: sign in). */
+  readonly hint?: string;
 }): JSX.Element {
   return (
     <MenuItem
       onClick={onClick}
+      // With a hint the row takes the menu's two-line geometry.
+      multiline={hint !== undefined}
       data-testid="sidebar-context-create-organization"
     >
       <MenuItemIcon>
         <Plus size="xl" />
       </MenuItemIcon>
-      Create an organization
+      {hint === undefined ? (
+        'Create an organization'
+      ) : (
+        <span className="min-w-0 flex-1">
+          <span className="block">Create an organization</span>
+          <span className="block text-xs text-pretty fg-tertiary">{hint}</span>
+        </span>
+      )}
     </MenuItem>
   );
 }

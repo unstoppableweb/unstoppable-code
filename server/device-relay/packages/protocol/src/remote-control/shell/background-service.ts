@@ -199,6 +199,7 @@ const BACKGROUND_SERVICE_STATUS_SHAPE = {
    * Advisory like `backupWarning`; with `state` `ok`, no action is needed.
    */
   settingsHeld: z.literal(true).optional(),
+  operationTrackingLost: z.literal(true).optional(),
   /** Increases with every change; a lower one is stale. */
   sequence: z.number().int().nonnegative(),
 };
@@ -230,6 +231,7 @@ const RemoteBackgroundServiceStatusSchema = z.object({
   launch: z.unknown().optional(),
   backupWarning: z.string().optional(),
   settingsHeld: z.unknown().optional(),
+  operationTrackingLost: z.unknown().optional(),
 });
 const RemoteLaunchFactsSchema = z.object({
   stage: BACKGROUND_SERVICE_LAUNCH_SHAPE.stage.catch(undefined),
@@ -278,7 +280,8 @@ export function projectRemoteBackgroundService(
 ): BackgroundServiceStatus | undefined {
   return status.state === 'unavailable' ||
     status.backupWarning !== undefined ||
-    status.settingsHeld === true
+    status.settingsHeld === true ||
+    status.operationTrackingLost === true
     ? status
     : undefined;
 }
@@ -313,6 +316,7 @@ export function readRemoteBackgroundService(
     launch,
     backupWarning,
     settingsHeld,
+    operationTrackingLost,
     ...status
   } = parsed.data;
   const knownLaunch = readRemoteLaunchFacts(launch);
@@ -336,5 +340,6 @@ export function readRemoteBackgroundService(
         backupWarning: knownBackupWarning.data,
       }),
     ...(settingsHeld === true && { settingsHeld }),
+    ...(operationTrackingLost === true && { operationTrackingLost }),
   });
 }

@@ -402,6 +402,18 @@ export const APP_ERROR_CATALOG = {
     },
     summary: 'Browser sign-in timed out',
   },
+  // A provider's browser sign-in ended without a session, before any
+  // deadline: the CLI exited on its own, or the person stopped partway
+  // (CAN-8343).
+  'external.sign_in_incomplete': {
+    kind: 'external',
+    recovery: 'try_again',
+    copy: {
+      title: "Sign-in didn't finish.",
+      description: 'Try again, and finish every step in your browser.',
+    },
+    summary: 'Browser sign-in ended without signing in',
+  },
   'external.browser_unavailable': {
     kind: 'external',
     recovery: 'fix_first',
@@ -435,6 +447,77 @@ export const APP_ERROR_CATALOG = {
         "Your system's credential store is locked. Unlock it, then push again.",
     },
     summary: 'Saved GitHub token locked',
+  },
+  // Provider connection outcomes (CAN-7884). A provider row shows only the
+  // title, so each title names the outcome on its own. The provider-neutral
+  // codes fit any device-code sign-in; the Copilot ones name its plan,
+  // policy and runtime.
+  'external.sign_in_declined': {
+    kind: 'external',
+    recovery: 'try_again',
+    copy: {
+      title: 'Sign-in was declined.',
+      description: 'Connect again and approve access to continue.',
+    },
+    summary: 'Device sign-in declined',
+  },
+  'external.sign_in_code_expired': {
+    kind: 'external',
+    recovery: 'try_again',
+    copy: {
+      title: 'The sign-in code expired.',
+      description: 'Connect again to get a new code.',
+    },
+    summary: 'Device sign-in code expired',
+  },
+  'external.setup_in_progress': {
+    kind: 'external',
+    recovery: 'wait',
+    copy: {
+      title: 'Another connection change is in progress.',
+      description: 'Wait for it to finish, or cancel it, then try again.',
+    },
+    summary: 'Provider connection change refused while another runs',
+    status: 409,
+  },
+  'external.credential_store_unavailable': {
+    kind: 'external',
+    recovery: 'fix_first',
+    copy: {
+      title: "Couldn't save the sign-in on this device.",
+      description:
+        "Your system's credential store is unavailable or locked. Unlock it, then try again.",
+    },
+    summary: 'Sign-in could not be saved to the credential store',
+  },
+  'external.copilot_access_required': {
+    kind: 'external',
+    recovery: 'fix_first',
+    copy: {
+      title: "This GitHub account doesn't have Copilot access.",
+      description:
+        'Connect an account with a Copilot plan, or choose another provider.',
+    },
+    summary: 'GitHub account has no Copilot access',
+  },
+  'external.copilot_policy_blocked': {
+    kind: 'external',
+    recovery: 'fix_first',
+    copy: {
+      title: 'An organization policy blocks Copilot CLI for this account.',
+      description:
+        "Ask an organization owner to enable Copilot CLI in the organization's Copilot policies, then connect again.",
+    },
+    summary: 'Copilot CLI blocked by organization policy',
+  },
+  'external.copilot_unavailable': {
+    kind: 'external',
+    recovery: 'fix_first',
+    copy: {
+      title: "GitHub Copilot isn't available on this device.",
+      description: 'Choose another provider.',
+    },
+    summary: 'Copilot runtime or sign-in not offered on this device',
   },
 } as const satisfies Record<string, AppErrorDefinition>;
 

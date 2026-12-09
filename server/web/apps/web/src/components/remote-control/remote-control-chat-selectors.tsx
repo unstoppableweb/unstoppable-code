@@ -7,12 +7,14 @@ import type {
   RemoteControlChatFileReference,
   RemoteControlChatThinkingLevel,
 } from '@canopy/protocol/remote-control/shell';
-import type {
-  RemoteControlChatMessageView,
-  RemoteControlChatSummaryEntity,
-  RemoteControlSessionShellState,
+import {
+  worktreeChatListKey,
+  type RemoteControlChatMessageView,
+  type RemoteControlChatSummaryEntity,
+  type RemoteControlSessionShellState,
 } from './remote-control-types';
 import { WORKSPACE_ROOT_REPO_ID } from '@canopy/protocol/ui-labels';
+import { isCloudLocalId } from '@/lib/canopy-client/workspaces-canopy-client';
 import type { RemoteControlTodoItem } from '@canopy/protocol/remote-control/shell';
 import { orderRemoteControlChatMessagesForDisplay } from './remote-control-chat-optimistic';
 import { CompactTranscriptMessage } from '@canopy/ui-shared/components/chat/CompactTranscriptMessage';
@@ -142,6 +144,35 @@ export function selectWorktreeChatSummaries(
       const byCreated = ak.localeCompare(bk);
       return byCreated !== 0 ? byCreated : a.chatId.localeCompare(b.chatId);
     });
+}
+
+/**
+ * Whether a worktree's chat list is known yet. A worktree with chats listed
+ * is `ready`. Without any, a host that reads each worktree's chats when it
+ * opens (`worktreeChatLists`) says whether that read landed: until it does
+ * the worktree is `loading`, not empty, and a failed read is `failed`. A cloud
+ * worktree's chats arrive with the overview, even beside a paired computer's
+ * map, and any other host's state is complete as it stands.
+ */
+export function selectWorktreeChatListStatus(
+  state: RemoteControlSessionShellState,
+  workspaceLocalId: string,
+  worktreeLocalId: string,
+): 'loading' | 'ready' | 'failed' {
+  const lists = state.worktreeChatLists;
+  if (lists === undefined || isCloudLocalId(workspaceLocalId)) return 'ready';
+  if (
+    state.chatSummaries.some(
+      (summary) =>
+        summary.scope === 'worktree' &&
+        summary.workspaceLocalId === workspaceLocalId &&
+        summary.worktreeLocalId === worktreeLocalId,
+    )
+  )
+    return 'ready';
+  const read = lists[worktreeChatListKey(workspaceLocalId, worktreeLocalId)];
+  if (read === 'loaded') return 'ready';
+  return read === 'failed' ? 'failed' : 'loading';
 }
 
 /** Select the TODO projection for one exact workspace/worktree/chat identity. */

@@ -7,7 +7,7 @@ import { sharedMarketplaceAccountRoute } from '@/lib/remote-control/shared-marke
  * reader.
  */
 export function respondSharedPlugins(request: Request): Promise<Response> {
-  return sharedMarketplaceAccountRoute(request, 'plugin', async (user) => ({
+  return sharedMarketplaceAccountRoute(request, async (user) => ({
     data: await listSharedPlugins(user, new URL(request.url).searchParams),
   }));
 }

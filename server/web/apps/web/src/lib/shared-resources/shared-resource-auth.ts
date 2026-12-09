@@ -8,6 +8,7 @@ import {
   type ResourceAccessMode,
 } from '@/lib/canopy-api-auth';
 import { prisma } from '@/lib/prisma';
+import { projectUserOrganizationContext } from '@/lib/account/user-organization-context';
 import type { Prisma } from '../../../generated/client';
 
 export type SharedResourceShareScope = 'private' | 'team' | 'organization';
@@ -258,6 +259,73 @@ export function buildCustomAgentVisibilityWhere(
   return { OR: buildCustomAgentVisibilityOr(user) };
 }
 
+export function buildCustomBotVisibilityWhere(
+  user: CurrentCanopyApiUser,
+  accessMode: ResourceAccessMode = 'standard',
+): Prisma.CustomBotWhereInput | undefined {
+  if (hasAdminResourceAccess(user, accessMode)) {
+    return undefined;
+  }
+
+  return {
+    OR: [
+      { ownerType: 'USER', ownerUserId: user.id },
+      {
+        ownerType: 'TEAM',
+        ownerOrganizationTeamId: { in: user.organizationTeamIds },
+      },
+      {
+        ownerType: 'ORGANIZATION',
+        ownerOrganizationId: { in: user.organizationIds },
+      },
+    ],
+  };
+}
+
+/**
+ * The caller with its team and organization memberships read now, through
+ * `client` (a write's transaction, after its row lock), instead of the
+ * snapshot its request authenticated with. A write decides authorization
+ * with this, so a membership removed mid-request no longer grants it. A
+ * user row that is gone keeps no memberships.
+ */
+export async function withCurrentMemberships(
+  user: CurrentCanopyApiUser,
+  client: Pick<Prisma.TransactionClient, 'user'> = prisma,
+): Promise<CurrentCanopyApiUser> {
+  const row = await client.user.findUnique({
+    where: { id: user.id },
+    select: {
+      id: true,
+      // personal-org-memberships: authorization -- the same memberships the API key loader projects, read again at the write.
+      organizationUsers: {
+        orderBy: { organizationId: 'asc' },
+        include: {
+          organization: {
+            select: { externalId: true, personalOwnerUserId: true },
+          },
+        },
+      },
+      organizationTeamUsers: {
+        include: {
+          organizationTeam: {
+            select: { organizationId: true, externalId: true },
+          },
+        },
+      },
+    },
+  });
+  const current = projectUserOrganizationContext(row ?? { id: user.id });
+  return {
+    ...user,
+    organizationIds: current.organizationIds,
+    organizationManagementIds: current.organizationManagementIds,
+    organizationExternalIds: current.organizationExternalIds,
+    organizationTeamIds: current.organizationTeamIds,
+    organizationTeamExternalIds: current.organizationTeamExternalIds,
+  };
+}
+
 function buildAutomationVisibilityOr(
   user: CurrentCanopyApiUser,
 ): Prisma.AutomationWhereInput[] {
@@ -412,6 +480,17 @@ export function existingSharedResourceOwnerOrg(
   }
 }
 
+/** The reads an owner resolution makes: the root client or a transaction. */
+export type SharedResourceOwnerLookupClient = Pick<
+  Prisma.TransactionClient,
+  'organizationTeam' | 'organization'
+>;
+
+/**
+ * Reads the Team or Organization through `client`: a write that resolves its
+ * owner inside a transaction passes that transaction, so the lookup sees the
+ * same snapshot as its writes and memberships.
+ */
 export async function resolveSharedResourceOwnerWithOrganizationForCreate(
   user: CurrentCanopyApiUser,
   body: {
@@ -420,6 +499,7 @@ export async function resolveSharedResourceOwnerWithOrganizationForCreate(
     organizationId?: string;
   },
   accessMode: ResourceAccessMode = 'standard',
+  client: SharedResourceOwnerLookupClient = prisma,
 ): Promise<SharedResourceOwnerResolution> {
   switch (body.shareScope) {
     case 'private':
@@ -454,7 +534,7 @@ export async function resolveSharedResourceOwnerWithOrganizationForCreate(
       // check via `hasAdminResourceAccess`, and a tombstone deliberately
       // RETAINS `organization_teams` rows as inert anchors, so without this an
       // admin could still publish into a team of a deleted org (CAN-2220).
-      const team = await prisma.organizationTeam.findFirst({
+      const team = await client.organizationTeam.findFirst({
         where: {
           externalId: body.teamId,
           organization: { deletedAt: null },
@@ -510,7 +590,7 @@ export async function resolveSharedResourceOwnerWithOrganizationForCreate(
       // below via `hasAdminResourceAccess` rather than membership, so the
       // membership purge that tombstones an org does not stop them from
       // publishing into it (CAN-2220).
-      const organization = await prisma.organization.findFirst({
+      const organization = await client.organization.findFirst({
         where: { externalId: body.organizationId, deletedAt: null },
         select: { id: true },
       });
@@ -550,12 +630,14 @@ export async function resolveSharedResourceOwnerForCreate(
     organizationId?: string;
   },
   accessMode: ResourceAccessMode = 'standard',
+  client: SharedResourceOwnerLookupClient = prisma,
 ): Promise<SharedResourceOwnerData> {
   return (
     await resolveSharedResourceOwnerWithOrganizationForCreate(
       user,
       body,
       accessMode,
+      client,
     )
   ).ownerData;
 }

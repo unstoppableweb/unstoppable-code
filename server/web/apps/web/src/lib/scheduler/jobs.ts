@@ -180,10 +180,8 @@ export const SCHEDULED_JOBS: Readonly<
   'organization-agent-notices': async () => {
     const { runOrganizationAgentNotices } =
       await import('@/lib/external-agents/organization-notices');
-    return async () => {
-      const result = await runOrganizationAgentNotices(new Date());
-      return done('skipped' in result ? { disabled: true } : summaryOf(result));
-    };
+    return async () =>
+      done(summaryOf(await runOrganizationAgentNotices(new Date())));
   },
   'turn-feedback-retention': async () => {
     const { runTurnFeedbackRetention } =

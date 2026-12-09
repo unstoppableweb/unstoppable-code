@@ -1,5 +1,4 @@
 import { connectionBrandListsServer } from './connection-brand-eligibility';
-import { isMcpAccountConnectionsEnabled } from '@/lib/feature-flags/mcp-account-connections';
 import { isDesktopServerKey } from '@/lib/mcp-connections/desktop-server-key';
 import {
   RESERVED_BUILT_IN_MCP_SERVER_NAMES,
@@ -87,7 +86,6 @@ import {
   curatedSkillCatalogWhere,
 } from '@/lib/curated-plugins/catalog-visibility';
 import { listActiveCuratedServers } from '@/lib/curated-mcp/catalog-service';
-import { isCuratedPluginCatalogEnabled } from '@/lib/feature-flags/curated-plugins';
 import { isCloudPluginMarketplacesEnabled } from '@/lib/feature-flags/plugin-marketplaces';
 import { cloudWorkspaceMarketplaceVisibilityWhere } from '@/lib/plugin-marketplaces/marketplace-service';
 import { parseSharedSkill, SkillParseError } from '@/lib/skills/skill-parser';
@@ -148,13 +146,6 @@ const MCP_SKIP_CONNECTION_BRAND =
  * record says `gone` only after a read that ignores visibility confirms the
  * row is deleted, hidden, or out of the brand's catalog; a failed read
  * throws rather than guess.
- *
- * Curated skill and plugin refs additionally sit behind the catalog-wide
- * {@link isCuratedPluginCatalogEnabled} kill switch — the same gate
- * `buildCapabilityCatalog` applies to its curated skill/plugin lists — so a
- * caller replaying a known curated key cannot materialize curated content the
- * catalog is intentionally not serving. Curated MCP servers are NOT behind
- * that flag in the catalog, and are not gated here either.
  */
 
 /** Caller identity + brand scope of a browser-session capability request. */
@@ -651,7 +642,6 @@ const MARKETPLACE_PLUGIN_BUNDLE_SELECT = {
 async function loadSelectionRows(
   selections: RemoteControlChatTabPluginSelections,
   ctx: CapabilityBundleProducerContext,
-  curatedEnabled: boolean,
   marketplaceEnabled: boolean,
 ): Promise<SelectionRows> {
   const customKeys = selections.skillRefs
@@ -715,7 +705,7 @@ async function loadSelectionRows(
           },
           select: { externalId: true },
         }),
-    !curatedEnabled || skillKeys.length === 0
+    skillKeys.length === 0
       ? []
       : prisma.curatedSkill.findMany({
           where: {
@@ -724,7 +714,7 @@ async function loadSelectionRows(
           },
           select: CURATED_SKILL_METADATA_SELECT,
         }),
-    !curatedEnabled || pluginKeys.length === 0
+    pluginKeys.length === 0
       ? []
       : prisma.curatedPlugin.findMany({
           where: {
@@ -1424,7 +1414,6 @@ async function resolveSkillRefs(
   absences: CapabilityAbsenceLookup,
   state: ProducerState,
   rows: SelectionRows,
-  curatedCatalogEnabled: () => Promise<boolean>,
   marketplaceCatalogEnabled: () => Promise<boolean>,
 ): Promise<void> {
   for (const ref of selections.skillRefs) {
@@ -1491,16 +1480,6 @@ async function resolveSkillRefs(
     }
 
     if (ref.sourceId === CLOUD_CURATED_SKILL_SOURCE_ID) {
-      if (!(await curatedCatalogEnabled())) {
-        recordCatalogDisabled(
-          state,
-          label,
-          selected,
-          await absences.curatedSkill(ref.skillName),
-          'the curated catalog is disabled',
-        );
-        continue;
-      }
       const row = rows.skills.get(ref.skillName);
       const loaded =
         row === undefined
@@ -1641,7 +1620,6 @@ async function resolvePluginRefs(
   state: ProducerState,
   rows: SelectionRows,
   curatedServers: () => Promise<CuratedMcpServerEntry[]>,
-  curatedCatalogEnabled: () => Promise<boolean>,
   marketplaceCatalogEnabled: () => Promise<boolean>,
   projectionSnapshotOverride?: CuratedPluginProjectionCatalogSnapshot,
 ): Promise<void> {
@@ -1773,16 +1751,6 @@ async function resolvePluginRefs(
       );
       continue;
     }
-    if (!(await curatedCatalogEnabled())) {
-      recordCatalogDisabled(
-        state,
-        label,
-        selected,
-        await absences.curatedPlugin(ref.pluginName),
-        'the curated catalog is disabled',
-      );
-      continue;
-    }
     projectionSnapshot ??=
       await loadCuratedPluginProjectionCatalogSnapshot(prisma);
     const row = rows.plugins.get(ref.pluginName);
@@ -1901,7 +1869,6 @@ async function resolvePluginRefs(
       state,
       rows,
       curatedServers,
-      curatedCatalogEnabled,
       marketplaceCatalogEnabled,
       {
         catalogHash: null,
@@ -2537,9 +2504,7 @@ export async function resolveCapabilityBundle(
     accountConnections: () =>
       (connectionsPromise ??= isGuestPrincipal(ctx.user)
         ? Promise.resolve(null)
-        : isMcpAccountConnectionsEnabled(ctx.user).then((enabled) =>
-            enabled ? listConnections(ctx.user) : null,
-          )),
+        : listConnections(ctx.user)),
     storedConnections: () =>
       (storedPromise ??= isGuestPrincipal(ctx.user)
         ? Promise.resolve([])
@@ -2574,13 +2539,6 @@ export async function resolveCapabilityBundle(
     return curatedServersPromise;
   };
 
-  // One lazy kill-switch read shared by every curated skill/plugin ref, so
-  // selections without curated refs never touch the flag provider.
-  let curatedCatalogEnabledPromise: Promise<boolean> | null = null;
-  const curatedCatalogEnabled = (): Promise<boolean> => {
-    curatedCatalogEnabledPromise ??= isCuratedPluginCatalogEnabled();
-    return curatedCatalogEnabledPromise;
-  };
   let marketplaceCatalogEnabledPromise: Promise<boolean> | null = null;
   const marketplaceCatalogEnabled = (): Promise<boolean> => {
     marketplaceCatalogEnabledPromise ??= isCloudPluginMarketplacesEnabled();
@@ -2606,15 +2564,6 @@ export async function resolveCapabilityBundle(
   }
 
   const { resolvable, leftOut } = withinSelectionLimit(selections);
-  const curatedEnabled =
-    resolvable.skillRefs.some(
-      (ref) => ref.sourceId === CLOUD_CURATED_SKILL_SOURCE_ID,
-    ) ||
-    resolvable.pluginRefs.some(
-      (ref) => ref.marketplaceId === CLOUD_CURATED_PLUGIN_MARKETPLACE_ID,
-    )
-      ? await curatedCatalogEnabled()
-      : false;
   const marketplaceEnabled =
     resolvable.skillRefs.some((ref) =>
       ref.sourceId.startsWith('marketplace:'),
@@ -2624,19 +2573,12 @@ export async function resolveCapabilityBundle(
     )
       ? await marketplaceCatalogEnabled()
       : false;
-  const projectionSnapshot =
-    curatedEnabled &&
-    resolvable.pluginRefs.some(
-      (ref) => ref.marketplaceId === CLOUD_CURATED_PLUGIN_MARKETPLACE_ID,
-    )
-      ? await loadCuratedPluginProjectionCatalogSnapshot(prisma)
-      : undefined;
-  const rows = await loadSelectionRows(
-    resolvable,
-    ctx,
-    curatedEnabled,
-    marketplaceEnabled,
-  );
+  const projectionSnapshot = resolvable.pluginRefs.some(
+    (ref) => ref.marketplaceId === CLOUD_CURATED_PLUGIN_MARKETPLACE_ID,
+  )
+    ? await loadCuratedPluginProjectionCatalogSnapshot(prisma)
+    : undefined;
+  const rows = await loadSelectionRows(resolvable, ctx, marketplaceEnabled);
 
   const absences = createCapabilityAbsenceLookup(
     ctx,
@@ -2647,7 +2589,6 @@ export async function resolveCapabilityBundle(
     absences,
     state,
     rows,
-    curatedCatalogEnabled,
     marketplaceCatalogEnabled,
   );
   await resolvePluginRefs(
@@ -2656,7 +2597,6 @@ export async function resolveCapabilityBundle(
     state,
     rows,
     curatedServers,
-    curatedCatalogEnabled,
     marketplaceCatalogEnabled,
     projectionSnapshot,
   );

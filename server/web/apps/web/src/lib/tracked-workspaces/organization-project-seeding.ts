@@ -37,11 +37,8 @@ import {
  * (CAN-3414) all call {@link seedOrganizationProjects}.
  *
  * It is a system action: it takes the internal organization id, performs no
- * membership check, and records no acting user. It does NOT evaluate the
- * `canopy-shared-org-projects-enabled` rollout flag, because that flag is
- * evaluated for a user and a scheduled run has none; every caller gates on it
- * first. It re-checks the organization and its ACTIVE GitHub connection
- * itself.
+ * membership check, and records no acting user. It re-checks the
+ * organization and its ACTIVE GitHub connection itself.
  *
  * {@link seedOrganizationProjects} only ever adds projects.
  * {@link refreshOrganizationProjects} (the scheduled refresh, CAN-3413) runs

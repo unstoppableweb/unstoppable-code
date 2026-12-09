@@ -7,7 +7,6 @@ import {
 } from '@canopy/protocol/model-routing';
 import type { BrowserFeatureFlagUser } from '@/lib/feature-flags/context';
 import { isModelRoutingEnabledForBrowserUser } from '@/lib/feature-flags/model-routing';
-import { isCanopyOrgProjectsEnabledForBrowserUser } from '@/lib/feature-flags/org-projects';
 import {
   persistAutoModelRoutingFallback,
   replayAutoModelRoutingDecision,
@@ -310,12 +309,9 @@ export async function resolveCloudAutoNewChatModel(input: {
   const workOwner = verifiedWorkOwnerForWorkspace(
     input.workspaceOwnerOrganization,
   );
-  const owner = (await isCanopyOrgProjectsEnabledForBrowserUser(input.user))
-    ? workOwner
-    : undefined;
   await assertCloudGatewayModelAllowed(input.user.id, workOwner, undefined);
   const catalog = await loadCloudModelCatalogForUser(input.user.id, {
-    owner,
+    owner: workOwner,
     workOwner,
   });
   const eligibleUnbounded = eligibleRoutingModels(catalog.models, {
@@ -359,7 +355,7 @@ export async function resolveCloudAutoNewChatModel(input: {
   const replay = await replayAutoModelRoutingDecision({
     userId: input.user.id,
     request: routingRequest,
-    owner,
+    owner: workOwner,
   });
   if (replay) {
     return requireReplayModel(eligible, replay.modelId).id;
@@ -369,7 +365,7 @@ export async function resolveCloudAutoNewChatModel(input: {
       userId: input.user.id,
       request: routingRequest,
       reason: 'policy_blocked',
-      owner,
+      owner: workOwner,
     });
     return (
       eligible.find((model) => routingModelId(model) === decision.modelId)
@@ -385,7 +381,7 @@ export async function resolveCloudAutoNewChatModel(input: {
       userId: input.user.id,
       request: routingRequest,
       reason: funding ? 'no_eligible_models' : 'insufficient_credits',
-      owner,
+      owner: workOwner,
     });
     return (
       eligible.find((model) => routingModelId(model) === decision.modelId)
@@ -396,7 +392,7 @@ export async function resolveCloudAutoNewChatModel(input: {
     userId: input.user.id,
     fundingOrganizationId: funding.fundingOrganizationId,
     request: routingRequest,
-    owner,
+    owner: workOwner,
   });
   return (
     eligible.find((model) => routingModelId(model) === decision.modelId)?.id ??

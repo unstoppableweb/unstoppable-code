@@ -1,5 +1,5 @@
 // A cloud chat's saved files (deliverables) listed over the web core
-// (CAN-6093): with canopy-web-core-client on, the browser's deliverable
+// (CAN-6093): the browser's deliverable
 // listing reads `core.artifact.list` (the chat as owner, kind file) on the
 // real browser connection against the real web core list, and lists what
 // `GET /api/cloud/chats/[chatId]/deliverables` lists with no route called.

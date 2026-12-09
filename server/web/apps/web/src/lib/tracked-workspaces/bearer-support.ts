@@ -15,7 +15,6 @@ import {
   getCurrentCanopyApiUser,
   type CurrentCanopyApiUser,
 } from '@/lib/canopy-api-auth';
-import { isCanopyOrgProjectsEnabledForApiUser } from '@/lib/feature-flags/org-projects';
 import { parseJsonBody } from '@/lib/teams/route-support';
 import { ORG_PROJECT_SMALL_BODY_MAX_BYTES } from './route-support';
 import { isUuid } from '@/lib/uuid';
@@ -25,26 +24,16 @@ import type { CatalogContext } from './tracked-workspace-service';
 
 /**
  * Shared transport helpers for the desktop bearer routes under
- * `/api/v1/projects/*` (CAN-2944). Every route resolves the
- * API user, then requires the `canopy-shared-org-projects-enabled` flag for
- * that user; a caller outside the rollout gets the same 404 an unknown route
- * would, so the capability the desktop was not minted (`org-projects-v1`)
- * stays unobservable.
+ * `/api/v1/projects/*` (CAN-2944). Every route resolves the API user first.
  */
 
 export function jsonError(status: number, error: string): Response {
   return Response.json({ error }, { status });
 }
 
-/**
- * Resolve the API user and, for `growth` routes (claiming a new instance),
- * require the rollout flag. Catalog reads, preferences, completion, and
- * detach are recovery: they stay reachable with the flag off so a desktop
- * can always finish or detach an existing setup (plan chapter 06).
- */
+/** Resolve the API user, or the response that refuses the request. */
 export async function requireOrgProjectsApiUser(
   request: Request,
-  options: { growth: boolean } = { growth: true },
 ): Promise<
   { ok: true; user: CurrentCanopyApiUser } | { ok: false; response: Response }
 > {
@@ -54,12 +43,6 @@ export async function requireOrgProjectsApiUser(
       ok: false,
       response: jsonError(authResult.status, authResult.error),
     };
-  }
-  if (
-    options.growth &&
-    !(await isCanopyOrgProjectsEnabledForApiUser(authResult.user))
-  ) {
-    return { ok: false, response: jsonError(404, 'Not found') };
   }
   return { ok: true, user: authResult.user };
 }

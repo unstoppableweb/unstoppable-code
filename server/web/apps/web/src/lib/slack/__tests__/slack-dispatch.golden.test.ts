@@ -99,6 +99,10 @@ import type {
 } from '@/lib/slack/link/resolve';
 import type { SlackReplyJob } from '@/lib/slack/reply-publisher';
 import type { SlackApiResult } from '@/lib/slack/web-api';
+import {
+  createSlackAttributionResolver,
+  type SlackAttributionResolver,
+} from '@/lib/slack/attribution';
 
 // Made-up fixtures; never real Slack ids or secrets.
 const TEAM = 'T0TESTAAAA';
@@ -107,6 +111,12 @@ const CHANNEL = 'C0CHANNEL01';
 const DM_CHANNEL = 'D0DMCHAN001';
 const SENDER = 'U0SENDER01';
 const OTHER_SENDER = 'U0SENDER02';
+/** CAN-9800: the greeting speaks for the linked owner's agent. */
+const LINE = "Aaron's agent";
+const OWNER_IMAGE =
+  'https://storage.googleapis.com/public-bucket/avatars/7.png';
+let attribution: SlackAttributionResolver;
+let ownerImageReads: number[];
 const BOT = 'U0BOTUSER1';
 const BOT_TOKEN = 'xoxb-sentinel-bot-token-0000';
 const TEXT = 'sentinel please deploy the branch';
@@ -444,6 +454,7 @@ const deps = (): SlackDispatchDeps => ({
     };
   },
   botToken: () => botTokenAnswer(),
+  attribution,
   slack: {
     postMessage: async (token, message) => {
       posts.push({ method: 'postMessage', token, args: { ...message } });
@@ -528,6 +539,19 @@ const outcomeOf = (row: SlackEventKey = rows[0] ?? rowFixture()) =>
   find(row)?.outcome ?? null;
 
 beforeEach(() => {
+  ownerImageReads = [];
+  attribution = createSlackAttributionResolver({
+    userInfo: async () => ({
+      ok: true,
+      body: { user: { profile: { display_name: 'Aaron' } } },
+    }),
+    ownerImage: async (userId) => {
+      ownerImageReads.push(userId);
+      return OWNER_IMAGE;
+    },
+    now: () => new Date(clock),
+    logger: { warn: () => undefined },
+  });
   connectionUses = [];
   clock = START;
   tokenSeq = 0;
@@ -1275,10 +1299,33 @@ describe('text', () => {
     expect(inThread()).toHaveLength(1);
     const greeting = inThread()[0]?.args;
     expect(greeting?.threadTs).toBe(MESSAGE_TS);
-    expect(String(greeting?.text)).toMatch(new RegExp(`^<@${SENDER}> 👋`));
+    // CAN-9800: the greeting starts with the owner's line, picture first.
+    expect(String(greeting?.text)).toMatch(new RegExp(`^${LINE}\n\n👋`));
     expect(
       SLACK_GREETINGS.some((line) => String(greeting?.text).endsWith(line)),
     ).toBe(true);
+    expect(greeting?.blocks).toEqual([
+      {
+        type: 'context',
+        elements: [
+          {
+            type: 'image',
+            image_url: OWNER_IMAGE,
+            alt_text: 'Profile picture',
+          },
+          { type: 'mrkdwn', text: LINE, verbatim: true },
+        ],
+      },
+      {
+        type: 'section',
+        text: {
+          type: 'mrkdwn',
+          text: String(greeting?.text).slice(LINE.length + 2),
+          verbatim: true,
+        },
+      },
+    ]);
+    expect(ownerImageReads).toEqual([7]);
     expect(sends).toEqual([]);
     // The first claim posts without reading back.
     expect(posts.filter((post) => post.method === 'read')).toEqual([]);
@@ -1981,7 +2028,9 @@ describe('direct messages (CAN-8124)', () => {
     readBack = async () => 'found';
     expect(await deliverDm(rows[0] ?? dm(), 2)).toBe('ack');
     expect(inThread()).toHaveLength(1);
-    expect(SLACK_GREETINGS).toContain(inThread()[0]?.args.text);
+    const text = String(inThread()[0]?.args.text);
+    expect(text.startsWith(`${LINE}\n\n`)).toBe(true);
+    expect(SLACK_GREETINGS).toContain(text.slice(LINE.length + 2));
     expect(inThread()[0]?.args.threadTs).toBe(MESSAGE_TS);
     expect(outcomeOf()).toBe('greeting');
     expect(sends).toEqual([]);

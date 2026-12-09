@@ -9,7 +9,7 @@ import { sharedMarketplaceAccountRoute } from '@/lib/remote-control/shared-marke
 export function respondSharedProjectTemplates(
   request: Request,
 ): Promise<Response> {
-  return sharedMarketplaceAccountRoute(request, 'project-template', (user) =>
+  return sharedMarketplaceAccountRoute(request, (user) =>
     listWorkspaceTemplateShares(user, new URL(request.url).searchParams),
   );
 }

@@ -23,7 +23,6 @@ import {
   CloudCapabilityStateConflictError,
   type OwnedChat,
 } from '@/lib/cloud/cloud-service';
-import { isMcpAccountConnectionsEnabled } from '@/lib/feature-flags/mcp-account-connections';
 import { curatedMcpServerTurnedOff } from './mcp-turned-off';
 import { loggerFor } from '@/lib/logger';
 import {
@@ -1136,16 +1135,16 @@ function legacyDirectServerOff(
 }
 
 /**
- * Account connections apply to this chat's owner. Off, the producer still
- * emits legacy direct entries, so rebuilding for them would only repeat.
+ * Account connections apply to this chat's owner unless a guest owns it. For
+ * a guest the producer still emits legacy direct entries, so rebuilding for
+ * them would only repeat.
  */
 async function accountConnectionsOn(
   producerContext: () => Promise<ProducerContextResult>,
 ): Promise<boolean> {
   const context = await producerContext();
   if (context instanceof Response || context === null) return false;
-  if (isGuestPrincipal(context.user)) return false;
-  return isMcpAccountConnectionsEnabled(context.user);
+  return !isGuestPrincipal(context.user);
 }
 
 function mcpRefKey(ref: McpServerRef): string {

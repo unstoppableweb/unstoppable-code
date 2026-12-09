@@ -6,7 +6,6 @@ import { ARTIFACTS_PAGE_TITLE } from '@canopy/ui-app/shared-artifacts/page-label
 import { ARTIFACTS_PAGE_HREF } from '@/components/remote-control/sidebar-nav-actions';
 import { WebArtifactsPage } from '@/components/share/artifacts/WebArtifactsPage';
 import { requireProtectedRouteUser } from '@/lib/account/protected-route-gate';
-import { isSharedArtifactsEnabledFor } from '@/lib/feature-flags/shared-artifacts';
 
 export const metadata: Metadata = { title: ARTIFACTS_PAGE_TITLE };
 
@@ -15,9 +14,8 @@ export const metadata: Metadata = { title: ARTIFACTS_PAGE_TITLE };
  * the ones shared with them, read through the browser session's
  * `core.sharedArtifact.list`. It needs no paired desktop, so it applies only
  * the protected-route gate (a layout is not re-run on client navigation) and
- * the `canopy-shared-artifacts` flag the operations route also checks; a
- * guest or a closed flag gets the 404. Hiding the rail row is visibility
- * only.
+ * refuses a guest, as the operations route does, with the 404. Hiding the
+ * rail row is visibility only.
  *
  * Keyed by account, so another account never reuses the gallery's state or
  * its pending reads.
@@ -28,6 +26,6 @@ export default async function PortalArtifactsPage(): Promise<JSX.Element> {
     requestHeaders,
     currentPath: requestHeaders.get('x-canopy-pathname') ?? ARTIFACTS_PAGE_HREF,
   });
-  if (!(await isSharedArtifactsEnabledFor(user))) notFound();
+  if (user.isAnonymous) notFound();
   return <WebArtifactsPage key={String(user.id)} />;
 }

@@ -33,9 +33,6 @@ export const HARNESS_ENV_SETTINGS = {
   CANOPY_PORTAL_E2E_CLOUD_CHAT_SHARING: harness(
     'Harness opt-in for cloud chat sharing.',
   ),
-  CANOPY_PORTAL_E2E_CLOUD_MCP_ACCOUNT_CONNECTIONS: harness(
-    'Harness opt-in for MCP account connections.',
-  ),
   CANOPY_PORTAL_E2E_CLOUD_PLUGIN_MARKETPLACES: harness(
     'Harness opt-in for plugin marketplaces.',
   ),
@@ -48,10 +45,6 @@ export const HARNESS_ENV_SETTINGS = {
   CANOPY_PORTAL_E2E_MCP_ALLOW_LOCAL_UPSTREAM: harness(
     'Harness allows local MCP upstreams.',
   ),
-  CANOPY_PORTAL_E2E_MCP_REMOTE_CONTROL: harness(
-    'Harness opt-in for MCP Remote Control tools.',
-  ),
-  CANOPY_PORTAL_E2E_MCP_SERVER: harness('Harness opt-in for the MCP server.'),
   CANOPY_PORTAL_E2E_MODEL_ROUTING_GATEWAY_API_KEY: harness(
     'Harness model routing gateway key.',
   ),
@@ -60,9 +53,6 @@ export const HARNESS_ENV_SETTINGS = {
   ),
   CANOPY_PORTAL_E2E_MODEL_ROUTING_SCENARIOS: harness(
     'Harness model routing scenarios.',
-  ),
-  CANOPY_PORTAL_E2E_ORG_PROJECTS: harness(
-    'Harness opt-in for organization projects.',
   ),
   CANOPY_PORTAL_E2E_SIGNED_OUT_COMPOSER: harness(
     'Harness opt-in for the signed-out composer.',

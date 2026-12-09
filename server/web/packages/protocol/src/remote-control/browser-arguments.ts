@@ -511,6 +511,29 @@ export function browserInvocationAllowed(
         /^wf_[A-Za-z0-9_-]{1,128}$/.test(request.runId)
       );
     }
+    case REMOTE_IPC_CHANNELS.activityReadChatWorkflowAgentTranscript: {
+      // An agent's transcript in that run (CAN-9286): the same ids plus the
+      // agent's id, never a path.
+      const [request] = args;
+      return (
+        args.length === 1 &&
+        isRecord(request) &&
+        hasExactKeys(request, [
+          'projectId',
+          'worktreeId',
+          'chatId',
+          'runId',
+          'agentId',
+        ]) &&
+        isArchiveScheduleScopeId(request.projectId) &&
+        isArchiveScheduleScopeId(request.worktreeId) &&
+        isArchiveScheduleScopeId(request.chatId) &&
+        typeof request.runId === 'string' &&
+        /^wf_[A-Za-z0-9_-]{1,128}$/.test(request.runId) &&
+        typeof request.agentId === 'string' &&
+        /^[A-Za-z0-9_-]{1,128}$/.test(request.agentId)
+      );
+    }
     case REMOTE_IPC_CHANNELS.installedItemsListStatus:
       return ListInstalledItemStatusArgsSchema.safeParse(args).success;
     case INSTALLED_ITEMS_SET_STATUS_CHANNEL:

@@ -378,6 +378,12 @@ export function mergeChatShellStates(
     // Remote is read defensively so a future desktop emitter is not discarded.
     ...(sessionModels ? { availableModels: sessionModels } : {}),
     ...(sessionProviders ? { providerAvailability: sessionProviders } : {}),
+    // Only the paired computer reads a worktree's chats when it opens; its
+    // map says which of its worktrees are still loading. Cloud worktrees
+    // arrive with their chats and are never in it.
+    ...(remoteLeg.worktreeChatLists === undefined
+      ? {}
+      : { worktreeChatLists: remoteLeg.worktreeChatLists }),
     refreshing: cloud.refreshing || remoteLeg.refreshing,
     viewMode: cloud.viewMode ?? remoteLeg.viewMode,
     connectionStatus: cloud.connectionStatus,

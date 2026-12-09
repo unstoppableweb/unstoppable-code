@@ -12,8 +12,6 @@ import {
 } from '@/lib/web-core/operations';
 import { signedIn } from './operations';
 import type { WebCoreSession } from '@/lib/web-core/connections';
-import { buildBrowserUserFeatureFlagContext } from '@/lib/feature-flags/context';
-import { isMcpAccountConnectionsEnabledFor } from '@/lib/feature-flags/mcp-account-connections';
 import type { RecommendedConnectorsStore } from '@/lib/capability-setup/recommended-connectors';
 import type { OrganizationRecommendedConnectorsStore } from '@/lib/capability-setup/organization-recommended-connectors';
 
@@ -125,22 +123,12 @@ async function withOrganizationStore<T>(
 
 /**
  * Recommendations ask members to connect their own accounts, and the read
- * reports those accounts, so both operations follow the account connections
- * rollout as well as signing in.
+ * reports those accounts, so both operations need a signed-in person.
  */
 export async function accountConnectionsAvailable(
   session: WebCoreSession,
 ): Promise<boolean> {
-  if (!signedIn(session)) return false;
-  // Fail closed, as every availability predicate must: a flag service that
-  // can't answer hides the operations rather than failing the connection.
-  try {
-    return await isMcpAccountConnectionsEnabledFor(
-      await buildBrowserUserFeatureFlagContext(session.user),
-    );
-  } catch {
-    return false;
-  }
+  return signedIn(session);
 }
 
 async function loadCandidates(

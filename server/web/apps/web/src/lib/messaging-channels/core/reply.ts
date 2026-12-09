@@ -64,6 +64,7 @@ import {
   type ChannelCallResult,
   type ChannelFindResult,
   type ChannelId,
+  type ChannelPostAuthor,
   type ChannelRenderedText,
   type ChannelReplyEgress,
   type ChannelSurface,
@@ -178,8 +179,13 @@ export interface ChannelReplyCopy<N> {
   truncationNote(): string;
   /** `title` is already escaped. */
   handoffNote(title: string | null): string;
-  /** What a post that addresses the sender starts with; '' where none. */
+  /** What a reply or a tracking post that ends tracking starts with; '' where none. */
   prefix(row: ChannelReplyRow<N>): string;
+  /**
+   * What a tracking post that needs the sender to act (the change into
+   * blocked) starts with; '' where none.
+   */
+  attentionPrefix(row: ChannelReplyRow<N>): string;
   approval(row: ChannelReplyRow<N>): string;
   status(
     row: ChannelReplyRow<N>,
@@ -524,6 +530,14 @@ class ReplyRun<K, N, C, T extends ChannelTarget> {
     );
   }
 
+  /**
+   * Whose agent every post and card edit speaks for (CAN-9800): the row's
+   * linked owner's Orchestrator.
+   */
+  get author(): ChannelPostAuthor {
+    return { userId: this.row.userId, agent: { kind: 'orchestrator' } };
+  }
+
   post(text: string, slot: ChannelPostSlot): Promise<ChannelCallResult> {
     return this.platformCall(
       () =>
@@ -532,6 +546,7 @@ class ReplyRun<K, N, C, T extends ChannelTarget> {
           this.row.target,
           text,
           this.binding.postKey(this.key, slot),
+          this.author,
         ),
       retryAfterOf,
     );
@@ -1716,7 +1731,14 @@ async function editCard<K, N, C, T extends ChannelTarget>(
     line,
   );
   const result = await run.platformCall(
-    () => binding.egress.editPosted(run.credential, row.target, ref, text),
+    () =>
+      binding.egress.editPosted(
+        run.credential,
+        row.target,
+        ref,
+        text,
+        run.author,
+      ),
     retryAfterOf,
   );
   if (result.ok) return 'edited';
@@ -2502,13 +2524,17 @@ async function processUpdate<K, N, C, T extends ChannelTarget>(
   let kind: ChannelUpdateKind = statusLine === null ? 'none' : 'status';
   if (pieces.length > 0) {
     if (postFits(run, ends)) {
-      // Blocked mentions only on the change into blocked; done, and any post
-      // that ends tracking, mention; progress posts don't.
-      const mention =
-        statusKind === 'blocked'
-          ? lastStatusKind(updates, update.id) !== 'blocked'
-          : statusKind === 'done' || ends;
-      const prefix = mention ? copy.prefix(row) : '';
+      // The change into blocked takes the attention prefix; done, and any
+      // post that ends tracking, take the reply prefix; progress posts and a
+      // repeated blocked take neither.
+      let prefix = '';
+      if (statusKind === 'blocked') {
+        if (lastStatusKind(updates, update.id) !== 'blocked') {
+          prefix = copy.attentionPrefix(row);
+        }
+      } else if (statusKind === 'done' || ends) {
+        prefix = copy.prefix(row);
+      }
       const posted = await postUpdate(
         run,
         update,

@@ -88,15 +88,16 @@ export interface AppShellProps {
   layoutTier?: LayoutTier;
   brand: WebBrandRuntime;
   /**
-   * Resolved `canopy-cloud-agents`. `/api/cloud/*` is gated by this independent
-   * flag, so the lightweight sidebar poll must use the same decision.
+   * Whether this deployment serves cloud agents (Agentic Core configured).
+   * `/api/cloud/*` is gated by the same decision, so the lightweight sidebar
+   * poll must use it.
    */
   cloudEnabled: boolean;
-  /** Resolved `canopy-shared-org-projects-enabled` plus the viewer's memberships (CAN-2953). */
+  /** Organization projects for a signed-in account, plus the viewer's memberships (CAN-2953). */
   canopyOrgProjectsEnabled?: boolean;
   organizations?: readonly WorkspaceContextOrganization[];
   /**
-   * Resolved `canopy-shared-mcp-account-connections`. Lets the Getting
+   * Account MCP connections for a signed-in account. Lets the Getting
    * started checklist sign a suggested tool in from the account, without a
    * paired desktop.
    */
@@ -119,8 +120,8 @@ export interface AppShellProps {
   /** The account's Bots Labs choice (CAN-8318); the Portal's Bots section and list. */
   botsLabsEnabled?: boolean;
   /**
-   * Resolved `canopy-shared-artifacts` (CAN-8227): whether the rail serves the
-   * Artifacts row. The page checks the same flag itself.
+   * Whether the rail serves the Artifacts row (CAN-8227): a signed-in
+   * account. The page checks the same account gate itself.
    */
   sharedArtifactsEnabled?: boolean;
   /**

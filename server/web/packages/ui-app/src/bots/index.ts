@@ -34,6 +34,15 @@ export {
   type NewBotProject,
 } from './NewBotDialog';
 export {
+  MIGRATE_TO_BOT_COPY,
+  MigrateToBotDialog,
+  type MigrateToBotDialogControls,
+  type MigrateToBotDialogProps,
+  type MigrateToBotDialogView,
+  type MigrateToBotStatus,
+  type MigrateToBotStep,
+} from './MigrateToBotDialog';
+export {
   BotOpeningRegion,
   type BotOpeningRegionProps,
 } from './BotOpeningRegion';
@@ -61,10 +70,6 @@ export {
   BotWorkspaceFrame,
   type BotWorkspaceFrameProps,
 } from './BotWorkspaceFrame';
-export {
-  BotsProjectGlyph,
-  type BotsProjectGlyphProps,
-} from './BotsProjectGlyph';
 export {
   BotsProjectUnpinMenuItems,
   type BotsProjectUnpinMenuItemsProps,

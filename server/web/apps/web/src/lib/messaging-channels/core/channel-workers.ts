@@ -277,6 +277,8 @@ function replyBinding<C, R extends ChannelTableRow>(
       truncationNote: () => copy.truncationNote(),
       handoffNote: (title) => copy.handoffNote(title),
       prefix: (row) => copy.mentionPrefix(row.target, surfaceOfReply(row)),
+      attentionPrefix: (row) =>
+        copy.mentionPrefix(row.target, surfaceOfReply(row)),
       approval: (row) => copy.approval(row.target, surfaceOfReply(row)),
       status: (row, kind) => copy.status(row.target, surfaceOfReply(row), kind),
       statusLine: (raw) => copy.statusLine(raw),

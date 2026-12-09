@@ -53,7 +53,6 @@ const mockUsageSql: string[] = [];
 const mockReads: string[] = [];
 let mockSandboxes: SandboxUsage[];
 let mockBalance: number;
-let mockAllowanceOn: boolean;
 let mockKeysFlagOn: boolean;
 let mockKeys: Partial<Record<'anthropic' | 'openai', 'saved' | 'rejected'>>;
 let mockGatewayKey: boolean;
@@ -226,10 +225,8 @@ jest.mock('@/lib/billing/debit-with-org-fallback', () => ({
   },
 }));
 jest.mock('@/lib/feature-flags/ai-gateway', () => ({
-  isOwnKeyComputeAllowanceEnabled: async () => mockAllowanceOn,
   isCloudProviderKeysEnabled: async () => mockKeysFlagOn,
   isCloudAiGatewayEnabled: async () => true,
-  isAiGatewaySettingsEnabled: async () => true,
 }));
 jest.mock('@/lib/model-provider-keys/provider-key-service', () => ({
   // Saved, not-rejected keys, read without decrypting.
@@ -329,7 +326,6 @@ beforeEach(() => {
   mockReads.length = 0;
   mockSandboxes = [];
   mockBalance = 0;
-  mockAllowanceOn = true;
   mockKeysFlagOn = true;
   mockKeys = { anthropic: 'saved' };
   mockGatewayKey = false;
@@ -357,14 +353,7 @@ describe('funding decisions', () => {
     expect(mockReads).toEqual([]);
   });
 
-  it('refuses as today with the allowance off, or with no usable key', async () => {
-    mockAllowanceOn = false;
-    for (const need of [model(ANTHROPIC_MODEL), COMPUTE])
-      expect(await decide(need)).toEqual({
-        funded: false,
-        reason: 'insufficient_credits',
-      });
-    mockAllowanceOn = true;
+  it('refuses as today with no usable key', async () => {
     mockKeys = {};
     for (const need of [model(ANTHROPIC_MODEL), COMPUTE])
       await expect(
@@ -450,8 +439,8 @@ describe('funding decisions', () => {
     ).toEqual({ funded: false, reason: 'insufficient_credits' });
   });
 
-  it('with both new flags off, a 0-credit account is refused exactly as before', async () => {
-    mockAllowanceOn = false;
+  it('with no cap and provider keys off, a 0-credit account is refused exactly as before', async () => {
+    delete process.env.CLOUD_OWN_KEY_COMPUTE_USD_PER_MONTH;
     mockKeysFlagOn = false;
     for (const need of [model(undefined), model(ANTHROPIC_MODEL), COMPUTE])
       expect(await decide(need)).toEqual({

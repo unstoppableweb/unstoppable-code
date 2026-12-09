@@ -12,11 +12,7 @@ import type {
   ServerAuthorizedToolContext,
   ToolPrepareResult,
 } from '../../types';
-import {
-  libraryApiUser,
-  libraryKindSchema,
-  requireAgentCapability,
-} from './common';
+import { libraryApiUser, libraryKindSchema } from './common';
 import { readLibraryItem } from './read-adapter';
 import {
   libraryItemTarget,
@@ -69,11 +65,6 @@ async function resolveUpdateTarget(
       error: toolError('not_found', 'The library item was not found.'),
     };
   }
-  if (input.kind === 'agent') {
-    const error = await requireAgentCapability(context, 'write', user);
-    if (error !== null) return { ok: false, error };
-  }
-
   const item = await readLibraryItem(input.kind, input.id, context);
   if (!item.ok) return item;
   // This is the current service's mutation decision, including current-owner

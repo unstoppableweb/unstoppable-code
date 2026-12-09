@@ -86,6 +86,16 @@ async function bumpPublicShareCounter(
         WHERE share.external_id = ${input.entityExternalId}
       `);
       return;
+    // Bot links and share events carry the Bot's id, not the share row's.
+    case 'BOT':
+      await prisma.$executeRaw(Prisma.sql`
+        UPDATE custom_bot_public_shares AS share
+        SET ${counterColumn} = share.${counterColumn} + 1
+        FROM custom_bots AS entity
+        WHERE share.bot_id = entity.id
+          AND entity.external_id = ${input.entityExternalId}
+      `);
+      return;
     case 'WORKSPACE_TEMPLATE':
       await prisma.$executeRaw(Prisma.sql`
         UPDATE workspace_template_shares AS share

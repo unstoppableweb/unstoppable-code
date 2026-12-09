@@ -38,6 +38,8 @@ export interface BackgroundTaskDetail {
 export interface BackgroundTaskFullOutput {
   readonly lines: readonly string[];
   readonly truncated: boolean;
+  /** The host withholds this output: the modal drops what it showed. */
+  readonly unavailable?: boolean;
 }
 
 /** One agent of a workflow task, as the background drawer lists it. */
@@ -82,6 +84,11 @@ export interface BackgroundTaskHostActions {
     streamKey: string,
     onLines: (lines: readonly string[]) => void,
   ) => () => void;
+  /**
+   * What the detail modal shows in place of "No output available" when it
+   * has no output for `task`, such as why the host can't read it.
+   */
+  readonly renderOutputUnavailable?: (task: BackgroundTask) => ReactNode;
   /** Body of the detail modal for `kind: 'workflow'` tasks. */
   readonly renderWorkflowRun?: (task: BackgroundTask) => ReactNode;
   /**

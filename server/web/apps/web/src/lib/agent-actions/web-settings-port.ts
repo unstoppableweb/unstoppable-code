@@ -88,9 +88,7 @@ export const webSettingsGatewayReads: WebSettingsGatewayReads = {
       requireGatewaySettings,
       resolvePersonalGatewayScope,
     } = await import('@/lib/model-gateway/service');
-    const { isAiGatewaySettingsAvailable } =
-      await import('@/lib/model-gateway/settings-availability');
-    await requireGatewaySettings(userId, isAiGatewaySettingsAvailable);
+    await requireGatewaySettings(userId);
     const scope = await resolvePersonalGatewayScope(userId);
     if (
       expectedOrganizationId !== undefined &&
@@ -138,13 +136,11 @@ const GATEWAY_WRITE_REFUSAL =
   'Cloud chats cannot change an AI gateway: connecting or updating one needs a confirmation in Settings, which a cloud chat cannot show. Nothing was changed. Give the user the AI gateway settings link from settings.open instead.';
 
 /**
- * The cloud settings port. `aiGateway` says whether the chat owner gets the
- * gateway actions (the hosted gateway settings flag, evaluated per request);
+ * The cloud settings port, with the gateway actions for every chat owner;
  * `origin` is the web app's canonical origin the links are built on.
  */
 export function createWebSettingsPort(
   options: {
-    readonly aiGateway?: boolean;
     readonly gateways?: WebSettingsGatewayReads;
     readonly origin?: () => string;
   } = {},
@@ -153,7 +149,7 @@ export function createWebSettingsPort(
   const origin = options.origin ?? appCanonicalOrigin;
   return {
     open: (route, call) => Promise.resolve(openLink(route, call, origin())),
-    aiGatewayEnabled: () => options.aiGateway === true,
+    aiGatewayEnabled: () => true,
     aiGateway: (action, call) => readGateway(action, call, gateways),
   };
 }

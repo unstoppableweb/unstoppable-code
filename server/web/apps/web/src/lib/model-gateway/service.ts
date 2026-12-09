@@ -18,8 +18,7 @@ import { TeamServiceError } from '@/lib/teams/team-permissions';
 import { prisma } from '@/lib/prisma';
 import { runSerializableWrite } from '@/lib/prisma-serializable';
 import { clearCloudGatewayKeyRows } from './cloud-key-clear';
-import { isAiGatewaySettingsEnabled } from '@/lib/feature-flags/ai-gateway';
-import { isAiGatewaySettingsAvailable } from './settings-availability';
+import type { BrowserFeatureFlagUser } from '@/lib/feature-flags/context';
 import type { Prisma } from '../../../generated/client';
 
 type PersonalGatewayColumns = {
@@ -126,7 +125,7 @@ export interface PersonalAiGatewayRead {
 export async function readPersonalAiGateway(user: {
   id: number;
 }): Promise<PersonalAiGatewayRead> {
-  await requireGatewaySettings(user.id, isAiGatewaySettingsAvailable);
+  await requireGatewaySettings(user.id);
   const scope = await resolvePersonalGatewayScope(user.id);
   return {
     gateway: personalGatewayConfig(scope.externalId, scope.config),
@@ -140,7 +139,7 @@ export async function updatePersonalAiGateway(
   user: { id: number },
   raw: PersonalAiGatewayUpdate,
 ): Promise<PersonalAiGatewayRead & { gateway: PersonalAiGatewayConfig }> {
-  await requireGatewaySettings(user.id, isAiGatewaySettingsAvailable);
+  await requireGatewaySettings(user.id);
   const input = personalAiGatewayUpdateSchema.safeParse(raw);
   if (!input.success)
     throw new TeamServiceError(400, 'AI gateway update is invalid.');
@@ -234,7 +233,7 @@ export async function updatePersonalAiGateway(
         ...model,
       })),
     } satisfies Prisma.OrganizationConfigUpdateInput;
-    await requireGatewaySettings(user.id, isAiGatewaySettingsAvailable);
+    await requireGatewaySettings(user.id);
     const saved = await tx.organizationConfig.upsert({
       where: { organizationId: scope.id },
       create: { organizationId: scope.id, ...data },
@@ -256,10 +255,14 @@ export async function updatePersonalAiGateway(
   });
 }
 
-/** Authoritative hosted gate. Projection and runtime reads deliberately bypass it. */
+/**
+ * Authoritative hosted gate: an active, signed-in person, plus `isEnabled`
+ * when the caller gates on a further flag. Projection and runtime reads
+ * deliberately bypass it.
+ */
 export async function requireGatewaySettings(
   userId: number,
-  isEnabled = isAiGatewaySettingsEnabled,
+  isEnabled?: (user: BrowserFeatureFlagUser) => Promise<boolean>,
 ): Promise<void> {
   const user = await prisma.user.findUnique({
     where: { id: userId },
@@ -279,7 +282,7 @@ export async function requireGatewaySettings(
     user.status !== 'ACTIVE'
   )
     throw new TeamServiceError(403, 'AI gateway setup is unavailable.');
-  if (!(await isEnabled(user)))
+  if (isEnabled !== undefined && !(await isEnabled(user)))
     throw new TeamServiceError(404, 'AI gateway setup is unavailable.');
 }
 
@@ -290,12 +293,7 @@ export async function authorizeGatewayConnection(
     | { kind: 'organization'; organizationId: string },
   intent: 'read' | 'connect' | 'update' = 'connect',
 ): Promise<string> {
-  await requireGatewaySettings(
-    user.id,
-    scope.kind === 'personal'
-      ? isAiGatewaySettingsAvailable
-      : isAiGatewaySettingsEnabled,
-  );
+  await requireGatewaySettings(user.id);
   if (scope.kind === 'personal') {
     const current = await resolvePersonalGatewayScope(user.id);
     if (current.externalId !== scope.expectedOrganizationId)

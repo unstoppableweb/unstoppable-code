@@ -3,7 +3,6 @@ import {
   CLOUD_CURATED_MCP_CONFIG_ID,
   CLOUD_CURATED_PLUGIN_MARKETPLACE_ID,
 } from './cloud-capability-ids';
-import { isMcpAccountConnectionsEnabled } from '@/lib/feature-flags/mcp-account-connections';
 import { listConnections } from '@/lib/mcp-connections/service';
 import type { RemoteControlMcpConnectionMetadata } from '@canopy/protocol/remote-control/shell';
 import { resolveAccountMcpRef } from '@canopy/protocol/mcp-servers';
@@ -53,7 +52,6 @@ import {
 } from '@/lib/shared-resources/shared-resource-auth';
 import { curatedPluginCatalogWhere } from '@/lib/curated-plugins/catalog-service';
 import { listActiveCuratedServers } from '@/lib/curated-mcp/catalog-service';
-import { isCuratedPluginCatalogEnabled } from '@/lib/feature-flags/curated-plugins';
 import {
   isCuratedPluginProjectionCatalogGenerationCurrent,
   loadCuratedPluginProjectionCatalogSnapshot,
@@ -924,15 +922,13 @@ const curatedRequests = new Map<string, Promise<CuratedCatalogSnapshot>>();
 
 function loadCuratedCatalog(
   brandExternalId: string,
-  enabled: boolean,
   popularOnly: boolean,
-  projection: CuratedPluginProjectionCatalogSnapshot | null,
+  projection: CuratedPluginProjectionCatalogSnapshot,
 ): Promise<CuratedCatalogSnapshot> {
   const key = JSON.stringify([
     brandExternalId,
-    projection?.catalogGeneration.toString() ?? null,
-    projection?.catalogHash ?? null,
-    enabled,
+    projection.catalogGeneration.toString(),
+    projection.catalogHash,
     popularOnly,
   ]);
   const now = Date.now();
@@ -944,10 +940,8 @@ function loadCuratedCatalog(
   const existing = curatedRequests.get(key);
   if (existing) return existing;
   const pending = Promise.all([
-    enabled ? listBrandCuratedSkills(brandExternalId) : Promise.resolve([]),
-    enabled
-      ? listBrandCuratedPlugins(brandExternalId, projection)
-      : Promise.resolve({ plugins: [], entries: [] }),
+    listBrandCuratedSkills(brandExternalId),
+    listBrandCuratedPlugins(brandExternalId, projection),
     listBrandCuratedMcpServers(brandExternalId, { popularOnly }),
   ]).then(([skills, plugins, mcp]) => {
     const value = { skills, plugins, mcp };
@@ -977,16 +971,10 @@ export function invalidateCuratedCapabilityCatalog(): void {
  * resolved brand.
  *
  * Tiering: guest keys (`apiKeySource === 'GUEST'`) get curated defaults only —
- * curated skills, popular curated MCP servers, and (flag permitting) curated
- * plugins — never account-scoped custom skills. Full accounts additionally
- * get every custom skill their `buildCustomSkillVisibilityWhere` visibility
- * allows (own, team, org).
- *
- * Curated plugins AND curated skills sit behind
- * {@link isCuratedPluginCatalogEnabled}: curated skills only exist as members
- * of curated plugins, so with the catalog flag off both lists are empty —
- * matching the existing `plugins/curated` route behavior of serving a
- * verified-empty catalog.
+ * curated skills, popular curated MCP servers, and curated plugins — never
+ * account-scoped custom skills. Full accounts additionally get every custom
+ * skill their `buildCustomSkillVisibilityWhere` visibility allows (own, team,
+ * org).
  *
  * Plugin members remain in `skills` for direct selections and slash commands;
  * `entries` lists standalone custom skills and whole plugins for discovery.
@@ -1009,23 +997,15 @@ export async function buildCapabilityCatalog(
   scope?: CapabilityCatalogWorkspaceScope,
 ): Promise<CapabilityCatalogResponse> {
   const isGuest = isGuestPrincipal(user);
-  const curatedCatalogEnabled = await isCuratedPluginCatalogEnabled();
   const marketplaceCatalogEnabled = await isCloudPluginMarketplacesEnabled();
 
-  const projection = curatedCatalogEnabled
-    ? loadCuratedPluginProjectionCatalogSnapshot(prisma)
-    : Promise.resolve(null);
+  const projection = loadCuratedPluginProjectionCatalogSnapshot(prisma);
   const [custom, curatedCatalog, marketplaceCatalog] = await Promise.all([
     isGuest
       ? Promise.resolve({ skills: [], entries: [] })
       : listVisibleCustomSkills(user, scope),
     projection.then((snapshot) =>
-      loadCuratedCatalog(
-        brandExternalId,
-        curatedCatalogEnabled,
-        isGuest,
-        snapshot,
-      ),
+      loadCuratedCatalog(brandExternalId, isGuest, snapshot),
     ),
     marketplaceCatalogEnabled
       ? listMarketplacePlugins(user, brandExternalId, scope)
@@ -1039,7 +1019,7 @@ export async function buildCapabilityCatalog(
 
   // Account state must never enter the brand-wide curated cache.
   let mcpCatalog = cachedMcpCatalog;
-  if (!isGuest && (await isMcpAccountConnectionsEnabled(user))) {
+  if (!isGuest) {
     const connections = await listConnections(user);
     const metadata = (
       serverKey: string,

@@ -5205,7 +5205,7 @@ export async function createChat(
     /** Verified owner email supplied by the authenticated create route. */
     billingOwnerEmail?: string;
     billingOwnerExternalId?: string;
-    /** Owner already mapped through the org-projects rollout guard. */
+    /** Owner already resolved for model policy (`resolvePolicyOwner`). */
     policyOwner?: VerifiedWorkOwner;
     title?: string;
     /** Opening turn posted immediately after the session starts. */

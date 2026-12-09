@@ -6,7 +6,6 @@ import {
 import type { RemoteControlChatTabPluginSelections } from '@canopy/protocol/remote-control/shell';
 import { isGuestPrincipal } from '@/lib/canopy-api-auth';
 import { listActiveCuratedServers } from '@/lib/curated-mcp/catalog-service';
-import { isMcpAccountConnectionsEnabled } from '@/lib/feature-flags/mcp-account-connections';
 import { listConnections } from '@/lib/mcp-connections/service';
 import type { CapabilityCallerContext } from './capability-bundle-producer';
 import { resolveSelectionMcpServers } from './selected-mcp-servers';
@@ -42,7 +41,6 @@ export async function mcpConnectionWarnings(
     isGuestPrincipal(ctx.user)
   )
     return [];
-  if (!(await isMcpAccountConnectionsEnabled(ctx.user))) return [];
   // Direct refs and the servers plugins bring resolve apart, as the bundle
   // producer resolves them (CAN-6226): a direct `X/default` ref and a plugin
   // that brings `X` may reach different accounts, so neither hides the other.

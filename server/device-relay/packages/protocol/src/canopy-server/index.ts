@@ -71,10 +71,9 @@ export const CANOPY_SERVER_CAPABILITIES = [
   'shared-container-dismissals-v1',
   'shared-container-owner-departures-v1',
   // Organization projects (CAN-611): org-owned project catalog, instance
-  // claims, and Personal catalog registration. Optional and minted per user
-  // only while `canopy-shared-org-projects-enabled` evaluates true, so an
-  // older server (or a user outside the rollout) degrades to "unavailable"
-  // instead of erroring.
+  // claims, and Personal catalog registration. Optional and withheld from
+  // guests, so an older server (or a guest) degrades to "unavailable" instead
+  // of erroring.
   'org-projects-v1',
   // Member-created organization Code projects. Separate from the catalog
   // capability so older servers keep the Cowork-only create flow.

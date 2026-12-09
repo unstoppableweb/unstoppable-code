@@ -5,8 +5,6 @@ import type {
 } from '@canopy/protocol/canopy-core';
 import { ORGANIZATION_SETTINGS_OPERATIONS } from '@canopy/protocol/settings/operations-organization';
 import { requireBrandForRequest } from '@/lib/brand';
-import { buildBrowserUserFeatureFlagContext } from '@/lib/feature-flags/context';
-import { isMcpAccountConnectionsEnabledFor } from '@/lib/feature-flags/mcp-account-connections';
 import { getCurrentSessionUser } from '@/lib/session-user';
 import { prismaCapabilitySetupStore } from './prisma-store';
 import { NO_STORE, capabilitySetupRefusal, errorBody } from './route-support';
@@ -45,13 +43,6 @@ export async function handleRecommendedConnectorCandidates(
   const brand = await requireBrandForRequest(request);
   if (brand instanceof Response) return brand;
   try {
-    if (
-      !(await isMcpAccountConnectionsEnabledFor(
-        await buildBrowserUserFeatureFlagContext(auth.user),
-      ))
-    )
-      return errorBody(404, 'Not found');
-
     const params = parseParams(request, scope);
     if (params === null)
       return errorBody(400, 'Invalid recommended connector candidates query');

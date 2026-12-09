@@ -145,6 +145,16 @@ export interface ChannelLinkEvaluationDeps {
   ) => Promise<boolean>;
 }
 
+/**
+ * The gate for a channel with no rollout flag (Telegram, Discord): any
+ * signed-in account. A guest never uses a channel.
+ */
+export function signedInChannelGate(user: {
+  readonly isAnonymous: boolean;
+}): Promise<boolean> {
+  return Promise.resolve(!user.isAnonymous);
+}
+
 function flagUserOf(
   user: ChannelLinkEvaluationInput['user'],
 ): BrowserFeatureFlagUser & { readonly isAnonymous: boolean } {

@@ -8,9 +8,8 @@ import { isRealtimeStreamEnabled } from '../realtime/route-support';
  * the account's cloud runs over the browser's web core connection, so it
  * needs that connection (the realtime push stream carries its replies;
  * CAN-6924 retired its rollout flag), the cloud surface its
- * route is served behind (`canopy-cloud-agents`) and cloud runs
- * (`canopy-cloud-pipelines`), which the web core serves behind the same
- * flag. Each fails closed, so an unconfigured or failing provider keeps the
+ * route is served behind and cloud runs (`canopy-cloud-pipelines`), which
+ * the web core serves behind that flag. Each fails closed, so an unconfigured or failing provider keeps the
  * rail's Workflows row on Customize › Pipelines.
  */
 export async function isWebWorkflowsEnabledForBrowserUser(
@@ -18,7 +17,7 @@ export async function isWebWorkflowsEnabledForBrowserUser(
 ): Promise<boolean> {
   if (!isRealtimeStreamEnabled()) return false;
   const [cloud, pipelines] = await Promise.all([
-    isCloudAgentsEnabledForBrowserUser(user).catch(() => false),
+    isCloudAgentsEnabledForBrowserUser(),
     isCloudPipelinesEnabledFor(user),
   ]);
   return cloud && pipelines;

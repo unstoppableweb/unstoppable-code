@@ -80,13 +80,11 @@ export default async function ChatRoutePage({
   // Marketplace, say) reuses that layout without running it again.
   if (session.user.isAnonymous) redirect(chatLoginRedirectPath());
 
-  // `canopy-cloud-agents` is now sufficient on its own: cloud chat no longer
+  // The cloud surface is now sufficient on its own: cloud chat no longer
   // rides inside the Remote Control surface it grew out of, and a browser guest
   // has no Remote Control entitlement to satisfy. Without cloud agents, the page
   // needs Remote Control over the direct relay, plus entitlement (CAN-5986).
-  const cloudAgentsEnabled = await isCloudAgentsEnabledForBrowserUser(
-    session.user,
-  );
+  const cloudAgentsEnabled = await isCloudAgentsEnabledForBrowserUser();
   if (!cloudAgentsEnabled) {
     if (
       !(await isRemoteControlAvailableAndEntitledForBrowserUser(session.user))

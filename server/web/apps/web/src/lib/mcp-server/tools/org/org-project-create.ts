@@ -31,8 +31,6 @@ import {
   orgProjectCreateInputSchema,
   orgProjectCreateOutputSchema,
   orgProjectCreateServiceError,
-  orgProjectCreationEnabled,
-  orgProjectCreationUnavailable,
   projectCreateOutput,
   type OrgProjectCreateInput,
   type OrgProjectCreateOutput,
@@ -163,24 +161,14 @@ async function resolveOrganization(
   }
 }
 
-async function availableForWrite(
-  context: ServerAuthorizedToolContext,
-): Promise<ReturnType<typeof orgProjectCreationUnavailable> | null> {
-  return (await orgProjectCreationEnabled(context.user))
-    ? null
-    : orgProjectCreationUnavailable();
-}
-
 async function prepare(
   input: OrgProjectCreateInput,
   context: ServerAuthorizedToolContext,
 ): Promise<ToolPrepareResult> {
   // Keep this order aligned with the browser API: resolve the explicit write
-  // target before consulting rollout state or the project service.
+  // target before consulting the project service.
   const target = await resolveOrganization(input, context);
   if (!target.ok) return target;
-  const unavailable = await availableForWrite(context);
-  if (unavailable !== null) return { ok: false, error: unavailable };
   return {
     ok: true,
     resolvedTargets: [organizationConfirmationTarget(target.organization)],
@@ -193,8 +181,6 @@ async function reconcile(
 ) {
   const target = await resolveOrganization(input, context);
   if (!target.ok) return toolErrorResult(target.error);
-  const unavailable = await availableForWrite(context);
-  if (unavailable !== null) return toolErrorResult(unavailable);
   try {
     const resource = await readToolReceipt(
       context,
@@ -280,9 +266,6 @@ export const orgProjectCreate = defineTool<
     // before the receipt claim, so refused callers do not claim idempotency keys.
     const target = await resolveOrganization(input, context);
     if (!target.ok) return target;
-    const unavailable = await availableForWrite(context);
-    if (unavailable !== null) return { ok: false, error: unavailable };
-
     return runWithToolReceipt<OrgProjectCreateOutput>(
       context,
       {

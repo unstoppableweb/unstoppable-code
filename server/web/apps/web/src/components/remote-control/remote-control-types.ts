@@ -1398,6 +1398,15 @@ export interface RemoteControlSessionShellState {
   /** Explicit transcript snapshots observed in this browser session, by scoped chat identity. */
   loadedChatTranscripts?: Readonly<Record<string, true>>;
   /**
+   * Each worktree whose chat list was read on its own, keyed by
+   * {@link worktreeChatListKey}: `loaded` once a read landed, `failed` when
+   * the only read so far failed. Set only by a host that reads a worktree's
+   * chats when it opens (a directly controlled computer); there a worktree
+   * missing from the map is still loading. Absent, the chat summaries arrive
+   * with the rest of the state and are complete as they stand.
+   */
+  worktreeChatLists?: Readonly<Record<string, 'loaded' | 'failed'>>;
+  /**
    * Worktree + standalone chat summaries (transport plan §1.6). Hydrated
    * from cached `chat_summary` entity rows and from live `portal.state.delta`
    * upserts. The Server chat panels use this list to render the chat
@@ -1519,6 +1528,14 @@ export interface RemoteControlSessionShellState {
   /** True while the server is asking local Canopy to refresh state. */
   refreshing: boolean;
   connectionStatus: RemoteControlConnectionStatus;
+}
+
+/** A worktree's key in {@link RemoteControlSessionShellState.worktreeChatLists}. */
+export function worktreeChatListKey(
+  workspaceLocalId: string,
+  worktreeLocalId: string,
+): string {
+  return `${workspaceLocalId}|${worktreeLocalId}`;
 }
 
 /** Initial empty state used before the first state response lands. */

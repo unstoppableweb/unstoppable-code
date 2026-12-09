@@ -440,8 +440,8 @@ describe('test-only switches in production (CAN-8179)', () => {
       findTestSwitches({
         CANOPY_PORTAL_E2E_LEDGER: '0',
         CANOPY_PORTAL_E2E_DIGESTS: 'false',
-        CANOPY_PORTAL_E2E_ORG_PROJECTS: '',
-        CANOPY_PORTAL_E2E_MCP_SERVER: '   ',
+        CANOPY_PORTAL_E2E_SIGNED_OUT_COMPOSER: '',
+        CANOPY_PORTAL_E2E_CLOUD_AGENT_TASKS: '   ',
         CANOPY_PORTAL_E2E_VERBOSE: undefined,
         CANOPY_PORTAL_E2EX: '1',
         OTHER_CANOPY_PORTAL_E2E: '1',

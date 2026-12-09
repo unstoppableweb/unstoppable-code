@@ -5,6 +5,7 @@ import {
   resolveWebCoreSession,
   webCoreSurfaceUser,
 } from '@/lib/web-core/connections';
+import { webCoreOpenThrottled } from '@/lib/web-core/open-limit';
 
 export const dynamic = 'force-dynamic';
 export const runtime = 'nodejs';
@@ -26,5 +27,9 @@ export const POST = cloudRoute(
       headers: { 'Cache-Control': 'no-store' },
     });
   },
-  { surfaceUser: (request: Request) => webCoreSurfaceUser(request) },
+  {
+    // The open cap answers first, so a refused open costs no database work.
+    surfaceUser: async (request: Request) =>
+      webCoreOpenThrottled(request) ?? webCoreSurfaceUser(request),
+  },
 );

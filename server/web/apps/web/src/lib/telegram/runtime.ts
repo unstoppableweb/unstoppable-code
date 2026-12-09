@@ -16,10 +16,6 @@ import 'server-only';
 import { randomUUID } from 'node:crypto';
 import { WEB_BRANDS } from '@canopy/brand/web';
 import { resolveBrandById } from '@/lib/brand';
-import {
-  isTelegramIngressEnabled,
-  isTelegramRequestsEnabledFor,
-} from '@/lib/feature-flags/telegram-requests';
 import { loggerFor } from '@/lib/logger';
 import { loadHostedAdmissionUser } from '@/lib/mcp-server/remotes/direct/admission-user';
 import type { HostedSessionPool } from '@/lib/mcp-server/remotes/direct/session-pool';
@@ -38,6 +34,7 @@ import type { ChannelAdapter } from '@/lib/messaging-channels/core/contract';
 import type { ChannelIngressDeps } from '@/lib/messaging-channels/core/ingress';
 import {
   resolveLinkTarget,
+  signedInChannelGate,
   type ChannelLinkTarget,
 } from '@/lib/messaging-channels/core/link-evaluation';
 import {
@@ -134,12 +131,12 @@ export function telegramAdapterFor(
   });
 }
 
-/** Whether the webhook records messages for this bot right now. */
-async function isIngressEnabledFor(
+/** Whether the webhook records messages for this realm: this bot's only. */
+function isIngressEnabledFor(
   config: TelegramConfig,
   realm: string,
 ): Promise<boolean> {
-  return realm === config.botId && isTelegramIngressEnabled(config.botId);
+  return Promise.resolve(realm === config.botId);
 }
 
 /** What the webhook records through: the channel tables and the job topic. */
@@ -193,7 +190,7 @@ export async function resolveTelegramSender(
   });
   return resolveLinkTarget(link, {
     firstPartyClientId: MESSAGING_FIRST_PARTY_CLIENTS.telegram.clientId,
-    deps: { isGateOnFor: isTelegramRequestsEnabledFor, readPresence },
+    deps: { isGateOnFor: signedInChannelGate, readPresence },
   });
 }
 

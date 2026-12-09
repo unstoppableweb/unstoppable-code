@@ -497,8 +497,11 @@ class DispatchRun<K, N, C, T extends ChannelTarget> {
     return outcome;
   }
 
-  /** The greeting, exactly once: tagged with a key a retry reads back. */
-  async postGreeting(): Promise<WorkEnd> {
+  /**
+   * The greeting, exactly once: tagged with a key a retry reads back. Only
+   * a linked sender is greeted, so it speaks for their agent (CAN-9800).
+   */
+  async postGreeting(ownerUserId: number): Promise<WorkEnd> {
     const credential = await this.credential();
     if (credential === null) return complete('refused:not_installed');
     const key = this.binding.greetingKey(this.key);
@@ -536,6 +539,7 @@ class DispatchRun<K, N, C, T extends ChannelTarget> {
         this.row.target,
         this.binding.copy.greeting(this.row, this.surface),
         key,
+        { userId: ownerUserId, agent: { kind: 'orchestrator' } },
       ),
     );
     const outcome = this.classifyFailure(result);
@@ -987,7 +991,7 @@ async function runClaimed<K, N, C, T extends ChannelTarget>(
     // but keeps the count; such a row is stale long before then, so only a
     // started send reaches here, and the computer dedupes that resend by its
     // message ID.
-    if (row.fileCount === 0) return run.postGreeting();
+    if (row.fileCount === 0) return run.postGreeting(resolved.userId);
   }
   const text = binding.copy.compose(prepared, {
     kind: run.kind,

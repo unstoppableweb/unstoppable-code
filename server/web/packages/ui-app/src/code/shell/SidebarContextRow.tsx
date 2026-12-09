@@ -57,7 +57,8 @@ export interface SidebarContextOrgScopedActions {
   /**
    * Whether account identity is authenticated and non-guest. Defaults to true
    * for hosts mounted only for authenticated users; false hides every action
-   * even if an independently loaded membership snapshot has not cleared yet.
+   * even if an independently loaded membership snapshot has not cleared yet,
+   * except Create an organization when the host passes `onSignIn`.
    */
   readonly authenticated?: boolean;
   /**
@@ -72,6 +73,11 @@ export interface SidebarContextOrgScopedActions {
   readonly digestsVisible?: boolean;
   /** Opens a hosted page path; the menu has already closed. */
   readonly onOpenPath: (path: string) => void;
+  /**
+   * Signed out or a guest: Create an organization stays in the menu, says to
+   * sign in first, and opens sign-in (CAN-9597). Omitted ⇒ no row.
+   */
+  readonly onSignIn?: () => void;
   /** Opens the Create a team flow from Personal; omitted ⇒ no row. */
   readonly onCreateTeam?: () => void;
   /** Opens the invite dialog for an organization; omitted ⇒ no row. */
@@ -1144,6 +1150,17 @@ export function SidebarContextMenuItems({
             onClick={(): void => {
               onClose();
               orgScoped.onOpenPath(createOrganizationPath);
+            }}
+          />
+        </ActionMenuRowStyle>
+      ) : orgScoped.authenticated === false &&
+        orgScoped.onSignIn !== undefined ? (
+        <ActionMenuRowStyle>
+          <SidebarCreateOrganizationMenuItem
+            hint="Log in to create one"
+            onClick={(): void => {
+              onClose();
+              orgScoped.onSignIn?.();
             }}
           />
         </ActionMenuRowStyle>

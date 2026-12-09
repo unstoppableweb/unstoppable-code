@@ -5,7 +5,6 @@ import {
 } from '@canopy/protocol/remote-control/shell';
 import { prisma } from '@/lib/prisma';
 import { curatedPluginCatalogWhere } from '@/lib/curated-plugins/catalog-visibility';
-import { isCuratedPluginCatalogEnabled } from '@/lib/feature-flags/curated-plugins';
 import {
   CLOUD_CURATED_PLUGIN_MARKETPLACE_ID,
   curatedPluginMcpServerRefs,
@@ -35,7 +34,7 @@ export async function resolveSelectionMcpServers(
         .map((ref) => ref.pluginName),
     ),
   ];
-  if (pluginKeys.length === 0 || !(await isCuratedPluginCatalogEnabled()))
+  if (pluginKeys.length === 0)
     return resolveSelectedMcpServers(selections, null);
   const rows = await prisma.curatedPlugin.findMany({
     where: {

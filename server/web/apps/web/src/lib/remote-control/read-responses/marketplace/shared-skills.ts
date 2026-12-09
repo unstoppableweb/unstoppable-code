@@ -7,7 +7,7 @@ import { sharedMarketplaceAccountRoute } from '@/lib/remote-control/shared-marke
  * reader.
  */
 export function respondSharedSkills(request: Request): Promise<Response> {
-  return sharedMarketplaceAccountRoute(request, 'skill', (user) =>
+  return sharedMarketplaceAccountRoute(request, (user) =>
     listSharedSkills(user, new URL(request.url).searchParams),
   );
 }

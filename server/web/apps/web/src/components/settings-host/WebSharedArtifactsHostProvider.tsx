@@ -24,8 +24,8 @@ function ignoreLink(): void {
  * artifacts" row and Public artifacts list, and `/chat` mounts it so the
  * Share control on a chat visual and in the file viewer renders disabled in
  * cloud chats and Remote Control: creation is desktop-only in the MVP. Each
- * route mounts it only while `canopy-shared-artifacts` is on for the
- * signed-in viewer; without it the shared controls stay hidden. Opening a
+ * route mounts it only for a signed-in viewer; without it the shared
+ * controls stay hidden. Opening a
  * row opens the web viewer.
  */
 export function WebSharedArtifactsHostProvider({

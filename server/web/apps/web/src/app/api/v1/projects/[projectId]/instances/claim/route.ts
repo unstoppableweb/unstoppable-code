@@ -7,8 +7,6 @@ import {
   readJsonBody,
   requireOrgProjectsApiUser,
 } from '@/lib/tracked-workspaces/bearer-support';
-import { isCanopyOrgProjectsEnabledForApiUser } from '@/lib/feature-flags/org-projects';
-import { isMemorySyncEnabledForApiUser } from '@/lib/feature-flags/memory-sync';
 import { claimInstance } from '@/lib/tracked-workspaces/tracked-workspace-instances';
 
 interface RouteContext {
@@ -18,15 +16,8 @@ interface RouteContext {
 export const POST = v1Route(
   'projects/[projectId]/instances/claim',
   async (request: Request, context: RouteContext): Promise<Response> => {
-    const auth = await requireOrgProjectsApiUser(request, { growth: false });
+    const auth = await requireOrgProjectsApiUser(request);
     if (!auth.ok) return auth.response;
-    // Outside the organization projects rollout, a desktop bound through
-    // cloud project identity (CAN-5189) may still claim its Personal projects.
-    const personalOnly = !(await isCanopyOrgProjectsEnabledForApiUser(
-      auth.user,
-    ));
-    if (personalOnly && !(await isMemorySyncEnabledForApiUser(auth.user)))
-      return jsonError(404, 'Not found');
     const rateLimit = consumeOrgProjectBearerRateLimit(auth.user.id, 'claim');
     if (rateLimit.limited) {
       return Response.json(
@@ -46,9 +37,7 @@ export const POST = v1Route(
     const { projectId } = await context.params;
     try {
       return Response.json(
-        await claimInstance(auth.user, projectId, parsed.value, {
-          personalOnly,
-        }),
+        await claimInstance(auth.user, projectId, parsed.value),
       );
     } catch (error) {
       return bearerErrorResponse(error);

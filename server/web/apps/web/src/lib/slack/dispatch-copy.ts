@@ -175,17 +175,14 @@ export const SLACK_GREETINGS: readonly string[] = [
 ];
 
 /**
- * The greeting for one event: addressed to the sender in a thread, plain in a
- * DM. The pick is a hash of the event ID, so a retry posts the same line.
+ * The greeting for one event, with no mention: it answers the sender's own
+ * message, under the attribution line (CAN-9800). The pick is a hash of the
+ * event ID, so a retry posts the same line.
  */
-export function greetingText(
-  eventId: string,
-  senderUserId: string,
-  surface: SlackCopySurface,
-): string {
+export function greetingText(eventId: string): string {
   const digest = createHash('sha256').update(eventId, 'utf8').digest();
-  const line =
+  return (
     SLACK_GREETINGS[digest.readUInt32BE(0) % SLACK_GREETINGS.length] ??
-    SLACK_GREETINGS[0];
-  return surface === 'dm' ? line : `<@${senderUserId}> ${line}`;
+    SLACK_GREETINGS[0]
+  );
 }

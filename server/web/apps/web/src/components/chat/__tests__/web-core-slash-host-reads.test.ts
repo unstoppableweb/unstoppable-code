@@ -1,5 +1,5 @@
 // The composer's slash rows and the Host tab's sandbox routes over the web
-// core (CAN-6093): with canopy-web-core-client on, the real browser connection
+// core (CAN-6093): the real browser connection
 // reads `core.catalog.invocables.list` and `core.workspace.sandboxRoutes.get`
 // from the real web core operations, and the page gets what the REST routes'
 // bodies give it, with no route called. Without a connection the routes stay.

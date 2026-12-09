@@ -12,6 +12,7 @@ const HANDOFF_ENTITY_TYPE_BY_DEEP_LINK_ENTITY = {
   pipeline: 'PIPELINE',
   plugin: 'PLUGIN',
   agent: 'AGENT',
+  bot: 'BOT',
   automation: 'AUTOMATION',
   workspace: 'WORKSPACE_TEMPLATE',
   collection: 'COLLECTION',

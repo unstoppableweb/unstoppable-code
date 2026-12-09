@@ -13,7 +13,7 @@ export default async function ArchivedPage({
   const session = await auth.api.getSession({ headers: requestHeaders });
   if (!session) redirect('/login');
   if (session.user.isAnonymous === true) notFound();
-  if (!(await isCloudAgentsEnabledForBrowserUser(session.user))) notFound();
+  if (!(await isCloudAgentsEnabledForBrowserUser())) notFound();
   const params = await searchParams;
   const query = new URLSearchParams({ view: 'archived' });
   if (typeof params?.workspace === 'string')

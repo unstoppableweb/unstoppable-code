@@ -15,8 +15,9 @@
 // child stays attached while the computer is selected; the composite reads
 // liveness from its `connection.status` port and withholds the computer's
 // rows whenever the session is not open. The shell state is read from the
-// computer on every (re)connect and on each stale push, and cleared on any
-// disconnect: an offline computer keeps its name, never its old content.
+// computer on every (re)connect and again once its stale pushes go quiet, and
+// cleared on any disconnect: an offline computer keeps its name, never its
+// old content.
 // Nothing is replayed after a drop, and nothing falls back to Portal.
 // ---------------------------------------------------------------------------
 
@@ -34,6 +35,11 @@ import {
   type RemoteControlSessionShellState,
 } from '@/components/remote-control/remote-control-types';
 import { dispatchReceiptlessRemoteCommand } from '@/lib/canopy-client/remote-shell-commands';
+import {
+  COMPUTER_CHANGE_MAX_WAIT_MS,
+  COMPUTER_CHANGE_QUIET_MS,
+  createQuietRefresh,
+} from '@/lib/remote-control-direct/computer-refresh';
 import {
   recordDirectSettlement,
   withDirectSettlements,
@@ -183,6 +189,11 @@ export function useDirectRemoteSession({
   // on by id. Only the current child's open epoch is ever projected.
   const [settled, setSettled] =
     useState<DirectSettlements<CanopyClient> | null>(null);
+  // The open epoch whose last overview read failed, until a read lands.
+  const [overviewFailed, setOverviewFailed] = useState<{
+    readonly child: CanopyClient;
+    readonly epoch: number;
+  } | null>(null);
   const liveRef = useRef<{
     readonly child: CanopyClient;
     readonly epoch: number;
@@ -219,9 +230,12 @@ export function useDirectRemoteSession({
     [isLive],
   );
   const refreshRef = useRef<(commandId?: string) => void>(() => undefined);
+  // Asks for a read once the computer's change notices go quiet.
+  const refreshSoonRef = useRef<() => void>(() => undefined);
   useEffect(() => {
     if (child === null || !open) {
       refreshRef.current = () => undefined;
+      refreshSoonRef.current = () => undefined;
       return undefined;
     }
     let cancelled = false;
@@ -247,19 +261,22 @@ export function useDirectRemoteSession({
       void child
         .query('session.snapshot', {})
         .then((snapshot) => {
-          if (!cancelled)
+          if (!cancelled) {
             setShell({
               child,
               epoch: openEpoch,
               rowsRead: true,
               state: shellStateFromSessionViewModel(snapshot),
             });
+            setOverviewFailed(null);
+          }
           settleBatch({ ok: true });
         })
         // The overview fails closed while the computer's background service
         // is down; its notices still read, and replace only the notices.
         // Only the requests this read took fail.
         .catch((error: unknown) => {
+          if (!cancelled) setOverviewFailed({ child, epoch: openEpoch });
           settleBatch({
             ok: false,
             error: errorMessage(error, OVERVIEW_READ_FAILED),
@@ -298,9 +315,20 @@ export function useDirectRemoteSession({
           }
         });
     };
-    refreshRef.current = refresh;
+    // Each read is a full sidebar read on the computer: a burst of stale
+    // pushes (a streaming chat, a running workflow) is read once it settles.
+    const quiet = createQuietRefresh(() => refresh(), {
+      quietMs: COMPUTER_CHANGE_QUIET_MS,
+      maxWaitMs: COMPUTER_CHANGE_MAX_WAIT_MS,
+    });
+    // A read made at once also answers any quiet refresh still pending.
+    refreshRef.current = (commandId?: string): void => {
+      quiet.cancel();
+      refresh(commandId);
+    };
+    refreshSoonRef.current = quiet.request;
     refresh();
-    const stop = child.subscribe('session.snapshot-stale', () => refresh());
+    const stop = child.subscribe('session.snapshot-stale', quiet.request);
     // Requests still waiting when the session closes are dropped, not
     // failed: the shell state goes with the session, so no waiter could read
     // the failure. The waiters end on the close instead: the standalone chat
@@ -309,6 +337,8 @@ export function useDirectRemoteSession({
     // `DIRECT_SESSION_CLOSED`.
     return (): void => {
       cancelled = true;
+      quiet.cancel();
+      refreshSoonRef.current = () => undefined;
       stop();
     };
   }, [child, open, openEpoch, settle]);
@@ -323,6 +353,14 @@ export function useDirectRemoteSession({
       : null;
   const baseShell = currentShell?.state ?? null;
   const rowsRead = currentShell?.rowsRead === true;
+  // Failed with nothing on screen: a notices-only leg explains itself. A
+  // refresh that fails after rows were read keeps those rows (the shell is
+  // not cleared), so it is not reported here.
+  const rowsFailed =
+    open &&
+    currentShell === null &&
+    overviewFailed?.child === child &&
+    overviewFailed.epoch === openEpoch;
   const chats = useDirectChatProjection({
     child,
     open,
@@ -384,10 +422,11 @@ export function useDirectRemoteSession({
       // computer answers them with a snapshot read.
       if (request.type === 'portal.state.request' && open) {
         // The Orchestrator panel's requests settle once its rows are read.
-        const scope =
+        const payload =
           typeof request.payload === 'object' && request.payload !== null
-            ? Reflect.get(request.payload, 'scope')
-            : undefined;
+            ? request.payload
+            : null;
+        const scope = payload ? Reflect.get(payload, 'scope') : undefined;
         const advisorCommandId =
           scope === 'app_advisor' ? orchestrator.request(request.target) : null;
         // The shell rows are read again; a worktree's chats, its panel rows
@@ -397,8 +436,16 @@ export function useDirectRemoteSession({
           chats.request(scope, request.target);
           activity.request(scope, request.target);
           // An overview request settles once a read that started after it
-          // lands (CAN-7438); other scopes keep their own readers.
-          refreshRef.current(scope === 'overview' ? commandId : undefined);
+          // lands (CAN-7438), and a `refresh` request follows something the
+          // person just did (a chat or task created), so both read at once.
+          // Other requests (opening a view, the shell's per-worktree
+          // hydration) keep their own readers, and the shell rows follow
+          // once requests go quiet: opening a worktree must not cost the
+          // computer a full sidebar read each time.
+          if (scope === 'overview') refreshRef.current(commandId);
+          else if (payload && Reflect.get(payload, 'refresh') === true)
+            refreshRef.current();
+          else refreshSoonRef.current();
         }
         return Promise.resolve({
           commandId,
@@ -462,7 +509,13 @@ export function useDirectRemoteSession({
         : NO_TRANSCRIPT_READS,
     [open, delegateReads, delegateBlocks, openEpoch],
   );
-  const onPaired = useCallback((): void => refreshRef.current(), []);
+  // Reads the computer's rows again: after pairing, or on Try again. A read
+  // that starts clears the last failure, so the rail says it is connecting
+  // again instead of repeating the failure while the read runs.
+  const readRowsAgain = useCallback((): void => {
+    setOverviewFailed(null);
+    refreshRef.current();
+  }, []);
 
   return useMemo(
     (): RemoteControlSession => ({
@@ -482,11 +535,13 @@ export function useDirectRemoteSession({
       providerUsage: providerUsageControls,
       hydrated: shellState !== null,
       rowsRead,
+      rowsFailed,
+      retryRows: readRowsAgain,
       transcriptReads,
       client: child,
       pairable: child === null && pairable,
       available: true,
-      onPaired,
+      onPaired: readRowsAgain,
       sendCommand,
       registerChatStore: noop,
       unregisterChatStore: noop,
@@ -499,10 +554,11 @@ export function useDirectRemoteSession({
       deviceId,
       shellState,
       rowsRead,
+      rowsFailed,
       transcriptReads,
       providerUsageControls,
       pairable,
-      onPaired,
+      readRowsAgain,
       sendCommand,
       noop,
     ],

@@ -68,7 +68,7 @@ export const integrationsRoute = makeApiRoute(
 
 const instrumentedCloudRoute = makeApiRoute('api/cloud', 'cloud');
 
-/** What the cloud family gate targets its rollout flag with. */
+/** The caller the cloud family gate authenticates. */
 export type CloudSurfaceUser = Pick<
   CurrentAccountUser,
   | 'externalId'
@@ -88,7 +88,7 @@ export interface CloudRouteOptions<
    * Resolves the gate's caller from this route's own credential instead of
    * the browser session cookie: the web core connection routes, which a
    * desktop also reaches with its key (CAN-5989). Returns the refusal to send
-   * when there is no valid caller. The rollout checks are the same.
+   * when there is no valid caller. The surface checks are the same.
    */
   readonly surfaceUser?: (
     request: Req,
@@ -109,32 +109,25 @@ export async function cloudSurfaceRefusal(
   // the default policy answers a guest exactly as no session (CAN-6924).
   const auth = await getCurrentSessionUser(request);
   if (!auth.ok) return auth.response;
-  return cloudSurfaceRefusalFor(auth.user);
+  return cloudSurfaceDeploymentRefusal();
 }
 
-/** The cloud family gate's rollout checks, for a caller already resolved. */
-export async function cloudSurfaceRefusalFor(
-  user: CloudSurfaceUser,
-): Promise<Response | null> {
+/**
+ * The cloud family gate's deployment checks, once the caller is resolved:
+ * the surface is the same for every signed-in person.
+ */
+export async function cloudSurfaceDeploymentRefusal(): Promise<Response | null> {
   const { jsonError } = await import('@/lib/session-user');
   const { resolveCloudSurface } = await import('@/lib/feature-flags/cloud');
 
   // The chart-level kill switch (agenticCore.enabled → AGENTIC_CORE_ENABLED)
-  // and the flag both 404, as before: Helm cannot un-mount the secret or drop
-  // the AGENTIC_CORE_* extraEnv per feature, so the resolver's deployment
-  // check is what makes the toggle close the surface. A runtime without the
-  // Agentic Core connection settings (a self-host install, CAN-7958) answers
-  // 501 `capability_unavailable` instead of 500ing on every call. That is the
-  // steady state there, so it is not logged per request.
-  const state = await resolveCloudSurface({
-    externalId: user.externalId,
-    email: user.email,
-    name: user.name,
-    role: user.role,
-    organizationExternalIds: user.organizationExternalIds,
-    personalOrganizationExternalId: user.personalOrganizationExternalId,
-    organizationTeamExternalIds: user.organizationTeamExternalIds,
-  });
+  // 404s: Helm cannot un-mount the secret or drop the AGENTIC_CORE_* extraEnv
+  // per feature, so the resolver's deployment check is what makes the toggle
+  // close the surface. A runtime without the Agentic Core connection settings
+  // (a self-host install, CAN-7958) answers 501 `capability_unavailable`
+  // instead of 500ing on every call. That is the steady state there, so it is
+  // not logged per request.
+  const state = await resolveCloudSurface();
   if (state === 'available') return null;
   if (state === 'unconfigured') {
     return jsonError(501, 'capability_unavailable');
@@ -145,16 +138,16 @@ export async function cloudSurfaceRefusalFor(
 /**
  * `api/cloud/**` — session-authed Cloud chat routes (agentic-core).
  *
- * The only family wrapper that gates as well as instruments: cloud is
- * dark-launched behind `canopy-cloud-agents`, so EVERY `/api/cloud/*` request
- * re-checks the flag here and 404s while it is off. Keeping the check in the
- * wrapper (rather than per route) means a new cloud route cannot ship un-gated.
+ * The only family wrapper that gates as well as instruments: EVERY
+ * `/api/cloud/*` request re-checks the cloud surface here (the deployment kill
+ * switch and the Agentic Core settings) and is refused while it is closed.
+ * Keeping the check in the wrapper (rather than per route) means a new cloud
+ * route cannot ship un-gated.
  *
- * The session is resolved here purely to build the LaunchDarkly targeting
- * context; an auth failure short-circuits with the route's own response, which
- * is exactly what the handler would have returned, so flag-on behavior is
- * unchanged. Each handler re-resolves the session for its own user — one extra
- * session read per cloud request, the cost of leaving handler signatures alone.
+ * An auth failure short-circuits with the route's own response, which is
+ * exactly what the handler would have returned. Each handler re-resolves the
+ * session for its own user — one extra session read per cloud request, the
+ * cost of leaving handler signatures alone.
  *
  * Guests (anonymous sessions, browser or mobile) get no cloud surface
  * (CAN-6924): a guest is answered exactly as no session is, so they are sent
@@ -175,7 +168,7 @@ export async function cloudSurfaceRefusalFor(
  *
  * The gate's dependencies are imported lazily (the pattern `session-user.ts`
  * already uses for `@/lib/auth`): every one of this module's ~200 consumers
- * would otherwise eagerly load Prisma, Better Auth, and the LaunchDarkly SDK
+ * would otherwise eagerly load Prisma and Better Auth
  * just to declare a wrapper it never calls.
  */
 export const cloudRoute = <
@@ -193,7 +186,7 @@ export const cloudRoute = <
     else {
       const user = await options.surfaceUser(request, ...args);
       refusal =
-        user instanceof Response ? user : await cloudSurfaceRefusalFor(user);
+        user instanceof Response ? user : await cloudSurfaceDeploymentRefusal();
     }
     if (refusal !== null) return refusal;
 

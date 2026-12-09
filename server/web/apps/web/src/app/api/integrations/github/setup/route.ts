@@ -141,7 +141,6 @@ export const GET = integrationsRoute(
       // CAN-3412: seed organization projects after the response; this can
       // never fail the connection or change the redirect.
       scheduleOrganizationProjectSeedingAfterGitHubConnect(
-        authResult.user,
         result.organizationId,
       );
       // `tab=integrations` is required, not cosmetic: the settings page splits

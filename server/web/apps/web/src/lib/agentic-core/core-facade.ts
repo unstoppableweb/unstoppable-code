@@ -3533,8 +3533,8 @@ export function createCoreFacade(config?: AgenticCoreConfig): CoreFacade {
       // `needsApproval` hooks on bash/write, so approval-gated mutations run
       // unconfirmed. Adjudicated for agentic-core#219 — the Coding Agent ships
       // the same toolset and the sandbox is the containment boundary — and
-      // tracked as REG-2789. The surface stays behind `canopy-cloud-agents`
-      // until that lands, when the client-side approval route joins it.
+      // tracked as REG-2789; the client-side approval route joins it when
+      // that lands.
       const body: Record<string, unknown> = {
         agentDefinitionId: input.agentDefinitionId,
         contextAccountBillingProfileId: input.contextAccountBillingProfileId,

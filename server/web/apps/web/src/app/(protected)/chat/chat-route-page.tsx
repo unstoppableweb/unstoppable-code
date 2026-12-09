@@ -10,8 +10,6 @@ import {
 } from '@/lib/first-screen/first-screen-read.server';
 import { getCloudDebugClientInfo } from '@/lib/cloud/cloud-debug-client-info';
 import { isRemoteControlAvailable } from '@/lib/feature-flags/remote-control-availability';
-import { isAgentSecretRequestsEnabledFor } from '@/lib/feature-flags/agent-secret-requests';
-import { isSharedArtifactsEnabledFor } from '@/lib/feature-flags/shared-artifacts';
 import { WebSharedArtifactsHostProvider } from '@/components/settings-host/WebSharedArtifactsHostProvider';
 import { isRealtimeStreamEnabled } from '@/lib/realtime/route-support';
 import { isCloudWorktreeCreationReady } from '@/lib/cloud/cloud-worktree-creation-policy';
@@ -198,7 +196,7 @@ export async function renderSignedInChatPage({
   // evaluates LaunchDarkly: the CanopyClient (CAN-742) picks the SSE vs.
   // long-poll transport, and the sidebar only exposes the flag-gated
   // worktree-archive action when enabled (workspace removal is NOT gated by
-  // that flag). `canopy-cloud-agents`, resolved by the route, decides whether the
+  // that flag). The cloud surface, resolved by the route, decides whether the
   // Cloud section and its `/api/cloud` bootstrap exist at all.
   // Cloud Git (REG-3021) is on only where the answer can matter: a user on
   // the cloud surface of a deployment with encrypted token storage. Everyone
@@ -221,11 +219,13 @@ export async function renderSignedInChatPage({
     accountUser === null || !cloudAgentsEnabled || !(await firstScreenWanted())
       ? null
       : loadChatFirstScreen(routeChatId ?? null);
+  // Agent secret requests (agent-secret-requests U5): signed-in users only.
+  const agentSecretRequestsEnabled =
+    accountUser !== null && !accountUser.isAnonymous;
   const [
     billing,
     chatDetail,
     remoteControlRoutes,
-    agentSecretRequestsEnabled,
     connectProviders,
     providerKeysEnabled,
     sharedArtifactsEnabled,
@@ -244,10 +244,6 @@ export async function renderSignedInChatPage({
     accountUser === null
       ? Promise.resolve({ direct: false })
       : Promise.resolve({ direct: isRemoteControlAvailable() }),
-    // Agent secret requests (agent-secret-requests U5): signed-in users only.
-    accountUser === null
-      ? Promise.resolve(false)
-      : isAgentSecretRequestsEnabledFor(accountUser),
     // The first-visit card, only on New Task: a chat route already has one.
     accountUser === null || routeChatId !== undefined
       ? Promise.resolve(null)
@@ -258,9 +254,7 @@ export async function renderSignedInChatPage({
     // Shared artifacts (CAN-8018): signed-in users only. On, the page mounts
     // a view-only host port, so a chat visual's and the file viewer's Share
     // control render disabled here: creation is desktop-only.
-    accountUser === null
-      ? Promise.resolve(false)
-      : isSharedArtifactsEnabledFor(accountUser),
+    Promise.resolve(accountUser !== null && !accountUser.isAnonymous),
   ]);
   // The browser's web core connection (CAN-6091), no longer behind a rollout
   // flag (CAN-6924): signed-in users only, and only with the realtime push

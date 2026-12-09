@@ -927,9 +927,9 @@ export function UnifiedMarketplace({
   syncControls?: MarketplaceSyncControls;
   /** Guests cannot share to Cloud. */
   guest?: boolean;
-  /** The curated catalog and account connections; null while the flag is off. */
+  /** The curated catalog and account connections; null when not served. */
   cloudMcp?: CloudMcpCatalog | null;
-  /** `canopy-shared-custom-agents`, resolved on the server. */
+  /** Shared custom agents, resolved on the server for the principal. */
   sharedAgentsEnabled?: boolean;
   /** Page state that no longer blocks the list, shown above it. */
   notice?: ReactNode;
@@ -2863,9 +2863,9 @@ export interface RemoteControlPluginsPageProps {
   /** No account: no session at all, or an anonymous browser session. */
   guest?: boolean;
   remoteControlEntitled?: boolean;
-  /** `canopy-shared-mcp-account-connections`, resolved on the server. */
+  /** Account MCP connections, resolved on the server for the principal. */
   accountMcpEnabled?: boolean;
-  /** `canopy-shared-custom-agents`, resolved on the server. */
+  /** Shared custom agents, resolved on the server for the principal. */
   sharedAgentsEnabled?: boolean;
   /** Account principal plus the cloud marketplace flag, resolved on the server. */
   marketplaceSourcesEnabled?: boolean;

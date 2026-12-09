@@ -12,6 +12,7 @@ import { loggerFor } from '@/lib/logger';
 import { loadHostedAdmissionUser } from '@/lib/mcp-server/remotes/direct/admission-user';
 import type { HostedSessionPool } from '@/lib/mcp-server/remotes/direct/session-pool';
 import { openSlackOrchestratorSession } from '@/lib/mcp-server/remotes/direct/slack-orchestrator';
+import { slackAttributionResolver } from './attribution-composition';
 import { getSlackBotToken } from './bot-token';
 import type { SlackCopyContext } from './dispatch-copy';
 import { CHANNEL_SLACK_REPLY_STORE } from './channel-tables/reply-store';
@@ -104,6 +105,7 @@ export function createSlackReplyConsumer(
         removeReaction(token, target, slackOptions),
     },
     copy,
+    attribution: slackAttributionResolver(),
     dispatchActionToolNames,
     trackingEnabled: options.trackingEnabled,
     logger: loggerFor('slack/reply'),

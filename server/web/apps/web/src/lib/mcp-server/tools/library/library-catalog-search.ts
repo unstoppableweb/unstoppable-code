@@ -3,7 +3,6 @@ import { getBrandForCurrentRequest } from '@/lib/brand';
 import { listCuratedAutomations } from '@/lib/curated-automations/catalog-service';
 import { listActiveCuratedPlugins } from '@/lib/curated-plugins/catalog-service';
 import { listCuratedPipelines } from '@/lib/curated-pipelines/catalog-service';
-import { isCuratedPluginCatalogEnabled } from '@/lib/feature-flags/curated-plugins';
 import { listMarketplaceSkills } from '@/lib/plugin-marketplaces/marketplace-skills';
 import { listSystemMarketplaceCatalog } from '@/lib/plugin-marketplaces/marketplace-catalog';
 import { defineTool } from '../../define-tool';
@@ -246,26 +245,23 @@ export const libraryCatalogSearch = defineTool({
       }
 
       if (selectedLanes.has('curated_plugin')) {
-        const pluginsEnabled = await isCuratedPluginCatalogEnabled();
-        if (pluginsEnabled) {
-          const plugins = await listActiveCuratedPlugins(brand.id);
-          laneResults.push(
-            plugins
-              .map((plugin) => ({
-                lane: 'curated_plugin' as const,
-                id: plugin.key,
-                name: plugin.name,
-                description: plugin.shortDescription,
-                categories: plugin.categories,
-                version: plugin.version ?? null,
-                authorName: plugin.authorName ?? null,
-                sourceName: null,
-              }))
-              .filter((plugin) => matchesQuery(plugin, input.query))
-              .map(projectEntry)
-              .filter((entry): entry is SearchResult => entry !== null),
-          );
-        }
+        const plugins = await listActiveCuratedPlugins(brand.id);
+        laneResults.push(
+          plugins
+            .map((plugin) => ({
+              lane: 'curated_plugin' as const,
+              id: plugin.key,
+              name: plugin.name,
+              description: plugin.shortDescription,
+              categories: plugin.categories,
+              version: plugin.version ?? null,
+              authorName: plugin.authorName ?? null,
+              sourceName: null,
+            }))
+            .filter((plugin) => matchesQuery(plugin, input.query))
+            .map(projectEntry)
+            .filter((entry): entry is SearchResult => entry !== null),
+        );
       }
 
       if (selectedLanes.has('curated_automation')) {

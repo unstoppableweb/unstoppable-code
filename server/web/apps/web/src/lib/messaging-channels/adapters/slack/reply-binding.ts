@@ -21,7 +21,7 @@ import {
   deadlineStatusText,
   handoffNoteText,
   notFoundStatusText,
-  replyPrefix,
+  attentionPrefix,
   trackingApprovalLine,
   trackingExpiredLine,
   trackingExpiredPostText,
@@ -42,7 +42,7 @@ import {
 } from '@/lib/slack/reply-format';
 import type { SlackReplyJob } from '@/lib/slack/reply-publisher';
 import type { SlackReplyRow } from '@/lib/slack/reply-store';
-import { slackReplyEgress } from './egress';
+import { slackAttributionOwner, slackReplyEgress } from './egress';
 import { cardBase, cardText } from './text';
 
 /** A Slack mapping row as the core reads it. */
@@ -195,8 +195,22 @@ export function slackReplyBinding(
     isGateRefusal: (reason) =>
       reason === 'not_enabled' || reason === 'slack_unavailable',
     openSession: (input) => deps.openSession(input),
-    credential: (row) => deps.botToken(row.native.teamId, row.native.appId),
-    egress: slackReplyEgress(deps.slack),
+    // The owner's line is looked up here, before any post is reserved, so
+    // a post's send never waits on Slack for a name (CAN-9800).
+    credential: async (row) => {
+      const token = await deps.botToken(row.native.teamId, row.native.appId);
+      if (token !== null) {
+        await deps.attribution.resolve(
+          slackAttributionOwner(
+            token,
+            { senderId: row.native.senderUserId },
+            { userId: row.userId, agent: { kind: 'orchestrator' } },
+          ),
+        );
+      }
+      return token;
+    },
+    egress: slackReplyEgress(deps.slack, deps.attribution),
     postKey: (key, slot) => `${key.teamId}/${key.appId}/${key.eventId}:${slot}`,
     findHandoff: (reply) =>
       findTaskHandoff(reply, deps.dispatchActionToolNames),
@@ -207,8 +221,11 @@ export function slackReplyBinding(
       render: (markdown, budget) => formatSlackReplyBody(markdown, budget),
       truncationNote: () => truncationNoteText(deps.copy),
       handoffNote: (title) => handoffNoteText(deps.copy, title),
-      prefix: (row) =>
-        replyPrefix(row.native.senderUserId, surfaceOf(row.native)),
+      // The attribution line names whose agent answers, so only a post
+      // that needs the sender to act mentions them.
+      prefix: () => '',
+      attentionPrefix: (row) =>
+        attentionPrefix(row.native.senderUserId, surfaceOf(row.native)),
       approval: (row) =>
         approvalStatusText(
           deps.copy,
@@ -216,15 +233,13 @@ export function slackReplyBinding(
           surfaceOf(row.native),
         ),
       status: (row, kind) => {
-        const surface = surfaceOf(row.native);
-        const sender = row.native.senderUserId;
         switch (kind) {
           case 'deadline':
-            return deadlineStatusText(deps.copy, sender, surface);
+            return deadlineStatusText(deps.copy);
           case 'turn_stopped':
-            return turnStoppedStatusText(deps.copy, sender, surface);
+            return turnStoppedStatusText(deps.copy);
           case 'not_found':
-            return notFoundStatusText(sender, surface);
+            return notFoundStatusText(surfaceOf(row.native));
         }
       },
       statusLine: formatSlackStatusLine,
@@ -247,12 +262,7 @@ export function slackReplyBinding(
         }
       },
       trackingExpiredPost: () => trackingExpiredPostText(deps.copy),
-      trackingTurnStopped: (row) =>
-        trackingTurnStoppedText(
-          deps.copy,
-          row.native.senderUserId,
-          surfaceOf(row.native),
-        ),
+      trackingTurnStopped: () => trackingTurnStoppedText(deps.copy),
     },
     logger: deps.logger,
     now: () => deps.now(),

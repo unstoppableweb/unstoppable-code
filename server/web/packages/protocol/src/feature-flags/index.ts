@@ -65,14 +65,6 @@ interface ClientFeatureFlagDefinition {
 export type FeatureFlagOwnership = 'core' | 'interface' | 'both';
 
 export const CLIENT_FEATURE_FLAGS = {
-  canopyAiGatewaySettingsEnabled: {
-    key: 'canopy-ai-gateway-settings-enabled',
-    launchDarklyDisabledDefaultValue: true,
-    launchDarklyEnabledUnavailableValue: false,
-    localOnlyDefaultValue: true,
-    ownership: 'both',
-    description: 'Personal and organization AI gateway setup.',
-  },
   // On by default (2026-11-29): first run is the split-step dialog. A
   // LaunchDarkly value still decides once it arrives.
   canopyDesktopSplitStepOnboarding: {
@@ -114,149 +106,6 @@ export const CLIENT_FEATURE_FLAGS = {
     ownership: 'core',
     description: 'Availability of the Sidebar experiment.',
   },
-  // Historical UI rollout keys remain reserved for older client snapshots.
-  // Current clients ignore them; see docs/feature-flags.md for retirement policy.
-  canopyDesktopLabsActivityCard: {
-    key: 'canopy-desktop-labs-activity-card',
-    launchDarklyDisabledDefaultValue: 'offered',
-    launchDarklyEnabledUnavailableValue: 'offered',
-    localOnlyDefaultValue: 'offered',
-    ownership: 'core',
-    description: 'Former Chat activity card experiment; graduated 2026-11-30.',
-  },
-  canopyDesktopLabsMinimalLayout: {
-    key: 'canopy-desktop-labs-minimal-layout',
-    launchDarklyDisabledDefaultValue: 'offered',
-    launchDarklyEnabledUnavailableValue: 'offered',
-    localOnlyDefaultValue: 'offered',
-    ownership: 'interface',
-    description: 'Availability of the Minimal workspace layout experiment.',
-  },
-  canopyDesktopLabsCometSpinners: {
-    key: 'canopy-desktop-labs-comet-spinners',
-    launchDarklyDisabledDefaultValue: 'offered',
-    launchDarklyEnabledUnavailableValue: 'offered',
-    localOnlyDefaultValue: 'offered',
-    ownership: 'interface',
-    description: 'Availability of the Comet spinners experiment.',
-  },
-  canopyDesktopLabsChatTabPreviews: {
-    key: 'canopy-desktop-labs-chat-tab-previews',
-    launchDarklyDisabledDefaultValue: 'offered',
-    launchDarklyEnabledUnavailableValue: 'offered',
-    localOnlyDefaultValue: 'offered',
-    ownership: 'interface',
-    description: 'Availability of the Tab previews experiment.',
-  },
-  canopyDesktopLabsSubagentsView: {
-    key: 'canopy-desktop-labs-subagents-view',
-    launchDarklyDisabledDefaultValue: 'offered',
-    launchDarklyEnabledUnavailableValue: 'offered',
-    localOnlyDefaultValue: 'offered',
-    ownership: 'interface',
-    description: 'Availability of the Subagents view experiment.',
-  },
-  canopyDesktopLabsArchivedChatsCard: {
-    key: 'canopy-desktop-labs-archived-chats-card',
-    launchDarklyDisabledDefaultValue: 'offered',
-    launchDarklyEnabledUnavailableValue: 'offered',
-    localOnlyDefaultValue: 'offered',
-    ownership: 'interface',
-    description: 'Availability of the Archived chats card experiment.',
-  },
-  canopyDesktopLabsCompactQueue: {
-    key: 'canopy-desktop-labs-compact-queue',
-    launchDarklyDisabledDefaultValue: 'offered',
-    launchDarklyEnabledUnavailableValue: 'offered',
-    localOnlyDefaultValue: 'offered',
-    ownership: 'interface',
-    description: 'Availability of the Compact queue experiment.',
-  },
-  canopyDesktopLabsProxyAccountCards: {
-    key: 'canopy-desktop-labs-proxy-account-cards',
-    launchDarklyDisabledDefaultValue: 'offered',
-    launchDarklyEnabledUnavailableValue: 'offered',
-    localOnlyDefaultValue: 'offered',
-    ownership: 'interface',
-    description: 'Availability of the Proxy account cards experiment.',
-  },
-  canopyDesktopLabsPrHoverCards: {
-    key: 'canopy-desktop-labs-pr-hover-cards',
-    launchDarklyDisabledDefaultValue: 'offered',
-    launchDarklyEnabledUnavailableValue: 'offered',
-    localOnlyDefaultValue: 'offered',
-    ownership: 'interface',
-    description: 'Availability of the Pull request cards experiment.',
-  },
-  canopyDesktopLabsSmoothStreaming: {
-    key: 'canopy-desktop-labs-smooth-streaming',
-    launchDarklyDisabledDefaultValue: 'offered',
-    launchDarklyEnabledUnavailableValue: 'offered',
-    localOnlyDefaultValue: 'offered',
-    ownership: 'interface',
-    description: 'Availability of the Smooth streaming experiment.',
-  },
-  // Retired Labs selector; preserve its wire key and availability values.
-  canopyDesktopLabsDaemonFilesReads: {
-    key: 'canopy-desktop-labs-daemon-files-reads',
-    launchDarklyDisabledDefaultValue: 'offered',
-    launchDarklyEnabledUnavailableValue: 'offered',
-    localOnlyDefaultValue: 'offered',
-    ownership: 'interface',
-    description:
-      'Obsolete Files Labs selector. Retained only for wire compatibility.',
-  },
-  // Retired Labs selector; preserve its wire key and availability values.
-  canopyDesktopLabsDaemonTerminals: {
-    key: 'canopy-desktop-labs-daemon-terminals',
-    launchDarklyDisabledDefaultValue: 'offered',
-    launchDarklyEnabledUnavailableValue: 'offered',
-    localOnlyDefaultValue: 'offered',
-    ownership: 'interface',
-    description:
-      'Obsolete terminal Labs selector. Retained only for wire compatibility.',
-  },
-  // Retired Labs selector; preserve its wire key and availability values.
-  canopyDesktopLabsDaemonCodeGraph: {
-    key: 'canopy-desktop-labs-daemon-code-graph',
-    launchDarklyDisabledDefaultValue: 'offered',
-    launchDarklyEnabledUnavailableValue: 'offered',
-    localOnlyDefaultValue: 'offered',
-    ownership: 'interface',
-    description:
-      'Obsolete code graph Labs selector. Retained only for wire compatibility.',
-  },
-  // Retired Labs selector; preserve its wire key and availability values.
-  canopyDesktopLabsDaemonScripts: {
-    key: 'canopy-desktop-labs-daemon-scripts',
-    launchDarklyDisabledDefaultValue: 'offered',
-    launchDarklyEnabledUnavailableValue: 'offered',
-    localOnlyDefaultValue: 'offered',
-    ownership: 'interface',
-    description:
-      'Obsolete daemon scripts Labs selector. Retained only for wire compatibility.',
-  },
-  // Retired Labs selector; preserve its wire key and availability values.
-  canopyDesktopLabsDaemonPipelines: {
-    key: 'canopy-desktop-labs-daemon-pipelines',
-    launchDarklyDisabledDefaultValue: 'offered',
-    launchDarklyEnabledUnavailableValue: 'offered',
-    localOnlyDefaultValue: 'offered',
-    ownership: 'interface',
-    description:
-      'Obsolete daemon workflows Labs selector. Retained only for wire compatibility.',
-  },
-  canopyDesktopLabsOrchestratorPage: {
-    key: 'canopy-desktop-labs-orchestrator-page',
-    // On unless switched off (CAN-8876): the Orchestrator opens as a page in
-    // the main window. `on` keeps a stored explicit off; only an unset choice
-    // takes the default.
-    launchDarklyDisabledDefaultValue: 'on',
-    launchDarklyEnabledUnavailableValue: 'on',
-    localOnlyDefaultValue: 'on',
-    ownership: 'core',
-    description: 'Availability of the Orchestrator page Labs experiment.',
-  },
   canopyDesktopLabsBots: {
     key: 'canopy-desktop-labs-bots',
     // On without LaunchDarkly (CAN-8876), so development builds and tests
@@ -269,26 +118,6 @@ export const CLIENT_FEATURE_FLAGS = {
     localOnlyDefaultValue: 'hidden',
     ownership: 'core',
     description: 'Availability of the Bots Labs experiment.',
-  },
-  // Retired Labs selector; preserve its wire key and availability values.
-  canopyDesktopLabsOverviewPage: {
-    key: 'canopy-desktop-labs-overview-page',
-    launchDarklyDisabledDefaultValue: 'offered',
-    launchDarklyEnabledUnavailableValue: 'offered',
-    localOnlyDefaultValue: 'offered',
-    ownership: 'interface',
-    description:
-      'Obsolete Overview page Labs selector. Retained only for wire compatibility.',
-  },
-  // Retired Labs selector; preserve its wire key and availability values.
-  canopyDesktopLabsKanbanPage: {
-    key: 'canopy-desktop-labs-kanban-page',
-    launchDarklyDisabledDefaultValue: 'offered',
-    launchDarklyEnabledUnavailableValue: 'offered',
-    localOnlyDefaultValue: 'offered',
-    ownership: 'interface',
-    description:
-      'Obsolete Kanban page Labs selector. Retained only for wire compatibility.',
   },
   canopyDesktopLabsStatisticsPage: {
     key: 'canopy-desktop-labs-statistics-page',
@@ -317,13 +146,12 @@ export const CLIENT_FEATURE_FLAGS = {
   },
   canopyDesktopLabsSteerByDefault: {
     key: 'canopy-desktop-labs-steer-by-default',
-    // Off until opted in (CAN-7349). Dormant: nothing reads it yet, so it is
-    // `interface` and stays out of the core snapshot until a backend gates
-    // behavior on it.
+    // Off until opted in (CAN-7349). `both`: desktop main gates steering a
+    // typed Cowork send on it (CAN-8967), and Settings → Labs reads it.
     launchDarklyDisabledDefaultValue: 'offered',
     launchDarklyEnabledUnavailableValue: 'offered',
     localOnlyDefaultValue: 'offered',
-    ownership: 'interface',
+    ownership: 'both',
     description: 'Availability of the Steer by default Labs experiment.',
   },
   canopyPostHogCaptureEnabled: {
@@ -360,16 +188,6 @@ export const CLIENT_FEATURE_FLAGS = {
     description:
       'Allows desktop PostHog click autocapture, rage clicks, dead clicks, and heatmaps while capture is enabled; never enables capture by itself.',
   },
-  canopySharedReleaseNotesEnabled: {
-    key: 'canopy-shared-release-notes-enabled',
-    launchDarklyDisabledDefaultValue: false,
-    launchDarklyEnabledUnavailableValue: false,
-    // Hosted (release notes are read from our cloud): off in a local-only build.
-    localOnlyDefaultValue: false,
-    ownership: 'both',
-    description:
-      'Controls release-note reads, changelog access, and desktop highlights.',
-  },
   canopyLedgerEnabled: {
     key: 'canopy-ledger-enabled',
     launchDarklyDisabledDefaultValue: true,
@@ -378,15 +196,6 @@ export const CLIENT_FEATURE_FLAGS = {
     ownership: 'both',
     description:
       'Gates the Agent Ledger local store and core handlers, agent tools, Feed panel, and Feed page.',
-  },
-  canopySharedClaudeModelFable5: {
-    key: 'canopy-shared-claude-model-fable5',
-    launchDarklyDisabledDefaultValue: false,
-    launchDarklyEnabledUnavailableValue: false,
-    localOnlyDefaultValue: false,
-    ownership: 'interface',
-    description:
-      'Controls whether the shared Claude Fable 5 model is visible and usable.',
   },
   canopyDigestsEnabled: {
     key: 'canopy-digests-enabled',
@@ -406,56 +215,21 @@ export const CLIENT_FEATURE_FLAGS = {
     description:
       'Controls periodic Work Digest generation, delivery, and settings surfaces.',
   },
-  canopySharedCustomAgents: {
-    key: 'canopy-shared-custom-agents',
-    launchDarklyDisabledDefaultValue: true,
-    launchDarklyEnabledUnavailableValue: false,
-    localOnlyDefaultValue: true,
-    ownership: 'both',
-    description:
-      'Controls whether shared custom agent UI surfaces are visible in desktop and web.',
-  },
   canopyCloudSignInRequired: {
     key: 'canopy-cloud-sign-in-required',
     launchDarklyDisabledDefaultValue: false,
     // Flipped false (CAN-934): guest mode lets a new user reach the shell with
     // no account, so the sign-in wall no longer fails closed when LaunchDarkly
-    // is configured but has not returned a live value yet. The flag is retained
-    // as a per-environment release gate (staging targeted true, prod off).
+    // is configured but has not returned a live value yet. The gate shows only
+    // while guest mode is off, which since protocol 32 is never true in a
+    // production build (docs/feature-flags.md), so this flag is a retirement
+    // candidate.
     launchDarklyEnabledUnavailableValue: false,
     // Hosted (cloud account sign-in): off in a local-only build.
     localOnlyDefaultValue: false,
     ownership: 'interface',
     description:
       'Requires a connected Canopy Cloud account before the desktop app shell is usable; shows a blocking sign-in splash when disconnected.',
-  },
-  canopyGuestModeEnabled: {
-    key: 'canopy-guest-mode-enabled',
-    launchDarklyDisabledDefaultValue: true,
-    launchDarklyEnabledUnavailableValue: false,
-    // Hosted (guest sessions are minted by our cloud): off in a local-only build.
-    localOnlyDefaultValue: false,
-    ownership: 'both',
-    description:
-      'Controls whether desktop first-run shows the guest-mode consent screen (guest session, no account required) instead of the blocking Cloud sign-in gate.',
-  },
-  canopyDesktopPrSplit: {
-    key: 'canopy-desktop-pr-split',
-    launchDarklyDisabledDefaultValue: true,
-    launchDarklyEnabledUnavailableValue: false,
-    localOnlyDefaultValue: true,
-    ownership: 'both',
-    description:
-      'Controls whether desktop PR Split entry points are visible and usable.',
-  },
-  canopyDesktopSharedAutomationsWorkflowForm: {
-    key: 'canopy-desktop-shared-automations-workflow-form',
-    launchDarklyDisabledDefaultValue: false,
-    launchDarklyEnabledUnavailableValue: false,
-    localOnlyDefaultValue: false,
-    ownership: 'both',
-    description:
-      "Controls whether desktop shares chat automations that it would otherwise share in chat form (packaged installs, native chat automations, container automations) as workflows (CAN-6455). Off until recipients run a desktop that binds a workflow's project input.",
   },
   canopyDesktopBillingSetupGate: {
     key: 'canopy-desktop-billing-setup-gate',
@@ -498,33 +272,6 @@ export const CLIENT_FEATURE_FLAGS = {
     description:
       'Controls whether desktop sweeps chat scopes nobody opens to storage format 4 in the background. It needs canopy-desktop-chat-format4-promotion on too; turning it off stops the sweep before its next scope and never demotes a promoted scope.',
   },
-  canopyDesktopCursorHarness: {
-    key: 'canopy-desktop-cursor-harness',
-    launchDarklyDisabledDefaultValue: true,
-    launchDarklyEnabledUnavailableValue: false,
-    localOnlyDefaultValue: true,
-    ownership: 'both',
-    description:
-      'Controls desktop Cursor settings, model selection, and interactive runtime access.',
-  },
-  canopyDesktopCursorHarnessReleased: {
-    key: 'canopy-desktop-cursor-harness-released',
-    launchDarklyDisabledDefaultValue: false,
-    launchDarklyEnabledUnavailableValue: false,
-    localOnlyDefaultValue: false,
-    ownership: 'interface',
-    description:
-      'Releases Cursor from Labs: drops the Labs badge on Settings, Providers and adds it to harness discovery when the Cursor harness gate is also enabled.',
-  },
-  canopyDesktopAntigravityHarness: {
-    key: 'canopy-desktop-antigravity-harness',
-    launchDarklyDisabledDefaultValue: true,
-    launchDarklyEnabledUnavailableValue: false,
-    localOnlyDefaultValue: true,
-    ownership: 'both',
-    description:
-      'Controls desktop Antigravity setup, model discovery, and runtime access.',
-  },
   canopyDesktopAntigravityHarnessReleased: {
     key: 'canopy-desktop-antigravity-harness-released',
     launchDarklyDisabledDefaultValue: false,
@@ -532,43 +279,7 @@ export const CLIENT_FEATURE_FLAGS = {
     localOnlyDefaultValue: false,
     ownership: 'interface',
     description:
-      'Releases Antigravity from Labs: drops the Labs badge on Settings, Providers when the Antigravity harness gate is also enabled.',
-  },
-  canopyDesktopCopilotHarness: {
-    key: 'canopy-desktop-copilot-harness',
-    launchDarklyDisabledDefaultValue: false,
-    launchDarklyEnabledUnavailableValue: false,
-    localOnlyDefaultValue: false,
-    ownership: 'both',
-    description:
-      'Controls desktop GitHub Copilot setup, model selection, and runtime access.',
-  },
-  canopyDesktopCopilotHarnessReleased: {
-    key: 'canopy-desktop-copilot-harness-released',
-    launchDarklyDisabledDefaultValue: false,
-    launchDarklyEnabledUnavailableValue: false,
-    localOnlyDefaultValue: false,
-    ownership: 'interface',
-    description:
-      'Releases GitHub Copilot from Labs: drops the Labs badge on Settings, Providers when the Copilot harness gate is also enabled.',
-  },
-  canopyDesktopOpenCodeHarness: {
-    key: 'canopy-desktop-opencode-harness',
-    launchDarklyDisabledDefaultValue: true,
-    launchDarklyEnabledUnavailableValue: false,
-    localOnlyDefaultValue: true,
-    ownership: 'both',
-    description:
-      'Controls desktop OpenCode setup, model selection, and runtime access.',
-  },
-  canopyDesktopOpenCodeHarnessReleased: {
-    key: 'canopy-desktop-opencode-harness-released',
-    launchDarklyDisabledDefaultValue: false,
-    launchDarklyEnabledUnavailableValue: false,
-    localOnlyDefaultValue: false,
-    ownership: 'interface',
-    description:
-      'Releases OpenCode from Labs: drops the Labs badge on Settings, Providers when the OpenCode harness gate is also enabled.',
+      'Releases Antigravity from Labs: drops the Labs badge on Settings, Providers.',
   },
   canopyDesktopClaudeTuiWorkers: {
     key: 'canopy-desktop-claude-tui-workers',
@@ -620,15 +331,6 @@ export const CLIENT_FEATURE_FLAGS = {
     description:
       'Controls whether an admitted Claude Mod draws its toasts, status lines and log lines in desktop Claude chats.',
   },
-  canopyDesktopWorkspaceCodeGraph: {
-    key: 'canopy-desktop-workspace-code-graph',
-    launchDarklyDisabledDefaultValue: true,
-    launchDarklyEnabledUnavailableValue: false,
-    localOnlyDefaultValue: true,
-    ownership: 'both',
-    description:
-      'Controls whether desktop code-graph generation (worktree-create and agent-invoked builds) and the nine code-graph injected tools are advertised, executed, and mentioned in agent prompts. Desktop-only; the SEA CLI is a separate surface and is not gated.',
-  },
   canopyDesktopChatVisuals: {
     key: 'canopy-desktop-chat-visuals',
     // On when LaunchDarkly is not configured, so local development and tests
@@ -668,15 +370,6 @@ export const CLIENT_FEATURE_FLAGS = {
     description:
       'Controls whether MCP-aware suggested prompts render on the desktop New Task and blank chat empty states.',
   },
-  canopyDesktopStartPage: {
-    key: 'canopy-desktop-start-page',
-    launchDarklyDisabledDefaultValue: true,
-    launchDarklyEnabledUnavailableValue: false,
-    localOnlyDefaultValue: true,
-    ownership: 'both',
-    description:
-      'Controls project start-page persistence, publication, and first-open behavior on desktop.',
-  },
   canopyDesktopSharedContainers: {
     key: 'canopy-desktop-shared-containers',
     // On when LaunchDarkly is not configured so local development and the E2E
@@ -703,55 +396,6 @@ export const CLIENT_FEATURE_FLAGS = {
     description:
       'Controls direct shared-container grants and email invitations outside an organization.',
   },
-  canopyCloudAgents: {
-    key: 'canopy-cloud-agents',
-    // Dark-launched in deployed environments: cloud workspaces (agentic-core
-    // backed chats) are hidden — UI section absent and /api/cloud/* returns
-    // 404 — until explicitly enabled in LaunchDarkly, and evaluator errors fail
-    // closed. The LaunchDarkly-disabled default is ON so local development and
-    // the E2E harness can exercise the surface without an LD environment;
-    // `prepare:dev` seeds the staging agentic-core credentials, and a runtime
-    // that never configured Core still degrades cleanly through
-    // `isAgenticCoreConfigured()`. Every deployed environment sets
-    // LAUNCHDARKLY_SDK_KEY, so this branch is unreachable there.
-    launchDarklyDisabledDefaultValue: true,
-    launchDarklyEnabledUnavailableValue: false,
-    // Hosted (cloud agents): off in a local-only build.
-    localOnlyDefaultValue: false,
-    ownership: 'both',
-    description:
-      'Shows cloud (agentic-core) workspaces in the web Chat tab and enables the /api/cloud endpoints.',
-  },
-  canopyActivationJourneyEnabled: {
-    key: 'canopy-activation-journey-enabled',
-    // Both defaults are false: an unconfigured or degraded runtime must never
-    // fire lifecycle marketing. A dev build should not spontaneously notify,
-    // and a LaunchDarkly outage must not be the reason a user gets a nudge.
-    launchDarklyDisabledDefaultValue: false,
-    launchDarklyEnabledUnavailableValue: false,
-    // Hosted (lifecycle campaigns are hosted): off in a local-only build.
-    localOnlyDefaultValue: false,
-    ownership: 'both',
-    description:
-      'Controls whether the post-install activation notification journey schedules and delivers campaigns on desktop.',
-  },
-  canopyOrgProjectsEnabled: {
-    key: 'canopy-shared-org-projects-enabled',
-    // An unconfigured runtime (local development, no LaunchDarkly) shows
-    // organization projects (decision 2026-09-28). A LaunchDarkly outage still
-    // hides them rather than expose surfaces to users who are not targeted, and
-    // server helpers fail closed on evaluation errors with the unavailable
-    // value. Enforced at the server operation boundary (`org-projects-v1` is
-    // minted only when this evaluates true for the API user), not only in
-    // visible UI.
-    launchDarklyDisabledDefaultValue: true,
-    launchDarklyEnabledUnavailableValue: false,
-    // Hosted (organization projects are hosted): off in a local-only build.
-    localOnlyDefaultValue: false,
-    ownership: 'both',
-    description:
-      'Gates organization projects: the Personal/organization context switcher, org project catalog and setup, and the organization admin Projects surface across desktop and web.',
-  },
   canopySharedAutoModelRouting: {
     key: 'canopy-shared-auto-model-routing',
     launchDarklyDisabledDefaultValue: true,
@@ -761,42 +405,6 @@ export const CLIENT_FEATURE_FLAGS = {
     ownership: 'both',
     description:
       'Controls Jev-powered per-turn Auto model routing, its organization Statistics attribution, and the automatic model routing backtest (Statistics and profile).',
-  },
-  canopySharedMcpAccountConnections: {
-    key: 'canopy-shared-mcp-account-connections',
-    launchDarklyDisabledDefaultValue: false,
-    launchDarklyEnabledUnavailableValue: false,
-    // Hosted (web vault and hosted MCP proxy): off in a local-only build.
-    localOnlyDefaultValue: false,
-    ownership: 'both',
-    description:
-      'Account-scoped MCP connections (web vault + proxy) in the cloud picker and desktop MCP tab',
-  },
-  canopySharedSpaceNotificationSettings: {
-    key: 'canopy-shared-space-notification-settings',
-    // Unconfigured means local development, tests and the E2E harness, where
-    // the per-space choices should be reachable without LaunchDarkly. A
-    // configured-but-unavailable deployment hides the controls and rejects
-    // writes; saved choices are still read and enforced either way.
-    launchDarklyDisabledDefaultValue: true,
-    launchDarklyEnabledUnavailableValue: false,
-    localOnlyDefaultValue: true,
-    ownership: 'both',
-    description:
-      'Shows the per-space notification choices and accepts changes to them; never disables reading or enforcing saved choices.',
-  },
-  // Retired (CAN-6924): nothing reads it. It stays registered so feature-flag
-  // snapshots keep the key that older remote-control controllers require.
-  // Remove it with the next REMOTE_PROTOCOL_VERSION bump.
-  canopyCloudDurableTerminals: {
-    key: 'canopy-cloud-durable-terminals',
-    launchDarklyDisabledDefaultValue: false,
-    launchDarklyEnabledUnavailableValue: false,
-    // Hosted (cloud terminals): off in a local-only build.
-    localOnlyDefaultValue: false,
-    ownership: 'both',
-    description:
-      'Obsolete durable cloud terminals rollout flag; nothing reads it since CAN-6924. Retained only for wire compatibility.',
   },
   canopyDesktopCloudChats: {
     key: 'canopy-desktop-cloud-chats',
@@ -840,20 +448,6 @@ export const CLIENT_FEATURE_FLAGS = {
     description:
       'Deprecated: retained for shipped builds. Makes every app feature free for signed-in users in older clients; no current code reads it.',
   },
-  canopyDesktopAccountProxy: {
-    key: 'canopy-desktop-account-proxy',
-    // On in unconfigured local builds; configured but unavailable fails
-    // closed, so release builds stay off until LaunchDarkly serves `true`.
-    // There is no Labs opt-in: while the flag is on, the settings page is
-    // always offered, the proxy is on by default (`accountProxyEnabled`) and
-    // nothing routes until a proxy is connected.
-    launchDarklyDisabledDefaultValue: true,
-    launchDarklyEnabledUnavailableValue: false,
-    localOnlyDefaultValue: true,
-    ownership: 'both',
-    description:
-      'Controls the desktop account proxy (CLIProxyAPI): its settings and routing agents through it.',
-  },
   canopyDesktopMemoryLearnFromChats: {
     key: 'canopy-desktop-memory-learn-from-chats',
     launchDarklyDisabledDefaultValue: false,
@@ -861,54 +455,6 @@ export const CLIENT_FEATURE_FLAGS = {
     localOnlyDefaultValue: false,
     ownership: 'both',
     description: 'Learn local memory from eligible completed chat turns.',
-  },
-  canopyDesktopSkillSuggestions: {
-    key: 'canopy-desktop-skill-suggestions',
-    // Unconfigured builds keep the feature, matching the Cursor harness
-    // rollout. Configured but unavailable fails closed so a slow or failed
-    // first fetch cannot bypass the kill switch.
-    launchDarklyDisabledDefaultValue: true,
-    launchDarklyEnabledUnavailableValue: false,
-    localOnlyDefaultValue: true,
-    ownership: 'both',
-    description:
-      'Controls desktop repeat-task skill suggestions: recording repeated requests, the idle scan, the composer banner, and the Settings section. The Settings toggle opts out on top of this flag.',
-  },
-  canopyDesktopDaemonFilesReads: {
-    key: 'canopy-desktop-daemon-files-reads',
-    // Obsolete boolean retained for wire compatibility; no longer selects Files routing.
-    launchDarklyDisabledDefaultValue: false,
-    launchDarklyEnabledUnavailableValue: false,
-    localOnlyDefaultValue: false,
-    ownership: 'interface',
-    description:
-      'Obsolete Files selector. Retained only for wire compatibility.',
-  },
-  canopyWebCoreClient: {
-    key: 'canopy-web-core-client',
-    // Retired (CAN-6924): nothing reads it. Registered only so older
-    // remote-control controllers accept the snapshot; remove it with the next
-    // REMOTE_PROTOCOL_VERSION bump.
-    launchDarklyDisabledDefaultValue: true,
-    launchDarklyEnabledUnavailableValue: true,
-    // Hosted (web core): off in a local-only build.
-    localOnlyDefaultValue: false,
-    ownership: 'both',
-    description:
-      'Obsolete web core client rollout flag; nothing reads it since CAN-6924. Retained only for wire compatibility.',
-  },
-  canopyDesktopExternalAgentsMenu: {
-    key: 'canopy-desktop-external-agents-menu',
-    // On without LaunchDarkly, so local builds show the row; off when
-    // LaunchDarkly is configured but unavailable. The hosted MCP page has its
-    // own server gate.
-    launchDarklyDisabledDefaultValue: true,
-    launchDarklyEnabledUnavailableValue: false,
-    // Hosted (opens a hosted page through the Portal): off in a local-only build.
-    localOnlyDefaultValue: false,
-    ownership: 'interface',
-    description:
-      'Shows the External agents row in the desktop account menu, which opens the hosted page through the authenticated Portal.',
   },
   canopyDesktopSlackOrchestratorRequests: {
     key: 'canopy-desktop-slack-orchestrator-requests',
@@ -922,32 +468,6 @@ export const CLIENT_FEATURE_FLAGS = {
     ownership: 'both',
     description:
       "Offers Slack requests to the Orchestrator: shows Slack under Settings → Connections (Messaging apps) on web and desktop, where a person links it and, on desktop, turns on this computer's listening, resolves their Slack mentions to the linked computer, desktop main serves a Slack session's send only while it is on, and the web Slack events endpoint records and announces mentions only while it is on for their workspace.",
-  },
-  canopyDesktopTelegramOrchestratorRequests: {
-    key: 'canopy-desktop-telegram-orchestrator-requests',
-    // Off in every state until the channel ships (CAN-9004): without
-    // LaunchDarkly, when LaunchDarkly is configured but unavailable, and in a
-    // local-only build, since the channel reaches this computer through the
-    // web. Its row in Settings → Connections is hidden while it is off.
-    launchDarklyDisabledDefaultValue: false,
-    launchDarklyEnabledUnavailableValue: false,
-    localOnlyDefaultValue: false,
-    ownership: 'both',
-    description:
-      "Offers Telegram messages to the Orchestrator (CAN-9005): shows Telegram under Settings → Connections → Messaging apps on web and desktop, lets a person link a Telegram account, and desktop main serves a Telegram session's send only while it is on.",
-  },
-  canopyDesktopDiscordOrchestratorRequests: {
-    key: 'canopy-desktop-discord-orchestrator-requests',
-    // Off in every state until the channel ships (CAN-9004): without
-    // LaunchDarkly, when LaunchDarkly is configured but unavailable, and in a
-    // local-only build, since the channel reaches this computer through the
-    // web. Its row in Settings → Connections is hidden while it is off.
-    launchDarklyDisabledDefaultValue: false,
-    launchDarklyEnabledUnavailableValue: false,
-    localOnlyDefaultValue: false,
-    ownership: 'both',
-    description:
-      "Offers Discord messages to the Orchestrator (CAN-9007): shows Discord under Settings → Connections → Messaging apps on web and desktop, lets a person link a Discord account, and desktop main serves a Discord session's send only while it is on.",
   },
   canopyDesktopWebhookOrchestratorRequests: {
     key: 'canopy-desktop-webhook-orchestrator-requests',
@@ -977,39 +497,9 @@ export const CLIENT_FEATURE_FLAGS = {
     description:
       "Offers workflow webhooks: shows Workflow webhooks under Settings → Connections → Webhooks and on a workflow's Trigger tab, lets a person enable a workflow binding and its tokens, accepts the public workflow run and status endpoints, and desktop main serves a workflow webhook session's binding calls only while it is on.",
   },
-  canopySharedAgentSecretRequests: {
-    key: 'canopy-shared-agent-secret-requests',
-    // On without LaunchDarkly, so development builds and tests can reach the
-    // feature; off when LaunchDarkly is configured but unavailable, and
-    // production stays off until the flag serves true there.
-    launchDarklyDisabledDefaultValue: true,
-    launchDarklyEnabledUnavailableValue: false,
-    localOnlyDefaultValue: true,
-    ownership: 'both',
-    description:
-      'Agent secret requests: the RequestSecrets, RunWithSecrets and WriteSecretsFile tools, the secret request form, and the secret_requests capability cloud clients advertise.',
-  },
-  // Voice features on desktop (CAN-8466): read aloud and the Voice settings
-  // tab now, voice mode next (CAN-8468). On without LaunchDarkly, off when it
-  // is configured but unavailable. Phone calls also need canopy-shared-phone-voice-calls.
-  canopyVoiceFeatures: {
-    key: 'canopy-voice-features',
-    launchDarklyDisabledDefaultValue: true,
-    launchDarklyEnabledUnavailableValue: false,
-    // The speech engine runs on this computer. A local-only build never
-    // downloads the speech models, so voice works there only with models
-    // already installed.
-    localOnlyDefaultValue: true,
-    // Main gates the speech model downloads and the speech engine on it;
-    // the renderer gates the speaker button and the Voice tab.
-    ownership: 'both',
-    description:
-      'Voice features on desktop: read aloud, the Voice settings tab and the speech model downloads they use (CAN-8466).',
-  },
   // Phone voice calls (CAN-8781): a paired phone talks with this computer's
-  // voice agent. Calls also need the voice flag and stay off on Linux until
-  // voice mode runs there (CAN-8627). On without LaunchDarkly, off when it is
-  // configured but unavailable, matching the voice flag.
+  // voice agent on every desktop platform. On without LaunchDarkly, off
+  // when it is configured but unavailable.
   canopySharedPhoneVoiceCalls: {
     key: 'canopy-shared-phone-voice-calls',
     launchDarklyDisabledDefaultValue: true,
@@ -1021,22 +511,7 @@ export const CLIENT_FEATURE_FLAGS = {
     // credentials on it; phones learn of calls from `features.voiceCall`.
     ownership: 'core',
     description:
-      'Phone voice calls: a paired phone talks with the voice agent on this computer (CAN-8781). Also needs canopy-voice-features.',
-  },
-  canopySharedArtifacts: {
-    key: 'canopy-shared-artifacts',
-    // On without LaunchDarkly, so development builds and tests can reach the
-    // feature; off when LaunchDarkly is configured but unavailable (CAN-8015).
-    launchDarklyDisabledDefaultValue: true,
-    launchDarklyEnabledUnavailableValue: false,
-    // Hosted (artifacts are stored and served by the web): off in a
-    // local-only build.
-    localOnlyDefaultValue: false,
-    // The web core and the shared artifact routes gate on it server-side
-    // (CAN-8016); clients gate their surfaces on it too.
-    ownership: 'both',
-    description:
-      'Shared artifacts: publishing static HTML, Markdown, image and PDF content from desktop and sharing it with a team, an organization or the public (CAN-8015).',
+      'Phone voice calls: a paired phone talks with the voice agent on this computer (CAN-8781).',
   },
 } as const satisfies Record<string, ClientFeatureFlagDefinition>;
 
@@ -1083,7 +558,6 @@ export function isCoreFeatureFlagKey(key: string): key is CoreFeatureFlagKey {
  * accidentally read an undeclared key.
  */
 export type ClientFeatureFlagValues = {
-  [CLIENT_FEATURE_FLAGS.canopyAiGatewaySettingsEnabled.key]: boolean;
   [CLIENT_FEATURE_FLAGS.canopyDesktopSplitStepOnboarding.key]: boolean;
   [CLIENT_FEATURE_FLAGS.canopyDesktopLabsEarlyAccess
     .key]: LabsExperimentAvailability;
@@ -1091,43 +565,7 @@ export type ClientFeatureFlagValues = {
     .key]: LabsExperimentAvailability;
   [CLIENT_FEATURE_FLAGS.canopyDesktopLabsSidebar
     .key]: LabsExperimentAvailability;
-  [CLIENT_FEATURE_FLAGS.canopyDesktopLabsActivityCard
-    .key]: LabsExperimentAvailability;
-  [CLIENT_FEATURE_FLAGS.canopyDesktopLabsMinimalLayout
-    .key]: LabsExperimentAvailability;
-  [CLIENT_FEATURE_FLAGS.canopyDesktopLabsCometSpinners
-    .key]: LabsExperimentAvailability;
-  [CLIENT_FEATURE_FLAGS.canopyDesktopLabsChatTabPreviews
-    .key]: LabsExperimentAvailability;
-  [CLIENT_FEATURE_FLAGS.canopyDesktopLabsSubagentsView
-    .key]: LabsExperimentAvailability;
-  [CLIENT_FEATURE_FLAGS.canopyDesktopLabsArchivedChatsCard
-    .key]: LabsExperimentAvailability;
-  [CLIENT_FEATURE_FLAGS.canopyDesktopLabsCompactQueue
-    .key]: LabsExperimentAvailability;
-  [CLIENT_FEATURE_FLAGS.canopyDesktopLabsProxyAccountCards
-    .key]: LabsExperimentAvailability;
-  [CLIENT_FEATURE_FLAGS.canopyDesktopLabsPrHoverCards
-    .key]: LabsExperimentAvailability;
-  [CLIENT_FEATURE_FLAGS.canopyDesktopLabsSmoothStreaming
-    .key]: LabsExperimentAvailability;
-  [CLIENT_FEATURE_FLAGS.canopyDesktopLabsDaemonFilesReads
-    .key]: LabsExperimentAvailability;
-  [CLIENT_FEATURE_FLAGS.canopyDesktopLabsDaemonTerminals
-    .key]: LabsExperimentAvailability;
-  [CLIENT_FEATURE_FLAGS.canopyDesktopLabsDaemonCodeGraph
-    .key]: LabsExperimentAvailability;
-  [CLIENT_FEATURE_FLAGS.canopyDesktopLabsDaemonScripts
-    .key]: LabsExperimentAvailability;
-  [CLIENT_FEATURE_FLAGS.canopyDesktopLabsDaemonPipelines
-    .key]: LabsExperimentAvailability;
-  [CLIENT_FEATURE_FLAGS.canopyDesktopLabsOrchestratorPage
-    .key]: LabsExperimentAvailability;
   [CLIENT_FEATURE_FLAGS.canopyDesktopLabsBots.key]: LabsExperimentAvailability;
-  [CLIENT_FEATURE_FLAGS.canopyDesktopLabsOverviewPage
-    .key]: LabsExperimentAvailability;
-  [CLIENT_FEATURE_FLAGS.canopyDesktopLabsKanbanPage
-    .key]: LabsExperimentAvailability;
   [CLIENT_FEATURE_FLAGS.canopyDesktopLabsStatisticsPage
     .key]: LabsExperimentAvailability;
   [CLIENT_FEATURE_FLAGS.canopyDesktopLabsAuditTrailPage
@@ -1139,63 +577,31 @@ export type ClientFeatureFlagValues = {
   [CLIENT_FEATURE_FLAGS.canopyPostHogCaptureEnabled.key]: boolean;
   [CLIENT_FEATURE_FLAGS.canopyPostHogSessionReplaySampleRate.key]: number;
   [CLIENT_FEATURE_FLAGS.canopyPostHogAutocaptureEnabled.key]: boolean;
-  [CLIENT_FEATURE_FLAGS.canopySharedReleaseNotesEnabled.key]: boolean;
   [CLIENT_FEATURE_FLAGS.canopyLedgerEnabled.key]: boolean;
-  [CLIENT_FEATURE_FLAGS.canopySharedClaudeModelFable5.key]: boolean;
   [CLIENT_FEATURE_FLAGS.canopyDigestsEnabled.key]: boolean;
-  [CLIENT_FEATURE_FLAGS.canopySharedCustomAgents.key]: boolean;
   [CLIENT_FEATURE_FLAGS.canopyCloudSignInRequired.key]: boolean;
-  [CLIENT_FEATURE_FLAGS.canopyGuestModeEnabled.key]: boolean;
-  [CLIENT_FEATURE_FLAGS.canopyDesktopPrSplit.key]: boolean;
-  [CLIENT_FEATURE_FLAGS.canopyDesktopSharedAutomationsWorkflowForm
-    .key]: boolean;
   [CLIENT_FEATURE_FLAGS.canopyDesktopBillingSetupGate.key]: boolean;
   [CLIENT_FEATURE_FLAGS.canopyRemoteWebPreview.key]: boolean;
   [CLIENT_FEATURE_FLAGS.canopyDesktopChatFormat4Promotion.key]: boolean;
   [CLIENT_FEATURE_FLAGS.canopyDesktopChatFormat4Sweep.key]: boolean;
-  [CLIENT_FEATURE_FLAGS.canopyDesktopCursorHarness.key]: boolean;
-  [CLIENT_FEATURE_FLAGS.canopyDesktopCursorHarnessReleased.key]: boolean;
-  [CLIENT_FEATURE_FLAGS.canopyDesktopAntigravityHarness.key]: boolean;
   [CLIENT_FEATURE_FLAGS.canopyDesktopAntigravityHarnessReleased.key]: boolean;
-  [CLIENT_FEATURE_FLAGS.canopyDesktopCopilotHarness.key]: boolean;
-  [CLIENT_FEATURE_FLAGS.canopyDesktopCopilotHarnessReleased.key]: boolean;
-  [CLIENT_FEATURE_FLAGS.canopyDesktopOpenCodeHarness.key]: boolean;
-  [CLIENT_FEATURE_FLAGS.canopyDesktopOpenCodeHarnessReleased.key]: boolean;
   [CLIENT_FEATURE_FLAGS.canopyDesktopClaudeTuiWorkers.key]: boolean;
   [CLIENT_FEATURE_FLAGS.canopyDesktopClaudeTuiChats.key]: boolean;
   [CLIENT_FEATURE_FLAGS.canopyDesktopClaudeModAdmission.key]: boolean;
   [CLIENT_FEATURE_FLAGS.canopyDesktopClaudeModSurface.key]: boolean;
-  [CLIENT_FEATURE_FLAGS.canopyDesktopWorkspaceCodeGraph.key]: boolean;
   [CLIENT_FEATURE_FLAGS.canopyDesktopChatVisuals.key]: boolean;
   [CLIENT_FEATURE_FLAGS.canopyBillingEnabled.key]: boolean;
   [CLIENT_FEATURE_FLAGS.canopyDesktopSuggestedPrompts.key]: boolean;
-  [CLIENT_FEATURE_FLAGS.canopyDesktopStartPage.key]: boolean;
   [CLIENT_FEATURE_FLAGS.canopyDesktopSharedContainers.key]: boolean;
   [CLIENT_FEATURE_FLAGS.canopySharedContainerExternalSharing.key]: boolean;
-  [CLIENT_FEATURE_FLAGS.canopyCloudAgents.key]: boolean;
-  [CLIENT_FEATURE_FLAGS.canopyActivationJourneyEnabled.key]: boolean;
-  [CLIENT_FEATURE_FLAGS.canopyOrgProjectsEnabled.key]: boolean;
   [CLIENT_FEATURE_FLAGS.canopySharedAutoModelRouting.key]: boolean;
-  [CLIENT_FEATURE_FLAGS.canopySharedMcpAccountConnections.key]: boolean;
-  [CLIENT_FEATURE_FLAGS.canopySharedSpaceNotificationSettings.key]: boolean;
-  [CLIENT_FEATURE_FLAGS.canopyCloudDurableTerminals.key]: boolean;
   [CLIENT_FEATURE_FLAGS.canopyDesktopCloudChats.key]: boolean;
   [CLIENT_FEATURE_FLAGS.canopyDesktopCloudCopyInstalledSkills.key]: boolean;
   [CLIENT_FEATURE_FLAGS.canopyFreeAccessEnabled.key]: boolean;
-  [CLIENT_FEATURE_FLAGS.canopyDesktopAccountProxy.key]: boolean;
-  [CLIENT_FEATURE_FLAGS.canopyDesktopExternalAgentsMenu.key]: boolean;
   [CLIENT_FEATURE_FLAGS.canopyDesktopSlackOrchestratorRequests.key]: boolean;
-  [CLIENT_FEATURE_FLAGS.canopyDesktopTelegramOrchestratorRequests.key]: boolean;
-  [CLIENT_FEATURE_FLAGS.canopyDesktopDiscordOrchestratorRequests.key]: boolean;
   [CLIENT_FEATURE_FLAGS.canopyDesktopWebhookOrchestratorRequests.key]: boolean;
   [CLIENT_FEATURE_FLAGS.canopyDesktopWebhookWorkflows.key]: boolean;
   [CLIENT_FEATURE_FLAGS.canopyDesktopMemoryLearnFromChats.key]: boolean;
-  [CLIENT_FEATURE_FLAGS.canopyDesktopSkillSuggestions.key]: boolean;
-  [CLIENT_FEATURE_FLAGS.canopyDesktopDaemonFilesReads.key]: boolean;
-  [CLIENT_FEATURE_FLAGS.canopyWebCoreClient.key]: boolean;
-  [CLIENT_FEATURE_FLAGS.canopySharedAgentSecretRequests.key]: boolean;
-  [CLIENT_FEATURE_FLAGS.canopySharedArtifacts.key]: boolean;
-  [CLIENT_FEATURE_FLAGS.canopyVoiceFeatures.key]: boolean;
   [CLIENT_FEATURE_FLAGS.canopySharedPhoneVoiceCalls.key]: boolean;
 };
 
@@ -1236,62 +642,8 @@ export const CLIENT_FEATURE_FLAG_LAUNCHDARKLY_DISABLED_DEFAULTS: ClientFeatureFl
     [CLIENT_FEATURE_FLAGS.canopyDesktopLabsSidebar.key]:
       CLIENT_FEATURE_FLAGS.canopyDesktopLabsSidebar
         .launchDarklyDisabledDefaultValue,
-    [CLIENT_FEATURE_FLAGS.canopyDesktopLabsActivityCard.key]:
-      CLIENT_FEATURE_FLAGS.canopyDesktopLabsActivityCard
-        .launchDarklyDisabledDefaultValue,
-    [CLIENT_FEATURE_FLAGS.canopyDesktopLabsMinimalLayout.key]:
-      CLIENT_FEATURE_FLAGS.canopyDesktopLabsMinimalLayout
-        .launchDarklyDisabledDefaultValue,
-    [CLIENT_FEATURE_FLAGS.canopyDesktopLabsCometSpinners.key]:
-      CLIENT_FEATURE_FLAGS.canopyDesktopLabsCometSpinners
-        .launchDarklyDisabledDefaultValue,
-    [CLIENT_FEATURE_FLAGS.canopyDesktopLabsChatTabPreviews.key]:
-      CLIENT_FEATURE_FLAGS.canopyDesktopLabsChatTabPreviews
-        .launchDarklyDisabledDefaultValue,
-    [CLIENT_FEATURE_FLAGS.canopyDesktopLabsSubagentsView.key]:
-      CLIENT_FEATURE_FLAGS.canopyDesktopLabsSubagentsView
-        .launchDarklyDisabledDefaultValue,
-    [CLIENT_FEATURE_FLAGS.canopyDesktopLabsArchivedChatsCard.key]:
-      CLIENT_FEATURE_FLAGS.canopyDesktopLabsArchivedChatsCard
-        .launchDarklyDisabledDefaultValue,
-    [CLIENT_FEATURE_FLAGS.canopyDesktopLabsCompactQueue.key]:
-      CLIENT_FEATURE_FLAGS.canopyDesktopLabsCompactQueue
-        .launchDarklyDisabledDefaultValue,
-    [CLIENT_FEATURE_FLAGS.canopyDesktopLabsProxyAccountCards.key]:
-      CLIENT_FEATURE_FLAGS.canopyDesktopLabsProxyAccountCards
-        .launchDarklyDisabledDefaultValue,
-    [CLIENT_FEATURE_FLAGS.canopyDesktopLabsPrHoverCards.key]:
-      CLIENT_FEATURE_FLAGS.canopyDesktopLabsPrHoverCards
-        .launchDarklyDisabledDefaultValue,
-    [CLIENT_FEATURE_FLAGS.canopyDesktopLabsSmoothStreaming.key]:
-      CLIENT_FEATURE_FLAGS.canopyDesktopLabsSmoothStreaming
-        .launchDarklyDisabledDefaultValue,
-    [CLIENT_FEATURE_FLAGS.canopyDesktopLabsDaemonFilesReads.key]:
-      CLIENT_FEATURE_FLAGS.canopyDesktopLabsDaemonFilesReads
-        .launchDarklyDisabledDefaultValue,
-    [CLIENT_FEATURE_FLAGS.canopyDesktopLabsDaemonTerminals.key]:
-      CLIENT_FEATURE_FLAGS.canopyDesktopLabsDaemonTerminals
-        .launchDarklyDisabledDefaultValue,
-    [CLIENT_FEATURE_FLAGS.canopyDesktopLabsDaemonCodeGraph.key]:
-      CLIENT_FEATURE_FLAGS.canopyDesktopLabsDaemonCodeGraph
-        .launchDarklyDisabledDefaultValue,
-    [CLIENT_FEATURE_FLAGS.canopyDesktopLabsDaemonScripts.key]:
-      CLIENT_FEATURE_FLAGS.canopyDesktopLabsDaemonScripts
-        .launchDarklyDisabledDefaultValue,
-    [CLIENT_FEATURE_FLAGS.canopyDesktopLabsDaemonPipelines.key]:
-      CLIENT_FEATURE_FLAGS.canopyDesktopLabsDaemonPipelines
-        .launchDarklyDisabledDefaultValue,
-    [CLIENT_FEATURE_FLAGS.canopyDesktopLabsOrchestratorPage.key]:
-      CLIENT_FEATURE_FLAGS.canopyDesktopLabsOrchestratorPage
-        .launchDarklyDisabledDefaultValue,
     [CLIENT_FEATURE_FLAGS.canopyDesktopLabsBots.key]:
       CLIENT_FEATURE_FLAGS.canopyDesktopLabsBots
-        .launchDarklyDisabledDefaultValue,
-    [CLIENT_FEATURE_FLAGS.canopyDesktopLabsOverviewPage.key]:
-      CLIENT_FEATURE_FLAGS.canopyDesktopLabsOverviewPage
-        .launchDarklyDisabledDefaultValue,
-    [CLIENT_FEATURE_FLAGS.canopyDesktopLabsKanbanPage.key]:
-      CLIENT_FEATURE_FLAGS.canopyDesktopLabsKanbanPage
         .launchDarklyDisabledDefaultValue,
     [CLIENT_FEATURE_FLAGS.canopyDesktopLabsStatisticsPage.key]:
       CLIENT_FEATURE_FLAGS.canopyDesktopLabsStatisticsPage
@@ -1314,37 +666,16 @@ export const CLIENT_FEATURE_FLAG_LAUNCHDARKLY_DISABLED_DEFAULTS: ClientFeatureFl
     [CLIENT_FEATURE_FLAGS.canopyPostHogAutocaptureEnabled.key]:
       CLIENT_FEATURE_FLAGS.canopyPostHogAutocaptureEnabled
         .launchDarklyDisabledDefaultValue,
-    [CLIENT_FEATURE_FLAGS.canopyAiGatewaySettingsEnabled.key]:
-      CLIENT_FEATURE_FLAGS.canopyAiGatewaySettingsEnabled
-        .launchDarklyDisabledDefaultValue,
     [CLIENT_FEATURE_FLAGS.canopyDesktopSplitStepOnboarding.key]:
       CLIENT_FEATURE_FLAGS.canopyDesktopSplitStepOnboarding
         .launchDarklyDisabledDefaultValue,
-    [CLIENT_FEATURE_FLAGS.canopySharedReleaseNotesEnabled.key]:
-      CLIENT_FEATURE_FLAGS.canopySharedReleaseNotesEnabled
-        .launchDarklyDisabledDefaultValue,
     [CLIENT_FEATURE_FLAGS.canopyLedgerEnabled.key]:
       CLIENT_FEATURE_FLAGS.canopyLedgerEnabled.launchDarklyDisabledDefaultValue,
-    [CLIENT_FEATURE_FLAGS.canopySharedClaudeModelFable5.key]:
-      CLIENT_FEATURE_FLAGS.canopySharedClaudeModelFable5
-        .launchDarklyDisabledDefaultValue,
     [CLIENT_FEATURE_FLAGS.canopyDigestsEnabled.key]:
       CLIENT_FEATURE_FLAGS.canopyDigestsEnabled
         .launchDarklyDisabledDefaultValue,
-    [CLIENT_FEATURE_FLAGS.canopySharedCustomAgents.key]:
-      CLIENT_FEATURE_FLAGS.canopySharedCustomAgents
-        .launchDarklyDisabledDefaultValue,
     [CLIENT_FEATURE_FLAGS.canopyCloudSignInRequired.key]:
       CLIENT_FEATURE_FLAGS.canopyCloudSignInRequired
-        .launchDarklyDisabledDefaultValue,
-    [CLIENT_FEATURE_FLAGS.canopyGuestModeEnabled.key]:
-      CLIENT_FEATURE_FLAGS.canopyGuestModeEnabled
-        .launchDarklyDisabledDefaultValue,
-    [CLIENT_FEATURE_FLAGS.canopyDesktopPrSplit.key]:
-      CLIENT_FEATURE_FLAGS.canopyDesktopPrSplit
-        .launchDarklyDisabledDefaultValue,
-    [CLIENT_FEATURE_FLAGS.canopyDesktopSharedAutomationsWorkflowForm.key]:
-      CLIENT_FEATURE_FLAGS.canopyDesktopSharedAutomationsWorkflowForm
         .launchDarklyDisabledDefaultValue,
     [CLIENT_FEATURE_FLAGS.canopyDesktopBillingSetupGate.key]:
       CLIENT_FEATURE_FLAGS.canopyDesktopBillingSetupGate
@@ -1358,29 +689,8 @@ export const CLIENT_FEATURE_FLAG_LAUNCHDARKLY_DISABLED_DEFAULTS: ClientFeatureFl
     [CLIENT_FEATURE_FLAGS.canopyDesktopChatFormat4Sweep.key]:
       CLIENT_FEATURE_FLAGS.canopyDesktopChatFormat4Sweep
         .launchDarklyDisabledDefaultValue,
-    [CLIENT_FEATURE_FLAGS.canopyDesktopCursorHarness.key]:
-      CLIENT_FEATURE_FLAGS.canopyDesktopCursorHarness
-        .launchDarklyDisabledDefaultValue,
-    [CLIENT_FEATURE_FLAGS.canopyDesktopCursorHarnessReleased.key]:
-      CLIENT_FEATURE_FLAGS.canopyDesktopCursorHarnessReleased
-        .launchDarklyDisabledDefaultValue,
-    [CLIENT_FEATURE_FLAGS.canopyDesktopAntigravityHarness.key]:
-      CLIENT_FEATURE_FLAGS.canopyDesktopAntigravityHarness
-        .launchDarklyDisabledDefaultValue,
     [CLIENT_FEATURE_FLAGS.canopyDesktopAntigravityHarnessReleased.key]:
       CLIENT_FEATURE_FLAGS.canopyDesktopAntigravityHarnessReleased
-        .launchDarklyDisabledDefaultValue,
-    [CLIENT_FEATURE_FLAGS.canopyDesktopCopilotHarness.key]:
-      CLIENT_FEATURE_FLAGS.canopyDesktopCopilotHarness
-        .launchDarklyDisabledDefaultValue,
-    [CLIENT_FEATURE_FLAGS.canopyDesktopCopilotHarnessReleased.key]:
-      CLIENT_FEATURE_FLAGS.canopyDesktopCopilotHarnessReleased
-        .launchDarklyDisabledDefaultValue,
-    [CLIENT_FEATURE_FLAGS.canopyDesktopOpenCodeHarness.key]:
-      CLIENT_FEATURE_FLAGS.canopyDesktopOpenCodeHarness
-        .launchDarklyDisabledDefaultValue,
-    [CLIENT_FEATURE_FLAGS.canopyDesktopOpenCodeHarnessReleased.key]:
-      CLIENT_FEATURE_FLAGS.canopyDesktopOpenCodeHarnessReleased
         .launchDarklyDisabledDefaultValue,
     [CLIENT_FEATURE_FLAGS.canopyDesktopClaudeTuiWorkers.key]:
       CLIENT_FEATURE_FLAGS.canopyDesktopClaudeTuiWorkers
@@ -1394,9 +704,6 @@ export const CLIENT_FEATURE_FLAG_LAUNCHDARKLY_DISABLED_DEFAULTS: ClientFeatureFl
     [CLIENT_FEATURE_FLAGS.canopyDesktopClaudeModSurface.key]:
       CLIENT_FEATURE_FLAGS.canopyDesktopClaudeModSurface
         .launchDarklyDisabledDefaultValue,
-    [CLIENT_FEATURE_FLAGS.canopyDesktopWorkspaceCodeGraph.key]:
-      CLIENT_FEATURE_FLAGS.canopyDesktopWorkspaceCodeGraph
-        .launchDarklyDisabledDefaultValue,
     [CLIENT_FEATURE_FLAGS.canopyDesktopChatVisuals.key]:
       CLIENT_FEATURE_FLAGS.canopyDesktopChatVisuals
         .launchDarklyDisabledDefaultValue,
@@ -1406,34 +713,14 @@ export const CLIENT_FEATURE_FLAG_LAUNCHDARKLY_DISABLED_DEFAULTS: ClientFeatureFl
     [CLIENT_FEATURE_FLAGS.canopyDesktopSuggestedPrompts.key]:
       CLIENT_FEATURE_FLAGS.canopyDesktopSuggestedPrompts
         .launchDarklyDisabledDefaultValue,
-    [CLIENT_FEATURE_FLAGS.canopyDesktopStartPage.key]:
-      CLIENT_FEATURE_FLAGS.canopyDesktopStartPage
-        .launchDarklyDisabledDefaultValue,
     [CLIENT_FEATURE_FLAGS.canopyDesktopSharedContainers.key]:
       CLIENT_FEATURE_FLAGS.canopyDesktopSharedContainers
         .launchDarklyDisabledDefaultValue,
     [CLIENT_FEATURE_FLAGS.canopySharedContainerExternalSharing.key]:
       CLIENT_FEATURE_FLAGS.canopySharedContainerExternalSharing
         .launchDarklyDisabledDefaultValue,
-    [CLIENT_FEATURE_FLAGS.canopyCloudAgents.key]:
-      CLIENT_FEATURE_FLAGS.canopyCloudAgents.launchDarklyDisabledDefaultValue,
-    [CLIENT_FEATURE_FLAGS.canopyActivationJourneyEnabled.key]:
-      CLIENT_FEATURE_FLAGS.canopyActivationJourneyEnabled
-        .launchDarklyDisabledDefaultValue,
-    [CLIENT_FEATURE_FLAGS.canopyOrgProjectsEnabled.key]:
-      CLIENT_FEATURE_FLAGS.canopyOrgProjectsEnabled
-        .launchDarklyDisabledDefaultValue,
     [CLIENT_FEATURE_FLAGS.canopySharedAutoModelRouting.key]:
       CLIENT_FEATURE_FLAGS.canopySharedAutoModelRouting
-        .launchDarklyDisabledDefaultValue,
-    [CLIENT_FEATURE_FLAGS.canopySharedMcpAccountConnections.key]:
-      CLIENT_FEATURE_FLAGS.canopySharedMcpAccountConnections
-        .launchDarklyDisabledDefaultValue,
-    [CLIENT_FEATURE_FLAGS.canopySharedSpaceNotificationSettings.key]:
-      CLIENT_FEATURE_FLAGS.canopySharedSpaceNotificationSettings
-        .launchDarklyDisabledDefaultValue,
-    [CLIENT_FEATURE_FLAGS.canopyCloudDurableTerminals.key]:
-      CLIENT_FEATURE_FLAGS.canopyCloudDurableTerminals
         .launchDarklyDisabledDefaultValue,
     [CLIENT_FEATURE_FLAGS.canopyDesktopCloudChats.key]:
       CLIENT_FEATURE_FLAGS.canopyDesktopCloudChats
@@ -1444,20 +731,8 @@ export const CLIENT_FEATURE_FLAG_LAUNCHDARKLY_DISABLED_DEFAULTS: ClientFeatureFl
     [CLIENT_FEATURE_FLAGS.canopyFreeAccessEnabled.key]:
       CLIENT_FEATURE_FLAGS.canopyFreeAccessEnabled
         .launchDarklyDisabledDefaultValue,
-    [CLIENT_FEATURE_FLAGS.canopyDesktopAccountProxy.key]:
-      CLIENT_FEATURE_FLAGS.canopyDesktopAccountProxy
-        .launchDarklyDisabledDefaultValue,
-    [CLIENT_FEATURE_FLAGS.canopyDesktopExternalAgentsMenu.key]:
-      CLIENT_FEATURE_FLAGS.canopyDesktopExternalAgentsMenu
-        .launchDarklyDisabledDefaultValue,
     [CLIENT_FEATURE_FLAGS.canopyDesktopSlackOrchestratorRequests.key]:
       CLIENT_FEATURE_FLAGS.canopyDesktopSlackOrchestratorRequests
-        .launchDarklyDisabledDefaultValue,
-    [CLIENT_FEATURE_FLAGS.canopyDesktopTelegramOrchestratorRequests.key]:
-      CLIENT_FEATURE_FLAGS.canopyDesktopTelegramOrchestratorRequests
-        .launchDarklyDisabledDefaultValue,
-    [CLIENT_FEATURE_FLAGS.canopyDesktopDiscordOrchestratorRequests.key]:
-      CLIENT_FEATURE_FLAGS.canopyDesktopDiscordOrchestratorRequests
         .launchDarklyDisabledDefaultValue,
     [CLIENT_FEATURE_FLAGS.canopyDesktopWebhookOrchestratorRequests.key]:
       CLIENT_FEATURE_FLAGS.canopyDesktopWebhookOrchestratorRequests
@@ -1468,22 +743,6 @@ export const CLIENT_FEATURE_FLAG_LAUNCHDARKLY_DISABLED_DEFAULTS: ClientFeatureFl
     [CLIENT_FEATURE_FLAGS.canopyDesktopMemoryLearnFromChats.key]:
       CLIENT_FEATURE_FLAGS.canopyDesktopMemoryLearnFromChats
         .launchDarklyDisabledDefaultValue,
-    [CLIENT_FEATURE_FLAGS.canopyDesktopSkillSuggestions.key]:
-      CLIENT_FEATURE_FLAGS.canopyDesktopSkillSuggestions
-        .launchDarklyDisabledDefaultValue,
-    [CLIENT_FEATURE_FLAGS.canopyDesktopDaemonFilesReads.key]:
-      CLIENT_FEATURE_FLAGS.canopyDesktopDaemonFilesReads
-        .launchDarklyDisabledDefaultValue,
-    [CLIENT_FEATURE_FLAGS.canopyWebCoreClient.key]:
-      CLIENT_FEATURE_FLAGS.canopyWebCoreClient.launchDarklyDisabledDefaultValue,
-    [CLIENT_FEATURE_FLAGS.canopySharedAgentSecretRequests.key]:
-      CLIENT_FEATURE_FLAGS.canopySharedAgentSecretRequests
-        .launchDarklyDisabledDefaultValue,
-    [CLIENT_FEATURE_FLAGS.canopySharedArtifacts.key]:
-      CLIENT_FEATURE_FLAGS.canopySharedArtifacts
-        .launchDarklyDisabledDefaultValue,
-    [CLIENT_FEATURE_FLAGS.canopyVoiceFeatures.key]:
-      CLIENT_FEATURE_FLAGS.canopyVoiceFeatures.launchDarklyDisabledDefaultValue,
     [CLIENT_FEATURE_FLAGS.canopySharedPhoneVoiceCalls.key]:
       CLIENT_FEATURE_FLAGS.canopySharedPhoneVoiceCalls
         .launchDarklyDisabledDefaultValue,
@@ -1510,62 +769,8 @@ export const CLIENT_FEATURE_FLAG_LAUNCHDARKLY_ENABLED_UNAVAILABLE_DEFAULTS: Clie
     [CLIENT_FEATURE_FLAGS.canopyDesktopLabsSidebar.key]:
       CLIENT_FEATURE_FLAGS.canopyDesktopLabsSidebar
         .launchDarklyEnabledUnavailableValue,
-    [CLIENT_FEATURE_FLAGS.canopyDesktopLabsActivityCard.key]:
-      CLIENT_FEATURE_FLAGS.canopyDesktopLabsActivityCard
-        .launchDarklyEnabledUnavailableValue,
-    [CLIENT_FEATURE_FLAGS.canopyDesktopLabsMinimalLayout.key]:
-      CLIENT_FEATURE_FLAGS.canopyDesktopLabsMinimalLayout
-        .launchDarklyEnabledUnavailableValue,
-    [CLIENT_FEATURE_FLAGS.canopyDesktopLabsCometSpinners.key]:
-      CLIENT_FEATURE_FLAGS.canopyDesktopLabsCometSpinners
-        .launchDarklyEnabledUnavailableValue,
-    [CLIENT_FEATURE_FLAGS.canopyDesktopLabsChatTabPreviews.key]:
-      CLIENT_FEATURE_FLAGS.canopyDesktopLabsChatTabPreviews
-        .launchDarklyEnabledUnavailableValue,
-    [CLIENT_FEATURE_FLAGS.canopyDesktopLabsSubagentsView.key]:
-      CLIENT_FEATURE_FLAGS.canopyDesktopLabsSubagentsView
-        .launchDarklyEnabledUnavailableValue,
-    [CLIENT_FEATURE_FLAGS.canopyDesktopLabsArchivedChatsCard.key]:
-      CLIENT_FEATURE_FLAGS.canopyDesktopLabsArchivedChatsCard
-        .launchDarklyEnabledUnavailableValue,
-    [CLIENT_FEATURE_FLAGS.canopyDesktopLabsCompactQueue.key]:
-      CLIENT_FEATURE_FLAGS.canopyDesktopLabsCompactQueue
-        .launchDarklyEnabledUnavailableValue,
-    [CLIENT_FEATURE_FLAGS.canopyDesktopLabsProxyAccountCards.key]:
-      CLIENT_FEATURE_FLAGS.canopyDesktopLabsProxyAccountCards
-        .launchDarklyEnabledUnavailableValue,
-    [CLIENT_FEATURE_FLAGS.canopyDesktopLabsPrHoverCards.key]:
-      CLIENT_FEATURE_FLAGS.canopyDesktopLabsPrHoverCards
-        .launchDarklyEnabledUnavailableValue,
-    [CLIENT_FEATURE_FLAGS.canopyDesktopLabsSmoothStreaming.key]:
-      CLIENT_FEATURE_FLAGS.canopyDesktopLabsSmoothStreaming
-        .launchDarklyEnabledUnavailableValue,
-    [CLIENT_FEATURE_FLAGS.canopyDesktopLabsDaemonFilesReads.key]:
-      CLIENT_FEATURE_FLAGS.canopyDesktopLabsDaemonFilesReads
-        .launchDarklyEnabledUnavailableValue,
-    [CLIENT_FEATURE_FLAGS.canopyDesktopLabsDaemonTerminals.key]:
-      CLIENT_FEATURE_FLAGS.canopyDesktopLabsDaemonTerminals
-        .launchDarklyEnabledUnavailableValue,
-    [CLIENT_FEATURE_FLAGS.canopyDesktopLabsDaemonCodeGraph.key]:
-      CLIENT_FEATURE_FLAGS.canopyDesktopLabsDaemonCodeGraph
-        .launchDarklyEnabledUnavailableValue,
-    [CLIENT_FEATURE_FLAGS.canopyDesktopLabsDaemonScripts.key]:
-      CLIENT_FEATURE_FLAGS.canopyDesktopLabsDaemonScripts
-        .launchDarklyEnabledUnavailableValue,
-    [CLIENT_FEATURE_FLAGS.canopyDesktopLabsDaemonPipelines.key]:
-      CLIENT_FEATURE_FLAGS.canopyDesktopLabsDaemonPipelines
-        .launchDarklyEnabledUnavailableValue,
-    [CLIENT_FEATURE_FLAGS.canopyDesktopLabsOrchestratorPage.key]:
-      CLIENT_FEATURE_FLAGS.canopyDesktopLabsOrchestratorPage
-        .launchDarklyEnabledUnavailableValue,
     [CLIENT_FEATURE_FLAGS.canopyDesktopLabsBots.key]:
       CLIENT_FEATURE_FLAGS.canopyDesktopLabsBots
-        .launchDarklyEnabledUnavailableValue,
-    [CLIENT_FEATURE_FLAGS.canopyDesktopLabsOverviewPage.key]:
-      CLIENT_FEATURE_FLAGS.canopyDesktopLabsOverviewPage
-        .launchDarklyEnabledUnavailableValue,
-    [CLIENT_FEATURE_FLAGS.canopyDesktopLabsKanbanPage.key]:
-      CLIENT_FEATURE_FLAGS.canopyDesktopLabsKanbanPage
         .launchDarklyEnabledUnavailableValue,
     [CLIENT_FEATURE_FLAGS.canopyDesktopLabsStatisticsPage.key]:
       CLIENT_FEATURE_FLAGS.canopyDesktopLabsStatisticsPage
@@ -1588,38 +793,17 @@ export const CLIENT_FEATURE_FLAG_LAUNCHDARKLY_ENABLED_UNAVAILABLE_DEFAULTS: Clie
     [CLIENT_FEATURE_FLAGS.canopyPostHogAutocaptureEnabled.key]:
       CLIENT_FEATURE_FLAGS.canopyPostHogAutocaptureEnabled
         .launchDarklyEnabledUnavailableValue,
-    [CLIENT_FEATURE_FLAGS.canopyAiGatewaySettingsEnabled.key]:
-      CLIENT_FEATURE_FLAGS.canopyAiGatewaySettingsEnabled
-        .launchDarklyEnabledUnavailableValue,
     [CLIENT_FEATURE_FLAGS.canopyDesktopSplitStepOnboarding.key]:
       CLIENT_FEATURE_FLAGS.canopyDesktopSplitStepOnboarding
-        .launchDarklyEnabledUnavailableValue,
-    [CLIENT_FEATURE_FLAGS.canopySharedReleaseNotesEnabled.key]:
-      CLIENT_FEATURE_FLAGS.canopySharedReleaseNotesEnabled
         .launchDarklyEnabledUnavailableValue,
     [CLIENT_FEATURE_FLAGS.canopyLedgerEnabled.key]:
       CLIENT_FEATURE_FLAGS.canopyLedgerEnabled
         .launchDarklyEnabledUnavailableValue,
-    [CLIENT_FEATURE_FLAGS.canopySharedClaudeModelFable5.key]:
-      CLIENT_FEATURE_FLAGS.canopySharedClaudeModelFable5
-        .launchDarklyEnabledUnavailableValue,
     [CLIENT_FEATURE_FLAGS.canopyDigestsEnabled.key]:
       CLIENT_FEATURE_FLAGS.canopyDigestsEnabled
         .launchDarklyEnabledUnavailableValue,
-    [CLIENT_FEATURE_FLAGS.canopySharedCustomAgents.key]:
-      CLIENT_FEATURE_FLAGS.canopySharedCustomAgents
-        .launchDarklyEnabledUnavailableValue,
     [CLIENT_FEATURE_FLAGS.canopyCloudSignInRequired.key]:
       CLIENT_FEATURE_FLAGS.canopyCloudSignInRequired
-        .launchDarklyEnabledUnavailableValue,
-    [CLIENT_FEATURE_FLAGS.canopyGuestModeEnabled.key]:
-      CLIENT_FEATURE_FLAGS.canopyGuestModeEnabled
-        .launchDarklyEnabledUnavailableValue,
-    [CLIENT_FEATURE_FLAGS.canopyDesktopPrSplit.key]:
-      CLIENT_FEATURE_FLAGS.canopyDesktopPrSplit
-        .launchDarklyEnabledUnavailableValue,
-    [CLIENT_FEATURE_FLAGS.canopyDesktopSharedAutomationsWorkflowForm.key]:
-      CLIENT_FEATURE_FLAGS.canopyDesktopSharedAutomationsWorkflowForm
         .launchDarklyEnabledUnavailableValue,
     [CLIENT_FEATURE_FLAGS.canopyDesktopBillingSetupGate.key]:
       CLIENT_FEATURE_FLAGS.canopyDesktopBillingSetupGate
@@ -1633,29 +817,8 @@ export const CLIENT_FEATURE_FLAG_LAUNCHDARKLY_ENABLED_UNAVAILABLE_DEFAULTS: Clie
     [CLIENT_FEATURE_FLAGS.canopyDesktopChatFormat4Sweep.key]:
       CLIENT_FEATURE_FLAGS.canopyDesktopChatFormat4Sweep
         .launchDarklyEnabledUnavailableValue,
-    [CLIENT_FEATURE_FLAGS.canopyDesktopCursorHarness.key]:
-      CLIENT_FEATURE_FLAGS.canopyDesktopCursorHarness
-        .launchDarklyEnabledUnavailableValue,
-    [CLIENT_FEATURE_FLAGS.canopyDesktopCursorHarnessReleased.key]:
-      CLIENT_FEATURE_FLAGS.canopyDesktopCursorHarnessReleased
-        .launchDarklyEnabledUnavailableValue,
-    [CLIENT_FEATURE_FLAGS.canopyDesktopAntigravityHarness.key]:
-      CLIENT_FEATURE_FLAGS.canopyDesktopAntigravityHarness
-        .launchDarklyEnabledUnavailableValue,
     [CLIENT_FEATURE_FLAGS.canopyDesktopAntigravityHarnessReleased.key]:
       CLIENT_FEATURE_FLAGS.canopyDesktopAntigravityHarnessReleased
-        .launchDarklyEnabledUnavailableValue,
-    [CLIENT_FEATURE_FLAGS.canopyDesktopCopilotHarness.key]:
-      CLIENT_FEATURE_FLAGS.canopyDesktopCopilotHarness
-        .launchDarklyEnabledUnavailableValue,
-    [CLIENT_FEATURE_FLAGS.canopyDesktopCopilotHarnessReleased.key]:
-      CLIENT_FEATURE_FLAGS.canopyDesktopCopilotHarnessReleased
-        .launchDarklyEnabledUnavailableValue,
-    [CLIENT_FEATURE_FLAGS.canopyDesktopOpenCodeHarness.key]:
-      CLIENT_FEATURE_FLAGS.canopyDesktopOpenCodeHarness
-        .launchDarklyEnabledUnavailableValue,
-    [CLIENT_FEATURE_FLAGS.canopyDesktopOpenCodeHarnessReleased.key]:
-      CLIENT_FEATURE_FLAGS.canopyDesktopOpenCodeHarnessReleased
         .launchDarklyEnabledUnavailableValue,
     [CLIENT_FEATURE_FLAGS.canopyDesktopClaudeTuiWorkers.key]:
       CLIENT_FEATURE_FLAGS.canopyDesktopClaudeTuiWorkers
@@ -1669,9 +832,6 @@ export const CLIENT_FEATURE_FLAG_LAUNCHDARKLY_ENABLED_UNAVAILABLE_DEFAULTS: Clie
     [CLIENT_FEATURE_FLAGS.canopyDesktopClaudeModSurface.key]:
       CLIENT_FEATURE_FLAGS.canopyDesktopClaudeModSurface
         .launchDarklyEnabledUnavailableValue,
-    [CLIENT_FEATURE_FLAGS.canopyDesktopWorkspaceCodeGraph.key]:
-      CLIENT_FEATURE_FLAGS.canopyDesktopWorkspaceCodeGraph
-        .launchDarklyEnabledUnavailableValue,
     [CLIENT_FEATURE_FLAGS.canopyDesktopChatVisuals.key]:
       CLIENT_FEATURE_FLAGS.canopyDesktopChatVisuals
         .launchDarklyEnabledUnavailableValue,
@@ -1681,35 +841,14 @@ export const CLIENT_FEATURE_FLAG_LAUNCHDARKLY_ENABLED_UNAVAILABLE_DEFAULTS: Clie
     [CLIENT_FEATURE_FLAGS.canopyDesktopSuggestedPrompts.key]:
       CLIENT_FEATURE_FLAGS.canopyDesktopSuggestedPrompts
         .launchDarklyEnabledUnavailableValue,
-    [CLIENT_FEATURE_FLAGS.canopyDesktopStartPage.key]:
-      CLIENT_FEATURE_FLAGS.canopyDesktopStartPage
-        .launchDarklyEnabledUnavailableValue,
     [CLIENT_FEATURE_FLAGS.canopyDesktopSharedContainers.key]:
       CLIENT_FEATURE_FLAGS.canopyDesktopSharedContainers
         .launchDarklyEnabledUnavailableValue,
     [CLIENT_FEATURE_FLAGS.canopySharedContainerExternalSharing.key]:
       CLIENT_FEATURE_FLAGS.canopySharedContainerExternalSharing
         .launchDarklyEnabledUnavailableValue,
-    [CLIENT_FEATURE_FLAGS.canopyCloudAgents.key]:
-      CLIENT_FEATURE_FLAGS.canopyCloudAgents
-        .launchDarklyEnabledUnavailableValue,
-    [CLIENT_FEATURE_FLAGS.canopyActivationJourneyEnabled.key]:
-      CLIENT_FEATURE_FLAGS.canopyActivationJourneyEnabled
-        .launchDarklyEnabledUnavailableValue,
-    [CLIENT_FEATURE_FLAGS.canopyOrgProjectsEnabled.key]:
-      CLIENT_FEATURE_FLAGS.canopyOrgProjectsEnabled
-        .launchDarklyEnabledUnavailableValue,
     [CLIENT_FEATURE_FLAGS.canopySharedAutoModelRouting.key]:
       CLIENT_FEATURE_FLAGS.canopySharedAutoModelRouting
-        .launchDarklyEnabledUnavailableValue,
-    [CLIENT_FEATURE_FLAGS.canopySharedMcpAccountConnections.key]:
-      CLIENT_FEATURE_FLAGS.canopySharedMcpAccountConnections
-        .launchDarklyEnabledUnavailableValue,
-    [CLIENT_FEATURE_FLAGS.canopySharedSpaceNotificationSettings.key]:
-      CLIENT_FEATURE_FLAGS.canopySharedSpaceNotificationSettings
-        .launchDarklyEnabledUnavailableValue,
-    [CLIENT_FEATURE_FLAGS.canopyCloudDurableTerminals.key]:
-      CLIENT_FEATURE_FLAGS.canopyCloudDurableTerminals
         .launchDarklyEnabledUnavailableValue,
     [CLIENT_FEATURE_FLAGS.canopyDesktopCloudChats.key]:
       CLIENT_FEATURE_FLAGS.canopyDesktopCloudChats
@@ -1720,20 +859,8 @@ export const CLIENT_FEATURE_FLAG_LAUNCHDARKLY_ENABLED_UNAVAILABLE_DEFAULTS: Clie
     [CLIENT_FEATURE_FLAGS.canopyFreeAccessEnabled.key]:
       CLIENT_FEATURE_FLAGS.canopyFreeAccessEnabled
         .launchDarklyEnabledUnavailableValue,
-    [CLIENT_FEATURE_FLAGS.canopyDesktopAccountProxy.key]:
-      CLIENT_FEATURE_FLAGS.canopyDesktopAccountProxy
-        .launchDarklyEnabledUnavailableValue,
-    [CLIENT_FEATURE_FLAGS.canopyDesktopExternalAgentsMenu.key]:
-      CLIENT_FEATURE_FLAGS.canopyDesktopExternalAgentsMenu
-        .launchDarklyEnabledUnavailableValue,
     [CLIENT_FEATURE_FLAGS.canopyDesktopSlackOrchestratorRequests.key]:
       CLIENT_FEATURE_FLAGS.canopyDesktopSlackOrchestratorRequests
-        .launchDarklyEnabledUnavailableValue,
-    [CLIENT_FEATURE_FLAGS.canopyDesktopTelegramOrchestratorRequests.key]:
-      CLIENT_FEATURE_FLAGS.canopyDesktopTelegramOrchestratorRequests
-        .launchDarklyEnabledUnavailableValue,
-    [CLIENT_FEATURE_FLAGS.canopyDesktopDiscordOrchestratorRequests.key]:
-      CLIENT_FEATURE_FLAGS.canopyDesktopDiscordOrchestratorRequests
         .launchDarklyEnabledUnavailableValue,
     [CLIENT_FEATURE_FLAGS.canopyDesktopWebhookOrchestratorRequests.key]:
       CLIENT_FEATURE_FLAGS.canopyDesktopWebhookOrchestratorRequests
@@ -1743,24 +870,6 @@ export const CLIENT_FEATURE_FLAG_LAUNCHDARKLY_ENABLED_UNAVAILABLE_DEFAULTS: Clie
         .launchDarklyEnabledUnavailableValue,
     [CLIENT_FEATURE_FLAGS.canopyDesktopMemoryLearnFromChats.key]:
       CLIENT_FEATURE_FLAGS.canopyDesktopMemoryLearnFromChats
-        .launchDarklyEnabledUnavailableValue,
-    [CLIENT_FEATURE_FLAGS.canopyDesktopSkillSuggestions.key]:
-      CLIENT_FEATURE_FLAGS.canopyDesktopSkillSuggestions
-        .launchDarklyEnabledUnavailableValue,
-    [CLIENT_FEATURE_FLAGS.canopyDesktopDaemonFilesReads.key]:
-      CLIENT_FEATURE_FLAGS.canopyDesktopDaemonFilesReads
-        .launchDarklyEnabledUnavailableValue,
-    [CLIENT_FEATURE_FLAGS.canopyWebCoreClient.key]:
-      CLIENT_FEATURE_FLAGS.canopyWebCoreClient
-        .launchDarklyEnabledUnavailableValue,
-    [CLIENT_FEATURE_FLAGS.canopySharedAgentSecretRequests.key]:
-      CLIENT_FEATURE_FLAGS.canopySharedAgentSecretRequests
-        .launchDarklyEnabledUnavailableValue,
-    [CLIENT_FEATURE_FLAGS.canopySharedArtifacts.key]:
-      CLIENT_FEATURE_FLAGS.canopySharedArtifacts
-        .launchDarklyEnabledUnavailableValue,
-    [CLIENT_FEATURE_FLAGS.canopyVoiceFeatures.key]:
-      CLIENT_FEATURE_FLAGS.canopyVoiceFeatures
         .launchDarklyEnabledUnavailableValue,
     [CLIENT_FEATURE_FLAGS.canopySharedPhoneVoiceCalls.key]:
       CLIENT_FEATURE_FLAGS.canopySharedPhoneVoiceCalls
@@ -1778,8 +887,6 @@ export const CLIENT_FEATURE_FLAG_LAUNCHDARKLY_ENABLED_UNAVAILABLE_DEFAULTS: Clie
  */
 export const CLIENT_FEATURE_FLAG_LOCAL_ONLY_DEFAULTS: ClientFeatureFlagValues =
   {
-    [CLIENT_FEATURE_FLAGS.canopyAiGatewaySettingsEnabled.key]:
-      CLIENT_FEATURE_FLAGS.canopyAiGatewaySettingsEnabled.localOnlyDefaultValue,
     [CLIENT_FEATURE_FLAGS.canopyDesktopSplitStepOnboarding.key]:
       CLIENT_FEATURE_FLAGS.canopyDesktopSplitStepOnboarding
         .localOnlyDefaultValue,
@@ -1789,53 +896,8 @@ export const CLIENT_FEATURE_FLAG_LOCAL_ONLY_DEFAULTS: ClientFeatureFlagValues =
       CLIENT_FEATURE_FLAGS.canopyDesktopLabsLocalSandbox.localOnlyDefaultValue,
     [CLIENT_FEATURE_FLAGS.canopyDesktopLabsSidebar.key]:
       CLIENT_FEATURE_FLAGS.canopyDesktopLabsSidebar.localOnlyDefaultValue,
-    [CLIENT_FEATURE_FLAGS.canopyDesktopLabsActivityCard.key]:
-      CLIENT_FEATURE_FLAGS.canopyDesktopLabsActivityCard.localOnlyDefaultValue,
-    [CLIENT_FEATURE_FLAGS.canopyDesktopLabsMinimalLayout.key]:
-      CLIENT_FEATURE_FLAGS.canopyDesktopLabsMinimalLayout.localOnlyDefaultValue,
-    [CLIENT_FEATURE_FLAGS.canopyDesktopLabsCometSpinners.key]:
-      CLIENT_FEATURE_FLAGS.canopyDesktopLabsCometSpinners.localOnlyDefaultValue,
-    [CLIENT_FEATURE_FLAGS.canopyDesktopLabsChatTabPreviews.key]:
-      CLIENT_FEATURE_FLAGS.canopyDesktopLabsChatTabPreviews
-        .localOnlyDefaultValue,
-    [CLIENT_FEATURE_FLAGS.canopyDesktopLabsSubagentsView.key]:
-      CLIENT_FEATURE_FLAGS.canopyDesktopLabsSubagentsView.localOnlyDefaultValue,
-    [CLIENT_FEATURE_FLAGS.canopyDesktopLabsArchivedChatsCard.key]:
-      CLIENT_FEATURE_FLAGS.canopyDesktopLabsArchivedChatsCard
-        .localOnlyDefaultValue,
-    [CLIENT_FEATURE_FLAGS.canopyDesktopLabsCompactQueue.key]:
-      CLIENT_FEATURE_FLAGS.canopyDesktopLabsCompactQueue.localOnlyDefaultValue,
-    [CLIENT_FEATURE_FLAGS.canopyDesktopLabsProxyAccountCards.key]:
-      CLIENT_FEATURE_FLAGS.canopyDesktopLabsProxyAccountCards
-        .localOnlyDefaultValue,
-    [CLIENT_FEATURE_FLAGS.canopyDesktopLabsPrHoverCards.key]:
-      CLIENT_FEATURE_FLAGS.canopyDesktopLabsPrHoverCards.localOnlyDefaultValue,
-    [CLIENT_FEATURE_FLAGS.canopyDesktopLabsSmoothStreaming.key]:
-      CLIENT_FEATURE_FLAGS.canopyDesktopLabsSmoothStreaming
-        .localOnlyDefaultValue,
-    [CLIENT_FEATURE_FLAGS.canopyDesktopLabsDaemonFilesReads.key]:
-      CLIENT_FEATURE_FLAGS.canopyDesktopLabsDaemonFilesReads
-        .localOnlyDefaultValue,
-    [CLIENT_FEATURE_FLAGS.canopyDesktopLabsDaemonTerminals.key]:
-      CLIENT_FEATURE_FLAGS.canopyDesktopLabsDaemonTerminals
-        .localOnlyDefaultValue,
-    [CLIENT_FEATURE_FLAGS.canopyDesktopLabsDaemonCodeGraph.key]:
-      CLIENT_FEATURE_FLAGS.canopyDesktopLabsDaemonCodeGraph
-        .localOnlyDefaultValue,
-    [CLIENT_FEATURE_FLAGS.canopyDesktopLabsDaemonScripts.key]:
-      CLIENT_FEATURE_FLAGS.canopyDesktopLabsDaemonScripts.localOnlyDefaultValue,
-    [CLIENT_FEATURE_FLAGS.canopyDesktopLabsDaemonPipelines.key]:
-      CLIENT_FEATURE_FLAGS.canopyDesktopLabsDaemonPipelines
-        .localOnlyDefaultValue,
-    [CLIENT_FEATURE_FLAGS.canopyDesktopLabsOrchestratorPage.key]:
-      CLIENT_FEATURE_FLAGS.canopyDesktopLabsOrchestratorPage
-        .localOnlyDefaultValue,
     [CLIENT_FEATURE_FLAGS.canopyDesktopLabsBots.key]:
       CLIENT_FEATURE_FLAGS.canopyDesktopLabsBots.localOnlyDefaultValue,
-    [CLIENT_FEATURE_FLAGS.canopyDesktopLabsOverviewPage.key]:
-      CLIENT_FEATURE_FLAGS.canopyDesktopLabsOverviewPage.localOnlyDefaultValue,
-    [CLIENT_FEATURE_FLAGS.canopyDesktopLabsKanbanPage.key]:
-      CLIENT_FEATURE_FLAGS.canopyDesktopLabsKanbanPage.localOnlyDefaultValue,
     [CLIENT_FEATURE_FLAGS.canopyDesktopLabsStatisticsPage.key]:
       CLIENT_FEATURE_FLAGS.canopyDesktopLabsStatisticsPage
         .localOnlyDefaultValue,
@@ -1856,26 +918,12 @@ export const CLIENT_FEATURE_FLAG_LOCAL_ONLY_DEFAULTS: ClientFeatureFlagValues =
     [CLIENT_FEATURE_FLAGS.canopyPostHogAutocaptureEnabled.key]:
       CLIENT_FEATURE_FLAGS.canopyPostHogAutocaptureEnabled
         .localOnlyDefaultValue,
-    [CLIENT_FEATURE_FLAGS.canopySharedReleaseNotesEnabled.key]:
-      CLIENT_FEATURE_FLAGS.canopySharedReleaseNotesEnabled
-        .localOnlyDefaultValue,
     [CLIENT_FEATURE_FLAGS.canopyLedgerEnabled.key]:
       CLIENT_FEATURE_FLAGS.canopyLedgerEnabled.localOnlyDefaultValue,
-    [CLIENT_FEATURE_FLAGS.canopySharedClaudeModelFable5.key]:
-      CLIENT_FEATURE_FLAGS.canopySharedClaudeModelFable5.localOnlyDefaultValue,
     [CLIENT_FEATURE_FLAGS.canopyDigestsEnabled.key]:
       CLIENT_FEATURE_FLAGS.canopyDigestsEnabled.localOnlyDefaultValue,
-    [CLIENT_FEATURE_FLAGS.canopySharedCustomAgents.key]:
-      CLIENT_FEATURE_FLAGS.canopySharedCustomAgents.localOnlyDefaultValue,
     [CLIENT_FEATURE_FLAGS.canopyCloudSignInRequired.key]:
       CLIENT_FEATURE_FLAGS.canopyCloudSignInRequired.localOnlyDefaultValue,
-    [CLIENT_FEATURE_FLAGS.canopyGuestModeEnabled.key]:
-      CLIENT_FEATURE_FLAGS.canopyGuestModeEnabled.localOnlyDefaultValue,
-    [CLIENT_FEATURE_FLAGS.canopyDesktopPrSplit.key]:
-      CLIENT_FEATURE_FLAGS.canopyDesktopPrSplit.localOnlyDefaultValue,
-    [CLIENT_FEATURE_FLAGS.canopyDesktopSharedAutomationsWorkflowForm.key]:
-      CLIENT_FEATURE_FLAGS.canopyDesktopSharedAutomationsWorkflowForm
-        .localOnlyDefaultValue,
     [CLIENT_FEATURE_FLAGS.canopyDesktopBillingSetupGate.key]:
       CLIENT_FEATURE_FLAGS.canopyDesktopBillingSetupGate.localOnlyDefaultValue,
     [CLIENT_FEATURE_FLAGS.canopyRemoteWebPreview.key]:
@@ -1885,26 +933,8 @@ export const CLIENT_FEATURE_FLAG_LOCAL_ONLY_DEFAULTS: ClientFeatureFlagValues =
         .localOnlyDefaultValue,
     [CLIENT_FEATURE_FLAGS.canopyDesktopChatFormat4Sweep.key]:
       CLIENT_FEATURE_FLAGS.canopyDesktopChatFormat4Sweep.localOnlyDefaultValue,
-    [CLIENT_FEATURE_FLAGS.canopyDesktopCursorHarness.key]:
-      CLIENT_FEATURE_FLAGS.canopyDesktopCursorHarness.localOnlyDefaultValue,
-    [CLIENT_FEATURE_FLAGS.canopyDesktopCursorHarnessReleased.key]:
-      CLIENT_FEATURE_FLAGS.canopyDesktopCursorHarnessReleased
-        .localOnlyDefaultValue,
-    [CLIENT_FEATURE_FLAGS.canopyDesktopAntigravityHarness.key]:
-      CLIENT_FEATURE_FLAGS.canopyDesktopAntigravityHarness
-        .localOnlyDefaultValue,
     [CLIENT_FEATURE_FLAGS.canopyDesktopAntigravityHarnessReleased.key]:
       CLIENT_FEATURE_FLAGS.canopyDesktopAntigravityHarnessReleased
-        .localOnlyDefaultValue,
-    [CLIENT_FEATURE_FLAGS.canopyDesktopCopilotHarness.key]:
-      CLIENT_FEATURE_FLAGS.canopyDesktopCopilotHarness.localOnlyDefaultValue,
-    [CLIENT_FEATURE_FLAGS.canopyDesktopCopilotHarnessReleased.key]:
-      CLIENT_FEATURE_FLAGS.canopyDesktopCopilotHarnessReleased
-        .localOnlyDefaultValue,
-    [CLIENT_FEATURE_FLAGS.canopyDesktopOpenCodeHarness.key]:
-      CLIENT_FEATURE_FLAGS.canopyDesktopOpenCodeHarness.localOnlyDefaultValue,
-    [CLIENT_FEATURE_FLAGS.canopyDesktopOpenCodeHarnessReleased.key]:
-      CLIENT_FEATURE_FLAGS.canopyDesktopOpenCodeHarnessReleased
         .localOnlyDefaultValue,
     [CLIENT_FEATURE_FLAGS.canopyDesktopClaudeTuiWorkers.key]:
       CLIENT_FEATURE_FLAGS.canopyDesktopClaudeTuiWorkers.localOnlyDefaultValue,
@@ -1915,38 +945,19 @@ export const CLIENT_FEATURE_FLAG_LOCAL_ONLY_DEFAULTS: ClientFeatureFlagValues =
         .localOnlyDefaultValue,
     [CLIENT_FEATURE_FLAGS.canopyDesktopClaudeModSurface.key]:
       CLIENT_FEATURE_FLAGS.canopyDesktopClaudeModSurface.localOnlyDefaultValue,
-    [CLIENT_FEATURE_FLAGS.canopyDesktopWorkspaceCodeGraph.key]:
-      CLIENT_FEATURE_FLAGS.canopyDesktopWorkspaceCodeGraph
-        .localOnlyDefaultValue,
     [CLIENT_FEATURE_FLAGS.canopyDesktopChatVisuals.key]:
       CLIENT_FEATURE_FLAGS.canopyDesktopChatVisuals.localOnlyDefaultValue,
     [CLIENT_FEATURE_FLAGS.canopyBillingEnabled.key]:
       CLIENT_FEATURE_FLAGS.canopyBillingEnabled.localOnlyDefaultValue,
     [CLIENT_FEATURE_FLAGS.canopyDesktopSuggestedPrompts.key]:
       CLIENT_FEATURE_FLAGS.canopyDesktopSuggestedPrompts.localOnlyDefaultValue,
-    [CLIENT_FEATURE_FLAGS.canopyDesktopStartPage.key]:
-      CLIENT_FEATURE_FLAGS.canopyDesktopStartPage.localOnlyDefaultValue,
     [CLIENT_FEATURE_FLAGS.canopyDesktopSharedContainers.key]:
       CLIENT_FEATURE_FLAGS.canopyDesktopSharedContainers.localOnlyDefaultValue,
     [CLIENT_FEATURE_FLAGS.canopySharedContainerExternalSharing.key]:
       CLIENT_FEATURE_FLAGS.canopySharedContainerExternalSharing
         .localOnlyDefaultValue,
-    [CLIENT_FEATURE_FLAGS.canopyCloudAgents.key]:
-      CLIENT_FEATURE_FLAGS.canopyCloudAgents.localOnlyDefaultValue,
-    [CLIENT_FEATURE_FLAGS.canopyActivationJourneyEnabled.key]:
-      CLIENT_FEATURE_FLAGS.canopyActivationJourneyEnabled.localOnlyDefaultValue,
-    [CLIENT_FEATURE_FLAGS.canopyOrgProjectsEnabled.key]:
-      CLIENT_FEATURE_FLAGS.canopyOrgProjectsEnabled.localOnlyDefaultValue,
     [CLIENT_FEATURE_FLAGS.canopySharedAutoModelRouting.key]:
       CLIENT_FEATURE_FLAGS.canopySharedAutoModelRouting.localOnlyDefaultValue,
-    [CLIENT_FEATURE_FLAGS.canopySharedMcpAccountConnections.key]:
-      CLIENT_FEATURE_FLAGS.canopySharedMcpAccountConnections
-        .localOnlyDefaultValue,
-    [CLIENT_FEATURE_FLAGS.canopySharedSpaceNotificationSettings.key]:
-      CLIENT_FEATURE_FLAGS.canopySharedSpaceNotificationSettings
-        .localOnlyDefaultValue,
-    [CLIENT_FEATURE_FLAGS.canopyCloudDurableTerminals.key]:
-      CLIENT_FEATURE_FLAGS.canopyCloudDurableTerminals.localOnlyDefaultValue,
     [CLIENT_FEATURE_FLAGS.canopyDesktopCloudChats.key]:
       CLIENT_FEATURE_FLAGS.canopyDesktopCloudChats.localOnlyDefaultValue,
     [CLIENT_FEATURE_FLAGS.canopyDesktopCloudCopyInstalledSkills.key]:
@@ -1954,41 +965,17 @@ export const CLIENT_FEATURE_FLAG_LOCAL_ONLY_DEFAULTS: ClientFeatureFlagValues =
         .localOnlyDefaultValue,
     [CLIENT_FEATURE_FLAGS.canopyFreeAccessEnabled.key]:
       CLIENT_FEATURE_FLAGS.canopyFreeAccessEnabled.localOnlyDefaultValue,
-    [CLIENT_FEATURE_FLAGS.canopyDesktopAccountProxy.key]:
-      CLIENT_FEATURE_FLAGS.canopyDesktopAccountProxy.localOnlyDefaultValue,
     [CLIENT_FEATURE_FLAGS.canopyDesktopMemoryLearnFromChats.key]:
       CLIENT_FEATURE_FLAGS.canopyDesktopMemoryLearnFromChats
         .localOnlyDefaultValue,
-    [CLIENT_FEATURE_FLAGS.canopyDesktopSkillSuggestions.key]:
-      CLIENT_FEATURE_FLAGS.canopyDesktopSkillSuggestions.localOnlyDefaultValue,
-    [CLIENT_FEATURE_FLAGS.canopyDesktopDaemonFilesReads.key]:
-      CLIENT_FEATURE_FLAGS.canopyDesktopDaemonFilesReads.localOnlyDefaultValue,
-    [CLIENT_FEATURE_FLAGS.canopyWebCoreClient.key]:
-      CLIENT_FEATURE_FLAGS.canopyWebCoreClient.localOnlyDefaultValue,
-    [CLIENT_FEATURE_FLAGS.canopyDesktopExternalAgentsMenu.key]:
-      CLIENT_FEATURE_FLAGS.canopyDesktopExternalAgentsMenu
-        .localOnlyDefaultValue,
     [CLIENT_FEATURE_FLAGS.canopyDesktopSlackOrchestratorRequests.key]:
       CLIENT_FEATURE_FLAGS.canopyDesktopSlackOrchestratorRequests
-        .localOnlyDefaultValue,
-    [CLIENT_FEATURE_FLAGS.canopyDesktopTelegramOrchestratorRequests.key]:
-      CLIENT_FEATURE_FLAGS.canopyDesktopTelegramOrchestratorRequests
-        .localOnlyDefaultValue,
-    [CLIENT_FEATURE_FLAGS.canopyDesktopDiscordOrchestratorRequests.key]:
-      CLIENT_FEATURE_FLAGS.canopyDesktopDiscordOrchestratorRequests
         .localOnlyDefaultValue,
     [CLIENT_FEATURE_FLAGS.canopyDesktopWebhookOrchestratorRequests.key]:
       CLIENT_FEATURE_FLAGS.canopyDesktopWebhookOrchestratorRequests
         .localOnlyDefaultValue,
     [CLIENT_FEATURE_FLAGS.canopyDesktopWebhookWorkflows.key]:
       CLIENT_FEATURE_FLAGS.canopyDesktopWebhookWorkflows.localOnlyDefaultValue,
-    [CLIENT_FEATURE_FLAGS.canopySharedAgentSecretRequests.key]:
-      CLIENT_FEATURE_FLAGS.canopySharedAgentSecretRequests
-        .localOnlyDefaultValue,
-    [CLIENT_FEATURE_FLAGS.canopySharedArtifacts.key]:
-      CLIENT_FEATURE_FLAGS.canopySharedArtifacts.localOnlyDefaultValue,
-    [CLIENT_FEATURE_FLAGS.canopyVoiceFeatures.key]:
-      CLIENT_FEATURE_FLAGS.canopyVoiceFeatures.localOnlyDefaultValue,
     [CLIENT_FEATURE_FLAGS.canopySharedPhoneVoiceCalls.key]:
       CLIENT_FEATURE_FLAGS.canopySharedPhoneVoiceCalls.localOnlyDefaultValue,
   };
@@ -2011,25 +998,7 @@ export const LABS_EXPERIMENT_FLAG_KEYS: ReadonlySet<string> = new Set([
   CLIENT_FEATURE_FLAGS.canopyDesktopLabsEarlyAccess.key,
   CLIENT_FEATURE_FLAGS.canopyDesktopLabsLocalSandbox.key,
   CLIENT_FEATURE_FLAGS.canopyDesktopLabsSidebar.key,
-  CLIENT_FEATURE_FLAGS.canopyDesktopLabsActivityCard.key,
-  CLIENT_FEATURE_FLAGS.canopyDesktopLabsMinimalLayout.key,
-  CLIENT_FEATURE_FLAGS.canopyDesktopLabsCometSpinners.key,
-  CLIENT_FEATURE_FLAGS.canopyDesktopLabsChatTabPreviews.key,
-  CLIENT_FEATURE_FLAGS.canopyDesktopLabsSubagentsView.key,
-  CLIENT_FEATURE_FLAGS.canopyDesktopLabsArchivedChatsCard.key,
-  CLIENT_FEATURE_FLAGS.canopyDesktopLabsCompactQueue.key,
-  CLIENT_FEATURE_FLAGS.canopyDesktopLabsProxyAccountCards.key,
-  CLIENT_FEATURE_FLAGS.canopyDesktopLabsPrHoverCards.key,
-  CLIENT_FEATURE_FLAGS.canopyDesktopLabsSmoothStreaming.key,
-  CLIENT_FEATURE_FLAGS.canopyDesktopLabsDaemonFilesReads.key,
-  CLIENT_FEATURE_FLAGS.canopyDesktopLabsDaemonTerminals.key,
-  CLIENT_FEATURE_FLAGS.canopyDesktopLabsDaemonCodeGraph.key,
-  CLIENT_FEATURE_FLAGS.canopyDesktopLabsDaemonScripts.key,
-  CLIENT_FEATURE_FLAGS.canopyDesktopLabsDaemonPipelines.key,
-  CLIENT_FEATURE_FLAGS.canopyDesktopLabsOrchestratorPage.key,
   CLIENT_FEATURE_FLAGS.canopyDesktopLabsBots.key,
-  CLIENT_FEATURE_FLAGS.canopyDesktopLabsOverviewPage.key,
-  CLIENT_FEATURE_FLAGS.canopyDesktopLabsKanbanPage.key,
   CLIENT_FEATURE_FLAGS.canopyDesktopLabsStatisticsPage.key,
   CLIENT_FEATURE_FLAGS.canopyDesktopLabsAuditTrailPage.key,
   CLIENT_FEATURE_FLAGS.canopyDesktopLabsCustomizeDiscovery.key,

@@ -1,11 +1,8 @@
-import { isAgenticCoreEnabledByDeployment } from '@/lib/agentic-core/config';
 import { isCloudAgentsEnabledForBrowserUser } from '@/lib/feature-flags/cloud';
 import { isCloudGitEnabled } from '@/lib/cloud/cloud-git-enabled';
 import type { BrowserFeatureFlagUser } from '@/lib/feature-flags/context';
 import { isCanopyBillingEnabledForBrowserUser } from '@/lib/feature-flags/billing';
 import { isDigestsEnabled } from '@/lib/feature-flags/digests';
-import { isMcpRemoteControlEnabledForBrowserUser } from '@/lib/feature-flags/mcp-server';
-import { isCanopyOrgProjectsEnabledForBrowserUser } from '@/lib/feature-flags/org-projects';
 import type { ToolDefinition } from './types';
 
 type FeatureGatePredicate = (
@@ -13,9 +10,9 @@ type FeatureGatePredicate = (
 ) => Promise<boolean>;
 
 export const MCP_FEATURE_GATES = Object.freeze({
-  'cloud:agents': async (flagUser) =>
-    isAgenticCoreEnabledByDeployment() &&
-    (await isCloudAgentsEnabledForBrowserUser(flagUser)),
+  // The deployment kill switch and a configured Agentic Core, the same gate
+  // the cloud routes apply.
+  'cloud:agents': () => isCloudAgentsEnabledForBrowserUser(),
   'cloud:git': async () => isCloudGitEnabled(),
   billing: (flagUser) => isCanopyBillingEnabledForBrowserUser(flagUser),
   'digests:list': async () =>
@@ -35,12 +32,11 @@ export const MCP_FEATURE_GATES = Object.freeze({
     (await isDigestsEnabled('digest-detail-share')) ||
     (await isDigestsEnabled('org-digest-detail-share')) ||
     (await isDigestsEnabled('digest-list')),
-  // The organization projects rollout the project and repository routes apply.
-  'org:projects': (flagUser) =>
-    isCanopyOrgProjectsEnabledForBrowserUser(flagUser),
-  // Remote Control, in addition to the master MCP flag the connection already passed.
-  'remote:control': (flagUser) =>
-    isMcpRemoteControlEnabledForBrowserUser(flagUser),
+  // Always open: organization projects and the Remote Control tools no longer
+  // have a rollout flag. The gate IDs stay so the tool registrations keep
+  // their declarations; each tool's own account checks still apply.
+  'org:projects': async () => true,
+  'remote:control': async () => true,
 } satisfies Record<string, FeatureGatePredicate>);
 
 function isFeatureGateId(

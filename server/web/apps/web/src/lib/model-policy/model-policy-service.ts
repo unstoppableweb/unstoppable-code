@@ -10,10 +10,6 @@ import { loadModelPolicyForUser } from './model-policy-cache';
 import { resolveEnforcedSettingsForUser } from '@/lib/teams/team-service';
 import type { CurrentCanopyApiUser } from '@/lib/canopy-api-auth';
 import type { VerifiedWorkOwner } from '@/lib/work-owner/verified-work-owner';
-import {
-  isCanopyOrgProjectsEnabledForApiUser,
-  isCanopyOrgProjectsEnabledForBrowserUser,
-} from '@/lib/feature-flags/org-projects';
 import type { BrowserFeatureFlagUser } from '@/lib/feature-flags/context';
 import { loggerFor } from '@/lib/logger';
 
@@ -76,21 +72,14 @@ export function modelPoliciesForOwner(
   return selected.flatMap((entry) => entry.policies.filter(isModelPolicy));
 }
 
-export async function resolvePolicyOwner(
+export function resolvePolicyOwner(
   user: CurrentCanopyApiUser | BrowserFeatureFlagUser,
   verifiedOwner: VerifiedWorkOwner | undefined,
-  orgProjectsEnabled?: boolean,
 ): Promise<VerifiedWorkOwner | undefined> {
-  const enabled =
-    orgProjectsEnabled ??
-    (await ('apiKeyId' in user
-      ? isCanopyOrgProjectsEnabledForApiUser(user)
-      : isCanopyOrgProjectsEnabledForBrowserUser(user)));
-  if (!enabled) return undefined;
   if (!verifiedOwner) {
     logger.warn('model_enforcement_owner_unknown', { userId: user.id });
   }
-  return verifiedOwner;
+  return Promise.resolve(verifiedOwner);
 }
 
 /**

@@ -2,7 +2,7 @@
 // `core.workspace.cowork.update` at revision 2 takes `deletionRetentionDays`
 // and saves it as `PATCH /api/cloud/workspaces/[id]` does, through the same
 // parser and settings service, answering the stored settings as
-// `cloudSettings`. With canopy-web-core-client on, the settings dialog saves
+// `cloudSettings`. The settings dialog saves
 // retention over the real browser connection and takes its baseline from that
 // answer, as it does from the PATCH's `workspace`, with no PATCH sent.
 // Without a connection, or without revision 2, it sends today's PATCH.

@@ -14,11 +14,14 @@
 // and they are applied with Portal's own entity projection, so each panel
 // lists the rows a Portal session would.
 //
-// One `worktree.activityChanged` subscription per session re-reads the
-// worktrees shown when the computer announces a change (a pipeline run, a
+// One `worktree.activityChanged` subscription per session re-reads a worktree
+// asked for when the computer announces a change to it (a pipeline run, a
 // plan, a hook or script run, the summary) or this client made one (a log
-// read, a hook pause), at most a few times a second. Nothing is kept across a
-// reconnect: every opening is its own epoch.
+// read, a hook pause), at most once a second, with one read of a worktree at
+// a time. The shell asks for every listed worktree's scripts and pipelines,
+// so a change that names neither a project nor a worktree re-reads only the
+// few asked for most recently. Nothing is kept across a reconnect: every opening is its own
+// epoch.
 // ---------------------------------------------------------------------------
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
@@ -28,8 +31,13 @@ import {
   emptyRemoteControlShellState,
   type RemoteControlSessionShellState,
 } from '@/components/remote-control/remote-control-types';
+import {
+  rememberRecentWorktree,
+  WORKTREE_READ_TIMEOUT_MS,
+  withReadTimeout,
+} from '@/lib/remote-control-direct/computer-refresh';
 
-const CHANGE_REFRESH_MS = 300;
+const CHANGE_REFRESH_MS = 1_000;
 
 /** Panel scopes a state request may name for one worktree. */
 const ACTIVITY_SCOPES: ReadonlySet<unknown> = new Set([
@@ -138,39 +146,60 @@ export function useDirectActivityProjection(input: {
     }
     let cancelled = false;
     const watched = new Map<string, WorktreeKey>();
+    const recent = new Map<string, WorktreeKey>();
     const timers = new Map<string, ReturnType<typeof setTimeout>>();
-    // Reads of one worktree can overlap; only the latest one lands.
-    const latest = new Map<string, number>();
-    let sequence = 0;
-    const read = async (worktree: WorktreeKey): Promise<void> => {
-      sequence += 1;
-      const mine = sequence;
-      latest.set(keyOf(worktree), mine);
+    const readRows = async (worktree: WorktreeKey): Promise<ActivityRows> => {
       const { entities } = await child.query('worktree.activity', {
         projectId: worktree.workspaceLocalId,
         worktreeId: worktree.worktreeLocalId,
       });
-      if (cancelled || latest.get(keyOf(worktree)) !== mine) return;
-      const applied = entities.reduce(
-        (state, entity) => applyRemoteControlEntity(state, entity),
-        emptyRemoteControlShellState('active'),
+      return rowsOf(
+        entities.reduce(
+          (state, entity) => applyRemoteControlEntity(state, entity),
+          emptyRemoteControlShellState('active'),
+        ),
       );
-      setProjection((current) => ({
-        child,
-        epoch,
-        rows: {
-          ...(current !== null &&
-          current.child === child &&
-          current.epoch === epoch
-            ? current.rows
-            : {}),
-          [keyOf(worktree)]: { worktree, rows: rowsOf(applied) },
-        },
-      }));
+    };
+    // One read of a worktree at a time: a read asked for while one runs
+    // starts once it settles, so the latest change is still read.
+    const slots = new Map<string, { again: boolean }>();
+    const read = (worktree: WorktreeKey): void => {
+      const key = keyOf(worktree);
+      const running = slots.get(key);
+      if (running !== undefined) {
+        running.again = true;
+        return;
+      }
+      const slot = { again: false };
+      slots.set(key, slot);
+      // A read that times out frees the slot, and its late result is
+      // dropped so it can never replace a newer read's rows.
+      void withReadTimeout(readRows(worktree), WORKTREE_READ_TIMEOUT_MS)
+        .then((rows) => {
+          if (cancelled) return;
+          setProjection((current) => ({
+            child,
+            epoch,
+            rows: {
+              ...(current !== null &&
+              current.child === child &&
+              current.epoch === epoch
+                ? current.rows
+                : {}),
+              [key]: { worktree, rows },
+            },
+          }));
+        })
+        .catch(() => undefined)
+        .finally(() => {
+          if (slots.get(key) === slot) slots.delete(key);
+          if (slot.again && !cancelled) read(worktree);
+        });
     };
     const reader = (worktree: WorktreeKey): void => {
       watched.set(keyOf(worktree), worktree);
-      void read(worktree).catch(() => undefined);
+      rememberRecentWorktree(recent, keyOf(worktree), worktree);
+      read(worktree);
     };
     const refreshSoon = (worktree: WorktreeKey): void => {
       const key = keyOf(worktree);
@@ -179,12 +208,18 @@ export function useDirectActivityProjection(input: {
         key,
         setTimeout(() => {
           timers.delete(key);
-          if (!cancelled) void read(worktree).catch(() => undefined);
+          if (!cancelled) read(worktree);
         }, CHANGE_REFRESH_MS),
       );
     };
     const stop = child.subscribe('worktree.activityChanged', (event) => {
-      for (const worktree of watched.values()) {
+      // A notice that names a project re-reads that project's watched
+      // worktrees; one that names nothing re-reads only the recent few.
+      const candidates =
+        event.worktreeId === undefined && event.projectId === undefined
+          ? recent
+          : watched;
+      for (const worktree of candidates.values()) {
         if (
           (event.projectId === undefined ||
             event.projectId === worktree.workspaceLocalId) &&
@@ -201,6 +236,7 @@ export function useDirectActivityProjection(input: {
       stop();
       for (const timer of timers.values()) clearTimeout(timer);
       timers.clear();
+      slots.clear();
     };
   }, [served, child, epoch]);
 

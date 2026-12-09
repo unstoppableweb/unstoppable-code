@@ -4,7 +4,6 @@ import { parseJsonBody } from '@/lib/teams/route-support';
 import { parseSetOrgProjectPreferenceRequest } from '@/lib/tracked-workspaces/request-parsers';
 import {
   ORG_PROJECT_SMALL_BODY_MAX_BYTES,
-  requireOrgProjectsApiEnabled,
   trackedWorkspaceErrorResponse,
 } from '@/lib/tracked-workspaces/route-support';
 import { setPreference } from '@/lib/tracked-workspaces/tracked-workspace-mutations';
@@ -19,12 +18,6 @@ export const PUT = accountRoute(
     const authResult = await getCurrentSessionUser(request);
     if (!authResult.ok) {
       return authResult.response;
-    }
-    const disabled = await requireOrgProjectsApiEnabled(authResult.user, {
-      growth: false,
-    });
-    if (disabled) {
-      return disabled;
     }
     const parsedBody = await parseJsonBody(request, {
       maxBytes: ORG_PROJECT_SMALL_BODY_MAX_BYTES,

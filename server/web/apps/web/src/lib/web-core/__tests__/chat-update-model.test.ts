@@ -43,7 +43,7 @@ import { outcome, webCoreTestSession } from './outcome';
 // A cloud chat's model change over core.chat.update (CAN-6092): it answers
 // the model the chat now has, as PATCH /cloud/chats/<id> answers its chat,
 // so /chat adopts a gateway row's new Core id and the confirmed thinking
-// level and fast mode with canopy-web-core-client on.
+// level and fast mode over the web core connection.
 
 const definition = CORE_INSTRUCTION_DEFINITIONS['core.chat.update'];
 const session = webCoreTestSession(1);

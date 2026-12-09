@@ -2205,7 +2205,7 @@ export type NavigationPage =
   | 'workers'
   /**
    * Shared artifacts the person created or can open (CAN-8018); reachable
-   * only while `canopy-shared-artifacts` is on.
+   * only with a cloud account.
    */
   | 'shared-artifacts'
   /**

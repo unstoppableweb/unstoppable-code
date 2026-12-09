@@ -25,7 +25,6 @@ import {
   LIBRARY_ITEM_NOT_FOUND_MESSAGE,
   libraryApiUser,
   libraryKindSchema,
-  requireAgentCapability,
   type LibraryKind,
 } from './common';
 
@@ -278,16 +277,6 @@ export async function readLibraryItem(
 
   try {
     const apiUser = await libraryApiUser(context);
-    if (kind === 'agent') {
-      const capabilityError = await requireAgentCapability(
-        context,
-        'read',
-        apiUser,
-      );
-      if (capabilityError !== null)
-        return { ok: false, error: capabilityError };
-    }
-
     const loaded = await loadByKind(kind, id, apiUser);
     const item = detailOf(kind, loaded);
     if (item === null) {

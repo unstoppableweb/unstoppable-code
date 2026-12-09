@@ -1,7 +1,4 @@
 import { z } from 'zod';
-import type { BrowserFeatureFlagUser } from '@/lib/feature-flags/context';
-import { isCanopyOrgProjectsEnabledForBrowserUser } from '@/lib/feature-flags/org-projects';
-import { prisma } from '@/lib/prisma';
 import { TeamServiceError } from '@/lib/teams/team-permissions';
 import { TrackedWorkspaceServiceError } from '@/lib/tracked-workspaces/errors';
 import type { OrgProjectDetail } from '@canopy/protocol/org-projects';
@@ -56,46 +53,6 @@ export function projectCreateOutput(
     name: project.name,
     revision: project.revision,
   };
-}
-
-async function loadBrowserFeatureIdentity(
-  userId: number,
-  externalId: string,
-): Promise<BrowserFeatureFlagUser | null> {
-  const user = await prisma.user.findUnique({
-    where: { id: userId },
-    select: { externalId: true, email: true, name: true, role: true },
-  });
-  if (user === null || user.externalId !== externalId) return null;
-  return {
-    externalId: user.externalId,
-    email: user.email,
-    name: user.name,
-    role: user.role,
-  };
-}
-
-/** The MCP write mirrors the browser route's user-level rollout check. */
-export async function orgProjectCreationEnabled(user: {
-  id: number;
-  externalId: string;
-}): Promise<boolean> {
-  try {
-    const identity = await loadBrowserFeatureIdentity(user.id, user.externalId);
-    return (
-      identity !== null &&
-      (await isCanopyOrgProjectsEnabledForBrowserUser(identity))
-    );
-  } catch {
-    return false;
-  }
-}
-
-export function orgProjectCreationUnavailable(): ToolError {
-  return toolError(
-    'tool_disabled',
-    'Organization project creation is not available.',
-  );
 }
 
 /** Map service failures to bounded MCP errors without leaking implementation details. */

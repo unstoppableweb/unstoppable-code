@@ -8,7 +8,6 @@ import {
   revokeAgentPublicShare,
   serializeAgentError,
 } from '@/lib/agents/agent-service';
-import { isCanopySharedCustomAgentsEnabledForApiUser } from '@/lib/feature-flags/agents';
 import { v1Route } from '@/lib/observability/api-route';
 
 interface Context {
@@ -38,12 +37,6 @@ export const POST = v1Route(
   '[brandNamespace]/agents/[agentId]/public-share',
   async (request: Request, context: Context) =>
     authorized(request, context, async (user) => {
-      if (!(await isCanopySharedCustomAgentsEnabledForApiUser(user))) {
-        return Response.json(
-          { error: 'Shared custom agents are disabled.' },
-          { status: 403 },
-        );
-      }
       const { agentId } = await context.params;
       return Response.json({
         publicShare: await publishAgentPublicShare(user, agentId),

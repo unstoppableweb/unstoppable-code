@@ -256,7 +256,9 @@ export const SubagentsListRow = memo(function SubagentsListRow({
           ) : null}
         </ControlButton>
         {via && via.length > 0 ? (
-          <span className="min-w-0 w-1/3 shrink-0 truncate text-2xs fg-tertiary">
+          <span
+            className={`${REPLAY_MASK_CLASS} min-w-0 w-1/3 shrink-0 truncate text-2xs fg-tertiary`}
+          >
             {subagentViaLabel(via)}
           </span>
         ) : null}

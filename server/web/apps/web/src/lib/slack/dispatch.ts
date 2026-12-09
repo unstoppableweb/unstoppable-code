@@ -88,6 +88,7 @@ import {
   type ChannelSendRefusalClass,
 } from '@/lib/messaging-channels/core/dispatch';
 import type { SlackSessionOpenResult } from '@/lib/mcp-server/remotes/direct/slack-orchestrator';
+import type { SlackAttributionResolver } from './attribution';
 import type { SlackBotToken } from './bot-token';
 import type { SlackCopyContext } from './dispatch-copy';
 import type { SlackDispatchJob } from './dispatch-publisher';
@@ -107,6 +108,7 @@ import type {
   SlackAgentSessionStatusTarget,
   SlackApiResult,
   SlackDispatchMetadata,
+  SlackMessageBlock,
 } from './web-api';
 
 export { prepareSlackMentionText } from '@/lib/messaging-channels/adapters/slack/text';
@@ -175,6 +177,7 @@ export interface SlackDispatchSlackApi {
       readonly text: string;
       readonly threadTs?: string;
       readonly metadata?: SlackDispatchMetadata;
+      readonly blocks?: readonly SlackMessageBlock[];
     },
   ): Promise<SlackApiResult>;
   postEphemeral(
@@ -241,6 +244,8 @@ export interface SlackDispatchDeps {
   /** `getSlackBotToken`; null when the install is disabled. */
   botToken(teamId: string, appId: string): Promise<SlackBotToken | null>;
   readonly slack: SlackDispatchSlackApi;
+  /** The owner's attribution line on the greeting (CAN-9800). */
+  readonly attribution: SlackAttributionResolver;
   publishReply(job: SlackReplyJob): Promise<PublishResult>;
   decryptText(key: SlackEventKey, textEnc: string, keyVersion: string): string;
   readonly copy: SlackCopyContext;

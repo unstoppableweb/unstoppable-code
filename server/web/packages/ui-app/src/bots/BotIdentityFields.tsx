@@ -42,6 +42,12 @@ export interface BotIdentityFieldsProps {
   readonly nameRef?: Ref<HTMLInputElement>;
   /** Rendered between the name and the description (New Bot's template). */
   readonly afterName?: ReactNode;
+  /**
+   * Places the description and pinned projects, for a form that tucks them
+   * away (Migrate into a Bot's More options, CAN-9530). Unset, they follow
+   * the name.
+   */
+  readonly renderDetails?: (details: ReactNode) => ReactNode;
 }
 
 function nameMessage(error: NameError): string | null {
@@ -88,6 +94,7 @@ export function BotIdentityFields({
   testIdPrefix: prefix,
   nameRef,
   afterName,
+  renderDetails,
 }: BotIdentityFieldsProps): JSX.Element {
   const id = useId();
   const nameText = nameMessage(nameError);
@@ -132,6 +139,51 @@ export function BotIdentityFields({
         </div>
       </div>
       {afterName}
+      {(renderDetails ?? identity)(
+        <BotIdentityDetails
+          id={id}
+          prefix={prefix}
+          description={description}
+          descriptionText={descriptionText}
+          pins={pins}
+          projects={projects}
+          disabled={disabled}
+          onDescriptionChange={onDescriptionChange}
+          onPinsChange={onPinsChange}
+        />,
+      )}
+    </>
+  );
+}
+
+function identity(details: ReactNode): ReactNode {
+  return details;
+}
+
+/** The description and pinned projects. */
+function BotIdentityDetails({
+  id,
+  prefix,
+  description,
+  descriptionText,
+  pins,
+  projects,
+  disabled,
+  onDescriptionChange,
+  onPinsChange,
+}: {
+  readonly id: string;
+  readonly prefix: string;
+  readonly description: string;
+  readonly descriptionText: string | null;
+  readonly pins: readonly string[];
+  readonly projects: readonly BotIdentityProject[];
+  readonly disabled: boolean;
+  readonly onDescriptionChange: (description: string) => void;
+  readonly onPinsChange: (pins: readonly string[]) => void;
+}): JSX.Element {
+  return (
+    <>
       <FormField
         label={NEW_BOT_COPY.description}
         id={`${id}-description`}

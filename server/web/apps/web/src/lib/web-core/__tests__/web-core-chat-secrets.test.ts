@@ -13,7 +13,6 @@ const SHORT_CANARY = 'cn5ab';
 const mockCapabilities: { current: ('VIEW' | 'PROMPT')[] } = {
   current: ['VIEW', 'PROMPT'],
 };
-const mockFlag = { on: true };
 jest.mock('@/lib/cloud/cloud-chat-access', () => ({
   resolveCloudChatAccess: async () => ({
     actor: { isOwner: true, capabilities: mockCapabilities.current },
@@ -24,10 +23,6 @@ jest.mock('@/lib/cloud/cloud-chat-access', () => ({
       coreAgentSessionId: 'session-1',
     },
   }),
-}));
-jest.mock('@/lib/feature-flags/agent-secret-requests', () => ({
-  isAgentSecretRequestsEnabledFor: async (user: { isAnonymous: boolean }) =>
-    !user.isAnonymous && mockFlag.on,
 }));
 
 const mockSubmit = jest.fn();
@@ -186,7 +181,6 @@ beforeEach(() => {
   jest.clearAllMocks();
   mockLogged.length = 0;
   mockCapabilities.current = ['VIEW', 'PROMPT'];
-  mockFlag.on = true;
   mockSessionUser.current = session.user;
   mockSubmit.mockResolvedValue({
     interactionId: 'interaction-1',
@@ -251,7 +245,7 @@ describe('core.chat.secretRequest.submit', () => {
     expect(mockSubmit).not.toHaveBeenCalled();
   });
 
-  it('refuses a guest, a viewer who cannot send, and a person with the feature off', async () => {
+  it('refuses a guest and a viewer who cannot send', async () => {
     const guest = await call(
       'core.chat.secretRequest.submit',
       {
@@ -274,15 +268,6 @@ describe('core.chat.secretRequest.submit', () => {
     expect(await provide()).toMatchObject({
       ok: false,
       error: { kind: 'not_found', code: 'core.chat.secretRequest.notFound' },
-    });
-    mockCapabilities.current = ['VIEW', 'PROMPT'];
-    mockFlag.on = false;
-    expect(await provide()).toMatchObject({
-      ok: false,
-      error: {
-        kind: 'capability_unavailable',
-        code: 'core.chat.secretRequest.unavailable',
-      },
     });
     expect(mockSubmit).not.toHaveBeenCalled();
     expect(everythingVisible(guest)).not.toContain(CANARY);
@@ -371,16 +356,13 @@ describe('core.chat.secretRequest.submit', () => {
   });
 });
 
-describe('the rollout gate', () => {
-  it('lists the operations only for a signed-in person with the flag on', async () => {
+describe('the signed-in gate', () => {
+  it('lists the operations only for a signed-in person', async () => {
     for (const name of Object.keys(WEB_CORE_CHAT_SECRET_OPERATIONS)) {
       const available = operation(name).available;
       if (available === undefined) throw new Error(`${name} has no gate`);
       expect(await available(session)).toBe(true);
       expect(await available(guestSession)).toBe(false);
-      mockFlag.on = false;
-      expect(await available(session)).toBe(false);
-      mockFlag.on = true;
     }
   });
 });
@@ -823,7 +805,7 @@ describe('the send capability', () => {
     return new Request('https://canopy.test/', { headers });
   };
 
-  it('is announced only for a signed-in person whose client announced it, with the feature on', async () => {
+  it('is announced only for a signed-in person whose client announced it', async () => {
     expect(
       announcesSecretRequests(
         announcing('agent_tasks, secret_requests').headers,
@@ -847,9 +829,5 @@ describe('the send capability', () => {
       ),
     ).toBe(false);
     expect(await senderAnswersSecretRequests({ kind: 'api' })).toBe(false);
-    mockFlag.on = false;
-    expect(
-      await senderAnswersSecretRequests(sender(announcing('secret_requests'))),
-    ).toBe(false);
   });
 });

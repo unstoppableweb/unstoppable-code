@@ -17,8 +17,6 @@ import {
 } from '@canopy/protocol/canopy-core';
 import { allowedClientOrigins } from '@/lib/backend-api/config';
 import { requireBrandForRequest } from '@/lib/brand';
-import { buildBrowserUserFeatureFlagContext } from '@/lib/feature-flags/context';
-import { isMcpAccountConnectionsEnabledFor } from '@/lib/feature-flags/mcp-account-connections';
 import { loggerFor } from '@/lib/logger';
 import { getRequestOriginFromHeaders } from '@/lib/request-origin';
 import { getCurrentSessionUser, jsonError } from '@/lib/session-user';
@@ -130,13 +128,6 @@ export async function handleOrganizationRecommendedConnectorsList(
   const brand = await requireBrandForRequest(request);
   if (brand instanceof Response) return brand;
   try {
-    if (
-      !(await isMcpAccountConnectionsEnabledFor(
-        await buildBrowserUserFeatureFlagContext(auth.user),
-      ))
-    )
-      return errorBody(404, 'Not found');
-
     const url = new URL(request.url);
     const rawCursor = url.searchParams.get('cursor');
     const rawQuery = url.searchParams.get('query');
@@ -195,13 +186,6 @@ export async function handleOrganizationRecommendedConnectorProjects(
   const brand = await requireBrandForRequest(request);
   if (brand instanceof Response) return brand;
   try {
-    if (
-      !(await isMcpAccountConnectionsEnabledFor(
-        await buildBrowserUserFeatureFlagContext(auth.user),
-      ))
-    )
-      return errorBody(404, 'Not found');
-
     const body = await parseJsonBody(request, {
       maxBytes: MAX_PROJECTS_BODY_BYTES,
     });

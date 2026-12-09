@@ -1,7 +1,5 @@
 import { NextRequest } from 'next/server';
 import { z } from 'zod';
-import type { BrowserFeatureFlagUser } from '@/lib/feature-flags/context';
-import { isInviteLinksEnabledForBrowserUser } from '@/lib/feature-flags/invites';
 import {
   InviteServiceError,
   toInviteDisplayStatus,
@@ -65,14 +63,14 @@ export type OrganizationInvitationActorResult =
   | { ok: true; actor: OrganizationInvitationActor }
   | { ok: false; error: ToolError };
 
-/** Loads only server identity, feature state, and trusted origin. */
+/** Loads only server identity and trusted origin. */
 export async function loadOrganizationInvitationActor(
   context: ServerAuthorizedToolContext,
 ): Promise<OrganizationInvitationActorResult> {
   try {
     const user = await prisma.user.findUnique({
       where: { id: context.user.id },
-      select: { externalId: true, email: true, name: true, role: true },
+      select: { externalId: true, name: true },
     });
     if (user === null || user.externalId !== context.user.externalId) {
       return {
@@ -80,22 +78,6 @@ export async function loadOrganizationInvitationActor(
         error: toolError(
           'internal_error',
           'The organization invitation could not be completed.',
-        ),
-      };
-    }
-
-    const flagUser: BrowserFeatureFlagUser = {
-      externalId: user.externalId,
-      email: user.email,
-      name: user.name,
-      role: user.role,
-    };
-    if (!(await isInviteLinksEnabledForBrowserUser(flagUser))) {
-      return {
-        ok: false,
-        error: toolError(
-          'tool_disabled',
-          'Organization invitations are not available for this account.',
         ),
       };
     }

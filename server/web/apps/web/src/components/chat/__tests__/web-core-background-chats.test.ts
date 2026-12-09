@@ -19,7 +19,7 @@ import {
   type WebCoreBackgroundChatsState,
 } from '../web-core-background-chats';
 
-// With `canopy-web-core-client` on, only the chats that need a REST binding
+// Over the web core connection, only the chats that need a REST binding
 // keep one; a background cowork chat's rail state comes from the web core's
 // task list instead (CAN-6092).
 

@@ -707,6 +707,17 @@ export const ENV_SETTINGS = {
     'web-core',
     'Web core host ID (the cluster or region). Required in production under `hosted`; `selfhost` derives `selfhost`.',
   ),
+  // Per-client web core open cap; open-limit.ts reads the same defaults.
+  CANOPY_WEB_CORE_OPEN_WINDOW_SECONDS: setting(
+    'web-core',
+    'Window, in seconds, over which web core connection opens are counted per client, per server process.',
+    { parse: integerBetween(1, 3_600), default: '60' },
+  ),
+  CANOPY_WEB_CORE_OPEN_MAX_PER_CLIENT: setting(
+    'web-core',
+    'Web core connections one client (desktop key or browser session) may open within the window, per server process, before further opens get 429. 0 turns the cap off.',
+    { parse: integerBetween(0, 100_000), default: '60' },
+  ),
 
   // Device and pipeline relays ---------------------------------------------
   DEVICE_RELAY_URL: setting(

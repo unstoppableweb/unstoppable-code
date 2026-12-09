@@ -9,6 +9,7 @@ import {
   type ReactNode,
 } from 'react';
 import { AnsiUp } from 'ansi_up';
+import { ansiLineHtml } from './ansi-line-html';
 import { highlightAnsiHtml } from './ansi-search-highlight';
 import { REPLAY_BLOCK_CLASS } from '../lib/replay-privacy';
 
@@ -217,7 +218,7 @@ function computeNextCache(
       for (let i = prevLen; i < lines.length; i++) {
         newHtml.push({
           id: nextId++,
-          html: prev.ansiUp.ansi_to_html(lines[i]) || '\u00A0',
+          html: ansiLineHtml(prev.ansiUp, lines[i]),
         });
       }
       const htmlLines =
@@ -238,7 +239,7 @@ function computeNextCache(
       for (let i = overlap; i < lines.length; i++) {
         newHtml.push({
           id: nextId++,
-          html: prev.ansiUp.ansi_to_html(lines[i]) || '\u00A0',
+          html: ansiLineHtml(prev.ansiUp, lines[i]),
         });
       }
       return {
@@ -255,7 +256,7 @@ function computeNextCache(
   let nextId = 0;
   const htmlLines = lines.map((line) => ({
     id: nextId++,
-    html: au.ansi_to_html(line) || '\u00A0',
+    html: ansiLineHtml(au, line),
   }));
   return { prevLines: lines, htmlLines, nextId, ansiUp: au };
 }

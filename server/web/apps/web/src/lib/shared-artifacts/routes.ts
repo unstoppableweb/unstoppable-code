@@ -18,10 +18,6 @@ import {
 import { CANOPY_API_KEY_PREFIX, getBearerToken } from '@/lib/api-keys';
 import { getCurrentCanopyApiUser } from '@/lib/canopy-api-auth';
 import { resolveTrustedClientIp } from '@/lib/client-ip';
-import {
-  isSharedArtifactsEnabledFor,
-  isSharedArtifactsEnabledForAnonymousVisitor,
-} from '@/lib/feature-flags/shared-artifacts';
 import { loggerFor } from '@/lib/logger';
 import { prisma } from '@/lib/prisma';
 import { getRequestOriginFromHeaders } from '@/lib/request-origin';
@@ -486,8 +482,6 @@ export async function handleSharedArtifactUpload(
   const user = await loadCurrentAccountUser(api.user.id);
   if (user === null || user.status !== 'ACTIVE' || user.isAnonymous)
     return json(403, { error: 'Forbidden' });
-  if (!(await isSharedArtifactsEnabledFor(user)))
-    return json(404, { error: 'Not found' });
   if (isSharedArtifactPublicationDisabled())
     return json(403, {
       error: 'Publishing is paused',
@@ -589,7 +583,7 @@ export async function handleSharedArtifactReport(
         { 'retry-after': String(userLimited.retryAfterSeconds) },
       );
   }
-  // The same predicates and flag rules as the share page (P5, P12, P13).
+  // The same predicates and account rules as the share page (P5, P12, P13).
   const visible = await readSharedArtifactForPage(viewer, body.artifactId);
   if (visible === null) return json(404, { error: 'Not found' });
   const artifactLimited = sharedArtifactReportArtifactLimiter.consume(
@@ -808,8 +802,8 @@ async function signedOutGet(
       'invalid_argument',
       'Invalid core.sharedArtifact.get params.',
     );
-  // The share page's own read (P5, P13): the publisher's flag and the public
-  // link decide; anything else is indistinguishable from a missing artifact.
+  // The share page's own read (P5, P13): the publisher's account and the
+  // public link decide; anything else is indistinguishable from a missing artifact.
   const artifact = await readSharedArtifactForPage(
     null,
     parsed.data.artifactId.toLowerCase(),
@@ -823,8 +817,8 @@ async function signedOutGet(
  * as JSON, dispatched in process to the web core's `core.sharedArtifact.*`
  * handlers with their grants, availability gates and keyed idempotency. The
  * browser and desktop path until CAN-4094 moves them onto the web core
- * connection; unlike the connection it does not depend on
- * `canopy-cloud-agents`. Answers `200 { result }` or `{ error }` carrying the
+ * connection; unlike the connection it does not depend on the cloud
+ * surface's Agentic Core settings. Answers `200 { result }` or `{ error }` carrying the
  * protocol error payload, with the status in
  * {@link SHARED_ARTIFACT_OPERATION_STATUS}.
  */
@@ -865,23 +859,10 @@ export async function handleSharedArtifactOperation(
   const caller = await resolveOperationCaller(request);
   if (caller.type === 'refused') return caller.response;
 
-  // The flag before any read, the signed-out read included. Answers 404 as
-  // the sibling routes do, with a kind a client can tell from a missing
+  // A guest's session gets no shared artifacts, before any read. Answers 404
+  // as the sibling routes do, with a kind a client can tell from a missing
   // artifact.
-  let enabled: boolean;
-  try {
-    enabled =
-      caller.type === 'nobody'
-        ? await isSharedArtifactsEnabledForAnonymousVisitor()
-        : await isSharedArtifactsEnabledFor(caller.session.user);
-  } catch (error) {
-    logger.warn(
-      'Shared artifact flag could not be evaluated',
-      safeErrorMeta(error),
-    );
-    enabled = false;
-  }
-  if (!enabled)
+  if (caller.type === 'session' && caller.session.user.isAnonymous)
     return operationRefusal(
       'capability_unavailable',
       'Shared artifacts are unavailable.',

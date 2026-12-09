@@ -10,8 +10,6 @@ import {
 } from '@modelcontextprotocol/server';
 import { ToolSchema } from '@modelcontextprotocol/core';
 import { getDefaultBrand, resolveBrandById } from '@/lib/brand';
-import { buildBrowserUserFeatureFlagContext } from '@/lib/feature-flags/context';
-import { isMcpServerEnabledFor } from '@/lib/feature-flags/mcp-server';
 import { loggerFor } from '@/lib/logger';
 import {
   readBoundedRequestText,
@@ -414,21 +412,6 @@ export async function handleMcpEndpointRequest(
     registry,
     openFeatureGates,
   };
-
-  let enabled = false;
-  try {
-    enabled = await isMcpServerEnabledFor(
-      await buildBrowserUserFeatureFlagContext(principal.flagUser),
-    );
-  } catch {
-    enabled = false;
-  }
-  if (!enabled) {
-    return new Response('Not found', {
-      status: 404,
-      headers: { 'Cache-Control': 'no-store' },
-    });
-  }
 
   let text: string;
   try {

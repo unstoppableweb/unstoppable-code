@@ -606,6 +606,9 @@ export function createPersonalOrganizationUpgradeStore({
      * request captured, re-reads the record, and applies `change` to the store
      * and saves it only while the record still names that owner. Once another
      * tab's run has taken the record over, the result is dropped from both.
+     * A clear removes only a record that names `owner` (CAN-8598): a run
+     * whose own write was rejected keeps the older run's record it failed to
+     * replace, and its progress stays in memory only.
      */
     const commitRun = (
       owner: RunOwner,
@@ -614,7 +617,8 @@ export function createPersonalOrganizationUpgradeStore({
     ): boolean => {
       if (!ownsRecord(owner)) return false;
       change?.();
-      save(clear);
+      const saved = clear ? (recovery?.read() ?? null) : null;
+      if (saved === null || names(saved, owner)) save(clear);
       return true;
     };
     /** An explicit submission: the one write that may replace another run's record. */

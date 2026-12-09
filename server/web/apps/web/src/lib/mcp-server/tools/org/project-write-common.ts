@@ -2,9 +2,6 @@ import type {
   OrgProjectDetail,
   OrgProjectGrant,
 } from '@canopy/protocol/org-projects';
-import type { BrowserFeatureFlagUser } from '@/lib/feature-flags/context';
-import { isCanopyOrgProjectsEnabledForBrowserUser } from '@/lib/feature-flags/org-projects';
-import { prisma } from '@/lib/prisma';
 import { TeamServiceError } from '@/lib/teams/team-permissions';
 import {
   AuthorizedOrgProjectDetailLoadError,
@@ -64,30 +61,6 @@ export async function resolveAuthorizedOrgProject(
     };
   } catch (error) {
     return { ok: false, error: mapProjectWriteError(error) };
-  }
-}
-
-/** Return only a current browser flag identity; an unavailable flag fails closed. */
-export async function orgProjectGrowthEnabled(
-  context: ServerAuthorizedToolContext,
-): Promise<boolean> {
-  try {
-    const user = await prisma.user.findUnique({
-      where: { id: context.user.id },
-      select: { externalId: true, email: true, name: true, role: true },
-    });
-    if (user === null || user.externalId !== context.user.externalId) {
-      return false;
-    }
-    const featureUser: BrowserFeatureFlagUser = {
-      externalId: user.externalId,
-      email: user.email,
-      name: user.name,
-      role: user.role,
-    };
-    return await isCanopyOrgProjectsEnabledForBrowserUser(featureUser);
-  } catch {
-    return false;
   }
 }
 
@@ -169,25 +142,6 @@ export const PROJECT_CONFIRMATION_TARGET_RESOLVERS = [
   },
   ORGANIZATION_TARGET_RESOLVER,
 ] as const;
-
-function grantKey(grant: OrgProjectGrant): string {
-  switch (grant.principal.type) {
-    case 'user':
-      return `user:${grant.principal.userId}`;
-    case 'team':
-      return `team:${grant.principal.teamId}`;
-    case 'organization':
-      return 'organization';
-  }
-}
-
-export function grantsAddPrincipal(
-  current: readonly OrgProjectGrant[],
-  next: readonly OrgProjectGrant[],
-): boolean {
-  const currentPrincipals = new Set(current.map(grantKey));
-  return next.some((grant) => !currentPrincipals.has(grantKey(grant)));
-}
 
 /** Mirrors the service's private-project share confirmation condition. */
 export function requiresPrivateShareConfirmation(

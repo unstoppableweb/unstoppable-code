@@ -12,7 +12,6 @@ import type { CurrentAccountUser } from '@/lib/account/auth-gate-service';
 import { isDigestsEnabled } from '@/lib/feature-flags/digests';
 import { isRemoteControlAvailable } from '@/lib/feature-flags/remote-control-availability';
 import { listsAccountLabs } from '@/lib/experiments/account-labs';
-import { isAiGatewaySettingsEnabled } from '@/lib/feature-flags/ai-gateway';
 import { isCloudManagedDelegationEnabledFor } from '@/lib/feature-flags/cloud-managed-delegation';
 import { readAiGatewayPageData } from '@/lib/model-gateway/page-data';
 import { readModelProvidersPageData } from '@/lib/model-provider-keys/page-data';
@@ -447,16 +446,13 @@ async function loadOrganizationSettingsPageData(
       ),
     );
   }
-  const [team, aiGatewayEnabled] = await Promise.all([
-    reader.readTeam(true),
-    isAiGatewaySettingsEnabled(settingsFlagUser(reader.viewer)),
-  ]);
+  const team = await reader.readTeam(true);
   // Personal's only Settings page is AI gateway.
   if (
     team.status === 'ok' &&
     team.data.isPersonal === true &&
     !canAccessAiGatewaySettings({
-      aiGatewayEnabled,
+      aiGatewayEnabled: true,
       viewerRole: team.data.detail.viewerRole,
     })
   )
@@ -465,7 +461,7 @@ async function loadOrganizationSettingsPageData(
   return outcome.status === 'ok'
     ? settingsReadOk({
         ...outcome.data,
-        data: { ...outcome.data.data, aiGatewayEnabled },
+        data: { ...outcome.data.data, aiGatewayEnabled: true },
       })
     : outcome;
 }

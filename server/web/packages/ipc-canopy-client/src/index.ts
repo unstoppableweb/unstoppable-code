@@ -32,5 +32,7 @@ export {
   intersectCanopyCapabilities,
   type CapabilityLimit,
 } from './capabilities';
+// A paired chat's delegate pages read through that computer (CAN-9185).
+export { createChannelTranscriptReadClient } from './transcript-reads';
 export type { WireFileTreeRoot } from './wire';
 export { languageForPath } from './projections';

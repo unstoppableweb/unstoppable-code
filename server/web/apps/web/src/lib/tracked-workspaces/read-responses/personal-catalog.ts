@@ -1,5 +1,4 @@
-import { isCanopyOrgProjectsEnabledForBrowserUser } from '@/lib/feature-flags/org-projects';
-import { getCurrentSessionUser, jsonError } from '@/lib/session-user';
+import { getCurrentSessionUser } from '@/lib/session-user';
 import { bearerErrorResponse } from '@/lib/tracked-workspaces/bearer-support';
 import { listPersonalCatalog } from '@/lib/tracked-workspaces/personal-catalog-service';
 
@@ -13,8 +12,6 @@ export async function respondPersonalCatalog(
 ): Promise<Response> {
   const auth = await getCurrentSessionUser(request);
   if (!auth.ok) return auth.response;
-  if (!(await isCanopyOrgProjectsEnabledForBrowserUser(auth.user)))
-    return jsonError(404, 'Not found');
   try {
     return Response.json(
       { projects: await listPersonalCatalog(auth.user) },

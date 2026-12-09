@@ -35,7 +35,7 @@ import { resolveCloudDocumentBytes } from '../document-bytes';
 import { cloudSandboxFileRootId } from '@canopy/protocol/cloud-session';
 
 // The browser's cloud chat attachment and workspace file uploads and deletes
-// (CAN-6108): with a web core connection (canopy-web-core-client on) they go
+// (CAN-6108): with a web core connection they go
 // over worker.artifact.* on the real browser connection against a test web
 // core; without one, over their /api/cloud routes, unchanged.
 

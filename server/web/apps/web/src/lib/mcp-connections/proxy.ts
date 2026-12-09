@@ -4,7 +4,6 @@ import {
 } from '@/lib/canopy-api-auth';
 import { requireBrandForRequest } from '@/lib/brand';
 import { buildBrowserUserFeatureFlagContext } from '@/lib/feature-flags/context';
-import { isMcpAccountConnectionsEnabledFor } from '@/lib/feature-flags/mcp-account-connections';
 import { isDesktopCloudChatsEnabledFor } from '@/lib/feature-flags/desktop-cloud-chats';
 import { acquireMcpStream } from './active-streams';
 import { consumeMcpRateLimit } from '@/lib/mcp/google-calendar/rate-limit';
@@ -587,12 +586,6 @@ async function forward(
     requiredScope: 'mcp-proxy',
   });
   if (!auth.ok) return errorResponse(auth.error, auth.status);
-  if (
-    !(await isMcpAccountConnectionsEnabledFor(
-      await buildBrowserUserFeatureFlagContext(auth.user),
-    ))
-  )
-    return errorResponse('not_found', 404);
   const catalogBrand = await proxyCatalogBrand(
     request,
     routeId,

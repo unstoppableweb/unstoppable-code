@@ -74,7 +74,7 @@ export type ConsentDecision = ExternalAgentAccessDecision;
  *   sameAuthorization(snapshot, request) → boolean
  *
  * Implemented in `consent-approval.ts`:
- *   approveAuthorization({ user: { id, externalId }, request, decision, remoteControlEnabled, now? })
+ *   approveAuthorization({ user: { id, externalId }, request, decision, label, now? })
  *     → Promise<{ ok: true; location: string } | { ok: false; error: 'invalid_policy' | 'conflict' }>
  *   denyAuthorizationLocation(request) → string  (error=access_denied, state, iss)
  */

@@ -184,6 +184,11 @@ export interface PanelTabContextMenuProps {
   getArchiveAction?: (
     tab: PanelTabModel,
   ) => { readonly label: string; readonly onSelect: () => void } | undefined;
+  /**
+   * Host rows for this tab, in their own group at the top of the menu (the
+   * desktop Activity tab's Move to chat). Absent leaves the menu unchanged.
+   */
+  getLeadingActions?: (tab: PanelTabModel) => readonly TabContextMenuItem[];
 }
 
 const SPLIT_DIRECTIONS: readonly PanelSplitDirection[] = [
@@ -243,6 +248,7 @@ export function PanelTabContextMenu({
   tabStyle = 'classic',
   fileActionsFirst = false,
   getArchiveAction,
+  getLeadingActions,
 }: PanelTabContextMenuProps): JSX.Element | null {
   // Classic tabs in a fixed layout keep the single Close item.
   const closeOnly = layoutLocked && tabStyle !== 'fill';
@@ -581,7 +587,10 @@ export function PanelTabContextMenu({
         startPageItems,
         closeItems,
       ]);
-  const items: TabContextMenuItem[] = groups
+  const items: TabContextMenuItem[] = [
+    [...(getLeadingActions?.(tab) ?? [])],
+    ...groups,
+  ]
     .filter((group) => group.length > 0)
     .flatMap((group, groupIndex) =>
       group.map((item, index) =>

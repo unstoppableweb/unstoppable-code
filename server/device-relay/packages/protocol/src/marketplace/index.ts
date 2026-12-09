@@ -24,6 +24,7 @@ export const MARKETPLACE_PUBLIC_SHARE_PREFIXES = {
   pipeline: '/portal/plugins/pipelines/shared',
   collection: '/portal/plugins/collections/shared',
   agent: '/portal/plugins/agents',
+  bot: '/portal/plugins/bots',
   automation: '/portal/plugins/workflows',
   blueprint: '/portal/plugins/project-templates',
 } as const;

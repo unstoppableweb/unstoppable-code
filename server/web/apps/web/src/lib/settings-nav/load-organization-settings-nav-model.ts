@@ -1,4 +1,3 @@
-import { isAiGatewaySettingsEnabled } from '@/lib/feature-flags/ai-gateway';
 import 'server-only';
 import { cache } from 'react';
 import { headers } from 'next/headers';
@@ -18,7 +17,6 @@ import {
 import { isCanopyBillingEnabledForBrowserUser } from '@/lib/feature-flags/billing';
 import { isOrganizationMemoryEnabled } from '@/lib/feature-flags/organization-memory';
 import { isOrganizationTranscriptBrowserEnabled } from '@/lib/feature-flags/organization-transcripts';
-import { isCanopyOrgProjectsEnabledForBrowserUser } from '@/lib/feature-flags/org-projects';
 import { isDigestsEnabled } from '@/lib/feature-flags/digests';
 import {
   LEGACY_FREE_ACCESS,
@@ -83,16 +81,12 @@ export async function readOrganizationSettingsNavData(
       billingEnabled,
       memoryEnabled,
       digestsEnabled,
-      projectsEnabled,
-      aiGatewayEnabled,
       transcriptsEnabled,
     ] = await Promise.all([
       getOrganizationDetail(user, orgId, { allowPersonal: true }),
       isCanopyBillingEnabledForBrowserUser(user),
       isOrganizationMemoryEnabled(orgId),
       isDigestsEnabled('org-digest-list'),
-      isCanopyOrgProjectsEnabledForBrowserUser(user),
-      isAiGatewaySettingsEnabled(user),
       isOrganizationTranscriptBrowserEnabled(orgId),
     ]);
 
@@ -101,11 +95,11 @@ export async function readOrganizationSettingsNavData(
     return {
       detail,
       // Personal's AI gateway is its owner's account gateway.
-      aiGatewayEnabled,
+      aiGatewayEnabled: true,
       billingEnabled: !isPersonal && billingEnabled,
       memoryEnabled: !isPersonal && memoryEnabled,
       digestsEnabled: !isPersonal && digestsEnabled,
-      projectsEnabled: !isPersonal && projectsEnabled,
+      projectsEnabled: !isPersonal,
       transcriptsEnabled: !isPersonal && transcriptsEnabled,
       // There is no subscription to keep, so billing never asks for a card.
       billingNeedsAttention: false,

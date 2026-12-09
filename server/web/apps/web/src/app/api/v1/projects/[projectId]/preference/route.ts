@@ -17,7 +17,7 @@ interface RouteContext {
 export const PUT = v1Route(
   'projects/[projectId]/preference',
   async (request: Request, context: RouteContext): Promise<Response> => {
-    const auth = await requireOrgProjectsApiUser(request, { growth: false });
+    const auth = await requireOrgProjectsApiUser(request);
     if (!auth.ok) return auth.response;
     const rateLimit = consumeOrgProjectBearerRateLimit(
       auth.user.id,

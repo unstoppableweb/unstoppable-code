@@ -5,12 +5,12 @@ import {
 } from '@/lib/cloud/agent-secret-wire';
 
 /*
- * Whether this browser answers agent secret requests in cloud chats
- * (`canopy-shared-agent-secret-requests`, evaluated by the server for the
- * signed-in person and handed to the chat page). While it is on, each send
- * announces `secret_requests` so Agentic Core may offer the agent its
- * secret tools, and a request shows its form; while it is off, nothing is
- * announced and a request that still arrives shows locked.
+ * Whether this browser answers agent secret requests in cloud chats: a
+ * signed-in person can, a guest can't (the server decides and hands it to
+ * the chat page). While it is on, a request shows its form; while it is
+ * off, a request that still arrives shows locked. Each send announces
+ * `secret_requests` either way: the server forwards it to Agentic Core only
+ * for a signed-in sender.
  */
 
 let enabled = false;
@@ -45,9 +45,9 @@ const ANNOUNCED: Readonly<Record<string, string>> = {
   [AGENT_CONVERSATION_CAPABILITIES_HEADER]: SECRET_REQUESTS_CAPABILITY,
 };
 
-/** The capability header a send carries while the feature is on. */
+/** The capability header every send carries. */
 export function secretRequestCapabilityHeaders(): Readonly<
   Record<string, string>
 > {
-  return enabled ? ANNOUNCED : {};
+  return ANNOUNCED;
 }

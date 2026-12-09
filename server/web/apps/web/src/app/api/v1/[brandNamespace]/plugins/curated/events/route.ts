@@ -11,15 +11,7 @@ interface RouteContext {
   params: Promise<{ brandNamespace: string }>;
 }
 
-/**
- * Records a curated plugin install reported by the desktop.
- *
- * Deliberately NOT gated on `isCuratedPluginCatalogEnabled()`. The launch flag
- * hides the catalog, so with it off there is nothing to install and no events
- * arrive anyway; gating here would instead mean silently discarding real
- * installs during any transient LaunchDarkly outage — losing exactly the data
- * this endpoint exists to capture, in a way nothing would surface.
- */
+/** Records a curated plugin install reported by the desktop. */
 export const POST = v1Route(
   '[brandNamespace]/plugins/curated/events',
   async (request: Request, { params }: RouteContext): Promise<Response> => {

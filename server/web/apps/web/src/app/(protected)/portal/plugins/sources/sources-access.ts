@@ -4,7 +4,6 @@ import { getSystemMarketplaceCatalog } from '@/lib/plugin-marketplaces/marketpla
 import { PUBLIC_SYSTEM_IDS } from '@/lib/plugin-marketplaces/public-system-ids';
 import { pluginDetailPath } from '@/components/remote-control/plugins/plugin-browse-paths';
 import { notFound } from 'next/navigation';
-import { isCanopySharedCustomAgentsEnabledForBrowserUser } from '@/lib/feature-flags/agents';
 import { isCloudPluginMarketplacesEnabled } from '@/lib/feature-flags/plugin-marketplaces';
 import { resolvePortalPluginsPrincipal } from '../plugins-access';
 
@@ -18,12 +17,9 @@ export async function requireMarketplaceSourcesAccess(): Promise<{
 }> {
   const principal = await resolvePortalPluginsPrincipal();
   if (principal.kind === 'guest') notFound();
-  const [enabled, sharedAgentsEnabled] = await Promise.all([
-    isCloudPluginMarketplacesEnabled(),
-    isCanopySharedCustomAgentsEnabledForBrowserUser(principal.user),
-  ]);
-  if (!enabled) notFound();
-  return { sharedAgentsEnabled };
+  if (!(await isCloudPluginMarketplacesEnabled())) notFound();
+  // Shared custom agents are on for every account.
+  return { sharedAgentsEnabled: true };
 }
 
 /** Only public catalog plugins have a detail route in this account-source view. */

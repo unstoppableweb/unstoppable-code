@@ -1,10 +1,28 @@
 import 'server-only';
-import { isReleaseNotesEnabledForRequest } from '@/lib/feature-flags/release-notes';
+import { readViewerSession } from '@/lib/account/viewer-session';
+import { getCurrentCanopyApiUser } from '@/lib/canopy-api-auth';
 import type { ReleaseNotesFeed } from '@canopy/protocol/release-notes';
 import { readDatabaseReleaseNotes } from './service';
 import { parseReleaseNotesQuery, type ReleaseNotesQuery } from './query';
 
-/** One published projection, reached only after the request rollout gate. */
+/**
+ * Who may read release notes: an anonymous visitor, a valid API key, or an
+ * active signed-in person. Authenticate the request; never accept a
+ * caller-supplied user. An auth failure refuses rather than answer as
+ * someone else.
+ */
+async function releaseNotesReadAllowed(request: Request): Promise<boolean> {
+  try {
+    if (request.headers.has('authorization'))
+      return (await getCurrentCanopyApiUser(request)).ok;
+    const session = await readViewerSession(request.headers);
+    return session === null || session.user.status === 'ACTIVE';
+  } catch {
+    return false;
+  }
+}
+
+/** One published projection, reached only after the request gate. */
 async function readPublishedReleaseNotes(
   query: ReleaseNotesQuery = {},
 ): Promise<ReleaseNotesFeed | null> {
@@ -45,7 +63,7 @@ export async function releaseNotesResponse(
     );
   }
   if (
-    !(await isReleaseNotesEnabledForRequest(
+    !(await releaseNotesReadAllowed(
       request ??
         new Request('https://release-notes.invalid/api/v1/release-notes'),
     ))

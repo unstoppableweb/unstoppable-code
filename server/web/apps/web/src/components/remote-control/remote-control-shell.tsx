@@ -189,7 +189,6 @@ import {
 } from '@canopy/app-state/bots';
 import {
   BotsListPage,
-  BotsProjectGlyph,
   BotsSidebarSection,
   BotWorkspaceUnavailable,
   ReadOnlyBotSettingsDialog,
@@ -898,6 +897,9 @@ type PendingCreatedWorktree =
 function pendingCreateStorageKey(sessionId: string): string {
   return `portal:pending-create:${sessionId}`;
 }
+
+/** How long a row menu's activity read serves reopening that menu. */
+const MENU_ACTIVITY_READ_INTERVAL_MS = 10_000;
 
 /**
  * Per-session cap on batched `worktree_chat_summaries` hydration requests
@@ -2253,11 +2255,50 @@ function RemoteControlShellContent({
 
   // The overview snapshot intentionally stays lightweight. Newer desktops can
   // hydrate scripts and pipelines for every worktree in one untargeted request;
-  // older desktops retain the per-worktree, per-scope fallback. The batched
-  // request is deliberately once-per-session: a worktree created mid-session
-  // is not re-batched (unlike the fallback, which requests per worktree), and
-  // its row menu self-heals on selection via the `worktree` scope snapshot,
-  // which carries the same script/pipeline entities.
+  // otherwise only rows showing a pipeline badge are read ahead, so the badge's
+  // popover lists their runs. The batched request is deliberately
+  // once-per-session: a worktree created mid-session is not re-batched. Any
+  // row's scripts and pipelines arrive on selection via the `worktree` scope
+  // snapshot, which carries the same entities, and its scripts when its menu
+  // opens (`onWorktreeMenuOpened`), for the menu's Launch item. Reading every listed
+  // worktree up front cost a directly controlled computer minutes of main
+  // thread on connect (2026-12-07).
+  // When each row's menu last asked for its activity (see
+  // `onWorktreeMenuOpened`), so reopening a menu soon after reads nothing.
+  const menuActivityReadAtRef = useRef(new Map<string, number>());
+  // Rows are no longer all read ahead on connect, so a row's activity is
+  // read when its menu opens, as desktop refreshes it there too. A direct
+  // session answers any activity scope with the row's whole activity
+  // (scripts, pipelines, hooks, plans), so this one request backs both the
+  // Launch and Dispatch workflow items. Reopening within
+  // MENU_ACTIVITY_READ_INTERVAL_MS reads nothing more.
+  const readMenuRowActivity = useCallback(
+    (workspaceLocalId: string, worktreeLocalId: string): void => {
+      if (commandsDisabled) return;
+      // Keyed by session, so a new session reads at once.
+      const key = `${sessionId}\0${workspaceLocalId}\0${worktreeLocalId}`;
+      const reads = menuActivityReadAtRef.current;
+      const now = Date.now();
+      const readAt = reads.get(key);
+      if (readAt !== undefined && now - readAt < MENU_ACTIVITY_READ_INTERVAL_MS)
+        return;
+      reads.set(key, now);
+      // A failed read (an `error` result or a rejection) does not hold the
+      // row back: reopening the menu reads again.
+      const forget = (): void => {
+        if (reads.get(key) === now) reads.delete(key);
+      };
+      const target = { workspaceLocalId, worktreeLocalId };
+      void onSendCommand({
+        type: 'portal.state.request',
+        target,
+        payload: { scope: 'scripts', target },
+      }).then((result) => {
+        if (result.error) forget();
+      }, forget);
+    },
+    [commandsDisabled, onSendCommand, sessionId],
+  );
   const actionHydrationRef = useRef<{
     sessionId: string;
     issued: Set<string>;
@@ -2360,25 +2401,24 @@ function RemoteControlShellContent({
     }
 
     for (const worktree of state.worktrees) {
-      for (const scope of ['scripts', 'pipelines'] as const) {
-        sendHydration(
-          `${scope}:${worktree.workspaceLocalId}:${worktree.localId}`,
-          {
-            type: 'portal.state.request',
+      if (worktree.pipelineStatus === undefined) continue;
+      sendHydration(
+        `pipelines:${worktree.workspaceLocalId}:${worktree.localId}`,
+        {
+          type: 'portal.state.request',
+          target: {
+            workspaceLocalId: worktree.workspaceLocalId,
+            worktreeLocalId: worktree.localId,
+          },
+          payload: {
+            scope: 'pipelines',
             target: {
               workspaceLocalId: worktree.workspaceLocalId,
               worktreeLocalId: worktree.localId,
             },
-            payload: {
-              scope,
-              target: {
-                workspaceLocalId: worktree.workspaceLocalId,
-                worktreeLocalId: worktree.localId,
-              },
-            },
           },
-        );
-      }
+        },
+      );
     }
   }, [
     chatSearchHydration.requested,
@@ -5735,6 +5775,7 @@ function RemoteControlShellContent({
       listScriptsForTarget(state, worktreeLocalId).some(
         (entry) => entry.descriptor.scriptName === 'launch',
       ),
+    onWorktreeMenuOpened: readMenuRowActivity,
     isLaunchRunning: (worktreeLocalId: string): boolean =>
       isRunInFlight(
         listScriptsForTarget(state, worktreeLocalId).find(
@@ -6220,22 +6261,6 @@ function RemoteControlShellContent({
       ...(botsSectionVisible
         ? {
             beforeProjectsSlot: botsSidebarSection,
-            // The first Bot pinned to a paired computer's project replaces
-            // its icon (CAN-8938), as on desktop. Remote Control carries no
-            // Bots write, so the project menu offers no Unpin here.
-            renderWorkspaceIcon: (
-              workspaceLocalId: string,
-              fallback: ReactNode,
-            ) =>
-              isCloudLocalId(workspaceLocalId) ? (
-                fallback
-              ) : (
-                <BotsProjectGlyph
-                  snapshot={botsSnapshot}
-                  projectId={workspaceLocalId}
-                  fallback={fallback}
-                />
-              ),
           }
         : {
             appAdvisorActive: appAdvisorOverlayVisible,

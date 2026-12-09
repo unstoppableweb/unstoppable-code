@@ -116,9 +116,17 @@ const classificationCodes: Record<AppErrorCode, true> = {
   'external.mcp_server_retirement_incomplete': true,
   'external.remote_request_timed_out': true,
   'external.sign_in_timed_out': true,
+  'external.sign_in_incomplete': true,
   'external.browser_unavailable': true,
   'external.sign_in_launch_failed': true,
   'external.github_token_locked': true,
+  'external.sign_in_declined': true,
+  'external.sign_in_code_expired': true,
+  'external.setup_in_progress': true,
+  'external.credential_store_unavailable': true,
+  'external.copilot_access_required': true,
+  'external.copilot_policy_blocked': true,
+  'external.copilot_unavailable': true,
 };
 
 function usableClassification(value: unknown): value is ErrorClassification {

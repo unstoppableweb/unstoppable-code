@@ -31,6 +31,7 @@ import {
   type OrganizationMember,
   type OrganizationRole,
   type OrganizationSubTeam,
+  settingsRouteToPath,
 } from '@canopy/protocol/settings';
 import {
   canManageMembers,
@@ -43,6 +44,7 @@ import {
   useSettingsClient,
   useSettingsHost,
   useSettingsPrivacy,
+  useSettingsRouter,
 } from '../host';
 import { useSettingsErrorCopy, type KnownSettingsError } from '../errors';
 import { changeMemberRole, leaveOrganization, removeMember } from './team-api';
@@ -179,6 +181,13 @@ export function TeamMembersSection({
   const [error, setError] = useState<SettingsFailure | null>(null);
   const [busyMemberId, setBusyMemberId] = useState<string | null>(null);
   const [leaving, setLeaving] = useState(false);
+  const router = useSettingsRouter();
+  // The server refuses to let the last owner leave, so say why up front
+  // instead of failing after the confirm.
+  const viewerIsLastOwner =
+    detail.viewerRole === 'OWNER' &&
+    detail.members.filter((member) => member.role === 'OWNER').length <= 1;
+  const viewerIsOnlyMember = detail.members.length <= 1;
   const [loadedInvites, setPendingInvites] = useState<TeamInvite[]>([]);
   const inviteRefreshVersion = useRef(0);
   const [loadedInviteScope, setLoadedInviteScope] = useState('');
@@ -386,10 +395,37 @@ export function TeamMembersSection({
                     label: 'Leave organization',
                     icon: <LogOut size="sm" aria-hidden />,
                     testId: 'team-leave',
-                    disabled: leaving,
+                    disabled: leaving || viewerIsLastOwner,
+                    ...(viewerIsLastOwner
+                      ? {
+                          reason: viewerIsOnlyMember
+                            ? 'You’re the only member. Delete the organization instead.'
+                            : 'Make someone else an owner first.',
+                        }
+                      : {}),
                     destructive: true,
                     onSelect: (): void => setPendingAction({ type: 'leave' }),
                   },
+                  ...(viewerIsLastOwner && viewerIsOnlyMember
+                    ? [
+                        {
+                          id: 'delete-organization',
+                          label: 'Delete organization…',
+                          icon: <Trash2 size="sm" aria-hidden />,
+                          testId: 'team-delete-organization',
+                          destructive: true,
+                          // Opens General, where Delete organization asks to confirm.
+                          onSelect: (): void =>
+                            router.push(
+                              settingsRouteToPath({
+                                scope: 'organization',
+                                organizationId: detail.id,
+                                page: 'settings',
+                              }),
+                            ),
+                        },
+                      ]
+                    : []),
                 ]
               : []),
             ...(canRemove
@@ -838,26 +874,40 @@ function AddMemberDialog({
                   )}
                 </p>
               </Stack>
-              <div className="flex items-center gap-2">
-                <Surface variant="base" corner="8" className="min-w-0 flex-1">
-                  <code
-                    className={joinClassNames(
-                      'block truncate px-3 py-2 text-xs fg-secondary',
-                      blockClassName,
-                    )}
-                  >
-                    {outcome.url}
-                  </code>
-                </Surface>
-                <CopyButton
-                  value={outcome.url}
-                  label="Copy"
-                  copiedLabel="Copied"
-                  ariaLabel="Copy invite link"
-                  variant="secondary"
-                  size="compact"
-                />
-              </div>
+              {/* Once the email went out the link is only a backup, so it
+                  shouldn't read as a step still to do. */}
+              {outcome.emailQueued && !outcome.emailSuppressed ? (
+                <div>
+                  <CopyButton
+                    value={outcome.url}
+                    label="Copy invite link"
+                    copiedLabel="Copied"
+                    ariaLabel="Copy invite link"
+                    size="compact"
+                  />
+                </div>
+              ) : (
+                <div className="flex items-center gap-2">
+                  <Surface variant="base" corner="8" className="min-w-0 flex-1">
+                    <code
+                      className={joinClassNames(
+                        'block truncate px-3 py-2 text-xs fg-secondary',
+                        blockClassName,
+                      )}
+                    >
+                      {outcome.url}
+                    </code>
+                  </Surface>
+                  <CopyButton
+                    value={outcome.url}
+                    label="Copy"
+                    copiedLabel="Copied"
+                    ariaLabel="Copy invite link"
+                    variant="secondary"
+                    size="compact"
+                  />
+                </div>
+              )}
             </Stack>
           </Surface>
           <div className="flex items-center justify-end gap-2">

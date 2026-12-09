@@ -15,7 +15,6 @@ export const DELETE = accountRoute(
   async (request: Request, { params }: Context): Promise<Response> =>
     sharedMarketplaceAccountRoute(
       request,
-      'skill',
       async (user) => {
         const { id } = await params;
         if (!isUuid(id))

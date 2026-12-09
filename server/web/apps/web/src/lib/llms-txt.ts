@@ -27,7 +27,6 @@ interface LlmsTxtOptions {
   content: MarketingContent;
   origin: URL;
   blogOrigin: string;
-  releaseNotesEnabled: boolean;
   blogPosts: readonly BlogPost[];
   supportArticles: readonly SupportArticle[];
   /** Public client source; adds an external Product line when declared. */
@@ -57,17 +56,9 @@ function markdownDestination(url: string): string {
 
 /** Pure, deterministic catalog of eligible public pages and discovery resources. */
 export function buildLlmsTxt(options: LlmsTxtOptions): string {
-  const {
-    content,
-    origin,
-    blogOrigin,
-    blogPosts,
-    supportArticles,
-    releaseNotesEnabled,
-  } = options;
+  const { content, origin, blogOrigin, blogPosts, supportArticles } = options;
   const eligible = new Set(
     marketingSitemapPaths(content, {
-      releaseNotesEnabled,
       blogPaths: blogSitemapPaths(blogPosts),
       supportPaths: supportSitemapPaths(supportArticles),
     }).map(({ path }) => path),

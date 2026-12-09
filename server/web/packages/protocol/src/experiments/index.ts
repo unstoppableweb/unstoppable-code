@@ -23,7 +23,6 @@ export const LABS_EXPERIMENT_OFFERED = 'offered';
 export const LABS_EXPERIMENT_ON = 'on';
 export const EARLY_ACCESS_EXPERIMENT_ID = 'early-access';
 export const LOCAL_SANDBOX_EXPERIMENT_ID = 'local-sandbox';
-export const ORCHESTRATOR_PAGE_EXPERIMENT_ID = 'orchestrator-page';
 export const BOTS_EXPERIMENT_ID = 'bots';
 export const LABS_EXPERIMENT_ID_PATTERN = /^[a-z0-9][a-z0-9-]{0,63}$/;
 export const LABS_EXPERIMENT_CHOICE_LIMIT = 100;
@@ -166,24 +165,6 @@ export interface SharedLabsExperiment {
   readonly flagKey: ClientFeatureFlagKey;
 }
 
-export const COMPACT_QUEUE_EXPERIMENT: SharedLabsExperiment = {
-  id: 'compact-queue',
-  name: 'Compact queue',
-  description:
-    'Show queued messages as a short list above the composer that you can reorder.',
-  // `CLIENT_FEATURE_FLAGS.canopyDesktopLabsCompactQueue.key`, checked in tests.
-  flagKey: 'canopy-desktop-labs-compact-queue',
-};
-
-export const SMOOTH_STREAMING_EXPERIMENT: SharedLabsExperiment = {
-  id: 'smooth-streaming',
-  name: 'Smooth streaming',
-  description:
-    'Replies appear word by word at a steady pace as they stream in.',
-  // `CLIENT_FEATURE_FLAGS.canopyDesktopLabsSmoothStreaming.key`, checked in tests.
-  flagKey: 'canopy-desktop-labs-smooth-streaming',
-};
-
 /**
  * New Customize (CAN-6809): five tabs and one filter menu. Desktop lists it
  * in Settings → Labs; Portal follows the account's choice without listing it
@@ -212,23 +193,9 @@ export const STEER_BY_DEFAULT_EXPERIMENT: SharedLabsExperiment = {
 };
 
 /**
- * Orchestrator page: desktop lists it in Settings → Labs (its name there
- * uses the brand's Orchestrator label). Web follows the account's choice only
- * as the Bots experiment's prerequisite (CAN-8318).
- */
-export const ORCHESTRATOR_PAGE_EXPERIMENT: SharedLabsExperiment = {
-  id: ORCHESTRATOR_PAGE_EXPERIMENT_ID,
-  name: 'Orchestrator page',
-  description:
-    'Open the Orchestrator as a page beside the sidebar, like other chats.',
-  // `CLIENT_FEATURE_FLAGS.canopyDesktopLabsOrchestratorPage.key`.
-  flagKey: 'canopy-desktop-labs-orchestrator-page',
-};
-
-/**
- * Bots (BOTS-08): desktop lists it in Settings → Labs, after Orchestrator
- * page. The web Portal follows the account's choice for its Bots section and
- * Bots list (CAN-8318); the paired computer still applies its own.
+ * Bots (BOTS-08): desktop lists it in Settings → Labs. The web Portal
+ * follows the account's choice for its Bots section and Bots list
+ * (CAN-8318); the paired computer still applies its own.
  */
 export const BOTS_EXPERIMENT: SharedLabsExperiment = {
   id: BOTS_EXPERIMENT_ID,
@@ -247,7 +214,6 @@ export const BOTS_EXPERIMENT: SharedLabsExperiment = {
 export const WEB_FOLLOWED_LABS_EXPERIMENTS: readonly SharedLabsExperiment[] = [
   CUSTOMIZE_DISCOVERY_EXPERIMENT,
   STEER_BY_DEFAULT_EXPERIMENT,
-  ORCHESTRATOR_PAGE_EXPERIMENT,
   BOTS_EXPERIMENT,
 ];
 

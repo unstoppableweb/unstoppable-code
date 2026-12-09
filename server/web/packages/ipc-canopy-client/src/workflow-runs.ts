@@ -6,6 +6,7 @@
  * same schema a paired desktop uses. Reads resolve and never reject.
  */
 import type {
+  ChatWorkflowAgentTranscriptRead,
   ChatWorkflowRunClient,
   ChatWorkflowRunRead,
 } from '@canopy/app-core';
@@ -30,12 +31,65 @@ function isRefused(error: unknown): boolean {
   );
 }
 
+/**
+ * A workflow agent's transcript as the computer sent it: lines of text only.
+ * Anything else is not a transcript, so the read fails closed and the card
+ * keeps the agent's result preview.
+ */
+function transcriptLines(reply: unknown): readonly string[] | null {
+  if (typeof reply !== 'object' || reply === null || !('lines' in reply))
+    return null;
+  const { lines } = reply;
+  return Array.isArray(lines) &&
+    lines.every((line): line is string => typeof line === 'string')
+    ? lines
+    : null;
+}
+
 export function createChannelWorkflowRunClient(
   channels: ChannelClient,
   /** Whether the computer's open session announced the read, at call time. */
   supported: () => boolean,
+  /** Whether it also announced the agent transcript read, at call time. */
+  agentsSupported?: () => boolean,
 ): ChatWorkflowRunClient {
   return {
+    ...(agentsSupported === undefined
+      ? {}
+      : {
+          agentTranscripts: {
+            supports: (): boolean => agentsSupported(),
+            async read(
+              scope,
+              runId,
+              agentId,
+            ): Promise<ChatWorkflowAgentTranscriptRead> {
+              if (!agentsSupported()) return { kind: 'unsupported' };
+              let reply: unknown;
+              try {
+                reply = await channels.invoke(
+                  REMOTE_IPC_CHANNELS.activityReadChatWorkflowAgentTranscript,
+                  anyReply<unknown>(),
+                  {
+                    projectId: scope.workspaceId,
+                    worktreeId: scope.worktreeId,
+                    chatId: scope.chatId,
+                    runId,
+                    agentId,
+                  },
+                );
+              } catch (error) {
+                return isRefused(error)
+                  ? { kind: 'unsupported' }
+                  : { kind: 'failed' };
+              }
+              const lines = transcriptLines(reply);
+              return lines === null
+                ? { kind: 'failed' }
+                : { kind: 'transcript', lines };
+            },
+          },
+        }),
     supports: (): boolean => supported(),
     async read(scope, runId): Promise<ChatWorkflowRunRead> {
       if (!supported()) return UNSUPPORTED;

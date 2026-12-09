@@ -93,7 +93,7 @@
     "demoUrl": "https://calendly.com/camp-unstoppable"
   },
   "release": {
-    "enabled": ["internal"],
+    "enabled": [],
     "artifactPrefix": "canopy"
   },
   "copilot": {

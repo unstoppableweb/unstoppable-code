@@ -173,6 +173,7 @@ function DiagramCanvasComponent({
         deletable: false,
         focusable: false,
         ariaLabel: node.ariaLabel,
+        ...(node.className ? { className: node.className } : {}),
       })),
     [nodes],
   );
@@ -193,6 +194,7 @@ function DiagramCanvasComponent({
         selectable: false,
         deletable: false,
         focusable: false,
+        ...(edge.className ? { className: edge.className } : {}),
         ...(edge.label === undefined
           ? {}
           : {

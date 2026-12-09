@@ -3,6 +3,13 @@ import type { CanopyErrorPayload } from '@canopy/protocol/canopy-core';
 import { CanopyClientError } from '../index';
 import { leaseError, type LeaseTestClient } from './fixtures/lease-core';
 import {
+  classifyAgentHostFailure,
+  runAgentHostRead,
+  runAgentHostWrite,
+  type AgentHostRouteEvidence,
+} from '../agent-host-route';
+import { CanopyOutcomeUnknownError } from '../outcome';
+import {
   ACQUIRE,
   RENEW,
   RELEASE,
@@ -503,6 +510,237 @@ describe('createCanopyClientLease', () => {
       expect(jest.getTimerCount()).toBe(0);
     },
   );
+});
+
+/*
+ * CAN-6995 S7a: chat commands routed to the daemon fail typed and never fall
+ * back in process, and a dispatched write whose reply is lost is an unknown
+ * outcome that is never sent again.
+ */
+describe('agent host route (CAN-9129)', () => {
+  const error = (payload: CanopyErrorPayload): CanopyClientError =>
+    new CanopyClientError(payload);
+
+  const UNREACHABLE = error({
+    kind: 'unavailable',
+    message: 'The core daemon is not running.',
+    retry: { kind: 'same_request' },
+  });
+  const LOST_REPLY = error({
+    kind: 'unavailable',
+    message: 'The connection closed before the reply.',
+    retry: { kind: 'never' },
+  });
+  const NOT_SERVED = error({
+    kind: 'capability_unavailable',
+    message: 'This core does not serve the operation.',
+    retry: { kind: 'never' },
+  });
+  const STALE = error({
+    kind: 'conflict',
+    message: 'The chat changed.',
+    code: 'core.chat.revisionConflict',
+    retry: { kind: 'after_refresh', resource: 'core.chat.snapshot.get' },
+  });
+  // As its producer sends it: retry with the same key, never applied (CAN-7196).
+  const OWNER_GONE = error({
+    kind: 'unavailable',
+    message: 'The app is gone.',
+    code: 'core.pipeline.ownerUnavailable',
+    retry: { kind: 'same_idempotency_key' },
+  });
+
+  function recorder(): {
+    evidence: AgentHostRouteEvidence[];
+    record: (entry: AgentHostRouteEvidence) => void;
+  } {
+    const evidence: AgentHostRouteEvidence[] = [];
+    return { evidence, record: (entry) => evidence.push(entry) };
+  }
+
+  describe('reads', () => {
+    it('fails typed when the daemon was never reached, and reads nowhere else', async () => {
+      const { evidence, record } = recorder();
+      const daemon = jest.fn(() => Promise.reject(UNREACHABLE));
+
+      await expect(
+        runAgentHostRead({
+          operation: 'core.chat.snapshot.get',
+          daemon,
+          record,
+        }),
+      ).rejects.toBe(UNREACHABLE);
+
+      expect(daemon).toHaveBeenCalledTimes(1);
+      expect(evidence).toEqual([
+        {
+          operation: 'core.chat.snapshot.get',
+          phase: 'started',
+          reached: false,
+        },
+        {
+          operation: 'core.chat.snapshot.get',
+          phase: 'failed',
+          reached: false,
+          failure: 'unreachable',
+        },
+      ]);
+    });
+
+    it('keeps a reached daemon answer typed', async () => {
+      for (const [operation, refusal] of [
+        ['core.chat.transcript.page', NOT_SERVED],
+        ['core.chat.list', STALE],
+        ['core.chat.snapshot.get', LOST_REPLY],
+      ] as const) {
+        const { evidence, record } = recorder();
+
+        await expect(
+          runAgentHostRead({
+            operation,
+            daemon: ({ markReached }) => {
+              markReached();
+              return Promise.reject(refusal);
+            },
+            record,
+          }),
+        ).rejects.toBe(refusal);
+
+        expect(evidence.at(-1)).toMatchObject({
+          phase: 'failed',
+          reached: true,
+        });
+      }
+    });
+  });
+
+  describe('writes', () => {
+    it('reports a dispatched write with a lost reply as an unknown outcome, sent once', async () => {
+      for (const lost of [
+        LOST_REPLY,
+        error({
+          kind: 'unavailable',
+          message: 'Retry with the same key.',
+          retry: { kind: 'same_idempotency_key' },
+        }),
+        new TypeError('reply could not be read'),
+      ]) {
+        const { evidence, record } = recorder();
+        const daemon = jest.fn(
+          ({ markDispatched }: { markDispatched: () => void }) => {
+            markDispatched();
+            return Promise.reject(lost);
+          },
+        );
+
+        await expect(
+          runAgentHostWrite({
+            operation: 'core.chat.message.send',
+            daemon,
+            record,
+          }),
+        ).rejects.toBeInstanceOf(CanopyOutcomeUnknownError);
+
+        expect(daemon).toHaveBeenCalledTimes(1);
+        expect(evidence.at(-1)).toMatchObject({
+          phase: 'failed',
+          failure: 'outcome_unknown',
+        });
+      }
+    });
+
+    it('keeps a refusal the daemon returned typed', async () => {
+      await expect(
+        runAgentHostWrite({
+          operation: 'core.chat.update',
+          daemon: ({ markDispatched }) => {
+            markDispatched();
+            return Promise.reject(STALE);
+          },
+        }),
+      ).rejects.toBe(STALE);
+    });
+
+    it('keeps an owner refusal typed after dispatch, with its code', async () => {
+      const { evidence, record } = recorder();
+
+      await expect(
+        runAgentHostWrite({
+          operation: 'core.chat.message.send',
+          daemon: ({ markDispatched }) => {
+            markDispatched();
+            return Promise.reject(OWNER_GONE);
+          },
+          record,
+        }),
+      ).rejects.toBe(OWNER_GONE);
+
+      expect(evidence.at(-1)).toMatchObject({
+        phase: 'failed',
+        failure: 'owner_unavailable',
+      });
+    });
+
+    it('reads a lost reply after dispatch as unknown, even with an owner code', async () => {
+      await expect(
+        runAgentHostWrite({
+          operation: 'core.chat.message.send',
+          daemon: ({ markDispatched }) => {
+            markDispatched();
+            return Promise.reject(
+              error({ ...OWNER_GONE.payload, retry: { kind: 'never' } }),
+            );
+          },
+        }),
+      ).rejects.toBeInstanceOf(CanopyOutcomeUnknownError);
+    });
+
+    it('fails typed, never unknown, when nothing left this process', async () => {
+      const { evidence, record } = recorder();
+
+      await expect(
+        runAgentHostWrite({
+          operation: 'core.chat.message.send',
+          daemon: () => Promise.reject(LOST_REPLY),
+          record,
+        }),
+      ).rejects.toBe(LOST_REPLY);
+
+      expect(evidence.at(-1)).toMatchObject({
+        phase: 'failed',
+        reached: false,
+        failure: 'unreachable',
+      });
+    });
+  });
+
+  describe('failure classes', () => {
+    it.each([
+      ['owner_unavailable', OWNER_GONE.payload],
+      [
+        'launch_unavailable',
+        {
+          kind: 'failed_precondition',
+          message: 'No launch was prepared.',
+          code: 'worker.agent.runLaunchUnavailable',
+          retry: { kind: 'never' },
+        },
+      ],
+      ['capability_unavailable', NOT_SERVED.payload],
+      ['conflict', STALE.payload],
+      ['refused', LOST_REPLY.payload],
+    ] as const)('maps a reached daemon answer to %s', (kind, payload) => {
+      expect(
+        classifyAgentHostFailure(error(payload), { reached: true }).kind,
+      ).toBe(kind);
+    });
+
+    it('maps any failure before contact to unreachable', () => {
+      expect(
+        classifyAgentHostFailure(NOT_SERVED, { reached: false }).kind,
+      ).toBe('unreachable');
+    });
+  });
 });
 
 const ignoreRejection = (): void => {};

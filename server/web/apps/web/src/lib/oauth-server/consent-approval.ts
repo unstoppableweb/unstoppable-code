@@ -95,18 +95,11 @@ export async function approveAuthorization(input: {
   decision: ConsentDecision;
   /** The person's own name for the connection; null for none. */
   label: string | null;
-  remoteControlEnabled: boolean;
   now?: Date;
 }): Promise<
   { ok: true; location: string } | { ok: false; error: ApprovalError }
 > {
   const now = input.now ?? new Date();
-  const connectedHostsRequested =
-    input.decision.hosts.connected.mode === 'all' ||
-    input.decision.hosts.connected.remoteIds.length > 0;
-  if (!input.remoteControlEnabled && connectedHostsRequested) {
-    return { ok: false, error: 'invalid_policy' };
-  }
 
   const policy = policyFromConsent(input.request.server, input.decision, now);
   try {

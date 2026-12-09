@@ -4,7 +4,6 @@ import {
 } from '@canopy/email-events';
 
 import { submitEmailEvent } from '@/lib/email/email-transport-composition';
-import { isMcpServerEnabledForEnvironment } from '@/lib/feature-flags/mcp-server';
 import { buildEmailEvents } from '@/lib/email/transactional-email';
 import { loggerFor } from '@/lib/logger';
 import { prisma } from '@/lib/prisma';
@@ -382,20 +381,12 @@ export async function runOrganizationAgentNoticeSweep(input: {
   return counts;
 }
 
-export type OrganizationAgentNoticesResult =
-  | SweepCounts
-  | { skipped: 'disabled' };
-
 /**
  * The scheduled organization agent notice job, called by the
  * `external-agents/organization-notices` route and the scheduler (CAN-7962).
- * Queued notices wait, unconsumed, while the feature is off.
  */
 export async function runOrganizationAgentNotices(
   now: Date,
-): Promise<OrganizationAgentNoticesResult> {
-  if (!(await isMcpServerEnabledForEnvironment())) {
-    return { skipped: 'disabled' };
-  }
+): Promise<SweepCounts> {
   return runOrganizationAgentNoticeSweep({ now, batchSize: 100 });
 }

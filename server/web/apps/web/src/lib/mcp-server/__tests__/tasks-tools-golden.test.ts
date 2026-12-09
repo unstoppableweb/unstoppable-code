@@ -878,8 +878,6 @@ function remoteQualifiedHash(parentNamespace: string, localId: string): string {
 beforeAll(async () => {
   for (const key of [
     'CANOPY_PORTAL_E2E',
-    'CANOPY_PORTAL_E2E_MCP_SERVER',
-    'CANOPY_PORTAL_E2E_MCP_REMOTE_CONTROL',
     'CANOPY_PORTAL_E2E_CLOUD_AGENTS',
     'CANOPY_PORTAL_E2E_CLOUD_GIT',
     'CANOPY_WEB_DEFAULT_BRAND',

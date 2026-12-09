@@ -15,13 +15,12 @@ interface RouteContext {
 
 /**
  * Return a moved checkout's activity to Personal when the member moves the
- * project back (CAN-3418). Recovery, like detach: reachable with the
- * org-projects flag off.
+ * project back (CAN-3418). Recovery, like detach.
  */
 export const POST = v1Route(
   'projects/[projectId]/activity-transfer/reverse',
   async (request: Request, context: RouteContext): Promise<Response> => {
-    const auth = await requireOrgProjectsApiUser(request, { growth: false });
+    const auth = await requireOrgProjectsApiUser(request);
     if (!auth.ok) return auth.response;
     const rateLimit = consumeOrgProjectBearerRateLimit(
       auth.user.id,

@@ -134,6 +134,12 @@ enum CustomAgentOwnerType {
   ORGANIZATION
 }
 
+enum CustomBotOwnerType {
+  USER
+  TEAM
+  ORGANIZATION
+}
+
 enum CustomAgentRevisionAction {
   CREATE
   UPDATE
@@ -432,6 +438,11 @@ model User {
   ownedCustomAgents                 CustomAgent[]                               @relation("CustomAgentOwnerUser")
   sharedCustomAgents                CustomAgent[]                               @relation("CustomAgentSharedByUser")
   customAgentRevisions              CustomAgentRevision[]                       @relation("CustomAgentRevisionSavedByUser")
+  customBots                        CustomBot[]                                 @relation("CustomBotCreatedByUser")
+  ownedCustomBots                   CustomBot[]                                 @relation("CustomBotOwnerUser")
+  sharedCustomBots                  CustomBot[]                                 @relation("CustomBotSharedByUser")
+  customBotPublicShares             CustomBotPublicShare[]                      @relation("CustomBotPublicSharePublishedByUser")
+  customBotCreateKeys               CustomBotCreateKey[]                        @relation("CustomBotCreateKeyUser")
   automations                       Automation[]                                @relation("AutomationCreatedByUser")
   ownedAutomations                  Automation[]                                @relation("AutomationOwnerUser")
   automationRevisions               AutomationRevision[]                        @relation("AutomationRevisionSavedByUser")
@@ -1154,6 +1165,7 @@ model Organization {
   sharedPlugins                SharedPlugin[]                  @relation("SharedPluginOwnerOrganization")
   workspaceTemplateShares      WorkspaceTemplateShare[]        @relation("WorkspaceTemplateShareOwnerOrganization")
   customAgents                 CustomAgent[]                   @relation("CustomAgentOwnerOrganization")
+  customBots                   CustomBot[]                     @relation("CustomBotOwnerOrganization")
   automations                  Automation[]                    @relation("AutomationOwnerOrganization")
   skillCollections             SkillCollection[]               @relation("SkillCollectionOwnerOrganization")
   userInvites                  UserInvite[]
@@ -1227,6 +1239,7 @@ model OrganizationTeam {
   sharedPlugins           SharedPlugin[]           @relation("SharedPluginOwnerOrganizationTeam")
   workspaceTemplateShares WorkspaceTemplateShare[] @relation("WorkspaceTemplateShareOwnerOrganizationTeam")
   customAgents            CustomAgent[]            @relation("CustomAgentOwnerOrganizationTeam")
+  customBots              CustomBot[]              @relation("CustomBotOwnerOrganizationTeam")
   automations             Automation[]             @relation("AutomationOwnerOrganizationTeam")
   skillCollections        SkillCollection[]        @relation("SkillCollectionOwnerOrganizationTeam")
   sharedPlans             SharedPlan[]             @relation("SharedPlanOwnerOrganizationTeam")
@@ -2632,6 +2645,7 @@ enum ShareEventEntityType {
   AGENT
   WORKSPACE_TEMPLATE
   SHARED_ARTIFACT
+  BOT
 }
 
 /// `INSTALLED` / `ENABLED` / `SUCCEEDED` are desktop-reported funnel stages
@@ -3066,6 +3080,87 @@ model CustomAgentPublicShare {
   @@index([pinnedBaseModel])
   @@index([viewCount, updatedAt, externalId], map: "custom_agent_public_shares_popularity_idx")
   @@map("custom_agent_public_shares")
+}
+
+/// A Bot shared as a copy (CAN-9524). `rawBot` is the validated
+/// `SharedBotDocument`; memory, chats, files and credentials never travel.
+model CustomBot {
+  id          Int      @id @default(autoincrement())
+  externalId  String   @unique @default(uuid()) @map("external_id") @db.Uuid
+  name        String   @db.VarChar(200)
+  /// The document's description, kept beside it so lists never load rawBot.
+  description String?  @db.VarChar(200)
+  rawBot      Json     @map("raw_bot")
+  contentHash String   @map("content_hash") @db.VarChar(64)
+  createdAt   DateTime @default(now()) @map("created_at")
+  updatedAt   DateTime @default(now()) @updatedAt @map("updated_at")
+
+  createdByUserId Int  @map("created_by_user_id")
+  createdByUser   User @relation("CustomBotCreatedByUser", fields: [createdByUserId], references: [id], onDelete: Cascade)
+
+  ownerType               CustomBotOwnerType @default(USER) @map("owner_type")
+  ownerUserId             Int?               @map("owner_user_id")
+  ownerOrganizationTeamId Int?               @map("owner_organization_team_id")
+  ownerOrganizationId     Int?               @map("owner_organization_id")
+
+  ownerUser             User?             @relation("CustomBotOwnerUser", fields: [ownerUserId], references: [id], onDelete: Cascade)
+  ownerOrganizationTeam OrganizationTeam? @relation("CustomBotOwnerOrganizationTeam", fields: [ownerOrganizationTeamId], references: [id], onDelete: Cascade)
+  ownerOrganization     Organization?     @relation("CustomBotOwnerOrganization", fields: [ownerOrganizationId], references: [id], onDelete: Cascade)
+
+  /// The member who shared this Bot into its current team or organization
+  /// audience; cleared when it returns to personal ownership.
+  sharedByUserId Int?  @map("shared_by_user_id")
+  sharedByUser   User? @relation("CustomBotSharedByUser", fields: [sharedByUserId], references: [id], onDelete: SetNull)
+
+  publicShare CustomBotPublicShare?
+
+  @@index([createdByUserId, updatedAt])
+  @@index([sharedByUserId])
+  @@index([ownerType, ownerUserId, updatedAt])
+  @@index([ownerType, ownerOrganizationTeamId, updatedAt])
+  @@index([ownerType, ownerOrganizationId, updatedAt])
+  @@map("custom_bots")
+}
+
+/// CAN-9525 rule Q′: a create key the desktop's keyed create (or its fence)
+/// has claimed. A key is claimed once, forever: it outlives the shared Bot it
+/// made, so a create that arrives after Stop sharing makes nothing.
+model CustomBotCreateKey {
+  id              Int      @id @default(autoincrement())
+  createdByUserId Int      @map("created_by_user_id")
+  createdByUser   User     @relation("CustomBotCreateKeyUser", fields: [createdByUserId], references: [id], onDelete: Cascade)
+  createKey       String   @map("create_key") @db.Uuid
+  createdAt       DateTime @default(now()) @map("created_at")
+  updatedAt       DateTime @default(now()) @updatedAt @map("updated_at")
+
+  @@unique([createdByUserId, createKey])
+  @@map("custom_bot_create_keys")
+}
+
+model CustomBotPublicShare {
+  id                Int      @id @default(autoincrement())
+  externalId        String   @unique @default(uuid()) @map("external_id") @db.Uuid
+  pinnedBot         Json     @map("pinned_bot")
+  pinnedContentHash String   @map("pinned_content_hash") @db.VarChar(64)
+  pinnedName        String   @map("pinned_name") @db.VarChar(200)
+  createdAt         DateTime @default(now()) @map("created_at")
+  updatedAt         DateTime @default(now()) @updatedAt @map("updated_at")
+  viewCount         Int      @default(0) @map("view_count")
+  /// Bumped by any INSTALLED event, including the anonymous desktop-handoff
+  /// beacon. Forgeable: do not display or sort on this without first gating
+  /// the bump to authenticated install paths.
+  installCount      Int      @default(0) @map("install_count")
+
+  botId Int       @unique @map("bot_id")
+  bot   CustomBot @relation(fields: [botId], references: [id], onDelete: Cascade)
+
+  publishedByUserId Int?  @map("published_by_user_id")
+  publishedByUser   User? @relation("CustomBotPublicSharePublishedByUser", fields: [publishedByUserId], references: [id], onDelete: SetNull)
+
+  @@index([publishedByUserId])
+  @@index([pinnedName])
+  @@index([viewCount, updatedAt, externalId], map: "custom_bot_public_shares_popularity_idx")
+  @@map("custom_bot_public_shares")
 }
 
 model CustomAgentRevision {
@@ -6559,7 +6654,7 @@ model CustomerioProfile {
 // cloud_accounts, cloud_workspaces and cloud_chats are deliberately NOT added to
 // datastream_publication in this change. They hold no analytics-consumed facts —
 // billing truth stays in the AI-credit ledger tables, which are already
-// published — and the surface is dark-launched behind `canopy-cloud-agents`.
+// published.
 // Publication is additive and forward-only, so if a warehouse consumer ever
 // needs these, it lands as its own dated `YYYYMMDD_add_…` manual migration plus
 // the paired unstoppabledomains/infrastructure stream-config change, exactly as

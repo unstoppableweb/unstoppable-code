@@ -1,7 +1,7 @@
 // The cloud model catalog over the web core (CAN-6093): `core.catalog.snapshot.get`
 // at revision 2 answers `cloudModels`, exactly what `GET /api/cloud/models`
 // sends for the same caller and owner scope, from the route's own loader, and
-// with canopy-web-core-client on the chat surface's catalog read and the
+// the chat surface's catalog read and the
 // project settings dialog's model list read it over the real browser
 // connection with no route called. Revision 1 is unchanged, and without a
 // connection (or without revision 2) both keep the route.

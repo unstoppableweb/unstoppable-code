@@ -70,3 +70,18 @@ export {
   type CanopyLeaseClient,
 } from './lease';
 export type * from './types';
+export {
+  classifyAgentHostFailure,
+  runAgentHostRead,
+  runAgentHostWrite,
+  type AgentHostFailure,
+  type AgentHostFailureContext,
+  type AgentHostFailureKind,
+  type AgentHostReadAttempt,
+  type AgentHostReadOptions,
+  type AgentHostRouteEvidence,
+  type AgentHostRoutePhase,
+  type AgentHostRouteRecorder,
+  type AgentHostWriteAttempt,
+  type AgentHostWriteOptions,
+} from './agent-host-route';

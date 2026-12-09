@@ -26,7 +26,6 @@ import { CoreApiError, getCoreFacade } from '@/lib/agentic-core/core-facade';
 import type { CoreModelDefinition } from '@/lib/agentic-core/types';
 import { isCloudAiGatewayEnabled } from '@/lib/feature-flags/ai-gateway';
 import { readCloudGatewayKeyStatus } from '@/lib/model-gateway/cloud-key';
-import { isAiGatewaySettingsAvailable } from '@/lib/model-gateway/settings-availability';
 import {
   byogModelGatewayId,
   resolveByogModelGatewayId,
@@ -299,10 +298,7 @@ async function settingsHrefFor(
   scope: CloudGatewayScope,
 ): Promise<string | null> {
   try {
-    await requireGatewaySettings(
-      userId,
-      scope.personal ? isAiGatewaySettingsAvailable : undefined,
-    );
+    await requireGatewaySettings(userId);
   } catch (error) {
     if (error instanceof TeamServiceError) return null;
     throw error;

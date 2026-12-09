@@ -1,6 +1,5 @@
 import { BRAND_BY_HOSTNAME } from '@canopy/brand/web';
 import { normalizeHost, requireBrandForRequest } from '@/lib/brand';
-import { isMcpServerEnabledForEnvironment } from '@/lib/feature-flags/mcp-server';
 import { isAgentConnectionBrand } from './contract';
 import { oauthServerIdentityFor, type OAuthServerIdentity } from './issuer';
 import { oauthNotFound } from './oauth-http';
@@ -27,7 +26,6 @@ async function resolveIdentityForRequest(
     requestOrHeaders instanceof Request
       ? requestOrHeaders.headers
       : requestOrHeaders;
-  if (!(await isMcpServerEnabledForEnvironment())) return null;
   if (!isOAuthServedHost(requestHeaders)) return null;
   const brand = await requireBrandForRequest(requestOrHeaders);
   if (brand instanceof Response || !isAgentConnectionBrand(brand.id)) {
@@ -37,9 +35,9 @@ async function resolveIdentityForRequest(
 }
 
 /**
- * The canonical identity a public OAuth route answers as, or a 404 while the
- * surface is off, the host is not an allowlisted brand host, or that brand
- * has no canonical origin in this environment.
+ * The canonical identity a public OAuth route answers as, or a 404 when the
+ * host is not an allowlisted brand host or that brand has no canonical origin
+ * in this environment.
  */
 export async function resolveEnabledOAuthServer(
   request: Request,
@@ -49,7 +47,7 @@ export async function resolveEnabledOAuthServer(
 
 /**
  * The server-component/action counterpart to {@link resolveEnabledOAuthServer}.
- * It applies the same public host and environment gates without creating a
+ * It applies the same public host gates without creating a
  * Response in a context that must use Next's `notFound()` control flow.
  */
 export async function resolveEnabledOAuthServerForHeaders(

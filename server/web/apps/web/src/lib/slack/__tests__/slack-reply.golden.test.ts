@@ -34,8 +34,17 @@
  * without the waker keeps the one-result path, and no path posts a raw
  * status marker.
  *
+ * Attribution (CAN-9800): every post and card edit starts with the owner's
+ * "<display name>'s agent" context line, with their profile picture only
+ * when it is an absolute https URL and the full Slack name when the display
+ * name is blank; the plain text starts with the same words; a card edit
+ * never doubles it; a failed lookup still posts, without the line; a refused
+ * picture is dropped for the retry; a name can't broadcast, mention or link.
+ *
  * What it does not prove: the Prisma store's SQL (the claim against the
  * database clock, the guarded writes); the memory store stands in for it.
+ * Nor that Slack renders the blocks or fetches the picture: the Slack API is
+ * a recording fake.
  */
 
 import { inspect } from 'node:util';
@@ -60,6 +69,7 @@ import {
   SLACK_REPLY_READBACK_FLOOR_MS,
   SLACK_REPLY_SLACK_CALL_TIMEOUT_MS,
   SLACK_REPLY_WORK_TIMEOUT_MS,
+  SLACK_TRACKING_CARD_EDIT_FLOOR_MS,
   type SlackReplyDeps,
 } from '@/lib/slack/reply';
 import {
@@ -77,9 +87,16 @@ import type {
   SlackReplyRow,
   SlackReplyStore,
 } from '@/lib/slack/reply-store';
+import {
+  createSlackAttributionResolver,
+  slackAttributionText,
+  slackPostedBody,
+  type SlackAttributionResolver,
+} from '@/lib/slack/attribution';
 import type {
   SlackApiResult,
   SlackKeyedMessageResult,
+  SlackMessageBlock,
 } from '@/lib/slack/web-api';
 
 // The session opener's module graph loads the Prisma client; nothing here
@@ -99,6 +116,14 @@ const FINAL_KEY = 'T0001/A0001/Ev01:final';
 const APPROVAL_KEY = 'T0001/A0001/Ev01:approval';
 const RESULT_KEY = 'T0001/A0001/Ev01:result';
 const DISPATCH_TOOL = 'mcp__uc_app_advisor__DispatchAction';
+/** CAN-9800: the owner's Slack names and Unstoppable Code picture. */
+const OWNER_USER_ID = 7;
+const OWNER_DISPLAY_NAME = 'Aaron';
+const OWNER_REAL_NAME = 'Aaron Quirk';
+const OWNER_IMAGE =
+  'https://storage.googleapis.com/public-bucket/avatars/42.png';
+/** The attribution line every post of the default owner starts with. */
+const LINE = "Aaron's agent";
 
 type Mutable<T> = { -readonly [K in keyof T]: T[K] };
 
@@ -114,7 +139,20 @@ interface Post {
 }
 let posts: Post[];
 /** What Slack holds in the thread: keyed bot messages, their `ts` and text. */
-let thread: Array<{ key: string; ts: string; user: string; text: string }>;
+let thread: Array<{
+  key: string;
+  ts: string;
+  user: string;
+  text: string;
+  blocks?: readonly SlackMessageBlock[];
+}>;
+/** CAN-9800: `users.info`'s answer and calls, and the owner's picture. */
+let userInfoAnswer: () => SlackApiResult;
+let userInfoCalls: Array<{ token: string; user: string }>;
+let ownerImageAnswer: string | null;
+let ownerImageReads: number[];
+/** One resolver per test, so its cache outlives a delivery. */
+let attribution: SlackAttributionResolver;
 /** Work tracking: the row's updates, and other rows holding messages. */
 let updates: Array<Mutable<SlackDispatchUpdateRow>>;
 /** The userMessageId of a later tracked row in the tab, or null. */
@@ -550,6 +588,7 @@ const deps = (): SlackReplyDeps => ({
           ts,
           user: BOT,
           text: message.text,
+          ...(message.blocks === undefined ? {} : { blocks: message.blocks }),
         });
       }
       if (answer === 'ok') return { ok: true, body: { ts } };
@@ -571,15 +610,21 @@ const deps = (): SlackReplyDeps => ({
           Number(message.ts) >= oldest &&
           Number(message.ts) <= latest,
       );
-      return match === undefined
-        ? { found: false }
-        : { found: true, ts: match.ts, text: match.text };
+      if (match === undefined) return { found: false };
+      return {
+        found: true,
+        ts: match.ts,
+        text: match.text,
+        ...(match.blocks === undefined ? {} : { blocks: match.blocks }),
+      };
     },
     updateMessage: async (_token, message) => {
       posts.push({ method: 'updateMessage', args: { ...message } });
       const match = thread.find((entry) => entry.ts === message.ts);
       if (match === undefined) return { ok: false, error: 'message_not_found' };
       match.text = message.text;
+      // `chat.update` keeps the old blocks unless it sends new ones.
+      if (message.blocks !== undefined) match.blocks = message.blocks;
       return { ok: true, body: { ts: message.ts } };
     },
     setAgentSessionStatus: async (_token, target) => {
@@ -592,6 +637,7 @@ const deps = (): SlackReplyDeps => ({
     },
   },
   copy: { product: PRODUCT, origin: ORIGIN },
+  attribution,
   dispatchActionToolNames: new Set([DISPATCH_TOOL]),
   trackingEnabled,
   logger: {
@@ -685,8 +731,18 @@ const approvalPosts = () =>
       post.method === 'postMessage' && metadataKey(post.args) === APPROVAL_KEY,
   );
 const reads = () => posts.filter((post) => post.method === 'read');
-const textOf = (post: Post | undefined): string =>
+const rawTextOf = (post: Post | undefined): string =>
   typeof post?.args.text === 'string' ? post.args.text : '';
+/**
+ * The post's body: what follows the attribution line. CAN-9800: every post
+ * of the default owner starts with the line, so a post without it fails.
+ */
+const textOf = (post: Post | undefined): string => {
+  const text = rawTextOf(post);
+  expect(text.startsWith(`${LINE}\n\n`)).toBe(true);
+  return text.slice(LINE.length + 2);
+};
+const blocksOf = (post: Post | undefined): unknown => post?.args.blocks ?? null;
 const outcome = () => row?.replyOutcome ?? null;
 
 function completed(...messages: RemoteControlChatMessage[]): void {
@@ -736,6 +792,37 @@ beforeEach(() => {
   trackedBoundary = null;
   updateTurns = new Map();
   trackingEnabled = false;
+  userInfoCalls = [];
+  userInfoAnswer = () => ({
+    ok: true,
+    body: {
+      user: {
+        id: SENDER,
+        name: 'aaron.q',
+        real_name: OWNER_REAL_NAME,
+        profile: {
+          display_name: OWNER_DISPLAY_NAME,
+          real_name: OWNER_REAL_NAME,
+        },
+      },
+    },
+  });
+  ownerImageAnswer = OWNER_IMAGE;
+  ownerImageReads = [];
+  attribution = createSlackAttributionResolver({
+    userInfo: async (token, user) => {
+      userInfoCalls.push({ token, user });
+      return userInfoAnswer();
+    },
+    ownerImage: async (userId) => {
+      ownerImageReads.push(userId);
+      return ownerImageAnswer;
+    },
+    now: () => new Date(clock),
+    logger: {
+      warn: (message, meta) => logs.push({ level: 'warn', message, meta }),
+    },
+  });
   logs.length = 0;
 });
 
@@ -752,19 +839,19 @@ afterEach(() => {
     CHANNEL,
     BOT,
     'narration',
+    OWNER_REAL_NAME,
+    OWNER_IMAGE,
   ]) {
     expect(recorded).not.toContain(sentinel);
   }
 });
 
 describe('the reply', () => {
-  it('posts the final answer once, mentioning the sender, then removes 👀 and releases the status', async () => {
+  it("posts the final answer once, without the sender's mention, then removes 👀 and releases the status", async () => {
     completed(assistant(`Here is **${SECRET_TEXT}**.`));
     expect(await deliver()).toBe('ack');
     expect(finalPosts()).toHaveLength(1);
-    expect(textOf(finalPosts()[0])).toBe(
-      `<@${SENDER}> Here is *${SECRET_TEXT}*.`,
-    );
+    expect(textOf(finalPosts()[0])).toBe(`Here is *${SECRET_TEXT}*.`);
     expect(finalPosts()[0]?.args.threadTs).toBe('1700000000.000100');
     expect(outcome()).toBe('replied');
     expect(row?.finalMessageTs).not.toBeNull();
@@ -793,7 +880,7 @@ describe('the reply', () => {
     ];
     replyMessages = [assistant('done')];
     expect(await deliver()).toBe('ack');
-    expect(textOf(finalPosts()[0])).toBe(`<@${SENDER}> done`);
+    expect(textOf(finalPosts()[0])).toBe(`done`);
   });
 
   it('posts only the final answer: narration, empty and cancelled messages are left out', async () => {
@@ -805,7 +892,7 @@ describe('the reply', () => {
       assistant(''),
     );
     expect(await deliver()).toBe('ack');
-    expect(textOf(finalPosts()[0])).toBe(`<@${SENDER}> The answer.`);
+    expect(textOf(finalPosts()[0])).toBe(`The answer.`);
   });
 
   it('posts turn_stopped for a failed or cancelled turn, never its partial text', async () => {
@@ -817,7 +904,7 @@ describe('the reply', () => {
       expect(await deliver()).toBe('ack');
       expect(outcome()).toBe('turn_stopped');
       expect(textOf(finalPosts()[0])).toBe(
-        `<@${SENDER}> The Orchestrator stopped before it replied. Check ${PRODUCT} on your computer.`,
+        `The Orchestrator stopped before it replied. Check ${PRODUCT} on your computer.`,
       );
       expect(posts.some((post) => post.method === 'addReaction')).toBe(false);
     }
@@ -869,7 +956,7 @@ describe('the task handoff', () => {
     completed(taskCall(ok), assistant('Started it.'));
     expect(await deliver()).toBe('ack');
     expect(textOf(finalPosts()[0])).toBe(
-      `<@${SENDER}> Started it.\n\nStarted a task in ${PRODUCT} on your computer: *Fix &lt;the&gt; bug*`,
+      `Started it.\n\nStarted a task in ${PRODUCT} on your computer: *Fix &lt;the&gt; bug*`,
     );
   });
 
@@ -891,7 +978,7 @@ describe('the task handoff', () => {
       posts = [];
       completed(message, assistant('Answer.'));
       expect(await deliver()).toBe('ack');
-      expect(textOf(finalPosts()[0])).toBe(`<@${SENDER}> Answer.`);
+      expect(textOf(finalPosts()[0])).toBe(`Answer.`);
     }
   });
 
@@ -1130,9 +1217,7 @@ describe('results after an acknowledgment', () => {
     expect(await deliver({ attempt: 3 })).toBe('ack');
     expect(row?.resultMessageId).toBe('w-1');
     expect(resultPosts()).toHaveLength(1);
-    expect(textOf(resultPosts()[0])).toBe(
-      `<@${SENDER}> Done: the container is tidier.`,
-    );
+    expect(textOf(resultPosts()[0])).toBe(`Done: the container is tidier.`);
     expect(resultPosts()[0]?.args.threadTs).toBe('1700000000.000100');
     expect(row?.resultMessageTs).not.toBeNull();
     expect(finalPosts()).toHaveLength(1);
@@ -1170,7 +1255,7 @@ describe('results after an acknowledgment', () => {
     resultReplyMessages = [assistant('Result two.')];
     expect(await deliver()).toBe('ack');
     expect(row?.resultMessageId).toBe('w-2');
-    expect(textOf(resultPosts()[0])).toBe(`<@${SENDER}> Result two.`);
+    expect(textOf(resultPosts()[0])).toBe(`Result two.`);
   });
 
   it('posts turn_stopped once for a result turn that failed', async () => {
@@ -1189,7 +1274,7 @@ describe('results after an acknowledgment', () => {
     expect(await deliver()).toBe('ack');
     expect(outcome()).toBe('result_deadline');
     expect(textOf(resultPosts()[0])).toBe(
-      `<@${SENDER}> Still running. Check ${PRODUCT} on your computer for the reply.`,
+      `Still running. Check ${PRODUCT} on your computer for the reply.`,
     );
     expect(opens).toBe(0);
   });
@@ -1419,6 +1504,40 @@ describe('work tracking', () => {
     expect(textOf(finalPosts()[0])).toContain('*Fix the upgrade gate*');
   });
 
+  it("CAN-9800: the card and its edits keep the owner's line, never doubled", async () => {
+    await trackedCard();
+    following = [assistant('ack'), fired('w-1'), fired('w-2')];
+    updateTurn('w-1', '[[status]] PR opened');
+    updateTurn('w-2', '[[status]] CI is green');
+    clock += 60_000;
+    expect(await deliver({ attempt: 2 })).toBe('ack');
+    clock += SLACK_TRACKING_CARD_EDIT_FLOOR_MS;
+    expect(await deliver({ attempt: 3 })).toBe('ack');
+    const cardEdits = edits();
+    expect(cardEdits.length).toBeGreaterThan(0);
+    for (const edit of cardEdits) {
+      const text = rawTextOf(edit);
+      expect(text.startsWith(`${LINE}\n\nOn it. Updates here.`)).toBe(true);
+      expect(text.split(LINE)).toHaveLength(2);
+      const blocks = blocksOf(edit);
+      if (!Array.isArray(blocks)) throw new Error('an edit without blocks');
+      expect(blocks[0]).toEqual({
+        type: 'context',
+        elements: [
+          {
+            type: 'image',
+            image_url: OWNER_IMAGE,
+            alt_text: 'Profile picture',
+          },
+          { type: 'mrkdwn', text: LINE, verbatim: true },
+        ],
+      });
+      expect(JSON.stringify(blocks.slice(1))).not.toContain(LINE);
+    }
+    expect(card()?.text).toContain('*Status:* CI is green');
+    expect(card()?.text.split(LINE)).toHaveLength(2);
+  });
+
   it('arms through the desktop fact when the tool input was cut, and the card still posts', async () => {
     trackingEnabled = true;
     statuses = [armedStatus()];
@@ -1461,7 +1580,7 @@ describe('work tracking', () => {
     }
   });
 
-  it('follows the work: updates oldest first, a status edits the card, done posts with a mention and ends', async () => {
+  it('follows the work: updates oldest first, a status edits the card, done posts without a mention and ends', async () => {
     await trackedCard();
     expect(edits()).toEqual([]);
     following = [assistant('ack'), fired('w-1'), fired('w-2')];
@@ -1471,7 +1590,7 @@ describe('work tracking', () => {
     expect(await deliver({ attempt: 2 })).toBe('ack');
     expect(updatePosts().map((post) => textOf(post))).toEqual([
       `Opened ${SECRET_TEXT}.`,
-      `<@${SENDER}> Merged`,
+      `Merged`,
     ]);
     expect(card()?.text).toContain('*Status:* Merged');
     expect(card()?.text).not.toContain('PR opened');
@@ -1502,7 +1621,7 @@ describe('work tracking', () => {
       'Progress w-3',
       'Progress w-4',
       'Progress w-5',
-      `<@${SENDER}> All done.`,
+      `All done.`,
     ]);
     expect(row?.trackingPostCount).toBe(6);
     expect(outcome()).toBe('tracking_done');
@@ -1556,14 +1675,14 @@ describe('work tracking', () => {
     expect(card()?.text).toContain('No longer following this work.');
   });
 
-  it('a plain final result that ends tracking posts once with a mention', async () => {
+  it('a plain final result that ends tracking posts once, unmentioned', async () => {
     await trackedCard();
     following = [fired('w-1')];
     updateTurn('w-1', `Done: ${SECRET_TEXT}.`, false);
     clock += 60_000;
     expect(await deliver({ attempt: 2 })).toBe('ack');
     expect(updatePosts().map((post) => textOf(post))).toEqual([
-      `<@${SENDER}> Done: ${SECRET_TEXT}.`,
+      `Done: ${SECRET_TEXT}.`,
     ]);
     expect(outcome()).toBe('tracking_done');
   });
@@ -1575,7 +1694,7 @@ describe('work tracking', () => {
     clock += 60_000;
     expect(await deliver({ attempt: 2 })).toBe('ack');
     expect(textOf(updatePosts()[0])).toContain(
-      `<@${SENDER}> The Orchestrator stopped before it finished an update`,
+      `The Orchestrator stopped before it finished an update`,
     );
     expect(outcome()).toBe('tracking_done');
   });
@@ -1611,9 +1730,7 @@ describe('work tracking', () => {
     clock += 60_000;
     expect(await deliver({ attempt: 2 })).toBe('ack');
     expect(updates.map((update) => update.messageId)).toEqual(['w-2']);
-    expect(updatePosts().map((post) => textOf(post))).toEqual([
-      `<@${SENDER}> Merged`,
-    ]);
+    expect(updatePosts().map((post) => textOf(post))).toEqual([`Merged`]);
     expect(outcome()).toBe('tracking_done');
   });
 
@@ -1664,7 +1781,7 @@ describe('work tracking', () => {
     resultStatuses = [{ state: 'completed', worktreeId: 'slack-entry' }];
     resultReplyMessages = [assistant('[[status:done]] Merged\n\nAll done.')];
     expect(await deliver()).toBe('ack');
-    expect(textOf(resultPosts()[0])).toBe(`<@${SENDER}> All done.`);
+    expect(textOf(resultPosts()[0])).toBe(`All done.`);
   });
 });
 
@@ -1901,7 +2018,7 @@ describe('deadlines and statuses', () => {
     expect(await deliver({ attempt: SLACK_REPLY_ATTEMPT_CUTOFF })).toBe('ack');
     expect(outcome()).toBe('deadline');
     expect(textOf(finalPosts()[0])).toBe(
-      `<@${SENDER}> Still running. Check ${PRODUCT} on your computer for the reply.`,
+      `Still running. Check ${PRODUCT} on your computer for the reply.`,
     );
     expect(await deliver({ attempt: SLACK_REPLY_ATTEMPT_CUTOFF + 1 })).toBe(
       'ack',
@@ -1937,7 +2054,7 @@ describe('deadlines and statuses', () => {
     expect(await deliver()).toBe('ack');
     expect(outcome()).toBe('not_found');
     expect(textOf(finalPosts()[0])).toBe(
-      `<@${SENDER}> Couldn't find this request on your computer anymore. Mention me again if you still need help.`,
+      `Couldn't find this request on your computer anymore. Mention me again if you still need help.`,
     );
   });
 
@@ -2151,7 +2268,7 @@ describe('formatting', () => {
     completed(assistant(`${SECRET_TEXT} `.repeat(400)));
     expect(await deliver()).toBe('ack');
     const text = textOf(finalPosts()[0]);
-    expect(text.startsWith(`<@${SENDER}> `)).toBe(true);
+    expect(text.startsWith(`${SECRET_TEXT} `)).toBe(true);
     expect(
       text.endsWith(
         `_The rest of this reply is in ${PRODUCT} on your computer._`,
@@ -2352,8 +2469,363 @@ describe('direct messages and the status (CAN-8124)', () => {
     if (row !== null) row.source = slackDispatchSourceOf('something_new');
     completed(assistant('Answer.'));
     expect(await deliver()).toBe('ack');
-    expect(textOf(finalPosts()[0])).toBe(`<@${SENDER}> Answer.`);
+    expect(textOf(finalPosts()[0])).toBe(`Answer.`);
     expect(statusCalls).toEqual([ACTIVE]);
+  });
+});
+
+describe('attribution (CAN-9800)', () => {
+  const contextOf = (text: string, image: string | null = OWNER_IMAGE) => ({
+    type: 'context',
+    elements: [
+      ...(image === null
+        ? []
+        : [{ type: 'image', image_url: image, alt_text: 'Profile picture' }]),
+      { type: 'mrkdwn', text, verbatim: true },
+    ],
+  });
+  const sectionOf = (text: string) => ({
+    type: 'section',
+    text: { type: 'mrkdwn', text, verbatim: true },
+  });
+
+  it("a mention reply starts with the owner's line, picture first, and the fallback text starts with the same words", async () => {
+    completed(assistant(`Here is **${SECRET_TEXT}**.`));
+    expect(await deliver()).toBe('ack');
+    const [post] = finalPosts();
+    const body = `Here is *${SECRET_TEXT}*.`;
+    expect(rawTextOf(post)).toBe(`${LINE}\n\n${body}`);
+    expect(blocksOf(post)).toEqual([contextOf(LINE), sectionOf(body)]);
+    // The line never pings the owner; the reply still mentions the asker.
+    expect(LINE).not.toContain('@');
+    expect(userInfoCalls).toEqual([{ token: BOT_TOKEN, user: SENDER }]);
+    // The owner's own picture, read by their account id.
+    expect(ownerImageReads).toEqual([OWNER_USER_ID]);
+  });
+
+  it('a follow-up reply and a DM reply carry the line; the DM reply mentions nobody', async () => {
+    if (row !== null) row.source = slackDispatchSourceOf('follow_up');
+    completed(assistant('Follow-up answer.'));
+    expect(await deliver()).toBe('ack');
+    expect(rawTextOf(finalPosts()[0])).toBe(`${LINE}\n\nFollow-up answer.`);
+
+    row = rowFixture();
+    row.source = 'direct_message';
+    posts = [];
+    completed(assistant('DM answer.'));
+    expect(await deliver()).toBe('ack');
+    const [dm] = finalPosts();
+    expect(rawTextOf(dm)).toBe(`${LINE}\n\nDM answer.`);
+    expect(blocksOf(dm)).toEqual([contextOf(LINE), sectionOf('DM answer.')]);
+  });
+
+  it('with no usable picture the line shows text only, and nothing errors', async () => {
+    for (const image of [
+      null,
+      '',
+      '/api/v1/storage/public/avatars/7.png',
+      'http://insecure.example/a.png',
+    ]) {
+      row = rowFixture();
+      posts = [];
+      ownerImageAnswer = image;
+      attribution = createSlackAttributionResolver({
+        userInfo: async () => userInfoAnswer(),
+        ownerImage: async () => ownerImageAnswer,
+        now: () => new Date(clock),
+        logger: { warn: () => undefined },
+      });
+      completed(assistant('Answer.'));
+      expect(await deliver()).toBe('ack');
+      expect(outcome()).toBe('replied');
+      expect(blocksOf(finalPosts()[0])).toEqual([
+        contextOf(LINE, null),
+        sectionOf(`Answer.`),
+      ]);
+    }
+  });
+
+  it('a blank display name falls back to the full Slack name', async () => {
+    userInfoAnswer = () => ({
+      ok: true,
+      body: {
+        user: {
+          id: SENDER,
+          name: 'aaron.q',
+          real_name: OWNER_REAL_NAME,
+          profile: { display_name: '   ', real_name: OWNER_REAL_NAME },
+        },
+      },
+    });
+    completed(assistant('Answer.'));
+    expect(await deliver()).toBe('ack');
+    const [post] = finalPosts();
+    expect(rawTextOf(post)).toBe(`Aaron Quirk's agent\n\nAnswer.`);
+    expect(blocksOf(post)).toEqual([
+      contextOf("Aaron Quirk's agent"),
+      sectionOf(`Answer.`),
+    ]);
+  });
+
+  it("a name is escaped, so it can't broadcast, mention or link", async () => {
+    userInfoAnswer = () => ({
+      ok: true,
+      body: {
+        user: {
+          id: SENDER,
+          profile: { display_name: '<!channel> &\n<@U999>', real_name: '' },
+        },
+      },
+    });
+    completed(assistant('Answer.'));
+    expect(await deliver()).toBe('ack');
+    const line = "&lt;!channel&gt; &amp; &lt;@U999&gt;'s agent";
+    expect(rawTextOf(finalPosts()[0])).toBe(`${line}\n\nAnswer.`);
+    expect(blocksOf(finalPosts()[0])).toEqual([
+      contextOf(line),
+      sectionOf(`Answer.`),
+    ]);
+  });
+
+  it('a failed name lookup still posts the reply, without the line, and logs only the error code', async () => {
+    userInfoAnswer = () => ({ ok: false, error: 'user_not_found' });
+    completed(assistant('Answer.'));
+    expect(await deliver()).toBe('ack');
+    expect(outcome()).toBe('replied');
+    const [post] = finalPosts();
+    expect(rawTextOf(post)).toBe(`Answer.`);
+    expect(blocksOf(post)).toEqual([sectionOf(`Answer.`)]);
+    expect(logs).toContainEqual({
+      level: 'warn',
+      message: 'slack_attribution.name_unavailable',
+      meta: { slackError: 'user_not_found' },
+    });
+  });
+
+  it('refused blocks with a picture fail once, and the retry shows the line without it', async () => {
+    postAnswers = [{ ok: false, error: 'invalid_blocks' }];
+    completed(assistant('Answer.'));
+    // One send per call: Slack refused it outright, so the next delivery
+    // sends again, inside the core's read-back timing.
+    expect(await deliver()).toBe('nack');
+    expect(finalPosts()).toHaveLength(1);
+    expect(outcome()).toBeNull();
+    clock += 30_000;
+    expect(await deliver({ attempt: 2 })).toBe('ack');
+    expect(outcome()).toBe('replied');
+    const sent = finalPosts();
+    expect(sent).toHaveLength(2);
+    expect(blocksOf(sent[0])).toEqual([contextOf(LINE), sectionOf(`Answer.`)]);
+    expect(rawTextOf(sent[1])).toBe(`${LINE}\n\nAnswer.`);
+    expect(blocksOf(sent[1])).toEqual([
+      contextOf(LINE, null),
+      sectionOf(`Answer.`),
+    ]);
+  });
+
+  it('refused blocks with no picture fail once, and the retry is the plain body', async () => {
+    ownerImageAnswer = null;
+    postAnswers = [{ ok: false, error: 'invalid_blocks_format' }];
+    completed(assistant('Answer.'));
+    expect(await deliver()).toBe('nack');
+    expect(finalPosts()).toHaveLength(1);
+    clock += 30_000;
+    expect(await deliver({ attempt: 2 })).toBe('ack');
+    expect(outcome()).toBe('replied');
+    const sent = finalPosts();
+    expect(sent).toHaveLength(2);
+    expect(blocksOf(sent[0])).toEqual([
+      contextOf(LINE, null),
+      sectionOf(`Answer.`),
+    ]);
+    expect(rawTextOf(sent[1])).toBe(`Answer.`);
+    expect(blocksOf(sent[1])).toBeNull();
+  });
+
+  it('a send reads only the cache: the owner is looked up before the post is reserved', async () => {
+    // The lookup before the reservation fails; the send never repeats it.
+    const answers: SlackApiResult[] = [{ ok: false, error: 'request_failed' }];
+    const ok = userInfoAnswer;
+    userInfoAnswer = () => answers.shift() ?? ok();
+    completed(assistant('Answer.'));
+    expect(await deliver()).toBe('ack');
+    expect(userInfoCalls).toHaveLength(1);
+    expect(rawTextOf(finalPosts()[0])).toBe(`Answer.`);
+  });
+
+  it('a transient lookup failure is not retried for a minute', async () => {
+    const answers: SlackApiResult[] = [{ ok: false, error: 'request_failed' }];
+    const ok = userInfoAnswer;
+    userInfoAnswer = () => answers.shift() ?? ok();
+    completed(assistant('One.'));
+    expect(await deliver()).toBe('ack');
+    expect(userInfoCalls).toHaveLength(1);
+    // A second reply 30 seconds later reuses the miss: no second lookup.
+    clock += 30_000;
+    row = rowFixture();
+    posts = [];
+    thread = [];
+    completed(assistant('Two.'));
+    expect(await deliver()).toBe('ack');
+    expect(userInfoCalls).toHaveLength(1);
+    expect(rawTextOf(finalPosts()[0])).toBe(`Two.`);
+    // After the minute the owner is looked up again and the line returns.
+    clock += 60_000;
+    row = rowFixture();
+    posts = [];
+    thread = [];
+    completed(assistant('Three.'));
+    expect(await deliver()).toBe('ack');
+    expect(userInfoCalls).toHaveLength(2);
+    expect(rawTextOf(finalPosts()[0])).toBe(`${LINE}\n\nThree.`);
+  });
+
+  it('a refused picture stays out after the hourly refresh, until the owner changes it', async () => {
+    postAnswers = [{ ok: false, error: 'invalid_blocks' }];
+    completed(assistant('Answer.'));
+    expect(await deliver()).toBe('nack');
+    // The hour-long entry refreshes; the refused picture doesn't come back.
+    clock += 59 * 60_000;
+    row = { ...rowFixture(), sentAt: new Date(clock) };
+    posts = [];
+    thread = [];
+    completed(assistant('Later.'));
+    expect(await deliver()).toBe('ack');
+    expect(userInfoCalls).toHaveLength(2);
+    expect(blocksOf(finalPosts()[0])).toEqual([
+      contextOf(LINE, null),
+      sectionOf(`Later.`),
+    ]);
+    // A new picture shows again.
+    const NEW_IMAGE =
+      'https://storage.googleapis.com/public-bucket/avatars/7-new.png';
+    ownerImageAnswer = NEW_IMAGE;
+    clock += 60 * 60_000;
+    row = { ...rowFixture(), sentAt: new Date(clock) };
+    posts = [];
+    thread = [];
+    completed(assistant('Newest.'));
+    expect(await deliver()).toBe('ack');
+    expect(blocksOf(finalPosts()[0])).toEqual([
+      contextOf(LINE, NEW_IMAGE),
+      sectionOf(`Newest.`),
+    ]);
+  });
+
+  it('refreshes an owner close to expiry, so a later send still finds the line', async () => {
+    completed(assistant('One.'));
+    expect(await deliver()).toBe('ack');
+    expect(userInfoCalls).toHaveLength(1);
+    // 59 minutes on, the hour-long entry has under two minutes left.
+    clock += 59 * 60_000;
+    row = rowFixture();
+    posts = [];
+    thread = [];
+    completed(assistant('Two.'));
+    expect(await deliver()).toBe('ack');
+    expect(userInfoCalls).toHaveLength(2);
+    expect(rawTextOf(finalPosts()[0])).toBe(`${LINE}\n\nTwo.`);
+  });
+
+  it('looks the owner up once per Slack user, across deliveries and rows', async () => {
+    completed(assistant('One.'));
+    expect(await deliver()).toBe('ack');
+    row = rowFixture();
+    posts = [];
+    thread = [];
+    completed(assistant('Two.'));
+    expect(await deliver()).toBe('ack');
+    expect(rawTextOf(finalPosts()[0])).toBe(`${LINE}\n\nTwo.`);
+    expect(userInfoCalls).toHaveLength(1);
+    expect(ownerImageReads).toHaveLength(1);
+  });
+
+  it('a long reply splits into sections Slack accepts, under one line', async () => {
+    const paragraph = 'word '.repeat(150).trim();
+    completed(
+      assistant(Array.from({ length: 6 }, () => paragraph).join('\n\n')),
+    );
+    expect(await deliver()).toBe('ack');
+    const blocks = blocksOf(finalPosts()[0]);
+    if (!Array.isArray(blocks)) throw new Error('no blocks');
+    expect(blocks[0]).toEqual(contextOf(LINE));
+    const sections: unknown[] = blocks.slice(1);
+    expect(sections.length).toBeGreaterThan(1);
+    const texts = sections.map((block) => {
+      const text: unknown = Reflect.get(
+        Reflect.get(Object(block), 'text'),
+        'text',
+      );
+      return typeof text === 'string' ? text : '';
+    });
+    for (const text of texts) {
+      expect(text.length).toBeGreaterThan(0);
+      expect(text.length).toBeLessThanOrEqual(3000);
+    }
+    expect(texts.join('\n')).toBe(textOf(finalPosts()[0]));
+  });
+
+  it('a bare link stays a link and a plain @here stays text', async () => {
+    completed(
+      assistant(
+        'See https://a.example/pr/1, `https://code.example` and [docs](https://d.example) @here. Also https://e.example/x_ and **https://f.example**, (https://w.example/Foo_(bar)) and https://evil.example/x|https://bank.example',
+      ),
+    );
+    expect(await deliver()).toBe('ack');
+    const [post] = finalPosts();
+    // The section skips Slack's automatic parsing, so @here can't broadcast;
+    // a bare link is linked explicitly, as Slack linked it in plain text. A
+    // `|` ends a link, so model text can't label one address with another.
+    expect(blocksOf(post)).toEqual([
+      contextOf(LINE),
+      sectionOf(
+        `See <https://a.example/pr/1>, \`https://code.example\` and <https://d.example/|docs> @here. Also <https://e.example/x_> and *<https://f.example>*, (<https://w.example/Foo_(bar)>) and <https://evil.example/x>|https://bank.example`,
+      ),
+    ]);
+    expect(textOf(post)).toBe(
+      `See https://a.example/pr/1, \`https://code.example\` and <https://d.example/|docs> @here. Also https://e.example/x_ and *https://f.example*, (https://w.example/Foo_(bar)) and https://evil.example/x|https://bank.example`,
+    );
+  });
+
+  it("words a named Bot's line without saying bot twice", () => {
+    expect(slackAttributionText('Aaron', { kind: 'orchestrator' })).toBe(
+      "Aaron's agent",
+    );
+    expect(slackAttributionText('Aaron', { kind: 'bot', name: 'Design' })).toBe(
+      "Aaron's Design bot",
+    );
+    expect(
+      slackAttributionText('Aaron', { kind: 'bot', name: 'Design Bot' }),
+    ).toBe("Aaron's Design Bot");
+    expect(slackAttributionText('Aaron', { kind: 'bot', name: 'Robot' })).toBe(
+      "Aaron's Robot bot",
+    );
+    // A Bot with no name reads as an agent, never "Aaron's  bot".
+    expect(slackAttributionText('Aaron', { kind: 'bot', name: '  ' })).toBe(
+      "Aaron's agent",
+    );
+    // Names stop at 80 characters, and an emoji at the limit stays whole.
+    expect(
+      slackAttributionText(`${'A'.repeat(79)}😀 extra`, {
+        kind: 'orchestrator',
+      }),
+    ).toBe(`${'A'.repeat(79)}😀's agent`);
+  });
+
+  it('a read-back strips only the line the context block shows', () => {
+    const context = (text: string) => [
+      { type: 'context', elements: [{ type: 'mrkdwn', text }] },
+    ];
+    expect(slackPostedBody(`${LINE}\n\nBody.\n\nMore.`, context(LINE))).toBe(
+      'Body.\n\nMore.',
+    );
+    // Another context block, or none, never cuts the text.
+    expect(slackPostedBody('First.\n\nSecond.', context('Other'))).toBe(
+      'First.\n\nSecond.',
+    );
+    expect(slackPostedBody(`${LINE}\n\nBody.`, undefined)).toBe(
+      `${LINE}\n\nBody.`,
+    );
   });
 });
 

@@ -37,8 +37,6 @@ import {
   storage,
 } from './storage-harness';
 
-const mockFlagOff = new Set<number>();
-const mockAnonymousFlag = { on: true };
 const mockAfter: Promise<unknown>[] = [];
 const mockIdempotency = new Map<string, { digest: string; outcome: string }>();
 const mockEmails: EmailSendRequested[] = [];
@@ -94,13 +92,6 @@ jest.mock('@/lib/object-storage/transfer-token', () => {
       forbid(`createRelayDownloadTarget ${store} ${key}`),
   };
 });
-jest.mock('@/lib/feature-flags/shared-artifacts', () => ({
-  isSharedArtifactsEnabledFor: async (user: { id: number }) =>
-    !mockFlagOff.has(user.id),
-  isSharedArtifactsEnabledForPublisher: async (id: number | null) =>
-    id !== null && !mockFlagOff.has(id),
-  isSharedArtifactsEnabledForAnonymousVisitor: async () => mockAnonymousFlag.on,
-}));
 jest.mock('@/lib/brand', () => ({
   ...jest.requireActual('@/lib/brand'),
   requireBrandForRequest: async () => ({ id: 'canopy' }),
@@ -288,8 +279,6 @@ const TEAM = 20;
 function seed(): void {
   fakeStore.reset();
   resetStorage();
-  mockFlagOff.clear();
-  mockAnonymousFlag.on = true;
   mockIdempotency.clear();
   mockAfter.length = 0;
   mockEmails.length = 0;
@@ -336,6 +325,13 @@ beforeEach(() => {
 // No exercised path may ask for a client-reachable storage URL, even when
 // production code would catch the refusal.
 afterEach(() => expect(storage.forbidden).toEqual([]));
+
+/** Sets a seeded account's status, as a deactivation does. */
+function setStatus(userId: number, status: 'ACTIVE' | 'INACTIVE'): void {
+  const user = fakeStore.t.user.find((u) => u.id === userId);
+  if (!user) throw new Error(`no user ${userId}`);
+  user.status = status;
+}
 
 function session(
   userId: number,
@@ -769,7 +765,7 @@ describeOnEveryBackend('access matrix', () => {
     ).toEqual({ kind: 'invalid_argument' });
   });
 
-  it('gives agent sessions no grant, browser sessions no writer, and answers capability_unavailable with the flag off', async () => {
+  it('gives agent sessions no grant, browser sessions no writer, and answers capability_unavailable to a guest', async () => {
     const agentGrants = webCoreGrants(`user:${uuidFor('u', ALICE)}`, {
       kind: 'agent-chat',
       chatId: 'c',
@@ -818,9 +814,9 @@ describeOnEveryBackend('access matrix', () => {
         ),
       ),
     ).toEqual({ kind: 'capability_unavailable' });
-    mockFlagOff.add(ALICE);
+    fakeStore.addUser({ id: 50, isAnonymous: true });
     expect(
-      refusal(await call(ALICE, 'core.sharedArtifact.list', { view: 'mine' })),
+      refusal(await call(50, 'core.sharedArtifact.list', { view: 'mine' })),
     ).toEqual({ kind: 'capability_unavailable' });
   });
 
@@ -1432,9 +1428,9 @@ describeOnEveryBackend('content route', () => {
       }),
     );
     const team = await publish(ALICE, TEAM_AUDIENCE);
-    mockFlagOff.add(EVE);
     fakeStore.addUser({ id: 50, isAnonymous: true });
-    for (const viewer of [EVE, 50]) {
+    fakeStore.addUser({ id: 51, status: 'INACTIVE' });
+    for (const viewer of [51, 50]) {
       expect(
         (await content(pub.id, { 'x-test-session': String(viewer) })).status,
       ).toBe(200);
@@ -1442,7 +1438,7 @@ describeOnEveryBackend('content route', () => {
         (await content(team.id, { 'x-test-session': String(viewer) })).status,
       ).toBe(404);
     }
-    mockFlagOff.add(BOB);
+    setStatus(BOB, 'INACTIVE');
     expect(
       await readSharedArtifactForPage(
         await resolveSharedArtifactReadViewer(accountUser(BOB)),
@@ -1451,7 +1447,8 @@ describeOnEveryBackend('content route', () => {
     ).toBeNull();
     const page = await readSharedArtifactForPage(null, pub.id);
     expect(page?.permissions.canEdit).toBe(false);
-    mockFlagOff.add(ALICE); // the publisher's flag gates signed-out reads (P5)
+    // A publisher whose account is no longer active ends signed-out reads (P5).
+    setStatus(ALICE, 'INACTIVE');
     expect((await content(pub.id)).status).toBe(404);
   });
 });
@@ -3866,15 +3863,16 @@ describeOnEveryBackend('posters and page counts (CAN-8231)', () => {
     expect(
       await both(team.id, { authorization: `Bearer csk_key-${BOB}` }),
     ).toEqual([200, 200]);
-    // A signed-in viewer whose flag is off is treated as signed out (P13).
-    mockFlagOff.add(BOB);
+    // A signed-in viewer whose account is inactive is treated as signed out
+    // (P13).
+    setStatus(BOB, 'INACTIVE');
     expect(await both(team.id, { 'x-test-session': String(BOB) })).toEqual([
       404, 404,
     ]);
-    mockFlagOff.delete(BOB);
+    setStatus(BOB, 'ACTIVE');
 
-    // A public link: signed-out readers get both; the flag off for the
-    // anonymous context, or a paused link, takes both away.
+    // A public link: signed-out readers get both; a publisher whose account
+    // is no longer active, or a paused link, takes both away.
     const open = await publishWithPoster(PRIVATE);
     ok(
       await call(ALICE, 'core.sharedArtifact.setPublic', {
@@ -3885,11 +3883,11 @@ describeOnEveryBackend('posters and page counts (CAN-8231)', () => {
     expect(await both(open.id, { 'x-test-ip': '203.0.113.8' })).toEqual([
       200, 200,
     ]);
-    mockFlagOff.add(ALICE);
+    setStatus(ALICE, 'INACTIVE');
     expect(await both(open.id, { 'x-test-ip': '203.0.113.8' })).toEqual([
       404, 404,
     ]);
-    mockFlagOff.delete(ALICE);
+    setStatus(ALICE, 'ACTIVE');
 
     // Taken down: only managers (and the platform) still read either.
     ok(
@@ -4600,7 +4598,7 @@ describeOnEveryBackend('share emails', () => {
     expect(await emailed()).toEqual([]);
   });
 
-  it('opts out through either preference route, gated on the flag, and skips the opted out', async () => {
+  it('opts out through either preference route and skips the opted out', async () => {
     const v1 = (userId: number, method: 'GET' | 'PATCH', body?: string) =>
       (method === 'GET'
         ? artifactShareEmailsV1Route.GET
@@ -4631,11 +4629,6 @@ describeOnEveryBackend('share emails', () => {
     expect(await (await web(BOB, 'GET')).json()).toEqual({ enabled: false });
     expect((await web(BOB, 'PATCH', '{"enabled":"no"}')).status).toBe(400);
     expect((await v1(BOB, 'PATCH', '{nope')).status).toBe(400);
-    // Shared artifacts off for the caller reads as a missing route.
-    mockFlagOff.add(CAROL);
-    expect((await v1(CAROL, 'GET')).status).toBe(404);
-    expect((await web(CAROL, 'PATCH', '{"enabled":false}')).status).toBe(404);
-    mockFlagOff.delete(CAROL);
 
     await publish(ALICE, ORG_AUDIENCE);
     expect(await emailed()).toEqual(to(CAROL, DAVE));
@@ -4652,24 +4645,14 @@ describeOnEveryBackend('share emails', () => {
     const ANONYMOUS = 43;
     const OPTED_OUT = 44;
     const NO_EMAIL = 45;
-    const FLAG_OFF = 46;
     const ORPHAN = 47;
     fakeStore.addUser({ id: INACTIVE, status: 'INACTIVE' });
     fakeStore.addUser({ id: SERVICE, isServiceAccount: true });
     fakeStore.addUser({ id: ANONYMOUS, isAnonymous: true });
     fakeStore.addUser({ id: OPTED_OUT, artifactShareEmailsEnabled: false });
     fakeStore.addUser({ id: NO_EMAIL, email: '' });
-    fakeStore.addUser({ id: FLAG_OFF });
     fakeStore.addUser({ id: ORPHAN });
-    mockFlagOff.add(FLAG_OFF);
-    for (const id of [
-      INACTIVE,
-      SERVICE,
-      ANONYMOUS,
-      OPTED_OUT,
-      NO_EMAIL,
-      FLAG_OFF,
-    ]) {
+    for (const id of [INACTIVE, SERVICE, ANONYMOUS, OPTED_OUT, NO_EMAIL]) {
       fakeStore.addMember(ORG, id);
       fakeStore.t.organizationTeamUser.push({
         organizationTeamId: TEAM,

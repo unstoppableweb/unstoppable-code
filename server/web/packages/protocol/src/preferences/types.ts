@@ -653,7 +653,7 @@ export interface PreferencesData extends TerminalDrawerPreferences {
   opencodeEnabled?: boolean;
   /**
    * Whether the account proxy is turned on (Settings > Multi-account proxy).
-   * On by default. The `canopy-desktop-account-proxy` flag must also be on.
+   * On by default.
    */
   accountProxyEnabled?: boolean;
   /**
@@ -1310,8 +1310,8 @@ export interface PreferencesData extends TerminalDrawerPreferences {
   repeatTaskAutomationSuggestionsEnabled?: boolean;
   /**
    * Settings → Plugins → "Suggest skills for repeated requests" (CAN-385).
-   * On by default, and only effective while the suggestions master and
-   * `canopy-desktop-skill-suggestions` are on and the category is not dismissed. Off deletes the local request
+   * On by default, and only effective while the suggestions master is on and
+   * the category is not dismissed. Off deletes the local request
    * fingerprints, clears pending suggestions and resets the 30-day backfill;
    * resolved suggestions stay resolved. Independent of `localMemoryEnabled`,
    * which only picks the model a scan uses. Optional for compatibility with

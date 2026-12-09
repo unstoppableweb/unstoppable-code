@@ -33,11 +33,7 @@ import type {
   ToolPrepareResult,
 } from '../../types';
 import { canonicalUuidSchema } from '../org/common';
-import {
-  libraryApiUser,
-  libraryKindSchema,
-  requireAgentCapability,
-} from './common';
+import { libraryApiUser, libraryKindSchema } from './common';
 import { readLibraryItem } from './read-adapter';
 
 const inputSchema = z.strictObject({
@@ -60,10 +56,6 @@ async function resolveShareTarget(
   input: ShareInput,
   context: ServerAuthorizedToolContext,
 ): Promise<ShareTarget | { ok: false; error: ToolError }> {
-  if (input.kind === 'agent') {
-    const error = await requireAgentCapability(context, 'write');
-    if (error !== null) return { ok: false, error };
-  }
   const target = await readLibraryItem(input.kind, input.id, context);
   if (!target.ok) return target;
   if (target.owner.organizationId !== null) {

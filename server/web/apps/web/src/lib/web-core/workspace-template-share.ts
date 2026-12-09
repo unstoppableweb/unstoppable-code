@@ -130,7 +130,7 @@ const unpublishDefinition =
   CORE_WORKSPACE_TEMPLATE_SHARE_INSTRUCTION_DEFINITIONS[unpublishName];
 
 // No `available`: the Share tab is part of the project settings the
-// connection already serves under `canopy-cloud-agents`.
+// connection already serves behind the cloud surface gate.
 export const WEB_CORE_WORKSPACE_TEMPLATE_SHARE_OPERATIONS: Readonly<
   Record<string, WebCoreDomainOperation>
 > = {

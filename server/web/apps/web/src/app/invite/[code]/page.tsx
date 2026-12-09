@@ -15,7 +15,6 @@ import {
 import marketingStyles from '@/components/unstoppable-marketing-pages.module.css';
 import { isAutoActivateSignupsEnabled } from '@/lib/feature-flags/auto-activate-signups';
 import { resolveMarketingViewerSession } from '@/lib/marketing-chrome-flags';
-import { isInviteLinksEnabledForAnonymous } from '@/lib/feature-flags/invites';
 import { isEmailPasswordAuthEnabledForAnonymous } from '@/lib/feature-flags/email-password-auth';
 import { MailIcon } from '@canopy/ui-shared/icons/AppIcons';
 import { getInviteForLander } from '@/lib/invite-service';
@@ -260,12 +259,11 @@ export default async function InviteLanderPage({
   // nullable. Fetched exactly once, in the same `Promise.all` as the brand and
   // the other flags so the anonymous path pays no extra serial round trip.
   const currentHeaders = await headers();
-  const [brand, autoActivateSignups, session, enabled, emailAuthEnabled] =
+  const [brand, autoActivateSignups, session, emailAuthEnabled] =
     await Promise.all([
       getBrandForCurrentRequest(),
       isAutoActivateSignupsEnabled(),
       resolveMarketingViewerSession(currentHeaders),
-      isInviteLinksEnabledForAnonymous(),
       isEmailPasswordAuthEnabledForAnonymous(),
     ]);
   const marketing = hasMarketingSurface(brand);
@@ -276,10 +274,6 @@ export default async function InviteLanderPage({
     autoActivateSignups,
     pendingSession: session?.user.status === 'PENDING',
   };
-
-  if (!enabled) {
-    return <InvalidInviteCard {...chromeFlags} marketing={marketing} />;
-  }
 
   const activeSession = session?.user.status === 'ACTIVE';
   // Guest sessions keep their existing shortcut, before any viewer lookup, so

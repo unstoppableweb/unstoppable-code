@@ -1,5 +1,4 @@
 import { getCurrentSessionUser } from '@/lib/session-user';
-import { externalAgentsEnabledForBrowserUser } from './access';
 import type { ExternalAgentsUser } from './service';
 
 const NO_STORE_HEADERS = { 'Cache-Control': 'no-store' } as const;
@@ -97,13 +96,6 @@ export async function authorizeExternalAgentsRequest(
     return {
       ok: false,
       response: externalAgentsNoStoreResponse(auth.response),
-    };
-  }
-
-  if (!(await externalAgentsEnabledForBrowserUser(auth.user))) {
-    return {
-      ok: false,
-      response: externalAgentsJsonResponse({ error: 'not_found' }, 404),
     };
   }
 

@@ -11,10 +11,6 @@ import { getRequestOriginFromHeaders } from '@/lib/request-origin';
 import { allowedClientOrigins } from '@/lib/backend-api/config';
 import { resolveTrustedClientIp } from '@/lib/client-ip';
 import {
-  isInviteLinksEnabledForApiUser,
-  isInviteLinksEnabledForBrowserUser,
-} from '@/lib/feature-flags/invites';
-import {
   sendOrganizationInvite,
   readOrganizationInviteStatus,
 } from '@/lib/invites/send-organization-invite';
@@ -28,7 +24,6 @@ import { loadOrgProjectDetail } from '@/lib/tracked-workspaces/tracked-workspace
 import { prisma } from '@/lib/prisma';
 import { upgradePersonalOrganization } from './personal-organization-upgrade';
 import { TeamServiceError } from './team-permissions';
-import { isCanopyOrgProjectsEnabledForApiUser } from '@/lib/feature-flags/org-projects';
 import { parseJsonBody } from './route-support';
 
 type Transport = 'session' | 'bearer';
@@ -145,12 +140,6 @@ export function organizationOperationRoute(
       const body = SendOrganizationInviteRequestSchema.safeParse(parsed.body);
       if (!body.success)
         return refused(400, 'Invalid invitation request', 'invalid_request');
-      const enabled =
-        auth.kind === 'bearer'
-          ? await isInviteLinksEnabledForApiUser(auth.user)
-          : await isInviteLinksEnabledForBrowserUser(auth.user);
-      if (!enabled)
-        return refused(403, 'Invite links are disabled', 'forbidden');
       const outcome = await sendOrganizationInvite(
         auth.user,
         {
@@ -176,10 +165,7 @@ export async function readMemberProjectSharingRoute(
 ): Promise<Response> {
   const auth = await authenticate(request, 'bearer');
   if (auth instanceof Response) return auth;
-  if (
-    auth.kind !== 'bearer' ||
-    !(await isCanopyOrgProjectsEnabledForApiUser(auth.user))
-  )
+  if (auth.kind !== 'bearer')
     return refused(404, 'Project not found', 'not_found');
   // Status reads must not spend the mutation tokens needed by the share POST.
   try {
@@ -214,10 +200,7 @@ export async function shareMemberProjectRoute(
 ): Promise<Response> {
   const auth = await authenticate(request, 'bearer');
   if (auth instanceof Response) return auth;
-  if (
-    auth.kind !== 'bearer' ||
-    !(await isCanopyOrgProjectsEnabledForApiUser(auth.user))
-  )
+  if (auth.kind !== 'bearer')
     return refused(404, 'Project not found', 'not_found');
   if (!allowed(auth.user.id, 'share'))
     return refused(429, 'Too many requests', 'rate_limited');
@@ -248,11 +231,8 @@ export async function organizationInviteStatusRoute(
 ): Promise<Response> {
   const auth = await authenticate(request, 'bearer');
   if (auth instanceof Response) return auth;
-  if (
-    auth.kind !== 'bearer' ||
-    !(await isInviteLinksEnabledForApiUser(auth.user))
-  )
-    return refused(403, 'Invite links are disabled', 'forbidden');
+  if (auth.kind !== 'bearer')
+    return refused(403, 'This operation requires a bearer token', 'forbidden');
   if (!allowed(auth.user.id, 'invite'))
     return refused(429, 'Too many requests', 'rate_limited');
   try {

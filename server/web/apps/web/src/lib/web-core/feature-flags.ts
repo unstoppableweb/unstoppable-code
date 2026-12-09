@@ -325,8 +325,8 @@ const frames: WebCoreStreamSource['frames'] = async function* ({
 export const WEB_CORE_FEATURE_FLAG_OPERATIONS: Readonly<
   Record<string, WebCoreDomainOperation>
 > = {
-  // No `available`: the connection route already sits behind
-  // canopy-cloud-agents, and reading the caller's own flags opens nothing more.
+  // No `available`: the connection route already sits behind the cloud
+  // surface gate, and reading the caller's own flags opens nothing more.
   'core.featureFlag.snapshot.get': defineWebCoreOperation(
     'core.featureFlag.snapshot.get',
     SNAPSHOT,

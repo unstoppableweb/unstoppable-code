@@ -2,11 +2,7 @@ import { accountRoute } from '@/lib/observability/api-route';
 import { getCurrentSessionUser, jsonError } from '@/lib/session-user';
 import { parseJsonBody } from '@/lib/teams/route-support';
 import { parseReplaceOrgProjectGrantsRequest } from '@/lib/tracked-workspaces/request-parsers';
-import { isCanopyOrgProjectsEnabledForBrowserUser } from '@/lib/feature-flags/org-projects';
-import {
-  requireOrgProjectsApiEnabled,
-  trackedWorkspaceErrorResponse,
-} from '@/lib/tracked-workspaces/route-support';
+import { trackedWorkspaceErrorResponse } from '@/lib/tracked-workspaces/route-support';
 import { replaceGrants } from '@/lib/tracked-workspaces/tracked-workspace-mutations';
 
 interface RouteContext {
@@ -23,12 +19,6 @@ export const PUT = accountRoute(
     if (!authResult.ok) {
       return authResult.response;
     }
-    const disabled = await requireOrgProjectsApiEnabled(authResult.user, {
-      growth: false,
-    });
-    if (disabled) {
-      return disabled;
-    }
     const parsedBody = await parseJsonBody(request, {
       maxBytes: MAX_GRANTS_BODY_BYTES,
     });
@@ -39,9 +29,6 @@ export const PUT = accountRoute(
     if (!parsed.ok) {
       return jsonError(400, parsed.error);
     }
-    const growthEnabled = await isCanopyOrgProjectsEnabledForBrowserUser(
-      authResult.user,
-    );
     const { orgId, projectId } = await params;
     try {
       const detail = await replaceGrants(
@@ -49,7 +36,6 @@ export const PUT = accountRoute(
         projectId,
         parsed.value,
         orgId,
-        growthEnabled,
       );
       return Response.json(detail);
     } catch (error) {

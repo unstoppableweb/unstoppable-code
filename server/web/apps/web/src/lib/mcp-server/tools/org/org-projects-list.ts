@@ -1,6 +1,3 @@
-import { prisma } from '@/lib/prisma';
-import type { BrowserFeatureFlagUser } from '@/lib/feature-flags/context';
-import { isCanopyOrgProjectsEnabledForBrowserUser } from '@/lib/feature-flags/org-projects';
 import type {
   OrgProjectDetail,
   OrgProjectPage,
@@ -13,7 +10,6 @@ import {
 } from '@/lib/tracked-workspaces/tracked-workspace-service';
 import { defineTool } from '../../define-tool';
 import { toolError, type ToolError } from '../../tool-errors';
-import type { ServerAuthorizedToolContext } from '../../types';
 import { resolveOrgRead } from './common';
 import {
   orgProjectsListInputSchema,
@@ -21,34 +17,6 @@ import {
   type OrgProjectsListInput,
   type OrgProjectsListOutput,
 } from './project-schemas';
-
-async function loadBrowserFeatureIdentity(
-  context: ServerAuthorizedToolContext,
-): Promise<BrowserFeatureFlagUser | null> {
-  const user = await prisma.user.findUnique({
-    where: { id: context.user.id },
-    select: { externalId: true, email: true, name: true, role: true },
-  });
-  if (!user || user.externalId !== context.user.externalId) return null;
-  return {
-    externalId: user.externalId,
-    email: user.email,
-    name: user.name,
-    role: user.role,
-  };
-}
-
-async function memberCatalogEnabled(
-  context: ServerAuthorizedToolContext,
-): Promise<boolean> {
-  try {
-    const featureIdentity = await loadBrowserFeatureIdentity(context);
-    if (featureIdentity === null) return false;
-    return await isCanopyOrgProjectsEnabledForBrowserUser(featureIdentity);
-  } catch {
-    return false;
-  }
-}
 
 function projectReadError(error: unknown): ToolError {
   if (error instanceof TrackedWorkspaceServiceError && error.status === 403) {
@@ -142,16 +110,6 @@ export const orgProjectsList = defineTool<
       minRole: input.view === 'management' ? 'ADMIN' : 'MEMBER',
     });
     if (!target.ok) return target;
-
-    if (input.view === 'member' && !(await memberCatalogEnabled(context))) {
-      return {
-        ok: false,
-        error: toolError(
-          'tool_disabled',
-          'Organization project discovery is not available.',
-        ),
-      };
-    }
 
     try {
       let serviceCursor: string | undefined;

@@ -1,9 +1,13 @@
 // ---------------------------------------------------------------------------
 // What the Slack reply worker (CAN-7608) says in the thread. Every post is
-// visible to everyone in the thread and starts with a mention of the sender:
-// CAN-7607's ephemeral statuses can't carry metadata or be read back, so a
-// replay-safe post has to be a thread message. In a direct message to the
-// bot (CAN-8124) only the sender is there, so nothing starts with a mention.
+// visible to everyone in the thread: CAN-7607's ephemeral statuses can't
+// carry metadata or be read back, so a replay-safe post has to be a thread
+// message. Posts don't start with the sender's mention: the attribution line
+// (CAN-9800) already says whose agent is answering, and the sender follows
+// the thread they posted in. The exceptions need the sender to act: the
+// approval status and a tracking update that moves into blocked
+// (`attentionPrefix`). In a
+// direct message to the bot (CAN-8124) nothing carries a mention.
 //
 // The product name is the bot's fixed brand (`SLACK_BOT_BRAND_ID` in
 // `dispatch-composition.ts`). Every value from outside this file is escaped.
@@ -27,10 +31,10 @@ export function senderMention(senderUserId: string): string {
 }
 
 /**
- * What a post starts with: the sender's mention in a thread, nothing in a DM
- * (CAN-8124).
+ * What a post that needs the sender to act starts with: the sender's mention
+ * in a thread, nothing in a DM (CAN-8124).
  */
-export function replyPrefix(
+export function attentionPrefix(
   senderUserId: string,
   surface: SlackCopySurface,
 ): string {
@@ -47,34 +51,23 @@ export function approvalStatusText(
   senderUserId: string,
   surface: SlackCopySurface,
 ): string {
-  return `${replyPrefix(senderUserId, surface)}Waiting for your approval in ${product(context)} on your computer.`;
+  return `${attentionPrefix(senderUserId, surface)}Waiting for your approval in ${product(context)} on your computer.`;
 }
 
 /** The 2-hour deadline passed before a reply could be read. */
-export function deadlineStatusText(
-  context: SlackCopyContext,
-  senderUserId: string,
-  surface: SlackCopySurface,
-): string {
-  return `${replyPrefix(senderUserId, surface)}Still running. Check ${product(context)} on your computer for the reply.`;
+export function deadlineStatusText(context: SlackCopyContext): string {
+  return `Still running. Check ${product(context)} on your computer for the reply.`;
 }
 
 /** The turn failed, was cancelled, or ended with nothing to post. */
-export function turnStoppedStatusText(
-  context: SlackCopyContext,
-  senderUserId: string,
-  surface: SlackCopySurface,
-): string {
-  return `${replyPrefix(senderUserId, surface)}The ${ORCHESTRATOR_LABEL} stopped before it replied. Check ${product(context)} on your computer.`;
+export function turnStoppedStatusText(context: SlackCopyContext): string {
+  return `The ${ORCHESTRATOR_LABEL} stopped before it replied. Check ${product(context)} on your computer.`;
 }
 
 /** The computer no longer has the request. */
-export function notFoundStatusText(
-  senderUserId: string,
-  surface: SlackCopySurface,
-): string {
+export function notFoundStatusText(surface: SlackCopySurface): string {
   const again = surface === 'dm' ? 'Message me again' : 'Mention me again';
-  return `${replyPrefix(senderUserId, surface)}Couldn't find this request on your computer anymore. ${again} if you still need help.`;
+  return `Couldn't find this request on your computer anymore. ${again} if you still need help.`;
 }
 
 /** Appended when the reply was cut to fit Slack. */
@@ -158,10 +151,6 @@ export function trackingExpiredPostText(context: SlackCopyContext): string {
 }
 
 /** The final post when the update turn that ended tracking failed. */
-export function trackingTurnStoppedText(
-  context: SlackCopyContext,
-  senderUserId: string,
-  surface: SlackCopySurface,
-): string {
-  return `${replyPrefix(senderUserId, surface)}The ${ORCHESTRATOR_LABEL} stopped before it finished an update on this work. Check ${product(context)} on your computer.`;
+export function trackingTurnStoppedText(context: SlackCopyContext): string {
+  return `The ${ORCHESTRATOR_LABEL} stopped before it finished an update on this work. Check ${product(context)} on your computer.`;
 }

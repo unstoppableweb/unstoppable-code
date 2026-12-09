@@ -11,7 +11,6 @@ import {
 } from '@canopy/protocol/canopy-core';
 import { buildBrowserUserFeatureFlagContext } from '@/lib/feature-flags/context';
 import { isDesktopCloudChatsEnabledFor } from '@/lib/feature-flags/desktop-cloud-chats';
-import { isMcpAccountConnectionsEnabledFor } from '@/lib/feature-flags/mcp-account-connections';
 import {
   MCP_HOST_REQUESTS_METHOD,
   desktopHostStream,
@@ -53,13 +52,11 @@ function hostKeyOf(session: WebCoreSession): number {
   return session.auth.userApiKeyId;
 }
 
-/** Both reach-back gates, for the caller's own targeting context. */
+/** The reach-back gate, for the caller's own targeting context. */
 async function reachBackEnabled(session: WebCoreSession): Promise<boolean> {
   if (session.auth.kind !== 'desktop-key') return false;
-  const context = await buildBrowserUserFeatureFlagContext(session.user);
-  return (
-    (await isMcpAccountConnectionsEnabledFor(context)) &&
-    (await isDesktopCloudChatsEnabledFor(context))
+  return isDesktopCloudChatsEnabledFor(
+    await buildBrowserUserFeatureFlagContext(session.user),
   );
 }
 

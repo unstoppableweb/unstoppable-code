@@ -608,7 +608,7 @@ export const WEB_CORE_WORKSPACE_OPERATIONS = {
     ({ session, params }) => getWebCoreWorktree(session, params),
   ),
   // No `available` gate: like the reads above, it opens nothing beyond what
-  // the connection route's `canopy-cloud-agents` gate already covers.
+  // the connection route's cloud surface gate already covers.
   'core.workspace.sandboxRoutes.get': defineWebCoreOperation(
     'core.workspace.sandboxRoutes.get',
     CORE_WORKSPACE_SANDBOX_QUERY_DEFINITIONS[

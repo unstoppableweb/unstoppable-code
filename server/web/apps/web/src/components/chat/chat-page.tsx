@@ -140,7 +140,10 @@ import {
   INACTIVE_DIRECT_REMOTE_CONTROL,
   useSelectedDirectComputerClient,
 } from './direct-remote-control-provider';
-import { DirectRemoteControlNotice } from './direct-remote-control-notice';
+import {
+  DIRECT_CONNECTING_NOTICE_DELAY_MS,
+  DirectRemoteControlNotice,
+} from './direct-remote-control-notice';
 import { useFirstRunRunChoice } from './first-run-run-choice';
 import { useBillingSetupGate } from './billing-setup-gate';
 import {
@@ -163,6 +166,7 @@ import type { ConnectProvidersOnboarding } from '@/lib/account/connect-providers
 import type { PaidSendOwnSource } from '@/lib/paid-send-telemetry';
 import type { DirectPairingPort } from './direct-connect-dialog';
 import {
+  resolveDirectSidebarNotice,
   resolveRemoteControlMode,
   type RemoteControlRoutes,
 } from '@/lib/remote-control-direct/remote-control-mode';
@@ -296,6 +300,7 @@ import {
   ErrorBanner,
   Surface,
 } from '@canopy/ui-shared/components';
+import { SLOW_LOAD_NOTE_DELAY_MS, useDelayedFlag } from '@canopy/ui-shared/lib';
 import { ShareIcon } from '@canopy/ui-shared/icons/AppIcons';
 import { WebTerminalRuntime } from '@/components/remote-control/terminal/web-terminal-runtime';
 import {
@@ -484,7 +489,7 @@ export interface ChatPageProps {
     readonly environment: string | null;
     readonly build: string | null;
   };
-  /** Resolved `canopy-cloud-agents` flag. Off ⇒ a remote-control-only tab. */
+  /** Whether this deployment serves cloud agents. Off ⇒ a remote-control-only tab. */
   readonly cloudAgentsEnabled?: boolean;
   /**
    * Cloud Git for this browser user (REG-3021), resolved on the server
@@ -3339,17 +3344,57 @@ export function ChatPage({
 
   // The direct computer's state (D1–D5) is the explanation for that
   // computer's missing rows (CAN-5985). It replaced the Portal reconnect card,
-  // removed in CAN-7433.
-  const directNotice =
-    remoteControlMode.kind === 'notice' ? remoteControlMode.notice : null;
+  // removed in CAN-7433. Beyond those, the rail says when an online computer
+  // waits to be paired with this browser, while the selected one connects,
+  // and when its rows failed to read: never a silent empty Projects list.
+  const sidebarNotice = useMemo(
+    () =>
+      resolveDirectSidebarNotice({
+        mode: remoteControlMode,
+        state: direct.state,
+        selection: direct.selection,
+        linkStatus,
+        shellShown: remoteShellPresent,
+        rowsFailed: remote.rowsFailed,
+      }),
+    [
+      remoteControlMode,
+      direct.state,
+      direct.selection,
+      linkStatus,
+      remoteShellPresent,
+      remote.rowsFailed,
+    ],
+  );
+  // A computer that answers at once never flashes "Connecting…"; one that
+  // takes longer than a slow load is offered Try again.
+  const connecting = sidebarNotice?.kind === 'connecting';
+  const connectingShown = useDelayedFlag(
+    connecting,
+    DIRECT_CONNECTING_NOTICE_DELAY_MS,
+  );
+  const connectingStalled = useDelayedFlag(connecting, SLOW_LOAD_NOTE_DELAY_MS);
+  const directNotice = useMemo(() => {
+    if (sidebarNotice?.kind !== 'connecting') return sidebarNotice;
+    if (!connectingShown) return null;
+    return connectingStalled
+      ? { ...sidebarNotice, stalled: true }
+      : sidebarNotice;
+  }, [sidebarNotice, connectingShown, connectingStalled]);
   const retryDirect = direct.retry;
+  const retryRows = remote.retryRows;
   const directNoticeActions = useMemo(
     () => ({
       onRetry: retryDirect,
       onPairAgain: openPairing,
       onReload: (): void => window.location.reload(),
+      onRetryRows: retryRows,
+      onReconnect: (): void => {
+        retryDirect();
+        retryRows();
+      },
     }),
-    [retryDirect, openPairing],
+    [retryDirect, openPairing, retryRows],
   );
   // Pinned to the bottom of the nav rather than trailing the workspace list.
   // `SidebarSurface` renders `footerCallout` outside the scroller, so the one

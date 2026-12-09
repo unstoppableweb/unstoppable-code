@@ -1,6 +1,5 @@
 import { getCurrentCanopyApiUser } from '@/lib/canopy-api-auth';
 import { requireBrandForRoute } from '@/lib/brand';
-import { isCuratedPluginCatalogEnabled } from '@/lib/feature-flags/curated-plugins';
 import { v1Route } from '@/lib/observability/api-route';
 import { getActiveCuratedPluginContent } from '@/lib/curated-plugins/catalog-service';
 
@@ -32,15 +31,6 @@ export const GET = v1Route(
       return Response.json(
         { error: 'Invalid curated plugin key' },
         { status: 400 },
-      );
-    }
-
-    // Launch gate: while off, every plugin is "not found" — consistent with
-    // the empty catalog the list route serves.
-    if (!(await isCuratedPluginCatalogEnabled())) {
-      return Response.json(
-        { error: 'Curated plugin not found' },
-        { status: 404 },
       );
     }
 

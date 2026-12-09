@@ -27,6 +27,77 @@ type EnvSource = Record<string, string | undefined>;
 
 const FLAGS_FILE_ENV = 'CANOPY_FLAGS_FILE';
 
+/**
+ * Flag keys removed from both registries once they were fully rolled out.
+ * An operator's `CANOPY_FLAGS_FILE` may still name one: it loads with the key
+ * skipped and a boot-check warning, instead of refusing to start. The
+ * reviewed self-host defaults still reject them, so a stale entry there is
+ * caught. Never list a registered key here.
+ */
+export const RETIRED_FLAG_KEYS: ReadonlySet<string> = new Set([
+  'canopy-invite-links-enabled',
+  'canopy-curated-plugin-catalog-enabled',
+  'canopy-notification-campaign-config-enabled',
+  'canopy-web-mcp-server',
+  'canopy-web-mcp-remote-control',
+  'canopy-web-own-key-compute-allowance',
+  'canopy-web-cloud-conversation-v2-adoption',
+  // Client flags fully rolled out (Remote Control protocol 32).
+  'canopy-desktop-pr-split',
+  'canopy-shared-custom-agents',
+  'canopy-desktop-cursor-harness',
+  'canopy-desktop-cursor-harness-released',
+  'canopy-desktop-copilot-harness',
+  'canopy-desktop-copilot-harness-released',
+  'canopy-desktop-opencode-harness',
+  'canopy-desktop-opencode-harness-released',
+  'canopy-desktop-antigravity-harness',
+  'canopy-desktop-start-page',
+  'canopy-desktop-account-proxy',
+  'canopy-desktop-skill-suggestions',
+  'canopy-desktop-workspace-code-graph',
+  'canopy-ai-gateway-settings-enabled',
+  'canopy-shared-agent-secret-requests',
+  'canopy-shared-space-notification-settings',
+  'canopy-voice-features',
+  'canopy-desktop-shared-automations-workflow-form',
+  'canopy-shared-release-notes-enabled',
+  'canopy-shared-mcp-account-connections',
+  'canopy-activation-journey-enabled',
+  'canopy-desktop-telegram-orchestrator-requests',
+  'canopy-desktop-discord-orchestrator-requests',
+  'canopy-desktop-labs-orchestrator-page',
+  'canopy-guest-mode-enabled',
+  'canopy-cloud-agents',
+  'canopy-shared-org-projects-enabled',
+  'canopy-shared-artifacts',
+  'canopy-desktop-external-agents-menu',
+  'canopy-web-core-client',
+  // Client flags with no readers left (Remote Control protocol 32).
+  'canopy-cloud-durable-terminals',
+  'canopy-desktop-daemon-files-reads',
+  'canopy-desktop-labs-daemon-files-reads',
+  'canopy-desktop-labs-daemon-terminals',
+  'canopy-desktop-labs-daemon-code-graph',
+  'canopy-desktop-labs-daemon-scripts',
+  'canopy-desktop-labs-daemon-pipelines',
+  'canopy-desktop-labs-overview-page',
+  'canopy-desktop-labs-kanban-page',
+  'canopy-desktop-labs-activity-card',
+  'canopy-desktop-labs-minimal-layout',
+  'canopy-desktop-labs-comet-spinners',
+  'canopy-desktop-labs-chat-tab-previews',
+  'canopy-desktop-labs-subagents-view',
+  'canopy-desktop-labs-archived-chats-card',
+  'canopy-desktop-labs-compact-queue',
+  'canopy-desktop-labs-proxy-account-cards',
+  'canopy-desktop-labs-pr-hover-cards',
+  'canopy-desktop-labs-smooth-streaming',
+  'canopy-shared-claude-model-fable5',
+  // Retired with the old Slack tables (CAN-9015).
+  'canopy-web-slack-channel-tables',
+]);
+
 export class FlagsFileError extends Error {
   override readonly name = 'FlagsFileError';
   constructor(
@@ -76,25 +147,23 @@ function valueProblem(
   return null;
 }
 
-/**
- * Validates a flat JSON object of flag values against both registries. An
- * unknown key, a wrong type, a null or a non-object top level throws.
- * Problems name keys and expected types, never a value.
- */
-export function parseStaticFlagValues(
+function parseStaticFlagValuesWithRetired(
   input: unknown,
   source: string,
-): StaticFlagValues {
+  skipRetired: boolean,
+): { values: StaticFlagValues; retired: readonly string[] } {
   if (!isPlainObject(input)) {
     throw new FlagsFileError(source, ['the top level must be a JSON object']);
   }
   const defaults = registeredFlagDefaults();
   const problems: string[] = [];
+  const retired: string[] = [];
   const values = new Map<string, StaticFlagValue>();
   for (const [key, value] of Object.entries(input)) {
     const registryDefault = defaults.get(key);
     if (registryDefault === undefined) {
-      problems.push(`${key} is not a registered flag`);
+      if (skipRetired && RETIRED_FLAG_KEYS.has(key)) retired.push(key);
+      else problems.push(`${key} is not a registered flag`);
       continue;
     }
     const problem = valueProblem(key, value, registryDefault);
@@ -111,11 +180,29 @@ export function parseStaticFlagValues(
     }
   }
   if (problems.length > 0) throw new FlagsFileError(source, problems);
-  return values;
+  return { values, retired };
 }
 
-/** Reads and validates `path`, which must be absolute. */
-export function loadFlagsFile(path: string): StaticFlagValues {
+/**
+ * Validates a flat JSON object of flag values against both registries. An
+ * unknown key, a retired one included, a wrong type, a null or a non-object
+ * top level throws. Problems name keys and expected types, never a value.
+ */
+export function parseStaticFlagValues(
+  input: unknown,
+  source: string,
+): StaticFlagValues {
+  return parseStaticFlagValuesWithRetired(input, source, false).values;
+}
+
+/**
+ * Reads and validates the flags file at `path`, which must be absolute.
+ * Unlike the self-host defaults, a retired key is skipped and reported.
+ */
+function readFlagsFile(path: string): {
+  values: StaticFlagValues;
+  retired: readonly string[];
+} {
   if (!isAbsolute(path)) {
     throw new FlagsFileError(FLAGS_FILE_ENV, ['must be an absolute path']);
   }
@@ -127,7 +214,15 @@ export function loadFlagsFile(path: string): StaticFlagValues {
       error instanceof SyntaxError ? 'is not valid JSON' : 'cannot be read';
     throw new FlagsFileError(FLAGS_FILE_ENV, [`the file ${reason}`]);
   }
-  return parseStaticFlagValues(parsed, FLAGS_FILE_ENV);
+  return parseStaticFlagValuesWithRetired(parsed, FLAGS_FILE_ENV, true);
+}
+
+/**
+ * Reads and validates `path`, which must be absolute. A retired key is
+ * skipped; {@link flagsFileFindings} reports it.
+ */
+export function loadFlagsFile(path: string): StaticFlagValues {
+  return readFlagsFile(path).values;
 }
 
 let selfhostDefaults: StaticFlagValues | null = null;
@@ -204,7 +299,8 @@ export function assertStaticFlagsLoadable(env: EnvSource = process.env): void {
 
 /**
  * Boot-check findings for the flags file: `error` when it is set, would be
- * used, and is unusable; `warning` when an SDK key makes it ignored.
+ * used, and is unusable; `warning` when an SDK key makes it ignored, or when
+ * it names retired keys (named, never their values).
  */
 export function flagsFileFindings(env: EnvSource = process.env): {
   errors: readonly string[];
@@ -219,8 +315,16 @@ export function flagsFileFindings(env: EnvSource = process.env): {
     };
   }
   try {
-    loadFlagsFile(path);
-    return { errors: [], warnings: [] };
+    const { retired } = readFlagsFile(path);
+    return {
+      errors: [],
+      warnings:
+        retired.length === 0
+          ? []
+          : [
+              `names retired flags, whose settings have no effect and can be removed: ${retired.join(', ')}`,
+            ],
+    };
   } catch (error) {
     if (error instanceof FlagsFileError) {
       return { errors: error.problems, warnings: [] };

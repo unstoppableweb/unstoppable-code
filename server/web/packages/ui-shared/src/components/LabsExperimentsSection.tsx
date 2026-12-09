@@ -2,12 +2,10 @@ import type { ComponentType, JSX, ReactNode } from 'react';
 import {
   BOTS_EXPERIMENT_ID,
   EARLY_ACCESS_EXPERIMENT_ID,
-  ORCHESTRATOR_PAGE_EXPERIMENT_ID,
 } from '@canopy/protocol/experiments';
 
 import {
   Activity,
-  AppAdvisorIcon,
   BarChart4BarsIcon,
   Bot,
   CustomizeIcon,
@@ -31,7 +29,6 @@ type LabsExperimentMarkId =
   | typeof EARLY_ACCESS_EXPERIMENT_ID
   | 'sidebar'
   | 'activity-card'
-  | typeof ORCHESTRATOR_PAGE_EXPERIMENT_ID
   | typeof BOTS_EXPERIMENT_ID
   | 'statistics-page'
   | 'audit-trail-page'
@@ -47,7 +44,6 @@ const LABS_EXPERIMENT_MARKS: Readonly<Record<LabsExperimentMarkId, AppIcon>> = {
   [EARLY_ACCESS_EXPERIMENT_ID]: ExperimentIcon,
   sidebar: SidebarIcon,
   'activity-card': Activity,
-  [ORCHESTRATOR_PAGE_EXPERIMENT_ID]: AppAdvisorIcon,
   [BOTS_EXPERIMENT_ID]: Bot,
   'statistics-page': BarChart4BarsIcon,
   'audit-trail-page': HistoryIcon,

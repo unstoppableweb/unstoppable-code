@@ -1,26 +1,8 @@
-import { CLIENT_FEATURE_FLAGS } from '@canopy/protocol/feature-flags';
-import {
-  buildBrowserUserFeatureFlagContext,
-  type BrowserFeatureFlagUser,
-} from './context';
+import type { BrowserFeatureFlagUser } from './context';
 import type { LDContext } from '@launchdarkly/node-server-sdk';
-import { serverOnlyVariation, variation } from './server';
+import { serverOnlyVariation } from './server';
 import { evaluateBrowserUserServerFlag } from './browser-user-server-flag';
 import { SERVER_ONLY_FEATURE_FLAGS } from './server-only';
-
-export async function isAiGatewaySettingsEnabled(
-  user: BrowserFeatureFlagUser,
-): Promise<boolean> {
-  try {
-    return await variation(
-      CLIENT_FEATURE_FLAGS.canopyAiGatewaySettingsEnabled.key,
-      await buildBrowserUserFeatureFlagContext(user),
-    );
-  } catch {
-    return CLIENT_FEATURE_FLAGS.canopyAiGatewaySettingsEnabled
-      .launchDarklyEnabledUnavailableValue;
-  }
-}
 
 /** Server-only gate for cloud-chat AI gateway keys (CAN-5809). */
 export function isCloudAiGatewayEnabled(
@@ -79,19 +61,5 @@ export async function isCloudProviderKeysEnabledForAnonymous(): Promise<boolean>
       SERVER_ONLY_FEATURE_FLAGS.cloudProviderKeysEnabled.key,
       ANONYMOUS_PROVIDER_KEYS_CONTEXT,
     )) === true
-  );
-}
-
-/**
- * Server-only gate for free sandbox compute on a 0-credit Personal account's
- * own key or gateway turns, up to the monthly cap.
- */
-export function isOwnKeyComputeAllowanceEnabled(
-  user: BrowserFeatureFlagUser,
-): Promise<boolean> {
-  return evaluateBrowserUserServerFlag(
-    SERVER_ONLY_FEATURE_FLAGS.ownKeyComputeAllowanceEnabled,
-    user,
-    'own-key-compute-allowance',
   );
 }

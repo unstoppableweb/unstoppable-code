@@ -30,7 +30,6 @@ import {
   isSharedBackendApiRequest,
   requestHost,
 } from '@/lib/backend-api/shared-host';
-import { isDiscordRequestsEnabledFor } from '@/lib/feature-flags/discord-requests';
 import { MCP_POLICY_CATALOG } from '@/lib/mcp-server/catalog';
 import { isAgentConnectionBrand } from '@/lib/oauth-server/contract';
 import { oauthServerIdentityFor } from '@/lib/oauth-server/issuer';
@@ -255,7 +254,7 @@ export async function handleDiscordLinkCallback(
       config: () => readDiscordConfig(),
       redirectUri: discordLinkRedirectUri,
       fetch: (input, init) => fetch(input, init),
-      gateEnabled: () => isDiscordRequestsEnabledFor(user),
+      gateEnabled: () => discordOffered(user),
       identity: () =>
         isAgentConnectionBrand(DISCORD_BOT_BRAND_ID)
           ? oauthServerIdentityFor(DISCORD_BOT_BRAND_ID)

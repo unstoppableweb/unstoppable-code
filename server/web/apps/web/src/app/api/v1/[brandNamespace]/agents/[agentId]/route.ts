@@ -7,7 +7,6 @@ import {
   serializeAgentError,
   updateSharedAgent,
 } from '@/lib/agents/agent-service';
-import { isCanopySharedCustomAgentsEnabledForApiUser } from '@/lib/feature-flags/agents';
 import { readPipelinePackageClientVersion } from '@/lib/pipelines/pipeline-package-auth';
 
 interface AgentRouteContext {
@@ -30,9 +29,6 @@ export const GET = v1Route(
     const authResult = await getCurrentCanopyApiUser(request);
     if (!authResult.ok) {
       return jsonError(authResult.status, authResult.error);
-    }
-    if (!(await isCanopySharedCustomAgentsEnabledForApiUser(authResult.user))) {
-      return jsonError(403, 'Shared custom agents are disabled.');
     }
 
     const { agentId } = await params;
@@ -62,9 +58,6 @@ export const PUT = v1Route(
     const authResult = await getCurrentCanopyApiUser(request);
     if (!authResult.ok) {
       return jsonError(authResult.status, authResult.error);
-    }
-    if (!(await isCanopySharedCustomAgentsEnabledForApiUser(authResult.user))) {
-      return jsonError(403, 'Shared custom agents are disabled.');
     }
 
     const { agentId } = await params;
@@ -98,9 +91,6 @@ export const DELETE = v1Route(
     const authResult = await getCurrentCanopyApiUser(request);
     if (!authResult.ok) {
       return jsonError(authResult.status, authResult.error);
-    }
-    if (!(await isCanopySharedCustomAgentsEnabledForApiUser(authResult.user))) {
-      return jsonError(403, 'Shared custom agents are disabled.');
     }
 
     const { agentId } = await params;

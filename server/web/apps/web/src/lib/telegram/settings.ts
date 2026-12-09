@@ -25,7 +25,6 @@ import type {
 import { checkHostedRemoteControlAdmission } from '@/lib/device-relay/hosted-token';
 import { listHostedComputers } from '@/lib/external-agents/computers';
 import type { BrowserFeatureFlagUser } from '@/lib/feature-flags/context';
-import { isTelegramRequestsEnabledFor } from '@/lib/feature-flags/telegram-requests';
 import { loggerFor } from '@/lib/logger';
 import { MCP_POLICY_CATALOG } from '@/lib/mcp-server/catalog';
 import { loadHostedAdmissionUser } from '@/lib/mcp-server/remotes/direct/admission-user';
@@ -38,6 +37,7 @@ import {
 import {
   CHANNEL_LINK_EVALUATION_SELECT,
   evaluateChannelLink,
+  signedInChannelGate,
   type ChannelLinkEvaluation,
   type ChannelLinkForEvaluation,
 } from '@/lib/messaging-channels/core/link-evaluation';
@@ -86,17 +86,14 @@ function rememberAccountName(externalUserId: string, name: string): void {
 
 /**
  * Whether Settings → Connections offers Telegram to this person: this
- * deployment has the bot and the flag is on for them. The row, the start
+ * deployment has the bot and they are signed in. The row, the start
  * route, the page data and the nav all use this one rule.
  */
 export async function telegramOffered(
   user: BrowserFeatureFlagUser & { readonly isAnonymous?: boolean },
 ): Promise<boolean> {
   if (readTelegramConfig() === null) return false;
-  return isTelegramRequestsEnabledFor({
-    ...user,
-    isAnonymous: user.isAnonymous ?? false,
-  });
+  return user.isAnonymous !== true;
 }
 
 async function unavailableReasonFor(
@@ -237,7 +234,7 @@ export async function readAccountTelegramLinks(
       const view = telegramLinkViewOf(
         await evaluateChannelLink(row, {
           firstPartyClientId: CLIENT_ID,
-          deps: { isGateOnFor: isTelegramRequestsEnabledFor },
+          deps: { isGateOnFor: signedInChannelGate },
           now,
         }),
       );

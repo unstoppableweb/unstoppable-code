@@ -5,7 +5,6 @@ import { setOrganizationRepositoryHidden } from '@/lib/tracked-workspaces/organi
 import { parseSetOrganizationRepositoryHiddenRequest } from '@/lib/tracked-workspaces/request-parsers';
 import {
   ORG_PROJECT_SMALL_BODY_MAX_BYTES,
-  requireOrgProjectsApiEnabled,
   trackedWorkspaceErrorResponse,
 } from '@/lib/tracked-workspaces/route-support';
 
@@ -16,7 +15,7 @@ interface RouteContext {
 /**
  * Hide or unhide one repository from seeding (CAN-3414). Hiding also archives
  * the repository's seeded project; unhiding restores the project the hide
- * archived. OWNER/ADMIN only (404 otherwise), gated on the org-projects flag.
+ * archived. OWNER/ADMIN only (404 otherwise).
  */
 export const PUT = accountRoute(
   'organizations/[orgId]/projects/repositories/[repositoryId]',
@@ -24,10 +23,6 @@ export const PUT = accountRoute(
     const authResult = await getCurrentSessionUser(request);
     if (!authResult.ok) {
       return authResult.response;
-    }
-    const disabled = await requireOrgProjectsApiEnabled(authResult.user);
-    if (disabled) {
-      return disabled;
     }
     const parsedBody = await parseJsonBody(request, {
       maxBytes: ORG_PROJECT_SMALL_BODY_MAX_BYTES,

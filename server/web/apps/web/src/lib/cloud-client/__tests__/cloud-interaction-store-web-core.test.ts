@@ -11,7 +11,7 @@ import { createCloudInteractionStore } from '../cloud-interaction-store';
 import { webCoreCommandScope } from '@/components/chat/web-core-cloud-chat-thread';
 import type { RemoteControlSessionShellState } from '@/components/remote-control/remote-control-types';
 
-// A cloud chat's questions and tool approvals with canopy-web-core-client on
+// A cloud chat's questions and tool approvals over the web core
 // (CAN-6092): the real browser connection against a test web core reads and
 // answers them as GET and POST /cloud/chats/<id>/interactions do, so the
 // store keeps every answer and refusal rule it has over the routes.

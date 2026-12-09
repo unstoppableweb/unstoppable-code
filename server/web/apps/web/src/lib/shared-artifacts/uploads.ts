@@ -100,7 +100,7 @@ async function readExactly(
 
 /**
  * `PUT /api/v1/shared-artifacts/uploads/<id>` (CAN-8016), after the route
- * authenticated a desktop key and checked the flag and publication switch.
+ * authenticated a desktop key and checked the publication switch.
  * Nothing is stored unless the bytes match the staged length and SHA-256 and
  * pass the content check. A repeat of a completed upload answers the same
  * success with one object.

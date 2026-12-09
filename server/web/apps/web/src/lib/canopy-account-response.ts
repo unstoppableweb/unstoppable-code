@@ -24,14 +24,6 @@ import {
   type CurrentCanopyApiUser,
 } from '@/lib/canopy-api-auth';
 import {
-  applyCanopySharedCustomAgentsCapability,
-  isCanopySharedCustomAgentsEnabledForApiUser,
-} from '@/lib/feature-flags/agents';
-import {
-  applyCanopyOrgProjectsCapability,
-  isCanopyOrgProjectsEnabledForApiUser,
-} from '@/lib/feature-flags/org-projects';
-import {
   applyModelRoutingCapability,
   isModelRoutingEnabledForApiUser,
 } from '@/lib/feature-flags/model-routing';
@@ -74,7 +66,7 @@ export const GUEST_EXCLUDED_CAPABILITIES: readonly string[] = [
   'organizations-v1',
   'teams-v1',
   // Organization projects need a real organization membership; a guest has
-  // none, so the capability is withheld regardless of the rollout flag.
+  // none, so the capability is withheld.
   'org-projects-v1',
   'org-member-code-projects-v1',
   'org-project-reclaim-v1',
@@ -191,14 +183,7 @@ export async function buildCanopyAccountResponseForApiUser(
   // One concurrency point for everything that depends only on `user`.
   // `/account` is the desktop's hot refresh path, so nothing here may
   // serialize behind anything else here.
-  const [
-    sharedCustomAgentsEnabled,
-    orgProjectsEnabled,
-    modelRoutingEnabled,
-    memorySyncEnabled,
-  ] = await Promise.all([
-    isCanopySharedCustomAgentsEnabledForApiUser(user),
-    isCanopyOrgProjectsEnabledForApiUser(user),
+  const [modelRoutingEnabled, memorySyncEnabled] = await Promise.all([
     isModelRoutingEnabledForApiUser(user),
     isMemorySyncEnabledForApiUser(user),
   ]);
@@ -206,20 +191,13 @@ export async function buildCanopyAccountResponseForApiUser(
   // Portal is retired (CAN-5986). `portal-v1` left the capability list in
   // CAN-7216, so a desktop that predates the retirement never starts a Portal
   // session: it checks the account capabilities before the well-known list.
-  // Organization projects (CAN-611) are minted per user from the rollout flag
-  // so a desktop outside the rollout never renders the context switcher or
-  // catalog surfaces; the org-project routes re-check the same flag.
+  // Organization projects (CAN-611) are in `CANOPY_CAPABILITIES` for every
+  // account; the guest trim below withholds them from guests.
   // Cloud memory sync (CAN-5179) and its project identity (CAN-5189) are
   // minted together, only while their one rollout flag is on; the guest trim
   // below withholds both from guests either way.
   const capabilities = applyMemorySyncCapabilities(
-    applyModelRoutingCapability(
-      applyCanopyOrgProjectsCapability(
-        [...CANOPY_CAPABILITIES],
-        orgProjectsEnabled,
-      ),
-      modelRoutingEnabled,
-    ),
+    applyModelRoutingCapability([...CANOPY_CAPABILITIES], modelRoutingEnabled),
     memorySyncEnabled,
   );
   // Derive guest status from the authenticated principal unless the caller
@@ -344,10 +322,7 @@ export async function buildCanopyAccountResponseForApiUser(
         ? { image: user.image }
         : {}),
     },
-    capabilities: applyCanopySharedCustomAgentsCapability(
-      conditionalCapabilities,
-      sharedCustomAgentsEnabled,
-    ),
+    capabilities: conditionalCapabilities,
     organizations: organizations.map((organization) =>
       toOrganizationApiItem(
         organization,

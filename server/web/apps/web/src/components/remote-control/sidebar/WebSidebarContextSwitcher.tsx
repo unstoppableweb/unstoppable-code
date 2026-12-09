@@ -30,6 +30,11 @@ export interface WebSidebarContextSwitcherProps {
   /** Keys the pool balance read to the signed-in account. */
   readonly accountKey: string;
   /**
+   * A guest's way to log in: with it, Create an organization stays in the
+   * menu and says to log in first (CAN-9597).
+   */
+  readonly onSignIn?: () => void;
+  /**
    * Fires with the new context after a switch. Selection itself lives in the
    * workspace-context provider (per tab and per account).
    */
@@ -55,6 +60,7 @@ export function WebSidebarContextSwitcher({
   accountKey,
   onWorkspaceContextChange,
   computerProjects,
+  onSignIn,
 }: WebSidebarContextSwitcherProps): JSX.Element {
   const router = useRouter();
   const {
@@ -110,6 +116,7 @@ export function WebSidebarContextSwitcher({
           onOpenPath: (path): void => router.push(path),
           onCreateTeam: teamDialogs.openCreateTeam,
           onInviteToTeam: teamDialogs.openInvite,
+          ...(onSignIn === undefined ? {} : { onSignIn }),
           ...(creditsOrganizationId === null
             ? {}
             : {

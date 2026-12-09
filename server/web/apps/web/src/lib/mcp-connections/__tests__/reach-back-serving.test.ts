@@ -117,9 +117,6 @@ jest.mock('@/lib/realtime/pg-listener', () => ({
 jest.mock('@/lib/feature-flags/context', () => ({
   buildBrowserUserFeatureFlagContext: () => Promise.resolve({}),
 }));
-jest.mock('@/lib/feature-flags/mcp-account-connections', () => ({
-  isMcpAccountConnectionsEnabledFor: () => Promise.resolve(true),
-}));
 jest.mock('@/lib/feature-flags/desktop-cloud-chats', () => ({
   isDesktopCloudChatsEnabledFor: () => Promise.resolve(true),
 }));

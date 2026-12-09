@@ -1,5 +1,4 @@
 import { isCloudProviderKeysEnabled } from '@/lib/feature-flags/ai-gateway';
-import { isAiGatewaySettingsAvailable } from '@/lib/model-gateway/settings-availability';
 import { isCloudManagedDelegationEnabledFor } from '@/lib/feature-flags/cloud-managed-delegation';
 import 'server-only';
 import type { BrowserFeatureFlagUser } from '@/lib/feature-flags/context';
@@ -22,9 +21,7 @@ export async function loadSettingsNavModel(
   const [
     billingEnabled,
     digestsEnabled,
-    externalAgentsEnabled,
     labsEnabled,
-    aiGatewayEnabled,
     providerApiKeys,
     delegationEnabled,
     slackEnabled,
@@ -35,13 +32,9 @@ export async function loadSettingsNavModel(
     isCanopyBillingEnabledForBrowserUser(user),
 
     isDigestsEnabled('digest-list'),
-    import('@/lib/external-agents/access')
-      .then((module) => module.externalAgentsEnabledForBrowserUser(user))
-      .catch(() => false),
     import('@/lib/experiments/account-labs')
       .then((module) => module.listsAccountLabs(user))
       .catch(() => false),
-    isAiGatewaySettingsAvailable(user),
     isCloudProviderKeysEnabled(user),
     isCloudManagedDelegationEnabledFor(user),
     import('@/lib/slack/link/offered')
@@ -60,7 +53,7 @@ export async function loadSettingsNavModel(
 
   return {
     account: {
-      aiGatewayEnabled,
+      aiGatewayEnabled: true,
       // The `providerApiKeys` capability, from the same server-only flag the
       // web client reports it from. Desktop's bootstrap omits it, so the item
       // stays hidden there.
@@ -76,7 +69,7 @@ export async function loadSettingsNavModel(
         telegramEnabled ||
         webhookEnabled ||
         discordEnabled,
-      externalAgentsEnabled,
+      externalAgentsEnabled: true,
       // compat: names the Billing item "AI Credits" on shipped hosts.
       freeAccess: LEGACY_FREE_ACCESS,
       labsEnabled,

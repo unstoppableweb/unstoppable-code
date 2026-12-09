@@ -47,6 +47,8 @@ const ENTITY_NOUN: Readonly<Record<ShareInstallEntity, string>> = {
   pipeline: WORKFLOW_ITEM_LABEL.toLowerCase(),
   automation: SCHEDULED_WORKFLOW_ITEM_LABEL.toLowerCase(),
   agent: MODEL_PRESET_LABEL.toLowerCase(),
+  // Bot is a product name, capitalized everywhere.
+  bot: 'Bot',
   collection: 'collection',
   workspace: 'project',
 };
@@ -57,6 +59,7 @@ const DEFAULT_DESCRIPTION: Readonly<Record<ShareInstallEntity, string>> = {
   pipeline: 'A workflow you can run on a project when you need it.',
   automation: 'A workflow that runs a task for you on a schedule.',
   agent: 'A model preset you can select in chat.',
+  bot: 'A Bot you can add as your own copy.',
   collection: 'A set of skills and plugins that install together.',
   workspace: 'A project template with its setup ready to use.',
 };

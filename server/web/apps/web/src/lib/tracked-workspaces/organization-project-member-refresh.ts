@@ -22,8 +22,6 @@ import { requireOrganizationMembership } from './tracked-workspace-service';
  *
  * Authorization is the catalog's: a current member of the live organization
  * (anyone else gets the same 404 as the other organization project routes).
- * The route gates the
- * org-projects rollout flag for the member first, as it does for claims.
  *
  * Bounded three ways:
  * - Throttle: the organization's `tracked_workspace_repository_refreshes`

@@ -41,7 +41,7 @@ export interface RemoteControlMarketplaceSourcesPageProps {
   readonly pluginDestinations?: Readonly<Record<string, string>>;
   readonly initialFilters?: MarketplaceSourcePluginFilters;
   readonly catalogQuery?: string;
-  /** `canopy-shared-custom-agents`, resolved on the server. */
+  /** Shared custom agents, resolved on the server for the principal. */
   readonly sharedAgentsEnabled: boolean;
 }
 

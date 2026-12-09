@@ -14,8 +14,6 @@ import {
   resolveOrgWrite,
 } from './common';
 import {
-  orgRepositoryUpdatesEnabled,
-  orgRepositoryUpdatesUnavailable,
   repositoryWriteError,
   resolveOrganizationRepository,
 } from './repository-write-common';
@@ -61,13 +59,10 @@ async function prepare(
   input: OrgRepositoryUpdateInput,
   context: ServerAuthorizedToolContext,
 ): Promise<ToolPrepareResult> {
-  // Resolve the exact organization before checking rollout or repository state.
+  // Resolve the exact organization before checking repository state.
   const target = await resolveTarget(input, context);
   if (!target.ok) return target;
   try {
-    if (!(await orgRepositoryUpdatesEnabled(context.user))) {
-      return { ok: false, error: orgRepositoryUpdatesUnavailable() };
-    }
     const repository = await resolveOrganizationRepository(
       context,
       target.organization,
@@ -198,13 +193,6 @@ export const orgRepositoryUpdate = defineTool<
     const target = await resolveTarget(input, context);
     if (!target.ok) return target;
     try {
-      if (!(await orgRepositoryUpdatesEnabled(context.user))) {
-        return {
-          ok: false,
-          error: orgRepositoryUpdatesUnavailable(),
-        };
-      }
-
       const result = await setOrganizationRepositoryHidden(
         context.user,
         target.organization.externalId,

@@ -430,7 +430,11 @@ export const MOBILE_CONTROLLER_CHANNELS = [
  * - A chat's workflow run (CAN-9286): `activity:read-chat-workflow-run`,
  *   read only and by the chat's own ids plus a `wf_*` run id, sent only to a
  *   host that announces `features.chatWorkflowRuns`. The host finds the run in
- *   that chat's own launch receipt; no path crosses the session.
+ *   that chat's own launch receipt; no path crosses the session. An agent's
+ *   transcript in that run, `activity:read-chat-workflow-agent-transcript`,
+ *   by the same ids plus the agent's id, goes only to a host that announces
+ *   `features.chatWorkflowAgentTranscripts`; the host redacts its Bot memory
+ *   and agent secrets.
  * - Voice mode (CAN-8620): `voice-call:signal` and `voice-call:event`, the
  *   phone's call protocol (version 2), sent only to a host that announces
  *   `features.voiceCall`. The browser is the microphone and speaker; the
@@ -443,6 +447,7 @@ export const MOBILE_CONTROLLER_CHANNELS = [
  */
 export const BROWSER_CONTROLLER_CHANNELS: readonly string[] = [
   'activity:file-diff',
+  'activity:read-chat-workflow-agent-transcript',
   'activity:read-chat-workflow-run',
   'antigravity-runtime:cancel',
   'antigravity-runtime:install',

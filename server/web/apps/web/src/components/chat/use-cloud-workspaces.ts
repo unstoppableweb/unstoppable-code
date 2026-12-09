@@ -69,7 +69,7 @@ import { OLDER_FORMAT_CHAT_NOTICE_COPY } from '@canopy/ui-shared/components';
 //
 // The hook is fully inert when `enabled` is false: no fetch is issued, no
 // client is built, and every returned value is null. `/api/cloud` routes 404 while
-// the `canopy-cloud-agents` flag is off, so the surface must not call it.
+// the deployment has no Agentic Core configured, so the surface must not call it.
 //
 // Lifecycle (REG-2798): the bootstrap is fetched once per generation and
 // projected into `baseShellState`; creates, renames and archives PATCH that
@@ -3814,7 +3814,7 @@ function capabilitySelectionsKey(selections: Record<string, unknown>): string {
 
 export interface UseCloudWorkspacesInput {
   readonly trashEnabled?: boolean;
-  /** Resolved `canopy-cloud-agents` flag. False keeps the hook fully inert. */
+  /** Whether this deployment serves cloud agents. False keeps the hook fully inert. */
   readonly enabled: boolean;
   readonly accountKey?: string;
   readonly authGeneration?: string;

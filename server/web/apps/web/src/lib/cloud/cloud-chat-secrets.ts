@@ -9,7 +9,6 @@
 import 'server-only';
 import type { CurrentAccountUser } from '@/lib/account/auth-gate-service';
 import { CoreApiError, getCoreFacade } from '@/lib/agentic-core/core-facade';
-import { isAgentSecretRequestsEnabledFor } from '@/lib/feature-flags/agent-secret-requests';
 import { loggerFor } from '@/lib/logger';
 import { isUuid } from '@/lib/uuid';
 import { INTERACTION_ALREADY_RESOLVED } from './agent-interaction-wire';
@@ -34,16 +33,15 @@ type ChatSession = Pick<
 
 /**
  * Who may answer a chat's secret requests and manage its secrets: a
- * signed-in person who may send in the chat (`PROMPT`), with the feature on
- * for them. A guest may answer questions but never provide secrets.
+ * signed-in person who may send in the chat (`PROMPT`). A guest may answer
+ * questions but never provide secrets.
  * `not-found` hides a chat the person can't send in, as the question routes
  * do.
  */
 export type CloudSecretAccess =
   | { readonly kind: 'allowed'; readonly chat: CloudChatAccess['chat'] }
   | { readonly kind: 'not-found' }
-  | { readonly kind: 'sign-in-required' }
-  | { readonly kind: 'unavailable' };
+  | { readonly kind: 'sign-in-required' };
 
 export async function resolveCloudSecretAccess(
   user: CurrentAccountUser,
@@ -54,17 +52,14 @@ export async function resolveCloudSecretAccess(
   if (access?.actor.capabilities.includes('PROMPT') !== true)
     return { kind: 'not-found' };
   if (user.isAnonymous) return { kind: 'sign-in-required' };
-  if (!(await isAgentSecretRequestsEnabledFor(user)))
-    return { kind: 'unavailable' };
   return { kind: 'allowed', chat: access.chat };
 }
 
 /**
  * Whether a send by `actor` announces `secret_requests` to Agentic Core, so
  * the agent may ask for secrets in that turn: a signed-in person whose
- * client announced it (`announcesSecretRequests`), with the feature on for
- * them. A guest, an agent's or a server's send never does: none of them
- * could answer.
+ * client announced it (`announcesSecretRequests`). A guest, an agent's or a
+ * server's send never does: none of them could answer.
  */
 export async function senderAnswersSecretRequests(
   actor:
@@ -76,8 +71,7 @@ export async function senderAnswersSecretRequests(
     | { readonly kind: 'api' },
 ): Promise<boolean> {
   if (actor.kind !== 'session' || actor.user.isAnonymous) return false;
-  if (!announcesSecretRequests(actor.request.headers)) return false;
-  return isAgentSecretRequestsEnabledFor(actor.user);
+  return announcesSecretRequests(actor.request.headers);
 }
 
 export interface CloudSecretSubmission {

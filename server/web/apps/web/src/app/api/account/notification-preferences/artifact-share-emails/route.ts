@@ -8,13 +8,10 @@ import {
   getArtifactShareEmailPreference,
   setArtifactShareEmailPreference,
 } from '@/lib/account/notification-preferences-service';
-import { isSharedArtifactsEnabledFor } from '@/lib/feature-flags/shared-artifacts';
 
 // The "Artifacts shared with me" email preference, its own resource so the
 // combined `/api/account/notification-preferences` response keeps exactly two
-// fields. Authentication comes first, so a signed-out caller gets 401 and
-// never learns the flag state; with shared artifacts off for the caller it
-// answers 404, as an older deployment without this route does.
+// fields. Authentication comes first, so a signed-out caller gets 401.
 
 export const GET = accountRoute(
   'notification-preferences/artifact-share-emails',
@@ -22,9 +19,6 @@ export const GET = accountRoute(
     const authResult = await getCurrentSessionUser(request);
     if (!authResult.ok) {
       return authResult.response;
-    }
-    if (!(await isSharedArtifactsEnabledFor(authResult.user))) {
-      return jsonError(404, 'Not found');
     }
     return Response.json(
       await getArtifactShareEmailPreference(authResult.user),
@@ -38,9 +32,6 @@ export const PATCH = accountRoute(
     const authResult = await getCurrentSessionUser(request);
     if (!authResult.ok) {
       return authResult.response;
-    }
-    if (!(await isSharedArtifactsEnabledFor(authResult.user))) {
-      return jsonError(404, 'Not found');
     }
 
     let body: unknown;

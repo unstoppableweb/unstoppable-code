@@ -17,9 +17,6 @@ jest.mock('@/lib/auth', () => ({ auth: { api: { getSession: jest.fn() } } }));
 jest.mock('@/lib/chat-organization-handoff', () => ({
   chatOrganizationHandoffPath: () => '/chat',
 }));
-jest.mock('@/lib/feature-flags/invites', () => ({
-  isInviteLinksEnabledForBrowserUser: async () => true,
-}));
 jest.mock('@/lib/invite-service', () => ({
   InviteServiceError: class extends Error {},
   redeemInvite: async () => {

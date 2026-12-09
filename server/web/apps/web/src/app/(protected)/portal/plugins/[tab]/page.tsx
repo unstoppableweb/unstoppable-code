@@ -2,8 +2,6 @@ import { CUSTOMIZE_LABEL } from '@canopy/protocol/ui-labels';
 import type { Metadata } from 'next';
 import { notFound, redirect, permanentRedirect } from 'next/navigation';
 import { getBrandForCurrentRequest } from '@/lib/brand';
-import { isCanopySharedCustomAgentsEnabledForBrowserUser } from '@/lib/feature-flags/agents';
-import { isMcpAccountConnectionsEnabledForBrowserUser } from '@/lib/feature-flags/mcp-account-connections';
 import { isCloudPluginMarketplacesEnabled } from '@/lib/feature-flags/plugin-marketplaces';
 import { loadMarketplaceCatalog } from '@/lib/marketplace/marketplace-catalog';
 import { buildMarketplaceListMetadata } from '@/lib/marketplace/marketplace-metadata';
@@ -104,24 +102,14 @@ export default async function PortalPluginsTabPage({
     principal.kind === 'account' && (await firstScreenWanted())
       ? loadPluginsFirstScreen()
       : null;
-  const [
-    catalog,
-    accountMcpEnabled,
-    sharedAgentsEnabled,
-    marketplaceSourcesEnabled,
-    viewer,
-  ] = await Promise.all([
+  // REG-3007: an account lists the curated MCP catalog and its account
+  // connections whether or not a desktop is paired; CAN-3009: an account
+  // lists its shared agents. A guest has neither; public agents come from
+  // the catalog itself.
+  const accountMcpEnabled = principal.kind === 'account';
+  const sharedAgentsEnabled = principal.kind === 'account';
+  const [catalog, marketplaceSourcesEnabled, viewer] = await Promise.all([
     loadMarketplaceCatalog(principal, brand.id, normalized.tab, search),
-    // REG-3007: lists the curated MCP catalog and account connections
-    // whether or not a desktop is paired. Guests read no account flag.
-    principal.kind === 'account'
-      ? isMcpAccountConnectionsEnabledForBrowserUser(principal.user)
-      : false,
-    // CAN-3009: shared agents list only behind their rollout flag. Public
-    // agents do not depend on it; the catalog reports those itself.
-    principal.kind === 'account'
-      ? isCanopySharedCustomAgentsEnabledForBrowserUser(principal.user)
-      : false,
     // CAN-4262: the Marketplaces tab lists the account's cloud sources only.
     principal.kind === 'account' ? isCloudPluginMarketplacesEnabled() : false,
     principal.kind === 'account' ? firstScreenUser() : null,

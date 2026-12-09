@@ -637,6 +637,12 @@ export function createDirectOwnerHost(
       chatWorkflowRuns:
         account.computers.get(deviceId)?.connection?.hostInfo?.features
           ?.chatWorkflowRuns === true,
+      chatWorkflowAgentTranscripts:
+        account.computers.get(deviceId)?.connection?.hostInfo?.features
+          ?.chatWorkflowAgentTranscripts === true,
+      planApprovalRevision:
+        account.computers.get(deviceId)?.connection?.hostInfo?.features
+          ?.planApprovalRevision === true,
       voiceCall:
         account.computers.get(deviceId)?.connection?.hostInfo?.features
           ?.voiceCall === true,

@@ -21,7 +21,6 @@ import type {
 import { AgentConnectionStatus } from '../../../../generated/client';
 import { checkHostedRemoteControlAdmission } from '@/lib/device-relay/hosted-token';
 import { listHostedComputers } from '@/lib/external-agents/computers';
-import { isDiscordRequestsEnabledFor } from '@/lib/feature-flags/discord-requests';
 import { loggerFor } from '@/lib/logger';
 import { loadHostedAdmissionUser } from '@/lib/mcp-server/remotes/direct/admission-user';
 import { getHostedRemoteRuntime } from '@/lib/mcp-server/remotes/direct/runtime';
@@ -32,6 +31,7 @@ import { CHANNEL_UNNAMED_COMPUTER } from '@/lib/messaging-channels/core/contract
 import {
   CHANNEL_LINK_EVALUATION_SELECT,
   evaluateChannelLink,
+  signedInChannelGate,
   type ChannelLinkForEvaluation,
 } from '@/lib/messaging-channels/core/link-evaluation';
 import { lockAndLoadAgentConnection } from '@/lib/oauth-server/connection-lock';
@@ -195,7 +195,7 @@ export async function readAccountDiscordLinks(
     rows.map(async (row): Promise<DiscordAccountLink | null> => {
       const evaluation = await evaluateChannelLink(row, {
         firstPartyClientId: DISCORD_FIRST_PARTY_CLIENT_ID,
-        deps: { isGateOnFor: isDiscordRequestsEnabledFor },
+        deps: { isGateOnFor: signedInChannelGate },
       });
       let status: DiscordAccountLink['status'] = 'active';
       let attentionReason: DiscordLinkAttentionReason | null = null;

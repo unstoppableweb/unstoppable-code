@@ -50,7 +50,7 @@ import {
 } from '../cloud-canopy-client';
 
 // A Cowork chat's Files over the web core (CAN-6093): with
-// canopy-web-core-client on, /chat's cloud client lists, reads, saves,
+// a connection, /chat's cloud client lists, reads, saves,
 // creates, makes folders, renames and deletes a Cowork chat's files through
 // the real browser web core connection (WEB_CORE_CLIENT_DEFINITIONS,
 // connectCanopyHttp, the client lease) on its single `workspace` root, and
@@ -1219,7 +1219,7 @@ describe("a Cowork chat's files over the web core (CAN-6093)", () => {
 });
 
 // A repository worktree's Files over the web core (CAN-6093 A2): with
-// canopy-web-core-client on, its tree has one root per checkout, as on the
+// a connection, its tree has one root per checkout, as on the
 // desktop (the user's decision), and lists, reads and writes them by
 // fileRootId. Index, search, download and link resolve stay on their routes,
 // which take workspace paths: one helper puts a root's mountPath in front.

@@ -35,7 +35,7 @@ const get = defineWebCoreOperation(
       ]),
     };
   },
-  // No `available`: a chat read, which `canopy-cloud-agents` already covers.
+  // No `available`: a chat read, which the connection route already covers.
 );
 
 export const WEB_CORE_CHAT_TURN_AUTHOR_OPERATIONS: Readonly<

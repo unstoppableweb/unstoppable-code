@@ -28,7 +28,6 @@ import {
   getCurrentCanopyApiUser,
   isGuestPrincipal,
 } from '@/lib/canopy-api-auth';
-import { isDiscordRequestsEnabledFor } from '@/lib/feature-flags/discord-requests';
 import { loggerFor } from '@/lib/logger';
 import {
   discordRest,
@@ -45,6 +44,7 @@ import type { ChannelReplyTarget } from '@/lib/messaging-channels/core/contract'
 import {
   CHANNEL_LINK_EVALUATION_SELECT,
   evaluateChannelLink,
+  signedInChannelGate,
 } from '@/lib/messaging-channels/core/link-evaluation';
 import { readBoundedRequestText } from '@/lib/read-bounded-request-text';
 import { readDiscordConfig } from './config';
@@ -201,7 +201,7 @@ export async function readDiscordConversation(
   if (link === null) return refuse('not_available', 'link_ended');
   const evaluation = await evaluateChannelLink(link, {
     firstPartyClientId: DISCORD_FIRST_PARTY_CLIENT_ID,
-    deps: { isGateOnFor: isDiscordRequestsEnabledFor },
+    deps: { isGateOnFor: signedInChannelGate },
   });
   if (!evaluation.ok) return refuse('not_available', evaluation.reason);
   if (

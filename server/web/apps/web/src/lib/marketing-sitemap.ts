@@ -36,8 +36,6 @@ interface MarketingSitemapPath {
 
 /** Request-resolved facts the path list depends on. */
 export interface MarketingSitemapOptions {
-  /** Publish the changelog only when anonymous visitors can read it. */
-  releaseNotesEnabled?: boolean;
   /** Canonical blog paths computed by the blog corpus service. */
   blogPaths: readonly string[];
   /** Canonical support paths computed by the support corpus service. */
@@ -129,13 +127,11 @@ export function marketingSitemapPaths(
     { path: '/privacy', priority: 0.3, changeFrequency: 'monthly' },
   ];
 
-  if (options.releaseNotesEnabled) {
-    entries.push({
-      path: '/changelog',
-      priority: 0.6,
-      changeFrequency: 'weekly',
-    });
-  }
+  entries.push({
+    path: '/changelog',
+    priority: 0.6,
+    changeFrequency: 'weekly',
+  });
 
   for (const slug of content.productSlugs) {
     entries.push({

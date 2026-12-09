@@ -1,10 +1,7 @@
 import { accountRoute } from '@/lib/observability/api-route';
 import { getCurrentSessionUser } from '@/lib/session-user';
 import { refreshOrganizationProjectsFromGitHub } from '@/lib/tracked-workspaces/organization-repository-admin';
-import {
-  organizationGitHubErrorResponse,
-  requireOrgProjectsApiEnabled,
-} from '@/lib/tracked-workspaces/route-support';
+import { organizationGitHubErrorResponse } from '@/lib/tracked-workspaces/route-support';
 
 interface RouteContext {
   params: Promise<{ orgId: string }>;
@@ -12,8 +9,7 @@ interface RouteContext {
 
 /**
  * "Refresh from GitHub" (CAN-3414): run organization project seeding now and
- * return its counts. Seeding is growth, so the org-projects flag gates it the
- * same way it gates seeding on connect. OWNER/ADMIN only; the service answers
+ * return its counts. OWNER/ADMIN only; the service answers
  * 404 to anyone else before GitHub is called.
  */
 export const POST = accountRoute(
@@ -22,10 +18,6 @@ export const POST = accountRoute(
     const authResult = await getCurrentSessionUser(request);
     if (!authResult.ok) {
       return authResult.response;
-    }
-    const disabled = await requireOrgProjectsApiEnabled(authResult.user);
-    if (disabled) {
-      return disabled;
     }
     const { orgId } = await params;
     try {

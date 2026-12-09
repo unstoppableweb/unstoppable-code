@@ -1,5 +1,4 @@
 import type { MetadataRoute } from 'next';
-import { isReleaseNotesEnabledForAnonymousVisitor } from '@/lib/feature-flags/release-notes';
 import { getMarketingContent } from '@/content/unstoppable-product-pages';
 import {
   getBrandForCurrentRequest,
@@ -57,13 +56,9 @@ export default async function sitemap(): Promise<MetadataRoute.Sitemap> {
   const content = getMarketingContent(brand.id);
   if (content === undefined) return [];
 
-  const [origin, releaseNotesEnabled] = await Promise.all([
-    getRequestOrigin(),
-    isReleaseNotesEnabledForAnonymousVisitor(),
-  ]);
+  const origin = await getRequestOrigin();
   return buildMarketingSitemap(content, origin, {
     brand,
-    releaseNotesEnabled,
     blogPaths: blogSitemapPaths(),
     supportPaths: supportSitemapPaths(),
   });

@@ -3,7 +3,6 @@ import {
   listSharedAgents,
   serializeAgentError,
 } from '@/lib/agents/agent-service';
-import { isCanopySharedCustomAgentsEnabledForApiUser } from '@/lib/feature-flags/agents';
 import { requireAdminResourceApiUser } from '@/lib/admin/resource-route-support';
 
 export const GET = adminRoute(
@@ -11,9 +10,6 @@ export const GET = adminRoute(
   async (request: Request): Promise<Response> => {
     const user = await requireAdminResourceApiUser(request);
     if (user instanceof Response) return user;
-    if (!(await isCanopySharedCustomAgentsEnabledForApiUser(user))) {
-      return Response.json({ error: 'Not found' }, { status: 404 });
-    }
 
     try {
       return Response.json(

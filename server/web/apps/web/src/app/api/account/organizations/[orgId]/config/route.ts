@@ -9,7 +9,6 @@ import {
 } from '@canopy/protocol/model-gateway';
 import { parseGatewayModels } from '@/lib/model-gateway/service';
 import { accountRoute } from '@/lib/observability/api-route';
-import { externalAgentsEnabledForBrowserUser } from '@/lib/external-agents/access';
 import {
   getOrganizationConfig,
   updateOrganizationConfig,
@@ -48,9 +47,8 @@ function readOptionalRole(body: unknown): OrganizationRole | undefined | null {
 
 function readOptionalExternalAgentAccess(
   body: unknown,
-  enabled: boolean,
 ): OrganizationExternalAgentAccessWire | undefined | null {
-  if (!enabled || !isRecord(body) || !('externalAgentAccess' in body)) {
+  if (!isRecord(body) || !('externalAgentAccess' in body)) {
     return undefined;
   }
   const value = body.externalAgentAccess;
@@ -234,20 +232,7 @@ export const GET = accountRoute(
     }
     const { orgId } = await params;
     try {
-      const config = await getOrganizationConfig(authResult.user, orgId);
-      const externalAgentsEnabled = await externalAgentsEnabledForBrowserUser(
-        authResult.user,
-      );
-      const {
-        externalAgentAccess,
-        applicable,
-        ...configWithoutExternalAgents
-      } = config;
-      return Response.json(
-        externalAgentsEnabled
-          ? { ...configWithoutExternalAgents, externalAgentAccess, applicable }
-          : configWithoutExternalAgents,
-      );
+      return Response.json(await getOrganizationConfig(authResult.user, orgId));
     } catch (error) {
       return teamErrorResponse(error);
     }
@@ -266,13 +251,7 @@ export const PATCH = accountRoute(
       return parsed.response;
     }
 
-    const externalAgentsEnabled = await externalAgentsEnabledForBrowserUser(
-      authResult.user,
-    );
-    const externalAgentAccess = readOptionalExternalAgentAccess(
-      parsed.body,
-      externalAgentsEnabled,
-    );
+    const externalAgentAccess = readOptionalExternalAgentAccess(parsed.body);
     if (externalAgentAccess === null) {
       return jsonError(
         400,
@@ -419,20 +398,7 @@ export const PATCH = accountRoute(
         // not have meant one.
         prohibitionAware: isProhibitionAware(parsed.body),
       });
-      const {
-        externalAgentAccess: responseExternalAgentAccess,
-        applicable,
-        ...configWithoutExternalAgents
-      } = config;
-      return Response.json(
-        externalAgentsEnabled
-          ? {
-              ...configWithoutExternalAgents,
-              externalAgentAccess: responseExternalAgentAccess,
-              applicable,
-            }
-          : configWithoutExternalAgents,
-      );
+      return Response.json(config);
     } catch (error) {
       return teamErrorResponse(error);
     }

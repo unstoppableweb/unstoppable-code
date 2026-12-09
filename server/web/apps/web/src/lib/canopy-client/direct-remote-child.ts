@@ -225,6 +225,7 @@ export const WEB_DIRECT_REMOTE_OPERATIONS: {
     'sharedMultiRepo',
     'transcripts',
     'voiceCalls',
+    'workflowAgentTranscripts',
     'workflowRuns',
   ],
 };
@@ -279,6 +280,10 @@ export const BROWSER_CONTROLLER_CHANNEL_SET: ReadonlySet<string> = new Set(
  * `chatWorkflowRuns` is on: the child reads a chat's workflow run by the
  * chat's ids from a computer that announces `features.chatWorkflowRuns`
  * (CAN-9286); against any other computer the read reports unsupported.
+ * `chatWorkflowAgentTranscripts` is on: it also reads a run agent's
+ * transcript from a computer that announces
+ * `features.chatWorkflowAgentTranscripts`; elsewhere the agent keeps its
+ * result preview.
  * `cloneJobs` is on: the child lists the computer's Add project clones and
  * cancels or dismisses them (CAN-7433). `providerQuotas` is on: the child
  * reads the computer's curated quota projection and refreshes it (CAN-7433).
@@ -380,6 +385,7 @@ export const DIRECT_REMOTE_BASE_CAPABILITIES: CanopyCapabilities = {
   delegationTranscriptReads: true,
   delegationBlockReads: true,
   chatWorkflowRuns: true,
+  chatWorkflowAgentTranscripts: true,
   voiceCalls: true,
   cloneJobs: true,
   providerQuotas: true,
@@ -453,6 +459,16 @@ export interface DirectRemoteChildInput {
    */
   readonly chatWorkflowRunsSupported?: () => boolean;
   /**
+   * Whether it also serves a run agent's transcript by those ids
+   * (`features.chatWorkflowAgentTranscripts`, CAN-9286), read at call time.
+   */
+  readonly chatWorkflowAgentTranscriptsSupported?: () => boolean;
+  /**
+   * Whether the computer's open session takes a plan approval's revision
+   * guard (`features.planApprovalRevision`, CAN-9483), read at call time.
+   */
+  readonly planApprovalRevisionSupported?: () => boolean;
+  /**
    * Whether the computer's open session takes voice calls from this browser
    * (`features.voiceCall`, CAN-8620), read at call time.
    */
@@ -506,6 +522,17 @@ export function createDirectRemoteChild(
     ...(input.chatWorkflowRunsSupported === undefined
       ? {}
       : { chatWorkflowRunsSupported: input.chatWorkflowRunsSupported }),
+    ...(input.chatWorkflowAgentTranscriptsSupported === undefined
+      ? {}
+      : {
+          chatWorkflowAgentTranscriptsSupported:
+            input.chatWorkflowAgentTranscriptsSupported,
+        }),
+    ...(input.planApprovalRevisionSupported === undefined
+      ? {}
+      : {
+          planApprovalRevisionSupported: input.planApprovalRevisionSupported,
+        }),
     ...(input.voiceCallsSupported === undefined
       ? {}
       : { voiceCallsSupported: input.voiceCallsSupported }),

@@ -13,8 +13,7 @@ import { returnMisfiledActivityToPersonal } from '@/lib/telemetry/activity-owner
  * Return a Personal checkout's activity that was uploaded to an organization
  * before CAN-3515 to the member (CAN-3517). The desktop asks for it once per
  * Personal workspace; the server verifies that no instance of the
- * organization binds the checkout for the member before anything moves. A
- * growth route, like the move: it requires the org-projects rollout flag.
+ * organization binds the checkout for the member before anything moves.
  */
 export const POST = v1Route(
   'projects/personal/activity-return',

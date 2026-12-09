@@ -51,7 +51,6 @@ import type { CoreThinkingUpdate } from '@/lib/agentic-core/types';
 import { assertCoreModelAllowedForUser } from '@/lib/model-policy/model-policy-service';
 import { verifiedWorkOwnerForWorkspace } from '@/lib/work-owner/verified-work-owner';
 import type { BrowserFeatureFlagUser } from '@/lib/feature-flags/context';
-import { isCanopyOrgProjectsEnabledForBrowserUser } from '@/lib/feature-flags/org-projects';
 import { resolveCloudAutoModel } from '@/lib/cloud/auto-model-routing';
 import type { RemoteControlTurnTimerAutoRoutedModel } from '@canopy/protocol/remote-control/shell';
 import type {
@@ -902,12 +901,6 @@ export async function postOwnedConversationTurn(
   const workOwner = verifiedWorkOwnerForWorkspace(
     chat.workspaceOwnerOrganization,
   );
-  const policyOwner =
-    options?.user === undefined
-      ? workOwner
-      : (await isCanopyOrgProjectsEnabledForBrowserUser(options.user))
-        ? workOwner
-        : undefined;
   const acceptedRetry =
     input.retryUncertain === true
       ? await acceptedClientRequest(chat, input.clientRequestId)
@@ -934,7 +927,7 @@ export async function postOwnedConversationTurn(
     const autoResolution = await resolveCloudAutoModel({
       user: options.user,
       chat,
-      policyOwner,
+      policyOwner: workOwner,
       prompt: textOfConversationContent(input.content),
       requestId: input.clientRequestId,
       thinkingLevel:
@@ -977,14 +970,14 @@ export async function postOwnedConversationTurn(
         await assertCoreModelAllowedForUser(
           chat.userId,
           resolved,
-          policyOwner,
+          workOwner,
           workOwner,
         );
       } else {
         await assertCloudModelSelectableForUser(
           chat.userId,
           resolved,
-          policyOwner,
+          workOwner,
           workOwner,
         );
       }

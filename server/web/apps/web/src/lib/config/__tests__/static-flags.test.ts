@@ -47,12 +47,16 @@ import {
   loadFlagsFile,
   parseStaticFlagValues,
   registeredFlagDefaults,
+  RETIRED_FLAG_KEYS,
 } from '../../feature-flags/overrides';
 import { SERVER_ONLY_FEATURE_FLAGS } from '../../feature-flags/server-only';
 
 const BILLING = CLIENT_FEATURE_FLAGS.canopyBillingEnabled.key;
 const LEDGER = CLIENT_FEATURE_FLAGS.canopyLedgerEnabled.key;
 const LABS = CLIENT_FEATURE_FLAGS.canopyDesktopLabsSidebar.key;
+const RETIRED = 'canopy-web-mcp-server';
+// A retired client flag: both registries' removed keys are tolerated.
+const RETIRED_CLIENT = 'canopy-cloud-agents';
 
 const SELFHOST_MINIMUM = {
   CANOPY_WEB_PROFILE: 'selfhost',
@@ -160,6 +164,32 @@ describe('flag file validation', () => {
       expect.objectContaining({ setting: 'CANOPY_FLAGS_FILE' }),
     ]);
   });
+
+  it('loads a flags file naming a retired key, with a warning that names only the key', () => {
+    const path = flagsFile(
+      'retired.json',
+      JSON.stringify({
+        [RETIRED]: 'stale-value',
+        [RETIRED_CLIENT]: false,
+        [LEDGER]: false,
+      }),
+    );
+    const values = loadFlagsFile(path);
+    expect(values.has(RETIRED)).toBe(false);
+    expect(values.has(RETIRED_CLIENT)).toBe(false);
+    expect(values.get(LEDGER)).toBe(false);
+    const boot = checkBootEnv({ ...SELFHOST_MINIMUM, CANOPY_FLAGS_FILE: path });
+    expect(boot.errors).toEqual([]);
+    expect(boot.warnings).toEqual([
+      {
+        setting: 'CANOPY_FLAGS_FILE',
+        reason: expect.stringContaining(RETIRED),
+      },
+    ]);
+    expect(boot.warnings[0]?.reason).toContain(RETIRED_CLIENT);
+    expect(JSON.stringify(boot.warnings)).toMatch(/retired/);
+    expect(JSON.stringify(boot.warnings)).not.toContain('stale-value');
+  });
 });
 
 describe('self-host defaults', () => {
@@ -173,6 +203,33 @@ describe('self-host defaults', () => {
         same: false,
       });
     }
+  });
+
+  it('still reject a retired key', () => {
+    expect(RETIRED_FLAG_KEYS.has(RETIRED)).toBe(true);
+    expect(RETIRED_FLAG_KEYS.has(RETIRED_CLIENT)).toBe(true);
+    expect(
+      problemsOf(() =>
+        parseStaticFlagValues(
+          { [RETIRED]: true, [RETIRED_CLIENT]: true },
+          'config/selfhost-flags.json',
+        ),
+      ),
+    ).toEqual([
+      `${RETIRED} is not a registered flag`,
+      `${RETIRED_CLIENT} is not a registered flag`,
+    ]);
+  });
+
+  it('never lists a registered key as retired', () => {
+    const registered = new Set<string>([
+      ...Object.values(CLIENT_FEATURE_FLAGS).map((flag) => flag.key),
+      ...Object.values(SERVER_ONLY_FEATURE_FLAGS).map((flag) => flag.key),
+    ]);
+    expect(RETIRED_FLAG_KEYS.size).toBeGreaterThan(0);
+    expect([...RETIRED_FLAG_KEYS].filter((key) => registered.has(key))).toEqual(
+      [],
+    );
   });
 
   it('never shares a key between the client and server-only registries', () => {
@@ -254,7 +311,6 @@ describe('flag evaluation without LaunchDarkly', () => {
       const path = flagsFile(
         'workflows.json',
         JSON.stringify({
-          'canopy-cloud-agents': true,
           'canopy-cloud-pipelines': true,
         }),
       );

@@ -1,5 +1,5 @@
 // The cloud pull request panel's refresh, Create PR and Merge over the web
-// core (CAN-6093): with a web core connection (canopy-web-core-client on) the
+// core (CAN-6093): with a web core connection the
 // browser calls core.pullRequest.refresh, create and merge on the real
 // browser connection against a test web core serving the real handlers, and
 // maps the refresh's revision 2 result back to the JSON body POST

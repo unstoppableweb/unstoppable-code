@@ -616,7 +616,7 @@ export async function getWebCoreCostChat(
 
 // No `available` gate (CAN-6180 decision 5, no new flag): these read only
 // the caller's own cloud tasks, which the connection route already serves
-// behind `canopy-cloud-agents`, as the chat reads do.
+// behind the cloud surface gate, as the chat reads do.
 export const WEB_CORE_COST_OPERATIONS = {
   'core.cost.scope.get': defineWebCoreOperation(
     'core.cost.scope.get',

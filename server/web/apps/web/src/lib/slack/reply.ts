@@ -24,7 +24,13 @@
 // not extended. A mention or DM row never honors the marker.
 //
 // Direct messages (CAN-8124): a `direct_message` row is answered like a
-// mention, but nothing it posts starts with the sender's mention.
+// mention, and nothing it posts carries the sender's mention.
+//
+// Attribution (CAN-9800): every post and card edit starts with the owner's
+// "<display name>'s agent" line and picture (`attribution.ts`). That line
+// says whose agent answers, so a post starts with the sender's mention only
+// when it needs them to act: the approval status, and a tracking update that
+// moves into blocked (`reply-copy.ts`).
 //
 // Pending signals: after a reply the bot only removes 👀 (there is no ✅;
 // the reply is the signal). A mention or DM row also sets the thread's
@@ -105,6 +111,7 @@ import {
   slackReplyKeyOf,
 } from '@/lib/messaging-channels/adapters/slack/reply-binding';
 import type { SlackSessionOpenResult } from '@/lib/mcp-server/remotes/direct/slack-orchestrator';
+import type { SlackAttributionResolver } from './attribution';
 import type { SlackBotToken } from './bot-token';
 import type { SlackCopyContext } from './dispatch-copy';
 import type { SlackMentionInput, SlackMentionTarget } from './link/resolve';
@@ -117,6 +124,7 @@ import type {
   SlackDispatchMetadata,
   SlackKeyedMessageResult,
   SlackKeyedMessageTarget,
+  SlackMessageBlock,
 } from './web-api';
 
 export {
@@ -191,6 +199,7 @@ export interface SlackReplySlackApi {
       readonly channel: string;
       readonly ts: string;
       readonly text: string;
+      readonly blocks?: readonly SlackMessageBlock[];
     },
   ): Promise<SlackApiResult>;
   postMessage(
@@ -200,6 +209,7 @@ export interface SlackReplySlackApi {
       readonly text: string;
       readonly threadTs?: string;
       readonly metadata?: SlackDispatchMetadata;
+      readonly blocks?: readonly SlackMessageBlock[];
     },
   ): Promise<SlackApiResult>;
   findKeyedBotMessage(
@@ -239,6 +249,11 @@ export interface SlackReplyDeps {
   botToken(teamId: string, appId: string): Promise<SlackBotToken | null>;
   readonly slack: SlackReplySlackApi;
   readonly copy: SlackCopyContext;
+  /**
+   * The owner's attribution line on every post and card edit (CAN-9800);
+   * one resolver per worker, so its cache outlives a job.
+   */
+  readonly attribution: SlackAttributionResolver;
   /** The App Advisor `DispatchAction` names, for the handoff note. */
   readonly dispatchActionToolNames: ReadonlySet<string>;
   /**

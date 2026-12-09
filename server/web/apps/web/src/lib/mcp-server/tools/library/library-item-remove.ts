@@ -21,7 +21,6 @@ import {
   LIBRARY_ITEM_NOT_FOUND_MESSAGE,
   libraryApiUser,
   libraryKindSchema,
-  requireAgentCapability,
 } from './common';
 import { readLibraryItem } from './read-adapter';
 import {
@@ -76,17 +75,6 @@ async function resolveRemoveTarget(
     user = await libraryApiUser(context);
   } catch {
     return cannotFindItem();
-  }
-
-  if (input.kind === 'agent') {
-    const capabilityError = await requireAgentCapability(
-      context,
-      'destructive',
-      user,
-    );
-    if (capabilityError !== null) {
-      return { ok: false, error: capabilityError };
-    }
   }
 
   const item = await readLibraryItem(input.kind, input.itemId, context);

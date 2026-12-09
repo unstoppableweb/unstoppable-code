@@ -8,7 +8,6 @@ import { prisma } from '@/lib/prisma';
 import { buildCloudWorkspaceCustomSkillVisibilityWhere } from '@/lib/shared-resources/shared-resource-auth';
 import { cloudWorkspaceMarketplaceVisibilityWhere } from '@/lib/plugin-marketplaces/marketplace-service';
 import { isUuid } from '@/lib/uuid';
-import { isCuratedPluginCatalogEnabled } from '@/lib/feature-flags/curated-plugins';
 import { isCloudPluginMarketplacesEnabled } from '@/lib/feature-flags/plugin-marketplaces';
 import { loadCuratedPluginProjectionCatalogSnapshot } from '@/lib/curated-plugins/admin/plugin-tree-materialization';
 import {
@@ -281,7 +280,7 @@ async function contentMarkers(
     ),
   ];
   const curated = sources.some(({ source }) => source?.kind === 'curated');
-  const [customRows, marketplaceRows, curatedOn, generation, marketplacesOn] =
+  const [customRows, marketplaceRows, generation, marketplacesOn] =
     await Promise.all([
       customIds.length === 0 || owner === null
         ? []
@@ -320,7 +319,6 @@ async function contentMarkers(
               },
             },
           }),
-      curated ? isCuratedPluginCatalogEnabled() : false,
       curated ? cachedCuratedGeneration(now) : '',
       marketplaceIds.length === 0 ? false : isCloudPluginMarketplacesEnabled(),
     ]);
@@ -339,7 +337,6 @@ async function contentMarkers(
       markerOf(source, {
         custom,
         marketplace,
-        curatedOn,
         marketplacesOn,
         generation,
       }),
@@ -354,7 +351,6 @@ function markerOf(
   read: {
     readonly custom: ReadonlyMap<string, string>;
     readonly marketplace: ReadonlyMap<string, string>;
-    readonly curatedOn: boolean;
     readonly marketplacesOn: boolean;
     readonly generation: string;
   },
@@ -362,10 +358,7 @@ function markerOf(
   const revision = (marker: string): string =>
     `${marker}@${String(CANOPY_COMPATIBILITY_VERSION)}`;
   if (source === null) return 'source:missing';
-  if (source.kind === 'curated')
-    return read.curatedOn
-      ? revision(`curated:${read.generation}`)
-      : 'curated:off';
+  if (source.kind === 'curated') return revision(`curated:${read.generation}`);
   if (source.kind === 'marketplace' && !read.marketplacesOn)
     return 'marketplace:off';
   const current =

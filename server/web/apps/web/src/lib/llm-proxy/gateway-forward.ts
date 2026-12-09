@@ -32,7 +32,6 @@ import {
   isModelBlockedForUser,
   resolvePolicyOwner,
 } from '@/lib/model-policy/model-policy-service';
-import { isCanopyOrgProjectsEnabledForApiUser } from '@/lib/feature-flags/org-projects';
 import type { BilledSource } from './billing-source';
 import { cloudRunOfAiCreditsSession } from '@/lib/web-core/cloud-run-session-id';
 import {
@@ -2262,18 +2261,11 @@ async function forwardToGateway(
                   reason: 'no-claim' as const,
                 },
               ));
-        const orgProjectsEnabledPromise = source.user
-          ? isCanopyOrgProjectsEnabledForApiUser(source.user)
-          : Promise.resolve(false);
-        const policyOwnerPromise = Promise.all([
-          ownerPromise,
-          orgProjectsEnabledPromise,
-        ]).then(([resolution, enabled]) =>
+        const policyOwnerPromise = ownerPromise.then((resolution) =>
           source.user
             ? resolvePolicyOwner(
                 source.user,
                 resolution.status === 'verified' ? resolution.owner : undefined,
-                enabled,
               )
             : undefined,
         );

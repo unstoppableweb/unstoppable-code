@@ -9,11 +9,8 @@ import { SHARED_ARTIFACT_LIST_DEFAULT_LIMIT } from '@canopy/protocol/shared-arti
 import type { Prisma } from '../../../generated/client';
 import type { CurrentAccountUser } from '@/lib/account/auth-gate-service';
 import { keyedHashHex } from '@/lib/crypto/envelope-encryption';
-import {
-  isSharedArtifactsEnabledFor,
-  isSharedArtifactsEnabledForPublisher,
-} from '@/lib/feature-flags/shared-artifacts';
 import { loggerFor } from '@/lib/logger';
+import { isActiveSignedInAccount } from './account-standing';
 import {
   decodeKeysetCursor,
   encodeKeysetCursor,
@@ -267,24 +264,22 @@ export async function listSharedArtifacts(
 // ---------------------------------------------------------------------------
 
 /**
- * P13: the viewer a read route acts for. A signed-in caller whose own flag is
- * off, or whose account is inactive or anonymous, is treated as signed out
- * (`null`), so signing in never takes away a working public link. `enabled`
- * is false when a signed-in caller's flag is off.
+ * P13: the viewer a read route acts for. A signed-in caller whose account is
+ * inactive or anonymous is treated as signed out (`null`), so signing in
+ * never takes away a working public link.
  */
 export async function resolveSharedArtifactReadViewer(
   user: CurrentAccountUser | null,
 ): Promise<SharedArtifactViewer | null> {
   if (user === null || user.isAnonymous || user.status !== 'ACTIVE')
     return null;
-  if (!(await isSharedArtifactsEnabledFor(user))) return null;
   return loadSharedArtifactViewer(user.id);
 }
 
 /**
- * Authorizes a read-route caller: the same predicates as `get`, plus the
- * flag for a signed-out caller (P5), evaluated as the publisher. Null for
- * anything not readable.
+ * Authorizes a read-route caller: the same predicates as `get`, plus, for a
+ * signed-out caller (P5), a publisher whose account is still active. Null
+ * for anything not readable.
  */
 async function authorizeRead(
   viewer: SharedArtifactViewer | null,
@@ -296,7 +291,7 @@ async function authorizeRead(
   if (!access.view) return null;
   if (
     viewer === null &&
-    !(await isSharedArtifactsEnabledForPublisher(row.publishedByUserId))
+    !(await isActiveSignedInAccount(row.publishedByUserId))
   )
     return null;
   return { row, access };

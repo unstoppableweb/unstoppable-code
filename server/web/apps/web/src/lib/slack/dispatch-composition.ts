@@ -16,6 +16,7 @@ import type { HostedSessionPool } from '@/lib/mcp-server/remotes/direct/session-
 import { openSlackOrchestratorSession } from '@/lib/mcp-server/remotes/direct/slack-orchestrator';
 import { touchConnectionLastUsed } from '@/lib/oauth-server/bearer';
 import { canonicalOriginFor } from '@/lib/oauth-server/issuer';
+import { slackAttributionResolver } from './attribution-composition';
 import { getSlackBotToken } from './bot-token';
 import { abortableSleep } from './worker-composition';
 import type { SlackCopyContext } from './dispatch-copy';
@@ -130,6 +131,7 @@ export function createSlackDispatchConsumer(
         return found;
       },
     },
+    attribution: slackAttributionResolver(),
     publishReply: publishSlackReplyJob,
     decryptText: decryptSlackEventText,
     copy,

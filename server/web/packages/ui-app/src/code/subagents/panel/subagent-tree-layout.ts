@@ -5,6 +5,7 @@ import {
   type SubagentTreeWindow,
   type SubagentWindowItem,
 } from '@canopy/ui-shared';
+import { REPLAY_MASK_CLASS } from '@canopy/ui-shared/lib/replay-privacy';
 
 /** Canvas node card geometry shared with the subagent viewer visual spec. */
 export const SUBAGENT_TREE_NODE_WIDTH = 224;
@@ -302,7 +303,10 @@ export function layoutSubagentTree(
         source: source.id,
         target: child.id,
         ...(child.edgeDashed ? { dashed: true } : {}),
-        ...(child.edgeLabel ? { label: child.edgeLabel } : {}),
+        // The label names the skipped run and phase titles (CAN-9507).
+        ...(child.edgeLabel
+          ? { label: child.edgeLabel, className: REPLAY_MASK_CLASS }
+          : {}),
       });
     }
   }

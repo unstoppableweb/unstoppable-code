@@ -79,9 +79,6 @@ jest.mock('next/headers', () => ({
 jest.mock('@/lib/curated-plugins/catalog-service', () => ({
   listActiveCuratedPlugins: () => Promise.resolve([]),
 }));
-jest.mock('@/lib/feature-flags/curated-plugins', () => ({
-  isCuratedPluginCatalogEnabled: () => Promise.resolve(false),
-}));
 jest.mock('@/lib/curated-mcp/catalog-service', () => ({
   listActiveCuratedServers: () => Promise.resolve([]),
 }));

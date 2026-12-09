@@ -7,7 +7,7 @@ import { sharedMarketplaceAccountRoute } from '@/lib/remote-control/shared-marke
  * reader.
  */
 export function respondSharedPipelines(request: Request): Promise<Response> {
-  return sharedMarketplaceAccountRoute(request, 'pipeline', (user) => {
+  return sharedMarketplaceAccountRoute(request, (user) => {
     const searchParams = new URL(request.url).searchParams;
     // The pipeline bearer API also supports explicit member queries. Account
     // Marketplace reads expose only the viewer-derived ownership facet.

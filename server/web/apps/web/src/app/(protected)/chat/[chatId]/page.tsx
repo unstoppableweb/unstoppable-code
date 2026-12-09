@@ -73,9 +73,7 @@ export default async function ChatThreadRoutePage({
 
   // Only cloud chats have URLs. Without cloud agents the chat surface is
   // Remote Control alone, which keeps its selection in the page.
-  const cloudAgentsEnabled = await isCloudAgentsEnabledForBrowserUser(
-    session.user,
-  );
+  const cloudAgentsEnabled = await isCloudAgentsEnabledForBrowserUser();
   if (!cloudAgentsEnabled) redirect(chatUnavailablePath());
 
   const resolution = await resolveCloudChatRoute(accountUser, chatId);

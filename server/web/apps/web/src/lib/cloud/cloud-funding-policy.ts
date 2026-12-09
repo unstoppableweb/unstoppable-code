@@ -10,8 +10,8 @@
 //      extra latency and no extra queries.
 //   2. A credits model at 0 is refused as `insufficient_credits`.
 //   3. A key or gateway model, or a compute need, is funded by the own-key
-//      compute allowance only when the allowance flag is on with a valid cap,
-//      the owner is Personal and it isn't a cloud run, a usable source exists
+//      compute allowance only when the deployment sets a valid cap, the owner
+//      is Personal and it isn't a cloud run, a usable source exists
 //      (for a model, the source for that route), and this UTC month's recorded
 //      cost is under the cap. Otherwise it is refused as
 //      `own_key_compute_limit` (when the cap is the only failing condition) or
@@ -26,7 +26,6 @@
 import 'server-only';
 import { Prisma } from '../../../generated/client';
 import { getSpendableBalance } from '@/lib/billing/ledger-service';
-import { isOwnKeyComputeAllowanceEnabled } from '@/lib/feature-flags/ai-gateway';
 import type { FundingOrganization } from '@/lib/llm-proxy/billing-source';
 import { resolveCloudGatewayKey } from '@/lib/model-gateway/cloud-key';
 import { resolveByokModelGatewayId } from '@/lib/model-gateway/cloud-model-id';
@@ -122,18 +121,9 @@ async function creditsFund(
   }
 }
 
-async function flagUser(userId: number) {
-  return prisma.user.findUnique({
-    where: { id: userId },
-    select: { id: true, email: true, externalId: true },
-  });
-}
-
-/** Whether the allowance is on with a valid cap for this person. */
-async function allowanceAvailable(userId: number): Promise<boolean> {
-  if (ownKeyComputeCapUsd().lte(0)) return false;
-  const user = await flagUser(userId);
-  return user !== null && (await isOwnKeyComputeAllowanceEnabled(user));
+/** Whether the deployment sets a valid cap, which is the allowance's gate. */
+function allowanceAvailable(): boolean {
+  return ownKeyComputeCapUsd().gt(0);
 }
 
 async function usableGateway(userId: number): Promise<boolean> {
@@ -247,7 +237,7 @@ export async function decideOwnKeyAllowance(input: {
     ) === 'credits'
   )
     return refused;
-  if (!(await allowanceAvailable(input.userId))) return refused;
+  if (!allowanceAvailable()) return refused;
   if (!(await usableSourceFor(input.userId, input.need))) return refused;
   const now = CLOUD_FUNDING_POLICY_DEPS.now();
   const used = await usedThisMonthUsd(input.userId, now);
@@ -350,12 +340,8 @@ export async function readOwnKeyComputeStatus(input: {
 }): Promise<OwnKeyComputeStatus> {
   const now = CLOUD_FUNDING_POLICY_DEPS.now();
   const resetsAt = nextUtcMonthStart(now).toISOString();
-  const [available, connected] = await Promise.all([
-    input.ownerOrganization === null
-      ? allowanceAvailable(input.userId)
-      : Promise.resolve(false),
-    readUsableOwnSources(input.userId),
-  ]);
+  const available = input.ownerOrganization === null && allowanceAvailable();
+  const connected = await readUsableOwnSources(input.userId);
   const limitReached = available
     ? (await usedThisMonthUsd(input.userId, now)).gte(ownKeyComputeCapUsd())
     : false;

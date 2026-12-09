@@ -3,7 +3,6 @@ import { RemoteContentImagePolicy } from '@/components/remote-content-image-poli
 import { WorkspaceContextOrganizationsProvider } from '@/components/WorkspaceContextOrganizationsProvider';
 import { WebPendingInvitationsProvider } from '@/components/remote-control/sidebar/use-web-pending-invitations';
 import { WebSettingsHostProvider } from '@/components/settings-host/WebSettingsHostProvider';
-import { isCanopyOrgProjectsEnabledForBrowserUser } from '@/lib/feature-flags/org-projects';
 import { loadWorkspaceContextOrganizations } from '@/lib/teams/workspace-context-organizations';
 import { listIncomingInvitesForUser } from '@/lib/invite-service';
 import type { Metadata } from 'next';
@@ -16,11 +15,9 @@ import { getBrandForCurrentRequest } from '@/lib/brand';
 import { isRemoteControlAvailable } from '@/lib/feature-flags/remote-control-availability';
 import { isLedgerEnabledForBrowserUser } from '@/lib/feature-flags/ledger';
 import { isDigestsEnabled } from '@/lib/feature-flags/digests';
-import { isSharedArtifactsEnabledFor } from '@/lib/feature-flags/shared-artifacts';
 import { isWebWorkflowsEnabledForBrowserUser } from '@/lib/feature-flags/web-workflows';
 import { isCloudAgentsEnabledForBrowserUser } from '@/lib/feature-flags/cloud';
 import { isRealtimeStreamEnabled } from '@/lib/realtime/route-support';
-import { isMcpAccountConnectionsEnabledForBrowserUser } from '@/lib/feature-flags/mcp-account-connections';
 import { gateProtectedRoute } from '@/lib/account/protected-route-gate';
 import { resolveBillingChrome } from '@/lib/billing/billing-chrome';
 import { hasMobileActivationForPromo } from '@/lib/account/device-service';
@@ -119,17 +116,13 @@ export default async function ProtectedLayout({
   // Account-only lookups stay skipped for guests: they have no billing account,
   // orgs, paired device, account MCP connections, or external-agent access.
   const brandDeclaresMobileApps = brand.web.mobileApps != null;
-  const orgProjectsEnabled =
-    user.status === 'ACTIVE' && !user.isAnonymous
-      ? isCanopyOrgProjectsEnabledForBrowserUser(user).catch(() => false)
-      : Promise.resolve(false);
-  // The rail's context switcher follows the same flag for a guest too: it
-  // shows Personal alone, with no account actions (`orgProjectsEnabled`
-  // stays off for guests, so nothing is scoped to an organization).
-  const contextSwitcherEnabled =
-    user.status === 'ACTIVE' && user.isAnonymous
-      ? isCanopyOrgProjectsEnabledForBrowserUser(user).catch(() => false)
-      : orgProjectsEnabled;
+  const orgProjectsEnabled = Promise.resolve(
+    user.status === 'ACTIVE' && !user.isAnonymous,
+  );
+  // The rail's context switcher shows for a guest too: it shows Personal
+  // alone, with no account actions (`orgProjectsEnabled` stays off for
+  // guests, so nothing is scoped to an organization).
+  const contextSwitcherEnabled = Promise.resolve(user.status === 'ACTIVE');
   // The switcher has an account-scoped invitation list on its first paint.
   // Start it alongside the other layout reads; a failed optional read falls
   // back to the switcher's existing client request.
@@ -161,7 +154,7 @@ export default async function ProtectedLayout({
   ] =
     user.status === 'ACTIVE' && !user.isAnonymous
       ? await Promise.all([
-          isCloudAgentsEnabledForBrowserUser(user),
+          isCloudAgentsEnabledForBrowserUser(),
           resolveBillingChrome(user),
           brandDeclaresMobileApps
             ? hasMobileActivationForPromo(user.id)
@@ -180,13 +173,10 @@ export default async function ProtectedLayout({
             organizations,
           })),
           // The Getting started checklist signs suggested tools in from the
-          // account; a context failure resolves to the flag's closed default.
-          isMcpAccountConnectionsEnabledForBrowserUser(user),
-          // Loaded on demand so the MCP server modules stay out of every
-          // protected page's module graph; any failure hides the navigation.
-          import('@/lib/external-agents/access')
-            .then((module) => module.externalAgentsEnabledForBrowserUser(user))
-            .catch(() => false),
+          // account.
+          true,
+          // External agents navigation.
+          true,
           // The Feed's rail row; its page and read routes check the same flag.
           isLedgerEnabledForBrowserUser(user),
           // The Workflows row's destination; the page checks the same gate.
@@ -195,11 +185,7 @@ export default async function ProtectedLayout({
           // Hosted agents pairing computers directly (CAN-5985); any failure
           // hides the section.
           import('@/lib/external-agents/access')
-            .then(async (module) =>
-              (await module.externalAgentsEnabledForBrowserUser(user))
-                ? module.externalAgentComputersEnabledForBrowserUser(user)
-                : false,
-            )
+            .then((module) => module.externalAgentComputersEnabled())
             .catch(() => false),
           // Direct Remote Control over the device relay (CAN-5985), the
           // only Remote Control route since Portal retired (CAN-5986).
@@ -220,9 +206,10 @@ export default async function ProtectedLayout({
                   })
               : false,
           ),
-          // The Artifacts row (CAN-8227); its page and the operations route
-          // check the same flag. A failed evaluation hides the row.
-          isSharedArtifactsEnabledFor(user).catch(() => false),
+          // The Artifacts row (CAN-8227): shown to every active, non-guest
+          // account, the branch this is; its page and the operations route
+          // refuse the rest themselves.
+          Promise.resolve(true),
           // The Bots section and Bots list (CAN-8318) follow the account's
           // desktop Labs choice; a failed read hides them.
           isBotsLabsEnabledForUser(user).catch(() => false),
@@ -232,7 +219,7 @@ export default async function ProtectedLayout({
         ])
       : [
           user.status === 'ACTIVE'
-            ? await isCloudAgentsEnabledForBrowserUser(user)
+            ? await isCloudAgentsEnabledForBrowserUser()
             : false,
           null,
           false,

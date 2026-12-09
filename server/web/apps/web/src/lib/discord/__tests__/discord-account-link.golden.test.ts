@@ -48,9 +48,6 @@ jest.mock('@/lib/session-user', () => ({
 jest.mock('../config', () => ({
   readDiscordConfig: () => mockReadDiscordConfig(),
 }));
-jest.mock('@/lib/feature-flags/discord-requests', () => ({
-  isDiscordRequestsEnabledFor: async () => true,
-}));
 jest.mock('../link/link-store', () => {
   const route = (): DiscordLinkStore => {
     if (mockRouteStore === null) throw new Error('no route store');

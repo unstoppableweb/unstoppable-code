@@ -14,6 +14,7 @@ import type {
 } from '../collections';
 import { isCuratedCatalogKey } from '../plugin-catalog';
 import type { SharedAgentDocument } from '../agents';
+import type { SharedBotDocument } from '../bots/share';
 import {
   isWorkspaceTemplateContentHash,
   type SharedWorkspaceTemplateDocument,
@@ -206,6 +207,17 @@ export interface PublicAgentShareSnapshot {
   updatedAt: string;
 }
 
+export interface PublicBotShareSnapshot {
+  /** Authenticated scoped source; main re-fetches it when adding the Bot. */
+  sourceRemoteId?: string;
+  entity: 'bot';
+  externalId: string;
+  bot: SharedBotDocument;
+  contentHash: string;
+  authorUsername: string | null;
+  updatedAt: string;
+}
+
 export interface PublicWorkspaceTemplateShareSnapshot {
   entity: 'workspace';
   externalId: string;
@@ -258,6 +270,7 @@ export type PublicShareSnapshot =
   | PublicPipelineShareSnapshot
   | PublicPluginShareSnapshot
   | PublicAgentShareSnapshot
+  | PublicBotShareSnapshot
   | PublicWorkspaceTemplateShareSnapshot
   | PublicCollectionShareSnapshot
   | PublicAutomationShareSnapshot;
@@ -314,6 +327,7 @@ export type DesktopShareDeepLinkEntity =
   | 'pipeline'
   | 'plugin'
   | 'agent'
+  | 'bot'
   | 'workspace'
   | 'collection'
   | 'automation'
@@ -528,7 +542,7 @@ export function parseDesktopSettingsDeepLink(
 // Entity segments are matched case-sensitively (machine-built links are
 // lowercase); only the UUID hex digits tolerate case, normalized on output.
 const SHARE_DEEP_LINK_PATH_PATTERN =
-  /^\/(?:(skills|pipelines|plugins|agents|project-templates|blueprints|workspaces|collections|automations)\/([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})|(shared-container)\/([A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]))$/;
+  /^\/(?:(skills|pipelines|plugins|agents|bots|project-templates|blueprints|workspaces|collections|automations)\/([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})|(shared-container)\/([A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]))$/;
 const CURATED_AUTOMATION_DEEP_LINK_PATH_PATTERN =
   /^\/automations\/([^/]{1,64})$/;
 
@@ -537,6 +551,7 @@ function entityForPathSegment(segment: string): DesktopShareDeepLinkEntity {
   if (segment === 'skills') return 'skill';
   if (segment === 'plugins') return 'plugin';
   if (segment === 'agents') return 'agent';
+  if (segment === 'bots') return 'bot';
   if (segment === 'automations') return 'automation';
   if (segment === 'collections') return 'collection';
   if (
@@ -553,6 +568,7 @@ function pathSegmentForEntity(entity: DesktopShareDeepLinkEntity): string {
   if (entity === 'skill') return 'skills';
   if (entity === 'plugin') return 'plugins';
   if (entity === 'agent') return 'agents';
+  if (entity === 'bot') return 'bots';
   if (entity === 'automation') return 'automations';
   if (entity === 'collection') return 'collections';
   if (entity === 'workspace') return 'project-templates';

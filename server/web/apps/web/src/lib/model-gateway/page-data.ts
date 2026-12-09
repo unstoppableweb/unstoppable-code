@@ -12,14 +12,13 @@ import type { z } from 'zod';
 import type { aiGatewaySettingsRouteSchema } from '@canopy/protocol/model-gateway';
 import { TeamServiceError } from '@/lib/teams/team-permissions';
 import { requireGatewaySettings, resolvePersonalGatewayScope } from './service';
-import { isAiGatewaySettingsAvailable } from './settings-availability';
 
 export async function readAiGatewayPageData(
   user: CurrentAccountUser,
   route: z.output<typeof aiGatewaySettingsRouteSchema>,
 ) {
   if (route.scope === 'account') {
-    await requireGatewaySettings(user.id, isAiGatewaySettingsAvailable);
+    await requireGatewaySettings(user.id);
     const scope = await resolvePersonalGatewayScope(user.id);
     const gateway = personalGatewayConfig(scope.externalId, scope.config);
     return {

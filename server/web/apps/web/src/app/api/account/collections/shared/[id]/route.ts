@@ -16,7 +16,6 @@ export const GET = accountRoute(
   async (request: Request, { params }: Context): Promise<Response> =>
     sharedMarketplaceAccountRoute(
       request,
-      'collection',
       async (user) => {
         const { id } = await params;
         if (!isUuid(id))
@@ -35,7 +34,6 @@ export const DELETE = accountRoute(
   async (request: Request, { params }: Context): Promise<Response> =>
     sharedMarketplaceAccountRoute(
       request,
-      'collection',
       async (user) => {
         const { id } = await params;
         if (!isUuid(id))

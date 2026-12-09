@@ -1,5 +1,3 @@
-import type { BrowserFeatureFlagUser } from '@/lib/feature-flags/context';
-import { isCanopyOrgProjectsEnabledForBrowserUser } from '@/lib/feature-flags/org-projects';
 import { prisma } from '@/lib/prisma';
 import { TeamServiceError } from '@/lib/teams/team-permissions';
 import { TrackedWorkspaceServiceError } from '@/lib/tracked-workspaces/errors';
@@ -14,46 +12,6 @@ export type OrganizationRepositoryIdentity = {
   name: string;
   displayName: string;
 };
-
-async function loadBrowserFeatureIdentity(
-  userId: number,
-  externalId: string,
-): Promise<BrowserFeatureFlagUser | null> {
-  const user = await prisma.user.findUnique({
-    where: { id: userId },
-    select: { externalId: true, email: true, name: true, role: true },
-  });
-  if (user === null || user.externalId !== externalId) return null;
-  return {
-    externalId: user.externalId,
-    email: user.email,
-    name: user.name,
-    role: user.role,
-  };
-}
-
-/** The browser's route uses this same user-level org-projects rollout. */
-export async function orgRepositoryUpdatesEnabled(user: {
-  id: number;
-  externalId: string;
-}): Promise<boolean> {
-  try {
-    const identity = await loadBrowserFeatureIdentity(user.id, user.externalId);
-    return (
-      identity !== null &&
-      (await isCanopyOrgProjectsEnabledForBrowserUser(identity))
-    );
-  } catch {
-    return false;
-  }
-}
-
-export function orgRepositoryUpdatesUnavailable(): ToolError {
-  return toolError(
-    'tool_disabled',
-    'Organization repository updates are not available.',
-  );
-}
 
 function displayName(
   repositoryId: string,

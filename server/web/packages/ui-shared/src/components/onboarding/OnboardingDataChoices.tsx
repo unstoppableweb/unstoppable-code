@@ -13,6 +13,16 @@ import type { UsageDataRow, UsageDataRowLocks } from '../UsageDataRows';
 import { OnboardingPoint } from './OnboardingPoints';
 
 /**
+ * Said under each switch whatever its state, so people know what they
+ * choose before they choose it (CAN-9588). A few words each: the full
+ * account of what each covers is in Settings → Privacy.
+ */
+const USAGE_NOTE = 'Usage analytics and error reports';
+// What sync gets the person, without naming pages they haven't seen yet.
+const SYNC_NOTE =
+  'Track your agents’ work and costs, and get alerts when they finish';
+
+/**
  * What the welcome step's sync switch turns on: activity, plans and
  * summaries. Full transcripts are never turned on from first run: shared,
  * an organization's owners can read and download those of its work, which
@@ -20,14 +30,6 @@ import { OnboardingPoint } from './OnboardingPoints';
  * Privacy, where that is explained. Off turns every type off, transcripts
  * included.
  */
-/**
- * Said under the sync switch while it is on (it starts off, so the step at
- * rest shows only the name): what syncs is readable in the organization.
- * Personal work stays private either way.
- */
-const SYNC_ON_NOTE =
-  'Members of your organization can see what syncs from its work.';
-
 const WELCOME_ACTIVITY_ROWS = DATA_CHOICES_ACTIVITY_ROWS.filter(
   (row) => row.key !== 'transcripts',
 );
@@ -106,39 +108,25 @@ function GroupPoint({
   readonly note?: string;
   readonly dataTestId: string;
 }): JSX.Element {
-  const mixedId = `${switchId}-mixed`;
   const noteId = `${switchId}-note`;
-  const mixed = status.state === 'mixed';
-  const describedBy =
-    [mixed ? mixedId : null, note !== undefined ? noteId : null]
-      .filter((id) => id !== null)
-      .join(' ') || undefined;
   return (
     <OnboardingPoint
       icon={icon}
       // The whole line flips the switch, as a label would.
       onPress={status.disabled || disabled ? undefined : onToggle}
+      // A yes/no per group: a group partly on (only from choices saved in
+      // Settings → Privacy, never from this step) reads as on, with no
+      // "Some on" here, and a press turns it all off.
       trailing={
-        <>
-          {mixed && (
-            <span
-              id={mixedId}
-              className="text-xs fg-tertiary"
-              data-testid={`${dataTestId}-mixed`}
-            >
-              {DATA_CHOICES_COPY.someOn}
-            </span>
-          )}
-          <ToggleSwitch
-            id={switchId}
-            checked={status.state !== 'off'}
-            label={name}
-            describedBy={describedBy}
-            disabled={status.disabled || disabled}
-            dataTestId={dataTestId}
-            onChange={onToggle}
-          />
-        </>
+        <ToggleSwitch
+          id={switchId}
+          checked={status.state !== 'off'}
+          label={name}
+          describedBy={note === undefined ? undefined : noteId}
+          disabled={status.disabled || disabled}
+          dataTestId={dataTestId}
+          onChange={onToggle}
+        />
       }
     >
       {/* The switch carries the name itself (`label`), so this is text. */}
@@ -176,6 +164,7 @@ export function OnboardingDataChoices<K extends string>({
         switchId={`${idPrefix}-group-usage-switch`}
         name={DATA_CHOICES_COPY.usageLabel}
         status={resolveDataChoicesGroupStatus(rows, value, locks)}
+        note={USAGE_NOTE}
         disabled={disabled}
         onToggle={(): void =>
           onChange(toggleDataChoicesGroup(rows, value, locks))
@@ -188,11 +177,7 @@ export function OnboardingDataChoices<K extends string>({
           switchId={`${idPrefix}-group-activity-switch`}
           name={DATA_CHOICES_COPY.activityLabel}
           status={welcomeActivityStatus(activity.value)}
-          note={
-            welcomeActivityStatus(activity.value).state === 'off'
-              ? undefined
-              : SYNC_ON_NOTE
-          }
+          note={SYNC_NOTE}
           disabled={disabled}
           onToggle={(): void =>
             activity.onChange(toggleWelcomeActivity(activity.value))

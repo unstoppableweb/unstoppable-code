@@ -137,7 +137,7 @@ async function readInitialState(
  * One shared artifact, reachable signed out. Dynamic per request (it reads
  * the optional session), so a cached copy never shows one viewer's artifact
  * to another. Only a malformed id or
- * the rollout flag answers 404: a missing artifact and one the viewer can't
+ * an unreadable session answers 404: a missing artifact and one the viewer can't
  * see render the same client state. The server reads the artifact for this
  * viewer and hands it to the client, which then skips its first read.
  *
@@ -153,7 +153,7 @@ export default async function SharedArtifactPage({
   if (initialPage === undefined) notFound();
   const requestHeaders = await headers();
   const access = await readSharedArtifactPageAccess(requestHeaders);
-  if (!access.enabled) notFound();
+  if (access === null) notFound();
   const artifactId = id.toLowerCase();
   const initial = await readInitialState(
     requestHeaders,

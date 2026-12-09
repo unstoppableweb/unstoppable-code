@@ -159,6 +159,7 @@ import {
   useIsPhone,
   type UnsavedMessageEdit,
   ErrorBanner,
+  ErrorState,
   Surface,
   ChatEmptyState,
 } from '@canopy/ui-shared/components';
@@ -201,11 +202,14 @@ import { deleteCloudAttachment } from '@/lib/cloud-client/cloud-attachments';
 import { WebCoreCloudChatsContext } from '@/components/chat/web-core-cloud-chat-thread';
 import type { WebCoreConnection } from '@/lib/web-core-client/web-core-connection';
 import { ChatMessageRenderer, TurnTimer } from './chat/message-renderer';
+import { WebWorkflowAgentTranscript } from './chat/workflow-agent-transcript';
+import { WorkflowAgentTranscriptViewContext } from '@canopy/ui-app/workflow-run';
 import {
   buildChatSendPayload,
   hasInFlightTurn,
   resolveSendRepoId,
   selectChatMessagesByChatId,
+  selectWorktreeChatListStatus,
   selectWorktreeChatSummaries,
 } from './remote-control-chat-selectors';
 import {
@@ -371,7 +375,11 @@ function RemoteControlTranscriptReadProviders({
     <TranscriptReadHostContext.Provider value={host}>
       <ToolNamespaceContext.Provider value={brand?.tools.namespace}>
         <RemoteControlPrimaryOutputProvider source={source} epoch={epoch}>
-          {children}
+          <WorkflowAgentTranscriptViewContext.Provider
+            value={WebWorkflowAgentTranscript}
+          >
+            {children}
+          </WorkflowAgentTranscriptViewContext.Provider>
         </RemoteControlPrimaryOutputProvider>
       </ToolNamespaceContext.Provider>
     </TranscriptReadHostContext.Provider>
@@ -1000,7 +1008,18 @@ function RemoteControlWorktreeChatView({
    * there and the behaviour is well understood.
    */
   const isPhoneLayout = useIsPhone();
-  const showChatTabBar = !isPhoneLayout || tabSummaries.length > 1;
+  // Until the worktree's chats are read, an empty list is not a worktree
+  // with no chats: the bar would only hold the fake "New chat" tab, so it
+  // waits for the list. The panel strip above shows the wait.
+  const chatListStatus = selectWorktreeChatListStatus(
+    state,
+    workspaceLocalId,
+    worktreeLocalId,
+  );
+  const chatListPending =
+    chatListStatus !== 'ready' && tabSummaries.length === 0;
+  const showChatTabBar =
+    !chatListPending && (!isPhoneLayout || tabSummaries.length > 1);
 
   if (tabSummaries.length > 0) {
     if (selectedChatId === null) {
@@ -1457,6 +1476,20 @@ function RemoteControlWorktreeChatView({
     () => summaries.find((s) => s.chatId === effectiveChatId),
     [summaries, effectiveChatId],
   );
+  // The chat this pane shows is not known until the worktree's chats are
+  // read: the pane waits for them instead of offering a new chat, and a
+  // send waits too, so it can't start a chat beside the ones on their way.
+  const chatUnknown = activeSummary === undefined && chatListStatus !== 'ready';
+  const retryChatList = useCallback((): void => {
+    const request = { workspaceLocalId, worktreeLocalId };
+    // A refused request never starts a read, so the list stays failed and
+    // Try again stays on screen to press again.
+    void onSendCommand({
+      type: 'portal.state.request',
+      target: request,
+      payload: { scope: 'worktree', target: request },
+    }).catch(() => undefined);
+  }, [onSendCommand, workspaceLocalId, worktreeLocalId]);
   const isCloudChat = workspaceLocalId.startsWith(CLOUD_ID_PREFIX);
   const awaitingFirstCloudChat =
     isCloudChat &&
@@ -3322,10 +3355,23 @@ function RemoteControlWorktreeChatView({
                   queueTargetReady={activeSummary !== undefined}
                   providerType={activeProviderType}
                   thinkingProviderHint={thinkingProviderHint}
-                  onSend={commandsDisabled ? undefined : handleSend}
+                  onSend={
+                    commandsDisabled || chatUnknown ? undefined : handleSend
+                  }
                   onStop={commandsDisabled ? undefined : handleStop}
                   onCancelQueuedMessage={handleCancelQueuedMessage}
+                  emptyState={
+                    chatUnknown && chatListStatus === 'failed' ? (
+                      <ErrorState
+                        space="panel"
+                        message="Couldn't load this worktree's chats."
+                        onRetry={retryChatList}
+                        testId="remote-control-chat-list-failed"
+                      />
+                    ) : undefined
+                  }
                   historyLoading={
+                    (chatUnknown && chatListStatus === 'loading') ||
                     transcriptPending ||
                     historyLoading ||
                     ((activeSummary?.messageCount ?? 0) > 0 &&

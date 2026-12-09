@@ -3,7 +3,6 @@ import { SUPPORT_ARTICLES } from '@/content/support/generated/articles';
 import { getMarketingContent } from '@/content/unstoppable-product-pages';
 import { blogCanonicalOrigin } from '@/lib/blog/blog-origin';
 import { getBrandForCurrentRequest } from '@/lib/brand';
-import { isReleaseNotesEnabledForAnonymousVisitor } from '@/lib/feature-flags/release-notes';
 import { homepageShareDescriptionForBrand } from '@/lib/landing-copy';
 import { buildLlmsTxt } from '@/lib/llms-txt';
 import {
@@ -33,10 +32,7 @@ export async function GET(): Promise<Response> {
   const content = getMarketingContent(brand.id);
   if (content === undefined) return notFound();
 
-  const [origin, releaseNotesEnabled] = await Promise.all([
-    getRequestOrigin(),
-    isReleaseNotesEnabledForAnonymousVisitor(),
-  ]);
+  const origin = await getRequestOrigin();
   const body = buildLlmsTxt({
     brand,
     brandName: brand.displayName,
@@ -44,7 +40,6 @@ export async function GET(): Promise<Response> {
     content,
     origin,
     blogOrigin: blogCanonicalOrigin(),
-    releaseNotesEnabled,
     blogPosts: BLOG_POSTS,
     supportArticles: SUPPORT_ARTICLES,
     sourceRepository: sourceRepositoryFor(brand),

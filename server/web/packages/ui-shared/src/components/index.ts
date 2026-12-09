@@ -23,6 +23,7 @@ export * from './DetailActionBar';
 export * from './EmailRecipientInput';
 export * from './ErrorFallback';
 export * from './AnsiOutput';
+export * from './ansi-line-html';
 export * from '../primitives/CodeBlock';
 export * from '../primitives/InlineCode';
 export * from './AttachedNotice';

@@ -125,6 +125,26 @@ export interface ChannelReplyTarget {
 }
 
 /**
+ * The agent a visible post speaks for (CAN-9800). The core names the
+ * Orchestrator today; a named Bot carries its own name.
+ */
+export type ChannelPostAgent =
+  | { readonly kind: 'orchestrator' }
+  | { readonly kind: 'bot'; readonly name: string };
+
+/**
+ * Whose agent wrote a visible post (CAN-9800): the linked owner and the
+ * agent. The adapter words it (Slack's "Aaron's agent" line); the model never
+ * writes it. A notice only the sender sees, or one for a sender with no
+ * link, has no author.
+ */
+export interface ChannelPostAuthor {
+  /** The owner's account. */
+  readonly userId: number;
+  readonly agent: ChannelPostAgent;
+}
+
+/**
  * The error an adapter reports for a rate limit, with `retryAfterMs`. The
  * core waits out a short one once and stores a long one.
  */
@@ -150,7 +170,10 @@ export type ChannelFindResult =
   | {
       readonly found: true;
       readonly ref: string | null;
-      /** The message's current text as the app returns it. */
+      /**
+       * The message's current text as the app returns it, without what the
+       * adapter added for the author (CAN-9800).
+       */
       readonly text?: string;
     }
   | { readonly found: false }
@@ -178,12 +201,16 @@ export interface ChannelDispatchEgress<C> {
     text: string,
     surface: ChannelSurface,
   ): Promise<ChannelCallResult>;
-  /** A visible post in the thread, tagged with an idempotency key. */
+  /**
+   * A visible post in the thread, tagged with an idempotency key, for the
+   * resolved owner's agent.
+   */
   postKeyed(
     credential: C,
     target: ChannelReplyTarget,
     text: string,
     key: string,
+    author: ChannelPostAuthor,
   ): Promise<ChannelCallResult>;
   /** Reads the thread for the keyed post, from the person's message on. */
   findKeyed(
@@ -220,6 +247,7 @@ export interface ChannelReplyEgress<C> {
     target: ChannelReplyTarget,
     text: string,
     key: string,
+    author: ChannelPostAuthor,
   ): Promise<ChannelCallResult>;
   findPosted(
     credential: C,
@@ -230,13 +258,15 @@ export interface ChannelReplyEgress<C> {
   /**
    * Edits one of the bot's own posts (a tracked row's status card). It keeps
    * the post's key, so a later keyed read still finds it; repeating an edit
-   * with the same text is safe.
+   * with the same text is safe. `text` is the body as `findPosted` read it
+   * back, without what the adapter adds for the author.
    */
   editPosted(
     credential: C,
     target: ChannelReplyTarget,
     ref: string,
     text: string,
+    author: ChannelPostAuthor,
   ): Promise<ChannelCallResult>;
   /** Removes the "seen" mark; a missing mark reads as success. */
   clearPending(

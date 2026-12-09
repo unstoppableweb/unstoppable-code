@@ -1,5 +1,4 @@
 import { accountRoute } from '@/lib/observability/api-route';
-import { isCanopyOrgProjectsEnabledForBrowserUser } from '@/lib/feature-flags/org-projects';
 import {
   GITHUB_REPOSITORY_QUERY_MAX_LENGTH,
   listOrganizationGitHubRepositories,
@@ -11,11 +10,7 @@ interface RouteContext {
   params: Promise<{ orgId: string }>;
 }
 
-/**
- * Repository picker for organization admins (CAN-2945). Read-only, so the
- * org-projects rollout flag gates it like every other growth surface: with the
- * flag off the route is indistinguishable from a missing one.
- */
+/** Repository picker for organization admins (CAN-2945). Read-only. */
 export const GET = accountRoute(
   'teams/[orgId]/github/repositories',
   async (request: Request, { params }: RouteContext): Promise<Response> => {
@@ -23,10 +18,6 @@ export const GET = accountRoute(
     if (!authResult.ok) {
       return authResult.response;
     }
-    if (!(await isCanopyOrgProjectsEnabledForBrowserUser(authResult.user))) {
-      return jsonError(404, 'Not found');
-    }
-
     const url = new URL(request.url);
     const cursor = url.searchParams.get('cursor') ?? undefined;
     const query = url.searchParams.get('q') ?? undefined;

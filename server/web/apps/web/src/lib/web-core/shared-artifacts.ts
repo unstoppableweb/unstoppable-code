@@ -7,7 +7,6 @@ import {
   SHARED_ARTIFACT_ERROR_CODES,
 } from '@canopy/protocol/canopy-core';
 import { Prisma } from '../../../generated/client';
-import { isSharedArtifactsEnabledFor } from '@/lib/feature-flags/shared-artifacts';
 import { classifyDatabaseRequestError } from '@/lib/prisma-resilience';
 import {
   loadSharedArtifactViewer,
@@ -52,33 +51,21 @@ import {
 
 /**
  * `core.sharedArtifact.*` (CAN-8016, docs/shared-artifacts.md), thin over
- * the shared artifact service. Browser and desktop-key sessions only, behind
- * `canopy-shared-artifacts`; `stage`, `commit`, `republish` and `grant.*`
+ * the shared artifact service. Active, signed-in browser and desktop-key
+ * sessions only; `stage`, `commit`, `republish` and `grant.*`
  * need a desktop key (D4). Every call reloads the caller's memberships and
  * reauthorizes; no access is `not_found`.
  */
 
 const C = SHARED_ARTIFACT_ERROR_CODES;
 
-function sessionAllowed(session: WebCoreSession, writer: boolean): boolean {
+function isAvailable(session: WebCoreSession, writer: boolean): boolean {
   const kind = session.auth.kind;
   return (
     (kind === 'desktop-key' || (!writer && kind === 'browser')) &&
     !session.user.isAnonymous &&
     session.user.status === 'ACTIVE'
   );
-}
-
-async function isAvailable(
-  session: WebCoreSession,
-  writer: boolean,
-): Promise<boolean> {
-  if (!sessionAllowed(session, writer)) return false;
-  try {
-    return await isSharedArtifactsEnabledFor(session.user);
-  } catch {
-    return false;
-  }
 }
 
 const availableReader = (session: WebCoreSession) =>
@@ -94,7 +81,7 @@ async function actorFor(
   session: WebCoreSession,
   writer: boolean,
 ): Promise<SharedArtifactActor> {
-  if (!(await isAvailable(session, writer))) throw unavailable();
+  if (!isAvailable(session, writer)) throw unavailable();
   const viewer: SharedArtifactViewer | null = await loadSharedArtifactViewer(
     session.user.id,
   );

@@ -10,10 +10,6 @@
  * core.catalog.recommendedConnectors.organization.list and .projects.update.
  */
 jest.mock('server-only', () => ({}));
-let mockAccountConnectionsEnabled = true;
-jest.mock('@/lib/feature-flags/mcp-account-connections', () => ({
-  isMcpAccountConnectionsEnabledFor: async () => mockAccountConnectionsEnabled,
-}));
 jest.mock('@/lib/feature-flags/context', () => ({
   buildBrowserUserFeatureFlagContext: async () => ({
     kind: 'user',
@@ -313,7 +309,6 @@ const postOrgRecommendedProjects = (
 
 beforeEach(() => {
   mockBrandResolved = true;
-  mockAccountConnectionsEnabled = true;
   mockStore.current = memoryStore();
   mockOrgRecommendedStore.current = memoryOrgRecommendedStore();
   mockKeys.length = 0;
@@ -497,14 +492,6 @@ test('candidate GET hides inaccessible scopes and refuses non-editors', async ()
   expect(await nonEditor.json()).toEqual({ error: expect.any(String) });
 });
 
-test('candidate GET returns 404 when account connections are disabled', async () => {
-  mockUser.current = as(10);
-  mockAccountConnectionsEnabled = false;
-  const unavailable = await getCandidates();
-  expect(unavailable.status).toBe(404);
-  expect(await unavailable.json()).toEqual({ error: 'Not found' });
-});
-
 test('organization recommended connectors routes manage projects under the web core keyed write', async () => {
   mockUser.current = as(10);
   const initial = await getOrgRecommended();
@@ -609,11 +596,6 @@ test('organization recommended connectors routes enforce auth, roles, brand, and
   expect((await getOrgRecommended()).status).toBe(404);
 
   mockUser.current = as(10);
-  mockAccountConnectionsEnabled = false;
-  expect((await getOrgRecommended()).status).toBe(404);
-  expect((await postOrgRecommendedProjects({})).status).toBe(404);
-
-  mockAccountConnectionsEnabled = true;
   mockBrandResolved = false;
   expect((await getOrgRecommended()).status).toBe(404);
   expect((await postOrgRecommendedProjects({})).status).toBe(404);

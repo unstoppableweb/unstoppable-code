@@ -16,10 +16,10 @@
 //   2. cloud not configured (agentic-core env vars unset) → empty result, 200
 //
 // Reuses the renewal/expiry `CANOPY_BILLING_CRON_SECRET` (no new secret).
-// Deliberately NOT gated on the `canopy-cloud-agents` LaunchDarkly flag: like the
-// renewal and expiry sweeps, this is ledger state movement, not a UI surface, and
-// must not silently stop (or start) with LD availability. Turning the flag off
-// hides the cloud UI; the spend already incurred still has to be settled.
+// Deliberately NOT gated on the cloud surface's deployment kill switch: like
+// the renewal and expiry sweeps, this is ledger state movement, not a UI
+// surface. Closing the surface hides the cloud UI; the spend already incurred
+// still has to be settled.
 //
 // Single-shot by design — unlike the expiry cron there is no paging shell. The
 // cursor makes re-sweeping an already-billed chat a read with no writes, so the

@@ -107,7 +107,6 @@ jest.mock('@/lib/logger', () => {
 jest.mock('@/lib/feature-flags/ai-gateway', () => ({
   isCloudAiGatewayEnabled: async () => mockGatewayOn,
   isCloudProviderKeysEnabled: async () => mockProviderKeysOn,
-  isAiGatewaySettingsEnabled: async () => true,
 }));
 jest.mock('@/lib/model-gateway/cloud-key', () => ({
   resolveCloudGatewayKey: async () => ({ ok: false, reason: 'no_key' }),
@@ -240,9 +239,6 @@ jest.mock('@/lib/billing/debit-with-org-fallback', () => ({
 jest.mock('@/lib/model-policy/model-policy-service', () => ({
   isModelBlockedForUser: async () => mockPolicyBlocked,
   resolvePolicyOwner: async () => undefined,
-}));
-jest.mock('@/lib/feature-flags/org-projects', () => ({
-  isCanopyOrgProjectsEnabledForApiUser: async () => false,
 }));
 jest.mock('@/lib/ai-gateway-models/strict-tool-schemas', () => ({
   isStrictToolSchemaGatewayModel: async () => false,

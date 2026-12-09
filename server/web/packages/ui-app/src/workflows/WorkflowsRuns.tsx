@@ -29,6 +29,7 @@ import {
   EyeOffIcon,
   MessageIcon,
   RerunIcon,
+  SettingsIcon,
   StopIcon,
   WorkflowIcon,
   WorkflowsIcon,
@@ -88,6 +89,7 @@ const RUN_MENU_ROWS: Readonly<
   retry: { icon: <RerunIcon />, group: 'run' },
   respond: { icon: <MessageIcon />, group: 'chat' },
   'go-to-chat': { icon: <ChatIcon />, group: 'chat' },
+  'edit-limit': { icon: <SettingsIcon />, group: 'open' },
   hide: { icon: <EyeOffIcon />, removal: true },
   cancel: { icon: <StopIcon />, destructive: true },
 };

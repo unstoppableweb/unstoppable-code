@@ -1976,6 +1976,81 @@ function validateAction(
   return { ok: false, error: 'Unknown automation action type.' };
 }
 
+/** Validation result for one part of a shared automation. */
+export type SharedAutomationPartResult<T> = PartResult<T>;
+
+export type SharedAutomationCronTrigger = Extract<
+  SharedAutomationTrigger,
+  { kind: 'cron' }
+>;
+
+/** The prompt fields of an `app_advisor_prompt` action, without its type. */
+export interface SharedAutomationPromptFields {
+  prompt: string;
+  promptReferences?: ConfiguredPromptReference[];
+  modelConfig?: SharedAutomationModelConfig;
+  plugins: ShareablePluginRef[];
+}
+
+/**
+ * Pieces of this module's rules for a routine that travels inside another
+ * shared document (a shared Bot's routines, CAN-9523), so both documents
+ * accept the same schedules and prompts.
+ */
+export function validateEmbeddedSharedAutomationCronTrigger(
+  value: unknown,
+): SharedAutomationPartResult<SharedAutomationCronTrigger> {
+  const trigger = validateTrigger(value);
+  if (!trigger.ok) return trigger;
+  if (trigger.value.kind !== 'cron') {
+    return { ok: false, error: 'A routine schedule must be a cron schedule.' };
+  }
+  return { ok: true, value: trigger.value };
+}
+
+/** See {@link validateEmbeddedSharedAutomationCronTrigger}. */
+export function validateEmbeddedSharedAutomationPromptFields(fields: {
+  prompt: unknown;
+  promptReferences: unknown;
+  modelConfig: unknown;
+  plugins: unknown;
+}): SharedAutomationPartResult<SharedAutomationPromptFields> {
+  const prompt = validatePrompt(fields.prompt);
+  if (!prompt.ok) return prompt;
+  const modelConfig = validateModelConfig(fields.modelConfig);
+  if (!modelConfig.ok) return modelConfig;
+  const plugins = validatePlugins(fields.plugins);
+  if (!plugins.ok) return plugins;
+  const result: SharedAutomationPromptFields = {
+    prompt: prompt.value,
+    plugins: plugins.value,
+  };
+  if (fields.promptReferences !== undefined) {
+    const references = validateSharedPromptReferences(
+      prompt.value,
+      fields.promptReferences,
+      plugins.value,
+    );
+    if (!references.ok) return references;
+    // Stored with canonical plugin refs, spans unchanged, so two routines
+    // that differ only in an ignored ref detail (a built-in source id) give
+    // the same document and fingerprint.
+    result.promptReferences = references.value.map((reference) =>
+      reference.kind === 'plugin' && reference.plugin.kind === 'portable'
+        ? {
+            ...reference,
+            plugin: {
+              kind: 'portable',
+              ref: normalizeShareablePluginRef(reference.plugin.ref),
+            },
+          }
+        : reference,
+    );
+  }
+  if (modelConfig.value !== undefined) result.modelConfig = modelConfig.value;
+  return { ok: true, value: result };
+}
+
 /**
  * Validate an untrusted value as a {@link SharedAutomationDocument}. Returns
  * a discriminated result rather than throwing so route handlers and the share

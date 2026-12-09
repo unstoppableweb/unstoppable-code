@@ -2,8 +2,6 @@ import { z } from 'zod';
 import { getCurrentSessionUser } from '@/lib/session-user';
 import { getCurrentCanopyApiUser } from '@/lib/canopy-api-auth';
 import { requireBrandForRequest } from '@/lib/brand';
-import { buildBrowserUserFeatureFlagContext } from '@/lib/feature-flags/context';
-import { isMcpAccountConnectionsEnabledFor } from '@/lib/feature-flags/mcp-account-connections';
 import { OAuthError } from '@canopy/mcp-oauth-core';
 import {
   ACCOUNT_MCP_LABEL_MAX_LENGTH,
@@ -157,15 +155,6 @@ export function connectionRoute(
     const brand = await requireBrandForRequest(request);
     if (brand instanceof Response) return brand;
     try {
-      // Cleanup remains available when dark; new work and reads require W1's gate.
-      if (
-        action !== 'disconnect' &&
-        action !== 'abandon' &&
-        !(await isMcpAccountConnectionsEnabledFor(
-          await buildBrowserUserFeatureFlagContext(auth.user),
-        ))
-      )
-        return json({ error: 'not_found' }, 404);
       if (action === 'list')
         return json({
           connections: connectionsForClients(

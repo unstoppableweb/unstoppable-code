@@ -166,7 +166,7 @@ export interface WebCoreWorkspaceCommandDeps {
   readonly withIdempotency: typeof withIdempotency;
   /** PR 0b's keyed replay store, committing the effect with its receipt. */
   readonly withTransactionalIdempotency: typeof withTransactionalIdempotency;
-  /** Whether account connections have rolled out to the caller. */
+  /** Whether the caller may use account connections: a signed-in person. */
   readonly accountConnectionsAvailable: (
     session: WebCoreSession,
   ) => Promise<boolean>;
@@ -986,23 +986,41 @@ export async function updateWebCorePlugins(
   );
 }
 
+/**
+ * A patch refused with the desktop's reason (`invalid-patch`, CAN-9498). The
+ * cloud's code stays, since the page's copy reads it.
+ */
+function invalidPatch(message: string, cloudCode?: string): WebCoreError {
+  return refuse('invalid_argument', message, {
+    details: {
+      reason: 'invalid-patch',
+      ...(cloudCode === undefined ? {} : { cloudCode }),
+    },
+  });
+}
+
 /** The cloud metadata patch for a catalog worktree patch; throws refusals. */
 function worktreePatch(
   params: CoreWorktreeUpdateParams,
 ): CloudWorktreeUpdatePatch {
+  const { targetId, ...fields } = params.patch;
+  // As the desktop answers it (A5): a null target is dropped.
+  if (targetId !== undefined && targetId !== null)
+    throw refuse(
+      'capability_unavailable',
+      "This host can't route a worktree to an execution target.",
+      { details: { reason: 'target-unavailable' } },
+    );
+  if (Object.keys(fields).length === 0)
+    throw refuse('invalid_argument', 'Patch is empty.');
   const { label, hidden, trackedBaseBranch, trackedRepoBaseBranches, ...rest } =
-    params.patch;
+    fields;
   const unserved = Object.keys(rest);
   if (unserved.length > 0) throw unsupported(unserved);
   const repoBases = Object.entries(trackedRepoBaseBranches ?? {});
-  if (trackedBaseBranch !== undefined && repoBases.length > 0)
-    throw refuse(
-      'invalid_argument',
-      'Name the base once: trackedBaseBranch or trackedRepoBaseBranches.',
-    );
-  // shortcut: one repository's base per call, as the cloud write takes it.
-  if (repoBases.length > 1)
-    throw unsupported(['more than one repository base at once']);
+  // One base per call, as the cloud write takes it and every web caller sends.
+  if (repoBases.length > (trackedBaseBranch === undefined ? 1 : 0))
+    throw unsupported(['more than one base branch at once']);
   const [repoBase] = repoBases;
   const base = repoBase === undefined ? trackedBaseBranch : repoBase[1];
   // Every cloud worktree compares against a base; none can be cleared.
@@ -1026,6 +1044,10 @@ export async function updateWebCoreWorktree(
 ): Promise<CoreWorktreeCommandResult> {
   refuseUnservedWorktreeParams(session, params);
   const patch = worktreePatch(params);
+  // The dropped null target is not part of the key's request, as on desktop.
+  const { targetId, ...served } = params.patch;
+  const request: CoreWorktreeUpdateParams =
+    targetId === null ? { ...params, patch: served } : params;
   return keyed(
     deps,
     session,
@@ -1033,7 +1055,7 @@ export async function updateWebCoreWorktree(
       name: 'core.worktree.update',
       result: definitions['core.worktree.update'].result,
     },
-    params,
+    request,
     async () => {
       // trackedBaseBranch (or the root alias) is the root's: name it by its
       // row id, which the store matches for any repository count.
@@ -1045,9 +1067,27 @@ export async function updateWebCoreWorktree(
           : undefined;
       const routed =
         root === undefined ? patch : { ...patch, repoId: root.externalId };
-      await write('core.worktree', () =>
-        deps.updateWorktree(session.user.id, params.worktreeId, routed),
-      );
+      try {
+        await deps.updateWorktree(session.user.id, params.worktreeId, routed);
+      } catch (error) {
+        if (
+          error instanceof CloudWorktreeError &&
+          (error.code === 'cloud-worktree-request-invalid' ||
+            error.code === 'cloud-worktree-branch-invalid')
+        )
+          throw invalidPatch(error.message, error.code);
+        // The store answers a repository the worktree lacks as a missing
+        // worktree; a worktree that still reads back lacks the repository.
+        if (
+          error instanceof CloudNotFoundError &&
+          root === undefined &&
+          routed.repoId !== undefined
+        ) {
+          await readWorktreeOrNotFound(deps, session, params.worktreeId);
+          throw invalidPatch('This worktree has no such repository.');
+        }
+        throw cloudRefusal('core.worktree', error);
+      }
       return worktreeResult(
         await readWorktreeOrNotFound(deps, session, params.worktreeId),
       );

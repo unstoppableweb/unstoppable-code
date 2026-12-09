@@ -21,9 +21,7 @@ export const POST = internalRoute(
     if (!auth.ok) return jsonResponse({ error: auth.error }, auth.status);
 
     try {
-      // Queued notices wait, unconsumed, while the feature is off.
       const result = await runOrganizationAgentNotices(new Date());
-      if ('skipped' in result) return jsonResponse(result);
       log.info('organization agent notice sweep completed', { ...result });
       return jsonResponse(result);
     } catch {

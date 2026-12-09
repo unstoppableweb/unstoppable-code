@@ -32,6 +32,11 @@ export const SUPPORT_CATEGORIES: Readonly<Record<string, SupportCategory>> = {
     title: 'Getting started',
     description: 'Install the app, log in, and set up your first project.',
   },
+  'messaging-and-webhooks': {
+    title: 'Messaging apps and webhooks',
+    description:
+      'Reach the agents on your computer from Slack, Telegram, Discord, or any tool that can send a web request.',
+  },
   'planning-and-review': {
     title: 'Planning and review',
     description:

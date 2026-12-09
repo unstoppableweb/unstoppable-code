@@ -12,7 +12,7 @@ import {
 } from '@/lib/mcp-server/remotes/direct/hosted-linkage';
 import { retryPendingHostedRemovals } from '@/lib/mcp-server/remotes/direct/hosted-removal';
 import type { HostedRemoteRuntime } from '@/lib/mcp-server/remotes/direct/runtime';
-import { externalAgentComputersEnabledForBrowserUser } from './access';
+import { externalAgentComputersEnabled } from './access';
 import {
   authorizeExternalAgentsRequest,
   externalAgentsDecisionCsrfResponse,
@@ -39,8 +39,7 @@ export async function authorizeComputersRequest(
     ok: false as const,
     response: externalAgentsJsonResponse({ error: 'not_found' }, 404),
   };
-  if (!(await externalAgentComputersEnabledForBrowserUser(auth.user)))
-    return notFound;
+  if (!(await externalAgentComputersEnabled())) return notFound;
   if (options.write) {
     const identity = await resolveExternalAgentsIdentity(request);
     if (identity === null) return notFound;

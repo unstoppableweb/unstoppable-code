@@ -39,8 +39,6 @@ import {
   getPublicWorkspaceTemplateShare,
   getReadableWorkspaceTemplateShare,
 } from '@/lib/workspace-templates/workspace-template-service';
-import { isCanopySharedCustomAgentsEnabledForBrowserUser } from '@/lib/feature-flags/agents';
-import { isCuratedPluginCatalogEnabled } from '@/lib/feature-flags/curated-plugins';
 import { getActiveCuratedPluginManifest } from '@/lib/curated-plugins/catalog-service';
 import { getSystemMarketplacePlugin } from '@/lib/plugin-marketplaces/marketplace-catalog';
 import { getCanopyApiUserForWebSession } from '@/lib/plans/plan-web-session';
@@ -159,11 +157,6 @@ export async function resolveMarketplaceShare(
     };
   if (!principal.remoteControlEntitled)
     return { source: 'unentitled' as const };
-  if (
-    kind === 'agent' &&
-    !(await isCanopySharedCustomAgentsEnabledForBrowserUser(principal.user))
-  )
-    return { source: 'not-found' as const };
   const user = await getCanopyApiUserForWebSession(await headers());
   if (!user || user.isAnonymous || user.email !== principal.user.email)
     return { source: 'not-found' as const };
@@ -241,11 +234,6 @@ async function readPublicShareManagement(
   )
     return null;
   try {
-    if (
-      detail.kind === 'agent' &&
-      !(await isCanopySharedCustomAgentsEnabledForBrowserUser(principal.user))
-    )
-      return null;
     const user = await getCanopyApiUserForWebSession(await headers());
     if (!user || user.isAnonymous || user.email !== principal.user.email)
       return null;
@@ -281,7 +269,6 @@ async function loadPublicCuratedPlugin(
   brand: string,
   pluginKey: string,
 ): Promise<{ source: 'curated'; manifest: CuratedPluginEntry } | null> {
-  if (!(await isCuratedPluginCatalogEnabled())) return null;
   const manifest = await getActiveCuratedPluginManifest(brand, pluginKey);
   return manifest ? { source: 'curated', manifest } : null;
 }

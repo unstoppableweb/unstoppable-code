@@ -12,6 +12,7 @@ import {
   CoreWorkspaceSchema,
   CoreWorktreeListResultSchema,
   CoreWorktreeSchema,
+  type CoreWorktreeUpdateParams,
 } from '@canopy/protocol/canopy-core';
 import {
   CloudOwnerOrganizationNotFoundError,
@@ -19,6 +20,8 @@ import {
   toChatSummary,
   type CloudWorkspaceSummary,
 } from '@/lib/cloud/cloud-service';
+import { CloudNotFoundError } from '@/lib/cloud/cloud-errors';
+import { CloudWorktreeError } from '@/lib/cloud/cloud-worktree-errors';
 import { prisma } from '@/lib/prisma';
 import { parseCloudWorktreeFirstMessageInput } from '@/lib/cloud/cloud-worktree-first-message';
 import type { CloudWorkspaceListing } from '@/lib/cloud/read-responses/workspaces';
@@ -498,6 +501,127 @@ describe('the web core listings carry the REST sidebar fields', () => {
     // Command results stay the catalog's: the sidebar reads list and get.
     expect(result).not.toHaveProperty('setup');
     expect(result.worktreeId).toBe('wt-1');
+  });
+
+  it("core.worktree.update refuses a bad patch with the desktop's reason, and each unserved field as unsupported (CAN-9498)", async () => {
+    const unsupported = { kind: 'capability_unavailable' };
+    const invalid = (cloudCode?: string) => ({
+      kind: 'invalid_argument',
+      details: { reason: 'invalid-patch', ...(cloudCode ? { cloudCode } : {}) },
+    });
+    const rows: readonly {
+      readonly patch: CoreWorktreeUpdateParams['patch'];
+      readonly cloud?: Error;
+      readonly read?: null;
+      readonly refusal: Record<string, unknown>;
+    }[] = [
+      {
+        patch: { trackedBaseBranch: 'bad..branch' },
+        cloud: new CloudWorktreeError('cloud-worktree-branch-invalid'),
+        refusal: invalid('cloud-worktree-branch-invalid'),
+      },
+      {
+        patch: { label: 'tab\tlabel' },
+        cloud: new CloudWorktreeError('cloud-worktree-request-invalid'),
+        refusal: invalid('cloud-worktree-request-invalid'),
+      },
+      // The worktree reads back, so the repository is what was not found.
+      {
+        patch: { trackedRepoBaseBranches: { 'repo-gone': 'main' } },
+        cloud: new CloudNotFoundError('worktree not found'),
+        refusal: invalid(),
+      },
+      // A worktree that is gone is still not found.
+      {
+        patch: { trackedRepoBaseBranches: { 'repo-gone': 'main' } },
+        cloud: new CloudNotFoundError('worktree not found'),
+        read: null,
+        refusal: { kind: 'not_found', code: 'core.worktree.notFound' },
+      },
+      // Every web caller sends one base per call, as the cloud write takes it.
+      {
+        patch: { trackedRepoBaseBranches: { a: 'main', b: 'main' } },
+        refusal: unsupported,
+      },
+      {
+        patch: {
+          trackedBaseBranch: 'main',
+          trackedRepoBaseBranches: { a: 'main' },
+        },
+        refusal: unsupported,
+      },
+      { patch: { trackedBaseBranch: null }, refusal: unsupported },
+      { patch: { pinned: true }, refusal: unsupported },
+      { patch: { branchGroupingOverride: 'group' }, refusal: unsupported },
+      // A target as the desktop answers it: refused, or dropped when null.
+      {
+        patch: { targetId: 'target-1' },
+        refusal: {
+          kind: 'capability_unavailable',
+          details: { reason: 'target-unavailable' },
+        },
+      },
+      {
+        patch: { targetId: null },
+        refusal: { kind: 'invalid_argument', message: 'Patch is empty.' },
+      },
+    ];
+    for (const [index, row] of rows.entries()) {
+      const writes: unknown[] = [];
+      await expect(
+        updateWebCoreWorktree(
+          session,
+          {
+            worktreeId: 'wt-1',
+            expectedRevision: worktree.revision,
+            patch: row.patch,
+            _meta: { idempotencyKey: `bad-patch-${index}` },
+          },
+          {
+            ...DEFAULT_DEPS,
+            updateWorktree: async (_user, _id, patch) => {
+              writes.push(patch);
+              if (row.cloud) throw row.cloud;
+            },
+            readWorktree: async () =>
+              row.read === null
+                ? null
+                : {
+                    summary: worktree,
+                    updatedAt: new Date('2026-11-11T12:00:00.000Z'),
+                  },
+            withIdempotency: async (_session, _operation, _key, _params, run) =>
+              run(),
+          },
+        ),
+      ).rejects.toMatchObject({ payload: row.refusal });
+      // An unserved field is refused before anything is written.
+      expect(writes).toHaveLength(row.cloud ? 1 : 0);
+    }
+    // A dropped null target is not part of the request's identity, as on
+    // the desktop, so a same-key retry without it replays.
+    const keyedAs: unknown[] = [];
+    for (const patch of [{ hidden: true, targetId: null }, { hidden: true }]) {
+      await expect(
+        updateWebCoreWorktree(
+          session,
+          {
+            worktreeId: 'wt-1',
+            expectedRevision: worktree.revision,
+            patch,
+            _meta: { idempotencyKey: 'hide-null-target' },
+          },
+          {
+            ...DEFAULT_DEPS,
+            withIdempotency: async (_session, _operation, _key, params) => {
+              keyedAs.push(params);
+              throw new Error('keyed');
+            },
+          },
+        ),
+      ).rejects.toThrow('keyed');
+    }
+    expect(keyedAs[0]).toEqual(keyedAs[1]);
   });
 
   it('exempts only the named text and passthrough fields from the host path refusal', async () => {

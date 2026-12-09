@@ -29,6 +29,12 @@ export interface TurnAgentArtifactsProps {
    * (`placeAgentActivity`, CAN-4690).
    */
   readonly receipts?: readonly AgentArtifactReceiptV1[];
+  /**
+   * A streaming turn's pinned section is `active`, with its height cap and
+   * collapsed default; a transcript turn is `completed` (the default).
+   */
+  readonly variant?: 'active' | 'completed';
+  readonly defaultExpanded?: boolean;
 }
 
 /**
@@ -39,6 +45,8 @@ export interface TurnAgentArtifactsProps {
 export const TurnAgentArtifacts = memo(function TurnAgentArtifacts({
   messages,
   receipts: placedReceipts,
+  variant = 'completed',
+  defaultExpanded = true,
 }: TurnAgentArtifactsProps): JSX.Element | null {
   const host = useAgentArtifactTileHost();
   const runHost = usePipelineRunReceiptHost();
@@ -75,8 +83,8 @@ export const TurnAgentArtifacts = memo(function TurnAgentArtifacts({
     <AgentActivitySection
       artifactItems={items}
       pipelineRunItems={pipelineRunItems}
-      variant="completed"
-      defaultExpanded
+      variant={variant}
+      defaultExpanded={defaultExpanded}
     />
   );
 });

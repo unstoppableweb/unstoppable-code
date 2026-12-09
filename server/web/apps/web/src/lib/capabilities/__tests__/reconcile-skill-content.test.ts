@@ -40,9 +40,6 @@ jest.mock('@/lib/cloud/cloud-service', () => ({
 jest.mock('@/lib/mcp-connections/service', () => ({
   listConnectionStatuses: async () => [],
 }));
-jest.mock('@/lib/feature-flags/mcp-account-connections', () => ({
-  isMcpAccountConnectionsEnabled: async () => false,
-}));
 jest.mock('@/lib/curated-mcp/catalog-service', () => ({
   missingCloudUsableCuratedMcpKeys: async () => new Set<string>(),
 }));

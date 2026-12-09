@@ -4,7 +4,6 @@ import { requireBrandForRequest } from '@/lib/brand';
 import { readJsonObjectBody } from '@/lib/cloud/request-body';
 import { buildApiUserFeatureFlagContext } from '@/lib/feature-flags/context';
 import { isDesktopCloudChatsEnabledFor } from '@/lib/feature-flags/desktop-cloud-chats';
-import { isMcpAccountConnectionsEnabledFor } from '@/lib/feature-flags/mcp-account-connections';
 import {
   DesktopConnectionError,
   desktopServerSchema,
@@ -35,10 +34,8 @@ export async function desktopConnectionRoute(
     user.isServiceAccount
   )
     return json({ error: 'forbidden' }, 403);
-  const context = buildApiUserFeatureFlagContext(user);
   if (
-    !(await isMcpAccountConnectionsEnabledFor(context)) ||
-    !(await isDesktopCloudChatsEnabledFor(context))
+    !(await isDesktopCloudChatsEnabledFor(buildApiUserFeatureFlagContext(user)))
   )
     return json({ error: 'not_found' }, 404);
   const brandRuntime = await requireBrandForRequest(request);

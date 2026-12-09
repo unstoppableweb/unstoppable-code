@@ -47,6 +47,7 @@ import {
   PanelChatTabBackgroundGlyph,
   PanelChatTabQuestionMarker,
   PanelFillChatTabGlyph,
+  PanelTabLabelSkeleton,
   usePanelTabStyle,
 } from '@canopy/ui-shared/components/panels';
 import { unstable_rethrow } from 'next/navigation';
@@ -70,7 +71,10 @@ import {
   remoteControlPanelProjectId,
   remoteControlPanelWorktreeKey,
 } from './panel-layout-persistence';
-import { selectWorktreeChatSummaries } from '../remote-control-chat-selectors';
+import {
+  selectWorktreeChatListStatus,
+  selectWorktreeChatSummaries,
+} from '../remote-control-chat-selectors';
 import type { RemoteControlChatSetUnreadPayload } from '@canopy/protocol/remote-control/shell';
 import type { RemoteControlChatSummaryEntity } from '../remote-control-types';
 import {
@@ -961,6 +965,25 @@ export function RemoteControlPanelGrid({
     },
     [terminalCustomNames],
   );
+  // The pane that stands in until a worktree's chats are read names no chat
+  // yet: a measured bar holds its label until the chats replace it.
+  const chatListLoading =
+    selectWorktreeChatListStatus(
+      context.state,
+      context.target.workspaceLocalId,
+      context.target.worktreeLocalId,
+    ) === 'loading';
+  const renderTabLabel = useCallback(
+    (tab: PanelTabModel): ReactNode =>
+      chatListLoading &&
+      tab.kind === 'chat' &&
+      remoteControlChatIdFromInstance(tab.instance) === undefined ? (
+        <PanelTabLabelSkeleton label="Loading chats" />
+      ) : (
+        getTabTitle(tab)
+      ),
+    [chatListLoading, getTabTitle],
+  );
   const renderTabTrailing = useCallback(
     (tab: PanelTabModel): ReactNode => {
       const terminalId =
@@ -1014,7 +1037,7 @@ export function RemoteControlPanelGrid({
       panelErrorHost,
       renderTabIcon,
       renderCollapsedTabIcon: renderTabIcon,
-      renderTabLabel: getTabTitle,
+      renderTabLabel,
       getTabTitle,
       renderTabTooltip: renderTabTooltipService,
       renderTabTrailing,
@@ -1063,6 +1086,7 @@ export function RemoteControlPanelGrid({
       closeServices,
       getTabTitle,
       openTerminalRename,
+      renderTabLabel,
       panelErrorHost,
       persistence.ensureLayout,
       renderAddTabMenu,

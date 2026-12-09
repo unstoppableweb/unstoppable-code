@@ -1,6 +1,5 @@
 import type { CurrentCanopyApiUser } from '@/lib/canopy-api-auth';
 import { requireBrandForRequest } from '@/lib/brand';
-import { isCanopySharedCustomAgentsEnabledForBrowserUser } from '@/lib/feature-flags/agents';
 import { isRemoteControlEntitledForBrowserUser } from '@/lib/remote-control-entitlement';
 import { prisma } from '@/lib/prisma';
 import { getCurrentSessionUser } from '@/lib/session-user';
@@ -82,14 +81,6 @@ async function toApiUser(
 
 export async function sharedMarketplaceAccountRoute(
   request: Request,
-  kind:
-    | 'skill'
-    | 'pipeline'
-    | 'collection'
-    | 'agent'
-    | 'plugin'
-    | 'project-template'
-    | 'automation',
   read: (user: CurrentCanopyApiUser) => Promise<unknown>,
   options: {
     mutation?: boolean;
@@ -117,11 +108,7 @@ export async function sharedMarketplaceAccountRoute(
   if (brand instanceof Response) return brand;
   const auth = await getCurrentSessionUser(request);
   if (!auth.ok) return auth.response;
-  if (
-    !(await isRemoteControlEntitledForBrowserUser(auth.user)) ||
-    (kind === 'agent' &&
-      !(await isCanopySharedCustomAgentsEnabledForBrowserUser(auth.user)))
-  ) {
+  if (!(await isRemoteControlEntitledForBrowserUser(auth.user))) {
     return Response.json(
       { error: `${REMOTE_CONTROL_LABEL} is not available.` },
       { status: 404 },

@@ -46,6 +46,14 @@ import {
 import { MessagingAppsSettings } from '../../messaging/MessagingAppsSettings';
 import { WebhooksSection } from '../WebhooksSection';
 import { WorkflowWebhooks } from '../WorkflowWebhooks';
+import type { BackgroundTask } from '@canopy/protocol/background-tasks';
+import { BackgroundTaskDetailModal } from '../../../code/activity/BackgroundTaskDetailModal';
+import { AnsiOutput } from '@canopy/ui-shared/components';
+import type {
+  BackgroundTaskDetail,
+  BackgroundTaskFullOutput,
+  BackgroundTaskHostActions,
+} from '../../../code/activity/background-tasks-section';
 
 (
   globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT: boolean }
@@ -1173,5 +1181,169 @@ describe('this computer is set up first, the same way for every channel (CAN-900
       true,
     );
     expect(writes).toEqual([]);
+  });
+});
+
+// The shared background output dialog (CAN-8752 part 2b). It lives in this
+// file because this is @canopy/ui-app's DOM golden; it pins how the dialog
+// treats a host's output read, which a paired desktop window makes on
+// another computer.
+describe('the background output dialog drops output its host withholds (CAN-8752)', () => {
+  const task: BackgroundTask = {
+    id: 'row-1',
+    kind: 'bash',
+    status: 'running',
+    title: 'Start the dev server',
+    ownerToolUseId: 'toolu_1',
+    parentTaskId: null,
+    startedAt: NOW,
+    settledAt: null,
+    updatedAt: NOW,
+    lastDescription: null,
+    summary: null,
+    outputLines: [],
+    canStop: false,
+  };
+  const modal = (actions: BackgroundTaskHostActions): JSX.Element => (
+    <BackgroundTaskDetailModal
+      task={task}
+      actions={actions}
+      onClose={() => undefined}
+    />
+  );
+  const shown = (): string => document.body.textContent ?? '';
+
+  it('clears output it already showed once a re-read finds the host withholds it, as for a forgotten chat', async () => {
+    let detail: BackgroundTaskDetail = {
+      outputSource: 'row-1',
+      outputGeneration: 'first',
+    };
+    const replies: BackgroundTaskFullOutput[] = [
+      { lines: ['deploy token [secret:API_TOKEN]'], truncated: false },
+      { lines: [], truncated: false, unavailable: true },
+    ];
+    const actions = (): BackgroundTaskHostActions => ({
+      getDetail: () => detail,
+      readFullOutput: () => {
+        const reply = replies.shift();
+        return reply
+          ? Promise.resolve(reply)
+          : Promise.reject(new Error('no reply'));
+      },
+    });
+    await render(modal(actions()), (children) => <>{children}</>);
+    expect(shown()).toContain('deploy token [secret:API_TOKEN]');
+    detail = { ...detail, outputGeneration: 'second' };
+    await render(modal(actions()), (children) => <>{children}</>);
+    expect(shown()).not.toContain('deploy token');
+    expect(shown()).toContain('No output available');
+    expect(shown()).not.toContain('Showing captured output only');
+  });
+
+  it('shows a line that ends inside an escape sequence without it, and the lines after it, each cut to a bound (CAN-9783)', async () => {
+    const actions: BackgroundTaskHostActions = {
+      getDetail: () => ({ outputSource: 'row-1', outputGeneration: 'first' }),
+      readFullOutput: () =>
+        Promise.resolve({
+          lines: [
+            'link \u001b]8;;https://example.test',
+            'plain after',
+            'y'.repeat(70_000),
+          ],
+          truncated: false,
+        }),
+    };
+    await render(modal(actions), (children) => <>{children}</>);
+    expect(shown()).toContain('link');
+    expect(shown()).not.toContain('example.test');
+    expect(shown()).toContain('plain after');
+    expect(shown()).toContain(`${'y'.repeat(65_536)}\u2026`);
+    expect(shown()).not.toContain('y'.repeat(65_537));
+  });
+
+  it('keeps the newest lines within 4,000,000 characters (CAN-9783)', async () => {
+    const actions: BackgroundTaskHostActions = {
+      getDetail: () => ({ outputSource: 'row-1', outputGeneration: 'first' }),
+      readFullOutput: () =>
+        Promise.resolve({
+          lines: Array.from(
+            { length: 5 },
+            (_, index) => `${index}${'z'.repeat(999_999)}`,
+          ),
+          truncated: false,
+        }),
+    };
+    await render(modal(actions), (children) => <>{children}</>);
+    expect(shown()).not.toContain('0zzz');
+    for (const index of [1, 2, 3, 4]) expect(shown()).toContain(`${index}zzz`);
+    // A newest line over the cap alone keeps the end a row shows whole.
+    await render(
+      modal({
+        getDetail: () => ({
+          outputSource: 'row-1',
+          outputGeneration: 'second',
+        }),
+        readFullOutput: () =>
+          Promise.resolve({
+            lines: [`${'w'.repeat(4_100_000)}newest end`],
+            truncated: false,
+          }),
+      }),
+      (children) => <>{children}</>,
+    );
+    expect(shown()).toContain('wnewest end');
+  });
+
+  it('holds nothing AnsiUp would keep from a line, and resets a cut line (CAN-9783)', async () => {
+    const actions: BackgroundTaskHostActions = {
+      getDetail: () => ({ outputSource: 'row-1', outputGeneration: 'first' }),
+      readFullOutput: () =>
+        Promise.resolve({
+          lines: [
+            'open \u001b]8;;https://a.test\u0007label',
+            'paren \u001b(',
+            `\u001b[31m${'r'.repeat(70_000)}\u001b[0m`,
+            'after all',
+          ],
+          truncated: false,
+        }),
+    };
+    await render(modal(actions), (children) => <>{children}</>);
+    // A link whose closer never comes, and ESC with one character after it.
+    expect(shown()).not.toContain('a.test');
+    expect(shown()).not.toContain('\u001b(');
+    // The colour a cut line set ends with it.
+    expect(shown()).toContain('\u2026\u001b[0m');
+    expect(shown()).toContain('after all');
+  });
+
+  it("applies a hidden tail's colour codes apart, so the first row shown keeps its text (CAN-9783)", async () => {
+    const hidden = Array.from({ length: 20_000 }, () => '\u001b[32mok');
+    await render(
+      <AnsiOutput
+        lines={[...hidden, 'first shown', 'last']}
+        maxRenderLines={2}
+      />,
+      (children) => <>{children}</>,
+    );
+    expect(shown()).toContain('first shown');
+    expect(shown()).not.toContain('\u2026');
+  });
+
+  it('stops loading when the output source goes before its first read answers, as when its computer drops off', async () => {
+    let detail: BackgroundTaskDetail = {
+      outputSource: 'row-1',
+      outputGeneration: 'first',
+    };
+    const actions = (): BackgroundTaskHostActions => ({
+      getDetail: () => detail,
+      readFullOutput: () => new Promise<BackgroundTaskFullOutput>(() => {}),
+    });
+    await render(modal(actions()), (children) => <>{children}</>);
+    expect(shown()).toContain('Loading output');
+    detail = { outputGeneration: 'first' };
+    await render(modal(actions()), (children) => <>{children}</>);
+    expect(shown()).not.toContain('Loading output');
+    expect(shown()).toContain('No output available');
   });
 });

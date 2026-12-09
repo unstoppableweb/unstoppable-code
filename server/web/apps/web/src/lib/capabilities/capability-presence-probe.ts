@@ -6,7 +6,6 @@ import { buildCloudWorkspaceCustomSkillVisibilityWhere } from '@/lib/shared-reso
 import { missingCuratedCatalogKeys } from '@/lib/curated-plugins/catalog-keys-cache';
 import { cloudWorkspaceMarketplaceVisibilityWhere } from '@/lib/plugin-marketplaces/marketplace-service';
 import { missingCloudUsableCuratedMcpKeys } from '@/lib/curated-mcp/catalog-service';
-import { isCuratedPluginCatalogEnabled } from '@/lib/feature-flags/curated-plugins';
 import { isCloudPluginMarketplacesEnabled } from '@/lib/feature-flags/plugin-marketplaces';
 import type { Prisma } from '../../../generated/client';
 import type { CapabilityBundleProducerContext } from './capability-bundle-producer';
@@ -235,9 +234,9 @@ async function customSkillsState(
 }
 
 /**
- * Curated skills and plugins the brand's catalog no longer serves, or all of
- * them while the curated catalog is switched off: from the cached catalog
- * keys, with a key the cache misses confirmed against the database.
+ * Curated skills and plugins the brand's catalog no longer serves: from the
+ * cached catalog keys, with a key the cache misses confirmed against the
+ * database.
  */
 async function curatedCatalogRefsLeft(
   skills: ReadonlyArray<{ readonly source: string; readonly name: string }>,
@@ -247,7 +246,6 @@ async function curatedCatalogRefsLeft(
   const skillKeys = namesFrom(skills, CLOUD_CURATED_SKILL_SOURCE_ID);
   const pluginKeys = namesFrom(plugins, CLOUD_CURATED_PLUGIN_MARKETPLACE_ID);
   if (skillKeys.length === 0 && pluginKeys.length === 0) return false;
-  if (!(await isCuratedPluginCatalogEnabled())) return true;
   const missing = await missingCuratedCatalogKeys(brandExternalId, {
     skillKeys,
     pluginKeys,

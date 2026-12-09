@@ -14,9 +14,7 @@
 //
 // Reuses the internal cron bearer `CANOPY_BILLING_CRON_SECRET` through
 // `authorizeBillingCronRequest`, like the other internal jobs; no new secret.
-// The `canopy-shared-org-projects-enabled` rollout flag is evaluated per
-// organization inside the job, so the route itself is not flag-gated; the
-// CronJob's `enabled` value is the deployment off switch.
+// The CronJob's `enabled` value is the deployment off switch.
 // ---------------------------------------------------------------------------
 
 import { authorizeBillingCronRequest } from '@/lib/billing/cron-auth';

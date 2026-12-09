@@ -17,11 +17,7 @@ import {
   toolErrorResult,
   toolSuccessResult,
 } from '../../tool-errors';
-import {
-  libraryApiUser,
-  libraryKindSchema,
-  requireAgentCapability,
-} from './common';
+import { libraryApiUser, libraryKindSchema } from './common';
 import {
   canonicalUuidSchema,
   ORGANIZATION_TARGET_RESOLVER,
@@ -69,10 +65,6 @@ async function writeUser(
 > {
   try {
     const user = await libraryApiUser(context);
-    if (input.kind === 'agent') {
-      const error = await requireAgentCapability(context, 'write', user);
-      if (error !== null) return { ok: false, error };
-    }
     return { ok: true, user };
   } catch {
     return {

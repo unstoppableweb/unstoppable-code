@@ -19,7 +19,7 @@ export default async function PortalWorkflowsLayout({
       key={`${user.accountKey}:${user.authGeneration}`}
       accountKey={user.accountKey}
       authGeneration={user.authGeneration}
-      cloudAgentsEnabled={await isCloudAgentsEnabledForBrowserUser(user)}
+      cloudAgentsEnabled={await isCloudAgentsEnabledForBrowserUser()}
     >
       {children}
     </WebWorkflowsProvider>

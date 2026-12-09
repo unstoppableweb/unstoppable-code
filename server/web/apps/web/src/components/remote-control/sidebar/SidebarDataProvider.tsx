@@ -154,6 +154,30 @@ export function SidebarContextOnlyProvider({
 }
 
 /**
+ * The guest's context switcher. Create an organization stays in its menu and
+ * logs in first, through the footer's own full-navigation link (CAN-9597).
+ */
+function GuestContextSwitcher(): JSX.Element {
+  const pathname = usePathname();
+  const search = useSearchParams().toString();
+  const gate = useGuestGate();
+  return (
+    <WebSidebarContextSwitcher
+      authenticated={false}
+      organizations={GUEST_ORGANIZATIONS}
+      creditsVisible={false}
+      accountKey={GUEST_ACCOUNT_KEY}
+      onSignIn={(): void => {
+        gate.persistDraftForSignIn();
+        window.location.assign(
+          guestSignInHref(pathname, search ? `?${search}` : ''),
+        );
+      }}
+    />
+  );
+}
+
+/**
  * The rail's footer for a visitor with no account. A real anchor, not a router
  * push: an anonymous session only merges into the account the visitor signs
  * into while its cookie survives a full navigation.
@@ -298,12 +322,9 @@ export function GuestSidebarProvider({
         contextRowSlot: sidebarContextSwitcherAvailable({
           orgProjectsEnabled: switcherEnabled,
         }) ? (
-          <WebSidebarContextSwitcher
-            authenticated={false}
-            organizations={GUEST_ORGANIZATIONS}
-            creditsVisible={false}
-            accountKey={GUEST_ACCOUNT_KEY}
-          />
+          <Suspense fallback={null}>
+            <GuestContextSwitcher />
+          </Suspense>
         ) : undefined,
         emptyProjectsSlot: (
           <Suspense fallback={null}>

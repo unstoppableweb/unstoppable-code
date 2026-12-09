@@ -1,17 +1,6 @@
 /**
  * @jest-environment node
  */
-const mockFlag = { value: true };
-jest.mock('@/lib/feature-flags/context', () => ({
-  buildBrowserUserFeatureFlagContext: async (user: { externalId: string }) => ({
-    kind: 'user',
-    key: user.externalId,
-  }),
-}));
-jest.mock('@/lib/feature-flags/server', () => ({
-  ...jest.requireActual<object>('@/lib/feature-flags/server'),
-  variation: async () => mockFlag.value,
-}));
 const mockSession: { response: Response | null } = { response: null };
 jest.mock('@/lib/session-user', () => ({
   jsonError: (status: number, error: string) =>
@@ -45,8 +34,8 @@ import sitemap from '../../../app/sitemap';
 import { requireMarketingBrandForCurrentRequest } from '../../unstoppable-marketing-brand';
 import { resolveCloudSurface } from '../../feature-flags/cloud';
 import {
+  cloudSurfaceDeploymentRefusal,
   cloudSurfaceRefusal,
-  cloudSurfaceRefusalFor,
 } from '../../observability/api-route';
 
 const SURFACE_USER = {
@@ -87,14 +76,13 @@ function setEnv(env: Record<string, string>): void {
 
 afterEach(() => {
   process.env = ORIGINAL_ENV;
-  mockFlag.value = true;
   mockSession.response = null;
   mockRequest.headers = new Headers();
   mockViewer.session = null;
 });
 
 async function refusal(): Promise<{ status: number; body: unknown } | null> {
-  const response = await cloudSurfaceRefusalFor(SURFACE_USER);
+  const response = await cloudSurfaceDeploymentRefusal();
   if (response === null) return null;
   return { status: response.status, body: await response.json() };
 }
@@ -102,9 +90,7 @@ async function refusal(): Promise<{ status: number; body: unknown } | null> {
 describe('cloud surface without Agentic Core', () => {
   it('answers 501 capability_unavailable when unconfigured or partly configured', async () => {
     setEnv({});
-    await expect(resolveCloudSurface(SURFACE_USER)).resolves.toBe(
-      'unconfigured',
-    );
+    await expect(resolveCloudSurface()).resolves.toBe('unconfigured');
     await expect(refusal()).resolves.toEqual({
       status: 501,
       body: { error: 'capability_unavailable' },
@@ -116,28 +102,22 @@ describe('cloud surface without Agentic Core', () => {
     });
   });
 
-  it('keeps 404 for the kill switch and the flag, and opens when both allow', async () => {
+  it('keeps 404 for the kill switch, and opens once configured', async () => {
     setEnv({ ...CONFIGURED, AGENTIC_CORE_ENABLED: 'false' });
-    await expect(resolveCloudSurface(SURFACE_USER)).resolves.toBe('disabled');
+    await expect(resolveCloudSurface()).resolves.toBe('disabled');
     await expect(refusal()).resolves.toEqual({
       status: 404,
       body: { error: 'not found' },
     });
     setEnv(CONFIGURED);
-    mockFlag.value = false;
-    await expect(refusal()).resolves.toEqual({
-      status: 404,
-      body: { error: 'not found' },
-    });
-    mockFlag.value = true;
     await expect(refusal()).resolves.toBeNull();
   });
 
   it('keeps the E2E harness opt-in first, without Agentic Core settings', async () => {
     setEnv({ CANOPY_PORTAL_E2E: '1', CANOPY_PORTAL_E2E_CLOUD_AGENTS: '1' });
-    await expect(resolveCloudSurface(SURFACE_USER)).resolves.toBe('available');
+    await expect(resolveCloudSurface()).resolves.toBe('available');
     setEnv({ CANOPY_PORTAL_E2E: '1' });
-    await expect(resolveCloudSurface(SURFACE_USER)).resolves.toBe('disabled');
+    await expect(resolveCloudSurface()).resolves.toBe('disabled');
   });
 
   it('ignores the E2E harness opt-in in a production build (CAN-8179)', async () => {
@@ -147,14 +127,9 @@ describe('cloud surface without Agentic Core', () => {
       CANOPY_PORTAL_E2E_CLOUD_AGENTS: '1',
     };
     setEnv(harness);
-    await expect(resolveCloudSurface(SURFACE_USER)).resolves.toBe(
-      'unconfigured',
-    );
+    await expect(resolveCloudSurface()).resolves.toBe('unconfigured');
     setEnv({ ...harness, ...CONFIGURED });
-    mockFlag.value = false;
-    await expect(resolveCloudSurface(SURFACE_USER)).resolves.toBe('disabled');
-    mockFlag.value = true;
-    await expect(resolveCloudSurface(SURFACE_USER)).resolves.toBe('available');
+    await expect(resolveCloudSurface()).resolves.toBe('available');
   });
 
   it('answers an unauthenticated caller as before, not 501', async () => {
@@ -173,9 +148,7 @@ describe('cloud surface without Agentic Core', () => {
     setEnv({});
     const { isCloudAgentsEnabledForBrowserUser } =
       await import('../../feature-flags/cloud');
-    await expect(
-      isCloudAgentsEnabledForBrowserUser(SURFACE_USER),
-    ).resolves.toBe(false);
+    await expect(isCloudAgentsEnabledForBrowserUser()).resolves.toBe(false);
   });
 });
 

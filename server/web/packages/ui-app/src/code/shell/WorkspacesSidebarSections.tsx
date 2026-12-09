@@ -1359,15 +1359,6 @@ export interface WorkspacesSidebarSectionsProps {
   readonly renderWorkspaceDragHandle?: (
     context: WorkspaceSectionSlotContext,
   ) => ReactNode;
-  /**
-   * The leading icon of a workspace header that has no drag handle (hidden,
-   * shared or not sortable), in place of the header's built-in kind/avatar
-   * glyph. Hosts pass the same resolver their drag handle uses, so a host
-   * icon override shows on every header. Omitted, the built-in glyph shows.
-   */
-  readonly renderWorkspaceIcon?: (
-    context: WorkspaceSectionSlotContext,
-  ) => ReactNode;
   readonly renderWorktreeDragHandle?: (
     context: WorktreeRowSlotContext,
   ) => ReactNode;
@@ -1777,7 +1768,6 @@ export function WorkspacesSidebarSections({
   rowPresentation = 'detailed',
   worktreeDiffStatsStyle = 'short',
   renderWorkspaceDragHandle,
-  renderWorkspaceIcon,
   renderWorktreeDragHandle,
   wrapWorkspaceSection,
   wrapWorktreeList,
@@ -4171,11 +4161,6 @@ export function WorkspacesSidebarSections({
           sortable
             ? renderWorkspaceDragHandle?.(surfaceContext(surface))
             : undefined
-        }
-        // Without a drag handle the header draws its own badge; the host's
-        // icon resolver still supplies its glyph (CAN-8938).
-        icon={
-          sortable ? undefined : renderWorkspaceIcon?.(surfaceContext(surface))
         }
         touchTarget={touchTargets}
         onToggleCollapse={(): void => {

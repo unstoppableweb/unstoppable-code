@@ -231,8 +231,8 @@ export const WEB_CORE_HANDLERS: Readonly<
   // Browser sessions only; no flag beyond the connection route's, since the
   // REST lists they mirror have none. Every call reauthorizes membership.
   ...WEB_CORE_SHARING_OPERATIONS,
-  // Browser and desktop-key sessions behind `canopy-shared-artifacts`
-  // through each operation's `available`; every call reauthorizes (CAN-8016).
+  // Active, signed-in browser and desktop-key sessions through each
+  // operation's `available`; every call reauthorizes (CAN-8016).
   ...WEB_CORE_SHARED_ARTIFACT_OPERATIONS,
   // Desktop keys only, behind `canopy-shared-phone-voice-calls` and the TURN
   // host and secret through `available` (voice-turn-credentials.ts).

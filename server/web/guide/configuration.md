@@ -187,11 +187,13 @@ Under `selfhost` the boot check also fails when `BETTER_AUTH_URL` is not an abso
 
 ### Web core identity
 
-| Setting                          | Self-host | Default | Secret file | Description                                                                                                                                      |
-| -------------------------------- | --------- | ------- | ----------- | ------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `CANOPY_WEB_CORE_DATA_AUTHORITY` | Optional  |         |             | Canonical data authority of the web core (the database). Required in production under `hosted`; `selfhost` derives the `BETTER_AUTH_URL` origin. |
-| `CANOPY_WEB_CORE_HOST_ID`        | Optional  |         |             | Web core host ID (the cluster or region). Required in production under `hosted`; `selfhost` derives `selfhost`.                                  |
-| `CANOPY_WEB_CORE_RUNTIME_ID`     | Optional  |         |             | Web core runtime ID (the release). Required in production under `hosted`; `selfhost` derives `selfhost`.                                         |
+| Setting                               | Self-host | Default | Secret file | Description                                                                                                                                                         |
+| ------------------------------------- | --------- | ------- | ----------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `CANOPY_WEB_CORE_DATA_AUTHORITY`      | Optional  |         |             | Canonical data authority of the web core (the database). Required in production under `hosted`; `selfhost` derives the `BETTER_AUTH_URL` origin.                    |
+| `CANOPY_WEB_CORE_HOST_ID`             | Optional  |         |             | Web core host ID (the cluster or region). Required in production under `hosted`; `selfhost` derives `selfhost`.                                                     |
+| `CANOPY_WEB_CORE_OPEN_MAX_PER_CLIENT` | Optional  | `60`    |             | Web core connections one client (desktop key or browser session) may open within the window, per server process, before further opens get 429. 0 turns the cap off. |
+| `CANOPY_WEB_CORE_OPEN_WINDOW_SECONDS` | Optional  | `60`    |             | Window, in seconds, over which web core connection opens are counted per client, per server process.                                                                |
+| `CANOPY_WEB_CORE_RUNTIME_ID`          | Optional  |         |             | Web core runtime ID (the release). Required in production under `hosted`; `selfhost` derives `selfhost`.                                                            |
 
 ### Device and pipeline relays
 

@@ -50,6 +50,12 @@ export interface RemoteControlSession {
   readonly hydrated: boolean;
   /** True only after workspace rows were read in the current open session. */
   readonly rowsRead: boolean;
+  /**
+   * True when the current open session's overview read failed and no rows or
+   * notices are on screen; `retryRows` reads them again.
+   */
+  readonly rowsFailed: boolean;
+  readonly retryRows: () => void;
   readonly transcriptReads: RemoteControlTranscriptReadsAvailability;
   /** The computer's adapter; non-null only while it is attached. */
   readonly client: CanopyClient | null;
@@ -89,6 +95,8 @@ export const UNAVAILABLE_REMOTE_CONTROL_SESSION: RemoteControlSession = {
   shellState: null,
   hydrated: false,
   rowsRead: false,
+  rowsFailed: false,
+  retryRows: noop,
   transcriptReads: { available: false, v2Available: false, epoch: 0 },
   client: null,
   pairable: true,

@@ -15,7 +15,6 @@ import { webAgentCoreSession } from './agent-core-session';
 import type { CloudChatActorServiceOptions } from '@/lib/cloud/cloud-chat-actor';
 import { isCloudAgentFeedEnabledForApiUser } from '@/lib/feature-flags/cloud-agent-feed';
 import { isCloudAgentSettingsEnabledForApiUser } from '@/lib/feature-flags/cloud-agent-settings';
-import { isAiGatewaySettingsAvailable } from '@/lib/model-gateway/settings-availability';
 import { consumeMcpRateLimit } from '@/lib/mcp/google-calendar/rate-limit';
 import { canonicalizeUuid, isUuid } from '@/lib/uuid';
 import { cloudAgentBackend } from './cloud-agent-backend';
@@ -119,9 +118,8 @@ export function isReadOnlyAgentActionCall(
 
 /**
  * The agent surface session for one authenticated request. `memory` offers
- * the memory tools, `feed` the Feed tools and `settings` the account settings actions (with the AI
- * gateway reads when `aiGateway`); the caller evaluates the owner's rollout
- * flags.
+ * the memory tools, `feed` the Feed tools and `settings` the account settings
+ * actions; the caller evaluates the owner's rollout flags.
  */
 export function createAgentActionMcpSession(
   host: WebAgentActionHost,
@@ -135,7 +133,7 @@ export function createAgentActionMcpSession(
     readonly memory?: boolean;
     readonly memoryWrites?: boolean;
     readonly feed?: boolean;
-    readonly settings?: { readonly aiGateway: boolean };
+    readonly settings?: boolean;
   } = {},
 ): AgentActionMcpSession {
   let prompterOnce: ReturnType<typeof resolveAgentActionPrompter> | undefined;
@@ -158,13 +156,7 @@ export function createAgentActionMcpSession(
         }
       : {}),
     ...(options.feed === true ? { feed: createWebFeedPort() } : {}),
-    ...(options.settings === undefined
-      ? {}
-      : {
-          settings: createWebSettingsPort({
-            aiGateway: options.settings.aiGateway,
-          }),
-        }),
+    ...(options.settings === true ? { settings: createWebSettingsPort() } : {}),
     // A delegated child gets only what its grant allows (CAN-6302).
     ...(host.delegation === undefined
       ? {}
@@ -337,7 +329,7 @@ export async function handleAgentActionMcpRequest(
     webMemoryReadsAvailable(host),
     webMemoryWritesAvailable(host),
     isCloudAgentFeedEnabledForApiUser(host.user),
-    cloudAgentSettingsFor(host.user),
+    isCloudAgentSettingsEnabledForApiUser(host.user),
   ]);
   await countFilteredMemoryAttempt(
     message,
@@ -352,7 +344,7 @@ export async function handleAgentActionMcpRequest(
       memory,
       memoryWrites,
       feed,
-      ...(settings === null ? {} : { settings }),
+      settings,
     }),
   );
   if (response === null) {
@@ -462,18 +454,6 @@ async function countFilteredMemoryAttempt(
   } catch {
     // Telemetry never changes the MCP refusal, including during identity outages.
   }
-}
-
-/**
- * The settings actions the chat owner gets (CAN-6315), or null while the
- * rollout flag is off. The AI gateway reads use the same gate as the web AI
- * gateway pages: the settings flag, or a Personal gateway already saved.
- */
-async function cloudAgentSettingsFor(
-  user: WebAgentActionHost['user'],
-): Promise<{ aiGateway: boolean } | null> {
-  if (!(await isCloudAgentSettingsEnabledForApiUser(user))) return null;
-  return { aiGateway: await isAiGatewaySettingsAvailable(user) };
 }
 
 /** GET and DELETE: this stateless server offers no stream or session. */

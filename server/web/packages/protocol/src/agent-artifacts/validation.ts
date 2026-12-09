@@ -1476,6 +1476,72 @@ export function normalizeCapabilityHttpsUrl(value: unknown): string | null {
   }
 }
 
+/** Catalog entries that name the same item on every computer. */
+const PORTABLE_CAPABILITY_ENTRY_TYPES: ReadonlySet<UnifiedEntryRef['type']> =
+  new Set<UnifiedEntryRef['type']>([
+    'marketplace-plugin',
+    'shared-plugin',
+    'shared-skill',
+    'shared-agent',
+    'shared-collection',
+    'shared-automation',
+    'shared-blueprint',
+    'curated-automation',
+  ]);
+
+/**
+ * Whether a receipt's destination names the same item on every computer, so
+ * a chat from another computer may open it on this one (CAN-9383): a shared
+ * skill, agent or pipeline, a marketplace, shared or curated catalog entry, or
+ * an https link. Anything local to the computer the chat ran on, unknown or
+ * malformed is not.
+ */
+export function isPortableAgentArtifactTarget(value: unknown): boolean {
+  const target = normalizeAgentArtifactNavigationRequest(value);
+  if (!target) return false;
+  switch (target.kind) {
+    case 'shared_skill':
+    case 'shared_agent':
+      return true;
+    case 'pipeline_editor':
+      return (
+        target.source === 'shared' &&
+        typeof target.sharedRemoteId === 'string' &&
+        target.sharedRemoteId.length > 0
+      );
+    case 'capability_entry':
+      return PORTABLE_CAPABILITY_ENTRY_TYPES.has(target.entry.type);
+    case 'external_url': {
+      // A loopback host would resolve to this computer, never the one the
+      // chat ran on, so such a link isn't the same item here.
+      const url = normalizeCapabilityHttpsUrl(target.url);
+      return url !== null && !isLoopbackHost(new URL(url).hostname);
+    }
+    default:
+      return false;
+  }
+}
+
+/** localhost and its subdomains, 127.0.0.0/8 (also IPv4-mapped), ::1, :: and 0.0.0.0. */
+function isLoopbackHost(hostname: string): boolean {
+  // A fully qualified name's trailing dots name the same host.
+  const host = hostname
+    .toLowerCase()
+    .replace(/^\[|\]$/g, '')
+    .replace(/\.+$/, '');
+  return (
+    host === 'localhost' ||
+    host.endsWith('.localhost') ||
+    /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(host) ||
+    host === '::1' ||
+    // The IPv6 wildcard, as 0.0.0.0 is IPv4's.
+    host === '::' ||
+    // An IPv4-mapped 127.0.0.0/8 address (::ffff:7f00:1 for 127.0.0.1).
+    /^::ffff:7f[0-9a-f]{2}:[0-9a-f]{1,4}$/.test(host) ||
+    host === '0.0.0.0'
+  );
+}
+
 function normalizeCapabilityEntry(value: unknown): UnifiedEntryRef | null {
   if (!isRecord(value) || typeof value.type !== 'string') return null;
   // Copy the documented locator fields only; never accept routes or renderer actions.
@@ -1496,6 +1562,9 @@ function normalizeCapabilityEntry(value: unknown): UnifiedEntryRef | null {
     'shared-automation': ['automationId'],
     'curated-automation': ['key'],
   };
+  // Only the catalog's own types: a type naming an inherited property such
+  // as `toString` is no entry, and must not reach the field loop (CAN-9383).
+  if (!Object.prototype.hasOwnProperty.call(fields, value.type)) return null;
   const keys = fields[value.type];
   if (!keys) return null;
   const result: Record<string, string> = { type: value.type };
@@ -1549,8 +1618,10 @@ function serializeAutomationRunReceipt(
       'skipped',
       'canceled',
       'missed',
-    ].includes(String(value.status)) ||
-    !['scheduled', 'manual', 'catch_up'].includes(String(value.trigger)) ||
+    ].includes(typeof value.status === 'string' ? value.status : '') ||
+    !['scheduled', 'manual', 'catch_up'].includes(
+      typeof value.trigger === 'string' ? value.trigger : '',
+    ) ||
     (value.skipReason !== undefined &&
       !['if_command_exit', 'idempotency', 'already_running'].includes(
         typeof value.skipReason === 'string' ? value.skipReason : '',
@@ -1654,7 +1725,7 @@ function serializeCapabilityReferenceReceipt(
     reason === null ||
     !Object.prototype.hasOwnProperty.call(allowed, itemKind) ||
     !['installed', 'available', 'needs-auth', 'unknown'].includes(
-      String(value.state),
+      typeof value.state === 'string' ? value.state : '',
     ) ||
     (value.relation !== 'found' && value.relation !== 'recommended') ||
     (nav.kind !== 'external_url' &&

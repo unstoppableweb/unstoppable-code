@@ -28,7 +28,7 @@ import { requestCloudWakeResume } from '../cloud-wake-store';
 import { parseCoreAgentTask } from '@/lib/cloud/core-wire';
 
 // The browser's agent task reads and commands (CAN-6107): with a web core
-// connection (canopy-web-core-client on) they go over core.chat.agentTask.*,
+// connection they go over core.chat.agentTask.*,
 // agentWork.get, backgroundWork.extend and wake.resume on the real browser
 // connection against a test web core, answering what their routes answer;
 // without one, over their /api/cloud routes, unchanged.

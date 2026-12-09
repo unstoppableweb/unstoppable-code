@@ -15,8 +15,7 @@ interface RouteContext {
 
 /**
  * Move a converted checkout's already-uploaded Personal activity to the
- * project's organization (CAN-3418). A growth route: it requires the
- * org-projects rollout flag, like claiming an instance.
+ * project's organization (CAN-3418).
  */
 export const POST = v1Route(
   'projects/[projectId]/activity-transfer',

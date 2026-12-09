@@ -12,6 +12,11 @@ import { act, type JSX } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import type { CanopyCapabilities, CanopyClient } from '@canopy/app-core';
 import { CanopyClientProvider } from '@canopy/app-state/CanopyClientProvider';
+import {
+  appendContinuedParts,
+  persistedMessageToRemoteControlMessage,
+  type PersistedChatMessage,
+} from '@canopy/agent-transcript';
 import { useChatStoreApi } from '@canopy/app-state';
 import type {
   ChatInputDeliveryView,
@@ -19,6 +24,7 @@ import type {
 } from '@canopy/protocol/remote-control/shell';
 import { RemoteContentImagePolicy } from '@/components/remote-content-image-policy';
 import { ChatPanel } from '@canopy/ui-app';
+import { WebWorkflowAgentTranscript } from '../chat/workflow-agent-transcript';
 import { RemoteControlDeliveryList } from '../remote-control-delivery-list';
 import { dispatchReceiptlessRemoteCommand } from '@/lib/canopy-client/remote-shell-commands';
 import { RemoteTransportDisconnectedError } from '@canopy/protocol/remote-control';
@@ -197,6 +203,148 @@ it("loads a paired computer's transcript images only from https: off Canopy site
   expect(container.innerHTML).not.toContain('evil.example');
   expect(container.innerHTML).not.toContain('/invite/abc/accept');
   expect(container.innerHTML).not.toContain('/auth/consume');
+});
+
+// A Claude answer is persisted as one row, or as a row per content block that
+// the computer merges into one message before it reaches the browser.
+it.each([false, true])(
+  "shows a paired computer's message text before the tool call it wrote after it, as desktop does, from a row per block: %s (CAN-9614)",
+  async (rowPerBlock) => {
+    const toolBlocks = [
+      {
+        type: 'tool_use',
+        toolUseId: 'tu-1',
+        toolName: 'Grep',
+        input: '{"pattern":"readRun"}',
+      },
+      {
+        type: 'tool_result',
+        toolUseId: 'tu-1',
+        toolName: 'Grep',
+        output: 'a.ts:1',
+        isError: false,
+      },
+    ];
+    const project = (message: object): RemoteControlChatMessage =>
+      persistedMessageToRemoteControlMessage({
+        scope: 'worktree',
+        chatId: CHAT_ID,
+        message: message as PersistedChatMessage,
+      });
+    const intro = { type: 'text', text: 'I will search the repository.' };
+    const answer = project({
+      id: 'm-1',
+      role: 'assistant',
+      blocks: rowPerBlock ? [intro] : [intro, ...toolBlocks],
+      timestamp: 2,
+    });
+    const continued = project({
+      id: 'm-1:2',
+      role: 'assistant',
+      blocks: toolBlocks,
+      timestamp: 2,
+    });
+    const messages = [
+      {
+        id: 'm-0',
+        role: 'user',
+        blocks: [{ type: 'text', text: 'Find the callers' }],
+        timestamp: 1,
+      },
+      {
+        id: 'm-2',
+        role: 'assistant',
+        blocks: [{ type: 'text', text: 'Found one caller.' }],
+        timestamp: 3,
+      },
+    ].map(project);
+    messages.splice(
+      1,
+      0,
+      rowPerBlock
+        ? {
+            ...answer,
+            parts: appendContinuedParts(answer, continued.parts ?? []),
+          }
+        : answer,
+    );
+    act(() =>
+      root.render(
+        <CanopyClientProvider client={fakeClient()}>
+          <Seed rows={[]} messages={messages} />
+          <ChatPanel chatId={CHAT_ID} />
+        </CanopyClientProvider>,
+      ),
+    );
+    const content = (): Element | undefined =>
+      [
+        ...container.querySelectorAll('[data-testid="chat-message-content"]'),
+      ].find((element) => element.textContent?.includes('I will search'));
+    for (let i = 0; i < 50 && !content(); i += 1) await wait(20);
+    const text = content();
+    const tool = [
+      ...container.querySelectorAll('[data-testid="chat-message-parts"]'),
+    ].find((element) => element.textContent?.includes('readRun'));
+    if (!text || !tool) throw new Error('The reply did not render');
+    // Text first, then the tool call, in the order the agent wrote them.
+    expect(
+      text.compareDocumentPosition(tool) & Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+  },
+);
+
+it("shows a workflow agent's text before the tool call it wrote after it, as the desktop card does (CAN-9614)", async () => {
+  const line = JSON.stringify({
+    type: 'assistant',
+    uuid: 'a1',
+    timestamp: '2026-12-07T10:00:01.000Z',
+    message: {
+      id: 'm1',
+      role: 'assistant',
+      content: [
+        { type: 'text', text: 'I will search the repository.' },
+        {
+          type: 'tool_use',
+          id: 'tu-1',
+          name: 'Grep',
+          input: { pattern: 'readRun' },
+        },
+      ],
+    },
+  });
+  const client = {
+    workflowRuns: {
+      agentTranscripts: {
+        supports: () => true,
+        read: () => Promise.resolve({ kind: 'transcript', lines: [line] }),
+      },
+    },
+  };
+  act(() =>
+    root.render(
+      <CanopyClientProvider client={client as unknown as CanopyClient}>
+        <WebWorkflowAgentTranscript
+          scope={{
+            workspaceId: 'project',
+            worktreeId: 'worktree',
+            chatId: CHAT_ID,
+          }}
+          runId="wf_1"
+          agentId="agent-1"
+          resultPreview="Preview"
+        />
+      </CanopyClientProvider>,
+    ),
+  );
+  const text = (): Element | null =>
+    container.querySelector('[data-testid="chat-message-content"]');
+  for (let i = 0; i < 50 && !text(); i += 1) await wait(20);
+  const tool = container.querySelector('[data-testid="chat-tool-call"]');
+  const content = text();
+  if (!content || !tool) throw new Error('The agent transcript did not render');
+  expect(
+    content.compareDocumentPosition(tool) & Node.DOCUMENT_POSITION_FOLLOWING,
+  ).toBeTruthy();
 });
 
 it('gives a row the desktop opened for editing neither focus nor a draft in a worktree chat until Edit is pressed in the browser (CAN-8779)', async () => {

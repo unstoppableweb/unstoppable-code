@@ -250,7 +250,7 @@ export function slackDispatchBinding(
     credential: (key) => deps.botToken(key.teamId, key.appId),
     isCredentialRefreshError: (error) =>
       error instanceof Error && error.name === 'SlackBotTokenRefreshError',
-    egress: slackDispatchEgress(deps.slack),
+    egress: slackDispatchEgress(deps.slack, deps.attribution),
     prepareText: (raw, credential) =>
       prepareSlackMentionText(raw, credential.botUserId),
     isStopCommand: isChannelStopCommand,
@@ -284,8 +284,7 @@ export function slackDispatchBinding(
       threadRefused: threadRefusedStatusText,
       desktopRefused: (surface) => desktopRefusedStatusText(deps.copy, surface),
       gaveUp: gaveUpStatusText,
-      greeting: (row, surface) =>
-        greetingText(row.native.eventId, row.native.senderUserId, surface),
+      greeting: (row) => greetingText(row.native.eventId),
       setupNotice: (notice, surface) =>
         setupNoticeText(deps.copy, notice, surface),
       compose: (prepared, input) => {

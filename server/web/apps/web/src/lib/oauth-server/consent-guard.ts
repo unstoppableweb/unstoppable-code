@@ -7,10 +7,6 @@ import {
 } from '@/lib/account/protected-route-gate';
 import type { CurrentSessionUser } from '@/lib/account/auth-gate-service';
 import {
-  isMcpRemoteControlEnabledForBrowserUser,
-  isMcpServerEnabledForBrowserUser,
-} from '@/lib/feature-flags/mcp-server';
-import {
   getSessionTokenFromRequest,
   hashSessionToken,
 } from '@/lib/two-factor-session';
@@ -20,7 +16,13 @@ import type { OAuthServerIdentity } from './issuer';
 export type ConsentAccess = {
   user: CurrentSessionUser;
   identity: OAuthServerIdentity;
-  remoteControlEnabled: boolean;
+  /**
+   * Always true: Remote control tools are always offered since
+   * `canopy-web-mcp-remote-control` was retired. The field stays so the
+   * consent view and a web bundle from the previous deploy keep parsing;
+   * remove it once no web deploy predating remote-control protocol 32 runs.
+   */
+  remoteControlEnabled: true;
   sessionHash: string;
 };
 
@@ -34,15 +36,12 @@ export async function requireConsentAccess(input: {
   if (identity === null) notFound();
 
   const user = await requireProtectedRouteUser(input);
-  if (!(await isMcpServerEnabledForBrowserUser(user))) notFound();
 
   const sessionToken = getSessionTokenFromRequest(input.requestHeaders);
   if (sessionToken === null) {
     redirect(protectedRouteLoginPath(input.currentPath));
   }
   const sessionHash = hashSessionToken(sessionToken);
-  const remoteControlEnabled =
-    await isMcpRemoteControlEnabledForBrowserUser(user);
 
-  return { user, identity, remoteControlEnabled, sessionHash };
+  return { user, identity, remoteControlEnabled: true, sessionHash };
 }

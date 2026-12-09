@@ -78,8 +78,9 @@ export function secretRequestInvalidDetails(
 /**
  * The header a client sends with a chat send (and over the web core, with
  * each call) to say it can answer secret requests: `secret_requests` in
- * `x-agent-conversation-capabilities`, the header Agentic Core reads. A
- * client sends it only while `canopy-shared-agent-secret-requests` is on.
+ * `x-agent-conversation-capabilities`, the header Agentic Core reads. The
+ * server forwards it only for a signed-in sender
+ * (`senderAnswersSecretRequests`).
  */
 export const AGENT_CONVERSATION_CAPABILITIES_HEADER =
   'x-agent-conversation-capabilities';

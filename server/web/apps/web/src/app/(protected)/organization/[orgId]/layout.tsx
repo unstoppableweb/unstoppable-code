@@ -23,8 +23,8 @@ interface OrganizationLayoutProps {
  * The web-only inline pieces the shared organization pages render: seat
  * quoting, card capture and promotion (organization slots), in-place subtab
  * URLs and the same-tab GitHub App install (subtab slots), and the billing
- * page's financial editors (billing slots). While `canopy-shared-artifacts`
- * is on, a view-only shared artifact host port for the Policies card's
+ * page's financial editors (billing slots). For a signed-in viewer who is
+ * not a guest, a view-only shared artifact host port for the Policies card's
  * public artifacts row and list (CAN-8018).
  */
 function OrganizationWebSlots({

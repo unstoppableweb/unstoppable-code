@@ -36,9 +36,8 @@ export interface SidebarNavActionOptions {
    */
   readonly workflowsPage?: boolean;
   /**
-   * Serves the Artifacts row (`/portal/artifacts`, CAN-8227): only while
-   * `canopy-shared-artifacts` is on for the signed-in account. Guests never
-   * get it.
+   * Serves the Artifacts row (`/portal/artifacts`, CAN-8227): only for a
+   * signed-in account. Guests never get it.
    */
   readonly artifacts?: boolean;
   /**

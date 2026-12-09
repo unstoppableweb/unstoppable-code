@@ -47,8 +47,7 @@ import {
  * the write for hide/unhide). A member, a non-member, and a missing
  * organization all get the same 404 `not_found` as the other organization
  * project routes (`POST /projects`, the management list), so the answer never
- * reveals more than the member already knows. The routes gate the
- * org-projects rollout flag before calling in.
+ * reveals more than the member already knows.
  *
  * Hiding records the repository in the organization's hidden list and
  * archives its SEEDED project if one is ACTIVE; hand-made (MANUAL) projects

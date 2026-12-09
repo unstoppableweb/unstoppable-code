@@ -34,11 +34,6 @@ import { PRISMA_CHANNEL_LINK_ATTEMPT_STORE } from '@/lib/messaging-channels/stor
 import { loggerFor } from '@/lib/logger';
 import { oauthServerIdentityFor } from '@/lib/oauth-server/issuer';
 import {
-  isTelegramIngressEnabled,
-  isTelegramRequestsEnabledFor,
-} from '@/lib/feature-flags/telegram-requests';
-import { projectUserOrganizationContext } from '@/lib/account/user-organization-context';
-import {
   readTelegramConfig,
   TELEGRAM_BOT_BRAND_ID,
   type TelegramConfig,
@@ -131,41 +126,11 @@ export const PRISMA_TELEGRAM_LINK_DEPS: TelegramLinkCompleteDeps = {
     const { prisma } = await import('@/lib/prisma');
     const user = await prisma.user.findUnique({
       where: { id: userId },
-      select: {
-        id: true,
-        externalId: true,
-        email: true,
-        name: true,
-        role: true,
-        isAnonymous: true,
-        // personal-org-memberships: authorization -- the Telegram gate targets flags with the same membership projection API authentication uses.
-        organizationUsers: {
-          orderBy: { organizationId: 'asc' },
-          include: {
-            organization: {
-              select: { externalId: true, personalOwnerUserId: true },
-            },
-          },
-        },
-        organizationTeamUsers: {
-          include: {
-            organizationTeam: {
-              select: { id: true, organizationId: true, externalId: true },
-            },
-          },
-        },
-      },
+      select: { isAnonymous: true },
     });
-    if (user === null) return false;
-    return isTelegramRequestsEnabledFor({
-      id: user.id,
-      externalId: user.externalId,
-      email: user.email,
-      name: user.name,
-      role: user.role,
-      isAnonymous: user.isAnonymous,
-      ...projectUserOrganizationContext(user),
-    });
+    // Any signed-in account may link Telegram; a guest never does. Status and
+    // service accounts are checked by `loadAccount` above.
+    return user !== null && !user.isAnonymous;
   },
   findComputer: findChannelLinkComputer,
   computerName,
@@ -226,9 +191,6 @@ async function handleStart(
   start: TelegramStart,
   config: TelegramConfig,
 ): Promise<void> {
-  // Nothing is linked or answered while the bot takes no messages; a token
-  // is then checked against its own account's flag as well.
-  if (!(await isTelegramIngressEnabled(config.botId))) return;
   const outcome = await completeTelegramLink(start, PRISMA_TELEGRAM_LINK_DEPS);
   const context = resolveTelegramCopyContext();
   if (context === null) return;

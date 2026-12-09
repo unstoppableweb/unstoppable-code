@@ -110,14 +110,6 @@ function requestDigest(input: Record<string, string | number>): string {
   return createHash('sha256').update(canonical).digest('hex');
 }
 
-export interface ClaimInstanceOptions extends SharedMultiRepoCreationOptions {
-  /**
-   * Claim only the caller's Personal projects: a desktop bound through cloud
-   * project identity (CAN-5189) outside the organization projects rollout.
-   */
-  personalOnly?: boolean;
-}
-
 /**
  * A claim's own receipt, or the canonical claim an alias receipt joined;
  * `reread` reads even a canonical receipt again, for a current state.
@@ -141,7 +133,7 @@ export async function claimInstance(
   actor: { id: number },
   trackedWorkspaceExternalId: string,
   request: ClaimOrgProjectInstanceRequest,
-  options: ClaimInstanceOptions = {},
+  options: SharedMultiRepoCreationOptions = {},
 ): Promise<ClaimOrgProjectInstanceResponse> {
   if (
     typeof request.idempotencyKey !== 'string' ||
@@ -233,8 +225,6 @@ export async function claimInstance(
     if (!access.ok) {
       throw trackedWorkspaceNotFound();
     }
-    if (options.personalOnly === true && access.workspace.ownerType !== 'USER')
-      throw trackedWorkspaceNotFound();
 
     // Personal definitions also default to ORGANIZATION visibility; only an
     // organization's own shared multi-repository project takes this path.

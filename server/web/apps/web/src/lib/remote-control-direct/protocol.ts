@@ -88,6 +88,10 @@ export const DirectComputerSchema = z.object({
   archiveScheduleImpact: z.boolean().optional(),
   /** The computer serves a chat's workflow run by its ids (CAN-9286). */
   chatWorkflowRuns: z.boolean().optional(),
+  /** It also serves a run agent's transcript by those ids (CAN-9286). */
+  chatWorkflowAgentTranscripts: z.boolean().optional(),
+  /** The computer takes a plan approval's revision guard (CAN-9483). */
+  planApprovalRevision: z.boolean().optional(),
   /** The computer serves voice calls to this browser (CAN-8620). */
   voiceCall: z.boolean().optional(),
   /**

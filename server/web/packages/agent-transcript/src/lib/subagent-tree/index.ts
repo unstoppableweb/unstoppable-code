@@ -112,9 +112,14 @@ export function workflowRunNodeId(runId: string): string {
  * Stable tree node id of a workflow phase, by its title. Titles are unique
  * within a run; positions are not stable, because a live run only shows the
  * phases its agents reached while the final state lists every declared one.
+ * The title is hashed, so ids in DOM attributes never carry it (CAN-9507).
  */
 export function workflowPhaseNodeId(runId: string, title: string): string {
-  return `${WORKFLOW_PHASE_NODE_PREFIX}${runId}:${encodeURIComponent(title)}`;
+  let hash = 0x811c9dc5;
+  for (let index = 0; index < title.length; index += 1) {
+    hash = Math.imul(hash ^ title.charCodeAt(index), 0x01000193);
+  }
+  return `${WORKFLOW_PHASE_NODE_PREFIX}${runId}:${(hash >>> 0).toString(36)}`;
 }
 
 /** Stable tree node id of a workflow agent. */
@@ -1035,6 +1040,17 @@ function workflowMutableNodes(
       live: isLiveSubagentStatus(runStatus),
     });
 
+    // Phase ids hash their titles; a title that hashes like an earlier one
+    // keeps its own node by its index (CAN-9507).
+    const phaseIds: string[] = [];
+    const usedPhaseIds = new Set<string>();
+    for (const [index, title] of phaseTitles.entries()) {
+      const hashed = workflowPhaseNodeId(run.runId, title);
+      const id = usedPhaseIds.has(hashed) ? `${hashed}~${index}` : hashed;
+      usedPhaseIds.add(id);
+      phaseIds.push(id);
+    }
+
     for (let phaseIndex = 0; phaseIndex < phaseTitles.length; phaseIndex += 1) {
       const title = phaseTitles[phaseIndex];
       if (title === undefined) continue;
@@ -1062,7 +1078,7 @@ function workflowMutableNodes(
           : 'completed';
       }
       nodes.push({
-        id: workflowPhaseNodeId(run.runId, title),
+        id: phaseIds[phaseIndex] ?? workflowPhaseNodeId(run.runId, title),
         kind: 'workflow-phase',
         candidateParentId: runId,
         title,
@@ -1099,7 +1115,8 @@ function workflowMutableNodes(
         candidateParentId:
           phaseIndex === undefined || phaseTitle === undefined
             ? runId
-            : workflowPhaseNodeId(run.runId, phaseTitle),
+            : (phaseIds[phaseIndex] ??
+              workflowPhaseNodeId(run.runId, phaseTitle)),
         title: agent.label,
         status,
         approvalPending: false,

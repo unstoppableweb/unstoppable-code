@@ -170,7 +170,6 @@ runAgentActionConformance<WebAgentActionHost>(
       // Settings links and gateway reads (CAN-6315) over the hosted reads'
       // fake; the port has no gateway write to make.
       settings: createWebSettingsPort({
-        aiGateway: true,
         gateways: createFakeSettingsGateways(world),
         origin: () => 'https://app.example',
       }),
@@ -296,7 +295,6 @@ runDelegatedChildConformance<WebAgentActionHost>({ describe, it }, (world) => {
       memory,
       feed: createWebFeedPort(feed.ledger),
       settings: createWebSettingsPort({
-        aiGateway: true,
         gateways: createFakeSettingsGateways(world),
         origin: () => 'https://app.example',
       }),

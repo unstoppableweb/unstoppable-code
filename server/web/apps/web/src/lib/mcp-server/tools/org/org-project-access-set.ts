@@ -22,9 +22,7 @@ import type {
 } from '../../types';
 import {
   type AuthorizedOrgProject,
-  grantsAddPrincipal,
   mapProjectWriteError,
-  orgProjectGrowthEnabled,
   projectConfirmationTargets,
   PROJECT_CONFIRMATION_TARGET_RESOLVERS,
   requiresPrivateShareConfirmation,
@@ -90,7 +88,6 @@ async function executeAccessSet(
   context: ServerAuthorizedToolContext,
   authorized: AuthorizedOrgProject,
   request: ReplaceOrgProjectGrantsRequest,
-  growthEnabled: boolean,
   onCommit?: ToolReceiptHook,
 ): Promise<ToolServiceOutcome<OrgProjectWriteOutput>> {
   const serviceRequest = requiresPrivateShareConfirmation(
@@ -108,14 +105,12 @@ async function executeAccessSet(
             input.projectId,
             serviceRequest,
             authorized.organization.externalId,
-            growthEnabled,
           )
         : await replaceGrants(
             context.user,
             input.projectId,
             serviceRequest,
             authorized.organization.externalId,
-            growthEnabled,
             { onCommit },
           );
     return {
@@ -141,18 +136,6 @@ async function prepareAccessSet(
     input.projectId,
   );
   if (!authorized.ok) return authorized;
-  if (
-    !(await orgProjectGrowthEnabled(context)) &&
-    grantsAddPrincipal(authorized.project.detail.grants, request.request.grants)
-  ) {
-    return {
-      ok: false,
-      error: toolError(
-        'tool_disabled',
-        'Adding project access is unavailable while organization project growth is disabled.',
-      ),
-    };
-  }
   const targets: ResolvedConfirmationTarget[] = projectConfirmationTargets(
     authorized.project,
   );
@@ -246,24 +229,6 @@ export const orgProjectAccessSet = defineTool<
       input.projectId,
     );
     if (!authorized.ok) return authorized;
-    const growthEnabled = await orgProjectGrowthEnabled(context);
-    // Reject rollout-off additions before claiming a confirmation receipt.
-    // replaceGrants repeats this check in its transaction as the authority.
-    if (
-      !growthEnabled &&
-      grantsAddPrincipal(
-        authorized.project.detail.grants,
-        request.request.grants,
-      )
-    ) {
-      return {
-        ok: false,
-        error: toolError(
-          'tool_disabled',
-          'Adding project access is unavailable while organization project growth is disabled.',
-        ),
-      };
-    }
     const key = confirmationReceiptKey(context);
     if (key === null) {
       return executeAccessSet(
@@ -271,7 +236,6 @@ export const orgProjectAccessSet = defineTool<
         context,
         authorized.project,
         request.request,
-        growthEnabled,
       );
     }
     return runWithToolReceipt(
@@ -283,7 +247,6 @@ export const orgProjectAccessSet = defineTool<
           context,
           authorized.project,
           request.request,
-          growthEnabled,
           onCommit,
         ),
       (resource) => rebuildProject(input, context, resource),

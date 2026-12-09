@@ -19,8 +19,7 @@
 // single-repository worktree's checkout, else the workspace, as Core's
 // `canonicalSessionWorkdir` picks it; `cwdRootId` names that root.
 // Release is Core's kill: the daemon drops an exited terminal's replay on its
-// own, 10 minutes after exit. No rollout flag gates them: the
-// `canopy-cloud-durable-terminals` flag is retired (CAN-6924).
+// own, 10 minutes after exit. No rollout flag gates them (CAN-6924).
 //
 // A shell a browser session creates is recorded (`WebCoreTerminal`, CAN-6195)
 // before create answers, and a create that cannot record it kills it and
@@ -1002,8 +1001,8 @@ function bind<Params, Result>(
 const QUERIES = WORKER_TERMINAL_QUERY_DEFINITIONS;
 const INSTRUCTIONS = WORKER_TERMINAL_INSTRUCTION_DEFINITIONS;
 
-// No `available`: served wherever the connection is, which canopy-cloud-agents
-// already gates; the durable-terminals rollout flag is retired (CAN-6924).
+// No `available`: served wherever the connection is, which the cloud surface
+// gate already covers; the durable-terminals rollout flag is retired (CAN-6924).
 export const WEB_CORE_TERMINAL_OPERATIONS: Readonly<
   Record<string, WebCoreDomainOperation>
 > = {

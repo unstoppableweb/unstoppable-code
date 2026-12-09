@@ -14,9 +14,8 @@
 // resent (write is idempotency `none`).
 //
 // `/chat` constructs this client only for a signed-in user whose web core
-// connection is on with the realtime push stream (the
-// `canopy-cloud-durable-terminals` flag that also gated it is retired,
-// CAN-6924).
+// connection is on with the realtime push stream. No rollout flag of its own
+// gates it (CAN-6924).
 // ---------------------------------------------------------------------------
 
 import {

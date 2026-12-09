@@ -47,7 +47,10 @@ import {
   parseTelegramUpdate,
   prepareTelegramText,
 } from '@/lib/messaging-channels/adapters/telegram/update';
-import { CHANNEL_RATE_LIMITED } from '@/lib/messaging-channels/core/contract';
+import {
+  CHANNEL_RATE_LIMITED,
+  type ChannelPostAuthor,
+} from '@/lib/messaging-channels/core/contract';
 import type { ChannelEventKey } from '@/lib/messaging-channels/core/ids';
 import {
   receiveChannelWebhook,
@@ -67,6 +70,12 @@ import {
 import type { TelegramConfig } from '@/lib/telegram/config';
 import type { PolicyToolCatalog } from '@/lib/oauth-server/contract';
 import type { OAuthServerIdentity } from '@/lib/oauth-server/issuer';
+
+/** Whose agent a post speaks for (CAN-9800); this adapter shows none. */
+const AUTHOR: ChannelPostAuthor = {
+  userId: 7,
+  agent: { kind: 'orchestrator' },
+};
 
 jest.mock('@/lib/prisma', () => ({ prisma: {} }));
 
@@ -513,6 +522,7 @@ describe('egress', () => {
       inGroup,
       '<b>done</b>',
       'key',
+      AUTHOR,
     );
     expect(result).toEqual({ ok: true, ref: '500' });
     expect(telegram.calls).toEqual([
@@ -577,6 +587,7 @@ describe('egress', () => {
       inGroup,
       long,
       'key',
+      AUTHOR,
     );
     expect(result.ok).toBe(true);
     expect(telegram.calls.length).toBe(2);
@@ -608,7 +619,9 @@ describe('egress', () => {
       (method) => answers[method] ?? answers.sendMessage!,
     );
     const adapter = adapterWith(telegram.api);
-    expect(await adapter.reply.postKeyed(CREDENTIAL, dm, 'hi', 'key')).toEqual({
+    expect(
+      await adapter.reply.postKeyed(CREDENTIAL, dm, 'hi', 'key', AUTHOR),
+    ).toEqual({
       ok: false,
       error: CHANNEL_RATE_LIMITED,
       retryAfterMs: 7_000,
@@ -1032,6 +1045,7 @@ describe('a long reply whose later part fails', () => {
       inGroup,
       long,
       'key',
+      AUTHOR,
     );
     expect(result).toEqual({ ok: true, ref: '501' });
     // Three parts and one retry of the limited part; only the first part,
@@ -1057,6 +1071,7 @@ describe('a long reply whose later part fails', () => {
       inGroup,
       long,
       'key',
+      AUTHOR,
     );
     expect(result).toEqual({ ok: true, ref: '600' });
     expect(telegram.calls.length).toBe(2);

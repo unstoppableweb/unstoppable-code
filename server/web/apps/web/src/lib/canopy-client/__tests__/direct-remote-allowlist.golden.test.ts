@@ -479,6 +479,8 @@ function directComposite(
     archiveScheduleImpactSupported: () => true,
     // ...and a chat's workflow run, for its workflow card (CAN-9286).
     chatWorkflowRunsSupported: () => true,
+    // ...and its agents' transcripts, which the card opens (CAN-9286).
+    chatWorkflowAgentTranscriptsSupported: () => true,
     // ...and voice calls from this browser, for voice mode (CAN-8620).
     voiceCallsSupported: () => true,
     ...(deliveryEditTokensSupported ? { deliveryEditTokensSupported } : {}),
@@ -1353,6 +1355,15 @@ async function runEverything(): Promise<Recorder> {
   if (!composite.workflowRuns?.supports(scope))
     throw new Error('missing workflowRuns');
   await composite.workflowRuns.read(scope, 'wf_demo');
+  // ...and one of its agents' transcripts, as the card opens it.
+  recorder.current = 'workflowAgentTranscripts';
+  if (!composite.workflowRuns.agentTranscripts?.supports(scope))
+    throw new Error('missing workflowAgentTranscripts');
+  await composite.workflowRuns.agentTranscripts.read(
+    scope,
+    'wf_demo',
+    'agent-1',
+  );
   // Voice mode, as a chat's composer starts, mutes and stops it (CAN-8620):
   // the call's signaling and the computer's events on the call channels.
   recorder.current = 'voiceCalls';

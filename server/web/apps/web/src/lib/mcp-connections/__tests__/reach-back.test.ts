@@ -226,9 +226,6 @@ jest.mock('@/lib/canopy-api-auth', () => ({
 jest.mock('@/lib/feature-flags/context', () => ({
   buildBrowserUserFeatureFlagContext: () => Promise.resolve({}),
 }));
-jest.mock('@/lib/feature-flags/mcp-account-connections', () => ({
-  isMcpAccountConnectionsEnabledFor: () => Promise.resolve(true),
-}));
 jest.mock('@/lib/feature-flags/desktop-cloud-chats', () => ({
   isDesktopCloudChatsEnabledFor: () => Promise.resolve(db.desktopFlag),
 }));

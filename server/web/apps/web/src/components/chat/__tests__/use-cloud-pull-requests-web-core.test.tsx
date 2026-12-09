@@ -24,7 +24,7 @@ import { createCloudCanopyClient } from '@/lib/canopy-client/cloud-canopy-client
 import { WORKER_GIT_DIFF_SCHEMA_REVISION } from '@canopy/protocol/canopy-core';
 
 // The panel hook's refresh, Create PR and Merge (CAN-6093): without a web core
-// connection (canopy-web-core-client off) it sends the pr/refresh, pr/create
+// connection it sends the pr/refresh, pr/create
 // and pr/action routes' requests, unchanged; with one it calls
 // core.pullRequest.refresh for the project the shell state places the
 // worktree in, and core.pullRequest.create and merge on the ids that refresh

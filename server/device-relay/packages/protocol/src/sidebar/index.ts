@@ -32,8 +32,8 @@ const SIDEBAR_NAV_ITEM_KEY_TUPLE = [
   'statistics',
   'audit',
   'workers',
-  // Shared artifacts (CAN-8018); desktop shows it only while
-  // `canopy-shared-artifacts` is on, and web supplies no action for it.
+  // Shared artifacts (CAN-8018); desktop shows it only with a cloud
+  // account, and web supplies no action for it.
   'shared-artifacts',
 ] as const;
 

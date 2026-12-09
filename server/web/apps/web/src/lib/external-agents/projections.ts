@@ -343,7 +343,6 @@ function projectConfirmation(
 export function projectExternalAgentConnectionDetail(input: {
   connection: ExternalAgentConnectionRecord;
   policy: ConnectionPolicy;
-  remoteControlEnabled: boolean;
   organizations: readonly ExternalAgentOrganization[];
   activity: ExternalAgentActivityItem[];
   now: Date;
@@ -373,7 +372,8 @@ export function projectExternalAgentConnectionDetail(input: {
     groups: projectExternalAgentAccessGroups(summary.server),
     current,
     organizations: summary.server === 'account' ? [...input.organizations] : [],
-    remoteControlEnabled: input.remoteControlEnabled,
+    // Always true; kept on the wire so older clients keep parsing it.
+    remoteControlEnabled: true,
     maxTools: MAX_TOOLS_PER_CONNECTION,
     activity: input.activity.slice(0, 50),
     confirmationClasses: [...CONFIRMATION_CLASSES_BY_SERVER[summary.server]],

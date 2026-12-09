@@ -16,8 +16,10 @@
  * set and then cleared; an unlinked sender hears one setup notice a day and
  * nothing reaches any computer; a sleeping computer gets the offline status
  * and no session; a reply whose turn armed a watcher is an acknowledgment
- * followed by exactly one result; and no log line carries the text or the
- * sender's id.
+ * followed by exactly one result; every visible post (a reply, a result, the
+ * greeting) names its linked owner's Orchestrator as its author, and a
+ * private notice names none (CAN-9800); and no log line carries the text or
+ * the sender's id.
  *
  * What it does not prove: the Prisma stores' SQL over the channel tables,
  * or Slack's binding (the Slack goldens pin that).
@@ -41,6 +43,7 @@ import {
 import type {
   ChannelAdapter,
   ChannelCallResult,
+  ChannelPostAuthor,
   ChannelReplyTarget,
 } from '@/lib/messaging-channels/core/contract';
 import {
@@ -88,6 +91,8 @@ interface AdapterCall {
   readonly target: ChannelReplyTarget;
   readonly text?: string;
   readonly key?: string;
+  /** Whose agent a visible post speaks for (CAN-9800). */
+  readonly author?: ChannelPostAuthor;
 }
 
 let calls: AdapterCall[] = [];
@@ -182,12 +187,14 @@ const testAdapter: ChannelAdapter<string> = {
     trackingTurnStopped: () => 'tracking turn stopped',
   },
   dispatch: {
-    postPrivate: async (_token, target, text) => {
+    postPrivate: async (_token, target, text, ...rest: unknown[]) => {
+      // A notice only the sender sees speaks for no agent.
+      expect(rest.slice(1)).toEqual([]);
       calls.push({ call: 'postPrivate', target, text });
       return ok();
     },
-    postKeyed: async (_token, target, text, key) => {
-      calls.push({ call: 'postKeyed', target, text, key });
+    postKeyed: async (_token, target, text, key, author) => {
+      calls.push({ call: 'postKeyed', target, text, key, author });
       return ok('posted');
     },
     findKeyed: async () => 'not_found',
@@ -203,13 +210,13 @@ const testAdapter: ChannelAdapter<string> = {
     isWorkingUnavailable: () => false,
   },
   reply: {
-    postKeyed: async (_token, target, text, key) => {
-      calls.push({ call: 'reply.postKeyed', target, text, key });
+    postKeyed: async (_token, target, text, key, author) => {
+      calls.push({ call: 'reply.postKeyed', target, text, key, author });
       return ok(`ref-${calls.length}`);
     },
     findPosted: async () => ({ found: false }),
-    editPosted: async (_token, target, _ref, text) => {
-      calls.push({ call: 'editPosted', target, text });
+    editPosted: async (_token, target, _ref, text, author) => {
+      calls.push({ call: 'editPosted', target, text, author });
       return ok();
     },
     clearPending: async (_token, target) => {
@@ -634,6 +641,11 @@ const stores: ChannelTableStores<MemRow> = {
 // ---------------------------------------------------------------------------
 
 const REMOTE_ID = '11111111-1111-4111-8111-111111111111';
+/** The author every visible post of `linked()`'s owner carries (CAN-9800). */
+const OWNER_AUTHOR: ChannelPostAuthor = {
+  userId: 42,
+  agent: { kind: 'orchestrator' },
+};
 
 function linked(online = true): ChannelLinkTarget {
   return {
@@ -900,6 +912,9 @@ describe('carrying a message end to end', () => {
         },
         text: 'Two pull requests are open.',
         key: channelPostKey(KEY, 'final'),
+        // CAN-9800: the post speaks for the linked owner's Orchestrator; the
+        // adapter words the attribution line, never the model.
+        author: OWNER_AUTHOR,
       },
     ]);
     expect(calls.map((call) => call.call)).toEqual([
@@ -1171,6 +1186,16 @@ describe('refusals', () => {
     ]);
     expect(events[0]?.outcome).toBe('offline');
   });
+
+  it("a bare message gets the greeting, speaking for the owner's agent", async () => {
+    await webhook(messageFields({ text: '@bot' }));
+    expect(await dispatchAll()).toEqual(['ack']);
+    expect(sends).toHaveLength(0);
+    expect(calls.map((call) => [call.call, call.text, call.author])).toEqual([
+      ['postKeyed', 'hello', OWNER_AUTHOR],
+    ]);
+    expect(events[0]?.outcome).toBe('greeting');
+  });
 });
 
 describe('a handed-off task', () => {
@@ -1236,10 +1261,14 @@ describe('a handed-off task', () => {
     expect(
       calls
         .filter((call) => call.call === 'reply.postKeyed')
-        .map((c) => [c.text, c.key]),
+        .map((c) => [c.text, c.key, c.author]),
     ).toEqual([
-      ['On it.\n\ntask:Review the PRs', channelPostKey(KEY, 'final')],
-      ['Both PRs look good.', channelPostKey(KEY, 'result')],
+      [
+        'On it.\n\ntask:Review the PRs',
+        channelPostKey(KEY, 'final'),
+        OWNER_AUTHOR,
+      ],
+      ['Both PRs look good.', channelPostKey(KEY, 'result'), OWNER_AUTHOR],
     ]);
     expect(mappingOf(KEY)?.outcome).toBe('result');
   });

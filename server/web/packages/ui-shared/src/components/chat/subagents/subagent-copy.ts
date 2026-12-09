@@ -735,11 +735,6 @@ export const SUBAGENT_COMPOSER_TO_LABEL = 'To';
 /** The To menu heading. */
 export const SUBAGENT_COMPOSER_TO_MENU_LABEL = 'Send to';
 
-/** The To capsule's accessible name: `Send to Port handlers`. */
-export function subagentComposerToAccessibleLabel(title: string): string {
-  return `Send to ${title}`;
-}
-
 /** Where a recipient sits relative to this subagent (D20). */
 export function subagentRecipientRelationLabel(
   recipient: Pick<SubagentRecipient, 'kind' | 'levelsUp' | 'canMessage'>,

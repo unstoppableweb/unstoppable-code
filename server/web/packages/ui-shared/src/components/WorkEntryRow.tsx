@@ -314,6 +314,12 @@ export interface WorkEntryRowProps {
    */
   archiveAction?: WorkEntryRowCompactAction;
   /**
+   * Compact rows only: an action in the Pin slot of a row that has no Pin,
+   * such as a legacy Orchestrator task's Migrate into a Bot (CAN-9530).
+   * Ignored beside `onTogglePin`.
+   */
+  leadingAction?: WorkEntryRowLeadingAction;
+  /**
    * Compact rows only: with no `onArchive`, show ••• in the empty Archive
    * slot on a mouse too, not only on touch, so a row whose menu holds its
    * other actions (a Bot row) shows its menu button on hover.
@@ -426,6 +432,7 @@ function WorkEntryRowImpl({
   openSettingsLabel,
   archiveDisabledReason,
   archiveAction,
+  leadingAction,
   renderMenuItems,
   menuButtonOnHover = false,
   renderMenu,
@@ -474,6 +481,7 @@ function WorkEntryRowImpl({
   const compactActions =
     hoverActions === 'compact' &&
     (onTogglePin !== undefined ||
+      leadingAction !== undefined ||
       onArchive !== undefined ||
       onOpenSettings !== undefined);
   // Compact rows hold both Pin and Archive slots (an absent one stays empty)
@@ -894,6 +902,7 @@ function WorkEntryRowImpl({
           openSettingsLabel={openSettingsLabel}
           archiveDisabledReason={archiveDisabledReason}
           archiveAction={archiveAction}
+          leadingAction={leadingAction}
           menuButtonOnHover={menuButtonOnHover}
           menuButtonRef={hasMenu ? menuButtonRef : undefined}
           menuOpen={menuOpen}
@@ -1318,6 +1327,13 @@ export interface WorkEntryRowCompactAction {
   readonly testIdSuffix: string;
 }
 
+/** A compact hover action and what choosing it does. */
+export interface WorkEntryRowLeadingAction extends WorkEntryRowCompactAction {
+  readonly onSelect: () => void;
+  /** Why it can't run now; the button stays, disabled, with this tooltip. */
+  readonly disabledReason?: string;
+}
+
 const ARCHIVE_ACTION: WorkEntryRowCompactAction = {
   label: 'Archive',
   icon: ArchiveBoxIcon,
@@ -1334,6 +1350,8 @@ interface WorkEntryRowCompactActionsProps {
   openSettingsLabel?: string;
   archiveDisabledReason?: string;
   archiveAction?: WorkEntryRowCompactAction;
+  /** Takes the Pin slot when there is no Pin. */
+  leadingAction?: WorkEntryRowLeadingAction;
   /** Show ••• in the empty Archive slot on a mouse too. */
   menuButtonOnHover?: boolean;
   /** The ••• button's ref; omitted when the row has no menu. */
@@ -1360,6 +1378,7 @@ function WorkEntryRowCompactActions({
   openSettingsLabel = 'Settings',
   archiveDisabledReason,
   archiveAction = ARCHIVE_ACTION,
+  leadingAction,
   menuButtonOnHover = false,
   menuButtonRef,
   menuOpen,
@@ -1409,6 +1428,22 @@ function WorkEntryRowCompactActions({
           aria-label={pinned ? 'Unpin' : 'Pin'}
           tooltipLabel={pinned ? 'Unpin' : 'Pin'}
           data-testid={testIdFor('-pin-button')}
+        />
+      ) : leadingAction ? (
+        <RailIconButton
+          icon={leadingAction.icon}
+          tone="neutral"
+          hoverSurface
+          revealOnItemHover
+          visibility="fine-pointer"
+          onClick={(event): void => {
+            event.stopPropagation();
+            leadingAction.onSelect();
+          }}
+          disabled={leadingAction.disabledReason !== undefined}
+          aria-label={leadingAction.label}
+          tooltipLabel={leadingAction.disabledReason ?? leadingAction.label}
+          data-testid={testIdFor(leadingAction.testIdSuffix)}
         />
       ) : (
         slot

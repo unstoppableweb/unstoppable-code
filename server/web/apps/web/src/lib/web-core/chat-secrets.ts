@@ -31,16 +31,11 @@ const REVOKE =
 const LIST = CORE_CHAT_SECRET_QUERY_DEFINITIONS['core.chat.secret.list'];
 
 /**
- * The rollout gate: the operations reach beyond the chat reads that
- * `canopy-cloud-agents` covers, so a person without
- * `canopy-shared-agent-secret-requests` sees none of them. Each call checks
- * the flag again (`chatFor`), for a session that outlives a change. Fails
- * closed.
+ * Only a signed-in person sees the operations: a guest cannot provide
+ * secrets. Each call checks the person again (`chatFor`).
  */
-async function rolledOut(session: WebCoreSession): Promise<boolean> {
-  const { isAgentSecretRequestsEnabledFor } =
-    await import('@/lib/feature-flags/agent-secret-requests');
-  return isAgentSecretRequestsEnabledFor(session.user).catch(() => false);
+function signedIn(session: WebCoreSession): boolean {
+  return !session.user.isAnonymous;
 }
 
 /** A Core outage as a typed refusal the caller may retry; anything else propagates. */
@@ -74,12 +69,6 @@ async function chatFor(
       throw refuse('permission_denied', 'Log in to provide secrets.', {
         code: `core.chat.${family}.signInRequired`,
       });
-    case 'unavailable':
-      throw refuse(
-        'capability_unavailable',
-        'Agent secret requests are not available.',
-        { code: `core.chat.${family}.unavailable` },
-      );
     case 'not-found':
       throw refuse('not_found', 'The chat was not found.', {
         code: `core.chat.${family}.notFound`,
@@ -141,7 +130,7 @@ const submit = defineWebCoreOperation(
         };
     }
   },
-  rolledOut,
+  signedIn,
   // Values come from an interactive client, never a bare connection.
   { requiresLease: true },
 );
@@ -171,7 +160,7 @@ const list = defineWebCoreOperation(
       })),
     };
   },
-  rolledOut,
+  signedIn,
 );
 
 const revoke = defineWebCoreOperation(
@@ -190,7 +179,7 @@ const revoke = defineWebCoreOperation(
       });
     return { chatId: chat.chatId, name: params.name, revoked: true as const };
   },
-  rolledOut,
+  signedIn,
 );
 
 export const WEB_CORE_CHAT_SECRET_OPERATIONS: Readonly<

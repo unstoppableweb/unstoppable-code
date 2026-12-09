@@ -27,13 +27,6 @@ export const SERVER_ONLY_FEATURE_FLAGS = {
     launchDarklyEnabledUnavailableValue: false,
     description: 'Require a settled card purchase for advanced model access.',
   },
-  inviteLinksEnabled: {
-    key: 'canopy-invite-links-enabled',
-    launchDarklyDisabledDefaultValue: true,
-    launchDarklyEnabledUnavailableValue: false,
-    description:
-      'Controls whether single-use invite links can be created, viewed, and redeemed on the web app.',
-  },
   windowsDownloadEnabled: {
     key: 'canopy-windows-download-enabled',
     // Windows installers are released. Local and unconfigured runtimes offer
@@ -80,33 +73,6 @@ export const SERVER_ONLY_FEATURE_FLAGS = {
     launchDarklyEnabledUnavailableValue: false,
     description:
       'Lets organization owners browse, download and export the chat transcripts members share with the organization, using an organization LaunchDarkly context.',
-  },
-  notificationCampaignConfigEnabled: {
-    key: 'canopy-notification-campaign-config-enabled',
-    // Same shape as the curated catalog gate: fail open without LaunchDarkly
-    // so local dev and self-hosted work with no SDK key, and fail closed on a
-    // LaunchDarkly outage so an incident cannot accidentally launch served
-    // campaigns. Safe either way -- desktop independently gates the whole
-    // journey on `canopy-activation-journey-enabled`, so serving a document
-    // to a client that will not act on it is inert. Admin authoring is
-    // deliberately NOT gated, so the hub can stage content before launch.
-    launchDarklyDisabledDefaultValue: true,
-    launchDarklyEnabledUnavailableValue: false,
-    description:
-      'Controls whether the public v1 notification campaign config endpoint serves hub-authored campaigns to desktop.',
-  },
-  curatedPluginCatalogEnabled: {
-    key: 'canopy-curated-plugin-catalog-enabled',
-    // Fail open without LaunchDarkly (local dev / self-hosted) so the catalog
-    // works with no SDK key. Staging and prod configure LaunchDarkly, so the
-    // catalog only launches there when LaunchDarkly serves `true`, and an
-    // outage falls back to a hidden (empty) catalog rather than an accidental
-    // launch. Admin authoring routes are deliberately NOT gated — the internal
-    // hub populates content while this flag is off.
-    launchDarklyDisabledDefaultValue: true,
-    launchDarklyEnabledUnavailableValue: false,
-    description:
-      'Controls whether the v1 curated plugin catalog endpoints serve content to desktop clients. Off = an empty catalog, which the desktop treats as "no curated plugins" end to end.',
   },
   browserGuestsEnabled: {
     key: 'canopy-web-browser-guests',
@@ -169,13 +135,6 @@ export const SERVER_ONLY_FEATURE_FLAGS = {
     description:
       'Controls cloud marketplace ingest APIs, catalog exposure, and marketplace-plugin bundle resolution.',
   },
-  cloudConversationV2Adoption: {
-    key: 'canopy-web-cloud-conversation-v2-adoption',
-    launchDarklyDisabledDefaultValue: false,
-    launchDarklyEnabledUnavailableValue: false,
-    description:
-      'Controls whether eligible authenticated users may create cloud chats with conversation protocol v2 after Core readiness succeeds.',
-  },
   cloudChatSharingEnabled: {
     key: 'canopy-web-cloud-chat-sharing',
     launchDarklyDisabledDefaultValue: false,
@@ -215,15 +174,6 @@ export const SERVER_ONLY_FEATURE_FLAGS = {
     description:
       'Controls whether people can save their own Anthropic or OpenAI API keys for cloud chats and whether the server may use them.',
   },
-  ownKeyComputeAllowanceEnabled: {
-    key: 'canopy-web-own-key-compute-allowance',
-    // Off in both modes: sandbox compute for turns on a person's own key or
-    // gateway is paid with credits unless the rollout turns this on.
-    launchDarklyDisabledDefaultValue: false,
-    launchDarklyEnabledUnavailableValue: false,
-    description:
-      'Controls whether a 0-credit Personal account may use sandbox compute, up to a monthly cap, for cloud chats on its own provider key or AI gateway.',
-  },
   cloudAgentActions: {
     key: 'canopy-cloud-agent-actions',
     // Open without LaunchDarkly so local development and the hermetic cloud
@@ -233,23 +183,6 @@ export const SERVER_ONLY_FEATURE_FLAGS = {
     launchDarklyEnabledUnavailableValue: false,
     description:
       'Controls whether cloud chat agents may use the Canopy agent-actions tools (environment reads, chat create/send, watchers).',
-  },
-  mcpServer: {
-    key: 'canopy-web-mcp-server',
-    // Open without LaunchDarkly so local development reaches the MCP servers;
-    // a configured environment fails closed during an outage.
-    launchDarklyDisabledDefaultValue: true,
-    launchDarklyEnabledUnavailableValue: false,
-    description:
-      'Controls both hosted web MCP servers, the OAuth authorization server, and their consent, confirmation, External agents, and navigation surfaces.',
-  },
-  mcpRemoteControl: {
-    key: 'canopy-web-mcp-remote-control',
-    // Same defaults as `mcpServer`, which it only narrows.
-    launchDarklyDisabledDefaultValue: true,
-    launchDarklyEnabledUnavailableValue: false,
-    description:
-      'Controls whether the hosted web Tasks MCP server exposes its Remote control tools.',
   },
   cloudAgentTasks: {
     key: 'canopy-web-cloud-agent-tasks',
@@ -373,29 +306,22 @@ export type ServerOnlyFeatureFlagKey =
 export type ServerOnlyFeatureFlagValues = {
   [SERVER_ONLY_FEATURE_FLAGS.cloudMemoryUseEnabled.key]: boolean;
   [SERVER_ONLY_FEATURE_FLAGS.modelLibraryRequiresPurchase.key]: boolean;
-  [SERVER_ONLY_FEATURE_FLAGS.inviteLinksEnabled.key]: boolean;
   [SERVER_ONLY_FEATURE_FLAGS.windowsDownloadEnabled.key]: boolean;
   [SERVER_ONLY_FEATURE_FLAGS.emailPasswordAuthEnabled.key]: boolean;
   [SERVER_ONLY_FEATURE_FLAGS.autoActivateSignupsEnabled.key]: boolean;
   [SERVER_ONLY_FEATURE_FLAGS.organizationMemoryEnabled.key]: boolean;
   [SERVER_ONLY_FEATURE_FLAGS.organizationTranscriptBrowserEnabled.key]: boolean;
-  [SERVER_ONLY_FEATURE_FLAGS.curatedPluginCatalogEnabled.key]: boolean;
-  [SERVER_ONLY_FEATURE_FLAGS.notificationCampaignConfigEnabled.key]: boolean;
   [SERVER_ONLY_FEATURE_FLAGS.browserGuestsEnabled.key]: boolean;
   [SERVER_ONLY_FEATURE_FLAGS.mobileGuestsEnabled.key]: boolean;
   [SERVER_ONLY_FEATURE_FLAGS.homeComposerEnabled.key]: boolean;
   [SERVER_ONLY_FEATURE_FLAGS.ssoRedirectEnabled.key]: boolean;
   [SERVER_ONLY_FEATURE_FLAGS.backendApiAgentPrefixEnabled.key]: boolean;
   [SERVER_ONLY_FEATURE_FLAGS.cloudPluginMarketplacesEnabled.key]: boolean;
-  [SERVER_ONLY_FEATURE_FLAGS.cloudConversationV2Adoption.key]: boolean;
   [SERVER_ONLY_FEATURE_FLAGS.cloudChatSharingEnabled.key]: boolean;
   [SERVER_ONLY_FEATURE_FLAGS.ledgerIngestEnabled.key]: boolean;
   [SERVER_ONLY_FEATURE_FLAGS.cloudAiGatewayEnabled.key]: boolean;
   [SERVER_ONLY_FEATURE_FLAGS.cloudProviderKeysEnabled.key]: boolean;
-  [SERVER_ONLY_FEATURE_FLAGS.ownKeyComputeAllowanceEnabled.key]: boolean;
   [SERVER_ONLY_FEATURE_FLAGS.cloudAgentActions.key]: boolean;
-  [SERVER_ONLY_FEATURE_FLAGS.mcpServer.key]: boolean;
-  [SERVER_ONLY_FEATURE_FLAGS.mcpRemoteControl.key]: boolean;
   [SERVER_ONLY_FEATURE_FLAGS.cloudAgentTasks.key]: boolean;
   [SERVER_ONLY_FEATURE_FLAGS.udOAuthInternalRoutingEnabled.key]: boolean;
   [SERVER_ONLY_FEATURE_FLAGS.memorySyncEnabled.key]: boolean;
@@ -414,9 +340,6 @@ export const SERVER_ONLY_FEATURE_FLAG_LAUNCHDARKLY_DISABLED_DEFAULTS: ServerOnly
   {
     [SERVER_ONLY_FEATURE_FLAGS.cloudMemoryUseEnabled.key]: false,
     [SERVER_ONLY_FEATURE_FLAGS.modelLibraryRequiresPurchase.key]: false,
-    [SERVER_ONLY_FEATURE_FLAGS.inviteLinksEnabled.key]:
-      SERVER_ONLY_FEATURE_FLAGS.inviteLinksEnabled
-        .launchDarklyDisabledDefaultValue,
     [SERVER_ONLY_FEATURE_FLAGS.windowsDownloadEnabled.key]:
       SERVER_ONLY_FEATURE_FLAGS.windowsDownloadEnabled
         .launchDarklyDisabledDefaultValue,
@@ -431,9 +354,6 @@ export const SERVER_ONLY_FEATURE_FLAG_LAUNCHDARKLY_DISABLED_DEFAULTS: ServerOnly
         .launchDarklyDisabledDefaultValue,
     [SERVER_ONLY_FEATURE_FLAGS.organizationTranscriptBrowserEnabled.key]:
       SERVER_ONLY_FEATURE_FLAGS.organizationTranscriptBrowserEnabled
-        .launchDarklyDisabledDefaultValue,
-    [SERVER_ONLY_FEATURE_FLAGS.curatedPluginCatalogEnabled.key]:
-      SERVER_ONLY_FEATURE_FLAGS.curatedPluginCatalogEnabled
         .launchDarklyDisabledDefaultValue,
     [SERVER_ONLY_FEATURE_FLAGS.browserGuestsEnabled.key]:
       SERVER_ONLY_FEATURE_FLAGS.browserGuestsEnabled
@@ -453,12 +373,6 @@ export const SERVER_ONLY_FEATURE_FLAG_LAUNCHDARKLY_DISABLED_DEFAULTS: ServerOnly
     [SERVER_ONLY_FEATURE_FLAGS.cloudPluginMarketplacesEnabled.key]:
       SERVER_ONLY_FEATURE_FLAGS.cloudPluginMarketplacesEnabled
         .launchDarklyDisabledDefaultValue,
-    [SERVER_ONLY_FEATURE_FLAGS.notificationCampaignConfigEnabled.key]:
-      SERVER_ONLY_FEATURE_FLAGS.notificationCampaignConfigEnabled
-        .launchDarklyDisabledDefaultValue,
-    [SERVER_ONLY_FEATURE_FLAGS.cloudConversationV2Adoption.key]:
-      SERVER_ONLY_FEATURE_FLAGS.cloudConversationV2Adoption
-        .launchDarklyDisabledDefaultValue,
     [SERVER_ONLY_FEATURE_FLAGS.cloudChatSharingEnabled.key]:
       SERVER_ONLY_FEATURE_FLAGS.cloudChatSharingEnabled
         .launchDarklyDisabledDefaultValue,
@@ -471,16 +385,8 @@ export const SERVER_ONLY_FEATURE_FLAG_LAUNCHDARKLY_DISABLED_DEFAULTS: ServerOnly
     [SERVER_ONLY_FEATURE_FLAGS.cloudProviderKeysEnabled.key]:
       SERVER_ONLY_FEATURE_FLAGS.cloudProviderKeysEnabled
         .launchDarklyDisabledDefaultValue,
-    [SERVER_ONLY_FEATURE_FLAGS.ownKeyComputeAllowanceEnabled.key]:
-      SERVER_ONLY_FEATURE_FLAGS.ownKeyComputeAllowanceEnabled
-        .launchDarklyDisabledDefaultValue,
     [SERVER_ONLY_FEATURE_FLAGS.cloudAgentActions.key]:
       SERVER_ONLY_FEATURE_FLAGS.cloudAgentActions
-        .launchDarklyDisabledDefaultValue,
-    [SERVER_ONLY_FEATURE_FLAGS.mcpServer.key]:
-      SERVER_ONLY_FEATURE_FLAGS.mcpServer.launchDarklyDisabledDefaultValue,
-    [SERVER_ONLY_FEATURE_FLAGS.mcpRemoteControl.key]:
-      SERVER_ONLY_FEATURE_FLAGS.mcpRemoteControl
         .launchDarklyDisabledDefaultValue,
     [SERVER_ONLY_FEATURE_FLAGS.cloudAgentTasks.key]:
       SERVER_ONLY_FEATURE_FLAGS.cloudAgentTasks
@@ -520,9 +426,6 @@ export const SERVER_ONLY_FEATURE_FLAG_LAUNCHDARKLY_ENABLED_UNAVAILABLE_DEFAULTS:
   {
     [SERVER_ONLY_FEATURE_FLAGS.cloudMemoryUseEnabled.key]: false,
     [SERVER_ONLY_FEATURE_FLAGS.modelLibraryRequiresPurchase.key]: false,
-    [SERVER_ONLY_FEATURE_FLAGS.inviteLinksEnabled.key]:
-      SERVER_ONLY_FEATURE_FLAGS.inviteLinksEnabled
-        .launchDarklyEnabledUnavailableValue,
     [SERVER_ONLY_FEATURE_FLAGS.windowsDownloadEnabled.key]:
       SERVER_ONLY_FEATURE_FLAGS.windowsDownloadEnabled
         .launchDarklyEnabledUnavailableValue,
@@ -537,9 +440,6 @@ export const SERVER_ONLY_FEATURE_FLAG_LAUNCHDARKLY_ENABLED_UNAVAILABLE_DEFAULTS:
         .launchDarklyEnabledUnavailableValue,
     [SERVER_ONLY_FEATURE_FLAGS.organizationTranscriptBrowserEnabled.key]:
       SERVER_ONLY_FEATURE_FLAGS.organizationTranscriptBrowserEnabled
-        .launchDarklyEnabledUnavailableValue,
-    [SERVER_ONLY_FEATURE_FLAGS.curatedPluginCatalogEnabled.key]:
-      SERVER_ONLY_FEATURE_FLAGS.curatedPluginCatalogEnabled
         .launchDarklyEnabledUnavailableValue,
     [SERVER_ONLY_FEATURE_FLAGS.browserGuestsEnabled.key]:
       SERVER_ONLY_FEATURE_FLAGS.browserGuestsEnabled
@@ -559,12 +459,6 @@ export const SERVER_ONLY_FEATURE_FLAG_LAUNCHDARKLY_ENABLED_UNAVAILABLE_DEFAULTS:
     [SERVER_ONLY_FEATURE_FLAGS.cloudPluginMarketplacesEnabled.key]:
       SERVER_ONLY_FEATURE_FLAGS.cloudPluginMarketplacesEnabled
         .launchDarklyEnabledUnavailableValue,
-    [SERVER_ONLY_FEATURE_FLAGS.notificationCampaignConfigEnabled.key]:
-      SERVER_ONLY_FEATURE_FLAGS.notificationCampaignConfigEnabled
-        .launchDarklyEnabledUnavailableValue,
-    [SERVER_ONLY_FEATURE_FLAGS.cloudConversationV2Adoption.key]:
-      SERVER_ONLY_FEATURE_FLAGS.cloudConversationV2Adoption
-        .launchDarklyEnabledUnavailableValue,
     [SERVER_ONLY_FEATURE_FLAGS.cloudChatSharingEnabled.key]:
       SERVER_ONLY_FEATURE_FLAGS.cloudChatSharingEnabled
         .launchDarklyEnabledUnavailableValue,
@@ -577,16 +471,8 @@ export const SERVER_ONLY_FEATURE_FLAG_LAUNCHDARKLY_ENABLED_UNAVAILABLE_DEFAULTS:
     [SERVER_ONLY_FEATURE_FLAGS.cloudProviderKeysEnabled.key]:
       SERVER_ONLY_FEATURE_FLAGS.cloudProviderKeysEnabled
         .launchDarklyEnabledUnavailableValue,
-    [SERVER_ONLY_FEATURE_FLAGS.ownKeyComputeAllowanceEnabled.key]:
-      SERVER_ONLY_FEATURE_FLAGS.ownKeyComputeAllowanceEnabled
-        .launchDarklyEnabledUnavailableValue,
     [SERVER_ONLY_FEATURE_FLAGS.cloudAgentActions.key]:
       SERVER_ONLY_FEATURE_FLAGS.cloudAgentActions
-        .launchDarklyEnabledUnavailableValue,
-    [SERVER_ONLY_FEATURE_FLAGS.mcpServer.key]:
-      SERVER_ONLY_FEATURE_FLAGS.mcpServer.launchDarklyEnabledUnavailableValue,
-    [SERVER_ONLY_FEATURE_FLAGS.mcpRemoteControl.key]:
-      SERVER_ONLY_FEATURE_FLAGS.mcpRemoteControl
         .launchDarklyEnabledUnavailableValue,
     [SERVER_ONLY_FEATURE_FLAGS.cloudAgentTasks.key]:
       SERVER_ONLY_FEATURE_FLAGS.cloudAgentTasks

@@ -11,29 +11,19 @@ import {
   readPendingActionForBrowser,
 } from '@/lib/mcp-server/confirmation';
 import type { ToolDefinition } from '@/lib/mcp-server/types';
-import { externalAgentsEnabledForBrowserUser } from './access';
 import type { ExternalAgentsUser } from './service';
 
 export type ExternalAgentPendingActionResult<T> =
   | { ok: true; value: T }
   | { ok: false; error: 'not_found' | 'conflict' | 'expired' };
 
-function notFound<T>(): ExternalAgentPendingActionResult<T> {
-  return { ok: false, error: 'not_found' };
-}
-
-async function isEnabled(user: ExternalAgentsUser): Promise<boolean> {
-  return externalAgentsEnabledForBrowserUser(user);
-}
-
-/** Gate browser projections before asking the confirmation engine to read. */
+/** Reads one action for the browser through the confirmation engine. */
 export async function readExternalAgentPendingActionForBrowser(input: {
   user: ExternalAgentsUser;
   pendingActionId: string;
   registry?: readonly ToolDefinition[];
   now?: Date;
 }): Promise<ExternalAgentPendingActionResult<ExternalAgentPendingAction>> {
-  if (!(await isEnabled(input.user))) return notFound();
   return readPendingActionForBrowser({
     userId: input.user.id,
     pendingActionId: input.pendingActionId,
@@ -52,7 +42,6 @@ export async function decideExternalAgentPendingActionForBrowser(input: {
   now?: Date;
   waitMs?: number;
 }): Promise<ExternalAgentPendingActionResult<ExternalAgentPendingAction>> {
-  if (!(await isEnabled(input.user))) return notFound();
   return decidePendingActionForBrowser({
     userId: input.user.id,
     sessionId: input.sessionId,
@@ -71,7 +60,6 @@ export async function listExternalAgentWaitingActions(input: {
   registry?: readonly ToolDefinition[];
   now?: Date;
 }): Promise<ExternalAgentPendingActionResult<ExternalAgentWaitingAction[]>> {
-  if (!(await isEnabled(input.user))) return notFound();
   return {
     ok: true,
     value: await listWaitingActions({
@@ -87,7 +75,6 @@ export async function countExternalAgentWaitingActions(input: {
   user: ExternalAgentsUser;
   now?: Date;
 }): Promise<ExternalAgentPendingActionResult<ExternalAgentWaitingCount>> {
-  if (!(await isEnabled(input.user))) return notFound();
   return {
     ok: true,
     value: {

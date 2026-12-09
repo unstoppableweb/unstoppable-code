@@ -561,9 +561,9 @@ export function deleteWebCoreArchive(
 }
 
 export const WEB_CORE_ARCHIVE_OPERATIONS = {
-  // The connection route serves the web core behind `canopy-cloud-agents`;
-  // these read and change only the caller's own retained items, which the
-  // flag-off Trash page already lists and changes, so they need no own gate.
+  // These read and change only the caller's own retained items, which the
+  // Trash page already lists and changes, so they need no own gate beyond the
+  // connection route's cloud surface gate.
   'core.archive.container.list': defineWebCoreOperation(
     'core.archive.container.list',
     CORE_ARCHIVE_QUERY_DEFINITIONS['core.archive.container.list'],

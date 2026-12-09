@@ -5,29 +5,16 @@ import {
   serializeAgentError,
   updateSharedAgent,
 } from '@/lib/agents/agent-service';
-import { isCanopySharedCustomAgentsEnabledForApiUser } from '@/lib/feature-flags/agents';
-import type { CurrentCanopyApiUser } from '@/lib/canopy-api-auth';
 import { requireAdminResourceApiUser } from '@/lib/admin/resource-route-support';
 
 interface RouteContext {
   params: Promise<{ agentId: string }>;
 }
 
-async function requireEnabledAdmin(
-  request: Request,
-): Promise<CurrentCanopyApiUser | Response> {
-  const user = await requireAdminResourceApiUser(request);
-  if (user instanceof Response) return user;
-  if (!(await isCanopySharedCustomAgentsEnabledForApiUser(user))) {
-    return Response.json({ error: 'Not found' }, { status: 404 });
-  }
-  return user;
-}
-
 export const GET = adminRoute(
   'agents/[agentId]',
   async (request: Request, context: RouteContext): Promise<Response> => {
-    const user = await requireEnabledAdmin(request);
+    const user = await requireAdminResourceApiUser(request);
     if (user instanceof Response) return user;
     const { agentId } = await context.params;
 
@@ -44,7 +31,7 @@ export const GET = adminRoute(
 export const PUT = adminRoute(
   'agents/[agentId]',
   async (request: Request, context: RouteContext): Promise<Response> => {
-    const user = await requireEnabledAdmin(request);
+    const user = await requireAdminResourceApiUser(request);
     if (user instanceof Response) return user;
     const { agentId } = await context.params;
 
@@ -63,7 +50,7 @@ export const PUT = adminRoute(
 export const DELETE = adminRoute(
   'agents/[agentId]',
   async (request: Request, context: RouteContext): Promise<Response> => {
-    const user = await requireEnabledAdmin(request);
+    const user = await requireAdminResourceApiUser(request);
     if (user instanceof Response) return user;
     const { agentId } = await context.params;
 

@@ -12,7 +12,6 @@ import {
 } from '../../../generated/client';
 import { prisma } from '@/lib/prisma';
 import type { BrowserFeatureFlagUser } from '@/lib/feature-flags/context';
-import { isMcpRemoteControlEnabledForBrowserUser } from '@/lib/feature-flags/mcp-server';
 import {
   CONNECTION_POLICY_SCHEMA_VERSION,
   fromPrismaMcpServer,
@@ -37,7 +36,6 @@ import { listOrganizationsForUser } from '@/lib/teams/team-service';
 import { readExternalAgentAccess } from '@/lib/oauth-server/organization-inclusions';
 import { MCP_POLICY_CATALOG } from '@/lib/mcp-server/catalog';
 import { boundedExternalAgentName } from '@/lib/mcp-server/sender-name';
-import { externalAgentsEnabledForBrowserUser } from './access';
 import {
   isExternalAgentAccessWidened,
   replaceExternalAgentPolicy,
@@ -172,22 +170,19 @@ async function detailForConnection(input: {
   const parsed = parsedPolicy(input.connection);
   if (!parsed) return failure('invalid_policy');
 
-  const [remoteControlEnabled, memberships, activityEvents] = await Promise.all(
-    [
-      isMcpRemoteControlEnabledForBrowserUser(input.user),
-      parsed.server === 'account'
-        ? listOrganizationsForUser({ id: input.user.id })
-        : Promise.resolve([]),
-      prisma.agentConnectionEvent.findMany({
-        where: {
-          agentConnectionId: input.connection.id,
-          eventType: AgentConnectionEventType.MCP_CALL_COMPLETED,
-        },
-        orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
-        take: 50,
-      }),
-    ],
-  );
+  const [memberships, activityEvents] = await Promise.all([
+    parsed.server === 'account'
+      ? listOrganizationsForUser({ id: input.user.id })
+      : Promise.resolve([]),
+    prisma.agentConnectionEvent.findMany({
+      where: {
+        agentConnectionId: input.connection.id,
+        eventType: AgentConnectionEventType.MCP_CALL_COMPLETED,
+      },
+      orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+      take: 50,
+    }),
+  ]);
 
   const externalAgentAccess =
     parsed.server === 'account' && memberships.length > 0
@@ -231,7 +226,6 @@ async function detailForConnection(input: {
   const detail = projectExternalAgentConnectionDetail({
     connection: input.connection,
     policy: parsed.policy,
-    remoteControlEnabled,
     organizations,
     activity,
     now: input.now,
@@ -245,10 +239,6 @@ export async function getExternalAgentsOverview(input: {
   identity: import('@/lib/oauth-server/issuer').OAuthServerIdentity;
   now?: Date;
 }): Promise<ExternalAgentsServiceResult<ExternalAgentsOverview>> {
-  if (!(await externalAgentsEnabledForBrowserUser(input.user))) {
-    return failure('not_found');
-  }
-
   const now = input.now ?? new Date();
   const storedConnections = await prisma.agentConnection.findMany({
     where: {
@@ -319,9 +309,6 @@ export async function getExternalAgentConnection(input: {
   connectionId: string;
   now?: Date;
 }): Promise<ExternalAgentsServiceResult<ExternalAgentConnectionDetail>> {
-  if (!(await externalAgentsEnabledForBrowserUser(input.user))) {
-    return failure('not_found');
-  }
   const connection = await findOwnedConnection(input.user, input.connectionId);
   if (connection === null) return failure('not_found');
   const now = input.now ?? new Date();
@@ -362,7 +349,6 @@ function policyForUpdate(input: {
   current: ConnectionPolicy;
   server: ExternalAgentServer;
   update: ExternalAgentAccessUpdate;
-  remoteControlEnabled: boolean;
   now: Date;
 }): ConnectionPolicy | null {
   const expiresAt = expiryForUpdate(
@@ -377,7 +363,6 @@ function policyForUpdate(input: {
     access: input.update.access,
     confirmation: input.update.confirmation,
     expiresAt,
-    remoteControlEnabled: input.remoteControlEnabled,
   });
   if (policy === null || input.update.textContentCompatibility === undefined) {
     return policy;
@@ -394,9 +379,6 @@ export async function updateExternalAgentAccess(input: {
   update: ExternalAgentAccessUpdate;
   now?: Date;
 }): Promise<ExternalAgentsServiceResult<ExternalAgentConnectionDetail>> {
-  if (!(await externalAgentsEnabledForBrowserUser(input.user))) {
-    return failure('not_found');
-  }
   const now = input.now ?? new Date();
   const connection = await findOwnedConnection(input.user, input.connectionId);
   if (connection === null) return failure('not_found');
@@ -417,14 +399,10 @@ export async function updateExternalAgentAccess(input: {
 
   const parsed = parsedPolicy(connection);
   if (!parsed) return failure('invalid_policy');
-  const remoteControlEnabled = await isMcpRemoteControlEnabledForBrowserUser(
-    input.user,
-  );
   const nextPolicy = policyForUpdate({
     current: parsed.policy,
     server: parsed.server,
     update: input.update,
-    remoteControlEnabled,
     now,
   });
   if (nextPolicy === null) return failure('invalid_policy');
@@ -486,9 +464,6 @@ async function transitionExternalAgentConnection(input: {
   now: Date;
   transition: typeof pauseConnection | typeof resumeConnection;
 }): Promise<ExternalAgentsServiceResult<ExternalAgentConnectionDetail>> {
-  if (!(await externalAgentsEnabledForBrowserUser(input.user))) {
-    return failure('not_found');
-  }
   const connection = await findOwnedConnection(input.user, input.connectionId);
   if (connection === null) return failure('not_found');
   if (
@@ -545,9 +520,6 @@ export async function removeExternalAgentConnection(input: {
   connectionId: string;
   now?: Date;
 }): Promise<ExternalAgentsServiceResult<null>> {
-  if (!(await externalAgentsEnabledForBrowserUser(input.user))) {
-    return failure('not_found');
-  }
   const connection = await findOwnedConnection(input.user, input.connectionId);
   if (connection === null) return failure('not_found');
 

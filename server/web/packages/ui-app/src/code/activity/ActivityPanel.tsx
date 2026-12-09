@@ -844,6 +844,8 @@ export interface ActivityPanelProps {
   ) => void;
   /** What the card says with no content; see `ActivityCardView`. */
   readonly cardEmptyTitle?: string;
+  /** Moves Activity from the card to a side panel; see `ActivityCardView`. */
+  readonly onMoveCardToSidePanel?: () => void;
   /** Controlled ordering seam for hosts with their own persistence model. */
   readonly sectionOrder?: readonly string[];
   readonly onSectionOrderChange?: (order: readonly string[]) => void;
@@ -865,6 +867,7 @@ export type ActivitySectionBodyProps = Omit<
   | 'cardHiddenSections'
   | 'onCardSectionHiddenChange'
   | 'cardEmptyTitle'
+  | 'onMoveCardToSidePanel'
   | 'sectionOrder'
   | 'onSectionOrderChange'
 > & {
@@ -1312,6 +1315,7 @@ export function ActivityPanel({
   cardHiddenSections,
   onCardSectionHiddenChange,
   cardEmptyTitle,
+  onMoveCardToSidePanel,
   sectionOrder,
   onSectionOrderChange,
   sectionBodyOnly,
@@ -2040,6 +2044,9 @@ export function ActivityPanel({
             : { emptyTitle: cardEmptyTitle })}
           onRunAction={setCardActionKey}
           onMoreOpen={(): void => setActionBodiesMounted(true)}
+          {...(onMoveCardToSidePanel === undefined
+            ? {}
+            : { onMoveToSidePanel: onMoveCardToSidePanel })}
         />
         {parked.map(([id, node]) => (
           <div key={id} hidden>

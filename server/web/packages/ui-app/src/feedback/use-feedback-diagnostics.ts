@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   FeedbackDiagnosticsExpiredError,
+  FeedbackDiagnosticsTooLargeError,
   type FeedbackDiagnosticsSnapshot,
   type FeedbackReportClient,
   type FeedbackReportContext,
@@ -13,7 +14,8 @@ export type FeedbackDiagnosticsState =
   | { status: 'idle' }
   | { status: 'preparing' }
   | { status: 'ready'; snapshot: FeedbackDiagnosticsSnapshot }
-  | { status: 'failed' }
+  /** `too-large`: the host could not fit them; any other failure is `other`. */
+  | { status: 'failed'; reason: 'too-large' | 'other' }
   | { status: 'expired' };
 
 export interface FeedbackDiagnostics {
@@ -100,7 +102,13 @@ export function useFeedbackDiagnostics(
           },
           (error: unknown) => {
             if (requested === generation.current)
-              setState({ status: 'failed' });
+              setState({
+                status: 'failed',
+                reason:
+                  error instanceof FeedbackDiagnosticsTooLargeError
+                    ? 'too-large'
+                    : 'other',
+              });
             throw error;
           },
         )

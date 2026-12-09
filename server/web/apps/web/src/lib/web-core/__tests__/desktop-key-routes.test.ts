@@ -7,7 +7,10 @@ type ConnectionRow = {
 };
 const mockRows: ConnectionRow[] = [];
 
-jest.mock('@/lib/auth', () => ({}));
+// A browser cookie that names no session: its open is refused 401.
+jest.mock('@/lib/auth', () => ({
+  auth: { api: { getSession: async () => null } },
+}));
 jest.mock('@/lib/prisma', () => ({
   prisma: {
     webCoreConnection: {
@@ -22,16 +25,20 @@ jest.mock('@/lib/prisma', () => ({
     },
   },
 }));
+const mockKeyLookups = { count: 0 };
 jest.mock('@/lib/canopy-api-auth', () => ({
-  getCurrentCanopyApiUser: async () => ({
-    ok: true,
-    user: {
-      apiKeyId: 3,
-      apiKeySource: 'OAUTH_DESKTOP',
-      id: 11,
-      isServiceAccount: false,
-    },
-  }),
+  getCurrentCanopyApiUser: async () => {
+    mockKeyLookups.count += 1;
+    return {
+      ok: true,
+      user: {
+        apiKeyId: 3,
+        apiKeySource: 'OAUTH_DESKTOP',
+        id: 11,
+        isServiceAccount: false,
+      },
+    };
+  },
 }));
 const mockAccount = {
   id: 11,
@@ -77,24 +84,12 @@ jest.mock('@/lib/web-core/pushes', () => ({ enqueueWebCorePush: jest.fn() }));
 jest.mock('@/lib/web-core/streams', () => ({
   openWebCoreSubscription: jest.fn(),
 }));
-const mockGate = { deployment: true, flag: true };
+const mockGate = { deployment: true };
+// The real cloud surface resolver (CAN-7958) runs, so the deployment and
+// configuration checks are the gate's own.
 jest.mock('@/lib/agentic-core/config', () => ({
   ...jest.requireActual<object>('@/lib/agentic-core/config'),
   isAgenticCoreEnabledByDeployment: () => mockGate.deployment,
-}));
-const mockFlagUsers: string[] = [];
-// The real cloud surface resolver (CAN-7958) runs over a mocked flag read, so
-// the deployment, configuration and flag checks are all the gate's own.
-jest.mock('@/lib/feature-flags/context', () => ({
-  ...jest.requireActual<object>('@/lib/feature-flags/context'),
-  buildBrowserUserFeatureFlagContext: async (user: { externalId: string }) => {
-    mockFlagUsers.push(user.externalId);
-    return { kind: 'user', key: user.externalId };
-  },
-}));
-jest.mock('@/lib/feature-flags/server', () => ({
-  ...jest.requireActual<object>('@/lib/feature-flags/server'),
-  variation: async () => mockGate.flag,
 }));
 
 import { POST } from '@/app/api/cloud/core/connections/route';
@@ -124,9 +119,7 @@ describe('desktop key connections through the cloud routes (CAN-5989)', () => {
     };
     delete process.env.CANOPY_PORTAL_E2E;
     mockRows.length = 0;
-    mockFlagUsers.length = 0;
     mockGate.deployment = true;
-    mockGate.flag = true;
   });
 
   it('a desktop key opens a connection through the wrapped route, with no browser session', async () => {
@@ -139,14 +132,9 @@ describe('desktop key connections through the cloud routes (CAN-5989)', () => {
       connectionToken: expect.stringMatching(/^cwc_/),
     });
     expect(mockRows).toHaveLength(1);
-    // The rollout flag targeted the key's user.
-    expect(mockFlagUsers).toEqual(['u-11']);
   });
 
-  it('the cloud rollout gate still applies to a desktop key', async () => {
-    mockGate.flag = false;
-    expect((await POST(openRequest())).status).toBe(404);
-    mockGate.flag = true;
+  it('the cloud deployment gate still applies to a desktop key', async () => {
     mockGate.deployment = false;
     expect((await POST(openRequest())).status).toBe(404);
     expect(mockRows).toHaveLength(0);
@@ -169,5 +157,137 @@ describe('desktop key connections through the cloud routes (CAN-5989)', () => {
     await expect(
       getCurrentSessionUser(derived, { allowAnonymous: true }),
     ).resolves.toEqual({ ok: true, user: mockAccount });
+  });
+
+  describe('per-client open limit', () => {
+    // The limiter is per process, so each case uses its own credentials.
+    const keyOpen = (key: string): Request =>
+      new Request('https://canopy.example.com/api/cloud/core/connections', {
+        method: 'POST',
+        headers: { authorization: `Bearer ${key}` },
+      });
+    const cookieOpen = (cookie: string): Request =>
+      new Request('https://canopy.example.com/api/cloud/core/connections', {
+        method: 'POST',
+        headers: { cookie },
+      });
+
+    beforeEach(() => {
+      process.env.CANOPY_WEB_CORE_OPEN_MAX_PER_CLIENT = '2';
+      process.env.CANOPY_WEB_CORE_OPEN_WINDOW_SECONDS = '60';
+      mockKeyLookups.count = 0;
+    });
+    afterEach(() => jest.restoreAllMocks());
+
+    it('refuses a key past its opens in the window with 429 and Retry-After, before the key lookup and the insert', async () => {
+      expect((await POST(keyOpen('csk_burst'))).status).toBe(201);
+      expect((await POST(keyOpen('csk_burst'))).status).toBe(201);
+      expect(mockKeyLookups.count).toBe(2);
+
+      const refused = await POST(keyOpen('csk_burst'));
+      expect(refused.status).toBe(429);
+      expect(refused.headers.get('cache-control')).toBe('no-store');
+      const retryAfter = Number(refused.headers.get('retry-after'));
+      expect(retryAfter).toBeGreaterThanOrEqual(1);
+      expect(retryAfter).toBeLessThanOrEqual(60);
+      const body = await refused.text();
+      expect(body).not.toContain('csk_burst');
+      // No key lookup and no row.
+      expect(mockKeyLookups.count).toBe(2);
+      expect(mockRows).toHaveLength(2);
+    });
+
+    it('another key still opens while one is refused', async () => {
+      await POST(keyOpen('csk_noisy'));
+      await POST(keyOpen('csk_noisy'));
+      expect((await POST(keyOpen('csk_noisy'))).status).toBe(429);
+      expect((await POST(keyOpen('csk_quiet'))).status).toBe(201);
+    });
+
+    it('opens again once the window has passed', async () => {
+      const now = jest.spyOn(Date, 'now').mockReturnValue(1_000_000);
+      await POST(keyOpen('csk_window'));
+      await POST(keyOpen('csk_window'));
+      now.mockReturnValue(1_059_000);
+      const refused = await POST(keyOpen('csk_window'));
+      expect(refused.status).toBe(429);
+      expect(refused.headers.get('retry-after')).toBe('1');
+      now.mockReturnValue(1_060_000);
+      expect((await POST(keyOpen('csk_window'))).status).toBe(201);
+    });
+
+    it('a limit of 0 turns it off', async () => {
+      process.env.CANOPY_WEB_CORE_OPEN_MAX_PER_CLIENT = '0';
+      for (let open = 0; open < 4; open += 1)
+        expect((await POST(keyOpen('csk_off'))).status).toBe(201);
+    });
+
+    it('counts the active session cookie; the inactive family is never counted', async () => {
+      // Jest is not production, so the plain family is the active one.
+      const active = 'better-auth.session_token=active-session';
+      expect((await POST(cookieOpen(active))).status).toBe(401);
+      expect((await POST(cookieOpen(active))).status).toBe(401);
+      expect((await POST(cookieOpen(active))).status).toBe(429);
+      for (let open = 0; open < 3; open += 1)
+        expect(
+          (
+            await POST(
+              cookieOpen('__Secure-better-auth.session_token=inactive-session'),
+            )
+          ).status,
+        ).toBe(401);
+      // A request with no credential is not counted.
+      for (let open = 0; open < 3; open += 1)
+        expect((await POST(cookieOpen('theme=dark'))).status).toBe(401);
+    });
+
+    it('counts the session cookie when the bearer beside it changes on every open', async () => {
+      const cookie = 'better-auth.session_token=rotating.session';
+      const open = (junk: string): Request =>
+        new Request('https://canopy.example.com/api/cloud/core/connections', {
+          method: 'POST',
+          headers: { authorization: `Bearer junk${junk}`, cookie },
+        });
+      expect((await POST(open('1'))).status).toBe(401);
+      expect((await POST(open('2'))).status).toBe(401);
+      expect((await POST(open('3'))).status).toBe(429);
+    });
+
+    it('counts an encoded or quoted copy of a session cookie in the same bucket', async () => {
+      const name = 'better-auth.session_token';
+      expect((await POST(cookieOpen(`${name}=encoded.session`))).status).toBe(
+        401,
+      );
+      expect((await POST(cookieOpen(`${name}=encoded%2Esession`))).status).toBe(
+        401,
+      );
+      expect((await POST(cookieOpen(`${name}="encoded.session"`))).status).toBe(
+        429,
+      );
+      // A padded name is the same cookie to Better Auth's parser.
+      expect(
+        (await POST(cookieOpen(`theme=dark; ${name} = encoded.session`)))
+          .status,
+      ).toBe(429);
+    });
+
+    it('counts one session token in one bucket however its signature is spelled or it arrives', async () => {
+      const name = 'better-auth.session_token';
+      // atob ignores the 43rd character's two spare bits, so these verify alike.
+      const signed = (last: string): string =>
+        `signed.${'BwcH'.repeat(10)}Bw${last}=`;
+      expect((await POST(cookieOpen(`${name}=${signed('c')}`))).status).toBe(
+        401,
+      );
+      expect((await POST(cookieOpen(`${name}=${signed('d')}`))).status).toBe(
+        401,
+      );
+      expect((await POST(cookieOpen(`${name}=${signed('e')}`))).status).toBe(
+        429,
+      );
+      // The bearer plugin turns a signed or bare session token into the cookie.
+      expect((await POST(keyOpen(signed('f')))).status).toBe(429);
+      expect((await POST(keyOpen('signed'))).status).toBe(429);
+    });
   });
 });

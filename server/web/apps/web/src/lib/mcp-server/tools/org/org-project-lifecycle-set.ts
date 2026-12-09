@@ -23,7 +23,6 @@ import type {
 import {
   type AuthorizedOrgProject,
   mapProjectWriteError,
-  orgProjectGrowthEnabled,
   projectConfirmationTargets,
   PROJECT_CONFIRMATION_TARGET_RESOLVERS,
   resolveAuthorizedOrgProject,
@@ -136,18 +135,6 @@ async function prepareLifecycleSet(
     input.projectId,
   );
   if (!authorized.ok) return authorized;
-  if (
-    request.request.action === 'restore' &&
-    !(await orgProjectGrowthEnabled(context))
-  ) {
-    return {
-      ok: false,
-      error: toolError(
-        'tool_disabled',
-        'Restoring organization projects is currently unavailable.',
-      ),
-    };
-  }
   const targets: ResolvedConfirmationTarget[] = projectConfirmationTargets(
     authorized.project,
   );
@@ -240,18 +227,6 @@ export const orgProjectLifecycleSet = defineTool<
       input.projectId,
     );
     if (!authorized.ok) return authorized;
-    if (
-      request.request.action === 'restore' &&
-      !(await orgProjectGrowthEnabled(context))
-    ) {
-      return {
-        ok: false,
-        error: toolError(
-          'tool_disabled',
-          'Restoring organization projects is currently unavailable.',
-        ),
-      };
-    }
     const key = confirmationReceiptKey(context);
     if (key === null) {
       return executeLifecycleSet(

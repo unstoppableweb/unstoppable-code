@@ -9,8 +9,8 @@ import { getCurrentSessionUser, jsonError } from '@/lib/session-user';
 
 /**
  * The repositories a code review approval policy can select, from the
- * owner's GitHub App installation. Not gated by the org-projects flag; the
- * service applies the review approvals flag.
+ * owner's GitHub App installation. The service applies the review approvals
+ * flag.
  */
 export const GET = v1Route(
   'github/review-approval-policy/repositories',

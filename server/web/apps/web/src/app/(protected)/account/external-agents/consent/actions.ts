@@ -135,7 +135,6 @@ async function runApproveConsent(
     request: validation.request,
     decision: parsedDecision.data,
     label: parsedLabel.data,
-    remoteControlEnabled: validation.access.remoteControlEnabled,
     now,
   });
   if (result.ok) redirect(result.location);

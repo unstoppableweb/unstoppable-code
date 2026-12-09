@@ -5,7 +5,6 @@ import { TeamServiceError } from '@/lib/teams/team-permissions';
 import { parseCreateOrgProjectsRequest } from '@/lib/tracked-workspaces/request-parsers';
 import {
   parseListQuery,
-  requireOrgProjectsApiEnabled,
   trackedWorkspaceErrorResponse,
 } from '@/lib/tracked-workspaces/route-support';
 import { verifyRepositoryInInstallation } from '@/lib/tracked-workspaces/repository-verification';
@@ -28,12 +27,6 @@ export const GET = accountRoute(
     }
     const searchParams = new URL(request.url).searchParams;
     const view = searchParams.get('view') ?? 'member';
-    const disabled = await requireOrgProjectsApiEnabled(authResult.user, {
-      growth: view === 'member',
-    });
-    if (disabled) {
-      return disabled;
-    }
     if (view !== 'member' && view !== 'management') {
       return jsonError(400, 'view must be member or management');
     }
@@ -70,10 +63,6 @@ export const POST = accountRoute(
     const authResult = await getCurrentSessionUser(request);
     if (!authResult.ok) {
       return authResult.response;
-    }
-    const disabled = await requireOrgProjectsApiEnabled(authResult.user);
-    if (disabled) {
-      return disabled;
     }
     const parsedBody = await parseJsonBody(request, {
       maxBytes: MAX_CREATE_BODY_BYTES,
